@@ -1,0 +1,966 @@
+//! Core data model for tasks, lists and folders.
+//!
+//! Everything lives in a few flat `Vec`s. Linear scans over a few thousand
+//! small structs are faster and far leaner than maps of boxed nodes, and the
+//! whole store serialises to a single compact JSON file.
+
+use chrono::{Datelike, Duration, Local, NaiveDate, NaiveDateTime, NaiveTime};
+use serde::{Deserialize, Serialize};
+
+pub type Id = u64;
+
+// ---------------------------------------------------------------------------
+// Enums
+// ---------------------------------------------------------------------------
+
+/// Kanban column / workflow state.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+pub enum Status {
+    #[default]
+    Todo,
+    Doing,
+    Waiting,
+    Done,
+}
+
+impl Status {
+    pub const ALL: [Status; 4] = [Status::Todo, Status::Doing, Status::Waiting, Status::Done];
+    pub fn label(self) -> &'static str {
+        match self {
+            Status::Todo => "To do",
+            Status::Doing => "In progress",
+            Status::Waiting => "Waiting",
+            Status::Done => "Done",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, Default)]
+pub enum Priority {
+    #[default]
+    None,
+    Low,
+    Medium,
+    High,
+}
+
+impl Priority {
+    pub const ALL: [Priority; 4] = [Priority::None, Priority::Low, Priority::Medium, Priority::High];
+    pub fn label(self) -> &'static str {
+        match self {
+            Priority::None => "None",
+            Priority::Low => "Low",
+            Priority::Medium => "Medium",
+            Priority::High => "High",
+        }
+    }
+    /// Short marker used in compact rows ("!!!").
+    pub fn bangs(self) -> &'static str {
+        match self {
+            Priority::None => "",
+            Priority::Low => "!",
+            Priority::Medium => "!!",
+            Priority::High => "!!!",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum RecurUnit {
+    Day,
+    Week,
+    Month,
+    Year,
+}
+
+/// Repetition rule. `weekdays` is a bitmask (bit 0 = Monday … bit 6 = Sunday)
+/// used only with `RecurUnit::Week`; zero means "same weekday as the due date".
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Recurrence {
+    pub every: u16,
+    pub unit: RecurUnit,
+    #[serde(default)]
+    pub weekdays: u8,
+    /// Schedule the next occurrence from the completion date instead of the
+    /// due date ("every 3 days after I finish").
+    #[serde(default)]
+    pub from_completion: bool,
+}
+
+impl Recurrence {
+    pub fn simple(every: u16, unit: RecurUnit) -> Self {
+        Self { every: every.max(1), unit, weekdays: 0, from_completion: false }
+    }
+
+    pub fn describe(&self) -> String {
+        let n = self.every.max(1);
+        let unit = match self.unit {
+            RecurUnit::Day => "day",
+            RecurUnit::Week => "week",
+            RecurUnit::Month => "month",
+            RecurUnit::Year => "year",
+        };
+        let mut s = if n == 1 { format!("Every {unit}") } else { format!("Every {n} {unit}s") };
+        if self.unit == RecurUnit::Week && self.weekdays != 0 {
+            const NAMES: [&str; 7] = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"];
+            let days: Vec<&str> = (0..7).filter(|i| self.weekdays & (1 << i) != 0).map(|i| NAMES[i]).collect();
+            s.push_str(" on ");
+            s.push_str(&days.join(", "));
+        }
+        if self.from_completion {
+            s.push_str(" (after completion)");
+        }
+        s
+    }
+
+    /// Next date strictly after `from` according to this rule.
+    pub fn next_after(&self, from: NaiveDate) -> NaiveDate {
+        let n = self.every.max(1) as i64;
+        match self.unit {
+            RecurUnit::Day => from + Duration::days(n),
+            RecurUnit::Week => {
+                if self.weekdays == 0 {
+                    return from + Duration::weeks(n);
+                }
+                // Walk forward day by day (max ~7*n+7 steps). Days later in the
+                // same week come first; after the last selected weekday we jump
+                // `n` weeks ahead to that week's first selected weekday.
+                let wd = |d: NaiveDate| d.weekday().num_days_from_monday() as u8;
+                let mut d = from + Duration::days(1);
+                // Remaining days of the current week.
+                while wd(d) != 0 {
+                    if self.weekdays & (1 << wd(d)) != 0 {
+                        return d;
+                    }
+                    d += Duration::days(1);
+                }
+                // `d` is now the next Monday. Skip (n-1) extra weeks.
+                d += Duration::weeks(n - 1);
+                for _ in 0..7 {
+                    if self.weekdays & (1 << wd(d)) != 0 {
+                        return d;
+                    }
+                    d += Duration::days(1);
+                }
+                from + Duration::weeks(n)
+            }
+            RecurUnit::Month => add_months(from, n as i32),
+            RecurUnit::Year => add_months(from, 12 * n as i32),
+        }
+    }
+}
+
+/// Add calendar months, clamping the day (Jan 31 + 1 month = Feb 28/29).
+pub fn add_months(d: NaiveDate, months: i32) -> NaiveDate {
+    let total = d.year() * 12 + d.month0() as i32 + months;
+    let (y, m0) = (total.div_euclid(12), total.rem_euclid(12) as u32);
+    let mut day = d.day();
+    loop {
+        if let Some(nd) = NaiveDate::from_ymd_opt(y, m0 + 1, day) {
+            return nd;
+        }
+        day -= 1;
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Structs
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Subtask {
+    pub title: String,
+    #[serde(default)]
+    pub done: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Task {
+    pub id: Id,
+    pub list: Id,
+    pub title: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub notes: String,
+    #[serde(default)]
+    pub status: Status,
+    #[serde(default)]
+    pub priority: Priority,
+    /// Eisenhower "important" flag.
+    #[serde(default)]
+    pub important: bool,
+    /// Eisenhower urgency. `None` = automatic (urgent when due soon).
+    #[serde(default)]
+    pub urgent: Option<bool>,
+    #[serde(default)]
+    pub due: Option<NaiveDate>,
+    #[serde(default)]
+    pub due_time: Option<NaiveTime>,
+    /// Hidden from Today/Upcoming until this date ("defer"/"snooze").
+    #[serde(default)]
+    pub start: Option<NaiveDate>,
+    #[serde(default)]
+    pub reminder: Option<NaiveDateTime>,
+    /// Set once the reminder notification was shown.
+    #[serde(default)]
+    pub reminder_fired: bool,
+    #[serde(default)]
+    pub recurrence: Option<Recurrence>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tags: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub subtasks: Vec<Subtask>,
+    /// Estimated effort in minutes.
+    #[serde(default)]
+    pub estimate_min: Option<u32>,
+    /// Focus (pomodoro) sessions spent on this task.
+    #[serde(default)]
+    pub pomodoros: u32,
+    /// Path of a linked note, relative to the notes root.
+    #[serde(default)]
+    pub note: Option<String>,
+    /// Manual ordering inside a list / column (lower first).
+    #[serde(default)]
+    pub order: i64,
+    pub created: NaiveDateTime,
+    #[serde(default)]
+    pub completed: Option<NaiveDateTime>,
+    /// Times this (recurring) task has been completed.
+    #[serde(default)]
+    pub completions: u32,
+}
+
+impl Task {
+    pub fn new(id: Id, list: Id, title: impl Into<String>) -> Self {
+        Self {
+            id,
+            list,
+            title: title.into(),
+            notes: String::new(),
+            status: Status::Todo,
+            priority: Priority::None,
+            important: false,
+            urgent: None,
+            due: None,
+            due_time: None,
+            start: None,
+            reminder: None,
+            reminder_fired: false,
+            recurrence: None,
+            tags: Vec::new(),
+            subtasks: Vec::new(),
+            estimate_min: None,
+            pomodoros: 0,
+            note: None,
+            order: 0,
+            created: now(),
+            completed: None,
+            completions: 0,
+        }
+    }
+
+    #[inline]
+    pub fn is_done(&self) -> bool {
+        self.status == Status::Done
+    }
+
+    /// Due moment, using end of day when no time was given.
+    pub fn due_datetime(&self) -> Option<NaiveDateTime> {
+        self.due.map(|d| d.and_time(self.due_time.unwrap_or_else(|| NaiveTime::from_hms_opt(23, 59, 59).unwrap())))
+    }
+
+    pub fn is_overdue(&self, now: NaiveDateTime) -> bool {
+        !self.is_done() && self.due_datetime().is_some_and(|d| d < now)
+    }
+
+    /// Effective urgency: explicit flag wins; otherwise urgent when due
+    /// within `auto_days` days (or overdue).
+    pub fn is_urgent(&self, today: NaiveDate, auto_days: u32) -> bool {
+        match self.urgent {
+            Some(u) => u,
+            None => self.due.is_some_and(|d| d <= today + Duration::days(auto_days as i64)),
+        }
+    }
+
+    /// Effective importance: explicit flag or high priority.
+    pub fn is_important(&self) -> bool {
+        self.important || self.priority == Priority::High
+    }
+
+    /// Hidden because its start date is in the future.
+    pub fn is_deferred(&self, today: NaiveDate) -> bool {
+        self.start.is_some_and(|s| s > today)
+    }
+
+    pub fn subtask_progress(&self) -> (usize, usize) {
+        (self.subtasks.iter().filter(|s| s.done).count(), self.subtasks.len())
+    }
+
+    /// Case-insensitive match against title, notes and tags.
+    /// `needle_lower` must already be lowercase.
+    pub fn matches(&self, needle_lower: &str) -> bool {
+        if needle_lower.is_empty() {
+            return true;
+        }
+        contains_ci(&self.title, needle_lower)
+            || contains_ci(&self.notes, needle_lower)
+            || self.tags.iter().any(|t| contains_ci(t, needle_lower))
+            || self.subtasks.iter().any(|s| contains_ci(&s.title, needle_lower))
+    }
+}
+
+/// Allocation-free-ish case-insensitive substring test (ASCII fast path).
+pub fn contains_ci(hay: &str, needle_lower: &str) -> bool {
+    if needle_lower.is_empty() {
+        return true;
+    }
+    if hay.is_ascii() && needle_lower.is_ascii() {
+        let h = hay.as_bytes();
+        let n = needle_lower.as_bytes();
+        if n.len() > h.len() {
+            return false;
+        }
+        return h.windows(n.len()).any(|w| w.iter().zip(n).all(|(a, b)| a.to_ascii_lowercase() == *b));
+    }
+    hay.to_lowercase().contains(needle_lower)
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Folder {
+    pub id: Id,
+    pub name: String,
+    #[serde(default)]
+    pub collapsed: bool,
+    #[serde(default)]
+    pub order: i64,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct List {
+    pub id: Id,
+    /// `None` = top level (not in a folder).
+    #[serde(default)]
+    pub folder: Option<Id>,
+    pub name: String,
+    /// Accent colour (sRGB).
+    #[serde(default = "default_list_color")]
+    pub color: [u8; 3],
+    #[serde(default)]
+    pub order: i64,
+}
+
+pub fn default_list_color() -> [u8; 3] {
+    [94, 129, 244]
+}
+
+/// Palette offered when creating lists.
+pub const LIST_COLORS: [[u8; 3]; 10] = [
+    [94, 129, 244],
+    [52, 168, 83],
+    [234, 67, 53],
+    [251, 188, 5],
+    [171, 71, 188],
+    [0, 172, 193],
+    [255, 112, 67],
+    [124, 179, 66],
+    [236, 64, 122],
+    [120, 144, 156],
+];
+
+// ---------------------------------------------------------------------------
+// Settings
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+pub enum ViewMode {
+    #[default]
+    List,
+    Kanban,
+    Matrix,
+    Calendar,
+}
+
+impl ViewMode {
+    pub const ALL: [ViewMode; 4] = [ViewMode::List, ViewMode::Kanban, ViewMode::Matrix, ViewMode::Calendar];
+    pub fn label(self) -> &'static str {
+        match self {
+            ViewMode::List => "List",
+            ViewMode::Kanban => "Board",
+            ViewMode::Matrix => "Matrix",
+            ViewMode::Calendar => "Calendar",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum ThemeChoice {
+    #[default]
+    Dark,
+    Light,
+    System,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum SortBy {
+    #[default]
+    Manual,
+    Due,
+    Priority,
+    Title,
+    Created,
+}
+
+impl SortBy {
+    pub const ALL: [SortBy; 5] = [SortBy::Manual, SortBy::Due, SortBy::Priority, SortBy::Title, SortBy::Created];
+    pub fn label(self) -> &'static str {
+        match self {
+            SortBy::Manual => "Manual",
+            SortBy::Due => "Due date",
+            SortBy::Priority => "Priority",
+            SortBy::Title => "Title",
+            SortBy::Created => "Created",
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Settings {
+    pub theme: ThemeChoice,
+    /// UI zoom factor (1.0 = 100%).
+    pub zoom: f32,
+    pub view: ViewMode,
+    pub sort: SortBy,
+    pub show_completed: bool,
+    pub week_starts_monday: bool,
+    /// A task with no explicit urgency counts as urgent when due within N days.
+    pub auto_urgent_days: u32,
+    /// Completed tasks older than this many days are moved to `archive.jsonl`
+    /// and dropped from memory. 0 = never.
+    pub auto_archive_days: u32,
+    pub notifications: bool,
+    /// Default reminder offset in minutes before a timed due date (quick add).
+    pub default_reminder_min: Option<u32>,
+    pub pomodoro_work_min: u32,
+    pub pomodoro_short_break_min: u32,
+    pub pomodoro_long_break_min: u32,
+    pub pomodoro_long_every: u32,
+    /// Editor body font size in points.
+    pub editor_font_size: f32,
+    /// Maximum width of the note text column (readability), in points.
+    pub editor_max_width: f32,
+    /// Seconds of idle typing before a note auto-saves.
+    pub autosave_secs: f32,
+    /// Use system fonts so bold/headings render with a real bold face.
+    pub system_fonts: bool,
+    /// Accent colour.
+    pub accent: [u8; 3],
+    /// Sidebar width (points).
+    pub sidebar_width: f32,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            theme: ThemeChoice::Dark,
+            zoom: 1.0,
+            view: ViewMode::List,
+            sort: SortBy::Manual,
+            show_completed: false,
+            week_starts_monday: true,
+            auto_urgent_days: 2,
+            auto_archive_days: 30,
+            notifications: true,
+            default_reminder_min: None,
+            pomodoro_work_min: 25,
+            pomodoro_short_break_min: 5,
+            pomodoro_long_break_min: 15,
+            pomodoro_long_every: 4,
+            editor_font_size: 16.0,
+            editor_max_width: 760.0,
+            autosave_secs: 1.0,
+            system_fonts: true,
+            accent: [94, 129, 244],
+            sidebar_width: 230.0,
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Store
+// ---------------------------------------------------------------------------
+
+/// All task data. Serialised as one JSON document (`tasks.json`).
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct TaskStore {
+    #[serde(default = "one")]
+    pub next_id: Id,
+    #[serde(default)]
+    pub folders: Vec<Folder>,
+    #[serde(default)]
+    pub lists: Vec<List>,
+    #[serde(default)]
+    pub tasks: Vec<Task>,
+    /// Set by every mutation; cleared by the storage layer after a save.
+    #[serde(skip)]
+    pub dirty: bool,
+}
+
+fn one() -> Id {
+    1
+}
+
+pub fn now() -> NaiveDateTime {
+    // Second precision keeps the JSON short and comparisons stable.
+    let n = Local::now().naive_local();
+    n.with_nanosecond_trunc()
+}
+
+trait TruncNanos {
+    fn with_nanosecond_trunc(self) -> Self;
+}
+impl TruncNanos for NaiveDateTime {
+    fn with_nanosecond_trunc(self) -> Self {
+        use chrono::Timelike;
+        self.with_nanosecond(0).unwrap_or(self)
+    }
+}
+
+pub fn today() -> NaiveDate {
+    Local::now().date_naive()
+}
+
+impl TaskStore {
+    /// A fresh store with a starter "Inbox" list.
+    pub fn with_defaults() -> Self {
+        let mut s = TaskStore { next_id: 1, ..Default::default() };
+        let inbox = s.add_list("Inbox", None);
+        s.lists.iter_mut().find(|l| l.id == inbox).unwrap().color = [120, 144, 156];
+        s.dirty = true;
+        s
+    }
+
+    pub fn alloc_id(&mut self) -> Id {
+        // Guard against hand-edited files with a stale counter.
+        let id = self.next_id.max(1);
+        self.next_id = id + 1;
+        id
+    }
+
+    /// Repair invariants after loading (ids unique, references valid,
+    /// at least one list, counter ahead of every id).
+    pub fn normalize(&mut self) {
+        let max_id = self
+            .folders
+            .iter()
+            .map(|f| f.id)
+            .chain(self.lists.iter().map(|l| l.id))
+            .chain(self.tasks.iter().map(|t| t.id))
+            .max()
+            .unwrap_or(0);
+        if self.next_id <= max_id {
+            self.next_id = max_id + 1;
+        }
+        // Dangling folder references -> top level.
+        let folder_ids: Vec<Id> = self.folders.iter().map(|f| f.id).collect();
+        for l in &mut self.lists {
+            if l.folder.is_some_and(|f| !folder_ids.contains(&f)) {
+                l.folder = None;
+            }
+        }
+        if self.lists.is_empty() {
+            self.add_list("Inbox", None);
+        }
+        // Orphan tasks -> first list (inbox).
+        let inbox = self.inbox_id();
+        let list_ids: Vec<Id> = self.lists.iter().map(|l| l.id).collect();
+        for t in &mut self.tasks {
+            if !list_ids.contains(&t.list) {
+                t.list = inbox;
+            }
+        }
+        // Duplicate task ids (hand edits / merges): re-number later copies.
+        let mut seen = std::collections::HashSet::with_capacity(self.tasks.len());
+        let mut next = self.next_id;
+        for t in &mut self.tasks {
+            if !seen.insert(t.id) {
+                t.id = next;
+                next += 1;
+                seen.insert(t.id);
+            }
+        }
+        self.next_id = next;
+    }
+
+    /// The list new tasks go to by default (lowest-ordered top-level list
+    /// named "Inbox", else the first list).
+    pub fn inbox_id(&self) -> Id {
+        self.lists
+            .iter()
+            .find(|l| l.name.eq_ignore_ascii_case("inbox"))
+            .or_else(|| self.lists.first())
+            .map(|l| l.id)
+            .unwrap_or(0)
+    }
+
+    // ----- folders -----------------------------------------------------
+
+    pub fn add_folder(&mut self, name: &str) -> Id {
+        let id = self.alloc_id();
+        let order = self.folders.iter().map(|f| f.order).max().unwrap_or(0) + 1;
+        self.folders.push(Folder { id, name: clean_name(name, "Folder"), collapsed: false, order });
+        self.dirty = true;
+        id
+    }
+
+    pub fn folder(&self, id: Id) -> Option<&Folder> {
+        self.folders.iter().find(|f| f.id == id)
+    }
+    pub fn folder_mut(&mut self, id: Id) -> Option<&mut Folder> {
+        self.dirty = true;
+        self.folders.iter_mut().find(|f| f.id == id)
+    }
+
+    /// Delete a folder. Its lists move to the top level (nothing is lost).
+    pub fn delete_folder(&mut self, id: Id) {
+        self.folders.retain(|f| f.id != id);
+        for l in &mut self.lists {
+            if l.folder == Some(id) {
+                l.folder = None;
+            }
+        }
+        self.dirty = true;
+    }
+
+    pub fn folders_sorted(&self) -> Vec<&Folder> {
+        let mut v: Vec<&Folder> = self.folders.iter().collect();
+        v.sort_by_key(|f| (f.order, f.id));
+        v
+    }
+
+    // ----- lists -------------------------------------------------------
+
+    pub fn add_list(&mut self, name: &str, folder: Option<Id>) -> Id {
+        let id = self.alloc_id();
+        let order = self.lists.iter().map(|l| l.order).max().unwrap_or(0) + 1;
+        let color = LIST_COLORS[(self.lists.len()) % LIST_COLORS.len()];
+        self.lists.push(List { id, folder, name: clean_name(name, "List"), color, order });
+        self.dirty = true;
+        id
+    }
+
+    pub fn list(&self, id: Id) -> Option<&List> {
+        self.lists.iter().find(|l| l.id == id)
+    }
+    pub fn list_mut(&mut self, id: Id) -> Option<&mut List> {
+        self.dirty = true;
+        self.lists.iter_mut().find(|l| l.id == id)
+    }
+
+    /// Lists inside `folder` (or top-level lists for `None`), ordered.
+    pub fn lists_in(&self, folder: Option<Id>) -> Vec<&List> {
+        let mut v: Vec<&List> = self.lists.iter().filter(|l| l.folder == folder).collect();
+        v.sort_by_key(|l| (l.order, l.id));
+        v
+    }
+
+    /// Delete a list and its tasks. Refuses to delete the last list.
+    /// Returns the number of tasks removed.
+    pub fn delete_list(&mut self, id: Id) -> usize {
+        if self.lists.len() <= 1 {
+            return 0;
+        }
+        let before = self.tasks.len();
+        self.tasks.retain(|t| t.list != id);
+        self.lists.retain(|l| l.id != id);
+        self.dirty = true;
+        before - self.tasks.len()
+    }
+
+    /// Swap ordering of a list with its neighbour (`dir` = -1 up, +1 down)
+    /// among siblings in the same folder.
+    pub fn move_list(&mut self, id: Id, dir: i32) {
+        let Some(folder) = self.list(id).map(|l| l.folder) else { return };
+        let ids: Vec<Id> = self.lists_in(folder).iter().map(|l| l.id).collect();
+        let Some(pos) = ids.iter().position(|&x| x == id) else { return };
+        let other = pos as i64 + dir as i64;
+        if other < 0 || other as usize >= ids.len() {
+            return;
+        }
+        // Re-number siblings densely, then swap.
+        for (i, lid) in ids.iter().enumerate() {
+            if let Some(l) = self.lists.iter_mut().find(|l| l.id == *lid) {
+                l.order = i as i64;
+            }
+        }
+        let a = ids[pos];
+        let b = ids[other as usize];
+        let oa = self.list(a).unwrap().order;
+        let ob = self.list(b).unwrap().order;
+        self.list_mut(a).unwrap().order = ob;
+        self.list_mut(b).unwrap().order = oa;
+    }
+
+    // ----- tasks -------------------------------------------------------
+
+    /// Create a task at the end of `list`; returns its id.
+    pub fn add_task(&mut self, list: Id, title: &str) -> Id {
+        let id = self.alloc_id();
+        let order = self.tasks.iter().filter(|t| t.list == list).map(|t| t.order).max().unwrap_or(0) + 1;
+        let mut t = Task::new(id, list, title.trim());
+        t.order = order;
+        self.tasks.push(t);
+        self.dirty = true;
+        id
+    }
+
+    /// Insert a fully-built task (id is re-allocated); returns the new id.
+    pub fn insert_task(&mut self, mut task: Task) -> Id {
+        task.id = self.alloc_id();
+        if self.list(task.list).is_none() {
+            task.list = self.inbox_id();
+        }
+        if task.order == 0 {
+            task.order = self.tasks.iter().filter(|t| t.list == task.list).map(|t| t.order).max().unwrap_or(0) + 1;
+        }
+        let id = task.id;
+        self.tasks.push(task);
+        self.dirty = true;
+        id
+    }
+
+    pub fn task(&self, id: Id) -> Option<&Task> {
+        self.tasks.iter().find(|t| t.id == id)
+    }
+
+    /// Mutable access; marks the store dirty.
+    pub fn task_mut(&mut self, id: Id) -> Option<&mut Task> {
+        self.dirty = true;
+        self.tasks.iter_mut().find(|t| t.id == id)
+    }
+
+    pub fn delete_task(&mut self, id: Id) -> Option<Task> {
+        let pos = self.tasks.iter().position(|t| t.id == id)?;
+        self.dirty = true;
+        Some(self.tasks.remove(pos))
+    }
+
+    pub fn duplicate_task(&mut self, id: Id) -> Option<Id> {
+        let mut t = self.task(id)?.clone();
+        t.title.push_str(" (copy)");
+        t.created = now();
+        t.completed = None;
+        t.status = if t.status == Status::Done { Status::Todo } else { t.status };
+        t.reminder_fired = false;
+        t.order += 1;
+        Some(self.insert_task(t))
+    }
+
+    /// Set a task's status, handling completion bookkeeping and recurrence.
+    /// Completing a recurring task rolls it forward to its next occurrence
+    /// instead of marking it done. Returns `true` if it was rolled forward.
+    pub fn set_status(&mut self, id: Id, status: Status) -> bool {
+        let Some(t) = self.task_mut(id) else { return false };
+        if status == Status::Done && t.status != Status::Done {
+            if let Some(rule) = t.recurrence {
+                let base = if rule.from_completion { today() } else { t.due.unwrap_or_else(today) };
+                let mut next = rule.next_after(base);
+                // Never schedule into the past when catching up on old tasks.
+                let td = today();
+                while next < td && !rule.from_completion {
+                    next = rule.next_after(next);
+                }
+                let shift = t.due.map(|d| next - d);
+                t.due = Some(next);
+                if let (Some(shift), Some(rem)) = (shift, t.reminder) {
+                    t.reminder = Some(rem + shift);
+                    t.reminder_fired = false;
+                }
+                if let (Some(shift), Some(st)) = (shift, t.start) {
+                    t.start = Some(st + shift);
+                }
+                for s in &mut t.subtasks {
+                    s.done = false;
+                }
+                t.completions += 1;
+                t.status = Status::Todo;
+                t.completed = None;
+                return true;
+            }
+            t.completed = Some(now());
+            t.completions += 1;
+        } else if status != Status::Done {
+            t.completed = None;
+        }
+        t.status = status;
+        false
+    }
+
+    /// Toggle done/undone. Returns `true` if a recurring task rolled forward.
+    pub fn toggle_done(&mut self, id: Id) -> bool {
+        let Some(done) = self.task(id).map(|t| t.is_done()) else { return false };
+        self.set_status(id, if done { Status::Todo } else { Status::Done })
+    }
+
+    /// Move `id` so it sits immediately before `before` (or at the end of
+    /// its list when `before` is `None`). Re-numbers orders densely.
+    pub fn reorder(&mut self, id: Id, before: Option<Id>) {
+        let Some(list) = self.task(id).map(|t| t.list) else { return };
+        let mut ids: Vec<(i64, Id)> =
+            self.tasks.iter().filter(|t| t.list == list && t.id != id).map(|t| (t.order, t.id)).collect();
+        ids.sort();
+        let mut seq: Vec<Id> = ids.into_iter().map(|(_, i)| i).collect();
+        let pos = before.and_then(|b| seq.iter().position(|&x| x == b)).unwrap_or(seq.len());
+        seq.insert(pos, id);
+        for (i, tid) in seq.iter().enumerate() {
+            if let Some(t) = self.tasks.iter_mut().find(|t| t.id == *tid) {
+                t.order = i as i64 + 1;
+            }
+        }
+        self.dirty = true;
+    }
+
+    /// All distinct tags, sorted.
+    pub fn all_tags(&self) -> Vec<String> {
+        let mut v: Vec<String> = self.tasks.iter().flat_map(|t| t.tags.iter().cloned()).collect();
+        v.sort_unstable_by_key(|a| a.to_lowercase());
+        v.dedup_by(|a, b| a.eq_ignore_ascii_case(b));
+        v
+    }
+
+    /// Remove completed tasks finished more than `days` ago.
+    /// Returns them so the caller can append them to the archive file.
+    pub fn take_archivable(&mut self, days: u32, now: NaiveDateTime) -> Vec<Task> {
+        if days == 0 {
+            return Vec::new();
+        }
+        let cutoff = now - Duration::days(days as i64);
+        let mut out = Vec::new();
+        let mut i = 0;
+        while i < self.tasks.len() {
+            let t = &self.tasks[i];
+            if t.is_done() && t.completed.is_some_and(|c| c < cutoff) {
+                out.push(self.tasks.swap_remove(i));
+            } else {
+                i += 1;
+            }
+        }
+        if !out.is_empty() {
+            self.dirty = true;
+            // swap_remove scrambles Vec order; restore a stable order so the
+            // saved file diff stays small.
+            self.tasks.sort_by_key(|t| t.id);
+        }
+        out
+    }
+}
+
+/// Trim and fall back to a default for empty names; strip newlines.
+pub fn clean_name(name: &str, fallback: &str) -> String {
+    let s: String = name.chars().filter(|c| !c.is_control()).collect();
+    let s = s.trim();
+    if s.is_empty() { fallback.to_string() } else { s.to_string() }
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn d(y: i32, m: u32, day: u32) -> NaiveDate {
+        NaiveDate::from_ymd_opt(y, m, day).unwrap()
+    }
+
+    #[test]
+    fn add_months_clamps() {
+        assert_eq!(add_months(d(2025, 1, 31), 1), d(2025, 2, 28));
+        assert_eq!(add_months(d(2024, 1, 31), 1), d(2024, 2, 29));
+        assert_eq!(add_months(d(2025, 11, 15), 3), d(2026, 2, 15));
+        assert_eq!(add_months(d(2025, 3, 31), -1), d(2025, 2, 28));
+    }
+
+    #[test]
+    fn weekly_with_weekdays() {
+        // Mon/Wed/Fri. 2026-11-16 is a Monday.
+        let r = Recurrence { every: 1, unit: RecurUnit::Week, weekdays: 0b10101, from_completion: false };
+        assert_eq!(r.next_after(d(2026, 11, 16)), d(2026, 11, 18));
+        assert_eq!(r.next_after(d(2026, 11, 18)), d(2026, 11, 20));
+        assert_eq!(r.next_after(d(2026, 11, 20)), d(2026, 11, 23));
+        // Every 2 weeks on Monday from a Monday.
+        let r2 = Recurrence { every: 2, unit: RecurUnit::Week, weekdays: 0b1, from_completion: false };
+        assert_eq!(r2.next_after(d(2026, 11, 16)), d(2026, 11, 30));
+        // From a Sunday, next Monday is in the following week (+1 week skip for every=2).
+        assert_eq!(r2.next_after(d(2026, 11, 22)), d(2026, 11, 30));
+    }
+
+    #[test]
+    fn recurring_completion_rolls_forward() {
+        let mut s = TaskStore::with_defaults();
+        let inbox = s.inbox_id();
+        let id = s.add_task(inbox, "Water plants");
+        let far = today() + Duration::days(10);
+        {
+            let t = s.task_mut(id).unwrap();
+            t.due = Some(far);
+            t.recurrence = Some(Recurrence::simple(1, RecurUnit::Week));
+            t.subtasks.push(Subtask { title: "a".into(), done: true });
+        }
+        assert!(s.toggle_done(id));
+        let t = s.task(id).unwrap();
+        assert_eq!(t.status, Status::Todo);
+        assert_eq!(t.due, Some(far + Duration::weeks(1)));
+        assert!(!t.subtasks[0].done);
+        assert_eq!(t.completions, 1);
+    }
+
+    #[test]
+    fn normalize_repairs() {
+        let mut s = TaskStore::default();
+        s.tasks.push(Task::new(5, 99, "orphan"));
+        s.tasks.push(Task::new(5, 99, "dup"));
+        s.normalize();
+        assert_eq!(s.lists.len(), 1);
+        assert!(s.tasks.iter().all(|t| t.list == s.lists[0].id));
+        assert_ne!(s.tasks[0].id, s.tasks[1].id);
+        assert!(s.next_id > s.tasks.iter().map(|t| t.id).max().unwrap());
+    }
+
+    #[test]
+    fn reorder_and_archive() {
+        let mut s = TaskStore::with_defaults();
+        let l = s.inbox_id();
+        let a = s.add_task(l, "a");
+        let b = s.add_task(l, "b");
+        let c = s.add_task(l, "c");
+        s.reorder(c, Some(a));
+        let mut v: Vec<&Task> = s.tasks.iter().collect();
+        v.sort_by_key(|t| t.order);
+        assert_eq!(v.iter().map(|t| t.id).collect::<Vec<_>>(), vec![c, a, b]);
+        s.set_status(a, Status::Done);
+        s.task_mut(a).unwrap().completed = Some(now() - Duration::days(40));
+        let arch = s.take_archivable(30, now());
+        assert_eq!(arch.len(), 1);
+        assert!(s.task(a).is_none());
+    }
+
+    #[test]
+    fn contains_ci_works() {
+        assert!(contains_ci("Hello World", "world"));
+        assert!(!contains_ci("Hello", "xyz"));
+        assert!(contains_ci("Ünïcode Straße", "straße"));
+    }
+
+    #[test]
+    fn json_roundtrip() {
+        let mut s = TaskStore::with_defaults();
+        let l = s.inbox_id();
+        let id = s.add_task(l, "x");
+        s.task_mut(id).unwrap().recurrence = Some(Recurrence::simple(2, RecurUnit::Day));
+        let json = serde_json::to_string(&s).unwrap();
+        let back: TaskStore = serde_json::from_str(&json).unwrap();
+        assert_eq!(back.tasks, s.tasks);
+        assert_eq!(back.lists, s.lists);
+    }
+}

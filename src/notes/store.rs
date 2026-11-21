@@ -1,0 +1,530 @@
+//! Markdown notes on disk.
+//!
+//! Notes are plain `.md` files in a folder tree under `<data>/notes`:
+//!
+//! ```text
+//! notes/
+//!   CS 101/                  <- notebook (e.g. a class)
+//!     Lectures/              <- optional section (any depth up to MAX_DEPTH)
+//!       2026-11-20 Recursion.md
+//!     Syllabus.md
+//!   .trash/                  <- deleted notes, restorable
+//! ```
+//!
+//! Only names and metadata are kept in memory; a note's text is loaded when
+//! it is opened and dropped when another note is opened.
+
+use std::fs;
+use std::io;
+use std::path::{Component, Path, PathBuf};
+use std::time::{Instant, SystemTime};
+
+use crate::storage::atomic_write;
+
+pub const TRASH_DIR: &str = ".trash";
+pub const MAX_DEPTH: usize = 6;
+pub const NOTE_EXT: &str = "md";
+
+/// One entry of the flattened notes tree (directory or note).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NoteEntry {
+    /// Path relative to the notes root, `/`-separated, e.g. `CS 101/Lectures/Intro.md`.
+    pub rel: String,
+    /// Display name (file stem for notes, folder name for directories).
+    pub name: String,
+    pub is_dir: bool,
+    /// 0 = notebook (top-level folder) or top-level note.
+    pub depth: usize,
+    pub modified: Option<SystemTime>,
+}
+
+impl NoteEntry {
+    /// Relative path of the parent directory ("" for the root).
+    pub fn parent(&self) -> &str {
+        parent_rel(&self.rel)
+    }
+}
+
+pub fn parent_rel(rel: &str) -> &str {
+    rel.rfind('/').map(|i| &rel[..i]).unwrap_or("")
+}
+
+/// The notes tree, flattened in display order (dirs first, then notes,
+/// each alphabetical, depth-first).
+#[derive(Debug, Default)]
+pub struct NoteStore {
+    pub root: PathBuf,
+    pub entries: Vec<NoteEntry>,
+    pub last_scan: Option<Instant>,
+}
+
+/// A note currently open in the editor.
+#[derive(Debug)]
+pub struct OpenNote {
+    pub rel: String,
+    pub text: String,
+    /// Hash of the text as last saved/loaded (detects real changes).
+    pub saved_hash: u64,
+    /// When the text was last edited (for idle auto-save).
+    pub last_edit: Option<Instant>,
+    /// File modification time when loaded/saved (detects external edits).
+    pub disk_mtime: Option<SystemTime>,
+}
+
+impl OpenNote {
+    pub fn is_dirty(&self) -> bool {
+        hash_str(&self.text) != self.saved_hash
+    }
+    pub fn title(&self) -> &str {
+        let file = self.rel.rsplit('/').next().unwrap_or(&self.rel);
+        file.strip_suffix(".md").unwrap_or(file)
+    }
+}
+
+/// FNV-1a: tiny, dependency-free, good enough for change detection.
+pub fn hash_str(s: &str) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for b in s.as_bytes() {
+        h ^= *b as u64;
+        h = h.wrapping_mul(0x0100_0000_01b3);
+    }
+    h ^ s.len() as u64
+}
+
+/// Make a user-supplied name safe as a single path component on every OS.
+/// Returns `None` when nothing usable is left.
+pub fn sanitize_component(name: &str) -> Option<String> {
+    let mut s: String = name
+        .chars()
+        .map(|c| match c {
+            '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|' => '-',
+            c if c.is_control() => ' ',
+            c => c,
+        })
+        .collect();
+    // Collapse whitespace runs and trim.
+    s = s.split_whitespace().collect::<Vec<_>>().join(" ");
+    // No leading dots (hidden files / "..") and no trailing dots/spaces (Windows).
+    let s = s.trim_start_matches('.').trim_end_matches(['.', ' ']).to_string();
+    if s.is_empty() {
+        return None;
+    }
+    // Windows reserved device names.
+    const RESERVED: [&str; 22] = [
+        "CON", "PRN", "AUX", "NUL", "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8", "COM9", "LPT1",
+        "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9",
+    ];
+    let stem = s.split('.').next().unwrap_or("").to_ascii_uppercase();
+    let s = if RESERVED.contains(&stem.as_str()) { format!("_{s}") } else { s };
+    // Keep names comfortably below filesystem limits (255 bytes).
+    let mut out = String::new();
+    for c in s.chars() {
+        if out.len() + c.len_utf8() > 120 {
+            break;
+        }
+        out.push(c);
+    }
+    Some(out)
+}
+
+impl NoteStore {
+    pub fn new(root: PathBuf) -> Self {
+        Self { root, entries: Vec::new(), last_scan: None }
+    }
+
+    /// Convert a relative `/` path to an absolute path, rejecting anything
+    /// that would escape the notes root.
+    pub fn abs(&self, rel: &str) -> io::Result<PathBuf> {
+        let mut p = self.root.clone();
+        for part in rel.split('/').filter(|s| !s.is_empty()) {
+            let comp = Path::new(part);
+            let mut comps = comp.components();
+            match (comps.next(), comps.next()) {
+                (Some(Component::Normal(_)), None) => p.push(part),
+                _ => return Err(io::Error::new(io::ErrorKind::InvalidInput, format!("invalid path: {rel}"))),
+            }
+        }
+        Ok(p)
+    }
+
+    /// Rescan the whole tree (names + mtimes only).
+    pub fn scan(&mut self) {
+        let mut out = Vec::new();
+        let _ = fs::create_dir_all(&self.root);
+        scan_dir(&self.root, "", 0, &mut out);
+        self.entries = out;
+        self.last_scan = Some(Instant::now());
+    }
+
+    /// Top-level folders (notebooks).
+    pub fn notebooks(&self) -> impl Iterator<Item = &NoteEntry> {
+        self.entries.iter().filter(|e| e.is_dir && e.depth == 0)
+    }
+
+    pub fn notes(&self) -> impl Iterator<Item = &NoteEntry> {
+        self.entries.iter().filter(|e| !e.is_dir)
+    }
+
+    pub fn exists(&self, rel: &str) -> bool {
+        self.abs(rel).map(|p| p.exists()).unwrap_or(false)
+    }
+
+    /// Create a folder (notebook when `parent` is empty). Returns its rel path.
+    pub fn create_dir(&mut self, parent: &str, name: &str) -> io::Result<String> {
+        let name = sanitize_component(name).ok_or_else(|| io::Error::other("Please enter a name"))?;
+        let rel = self.unique_rel(parent, &name, None)?;
+        fs::create_dir_all(self.abs(&rel)?)?;
+        self.scan();
+        Ok(rel)
+    }
+
+    /// Create a note with initial content. Returns its rel path. The name is
+    /// made unique by appending " 2", " 3", … if needed.
+    pub fn create_note(&mut self, parent: &str, title: &str, content: &str) -> io::Result<String> {
+        let name = sanitize_component(title).unwrap_or_else(|| "Untitled".to_string());
+        let rel = self.unique_rel(parent, &name, Some(NOTE_EXT))?;
+        atomic_write(&self.abs(&rel)?, content.as_bytes())?;
+        self.scan();
+        Ok(rel)
+    }
+
+    /// First free `parent/name[ N][.ext]`.
+    fn unique_rel(&self, parent: &str, name: &str, ext: Option<&str>) -> io::Result<String> {
+        if parent_depth(parent) >= MAX_DEPTH {
+            return Err(io::Error::other("Folders are nested too deeply"));
+        }
+        let mk = |n: &str| {
+            let file = match ext {
+                Some(e) => format!("{n}.{e}"),
+                None => n.to_string(),
+            };
+            if parent.is_empty() { file } else { format!("{parent}/{file}") }
+        };
+        let mut rel = mk(name);
+        let mut i = 2;
+        while self.abs(&rel)?.exists() {
+            rel = mk(&format!("{name} {i}"));
+            i += 1;
+            if i > 10_000 {
+                return Err(io::Error::other("Could not find a free name"));
+            }
+        }
+        Ok(rel)
+    }
+
+    pub fn read(&self, rel: &str) -> io::Result<String> {
+        let bytes = fs::read(self.abs(rel)?)?;
+        // Tolerate non-UTF-8 files instead of refusing to open them.
+        Ok(match String::from_utf8(bytes) {
+            Ok(s) => s,
+            Err(e) => String::from_utf8_lossy(e.as_bytes()).into_owned(),
+        })
+    }
+
+    pub fn write(&self, rel: &str, text: &str) -> io::Result<()> {
+        atomic_write(&self.abs(rel)?, text.as_bytes())
+    }
+
+    pub fn mtime(&self, rel: &str) -> Option<SystemTime> {
+        self.abs(rel).ok().and_then(|p| fs::metadata(p).ok()).and_then(|m| m.modified().ok())
+    }
+
+    /// Open a note: read it and build the editor state.
+    pub fn open(&self, rel: &str) -> io::Result<OpenNote> {
+        let text = self.read(rel)?;
+        Ok(OpenNote {
+            rel: rel.to_string(),
+            saved_hash: hash_str(&text),
+            text,
+            last_edit: None,
+            disk_mtime: self.mtime(rel),
+        })
+    }
+
+    /// Save an open note if it changed. Returns `Ok(true)` when written.
+    pub fn save(&self, note: &mut OpenNote) -> io::Result<bool> {
+        let h = hash_str(&note.text);
+        if h == note.saved_hash && self.exists(&note.rel) {
+            return Ok(false);
+        }
+        self.write(&note.rel, &note.text)?;
+        note.saved_hash = h;
+        note.last_edit = None;
+        note.disk_mtime = self.mtime(&note.rel);
+        Ok(true)
+    }
+
+    /// Rename a note or folder in place. `new_name` is a display name (the
+    /// `.md` extension is added for notes). Returns the new rel path.
+    pub fn rename(&mut self, rel: &str, new_name: &str) -> io::Result<String> {
+        let src = self.abs(rel)?;
+        let is_dir = src.is_dir();
+        let name = sanitize_component(new_name).ok_or_else(|| io::Error::other("Please enter a name"))?;
+        let parent = parent_rel(rel);
+        let file = if is_dir { name } else { format!("{name}.{NOTE_EXT}") };
+        let new_rel = if parent.is_empty() { file } else { format!("{parent}/{file}") };
+        if new_rel == rel {
+            return Ok(new_rel);
+        }
+        let dst = self.abs(&new_rel)?;
+        // Allow case-only renames on case-insensitive filesystems.
+        if dst.exists() && !new_rel.eq_ignore_ascii_case(rel) {
+            return Err(io::Error::new(io::ErrorKind::AlreadyExists, "An item with that name already exists"));
+        }
+        fs::rename(&src, &dst)?;
+        self.scan();
+        Ok(new_rel)
+    }
+
+    /// Move a note or folder into another folder ("" = root). Returns new rel.
+    pub fn move_to(&mut self, rel: &str, dest_dir: &str) -> io::Result<String> {
+        if dest_dir == rel || dest_dir.starts_with(&format!("{rel}/")) {
+            return Err(io::Error::other("Cannot move a folder into itself"));
+        }
+        let file = rel.rsplit('/').next().unwrap_or(rel);
+        let new_rel = if dest_dir.is_empty() { file.to_string() } else { format!("{dest_dir}/{file}") };
+        if new_rel == rel {
+            return Ok(new_rel);
+        }
+        let dst = self.abs(&new_rel)?;
+        if dst.exists() {
+            return Err(io::Error::new(io::ErrorKind::AlreadyExists, "An item with that name already exists there"));
+        }
+        fs::rename(self.abs(rel)?, dst)?;
+        self.scan();
+        Ok(new_rel)
+    }
+
+    /// Move a note or folder to `.trash/` (never hard-deletes).
+    /// Returns the rel path inside the trash.
+    pub fn trash(&mut self, rel: &str) -> io::Result<String> {
+        let src = self.abs(rel)?;
+        if !src.exists() {
+            return Err(io::Error::new(io::ErrorKind::NotFound, "Item no longer exists"));
+        }
+        let trash_root = self.root.join(TRASH_DIR);
+        fs::create_dir_all(&trash_root)?;
+        let file = rel.rsplit('/').next().unwrap_or(rel).to_string();
+        let ts = chrono::Local::now().format("%Y%m%d-%H%M%S");
+        let mut name = format!("{ts} {file}");
+        let mut i = 2;
+        while trash_root.join(&name).exists() {
+            name = format!("{ts}-{i} {file}");
+            i += 1;
+        }
+        fs::rename(&src, trash_root.join(&name))?;
+        // Remember where it came from so it can be restored.
+        let _ = fs::write(trash_root.join(format!(".{name}.origin")), rel.as_bytes());
+        self.scan();
+        Ok(format!("{TRASH_DIR}/{name}"))
+    }
+
+    /// Items currently in the trash: (trash file name, original rel path).
+    pub fn trash_items(&self) -> Vec<(String, String)> {
+        let trash_root = self.root.join(TRASH_DIR);
+        let Ok(rd) = fs::read_dir(&trash_root) else { return Vec::new() };
+        let mut v: Vec<(String, String)> = rd
+            .filter_map(|e| e.ok())
+            .filter_map(|e| {
+                let name = e.file_name().to_string_lossy().into_owned();
+                if name.starts_with('.') {
+                    return None;
+                }
+                let origin = fs::read_to_string(trash_root.join(format!(".{name}.origin")))
+                    .unwrap_or_else(|_| name.splitn(2, ' ').nth(1).unwrap_or(&name).to_string());
+                Some((name, origin))
+            })
+            .collect();
+        v.sort_by(|a, b| b.0.cmp(&a.0));
+        v
+    }
+
+    /// Restore a trashed item to its original location (or a free name next
+    /// to it). Returns the restored rel path.
+    pub fn restore(&mut self, trash_name: &str) -> io::Result<String> {
+        let trash_root = self.root.join(TRASH_DIR);
+        let src = trash_root.join(trash_name);
+        if sanitize_component(trash_name).as_deref() != Some(trash_name) || !src.exists() {
+            return Err(io::Error::new(io::ErrorKind::NotFound, "Not in trash"));
+        }
+        let origin_file = trash_root.join(format!(".{trash_name}.origin"));
+        let origin = fs::read_to_string(&origin_file)
+            .unwrap_or_else(|_| trash_name.splitn(2, ' ').nth(1).unwrap_or(trash_name).to_string());
+        let parent = parent_rel(&origin).to_string();
+        let file = origin.rsplit('/').next().unwrap_or(&origin).to_string();
+        let (stem, ext) = match file.strip_suffix(".md") {
+            Some(s) => (s.to_string(), Some(NOTE_EXT)),
+            None => (file.clone(), None),
+        };
+        // Recreate the parent folder if it was removed meanwhile.
+        fs::create_dir_all(self.abs(&parent)?)?;
+        let rel = self.unique_rel(&parent, &stem, ext)?;
+        fs::rename(&src, self.abs(&rel)?)?;
+        let _ = fs::remove_file(origin_file);
+        self.scan();
+        Ok(rel)
+    }
+
+    /// Permanently empty the trash. Returns the number of items removed.
+    pub fn empty_trash(&mut self) -> io::Result<usize> {
+        let trash_root = self.root.join(TRASH_DIR);
+        let Ok(rd) = fs::read_dir(&trash_root) else { return Ok(0) };
+        let mut n = 0;
+        for e in rd.filter_map(|e| e.ok()) {
+            let p = e.path();
+            let visible = !e.file_name().to_string_lossy().starts_with('.');
+            if p.is_dir() { fs::remove_dir_all(&p)? } else { fs::remove_file(&p)? }
+            if visible {
+                n += 1;
+            }
+        }
+        Ok(n)
+    }
+
+    /// Full-text search over every note, streaming one file at a time so memory
+    /// stays flat. Returns (rel, line number (1-based), line text) for up to
+    /// `limit` hits. `needle_lower` must be lowercase.
+    pub fn search(&self, needle_lower: &str, limit: usize) -> Vec<(String, usize, String)> {
+        let mut out = Vec::new();
+        if needle_lower.is_empty() {
+            return out;
+        }
+        for e in self.notes() {
+            if out.len() >= limit {
+                break;
+            }
+            if crate::model::contains_ci(&e.name, needle_lower) {
+                out.push((e.rel.clone(), 0, e.name.clone()));
+                continue;
+            }
+            let Ok(text) = self.read(&e.rel) else { continue };
+            for (i, line) in text.lines().enumerate() {
+                if crate::model::contains_ci(line, needle_lower) {
+                    let snippet: String = line.trim().chars().take(140).collect();
+                    out.push((e.rel.clone(), i + 1, snippet));
+                    break; // one hit per note keeps results scannable
+                }
+            }
+        }
+        out
+    }
+}
+
+fn parent_depth(parent: &str) -> usize {
+    if parent.is_empty() { 0 } else { parent.split('/').count() }
+}
+
+fn scan_dir(dir: &Path, rel_prefix: &str, depth: usize, out: &mut Vec<NoteEntry>) {
+    if depth > MAX_DEPTH {
+        return;
+    }
+    let Ok(rd) = fs::read_dir(dir) else { return };
+    let mut dirs: Vec<(String, Option<SystemTime>)> = Vec::new();
+    let mut notes: Vec<(String, Option<SystemTime>)> = Vec::new();
+    for e in rd.filter_map(|e| e.ok()) {
+        let name = e.file_name().to_string_lossy().into_owned();
+        if name.starts_with('.') {
+            continue; // hidden files, .trash, temp files
+        }
+        let Ok(ft) = e.file_type() else { continue };
+        let mtime = e.metadata().ok().and_then(|m| m.modified().ok());
+        if ft.is_dir() {
+            if name != "assets" {
+                dirs.push((name, mtime));
+            }
+        } else if ft.is_file() && name.to_ascii_lowercase().ends_with(".md") {
+            notes.push((name, mtime));
+        }
+    }
+    let key = |s: &String| s.to_lowercase();
+    dirs.sort_by_key(|d| key(&d.0));
+    notes.sort_by_key(|n| key(&n.0));
+    for (name, mtime) in dirs {
+        let rel = if rel_prefix.is_empty() { name.clone() } else { format!("{rel_prefix}/{name}") };
+        out.push(NoteEntry { rel: rel.clone(), name: name.clone(), is_dir: true, depth, modified: mtime });
+        scan_dir(&dir.join(&name), &rel, depth + 1, out);
+    }
+    for (name, mtime) in notes {
+        let rel = if rel_prefix.is_empty() { name.clone() } else { format!("{rel_prefix}/{name}") };
+        let stem = name.get(..name.len() - 3).unwrap_or(&name).to_string();
+        out.push(NoteEntry { rel, name: stem, is_dir: false, depth, modified: mtime });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn tmp(tag: &str) -> PathBuf {
+        let p = std::env::temp_dir().join(format!("tempo-notes-{tag}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&p);
+        fs::create_dir_all(&p).unwrap();
+        p
+    }
+
+    #[test]
+    fn sanitize() {
+        assert_eq!(sanitize_component("a/b:c").as_deref(), Some("a-b-c"));
+        assert_eq!(sanitize_component("  ..hidden  ").as_deref(), Some("hidden"));
+        assert_eq!(sanitize_component("..").as_deref(), None);
+        assert_eq!(sanitize_component("CON").as_deref(), Some("_CON"));
+        assert_eq!(sanitize_component("Lecture 1.").as_deref(), Some("Lecture 1"));
+        assert_eq!(sanitize_component("a\n\tb").as_deref(), Some("a b"));
+    }
+
+    #[test]
+    fn abs_rejects_escape() {
+        let s = NoteStore::new(PathBuf::from("/tmp/x"));
+        assert!(s.abs("../etc").is_err());
+        assert!(s.abs("a/../../b").is_err());
+        assert!(s.abs("CS 101/Intro.md").is_ok());
+    }
+
+    #[test]
+    fn lifecycle() {
+        let root = tmp("life");
+        let mut s = NoteStore::new(root.clone());
+        let nb = s.create_dir("", "CS 101").unwrap();
+        assert_eq!(nb, "CS 101");
+        let sec = s.create_dir(&nb, "Lectures").unwrap();
+        let n1 = s.create_note(&sec, "Intro", "# Intro\n").unwrap();
+        assert_eq!(n1, "CS 101/Lectures/Intro.md");
+        let n2 = s.create_note(&sec, "Intro", "").unwrap();
+        assert_eq!(n2, "CS 101/Lectures/Intro 2.md");
+        assert_eq!(s.notebooks().count(), 1);
+        assert_eq!(s.notes().count(), 2);
+
+        let mut open = s.open(&n1).unwrap();
+        assert!(!open.is_dirty());
+        open.text.push_str("hello\n");
+        assert!(open.is_dirty());
+        assert!(s.save(&mut open).unwrap());
+        assert!(!s.save(&mut open).unwrap());
+        assert_eq!(s.read(&n1).unwrap(), "# Intro\nhello\n");
+
+        let r = s.rename(&n2, "Second").unwrap();
+        assert_eq!(r, "CS 101/Lectures/Second.md");
+        assert!(s.rename(&r, "Intro").is_err());
+
+        let moved = s.move_to(&r, "CS 101").unwrap();
+        assert_eq!(moved, "CS 101/Second.md");
+        assert!(s.move_to("CS 101", "CS 101/Lectures").is_err());
+
+        let hits = s.search("hello", 10);
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].1, 2);
+
+        let t = s.trash(&moved).unwrap();
+        assert!(t.starts_with(".trash/"));
+        assert!(!s.exists(&moved));
+        let items = s.trash_items();
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].1, "CS 101/Second.md");
+        let back = s.restore(&items[0].0).unwrap();
+        assert_eq!(back, "CS 101/Second.md");
+        s.trash(&back).unwrap();
+        assert_eq!(s.empty_trash().unwrap(), 1);
+        assert!(s.trash_items().is_empty());
+        let _ = fs::remove_dir_all(root);
+    }
+}

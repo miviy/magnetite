@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Tempo
+Comment=Tasks, boards, Eisenhower matrix, calendar and Markdown notes
+Exec=tempo
+Terminal=false
+Categories=Office;ProjectManagement;Utility;
+Keywords=todo;tasks;notes;markdown;kanban;pomodoro;
+StartupWMClass=tempo

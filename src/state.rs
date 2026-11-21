@@ -1,0 +1,484 @@
+//! Shared application state handed to every view as `&mut AppState`.
+//!
+//! Views read and mutate the store directly; anything that needs
+//! confirmation or app-level handling goes through small request fields
+//! (`confirm`, `toasts`, `request_*`).
+
+use std::time::Instant;
+
+use chrono::{Duration, NaiveDate, NaiveDateTime};
+
+use crate::model::{self, Id, Priority, Settings, SortBy, Status, Task, TaskStore};
+use crate::notes::editor::EditorState;
+use crate::notes::store::{NoteStore, OpenNote};
+use crate::notes::ui::NotesUi;
+use crate::palette::Palette;
+use crate::pomodoro::Pomodoro;
+use crate::storage::Storage;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Section {
+    Tasks,
+    Notes,
+}
+
+/// Built-in smart lists.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Smart {
+    /// Due today or overdue (and not deferred).
+    Today,
+    /// Due within the next 7 days.
+    Upcoming,
+    /// Everything not done.
+    All,
+    /// Important or high priority.
+    Important,
+    /// No due date.
+    Someday,
+    /// Completed tasks.
+    Completed,
+}
+
+impl Smart {
+    pub const ALL: [Smart; 6] =
+        [Smart::Today, Smart::Upcoming, Smart::All, Smart::Important, Smart::Someday, Smart::Completed];
+    pub fn label(self) -> &'static str {
+        match self {
+            Smart::Today => "Today",
+            Smart::Upcoming => "Next 7 days",
+            Smart::All => "All tasks",
+            Smart::Important => "Important",
+            Smart::Someday => "Someday",
+            Smart::Completed => "Completed",
+        }
+    }
+    pub fn icon(self) -> &'static str {
+        match self {
+            Smart::Today => "☀",
+            Smart::Upcoming => "📅",
+            Smart::All => "☰",
+            Smart::Important => "★",
+            Smart::Someday => "☁",
+            Smart::Completed => "✔",
+        }
+    }
+}
+
+/// What the task area is showing.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Selection {
+    Smart(Smart),
+    List(Id),
+    /// All lists inside a folder.
+    Folder(Id),
+    Tag(String),
+}
+
+impl Default for Selection {
+    fn default() -> Self {
+        Selection::Smart(Smart::Today)
+    }
+}
+
+/// Transient notification shown in the bottom-right corner.
+#[derive(Clone, Debug)]
+pub struct Toast {
+    pub text: String,
+    pub kind: ToastKind,
+    pub created: Instant,
+    /// Optional undo payload: a deleted task that can be restored.
+    pub undo_task: Option<Task>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ToastKind {
+    Info,
+    Success,
+    Error,
+}
+
+/// Actions that need a yes/no confirmation dialog.
+#[derive(Clone, Debug)]
+pub enum ConfirmAction {
+    DeleteList(Id),
+    DeleteFolder(Id),
+    /// Delete a note or notes folder (moves it to the trash).
+    TrashNote(String),
+    EmptyNoteTrash,
+}
+
+#[derive(Clone, Debug)]
+pub struct Confirm {
+    pub title: String,
+    pub message: String,
+    pub confirm_label: String,
+    pub action: ConfirmAction,
+}
+
+/// Inline rename / create dialog for lists & folders (handled by app.rs).
+#[derive(Clone, Debug)]
+pub enum NameDialog {
+    NewList { folder: Option<Id> },
+    NewFolder,
+    RenameList(Id),
+    RenameFolder(Id),
+}
+
+pub struct AppState {
+    pub storage: Storage,
+    pub store: TaskStore,
+    pub settings: Settings,
+    pub settings_dirty: bool,
+
+    pub notes: NoteStore,
+    pub open_note: Option<OpenNote>,
+    pub editor: EditorState,
+    pub notes_ui: NotesUi,
+
+    pub section: Section,
+    pub selection: Selection,
+    /// Task shown in the detail panel.
+    pub selected_task: Option<Id>,
+    /// Text filter for the current task view.
+    pub filter: String,
+
+    pub toasts: Vec<Toast>,
+    pub confirm: Option<Confirm>,
+    pub name_dialog: Option<(NameDialog, String)>,
+    pub show_settings: bool,
+    pub show_shortcuts: bool,
+    /// Hide sidebar + detail panel (distraction-free writing / focus).
+    pub focus_mode: bool,
+    /// Request keyboard focus on the quick-add field next frame.
+    pub focus_quick_add: bool,
+    pub quick_add_text: String,
+
+    pub palette: Palette,
+    pub pomodoro: Pomodoro,
+    /// Tasks whose reminder fired and whose in-app alert is still showing.
+    pub reminder_alerts: Vec<Id>,
+
+    /// Refreshed every frame.
+    pub today: NaiveDate,
+    pub now: NaiveDateTime,
+    /// Last time data was flushed to disk.
+    pub last_save: Instant,
+}
+
+impl AppState {
+    pub fn new(storage: Storage) -> Self {
+        let _ = storage.ensure_dirs();
+        let settings = storage.load_settings();
+        let (mut store, load_err) = storage.load_tasks();
+        let mut toasts = Vec::new();
+        if let Some(e) = load_err {
+            toasts.push(Toast { text: e, kind: ToastKind::Error, created: Instant::now(), undo_task: None });
+        }
+        // Move old completed tasks out of memory into the archive file.
+        let archived = store.take_archivable(settings.auto_archive_days, model::now());
+        if !archived.is_empty() && storage.append_archive(&archived).is_err() {
+            // Archive write failed: keep them in memory rather than lose them.
+            store.tasks.extend(archived);
+            store.tasks.sort_by_key(|t| t.id);
+        }
+        let mut notes = NoteStore::new(storage.notes_root());
+        notes.scan();
+        Self {
+            storage,
+            store,
+            settings,
+            settings_dirty: false,
+            notes,
+            open_note: None,
+            editor: EditorState::default(),
+            notes_ui: NotesUi::default(),
+            section: Section::Tasks,
+            selection: Selection::default(),
+            selected_task: None,
+            filter: String::new(),
+            toasts,
+            confirm: None,
+            name_dialog: None,
+            show_settings: false,
+            show_shortcuts: false,
+            focus_mode: false,
+            focus_quick_add: false,
+            quick_add_text: String::new(),
+            palette: Palette::default(),
+            pomodoro: Pomodoro::default(),
+            reminder_alerts: Vec::new(),
+            today: model::today(),
+            now: model::now(),
+            last_save: Instant::now(),
+        }
+    }
+
+    // ----- toasts ------------------------------------------------------
+
+    pub fn toast(&mut self, text: impl Into<String>) {
+        self.push_toast(text.into(), ToastKind::Info, None);
+    }
+    pub fn toast_ok(&mut self, text: impl Into<String>) {
+        self.push_toast(text.into(), ToastKind::Success, None);
+    }
+    pub fn toast_err(&mut self, text: impl Into<String>) {
+        self.push_toast(text.into(), ToastKind::Error, None);
+    }
+    fn push_toast(&mut self, text: String, kind: ToastKind, undo_task: Option<Task>) {
+        // Keep at most a handful; collapse exact repeats.
+        self.toasts.retain(|t| t.text != text);
+        if self.toasts.len() >= 4 {
+            self.toasts.remove(0);
+        }
+        self.toasts.push(Toast { text, kind, created: Instant::now(), undo_task });
+    }
+
+    /// Delete a task, offering Undo in a toast.
+    pub fn delete_task_with_undo(&mut self, id: Id) {
+        if let Some(t) = self.store.delete_task(id) {
+            if self.selected_task == Some(id) {
+                self.selected_task = None;
+            }
+            let title = if t.title.chars().count() > 40 {
+                format!("{}…", t.title.chars().take(40).collect::<String>())
+            } else {
+                t.title.clone()
+            };
+            self.push_toast(format!("Deleted \u{201c}{title}\u{201d}"), ToastKind::Info, Some(t));
+        }
+    }
+
+    /// Re-insert a task removed by `delete_task_with_undo` (keeps its id).
+    pub fn undo_delete(&mut self, task: Task) {
+        if self.store.task(task.id).is_none() {
+            let mut t = task;
+            if self.store.list(t.list).is_none() {
+                t.list = self.store.inbox_id();
+            }
+            self.store.tasks.push(t);
+            self.store.dirty = true;
+        } else {
+            self.store.insert_task(task);
+        }
+    }
+
+    // ----- selection helpers ------------------------------------------
+
+    pub fn select_task(&mut self, id: Id) {
+        self.selected_task = Some(id);
+    }
+
+    /// List new tasks go into for the current selection.
+    pub fn default_list_for_selection(&self) -> Id {
+        match &self.selection {
+            Selection::List(id) if self.store.list(*id).is_some() => *id,
+            Selection::Folder(f) => self
+                .store
+                .lists_in(Some(*f))
+                .first()
+                .map(|l| l.id)
+                .unwrap_or_else(|| self.store.inbox_id()),
+            _ => self.store.inbox_id(),
+        }
+    }
+
+    pub fn selection_title(&self) -> String {
+        match &self.selection {
+            Selection::Smart(s) => s.label().to_string(),
+            Selection::List(id) => self.store.list(*id).map(|l| l.name.clone()).unwrap_or_else(|| "List".into()),
+            Selection::Folder(id) => {
+                self.store.folder(*id).map(|f| f.name.clone()).unwrap_or_else(|| "Folder".into())
+            }
+            Selection::Tag(t) => format!("#{t}"),
+        }
+    }
+
+    /// Fall back to Today if the selected list/folder no longer exists.
+    pub fn validate_selection(&mut self) {
+        let ok = match &self.selection {
+            Selection::List(id) => self.store.list(*id).is_some(),
+            Selection::Folder(id) => self.store.folder(*id).is_some(),
+            _ => true,
+        };
+        if !ok {
+            self.selection = Selection::default();
+        }
+        if self.selected_task.is_some_and(|id| self.store.task(id).is_none()) {
+            self.selected_task = None;
+        }
+    }
+
+    // ----- queries -----------------------------------------------------
+
+    /// Does `t` belong to the current selection (ignoring done-ness,
+    /// the text filter and sorting)?
+    pub fn in_selection(&self, t: &Task) -> bool {
+        let today = self.today;
+        match &self.selection {
+            Selection::Smart(Smart::Today) => {
+                !t.is_deferred(today) && t.due.is_some_and(|d| d <= today)
+                    || t.is_done() && t.completed.is_some_and(|c| c.date() == today)
+            }
+            Selection::Smart(Smart::Upcoming) => {
+                !t.is_deferred(today) && t.due.is_some_and(|d| d <= today + Duration::days(7))
+            }
+            Selection::Smart(Smart::All) => true,
+            Selection::Smart(Smart::Important) => t.is_important(),
+            Selection::Smart(Smart::Someday) => t.due.is_none(),
+            Selection::Smart(Smart::Completed) => t.is_done(),
+            Selection::List(id) => t.list == *id,
+            Selection::Folder(f) => self.store.list(t.list).is_some_and(|l| l.folder == Some(*f)),
+            Selection::Tag(tag) => t.tags.iter().any(|x| x.eq_ignore_ascii_case(tag)),
+        }
+    }
+
+    /// Ids of tasks for the current selection, filtered and sorted.
+    ///
+    /// * `include_done`: include completed tasks regardless of the
+    ///   "show completed" setting (Board/Matrix/Calendar decide themselves).
+    pub fn query(&self, include_done: bool) -> Vec<Id> {
+        let needle = self.filter.trim().to_lowercase();
+        let show_done = include_done
+            || self.settings.show_completed
+            || self.selection == Selection::Smart(Smart::Completed);
+        let today_sel = self.selection == Selection::Smart(Smart::Today);
+        let mut v: Vec<&Task> = self
+            .store
+            .tasks
+            .iter()
+            .filter(|t| self.in_selection(t))
+            .filter(|t| show_done || !t.is_done() || (today_sel && include_done))
+            .filter(|t| t.matches(&needle))
+            .collect();
+        sort_tasks(&mut v, self.settings.sort, &self.selection);
+        v.into_iter().map(|t| t.id).collect()
+    }
+
+    /// Open (not done) task counts for the sidebar badge.
+    pub fn count_for(&self, sel: &Selection) -> usize {
+        let today = self.today;
+        self.store
+            .tasks
+            .iter()
+            .filter(|t| !t.is_done())
+            .filter(|t| match sel {
+                Selection::Smart(Smart::Today) => !t.is_deferred(today) && t.due.is_some_and(|d| d <= today),
+                Selection::Smart(Smart::Upcoming) => {
+                    !t.is_deferred(today) && t.due.is_some_and(|d| d <= today + Duration::days(7))
+                }
+                Selection::Smart(Smart::All) => true,
+                Selection::Smart(Smart::Important) => t.is_important(),
+                Selection::Smart(Smart::Someday) => t.due.is_none(),
+                Selection::Smart(Smart::Completed) => false,
+                Selection::List(id) => t.list == *id,
+                Selection::Folder(f) => self.store.list(t.list).is_some_and(|l| l.folder == Some(*f)),
+                Selection::Tag(tag) => t.tags.iter().any(|x| x.eq_ignore_ascii_case(tag)),
+            })
+            .count()
+    }
+
+    pub fn overdue_count(&self) -> usize {
+        self.store.tasks.iter().filter(|t| t.is_overdue(self.now)).count()
+    }
+
+    /// Open a note in the editor, saving the current one first.
+    /// Returns false (and toasts) on failure.
+    pub fn open_note(&mut self, rel: &str) -> bool {
+        self.flush_note();
+        match self.notes.open(rel) {
+            Ok(n) => {
+                self.open_note = Some(n);
+                self.editor.on_note_opened();
+                self.section = Section::Notes;
+                true
+            }
+            Err(e) => {
+                self.toast_err(format!("Could not open note: {e}"));
+                false
+            }
+        }
+    }
+
+    /// Save the open note if it has unsaved changes.
+    pub fn flush_note(&mut self) {
+        if let Some(n) = self.open_note.as_mut() {
+            if n.is_dirty() {
+                if let Err(e) = self.notes.save(n) {
+                    let msg = format!("Could not save note: {e}");
+                    self.toast_err(msg);
+                }
+            }
+        }
+    }
+
+    /// Persist everything that is dirty. Errors become toasts.
+    pub fn save_all(&mut self) {
+        if let Err(e) = self.storage.save_tasks(&mut self.store) {
+            self.toast_err(format!("Could not save tasks: {e}"));
+        }
+        if self.settings_dirty {
+            match self.storage.save_settings(&self.settings) {
+                Ok(()) => self.settings_dirty = false,
+                Err(e) => self.toast_err(format!("Could not save settings: {e}")),
+            }
+        }
+        self.flush_note();
+        self.last_save = Instant::now();
+    }
+}
+
+/// Sort helper shared by views.
+pub fn sort_tasks(v: &mut [&Task], sort: SortBy, sel: &Selection) {
+    // Smart date lists read best sorted by date unless the user chose otherwise.
+    let sort = match (sort, sel) {
+        (SortBy::Manual, Selection::Smart(Smart::Today | Smart::Upcoming)) => SortBy::Due,
+        (s, _) => s,
+    };
+    match sort {
+        SortBy::Manual => v.sort_by_key(|t| (t.is_done(), t.list, t.order, t.id)),
+        SortBy::Due => v.sort_by(|a, b| {
+            a.is_done()
+                .cmp(&b.is_done())
+                .then_with(|| match (a.due_datetime(), b.due_datetime()) {
+                    (Some(x), Some(y)) => x.cmp(&y),
+                    (Some(_), None) => std::cmp::Ordering::Less,
+                    (None, Some(_)) => std::cmp::Ordering::Greater,
+                    (None, None) => std::cmp::Ordering::Equal,
+                })
+                .then_with(|| b.priority.cmp(&a.priority))
+                .then_with(|| a.order.cmp(&b.order))
+        }),
+        SortBy::Priority => v.sort_by(|a, b| {
+            a.is_done()
+                .cmp(&b.is_done())
+                .then_with(|| b.priority.cmp(&a.priority))
+                .then_with(|| b.important.cmp(&a.important))
+                .then_with(|| match (a.due, b.due) {
+                    (Some(x), Some(y)) => x.cmp(&y),
+                    (Some(_), None) => std::cmp::Ordering::Less,
+                    (None, Some(_)) => std::cmp::Ordering::Greater,
+                    (None, None) => std::cmp::Ordering::Equal,
+                })
+                .then_with(|| a.order.cmp(&b.order))
+        }),
+        SortBy::Title => {
+            v.sort_by_cached_key(|t| (t.is_done(), t.title.to_lowercase()));
+        }
+        SortBy::Created => v.sort_by(|a, b| a.is_done().cmp(&b.is_done()).then_with(|| b.created.cmp(&a.created))),
+    }
+}
+
+/// Convenience: is the status a "done" column.
+pub fn is_done_status(s: Status) -> bool {
+    s == Status::Done
+}
+
+/// Priority ordering helper used by several views.
+pub fn priority_rank(p: Priority) -> u8 {
+    match p {
+        Priority::High => 0,
+        Priority::Medium => 1,
+        Priority::Low => 2,
+        Priority::None => 3,
+    }
+}
