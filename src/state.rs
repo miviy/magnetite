@@ -384,7 +384,7 @@ impl AppState {
     /// Open a note in the editor, saving the current one first.
     /// Returns false (and toasts) on failure.
     pub fn open_note(&mut self, rel: &str) -> bool {
-        self.flush_note();
+        if !self.flush_note() { return false; }
         match self.notes.open(rel) {
             Ok(n) => {
                 self.open_note = Some(n);
@@ -400,31 +400,45 @@ impl AppState {
     }
 
     /// Save the open note if it has unsaved changes.
-    pub fn flush_note(&mut self) {
-        if let Some(n) = self.open_note.as_mut() {
-            if n.is_dirty() {
-                if let Err(e) = self.notes.save(n) {
-                    let msg = format!("Could not save note: {e}");
-                    self.toast_err(msg);
-                }
+    pub fn flush_note(&mut self) -> bool {
+        let Some(note) = self.open_note.as_mut() else { return true };
+        match self.notes.save(note) {
+            Ok(Some(backup)) => {
+                self.notes.scan();
+                self.toast(format!("Saved note. External edits were kept in {backup}"));
+                true
+            }
+            Ok(None) => true,
+            Err(e) => {
+                self.toast_err(format!("Could not save note: {e}"));
+                false
             }
         }
     }
 
-    /// Persist everything that is dirty. Errors become toasts.
-    pub fn save_all(&mut self) {
+    pub fn save_all(&mut self) -> bool {
+        let mut saved = true;
         if let Err(e) = self.storage.save_tasks(&mut self.store) {
             self.toast_err(format!("Could not save tasks: {e}"));
+            saved = false;
         }
         if self.settings_dirty {
             match self.storage.save_settings(&self.settings) {
                 Ok(()) => self.settings_dirty = false,
-                Err(e) => self.toast_err(format!("Could not save settings: {e}")),
+                Err(e) => {
+                    self.toast_err(format!("Could not save settings: {e}"));
+                    saved = false;
+                }
             }
         }
-        self.flush_note();
-        self.last_save = Instant::now();
+        if self.flush_note() && saved {
+            self.last_save = Instant::now();
+            true
+        } else {
+            false
+        }
     }
+
 }
 
 /// Sort helper shared by views.

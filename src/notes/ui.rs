@@ -1,26 +1,3330 @@
-//! Notes sidebar tree and note page (STUB: to be implemented).
-use eframe::egui;
-use crate::state::AppState;
+//! Notes sidebar tree and note page.
+//!
+//! * [`sidebar`]: filter box, the "new" menu, the notebook / section / note
+//!   tree (virtualised rows, inline rename, context menus, drag & drop moves)
+//!   and the trash.
+//! * [`central`]: the notes home page when no note is open, otherwise the note
+//!   page: breadcrumb, title (renaming it renames the file), outline, the
+//!   editor and a status footer.
+//!
+//! Everything shown is derived from `st.notes.entries` (names + mtimes only).
+//! Per-frame work is limited to the visible rows; derived lists (filter
+//! matches, recent notes, outline) are cached and rebuilt only when the data
+//! they come from changes. UI code never touches the filesystem directly
+//! except through `NoteStore`, and every error becomes a toast.
 
-#[derive(Default)]
-pub struct NotesUi {
-    /// Set by the global Cmd+Shift+N shortcut: create a new note.
-    pub request_new_note: bool,
+use std::collections::HashSet;
+use std::path::Path;
+use std::process::{Child, Command, Stdio};
+use std::time::{Duration, Instant, SystemTime};
+
+use chrono::{Datelike, NaiveDate, NaiveDateTime};
+use eframe::egui::{
+    self,
+    text::{CCursor, CCursorRange, LayoutJob, TextWrapping},
+    Align, Align2, Color32, FontId, Key, Layout, Margin, Modifiers, Pos2, Rect, RichText, Sense, Stroke, TextFormat,
+    UiBuilder,
+};
+
+use crate::model::contains_ci;
+use crate::notes::store::{parent_rel, sanitize_component, NoteEntry, OpenNote, MAX_DEPTH};
+use crate::state::{AppState, Confirm, ConfirmAction};
+use crate::theme::{self, Palette};
+
+/// Rescan the notes folder at most this often (while visible and focused).
+const RESCAN_EVERY: Duration = Duration::from_secs(5);
+/// Height of a tree row (all rows are equal so the tree can be virtualised).
+const ROW_H: f32 = 24.0;
+/// Horizontal indent per tree level.
+const INDENT: f32 = 14.0;
+const OUTLINE_ROW_H: f32 = 22.0;
+const RECENT_COUNT: usize = 12;
+/// The outline panel is only shown when the note area is at least this wide.
+const OUTLINE_MIN_WIDTH: f32 = 900.0;
+const UNTITLED: &str = "Untitled";
+const DAILY_NOTEBOOK: &str = "Daily";
+const DEFAULT_NOTEBOOK: &str = "Notes";
+/// Longest name a file may get (matches `store::sanitize_component`).
+const NAME_LIMIT: usize = 120;
+const TITLE_ID: &str = "notes_title_edit";
+const RENAME_ID: &str = "notes_tree_rename";
+const NEW_FOLDER_ID: &str = "notes_new_folder";
+/// Link targets with these extensions are attachments, opened with the
+/// system's default app instead of being treated as notes.
+const FILE_EXTS: &[&str] = &[
+    "png", "jpg", "jpeg", "gif", "svg", "webp", "bmp", "pdf", "txt", "csv", "json", "html", "htm", "doc", "docx",
+    "xls", "xlsx", "ppt", "pptx", "odt", "zip", "mp3", "mp4", "mov", "wav", "m4a",
+];
+
+// ---------------------------------------------------------------------------
+// Public types
+// ---------------------------------------------------------------------------
+
+/// Drag-and-drop payload for a note or folder: its path relative to the
+/// notes root.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NoteDrag(pub String);
+
+/// Starter content for new notes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Template {
+    Lecture,
+    Meeting,
+    WeeklyReview,
+    Blank,
 }
 
-pub fn sidebar(ui: &mut egui::Ui, st: &mut AppState) {
-    let entries: Vec<_> = st.notes.entries.iter().filter(|e| !e.is_dir).map(|e| e.rel.clone()).collect();
-    for rel in entries {
-        if ui.selectable_label(st.open_note.as_ref().is_some_and(|n| n.rel == rel), &rel).clicked() {
-            st.open_note(&rel);
+impl Template {
+    pub const ALL: [Template; 4] = [Template::Lecture, Template::Meeting, Template::WeeklyReview, Template::Blank];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Template::Lecture => "Lecture notes",
+            Template::Meeting => "Meeting notes",
+            Template::WeeklyReview => "Weekly review",
+            Template::Blank => "Blank note",
+        }
+    }
+
+    fn icon(self) -> &'static str {
+        match self {
+            Template::Lecture => "🎓",
+            Template::Meeting => "👥",
+            Template::WeeklyReview => "📆",
+            Template::Blank => "📄",
+        }
+    }
+
+    fn hint(self) -> &'static str {
+        match self {
+            Template::Lecture => "Course, date, key ideas, notes, questions and a summary",
+            Template::Meeting => "Attendees, agenda, notes, decisions and action items",
+            Template::WeeklyReview => "Wins, challenges, lessons and next week's plan",
+            Template::Blank => "An empty note",
         }
     }
 }
 
+/// How the title field should take focus on the next frame.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum TitleFocus {
+    #[default]
+    None,
+    /// Focus with the whole title selected (typing replaces it).
+    SelectAll,
+    /// Focus with the cursor at the end.
+    End,
+}
+
+/// Inline rename of a tree item.
+struct Rename {
+    rel: String,
+    /// Name before editing (file stem / folder name).
+    orig: String,
+    buf: String,
+    focus: bool,
+}
+
+/// Inline "new notebook / section" name prompt.
+struct NewFolder {
+    /// Parent folder ("" = top level, i.e. a new notebook).
+    parent: String,
+    buf: String,
+    focus: bool,
+    /// Shown in the sidebar (true) or on the notes home page (false).
+    in_sidebar: bool,
+}
+
+/// Identifies one state of `st.notes.entries` (every scan replaces them).
+type ScanKey = (Option<Instant>, usize);
+
+#[derive(Default)]
+struct OutlineCache {
+    valid: bool,
+    stale: bool,
+    rel: String,
+    len: usize,
+    hash: u64,
+    items: Vec<(u8, String, usize)>,
+}
+
+#[derive(Default)]
+struct HomeCache {
+    key: Option<ScanKey>,
+    /// Indices into `entries` of the most recently modified notes.
+    recent: Vec<usize>,
+    /// (index of notebook entry, number of notes inside).
+    notebooks: Vec<(usize, usize)>,
+}
+
+/// UI state of the notes section (lives in `AppState::notes_ui`).
+pub struct NotesUi {
+    /// Set by the global Cmd+Shift+N shortcut: create a new note.
+    pub request_new_note: bool,
+    /// Expanded folders (rel paths).
+    expanded: HashSet<String>,
+    /// Folder new notes go into (last opened note's folder or clicked folder).
+    current_folder: Option<String>,
+    rename: Option<Rename>,
+    new_folder: Option<NewFolder>,
+    filter: String,
+    filter_dirty: bool,
+    filter_key: ScanKey,
+    filter_mask: Vec<bool>,
+    /// Reused buffer: entry indices of the visible tree rows.
+    rows: Vec<usize>,
+    show_trash: bool,
+    /// Cached `NoteStore::trash_items()` (reads the disk, so not every frame).
+    trash: Option<Vec<(String, String)>>,
+    show_outline: bool,
+    outline: OutlineCache,
+    title_buf: String,
+    /// Rel path of the note `title_buf` belongs to.
+    title_for: Option<String>,
+    title_focus: TitleFocus,
+    last_rescan: Option<Instant>,
+    last_pass: Option<u64>,
+    was_focused: bool,
+    confirm_was_open: bool,
+    /// Open note whose ancestors were last auto-expanded.
+    revealed_for: Option<String>,
+    /// Scroll the tree so this rel is visible (one-shot).
+    scroll_to: Option<String>,
+    /// (rel, disk mtime) we already warned about (external change / deletion).
+    conflict_warned: Option<(String, Option<SystemTime>)>,
+    home: HomeCache,
+    /// Measured height of the sidebar's bottom area (trash), last frame.
+    bottom_h: f32,
+    /// Tree scroll offset and viewport height, last frame.
+    tree_scroll: (f32, f32),
+    /// File-manager processes we launched; reaped without blocking.
+    children: Vec<Child>,
+}
+
+impl Default for NotesUi {
+    fn default() -> Self {
+        Self {
+            request_new_note: false,
+            expanded: HashSet::new(),
+            current_folder: None,
+            rename: None,
+            new_folder: None,
+            filter: String::new(),
+            filter_dirty: true,
+            filter_key: (None, 0),
+            filter_mask: Vec::new(),
+            rows: Vec::new(),
+            show_trash: false,
+            trash: None,
+            show_outline: true,
+            outline: OutlineCache::default(),
+            title_buf: String::new(),
+            title_for: None,
+            title_focus: TitleFocus::None,
+            last_rescan: None,
+            last_pass: None,
+            was_focused: true,
+            confirm_was_open: false,
+            revealed_for: None,
+            scroll_to: None,
+            conflict_warned: None,
+            home: HomeCache::default(),
+            bottom_h: 34.0,
+            tree_scroll: (0.0, 0.0),
+            children: Vec::new(),
+        }
+    }
+}
+
+/// Deferred UI actions: widgets record what the user asked for, and the
+/// actions run after drawing, when `AppState` can be borrowed freely.
+enum Action {
+    Open(String),
+    ToggleDir(String),
+    RevealDir(String),
+    StartRename(String, String),
+    CommitRename,
+    CancelRename,
+    PromptNotebook { in_sidebar: bool },
+    PromptSection(Option<String>),
+    CommitNewFolder,
+    CancelNewFolder,
+    NewNote(Option<String>),
+    Template(Template),
+    Daily,
+    MoveTo(String, String),
+    Reveal(String),
+    CopyPath(String),
+    CreateTask(String),
+    Delete(String),
+    Restore(String),
+    EmptyTrash,
+    ToggleTrash,
+    OpenFirstMatch,
+    OpenRoot,
+    CommitTitle,
+    FocusTitle,
+    CloseNote,
+    CopyMarkdown,
+    ToggleOutline,
+    ToggleReading,
+    JumpTo(usize),
+    Link(String),
+}
+
+// ---------------------------------------------------------------------------
+// Entry points
+// ---------------------------------------------------------------------------
+
+/// The notes sidebar: filter, "new" menu, tree and trash.
+pub fn sidebar(ui: &mut egui::Ui, st: &mut AppState) {
+    tick(ui, st);
+    let pal = theme::palette(ui, &st.settings);
+    let mut actions: Vec<Action> = Vec::new();
+
+    ui.add_space(4.0);
+    sidebar_header(ui, st, &mut actions);
+    ui.add_space(2.0);
+
+    // Tree on top, trash pinned to the bottom. The bottom area's height is
+    // measured each frame; if it changes we redo the pass (no visible jump).
+    let full = ui.available_rect_before_wrap();
+    let bottom_h = st.notes_ui.bottom_h.clamp(0.0, (full.height() * 0.75).max(0.0));
+    let split_y = (full.bottom() - bottom_h).max(full.top());
+    let tree_rect = Rect::from_min_max(full.min, egui::pos2(full.right(), split_y));
+    let bottom_rect = Rect::from_min_max(egui::pos2(full.left(), split_y), full.max);
+
+    ui.scope_builder(UiBuilder::new().max_rect(tree_rect).id_salt("notes_tree_area"), |ui| {
+        tree_area(ui, st, &pal, &mut actions);
+    });
+    let used = ui
+        .scope_builder(UiBuilder::new().max_rect(bottom_rect).id_salt("notes_bottom_area"), |ui| {
+            bottom_area(ui, st, &pal, &mut actions);
+        })
+        .response
+        .rect
+        .height();
+    if (used - st.notes_ui.bottom_h).abs() > 0.5 {
+        st.notes_ui.bottom_h = used;
+        ui.ctx().request_discard("notes sidebar layout");
+    }
+
+    drag_ghost(ui, st, &pal);
+    apply_all(ui, st, actions);
+}
+
+/// The notes main area: home page or the open note.
 pub fn central(ui: &mut egui::Ui, st: &mut AppState) {
-    if let Some(note) = st.open_note.as_mut() {
-        crate::notes::editor::show(ui, note, &mut st.editor, &st.settings);
+    tick(ui, st);
+    // The sidebar (drawn first) may have opened another note this pass.
+    sync_open_note(st);
+    if st.open_note.is_some() {
+        note_page(ui, st);
     } else {
-        ui.label("Select or create a note");
+        home_page(ui, st);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Per-frame housekeeping
+// ---------------------------------------------------------------------------
+
+/// Runs once per pass (from whichever of `sidebar` / `central` comes first;
+/// the sidebar is hidden in focus mode).
+fn tick(ui: &egui::Ui, st: &mut AppState) {
+    let ctx = ui.ctx();
+    let pass = ctx.cumulative_pass_nr();
+    if st.notes_ui.last_pass == Some(pass) {
+        return;
+    }
+    st.notes_ui.last_pass = Some(pass);
+
+    // Reap finished helper processes (file manager launches) without blocking.
+    st.notes_ui.children.retain_mut(|c| matches!(c.try_wait(), Ok(None)));
+
+    // A confirmation dialog just closed: the trash may have changed.
+    let confirm_open = st.confirm.is_some();
+    if st.notes_ui.confirm_was_open && !confirm_open {
+        st.notes_ui.trash = None;
+    }
+    st.notes_ui.confirm_was_open = confirm_open;
+
+    // Cheap periodic rescan to pick up external changes; immediately when
+    // the window regains focus (e.g. after editing a file elsewhere).
+    let focused = ctx.input(|i| i.focused);
+    let regained = focused && !st.notes_ui.was_focused;
+    st.notes_ui.was_focused = focused;
+    let last = match (st.notes.last_scan, st.notes_ui.last_rescan) {
+        (Some(a), Some(b)) => Some(a.max(b)),
+        (a, b) => a.or(b),
+    };
+    let due = last.is_none_or(|t| t.elapsed() >= RESCAN_EVERY);
+    if regained || (focused && due) {
+        rescan(st, regained);
+    }
+
+    if std::mem::take(&mut st.notes_ui.request_new_note) {
+        new_note(st, None, UNTITLED, "", TitleFocus::SelectAll);
+    }
+
+    sync_open_note(st);
+}
+
+fn rescan(st: &mut AppState, refresh_trash: bool) {
+    st.notes.scan();
+    st.notes_ui.last_rescan = Some(Instant::now());
+    if refresh_trash {
+        st.notes_ui.trash = None;
+    }
+    let entries = &st.notes.entries;
+    let nui = &mut st.notes_ui;
+    nui.expanded.retain(|k| entries.iter().any(|e| e.is_dir && e.rel == *k));
+    // Drop inline edits whose item disappeared (deleted / moved elsewhere).
+    if nui.rename.as_ref().is_some_and(|r| !entries.iter().any(|e| e.rel == r.rel)) {
+        nui.rename = None;
+    }
+    if nui.new_folder.as_ref().is_some_and(|f| !f.parent.is_empty() && !is_dir(entries, &f.parent)) {
+        nui.new_folder = None;
+    }
+    if nui.current_folder.as_deref().is_some_and(|f| !is_dir(entries, f)) {
+        nui.current_folder = None;
+    }
+    check_external_change(st);
+}
+
+/// Detect edits made to the open note by other programs.
+fn check_external_change(st: &mut AppState) {
+    let Some(note) = st.open_note.as_ref() else { return };
+    let disk = st.notes.mtime(&note.rel);
+    if disk == note.disk_mtime {
+        return;
+    }
+    let rel = note.rel.clone();
+    let title = note.title().to_string();
+    let key = Some((rel.clone(), disk));
+    if disk.is_none() {
+        // Deleted or moved by another program: keep the text (an edit saves it again).
+        if st.notes_ui.conflict_warned != key {
+            st.notes_ui.conflict_warned = key;
+            st.toast(format!("\u{201c}{title}\u{201d} was removed from disk. Your text is still open; editing it saves it again."));
+        }
+        return;
+    }
+    let dirty = note.is_dirty();
+    if dirty && st.notes_ui.conflict_warned == key {
+        return;
+    }
+    let disk_note = match st.notes.open(&rel) {
+        Ok(n) => n,
+        Err(_) => return, // unreadable right now; try again next rescan
+    };
+    let Some(note) = st.open_note.as_mut() else { return };
+    if disk_note.saved_hash == note.saved_hash {
+        // Only touched (e.g. by a sync tool): content is what we have.
+        note.disk_mtime = disk_note.disk_mtime;
+    } else if !dirty {
+        st.open_note = Some(disk_note);
+        st.editor.on_note_opened();
+        st.notes_ui.outline.stale = true;
+    } else {
+        st.notes_ui.conflict_warned = key;
+        st.toast_err(format!("\u{201c}{title}\u{201d} changed on disk; both versions will be kept when you save"));
+    }
+}
+
+/// Keep tree expansion, current folder and the title buffer in step with the
+/// open note (which can also be changed by the palette, links, etc.).
+fn sync_open_note(st: &mut AppState) {
+    let nui = &mut st.notes_ui;
+    let Some(note) = st.open_note.as_ref() else {
+        nui.revealed_for = None;
+        nui.title_for = None;
+        return;
+    };
+    if nui.revealed_for.as_deref() != Some(note.rel.as_str()) {
+        for a in ancestors(&note.rel) {
+            if !nui.expanded.contains(a) {
+                nui.expanded.insert(a.to_string());
+            }
+        }
+        let parent = parent_rel(&note.rel);
+        if !parent.is_empty() {
+            nui.current_folder = Some(parent.to_string());
+        }
+        nui.scroll_to = Some(note.rel.clone());
+        nui.revealed_for = Some(note.rel.clone());
+    }
+    if nui.title_for.as_deref() != Some(note.rel.as_str()) {
+        nui.title_buf.clear();
+        nui.title_buf.push_str(note.title());
+        nui.title_for = Some(note.rel.clone());
+    }
+}
+
+fn scan_key(st: &AppState) -> ScanKey {
+    (st.notes.last_scan, st.notes.entries.len())
+}
+
+// ---------------------------------------------------------------------------
+// Sidebar
+// ---------------------------------------------------------------------------
+
+fn sidebar_header(ui: &mut egui::Ui, st: &mut AppState, actions: &mut Vec<Action>) {
+    ui.horizontal(|ui| {
+        let menu_w = 30.0;
+        let w = (ui.available_width() - menu_w - ui.spacing().item_spacing.x).max(40.0);
+        let nui = &mut st.notes_ui;
+        let r = ui.add(
+            egui::TextEdit::singleline(&mut nui.filter)
+                .hint_text("🔍 Filter notes…")
+                .desired_width(w)
+                .char_limit(200),
+        );
+        if r.changed() {
+            nui.filter_dirty = true;
+        }
+        if r.lost_focus() {
+            if ui.input(|i| i.key_pressed(Key::Escape)) {
+                nui.filter.clear();
+                nui.filter_dirty = true;
+            } else if ui.input(|i| i.key_pressed(Key::Enter)) && !nui.filter.trim().is_empty() {
+                actions.push(Action::OpenFirstMatch);
+            }
+        }
+        r.on_hover_text("Show only notes whose name contains this text (Enter opens the first match, Esc clears)");
+        ui.menu_button(RichText::new("➕").size(14.0), |ui| new_menu(ui, actions))
+            .response
+            .on_hover_text("New note, notebook, section, daily note or template");
+    });
+}
+
+fn new_menu(ui: &mut egui::Ui, actions: &mut Vec<Action>) {
+    ui.set_min_width(220.0);
+    let shortcut = crate::app::shortcut_text(ui.ctx(), "Shift+N");
+    if ui.add(egui::Button::new("📄  New note").shortcut_text(shortcut)).clicked() {
+        actions.push(Action::NewNote(None));
+        ui.close();
+    }
+    if ui.button("📓  New notebook…").on_hover_text("A top-level folder, e.g. one per class").clicked() {
+        actions.push(Action::PromptNotebook { in_sidebar: true });
+        ui.close();
+    }
+    if ui.button("📁  New section…").on_hover_text("A folder inside the current notebook").clicked() {
+        actions.push(Action::PromptSection(None));
+        ui.close();
+    }
+    ui.separator();
+    if ui.button("📅  Today's daily note").on_hover_text("Opens (or creates) today's note in \u{201c}Daily\u{201d}").clicked() {
+        actions.push(Action::Daily);
+        ui.close();
+    }
+    ui.menu_button("📑  From template", |ui| template_items(ui, actions));
+}
+
+fn template_items(ui: &mut egui::Ui, actions: &mut Vec<Action>) {
+    for t in Template::ALL {
+        if ui.button(format!("{}  {}", t.icon(), t.label())).on_hover_text(t.hint()).clicked() {
+            actions.push(Action::Template(t));
+            ui.close();
+        }
+    }
+}
+
+fn tree_area(ui: &mut egui::Ui, st: &mut AppState, pal: &Palette, actions: &mut Vec<Action>) {
+    if st.notes_ui.new_folder.as_ref().is_some_and(|n| n.in_sidebar) {
+        new_folder_prompt(ui, st, pal, actions);
+    }
+
+    if st.notes.entries.is_empty() {
+        empty_tree(ui, pal, actions);
+        return;
+    }
+
+    let key = scan_key(st);
+    let filtering = !st.notes_ui.filter.trim().is_empty();
+    let entries = &st.notes.entries;
+    let nui = &mut st.notes_ui;
+    if filtering && (nui.filter_dirty || nui.filter_key != key) {
+        let needle = nui.filter.trim().to_lowercase();
+        nui.filter_mask = filter_mask(entries, &needle);
+        nui.filter_key = key;
+        nui.filter_dirty = false;
+    }
+    let mut rows = std::mem::take(&mut nui.rows);
+    visible_rows(entries, &nui.expanded, filtering.then_some(nui.filter_mask.as_slice()), &mut rows);
+
+    if rows.is_empty() {
+        ui.add_space(12.0);
+        ui.vertical_centered(|ui| {
+            ui.label(RichText::new(format!("No notes match \u{201c}{}\u{201d}", nui.filter.trim())).color(pal.muted));
+        });
+        nui.rows = rows;
+        return;
+    }
+
+    // One-shot scroll so a newly opened / created item is visible.
+    let row_step = ROW_H + ui.spacing().item_spacing.y;
+    let mut area = egui::ScrollArea::vertical().id_salt("notes_tree").auto_shrink([false, false]);
+    if let Some(target) = nui.scroll_to.take() {
+        let (off, view) = nui.tree_scroll;
+        if view <= 0.0 {
+            nui.scroll_to = Some(target); // not laid out yet: try next frame
+        } else if let Some(pos) = rows.iter().position(|&i| entries.get(i).is_some_and(|e| e.rel == target)) {
+            let y = pos as f32 * row_step;
+            if y < off || y + ROW_H > off + view {
+                area = area.vertical_scroll_offset((y - view / 2.0 + ROW_H / 2.0).max(0.0));
+            }
+        }
+    }
+
+    let rc = RowCtx {
+        entries,
+        root: &st.notes.root,
+        expanded: &nui.expanded,
+        current: nui.current_folder.as_deref(),
+        open_rel: st.open_note.as_ref().map(|n| n.rel.as_str()),
+        pal,
+        filtering,
+        dragging: egui::DragAndDrop::has_payload_of_type::<NoteDrag>(ui.ctx()),
+        now: SystemTime::now(),
+    };
+    let rename = &mut nui.rename;
+    let (off, view) = nui.tree_scroll;
+    let content_h = rows.len() as f32 * row_step;
+    let out = area.show_rows(ui, ROW_H, rows.len(), |ui, range| {
+        for r in range {
+            if let Some(e) = rows.get(r).and_then(|&i| entries.get(i)) {
+                tree_row(ui, e, &rc, rename, actions);
+            }
+        }
+        if rc.dragging {
+            drag_autoscroll(ui, off, view, content_h);
+        }
+    });
+    nui.tree_scroll = (out.state.offset.y, out.inner_rect.height());
+    nui.rows = rows;
+}
+
+fn empty_tree(ui: &mut egui::Ui, pal: &Palette, actions: &mut Vec<Action>) {
+    ui.add_space(24.0);
+    ui.vertical_centered(|ui| {
+        ui.label(RichText::new("📓").size(28.0).color(pal.muted));
+        ui.add_space(4.0);
+        ui.label(RichText::new("No notebooks yet").strong());
+        ui.label(RichText::new("Create one for each class, e.g. \u{2018}CS 101\u{2019}.").small().color(pal.muted));
+        ui.add_space(8.0);
+        if ui.button("📓  New notebook").clicked() {
+            actions.push(Action::PromptNotebook { in_sidebar: true });
+        }
+    });
+}
+
+/// Shared, read-only data for drawing tree rows.
+struct RowCtx<'a> {
+    entries: &'a [NoteEntry],
+    /// Notes root (for full paths in tooltips).
+    root: &'a Path,
+    expanded: &'a HashSet<String>,
+    current: Option<&'a str>,
+    open_rel: Option<&'a str>,
+    pal: &'a Palette,
+    filtering: bool,
+    dragging: bool,
+    now: SystemTime,
+}
+
+fn entry_icon(e: &NoteEntry, expanded: bool) -> &'static str {
+    match (e.is_dir, e.depth == 0, expanded) {
+        (true, true, _) => "📓",
+        (true, false, true) => "📂",
+        (true, false, false) => "📁",
+        (false, _, _) => "📄",
+    }
+}
+
+fn tree_row(ui: &mut egui::Ui, e: &NoteEntry, rc: &RowCtx, rename: &mut Option<Rename>, actions: &mut Vec<Action>) {
+    let width = ui.available_width();
+    let indent_x = 6.0 + e.depth as f32 * INDENT;
+    let is_notebook = e.is_dir && e.depth == 0;
+    let expanded = e.is_dir && (rc.filtering || rc.expanded.contains(&e.rel));
+
+    // Inline rename: a text field in place of the label.
+    if let Some(r) = rename.as_mut().filter(|r| r.rel == e.rel) {
+        let (rect, _) = ui.allocate_exact_size(egui::vec2(width, ROW_H), Sense::hover());
+        let icon_x = rect.left() + indent_x + 14.0;
+        ui.painter().text(
+            egui::pos2(icon_x + 8.0, rect.center().y),
+            Align2::CENTER_CENTER,
+            entry_icon(e, expanded),
+            FontId::proportional(13.0),
+            rc.pal.muted,
+        );
+        let edit_rect = Rect::from_min_max(
+            egui::pos2(icon_x + 20.0, rect.top() + 1.0),
+            egui::pos2((rect.right() - 4.0).max(icon_x + 60.0), rect.bottom() - 1.0),
+        );
+        let id = egui::Id::new(RENAME_ID);
+        if r.focus {
+            focus_text_edit(ui.ctx(), id, &r.buf, true);
+            r.focus = false;
+        }
+        // `place` (not `put`): the row is already allocated, so the cursor must not move.
+        let resp = ui.place(
+            edit_rect,
+            egui::TextEdit::singleline(&mut r.buf).id(id).char_limit(NAME_LIMIT).desired_width(edit_rect.width()),
+        );
+        if resp.lost_focus() {
+            if ui.input(|i| i.key_pressed(Key::Escape)) {
+                actions.push(Action::CancelRename);
+            } else {
+                actions.push(Action::CommitRename);
+            }
+        } else if !resp.has_focus() {
+            // Focus went elsewhere without us seeing it (e.g. scrolled away).
+            actions.push(Action::CancelRename);
+        }
+        return;
+    }
+
+    let (rect, resp) = ui.allocate_exact_size(egui::vec2(width, ROW_H), Sense::click_and_drag());
+    let is_open = !e.is_dir && rc.open_rel == Some(e.rel.as_str());
+    let is_current = e.is_dir && rc.current == Some(e.rel.as_str());
+
+    // Drag source: sections and notes (notebooks stay put).
+    if !is_notebook && resp.drag_started() {
+        resp.dnd_set_drag_payload(NoteDrag(e.rel.clone()));
+    }
+
+    // Drop target: a folder, or a note's folder.
+    let mut drop_hover = false;
+    if rc.dragging {
+        let dest: &str = if e.is_dir { &e.rel } else { parent_rel(&e.rel) };
+        if let Some(p) = resp.dnd_hover_payload::<NoteDrag>() {
+            drop_hover = can_move(rc.entries, &p.0, dest);
+        }
+        if let Some(p) = resp.dnd_release_payload::<NoteDrag>() {
+            if can_move(rc.entries, &p.0, dest) {
+                actions.push(Action::MoveTo(p.0.clone(), dest.to_string()));
+            }
+        }
+    }
+
+    if ui.is_rect_visible(rect) {
+        let vis = ui.visuals();
+        let painter = ui.painter();
+        if drop_hover {
+            painter.rect_filled(rect, 6.0, rc.pal.accent.gamma_multiply(0.25));
+            painter.rect_stroke(rect, 6.0, Stroke::new(1.0, rc.pal.accent), egui::StrokeKind::Inside);
+        } else if is_open {
+            painter.rect_filled(rect, 6.0, vis.selection.bg_fill.gamma_multiply(0.6));
+        } else if resp.hovered() && !rc.dragging {
+            painter.rect_filled(rect, 6.0, vis.widgets.hovered.weak_bg_fill);
+        } else if is_current {
+            painter.rect_filled(rect, 6.0, vis.faint_bg_color);
+        }
+        let cy = rect.center().y;
+        let mut x = rect.left() + indent_x;
+        if e.is_dir {
+            paint_chevron(painter, egui::pos2(x + 5.0, cy), expanded, rc.pal.muted);
+        }
+        x += 14.0;
+        let icon_color = if is_notebook || is_open { rc.pal.accent } else { rc.pal.muted };
+        painter.text(egui::pos2(x + 8.0, cy), Align2::CENTER_CENTER, entry_icon(e, expanded), FontId::proportional(13.0), icon_color);
+        x += 20.0;
+        let font = if is_notebook { theme::bold(14.0) } else { FontId::proportional(14.0) };
+        let color = if is_open { vis.strong_text_color() } else { vis.text_color() };
+        paint_truncated(painter, egui::pos2(x, cy), &e.name, font, color, rect.right() - 6.0 - x);
+    }
+
+    if resp.clicked() {
+        actions.push(if e.is_dir { Action::ToggleDir(e.rel.clone()) } else { Action::Open(e.rel.clone()) });
+    }
+    if resp.double_clicked() {
+        actions.push(Action::StartRename(e.rel.clone(), e.name.clone()));
+    }
+    resp.context_menu(|ui| item_menu(ui, e, rc.entries, rc.pal, actions));
+    if !rc.dragging {
+        resp.on_hover_ui(|ui| row_tooltip(ui, e, rc));
+    }
+}
+
+fn row_tooltip(ui: &mut egui::Ui, e: &NoteEntry, rc: &RowCtx) {
+    ui.label(RichText::new(&e.name).strong());
+    if e.is_dir {
+        let n = rc.entries.iter().filter(|x| !x.is_dir && is_within(&x.rel, &e.rel)).count();
+        ui.label(format!("{n} note{}", if n == 1 { "" } else { "s" }));
+    } else if let Some(m) = e.modified {
+        ui.label(format!("Edited {}", relative_time(m, rc.now)));
+    }
+    ui.label(RichText::new(rc.root.join(&e.rel).display().to_string()).small().color(rc.pal.muted));
+    let hint = if e.is_dir && e.depth == 0 {
+        "Double-click to rename · right-click for more"
+    } else {
+        "Double-click to rename · drag to move · right-click for more"
+    };
+    ui.label(RichText::new(hint).small().color(rc.pal.muted));
+}
+
+fn item_menu(ui: &mut egui::Ui, e: &NoteEntry, entries: &[NoteEntry], pal: &Palette, actions: &mut Vec<Action>) {
+    ui.set_min_width(200.0);
+    if e.is_dir {
+        if ui.button("📄  New note here").clicked() {
+            actions.push(Action::NewNote(Some(e.rel.clone())));
+            ui.close();
+        }
+        // Items may be created at most MAX_DEPTH - 1 levels deep (store rule).
+        let can_nest = depth_of(&e.rel) + 2 <= MAX_DEPTH;
+        let r = ui.add_enabled(can_nest, egui::Button::new("📁  New section here"));
+        if r.on_disabled_hover_text("Folders can't be nested any deeper").clicked() {
+            actions.push(Action::PromptSection(Some(e.rel.clone())));
+            ui.close();
+        }
+        ui.separator();
+    }
+    if ui.button("✏  Rename").clicked() {
+        actions.push(Action::StartRename(e.rel.clone(), e.name.clone()));
+        ui.close();
+    }
+    ui.menu_button("➡  Move to", |ui| move_menu(ui, e, entries, actions));
+    if ui.button("📂  Reveal in file manager").clicked() {
+        actions.push(Action::Reveal(e.rel.clone()));
+        ui.close();
+    }
+    if ui.button("📋  Copy path").clicked() {
+        actions.push(Action::CopyPath(e.rel.clone()));
+        ui.close();
+    }
+    if !e.is_dir && ui.button("☑  Create task from note").clicked() {
+        actions.push(Action::CreateTask(e.rel.clone()));
+        ui.close();
+    }
+    ui.separator();
+    if ui.button(RichText::new("🗑  Delete…").color(pal.danger)).clicked() {
+        actions.push(Action::Delete(e.rel.clone()));
+        ui.close();
+    }
+}
+
+fn move_menu(ui: &mut egui::Ui, e: &NoteEntry, entries: &[NoteEntry], actions: &mut Vec<Action>) {
+    ui.set_min_width(180.0);
+    egui::ScrollArea::vertical().max_height(320.0).show(ui, |ui| {
+        if ui.add_enabled(can_move(entries, &e.rel, ""), egui::Button::new("⬆  Top level")).clicked() {
+            actions.push(Action::MoveTo(e.rel.clone(), String::new()));
+            ui.close();
+        }
+        for d in entries.iter().filter(|d| d.is_dir) {
+            let label = format!("{}{}  {}", "    ".repeat(d.depth), entry_icon(d, false), d.name);
+            if ui.add_enabled(can_move(entries, &e.rel, &d.rel), egui::Button::new(label)).clicked() {
+                actions.push(Action::MoveTo(e.rel.clone(), d.rel.clone()));
+                ui.close();
+            }
+        }
+    });
+}
+
+fn new_folder_prompt(ui: &mut egui::Ui, st: &mut AppState, pal: &Palette, actions: &mut Vec<Action>) {
+    let Some(nf) = st.notes_ui.new_folder.as_mut() else { return };
+    let caption = if nf.parent.is_empty() {
+        "New notebook".to_string()
+    } else {
+        format!("New section in \u{201c}{}\u{201d}", last_component(&nf.parent))
+    };
+    ui.label(RichText::new(caption).small().color(pal.muted));
+    let id = egui::Id::new(NEW_FOLDER_ID);
+    if nf.focus {
+        focus_text_edit(ui.ctx(), id, &nf.buf, true);
+        nf.focus = false;
+    }
+    let hint = if nf.parent.is_empty() { "e.g. CS 101" } else { "e.g. Lectures" };
+    let r = ui.add(
+        egui::TextEdit::singleline(&mut nf.buf)
+            .id(id)
+            .hint_text(hint)
+            .char_limit(NAME_LIMIT)
+            .desired_width(ui.available_width().min(360.0)),
+    );
+    if r.lost_focus() {
+        if ui.input(|i| i.key_pressed(Key::Escape)) {
+            actions.push(Action::CancelNewFolder);
+        } else {
+            actions.push(Action::CommitNewFolder);
+        }
+    } else if !r.has_focus() {
+        actions.push(Action::CancelNewFolder);
+    }
+    ui.label(RichText::new("Enter to create · Esc to cancel").small().color(pal.muted));
+    ui.add_space(4.0);
+}
+
+fn bottom_area(ui: &mut egui::Ui, st: &mut AppState, pal: &Palette, actions: &mut Vec<Action>) {
+    // While dragging: a drop zone that moves the item to the top level.
+    if let Some(p) = egui::DragAndDrop::payload::<NoteDrag>(ui.ctx()) {
+        if can_move(&st.notes.entries, &p.0, "") {
+            ui.add_space(4.0);
+            let (rect, resp) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 30.0), Sense::hover());
+            let hover = resp.dnd_hover_payload::<NoteDrag>().is_some();
+            let painter = ui.painter();
+            if hover {
+                painter.rect_filled(rect, 6.0, pal.accent.gamma_multiply(0.25));
+            }
+            painter.rect_stroke(rect, 6.0, Stroke::new(1.0, if hover { pal.accent } else { pal.border }), egui::StrokeKind::Inside);
+            painter.text(
+                rect.center(),
+                Align2::CENTER_CENTER,
+                "⬆  Drop here to move to the top level",
+                FontId::proportional(12.5),
+                if hover { pal.accent } else { pal.muted },
+            );
+            if let Some(p) = resp.dnd_release_payload::<NoteDrag>() {
+                actions.push(Action::MoveTo(p.0.clone(), String::new()));
+            }
+        }
+    }
+
+    ui.separator();
+    let nui = &mut st.notes_ui;
+    let items = nui.trash.get_or_insert_with(|| st.notes.trash_items());
+    let n = items.len();
+    let b = egui::Button::selectable(nui.show_trash, format!("🗑  Trash ({n})"))
+        .min_size(egui::vec2(ui.available_width(), 24.0));
+    if ui.add(b).on_hover_text("Deleted notes stay here until you empty the trash").clicked() {
+        actions.push(Action::ToggleTrash);
+    }
+    if nui.show_trash {
+        if items.is_empty() {
+            ui.label(RichText::new("The trash is empty").small().color(pal.muted));
+        } else {
+            let now = st.now;
+            egui::ScrollArea::vertical().id_salt("notes_trash").max_height(180.0).auto_shrink([false, true]).show(
+                ui,
+                |ui| {
+                    for (name, origin) in items.iter() {
+                        trash_row(ui, name, origin, now, pal, actions);
+                    }
+                },
+            );
+            if ui.button("Empty trash…").on_hover_text("Permanently delete everything in the trash").clicked() {
+                actions.push(Action::EmptyTrash);
+            }
+        }
+    }
+    ui.add_space(2.0);
+}
+
+fn trash_row(ui: &mut egui::Ui, name: &str, origin: &str, now: NaiveDateTime, pal: &Palette, actions: &mut Vec<Action>) {
+    let w = ui.available_width();
+    let (rect, resp) = ui.allocate_exact_size(egui::vec2(w, 34.0), Sense::hover());
+    let btn_w = 62.0;
+    let btn_rect = Rect::from_min_size(egui::pos2(rect.right() - btn_w - 2.0, rect.center().y - 10.0), egui::vec2(btn_w, 20.0));
+    if ui.is_rect_visible(rect) {
+        let vis = ui.visuals();
+        let painter = ui.painter();
+        if resp.hovered() {
+            painter.rect_filled(rect, 6.0, vis.widgets.hovered.weak_bg_fill);
+        }
+        let is_note = has_md_ext(origin);
+        let x = rect.left() + 6.0;
+        let max_w = btn_rect.left() - 6.0 - (x + 20.0);
+        painter.text(
+            egui::pos2(x + 8.0, rect.top() + 11.0),
+            Align2::CENTER_CENTER,
+            if is_note { "📄" } else { "📁" },
+            FontId::proportional(12.0),
+            pal.muted,
+        );
+        paint_truncated(painter, egui::pos2(x + 20.0, rect.top() + 11.0), display_name(origin), FontId::proportional(13.5), vis.text_color(), max_w);
+        let parent = parent_rel(origin);
+        let place = if parent.is_empty() { "Top level" } else { parent };
+        let when = trash_deleted_at(name).map(|t| ago_naive(t, now));
+        let sub = match when {
+            Some(w) => format!("{place} · {w}"),
+            None => place.to_string(),
+        };
+        paint_truncated(painter, egui::pos2(x + 20.0, rect.top() + 25.0), &sub, FontId::proportional(11.0), pal.muted, max_w);
+    }
+    let r = ui.place(btn_rect, egui::Button::new(RichText::new("↩ Restore").small()));
+    if r.on_hover_ui(|ui| {
+        ui.label(format!("Restore to {origin}"));
+    })
+    .clicked()
+    {
+        actions.push(Action::Restore(name.to_string()));
+    }
+}
+
+/// While dragging an item near the top / bottom edge of the tree, scroll
+/// the tree so off-screen folders can be reached. `off`, `view` and
+/// `content_h` describe the scroll area (last frame); scrolling stops at the
+/// ends so no repaints are requested once there is nothing left to scroll.
+fn drag_autoscroll(ui: &egui::Ui, off: f32, view: f32, content_h: f32) {
+    const EDGE: f32 = 28.0;
+    let Some(p) = ui.ctx().pointer_hover_pos() else { return };
+    let clip = ui.clip_rect();
+    if !clip.contains(p) || view <= 0.0 {
+        return;
+    }
+    let speed = |dist: f32| 3.0 + 12.0 * ((EDGE - dist) / EDGE).clamp(0.0, 1.0);
+    let delta = if p.y < clip.top() + EDGE && off > 0.0 {
+        speed(p.y - clip.top()) // content moves down: reveals rows above
+    } else if p.y > clip.bottom() - EDGE && off + view < content_h - 0.5 {
+        -speed(clip.bottom() - p.y)
+    } else {
+        return;
+    };
+    ui.scroll_with_delta_animation(egui::vec2(0.0, delta), egui::style::ScrollAnimation::none());
+    // Keep scrolling while the pointer rests at the edge.
+    ui.ctx().request_repaint();
+}
+
+/// Floating label that follows the pointer while dragging a note/folder.
+fn drag_ghost(ui: &egui::Ui, st: &AppState, pal: &Palette) {
+    let ctx = ui.ctx();
+    let Some(p) = egui::DragAndDrop::payload::<NoteDrag>(ctx) else { return };
+    let Some(pos) = ctx.pointer_interact_pos() else { return };
+    ctx.set_cursor_icon(egui::CursorIcon::Grabbing);
+    let is_dir = st.notes.entries.iter().any(|e| e.is_dir && e.rel == p.0);
+    let text = format!("{}  {}", if is_dir { "📁" } else { "📄" }, display_name(&p.0));
+    let painter = ctx.layer_painter(egui::LayerId::new(egui::Order::Tooltip, egui::Id::new("notes_drag_ghost")));
+    let color = ui.visuals().text_color();
+    let galley = painter.layout_no_wrap(text, FontId::proportional(13.0), color);
+    let rect = Rect::from_min_size(pos + egui::vec2(14.0, 6.0), galley.size() + egui::vec2(16.0, 8.0));
+    painter.rect_filled(rect, 6.0, ui.visuals().window_fill);
+    painter.rect_stroke(rect, 6.0, Stroke::new(1.0, pal.border), egui::StrokeKind::Inside);
+    painter.galley(rect.min + egui::vec2(8.0, 4.0), galley, color);
+}
+
+// ---------------------------------------------------------------------------
+// Home page (no note open)
+// ---------------------------------------------------------------------------
+
+fn home_page(ui: &mut egui::Ui, st: &mut AppState) {
+    let pal = theme::palette(ui, &st.settings);
+    let mut actions: Vec<Action> = Vec::new();
+    let key = scan_key(st);
+    if st.notes_ui.home.key != Some(key) {
+        let entries = &st.notes.entries;
+        let home = &mut st.notes_ui.home;
+        home.recent = recent_notes(entries, RECENT_COUNT);
+        home.notebooks = notebook_counts(entries);
+        home.key = Some(key);
+    }
+    egui::ScrollArea::vertical().id_salt("notes_home").auto_shrink([false, false]).show(ui, |ui| {
+        let avail = ui.available_width();
+        let col = avail.min(720.0);
+        let pad = ((avail - col) / 2.0).max(0.0);
+        ui.horizontal_top(|ui| {
+            ui.add_space(pad);
+            ui.vertical(|ui| {
+                ui.set_width(col);
+                home_contents(ui, st, &pal, &mut actions);
+            });
+        });
+    });
+    apply_all(ui, st, actions);
+}
+
+fn section_caption(ui: &mut egui::Ui, text: &str, pal: &Palette) {
+    ui.label(RichText::new(text).small().strong().color(pal.muted));
+    ui.add_space(2.0);
+}
+
+fn home_contents(ui: &mut egui::Ui, st: &mut AppState, pal: &Palette, actions: &mut Vec<Action>) {
+    ui.add_space(28.0);
+    ui.label(RichText::new("Notes").font(theme::bold(30.0)));
+    ui.add_space(4.0);
+    ui.label(
+        RichText::new(
+            "Keep one notebook per class or project, with sections for lectures, labs or readings. \
+             Every note is a plain Markdown (.md) file, so your notes stay portable and open in any editor.",
+        )
+        .color(pal.muted),
+    );
+    ui.add_space(2.0);
+    ui.horizontal_wrapped(|ui| {
+        ui.label(RichText::new(format!("Stored in {}", st.notes.root.display())).small().color(pal.muted));
+        if ui.small_button("📂 Open folder").on_hover_text("Open the notes folder in your file manager").clicked() {
+            actions.push(Action::OpenRoot);
+        }
+    });
+    ui.add_space(14.0);
+    ui.horizontal_wrapped(|ui| {
+        let shortcut = crate::app::shortcut_text(ui.ctx(), "Shift+N");
+        if ui.button("📄  New note").on_hover_text(format!("New note in the current notebook ({shortcut})")).clicked() {
+            actions.push(Action::NewNote(None));
+        }
+        if ui.button("📓  New notebook").on_hover_text("A top-level folder, e.g. one per class").clicked() {
+            actions.push(Action::PromptNotebook { in_sidebar: false });
+        }
+        if ui.button("📅  Today's daily note").on_hover_text("Opens (or creates) today's note in \u{201c}Daily\u{201d}").clicked() {
+            actions.push(Action::Daily);
+        }
+        ui.menu_button("📑  From template", |ui| template_items(ui, actions));
+    });
+    if st.notes_ui.new_folder.as_ref().is_some_and(|n| !n.in_sidebar) {
+        ui.add_space(10.0);
+        new_folder_prompt(ui, st, pal, actions);
+    }
+    ui.add_space(20.0);
+
+    if st.notes_ui.home.notebooks.is_empty() {
+        egui::Frame::new()
+            .fill(pal.card)
+            .stroke(Stroke::new(1.0, pal.border))
+            .corner_radius(10)
+            .inner_margin(Margin::same(20))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.vertical_centered(|ui| {
+                    ui.label(RichText::new("📓").size(34.0).color(pal.accent));
+                    ui.add_space(6.0);
+                    ui.label(RichText::new("Create a notebook for each class, e.g. \u{2018}CS 101\u{2019}").strong().size(16.0));
+                    ui.add_space(2.0);
+                    ui.label(
+                        RichText::new("Inside a notebook you can add sections such as Lectures or Labs, and as many notes as you like.")
+                            .color(pal.muted),
+                    );
+                    ui.add_space(10.0);
+                    if ui.button("📓  Create your first notebook").clicked() {
+                        actions.push(Action::PromptNotebook { in_sidebar: false });
+                    }
+                });
+            });
+    } else {
+        section_caption(ui, "NOTEBOOKS", pal);
+        ui.horizontal_wrapped(|ui| {
+            for &(i, count) in &st.notes_ui.home.notebooks {
+                if let Some(e) = st.notes.entries.get(i) {
+                    if notebook_card(ui, e, count, pal).clicked() {
+                        actions.push(Action::RevealDir(e.rel.clone()));
+                    }
+                }
+            }
+        });
+        ui.add_space(20.0);
+        section_caption(ui, "RECENT", pal);
+        if st.notes_ui.home.recent.is_empty() {
+            ui.label(RichText::new("No notes yet. Create one with \u{201c}New note\u{201d}.").color(pal.muted));
+        } else {
+            let now = SystemTime::now();
+            for &i in &st.notes_ui.home.recent {
+                if let Some(e) = st.notes.entries.get(i) {
+                    if recent_row(ui, e, now, pal).clicked() {
+                        actions.push(Action::Open(e.rel.clone()));
+                    }
+                }
+            }
+        }
+    }
+    ui.add_space(24.0);
+    ui.label(
+        RichText::new(
+            "Tips: link notes with [[Note name]]; clicking a link to a note that doesn't exist yet creates it. \
+             Drag notes onto folders in the sidebar to move them. Deleted notes go to the trash.",
+        )
+        .small()
+        .color(pal.muted),
+    );
+    ui.add_space(24.0);
+}
+
+fn notebook_card(ui: &mut egui::Ui, e: &NoteEntry, count: usize, pal: &Palette) -> egui::Response {
+    let (rect, resp) = ui.allocate_exact_size(egui::vec2(168.0, 54.0), Sense::click());
+    if ui.is_rect_visible(rect) {
+        let vis = ui.visuals();
+        let painter = ui.painter();
+        let fill = if resp.hovered() { pal.card_hover } else { pal.card };
+        painter.rect_filled(rect, 8.0, fill);
+        painter.rect_stroke(rect, 8.0, Stroke::new(1.0, if resp.hovered() { pal.accent } else { pal.border }), egui::StrokeKind::Inside);
+        painter.text(egui::pos2(rect.left() + 18.0, rect.center().y), Align2::CENTER_CENTER, "📓", FontId::proportional(16.0), pal.accent);
+        let x = rect.left() + 34.0;
+        let max_w = rect.right() - 8.0 - x;
+        paint_truncated(painter, egui::pos2(x, rect.top() + 19.0), &e.name, theme::bold(14.0), vis.strong_text_color(), max_w);
+        let sub = format!("{count} note{}", if count == 1 { "" } else { "s" });
+        paint_truncated(painter, egui::pos2(x, rect.top() + 37.0), &sub, FontId::proportional(12.0), pal.muted, max_w);
+    }
+    resp.on_hover_text("Show in the sidebar")
+}
+
+fn recent_row(ui: &mut egui::Ui, e: &NoteEntry, now: SystemTime, pal: &Palette) -> egui::Response {
+    let (rect, resp) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 38.0), Sense::click());
+    if ui.is_rect_visible(rect) {
+        let vis = ui.visuals();
+        let painter = ui.painter();
+        if resp.hovered() {
+            painter.rect_filled(rect, 6.0, pal.card_hover);
+        }
+        painter.text(egui::pos2(rect.left() + 16.0, rect.center().y), Align2::CENTER_CENTER, "📄", FontId::proportional(14.0), pal.muted);
+        let when = e.modified.map(|m| relative_time(m, now)).unwrap_or_default();
+        let when_w = 110.0;
+        let x = rect.left() + 34.0;
+        let max_w = rect.right() - when_w - x;
+        paint_truncated(painter, egui::pos2(x, rect.top() + 13.0), &e.name, FontId::proportional(14.0), vis.text_color(), max_w);
+        let parent = parent_rel(&e.rel);
+        let place = if parent.is_empty() { "Top level".to_string() } else { parent.replace('/', " › ") };
+        paint_truncated(painter, egui::pos2(x, rect.top() + 28.0), &place, FontId::proportional(11.5), pal.muted, max_w);
+        painter.text(
+            egui::pos2(rect.right() - 10.0, rect.center().y),
+            Align2::RIGHT_CENTER,
+            when,
+            FontId::proportional(12.0),
+            pal.muted,
+        );
+    }
+    resp
+}
+
+// ---------------------------------------------------------------------------
+// Note page
+// ---------------------------------------------------------------------------
+
+fn note_page(ui: &mut egui::Ui, st: &mut AppState) {
+    let pal = theme::palette(ui, &st.settings);
+    let mut actions: Vec<Action> = Vec::new();
+
+    // F2: rename the open note (when no text field has focus).
+    let typing = ui.ctx().memory(|m| m.focused().is_some());
+    if !typing && ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::F2)) {
+        st.notes_ui.title_focus = TitleFocus::SelectAll;
+    }
+
+    let status_rect = egui::Panel::bottom("note_footer")
+        .resizable(false)
+        .frame(egui::Frame::NONE.inner_margin(Margin { left: 0, right: 0, top: 4, bottom: 0 }))
+        .show(ui, |ui| footer(ui, st, &pal))
+        .inner;
+
+    let wide = ui.available_width() > OUTLINE_MIN_WIDTH;
+    if st.notes_ui.show_outline && wide {
+        if let Some(note) = st.open_note.as_ref() {
+            refresh_outline(&mut st.notes_ui.outline, note);
+        }
+        egui::Panel::right("note_outline")
+            .resizable(true)
+            .default_size(200.0)
+            .size_range(150.0..=360.0)
+            .frame(egui::Frame::NONE.inner_margin(Margin { left: 12, right: 0, top: 0, bottom: 0 }))
+            .show(ui, |ui| outline_panel(ui, st, &pal, &mut actions));
+    }
+
+    note_header(ui, st, &pal, wide, &mut actions);
+
+    if let Some(note) = st.open_note.as_mut() {
+        let out = crate::notes::editor::show(ui, note, &mut st.editor, &st.settings);
+        if out.changed {
+            note.last_edit = Some(Instant::now());
+            st.notes_ui.outline.stale = true;
+        }
+        if let Some(link) = out.open_link {
+            actions.push(Action::Link(link));
+        }
+    }
+    // The status line is painted after the editor so it reflects this
+    // frame's text / cursor (no extra repaint needed).
+    if let (Some(rect), Some(note)) = (status_rect, st.open_note.as_ref()) {
+        let status = editor_bridge::status_line(note, &mut st.editor);
+        let font = egui::TextStyle::Small.resolve(ui.style());
+        paint_truncated(&ui.painter_at(rect), egui::pos2(rect.left(), rect.center().y), &status, font, pal.muted, rect.width());
+    }
+    apply_all(ui, st, actions);
+}
+
+fn note_header(ui: &mut egui::Ui, st: &mut AppState, pal: &Palette, wide: bool, actions: &mut Vec<Action>) {
+    let Some(note) = st.open_note.as_ref() else { return };
+    let avail = ui.available_width();
+    let col_w = avail.min(st.settings.editor_max_width.max(320.0));
+    let pad = ((avail - col_w) / 2.0).max(0.0);
+    let reading = editor_bridge::is_reading(&st.editor);
+    let show_outline = st.notes_ui.show_outline;
+
+    ui.add_space(2.0);
+    ui.horizontal(|ui| {
+        ui.add_space(pad);
+        breadcrumb(ui, &note.rel, pal, actions);
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            ui.menu_button(RichText::new("…").strong().size(16.0), |ui| more_menu(ui, &note.rel, pal, actions))
+                .response
+                .on_hover_text("More actions");
+            let r = ui.add(egui::Button::selectable(reading, "📖"));
+            let tip = if reading { "Reading view (click to edit)" } else { "Switch to reading view" };
+            if r.on_hover_text(tip).clicked() {
+                actions.push(Action::ToggleReading);
+            }
+            let r = ui.add(egui::Button::selectable(show_outline && wide, "☰"));
+            let tip = if wide { "Show / hide the outline" } else { "Outline (shown when the window is wider)" };
+            if r.on_hover_text(tip).clicked() {
+                actions.push(Action::ToggleOutline);
+            }
+        });
+    });
+
+    let nui = &mut st.notes_ui;
+    ui.horizontal(|ui| {
+        ui.add_space(pad);
+        let id = egui::Id::new(TITLE_ID);
+        match nui.title_focus {
+            TitleFocus::None => {}
+            f => {
+                focus_text_edit(ui.ctx(), id, &nui.title_buf, f == TitleFocus::SelectAll);
+                nui.title_focus = TitleFocus::None;
+            }
+        }
+        let r = ui.add(
+            egui::TextEdit::singleline(&mut nui.title_buf)
+                .id(id)
+                .font(theme::bold(26.0))
+                .frame(egui::Frame::NONE)
+                .hint_text(UNTITLED)
+                .char_limit(NAME_LIMIT)
+                .desired_width(col_w),
+        );
+        if r.lost_focus() {
+            if ui.input(|i| i.key_pressed(Key::Escape)) {
+                nui.title_buf.clear();
+                nui.title_buf.push_str(note.title());
+            } else {
+                actions.push(Action::CommitTitle);
+            }
+        }
+        if !r.has_focus() {
+            r.on_hover_text("Click to rename (renames the .md file too)");
+        }
+    });
+    ui.add_space(6.0);
+}
+
+fn breadcrumb(ui: &mut egui::Ui, rel: &str, pal: &Palette, actions: &mut Vec<Action>) {
+    ui.spacing_mut().item_spacing.x = 2.0;
+    let crumb = |ui: &mut egui::Ui, text: &str| {
+        ui.add(egui::Button::new(RichText::new(text).small().color(pal.muted)).frame(false))
+    };
+    if crumb(ui, "🏠 Notes").on_hover_text("Back to the notes overview").clicked() {
+        actions.push(Action::CloseNote);
+    }
+    // Long paths: notebook, "…", then the last two folders.
+    let n = ancestors(rel).count();
+    for (i, a) in ancestors(rel).enumerate() {
+        if n > 3 && i > 0 && i < n - 2 {
+            if i == 1 {
+                ui.label(RichText::new("› …").small().color(pal.muted));
+            }
+            continue;
+        }
+        ui.label(RichText::new("›").small().color(pal.muted));
+        if crumb(ui, last_component(a)).on_hover_text("Show in the sidebar").clicked() {
+            actions.push(Action::RevealDir(a.to_string()));
+        }
+    }
+}
+
+fn more_menu(ui: &mut egui::Ui, rel: &str, pal: &Palette, actions: &mut Vec<Action>) {
+    ui.set_min_width(210.0);
+    if ui.add(egui::Button::new("✏  Rename").shortcut_text("F2")).clicked() {
+        actions.push(Action::FocusTitle);
+        ui.close();
+    }
+    if ui.button("📂  Reveal in file manager").clicked() {
+        actions.push(Action::Reveal(rel.to_string()));
+        ui.close();
+    }
+    if ui.button("📋  Copy path").clicked() {
+        actions.push(Action::CopyPath(rel.to_string()));
+        ui.close();
+    }
+    if ui.button("📋  Copy as Markdown").on_hover_text("Copy the whole note to the clipboard").clicked() {
+        actions.push(Action::CopyMarkdown);
+        ui.close();
+    }
+    if ui.button("☑  Create task from note").on_hover_text("Adds a task to the Inbox linked to this note").clicked() {
+        actions.push(Action::CreateTask(rel.to_string()));
+        ui.close();
+    }
+    ui.separator();
+    if ui.button(RichText::new("🗑  Delete…").color(pal.danger)).clicked() {
+        actions.push(Action::Delete(rel.to_string()));
+        ui.close();
+    }
+}
+
+fn refresh_outline(cache: &mut OutlineCache, note: &OpenNote) {
+    if cache.valid && !cache.stale && cache.rel == note.rel && cache.len == note.text.len() && cache.hash == note.saved_hash {
+        return;
+    }
+    cache.items = editor_bridge::outline(&note.text);
+    cache.rel.clone_from(&note.rel);
+    cache.len = note.text.len();
+    cache.hash = note.saved_hash;
+    cache.stale = false;
+    cache.valid = true;
+}
+
+fn outline_panel(ui: &mut egui::Ui, st: &mut AppState, pal: &Palette, actions: &mut Vec<Action>) {
+    ui.add_space(6.0);
+    section_caption(ui, "OUTLINE", pal);
+    let items = &st.notes_ui.outline.items;
+    if items.is_empty() {
+        ui.label(RichText::new("No headings yet. Start a line with # to add one.").small().color(pal.muted));
+        return;
+    }
+    let min_level = items.iter().map(|h| h.0).min().unwrap_or(1);
+    egui::ScrollArea::vertical().id_salt("note_outline_rows").auto_shrink([false, false]).show_rows(
+        ui,
+        OUTLINE_ROW_H,
+        items.len(),
+        |ui, range| {
+            for i in range {
+                let Some((level, title, idx)) = items.get(i) else { continue };
+                let (rect, resp) = ui.allocate_exact_size(egui::vec2(ui.available_width(), OUTLINE_ROW_H), Sense::click());
+                if ui.is_rect_visible(rect) {
+                    let vis = ui.visuals();
+                    let painter = ui.painter();
+                    if resp.hovered() {
+                        painter.rect_filled(rect, 5.0, vis.widgets.hovered.weak_bg_fill);
+                    }
+                    let depth = level.saturating_sub(min_level) as f32;
+                    let x = rect.left() + 6.0 + depth * 12.0;
+                    let (font, color) = if *level == min_level {
+                        (theme::bold(13.0), vis.text_color())
+                    } else {
+                        (FontId::proportional(13.0), if depth > 1.0 { pal.muted } else { vis.text_color() })
+                    };
+                    paint_truncated(painter, egui::pos2(x, rect.center().y), title, font, color, rect.right() - 4.0 - x);
+                }
+                if resp.on_hover_text("Jump to this heading").clicked() {
+                    actions.push(Action::JumpTo(*idx));
+                }
+            }
+        },
+    );
+}
+
+/// Footer: save state and modification time on the right. Returns the free
+/// space on the left, where `note_page` paints the editor's status line.
+fn footer(ui: &mut egui::Ui, st: &AppState, pal: &Palette) -> Option<Rect> {
+    let note = st.open_note.as_ref()?;
+    // Hash the text only while an edit is pending.
+    let unsaved = note.last_edit.is_some() && note.is_dirty();
+    let (row, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 18.0), Sense::hover());
+    let builder = UiBuilder::new().max_rect(row).layout(Layout::right_to_left(Align::Center));
+    let used = ui
+        .scope_builder(builder, |ui| {
+            if unsaved {
+                ui.label(RichText::new("• Unsaved").small().color(pal.warn))
+                    .on_hover_text("Saves automatically when you pause typing");
+                return;
+            }
+            let r = ui.label(RichText::new("✔ Saved").small().color(pal.ok));
+            r.on_hover_ui(|ui| {
+                if let Ok(p) = st.notes.abs(&note.rel) {
+                    ui.label(format!("Saved to {}", p.display()));
+                }
+            });
+            if let Some(m) = note.disk_mtime {
+                ui.label(RichText::new("·").small().color(pal.muted));
+                ui.label(RichText::new(format!("Edited {}", relative_time(m, SystemTime::now()))).small().color(pal.muted));
+            }
+        })
+        .response
+        .rect;
+    let right = (used.left() - 12.0).clamp(row.left(), row.right());
+    Some(Rect::from_min_max(row.min, egui::pos2(right, row.max.y)))
+}
+
+// ---------------------------------------------------------------------------
+// Actions
+// ---------------------------------------------------------------------------
+
+fn apply_all(ui: &egui::Ui, st: &mut AppState, actions: Vec<Action>) {
+    if actions.is_empty() {
+        return;
+    }
+    for a in actions {
+        apply(ui, st, a);
+    }
+    // Parts of the UI drawn earlier this frame are now stale: one more frame.
+    ui.ctx().request_repaint();
+}
+
+fn apply(ui: &egui::Ui, st: &mut AppState, action: Action) {
+    match action {
+        Action::Open(rel) => {
+            open_note(st, &rel);
+        }
+        Action::ToggleDir(rel) => {
+            let nui = &mut st.notes_ui;
+            if !nui.expanded.remove(&rel) {
+                nui.expanded.insert(rel.clone());
+            }
+            nui.current_folder = Some(rel);
+        }
+        Action::RevealDir(rel) => {
+            reveal_folder(&mut st.notes_ui, &rel);
+            st.notes_ui.scroll_to = Some(rel);
+        }
+        Action::StartRename(rel, name) => {
+            st.notes_ui.rename = Some(Rename { rel, buf: name.clone(), orig: name, focus: true });
+        }
+        Action::CommitRename => commit_rename(st),
+        Action::CancelRename => st.notes_ui.rename = None,
+        Action::PromptNotebook { in_sidebar } => {
+            st.notes_ui.new_folder = Some(NewFolder { parent: String::new(), buf: String::new(), focus: true, in_sidebar });
+        }
+        Action::PromptSection(parent) => {
+            let parent = match parent {
+                Some(p) => p,
+                None => match target_folder(st) {
+                    Some(f) => notebook_of_folder(&f).to_string(),
+                    None => return,
+                },
+            };
+            reveal_folder(&mut st.notes_ui, &parent);
+            st.notes_ui.new_folder = Some(NewFolder { parent, buf: String::new(), focus: true, in_sidebar: true });
+        }
+        Action::CommitNewFolder => commit_new_folder(st),
+        Action::CancelNewFolder => st.notes_ui.new_folder = None,
+        Action::NewNote(folder) => {
+            new_note(st, folder.as_deref(), UNTITLED, "", TitleFocus::SelectAll);
+        }
+        Action::Template(t) => new_from_template(st, t),
+        Action::Daily => open_daily(st),
+        Action::MoveTo(rel, dest) => move_item(st, &rel, &dest),
+        Action::Reveal(rel) => match st.notes.abs(&rel) {
+            Ok(p) => spawn_helper(st, reveal_command(&p), "the file manager"),
+            Err(e) => st.toast_err(format!("Could not reveal: {e}")),
+        },
+        Action::OpenRoot => {
+            let root = st.notes.root.clone();
+            spawn_helper(st, open_command(&root), "the file manager");
+        }
+        Action::CopyPath(rel) => match st.notes.abs(&rel) {
+            Ok(p) => {
+                ui.ctx().copy_text(p.display().to_string());
+                st.toast("Path copied");
+            }
+            Err(e) => st.toast_err(format!("Could not copy path: {e}")),
+        },
+        Action::CreateTask(rel) => create_task_from_note(st, &rel),
+        Action::Delete(rel) => ask_delete(st, rel),
+        Action::Restore(name) => restore(st, &name),
+        Action::EmptyTrash => {
+            let n = st.notes_ui.trash.as_ref().map_or(0, Vec::len);
+            st.confirm = Some(Confirm {
+                title: "Empty trash?".into(),
+                message: format!(
+                    "{n} item{} will be permanently deleted. This can't be undone.",
+                    if n == 1 { "" } else { "s" }
+                ),
+                confirm_label: "Empty trash".into(),
+                action: ConfirmAction::EmptyNoteTrash,
+            });
+        }
+        Action::ToggleTrash => {
+            let nui = &mut st.notes_ui;
+            nui.show_trash = !nui.show_trash;
+            if nui.show_trash {
+                nui.trash = None; // refresh when opened
+            }
+        }
+        Action::OpenFirstMatch => {
+            let first = st
+                .notes
+                .entries
+                .iter()
+                .zip(st.notes_ui.filter_mask.iter())
+                .find(|(e, m)| **m && !e.is_dir)
+                .map(|(e, _)| e.rel.clone());
+            if let Some(rel) = first {
+                open_note(st, &rel);
+            }
+        }
+        Action::CommitTitle => commit_title(st),
+        Action::FocusTitle => st.notes_ui.title_focus = TitleFocus::SelectAll,
+        Action::CloseNote => {
+            commit_title(st);
+            if st.flush_note() { st.open_note = None; }
+        }
+        Action::CopyMarkdown => {
+            if let Some(n) = st.open_note.as_ref() {
+                ui.ctx().copy_text(n.text.clone());
+                st.toast("Copied as Markdown");
+            }
+        }
+        Action::ToggleOutline => st.notes_ui.show_outline = !st.notes_ui.show_outline,
+        Action::ToggleReading => editor_bridge::toggle_mode(&mut st.editor),
+        Action::JumpTo(c) => editor_bridge::jump_to(&mut st.editor, c),
+        Action::Link(link) => handle_link(ui, st, &link),
+    }
+}
+
+/// Open a note from the notes UI (commits a pending title edit first).
+fn open_note(st: &mut AppState, rel: &str) -> bool {
+    if st.open_note.as_ref().is_some_and(|n| n.rel == rel) {
+        return true;
+    }
+    commit_title(st);
+    st.open_note(rel)
+}
+
+/// Expand `folder` and its ancestors and make it the current folder.
+fn reveal_folder(nui: &mut NotesUi, folder: &str) {
+    if folder.is_empty() {
+        return;
+    }
+    for a in ancestors(folder).chain(std::iter::once(folder)) {
+        if !nui.expanded.contains(a) {
+            nui.expanded.insert(a.to_string());
+        }
+    }
+    nui.current_folder = Some(folder.to_string());
+}
+
+fn is_dir(entries: &[NoteEntry], rel: &str) -> bool {
+    entries.iter().any(|e| e.is_dir && e.rel == rel)
+}
+
+/// Folder new notes go into: the current folder, else the open note's
+/// folder, else the first notebook; creates a "Notes" notebook if there is
+/// none. Errors are toasted.
+fn target_folder(st: &mut AppState) -> Option<String> {
+    let entries = &st.notes.entries;
+    if let Some(f) = st.notes_ui.current_folder.as_deref() {
+        if is_dir(entries, f) {
+            return Some(f.to_string());
+        }
+    }
+    if let Some(n) = st.open_note.as_ref() {
+        let p = parent_rel(&n.rel);
+        if !p.is_empty() && is_dir(entries, p) {
+            return Some(p.to_string());
+        }
+    }
+    if let Some(nb) = st.notes.notebooks().next() {
+        return Some(nb.rel.clone());
+    }
+    match st.notes.create_dir("", DEFAULT_NOTEBOOK) {
+        Ok(rel) => {
+            reveal_folder(&mut st.notes_ui, &rel);
+            Some(rel)
+        }
+        Err(e) => {
+            st.toast_err(format!("Could not create a notebook: {e}"));
+            None
+        }
+    }
+}
+
+/// Create a note (in `folder`, or the current folder) and open it.
+fn new_note(st: &mut AppState, folder: Option<&str>, title: &str, content: &str, focus: TitleFocus) -> Option<String> {
+    let folder = match folder {
+        Some(f) => f.to_string(),
+        None => target_folder(st)?,
+    };
+    match st.notes.create_note(&folder, title, content) {
+        Ok(rel) => {
+            let nui = &mut st.notes_ui;
+            reveal_folder(nui, &folder);
+            if !nui.filter.is_empty() {
+                nui.filter.clear(); // make sure the new note is visible
+                nui.filter_dirty = true;
+            }
+            if open_note(st, &rel) {
+                st.notes_ui.title_focus = focus;
+            }
+            Some(rel)
+        }
+        Err(e) => {
+            st.toast_err(format!("Could not create note: {e}"));
+            None
+        }
+    }
+}
+
+/// First `base`, `base 2`, `base 3`, … that doesn't exist in `folder`
+/// (so a template's heading matches the file name).
+fn free_title(st: &AppState, folder: &str, base: &str) -> String {
+    let path = |t: &str| if folder.is_empty() { format!("{t}.md") } else { format!("{folder}/{t}.md") };
+    if !st.notes.exists(&path(base)) {
+        return base.to_string();
+    }
+    (2..1000).map(|i| format!("{base} {i}")).find(|t| !st.notes.exists(&path(t))).unwrap_or_else(|| base.to_string())
+}
+
+fn new_from_template(st: &mut AppState, t: Template) {
+    let Some(folder) = target_folder(st) else { return };
+    let today = st.today;
+    let title = free_title(st, &folder, &template_title(t, today));
+    let content = template_content(t, &title, notebook_of_folder(&folder), today, st.settings.week_starts_monday);
+    let focus = if t == Template::Blank { TitleFocus::SelectAll } else { TitleFocus::End };
+    new_note(st, Some(&folder), &title, &content, focus);
+}
+
+fn open_daily(st: &mut AppState) {
+    let existing = st.notes.notebooks().find(|e| e.name.eq_ignore_ascii_case(DAILY_NOTEBOOK)).map(|e| e.rel.clone());
+    let notebook = match existing {
+        Some(nb) => nb,
+        None => match st.notes.create_dir("", DAILY_NOTEBOOK) {
+            Ok(nb) => nb,
+            Err(e) => {
+                st.toast_err(format!("Could not create the Daily notebook: {e}"));
+                return;
+            }
+        },
+    };
+    let stem = st.today.format("%Y-%m-%d").to_string();
+    let rel = format!("{notebook}/{stem}.md");
+    if st.notes.exists(&rel) {
+        open_note(st, &rel);
+        return;
+    }
+    let today = st.today;
+    let mut due: Vec<&crate::model::Task> = st
+        .store
+        .tasks
+        .iter()
+        .filter(|t| !t.is_done() && !t.is_deferred(today) && t.due.is_some_and(|d| d <= today))
+        .collect();
+    due.sort_by_key(|t| (t.due, std::cmp::Reverse(t.priority), t.order));
+    let tasks: Vec<(String, bool)> = due.iter().map(|t| (t.title.clone(), t.due.is_some_and(|d| d < today))).collect();
+    let content = daily_note(today, &tasks);
+    new_note(st, Some(&notebook), &stem, &content, TitleFocus::None);
+}
+
+fn commit_new_folder(st: &mut AppState) {
+    let Some(nf) = st.notes_ui.new_folder.take() else { return };
+    let name = nf.buf.trim();
+    if name.is_empty() {
+        return;
+    }
+    match st.notes.create_dir(&nf.parent, name) {
+        Ok(rel) => {
+            reveal_folder(&mut st.notes_ui, &rel);
+            st.notes_ui.scroll_to = Some(rel);
+        }
+        Err(e) => st.toast_err(format!("Could not create folder: {e}")),
+    }
+}
+
+fn commit_rename(st: &mut AppState) {
+    let Some(r) = st.notes_ui.rename.take() else { return };
+    let name = r.buf.trim();
+    if name.is_empty() || name == r.orig {
+        return;
+    }
+    let affects_open = st.open_note.as_ref().is_some_and(|n| n.rel == r.rel || is_within(&n.rel, &r.rel));
+    let was_open = st.open_note.as_ref().is_some_and(|n| n.rel == r.rel);
+    if affects_open && !st.flush_note() { return; }
+    match st.notes.rename(&r.rel, name) {
+        Ok(new_rel) => {
+            path_changed(st, &r.rel, &new_rel);
+            if was_open {
+                sync_open_heading(st, &r.orig);
+            }
+        }
+        Err(e) => st.toast_err(format!("Could not rename \u{201c}{}\u{201d}: {e}", r.orig)),
+    }
+}
+
+/// Rename the open note's file from the title field.
+fn commit_title(st: &mut AppState) {
+    let Some(note) = st.open_note.as_ref() else { return };
+    if st.notes_ui.title_for.as_deref() != Some(note.rel.as_str()) {
+        return; // the buffer belongs to another note
+    }
+    let old_title = note.title().to_string();
+    let new_title = st.notes_ui.title_buf.trim().to_string();
+    if new_title == old_title {
+        return;
+    }
+    if new_title.is_empty() {
+        st.notes_ui.title_buf = old_title;
+        return;
+    }
+    let old_rel = note.rel.clone();
+    if !st.flush_note() { return; }
+    match st.notes.rename(&old_rel, &new_title) {
+        Ok(new_rel) => {
+            path_changed(st, &old_rel, &new_rel);
+            sync_open_heading(st, &old_title);
+        }
+        Err(e) => {
+            st.toast_err(format!("Could not rename: {e}"));
+            st.notes_ui.title_buf = old_title;
+        }
+    }
+}
+
+/// After renaming the open note: keep a first-line `# Title` heading that
+/// mirrored the old title in step with the new one.
+fn sync_open_heading(st: &mut AppState, old_title: &str) {
+    let Some(n) = st.open_note.as_mut() else { return };
+    let new_title = n.title().to_string();
+    if let Some(text) = sync_heading(&n.text, old_title, &new_title) {
+        n.text = text;
+        n.last_edit = Some(Instant::now());
+        st.notes_ui.outline.stale = true;
+    }
+}
+
+/// Update every reference to a renamed / moved item.
+fn path_changed(st: &mut AppState, old: &str, new: &str) {
+    let nui = &mut st.notes_ui;
+    if let Some(n) = st.open_note.as_mut() {
+        if let Some(r) = rewrite_rel(old, new, &n.rel) {
+            n.rel = r;
+            nui.title_for = None; // resync the title field with the (sanitised) new name
+            // Its folders were re-keyed below / revealed by the caller; don't
+            // re-reveal (that would steal the caller's scroll target).
+            nui.revealed_for = Some(n.rel.clone());
+            nui.conflict_warned = None;
+            nui.outline.stale = true;
+        }
+    }
+    if nui.expanded.iter().any(|k| rewrite_rel(old, new, k).is_some()) {
+        nui.expanded = nui.expanded.drain().map(|k| rewrite_rel(old, new, &k).unwrap_or(k)).collect();
+    }
+    if let Some(r) = nui.current_folder.as_deref().and_then(|f| rewrite_rel(old, new, f)) {
+        nui.current_folder = Some(r);
+    }
+    if let Some(r) = nui.new_folder.as_ref().and_then(|f| rewrite_rel(old, new, &f.parent)) {
+        if let Some(f) = nui.new_folder.as_mut() {
+            f.parent = r;
+        }
+    }
+    if nui.rename.as_ref().is_some_and(|r| rewrite_rel(old, new, &r.rel).is_some()) {
+        nui.rename = None;
+    }
+    if let Some(r) = nui.scroll_to.as_deref().and_then(|t| rewrite_rel(old, new, t)) {
+        nui.scroll_to = Some(r);
+    }
+
+    // Tasks link notes by path: keep those links working.
+    let mut changed = false;
+    for t in st.store.tasks.iter_mut() {
+        if let Some(np) = t.note.as_deref().and_then(|p| rewrite_rel(old, new, p)) {
+            t.note = Some(np);
+            changed = true;
+        }
+    }
+    if changed {
+        st.store.dirty = true;
+    }
+}
+
+fn move_item(st: &mut AppState, rel: &str, dest: &str) {
+    if !can_move(&st.notes.entries, rel, dest) {
+        return;
+    }
+    if st.open_note.as_ref().is_some_and(|n| n.rel == rel || is_within(&n.rel, rel)) && !st.flush_note() {
+        return;
+    }
+    match st.notes.move_to(rel, dest) {
+        Ok(new_rel) => {
+            path_changed(st, rel, &new_rel);
+            reveal_folder(&mut st.notes_ui, dest);
+            st.notes_ui.scroll_to = Some(new_rel);
+        }
+        Err(e) => st.toast_err(format!("Could not move \u{201c}{}\u{201d}: {e}", display_name(rel))),
+    }
+}
+
+fn ask_delete(st: &mut AppState, rel: String) {
+    let name = display_name(&rel).to_string();
+    let (title, message) = if is_dir(&st.notes.entries, &rel) {
+        (
+            "Delete folder?",
+            format!("\u{201c}{name}\u{201d} and everything in it will be moved to the trash. You can restore it."),
+        )
+    } else {
+        ("Delete note?", format!("\u{201c}{name}\u{201d} will be moved to the trash. You can restore it."))
+    };
+    st.confirm = Some(Confirm {
+        title: title.into(),
+        message,
+        confirm_label: "Move to trash".into(),
+        action: ConfirmAction::TrashNote(rel),
+    });
+}
+
+fn restore(st: &mut AppState, trash_name: &str) {
+    st.notes_ui.trash = None;
+    match st.notes.restore(trash_name) {
+        Ok(rel) => {
+            st.toast_ok(format!("Restored \u{201c}{}\u{201d}", display_name(&rel)));
+            if is_dir(&st.notes.entries, &rel) {
+                reveal_folder(&mut st.notes_ui, &rel);
+                st.notes_ui.scroll_to = Some(rel);
+            } else {
+                open_note(st, &rel);
+            }
+        }
+        Err(e) => st.toast_err(format!("Could not restore: {e}")),
+    }
+}
+
+fn create_task_from_note(st: &mut AppState, rel: &str) {
+    let title = display_name(rel).to_string();
+    let inbox = st.store.inbox_id();
+    let id = st.store.add_task(inbox, &title);
+    if let Some(t) = st.store.task_mut(id) {
+        t.note = Some(rel.to_string());
+    }
+    st.toast_ok(format!("Task \u{201c}{title}\u{201d} added to the Inbox"));
+}
+
+/// Follow a link activated in the editor.
+fn handle_link(ui: &egui::Ui, st: &mut AppState, raw: &str) {
+    if let Some(url) = external_url(raw) {
+        ui.ctx().open_url(egui::OpenUrl::new_tab(url));
+        return;
+    }
+    if let Some(scheme) = other_url_scheme(raw) {
+        st.toast_err(format!("\u{201c}{scheme}://\u{201d} links aren't opened from notes; only web and e-mail links are"));
+        return;
+    }
+    let target = parse_link(raw);
+    let cur_rel = st.open_note.as_ref().map(|n| n.rel.clone()).unwrap_or_default();
+
+    if target.path.is_empty() {
+        // Same-note anchor: `#heading`.
+        if let Some(anchor) = target.anchor.as_deref() {
+            jump_to_anchor(st, anchor);
+        }
+        return;
+    }
+
+    if let Some(rel) = resolve_note_link(&target, &st.notes.entries, &cur_rel) {
+        if open_note(st, &rel) {
+            if let Some(anchor) = target.anchor.as_deref() {
+                jump_to_anchor(st, anchor);
+            }
+        }
+        return;
+    }
+
+    if let Some(dir) = resolve_folder_link(&target, &st.notes.entries, &cur_rel) {
+        // A link to a notebook / section: show it in the sidebar.
+        reveal_folder(&mut st.notes_ui, &dir);
+        st.notes_ui.scroll_to = Some(dir);
+        return;
+    }
+
+    if is_file_link(&target.path) {
+        // An attachment next to the notes: open it with the default app.
+        let candidates =
+            [if target.root { None } else { join_rel(parent_rel(&cur_rel), &target.path) }, join_rel("", &target.path)];
+        for rel in candidates.iter().flatten() {
+            if let Ok(p) = st.notes.abs(rel) {
+                if p.is_file() {
+                    spawn_helper(st, open_command(&p), "the file");
+                    return;
+                }
+            }
+        }
+        st.toast_err(format!("Couldn't find \u{201c}{}\u{201d}", target.path));
+        return;
+    }
+
+    // A link to a note that doesn't exist yet creates it (wiki-style): in the
+    // linked folder if it exists, else in the current note's notebook.
+    let (folder, name) = new_note_target(&target, &st.notes.entries, &cur_rel);
+    let Some(name) = name else {
+        st.toast_err(format!("Can't open the link \u{201c}{}\u{201d}", raw.trim()));
+        return;
+    };
+    if let Some(rel) = new_note(st, folder.as_deref(), &name, "", TitleFocus::None) {
+        st.toast_ok(format!("Created \u{201c}{}\u{201d}", display_name(&rel)));
+    }
+}
+
+fn jump_to_anchor(st: &mut AppState, anchor: &str) {
+    let Some(note) = st.open_note.as_ref() else { return };
+    let items = editor_bridge::outline(&note.text);
+    match find_heading(&items, anchor) {
+        Some(idx) => editor_bridge::jump_to(&mut st.editor, idx),
+        None => st.toast(format!("No heading \u{201c}{anchor}\u{201d} in this note")),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// External helpers (file manager / default app)
+// ---------------------------------------------------------------------------
+
+fn spawn_helper(st: &mut AppState, mut cmd: Command, what: &str) {
+    match cmd.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn() {
+        Ok(child) => st.notes_ui.children.push(child),
+        Err(e) => st.toast_err(format!("Could not open {what}: {e}")),
+    }
+}
+
+/// Show `path` selected in the platform's file manager.
+#[cfg(target_os = "macos")]
+fn reveal_command(path: &Path) -> Command {
+    let mut c = Command::new("open");
+    c.arg("-R").arg(path);
+    c
+}
+
+#[cfg(windows)]
+fn reveal_command(path: &Path) -> Command {
+    let mut c = Command::new("explorer");
+    c.arg("/select,").arg(path);
+    c
+}
+
+#[cfg(not(any(target_os = "macos", windows)))]
+fn reveal_command(path: &Path) -> Command {
+    // xdg-open can't select a file: open the folder containing it.
+    let mut c = Command::new("xdg-open");
+    c.arg(path.parent().unwrap_or(path));
+    c
+}
+
+/// Open `path` (file or folder) with the default application.
+#[cfg(target_os = "macos")]
+fn open_command(path: &Path) -> Command {
+    let mut c = Command::new("open");
+    c.arg(path);
+    c
+}
+
+#[cfg(windows)]
+fn open_command(path: &Path) -> Command {
+    let mut c = Command::new("explorer");
+    c.arg(path);
+    c
+}
+
+#[cfg(not(any(target_os = "macos", windows)))]
+fn open_command(path: &Path) -> Command {
+    let mut c = Command::new("xdg-open");
+    c.arg(path);
+    c
+}
+
+// ---------------------------------------------------------------------------
+// Drawing helpers
+// ---------------------------------------------------------------------------
+
+/// Give a single-line text field keyboard focus, selecting all of it or
+/// placing the cursor at the end.
+fn focus_text_edit(ctx: &egui::Context, id: egui::Id, text: &str, select_all: bool) {
+    let n = text.chars().count();
+    let mut state = egui::TextEdit::load_state(ctx, id).unwrap_or_default();
+    let range = if select_all {
+        CCursorRange::two(CCursor::new(0), CCursor::new(n))
+    } else {
+        CCursorRange::one(CCursor::new(n))
+    };
+    state.cursor.set_char_range(Some(range));
+    state.store(ctx, id);
+    ctx.memory_mut(|m| m.request_focus(id));
+}
+
+/// Paint `text` left-aligned and vertically centred on `pos`, elided with
+/// "…" to fit `max_w`.
+fn paint_truncated(painter: &egui::Painter, pos: Pos2, text: &str, font: FontId, color: Color32, max_w: f32) {
+    if max_w < 8.0 || text.is_empty() {
+        return;
+    }
+    let mut job = LayoutJob::single_section(text.to_owned(), TextFormat::simple(font, color));
+    job.wrap = TextWrapping::truncate_at_width(max_w);
+    let galley = painter.layout_job(job);
+    let y = pos.y - galley.size().y / 2.0;
+    painter.galley(egui::pos2(pos.x, y), galley, color);
+}
+
+/// Small disclosure triangle (▸ / ▾), painted so it doesn't depend on fonts.
+fn paint_chevron(painter: &egui::Painter, c: Pos2, open: bool, color: Color32) {
+    let s = 3.5;
+    let pts = if open {
+        vec![egui::pos2(c.x - s, c.y - s * 0.55), egui::pos2(c.x + s, c.y - s * 0.55), egui::pos2(c.x, c.y + s * 0.75)]
+    } else {
+        vec![egui::pos2(c.x - s * 0.55, c.y - s), egui::pos2(c.x + s * 0.75, c.y), egui::pos2(c.x - s * 0.55, c.y + s)]
+    };
+    painter.add(egui::Shape::convex_polygon(pts, color, Stroke::NONE));
+}
+
+// ---------------------------------------------------------------------------
+// Pure helpers (unit-tested)
+// ---------------------------------------------------------------------------
+
+/// Is `path` strictly inside folder `dir`? (`"a/b"` is within `"a"`, `"ab"` is not.)
+pub fn is_within(path: &str, dir: &str) -> bool {
+    !dir.is_empty() && path.len() > dir.len() && path.starts_with(dir) && path.as_bytes()[dir.len()] == b'/'
+}
+
+/// Ancestor folders of `rel`, outermost first: `"a/b/c.md"` → `"a"`, `"a/b"`.
+pub fn ancestors(rel: &str) -> impl Iterator<Item = &str> + '_ {
+    rel.match_indices('/').map(move |(i, _)| &rel[..i])
+}
+
+/// Number of `/` separators (0 for top-level items).
+fn depth_of(rel: &str) -> usize {
+    rel.matches('/').count()
+}
+
+fn last_component(rel: &str) -> &str {
+    rel.rsplit('/').next().unwrap_or(rel)
+}
+
+fn has_md_ext(p: &str) -> bool {
+    p.len() > 3 && p.get(p.len() - 3..).is_some_and(|s| s.eq_ignore_ascii_case(".md"))
+}
+
+/// Display name of a rel path: last component without a `.md` extension.
+pub fn display_name(rel: &str) -> &str {
+    let file = last_component(rel);
+    if has_md_ext(file) {
+        file.get(..file.len() - 3).unwrap_or(file)
+    } else {
+        file
+    }
+}
+
+/// Notebook (first path component) a note belongs to; "" for top-level notes.
+pub fn notebook_of(rel: &str) -> &str {
+    match rel.find('/') {
+        Some(i) => &rel[..i],
+        None => "",
+    }
+}
+
+/// Notebook of a folder path (the folder itself when it is a notebook).
+fn notebook_of_folder(folder: &str) -> &str {
+    folder.split('/').next().unwrap_or(folder)
+}
+
+/// Path of `path` after `old` was renamed/moved to `new`, if affected.
+pub fn rewrite_rel(old: &str, new: &str, path: &str) -> Option<String> {
+    if path == old {
+        Some(new.to_string())
+    } else if is_within(path, old) {
+        Some(format!("{new}{}", &path[old.len()..]))
+    } else {
+        None
+    }
+}
+
+/// Can `rel` be moved into folder `dest` ("" = top level)? Rejects no-op
+/// moves, moving a folder into itself, unknown destinations, and moves that
+/// would nest items deeper than the store allows.
+pub fn can_move(entries: &[NoteEntry], rel: &str, dest: &str) -> bool {
+    if rel.is_empty() || dest == rel || parent_rel(rel) == dest || is_within(dest, rel) {
+        return false;
+    }
+    if !entries.iter().any(|e| e.rel == rel) {
+        return false;
+    }
+    if !dest.is_empty() && !is_dir(entries, dest) {
+        return false;
+    }
+    let base = depth_of(rel);
+    let height = entries
+        .iter()
+        .filter(|e| is_within(&e.rel, rel))
+        .map(|e| depth_of(&e.rel).saturating_sub(base))
+        .max()
+        .unwrap_or(0);
+    let new_depth = if dest.is_empty() { 0 } else { depth_of(dest) + 1 };
+    new_depth + height < MAX_DEPTH
+}
+
+/// Entry indices of visible tree rows: everything not inside a collapsed
+/// folder, or, when filtering, exactly the entries in `filter`.
+fn visible_rows(entries: &[NoteEntry], expanded: &HashSet<String>, filter: Option<&[bool]>, out: &mut Vec<usize>) {
+    out.clear();
+    if let Some(mask) = filter {
+        out.extend(mask.iter().enumerate().filter(|(_, m)| **m).map(|(i, _)| i));
+        return;
+    }
+    let mut collapsed: Option<&str> = None;
+    for (i, e) in entries.iter().enumerate() {
+        if let Some(c) = collapsed {
+            if is_within(&e.rel, c) {
+                continue;
+            }
+            collapsed = None;
+        }
+        out.push(i);
+        if e.is_dir && !expanded.contains(&e.rel) {
+            collapsed = Some(&e.rel);
+        }
+    }
+}
+
+/// Filter: notes whose name contains `needle_lower`, plus their ancestor
+/// folders (so the matches stay in context).
+pub fn filter_mask(entries: &[NoteEntry], needle_lower: &str) -> Vec<bool> {
+    let mut mask = vec![false; entries.len()];
+    let mut keep: HashSet<&str> = HashSet::new();
+    for (i, e) in entries.iter().enumerate() {
+        if !e.is_dir && contains_ci(&e.name, needle_lower) {
+            mask[i] = true;
+            keep.extend(ancestors(&e.rel));
+        }
+    }
+    if !keep.is_empty() {
+        for (i, e) in entries.iter().enumerate() {
+            if e.is_dir && keep.contains(e.rel.as_str()) {
+                mask[i] = true;
+            }
+        }
+    }
+    mask
+}
+
+/// Indices of the `n` most recently modified notes, newest first.
+fn recent_notes(entries: &[NoteEntry], n: usize) -> Vec<usize> {
+    let mut v: Vec<(usize, SystemTime)> =
+        entries.iter().enumerate().filter(|(_, e)| !e.is_dir).filter_map(|(i, e)| e.modified.map(|m| (i, m))).collect();
+    v.sort_by(|a, b| b.1.cmp(&a.1));
+    v.truncate(n);
+    v.into_iter().map(|(i, _)| i).collect()
+}
+
+/// (notebook entry index, number of notes inside it, at any depth).
+fn notebook_counts(entries: &[NoteEntry]) -> Vec<(usize, usize)> {
+    let mut out: Vec<(usize, usize)> = Vec::new();
+    for (i, e) in entries.iter().enumerate() {
+        if e.depth == 0 {
+            if e.is_dir {
+                out.push((i, 0));
+            }
+            continue;
+        }
+        if !e.is_dir {
+            if let Some(last) = out.last_mut() {
+                if entries.get(last.0).is_some_and(|nb| is_within(&e.rel, &nb.rel)) {
+                    last.1 += 1;
+                }
+            }
+        }
+    }
+    out
+}
+
+/// "just now", "5 min ago", "3 h ago", "yesterday", "4 days ago", or `None`
+/// for anything 30 days or older.
+fn ago(secs: u64) -> Option<String> {
+    const MIN: u64 = 60;
+    const HOUR: u64 = 60 * MIN;
+    const DAY: u64 = 24 * HOUR;
+    Some(match secs {
+        s if s < MIN => "just now".to_string(),
+        s if s < HOUR => format!("{} min ago", s / MIN),
+        s if s < DAY => format!("{} h ago", s / HOUR),
+        s if s < 2 * DAY => "yesterday".to_string(),
+        s if s < 30 * DAY => format!("{} days ago", s / DAY),
+        _ => return None,
+    })
+}
+
+/// Relative modification time ("Edited 3 h ago"); older dates as "Nov 3, 2026".
+pub fn relative_time(t: SystemTime, now: SystemTime) -> String {
+    let secs = now.duration_since(t).map(|d| d.as_secs()).unwrap_or(0);
+    ago(secs).unwrap_or_else(|| chrono::DateTime::<chrono::Local>::from(t).format("%b %-d, %Y").to_string())
+}
+
+fn ago_naive(t: NaiveDateTime, now: NaiveDateTime) -> String {
+    let secs = (now - t).num_seconds().max(0) as u64;
+    ago(secs).unwrap_or_else(|| t.format("%b %-d, %Y").to_string())
+}
+
+/// When a trash item was deleted, from its `YYYYmmdd-HHMMSS name` prefix.
+fn trash_deleted_at(name: &str) -> Option<NaiveDateTime> {
+    NaiveDateTime::parse_from_str(name.get(..15)?, "%Y%m%d-%H%M%S").ok()
+}
+
+/// If the first line of `text` is `# {old_title}`, return the text with that
+/// heading changed to `# {new_title}` (everything else untouched).
+pub fn sync_heading(text: &str, old_title: &str, new_title: &str) -> Option<String> {
+    if old_title == new_title {
+        return None;
+    }
+    let first_end = text.find('\n').unwrap_or(text.len());
+    let line = text[..first_end].trim_end_matches('\r');
+    let heading = line.strip_prefix("# ")?;
+    if heading.trim() != old_title.trim() {
+        return None;
+    }
+    Some(format!("# {new_title}{}", &text[line.len()..]))
+}
+
+/// "Friday, November 20, 2026"
+pub fn long_date(d: NaiveDate) -> String {
+    d.format("%A, %B %-d, %Y").to_string()
+}
+
+/// First day of `d`'s week.
+fn week_start(d: NaiveDate, monday: bool) -> NaiveDate {
+    let back = if monday { d.weekday().num_days_from_monday() } else { d.weekday().num_days_from_sunday() };
+    d.checked_sub_days(chrono::Days::new(back.into())).unwrap_or(d)
+}
+
+fn one_line(s: &str) -> String {
+    s.split(['\n', '\r']).map(str::trim).filter(|p| !p.is_empty()).collect::<Vec<_>>().join(" ")
+}
+
+pub fn lecture_template(title: &str, notebook: &str, date: &str) -> String {
+    format!(
+        "# {title}\n\n**Course:** {notebook}  \n**Date:** {date}  \n**Topics:** \n\n## Key ideas\n\n- \n\n## Notes\n\n\n\
+         ## Questions\n\n- [ ] \n\n## Summary\n\n"
+    )
+}
+
+pub fn meeting_template(title: &str, date: &str) -> String {
+    format!(
+        "# {title}\n\n**Date:** {date}  \n**Attendees:** \n\n## Agenda\n\n- \n\n## Notes\n\n\n## Decisions\n\n- \n\n\
+         ## Action items\n\n- [ ] \n"
+    )
+}
+
+pub fn weekly_review_template(title: &str, week_of: &str) -> String {
+    format!(
+        "# {title}\n\n**Week of:** {week_of}\n\n## Wins\n\n- \n\n## Challenges\n\n- \n\n## Lessons learned\n\n- \n\n\
+         ## Next week\n\n- [ ] \n"
+    )
+}
+
+/// Today's daily note: heading, open tasks due today / overdue, notes.
+/// `tasks` are (title, overdue).
+pub fn daily_note(date: NaiveDate, tasks: &[(String, bool)]) -> String {
+    let mut s = format!("# {}\n\n## Tasks due today\n\n", long_date(date));
+    if tasks.is_empty() {
+        s.push_str("_Nothing due today._\n");
+    }
+    for (title, overdue) in tasks {
+        s.push_str("- [ ] ");
+        s.push_str(&one_line(title));
+        if *overdue {
+            s.push_str(" _(overdue)_");
+        }
+        s.push('\n');
+    }
+    s.push_str("\n## Notes\n\n");
+    s
+}
+
+/// File name (title) for a new note from a template.
+pub fn template_title(t: Template, today: NaiveDate) -> String {
+    match t {
+        Template::Lecture => format!("{} Lecture", today.format("%Y-%m-%d")),
+        Template::Meeting => format!("{} Meeting", today.format("%Y-%m-%d")),
+        Template::WeeklyReview => {
+            let w = today.iso_week();
+            format!("{}-W{:02} Weekly review", w.year(), w.week())
+        }
+        Template::Blank => UNTITLED.to_string(),
+    }
+}
+
+pub fn template_content(t: Template, title: &str, notebook: &str, today: NaiveDate, week_starts_monday: bool) -> String {
+    match t {
+        Template::Lecture => lecture_template(title, notebook, &long_date(today)),
+        Template::Meeting => meeting_template(title, &long_date(today)),
+        Template::WeeklyReview => weekly_review_template(title, &long_date(week_start(today, week_starts_monday))),
+        Template::Blank => String::new(),
+    }
+}
+
+/// Case-insensitive ASCII prefix test (never panics on UTF-8 input).
+fn starts_with_ci(s: &str, prefix: &str) -> bool {
+    s.get(..prefix.len()).is_some_and(|p| p.eq_ignore_ascii_case(prefix))
+}
+
+/// The URL to open for a web or e-mail link: `http(s)://…`, `mailto:…`, or
+/// `www.…` (opened as https). Other schemes are deliberately not opened.
+pub fn external_url(link: &str) -> Option<String> {
+    let l = link.trim();
+    if starts_with_ci(l, "www.") && l.len() > 4 {
+        return Some(format!("https://{l}"));
+    }
+    for prefix in ["http://", "https://", "mailto:"] {
+        if starts_with_ci(l, prefix) && l.len() > prefix.len() {
+            return Some(l.to_string());
+        }
+    }
+    None
+}
+
+/// The scheme of a URL that is *not* a web/e-mail link (`file://`,
+/// `ftp://`, `zotero://`, …). Such links are not opened: handing arbitrary
+/// URLs to the OS can launch programs.
+pub fn other_url_scheme(link: &str) -> Option<&str> {
+    let l = link.trim();
+    let i = l.find("://")?;
+    let scheme = &l[..i];
+    let valid = scheme.len() >= 2
+        && scheme.chars().next().is_some_and(|c| c.is_ascii_alphabetic())
+        && scheme.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'));
+    (valid && external_url(l).is_none()).then_some(scheme)
+}
+
+/// A link to something inside the notes folder.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct LinkTarget {
+    /// `/`-separated path without `./` prefix ("" for a same-note anchor).
+    pub path: String,
+    /// Heading anchor after `#`, if any.
+    pub anchor: Option<String>,
+    /// The path started with `/` (relative to the notes root).
+    pub root: bool,
+}
+
+/// Decode `%XX` escapes (invalid escapes are kept as-is).
+pub fn percent_decode(s: &str) -> String {
+    if !s.contains('%') {
+        return s.to_string();
+    }
+    let b = s.as_bytes();
+    let mut out: Vec<u8> = Vec::with_capacity(b.len());
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] == b'%' && i + 2 < b.len() {
+            let hex = |c: u8| (c as char).to_digit(16);
+            if let (Some(h), Some(l)) = (hex(b[i + 1]), hex(b[i + 2])) {
+                out.push((h * 16 + l) as u8);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(b[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// Parse a link target as produced by the editor: `[[Note]]`, `[[Note|alias]]`,
+/// `Note`, `sub/Note.md`, `../Other%20note.md#heading`, `<a b.md>`, `#heading`.
+pub fn parse_link(raw: &str) -> LinkTarget {
+    let mut s = raw.trim();
+    if let Some(inner) = s.strip_prefix("[[").and_then(|x| x.strip_suffix("]]")) {
+        s = inner;
+    }
+    if let Some(inner) = s.strip_prefix('<').and_then(|x| x.strip_suffix('>')) {
+        s = inner;
+    }
+    if let Some(i) = s.find('|') {
+        s = &s[..i];
+    }
+    let (path, anchor) = match s.find('#') {
+        Some(i) => (&s[..i], Some(&s[i + 1..])),
+        None => (s, None),
+    };
+    let decoded = percent_decode(path.trim()).replace('\\', "/");
+    let root = decoded.starts_with('/');
+    let mut p = decoded.trim_start_matches('/');
+    while let Some(rest) = p.strip_prefix("./") {
+        p = rest;
+    }
+    LinkTarget {
+        path: p.trim().to_string(),
+        anchor: anchor.map(|a| percent_decode(a.trim())).filter(|a| !a.is_empty()),
+        root,
+    }
+}
+
+/// Join a relative link onto folder `base`, resolving `.` and `..`.
+/// `None` if it escapes the notes root or is empty.
+pub fn join_rel(base: &str, rel: &str) -> Option<String> {
+    let mut parts: Vec<&str> = base.split('/').filter(|s| !s.is_empty()).collect();
+    for p in rel.split('/') {
+        match p {
+            "" | "." => {}
+            ".." => {
+                parts.pop()?;
+            }
+            p => parts.push(p),
+        }
+    }
+    (!parts.is_empty()).then(|| parts.join("/"))
+}
+
+fn with_md(p: &str) -> String {
+    if has_md_ext(p) {
+        p.to_string()
+    } else {
+        format!("{p}.md")
+    }
+}
+
+/// Last path component of a link without `.md`.
+fn link_stem(path: &str) -> &str {
+    display_name(path).trim()
+}
+
+/// Unicode-aware, allocation-free case-insensitive equality.
+fn eq_ci(a: &str, b: &str) -> bool {
+    a.chars().flat_map(char::to_lowercase).eq(b.chars().flat_map(char::to_lowercase))
+}
+
+/// Does the link point at an attachment (image, PDF, …) rather than a note?
+fn is_file_link(path: &str) -> bool {
+    let file = last_component(path);
+    match file.rfind('.') {
+        Some(i) if i > 0 => {
+            let ext = &file[i + 1..];
+            FILE_EXTS.iter().any(|x| x.eq_ignore_ascii_case(ext))
+        }
+        _ => false,
+    }
+}
+
+/// Resolve a note link: relative to the current note's folder, then from
+/// the notes root (exact, then case-insensitive), then by note name
+/// anywhere (preferring the current notebook). Names are also compared in
+/// their file-name-safe form, so `[[Week 1: Intro]]` finds `Week 1- Intro.md`.
+pub fn resolve_note_link(t: &LinkTarget, entries: &[NoteEntry], cur_rel: &str) -> Option<String> {
+    if t.path.is_empty() {
+        return None;
+    }
+    let file = with_md(&t.path);
+    let cands = [if t.root { None } else { join_rel(parent_rel(cur_rel), &file) }, join_rel("", &file)];
+    let notes = || entries.iter().filter(|e| !e.is_dir);
+    for c in cands.iter().flatten() {
+        if let Some(e) = notes().find(|e| e.rel == *c) {
+            return Some(e.rel.clone());
+        }
+    }
+    for c in cands.iter().flatten() {
+        if let Some(e) = notes().find(|e| eq_ci(&e.rel, c)) {
+            return Some(e.rel.clone());
+        }
+    }
+    let stem = link_stem(&t.path);
+    if stem.is_empty() {
+        return None;
+    }
+    let safe = sanitize_component(stem);
+    let safe = safe.as_deref().filter(|s| *s != stem);
+    let nb = notebook_of(cur_rel);
+    let mut fallback = None;
+    for e in notes().filter(|e| eq_ci(&e.name, stem) || safe.is_some_and(|s| eq_ci(&e.name, s))) {
+        if !nb.is_empty() && notebook_of(&e.rel) == nb {
+            return Some(e.rel.clone());
+        }
+        if fallback.is_none() {
+            fallback = Some(e.rel.clone());
+        }
+    }
+    fallback
+}
+
+/// A link that names a folder (`[[CS 101]]`, `Lectures/`): relative to the
+/// current note's folder, then from the notes root; exact, then
+/// case-insensitive.
+pub fn resolve_folder_link(t: &LinkTarget, entries: &[NoteEntry], cur_rel: &str) -> Option<String> {
+    let path = t.path.trim_end_matches('/');
+    if path.is_empty() {
+        return None;
+    }
+    let cands = [if t.root { None } else { join_rel(parent_rel(cur_rel), path) }, join_rel("", path)];
+    let dirs = || entries.iter().filter(|e| e.is_dir);
+    for c in cands.iter().flatten() {
+        if let Some(e) = dirs().find(|e| e.rel == *c) {
+            return Some(e.rel.clone());
+        }
+    }
+    cands.iter().flatten().find_map(|c| dirs().find(|e| eq_ci(&e.rel, c)).map(|e| e.rel.clone()))
+}
+
+/// Where a note created from a link to a missing note goes, and its name:
+/// the folder part of the link when that folder exists (relative to the
+/// current note, then from the root), otherwise the current note's notebook
+/// (`None` = the default folder). The name is `None` when the link has none.
+pub fn new_note_target(t: &LinkTarget, entries: &[NoteEntry], cur_rel: &str) -> (Option<String>, Option<String>) {
+    let name = link_stem(&t.path);
+    let name = (!name.is_empty()).then(|| name.to_string());
+    let dir_part = parent_rel(t.path.trim_end_matches('/'));
+    if !dir_part.is_empty() {
+        let dir_link = LinkTarget { path: dir_part.to_string(), anchor: None, root: t.root };
+        if let Some(d) = resolve_folder_link(&dir_link, entries, cur_rel) {
+            return (Some(d), name);
+        }
+    }
+    let nb = notebook_of(cur_rel);
+    let folder = (!nb.is_empty() && is_dir(entries, nb)).then(|| nb.to_string());
+    (folder, name)
+}
+
+/// GitHub-style heading slug: "Key ideas!" → "key-ideas".
+fn slug(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for c in s.trim().chars() {
+        if c.is_alphanumeric() || c == '_' {
+            out.extend(c.to_lowercase());
+        } else if c == ' ' || c == '-' {
+            out.push('-');
+        }
+    }
+    out
+}
+
+/// Char index of the heading an anchor refers to.
+fn find_heading(items: &[(u8, String, usize)], anchor: &str) -> Option<usize> {
+    let want = slug(anchor);
+    items.iter().find(|(_, title, _)| eq_ci(title, anchor) || (!want.is_empty() && slug(title) == want)).map(|h| h.2)
+}
+
+// ---------------------------------------------------------------------------
+// Editor bridge
+// ---------------------------------------------------------------------------
+
+/// Stand-ins for functions provided by `notes/editor.rs` (implemented in
+/// parallel). The integrator replaces this whole module with thin wrappers
+/// around the real editor functions; nothing else in this file needs to change.
+mod editor_bridge {
+    use crate::notes::editor::EditorState;
+    use crate::notes::store::OpenNote;
+
+    /// Move the editor cursor to `char_index` and scroll it into view.
+    pub(super) fn jump_to(ed: &mut EditorState, char_index: usize) {
+        let _ = (ed, char_index);
+    }
+
+    /// Short status text for the footer (word count etc.).
+    pub(super) fn status_line(note: &OpenNote, ed: &mut EditorState) -> String {
+        let _ = ed;
+        let words = note.text.split_whitespace().count();
+        let mins = words.div_ceil(220).max(1);
+        format!("{words} word{} · {mins} min read", if words == 1 { "" } else { "s" })
+    }
+
+    /// Headings as (level 1–6, title, char index of the heading line).
+    pub(super) fn outline(text: &str) -> Vec<(u8, String, usize)> {
+        let mut out = Vec::new();
+        let mut fence: Option<(char, usize)> = None;
+        let mut pos = 0usize; // char index of the current line start
+        for line in text.split('\n') {
+            let line_chars = line.chars().count();
+            let trimmed = line.trim_start_matches(' ');
+            if line.len() - trimmed.len() <= 3 {
+                if let Some((c, n)) = fence_marker(trimmed) {
+                    match fence {
+                        None => fence = Some((c, n)),
+                        Some((fc, fnum)) => {
+                            let rest = trimmed.trim_start_matches(c);
+                            if c == fc && n >= fnum && rest.trim().is_empty() {
+                                fence = None;
+                            }
+                        }
+                    }
+                } else if fence.is_none() {
+                    if let Some((level, title)) = atx_heading(trimmed) {
+                        out.push((level, title, pos));
+                    }
+                }
+            }
+            pos += line_chars + 1;
+        }
+        out
+    }
+
+    /// ``` or ~~~ fence (3+ chars): (char, run length).
+    fn fence_marker(s: &str) -> Option<(char, usize)> {
+        let c = s.chars().next().filter(|c| *c == '`' || *c == '~')?;
+        let n = s.chars().take_while(|x| *x == c).count();
+        (n >= 3).then_some((c, n))
+    }
+
+    /// `# Title ##` → (1, "Title").
+    fn atx_heading(s: &str) -> Option<(u8, String)> {
+        let level = s.chars().take_while(|c| *c == '#').count();
+        if !(1..=6).contains(&level) {
+            return None;
+        }
+        let rest = &s[level..];
+        if !(rest.is_empty() || rest.starts_with([' ', '\t'])) {
+            return None;
+        }
+        let mut title = rest.trim();
+        // Optional closing sequence: " ##".
+        let without = title.trim_end_matches('#');
+        if without.len() < title.len() && (without.is_empty() || without.ends_with([' ', '\t'])) {
+            title = without.trim_end();
+        }
+        (!title.is_empty()).then(|| (level as u8, title.to_string()))
+    }
+
+    /// Toggle between editing and reading view.
+    pub(super) fn toggle_mode(ed: &mut EditorState) {
+        let _ = ed;
+    }
+
+    /// Is the editor in reading view?
+    pub(super) fn is_reading(ed: &EditorState) -> bool {
+        let _ = ed;
+        false
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn outline_headings_and_fences() {
+            let text = "# Title\nintro\n## Part é\n```\n# not a heading\n```\n### Deep ###\n#nospace\n####### seven\n    # indented code\n## \n";
+            let o = outline(text);
+            let titles: Vec<&str> = o.iter().map(|h| h.1.as_str()).collect();
+            assert_eq!(titles, ["Title", "Part é", "Deep"]);
+            assert_eq!(o[0].0, 1);
+            assert_eq!(o[1].0, 2);
+            assert_eq!(o[2].0, 3);
+            // Char (not byte) indices of the heading lines.
+            let chars: Vec<char> = text.chars().collect();
+            for (_, t, i) in &o {
+                let line: String = chars[*i..].iter().take_while(|c| **c != '\n').collect();
+                assert!(line.contains(t.as_str()), "{line:?} vs {t:?}");
+            }
+        }
+
+        #[test]
+        fn outline_tilde_fence_and_unclosed() {
+            assert!(outline("~~~\n# a\n~~~~\n# b").iter().map(|h| h.1.as_str()).eq(["b"]));
+            // A shorter closing fence doesn't close it.
+            assert!(outline("````\n```\n# x\n").is_empty());
+            // Mismatched char doesn't close.
+            assert!(outline("```\n~~~\n# y\n").is_empty());
+            assert!(outline("").is_empty());
+        }
+
+        #[test]
+        fn heading_variants() {
+            assert_eq!(atx_heading("# A #"), Some((1, "A".into())));
+            assert_eq!(atx_heading("## C#"), Some((2, "C#".into())));
+            assert_eq!(atx_heading("#\tTab"), Some((1, "Tab".into())));
+            assert_eq!(atx_heading("# #"), None);
+            assert_eq!(atx_heading("#"), None);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn dir(rel: &str) -> NoteEntry {
+        NoteEntry {
+            rel: rel.into(),
+            name: last_component(rel).into(),
+            is_dir: true,
+            depth: depth_of(rel),
+            modified: None,
+        }
+    }
+
+    fn note(rel: &str) -> NoteEntry {
+        NoteEntry {
+            rel: rel.into(),
+            name: display_name(rel).into(),
+            is_dir: false,
+            depth: depth_of(rel),
+            modified: None,
+        }
+    }
+
+    /// Display order as produced by `NoteStore::scan`.
+    fn tree() -> Vec<NoteEntry> {
+        vec![
+            dir("CS 101"),
+            dir("CS 101/Lectures"),
+            note("CS 101/Lectures/Intro.md"),
+            note("CS 101/Lectures/Recursion.md"),
+            note("CS 101/Syllabus.md"),
+            dir("CS 1010"),
+            note("CS 1010/Intro.md"),
+            dir("Math"),
+            note("Math/Limits.md"),
+            note("Inbox.md"),
+        ]
+    }
+
+    #[test]
+    fn within_and_ancestors() {
+        assert!(is_within("a/b", "a"));
+        assert!(is_within("a/b/c.md", "a/b"));
+        assert!(!is_within("ab", "a"));
+        assert!(!is_within("a", "a"));
+        assert!(!is_within("CS 1010/x.md", "CS 101"));
+        assert!(!is_within("a", ""));
+        assert_eq!(ancestors("a/b/c.md").collect::<Vec<_>>(), ["a", "a/b"]);
+        assert_eq!(ancestors("top.md").count(), 0);
+        assert_eq!(ancestors("ä/ö/ü.md").collect::<Vec<_>>(), ["ä", "ä/ö"]);
+    }
+
+    #[test]
+    fn names() {
+        assert_eq!(display_name("CS 101/Lectures/Intro.md"), "Intro");
+        assert_eq!(display_name("CS 101/Lectures"), "Lectures");
+        assert_eq!(display_name("Notes.MD"), "Notes");
+        assert_eq!(display_name(".md"), ".md");
+        assert_eq!(display_name("Café ☕.md"), "Café ☕");
+        assert_eq!(notebook_of("CS 101/Lectures/Intro.md"), "CS 101");
+        assert_eq!(notebook_of("Inbox.md"), "");
+        assert_eq!(notebook_of_folder("CS 101/Lectures"), "CS 101");
+        assert_eq!(notebook_of_folder("Math"), "Math");
+        assert_eq!(depth_of("a/b/c"), 2);
+    }
+
+    #[test]
+    fn rewrite_paths() {
+        assert_eq!(rewrite_rel("CS 101", "CS 102", "CS 101").as_deref(), Some("CS 102"));
+        assert_eq!(rewrite_rel("CS 101", "CS 102", "CS 101/L/I.md").as_deref(), Some("CS 102/L/I.md"));
+        assert_eq!(rewrite_rel("CS 101", "CS 102", "CS 1010/I.md"), None);
+        assert_eq!(rewrite_rel("a/x.md", "b/x.md", "a/x.md").as_deref(), Some("b/x.md"));
+        assert_eq!(rewrite_rel("a/x.md", "b/x.md", "a/y.md"), None);
+        assert_eq!(rewrite_rel("Ä", "Ö", "Ä/ü.md").as_deref(), Some("Ö/ü.md"));
+    }
+
+    #[test]
+    fn move_rules() {
+        let t = tree();
+        assert!(can_move(&t, "CS 101/Syllabus.md", "Math"));
+        assert!(can_move(&t, "CS 101/Syllabus.md", ""));
+        assert!(can_move(&t, "CS 101/Lectures", "Math"));
+        assert!(can_move(&t, "CS 101/Lectures", ""));
+        // No-ops and cycles.
+        assert!(!can_move(&t, "CS 101/Syllabus.md", "CS 101"));
+        assert!(!can_move(&t, "Inbox.md", ""));
+        assert!(!can_move(&t, "CS 101", "CS 101"));
+        assert!(!can_move(&t, "CS 101", "CS 101/Lectures"));
+        assert!(!can_move(&t, "CS 101", ""));
+        // Unknown source / destination, or a note as destination.
+        assert!(!can_move(&t, "Nope.md", "Math"));
+        assert!(!can_move(&t, "Inbox.md", "Nowhere"));
+        assert!(!can_move(&t, "Inbox.md", "Math/Limits.md"));
+        // Prefix collisions are not "inside".
+        assert!(can_move(&t, "CS 101/Lectures", "CS 1010"));
+
+        // Depth limit: items may live at most MAX_DEPTH - 1 levels deep.
+        let mut deep = Vec::new();
+        let mut path = String::new();
+        for i in 0..MAX_DEPTH - 1 {
+            if !path.is_empty() {
+                path.push('/');
+            }
+            path.push_str(&format!("d{i}"));
+            deep.push(dir(&path));
+        }
+        deep.push(dir("x"));
+        deep.push(dir("x/y"));
+        deep.push(note("x/y/n.md"));
+        deep.push(note("x/n.md"));
+        let deepest = path.clone(); // depth MAX_DEPTH - 2 folder
+        let parent_of_deepest = parent_rel(&deepest).to_string();
+        assert!(can_move(&deep, "x/n.md", &deepest)); // note ends at depth MAX_DEPTH - 1
+        assert!(!can_move(&deep, "x/y", &deepest)); // its note would be too deep
+        assert!(can_move(&deep, "x/y", &parent_of_deepest));
+    }
+
+    #[test]
+    fn rows_respect_collapse() {
+        let t = tree();
+        let mut out = Vec::new();
+        let none = HashSet::new();
+        visible_rows(&t, &none, None, &mut out);
+        let names: Vec<&str> = out.iter().map(|&i| t[i].rel.as_str()).collect();
+        assert_eq!(names, ["CS 101", "CS 1010", "Math", "Inbox.md"]);
+
+        let exp: HashSet<String> = ["CS 101".to_string()].into_iter().collect();
+        visible_rows(&t, &exp, None, &mut out);
+        let names: Vec<&str> = out.iter().map(|&i| t[i].rel.as_str()).collect();
+        assert_eq!(names, ["CS 101", "CS 101/Lectures", "CS 101/Syllabus.md", "CS 1010", "Math", "Inbox.md"]);
+
+        let exp: HashSet<String> = ["CS 101".to_string(), "CS 101/Lectures".to_string(), "Math".to_string()].into_iter().collect();
+        visible_rows(&t, &exp, None, &mut out);
+        assert_eq!(out.len(), 9); // everything except CS 1010/Intro.md
+
+        // Expanded child inside a collapsed parent stays hidden.
+        let exp: HashSet<String> = ["CS 101/Lectures".to_string()].into_iter().collect();
+        visible_rows(&t, &exp, None, &mut out);
+        assert_eq!(out.len(), 4);
+    }
+
+    #[test]
+    fn filtering() {
+        let t = tree();
+        let m = filter_mask(&t, "intro");
+        let shown: Vec<&str> = t.iter().zip(&m).filter(|(_, m)| **m).map(|(e, _)| e.rel.as_str()).collect();
+        assert_eq!(shown, ["CS 101", "CS 101/Lectures", "CS 101/Lectures/Intro.md", "CS 1010", "CS 1010/Intro.md"]);
+        // Folder names alone don't match.
+        assert!(filter_mask(&t, "lectures").iter().all(|m| !m));
+        let m = filter_mask(&t, "inbox");
+        assert_eq!(m.iter().filter(|m| **m).count(), 1);
+        let mut out = Vec::new();
+        visible_rows(&t, &HashSet::new(), Some(&m), &mut out);
+        assert_eq!(out, [9]);
+        assert!(filter_mask(&[], "x").is_empty());
+    }
+
+    #[test]
+    fn counts_and_recent() {
+        let mut t = tree();
+        assert_eq!(notebook_counts(&t), [(0, 3), (5, 1), (7, 1)]);
+        let base = SystemTime::UNIX_EPOCH + Duration::from_secs(1_000_000);
+        t[2].modified = Some(base + Duration::from_secs(5));
+        t[8].modified = Some(base + Duration::from_secs(10));
+        t[9].modified = Some(base);
+        t[0].modified = Some(base + Duration::from_secs(99)); // folders are ignored
+        assert_eq!(recent_notes(&t, 12), [8, 2, 9]);
+        assert_eq!(recent_notes(&t, 2), [8, 2]);
+    }
+
+    #[test]
+    fn relative_times() {
+        let now = SystemTime::UNIX_EPOCH + Duration::from_secs(10_000_000);
+        let ago_s = |s: u64| relative_time(now - Duration::from_secs(s), now);
+        assert_eq!(ago_s(0), "just now");
+        assert_eq!(ago_s(59), "just now");
+        assert_eq!(ago_s(60), "1 min ago");
+        assert_eq!(ago_s(3 * 60 + 5), "3 min ago");
+        assert_eq!(ago_s(3 * 3600 + 10), "3 h ago");
+        assert_eq!(ago_s(30 * 3600), "yesterday");
+        assert_eq!(ago_s(4 * 86400), "4 days ago");
+        assert!(ago_s(60 * 86400).contains(", 19")); // a date in 1970
+        // Future timestamps (clock skew) don't panic.
+        assert_eq!(relative_time(now + Duration::from_secs(50), now), "just now");
+        let d = NaiveDate::from_ymd_opt(2026, 11, 20).unwrap().and_hms_opt(12, 0, 0).unwrap();
+        assert_eq!(ago_naive(d - chrono::Duration::minutes(5), d), "5 min ago");
+        assert_eq!(ago_naive(d + chrono::Duration::minutes(5), d), "just now");
+        assert_eq!(ago_naive(d - chrono::Duration::days(40), d), "Oct 11, 2026");
+    }
+
+    #[test]
+    fn trash_timestamps() {
+        let t = trash_deleted_at("20261120-101530 Intro.md").unwrap();
+        assert_eq!(t.format("%Y-%m-%d %H:%M:%S").to_string(), "2026-11-20 10:15:30");
+        assert!(trash_deleted_at("20261120-101530-2 Intro.md").is_some());
+        assert!(trash_deleted_at("Intro.md").is_none());
+        assert!(trash_deleted_at("").is_none());
+        assert!(trash_deleted_at("2026112ä-101530 x").is_none()); // non-ASCII doesn't panic
+    }
+
+    #[test]
+    fn heading_sync() {
+        assert_eq!(sync_heading("# Old\nbody", "Old", "New").as_deref(), Some("# New\nbody"));
+        assert_eq!(sync_heading("# Old\r\nbody", "Old", "New").as_deref(), Some("# New\r\nbody"));
+        assert_eq!(sync_heading("# Old", "Old", "New").as_deref(), Some("# New"));
+        assert_eq!(sync_heading("# Other\nbody", "Old", "New"), None);
+        assert_eq!(sync_heading("## Old\nbody", "Old", "New"), None);
+        assert_eq!(sync_heading("text\n# Old", "Old", "New"), None);
+        assert_eq!(sync_heading("# Old\n", "Old", "Old"), None);
+        assert_eq!(sync_heading("", "Old", "New"), None);
+        assert_eq!(sync_heading("# Écrit\nx", "Écrit", "Été").as_deref(), Some("# Été\nx"));
+    }
+
+    #[test]
+    fn templates() {
+        let d = NaiveDate::from_ymd_opt(2026, 11, 20).unwrap();
+        assert_eq!(long_date(d), "Friday, November 20, 2026");
+        assert_eq!(
+            lecture_template("Recursion", "CS 101", "Friday, November 20, 2026"),
+            "# Recursion\n\n**Course:** CS 101  \n**Date:** Friday, November 20, 2026  \n**Topics:** \n\n## Key ideas\n\n- \n\n\
+             ## Notes\n\n\n## Questions\n\n- [ ] \n\n## Summary\n\n"
+        );
+        let m = meeting_template("Standup", "today");
+        assert!(m.starts_with("# Standup\n\n**Date:** today"));
+        assert!(m.contains("## Action items\n\n- [ ] "));
+        let w = weekly_review_template("Review", "Monday, November 16, 2026");
+        for s in ["## Wins", "## Challenges", "## Next week", "**Week of:** Monday, November 16, 2026"] {
+            assert!(w.contains(s), "{s}");
+        }
+        assert_eq!(template_title(Template::Lecture, d), "2026-11-20 Lecture");
+        assert_eq!(template_title(Template::Meeting, d), "2026-11-20 Meeting");
+        assert_eq!(template_title(Template::WeeklyReview, d), "2026-W47 Weekly review");
+        assert_eq!(template_title(Template::Blank, d), "Untitled");
+        let c = template_content(Template::WeeklyReview, "R", "nb", d, true);
+        assert!(c.contains("Monday, November 16, 2026"));
+        let c = template_content(Template::WeeklyReview, "R", "nb", d, false);
+        assert!(c.contains("Sunday, November 15, 2026"));
+        assert!(template_content(Template::Lecture, "L", "CS 101", d, true).contains("**Course:** CS 101"));
+        assert!(template_content(Template::Blank, "B", "nb", d, true).is_empty());
+        // Every template title is a valid file name as-is.
+        for t in Template::ALL {
+            let title = template_title(t, d);
+            assert_eq!(crate::notes::store::sanitize_component(&title).as_deref(), Some(title.as_str()));
+        }
+    }
+
+    #[test]
+    fn week_starts() {
+        let fri = NaiveDate::from_ymd_opt(2026, 11, 20).unwrap();
+        assert_eq!(week_start(fri, true), NaiveDate::from_ymd_opt(2026, 11, 16).unwrap());
+        assert_eq!(week_start(fri, false), NaiveDate::from_ymd_opt(2026, 11, 15).unwrap());
+        let mon = NaiveDate::from_ymd_opt(2026, 11, 16).unwrap();
+        assert_eq!(week_start(mon, true), mon);
+        let sun = NaiveDate::from_ymd_opt(2026, 11, 15).unwrap();
+        assert_eq!(week_start(sun, false), sun);
+        assert_eq!(week_start(sun, true), NaiveDate::from_ymd_opt(2026, 11, 9).unwrap());
+    }
+
+    #[test]
+    fn daily() {
+        let d = NaiveDate::from_ymd_opt(2026, 11, 20).unwrap();
+        let s = daily_note(d, &[]);
+        assert_eq!(s, "# Friday, November 20, 2026\n\n## Tasks due today\n\n_Nothing due today._\n\n## Notes\n\n");
+        let s = daily_note(d, &[("Essay".into(), false), ("Lab\nreport ".into(), true)]);
+        assert!(s.contains("- [ ] Essay\n"));
+        assert!(s.contains("- [ ] Lab report _(overdue)_\n"));
+        assert!(s.ends_with("## Notes\n\n"));
+        assert_eq!(one_line("  a \r\n b\n\nc "), "a b c");
+    }
+
+    #[test]
+    fn external_links() {
+        assert_eq!(external_url("https://example.com").as_deref(), Some("https://example.com"));
+        assert_eq!(external_url(" HTTP://x.y ").as_deref(), Some("HTTP://x.y"));
+        assert_eq!(external_url("www.rust-lang.org").as_deref(), Some("https://www.rust-lang.org"));
+        assert_eq!(external_url("mailto:a@b.c").as_deref(), Some("mailto:a@b.c"));
+        assert_eq!(external_url("HTTPS://x.y/a?b#c").as_deref(), Some("HTTPS://x.y/a?b#c"));
+        // Other schemes are never opened.
+        assert_eq!(external_url("zotero://select/items/1"), None);
+        assert_eq!(external_url("file:///Applications/Calculator.app"), None);
+        assert_eq!(external_url("javascript:alert(1)"), None);
+        assert_eq!(external_url("Intro"), None);
+        assert_eq!(external_url("Lectures/Intro.md"), None);
+        assert_eq!(external_url("://nothing"), None);
+        assert_eq!(external_url("http://"), None);
+        assert_eq!(external_url("a b://x"), None);
+        assert_eq!(external_url("mailto:"), None);
+        assert_eq!(external_url("ww"), None);
+        assert_eq!(external_url("é://x"), None);
+        assert_eq!(external_url("[[Note]]"), None);
+        assert_eq!(external_url("www."), None);
+        assert_eq!(external_url("https://"), None);
+        assert_eq!(external_url("ünïcode"), None);
+    }
+
+    #[test]
+    fn other_schemes() {
+        assert_eq!(other_url_scheme("file:///etc/passwd"), Some("file"));
+        assert_eq!(other_url_scheme(" zotero://select/items/1 "), Some("zotero"));
+        assert_eq!(other_url_scheme("svn+ssh://host/repo"), Some("svn+ssh"));
+        // Web / mail links are handled by `external_url`.
+        assert_eq!(other_url_scheme("https://example.com"), None);
+        assert_eq!(other_url_scheme("mailto:a@b.c"), None);
+        // Not URLs: notes, Windows drive letters, odd text.
+        assert_eq!(other_url_scheme("Intro"), None);
+        assert_eq!(other_url_scheme("Week 1: Intro"), None);
+        assert_eq!(other_url_scheme("C://x"), None);
+        assert_eq!(other_url_scheme("://x"), None);
+        assert_eq!(other_url_scheme("a b://x"), None);
+        assert_eq!(other_url_scheme("é://x"), None);
+    }
+
+    #[test]
+    fn percent_decoding() {
+        assert_eq!(percent_decode("Intro%20Notes.md"), "Intro Notes.md");
+        assert_eq!(percent_decode("caf%C3%A9"), "café");
+        assert_eq!(percent_decode("100%"), "100%");
+        assert_eq!(percent_decode("50%2"), "50%2");
+        assert_eq!(percent_decode("%zz"), "%zz");
+        assert_eq!(percent_decode("%"), "%");
+        assert_eq!(percent_decode("é%20ü"), "é ü");
+        assert_eq!(percent_decode("%FF"), "\u{FFFD}");
+    }
+
+    #[test]
+    fn link_parsing() {
+        let p = parse_link("[[Intro]]");
+        assert_eq!(p, LinkTarget { path: "Intro".into(), anchor: None, root: false });
+        let p = parse_link("[[Intro|the intro]]");
+        assert_eq!(p.path, "Intro");
+        let p = parse_link("./Lectures/Week%201.md#Key ideas");
+        assert_eq!(p.path, "Lectures/Week 1.md");
+        assert_eq!(p.anchor.as_deref(), Some("Key ideas"));
+        let p = parse_link("#summary");
+        assert_eq!(p.path, "");
+        assert_eq!(p.anchor.as_deref(), Some("summary"));
+        let p = parse_link("/CS 101/Syllabus.md");
+        assert!(p.root);
+        assert_eq!(p.path, "CS 101/Syllabus.md");
+        let p = parse_link("<My Note.md>");
+        assert_eq!(p.path, "My Note.md");
+        let p = parse_link("sub\\Note");
+        assert_eq!(p.path, "sub/Note");
+        let p = parse_link("Note#");
+        assert_eq!(p.anchor, None);
+        assert_eq!(parse_link("").path, "");
+    }
+
+    #[test]
+    fn joining() {
+        assert_eq!(join_rel("CS 101", "Lectures/Intro.md").as_deref(), Some("CS 101/Lectures/Intro.md"));
+        assert_eq!(join_rel("CS 101/Lectures", "../Syllabus.md").as_deref(), Some("CS 101/Syllabus.md"));
+        assert_eq!(join_rel("CS 101", "./x/../y.md").as_deref(), Some("CS 101/y.md"));
+        assert_eq!(join_rel("", "a.md").as_deref(), Some("a.md"));
+        assert_eq!(join_rel("", "../a.md"), None);
+        assert_eq!(join_rel("a", "../../b.md"), None);
+        assert_eq!(join_rel("a", ".."), None);
+        assert_eq!(join_rel("", ""), None);
+    }
+
+    #[test]
+    fn link_resolution() {
+        let t = tree();
+        let r = |raw: &str, cur: &str| resolve_note_link(&parse_link(raw), &t, cur);
+        // Relative to the current note's folder.
+        assert_eq!(r("Recursion", "CS 101/Lectures/Intro.md").as_deref(), Some("CS 101/Lectures/Recursion.md"));
+        assert_eq!(r("../Syllabus.md", "CS 101/Lectures/Intro.md").as_deref(), Some("CS 101/Syllabus.md"));
+        // From the root.
+        assert_eq!(r("Math/Limits", "CS 101/Syllabus.md").as_deref(), Some("Math/Limits.md"));
+        assert_eq!(r("/Inbox.md", "CS 101/Syllabus.md").as_deref(), Some("Inbox.md"));
+        // Case-insensitive path.
+        assert_eq!(r("math/limits.MD", "Inbox.md").as_deref(), Some("Math/Limits.md"));
+        // By name anywhere, preferring the current notebook.
+        assert_eq!(r("[[intro]]", "CS 1010/Intro.md").as_deref(), Some("CS 1010/Intro.md"));
+        assert_eq!(r("[[Intro]]", "CS 101/Syllabus.md").as_deref(), Some("CS 101/Lectures/Intro.md"));
+        assert_eq!(r("[[limits]]", "CS 101/Syllabus.md").as_deref(), Some("Math/Limits.md"));
+        assert_eq!(r("[[Intro]]", "Inbox.md").as_deref(), Some("CS 101/Lectures/Intro.md"));
+        // Missing.
+        assert_eq!(r("[[Nope]]", "Inbox.md"), None);
+        assert_eq!(r("#anchor", "Inbox.md"), None);
+        assert_eq!(r("../../escape", "CS 101/Syllabus.md"), None);
+        // Folders are never note link targets.
+        assert_eq!(r("CS 101", "Inbox.md"), None);
+        // Names with characters that aren't allowed in file names.
+        let mut t2 = tree();
+        t2.push(note("Math/Week 1- Intro.md"));
+        let r2 = |raw: &str, cur: &str| resolve_note_link(&parse_link(raw), &t2, cur);
+        assert_eq!(r2("[[Week 1: Intro]]", "Inbox.md").as_deref(), Some("Math/Week 1- Intro.md"));
+        assert_eq!(r2("[[week 1: intro]]", "Inbox.md").as_deref(), Some("Math/Week 1- Intro.md"));
+        assert_eq!(r2("[[  ]]", "Inbox.md"), None);
+    }
+
+    #[test]
+    fn folder_links() {
+        let t = tree();
+        let r = |raw: &str, cur: &str| resolve_folder_link(&parse_link(raw), &t, cur);
+        assert_eq!(r("[[CS 101]]", "Inbox.md").as_deref(), Some("CS 101"));
+        assert_eq!(r("cs 101/lectures/", "Inbox.md").as_deref(), Some("CS 101/Lectures"));
+        assert_eq!(r("Lectures", "CS 101/Syllabus.md").as_deref(), Some("CS 101/Lectures"));
+        assert_eq!(r("../Math", "CS 101/Syllabus.md").as_deref(), Some("Math"));
+        assert_eq!(r("/Math", "CS 101/Lectures/Intro.md").as_deref(), Some("Math"));
+        // Notes are not folders; missing folders resolve to nothing.
+        assert_eq!(r("Inbox.md", "Inbox.md"), None);
+        assert_eq!(r("Nope", "Inbox.md"), None);
+        assert_eq!(r("", "Inbox.md"), None);
+        assert_eq!(r("../../..", "CS 101/Syllabus.md"), None);
+    }
+
+    #[test]
+    fn new_note_targets() {
+        let t = tree();
+        let tgt = |raw: &str, cur: &str| new_note_target(&parse_link(raw), &t, cur);
+        // Plain name: the current note's notebook.
+        assert_eq!(tgt("[[Graphs]]", "CS 101/Lectures/Intro.md"), (Some("CS 101".into()), Some("Graphs".into())));
+        // Top-level current note: default folder.
+        assert_eq!(tgt("[[Graphs]]", "Inbox.md"), (None, Some("Graphs".into())));
+        // Existing folder in the link (relative, then from the root).
+        assert_eq!(tgt("Lectures/Graphs", "CS 101/Syllabus.md"), (Some("CS 101/Lectures".into()), Some("Graphs".into())));
+        assert_eq!(tgt("Math/Series.md", "CS 101/Syllabus.md"), (Some("Math".into()), Some("Series".into())));
+        // Missing folder in the link: fall back to the current notebook.
+        assert_eq!(tgt("Nowhere/Graphs", "Math/Limits.md"), (Some("Math".into()), Some("Graphs".into())));
+        // No usable name.
+        assert_eq!(tgt("Lectures/", "CS 101/Syllabus.md").1, None);
+    }
+
+    #[test]
+    fn file_links() {
+        assert!(is_file_link("assets/diagram.png"));
+        assert!(is_file_link("Paper.PDF"));
+        assert!(!is_file_link("v1.2"));
+        assert!(!is_file_link("Intro.md"));
+        assert!(!is_file_link(".png"));
+        assert!(!is_file_link("folder.png/Note"));
+        assert_eq!(link_stem("Lectures/Week 1.md"), "Week 1");
+        assert_eq!(with_md("a"), "a.md");
+        assert_eq!(with_md("a.MD"), "a.MD");
+        assert!(eq_ci("ÉCOLE", "école"));
+        assert!(!eq_ci("abc", "abd"));
+    }
+
+    /// Drives the real `sidebar` / `central` / action code headlessly (an
+    /// egui `Context` without a window) through the main flows, checking the
+    /// state and the files on disk along the way.
+    #[test]
+    fn ui_smoke() {
+        use crate::state::ToastKind;
+        use crate::storage::Storage;
+
+        let root = std::env::temp_dir().join(format!("tempo-notes-ui-smoke-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let mut st = AppState::new(Storage::new(root.clone()));
+        let ctx = egui::Context::default();
+        ctx.set_fonts(theme::fonts(false));
+        let run = |st: &mut AppState, actions: Vec<Action>, width: f32| {
+            let input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(width, 800.0))),
+                focused: true,
+                ..Default::default()
+            };
+            let mut actions = Some(actions);
+            let _ = ctx.run_ui(input, |ui| {
+                egui::Panel::left("sidebar").show(ui, |ui| sidebar(ui, st));
+                egui::CentralPanel::default().show(ui, |ui| {
+                    central(ui, st);
+                    for a in actions.take().unwrap_or_default() {
+                        apply(ui, st, a);
+                    }
+                });
+            });
+        };
+        let open_rel = |st: &AppState| st.open_note.as_ref().map(|n| n.rel.clone()).unwrap_or_default();
+        let errors = |st: &AppState| st.toasts.iter().filter(|t| t.kind == ToastKind::Error).count();
+
+        // Empty state, then Cmd+Shift+N: creates the "Notes" notebook + a note.
+        run(&mut st, vec![], 1280.0);
+        assert!(st.open_note.is_none());
+        st.notes_ui.request_new_note = true;
+        run(&mut st, vec![], 1280.0);
+        run(&mut st, vec![], 1280.0);
+        assert_eq!(open_rel(&st), "Notes/Untitled.md");
+        assert!(!st.notes_ui.request_new_note);
+
+        // Renaming from the title field renames the file (sanitised).
+        st.notes_ui.title_buf = "Week 1: Intro".into();
+        run(&mut st, vec![Action::CommitTitle], 1280.0);
+        assert_eq!(open_rel(&st), "Notes/Week 1- Intro.md");
+        assert!(st.notes.exists("Notes/Week 1- Intro.md"));
+        run(&mut st, vec![], 1280.0);
+        assert_eq!(st.notes_ui.title_buf, "Week 1- Intro");
+
+        // Template, and a title rename that keeps the `# heading` in sync.
+        run(&mut st, vec![Action::Template(Template::Lecture)], 1280.0);
+        let lecture = format!("Notes/{} Lecture.md", st.today.format("%Y-%m-%d"));
+        assert_eq!(open_rel(&st), lecture);
+        assert!(st.open_note.as_ref().is_some_and(|n| n.text.contains("**Course:** Notes")));
+        run(&mut st, vec![], 1280.0);
+        st.notes_ui.title_buf = "Recursion".into();
+        run(&mut st, vec![Action::CommitTitle], 1280.0);
+        assert_eq!(open_rel(&st), "Notes/Recursion.md");
+        assert!(st.open_note.as_ref().is_some_and(|n| n.text.starts_with("# Recursion\n")));
+
+        // Daily note lists tasks due today; opening it again reuses the file.
+        let inbox = st.store.inbox_id();
+        let id = st.store.add_task(inbox, "Essay");
+        let today = st.today;
+        if let Some(t) = st.store.task_mut(id) {
+            t.due = Some(today);
+        }
+        run(&mut st, vec![Action::Daily], 1280.0);
+        let daily = format!("Daily/{}.md", today.format("%Y-%m-%d"));
+        assert_eq!(open_rel(&st), daily);
+        assert!(st.open_note.as_ref().is_some_and(|n| n.text.contains("- [ ] Essay")));
+        run(&mut st, vec![Action::Daily], 1280.0);
+        assert_eq!(open_rel(&st), daily);
+        assert!(!st.notes.exists(&format!("Daily/{} 2.md", today.format("%Y-%m-%d"))));
+
+        // New notebook and section through the inline prompt.
+        run(&mut st, vec![Action::PromptNotebook { in_sidebar: true }], 1280.0);
+        if let Some(nf) = st.notes_ui.new_folder.as_mut() {
+            nf.buf = "CS 101".into();
+        }
+        run(&mut st, vec![Action::CommitNewFolder], 1280.0);
+        assert!(is_dir(&st.notes.entries, "CS 101"));
+        run(&mut st, vec![Action::PromptSection(Some("CS 101".into()))], 1280.0);
+        if let Some(nf) = st.notes_ui.new_folder.as_mut() {
+            nf.buf = "Lectures".into();
+        }
+        run(&mut st, vec![Action::CommitNewFolder], 1280.0);
+        assert!(is_dir(&st.notes.entries, "CS 101/Lectures"));
+
+        // Task linked to a note follows moves and folder renames.
+        let week = "Notes/Week 1- Intro.md".to_string();
+        run(&mut st, vec![Action::CreateTask(week.clone())], 1280.0);
+        let linked = st.store.tasks.iter().find(|t| t.note.as_deref() == Some(week.as_str())).map(|t| t.id);
+        assert!(linked.is_some());
+        run(&mut st, vec![Action::MoveTo(week.clone(), "CS 101/Lectures".into())], 1280.0);
+        let moved = "CS 101/Lectures/Week 1- Intro.md";
+        assert!(st.notes.exists(moved) && !st.notes.exists(&week));
+        run(&mut st, vec![Action::Open(moved.into())], 1280.0);
+        assert_eq!(open_rel(&st), moved);
+        assert!(st.notes_ui.expanded.contains("CS 101/Lectures"));
+        st.notes_ui.rename = Some(Rename { rel: "CS 101".into(), orig: "CS 101".into(), buf: "CS 102".into(), focus: true });
+        run(&mut st, vec![Action::CommitRename], 1280.0);
+        let renamed = "CS 102/Lectures/Week 1- Intro.md";
+        assert_eq!(open_rel(&st), renamed);
+        assert!(st.notes_ui.expanded.contains("CS 102/Lectures") && !st.notes_ui.expanded.contains("CS 101"));
+        let note_of = |st: &AppState| linked.and_then(|id| st.store.task(id)).and_then(|t| t.note.clone());
+        assert_eq!(note_of(&st).as_deref(), Some(renamed));
+
+        // Links: a missing wiki note is created in the notebook; existing
+        // notes resolve by (sanitised) name; folders are revealed; other
+        // schemes are refused.
+        run(&mut st, vec![Action::Link("[[Graphs]]".into())], 1280.0);
+        assert_eq!(open_rel(&st), "CS 102/Graphs.md");
+        run(&mut st, vec![Action::Link("[[week 1: intro]]".into())], 1280.0);
+        assert_eq!(open_rel(&st), renamed);
+        st.notes_ui.expanded.clear();
+        run(&mut st, vec![Action::Link("[[Daily]]".into())], 1280.0);
+        assert_eq!(open_rel(&st), renamed);
+        assert!(st.notes_ui.expanded.contains("Daily"));
+        assert_eq!(errors(&st), 0);
+        run(&mut st, vec![Action::Link("file:///etc/passwd".into())], 1280.0);
+        assert_eq!(open_rel(&st), renamed);
+        assert_eq!(errors(&st), 1);
+        st.toasts.clear();
+
+        // Trash and restore (what app.rs does on "Move to trash").
+        st.open_note = None;
+        st.notes.trash("CS 102/Graphs.md").expect("trash");
+        run(&mut st, vec![Action::ToggleTrash], 1280.0);
+        run(&mut st, vec![], 1280.0);
+        let items = st.notes_ui.trash.clone().unwrap_or_default();
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].1, "CS 102/Graphs.md");
+        run(&mut st, vec![Action::Restore(items[0].0.clone())], 1280.0);
+        assert_eq!(open_rel(&st), "CS 102/Graphs.md");
+
+        // External edits: reloaded when clean, warned about (once) when dirty,
+        // and a vanished file keeps the buffer.
+        let rel = open_rel(&st);
+        st.notes.write(&rel, "from elsewhere\n").expect("write");
+        if let Some(n) = st.open_note.as_mut() {
+            n.disk_mtime = Some(SystemTime::UNIX_EPOCH);
+        }
+        rescan(&mut st, false);
+        assert_eq!(st.open_note.as_ref().map(|n| n.text.as_str()), Some("from elsewhere\n"));
+        if let Some(n) = st.open_note.as_mut() {
+            n.text.push_str("mine\n");
+            n.disk_mtime = Some(SystemTime::UNIX_EPOCH);
+        }
+        st.notes.write(&rel, "theirs\n").expect("write");
+        rescan(&mut st, false);
+        rescan(&mut st, false);
+        assert_eq!(st.open_note.as_ref().map(|n| n.text.as_str()), Some("from elsewhere\nmine\n"));
+        assert_eq!(st.toasts.iter().filter(|t| t.text.contains("changed on disk")).count(), 1);
+        std::fs::remove_file(st.notes.abs(&rel).expect("abs")).expect("remove");
+        rescan(&mut st, false);
+        assert!(st.toasts.iter().any(|t| t.text.contains("removed from disk")));
+        assert!(st.open_note.is_some());
+        st.flush_note(); // saving recreates it
+        assert_eq!(st.notes.read(&rel).ok().as_deref(), Some("from elsewhere\nmine\n"));
+
+        // Filter + Enter opens the first match; narrow window (no outline);
+        // back to the home page.
+        st.notes_ui.filter = "week".into();
+        st.notes_ui.filter_dirty = true;
+        run(&mut st, vec![], 700.0);
+        run(&mut st, vec![Action::OpenFirstMatch], 700.0);
+        assert_eq!(open_rel(&st), renamed);
+        run(&mut st, vec![Action::CloseNote], 1280.0);
+        run(&mut st, vec![], 1280.0);
+        assert!(st.open_note.is_none());
+        assert!(!st.notes_ui.home.recent.is_empty());
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn anchors() {
+        let items = vec![(1u8, "Key ideas!".to_string(), 10usize), (2, "Q&A".to_string(), 50), (2, "Été 2026".to_string(), 80)];
+        assert_eq!(find_heading(&items, "key-ideas"), Some(10));
+        assert_eq!(find_heading(&items, "Key ideas!"), Some(10));
+        assert_eq!(find_heading(&items, "qa"), Some(50));
+        assert_eq!(find_heading(&items, "été-2026"), Some(80));
+        assert_eq!(find_heading(&items, "missing"), None);
+        assert_eq!(find_heading(&items, "!!!"), None);
+        assert_eq!(slug(" Hello World "), "hello-world");
     }
 }

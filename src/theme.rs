@@ -64,6 +64,20 @@ fn candidates() -> &'static [(&'static str, &'static str)] {
     }
 }
 
+/// Read the first available system (regular, bold) pair once per process.
+/// The bytes are leaked into `'static` slices on purpose: egui then borrows
+/// them instead of copying owned buffers, so each font file sits in memory
+/// exactly once (and toggling the setting never re-reads or duplicates them).
+fn system_font_pair() -> Option<(&'static [u8], &'static [u8])> {
+    static PAIR: std::sync::OnceLock<Option<(&'static [u8], &'static [u8])>> = std::sync::OnceLock::new();
+    *PAIR.get_or_init(|| {
+        candidates().iter().find_map(|(reg, bold)| match (std::fs::read(reg), std::fs::read(bold)) {
+            (Ok(r), Ok(b)) => Some((&*Box::leak(r.into_boxed_slice()), &*Box::leak(b.into_boxed_slice()))),
+            _ => None,
+        })
+    })
+}
+
 /// Build font definitions. With `system_fonts`, a system regular/bold pair
 /// becomes the primary proportional font; egui's bundled fonts stay as
 /// fallbacks for symbols and emoji.
@@ -71,16 +85,13 @@ pub fn fonts(system_fonts: bool) -> FontDefinitions {
     let mut defs = FontDefinitions::default();
     let mut bold_list: Vec<String> = Vec::new();
     if system_fonts {
-        for (reg, bold) in candidates() {
-            if let (Ok(r), Ok(b)) = (std::fs::read(reg), std::fs::read(bold)) {
-                defs.font_data.insert("sys-regular".into(), Arc::new(FontData::from_owned(r)));
-                defs.font_data.insert("sys-bold".into(), Arc::new(FontData::from_owned(b)));
-                if let Some(p) = defs.families.get_mut(&FontFamily::Proportional) {
-                    p.insert(0, "sys-regular".into());
-                }
-                bold_list.push("sys-bold".into());
-                break;
+        if let Some((r, b)) = system_font_pair() {
+            defs.font_data.insert("sys-regular".into(), Arc::new(FontData::from_static(r)));
+            defs.font_data.insert("sys-bold".into(), Arc::new(FontData::from_static(b)));
+            if let Some(p) = defs.families.get_mut(&FontFamily::Proportional) {
+                p.insert(0, "sys-regular".into());
             }
+            bold_list.push("sys-bold".into());
         }
     }
     let fallback = defs.families.get(&FontFamily::Proportional).cloned().unwrap_or_default();

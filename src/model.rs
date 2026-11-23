@@ -116,33 +116,17 @@ impl Recurrence {
     /// Next date strictly after `from` according to this rule.
     pub fn next_after(&self, from: NaiveDate) -> NaiveDate {
         let n = self.every.max(1) as i64;
+        let days = |offset| from.checked_add_signed(Duration::days(offset)).unwrap_or(NaiveDate::MAX);
         match self.unit {
-            RecurUnit::Day => from + Duration::days(n),
+            RecurUnit::Day => days(n),
             RecurUnit::Week => {
-                if self.weekdays == 0 {
-                    return from + Duration::weeks(n);
+                let mask = self.weekdays & 0x7f;
+                if mask == 0 { return days(7 * n); }
+                let weekday = from.weekday().num_days_from_monday();
+                if let Some(next) = (weekday + 1..7).find(|day| mask & (1 << day) != 0) {
+                    return days(i64::from(next - weekday));
                 }
-                // Walk forward day by day (max ~7*n+7 steps). Days later in the
-                // same week come first; after the last selected weekday we jump
-                // `n` weeks ahead to that week's first selected weekday.
-                let wd = |d: NaiveDate| d.weekday().num_days_from_monday() as u8;
-                let mut d = from + Duration::days(1);
-                // Remaining days of the current week.
-                while wd(d) != 0 {
-                    if self.weekdays & (1 << wd(d)) != 0 {
-                        return d;
-                    }
-                    d += Duration::days(1);
-                }
-                // `d` is now the next Monday. Skip (n-1) extra weeks.
-                d += Duration::weeks(n - 1);
-                for _ in 0..7 {
-                    if self.weekdays & (1 << wd(d)) != 0 {
-                        return d;
-                    }
-                    d += Duration::days(1);
-                }
-                from + Duration::weeks(n)
+                days(7 * n - i64::from(weekday) + i64::from(mask.trailing_zeros()))
             }
             RecurUnit::Month => add_months(from, n as i32),
             RecurUnit::Year => add_months(from, 12 * n as i32),
@@ -152,14 +136,11 @@ impl Recurrence {
 
 /// Add calendar months, clamping the day (Jan 31 + 1 month = Feb 28/29).
 pub fn add_months(d: NaiveDate, months: i32) -> NaiveDate {
-    let total = d.year() * 12 + d.month0() as i32 + months;
-    let (y, m0) = (total.div_euclid(12), total.rem_euclid(12) as u32);
-    let mut day = d.day();
-    loop {
-        if let Some(nd) = NaiveDate::from_ymd_opt(y, m0 + 1, day) {
-            return nd;
-        }
-        day -= 1;
+    let span = chrono::Months::new(months.unsigned_abs());
+    if months >= 0 {
+        d.checked_add_months(span).unwrap_or(NaiveDate::MAX)
+    } else {
+        d.checked_sub_months(span).unwrap_or(NaiveDate::MIN)
     }
 }
 
@@ -541,8 +522,11 @@ impl TaskStore {
 
     pub fn alloc_id(&mut self) -> Id {
         // Guard against hand-edited files with a stale counter.
-        let id = self.next_id.max(1);
-        self.next_id = id + 1;
+        let mut id = self.next_id.max(1);
+        while self.task(id).is_some() || self.list(id).is_some() || self.folder(id).is_some() {
+            id = id.wrapping_add(1).max(1);
+        }
+        self.next_id = id.wrapping_add(1).max(1);
         id
     }
 
@@ -558,7 +542,7 @@ impl TaskStore {
             .max()
             .unwrap_or(0);
         if self.next_id <= max_id {
-            self.next_id = max_id + 1;
+            self.next_id = max_id.wrapping_add(1).max(1);
         }
         // Dangling folder references -> top level.
         let folder_ids: Vec<Id> = self.folders.iter().map(|f| f.id).collect();
@@ -579,13 +563,15 @@ impl TaskStore {
             }
         }
         // Duplicate task ids (hand edits / merges): re-number later copies.
-        let mut seen = std::collections::HashSet::with_capacity(self.tasks.len());
-        let mut next = self.next_id;
+        let mut used: std::collections::HashSet<_> = self.tasks.iter().map(|t| t.id)
+            .chain(self.lists.iter().map(|l| l.id)).chain(self.folders.iter().map(|f| f.id)).collect();
+        let mut seen = std::collections::HashSet::new();
+        let mut next = self.next_id.max(1);
         for t in &mut self.tasks {
             if !seen.insert(t.id) {
+                while !used.insert(next) { next = next.wrapping_add(1).max(1); }
                 t.id = next;
-                next += 1;
-                seen.insert(t.id);
+                next = next.wrapping_add(1).max(1);
             }
         }
         self.next_id = next;
@@ -606,7 +592,7 @@ impl TaskStore {
 
     pub fn add_folder(&mut self, name: &str) -> Id {
         let id = self.alloc_id();
-        let order = self.folders.iter().map(|f| f.order).max().unwrap_or(0) + 1;
+        let order = self.folders.iter().map(|f| f.order).max().unwrap_or(0).saturating_add(1);
         self.folders.push(Folder { id, name: clean_name(name, "Folder"), collapsed: false, order });
         self.dirty = true;
         id
@@ -641,7 +627,7 @@ impl TaskStore {
 
     pub fn add_list(&mut self, name: &str, folder: Option<Id>) -> Id {
         let id = self.alloc_id();
-        let order = self.lists.iter().map(|l| l.order).max().unwrap_or(0) + 1;
+        let order = self.lists.iter().map(|l| l.order).max().unwrap_or(0).saturating_add(1);
         let color = LIST_COLORS[(self.lists.len()) % LIST_COLORS.len()];
         self.lists.push(List { id, folder, name: clean_name(name, "List"), color, order });
         self.dirty = true;
@@ -705,7 +691,7 @@ impl TaskStore {
     /// Create a task at the end of `list`; returns its id.
     pub fn add_task(&mut self, list: Id, title: &str) -> Id {
         let id = self.alloc_id();
-        let order = self.tasks.iter().filter(|t| t.list == list).map(|t| t.order).max().unwrap_or(0) + 1;
+        let order = self.tasks.iter().filter(|t| t.list == list).map(|t| t.order).max().unwrap_or(0).saturating_add(1);
         let mut t = Task::new(id, list, title.trim());
         t.order = order;
         self.tasks.push(t);
@@ -720,7 +706,7 @@ impl TaskStore {
             task.list = self.inbox_id();
         }
         if task.order == 0 {
-            task.order = self.tasks.iter().filter(|t| t.list == task.list).map(|t| t.order).max().unwrap_or(0) + 1;
+            task.order = self.tasks.iter().filter(|t| t.list == task.list).map(|t| t.order).max().unwrap_or(0).saturating_add(1);
         }
         let id = task.id;
         self.tasks.push(task);
@@ -772,22 +758,22 @@ impl TaskStore {
                 let shift = t.due.map(|d| next - d);
                 t.due = Some(next);
                 if let (Some(shift), Some(rem)) = (shift, t.reminder) {
-                    t.reminder = Some(rem + shift);
+                    t.reminder = rem.checked_add_signed(shift);
                     t.reminder_fired = false;
                 }
                 if let (Some(shift), Some(st)) = (shift, t.start) {
-                    t.start = Some(st + shift);
+                    t.start = st.checked_add_signed(shift);
                 }
                 for s in &mut t.subtasks {
                     s.done = false;
                 }
-                t.completions += 1;
+                t.completions = t.completions.saturating_add(1);
                 t.status = Status::Todo;
                 t.completed = None;
                 return true;
             }
             t.completed = Some(now());
-            t.completions += 1;
+            t.completions = t.completions.saturating_add(1);
         } else if status != Status::Done {
             t.completed = None;
         }
@@ -833,7 +819,7 @@ impl TaskStore {
         if days == 0 {
             return Vec::new();
         }
-        let cutoff = now - Duration::days(days as i64);
+        let Some(cutoff) = now.checked_sub_signed(Duration::days(i64::from(days))) else { return Vec::new() };
         let mut out = Vec::new();
         let mut i = 0;
         while i < self.tasks.len() {

@@ -13,7 +13,8 @@
 //! ```
 
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, BufRead, BufReader, Write};
+use std::io::{self, BufRead, BufReader, BufWriter, Write};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::path::{Path, PathBuf};
 
 use crate::model::{Settings, Task, TaskStore};
@@ -63,10 +64,8 @@ fn pointer_file() -> Option<PathBuf> {
 /// 2. the path stored by [`set_data_dir`],
 /// 3. `~/Documents/Tempo` (or `~/Tempo` when there is no Documents folder).
 pub fn resolve_data_dir() -> PathBuf {
-    if let Some(p) = std::env::var_os("TEMPO_DIR") {
-        if !p.is_empty() {
-            return PathBuf::from(p);
-        }
+    if let Some(p) = ["MAGNETITE_DIR", "TEMPO_DIR"].iter().find_map(|key| std::env::var_os(key).filter(|p| !p.is_empty())) {
+        return PathBuf::from(p);
     }
     if let Some(ptr) = pointer_file() {
         if let Ok(s) = fs::read_to_string(&ptr) {
@@ -91,23 +90,35 @@ pub fn set_data_dir(dir: &Path) -> io::Result<()> {
 /// then rename over the target. A crash mid-write never leaves a truncated
 /// file behind. Parent directories are created as needed.
 pub fn atomic_write(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    atomic_replace(path, |writer| writer.write_all(bytes))
+}
+
+/// Build the replacement beside its destination. Each writer owns a distinct
+/// temporary file, so interrupted or simultaneous writes cannot share a buffer.
+fn atomic_replace<T>(path: &Path, write: impl FnOnce(&mut BufWriter<File>) -> io::Result<T>) -> io::Result<T> {
+    static NEXT: AtomicU64 = AtomicU64::new(0);
     let parent = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
     fs::create_dir_all(parent)?;
-    let file_name = path.file_name().ok_or_else(|| io::Error::other("path has no file name"))?;
-    let mut tmp_name = std::ffi::OsString::from(".");
-    tmp_name.push(file_name);
-    tmp_name.push(".tmp");
-    let tmp = parent.join(tmp_name);
-    {
-        let mut f = File::create(&tmp)?;
-        f.write_all(bytes)?;
-        f.sync_all()?;
-    }
-    if let Err(e) = fs::rename(&tmp, path) {
-        let _ = fs::remove_file(&tmp);
-        return Err(e);
-    }
-    Ok(())
+    let (tmp, file) = loop {
+        let serial = NEXT.fetch_add(1, Ordering::Relaxed);
+        let tmp = parent.join(format!(".magnetite-{}-{serial}.tmp", std::process::id()));
+        match OpenOptions::new().write(true).create_new(true).open(&tmp) {
+            Ok(file) => break (tmp, file),
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
+        }
+    };
+    let result = (|| {
+        let mut writer = BufWriter::new(file);
+        let result = write(&mut writer)?;
+        writer.flush()?;
+        writer.get_ref().sync_all()?;
+        drop(writer);
+        fs::rename(&tmp, path)?;
+        Ok(result)
+    })();
+    if result.is_err() { let _ = fs::remove_file(&tmp); }
+    result
 }
 
 /// Handle to the data directory.
@@ -198,61 +209,70 @@ impl Storage {
         atomic_write(&self.settings_path(), &bytes)
     }
 
-    /// Append tasks to the archive (JSON Lines; appending never rewrites
-    /// existing history).
+    /// Atomically archive a batch. Retrying after a crash between saving the
+    /// archive and saving tasks.json replaces the same IDs instead of duplicating them.
     pub fn append_archive(&self, tasks: &[Task]) -> io::Result<()> {
-        if tasks.is_empty() {
-            return Ok(());
+        if tasks.is_empty() { return Ok(()); }
+        let ids: std::collections::HashSet<_> = tasks.iter().map(|t| t.id).collect();
+        let path = self.archive_path();
+        atomic_replace(&path, |out| {
+            self.archive_lines(|line| {
+                if !serde_json::from_slice::<Task>(line).is_ok_and(|t| ids.contains(&t.id)) {
+                    out.write_all(line)?;
+                    if !line.ends_with(b"\n") { out.write_all(b"\n")?; }
+                }
+                Ok(())
+            })?;
+            for task in tasks {
+                serde_json::to_writer(&mut *out, task)?;
+                out.write_all(b"\n")?;
+            }
+            Ok(())
+        })
+    }
+
+    /// Pass through exact record bytes. Other versions may have written fields
+    /// that this version doesn't understand.
+    fn archive_lines(&self, mut visit: impl FnMut(&[u8]) -> io::Result<()>) -> io::Result<()> {
+        let file = match File::open(self.archive_path()) {
+            Ok(file) => file,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+            Err(e) => return Err(e),
+        };
+        let mut reader = BufReader::new(file);
+        let mut line = Vec::new();
+        loop {
+            line.clear();
+            if reader.read_until(b'\n', &mut line)? == 0 { return Ok(()); }
+            visit(&line)?;
         }
-        fs::create_dir_all(&self.root)?;
-        let mut buf = Vec::with_capacity(tasks.len() * 256);
-        for t in tasks {
-            serde_json::to_writer(&mut buf, t).map_err(io::Error::other)?;
-            buf.push(b'\n');
-        }
-        let mut f = OpenOptions::new().create(true).append(true).open(self.archive_path())?;
-        f.write_all(&buf)?;
-        f.sync_all()
     }
 
     /// Stream the archive, calling `f` for every task (newest last).
     /// Streaming keeps memory flat however large the archive grows.
     pub fn for_each_archived(&self, mut f: impl FnMut(Task)) -> io::Result<()> {
-        let file = match File::open(self.archive_path()) {
-            Ok(f) => f,
-            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
-            Err(e) => return Err(e),
-        };
-        for line in BufReader::new(file).lines() {
-            let line = line?;
-            if line.trim().is_empty() {
-                continue;
-            }
-            if let Ok(t) = serde_json::from_str::<Task>(&line) {
-                f(t);
-            }
-        }
-        Ok(())
+        self.archive_lines(|line| {
+            if let Ok(task) = serde_json::from_slice::<Task>(line) { f(task); }
+            Ok(())
+        })
     }
 
-    /// Remove one archived task by id (rewrites the archive file).
-    /// Returns the removed task.
     pub fn take_from_archive(&self, id: u64) -> io::Result<Option<Task>> {
-        let mut keep: Vec<u8> = Vec::new();
-        let mut found = None;
-        self.for_each_archived(|t| {
-            if found.is_none() && t.id == id {
-                found = Some(t);
-            } else if let Ok(s) = serde_json::to_string(&t) {
-                keep.extend_from_slice(s.as_bytes());
-                keep.push(b'\n');
-            }
-        })?;
-        if found.is_some() {
-            atomic_write(&self.archive_path(), &keep)?;
-        }
-        Ok(found)
+        let path = self.archive_path();
+        if !path.try_exists()? { return Ok(None); }
+        atomic_replace(&path, |out| {
+            let mut found = None;
+            self.archive_lines(|line| {
+                match serde_json::from_slice::<Task>(line) {
+                    Ok(task) if task.id == id => { found = Some(task); }
+                    _ => out.write_all(line)?,
+                }
+                Ok(())
+            })?;
+            Ok(found)
+        })
     }
+
 }
 
 /// Clamp settings loaded from disk to sane ranges (hand edits, old versions).

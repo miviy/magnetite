@@ -241,17 +241,34 @@ impl NoteStore {
         })
     }
 
-    /// Save an open note if it changed. Returns `Ok(true)` when written.
-    pub fn save(&self, note: &mut OpenNote) -> io::Result<bool> {
-        let h = hash_str(&note.text);
-        if h == note.saved_hash && self.exists(&note.rel) {
-            return Ok(false);
+    /// Save changes. When another program also edited the file, preserve its
+    /// version alongside the note before replacing it and return the copy's path.
+    pub fn save(&self, note: &mut OpenNote) -> io::Result<Option<String>> {
+        let hash = hash_str(&note.text);
+        if hash == note.saved_hash {
+            note.last_edit = None;
+            return Ok(None);
         }
-        self.write(&note.rel, &note.text)?;
-        note.saved_hash = h;
+        let path = self.abs(&note.rel)?;
+        let mut backup = None;
+        match fs::read(&path) {
+            Ok(bytes) => {
+                let disk = String::from_utf8_lossy(&bytes);
+                if hash_str(&disk) != note.saved_hash && disk != note.text {
+                    let name = format!("{} (external edit)", note.title());
+                    let rel = self.unique_rel(parent_rel(&note.rel), &name, Some(NOTE_EXT))?;
+                    atomic_write(&self.abs(&rel)?, &bytes)?;
+                    backup = Some(rel);
+                }
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
+        }
+        atomic_write(&path, note.text.as_bytes())?;
+        note.saved_hash = hash;
         note.last_edit = None;
         note.disk_mtime = self.mtime(&note.rel);
-        Ok(true)
+        Ok(backup)
     }
 
     /// Rename a note or folder in place. `new_name` is a display name (the
@@ -344,7 +361,7 @@ impl NoteStore {
     pub fn restore(&mut self, trash_name: &str) -> io::Result<String> {
         let trash_root = self.root.join(TRASH_DIR);
         let src = trash_root.join(trash_name);
-        if sanitize_component(trash_name).as_deref() != Some(trash_name) || !src.exists() {
+        if trash_name.starts_with('.') || Path::new(trash_name).file_name().and_then(|n| n.to_str()) != Some(trash_name) || !src.exists() {
             return Err(io::Error::new(io::ErrorKind::NotFound, "Not in trash"));
         }
         let origin_file = trash_root.join(format!(".{trash_name}.origin"));
@@ -498,8 +515,8 @@ mod tests {
         assert!(!open.is_dirty());
         open.text.push_str("hello\n");
         assert!(open.is_dirty());
-        assert!(s.save(&mut open).unwrap());
-        assert!(!s.save(&mut open).unwrap());
+        assert!(s.save(&mut open).unwrap().is_none());
+        assert!(s.save(&mut open).unwrap().is_none());
         assert_eq!(s.read(&n1).unwrap(), "# Intro\nhello\n");
 
         let r = s.rename(&n2, "Second").unwrap();

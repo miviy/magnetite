@@ -19,7 +19,7 @@ use crate::views::{self, DragTask};
 const TOAST_SECS: f32 = 4.5;
 const TASK_SAVE_DEBOUNCE: Duration = Duration::from_millis(600);
 
-pub struct TempoApp {
+pub struct MagnetiteApp {
     st: AppState,
     /// (theme, accent, zoom) last applied to the context.
     applied_theme: Option<(ThemeChoice, [u8; 3], u32)>,
@@ -29,7 +29,7 @@ pub struct TempoApp {
     was_focused: bool,
 }
 
-impl TempoApp {
+impl MagnetiteApp {
     pub fn new(cc: &eframe::CreationContext<'_>, root: PathBuf) -> Self {
         let st = AppState::new(Storage::new(root));
         let mut app = Self { st, applied_theme: None, applied_fonts: None, dirty_since: None, was_focused: true };
@@ -76,7 +76,8 @@ impl TempoApp {
         }
         // While typing in a note, Cmd+K belongs to the editor (insert link).
         let editor_owns_k = st.section == Section::Notes && st.editor.focused;
-        if (!editor_owns_k && sc(cmd, Key::K)) || sc(cmd, Key::P) {
+        let reading_shortcut = st.section == Section::Notes && ctx.input(|i| i.modifiers.shift);
+        if (!editor_owns_k && sc(cmd, Key::K)) || (!reading_shortcut && sc(cmd, Key::P)) {
             st.palette.toggle();
         }
         if sc(cmd, Key::N) {
@@ -86,8 +87,7 @@ impl TempoApp {
         if sc(cmd, Key::Comma) {
             st.show_settings = !st.show_settings;
         }
-        if sc(cmd, Key::S) {
-            st.save_all();
+        if sc(cmd, Key::S) && st.save_all() {
             st.toast_ok("Saved");
         }
         if st.section == Section::Tasks {
@@ -188,9 +188,9 @@ impl TempoApp {
             if let Some(t) = n.last_edit {
                 let el = t.elapsed();
                 if el >= idle {
-                    self.st.flush_note();
-                    if let Some(n) = self.st.open_note.as_mut() {
-                        n.last_edit = None;
+                    if !self.st.flush_note() {
+                        if let Some(n) = self.st.open_note.as_mut() { n.last_edit = Some(Instant::now() + Duration::from_secs(5)); }
+                        want(idle + Duration::from_secs(5));
                     }
                 } else {
                     want(idle - el);
@@ -489,7 +489,7 @@ impl TempoApp {
             if toggle.on_hover_text("Toggle sidebar / focus mode (Ctrl/Cmd+Shift+F)").clicked() {
                 st.focus_mode = !st.focus_mode;
             }
-            ui.label(RichText::new("Tempo").strong().color(theme::accent(&st.settings)));
+            ui.label(RichText::new("Magnetite").strong().color(theme::accent(&st.settings)));
             ui.add_space(12.0);
             let search_w = (ui.available_width() * 0.38).clamp(160.0, 420.0);
             let hint = format!("🔍  Search or run a command…   {}", shortcut_text(ui.ctx(), "K"));
@@ -588,7 +588,7 @@ impl TempoApp {
                 ui.label(RichText::new(format!("· {overdue} overdue")).small().color(Color32::from_rgb(230, 90, 80)));
             }
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                let unsaved = st.store.dirty || st.open_note.as_ref().is_some_and(|n| n.is_dirty());
+                let unsaved = st.store.dirty || st.settings_dirty || st.open_note.as_ref().is_some_and(|n| n.last_edit.is_some());
                 let (txt, tip) = if unsaved { ("● Saving…", "Changes are saved automatically") } else { ("✔ Saved", "All changes saved") };
                 ui.label(RichText::new(txt).small().color(weak))
                     .on_hover_text(format!("{tip}\nData folder: {}", st.storage.root.display()));
@@ -722,12 +722,13 @@ impl TempoApp {
                 st.toast("Folder deleted; its lists were kept");
             }
             ConfirmAction::TrashNote(rel) => {
-                if st.open_note.as_ref().is_some_and(|n| n.rel == rel || n.rel.starts_with(&format!("{rel}/"))) {
-                    st.flush_note();
-                    st.open_note = None;
-                }
+                let closes_note = st.open_note.as_ref().is_some_and(|n| n.rel == rel || n.rel.starts_with(&format!("{rel}/")));
+                if closes_note && !st.flush_note() { return; }
                 match st.notes.trash(&rel) {
-                    Ok(_) => st.toast("Moved to trash (restore it from the Trash in the notes sidebar)"),
+                    Ok(_) => {
+                        if closes_note { st.open_note = None; }
+                        st.toast("Moved to trash (restore it from the Trash in the notes sidebar)");
+                    }
                     Err(e) => st.toast_err(format!("Could not delete: {e}")),
                 }
             }
@@ -786,7 +787,7 @@ impl TempoApp {
     }
 }
 
-impl eframe::App for TempoApp {
+impl eframe::App for MagnetiteApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         self.st.today = model::today();

@@ -82,28 +82,40 @@ pub fn date_picker_button(
     today: NaiveDate,
     week_starts_monday: bool,
 ) -> bool {
-    // Minimal placeholder implementation; replaced by the full calendar popup.
-    let _ = week_starts_monday;
-    let label = value.map(|d| friendly_date(d, today)).unwrap_or_else(|| "Set date".into());
+    use egui::containers::menu::{is_in_menu, MenuButton, MenuConfig, SubMenuButton};
     let mut changed = false;
     ui.push_id(id_salt, |ui| {
-        ui.menu_button(label, |ui| {
-            if ui.button("Today").clicked() {
-                *value = Some(today);
-                changed = true;
-                ui.close();
+        // The month shown in the open popup lives in egui's temp memory, keyed
+        // by this picker's id. It is removed again when the popup closes.
+        let month_key = ui.id().with("date_picker_month");
+        let text = match *value {
+            Some(d) => RichText::new(format!("\u{1F4C5}  {}", friendly_date(d, today))),
+            None => RichText::new("\u{1F4C5}  Set date").color(ui.visuals().weak_text_color()),
+        };
+        let button = egui::Button::new(text);
+        // Clicks inside the calendar (month navigation) must not close it.
+        let config = MenuConfig::new().close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside);
+        let content = |ui: &mut egui::Ui| calendar_popup(ui, month_key, value, today, week_starts_monday);
+        let (resp, inner) = if is_in_menu(ui) {
+            SubMenuButton::from_button(button.right_text(SubMenuButton::RIGHT_ARROW)).config(config).ui(ui, content)
+        } else {
+            MenuButton::from_button(button).config(config).ui(ui, content)
+        };
+        match inner {
+            Some(r) => changed = r.inner,
+            None => {
+                if ui.data(|d| d.get_temp::<i32>(month_key)).is_some() {
+                    ui.data_mut(|d| d.remove::<i32>(month_key));
+                }
             }
-            if ui.button("Tomorrow").clicked() {
-                *value = Some(today.succ_opt().unwrap_or(today));
-                changed = true;
-                ui.close();
-            }
-            if ui.button("Clear").clicked() {
-                *value = None;
-                changed = true;
-                ui.close();
-            }
-        });
+        }
+        if let Some(d) = *value {
+            resp.on_hover_ui(|ui| {
+                ui.label(d.format("%A, %B %-d, %Y").to_string());
+            });
+        } else {
+            resp.on_hover_text("Pick a date");
+        }
     });
     changed
 }
@@ -166,5 +178,314 @@ mod tests {
         assert_eq!(friendly_time(NaiveTime::from_hms_opt(17, 0, 0).unwrap()), "5pm");
         assert_eq!(friendly_time(NaiveTime::from_hms_opt(9, 30, 0).unwrap()), "9:30am");
         assert_eq!(ellipsize("abcdef", 4), "abc…");
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Date picker internals (calendar popup + pure date math)
+// ---------------------------------------------------------------------------
+
+/// Size of one day cell in the calendar popup.
+const CAL_CELL: egui::Vec2 = egui::vec2(32.0, 26.0);
+/// Earliest / latest month index the calendar navigates to (years 1..=9999).
+const CAL_MIN_MONTH: i32 = 12;
+const CAL_MAX_MONTH: i32 = 9999 * 12 + 11;
+
+/// Contents of the date picker popup. Returns `true` when `value` changed.
+fn calendar_popup(
+    ui: &mut egui::Ui,
+    month_key: egui::Id,
+    value: &mut Option<NaiveDate>,
+    today: NaiveDate,
+    week_starts_monday: bool,
+) -> bool {
+    use egui::{pos2, vec2, Align2, FontId, Rect, Sense, Stroke, StrokeKind};
+
+    let original = *value;
+    let mut month = ui
+        .data(|d| d.get_temp::<i32>(month_key))
+        .unwrap_or_else(|| month_index(value.unwrap_or(today)))
+        .clamp(CAL_MIN_MONTH, CAL_MAX_MONTH);
+    let accent = ui.visuals().hyperlink_color;
+    let text_color = ui.visuals().text_color();
+    let muted = ui.visuals().weak_text_color();
+    let grid_w = CAL_CELL.x * 7.0;
+    ui.set_min_width(grid_w);
+    ui.set_max_width(grid_w);
+
+    // Quick picks.
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing.x = 2.0;
+        ui.spacing_mut().button_padding.x = 4.0;
+        for (label, d) in quick_picks(today, week_starts_monday) {
+            let r = ui.add(egui::Button::selectable(*value == Some(d), RichText::new(label).small()));
+            if r.clicked() {
+                *value = Some(d);
+                ui.close();
+            }
+            r.on_hover_text(d.format("%a, %b %-d, %Y").to_string());
+        }
+    });
+    ui.separator();
+
+    // Month header: ⏴  November 2026  ⏵
+    let (hrect, _) = ui.allocate_exact_size(vec2(grid_w, 24.0), Sense::hover());
+    let prev_rect = Rect::from_min_size(hrect.min, vec2(28.0, hrect.height()));
+    let next_rect = Rect::from_min_size(pos2(hrect.right() - 28.0, hrect.top()), vec2(28.0, hrect.height()));
+    if ui.place(prev_rect, egui::Button::new("\u{23F4}").frame(false)).on_hover_text("Previous month").clicked() {
+        month = (month - 1).max(CAL_MIN_MONTH);
+    }
+    if ui.place(next_rect, egui::Button::new("\u{23F5}").frame(false)).on_hover_text("Next month").clicked() {
+        month = (month + 1).min(CAL_MAX_MONTH);
+    }
+    let label_rect = Rect::from_min_max(pos2(prev_rect.right(), hrect.top()), pos2(next_rect.left(), hrect.bottom()));
+    let current = month_index(today);
+    let label_resp = ui.interact(label_rect, month_key.with("label"), Sense::click());
+    if month != current {
+        if label_resp.clicked() {
+            month = current;
+        }
+        label_resp.on_hover_text("Back to the current month");
+    }
+    let (y, m) = month_from_index(month);
+    ui.painter().text(
+        label_rect.center(),
+        Align2::CENTER_CENTER,
+        format!("{} {y}", month_name(m)),
+        theme::bold(14.0),
+        text_color,
+    );
+
+    // Weekday names.
+    let (wrect, _) = ui.allocate_exact_size(vec2(grid_w, 18.0), Sense::hover());
+    let small = FontId::proportional(11.0);
+    for (i, name) in weekday_headers(week_starts_monday).iter().enumerate() {
+        let c = pos2(wrect.left() + CAL_CELL.x * (i as f32 + 0.5), wrect.center().y);
+        ui.painter().text(c, Align2::CENTER_CENTER, *name, small.clone(), muted);
+    }
+
+    // 6 x 7 day grid.
+    let (grect, _) = ui.allocate_exact_size(vec2(grid_w, CAL_CELL.y * 6.0), Sense::hover());
+    if let Some(start) = month_grid_start(month, week_starts_monday) {
+        let body = FontId::proportional(13.0);
+        let hover_fill = ui.visuals().widgets.hovered.weak_bg_fill;
+        for i in 0..42u64 {
+            let Some(d) = start.checked_add_days(chrono::Days::new(i)) else { break };
+            let (row, col) = ((i / 7) as f32, (i % 7) as f32);
+            let cell = Rect::from_min_size(grect.min + vec2(col * CAL_CELL.x, row * CAL_CELL.y), CAL_CELL);
+            let r = ui.interact(cell, month_key.with(("day", i)), Sense::click());
+            let in_month = d.year() == y && d.month() == m;
+            let selected = *value == Some(d);
+            let is_today = d == today;
+            let mark = cell.shrink2(vec2(3.0, 1.5));
+            let fg = if selected {
+                contrast_text(accent)
+            } else if in_month {
+                text_color
+            } else {
+                muted.gamma_multiply(0.7)
+            };
+            if selected {
+                ui.painter().rect_filled(mark, 6.0, accent);
+            } else if r.hovered() {
+                ui.painter().rect_filled(mark, 6.0, hover_fill);
+            }
+            if is_today && !selected {
+                ui.painter().rect_stroke(mark, 6.0, Stroke::new(1.5, accent), StrokeKind::Inside);
+            }
+            ui.painter().text(cell.center(), Align2::CENTER_CENTER, d.day().to_string(), body.clone(), fg);
+            if r.clicked() {
+                *value = Some(d);
+                ui.close();
+            }
+        }
+    }
+
+    // Footer: the chosen date + Clear.
+    if let Some(d) = *value {
+        ui.separator();
+        ui.horizontal(|ui| {
+            ui.label(RichText::new(d.format("%a, %b %-d, %Y").to_string()).small().color(muted));
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui.add(egui::Button::new("Clear").small()).on_hover_text("Remove the date").clicked() {
+                    *value = None;
+                        ui.close();
+                }
+            });
+        });
+    }
+
+    ui.data_mut(|d| d.insert_temp(month_key, month));
+    *value != original
+}
+
+/// Months since year 0 (`year * 12 + month0`): easy month arithmetic.
+fn month_index(d: NaiveDate) -> i32 {
+    d.year() * 12 + d.month0() as i32
+}
+
+/// Inverse of [`month_index`]: `(year, month 1..=12)`.
+fn month_from_index(idx: i32) -> (i32, u32) {
+    (idx.div_euclid(12), idx.rem_euclid(12) as u32 + 1)
+}
+
+/// The date shown in the top-left cell of the 6-week grid for a month:
+/// the first day of the week containing the 1st.
+fn month_grid_start(idx: i32, week_starts_monday: bool) -> Option<NaiveDate> {
+    let (y, m) = month_from_index(idx);
+    let first = NaiveDate::from_ymd_opt(y, m, 1)?;
+    let offset = if week_starts_monday {
+        first.weekday().num_days_from_monday()
+    } else {
+        first.weekday().num_days_from_sunday()
+    };
+    first.checked_sub_days(chrono::Days::new(offset as u64))
+}
+
+/// First day of the week after the one containing `today`.
+fn start_of_next_week(today: NaiveDate, week_starts_monday: bool) -> NaiveDate {
+    let into_week = if week_starts_monday {
+        today.weekday().num_days_from_monday()
+    } else {
+        today.weekday().num_days_from_sunday()
+    };
+    today.checked_add_days(chrono::Days::new(7 - into_week as u64)).unwrap_or(today)
+}
+
+/// The 1st of the month after `today`'s.
+fn start_of_next_month(today: NaiveDate) -> NaiveDate {
+    let (y, m) = month_from_index(month_index(today) + 1);
+    NaiveDate::from_ymd_opt(y, m, 1).unwrap_or(today)
+}
+
+/// Quick-pick shortcuts shown above the calendar.
+fn quick_picks(today: NaiveDate, week_starts_monday: bool) -> [(&'static str, NaiveDate); 4] {
+    [
+        ("Today", today),
+        ("Tomorrow", today.succ_opt().unwrap_or(today)),
+        ("Next week", start_of_next_week(today, week_starts_monday)),
+        ("Next month", start_of_next_month(today)),
+    ]
+}
+
+fn weekday_headers(week_starts_monday: bool) -> [&'static str; 7] {
+    if week_starts_monday {
+        ["Mo", "Tu", "We", "Th", "Fr", "Sa", "Su"]
+    } else {
+        ["Su", "Mo", "Tu", "We", "Th", "Fr", "Sa"]
+    }
+}
+
+fn month_name(m: u32) -> &'static str {
+    const NAMES: [&str; 12] = [
+        "January",
+        "February",
+        "March",
+        "April",
+        "May",
+        "June",
+        "July",
+        "August",
+        "September",
+        "October",
+        "November",
+        "December",
+    ];
+    NAMES.get(m.wrapping_sub(1) as usize).copied().unwrap_or("")
+}
+
+/// Black or white, whichever reads better on `bg`.
+fn contrast_text(bg: Color32) -> Color32 {
+    // Perceived luminance (Rec. 601 weights) on sRGB bytes is good enough here.
+    let l = 0.299 * bg.r() as f32 + 0.587 * bg.g() as f32 + 0.114 * bg.b() as f32;
+    if l > 160.0 { Color32::BLACK } else { Color32::WHITE }
+}
+
+#[cfg(test)]
+mod date_picker_tests {
+    use super::*;
+
+    fn d(y: i32, m: u32, day: u32) -> NaiveDate {
+        NaiveDate::from_ymd_opt(y, m, day).unwrap()
+    }
+
+    #[test]
+    fn month_index_roundtrip() {
+        for (y, m) in [(2026, 1), (2026, 12), (1, 1), (9999, 12), (2000, 2)] {
+            let idx = month_index(d(y, m, 15));
+            assert_eq!(month_from_index(idx), (y, m));
+        }
+        assert_eq!(month_from_index(month_index(d(2026, 12, 1)) + 1), (2027, 1));
+        assert_eq!(month_from_index(month_index(d(2026, 1, 1)) - 1), (2025, 12));
+    }
+
+    #[test]
+    fn grid_start_respects_week_start() {
+        // 2026-11-01 is a Sunday.
+        let nov = month_index(d(2026, 11, 1));
+        assert_eq!(month_grid_start(nov, true), Some(d(2026, 10, 26)));
+        assert_eq!(month_grid_start(nov, false), Some(d(2026, 11, 1)));
+        // 2026-06-01 is a Monday.
+        let jun = month_index(d(2026, 6, 1));
+        assert_eq!(month_grid_start(jun, true), Some(d(2026, 6, 1)));
+        assert_eq!(month_grid_start(jun, false), Some(d(2026, 5, 31)));
+    }
+
+    #[test]
+    fn six_weeks_always_cover_the_month() {
+        let mut idx = month_index(d(2020, 1, 1));
+        let end = month_index(d(2032, 12, 1));
+        while idx <= end {
+            for monday in [true, false] {
+                let start = month_grid_start(idx, monday).unwrap();
+                let (y, m) = month_from_index(idx);
+                let first = d(y, m, 1);
+                let last = start_of_next_month(first).pred_opt().unwrap();
+                assert!(start <= first);
+                assert!((last - start).num_days() < 42, "{y}-{m} overflows the grid");
+                // The grid starts on the configured first weekday.
+                let wd = if monday { start.weekday().num_days_from_monday() } else { start.weekday().num_days_from_sunday() };
+                assert_eq!(wd, 0);
+            }
+            idx += 1;
+        }
+    }
+
+    #[test]
+    fn grid_start_extreme_months_do_not_panic() {
+        assert!(month_grid_start(CAL_MIN_MONTH, true).is_some());
+        assert!(month_grid_start(CAL_MAX_MONTH, false).is_some());
+        // Out-of-range indices yield None instead of panicking.
+        assert!(month_grid_start(i32::MAX / 2, true).is_none());
+    }
+
+    #[test]
+    fn next_week_and_month() {
+        // Friday 2026-11-20.
+        let fri = d(2026, 11, 20);
+        assert_eq!(start_of_next_week(fri, true), d(2026, 11, 23));
+        assert_eq!(start_of_next_week(fri, false), d(2026, 11, 22));
+        // On the first day of a week, "next week" is 7 days later.
+        assert_eq!(start_of_next_week(d(2026, 11, 16), true), d(2026, 11, 23));
+        assert_eq!(start_of_next_week(d(2026, 11, 22), false), d(2026, 11, 29));
+        // Sunday with a Monday start: tomorrow.
+        assert_eq!(start_of_next_week(d(2026, 11, 22), true), d(2026, 11, 23));
+        assert_eq!(start_of_next_month(fri), d(2026, 12, 1));
+        assert_eq!(start_of_next_month(d(2026, 12, 31)), d(2027, 1, 1));
+        let picks = quick_picks(fri, true);
+        assert_eq!(picks[0].1, fri);
+        assert_eq!(picks[1].1, d(2026, 11, 21));
+    }
+
+    #[test]
+    fn names_and_contrast() {
+        assert_eq!(month_name(1), "January");
+        assert_eq!(month_name(12), "December");
+        assert_eq!(month_name(0), "");
+        assert_eq!(month_name(13), "");
+        assert_eq!(weekday_headers(true)[0], "Mo");
+        assert_eq!(weekday_headers(false)[0], "Su");
+        assert_eq!(contrast_text(Color32::from_rgb(94, 129, 244)), Color32::WHITE);
+        assert_eq!(contrast_text(Color32::from_rgb(251, 188, 5)), Color32::BLACK);
     }
 }
