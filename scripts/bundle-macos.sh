@@ -30,4 +30,7 @@ cat > "$APP/Contents/Info.plist" <<PLIST
 </dict>
 </plist>
 PLIST
+# Bind the finished bundle and its metadata with a local ad-hoc signature.
+codesign --force --sign - "$APP"
+codesign --verify --strict "$APP"
 echo "Built $APP  (drag it to /Applications to install)"
