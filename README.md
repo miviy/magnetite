@@ -1,27 +1,32 @@
 # Magnetite
 
-Magnetite is a Rust desktop app for keeping class notes, assignments, and everyday to-dos together. The app is in development. Its window title and executable still use the original name, Tempo.
+Magnetite is a local desktop app for class notes, assignments, and everyday tasks. Organize tasks into folders and lists, then switch between list, kanban, Eisenhower matrix, and calendar views. Notes live in notebooks and sections as ordinary Markdown files.
 
-## Run locally
+## Run
 
-With Rust and Cargo installed, run this from the project folder:
-
-```sh
-cargo run --locked
-```
-
-To run the tests:
+From the project folder with Rust 1.94 installed:
 
 ```sh
-cargo test --locked
+cargo run --release --locked
 ```
 
-## Where your work is saved
+On macOS, run `./scripts/bundle-macos.sh` to build a standalone **Magnetite.app** in `target/`. To run the tests, use `cargo test --locked`.
 
-By default, the app uses `~/Documents/Tempo`, or `~/Tempo` if the Documents folder does not exist. The data folder holds your tasks in `tasks.json` and your Markdown files under `notes/`.
+## Try it
 
-To try the app with a separate set of notes and tasks, choose a data folder for that launch:
+- Type `Essay fri 5pm !high #english every week` in the quick-add bar. Open the resulting task to adjust its schedule, add subtasks, or link a note.
+- Switch to Notes and use the new-item menu to create a notebook for a class. Write in the Markdown editor, then switch to reading view to follow links and review the formatted note.
+- Press Cmd+K (Ctrl+K on other platforms) to search. Inside the note editor this shortcut inserts a link. F1 shows the other shortcuts.
+- Keep Magnetite open for reminders and the focus timer. Desktop alerts depend on your system's notification settings.
+
+## Data
+
+By default Magnetite uses `~/Documents/Tempo`, or `~/Tempo` when the Documents folder does not exist. This is the original data location. Tasks live in `tasks.json`, settings in `settings.json`, archived tasks in `archive.jsonl`, and notebooks under `notes/`. Back up the entire folder to keep them together.
+
+To try a separate workspace, pass a data folder for that launch:
 
 ```sh
-cargo run --locked -- --data-dir "$HOME/Magnetite-demo"
+cargo run --release --locked -- --data-dir "$HOME/Magnetite-demo"
 ```
+
+You can also set `MAGNETITE_DIR` or select a folder in Settings for future launches.

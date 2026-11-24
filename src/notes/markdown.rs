@@ -3,14 +3,19 @@
 pub(crate) mod commands;
 mod reading;
 
-use std::ops::Range;
-use eframe::egui::{self, Color32, FontId, Stroke, TextFormat, text::LayoutJob};
 use crate::{model::Settings, theme};
+use eframe::egui::{self, text::LayoutJob, Color32, FontId, Stroke, TextFormat};
+use std::{collections::HashMap, ops::Range};
 
 pub(crate) use reading::render;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum List { Bullet, Number, Task, Quote }
+pub(crate) enum List {
+    Bullet,
+    Number,
+    Task,
+    Quote,
+}
 
 impl List {
     fn prefix(self, number: usize) -> String {
@@ -24,309 +29,765 @@ impl List {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Block { Plain, Heading(u8), Item(List,bool), Rule, Table }
+pub(crate) enum Block {
+    Plain,
+    Heading(u8),
+    Item(List, bool),
+    Rule,
+    Table,
+}
 impl Block {
     pub(crate) fn list(self) -> Option<List> {
-        match self { Self::Item(k,_) => Some(k), _ => None }
+        match self {
+            Self::Item(k, _) => Some(k),
+            _ => None,
+        }
     }
 }
 
-pub(crate) struct Structure { pub indent: usize, pub prefix: usize, pub kind: Block }
+pub(crate) struct Structure {
+    pub indent: usize,
+    pub prefix: usize,
+    pub kind: Block,
+}
 
 pub(crate) fn classify(line: &str) -> Structure {
-    let rest=line.trim_start_matches([' ', '\t']);
-    let indent=line.len()-rest.len();
-    let set=|prefix,kind| Structure{indent,prefix,kind};
-    let trimmed=rest.trim_end();
-    let bytes=rest.as_bytes();
-    let count=bytes.iter().take_while(|b| **b==b'#').count();
-    if indent<=3 && (1..=6).contains(&count) && (count==rest.len() || bytes[count].is_ascii_whitespace()) {
-        return set(count+usize::from(bytes.get(count)==Some(&b' ')), Block::Heading(count as u8));
+    let rest = line.trim_start_matches([' ', '\t']);
+    let indent = line.len() - rest.len();
+    let set = |prefix, kind| Structure {
+        indent,
+        prefix,
+        kind,
+    };
+    let trimmed = rest.trim_end();
+    let bytes = rest.as_bytes();
+    let count = bytes.iter().take_while(|b| **b == b'#').count();
+    if !line[..indent].contains('\t')
+        && indent <= 3
+        && (1..=6).contains(&count)
+        && (count == rest.len() || bytes[count].is_ascii_whitespace())
+    {
+        return set(
+            count + usize::from(matches!(bytes.get(count), Some(b' ' | b'\t'))),
+            Block::Heading(count as u8),
+        );
     }
-    if trimmed.len()>=3 && matches!(bytes.first(), Some(b'-'|b'*'|b'_')) && trimmed.bytes().all(|b|b==bytes[0]) {
-        return set(0,Block::Rule);
+    if trimmed.len() >= 3
+        && matches!(bytes.first(), Some(b'-' | b'*' | b'_'))
+        && trimmed.bytes().all(|b| b == bytes[0])
+    {
+        return set(0, Block::Rule);
     }
-    if let Some(tail)=rest.strip_prefix("> ") {return set(rest.len()-tail.len(),Block::Item(List::Quote,false));}
-    if matches!(bytes.first(),Some(b'-'|b'+'|b'*')) && bytes.get(1)==Some(&b' ') {
-        let tail=&rest[2..];
+    if let Some(tail) = rest.strip_prefix("> ") {
+        return set(rest.len() - tail.len(), Block::Item(List::Quote, false));
+    }
+    if matches!(bytes.first(), Some(b'-' | b'+' | b'*')) && bytes.get(1) == Some(&b' ') {
+        let tail = &rest[2..];
         if tail.starts_with("[ ] ") || tail.starts_with("[x] ") || tail.starts_with("[X] ") {
-            return set(6,Block::Item(List::Task, !tail.starts_with("[ ]")));
+            return set(6, Block::Item(List::Task, !tail.starts_with("[ ]")));
         }
-        return set(2,Block::Item(List::Bullet,false));
+        return set(2, Block::Item(List::Bullet, false));
     }
     let digits = bytes.iter().take_while(|b| b.is_ascii_digit()).count();
-    if digits>0 && matches!(bytes.get(digits),Some(b'.'|b')')) && bytes.get(digits+1)==Some(&b' ') {
-        return set(digits+2,Block::Item(List::Number,false));
+    if digits > 0
+        && matches!(bytes.get(digits), Some(b'.' | b')'))
+        && bytes.get(digits + 1) == Some(&b' ')
+    {
+        return set(digits + 2, Block::Item(List::Number, false));
     }
-    set(0, if rest.starts_with('|') {Block::Table} else {Block::Plain})
+    set(
+        0,
+        if rest.starts_with('|') {
+            Block::Table
+        } else {
+            Block::Plain
+        },
+    )
 }
 
-#[derive(Clone,Copy,PartialEq,Eq)]
-struct Fence(u8,usize);
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Fence(u8, usize);
 
-fn fence_marker(line:&str)->Option<Fence>{
-    let s=line.trim_start_matches(' ');
-    if line.len()-s.len()>3{return None;}
-    let first=*s.as_bytes().first()?;
-    if !matches!(first,b'`'|b'~'){return None;}
-    let n=s.bytes().take_while(|b| *b==first).count();
-    if n<3 || (first==b'`' && s[n..].contains('`')) {return None;}
-    Some(Fence(first,n))
+fn fence_marker(line: &str) -> Option<Fence> {
+    let s = line.trim_start_matches(' ');
+    if line.len() - s.len() > 3 {
+        return None;
+    }
+    let first = *s.as_bytes().first()?;
+    if !matches!(first, b'`' | b'~') {
+        return None;
+    }
+    let n = s.bytes().take_while(|b| *b == first).count();
+    if n < 3 || (first == b'`' && s[n..].contains('`')) {
+        return None;
+    }
+    Some(Fence(first, n))
 }
 
-fn fenced_line(line:&str, state:&mut Option<Fence>)->bool{
-    let old=*state;
-    if let Some(mark)=fence_marker(line) {
+fn fenced_line(line: &str, state: &mut Option<Fence>) -> bool {
+    let old = *state;
+    if let Some(mark) = fence_marker(line) {
         match old {
-            None => *state=Some(mark),
-            Some(open) if mark.0==open.0 && mark.1>=open.1 && line.trim().len()==mark.1 => *state=None,
-            _=>{}
+            None => *state = Some(mark),
+            Some(open) if mark.0 == open.0 && mark.1 >= open.1 && line.trim().len() == mark.1 => {
+                *state = None
+            }
+            _ => {}
         }
     }
     old.is_some() || state.is_some()
 }
 
-fn inside_code(prefix:&str)->bool{
-    let mut state=None;
-    for line in prefix.lines(){fenced_line(line,&mut state);}
+fn inside_code(prefix: &str) -> bool {
+    let mut state = None;
+    for line in prefix.lines() {
+        fenced_line(line, &mut state);
+    }
     state.is_some()
 }
 
-pub(crate) fn outline(text:&str)->Vec<(u8,String,usize)> {
-    let mut headings=Vec::new();
-    let mut fence=None;
-    let mut cursor=0;
-    for line in text.split_inclusive('\n'){
-        if !fenced_line(line,&mut fence){
-            let b=classify(line);
-            if let Block::Heading(n)=b.kind {
-                let title=line[b.indent+b.prefix..].trim();
-                let title=match title.trim_end_matches('#') {
-                    s if s.ends_with(char::is_whitespace) => s.trim_end(),
-                    _ => title,
-                };
-                headings.push((n,title.to_owned(),cursor));
+/// ATX headings accept an optional run of closing hashes after whitespace.
+fn heading_title(body: &str) -> Option<&str> {
+    let title = body.trim();
+    let before_hashes = title.trim_end_matches('#');
+    let title = if before_hashes.len() < title.len()
+        && (before_hashes.is_empty() || before_hashes.ends_with(char::is_whitespace))
+    {
+        before_hashes.trim_end()
+    } else {
+        title
+    };
+    (!title.is_empty()).then_some(title)
+}
+
+pub(crate) fn outline(text: &str) -> Vec<(u8, String, usize)> {
+    let mut headings = Vec::new();
+    let mut fence = None;
+    let mut cursor = 0;
+    for line in text.split_inclusive('\n') {
+        if !fenced_line(line, &mut fence) {
+            let b = classify(line);
+            if let Block::Heading(n) = b.kind {
+                if let Some(title) = heading_title(&line[b.indent + b.prefix..]) {
+                    headings.push((n, title.to_owned(), cursor));
+                }
             }
         }
-        cursor+=line.chars().count();
+        cursor += line.chars().count();
     }
     headings
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct Style {
-    size:f32, text:Color32, weak:Color32, accent:Color32, link:Color32, code_bg:Color32, highlight:Color32, find:Color32,
+    size: f32,
+    text: Color32,
+    weak: Color32,
+    accent: Color32,
+    link: Color32,
+    code_bg: Color32,
+    highlight: Color32,
+    find: Color32,
 }
 
 impl Style {
-    pub(crate) fn from_ui(ui:&egui::Ui, s:&Settings)->Self {
-        let v=ui.visuals();
-        let dark=v.dark_mode;
-        Self { size:s.editor_font_size.clamp(9.0,48.0), text:v.text_color(),weak:v.weak_text_color(),
-            accent:theme::accent(s), link:v.hyperlink_color, code_bg:v.code_bg_color,
-            highlight:if dark{Color32::from_rgb(100,81,18)}else{Color32::from_rgb(255,229,132)},
-            find:if dark{Color32::from_rgb(117,77,35)}else{Color32::from_rgb(255,202,127)} }
+    pub(crate) fn from_ui(ui: &egui::Ui, s: &Settings) -> Self {
+        let v = ui.visuals();
+        let dark = v.dark_mode;
+        Self {
+            size: s.editor_font_size.clamp(9.0, 48.0),
+            text: v.text_color(),
+            weak: v.weak_text_color(),
+            accent: theme::accent(s),
+            link: v.hyperlink_color,
+            code_bg: v.code_bg_color,
+            highlight: if dark {
+                Color32::from_rgb(100, 81, 18)
+            } else {
+                Color32::from_rgb(255, 229, 132)
+            },
+            find: if dark {
+                Color32::from_rgb(117, 77, 35)
+            } else {
+                Color32::from_rgb(255, 202, 127)
+            },
+        }
     }
 }
 
-#[derive(Clone,Copy,Default)]
-struct Face { bold:bool, italic:bool, strike:bool, highlight:bool, code:bool }
+#[derive(Clone, Copy, Default)]
+struct Face {
+    bold: bool,
+    italic: bool,
+    strike: bool,
+    highlight: bool,
+    code: bool,
+}
 
-#[derive(Clone,Copy,PartialEq,Eq)]
-enum Ink<'a> { Body, Marker, Link(&'a str), Code }
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Ink<'a> {
+    Body,
+    Marker,
+    Link(&'a str),
+    Code,
+}
 
-#[derive(Clone,Copy)]
-struct Span<'a> { text:&'a str, ink:Ink<'a>, face:Face }
+#[derive(Clone, Copy)]
+struct Span<'a> {
+    text: &'a str,
+    ink: Ink<'a>,
+    face: Face,
+}
 
-#[derive(Clone,Copy)]
-enum Piece<'a> { Text(Ink<'a>), Delimiter { index: usize, paired:bool } }
-struct Token<'a> { text:&'a str, piece:Piece<'a> }
+#[derive(Clone, Copy)]
+enum Piece<'a> {
+    Text(Ink<'a>),
+    Delimiter { index: usize, paired: bool },
+}
+struct Token<'a> {
+    text: &'a str,
+    piece: Piece<'a>,
+}
 
 /// Avoid looking ahead to the same delimiter for each unmatched opening
 /// bracket (a pasted page of '[' characters must stay cheap to lay out).
 #[derive(Default)]
-struct Lookahead { cached: Option<usize> }
+struct Lookahead {
+    cached: Option<usize>,
+}
 impl Lookahead {
-    fn next(&mut self, s:&str, start:usize, target:&str)->Option<usize>{
-        if self.cached.is_none_or(|i|i<start) {
-            self.cached=Some(s[start..].find(target).map_or(usize::MAX,|n|n+start));
+    fn next(&mut self, s: &str, start: usize, target: &str) -> Option<usize> {
+        if self.cached.is_none_or(|i| i < start) {
+            self.cached = Some(s[start..].find(target).map_or(usize::MAX, |n| n + start));
         }
-        self.cached.filter(|i|*i!=usize::MAX)
+        self.cached.filter(|i| *i != usize::MAX)
     }
 }
 
-fn inline<'a>(s:&'a str,mut emit:impl FnMut(Span<'a>)) {
-    const MARKERS:[&str;9]=["***","___","**","__","*","_","~~","==","`"];
-    let mut tokens=Vec::new();
-    let mut openings=[None::<usize>;9];
-    let mut bracket=Lookahead::default();
-    let mut wikiclose=Lookahead::default();
-    let mut paren=Lookahead::default();
-    let mut codeclose=Lookahead::default();
-    let mut angle=Lookahead::default();
-    let mut pos=0;
-    let mut plain=0;
-    macro_rules! finish_plain { () => { if plain<pos { tokens.push(Token{text:&s[plain..pos],piece:Piece::Text(Ink::Body)}); } }; }
-    macro_rules! push { ($slice:expr,$ink:expr) => { tokens.push(Token{text:$slice,piece:Piece::Text($ink)}) }; }
-    while pos<s.len(){
-        let tail=&s[pos..];
-        let c=tail.chars().next().expect("nonempty suffix");
-        if c=='\\' && tail.as_bytes().get(1).is_some_and(u8::is_ascii_punctuation) {
-            finish_plain!(); push!(&s[pos..pos+1],Ink::Marker);push!(&s[pos+1..pos+2],Ink::Body);
-            pos+=2; plain=pos;continue;
-        }
-        if c=='`' && let Some(end)=codeclose.next(s,pos+1,"`") {
-            finish_plain!();push!(&s[pos..pos+1],Ink::Marker);push!(&s[pos+1..end],Ink::Code);push!(&s[end..end+1],Ink::Marker);
-            pos=end+1;plain=pos;continue;
-        }
-        if tail.starts_with("[[") && let Some(end)=wikiclose.next(s,pos+2,"]]") {
-            let target=&s[pos+2..end];
-            finish_plain!();push!(&s[pos..pos+2],Ink::Marker);
-            push!(target,Ink::Link(target));push!(&s[end..end+2],Ink::Marker);pos=end+2;plain=pos;continue;
-        }
-        let image=tail.starts_with("![");
-        if (c=='[' || image) && let Some(middle)=bracket.next(s,pos+1+usize::from(image),"]")
-            && s[middle+1..].starts_with('(') && let Some(end)=paren.next(s,middle+2,")")
-        {
-            let label_start=pos+1+usize::from(image);
-            let link=&s[middle+2..end];
-            finish_plain!();
-            push!(&s[pos..label_start],Ink::Marker);
-            push!(&s[label_start..middle],if image {Ink::Code} else {Ink::Link(link)});
-            push!(&s[middle..end+1],Ink::Marker);
-            pos=end+1;plain=pos;continue;
-        }
-        if c=='<' && let Some(end)=angle.next(s,pos+1,">") && commands::is_web_url(&s[pos+1..end]) {
-            finish_plain!();push!(&s[pos..pos+1],Ink::Marker);push!(&s[pos+1..end],Ink::Link(&s[pos+1..end]));push!(&s[end..end+1],Ink::Marker);
-            pos=end+1;plain=pos;continue;
-        }
-        if tail.starts_with("https://") || tail.starts_with("http://") {
-            let link=tail.split(|c:char| c.is_whitespace() || matches!(c,'<'|'>'|']'|'\''|'"')).next().unwrap_or(tail)
-                .trim_end_matches(['.',',',';',':','!',')']);
-            finish_plain!();push!(link,Ink::Link(link));pos+=link.len();plain=pos;continue;
-        }
-        if matches!(c,'*'|'_'|'~'|'=') && let Some(n)=MARKERS.iter().position(|m|tail.starts_with(m)) {
-            let mark=MARKERS[n]; let after=pos+mark.len();
-            let prev=s[..pos].chars().next_back();
-            let next=s[after..].chars().next();
-            let intraword=c=='_' && prev.is_some_and(char::is_alphanumeric) && next.is_some_and(char::is_alphanumeric);
-            if !intraword {
-                finish_plain!();
-                let mut paired=false;
-                if openings[n].is_some() && prev.is_some_and(|x|!x.is_whitespace()){
-                    let start=openings[n].take().expect("opening delimiter checked");
-                    tokens[start].piece=Piece::Delimiter{index:n,paired:true};
-                    paired=true;
-                } else if next.is_some_and(|x|!x.is_whitespace()) {openings[n]=Some(tokens.len());}
-                tokens.push(Token{text:mark,piece:Piece::Delimiter{index:n,paired}});
-                pos=after;plain=pos;continue;
+/// Index matched punctuation once per line when a link is encountered.
+fn pairs(text: &str, open: u8, close: u8) -> HashMap<usize, usize> {
+    let mut stack = Vec::new();
+    let mut pairs = HashMap::new();
+    let mut bytes = text.bytes().enumerate().peekable();
+    while let Some((at, b)) = bytes.next() {
+        if b == b'\\' && bytes.peek().is_some_and(|(_, c)| c.is_ascii_punctuation()) {
+            bytes.next();
+        } else if b == open {
+            stack.push(at);
+        } else if b == close {
+            if let Some(start) = stack.pop() {
+                pairs.insert(start, at);
             }
         }
-        pos+=c.len_utf8();
+    }
+    pairs
+}
+
+/// Code spans are closed by a run with exactly the opening run's length.
+fn backticks(text: &str) -> HashMap<usize, usize> {
+    let mut bytes = text.bytes().enumerate().peekable();
+    let mut next_by_start = HashMap::new();
+    let mut previous = HashMap::new();
+    while let Some((start, b)) = bytes.next() {
+        if b != b'`' {
+            continue;
+        }
+        let mut len = 1;
+        while bytes.next_if(|(_, c)| *c == b'`').is_some() {
+            len += 1;
+        }
+        if let Some(last) = previous.insert(len, start) {
+            next_by_start.insert(last, start);
+        }
+    }
+    next_by_start
+}
+
+fn bare_url(tail: &str) -> Option<&str> {
+    if !tail.starts_with("http://") && !tail.starts_with("https://") {
+        return None;
+    }
+    let end = tail
+        .find(|c: char| c.is_whitespace() || matches!(c, '<' | '>' | ']' | '\'' | '"'))
+        .unwrap_or(tail.len());
+    let mut url = tail[..end].trim_end_matches(['.', ',', ';', ':', '!', '?']);
+    let open = url.bytes().filter(|&c| c == b'(').count();
+    let close = url.bytes().filter(|&c| c == b')').count();
+    let extra = close
+        .saturating_sub(open)
+        .min(url.len() - url.trim_end_matches(')').len());
+    url = &url[..url.len() - extra];
+    commands::is_web_url(url).then_some(url)
+}
+
+fn inline<'a>(s: &'a str, mut emit: impl FnMut(Span<'a>)) {
+    const MARKERS: [&str; 8] = ["***", "___", "**", "__", "*", "_", "~~", "=="];
+    let mut tokens = Vec::new();
+    let mut openings = [None::<usize>; MARKERS.len()];
+    let mut brackets = None;
+    let mut wikiclose = Lookahead::default();
+    let mut parens = None;
+    let mut code_runs = None;
+    let mut angle = Lookahead::default();
+    let mut pos = 0;
+    let mut plain = 0;
+    macro_rules! finish_plain {
+        () => {
+            if plain < pos {
+                tokens.push(Token {
+                    text: &s[plain..pos],
+                    piece: Piece::Text(Ink::Body),
+                });
+            }
+        };
+    }
+    macro_rules! push {
+        ($slice:expr,$ink:expr) => {
+            tokens.push(Token {
+                text: $slice,
+                piece: Piece::Text($ink),
+            })
+        };
+    }
+    while pos < s.len() {
+        let tail = &s[pos..];
+        let c = tail.chars().next().expect("nonempty suffix");
+        if c == '\\' && tail.as_bytes().get(1).is_some_and(u8::is_ascii_punctuation) {
+            finish_plain!();
+            push!(&s[pos..pos + 1], Ink::Marker);
+            push!(&s[pos + 1..pos + 2], Ink::Body);
+            pos += 2;
+            plain = pos;
+            continue;
+        }
+        if c == '`' {
+            let len = tail.bytes().take_while(|b| *b == b'`').count();
+            if let Some(&end) = code_runs.get_or_insert_with(|| backticks(s)).get(&pos) {
+                finish_plain!();
+                push!(&s[pos..pos + len], Ink::Marker);
+                push!(&s[pos + len..end], Ink::Code);
+                push!(&s[end..end + len], Ink::Marker);
+                pos = end + len;
+                plain = pos;
+            } else {
+                pos += len;
+            }
+            continue;
+        }
+        if let Some(end) = tail
+            .starts_with("[[")
+            .then(|| wikiclose.next(s, pos + 2, "]]"))
+            .flatten()
+        {
+            let target = &s[pos + 2..end];
+            finish_plain!();
+            push!(&s[pos..pos + 2], Ink::Marker);
+            if let Some((destination, label)) = target.split_once('|') {
+                push!(&target[..destination.len() + 1], Ink::Marker);
+                push!(label, Ink::Link(destination));
+            } else {
+                push!(target, Ink::Link(target));
+            }
+            push!(&s[end..end + 2], Ink::Marker);
+            pos = end + 2;
+            plain = pos;
+            continue;
+        }
+        let image = tail.starts_with("![");
+        let label_end = if c == '[' || image {
+            brackets
+                .get_or_insert_with(|| pairs(s, b'[', b']'))
+                .get(&(pos + usize::from(image)))
+                .copied()
+        } else {
+            None
+        };
+        if let Some((middle, end)) =
+            label_end
+                .filter(|&i| s[i + 1..].starts_with('('))
+                .and_then(|i| {
+                    parens
+                        .get_or_insert_with(|| pairs(s, b'(', b')'))
+                        .get(&(i + 1))
+                        .map(|&end| (i, end))
+                })
+        {
+            let label_start = pos + 1 + usize::from(image);
+            let link = &s[middle + 2..end];
+            finish_plain!();
+            push!(&s[pos..label_start], Ink::Marker);
+            push!(
+                &s[label_start..middle],
+                if image { Ink::Code } else { Ink::Link(link) }
+            );
+            push!(&s[middle..end + 1], Ink::Marker);
+            pos = end + 1;
+            plain = pos;
+            continue;
+        }
+        if let Some(end) = (c == '<')
+            .then(|| angle.next(s, pos + 1, ">"))
+            .flatten()
+            .filter(|&i| commands::is_web_url(&s[pos + 1..i]))
+        {
+            finish_plain!();
+            push!(&s[pos..pos + 1], Ink::Marker);
+            push!(&s[pos + 1..end], Ink::Link(&s[pos + 1..end]));
+            push!(&s[end..end + 1], Ink::Marker);
+            pos = end + 1;
+            plain = pos;
+            continue;
+        }
+        if let Some(link) = bare_url(tail) {
+            finish_plain!();
+            push!(link, Ink::Link(link));
+            pos += link.len();
+            plain = pos;
+            continue;
+        }
+        if !matches!(c, '*' | '_' | '~' | '=') {
+            pos += c.len_utf8();
+            continue;
+        }
+        let prev = s[..pos].chars().next_back();
+        // When a run can close nested styles, close the innermost open style first.
+        let closing = if prev.is_some_and(|x| !x.is_whitespace()) {
+            MARKERS
+                .iter()
+                .enumerate()
+                .filter(|(_, m)| tail.starts_with(**m))
+                .filter_map(|(i, _)| openings[i].map(|at| (at, i)))
+                .max()
+                .map(|(_, i)| i)
+        } else {
+            None
+        };
+        if let Some(n) = closing.or_else(|| MARKERS.iter().position(|m| tail.starts_with(m))) {
+            let mark = MARKERS[n];
+            let after = pos + mark.len();
+            let next = s[after..].chars().next();
+            let intraword = c == '_'
+                && prev.is_some_and(char::is_alphanumeric)
+                && next.is_some_and(char::is_alphanumeric);
+            if !intraword {
+                finish_plain!();
+                let mut paired = false;
+                if openings[n].is_some() && prev.is_some_and(|x| !x.is_whitespace()) {
+                    let start = openings[n].take().expect("opening delimiter checked");
+                    tokens[start].piece = Piece::Delimiter {
+                        index: n,
+                        paired: true,
+                    };
+                    paired = true;
+                } else if next.is_some_and(|x| !x.is_whitespace()) {
+                    openings[n] = Some(tokens.len());
+                }
+                tokens.push(Token {
+                    text: mark,
+                    piece: Piece::Delimiter { index: n, paired },
+                });
+                pos = after;
+                plain = pos;
+                continue;
+            }
+        }
+        pos += c.len_utf8();
     }
     finish_plain!();
-    let mut flags=[false;9];
+    let mut flags = [false; MARKERS.len()];
     for t in tokens {
-        let ink=match t.piece{
-            Piece::Text(ink)=>ink,
-            Piece::Delimiter{index,paired:true}=>{flags[index]=!flags[index];Ink::Marker},
-            Piece::Delimiter{..}=>Ink::Body,
+        let ink = match t.piece {
+            Piece::Text(ink) => ink,
+            Piece::Delimiter {
+                index,
+                paired: true,
+            } => {
+                flags[index] = !flags[index];
+                Ink::Marker
+            }
+            Piece::Delimiter { .. } => Ink::Body,
         };
-        let face=Face{bold:flags[..4].iter().any(|x|*x),italic:flags[0]||flags[1]||flags[4]||flags[5],strike:flags[6],highlight:flags[7],code:ink==Ink::Code};
-        emit(Span{text:t.text,ink,face});
+        let face = Face {
+            bold: flags[..4].iter().any(|x| *x),
+            italic: flags[0] || flags[1] || flags[4] || flags[5],
+            strike: flags[6],
+            highlight: flags[7],
+            code: ink == Ink::Code,
+        };
+        emit(Span {
+            text: t.text,
+            ink,
+            face,
+        });
     }
 }
 
 impl Style {
-    fn format(&self,kind:Block,span:Span<'_>)->TextFormat {
-        let heading=if let Block::Heading(n)=kind {n} else {0};
-        let checked=matches!(kind,Block::Item(List::Task,true));
-        let size=self.size * match heading{1=>1.9,2=>1.55,3=>1.3,4..=6=>1.1,_=>1.0};
-        let color=match span.ink {
-            Ink::Marker=>self.weak,
-            Ink::Link(_)=>self.link,
-            _ if checked || kind==Block::Rule=>self.weak,
-            _=>self.text,
+    fn format(&self, kind: Block, span: Span<'_>) -> TextFormat {
+        let heading = if let Block::Heading(n) = kind { n } else { 0 };
+        let checked = matches!(kind, Block::Item(List::Task, true));
+        let size = self.size
+            * match heading {
+                1 => 1.9,
+                2 => 1.55,
+                3 => 1.3,
+                4..=6 => 1.1,
+                _ => 1.0,
+            };
+        let color = match span.ink {
+            Ink::Marker => self.weak,
+            Ink::Link(_) => self.link,
+            _ if checked || kind == Block::Rule => self.weak,
+            _ => self.text,
         };
-        TextFormat{
-            font_id: if span.face.code || kind==Block::Table{FontId::monospace(size)}else if heading>0 || span.face.bold {theme::bold(size)}else{FontId::proportional(size)},
-            color,italics:span.face.italic || matches!(kind,Block::Item(List::Quote,_)),
-            strikethrough: if checked || span.face.strike {Stroke::new(1.0,color)}else{Stroke::NONE},
-            underline:if matches!(span.ink,Ink::Link(_)){Stroke::new(1.0,color)}else{Stroke::NONE},
-            background:if span.face.code {self.code_bg}else if span.face.highlight {self.highlight}else{Color32::TRANSPARENT},
+        TextFormat {
+            font_id: if span.face.code || kind == Block::Table {
+                FontId::monospace(size)
+            } else if heading > 0 || span.face.bold {
+                theme::bold(size)
+            } else {
+                FontId::proportional(size)
+            },
+            color,
+            italics: span.face.italic || matches!(kind, Block::Item(List::Quote, _)),
+            strikethrough: if checked || span.face.strike {
+                Stroke::new(1.0, color)
+            } else {
+                Stroke::NONE
+            },
+            underline: if matches!(span.ink, Ink::Link(_)) {
+                Stroke::new(1.0, color)
+            } else {
+                Stroke::NONE
+            },
+            background: if span.face.code {
+                self.code_bg
+            } else if span.face.highlight {
+                self.highlight
+            } else {
+                Color32::TRANSPARENT
+            },
             ..Default::default()
         }
     }
 }
 
-fn plain_span<'a>(text:&'a str,ink:Ink<'_>)->Span<'a> { TextFormatInput {text,ink:match ink{Ink::Code=>Ink::Code,Ink::Marker=>Ink::Marker,_=>Ink::Body}, face:Face{code:ink==Ink::Code,..Default::default()}} }
-type TextFormatInput<'a>=Span<'a>;
+fn plain_span<'a>(text: &'a str, ink: Ink<'a>) -> Span<'a> {
+    Span {
+        text,
+        ink,
+        face: Face {
+            code: ink == Ink::Code,
+            ..Default::default()
+        },
+    }
+}
 
 /// Case insensitive Unicode search. Match positions refer to original bytes,
 /// even when lowercase expansion changes length (e.g. İ).
-pub(crate) fn matches(text:&str,needle:&str)->Vec<Range<usize>>{
-    if needle.is_empty() {return Vec::new();}
-    if text.is_ascii() && needle.is_ascii(){
-        return text.to_ascii_lowercase().match_indices(&needle.to_ascii_lowercase()).map(|(p,s)|p..p+s.len()).collect();
+pub(crate) fn matches(text: &str, needle: &str) -> Vec<Range<usize>> {
+    if needle.is_empty() {
+        return Vec::new();
     }
-    let mut folded=String::with_capacity(text.len());
-    let mut boundaries=Vec::with_capacity(text.len().min(8192));
-    for (source,c) in text.char_indices(){boundaries.push((folded.len(),source));folded.extend(c.to_lowercase());}
-    boundaries.push((folded.len(),text.len()));
-    let needle=needle.to_lowercase();
-    folded.match_indices(&needle).filter_map(|(start,s)|{
-        let a=boundaries.binary_search_by_key(&start,|p|p.0).ok()?;
-        let b=boundaries.binary_search_by_key(&(start+s.len()),|p|p.0).ok()?;
-        Some(boundaries[a].1..boundaries[b].1)
-    }).collect()
+    if text.is_ascii() && needle.is_ascii() {
+        return text
+            .to_ascii_lowercase()
+            .match_indices(&needle.to_ascii_lowercase())
+            .map(|(p, s)| p..p + s.len())
+            .collect();
+    }
+    let mut folded = String::with_capacity(text.len());
+    let mut boundaries = Vec::with_capacity(text.len().min(8192));
+    for (source, c) in text.char_indices() {
+        boundaries.push((folded.len(), source));
+        folded.extend(c.to_lowercase());
+    }
+    boundaries.push((folded.len(), text.len()));
+    let needle = needle.to_lowercase();
+    folded
+        .match_indices(&needle)
+        .filter_map(|(start, s)| {
+            let a = boundaries.binary_search_by_key(&start, |p| p.0).ok()?;
+            let b = boundaries
+                .binary_search_by_key(&(start + s.len()), |p| p.0)
+                .ok()?;
+            Some(boundaries[a].1..boundaries[b].1)
+        })
+        .collect()
 }
 
-pub(crate) fn highlight(text:&str,style:Style,found:&[Range<usize>])->LayoutJob{
-    let mut job=LayoutJob::default();
+pub(crate) fn highlight(text: &str, style: Style, found: &[Range<usize>]) -> LayoutJob {
+    let mut job = LayoutJob::default();
     job.text.reserve(text.len());
-    let mut match_index=0;
-    let mut append=|span:Span<'_>,block:Block, accent:bool|{
-        let base=job.text.len();
-        let format=style.format(block,span);
-        let mut start=base;
-        let end=base+span.text.len();
-        while start<end {
-            while match_index<found.len() && found[match_index].end<=start {match_index+=1;}
-            let hit=found.get(match_index);
-            let in_match=hit.is_some_and(|r|r.start<=start && start<r.end);
-            let next=hit.map_or(end,|r|end.min(if in_match {r.end}else{r.start}));
-            let mut f=format.clone();
-            if in_match {f.background=style.find;}
-            if accent {f.color=style.accent;}
-            job.append(&span.text[start-base..next-base],0.0,f);
-            start=next;
+    // TextEdit can call its layouter again with a freshly edited buffer during
+    // the same frame, before the find panel recomputes its byte ranges.
+    let mut hits = found
+        .iter()
+        .filter(|r| r.start < r.end && text.get((*r).clone()).is_some())
+        .peekable();
+    let mut append = |span: Span<'_>, block: Block, accent: bool| {
+        let base = job.text.len();
+        let format = style.format(block, span);
+        let mut start = base;
+        let end = base + span.text.len();
+        while start < end {
+            while hits.next_if(|r| r.end <= start).is_some() {}
+            let hit = hits.peek().copied();
+            let in_match = hit.is_some_and(|r| r.start <= start && start < r.end);
+            let next = hit.map_or(end, |r| end.min(if in_match { r.end } else { r.start }));
+            let mut f = format.clone();
+            if in_match {
+                f.background = style.find;
+            }
+            if accent {
+                f.color = style.accent;
+            }
+            job.append(&span.text[start - base..next - base], 0.0, f);
+            start = next;
         }
     };
-    let mut fence=None;
-    for line in text.split_inclusive('\n'){
-        if fenced_line(line,&mut fence){
-            append(plain_span(line,Ink::Code),Block::Plain,false);
+    let mut fence = None;
+    for line in text.split_inclusive('\n') {
+        if fenced_line(line, &mut fence) {
+            append(plain_span(line, Ink::Code), Block::Plain, false);
             continue;
         }
-        let b=classify(line.trim_end_matches(['\r','\n']));
-        let prefix=b.indent+b.prefix;
-        if prefix>0 {append(plain_span(&line[..prefix],Ink::Marker),b.kind,b.kind.list().is_some());}
-        inline(&line[prefix..],|span|append(span,b.kind,false));
+        let b = classify(line.trim_end_matches(['\r', '\n']));
+        let prefix = b.indent + b.prefix;
+        if prefix > 0 {
+            append(
+                plain_span(&line[..prefix], Ink::Marker),
+                b.kind,
+                b.kind.list().is_some(),
+            );
+        }
+        inline(&line[prefix..], |span| append(span, b.kind, false));
     }
-    if text.is_empty(){job.append("",0.0,style.format(Block::Plain,plain_span("",Ink::Body)));}
+    if text.is_empty() {
+        job.append(
+            "",
+            0.0,
+            style.format(Block::Plain, plain_span("", Ink::Body)),
+        );
+    }
     job
 }
 
-pub(crate) fn link_at(text:&str,cursor:usize)->Option<String>{
-    let pos=commands::byte_at(text,cursor);
-    let start=text[..pos].rfind('\n').map_or(0,|i|i+1);
-    if inside_code(&text[..start]) {return None;}
-    let line=text[start..].split('\n').next()?;
-    let mut target=None;
-    let mut at=start;
-    inline(line,|s|{
-        if (at..at+s.text.len()).contains(&pos) && let Ink::Link(url)=s.ink {target=Some(url.to_owned());}
-        at+=s.text.len();
+pub(crate) fn link_at(text: &str, cursor: usize) -> Option<String> {
+    let pos = commands::byte_at(text, cursor);
+    let start = text[..pos].rfind('\n').map_or(0, |i| i + 1);
+    if inside_code(&text[..start]) {
+        return None;
+    }
+    let line = text[start..].split('\n').next()?;
+    let mut target = None;
+    let mut at = start;
+    if fence_marker(line).is_some() {
+        return None;
+    }
+    inline(line, |s| {
+        if (at..at + s.text.len()).contains(&pos) {
+            if let Ink::Link(url) = s.ink {
+                target = Some(url.to_owned());
+            }
+        }
+        at += s.text.len();
     });
     target
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn text_style() -> Style {
+        Style {
+            size: 16.0,
+            text: Color32::BLACK,
+            weak: Color32::GRAY,
+            accent: Color32::BLUE,
+            link: Color32::LIGHT_BLUE,
+            code_bg: Color32::LIGHT_GRAY,
+            highlight: Color32::YELLOW,
+            find: Color32::GOLD,
+        }
+    }
+
+    fn visible(s: &str) -> String {
+        let mut out = String::new();
+        inline(s, |span| {
+            if span.ink != Ink::Marker {
+                out.push_str(span.text)
+            }
+        });
+        out
+    }
+
+    #[test]
+    fn styled_source_preserves_unicode_offsets_and_crlf() {
+        let text = "# Tête ###\r\n\r\n> Ä **élève** et [[α|β]]\r\n- [x] ✅\n\n```rs\n*x*\n```";
+        let style = text_style();
+        let job = highlight(text, style, &matches(text, "ÉLÈVE"));
+        assert_eq!(job.text, text);
+        let hit: String = job
+            .sections
+            .iter()
+            .filter(|s| s.format.background == style.find)
+            .map(|s| &text[s.byte_range.start.0..s.byte_range.end.0])
+            .collect();
+        assert_eq!(hit, "élève");
+        let stale: Vec<_> = [(1, 4), (20, 30)].into_iter().map(|(a, b)| a..b).collect();
+        assert_eq!(highlight("é", style, &stale).text, "é");
+        assert_eq!(
+            visible(r#"**strong *and italic*** \*literal\* `a*b`"#),
+            "strong and italic *literal* a*b"
+        );
+        assert_eq!(visible("``a`b`` unmatched `"), "a`b unmatched `");
+    }
+
+    #[test]
+    fn outline_uses_source_character_indices_and_ignores_code() {
+        let text = "# Class ##\r\nè🎓\n ````rust\n# internal\n```\n~~~\n````\n###\tC#\n    # indented\n\t# code\n#\n# #\n~~~\n# hidden";
+        let expected = text[..text.find("###\tC#").unwrap()].chars().count();
+        assert_eq!(
+            outline(text),
+            vec![(1, "Class".to_owned(), 0), (3, "C#".to_owned(), expected)]
+        );
+        assert_eq!(outline("~~~\n# ignored\n~~~~\n# Résumé")[0].1, "Résumé");
+    }
+
+    #[test]
+    fn find_returns_complete_original_characters() {
+        let text = "İstanbul 이 éÉ 東京";
+        assert_eq!(
+            &text[matches(text, "i\u{307}stanbul")[0].clone()],
+            "İstanbul"
+        );
+        assert!(matches(text, "i").is_empty());
+        let result: Vec<_> = matches(text, "é").into_iter().map(|r| &text[r]).collect();
+        assert_eq!(result, ["é", "É"]);
+        assert!(matches(text, "").is_empty());
+    }
+
+    #[test]
+    fn links_with_aliases_and_parentheses_use_original_positions() {
+        let s = "🧪 [[Week 1#Atoms|lecture]] and [notes](https://a.test/Magnetite_(mineral)), (https://a.test/(x)).";
+        for (label, target) in [
+            ("lecture", "Week 1#Atoms"),
+            ("notes", "https://a.test/Magnetite_(mineral)"),
+            ("https://a.test/(x)", "https://a.test/(x)"),
+        ] {
+            let i = s[..s.find(label).unwrap()].chars().count();
+            assert_eq!(link_at(s, i).as_deref(), Some(target));
+        }
+        assert_eq!(visible("[[Week 1#Atoms|lecture]]"), "lecture");
+        assert!(link_at("```md\n[notes](x)\n```", 8).is_none());
+        assert!(link_at("`[x](y)`", 2).is_none());
+    }
+
+    #[test]
+    fn large_malformed_bracket_sequences_remain_plain_text() {
+        let text = "[".repeat(32_000);
+        assert_eq!(visible(&text), text);
+    }
 }

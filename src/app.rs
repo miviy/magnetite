@@ -24,15 +24,16 @@ pub struct MagnetiteApp {
     /// (theme, accent, zoom) last applied to the context.
     applied_theme: Option<(ThemeChoice, [u8; 3], u32)>,
     applied_fonts: Option<bool>,
-    /// When the task store first became dirty (debounced save).
-    dirty_since: Option<Instant>,
+    /// Deadline for the next automatic task/settings save or retry.
+    save_due: Option<Instant>,
+    discard_on_exit: bool,
     was_focused: bool,
 }
 
 impl MagnetiteApp {
     pub fn new(cc: &eframe::CreationContext<'_>, root: PathBuf) -> Self {
         let st = AppState::new(Storage::new(root));
-        let mut app = Self { st, applied_theme: None, applied_fonts: None, dirty_since: None, was_focused: true };
+        let mut app = Self { st, applied_theme: None, applied_fonts: None, save_due: None, discard_on_exit: false, was_focused: true };
         app.sync_style(&cc.egui_ctx);
         app
     }
@@ -56,6 +57,10 @@ impl MagnetiteApp {
 
     fn handle_shortcuts(&mut self, ctx: &egui::Context) {
         let st = &mut self.st;
+        if st.confirm.is_some() || st.name_dialog.is_some() {
+            // The modal owns Enter, Escape and text editing shortcuts.
+            return;
+        }
         let cmd = Modifiers::COMMAND;
         let cmd_shift = Modifiers::COMMAND | Modifiers::SHIFT;
         let sc = |m: Modifiers, k: Key| ctx.input_mut(|i| i.consume_shortcut(&KeyboardShortcut::new(m, k)));
@@ -126,10 +131,8 @@ impl MagnetiteApp {
                     if del {
                         st.delete_task_with_undo(id);
                     }
-                    if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Space)) {
-                        if st.store.toggle_done(id) {
-                            st.toast_ok("Recurring task: next occurrence scheduled");
-                        }
+                    if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Space)) && st.store.toggle_done(id) {
+                        st.toast_ok("Recurring task: next occurrence scheduled");
                     }
                 }
                 if sc(cmd, Key::Z) {
@@ -157,44 +160,43 @@ impl MagnetiteApp {
         let mut next: Option<Duration> = None;
         let mut want = |d: Duration| next = Some(next.map_or(d, |n: Duration| n.min(d)));
 
-        // Debounced task save.
+        let now = Instant::now();
         if self.st.store.dirty || self.st.settings_dirty {
-            let since = *self.dirty_since.get_or_insert_with(Instant::now);
-            let el = since.elapsed();
-            if el >= TASK_SAVE_DEBOUNCE {
+            let due = *self.save_due.get_or_insert(now + TASK_SAVE_DEBOUNCE);
+            if now < due {
+                want(due - now);
+            } else {
+                let mut retry = false;
                 if let Err(e) = self.st.storage.save_tasks(&mut self.st.store) {
                     self.st.toast_err(format!("Could not save tasks: {e}"));
-                    // Don't hammer the disk on persistent failure.
-                    self.dirty_since = Some(Instant::now() + Duration::from_secs(5));
-                } else {
-                    self.dirty_since = None;
+                    retry = true;
                 }
                 if self.st.settings_dirty {
                     match self.st.storage.save_settings(&self.st.settings) {
                         Ok(()) => self.st.settings_dirty = false,
-                        Err(e) => self.st.toast_err(format!("Could not save settings: {e}")),
+                        Err(e) => {
+                            self.st.toast_err(format!("Could not save settings: {e}"));
+                            retry = true;
+                        }
                     }
                 }
-            } else {
-                want(TASK_SAVE_DEBOUNCE - el);
+                self.save_due = retry.then(|| now + Duration::from_secs(5));
+                if retry { want(Duration::from_secs(5)); }
             }
         } else {
-            self.dirty_since = None;
+            self.save_due = None;
         }
 
-        // Idle auto-save for the open note.
         let idle = Duration::from_secs_f32(self.st.settings.autosave_secs);
-        if let Some(n) = self.st.open_note.as_ref() {
-            if let Some(t) = n.last_edit {
-                let el = t.elapsed();
-                if el >= idle {
-                    if !self.st.flush_note() {
-                        if let Some(n) = self.st.open_note.as_mut() { n.last_edit = Some(Instant::now() + Duration::from_secs(5)); }
-                        want(idle + Duration::from_secs(5));
-                    }
-                } else {
-                    want(idle - el);
+        if let Some(edited) = self.st.open_note.as_ref().and_then(|note| note.last_edit) {
+            let remaining = (edited + idle).saturating_duration_since(now);
+            if !remaining.is_zero() {
+                want(remaining);
+            } else if !self.st.flush_note() {
+                if let Some(note) = self.st.open_note.as_mut() {
+                    note.last_edit = Some(now + Duration::from_secs(5));
                 }
+                want(idle + Duration::from_secs(5));
             }
         }
 
@@ -207,10 +209,13 @@ impl MagnetiteApp {
 
         // Toast expiry.
         let life = Duration::from_secs_f32(TOAST_SECS);
-        self.st.toasts.retain(|t| t.created.elapsed() < life || t.kind == ToastKind::Error && t.created.elapsed() < life * 2);
-        if let Some(t) = self.st.toasts.iter().map(|t| t.created.elapsed()).min() {
-            want(life.saturating_sub(t).max(Duration::from_millis(50)));
-        }
+        self.st.toasts.retain(|toast| {
+            let lifetime = if toast.kind == ToastKind::Error { life * 2 } else { life };
+            let remaining = lifetime.saturating_sub(toast.created.elapsed());
+            if remaining.is_zero() { return false; }
+            want(remaining);
+            true
+        });
 
         if let Some(d) = crate::reminders::tick(&mut self.st) {
             want(d);
@@ -273,7 +278,7 @@ impl MagnetiteApp {
             ui.painter().galley(egui::pos2(rect.left() + 8.0, rect.center().y - galley_icon.size().y / 2.0), galley_icon, text_color);
             let count_w = if count > 0 { 30.0 } else { 0.0 };
             let max_label_w = (rect.width() - 34.0 - count_w).max(10.0);
-            let label = fit_text(ui, label, max_label_w);
+            let label = fit_text(ui, label, max_label_w, egui::FontId::proportional(14.0));
             ui.painter().text(egui::pos2(rect.left() + 30.0, rect.center().y), egui::Align2::LEFT_CENTER, label, egui::FontId::proportional(14.0), text_color);
             if count > 0 {
                 let c = if overdue { pal_danger } else { vis.weak_text_color() };
@@ -291,6 +296,7 @@ impl MagnetiteApp {
             let count = if s == Smart::Completed { 0 } else { st.count_for(&sel) };
             let r = Self::sidebar_row(ui, st.selection == sel, (s.icon(), None), s.label(), count, s == Smart::Today && overdue > 0);
             if r.clicked() {
+                st.selected_task = None;
                 st.selection = sel;
                 st.filter.clear();
             }
@@ -299,7 +305,7 @@ impl MagnetiteApp {
         ui.horizontal(|ui| {
             ui.label(RichText::new("LISTS").small().strong().color(ui.visuals().weak_text_color()));
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                ui.menu_button(RichText::new("＋").strong(), |ui| {
+                ui.menu_button(RichText::new("+").strong(), |ui| {
                     if ui.button("New list").clicked() {
                         st.name_dialog = Some((NameDialog::NewList { folder: None }, String::new()));
                         ui.close();
@@ -335,6 +341,7 @@ impl MagnetiteApp {
                         f.collapsed = !f.collapsed;
                     }
                 } else {
+                    st.selected_task = None;
                     st.selection = sel;
                     st.filter.clear();
                 }
@@ -381,6 +388,7 @@ impl MagnetiteApp {
                 let count = st.count_for(&sel);
                 let r = Self::sidebar_row(ui, st.selection == sel, ("#", None), &tag, count, false);
                 if r.clicked() {
+                    st.selected_task = None;
                     st.selection = sel;
                     st.filter.clear();
                 }
@@ -415,6 +423,7 @@ impl MagnetiteApp {
             st.toast(format!("Moved to {name}"));
         }
         if r.clicked() {
+            st.selected_task = None;
             st.selection = sel;
             st.filter.clear();
         }
@@ -483,16 +492,17 @@ impl MagnetiteApp {
 
     fn top_bar(&mut self, ui: &mut egui::Ui) {
         let st = &mut self.st;
+        let compact = ui.available_width() < 720.0;
         ui.horizontal(|ui| {
             ui.add_space(4.0);
-            let toggle = ui.add(egui::Button::new(if st.focus_mode { "☰" } else { "◧" }).frame(false));
+            let toggle = ui.add(egui::Button::selectable(!st.focus_mode, "Sidebar"));
             if toggle.on_hover_text("Toggle sidebar / focus mode (Ctrl/Cmd+Shift+F)").clicked() {
                 st.focus_mode = !st.focus_mode;
             }
             ui.label(RichText::new("Magnetite").strong().color(theme::accent(&st.settings)));
             ui.add_space(12.0);
-            let search_w = (ui.available_width() * 0.38).clamp(160.0, 420.0);
-            let hint = format!("🔍  Search or run a command…   {}", shortcut_text(ui.ctx(), "K"));
+            let search_w = if compact { 64.0 } else { (ui.available_width() * 0.38).clamp(160.0, 420.0) };
+            let hint = if compact { "Search".to_string() } else { format!("🔍  Search or run a command…   {}", shortcut_text(ui.ctx(), "K")) };
             let b = egui::Button::new(RichText::new(hint).color(ui.visuals().weak_text_color())).min_size(egui::vec2(search_w, 24.0));
             if ui.add(b).clicked() {
                 st.palette.toggle();
@@ -513,52 +523,73 @@ impl MagnetiteApp {
 
     fn tasks_header(ui: &mut egui::Ui, st: &mut AppState) {
         ui.add_space(6.0);
-        ui.horizontal(|ui| {
+        let compact = ui.available_width() < 700.0;
+        let heading = |ui: &mut egui::Ui, st: &AppState| {
             let title = st.selection_title();
-            ui.heading(title);
-            let open = st.count_for(&st.selection.clone());
-            if open > 0 {
-                ui.label(RichText::new(format!("{open} open")).color(ui.visuals().weak_text_color()));
-            }
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                // View switcher (segmented).
-                for v in ViewMode::ALL.iter().rev() {
-                    let sel = st.settings.view == *v;
-                    let r = ui.add(egui::Button::selectable(sel, v.label()));
-                    if r.on_hover_text(format!("{} view", v.label())).clicked() && !sel {
-                        st.settings.view = *v;
-                        st.settings_dirty = true;
-                    }
-                }
-                ui.separator();
-                let mut sc = st.settings.show_completed;
-                if ui.toggle_value(&mut sc, "✔").on_hover_text("Show completed tasks").changed() {
-                    st.settings.show_completed = sc;
-                    st.settings_dirty = true;
-                }
-                let cur = st.settings.sort;
-                egui::ComboBox::from_id_salt("sort")
-                    .selected_text(format!("⇅ {}", cur.label()))
-                    .width(110.0)
+            let open = st.count_for(&st.selection);
+            let room = if compact { ui.available_width() } else { ui.available_width() - 480.0 };
+            ui.add(egui::Label::new(RichText::new(fit_text(ui, &title, (room - 62.0).max(42.0), egui::TextStyle::Heading.resolve(ui.style()))).heading()).truncate())
+                .on_hover_text(title);
+            if open > 0 { ui.weak(format!("{open} open")); }
+        };
+
+        if compact {
+            ui.horizontal(|ui| heading(ui, st));
+            ui.horizontal_wrapped(|ui| {
+                egui::ComboBox::from_id_salt("compact_view")
+                    .width(72.0)
+                    .selected_text(st.settings.view.label())
                     .show_ui(ui, |ui| {
-                        for s in SortBy::ALL {
-                            if ui.selectable_label(cur == s, s.label()).clicked() {
-                                st.settings.sort = s;
+                        for view in ViewMode::ALL {
+                            if ui.selectable_value(&mut st.settings.view, view, view.label()).changed() {
                                 st.settings_dirty = true;
                             }
                         }
                     });
-                let fw = (ui.available_width() - 8.0).clamp(80.0, 200.0);
-                let r = ui.add(egui::TextEdit::singleline(&mut st.filter).hint_text("Filter…").desired_width(fw));
-                if r.has_focus() && ui.input(|i| i.key_pressed(Key::Escape)) {
-                    st.filter.clear();
-                    r.surrender_focus();
-                }
+                Self::task_filters(ui, st);
             });
-        });
+        } else {
+            ui.horizontal(|ui| {
+                heading(ui, st);
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    for view in ViewMode::ALL.iter().rev() {
+                        if ui.selectable_value(&mut st.settings.view, *view, view.label())
+                            .on_hover_text(format!("{} view", view.label())).changed()
+                        {
+                            st.settings_dirty = true;
+                        }
+                    }
+                    ui.separator();
+                    Self::task_filters(ui, st);
+                });
+            });
+        }
         ui.add_space(4.0);
         crate::quickadd::quick_add_bar(ui, st);
         ui.add_space(6.0);
+    }
+
+    fn task_filters(ui: &mut egui::Ui, st: &mut AppState) {
+        if ui.toggle_value(&mut st.settings.show_completed, "✔").on_hover_text("Show completed tasks").changed() {
+            st.settings_dirty = true;
+        }
+        egui::ComboBox::from_id_salt("sort")
+            .selected_text(st.settings.sort.label())
+            .width(90.0)
+            .show_ui(ui, |ui| {
+                for sort in SortBy::ALL {
+                    if ui.selectable_value(&mut st.settings.sort, sort, sort.label()).changed() {
+                        st.settings_dirty = true;
+                    }
+                }
+            })
+            .response.on_hover_text("Sort tasks");
+        let width = (ui.available_width() - 4.0).clamp(64.0, 200.0);
+        let response = ui.add(egui::TextEdit::singleline(&mut st.filter).hint_text("Filter…").desired_width(width));
+        if response.has_focus() && ui.input(|i| i.key_pressed(Key::Escape)) {
+            st.filter.clear();
+            response.surrender_focus();
+        }
     }
 
     fn central(&mut self, ui: &mut egui::Ui) {
@@ -575,6 +606,52 @@ impl MagnetiteApp {
             }
             Section::Notes => crate::notes::ui::central(ui, st),
         }
+    }
+
+    fn content_panels(&mut self, ui: &mut egui::Ui) {
+        let width = ui.available_width();
+        let sidebar_limit = (width - 350.0).clamp(160.0, 420.0);
+        let mut wants_detail = !self.st.focus_mode && self.st.section == Section::Tasks && self.st.selected_task.is_some();
+        // On a small screen details replace the task view. Leave a clear path
+        // back via the detail header's close button or the quick-add shortcut.
+        if wants_detail && self.st.focus_quick_add && width - self.st.settings.sidebar_width < 660.0 {
+            self.st.selected_task = None;
+            wants_detail = false;
+        }
+        let detail_replaces_sidebar = wants_detail && width < 700.0;
+        if !self.st.focus_mode && !detail_replaces_sidebar {
+            let sidebar_id = egui::Id::new("sidebar");
+            let preferred = self.st.settings.sidebar_width.clamp(160.0, sidebar_limit);
+            let r = egui::Panel::left(sidebar_id)
+                .resizable(true)
+                .default_size(preferred)
+                .size_range(160.0..=sidebar_limit)
+                .show(ui, |ui| self.sidebar(ui));
+            let w = r.response.rect.width();
+            if (w - preferred).abs() > 2.0 && !ui.input(|i| i.pointer.any_down()) {
+                self.st.settings.sidebar_width = w.round();
+                self.st.settings_dirty = true;
+            }
+            if self.st.settings.sidebar_width > sidebar_limit {
+                // egui caches the rendered width ahead of the panel's default.
+                // Drop a window-imposed width so expanding restores the user's choice.
+                ui.data_mut(|data| data.remove::<egui::containers::panel::PanelState>(sidebar_id));
+            }
+        }
+        let remaining = ui.available_width();
+        let detail_page = detail_replaces_sidebar || (wants_detail && remaining < 660.0);
+        if wants_detail && !detail_page {
+            egui::Panel::right("detail")
+                .resizable(true)
+                .default_size(360.0)
+                .size_range(280.0..=(remaining - 350.0).min(640.0))
+                .show(ui, |ui| views::detail::show(ui, &mut self.st));
+        }
+        egui::CentralPanel::default()
+            .frame(egui::Frame::central_panel(ui.style()).inner_margin(egui::Margin::symmetric(16, 8)))
+            .show(ui, |ui| {
+                if detail_page { views::detail::show(ui, &mut self.st); } else { self.central(ui); }
+            });
     }
 
     fn status_bar(&mut self, ui: &mut egui::Ui) {
@@ -622,7 +699,7 @@ impl MagnetiteApp {
                         close = true;
                     }
                 });
-                if ui.input(|i| i.key_pressed(Key::Enter)) {
+                if !matches!(c.action, ConfirmAction::QuitWithoutSaving) && ui.input(|i| i.key_pressed(Key::Enter)) {
                     confirmed = true;
                 }
             });
@@ -630,7 +707,12 @@ impl MagnetiteApp {
                 close = true;
             }
             if confirmed {
-                Self::run_confirm(st, c.action);
+                if matches!(c.action, ConfirmAction::QuitWithoutSaving) {
+                    self.discard_on_exit = true;
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                } else {
+                    Self::run_confirm(st, c.action);
+                }
                 close = true;
             }
             if close {
@@ -704,13 +786,14 @@ impl MagnetiteApp {
                 .collapsible(false)
                 .resizable(false)
                 .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
-                .show(ctx, |ui| shortcuts_help(ui));
+                .show(ctx, shortcuts_help);
             st.show_shortcuts = open;
         }
     }
 
     fn run_confirm(st: &mut AppState, action: ConfirmAction) {
         match action {
+            ConfirmAction::QuitWithoutSaving => {} // Handled by the window.
             ConfirmAction::DeleteList(id) => {
                 let n = st.store.delete_list(id);
                 st.validate_selection();
@@ -811,30 +894,17 @@ impl eframe::App for MagnetiteApp {
             .frame(egui::Frame::side_top_panel(ui.style()).inner_margin(egui::Margin::symmetric(10, 2)))
             .show(ui, |ui| self.status_bar(ui));
 
-        if !self.st.focus_mode {
-            let r = egui::Panel::left("sidebar")
-                .resizable(true)
-                .default_size(self.st.settings.sidebar_width)
-                .size_range(160.0..=420.0)
-                .show(ui, |ui| self.sidebar(ui));
-            let w = r.response.rect.width();
-            if (w - self.st.settings.sidebar_width).abs() > 2.0 && !ui.input(|i| i.pointer.any_down()) {
-                self.st.settings.sidebar_width = w.round();
-                self.st.settings_dirty = true;
-            }
-            if self.st.section == Section::Tasks && self.st.selected_task.is_some() {
-                egui::Panel::right("detail")
-                    .resizable(true)
-                    .default_size(360.0)
-                    .size_range(280.0..=640.0)
-                    .show(ui, |ui| views::detail::show(ui, &mut self.st));
-            }
+        self.content_panels(ui);
+
+        if ctx.input(|i| i.viewport().close_requested()) && !self.discard_on_exit && !self.st.save_all() {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            self.st.confirm = Some(Confirm {
+                title: "Changes could not be saved".into(),
+                message: "Keep the window open to retry, or quit and discard the unsaved changes.".into(),
+                confirm_label: "Quit without saving".into(),
+                action: ConfirmAction::QuitWithoutSaving,
+            });
         }
-
-        egui::CentralPanel::default()
-            .frame(egui::Frame::central_panel(ui.style()).inner_margin(egui::Margin::symmetric(16, 8)))
-            .show(ui, |ui| self.central(ui));
-
         self.dialogs(&ctx);
         crate::settings_ui::show(&ctx, &mut self.st);
         crate::palette::show(&ctx, &mut self.st);
@@ -847,7 +917,7 @@ impl eframe::App for MagnetiteApp {
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
-        self.st.save_all();
+        if !self.discard_on_exit { self.st.save_all(); }
     }
 
     fn persist_egui_memory(&self) -> bool {
@@ -859,9 +929,8 @@ impl eframe::App for MagnetiteApp {
 // Helpers
 // ----------------------------------------------------------------------
 
-/// Truncate `s` to fit `max_w` points in the 14pt proportional font.
-fn fit_text(ui: &egui::Ui, s: &str, max_w: f32) -> String {
-    let font = egui::FontId::proportional(14.0);
+/// Truncate a label at a character boundary using its actual font metrics.
+fn fit_text(ui: &egui::Ui, s: &str, max_w: f32, font: egui::FontId) -> String {
     let w = ui.painter().layout_no_wrap(s.to_string(), font.clone(), Color32::WHITE).size().x;
     if w <= max_w {
         return s.to_string();
@@ -904,7 +973,7 @@ fn shortcuts_help(ui: &mut egui::Ui) {
         ("— Editor —", String::new()),
         ("Bold / Italic / Strikethrough", format!("{m}B  /  {m}I  /  {m}Shift+X")),
         ("Inline code / Link", format!("{m}E  /  {m}K (in editor)")),
-        ("Heading 1–3 / Normal text", format!("{m}Alt+1…3  /  {m}Alt+0")),
+        ("Heading 1–6 / Normal text", format!("{m}Alt+1…6  /  {m}Alt+0")),
         ("Bulleted / numbered / checklist", format!("{m}Shift+8  /  {m}Shift+7  /  {m}Shift+9")),
         ("Find in note", format!("{m}F")),
         ("Toggle reading view", format!("{m}Shift+P")),
@@ -920,4 +989,93 @@ fn shortcuts_help(ui: &mut egui::Ui) {
             ui.end_row();
         }
     });
+}
+
+#[cfg(test)]
+mod layout_tests {
+    use super::*;
+    use eframe::egui::{epaint::Shape, Event, FullOutput, Id, PointerButton, Pos2, RawInput, Rect};
+    use eframe::App;
+
+    fn label_center(frame: &FullOutput, title: &str) -> Pos2 {
+        fn find(shape: &Shape, title: &str) -> Option<Rect> {
+            match shape {
+                Shape::Text(t) if t.galley.text() == title => Some(t.galley.rect.translate(t.pos.to_vec2())),
+                Shape::Vec(shapes) => shapes.iter().find_map(|s| find(s, title)),
+                _ => None,
+            }
+        }
+        frame.shapes.iter().find_map(|clipped| {
+            let rect = find(&clipped.shape, title)?.intersect(clipped.clip_rect);
+            rect.is_positive().then(|| rect.center())
+        }).unwrap_or_else(|| panic!("No visible label {title:?}"))
+    }
+
+    #[test]
+    fn task_and_notes_navigation_survives_minimum_window_and_resize() {
+        let root = std::env::temp_dir().join(format!("magnetite-shell-layout-{}", std::process::id()));
+        let ctx = egui::Context::default();
+        let mut app = MagnetiteApp::new(&eframe::CreationContext::_new_kittest(ctx.clone()), root.clone());
+        let mut frame = eframe::Frame::_new_kittest();
+        let inbox = app.st.store.inbox_id();
+        app.st.store.add_task(inbox, "Study project");
+        app.st.selection = Selection::List(inbox);
+        let initial_sidebar = 330.0;
+        app.st.settings.sidebar_width = initial_sidebar;
+
+        let mut run = |app: &mut MagnetiteApp, width: f32, events| {
+            let raw = RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(width, 380.0))),
+                events,
+                ..Default::default()
+            };
+            ctx.run_ui(raw, |ui| app.ui(ui, &mut frame))
+        };
+        let mut click = |app: &mut MagnetiteApp, width: f32, label: &str| {
+            run(app, width, vec![]);
+            let output = run(app, width, vec![]);
+            let pos = label_center(&output, label);
+            for pressed in [true, false] {
+                run(app, width, vec![Event::PointerMoved(pos), Event::PointerButton {
+                    pos, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE,
+                }]);
+            }
+        };
+        // On a narrow window a task takes over the center, so its title has real editing space.
+        click(&mut app, 560.0, "Study project");
+        assert!(app.st.selected_task.is_some());
+        click(&mut app, 560.0, "✕");
+        assert!(app.st.selected_task.is_none());
+        click(&mut app, 560.0, "📝  Notes");
+        assert_eq!(app.st.section, Section::Notes);
+        click(&mut app, 560.0, "✔  Tasks");
+        assert_eq!(app.st.section, Section::Tasks);
+        click(&mut app, 560.0, "Study project");
+
+        let title = Id::new("tempo.detail.title");
+        let quick_add = Id::new("tempo.quick_add");
+        run(&mut app, 560.0, vec![]);
+        run(&mut app, 560.0, vec![]);
+        assert!(ctx.read_response(title).unwrap().interact_rect.width() > 300.0);
+        assert!(ctx.read_response(quick_add).is_none());
+        assert_eq!(app.st.settings.sidebar_width, initial_sidebar);
+
+        // Expanding the window restores side-by-side editing while preserving the selected task.
+        run(&mut app, 1280.0, vec![]);
+        run(&mut app, 1280.0, vec![]);
+        let detail = ctx.read_response(title).unwrap().interact_rect;
+        let quick = ctx.read_response(quick_add).unwrap().interact_rect;
+        assert!(quick.width() > 100.0 && detail.width() > 100.0 && quick.right() < detail.left());
+        assert_eq!(app.st.settings.sidebar_width, initial_sidebar);
+        let sidebar = egui::containers::panel::PanelState::load(&ctx, Id::new("sidebar")).unwrap();
+        assert_eq!(sidebar.size().x, initial_sidebar);
+
+        // Cmd/Ctrl+N must bring the entry field back even if the small-screen editor was open.
+        app.st.focus_quick_add = true;
+        run(&mut app, 560.0, vec![]);
+        run(&mut app, 560.0, vec![]);
+        assert!(app.st.selected_task.is_none());
+        assert!(ctx.memory(|m| m.has_focus(quick_add)));
+        std::fs::remove_dir_all(root).unwrap();
+    }
 }

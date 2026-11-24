@@ -27,7 +27,7 @@ use eframe::egui::{
     UiBuilder,
 };
 
-use crate::model::{self, Id, RecurUnit, Recurrence, Task};
+use crate::model::{self, Id, Recurrence, Task};
 use crate::state::{priority_rank, AppState, Selection, Smart};
 use crate::theme::{self, Palette};
 use crate::views::{self, DragTask};
@@ -47,18 +47,12 @@ pub enum CalMode {
 
 /// Days shown by the month grid (always 6 full weeks, so the grid never jumps).
 pub const MONTH_DAYS: usize = 42;
-/// Upper bound on `next_after` steps per recurring task when projecting ghosts.
+/// Maximum projected entries per task (a displayed month spans 42 days).
 pub const GHOST_ITER_CAP: usize = 60;
 
 /// `d + n` days, saturating at chrono's range instead of panicking.
 pub fn add_days(d: NaiveDate, n: i64) -> NaiveDate {
     Duration::try_days(n).and_then(|dd| d.checked_add_signed(dd)).unwrap_or(d)
-}
-
-/// Whether a date is comfortably inside chrono's range, so that a single
-/// `Recurrence::next_after` step (at most ~65k years) cannot overflow.
-fn sane(d: NaiveDate) -> bool {
-    d.year().abs() < 150_000
 }
 
 /// First day of the week containing `d`.
@@ -92,8 +86,7 @@ pub fn in_range(d: NaiveDate, start: NaiveDate, n: usize) -> bool {
 /// Move a date by whole periods (months clamp to the month's last day).
 pub fn shift_period(mode: CalMode, d: NaiveDate, dir: i32) -> NaiveDate {
     match mode {
-        CalMode::Month if sane(d) => model::add_months(d, dir),
-        CalMode::Month => d,
+        CalMode::Month => model::add_months(d, dir),
         CalMode::Week => add_days(d, 7 * i64::from(dir)),
     }
 }
@@ -136,11 +129,9 @@ fn is_weekend(d: NaiveDate) -> bool {
 /// Push the occurrences of a recurring task (currently due on `due`) that
 /// fall inside `[from, until)`, strictly after `due`.
 ///
-/// Occurrences are chained with `Recurrence::next_after`, exactly like
-/// completing the task repeatedly would (so "Jan 31, monthly" projects
-/// Feb 28, then Mar 28). Rules with a fixed period (days / weeks) are first
-/// fast-forwarded by whole periods, so long-overdue daily or weekly tasks
-/// still project into view; at most [`GHOST_ITER_CAP`] steps are taken.
+/// Start at the first visible recurrence, preserving the same cadence and
+/// month-end clamping as task completion. At most [`GHOST_ITER_CAP`] entries
+/// are added.
 pub fn occurrences_in_range(
     due: NaiveDate,
     rule: &Recurrence,
@@ -148,34 +139,16 @@ pub fn occurrences_in_range(
     until: NaiveDate,
     out: &mut Vec<NaiveDate>,
 ) {
-    if until <= from || due >= until || !sane(due) || !sane(until) {
+    if until <= from || due >= until {
         return;
     }
-    let every = i64::from(rule.every.max(1));
-    let period = match rule.unit {
-        RecurUnit::Day => Some(every),
-        // Weekday masks repeat every `every` weeks, so jumping by whole
-        // cycles keeps the sequence aligned.
-        RecurUnit::Week => Some(7 * every),
-        RecurUnit::Month | RecurUnit::Year => None,
-    };
-    let mut cur = due;
-    if let Some(p) = period {
-        let gap = (from - due).num_days();
-        if gap > 2 * p {
-            // Land at least one full period before `from`.
-            cur = add_days(due, (gap / p - 1) * p);
-        }
-    }
+    let Some(mut occurrence) = rule.next_on_or_after(due, from) else { return };
     for _ in 0..GHOST_ITER_CAP {
-        let next = rule.next_after(cur);
-        if next <= cur || next >= until {
+        if occurrence >= until {
             break;
         }
-        if next >= from {
-            out.push(next);
-        }
-        cur = next;
+        out.push(occurrence);
+        occurrence = rule.next_after(occurrence);
     }
 }
 
@@ -465,7 +438,10 @@ fn gather(st: &AppState, start: NaiveDate, days: usize) -> Gathered {
         }
         if let Some(rule) = rule {
             occ.clear();
-            occurrences_in_range(due, rule, ghost_from, end, &mut occ);
+            // An overdue task that repeats after completion cannot start its
+            // next interval until the user completes it, today at the earliest.
+            let first_due = if rule.from_completion { due.max(st.today) } else { due };
+            occurrences_in_range(first_due, rule, ghost_from, end, &mut occ);
             entries.extend(occ.iter().map(|&d| Entry { day: (d - start).num_days() as u8, ghost: true, ..base }));
         }
     }
@@ -606,7 +582,8 @@ fn keyboard(ctx: &egui::Context, st: &AppState, cs: &mut CalState, monday: bool)
 }
 
 fn toolbar(ui: &mut egui::Ui, cs: &mut CalState, monday: bool, today: NaiveDate, pal: &Palette, g: &Gathered) {
-    ui.horizontal(|ui| {
+    let compact = ui.available_width() < 590.0;
+    let navigation = |ui: &mut egui::Ui, cs: &mut CalState| {
         let (prev, next) = match cs.mode {
             CalMode::Month => ("Previous month (PgUp)", "Next month (PgDn)"),
             CalMode::Week => ("Previous week (PgUp)", "Next week (PgDn)"),
@@ -627,34 +604,43 @@ fn toolbar(ui: &mut egui::Ui, cs: &mut CalState, monday: bool, today: NaiveDate,
             CalMode::Month => month_title(cs.anchor),
             CalMode::Week => week_title(start),
         };
-        ui.label(RichText::new(title).font(theme::bold(18.0)));
-        if cs.mode == CalMode::Week {
+        ui.add(egui::Label::new(RichText::new(title).font(theme::bold(18.0))).truncate());
+        if cs.mode == CalMode::Week && !compact {
             ui.label(RichText::new(format!("Week {}", iso_week(start, monday))).small().color(pal.muted));
         }
-        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            // Segmented Month | Week (right-to-left: rightmost first).
-            for (mode, label, key) in [(CalMode::Week, "Week", "W"), (CalMode::Month, "Month", "M")] {
-                let r = ui.add(egui::Button::selectable(cs.mode == mode, label));
-                if r.on_hover_text(format!("{label} view ({key})")).clicked() {
-                    cs.set_mode(mode);
-                }
+    };
+    let modes = |ui: &mut egui::Ui, cs: &mut CalState| {
+        // Segmented Month | Week (right-to-left: rightmost first).
+        for (mode, label, key) in [(CalMode::Week, "Week", "W"), (CalMode::Month, "Month", "M")] {
+            let r = ui.add(egui::Button::selectable(cs.mode == mode, label));
+            if r.on_hover_text(format!("{label} view ({key})")).clicked() {
+                cs.set_mode(mode);
             }
-            if cs.mode == CalMode::Month {
-                ui.toggle_value(&mut cs.show_day_panel, "☰ Day")
-                    .on_hover_text("Show or hide the selected day's agenda");
-            }
-            ui.separator();
-            let real = g.entries.iter().filter(|e| !e.ghost);
-            let (n, open) = real.fold((0usize, 0usize), |(n, o), e| (n + 1, o + usize::from(!e.done)));
-            let period = if cs.mode == CalMode::Month { "on screen" } else { "this week" };
-            let summary = match n {
-                0 => format!("No tasks {period}"),
-                _ if open == n => format!("{n} task{} {period}", if n == 1 { "" } else { "s" }),
-                _ => format!("{open} open of {n} {period}"),
-            };
-            ui.label(RichText::new(summary).small().color(pal.muted));
+        }
+        if cs.mode == CalMode::Month {
+            ui.toggle_value(&mut cs.show_day_panel, "☰ Day")
+                .on_hover_text("Show or hide the selected day's agenda");
+        }
+        ui.separator();
+        let real = g.entries.iter().filter(|e| !e.ghost);
+        let (n, open) = real.fold((0usize, 0usize), |(n, o), e| (n + 1, o + usize::from(!e.done)));
+        let period = if cs.mode == CalMode::Month { "on screen" } else { "this week" };
+        let summary = match n {
+            0 => format!("No tasks {period}"),
+            _ if open == n => format!("{n} task{} {period}", if n == 1 { "" } else { "s" }),
+            _ => format!("{open} open of {n} {period}"),
+        };
+        ui.label(RichText::new(summary).small().color(pal.muted));
+    };
+    if compact {
+        ui.horizontal(|ui| navigation(ui, cs));
+        ui.horizontal(|ui| ui.with_layout(Layout::right_to_left(Align::Center), |ui| modes(ui, cs)));
+    } else {
+        ui.horizontal(|ui| {
+            navigation(ui, cs);
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| modes(ui, cs));
         });
-    });
+    }
     ui.add_space(2.0);
 }
 
@@ -1710,6 +1696,21 @@ mod tests {
     }
 
     #[test]
+    fn overdue_after_completion_task_projects_from_today() {
+        let mut h = crate::views::kanban::harness::Harness::new("calendar_completion_based_ghosts", show);
+        let list = h.st.store.inbox_id();
+        h.st.selection = Selection::List(list);
+        h.st.today = d(2026, 11, 24);
+        let id = h.st.store.add_task(list, "Water plants");
+        let task = h.st.store.task_mut(id).unwrap();
+        task.due = Some(d(2026, 11, 2));
+        task.recurrence = Some(Recurrence { from_completion: true, ..Recurrence::simple(3, RecurUnit::Day) });
+        let visible = gather(&h.st, h.st.today, 7);
+        let days: Vec<_> = visible.entries.iter().filter(|e| e.id == id && e.ghost).map(|e| e.day).collect();
+        assert_eq!(days, [3, 6]);
+    }
+
+    #[test]
     fn weekly_mask_fast_forward_matches_plain_chaining() {
         // Every 2 weeks on Mon+Thu, due long ago: the fast-forwarded projection
         // must agree with naive chaining inside the range.
@@ -1750,13 +1751,11 @@ mod tests {
     }
 
     #[test]
-    fn projection_is_capped() {
-        // Monthly task overdue by > 60 months projects nothing (bounded work).
+    fn projection_skips_old_occurrences_before_capping_output() {
         let r = Recurrence::simple(1, RecurUnit::Month);
-        assert!(occ(d(2016, 1, 1), r, d(2026, 11, 1), d(2026, 12, 1)).is_empty());
-        // Daily rule over a 42-day window stays within the cap.
+        assert_eq!(occ(d(2016, 1, 31), r, d(2026, 11, 1), d(2026, 12, 1)), vec![d(2026, 11, 28)]);
         let v = occ(d(2026, 11, 19), Recurrence::simple(1, RecurUnit::Day), d(2026, 11, 20), d(2027, 6, 1));
-        assert!(v.len() <= GHOST_ITER_CAP);
+        assert_eq!(v.len(), GHOST_ITER_CAP);
     }
 
     #[test]
@@ -1765,7 +1764,7 @@ mod tests {
         let max = NaiveDate::MAX;
         assert!(occ(max - Duration::days(1), r, d(2026, 1, 1), max).is_empty());
         let r = Recurrence::simple(1, RecurUnit::Day);
-        assert!(occ(NaiveDate::MIN, r, d(2026, 1, 1), d(2026, 2, 1)).is_empty());
+        assert_eq!(occ(NaiveDate::MIN, r, d(2026, 1, 1), d(2026, 2, 1)).len(), 31);
         assert_eq!(add_days(NaiveDate::MAX, 5), NaiveDate::MAX);
         assert_eq!(week_start(NaiveDate::MIN, true), NaiveDate::MIN);
         let _ = shift_period(CalMode::Month, NaiveDate::MAX, 1);

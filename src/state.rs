@@ -8,7 +8,7 @@ use std::time::Instant;
 
 use chrono::{Duration, NaiveDate, NaiveDateTime};
 
-use crate::model::{self, Id, Priority, Settings, SortBy, Status, Task, TaskStore};
+use crate::model::{self, Id, Priority, Settings, SortBy, Task, TaskStore};
 use crate::notes::editor::EditorState;
 use crate::notes::store::{NoteStore, OpenNote};
 use crate::notes::ui::NotesUi;
@@ -105,6 +105,7 @@ pub enum ConfirmAction {
     /// Delete a note or notes folder (moves it to the trash).
     TrashNote(String),
     EmptyNoteTrash,
+    QuitWithoutSaving,
 }
 
 #[derive(Clone, Debug)]
@@ -480,11 +481,6 @@ pub fn sort_tasks(v: &mut [&Task], sort: SortBy, sel: &Selection) {
         }
         SortBy::Created => v.sort_by(|a, b| a.is_done().cmp(&b.is_done()).then_with(|| b.created.cmp(&a.created))),
     }
-}
-
-/// Convenience: is the status a "done" column.
-pub fn is_done_status(s: Status) -> bool {
-    s == Status::Done
 }
 
 /// Priority ordering helper used by several views.

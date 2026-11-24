@@ -86,6 +86,20 @@ pub fn set_data_dir(dir: &Path) -> io::Result<()> {
     atomic_write(&ptr, dir.to_string_lossy().as_bytes())
 }
 
+/// Each data directory has one writer. The OS releases this lock on exit,
+/// including after a crash. Keep the file so later openers use the same inode.
+pub fn lock_data_dir(root: &Path) -> io::Result<File> {
+    fs::create_dir_all(root)?;
+    let file = OpenOptions::new().read(true).write(true).create(true).truncate(false)
+        .open(root.join(".magnetite.lock"))?;
+    file.try_lock().map_err(|error| match error {
+        std::fs::TryLockError::WouldBlock => io::Error::new(io::ErrorKind::WouldBlock,
+            format!("Magnetite already has {} open", root.display())),
+        std::fs::TryLockError::Error(error) => error,
+    })?;
+    Ok(file)
+}
+
 /// Write `bytes` to `path` atomically: write a sibling temp file, fsync it,
 /// then rename over the target. A crash mid-write never leaves a truncated
 /// file behind. Parent directories are created as needed.
@@ -125,11 +139,13 @@ fn atomic_replace<T>(path: &Path, write: impl FnOnce(&mut BufWriter<File>) -> io
 #[derive(Clone, Debug)]
 pub struct Storage {
     pub root: PathBuf,
+    // A failed load must never turn into an autosave over the only copy.
+    task_file_unreadable: std::cell::Cell<bool>,
 }
 
 impl Storage {
     pub fn new(root: PathBuf) -> Self {
-        Self { root }
+        Self { root, task_file_unreadable: std::cell::Cell::new(false) }
     }
 
     pub fn tasks_path(&self) -> PathBuf {
@@ -155,6 +171,7 @@ impl Storage {
     /// silently overwritten, and a fresh store is returned with an error note.
     pub fn load_tasks(&self) -> (TaskStore, Option<String>) {
         let path = self.tasks_path();
+        self.task_file_unreadable.set(false);
         match fs::read(&path) {
             Ok(bytes) => match serde_json::from_slice::<TaskStore>(&bytes) {
                 Ok(mut s) => {
@@ -163,25 +180,30 @@ impl Storage {
                     (s, None)
                 }
                 Err(e) => {
-                    let backup = self.quarantine(&path);
-                    (
-                        TaskStore::with_defaults(),
-                        Some(format!("tasks.json could not be read ({e}); a copy was kept at {}", backup.display())),
-                    )
+                    let message = match self.quarantine(&path) {
+                        Ok(backup) => format!("Could not read tasks.json ({e}). The original is at {}", backup.display()),
+                        Err(error) => {
+                            self.task_file_unreadable.set(true);
+                            format!("Could not preserve the unreadable tasks.json: {error}")
+                        }
+                    };
+                    (TaskStore::with_defaults(), Some(message))
                 }
             },
             Err(e) if e.kind() == io::ErrorKind::NotFound => (TaskStore::with_defaults(), None),
-            Err(e) => (TaskStore::with_defaults(), Some(format!("Could not open tasks.json: {e}"))),
+            Err(e) => {
+                self.task_file_unreadable.set(true);
+                (TaskStore::with_defaults(), Some(format!("Could not open tasks.json: {e}")))
+            }
         }
     }
 
-    fn quarantine(&self, path: &Path) -> PathBuf {
-        let ts = chrono::Local::now().format("%Y%m%d-%H%M%S");
-        let mut name = path.file_name().unwrap_or_default().to_os_string();
-        name.push(format!(".corrupt-{ts}"));
-        let backup = path.with_file_name(name);
-        let _ = fs::rename(path, &backup);
-        backup
+    fn quarantine(&self, path: &Path) -> io::Result<PathBuf> {
+        let stamp = chrono::Local::now().format("%Y%m%d-%H%M%S-%f");
+        let backup = path.with_extension(format!("json.corrupt-{stamp}"));
+        if backup.try_exists()? { return Err(io::Error::other("Backup already exists")); }
+        fs::rename(path, &backup)?;
+        Ok(backup)
     }
 
     /// Save the store if dirty. Compact JSON keeps the file and the write
@@ -190,6 +212,10 @@ impl Storage {
         if !store.dirty {
             return Ok(());
         }
+        if self.task_file_unreadable.get() && self.tasks_path().try_exists()? {
+            return Err(io::Error::other("The original tasks.json could not be loaded. Move it to a backup before saving new tasks."));
+        }
+        self.task_file_unreadable.set(false);
         let bytes = serde_json::to_vec(store).map_err(io::Error::other)?;
         atomic_write(&self.tasks_path(), &bytes)?;
         store.dirty = false;
@@ -325,8 +351,7 @@ mod tests {
         let (back, _) = st.load_tasks();
         assert_eq!(back.task(id).unwrap().title, "hello");
 
-        let t = back.task(id).unwrap().clone();
-        st.append_archive(&[t.clone()]).unwrap();
+        st.append_archive(std::slice::from_ref(back.task(id).unwrap())).unwrap();
         let mut n = 0;
         st.for_each_archived(|_| n += 1).unwrap();
         assert_eq!(n, 1);
@@ -352,6 +377,50 @@ mod tests {
         });
         assert!(quarantined);
         let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn interrupted_archive_retry_keeps_one_copy_and_preserves_other_records() {
+        let dir = tmpdir("archive-retry");
+        let storage = Storage::new(dir.clone());
+        let mut store = TaskStore::with_defaults();
+        let id = store.add_task(store.inbox_id(), "Exam");
+        let batch = std::slice::from_ref(store.task(id).unwrap());
+        let original = b"unrecognized prior record\n";
+        fs::write(storage.archive_path(), original).unwrap();
+        storage.append_archive(batch).unwrap();
+        storage.append_archive(batch).unwrap();
+        let mut count = 0;
+        storage.for_each_archived(|_| count += 1).unwrap();
+        assert_eq!(count, 1);
+        assert_eq!(storage.take_from_archive(id).unwrap().unwrap().title, "Exam");
+        assert_eq!(fs::read(storage.archive_path()).unwrap(), original);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn unreadable_task_store_survives_autosave() {
+        let dir = tmpdir("unreadable");
+        let storage = Storage::new(dir.clone());
+        fs::create_dir(storage.tasks_path()).unwrap();
+        let (mut store, error) = storage.load_tasks();
+        assert!(error.is_some());
+        assert!(storage.save_tasks(&mut store).is_err());
+        assert!(storage.tasks_path().is_dir());
+        fs::remove_dir(storage.tasks_path()).unwrap();
+        storage.save_tasks(&mut store).unwrap();
+        assert!(storage.tasks_path().is_file());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn only_one_writer_per_data_directory() {
+        let dir = tmpdir("lock");
+        let first = lock_data_dir(&dir).unwrap();
+        assert_eq!(lock_data_dir(&dir).unwrap_err().kind(), io::ErrorKind::WouldBlock);
+        drop(first);
+        drop(lock_data_dir(&dir).unwrap());
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

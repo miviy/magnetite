@@ -27,6 +27,7 @@ use eframe::egui::{
 };
 
 use crate::model::contains_ci;
+use crate::notes::editor;
 use crate::notes::store::{parent_rel, sanitize_component, NoteEntry, OpenNote, MAX_DEPTH};
 use crate::state::{AppState, Confirm, ConfirmAction};
 use crate::theme::{self, Palette};
@@ -1209,7 +1210,7 @@ fn note_page(ui: &mut egui::Ui, st: &mut AppState) {
     note_header(ui, st, &pal, wide, &mut actions);
 
     if let Some(note) = st.open_note.as_mut() {
-        let out = crate::notes::editor::show(ui, note, &mut st.editor, &st.settings);
+        let out = editor::show(ui, note, &mut st.editor, &st.settings);
         if out.changed {
             note.last_edit = Some(Instant::now());
             st.notes_ui.outline.stale = true;
@@ -1221,7 +1222,7 @@ fn note_page(ui: &mut egui::Ui, st: &mut AppState) {
     // The status line is painted after the editor so it reflects this
     // frame's text / cursor (no extra repaint needed).
     if let (Some(rect), Some(note)) = (status_rect, st.open_note.as_ref()) {
-        let status = editor_bridge::status_line(note, &mut st.editor);
+        let status = editor::status_line(note, &mut st.editor);
         let font = egui::TextStyle::Small.resolve(ui.style());
         paint_truncated(&ui.painter_at(rect), egui::pos2(rect.left(), rect.center().y), &status, font, pal.muted, rect.width());
     }
@@ -1233,7 +1234,7 @@ fn note_header(ui: &mut egui::Ui, st: &mut AppState, pal: &Palette, wide: bool, 
     let avail = ui.available_width();
     let col_w = avail.min(st.settings.editor_max_width.max(320.0));
     let pad = ((avail - col_w) / 2.0).max(0.0);
-    let reading = editor_bridge::is_reading(&st.editor);
+    let reading = editor::is_reading(&st.editor);
     let show_outline = st.notes_ui.show_outline;
 
     ui.add_space(2.0);
@@ -1349,7 +1350,7 @@ fn refresh_outline(cache: &mut OutlineCache, note: &OpenNote) {
     if cache.valid && !cache.stale && cache.rel == note.rel && cache.len == note.text.len() && cache.hash == note.saved_hash {
         return;
     }
-    cache.items = editor_bridge::outline(&note.text);
+    cache.items = editor::outline(&note.text);
     cache.rel.clone_from(&note.rel);
     cache.len = note.text.len();
     cache.hash = note.saved_hash;
@@ -1549,8 +1550,8 @@ fn apply(ui: &egui::Ui, st: &mut AppState, action: Action) {
             }
         }
         Action::ToggleOutline => st.notes_ui.show_outline = !st.notes_ui.show_outline,
-        Action::ToggleReading => editor_bridge::toggle_mode(&mut st.editor),
-        Action::JumpTo(c) => editor_bridge::jump_to(&mut st.editor, c),
+        Action::ToggleReading => editor::toggle_mode(&mut st.editor),
+        Action::JumpTo(c) => editor::jump_to(&mut st.editor, c),
         Action::Link(link) => handle_link(ui, st, &link),
     }
 }
@@ -1937,9 +1938,9 @@ fn handle_link(ui: &egui::Ui, st: &mut AppState, raw: &str) {
 
 fn jump_to_anchor(st: &mut AppState, anchor: &str) {
     let Some(note) = st.open_note.as_ref() else { return };
-    let items = editor_bridge::outline(&note.text);
+    let items = editor::outline(&note.text);
     match find_heading(&items, anchor) {
-        Some(idx) => editor_bridge::jump_to(&mut st.editor, idx),
+        Some(idx) => editor::jump_to(&mut st.editor, idx),
         None => st.toast(format!("No heading \u{201c}{anchor}\u{201d} in this note")),
     }
 }
@@ -2565,142 +2566,36 @@ fn find_heading(items: &[(u8, String, usize)], anchor: &str) -> Option<usize> {
     items.iter().find(|(_, title, _)| eq_ci(title, anchor) || (!want.is_empty() && slug(title) == want)).map(|h| h.2)
 }
 
-// ---------------------------------------------------------------------------
-// Editor bridge
-// ---------------------------------------------------------------------------
-
-/// Stand-ins for functions provided by `notes/editor.rs` (implemented in
-/// parallel). The integrator replaces this whole module with thin wrappers
-/// around the real editor functions; nothing else in this file needs to change.
-mod editor_bridge {
-    use crate::notes::editor::EditorState;
-    use crate::notes::store::OpenNote;
-
-    /// Move the editor cursor to `char_index` and scroll it into view.
-    pub(super) fn jump_to(ed: &mut EditorState, char_index: usize) {
-        let _ = (ed, char_index);
-    }
-
-    /// Short status text for the footer (word count etc.).
-    pub(super) fn status_line(note: &OpenNote, ed: &mut EditorState) -> String {
-        let _ = ed;
-        let words = note.text.split_whitespace().count();
-        let mins = words.div_ceil(220).max(1);
-        format!("{words} word{} · {mins} min read", if words == 1 { "" } else { "s" })
-    }
-
-    /// Headings as (level 1–6, title, char index of the heading line).
-    pub(super) fn outline(text: &str) -> Vec<(u8, String, usize)> {
-        let mut out = Vec::new();
-        let mut fence: Option<(char, usize)> = None;
-        let mut pos = 0usize; // char index of the current line start
-        for line in text.split('\n') {
-            let line_chars = line.chars().count();
-            let trimmed = line.trim_start_matches(' ');
-            if line.len() - trimmed.len() <= 3 {
-                if let Some((c, n)) = fence_marker(trimmed) {
-                    match fence {
-                        None => fence = Some((c, n)),
-                        Some((fc, fnum)) => {
-                            let rest = trimmed.trim_start_matches(c);
-                            if c == fc && n >= fnum && rest.trim().is_empty() {
-                                fence = None;
-                            }
-                        }
-                    }
-                } else if fence.is_none() {
-                    if let Some((level, title)) = atx_heading(trimmed) {
-                        out.push((level, title, pos));
-                    }
-                }
-            }
-            pos += line_chars + 1;
-        }
-        out
-    }
-
-    /// ``` or ~~~ fence (3+ chars): (char, run length).
-    fn fence_marker(s: &str) -> Option<(char, usize)> {
-        let c = s.chars().next().filter(|c| *c == '`' || *c == '~')?;
-        let n = s.chars().take_while(|x| *x == c).count();
-        (n >= 3).then_some((c, n))
-    }
-
-    /// `# Title ##` → (1, "Title").
-    fn atx_heading(s: &str) -> Option<(u8, String)> {
-        let level = s.chars().take_while(|c| *c == '#').count();
-        if !(1..=6).contains(&level) {
-            return None;
-        }
-        let rest = &s[level..];
-        if !(rest.is_empty() || rest.starts_with([' ', '\t'])) {
-            return None;
-        }
-        let mut title = rest.trim();
-        // Optional closing sequence: " ##".
-        let without = title.trim_end_matches('#');
-        if without.len() < title.len() && (without.is_empty() || without.ends_with([' ', '\t'])) {
-            title = without.trim_end();
-        }
-        (!title.is_empty()).then(|| (level as u8, title.to_string()))
-    }
-
-    /// Toggle between editing and reading view.
-    pub(super) fn toggle_mode(ed: &mut EditorState) {
-        let _ = ed;
-    }
-
-    /// Is the editor in reading view?
-    pub(super) fn is_reading(ed: &EditorState) -> bool {
-        let _ = ed;
-        false
-    }
-
-    #[cfg(test)]
-    mod tests {
-        use super::*;
-
-        #[test]
-        fn outline_headings_and_fences() {
-            let text = "# Title\nintro\n## Part é\n```\n# not a heading\n```\n### Deep ###\n#nospace\n####### seven\n    # indented code\n## \n";
-            let o = outline(text);
-            let titles: Vec<&str> = o.iter().map(|h| h.1.as_str()).collect();
-            assert_eq!(titles, ["Title", "Part é", "Deep"]);
-            assert_eq!(o[0].0, 1);
-            assert_eq!(o[1].0, 2);
-            assert_eq!(o[2].0, 3);
-            // Char (not byte) indices of the heading lines.
-            let chars: Vec<char> = text.chars().collect();
-            for (_, t, i) in &o {
-                let line: String = chars[*i..].iter().take_while(|c| **c != '\n').collect();
-                assert!(line.contains(t.as_str()), "{line:?} vs {t:?}");
-            }
-        }
-
-        #[test]
-        fn outline_tilde_fence_and_unclosed() {
-            assert!(outline("~~~\n# a\n~~~~\n# b").iter().map(|h| h.1.as_str()).eq(["b"]));
-            // A shorter closing fence doesn't close it.
-            assert!(outline("````\n```\n# x\n").is_empty());
-            // Mismatched char doesn't close.
-            assert!(outline("```\n~~~\n# y\n").is_empty());
-            assert!(outline("").is_empty());
-        }
-
-        #[test]
-        fn heading_variants() {
-            assert_eq!(atx_heading("# A #"), Some((1, "A".into())));
-            assert_eq!(atx_heading("## C#"), Some((2, "C#".into())));
-            assert_eq!(atx_heading("#\tTab"), Some((1, "Tab".into())));
-            assert_eq!(atx_heading("# #"), None);
-            assert_eq!(atx_heading("#"), None);
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn outline_headings_and_fences() {
+        let text = "# Title\nintro\n## Part é\n```\n# not a heading\n```\n### Deep ###\n#nospace\n####### seven\n    # indented code\n## \n";
+        let o = editor::outline(text);
+        let titles: Vec<&str> = o.iter().map(|h| h.1.as_str()).collect();
+        assert_eq!(titles, ["Title", "Part é", "Deep"]);
+        assert_eq!(o[0].0, 1);
+        assert_eq!(o[1].0, 2);
+        assert_eq!(o[2].0, 3);
+        // Char (not byte) indices of the heading lines.
+        let chars: Vec<char> = text.chars().collect();
+        for (_, t, i) in &o {
+            let line: String = chars[*i..].iter().take_while(|c| **c != '\n').collect();
+            assert!(line.contains(t.as_str()), "{line:?} vs {t:?}");
+        }
+    }
+
+    #[test]
+    fn outline_tilde_fence_and_unclosed() {
+        assert!(editor::outline("~~~\n# a\n~~~~\n# b").iter().map(|h| h.1.as_str()).eq(["b"]));
+        // A shorter closing fence doesn't close it.
+        assert!(editor::outline("````\n```\n# x\n").is_empty());
+        // Mismatched char doesn't close.
+        assert!(editor::outline("```\n~~~\n# y\n").is_empty());
+        assert!(editor::outline("").is_empty());
+    }
 
     fn dir(rel: &str) -> NoteEntry {
         NoteEntry {

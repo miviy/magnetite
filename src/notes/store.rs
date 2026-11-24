@@ -38,12 +38,6 @@ pub struct NoteEntry {
     pub modified: Option<SystemTime>,
 }
 
-impl NoteEntry {
-    /// Relative path of the parent directory ("" for the root).
-    pub fn parent(&self) -> &str {
-        parent_rel(&self.rel)
-    }
-}
 
 pub fn parent_rel(rel: &str) -> &str {
     rel.rfind('/').map(|i| &rel[..i]).unwrap_or("")
@@ -136,11 +130,23 @@ impl NoteStore {
     /// that would escape the notes root.
     pub fn abs(&self, rel: &str) -> io::Result<PathBuf> {
         let mut p = self.root.clone();
+        if rel.starts_with('/') {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "Expected a notebook-relative path"));
+        }
         for part in rel.split('/').filter(|s| !s.is_empty()) {
             let comp = Path::new(part);
             let mut comps = comp.components();
             match (comps.next(), comps.next()) {
-                (Some(Component::Normal(_)), None) => p.push(part),
+                (Some(Component::Normal(_)), None) => {
+                    p.push(part);
+                    match fs::symlink_metadata(&p) {
+                        Ok(meta) if meta.file_type().is_symlink() => {
+                            return Err(io::Error::new(io::ErrorKind::InvalidInput, "Linked files and folders are outside the notebook tree"));
+                        }
+                        Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
+                        _ => {}
+                    }
+                }
                 _ => return Err(io::Error::new(io::ErrorKind::InvalidInput, format!("invalid path: {rel}"))),
             }
         }
@@ -221,6 +227,7 @@ impl NoteStore {
         })
     }
 
+    #[cfg(test)]
     pub fn write(&self, rel: &str, text: &str) -> io::Result<()> {
         atomic_write(&self.abs(rel)?, text.as_bytes())
     }
@@ -285,7 +292,9 @@ impl NoteStore {
         }
         let dst = self.abs(&new_rel)?;
         // Allow case-only renames on case-insensitive filesystems.
-        if dst.exists() && !new_rel.eq_ignore_ascii_case(rel) {
+        // A differently cased destination can be a distinct note on Linux.
+        if dst.try_exists()? && (!new_rel.eq_ignore_ascii_case(rel) ||
+            fs::read_dir(self.abs(parent)?)?.filter_map(Result::ok).any(|entry| Some(entry.file_name().as_os_str()) == dst.file_name())) {
             return Err(io::Error::new(io::ErrorKind::AlreadyExists, "An item with that name already exists"));
         }
         fs::rename(&src, &dst)?;
@@ -319,7 +328,7 @@ impl NoteStore {
         if !src.exists() {
             return Err(io::Error::new(io::ErrorKind::NotFound, "Item no longer exists"));
         }
-        let trash_root = self.root.join(TRASH_DIR);
+        let trash_root = self.abs(TRASH_DIR)?;
         fs::create_dir_all(&trash_root)?;
         let file = rel.rsplit('/').next().unwrap_or(rel).to_string();
         let ts = chrono::Local::now().format("%Y%m%d-%H%M%S");
@@ -329,16 +338,19 @@ impl NoteStore {
             name = format!("{ts}-{i} {file}");
             i += 1;
         }
-        fs::rename(&src, trash_root.join(&name))?;
-        // Remember where it came from so it can be restored.
-        let _ = fs::write(trash_root.join(format!(".{name}.origin")), rel.as_bytes());
+        let origin = trash_root.join(format!(".{name}.origin"));
+        atomic_write(&origin, rel.as_bytes())?;
+        if let Err(error) = fs::rename(&src, trash_root.join(&name)) {
+            let _ = fs::remove_file(origin);
+            return Err(error);
+        }
         self.scan();
         Ok(format!("{TRASH_DIR}/{name}"))
     }
 
     /// Items currently in the trash: (trash file name, original rel path).
     pub fn trash_items(&self) -> Vec<(String, String)> {
-        let trash_root = self.root.join(TRASH_DIR);
+        let Ok(trash_root) = self.abs(TRASH_DIR) else { return Vec::new() };
         let Ok(rd) = fs::read_dir(&trash_root) else { return Vec::new() };
         let mut v: Vec<(String, String)> = rd
             .filter_map(|e| e.ok())
@@ -348,7 +360,7 @@ impl NoteStore {
                     return None;
                 }
                 let origin = fs::read_to_string(trash_root.join(format!(".{name}.origin")))
-                    .unwrap_or_else(|_| name.splitn(2, ' ').nth(1).unwrap_or(&name).to_string());
+                    .unwrap_or_else(|_| name.split_once(' ').map_or(name.as_str(), |(_, file)| file).to_owned());
                 Some((name, origin))
             })
             .collect();
@@ -359,14 +371,14 @@ impl NoteStore {
     /// Restore a trashed item to its original location (or a free name next
     /// to it). Returns the restored rel path.
     pub fn restore(&mut self, trash_name: &str) -> io::Result<String> {
-        let trash_root = self.root.join(TRASH_DIR);
+        let trash_root = self.abs(TRASH_DIR)?;
         let src = trash_root.join(trash_name);
         if trash_name.starts_with('.') || Path::new(trash_name).file_name().and_then(|n| n.to_str()) != Some(trash_name) || !src.exists() {
             return Err(io::Error::new(io::ErrorKind::NotFound, "Not in trash"));
         }
         let origin_file = trash_root.join(format!(".{trash_name}.origin"));
         let origin = fs::read_to_string(&origin_file)
-            .unwrap_or_else(|_| trash_name.splitn(2, ' ').nth(1).unwrap_or(trash_name).to_string());
+            .unwrap_or_else(|_| trash_name.split_once(' ').map_or(trash_name, |(_, file)| file).to_owned());
         let parent = parent_rel(&origin).to_string();
         let file = origin.rsplit('/').next().unwrap_or(&origin).to_string();
         let (stem, ext) = match file.strip_suffix(".md") {
@@ -384,8 +396,12 @@ impl NoteStore {
 
     /// Permanently empty the trash. Returns the number of items removed.
     pub fn empty_trash(&mut self) -> io::Result<usize> {
-        let trash_root = self.root.join(TRASH_DIR);
-        let Ok(rd) = fs::read_dir(&trash_root) else { return Ok(0) };
+        let trash_root = self.abs(TRASH_DIR)?;
+        let rd = match fs::read_dir(&trash_root) {
+            Ok(entries) => entries,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(0),
+            Err(e) => return Err(e),
+        };
         let mut n = 0;
         for e in rd.filter_map(|e| e.ok()) {
             let p = e.path();
@@ -495,6 +511,22 @@ mod tests {
         assert!(s.abs("../etc").is_err());
         assert!(s.abs("a/../../b").is_err());
         assert!(s.abs("CS 101/Intro.md").is_ok());
+    }
+
+    #[test]
+    fn autosave_preserves_external_edits() {
+        let root = tmp("conflict");
+        let mut notes = NoteStore::new(root.clone());
+        let rel = notes.create_note("", "Lecture", "Original").unwrap();
+        let mut open = notes.open(&rel).unwrap();
+        open.text.push_str(" with local edits");
+        fs::write(root.join(&rel), "External revision").unwrap();
+        let backup = notes.save(&mut open).unwrap().unwrap();
+        assert_eq!(notes.read(&backup).unwrap(), "External revision");
+        assert_eq!(notes.read(&rel).unwrap(), open.text);
+        assert!(!open.is_dirty());
+        assert!(notes.save(&mut open).unwrap().is_none());
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

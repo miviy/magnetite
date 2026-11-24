@@ -55,6 +55,11 @@ fn main() -> eframe::Result {
     }
     let root = data_dir.unwrap_or_else(storage::resolve_data_dir);
 
+    // Keep the lock alive for the window's lifetime. A second instance pointing
+    // at this same folder would otherwise autosave an older task snapshot.
+    let _data_lock = storage::lock_data_dir(&root)
+        .map_err(|error| eframe::Error::AppCreation(error.into()))?;
+
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("Magnetite")

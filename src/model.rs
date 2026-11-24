@@ -113,10 +113,14 @@ impl Recurrence {
         s
     }
 
-    /// Next date strictly after `from` according to this rule.
+    /// Next occurrence, saturating at the end of the calendar.
     pub fn next_after(&self, from: NaiveDate) -> NaiveDate {
+        self.checked_next_after(from).unwrap_or(NaiveDate::MAX)
+    }
+
+    fn checked_next_after(&self, from: NaiveDate) -> Option<NaiveDate> {
         let n = self.every.max(1) as i64;
-        let days = |offset| from.checked_add_signed(Duration::days(offset)).unwrap_or(NaiveDate::MAX);
+        let days = |offset| from.checked_add_signed(Duration::days(offset));
         match self.unit {
             RecurUnit::Day => days(n),
             RecurUnit::Week => {
@@ -128,9 +132,49 @@ impl Recurrence {
                 }
                 days(7 * n - i64::from(weekday) + i64::from(mask.trailing_zeros()))
             }
-            RecurUnit::Month => add_months(from, n as i32),
-            RecurUnit::Year => add_months(from, 12 * n as i32),
+            RecurUnit::Month => from.checked_add_months(chrono::Months::new(n as u32)),
+            RecurUnit::Year => from.checked_add_months(chrono::Months::new(12 * n as u32)),
         }
+    }
+
+    /// First occurrence after the current one that is still due today or later.
+    pub fn next_on_completion(&self, due: Option<NaiveDate>, today: NaiveDate) -> Option<NaiveDate> {
+        let base = if self.from_completion { today } else { due.unwrap_or(today) };
+        self.next_on_or_after(base, today)
+    }
+
+    /// First occurrence strictly after `base` that falls on or after `earliest`.
+    pub fn next_on_or_after(&self, base: NaiveDate, earliest: NaiveDate) -> Option<NaiveDate> {
+        let mut next = self.checked_next_after(base)?;
+        if next >= earliest {
+            return Some(next);
+        }
+        let interval = u32::from(self.every.max(1));
+        match self.unit {
+            RecurUnit::Day | RecurUnit::Week => {
+                // A whole cycle preserves the weekday and the active week of a multi-week rule.
+                let cycle = i64::from(interval) * if self.unit == RecurUnit::Week { 7 } else { 1 };
+                let elapsed = (earliest - next).num_days();
+                next += Duration::days(elapsed - elapsed % cycle);
+            }
+            RecurUnit::Month | RecurUnit::Year => {
+                let months = interval * if self.unit == RecurUnit::Year { 12 } else { 1 };
+                let elapsed = (earliest.year() - next.year()) * 12 + earliest.month0() as i32 - next.month0() as i32;
+                let mut cycles = elapsed as u32 / months;
+                // Preserve month-end clamping along the way. After a 400-year Gregorian
+                // cycle, every possible month length in this schedule has been visited.
+                for _ in 0..cycles.min(4800) {
+                    if next.day() <= 28 { break; }
+                    next = self.checked_next_after(next)?;
+                    cycles -= 1;
+                }
+                next = next.checked_add_months(chrono::Months::new(cycles * months))?;
+            }
+        }
+        while next < earliest {
+            next = self.checked_next_after(next)?;
+        }
+        Some(next)
     }
 }
 
@@ -258,7 +302,7 @@ impl Task {
     pub fn is_urgent(&self, today: NaiveDate, auto_days: u32) -> bool {
         match self.urgent {
             Some(u) => u,
-            None => self.due.is_some_and(|d| d <= today + Duration::days(auto_days as i64)),
+            None => self.due.is_some_and(|d| (d - today).num_days() <= i64::from(auto_days)),
         }
     }
 
@@ -737,7 +781,7 @@ impl TaskStore {
         t.completed = None;
         t.status = if t.status == Status::Done { Status::Todo } else { t.status };
         t.reminder_fired = false;
-        t.order += 1;
+        t.order = t.order.saturating_add(1);
         Some(self.insert_task(t))
     }
 
@@ -747,14 +791,7 @@ impl TaskStore {
     pub fn set_status(&mut self, id: Id, status: Status) -> bool {
         let Some(t) = self.task_mut(id) else { return false };
         if status == Status::Done && t.status != Status::Done {
-            if let Some(rule) = t.recurrence {
-                let base = if rule.from_completion { today() } else { t.due.unwrap_or_else(today) };
-                let mut next = rule.next_after(base);
-                // Never schedule into the past when catching up on old tasks.
-                let td = today();
-                while next < td && !rule.from_completion {
-                    next = rule.next_after(next);
-                }
+            if let Some(next) = t.recurrence.and_then(|rule| rule.next_on_completion(t.due, today())) {
                 let shift = t.due.map(|d| next - d);
                 t.due = Some(next);
                 if let (Some(shift), Some(rem)) = (shift, t.reminder) {
@@ -879,6 +916,51 @@ mod tests {
         assert_eq!(r2.next_after(d(2026, 11, 16)), d(2026, 11, 30));
         // From a Sunday, next Monday is in the following week (+1 week skip for every=2).
         assert_eq!(r2.next_after(d(2026, 11, 22)), d(2026, 11, 30));
+    }
+
+    #[test]
+    fn catch_up_preserves_weekday_masks_and_month_end_clamping() {
+        let base = d(1996, 1, 31);
+        let through = d(2026, 12, 31);
+        let rules = [
+            Recurrence::simple(8, RecurUnit::Day),
+            Recurrence { weekdays: 0b1000101, ..Recurrence::simple(3, RecurUnit::Week) },
+            Recurrence::simple(1, RecurUnit::Month),
+            Recurrence::simple(5, RecurUnit::Month),
+            Recurrence::simple(2, RecurUnit::Year),
+        ];
+        for rule in rules {
+            let mut expected = rule.next_after(base);
+            let mut target = base;
+            while target <= through {
+                while expected < target {
+                    expected = rule.next_after(expected);
+                }
+                assert_eq!(rule.next_on_completion(Some(base), target), Some(expected), "{rule:?} on {target}");
+                target += Duration::days(11);
+            }
+        }
+    }
+
+    #[test]
+    fn ancient_recurrences_and_last_representable_due_date() {
+        let reference = d(2026, 11, 24);
+        let monthly = Recurrence::simple(1, RecurUnit::Month);
+        let daily = Recurrence::simple(1, RecurUnit::Day);
+        let leap_years = Recurrence::simple(4, RecurUnit::Year);
+        assert_eq!(daily.next_on_completion(Some(NaiveDate::MIN), reference), Some(reference));
+        assert_eq!(monthly.next_on_completion(Some(d(-100_000, 1, 31)), reference), Some(d(2026, 11, 28)));
+        assert_eq!(leap_years.next_on_completion(Some(d(-100_000, 2, 29)), reference), Some(d(2028, 2, 28)));
+
+        assert_eq!(daily.next_on_completion(NaiveDate::MAX.pred_opt(), NaiveDate::MAX), Some(NaiveDate::MAX));
+        assert_eq!(daily.next_on_completion(Some(NaiveDate::MAX), NaiveDate::MAX), None);
+        let mut store = TaskStore::with_defaults();
+        let id = store.add_task(store.inbox_id(), "Last occurrence");
+        let task = store.task_mut(id).unwrap();
+        task.due = Some(NaiveDate::MAX);
+        task.recurrence = Some(monthly);
+        assert!(!store.toggle_done(id));
+        assert!(store.task(id).unwrap().is_done());
     }
 
     #[test]

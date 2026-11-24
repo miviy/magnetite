@@ -543,7 +543,7 @@ fn running_widget(ui: &mut egui::Ui, st: &mut AppState, pal: &theme::Palette) {
         return;
     }
 
-    if let Some(title) = task_title(st, linked) {
+    if let Some(title) = linked.filter(|_| ui.available_width() > 270.0).and_then(|id| task_title(st, Some(id))) {
         let short = widgets::ellipsize(&title, 24);
         let r = ui
             .add(egui::Label::new(RichText::new(short).small().color(pal.muted)).sense(Sense::click()))

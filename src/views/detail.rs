@@ -532,11 +532,12 @@ fn repeat_editor(ui: &mut egui::Ui, t: &mut Task, ds: &mut DetailState, env: &En
     }
     if let Some(rule) = t.recurrence {
         ui.label(RichText::new(rule.describe()).small().color(env.pal.muted));
-        let next = next_occurrence(&rule, t.due, env.today);
-        ui.label(
-            RichText::new(format!("Next: {}", widgets::friendly_date(next, env.today))).small().color(env.pal.muted),
-        )
-        .on_hover_text("Completing the task today moves its due date here");
+        if let Some(next) = rule.next_on_completion(t.due, env.today) {
+            ui.label(
+                RichText::new(format!("Next: {}", widgets::friendly_date(next, env.today))).small().color(env.pal.muted),
+            )
+            .on_hover_text("Completing the task today moves its due date here");
+        }
     }
 }
 
@@ -615,7 +616,7 @@ fn tags_editor(ui: &mut egui::Ui, store: &TaskStore, t: &mut Task, ds: &mut Deta
             t.tags.remove(i);
         }
         let r = ui.add(
-            egui::TextEdit::singleline(&mut ds.tag_input).id(input_id).hint_text("＋ Add tag").desired_width(90.0),
+            egui::TextEdit::singleline(&mut ds.tag_input).id(input_id).hint_text("+ Add tag").desired_width(90.0),
         );
         if r.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) && !ds.tag_input.trim().is_empty() {
             add_tags(&mut t.tags, &ds.tag_input);
@@ -759,7 +760,7 @@ fn link_note_menu(ui: &mut egui::Ui, st: &AppState, t: &mut Task, ds: &mut Detai
             ui.close();
         }
         ui.separator();
-        let create = ui.button("＋ Create note for this task");
+        let create = ui.button("+ Create note for this task");
         if create.on_hover_text("Creates a Markdown note in the \u{201c}Tasks\u{201d} notebook and links it").clicked() {
             *action = Some(Action::CreateNote);
             ui.close();
@@ -863,7 +864,7 @@ fn subtasks(ui: &mut egui::Ui, t: &mut Task, ds: &mut DetailState, env: &Env) {
     let r = ui.add(
         egui::TextEdit::singleline(&mut ds.subtask_input)
             .id(add_id)
-            .hint_text("＋ Add subtask")
+            .hint_text("+ Add subtask")
             .desired_width(f32::INFINITY),
     );
     if r.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
@@ -1257,19 +1258,6 @@ fn parse_minutes(s: &str) -> Option<f64> {
     (any && total.is_finite() && total >= 0.0).then(|| total.round())
 }
 
-/// The date completing the task today would move it to (mirrors
-/// `TaskStore::set_status`).
-fn next_occurrence(rule: &Recurrence, due: Option<NaiveDate>, today: NaiveDate) -> NaiveDate {
-    let base = if rule.from_completion { today } else { due.unwrap_or(today) };
-    let mut next = rule.next_after(base);
-    let mut guard = 0;
-    while next < today && !rule.from_completion && guard < 100_000 {
-        next = rule.next_after(next);
-        guard += 1;
-    }
-    next
-}
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum RepeatPreset {
     None,
@@ -1576,14 +1564,14 @@ mod tests {
     fn next_occurrence_mirrors_completion() {
         let today = d(2026, 11, 20);
         let weekly = Recurrence::simple(1, RecurUnit::Week);
-        assert_eq!(next_occurrence(&weekly, Some(d(2026, 11, 25)), today), d(2026, 12, 2));
+        assert_eq!(weekly.next_on_completion(Some(d(2026, 11, 25)), today), Some(d(2026, 12, 2)));
         // Overdue: never scheduled into the past.
-        assert_eq!(next_occurrence(&weekly, Some(d(2026, 10, 1)), today), d(2026, 11, 26));
+        assert_eq!(weekly.next_on_completion(Some(d(2026, 10, 1)), today), Some(d(2026, 11, 26)));
         // No due date: counted from today.
-        assert_eq!(next_occurrence(&Recurrence::simple(3, RecurUnit::Day), None, today), d(2026, 11, 23));
+        assert_eq!(Recurrence::simple(3, RecurUnit::Day).next_on_completion(None, today), Some(d(2026, 11, 23)));
         let mut after = Recurrence::simple(2, RecurUnit::Day);
         after.from_completion = true;
-        assert_eq!(next_occurrence(&after, Some(d(2027, 1, 1)), today), d(2026, 11, 22));
+        assert_eq!(after.next_on_completion(Some(d(2027, 1, 1)), today), Some(d(2026, 11, 22)));
 
         // Same result as the store's real roll-forward.
         let mut s = TaskStore::with_defaults();
@@ -1593,9 +1581,9 @@ mod tests {
         let rule = Recurrence::simple(1, RecurUnit::Month);
         s.task_mut(id).unwrap().due = Some(due);
         s.task_mut(id).unwrap().recurrence = Some(rule);
-        let predicted = next_occurrence(&rule, Some(due), crate::model::today());
+        let predicted = rule.next_on_completion(Some(due), crate::model::today());
         assert!(s.toggle_done(id));
-        assert_eq!(s.task(id).unwrap().due, Some(predicted));
+        assert_eq!(s.task(id).unwrap().due, predicted);
     }
 
     #[test]

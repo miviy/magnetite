@@ -464,9 +464,9 @@ fn data_section(ui: &mut egui::Ui, st: &AppState, pal: &Palette, archive: Option
                  everything in the current folder to the new one first. A synced folder (Dropbox, \
                  iCloud, OneDrive\u{2026}) works well.",
             );
-            if std::env::var_os("TEMPO_DIR").is_some_and(|v| !v.is_empty()) {
+            if let Some(key) = ["MAGNETITE_DIR", "TEMPO_DIR"].into_iter().find(|key| std::env::var_os(key).is_some_and(|v| !v.is_empty())) {
                 ui.label(
-                    RichText::new("\u{26a0} The TEMPO_DIR environment variable is set and overrides this choice.")
+                    RichText::new(format!("\u{26a0} {key} overrides the selected data folder."))
                         .small()
                         .color(pal.warn),
                 );
@@ -1069,7 +1069,7 @@ mod tests {
         done.status = Status::Done;
         done.completed = d(2025, 1, 1).and_hms_opt(8, 0, 0);
         let other = Task::new(501, st.store.inbox_id(), "Other");
-        st.storage.append_archive(&[done, other]).unwrap();
+        st.storage.append_archive(&[done.clone(), other]).unwrap();
 
         restore_archived(&mut st, 500, true);
         let t = st.store.tasks.iter().find(|t| t.title == "Old essay").expect("restored");
@@ -1080,8 +1080,7 @@ mod tests {
 
         // Simulate interruption after tasks.json was committed but before
         // archive.jsonl was cleaned up. A second restore must keep one task.
-        let restored = st.store.task(500).unwrap().clone();
-        st.storage.append_archive(std::slice::from_ref(&restored)).unwrap();
+        st.storage.append_archive(std::slice::from_ref(&done)).unwrap();
         restore_archived(&mut st, 500, true);
         assert_eq!(st.store.tasks.iter().filter(|task| task.id == 500).count(), 1);
         assert!(st.store.next_id > 500);

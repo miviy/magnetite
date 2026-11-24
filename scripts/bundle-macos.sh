@@ -2,11 +2,15 @@
 # Build a release binary and wrap it in a minimal macOS app bundle: target/Magnetite.app
 set -euo pipefail
 cd "$(dirname "$0")/.."
-cargo build --release
+cargo build --release --locked
 APP=target/Magnetite.app
-rm -rf "$APP"
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
-cp target/release/magnetite "$APP/Contents/MacOS/magnetite"
+# Replace the executable by rename so rebuilding an open app leaves the
+# running process's code pages intact.
+STAGED=$(mktemp "$APP/Contents/MacOS/.magnetite.XXXXXX")
+trap 'rm -f "$STAGED"' EXIT
+install -m 755 target/release/magnetite "$STAGED"
+mv -f "$STAGED" "$APP/Contents/MacOS/magnetite"
 VERSION=$(grep -m1 '^version' Cargo.toml | cut -d '"' -f2)
 cat > "$APP/Contents/Info.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>

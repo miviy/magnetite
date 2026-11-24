@@ -1,6 +1,6 @@
-# Tempo developer notes
+# Magnetite developer notes
 
-Tempo is a memory-frugal productivity app in Rust built on **eframe/egui 0.35** with the
+Magnetite is a memory-frugal productivity app in Rust built on **eframe/egui 0.35** with the
 **glow** (OpenGL) backend. Rust toolchain: 1.94 (do NOT bump eframe; 0.36+ needs Rust 1.95).
 
 ## Design goals (apply to every module)
@@ -15,15 +15,12 @@ Tempo is a memory-frugal productivity app in Rust built on **eframe/egui 0.35** 
   or files, careful char vs byte indexing (text is UTF-8; egui cursors are *char* indices).
 * Polished UX: consistent spacing, hover tooltips, keyboard support, empty states.
 
-## Module ownership / contracts
+## Module contracts
 
-Core (owned by the integrator; read but do not edit): `main.rs`, `app.rs`, `model.rs`,
-`storage.rs`, `state.rs`, `theme.rs`, `widgets.rs` (except `date_picker_button`, see below),
-`views/mod.rs`, `notes/store.rs`, `notes/mod.rs`.
-
-Every view module exposes `pub fn show(ui: &mut egui::Ui, st: &mut AppState)`.
-Public signatures already used by `app.rs`/others MUST be kept exactly (see the stub files).
-You may add any private items and new public items in files you own.
+The shell in `app.rs` handles navigation, shortcuts and save scheduling. Task views
+share `AppState` and edit the model through `TaskStore`. The note editor works on
+one open Markdown document at a time. The notes sidebar owns navigation between
+documents and `NoteStore` owns filesystem operations.
 
 Key shared APIs:
 * `st.store: TaskStore` (model.rs): `add_task`, `insert_task`, `task`, `task_mut` (marks dirty),
@@ -90,16 +87,15 @@ guessing from older egui versions.
 
 ## Building & checking
 
-You work in your OWN isolated copy of the repo (given in your prompt). Use:
+Use the pinned dependency versions when checking the integrated app.
 
-```
-cargo check 2>&1 | grep -E '^(error|warning)' -A 12 | head -100
-cargo test <your_module>
-cargo clippy 2>&1 | grep -A 8 'src/<your file>'
+```sh
+cargo check --locked
+cargo test --locked
+cargo clippy --all-targets --locked -- -D warnings
 ```
 
-Warnings about unused items in *other* (stub) modules are expected; keep YOUR files warning-free
-(clippy too). Write unit tests for all pure logic you add (`#[cfg(test)] mod tests`).
+Use a temporary `--data-dir` for desktop smoke tests.
 
 ## IMPORTANT: never mark the store dirty every frame
 
