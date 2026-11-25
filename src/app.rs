@@ -1079,3 +1079,92 @@ mod layout_tests {
         std::fs::remove_dir_all(root).unwrap();
     }
 }
+
+#[cfg(test)]
+mod entry_tests {
+    use super::*;
+    use crate::model::{Priority, RecurUnit};
+    use chrono::NaiveTime;
+    use eframe::egui::{Event, Id, Pos2, RawInput, Rect};
+    use eframe::App;
+
+    /// The whole window, driven only by keyboard events the way a person types.
+    struct Window {
+        ctx: egui::Context,
+        app: MagnetiteApp,
+        frame: eframe::Frame,
+        time: f64,
+    }
+
+    impl Window {
+        fn open(root: &std::path::Path) -> Self {
+            let ctx = egui::Context::default();
+            let app = MagnetiteApp::new(&eframe::CreationContext::_new_kittest(ctx.clone()), root.to_path_buf());
+            Self { ctx, app, frame: eframe::Frame::_new_kittest(), time: 0.0 }
+        }
+
+        fn frame(&mut self, events: Vec<Event>) {
+            self.time += 0.05;
+            let raw = RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(1180.0, 790.0))),
+                time: Some(self.time),
+                focused: true,
+                events,
+                ..Default::default()
+            };
+            let (app, frame) = (&mut self.app, &mut self.frame);
+            let _ = self.ctx.run_ui(raw, |ui| app.ui(ui, frame));
+        }
+
+        fn key(&mut self, key: Key, modifiers: Modifiers) {
+            for pressed in [true, false] {
+                self.frame(vec![Event::Key { key, physical_key: None, pressed, repeat: false, modifiers }]);
+            }
+        }
+
+        fn type_task(&mut self, text: &str) {
+            self.frame(vec![Event::Text(text.into())]);
+            self.key(Key::Enter, Modifiers::NONE);
+        }
+    }
+
+    #[test]
+    fn typed_tasks_reach_disk_and_survive_a_restart() {
+        let root = std::env::temp_dir().join(format!("magnetite-entry-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let mut window = Window::open(&root);
+        window.frame(vec![]);
+        window.frame(vec![]);
+
+        // Cmd/Ctrl+N focuses the entry bar; Enter adds and keeps the cursor there for the next task.
+        window.key(Key::N, Modifiers::COMMAND);
+        window.type_task("Geology quiz today 5pm !high #science every week");
+        window.type_task("Read chapter 4 tomorrow");
+        assert!(window.ctx.memory(|m| m.has_focus(Id::new("tempo.quick_add"))));
+        assert!(window.app.st.quick_add_text.is_empty());
+
+        // Saves are debounced; the next frame after the deadline writes the file.
+        std::thread::sleep(TASK_SAVE_DEBOUNCE + Duration::from_millis(150));
+        window.frame(vec![]);
+        assert!(!window.app.st.store.dirty);
+        let on_disk = std::fs::read_to_string(root.join("tasks.json")).unwrap();
+        assert!(on_disk.contains("Geology quiz") && on_disk.contains("Read chapter 4"));
+        drop(window);
+
+        let reopened = Window::open(&root);
+        let store = &reopened.app.st.store;
+        let find = |title: &str| store.tasks.iter().find(|t| t.title == title).unwrap_or_else(|| panic!("{title:?} was not saved"));
+        let today = model::today();
+        let quiz = find("Geology quiz");
+        assert_eq!(quiz.due, Some(today));
+        assert_eq!(quiz.due_time, NaiveTime::from_hms_opt(17, 0, 0));
+        assert_eq!(quiz.priority, Priority::High);
+        assert_eq!(quiz.tags, ["science"]);
+        let repeat = quiz.recurrence.as_ref().expect("weekly repeat was not saved");
+        assert_eq!((repeat.every, repeat.unit), (1, RecurUnit::Week));
+        assert_eq!(find("Read chapter 4").due, today.succ_opt());
+        assert_eq!(store.tasks.len(), 2);
+        drop(reopened);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+}
