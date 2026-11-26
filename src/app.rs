@@ -28,12 +28,13 @@ pub struct MagnetiteApp {
     save_due: Option<Instant>,
     discard_on_exit: bool,
     was_focused: bool,
+    keyboard_focus_last_frame: bool,
 }
 
 impl MagnetiteApp {
     pub fn new(cc: &eframe::CreationContext<'_>, root: PathBuf) -> Self {
         let st = AppState::new(Storage::new(root));
-        let mut app = Self { st, applied_theme: None, applied_fonts: None, save_due: None, discard_on_exit: false, was_focused: true };
+        let mut app = Self { st, applied_theme: None, applied_fonts: None, save_due: None, discard_on_exit: false, was_focused: true, keyboard_focus_last_frame: false };
         app.sync_style(&cc.egui_ctx);
         app
     }
@@ -110,7 +111,10 @@ impl MagnetiteApp {
         // Keys that only apply when no text field has focus.
         let typing = ctx.memory(|m| m.focused().is_some());
         if !typing {
-            if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape)) {
+            // egui clears keyboard focus at the start of an Escape frame. Let
+            // the field that just lost focus finish or cancel its edit first.
+            if !self.keyboard_focus_last_frame && !egui::Popup::is_any_open(ctx)
+                && ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape)) {
                 if st.palette.open {
                     st.palette.open = false;
                 } else if st.show_shortcuts {
@@ -226,6 +230,22 @@ impl MagnetiteApp {
         // Refresh relative dates ("Today", overdue colouring) at least each minute.
         want(Duration::from_secs(60));
         next
+    }
+
+    fn guard_close(&mut self, ctx: &egui::Context) {
+        if self.discard_on_exit || !ctx.input(|i| i.viewport().close_requested()) { return; }
+        views::list::finish_pending_rename(ctx, &mut self.st);
+        if !self.st.save_all() {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+            self.st.confirm = Some(Confirm {
+                title: "Changes could not be saved".into(),
+                message: "Keep the window open to retry, or quit and discard the unsaved changes.".into(),
+                confirm_label: "Quit without saving".into(),
+                action: ConfirmAction::QuitWithoutSaving,
+            });
+        }
     }
 
     // ------------------------------------------------------------------
@@ -386,7 +406,8 @@ impl MagnetiteApp {
             for tag in tags {
                 let sel = Selection::Tag(tag.clone());
                 let count = st.count_for(&sel);
-                let r = Self::sidebar_row(ui, st.selection == sel, ("#", None), &tag, count, false);
+                let selected = matches!(&st.selection, Selection::Tag(active) if model::tag_eq(active, &tag));
+                let r = Self::sidebar_row(ui, selected, ("#", None), &tag, count, false);
                 if r.clicked() {
                     st.selected_task = None;
                     st.selection = sel;
@@ -417,10 +438,9 @@ impl MagnetiteApp {
             ui.painter().rect_stroke(r.rect, 6.0, egui::Stroke::new(1.5, color), egui::StrokeKind::Inside);
         }
         if let Some(p) = r.dnd_release_payload::<DragTask>() {
-            if let Some(t) = st.store.task_mut(p.0) {
-                t.list = lid;
+            if st.store.move_to_list(p.0, lid) {
+                st.toast(format!("Moved to {name}"));
             }
-            st.toast(format!("Moved to {name}"));
         }
         if r.clicked() {
             st.selected_task = None;
@@ -586,7 +606,7 @@ impl MagnetiteApp {
             .response.on_hover_text("Sort tasks");
         let width = (ui.available_width() - 4.0).clamp(64.0, 200.0);
         let response = ui.add(egui::TextEdit::singleline(&mut st.filter).hint_text("Filter…").desired_width(width));
-        if response.has_focus() && ui.input(|i| i.key_pressed(Key::Escape)) {
+        if response.lost_focus() && ui.input(|i| i.key_pressed(Key::Escape)) {
             st.filter.clear();
             response.surrender_focus();
         }
@@ -652,6 +672,9 @@ impl MagnetiteApp {
             .show(ui, |ui| {
                 if detail_page { views::detail::show(ui, &mut self.st); } else { self.central(ui); }
             });
+        if detail_page || self.st.section != Section::Tasks || self.st.settings.view != ViewMode::List {
+            views::list::finish_pending_rename(ui.ctx(), &mut self.st);
+        }
     }
 
     fn status_bar(&mut self, ui: &mut egui::Ui) {
@@ -871,6 +894,19 @@ impl MagnetiteApp {
 }
 
 impl eframe::App for MagnetiteApp {
+    fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        // eframe skips ui() for an occluded or minimized window. Keep deadlines
+        // alive there too. Visible frames schedule after processing user edits.
+        if ctx.input(|i| i.viewport().visible() == Some(false)) {
+            self.st.today = model::today();
+            self.st.now = model::now();
+            self.guard_close(ctx);
+            if let Some(delay) = self.housekeeping(ctx) {
+                ctx.request_repaint_after(delay);
+            }
+        }
+    }
+
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         self.st.today = model::today();
@@ -896,21 +932,14 @@ impl eframe::App for MagnetiteApp {
 
         self.content_panels(ui);
 
-        if ctx.input(|i| i.viewport().close_requested()) && !self.discard_on_exit && !self.st.save_all() {
-            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
-            self.st.confirm = Some(Confirm {
-                title: "Changes could not be saved".into(),
-                message: "Keep the window open to retry, or quit and discard the unsaved changes.".into(),
-                confirm_label: "Quit without saving".into(),
-                action: ConfirmAction::QuitWithoutSaving,
-            });
-        }
+        self.guard_close(&ctx);
         self.dialogs(&ctx);
         crate::settings_ui::show(&ctx, &mut self.st);
         crate::palette::show(&ctx, &mut self.st);
         crate::reminders::show(&ctx, &mut self.st);
         self.toasts(&ctx);
 
+        self.keyboard_focus_last_frame = ctx.memory(|m| m.focused().is_some());
         if let Some(d) = self.housekeeping(&ctx) {
             ctx.request_repaint_after(d);
         }
@@ -1126,6 +1155,60 @@ mod entry_tests {
             self.frame(vec![Event::Text(text.into())]);
             self.key(Key::Enter, Modifiers::NONE);
         }
+    }
+
+    #[test]
+    fn switching_views_commits_inline_title_and_escape_cancels_calendar_entry() {
+        let root = std::env::temp_dir().join(format!("magnetite-view-keys-{}", std::process::id()));
+        let mut w = Window::open(&root);
+        let inbox = w.app.st.store.inbox_id();
+        let id = w.app.st.store.add_task(inbox, "Original title");
+        w.app.st.selection = Selection::List(inbox);
+        w.app.st.select_task(id);
+        w.frame(vec![]);
+        w.frame(vec![]);
+
+        w.key(Key::Enter, Modifiers::NONE);
+        w.frame(vec![]);
+        let rename = Id::new("tempo.list.rename");
+        assert!(w.ctx.memory(|m| m.has_focus(rename)));
+        w.key(Key::A, Modifiers::COMMAND);
+        w.frame(vec![Event::Text("Revised title".into())]);
+        w.key(Key::Num4, Modifiers::COMMAND);
+        assert_eq!(w.app.st.settings.view, ViewMode::Calendar);
+        assert_eq!(w.app.st.store.task(id).unwrap().title, "Revised title");
+
+        w.key(Key::Enter, Modifiers::NONE);
+        w.frame(vec![Event::Text("Draft task".into())]);
+        assert!(w.ctx.memory(|m| m.focused().is_some()));
+        w.key(Key::Escape, Modifiers::NONE);
+        assert_eq!(w.app.st.selected_task, Some(id));
+        w.frame(vec![]);
+        assert!(w.ctx.read_response(Id::new("cal_quick_add")).is_none());
+        assert_eq!(w.app.st.store.tasks.len(), 1);
+        w.key(Key::Num1, Modifiers::COMMAND);
+        w.frame(vec![]);
+        assert!(w.ctx.read_response(rename).is_none());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn hidden_window_fires_reminder_and_saves_without_a_ui_frame() {
+        let root = std::env::temp_dir().join(format!("magnetite-hidden-{}", std::process::id()));
+        let mut window = Window::open(&root);
+        let app = &mut window.app;
+        app.st.settings.notifications = false;
+        let id = app.st.store.add_task(app.st.store.inbox_id(), "Review notes");
+        app.st.store.task_mut(id).unwrap().reminder = Some(model::now());
+        app.save_due = Some(Instant::now());
+        for _ in 0..2 {
+            let mut raw = RawInput::default();
+            raw.viewports.get_mut(&egui::ViewportId::ROOT).unwrap().minimized = Some(true);
+            let _ = window.ctx.run_ui(raw, |ui| app.logic(ui.ctx(), &mut window.frame));
+        }
+        assert!(app.st.reminder_alerts.contains(&id));
+        assert!(root.join("tasks.json").is_file());
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

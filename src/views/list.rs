@@ -418,18 +418,6 @@ fn drop_on_header(grouping: Grouping, src: &Task, key: GroupKey) -> Option<DropA
     }
 }
 
-/// Move a task to the end of another list.
-fn move_to_list(store: &mut TaskStore, id: Id, list: Id) {
-    if store.list(list).is_none() || store.task(id).is_none_or(|t| t.list == list) {
-        return;
-    }
-    let order = store.tasks.iter().filter(|t| t.list == list).map(|t| t.order).max().unwrap_or(0).saturating_add(1);
-    if let Some(t) = store.task_mut(id) {
-        t.list = list;
-        t.order = order;
-    }
-}
-
 /// Set a new due date, shifting the reminder by the same amount and dropping
 /// a start date that would otherwise keep the task hidden past its due date.
 fn reschedule(store: &mut TaskStore, id: Id, d: NaiveDate) {
@@ -442,6 +430,7 @@ fn reschedule(store: &mut TaskStore, id: Id, d: NaiveDate) {
     if let (Some(old), Some(rem)) = (old, t.reminder) {
         if let Some(shifted) = rem.checked_add_signed(d.signed_duration_since(old)) {
             t.reminder = Some(shifted);
+            t.snoozed_until = None;
             t.reminder_fired = false;
         }
     }
@@ -614,6 +603,7 @@ enum Indicator {
     Outline(Rect),
 }
 
+const STATE_ID: &str = "tempo.list.state";
 const RENAME_ID: &str = "tempo.list.rename";
 
 // ---------------------------------------------------------------------------
@@ -622,7 +612,7 @@ const RENAME_ID: &str = "tempo.list.rename";
 
 pub fn show(ui: &mut egui::Ui, st: &mut AppState) {
     let ctx = ui.ctx().clone();
-    let state_id = egui::Id::new("tempo.list.state");
+    let state_id = egui::Id::new(STATE_ID);
     let mut ls: ListState = ctx.data(|d| d.get_temp(state_id)).unwrap_or_default();
     let time = ctx.input(|i| i.time);
 
@@ -862,6 +852,15 @@ fn start_rename(ctx: &egui::Context, st: &AppState, ls: &mut ListState, id: Id) 
     // Fresh editor state: no undo history from a previous rename, cursor at end.
     ctx.data_mut(|d| d.remove::<egui::text_edit::TextEditState>(egui::Id::new(RENAME_ID)));
     ls.rename = Some(Rename { id, text: t.title.clone(), focus_pending: true, waited: 0 });
+}
+
+/// A view switch or window close can remove the field before it receives a blur event.
+pub fn finish_pending_rename(ctx: &egui::Context, st: &mut AppState) {
+    let rename = ctx.data_mut(|d| d.get_temp_mut_or_default::<ListState>(egui::Id::new(STATE_ID)).rename.take());
+    if let Some(rename) = rename {
+        commit_rename(st, &rename);
+        ctx.memory_mut(|m| m.surrender_focus(egui::Id::new(RENAME_ID)));
+    }
 }
 
 fn commit_rename(st: &mut AppState, r: &Rename) {
@@ -1360,12 +1359,7 @@ fn drop_hint(st: &AppState, action: DropAction) -> String {
 fn apply_drop(st: &mut AppState, src: Id, action: DropAction) {
     match action {
         DropAction::Place { list, target, after } => {
-            let moved = st.store.task(src).is_some_and(|t| t.list != list) && st.store.list(list).is_some();
-            if moved {
-                if let Some(t) = st.store.task_mut(src) {
-                    t.list = list;
-                }
-            }
+            let moved = st.store.move_to_list(src, list);
             let before = reorder_anchor(&st.store, src, target, after);
             st.store.reorder(src, before);
             if moved {
@@ -1374,7 +1368,7 @@ fn apply_drop(st: &mut AppState, src: Id, action: DropAction) {
             }
         }
         DropAction::MoveToList(list) => {
-            move_to_list(&mut st.store, src, list);
+            st.store.move_to_list(src, list);
             let hint = drop_hint(st, action);
             st.toast(hint.replace("Move to", "Moved to"));
         }
@@ -1733,11 +1727,11 @@ mod tests {
         let work = s.add_list("Work", None);
         let w1 = s.add_task(work, "w1");
         let a = s.add_task(inbox, "a");
-        move_to_list(&mut s, a, work);
+        s.move_to_list(a, work);
         assert_eq!(s.task(a).unwrap().list, work);
         assert!(s.task(a).unwrap().order > s.task(w1).unwrap().order);
         // Unknown list: ignored.
-        move_to_list(&mut s, a, 999);
+        s.move_to_list(a, 999);
         assert_eq!(s.task(a).unwrap().list, work);
 
         {
@@ -2103,7 +2097,7 @@ mod ui_tests {
             h.frame_dt(0.05, vec![up]);
         }
         h.idle(2);
-        let ls: ListState = h.ctx.data(|d| d.get_temp(egui::Id::new("tempo.list.state"))).unwrap_or_default();
+        let ls: ListState = h.ctx.data(|d| d.get_temp(egui::Id::new(STATE_ID))).unwrap_or_default();
         assert_eq!(ls.rename.map(|r| r.id), Some(ids[5]));
     }
 

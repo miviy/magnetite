@@ -352,18 +352,6 @@ fn apply_place(store: &mut TaskStore, id: TaskId, place: Place) {
     }
 }
 
-/// Move a task to `list`, at the end of that list's manual order.
-fn move_to_list(store: &mut TaskStore, id: TaskId, list: TaskId) {
-    if store.list(list).is_none() {
-        return;
-    }
-    let order = store.tasks.iter().filter(|t| t.list == list && t.id != id).map(|t| t.order).max().unwrap_or(0).saturating_add(1);
-    if let Some(t) = store.task_mut(id) {
-        t.list = list;
-        t.order = order;
-    }
-}
-
 /// Change a task's due date. A reminder and a start date move along with it
 /// (by the same number of days) so they keep their meaning; clearing the date
 /// also clears the due time.
@@ -375,6 +363,7 @@ pub(crate) fn set_due_shifting(t: &mut Task, new_due: Option<NaiveDate>) {
         let delta = new.signed_duration_since(old);
         if let Some(rem) = t.reminder.and_then(|r| r.checked_add_signed(delta)) {
             t.reminder = Some(rem);
+            t.snoozed_until = None;
             t.reminder_fired = false;
         }
         if let Some(s) = t.start.and_then(|s| s.checked_add_signed(delta)) {
@@ -777,12 +766,15 @@ fn column_ui(ui: &mut egui::Ui, v: &View, col: &Column, rect: Rect, bs: &mut Boa
     );
     let zone = cui.interact(rect, Id::new(("kanban_zone", col.key)), Sense::hover());
     let hovering = v.drag.is_some() && zone.dnd_hover_payload::<DragTask>().is_some();
+    // Overdue has no representative drop date, but its existing cards can be reordered.
+    let same_col = v.drag.is_some_and(|id| col.tasks.iter().any(|t| t.id == id));
+    let accepts_drop = col.accepts || same_col;
 
     // Background (highlighted while a card hovers it).
     let mut fill = cui.visuals().faint_bg_color;
     let mut stroke = Stroke::new(1.0, v.pal.border.gamma_multiply(0.6));
     if v.drag.is_some() {
-        if !col.accepts {
+        if !accepts_drop {
             fill = fill.gamma_multiply(0.45);
             stroke.color = stroke.color.gamma_multiply(0.45);
             if hovering {
@@ -812,7 +804,7 @@ fn column_ui(ui: &mut egui::Ui, v: &View, col: &Column, rect: Rect, bs: &mut Boa
         add_field(&mut body, v, col, bs, out);
     }
 
-    let track = hovering && col.accepts;
+    let track = hovering && accepts_drop;
     let mut cards: Vec<CardPos> = Vec::new();
     let mut plan: Option<(usize, Option<Place>)> = None;
     let mut meta: Vec<Meta> = Vec::new();
@@ -896,14 +888,13 @@ fn column_ui(ui: &mut egui::Ui, v: &View, col: &Column, rect: Rect, bs: &mut Boa
 
     if let Some(p) = zone.dnd_release_payload::<DragTask>() {
         let task = p.0;
-        if !col.accepts {
+        if !accepts_drop {
             out.actions.push(Action::Info(match col.key {
                 ColKey::Due(DueBucket::Overdue) => "Tasks can't be made overdue \u{2014} drop them on a date column",
                 _ => "No days are left this week after tomorrow",
             }));
         } else {
             let (slot, place) = plan.unwrap_or((usize::MAX, None));
-            let same_col = col.tasks.iter().any(|t| t.id == task);
             let moved = slot != usize::MAX && !is_adjacent(&cards, task, slot);
             let hint = same_col && place.is_none() && moved && !col.reorder;
             out.actions.push(Action::Drop { task, key: col.key, place, hint });
@@ -1419,21 +1410,14 @@ fn drop_task(st: &mut AppState, id: TaskId, key: ColKey, place: Option<Place>, h
                 changed = true;
             }
         }
-        ColKey::List(l) => {
-            if before.list != l && st.store.list(l).is_some() {
-                move_to_list(&mut st.store, id, l);
-                changed = true;
-            }
-        }
+        ColKey::List(l) => changed = st.store.move_to_list(id, l),
         ColKey::Due(b) => {
-            if let Some(new_due) = b.drop_due(st.today, st.settings.week_starts_monday) {
-                let mut t = before.clone();
-                set_due_shifting(&mut t, new_due);
-                if t != before {
-                    if let Some(dst) = st.store.task_mut(id) {
-                        *dst = t;
+            if DueBucket::of(before.due, st.today, st.settings.week_starts_monday) != b {
+                if let Some(new_due) = b.drop_due(st.today, st.settings.week_starts_monday) {
+                    if let Some(t) = st.store.task_mut(id) {
+                        set_due_shifting(t, new_due);
+                        changed = true;
                     }
-                    changed = true;
                 }
             }
         }
@@ -1848,11 +1832,11 @@ mod tests {
         let a = s.add_task(l1, "a");
         let w1 = s.add_task(l2, "w1");
         let w2 = s.add_task(l2, "w2");
-        move_to_list(&mut s, a, l2);
+        s.move_to_list(a, l2);
         assert_eq!(s.task(a).unwrap().list, l2);
         assert_eq!(ordered(&s, l2), vec![w1, w2, a]);
         // Unknown list: nothing happens.
-        move_to_list(&mut s, a, 9999);
+        s.move_to_list(a, 9999);
         assert_eq!(s.task(a).unwrap().list, l2);
     }
 
@@ -2238,6 +2222,27 @@ mod ui_tests {
         let r = h.rect(card_id(a));
         h.drag(r.center(), r.center() + vec2(0.0, 2.0));
         assert!(!h.st.store.dirty);
+    }
+
+    #[test]
+    fn reordering_within_later_keeps_the_full_schedule() {
+        let (mut h, _, [a, b, _]) = setup();
+        let due = h.st.today + chrono::Duration::weeks(5);
+        let reminder = due.pred_opt().unwrap().and_hms_opt(8, 0, 0);
+        for id in [a, b] {
+            let task = h.st.store.task_mut(id).unwrap();
+            task.due = Some(due);
+            task.start = due.pred_opt();
+            task.reminder = reminder;
+            task.reminder_fired = true;
+        }
+        set_group(&mut h, GroupBy::Due);
+        let target = h.rect(card_id(a));
+        h.drag(h.rect(card_id(b)).center(), pos2(target.center().x, target.top() + 3.0));
+        let task = h.st.store.task(b).unwrap();
+        assert!(task.order < h.st.store.task(a).unwrap().order);
+        assert_eq!((task.due, task.start, task.reminder), (Some(due), due.pred_opt(), reminder));
+        assert!(task.reminder_fired);
     }
 
     #[test]

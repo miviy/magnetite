@@ -141,11 +141,12 @@ pub struct Storage {
     pub root: PathBuf,
     // A failed load must never turn into an autosave over the only copy.
     task_file_unreadable: std::cell::Cell<bool>,
+    settings_file_unreadable: std::cell::Cell<bool>,
 }
 
 impl Storage {
     pub fn new(root: PathBuf) -> Self {
-        Self { root, task_file_unreadable: std::cell::Cell::new(false) }
+        Self { root, task_file_unreadable: false.into(), settings_file_unreadable: false.into() }
     }
 
     pub fn tasks_path(&self) -> PathBuf {
@@ -187,15 +188,27 @@ impl Storage {
                             format!("Could not preserve the unreadable tasks.json: {error}")
                         }
                     };
-                    (TaskStore::with_defaults(), Some(message))
+                    self.fresh_tasks(Some(message))
                 }
             },
-            Err(e) if e.kind() == io::ErrorKind::NotFound => (TaskStore::with_defaults(), None),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => self.fresh_tasks(None),
             Err(e) => {
                 self.task_file_unreadable.set(true);
-                (TaskStore::with_defaults(), Some(format!("Could not open tasks.json: {e}")))
+                self.fresh_tasks(Some(format!("Could not open tasks.json: {e}")))
             }
         }
+    }
+
+    fn fresh_tasks(&self, mut warning: Option<String>) -> (TaskStore, Option<String>) {
+        let mut store = TaskStore::with_defaults();
+        // The archive can survive deleting or restoring tasks.json.
+        if let Err(e) = self.for_each_archived(|task| {
+            store.next_id = store.next_id.max(task.id.saturating_add(1));
+        }) {
+            let detail = format!("Could not read the archive: {e}");
+            warning = Some(warning.map_or_else(|| detail.clone(), |first| format!("{first}. {detail}")));
+        }
+        (store, warning)
     }
 
     fn quarantine(&self, path: &Path) -> io::Result<PathBuf> {
@@ -222,34 +235,57 @@ impl Storage {
         Ok(())
     }
 
-    pub fn load_settings(&self) -> Settings {
-        fs::read(self.settings_path())
-            .ok()
-            .and_then(|b| serde_json::from_slice::<Settings>(&b).ok())
-            .map(sanitize_settings)
-            .unwrap_or_default()
+    pub fn load_settings(&self) -> (Settings, Option<String>) {
+        let path = self.settings_path();
+        self.settings_file_unreadable.set(false);
+        let error = match fs::read(&path) {
+            Ok(bytes) => match serde_json::from_slice::<Settings>(&bytes) {
+                Ok(settings) => return (sanitize_settings(settings), None),
+                Err(error) => match self.quarantine(&path) {
+                    Ok(backup) => format!("Could not read settings.json ({error}). Original saved at {}", backup.display()),
+                    Err(error) => {
+                        self.settings_file_unreadable.set(true);
+                        format!("Could not preserve unreadable settings.json: {error}")
+                    }
+                }
+            },
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return (Settings::default(), None),
+            Err(e) => {
+                self.settings_file_unreadable.set(true);
+                format!("Could not open settings.json: {e}")
+            }
+        };
+        // Keep completed tasks active until the user chooses an archive policy again.
+        (Settings { auto_archive_days: 0, ..Settings::default() }, Some(error))
     }
 
     pub fn save_settings(&self, s: &Settings) -> io::Result<()> {
+        if self.settings_file_unreadable.get() && self.settings_path().try_exists()? {
+            return Err(io::Error::other("Move the unreadable settings.json to a backup before saving settings."));
+        }
+        self.settings_file_unreadable.set(false);
         let bytes = serde_json::to_vec_pretty(s).map_err(io::Error::other)?;
         atomic_write(&self.settings_path(), &bytes)
     }
 
     /// Atomically archive a batch. Retrying after a crash between saving the
-    /// archive and saving tasks.json replaces the same IDs instead of duplicating them.
+    /// archive and saving tasks.json deduplicates identical tasks while preserving older tasks that reused an ID.
     pub fn append_archive(&self, tasks: &[Task]) -> io::Result<()> {
         if tasks.is_empty() { return Ok(()); }
-        let ids: std::collections::HashSet<_> = tasks.iter().map(|t| t.id).collect();
+        let mut pending: std::collections::HashMap<_, _> = tasks.iter().map(|t| (t.id, t)).collect();
         let path = self.archive_path();
         atomic_replace(&path, |out| {
             self.archive_lines(|line| {
-                if !serde_json::from_slice::<Task>(line).is_ok_and(|t| ids.contains(&t.id)) {
-                    out.write_all(line)?;
-                    if !line.ends_with(b"\n") { out.write_all(b"\n")?; }
+                if let Ok(task) = serde_json::from_slice::<Task>(line) {
+                    if pending.get(&task.id) == Some(&&task) {
+                        pending.remove(&task.id);
+                    }
                 }
+                out.write_all(line)?;
+                if !line.ends_with(b"\n") { out.write_all(b"\n")?; }
                 Ok(())
             })?;
-            for task in tasks {
+            for task in tasks.iter().filter(|task| pending.contains_key(&task.id)) {
                 serde_json::to_writer(&mut *out, task)?;
                 out.write_all(b"\n")?;
             }
@@ -283,19 +319,18 @@ impl Storage {
         })
     }
 
-    pub fn take_from_archive(&self, id: u64) -> io::Result<Option<Task>> {
+    pub fn remove_from_archive(&self, original: &Task) -> io::Result<()> {
         let path = self.archive_path();
-        if !path.try_exists()? { return Ok(None); }
+        if !path.try_exists()? { return Ok(()); }
         atomic_replace(&path, |out| {
-            let mut found = None;
             self.archive_lines(|line| {
                 match serde_json::from_slice::<Task>(line) {
-                    Ok(task) if task.id == id => { found = Some(task); }
+                    Ok(task) if task == *original => {}
                     _ => out.write_all(line)?,
                 }
                 Ok(())
             })?;
-            Ok(found)
+            Ok(())
         })
     }
 
@@ -304,7 +339,7 @@ impl Storage {
 /// Clamp settings loaded from disk to sane ranges (hand edits, old versions).
 pub fn sanitize_settings(mut s: Settings) -> Settings {
     let d = Settings::default();
-    if !(0.5..=3.0).contains(&s.zoom) || !s.zoom.is_finite() {
+    if !(0.2..=5.0).contains(&s.zoom) || !s.zoom.is_finite() {
         s.zoom = d.zoom;
     }
     if !(8.0..=40.0).contains(&s.editor_font_size) || !s.editor_font_size.is_finite() {
@@ -355,8 +390,7 @@ mod tests {
         let mut n = 0;
         st.for_each_archived(|_| n += 1).unwrap();
         assert_eq!(n, 1);
-        let got = st.take_from_archive(id).unwrap();
-        assert_eq!(got.unwrap().title, "hello");
+        st.remove_from_archive(back.task(id).unwrap()).unwrap();
         let mut n = 0;
         st.for_each_archived(|_| n += 1).unwrap();
         assert_eq!(n, 0);
@@ -393,8 +427,41 @@ mod tests {
         let mut count = 0;
         storage.for_each_archived(|_| count += 1).unwrap();
         assert_eq!(count, 1);
-        assert_eq!(storage.take_from_archive(id).unwrap().unwrap().title, "Exam");
+        storage.remove_from_archive(&batch[0]).unwrap();
         assert_eq!(fs::read(storage.archive_path()).unwrap(), original);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn archive_retains_distinct_tasks_with_reused_ids() {
+        let dir = tmpdir("archive-id-reuse");
+        let storage = Storage::new(dir.clone());
+        let old = Task::new(2, 1, "Old essay");
+        let recent = Task::new(2, 1, "New lab report");
+        for task in [&old, &recent, &recent] {
+            storage.append_archive(std::slice::from_ref(task)).unwrap();
+        }
+        storage.remove_from_archive(&recent).unwrap();
+        let mut remaining = Vec::new();
+        storage.for_each_archived(|task| remaining.push(task)).unwrap();
+        assert_eq!(remaining, [old]);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn unreadable_settings_preserve_archive_policy_and_original_file() {
+        let dir = tmpdir("settings-recovery");
+        let storage = Storage::new(dir.clone());
+        fs::write(storage.settings_path(), b"invalid preferences").unwrap();
+        let (s, warning) = storage.load_settings();
+        assert!(warning.is_some());
+        assert_eq!(s.auto_archive_days, 0);
+        let backup = fs::read_dir(&dir).unwrap().next().unwrap().unwrap().path();
+        assert_ne!(backup, storage.settings_path());
+        assert_eq!(fs::read(backup).unwrap(), b"invalid preferences");
+        fs::create_dir(storage.settings_path()).unwrap();
+        assert!(storage.load_settings().1.is_some());
+        assert!(storage.save_settings(&s).is_err());
         fs::remove_dir_all(dir).unwrap();
     }
 

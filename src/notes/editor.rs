@@ -32,6 +32,7 @@ pub struct EditorState {
     layout: Option<LayoutCache>,
     stats: Option<(u64, usize)>,
     composing: bool,
+    deferred_input: Vec<egui::Event>,
 }
 
 impl EditorState {
@@ -50,10 +51,11 @@ struct LayoutCache {
     pixels_per_point: f32,
     system_fonts: bool,
     needle: String,
+    active: Option<usize>,
     galley: Arc<egui::Galley>,
 }
 
-pub(super) fn jump_to(ed: &mut EditorState, char_index: usize) {
+pub(crate) fn jump_to(ed: &mut EditorState, char_index: usize) {
     ed.jump = Some(char_index);
     ed.selection = char_index..char_index;
     ed.focus_body = !ed.reading;
@@ -125,8 +127,9 @@ fn layout(
     width: f32,
     style: Style,
     system_fonts: bool,
-    needle: &str,
+    search: (&str, Option<usize>),
 ) -> Arc<egui::Galley> {
+    let (needle, active) = search;
     let pixels_per_point = ui.ctx().pixels_per_point();
     if let Some(c) = cache {
         if c.style == style
@@ -134,13 +137,14 @@ fn layout(
             && c.system_fonts == system_fonts
             && c.pixels_per_point == pixels_per_point
             && c.needle == needle
+            && c.active == active
             && c.galley.text() == text
         {
             return Arc::clone(&c.galley);
         }
     }
     let hits = markdown::matches(text, needle);
-    let mut job = markdown::highlight(text, style, &hits);
+    let mut job = markdown::highlight(text, style, &hits, active);
     job.wrap.max_width = width;
     let galley = ui.fonts_mut(|fonts| fonts.layout_job(job));
     *cache = Some(LayoutCache {
@@ -149,6 +153,7 @@ fn layout(
         width,
         pixels_per_point,
         needle: needle.to_owned(),
+        active,
         galley: Arc::clone(&galley),
     });
     galley
@@ -156,6 +161,39 @@ fn layout(
 
 fn consume(ui: &egui::Ui, modifiers: Modifiers, key: Key) -> bool {
     ui.input_mut(|i| i.consume_key(modifiers, key))
+}
+
+/// TextEdit owns the caret. If a cursor move or edit and a list command arrive
+/// together, let TextEdit apply the earlier events before running the command.
+fn order_list_input(ui: &egui::Ui, deferred: &mut Vec<egui::Event>) {
+    use egui::Event;
+    ui.input_mut(|input| {
+        if !deferred.is_empty() {
+            input.events.splice(0..0, deferred.drain(..));
+        }
+        let mut earlier_edit = false;
+        for (index, event) in input.events.iter().enumerate() {
+            if earlier_edit
+                && matches!(event, Event::Key {
+                pressed: true, key: Key::Enter | Key::Tab, modifiers, ..
+            } if *modifiers == Modifiers::NONE || *modifiers == Modifiers::SHIFT)
+            {
+                *deferred = input.events.split_off(index);
+                break;
+            }
+            earlier_edit |= matches!(
+                event,
+                Event::Key { pressed: true, .. }
+                    | Event::Text(_)
+                    | Event::Paste(_)
+                    | Event::Cut
+                    | Event::PointerButton { pressed: true, .. }
+            );
+        }
+    });
+    if !deferred.is_empty() {
+        ui.ctx().request_repaint();
+    }
 }
 
 fn format_action(action: Action, text: &mut String, selection: Range<usize>) -> Range<usize> {
@@ -194,12 +232,15 @@ pub fn show(
             ed.focus_body = true;
         }
         let level =
-            match markdown::classify(commands::current_line(&note.text, ed.selection.end)).kind {
+            match markdown::paragraph_style(commands::current_line(&note.text, ed.selection.end))
+                .kind
+            {
                 Block::Heading(n) => n,
                 _ => 0,
             };
         let mut action = toolbar::show(ui, level, &mut ed.find);
         if body_focused {
+            order_list_input(ui, &mut ed.deferred_input);
             if consume(ui, Modifiers::COMMAND, Key::F) {
                 ed.find.start();
             }
@@ -224,7 +265,13 @@ pub fn show(
                         }
                     }
                 }
-                if ui.input(|i| i.modifiers == Modifiers::NONE && i.key_pressed(Key::Enter)) {
+                if ui.input(|i| {
+                    i.events.iter().any(|e| {
+                        matches!(e, egui::Event::Key {
+                    pressed: true, key: Key::Enter, modifiers, ..
+                } if *modifiers == Modifiers::NONE)
+                    })
+                }) {
                     let before = note.text.clone();
                     if let Some(selection) = commands::enter(&mut note.text, ed.selection.clone()) {
                         consume(ui, Modifiers::NONE, Key::Enter);
@@ -257,6 +304,7 @@ pub fn show(
                 }
             });
         } else {
+            ed.deferred_input.clear();
             ed.composing = false;
         }
 
@@ -322,7 +370,7 @@ pub fn show(
                         w,
                         style,
                         settings.system_fonts,
-                        needle,
+                        (needle, ed.find.open.then_some(ed.find.active)),
                     )
                 };
                 let r = TextEdit::multiline(&mut note.text)
@@ -501,5 +549,75 @@ mod tests {
         h.frame(Vec::new(), Modifiers::NONE);
         h.key(Modifiers::COMMAND, Key::Z);
         assert_eq!(h.note.text, "other");
+    }
+
+    #[test]
+    fn editing_with_find_open_preserves_the_caret() {
+        let mut h = Harness::new("photosynthesis is cool. typo here");
+        h.key(Modifiers::COMMAND, Key::F);
+        h.frame(vec![Event::Text("photo".into())], Modifiers::NONE);
+        assert_eq!(h.editor.selection, 0..5);
+        let end = h.note.text.chars().count();
+        jump_to(&mut h.editor, end);
+        h.frame(vec![], Modifiers::NONE);
+        assert!(h.editor.focused);
+        assert!(h.editor.find.open);
+        assert_eq!(h.editor.selection, end..end);
+        for ch in ["a", "b", "c"] {
+            h.frame(vec![Event::Text(ch.into())], Modifiers::NONE);
+        }
+        assert_eq!(h.note.text, "photosynthesis is cool. typo hereabc");
+    }
+
+    #[test]
+    fn native_shift_cut_applies_strikethrough() {
+        let mut h = Harness::new("word");
+        h.key(Modifiers::COMMAND, Key::A);
+        assert_eq!(h.editor.selection, 0..4);
+        let m = Modifiers::COMMAND | Modifiers::SHIFT;
+        // egui-winit 0.35 on_keyboard_input: is_cut_command(mods, X) is
+        // `mods.command && key == X` so the press becomes Event::Cut and returns
+        // before any Event::Key is pushed. The release still pushes a Key event.
+        h.frame(vec![Event::Cut], m);
+        h.frame(
+            vec![Event::Key {
+                key: Key::X,
+                modifiers: m,
+                physical_key: Some(Key::X),
+                pressed: false,
+                repeat: false,
+            }],
+            m,
+        );
+        assert_eq!(h.note.text, "~~word~~");
+    }
+
+    #[test]
+    fn list_continuation_after_batched_typing() {
+        let mut h = Harness::new("- buy mil");
+        h.frame(
+            vec![
+                Event::Text("k".into()),
+                Event::Key {
+                    key: Key::Enter,
+                    modifiers: Modifiers::NONE,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                },
+            ],
+            Modifiers::NONE,
+        );
+        h.frame(
+            vec![Event::Key {
+                key: Key::Enter,
+                modifiers: Modifiers::NONE,
+                physical_key: None,
+                pressed: false,
+                repeat: false,
+            }],
+            Modifiers::NONE,
+        );
+        assert_eq!(h.note.text, "- buy milk\n- ");
     }
 }

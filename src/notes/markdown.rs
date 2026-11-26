@@ -146,6 +146,18 @@ fn inside_code(prefix: &str) -> bool {
     state.is_some()
 }
 
+/// The paragraph style begins after any enclosing list or quote marker.
+pub(crate) fn paragraph_style(line: &str) -> Structure {
+    let outer = classify(line);
+    if outer.kind.list().is_none() {
+        return outer;
+    }
+    let offset = outer.indent + outer.prefix;
+    let mut inner = classify(&line[offset..]);
+    inner.indent += offset;
+    inner
+}
+
 /// ATX headings accept an optional run of closing hashes after whitespace.
 fn heading_title(body: &str) -> Option<&str> {
     let title = body.trim();
@@ -166,7 +178,7 @@ pub(crate) fn outline(text: &str) -> Vec<(u8, String, usize)> {
     let mut cursor = 0;
     for line in text.split_inclusive('\n') {
         if !fenced_line(line, &mut fence) {
-            let b = classify(line);
+            let b = paragraph_style(line);
             if let Block::Heading(n) = b.kind {
                 if let Some(title) = heading_title(&line[b.indent + b.prefix..]) {
                     headings.push((n, title.to_owned(), cursor));
@@ -596,14 +608,17 @@ pub(crate) fn matches(text: &str, needle: &str) -> Vec<Range<usize>> {
             .map(|(p, s)| p..p + s.len())
             .collect();
     }
+    // Unicode lowercasing of a whole string depends on surrounding text for
+    // Greek sigma. Apply the same scalar folding to query and source.
+    let fold = |c: char| c.to_lowercase().map(|c| if c == 'ς' { 'σ' } else { c });
     let mut folded = String::with_capacity(text.len());
     let mut boundaries = Vec::with_capacity(text.len().min(8192));
     for (source, c) in text.char_indices() {
         boundaries.push((folded.len(), source));
-        folded.extend(c.to_lowercase());
+        folded.extend(fold(c));
     }
     boundaries.push((folded.len(), text.len()));
-    let needle = needle.to_lowercase();
+    let needle: String = needle.chars().flat_map(fold).collect();
     folded
         .match_indices(&needle)
         .filter_map(|(start, s)| {
@@ -616,7 +631,12 @@ pub(crate) fn matches(text: &str, needle: &str) -> Vec<Range<usize>> {
         .collect()
 }
 
-pub(crate) fn highlight(text: &str, style: Style, found: &[Range<usize>]) -> LayoutJob {
+pub(crate) fn highlight(
+    text: &str,
+    style: Style,
+    found: &[Range<usize>],
+    active: Option<usize>,
+) -> LayoutJob {
     let mut job = LayoutJob::default();
     job.text.reserve(text.len());
     // TextEdit can call its layouter again with a freshly edited buffer during
@@ -625,6 +645,7 @@ pub(crate) fn highlight(text: &str, style: Style, found: &[Range<usize>]) -> Lay
         .iter()
         .filter(|r| r.start < r.end && text.get((*r).clone()).is_some())
         .peekable();
+    let active_range = active.and_then(|index| found.get(index));
     let mut append = |span: Span<'_>, block: Block, accent: bool| {
         let base = job.text.len();
         let format = style.format(block, span);
@@ -638,6 +659,9 @@ pub(crate) fn highlight(text: &str, style: Style, found: &[Range<usize>]) -> Lay
             let mut f = format.clone();
             if in_match {
                 f.background = style.find;
+                if hit == active_range {
+                    f.underline = Stroke::new(2.0, style.text);
+                }
             }
             if accent {
                 f.color = style.accent;
@@ -653,7 +677,17 @@ pub(crate) fn highlight(text: &str, style: Style, found: &[Range<usize>]) -> Lay
             continue;
         }
         let b = classify(line.trim_end_matches(['\r', '\n']));
-        let prefix = b.indent + b.prefix;
+        let para = paragraph_style(line);
+        let kind = if matches!(para.kind, Block::Heading(_)) {
+            para.kind
+        } else {
+            b.kind
+        };
+        let prefix = if matches!(para.kind, Block::Heading(_)) {
+            para.indent + para.prefix
+        } else {
+            b.indent + b.prefix
+        };
         if prefix > 0 {
             append(
                 plain_span(&line[..prefix], Ink::Marker),
@@ -661,7 +695,7 @@ pub(crate) fn highlight(text: &str, style: Style, found: &[Range<usize>]) -> Lay
                 b.kind.list().is_some(),
             );
         }
-        inline(&line[prefix..], |span| append(span, b.kind, false));
+        inline(&line[prefix..], |span| append(span, kind, false));
     }
     if text.is_empty() {
         job.append(
@@ -727,7 +761,13 @@ mod tests {
     fn styled_source_preserves_unicode_offsets_and_crlf() {
         let text = "# Tête ###\r\n\r\n> Ä **élève** et [[α|β]]\r\n- [x] ✅\n\n```rs\n*x*\n```";
         let style = text_style();
-        let job = highlight(text, style, &matches(text, "ÉLÈVE"));
+        let active = highlight("phi phi", style, &[0..3, 4..7], Some(1));
+        assert_eq!(active.sections[0].format.underline, Stroke::NONE);
+        assert_ne!(
+            active.sections.last().unwrap().format.underline,
+            Stroke::NONE
+        );
+        let job = highlight(text, style, &matches(text, "ÉLÈVE"), None);
         assert_eq!(job.text, text);
         let hit: String = job
             .sections
@@ -737,7 +777,7 @@ mod tests {
             .collect();
         assert_eq!(hit, "élève");
         let stale: Vec<_> = [(1, 4), (20, 30)].into_iter().map(|(a, b)| a..b).collect();
-        assert_eq!(highlight("é", style, &stale).text, "é");
+        assert_eq!(highlight("é", style, &stale, None).text, "é");
         assert_eq!(
             visible(r#"**strong *and italic*** \*literal\* `a*b`"#),
             "strong and italic *literal* a*b"
@@ -767,6 +807,9 @@ mod tests {
         let result: Vec<_> = matches(text, "é").into_iter().map(|r| &text[r]).collect();
         assert_eq!(result, ["é", "É"]);
         assert!(matches(text, "").is_empty());
+        let greek = "ΟΣ ος οσ";
+        assert_eq!(matches(greek, "ΟΣ").len(), 3);
+        assert_eq!(matches(greek, "ος"), matches(greek, "ΟΣ"));
     }
 
     #[test]

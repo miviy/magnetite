@@ -118,7 +118,8 @@ pub fn sanitize_component(name: &str) -> Option<String> {
         }
         out.push(c);
     }
-    Some(out)
+    out.truncate(out.trim_end_matches(['.', ' ']).len());
+    (!out.is_empty()).then_some(out)
 }
 
 impl NoteStore {
@@ -260,8 +261,8 @@ impl NoteStore {
         let mut backup = None;
         match fs::read(&path) {
             Ok(bytes) => {
-                let disk = String::from_utf8_lossy(&bytes);
-                if hash_str(&disk) != note.saved_hash && disk != note.text {
+                // Lossy decoding is safe for display only. Preserve original bytes before editing.
+                if !std::str::from_utf8(&bytes).is_ok_and(|disk| hash_str(disk) == note.saved_hash || disk == note.text) {
                     let name = format!("{} (external edit)", note.title());
                     let rel = self.unique_rel(parent_rel(&note.rel), &name, Some(NOTE_EXT))?;
                     atomic_write(&self.abs(&rel)?, &bytes)?;
@@ -293,7 +294,7 @@ impl NoteStore {
         let dst = self.abs(&new_rel)?;
         // Allow case-only renames on case-insensitive filesystems.
         // A differently cased destination can be a distinct note on Linux.
-        if dst.try_exists()? && (!new_rel.eq_ignore_ascii_case(rel) ||
+        if dst.try_exists()? && (!super::equivalent_name(&new_rel, rel) ||
             fs::read_dir(self.abs(parent)?)?.filter_map(Result::ok).any(|entry| Some(entry.file_name().as_os_str()) == dst.file_name())) {
             return Err(io::Error::new(io::ErrorKind::AlreadyExists, "An item with that name already exists"));
         }
@@ -462,9 +463,7 @@ fn scan_dir(dir: &Path, rel_prefix: &str, depth: usize, out: &mut Vec<NoteEntry>
         let Ok(ft) = e.file_type() else { continue };
         let mtime = e.metadata().ok().and_then(|m| m.modified().ok());
         if ft.is_dir() {
-            if name != "assets" {
-                dirs.push((name, mtime));
-            }
+            dirs.push((name, mtime));
         } else if ft.is_file() && name.to_ascii_lowercase().ends_with(".md") {
             notes.push((name, mtime));
         }
@@ -575,5 +574,55 @@ mod tests {
         assert_eq!(s.empty_trash().unwrap(), 1);
         assert!(s.trash_items().is_empty());
         let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn non_utf8_note_bytes_survive_first_save() {
+        let root = tmp("verify-non-utf8");
+        let notes = NoteStore::new(root.clone());
+        let rel = "Chimie.md";
+        fs::write(root.join(rel), b"r\xe9action\n").unwrap();
+        let mut open = notes.open(rel).unwrap();
+        assert_eq!(open.text, "r\u{fffd}action\n");
+        open.text.push_str("typo fixed\n"); // any edit, then autosave
+        let backup = notes.save(&mut open).unwrap();
+        let on_disk = fs::read(root.join(rel)).unwrap();
+        let backup_bytes = backup.as_ref().map(|b| fs::read(root.join(b)).unwrap());
+        let _ = fs::remove_dir_all(&root);
+        let kept = backup_bytes.as_deref() == Some(&b"r\xe9action\n"[..]) || on_disk.windows(2).any(|w| w == b"r\xe9");
+        assert!(kept, "original bytes lost: backup={backup:?}, disk={on_disk:?}");
+    }
+
+    #[test]
+    fn case_only_rename_non_ascii() {
+        let root = tmp("verify-case-unicode");
+        let mut s = NoteStore::new(root.clone());
+        let ascii = s.create_note("", "intro", "x").unwrap();
+        let r0 = s.rename(&ascii, "Intro");
+        let n = s.create_note("", "\u{e9}conomie", "x").unwrap();
+        let r1 = s.rename(&n, "\u{c9}conomie");
+        let nb = s.create_dir("", "\u{fc}ber").unwrap();
+        let r2 = s.rename(&nb, "\u{dc}ber");
+        let _ = fs::remove_dir_all(&root);
+        assert_eq!(r0.map_err(|e| e.to_string()).as_deref(), Ok("Intro.md"));
+        assert_eq!(r1.map_err(|e| e.to_string()).as_deref(), Ok("\u{c9}conomie.md"));
+        assert_eq!(r2.map_err(|e| e.to_string()).as_deref(), Ok("\u{dc}ber"));
+    }
+
+    #[test]
+    fn folder_named_assets_is_visible_or_refused() {
+        let root = tmp("verify-assets");
+        let mut s = NoteStore::new(root.clone());
+        let created = s.create_dir("", "assets");
+        let Ok(dir) = created else {
+            let _ = fs::remove_dir_all(&root);
+            return; // refusing the reserved name is fine
+        };
+        let note = s.create_note(&dir, "Flexbox", "x").unwrap();
+        let dir_listed = s.entries.iter().any(|e| e.rel == dir);
+        let note_listed = s.entries.iter().any(|e| e.rel == note);
+        let entries = s.entries.clone();
+        let _ = fs::remove_dir_all(&root);
+        assert!(dir_listed && note_listed, "created {dir:?} and {note:?} but entries = {entries:?}");
     }
 }

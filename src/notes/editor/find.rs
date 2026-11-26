@@ -12,7 +12,7 @@ pub(super) struct FindBar {
     focus: bool,
     key: Option<u64>,
     hits: Vec<Range<usize>>,
-    active: usize,
+    pub(super) active: usize,
 }
 
 #[derive(Default)]
@@ -79,7 +79,7 @@ impl FindBar {
                 self.active = 0;
                 self.key = None;
             }
-            if self.refresh(text) {
+            if self.refresh(text) && field.has_focus() {
                 result.select = self.selected(text);
             }
             let n = self.hits.len();

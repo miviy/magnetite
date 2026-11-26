@@ -169,10 +169,11 @@ pub struct AppState {
 impl AppState {
     pub fn new(storage: Storage) -> Self {
         let _ = storage.ensure_dirs();
-        let settings = storage.load_settings();
+        let (settings, settings_error) = storage.load_settings();
         let (mut store, load_err) = storage.load_tasks();
         let mut toasts = Vec::new();
-        if let Some(e) = load_err {
+        let settings_dirty = settings_error.is_some() && matches!(storage.settings_path().try_exists(), Ok(false));
+        for e in [load_err, settings_error].into_iter().flatten() {
             toasts.push(Toast { text: e, kind: ToastKind::Error, created: Instant::now(), undo_task: None });
         }
         // Move old completed tasks out of memory into the archive file.
@@ -188,7 +189,7 @@ impl AppState {
             storage,
             store,
             settings,
-            settings_dirty: false,
+            settings_dirty,
             notes,
             open_note: None,
             editor: EditorState::default(),
@@ -329,7 +330,7 @@ impl AppState {
             Selection::Smart(Smart::Completed) => t.is_done(),
             Selection::List(id) => t.list == *id,
             Selection::Folder(f) => self.store.list(t.list).is_some_and(|l| l.folder == Some(*f)),
-            Selection::Tag(tag) => t.tags.iter().any(|x| x.eq_ignore_ascii_case(tag)),
+            Selection::Tag(tag) => t.tags.iter().any(|x| model::tag_eq(x, tag)),
         }
     }
 
@@ -373,7 +374,7 @@ impl AppState {
                 Selection::Smart(Smart::Completed) => false,
                 Selection::List(id) => t.list == *id,
                 Selection::Folder(f) => self.store.list(t.list).is_some_and(|l| l.folder == Some(*f)),
-                Selection::Tag(tag) => t.tags.iter().any(|x| x.eq_ignore_ascii_case(tag)),
+                Selection::Tag(tag) => t.tags.iter().any(|x| model::tag_eq(x, tag)),
             })
             .count()
     }

@@ -1,6 +1,7 @@
 //! Markdown mutations. egui selections count Unicode scalar values; convert
 //! to byte offsets only at the boundary where we splice a String.
 use std::ops::Range;
+use unicode_segmentation::UnicodeSegmentation;
 
 use super::{classify, Block, List, Structure};
 
@@ -18,8 +19,41 @@ fn selection_after(text: &str, bytes: Range<usize>) -> Range<usize> {
     start..start + text[bytes].chars().count()
 }
 
-fn word(c: char) -> bool {
-    c.is_alphanumeric() || c == '_'
+// Expand on grapheme boundaries so formatting never separates a base letter
+// from its accents or vowel signs.
+fn word_at(text: &str, cursor: usize) -> Option<Range<usize>> {
+    let from = text[..cursor].rfind('\n').map_or(0, |offset| offset + 1);
+    let line = text[from..].split('\n').next()?;
+    let mut word = None;
+    for (offset, cluster) in line.grapheme_indices(true) {
+        let at = from + offset;
+        if cluster.chars().any(|c| c.is_alphanumeric() || c == '_') {
+            word.get_or_insert(at);
+        } else {
+            if let Some(start) = word.take() {
+                if (start..at).contains(&cursor) {
+                    return Some(start..at);
+                }
+            }
+            if at >= cursor {
+                break;
+            }
+        }
+    }
+    word.filter(|start| (*start..from + line.len()).contains(&cursor))
+        .map(|start| start..from + line.len())
+}
+
+fn encloses_style(before: &str, after: &str, marker: &str) -> bool {
+    if !before.ends_with(marker) || !after.starts_with(marker) {
+        return false;
+    }
+    if marker != "*" {
+        return true;
+    }
+    let opening = before.len() - before.trim_end_matches('*').len();
+    let closing = after.len() - after.trim_start_matches('*').len();
+    opening.min(closing) % 2 == 1
 }
 
 pub(crate) fn toggle_inline(
@@ -31,11 +65,12 @@ pub(crate) fn toggle_inline(
     if marker.is_empty() {
         return selection_after(text, r);
     }
-    if r.is_empty() && text[r.start..].chars().next().is_some_and(word) {
-        r.start = text[..r.start].trim_end_matches(word).len();
-        r.end = text.len() - text[r.end..].trim_start_matches(word).len();
+    if r.is_empty() {
+        if let Some(word) = word_at(text, r.start) {
+            r = word;
+        }
     }
-    if text[..r.start].ends_with(marker) && text[r.end..].starts_with(marker) {
+    if encloses_style(&text[..r.start], &text[r.end..], marker) {
         text.replace_range(r.end..r.end + marker.len(), "");
         text.replace_range(r.start - marker.len()..r.start, "");
         return selection_after(text, r.start - marker.len()..r.end - marker.len());
@@ -43,6 +78,12 @@ pub(crate) fn toggle_inline(
     if r.len() >= marker.len() * 2
         && text[r.clone()].starts_with(marker)
         && text[r.clone()].ends_with(marker)
+        && (marker != "*" || {
+            let selected = &text[r.clone()];
+            let left = selected.len() - selected.trim_start_matches('*').len();
+            let right = selected.len() - selected.trim_end_matches('*').len();
+            left.min(right) % 2 == 1
+        })
     {
         text.replace_range(r.end - marker.len()..r.end, "");
         text.replace_range(r.start..r.start + marker.len(), "");
@@ -146,9 +187,14 @@ pub(crate) fn format_lines(text: &mut String, selection: Range<usize>, op: Lines
             prefix,
             kind,
         } = classify(line);
+        let para = super::paragraph_style(line);
         let (old, new) = match op {
             Lines::Heading(n) => (
-                prefix,
+                if matches!(para.kind, Block::Heading(_)) {
+                    para.prefix
+                } else {
+                    0
+                },
                 format!(
                     "{}{}",
                     "#".repeat(n.min(6) as usize),
@@ -168,7 +214,9 @@ pub(crate) fn format_lines(text: &mut String, selection: Range<usize>, op: Lines
                 continue;
             }
         };
-        let base = if matches!(op, Lines::Indent | Lines::Outdent) {
+        let base = if matches!(op, Lines::Heading(_)) {
+            para.indent
+        } else if matches!(op, Lines::Indent | Lines::Outdent) {
             0
         } else {
             indent
@@ -307,5 +355,29 @@ mod tests {
         assert!(s.starts_with("🎓\r\n  + [ ] 選択\n"));
         assert!(!toggle_task(&mut s, 3));
         assert!(!toggle_task(&mut s, 999));
+    }
+
+    #[test]
+    fn emphasis_preserves_other_marks_and_graphemes() {
+        for selection in [3..3, 2..6, 0..8] {
+            let mut text = "**word**".to_owned();
+            toggle_inline(&mut text, selection, "*");
+            assert_eq!(text, "***word***");
+        }
+        for word in ["शिक्षा", "แม่น้ำ", "cafe\u{301}"] {
+            let mut text = word.to_owned();
+            toggle_inline(&mut text, 2..2, "**");
+            assert_eq!(text, format!("**{word}**"));
+        }
+    }
+
+    #[test]
+    fn paragraph_style_preserves_checkbox_state() {
+        let original = "- [x] finished essay";
+        let mut text = original.to_owned();
+        let cursor = format_lines(&mut text, 8..8, Lines::Heading(2));
+        assert_eq!(text, "- [x] ## finished essay");
+        format_lines(&mut text, cursor, Lines::Heading(0));
+        assert_eq!(text, original);
     }
 }

@@ -176,6 +176,7 @@ fn normalize_edits(t: &mut Task, orig: &Task) {
         t.due_time = None;
     }
     if t.reminder != orig.reminder {
+        t.snoozed_until = None;
         t.reminder_fired = false;
     }
     if let Some(r) = t.recurrence.as_mut() {
@@ -358,7 +359,7 @@ fn list_combo(ui: &mut egui::Ui, store: &TaskStore, t: &mut Task) {
                 let selected = lid == t.list;
                 if ui.add(egui::Button::selectable(selected, dot_job(color, &name, text_color))).clicked() && !selected {
                     t.list = lid;
-                    t.order = next_order(store, lid);
+                    t.order = store.next_task_order(lid);
                 }
             }
         });
@@ -1125,11 +1126,6 @@ fn list_path(store: &TaskStore, list: Id) -> String {
     }
 }
 
-/// Order value that appends a task at the end of `list`.
-fn next_order(store: &TaskStore, list: Id) -> i64 {
-    store.tasks.iter().filter(|t| t.list == list).map(|t| t.order).max().unwrap_or(0).saturating_add(1)
-}
-
 /// "● name" with a coloured dot.
 fn dot_job(color: Color32, text: &str, text_color: Color32) -> LayoutJob {
     let font = FontId::proportional(14.0);
@@ -1658,11 +1654,11 @@ mod tests {
         assert_eq!(list_path(&s, math), "School / Math");
         assert_eq!(list_path(&s, work), "Work");
         assert_eq!(list_path(&s, 9999), "No list");
-        assert_eq!(next_order(&s, math), 1);
+        assert_eq!(s.next_task_order(math), 1);
         s.add_task(math, "a");
         s.add_task(math, "b");
-        assert_eq!(next_order(&s, math), 3);
-        assert_eq!(next_order(&s, inbox), 1);
+        assert_eq!(s.next_task_order(math), 3);
+        assert_eq!(s.next_task_order(inbox), 1);
     }
 
     #[test]

@@ -225,6 +225,9 @@ pub struct Task {
     pub start: Option<NaiveDate>,
     #[serde(default)]
     pub reminder: Option<NaiveDateTime>,
+    /// One-off alert deadline. The base reminder remains anchored to the recurring schedule.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub snoozed_until: Option<NaiveDateTime>,
     /// Set once the reminder notification was shown.
     #[serde(default)]
     pub reminder_fired: bool,
@@ -269,6 +272,7 @@ impl Task {
             due_time: None,
             start: None,
             reminder: None,
+            snoozed_until: None,
             reminder_fired: false,
             recurrence: None,
             tags: Vec::new(),
@@ -732,10 +736,28 @@ impl TaskStore {
 
     // ----- tasks -------------------------------------------------------
 
+    pub fn next_task_order(&self, list: Id) -> i64 {
+        self.tasks.iter().filter(|t| t.list == list).map(|t| t.order).max().unwrap_or(0).saturating_add(1)
+    }
+
+    /// A task moved between lists goes to the end of the destination's manual order.
+    pub fn move_to_list(&mut self, id: Id, list: Id) -> bool {
+        if self.list(list).is_none() || self.task(id).is_none_or(|t| t.list == list) {
+            return false;
+        }
+        let order = self.next_task_order(list);
+        if let Some(t) = self.task_mut(id) {
+            t.list = list;
+            t.order = order;
+            return true;
+        }
+        false
+    }
+
     /// Create a task at the end of `list`; returns its id.
     pub fn add_task(&mut self, list: Id, title: &str) -> Id {
         let id = self.alloc_id();
-        let order = self.tasks.iter().filter(|t| t.list == list).map(|t| t.order).max().unwrap_or(0).saturating_add(1);
+        let order = self.next_task_order(list);
         let mut t = Task::new(id, list, title.trim());
         t.order = order;
         self.tasks.push(t);
@@ -750,7 +772,7 @@ impl TaskStore {
             task.list = self.inbox_id();
         }
         if task.order == 0 {
-            task.order = self.tasks.iter().filter(|t| t.list == task.list).map(|t| t.order).max().unwrap_or(0).saturating_add(1);
+            task.order = self.next_task_order(task.list);
         }
         let id = task.id;
         self.tasks.push(task);
@@ -780,7 +802,8 @@ impl TaskStore {
         t.created = now();
         t.completed = None;
         t.status = if t.status == Status::Done { Status::Todo } else { t.status };
-        t.reminder_fired = false;
+        t.snoozed_until = None;
+        t.reminder_fired = t.reminder.is_some_and(|at| at <= t.created);
         t.order = t.order.saturating_add(1);
         Some(self.insert_task(t))
     }
@@ -791,6 +814,7 @@ impl TaskStore {
     pub fn set_status(&mut self, id: Id, status: Status) -> bool {
         let Some(t) = self.task_mut(id) else { return false };
         if status == Status::Done && t.status != Status::Done {
+            t.snoozed_until = None;
             if let Some(next) = t.recurrence.and_then(|rule| rule.next_on_completion(t.due, today())) {
                 let shift = t.due.map(|d| next - d);
                 t.due = Some(next);
@@ -845,8 +869,8 @@ impl TaskStore {
     /// All distinct tags, sorted.
     pub fn all_tags(&self) -> Vec<String> {
         let mut v: Vec<String> = self.tasks.iter().flat_map(|t| t.tags.iter().cloned()).collect();
-        v.sort_unstable_by_key(|a| a.to_lowercase());
-        v.dedup_by(|a, b| a.eq_ignore_ascii_case(b));
+        v.sort_by_cached_key(|a| a.to_lowercase());
+        v.dedup_by(|a, b| tag_eq(a, b));
         v
     }
 
@@ -874,6 +898,15 @@ impl TaskStore {
             self.tasks.sort_by_key(|t| t.id);
         }
         out
+    }
+}
+
+/// Tag identity is case-insensitive across input, navigation and task details.
+pub fn tag_eq(a: &str, b: &str) -> bool {
+    if a.is_ascii() && b.is_ascii() {
+        a.eq_ignore_ascii_case(b)
+    } else {
+        a.to_lowercase() == b.to_lowercase()
     }
 }
 

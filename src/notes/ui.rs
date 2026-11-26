@@ -1732,7 +1732,7 @@ fn commit_title(st: &mut AppState) {
     }
     let old_title = note.title().to_string();
     let new_title = st.notes_ui.title_buf.trim().to_string();
-    if new_title == old_title {
+    if st.notes_ui.title_buf == old_title || new_title == old_title {
         return;
     }
     if new_title.is_empty() {
@@ -2454,9 +2454,7 @@ fn link_stem(path: &str) -> &str {
 }
 
 /// Unicode-aware, allocation-free case-insensitive equality.
-fn eq_ci(a: &str, b: &str) -> bool {
-    a.chars().flat_map(char::to_lowercase).eq(b.chars().flat_map(char::to_lowercase))
-}
+use super::equivalent_name as eq_ci;
 
 /// Does the link point at an attachment (image, PDF, …) rather than a note?
 fn is_file_link(path: &str) -> bool {
@@ -3221,5 +3219,26 @@ mod tests {
         assert_eq!(find_heading(&items, "missing"), None);
         assert_eq!(find_heading(&items, "!!!"), None);
         assert_eq!(slug(" Hello World "), "hello-world");
+    }
+
+    #[test]
+    fn link_resolves_to_the_existing_decomposed_filename() {
+        let rel = "Geology/Re\u{301}vision.md";
+        let entries = vec![note(rel)];
+        assert_eq!(resolve_note_link(&parse_link("[[Révision]]"), &entries, "Geology/Index.md").as_deref(), Some(rel));
+    }
+
+    #[test]
+    fn leaving_an_unedited_title_preserves_its_filename() {
+        let root = std::env::temp_dir().join(format!("magnetite-padded-title-{}", std::process::id()));
+        let mut st = AppState::new(crate::storage::Storage::new(root.clone()));
+        let rel = " Lecture.md";
+        st.notes.write(rel, "# Lecture").unwrap();
+        assert!(st.open_note(rel));
+        sync_open_note(&mut st);
+        commit_title(&mut st);
+        assert!(st.notes.exists(rel));
+        assert!(!st.notes.exists("Lecture.md"));
+        std::fs::remove_dir_all(root).unwrap();
     }
 }

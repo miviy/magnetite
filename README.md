@@ -14,7 +14,7 @@ On macOS, run `./scripts/bundle-macos.sh` to build a standalone **Magnetite.app*
 
 ## Try it
 
-- Type `Essay fri 5pm !high #english every week` in the quick-add bar. Open the resulting task to adjust its schedule, add subtasks, or link a note.
+- Type `Essay fri 5pm !high #english every week` in the quick-add bar. Open the resulting task to adjust its schedule, add subtasks, or link a note. Monthly repeats advance from the previous due date. For example, January 31 becomes February 28 in a non-leap year, then March 28.
 - Switch to Notes and use the new-item menu to create a notebook for a class. Write in the Markdown editor, then switch to reading view to follow links and review the formatted note.
 - Press Cmd+K (Ctrl+K on other platforms) to search. Inside the note editor this shortcut inserts a link. F1 shows the other shortcuts.
 - Keep Magnetite open for reminders and the focus timer. Desktop alerts depend on your system's notification settings.

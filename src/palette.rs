@@ -402,7 +402,7 @@ enum Target {
     Tag(String),
     Task(Id),
     Note(String),
-    NoteLine(String),
+    NoteLine(String, usize),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -995,7 +995,7 @@ fn build_items(st: &AppState, query: &str, hits: &[(String, usize, String)], hit
         let limit = cap(scope, Group::NoteText, empty);
         for (rel, line, snippet) in hits.iter().filter(|h| h.1 > 0).take(limit) {
             let label = if snippet.is_empty() { "(empty line)".to_string() } else { snippet.clone() };
-            let mut it = Item::new(Group::NoteText, Target::NoteLine(rel.clone()), label, Icon::Glyph("\u{1f50e}"));
+            let mut it = Item::new(Group::NoteText, Target::NoteLine(rel.clone(), *line), label, Icon::Glyph("\u{1f50e}"));
             it.hl = substring_positions(&it.label, text);
             it.detail = format!("{} \u{b7} line {line}", note_name(rel));
             out.push(it);
@@ -1154,8 +1154,17 @@ fn activate(st: &mut AppState, target: &Target) {
         }
         Target::Tag(tag) => go_tasks(st, Selection::Tag(tag.clone())),
         Target::Task(id) => open_task(st, *id),
-        Target::Note(rel) | Target::NoteLine(rel) => {
+        Target::Note(rel) => {
             st.open_note(rel);
+        }
+        Target::NoteLine(rel, line) => {
+            if st.open_note(rel) {
+                if let Some(note) = &st.open_note {
+                    let offset = note.text.split_inclusive('\n').take(line.saturating_sub(1))
+                        .map(|s| s.chars().count()).sum();
+                    crate::notes::editor::jump_to(&mut st.editor, offset);
+                }
+            }
         }
     }
 }
@@ -1946,14 +1955,14 @@ mod tests {
         let items = build_items(st, "call stack", &hits, "call stack", false);
         let text_items: Vec<&Item> = items.iter().filter(|i| i.group == Group::NoteText).collect();
         assert_eq!(text_items.len(), 1);
-        assert_eq!(text_items[0].target, Target::NoteLine(rel.clone()));
+        assert_eq!(text_items[0].target, Target::NoteLine(rel.clone(), 3));
         assert!(text_items[0].detail.contains("line 3"));
         assert!(!text_items[0].hl.is_empty());
         assert_eq!(items.last().map(|i| i.group), Some(Group::NoteText));
         let stale = build_items(st, "call stac", &hits, "call stack", false);
         assert!(stale.iter().all(|i| i.group != Group::NoteText));
 
-        activate(st, &Target::NoteLine(rel.clone()));
+        activate(st, &Target::NoteLine(rel.clone(), 3));
         assert_eq!(st.section, Section::Notes);
         assert_eq!(st.open_note.as_ref().map(|n| n.rel.as_str()), Some(rel.as_str()));
     }

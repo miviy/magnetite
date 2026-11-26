@@ -164,7 +164,19 @@ pub(crate) fn render(
                                 }
                             }
                             ui.with_layout(Layout::top_down(Align::Min), |ui| {
-                                paragraph(ui, body, b.kind, style, &mut result);
+                                let para = super::paragraph_style(line);
+                                if matches!(para.kind, Block::Heading(_)) {
+                                    let title = &line[para.indent + para.prefix..];
+                                    paragraph(
+                                        ui,
+                                        super::heading_title(title).unwrap_or(""),
+                                        para.kind,
+                                        style,
+                                        &mut result,
+                                    );
+                                } else {
+                                    paragraph(ui, body, b.kind, style, &mut result);
+                                }
                             });
                         });
                     }

@@ -10,7 +10,9 @@ Magnetite is a memory-frugal productivity app in Rust built on **eframe/egui 0.3
   egui repaints only on input. If you need a timer, return/request a single
   `ctx.request_repaint_after(d)`; never call `request_repaint()` every frame.
 * **No new dependencies** unless absolutely unavoidable (ask the integrator first). Current deps:
-  `eframe` (glow, default_fonts, wayland, x11), `serde`, `serde_json`, `chrono`.
+  `eframe` (glow, default_fonts, wayland, x11), `serde`, `serde_json`, and `chrono`. The editor uses
+  `icu_normalizer` and `unicode-segmentation` for Unicode text. On macOS, `objc2` and
+  `objc2-app-kit` connect the Quit menu item to the window’s save-on-close handling.
 * **Correctness first.** No panics on user data: no `unwrap()` on anything derived from user input
   or files, careful char vs byte indexing (text is UTF-8; egui cursors are *char* indices).
 * Polished UX: consistent spacing, hover tooltips, keyboard support, empty states.

@@ -50,7 +50,7 @@ fn pending_reminder(t: &Task) -> Option<NaiveDateTime> {
     if t.reminder_fired || t.is_done() {
         None
     } else {
-        t.reminder
+        t.snoozed_until.or(t.reminder)
     }
 }
 
@@ -284,9 +284,14 @@ pub fn show(ctx: &egui::Context, st: &mut AppState) {
         st.reminder_alerts.clear();
         return;
     }
-    let Some((id, a)) = action else { return };
+    if let Some((id, action)) = action {
+        apply_alert_action(st, id, action);
+    }
+}
+
+fn apply_alert_action(st: &mut AppState, id: Id, action: AlertAction) {
     st.reminder_alerts.retain(|x| *x != id);
-    match a {
+    match action {
         AlertAction::Done => {
             if st.store.set_status(id, Status::Done) {
                 st.toast_ok("Recurring task: next occurrence scheduled");
@@ -295,7 +300,7 @@ pub fn show(ctx: &egui::Context, st: &mut AppState) {
         AlertAction::Snooze(s) => {
             let at = s.target(st.now);
             if let Some(t) = st.store.task_mut(id) {
-                t.reminder = Some(at);
+                t.snoozed_until = Some(at);
                 t.reminder_fired = false;
             }
             let when = format!("{} {}", widgets::friendly_date(at.date(), st.today), widgets::friendly_time(at.time()));
@@ -446,7 +451,9 @@ pub fn spawn_reaped(cmd: &mut Command) -> std::io::Result<()> {
 // Notification text travels as data to each platform. Both scripts are static.
 const NOTIFY_TITLE: &str = "MAGNETITE_NOTIFICATION_TITLE";
 const NOTIFY_BODY: &str = "MAGNETITE_NOTIFICATION_BODY";
-const MAC_NOTIFICATION: &str = r#"display notification (system attribute "MAGNETITE_NOTIFICATION_BODY") with title "Magnetite" subtitle (system attribute "MAGNETITE_NOTIFICATION_TITLE")"#;
+const MAC_NOTIFICATION: &str = r#"on run argv
+    display notification (item 2 of argv) with title "Magnetite" subtitle (item 1 of argv)
+end run"#;
 
 // PowerShell's registered AppUserModelID lets an unpackaged desktop app show a toast.
 const WINDOWS_NOTIFICATION: &str = r#"
@@ -464,8 +471,8 @@ fn notify_command(platform: Platform, title: &str, body: &str) -> Command {
     let mut cmd = match platform {
         Platform::MacOs => {
             let mut cmd = Command::new("/usr/bin/osascript");
-            cmd.args(["-e", MAC_NOTIFICATION]);
-            cmd
+            cmd.args(["-e", MAC_NOTIFICATION, "--", title, body]);
+            return cmd;
         }
         Platform::Windows => {
             let mut cmd = Command::new("powershell");
@@ -578,15 +585,15 @@ mod tests {
 
     #[test]
     fn notification_commands_keep_text_outside_scripts() {
-        let title = "Bob's lecture";
-        let body = "Due at 9:00";
-        for (platform, script) in [(Platform::MacOs, MAC_NOTIFICATION), (Platform::Windows, WINDOWS_NOTIFICATION)] {
-            let cmd = notify_command(platform, title, body);
-            assert_eq!(cmd.get_args().last().unwrap(), script);
-            let vars = cmd.get_envs().collect::<std::collections::BTreeMap<_, _>>();
-            assert_eq!(vars[std::ffi::OsStr::new(NOTIFY_TITLE)], Some(std::ffi::OsStr::new(title)));
-            assert_eq!(vars[std::ffi::OsStr::new(NOTIFY_BODY)], Some(std::ffi::OsStr::new(body)));
-        }
+        let title = "-Français 日本語 🎉";
+        let body = "Bob's lecture at 9:00";
+        let mac = notify_command(Platform::MacOs, title, body);
+        assert_eq!(mac.get_args().collect::<Vec<_>>(), ["-e", MAC_NOTIFICATION, "--", title, body]);
+        let windows = notify_command(Platform::Windows, title, body);
+        assert_eq!(windows.get_args().last().unwrap(), WINDOWS_NOTIFICATION);
+        let vars = windows.get_envs().collect::<std::collections::BTreeMap<_, _>>();
+        assert_eq!(vars[std::ffi::OsStr::new(NOTIFY_TITLE)], Some(std::ffi::OsStr::new(title)));
+        assert_eq!(vars[std::ffi::OsStr::new(NOTIFY_BODY)], Some(std::ffi::OsStr::new(body)));
         let cmd = notify_command(Platform::Unix, "-x", "a<b");
         assert_eq!(cmd.get_program(), "notify-send");
         assert_eq!(cmd.get_args().collect::<Vec<_>>(), ["-a", "Magnetite", "--", "-x", "a&lt;b"]);
@@ -648,6 +655,42 @@ mod tests {
         let id = st.store.add_task(list, title);
         st.store.task_mut(id).unwrap().reminder = reminder;
         id
+    }
+
+    #[test]
+    fn snooze_survives_restart_without_shifting_the_next_occurrence() {
+        let (mut st, dir) = app_state("recurring-snooze");
+        let today = crate::model::today();
+        st.now = today.and_hms_opt(8, 0, 0).unwrap();
+        let scheduled = st.now;
+        let id = add(&mut st, "Morning class", Some(scheduled));
+        let task = st.store.task_mut(id).unwrap();
+        task.due = Some(today);
+        task.recurrence = Some(crate::model::Recurrence::simple(1, crate::model::RecurUnit::Day));
+        tick(&mut st);
+        apply_alert_action(&mut st, id, AlertAction::Snooze(Snooze::OneHour));
+        assert_eq!(st.store.task(id).unwrap().reminder, Some(scheduled));
+        assert!(st.save_all());
+        let mut reopened = AppState::new(crate::storage::Storage::new(dir.clone()));
+        reopened.settings.notifications = false;
+        reopened.now = scheduled;
+        assert_eq!(tick(&mut reopened), Some(Duration::from_secs(3600)));
+        reopened.now += TimeDelta::hours(1);
+        assert_eq!(tick(&mut reopened), Some(Duration::ZERO));
+        apply_alert_action(&mut reopened, id, AlertAction::Done);
+        assert_eq!(pending_reminder(reopened.store.task(id).unwrap()), Some(scheduled + TimeDelta::days(1)));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn duplicating_an_elapsed_reminder_does_not_trigger_a_missed_alert() {
+        let (mut st, dir) = app_state("duplicate-past");
+        let past = crate::model::now() - TimeDelta::days(2);
+        let id = add(&mut st, "Old class", Some(past));
+        st.store.task_mut(id).unwrap().reminder_fired = true;
+        let copy = st.store.duplicate_task(id).unwrap();
+        assert_eq!(pending_reminder(st.store.task(copy).unwrap()), None);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

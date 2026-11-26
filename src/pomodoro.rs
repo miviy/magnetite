@@ -7,10 +7,10 @@
 //! `None`, so an idle window stays at ~0% CPU.
 //!
 //! All phase logic lives in [`Pomodoro`] methods that take an explicit
-//! `Instant` and `&Settings`, so it is unit-testable without egui.
+//! `SystemTime` and `&Settings`, so it is unit-testable without egui.
 
 use std::f32::consts::{FRAC_PI_2, TAU};
-use std::time::{Duration, Instant};
+use std::time::{Duration, SystemTime};
 
 use chrono::NaiveDate;
 use eframe::egui::{self, Color32, RichText, Sense, Stroke};
@@ -68,8 +68,9 @@ pub enum Event {
 #[derive(Debug, Default)]
 pub struct Pomodoro {
     pub phase: Phase,
+    /// Wall-clock deadline so closing a sleeping laptop counts toward the session.
     /// End of the running phase; `None` while idle or paused.
-    ends_at: Option<Instant>,
+    ends_at: Option<SystemTime>,
     /// Time left while paused.
     paused_left: Option<Duration>,
     /// Full length of the current phase (for the progress ring).
@@ -143,17 +144,17 @@ impl Pomodoro {
     }
 
     /// Time left in the current phase.
-    pub fn remaining(&self, now: Instant) -> Duration {
+    pub fn remaining(&self, now: SystemTime) -> Duration {
         match (self.phase, self.ends_at, self.paused_left) {
             (Phase::Idle, _, _) => Duration::ZERO,
-            (_, Some(end), _) => end.saturating_duration_since(now),
+            (_, Some(end), _) => end.duration_since(now).unwrap_or_default().min(self.phase_len),
             (_, None, Some(left)) => left,
             (_, None, None) => Duration::ZERO,
         }
     }
 
     /// Fraction of the current phase still left, 0..=1.
-    pub fn fraction_left(&self, now: Instant) -> f32 {
+    pub fn fraction_left(&self, now: SystemTime) -> f32 {
         if self.phase_len.is_zero() {
             return 0.0;
         }
@@ -174,7 +175,7 @@ impl Pomodoro {
         self.focus_secs_today / 60
     }
 
-    fn begin(&mut self, phase: Phase, len: Duration, now: Instant) {
+    fn begin(&mut self, phase: Phase, len: Duration, now: SystemTime) {
         self.phase = phase;
         self.phase_len = len;
         self.ends_at = Some(now + len);
@@ -182,7 +183,7 @@ impl Pomodoro {
     }
 
     /// Credit the focused part of an unfinished work phase.
-    fn credit_partial(&mut self, now: Instant) {
+    fn credit_partial(&mut self, now: SystemTime) {
         if self.phase == Phase::Work {
             let done = self.phase_len.saturating_sub(self.remaining(now));
             self.focus_secs_today += done.as_secs();
@@ -190,7 +191,7 @@ impl Pomodoro {
     }
 
     /// Start a focus session (replacing whatever was running).
-    pub fn start_work(&mut self, task: Option<Id>, now: Instant, s: &Settings) {
+    pub fn start_work(&mut self, task: Option<Id>, now: SystemTime, s: &Settings) {
         self.credit_partial(now);
         self.task = task;
         if task.is_some() {
@@ -199,16 +200,16 @@ impl Pomodoro {
         self.begin(Phase::Work, phase_len(Phase::Work, s), now);
     }
 
-    pub fn pause(&mut self, now: Instant) {
+    pub fn pause(&mut self, now: SystemTime) {
         if self.phase == Phase::Idle {
             return;
         }
         if let Some(end) = self.ends_at.take() {
-            self.paused_left = Some(end.saturating_duration_since(now));
+            self.paused_left = Some(end.duration_since(now).unwrap_or_default().min(self.phase_len));
         }
     }
 
-    pub fn resume(&mut self, now: Instant) {
+    pub fn resume(&mut self, now: SystemTime) {
         if self.phase == Phase::Idle {
             return;
         }
@@ -217,7 +218,7 @@ impl Pomodoro {
         }
     }
 
-    pub fn toggle_pause(&mut self, now: Instant) {
+    pub fn toggle_pause(&mut self, now: SystemTime) {
         if self.is_paused() {
             self.resume(now);
         } else {
@@ -227,7 +228,7 @@ impl Pomodoro {
 
     /// Stop and go idle. The focused part of a work phase still counts
     /// towards today's focus time (but not as a completed session).
-    pub fn stop(&mut self, now: Instant) {
+    pub fn stop(&mut self, now: SystemTime) {
         self.credit_partial(now);
         if self.task.is_some() {
             self.last_task = self.task;
@@ -242,7 +243,7 @@ impl Pomodoro {
     /// End the current phase now and move on: work → short break (the
     /// session is not counted, its focused time is), break → next focus
     /// session on the same task.
-    pub fn skip(&mut self, now: Instant, s: &Settings) {
+    pub fn skip(&mut self, now: SystemTime, s: &Settings) {
         match self.phase {
             Phase::Idle => {}
             Phase::Work => {
@@ -258,7 +259,7 @@ impl Pomodoro {
 
     /// Advance the phase machine. Call regularly; returns an event when a
     /// phase ran out. Each phase can only end once, so each event fires once.
-    pub fn advance(&mut self, now: Instant, s: &Settings) -> Option<Event> {
+    pub fn advance(&mut self, now: SystemTime, s: &Settings) -> Option<Event> {
         let end = self.ends_at?;
         if now < end {
             return None;
@@ -301,7 +302,7 @@ impl Pomodoro {
     }
 
     /// When the UI next needs repainting for the countdown, if at all.
-    pub fn next_repaint(&self, now: Instant) -> Option<Duration> {
+    pub fn next_repaint(&self, now: SystemTime) -> Option<Duration> {
         if self.is_running() { Some(until_next_second(self.remaining(now))) } else { None }
     }
 
@@ -320,7 +321,7 @@ impl Pomodoro {
 /// Start a focus session, optionally linked to a task.
 pub fn start(st: &mut AppState, task: Option<Id>) {
     let task = task.filter(|id| st.store.task(*id).is_some());
-    let now = Instant::now();
+    let now = SystemTime::now();
     st.pomodoro.roll_day(st.today);
     st.pomodoro.start_work(task, now, &st.settings);
     let mins = minutes_of(phase_len(Phase::Work, &st.settings));
@@ -337,28 +338,28 @@ pub fn start_for_task(st: &mut AppState, id: Id) {
 }
 
 pub fn pause(st: &mut AppState) {
-    st.pomodoro.pause(Instant::now());
+    st.pomodoro.pause(SystemTime::now());
 }
 
 pub fn resume(st: &mut AppState) {
-    st.pomodoro.resume(Instant::now());
+    st.pomodoro.resume(SystemTime::now());
 }
 
 /// End the current phase now and move to the next one.
 pub fn skip(st: &mut AppState) {
     st.pomodoro.roll_day(st.today);
-    st.pomodoro.skip(Instant::now(), &st.settings);
+    st.pomodoro.skip(SystemTime::now(), &st.settings);
 }
 
 /// Stop the timer (go idle).
 pub fn stop(st: &mut AppState) {
     st.pomodoro.roll_day(st.today);
-    st.pomodoro.stop(Instant::now());
+    st.pomodoro.stop(SystemTime::now());
 }
 
 /// Advance the timer; return time until the next visible change.
 pub fn tick(st: &mut AppState) -> Option<Duration> {
-    let now = Instant::now();
+    let now = SystemTime::now();
     st.pomodoro.roll_day(st.today);
     if let Some(ev) = st.pomodoro.advance(now, &st.settings) {
         handle_event(st, ev);
@@ -517,7 +518,7 @@ fn idle_menu(ui: &mut egui::Ui, st: &mut AppState, pal: &theme::Palette) {
 }
 
 fn running_widget(ui: &mut egui::Ui, st: &mut AppState, pal: &theme::Palette) {
-    let now = Instant::now();
+    let now = SystemTime::now();
     let p = &st.pomodoro;
     let phase = p.phase;
     let paused = p.is_paused();
@@ -605,14 +606,14 @@ mod tests {
         let p = Pomodoro::default();
         assert_eq!(p.phase, Phase::Idle);
         assert!(!p.is_active() && !p.is_running() && !p.is_paused());
-        assert_eq!(p.next_repaint(Instant::now()), None);
-        assert_eq!(p.remaining(Instant::now()), Duration::ZERO);
+        assert_eq!(p.next_repaint(SystemTime::now()), None);
+        assert_eq!(p.remaining(SystemTime::now()), Duration::ZERO);
     }
 
     #[test]
     fn work_completes_once_then_short_break() {
         let s = settings();
-        let t0 = Instant::now();
+        let t0 = SystemTime::now();
         let mut p = Pomodoro::default();
         p.start_work(Some(7), t0, &s);
         assert!(p.is_running());
@@ -637,7 +638,7 @@ mod tests {
     #[test]
     fn break_starts_from_now_after_sleep() {
         let s = settings();
-        let t0 = Instant::now();
+        let t0 = SystemTime::now();
         let mut p = Pomodoro::default();
         p.start_work(None, t0, &s);
         let late = t0 + mins(90);
@@ -648,7 +649,7 @@ mod tests {
     #[test]
     fn long_break_every_n_sessions() {
         let s = settings();
-        let mut t = Instant::now();
+        let mut t = SystemTime::now();
         let mut p = Pomodoro::default();
         let mut breaks = Vec::new();
         for _ in 0..8 {
@@ -669,7 +670,7 @@ mod tests {
     #[test]
     fn long_every_zero_disables_long_breaks() {
         let s = Settings { pomodoro_long_every: 0, ..settings() };
-        let mut t = Instant::now();
+        let mut t = SystemTime::now();
         let mut p = Pomodoro::default();
         for _ in 0..6 {
             p.start_work(None, t, &s);
@@ -682,7 +683,7 @@ mod tests {
     #[test]
     fn pause_and_resume_preserve_remaining() {
         let s = settings();
-        let t0 = Instant::now();
+        let t0 = SystemTime::now();
         let mut p = Pomodoro::default();
         p.start_work(None, t0, &s);
         p.pause(t0 + mins(5));
@@ -701,7 +702,7 @@ mod tests {
     #[test]
     fn pause_resume_are_idempotent_and_safe_when_idle() {
         let s = settings();
-        let t0 = Instant::now();
+        let t0 = SystemTime::now();
         let mut p = Pomodoro::default();
         p.pause(t0);
         p.resume(t0);
@@ -718,7 +719,7 @@ mod tests {
     #[test]
     fn skip_work_goes_to_break_without_counting_session() {
         let s = settings();
-        let t0 = Instant::now();
+        let t0 = SystemTime::now();
         let mut p = Pomodoro::default();
         p.start_work(Some(3), t0, &s);
         p.skip(t0 + mins(10), &s);
@@ -736,7 +737,7 @@ mod tests {
     #[test]
     fn stop_credits_partial_focus_and_goes_idle() {
         let s = settings();
-        let t0 = Instant::now();
+        let t0 = SystemTime::now();
         let mut p = Pomodoro::default();
         p.start_work(Some(9), t0, &s);
         p.stop(t0 + mins(12));
@@ -755,7 +756,7 @@ mod tests {
     #[test]
     fn restart_while_running_credits_previous_work() {
         let s = settings();
-        let t0 = Instant::now();
+        let t0 = SystemTime::now();
         let mut p = Pomodoro::default();
         p.start_work(Some(1), t0, &s);
         p.start_work(Some(2), t0 + mins(7), &s);
@@ -767,7 +768,7 @@ mod tests {
     #[test]
     fn day_rollover_resets_counters() {
         let s = settings();
-        let t0 = Instant::now();
+        let t0 = SystemTime::now();
         let d1 = NaiveDate::from_ymd_opt(2026, 11, 20).unwrap();
         let d2 = d1.succ_opt().unwrap();
         let mut p = Pomodoro::default();
@@ -817,7 +818,7 @@ mod tests {
     #[test]
     fn progress_fraction() {
         let s = settings();
-        let t0 = Instant::now();
+        let t0 = SystemTime::now();
         let mut p = Pomodoro::default();
         assert_eq!(p.fraction_left(t0), 0.0);
         p.start_work(None, t0, &s);

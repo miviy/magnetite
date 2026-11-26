@@ -42,7 +42,7 @@ use std::sync::Arc;
 use chrono::{Datelike, Days, Months, NaiveDate, NaiveDateTime, NaiveTime, TimeDelta, Timelike, Weekday};
 use eframe::egui::{self, Align, Key, Layout, RichText};
 
-use crate::model::{Id, Priority, RecurUnit, Recurrence, Task, TaskStore};
+use crate::model::{tag_eq, Id, Priority, RecurUnit, Recurrence, Task, TaskStore};
 use crate::state::{AppState, Selection, Smart};
 use crate::theme;
 use crate::widgets;
@@ -101,7 +101,7 @@ struct Tok<'a> {
     raw: &'a str,
     /// The whole token as typed (including quotes / `@`).
     full: &'a str,
-    /// Lower-cased, trailing `,;.` removed (only meaningful for words).
+    /// Lower-cased with trailing sentence punctuation removed (only meaningful for words).
     low: String,
     kind: Kind,
     used: bool,
@@ -116,11 +116,9 @@ impl<'a> Tok<'a> {
 
 /// Lower-case and drop trailing sentence punctuation for matching.
 fn norm(raw: &str) -> String {
-    let mut s = raw.to_lowercase();
-    while s.len() > 1 && s.ends_with([',', ';', '.']) {
-        s.pop();
-    }
-    s
+    let word = raw.trim_end_matches(TRAILING_PUNCT);
+    // Punctuation-only tokens include the priority markers !, !! and !!!.
+    if word.is_empty() { raw.to_lowercase() } else { word.to_lowercase() }
 }
 
 fn tokenize(input: &str) -> Vec<Tok<'_>> {
@@ -594,11 +592,6 @@ fn is_separator(s: &str) -> bool {
     !s.is_empty() && s.chars().all(|c| matches!(c, '-' | '\u{2013}' | '\u{2014}' | ',' | ';' | ':' | '|' | '/' | '\u{b7}' | '\u{2022}'))
 }
 
-/// Unicode-aware case-insensitive equality.
-fn eq_ci(a: &str, b: &str) -> bool {
-    a.chars().flat_map(char::to_lowercase).eq(b.chars().flat_map(char::to_lowercase))
-}
-
 // ===========================================================================
 // Parser
 // ===========================================================================
@@ -715,7 +708,7 @@ impl Parser<'_> {
         if let Some(sym) = self.symbol_at(i) {
             return match sym {
                 Sym::Tag(t) => {
-                    if !self.out.tags.iter().any(|x| eq_ci(x, &t)) {
+                    if !self.out.tags.iter().any(|x| tag_eq(x, &t)) {
                         self.out.tags.push(t);
                     }
                     1
@@ -783,6 +776,9 @@ impl Parser<'_> {
                 return j - i + n;
             }
             if let Some((when, n)) = self.date_at(j) {
+                if i == j && self.date_in_title(i, n) {
+                    return 0;
+                }
                 return if self.accept(when) { j - i + n } else { 0 };
             }
         }
@@ -989,7 +985,7 @@ impl Parser<'_> {
             _ => {}
         }
         if let Some((wd, abbr)) = weekday_from(w0) {
-            if abbr && (self.is_shouting(i) || !self.ambiguous_weekday_ok(i)) {
+            if abbr && (self.is_shouting(i) || matches!(w0, "sun" | "sat") && !self.date_word_context(i)) {
                 return None;
             }
             return date(upcoming(today, wd), 1);
@@ -1020,14 +1016,35 @@ impl Parser<'_> {
         None
     }
 
+    // Preserve e.g. "USA Today article" and "Friday Night Lights". A connector
+    // ("by Friday"), a following time, or a trailing day still sets a deadline.
+    fn date_in_title(&self, i: usize, words: usize) -> bool {
+        if i == 0 || self.is_lower(i) {
+            return false;
+        }
+        let day = self.w(i);
+        if day == "day" && words == 3 {
+            return self.w(i - 1) == "the" && !self.is_lower(i + 1);
+        }
+        if day == "tomorrow" && i >= 3 && self.w(i - 3) == "the"
+            && self.w(i - 2) == "day" && self.w(i - 1) == "after" && !self.is_lower(i - 1) {
+            return true;
+        }
+        if !matches!(day, "today" | "tomorrow" | "tonight") && weekday_from(day).is_none() {
+            return false;
+        }
+        if matches!(self.w(i + 1), "morning" | "afternoon" | "evening" | "night")
+            && !self.is_lower(i + 1) && self.toks.get(i + 2).is_some_and(|t| t.raw.starts_with(char::is_uppercase)) {
+            return true;
+        }
+        !self.date_word_context(i)
+    }
+
     /// "sun" and "sat" are also ordinary English words ("sun cream", "sat
     /// down"). They only count as weekdays after a connector ("on sat"), or
     /// when followed by nothing or by something that is itself syntax
     /// ("sat 5pm", "sun #home"), and never right after an article ("the sun").
-    fn ambiguous_weekday_ok(&self, i: usize) -> bool {
-        if !matches!(self.w(i), "sun" | "sat") {
-            return true;
-        }
+    fn date_word_context(&self, i: usize) -> bool {
         let prev = i.checked_sub(1).map_or("", |k| self.w(k));
         if matches!(prev, "the" | "a" | "an" | "of" | "my" | "your" | "our" | "his" | "her" | "their" | "its") {
             return false;
@@ -1449,11 +1466,8 @@ fn resolve_reminder(
         _ if explicit && p.due.is_none() => st.now.checked_add_signed(delta),
         Some(d) => {
             let due_dt = d.and_time(due_time.unwrap_or_else(|| hm(9, 0)));
-            // An implicit default reminder for something already overdue is noise.
-            if !explicit && due_dt <= st.now {
-                return None;
-            }
-            due_dt.checked_sub_signed(delta)
+            // A default offset may already have elapsed even for a future due time.
+            due_dt.checked_sub_signed(delta).filter(|at| explicit || *at > st.now)
         }
         None => None,
     }
@@ -1485,7 +1499,7 @@ pub fn apply(st: &mut AppState, parsed: Parsed) -> Id {
     t.recurrence = parsed.recurrence;
     t.estimate_min = parsed.estimate_min;
     for tag in &parsed.tags {
-        if !t.tags.iter().any(|x| eq_ci(x, tag)) {
+        if !t.tags.iter().any(|x| tag_eq(x, tag)) {
             t.tags.push(tag.clone());
         }
     }
@@ -1495,7 +1509,7 @@ pub fn apply(st: &mut AppState, parsed: Parsed) -> Id {
     match &st.selection {
         Selection::Smart(Smart::Important) => t.important = true,
         Selection::Tag(tag) => {
-            if !t.tags.iter().any(|x| eq_ci(x, tag)) {
+            if !t.tags.iter().any(|x| tag_eq(x, tag)) {
                 t.tags.push(tag.clone());
             }
         }
@@ -1692,7 +1706,7 @@ fn preview_row(ui: &mut egui::Ui, st: &AppState, p: &Parsed) {
             widgets::pill(ui, &format!("#{tag}"), pal.accent);
         }
         if let Selection::Tag(tag) = &st.selection {
-            if !p.tags.iter().any(|x| eq_ci(x, tag)) {
+            if !p.tags.iter().any(|x| tag_eq(x, tag)) {
                 widgets::pill(ui, &format!("#{tag}"), pal.accent).on_hover_text("Added from the current tag view");
             }
         }
@@ -2291,6 +2305,21 @@ mod tests {
     }
 
     #[test]
+    fn dates_inside_names_and_sentence_punctuation() {
+        for title in ["Read Monday Night Football article", "Watch Friday Night Lights",
+            "Read USA Today article", "Read Tomorrow Never Dies", "Watch The Day After Tomorrow",
+            "Practice Sunday school songs"] {
+            let parsed = p(title);
+            assert_eq!((parsed.title.as_str(), parsed.due), (title, None));
+        }
+        assert_eq!(due("Read Friday Night Lights by Monday!"), Some(d(2026, 11, 23)));
+        assert_eq!(due("Finish essay tomorrow!"), Some(d(2026, 11, 21)));
+        assert_eq!(p("Call mom at 5pm!").due_time, Some(t(17, 0)));
+        assert_eq!(due("Study on dec 5?"), Some(d(2026, 12, 5)));
+        assert_eq!(p("important !!!").priority, Some(Priority::High));
+    }
+
+    #[test]
     fn sun_and_sat_are_words_too() {
         let r = p("Buy sun cream");
         assert_eq!((r.title.as_str(), r.due), ("Buy sun cream", None));
@@ -2493,6 +2522,8 @@ mod tests {
         assert_eq!(st.store.task(id).unwrap().reminder, None);
         let id = apply(&mut st, p("x today 8am"));
         assert_eq!(st.store.task(id).unwrap().reminder, None, "no implicit reminder for overdue tasks");
+        let id = apply(&mut st, p("x today 10:05am"));
+        assert_eq!(st.store.task(id).unwrap().reminder, None, "the default 09:50 reminder has passed");
         let _ = std::fs::remove_dir_all(dir);
     }
 
@@ -2513,6 +2544,12 @@ mod tests {
         let id = apply(&mut st, p("Plain"));
         assert!(st.store.task(id).unwrap().important);
 
+        st.selection = Selection::Tag("Économie".into());
+        let original = apply(&mut st, p("First"));
+        let second = apply(&mut st, p("Essay #économie"));
+        assert!(st.in_selection(st.store.task(original).unwrap()));
+        assert!(st.in_selection(st.store.task(second).unwrap()));
+        assert_eq!(st.store.all_tags().iter().filter(|s| tag_eq(s, "Économie")).count(), 1);
         st.selection = Selection::Tag("Physics".into());
         let id = apply(&mut st, p("Plain #physics"));
         assert_eq!(st.store.task(id).unwrap().tags, vec!["physics"], "no duplicate tag");

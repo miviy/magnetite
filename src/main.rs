@@ -53,12 +53,12 @@ fn main() -> eframe::Result {
             }
         }
     }
+    let desktop_launch = data_dir.is_none() && !std::io::IsTerminal::is_terminal(&std::io::stderr());
     let root = data_dir.unwrap_or_else(storage::resolve_data_dir);
 
     // Keep the lock alive for the window's lifetime. A second instance pointing
     // at this same folder would otherwise autosave an older task snapshot.
-    let _data_lock = storage::lock_data_dir(&root)
-        .map_err(|error| eframe::Error::AppCreation(error.into()))?;
+    let data_lock = storage::lock_data_dir(&root);
 
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
@@ -79,7 +79,56 @@ fn main() -> eframe::Result {
         ..Default::default()
     };
 
-    eframe::run_native("Magnetite", options, Box::new(move |cc| Ok(Box::new(app::MagnetiteApp::new(cc, root)))))
+    let _data_lock = match data_lock {
+        Ok(lock) => lock,
+        Err(error) if !desktop_launch => return Err(eframe::Error::AppCreation(error.into())),
+        Err(error) => {
+            eprintln!("Could not open {}: {error}", root.display());
+            let message = if error.kind() == std::io::ErrorKind::WouldBlock {
+                format!("{} is already open in another Magnetite window.", root.display())
+            } else {
+                format!("Could not open {}.\n{error}\nReconnect the drive or check the folder permissions, then reopen Magnetite.", root.display())
+            };
+            return eframe::run_native("Magnetite", options, Box::new(move |_| Ok(Box::new(StartupError(message)))));
+        }
+    };
+    eframe::run_native("Magnetite", options, Box::new(move |cc| {
+        #[cfg(target_os = "macos")]
+        route_quit_through_window();
+        Ok(Box::new(app::MagnetiteApp::new(cc, root)))
+    }))
+}
+
+struct StartupError(String);
+
+impl eframe::App for StartupError {
+    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        egui::CentralPanel::default().show(ui, |ui| {
+            ui.heading("Data folder unavailable");
+            ui.label(&self.0);
+            if ui.button("Close").clicked() {
+                ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
+            }
+        });
+    }
+}
+
+/// The default Quit item calls terminate: directly, bypassing the window's
+/// close-request event and its chance to keep unsaved work on screen.
+#[cfg(target_os = "macos")]
+fn route_quit_through_window() {
+    use objc2::{sel, MainThreadMarker};
+    use objc2_app_kit::NSApplication;
+    let Some(main_thread) = MainThreadMarker::new() else { return };
+    let app = NSApplication::sharedApplication(main_thread);
+    let Some(menu) = app.mainMenu().and_then(|bar| bar.itemAtIndex(0)).and_then(|item| item.submenu()) else { return };
+    for item in menu.itemArray().iter() {
+        if item.action() == Some(sel!(terminate:)) {
+            // SAFETY: both actions have AppKit's one-sender IBAction signature.
+            // The native responder chain routes performClose: to the window.
+            unsafe { item.setAction(Some(sel!(performClose:))) };
+        }
+    }
 }
 
 /// 64x64 RGBA icon drawn in code: an accent-coloured rounded square with a

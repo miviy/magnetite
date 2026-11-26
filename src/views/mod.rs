@@ -111,9 +111,7 @@ pub fn task_context_menu(ui: &mut egui::Ui, st: &mut AppState, id: Id) {
         egui::ScrollArea::vertical().max_height(300.0).show(ui, |ui| {
             for (lid, name) in lists {
                 if ui.add_enabled(lid != cur_list, egui::Button::new(name)).clicked() {
-                    if let Some(t) = st.store.task_mut(id) {
-                        t.list = lid;
-                    }
+                    st.store.move_to_list(id, lid);
                     ui.close();
                 }
             }
