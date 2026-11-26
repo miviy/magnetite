@@ -265,18 +265,24 @@ impl NoteStore {
                 if !std::str::from_utf8(&bytes).is_ok_and(|disk| hash_str(disk) == note.saved_hash || disk == note.text) {
                     let name = format!("{} (external edit)", note.title());
                     let rel = self.unique_rel(parent_rel(&note.rel), &name, Some(NOTE_EXT))?;
-                    atomic_write(&self.abs(&rel)?, &bytes)?;
-                    backup = Some(rel);
+                    let backup_path = self.abs(&rel)?;
+                    atomic_write(&backup_path, &bytes)?;
+                    backup = Some((rel, backup_path));
                 }
             }
             Err(e) if e.kind() == io::ErrorKind::NotFound => {}
             Err(e) => return Err(e),
         }
-        atomic_write(&path, note.text.as_bytes())?;
+        if let Err(error) = atomic_write(&path, note.text.as_bytes()) {
+            if let Some((_, backup_path)) = backup {
+                let _ = fs::remove_file(backup_path);
+            }
+            return Err(error);
+        }
         note.saved_hash = hash;
         note.last_edit = None;
         note.disk_mtime = self.mtime(&note.rel);
-        Ok(backup)
+        Ok(backup.map(|(rel, _)| rel))
     }
 
     /// Rename a note or folder in place. `new_name` is a display name (the

@@ -163,6 +163,18 @@ fn consume(ui: &egui::Ui, modifiers: Modifiers, key: Key) -> bool {
     ui.input_mut(|i| i.consume_key(modifiers, key))
 }
 
+fn may_change_text_or_selection(event: &egui::Event) -> bool {
+    use egui::Event;
+    matches!(
+        event,
+        Event::Key { pressed: true, .. }
+            | Event::Text(_)
+            | Event::Paste(_)
+            | Event::Cut
+            | Event::PointerButton { pressed: true, .. }
+    )
+}
+
 /// TextEdit owns the caret. If a cursor move or edit and a list command arrive
 /// together, let TextEdit apply the earlier events before running the command.
 fn order_list_input(ui: &egui::Ui, deferred: &mut Vec<egui::Event>) {
@@ -181,14 +193,7 @@ fn order_list_input(ui: &egui::Ui, deferred: &mut Vec<egui::Event>) {
                 *deferred = input.events.split_off(index);
                 break;
             }
-            earlier_edit |= matches!(
-                event,
-                Event::Key { pressed: true, .. }
-                    | Event::Text(_)
-                    | Event::Paste(_)
-                    | Event::Cut
-                    | Event::PointerButton { pressed: true, .. }
-            );
+            earlier_edit |= may_change_text_or_selection(event);
         }
     });
     if !deferred.is_empty() {
@@ -290,6 +295,9 @@ pub fn show(
                                         [commands::byte_range(&note.text, ed.selection.clone())];
                                     *url = format!("[{selected}]({url})");
                                 }
+                            }
+                            if may_change_text_or_selection(event) {
+                                break;
                             }
                         }
                     });
@@ -590,6 +598,23 @@ mod tests {
             m,
         );
         assert_eq!(h.note.text, "~~word~~");
+    }
+
+    #[test]
+    fn paste_wraps_only_when_the_frame_selection_is_current() {
+        let url = "https://example.com";
+        let mut h = Harness::new("label");
+        h.key(Modifiers::COMMAND, Key::A);
+        h.frame(vec![Event::Paste(url.into())], Modifiers::NONE);
+        assert_eq!(h.note.text, format!("[label]({url})"));
+
+        let mut h = Harness::new("label");
+        h.key(Modifiers::COMMAND, Key::A);
+        h.frame(
+            vec![Event::Text("new ".into()), Event::Paste(url.into())],
+            Modifiers::NONE,
+        );
+        assert_eq!(h.note.text, format!("new {url}"));
     }
 
     #[test]

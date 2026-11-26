@@ -104,12 +104,18 @@ pub fn lock_data_dir(root: &Path) -> io::Result<File> {
 /// then rename over the target. A crash mid-write never leaves a truncated
 /// file behind. Parent directories are created as needed.
 pub fn atomic_write(path: &Path, bytes: &[u8]) -> io::Result<()> {
-    atomic_replace(path, |writer| writer.write_all(bytes))
+    atomic_replace(path, Commit::Replace, |writer| writer.write_all(bytes))
+}
+
+#[derive(Clone, Copy)]
+enum Commit {
+    Replace,
+    Create,
 }
 
 /// Build the replacement beside its destination. Each writer owns a distinct
 /// temporary file, so interrupted or simultaneous writes cannot share a buffer.
-fn atomic_replace<T>(path: &Path, write: impl FnOnce(&mut BufWriter<File>) -> io::Result<T>) -> io::Result<T> {
+fn atomic_replace<T>(path: &Path, commit: Commit, write: impl FnOnce(&mut BufWriter<File>) -> io::Result<T>) -> io::Result<T> {
     static NEXT: AtomicU64 = AtomicU64::new(0);
     let parent = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
     fs::create_dir_all(parent)?;
@@ -128,10 +134,16 @@ fn atomic_replace<T>(path: &Path, write: impl FnOnce(&mut BufWriter<File>) -> io
         writer.flush()?;
         writer.get_ref().sync_all()?;
         drop(writer);
-        fs::rename(&tmp, path)?;
+        match commit {
+            Commit::Replace => fs::rename(&tmp, path)?,
+            // A hard link publishes the complete file only if the name is free.
+            Commit::Create => fs::hard_link(&tmp, path)?,
+        }
         Ok(result)
     })();
-    if result.is_err() { let _ = fs::remove_file(&tmp); }
+    if result.is_err() || matches!(commit, Commit::Create) {
+        let _ = fs::remove_file(&tmp);
+    }
     result
 }
 
@@ -260,12 +272,21 @@ impl Storage {
     }
 
     pub fn save_settings(&self, s: &Settings) -> io::Result<()> {
-        if self.settings_file_unreadable.get() && self.settings_path().try_exists()? {
-            return Err(io::Error::other("Move the unreadable settings.json to a backup before saving settings."));
-        }
-        self.settings_file_unreadable.set(false);
+        let path = self.settings_path();
         let bytes = serde_json::to_vec_pretty(s).map_err(io::Error::other)?;
-        atomic_write(&self.settings_path(), &bytes)
+        if self.settings_file_unreadable.get() {
+            atomic_replace(&path, Commit::Create, |out| out.write_all(&bytes)).map_err(|error| {
+                if error.kind() == io::ErrorKind::AlreadyExists {
+                    io::Error::new(error.kind(), "Move the unreadable settings.json to a backup before saving settings.")
+                } else {
+                    error
+                }
+            })?;
+            self.settings_file_unreadable.set(false);
+            Ok(())
+        } else {
+            atomic_write(&path, &bytes)
+        }
     }
 
     /// Atomically archive a batch. Retrying after a crash between saving the
@@ -274,7 +295,7 @@ impl Storage {
         if tasks.is_empty() { return Ok(()); }
         let mut pending: std::collections::HashMap<_, _> = tasks.iter().map(|t| (t.id, t)).collect();
         let path = self.archive_path();
-        atomic_replace(&path, |out| {
+        atomic_replace(&path, Commit::Replace, |out| {
             self.archive_lines(|line| {
                 if let Ok(task) = serde_json::from_slice::<Task>(line) {
                     if pending.get(&task.id) == Some(&&task) {
@@ -322,7 +343,7 @@ impl Storage {
     pub fn remove_from_archive(&self, original: &Task) -> io::Result<()> {
         let path = self.archive_path();
         if !path.try_exists()? { return Ok(()); }
-        atomic_replace(&path, |out| {
+        atomic_replace(&path, Commit::Replace, |out| {
             self.archive_lines(|line| {
                 match serde_json::from_slice::<Task>(line) {
                     Ok(task) if task == *original => {}
@@ -462,6 +483,28 @@ mod tests {
         fs::create_dir(storage.settings_path()).unwrap();
         assert!(storage.load_settings().1.is_some());
         assert!(storage.save_settings(&s).is_err());
+        fs::remove_dir(storage.settings_path()).unwrap();
+        fs::write(storage.settings_path(), b"restored original").unwrap();
+        assert!(storage.save_settings(&s).is_err());
+        assert_eq!(fs::read(storage.settings_path()).unwrap(), b"restored original");
+        fs::remove_file(storage.settings_path()).unwrap();
+        storage.save_settings(&s).unwrap();
+        storage.save_settings(&Settings { auto_archive_days: 7, ..s }).unwrap();
+        assert_eq!(storage.load_settings().0.auto_archive_days, 7);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn create_commit_preserves_a_destination_restored_during_the_write() {
+        let dir = tmpdir("settings-commit");
+        let path = dir.join(SETTINGS_FILE);
+        let error = atomic_replace(&path, Commit::Create, |out| {
+            out.write_all(b"recovered settings")?;
+            fs::write(&path, b"restored original")
+        }).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::AlreadyExists);
+        assert_eq!(fs::read(&path).unwrap(), b"restored original");
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
         fs::remove_dir_all(dir).unwrap();
     }
 
