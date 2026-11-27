@@ -266,7 +266,7 @@ impl MagnetiteApp {
         let st = &mut self.st;
         ui.add_space(6.0);
         ui.horizontal(|ui| {
-            let w = (ui.available_width() - 8.0) / 2.0;
+            let w = (ui.available_width() - ui.spacing().item_spacing.x) / 2.0;
             for (sec, label) in [(Section::Tasks, "✔  Tasks"), (Section::Notes, "📝  Notes")] {
                 let sel = st.section == sec;
                 let b = egui::Button::selectable(sel, RichText::new(label).strong()).min_size(egui::vec2(w, 28.0));
@@ -656,9 +656,16 @@ impl MagnetiteApp {
                 .resizable(true)
                 .default_size(preferred)
                 .size_range(160.0..=sidebar_limit)
-                .show(ui, |ui| self.sidebar(ui));
+                .show(ui, |ui| {
+                    // The divider owns this space. Keep child layout and rounding
+                    // from feeding a wider content rectangle back into PanelState.
+                    let (_, bounds) = ui.allocate_space(ui.available_size());
+                    let mut content = ui.new_child(egui::UiBuilder::new().max_rect(bounds));
+                    content.shrink_clip_rect(bounds);
+                    self.sidebar(&mut content);
+                });
             let w = r.response.rect.width();
-            if (w - preferred).abs() > 2.0 && !ui.input(|i| i.pointer.any_down()) {
+            if w.round() != preferred.round() && ui.input(|i| i.pointer.primary_released()) {
                 self.st.settings.sidebar_width = w.round();
                 self.st.settings_dirty = true;
             }
@@ -1048,6 +1055,54 @@ mod layout_tests {
             let rect = find(&clipped.shape, title)?.intersect(clipped.clip_rect);
             rect.is_positive().then(|| rect.center())
         }).unwrap_or_else(|| panic!("No visible label {title:?}"))
+    }
+
+    #[test]
+    fn tasks_sidebar_keeps_its_width_until_the_divider_is_dragged() {
+        let root = std::env::temp_dir().join(format!("magnetite-sidebar-width-{}", std::process::id()));
+        let ctx = egui::Context::default();
+        let mut app = MagnetiteApp::new(&eframe::CreationContext::_new_kittest(ctx.clone()), root.clone());
+        let mut frame = eframe::Frame::_new_kittest();
+        let folder = app.st.store.add_folder("Classes");
+        for i in 0..30 {
+            app.st.store.add_list(&format!("Class {i} with a long name"), Some(folder));
+        }
+        app.st.section = Section::Notes;
+        let preferred = 231.0;
+        app.st.settings.sidebar_width = preferred;
+
+        let mut run = |app: &mut MagnetiteApp, events| {
+            let raw = RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(1100.0, 640.0))),
+                events,
+                ..Default::default()
+            };
+            ctx.run_ui(raw, |ui| app.ui(ui, &mut frame))
+        };
+        let pointer = |pos, pressed| Event::PointerButton { pos, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE };
+        run(&mut app, vec![]);
+        let output = run(&mut app, vec![]);
+        let tasks = label_center(&output, "✔  Tasks");
+        run(&mut app, vec![Event::PointerMoved(tasks), pointer(tasks, true)]);
+        run(&mut app, vec![pointer(tasks, false)]);
+        assert_eq!(app.st.section, Section::Tasks);
+
+        let sidebar = || egui::containers::panel::PanelState::load(&ctx, Id::new("sidebar")).unwrap().outer_rect;
+        for _ in 0..60 {
+            run(&mut app, vec![]);
+            assert!((sidebar().width() - preferred).abs() < 0.1, "sidebar grew to {}", sidebar().width());
+            assert_eq!(app.st.settings.sidebar_width, preferred);
+        }
+
+        let divider = sidebar().right_center();
+        let wider = divider + egui::vec2(46.0, 0.0);
+        run(&mut app, vec![Event::PointerMoved(divider), pointer(divider, true)]);
+        run(&mut app, vec![Event::PointerMoved(wider)]);
+        run(&mut app, vec![pointer(wider, false)]);
+        for _ in 0..5 { run(&mut app, vec![]); }
+        assert!((sidebar().width() - preferred - 46.0).abs() < 1.0);
+        assert_eq!(app.st.settings.sidebar_width, sidebar().width().round());
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
