@@ -19,18 +19,47 @@ use std::sync::Arc;
 use chrono::NaiveDateTime;
 use eframe::egui::{self, Align, Layout, RichText};
 
-use crate::model::{Id, List, Priority, Settings, Status, Task, TaskStore, ThemeChoice, LIST_COLORS};
+use crate::model::{Id, List, Priority, Settings, Status, Task, TaskStore};
 use crate::state::AppState;
 use crate::storage::{self, Storage};
 use crate::theme::{self, Palette};
 use crate::widgets;
+
+mod preferences;
+#[cfg(test)]
+mod tests_window;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum SettingsTab {
+    #[default]
+    General,
+    Tasks,
+    Notes,
+    Focus,
+    Advanced,
+}
+
+impl SettingsTab {
+    const TABS: [(Self, &'static str); 5] = [
+        (Self::General, "General"),
+        (Self::Tasks, "Tasks"),
+        (Self::Notes, "Notes"),
+        (Self::Focus, "Focus"),
+        (Self::Advanced, "Advanced"),
+    ];
+}
+
+pub fn open_focus(st: &mut AppState) {
+    st.settings_tab = SettingsTab::Focus;
+    st.show_settings = true;
+}
 
 /// Most recent archived tasks listed in the archive viewer.
 const ARCHIVE_SHOWN: usize = 200;
 /// Choices offered for the default reminder (minutes before a timed due date).
 const REMINDER_CHOICES: [u32; 5] = [5, 10, 15, 30, 60];
 
-const OPEN_FLAG_ID: &str = "tempo.settings.open";
+const OPEN_TAB_ID: &str = "tempo.settings.open";
 const ARCHIVE_ID: &str = "tempo.settings.archive";
 const DIR_INPUT_ID: &str = "tempo.settings.dir_input";
 const ZOOM_ID: &str = "tempo.settings.zoom_pending";
@@ -65,6 +94,7 @@ struct Pending {
     open_folder: bool,
     copy_path: bool,
     apply_dir: Option<String>,
+    reset_dir: bool,
     export: bool,
     test_notification: bool,
     toggle_archive: bool,
@@ -78,42 +108,71 @@ pub fn show(ctx: &egui::Context, st: &mut AppState) {
         forget_temp_state(ctx);
         return;
     }
-    if ctx.data(|d| d.get_temp::<bool>(temp_id(OPEN_FLAG_ID)).is_none()) {
-        ctx.data_mut(|d| d.insert_temp(temp_id(OPEN_FLAG_ID), true));
+    let previous_tab = ctx.data(|d| d.get_temp::<SettingsTab>(temp_id(OPEN_TAB_ID)));
+    if previous_tab.is_none() {
+        ctx.memory_mut(|m| {
+            if let Some(id) = m.focused() { m.surrender_focus(id); }
+        });
     }
 
-    let orig = st.settings.clone();
-    let mut s = orig.clone();
+    let mut s = st.settings.clone();
     let mut pending = Pending::default();
-    let archive = ctx.data(|d| d.get_temp::<Arc<ArchiveView>>(temp_id(ARCHIVE_ID)));
     let mut open = true;
-    {
-        let view: &AppState = st;
-        egui::Window::new("Settings")
-            .open(&mut open)
-            .default_width(460.0)
-            .default_height(580.0)
-            .min_width(380.0)
-            .collapsible(false)
-            .vscroll(true)
-            .pivot(egui::Align2::CENTER_CENTER)
-            .default_pos(ctx.content_rect().center())
-            .show(ctx, |ui| {
-                let pal = theme::palette(ui, &view.settings);
-                ui.spacing_mut().item_spacing.y = 6.0;
-                appearance(ui, &mut s, &pal);
-                tasks_section(ui, &mut s, &pal);
-                editor_section(ui, &mut s);
-                focus_section(ui, &mut s);
-                notifications_section(ui, &mut s, &pal, &mut pending);
-                data_section(ui, view, &pal, archive.as_deref(), &mut pending);
-                about_section(ui, view, &pal, &mut pending);
+    let mut tab = st.settings_tab;
+    egui::Window::new("Settings")
+        .open(&mut open)
+        .default_size([480.0, 405.0])
+        .min_size([265.0, 120.0])
+        .collapsible(false)
+        .pivot(egui::Align2::CENTER_CENTER)
+        .default_pos(ctx.content_rect().center())
+        .show(ctx, |ui| {
+            let pal = theme::palette(ui, &s);
+            ui.horizontal_wrapped(|ui| {
+                for (page, label) in SettingsTab::TABS {
+                    ui.selectable_value(&mut tab, page, label);
+                }
             });
+            ui.separator();
+            egui::ScrollArea::vertical().id_salt(tab).auto_shrink([false, false]).show(ui, |ui| {
+                ui.spacing_mut().item_spacing.y = 7.0;
+                let defaults = Settings::default();
+                match tab {
+                    SettingsTab::General => {
+                        preferences::general(ui, &mut s, &defaults);
+                        if ui.button("Keyboard shortcuts").clicked() { pending.shortcuts = true; }
+                    }
+                    SettingsTab::Tasks => preferences::tasks(ui, &mut s, &defaults),
+                    SettingsTab::Notes => preferences::notes(ui, &mut s, &defaults),
+                    SettingsTab::Focus => {
+                        preferences::focus(ui, &mut s, &defaults);
+                        notifications_section(ui, &s, &pal, &mut pending);
+                    }
+                    SettingsTab::Advanced => {
+                        preferences::advanced(ui, &mut s, &defaults, &pal);
+                        let archive = ctx.data(|d| d.get_temp::<Arc<ArchiveView>>(temp_id(ARCHIVE_ID)));
+                        data_section(ui, st, &pal, archive.as_deref(), &mut pending);
+                        about_section(ui, st, &pal, &mut pending);
+                    }
+                }
+            });
+        });
+    if previous_tab != Some(tab) {
+        ctx.data_mut(|d| {
+            if previous_tab == Some(SettingsTab::Advanced) {
+                d.remove::<Arc<ArchiveView>>(temp_id(ARCHIVE_ID));
+            }
+            d.insert_temp(temp_id(OPEN_TAB_ID), tab);
+        });
     }
-
-    if s != orig {
-        st.settings = storage::sanitize_settings(s);
+    st.settings_tab = tab;
+    if s != st.settings {
+        if s.sidebar_width != st.settings.sidebar_width {
+            ctx.data_mut(|d| d.remove::<egui::containers::panel::PanelState>(egui::Id::new("sidebar")));
+        }
+        st.settings = s;
         st.settings_dirty = true;
+        ctx.request_repaint();
     }
     st.show_settings = open;
     run_pending(ctx, st, pending);
@@ -121,11 +180,11 @@ pub fn show(ctx: &egui::Context, st: &mut AppState) {
 
 /// Drop everything the window keeps in temp memory (called while closed).
 fn forget_temp_state(ctx: &egui::Context) {
-    if ctx.data(|d| d.get_temp::<bool>(temp_id(OPEN_FLAG_ID)).is_some()) {
+    if ctx.data(|d| d.get_temp::<SettingsTab>(temp_id(OPEN_TAB_ID)).is_some()) {
         ctx.data_mut(|d| {
-            d.remove::<bool>(temp_id(OPEN_FLAG_ID));
+            d.remove::<SettingsTab>(temp_id(OPEN_TAB_ID));
             d.remove::<Arc<ArchiveView>>(temp_id(ARCHIVE_ID));
-            d.remove::<String>(temp_id(DIR_INPUT_ID));
+            d.remove::<Option<DataFolderEdit>>(temp_id(DIR_INPUT_ID));
             d.remove::<f32>(temp_id(ZOOM_ID));
         });
     }
@@ -147,64 +206,6 @@ fn note(ui: &mut egui::Ui, pal: &Palette, text: &str) {
     ui.add(egui::Label::new(RichText::new(text).small().color(pal.muted)).wrap());
 }
 
-fn grid(id: &str) -> egui::Grid {
-    egui::Grid::new(id).num_columns(2).spacing([14.0, 8.0]).min_col_width(130.0)
-}
-
-fn appearance(ui: &mut egui::Ui, s: &mut Settings, pal: &Palette) {
-    section(ui, "Appearance", |ui| {
-        grid("tempo.settings.appearance").show(ui, |ui| {
-            ui.label("Theme");
-            ui.horizontal(|ui| {
-                ui.selectable_value(&mut s.theme, ThemeChoice::Dark, "\u{1f319} Dark");
-                ui.selectable_value(&mut s.theme, ThemeChoice::Light, "\u{2600} Light");
-                ui.selectable_value(&mut s.theme, ThemeChoice::System, "\u{1f5a5} System")
-                    .on_hover_text("Follow the operating system's light/dark setting");
-            });
-            ui.end_row();
-
-            ui.label("Accent colour");
-            accent_picker(ui, s);
-            ui.end_row();
-
-            ui.label("Zoom");
-            zoom_slider(ui, s);
-            ui.end_row();
-        });
-        ui.checkbox(&mut s.system_fonts, "Use system fonts for bold text (restart not needed)").on_hover_text(
-            "Loads a regular + bold font pair installed on your computer (e.g. Arial) so headings and \
-             bold text render with a real bold face. Costs a few MB of memory; turn it off on very \
-             low-memory machines.",
-        );
-        let mods = if ui.ctx().os() == egui::os::OperatingSystem::Mac { "\u{2318}" } else { "Ctrl" };
-        note(ui, pal, &format!("Tip: {mods} + and {mods} \u{2212} zoom too, {mods} 0 resets."));
-    });
-}
-
-fn accent_picker(ui: &mut egui::Ui, s: &mut Settings) {
-    ui.horizontal_wrapped(|ui| {
-        ui.spacing_mut().item_spacing.x = 4.0;
-        let ring = ui.visuals().strong_text_color();
-        let weak = ui.visuals().weak_text_color();
-        for c in LIST_COLORS {
-            let (rect, resp) = ui.allocate_exact_size(egui::vec2(22.0, 22.0), egui::Sense::click());
-            let center = rect.center();
-            ui.painter().circle_filled(center, 8.0, theme::rgb(c));
-            if s.accent == c {
-                ui.painter().circle_stroke(center, 10.5, egui::Stroke::new(2.0, ring));
-            } else if resp.hovered() {
-                ui.painter().circle_stroke(center, 10.5, egui::Stroke::new(1.0, weak));
-            }
-            let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(hex(c));
-            if resp.clicked() {
-                s.accent = c;
-            }
-        }
-        ui.add_space(4.0);
-        egui::widgets::color_picker::color_edit_button_srgb(ui, &mut s.accent).on_hover_text("Custom colour");
-    });
-}
-
 fn hex(c: [u8; 3]) -> String {
     format!("#{:02X}{:02X}{:02X}", c[0], c[1], c[2])
 }
@@ -212,23 +213,12 @@ fn hex(c: [u8; 3]) -> String {
 /// Zoom changes rescale the whole UI, so a value being dragged is kept
 /// aside and applied when the mouse button is released (otherwise the
 /// slider would move under the pointer while dragging).
-fn zoom_slider(ui: &mut egui::Ui, s: &mut Settings) {
+fn zoom_slider(ui: &mut egui::Ui, zoom: &mut f32) -> egui::Response {
     let id = temp_id(ZOOM_ID);
-    let shown = (s.zoom * 100.0).round().clamp(20.0, 500.0);
+    let shown = (*zoom * 100.0).round().clamp(20.0, 500.0);
     let mut pct = ui.data(|d| d.get_temp::<f32>(id)).unwrap_or(shown);
-    ui.horizontal(|ui| {
-        ui.add(
-            egui::Slider::new(&mut pct, 20.0..=500.0)
-                .step_by(5.0)
-                .fixed_decimals(0)
-                .suffix("%")
-                .clamping(egui::SliderClamping::Edits),
-        );
-        let reset = ui.add_enabled((s.zoom - 1.0).abs() > 0.001, egui::Button::new("Reset"));
-        if reset.on_hover_text("Back to 100%").clicked() {
-            pct = 100.0;
-        }
-    });
+    let response = ui.add(egui::Slider::new(&mut pct, 20.0..=500.0)
+        .step_by(5.0).fixed_decimals(0).suffix("%").clamping(egui::SliderClamping::Edits));
     if (pct - shown).abs() < 0.01 {
         if ui.data(|d| d.get_temp::<f32>(id).is_some()) {
             ui.data_mut(|d| d.remove::<f32>(id));
@@ -236,72 +226,10 @@ fn zoom_slider(ui: &mut egui::Ui, s: &mut Settings) {
     } else if ui.input(|i| i.pointer.any_down()) {
         ui.data_mut(|d| d.insert_temp(id, pct));
     } else {
-        s.zoom = (pct / 100.0).clamp(0.2, 5.0);
+        *zoom = (pct / 100.0).clamp(0.2, 5.0);
         ui.data_mut(|d| d.remove::<f32>(id));
     }
-}
-
-fn tasks_section(ui: &mut egui::Ui, s: &mut Settings, pal: &Palette) {
-    section(ui, "Tasks", |ui| {
-        grid("tempo.settings.tasks").show(ui, |ui| {
-            ui.label("Week starts on");
-            ui.horizontal(|ui| {
-                ui.selectable_value(&mut s.week_starts_monday, true, "Monday");
-                ui.selectable_value(&mut s.week_starts_monday, false, "Sunday");
-            })
-            .response
-            .on_hover_text("Used by the calendar and by \u{201c}next week\u{201d} in quick add");
-            ui.end_row();
-
-            ui.label("Urgent when due within").on_hover_text(
-                "Eisenhower matrix: a task without an explicit urgency counts as urgent when it is \
-                 due within this many days (or overdue). 0 = due today or overdue.",
-            );
-            ui.add(
-                egui::Slider::new(&mut s.auto_urgent_days, 0..=14)
-                    .clamping(egui::SliderClamping::Edits)
-                    .custom_formatter(|v, _| plural_days(v)),
-            );
-            ui.end_row();
-
-            ui.label("Archive completed after");
-            ui.add(
-                egui::DragValue::new(&mut s.auto_archive_days)
-                    .range(0..=365)
-                    .clamp_existing_to_range(false)
-                    .speed(0.25)
-                    .custom_formatter(|v, _| if v < 0.5 { "Never".to_string() } else { plural_days(v) })
-                    .custom_parser(parse_days),
-            )
-            .on_hover_text("Drag or click to type. 0 = never archive.");
-            ui.end_row();
-
-            ui.label("Default reminder").on_hover_text(
-                "Reminder added by quick add to tasks that have a due time but no explicit reminder",
-            );
-            egui::ComboBox::from_id_salt("tempo.settings.default_reminder")
-                .selected_text(reminder_label(s.default_reminder_min))
-                .width(170.0)
-                .show_ui(ui, |ui| {
-                    ui.selectable_value(&mut s.default_reminder_min, None, reminder_label(None));
-                    for m in REMINDER_CHOICES {
-                        ui.selectable_value(&mut s.default_reminder_min, Some(m), reminder_label(Some(m)));
-                    }
-                });
-            ui.end_row();
-
-            ui.label("Completed tasks");
-            ui.checkbox(&mut s.show_completed, "Show in lists");
-            ui.end_row();
-        });
-        note(
-            ui,
-            pal,
-            "Archiving moves completed tasks older than this into archive.jsonl when Magnetite starts, so \
-             they no longer use memory. They stay searchable in Data \u{203a} Archived tasks and can be \
-             restored any time.",
-        );
-    });
+    response
 }
 
 fn plural_days(v: f64) -> String {
@@ -332,98 +260,28 @@ fn reminder_label(m: Option<u32>) -> String {
     }
 }
 
-fn editor_section(ui: &mut egui::Ui, s: &mut Settings) {
-    section(ui, "Editor", |ui| {
-        grid("tempo.settings.editor").show(ui, |ui| {
-            ui.label("Font size");
-            ui.add(
-                egui::Slider::new(&mut s.editor_font_size, 10.0..=28.0)
-                    .step_by(1.0)
-                    .fixed_decimals(0)
-                    .suffix(" pt")
-                    .clamping(egui::SliderClamping::Edits),
-            );
-            ui.end_row();
-
-            ui.label("Max text width").on_hover_text("Long lines are hard to read; the note column stops growing here");
-            ui.add(
-                egui::Slider::new(&mut s.editor_max_width, 500.0..=1600.0)
-                    .step_by(10.0)
-                    .fixed_decimals(0)
-                    .suffix(" px")
-                    .clamping(egui::SliderClamping::Edits),
-            );
-            ui.end_row();
-
-            ui.label("Auto-save after").on_hover_text("Notes save automatically after this much typing pause");
-            ui.add(
-                egui::Slider::new(&mut s.autosave_secs, 0.5..=10.0)
-                    .step_by(0.5)
-                    .fixed_decimals(1)
-                    .suffix(" s")
-                    .clamping(egui::SliderClamping::Edits),
-            );
-            ui.end_row();
-        });
+fn notifications_section(ui: &mut egui::Ui, s: &Settings, pal: &Palette, pending: &mut Pending) {
+    ui.horizontal(|ui| {
+        let b = ui.add_enabled(s.notifications, egui::Button::new("Send test notification"));
+        if b.on_disabled_hover_text("Enable notifications first").clicked() {
+            pending.test_notification = true;
+        }
     });
-}
-
-fn minutes_value(v: &mut u32, max: u32) -> egui::DragValue<'_> {
-    egui::DragValue::new(v).range(1..=max).clamp_existing_to_range(false).speed(0.2).suffix(" min")
-}
-
-fn focus_section(ui: &mut egui::Ui, s: &mut Settings) {
-    section(ui, "Focus timer", |ui| {
-        grid("tempo.settings.focus").show(ui, |ui| {
-            ui.label("Focus session");
-            ui.add(minutes_value(&mut s.pomodoro_work_min, 180));
-            ui.end_row();
-            ui.label("Short break");
-            ui.add(minutes_value(&mut s.pomodoro_short_break_min, 60));
-            ui.end_row();
-            ui.label("Long break");
-            ui.add(minutes_value(&mut s.pomodoro_long_break_min, 120));
-            ui.end_row();
-            ui.label("Long break every");
-            ui.add(
-                egui::DragValue::new(&mut s.pomodoro_long_every)
-                    .range(1..=12)
-                    .clamp_existing_to_range(false)
-                    .speed(0.1)
-                    .custom_formatter(|v, _| if v.round() as i64 == 1 { "1 session".into() } else { format!("{v:.0} sessions") })
-                    .custom_parser(|t| t.trim().trim_end_matches(|c: char| c.is_alphabetic()).trim().parse::<u32>().ok().map(f64::from)),
-            );
-            ui.end_row();
-        });
-    });
-}
-
-fn notifications_section(ui: &mut egui::Ui, s: &mut Settings, pal: &Palette, pending: &mut Pending) {
-    section(ui, "Notifications", |ui| {
-        ui.checkbox(&mut s.notifications, "Desktop notifications for reminders")
-            .on_hover_text("In-app reminder alerts always appear while Magnetite is open");
-        ui.horizontal(|ui| {
-            let b = ui.add_enabled(s.notifications, egui::Button::new("Send test notification"));
-            if b.on_disabled_hover_text("Enable notifications first").clicked() {
-                pending.test_notification = true;
-            }
-        });
-        let how = match ui.ctx().os() {
-            egui::os::OperatingSystem::Mac => {
-                "Shown through Notification Center. If nothing appears, allow notifications for \
-                 \u{201c}Script Editor\u{201d} in System Settings \u{203a} Notifications."
-            }
-            egui::os::OperatingSystem::Windows => "Shown as a Windows toast notification.",
-            _ => "Uses notify-send (part of libnotify) and your desktop's notification service.",
-        };
-        note(ui, pal, how);
-    });
+    let how = match ui.ctx().os() {
+        egui::os::OperatingSystem::Mac => {
+            "Shown through Notification Center. If nothing appears, allow notifications for \
+             \u{201c}Script Editor\u{201d} in System Settings \u{203a} Notifications."
+        }
+        egui::os::OperatingSystem::Windows => "Shown as a Windows toast notification.",
+        _ => "Uses notify-send (part of libnotify) and your desktop's notification service.",
+    };
+    note(ui, pal, how);
 }
 
 fn data_section(ui: &mut egui::Ui, st: &AppState, pal: &Palette, archive: Option<&ArchiveView>, pending: &mut Pending) {
     section(ui, "Data", |ui| {
         let root = st.storage.root.display().to_string();
-        ui.label("Data folder");
+        ui.label("Current data folder");
         ui.add(egui::Label::new(RichText::new(&root).monospace()).selectable(true).wrap());
         ui.horizontal(|ui| {
             if ui.button("\u{1f4c2} Open data folder").on_hover_text("Show it in your file manager").clicked() {
@@ -436,42 +294,37 @@ fn data_section(ui: &mut egui::Ui, st: &AppState, pal: &Palette, archive: Option
 
         egui::CollapsingHeader::new("Change location\u{2026}").id_salt("tempo.settings.change_dir").show(ui, |ui| {
             let id = temp_id(DIR_INPUT_ID);
-            let mut text = ui.data(|d| d.get_temp::<String>(id)).unwrap_or_else(|| root.clone());
-            let before = text.clone();
-            let mut apply = false;
+            // Take the form out before drawing: TextEdit needs mutable access
+            // and egui widgets may lock the same context while they render.
+            let mut form = ui.data_mut(|d| d.get_temp_mut_or_default::<Option<DataFolderEdit>>(id).take())
+                .unwrap_or_else(DataFolderEdit::load);
+            if let Some(error) = &form.read_error {
+                ui.colored_label(pal.danger, error);
+            } else {
+                ui.label("Saved startup folder");
+                ui.add(egui::Label::new(RichText::new(&form.saved).monospace()).selectable(true).wrap());
+            }
+            ui.label("New folder");
+            let field = ui.add(egui::TextEdit::singleline(&mut form.draft)
+                .hint_text("/full/path/to/folder").desired_width(f32::INFINITY));
+            let edited = form.draft != form.saved;
+            let enter = field.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
             ui.horizontal(|ui| {
-                let field = ui.add(
-                    egui::TextEdit::singleline(&mut text)
-                        .hint_text("/full/path/to/folder")
-                        .desired_width((ui.available_width() - 70.0).max(120.0)),
-                );
-                if field.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
-                    apply = true;
+                if ui.add_enabled(edited, egui::Button::new("Apply")).clicked() || (edited && enter) {
+                    pending.apply_dir = Some(form.draft.clone());
                 }
-                if ui.button("Apply").clicked() {
-                    apply = true;
+                if ui.add_enabled(form.has_override || edited || form.read_error.is_some(), egui::Button::new("Reset"))
+                    .on_hover_text("Use the default data folder on the next normal launch")
+                    .clicked()
+                {
+                    pending.reset_dir = true;
                 }
             });
-            if text != before {
-                ui.data_mut(|d| d.insert_temp(id, text.clone()));
+            note(ui, pal, "Folder changes apply after a restart. To take your tasks and notes with you, copy the current folder's contents to the new location.");
+            if let Some(warning) = form.launch_warning {
+                ui.colored_label(pal.warn, warning);
             }
-            if apply {
-                pending.apply_dir = Some(text);
-            }
-            note(
-                ui,
-                pal,
-                "Takes effect after a restart. Your files are not moved: to keep your data, copy \
-                 everything in the current folder to the new one first. A synced folder (Dropbox, \
-                 iCloud, OneDrive\u{2026}) works well.",
-            );
-            if let Some(key) = ["MAGNETITE_DIR", "TEMPO_DIR"].into_iter().find(|key| std::env::var_os(key).is_some_and(|v| !v.is_empty())) {
-                ui.label(
-                    RichText::new(format!("\u{26a0} {key} overrides the selected data folder."))
-                        .small()
-                        .color(pal.warn),
-                );
-            }
+            ui.data_mut(|d| *d.get_temp_mut_or_default::<Option<DataFolderEdit>>(id) = Some(form));
         });
 
         ui.add_space(4.0);
@@ -611,7 +464,15 @@ fn run_pending(ctx: &egui::Context, st: &mut AppState, p: Pending) {
         ctx.copy_text(st.storage.root.display().to_string());
         st.toast("Path copied");
     }
-    if let Some(text) = p.apply_dir {
+    if p.reset_dir {
+        match storage::reset_data_dir() {
+            Ok(()) => {
+                ctx.data_mut(|d| d.remove::<Option<DataFolderEdit>>(temp_id(DIR_INPUT_ID)));
+                st.toast_ok("Restored the default startup folder");
+            }
+            Err(e) => st.toast_err(format!("Could not reset the startup folder: {e}")),
+        }
+    } else if let Some(text) = p.apply_dir {
         apply_data_dir(ctx, st, &text);
     }
     if p.export {
@@ -674,8 +535,46 @@ fn resolve_new_data_dir(input: &str, current: &Path, home: Option<&Path>) -> Res
     Ok(path)
 }
 
+/// Loaded only while the location editor is in use. Keeps filesystem and
+/// environment lookups out of the settings render loop.
+#[derive(Clone)]
+struct DataFolderEdit {
+    saved: String,
+    draft: String,
+    has_override: bool,
+    read_error: Option<String>,
+    launch_warning: Option<&'static str>,
+}
+
+impl DataFolderEdit {
+    fn load() -> Self {
+        let configured = storage::configured_data_dir();
+        let read_error = configured.as_ref().err().map(|e| format!("Could not read the saved folder: {e}"));
+        let path = configured.unwrap_or_default();
+        let has_override = path.is_some();
+        let saved = path.unwrap_or_else(storage::default_data_dir).display().to_string();
+        let launch_warning = if std::env::args_os().skip(1).any(|arg| arg == "--data-dir") {
+            Some("--data-dir overrides the saved folder for this launch.")
+        } else if std::env::var_os("MAGNETITE_DIR").is_some_and(|v| !v.is_empty()) {
+            Some("MAGNETITE_DIR overrides the saved folder while it is set.")
+        } else if std::env::var_os("TEMPO_DIR").is_some_and(|v| !v.is_empty()) {
+            Some("TEMPO_DIR overrides the saved folder while it is set.")
+        } else {
+            None
+        };
+        Self { draft: saved.clone(), saved, has_override, read_error, launch_warning }
+    }
+}
+
 fn apply_data_dir(ctx: &egui::Context, st: &mut AppState, text: &str) {
-    let path = match resolve_new_data_dir(text, &st.storage.root, home_dir().as_deref()) {
+    let configured = match storage::configured_data_dir() {
+        Ok(path) => path.unwrap_or_else(storage::default_data_dir),
+        Err(error) => {
+            st.toast_err(format!("Could not read the saved data folder: {error}"));
+            return;
+        }
+    };
+    let path = match resolve_new_data_dir(text, &configured, home_dir().as_deref()) {
         Ok(p) => p,
         Err(e) => {
             st.toast_err(e);
@@ -694,14 +593,8 @@ fn apply_data_dir(ctx: &egui::Context, st: &mut AppState, text: &str) {
         st.toast_err(format!("Could not save the new location: {e}"));
         return;
     }
-    let existing = path.join(storage::TASKS_FILE).is_file();
-    let msg = if existing {
-        format!("Data folder set to {}. It already has Magnetite data, which will be used after a restart.", path.display())
-    } else {
-        format!("Data folder set to {}. Restart Magnetite to use it.", path.display())
-    };
-    st.toast_ok(msg);
-    ctx.data_mut(|d| d.insert_temp(temp_id(DIR_INPUT_ID), path.display().to_string()));
+    st.toast_ok(format!("Saved {} as the startup folder.", path.display()));
+    ctx.data_mut(|d| d.remove::<Option<DataFolderEdit>>(temp_id(DIR_INPUT_ID)));
 }
 
 fn export_tasks(st: &mut AppState) {

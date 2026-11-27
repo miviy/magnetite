@@ -8,6 +8,7 @@ use std::time::Instant;
 
 use chrono::{Duration, NaiveDate, NaiveDateTime};
 
+pub use crate::model::Smart;
 use crate::model::{self, Id, Priority, Settings, SortBy, Task, TaskStore};
 use crate::notes::editor::EditorState;
 use crate::notes::store::{NoteStore, OpenNote};
@@ -20,48 +21,6 @@ use crate::storage::Storage;
 pub enum Section {
     Tasks,
     Notes,
-}
-
-/// Built-in smart lists.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum Smart {
-    /// Due today or overdue (and not deferred).
-    Today,
-    /// Due within the next 7 days.
-    Upcoming,
-    /// Everything not done.
-    All,
-    /// Important or high priority.
-    Important,
-    /// No due date.
-    Someday,
-    /// Completed tasks.
-    Completed,
-}
-
-impl Smart {
-    pub const ALL: [Smart; 6] =
-        [Smart::Today, Smart::Upcoming, Smart::All, Smart::Important, Smart::Someday, Smart::Completed];
-    pub fn label(self) -> &'static str {
-        match self {
-            Smart::Today => "Today",
-            Smart::Upcoming => "Next 7 days",
-            Smart::All => "All tasks",
-            Smart::Important => "Important",
-            Smart::Someday => "Someday",
-            Smart::Completed => "Completed",
-        }
-    }
-    pub fn icon(self) -> &'static str {
-        match self {
-            Smart::Today => "☀",
-            Smart::Upcoming => "📅",
-            Smart::All => "☰",
-            Smart::Important => "★",
-            Smart::Someday => "☁",
-            Smart::Completed => "✔",
-        }
-    }
 }
 
 /// What the task area is showing.
@@ -147,6 +106,7 @@ pub struct AppState {
     pub confirm: Option<Confirm>,
     pub name_dialog: Option<(NameDialog, String)>,
     pub show_settings: bool,
+    pub settings_tab: crate::settings_ui::SettingsTab,
     pub show_shortcuts: bool,
     /// Hide sidebar + detail panel (distraction-free writing / focus).
     pub focus_mode: bool,
@@ -188,6 +148,7 @@ impl AppState {
         Self {
             storage,
             store,
+            selection: Selection::Smart(settings.startup_list),
             settings,
             settings_dirty,
             notes,
@@ -195,13 +156,13 @@ impl AppState {
             editor: EditorState::default(),
             notes_ui: NotesUi::default(),
             section: Section::Tasks,
-            selection: Selection::default(),
             selected_task: None,
             filter: String::new(),
             toasts,
             confirm: None,
             name_dialog: None,
             show_settings: false,
+            settings_tab: Default::default(),
             show_shortcuts: false,
             focus_mode: false,
             focus_quick_add: false,

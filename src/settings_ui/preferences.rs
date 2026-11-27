@@ -1,0 +1,295 @@
+//! Controls for the selected settings tab. Every row gets its default from
+//! the same Settings instance used when creating a new profile.
+use super::{hex, parse_days, plural_days, reminder_label, zoom_slider, REMINDER_CHOICES};
+use crate::model::{Settings, Smart, SortBy, ThemeChoice, ViewMode, LIST_COLORS, MAX_REMINDER_SNOOZE_MIN};
+use crate::theme::{self, Palette};
+use eframe::egui::{self, Response, RichText, Ui};
+
+fn group(ui: &mut Ui, title: &str, rows: impl FnOnce(&mut Ui)) {
+    ui.add_space(3.0);
+    ui.label(RichText::new(title).font(theme::bold(15.0)));
+    egui::Grid::new(title)
+        .num_columns(3)
+        .min_col_width(0.0)
+        .spacing([12.0, 6.0])
+        .show(ui, rows);
+    ui.add_space(4.0);
+}
+
+fn row<T: PartialEq>(
+    ui: &mut Ui,
+    label: &str,
+    value: &mut T,
+    default: T,
+    edit: impl FnOnce(&mut Ui, &mut T) -> Response,
+) {
+    let caption = ui.label(label);
+    edit(ui, value).labelled_by(caption.id);
+    let reset = ui.add_enabled(*value != default, egui::Button::new("Reset").small());
+    if reset
+        .on_hover_ui(|ui| {
+            ui.label(format!("Restore the default for {label}"));
+        })
+        .clicked()
+    {
+        *value = default;
+    }
+    ui.end_row();
+}
+
+fn toggle(ui: &mut Ui, label: &str, value: &mut bool, default: bool) {
+    row(ui, label, value, default, |ui, v| {
+        let text = if *v { "On" } else { "Off" };
+        ui.checkbox(v, text)
+    });
+}
+
+fn choice<T: Copy + PartialEq>(
+    ui: &mut Ui,
+    value: &mut T,
+    options: &[T],
+    label: impl Fn(T) -> &'static str,
+) -> Response {
+    egui::ComboBox::from_id_salt(ui.next_auto_id())
+        .selected_text(label(*value))
+        .show_ui(ui, |ui| {
+            for &option in options {
+                ui.selectable_value(value, option, label(option));
+            }
+        })
+        .response
+}
+
+fn number<T: egui::emath::Numeric>(
+    ui: &mut Ui,
+    value: &mut T,
+    range: std::ops::RangeInclusive<T>,
+    suffix: &str,
+    speed: f64,
+) -> Response {
+    ui.add(
+        egui::DragValue::new(value)
+            .range(range)
+            .clamp_existing_to_range(false)
+            .speed(speed)
+            .suffix(suffix),
+    )
+}
+
+pub(super) fn general(ui: &mut Ui, s: &mut Settings, d: &Settings) {
+    group(ui, "Appearance", |ui| {
+        row(ui, "Theme", &mut s.theme, d.theme, |ui, v| {
+            use ThemeChoice::*;
+            choice(ui, v, &[System, Light, Dark], |t| match t {
+                System => "System",
+                Light => "Light",
+                Dark => "Dark",
+            })
+        });
+        row(ui, "Accent colour", &mut s.accent, d.accent, |ui, v| {
+            ui.horizontal(|ui| {
+                egui::widgets::color_picker::color_edit_button_srgb(ui, v).on_hover_text("Custom colour");
+                ui.menu_button("Presets", |ui| {
+                    for colour in LIST_COLORS {
+                        if ui
+                            .selectable_label(*v == colour, RichText::new(hex(colour)).color(theme::rgb(colour)))
+                            .clicked()
+                        {
+                            *v = colour;
+                            ui.close();
+                        }
+                    }
+                });
+            })
+            .response
+        });
+        row(ui, "Zoom", &mut s.zoom, d.zoom, zoom_slider);
+        row(ui, "Sidebar width", &mut s.sidebar_width, d.sidebar_width, |ui, v| {
+            number(ui, v, 160.0..=420.0, " pt", 1.0)
+        });
+        toggle(ui, "System fonts", &mut s.system_fonts, d.system_fonts);
+    });
+}
+
+pub(super) fn tasks(ui: &mut Ui, s: &mut Settings, d: &Settings) {
+    group(ui, "Task lists", |ui| {
+        row(ui, "Open on startup", &mut s.startup_list, d.startup_list, |ui, v| {
+            choice(ui, v, &Smart::ALL, Smart::label)
+        });
+        row(ui, "Task view", &mut s.view, d.view, |ui, v| {
+            choice(ui, v, &ViewMode::ALL, ViewMode::label)
+        });
+        row(ui, "Sort by", &mut s.sort, d.sort, |ui, v| {
+            choice(ui, v, &SortBy::ALL, SortBy::label)
+        });
+        toggle(ui, "Compact rows", &mut s.compact_task_rows, d.compact_task_rows);
+        toggle(ui, "Tags in list rows", &mut s.show_task_tags, d.show_task_tags);
+        toggle(ui, "Show completed tasks", &mut s.show_completed, d.show_completed);
+    });
+    group(ui, "Scheduling", |ui| {
+        row(
+            ui,
+            "Week starts on",
+            &mut s.week_starts_monday,
+            d.week_starts_monday,
+            |ui, v| choice(ui, v, &[true, false], |monday| if monday { "Monday" } else { "Sunday" }),
+        );
+        row(
+            ui,
+            "Urgent when due within",
+            &mut s.auto_urgent_days,
+            d.auto_urgent_days,
+            |ui, v| {
+                ui.add(
+                    egui::DragValue::new(v)
+                        .range(0..=60)
+                        .speed(0.2)
+                        .clamp_existing_to_range(false)
+                        .custom_formatter(|v, _| plural_days(v))
+                        .custom_parser(parse_days),
+                )
+                .on_hover_text("The matrix treats upcoming tasks within this many days as urgent.")
+            },
+        );
+    });
+}
+
+pub(super) fn notes(ui: &mut Ui, s: &mut Settings, d: &Settings) {
+    group(ui, "Note editor", |ui| {
+        row(ui, "Font size", &mut s.editor_font_size, d.editor_font_size, |ui, v| {
+            number(ui, v, 8.0..=40.0, " pt", 0.2)
+        });
+        row(
+            ui,
+            "Text column width",
+            &mut s.editor_max_width,
+            d.editor_max_width,
+            |ui, v| number(ui, v, 300.0..=4000.0, " pt", 2.0),
+        );
+        toggle(
+            ui,
+            "Formatting toolbar",
+            &mut s.editor_show_toolbar,
+            d.editor_show_toolbar,
+        );
+        toggle(ui, "Heading outline", &mut s.editor_show_outline, d.editor_show_outline);
+        toggle(
+            ui,
+            "Word count and reading time",
+            &mut s.editor_show_word_count,
+            d.editor_show_word_count,
+        );
+        toggle(
+            ui,
+            "Continue lists on Enter",
+            &mut s.editor_continue_lists,
+            d.editor_continue_lists,
+        );
+    });
+}
+
+pub(super) fn focus(ui: &mut Ui, s: &mut Settings, d: &Settings) {
+    group(ui, "Focus timer", |ui| {
+        row(
+            ui,
+            "Focus session",
+            &mut s.pomodoro_work_min,
+            d.pomodoro_work_min,
+            |ui, v| number(ui, v, 1..=180, " min", 0.2),
+        );
+        row(
+            ui,
+            "Short break",
+            &mut s.pomodoro_short_break_min,
+            d.pomodoro_short_break_min,
+            |ui, v| number(ui, v, 1..=60, " min", 0.2),
+        );
+        row(
+            ui,
+            "Long break",
+            &mut s.pomodoro_long_break_min,
+            d.pomodoro_long_break_min,
+            |ui, v| number(ui, v, 1..=120, " min", 0.2),
+        );
+        row(
+            ui,
+            "Long break every",
+            &mut s.pomodoro_long_every,
+            d.pomodoro_long_every,
+            |ui, v| number(ui, v, 1..=12, " sessions", 0.1),
+        );
+        toggle(
+            ui,
+            "Start breaks automatically",
+            &mut s.pomodoro_auto_start_breaks,
+            d.pomodoro_auto_start_breaks,
+        );
+        toggle(
+            ui,
+            "Start next focus automatically",
+            &mut s.pomodoro_auto_start_focus,
+            d.pomodoro_auto_start_focus,
+        );
+    });
+    group(ui, "Reminders", |ui| {
+        row(
+            ui,
+            "Timed task reminder",
+            &mut s.default_reminder_min,
+            d.default_reminder_min,
+            |ui, v| {
+                egui::ComboBox::from_id_salt("default_reminder")
+                    .selected_text(reminder_label(*v))
+                    .show_ui(ui, |ui| {
+                        ui.selectable_value(v, None, "None");
+                        for m in REMINDER_CHOICES {
+                            ui.selectable_value(v, Some(m), reminder_label(Some(m)));
+                        }
+                    })
+                    .response
+                    .on_hover_text("Applies to new timed tasks created with quick add.")
+            },
+        );
+        row(
+            ui,
+            "Snooze duration",
+            &mut s.reminder_snooze_min,
+            d.reminder_snooze_min,
+            |ui, v| number(ui, v, 1..=MAX_REMINDER_SNOOZE_MIN, " min", 0.25),
+        );
+        toggle(ui, "Desktop notifications", &mut s.notifications, d.notifications);
+    });
+}
+
+pub(super) fn advanced(ui: &mut Ui, s: &mut Settings, d: &Settings, pal: &Palette) {
+    egui::Frame::new().stroke(egui::Stroke::new(1.0, pal.warn)).corner_radius(5).inner_margin(8).show(ui, |ui| {
+        ui.label(RichText::new("Advanced settings").strong().color(pal.warn));
+        ui.label("A longer autosave delay leaves more edits in memory before they reach disk. Disabling archiving keeps every completed task in memory.");
+    });
+    group(ui, "Saving and storage", |ui| {
+        row(
+            ui,
+            "Note autosave delay",
+            &mut s.autosave_secs,
+            d.autosave_secs,
+            |ui, v| number(ui, v, 0.2..=60.0, " s", 0.1),
+        );
+        row(
+            ui,
+            "Archive completed after",
+            &mut s.auto_archive_days,
+            d.auto_archive_days,
+            |ui, v| {
+                ui.add(
+                    egui::DragValue::new(v)
+                        .range(0..=365)
+                        .clamp_existing_to_range(false)
+                        .speed(0.25)
+                        .custom_formatter(|n, _| if n < 0.5 { "Never".into() } else { plural_days(n) })
+                        .custom_parser(parse_days),
+                )
+                .on_hover_text("Applied at startup. Enter 0 to disable. Archived tasks can be restored below.")
+            },
+        );
+    });
+}

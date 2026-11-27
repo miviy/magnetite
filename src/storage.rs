@@ -59,25 +59,43 @@ fn pointer_file() -> Option<PathBuf> {
     config_dir().map(|c| c.join("data_dir.txt"))
 }
 
-/// Resolve the data directory:
-/// 1. `TEMPO_DIR` environment variable,
-/// 2. the path stored by [`set_data_dir`],
-/// 3. `~/Documents/Tempo` (or `~/Tempo` when there is no Documents folder).
+/// The environment overrides the saved location for this launch.
 pub fn resolve_data_dir() -> PathBuf {
     if let Some(p) = ["MAGNETITE_DIR", "TEMPO_DIR"].iter().find_map(|key| std::env::var_os(key).filter(|p| !p.is_empty())) {
         return PathBuf::from(p);
     }
-    if let Some(ptr) = pointer_file() {
-        if let Ok(s) = fs::read_to_string(&ptr) {
-            let s = s.trim();
-            if !s.is_empty() {
-                return PathBuf::from(s);
-            }
-        }
-    }
+    configured_data_dir().ok().flatten().unwrap_or_else(default_data_dir)
+}
+
+pub fn default_data_dir() -> PathBuf {
     let home = home_dir().unwrap_or_else(|| PathBuf::from("."));
     let docs = home.join("Documents");
     if docs.is_dir() { docs.join("Tempo") } else { home.join("Tempo") }
+}
+
+fn read_data_dir_pointer(ptr: &Path) -> io::Result<Option<PathBuf>> {
+    match fs::read_to_string(ptr) {
+        Ok(raw) => Ok((!raw.trim().is_empty()).then(|| PathBuf::from(raw.trim()))),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
+pub fn configured_data_dir() -> io::Result<Option<PathBuf>> {
+    let ptr = pointer_file().ok_or_else(|| io::Error::other("no config directory"))?;
+    read_data_dir_pointer(&ptr)
+}
+
+fn clear_data_dir_pointer(ptr: &Path) -> io::Result<()> {
+    match fs::remove_file(ptr) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+        result => result,
+    }
+}
+
+pub fn reset_data_dir() -> io::Result<()> {
+    let ptr = pointer_file().ok_or_else(|| io::Error::other("no config directory"))?;
+    clear_data_dir_pointer(&ptr)
 }
 
 /// Persist a new data-directory location (takes effect on next start).
@@ -354,6 +372,7 @@ pub fn sanitize_settings(mut s: Settings) -> Settings {
     if !(120.0..=600.0).contains(&s.sidebar_width) || !s.sidebar_width.is_finite() {
         s.sidebar_width = d.sidebar_width;
     }
+    s.reminder_snooze_min = s.reminder_snooze_min.clamp(1, crate::model::MAX_REMINDER_SNOOZE_MIN);
     s.pomodoro_work_min = s.pomodoro_work_min.clamp(1, 180);
     s.pomodoro_short_break_min = s.pomodoro_short_break_min.clamp(1, 60);
     s.pomodoro_long_break_min = s.pomodoro_long_break_min.clamp(1, 120);
@@ -477,6 +496,25 @@ mod tests {
         fs::remove_dir(storage.tasks_path()).unwrap();
         storage.save_tasks(&mut store).unwrap();
         assert!(storage.tasks_path().is_file());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn resetting_data_location_only_clears_the_saved_pointer() {
+        let dir = tmpdir("location-reset");
+        let pointer = dir.join("config").join("data_dir.txt");
+        let data = dir.join("data");
+        let tasks = data.join(TASKS_FILE);
+        atomic_write(&tasks, b"existing tasks").unwrap();
+
+        assert_eq!(read_data_dir_pointer(&pointer).unwrap(), None);
+        atomic_write(&pointer, data.to_str().unwrap().as_bytes()).unwrap();
+        assert_eq!(read_data_dir_pointer(&pointer).unwrap(), Some(data));
+        clear_data_dir_pointer(&pointer).unwrap();
+        clear_data_dir_pointer(&pointer).unwrap();
+        assert_eq!(read_data_dir_pointer(&pointer).unwrap(), None);
+        assert_eq!(fs::read(tasks).unwrap(), b"existing tasks");
+        assert!(clear_data_dir_pointer(&dir).is_err());
         fs::remove_dir_all(dir).unwrap();
     }
 

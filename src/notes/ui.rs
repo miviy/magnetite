@@ -177,7 +177,6 @@ pub struct NotesUi {
     show_trash: bool,
     /// Cached `NoteStore::trash_items()` (reads the disk, so not every frame).
     trash: Option<Vec<(String, String)>>,
-    show_outline: bool,
     outline: OutlineCache,
     title_buf: String,
     /// Rel path of the note `title_buf` belongs to.
@@ -217,7 +216,6 @@ impl Default for NotesUi {
             rows: Vec::new(),
             show_trash: false,
             trash: None,
-            show_outline: true,
             outline: OutlineCache::default(),
             title_buf: String::new(),
             title_for: None,
@@ -1184,7 +1182,7 @@ fn note_page(ui: &mut egui::Ui, st: &mut AppState) {
 
     // F2: rename the open note (when no text field has focus).
     let typing = ui.ctx().memory(|m| m.focused().is_some());
-    if !typing && ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::F2)) {
+    if !typing && !st.show_settings && ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::F2)) {
         st.notes_ui.title_focus = TitleFocus::SelectAll;
     }
 
@@ -1195,7 +1193,7 @@ fn note_page(ui: &mut egui::Ui, st: &mut AppState) {
         .inner;
 
     let wide = ui.available_width() > OUTLINE_MIN_WIDTH;
-    if st.notes_ui.show_outline && wide {
+    if st.settings.editor_show_outline && wide {
         if let Some(note) = st.open_note.as_ref() {
             refresh_outline(&mut st.notes_ui.outline, note);
         }
@@ -1205,6 +1203,8 @@ fn note_page(ui: &mut egui::Ui, st: &mut AppState) {
             .size_range(150.0..=360.0)
             .frame(egui::Frame::NONE.inner_margin(Margin { left: 12, right: 0, top: 0, bottom: 0 }))
             .show(ui, |ui| outline_panel(ui, st, &pal, &mut actions));
+    } else if !st.settings.editor_show_outline && st.notes_ui.outline.valid {
+        st.notes_ui.outline = OutlineCache::default();
     }
 
     note_header(ui, st, &pal, wide, &mut actions);
@@ -1224,7 +1224,7 @@ fn note_page(ui: &mut egui::Ui, st: &mut AppState) {
     if let (Some(rect), Some(note)) = (status_rect, st.open_note.as_ref()) {
         let status = editor::status_line(note, &mut st.editor);
         let font = egui::TextStyle::Small.resolve(ui.style());
-        paint_truncated(&ui.painter_at(rect), egui::pos2(rect.left(), rect.center().y), &status, font, pal.muted, rect.width());
+        paint_truncated(&ui.painter_at(rect), egui::pos2(rect.left(), rect.center().y), status, font, pal.muted, rect.width());
     }
     apply_all(ui, st, actions);
 }
@@ -1235,7 +1235,7 @@ fn note_header(ui: &mut egui::Ui, st: &mut AppState, pal: &Palette, wide: bool, 
     let col_w = avail.min(st.settings.editor_max_width.max(320.0));
     let pad = ((avail - col_w) / 2.0).max(0.0);
     let reading = editor::is_reading(&st.editor);
-    let show_outline = st.notes_ui.show_outline;
+    let show_outline = st.settings.editor_show_outline;
 
     ui.add_space(2.0);
     ui.horizontal(|ui| {
@@ -1250,9 +1250,9 @@ fn note_header(ui: &mut egui::Ui, st: &mut AppState, pal: &Palette, wide: bool, 
             if r.on_hover_text(tip).clicked() {
                 actions.push(Action::ToggleReading);
             }
-            let r = ui.add(egui::Button::selectable(show_outline && wide, "☰"));
+            let r = ui.add_enabled(wide, egui::Button::selectable(show_outline && wide, "☰"));
             let tip = if wide { "Show / hide the outline" } else { "Outline (shown when the window is wider)" };
-            if r.on_hover_text(tip).clicked() {
+            if r.on_disabled_hover_text(tip).on_hover_text(tip).clicked() {
                 actions.push(Action::ToggleOutline);
             }
         });
@@ -1426,8 +1426,10 @@ fn footer(ui: &mut egui::Ui, st: &AppState, pal: &Palette) -> Option<Rect> {
         })
         .response
         .rect;
-    let right = (used.left() - 12.0).clamp(row.left(), row.right());
-    Some(Rect::from_min_max(row.min, egui::pos2(right, row.max.y)))
+    st.settings.editor_show_word_count.then(|| {
+        let right = (used.left() - 12.0).clamp(row.left(), row.right());
+        Rect::from_min_max(row.min, egui::pos2(right, row.max.y))
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -1549,7 +1551,10 @@ fn apply(ui: &egui::Ui, st: &mut AppState, action: Action) {
                 st.toast("Copied as Markdown");
             }
         }
-        Action::ToggleOutline => st.notes_ui.show_outline = !st.notes_ui.show_outline,
+        Action::ToggleOutline => {
+            st.settings.editor_show_outline = !st.settings.editor_show_outline;
+            st.settings_dirty = true;
+        }
         Action::ToggleReading => editor::toggle_mode(&mut st.editor),
         Action::JumpTo(c) => editor::jump_to(&mut st.editor, c),
         Action::Link(link) => handle_link(ui, st, &link),
@@ -3092,6 +3097,17 @@ mod tests {
         run(&mut st, vec![Action::CommitTitle], 1280.0);
         assert_eq!(open_rel(&st), "Notes/Recursion.md");
         assert!(st.open_note.as_ref().is_some_and(|n| n.text.starts_with("# Recursion\n")));
+
+        // Disabling the outline from the note header persists the preference
+        // and releases the headings. A Settings change brings it back live.
+        st.settings_dirty = false;
+        run(&mut st, vec![Action::ToggleOutline], 1280.0);
+        assert!(!st.settings.editor_show_outline && st.settings_dirty);
+        run(&mut st, vec![], 1280.0);
+        assert!(st.notes_ui.outline.items.is_empty());
+        st.settings.editor_show_outline = true;
+        run(&mut st, vec![], 1280.0);
+        assert!(st.notes_ui.outline.items.iter().any(|(_, title, _)| title == "Recursion"));
 
         // Daily note lists tasks due today; opening it again reuses the file.
         let inbox = st.store.inbox_id();

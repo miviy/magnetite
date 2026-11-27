@@ -65,6 +65,27 @@ impl MagnetiteApp {
         let cmd = Modifiers::COMMAND;
         let cmd_shift = Modifiers::COMMAND | Modifiers::SHIFT;
         let sc = |m: Modifiers, k: Key| ctx.input_mut(|i| i.consume_shortcut(&KeyboardShortcut::new(m, k)));
+        if sc(cmd, Key::Comma) {
+            st.show_settings = !st.show_settings;
+            return;
+        }
+        if sc(cmd, Key::S) && st.save_all() {
+            st.toast_ok("Saved");
+        }
+        if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::F1)) {
+            st.show_shortcuts = !st.show_shortcuts;
+        }
+        if st.show_settings {
+            if !self.keyboard_focus_last_frame && !egui::Popup::is_any_open(ctx)
+                && ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape)) {
+                if st.show_shortcuts {
+                    st.show_shortcuts = false;
+                } else {
+                    st.show_settings = false;
+                }
+            }
+            return;
+        }
         // Most specific (more modifiers) first: consume_shortcut ignores extra
         // Shift, so Cmd+Shift+N must be checked before Cmd+N.
         if sc(cmd_shift, Key::N) {
@@ -90,12 +111,6 @@ impl MagnetiteApp {
             st.section = Section::Tasks;
             st.focus_quick_add = true;
         }
-        if sc(cmd, Key::Comma) {
-            st.show_settings = !st.show_settings;
-        }
-        if sc(cmd, Key::S) && st.save_all() {
-            st.toast_ok("Saved");
-        }
         if st.section == Section::Tasks {
             for (k, v) in [(Key::Num1, ViewMode::List), (Key::Num2, ViewMode::Kanban), (Key::Num3, ViewMode::Matrix), (Key::Num4, ViewMode::Calendar)] {
                 if sc(cmd, k) {
@@ -103,9 +118,6 @@ impl MagnetiteApp {
                     st.settings_dirty = true;
                 }
             }
-        }
-        if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::F1)) {
-            st.show_shortcuts = !st.show_shortcuts;
         }
 
         // Keys that only apply when no text field has focus.
@@ -119,8 +131,6 @@ impl MagnetiteApp {
                     st.palette.open = false;
                 } else if st.show_shortcuts {
                     st.show_shortcuts = false;
-                } else if st.show_settings {
-                    st.show_settings = false;
                 } else if st.focus_mode {
                     st.focus_mode = false;
                 } else {
@@ -1189,6 +1199,40 @@ mod entry_tests {
         w.key(Key::Num1, Modifiers::COMMAND);
         w.frame(vec![]);
         assert!(w.ctx.read_response(rename).is_none());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn settings_keeps_background_tasks_out_of_keyboard_actions() {
+        let root = std::env::temp_dir().join(format!("magnetite-settings-keys-{}", std::process::id()));
+        let mut window = Window::open(&root);
+        let st = &mut window.app.st;
+        let inbox = st.store.inbox_id();
+        let id = st.store.add_task(inbox, "Read chapter four");
+        st.store.add_task(inbox, "Prepare class notes");
+        st.selection = Selection::List(inbox);
+        st.select_task(id);
+        window.frame(vec![]);
+        window.frame(vec![]);
+
+        window.key(Key::Comma, Modifiers::COMMAND);
+        assert!(window.app.st.show_settings);
+        for (key, modifiers) in [
+            (Key::ArrowDown, Modifiers::NONE),
+            (Key::D, Modifiers::COMMAND),
+            (Key::Space, Modifiers::NONE),
+            (Key::Delete, Modifiers::NONE),
+        ] {
+            window.key(key, modifiers);
+            let st = &window.app.st;
+            assert_eq!(st.selected_task, Some(id), "selection changed on {key:?}");
+            assert_eq!(st.store.tasks.len(), 2, "task count changed on {key:?}");
+            assert_eq!(st.store.task(id).unwrap().status, model::Status::Todo);
+        }
+        window.key(Key::Comma, Modifiers::COMMAND);
+        assert!(!window.app.st.show_settings);
+        window.key(Key::D, Modifiers::COMMAND);
+        assert_eq!(window.app.st.store.tasks.len(), 3);
         std::fs::remove_dir_all(root).unwrap();
     }
 

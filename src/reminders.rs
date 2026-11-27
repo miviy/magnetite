@@ -182,19 +182,29 @@ pub fn due_phrase(due: Option<NaiveDate>, time: Option<NaiveTime>, now: NaiveDat
 /// Snooze choices offered on an alert.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Snooze {
-    TenMinutes,
-    OneHour,
+    Minutes(u32),
     TomorrowMorning,
 }
 
 impl Snooze {
-    pub const ALL: [Snooze; 3] = [Snooze::TenMinutes, Snooze::OneHour, Snooze::TomorrowMorning];
+    fn choices(minutes: u32) -> impl Iterator<Item = Self> {
+        let minutes = minutes.clamp(1, crate::model::MAX_REMINDER_SNOOZE_MIN);
+        [
+            Some(Self::Minutes(minutes)),
+            (minutes != 60).then_some(Self::Minutes(60)),
+            Some(Self::TomorrowMorning),
+        ]
+        .into_iter()
+        .flatten()
+    }
 
-    pub fn label(self) -> &'static str {
+    fn label(self) -> std::borrow::Cow<'static, str> {
         match self {
-            Snooze::TenMinutes => "10 minutes",
-            Snooze::OneHour => "1 hour",
-            Snooze::TomorrowMorning => "Tomorrow 9:00",
+            Self::Minutes(1) => "1 minute".into(),
+            Self::Minutes(10) => "10 minutes".into(),
+            Self::Minutes(60) => "1 hour".into(),
+            Self::Minutes(m) => format!("{m} minutes").into(),
+            Self::TomorrowMorning => "Tomorrow 9:00".into(),
         }
     }
 
@@ -202,8 +212,7 @@ impl Snooze {
     pub fn target(self, now: NaiveDateTime) -> NaiveDateTime {
         let later = |m: i64| now.checked_add_signed(TimeDelta::minutes(m)).unwrap_or(now);
         match self {
-            Snooze::TenMinutes => later(10),
-            Snooze::OneHour => later(60),
+            Snooze::Minutes(m) => later(m.into()),
             Snooze::TomorrowMorning => now
                 .date()
                 .succ_opt()
@@ -364,8 +373,8 @@ fn alert_card(ui: &mut egui::Ui, st: &AppState, pal: &Palette, id: Id) -> Option
                     action = Some(AlertAction::Done);
                 }
                 ui.menu_button("Snooze \u{23f7}", |ui| {
-                    for s in Snooze::ALL {
-                        if ui.button(s.label()).clicked() {
+                    for s in Snooze::choices(st.settings.reminder_snooze_min) {
+                        if ui.button(egui::WidgetText::from(s.label())).clicked() {
                             action = Some(AlertAction::Snooze(s));
                             ui.close();
                         }
@@ -615,12 +624,23 @@ mod tests {
     #[test]
     fn snooze_targets() {
         let n = now();
-        assert_eq!(Snooze::TenMinutes.target(n), d(2026, 11, 20).and_time(t(10, 10)));
-        assert_eq!(Snooze::OneHour.target(n), d(2026, 11, 20).and_time(t(11, 0)));
+        assert_eq!(Snooze::Minutes(10).target(n), d(2026, 11, 20).and_time(t(10, 10)));
+        assert_eq!(Snooze::Minutes(60).target(n), d(2026, 11, 20).and_time(t(11, 0)));
         assert_eq!(Snooze::TomorrowMorning.target(n), d(2026, 11, 21).and_time(t(9, 0)));
         let late = d(2026, 12, 31).and_time(t(23, 55));
-        assert_eq!(Snooze::TenMinutes.target(late), d(2027, 1, 1).and_time(t(0, 5)));
+        assert_eq!(Snooze::Minutes(10).target(late), d(2027, 1, 1).and_time(t(0, 5)));
         assert_eq!(Snooze::TomorrowMorning.target(late), d(2027, 1, 1).and_time(t(9, 0)));
+    }
+
+    #[test]
+    fn snooze_menu_bounds_custom_delay_and_avoids_duplicate_choices() {
+        use Snooze::{Minutes, TomorrowMorning};
+        let custom: Vec<_> = Snooze::choices(17).collect();
+        assert_eq!(custom, [Minutes(17), Minutes(60), TomorrowMorning]);
+        assert_eq!(custom[0].label(), "17 minutes");
+        assert!(Snooze::choices(60).eq([Minutes(60), TomorrowMorning]));
+        assert_eq!(Snooze::choices(0).next(), Some(Minutes(1)));
+        assert_eq!(Snooze::choices(u32::MAX).next(), Some(Minutes(1440)));
     }
 
     #[test]
@@ -668,14 +688,16 @@ mod tests {
         task.due = Some(today);
         task.recurrence = Some(crate::model::Recurrence::simple(1, crate::model::RecurUnit::Day));
         tick(&mut st);
-        apply_alert_action(&mut st, id, AlertAction::Snooze(Snooze::OneHour));
+        st.settings.reminder_snooze_min = 17;
+        let choice = Snooze::choices(st.settings.reminder_snooze_min).next().unwrap();
+        apply_alert_action(&mut st, id, AlertAction::Snooze(choice));
         assert_eq!(st.store.task(id).unwrap().reminder, Some(scheduled));
         assert!(st.save_all());
         let mut reopened = AppState::new(crate::storage::Storage::new(dir.clone()));
         reopened.settings.notifications = false;
         reopened.now = scheduled;
-        assert_eq!(tick(&mut reopened), Some(Duration::from_secs(3600)));
-        reopened.now += TimeDelta::hours(1);
+        assert_eq!(tick(&mut reopened), Some(Duration::from_secs(17 * 60)));
+        reopened.now += TimeDelta::minutes(17);
         assert_eq!(tick(&mut reopened), Some(Duration::ZERO));
         apply_alert_action(&mut reopened, id, AlertAction::Done);
         assert_eq!(pending_reminder(reopened.store.task(id).unwrap()), Some(scheduled + TimeDelta::days(1)));

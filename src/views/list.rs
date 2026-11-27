@@ -33,9 +33,10 @@ use crate::theme::{self, Palette};
 use crate::views::DragTask;
 use crate::widgets;
 
-/// Height of every row (tasks *and* group headers). Uniform heights are what
-/// make `ScrollArea::show_rows` virtualization possible.
-const ROW_H: f32 = 44.0;
+/// Both density settings leave room for the metadata line. Group headers and tasks
+/// always share the same pitch so virtualization and scroll-to-selection stay aligned.
+const COMFORTABLE_ROW_HEIGHT: f32 = 44.0;
+const COMPACT_ROW_HEIGHT: f32 = 36.0;
 /// Horizontal layout of a task row (offsets from the row's left edge).
 const HANDLE_X: f32 = 9.0;
 const CHECK_X: f32 = 27.0;
@@ -580,6 +581,7 @@ struct RecentDone {
 
 /// Per-frame constants handed to the row painters.
 struct View {
+    row_height: f32,
     grouping: Grouping,
     manual: bool,
     reorderable: bool,
@@ -656,6 +658,7 @@ pub fn show(ui: &mut egui::Ui, st: &mut AppState) {
 
     let pal = theme::palette(ui, &st.settings);
     let view = View {
+        row_height: if st.settings.compact_task_rows { COMPACT_ROW_HEIGHT } else { COMFORTABLE_ROW_HEIGHT },
         grouping,
         manual,
         reorderable: grouping == Grouping::Plain && manual,
@@ -683,7 +686,7 @@ pub fn show(ui: &mut egui::Ui, st: &mut AppState) {
         empty_state(ui, st, link.as_deref());
     } else {
         let link_h = if link.is_some() { 30.0 } else { 0.0 };
-        let max_h = (ui.available_height() - link_h).max(ROW_H);
+        let max_h = (ui.available_height() - link_h).max(view.row_height);
         ui.scope(|ui| {
             // Rows are packed edge to edge; `show_rows` derives the row pitch
             // from this spacing.
@@ -692,7 +695,7 @@ pub fn show(ui: &mut egui::Ui, st: &mut AppState) {
                 .id_salt(scroll_salt(&st.selection))
                 .auto_shrink([false, true])
                 .max_height(max_h)
-                .show_rows(ui, ROW_H, rows.len(), |ui, range| {
+                .show_rows(ui, view.row_height, rows.len(), |ui, range| {
                     draw_rows(ui, st, &mut ls, &rows, range, &view, &mut out);
                 });
         });
@@ -787,7 +790,7 @@ fn handle_keys(ctx: &egui::Context, st: &mut AppState, ls: &mut ListState, rows:
     if ls.rename.is_some() || ctx.memory(|m| m.focused().is_some()) {
         return;
     }
-    if st.confirm.is_some() || st.name_dialog.is_some() || st.palette.open || egui::Popup::is_any_open(ctx) {
+    if st.show_settings || st.confirm.is_some() || st.name_dialog.is_some() || st.palette.open || egui::Popup::is_any_open(ctx) {
         return;
     }
     let selected = st.selected_task.filter(|s| rows.iter().any(|r| r.task_id() == Some(*s)));
@@ -910,8 +913,8 @@ fn draw_rows(
 
     if ls.scroll_to_selected {
         if let Some(pos) = st.selected_task.and_then(|s| rows.iter().position(|r| r.task_id() == Some(s))) {
-            let top = first_top + (pos as f32 - range.start as f32) * ROW_H;
-            ui.scroll_to_rect(Rect::from_min_size(pos2(left, top), vec2(width, ROW_H)), None);
+            let top = first_top + (pos as f32 - range.start as f32) * v.row_height;
+            ui.scroll_to_rect(Rect::from_min_size(pos2(left, top), vec2(width, v.row_height)), None);
         }
         ls.scroll_to_selected = false;
     }
@@ -921,7 +924,7 @@ fn draw_rows(
     }
 
     for i in range {
-        let (_, rect) = ui.allocate_space(vec2(width, ROW_H));
+        let (_, rect) = ui.allocate_space(vec2(width, v.row_height));
         let Some(row) = rows.get(i) else { continue };
         match *row {
             Row::Header { key, count, collapsed } => draw_header(ui, st, ls, rect, key, count, collapsed, v, out),
@@ -1081,7 +1084,7 @@ fn draw_task(
     let Some(task) = task_at(&st.store, id, idx) else { return };
     let done = task.is_done();
     let important = task.important;
-    let has_meta = has_meta(task, v.show_list_pill);
+    let has_meta = has_meta(task, v.show_list_pill, st.settings.show_task_tags);
     let mut title_cy = rect.center().y;
     if ui.is_rect_visible(rect) {
         let pal = &v.pal;
@@ -1128,13 +1131,13 @@ fn draw_task(
         job.wrap = TextWrapping::truncate_at_width(max_w);
         job.break_on_newline = false;
         let galley = painter.layout_job(job);
-        let title_top = if has_meta { rect.top() + 5.0 } else { rect.center().y - galley.size().y / 2.0 };
+        let title_top = rect.center().y - if has_meta { 17.0 } else { galley.size().y / 2.0 };
         title_cy = title_top + galley.size().y / 2.0;
         if !renaming {
             painter.galley(pos2(text_x, title_top), galley, title_color);
         }
         if has_meta {
-            paint_meta(&painter, st, task, pal, text_x, rect.top() + 31.0, rect.right() - STAR_W, v.show_list_pill);
+            paint_meta(&painter, st, task, pal, text_x, rect.center().y + 9.0, rect.right() - STAR_W, v.show_list_pill);
         }
 
         if important || hovered {
@@ -1221,6 +1224,7 @@ fn draw_task(
 fn draw_rename_field(ui: &mut egui::Ui, st: &mut AppState, ls: &mut ListState, rect: Rect, title_cy: f32, out: &mut FrameOut) {
     let Some(r) = ls.rename.as_mut() else { return };
     out.rename_drawn = true;
+    let title_cy = title_cy.max(rect.top() + 11.5);
     let field = Rect::from_min_max(
         pos2(rect.left() + TEXT_X - 5.0, title_cy - 11.5),
         pos2(rect.right() - STAR_W, title_cy + 11.5),
@@ -1245,7 +1249,7 @@ fn draw_rename_field(ui: &mut egui::Ui, st: &mut AppState, ls: &mut ListState, r
     }
 }
 
-fn has_meta(t: &Task, show_list: bool) -> bool {
+fn has_meta(t: &Task, show_list: bool, show_tags: bool) -> bool {
     show_list
         || t.due.is_some()
         || t.recurrence.is_some()
@@ -1255,7 +1259,7 @@ fn has_meta(t: &Task, show_list: bool) -> bool {
         || t.note.is_some()
         || t.estimate_min.is_some_and(|m| m > 0)
         || t.pomodoros > 0
-        || !t.tags.is_empty()
+        || (show_tags && !t.tags.is_empty())
 }
 
 /// The small second line: due, repeat, reminder, subtasks, notes, link,
@@ -1335,9 +1339,11 @@ fn paint_meta(painter: &egui::Painter, st: &AppState, t: &Task, pal: &Palette, x
             }
         }
     }
-    for tag in &t.tags {
-        if !put(format!("#{tag}"), pal.accent, Some(pal.accent)) {
-            return;
+    if st.settings.show_task_tags {
+        for tag in &t.tags {
+            if !put(format!("#{tag}"), pal.accent, Some(pal.accent)) {
+                break;
+            }
         }
     }
 }
@@ -1861,7 +1867,7 @@ mod ui_tests {
             Self { ctx, st, dir, time: 1000.0, pointer: pos2(-10.0, -10.0) }
         }
 
-        fn frame_dt(&mut self, dt: f64, events: Vec<Event>) {
+        fn frame_dt(&mut self, dt: f64, events: Vec<Event>) -> egui::FullOutput {
             self.time += dt;
             let input = RawInput {
                 screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1100.0, 760.0))),
@@ -1871,7 +1877,7 @@ mod ui_tests {
                 ..Default::default()
             };
             let st = &mut self.st;
-            let _ = self.ctx.run_ui(input, |ui| {
+            self.ctx.run_ui(input, |ui| {
                 st.today = crate::model::today();
                 st.now = crate::model::now();
                 st.validate_selection();
@@ -1879,7 +1885,7 @@ mod ui_tests {
                     egui::Panel::right("detail").default_size(360.0).show(ui, |ui| crate::views::detail::show(ui, st));
                 }
                 egui::CentralPanel::default().show(ui, |ui| show(ui, st));
-            });
+            })
         }
 
         fn frame(&mut self, events: Vec<Event>) {
@@ -1991,6 +1997,58 @@ mod ui_tests {
             Selection::Tag("school".into()),
             Selection::Tag("nothing-here".into()),
         ]
+    }
+
+    #[test]
+    fn task_list_preferences_survive_restart_and_older_settings_default_to_today() {
+        let h = Harness::new();
+        let storage = &h.st.storage;
+        std::fs::write(storage.settings_path(), r#"{"sort":"Due"}"#).unwrap();
+        let mut reopened = AppState::new(Storage::new(h.dir.clone()));
+        assert_eq!(reopened.selection, Selection::Smart(Smart::Today));
+        assert_eq!(reopened.settings.sort, SortBy::Due);
+        assert!(!reopened.settings.compact_task_rows);
+        assert!(reopened.settings.show_task_tags);
+
+        reopened.settings.startup_list = Smart::Important;
+        reopened.settings.compact_task_rows = true;
+        reopened.settings.show_task_tags = false;
+        reopened.settings_dirty = true;
+        assert!(reopened.save_all());
+        let reopened = AppState::new(Storage::new(h.dir.clone()));
+        assert_eq!(reopened.selection, Selection::Smart(Smart::Important));
+        assert!(reopened.settings.compact_task_rows);
+        assert!(!reopened.settings.show_task_tags);
+    }
+
+    #[test]
+    fn list_density_and_tag_visibility_update_the_painted_rows() {
+        let mut h = Harness::new();
+        let list = h.st.store.inbox_id();
+        h.st.selection = Selection::List(list);
+        let first = h.st.store.add_task(list, "First");
+        h.st.store.task_mut(first).unwrap().tags.push("seminar".into());
+        let second = h.st.store.add_task(list, "Second");
+        let painted = |output: &egui::FullOutput, text: &str| {
+            output.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Text(t) if t.galley.text() == text))
+        };
+        h.idle(2);
+        assert!(painted(&h.frame_dt(0.1, vec![]), "#seminar"));
+        let original = h.row_rect(first).unwrap();
+        assert_eq!(original.height(), COMFORTABLE_ROW_HEIGHT);
+        h.st.settings.compact_task_rows = true;
+        h.st.settings.show_task_tags = false;
+        h.idle(2);
+        let compact = h.frame_dt(0.1, vec![]);
+        assert!(painted(&compact, "First"));
+        assert!(!painted(&compact, "#seminar"));
+        let a = h.row_rect(first).unwrap();
+        let b = h.row_rect(second).unwrap();
+        assert_eq!(a.height(), COMPACT_ROW_HEIGHT);
+        assert_eq!(a.bottom(), b.top());
+        h.click(b.center());
+        assert_eq!(h.st.selected_task, Some(second));
+        assert_eq!(h.st.store.task(first).unwrap().tags, ["seminar"]);
     }
 
     #[test]

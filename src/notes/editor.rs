@@ -2,7 +2,7 @@
 mod find;
 mod toolbar;
 
-use std::{ops::Range, sync::Arc, time::Instant};
+use std::{fmt::Write, ops::Range, sync::Arc, time::Instant};
 
 use eframe::egui::{
     self,
@@ -30,7 +30,7 @@ pub struct EditorState {
     focus_body: bool,
     find: FindBar,
     layout: Option<LayoutCache>,
-    stats: Option<(u64, usize)>,
+    stats: WordCount,
     composing: bool,
     deferred_input: Vec<egui::Event>,
 }
@@ -73,25 +73,26 @@ pub(super) fn toggle_mode(ed: &mut EditorState) {
     ed.focus_body = !ed.reading;
 }
 
-pub(super) fn status_line(note: &OpenNote, ed: &mut EditorState) -> String {
-    let hash = if note.last_edit.is_none() {
-        note.saved_hash
-    } else {
-        hash_str(&note.text)
-    };
-    let words = match ed.stats {
-        Some((old, words)) if old == hash => words,
-        _ => {
-            let words = note.text.split_whitespace().count();
-            ed.stats = Some((hash, words));
-            words
-        }
-    };
-    format!(
-        "{words} word{} · {} min read",
-        if words == 1 { "" } else { "s" },
-        words.div_ceil(220).max(1)
-    )
+#[derive(Default)]
+struct WordCount {
+    saved_hash: u64,
+    last_edit: Option<Instant>,
+    label: String,
+}
+
+pub(super) fn status_line<'a>(note: &OpenNote, ed: &'a mut EditorState) -> &'a str {
+    let stats = &mut ed.stats;
+    if stats.label.is_empty() || stats.saved_hash != note.saved_hash || stats.last_edit != note.last_edit {
+        let words = note.text.split_whitespace().count();
+        stats.label.clear();
+        let _ = write!(
+            stats.label, "{words} word{} · {} min read",
+            if words == 1 { "" } else { "s" }, words.div_ceil(220).max(1)
+        );
+        stats.saved_hash = note.saved_hash;
+        stats.last_edit = note.last_edit;
+    }
+    &stats.label
 }
 
 #[derive(Default)]
@@ -231,14 +232,15 @@ pub fn show(
             ed.find.open = false;
             ed.focus_body = true;
         }
-        let level =
-            match markdown::paragraph_style(commands::current_line(&note.text, ed.selection.end))
-                .kind
-            {
+        let mut action = if settings.editor_show_toolbar {
+            let level = match markdown::paragraph_style(commands::current_line(&note.text, ed.selection.end)).kind {
                 Block::Heading(n) => n,
                 _ => 0,
             };
-        let mut action = toolbar::show(ui, level, &mut ed.find);
+            toolbar::show(ui, level, &mut ed.find)
+        } else {
+            None
+        };
         if body_focused {
             order_list_input(ui, &mut ed.deferred_input);
             if consume(ui, Modifiers::COMMAND, Key::F) {
@@ -250,6 +252,7 @@ pub fn show(
             let ime_event = ui.input(|i| i.events.iter().any(|e| matches!(e, egui::Event::Ime(_))));
             if !ime_event && !ed.composing {
                 if action.is_none()
+                    && ui.input(|i| i.key_pressed(Key::Tab))
                     && markdown::classify(commands::current_line(&note.text, ed.selection.start))
                         .kind
                         .list()
@@ -272,10 +275,11 @@ pub fn show(
                 } if *modifiers == Modifiers::NONE)
                     })
                 }) {
-                    let before = note.text.clone();
-                    if let Some(selection) = commands::enter(&mut note.text, ed.selection.clone()) {
+                    if let Some(selection) = commands::enter(
+                        &mut note.text, ed.selection.clone(), settings.editor_continue_lists,
+                        |original| checkpoint(ui.ctx(), id, original, &ed.selection),
+                    ) {
                         consume(ui, Modifiers::NONE, Key::Enter);
-                        checkpoint(ui.ctx(), id, &before, &ed.selection);
                         ed.selection = selection;
                         scroll_to = Some(ed.selection.end);
                         output.changed = true;
@@ -444,6 +448,7 @@ mod tests {
         ctx: Context,
         note: OpenNote,
         editor: EditorState,
+        settings: Settings,
     }
 
     impl Harness {
@@ -460,6 +465,7 @@ mod tests {
                     disk_mtime: None,
                 },
                 editor: EditorState::default(),
+                settings: Settings::default(),
             };
             jump_to(&mut h.editor, text.chars().count());
             h.frame(Vec::new(), Modifiers::NONE);
@@ -480,7 +486,7 @@ mod tests {
             };
             let _ = self.ctx.run_ui(input, |ui| {
                 egui::CentralPanel::default().show(ui, |ui| {
-                    show(ui, &mut self.note, &mut self.editor, &Settings::default());
+                    show(ui, &mut self.note, &mut self.editor, &self.settings);
                 });
             });
         }
@@ -529,6 +535,31 @@ mod tests {
         assert!(!h.editor.find.open);
         h.frame(vec![Event::Text("hiver".into())], Modifiers::NONE);
         assert_eq!(h.note.text, "🎵 ÉTÉ 学 hiver");
+    }
+
+    #[test]
+    fn hiding_toolbar_preserves_focus_shortcuts_and_find() {
+        let mut h = Harness::new("Été");
+        h.settings.editor_show_toolbar = false;
+        h.key(Modifiers::COMMAND, Key::A);
+        h.key(Modifiers::COMMAND, Key::B);
+        assert_eq!(h.note.text, "**Été**");
+        h.key(Modifiers::COMMAND, Key::F);
+        assert!(h.editor.find.open);
+    }
+
+    #[test]
+    fn disabled_list_continuation_inserts_plain_newlines_and_preserves_code_indent() {
+        let mut h = Harness::new("- [x] réviser");
+        h.settings.editor_continue_lists = false;
+        h.key(Modifiers::NONE, Key::Enter);
+        assert_eq!(h.note.text, "- [x] réviser\n");
+        let mut code = Harness::new("~~~\n  é");
+        code.settings.editor_continue_lists = false;
+        code.key(Modifiers::NONE, Key::Enter);
+        assert_eq!(code.note.text, "~~~\n  é\n  ");
+        code.key(Modifiers::COMMAND, Key::Z);
+        assert_eq!(code.note.text, "~~~\n  é");
     }
 
     #[test]

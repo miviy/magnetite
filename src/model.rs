@@ -428,6 +428,49 @@ pub enum ThemeChoice {
     System,
 }
 
+/// Built-in smart lists.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+pub enum Smart {
+    /// Due today or overdue (and not deferred).
+    #[default]
+    Today,
+    /// Due within the next 7 days.
+    Upcoming,
+    /// Everything not done.
+    All,
+    /// Important or high priority.
+    Important,
+    /// No due date.
+    Someday,
+    /// Completed tasks.
+    Completed,
+}
+
+impl Smart {
+    pub const ALL: [Smart; 6] =
+        [Smart::Today, Smart::Upcoming, Smart::All, Smart::Important, Smart::Someday, Smart::Completed];
+    pub fn label(self) -> &'static str {
+        match self {
+            Smart::Today => "Today",
+            Smart::Upcoming => "Next 7 days",
+            Smart::All => "All tasks",
+            Smart::Important => "Important",
+            Smart::Someday => "Someday",
+            Smart::Completed => "Completed",
+        }
+    }
+    pub fn icon(self) -> &'static str {
+        match self {
+            Smart::Today => "☀",
+            Smart::Upcoming => "📅",
+            Smart::All => "☰",
+            Smart::Important => "★",
+            Smart::Someday => "☁",
+            Smart::Completed => "✔",
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub enum SortBy {
     #[default]
@@ -451,6 +494,8 @@ impl SortBy {
     }
 }
 
+pub const MAX_REMINDER_SNOOZE_MIN: u32 = 24 * 60;
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
@@ -459,6 +504,10 @@ pub struct Settings {
     pub zoom: f32,
     pub view: ViewMode,
     pub sort: SortBy,
+    /// Smart list selected when the app starts.
+    pub startup_list: Smart,
+    pub compact_task_rows: bool,
+    pub show_task_tags: bool,
     pub show_completed: bool,
     pub week_starts_monday: bool,
     /// A task with no explicit urgency counts as urgent when due within N days.
@@ -469,10 +518,18 @@ pub struct Settings {
     pub notifications: bool,
     /// Default reminder offset in minutes before a timed due date (quick add).
     pub default_reminder_min: Option<u32>,
+    /// Length of the first snooze option on a reminder alert.
+    pub reminder_snooze_min: u32,
+    pub pomodoro_auto_start_breaks: bool,
+    pub pomodoro_auto_start_focus: bool,
     pub pomodoro_work_min: u32,
     pub pomodoro_short_break_min: u32,
     pub pomodoro_long_break_min: u32,
     pub pomodoro_long_every: u32,
+    pub editor_show_toolbar: bool,
+    pub editor_show_word_count: bool,
+    pub editor_continue_lists: bool,
+    pub editor_show_outline: bool,
     /// Editor body font size in points.
     pub editor_font_size: f32,
     /// Maximum width of the note text column (readability), in points.
@@ -494,16 +551,26 @@ impl Default for Settings {
             zoom: 1.0,
             view: ViewMode::List,
             sort: SortBy::Manual,
+            startup_list: Smart::Today,
+            compact_task_rows: false,
+            show_task_tags: true,
             show_completed: false,
             week_starts_monday: true,
             auto_urgent_days: 2,
             auto_archive_days: 30,
             notifications: true,
             default_reminder_min: None,
+            reminder_snooze_min: 10,
+            pomodoro_auto_start_breaks: true,
+            pomodoro_auto_start_focus: false,
             pomodoro_work_min: 25,
             pomodoro_short_break_min: 5,
             pomodoro_long_break_min: 15,
             pomodoro_long_every: 4,
+            editor_show_toolbar: true,
+            editor_show_word_count: true,
+            editor_continue_lists: true,
+            editor_show_outline: true,
             editor_font_size: 16.0,
             editor_max_width: 760.0,
             autosave_secs: 1.0,
