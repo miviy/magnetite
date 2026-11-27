@@ -9,7 +9,7 @@ fn group(ui: &mut Ui, title: &str, rows: impl FnOnce(&mut Ui)) {
     ui.add_space(3.0);
     ui.label(RichText::new(title).font(theme::bold(15.0)));
     egui::Grid::new(title)
-        .num_columns(3)
+        .num_columns(2)
         .min_col_width(0.0)
         .spacing([12.0, 6.0])
         .show(ui, rows);
@@ -23,18 +23,37 @@ fn row<T: PartialEq>(
     default: T,
     edit: impl FnOnce(&mut Ui, &mut T) -> Response,
 ) {
-    let caption = ui.label(label);
+    let caption = ui.horizontal(|ui| {
+        let caption = ui.label(label);
+        if reset_arrow(ui, label, *value != default) { *value = default; }
+        caption
+    }).inner;
     edit(ui, value).labelled_by(caption.id);
-    let reset = ui.add_enabled(*value != default, egui::Button::new("Reset").small());
-    if reset
-        .on_hover_ui(|ui| {
-            ui.label(format!("Restore the default for {label}"));
-        })
-        .clicked()
-    {
-        *value = default;
-    }
     ui.end_row();
+}
+
+pub(super) fn reset_arrow(ui: &mut Ui, label: &str, changed: bool) -> bool {
+    // Reserve the same space in both states so neighboring controls stay put.
+    let (_, rect) = ui.allocate_space(egui::vec2(22.0, 22.0));
+    if !changed { return false; }
+    let id = egui::Id::new(("settings.reset", label));
+    let response = ui.interact(rect, id, egui::Sense::click());
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, ui.is_enabled(), format!("Reset {label}")));
+    let active = response.hovered() || response.has_focus();
+    let style = ui.style().interact(&response);
+    if active { ui.painter().rect_filled(rect, 4, style.weak_bg_fill); }
+    let tint = if active { style.fg_stroke.color } else { ui.visuals().weak_text_color() };
+    let stroke = egui::Stroke::new(1.4, tint);
+    let p = |x, y| rect.center() + egui::vec2(x, y);
+    let painter = ui.painter();
+    painter.line_segment([p(-6.0, -3.0), p(1.0, -3.0)], stroke);
+    painter.line_segment([p(-6.0, -3.0), p(-2.0, -7.0)], stroke);
+    painter.line_segment([p(-6.0, -3.0), p(-2.0, 1.0)], stroke);
+    painter.add(egui::epaint::CubicBezierShape::from_points_stroke(
+        [p(1.0, -3.0), p(8.0, -3.0), p(8.0, 5.0), p(1.0, 5.0)], false, egui::Color32::TRANSPARENT, stroke,
+    ));
+    painter.line_segment([p(1.0, 5.0), p(-1.0, 5.0)], stroke);
+    response.on_hover_ui(|ui| { ui.label(format!("Restore the default for {label}")); }).clicked()
 }
 
 fn toggle(ui: &mut Ui, label: &str, value: &mut bool, default: bool) {

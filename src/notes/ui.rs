@@ -39,7 +39,7 @@ const ROW_H: f32 = 24.0;
 /// Horizontal indent per tree level.
 const INDENT: f32 = 14.0;
 const OUTLINE_ROW_H: f32 = 22.0;
-const RECENT_COUNT: usize = 12;
+const RECENT_COUNT: usize = 4;
 /// The outline panel is only shown when the note area is at least this wide.
 const OUTLINE_MIN_WIDTH: f32 = 900.0;
 const UNTITLED: &str = "Untitled";
@@ -132,8 +132,6 @@ struct NewFolder {
     parent: String,
     buf: String,
     focus: bool,
-    /// Shown in the sidebar (true) or on the notes home page (false).
-    in_sidebar: bool,
 }
 
 /// Identifies one state of `st.notes.entries` (every scan replaces them).
@@ -154,8 +152,6 @@ struct HomeCache {
     key: Option<ScanKey>,
     /// Indices into `entries` of the most recently modified notes.
     recent: Vec<usize>,
-    /// (index of notebook entry, number of notes inside).
-    notebooks: Vec<(usize, usize)>,
 }
 
 /// UI state of the notes section (lives in `AppState::notes_ui`).
@@ -244,7 +240,7 @@ enum Action {
     StartRename(String, String),
     CommitRename,
     CancelRename,
-    PromptNotebook { in_sidebar: bool },
+    PromptNotebook,
     PromptSection(Option<String>),
     CommitNewFolder,
     CancelNewFolder,
@@ -475,7 +471,7 @@ fn sidebar_header(ui: &mut egui::Ui, st: &mut AppState, actions: &mut Vec<Action
         let nui = &mut st.notes_ui;
         let r = ui.add(
             egui::TextEdit::singleline(&mut nui.filter)
-                .hint_text("🔍 Filter notes…")
+                .hint_text("Filter notes…")
                 .desired_width(w)
                 .char_limit(200),
         );
@@ -491,7 +487,7 @@ fn sidebar_header(ui: &mut egui::Ui, st: &mut AppState, actions: &mut Vec<Action
             }
         }
         r.on_hover_text("Show only notes whose name contains this text (Enter opens the first match, Esc clears)");
-        ui.menu_button(RichText::new("➕").size(14.0), |ui| new_menu(ui, actions))
+        ui.menu_button(RichText::new("+").size(14.0), |ui| new_menu(ui, actions))
             .response
             .on_hover_text("New note, notebook, section, daily note or template");
     });
@@ -505,7 +501,7 @@ fn new_menu(ui: &mut egui::Ui, actions: &mut Vec<Action>) {
         ui.close();
     }
     if ui.button("📓  New notebook…").on_hover_text("A top-level folder, e.g. one per class").clicked() {
-        actions.push(Action::PromptNotebook { in_sidebar: true });
+        actions.push(Action::PromptNotebook);
         ui.close();
     }
     if ui.button("📁  New section…").on_hover_text("A folder inside the current notebook").clicked() {
@@ -517,7 +513,12 @@ fn new_menu(ui: &mut egui::Ui, actions: &mut Vec<Action>) {
         actions.push(Action::Daily);
         ui.close();
     }
-    ui.menu_button("📑  From template", |ui| template_items(ui, actions));
+    ui.menu_button("From template", |ui| template_items(ui, actions));
+    ui.separator();
+    if ui.button("Open notes folder").clicked() {
+        actions.push(Action::OpenRoot);
+        ui.close();
+    }
 }
 
 fn template_items(ui: &mut egui::Ui, actions: &mut Vec<Action>) {
@@ -530,12 +531,14 @@ fn template_items(ui: &mut egui::Ui, actions: &mut Vec<Action>) {
 }
 
 fn tree_area(ui: &mut egui::Ui, st: &mut AppState, pal: &Palette, actions: &mut Vec<Action>) {
-    if st.notes_ui.new_folder.as_ref().is_some_and(|n| n.in_sidebar) {
+    if st.notes_ui.new_folder.is_some() {
         new_folder_prompt(ui, st, pal, actions);
     }
 
     if st.notes.entries.is_empty() {
-        empty_tree(ui, pal, actions);
+        if st.notes_ui.new_folder.is_none() {
+            ui.weak("No notebooks yet");
+        }
         return;
     }
 
@@ -602,20 +605,6 @@ fn tree_area(ui: &mut egui::Ui, st: &mut AppState, pal: &Palette, actions: &mut 
     });
     nui.tree_scroll = (out.state.offset.y, out.inner_rect.height());
     nui.rows = rows;
-}
-
-fn empty_tree(ui: &mut egui::Ui, pal: &Palette, actions: &mut Vec<Action>) {
-    ui.add_space(24.0);
-    ui.vertical_centered(|ui| {
-        ui.label(RichText::new("📓").size(28.0).color(pal.muted));
-        ui.add_space(4.0);
-        ui.label(RichText::new("No notebooks yet").strong());
-        ui.label(RichText::new("Create one for each class, e.g. \u{2018}CS 101\u{2019}.").small().color(pal.muted));
-        ui.add_space(8.0);
-        if ui.button("📓  New notebook").clicked() {
-            actions.push(Action::PromptNotebook { in_sidebar: true });
-        }
-    });
 }
 
 /// Shared, read-only data for drawing tree rows.
@@ -1004,7 +993,6 @@ fn home_page(ui: &mut egui::Ui, st: &mut AppState) {
         let entries = &st.notes.entries;
         let home = &mut st.notes_ui.home;
         home.recent = recent_notes(entries, RECENT_COUNT);
-        home.notebooks = notebook_counts(entries);
         home.key = Some(key);
     }
     egui::ScrollArea::vertical().id_salt("notes_home").auto_shrink([false, false]).show(ui, |ui| {
@@ -1027,121 +1015,29 @@ fn section_caption(ui: &mut egui::Ui, text: &str, pal: &Palette) {
     ui.add_space(2.0);
 }
 
-fn home_contents(ui: &mut egui::Ui, st: &mut AppState, pal: &Palette, actions: &mut Vec<Action>) {
-    ui.add_space(28.0);
-    ui.label(RichText::new("Notes").font(theme::bold(30.0)));
-    ui.add_space(4.0);
-    ui.label(
-        RichText::new(
-            "Keep one notebook per class or project, with sections for lectures, labs or readings. \
-             Every note is a plain Markdown (.md) file, so your notes stay portable and open in any editor.",
-        )
-        .color(pal.muted),
-    );
-    ui.add_space(2.0);
-    ui.horizontal_wrapped(|ui| {
-        ui.label(RichText::new(format!("Stored in {}", st.notes.root.display())).small().color(pal.muted));
-        if ui.small_button("📂 Open folder").on_hover_text("Open the notes folder in your file manager").clicked() {
-            actions.push(Action::OpenRoot);
-        }
-    });
-    ui.add_space(14.0);
-    ui.horizontal_wrapped(|ui| {
-        let shortcut = crate::app::shortcut_text(ui.ctx(), "Shift+N");
-        if ui.button("📄  New note").on_hover_text(format!("New note in the current notebook ({shortcut})")).clicked() {
-            actions.push(Action::NewNote(None));
-        }
-        if ui.button("📓  New notebook").on_hover_text("A top-level folder, e.g. one per class").clicked() {
-            actions.push(Action::PromptNotebook { in_sidebar: false });
-        }
-        if ui.button("📅  Today's daily note").on_hover_text("Opens (or creates) today's note in \u{201c}Daily\u{201d}").clicked() {
-            actions.push(Action::Daily);
-        }
-        ui.menu_button("📑  From template", |ui| template_items(ui, actions));
-    });
-    if st.notes_ui.new_folder.as_ref().is_some_and(|n| !n.in_sidebar) {
-        ui.add_space(10.0);
-        new_folder_prompt(ui, st, pal, actions);
-    }
-    ui.add_space(20.0);
-
-    if st.notes_ui.home.notebooks.is_empty() {
-        egui::Frame::new()
-            .fill(pal.card)
-            .stroke(Stroke::new(1.0, pal.border))
-            .corner_radius(10)
-            .inner_margin(Margin::same(20))
-            .show(ui, |ui| {
-                ui.set_width(ui.available_width());
-                ui.vertical_centered(|ui| {
-                    ui.label(RichText::new("📓").size(34.0).color(pal.accent));
-                    ui.add_space(6.0);
-                    ui.label(RichText::new("Create a notebook for each class, e.g. \u{2018}CS 101\u{2019}").strong().size(16.0));
-                    ui.add_space(2.0);
-                    ui.label(
-                        RichText::new("Inside a notebook you can add sections such as Lectures or Labs, and as many notes as you like.")
-                            .color(pal.muted),
-                    );
-                    ui.add_space(10.0);
-                    if ui.button("📓  Create your first notebook").clicked() {
-                        actions.push(Action::PromptNotebook { in_sidebar: false });
-                    }
-                });
-            });
-    } else {
-        section_caption(ui, "NOTEBOOKS", pal);
-        ui.horizontal_wrapped(|ui| {
-            for &(i, count) in &st.notes_ui.home.notebooks {
-                if let Some(e) = st.notes.entries.get(i) {
-                    if notebook_card(ui, e, count, pal).clicked() {
-                        actions.push(Action::RevealDir(e.rel.clone()));
-                    }
-                }
+fn home_contents(ui: &mut egui::Ui, st: &AppState, pal: &Palette, actions: &mut Vec<Action>) {
+    ui.add_space(24.0);
+    ui.horizontal(|ui| {
+        ui.label(RichText::new("Notes").font(theme::bold(24.0)));
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            if ui.button("New note").clicked() {
+                actions.push(Action::NewNote(None));
             }
         });
-        ui.add_space(20.0);
-        section_caption(ui, "RECENT", pal);
-        if st.notes_ui.home.recent.is_empty() {
-            ui.label(RichText::new("No notes yet. Create one with \u{201c}New note\u{201d}.").color(pal.muted));
-        } else {
-            let now = SystemTime::now();
-            for &i in &st.notes_ui.home.recent {
-                if let Some(e) = st.notes.entries.get(i) {
-                    if recent_row(ui, e, now, pal).clicked() {
-                        actions.push(Action::Open(e.rel.clone()));
-                    }
-                }
+    });
+    if st.notes_ui.home.recent.is_empty() {
+        return;
+    }
+    ui.add_space(18.0);
+    section_caption(ui, "Recently edited", pal);
+    let now = SystemTime::now();
+    for &i in &st.notes_ui.home.recent {
+        if let Some(entry) = st.notes.entries.get(i) {
+            if recent_row(ui, entry, now, pal).clicked() {
+                actions.push(Action::Open(entry.rel.clone()));
             }
         }
     }
-    ui.add_space(24.0);
-    ui.label(
-        RichText::new(
-            "Tips: link notes with [[Note name]]; clicking a link to a note that doesn't exist yet creates it. \
-             Drag notes onto folders in the sidebar to move them. Deleted notes go to the trash.",
-        )
-        .small()
-        .color(pal.muted),
-    );
-    ui.add_space(24.0);
-}
-
-fn notebook_card(ui: &mut egui::Ui, e: &NoteEntry, count: usize, pal: &Palette) -> egui::Response {
-    let (rect, resp) = ui.allocate_exact_size(egui::vec2(168.0, 54.0), Sense::click());
-    if ui.is_rect_visible(rect) {
-        let vis = ui.visuals();
-        let painter = ui.painter();
-        let fill = if resp.hovered() { pal.card_hover } else { pal.card };
-        painter.rect_filled(rect, 8.0, fill);
-        painter.rect_stroke(rect, 8.0, Stroke::new(1.0, if resp.hovered() { pal.accent } else { pal.border }), egui::StrokeKind::Inside);
-        painter.text(egui::pos2(rect.left() + 18.0, rect.center().y), Align2::CENTER_CENTER, "📓", FontId::proportional(16.0), pal.accent);
-        let x = rect.left() + 34.0;
-        let max_w = rect.right() - 8.0 - x;
-        paint_truncated(painter, egui::pos2(x, rect.top() + 19.0), &e.name, theme::bold(14.0), vis.strong_text_color(), max_w);
-        let sub = format!("{count} note{}", if count == 1 { "" } else { "s" });
-        paint_truncated(painter, egui::pos2(x, rect.top() + 37.0), &sub, FontId::proportional(12.0), pal.muted, max_w);
-    }
-    resp.on_hover_text("Show in the sidebar")
 }
 
 fn recent_row(ui: &mut egui::Ui, e: &NoteEntry, now: SystemTime, pal: &Palette) -> egui::Response {
@@ -1152,22 +1048,19 @@ fn recent_row(ui: &mut egui::Ui, e: &NoteEntry, now: SystemTime, pal: &Palette) 
         if resp.hovered() {
             painter.rect_filled(rect, 6.0, pal.card_hover);
         }
-        painter.text(egui::pos2(rect.left() + 16.0, rect.center().y), Align2::CENTER_CENTER, "📄", FontId::proportional(14.0), pal.muted);
-        let when = e.modified.map(|m| relative_time(m, now)).unwrap_or_default();
-        let when_w = 110.0;
-        let x = rect.left() + 34.0;
-        let max_w = rect.right() - when_w - x;
+        let show_date = rect.width() >= 320.0;
+        let x = rect.left() + 4.0;
+        let max_w = rect.right() - x - if show_date { 105.0 } else { 4.0 };
         paint_truncated(painter, egui::pos2(x, rect.top() + 13.0), &e.name, FontId::proportional(14.0), vis.text_color(), max_w);
         let parent = parent_rel(&e.rel);
-        let place = if parent.is_empty() { "Top level".to_string() } else { parent.replace('/', " › ") };
-        paint_truncated(painter, egui::pos2(x, rect.top() + 28.0), &place, FontId::proportional(11.5), pal.muted, max_w);
-        painter.text(
-            egui::pos2(rect.right() - 10.0, rect.center().y),
-            Align2::RIGHT_CENTER,
-            when,
-            FontId::proportional(12.0),
-            pal.muted,
-        );
+        let place = if parent.is_empty() { "Top level" } else { parent };
+        paint_truncated(painter, egui::pos2(x, rect.top() + 28.0), place, FontId::proportional(11.5), pal.muted, max_w);
+        if let Some(time) = e.modified.filter(|_| show_date) {
+            painter.text(
+                egui::pos2(rect.right() - 4.0, rect.center().y), Align2::RIGHT_CENTER, relative_time(time, now),
+                FontId::proportional(12.0), pal.muted,
+            );
+        }
     }
     resp
 }
@@ -1197,12 +1090,14 @@ fn note_page(ui: &mut egui::Ui, st: &mut AppState) {
         if let Some(note) = st.open_note.as_ref() {
             refresh_outline(&mut st.notes_ui.outline, note);
         }
-        egui::Panel::right("note_outline")
-            .resizable(true)
-            .default_size(200.0)
-            .size_range(150.0..=360.0)
-            .frame(egui::Frame::NONE.inner_margin(Margin { left: 12, right: 0, top: 0, bottom: 0 }))
-            .show(ui, |ui| outline_panel(ui, st, &pal, &mut actions));
+        if !st.notes_ui.outline.items.is_empty() {
+            egui::Panel::right("note_outline")
+                .resizable(true)
+                .default_size(200.0)
+                .size_range(150.0..=360.0)
+                .frame(egui::Frame::NONE.inner_margin(Margin { left: 12, right: 0, top: 0, bottom: 0 }))
+                .show(ui, |ui| outline_panel(ui, st, &pal, &mut actions));
+        }
     } else if !st.settings.editor_show_outline && st.notes_ui.outline.valid {
         st.notes_ui.outline = OutlineCache::default();
     }
@@ -1360,12 +1255,8 @@ fn refresh_outline(cache: &mut OutlineCache, note: &OpenNote) {
 
 fn outline_panel(ui: &mut egui::Ui, st: &mut AppState, pal: &Palette, actions: &mut Vec<Action>) {
     ui.add_space(6.0);
-    section_caption(ui, "OUTLINE", pal);
+    section_caption(ui, "Outline", pal);
     let items = &st.notes_ui.outline.items;
-    if items.is_empty() {
-        ui.label(RichText::new("No headings yet. Start a line with # to add one.").small().color(pal.muted));
-        return;
-    }
     let min_level = items.iter().map(|h| h.0).min().unwrap_or(1);
     egui::ScrollArea::vertical().id_salt("note_outline_rows").auto_shrink([false, false]).show_rows(
         ui,
@@ -1468,8 +1359,8 @@ fn apply(ui: &egui::Ui, st: &mut AppState, action: Action) {
         }
         Action::CommitRename => commit_rename(st),
         Action::CancelRename => st.notes_ui.rename = None,
-        Action::PromptNotebook { in_sidebar } => {
-            st.notes_ui.new_folder = Some(NewFolder { parent: String::new(), buf: String::new(), focus: true, in_sidebar });
+        Action::PromptNotebook => {
+            st.notes_ui.new_folder = Some(NewFolder { parent: String::new(), buf: String::new(), focus: true });
         }
         Action::PromptSection(parent) => {
             let parent = match parent {
@@ -1480,7 +1371,7 @@ fn apply(ui: &egui::Ui, st: &mut AppState, action: Action) {
                 },
             };
             reveal_folder(&mut st.notes_ui, &parent);
-            st.notes_ui.new_folder = Some(NewFolder { parent, buf: String::new(), focus: true, in_sidebar: true });
+            st.notes_ui.new_folder = Some(NewFolder { parent, buf: String::new(), focus: true });
         }
         Action::CommitNewFolder => commit_new_folder(st),
         Action::CancelNewFolder => st.notes_ui.new_folder = None,
@@ -2180,32 +2071,20 @@ pub fn filter_mask(entries: &[NoteEntry], needle_lower: &str) -> Vec<bool> {
 
 /// Indices of the `n` most recently modified notes, newest first.
 fn recent_notes(entries: &[NoteEntry], n: usize) -> Vec<usize> {
-    let mut v: Vec<(usize, SystemTime)> =
-        entries.iter().enumerate().filter(|(_, e)| !e.is_dir).filter_map(|(i, e)| e.modified.map(|m| (i, m))).collect();
-    v.sort_by(|a, b| b.1.cmp(&a.1));
-    v.truncate(n);
-    v.into_iter().map(|(i, _)| i).collect()
-}
-
-/// (notebook entry index, number of notes inside it, at any depth).
-fn notebook_counts(entries: &[NoteEntry]) -> Vec<(usize, usize)> {
-    let mut out: Vec<(usize, usize)> = Vec::new();
-    for (i, e) in entries.iter().enumerate() {
-        if e.depth == 0 {
-            if e.is_dir {
-                out.push((i, 0));
-            }
+    // Keep only the visible rows. Equal timestamps retain the notebook tree order.
+    let mut recent: Vec<usize> = Vec::with_capacity(n.min(entries.len()));
+    for (i, entry) in entries.iter().enumerate() {
+        if entry.is_dir || entry.modified.is_none() { continue; }
+        if recent.len() == n && recent.last().is_some_and(|&j| entries[j].modified >= entry.modified) {
             continue;
         }
-        if !e.is_dir {
-            if let Some(last) = out.last_mut() {
-                if entries.get(last.0).is_some_and(|nb| is_within(&e.rel, &nb.rel)) {
-                    last.1 += 1;
-                }
-            }
+        let slot = recent.partition_point(|&j| entries[j].modified >= entry.modified);
+        if slot < n {
+            if recent.len() == n { recent.pop(); }
+            recent.insert(slot, i);
         }
     }
-    out
+    recent
 }
 
 /// "just now", "5 min ago", "3 h ago", "yesterday", "4 days ago", or `None`
@@ -2755,9 +2634,8 @@ mod tests {
     }
 
     #[test]
-    fn counts_and_recent() {
+    fn most_recent_notes_ignore_folders_and_respect_limit() {
         let mut t = tree();
-        assert_eq!(notebook_counts(&t), [(0, 3), (5, 1), (7, 1)]);
         let base = SystemTime::UNIX_EPOCH + Duration::from_secs(1_000_000);
         t[2].modified = Some(base + Duration::from_secs(5));
         t[8].modified = Some(base + Duration::from_secs(10));
@@ -2765,6 +2643,9 @@ mod tests {
         t[0].modified = Some(base + Duration::from_secs(99)); // folders are ignored
         assert_eq!(recent_notes(&t, 12), [8, 2, 9]);
         assert_eq!(recent_notes(&t, 2), [8, 2]);
+        t[9].modified = t[8].modified;
+        assert_eq!(recent_notes(&t, 2), [8, 9]);
+        assert!(recent_notes(&t, 0).is_empty());
     }
 
     #[test]
@@ -3125,7 +3006,7 @@ mod tests {
         assert!(!st.notes.exists(&format!("Daily/{} 2.md", today.format("%Y-%m-%d"))));
 
         // New notebook and section through the inline prompt.
-        run(&mut st, vec![Action::PromptNotebook { in_sidebar: true }], 1280.0);
+        run(&mut st, vec![Action::PromptNotebook], 1280.0);
         if let Some(nf) = st.notes_ui.new_folder.as_mut() {
             nf.buf = "CS 101".into();
         }

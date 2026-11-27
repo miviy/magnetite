@@ -176,6 +176,8 @@ fn setting_changes_and_individual_reset_survive_restart() {
     window.st.settings.show_task_tags = false;
     let before = window.st.settings.clone();
     window.click_label("Tasks");
+    let reset = egui::Id::new(("settings.reset", "Compact rows"));
+    assert!(window.ctx.read_response(reset).is_none());
     window.click_row("Compact rows", "Off");
     assert!(window.st.settings.compact_task_rows);
     assert!(window.st.settings_dirty && window.st.save_all());
@@ -189,7 +191,9 @@ fn setting_changes_and_individual_reset_survive_restart() {
     window.st.show_settings = true;
     window.settle();
     window.click_label("Tasks");
-    window.click_row("Compact rows", "Reset");
+    let arrow = window.ctx.read_response(reset).expect("changed preference has a reset arrow");
+    window.click(arrow.rect.center());
+    assert!(window.ctx.read_response(reset).is_none());
     assert_eq!(window.st.settings, before);
     assert!(window.st.settings_dirty && window.st.save_all());
     assert_eq!(AppState::new(storage).settings, before);

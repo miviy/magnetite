@@ -120,6 +120,8 @@ pub fn show(ctx: &egui::Context, st: &mut AppState) {
     let mut open = true;
     let mut tab = st.settings_tab;
     egui::Window::new("Settings")
+        .fade_in(false)
+        .fade_out(false)
         .open(&mut open)
         .default_size([480.0, 405.0])
         .min_size([265.0, 120.0])
@@ -304,7 +306,10 @@ fn data_section(ui: &mut egui::Ui, st: &AppState, pal: &Palette, archive: Option
                 ui.label("Saved startup folder");
                 ui.add(egui::Label::new(RichText::new(&form.saved).monospace()).selectable(true).wrap());
             }
-            ui.label("New folder");
+            ui.horizontal(|ui| {
+                ui.label("New folder");
+                pending.reset_dir |= preferences::reset_arrow(ui, "Startup folder", form.has_override || form.draft != form.saved);
+            });
             let field = ui.add(egui::TextEdit::singleline(&mut form.draft)
                 .hint_text("/full/path/to/folder").desired_width(f32::INFINITY));
             let edited = form.draft != form.saved;
@@ -312,12 +317,6 @@ fn data_section(ui: &mut egui::Ui, st: &AppState, pal: &Palette, archive: Option
             ui.horizontal(|ui| {
                 if ui.add_enabled(edited, egui::Button::new("Apply")).clicked() || (edited && enter) {
                     pending.apply_dir = Some(form.draft.clone());
-                }
-                if ui.add_enabled(form.has_override || edited || form.read_error.is_some(), egui::Button::new("Reset"))
-                    .on_hover_text("Use the default data folder on the next normal launch")
-                    .clicked()
-                {
-                    pending.reset_dir = true;
                 }
             });
             note(ui, pal, "Folder changes apply after a restart. To take your tasks and notes with you, copy the current folder's contents to the new location.");

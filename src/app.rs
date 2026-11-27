@@ -267,7 +267,7 @@ impl MagnetiteApp {
         ui.add_space(6.0);
         ui.horizontal(|ui| {
             let w = (ui.available_width() - ui.spacing().item_spacing.x) / 2.0;
-            for (sec, label) in [(Section::Tasks, "✔  Tasks"), (Section::Notes, "📝  Notes")] {
+            for (sec, label) in [(Section::Tasks, "Tasks"), (Section::Notes, "Notes")] {
                 let sel = st.section == sec;
                 let b = egui::Button::selectable(sel, RichText::new(label).strong()).min_size(egui::vec2(w, 28.0));
                 if ui.add(b).clicked() {
@@ -525,14 +525,11 @@ impl MagnetiteApp {
         let compact = ui.available_width() < 720.0;
         ui.horizontal(|ui| {
             ui.add_space(4.0);
-            let toggle = ui.add(egui::Button::selectable(!st.focus_mode, "Sidebar"));
-            if toggle.on_hover_text("Toggle sidebar / focus mode (Ctrl/Cmd+Shift+F)").clicked() {
+            if crate::widgets::sidebar_toggle(ui, !st.focus_mode).clicked() {
                 st.focus_mode = !st.focus_mode;
             }
-            ui.label(RichText::new("Magnetite").strong().color(theme::accent(&st.settings)));
-            ui.add_space(12.0);
             let search_w = if compact { 64.0 } else { (ui.available_width() * 0.38).clamp(160.0, 420.0) };
-            let hint = if compact { "Search".to_string() } else { format!("🔍  Search or run a command…   {}", shortcut_text(ui.ctx(), "K")) };
+            let hint = if compact { "Search" } else { "Search tasks, notes and commands…" };
             let b = egui::Button::new(RichText::new(hint).color(ui.visuals().weak_text_color())).min_size(egui::vec2(search_w, 24.0));
             if ui.add(b).clicked() {
                 st.palette.toggle();
@@ -1082,7 +1079,7 @@ mod layout_tests {
         let pointer = |pos, pressed| Event::PointerButton { pos, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE };
         run(&mut app, vec![]);
         let output = run(&mut app, vec![]);
-        let tasks = label_center(&output, "✔  Tasks");
+        let tasks = label_center(&output, "Tasks");
         run(&mut app, vec![Event::PointerMoved(tasks), pointer(tasks, true)]);
         run(&mut app, vec![pointer(tasks, false)]);
         assert_eq!(app.st.section, Section::Tasks);
@@ -1140,9 +1137,11 @@ mod layout_tests {
         assert!(app.st.selected_task.is_some());
         click(&mut app, 560.0, "✕");
         assert!(app.st.selected_task.is_none());
-        click(&mut app, 560.0, "📝  Notes");
+        click(&mut app, 560.0, "Notes");
         assert_eq!(app.st.section, Section::Notes);
-        click(&mut app, 560.0, "✔  Tasks");
+        click(&mut app, 560.0, "New note");
+        assert!(app.st.open_note.is_some());
+        click(&mut app, 560.0, "Tasks");
         assert_eq!(app.st.section, Section::Tasks);
         click(&mut app, 560.0, "Study project");
 
