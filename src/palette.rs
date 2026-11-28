@@ -12,6 +12,7 @@
 //!   (or the underlying data) changes, never on every frame.
 
 use std::borrow::Cow;
+use chrono::{NaiveDateTime, Timelike};
 use std::time::{Duration, Instant};
 
 use eframe::egui::{
@@ -51,7 +52,11 @@ fn lower1(c: char) -> char {
     if c.is_ascii() {
         c.to_ascii_lowercase()
     } else {
-        c.to_lowercase().next().unwrap_or(c)
+        // Simple case folding: final sigma folds like the other lowercase sigma.
+        match c.to_lowercase().next().unwrap_or(c) {
+            '\u{3c2}' => '\u{3c3}',
+            l => l,
+        }
     }
 }
 
@@ -472,6 +477,9 @@ struct DataKey {
     sort: SortBy,
     focus_mode: bool,
     section: Section,
+    /// Due labels ("Tomorrow") and overdue colors depend on the clock: the
+    /// minute keeps both current without rebuilding on every frame.
+    minute: NaiveDateTime,
 }
 
 impl DataKey {
@@ -491,6 +499,7 @@ impl DataKey {
             sort: st.settings.sort,
             focus_mode: st.focus_mode,
             section: st.section,
+            minute: st.now.with_second(0).and_then(|t| t.with_nanosecond(0)).unwrap_or(st.now),
         }
     }
 }
@@ -590,7 +599,9 @@ impl Palette {
         self.items = build_items(st, &self.query, &self.note_hits, &self.note_hits_for, mac);
         self.built = Some((self.query.clone(), key));
         if !same_query {
+            // egui restores the old scroll offset: bring the first row into view.
             self.highlight = 0;
+            self.scroll_to_highlight = true;
         }
         self.highlight = self.highlight.min(self.items.len().saturating_sub(1));
         true
@@ -808,7 +819,9 @@ fn build_items(st: &AppState, query: &str, hits: &[(String, usize, String)], hit
     let q = fold_lower(text);
     let qlen = q.chars().filter(|c| !c.is_whitespace()).count();
     let empty = qlen == 0;
-    let floor = min_score(qlen);
+    // Queries too long for the scorer match as plain subsequences scoring 0;
+    // that long a query is selective enough without a floor.
+    let floor = if qlen > MAX_Q { i32::MIN } else { min_score(qlen) };
     let mut out: Vec<Item> = Vec::new();
 
     // Commands.

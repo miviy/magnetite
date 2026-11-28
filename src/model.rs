@@ -255,6 +255,10 @@ pub struct Task {
     /// Times this (recurring) task has been completed.
     #[serde(default)]
     pub completions: u32,
+    /// Fingerprint of the archive record this task was restored from. It lets
+    /// an interrupted restore finish its archive cleanup after later edits.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub restored_from: Option<u64>,
 }
 
 impl Task {
@@ -284,6 +288,7 @@ impl Task {
             created: now(),
             completed: None,
             completions: 0,
+            restored_from: None,
         }
     }
 
@@ -740,12 +745,28 @@ impl TaskStore {
         self.tasks.iter().filter(|t| t.list == list).map(|t| t.order).max().unwrap_or(0).saturating_add(1)
     }
 
+    /// The order that puts a new task last in `list`. When the largest order
+    /// is exhausted, the list is renumbered first so the task still sorts last.
+    fn append_order(&mut self, list: Id) -> i64 {
+        if self.tasks.iter().any(|t| t.list == list && t.order == i64::MAX) {
+            let mut members: Vec<(i64, Id)> = self.tasks.iter().filter(|t| t.list == list).map(|t| (t.order, t.id)).collect();
+            members.sort_unstable();
+            for (rank, (_, id)) in members.into_iter().enumerate() {
+                if let Some(t) = self.tasks.iter_mut().find(|t| t.id == id) {
+                    t.order = rank as i64 + 1;
+                }
+            }
+            self.dirty = true;
+        }
+        self.next_task_order(list)
+    }
+
     /// A task moved between lists goes to the end of the destination's manual order.
     pub fn move_to_list(&mut self, id: Id, list: Id) -> bool {
         if self.list(list).is_none() || self.task(id).is_none_or(|t| t.list == list) {
             return false;
         }
-        let order = self.next_task_order(list);
+        let order = self.append_order(list);
         if let Some(t) = self.task_mut(id) {
             t.list = list;
             t.order = order;
@@ -757,7 +778,7 @@ impl TaskStore {
     /// Create a task at the end of `list`; returns its id.
     pub fn add_task(&mut self, list: Id, title: &str) -> Id {
         let id = self.alloc_id();
-        let order = self.next_task_order(list);
+        let order = self.append_order(list);
         let mut t = Task::new(id, list, title.trim());
         t.order = order;
         self.tasks.push(t);
@@ -772,7 +793,7 @@ impl TaskStore {
             task.list = self.inbox_id();
         }
         if task.order == 0 {
-            task.order = self.next_task_order(task.list);
+            task.order = self.append_order(task.list);
         }
         let id = task.id;
         self.tasks.push(task);
@@ -799,6 +820,7 @@ impl TaskStore {
     pub fn duplicate_task(&mut self, id: Id) -> Option<Id> {
         let mut t = self.task(id)?.clone();
         t.title.push_str(" (copy)");
+        t.restored_from = None;
         t.created = now();
         t.completed = None;
         t.status = if t.status == Status::Done { Status::Todo } else { t.status };

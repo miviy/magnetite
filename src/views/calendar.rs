@@ -178,6 +178,28 @@ pub fn reschedule(t: &mut Task, day: NaiveDate) -> bool {
     }
 }
 
+/// Change only the deadline: a reminder keeps its offset from the due date,
+/// and the start date is kept unless it would hide the task past its new due
+/// date. Returns `false` if the task was already due that day.
+pub fn change_due(t: &mut Task, day: NaiveDate) -> bool {
+    let old = t.due;
+    if old == Some(day) {
+        return false;
+    }
+    t.due = Some(day);
+    if let (Some(old), Some(rem)) = (old, t.reminder) {
+        if let Some(shifted) = rem.checked_add_signed(day.signed_duration_since(old)) {
+            t.reminder = Some(shifted);
+            t.snoozed_until = None;
+            t.reminder_fired = false;
+        }
+    }
+    if t.start.is_some_and(|s| s > day) {
+        t.start = None;
+    }
+    true
+}
+
 /// Remove a task's due date (and time). Returns `false` if it had none.
 pub fn unschedule(t: &mut Task) -> bool {
     if t.due.is_none() {
@@ -266,6 +288,9 @@ struct CalState {
     quick_add: Option<QuickAdd>,
     /// Text of the "add a task" field in the day panel.
     panel_text: String,
+    /// Day a non-empty `panel_text` draft was started for. It stays attached
+    /// to that day when another day is selected.
+    panel_day: Option<NaiveDate>,
     /// `today` last frame (to follow the date when the app stays open overnight).
     seen_today: NaiveDate,
 }
@@ -279,6 +304,7 @@ impl CalState {
             show_day_panel: true,
             quick_add: None,
             panel_text: String::new(),
+            panel_day: None,
             seen_today: today,
         }
     }
@@ -439,9 +465,9 @@ fn gather(st: &AppState, start: NaiveDate, days: usize) -> Gathered {
         }
         if let Some(rule) = rule {
             occ.clear();
-            // An overdue task that repeats after completion cannot start its
-            // next interval until the user completes it, today at the earliest.
-            let first_due = if rule.from_completion { due.max(st.today) } else { due };
+            // A task that repeats after completion starts its next interval
+            // when it is completed: project from today, as completing it would.
+            let first_due = if rule.from_completion { st.today } else { due };
             occurrences_in_range(first_due, rule, ghost_from, end, &mut occ);
             entries.extend(occ.iter().map(|&d| Entry { day: (d - start).num_days() as u8, ghost: true, ..base }));
         }
@@ -1170,12 +1196,21 @@ fn day_panel(
             }
         });
 
+        let target = match cs.panel_day {
+            Some(draft_day) if !cs.panel_text.is_empty() => draft_day,
+            _ => day,
+        };
         let hint = format!("Add a task on {}\u{2026}", day.format("%a, %b %-d"));
+        if target != day {
+            ui.label(RichText::new(format!("Draft for {}", target.format("%a, %b %-d"))).small().color(pal.muted));
+        }
         let te = ui.add(egui::TextEdit::singleline(&mut cs.panel_text).hint_text(hint).desired_width(f32::INFINITY));
         let te = te.on_hover_text("Press Enter to add. A time like \u{201c}2pm\u{201d} or \u{201c}14:30\u{201d} sets the due time.");
+        cs.panel_day = (!cs.panel_text.is_empty()).then_some(target);
         if te.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
             let text = std::mem::take(&mut cs.panel_text);
-            if add_task_on(st, day, &text).is_some() {
+            cs.panel_day = None;
+            if add_task_on(st, target, &text).is_some() {
                 te.request_focus(); // keep typing the next one
             }
         }

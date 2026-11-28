@@ -433,7 +433,17 @@ fn urgency_buttons(ui: &mut egui::Ui, t: &mut Task, env: &Env) {
 
 fn due_editor(ui: &mut egui::Ui, t: &mut Task, env: &Env) {
     ui.horizontal_wrapped(|ui| {
-        widgets::date_picker_button(ui, "due", &mut t.due, env.today, env.week_starts_monday);
+        let old = t.due;
+        let mut due = t.due;
+        if widgets::date_picker_button(ui, "due", &mut due, env.today, env.week_starts_monday) {
+            match due {
+                // Keep due-relative reminders aligned, as calendar moves do.
+                Some(day) if old.is_some() => {
+                    super::calendar::change_due(t, day);
+                }
+                _ => t.due = due,
+            }
+        }
         if t.due.is_some() {
             widgets::time_picker(ui, "due_time", &mut t.due_time);
         }
@@ -642,7 +652,7 @@ fn tags_editor(ui: &mut egui::Ui, store: &TaskStore, t: &mut Task, ds: &mut Deta
                 for s in suggestions {
                     let b = egui::Button::new(RichText::new(format!("#{s}")).small().color(accent)).frame(false);
                     if ui.add(b).on_hover_text("Add this tag").clicked() {
-                        add_tags(&mut t.tags, &s);
+                        add_tag(&mut t.tags, &s);
                         ds.tag_input.clear();
                         ds.focus = Some(FocusReq::TagInput);
                     }
@@ -853,6 +863,17 @@ fn subtasks(ui: &mut egui::Ui, t: &mut Task, ds: &mut DetailState, env: &Env) {
         });
     }
     if let Some(op) = op {
+        // Editor state (undo history, cursor) is keyed by row: drop it for
+        // every row whose subtask changed so Undo can't restore another's text.
+        let affected = match op {
+            SubOp::Move(i, dir) => i.min(i.saturating_add_signed(dir))..i.max(i.saturating_add_signed(dir)) + 1,
+            SubOp::Delete(i) => i..len,
+        };
+        ui.ctx().data_mut(|d| {
+            for k in affected {
+                d.remove::<egui::text_edit::TextEditState>(sub_id(k));
+            }
+        });
         if let Some(focus_to) = apply_sub_op(&mut t.subtasks, op) {
             // Keep the caret on the moved subtask.
             if ui.memory(|m| m.has_focus(sub_id(op.index()))) {
@@ -1032,12 +1053,10 @@ fn ensure_tasks_notebook(st: &mut AppState) -> std::io::Result<String> {
     if let Some(rel) = find(st) {
         return Ok(rel);
     }
-    if st.notes.abs(TASKS_NOTEBOOK).is_ok_and(|p| p.is_dir()) {
-        // Created outside the app since the last scan.
-        st.notes.scan();
-        if let Some(rel) = find(st) {
-            return Ok(rel);
-        }
+    // It may have been created outside the app (in any letter case) since the last scan.
+    st.notes.scan();
+    if let Some(rel) = find(st) {
+        return Ok(rel);
     }
     st.notes.create_dir("", TASKS_NOTEBOOK)
 }
@@ -1184,6 +1203,18 @@ fn add_tags(tags: &mut Vec<String>, input: &str) -> usize {
         }
     }
     added
+}
+
+/// Add one tag exactly as given (a suggestion such as "client #urgent" stays
+/// a single tag), skipping duplicates. Returns whether it was added.
+fn add_tag(tags: &mut Vec<String>, tag: &str) -> bool {
+    match normalize_tag(tag) {
+        Some(tag) if !tags.iter().any(|t| tag_eq(t, &tag)) => {
+            tags.push(tag);
+            true
+        }
+        _ => false,
+    }
 }
 
 /// Up to `limit` existing tags matching what is being typed (prefix matches
@@ -1449,6 +1480,9 @@ mod tests {
         assert_eq!(add_tags(&mut tags, "ÜBER"), 1);
         assert_eq!(add_tags(&mut tags, "über"), 0);
         assert_eq!(add_tags(&mut tags, ",,"), 0);
+        assert!(add_tag(&mut tags, "client #urgent"));
+        assert!(tags.iter().any(|t| t == "client #urgent"), "a selected suggestion stays one tag");
+        assert!(!add_tag(&mut tags, "Client #urgent"));
         assert!(tag_eq("ÄB", "äb"));
     }
 

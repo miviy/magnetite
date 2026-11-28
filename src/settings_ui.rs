@@ -298,8 +298,8 @@ fn tasks_section(ui: &mut egui::Ui, s: &mut Settings, pal: &Palette) {
             ui,
             pal,
             "Archiving moves completed tasks older than this into archive.jsonl when Magnetite starts, so \
-             they no longer use memory. They stay searchable in Data \u{203a} Archived tasks and can be \
-             restored any time.",
+             they no longer use memory. Data \u{203a} Archived tasks lists the 200 most recently archived \
+             tasks and can restore any of them. Older entries stay in archive.jsonl, a plain text file.",
         );
     });
 }
@@ -461,9 +461,10 @@ fn data_section(ui: &mut egui::Ui, st: &AppState, pal: &Palette, archive: Option
             note(
                 ui,
                 pal,
-                "Takes effect after a restart. Your files are not moved: to keep your data, copy \
-                 everything in the current folder to the new one first. A synced folder (Dropbox, \
-                 iCloud, OneDrive\u{2026}) works well.",
+                "Takes effect after a restart. Your files are not moved. To keep your data: apply the \
+                 new location, quit Magnetite so it saves everything, copy the contents of the current \
+                 folder into the new one, then start Magnetite again. A synced folder (Dropbox, iCloud, \
+                 OneDrive\u{2026}) works well.",
             );
             if let Some(key) = ["MAGNETITE_DIR", "TEMPO_DIR"].into_iter().find(|key| std::env::var_os(key).is_some_and(|v| !v.is_empty())) {
                 ui.label(
@@ -740,51 +741,58 @@ fn push_recent<T>(ring: &mut VecDeque<T>, item: T, cap: usize) {
 }
 
 /// Move an archived task back into the store. The store is saved *before*
-/// the task is removed from the archive. Preserve its ID so a retry after
-/// interruption can finish the removal without inserting a second task.
+/// the record is removed from the archive. The restored task remembers the
+/// record's fingerprint, so a retry after an interrupted cleanup finishes the
+/// removal without inserting a second task, even if the task was edited.
 fn restore_archived(st: &mut AppState, row: &ArchivedRow, reopen: bool) {
     let mut found = None;
     let mut index = 0;
-    if let Err(e) = st.storage.for_each_archived(|task| {
+    if let Err(e) = st.storage.for_each_archived_record(|task, record| {
         if index == row.record_index && task.id == row.id && task.title == row.title
             && task.completed == row.completed && task.list == row.list
         {
-            found = Some(task);
+            found = Some((task, record.to_vec()));
         }
         index += 1;
     }) {
         st.toast_err(format!("Could not read the archive: {e}"));
         return;
     }
-    let Some(original) = found else {
+    let Some((original, record)) = found else {
         st.toast_err("That archive entry is no longer in this position. The list has been refreshed.");
         return;
     };
-    let mut task = original.clone();
-    if st.store.list(task.list).is_none() {
-        task.list = st.store.inbox_id();
-    }
-    if reopen {
+    let key = storage::record_fingerprint(&record);
+    let now = st.now;
+    let reopen_task = |task: &mut Task| {
         task.snoozed_until = None;
         task.status = Status::Todo;
         task.completed = None;
-        if task.reminder.is_some_and(|at| at <= st.now) {
+        if task.reminder.is_some_and(|at| at <= now) {
             task.reminder_fired = true;
         }
-    }
-    let title = widgets::ellipsize(&task.title, 40);
-    let id = task.id;
-    let occupied = id == 0 || id == Id::MAX || st.store.task(id).is_some()
-        || st.store.list(id).is_some() || st.store.folder(id).is_some();
-    // Old workspaces can contain different tasks under one ID. If a previous
-    // restore saved a copy under a new ID, resume its archive cleanup.
-    let already_saved = occupied && st.store.tasks.iter().any(|existing| {
-        task.id = existing.id;
-        *existing == task
-    });
-    let inserted_id = if already_saved {
+    };
+    let title = widgets::ellipsize(&original.title, 40);
+    let already_saved = st.store.tasks.iter().position(|t| t.restored_from == Some(key));
+    let inserted_id = if let Some(pos) = already_saved {
+        if reopen {
+            reopen_task(&mut st.store.tasks[pos]);
+            st.store.dirty = true;
+        }
         None
     } else {
+        let mut task = original;
+        if st.store.list(task.list).is_none() {
+            task.list = st.store.inbox_id();
+        }
+        if reopen {
+            reopen_task(&mut task);
+        }
+        task.restored_from = Some(key);
+        let id = task.id;
+        // Old workspaces can contain different tasks under one ID.
+        let occupied = id == 0 || id == Id::MAX || st.store.task(id).is_some()
+            || st.store.list(id).is_some() || st.store.folder(id).is_some();
         task.id = if occupied { st.store.alloc_id() } else { id };
         let new_id = task.id;
         st.store.next_id = st.store.next_id.max(new_id.saturating_add(1));
@@ -797,7 +805,7 @@ fn restore_archived(st: &mut AppState, row: &ArchivedRow, reopen: bool) {
         st.toast_err(format!("Could not restore: {e}"));
         return;
     }
-    match st.storage.remove_from_archive(&original) {
+    match st.storage.remove_from_archive(&record) {
         Ok(_) => st.toast_ok(format!("Restored \u{201c}{title}\u{201d}")),
         Err(e) => st.toast_err(format!("Restored \u{201c}{title}\u{201d}, but it is still listed in the archive: {e}")),
     }
@@ -1121,6 +1129,37 @@ mod tests {
         restore_archived(&mut st, &row, false);
         assert!(st.toasts.last().is_some_and(|t| t.text.contains("no longer")));
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn interrupted_restore_resumes_after_the_task_was_edited_and_honors_reopen() {
+        let (storage, dir) = tmp_storage("restore-resume");
+        let mut st = AppState::new(storage);
+        let mut done = Task::new(700, st.store.inbox_id(), "Lab report");
+        done.status = Status::Done;
+        done.completed = d(2025, 2, 1).and_hms_opt(9, 0, 0);
+        st.storage.append_archive(std::slice::from_ref(&done)).unwrap();
+        let row = load_archive(&st.storage).rows.remove(0);
+        restore_archived(&mut st, &row, false);
+        // The cleanup is interrupted: the record is still archived.
+        st.storage.append_archive(std::slice::from_ref(&done)).unwrap();
+        st.store.task_mut(700).unwrap().title = "Lab report (edited)".into();
+        st.storage.save_tasks(&mut st.store).unwrap();
+        let row = load_archive(&st.storage).rows.remove(0);
+        restore_archived(&mut st, &row, true);
+        let restored: Vec<&Task> = st.store.tasks.iter().filter(|t| t.title.starts_with("Lab report")).collect();
+        assert_eq!(restored.len(), 1, "no second copy");
+        assert_eq!(restored[0].status, Status::Todo, "Reopen applies to the saved copy");
+        assert_eq!(load_archive(&st.storage).total, 0);
+        // An unrelated task with identical fields does not block a restore.
+        let mut twin = Task::new(701, st.store.inbox_id(), "Quiz");
+        twin.status = Status::Done;
+        st.store.tasks.push(twin.clone());
+        st.storage.append_archive(std::slice::from_ref(&twin)).unwrap();
+        let row = load_archive(&st.storage).rows.remove(0);
+        restore_archived(&mut st, &row, false);
+        assert_eq!(st.store.tasks.iter().filter(|t| t.title == "Quiz").count(), 2);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

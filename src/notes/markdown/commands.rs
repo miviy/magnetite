@@ -70,6 +70,9 @@ pub(crate) fn toggle_inline(
             r = word;
         }
     }
+    if text[r.clone()].contains('\n') {
+        return toggle_inline_per_line(text, r, marker);
+    }
     if encloses_style(&text[..r.start], &text[r.end..], marker) {
         text.replace_range(r.end..r.end + marker.len(), "");
         text.replace_range(r.start - marker.len()..r.start, "");
@@ -94,6 +97,76 @@ pub(crate) fn toggle_inline(
     selection_after(text, r.start + marker.len()..r.end + marker.len())
 }
 
+/// `[label](url)` that reads back as exactly this label and destination:
+/// brackets and backslashes in the label are escaped, and parentheses and
+/// spaces in the destination are percent-encoded (an unmatched parenthesis
+/// would otherwise end or swallow the destination).
+pub(crate) fn link_markup(label: &str, url: &str) -> String {
+    let mut out = String::with_capacity(label.len() + url.len() + 4);
+    out.push('[');
+    for c in label.chars() {
+        if matches!(c, '[' | ']' | '\\') {
+            out.push('\\');
+        }
+        out.push(c);
+    }
+    out.push_str("](");
+    for c in url.chars() {
+        match c {
+            '(' => out.push_str("%28"),
+            ')' => out.push_str("%29"),
+            ' ' => out.push_str("%20"),
+            c => out.push(c),
+        }
+    }
+    out.push(')');
+    out
+}
+
+/// Inline styles cannot span lines in either view, so a multi-line selection
+/// is formatted line by line: each line's text, after its block marker and
+/// without surrounding spaces, gets its own pair of markers. When every such
+/// line is already wrapped, the markers are removed instead.
+fn toggle_inline_per_line(text: &mut String, r: Range<usize>, marker: &str) -> Range<usize> {
+    let selected = &text[r.clone()];
+    let body = |line: &str| {
+        let s = classify(line);
+        let start = (s.indent + s.prefix).min(line.len());
+        let content = &line[start..];
+        let lead = content.len() - content.trim_start().len();
+        start + lead..start + content.trim_end().len()
+    };
+    let wrapped = |line: &str| {
+        let b = &line[body(line)];
+        b.len() >= marker.len() * 2 && b.starts_with(marker) && b.ends_with(marker)
+    };
+    let lines: Vec<&str> = selected.split('\n').collect();
+    let unwrap = lines.iter().filter(|l| !l[body(l)].is_empty()).all(|l| wrapped(l));
+    let mut out = String::with_capacity(selected.len() + lines.len() * marker.len() * 2);
+    for (i, line) in lines.iter().enumerate() {
+        if i != 0 {
+            out.push('\n');
+        }
+        let b = body(line);
+        if b.is_empty() {
+            out.push_str(line);
+            continue;
+        }
+        out.push_str(&line[..b.start]);
+        if unwrap {
+            out.push_str(&line[b.start + marker.len()..b.end - marker.len()]);
+        } else {
+            out.push_str(marker);
+            out.push_str(&line[b.clone()]);
+            out.push_str(marker);
+        }
+        out.push_str(&line[b.end..]);
+    }
+    let start = r.start;
+    text.replace_range(r, &out);
+    selection_after(text, start..start + out.len())
+}
+
 pub(crate) fn insert_link(
     text: &mut String,
     selection: Range<usize>,
@@ -102,14 +175,15 @@ pub(crate) fn insert_link(
     let r = byte_range(text, selection);
     let label = &text[r.clone()];
     let (replacement, pick) = if let Some(url) = pasted_url {
-        let replacement = format!("[{label}]({url})");
+        let replacement = link_markup(label, url);
         let end = replacement.len();
         (replacement, end..end)
     } else if is_web_url(label) {
-        (format!("[]({label})"), 1..1)
+        (link_markup("", label), 1..1)
     } else {
-        let start = 3 + label.len();
-        (format!("[{label}](url)"), start..start + 3)
+        let replacement = link_markup(label, "url");
+        let start = replacement.len() - 4;
+        (replacement, start..start + 3)
     };
     let start = r.start;
     text.replace_range(r, &replacement);
@@ -202,6 +276,12 @@ pub(crate) fn format_lines(text: &mut String, selection: Range<usize>, op: Lines
                 ),
             ),
             Lines::List(_) if remove => (prefix, String::new()),
+            // Lines that already are tasks keep their checked state.
+            Lines::List(List::Task) if kind.list() == Some(List::Task) => {
+                out.push_str(line);
+                at += line.len() + 1;
+                continue;
+            }
             Lines::List(k) => (prefix, k.prefix(i + 1)),
             Lines::Indent if kind.list().is_some() => (0, "  ".to_owned()),
             Lines::Outdent if kind.list().is_some() => (
@@ -334,6 +414,33 @@ mod tests {
         assert_eq!(s, "🎓é\n**βγ**");
         assert_eq!(toggle_inline(&mut s, styled, "**"), 3..5);
         assert_eq!(s, "🎓é\nβγ");
+    }
+
+    #[test]
+    fn multi_line_bold_wraps_each_line_and_round_trips() {
+        let mut s = "first\n- second\n\n  third ".to_owned();
+        let all = 0..s.chars().count();
+        let range = toggle_inline(&mut s, all, "**");
+        assert_eq!(s, "**first**\n- **second**\n\n  **third** ");
+        toggle_inline(&mut s, range, "**");
+        assert_eq!(s, "first\n- second\n\n  third ");
+    }
+
+    #[test]
+    fn checklist_on_a_mixed_selection_keeps_checked_tasks() {
+        let mut s = "- [x] done\nplain".to_owned();
+        let all = 0..s.chars().count();
+        format_lines(&mut s, all, Lines::List(List::Task));
+        assert_eq!(s, "- [x] done\n- [ ] plain");
+    }
+
+    #[test]
+    fn links_escape_labels_and_destinations() {
+        assert_eq!(link_markup("Array [index", "https://example.test"), "[Array \\[index](https://example.test)");
+        assert_eq!(link_markup("x", "https://e.test/a_(b"), "[x](https://e.test/a_%28b)");
+        let mut s = "Array [index".to_owned();
+        insert_link(&mut s, 0..12, Some("https://example.test"));
+        assert_eq!(super::super::link_at(&s, 2).as_deref(), Some("https://example.test"));
     }
 
     #[test]

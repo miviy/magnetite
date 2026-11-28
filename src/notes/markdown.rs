@@ -105,10 +105,32 @@ pub(crate) fn classify(line: &str) -> Structure {
     )
 }
 
+/// An open code fence: its character, run length and block-quote depth.
 #[derive(Clone, Copy, PartialEq, Eq)]
-struct Fence(u8, usize);
+pub(crate) struct Fence(u8, usize, u8);
+
+/// Strip leading block-quote markers ("> > text"): (depth, rest of line).
+pub(crate) fn quote_prefix(line: &str) -> (u8, &str) {
+    let mut rest = line;
+    let mut depth = 0u8;
+    loop {
+        let trimmed = rest.trim_start_matches(' ');
+        if rest.len() - trimmed.len() > 3 || depth == u8::MAX {
+            break;
+        }
+        match trimmed.strip_prefix('>') {
+            Some(after) => {
+                rest = after.strip_prefix(' ').unwrap_or(after);
+                depth += 1;
+            }
+            None => break,
+        }
+    }
+    (depth, rest)
+}
 
 fn fence_marker(line: &str) -> Option<Fence> {
+    let (depth, line) = quote_prefix(line);
     let s = line.trim_start_matches(' ');
     if line.len() - s.len() > 3 {
         return None;
@@ -121,21 +143,46 @@ fn fence_marker(line: &str) -> Option<Fence> {
     if n < 3 || (first == b'`' && s[n..].contains('`')) {
         return None;
     }
-    Some(Fence(first, n))
+    Some(Fence(first, n, depth))
 }
 
+/// Advance the fence state over `line`; true when the line belongs to a
+/// fenced code block (including its fence lines). A fence opened inside a
+/// block quote ends with the quote.
 fn fenced_line(line: &str, state: &mut Option<Fence>) -> bool {
+    if let Some(open) = *state {
+        if open.2 > 0 && quote_prefix(line).0 < open.2 {
+            *state = None;
+        }
+    }
     let old = *state;
     if let Some(mark) = fence_marker(line) {
         match old {
             None => *state = Some(mark),
-            Some(open) if mark.0 == open.0 && mark.1 >= open.1 && line.trim().len() == mark.1 => {
+            Some(open)
+                if mark.0 == open.0 && mark.1 >= open.1 && mark.2 == open.2
+                    && quote_prefix(line).1.trim().len() == mark.1 =>
+            {
                 *state = None
             }
             _ => {}
         }
     }
     old.is_some() || state.is_some()
+}
+
+/// `line` without its first block-quote marker (unchanged when it has none).
+pub(crate) fn quote_prefix_once(line: &str) -> &str {
+    let trimmed = line.trim_start_matches(' ');
+    match trimmed.strip_prefix('>') {
+        Some(after) if line.len() - trimmed.len() <= 3 => after.strip_prefix(' ').unwrap_or(after),
+        _ => line,
+    }
+}
+
+/// Block-quote depth of an open fence (0 when none or unquoted).
+pub(crate) fn fence_depth(state: Option<Fence>) -> u8 {
+    state.map_or(0, |f| f.2)
 }
 
 fn inside_code(prefix: &str) -> bool {
@@ -340,7 +387,6 @@ fn inline<'a>(s: &'a str, mut emit: impl FnMut(Span<'a>)) {
     let mut wikiclose = Lookahead::default();
     let mut parens = None;
     let mut code_runs = None;
-    let mut angle = Lookahead::default();
     let mut pos = 0;
     let mut plain = 0;
     macro_rules! finish_plain {
@@ -437,10 +483,13 @@ fn inline<'a>(s: &'a str, mut emit: impl FnMut(Span<'a>)) {
             plain = pos;
             continue;
         }
+        // An autolink ends at the first '>'; a nested '<' or whitespace rules it
+        // out, which also keeps a line of repeated '<' linear to scan.
         if let Some(end) = (c == '<')
-            .then(|| angle.next(s, pos + 1, ">"))
+            .then(|| s[pos + 1..].find(|ch: char| ch == '<' || ch == '>' || ch.is_whitespace()))
             .flatten()
-            .filter(|&i| commands::is_web_url(&s[pos + 1..i]))
+            .map(|n| pos + 1 + n)
+            .filter(|&i| s.as_bytes()[i] == b'>' && commands::is_web_url(&s[pos + 1..i]))
         {
             finish_plain!();
             push!(&s[pos..pos + 1], Ink::Marker);
@@ -826,6 +875,23 @@ mod tests {
         assert_eq!(visible("[[Week 1#Atoms|lecture]]"), "lecture");
         assert!(link_at("```md\n[notes](x)\n```", 8).is_none());
         assert!(link_at("`[x](y)`", 2).is_none());
+    }
+
+    #[test]
+    fn fences_inside_block_quotes_keep_their_contents_literal() {
+        let text = "> ```\n> # Example\n> ```\n> # Quoted heading\nafter\n";
+        let titles: Vec<String> = outline(text).into_iter().map(|h| h.1).collect();
+        assert_eq!(titles, ["Quoted heading"]);
+        // The fence ends with the quote even without a closing fence.
+        let open = "> ```\n> code\n# Real\n";
+        assert_eq!(outline(open).into_iter().map(|h| h.1).collect::<Vec<_>>(), ["Real"]);
+    }
+
+    #[test]
+    fn angle_links_stop_at_a_nested_bracket() {
+        assert_eq!(link_at("<https://example.test>", 3).as_deref(), Some("https://example.test"));
+        let many = "<https://example.test ".repeat(200) + ">";
+        assert_eq!(link_at(&many, 3).as_deref(), Some("https://example.test"));
     }
 
     #[test]

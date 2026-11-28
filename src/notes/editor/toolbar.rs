@@ -19,20 +19,11 @@ pub(super) fn shortcut(ui: &egui::Ui) -> Option<Action> {
     let cmd = Modifiers::COMMAND;
     let shift = cmd | Modifiers::SHIFT;
     let alt = cmd | Modifiers::ALT;
-    // egui-winit translates Cmd/Ctrl+X to Cut even when Shift is down.
-    // Preserve regular Cut and handle the formatting chord before TextEdit.
-    if ui.input_mut(|input| {
-        if !input.modifiers.matches_exact(shift) { return false; }
-        if let Some(i) = input.events.iter().position(|e| matches!(e, egui::Event::Cut)) {
-            input.events.remove(i);
-            return true;
-        }
-        false
-    }) {
-        return Some(Action::Inline("~~"));
-    }
+    // Strikethrough is not on Cmd/Ctrl+Shift+X: egui-winit turns any Cmd/Ctrl+X
+    // into a bare Event::Cut, and the modifiers at frame time can differ from
+    // those at the key press. Cmd/Ctrl+Shift+S arrives as its own key event.
     let bindings = [
-        (shift, Key::X, Action::Inline("~~")),
+        (shift, Key::S, Action::Inline("~~")),
         (shift, Key::H, Action::Inline("==")),
         (shift, Key::Num7, NUMBER),
         (shift, Key::Num8, BULLET),
@@ -85,7 +76,7 @@ pub(super) fn show(ui: &mut egui::Ui, level: u8, find: &mut FindBar) -> Option<A
         for (label, hint, keys, op) in [
             (RichText::new("B").strong(), "Bold", "B", Action::Inline("**")),
             (RichText::new("I").italics(), "Italic", "I", Action::Inline("*")),
-            (RichText::new("S").strikethrough(), "Strikethrough", "Shift+X", Action::Inline("~~")),
+            (RichText::new("S").strikethrough(), "Strikethrough", "Shift+S", Action::Inline("~~")),
             (RichText::new("<>").monospace(), "Inline code", "E", Action::Inline("`")),
             (RichText::new("Mark"), "Highlight", "Shift+H", Action::Inline("==")),
             (RichText::new("Link"), "Insert link", "K", Action::Link),

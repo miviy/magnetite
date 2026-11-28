@@ -634,6 +634,9 @@ struct Parser<'a> {
     /// Time implied by "every morning" etc. (an explicit time wins).
     rec_time: Option<NaiveTime>,
     rem: Option<Rem>,
+    /// Tokens of a recognized duplicate phrase: they stay in the title, and
+    /// no part of them is parsed on its own.
+    skip: usize,
 }
 
 /// Parse a quick-add line. `now` anchors relative dates; the week-start
@@ -648,6 +651,7 @@ pub fn parse(input: &str, now: NaiveDateTime, week_starts_monday: bool) -> Parse
         tonight: false,
         rec_time: None,
         rem: None,
+        skip: 0,
     };
     p.run();
     p.finish(input)
@@ -680,8 +684,8 @@ impl Parser<'_> {
         while i < self.toks.len() {
             if self.title_day_part(i) {
                 let tail = i + 2;
-                // A quoted list or explicit connector still belongs to the parser.
-                i = if self.toks[tail].kind == Kind::List || self.connectors(tail).0 > tail {
+                // A quoted list, explicit connector or metadata still belongs to the parser.
+                i = if self.toks[tail].kind == Kind::List || self.connectors(tail).0 > tail || self.metadata_at(tail) {
                     tail
                 } else {
                     tail + 1
@@ -708,9 +712,15 @@ impl Parser<'_> {
                 }
                 i = end;
             } else {
-                i += 1;
+                i += std::mem::take(&mut self.skip).max(1);
             }
         }
+    }
+
+    /// Explicit metadata (priority, tag, estimate, reminder…) starts at `i`.
+    fn metadata_at(&self, i: usize) -> bool {
+        self.toks.get(i).is_some_and(|t| t.kind == Kind::Word)
+            && (self.symbol_at(i).is_some() || self.remind_at(i).is_some() || self.start_at(i).is_some())
     }
 
     /// Try every rule at token `i`; returns the number of tokens consumed.
@@ -758,6 +768,7 @@ impl Parser<'_> {
         }
         if let Some((rem, n)) = self.remind_at(i) {
             if self.rem.is_some() {
+                self.skip = n;
                 return 0;
             }
             self.rem = Some(rem);
@@ -765,6 +776,7 @@ impl Parser<'_> {
         }
         if let Some((d, n)) = self.start_at(i) {
             if self.out.start.is_some() {
+                self.skip = n;
                 return 0;
             }
             self.out.start = Some(d);
@@ -777,6 +789,7 @@ impl Parser<'_> {
         if !at_only {
             if let Some((rule, time, n)) = self.recurrence_at(j) {
                 if self.out.recurrence.is_some() {
+                    self.skip = j - i + n;
                     return 0;
                 }
                 self.out.recurrence = Some(rule);
@@ -1055,7 +1068,10 @@ impl Parser<'_> {
             && (matches!(day, "today" | "tomorrow" | "tonight") || weekday_from(day).is_some())
             && matches!(self.w(i + 1), "morning" | "afternoon" | "evening" | "night")
             && !self.is_lower(i + 1)
-            && self.toks.get(i + 2).is_some_and(|t| t.raw.starts_with(char::is_uppercase))
+            // A capitalized third word ("Friday Night Lights"), or an explicit
+            // connector that introduces the real date ("… by Monday at 5pm").
+            && (self.toks.get(i + 2).is_some_and(|t| t.raw.starts_with(char::is_uppercase))
+                || (matches!(self.w(i + 2), "by" | "due" | "before" | "until" | "till") && self.connectors(i + 2).0 > i + 2))
             && self.date_at(i).is_some()
     }
 
@@ -1613,6 +1629,10 @@ pub fn quick_add_bar(ui: &mut egui::Ui, st: &mut AppState) {
     let escape = ui.input(|i| {
         i.raw.events.iter().any(|e| matches!(e, egui::Event::Key { key: Key::Escape, pressed: true, .. }))
     });
+    // Escape targets the field only if it owned focus when the key arrived,
+    // that is, at the end of the previous frame.
+    let owned_id = id.with("focused_last_frame");
+    let owned_focus = ctx.data(|d| d.get_temp::<bool>(owned_id).unwrap_or(false));
 
     let mut add_clicked = false;
     let mut field: Option<egui::Response> = None;
@@ -1640,9 +1660,11 @@ pub fn quick_add_bar(ui: &mut egui::Ui, st: &mut AppState) {
         resp.request_focus();
         st.focus_quick_add = false;
     }
-    if escape && resp.lost_focus() {
+    let has_focus = resp.has_focus();
+    if escape && owned_focus && !has_focus {
         st.quick_add_text.clear();
     }
+    ctx.data_mut(|d| d.insert_temp(owned_id, has_focus));
     if enter || add_clicked {
         let text = st.quick_add_text.trim();
         if !text.is_empty() {
@@ -2341,10 +2363,26 @@ mod tests {
             assert_eq!((parsed.due, parsed.due_time), (Some(d(2026, 11, 22)), Some(t(9, 0))));
         }
         assert_eq!(due("Read Friday Night Lights by Monday!"), Some(d(2026, 11, 23)));
+        let r = p("Watch Sunday Morning by Monday at 5pm");
+        assert_eq!((r.title.as_str(), r.due, r.due_time), ("Watch Sunday Morning", Some(d(2026, 11, 23)), Some(t(17, 0))));
+        let r = p("Watch Sunday Morning P1");
+        assert_eq!((r.title.as_str(), r.due, r.priority.is_some()), ("Watch Sunday Morning", None, true));
+        let r = p("Watch Sunday Morning Remind 10m");
+        assert_eq!((r.title.as_str(), r.reminder_offset_min), ("Watch Sunday Morning", Some(10)));
+        let r = p("Watch Sunday Morning Live");
+        assert_eq!(r.title, "Watch Sunday Morning Live", "ordinary title words stay protected");
         assert_eq!(due("Finish essay tomorrow!"), Some(d(2026, 11, 21)));
         assert_eq!(p("Call mom at 5pm!").due_time, Some(t(17, 0)));
         assert_eq!(due("Study on dec 5?"), Some(d(2026, 12, 5)));
         assert_eq!(p("important !!!").priority, Some(Priority::High));
+    }
+
+    #[test]
+    fn a_duplicate_phrase_stays_whole_in_the_title() {
+        let r = p("Call remind 10m remind tomorrow");
+        assert_eq!((r.title.as_str(), r.due), ("Call remind tomorrow", None));
+        let r = p("Plan start mon start fri");
+        assert_eq!((r.title.as_str(), r.due), ("Plan start fri", None));
     }
 
     #[test]
