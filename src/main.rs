@@ -125,6 +125,8 @@ mod macos_quit {
 
     thread_local! {
         static CONTEXT: RefCell<Option<egui::Context>> = const { RefCell::new(None) };
+        /// AppKit is waiting for `replyToApplicationShouldTerminate:`.
+        static PENDING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     }
 
     extern "C-unwind" fn should_terminate(
@@ -135,10 +137,24 @@ mod macos_quit {
         let Some(ctx) = CONTEXT.with(|ctx| ctx.borrow().clone()) else {
             return NSApplicationTerminateReply::TerminateNow;
         };
-        // Cancel AppKit's immediate exit. The next egui frame can finish
-        // edits, save, and ask whether to quit if saving fails.
+        // Defer the decision instead of cancelling, so a logout, restart or
+        // shutdown can continue: the next egui frame finishes edits, saves,
+        // and answers through `answer`.
+        PENDING.with(|p| p.set(true));
         ctx.send_viewport_cmd_to(egui::ViewportId::ROOT, egui::ViewportCommand::Close);
-        NSApplicationTerminateReply::TerminateCancel
+        NSApplicationTerminateReply::TerminateLater
+    }
+
+    /// Answer a deferred termination request, if one is waiting: proceed when
+    /// everything was saved, otherwise cancel it so the window can ask whether
+    /// to retry or discard (a later "Quit without saving" closes normally).
+    pub(crate) fn answer(saved: bool) {
+        if !PENDING.with(|p| p.replace(false)) {
+            return;
+        }
+        if let Some(main_thread) = MainThreadMarker::new() {
+            NSApplication::sharedApplication(main_thread).replyToApplicationShouldTerminate(saved);
+        }
     }
 
     pub(super) fn install(ctx: &egui::Context) {

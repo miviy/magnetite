@@ -1072,6 +1072,10 @@ fn card(
     let lay = layout_card(ui.painter(), v, t, w, meta);
     let (_, rect) = ui.allocate_space(lay.size);
     let resp = ui.interact(rect, Id::new(("kanban_card", t.id)), Sense::click_and_drag());
+    resp.widget_info(|| {
+        let action = if t.is_done() { "Space marks it not done" } else { "Space marks it done" };
+        egui::WidgetInfo::labeled(egui::WidgetType::Button, true, format!("{}. Enter opens it; {action}", t.title))
+    });
     resp.dnd_set_drag_payload(DragTask(t.id));
     if resp.drag_started() {
         let origin = ui.input(|i| i.pointer.press_origin()).filter(|p| rect.contains(*p));
@@ -1096,11 +1100,13 @@ fn card(
     }
 
     if resp.clicked() {
-        if resp.interact_pointer_pos().is_some_and(|p| check.contains(p)) {
-            out.actions.push(Action::Toggle(t.id));
-        } else {
-            out.actions.push(Action::Select(t.id));
-        }
+        // A keyboard activation has no pointer position: Space toggles the
+        // completion checkbox, Enter selects the task.
+        let toggle = match resp.interact_pointer_pos() {
+            Some(p) => check.contains(p),
+            None => ui.input(|i| i.key_pressed(egui::Key::Space)),
+        };
+        out.actions.push(if toggle { Action::Toggle(t.id) } else { Action::Select(t.id) });
     } else if resp.double_clicked() {
         out.actions.push(Action::Select(t.id));
     }
@@ -2077,6 +2083,15 @@ pub(crate) mod harness {
             self.settle();
         }
 
+        /// Move the pointer to `pos`, then press (`Some(true)`) or release
+        /// (`Some(false)`) the primary button there.
+        pub fn pointer(&mut self, pos: Pos2, button: Option<bool>) {
+            self.frame(vec![Event::PointerMoved(pos)]);
+            if let Some(pressed) = button {
+                self.frame(vec![Self::button(pos, PointerButton::Primary, pressed)]);
+            }
+        }
+
         pub fn type_text(&mut self, s: &str) {
             self.frame(vec![Event::Text(s.to_owned())]);
         }
@@ -2220,7 +2235,18 @@ mod ui_tests {
         let (mut h, _, [a, _, _]) = setup();
         h.st.store.dirty = false;
         let r = h.rect(card_id(a));
-        h.drag(r.center(), r.center() + vec2(0.0, 2.0));
+        let from = r.center();
+        // Move past the drag threshold so a real drag starts, then come back.
+        h.pointer(from, Some(true));
+        for i in 1..=4 {
+            h.pointer(from + vec2(0.0, 10.0 * i as f32), None);
+        }
+        assert!(egui::DragAndDrop::has_payload_of_type::<DragTask>(&h.ctx), "the card is being dragged");
+        for i in (0..4).rev() {
+            h.pointer(from + vec2(0.0, 10.0 * i as f32), None);
+        }
+        h.pointer(from, Some(false));
+        h.settle();
         assert!(!h.st.store.dirty);
     }
 

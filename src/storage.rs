@@ -125,6 +125,42 @@ pub fn atomic_write(path: &Path, bytes: &[u8]) -> io::Result<()> {
     atomic_replace(path, Commit::Replace, |writer| writer.write_all(bytes))
 }
 
+/// Like [`atomic_write`], but fails with `AlreadyExists` instead of replacing
+/// a file that already exists at `path`, even one created during the write.
+pub fn atomic_create(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    atomic_replace(path, Commit::Create, |writer| writer.write_all(bytes))
+}
+
+/// Rename `src` to `dst`, failing with `AlreadyExists` when `dst` exists. The
+/// check and the rename are one operation where the platform supports it.
+pub fn rename_no_replace(src: &Path, dst: &Path) -> io::Result<()> {
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    {
+        use std::ffi::CString;
+        use std::os::unix::ffi::OsStrExt;
+        let c = |p: &Path| CString::new(p.as_os_str().as_bytes()).map_err(|_| io::Error::from(io::ErrorKind::InvalidInput));
+        let (from, to) = (c(src)?, c(dst)?);
+        // SAFETY: both arguments are valid NUL-terminated paths that outlive the call.
+        #[cfg(target_os = "macos")]
+        let rc = unsafe { libc::renamex_np(from.as_ptr(), to.as_ptr(), libc::RENAME_EXCL) };
+        // SAFETY: as above; AT_FDCWD resolves relative paths like rename(2).
+        #[cfg(target_os = "linux")]
+        let rc = unsafe { libc::renameat2(libc::AT_FDCWD, from.as_ptr(), libc::AT_FDCWD, to.as_ptr(), libc::RENAME_NOREPLACE) };
+        if rc == 0 {
+            return Ok(());
+        }
+        let error = io::Error::last_os_error();
+        // Filesystems without an exclusive rename fall back to check-then-rename.
+        if !matches!(error.raw_os_error(), Some(libc::EINVAL | libc::ENOTSUP | libc::ENOSYS)) {
+            return Err(error);
+        }
+    }
+    if dst.symlink_metadata().is_ok() {
+        return Err(io::Error::from(io::ErrorKind::AlreadyExists));
+    }
+    fs::rename(src, dst)
+}
+
 #[derive(Clone, Copy)]
 enum Commit {
     Replace,
@@ -140,7 +176,13 @@ fn atomic_replace<T>(path: &Path, commit: Commit, write: impl FnOnce(&mut BufWri
     let (tmp, file) = loop {
         let serial = NEXT.fetch_add(1, Ordering::Relaxed);
         let tmp = parent.join(format!(".magnetite-{}-{serial}.tmp", std::process::id()));
-        match OpenOptions::new().write(true).create_new(true).open(&tmp) {
+        let mut options = OpenOptions::new();
+        options.write(true).create_new(true);
+        // Private until the data is complete; the destination's own access
+        // restrictions are copied over before it is replaced.
+        #[cfg(unix)]
+        std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+        match options.open(&tmp) {
             Ok(file) => break (tmp, file),
             Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
             Err(e) => return Err(e),
@@ -150,6 +192,9 @@ fn atomic_replace<T>(path: &Path, commit: Commit, write: impl FnOnce(&mut BufWri
         let mut writer = BufWriter::new(file);
         let result = write(&mut writer)?;
         writer.flush()?;
+        if let Ok(meta) = fs::metadata(path) {
+            writer.get_ref().set_permissions(meta.permissions())?;
+        }
         writer.get_ref().sync_all()?;
         drop(writer);
         match commit {
@@ -286,7 +331,11 @@ impl Storage {
             Ok(bytes) => match serde_json::from_slice::<Settings>(&bytes) {
                 Ok(settings) => return (sanitize_settings(settings), None),
                 Err(error) => match self.quarantine(&path) {
-                    Ok(backup) => format!("Could not read settings.json ({error}). Original saved at {}", backup.display()),
+                    Ok(backup) => {
+                        // The recovery defaults must not replace a settings file restored meanwhile.
+                        self.settings_file_unreadable.set(true);
+                        format!("Could not read settings.json ({error}). Original saved at {}", backup.display())
+                    }
                     Err(error) => {
                         self.settings_file_unreadable.set(true);
                         format!("Could not preserve unreadable settings.json: {error}")
@@ -312,20 +361,21 @@ impl Storage {
     /// archive and saving tasks.json deduplicates identical tasks while preserving older tasks that reused an ID.
     pub fn append_archive(&self, tasks: &[Task]) -> io::Result<()> {
         if tasks.is_empty() { return Ok(()); }
-        let mut pending: std::collections::HashMap<_, _> = tasks.iter().map(|t| (t.id, t)).collect();
+        // One flag per incoming record: each archived copy settles at most one of them.
+        let mut stored = vec![false; tasks.len()];
         let path = self.archive_path();
         atomic_replace(&path, Commit::Replace, |out| {
             self.archive_lines(|line| {
                 if let Ok(task) = serde_json::from_slice::<Task>(line) {
-                    if pending.get(&task.id) == Some(&&task) {
-                        pending.remove(&task.id);
+                    if let Some(i) = (0..tasks.len()).find(|&i| !stored[i] && tasks[i] == task) {
+                        stored[i] = true;
                     }
                 }
                 out.write_all(line)?;
                 if !line.ends_with(b"\n") { out.write_all(b"\n")?; }
                 Ok(())
             })?;
-            for task in tasks.iter().filter(|task| pending.contains_key(&task.id)) {
+            for task in tasks.iter().zip(&stored).filter(|(_, stored)| !**stored).map(|(task, _)| task) {
                 serde_json::to_writer(&mut *out, task)?;
                 out.write_all(b"\n")?;
             }
@@ -353,20 +403,31 @@ impl Storage {
     /// Stream the archive, calling `f` for every task (newest last).
     /// Streaming keeps memory flat however large the archive grows.
     pub fn for_each_archived(&self, mut f: impl FnMut(Task)) -> io::Result<()> {
+        self.for_each_archived_record(|task, _| f(task))
+    }
+
+    /// Like [`Self::for_each_archived`], also passing each task's exact record
+    /// bytes so a caller can later remove that one record.
+    pub fn for_each_archived_record(&self, mut f: impl FnMut(Task, &[u8])) -> io::Result<()> {
         self.archive_lines(|line| {
-            if let Ok(task) = serde_json::from_slice::<Task>(line) { f(task); }
+            if let Ok(task) = serde_json::from_slice::<Task>(line) { f(task, record_bytes(line)); }
             Ok(())
         })
     }
 
-    pub fn remove_from_archive(&self, original: &Task) -> io::Result<()> {
+    /// Remove the first archive record whose bytes equal `record`, keeping
+    /// every other record byte for byte, including exact duplicates.
+    pub fn remove_from_archive(&self, record: &[u8]) -> io::Result<()> {
         let path = self.archive_path();
         if !path.try_exists()? { return Ok(()); }
+        let record = record_bytes(record);
+        let mut removed = false;
         atomic_replace(&path, Commit::Replace, |out| {
             self.archive_lines(|line| {
-                match serde_json::from_slice::<Task>(line) {
-                    Ok(task) if task == *original => {}
-                    _ => out.write_all(line)?,
+                if !removed && record_bytes(line) == record {
+                    removed = true;
+                } else {
+                    out.write_all(line)?;
                 }
                 Ok(())
             })?;
@@ -374,6 +435,22 @@ impl Storage {
         })
     }
 
+}
+
+/// A record without its line ending.
+fn record_bytes(line: &[u8]) -> &[u8] {
+    let line = line.strip_suffix(b"\n").unwrap_or(line);
+    line.strip_suffix(b"\r").unwrap_or(line)
+}
+
+/// Stable fingerprint of one archive record (FNV-1a over its bytes).
+pub fn record_fingerprint(record: &[u8]) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for b in record_bytes(record) {
+        h ^= *b as u64;
+        h = h.wrapping_mul(0x0100_0000_01b3);
+    }
+    h
 }
 
 /// Clamp settings loaded from disk to sane ranges (hand edits, old versions).
@@ -434,7 +511,7 @@ mod tests {
         let mut n = 0;
         st.for_each_archived(|_| n += 1).unwrap();
         assert_eq!(n, 1);
-        st.remove_from_archive(back.task(id).unwrap()).unwrap();
+        st.remove_from_archive(&serde_json::to_vec(back.task(id).unwrap()).unwrap()).unwrap();
         let mut n = 0;
         st.for_each_archived(|_| n += 1).unwrap();
         assert_eq!(n, 0);
@@ -471,7 +548,7 @@ mod tests {
         let mut count = 0;
         storage.for_each_archived(|_| count += 1).unwrap();
         assert_eq!(count, 1);
-        storage.remove_from_archive(&batch[0]).unwrap();
+        storage.remove_from_archive(&serde_json::to_vec(&batch[0]).unwrap()).unwrap();
         assert_eq!(fs::read(storage.archive_path()).unwrap(), original);
         fs::remove_dir_all(dir).unwrap();
     }
@@ -485,10 +562,78 @@ mod tests {
         for task in [&old, &recent, &recent] {
             storage.append_archive(std::slice::from_ref(task)).unwrap();
         }
-        storage.remove_from_archive(&recent).unwrap();
+        storage.remove_from_archive(&serde_json::to_vec(&recent).unwrap()).unwrap();
         let mut remaining = Vec::new();
         storage.for_each_archived(|task| remaining.push(task)).unwrap();
         assert_eq!(remaining, [old]);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn archive_retry_writes_each_record_of_a_batch_sharing_an_id() {
+        let dir = tmpdir("archive-batch-id");
+        let storage = Storage::new(dir.clone());
+        let a = Task::new(5, 1, "Draft");
+        let b = Task::new(5, 1, "Final");
+        storage.append_archive(std::slice::from_ref(&b)).unwrap();
+        storage.append_archive(&[a.clone(), b.clone()]).unwrap();
+        storage.append_archive(&[a.clone(), b.clone()]).unwrap();
+        let mut titles = Vec::new();
+        storage.for_each_archived(|task| titles.push(task.title)).unwrap();
+        assert_eq!(titles, ["Final", "Draft"]);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn removing_a_record_keeps_records_that_decode_the_same() {
+        let dir = tmpdir("archive-unknown-field");
+        let storage = Storage::new(dir.clone());
+        let task = Task::new(3, 1, "Essay");
+        let plain = serde_json::to_vec(&task).unwrap();
+        let mut value = serde_json::to_value(&task).unwrap();
+        value["field_from_a_newer_version"] = serde_json::json!(true);
+        let extended = serde_json::to_vec(&value).unwrap();
+        fs::write(storage.archive_path(), [&plain[..], b"\n", &extended[..], b"\n"].concat()).unwrap();
+        let mut records = Vec::new();
+        storage.for_each_archived_record(|_, record| records.push(record.to_vec())).unwrap();
+        assert_eq!(records, [plain.clone(), extended.clone()]);
+        storage.remove_from_archive(&records[1]).unwrap();
+        assert_eq!(fs::read(storage.archive_path()).unwrap(), [&plain[..], b"\n"].concat());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn archive_rewrite_keeps_private_permissions() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tmpdir("archive-perms");
+        let storage = Storage::new(dir.clone());
+        fs::write(storage.archive_path(), b"").unwrap();
+        fs::set_permissions(storage.archive_path(), fs::Permissions::from_mode(0o600)).unwrap();
+        storage.append_archive(&[Task::new(1, 1, "Private")]).unwrap();
+        let mode = fs::metadata(storage.archive_path()).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn recovery_save_keeps_an_unreadable_file_armed_until_it_commits() {
+        let dir = tmpdir("recovery-guard");
+        let storage = Storage::new(dir.clone());
+        fs::create_dir(storage.tasks_path()).unwrap();
+        let (mut store, _) = storage.load_tasks();
+        store.dirty = true;
+        // Moved aside, then a failed write: the guard must stay armed.
+        fs::remove_dir(storage.tasks_path()).unwrap();
+        fs::create_dir_all(dir.join("blocker")).unwrap();
+        let blocked = Storage { root: dir.join("missing-parent-file").join("x"), ..storage.clone() };
+        fs::write(dir.join("missing-parent-file"), b"not a folder").unwrap();
+        assert!(blocked.save_tasks(&mut store).is_err());
+        assert!(blocked.task_file_unreadable.get());
+        // The original returns before the next autosave: it is not replaced.
+        fs::write(storage.tasks_path(), b"original").unwrap();
+        assert!(storage.save_tasks(&mut store).is_err());
+        assert_eq!(fs::read(storage.tasks_path()).unwrap(), b"original");
         fs::remove_dir_all(dir).unwrap();
     }
 
@@ -514,6 +659,19 @@ mod tests {
         storage.save_settings(&s).unwrap();
         storage.save_settings(&Settings { auto_archive_days: 7, ..s }).unwrap();
         assert_eq!(storage.load_settings().0.auto_archive_days, 7);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn recovery_defaults_do_not_replace_settings_restored_after_quarantine() {
+        let dir = tmpdir("settings-restored");
+        let storage = Storage::new(dir.clone());
+        fs::write(storage.settings_path(), b"{ broken").unwrap();
+        let (defaults, warning) = storage.load_settings();
+        assert!(warning.is_some());
+        fs::write(storage.settings_path(), b"{\"zoom\": 1.5}").unwrap();
+        assert_eq!(storage.save_settings(&defaults).unwrap_err().kind(), io::ErrorKind::AlreadyExists);
+        assert_eq!(fs::read(storage.settings_path()).unwrap(), b"{\"zoom\": 1.5}");
         fs::remove_dir_all(dir).unwrap();
     }
 

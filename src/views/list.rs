@@ -419,24 +419,13 @@ fn drop_on_header(grouping: Grouping, src: &Task, key: GroupKey) -> Option<DropA
     }
 }
 
-/// Set a new due date, shifting the reminder by the same amount and dropping
-/// a start date that would otherwise keep the task hidden past its due date.
+/// Set a new due date (see [`super::calendar::change_due`]).
 fn reschedule(store: &mut TaskStore, id: Id, d: NaiveDate) {
-    let Some(old) = store.task(id).map(|t| t.due) else { return };
-    if old == Some(d) {
+    if store.task(id).is_none_or(|t| t.due == Some(d)) {
         return;
     }
-    let Some(t) = store.task_mut(id) else { return };
-    t.due = Some(d);
-    if let (Some(old), Some(rem)) = (old, t.reminder) {
-        if let Some(shifted) = rem.checked_add_signed(d.signed_duration_since(old)) {
-            t.reminder = Some(shifted);
-            t.snoozed_until = None;
-            t.reminder_fired = false;
-        }
-    }
-    if t.start.is_some_and(|s| s > d) {
-        t.start = None;
+    if let Some(t) = store.task_mut(id) {
+        super::calendar::change_due(t, d);
     }
 }
 
@@ -559,6 +548,8 @@ struct ListState {
     renamed_last_frame: Option<Id>,
     last_selected: Option<Id>,
     scroll_to_selected: bool,
+    /// The scroll request already waited a frame for the selected row.
+    scroll_waited: bool,
     collapsed: Vec<GroupKey>,
     recent_done: Option<RecentDone>,
 }
@@ -790,7 +781,9 @@ fn handle_keys(ctx: &egui::Context, st: &mut AppState, ls: &mut ListState, rows:
     if ls.rename.is_some() || ctx.memory(|m| m.focused().is_some()) {
         return;
     }
-    if st.show_settings || st.confirm.is_some() || st.name_dialog.is_some() || st.palette.open || egui::Popup::is_any_open(ctx) {
+    if st.show_settings || st.show_shortcuts || st.confirm.is_some() || st.name_dialog.is_some() || st.palette.open
+        || egui::Popup::is_any_open(ctx)
+    {
         return;
     }
     let selected = st.selected_task.filter(|s| rows.iter().any(|r| r.task_id() == Some(*s)));
@@ -912,11 +905,24 @@ fn draw_rows(
     let left = ui.max_rect().left();
 
     if ls.scroll_to_selected {
-        if let Some(pos) = st.selected_task.and_then(|s| rows.iter().position(|r| r.task_id() == Some(s))) {
-            let top = first_top + (pos as f32 - range.start as f32) * v.row_height;
-            ui.scroll_to_rect(Rect::from_min_size(pos2(left, top), vec2(width, v.row_height)), None);
+        match st.selected_task.and_then(|s| rows.iter().position(|r| r.task_id() == Some(s))) {
+            Some(pos) => {
+                let top = first_top + (pos as f32 - range.start as f32) * v.row_height;
+                ui.scroll_to_rect(Rect::from_min_size(pos2(left, top), vec2(width, v.row_height)), None);
+                ls.scroll_to_selected = false;
+                ls.scroll_waited = false;
+            }
+            // A task selected this frame (e.g. a new copy) gets its row on the
+            // next build: keep the request for one more frame.
+            None if !ls.scroll_waited && st.selected_task.is_some_and(|s| st.store.task(s).is_some()) => {
+                ls.scroll_waited = true;
+                ui.ctx().request_repaint();
+            }
+            None => {
+                ls.scroll_to_selected = false;
+                ls.scroll_waited = false;
+            }
         }
-        ls.scroll_to_selected = false;
     }
 
     if v.dragging.is_some() {

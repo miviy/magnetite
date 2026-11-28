@@ -111,7 +111,8 @@ impl MagnetiteApp {
             st.show_settings = !st.show_settings;
             return;
         }
-        if sc(cmd, Key::S) && st.save_all() {
+        // Cmd+Shift+S is the editor's strikethrough (consume_shortcut ignores extra Shift).
+        if !ctx.input(|i| i.modifiers.shift) && sc(cmd, Key::S) && st.save_all() {
             st.toast_ok("Saved");
         }
         if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::F1)) {
@@ -213,6 +214,10 @@ impl MagnetiteApp {
 
     /// Auto-save and timers. Returns the next time something needs a repaint.
     fn housekeeping(&mut self, ctx: &egui::Context) -> Option<Duration> {
+        // The user chose to quit and discard: nothing may be written anymore.
+        if self.discard_on_exit {
+            return None;
+        }
         let mut next: Option<Duration> = None;
         let mut want = |d: Duration| next = Some(next.map_or(d, |n: Duration| n.min(d)));
 
@@ -246,8 +251,8 @@ impl MagnetiteApp {
         let idle = Duration::from_secs_f32(self.st.settings.autosave_secs);
         if let Some(edited) = self.st.open_note.as_ref().and_then(|note| note.last_edit) {
             let remaining = (edited + idle).saturating_duration_since(now);
-            if !remaining.is_zero() {
-                want(remaining);
+            if !remaining.is_zero() || self.st.editor.composing() {
+                want(remaining.max(Duration::from_millis(250)));
             } else if self.st.save_open_note() {
                 ctx.request_repaint();
             } else {
@@ -289,7 +294,11 @@ impl MagnetiteApp {
     fn guard_close(&mut self, ctx: &egui::Context) {
         if self.discard_on_exit || !ctx.input(|i| i.viewport().close_requested()) { return; }
         views::list::finish_pending_rename(ctx, &mut self.st);
-        if !self.st.save_all() {
+        let saved = self.st.save_all();
+        // A Dock Quit, logout or shutdown waits for this answer.
+        #[cfg(target_os = "macos")]
+        crate::macos_quit::answer(saved);
+        if !saved {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
             ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
             ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
@@ -894,9 +903,12 @@ impl MagnetiteApp {
                     Err(e) => st.toast_err(format!("Could not delete: {e}")),
                 }
             }
-            ConfirmAction::EmptyNoteTrash => match st.notes.empty_trash() {
+            ConfirmAction::EmptyNoteTrash(names) => match st.notes.empty_trash(&names) {
                 Ok(n) => {
-                    crate::notes::ui::relocate_auto_names(st, crate::notes::store::TRASH_DIR, None);
+                    for name in &names {
+                        let trashed = format!("{}/{name}", crate::notes::store::TRASH_DIR);
+                        crate::notes::ui::relocate_auto_names(st, &trashed, None);
+                    }
                     st.toast(format!("Trash emptied ({n} item(s))"));
                 }
                 Err(e) => st.toast_err(format!("Could not empty trash: {e}")),
@@ -1062,7 +1074,7 @@ fn shortcuts_help(ui: &mut egui::Ui) {
         ("Undo delete", format!("{m}Z")),
         ("Close / deselect", "Esc".into()),
         ("Note editor", String::new()),
-        ("Bold / Italic / Strikethrough", format!("{m}B  /  {m}I  /  {m}Shift+X")),
+        ("Bold / Italic / Strikethrough", format!("{m}B  /  {m}I  /  {m}Shift+S")),
         ("Inline code / Link", format!("{m}E  /  {m}K (in editor)")),
         ("Heading 1–6 / Normal text", format!("{m}Alt+1…6  /  {m}Alt+0")),
         ("Bulleted / numbered / checklist", format!("{m}Shift+8  /  {m}Shift+7  /  {m}Shift+9")),

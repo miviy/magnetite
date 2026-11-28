@@ -203,14 +203,16 @@ pub struct NotesUi {
     /// Scroll the tree so this rel is visible (one-shot).
     scroll_to: Option<String>,
     /// (rel, disk mtime) we already warned about (external change / deletion).
-    conflict_warned: Option<(String, Option<SystemTime>)>,
+    /// The open note and the disk content hash last warned about (`None` = removed).
+    conflict_warned: Option<(String, Option<u64>)>,
     home: HomeCache,
     /// Measured height of the sidebar's bottom area (trash), last frame.
     bottom_h: f32,
     /// Tree scroll offset and viewport height, last frame.
     tree_scroll: (f32, f32),
     /// File-manager processes we launched; reaped without blocking.
-    children: Vec<Child>,
+    /// Running helper processes and what each one opens (for error reports).
+    children: Vec<(Child, String)>,
 }
 
 impl Default for NotesUi {
@@ -351,7 +353,19 @@ fn tick(ui: &egui::Ui, st: &mut AppState) {
     st.notes_ui.last_pass = Some(pass);
 
     // Reap finished helper processes (file manager launches) without blocking.
-    st.notes_ui.children.retain_mut(|c| matches!(c.try_wait(), Ok(None)));
+    let mut failed = Vec::new();
+    st.notes_ui.children.retain_mut(|(child, what)| match child.try_wait() {
+        Ok(None) => true,
+        // Explorer reports a failure status even after it opened the item.
+        Ok(Some(status)) if !status.success() && !cfg!(windows) => {
+            failed.push(format!("Could not open {what} (the system opener exited with {status})"));
+            false
+        }
+        _ => false,
+    });
+    for message in failed {
+        st.toast_err(message);
+    }
 
     // A confirmation dialog just closed: the trash may have changed.
     let confirm_open = st.confirm.is_some();
@@ -403,41 +417,39 @@ fn rescan(st: &mut AppState, refresh_trash: bool) {
     check_external_change(st);
 }
 
-/// Detect edits made to the open note by other programs.
+/// Detect edits made to the open note by other programs. The content is
+/// compared, not only the modification time: sync tools can replace a file
+/// and keep its timestamp, and a save can land between reading a note and
+/// reading its timestamp.
 fn check_external_change(st: &mut AppState) {
     let Some(note) = st.open_note.as_ref() else { return };
-    let disk = st.notes.mtime(&note.rel);
-    if disk == note.disk_mtime {
-        return;
-    }
     let rel = note.rel.clone();
     let title = note.title().to_string();
-    let key = Some((rel.clone(), disk));
-    if disk.is_none() {
-        // Deleted or moved by another program: keep the text (an edit saves it again).
-        if st.notes_ui.conflict_warned != key {
-            st.notes_ui.conflict_warned = key;
-            st.toast(format!("\u{201c}{title}\u{201d} was removed from disk. Your text is still open; editing it saves it again."));
-        }
-        return;
-    }
-    let dirty = note.is_dirty();
-    if dirty && st.notes_ui.conflict_warned == key {
-        return;
-    }
     let disk_note = match st.notes.open(&rel) {
         Ok(n) => n,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            // Deleted or moved by another program: keep the text (an edit saves it again).
+            let key = Some((rel, None));
+            if st.notes_ui.conflict_warned != key {
+                st.notes_ui.conflict_warned = key;
+                st.toast(format!("\u{201c}{title}\u{201d} was removed from disk. Your text is still open; editing it saves it again."));
+            }
+            return;
+        }
         Err(_) => return, // unreadable right now; try again next rescan
     };
     let Some(note) = st.open_note.as_mut() else { return };
     if disk_note.saved_hash == note.saved_hash {
-        // Only touched (e.g. by a sync tool): content is what we have.
+        // Unchanged, or only touched (e.g. by a sync tool): content is what we have.
         note.disk_mtime = disk_note.disk_mtime;
-    } else if !dirty {
+        return;
+    }
+    let key = Some((rel, Some(disk_note.saved_hash)));
+    if !note.is_dirty() {
         st.open_note = Some(disk_note);
         st.editor.on_note_opened();
         st.notes_ui.outline.stale = true;
-    } else {
+    } else if st.notes_ui.conflict_warned != key {
         st.notes_ui.conflict_warned = key;
         st.toast_err(format!("\u{201c}{title}\u{201d} changed on disk; both versions will be kept when you save"));
     }
@@ -1443,7 +1455,9 @@ fn apply(ui: &egui::Ui, st: &mut AppState, action: Action) {
         Action::Delete(rel) => ask_delete(st, rel),
         Action::Restore(name) => restore(st, &name),
         Action::EmptyTrash => {
-            let n = st.notes_ui.trash.as_ref().map_or(0, Vec::len);
+            let items = st.notes_ui.trash.clone().unwrap_or_else(|| st.notes.trash_items());
+            let names: Vec<String> = items.into_iter().map(|(name, _)| name).collect();
+            let n = names.len();
             st.confirm = Some(Confirm {
                 title: "Empty trash?".into(),
                 message: format!(
@@ -1451,7 +1465,7 @@ fn apply(ui: &egui::Ui, st: &mut AppState, action: Action) {
                     if n == 1 { "" } else { "s" }
                 ),
                 confirm_label: "Empty trash".into(),
-                action: ConfirmAction::EmptyNoteTrash,
+                action: ConfirmAction::EmptyNoteTrash(names),
             });
         }
         Action::ToggleTrash => {
@@ -1561,6 +1575,12 @@ enum NewName<'a> {
 
 /// Create a note (in `folder`, or the current folder) and open it for writing.
 fn new_note(st: &mut AppState, folder: Option<&str>, name: NewName, content: &str, caret: Caret) -> Option<String> {
+    // Save the open note first: if that fails, the editor stays on it and no
+    // unused file is created.
+    commit_title(st);
+    if !st.save_open_note() {
+        return None;
+    }
     let folder = match folder {
         Some(f) => f.to_string(),
         None => target_folder(st)?,
@@ -1792,6 +1812,12 @@ fn path_changed(st: &mut AppState, old: &str, new: &str) {
     if changed {
         st.store.dirty = true;
     }
+    // So do deleted tasks waiting in an Undo toast.
+    for t in st.toasts.iter_mut().filter_map(|toast| toast.undo_task.as_mut()) {
+        if let Some(np) = t.note.as_deref().and_then(|p| rewrite_rel(old, new, p)) {
+            t.note = Some(np);
+        }
+    }
 }
 
 fn move_item(st: &mut AppState, rel: &str, dest: &str) {
@@ -1936,7 +1962,7 @@ fn jump_to_anchor(st: &mut AppState, anchor: &str) {
 
 fn spawn_helper(st: &mut AppState, mut cmd: Command, what: &str) {
     match cmd.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn() {
-        Ok(child) => st.notes_ui.children.push(child),
+        Ok(child) => st.notes_ui.children.push((child, what.to_owned())),
         Err(e) => st.toast_err(format!("Could not open {what}: {e}")),
     }
 }
@@ -2491,7 +2517,7 @@ fn link_stem(path: &str) -> &str {
 }
 
 /// Unicode-aware, allocation-free case-insensitive equality.
-use super::equivalent_name as eq_ci;
+use super::link_name_eq as eq_ci;
 
 /// Does the link point at an attachment (image, PDF, …) rather than a note?
 fn is_file_link(path: &str) -> bool {

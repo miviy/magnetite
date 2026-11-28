@@ -314,7 +314,7 @@ pub(super) fn advanced(ui: &mut Ui, s: &mut Settings, d: &Settings) {
                         .custom_formatter(|n, _| if n < 0.5 { "Never".into() } else { plural_days(n) })
                         .custom_parser(parse_days),
                 )
-                .on_hover_text("Applied at startup. Enter 0 to disable. Archived tasks can be restored below.")
+                .on_hover_text("Applied at startup. Enter 0 to disable. The 200 most recently archived tasks can be restored below; older ones stay in archive.jsonl.")
             },
         );
     });

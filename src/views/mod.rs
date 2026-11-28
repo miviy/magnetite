@@ -46,7 +46,8 @@ pub fn task_context_menu(ui: &mut egui::Ui, st: &mut AppState, id: Id) {
             if st.store.task(id).is_some_and(|task| task.due != day) {
                 if let Some(task) = st.store.task_mut(id) {
                     match day {
-                        Some(day) => calendar::reschedule(task, day),
+                        // Only the deadline changes: the start date stays.
+                        Some(day) => calendar::change_due(task, day),
                         None => calendar::unschedule(task),
                     };
                 }

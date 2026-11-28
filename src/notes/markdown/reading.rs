@@ -15,6 +15,19 @@ fn paragraph(
     style: Style,
     result: &mut ResponseData,
 ) -> Response {
+    paragraph_with(ui, text, kind, style, result, false)
+}
+
+/// `strong` sets the whole paragraph in bold (table headers), keeping code
+/// spans monospace.
+fn paragraph_with(
+    ui: &mut egui::Ui,
+    text: &str,
+    kind: Block,
+    style: Style,
+    result: &mut ResponseData,
+    strong: bool,
+) -> Response {
     let mut job = LayoutJob::default();
     let mut links = Vec::new();
     let mut char_pos = 0;
@@ -26,7 +39,11 @@ fn paragraph(
         if let Ink::Link(url) = span.ink {
             links.push((char_pos..end, url));
         }
-        job.append(span.text, 0.0, style.format(kind, span));
+        let mut format = style.format(kind, span);
+        if strong && !span.face.code {
+            format.font_id = crate::theme::bold(format.font_id.size);
+        }
+        job.append(span.text, 0.0, format);
         char_pos = end;
     });
     job.wrap.max_width = ui.available_width().max(1.0);
@@ -37,6 +54,17 @@ fn paragraph(
         .wrap()
         .sense(Sense::click())
         .layout_in_ui(ui);
+    // Keyboard activation (Enter on the focused paragraph) has no pointer
+    // position: open its only link, or list its links as focusable buttons.
+    let chooser = response.id.with("links");
+    if response.clicked() && response.interact_pointer_pos().is_none() {
+        if let [(_, url)] = links.as_slice() {
+            result.link = Some((*url).to_owned());
+        } else {
+            let open = !ui.data(|d| d.get_temp::<bool>(chooser).unwrap_or(false));
+            ui.data_mut(|d| d.insert_temp(chooser, open));
+        }
+    }
     if let Some(p) = response.hover_pos() {
         // A cursor snaps to the nearest caret, including blank space past a
         // row. Links should only respond over one of their actual glyphs.
@@ -51,8 +79,25 @@ fn paragraph(
             }
         }
     }
-    ui.painter().galley(pos, galley, style.text);
+    ui.painter().galley(pos, galley.clone(), style.text);
+    if links.len() > 1 && ui.data(|d| d.get_temp::<bool>(chooser).unwrap_or(false)) {
+        ui.horizontal_wrapped(|ui| {
+            for (range, url) in &links {
+                let label: String = text_of(&galley, range.clone());
+                let b = ui.small_button(if label.trim().is_empty() { (*url).to_owned() } else { label });
+                if b.on_hover_text(*url).clicked() {
+                    result.link = Some((*url).to_owned());
+                    ui.data_mut(|d| d.remove::<bool>(chooser));
+                }
+            }
+        });
+    }
     response
+}
+
+/// The characters of `range` in a laid-out paragraph.
+fn text_of(galley: &egui::Galley, range: std::ops::Range<usize>) -> String {
+    galley.text().chars().skip(range.start).take(range.len()).collect()
 }
 
 fn glyph_at(galley: &egui::Galley, p: egui::Pos2) -> Option<usize> {
@@ -71,19 +116,42 @@ fn glyph_at(galley: &egui::Galley, p: egui::Pos2) -> Option<usize> {
     None
 }
 
+/// Whether the byte at `at` is escaped by an odd run of backslashes before it.
+fn escaped_at(s: &str, at: usize) -> bool {
+    !s.as_bytes()[..at].iter().rev().take_while(|&&b| b == b'\\').count().is_multiple_of(2)
+}
+
+/// Cells of a table row. At most one unescaped border pipe is removed at each
+/// edge, so `|| Name |` keeps its empty first cell.
 fn table_cells(line: &str) -> impl Iterator<Item = &str> {
-    let line = line.trim().trim_start_matches('|');
-    let inner = line.trim_end_matches('|');
-    // Keep the first trailing pipe if it is escaped; any after it are borders.
-    let escaped_last_cell = inner.len() < line.len()
-        && !inner.bytes().rev().take_while(|&b| b == b'\\').count().is_multiple_of(2);
-    let row = &line[..inner.len() + usize::from(escaped_last_cell)];
+    let line = line.trim();
+    let line = line.strip_prefix('|').unwrap_or(line);
+    let row = match line.strip_suffix('|') {
+        Some(inner) if !escaped_at(line, inner.len()) => inner,
+        _ => line,
+    };
     let mut escaped = false;
     row.split(move |ch| {
         let delimiter = ch == '|' && !escaped;
         escaped = ch == '\\' && !escaped;
         delimiter
     })
+}
+
+/// A cell's text with escaped pipes decoded. GFM requires `\|` for a literal
+/// pipe in a cell, inside code spans too, and drops the backslash.
+fn decode_pipes(cell: &str) -> std::borrow::Cow<'_, str> {
+    if !cell.contains("\\|") {
+        return cell.into();
+    }
+    let mut out = String::with_capacity(cell.len());
+    for (at, c) in cell.char_indices() {
+        if c == '\\' && cell[at + 1..].starts_with('|') && !escaped_at(cell, at) {
+            continue;
+        }
+        out.push(c);
+    }
+    out.into()
 }
 
 fn separator_row(line: &str) -> bool {
@@ -110,14 +178,26 @@ pub(crate) fn render(
         let area = ui
             .vertical(|ui| {
                 if fenced_line(line, &mut fence) {
+                    // Code inside a block quote is shown without its quote markers.
+                    let depth = super::fence_depth(fence);
                     let mut code = String::new();
-                    for (_, next) in input.by_ref() {
+                    while let Some((_, next)) = input.peek() {
+                        let mut after = fence;
+                        fenced_line(next, &mut after);
+                        if after.is_none() && super::quote_prefix(next).0 < depth {
+                            break; // the quote ended: that line is not part of the block
+                        }
+                        let (_, next) = input.next().expect("peeked");
                         offset += next.chars().count();
-                        fenced_line(next, &mut fence);
+                        fence = after;
                         if fence.is_none() {
                             break;
                         }
-                        code.push_str(next);
+                        let mut body = next;
+                        for _ in 0..depth {
+                            body = super::quote_prefix_once(body);
+                        }
+                        code.push_str(body);
                     }
                     egui::Frame::new()
                         .fill(style.code_bg)
@@ -196,9 +276,12 @@ pub(crate) fn render(
                         });
                     }
                     Block::Table => {
-                        // Only treat a pipe block as a table when it has a Markdown divider row.
+                        // Only treat a pipe block as a table when it has a Markdown divider
+                        // row with as many cells as the header.
                         if !input.peek().is_some_and(|(_, s)| {
-                            s.trim_start().starts_with('|') && separator_row(s)
+                            s.trim_start().starts_with('|')
+                                && separator_row(s)
+                                && table_cells(s).count() == table_cells(line).count()
                         }) {
                             paragraph(ui, line, Block::Plain, style, &mut result);
                             return;
@@ -211,7 +294,8 @@ pub(crate) fn render(
                             .max_col_width(space.max(24.0))
                             .show(ui, |ui| {
                                 for cell in table_cells(line) {
-                                    ui.strong(cell.trim());
+                                    let cell = decode_pipes(cell.trim());
+                                    paragraph_with(ui, &cell, Block::Plain, style, &mut result, true);
                                 }
                                 ui.end_row();
                                 if let Some((_, s)) = input.next() {
@@ -224,7 +308,7 @@ pub(crate) fn render(
                                     for cell in table_cells(row).take(cols) {
                                         paragraph(
                                             ui,
-                                            cell.trim(),
+                                            &decode_pipes(cell.trim()),
                                             Block::Plain,
                                             style,
                                             &mut result,
@@ -252,7 +336,22 @@ pub(crate) fn render(
 
 #[cfg(test)]
 mod tests {
-    use super::table_cells;
+    use super::{decode_pipes, separator_row, table_cells};
+
+    #[test]
+    fn only_one_border_pipe_is_removed_at_each_edge() {
+        assert_eq!(table_cells("|| Name |").map(str::trim).collect::<Vec<_>>(), ["", "Name"]);
+        assert_eq!(table_cells("| Name ||").map(str::trim).collect::<Vec<_>>(), ["Name", ""]);
+        assert_eq!(table_cells("| --- |").count(), 1);
+        assert!(separator_row("| --- | --- |"));
+    }
+
+    #[test]
+    fn escaped_pipes_are_decoded_in_cells_including_code() {
+        assert_eq!(decode_pipes(r"`a\|b`"), "`a|b`");
+        assert_eq!(decode_pipes(r"Head \| text"), "Head | text");
+        assert_eq!(decode_pipes(r"plain"), "plain");
+    }
 
     #[test]
     fn table_cells_respect_escaped_pipes_and_borders() {

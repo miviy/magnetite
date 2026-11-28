@@ -42,6 +42,12 @@ pub struct EditorState {
 }
 
 impl EditorState {
+    /// An input method is composing text. The buffer then holds provisional
+    /// text the user has not committed, so it must not be saved or formatted.
+    pub fn composing(&self) -> bool {
+        self.composing
+    }
+
     pub fn on_note_opened(&mut self) {
         *self = Self {
             reset_widget: true,
@@ -237,17 +243,6 @@ fn may_change_text_or_selection(event: &egui::Event) -> bool {
 fn order_editor_input(ui: &egui::Ui, deferred: &mut Vec<egui::Event>) {
     use egui::Event;
     ui.input_mut(|input| {
-        // egui-winit also reports Cmd+Shift+X as Cut. Capture its modifiers
-        // now so a deferred strikethrough still works after Shift is released.
-        if input.modifiers.matches_exact(Modifiers::COMMAND | Modifiers::SHIFT) {
-            for event in &mut input.events {
-                if matches!(event, Event::Cut) {
-                    *event = Event::Key {
-                        key: Key::X, physical_key: None, pressed: true, repeat: false, modifiers: input.modifiers,
-                    };
-                }
-            }
-        }
         if !deferred.is_empty() {
             input.events.splice(0..0, deferred.drain(..));
         }
@@ -313,10 +308,15 @@ pub fn show(
             if consume(ui, Modifiers::COMMAND, Key::F) {
                 ed.find.start();
             }
-            action = action.or_else(|| toolbar::shortcut(ui));
             // A platform may send a composition commit and Enter in the same
-            // update. Leave the whole sequence to TextEdit when IME is active.
+            // update. Leave the whole sequence to TextEdit when IME is active,
+            // and never format provisional composition text.
             let ime_event = ui.input(|i| i.events.iter().any(|e| matches!(e, egui::Event::Ime(_))));
+            if ime_event || ed.composing {
+                action = None;
+            } else {
+                action = action.or_else(|| toolbar::shortcut(ui));
+            }
             if !ime_event && !ed.composing {
                 if action.is_none()
                     && ui.input(|i| i.key_pressed(Key::Tab))
@@ -359,7 +359,7 @@ pub fn show(
                                 if commands::is_web_url(url) {
                                     let selected = &note.text
                                         [commands::byte_range(&note.text, ed.selection.clone())];
-                                    *url = format!("[{selected}]({url})");
+                                    *url = commands::link_markup(selected, url);
                                 }
                             }
                             if may_change_text_or_selection(event) {
@@ -489,7 +489,9 @@ pub fn show(
             });
         });
     });
-    if output.changed {
+    // Provisional composition text is not an edit to save yet: keep pushing
+    // the idle autosave out until the composition is committed or cancelled.
+    if output.changed || (ed.composing && note.last_edit.is_some()) {
         note.last_edit = Some(Instant::now());
     }
     output
@@ -672,26 +674,17 @@ mod tests {
     }
 
     #[test]
-    fn native_shift_cut_applies_strikethrough() {
+    fn strikethrough_chord_is_distinct_from_cut() {
         let mut h = Harness::new("word");
         h.key(Modifiers::COMMAND, Key::A);
-        assert_eq!(h.editor.selection, 0..4);
-        let m = Modifiers::COMMAND | Modifiers::SHIFT;
-        // egui-winit 0.35 on_keyboard_input: is_cut_command(mods, X) is
-        // `mods.command && key == X` so the press becomes Event::Cut and returns
-        // before any Event::Key is pushed. The release still pushes a Key event.
-        h.frame(vec![Event::Cut], m);
-        h.frame(
-            vec![Event::Key {
-                key: Key::X,
-                modifiers: m,
-                physical_key: Some(Key::X),
-                pressed: false,
-                repeat: false,
-            }],
-            m,
-        );
+        h.key(Modifiers::COMMAND | Modifiers::SHIFT, Key::S);
         assert_eq!(h.note.text, "~~word~~");
+        // egui-winit sends a bare Event::Cut for Cmd/Ctrl+X: it stays a cut
+        // whatever the modifiers are when the frame runs.
+        let mut h = Harness::new("word");
+        h.key(Modifiers::COMMAND, Key::A);
+        h.frame(vec![Event::Cut], Modifiers::COMMAND | Modifiers::SHIFT);
+        assert_eq!(h.note.text, "");
     }
 
     #[test]

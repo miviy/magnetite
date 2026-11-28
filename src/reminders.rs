@@ -278,7 +278,12 @@ pub fn show(ctx: &egui::Context, st: &mut AppState) {
                 });
                 ui.add_space(4.0);
                 for &id in view.reminder_alerts.iter().take(MAX_VISIBLE_ALERTS) {
-                    if let Some(a) = alert_card(ui, view, &pal, id) {
+                    // Each card's widgets (and an open Snooze menu) belong to its
+                    // task, not to its slot, so they never move to another alert.
+                    let card = ui.scope_builder(egui::UiBuilder::new().id_salt(("reminder_alert", id)), |ui| {
+                        alert_card(ui, view, &pal, id)
+                    });
+                    if let Some(a) = card.inner {
                         action = Some((id, a));
                     }
                     ui.add_space(4.0);
@@ -434,6 +439,8 @@ pub fn open_in_file_manager(path: &std::path::Path) -> std::io::Result<()> {
         Platform::Windows => "explorer",
         Platform::Unix => "xdg-open",
     };
+    // An absolute path can't be mistaken for an option ("-workspace").
+    let path = std::path::absolute(path)?;
     spawn_reaped(Command::new(program).arg(path))
 }
 

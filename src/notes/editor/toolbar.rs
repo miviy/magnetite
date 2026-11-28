@@ -31,7 +31,7 @@ pub(super) fn shortcut(ui: &egui::Ui) -> Option<Action> {
     let shift = cmd | Modifiers::SHIFT;
     let alt = cmd | Modifiers::ALT;
     let bindings = [
-        (shift, Key::X, Action::Inline("~~")),
+        (shift, Key::S, Action::Inline("~~")),
         (shift, Key::H, Action::Inline("==")),
         (shift, Key::Num7, NUMBER),
         (shift, Key::Num8, BULLET),
@@ -84,7 +84,7 @@ pub(super) fn show(ui: &mut egui::Ui, level: u8) -> Option<Action> {
         }
     }
     let extra_styles = [
-        ("Strikethrough", RichText::new("S").strikethrough(), format!("{cmd}Shift+X"), Action::Inline("~~")),
+        ("Strikethrough", RichText::new("S").strikethrough(), format!("{cmd}Shift+S"), Action::Inline("~~")),
         ("Inline code", RichText::new("</>").monospace(), format!("{cmd}E"), Action::Inline("`")),
         ("Highlight", highlight_label(ui), format!("{cmd}Shift+H"), Action::Inline("==")),
     ];
@@ -102,6 +102,8 @@ pub(super) fn show(ui: &mut egui::Ui, level: u8) -> Option<Action> {
         (Icon::Numbers, format!("Numbered list  {cmd}Shift+7"), NUMBER),
         (Icon::Checklist, format!("Checklist  {cmd}Shift+9"), TASK),
         (Icon::Quote, "Quote".to_owned(), QUOTE),
+        (Icon::Indent, "Indent list item  Tab".to_owned(), Action::Lines(Lines::Indent)),
+        (Icon::Outdent, "Outdent list item  Shift+Tab".to_owned(), Action::Lines(Lines::Outdent)),
     ];
     for (icon, tip, op) in blocks {
         if icons::button(ui, icon, false, &tip).clicked() {

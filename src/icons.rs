@@ -30,6 +30,8 @@ pub enum Icon {
     More,
     Plus,
     Chevron,
+    Indent,
+    Outdent,
 }
 
 /// Paint `icon` centred on `center`.
@@ -150,6 +152,18 @@ pub fn paint(painter: &Painter, center: Pos2, icon: Icon, color: Color32) {
                 [pos2(r.center().x, r.top() + 2.0), pos2(r.center().x, r.bottom() - 2.0)],
                 stroke,
             );
+        }
+        Icon::Indent | Icon::Outdent => {
+            rule(rows[0], r.left(), r.right());
+            rule(rows[1], r.left() + 6.0, r.right());
+            rule(rows[2], r.left(), r.right());
+            let (y, near, far) = (rows[1], r.left() + 0.5, r.left() + 4.0);
+            let (base, tip) = if icon == Icon::Indent { (near, far) } else { (far, near) };
+            painter.add(Shape::convex_polygon(
+                vec![pos2(base, y - 2.5), pos2(tip, y), pos2(base, y + 2.5)],
+                color,
+                Stroke::NONE,
+            ));
         }
         Icon::Chevron => {
             let c = r.center();

@@ -619,6 +619,10 @@ fn add_field(ui: &mut egui::Ui, v: &View, q: Quadrant, rect: Rect, ms: &mut Matr
 
 fn row(ui: &mut egui::Ui, v: &View, t: &Task, rect: Rect, ms: &mut MatrixUi, out: &mut Out) {
     let resp = ui.interact(rect, Id::new(("matrix_row", t.id)), Sense::click_and_drag());
+    resp.widget_info(|| {
+        let action = if t.is_done() { "Space marks it not done" } else { "Space marks it done" };
+        egui::WidgetInfo::labeled(egui::WidgetType::Button, true, format!("{}. Enter opens it; {action}", t.title))
+    });
     resp.dnd_set_drag_payload(DragTask(t.id));
     if resp.drag_started() {
         let origin = ui.input(|i| i.pointer.press_origin()).filter(|p| rect.contains(*p));
@@ -648,11 +652,13 @@ fn row(ui: &mut egui::Ui, v: &View, t: &Task, rect: Rect, ms: &mut MatrixUi, out
     }
 
     if resp.clicked() {
-        if resp.interact_pointer_pos().is_some_and(|p| check.contains(p)) {
-            out.actions.push(Action::Toggle(t.id));
-        } else {
-            out.actions.push(Action::Select(t.id));
-        }
+        // A keyboard activation has no pointer position: Space toggles the
+        // completion checkbox, Enter selects the task.
+        let toggle = match resp.interact_pointer_pos() {
+            Some(p) => check.contains(p),
+            None => ui.input(|i| i.key_pressed(egui::Key::Space)),
+        };
+        out.actions.push(if toggle { Action::Toggle(t.id) } else { Action::Select(t.id) });
     }
 
     let resp = match (hover_pos, &lay) {
