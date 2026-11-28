@@ -200,6 +200,11 @@ impl NoteStore {
         if parent_depth(parent) >= MAX_DEPTH {
             return Err(io::Error::other("Folders are nested too deeply"));
         }
+        self.free_rel(parent, name, ext)
+    }
+
+    /// First free `parent/name[ N][.ext]`, at any depth.
+    fn free_rel(&self, parent: &str, name: &str, ext: Option<&str>) -> io::Result<String> {
         let mk = |n: &str| {
             let file = match ext {
                 Some(e) => format!("{n}.{e}"),
@@ -510,7 +515,12 @@ impl NoteStore {
         };
         // Recreate the parent folder if it was removed meanwhile.
         fs::create_dir_all(self.abs(&parent)?)?;
-        let rel = self.unique_rel(&parent, &stem, ext)?;
+        // The scanner lists notes in folders up to MAX_DEPTH deep, so a
+        // trashed item from there can go back where it was.
+        if parent_depth(&parent) > MAX_DEPTH {
+            return Err(io::Error::other("Folders are nested too deeply"));
+        }
+        let rel = self.free_rel(&parent, &stem, ext)?;
         rename_no_replace(&src, &self.abs(&rel)?)?;
         let _ = fs::remove_file(origin_file);
         self.scan();
@@ -523,20 +533,32 @@ impl NoteStore {
     pub fn empty_trash(&mut self, items: &[(String, u64)]) -> io::Result<usize> {
         let trash_root = self.abs(TRASH_DIR)?;
         let mut n = 0;
-        for (name, identity) in items {
+        for (i, (name, identity)) in items.iter().enumerate() {
             if name.starts_with('.') || Path::new(name).file_name().and_then(|f| f.to_str()) != Some(name.as_str()) {
                 continue;
             }
             let p = trash_root.join(name);
-            let removed = match fs::symlink_metadata(&p) {
+            match fs::symlink_metadata(&p) {
                 // Another item took this name since the user confirmed: keep it.
                 Ok(meta) if file_identity(&meta) != *identity => continue,
-                Ok(meta) if meta.is_dir() => fs::remove_dir_all(&p),
-                Ok(_) => fs::remove_file(&p),
+                Ok(_) => {}
                 Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
-                Err(e) => Err(e),
-            };
-            removed?;
+                Err(e) => return Err(e),
+            }
+            // Move the item to a private name first and check it there, so
+            // the deletion only ever applies to the confirmed item.
+            let slot = trash_root.join(format!(".deleting-{}-{i}", std::process::id()));
+            match rename_no_replace(&p, &slot) {
+                Ok(()) => {}
+                Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+                Err(e) => return Err(e),
+            }
+            let meta = fs::symlink_metadata(&slot)?;
+            if file_identity(&meta) != *identity {
+                let _ = rename_no_replace(&slot, &p); // a replacement: put it back
+                continue;
+            }
+            if meta.is_dir() { fs::remove_dir_all(&slot)? } else { fs::remove_file(&slot)? }
             let _ = fs::remove_file(trash_root.join(format!(".{name}.origin")));
             n += 1;
         }
