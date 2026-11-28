@@ -193,6 +193,9 @@ fn checkpoint(ctx: &egui::Context, id: Id, text: &str, selection: &Range<usize>)
     state.store(ctx, id);
 }
 
+// The layouter closure passes each input through; grouping them would only
+// add a struct built every frame.
+#[allow(clippy::too_many_arguments)]
 fn layout(
     cache: &mut Option<LayoutCache>,
     ui: &egui::Ui,
