@@ -72,6 +72,11 @@ pub(super) fn is_reading(ed: &EditorState) -> bool {
 }
 
 pub(super) fn toggle_mode(ed: &mut EditorState) {
+    // Reading mode has no text field to finish an IME composition in: wait
+    // until the composition is committed or cancelled.
+    if ed.composing {
+        return;
+    }
     ed.reading = !ed.reading;
     ed.jump = Some(ed.selection.start);
     ed.find.open = false;

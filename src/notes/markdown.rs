@@ -185,12 +185,15 @@ pub(crate) fn fence_depth(state: Option<Fence>) -> u8 {
     state.map_or(0, |f| f.2)
 }
 
-fn inside_code(prefix: &str) -> bool {
+/// Whether `line`, which follows `prefix`, is inside a fenced code block
+/// (not counting its own fence markers). A fence opened inside a block
+/// quote ends when `line` leaves the quote.
+fn inside_code(prefix: &str, line: &str) -> bool {
     let mut state = None;
     for line in prefix.lines() {
         fenced_line(line, &mut state);
     }
-    state.is_some()
+    state.is_some_and(|open| open.2 == 0 || quote_prefix(line).0 >= open.2)
 }
 
 /// The paragraph style begins after any enclosing list or quote marker.
@@ -759,10 +762,10 @@ pub(crate) fn highlight(
 pub(crate) fn link_at(text: &str, cursor: usize) -> Option<String> {
     let pos = commands::byte_at(text, cursor);
     let start = text[..pos].rfind('\n').map_or(0, |i| i + 1);
-    if inside_code(&text[..start]) {
+    let line = text[start..].split('\n').next()?;
+    if inside_code(&text[..start], line) {
         return None;
     }
-    let line = text[start..].split('\n').next()?;
     let mut target = None;
     let mut at = start;
     if fence_marker(line).is_some() {
@@ -885,6 +888,10 @@ mod tests {
         // The fence ends with the quote even without a closing fence.
         let open = "> ```\n> code\n# Real\n";
         assert_eq!(outline(open).into_iter().map(|h| h.1).collect::<Vec<_>>(), ["Real"]);
+        // The first line after the quote is ordinary text again.
+        let after = "> ```\n> [[Inside]]\n[[Outside]]\n";
+        assert_eq!(link_at(after, after.find("Outside").unwrap()).as_deref(), Some("Outside"));
+        assert_eq!(link_at(after, after.find("Inside").unwrap()), None);
     }
 
     #[test]

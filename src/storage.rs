@@ -137,6 +137,16 @@ pub fn rename_no_replace(src: &Path, dst: &Path) -> io::Result<()> {
             return Err(error);
         }
     }
+    // Files: a hard link publishes the name only if it is free, then the old
+    // name is removed. Folders can't be hard-linked, so they fall back to a
+    // check right before the rename.
+    if fs::symlink_metadata(src)?.is_file() {
+        match fs::hard_link(src, dst) {
+            Ok(()) => return fs::remove_file(src),
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => return Err(e),
+            Err(_) => {} // the volume has no hard links
+        }
+    }
     if dst.symlink_metadata().is_ok() {
         return Err(io::Error::from(io::ErrorKind::AlreadyExists));
     }
@@ -239,7 +249,11 @@ impl Storage {
                 }
                 Err(e) => {
                     let message = match self.quarantine(&path) {
-                        Ok(backup) => format!("Could not read tasks.json ({e}). The original is at {}", backup.display()),
+                        Ok(backup) => {
+                            // The fresh store must not replace a tasks.json restored meanwhile.
+                            self.task_file_unreadable.set(true);
+                            format!("Could not read tasks.json ({e}). The original is at {}", backup.display())
+                        }
                         Err(error) => {
                             self.task_file_unreadable.set(true);
                             format!("Could not preserve the unreadable tasks.json: {error}")

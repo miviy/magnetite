@@ -35,7 +35,13 @@ fn paragraph_with(
         if span.ink == Ink::Marker {
             return;
         }
-        let end = char_pos + span.text.chars().count();
+        // A link label keeps its backslash escapes in the source ("\\["):
+        // show the characters they stand for.
+        let shown = match span.ink {
+            Ink::Link(_) => unescape(span.text),
+            _ => std::borrow::Cow::Borrowed(span.text),
+        };
+        let end = char_pos + shown.chars().count();
         if let Ink::Link(url) = span.ink {
             links.push((char_pos..end, url));
         }
@@ -43,7 +49,7 @@ fn paragraph_with(
         if strong && !span.face.code {
             format.font_id = crate::theme::bold(format.font_id.size);
         }
-        job.append(span.text, 0.0, format);
+        job.append(&shown, 0.0, format);
         char_pos = end;
     });
     job.wrap.max_width = ui.available_width().max(1.0);
@@ -65,18 +71,19 @@ fn paragraph_with(
             ui.data_mut(|d| d.insert_temp(chooser, open));
         }
     }
-    if let Some(p) = response.hover_pos() {
-        // A cursor snaps to the nearest caret, including blank space past a
-        // row. Links should only respond over one of their actual glyphs.
-        let local = (p - pos).to_pos2();
-        if let Some(index) = glyph_at(&galley, local) {
-            if let Some((_, url)) = links.iter().find(|(r, _)| r.contains(&index)) {
-                ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
-                if response.clicked() {
-                    result.link = Some((*url).to_owned());
-                }
-                response.clone().on_hover_text(*url);
-            }
+    // A cursor snaps to the nearest caret, including blank space past a row.
+    // Links only respond over one of their actual glyphs.
+    let link_at = |p: egui::Pos2| {
+        glyph_at(&galley, (p - pos).to_pos2()).and_then(|index| links.iter().find(|(r, _)| r.contains(&index)))
+    };
+    if let Some((_, url)) = response.hover_pos().and_then(link_at) {
+        ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+        response.clone().on_hover_text(*url);
+    }
+    // Follow a link only for a pointer click on it, at the click's position.
+    if response.clicked() {
+        if let Some((_, url)) = response.interact_pointer_pos().and_then(link_at) {
+            result.link = Some((*url).to_owned());
         }
     }
     ui.painter().galley(pos, galley.clone(), style.text);
@@ -98,6 +105,23 @@ fn paragraph_with(
 /// The characters of `range` in a laid-out paragraph.
 fn text_of(galley: &egui::Galley, range: std::ops::Range<usize>) -> String {
     galley.text().chars().skip(range.start).take(range.len()).collect()
+}
+
+/// `s` with Markdown backslash escapes of ASCII punctuation removed.
+fn unescape(s: &str) -> std::borrow::Cow<'_, str> {
+    if !s.contains('\\') {
+        return s.into();
+    }
+    let mut out = String::with_capacity(s.len());
+    let mut chars = s.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '\\' && chars.peek().is_some_and(char::is_ascii_punctuation) {
+            out.extend(chars.next());
+        } else {
+            out.push(c);
+        }
+    }
+    out.into()
 }
 
 fn glyph_at(galley: &egui::Galley, p: egui::Pos2) -> Option<usize> {
@@ -182,11 +206,11 @@ pub(crate) fn render(
                     let depth = super::fence_depth(fence);
                     let mut code = String::new();
                     while let Some((_, next)) = input.peek() {
-                        let mut after = fence;
-                        fenced_line(next, &mut after);
-                        if after.is_none() && super::quote_prefix(next).0 < depth {
+                        if depth > 0 && super::quote_prefix(next).0 < depth {
                             break; // the quote ended: that line is not part of the block
                         }
+                        let mut after = fence;
+                        fenced_line(next, &mut after);
                         let (_, next) = input.next().expect("peeked");
                         offset += next.chars().count();
                         fence = after;
@@ -279,7 +303,7 @@ pub(crate) fn render(
                         // Only treat a pipe block as a table when it has a Markdown divider
                         // row with as many cells as the header.
                         if !input.peek().is_some_and(|(_, s)| {
-                            s.trim_start().starts_with('|')
+                            s.contains('|')
                                 && separator_row(s)
                                 && table_cells(s).count() == table_cells(line).count()
                         }) {
@@ -337,6 +361,13 @@ pub(crate) fn render(
 #[cfg(test)]
 mod tests {
     use super::{decode_pipes, separator_row, table_cells};
+
+    #[test]
+    fn link_labels_show_their_escaped_characters() {
+        assert_eq!(super::unescape(r"Array \[index"), "Array [index");
+        assert_eq!(super::unescape(r"a\b"), r"a\b");
+        assert!(separator_row("--- | ---") && table_cells("--- | ---").count() == 2);
+    }
 
     #[test]
     fn only_one_border_pipe_is_removed_at_each_edge() {

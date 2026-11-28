@@ -141,7 +141,15 @@ fn toggle_inline_per_line(text: &mut String, r: Range<usize>, marker: &str) -> R
     };
     let wrapped = |line: &str| {
         let b = &line[body(line)];
-        b.len() >= marker.len() * 2 && b.starts_with(marker) && b.ends_with(marker)
+        b.len() >= marker.len() * 2
+            && b.starts_with(marker)
+            && b.ends_with(marker)
+            // As for one line: "**bold**" is not italic, "***both***" is.
+            && (marker != "*" || {
+                let left = b.len() - b.trim_start_matches('*').len();
+                let right = b.len() - b.trim_end_matches('*').len();
+                left.min(right) % 2 == 1
+            })
     };
     let lines: Vec<&str> = selected.split('\n').collect();
     let unwrap = lines.iter().filter(|l| !l[body(l)].is_empty()).all(|l| wrapped(l));
@@ -345,7 +353,7 @@ pub(crate) fn enter(text: &mut String, selection: Range<usize>) -> Option<Range<
     let end = text[pos..].find('\n').map_or(text.len(), |n| pos + n);
     let line = &text[start..end];
     let b = classify(line);
-    let prefix = if super::inside_code(&text[..start]) {
+    let prefix = if super::inside_code(&text[..start], line) {
         let n = (pos - start).min(b.indent);
         line[..n].to_owned()
     } else {
@@ -437,6 +445,14 @@ mod tests {
         let all = 0..s.chars().count();
         toggle_inline(&mut s, all, "**");
         assert_eq!(s, "first\n> ");
+        // Bold lines are not italic: Italic adds stars rather than removing them.
+        let mut s = "**first**\n**second**".to_owned();
+        let all = 0..s.chars().count();
+        toggle_inline(&mut s, all, "*");
+        assert_eq!(s, "***first***\n***second***");
+        let all = 0..s.chars().count();
+        toggle_inline(&mut s, all, "*");
+        assert_eq!(s, "**first**\n**second**");
     }
 
     #[test]

@@ -747,7 +747,10 @@ fn push_recent<T>(ring: &mut VecDeque<T>, item: T, cap: usize) {
 fn restore_archived(st: &mut AppState, row: &ArchivedRow, reopen: bool) {
     let mut found = None;
     let mut index = 0;
+    // A restored copy may itself have been archived again at a later start.
+    let mut archived_copies = std::collections::HashSet::new();
     if let Err(e) = st.storage.for_each_archived_record(|task, record| {
+        archived_copies.extend(task.restored_from);
         if index == row.record_index && task.id == row.id && task.title == row.title
             && task.completed == row.completed && task.list == row.list
         {
@@ -774,6 +777,15 @@ fn restore_archived(st: &mut AppState, row: &ArchivedRow, reopen: bool) {
     };
     let title = widgets::ellipsize(&original.title, 40);
     let already_saved = st.store.tasks.iter().position(|t| t.restored_from == Some(key));
+    if already_saved.is_none() && archived_copies.contains(&key) {
+        // Restored before, then archived again with any edits: only the
+        // original record is left to clean up.
+        match st.storage.remove_from_archive(&record) {
+            Ok(_) => st.toast_ok(format!("\u{201c}{title}\u{201d} was already restored; it is archived again with your changes")),
+            Err(e) => st.toast_err(format!("Could not update the archive: {e}")),
+        }
+        return;
+    }
     let inserted_id = if let Some(pos) = already_saved {
         if reopen {
             reopen_task(&mut st.store.tasks[pos]);
@@ -1159,6 +1171,29 @@ mod tests {
         let row = load_archive(&st.storage).rows.remove(0);
         restore_archived(&mut st, &row, false);
         assert_eq!(st.store.tasks.iter().filter(|t| t.title == "Quiz").count(), 2);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_restored_copy_archived_again_is_not_restored_twice() {
+        let (storage, dir) = tmp_storage("restore-rearchived");
+        let mut st = AppState::new(storage);
+        let mut done = Task::new(800, st.store.inbox_id(), "Essay");
+        done.status = Status::Done;
+        st.storage.append_archive(std::slice::from_ref(&done)).unwrap();
+        let row = load_archive(&st.storage).rows.remove(0);
+        restore_archived(&mut st, &row, false);
+        // Cleanup was interrupted, then a later start archived the edited copy.
+        st.storage.append_archive(std::slice::from_ref(&done)).unwrap();
+        let mut copy = st.store.delete_task(800).unwrap();
+        copy.title = "Essay (edited)".into();
+        st.storage.append_archive(std::slice::from_ref(&copy)).unwrap();
+        st.storage.save_tasks(&mut st.store).unwrap();
+        let row = load_archive(&st.storage).rows.into_iter().find(|r| r.title == "Essay").unwrap();
+        restore_archived(&mut st, &row, false);
+        assert!(st.store.tasks.iter().all(|t| !t.title.starts_with("Essay")));
+        let left = load_archive(&st.storage);
+        assert_eq!(left.rows.iter().map(|r| r.title.as_str()).collect::<Vec<_>>(), ["Essay (edited)"]);
         std::fs::remove_dir_all(dir).unwrap();
     }
 
