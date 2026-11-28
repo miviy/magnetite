@@ -317,10 +317,25 @@ pub fn show(
     let body_focused = ui.memory(|m| m.has_focus(id));
     let mut output = EditorOutput::default();
     let mut scroll_to = ed.jump.take();
-    if consume(ui, Modifiers::COMMAND | Modifiers::SHIFT, Key::P) {
-        // With typing still queued, this only schedules the switch.
-        toggle_mode(ed);
-        scroll_to = ed.jump.take();
+    // Typing that arrives before the shortcut in this frame (or is still
+    // queued from an earlier one) is applied first; then the mode switches.
+    let reading_key = ui.input_mut(|i| {
+        let at = i.events.iter().position(|e| {
+            matches!(e, egui::Event::Key { key: Key::P, pressed: true, modifiers, .. }
+                if modifiers.matches_logically(Modifiers::COMMAND | Modifiers::SHIFT) && modifiers.shift)
+        })?;
+        let edits_first = i.events[..at].iter().any(may_change_text_or_selection);
+        i.events.remove(at);
+        Some(edits_first)
+    });
+    if let Some(edits_first) = reading_key {
+        if edits_first && !ed.reading {
+            ed.toggle_after_input = true;
+        } else {
+            // With typing still queued, this only schedules the switch.
+            toggle_mode(ed);
+            scroll_to = ed.jump.take();
+        }
     }
     let style = Style::from_ui(ui, settings);
     if !ed.reading {
@@ -523,7 +538,7 @@ pub fn show(
     if output.changed || (ed.composing && note.last_edit.is_some()) {
         note.last_edit = Some(Instant::now());
     }
-    if ed.toggle_after_input && ed.deferred_input.is_empty() {
+    if ed.toggle_after_input && ed.deferred_input.is_empty() && !ed.composing {
         ed.toggle_after_input = false;
         toggle_mode(ed);
         ui.ctx().request_repaint();

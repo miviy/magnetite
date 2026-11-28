@@ -914,7 +914,7 @@ impl MagnetiteApp {
                 let result = st.notes.empty_trash(&names);
                 // Forget names for every item that is really gone, even if a
                 // later deletion failed.
-                let gone: Vec<&String> = names.iter().map(|(name, _)| name).filter(|name| st.notes.trash_identity(name).is_none()).collect();
+                let gone: Vec<&String> = names.iter().map(|(name, _)| name).filter(|name| st.notes.trash_entry_gone(name)).collect();
                 for name in gone {
                     let trashed = format!("{}/{name}", crate::notes::store::TRASH_DIR);
                     crate::notes::ui::relocate_auto_names(st, &trashed, None);

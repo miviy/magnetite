@@ -459,6 +459,12 @@ impl NoteStore {
         Err(io::Error::other("Could not find a free name in the trash"))
     }
 
+    /// The trash item is confirmed absent (not merely unreadable right now).
+    pub fn trash_entry_gone(&self, name: &str) -> bool {
+        self.abs(TRASH_DIR)
+            .is_ok_and(|root| matches!(fs::symlink_metadata(root.join(name)), Err(e) if e.kind() == io::ErrorKind::NotFound))
+    }
+
     /// Identity of a trash item (see [`Self::empty_trash`]), `None` if it is gone.
     pub fn trash_identity(&self, name: &str) -> Option<u64> {
         let meta = fs::symlink_metadata(self.abs(TRASH_DIR).ok()?.join(name)).ok()?;
@@ -545,11 +551,13 @@ impl NoteStore {
         if needle_lower.is_empty() {
             return out;
         }
+        // Names compare in one composition (é typed or decomposed alike).
+        let name_needle = display_name(needle_lower);
         for e in self.notes() {
             if out.len() >= limit {
                 break;
             }
-            if crate::model::contains_ci(&e.name, needle_lower) {
+            if crate::model::contains_ci(&display_name(&e.name), &name_needle) {
                 out.push((e.rel.clone(), 0, e.name.clone()));
                 continue;
             }

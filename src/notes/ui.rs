@@ -1730,6 +1730,8 @@ fn commit_title(st: &mut AppState) {
     let old_title = note.title().to_string();
     let new_title = st.notes_ui.title_buf.trim().to_string();
     if st.notes_ui.title_buf == old_title || new_title == old_title {
+        // Only surrounding spaces were typed: no draft remains to block naming.
+        st.notes_ui.title_buf = old_title;
         return;
     }
     if new_title.is_empty() {
@@ -1767,6 +1769,16 @@ fn sync_open_heading(st: &mut AppState, old_title: &str) {
 /// names, through moves, including folder moves and trash/restore. A
 /// permanently deleted path loses its entries.
 pub(crate) fn relocate_auto_names(st: &mut AppState, old: &str, new: Option<&str>) {
+    // Pending filename retries follow their note too (and end with it).
+    let pending = std::mem::take(&mut st.notes_ui.rename_pending);
+    st.notes_ui.rename_pending = pending
+        .into_iter()
+        .filter_map(|p| match (rewrite_rel(old, new.unwrap_or(old), &p), new) {
+            (Some(_), None) => None,
+            (Some(moved), Some(_)) => Some(moved),
+            (None, _) => Some(p),
+        })
+        .collect();
     // Compare in the normalized form a volume may report paths in.
     let old_key = super::path_key(old).into_owned();
     let new_key = new.map(|n| super::path_key(n).into_owned());
@@ -1810,8 +1822,6 @@ pub(crate) fn relocate_auto_names(st: &mut AppState, old: &str, new: Option<&str
 /// Update every reference to a renamed / moved item.
 fn path_changed(st: &mut AppState, old: &str, new: &str) {
     relocate_auto_names(st, old, Some(new));
-    let pending = std::mem::take(&mut st.notes_ui.rename_pending);
-    st.notes_ui.rename_pending = pending.into_iter().map(|p| rewrite_rel(old, new, &p).unwrap_or(p)).collect();
     let nui = &mut st.notes_ui;
     if let Some(n) = st.open_note.as_mut() {
         if let Some(r) = rewrite_rel(old, new, &n.rel) {
@@ -2417,7 +2427,12 @@ fn alias_target(st: &AppState, t: &LinkTarget, cur_rel: &str, by_name: bool) -> 
     let cands = [if t.root { None } else { join_rel(parent_rel(cur_rel), &file) }, join_rel("", &file)];
     let stem = link_stem(&t.path);
     let nb = notebook_of(cur_rel);
-    let by_path = cands.iter().flatten().find_map(|c| aliases.iter().find(|(old, _)| eq_ci(old, c)));
+    // An exact old path first, then one that differs only in letter case.
+    let by_path = cands
+        .iter()
+        .flatten()
+        .find_map(|c| aliases.get_key_value(super::path_key(c).as_ref()))
+        .or_else(|| cands.iter().flatten().find_map(|c| aliases.iter().find(|(old, _)| eq_ci(old, c))));
     let by_name_match = || {
         // Names match as for live notes, also in their file-name-safe form.
         let safe = sanitize_component(stem).filter(|s| s != stem);
