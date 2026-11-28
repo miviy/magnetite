@@ -19,7 +19,7 @@ use std::io;
 use std::path::{Component, Path, PathBuf};
 use std::time::{Instant, SystemTime};
 
-use crate::storage::atomic_write;
+use crate::storage::{atomic_create, atomic_write, rename_no_replace};
 
 pub const TRASH_DIR: &str = ".trash";
 pub const MAX_DEPTH: usize = 6;
@@ -38,12 +38,6 @@ pub struct NoteEntry {
     pub modified: Option<SystemTime>,
 }
 
-impl NoteEntry {
-    /// Relative path of the parent directory ("" for the root).
-    pub fn parent(&self) -> &str {
-        parent_rel(&self.rel)
-    }
-}
 
 pub fn parent_rel(rel: &str) -> &str {
     rel.rfind('/').map(|i| &rel[..i]).unwrap_or("")
@@ -124,7 +118,8 @@ pub fn sanitize_component(name: &str) -> Option<String> {
         }
         out.push(c);
     }
-    Some(out)
+    out.truncate(out.trim_end_matches(['.', ' ']).len());
+    (!out.is_empty()).then_some(out)
 }
 
 impl NoteStore {
@@ -136,11 +131,23 @@ impl NoteStore {
     /// that would escape the notes root.
     pub fn abs(&self, rel: &str) -> io::Result<PathBuf> {
         let mut p = self.root.clone();
+        if rel.starts_with('/') {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "Expected a notebook-relative path"));
+        }
         for part in rel.split('/').filter(|s| !s.is_empty()) {
             let comp = Path::new(part);
             let mut comps = comp.components();
             match (comps.next(), comps.next()) {
-                (Some(Component::Normal(_)), None) => p.push(part),
+                (Some(Component::Normal(_)), None) => {
+                    p.push(part);
+                    match fs::symlink_metadata(&p) {
+                        Ok(meta) if meta.file_type().is_symlink() => {
+                            return Err(io::Error::new(io::ErrorKind::InvalidInput, "Linked files and folders are outside the notebook tree"));
+                        }
+                        Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
+                        _ => {}
+                    }
+                }
                 _ => return Err(io::Error::new(io::ErrorKind::InvalidInput, format!("invalid path: {rel}"))),
             }
         }
@@ -193,6 +200,11 @@ impl NoteStore {
         if parent_depth(parent) >= MAX_DEPTH {
             return Err(io::Error::other("Folders are nested too deeply"));
         }
+        self.free_rel(parent, name, ext)
+    }
+
+    /// First free `parent/name[ N][.ext]`, at any depth.
+    fn free_rel(&self, parent: &str, name: &str, ext: Option<&str>) -> io::Result<String> {
         let mk = |n: &str| {
             let file = match ext {
                 Some(e) => format!("{n}.{e}"),
@@ -200,10 +212,13 @@ impl NoteStore {
             };
             if parent.is_empty() { file } else { format!("{parent}/{file}") }
         };
+        // With a collision counter the name must still fit in 255 bytes.
+        let room = 255 - " 10000".len() - ext.map_or(0, |e| e.len() + 1);
+        let short = truncate_bytes(name, room);
         let mut rel = mk(name);
         let mut i = 2;
         while self.abs(&rel)?.exists() {
-            rel = mk(&format!("{name} {i}"));
+            rel = mk(&format!("{short} {i}"));
             i += 1;
             if i > 10_000 {
                 return Err(io::Error::other("Could not find a free name"));
@@ -221,6 +236,7 @@ impl NoteStore {
         })
     }
 
+    #[cfg(test)]
     pub fn write(&self, rel: &str, text: &str) -> io::Result<()> {
         atomic_write(&self.abs(rel)?, text.as_bytes())
     }
@@ -241,17 +257,67 @@ impl NoteStore {
         })
     }
 
-    /// Save an open note if it changed. Returns `Ok(true)` when written.
-    pub fn save(&self, note: &mut OpenNote) -> io::Result<bool> {
-        let h = hash_str(&note.text);
-        if h == note.saved_hash && self.exists(&note.rel) {
-            return Ok(false);
+    /// Save changes. When another program also edited the file, move the
+    /// revision on disk aside, beside the note, and return the copy's path.
+    /// Moving (not copying) keeps exactly the revision the save displaces.
+    pub fn save(&self, note: &mut OpenNote) -> io::Result<Option<String>> {
+        let hash = hash_str(&note.text);
+        if hash == note.saved_hash {
+            note.last_edit = None;
+            return Ok(None);
         }
-        self.write(&note.rel, &note.text)?;
-        note.saved_hash = h;
+        let path = self.abs(&note.rel)?;
+        let conflict = match fs::read(&path) {
+            // Lossy decoding is safe for display only. Preserve original bytes before editing.
+            Ok(bytes) => !std::str::from_utf8(&bytes).is_ok_and(|disk| hash_str(disk) == note.saved_hash || disk == note.text),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => false,
+            Err(e) => return Err(e),
+        };
+        let backup = if conflict {
+            let backup = self.conflict_backup(&note.rel, |backup_path| rename_no_replace(&path, backup_path))?;
+            if let Err(error) = atomic_create(&path, note.text.as_bytes()) {
+                // Another program recreated the note meanwhile: keep both copies on disk.
+                if error.kind() != io::ErrorKind::AlreadyExists {
+                    let _ = rename_no_replace(&self.abs(&backup)?, &path);
+                }
+                return Err(error);
+            }
+            Some(backup)
+        } else {
+            atomic_write(&path, note.text.as_bytes())?;
+            None
+        };
+        note.saved_hash = hash;
         note.last_edit = None;
         note.disk_mtime = self.mtime(&note.rel);
-        Ok(true)
+        Ok(backup)
+    }
+
+    /// Publish a conflict copy beside `rel` with `publish`, which must fail
+    /// with `AlreadyExists` rather than replace a file. The copy may sit at
+    /// any depth the scanner accepts, and its name stays within the 255-byte
+    /// filename limit. Returns the copy's rel path.
+    fn conflict_backup(&self, rel: &str, mut publish: impl FnMut(&Path) -> io::Result<()>) -> io::Result<String> {
+        const SUFFIX: &str = " (external edit)";
+        let parent = parent_rel(rel);
+        let file = rel.rsplit('/').next().unwrap_or(rel);
+        let stem = file.strip_suffix(".md").unwrap_or(file);
+        // Room for the suffix, a collision counter and the extension.
+        let stem = truncate_bytes(stem, 255 - SUFFIX.len() - " 10000".len() - ".md".len());
+        // The parent is checked once; any entry already at a candidate name,
+        // a link included, is a collision that moves on to the next name.
+        let dir = self.abs(parent)?;
+        for i in 1..=10_000 {
+            let name = if i == 1 { format!("{stem}{SUFFIX}.{NOTE_EXT}") } else { format!("{stem}{SUFFIX} {i}.{NOTE_EXT}") };
+            let leaf = dir.join(&name);
+            let backup = if parent.is_empty() { name } else { format!("{parent}/{name}") };
+            match publish(&leaf) {
+                Ok(()) => return Ok(backup),
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+                Err(e) => return Err(e),
+            }
+        }
+        Err(io::Error::other("Could not find a free name"))
     }
 
     /// Rename a note or folder in place. `new_name` is a display name (the
@@ -267,13 +333,61 @@ impl NoteStore {
             return Ok(new_rel);
         }
         let dst = self.abs(&new_rel)?;
-        // Allow case-only renames on case-insensitive filesystems.
-        if dst.exists() && !new_rel.eq_ignore_ascii_case(rel) {
-            return Err(io::Error::new(io::ErrorKind::AlreadyExists, "An item with that name already exists"));
+        let taken = || io::Error::new(io::ErrorKind::AlreadyExists, "An item with that name already exists");
+        if super::equivalent_name(&new_rel, rel) {
+            // Allow case-only renames on case-insensitive filesystems, where the
+            // destination is the source itself. A differently cased destination
+            // can be a distinct note on Linux, so look for an exact entry.
+            if dst.symlink_metadata().is_err() {
+                // Case-sensitive volume: the destination is a free name.
+                rename_no_replace(&src, &dst).map_err(|e| if e.kind() == io::ErrorKind::AlreadyExists { taken() } else { e })?;
+            } else {
+                let names = fs::read_dir(self.abs(parent)?)?.map(|entry| entry.map(|e| e.file_name())).collect::<io::Result<Vec<_>>>()?;
+                if names.iter().any(|name| Some(name.as_os_str()) == dst.file_name()) {
+                    return Err(taken());
+                }
+                // Only the source itself answers to the new spelling.
+                fs::rename(&src, &dst)?;
+            }
+        } else {
+            rename_no_replace(&src, &dst).map_err(|e| if e.kind() == io::ErrorKind::AlreadyExists { taken() } else { e })?;
         }
-        fs::rename(&src, &dst)?;
         self.scan();
         Ok(new_rel)
+    }
+
+    /// Rename a saved note to its first line, preserving existing files. Add
+    /// a suffix after sanitizing the base so long Unicode names stay distinct.
+    /// `reserved` marks destination paths that must be treated as taken.
+    pub(super) fn rename_from_line(&mut self, rel: &str, name: &str, reserved: impl Fn(&str) -> bool) -> io::Result<String> {
+        let base = sanitize_component(name).ok_or_else(|| io::Error::other("Empty first line"))?;
+        let parent = parent_rel(rel).to_owned();
+        let target = |name: &str| {
+            let file = format!("{name}.{NOTE_EXT}");
+            if parent.is_empty() { file } else { format!("{parent}/{file}") }
+        };
+        if !reserved(&target(&base)) {
+            match self.rename(rel, &base) {
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
+                result => return result,
+            }
+        }
+        for i in 2..=10_000 {
+            let suffix = format!(" {i}");
+            let max = 120 - suffix.len();
+            let prefix = &base[..base.floor_char_boundary(base.len().min(max))];
+            let candidate = format!("{}{suffix}", prefix.trim_end());
+            // Check and rename exactly the name the filesystem will get.
+            let candidate = sanitize_component(&candidate).unwrap_or(candidate);
+            if reserved(&target(&candidate)) {
+                continue;
+            }
+            match self.rename(rel, &candidate) {
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+                result => return result,
+            }
+        }
+        Err(io::Error::other("Could not find a free filename"))
     }
 
     /// Move a note or folder into another folder ("" = root). Returns new rel.
@@ -287,10 +401,13 @@ impl NoteStore {
             return Ok(new_rel);
         }
         let dst = self.abs(&new_rel)?;
-        if dst.exists() {
-            return Err(io::Error::new(io::ErrorKind::AlreadyExists, "An item with that name already exists there"));
-        }
-        fs::rename(self.abs(rel)?, dst)?;
+        rename_no_replace(&self.abs(rel)?, &dst).map_err(|e| {
+            if e.kind() == io::ErrorKind::AlreadyExists {
+                io::Error::new(io::ErrorKind::AlreadyExists, "An item with that name already exists there")
+            } else {
+                e
+            }
+        })?;
         self.scan();
         Ok(new_rel)
     }
@@ -302,26 +419,66 @@ impl NoteStore {
         if !src.exists() {
             return Err(io::Error::new(io::ErrorKind::NotFound, "Item no longer exists"));
         }
-        let trash_root = self.root.join(TRASH_DIR);
+        let trash_root = self.abs(TRASH_DIR)?;
         fs::create_dir_all(&trash_root)?;
-        let file = rel.rsplit('/').next().unwrap_or(rel).to_string();
-        let ts = chrono::Local::now().format("%Y%m%d-%H%M%S");
-        let mut name = format!("{ts} {file}");
-        let mut i = 2;
-        while trash_root.join(&name).exists() {
-            name = format!("{ts}-{i} {file}");
-            i += 1;
+        let file = rel.rsplit('/').next().unwrap_or(rel);
+        let ts = chrono::Local::now().format("%Y%m%d-%H%M%S").to_string();
+        // Both the item and its ".<name>.origin" sidecar must fit the 255-byte
+        // filename limit. The sidecar keeps the full original path for restore.
+        let (stem, ext) = match file.strip_suffix(".md") {
+            Some(stem) => (stem, ".md"),
+            None => (file, ""),
+        };
+        let room = 255 - ".".len() - ".origin".len() - format!("{ts}-10000 ").len() - ext.len();
+        let file = format!("{}{ext}", truncate_bytes(stem, room));
+        // Reserve the sidecar exclusively, then move the item in without
+        // replacing anything. A name taken by another attempt moves on.
+        let identity = file_identity(&fs::symlink_metadata(&src)?);
+        for i in 1..=10_000 {
+            let name = if i == 1 { format!("{ts} {file}") } else { format!("{ts}-{i} {file}") };
+            let origin = trash_root.join(format!(".{name}.origin"));
+            match atomic_create(&origin, rel.as_bytes()) {
+                Ok(()) => {}
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+                Err(e) => return Err(e),
+            }
+            match rename_no_replace(&src, &trash_root.join(&name)) {
+                Ok(()) => {
+                    self.scan();
+                    return Ok(format!("{TRASH_DIR}/{name}"));
+                }
+                Err(e) => {
+                    // Ours, created just above. Kept only if this move failed
+                    // after the item reached the trash (it still needs it).
+                    let ours_arrived = e.kind() != io::ErrorKind::AlreadyExists
+                        && fs::symlink_metadata(trash_root.join(&name)).is_ok_and(|meta| file_identity(&meta) == identity);
+                    if !ours_arrived {
+                        let _ = fs::remove_file(&origin);
+                    }
+                    if e.kind() != io::ErrorKind::AlreadyExists {
+                        return Err(e);
+                    }
+                }
+            }
         }
-        fs::rename(&src, trash_root.join(&name))?;
-        // Remember where it came from so it can be restored.
-        let _ = fs::write(trash_root.join(format!(".{name}.origin")), rel.as_bytes());
-        self.scan();
-        Ok(format!("{TRASH_DIR}/{name}"))
+        Err(io::Error::other("Could not find a free name in the trash"))
+    }
+
+    /// The trash item is confirmed absent (not merely unreadable right now).
+    pub fn trash_entry_gone(&self, name: &str) -> bool {
+        self.abs(TRASH_DIR)
+            .is_ok_and(|root| matches!(fs::symlink_metadata(root.join(name)), Err(e) if e.kind() == io::ErrorKind::NotFound))
+    }
+
+    /// Identity of a trash item (see [`Self::empty_trash`]), `None` if it is gone.
+    pub fn trash_identity(&self, name: &str) -> Option<u64> {
+        let meta = fs::symlink_metadata(self.abs(TRASH_DIR).ok()?.join(name)).ok()?;
+        Some(file_identity(&meta))
     }
 
     /// Items currently in the trash: (trash file name, original rel path).
     pub fn trash_items(&self) -> Vec<(String, String)> {
-        let trash_root = self.root.join(TRASH_DIR);
+        let Ok(trash_root) = self.abs(TRASH_DIR) else { return Vec::new() };
         let Ok(rd) = fs::read_dir(&trash_root) else { return Vec::new() };
         let mut v: Vec<(String, String)> = rd
             .filter_map(|e| e.ok())
@@ -331,7 +488,7 @@ impl NoteStore {
                     return None;
                 }
                 let origin = fs::read_to_string(trash_root.join(format!(".{name}.origin")))
-                    .unwrap_or_else(|_| name.splitn(2, ' ').nth(1).unwrap_or(&name).to_string());
+                    .unwrap_or_else(|_| name.split_once(' ').map_or(name.as_str(), |(_, file)| file).to_owned());
                 Some((name, origin))
             })
             .collect();
@@ -342,14 +499,14 @@ impl NoteStore {
     /// Restore a trashed item to its original location (or a free name next
     /// to it). Returns the restored rel path.
     pub fn restore(&mut self, trash_name: &str) -> io::Result<String> {
-        let trash_root = self.root.join(TRASH_DIR);
+        let trash_root = self.abs(TRASH_DIR)?;
         let src = trash_root.join(trash_name);
-        if sanitize_component(trash_name).as_deref() != Some(trash_name) || !src.exists() {
+        if trash_name.starts_with('.') || Path::new(trash_name).file_name().and_then(|n| n.to_str()) != Some(trash_name) || !src.exists() {
             return Err(io::Error::new(io::ErrorKind::NotFound, "Not in trash"));
         }
         let origin_file = trash_root.join(format!(".{trash_name}.origin"));
         let origin = fs::read_to_string(&origin_file)
-            .unwrap_or_else(|_| trash_name.splitn(2, ' ').nth(1).unwrap_or(trash_name).to_string());
+            .unwrap_or_else(|_| trash_name.split_once(' ').map_or(trash_name, |(_, file)| file).to_owned());
         let parent = parent_rel(&origin).to_string();
         let file = origin.rsplit('/').next().unwrap_or(&origin).to_string();
         let (stem, ext) = match file.strip_suffix(".md") {
@@ -358,25 +515,57 @@ impl NoteStore {
         };
         // Recreate the parent folder if it was removed meanwhile.
         fs::create_dir_all(self.abs(&parent)?)?;
-        let rel = self.unique_rel(&parent, &stem, ext)?;
-        fs::rename(&src, self.abs(&rel)?)?;
+        // The scanner lists notes in folders up to MAX_DEPTH deep, so a
+        // trashed item from there can go back where it was.
+        if parent_depth(&parent) > MAX_DEPTH {
+            return Err(io::Error::other("Folders are nested too deeply"));
+        }
+        let rel = self.free_rel(&parent, &stem, ext)?;
+        rename_no_replace(&src, &self.abs(&rel)?)?;
         let _ = fs::remove_file(origin_file);
         self.scan();
         Ok(rel)
     }
 
-    /// Permanently empty the trash. Returns the number of items removed.
-    pub fn empty_trash(&mut self) -> io::Result<usize> {
-        let trash_root = self.root.join(TRASH_DIR);
-        let Ok(rd) = fs::read_dir(&trash_root) else { return Ok(0) };
+    /// Permanently delete the given trash items (names from [`Self::trash_items`])
+    /// and their sidecars. Items added after the list was taken are kept.
+    /// Returns the number of items removed.
+    pub fn empty_trash(&mut self, items: &[(String, u64)]) -> io::Result<usize> {
+        let trash_root = self.abs(TRASH_DIR)?;
         let mut n = 0;
-        for e in rd.filter_map(|e| e.ok()) {
-            let p = e.path();
-            let visible = !e.file_name().to_string_lossy().starts_with('.');
-            if p.is_dir() { fs::remove_dir_all(&p)? } else { fs::remove_file(&p)? }
-            if visible {
-                n += 1;
+        for (i, (name, identity)) in items.iter().enumerate() {
+            if name.starts_with('.') || Path::new(name).file_name().and_then(|f| f.to_str()) != Some(name.as_str()) {
+                continue;
             }
+            let p = trash_root.join(name);
+            match fs::symlink_metadata(&p) {
+                // Another item took this name since the user confirmed: keep it.
+                Ok(meta) if file_identity(&meta) != *identity => continue,
+                Ok(_) => {}
+                Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+                Err(e) => return Err(e),
+            }
+            // Move the item to a private name first and check it there, so
+            // the deletion only ever applies to the confirmed item.
+            let slot = trash_root.join(format!(".deleting-{}-{i}", std::process::id()));
+            match rename_no_replace(&p, &slot) {
+                Ok(()) => {}
+                Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+                Err(e) => return Err(e),
+            }
+            let meta = fs::symlink_metadata(&slot)?;
+            if file_identity(&meta) != *identity {
+                let _ = rename_no_replace(&slot, &p); // a replacement: put it back
+                continue;
+            }
+            let deleted = if meta.is_dir() { fs::remove_dir_all(&slot) } else { fs::remove_file(&slot) };
+            if let Err(e) = deleted {
+                // Whatever is left stays visible in the trash, to restore or retry.
+                let _ = rename_no_replace(&slot, &p);
+                return Err(e);
+            }
+            let _ = fs::remove_file(trash_root.join(format!(".{name}.origin")));
+            n += 1;
         }
         Ok(n)
     }
@@ -389,11 +578,13 @@ impl NoteStore {
         if needle_lower.is_empty() {
             return out;
         }
+        // Names compare in one composition (é typed or decomposed alike).
+        let name_needle = display_name(needle_lower);
         for e in self.notes() {
             if out.len() >= limit {
                 break;
             }
-            if crate::model::contains_ci(&e.name, needle_lower) {
+            if crate::model::contains_ci(&display_name(&e.name), &name_needle) {
                 out.push((e.rel.clone(), 0, e.name.clone()));
                 continue;
             }
@@ -410,8 +601,40 @@ impl NoteStore {
     }
 }
 
+/// Distinguishes a file from a later one at the same path: the inode on
+/// Unix, the modification time and size elsewhere.
+fn file_identity(meta: &fs::Metadata) -> u64 {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        meta.dev().rotate_left(32) ^ meta.ino()
+    }
+    #[cfg(not(unix))]
+    {
+        let nanos = meta.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map_or(0, |d| d.as_nanos() as u64);
+        nanos ^ meta.len().rotate_left(48)
+    }
+}
+
+/// The longest prefix of `s` that fits in `max` bytes, cut at a character boundary.
+fn truncate_bytes(s: &str, max: usize) -> &str {
+    if s.len() <= max {
+        return s;
+    }
+    let mut end = max;
+    while !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    s[..end].trim_end()
+}
+
 fn parent_depth(parent: &str) -> usize {
     if parent.is_empty() { 0 } else { parent.split('/').count() }
+}
+
+/// Normalize names for display and search while keeping the original filesystem path.
+pub(crate) fn display_name(s: &str) -> std::borrow::Cow<'_, str> {
+    icu_normalizer::ComposingNormalizer::new_nfc().normalize(s)
 }
 
 fn scan_dir(dir: &Path, rel_prefix: &str, depth: usize, out: &mut Vec<NoteEntry>) {
@@ -429,9 +652,7 @@ fn scan_dir(dir: &Path, rel_prefix: &str, depth: usize, out: &mut Vec<NoteEntry>
         let Ok(ft) = e.file_type() else { continue };
         let mtime = e.metadata().ok().and_then(|m| m.modified().ok());
         if ft.is_dir() {
-            if name != "assets" {
-                dirs.push((name, mtime));
-            }
+            dirs.push((name, mtime));
         } else if ft.is_file() && name.to_ascii_lowercase().ends_with(".md") {
             notes.push((name, mtime));
         }
@@ -441,12 +662,12 @@ fn scan_dir(dir: &Path, rel_prefix: &str, depth: usize, out: &mut Vec<NoteEntry>
     notes.sort_by_key(|n| key(&n.0));
     for (name, mtime) in dirs {
         let rel = if rel_prefix.is_empty() { name.clone() } else { format!("{rel_prefix}/{name}") };
-        out.push(NoteEntry { rel: rel.clone(), name: name.clone(), is_dir: true, depth, modified: mtime });
+        out.push(NoteEntry { rel: rel.clone(), name: display_name(&name).into_owned(), is_dir: true, depth, modified: mtime });
         scan_dir(&dir.join(&name), &rel, depth + 1, out);
     }
     for (name, mtime) in notes {
         let rel = if rel_prefix.is_empty() { name.clone() } else { format!("{rel_prefix}/{name}") };
-        let stem = name.get(..name.len() - 3).unwrap_or(&name).to_string();
+        let stem = display_name(&name[..name.len() - 3]).into_owned();
         out.push(NoteEntry { rel, name: stem, is_dir: false, depth, modified: mtime });
     }
 }
@@ -481,6 +702,22 @@ mod tests {
     }
 
     #[test]
+    fn autosave_preserves_external_edits() {
+        let root = tmp("conflict");
+        let mut notes = NoteStore::new(root.clone());
+        let rel = notes.create_note("", "Lecture", "Original").unwrap();
+        let mut open = notes.open(&rel).unwrap();
+        open.text.push_str(" with local edits");
+        fs::write(root.join(&rel), "External revision").unwrap();
+        let backup = notes.save(&mut open).unwrap().unwrap();
+        assert_eq!(notes.read(&backup).unwrap(), "External revision");
+        assert_eq!(notes.read(&rel).unwrap(), open.text);
+        assert!(!open.is_dirty());
+        assert!(notes.save(&mut open).unwrap().is_none());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn lifecycle() {
         let root = tmp("life");
         let mut s = NoteStore::new(root.clone());
@@ -498,8 +735,8 @@ mod tests {
         assert!(!open.is_dirty());
         open.text.push_str("hello\n");
         assert!(open.is_dirty());
-        assert!(s.save(&mut open).unwrap());
-        assert!(!s.save(&mut open).unwrap());
+        assert!(s.save(&mut open).unwrap().is_none());
+        assert!(s.save(&mut open).unwrap().is_none());
         assert_eq!(s.read(&n1).unwrap(), "# Intro\nhello\n");
 
         let r = s.rename(&n2, "Second").unwrap();
@@ -523,8 +760,124 @@ mod tests {
         let back = s.restore(&items[0].0).unwrap();
         assert_eq!(back, "CS 101/Second.md");
         s.trash(&back).unwrap();
-        assert_eq!(s.empty_trash().unwrap(), 1);
-        assert!(s.trash_items().is_empty());
+        let names: Vec<(String, u64)> =
+            s.trash_items().into_iter().map(|(name, _)| { let id = s.trash_identity(&name).unwrap(); (name, id) }).collect();
+        let late = s.create_note("", "Late", "x").unwrap();
+        s.trash(&late).unwrap();
+        // A replacement under a confirmed name is a different item.
+        let reused = (names[0].0.clone(), names[0].1.wrapping_add(1));
+        assert_eq!(s.empty_trash(std::slice::from_ref(&reused)).unwrap(), 0);
+        assert_eq!(s.empty_trash(&names).unwrap(), 1);
+        assert_eq!(s.trash_items().len(), 1, "an item trashed after confirming is kept");
         let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn conflict_backups_never_replace_files_and_fit_name_limits() {
+        let root = tmp("backup-limits");
+        let mut notes = NoteStore::new(root.clone());
+        // An existing note deeper than new notes may be created, with a long name.
+        let deep = "a/b/c/d/e/f";
+        fs::create_dir_all(root.join(deep)).unwrap();
+        let long = "\u{e9}".repeat(118) + "x"; // 237 bytes
+        let rel = format!("{deep}/{long}.md");
+        fs::write(root.join(&rel), "Original").unwrap();
+        notes.scan();
+        let mut open = notes.open(&rel).unwrap();
+        open.text.push_str(" with local edits");
+        fs::write(root.join(&rel), "External revision").unwrap();
+        let backup = notes.save(&mut open).unwrap().unwrap();
+        assert!(backup.rsplit('/').next().unwrap().len() <= 255);
+        assert_eq!(notes.read(&backup).unwrap(), "External revision");
+        assert_eq!(notes.read(&rel).unwrap(), open.text);
+        // A file already at the backup name is kept: the next name is used.
+        open.text.push_str(" again");
+        fs::write(root.join(&rel), "Second external revision").unwrap();
+        let second = notes.save(&mut open).unwrap().unwrap();
+        assert_ne!(second, backup);
+        assert_eq!(notes.read(&backup).unwrap(), "External revision");
+        assert_eq!(notes.read(&second).unwrap(), "Second external revision");
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn long_note_names_can_be_trashed_and_restored() {
+        let root = tmp("trash-long");
+        let mut s = NoteStore::new(root.clone());
+        let name = "n".repeat(235);
+        fs::write(root.join(format!("{name}.md")), "x").unwrap();
+        s.scan();
+        let trashed = s.trash(&format!("{name}.md")).unwrap();
+        let item = trashed.rsplit('/').next().unwrap();
+        assert!(format!(".{item}.origin").len() <= 255);
+        let items = s.trash_items();
+        assert_eq!(items[0].1, format!("{name}.md"));
+        assert_eq!(s.restore(&items[0].0).unwrap(), format!("{name}.md"));
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn rename_and_move_refuse_an_existing_destination() {
+        let root = tmp("no-replace");
+        let mut s = NoteStore::new(root.clone());
+        let a = s.create_note("", "A", "a").unwrap();
+        s.create_note("", "B", "b").unwrap();
+        assert_eq!(s.rename(&a, "B").unwrap_err().kind(), io::ErrorKind::AlreadyExists);
+        let nb = s.create_dir("", "NB").unwrap();
+        s.create_note(&nb, "A", "other").unwrap();
+        assert_eq!(s.move_to(&a, &nb).unwrap_err().kind(), io::ErrorKind::AlreadyExists);
+        assert_eq!(s.read("B.md").unwrap(), "b");
+        assert_eq!(s.read("NB/A.md").unwrap(), "other");
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn non_utf8_note_bytes_survive_first_save() {
+        let root = tmp("verify-non-utf8");
+        let notes = NoteStore::new(root.clone());
+        let rel = "Chimie.md";
+        fs::write(root.join(rel), b"r\xe9action\n").unwrap();
+        let mut open = notes.open(rel).unwrap();
+        assert_eq!(open.text, "r\u{fffd}action\n");
+        open.text.push_str("typo fixed\n"); // any edit, then autosave
+        let backup = notes.save(&mut open).unwrap();
+        let on_disk = fs::read(root.join(rel)).unwrap();
+        let backup_bytes = backup.as_ref().map(|b| fs::read(root.join(b)).unwrap());
+        let _ = fs::remove_dir_all(&root);
+        let kept = backup_bytes.as_deref() == Some(&b"r\xe9action\n"[..]) || on_disk.windows(2).any(|w| w == b"r\xe9");
+        assert!(kept, "original bytes lost: backup={backup:?}, disk={on_disk:?}");
+    }
+
+    #[test]
+    fn case_only_rename_non_ascii() {
+        let root = tmp("verify-case-unicode");
+        let mut s = NoteStore::new(root.clone());
+        let ascii = s.create_note("", "intro", "x").unwrap();
+        let r0 = s.rename(&ascii, "Intro");
+        let n = s.create_note("", "\u{e9}conomie", "x").unwrap();
+        let r1 = s.rename(&n, "\u{c9}conomie");
+        let nb = s.create_dir("", "\u{fc}ber").unwrap();
+        let r2 = s.rename(&nb, "\u{dc}ber");
+        let _ = fs::remove_dir_all(&root);
+        assert_eq!(r0.map_err(|e| e.to_string()).as_deref(), Ok("Intro.md"));
+        assert_eq!(r1.map_err(|e| e.to_string()).as_deref(), Ok("\u{c9}conomie.md"));
+        assert_eq!(r2.map_err(|e| e.to_string()).as_deref(), Ok("\u{dc}ber"));
+    }
+
+    #[test]
+    fn folder_named_assets_is_visible_or_refused() {
+        let root = tmp("verify-assets");
+        let mut s = NoteStore::new(root.clone());
+        let created = s.create_dir("", "assets");
+        let Ok(dir) = created else {
+            let _ = fs::remove_dir_all(&root);
+            return; // refusing the reserved name is fine
+        };
+        let note = s.create_note(&dir, "Flexbox", "x").unwrap();
+        let dir_listed = s.entries.iter().any(|e| e.rel == dir);
+        let note_listed = s.entries.iter().any(|e| e.rel == note);
+        let entries = s.entries.clone();
+        let _ = fs::remove_dir_all(&root);
+        assert!(dir_listed && note_listed, "created {dir:?} and {note:?} but entries = {entries:?}");
     }
 }

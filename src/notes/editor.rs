@@ -1,34 +1,828 @@
-//! Live-styled Markdown editor (STUB: to be implemented).
-use eframe::egui;
+//! The edit and reading surfaces share a single plain Markdown buffer.
+mod find;
+mod toolbar;
+
+use std::{fmt::Write, ops::Range, sync::Arc, time::Instant};
+
+use eframe::egui::{
+    self,
+    text::{CCursor, CCursorRange},
+    Align, Id, Key, Modifiers, TextEdit,
+};
+
+use super::{
+    markdown::{self, commands, Block, List, Style},
+    store::{hash_str, OpenNote},
+};
 use crate::model::Settings;
-use crate::notes::store::OpenNote;
+use find::FindBar;
+use toolbar::Action;
+
+pub(super) use super::markdown::outline;
 
 #[derive(Default)]
 pub struct EditorState {
-    /// True while the editor text area had keyboard focus last frame. app.rs uses this to
-    /// leave editor shortcuts (e.g. Cmd+K = insert link) to the editor.
     pub focused: bool,
+    reading: bool,
+    reset_widget: bool,
+    selection: Range<usize>,
+    jump: Option<usize>,
+    focus_body: bool,
+    find: FindBar,
+    layout: Option<LayoutCache>,
+    stats: WordCount,
+    paragraph: Option<ParagraphAtCaret>,
+    composing: bool,
+    deferred_input: Vec<egui::Event>,
+    /// Reading mode was requested while typed input was still queued.
+    toggle_after_input: bool,
+    /// A toolbar command picked in the note bar, applied by `show`.
+    pending: Option<Action>,
+    /// Scroll to the top on the next frame shown in writing / reading mode.
+    /// Set for every opened note, so switching notes starts at the top while
+    /// a rename keeps the position. The scroll areas keep stable ids, so
+    /// opening notes does not accumulate scroll state.
+    reset_scroll: [bool; 2],
 }
 
 impl EditorState {
-    /// Called whenever a different note is opened (reset per-note state).
-    pub fn on_note_opened(&mut self) {}
+    /// An input method is composing text. The buffer then holds provisional
+    /// text the user has not committed, so it must not be saved or formatted.
+    pub fn composing(&self) -> bool {
+        self.composing
+    }
+
+    /// Reset for another note. Input still queued for the previous note
+    /// (`deferred_input`) is dropped on purpose: it must never be replayed
+    /// into a different note.
+    pub fn on_note_opened(&mut self) {
+        *self = Self {
+            reset_widget: true,
+            reading: self.reading,
+            reset_scroll: [true; 2],
+            ..Self::default()
+        };
+    }
+}
+
+/// Start writing in a just-created note: edit mode, caret at `char_index`.
+pub(crate) fn start_writing(ed: &mut EditorState, char_index: usize) {
+    ed.reading = false;
+    jump_to(ed, char_index);
+}
+
+pub(super) fn find_open(ed: &EditorState) -> bool {
+    ed.find.open
+}
+
+pub(super) fn toggle_find(ed: &mut EditorState) {
+    if ed.find.open {
+        ed.find.open = false;
+        ed.focus_body = true;
+    } else {
+        ed.find.start();
+    }
+}
+
+/// Avoid traversing from the start of a long note on hover-only repaints.
+struct ParagraphAtCaret {
+    cursor: usize,
+    edited: Option<Instant>,
+    saved_hash: u64,
+    level: u8,
+}
+
+/// The formatting controls, drawn by the note bar. The picked command is
+/// applied to the text by the next [`show`].
+pub(super) fn toolbar(ui: &mut egui::Ui, note: &OpenNote, ed: &mut EditorState) {
+    let cursor = ed.selection.end;
+    let current = ed.paragraph.as_ref().filter(|p| {
+        p.cursor == cursor && p.edited == note.last_edit && p.saved_hash == note.saved_hash
+    });
+    let level = match current {
+        Some(p) => p.level,
+        None => {
+            let level = match markdown::paragraph_style(commands::current_line(&note.text, cursor)).kind {
+                Block::Heading(n) => n,
+                _ => 0,
+            };
+            ed.paragraph = Some(ParagraphAtCaret { cursor, edited: note.last_edit, saved_hash: note.saved_hash, level });
+            level
+        }
+    };
+    if let Some(action) = toolbar::show(ui, level) {
+        ed.pending = Some(action);
+    }
+}
+
+struct LayoutCache {
+    style: Style,
+    width: f32,
+    pixels_per_point: f32,
+    system_fonts: bool,
+    needle: String,
+    active: Option<usize>,
+    galley: Arc<egui::Galley>,
+}
+
+pub(crate) fn jump_to(ed: &mut EditorState, char_index: usize) {
+    ed.jump = Some(char_index);
+    ed.selection = char_index..char_index;
+    ed.focus_body = !ed.reading;
+}
+
+pub(super) fn is_reading(ed: &EditorState) -> bool {
+    ed.reading
+}
+
+pub(super) fn toggle_mode(ed: &mut EditorState) {
+    // Reading mode has no text field to finish an IME composition in: wait
+    // until the composition is committed or cancelled.
+    if ed.composing {
+        return;
+    }
+    if !ed.deferred_input.is_empty() {
+        // Apply queued typing first; `show` switches modes afterwards.
+        ed.toggle_after_input = true;
+        return;
+    }
+    ed.reading = !ed.reading;
+    ed.jump = Some(ed.selection.start);
+    ed.find.open = false;
+    ed.focused = false;
+    ed.focus_body = !ed.reading;
+}
+
+#[derive(Default)]
+struct WordCount {
+    saved_hash: u64,
+    last_edit: Option<Instant>,
+    label: String,
+}
+
+pub(super) fn status_line<'a>(note: &OpenNote, ed: &'a mut EditorState) -> &'a str {
+    let stats = &mut ed.stats;
+    if stats.label.is_empty() || stats.saved_hash != note.saved_hash || stats.last_edit != note.last_edit {
+        let words = note.text.split_whitespace().count();
+        stats.label.clear();
+        let _ = write!(stats.label, "{words} word{}", if words == 1 { "" } else { "s" });
+        stats.saved_hash = note.saved_hash;
+        stats.last_edit = note.last_edit;
+    }
+    &stats.label
 }
 
 #[derive(Default)]
 pub struct EditorOutput {
-    /// Text changed this frame.
     pub changed: bool,
-    /// A link was activated (URL or relative note path).
     pub open_link: Option<String>,
 }
 
-pub fn show(ui: &mut egui::Ui, note: &mut OpenNote, ed: &mut EditorState, settings: &Settings) -> EditorOutput {
-    let _ = (ed, settings);
-    let r = ui.add_sized(ui.available_size(), egui::TextEdit::multiline(&mut note.text));
-    let changed = r.changed();
-    if changed {
-        note.last_edit = Some(std::time::Instant::now());
+fn cursors(selection: &Range<usize>) -> CCursorRange {
+    CCursorRange::two(CCursor::new(selection.start), CCursor::new(selection.end))
+}
+
+fn select(ctx: &egui::Context, id: Id, selection: &Range<usize>) {
+    let mut state = TextEdit::load_state(ctx, id).unwrap_or_default();
+    state.cursor.set_char_range(Some(cursors(selection)));
+    state.store(ctx, id);
+}
+
+// Native typing, toolbar commands, and reading-mode checkbox clicks use the
+// same undo history. Save the preceding contents before an external mutation.
+fn checkpoint(ctx: &egui::Context, id: Id, text: &str, selection: &Range<usize>) {
+    let mut state = TextEdit::load_state(ctx, id).unwrap_or_default();
+    let mut undo = state.undoer();
+    undo.add_undo(&(cursors(selection), text.to_owned()));
+    state.set_undoer(undo);
+    state.store(ctx, id);
+}
+
+// The layouter closure passes each input through; grouping them would only
+// add a struct built every frame.
+#[allow(clippy::too_many_arguments)]
+fn layout(
+    cache: &mut Option<LayoutCache>,
+    ui: &egui::Ui,
+    text: &str,
+    width: f32,
+    style: Style,
+    system_fonts: bool,
+    search: (&str, Option<usize>),
+    editing: bool,
+) -> Arc<egui::Galley> {
+    let (needle, active) = search;
+    let pixels_per_point = ui.ctx().pixels_per_point();
+    if let Some(c) = cache {
+        if c.style == style
+            && c.width == width
+            && c.system_fonts == system_fonts
+            && c.pixels_per_point == pixels_per_point
+            && c.needle == needle
+            && c.active == active
+            && c.galley.text() == text
+        {
+            if !editing {
+                return Arc::clone(&c.galley);
+            }
+            // While editing, laying out egui's cached job each frame keeps its
+            // per-paragraph layouts alive across key releases, so the next
+            // keystroke can reuse untouched rows.
+            return ui.fonts_mut(|fonts| fonts.layout_job((*c.galley.job).clone()));
+        }
     }
-    EditorOutput { changed, open_link: None }
+    let hits = markdown::matches(text, needle);
+    let mut job = markdown::highlight(text, style, &hits, active);
+    job.wrap.max_width = width;
+    let galley = ui.fonts_mut(|fonts| fonts.layout_job(job));
+    *cache = Some(LayoutCache {
+        style,
+        system_fonts,
+        width,
+        pixels_per_point,
+        needle: needle.to_owned(),
+        active,
+        galley: Arc::clone(&galley),
+    });
+    galley
+}
+
+fn consume(ui: &egui::Ui, modifiers: Modifiers, key: Key) -> bool {
+    ui.input_mut(|i| i.consume_key(modifiers, key))
+}
+
+fn may_change_text_or_selection(event: &egui::Event) -> bool {
+    use egui::Event;
+    matches!(
+        event,
+        Event::Key { pressed: true, .. }
+            | Event::Text(_)
+            | Event::Paste(_)
+            | Event::Cut
+            | Event::PointerButton { pressed: true, .. }
+    )
+}
+
+/// TextEdit owns the caret. If a cursor move or edit and an editor command arrive
+/// together, let TextEdit apply the earlier events before running the command.
+fn order_editor_input(ui: &egui::Ui, deferred: &mut Vec<egui::Event>) {
+    use egui::Event;
+    ui.input_mut(|input| {
+        if !deferred.is_empty() {
+            input.events.splice(0..0, deferred.drain(..));
+        }
+        let mut earlier_edit = false;
+        for (index, event) in input.events.iter().enumerate() {
+            let command = matches!(event, Event::Key { pressed: true, key, modifiers, .. }
+                if modifiers.command || (matches!(key, Key::Enter | Key::Tab)
+                    && (*modifiers == Modifiers::NONE || *modifiers == Modifiers::SHIFT)));
+            if earlier_edit && command {
+                *deferred = input.events.split_off(index);
+                break;
+            }
+            earlier_edit |= may_change_text_or_selection(event);
+        }
+    });
+    if !deferred.is_empty() {
+        ui.ctx().request_repaint();
+    }
+}
+
+fn format_action(action: Action, text: &mut String, selection: Range<usize>) -> Range<usize> {
+    match action {
+        Action::Inline(marker) => commands::toggle_inline(text, selection, marker),
+        Action::Lines(lines) => commands::format_lines(text, selection, lines),
+        Action::Link => commands::insert_link(text, selection, None),
+        Action::Block(block) => commands::insert_block(text, selection, block),
+        Action::Date => {
+            let today = crate::model::today().format("%b %-d, %Y").to_string();
+            commands::insert_text(text, selection, &today)
+        }
+    }
+}
+
+pub fn show(
+    ui: &mut egui::Ui,
+    note: &mut OpenNote,
+    ed: &mut EditorState,
+    settings: &Settings,
+) -> EditorOutput {
+    let id = ui.make_persistent_id("markdown_body");
+    if ed.reset_widget {
+        // A single slot also releases the previous note's undo data. An undo
+        // after switching or externally reloading can never restore another note.
+        egui::text_edit::TextEditState::default().store(ui.ctx(), id);
+        ed.reset_widget = false;
+    }
+    let body_focused = ui.memory(|m| m.has_focus(id));
+    let mut output = EditorOutput::default();
+    let mut scroll_to = ed.jump.take();
+    // Typing that arrives before the shortcut in this frame (or is still
+    // queued from an earlier one) is applied first; then the mode switches.
+    let reading_key = ui.input_mut(|i| {
+        let at = i.events.iter().position(|e| {
+            matches!(e, egui::Event::Key { key: Key::P, pressed: true, modifiers, .. }
+                if modifiers.matches_logically(Modifiers::COMMAND | Modifiers::SHIFT) && modifiers.shift)
+        })?;
+        let edits_first = i.events[..at].iter().any(may_change_text_or_selection);
+        i.events.remove(at);
+        Some(edits_first)
+    });
+    if let Some(edits_first) = reading_key {
+        if edits_first && !ed.reading {
+            ed.toggle_after_input = true;
+        } else {
+            // With typing still queued, this only schedules the switch.
+            toggle_mode(ed);
+            scroll_to = ed.jump.take();
+        }
+    }
+    let style = Style::from_ui(ui, settings);
+    if !ed.reading {
+        if ed.find.open && consume(ui, Modifiers::NONE, Key::Escape) {
+            ed.find.open = false;
+            ed.focus_body = true;
+        }
+        // A toolbar command never applies to provisional IME text.
+        let mut action = ed.pending.take().filter(|_| !ed.composing);
+        if body_focused {
+            order_editor_input(ui, &mut ed.deferred_input);
+            if consume(ui, Modifiers::COMMAND, Key::F) {
+                ed.find.start();
+            }
+            // A platform may send a composition commit and Enter in the same
+            // update. Leave the whole sequence to TextEdit when IME is active,
+            // and never format provisional composition text.
+            let ime_event = ui.input(|i| i.events.iter().any(|e| matches!(e, egui::Event::Ime(_))));
+            if ime_event || ed.composing {
+                action = None;
+            } else {
+                action = action.or_else(|| toolbar::shortcut(ui));
+            }
+            if !ime_event && !ed.composing {
+                if action.is_none()
+                    && ui.input(|i| i.key_pressed(Key::Tab))
+                    && markdown::classify(commands::current_line(&note.text, ed.selection.start))
+                        .kind
+                        .list()
+                        .is_some()
+                {
+                    for (modifiers, op) in [
+                        (Modifiers::SHIFT, commands::Lines::Outdent),
+                        (Modifiers::NONE, commands::Lines::Indent),
+                    ] {
+                        if consume(ui, modifiers, Key::Tab) {
+                            action = Some(Action::Lines(op));
+                            break;
+                        }
+                    }
+                }
+                if ui.input(|i| {
+                    i.events.iter().any(|e| {
+                        matches!(e, egui::Event::Key {
+                    pressed: true, key: Key::Enter, modifiers, ..
+                } if *modifiers == Modifiers::NONE)
+                    })
+                }) {
+                    if let Some(selection) = commands::enter(
+                        &mut note.text, ed.selection.clone(), settings.editor_continue_lists,
+                        |original| checkpoint(ui.ctx(), id, original, &ed.selection),
+                    ) {
+                        consume(ui, Modifiers::NONE, Key::Enter);
+                        ed.selection = selection;
+                        scroll_to = Some(ed.selection.end);
+                        output.changed = true;
+                    }
+                }
+                if !ed.selection.is_empty() {
+                    ui.input_mut(|i| {
+                        for event in &mut i.events {
+                            if let egui::Event::Paste(url) = event {
+                                if commands::is_web_url(url) {
+                                    let selected = &note.text
+                                        [commands::byte_range(&note.text, ed.selection.clone())];
+                                    *url = commands::link_markup(selected, url);
+                                }
+                            }
+                            if may_change_text_or_selection(event) {
+                                break;
+                            }
+                        }
+                    });
+                }
+            }
+            ui.input(|i| {
+                for event in &i.events {
+                    if let egui::Event::Ime(ime) = event {
+                        ed.composing =
+                            matches!(ime, egui::ImeEvent::Preedit { text, .. } if !text.is_empty());
+                    }
+                }
+            });
+        } else {
+            ed.deferred_input.clear();
+            ed.composing = false;
+        }
+
+        if let Some(action) = action {
+            checkpoint(ui.ctx(), id, &note.text, &ed.selection);
+            let before = hash_str(&note.text);
+            ed.selection = format_action(action, &mut note.text, ed.selection.clone());
+            output.changed |= before != hash_str(&note.text);
+            scroll_to = Some(ed.selection.end);
+            ed.focus_body = true;
+        }
+        if ed.find.open {
+            let ctx = ui.ctx().clone();
+            let result = ed.find.show(ui, &mut note.text, |original| {
+                checkpoint(&ctx, id, original, &ed.selection)
+            });
+            output.changed |= result.changed;
+            if let Some(selection) = result.select {
+                scroll_to = Some(selection.start);
+                ed.selection = selection;
+            }
+            if !ed.find.open {
+                ed.focus_body = true;
+            }
+        }
+        if scroll_to.is_some() {
+            select(ui.ctx(), id, &ed.selection);
+        }
+        if std::mem::take(&mut ed.focus_body) {
+            ui.memory_mut(|m| m.request_focus(id));
+        }
+    }
+
+    let scroll_id = if ed.reading { "reading" } else { "writing" };
+    let mut scroll = egui::ScrollArea::vertical()
+        .id_salt(scroll_id)
+        .auto_shrink([false, false]);
+    if std::mem::take(&mut ed.reset_scroll[usize::from(ed.reading)]) || note.text.is_empty() {
+        scroll = scroll.vertical_scroll_offset(0.0);
+    }
+    scroll.show(ui, |ui| {
+        let height = ui.available_height().max(48.0);
+        let width = ui.available_width().min(settings.editor_max_width).max(1.0);
+        ui.vertical_centered(|ui| {
+            ui.set_max_width(width);
+            ui.with_layout(egui::Layout::top_down(Align::Min), |ui| {
+                if ed.reading {
+                    ed.focused = false;
+                    let r = markdown::render(ui, &note.text, style, scroll_to);
+                    if let Some(line) = r.toggle_task {
+                        checkpoint(ui.ctx(), id, &note.text, &ed.selection);
+                        output.changed |= commands::toggle_task(&mut note.text, line);
+                    }
+                    output.open_link = r.link;
+                    return;
+                }
+                let needle = if ed.find.open { &ed.find.query } else { "" };
+                let editing = ed.focused;
+                let mut layouter = |ui: &egui::Ui, b: &dyn egui::TextBuffer, w: f32| {
+                    layout(
+                        &mut ed.layout,
+                        ui,
+                        b.as_str(),
+                        w,
+                        style,
+                        settings.system_fonts,
+                        (needle, ed.find.open.then_some(ed.find.active)),
+                        editing,
+                    )
+                };
+                let r = TextEdit::multiline(&mut note.text)
+                    .hint_text("Write a note…")
+                    .id(id)
+                    .frame(egui::Frame::NONE)
+                    .lock_focus(true)
+                    .cursor_at_end(false)
+                    .min_size(egui::vec2(0.0, height))
+                    .desired_width(width)
+                    .font(egui::FontId::proportional(settings.editor_font_size))
+                    .layouter(&mut layouter)
+                    .show(ui);
+                let response = &r.response.response;
+                ed.focused = response.has_focus();
+                output.changed |= response.changed();
+                if let Some(cursor) = r.cursor_range {
+                    let range = cursor.as_sorted_char_range();
+                    ed.selection = range.start.0..range.end.0;
+                }
+                if let Some(target) = scroll_to {
+                    let rect = r
+                        .galley
+                        .pos_from_cursor(CCursor::new(target))
+                        .translate(r.galley_pos.to_vec2());
+                    ui.scroll_to_rect(rect, Some(Align::Center));
+                }
+                if response.clicked() {
+                    if let Some(pos) = response
+                        .interact_pointer_pos()
+                        .filter(|p| r.text_clip_rect.contains(*p))
+                    {
+                        let cursor = r.galley.cursor_from_pos(pos - r.galley_pos).index.0;
+                        if ui.input(|i| i.modifiers.command || i.modifiers.ctrl) {
+                            output.open_link = markdown::link_at(&note.text, cursor);
+                        } else if let Some(line) = checkbox_at(&note.text, cursor) {
+                            checkpoint(ui.ctx(), id, &note.text, &ed.selection);
+                            output.changed |= commands::toggle_task(&mut note.text, line);
+                        }
+                    }
+                }
+            });
+        });
+    });
+    // Provisional composition text is not an edit to save yet: keep pushing
+    // the idle autosave out until the composition is committed or cancelled.
+    if output.changed || (ed.composing && note.last_edit.is_some()) {
+        note.last_edit = Some(Instant::now());
+    }
+    if ed.toggle_after_input && ed.deferred_input.is_empty() && !ed.composing {
+        ed.toggle_after_input = false;
+        toggle_mode(ed);
+        ui.ctx().request_repaint();
+    }
+    output
+}
+
+/// Only the three source characters in the checkbox are click targets.
+fn checkbox_at(text: &str, cursor: usize) -> Option<usize> {
+    let byte = commands::byte_at(text, cursor);
+    let start = text[..byte].rfind('\n').map_or(0, |i| i + 1);
+    let line = text[start..].split('\n').next()?;
+    let b = markdown::classify(line);
+    if !matches!(b.kind, Block::Item(List::Task, _)) {
+        return None;
+    }
+    let marker = start + b.indent + line[b.indent..].find('[')?;
+    (marker..marker + 3)
+        .contains(&byte)
+        .then(|| text[..start].bytes().filter(|ch| *ch == b'\n').count())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use egui::{Context, Event, RawInput};
+
+    struct Harness {
+        ctx: Context,
+        note: OpenNote,
+        editor: EditorState,
+        settings: Settings,
+    }
+
+    impl Harness {
+        fn new(text: &str) -> Self {
+            let ctx = Context::default();
+            ctx.set_fonts(crate::theme::fonts(false));
+            let mut h = Self {
+                ctx,
+                note: OpenNote {
+                    rel: "Math/Calculus.md".into(),
+                    text: text.into(),
+                    saved_hash: hash_str(text),
+                    last_edit: None,
+                    disk_mtime: None,
+                },
+                editor: EditorState::default(),
+                settings: Settings::default(),
+            };
+            jump_to(&mut h.editor, text.chars().count());
+            h.frame(Vec::new(), Modifiers::NONE);
+            assert!(h.editor.focused);
+            h
+        }
+
+        fn frame(&mut self, events: Vec<Event>, modifiers: Modifiers) {
+            let input = RawInput {
+                events,
+                modifiers,
+                focused: true,
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(800., 600.),
+                )),
+                ..Default::default()
+            };
+            let _ = self.ctx.run_ui(input, |ui| {
+                egui::CentralPanel::default().show(ui, |ui| {
+                    show(ui, &mut self.note, &mut self.editor, &self.settings);
+                });
+            });
+        }
+
+        fn key(&mut self, modifiers: Modifiers, key: Key) {
+            for pressed in [true, false] {
+                self.frame(
+                    vec![Event::Key {
+                        key,
+                        modifiers,
+                        physical_key: None,
+                        pressed,
+                        repeat: false,
+                    }],
+                    modifiers,
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn formatting_shortcut_preserves_unicode_selection_and_undo_history() {
+        let mut h = Harness::new("é🧪数学");
+        h.key(Modifiers::COMMAND, Key::A);
+        assert_eq!(h.editor.selection, 0..4);
+        h.key(Modifiers::COMMAND, Key::B);
+        assert_eq!(h.note.text, "**é🧪数学**");
+        assert_eq!(h.editor.selection, 2..6);
+        assert!(h.note.last_edit.is_some());
+        h.key(Modifiers::COMMAND, Key::Z);
+        assert_eq!(h.note.text, "é🧪数学");
+        h.key(Modifiers::COMMAND | Modifiers::SHIFT, Key::Z);
+        assert_eq!(h.note.text, "**é🧪数学**");
+    }
+
+    #[test]
+    fn find_selects_unicode_match_and_escape_returns_focus_to_body() {
+        let mut h = Harness::new("🎵 ÉTÉ 学 été");
+        h.key(Modifiers::COMMAND, Key::F);
+        h.frame(vec![Event::Text("été".into())], Modifiers::NONE);
+        assert_eq!(h.editor.selection, 2..5);
+        h.key(Modifiers::NONE, Key::Enter);
+        assert_eq!(h.editor.selection, 8..11);
+        h.key(Modifiers::NONE, Key::Escape);
+        assert!(h.editor.focused);
+        assert!(!h.editor.find.open);
+        h.frame(vec![Event::Text("hiver".into())], Modifiers::NONE);
+        assert_eq!(h.note.text, "🎵 ÉTÉ 学 hiver");
+    }
+
+    #[test]
+    fn hiding_toolbar_preserves_focus_shortcuts_and_find() {
+        let mut h = Harness::new("Été");
+        h.settings.editor_show_toolbar = false;
+        h.key(Modifiers::COMMAND, Key::A);
+        h.key(Modifiers::COMMAND, Key::B);
+        assert_eq!(h.note.text, "**Été**");
+        h.key(Modifiers::COMMAND, Key::F);
+        assert!(h.editor.find.open);
+    }
+
+    #[test]
+    fn disabled_list_continuation_inserts_plain_newlines_and_preserves_code_indent() {
+        let mut h = Harness::new("- [x] réviser");
+        h.settings.editor_continue_lists = false;
+        h.key(Modifiers::NONE, Key::Enter);
+        assert_eq!(h.note.text, "- [x] réviser\n");
+        let mut code = Harness::new("~~~\n  é");
+        code.settings.editor_continue_lists = false;
+        code.key(Modifiers::NONE, Key::Enter);
+        assert_eq!(code.note.text, "~~~\n  é\n  ");
+        code.key(Modifiers::COMMAND, Key::Z);
+        assert_eq!(code.note.text, "~~~\n  é");
+    }
+
+    #[test]
+    fn list_continuation_and_new_note_clear_old_undo() {
+        let mut h = Harness::new("- [x] réviser");
+        h.key(Modifiers::NONE, Key::Enter);
+        assert_eq!(h.note.text, "- [x] réviser\n- [ ] ");
+        h.key(Modifiers::NONE, Key::Enter);
+        assert_eq!(h.note.text, "- [x] réviser\n");
+        h.key(Modifiers::COMMAND | Modifiers::SHIFT, Key::P);
+        assert!(is_reading(&h.editor));
+        h.key(Modifiers::COMMAND | Modifiers::SHIFT, Key::P);
+        assert!(h.editor.focused);
+        h.note.rel = "Math/Other.md".into();
+        h.note.text = "other".into();
+        h.editor.on_note_opened();
+        jump_to(&mut h.editor, 0);
+        h.frame(Vec::new(), Modifiers::NONE);
+        h.key(Modifiers::COMMAND, Key::Z);
+        assert_eq!(h.note.text, "other");
+    }
+
+    #[test]
+    fn editing_with_find_open_preserves_the_caret() {
+        let mut h = Harness::new("photosynthesis is cool. typo here");
+        h.key(Modifiers::COMMAND, Key::F);
+        h.frame(vec![Event::Text("photo".into())], Modifiers::NONE);
+        assert_eq!(h.editor.selection, 0..5);
+        let end = h.note.text.chars().count();
+        jump_to(&mut h.editor, end);
+        h.frame(vec![], Modifiers::NONE);
+        assert!(h.editor.focused);
+        assert!(h.editor.find.open);
+        assert_eq!(h.editor.selection, end..end);
+        for ch in ["a", "b", "c"] {
+            h.frame(vec![Event::Text(ch.into())], Modifiers::NONE);
+        }
+        assert_eq!(h.note.text, "photosynthesis is cool. typo hereabc");
+    }
+
+    #[test]
+    fn strikethrough_chord_is_distinct_from_cut() {
+        let mut h = Harness::new("word");
+        h.key(Modifiers::COMMAND, Key::A);
+        h.key(Modifiers::COMMAND | Modifiers::SHIFT, Key::S);
+        assert_eq!(h.note.text, "~~word~~");
+        // egui-winit sends a bare Event::Cut for Cmd/Ctrl+X: it stays a cut
+        // whatever the modifiers are when the frame runs.
+        let mut h = Harness::new("word");
+        h.key(Modifiers::COMMAND, Key::A);
+        h.frame(vec![Event::Cut], Modifiers::COMMAND | Modifiers::SHIFT);
+        assert_eq!(h.note.text, "");
+    }
+
+    #[test]
+    fn paste_wraps_only_when_the_frame_selection_is_current() {
+        let url = "https://example.com";
+        let mut h = Harness::new("label");
+        h.key(Modifiers::COMMAND, Key::A);
+        h.frame(vec![Event::Paste(url.into())], Modifiers::NONE);
+        assert_eq!(h.note.text, format!("[label]({url})"));
+
+        let mut h = Harness::new("label");
+        h.key(Modifiers::COMMAND, Key::A);
+        h.frame(
+            vec![Event::Text("new ".into()), Event::Paste(url.into())],
+            Modifiers::NONE,
+        );
+        assert_eq!(h.note.text, format!("new {url}"));
+    }
+
+    #[test]
+    fn list_continuation_after_batched_typing() {
+        let mut h = Harness::new("- buy mil");
+        h.frame(
+            vec![
+                Event::Text("k".into()),
+                Event::Key {
+                    key: Key::Enter,
+                    modifiers: Modifiers::NONE,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                },
+            ],
+            Modifiers::NONE,
+        );
+        h.frame(
+            vec![Event::Key {
+                key: Key::Enter,
+                modifiers: Modifiers::NONE,
+                physical_key: None,
+                pressed: false,
+                repeat: false,
+            }],
+            Modifiers::NONE,
+        );
+        assert_eq!(h.note.text, "- buy milk\n- ");
+    }
+    fn press(key: Key, modifiers: Modifiers) -> Event {
+        Event::Key { key, modifiers, physical_key: None, pressed: true, repeat: false }
+    }
+
+    #[test]
+    fn bold_after_batched_selection_extension() {
+        // "make bold", caret at the end. Shift+Left x4 selects "bold", then Cmd+B,
+        // all delivered in one (slow) frame.
+        let mut h = Harness::new("make bold");
+        let mut events: Vec<Event> = (0..4).map(|_| press(Key::ArrowLeft, Modifiers::SHIFT)).collect();
+        events.push(press(Key::B, Modifiers::COMMAND));
+        h.frame(events, Modifiers::COMMAND);
+        h.frame(vec![], Modifiers::NONE);
+        assert_eq!(h.note.text, "make **bold**");
+    }
+
+    #[test]
+    fn tab_after_batched_typing() {
+        let mut h = Harness::new("- item");
+        h.frame(vec![], Modifiers::NONE); // body has held focus for a frame (focus lock filter active)
+        h.frame(vec![Event::Text("s".into()), press(Key::Tab, Modifiers::NONE)], Modifiers::NONE);
+        h.frame(vec![], Modifiers::NONE);
+        h.frame(vec![], Modifiers::NONE);
+        assert_eq!(h.note.text, "  - items");
+    }
+
+    #[test]
+    fn active_find_match_is_marked_in_galley() {
+        let mut h = Harness::new("phi phi phi");
+        h.key(Modifiers::COMMAND, Key::F);
+        h.frame(vec![Event::Text("phi".into())], Modifiers::NONE);
+        h.key(Modifiers::NONE, Key::Enter);
+        assert_eq!(h.editor.find.active, 1);
+        h.frame(vec![], Modifiers::NONE);
+        let galley = &h.editor.layout.as_ref().expect("layout").galley;
+        let underlined: Vec<_> = galley
+            .job
+            .sections
+            .iter()
+            .filter(|s| s.format.underline != egui::Stroke::NONE)
+            .map(|s| s.byte_range.start.0..s.byte_range.end.0)
+            .collect();
+        assert_eq!(underlined, vec![4..7]);
+    }
 }

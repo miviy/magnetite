@@ -113,53 +113,78 @@ impl Recurrence {
         s
     }
 
-    /// Next date strictly after `from` according to this rule.
+    /// Next occurrence, saturating at the end of the calendar.
     pub fn next_after(&self, from: NaiveDate) -> NaiveDate {
+        self.checked_next_after(from).unwrap_or(NaiveDate::MAX)
+    }
+
+    fn checked_next_after(&self, from: NaiveDate) -> Option<NaiveDate> {
         let n = self.every.max(1) as i64;
+        let days = |offset| from.checked_add_signed(Duration::days(offset));
         match self.unit {
-            RecurUnit::Day => from + Duration::days(n),
+            RecurUnit::Day => days(n),
             RecurUnit::Week => {
-                if self.weekdays == 0 {
-                    return from + Duration::weeks(n);
+                let mask = self.weekdays & 0x7f;
+                if mask == 0 { return days(7 * n); }
+                let weekday = from.weekday().num_days_from_monday();
+                if let Some(next) = (weekday + 1..7).find(|day| mask & (1 << day) != 0) {
+                    return days(i64::from(next - weekday));
                 }
-                // Walk forward day by day (max ~7*n+7 steps). Days later in the
-                // same week come first; after the last selected weekday we jump
-                // `n` weeks ahead to that week's first selected weekday.
-                let wd = |d: NaiveDate| d.weekday().num_days_from_monday() as u8;
-                let mut d = from + Duration::days(1);
-                // Remaining days of the current week.
-                while wd(d) != 0 {
-                    if self.weekdays & (1 << wd(d)) != 0 {
-                        return d;
-                    }
-                    d += Duration::days(1);
-                }
-                // `d` is now the next Monday. Skip (n-1) extra weeks.
-                d += Duration::weeks(n - 1);
-                for _ in 0..7 {
-                    if self.weekdays & (1 << wd(d)) != 0 {
-                        return d;
-                    }
-                    d += Duration::days(1);
-                }
-                from + Duration::weeks(n)
+                days(7 * n - i64::from(weekday) + i64::from(mask.trailing_zeros()))
             }
-            RecurUnit::Month => add_months(from, n as i32),
-            RecurUnit::Year => add_months(from, 12 * n as i32),
+            RecurUnit::Month => from.checked_add_months(chrono::Months::new(n as u32)),
+            RecurUnit::Year => from.checked_add_months(chrono::Months::new(12 * n as u32)),
         }
+    }
+
+    /// First occurrence after the current one that is still due today or later.
+    pub fn next_on_completion(&self, due: Option<NaiveDate>, today: NaiveDate) -> Option<NaiveDate> {
+        let base = if self.from_completion { today } else { due.unwrap_or(today) };
+        self.next_on_or_after(base, today)
+    }
+
+    /// First occurrence strictly after `base` that falls on or after `earliest`.
+    pub fn next_on_or_after(&self, base: NaiveDate, earliest: NaiveDate) -> Option<NaiveDate> {
+        let mut next = self.checked_next_after(base)?;
+        if next >= earliest {
+            return Some(next);
+        }
+        let interval = u32::from(self.every.max(1));
+        match self.unit {
+            RecurUnit::Day | RecurUnit::Week => {
+                // A whole cycle preserves the weekday and the active week of a multi-week rule.
+                let cycle = i64::from(interval) * if self.unit == RecurUnit::Week { 7 } else { 1 };
+                let elapsed = (earliest - next).num_days();
+                next += Duration::days(elapsed - elapsed % cycle);
+            }
+            RecurUnit::Month | RecurUnit::Year => {
+                let months = interval * if self.unit == RecurUnit::Year { 12 } else { 1 };
+                let elapsed = (earliest.year() - next.year()) * 12 + earliest.month0() as i32 - next.month0() as i32;
+                let mut cycles = elapsed as u32 / months;
+                // Preserve month-end clamping along the way. After a 400-year Gregorian
+                // cycle, every possible month length in this schedule has been visited.
+                for _ in 0..cycles.min(4800) {
+                    if next.day() <= 28 { break; }
+                    next = self.checked_next_after(next)?;
+                    cycles -= 1;
+                }
+                next = next.checked_add_months(chrono::Months::new(cycles * months))?;
+            }
+        }
+        while next < earliest {
+            next = self.checked_next_after(next)?;
+        }
+        Some(next)
     }
 }
 
 /// Add calendar months, clamping the day (Jan 31 + 1 month = Feb 28/29).
 pub fn add_months(d: NaiveDate, months: i32) -> NaiveDate {
-    let total = d.year() * 12 + d.month0() as i32 + months;
-    let (y, m0) = (total.div_euclid(12), total.rem_euclid(12) as u32);
-    let mut day = d.day();
-    loop {
-        if let Some(nd) = NaiveDate::from_ymd_opt(y, m0 + 1, day) {
-            return nd;
-        }
-        day -= 1;
+    let span = chrono::Months::new(months.unsigned_abs());
+    if months >= 0 {
+        d.checked_add_months(span).unwrap_or(NaiveDate::MAX)
+    } else {
+        d.checked_sub_months(span).unwrap_or(NaiveDate::MIN)
     }
 }
 
@@ -200,6 +225,9 @@ pub struct Task {
     pub start: Option<NaiveDate>,
     #[serde(default)]
     pub reminder: Option<NaiveDateTime>,
+    /// One-off alert deadline. The base reminder remains anchored to the recurring schedule.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub snoozed_until: Option<NaiveDateTime>,
     /// Set once the reminder notification was shown.
     #[serde(default)]
     pub reminder_fired: bool,
@@ -227,6 +255,10 @@ pub struct Task {
     /// Times this (recurring) task has been completed.
     #[serde(default)]
     pub completions: u32,
+    /// Fingerprint of the archive record this task was restored from. It lets
+    /// an interrupted restore finish its archive cleanup after later edits.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub restored_from: Option<u64>,
 }
 
 impl Task {
@@ -244,6 +276,7 @@ impl Task {
             due_time: None,
             start: None,
             reminder: None,
+            snoozed_until: None,
             reminder_fired: false,
             recurrence: None,
             tags: Vec::new(),
@@ -255,6 +288,7 @@ impl Task {
             created: now(),
             completed: None,
             completions: 0,
+            restored_from: None,
         }
     }
 
@@ -277,7 +311,7 @@ impl Task {
     pub fn is_urgent(&self, today: NaiveDate, auto_days: u32) -> bool {
         match self.urgent {
             Some(u) => u,
-            None => self.due.is_some_and(|d| d <= today + Duration::days(auto_days as i64)),
+            None => self.due.is_some_and(|d| (d - today).num_days() <= i64::from(auto_days)),
         }
     }
 
@@ -399,6 +433,49 @@ pub enum ThemeChoice {
     System,
 }
 
+/// Built-in smart lists.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+pub enum Smart {
+    /// Due today or overdue (and not deferred).
+    #[default]
+    Today,
+    /// Due within the next 7 days.
+    Upcoming,
+    /// Everything not done.
+    All,
+    /// Important or high priority.
+    Important,
+    /// No due date.
+    Someday,
+    /// Completed tasks.
+    Completed,
+}
+
+impl Smart {
+    pub const ALL: [Smart; 6] =
+        [Smart::Today, Smart::Upcoming, Smart::All, Smart::Important, Smart::Someday, Smart::Completed];
+    pub fn label(self) -> &'static str {
+        match self {
+            Smart::Today => "Today",
+            Smart::Upcoming => "Next 7 days",
+            Smart::All => "All tasks",
+            Smart::Important => "Important",
+            Smart::Someday => "Someday",
+            Smart::Completed => "Completed",
+        }
+    }
+    pub fn icon(self) -> &'static str {
+        match self {
+            Smart::Today => "☀",
+            Smart::Upcoming => "📅",
+            Smart::All => "☰",
+            Smart::Important => "★",
+            Smart::Someday => "☁",
+            Smart::Completed => "✔",
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub enum SortBy {
     #[default]
@@ -422,14 +499,23 @@ impl SortBy {
     }
 }
 
+pub const TOOLTIP_DELAY_MS: std::ops::RangeInclusive<u16> = 100..=3000;
+pub const MAX_REMINDER_SNOOZE_MIN: u32 = 24 * 60;
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
     pub theme: ThemeChoice,
     /// UI zoom factor (1.0 = 100%).
     pub zoom: f32,
+    pub tool_tips: bool,
+    pub tooltip_delay_ms: u16,
     pub view: ViewMode,
     pub sort: SortBy,
+    /// Smart list selected when the app starts.
+    pub startup_list: Smart,
+    pub compact_task_rows: bool,
+    pub show_task_tags: bool,
     pub show_completed: bool,
     pub week_starts_monday: bool,
     /// A task with no explicit urgency counts as urgent when due within N days.
@@ -440,10 +526,18 @@ pub struct Settings {
     pub notifications: bool,
     /// Default reminder offset in minutes before a timed due date (quick add).
     pub default_reminder_min: Option<u32>,
+    /// Length of the first snooze option on a reminder alert.
+    pub reminder_snooze_min: u32,
+    pub pomodoro_auto_start_breaks: bool,
+    pub pomodoro_auto_start_focus: bool,
     pub pomodoro_work_min: u32,
     pub pomodoro_short_break_min: u32,
     pub pomodoro_long_break_min: u32,
     pub pomodoro_long_every: u32,
+    pub editor_show_toolbar: bool,
+    pub editor_show_word_count: bool,
+    pub editor_continue_lists: bool,
+    pub editor_show_outline: bool,
     /// Editor body font size in points.
     pub editor_font_size: f32,
     /// Maximum width of the note text column (readability), in points.
@@ -463,18 +557,30 @@ impl Default for Settings {
         Self {
             theme: ThemeChoice::Dark,
             zoom: 1.0,
+            tool_tips: true,
+            tooltip_delay_ms: 500,
             view: ViewMode::List,
             sort: SortBy::Manual,
+            startup_list: Smart::Today,
+            compact_task_rows: false,
+            show_task_tags: true,
             show_completed: false,
             week_starts_monday: true,
             auto_urgent_days: 2,
             auto_archive_days: 30,
             notifications: true,
             default_reminder_min: None,
+            reminder_snooze_min: 10,
+            pomodoro_auto_start_breaks: true,
+            pomodoro_auto_start_focus: false,
             pomodoro_work_min: 25,
             pomodoro_short_break_min: 5,
             pomodoro_long_break_min: 15,
             pomodoro_long_every: 4,
+            editor_show_toolbar: true,
+            editor_show_word_count: true,
+            editor_continue_lists: true,
+            editor_show_outline: true,
             editor_font_size: 16.0,
             editor_max_width: 760.0,
             autosave_secs: 1.0,
@@ -490,6 +596,44 @@ impl Default for Settings {
 // ---------------------------------------------------------------------------
 
 /// All task data. Serialised as one JSON document (`tasks.json`).
+/// An automatic note name and the file it belongs to.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct AutoName {
+    /// The first-line text the filename was made from.
+    pub base: String,
+    /// Content hash of the note as Magnetite last saved or opened it. A file
+    /// with other content at the same path is not this note, so its record
+    /// is dropped instead of renaming an unrelated file.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hash: Option<u64>,
+}
+
+impl AutoName {
+    pub fn new(base: impl Into<String>, hash: Option<u64>) -> Self {
+        Self { base: base.into(), hash }
+    }
+}
+
+impl<'de> Deserialize<'de> for AutoName {
+    /// Accepts the plain base name written by earlier builds.
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(untagged)]
+        enum Repr {
+            Base(String),
+            Full {
+                base: String,
+                #[serde(default)]
+                hash: Option<u64>,
+            },
+        }
+        Ok(match Repr::deserialize(d)? {
+            Repr::Base(base) => AutoName { base, hash: None },
+            Repr::Full { base, hash } => AutoName { base, hash },
+        })
+    }
+}
+
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct TaskStore {
     #[serde(default = "one")]
@@ -500,6 +644,14 @@ pub struct TaskStore {
     pub lists: Vec<List>,
     #[serde(default)]
     pub tasks: Vec<Task>,
+    /// First-line names assigned by the editor, keyed by note path. A missing
+    /// entry means the filename belongs to the user (including older notes).
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub auto_note_names: std::collections::BTreeMap<String, AutoName>,
+    /// Where notes renamed from their first line went, keyed by their old
+    /// path, so `[[Old name]]` links keep opening the note.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub note_aliases: std::collections::BTreeMap<String, String>,
     /// Set by every mutation; cleared by the storage layer after a save.
     #[serde(skip)]
     pub dirty: bool,
@@ -541,8 +693,11 @@ impl TaskStore {
 
     pub fn alloc_id(&mut self) -> Id {
         // Guard against hand-edited files with a stale counter.
-        let id = self.next_id.max(1);
-        self.next_id = id + 1;
+        let mut id = self.next_id.max(1);
+        while self.task(id).is_some() || self.list(id).is_some() || self.folder(id).is_some() {
+            id = id.wrapping_add(1).max(1);
+        }
+        self.next_id = id.wrapping_add(1).max(1);
         id
     }
 
@@ -558,7 +713,7 @@ impl TaskStore {
             .max()
             .unwrap_or(0);
         if self.next_id <= max_id {
-            self.next_id = max_id + 1;
+            self.next_id = max_id.wrapping_add(1).max(1);
         }
         // Dangling folder references -> top level.
         let folder_ids: Vec<Id> = self.folders.iter().map(|f| f.id).collect();
@@ -579,13 +734,15 @@ impl TaskStore {
             }
         }
         // Duplicate task ids (hand edits / merges): re-number later copies.
-        let mut seen = std::collections::HashSet::with_capacity(self.tasks.len());
-        let mut next = self.next_id;
+        let mut used: std::collections::HashSet<_> = self.tasks.iter().map(|t| t.id)
+            .chain(self.lists.iter().map(|l| l.id)).chain(self.folders.iter().map(|f| f.id)).collect();
+        let mut seen = std::collections::HashSet::new();
+        let mut next = self.next_id.max(1);
         for t in &mut self.tasks {
             if !seen.insert(t.id) {
+                while !used.insert(next) { next = next.wrapping_add(1).max(1); }
                 t.id = next;
-                next += 1;
-                seen.insert(t.id);
+                next = next.wrapping_add(1).max(1);
             }
         }
         self.next_id = next;
@@ -606,7 +763,7 @@ impl TaskStore {
 
     pub fn add_folder(&mut self, name: &str) -> Id {
         let id = self.alloc_id();
-        let order = self.folders.iter().map(|f| f.order).max().unwrap_or(0) + 1;
+        let order = self.folders.iter().map(|f| f.order).max().unwrap_or(0).saturating_add(1);
         self.folders.push(Folder { id, name: clean_name(name, "Folder"), collapsed: false, order });
         self.dirty = true;
         id
@@ -641,7 +798,7 @@ impl TaskStore {
 
     pub fn add_list(&mut self, name: &str, folder: Option<Id>) -> Id {
         let id = self.alloc_id();
-        let order = self.lists.iter().map(|l| l.order).max().unwrap_or(0) + 1;
+        let order = self.lists.iter().map(|l| l.order).max().unwrap_or(0).saturating_add(1);
         let color = LIST_COLORS[(self.lists.len()) % LIST_COLORS.len()];
         self.lists.push(List { id, folder, name: clean_name(name, "List"), color, order });
         self.dirty = true;
@@ -702,10 +859,44 @@ impl TaskStore {
 
     // ----- tasks -------------------------------------------------------
 
+    pub fn next_task_order(&self, list: Id) -> i64 {
+        self.tasks.iter().filter(|t| t.list == list).map(|t| t.order).max().unwrap_or(0).saturating_add(1)
+    }
+
+    /// The order that puts a new task last in `list`. When the largest order
+    /// is exhausted, the list is renumbered first so the task still sorts last.
+    fn append_order(&mut self, list: Id) -> i64 {
+        if self.tasks.iter().any(|t| t.list == list && t.order == i64::MAX) {
+            let mut members: Vec<(i64, Id)> = self.tasks.iter().filter(|t| t.list == list).map(|t| (t.order, t.id)).collect();
+            members.sort_unstable();
+            for (rank, (_, id)) in members.into_iter().enumerate() {
+                if let Some(t) = self.tasks.iter_mut().find(|t| t.id == id) {
+                    t.order = rank as i64 + 1;
+                }
+            }
+            self.dirty = true;
+        }
+        self.next_task_order(list)
+    }
+
+    /// A task moved between lists goes to the end of the destination's manual order.
+    pub fn move_to_list(&mut self, id: Id, list: Id) -> bool {
+        if self.list(list).is_none() || self.task(id).is_none_or(|t| t.list == list) {
+            return false;
+        }
+        let order = self.append_order(list);
+        if let Some(t) = self.task_mut(id) {
+            t.list = list;
+            t.order = order;
+            return true;
+        }
+        false
+    }
+
     /// Create a task at the end of `list`; returns its id.
     pub fn add_task(&mut self, list: Id, title: &str) -> Id {
         let id = self.alloc_id();
-        let order = self.tasks.iter().filter(|t| t.list == list).map(|t| t.order).max().unwrap_or(0) + 1;
+        let order = self.append_order(list);
         let mut t = Task::new(id, list, title.trim());
         t.order = order;
         self.tasks.push(t);
@@ -720,7 +911,7 @@ impl TaskStore {
             task.list = self.inbox_id();
         }
         if task.order == 0 {
-            task.order = self.tasks.iter().filter(|t| t.list == task.list).map(|t| t.order).max().unwrap_or(0) + 1;
+            task.order = self.append_order(task.list);
         }
         let id = task.id;
         self.tasks.push(task);
@@ -747,11 +938,13 @@ impl TaskStore {
     pub fn duplicate_task(&mut self, id: Id) -> Option<Id> {
         let mut t = self.task(id)?.clone();
         t.title.push_str(" (copy)");
+        t.restored_from = None;
         t.created = now();
         t.completed = None;
         t.status = if t.status == Status::Done { Status::Todo } else { t.status };
-        t.reminder_fired = false;
-        t.order += 1;
+        t.snoozed_until = None;
+        t.reminder_fired = t.reminder.is_some_and(|at| at <= t.created);
+        t.order = t.order.saturating_add(1);
         Some(self.insert_task(t))
     }
 
@@ -761,33 +954,27 @@ impl TaskStore {
     pub fn set_status(&mut self, id: Id, status: Status) -> bool {
         let Some(t) = self.task_mut(id) else { return false };
         if status == Status::Done && t.status != Status::Done {
-            if let Some(rule) = t.recurrence {
-                let base = if rule.from_completion { today() } else { t.due.unwrap_or_else(today) };
-                let mut next = rule.next_after(base);
-                // Never schedule into the past when catching up on old tasks.
-                let td = today();
-                while next < td && !rule.from_completion {
-                    next = rule.next_after(next);
-                }
+            t.snoozed_until = None;
+            if let Some(next) = t.recurrence.and_then(|rule| rule.next_on_completion(t.due, today())) {
                 let shift = t.due.map(|d| next - d);
                 t.due = Some(next);
                 if let (Some(shift), Some(rem)) = (shift, t.reminder) {
-                    t.reminder = Some(rem + shift);
+                    t.reminder = rem.checked_add_signed(shift);
                     t.reminder_fired = false;
                 }
                 if let (Some(shift), Some(st)) = (shift, t.start) {
-                    t.start = Some(st + shift);
+                    t.start = st.checked_add_signed(shift);
                 }
                 for s in &mut t.subtasks {
                     s.done = false;
                 }
-                t.completions += 1;
+                t.completions = t.completions.saturating_add(1);
                 t.status = Status::Todo;
                 t.completed = None;
                 return true;
             }
             t.completed = Some(now());
-            t.completions += 1;
+            t.completions = t.completions.saturating_add(1);
         } else if status != Status::Done {
             t.completed = None;
         }
@@ -822,8 +1009,8 @@ impl TaskStore {
     /// All distinct tags, sorted.
     pub fn all_tags(&self) -> Vec<String> {
         let mut v: Vec<String> = self.tasks.iter().flat_map(|t| t.tags.iter().cloned()).collect();
-        v.sort_unstable_by_key(|a| a.to_lowercase());
-        v.dedup_by(|a, b| a.eq_ignore_ascii_case(b));
+        v.sort_by_cached_key(|a| a.to_lowercase());
+        v.dedup_by(|a, b| tag_eq(a, b));
         v
     }
 
@@ -833,7 +1020,7 @@ impl TaskStore {
         if days == 0 {
             return Vec::new();
         }
-        let cutoff = now - Duration::days(days as i64);
+        let Some(cutoff) = now.checked_sub_signed(Duration::days(i64::from(days))) else { return Vec::new() };
         let mut out = Vec::new();
         let mut i = 0;
         while i < self.tasks.len() {
@@ -851,6 +1038,15 @@ impl TaskStore {
             self.tasks.sort_by_key(|t| t.id);
         }
         out
+    }
+}
+
+/// Tag identity is case-insensitive across input, navigation and task details.
+pub fn tag_eq(a: &str, b: &str) -> bool {
+    if a.is_ascii() && b.is_ascii() {
+        a.eq_ignore_ascii_case(b)
+    } else {
+        a.to_lowercase() == b.to_lowercase()
     }
 }
 
@@ -893,6 +1089,51 @@ mod tests {
         assert_eq!(r2.next_after(d(2026, 11, 16)), d(2026, 11, 30));
         // From a Sunday, next Monday is in the following week (+1 week skip for every=2).
         assert_eq!(r2.next_after(d(2026, 11, 22)), d(2026, 11, 30));
+    }
+
+    #[test]
+    fn catch_up_preserves_weekday_masks_and_month_end_clamping() {
+        let base = d(1996, 1, 31);
+        let through = d(2026, 12, 31);
+        let rules = [
+            Recurrence::simple(8, RecurUnit::Day),
+            Recurrence { weekdays: 0b1000101, ..Recurrence::simple(3, RecurUnit::Week) },
+            Recurrence::simple(1, RecurUnit::Month),
+            Recurrence::simple(5, RecurUnit::Month),
+            Recurrence::simple(2, RecurUnit::Year),
+        ];
+        for rule in rules {
+            let mut expected = rule.next_after(base);
+            let mut target = base;
+            while target <= through {
+                while expected < target {
+                    expected = rule.next_after(expected);
+                }
+                assert_eq!(rule.next_on_completion(Some(base), target), Some(expected), "{rule:?} on {target}");
+                target += Duration::days(11);
+            }
+        }
+    }
+
+    #[test]
+    fn ancient_recurrences_and_last_representable_due_date() {
+        let reference = d(2026, 11, 24);
+        let monthly = Recurrence::simple(1, RecurUnit::Month);
+        let daily = Recurrence::simple(1, RecurUnit::Day);
+        let leap_years = Recurrence::simple(4, RecurUnit::Year);
+        assert_eq!(daily.next_on_completion(Some(NaiveDate::MIN), reference), Some(reference));
+        assert_eq!(monthly.next_on_completion(Some(d(-100_000, 1, 31)), reference), Some(d(2026, 11, 28)));
+        assert_eq!(leap_years.next_on_completion(Some(d(-100_000, 2, 29)), reference), Some(d(2028, 2, 28)));
+
+        assert_eq!(daily.next_on_completion(NaiveDate::MAX.pred_opt(), NaiveDate::MAX), Some(NaiveDate::MAX));
+        assert_eq!(daily.next_on_completion(Some(NaiveDate::MAX), NaiveDate::MAX), None);
+        let mut store = TaskStore::with_defaults();
+        let id = store.add_task(store.inbox_id(), "Last occurrence");
+        let task = store.task_mut(id).unwrap();
+        task.due = Some(NaiveDate::MAX);
+        task.recurrence = Some(monthly);
+        assert!(!store.toggle_done(id));
+        assert!(store.task(id).unwrap().is_done());
     }
 
     #[test]

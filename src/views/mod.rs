@@ -42,11 +42,14 @@ pub fn task_context_menu(ui: &mut egui::Ui, st: &mut AppState, id: Id) {
     }
     ui.separator();
     ui.menu_button("📅  Due", |ui| {
-        let mut set = |st: &mut AppState, d: Option<chrono::NaiveDate>| {
-            if let Some(t) = st.store.task_mut(id) {
-                t.due = d;
-                if d.is_none() {
-                    t.due_time = None;
+        let set = |st: &mut AppState, day: Option<chrono::NaiveDate>| {
+            if st.store.task(id).is_some_and(|task| task.due != day) {
+                if let Some(task) = st.store.task_mut(id) {
+                    match day {
+                        // Only the deadline changes: the start date stays.
+                        Some(day) => calendar::change_due(task, day),
+                        None => calendar::unschedule(task),
+                    };
                 }
             }
         };
@@ -109,9 +112,7 @@ pub fn task_context_menu(ui: &mut egui::Ui, st: &mut AppState, id: Id) {
         egui::ScrollArea::vertical().max_height(300.0).show(ui, |ui| {
             for (lid, name) in lists {
                 if ui.add_enabled(lid != cur_list, egui::Button::new(name)).clicked() {
-                    if let Some(t) = st.store.task_mut(id) {
-                        t.list = lid;
-                    }
+                    st.store.move_to_list(id, lid);
                     ui.close();
                 }
             }

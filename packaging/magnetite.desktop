@@ -1,9 +1,9 @@
 [Desktop Entry]
 Type=Application
-Name=Tempo
+Name=Magnetite
 Comment=Tasks, boards, Eisenhower matrix, calendar and Markdown notes
-Exec=tempo
+Exec=magnetite
 Terminal=false
 Categories=Office;ProjectManagement;Utility;
 Keywords=todo;tasks;notes;markdown;kanban;pomodoro;
-StartupWMClass=tempo
+StartupWMClass=magnetite
