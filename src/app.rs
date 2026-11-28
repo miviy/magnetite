@@ -111,8 +111,15 @@ impl MagnetiteApp {
             st.show_settings = !st.show_settings;
             return;
         }
-        // Cmd+Shift+S is the editor's strikethrough (consume_shortcut ignores extra Shift).
-        if !ctx.input(|i| i.modifiers.shift) && sc(cmd, Key::S) && st.save_all() {
+        // Cmd+Shift+S is the editor's strikethrough, and consume_shortcut ignores
+        // extra Shift: take only S presses whose own modifiers lack Shift.
+        let save = ctx.input_mut(|i| {
+            let pos = i.events.iter().position(|e| {
+                matches!(e, egui::Event::Key { key: Key::S, pressed: true, modifiers, .. } if modifiers.command && !modifiers.shift && !modifiers.alt)
+            });
+            pos.map(|p| i.events.remove(p)).is_some()
+        });
+        if save && st.save_all() {
             st.toast_ok("Saved");
         }
         if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::F1)) {

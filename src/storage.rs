@@ -161,10 +161,16 @@ pub fn rename_no_replace(src: &Path, dst: &Path) -> io::Result<()> {
     if fs::symlink_metadata(src)?.is_file() {
         match fs::hard_link(src, dst) {
             Ok(()) => {
-                return fs::remove_file(src).inspect_err(|_| {
-                    // Undo the new name so the move either happens or doesn't.
-                    let _ = fs::remove_file(dst);
-                });
+                return match fs::remove_file(src) {
+                    // Already gone: the move is complete.
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+                    Err(e) => {
+                        // Undo the new name so the move either happens or doesn't.
+                        let _ = fs::remove_file(dst);
+                        Err(e)
+                    }
+                    ok => ok,
+                };
             }
             Err(e) if e.kind() == io::ErrorKind::AlreadyExists => return Err(e),
             Err(_) => {} // the volume has no hard links

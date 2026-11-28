@@ -727,7 +727,13 @@ fn restore_archived(st: &mut AppState, row: &ArchivedRow, reopen: bool) {
         st.toast_err(format!("Could not restore: {e}"));
         return;
     }
-    match st.storage.remove_from_archive(&record) {
+    // A retry after a failed cleanup may also find the task's archived copy:
+    // it is already active, so the copy goes too.
+    let leftover = archived_copies.remove(&key).map(|(_, copy_record)| copy_record);
+    let cleaned = leftover
+        .map_or(Ok(()), |copy_record| st.storage.remove_from_archive(&copy_record))
+        .and_then(|_| st.storage.remove_from_archive(&record));
+    match cleaned {
         Ok(_) => st.toast_ok(format!("Restored \u{201c}{title}\u{201d}")),
         Err(e) => st.toast_err(format!("Restored \u{201c}{title}\u{201d}, but it is still listed in the archive: {e}")),
     }
