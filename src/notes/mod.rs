@@ -15,6 +15,29 @@ fn equivalent_name(a: &str, b: &str) -> bool {
         .eq(nfc.normalize_iter(b.chars().flat_map(char::to_lowercase)))
 }
 
+/// The same text, allowing for composed and decomposed accents (file names
+/// read back from macOS can be in either form). Case matters.
+fn same_spelling(a: &str, b: &str) -> bool {
+    if a == b {
+        return true;
+    }
+    if a.is_ascii() && b.is_ascii() {
+        return false;
+    }
+    let nfc = icu_normalizer::ComposingNormalizer::new_nfc();
+    nfc.normalize_iter(a.chars()).eq(nfc.normalize_iter(b.chars()))
+}
+
+/// macOS volumes may return a different Unicode composition when listing a
+/// path than the one used to create it. Other systems can distinguish both.
+pub(super) fn path_key(path: &str) -> std::borrow::Cow<'_, str> {
+    #[cfg(target_os = "macos")]
+    if !path.is_ascii() {
+        return icu_normalizer::ComposingNormalizer::new_nfc().normalize(path);
+    }
+    std::borrow::Cow::Borrowed(path)
+}
+
 /// Notebook links match caselessly: canonical normalization plus case
 /// folding, so every sigma form (Σ, σ, ς) matches the others.
 fn link_name_eq(a: &str, b: &str) -> bool {

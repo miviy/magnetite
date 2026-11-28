@@ -201,6 +201,15 @@ pub(crate) fn insert_link(
     selection_after(text, start + pick.start..start + pick.end)
 }
 
+/// Replace the selection with `s` and leave the caret after it.
+pub(crate) fn insert_text(text: &mut String, selection: Range<usize>, s: &str) -> Range<usize> {
+    let r = byte_range(text, selection);
+    let start = r.start;
+    text.replace_range(r, s);
+    let end = selection_after(text, start..start + s.len()).end;
+    end..end
+}
+
 pub(crate) fn is_web_url(s: &str) -> bool {
     (s.strip_prefix("https://")
         .or_else(|| s.strip_prefix("http://")))
@@ -343,7 +352,13 @@ pub(crate) fn current_line(text: &str, cursor: usize) -> &str {
     &text[start..end]
 }
 
-pub(crate) fn enter(text: &mut String, selection: Range<usize>) -> Option<Range<usize>> {
+/// Checkpoint the undo history only when Markdown takes over the newline.
+pub(crate) fn enter(
+    text: &mut String,
+    selection: Range<usize>,
+    continue_lists: bool,
+    before_edit: impl FnOnce(&str),
+) -> Option<Range<usize>> {
     let r = byte_range(text, selection);
     if !r.is_empty() {
         return None;
@@ -357,11 +372,15 @@ pub(crate) fn enter(text: &mut String, selection: Range<usize>) -> Option<Range<
         let n = (pos - start).min(b.indent);
         line[..n].to_owned()
     } else {
+        if !continue_lists {
+            return None;
+        }
         let kind = b.kind.list()?;
         if pos - start < b.indent + b.prefix {
             return None;
         }
         if line[b.indent + b.prefix..].trim().is_empty() {
+            before_edit(text);
             text.replace_range(start..start + b.indent + b.prefix, "");
             return Some(selection_after(text, start..start));
         }
@@ -383,6 +402,7 @@ pub(crate) fn enter(text: &mut String, selection: Range<usize>) -> Option<Range<
         "\n"
     };
     let insertion = format!("{newline}{prefix}");
+    before_edit(text);
     text.insert_str(pos, &insertion);
     let cursor = pos + insertion.len();
     Some(selection_after(text, cursor..cursor))
@@ -476,11 +496,11 @@ mod tests {
     fn enter_continues_numbered_lists_and_exits_empty_checkbox() {
         let mut text = "📝\r\n  9) 講義".to_owned();
         let end = text.chars().count();
-        let pos = enter(&mut text, end..end).unwrap();
+        let pos = enter(&mut text, end..end, true, |_| {}).unwrap();
         assert_eq!(text, "📝\r\n  9) 講義\r\n  10) ");
         assert_eq!(pos.start, text.chars().count());
         let mut blank = "  + [x] ".to_owned();
-        assert_eq!(enter(&mut blank, 8..8), Some(0..0));
+        assert_eq!(enter(&mut blank, 8..8, true, |_| {}), Some(0..0));
         assert!(blank.is_empty());
     }
 

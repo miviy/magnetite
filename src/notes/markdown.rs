@@ -129,6 +129,11 @@ pub(crate) fn quote_prefix(line: &str) -> (u8, &str) {
     (depth, rest)
 }
 
+/// Whether `line` opens or closes a code fence, quoted or not.
+pub(crate) fn is_fence_line(line: &str) -> bool {
+    fence_marker(line).is_some()
+}
+
 fn fence_marker(line: &str) -> Option<Fence> {
     let (depth, line) = quote_prefix(line);
     let s = line.trim_start_matches(' ');
@@ -209,7 +214,7 @@ pub(crate) fn paragraph_style(line: &str) -> Structure {
 }
 
 /// ATX headings accept an optional run of closing hashes after whitespace.
-fn heading_title(body: &str) -> Option<&str> {
+pub(crate) fn heading_title(body: &str) -> Option<&str> {
     let title = body.trim();
     let before_hashes = title.trim_end_matches('#');
     let title = if before_hashes.len() < title.len()
@@ -380,6 +385,18 @@ fn bare_url(tail: &str) -> Option<&str> {
         .min(url.len() - url.trim_end_matches(')').len());
     url = &url[..url.len() - extra];
     commands::is_web_url(url).then_some(url)
+}
+
+/// The visible text of an inline paragraph, using the same Markdown rules
+/// as reading view for labels, code, escapes and emphasis.
+pub(super) fn visible_inline(line: &str) -> String {
+    let mut plain = String::new();
+    inline(line, |span| {
+        if span.ink != Ink::Marker {
+            plain.push_str(span.text);
+        }
+    });
+    plain
 }
 
 fn inline<'a>(s: &'a str, mut emit: impl FnMut(Span<'a>)) {
@@ -800,13 +817,7 @@ mod tests {
     }
 
     fn visible(s: &str) -> String {
-        let mut out = String::new();
-        inline(s, |span| {
-            if span.ink != Ink::Marker {
-                out.push_str(span.text)
-            }
-        });
-        out
+        visible_inline(s)
     }
 
     #[test]

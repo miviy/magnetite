@@ -6,6 +6,22 @@ use eframe::egui::{self, Color32, RichText};
 use crate::model::{Priority, Task, TaskStore};
 use crate::theme::{self, Palette};
 
+/// Painted at the current display scale, with a larger keyboard and pointer target.
+pub fn sidebar_toggle(ui: &mut egui::Ui, shown: bool) -> egui::Response {
+    let label = if shown { "Hide sidebar" } else { "Show sidebar" };
+    let button = egui::Button::new("").frame_when_inactive(false).min_size(egui::vec2(28.0, 26.0));
+    let response = ui.add(button);
+    response.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::Button, ui.is_enabled(), shown, label));
+    let icon = egui::Rect::from_center_size(response.rect.center(), egui::vec2(17.0, 14.0));
+    let stroke = egui::Stroke::new(1.4, ui.style().interact(&response).fg_stroke.color);
+    ui.painter().rect_stroke(icon, 3, stroke, egui::StrokeKind::Inside);
+    let divider = icon.left() + 5.5;
+    ui.painter().line_segment([egui::pos2(divider, icon.top() + 1.0), egui::pos2(divider, icon.bottom() - 1.0)], stroke);
+    response.on_hover_ui(|ui| {
+        ui.label(format!("{label} ({})", crate::app::shortcut_text(ui.ctx(), "Shift+F")));
+    })
+}
+
 pub fn priority_color(p: Priority, pal: &Palette) -> Color32 {
     match p {
         Priority::High => pal.danger,

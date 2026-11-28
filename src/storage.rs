@@ -59,25 +59,43 @@ fn pointer_file() -> Option<PathBuf> {
     config_dir().map(|c| c.join("data_dir.txt"))
 }
 
-/// Resolve the data directory:
-/// 1. `TEMPO_DIR` environment variable,
-/// 2. the path stored by [`set_data_dir`],
-/// 3. `~/Documents/Tempo` (or `~/Tempo` when there is no Documents folder).
+/// The environment overrides the saved location for this launch.
 pub fn resolve_data_dir() -> PathBuf {
     if let Some(p) = ["MAGNETITE_DIR", "TEMPO_DIR"].iter().find_map(|key| std::env::var_os(key).filter(|p| !p.is_empty())) {
         return PathBuf::from(p);
     }
-    if let Some(ptr) = pointer_file() {
-        if let Ok(s) = fs::read_to_string(&ptr) {
-            let s = s.trim();
-            if !s.is_empty() {
-                return PathBuf::from(s);
-            }
-        }
-    }
+    configured_data_dir().ok().flatten().unwrap_or_else(default_data_dir)
+}
+
+pub fn default_data_dir() -> PathBuf {
     let home = home_dir().unwrap_or_else(|| PathBuf::from("."));
     let docs = home.join("Documents");
     if docs.is_dir() { docs.join("Tempo") } else { home.join("Tempo") }
+}
+
+fn read_data_dir_pointer(ptr: &Path) -> io::Result<Option<PathBuf>> {
+    match fs::read_to_string(ptr) {
+        Ok(raw) => Ok((!raw.trim().is_empty()).then(|| PathBuf::from(raw.trim()))),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
+pub fn configured_data_dir() -> io::Result<Option<PathBuf>> {
+    let ptr = pointer_file().ok_or_else(|| io::Error::other("no config directory"))?;
+    read_data_dir_pointer(&ptr)
+}
+
+fn clear_data_dir_pointer(ptr: &Path) -> io::Result<()> {
+    match fs::remove_file(ptr) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+        result => result,
+    }
+}
+
+pub fn reset_data_dir() -> io::Result<()> {
+    let ptr = pointer_file().ok_or_else(|| io::Error::other("no config directory"))?;
+    clear_data_dir_pointer(&ptr)
 }
 
 /// Persist a new data-directory location (takes effect on next start).
@@ -219,6 +237,24 @@ fn atomic_replace<T>(path: &Path, commit: Commit, write: impl FnOnce(&mut BufWri
     result
 }
 
+/// When a previous file could not be read, only publish new data after its
+/// owner moves it aside. A concurrent restore keeps its contents.
+fn save_after_load(path: &Path, bytes: &[u8], unreadable: &std::cell::Cell<bool>) -> io::Result<()> {
+    if !unreadable.get() {
+        return atomic_write(path, bytes);
+    }
+    let exists_error = || io::Error::new(io::ErrorKind::AlreadyExists,
+        format!("Move the unreadable {} to a backup before saving.", path.display()));
+    if path.try_exists()? {
+        return Err(exists_error());
+    }
+    atomic_replace(path, Commit::Create, |out| out.write_all(bytes)).map_err(|error| {
+        if error.kind() == io::ErrorKind::AlreadyExists { exists_error() } else { error }
+    })?;
+    unreadable.set(false);
+    Ok(())
+}
+
 /// Handle to the data directory.
 #[derive(Clone, Debug)]
 pub struct Storage {
@@ -314,19 +350,7 @@ impl Storage {
             return Ok(());
         }
         let bytes = serde_json::to_vec(store).map_err(io::Error::other)?;
-        if self.task_file_unreadable.get() {
-            // Never replace a tasks.json that reappears while the recovery store is saved.
-            atomic_replace(&self.tasks_path(), Commit::Create, |out| out.write_all(&bytes)).map_err(|error| {
-                if error.kind() == io::ErrorKind::AlreadyExists {
-                    io::Error::new(error.kind(), "The original tasks.json could not be loaded. Move it to a backup before saving new tasks.")
-                } else {
-                    error
-                }
-            })?;
-            self.task_file_unreadable.set(false);
-        } else {
-            atomic_write(&self.tasks_path(), &bytes)?;
-        }
+        save_after_load(&self.tasks_path(), &bytes, &self.task_file_unreadable)?;
         store.dirty = false;
         Ok(())
     }
@@ -360,21 +384,8 @@ impl Storage {
     }
 
     pub fn save_settings(&self, s: &Settings) -> io::Result<()> {
-        let path = self.settings_path();
         let bytes = serde_json::to_vec_pretty(s).map_err(io::Error::other)?;
-        if self.settings_file_unreadable.get() {
-            atomic_replace(&path, Commit::Create, |out| out.write_all(&bytes)).map_err(|error| {
-                if error.kind() == io::ErrorKind::AlreadyExists {
-                    io::Error::new(error.kind(), "A settings.json that Magnetite has not loaded is in the data folder. Restart Magnetite to load it, or move it to a backup before saving settings.")
-                } else {
-                    error
-                }
-            })?;
-            self.settings_file_unreadable.set(false);
-            Ok(())
-        } else {
-            atomic_write(&path, &bytes)
-        }
+        save_after_load(&self.settings_path(), &bytes, &self.settings_file_unreadable)
     }
 
     /// Atomically archive a batch. Retrying after a crash between saving the
@@ -491,6 +502,10 @@ pub fn sanitize_settings(mut s: Settings) -> Settings {
     if !(120.0..=600.0).contains(&s.sidebar_width) || !s.sidebar_width.is_finite() {
         s.sidebar_width = d.sidebar_width;
     }
+    if !crate::model::TOOLTIP_DELAY_MS.contains(&s.tooltip_delay_ms) {
+        s.tooltip_delay_ms = d.tooltip_delay_ms;
+    }
+    s.reminder_snooze_min = s.reminder_snooze_min.clamp(1, crate::model::MAX_REMINDER_SNOOZE_MIN);
     s.pomodoro_work_min = s.pomodoro_work_min.clamp(1, 180);
     s.pomodoro_short_break_min = s.pomodoro_short_break_min.clamp(1, 60);
     s.pomodoro_long_break_min = s.pomodoro_long_break_min.clamp(1, 120);
@@ -717,6 +732,25 @@ mod tests {
         fs::remove_dir(storage.tasks_path()).unwrap();
         storage.save_tasks(&mut store).unwrap();
         assert!(storage.tasks_path().is_file());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn resetting_data_location_only_clears_the_saved_pointer() {
+        let dir = tmpdir("location-reset");
+        let pointer = dir.join("config").join("data_dir.txt");
+        let data = dir.join("data");
+        let tasks = data.join(TASKS_FILE);
+        atomic_write(&tasks, b"existing tasks").unwrap();
+
+        assert_eq!(read_data_dir_pointer(&pointer).unwrap(), None);
+        atomic_write(&pointer, data.to_str().unwrap().as_bytes()).unwrap();
+        assert_eq!(read_data_dir_pointer(&pointer).unwrap(), Some(data));
+        clear_data_dir_pointer(&pointer).unwrap();
+        clear_data_dir_pointer(&pointer).unwrap();
+        assert_eq!(read_data_dir_pointer(&pointer).unwrap(), None);
+        assert_eq!(fs::read(tasks).unwrap(), b"existing tasks");
+        assert!(clear_data_dir_pointer(&dir).is_err());
         fs::remove_dir_all(dir).unwrap();
     }
 

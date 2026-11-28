@@ -1,6 +1,7 @@
 use eframe::egui::{self, Key, Modifiers, RichText};
 
-use super::{consume, FindBar};
+use super::consume;
+use crate::icons::{self, Icon};
 use crate::notes::markdown::{commands::Lines, List};
 
 #[derive(Clone, Copy)]
@@ -9,19 +10,26 @@ pub(super) enum Action {
     Lines(Lines),
     Link,
     Block(&'static str),
+    /// Today's date at the caret.
+    Date,
 }
 
 const NUMBER: Action = Action::Lines(Lines::List(List::Number));
 const BULLET: Action = Action::Lines(Lines::List(List::Bullet));
 const TASK: Action = Action::Lines(Lines::List(List::Task));
+const QUOTE: Action = Action::Lines(Lines::List(List::Quote));
+
+const CODE_BLOCK: &str = "```\ncode\n```";
+const TABLE: &str = "| Column 1 | Column 2 | Column 3 |\n| --- | --- | --- |\n|  |  |  |\n|  |  |  |";
+const DIVIDER: &str = "---";
+
+/// Paragraph styles by heading level (0 = body text).
+pub(super) const STYLES: [&str; 7] = ["Text", "Title", "Heading", "Subheading", "Heading 4", "Heading 5", "Heading 6"];
 
 pub(super) fn shortcut(ui: &egui::Ui) -> Option<Action> {
     let cmd = Modifiers::COMMAND;
     let shift = cmd | Modifiers::SHIFT;
     let alt = cmd | Modifiers::ALT;
-    // Strikethrough is not on Cmd/Ctrl+Shift+X: egui-winit turns any Cmd/Ctrl+X
-    // into a bare Event::Cut, and the modifiers at frame time can differ from
-    // those at the key press. Cmd/Ctrl+Shift+S arrives as its own key event.
     let bindings = [
         (shift, Key::S, Action::Inline("~~")),
         (shift, Key::H, Action::Inline("==")),
@@ -45,63 +53,96 @@ pub(super) fn shortcut(ui: &egui::Ui) -> Option<Action> {
         .find_map(|(m, k, op)| consume(ui, m, k).then_some(op))
 }
 
-pub(super) fn show(ui: &mut egui::Ui, level: u8, find: &mut FindBar) -> Option<Action> {
+/// The formatting controls for the note bar. `level` is the caret line's
+/// heading level. Returns the command the user picked, if any.
+pub(super) fn show(ui: &mut egui::Ui, level: u8) -> Option<Action> {
     let mut action = None;
-    let cmd = if ui.ctx().os() == egui::os::OperatingSystem::Mac {
-        "⌘"
-    } else {
-        "Ctrl+"
-    };
-    let styles = [
-        "Normal text",
-        "Heading 1",
-        "Heading 2",
-        "Heading 3",
-        "Heading 4",
-        "Heading 5",
-        "Heading 6",
-    ];
-    ui.horizontal_wrapped(|ui| {
-        ui.spacing_mut().item_spacing.x = 3.0;
-        egui::ComboBox::from_id_salt("paragraph_style")
-            .selected_text(styles[usize::from(level.min(6))])
-            .width(100.0)
-            .show_ui(ui, |ui| {
-                for (i, label) in styles.iter().enumerate() {
-                    if ui.selectable_label(i == usize::from(level), *label).clicked() {
-                        action = Some(Action::Lines(Lines::Heading(i as u8)));
-                    }
-                }
-            }).response.on_hover_text("Paragraph style");
-        for (label, hint, keys, op) in [
-            (RichText::new("B").strong(), "Bold", "B", Action::Inline("**")),
-            (RichText::new("I").italics(), "Italic", "I", Action::Inline("*")),
-            (RichText::new("S").strikethrough(), "Strikethrough", "Shift+S", Action::Inline("~~")),
-            (RichText::new("<>").monospace(), "Inline code", "E", Action::Inline("`")),
-            (RichText::new("Mark"), "Highlight", "Shift+H", Action::Inline("==")),
-            (RichText::new("Link"), "Insert link", "K", Action::Link),
-        ] {
-            if ui.button(label).on_hover_text(format!("{hint} ({cmd}{keys})")).clicked() { action = Some(op); }
+    let mac = ui.ctx().os() == egui::os::OperatingSystem::Mac;
+    // The bundled fonts have ⌘ but not ⌥ or ⇧, so those keys are spelled out.
+    let (cmd, alt) = if mac { ("⌘", "⌘Option+") } else { ("Ctrl+", "Ctrl+Alt+") };
+
+    let compact = ui.available_width() < 465.0;
+    let style = icons::menu_button(ui, STYLES[usize::from(level.min(6))], "Paragraph style");
+    egui::Popup::menu(&style).show(|ui| {
+        ui.set_min_width(180.0);
+        for (i, name) in STYLES.iter().enumerate() {
+            let text = if i == 0 { RichText::new(*name) } else { RichText::new(*name).strong() };
+            let item = egui::Button::selectable(i == usize::from(level), text).shortcut_text(format!("{alt}{i}"));
+            if ui.add(item).clicked() {
+                action = Some(Action::Lines(Lines::Heading(i as u8)));
+            }
         }
-        ui.menu_button("List", |ui| {
-            for (label, op) in [("Bulleted list", BULLET), ("Numbered list", NUMBER), ("Checklist", TASK),
-                ("Quote", Action::Lines(Lines::List(List::Quote))),
-                ("Indent list", Action::Lines(Lines::Indent)), ("Outdent list", Action::Lines(Lines::Outdent))] {
-                if ui.button(label).clicked() { action=Some(op); ui.close(); }
+    });
+    icons::separator(ui);
+
+    for (label, tip, op) in [
+        (RichText::new("B").strong(), format!("Bold  {cmd}B"), Action::Inline("**")),
+        (RichText::new("I").italics(), format!("Italic  {cmd}I"), Action::Inline("*")),
+    ] {
+        if icons::text_button(ui, label, false, &tip).clicked() {
+            action = Some(op);
+        }
+    }
+    let extra_styles = [
+        ("Strikethrough", RichText::new("S").strikethrough(), format!("{cmd}Shift+S"), Action::Inline("~~")),
+        ("Inline code", RichText::new("</>").monospace(), format!("{cmd}E"), Action::Inline("`")),
+        ("Highlight", highlight_label(ui), format!("{cmd}Shift+H"), Action::Inline("==")),
+    ];
+    if !compact {
+        for (name, label, keys, op) in &extra_styles {
+            if icons::text_button(ui, label.clone(), false, &format!("{name}  {keys}")).clicked() {
+                action = Some(*op);
             }
-        }).response.on_hover_text("List and quote formatting");
-        ui.menu_button("Insert", |ui| {
-            for (label, block) in [
-                ("Code block", "```\ncode\n```"),
-                ("Table", "| Column 1 | Column 2 | Column 3 |\n| --- | --- | --- |\n|  |  |  |\n|  |  |  |"),
-                ("Horizontal rule", "---"),
-            ] {
-                if ui.button(label).clicked() { action = Some(Action::Block(block)); ui.close(); }
+        }
+    }
+    icons::separator(ui);
+
+    let blocks = [
+        (Icon::Bullets, format!("Bulleted list  {cmd}Shift+8"), BULLET),
+        (Icon::Numbers, format!("Numbered list  {cmd}Shift+7"), NUMBER),
+        (Icon::Checklist, format!("Checklist  {cmd}Shift+9"), TASK),
+        (Icon::Quote, "Quote".to_owned(), QUOTE),
+        (Icon::Indent, "Indent list item  Tab".to_owned(), Action::Lines(Lines::Indent)),
+        (Icon::Outdent, "Outdent list item  Shift+Tab".to_owned(), Action::Lines(Lines::Outdent)),
+    ];
+    for (icon, tip, op) in blocks {
+        if icons::button(ui, icon, false, &tip).clicked() {
+            action = Some(op);
+        }
+    }
+    icons::separator(ui);
+
+    if icons::button(ui, Icon::Link, false, &format!("Link  {cmd}K")).clicked() {
+        action = Some(Action::Link);
+    }
+    let tip = if compact { "More formatting and inserts" } else { "Insert a table, code block, divider or date" };
+    let insert = icons::button(ui, Icon::Plus, false, tip);
+    egui::Popup::menu(&insert).show(|ui| {
+        ui.set_min_width(170.0);
+        if compact {
+            for (name, _, keys, op) in extra_styles {
+                if ui.add(egui::Button::new(name).shortcut_text(keys)).clicked() {
+                    action = Some(op);
+                }
             }
-        }).response.on_hover_text("Insert a Markdown block");
-        if ui.selectable_label(find.open, "Find").on_hover_text(format!("Find and replace ({cmd}F)")).clicked() {
-            if find.open { find.open = false; } else { find.start(); }
+            ui.separator();
+        }
+        for (label, op) in [
+            ("Table", Action::Block(TABLE)),
+            ("Code block", Action::Block(CODE_BLOCK)),
+            ("Divider", Action::Block(DIVIDER)),
+            ("Today's date", Action::Date),
+        ] {
+            if ui.button(label).clicked() {
+                action = Some(op);
+            }
         }
     });
     action
+}
+
+/// "A" on a highlighter swatch, so the button shows what it does.
+fn highlight_label(ui: &egui::Ui) -> RichText {
+    let swatch = if ui.visuals().dark_mode { egui::Color32::from_rgb(120, 98, 30) } else { egui::Color32::from_rgb(255, 236, 140) };
+    RichText::new(" A ").background_color(swatch)
 }

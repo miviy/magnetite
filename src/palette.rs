@@ -956,7 +956,7 @@ fn build_items(st: &AppState, query: &str, hits: &[(String, usize, String)], hit
                 it.detail = if it.detail.is_empty() {
                     "match in notes".into()
                 } else {
-                    format!("{} \u{b7} match in notes", it.detail)
+                    format!("{} (match in notes)", it.detail)
                 };
             }
             out.push(it);
@@ -975,11 +975,16 @@ fn build_items(st: &AppState, query: &str, hits: &[(String, usize, String)], hit
                 v.push(note_item(rel, name));
             }
         } else {
+            let q = crate::notes::store::display_name(&q);
+            // Normalization can change the query's length (é vs e + accent):
+            // the threshold follows the query actually scored.
+            let qlen = q.chars().filter(|c| !c.is_whitespace()).count();
+            let floor = if qlen > MAX_Q { i32::MIN } else { min_score(qlen) };
             let mut found: Vec<(i32, &str, &str, bool)> = Vec::new();
             for e in st.notes.notes() {
                 let main = fuzzy_score(&q, &e.name);
                 let path = e.rel.strip_suffix(".md").unwrap_or(&e.rel);
-                let alt = fuzzy_score(&q, path).map(|s| s - 8);
+                let alt = fuzzy_score(&q, &crate::notes::store::display_name(path)).map(|s| s - 8);
                 let score = match (main, alt) {
                     (Some(a), Some(b)) => a.max(b),
                     (Some(a), None) => a,
@@ -1010,7 +1015,7 @@ fn build_items(st: &AppState, query: &str, hits: &[(String, usize, String)], hit
             let label = if snippet.is_empty() { "(empty line)".to_string() } else { snippet.clone() };
             let mut it = Item::new(Group::NoteText, Target::NoteLine(rel.clone(), *line), label, Icon::Glyph("\u{1f50e}"));
             it.hl = substring_positions(&it.label, text);
-            it.detail = format!("{} \u{b7} line {line}", note_name(rel));
+            it.detail = format!("{}, line {line}", note_name(rel));
             out.push(it);
         }
     }
@@ -1052,20 +1057,20 @@ fn fill_place_detail(st: &AppState, it: &mut Item) {
         Target::List(id) => {
             let n = n_open(open(&Selection::List(*id)));
             it.detail = match st.store.list(*id).and_then(|l| l.folder).and_then(|f| st.store.folder(f)) {
-                Some(f) => format!("in {} \u{b7} {n}", f.name),
+                Some(f) => format!("in {} ({n})", f.name),
                 None => n,
             };
         }
         Target::Folder(id) => {
             let lists = st.store.lists.iter().filter(|l| l.folder == Some(*id)).count();
             let s = if lists == 1 { "" } else { "s" };
-            it.detail = format!("Folder \u{b7} {lists} list{s} \u{b7} {}", n_open(open(&Selection::Folder(*id))));
+            it.detail = format!("{lists} list{s}, {}", n_open(open(&Selection::Folder(*id))));
         }
-        Target::Tag(tag) => it.detail = format!("Tag \u{b7} {}", n_open(open(&Selection::Tag(tag.clone())))),
+        Target::Tag(tag) => it.detail = format!("Tag ({})", n_open(open(&Selection::Tag(tag.clone())))),
         Target::Smart(s) => {
             let n = open(&Selection::Smart(*s));
             if *s != Smart::Completed && n > 0 {
-                it.detail = format!("Smart list \u{b7} {n} open");
+                it.detail = format!("{n} open");
             }
         }
         _ => {}
@@ -1100,7 +1105,7 @@ fn task_item(st: &AppState, t: &crate::model::Task) -> Item {
             due.push_str(&crate::widgets::friendly_time(tm));
         }
         if !detail.is_empty() {
-            detail.push_str(" \u{b7} ");
+            detail.push_str(", ");
         }
         detail.push_str(&due);
         it.tone = if done {
@@ -1116,7 +1121,7 @@ fn task_item(st: &AppState, t: &crate::model::Task) -> Item {
         };
     }
     if done {
-        detail.push_str(if detail.is_empty() { "done" } else { " \u{b7} done" });
+        detail.push_str(if detail.is_empty() { "done" } else { ", done" });
     }
     it.detail = detail;
     it
@@ -1553,7 +1558,7 @@ fn result_row(ui: &mut egui::Ui, it: &Item, highlighted: bool, pal: &theme::Pale
 fn footer(ui: &mut egui::Ui, pal: &theme::Palette) {
     ui.horizontal(|ui| {
         let small = |s: &str| egui::RichText::new(s).small().color(pal.muted);
-        ui.label(small("Up/Down to move \u{b7} Enter to open \u{b7} Esc to close"));
+        ui.label(small("↑ ↓ to move, Enter to open, Esc to close"));
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             ui.label(small("> commands   # tags   @ lists   / notes"));
         });
@@ -1834,6 +1839,17 @@ mod tests {
     }
 
     #[test]
+    fn composed_and_decomposed_note_queries_find_the_same_notes() {
+        let mut t = tmp_state("nfc-threshold");
+        let st = &mut t.st;
+        st.notes.write("aaaaaaaaaa\u{e9}aaaaax.md", "x").unwrap();
+        st.notes.scan();
+        let found = |st: &AppState, q: &str| build_items(st, q, &[], "", false).iter().any(|i| i.group == Group::Notes);
+        assert!(found(st, "/\u{e9}x"));
+        assert!(found(st, "/e\u{301}x"));
+    }
+
+    #[test]
     fn builds_grouped_results_and_activates() {
         let mut t = tmp_state("build");
         let st = &mut t.st;
@@ -1943,6 +1959,23 @@ mod tests {
         assert!(st.pomodoro.is_running());
         activate(st, &Target::Cmd(Cmd::StopFocus));
         assert!(!st.pomodoro.is_active());
+    }
+
+    #[test]
+    fn note_search_accepts_composed_and_decomposed_names() {
+        let mut t = tmp_state("accent-search");
+        let st = &mut t.st;
+        st.notes.create_note("", "Re\u{301}vision", "Chapter 1").unwrap();
+        st.notes.scan();
+        let entry = st.notes.notes().find(|e| e.name == "Révision").unwrap();
+        for query in ["Révision", "Re\u{301}vision"] {
+            let items = build_items(st, &format!("/{query}"), &[], "", false);
+            assert_eq!(items[0].label, "Révision");
+            assert_eq!(items[0].target, Target::Note(entry.rel.clone()));
+            assert_eq!(items[0].hl, (0..8).collect::<Vec<_>>());
+            let mask = crate::notes::ui::filter_mask(&st.notes.entries, &query.to_lowercase());
+            assert!(st.notes.entries.iter().zip(mask).any(|(e, matched)| e.rel == entry.rel && matched));
+        }
     }
 
     #[test]

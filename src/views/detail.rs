@@ -759,7 +759,7 @@ fn link_note_menu(ui: &mut egui::Ui, st: &AppState, t: &mut Task, ds: &mut Detai
                 ui.label(RichText::new(msg).color(env.pal.muted));
             }
             if more > 0 {
-                ui.label(RichText::new(format!("+{more} more \u{2014} refine the filter")).small().color(env.pal.muted));
+                ui.label(RichText::new(format!("{more} more matches. Refine your search.")).small().color(env.pal.muted));
             }
         });
         if picked.is_none() && enter {
@@ -956,19 +956,19 @@ fn notes_section(ui: &mut egui::Ui, t: &mut Task) {
 fn footer(ui: &mut egui::Ui, t: &Task, env: &Env, action: &mut Option<Action>) {
     let muted = env.pal.muted;
     ui.horizontal_wrapped(|ui| {
-        ui.spacing_mut().item_spacing.x = 4.0;
+        ui.spacing_mut().item_spacing.x = 12.0;
         let small = |s: String| RichText::new(s).small().color(muted);
         ui.label(small(format!("Created {}", when(t.created, env.today))))
             .on_hover_text(t.created.format("%A, %B %-d, %Y at %H:%M").to_string());
         if let Some(c) = t.completed {
-            ui.label(small(format!("\u{00b7} Completed {}", when(c, env.today))));
+            ui.label(small(format!("Completed {}", when(c, env.today))));
         }
         if t.recurrence.is_some() && t.completions > 0 {
             let n = t.completions;
-            ui.label(small(format!("\u{00b7} Completed {n} time{}", if n == 1 { "" } else { "s" })));
+            ui.label(small(format!("Completed {n} time{}", if n == 1 { "" } else { "s" })));
         }
         if t.pomodoros > 0 {
-            ui.label(small(format!("\u{00b7} 🍅 {}", t.pomodoros))).on_hover_text("Focus sessions spent on this task");
+            ui.label(small(format!("🍅 {}", t.pomodoros))).on_hover_text("Focus sessions spent on this task");
         }
     });
     ui.add_space(4.0);
@@ -1068,7 +1068,7 @@ fn note_template(t: &Task, today: NaiveDate) -> String {
         title = "Untitled task".to_string();
     }
     let mut s = format!("# {title}\n\n");
-    let mut meta = vec![format!("Task note \u{00b7} created {}", today.format("%Y-%m-%d"))];
+    let mut meta = vec![format!("Task note created {}", today.format("%Y-%m-%d"))];
     if let Some(d) = t.due {
         meta.push(format!("due {}", d.format("%Y-%m-%d")));
     }
@@ -1077,7 +1077,7 @@ fn note_template(t: &Task, today: NaiveDate) -> String {
         meta.push(tags.join(" "));
     }
     s.push_str("> ");
-    s.push_str(&meta.join(" \u{00b7} "));
+    s.push_str(&meta.join(", "));
     s.push_str("\n\n");
     if !t.notes.trim().is_empty() {
         s.push_str(t.notes.trim());

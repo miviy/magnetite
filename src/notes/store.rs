@@ -351,6 +351,40 @@ impl NoteStore {
         Ok(new_rel)
     }
 
+    /// Rename a saved note to its first line, preserving existing files. Add
+    /// a suffix after sanitizing the base so long Unicode names stay distinct.
+    /// `reserved` marks destination paths that must be treated as taken.
+    pub(super) fn rename_from_line(&mut self, rel: &str, name: &str, reserved: impl Fn(&str) -> bool) -> io::Result<String> {
+        let base = sanitize_component(name).ok_or_else(|| io::Error::other("Empty first line"))?;
+        let parent = parent_rel(rel).to_owned();
+        let target = |name: &str| {
+            let file = format!("{name}.{NOTE_EXT}");
+            if parent.is_empty() { file } else { format!("{parent}/{file}") }
+        };
+        if !reserved(&target(&base)) {
+            match self.rename(rel, &base) {
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
+                result => return result,
+            }
+        }
+        for i in 2..=10_000 {
+            let suffix = format!(" {i}");
+            let max = 120 - suffix.len();
+            let prefix = &base[..base.floor_char_boundary(base.len().min(max))];
+            let candidate = format!("{}{suffix}", prefix.trim_end());
+            // Check and rename exactly the name the filesystem will get.
+            let candidate = sanitize_component(&candidate).unwrap_or(candidate);
+            if reserved(&target(&candidate)) {
+                continue;
+            }
+            match self.rename(rel, &candidate) {
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+                result => return result,
+            }
+        }
+        Err(io::Error::other("Could not find a free filename"))
+    }
+
     /// Move a note or folder into another folder ("" = root). Returns new rel.
     pub fn move_to(&mut self, rel: &str, dest_dir: &str) -> io::Result<String> {
         if dest_dir == rel || dest_dir.starts_with(&format!("{rel}/")) {
@@ -423,6 +457,12 @@ impl NoteStore {
             }
         }
         Err(io::Error::other("Could not find a free name in the trash"))
+    }
+
+    /// The trash item is confirmed absent (not merely unreadable right now).
+    pub fn trash_entry_gone(&self, name: &str) -> bool {
+        self.abs(TRASH_DIR)
+            .is_ok_and(|root| matches!(fs::symlink_metadata(root.join(name)), Err(e) if e.kind() == io::ErrorKind::NotFound))
     }
 
     /// Identity of a trash item (see [`Self::empty_trash`]), `None` if it is gone.
@@ -511,11 +551,13 @@ impl NoteStore {
         if needle_lower.is_empty() {
             return out;
         }
+        // Names compare in one composition (é typed or decomposed alike).
+        let name_needle = display_name(needle_lower);
         for e in self.notes() {
             if out.len() >= limit {
                 break;
             }
-            if crate::model::contains_ci(&e.name, needle_lower) {
+            if crate::model::contains_ci(&display_name(&e.name), &name_needle) {
                 out.push((e.rel.clone(), 0, e.name.clone()));
                 continue;
             }
@@ -563,6 +605,11 @@ fn parent_depth(parent: &str) -> usize {
     if parent.is_empty() { 0 } else { parent.split('/').count() }
 }
 
+/// Normalize names for display and search while keeping the original filesystem path.
+pub(crate) fn display_name(s: &str) -> std::borrow::Cow<'_, str> {
+    icu_normalizer::ComposingNormalizer::new_nfc().normalize(s)
+}
+
 fn scan_dir(dir: &Path, rel_prefix: &str, depth: usize, out: &mut Vec<NoteEntry>) {
     if depth > MAX_DEPTH {
         return;
@@ -588,12 +635,12 @@ fn scan_dir(dir: &Path, rel_prefix: &str, depth: usize, out: &mut Vec<NoteEntry>
     notes.sort_by_key(|n| key(&n.0));
     for (name, mtime) in dirs {
         let rel = if rel_prefix.is_empty() { name.clone() } else { format!("{rel_prefix}/{name}") };
-        out.push(NoteEntry { rel: rel.clone(), name: name.clone(), is_dir: true, depth, modified: mtime });
+        out.push(NoteEntry { rel: rel.clone(), name: display_name(&name).into_owned(), is_dir: true, depth, modified: mtime });
         scan_dir(&dir.join(&name), &rel, depth + 1, out);
     }
     for (name, mtime) in notes {
         let rel = if rel_prefix.is_empty() { name.clone() } else { format!("{rel_prefix}/{name}") };
-        let stem = name.get(..name.len() - 3).unwrap_or(&name).to_string();
+        let stem = display_name(&name[..name.len() - 3]).into_owned();
         out.push(NoteEntry { rel, name: stem, is_dir: false, depth, modified: mtime });
     }
 }

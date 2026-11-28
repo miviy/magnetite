@@ -8,6 +8,7 @@ use std::time::Instant;
 
 use chrono::{Duration, NaiveDate, NaiveDateTime};
 
+pub use crate::model::Smart;
 use crate::model::{self, Id, Priority, Settings, SortBy, Task, TaskStore};
 use crate::notes::editor::EditorState;
 use crate::notes::store::{NoteStore, OpenNote};
@@ -20,48 +21,6 @@ use crate::storage::Storage;
 pub enum Section {
     Tasks,
     Notes,
-}
-
-/// Built-in smart lists.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum Smart {
-    /// Due today or overdue (and not deferred).
-    Today,
-    /// Due within the next 7 days.
-    Upcoming,
-    /// Everything not done.
-    All,
-    /// Important or high priority.
-    Important,
-    /// No due date.
-    Someday,
-    /// Completed tasks.
-    Completed,
-}
-
-impl Smart {
-    pub const ALL: [Smart; 6] =
-        [Smart::Today, Smart::Upcoming, Smart::All, Smart::Important, Smart::Someday, Smart::Completed];
-    pub fn label(self) -> &'static str {
-        match self {
-            Smart::Today => "Today",
-            Smart::Upcoming => "Next 7 days",
-            Smart::All => "All tasks",
-            Smart::Important => "Important",
-            Smart::Someday => "Someday",
-            Smart::Completed => "Completed",
-        }
-    }
-    pub fn icon(self) -> &'static str {
-        match self {
-            Smart::Today => "☀",
-            Smart::Upcoming => "📅",
-            Smart::All => "☰",
-            Smart::Important => "★",
-            Smart::Someday => "☁",
-            Smart::Completed => "✔",
-        }
-    }
 }
 
 /// What the task area is showing.
@@ -148,6 +107,7 @@ pub struct AppState {
     pub confirm: Option<Confirm>,
     pub name_dialog: Option<(NameDialog, String)>,
     pub show_settings: bool,
+    pub settings_tab: crate::settings_ui::SettingsTab,
     pub show_shortcuts: bool,
     /// Hide sidebar + detail panel (distraction-free writing / focus).
     pub focus_mode: bool,
@@ -189,6 +149,7 @@ impl AppState {
         Self {
             storage,
             store,
+            selection: Selection::Smart(settings.startup_list),
             settings,
             settings_dirty,
             notes,
@@ -196,13 +157,13 @@ impl AppState {
             editor: EditorState::default(),
             notes_ui: NotesUi::default(),
             section: Section::Tasks,
-            selection: Selection::default(),
             selected_task: None,
             filter: String::new(),
             toasts,
             confirm: None,
             name_dialog: None,
             show_settings: false,
+            settings_tab: Default::default(),
             show_shortcuts: false,
             focus_mode: false,
             focus_quick_add: false,
@@ -387,10 +348,15 @@ impl AppState {
     /// Open a note in the editor, saving the current one first.
     /// Returns false (and toasts) on failure.
     pub fn open_note(&mut self, rel: &str) -> bool {
-        if !self.flush_note() { return false; }
+        if self.open_note.as_ref().is_some_and(|n| n.rel == rel) {
+            self.section = Section::Notes;
+            return true;
+        }
+        if !self.save_open_note() { return false; }
         match self.notes.open(rel) {
             Ok(n) => {
                 self.open_note = Some(n);
+                crate::notes::ui::check_auto_name(self);
                 self.editor.on_note_opened();
                 self.section = Section::Notes;
                 true
@@ -409,9 +375,13 @@ impl AppState {
             Ok(Some(backup)) => {
                 self.notes.scan();
                 self.toast(format!("Saved note. External edits were kept in {backup}"));
+                crate::notes::ui::note_saved(self);
                 true
             }
-            Ok(None) => true,
+            Ok(None) => {
+                crate::notes::ui::note_saved(self);
+                true
+            }
             Err(e) => {
                 self.toast_err(format!("Could not save note: {e}"));
                 false
@@ -419,8 +389,22 @@ impl AppState {
         }
     }
 
+    /// Save edits and apply the naming policy. Explicit file operations use
+    /// flush_note directly so their source path stays valid during the move.
+    pub fn save_open_note(&mut self) -> bool {
+        let before = self.open_note.as_ref().map(|n| n.saved_hash);
+        if !self.flush_note() {
+            return false;
+        }
+        if self.open_note.as_ref().map(|n| n.saved_hash) != before || crate::notes::ui::rename_pending(self) {
+            crate::notes::ui::follow_first_line(self);
+        }
+        true
+    }
+
     pub fn save_all(&mut self) -> bool {
-        let mut saved = true;
+        // A filename change can also update a task link and its naming record.
+        let mut saved = self.save_open_note();
         if let Err(e) = self.storage.save_tasks(&mut self.store) {
             self.toast_err(format!("Could not save tasks: {e}"));
             saved = false;
@@ -434,7 +418,7 @@ impl AppState {
                 }
             }
         }
-        if self.flush_note() && saved {
+        if saved {
             self.last_save = Instant::now();
             true
         } else {

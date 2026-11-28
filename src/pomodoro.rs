@@ -3,8 +3,8 @@
 //! The timer never spins. `tick` (called once per frame by the app's
 //! housekeeping) advances the phase machine and returns how long until the
 //! countdown's next *visible* change (the next whole second); the app turns
-//! that into a single `request_repaint_after`. While idle or paused it returns
-//! `None`, so an idle window stays at ~0% CPU.
+//! that into a single `request_repaint_after`. A phase transition requests an
+//! immediate repaint; otherwise, while idle or paused, it returns `None`.
 //!
 //! All phase logic lives in [`Pomodoro`] methods that take an explicit
 //! `SystemTime` and `&Settings`, so it is unit-testable without egui.
@@ -58,9 +58,9 @@ impl Phase {
 pub enum Event {
     /// A focus session ran to completion. `task` is the linked task (to be
     /// credited one pomodoro), `minutes` the session length, `next` the break
-    /// that was started automatically.
+    /// that is now running or waiting to start.
     WorkDone { task: Option<Id>, minutes: u32, next: Phase },
-    /// A break ended; the timer is idle again.
+    /// A break ended. The timer either began another focus session or went idle.
     BreakDone,
 }
 
@@ -282,20 +282,19 @@ impl Pomodoro {
                     Phase::ShortBreak
                 };
                 let task = self.task;
-                // The break starts now (not at the old end time) so a machine
-                // that slept through the end still gets a full break.
+                // Schedule from this wake so sleep never consumes an unseen phase.
                 self.begin(next, phase_len(next, s), now);
+                if !s.pomodoro_auto_start_breaks {
+                    self.pause(now);
+                }
                 Some(Event::WorkDone { task, minutes, next })
             }
             Phase::ShortBreak | Phase::LongBreak => {
-                if self.task.is_some() {
-                    self.last_task = self.task;
+                if s.pomodoro_auto_start_focus {
+                    self.start_work(self.task, now, s);
+                } else {
+                    self.stop(now);
                 }
-                self.phase = Phase::Idle;
-                self.ends_at = None;
-                self.paused_left = None;
-                self.phase_len = Duration::ZERO;
-                self.task = None;
                 Some(Event::BreakDone)
             }
         }
@@ -326,8 +325,8 @@ pub fn start(st: &mut AppState, task: Option<Id>) {
     st.pomodoro.start_work(task, now, &st.settings);
     let mins = minutes_of(phase_len(Phase::Work, &st.settings));
     let msg = match task.and_then(|id| st.store.task(id)) {
-        Some(t) => format!("Focus: {} \u{2014} {mins} min", widgets::ellipsize(&t.title, 48)),
-        None => format!("Focus session started \u{2014} {mins} min"),
+        Some(t) => format!("Focus on {} ({mins} min)", widgets::ellipsize(&t.title, 48)),
+        None => format!("Started a {mins}-minute focus session"),
     };
     st.toast_ok(msg);
 }
@@ -363,6 +362,8 @@ pub fn tick(st: &mut AppState) -> Option<Duration> {
     st.pomodoro.roll_day(st.today);
     if let Some(ev) = st.pomodoro.advance(now, &st.settings) {
         handle_event(st, ev);
+        // Housekeeping runs after drawing, so show the new phase on the next frame.
+        return Some(Duration::ZERO);
     }
     st.pomodoro.next_repaint(now)
 }
@@ -370,25 +371,33 @@ pub fn tick(st: &mut AppState) -> Option<Duration> {
 fn handle_event(st: &mut AppState, ev: Event) {
     match ev {
         Event::WorkDone { task, minutes: _, next } => {
-            if let Some(id) = task {
-                if st.store.task(id).is_some() {
-                    if let Some(t) = st.store.task_mut(id) {
-                        t.pomodoros = t.pomodoros.saturating_add(1);
-                    }
-                }
+            if let Some(t) = task.filter(|id| st.store.task(*id).is_some()).and_then(|id| st.store.task_mut(id)) {
+                t.pomodoros = t.pomodoros.saturating_add(1);
             }
             let brk = minutes_of(phase_len(next, &st.settings));
             let kind = if next == Phase::LongBreak { "long break" } else { "break" };
+            let message = if st.pomodoro.is_paused() {
+                format!("Start your {brk}-minute {kind} when you're ready.")
+            } else {
+                format!("Your {brk}-minute {kind} has started.")
+            };
             if st.settings.notifications {
-                crate::reminders::notify("Focus session complete", &format!("Time for a {kind} ({brk} min)"));
+                crate::reminders::notify("Focus session complete", &message);
             }
-            st.toast_ok(format!("\u{1F345} Focus session complete \u{2014} enjoy a {brk}-min {kind}"));
+            st.toast_ok(format!("Focus session complete. {message}"));
         }
         Event::BreakDone => {
+            let message = if st.pomodoro.phase == Phase::Work {
+                // A task may have been completed or removed during the break.
+                st.pomodoro.task = st.pomodoro.task.filter(|id| st.store.task(*id).is_some_and(|task| !task.is_done()));
+                "Your next focus session has started."
+            } else {
+                "Start another focus session when you're ready."
+            };
             if st.settings.notifications {
-                crate::reminders::notify("Break over", "Ready for the next focus session?");
+                crate::reminders::notify("Break over", message);
             }
-            st.toast("\u{2615} Break over \u{2014} ready for the next focus session?");
+            st.toast(format!("Break over. {message}"));
         }
     }
 }
@@ -461,7 +470,7 @@ pub fn compact(ui: &mut egui::Ui, st: &mut AppState) {
 fn stats_line(p: &Pomodoro) -> String {
     let n = p.sessions_today;
     let s = if n == 1 { "" } else { "s" };
-    format!("{n} session{s} \u{b7} {} min today", p.focus_minutes_today())
+    format!("{n} session{s} ({} min today)", p.focus_minutes_today())
 }
 
 fn idle_menu(ui: &mut egui::Ui, st: &mut AppState, pal: &theme::Palette) {
@@ -510,7 +519,7 @@ fn idle_menu(ui: &mut egui::Ui, st: &mut AppState, pal: &theme::Palette) {
         }
         ui.add_space(2.0);
         if ui.button("⚙  Timer settings…").clicked() {
-            st.show_settings = true;
+            crate::settings_ui::open_focus(st);
             ui.close();
         }
     });
@@ -538,7 +547,8 @@ fn running_widget(ui: &mut egui::Ui, st: &mut AppState, pal: &theme::Palette) {
         skip(st);
         return;
     }
-    let (icon, tip) = if paused { ("▶", "Resume") } else { ("⏸", "Pause") };
+    let waiting_for_break = paused && phase.is_break() && remaining == p.phase_len;
+    let (icon, tip) = if waiting_for_break { ("▶", "Start break") } else if paused { ("▶", "Resume") } else { ("⏸", "Pause") };
     if ui.add(egui::Button::new(icon).frame(false)).on_hover_text(tip).clicked() {
         st.pomodoro.toggle_pause(now);
         return;
@@ -557,13 +567,14 @@ fn running_widget(ui: &mut egui::Ui, st: &mut AppState, pal: &theme::Palette) {
         }
     }
 
-    let label = if paused { format!("{} Paused", phase.icon()) } else { format!("{} {}", phase.icon(), phase.label()) };
+    let status = if waiting_for_break { " ready" } else if paused { " paused" } else { "" };
+    let label = format!("{} {}{status}", phase.icon(), phase.label());
     ui.label(RichText::new(label).small().color(color));
 
-    let ends = chrono::Local::now() + chrono::Duration::from_std(remaining).unwrap_or_else(|_| chrono::Duration::zero());
     let time_tip = if paused {
-        "Paused".to_string()
+        if waiting_for_break { "Break ready" } else { "Paused" }.to_string()
     } else {
+        let ends = chrono::Local::now() + chrono::Duration::from_std(remaining).unwrap_or_else(|_| chrono::Duration::zero());
         format!("{} ends at {}", phase.label(), widgets::friendly_time(ends.time()))
     };
     let r = ui
@@ -571,7 +582,7 @@ fn running_widget(ui: &mut egui::Ui, st: &mut AppState, pal: &theme::Palette) {
             egui::Label::new(RichText::new(fmt_countdown(remaining)).monospace().strong().color(color))
                 .sense(Sense::click()),
         )
-        .on_hover_text(format!("{time_tip}\nClick to {}", if paused { "resume" } else { "pause" }));
+        .on_hover_text(format!("{time_tip}\n{tip}"));
     if r.clicked() {
         st.pomodoro.toggle_pause(now);
     }
@@ -644,6 +655,34 @@ mod tests {
         let late = t0 + mins(90);
         assert!(matches!(p.advance(late, &s), Some(Event::WorkDone { .. })));
         assert_eq!(p.remaining(late), mins(5));
+    }
+
+    #[test]
+    fn manual_break_waits_without_repaints_then_auto_focus_uses_the_same_task() {
+        let s = Settings {
+            pomodoro_auto_start_breaks: false,
+            pomodoro_auto_start_focus: true,
+            pomodoro_long_every: 1,
+            ..settings()
+        };
+        let t = SystemTime::now();
+        let mut p = Pomodoro::default();
+        p.start_work(Some(4), t, &s);
+
+        let finished = t + mins(90);
+        assert!(matches!(p.advance(finished, &s), Some(Event::WorkDone { next: Phase::LongBreak, .. })));
+        let resume_at = finished + mins(60);
+        assert_eq!(p.advance(resume_at, &s), None);
+        assert_eq!(p.next_repaint(resume_at), None);
+        assert_eq!(p.remaining(resume_at), mins(15));
+
+        p.resume(resume_at);
+        assert!(p.next_repaint(resume_at).is_some());
+        let wake = resume_at + mins(90);
+        assert_eq!(p.advance(wake, &s), Some(Event::BreakDone));
+        assert_eq!((p.phase, p.task, p.remaining(wake)), (Phase::Work, Some(4), mins(25)));
+        assert_eq!(p.advance(wake, &s), None);
+        assert_eq!((p.sessions_today, p.focus_minutes_today()), (1, 25));
     }
 
     #[test]

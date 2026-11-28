@@ -5,6 +5,7 @@
 //! auto-save, toast expiry) ask for a single delayed repaint via
 //! `request_repaint_after`, so an idle window uses ~0% CPU.
 
+use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
@@ -19,10 +20,46 @@ use crate::views::{self, DragTask};
 const TOAST_SECS: f32 = 4.5;
 const TASK_SAVE_DEBOUNCE: Duration = Duration::from_millis(600);
 
+/// Count the whole sidebar together. A tag can occur more than once on an
+/// imported task; count it once while retaining the first spelling for display.
+struct SidebarCounts {
+    lists: HashMap<Id, usize>,
+    folders: HashMap<Id, usize>,
+    tags: Vec<(String, usize)>,
+}
+
+impl SidebarCounts {
+    fn collect(store: &model::TaskStore) -> Self {
+        let mut lists = HashMap::new();
+        let mut tags = BTreeMap::new();
+        for task in &store.tasks {
+            if !task.is_done() {
+                *lists.entry(task.list).or_default() += 1;
+            }
+            for tag in &task.tags {
+                let (_, count, last_task) = tags.entry(tag.to_lowercase())
+                    .or_insert((tag, 0, None));
+                if !task.is_done() && *last_task != Some(task.id) {
+                    *count += 1;
+                    *last_task = Some(task.id);
+                }
+            }
+        }
+        let mut folders = HashMap::new();
+        for list in &store.lists {
+            if let (Some(folder), Some(&count)) = (list.folder, lists.get(&list.id)) {
+                *folders.entry(folder).or_default() += count;
+            }
+        }
+        let tags = tags.into_values().map(|(name, count, _)| (name.clone(), count)).collect();
+        Self { lists, folders, tags }
+    }
+}
+
 pub struct MagnetiteApp {
     st: AppState,
-    /// (theme, accent, zoom) last applied to the context.
     applied_theme: Option<(ThemeChoice, [u8; 3], u32)>,
+    applied_tooltips: Option<(bool, u16)>,
     applied_fonts: Option<bool>,
     /// Deadline for the next automatic task/settings save or retry.
     save_due: Option<Instant>,
@@ -34,7 +71,7 @@ pub struct MagnetiteApp {
 impl MagnetiteApp {
     pub fn new(cc: &eframe::CreationContext<'_>, root: PathBuf) -> Self {
         let st = AppState::new(Storage::new(root));
-        let mut app = Self { st, applied_theme: None, applied_fonts: None, save_due: None, discard_on_exit: false, was_focused: true, keyboard_focus_last_frame: false };
+        let mut app = Self { st, applied_theme: None, applied_tooltips: None, applied_fonts: None, save_due: None, discard_on_exit: false, was_focused: true, keyboard_focus_last_frame: false };
         app.sync_style(&cc.egui_ctx);
         app
     }
@@ -44,6 +81,11 @@ impl MagnetiteApp {
         if self.applied_fonts != Some(s.system_fonts) {
             ctx.set_fonts(theme::fonts(s.system_fonts));
             self.applied_fonts = Some(s.system_fonts);
+        }
+        let tooltips = (s.tool_tips, s.tooltip_delay_ms);
+        if self.applied_tooltips != Some(tooltips) {
+            theme::apply_tooltips(ctx, s);
+            self.applied_tooltips = Some(tooltips);
         }
         let key = (s.theme, s.accent, (s.zoom * 100.0).round() as u32);
         if self.applied_theme != Some(key) {
@@ -65,6 +107,35 @@ impl MagnetiteApp {
         let cmd = Modifiers::COMMAND;
         let cmd_shift = Modifiers::COMMAND | Modifiers::SHIFT;
         let sc = |m: Modifiers, k: Key| ctx.input_mut(|i| i.consume_shortcut(&KeyboardShortcut::new(m, k)));
+        if sc(cmd, Key::Comma) {
+            st.show_settings = !st.show_settings;
+            return;
+        }
+        // Cmd+Shift+S is the editor's strikethrough, and consume_shortcut ignores
+        // extra Shift: take only S presses whose own modifiers lack Shift.
+        let save = ctx.input_mut(|i| {
+            let pos = i.events.iter().position(|e| {
+                matches!(e, egui::Event::Key { key: Key::S, pressed: true, modifiers, .. } if modifiers.command && !modifiers.shift && !modifiers.alt)
+            });
+            pos.map(|p| i.events.remove(p)).is_some()
+        });
+        if save && st.save_all() {
+            st.toast_ok("Saved");
+        }
+        if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::F1)) {
+            st.show_shortcuts = !st.show_shortcuts;
+        }
+        if st.show_settings {
+            if !self.keyboard_focus_last_frame && !egui::Popup::is_any_open(ctx)
+                && ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape)) {
+                if st.show_shortcuts {
+                    st.show_shortcuts = false;
+                } else {
+                    st.show_settings = false;
+                }
+            }
+            return;
+        }
         // Most specific (more modifiers) first: consume_shortcut ignores extra
         // Shift, so Cmd+Shift+N must be checked before Cmd+N.
         if sc(cmd_shift, Key::N) {
@@ -90,20 +161,6 @@ impl MagnetiteApp {
             st.section = Section::Tasks;
             st.focus_quick_add = true;
         }
-        if sc(cmd, Key::Comma) {
-            st.show_settings = !st.show_settings;
-        }
-        // Cmd+Shift+S is the editor's strikethrough, and consume_shortcut ignores
-        // extra Shift: take only S presses whose own modifiers lack Shift.
-        let save = ctx.input_mut(|i| {
-            let pos = i.events.iter().position(|e| {
-                matches!(e, egui::Event::Key { key: Key::S, pressed: true, modifiers, .. } if modifiers.command && !modifiers.shift && !modifiers.alt)
-            });
-            pos.map(|p| i.events.remove(p)).is_some()
-        });
-        if save && st.save_all() {
-            st.toast_ok("Saved");
-        }
         if st.section == Section::Tasks {
             for (k, v) in [(Key::Num1, ViewMode::List), (Key::Num2, ViewMode::Kanban), (Key::Num3, ViewMode::Matrix), (Key::Num4, ViewMode::Calendar)] {
                 if sc(cmd, k) {
@@ -111,9 +168,6 @@ impl MagnetiteApp {
                     st.settings_dirty = true;
                 }
             }
-        }
-        if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::F1)) {
-            st.show_shortcuts = !st.show_shortcuts;
         }
 
         // Keys that only apply when no text field has focus.
@@ -127,8 +181,6 @@ impl MagnetiteApp {
                     st.palette.open = false;
                 } else if st.show_shortcuts {
                     st.show_shortcuts = false;
-                } else if st.show_settings {
-                    st.show_settings = false;
                 } else if st.focus_mode {
                     st.focus_mode = false;
                 } else {
@@ -208,7 +260,9 @@ impl MagnetiteApp {
             let remaining = (edited + idle).saturating_duration_since(now);
             if !remaining.is_zero() || self.st.editor.composing() {
                 want(remaining.max(Duration::from_millis(250)));
-            } else if !self.st.flush_note() {
+            } else if self.st.save_open_note() {
+                ctx.request_repaint();
+            } else {
                 if let Some(note) = self.st.open_note.as_mut() {
                     note.last_edit = Some(now + Duration::from_secs(5));
                 }
@@ -272,8 +326,8 @@ impl MagnetiteApp {
         let st = &mut self.st;
         ui.add_space(6.0);
         ui.horizontal(|ui| {
-            let w = (ui.available_width() - 8.0) / 2.0;
-            for (sec, label) in [(Section::Tasks, "✔  Tasks"), (Section::Notes, "📝  Notes")] {
+            let w = (ui.available_width() - ui.spacing().item_spacing.x) / 2.0;
+            for (sec, label) in [(Section::Tasks, "Tasks"), (Section::Notes, "Notes")] {
                 let sel = st.section == sec;
                 let b = egui::Button::selectable(sel, RichText::new(label).strong()).min_size(egui::vec2(w, 28.0));
                 if ui.add(b).clicked() {
@@ -356,17 +410,18 @@ impl MagnetiteApp {
             });
         });
 
+        let counts = SidebarCounts::collect(&st.store);
         // Top-level lists.
         let top: Vec<Id> = st.store.lists_in(None).iter().map(|l| l.id).collect();
         for lid in top {
-            Self::list_row(ui, st, lid, 0.0);
+            Self::list_row(ui, st, lid, 0.0, counts.lists.get(&lid).copied().unwrap_or_default());
         }
         // Folders.
         let folders: Vec<(Id, String, bool)> =
             st.store.folders_sorted().iter().map(|f| (f.id, f.name.clone(), f.collapsed)).collect();
         for (fid, name, collapsed) in folders {
             let sel = Selection::Folder(fid);
-            let count = st.count_for(&sel);
+            let count = counts.folders.get(&fid).copied().unwrap_or_default();
             let icon = (if collapsed { "▸" } else { "▾" }, None);
             let r = Self::sidebar_row(ui, st.selection == sel, icon, &name, count, false);
             // Clicking the arrow area toggles; clicking the name selects the folder.
@@ -409,24 +464,21 @@ impl MagnetiteApp {
             if !collapsed {
                 let lists: Vec<Id> = st.store.lists_in(Some(fid)).iter().map(|l| l.id).collect();
                 for lid in lists {
-                    Self::list_row(ui, st, lid, 14.0);
+                    Self::list_row(ui, st, lid, 14.0, counts.lists.get(&lid).copied().unwrap_or_default());
                 }
             }
         }
 
         // Tags.
-        let tags = st.store.all_tags();
-        if !tags.is_empty() {
+        if !counts.tags.is_empty() {
             ui.add_space(8.0);
             ui.label(RichText::new("TAGS").small().strong().color(ui.visuals().weak_text_color()));
-            for tag in tags {
-                let sel = Selection::Tag(tag.clone());
-                let count = st.count_for(&sel);
+            for (tag, count) in counts.tags {
                 let selected = matches!(&st.selection, Selection::Tag(active) if model::tag_eq(active, &tag));
                 let r = Self::sidebar_row(ui, selected, ("#", None), &tag, count, false);
                 if r.clicked() {
                     st.selected_task = None;
-                    st.selection = sel;
+                    st.selection = Selection::Tag(tag);
                     st.filter.clear();
                 }
             }
@@ -434,13 +486,12 @@ impl MagnetiteApp {
         ui.add_space(12.0);
     }
 
-    fn list_row(ui: &mut egui::Ui, st: &mut AppState, lid: Id, indent: f32) {
+    fn list_row(ui: &mut egui::Ui, st: &mut AppState, lid: Id, indent: f32, count: usize) {
         let Some(list) = st.store.list(lid) else { return };
         let name = list.name.clone();
         let color = theme::rgb(list.color);
         let folder = list.folder;
         let sel = Selection::List(lid);
-        let count = st.count_for(&sel);
         let r = ui
             .horizontal(|ui| {
                 ui.add_space(indent);
@@ -531,14 +582,11 @@ impl MagnetiteApp {
         let compact = ui.available_width() < 720.0;
         ui.horizontal(|ui| {
             ui.add_space(4.0);
-            let toggle = ui.add(egui::Button::selectable(!st.focus_mode, "Sidebar"));
-            if toggle.on_hover_text("Toggle sidebar / focus mode (Ctrl/Cmd+Shift+F)").clicked() {
+            if crate::widgets::sidebar_toggle(ui, !st.focus_mode).clicked() {
                 st.focus_mode = !st.focus_mode;
             }
-            ui.label(RichText::new("Magnetite").strong().color(theme::accent(&st.settings)));
-            ui.add_space(12.0);
             let search_w = if compact { 64.0 } else { (ui.available_width() * 0.38).clamp(160.0, 420.0) };
-            let hint = if compact { "Search".to_string() } else { format!("🔍  Search or run a command…   {}", shortcut_text(ui.ctx(), "K")) };
+            let hint = if compact { "Search" } else { "Search tasks, notes and commands…" };
             let b = egui::Button::new(RichText::new(hint).color(ui.visuals().weak_text_color())).min_size(egui::vec2(search_w, 24.0));
             if ui.add(b).clicked() {
                 st.palette.toggle();
@@ -662,9 +710,16 @@ impl MagnetiteApp {
                 .resizable(true)
                 .default_size(preferred)
                 .size_range(160.0..=sidebar_limit)
-                .show(ui, |ui| self.sidebar(ui));
+                .show(ui, |ui| {
+                    // The divider owns this space. Keep child layout and rounding
+                    // from feeding a wider content rectangle back into PanelState.
+                    let (_, bounds) = ui.allocate_space(ui.available_size());
+                    let mut content = ui.new_child(egui::UiBuilder::new().max_rect(bounds));
+                    content.shrink_clip_rect(bounds);
+                    self.sidebar(&mut content);
+                });
             let w = r.response.rect.width();
-            if (w - preferred).abs() > 2.0 && !ui.input(|i| i.pointer.any_down()) {
+            if w.round() != preferred.round() && ui.input(|i| i.pointer.primary_released()) {
                 self.st.settings.sidebar_width = w.round();
                 self.st.settings_dirty = true;
             }
@@ -701,11 +756,11 @@ impl MagnetiteApp {
             let overdue = st.overdue_count();
             ui.label(RichText::new(format!("{open} open")).small().color(weak));
             if overdue > 0 {
-                ui.label(RichText::new(format!("· {overdue} overdue")).small().color(Color32::from_rgb(230, 90, 80)));
+                ui.label(RichText::new(format!("{overdue} overdue")).small().color(Color32::from_rgb(230, 90, 80)));
             }
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 let unsaved = st.store.dirty || st.settings_dirty || st.open_note.as_ref().is_some_and(|n| n.last_edit.is_some());
-                let (txt, tip) = if unsaved { ("● Saving…", "Changes are saved automatically") } else { ("✔ Saved", "All changes saved") };
+                let (txt, tip) = if unsaved { ("Saving…", "Changes are saved automatically") } else { ("✔ Saved", "All changes saved") };
                 ui.label(RichText::new(txt).small().color(weak))
                     .on_hover_text(format!("{tip}\nData folder: {}", st.storage.root.display()));
             });
@@ -847,17 +902,28 @@ impl MagnetiteApp {
                 let closes_note = st.open_note.as_ref().is_some_and(|n| n.rel == rel || n.rel.starts_with(&format!("{rel}/")));
                 if closes_note && !st.flush_note() { return; }
                 match st.notes.trash(&rel) {
-                    Ok(_) => {
+                    Ok(trashed) => {
+                        crate::notes::ui::relocate_auto_names(st, &rel, Some(&trashed));
                         if closes_note { st.open_note = None; }
                         st.toast("Moved to trash (restore it from the Trash in the notes sidebar)");
                     }
                     Err(e) => st.toast_err(format!("Could not delete: {e}")),
                 }
             }
-            ConfirmAction::EmptyNoteTrash(names) => match st.notes.empty_trash(&names) {
-                Ok(n) => st.toast(format!("Trash emptied ({n} item(s))")),
-                Err(e) => st.toast_err(format!("Could not empty trash: {e}")),
-            },
+            ConfirmAction::EmptyNoteTrash(names) => {
+                let result = st.notes.empty_trash(&names);
+                // Forget names for every item that is really gone, even if a
+                // later deletion failed.
+                let gone: Vec<&String> = names.iter().map(|(name, _)| name).filter(|name| st.notes.trash_entry_gone(name)).collect();
+                for name in gone {
+                    let trashed = format!("{}/{name}", crate::notes::store::TRASH_DIR);
+                    crate::notes::ui::relocate_auto_names(st, &trashed, None);
+                }
+                match result {
+                    Ok(n) => st.toast(format!("Trash emptied ({n} item(s))")),
+                    Err(e) => st.toast_err(format!("Could not empty trash: {e}")),
+                }
+            }
         }
     }
 
@@ -942,9 +1008,12 @@ impl eframe::App for MagnetiteApp {
         egui::Panel::top("top_bar")
             .frame(egui::Frame::side_top_panel(ui.style()).inner_margin(egui::Margin::symmetric(6, 5)))
             .show(ui, |ui| self.top_bar(ui));
-        egui::Panel::bottom("status_bar")
-            .frame(egui::Frame::side_top_panel(ui.style()).inner_margin(egui::Margin::symmetric(10, 2)))
-            .show(ui, |ui| self.status_bar(ui));
+        // The open editor has its own save indicator and word count.
+        if self.st.section != Section::Notes || self.st.open_note.is_none() {
+            egui::Panel::bottom("status_bar")
+                .frame(egui::Frame::side_top_panel(ui.style()).inner_margin(egui::Margin::symmetric(10, 2)))
+                .show(ui, |ui| self.status_bar(ui));
+        }
 
         self.content_panels(ui);
 
@@ -1015,7 +1084,7 @@ fn shortcuts_help(ui: &mut egui::Ui) {
         ("Delete selected task", "Delete".into()),
         ("Undo delete", format!("{m}Z")),
         ("Close / deselect", "Esc".into()),
-        ("— Editor —", String::new()),
+        ("Note editor", String::new()),
         ("Bold / Italic / Strikethrough", format!("{m}B  /  {m}I  /  {m}Shift+S")),
         ("Inline code / Link", format!("{m}E  /  {m}K (in editor)")),
         ("Heading 1–6 / Normal text", format!("{m}Alt+1…6  /  {m}Alt+0")),
@@ -1057,6 +1126,54 @@ mod layout_tests {
     }
 
     #[test]
+    fn tasks_sidebar_keeps_its_width_until_the_divider_is_dragged() {
+        let root = std::env::temp_dir().join(format!("magnetite-sidebar-width-{}", std::process::id()));
+        let ctx = egui::Context::default();
+        let mut app = MagnetiteApp::new(&eframe::CreationContext::_new_kittest(ctx.clone()), root.clone());
+        let mut frame = eframe::Frame::_new_kittest();
+        let folder = app.st.store.add_folder("Classes");
+        for i in 0..30 {
+            app.st.store.add_list(&format!("Class {i} with a long name"), Some(folder));
+        }
+        app.st.section = Section::Notes;
+        let preferred = 231.0;
+        app.st.settings.sidebar_width = preferred;
+
+        let mut run = |app: &mut MagnetiteApp, events| {
+            let raw = RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(1100.0, 640.0))),
+                events,
+                ..Default::default()
+            };
+            ctx.run_ui(raw, |ui| app.ui(ui, &mut frame))
+        };
+        let pointer = |pos, pressed| Event::PointerButton { pos, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE };
+        run(&mut app, vec![]);
+        let output = run(&mut app, vec![]);
+        let tasks = label_center(&output, "Tasks");
+        run(&mut app, vec![Event::PointerMoved(tasks), pointer(tasks, true)]);
+        run(&mut app, vec![pointer(tasks, false)]);
+        assert_eq!(app.st.section, Section::Tasks);
+
+        let sidebar = || egui::containers::panel::PanelState::load(&ctx, Id::new("sidebar")).unwrap().outer_rect;
+        for _ in 0..60 {
+            run(&mut app, vec![]);
+            assert!((sidebar().width() - preferred).abs() < 0.1, "sidebar grew to {}", sidebar().width());
+            assert_eq!(app.st.settings.sidebar_width, preferred);
+        }
+
+        let divider = sidebar().right_center();
+        let wider = divider + egui::vec2(46.0, 0.0);
+        run(&mut app, vec![Event::PointerMoved(divider), pointer(divider, true)]);
+        run(&mut app, vec![Event::PointerMoved(wider)]);
+        run(&mut app, vec![pointer(wider, false)]);
+        for _ in 0..5 { run(&mut app, vec![]); }
+        assert!((sidebar().width() - preferred - 46.0).abs() < 1.0);
+        assert_eq!(app.st.settings.sidebar_width, sidebar().width().round());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn task_and_notes_navigation_survives_minimum_window_and_resize() {
         let root = std::env::temp_dir().join(format!("magnetite-shell-layout-{}", std::process::id()));
         let ctx = egui::Context::default();
@@ -1091,9 +1208,11 @@ mod layout_tests {
         assert!(app.st.selected_task.is_some());
         click(&mut app, 560.0, "✕");
         assert!(app.st.selected_task.is_none());
-        click(&mut app, 560.0, "📝  Notes");
+        click(&mut app, 560.0, "Notes");
         assert_eq!(app.st.section, Section::Notes);
-        click(&mut app, 560.0, "✔  Tasks");
+        click(&mut app, 560.0, "New note");
+        assert!(app.st.open_note.is_some());
+        click(&mut app, 560.0, "Tasks");
         assert_eq!(app.st.section, Section::Tasks);
         click(&mut app, 560.0, "Study project");
 
@@ -1174,6 +1293,29 @@ mod entry_tests {
     }
 
     #[test]
+    fn a_new_note_accepts_typing_without_a_title_or_mouse_click() {
+        let root = std::env::temp_dir().join(format!("magnetite-new-note-keys-{}", std::process::id()));
+        let mut w = Window::open(&root);
+        w.frame(vec![]);
+        w.key(Key::N, Modifiers::COMMAND | Modifiers::SHIFT);
+        w.frame(vec![Event::Text("Cell division".into())]);
+        w.key(Key::Enter, Modifiers::NONE);
+        w.frame(vec![Event::Text("Mitosis".into())]);
+        w.key(Key::S, Modifiers::COMMAND);
+        let note = w.app.st.open_note.as_ref().unwrap();
+        assert_eq!(note.text, "Cell division\nMitosis");
+        assert_eq!(note.rel, "Notes/Cell division.md");
+        w.frame(vec![]);
+        w.frame(vec![Event::Text(" review".into())]);
+        w.key(Key::S, Modifiers::COMMAND);
+        assert_eq!(
+            std::fs::read_to_string(root.join("notes/Notes/Cell division.md")).unwrap(),
+            "Cell division\nMitosis review"
+        );
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn switching_views_commits_inline_title_and_escape_cancels_calendar_entry() {
         let root = std::env::temp_dir().join(format!("magnetite-view-keys-{}", std::process::id()));
         let mut w = Window::open(&root);
@@ -1205,6 +1347,40 @@ mod entry_tests {
         w.key(Key::Num1, Modifiers::COMMAND);
         w.frame(vec![]);
         assert!(w.ctx.read_response(rename).is_none());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn settings_keeps_background_tasks_out_of_keyboard_actions() {
+        let root = std::env::temp_dir().join(format!("magnetite-settings-keys-{}", std::process::id()));
+        let mut window = Window::open(&root);
+        let st = &mut window.app.st;
+        let inbox = st.store.inbox_id();
+        let id = st.store.add_task(inbox, "Read chapter four");
+        st.store.add_task(inbox, "Prepare class notes");
+        st.selection = Selection::List(inbox);
+        st.select_task(id);
+        window.frame(vec![]);
+        window.frame(vec![]);
+
+        window.key(Key::Comma, Modifiers::COMMAND);
+        assert!(window.app.st.show_settings);
+        for (key, modifiers) in [
+            (Key::ArrowDown, Modifiers::NONE),
+            (Key::D, Modifiers::COMMAND),
+            (Key::Space, Modifiers::NONE),
+            (Key::Delete, Modifiers::NONE),
+        ] {
+            window.key(key, modifiers);
+            let st = &window.app.st;
+            assert_eq!(st.selected_task, Some(id), "selection changed on {key:?}");
+            assert_eq!(st.store.tasks.len(), 2, "task count changed on {key:?}");
+            assert_eq!(st.store.task(id).unwrap().status, model::Status::Todo);
+        }
+        window.key(Key::Comma, Modifiers::COMMAND);
+        assert!(!window.app.st.show_settings);
+        window.key(Key::D, Modifiers::COMMAND);
+        assert_eq!(window.app.st.store.tasks.len(), 3);
         std::fs::remove_dir_all(root).unwrap();
     }
 

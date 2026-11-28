@@ -4,8 +4,12 @@
 //!   tree (virtualised rows, inline rename, context menus, drag & drop moves)
 //!   and the trash.
 //! * [`central`]: the notes home page when no note is open, otherwise the note
-//!   page: breadcrumb, title (renaming it renames the file), outline, the
-//!   editor and a status footer.
+//!   page: a bar with the formatting controls, the note's location and name
+//!   and view controls; the outline, the editor and a status footer.
+//!
+//! Notes need no title: a new note opens in plain text, and while a note's
+//! name is managed by the editor, saving it updates its filename from the
+//! first line. An explicit rename gives the user control over that filename.
 //!
 //! Everything shown is derived from `st.notes.entries` (names + mtimes only).
 //! Per-frame work is limited to the visible rows; derived lists (filter
@@ -26,6 +30,7 @@ use eframe::egui::{
     UiBuilder,
 };
 
+use crate::icons::{self, Icon};
 use crate::model::contains_ci;
 use crate::notes::editor;
 use crate::notes::store::{parent_rel, sanitize_component, NoteEntry, OpenNote, MAX_DEPTH};
@@ -39,14 +44,18 @@ const ROW_H: f32 = 24.0;
 /// Horizontal indent per tree level.
 const INDENT: f32 = 14.0;
 const OUTLINE_ROW_H: f32 = 22.0;
-const RECENT_COUNT: usize = 12;
+const RECENT_COUNT: usize = 4;
 /// The outline panel is only shown when the note area is at least this wide.
 const OUTLINE_MIN_WIDTH: f32 = 900.0;
+/// Approximate width of the formatting controls in the note bar.
+const TOOLBAR_W: f32 = 470.0;
 const UNTITLED: &str = "Untitled";
 const DAILY_NOTEBOOK: &str = "Daily";
 const DEFAULT_NOTEBOOK: &str = "Notes";
 /// Longest name a file may get (matches `store::sanitize_component`).
 const NAME_LIMIT: usize = 120;
+/// Notes named after their first line use at most this many characters of it.
+const AUTO_NAME_CHARS: usize = 60;
 const TITLE_ID: &str = "notes_title_edit";
 const RENAME_ID: &str = "notes_tree_rename";
 const NEW_FOLDER_ID: &str = "notes_new_folder";
@@ -106,15 +115,22 @@ impl Template {
     }
 }
 
-/// How the title field should take focus on the next frame.
+/// Where the caret goes in a note that was just created.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Caret {
+    Start,
+    /// After the first line (a template's heading), ready to retitle it.
+    FirstLineEnd,
+    End,
+}
+
+/// How the name field should take focus on the next frame.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 enum TitleFocus {
     #[default]
     None,
     /// Focus with the whole title selected (typing replaces it).
     SelectAll,
-    /// Focus with the cursor at the end.
-    End,
 }
 
 /// Inline rename of a tree item.
@@ -132,8 +148,6 @@ struct NewFolder {
     parent: String,
     buf: String,
     focus: bool,
-    /// Shown in the sidebar (true) or on the notes home page (false).
-    in_sidebar: bool,
 }
 
 /// Identifies one state of `st.notes.entries` (every scan replaces them).
@@ -154,12 +168,12 @@ struct HomeCache {
     key: Option<ScanKey>,
     /// Indices into `entries` of the most recently modified notes.
     recent: Vec<usize>,
-    /// (index of notebook entry, number of notes inside).
-    notebooks: Vec<(usize, usize)>,
 }
 
 /// UI state of the notes section (lives in `AppState::notes_ui`).
 pub struct NotesUi {
+    /// Path of the open note whose automatic filename update failed.
+    rename_pending: std::collections::BTreeSet<String>,
     /// Set by the global Cmd+Shift+N shortcut: create a new note.
     pub request_new_note: bool,
     /// Expanded folders (rel paths).
@@ -177,7 +191,6 @@ pub struct NotesUi {
     show_trash: bool,
     /// Cached `NoteStore::trash_items()` (reads the disk, so not every frame).
     trash: Option<Vec<(String, String)>>,
-    show_outline: bool,
     outline: OutlineCache,
     title_buf: String,
     /// Rel path of the note `title_buf` belongs to.
@@ -207,6 +220,7 @@ pub struct NotesUi {
 impl Default for NotesUi {
     fn default() -> Self {
         Self {
+            rename_pending: std::collections::BTreeSet::new(),
             request_new_note: false,
             expanded: HashSet::new(),
             current_folder: None,
@@ -219,7 +233,6 @@ impl Default for NotesUi {
             rows: Vec::new(),
             show_trash: false,
             trash: None,
-            show_outline: true,
             outline: OutlineCache::default(),
             title_buf: String::new(),
             title_for: None,
@@ -248,7 +261,7 @@ enum Action {
     StartRename(String, String),
     CommitRename,
     CancelRename,
-    PromptNotebook { in_sidebar: bool },
+    PromptNotebook,
     PromptSection(Option<String>),
     CommitNewFolder,
     CancelNewFolder,
@@ -379,7 +392,7 @@ fn tick(ui: &egui::Ui, st: &mut AppState) {
     }
 
     if std::mem::take(&mut st.notes_ui.request_new_note) {
-        new_note(st, None, UNTITLED, "", TitleFocus::SelectAll);
+        new_note(st, None, NewName::FirstLine(UNTITLED), "", Caret::Start);
     }
 
     sync_open_note(st);
@@ -443,6 +456,7 @@ fn check_external_change(st: &mut AppState) {
         st.open_note = Some(disk_note);
         st.editor.on_note_opened();
         st.notes_ui.outline.stale = true;
+        check_auto_name(st);
     } else if st.notes_ui.conflict_warned != key {
         st.notes_ui.conflict_warned = key;
         st.toast_err(format!("\u{201c}{title}\u{201d} changed on disk; both versions will be kept when you save"));
@@ -493,7 +507,7 @@ fn sidebar_header(ui: &mut egui::Ui, st: &mut AppState, actions: &mut Vec<Action
         let nui = &mut st.notes_ui;
         let r = ui.add(
             egui::TextEdit::singleline(&mut nui.filter)
-                .hint_text("🔍 Filter notes…")
+                .hint_text("Filter notes…")
                 .desired_width(w)
                 .char_limit(200),
         );
@@ -509,7 +523,7 @@ fn sidebar_header(ui: &mut egui::Ui, st: &mut AppState, actions: &mut Vec<Action
             }
         }
         r.on_hover_text("Show only notes whose name contains this text (Enter opens the first match, Esc clears)");
-        ui.menu_button(RichText::new("➕").size(14.0), |ui| new_menu(ui, actions))
+        ui.menu_button(RichText::new("+").size(14.0), |ui| new_menu(ui, actions))
             .response
             .on_hover_text("New note, notebook, section, daily note or template");
     });
@@ -523,7 +537,7 @@ fn new_menu(ui: &mut egui::Ui, actions: &mut Vec<Action>) {
         ui.close();
     }
     if ui.button("📓  New notebook…").on_hover_text("A top-level folder, e.g. one per class").clicked() {
-        actions.push(Action::PromptNotebook { in_sidebar: true });
+        actions.push(Action::PromptNotebook);
         ui.close();
     }
     if ui.button("📁  New section…").on_hover_text("A folder inside the current notebook").clicked() {
@@ -535,7 +549,12 @@ fn new_menu(ui: &mut egui::Ui, actions: &mut Vec<Action>) {
         actions.push(Action::Daily);
         ui.close();
     }
-    ui.menu_button("📑  From template", |ui| template_items(ui, actions));
+    ui.menu_button("From template", |ui| template_items(ui, actions));
+    ui.separator();
+    if ui.button("Open notes folder").clicked() {
+        actions.push(Action::OpenRoot);
+        ui.close();
+    }
 }
 
 fn template_items(ui: &mut egui::Ui, actions: &mut Vec<Action>) {
@@ -548,12 +567,14 @@ fn template_items(ui: &mut egui::Ui, actions: &mut Vec<Action>) {
 }
 
 fn tree_area(ui: &mut egui::Ui, st: &mut AppState, pal: &Palette, actions: &mut Vec<Action>) {
-    if st.notes_ui.new_folder.as_ref().is_some_and(|n| n.in_sidebar) {
+    if st.notes_ui.new_folder.is_some() {
         new_folder_prompt(ui, st, pal, actions);
     }
 
     if st.notes.entries.is_empty() {
-        empty_tree(ui, pal, actions);
+        if st.notes_ui.new_folder.is_none() {
+            ui.weak("No notebooks yet");
+        }
         return;
     }
 
@@ -620,20 +641,6 @@ fn tree_area(ui: &mut egui::Ui, st: &mut AppState, pal: &Palette, actions: &mut 
     });
     nui.tree_scroll = (out.state.offset.y, out.inner_rect.height());
     nui.rows = rows;
-}
-
-fn empty_tree(ui: &mut egui::Ui, pal: &Palette, actions: &mut Vec<Action>) {
-    ui.add_space(24.0);
-    ui.vertical_centered(|ui| {
-        ui.label(RichText::new("📓").size(28.0).color(pal.muted));
-        ui.add_space(4.0);
-        ui.label(RichText::new("No notebooks yet").strong());
-        ui.label(RichText::new("Create one for each class, e.g. \u{2018}CS 101\u{2019}.").small().color(pal.muted));
-        ui.add_space(8.0);
-        if ui.button("📓  New notebook").clicked() {
-            actions.push(Action::PromptNotebook { in_sidebar: true });
-        }
-    });
 }
 
 /// Shared, read-only data for drawing tree rows.
@@ -775,9 +782,9 @@ fn row_tooltip(ui: &mut egui::Ui, e: &NoteEntry, rc: &RowCtx) {
     }
     ui.label(RichText::new(rc.root.join(&e.rel).display().to_string()).small().color(rc.pal.muted));
     let hint = if e.is_dir && e.depth == 0 {
-        "Double-click to rename · right-click for more"
+        "Double-click to rename. Right-click for actions."
     } else {
-        "Double-click to rename · drag to move · right-click for more"
+        "Drag to move. Double-click to rename. Right-click for actions."
     };
     ui.label(RichText::new(hint).small().color(rc.pal.muted));
 }
@@ -869,7 +876,7 @@ fn new_folder_prompt(ui: &mut egui::Ui, st: &mut AppState, pal: &Palette, action
     } else if !r.has_focus() {
         actions.push(Action::CancelNewFolder);
     }
-    ui.label(RichText::new("Enter to create · Esc to cancel").small().color(pal.muted));
+    ui.label(RichText::new("Enter to create, Esc to cancel").small().color(pal.muted));
     ui.add_space(4.0);
 }
 
@@ -954,7 +961,7 @@ fn trash_row(ui: &mut egui::Ui, name: &str, origin: &str, now: NaiveDateTime, pa
         let place = if parent.is_empty() { "Top level" } else { parent };
         let when = trash_deleted_at(name).map(|t| ago_naive(t, now));
         let sub = match when {
-            Some(w) => format!("{place} · {w}"),
+            Some(w) => format!("{place} ({w})"),
             None => place.to_string(),
         };
         paint_truncated(painter, egui::pos2(x + 20.0, rect.top() + 25.0), &sub, FontId::proportional(11.0), pal.muted, max_w);
@@ -1022,7 +1029,6 @@ fn home_page(ui: &mut egui::Ui, st: &mut AppState) {
         let entries = &st.notes.entries;
         let home = &mut st.notes_ui.home;
         home.recent = recent_notes(entries, RECENT_COUNT);
-        home.notebooks = notebook_counts(entries);
         home.key = Some(key);
     }
     egui::ScrollArea::vertical().id_salt("notes_home").auto_shrink([false, false]).show(ui, |ui| {
@@ -1045,124 +1051,29 @@ fn section_caption(ui: &mut egui::Ui, text: &str, pal: &Palette) {
     ui.add_space(2.0);
 }
 
-fn home_contents(ui: &mut egui::Ui, st: &mut AppState, pal: &Palette, actions: &mut Vec<Action>) {
-    ui.add_space(28.0);
-    ui.label(RichText::new("Notes").font(theme::bold(30.0)));
-    ui.add_space(4.0);
-    ui.label(
-        RichText::new(
-            "Keep one notebook per class or project, with sections for lectures, labs or readings. \
-             Every note is a plain Markdown (.md) file, so your notes stay portable and open in any editor.",
-        )
-        .color(pal.muted),
-    );
-    ui.add_space(2.0);
-    ui.horizontal_wrapped(|ui| {
-        ui.label(RichText::new(format!("Stored in {}", st.notes.root.display())).small().color(pal.muted));
-        if ui.small_button("📂 Open folder").on_hover_text("Open the notes folder in your file manager").clicked() {
-            actions.push(Action::OpenRoot);
-        }
-    });
-    ui.add_space(14.0);
-    ui.horizontal_wrapped(|ui| {
-        let shortcut = crate::app::shortcut_text(ui.ctx(), "Shift+N");
-        if ui.button("📄  New note").on_hover_text(format!("New note in the current notebook ({shortcut})")).clicked() {
-            actions.push(Action::NewNote(None));
-        }
-        if ui.button("📓  New notebook").on_hover_text("A top-level folder, e.g. one per class").clicked() {
-            actions.push(Action::PromptNotebook { in_sidebar: false });
-        }
-        if ui.button("📅  Today's daily note").on_hover_text("Opens (or creates) today's note in \u{201c}Daily\u{201d}").clicked() {
-            actions.push(Action::Daily);
-        }
-        ui.menu_button("📑  From template", |ui| template_items(ui, actions));
-    });
-    if st.notes_ui.new_folder.as_ref().is_some_and(|n| !n.in_sidebar) {
-        ui.add_space(10.0);
-        new_folder_prompt(ui, st, pal, actions);
-    }
-    ui.add_space(20.0);
-
-    if st.notes_ui.home.notebooks.is_empty() {
-        egui::Frame::new()
-            .fill(pal.card)
-            .stroke(Stroke::new(1.0, pal.border))
-            .corner_radius(10)
-            .inner_margin(Margin::same(20))
-            .show(ui, |ui| {
-                ui.set_width(ui.available_width());
-                ui.vertical_centered(|ui| {
-                    ui.label(RichText::new("📓").size(34.0).color(pal.accent));
-                    ui.add_space(6.0);
-                    ui.label(RichText::new("Create a notebook for each class, e.g. \u{2018}CS 101\u{2019}").strong().size(16.0));
-                    ui.add_space(2.0);
-                    ui.label(
-                        RichText::new("Inside a notebook you can add sections such as Lectures or Labs, and as many notes as you like.")
-                            .color(pal.muted),
-                    );
-                    ui.add_space(10.0);
-                    if ui.button("📓  Create your first notebook").clicked() {
-                        actions.push(Action::PromptNotebook { in_sidebar: false });
-                    }
-                });
-            });
-    } else {
-        section_caption(ui, "NOTEBOOKS", pal);
-        ui.horizontal_wrapped(|ui| {
-            for &(i, count) in &st.notes_ui.home.notebooks {
-                if let Some(e) = st.notes.entries.get(i) {
-                    if notebook_card(ui, e, count, pal).clicked() {
-                        actions.push(Action::RevealDir(e.rel.clone()));
-                    }
-                }
+fn home_contents(ui: &mut egui::Ui, st: &AppState, pal: &Palette, actions: &mut Vec<Action>) {
+    ui.add_space(24.0);
+    ui.horizontal(|ui| {
+        ui.label(RichText::new("Notes").font(theme::bold(24.0)));
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            if ui.button("New note").clicked() {
+                actions.push(Action::NewNote(None));
             }
         });
+    });
+    if st.notes_ui.home.recent.is_empty() {
+        return;
     }
-    // Recent notes include top-level notes, so they show even without notebooks.
-    if !st.notes_ui.home.notebooks.is_empty() || !st.notes_ui.home.recent.is_empty() {
-        ui.add_space(20.0);
-        section_caption(ui, "RECENT", pal);
-        if st.notes_ui.home.recent.is_empty() {
-            ui.label(RichText::new("No notes yet. Create one with \u{201c}New note\u{201d}.").color(pal.muted));
-        } else {
-            let now = SystemTime::now();
-            for &i in &st.notes_ui.home.recent {
-                if let Some(e) = st.notes.entries.get(i) {
-                    if recent_row(ui, e, now, pal).clicked() {
-                        actions.push(Action::Open(e.rel.clone()));
-                    }
-                }
+    ui.add_space(18.0);
+    section_caption(ui, "Recently edited", pal);
+    let now = SystemTime::now();
+    for &i in &st.notes_ui.home.recent {
+        if let Some(entry) = st.notes.entries.get(i) {
+            if recent_row(ui, entry, now, pal).clicked() {
+                actions.push(Action::Open(entry.rel.clone()));
             }
         }
     }
-    ui.add_space(24.0);
-    ui.label(
-        RichText::new(
-            "Tips: link notes with [[Note name]]; clicking a link to a note that doesn't exist yet creates it. \
-             Drag notes onto folders in the sidebar to move them. Deleted notes go to the trash.",
-        )
-        .small()
-        .color(pal.muted),
-    );
-    ui.add_space(24.0);
-}
-
-fn notebook_card(ui: &mut egui::Ui, e: &NoteEntry, count: usize, pal: &Palette) -> egui::Response {
-    let (rect, resp) = ui.allocate_exact_size(egui::vec2(168.0, 54.0), Sense::click());
-    if ui.is_rect_visible(rect) {
-        let vis = ui.visuals();
-        let painter = ui.painter();
-        let fill = if resp.hovered() { pal.card_hover } else { pal.card };
-        painter.rect_filled(rect, 8.0, fill);
-        painter.rect_stroke(rect, 8.0, Stroke::new(1.0, if resp.hovered() { pal.accent } else { pal.border }), egui::StrokeKind::Inside);
-        painter.text(egui::pos2(rect.left() + 18.0, rect.center().y), Align2::CENTER_CENTER, "📓", FontId::proportional(16.0), pal.accent);
-        let x = rect.left() + 34.0;
-        let max_w = rect.right() - 8.0 - x;
-        paint_truncated(painter, egui::pos2(x, rect.top() + 19.0), &e.name, theme::bold(14.0), vis.strong_text_color(), max_w);
-        let sub = format!("{count} note{}", if count == 1 { "" } else { "s" });
-        paint_truncated(painter, egui::pos2(x, rect.top() + 37.0), &sub, FontId::proportional(12.0), pal.muted, max_w);
-    }
-    resp.on_hover_text("Show in the sidebar")
 }
 
 fn recent_row(ui: &mut egui::Ui, e: &NoteEntry, now: SystemTime, pal: &Palette) -> egui::Response {
@@ -1173,22 +1084,19 @@ fn recent_row(ui: &mut egui::Ui, e: &NoteEntry, now: SystemTime, pal: &Palette) 
         if resp.hovered() {
             painter.rect_filled(rect, 6.0, pal.card_hover);
         }
-        painter.text(egui::pos2(rect.left() + 16.0, rect.center().y), Align2::CENTER_CENTER, "📄", FontId::proportional(14.0), pal.muted);
-        let when = e.modified.map(|m| relative_time(m, now)).unwrap_or_default();
-        let when_w = 110.0;
-        let x = rect.left() + 34.0;
-        let max_w = rect.right() - when_w - x;
+        let show_date = rect.width() >= 320.0;
+        let x = rect.left() + 4.0;
+        let max_w = rect.right() - x - if show_date { 105.0 } else { 4.0 };
         paint_truncated(painter, egui::pos2(x, rect.top() + 13.0), &e.name, FontId::proportional(14.0), vis.text_color(), max_w);
         let parent = parent_rel(&e.rel);
-        let place = if parent.is_empty() { "Top level".to_string() } else { parent.replace('/', " › ") };
-        paint_truncated(painter, egui::pos2(x, rect.top() + 28.0), &place, FontId::proportional(11.5), pal.muted, max_w);
-        painter.text(
-            egui::pos2(rect.right() - 10.0, rect.center().y),
-            Align2::RIGHT_CENTER,
-            when,
-            FontId::proportional(12.0),
-            pal.muted,
-        );
+        let place = if parent.is_empty() { "Top level" } else { parent };
+        paint_truncated(painter, egui::pos2(x, rect.top() + 28.0), place, FontId::proportional(11.5), pal.muted, max_w);
+        if let Some(time) = e.modified.filter(|_| show_date) {
+            painter.text(
+                egui::pos2(rect.right() - 4.0, rect.center().y), Align2::RIGHT_CENTER, relative_time(time, now),
+                FontId::proportional(12.0), pal.muted,
+            );
+        }
     }
     resp
 }
@@ -1203,7 +1111,7 @@ fn note_page(ui: &mut egui::Ui, st: &mut AppState) {
 
     // F2: rename the open note (when no text field has focus).
     let typing = ui.ctx().memory(|m| m.focused().is_some());
-    if !typing && ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::F2)) {
+    if !typing && !st.show_settings && ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::F2)) {
         st.notes_ui.title_focus = TitleFocus::SelectAll;
     }
 
@@ -1214,20 +1122,27 @@ fn note_page(ui: &mut egui::Ui, st: &mut AppState) {
         .inner;
 
     let wide = ui.available_width() > OUTLINE_MIN_WIDTH;
-    if st.notes_ui.show_outline && wide {
+    egui::Panel::top("note_bar")
+        .resizable(false)
+        .frame(egui::Frame::NONE.inner_margin(Margin { left: 0, right: 0, top: 0, bottom: 4 }))
+        .show(ui, |ui| note_bar(ui, st, &pal, wide, &mut actions));
+    if st.settings.editor_show_outline && wide {
         if let Some(note) = st.open_note.as_ref() {
             refresh_outline(&mut st.notes_ui.outline, note);
         }
-        egui::Panel::right("note_outline")
-            .resizable(true)
-            .default_size(200.0)
-            .size_range(150.0..=360.0)
-            .frame(egui::Frame::NONE.inner_margin(Margin { left: 12, right: 0, top: 0, bottom: 0 }))
-            .show(ui, |ui| outline_panel(ui, st, &pal, &mut actions));
+        if !st.notes_ui.outline.items.is_empty() {
+            egui::Panel::right("note_outline")
+                .resizable(true)
+                .default_size(200.0)
+                .size_range(150.0..=360.0)
+                .frame(egui::Frame::NONE.inner_margin(Margin { left: 12, right: 0, top: 0, bottom: 0 }))
+                .show(ui, |ui| outline_panel(ui, st, &pal, &mut actions));
+        }
+    } else if !st.settings.editor_show_outline && st.notes_ui.outline.valid {
+        st.notes_ui.outline = OutlineCache::default();
     }
 
-    note_header(ui, st, &pal, wide, &mut actions);
-
+    ui.add_space(12.0);
     if let Some(note) = st.open_note.as_mut() {
         let out = editor::show(ui, note, &mut st.editor, &st.settings);
         if out.changed {
@@ -1243,125 +1158,154 @@ fn note_page(ui: &mut egui::Ui, st: &mut AppState) {
     if let (Some(rect), Some(note)) = (status_rect, st.open_note.as_ref()) {
         let status = editor::status_line(note, &mut st.editor);
         let font = egui::TextStyle::Small.resolve(ui.style());
-        paint_truncated(&ui.painter_at(rect), egui::pos2(rect.left(), rect.center().y), &status, font, pal.muted, rect.width());
+        paint_truncated(&ui.painter_at(rect), egui::pos2(rect.left(), rect.center().y), status, font, pal.muted, rect.width());
     }
     apply_all(ui, st, actions);
 }
 
-fn note_header(ui: &mut egui::Ui, st: &mut AppState, pal: &Palette, wide: bool, actions: &mut Vec<Action>) {
-    let Some(note) = st.open_note.as_ref() else { return };
-    let avail = ui.available_width();
-    let col_w = avail.min(st.settings.editor_max_width.max(320.0));
-    let pad = ((avail - col_w) / 2.0).max(0.0);
-    let reading = editor::is_reading(&st.editor);
-    let show_outline = st.notes_ui.show_outline;
-
-    ui.add_space(2.0);
+/// The bar above the text: formatting controls on the left; the note's
+/// location, its name (editing it renames the file) and the view controls on
+/// the right. A narrow page puts the formatting controls on their own row.
+fn note_bar(ui: &mut egui::Ui, st: &mut AppState, pal: &Palette, wide: bool, actions: &mut Vec<Action>) {
+    if st.open_note.is_none() {
+        return;
+    }
+    let formatting = !editor::is_reading(&st.editor) && st.settings.editor_show_toolbar;
+    let own_row = formatting && ui.available_width() < TOOLBAR_W + 180.0;
     ui.horizontal(|ui| {
-        ui.add_space(pad);
-        breadcrumb(ui, &note.rel, pal, actions);
+        ui.spacing_mut().item_spacing.x = 2.0;
+        if let Some(note) = st.open_note.as_ref().filter(|_| formatting && !own_row) {
+            editor::toolbar(ui, note, &mut st.editor);
+        }
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            ui.menu_button(RichText::new("…").strong().size(16.0), |ui| more_menu(ui, &note.rel, pal, actions))
-                .response
-                .on_hover_text("More actions");
-            let r = ui.add(egui::Button::selectable(reading, "📖"));
-            let tip = if reading { "Reading view (click to edit)" } else { "Switch to reading view" };
-            if r.on_hover_text(tip).clicked() {
-                actions.push(Action::ToggleReading);
-            }
-            let r = ui.add(egui::Button::selectable(show_outline && wide, "☰"));
-            let tip = if wide { "Show / hide the outline" } else { "Outline (shown when the window is wider)" };
-            if r.on_hover_text(tip).clicked() {
-                actions.push(Action::ToggleOutline);
-            }
+            ui.spacing_mut().item_spacing.x = 2.0;
+            view_controls(ui, st, pal, wide, actions);
+            location(ui, st, pal, actions);
         });
     });
-
-    let nui = &mut st.notes_ui;
-    ui.horizontal(|ui| {
-        ui.add_space(pad);
-        let id = egui::Id::new(TITLE_ID);
-        match nui.title_focus {
-            TitleFocus::None => {}
-            f => {
-                focus_text_edit(ui.ctx(), id, &nui.title_buf, f == TitleFocus::SelectAll);
-                nui.title_focus = TitleFocus::None;
-            }
+    if own_row {
+        if let Some(note) = st.open_note.as_ref() {
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = egui::vec2(2.0, 4.0);
+                editor::toolbar(ui, note, &mut st.editor);
+            });
         }
-        let r = ui.add(
-            egui::TextEdit::singleline(&mut nui.title_buf)
-                .id(id)
-                .font(theme::bold(26.0))
-                .frame(egui::Frame::NONE)
-                .hint_text(UNTITLED)
-                .char_limit(NAME_LIMIT)
-                .desired_width(col_w),
-        );
-        if r.lost_focus() {
-            if ui.input(|i| i.key_pressed(Key::Escape)) {
-                nui.title_buf.clear();
-                nui.title_buf.push_str(note.title());
-            } else {
-                actions.push(Action::CommitTitle);
-            }
-        }
-        if !r.has_focus() {
-            r.on_hover_text("Click to rename (renames the .md file too)");
-        }
-    });
-    ui.add_space(6.0);
+    }
 }
 
-fn breadcrumb(ui: &mut egui::Ui, rel: &str, pal: &Palette, actions: &mut Vec<Action>) {
-    ui.spacing_mut().item_spacing.x = 2.0;
-    let crumb = |ui: &mut egui::Ui, text: &str| {
-        ui.add(egui::Button::new(RichText::new(text).small().color(pal.muted)).frame(false))
-    };
-    if crumb(ui, "🏠 Notes").on_hover_text("Back to the notes overview").clicked() {
-        actions.push(Action::CloseNote);
+/// Find, reading view, outline and the "more" menu, laid out right to left.
+fn view_controls(ui: &mut egui::Ui, st: &mut AppState, pal: &Palette, wide: bool, actions: &mut Vec<Action>) {
+    let Some(note) = st.open_note.as_ref() else { return };
+    let more = icons::button(ui, Icon::More, false, "Note actions");
+    egui::Popup::menu(&more).show(|ui| more_menu(ui, &note.rel, pal, actions));
+
+    let shown = st.settings.editor_show_outline && wide;
+    let outline = ui.add_enabled_ui(wide, |ui| icons::button(ui, Icon::Outline, shown, "Show or hide the heading outline")).inner;
+    if outline.on_disabled_hover_text("Outline (needs a wider window)").clicked() {
+        actions.push(Action::ToggleOutline);
     }
-    // Long paths: notebook, "…", then the last two folders.
-    let n = ancestors(rel).count();
-    for (i, a) in ancestors(rel).enumerate() {
-        if n > 3 && i > 0 && i < n - 2 {
-            if i == 1 {
-                ui.label(RichText::new("› …").small().color(pal.muted));
-            }
-            continue;
+    let reading = editor::is_reading(&st.editor);
+    let keys = crate::app::shortcut_text(ui.ctx(), "Shift+P");
+    let tip = if reading { format!("Back to editing  {keys}") } else { format!("Reading view  {keys}") };
+    if icons::button(ui, Icon::Reading, reading, &tip).clicked() {
+        actions.push(Action::ToggleReading);
+    }
+    if !reading {
+        let tip = format!("Find and replace  {}", crate::app::shortcut_text(ui.ctx(), "F"));
+        if icons::button(ui, Icon::Find, editor::find_open(&st.editor), &tip).clicked() {
+            editor::toggle_find(&mut st.editor);
         }
-        ui.label(RichText::new("›").small().color(pal.muted));
-        if crumb(ui, last_component(a)).on_hover_text("Show in the sidebar").clicked() {
-            actions.push(Action::RevealDir(a.to_string()));
+    }
+}
+
+/// The note's folders and its name, laid out right to left (so the name sits
+/// next to the view controls). Folders reveal themselves in the sidebar.
+fn location(ui: &mut egui::Ui, st: &mut AppState, pal: &Palette, actions: &mut Vec<Action>) {
+    let Some(note) = st.open_note.as_ref() else { return };
+    let nui = &mut st.notes_ui;
+    let room = ui.available_width() - 16.0;
+    if room < 72.0 {
+        // No room for the name: F2 renames in the sidebar instead.
+        if std::mem::take(&mut nui.title_focus) != TitleFocus::None {
+            actions.push(Action::StartRename(note.rel.clone(), note.title().to_string()));
         }
+        return;
+    }
+    ui.add_space(12.0);
+    let id = egui::Id::new(TITLE_ID);
+    let font = FontId::proportional(14.0);
+    if nui.title_focus != TitleFocus::None {
+        focus_text_edit(ui.ctx(), id, &nui.title_buf, nui.title_focus == TitleFocus::SelectAll);
+        nui.title_focus = TitleFocus::None;
+    }
+    let shown = if nui.title_buf.is_empty() { UNTITLED } else { nui.title_buf.as_str() };
+    let text_w = ui.painter().layout_no_wrap(shown.to_owned(), font.clone(), Color32::PLACEHOLDER).size().x;
+    let r = ui.add(
+        egui::TextEdit::singleline(&mut nui.title_buf)
+            .id(id)
+            .font(font)
+            .frame(egui::Frame::NONE)
+            .margin(Margin::symmetric(4, 2))
+            .hint_text(UNTITLED)
+            .char_limit(NAME_LIMIT)
+            .desired_width((text_w + 4.0).clamp(40.0, room.min(320.0))),
+    );
+    if r.hovered() && !r.has_focus() {
+        ui.painter().rect_stroke(r.rect, 4.0, Stroke::new(1.0, pal.border), egui::StrokeKind::Inside);
+    }
+    if r.lost_focus() {
+        if ui.input(|i| i.key_pressed(Key::Escape)) {
+            nui.title_buf.clear();
+            nui.title_buf.push_str(note.title());
+        } else {
+            actions.push(Action::CommitTitle);
+        }
+    }
+    if !r.has_focus() {
+        r.on_hover_text("Rename  F2");
+    }
+
+    for (end, _) in note.rel.rmatch_indices('/') {
+        if ui.available_width() < 96.0 {
+            break;
+        }
+        let folder = &note.rel[..end];
+        ui.label(RichText::new("›").color(pal.muted));
+        let label = RichText::new(last_component(folder)).color(pal.muted);
+        let r = ui.add(egui::Button::new(label).frame(false).truncate());
+        if r.on_hover_text(format!("Show {folder} in sidebar")).clicked() {
+            actions.push(Action::RevealDir(folder.to_string()));
+        }
+    }
+    if ui.available_width() >= 40.0 && icons::button(ui, Icon::Home, false, "Return to all notes").clicked() {
+        actions.push(Action::CloseNote);
     }
 }
 
 fn more_menu(ui: &mut egui::Ui, rel: &str, pal: &Palette, actions: &mut Vec<Action>) {
-    ui.set_min_width(210.0);
-    if ui.add(egui::Button::new("✏  Rename").shortcut_text("F2")).clicked() {
+    ui.set_min_width(200.0);
+    if ui.button("All notes").clicked() {
+        actions.push(Action::CloseNote);
+    }
+    if ui.add(egui::Button::new("Rename").shortcut_text("F2")).clicked() {
         actions.push(Action::FocusTitle);
-        ui.close();
     }
-    if ui.button("📂  Reveal in file manager").clicked() {
+    let reveal = if ui.ctx().os() == egui::os::OperatingSystem::Mac { "Show in Finder" } else { "Show in file manager" };
+    if ui.button(reveal).clicked() {
         actions.push(Action::Reveal(rel.to_string()));
-        ui.close();
     }
-    if ui.button("📋  Copy path").clicked() {
+    if ui.button("Copy path").clicked() {
         actions.push(Action::CopyPath(rel.to_string()));
-        ui.close();
     }
-    if ui.button("📋  Copy as Markdown").on_hover_text("Copy the whole note to the clipboard").clicked() {
+    if ui.button("Copy as Markdown").clicked() {
         actions.push(Action::CopyMarkdown);
-        ui.close();
     }
-    if ui.button("☑  Create task from note").on_hover_text("Adds a task to the Inbox linked to this note").clicked() {
+    if ui.button("Make a task from this note").on_hover_text("Adds a task to the Inbox that links here").clicked() {
         actions.push(Action::CreateTask(rel.to_string()));
-        ui.close();
     }
     ui.separator();
-    if ui.button(RichText::new("🗑  Delete…").color(pal.danger)).clicked() {
+    if ui.button(RichText::new("Move to trash").color(pal.danger)).clicked() {
         actions.push(Action::Delete(rel.to_string()));
-        ui.close();
     }
 }
 
@@ -1379,12 +1323,8 @@ fn refresh_outline(cache: &mut OutlineCache, note: &OpenNote) {
 
 fn outline_panel(ui: &mut egui::Ui, st: &mut AppState, pal: &Palette, actions: &mut Vec<Action>) {
     ui.add_space(6.0);
-    section_caption(ui, "OUTLINE", pal);
+    section_caption(ui, "Outline", pal);
     let items = &st.notes_ui.outline.items;
-    if items.is_empty() {
-        ui.label(RichText::new("No headings yet. Start a line with # to add one.").small().color(pal.muted));
-        return;
-    }
     let min_level = items.iter().map(|h| h.0).min().unwrap_or(1);
     egui::ScrollArea::vertical().id_salt("note_outline_rows").auto_shrink([false, false]).show_rows(
         ui,
@@ -1417,36 +1357,33 @@ fn outline_panel(ui: &mut egui::Ui, st: &mut AppState, pal: &Palette, actions: &
     );
 }
 
-/// Footer: save state and modification time on the right. Returns the free
-/// space on the left, where `note_page` paints the editor's status line.
+/// Footer: save state on the right (details on hover). Returns the free space
+/// on the left, where `note_page` paints the editor's word count.
 fn footer(ui: &mut egui::Ui, st: &AppState, pal: &Palette) -> Option<Rect> {
     let note = st.open_note.as_ref()?;
-    // Hash the text only while an edit is pending.
-    let unsaved = note.last_edit.is_some() && note.is_dirty();
     let (row, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 18.0), Sense::hover());
     let builder = UiBuilder::new().max_rect(row).layout(Layout::right_to_left(Align::Center));
     let used = ui
         .scope_builder(builder, |ui| {
-            if unsaved {
-                ui.label(RichText::new("• Unsaved").small().color(pal.warn))
-                    .on_hover_text("Saves automatically when you pause typing");
+            if note.last_edit.is_some() {
+                ui.label(RichText::new("Save pending").small().color(pal.warn)).on_hover_text("Saves when you pause typing");
                 return;
             }
-            let r = ui.label(RichText::new("✔ Saved").small().color(pal.ok));
-            r.on_hover_ui(|ui| {
+            ui.label(RichText::new("✔ Saved").small().color(pal.muted)).on_hover_ui(|ui| {
+                if let Some(m) = note.disk_mtime {
+                    ui.label(format!("Last edited {}", relative_time(m, SystemTime::now())));
+                }
                 if let Ok(p) = st.notes.abs(&note.rel) {
-                    ui.label(format!("Saved to {}", p.display()));
+                    ui.weak(p.display().to_string());
                 }
             });
-            if let Some(m) = note.disk_mtime {
-                ui.label(RichText::new("·").small().color(pal.muted));
-                ui.label(RichText::new(format!("Edited {}", relative_time(m, SystemTime::now()))).small().color(pal.muted));
-            }
         })
         .response
         .rect;
-    let right = (used.left() - 12.0).clamp(row.left(), row.right());
-    Some(Rect::from_min_max(row.min, egui::pos2(right, row.max.y)))
+    st.settings.editor_show_word_count.then(|| {
+        let right = (used.left() - 12.0).clamp(row.left(), row.right());
+        Rect::from_min_max(row.min, egui::pos2(right, row.max.y))
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -1485,8 +1422,8 @@ fn apply(ui: &egui::Ui, st: &mut AppState, action: Action) {
         }
         Action::CommitRename => commit_rename(st),
         Action::CancelRename => st.notes_ui.rename = None,
-        Action::PromptNotebook { in_sidebar } => {
-            st.notes_ui.new_folder = Some(NewFolder { parent: String::new(), buf: String::new(), focus: true, in_sidebar });
+        Action::PromptNotebook => {
+            st.notes_ui.new_folder = Some(NewFolder { parent: String::new(), buf: String::new(), focus: true });
         }
         Action::PromptSection(parent) => {
             let parent = match parent {
@@ -1497,12 +1434,12 @@ fn apply(ui: &egui::Ui, st: &mut AppState, action: Action) {
                 },
             };
             reveal_folder(&mut st.notes_ui, &parent);
-            st.notes_ui.new_folder = Some(NewFolder { parent, buf: String::new(), focus: true, in_sidebar: true });
+            st.notes_ui.new_folder = Some(NewFolder { parent, buf: String::new(), focus: true });
         }
         Action::CommitNewFolder => commit_new_folder(st),
         Action::CancelNewFolder => st.notes_ui.new_folder = None,
         Action::NewNote(folder) => {
-            new_note(st, folder.as_deref(), UNTITLED, "", TitleFocus::SelectAll);
+            new_note(st, folder.as_deref(), NewName::FirstLine(UNTITLED), "", Caret::Start);
         }
         Action::Template(t) => new_from_template(st, t),
         Action::Daily => open_daily(st),
@@ -1567,7 +1504,9 @@ fn apply(ui: &egui::Ui, st: &mut AppState, action: Action) {
         Action::FocusTitle => st.notes_ui.title_focus = TitleFocus::SelectAll,
         Action::CloseNote => {
             commit_title(st);
-            if st.flush_note() { st.open_note = None; }
+            if st.save_open_note() {
+                st.open_note = None;
+            }
         }
         Action::CopyMarkdown => {
             if let Some(n) = st.open_note.as_ref() {
@@ -1575,7 +1514,10 @@ fn apply(ui: &egui::Ui, st: &mut AppState, action: Action) {
                 st.toast("Copied as Markdown");
             }
         }
-        Action::ToggleOutline => st.notes_ui.show_outline = !st.notes_ui.show_outline,
+        Action::ToggleOutline => {
+            st.settings.editor_show_outline = !st.settings.editor_show_outline;
+            st.settings_dirty = true;
+        }
         Action::ToggleReading => editor::toggle_mode(&mut st.editor),
         Action::JumpTo(c) => editor::jump_to(&mut st.editor, c),
         Action::Link(link) => handle_link(ui, st, &link),
@@ -1639,20 +1581,37 @@ fn target_folder(st: &mut AppState) -> Option<String> {
     }
 }
 
-/// Create a note (in `folder`, or the current folder) and open it.
-fn new_note(st: &mut AppState, folder: Option<&str>, title: &str, content: &str, focus: TitleFocus) -> Option<String> {
+enum NewName<'a> {
+    FirstLine(&'a str),
+    Fixed(&'a str),
+}
+
+/// Create a note (in `folder`, or the current folder) and open it for writing.
+fn new_note(st: &mut AppState, folder: Option<&str>, name: NewName, content: &str, caret: Caret) -> Option<String> {
     // Save the open note first: if that fails, the editor stays on it and no
     // unused file is created.
     commit_title(st);
-    if !st.flush_note() {
+    if !st.save_open_note() {
         return None;
     }
     let folder = match folder {
         Some(f) => f.to_string(),
         None => target_folder(st)?,
     };
+    let (title, follow) = match name {
+        NewName::FirstLine(title) => (title, true),
+        NewName::Fixed(title) => (title, false),
+    };
     match st.notes.create_note(&folder, title, content) {
         Ok(rel) => {
+            let key = super::path_key(&rel).into_owned();
+            if follow {
+                let hash = Some(super::store::hash_str(content));
+                st.store.auto_note_names.insert(key, crate::model::AutoName::new(title, hash));
+                st.store.dirty = true;
+            } else if st.store.auto_note_names.remove(&key).is_some() {
+                st.store.dirty = true;
+            }
             let nui = &mut st.notes_ui;
             reveal_folder(nui, &folder);
             if !nui.filter.is_empty() {
@@ -1660,7 +1619,12 @@ fn new_note(st: &mut AppState, folder: Option<&str>, title: &str, content: &str,
                 nui.filter_dirty = true;
             }
             if open_note(st, &rel) {
-                st.notes_ui.title_focus = focus;
+                let at = match caret {
+                    Caret::Start => 0,
+                    Caret::FirstLineEnd => content.lines().next().map_or(0, |l| l.chars().count()),
+                    Caret::End => content.chars().count(),
+                };
+                editor::start_writing(&mut st.editor, at);
             }
             Some(rel)
         }
@@ -1686,8 +1650,8 @@ fn new_from_template(st: &mut AppState, t: Template) {
     let today = st.today;
     let title = free_title(st, &folder, &template_title(t, today));
     let content = template_content(t, &title, notebook_of_folder(&folder), today, st.settings.week_starts_monday);
-    let focus = if t == Template::Blank { TitleFocus::SelectAll } else { TitleFocus::End };
-    new_note(st, Some(&folder), &title, &content, focus);
+    let caret = if t == Template::Blank { Caret::Start } else { Caret::FirstLineEnd };
+    new_note(st, Some(&folder), NewName::FirstLine(&title), &content, caret);
 }
 
 fn open_daily(st: &mut AppState) {
@@ -1718,7 +1682,7 @@ fn open_daily(st: &mut AppState) {
     due.sort_by_key(|t| (t.due, std::cmp::Reverse(t.priority), t.order));
     let tasks: Vec<(String, bool)> = due.iter().map(|t| (t.title.clone(), t.due.is_some_and(|d| d < today))).collect();
     let content = daily_note(today, &tasks);
-    new_note(st, Some(&notebook), &stem, &content, TitleFocus::None);
+    new_note(st, Some(&notebook), NewName::Fixed(&stem), &content, Caret::End);
 }
 
 fn commit_new_folder(st: &mut AppState) {
@@ -1747,6 +1711,7 @@ fn commit_rename(st: &mut AppState) {
     if affects_open && !st.flush_note() { return; }
     match st.notes.rename(&r.rel, name) {
         Ok(new_rel) => {
+            st.store.dirty |= st.store.auto_note_names.remove(super::path_key(&r.rel).as_ref()).is_some();
             path_changed(st, &r.rel, &new_rel);
             if was_open {
                 sync_open_heading(st, &r.orig);
@@ -1765,6 +1730,8 @@ fn commit_title(st: &mut AppState) {
     let old_title = note.title().to_string();
     let new_title = st.notes_ui.title_buf.trim().to_string();
     if st.notes_ui.title_buf == old_title || new_title == old_title {
+        // Only surrounding spaces were typed: no draft remains to block naming.
+        st.notes_ui.title_buf = old_title;
         return;
     }
     if new_title.is_empty() {
@@ -1775,6 +1742,7 @@ fn commit_title(st: &mut AppState) {
     if !st.flush_note() { return; }
     match st.notes.rename(&old_rel, &new_title) {
         Ok(new_rel) => {
+            st.store.dirty |= st.store.auto_note_names.remove(super::path_key(&old_rel).as_ref()).is_some();
             path_changed(st, &old_rel, &new_rel);
             sync_open_heading(st, &old_title);
         }
@@ -1797,8 +1765,63 @@ fn sync_open_heading(st: &mut AppState, old_title: &str) {
     }
 }
 
+/// Keep ownership of automatic names, and the targets of links to their old
+/// names, through moves, including folder moves and trash/restore. A
+/// permanently deleted path loses its entries.
+pub(crate) fn relocate_auto_names(st: &mut AppState, old: &str, new: Option<&str>) {
+    // Pending filename retries follow their note too (and end with it).
+    let pending = std::mem::take(&mut st.notes_ui.rename_pending);
+    st.notes_ui.rename_pending = pending
+        .into_iter()
+        .filter_map(|p| match (rewrite_rel(old, new.unwrap_or(old), &p), new) {
+            (Some(_), None) => None,
+            (Some(moved), Some(_)) => Some(moved),
+            (None, _) => Some(p),
+        })
+        .collect();
+    // Compare in the normalized form a volume may report paths in.
+    let old_key = super::path_key(old).into_owned();
+    let new_key = new.map(|n| super::path_key(n).into_owned());
+    let mut changed = false;
+    st.store.note_aliases.retain(|_, target| {
+        let key = super::path_key(target).into_owned();
+        match new_key.as_deref() {
+            Some(new) => {
+                if let Some(moved) = rewrite_rel(&old_key, new, &key) {
+                    *target = moved;
+                    changed = true;
+                }
+                true
+            }
+            None => {
+                let stale = key == old_key || is_within(&key, &old_key);
+                changed |= stale;
+                !stale
+            }
+        }
+    });
+    if changed {
+        st.store.dirty = true;
+    }
+    let old = super::path_key(old);
+    let new = new.map(super::path_key);
+    let mut moved = Vec::new();
+    st.store.auto_note_names.retain(|path, base| {
+        if path != old.as_ref() && !is_within(path, &old) {
+            return true;
+        }
+        if let Some(new) = &new {
+            moved.push((format!("{new}{}", &path[old.len()..]), base.clone()));
+        }
+        st.store.dirty = true;
+        false
+    });
+    st.store.auto_note_names.extend(moved);
+}
+
 /// Update every reference to a renamed / moved item.
 fn path_changed(st: &mut AppState, old: &str, new: &str) {
+    relocate_auto_names(st, old, Some(new));
     let nui = &mut st.notes_ui;
     if let Some(n) = st.open_note.as_mut() {
         if let Some(r) = rewrite_rel(old, new, &n.rel) {
@@ -1852,9 +1875,12 @@ fn move_item(st: &mut AppState, rel: &str, dest: &str) {
     if !can_move(&st.notes.entries, rel, dest) {
         return;
     }
+    // Save without renaming first, so the move still finds its source.
+    let before = st.open_note.as_ref().map(|n| n.saved_hash);
     if st.open_note.as_ref().is_some_and(|n| n.rel == rel || is_within(&n.rel, rel)) && !st.flush_note() {
         return;
     }
+    let saved_changes = st.open_note.as_ref().map(|n| n.saved_hash) != before;
     match st.notes.move_to(rel, dest) {
         Ok(new_rel) => {
             path_changed(st, rel, &new_rel);
@@ -1862,6 +1888,10 @@ fn move_item(st: &mut AppState, rel: &str, dest: &str) {
             st.notes_ui.scroll_to = Some(new_rel);
         }
         Err(e) => st.toast_err(format!("Could not move \u{201c}{}\u{201d}: {e}", display_name(rel))),
+    }
+    // The saved text may give the note a new automatic name (at its new path).
+    if saved_changes {
+        follow_first_line(st);
     }
 }
 
@@ -1887,6 +1917,7 @@ fn restore(st: &mut AppState, trash_name: &str) {
     st.notes_ui.trash = None;
     match st.notes.restore(trash_name) {
         Ok(rel) => {
+            relocate_auto_names(st, &format!("{}/{trash_name}", super::store::TRASH_DIR), Some(&rel));
             st.toast_ok(format!("Restored \u{201c}{}\u{201d}", display_name(&rel)));
             if is_dir(&st.notes.entries, &rel) {
                 reveal_folder(&mut st.notes_ui, &rel);
@@ -1930,8 +1961,11 @@ fn handle_link(ui: &egui::Ui, st: &mut AppState, raw: &str) {
         return;
     }
 
-    if let Some(rel) = resolve_note_link(&target, &st.notes.entries, &cur_rel) {
-        if open_note(st, &rel) {
+    if let Some(rel) = resolve_link_note(st, &target, &cur_rel) {
+        if is_within(&rel, super::store::TRASH_DIR) {
+            // Not a missing note: don't create a blank one in its place.
+            st.toast(format!("\u{201c}{}\u{201d} is in the trash. Restore it to follow this link.", link_stem(&target.path)));
+        } else if open_note(st, &rel) {
             if let Some(anchor) = target.anchor.as_deref() {
                 jump_to_anchor(st, anchor);
             }
@@ -1969,7 +2003,7 @@ fn handle_link(ui: &egui::Ui, st: &mut AppState, raw: &str) {
         st.toast_err(format!("Can't open the link \u{201c}{}\u{201d}", raw.trim()));
         return;
     };
-    if let Some(rel) = new_note(st, folder.as_deref(), &name, "", TitleFocus::None) {
+    if let Some(rel) = new_note(st, folder.as_deref(), NewName::Fixed(&name), "", Caret::Start) {
         st.toast_ok(format!("Created \u{201c}{}\u{201d}", display_name(&rel)));
     }
 }
@@ -2193,10 +2227,11 @@ fn visible_rows(entries: &[NoteEntry], expanded: &HashSet<String>, filter: Optio
 /// Filter: notes whose name contains `needle_lower`, plus their ancestor
 /// folders (so the matches stay in context).
 pub fn filter_mask(entries: &[NoteEntry], needle_lower: &str) -> Vec<bool> {
+    let needle_lower = super::store::display_name(needle_lower);
     let mut mask = vec![false; entries.len()];
     let mut keep: HashSet<&str> = HashSet::new();
     for (i, e) in entries.iter().enumerate() {
-        if !e.is_dir && contains_ci(&e.name, needle_lower) {
+        if !e.is_dir && contains_ci(&e.name, &needle_lower) {
             mask[i] = true;
             keep.extend(ancestors(&e.rel));
         }
@@ -2213,32 +2248,20 @@ pub fn filter_mask(entries: &[NoteEntry], needle_lower: &str) -> Vec<bool> {
 
 /// Indices of the `n` most recently modified notes, newest first.
 fn recent_notes(entries: &[NoteEntry], n: usize) -> Vec<usize> {
-    let mut v: Vec<(usize, SystemTime)> =
-        entries.iter().enumerate().filter(|(_, e)| !e.is_dir).filter_map(|(i, e)| e.modified.map(|m| (i, m))).collect();
-    v.sort_by(|a, b| b.1.cmp(&a.1));
-    v.truncate(n);
-    v.into_iter().map(|(i, _)| i).collect()
-}
-
-/// (notebook entry index, number of notes inside it, at any depth).
-fn notebook_counts(entries: &[NoteEntry]) -> Vec<(usize, usize)> {
-    let mut out: Vec<(usize, usize)> = Vec::new();
-    for (i, e) in entries.iter().enumerate() {
-        if e.depth == 0 {
-            if e.is_dir {
-                out.push((i, 0));
-            }
+    // Keep only the visible rows. Equal timestamps retain the notebook tree order.
+    let mut recent: Vec<usize> = Vec::with_capacity(n.min(entries.len()));
+    for (i, entry) in entries.iter().enumerate() {
+        if entry.is_dir || entry.modified.is_none() { continue; }
+        if recent.len() == n && recent.last().is_some_and(|&j| entries[j].modified >= entry.modified) {
             continue;
         }
-        if !e.is_dir {
-            if let Some(last) = out.last_mut() {
-                if entries.get(last.0).is_some_and(|nb| is_within(&e.rel, &nb.rel)) {
-                    last.1 += 1;
-                }
-            }
+        let slot = recent.partition_point(|&j| entries[j].modified >= entry.modified);
+        if slot < n {
+            if recent.len() == n { recent.pop(); }
+            recent.insert(slot, i);
         }
     }
-    out
+    recent
 }
 
 /// "just now", "5 min ago", "3 h ago", "yesterday", "4 days ago", or `None`
@@ -2271,6 +2294,204 @@ fn ago_naive(t: NaiveDateTime, now: NaiveDateTime) -> String {
 /// When a trash item was deleted, from its `YYYYmmdd-HHMMSS name` prefix.
 fn trash_deleted_at(name: &str) -> Option<NaiveDateTime> {
     NaiveDateTime::parse_from_str(name.get(..15)?, "%Y%m%d-%H%M%S").ok()
+}
+
+/// Called after saving changed text, and on Save while an earlier filename
+/// update failed. Only notes explicitly created with an automatic name
+/// participate. The remembered base also distinguishes a collision suffix
+/// from a number that was part of the first line.
+pub(crate) fn follow_first_line(st: &mut AppState) {
+    let Some(note) = st.open_note.as_ref() else { return };
+    let key = super::path_key(&note.rel).into_owned();
+    let Some(record) = st.store.auto_note_names.get_mut(&key) else {
+        st.notes_ui.rename_pending.remove(&note.rel);
+        return;
+    };
+    // Magnetite just saved this content: it identifies the note from now on.
+    if record.hash != Some(note.saved_hash) {
+        record.hash = Some(note.saved_hash);
+        st.store.dirty = true;
+    }
+    let previous = record.base.clone();
+    // An in-progress explicit rename takes precedence over idle autosave.
+    // The automatic name is applied on a later Save if the draft is dropped.
+    if st.notes_ui.title_for.as_ref() == Some(&note.rel) && st.notes_ui.title_buf != note.title() {
+        st.notes_ui.rename_pending.insert(note.rel.clone());
+        return;
+    }
+    let Some(name) = name_from_text(&note.text).filter(|name| !super::same_spelling(&previous, name)) else {
+        st.notes_ui.rename_pending.remove(&note.rel);
+        return;
+    };
+    let old = note.rel.clone();
+    let hash = note.saved_hash;
+    // A name that another note's old links still point to stays reserved for
+    // that note; the note itself can take back a name it had before.
+    let aliases = &st.store.note_aliases;
+    // Old names match the way links do (caselessly), so "draft" can't take
+    // the links of a note that was "Draft".
+    let reserved = |target: &str| {
+        aliases
+            .keys()
+            .filter(|key| eq_ci(key, target))
+            .filter_map(|key| alias_chain_end(aliases, key))
+            .any(|owner| super::path_key(owner) != super::path_key(&old))
+    };
+    match st.notes.rename_from_line(&old, &name, reserved) {
+        Ok(new_rel) => {
+            st.notes_ui.rename_pending.remove(&old);
+            // The note lives at this name again: links to it need no alias.
+            st.store.note_aliases.remove(super::path_key(&new_rel).as_ref());
+            path_changed(st, &old, &new_rel);
+            st.store.auto_note_names.insert(super::path_key(&new_rel).into_owned(), crate::model::AutoName::new(name, Some(hash)));
+            // Links that name the old file keep opening the note.
+            st.store.note_aliases.insert(super::path_key(&old).into_owned(), new_rel);
+            st.store.dirty = true;
+        }
+        Err(e) => {
+            // Retried on the next Save, even without another edit.
+            st.notes_ui.rename_pending.insert(old);
+            st.toast_err(format!("Note saved. Could not update its filename: {e}. Save again to retry."));
+        }
+    }
+}
+
+/// The open note was just written: its automatic-name record now identifies
+/// this content, whatever happens to the file next (move, trash, rename).
+pub(crate) fn note_saved(st: &mut AppState) {
+    let Some(note) = st.open_note.as_ref() else { return };
+    if let Some(record) = st.store.auto_note_names.get_mut(super::path_key(&note.rel).as_ref()) {
+        if record.hash != Some(note.saved_hash) {
+            record.hash = Some(note.saved_hash);
+            st.store.dirty = true;
+        }
+    }
+}
+
+/// An earlier filename update of the open note failed and should be retried.
+pub(crate) fn rename_pending(st: &AppState) -> bool {
+    st.open_note.as_ref().is_some_and(|n| st.notes_ui.rename_pending.contains(&n.rel))
+}
+
+/// Check the open note's automatic-name record against the note just read
+/// from disk. A record made for other content belongs to a different file
+/// that once had this path (e.g. moved away by a sync tool), so it is dropped
+/// rather than letting a first-line edit rename an unrelated note.
+pub(crate) fn check_auto_name(st: &mut AppState) {
+    let Some(note) = st.open_note.as_ref() else { return };
+    let key = super::path_key(&note.rel);
+    let Some(record) = st.store.auto_note_names.get_mut(key.as_ref()) else { return };
+    match record.hash {
+        Some(hash) if hash == note.saved_hash => return,
+        Some(_) => {
+            st.store.auto_note_names.remove(key.as_ref());
+        }
+        // A record from an earlier build: adopt the note as it is now.
+        None => record.hash = Some(note.saved_hash),
+    }
+    st.store.dirty = true;
+}
+
+/// Where the alias for `rel` finally points, following later renames.
+fn alias_chain_end<'a>(aliases: &'a std::collections::BTreeMap<String, String>, rel: &str) -> Option<&'a String> {
+    let mut target = aliases.get(super::path_key(rel).as_ref())?;
+    for _ in 0..16 {
+        match aliases.get(super::path_key(target).as_ref()) {
+            Some(next) if next != target => target = next,
+            _ => break,
+        }
+    }
+    Some(target)
+}
+
+/// The note a link reaches through the old name of an automatically renamed
+/// note, following later renames. `None` when no alias leads to a note. A
+/// note that is in the trash is returned with its trash path.
+/// The note a link opens: live notes and old names of renamed notes, exact
+/// paths before names. A note in the trash is returned with its trash path.
+fn resolve_link_note(st: &AppState, t: &LinkTarget, cur_rel: &str) -> Option<String> {
+    resolve_note_path(t, &st.notes.entries, cur_rel)
+        .or_else(|| alias_target(st, t, cur_rel, false))
+        .or_else(|| resolve_note_name(t, &st.notes.entries, cur_rel))
+        .or_else(|| alias_target(st, t, cur_rel, true))
+}
+
+/// With `by_name`, the old name may match anywhere (preferring the current
+/// notebook); otherwise only the link's own path matches.
+fn alias_target(st: &AppState, t: &LinkTarget, cur_rel: &str, by_name: bool) -> Option<String> {
+    let aliases = &st.store.note_aliases;
+    if aliases.is_empty() || t.path.is_empty() {
+        return None;
+    }
+    let file = with_md(&t.path);
+    let cands = [if t.root { None } else { join_rel(parent_rel(cur_rel), &file) }, join_rel("", &file)];
+    let stem = link_stem(&t.path);
+    let nb = notebook_of(cur_rel);
+    // An exact old path first, then one that differs only in letter case.
+    let by_path = cands
+        .iter()
+        .flatten()
+        .find_map(|c| aliases.get_key_value(super::path_key(c).as_ref()))
+        .or_else(|| cands.iter().flatten().find_map(|c| aliases.iter().find(|(old, _)| eq_ci(old, c))));
+    let by_name_match = || {
+        // Names match as for live notes, also in their file-name-safe form.
+        let safe = sanitize_component(stem).filter(|s| s != stem);
+        let named = |old: &&String| {
+            !stem.is_empty() && (eq_ci(display_name(old), stem) || safe.as_deref().is_some_and(|s| eq_ci(display_name(old), s)))
+        };
+        let mut matches = aliases.iter().filter(|(old, _)| named(old));
+        let all: Vec<_> = matches.by_ref().collect();
+        all.iter().find(|(old, _)| !nb.is_empty() && notebook_of(old) == nb).or(all.first()).copied()
+    };
+    let (_, mut rel) = if by_name { by_name_match()? } else { by_path? };
+    for _ in 0..16 {
+        let key = super::path_key(rel);
+        if let Some(e) = st.notes.entries.iter().find(|e| !e.is_dir && super::path_key(&e.rel) == key) {
+            return Some(e.rel.clone());
+        }
+        if is_within(rel, super::store::TRASH_DIR) {
+            return Some(rel.clone());
+        }
+        rel = aliases.get(key.as_ref())?;
+    }
+    None
+}
+
+/// The file name a note gets from its first line: that line's text without
+/// Markdown markup, shortened at a word boundary. `None` when the first line
+/// has no usable text (the note then keeps its name).
+pub fn name_from_text(text: &str) -> Option<String> {
+    use crate::notes::markdown::{heading_title, paragraph_style, Block};
+    let mut lines = text.lines();
+    if text.starts_with("---\n") || text.starts_with("---\r\n") {
+        lines.next(); // YAML front matter
+        lines.by_ref().find(|l| l.trim_end() == "---")?;
+    }
+    let line = lines.map(str::trim).find(|l| !l.is_empty())?;
+    if crate::notes::markdown::is_fence_line(line) {
+        return None;
+    }
+    let b = paragraph_style(line);
+    let body = line.get(b.indent + b.prefix..).unwrap_or("");
+    let body = match b.kind {
+        Block::Heading(_) => heading_title(body)?,
+        Block::Rule | Block::Table => return None,
+        _ => body,
+    };
+    let plain: String = super::markdown::visible_inline(body).chars().filter(|c| !matches!(c, '?' | '*' | '"' | '<' | '>' | '|')).collect();
+    let plain = plain.replace(": ", " - ");
+    let plain = plain.trim().trim_end_matches(['.', ',', ';', ':', '!']).trim_end();
+    sanitize_component(shorten(plain, AUTO_NAME_CHARS))
+}
+
+/// `s` cut to at most `max` characters, preferably at a word boundary.
+fn shorten(s: &str, max: usize) -> &str {
+    let Some((cut, _)) = s.char_indices().nth(max) else { return s };
+    let head = &s[..cut];
+    match head.rfind(char::is_whitespace) {
+        Some(i) if i >= cut / 2 => head[..i].trim_end(),
+        _ => head,
+    }
 }
 
 /// If the first line of `text` is `# {old_title}`, return the text with that
@@ -2510,7 +2731,14 @@ fn is_file_link(path: &str) -> bool {
 /// the notes root (exact, then case-insensitive), then by note name
 /// anywhere (preferring the current notebook). Names are also compared in
 /// their file-name-safe form, so `[[Week 1: Intro]]` finds `Week 1- Intro.md`.
+#[cfg(test)]
 pub fn resolve_note_link(t: &LinkTarget, entries: &[NoteEntry], cur_rel: &str) -> Option<String> {
+    resolve_note_path(t, entries, cur_rel).or_else(|| resolve_note_name(t, entries, cur_rel))
+}
+
+/// A note at the link's path: relative, then from the root; exact, then
+/// case-insensitive.
+fn resolve_note_path(t: &LinkTarget, entries: &[NoteEntry], cur_rel: &str) -> Option<String> {
     if t.path.is_empty() {
         return None;
     }
@@ -2527,6 +2755,12 @@ pub fn resolve_note_link(t: &LinkTarget, entries: &[NoteEntry], cur_rel: &str) -
             return Some(e.rel.clone());
         }
     }
+    None
+}
+
+/// A note with the link's name anywhere, preferring the current notebook.
+fn resolve_note_name(t: &LinkTarget, entries: &[NoteEntry], cur_rel: &str) -> Option<String> {
+    let notes = || entries.iter().filter(|e| !e.is_dir);
     let stem = link_stem(&t.path);
     if stem.is_empty() {
         return None;
@@ -2788,9 +3022,8 @@ mod tests {
     }
 
     #[test]
-    fn counts_and_recent() {
+    fn most_recent_notes_ignore_folders_and_respect_limit() {
         let mut t = tree();
-        assert_eq!(notebook_counts(&t), [(0, 3), (5, 1), (7, 1)]);
         let base = SystemTime::UNIX_EPOCH + Duration::from_secs(1_000_000);
         t[2].modified = Some(base + Duration::from_secs(5));
         t[8].modified = Some(base + Duration::from_secs(10));
@@ -2798,6 +3031,9 @@ mod tests {
         t[0].modified = Some(base + Duration::from_secs(99)); // folders are ignored
         assert_eq!(recent_notes(&t, 12), [8, 2, 9]);
         assert_eq!(recent_notes(&t, 2), [8, 2]);
+        t[9].modified = t[8].modified;
+        assert_eq!(recent_notes(&t, 2), [8, 9]);
+        assert!(recent_notes(&t, 0).is_empty());
     }
 
     #[test]
@@ -3131,6 +3367,17 @@ mod tests {
         assert_eq!(open_rel(&st), "Notes/Recursion.md");
         assert!(st.open_note.as_ref().is_some_and(|n| n.text.starts_with("# Recursion\n")));
 
+        // Disabling the outline from the note header persists the preference
+        // and releases the headings. A Settings change brings it back live.
+        st.settings_dirty = false;
+        run(&mut st, vec![Action::ToggleOutline], 1280.0);
+        assert!(!st.settings.editor_show_outline && st.settings_dirty);
+        run(&mut st, vec![], 1280.0);
+        assert!(st.notes_ui.outline.items.is_empty());
+        st.settings.editor_show_outline = true;
+        run(&mut st, vec![], 1280.0);
+        assert!(st.notes_ui.outline.items.iter().any(|(_, title, _)| title == "Recursion"));
+
         // Daily note lists tasks due today; opening it again reuses the file.
         let inbox = st.store.inbox_id();
         let id = st.store.add_task(inbox, "Essay");
@@ -3147,7 +3394,7 @@ mod tests {
         assert!(!st.notes.exists(&format!("Daily/{} 2.md", today.format("%Y-%m-%d"))));
 
         // New notebook and section through the inline prompt.
-        run(&mut st, vec![Action::PromptNotebook { in_sidebar: true }], 1280.0);
+        run(&mut st, vec![Action::PromptNotebook], 1280.0);
         if let Some(nf) = st.notes_ui.new_folder.as_mut() {
             nf.buf = "CS 101".into();
         }
@@ -3264,6 +3511,258 @@ mod tests {
         let rel = "Geology/Re\u{301}vision.md";
         let entries = vec![note(rel)];
         assert_eq!(resolve_note_link(&parse_link("[[Révision]]"), &entries, "Geology/Index.md").as_deref(), Some(rel));
+    }
+
+    #[test]
+    fn first_line_names_use_rendered_markdown_and_safe_file_components() {
+        let cases = [
+            ("## **Cell** _division_ ###\nbody", Some("Cell division")),
+            ("---\r\ncourse: Bio\r\n---\r\n\r\n- [x] [[Course/Atoms|Atoms]] and [ions](notes.md)", Some("Atoms and ions")),
+            ("1. `parse_name`: 今日 / mañana!", Some("parse_name - 今日 - mañana")),
+            ("####", None),
+            ("\n  \n", None),
+            ("---\nmissing closing delimiter", None),
+            ("```rust\nfn main() {}", None),
+            ("| A | B |", None),
+            ("NUL", Some("_NUL")),
+        ];
+        for (source, expected) in cases {
+            assert_eq!(name_from_text(source).as_deref(), expected, "{source:?}");
+        }
+        let long = "生".repeat(80);
+        let name = name_from_text(&long).unwrap();
+        assert!(name.len() <= 120 && long.starts_with(&name));
+    }
+
+    #[test]
+    fn automatic_names_persist_and_manual_and_legacy_names_stay_fixed() {
+        let root = std::env::temp_dir().join(format!("magnetite-auto-name-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let state = || AppState::new(crate::storage::Storage::new(root.clone()));
+        let mut st = state();
+        let initial = new_note(&mut st, None, NewName::FirstLine(UNTITLED), "", Caret::Start).unwrap();
+        assert_eq!(st.open_note.as_ref().unwrap().text, "");
+        assert!(!editor::is_reading(&st.editor));
+        let edit = |st: &mut AppState, text: &str| {
+            let n = st.open_note.as_mut().unwrap();
+            n.text = text.to_owned();
+            n.last_edit = Some(Instant::now());
+        };
+
+        let original = "Notes/Cell division.md";
+        st.notes.write(original, "# Cell division").unwrap();
+        create_task_from_note(&mut st, &initial);
+        edit(&mut st, "# Cell division\nFirst draft");
+        assert!(st.save_all());
+        assert_eq!(st.open_note.as_ref().unwrap().rel, "Notes/Cell division 2.md");
+        assert_eq!(st.notes.read(original).unwrap(), "# Cell division");
+        let mut st = state();
+        let linked = st.store.tasks[0].note.clone().unwrap();
+        assert_eq!(linked, "Notes/Cell division 2.md");
+        assert!(st.open_note(&linked));
+
+        // Another note with the same first line does not claim this note's
+        // unique suffix. Moving away flushes and renames the one being edited.
+        edit(&mut st, "# Mitosis");
+        assert!(st.open_note(original));
+        assert!(st.notes.exists("Notes/Mitosis.md"));
+        edit(&mut st, "# Different");
+        assert!(st.save_all());
+        assert_eq!(st.open_note.as_ref().unwrap().rel, original);
+
+        assert!(st.open_note("Notes/Mitosis.md"));
+        sync_open_note(&mut st);
+        st.notes_ui.title_buf = "My lecture".into();
+        commit_title(&mut st);
+        assert_eq!(st.open_note.as_ref().unwrap().text, "# My lecture");
+        assert!(st.save_all());
+        let mut st = state();
+        assert!(st.open_note("Notes/My lecture.md"));
+        edit(&mut st, "Editing a manually named note");
+        assert!(st.save_all());
+        assert_eq!(st.open_note.as_ref().unwrap().rel, "Notes/My lecture.md");
+        assert!(st.store.auto_note_names.is_empty());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn first_line_collisions_keep_unicode_suffixes_and_folder_moves_keep_ownership() {
+        let root = std::env::temp_dir().join(format!("magnetite-auto-name-move-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let mut st = AppState::new(crate::storage::Storage::new(root.clone()));
+        let folder = st.notes.create_dir("", "Math").unwrap();
+        let rel = new_note(&mut st, Some(&folder), NewName::FirstLine(UNTITLED), "", Caret::Start).unwrap();
+        let long = "生".repeat(40);
+        st.notes.create_note(&folder, &long, "Existing").unwrap();
+        st.open_note.as_mut().unwrap().text = long;
+        assert!(st.save_open_note());
+        let collision = st.open_note.as_ref().unwrap().rel.clone();
+        assert_ne!(collision, rel);
+        assert!(collision.ends_with(" 2.md"));
+
+        let moved = st.notes.rename(&folder, "Biology").unwrap();
+        path_changed(&mut st, &folder, &moved);
+        st.open_note.as_mut().unwrap().text = "Genetics 101".into();
+        assert!(st.save_open_note());
+        st.open_note.as_mut().unwrap().text = "Genetics".into();
+        assert!(st.save_open_note());
+        assert_eq!(st.open_note.as_ref().unwrap().rel, "Biology/Genetics.md");
+
+        st.notes_ui.rename = Some(Rename {
+            rel: "Biology/Genetics.md".into(), orig: "Genetics".into(), buf: "Lab".into(), focus: false,
+        });
+        commit_rename(&mut st);
+        st.open_note.as_mut().unwrap().text = "Editing again".into();
+        assert!(st.save_all());
+        assert_eq!(st.open_note.as_ref().unwrap().rel, "Biology/Lab.md");
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    fn alias_lookup(st: &AppState, raw: &str, cur: &str) -> Option<String> {
+        let t = parse_link(raw);
+        alias_target(st, &t, cur, false).or_else(|| alias_target(st, &t, cur, true))
+    }
+
+    #[test]
+    fn automatic_names_follow_their_file_links_and_moves() {
+        let root = std::env::temp_dir().join(format!("magnetite-auto-name-identity-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let mut st = AppState::new(crate::storage::Storage::new(root.clone()));
+        let folder = st.notes.create_dir("", "Bio").unwrap();
+        new_note(&mut st, Some(&folder), NewName::FirstLine(UNTITLED), "", Caret::Start).unwrap();
+        st.open_note.as_mut().unwrap().text = "Draft".into();
+        assert!(st.save_open_note());
+        assert_eq!(st.open_note.as_ref().unwrap().rel, "Bio/Draft.md");
+        st.open_note.as_mut().unwrap().text = "Final".into();
+        assert!(st.save_open_note());
+        let final_rel = "Bio/Final.md";
+        assert_eq!(st.open_note.as_ref().unwrap().rel, final_rel);
+
+        // [[Draft]] and [[Untitled]] still open the renamed note.
+        assert_eq!(alias_lookup(&st, "Draft", "Bio/Index.md").as_deref(), Some(final_rel));
+        assert_eq!(alias_lookup(&st, UNTITLED, "Bio/Index.md").as_deref(), Some(final_rel));
+
+        // A dirty note moved to another folder gets its automatic name there.
+        let dest = st.notes.create_dir("", "Archive").unwrap();
+        st.open_note.as_mut().unwrap().text = "Summary".into();
+        move_item(&mut st, final_rel, &dest);
+        assert_eq!(st.open_note.as_ref().unwrap().rel, "Archive/Summary.md");
+        assert_eq!(alias_lookup(&st, "Draft", "Bio/Index.md").as_deref(), Some("Archive/Summary.md"));
+
+        // Trash and restore keep [[Draft]] on the original note, even when a
+        // replacement took its name meanwhile.
+        st.notes_ui.trash = None;
+        let trashed = st.notes.trash("Archive/Summary.md").unwrap();
+        relocate_auto_names(&mut st, "Archive/Summary.md", Some(&trashed));
+        st.open_note = None;
+        st.notes.write("Archive/Summary.md", "replacement").unwrap();
+        st.notes.scan();
+        restore(&mut st, trashed.rsplit('/').next().unwrap());
+        assert_eq!(alias_lookup(&st, "Draft", "Bio/Index.md").as_deref(), Some("Archive/Summary 2.md"));
+        st.notes.trash("Archive/Summary.md").unwrap();
+        st.notes.rename("Archive/Summary 2.md", "Summary").unwrap();
+        path_changed(&mut st, "Archive/Summary 2.md", "Archive/Summary.md");
+        assert!(st.open_note("Archive/Summary.md"));
+
+        // A sync tool moves the note away and another file takes its path:
+        // editing that file's first line must not rename it.
+        st.open_note = None;
+        std::fs::rename(root.join("notes/Archive/Summary.md"), root.join("notes/Moved.md")).unwrap();
+        st.notes.write("Archive/Summary.md", "Someone else's summary").unwrap();
+        st.notes.scan();
+        assert!(st.open_note("Archive/Summary.md"));
+        st.open_note.as_mut().unwrap().text = "Unrelated".into();
+        assert!(st.save_open_note());
+        assert_eq!(st.open_note.as_ref().unwrap().rel, "Archive/Summary.md");
+        assert!(st.store.auto_note_names.is_empty());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn old_names_stay_with_their_note_until_it_takes_them_back() {
+        let root = std::env::temp_dir().join(format!("magnetite-auto-name-reserve-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let mut st = AppState::new(crate::storage::Storage::new(root.clone()));
+        let folder = st.notes.create_dir("", "Hist").unwrap();
+        let write = |st: &mut AppState, text: &str| {
+            st.open_note.as_mut().unwrap().text = text.into();
+            assert!(st.save_open_note());
+            st.open_note.as_ref().unwrap().rel.clone()
+        };
+        new_note(&mut st, Some(&folder), NewName::FirstLine(UNTITLED), "", Caret::Start).unwrap();
+        assert_eq!(write(&mut st, "Draft"), "Hist/Draft.md");
+        let first = write(&mut st, "Final");
+        assert_eq!(first, "Hist/Final.md");
+
+        // Another note named "Draft" doesn't take the name [[Draft]] links use.
+        new_note(&mut st, Some(&folder), NewName::FirstLine(UNTITLED), "", Caret::Start).unwrap();
+        assert_eq!(write(&mut st, "Draft"), "Hist/Draft 2.md");
+        assert_eq!(write(&mut st, "draft"), "Hist/draft 2.md", "old names are reserved caselessly");
+        assert_eq!(alias_lookup(&st, "Draft", "Hist/Index.md").as_deref(), Some(first.as_str()));
+
+        // The first note can take its old name back.
+        assert!(st.open_note(&first));
+        assert_eq!(write(&mut st, "Draft"), "Hist/Draft.md");
+
+        // A link to a note in the trash doesn't create a blank note.
+        st.open_note = None;
+        let trashed = st.notes.trash("Hist/Draft.md").unwrap();
+        relocate_auto_names(&mut st, "Hist/Draft.md", Some(&trashed));
+        assert_eq!(alias_lookup(&st, "Final", "Hist/Index.md").as_deref(), Some(trashed.as_str()));
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn an_old_path_link_beats_a_live_note_with_the_same_name_elsewhere() {
+        let root = std::env::temp_dir().join(format!("magnetite-alias-order-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let mut st = AppState::new(crate::storage::Storage::new(root.clone()));
+        let bio = st.notes.create_dir("", "Bio").unwrap();
+        let chem = st.notes.create_dir("", "Chem").unwrap();
+        st.notes.create_note(&chem, "Draft", "unrelated").unwrap();
+        new_note(&mut st, Some(&bio), NewName::FirstLine(UNTITLED), "", Caret::Start).unwrap();
+        st.open_note.as_mut().unwrap().text = "Draft".into();
+        assert!(st.save_open_note());
+        st.open_note.as_mut().unwrap().text = "Final".into();
+        assert!(st.save_open_note());
+        // [[Bio/Draft]] names the renamed note's old path exactly.
+        let link = parse_link("Bio/Draft");
+        assert_eq!(resolve_link_note(&st, &link, "Index.md").as_deref(), Some("Bio/Final.md"));
+        // A bare name still prefers a live note.
+        assert_eq!(resolve_link_note(&st, &parse_link("Draft"), "Chem/Index.md").as_deref(), Some("Chem/Draft.md"));
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_failed_filename_update_is_retried_on_the_next_save() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = std::env::temp_dir().join(format!("magnetite-auto-name-retry-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let mut st = AppState::new(crate::storage::Storage::new(root.clone()));
+        let folder = st.notes.create_dir("", "Chem").unwrap();
+        new_note(&mut st, Some(&folder), NewName::FirstLine(UNTITLED), "", Caret::Start).unwrap();
+        let dir = root.join("notes/Chem");
+        let rel = st.open_note.as_ref().unwrap().rel.clone();
+        // The text reaches disk, then the filename update fails.
+        st.open_note.as_mut().unwrap().text = "Titration".into();
+        assert!(st.flush_note());
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o555)).unwrap();
+        if std::fs::write(dir.join("probe"), "").is_ok() {
+            // Permissions are not enforced (e.g. running as root): nothing to test.
+            std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+            std::fs::remove_dir_all(root).unwrap();
+            return;
+        }
+        follow_first_line(&mut st);
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(st.open_note.as_ref().unwrap().rel, rel);
+        assert!(rename_pending(&st));
+        // Save again without another edit: the update is retried.
+        assert!(st.save_open_note());
+        assert_eq!(st.open_note.as_ref().unwrap().rel, "Chem/Titration.md");
+        assert!(!rename_pending(&st));
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

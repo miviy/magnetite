@@ -79,7 +79,7 @@ const WEEKEND_MASK: u8 = 0b110_0000;
 /// Stable id of the quick-add text field.
 const QUICK_ADD_ID: &str = "tempo.quick_add";
 
-const HINT: &str = "Add a task \u{2014} try: Essay draft fri 5pm !high #english every week";
+const HINT: &str = "Add a task…";
 
 // ===========================================================================
 // Tokenizer
@@ -1562,7 +1562,7 @@ pub fn apply(st: &mut AppState, parsed: Parsed) -> Id {
     let list_name = st.store.list(list).map(|l| l.name.as_str()).unwrap_or("Inbox");
     let mut msg = format!("Added to {list_name}");
     if let Some(d) = due {
-        msg.push_str(" \u{b7} due ");
+        msg.push_str(", due ");
         msg.push_str(&widgets::friendly_date(d, today));
         if let Some(tm) = due_time {
             msg.push(' ');
@@ -1570,10 +1570,10 @@ pub fn apply(st: &mut AppState, parsed: Parsed) -> Id {
         }
     }
     if repeats {
-        msg.push_str(" \u{b7} repeats");
+        msg.push_str(", repeats");
     }
     match missing_list {
-        Some(name) => st.toast(format!("No list matches \u{201c}{name}\u{201d} \u{b7} {msg}")),
+        Some(name) => st.toast(format!("No list matches \u{201c}{name}\u{201d}. {msg}")),
         None => st.toast_ok(msg),
     }
     id
@@ -1640,7 +1640,7 @@ pub fn quick_add_bar(ui: &mut egui::Ui, st: &mut AppState) {
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
             ui.menu_button(RichText::new(" ? ").strong(), syntax_help)
                 .response
-                .on_hover_text("Quick-add syntax: dates, times, #tags, @lists, priorities, repeats…");
+                .on_hover_text("Examples for dates, tags and repeating tasks");
             let can_add = !st.quick_add_text.trim().is_empty();
             if ui.add_enabled(can_add, egui::Button::new("Add")).on_hover_text("Add task (Enter)").clicked() {
                 add_clicked = true;

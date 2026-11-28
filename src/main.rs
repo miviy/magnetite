@@ -7,6 +7,7 @@
 #![cfg_attr(all(not(debug_assertions), windows), windows_subsystem = "windows")]
 
 mod app;
+mod icons;
 mod model;
 mod notes;
 mod palette;
@@ -170,14 +171,11 @@ mod macos_quit {
         // object argument and an NSUInteger result (Q on 64-bit macOS).
         // Add only the missing callback; winit keeps its delegate and methods.
         let installed = unsafe {
-            let callback: extern "C-unwind" fn(&AnyObject, Sel, &NSApplication) -> NSApplicationTerminateReply =
-                should_terminate;
+            type QuitCallback = extern "C-unwind" fn(&AnyObject, Sel, &NSApplication) -> NSApplicationTerminateReply;
             ffi::class_addMethod(
                 std::ptr::from_ref(class).cast_mut(),
                 selector,
-                std::mem::transmute::<extern "C-unwind" fn(&AnyObject, Sel, &NSApplication) -> NSApplicationTerminateReply, Imp>(
-                    callback,
-                ),
+                std::mem::transmute::<QuitCallback, Imp>(should_terminate),
                 c"Q@:@".as_ptr(),
             )
         };

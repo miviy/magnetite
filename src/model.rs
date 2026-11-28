@@ -433,6 +433,49 @@ pub enum ThemeChoice {
     System,
 }
 
+/// Built-in smart lists.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+pub enum Smart {
+    /// Due today or overdue (and not deferred).
+    #[default]
+    Today,
+    /// Due within the next 7 days.
+    Upcoming,
+    /// Everything not done.
+    All,
+    /// Important or high priority.
+    Important,
+    /// No due date.
+    Someday,
+    /// Completed tasks.
+    Completed,
+}
+
+impl Smart {
+    pub const ALL: [Smart; 6] =
+        [Smart::Today, Smart::Upcoming, Smart::All, Smart::Important, Smart::Someday, Smart::Completed];
+    pub fn label(self) -> &'static str {
+        match self {
+            Smart::Today => "Today",
+            Smart::Upcoming => "Next 7 days",
+            Smart::All => "All tasks",
+            Smart::Important => "Important",
+            Smart::Someday => "Someday",
+            Smart::Completed => "Completed",
+        }
+    }
+    pub fn icon(self) -> &'static str {
+        match self {
+            Smart::Today => "☀",
+            Smart::Upcoming => "📅",
+            Smart::All => "☰",
+            Smart::Important => "★",
+            Smart::Someday => "☁",
+            Smart::Completed => "✔",
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub enum SortBy {
     #[default]
@@ -456,14 +499,23 @@ impl SortBy {
     }
 }
 
+pub const TOOLTIP_DELAY_MS: std::ops::RangeInclusive<u16> = 100..=3000;
+pub const MAX_REMINDER_SNOOZE_MIN: u32 = 24 * 60;
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
     pub theme: ThemeChoice,
     /// UI zoom factor (1.0 = 100%).
     pub zoom: f32,
+    pub tool_tips: bool,
+    pub tooltip_delay_ms: u16,
     pub view: ViewMode,
     pub sort: SortBy,
+    /// Smart list selected when the app starts.
+    pub startup_list: Smart,
+    pub compact_task_rows: bool,
+    pub show_task_tags: bool,
     pub show_completed: bool,
     pub week_starts_monday: bool,
     /// A task with no explicit urgency counts as urgent when due within N days.
@@ -474,10 +526,18 @@ pub struct Settings {
     pub notifications: bool,
     /// Default reminder offset in minutes before a timed due date (quick add).
     pub default_reminder_min: Option<u32>,
+    /// Length of the first snooze option on a reminder alert.
+    pub reminder_snooze_min: u32,
+    pub pomodoro_auto_start_breaks: bool,
+    pub pomodoro_auto_start_focus: bool,
     pub pomodoro_work_min: u32,
     pub pomodoro_short_break_min: u32,
     pub pomodoro_long_break_min: u32,
     pub pomodoro_long_every: u32,
+    pub editor_show_toolbar: bool,
+    pub editor_show_word_count: bool,
+    pub editor_continue_lists: bool,
+    pub editor_show_outline: bool,
     /// Editor body font size in points.
     pub editor_font_size: f32,
     /// Maximum width of the note text column (readability), in points.
@@ -497,18 +557,30 @@ impl Default for Settings {
         Self {
             theme: ThemeChoice::Dark,
             zoom: 1.0,
+            tool_tips: true,
+            tooltip_delay_ms: 500,
             view: ViewMode::List,
             sort: SortBy::Manual,
+            startup_list: Smart::Today,
+            compact_task_rows: false,
+            show_task_tags: true,
             show_completed: false,
             week_starts_monday: true,
             auto_urgent_days: 2,
             auto_archive_days: 30,
             notifications: true,
             default_reminder_min: None,
+            reminder_snooze_min: 10,
+            pomodoro_auto_start_breaks: true,
+            pomodoro_auto_start_focus: false,
             pomodoro_work_min: 25,
             pomodoro_short_break_min: 5,
             pomodoro_long_break_min: 15,
             pomodoro_long_every: 4,
+            editor_show_toolbar: true,
+            editor_show_word_count: true,
+            editor_continue_lists: true,
+            editor_show_outline: true,
             editor_font_size: 16.0,
             editor_max_width: 760.0,
             autosave_secs: 1.0,
@@ -524,6 +596,44 @@ impl Default for Settings {
 // ---------------------------------------------------------------------------
 
 /// All task data. Serialised as one JSON document (`tasks.json`).
+/// An automatic note name and the file it belongs to.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct AutoName {
+    /// The first-line text the filename was made from.
+    pub base: String,
+    /// Content hash of the note as Magnetite last saved or opened it. A file
+    /// with other content at the same path is not this note, so its record
+    /// is dropped instead of renaming an unrelated file.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hash: Option<u64>,
+}
+
+impl AutoName {
+    pub fn new(base: impl Into<String>, hash: Option<u64>) -> Self {
+        Self { base: base.into(), hash }
+    }
+}
+
+impl<'de> Deserialize<'de> for AutoName {
+    /// Accepts the plain base name written by earlier builds.
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(untagged)]
+        enum Repr {
+            Base(String),
+            Full {
+                base: String,
+                #[serde(default)]
+                hash: Option<u64>,
+            },
+        }
+        Ok(match Repr::deserialize(d)? {
+            Repr::Base(base) => AutoName { base, hash: None },
+            Repr::Full { base, hash } => AutoName { base, hash },
+        })
+    }
+}
+
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct TaskStore {
     #[serde(default = "one")]
@@ -534,6 +644,14 @@ pub struct TaskStore {
     pub lists: Vec<List>,
     #[serde(default)]
     pub tasks: Vec<Task>,
+    /// First-line names assigned by the editor, keyed by note path. A missing
+    /// entry means the filename belongs to the user (including older notes).
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub auto_note_names: std::collections::BTreeMap<String, AutoName>,
+    /// Where notes renamed from their first line went, keyed by their old
+    /// path, so `[[Old name]]` links keep opening the note.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub note_aliases: std::collections::BTreeMap<String, String>,
     /// Set by every mutation; cleared by the storage layer after a save.
     #[serde(skip)]
     pub dirty: bool,
