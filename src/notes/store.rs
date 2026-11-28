@@ -353,17 +353,28 @@ impl NoteStore {
 
     /// Rename a saved note to its first line, preserving existing files. Add
     /// a suffix after sanitizing the base so long Unicode names stay distinct.
-    pub(super) fn rename_from_line(&mut self, rel: &str, name: &str) -> io::Result<String> {
+    /// `reserved` marks destination paths that must be treated as taken.
+    pub(super) fn rename_from_line(&mut self, rel: &str, name: &str, reserved: impl Fn(&str) -> bool) -> io::Result<String> {
         let base = sanitize_component(name).ok_or_else(|| io::Error::other("Empty first line"))?;
-        match self.rename(rel, &base) {
-            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
-            result => return result,
+        let parent = parent_rel(rel).to_owned();
+        let target = |name: &str| {
+            let file = format!("{name}.{NOTE_EXT}");
+            if parent.is_empty() { file } else { format!("{parent}/{file}") }
+        };
+        if !reserved(&target(&base)) {
+            match self.rename(rel, &base) {
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
+                result => return result,
+            }
         }
         for i in 2..=10_000 {
             let suffix = format!(" {i}");
             let max = 120 - suffix.len();
             let prefix = &base[..base.floor_char_boundary(base.len().min(max))];
             let candidate = format!("{}{suffix}", prefix.trim_end());
+            if reserved(&target(&candidate)) {
+                continue;
+            }
             match self.rename(rel, &candidate) {
                 Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
                 result => return result,

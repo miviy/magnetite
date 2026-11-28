@@ -905,7 +905,9 @@ impl MagnetiteApp {
             }
             ConfirmAction::EmptyNoteTrash(names) => match st.notes.empty_trash(&names) {
                 Ok(n) => {
-                    for name in &names {
+                    // Forget names only for the items that are really gone.
+                    let gone: Vec<&String> = names.iter().map(|(name, _)| name).filter(|name| st.notes.trash_identity(name).is_none()).collect();
+                    for name in gone {
                         let trashed = format!("{}/{name}", crate::notes::store::TRASH_DIR);
                         crate::notes::ui::relocate_auto_names(st, &trashed, None);
                     }
