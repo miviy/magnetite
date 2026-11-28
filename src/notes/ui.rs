@@ -2319,9 +2319,14 @@ pub(crate) fn follow_first_line(st: &mut AppState) {
     // A name that another note's old links still point to stays reserved for
     // that note; the note itself can take back a name it had before.
     let aliases = &st.store.note_aliases;
-    let reserved = |target: &str| match alias_chain_end(aliases, target) {
-        Some(owner) => *owner != old,
-        None => false,
+    // Old names match the way links do (caselessly), so "draft" can't take
+    // the links of a note that was "Draft".
+    let reserved = |target: &str| {
+        aliases
+            .keys()
+            .filter(|key| eq_ci(key, target))
+            .filter_map(|key| alias_chain_end(aliases, key))
+            .any(|owner| *owner != old)
     };
     match st.notes.rename_from_line(&old, &name, reserved) {
         Ok(new_rel) => {
@@ -3674,6 +3679,7 @@ mod tests {
         // Another note named "Draft" doesn't take the name [[Draft]] links use.
         new_note(&mut st, Some(&folder), NewName::FirstLine(UNTITLED), "", Caret::Start).unwrap();
         assert_eq!(write(&mut st, "Draft"), "Hist/Draft 2.md");
+        assert_eq!(write(&mut st, "draft"), "Hist/draft 2.md", "old names are reserved caselessly");
         assert_eq!(alias_lookup(&st, "Draft", "Hist/Index.md").as_deref(), Some(first.as_str()));
 
         // The first note can take its old name back.
