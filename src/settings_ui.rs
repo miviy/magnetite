@@ -568,6 +568,8 @@ impl DataFolderEdit {
 fn apply_data_dir(ctx: &egui::Context, st: &mut AppState, text: &str) {
     let configured = match storage::configured_data_dir() {
         Ok(path) => path.unwrap_or_else(storage::default_data_dir),
+        // An undecodable pointer can be replaced; startup falls back to the default.
+        Err(error) if error.kind() == std::io::ErrorKind::InvalidData => storage::default_data_dir(),
         Err(error) => {
             st.toast_err(format!("Could not read the saved data folder: {error}"));
             return;

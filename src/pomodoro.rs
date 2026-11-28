@@ -3,8 +3,8 @@
 //! The timer never spins. `tick` (called once per frame by the app's
 //! housekeeping) advances the phase machine and returns how long until the
 //! countdown's next *visible* change (the next whole second); the app turns
-//! that into a single `request_repaint_after`. While idle or paused it returns
-//! `None`, so an idle window stays at ~0% CPU.
+//! that into a single `request_repaint_after`. A phase transition requests an
+//! immediate repaint; otherwise, while idle or paused, it returns `None`.
 //!
 //! All phase logic lives in [`Pomodoro`] methods that take an explicit
 //! `SystemTime` and `&Settings`, so it is unit-testable without egui.
@@ -362,6 +362,8 @@ pub fn tick(st: &mut AppState) -> Option<Duration> {
     st.pomodoro.roll_day(st.today);
     if let Some(ev) = st.pomodoro.advance(now, &st.settings) {
         handle_event(st, ev);
+        // Housekeeping runs after drawing, so show the new phase on the next frame.
+        return Some(Duration::ZERO);
     }
     st.pomodoro.next_repaint(now)
 }
