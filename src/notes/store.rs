@@ -394,6 +394,7 @@ impl NoteStore {
         let file = format!("{}{ext}", truncate_bytes(stem, room));
         // Reserve the sidecar exclusively, then move the item in without
         // replacing anything. A name taken by another attempt moves on.
+        let identity = file_identity(&fs::symlink_metadata(&src)?);
         for i in 1..=10_000 {
             let name = if i == 1 { format!("{ts} {file}") } else { format!("{ts}-{i} {file}") };
             let origin = trash_root.join(format!(".{name}.origin"));
@@ -411,7 +412,7 @@ impl NoteStore {
                     // Ours, created just above. Kept only if this move failed
                     // after the item reached the trash (it still needs it).
                     let ours_arrived = e.kind() != io::ErrorKind::AlreadyExists
-                        && trash_root.join(&name).symlink_metadata().is_ok();
+                        && fs::symlink_metadata(trash_root.join(&name)).is_ok_and(|meta| file_identity(&meta) == identity);
                     if !ours_arrived {
                         let _ = fs::remove_file(&origin);
                     }
