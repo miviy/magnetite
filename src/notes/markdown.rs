@@ -129,6 +129,11 @@ pub(crate) fn quote_prefix(line: &str) -> (u8, &str) {
     (depth, rest)
 }
 
+/// Whether `line` opens or closes a code fence, quoted or not.
+pub(crate) fn is_fence_line(line: &str) -> bool {
+    fence_marker(line).is_some()
+}
+
 fn fence_marker(line: &str) -> Option<Fence> {
     let (depth, line) = quote_prefix(line);
     let s = line.trim_start_matches(' ');

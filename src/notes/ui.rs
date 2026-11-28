@@ -1952,8 +1952,11 @@ fn handle_link(ui: &egui::Ui, st: &mut AppState, raw: &str) {
         return;
     }
 
-    if let Some(rel) = resolve_note_link(&target, &st.notes.entries, &cur_rel) {
-        if open_note(st, &rel) {
+    if let Some(rel) = resolve_link_note(st, &target, &cur_rel) {
+        if is_within(&rel, super::store::TRASH_DIR) {
+            // Not a missing note: don't create a blank one in its place.
+            st.toast(format!("\u{201c}{}\u{201d} is in the trash. Restore it to follow this link.", link_stem(&target.path)));
+        } else if open_note(st, &rel) {
             if let Some(anchor) = target.anchor.as_deref() {
                 jump_to_anchor(st, anchor);
             }
@@ -1981,21 +1984,6 @@ fn handle_link(ui: &egui::Ui, st: &mut AppState, raw: &str) {
             }
         }
         st.toast_err(format!("Couldn't find \u{201c}{}\u{201d}", target.path));
-        return;
-    }
-
-    // The note was renamed from its first line: open it under its new name.
-    if let Some(rel) = alias_target(st, &target, &cur_rel) {
-        if is_within(&rel, super::store::TRASH_DIR) {
-            // Not a missing note: don't create a blank one in its place.
-            st.toast(format!("\u{201c}{}\u{201d} is in the trash. Restore it to follow this link.", link_stem(&target.path)));
-            return;
-        }
-        if open_note(st, &rel) {
-            if let Some(anchor) = target.anchor.as_deref() {
-                jump_to_anchor(st, anchor);
-            }
-        }
         return;
     }
 
@@ -2317,7 +2305,9 @@ pub(crate) fn follow_first_line(st: &mut AppState) {
     }
     let previous = record.base.clone();
     // An in-progress explicit rename takes precedence over idle autosave.
+    // The automatic name is applied on a later Save if the draft is dropped.
     if st.notes_ui.title_for.as_ref() == Some(&note.rel) && st.notes_ui.title_buf != note.title() {
+        st.notes_ui.rename_pending = Some(note.rel.clone());
         return;
     }
     let Some(name) = name_from_text(&note.text).filter(|name| !super::same_spelling(&previous, name)) else {
@@ -2348,6 +2338,18 @@ pub(crate) fn follow_first_line(st: &mut AppState) {
             // Retried on the next Save, even without another edit.
             st.notes_ui.rename_pending = Some(old);
             st.toast_err(format!("Note saved. Could not update its filename: {e}. Save again to retry."));
+        }
+    }
+}
+
+/// The open note was just written: its automatic-name record now identifies
+/// this content, whatever happens to the file next (move, trash, rename).
+pub(crate) fn note_saved(st: &mut AppState) {
+    let Some(note) = st.open_note.as_ref() else { return };
+    if let Some(record) = st.store.auto_note_names.get_mut(super::path_key(&note.rel).as_ref()) {
+        if record.hash != Some(note.saved_hash) {
+            record.hash = Some(note.saved_hash);
+            st.store.dirty = true;
         }
     }
 }
@@ -2391,7 +2393,18 @@ fn alias_chain_end<'a>(aliases: &'a std::collections::BTreeMap<String, String>, 
 /// The note a link reaches through the old name of an automatically renamed
 /// note, following later renames. `None` when no alias leads to a note. A
 /// note that is in the trash is returned with its trash path.
-fn alias_target(st: &AppState, t: &LinkTarget, cur_rel: &str) -> Option<String> {
+/// The note a link opens: live notes and old names of renamed notes, exact
+/// paths before names. A note in the trash is returned with its trash path.
+fn resolve_link_note(st: &AppState, t: &LinkTarget, cur_rel: &str) -> Option<String> {
+    resolve_note_path(t, &st.notes.entries, cur_rel)
+        .or_else(|| alias_target(st, t, cur_rel, false))
+        .or_else(|| resolve_note_name(t, &st.notes.entries, cur_rel))
+        .or_else(|| alias_target(st, t, cur_rel, true))
+}
+
+/// With `by_name`, the old name may match anywhere (preferring the current
+/// notebook); otherwise only the link's own path matches.
+fn alias_target(st: &AppState, t: &LinkTarget, cur_rel: &str, by_name: bool) -> Option<String> {
     let aliases = &st.store.note_aliases;
     if aliases.is_empty() || t.path.is_empty() {
         return None;
@@ -2401,18 +2414,22 @@ fn alias_target(st: &AppState, t: &LinkTarget, cur_rel: &str) -> Option<String> 
     let stem = link_stem(&t.path);
     let nb = notebook_of(cur_rel);
     let by_path = cands.iter().flatten().find_map(|c| aliases.iter().find(|(old, _)| eq_ci(old, c)));
-    let by_name = || {
+    let by_name_match = || {
         let named = |old: &&String| !stem.is_empty() && eq_ci(display_name(old), stem);
         let mut matches = aliases.iter().filter(|(old, _)| named(old));
         let all: Vec<_> = matches.by_ref().collect();
         all.iter().find(|(old, _)| !nb.is_empty() && notebook_of(old) == nb).or(all.first()).copied()
     };
-    let (_, mut rel) = by_path.or_else(by_name)?;
+    let (_, mut rel) = if by_name { by_name_match()? } else { by_path? };
     for _ in 0..16 {
-        if st.notes.entries.iter().any(|e| !e.is_dir && e.rel == *rel) || is_within(rel, super::store::TRASH_DIR) {
+        let key = super::path_key(rel);
+        if let Some(e) = st.notes.entries.iter().find(|e| !e.is_dir && super::path_key(&e.rel) == key) {
+            return Some(e.rel.clone());
+        }
+        if is_within(rel, super::store::TRASH_DIR) {
             return Some(rel.clone());
         }
-        rel = aliases.get(super::path_key(rel).as_ref())?;
+        rel = aliases.get(key.as_ref())?;
     }
     None
 }
@@ -2428,7 +2445,7 @@ pub fn name_from_text(text: &str) -> Option<String> {
         lines.by_ref().find(|l| l.trim_end() == "---")?;
     }
     let line = lines.map(str::trim).find(|l| !l.is_empty())?;
-    if line.starts_with("```") || line.starts_with("~~~") {
+    if crate::notes::markdown::is_fence_line(line) {
         return None;
     }
     let b = paragraph_style(line);
@@ -2691,7 +2708,14 @@ fn is_file_link(path: &str) -> bool {
 /// the notes root (exact, then case-insensitive), then by note name
 /// anywhere (preferring the current notebook). Names are also compared in
 /// their file-name-safe form, so `[[Week 1: Intro]]` finds `Week 1- Intro.md`.
+#[cfg(test)]
 pub fn resolve_note_link(t: &LinkTarget, entries: &[NoteEntry], cur_rel: &str) -> Option<String> {
+    resolve_note_path(t, entries, cur_rel).or_else(|| resolve_note_name(t, entries, cur_rel))
+}
+
+/// A note at the link's path: relative, then from the root; exact, then
+/// case-insensitive.
+fn resolve_note_path(t: &LinkTarget, entries: &[NoteEntry], cur_rel: &str) -> Option<String> {
     if t.path.is_empty() {
         return None;
     }
@@ -2708,6 +2732,12 @@ pub fn resolve_note_link(t: &LinkTarget, entries: &[NoteEntry], cur_rel: &str) -
             return Some(e.rel.clone());
         }
     }
+    None
+}
+
+/// A note with the link's name anywhere, preferring the current notebook.
+fn resolve_note_name(t: &LinkTarget, entries: &[NoteEntry], cur_rel: &str) -> Option<String> {
+    let notes = || entries.iter().filter(|e| !e.is_dir);
     let stem = link_stem(&t.path);
     if stem.is_empty() {
         return None;
@@ -3565,6 +3595,11 @@ mod tests {
         std::fs::remove_dir_all(root).unwrap();
     }
 
+    fn alias_lookup(st: &AppState, raw: &str, cur: &str) -> Option<String> {
+        let t = parse_link(raw);
+        alias_target(st, &t, cur, false).or_else(|| alias_target(st, &t, cur, true))
+    }
+
     #[test]
     fn automatic_names_follow_their_file_links_and_moves() {
         let root = std::env::temp_dir().join(format!("magnetite-auto-name-identity-{}", std::process::id()));
@@ -3581,15 +3616,15 @@ mod tests {
         assert_eq!(st.open_note.as_ref().unwrap().rel, final_rel);
 
         // [[Draft]] and [[Untitled]] still open the renamed note.
-        assert_eq!(alias_target(&st, &parse_link("Draft"), "Bio/Index.md").as_deref(), Some(final_rel));
-        assert_eq!(alias_target(&st, &parse_link(UNTITLED), "Bio/Index.md").as_deref(), Some(final_rel));
+        assert_eq!(alias_lookup(&st, "Draft", "Bio/Index.md").as_deref(), Some(final_rel));
+        assert_eq!(alias_lookup(&st, UNTITLED, "Bio/Index.md").as_deref(), Some(final_rel));
 
         // A dirty note moved to another folder gets its automatic name there.
         let dest = st.notes.create_dir("", "Archive").unwrap();
         st.open_note.as_mut().unwrap().text = "Summary".into();
         move_item(&mut st, final_rel, &dest);
         assert_eq!(st.open_note.as_ref().unwrap().rel, "Archive/Summary.md");
-        assert_eq!(alias_target(&st, &parse_link("Draft"), "Bio/Index.md").as_deref(), Some("Archive/Summary.md"));
+        assert_eq!(alias_lookup(&st, "Draft", "Bio/Index.md").as_deref(), Some("Archive/Summary.md"));
 
         // Trash and restore keep [[Draft]] on the original note, even when a
         // replacement took its name meanwhile.
@@ -3600,7 +3635,7 @@ mod tests {
         st.notes.write("Archive/Summary.md", "replacement").unwrap();
         st.notes.scan();
         restore(&mut st, trashed.rsplit('/').next().unwrap());
-        assert_eq!(alias_target(&st, &parse_link("Draft"), "Bio/Index.md").as_deref(), Some("Archive/Summary 2.md"));
+        assert_eq!(alias_lookup(&st, "Draft", "Bio/Index.md").as_deref(), Some("Archive/Summary 2.md"));
         st.notes.trash("Archive/Summary.md").unwrap();
         st.notes.rename("Archive/Summary 2.md", "Summary").unwrap();
         path_changed(&mut st, "Archive/Summary 2.md", "Archive/Summary.md");
@@ -3639,7 +3674,7 @@ mod tests {
         // Another note named "Draft" doesn't take the name [[Draft]] links use.
         new_note(&mut st, Some(&folder), NewName::FirstLine(UNTITLED), "", Caret::Start).unwrap();
         assert_eq!(write(&mut st, "Draft"), "Hist/Draft 2.md");
-        assert_eq!(alias_target(&st, &parse_link("Draft"), "Hist/Index.md").as_deref(), Some(first.as_str()));
+        assert_eq!(alias_lookup(&st, "Draft", "Hist/Index.md").as_deref(), Some(first.as_str()));
 
         // The first note can take its old name back.
         assert!(st.open_note(&first));
@@ -3649,7 +3684,28 @@ mod tests {
         st.open_note = None;
         let trashed = st.notes.trash("Hist/Draft.md").unwrap();
         relocate_auto_names(&mut st, "Hist/Draft.md", Some(&trashed));
-        assert_eq!(alias_target(&st, &parse_link("Final"), "Hist/Index.md").as_deref(), Some(trashed.as_str()));
+        assert_eq!(alias_lookup(&st, "Final", "Hist/Index.md").as_deref(), Some(trashed.as_str()));
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn an_old_path_link_beats_a_live_note_with_the_same_name_elsewhere() {
+        let root = std::env::temp_dir().join(format!("magnetite-alias-order-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let mut st = AppState::new(crate::storage::Storage::new(root.clone()));
+        let bio = st.notes.create_dir("", "Bio").unwrap();
+        let chem = st.notes.create_dir("", "Chem").unwrap();
+        st.notes.create_note(&chem, "Draft", "unrelated").unwrap();
+        new_note(&mut st, Some(&bio), NewName::FirstLine(UNTITLED), "", Caret::Start).unwrap();
+        st.open_note.as_mut().unwrap().text = "Draft".into();
+        assert!(st.save_open_note());
+        st.open_note.as_mut().unwrap().text = "Final".into();
+        assert!(st.save_open_note());
+        // [[Bio/Draft]] names the renamed note's old path exactly.
+        let link = parse_link("Bio/Draft");
+        assert_eq!(resolve_link_note(&st, &link, "Index.md").as_deref(), Some("Bio/Final.md"));
+        // A bare name still prefers a live note.
+        assert_eq!(resolve_link_note(&st, &parse_link("Draft"), "Chem/Index.md").as_deref(), Some("Chem/Draft.md"));
         std::fs::remove_dir_all(root).unwrap();
     }
 

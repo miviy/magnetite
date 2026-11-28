@@ -375,9 +375,13 @@ impl AppState {
             Ok(Some(backup)) => {
                 self.notes.scan();
                 self.toast(format!("Saved note. External edits were kept in {backup}"));
+                crate::notes::ui::note_saved(self);
                 true
             }
-            Ok(None) => true,
+            Ok(None) => {
+                crate::notes::ui::note_saved(self);
+                true
+            }
             Err(e) => {
                 self.toast_err(format!("Could not save note: {e}"));
                 false

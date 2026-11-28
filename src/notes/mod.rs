@@ -18,8 +18,11 @@ fn equivalent_name(a: &str, b: &str) -> bool {
 /// The same text, allowing for composed and decomposed accents (file names
 /// read back from macOS can be in either form). Case matters.
 fn same_spelling(a: &str, b: &str) -> bool {
-    if a == b || a.is_ascii() || b.is_ascii() {
-        return a == b;
+    if a == b {
+        return true;
+    }
+    if a.is_ascii() && b.is_ascii() {
+        return false;
     }
     let nfc = icu_normalizer::ComposingNormalizer::new_nfc();
     nfc.normalize_iter(a.chars()).eq(nfc.normalize_iter(b.chars()))

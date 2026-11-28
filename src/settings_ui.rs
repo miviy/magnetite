@@ -538,7 +538,8 @@ impl DataFolderEdit {
         let configured = storage::configured_data_dir();
         let read_error = configured.as_ref().err().map(|e| format!("Could not read the saved folder: {e}"));
         let path = configured.unwrap_or_default();
-        let has_override = path.is_some();
+        // An unreadable saved pointer is still an override the user can reset.
+        let has_override = path.is_some() || read_error.is_some();
         let saved = path.unwrap_or_else(storage::default_data_dir).display().to_string();
         let launch_warning = if std::env::args_os().skip(1).any(|arg| arg == "--data-dir") {
             Some("--data-dir overrides the saved folder for this launch.")

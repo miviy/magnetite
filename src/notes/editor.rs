@@ -34,6 +34,8 @@ pub struct EditorState {
     paragraph: Option<ParagraphAtCaret>,
     composing: bool,
     deferred_input: Vec<egui::Event>,
+    /// Reading mode was requested while typed input was still queued.
+    toggle_after_input: bool,
     /// A toolbar command picked in the note bar, applied by `show`.
     pending: Option<Action>,
     /// Scroll to the top on the next frame shown in writing / reading mode.
@@ -50,6 +52,9 @@ impl EditorState {
         self.composing
     }
 
+    /// Reset for another note. Input still queued for the previous note
+    /// (`deferred_input`) is dropped on purpose: it must never be replayed
+    /// into a different note.
     pub fn on_note_opened(&mut self) {
         *self = Self {
             reset_widget: true,
@@ -196,6 +201,7 @@ fn layout(
     style: Style,
     system_fonts: bool,
     search: (&str, Option<usize>),
+    editing: bool,
 ) -> Arc<egui::Galley> {
     let (needle, active) = search;
     let pixels_per_point = ui.ctx().pixels_per_point();
@@ -208,8 +214,12 @@ fn layout(
             && c.active == active
             && c.galley.text() == text
         {
-            // Using egui's cached job each frame keeps its per-paragraph layouts
-            // alive across key releases. The next edit can reuse untouched rows.
+            if !editing {
+                return Arc::clone(&c.galley);
+            }
+            // While editing, laying out egui's cached job each frame keeps its
+            // per-paragraph layouts alive across key releases, so the next
+            // keystroke can reuse untouched rows.
             return ui.fonts_mut(|fonts| fonts.layout_job((*c.galley.job).clone()));
         }
     }
@@ -300,8 +310,14 @@ pub fn show(
     let mut output = EditorOutput::default();
     let mut scroll_to = ed.jump.take();
     if consume(ui, Modifiers::COMMAND | Modifiers::SHIFT, Key::P) {
-        toggle_mode(ed);
-        scroll_to = ed.jump.take();
+        if ed.deferred_input.is_empty() {
+            toggle_mode(ed);
+            scroll_to = ed.jump.take();
+        } else {
+            // Text typed before the shortcut is still queued for the editor:
+            // switch once it has been applied.
+            ed.toggle_after_input = true;
+        }
     }
     let style = Style::from_ui(ui, settings);
     if !ed.reading {
@@ -443,6 +459,7 @@ pub fn show(
                     return;
                 }
                 let needle = if ed.find.open { &ed.find.query } else { "" };
+                let editing = ed.focused;
                 let mut layouter = |ui: &egui::Ui, b: &dyn egui::TextBuffer, w: f32| {
                     layout(
                         &mut ed.layout,
@@ -452,6 +469,7 @@ pub fn show(
                         style,
                         settings.system_fonts,
                         (needle, ed.find.open.then_some(ed.find.active)),
+                        editing,
                     )
                 };
                 let r = TextEdit::multiline(&mut note.text)
@@ -500,6 +518,11 @@ pub fn show(
     // the idle autosave out until the composition is committed or cancelled.
     if output.changed || (ed.composing && note.last_edit.is_some()) {
         note.last_edit = Some(Instant::now());
+    }
+    if ed.toggle_after_input && ed.deferred_input.is_empty() {
+        ed.toggle_after_input = false;
+        toggle_mode(ed);
+        ui.ctx().request_repaint();
     }
     output
 }
