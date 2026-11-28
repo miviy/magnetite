@@ -1754,9 +1754,23 @@ fn sync_open_heading(st: &mut AppState, old_title: &str) {
     }
 }
 
-/// Keep ownership of automatic names through moves, including folder moves
-/// and trash/restore. A permanently deleted path loses its entry.
+/// Keep ownership of automatic names, and the targets of links to their old
+/// names, through moves, including folder moves and trash/restore. A
+/// permanently deleted path loses its entries.
 pub(crate) fn relocate_auto_names(st: &mut AppState, old: &str, new: Option<&str>) {
+    let before = st.store.note_aliases.len();
+    st.store.note_aliases.retain(|_, target| match new {
+        Some(new) => {
+            if let Some(moved) = rewrite_rel(old, new, target) {
+                *target = moved;
+            }
+            true
+        }
+        None => target != old && !is_within(target, old),
+    });
+    if st.store.note_aliases.len() != before {
+        st.store.dirty = true;
+    }
     let old = super::path_key(old);
     let new = new.map(super::path_key);
     let mut moved = Vec::new();
@@ -1776,12 +1790,6 @@ pub(crate) fn relocate_auto_names(st: &mut AppState, old: &str, new: Option<&str
 /// Update every reference to a renamed / moved item.
 fn path_changed(st: &mut AppState, old: &str, new: &str) {
     relocate_auto_names(st, old, Some(new));
-    for target in st.store.note_aliases.values_mut() {
-        if let Some(moved) = rewrite_rel(old, new, target) {
-            *target = moved;
-            st.store.dirty = true;
-        }
-    }
     if let Some(pending) = st.notes_ui.rename_pending.as_deref().and_then(|p| rewrite_rel(old, new, p)) {
         st.notes_ui.rename_pending = Some(pending);
     }
@@ -3535,6 +3543,21 @@ mod tests {
         move_item(&mut st, final_rel, &dest);
         assert_eq!(st.open_note.as_ref().unwrap().rel, "Archive/Summary.md");
         assert_eq!(alias_target(&st, &parse_link("Draft"), "Bio/Index.md").as_deref(), Some("Archive/Summary.md"));
+
+        // Trash and restore keep [[Draft]] on the original note, even when a
+        // replacement took its name meanwhile.
+        st.notes_ui.trash = None;
+        let trashed = st.notes.trash("Archive/Summary.md").unwrap();
+        relocate_auto_names(&mut st, "Archive/Summary.md", Some(&trashed));
+        st.open_note = None;
+        st.notes.write("Archive/Summary.md", "replacement").unwrap();
+        st.notes.scan();
+        restore(&mut st, trashed.rsplit('/').next().unwrap());
+        assert_eq!(alias_target(&st, &parse_link("Draft"), "Bio/Index.md").as_deref(), Some("Archive/Summary 2.md"));
+        st.notes.trash("Archive/Summary.md").unwrap();
+        st.notes.rename("Archive/Summary 2.md", "Summary").unwrap();
+        path_changed(&mut st, "Archive/Summary 2.md", "Archive/Summary.md");
+        assert!(st.open_note("Archive/Summary.md"));
 
         // A sync tool moves the note away and another file takes its path:
         // editing that file's first line must not rename it.
