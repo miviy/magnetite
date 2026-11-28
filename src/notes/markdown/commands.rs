@@ -133,6 +133,9 @@ fn toggle_inline_per_line(text: &mut String, r: Range<usize>, marker: &str) -> R
         let s = classify(line);
         let start = (s.indent + s.prefix).min(line.len());
         let content = &line[start..];
+        if content.trim().is_empty() {
+            return start..start; // nothing to format on this line
+        }
         let lead = content.len() - content.trim_start().len();
         start + lead..start + content.trim_end().len()
     };
@@ -424,6 +427,16 @@ mod tests {
         assert_eq!(s, "**first**\n- **second**\n\n  **third** ");
         toggle_inline(&mut s, range, "**");
         assert_eq!(s, "first\n- second\n\n  third ");
+        // A line holding only a block marker and spaces is left alone.
+        for text in ["**first**\n> ", "first\n-   ", "**a**\n>   \n**b**"] {
+            let mut s = text.to_owned();
+            let all = 0..s.chars().count();
+            toggle_inline(&mut s, all, "**");
+        }
+        let mut s = "**first**\n> ".to_owned();
+        let all = 0..s.chars().count();
+        toggle_inline(&mut s, all, "**");
+        assert_eq!(s, "first\n> ");
     }
 
     #[test]
