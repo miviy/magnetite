@@ -558,7 +558,12 @@ impl NoteStore {
                 let _ = rename_no_replace(&slot, &p); // a replacement: put it back
                 continue;
             }
-            if meta.is_dir() { fs::remove_dir_all(&slot)? } else { fs::remove_file(&slot)? }
+            let deleted = if meta.is_dir() { fs::remove_dir_all(&slot) } else { fs::remove_file(&slot) };
+            if let Err(e) = deleted {
+                // Whatever is left stays visible in the trash, to restore or retry.
+                let _ = rename_no_replace(&slot, &p);
+                return Err(e);
+            }
             let _ = fs::remove_file(trash_root.join(format!(".{name}.origin")));
             n += 1;
         }
