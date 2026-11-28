@@ -408,7 +408,13 @@ impl NoteStore {
                     return Ok(format!("{TRASH_DIR}/{name}"));
                 }
                 Err(e) => {
-                    let _ = fs::remove_file(&origin); // ours: created just above
+                    // Ours, created just above. Kept only if this move failed
+                    // after the item reached the trash (it still needs it).
+                    let ours_arrived = e.kind() != io::ErrorKind::AlreadyExists
+                        && trash_root.join(&name).symlink_metadata().is_ok();
+                    if !ours_arrived {
+                        let _ = fs::remove_file(&origin);
+                    }
                     if e.kind() != io::ErrorKind::AlreadyExists {
                         return Err(e);
                     }

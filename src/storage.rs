@@ -142,7 +142,12 @@ pub fn rename_no_replace(src: &Path, dst: &Path) -> io::Result<()> {
     // check right before the rename.
     if fs::symlink_metadata(src)?.is_file() {
         match fs::hard_link(src, dst) {
-            Ok(()) => return fs::remove_file(src),
+            Ok(()) => {
+                return fs::remove_file(src).inspect_err(|_| {
+                    // Undo the new name so the move either happens or doesn't.
+                    let _ = fs::remove_file(dst);
+                });
+            }
             Err(e) if e.kind() == io::ErrorKind::AlreadyExists => return Err(e),
             Err(_) => {} // the volume has no hard links
         }
@@ -192,11 +197,17 @@ fn atomic_replace<T>(path: &Path, commit: Commit, write: impl FnOnce(&mut BufWri
         match commit {
             Commit::Replace => fs::rename(&tmp, path)?,
             // A hard link publishes the complete file only if the name is free.
-            Commit::Create => fs::hard_link(&tmp, path)?,
+            // Volumes without hard links (exFAT, some network shares) use the
+            // exclusive rename instead, which moves the temporary file.
+            Commit::Create => match fs::hard_link(&tmp, path) {
+                Ok(()) => fs::remove_file(&tmp)?,
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => return Err(e),
+                Err(_) => rename_no_replace(&tmp, path)?,
+            },
         }
         Ok(result)
     })();
-    if result.is_err() || matches!(commit, Commit::Create) {
+    if result.is_err() {
         let _ = fs::remove_file(&tmp);
     }
     result
