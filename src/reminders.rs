@@ -364,7 +364,7 @@ fn alert_card(ui: &mut egui::Ui, st: &AppState, pal: &Palette, id: Id) -> Option
                     None => ui.label(RichText::new("No due date").small().color(pal.muted)),
                 };
                 if let Some(l) = st.store.list(t.list) {
-                    ui.label(RichText::new(format!("\u{b7} {}", widgets::ellipsize(&l.name, 24))).small().color(pal.muted));
+                    ui.label(RichText::new(widgets::ellipsize(&l.name, 24)).small().color(pal.muted));
                 }
             });
             ui.horizontal(|ui| {

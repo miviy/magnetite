@@ -71,8 +71,23 @@ fn glyph_at(galley: &egui::Galley, p: egui::Pos2) -> Option<usize> {
     None
 }
 
+fn table_cells(line: &str) -> impl Iterator<Item = &str> {
+    let line = line.trim().trim_start_matches('|');
+    let inner = line.trim_end_matches('|');
+    // Keep the first trailing pipe if it is escaped; any after it are borders.
+    let escaped_last_cell = inner.len() < line.len()
+        && !inner.bytes().rev().take_while(|&b| b == b'\\').count().is_multiple_of(2);
+    let row = &line[..inner.len() + usize::from(escaped_last_cell)];
+    let mut escaped = false;
+    row.split(move |ch| {
+        let delimiter = ch == '|' && !escaped;
+        escaped = ch == '\\' && !escaped;
+        delimiter
+    })
+}
+
 fn separator_row(line: &str) -> bool {
-    line.trim().trim_matches('|').split('|').all(|c| {
+    table_cells(line).all(|c| {
         let s = c.trim().trim_matches(':');
         s.len() >= 3 && s.bytes().all(|c| c == b'-')
     })
@@ -188,15 +203,14 @@ pub(crate) fn render(
                             paragraph(ui, line, Block::Plain, style, &mut result);
                             return;
                         }
-                        let header = line.trim().trim_matches('|');
-                        let cols = header.split('|').count();
+                        let cols = table_cells(line).count();
                         let space = ui.available_width() / cols.max(1) as f32;
                         egui::Grid::new(("md-table", index))
                             .striped(true)
                             .min_col_width(0.0)
                             .max_col_width(space.max(24.0))
                             .show(ui, |ui| {
-                                for cell in header.split('|') {
+                                for cell in table_cells(line) {
                                     ui.strong(cell.trim());
                                 }
                                 ui.end_row();
@@ -207,7 +221,7 @@ pub(crate) fn render(
                                     input.next_if(|(_, s)| s.trim_start().starts_with('|'))
                                 {
                                     offset += row.chars().count();
-                                    for cell in row.trim().trim_matches('|').split('|').take(cols) {
+                                    for cell in table_cells(row).take(cols) {
                                         paragraph(
                                             ui,
                                             cell.trim(),
@@ -234,4 +248,17 @@ pub(crate) fn render(
         }
     }
     result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::table_cells;
+
+    #[test]
+    fn table_cells_respect_escaped_pipes_and_borders() {
+        assert_eq!(
+            table_cells(r"| Head \| text | Even \\| End \||").map(str::trim).collect::<Vec<_>>(),
+            [r"Head \| text", r"Even \\", r"End \|"]
+        );
+    }
 }

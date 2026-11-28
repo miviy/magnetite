@@ -109,10 +109,10 @@ impl GroupBy {
 
     fn tooltip(self) -> &'static str {
         match self {
-            GroupBy::Status => "Columns: To do · In progress · Waiting · Done",
-            GroupBy::Priority => "Columns: High · Medium · Low · None",
+            GroupBy::Status => "Group by task status",
+            GroupBy::Priority => "Group by priority level",
             GroupBy::List => "One column per list, ordered like the sidebar",
-            GroupBy::Due => "Columns: Overdue · Today · Tomorrow · This week · Later · No date",
+            GroupBy::Due => "Group by due date",
         }
     }
 }
@@ -622,7 +622,7 @@ fn toolbar(ui: &mut egui::Ui, st: &AppState, bs: &mut BoardUi) {
                     }
                     _ => st.settings.sort,
                 };
-                Cow::Owned(format!("Sorted by {} \u{2014} choose Manual sort to reorder cards", sort.label().to_lowercase()))
+                Cow::Owned(format!("Sorted by {}. Choose Manual to reorder.", sort.label().to_lowercase()))
             };
             ui.add(egui::Label::new(RichText::new(hint).small().color(weak)).truncate());
         });
@@ -890,7 +890,7 @@ fn column_ui(ui: &mut egui::Ui, v: &View, col: &Column, rect: Rect, bs: &mut Boa
         let task = p.0;
         if !accepts_drop {
             out.actions.push(Action::Info(match col.key {
-                ColKey::Due(DueBucket::Overdue) => "Tasks can't be made overdue \u{2014} drop them on a date column",
+                ColKey::Due(DueBucket::Overdue) => "Drop on a date column to reschedule",
                 _ => "No days are left this week after tomorrow",
             }));
         } else {
@@ -1009,7 +1009,7 @@ fn add_field(ui: &mut egui::Ui, v: &View, col: &Column, bs: &mut BoardUi, out: &
             (r, close)
         })
         .inner;
-    let r = r.on_hover_text("Enter adds the task and keeps the field open · Esc closes");
+    let r = r.on_hover_text("Enter adds another task. Esc closes.");
     if bs.focus_add {
         r.request_focus();
         bs.focus_add = false;
@@ -1429,7 +1429,7 @@ fn drop_task(st: &mut AppState, id: TaskId, key: ColKey, place: Option<Place>, h
         if key == ColKey::Status(Status::Done) {
             st.toast("Completed tasks are listed newest first");
         } else {
-            st.toast("Cards follow the current sort \u{2014} choose Manual sort to reorder them");
+            st.toast("Choose Manual sort to reorder cards");
         }
     }
     if changed {
@@ -1544,7 +1544,7 @@ pub(crate) fn report_if_hidden(st: &mut AppState, id: TaskId, added: bool) {
     let title = widgets::ellipsize(&t.title, 32);
     let view = st.selection_title();
     let msg = if added {
-        format!("Added \u{201c}{title}\u{201d} \u{2014} hidden by the current view or filter")
+        format!("Added \u{201c}{title}\u{201d}. Hidden by the current view or filter.")
     } else {
         format!("\u{201c}{title}\u{201d} is no longer in {view}")
     };

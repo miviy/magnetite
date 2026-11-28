@@ -404,11 +404,6 @@ fn toolbar(ui: &mut egui::Ui, st: &mut AppState) {
             st.settings_dirty = true;
         }
         ui.label(RichText::new("Urgent if due within").small().color(weak));
-        ui.add_space(8.0);
-        ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
-            let hint = "Drag tasks between quadrants \u{00b7} right-click a task to set its urgency";
-            ui.add(egui::Label::new(RichText::new(hint).small().color(weak)).truncate());
-        });
     });
 }
 
@@ -598,7 +593,7 @@ fn add_field(ui: &mut egui::Ui, v: &View, q: Quadrant, rect: Rect, ms: &mut Matr
                 .hint_text(RichText::new("+ Add task").color(v.pal.muted))
                 .desired_width(rect.width()),
         )
-        .on_hover_text(format!("Add a task to \u{201c}{}\u{201d} \u{00b7} Enter adds, Esc cancels", q.title()));
+        .on_hover_text(format!("Add a task to \u{201c}{}\u{201d}. Enter adds, Esc cancels", q.title()));
     if ms.focus == Some(q) {
         r.request_focus();
         ms.focus = None;
@@ -876,7 +871,7 @@ fn drop_into(st: &mut AppState, id: TaskId, q: Quadrant) {
         *dst = t;
     }
     if outcome.lowered_priority {
-        st.toast("Priority lowered from High to Medium \u{2014} High priority always counts as important");
+        st.toast("Priority lowered to Medium. High-priority tasks stay in Important.");
     }
     kanban::report_if_hidden(st, id, false);
 }

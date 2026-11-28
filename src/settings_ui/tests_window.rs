@@ -141,11 +141,19 @@ fn settings_tabs_are_reachable_and_browsing_keeps_preferences_clean() {
     ] {
         let mut window = Window::new(tag, size);
         let before = window.st.settings.clone();
+        let general = window.position("General");
+        let tasks = window.position("Tasks");
+        if tag == "small" {
+            assert!((general.y - tasks.y).abs() < 2.0, "compact tabs should share a row");
+        } else {
+            assert!(tasks.y > general.y + 12.0, "desktop categories should run down the left");
+            assert!(window.position("Theme").x > general.x + 50.0);
+        }
         for (tab, label) in [
             ("Tasks", "Compact rows"),
             ("Notes", "Formatting toolbar"),
             ("Focus", "Focus session"),
-            ("Advanced", "Advanced settings"),
+            ("Advanced", "Saving and storage"),
         ] {
             window.click_label(tab);
             window.scroll_to(label);
@@ -197,4 +205,34 @@ fn setting_changes_and_individual_reset_survive_restart() {
     assert_eq!(window.st.settings, before);
     assert!(window.st.settings_dirty && window.st.save_all());
     assert_eq!(AppState::new(storage).settings, before);
+}
+
+#[test]
+fn tool_tips_obey_hover_delay_and_saved_switch() {
+    let mut window = Window::new("hover-help", egui::vec2(1180.0, 760.0));
+    let tip = "Show available shortcuts (F1).";
+    let is_visible = |w: &Window| w.labels.iter().any(|(label, _)| label == tip);
+
+    window.st.settings.tooltip_delay_ms = 1200;
+    theme::apply_tooltips(&window.ctx, &window.st.settings);
+    let target = window.position("Keyboard shortcuts");
+    window.frame(vec![Event::PointerMoved(target)]);
+    window.time += 0.8;
+    window.settle();
+    assert!(!is_visible(&window), "tooltip opened before the configured delay");
+    window.time += 0.5;
+    window.settle();
+    assert!(is_visible(&window));
+
+    window.click_row("Tool tips", "On");
+    assert!(!window.st.settings.tool_tips);
+    assert!(window.st.save_all());
+    let saved = window.st.storage.load_settings().0;
+    assert!(!saved.tool_tips);
+    assert_eq!(saved.tooltip_delay_ms, 1200);
+    theme::apply_tooltips(&window.ctx, &saved);
+    window.frame(vec![Event::PointerMoved(target)]);
+    window.time += 10.0;
+    window.settle();
+    assert!(!is_visible(&window));
 }

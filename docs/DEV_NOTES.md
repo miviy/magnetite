@@ -77,7 +77,7 @@ guessing from older egui versions.
   where `layouter: &mut dyn FnMut(&Ui, &dyn TextBuffer, f32) -> Arc<Galley>`; inside use
   `ui.fonts_mut(|f| f.layout_job(job))`. `.show(ui)` → `TextEditOutput { response, galley,
   galley_pos, text_clip_rect, state, cursor_range }`. `response` is an `AtomLayoutResponse`
-  (use `.response` field on it for a plain `Response` if needed — check the source).
+  (use `.response` field on it for a plain `Response` if needed).
 * Cursor/selection: `egui::text::CCursorRange::two(CCursor::new(a), CCursor::new(b))`,
   `egui::text::CCursor { index: CharIndex(usize) }` (`CharIndex` is a newtype in epaint
   `text/index.rs`). Load/modify/store state: `egui::TextEdit::load_state(ctx, id)`,

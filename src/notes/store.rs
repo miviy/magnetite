@@ -265,18 +265,24 @@ impl NoteStore {
                 if !std::str::from_utf8(&bytes).is_ok_and(|disk| hash_str(disk) == note.saved_hash || disk == note.text) {
                     let name = format!("{} (external edit)", note.title());
                     let rel = self.unique_rel(parent_rel(&note.rel), &name, Some(NOTE_EXT))?;
-                    atomic_write(&self.abs(&rel)?, &bytes)?;
-                    backup = Some(rel);
+                    let backup_path = self.abs(&rel)?;
+                    atomic_write(&backup_path, &bytes)?;
+                    backup = Some((rel, backup_path));
                 }
             }
             Err(e) if e.kind() == io::ErrorKind::NotFound => {}
             Err(e) => return Err(e),
         }
-        atomic_write(&path, note.text.as_bytes())?;
+        if let Err(error) = atomic_write(&path, note.text.as_bytes()) {
+            if let Some((_, backup_path)) = backup {
+                let _ = fs::remove_file(backup_path);
+            }
+            return Err(error);
+        }
         note.saved_hash = hash;
         note.last_edit = None;
         note.disk_mtime = self.mtime(&note.rel);
-        Ok(backup)
+        Ok(backup.map(|(rel, _)| rel))
     }
 
     /// Rename a note or folder in place. `new_name` is a display name (the
@@ -301,6 +307,27 @@ impl NoteStore {
         fs::rename(&src, &dst)?;
         self.scan();
         Ok(new_rel)
+    }
+
+    /// Rename a saved note to its first line, preserving existing files. Add
+    /// a suffix after sanitizing the base so long Unicode names stay distinct.
+    pub(super) fn rename_from_line(&mut self, rel: &str, name: &str) -> io::Result<String> {
+        let base = sanitize_component(name).ok_or_else(|| io::Error::other("Empty first line"))?;
+        match self.rename(rel, &base) {
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
+            result => return result,
+        }
+        for i in 2..=10_000 {
+            let suffix = format!(" {i}");
+            let max = 120 - suffix.len();
+            let prefix = &base[..base.floor_char_boundary(base.len().min(max))];
+            let candidate = format!("{}{suffix}", prefix.trim_end());
+            match self.rename(rel, &candidate) {
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+                result => return result,
+            }
+        }
+        Err(io::Error::other("Could not find a free filename"))
     }
 
     /// Move a note or folder into another folder ("" = root). Returns new rel.
@@ -448,6 +475,11 @@ fn parent_depth(parent: &str) -> usize {
     if parent.is_empty() { 0 } else { parent.split('/').count() }
 }
 
+/// Normalize names for display and search while keeping the original filesystem path.
+pub(crate) fn display_name(s: &str) -> std::borrow::Cow<'_, str> {
+    icu_normalizer::ComposingNormalizer::new_nfc().normalize(s)
+}
+
 fn scan_dir(dir: &Path, rel_prefix: &str, depth: usize, out: &mut Vec<NoteEntry>) {
     if depth > MAX_DEPTH {
         return;
@@ -473,12 +505,12 @@ fn scan_dir(dir: &Path, rel_prefix: &str, depth: usize, out: &mut Vec<NoteEntry>
     notes.sort_by_key(|n| key(&n.0));
     for (name, mtime) in dirs {
         let rel = if rel_prefix.is_empty() { name.clone() } else { format!("{rel_prefix}/{name}") };
-        out.push(NoteEntry { rel: rel.clone(), name: name.clone(), is_dir: true, depth, modified: mtime });
+        out.push(NoteEntry { rel: rel.clone(), name: display_name(&name).into_owned(), is_dir: true, depth, modified: mtime });
         scan_dir(&dir.join(&name), &rel, depth + 1, out);
     }
     for (name, mtime) in notes {
         let rel = if rel_prefix.is_empty() { name.clone() } else { format!("{rel_prefix}/{name}") };
-        let stem = name.get(..name.len() - 3).unwrap_or(&name).to_string();
+        let stem = display_name(&name[..name.len() - 3]).into_owned();
         out.push(NoteEntry { rel, name: stem, is_dir: false, depth, modified: mtime });
     }
 }

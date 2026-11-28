@@ -347,7 +347,11 @@ impl AppState {
     /// Open a note in the editor, saving the current one first.
     /// Returns false (and toasts) on failure.
     pub fn open_note(&mut self, rel: &str) -> bool {
-        if !self.flush_note() { return false; }
+        if self.open_note.as_ref().is_some_and(|n| n.rel == rel) {
+            self.section = Section::Notes;
+            return true;
+        }
+        if !self.save_open_note() { return false; }
         match self.notes.open(rel) {
             Ok(n) => {
                 self.open_note = Some(n);
@@ -379,8 +383,22 @@ impl AppState {
         }
     }
 
+    /// Save edits and apply the naming policy. Explicit file operations use
+    /// flush_note directly so their source path stays valid during the move.
+    pub fn save_open_note(&mut self) -> bool {
+        let before = self.open_note.as_ref().map(|n| n.saved_hash);
+        if !self.flush_note() {
+            return false;
+        }
+        if self.open_note.as_ref().map(|n| n.saved_hash) != before {
+            crate::notes::ui::follow_first_line(self);
+        }
+        true
+    }
+
     pub fn save_all(&mut self) -> bool {
-        let mut saved = true;
+        // A filename change can also update a task link and its naming record.
+        let mut saved = self.save_open_note();
         if let Err(e) = self.storage.save_tasks(&mut self.store) {
             self.toast_err(format!("Could not save tasks: {e}"));
             saved = false;
@@ -394,7 +412,7 @@ impl AppState {
                 }
             }
         }
-        if self.flush_note() && saved {
+        if saved {
             self.last_save = Instant::now();
             true
         } else {

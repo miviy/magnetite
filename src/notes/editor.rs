@@ -31,8 +31,14 @@ pub struct EditorState {
     find: FindBar,
     layout: Option<LayoutCache>,
     stats: WordCount,
+    paragraph: Option<ParagraphAtCaret>,
     composing: bool,
     deferred_input: Vec<egui::Event>,
+    /// A toolbar command picked in the note bar, applied by `show`.
+    pending: Option<Action>,
+    /// Bumped for every opened note. Keys the scroll position, so a rename
+    /// keeps it while switching notes starts at the top.
+    doc: u64,
 }
 
 impl EditorState {
@@ -40,8 +46,59 @@ impl EditorState {
         *self = Self {
             reset_widget: true,
             reading: self.reading,
+            doc: self.doc.wrapping_add(1),
             ..Self::default()
         };
+    }
+}
+
+/// Start writing in a just-created note: edit mode, caret at `char_index`.
+pub(crate) fn start_writing(ed: &mut EditorState, char_index: usize) {
+    ed.reading = false;
+    jump_to(ed, char_index);
+}
+
+pub(super) fn find_open(ed: &EditorState) -> bool {
+    ed.find.open
+}
+
+pub(super) fn toggle_find(ed: &mut EditorState) {
+    if ed.find.open {
+        ed.find.open = false;
+        ed.focus_body = true;
+    } else {
+        ed.find.start();
+    }
+}
+
+/// Avoid traversing from the start of a long note on hover-only repaints.
+struct ParagraphAtCaret {
+    cursor: usize,
+    edited: Option<Instant>,
+    saved_hash: u64,
+    level: u8,
+}
+
+/// The formatting controls, drawn by the note bar. The picked command is
+/// applied to the text by the next [`show`].
+pub(super) fn toolbar(ui: &mut egui::Ui, note: &OpenNote, ed: &mut EditorState) {
+    let cursor = ed.selection.end;
+    let current = ed.paragraph.as_ref().filter(|p| {
+        p.cursor == cursor && p.edited == note.last_edit && p.saved_hash == note.saved_hash
+    });
+    let level = match current {
+        Some(p) => p.level,
+        None => {
+            let level = match markdown::paragraph_style(commands::current_line(&note.text, cursor)).kind {
+                Block::Heading(n) => n,
+                _ => 0,
+            };
+            ed.paragraph = Some(ParagraphAtCaret { cursor, edited: note.last_edit, saved_hash: note.saved_hash, level });
+            level
+        }
+    };
+    if let Some(action) = toolbar::show(ui, level) {
+        ed.pending = Some(action);
     }
 }
 
@@ -85,10 +142,7 @@ pub(super) fn status_line<'a>(note: &OpenNote, ed: &'a mut EditorState) -> &'a s
     if stats.label.is_empty() || stats.saved_hash != note.saved_hash || stats.last_edit != note.last_edit {
         let words = note.text.split_whitespace().count();
         stats.label.clear();
-        let _ = write!(
-            stats.label, "{words} word{} · {} min read",
-            if words == 1 { "" } else { "s" }, words.div_ceil(220).max(1)
-        );
+        let _ = write!(stats.label, "{words} word{}", if words == 1 { "" } else { "s" });
         stats.saved_hash = note.saved_hash;
         stats.last_edit = note.last_edit;
     }
@@ -141,7 +195,9 @@ fn layout(
             && c.active == active
             && c.galley.text() == text
         {
-            return Arc::clone(&c.galley);
+            // Using egui's cached job each frame keeps its per-paragraph layouts
+            // alive across key releases. The next edit can reuse untouched rows.
+            return ui.fonts_mut(|fonts| fonts.layout_job((*c.galley.job).clone()));
         }
     }
     let hits = markdown::matches(text, needle);
@@ -164,32 +220,47 @@ fn consume(ui: &egui::Ui, modifiers: Modifiers, key: Key) -> bool {
     ui.input_mut(|i| i.consume_key(modifiers, key))
 }
 
-/// TextEdit owns the caret. If a cursor move or edit and a list command arrive
+fn may_change_text_or_selection(event: &egui::Event) -> bool {
+    use egui::Event;
+    matches!(
+        event,
+        Event::Key { pressed: true, .. }
+            | Event::Text(_)
+            | Event::Paste(_)
+            | Event::Cut
+            | Event::PointerButton { pressed: true, .. }
+    )
+}
+
+/// TextEdit owns the caret. If a cursor move or edit and an editor command arrive
 /// together, let TextEdit apply the earlier events before running the command.
-fn order_list_input(ui: &egui::Ui, deferred: &mut Vec<egui::Event>) {
+fn order_editor_input(ui: &egui::Ui, deferred: &mut Vec<egui::Event>) {
     use egui::Event;
     ui.input_mut(|input| {
+        // egui-winit also reports Cmd+Shift+X as Cut. Capture its modifiers
+        // now so a deferred strikethrough still works after Shift is released.
+        if input.modifiers.matches_exact(Modifiers::COMMAND | Modifiers::SHIFT) {
+            for event in &mut input.events {
+                if matches!(event, Event::Cut) {
+                    *event = Event::Key {
+                        key: Key::X, physical_key: None, pressed: true, repeat: false, modifiers: input.modifiers,
+                    };
+                }
+            }
+        }
         if !deferred.is_empty() {
             input.events.splice(0..0, deferred.drain(..));
         }
         let mut earlier_edit = false;
         for (index, event) in input.events.iter().enumerate() {
-            if earlier_edit
-                && matches!(event, Event::Key {
-                pressed: true, key: Key::Enter | Key::Tab, modifiers, ..
-            } if *modifiers == Modifiers::NONE || *modifiers == Modifiers::SHIFT)
-            {
+            let command = matches!(event, Event::Key { pressed: true, key, modifiers, .. }
+                if modifiers.command || (matches!(key, Key::Enter | Key::Tab)
+                    && (*modifiers == Modifiers::NONE || *modifiers == Modifiers::SHIFT)));
+            if earlier_edit && command {
                 *deferred = input.events.split_off(index);
                 break;
             }
-            earlier_edit |= matches!(
-                event,
-                Event::Key { pressed: true, .. }
-                    | Event::Text(_)
-                    | Event::Paste(_)
-                    | Event::Cut
-                    | Event::PointerButton { pressed: true, .. }
-            );
+            earlier_edit |= may_change_text_or_selection(event);
         }
     });
     if !deferred.is_empty() {
@@ -203,6 +274,10 @@ fn format_action(action: Action, text: &mut String, selection: Range<usize>) -> 
         Action::Lines(lines) => commands::format_lines(text, selection, lines),
         Action::Link => commands::insert_link(text, selection, None),
         Action::Block(block) => commands::insert_block(text, selection, block),
+        Action::Date => {
+            let today = crate::model::today().format("%b %-d, %Y").to_string();
+            commands::insert_text(text, selection, &today)
+        }
     }
 }
 
@@ -232,17 +307,9 @@ pub fn show(
             ed.find.open = false;
             ed.focus_body = true;
         }
-        let mut action = if settings.editor_show_toolbar {
-            let level = match markdown::paragraph_style(commands::current_line(&note.text, ed.selection.end)).kind {
-                Block::Heading(n) => n,
-                _ => 0,
-            };
-            toolbar::show(ui, level, &mut ed.find)
-        } else {
-            None
-        };
+        let mut action = ed.pending.take();
         if body_focused {
-            order_list_input(ui, &mut ed.deferred_input);
+            order_editor_input(ui, &mut ed.deferred_input);
             if consume(ui, Modifiers::COMMAND, Key::F) {
                 ed.find.start();
             }
@@ -295,6 +362,9 @@ pub fn show(
                                     *url = format!("[{selected}]({url})");
                                 }
                             }
+                            if may_change_text_or_selection(event) {
+                                break;
+                            }
                         }
                     });
                 }
@@ -344,7 +414,7 @@ pub fn show(
 
     let scroll_id = if ed.reading { "reading" } else { "writing" };
     let mut scroll = egui::ScrollArea::vertical()
-        .id_salt((scroll_id, &note.rel))
+        .id_salt((scroll_id, ed.doc))
         .auto_shrink([false, false]);
     if note.text.is_empty() {
         scroll = scroll.vertical_scroll_offset(0.0);
@@ -378,6 +448,7 @@ pub fn show(
                     )
                 };
                 let r = TextEdit::multiline(&mut note.text)
+                    .hint_text("Write a note…")
                     .id(id)
                     .frame(egui::Frame::NONE)
                     .lock_focus(true)
@@ -624,6 +695,23 @@ mod tests {
     }
 
     #[test]
+    fn paste_wraps_only_when_the_frame_selection_is_current() {
+        let url = "https://example.com";
+        let mut h = Harness::new("label");
+        h.key(Modifiers::COMMAND, Key::A);
+        h.frame(vec![Event::Paste(url.into())], Modifiers::NONE);
+        assert_eq!(h.note.text, format!("[label]({url})"));
+
+        let mut h = Harness::new("label");
+        h.key(Modifiers::COMMAND, Key::A);
+        h.frame(
+            vec![Event::Text("new ".into()), Event::Paste(url.into())],
+            Modifiers::NONE,
+        );
+        assert_eq!(h.note.text, format!("new {url}"));
+    }
+
+    #[test]
     fn list_continuation_after_batched_typing() {
         let mut h = Harness::new("- buy mil");
         h.frame(
@@ -650,5 +738,49 @@ mod tests {
             Modifiers::NONE,
         );
         assert_eq!(h.note.text, "- buy milk\n- ");
+    }
+    fn press(key: Key, modifiers: Modifiers) -> Event {
+        Event::Key { key, modifiers, physical_key: None, pressed: true, repeat: false }
+    }
+
+    #[test]
+    fn bold_after_batched_selection_extension() {
+        // "make bold", caret at the end. Shift+Left x4 selects "bold", then Cmd+B,
+        // all delivered in one (slow) frame.
+        let mut h = Harness::new("make bold");
+        let mut events: Vec<Event> = (0..4).map(|_| press(Key::ArrowLeft, Modifiers::SHIFT)).collect();
+        events.push(press(Key::B, Modifiers::COMMAND));
+        h.frame(events, Modifiers::COMMAND);
+        h.frame(vec![], Modifiers::NONE);
+        assert_eq!(h.note.text, "make **bold**");
+    }
+
+    #[test]
+    fn tab_after_batched_typing() {
+        let mut h = Harness::new("- item");
+        h.frame(vec![], Modifiers::NONE); // body has held focus for a frame (focus lock filter active)
+        h.frame(vec![Event::Text("s".into()), press(Key::Tab, Modifiers::NONE)], Modifiers::NONE);
+        h.frame(vec![], Modifiers::NONE);
+        h.frame(vec![], Modifiers::NONE);
+        assert_eq!(h.note.text, "  - items");
+    }
+
+    #[test]
+    fn active_find_match_is_marked_in_galley() {
+        let mut h = Harness::new("phi phi phi");
+        h.key(Modifiers::COMMAND, Key::F);
+        h.frame(vec![Event::Text("phi".into())], Modifiers::NONE);
+        h.key(Modifiers::NONE, Key::Enter);
+        assert_eq!(h.editor.find.active, 1);
+        h.frame(vec![], Modifiers::NONE);
+        let galley = &h.editor.layout.as_ref().expect("layout").galley;
+        let underlined: Vec<_> = galley
+            .job
+            .sections
+            .iter()
+            .filter(|s| s.format.underline != egui::Stroke::NONE)
+            .map(|s| s.byte_range.start.0..s.byte_range.end.0)
+            .collect();
+        assert_eq!(underlined, vec![4..7]);
     }
 }

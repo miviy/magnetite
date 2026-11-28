@@ -752,7 +752,7 @@ fn add_task_on(st: &mut AppState, day: NaiveDate, text: &str) -> Option<Id> {
         Some(tm) => format!("{} {}", widgets::friendly_date(day, st.today), widgets::friendly_time(tm)),
         None => widgets::friendly_date(day, st.today),
     };
-    st.toast_ok(format!("Added \u{201c}{}\u{201d} \u{b7} {when}", widgets::ellipsize(title, 40)));
+    st.toast_ok(format!("Added \u{201c}{}\u{201d} ({when})", widgets::ellipsize(title, 40)));
     Some(id)
 }
 
@@ -872,7 +872,7 @@ fn task_tooltip(ui: &mut egui::Ui, st: &AppState, id: Id, ghost: Option<NaiveDat
         return;
     }
     if let Some((s, c)) = widgets::due_label(t, st.now, &pal) {
-        let s = if t.is_overdue(st.now) { format!("Overdue \u{b7} {s}") } else { s };
+        let s = if t.is_overdue(st.now) { format!("Overdue ({s})") } else { s };
         ui.label(RichText::new(s).color(c));
     }
     if let Some(r) = t.recurrence {
@@ -1076,7 +1076,7 @@ fn month_grid(
             } else {
                 // No room for chips: a count badge next to the day number.
                 let pos = egui::pos2(num_pos.x + num_w + 8.0, num_pos.y + 1.0);
-                painter.text(pos, Align2::LEFT_TOP, format!("\u{b7} {more}"), FontId::proportional(11.0), pal.muted);
+                painter.text(pos, Align2::LEFT_TOP, format!("+{more}"), FontId::proportional(11.0), pal.muted);
             }
         }
 
@@ -1149,7 +1149,7 @@ fn day_panel(
         let open = entries.iter().filter(|e| !e.ghost && !e.done).count();
         let sub = match open {
             0 => day.format("%B %-d, %Y").to_string(),
-            n => format!("{} \u{b7} {n} open", day.format("%B %-d, %Y")),
+            n => format!("{} ({n} open)", day.format("%B %-d, %Y")),
         };
         ui.label(RichText::new(sub).small().color(pal.muted));
         ui.separator();
@@ -1382,7 +1382,7 @@ fn card(ui: &mut egui::Ui, st: &mut AppState, e: &Entry, r: Rect, date: NaiveDat
             ui,
             &[
                 (&time, fmt(small.clone(), fade(lk.time, alpha), false, false)),
-                (if list_name.is_empty() { "" } else { "  \u{b7}  " }, fmt(small.clone(), fade(pal.muted, alpha), false, false)),
+                (if list_name.is_empty() { "" } else { "    " }, fmt(small.clone(), fade(pal.muted, alpha), false, false)),
                 (list_name, fmt(small, fade(pal.muted, alpha), false, false)),
             ],
             w,
@@ -1508,7 +1508,7 @@ fn quick_add_popup(ctx: &egui::Context, st: &mut AppState, cs: &mut CalState, pa
         .show(ctx, |ui| {
             egui::Frame::popup(ui.style()).show(ui, |ui| {
                 ui.set_width(250.0);
-                ui.label(RichText::new(format!("New task \u{b7} {}", qa.day.format("%A, %b %-d"))).small().color(pal.muted));
+                ui.label(RichText::new(format!("New task for {}", qa.day.format("%A, %b %-d"))).small().color(pal.muted));
                 let te = ui.add(
                     egui::TextEdit::singleline(&mut qa.text).hint_text("Task title (e.g. \u{201c}Lab report 2pm\u{201d})").desired_width(f32::INFINITY),
                 );
@@ -1528,7 +1528,7 @@ fn quick_add_popup(ctx: &egui::Context, st: &mut AppState, cs: &mut CalState, pa
                     if ui.button("Cancel").clicked() {
                         keep = false;
                     }
-                    ui.label(RichText::new("Enter to add \u{b7} Esc to cancel").small().color(pal.muted));
+                    ui.label(RichText::new("Enter to add, Esc to cancel").small().color(pal.muted));
                 });
             });
         });

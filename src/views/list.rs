@@ -464,9 +464,9 @@ fn empty_message(sel: &Selection, filter: &str, new_task_keys: &str) -> (&'stati
         return ("🔍", format!("No tasks match \u{201c}{filter}\u{201d}"), "Try another word or clear the filter".into());
     }
     match sel {
-        Selection::Smart(Smart::Today) => ("☀", "Nothing due today. Enjoy your day \u{2600}".into(), add),
+        Selection::Smart(Smart::Today) => ("☀", "Nothing due today".into(), add),
         Selection::Smart(Smart::Upcoming) => ("📅", "Nothing scheduled for the next 7 days".into(), add),
-        Selection::Smart(Smart::All) => ("🎉", "All caught up \u{2014} no open tasks".into(), add),
+        Selection::Smart(Smart::All) => ("🎉", "No open tasks".into(), add),
         Selection::Smart(Smart::Important) => {
             ("★", "No important tasks".into(), "Star a task or give it high priority to see it here".into())
         }
@@ -877,7 +877,7 @@ fn commit_rename(st: &mut AppState, r: &Rename) {
 }
 
 /// The rename field is only drawn while its row is on screen. If the row
-/// vanished (scrolled away, filtered out, deleted), commit and stop — after
+/// vanished (scrolled away, filtered out, deleted), commit and stop. After
 /// giving a freshly started rename a couple of frames to scroll into view.
 fn finish_rename_if_hidden(ctx: &egui::Context, st: &mut AppState, ls: &mut ListState, drawn: bool) {
     if drawn {
@@ -1014,7 +1014,7 @@ fn draw_header(
         x += gw + 8.0;
         let mut tail = count.to_string();
         if let Some(d) = detail {
-            tail.push_str("  \u{00b7}  ");
+            tail.push_str("    ");
             tail.push_str(&d);
         }
         if x < max_x {

@@ -116,6 +116,15 @@ pub(crate) fn insert_link(
     selection_after(text, start + pick.start..start + pick.end)
 }
 
+/// Replace the selection with `s` and leave the caret after it.
+pub(crate) fn insert_text(text: &mut String, selection: Range<usize>, s: &str) -> Range<usize> {
+    let r = byte_range(text, selection);
+    let start = r.start;
+    text.replace_range(r, s);
+    let end = selection_after(text, start..start + s.len()).end;
+    end..end
+}
+
 pub(crate) fn is_web_url(s: &str) -> bool {
     (s.strip_prefix("https://")
         .or_else(|| s.strip_prefix("http://")))

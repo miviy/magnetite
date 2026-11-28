@@ -5,6 +5,7 @@
 //! auto-save, toast expiry) ask for a single delayed repaint via
 //! `request_repaint_after`, so an idle window uses ~0% CPU.
 
+use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
@@ -19,10 +20,46 @@ use crate::views::{self, DragTask};
 const TOAST_SECS: f32 = 4.5;
 const TASK_SAVE_DEBOUNCE: Duration = Duration::from_millis(600);
 
+/// Count the whole sidebar together. A tag can occur more than once on an
+/// imported task; count it once while retaining the first spelling for display.
+struct SidebarCounts {
+    lists: HashMap<Id, usize>,
+    folders: HashMap<Id, usize>,
+    tags: Vec<(String, usize)>,
+}
+
+impl SidebarCounts {
+    fn collect(store: &model::TaskStore) -> Self {
+        let mut lists = HashMap::new();
+        let mut tags = BTreeMap::new();
+        for task in &store.tasks {
+            if !task.is_done() {
+                *lists.entry(task.list).or_default() += 1;
+            }
+            for tag in &task.tags {
+                let (_, count, last_task) = tags.entry(tag.to_lowercase())
+                    .or_insert((tag, 0, None));
+                if !task.is_done() && *last_task != Some(task.id) {
+                    *count += 1;
+                    *last_task = Some(task.id);
+                }
+            }
+        }
+        let mut folders = HashMap::new();
+        for list in &store.lists {
+            if let (Some(folder), Some(&count)) = (list.folder, lists.get(&list.id)) {
+                *folders.entry(folder).or_default() += count;
+            }
+        }
+        let tags = tags.into_values().map(|(name, count, _)| (name.clone(), count)).collect();
+        Self { lists, folders, tags }
+    }
+}
+
 pub struct MagnetiteApp {
     st: AppState,
-    /// (theme, accent, zoom) last applied to the context.
     applied_theme: Option<(ThemeChoice, [u8; 3], u32)>,
+    applied_tooltips: Option<(bool, u16)>,
     applied_fonts: Option<bool>,
     /// Deadline for the next automatic task/settings save or retry.
     save_due: Option<Instant>,
@@ -34,7 +71,7 @@ pub struct MagnetiteApp {
 impl MagnetiteApp {
     pub fn new(cc: &eframe::CreationContext<'_>, root: PathBuf) -> Self {
         let st = AppState::new(Storage::new(root));
-        let mut app = Self { st, applied_theme: None, applied_fonts: None, save_due: None, discard_on_exit: false, was_focused: true, keyboard_focus_last_frame: false };
+        let mut app = Self { st, applied_theme: None, applied_tooltips: None, applied_fonts: None, save_due: None, discard_on_exit: false, was_focused: true, keyboard_focus_last_frame: false };
         app.sync_style(&cc.egui_ctx);
         app
     }
@@ -44,6 +81,11 @@ impl MagnetiteApp {
         if self.applied_fonts != Some(s.system_fonts) {
             ctx.set_fonts(theme::fonts(s.system_fonts));
             self.applied_fonts = Some(s.system_fonts);
+        }
+        let tooltips = (s.tool_tips, s.tooltip_delay_ms);
+        if self.applied_tooltips != Some(tooltips) {
+            theme::apply_tooltips(ctx, s);
+            self.applied_tooltips = Some(tooltips);
         }
         let key = (s.theme, s.accent, (s.zoom * 100.0).round() as u32);
         if self.applied_theme != Some(key) {
@@ -206,7 +248,9 @@ impl MagnetiteApp {
             let remaining = (edited + idle).saturating_duration_since(now);
             if !remaining.is_zero() {
                 want(remaining);
-            } else if !self.st.flush_note() {
+            } else if self.st.save_open_note() {
+                ctx.request_repaint();
+            } else {
                 if let Some(note) = self.st.open_note.as_mut() {
                     note.last_edit = Some(now + Duration::from_secs(5));
                 }
@@ -350,17 +394,18 @@ impl MagnetiteApp {
             });
         });
 
+        let counts = SidebarCounts::collect(&st.store);
         // Top-level lists.
         let top: Vec<Id> = st.store.lists_in(None).iter().map(|l| l.id).collect();
         for lid in top {
-            Self::list_row(ui, st, lid, 0.0);
+            Self::list_row(ui, st, lid, 0.0, counts.lists.get(&lid).copied().unwrap_or_default());
         }
         // Folders.
         let folders: Vec<(Id, String, bool)> =
             st.store.folders_sorted().iter().map(|f| (f.id, f.name.clone(), f.collapsed)).collect();
         for (fid, name, collapsed) in folders {
             let sel = Selection::Folder(fid);
-            let count = st.count_for(&sel);
+            let count = counts.folders.get(&fid).copied().unwrap_or_default();
             let icon = (if collapsed { "▸" } else { "▾" }, None);
             let r = Self::sidebar_row(ui, st.selection == sel, icon, &name, count, false);
             // Clicking the arrow area toggles; clicking the name selects the folder.
@@ -403,24 +448,21 @@ impl MagnetiteApp {
             if !collapsed {
                 let lists: Vec<Id> = st.store.lists_in(Some(fid)).iter().map(|l| l.id).collect();
                 for lid in lists {
-                    Self::list_row(ui, st, lid, 14.0);
+                    Self::list_row(ui, st, lid, 14.0, counts.lists.get(&lid).copied().unwrap_or_default());
                 }
             }
         }
 
         // Tags.
-        let tags = st.store.all_tags();
-        if !tags.is_empty() {
+        if !counts.tags.is_empty() {
             ui.add_space(8.0);
             ui.label(RichText::new("TAGS").small().strong().color(ui.visuals().weak_text_color()));
-            for tag in tags {
-                let sel = Selection::Tag(tag.clone());
-                let count = st.count_for(&sel);
+            for (tag, count) in counts.tags {
                 let selected = matches!(&st.selection, Selection::Tag(active) if model::tag_eq(active, &tag));
                 let r = Self::sidebar_row(ui, selected, ("#", None), &tag, count, false);
                 if r.clicked() {
                     st.selected_task = None;
-                    st.selection = sel;
+                    st.selection = Selection::Tag(tag);
                     st.filter.clear();
                 }
             }
@@ -428,13 +470,12 @@ impl MagnetiteApp {
         ui.add_space(12.0);
     }
 
-    fn list_row(ui: &mut egui::Ui, st: &mut AppState, lid: Id, indent: f32) {
+    fn list_row(ui: &mut egui::Ui, st: &mut AppState, lid: Id, indent: f32, count: usize) {
         let Some(list) = st.store.list(lid) else { return };
         let name = list.name.clone();
         let color = theme::rgb(list.color);
         let folder = list.folder;
         let sel = Selection::List(lid);
-        let count = st.count_for(&sel);
         let r = ui
             .horizontal(|ui| {
                 ui.add_space(indent);
@@ -699,11 +740,11 @@ impl MagnetiteApp {
             let overdue = st.overdue_count();
             ui.label(RichText::new(format!("{open} open")).small().color(weak));
             if overdue > 0 {
-                ui.label(RichText::new(format!("· {overdue} overdue")).small().color(Color32::from_rgb(230, 90, 80)));
+                ui.label(RichText::new(format!("{overdue} overdue")).small().color(Color32::from_rgb(230, 90, 80)));
             }
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 let unsaved = st.store.dirty || st.settings_dirty || st.open_note.as_ref().is_some_and(|n| n.last_edit.is_some());
-                let (txt, tip) = if unsaved { ("● Saving…", "Changes are saved automatically") } else { ("✔ Saved", "All changes saved") };
+                let (txt, tip) = if unsaved { ("Saving…", "Changes are saved automatically") } else { ("✔ Saved", "All changes saved") };
                 ui.label(RichText::new(txt).small().color(weak))
                     .on_hover_text(format!("{tip}\nData folder: {}", st.storage.root.display()));
             });
@@ -845,7 +886,8 @@ impl MagnetiteApp {
                 let closes_note = st.open_note.as_ref().is_some_and(|n| n.rel == rel || n.rel.starts_with(&format!("{rel}/")));
                 if closes_note && !st.flush_note() { return; }
                 match st.notes.trash(&rel) {
-                    Ok(_) => {
+                    Ok(trashed) => {
+                        crate::notes::ui::relocate_auto_names(st, &rel, Some(&trashed));
                         if closes_note { st.open_note = None; }
                         st.toast("Moved to trash (restore it from the Trash in the notes sidebar)");
                     }
@@ -853,7 +895,10 @@ impl MagnetiteApp {
                 }
             }
             ConfirmAction::EmptyNoteTrash => match st.notes.empty_trash() {
-                Ok(n) => st.toast(format!("Trash emptied ({n} item(s))")),
+                Ok(n) => {
+                    crate::notes::ui::relocate_auto_names(st, crate::notes::store::TRASH_DIR, None);
+                    st.toast(format!("Trash emptied ({n} item(s))"));
+                }
                 Err(e) => st.toast_err(format!("Could not empty trash: {e}")),
             },
         }
@@ -940,9 +985,12 @@ impl eframe::App for MagnetiteApp {
         egui::Panel::top("top_bar")
             .frame(egui::Frame::side_top_panel(ui.style()).inner_margin(egui::Margin::symmetric(6, 5)))
             .show(ui, |ui| self.top_bar(ui));
-        egui::Panel::bottom("status_bar")
-            .frame(egui::Frame::side_top_panel(ui.style()).inner_margin(egui::Margin::symmetric(10, 2)))
-            .show(ui, |ui| self.status_bar(ui));
+        // The open editor has its own save indicator and word count.
+        if self.st.section != Section::Notes || self.st.open_note.is_none() {
+            egui::Panel::bottom("status_bar")
+                .frame(egui::Frame::side_top_panel(ui.style()).inner_margin(egui::Margin::symmetric(10, 2)))
+                .show(ui, |ui| self.status_bar(ui));
+        }
 
         self.content_panels(ui);
 
@@ -1013,7 +1061,7 @@ fn shortcuts_help(ui: &mut egui::Ui) {
         ("Delete selected task", "Delete".into()),
         ("Undo delete", format!("{m}Z")),
         ("Close / deselect", "Esc".into()),
-        ("— Editor —", String::new()),
+        ("Note editor", String::new()),
         ("Bold / Italic / Strikethrough", format!("{m}B  /  {m}I  /  {m}Shift+X")),
         ("Inline code / Link", format!("{m}E  /  {m}K (in editor)")),
         ("Heading 1–6 / Normal text", format!("{m}Alt+1…6  /  {m}Alt+0")),
@@ -1219,6 +1267,29 @@ mod entry_tests {
             self.frame(vec![Event::Text(text.into())]);
             self.key(Key::Enter, Modifiers::NONE);
         }
+    }
+
+    #[test]
+    fn a_new_note_accepts_typing_without_a_title_or_mouse_click() {
+        let root = std::env::temp_dir().join(format!("magnetite-new-note-keys-{}", std::process::id()));
+        let mut w = Window::open(&root);
+        w.frame(vec![]);
+        w.key(Key::N, Modifiers::COMMAND | Modifiers::SHIFT);
+        w.frame(vec![Event::Text("Cell division".into())]);
+        w.key(Key::Enter, Modifiers::NONE);
+        w.frame(vec![Event::Text("Mitosis".into())]);
+        w.key(Key::S, Modifiers::COMMAND);
+        let note = w.app.st.open_note.as_ref().unwrap();
+        assert_eq!(note.text, "Cell division\nMitosis");
+        assert_eq!(note.rel, "Notes/Cell division.md");
+        w.frame(vec![]);
+        w.frame(vec![Event::Text(" review".into())]);
+        w.key(Key::S, Modifiers::COMMAND);
+        assert_eq!(
+            std::fs::read_to_string(root.join("notes/Notes/Cell division.md")).unwrap(),
+            "Cell division\nMitosis review"
+        );
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

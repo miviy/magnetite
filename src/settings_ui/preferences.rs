@@ -2,15 +2,16 @@
 //! the same Settings instance used when creating a new profile.
 use super::{hex, parse_days, plural_days, reminder_label, zoom_slider, REMINDER_CHOICES};
 use crate::model::{Settings, Smart, SortBy, ThemeChoice, ViewMode, LIST_COLORS, MAX_REMINDER_SNOOZE_MIN};
-use crate::theme::{self, Palette};
+use crate::theme;
 use eframe::egui::{self, Response, RichText, Ui};
 
 fn group(ui: &mut Ui, title: &str, rows: impl FnOnce(&mut Ui)) {
-    ui.add_space(3.0);
+    ui.add_space(7.0);
     ui.label(RichText::new(title).font(theme::bold(15.0)));
+    let column_width = (ui.available_width() * 0.40).min(160.0);
     egui::Grid::new(title)
         .num_columns(2)
-        .min_col_width(0.0)
+        .min_col_width(column_width)
         .spacing([12.0, 6.0])
         .show(ui, rows);
     ui.add_space(4.0);
@@ -128,6 +129,15 @@ pub(super) fn general(ui: &mut Ui, s: &mut Settings, d: &Settings) {
         });
         toggle(ui, "System fonts", &mut s.system_fonts, d.system_fonts);
     });
+    group(ui, "Interaction", |ui| {
+        toggle(ui, "Tool tips", &mut s.tool_tips, d.tool_tips);
+        row(ui, "Hover delay", &mut s.tooltip_delay_ms, d.tooltip_delay_ms, |ui, value| {
+            ui.add_enabled_ui(s.tool_tips, |ui| {
+                number(ui, value, crate::model::TOOLTIP_DELAY_MS, " ms", 10.0)
+                    .on_hover_text("How long the pointer rests on a control before help appears.")
+            }).inner
+        });
+    });
 }
 
 pub(super) fn tasks(ui: &mut Ui, s: &mut Settings, d: &Settings) {
@@ -194,7 +204,7 @@ pub(super) fn notes(ui: &mut Ui, s: &mut Settings, d: &Settings) {
         toggle(ui, "Heading outline", &mut s.editor_show_outline, d.editor_show_outline);
         toggle(
             ui,
-            "Word count and reading time",
+            "Word count",
             &mut s.editor_show_word_count,
             d.editor_show_word_count,
         );
@@ -280,18 +290,15 @@ pub(super) fn focus(ui: &mut Ui, s: &mut Settings, d: &Settings) {
     });
 }
 
-pub(super) fn advanced(ui: &mut Ui, s: &mut Settings, d: &Settings, pal: &Palette) {
-    egui::Frame::new().stroke(egui::Stroke::new(1.0, pal.warn)).corner_radius(5).inner_margin(8).show(ui, |ui| {
-        ui.label(RichText::new("Advanced settings").strong().color(pal.warn));
-        ui.label("A longer autosave delay leaves more edits in memory before they reach disk. Disabling archiving keeps every completed task in memory.");
-    });
+pub(super) fn advanced(ui: &mut Ui, s: &mut Settings, d: &Settings) {
     group(ui, "Saving and storage", |ui| {
         row(
             ui,
             "Note autosave delay",
             &mut s.autosave_secs,
             d.autosave_secs,
-            |ui, v| number(ui, v, 0.2..=60.0, " s", 0.1),
+            |ui, v| number(ui, v, 0.2..=60.0, " s", 0.1)
+                .on_hover_text("Save the open note after this pause in typing."),
         );
         row(
             ui,

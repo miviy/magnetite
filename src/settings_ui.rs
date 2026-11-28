@@ -123,40 +123,58 @@ pub fn show(ctx: &egui::Context, st: &mut AppState) {
         .fade_in(false)
         .fade_out(false)
         .open(&mut open)
-        .default_size([480.0, 405.0])
+        .default_size([584.0, 430.0])
         .min_size([265.0, 120.0])
         .collapsible(false)
         .pivot(egui::Align2::CENTER_CENTER)
         .default_pos(ctx.content_rect().center())
         .show(ctx, |ui| {
             let pal = theme::palette(ui, &s);
-            ui.horizontal_wrapped(|ui| {
-                for (page, label) in SettingsTab::TABS {
-                    ui.selectable_value(&mut tab, page, label);
-                }
-            });
-            ui.separator();
-            egui::ScrollArea::vertical().id_salt(tab).auto_shrink([false, false]).show(ui, |ui| {
-                ui.spacing_mut().item_spacing.y = 7.0;
-                let defaults = Settings::default();
-                match tab {
-                    SettingsTab::General => {
-                        preferences::general(ui, &mut s, &defaults);
-                        if ui.button("Keyboard shortcuts").clicked() { pending.shortcuts = true; }
+            let side_navigation = ui.available_width() >= 550.0;
+            if side_navigation {
+                egui::Panel::left("settings_pages")
+                    .exact_size(108.0)
+                    .resizable(false)
+                    .frame(egui::Frame::NONE.inner_margin(egui::Margin { right: 10, ..Default::default() }))
+                    .show(ui, |ui| {
+                        ui.with_layout(Layout::top_down_justified(Align::Min), |ui| {
+                            for (page, label) in SettingsTab::TABS {
+                                ui.selectable_value(&mut tab, page, label);
+                            }
+                        });
+                    });
+            } else {
+                ui.horizontal_wrapped(|ui| {
+                    for (page, label) in SettingsTab::TABS {
+                        ui.selectable_value(&mut tab, page, label);
                     }
-                    SettingsTab::Tasks => preferences::tasks(ui, &mut s, &defaults),
-                    SettingsTab::Notes => preferences::notes(ui, &mut s, &defaults),
-                    SettingsTab::Focus => {
-                        preferences::focus(ui, &mut s, &defaults);
-                        notifications_section(ui, &s, &pal, &mut pending);
+                });
+                ui.separator();
+            }
+            let inset = egui::Margin { left: if side_navigation { 16 } else { 2 }, right: 4, ..Default::default() };
+            egui::Frame::NONE.inner_margin(inset).show(ui, |ui| {
+                egui::ScrollArea::vertical().id_salt(tab).auto_shrink([false, false]).show(ui, |ui| {
+                    ui.spacing_mut().item_spacing.y = 7.0;
+                    let defaults = Settings::default();
+                    match tab {
+                        SettingsTab::General => {
+                            preferences::general(ui, &mut s, &defaults);
+                            if ui.button("Keyboard shortcuts").on_hover_text("Show available shortcuts (F1).").clicked() { pending.shortcuts = true; }
+                        }
+                        SettingsTab::Tasks => preferences::tasks(ui, &mut s, &defaults),
+                        SettingsTab::Notes => preferences::notes(ui, &mut s, &defaults),
+                        SettingsTab::Focus => {
+                            preferences::focus(ui, &mut s, &defaults);
+                            notifications_section(ui, &s, &mut pending);
+                        }
+                        SettingsTab::Advanced => {
+                            preferences::advanced(ui, &mut s, &defaults);
+                            let archive = ctx.data(|d| d.get_temp::<Arc<ArchiveView>>(temp_id(ARCHIVE_ID)));
+                            data_section(ui, st, &pal, archive.as_deref(), &mut pending);
+                            about_section(ui, &pal);
+                        }
                     }
-                    SettingsTab::Advanced => {
-                        preferences::advanced(ui, &mut s, &defaults, &pal);
-                        let archive = ctx.data(|d| d.get_temp::<Arc<ArchiveView>>(temp_id(ARCHIVE_ID)));
-                        data_section(ui, st, &pal, archive.as_deref(), &mut pending);
-                        about_section(ui, st, &pal, &mut pending);
-                    }
-                }
+                });
             });
         });
     if previous_tab != Some(tab) {
@@ -262,22 +280,19 @@ fn reminder_label(m: Option<u32>) -> String {
     }
 }
 
-fn notifications_section(ui: &mut egui::Ui, s: &Settings, pal: &Palette, pending: &mut Pending) {
-    ui.horizontal(|ui| {
-        let b = ui.add_enabled(s.notifications, egui::Button::new("Send test notification"));
-        if b.on_disabled_hover_text("Enable notifications first").clicked() {
-            pending.test_notification = true;
-        }
-    });
-    let how = match ui.ctx().os() {
-        egui::os::OperatingSystem::Mac => {
-            "Shown through Notification Center. If nothing appears, allow notifications for \
-             \u{201c}Script Editor\u{201d} in System Settings \u{203a} Notifications."
-        }
-        egui::os::OperatingSystem::Windows => "Shown as a Windows toast notification.",
-        _ => "Uses notify-send (part of libnotify) and your desktop's notification service.",
+fn notifications_section(ui: &mut egui::Ui, s: &Settings, pending: &mut Pending) {
+    let help = match ui.ctx().os() {
+        egui::os::OperatingSystem::Mac => "Send a sample alert. Allow Script Editor in System Settings > Notifications.",
+        egui::os::OperatingSystem::Windows => "Send a sample Windows notification.",
+        _ => "Send a sample alert through notify-send.",
     };
-    note(ui, pal, how);
+    if ui.add_enabled(s.notifications, egui::Button::new("Test notification"))
+        .on_hover_text(help)
+        .on_disabled_hover_text("Turn on desktop notifications to send a test.")
+        .clicked()
+    {
+        pending.test_notification = true;
+    }
 }
 
 fn data_section(ui: &mut egui::Ui, st: &AppState, pal: &Palette, archive: Option<&ArchiveView>, pending: &mut Pending) {
@@ -413,39 +428,12 @@ fn archive_row(ui: &mut egui::Ui, st: &AppState, pal: &Palette, row: &ArchivedRo
     });
 }
 
-fn about_section(ui: &mut egui::Ui, st: &AppState, pal: &Palette, pending: &mut Pending) {
+fn about_section(ui: &mut egui::Ui, pal: &Palette) {
     section(ui, "About", |ui| {
         ui.horizontal(|ui| {
-            ui.label(RichText::new("Magnetite").font(theme::bold(16.0)).color(pal.accent));
-            ui.label(RichText::new(format!("v{}", env!("CARGO_PKG_VERSION"))).color(pal.muted));
+            ui.label(RichText::new("Magnetite").font(theme::bold(16.0)));
+            ui.label(RichText::new(env!("CARGO_PKG_VERSION")).color(pal.muted));
         });
-        ui.label("A tiny, memory-frugal productivity app: tasks, views and Markdown notes.");
-        ui.add_space(2.0);
-        note(ui, pal, "Everything is stored as plain files you own, inside the data folder:");
-        let rows = [
-            ("tasks.json", "folders, lists and tasks"),
-            ("archive.jsonl", "archived completed tasks, one per line"),
-            ("notes/", "one .md file per note, in a folder per notebook (class)"),
-            ("settings.json", "these preferences"),
-        ];
-        egui::Grid::new("tempo.settings.files").num_columns(2).spacing([12.0, 2.0]).show(ui, |ui| {
-            for (file, what) in rows {
-                ui.label(RichText::new(file).monospace().small());
-                ui.label(RichText::new(what).small().color(pal.muted));
-                ui.end_row();
-            }
-        });
-        note(
-            ui,
-            pal,
-            &format!(
-                "Notes are ordinary Markdown, so any editor or sync tool can open them. {}",
-                if st.store.tasks.is_empty() { "" } else { "Back up the whole folder to keep everything." }
-            ),
-        );
-        if ui.button("\u{2328} Keyboard shortcuts").clicked() {
-            pending.shortcuts = true;
-        }
     });
 }
 
@@ -782,8 +770,9 @@ fn write_task(out: &mut String, t: &Task) {
         meta.push(format!("done {}", c.format("%Y-%m-%d")));
     }
     if !meta.is_empty() {
-        out.push_str(" \u{2014} ");
-        out.push_str(&meta.join(" \u{b7} "));
+        out.push_str(" (");
+        out.push_str(&meta.join(", "));
+        out.push(')');
     }
     for tag in &t.tags {
         let tag: String = one_line(tag).chars().map(|c| if c.is_whitespace() { '-' } else { c }).collect();
@@ -853,18 +842,18 @@ mod tests {
         let md = export_markdown(&s);
         let expected = "# Magnetite tasks\n\
             \n## Inbox\n\n\
-            - [ ] Buy milk \u{2014} starts 2026-11-25\n\
+            - [ ] Buy milk (starts 2026-11-25)\n\
             \n## Errands\n\n\
             _No tasks_\n\
             \n## School\n\
             \n### Math\n\n\
-            - [ ] Problem set 3 \u{2014} due 2026-11-20 17:00 \u{b7} in progress \u{b7} high priority \u{b7} important \u{b7} repeats every week \u{b7} ~1h 30m #math #two-words\n\
+            - [ ] Problem set 3 (due 2026-11-20 17:00, in progress, high priority, important, repeats every week, ~1h 30m) #math #two-words\n\
             \x20 - [x] Q1\n\
             \x20 - [ ] Q2\n\
             \x20 > Line one\n\
             \x20 >\n\
             \x20 > Line three\n\
-            - [x] Old quiz \u{2014} done 2026-11-18\n\
+            - [x] Old quiz (done 2026-11-18)\n\
             \n## Empty folder\n\
             \n_No lists_\n";
         assert_eq!(md, expected);

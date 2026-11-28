@@ -79,7 +79,7 @@ const WEEKEND_MASK: u8 = 0b110_0000;
 /// Stable id of the quick-add text field.
 const QUICK_ADD_ID: &str = "tempo.quick_add";
 
-const HINT: &str = "Add a task \u{2014} try: Essay draft fri 5pm !high #english every week";
+const HINT: &str = "Add a task…";
 
 // ===========================================================================
 // Tokenizer
@@ -678,6 +678,16 @@ impl Parser<'_> {
     fn run(&mut self) {
         let mut i = 0;
         while i < self.toks.len() {
+            if self.title_day_part(i) {
+                let tail = i + 2;
+                // A quoted list or explicit connector still belongs to the parser.
+                i = if self.toks[tail].kind == Kind::List || self.connectors(tail).0 > tail {
+                    tail
+                } else {
+                    tail + 1
+                };
+                continue;
+            }
             let n = match self.toks[i].kind {
                 Kind::List => {
                     let name = self.toks[i].raw.trim();
@@ -1033,11 +1043,20 @@ impl Parser<'_> {
         if !matches!(day, "today" | "tomorrow" | "tonight") && weekday_from(day).is_none() {
             return false;
         }
-        if matches!(self.w(i + 1), "morning" | "afternoon" | "evening" | "night")
-            && !self.is_lower(i + 1) && self.toks.get(i + 2).is_some_and(|t| t.raw.starts_with(char::is_uppercase)) {
-            return true;
-        }
         !self.date_word_context(i)
+    }
+
+    // Skip all three words together so "Morning" (or another word in
+    // the name) cannot be picked up on its own in a later iteration.
+    fn title_day_part(&self, i: usize) -> bool {
+        let day = self.w(i);
+        i > 0
+            && !self.is_lower(i)
+            && (matches!(day, "today" | "tomorrow" | "tonight") || weekday_from(day).is_some())
+            && matches!(self.w(i + 1), "morning" | "afternoon" | "evening" | "night")
+            && !self.is_lower(i + 1)
+            && self.toks.get(i + 2).is_some_and(|t| t.raw.starts_with(char::is_uppercase))
+            && self.date_at(i).is_some()
     }
 
     /// "sun" and "sat" are also ordinary English words ("sun cream", "sat
@@ -1527,7 +1546,7 @@ pub fn apply(st: &mut AppState, parsed: Parsed) -> Id {
     let list_name = st.store.list(list).map(|l| l.name.as_str()).unwrap_or("Inbox");
     let mut msg = format!("Added to {list_name}");
     if let Some(d) = due {
-        msg.push_str(" \u{b7} due ");
+        msg.push_str(", due ");
         msg.push_str(&widgets::friendly_date(d, today));
         if let Some(tm) = due_time {
             msg.push(' ');
@@ -1535,10 +1554,10 @@ pub fn apply(st: &mut AppState, parsed: Parsed) -> Id {
         }
     }
     if repeats {
-        msg.push_str(" \u{b7} repeats");
+        msg.push_str(", repeats");
     }
     match missing_list {
-        Some(name) => st.toast(format!("No list matches \u{201c}{name}\u{201d} \u{b7} {msg}")),
+        Some(name) => st.toast(format!("No list matches \u{201c}{name}\u{201d}. {msg}")),
         None => st.toast_ok(msg),
     }
     id
@@ -1601,7 +1620,7 @@ pub fn quick_add_bar(ui: &mut egui::Ui, st: &mut AppState) {
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
             ui.menu_button(RichText::new(" ? ").strong(), syntax_help)
                 .response
-                .on_hover_text("Quick-add syntax: dates, times, #tags, @lists, priorities, repeats…");
+                .on_hover_text("Examples for dates, tags and repeating tasks");
             let can_add = !st.quick_add_text.trim().is_empty();
             if ui.add_enabled(can_add, egui::Button::new("Add")).on_hover_text("Add task (Enter)").clicked() {
                 add_clicked = true;
@@ -2308,9 +2327,18 @@ mod tests {
     fn dates_inside_names_and_sentence_punctuation() {
         for title in ["Read Monday Night Football article", "Watch Friday Night Lights",
             "Read USA Today article", "Read Tomorrow Never Dies", "Watch The Day After Tomorrow",
-            "Practice Sunday school songs"] {
+            "Practice Sunday school songs", "Watch Sunday Morning Live", "Read Sunday Morning Today"] {
             let parsed = p(title);
-            assert_eq!((parsed.title.as_str(), parsed.due), (title, None));
+            assert_eq!((parsed.title.as_str(), parsed.due, parsed.due_time), (title, None, None));
+        }
+        for (input, title) in [
+            ("Watch Sunday Morning Live by Sunday at 9am", "Watch Sunday Morning Live"),
+            ("Watch Sunday Morning \"Live\" by Sunday at 9am", "Watch Sunday Morning Live"),
+            ("Watch Sunday Morning By Sunday at 9am", "Watch Sunday Morning"),
+        ] {
+            let parsed = p(input);
+            assert_eq!(parsed.title, title);
+            assert_eq!((parsed.due, parsed.due_time), (Some(d(2026, 11, 22)), Some(t(9, 0))));
         }
         assert_eq!(due("Read Friday Night Lights by Monday!"), Some(d(2026, 11, 23)));
         assert_eq!(due("Finish essay tomorrow!"), Some(d(2026, 11, 21)));

@@ -7,6 +7,7 @@
 #![cfg_attr(all(not(debug_assertions), windows), windows_subsystem = "windows")]
 
 mod app;
+mod icons;
 mod model;
 mod notes;
 mod palette;
@@ -94,7 +95,7 @@ fn main() -> eframe::Result {
     };
     eframe::run_native("Magnetite", options, Box::new(move |cc| {
         #[cfg(target_os = "macos")]
-        route_quit_through_window();
+        macos_quit::install(&cc.egui_ctx);
         Ok(Box::new(app::MagnetiteApp::new(cc, root)))
     }))
 }
@@ -113,20 +114,57 @@ impl eframe::App for StartupError {
     }
 }
 
-/// The default Quit item calls terminate: directly, bypassing the window's
-/// close-request event and its chance to keep unsaved work on screen.
 #[cfg(target_os = "macos")]
-fn route_quit_through_window() {
-    use objc2::{sel, MainThreadMarker};
-    use objc2_app_kit::NSApplication;
-    let Some(main_thread) = MainThreadMarker::new() else { return };
-    let app = NSApplication::sharedApplication(main_thread);
-    let Some(menu) = app.mainMenu().and_then(|bar| bar.itemAtIndex(0)).and_then(|item| item.submenu()) else { return };
-    for item in menu.itemArray().iter() {
-        if item.action() == Some(sel!(terminate:)) {
-            // SAFETY: both actions have AppKit's one-sender IBAction signature.
-            // The native responder chain routes performClose: to the window.
-            unsafe { item.setAction(Some(sel!(performClose:))) };
+mod macos_quit {
+    use std::cell::RefCell;
+
+    use eframe::egui;
+    use objc2::runtime::{AnyObject, Imp, Sel};
+    use objc2::{ffi, sel, MainThreadMarker};
+    use objc2_app_kit::{NSApplication, NSApplicationTerminateReply};
+
+    thread_local! {
+        static CONTEXT: RefCell<Option<egui::Context>> = const { RefCell::new(None) };
+    }
+
+    extern "C-unwind" fn should_terminate(
+        _: &AnyObject,
+        _: Sel,
+        _: &NSApplication,
+    ) -> NSApplicationTerminateReply {
+        let Some(ctx) = CONTEXT.with(|ctx| ctx.borrow().clone()) else {
+            return NSApplicationTerminateReply::TerminateNow;
+        };
+        // Cancel AppKit's immediate exit. The next egui frame can finish
+        // edits, save, and ask whether to quit if saving fails.
+        ctx.send_viewport_cmd_to(egui::ViewportId::ROOT, egui::ViewportCommand::Close);
+        NSApplicationTerminateReply::TerminateCancel
+    }
+
+    pub(super) fn install(ctx: &egui::Context) {
+        let Some(main_thread) = MainThreadMarker::new() else { return };
+        let app = NSApplication::sharedApplication(main_thread);
+        let Some(delegate) = app.delegate() else { return };
+        let object: &AnyObject = (*delegate).as_ref();
+        let class = object.class();
+        let selector = sel!(applicationShouldTerminate:);
+        if class.responds_to(selector) {
+            return;
+        }
+        // SAFETY: AppKit calls this selector on the main thread with one
+        // object argument and an NSUInteger result (Q on 64-bit macOS).
+        // Add only the missing callback; winit keeps its delegate and methods.
+        let installed = unsafe {
+            type QuitCallback = extern "C-unwind" fn(&AnyObject, Sel, &NSApplication) -> NSApplicationTerminateReply;
+            ffi::class_addMethod(
+                std::ptr::from_ref(class).cast_mut(),
+                selector,
+                std::mem::transmute::<QuitCallback, Imp>(should_terminate),
+                c"Q@:@".as_ptr(),
+            )
+        };
+        if installed.as_bool() {
+            CONTEXT.with(|slot| slot.replace(Some(ctx.clone())));
         }
     }
 }

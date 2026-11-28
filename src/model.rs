@@ -494,6 +494,7 @@ impl SortBy {
     }
 }
 
+pub const TOOLTIP_DELAY_MS: std::ops::RangeInclusive<u16> = 100..=3000;
 pub const MAX_REMINDER_SNOOZE_MIN: u32 = 24 * 60;
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -502,6 +503,8 @@ pub struct Settings {
     pub theme: ThemeChoice,
     /// UI zoom factor (1.0 = 100%).
     pub zoom: f32,
+    pub tool_tips: bool,
+    pub tooltip_delay_ms: u16,
     pub view: ViewMode,
     pub sort: SortBy,
     /// Smart list selected when the app starts.
@@ -549,6 +552,8 @@ impl Default for Settings {
         Self {
             theme: ThemeChoice::Dark,
             zoom: 1.0,
+            tool_tips: true,
+            tooltip_delay_ms: 500,
             view: ViewMode::List,
             sort: SortBy::Manual,
             startup_list: Smart::Today,
@@ -596,6 +601,10 @@ pub struct TaskStore {
     pub lists: Vec<List>,
     #[serde(default)]
     pub tasks: Vec<Task>,
+    /// First-line names assigned by the editor, keyed by note path. A missing
+    /// entry means the filename belongs to the user (including older notes).
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub auto_note_names: std::collections::BTreeMap<String, String>,
     /// Set by every mutation; cleared by the storage layer after a save.
     #[serde(skip)]
     pub dirty: bool,

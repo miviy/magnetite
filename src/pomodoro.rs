@@ -325,8 +325,8 @@ pub fn start(st: &mut AppState, task: Option<Id>) {
     st.pomodoro.start_work(task, now, &st.settings);
     let mins = minutes_of(phase_len(Phase::Work, &st.settings));
     let msg = match task.and_then(|id| st.store.task(id)) {
-        Some(t) => format!("Focus: {} \u{2014} {mins} min", widgets::ellipsize(&t.title, 48)),
-        None => format!("Focus session started \u{2014} {mins} min"),
+        Some(t) => format!("Focus on {} ({mins} min)", widgets::ellipsize(&t.title, 48)),
+        None => format!("Started a {mins}-minute focus session"),
     };
     st.toast_ok(msg);
 }
@@ -470,7 +470,7 @@ pub fn compact(ui: &mut egui::Ui, st: &mut AppState) {
 fn stats_line(p: &Pomodoro) -> String {
     let n = p.sessions_today;
     let s = if n == 1 { "" } else { "s" };
-    format!("{n} session{s} \u{b7} {} min today", p.focus_minutes_today())
+    format!("{n} session{s} ({} min today)", p.focus_minutes_today())
 }
 
 fn idle_menu(ui: &mut egui::Ui, st: &mut AppState, pal: &theme::Palette) {

@@ -110,6 +110,18 @@ pub fn rgb(c: [u8; 3]) -> Color32 {
     Color32::from_rgb(c[0], c[1], c[2])
 }
 
+pub fn apply_tooltips(ctx: &egui::Context, settings: &Settings) {
+    // egui routes hover text for enabled, disabled and truncated widgets through
+    // this delay. Infinite delays do not schedule a repaint timer in egui.
+    let delay = if settings.tool_tips { f32::from(settings.tooltip_delay_ms) / 1000.0 } else { f32::INFINITY };
+    for theme in [egui::Theme::Dark, egui::Theme::Light] {
+        ctx.style_mut_of(theme, |style| {
+            style.interaction.tooltip_delay = delay;
+            style.interaction.tooltip_grace_time = 0.0;
+        });
+    }
+}
+
 /// Apply theme, accent, spacing and zoom.
 pub fn apply(ctx: &egui::Context, settings: &Settings) {
     let pref = match settings.theme {
