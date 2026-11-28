@@ -372,6 +372,8 @@ impl NoteStore {
             let max = 120 - suffix.len();
             let prefix = &base[..base.floor_char_boundary(base.len().min(max))];
             let candidate = format!("{}{suffix}", prefix.trim_end());
+            // Check and rename exactly the name the filesystem will get.
+            let candidate = sanitize_component(&candidate).unwrap_or(candidate);
             if reserved(&target(&candidate)) {
                 continue;
             }

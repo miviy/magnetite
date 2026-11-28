@@ -141,6 +141,11 @@ pub(super) fn toggle_mode(ed: &mut EditorState) {
     if ed.composing {
         return;
     }
+    if !ed.deferred_input.is_empty() {
+        // Apply queued typing first; `show` switches modes afterwards.
+        ed.toggle_after_input = true;
+        return;
+    }
     ed.reading = !ed.reading;
     ed.jump = Some(ed.selection.start);
     ed.find.open = false;
@@ -313,14 +318,9 @@ pub fn show(
     let mut output = EditorOutput::default();
     let mut scroll_to = ed.jump.take();
     if consume(ui, Modifiers::COMMAND | Modifiers::SHIFT, Key::P) {
-        if ed.deferred_input.is_empty() {
-            toggle_mode(ed);
-            scroll_to = ed.jump.take();
-        } else {
-            // Text typed before the shortcut is still queued for the editor:
-            // switch once it has been applied.
-            ed.toggle_after_input = true;
-        }
+        // With typing still queued, this only schedules the switch.
+        toggle_mode(ed);
+        scroll_to = ed.jump.take();
     }
     let style = Style::from_ui(ui, settings);
     if !ed.reading {
@@ -328,7 +328,8 @@ pub fn show(
             ed.find.open = false;
             ed.focus_body = true;
         }
-        let mut action = ed.pending.take();
+        // A toolbar command never applies to provisional IME text.
+        let mut action = ed.pending.take().filter(|_| !ed.composing);
         if body_focused {
             order_editor_input(ui, &mut ed.deferred_input);
             if consume(ui, Modifiers::COMMAND, Key::F) {

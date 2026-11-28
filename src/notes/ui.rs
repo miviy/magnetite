@@ -173,7 +173,7 @@ struct HomeCache {
 /// UI state of the notes section (lives in `AppState::notes_ui`).
 pub struct NotesUi {
     /// Path of the open note whose automatic filename update failed.
-    rename_pending: Option<String>,
+    rename_pending: std::collections::BTreeSet<String>,
     /// Set by the global Cmd+Shift+N shortcut: create a new note.
     pub request_new_note: bool,
     /// Expanded folders (rel paths).
@@ -220,7 +220,7 @@ pub struct NotesUi {
 impl Default for NotesUi {
     fn default() -> Self {
         Self {
-            rename_pending: None,
+            rename_pending: std::collections::BTreeSet::new(),
             request_new_note: false,
             expanded: HashSet::new(),
             current_folder: None,
@@ -1810,9 +1810,8 @@ pub(crate) fn relocate_auto_names(st: &mut AppState, old: &str, new: Option<&str
 /// Update every reference to a renamed / moved item.
 fn path_changed(st: &mut AppState, old: &str, new: &str) {
     relocate_auto_names(st, old, Some(new));
-    if let Some(pending) = st.notes_ui.rename_pending.as_deref().and_then(|p| rewrite_rel(old, new, p)) {
-        st.notes_ui.rename_pending = Some(pending);
-    }
+    let pending = std::mem::take(&mut st.notes_ui.rename_pending);
+    st.notes_ui.rename_pending = pending.into_iter().map(|p| rewrite_rel(old, new, &p).unwrap_or(p)).collect();
     let nui = &mut st.notes_ui;
     if let Some(n) = st.open_note.as_mut() {
         if let Some(r) = rewrite_rel(old, new, &n.rel) {
@@ -2295,7 +2294,7 @@ pub(crate) fn follow_first_line(st: &mut AppState) {
     let Some(note) = st.open_note.as_ref() else { return };
     let key = super::path_key(&note.rel).into_owned();
     let Some(record) = st.store.auto_note_names.get_mut(&key) else {
-        st.notes_ui.rename_pending = None;
+        st.notes_ui.rename_pending.remove(&note.rel);
         return;
     };
     // Magnetite just saved this content: it identifies the note from now on.
@@ -2307,11 +2306,11 @@ pub(crate) fn follow_first_line(st: &mut AppState) {
     // An in-progress explicit rename takes precedence over idle autosave.
     // The automatic name is applied on a later Save if the draft is dropped.
     if st.notes_ui.title_for.as_ref() == Some(&note.rel) && st.notes_ui.title_buf != note.title() {
-        st.notes_ui.rename_pending = Some(note.rel.clone());
+        st.notes_ui.rename_pending.insert(note.rel.clone());
         return;
     }
     let Some(name) = name_from_text(&note.text).filter(|name| !super::same_spelling(&previous, name)) else {
-        st.notes_ui.rename_pending = None;
+        st.notes_ui.rename_pending.remove(&note.rel);
         return;
     };
     let old = note.rel.clone();
@@ -2326,10 +2325,11 @@ pub(crate) fn follow_first_line(st: &mut AppState) {
             .keys()
             .filter(|key| eq_ci(key, target))
             .filter_map(|key| alias_chain_end(aliases, key))
-            .any(|owner| *owner != old)
+            .any(|owner| super::path_key(owner) != super::path_key(&old))
     };
     match st.notes.rename_from_line(&old, &name, reserved) {
         Ok(new_rel) => {
+            st.notes_ui.rename_pending.remove(&old);
             // The note lives at this name again: links to it need no alias.
             st.store.note_aliases.remove(super::path_key(&new_rel).as_ref());
             path_changed(st, &old, &new_rel);
@@ -2337,11 +2337,10 @@ pub(crate) fn follow_first_line(st: &mut AppState) {
             // Links that name the old file keep opening the note.
             st.store.note_aliases.insert(super::path_key(&old).into_owned(), new_rel);
             st.store.dirty = true;
-            st.notes_ui.rename_pending = None;
         }
         Err(e) => {
             // Retried on the next Save, even without another edit.
-            st.notes_ui.rename_pending = Some(old);
+            st.notes_ui.rename_pending.insert(old);
             st.toast_err(format!("Note saved. Could not update its filename: {e}. Save again to retry."));
         }
     }
@@ -2361,7 +2360,7 @@ pub(crate) fn note_saved(st: &mut AppState) {
 
 /// An earlier filename update of the open note failed and should be retried.
 pub(crate) fn rename_pending(st: &AppState) -> bool {
-    st.open_note.as_ref().is_some_and(|n| st.notes_ui.rename_pending.as_deref() == Some(n.rel.as_str()))
+    st.open_note.as_ref().is_some_and(|n| st.notes_ui.rename_pending.contains(&n.rel))
 }
 
 /// Check the open note's automatic-name record against the note just read
@@ -2420,7 +2419,11 @@ fn alias_target(st: &AppState, t: &LinkTarget, cur_rel: &str, by_name: bool) -> 
     let nb = notebook_of(cur_rel);
     let by_path = cands.iter().flatten().find_map(|c| aliases.iter().find(|(old, _)| eq_ci(old, c)));
     let by_name_match = || {
-        let named = |old: &&String| !stem.is_empty() && eq_ci(display_name(old), stem);
+        // Names match as for live notes, also in their file-name-safe form.
+        let safe = sanitize_component(stem).filter(|s| s != stem);
+        let named = |old: &&String| {
+            !stem.is_empty() && (eq_ci(display_name(old), stem) || safe.as_deref().is_some_and(|s| eq_ci(display_name(old), s)))
+        };
         let mut matches = aliases.iter().filter(|(old, _)| named(old));
         let all: Vec<_> = matches.by_ref().collect();
         all.iter().find(|(old, _)| !nb.is_empty() && notebook_of(old) == nb).or(all.first()).copied()

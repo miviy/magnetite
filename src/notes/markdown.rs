@@ -817,13 +817,7 @@ mod tests {
     }
 
     fn visible(s: &str) -> String {
-        let mut out = String::new();
-        inline(s, |span| {
-            if span.ink != Ink::Marker {
-                out.push_str(span.text)
-            }
-        });
-        out
+        visible_inline(s)
     }
 
     #[test]

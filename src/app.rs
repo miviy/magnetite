@@ -903,18 +903,20 @@ impl MagnetiteApp {
                     Err(e) => st.toast_err(format!("Could not delete: {e}")),
                 }
             }
-            ConfirmAction::EmptyNoteTrash(names) => match st.notes.empty_trash(&names) {
-                Ok(n) => {
-                    // Forget names only for the items that are really gone.
-                    let gone: Vec<&String> = names.iter().map(|(name, _)| name).filter(|name| st.notes.trash_identity(name).is_none()).collect();
-                    for name in gone {
-                        let trashed = format!("{}/{name}", crate::notes::store::TRASH_DIR);
-                        crate::notes::ui::relocate_auto_names(st, &trashed, None);
-                    }
-                    st.toast(format!("Trash emptied ({n} item(s))"));
+            ConfirmAction::EmptyNoteTrash(names) => {
+                let result = st.notes.empty_trash(&names);
+                // Forget names for every item that is really gone, even if a
+                // later deletion failed.
+                let gone: Vec<&String> = names.iter().map(|(name, _)| name).filter(|name| st.notes.trash_identity(name).is_none()).collect();
+                for name in gone {
+                    let trashed = format!("{}/{name}", crate::notes::store::TRASH_DIR);
+                    crate::notes::ui::relocate_auto_names(st, &trashed, None);
                 }
-                Err(e) => st.toast_err(format!("Could not empty trash: {e}")),
-            },
+                match result {
+                    Ok(n) => st.toast(format!("Trash emptied ({n} item(s))")),
+                    Err(e) => st.toast_err(format!("Could not empty trash: {e}")),
+                }
+            }
         }
     }
 
