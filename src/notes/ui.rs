@@ -445,6 +445,10 @@ fn check_external_change(st: &mut AppState) {
     if disk_note.saved_hash == note.saved_hash {
         // Unchanged, or only touched (e.g. by a sync tool): content is what we have.
         note.disk_mtime = disk_note.disk_mtime;
+        // Back on disk: warn again if it disappears later.
+        if st.notes_ui.conflict_warned.as_ref().is_some_and(|(r, hash)| *r == rel && hash.is_none()) {
+            st.notes_ui.conflict_warned = None;
+        }
         return;
     }
     let key = Some((rel, Some(disk_note.saved_hash)));
@@ -1460,7 +1464,12 @@ fn apply(ui: &egui::Ui, st: &mut AppState, action: Action) {
         Action::Restore(name) => restore(st, &name),
         Action::EmptyTrash => {
             let items = st.notes_ui.trash.clone().unwrap_or_else(|| st.notes.trash_items());
-            let names: Vec<String> = items.into_iter().map(|(name, _)| name).collect();
+            // Each item is confirmed together with its identity, so a different
+            // item that later takes the same name is not deleted.
+            let names: Vec<(String, u64)> = items
+                .into_iter()
+                .filter_map(|(name, _)| st.notes.trash_identity(&name).map(|id| (name, id)))
+                .collect();
             let n = names.len();
             st.confirm = Some(Confirm {
                 title: "Empty trash?".into(),

@@ -64,7 +64,7 @@ pub enum ConfirmAction {
     /// Delete a note or notes folder (moves it to the trash).
     TrashNote(String),
     /// Permanently delete exactly these trash items (the ones the user saw).
-    EmptyNoteTrash(Vec<String>),
+    EmptyNoteTrash(Vec<(String, u64)>),
     QuitWithoutSaving,
 }
 

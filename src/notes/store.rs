@@ -207,10 +207,13 @@ impl NoteStore {
             };
             if parent.is_empty() { file } else { format!("{parent}/{file}") }
         };
+        // With a collision counter the name must still fit in 255 bytes.
+        let room = 255 - " 10000".len() - ext.map_or(0, |e| e.len() + 1);
+        let short = truncate_bytes(name, room);
         let mut rel = mk(name);
         let mut i = 2;
         while self.abs(&rel)?.exists() {
-            rel = mk(&format!("{name} {i}"));
+            rel = mk(&format!("{short} {i}"));
             i += 1;
             if i > 10_000 {
                 return Err(io::Error::other("Could not find a free name"));
@@ -296,10 +299,14 @@ impl NoteStore {
         let stem = file.strip_suffix(".md").unwrap_or(file);
         // Room for the suffix, a collision counter and the extension.
         let stem = truncate_bytes(stem, 255 - SUFFIX.len() - " 10000".len() - ".md".len());
+        // The parent is checked once; any entry already at a candidate name,
+        // a link included, is a collision that moves on to the next name.
+        let dir = self.abs(parent)?;
         for i in 1..=10_000 {
             let name = if i == 1 { format!("{stem}{SUFFIX}.{NOTE_EXT}") } else { format!("{stem}{SUFFIX} {i}.{NOTE_EXT}") };
+            let leaf = dir.join(&name);
             let backup = if parent.is_empty() { name } else { format!("{parent}/{name}") };
-            match publish(&self.abs(&backup)?) {
+            match publish(&leaf) {
                 Ok(()) => return Ok(backup),
                 Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
                 Err(e) => return Err(e),
@@ -326,13 +333,17 @@ impl NoteStore {
             // Allow case-only renames on case-insensitive filesystems, where the
             // destination is the source itself. A differently cased destination
             // can be a distinct note on Linux, so look for an exact entry.
-            if dst.try_exists()? {
+            if dst.symlink_metadata().is_err() {
+                // Case-sensitive volume: the destination is a free name.
+                rename_no_replace(&src, &dst).map_err(|e| if e.kind() == io::ErrorKind::AlreadyExists { taken() } else { e })?;
+            } else {
                 let names = fs::read_dir(self.abs(parent)?)?.map(|entry| entry.map(|e| e.file_name())).collect::<io::Result<Vec<_>>>()?;
                 if names.iter().any(|name| Some(name.as_os_str()) == dst.file_name()) {
                     return Err(taken());
                 }
+                // Only the source itself answers to the new spelling.
+                fs::rename(&src, &dst)?;
             }
-            fs::rename(&src, &dst)?;
         } else {
             rename_no_replace(&src, &dst).map_err(|e| if e.kind() == io::ErrorKind::AlreadyExists { taken() } else { e })?;
         }
@@ -402,22 +413,36 @@ impl NoteStore {
         };
         let room = 255 - ".".len() - ".origin".len() - format!("{ts}-10000 ").len() - ext.len();
         let file = format!("{}{ext}", truncate_bytes(stem, room));
-        let mut i = 1;
-        let name = loop {
+        // Reserve the sidecar exclusively, then move the item in without
+        // replacing anything. A name taken by another attempt moves on.
+        for i in 1..=10_000 {
             let name = if i == 1 { format!("{ts} {file}") } else { format!("{ts}-{i} {file}") };
-            i += 1;
-            if trash_root.join(&name).symlink_metadata().is_err() || i > 10_000 {
-                break name;
+            let origin = trash_root.join(format!(".{name}.origin"));
+            match atomic_create(&origin, rel.as_bytes()) {
+                Ok(()) => {}
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+                Err(e) => return Err(e),
             }
-        };
-        let origin = trash_root.join(format!(".{name}.origin"));
-        atomic_write(&origin, rel.as_bytes())?;
-        if let Err(error) = rename_no_replace(&src, &trash_root.join(&name)) {
-            let _ = fs::remove_file(origin);
-            return Err(error);
+            match rename_no_replace(&src, &trash_root.join(&name)) {
+                Ok(()) => {
+                    self.scan();
+                    return Ok(format!("{TRASH_DIR}/{name}"));
+                }
+                Err(e) => {
+                    let _ = fs::remove_file(&origin); // ours: created just above
+                    if e.kind() != io::ErrorKind::AlreadyExists {
+                        return Err(e);
+                    }
+                }
+            }
         }
-        self.scan();
-        Ok(format!("{TRASH_DIR}/{name}"))
+        Err(io::Error::other("Could not find a free name in the trash"))
+    }
+
+    /// Identity of a trash item (see [`Self::empty_trash`]), `None` if it is gone.
+    pub fn trash_identity(&self, name: &str) -> Option<u64> {
+        let meta = fs::symlink_metadata(self.abs(TRASH_DIR).ok()?.join(name)).ok()?;
+        Some(file_identity(&meta))
     }
 
     /// Items currently in the trash: (trash file name, original rel path).
@@ -469,15 +494,17 @@ impl NoteStore {
     /// Permanently delete the given trash items (names from [`Self::trash_items`])
     /// and their sidecars. Items added after the list was taken are kept.
     /// Returns the number of items removed.
-    pub fn empty_trash(&mut self, names: &[String]) -> io::Result<usize> {
+    pub fn empty_trash(&mut self, items: &[(String, u64)]) -> io::Result<usize> {
         let trash_root = self.abs(TRASH_DIR)?;
         let mut n = 0;
-        for name in names {
+        for (name, identity) in items {
             if name.starts_with('.') || Path::new(name).file_name().and_then(|f| f.to_str()) != Some(name.as_str()) {
                 continue;
             }
             let p = trash_root.join(name);
             let removed = match fs::symlink_metadata(&p) {
+                // Another item took this name since the user confirmed: keep it.
+                Ok(meta) if file_identity(&meta) != *identity => continue,
                 Ok(meta) if meta.is_dir() => fs::remove_dir_all(&p),
                 Ok(_) => fs::remove_file(&p),
                 Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
@@ -516,6 +543,21 @@ impl NoteStore {
             }
         }
         out
+    }
+}
+
+/// Distinguishes a file from a later one at the same path: the inode on
+/// Unix, the modification time and size elsewhere.
+fn file_identity(meta: &fs::Metadata) -> u64 {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        meta.dev().rotate_left(32) ^ meta.ino()
+    }
+    #[cfg(not(unix))]
+    {
+        let nanos = meta.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map_or(0, |d| d.as_nanos() as u64);
+        nanos ^ meta.len().rotate_left(48)
     }
 }
 
@@ -663,9 +705,13 @@ mod tests {
         let back = s.restore(&items[0].0).unwrap();
         assert_eq!(back, "CS 101/Second.md");
         s.trash(&back).unwrap();
-        let names: Vec<String> = s.trash_items().into_iter().map(|(name, _)| name).collect();
+        let names: Vec<(String, u64)> =
+            s.trash_items().into_iter().map(|(name, _)| { let id = s.trash_identity(&name).unwrap(); (name, id) }).collect();
         let late = s.create_note("", "Late", "x").unwrap();
         s.trash(&late).unwrap();
+        // A replacement under a confirmed name is a different item.
+        let reused = (names[0].0.clone(), names[0].1.wrapping_add(1));
+        assert_eq!(s.empty_trash(std::slice::from_ref(&reused)).unwrap(), 0);
         assert_eq!(s.empty_trash(&names).unwrap(), 1);
         assert_eq!(s.trash_items().len(), 1, "an item trashed after confirming is kept");
         let _ = fs::remove_dir_all(root);
