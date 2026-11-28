@@ -630,9 +630,11 @@ fn restore_archived(st: &mut AppState, row: &ArchivedRow, reopen: bool) {
     let mut found = None;
     let mut index = 0;
     // A restored copy may itself have been archived again at a later start.
-    let mut archived_copies = std::collections::HashSet::new();
+    let mut archived_copies = std::collections::HashMap::new();
     if let Err(e) = st.storage.for_each_archived_record(|task, record| {
-        archived_copies.extend(task.restored_from);
+        if let Some(from) = task.restored_from {
+            archived_copies.insert(from, (task.clone(), record.to_vec()));
+        }
         if index == row.record_index && task.id == row.id && task.title == row.title
             && task.completed == row.completed && task.list == row.list
         {
@@ -659,9 +661,35 @@ fn restore_archived(st: &mut AppState, row: &ArchivedRow, reopen: bool) {
     };
     let title = widgets::ellipsize(&original.title, 40);
     let already_saved = st.store.tasks.iter().position(|t| t.restored_from == Some(key));
-    if already_saved.is_none() && archived_copies.contains(&key) {
-        // Restored before, then archived again with any edits: only the
-        // original record is left to clean up.
+    if let Some((copy, copy_record)) = archived_copies.remove(&key).filter(|_| already_saved.is_none()) {
+        // Restored before, then archived again with any edits.
+        if reopen {
+            // Bring back the edited copy, reopened, then drop both records.
+            let mut task = copy;
+            if st.store.list(task.list).is_none() {
+                task.list = st.store.inbox_id();
+            }
+            reopen_task(&mut task);
+            if st.store.task(task.id).is_some() || st.store.list(task.id).is_some() || st.store.folder(task.id).is_some() {
+                task.id = st.store.alloc_id();
+            }
+            let id = task.id;
+            st.store.next_id = st.store.next_id.max(id.saturating_add(1));
+            st.store.tasks.push(task);
+            st.store.dirty = true;
+            if let Err(e) = st.storage.save_tasks(&mut st.store) {
+                st.store.delete_task(id);
+                st.toast_err(format!("Could not restore: {e}"));
+                return;
+            }
+            let cleaned = st.storage.remove_from_archive(&copy_record).and_then(|_| st.storage.remove_from_archive(&record));
+            match cleaned {
+                Ok(_) => st.toast_ok(format!("Restored \u{201c}{title}\u{201d} with your changes")),
+                Err(e) => st.toast_err(format!("Restored \u{201c}{title}\u{201d}, but it is still listed in the archive: {e}")),
+            }
+            return;
+        }
+        // Otherwise only the original record is left to clean up.
         match st.storage.remove_from_archive(&record) {
             Ok(_) => st.toast_ok(format!("\u{201c}{title}\u{201d} was already restored; it is archived again with your changes")),
             Err(e) => st.toast_err(format!("Could not update the archive: {e}")),
@@ -1077,6 +1105,14 @@ mod tests {
         assert!(st.store.tasks.iter().all(|t| !t.title.starts_with("Essay")));
         let left = load_archive(&st.storage);
         assert_eq!(left.rows.iter().map(|r| r.title.as_str()).collect::<Vec<_>>(), ["Essay (edited)"]);
+        // With Reopen instead, the edited copy comes back as a Todo.
+        st.storage.append_archive(std::slice::from_ref(&done)).unwrap();
+        let row = load_archive(&st.storage).rows.into_iter().find(|r| r.title == "Essay").unwrap();
+        restore_archived(&mut st, &row, true);
+        let back: Vec<&Task> = st.store.tasks.iter().filter(|t| t.title.starts_with("Essay")).collect();
+        assert_eq!(back.len(), 1);
+        assert_eq!((back[0].title.as_str(), back[0].status), ("Essay (edited)", Status::Todo));
+        assert_eq!(load_archive(&st.storage).total, 0);
         std::fs::remove_dir_all(dir).unwrap();
     }
 
