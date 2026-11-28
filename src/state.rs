@@ -356,6 +356,7 @@ impl AppState {
         match self.notes.open(rel) {
             Ok(n) => {
                 self.open_note = Some(n);
+                crate::notes::ui::check_auto_name(self);
                 self.editor.on_note_opened();
                 self.section = Section::Notes;
                 true
@@ -391,7 +392,7 @@ impl AppState {
         if !self.flush_note() {
             return false;
         }
-        if self.open_note.as_ref().map(|n| n.saved_hash) != before {
+        if self.open_note.as_ref().map(|n| n.saved_hash) != before || crate::notes::ui::rename_pending(self) {
             crate::notes::ui::follow_first_line(self);
         }
         true

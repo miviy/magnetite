@@ -976,6 +976,10 @@ fn build_items(st: &AppState, query: &str, hits: &[(String, usize, String)], hit
             }
         } else {
             let q = crate::notes::store::display_name(&q);
+            // Normalization can change the query's length (é vs e + accent):
+            // the threshold follows the query actually scored.
+            let qlen = q.chars().filter(|c| !c.is_whitespace()).count();
+            let floor = if qlen > MAX_Q { i32::MIN } else { min_score(qlen) };
             let mut found: Vec<(i32, &str, &str, bool)> = Vec::new();
             for e in st.notes.notes() {
                 let main = fuzzy_score(&q, &e.name);
@@ -1832,6 +1836,17 @@ mod tests {
 
     fn labels(items: &[Item]) -> Vec<(Group, String)> {
         items.iter().map(|i| (i.group, i.label.clone())).collect()
+    }
+
+    #[test]
+    fn composed_and_decomposed_note_queries_find_the_same_notes() {
+        let mut t = tmp_state("nfc-threshold");
+        let st = &mut t.st;
+        st.notes.write("aaaaaaaaaa\u{e9}aaaaax.md", "x").unwrap();
+        st.notes.scan();
+        let found = |st: &AppState, q: &str| build_items(st, q, &[], "", false).iter().any(|i| i.group == Group::Notes);
+        assert!(found(st, "/\u{e9}x"));
+        assert!(found(st, "/e\u{301}x"));
     }
 
     #[test]

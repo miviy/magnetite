@@ -36,9 +36,11 @@ pub struct EditorState {
     deferred_input: Vec<egui::Event>,
     /// A toolbar command picked in the note bar, applied by `show`.
     pending: Option<Action>,
-    /// Bumped for every opened note. Keys the scroll position, so a rename
-    /// keeps it while switching notes starts at the top.
-    doc: u64,
+    /// Scroll to the top on the next frame shown in writing / reading mode.
+    /// Set for every opened note, so switching notes starts at the top while
+    /// a rename keeps the position. The scroll areas keep stable ids, so
+    /// opening notes does not accumulate scroll state.
+    reset_scroll: [bool; 2],
 }
 
 impl EditorState {
@@ -52,7 +54,7 @@ impl EditorState {
         *self = Self {
             reset_widget: true,
             reading: self.reading,
-            doc: self.doc.wrapping_add(1),
+            reset_scroll: [true; 2],
             ..Self::default()
         };
     }
@@ -414,9 +416,9 @@ pub fn show(
 
     let scroll_id = if ed.reading { "reading" } else { "writing" };
     let mut scroll = egui::ScrollArea::vertical()
-        .id_salt((scroll_id, ed.doc))
+        .id_salt(scroll_id)
         .auto_shrink([false, false]);
-    if note.text.is_empty() {
+    if std::mem::take(&mut ed.reset_scroll[usize::from(ed.reading)]) || note.text.is_empty() {
         scroll = scroll.vertical_scroll_offset(0.0);
     }
     scroll.show(ui, |ui| {

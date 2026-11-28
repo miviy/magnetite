@@ -172,6 +172,8 @@ struct HomeCache {
 
 /// UI state of the notes section (lives in `AppState::notes_ui`).
 pub struct NotesUi {
+    /// Path of the open note whose automatic filename update failed.
+    rename_pending: Option<String>,
     /// Set by the global Cmd+Shift+N shortcut: create a new note.
     pub request_new_note: bool,
     /// Expanded folders (rel paths).
@@ -218,6 +220,7 @@ pub struct NotesUi {
 impl Default for NotesUi {
     fn default() -> Self {
         Self {
+            rename_pending: None,
             request_new_note: false,
             expanded: HashSet::new(),
             current_folder: None,
@@ -449,6 +452,7 @@ fn check_external_change(st: &mut AppState) {
         st.open_note = Some(disk_note);
         st.editor.on_note_opened();
         st.notes_ui.outline.stale = true;
+        check_auto_name(st);
     } else if st.notes_ui.conflict_warned != key {
         st.notes_ui.conflict_warned = key;
         st.toast_err(format!("\u{201c}{title}\u{201d} changed on disk; both versions will be kept when you save"));
@@ -1593,7 +1597,8 @@ fn new_note(st: &mut AppState, folder: Option<&str>, name: NewName, content: &st
         Ok(rel) => {
             let key = super::path_key(&rel).into_owned();
             if follow {
-                st.store.auto_note_names.insert(key, title.to_owned());
+                let hash = Some(super::store::hash_str(content));
+                st.store.auto_note_names.insert(key, crate::model::AutoName::new(title, hash));
                 st.store.dirty = true;
             } else if st.store.auto_note_names.remove(&key).is_some() {
                 st.store.dirty = true;
@@ -1771,6 +1776,15 @@ pub(crate) fn relocate_auto_names(st: &mut AppState, old: &str, new: Option<&str
 /// Update every reference to a renamed / moved item.
 fn path_changed(st: &mut AppState, old: &str, new: &str) {
     relocate_auto_names(st, old, Some(new));
+    for target in st.store.note_aliases.values_mut() {
+        if let Some(moved) = rewrite_rel(old, new, target) {
+            *target = moved;
+            st.store.dirty = true;
+        }
+    }
+    if let Some(pending) = st.notes_ui.rename_pending.as_deref().and_then(|p| rewrite_rel(old, new, p)) {
+        st.notes_ui.rename_pending = Some(pending);
+    }
     let nui = &mut st.notes_ui;
     if let Some(n) = st.open_note.as_mut() {
         if let Some(r) = rewrite_rel(old, new, &n.rel) {
@@ -1824,9 +1838,12 @@ fn move_item(st: &mut AppState, rel: &str, dest: &str) {
     if !can_move(&st.notes.entries, rel, dest) {
         return;
     }
+    // Save without renaming first, so the move still finds its source.
+    let before = st.open_note.as_ref().map(|n| n.saved_hash);
     if st.open_note.as_ref().is_some_and(|n| n.rel == rel || is_within(&n.rel, rel)) && !st.flush_note() {
         return;
     }
+    let saved_changes = st.open_note.as_ref().map(|n| n.saved_hash) != before;
     match st.notes.move_to(rel, dest) {
         Ok(new_rel) => {
             path_changed(st, rel, &new_rel);
@@ -1834,6 +1851,10 @@ fn move_item(st: &mut AppState, rel: &str, dest: &str) {
             st.notes_ui.scroll_to = Some(new_rel);
         }
         Err(e) => st.toast_err(format!("Could not move \u{201c}{}\u{201d}: {e}", display_name(rel))),
+    }
+    // The saved text may give the note a new automatic name (at its new path).
+    if saved_changes {
+        follow_first_line(st);
     }
 }
 
@@ -1932,6 +1953,16 @@ fn handle_link(ui: &egui::Ui, st: &mut AppState, raw: &str) {
             }
         }
         st.toast_err(format!("Couldn't find \u{201c}{}\u{201d}", target.path));
+        return;
+    }
+
+    // The note was renamed from its first line: open it under its new name.
+    if let Some(rel) = alias_target(st, &target, &cur_rel) {
+        if open_note(st, &rel) {
+            if let Some(anchor) = target.anchor.as_deref() {
+                jump_to_anchor(st, anchor);
+            }
+        }
         return;
     }
 
@@ -2235,30 +2266,100 @@ fn trash_deleted_at(name: &str) -> Option<NaiveDateTime> {
     NaiveDateTime::parse_from_str(name.get(..15)?, "%Y%m%d-%H%M%S").ok()
 }
 
-/// Called after saving changed text. Only notes explicitly created with an
-/// automatic name participate. The remembered base also distinguishes a
-/// collision suffix from a number that was part of the first line.
+/// Called after saving changed text, and on Save while an earlier filename
+/// update failed. Only notes explicitly created with an automatic name
+/// participate. The remembered base also distinguishes a collision suffix
+/// from a number that was part of the first line.
 pub(crate) fn follow_first_line(st: &mut AppState) {
     let Some(note) = st.open_note.as_ref() else { return };
-    let key = super::path_key(&note.rel);
-    let Some(previous) = st.store.auto_note_names.get(key.as_ref()) else { return };
+    let key = super::path_key(&note.rel).into_owned();
+    let Some(record) = st.store.auto_note_names.get_mut(&key) else {
+        st.notes_ui.rename_pending = None;
+        return;
+    };
+    // Magnetite just saved this content: it identifies the note from now on.
+    if record.hash != Some(note.saved_hash) {
+        record.hash = Some(note.saved_hash);
+        st.store.dirty = true;
+    }
+    let previous = record.base.clone();
     // An in-progress explicit rename takes precedence over idle autosave.
     if st.notes_ui.title_for.as_ref() == Some(&note.rel) && st.notes_ui.title_buf != note.title() {
         return;
     }
-    let Some(name) = name_from_text(&note.text) else { return };
-    if super::same_spelling(previous, &name) {
+    let Some(name) = name_from_text(&note.text).filter(|name| !super::same_spelling(&previous, name)) else {
+        st.notes_ui.rename_pending = None;
         return;
-    }
+    };
     let old = note.rel.clone();
+    let hash = note.saved_hash;
     match st.notes.rename_from_line(&old, &name) {
         Ok(new_rel) => {
             path_changed(st, &old, &new_rel);
-            st.store.auto_note_names.insert(super::path_key(&new_rel).into_owned(), name);
+            st.store.auto_note_names.insert(super::path_key(&new_rel).into_owned(), crate::model::AutoName::new(name, Some(hash)));
+            // Links that name the old file keep opening the note.
+            st.store.note_aliases.insert(super::path_key(&old).into_owned(), new_rel);
             st.store.dirty = true;
+            st.notes_ui.rename_pending = None;
         }
-        Err(e) => st.toast_err(format!("Note saved. Could not update its filename: {e}")),
+        Err(e) => {
+            // Retried on the next Save, even without another edit.
+            st.notes_ui.rename_pending = Some(old);
+            st.toast_err(format!("Note saved. Could not update its filename: {e}. Save again to retry."));
+        }
     }
+}
+
+/// An earlier filename update of the open note failed and should be retried.
+pub(crate) fn rename_pending(st: &AppState) -> bool {
+    st.open_note.as_ref().is_some_and(|n| st.notes_ui.rename_pending.as_deref() == Some(n.rel.as_str()))
+}
+
+/// Check the open note's automatic-name record against the note just read
+/// from disk. A record made for other content belongs to a different file
+/// that once had this path (e.g. moved away by a sync tool), so it is dropped
+/// rather than letting a first-line edit rename an unrelated note.
+pub(crate) fn check_auto_name(st: &mut AppState) {
+    let Some(note) = st.open_note.as_ref() else { return };
+    let key = super::path_key(&note.rel);
+    let Some(record) = st.store.auto_note_names.get_mut(key.as_ref()) else { return };
+    match record.hash {
+        Some(hash) if hash == note.saved_hash => return,
+        Some(_) => {
+            st.store.auto_note_names.remove(key.as_ref());
+        }
+        // A record from an earlier build: adopt the note as it is now.
+        None => record.hash = Some(note.saved_hash),
+    }
+    st.store.dirty = true;
+}
+
+/// The note a link reaches through the old name of an automatically renamed
+/// note, following later renames. `None` when no alias leads to a note.
+fn alias_target(st: &AppState, t: &LinkTarget, cur_rel: &str) -> Option<String> {
+    let aliases = &st.store.note_aliases;
+    if aliases.is_empty() || t.path.is_empty() {
+        return None;
+    }
+    let file = with_md(&t.path);
+    let cands = [if t.root { None } else { join_rel(parent_rel(cur_rel), &file) }, join_rel("", &file)];
+    let stem = link_stem(&t.path);
+    let nb = notebook_of(cur_rel);
+    let by_path = cands.iter().flatten().find_map(|c| aliases.iter().find(|(old, _)| eq_ci(old, c)));
+    let by_name = || {
+        let named = |old: &&String| !stem.is_empty() && eq_ci(display_name(old), stem);
+        let mut matches = aliases.iter().filter(|(old, _)| named(old));
+        let all: Vec<_> = matches.by_ref().collect();
+        all.iter().find(|(old, _)| !nb.is_empty() && notebook_of(old) == nb).or(all.first()).copied()
+    };
+    let (_, mut rel) = by_path.or_else(by_name)?;
+    for _ in 0..16 {
+        if st.notes.entries.iter().any(|e| !e.is_dir && e.rel == *rel) {
+            return Some(rel.clone());
+        }
+        rel = aliases.get(super::path_key(rel).as_ref())?;
+    }
+    None
 }
 
 /// The file name a note gets from its first line: that line's text without
@@ -3328,6 +3429,7 @@ mod tests {
     #[test]
     fn automatic_names_persist_and_manual_and_legacy_names_stay_fixed() {
         let root = std::env::temp_dir().join(format!("magnetite-auto-name-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
         let state = || AppState::new(crate::storage::Storage::new(root.clone()));
         let mut st = state();
         let initial = new_note(&mut st, None, NewName::FirstLine(UNTITLED), "", Caret::Start).unwrap();
@@ -3378,6 +3480,7 @@ mod tests {
     #[test]
     fn first_line_collisions_keep_unicode_suffixes_and_folder_moves_keep_ownership() {
         let root = std::env::temp_dir().join(format!("magnetite-auto-name-move-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
         let mut st = AppState::new(crate::storage::Storage::new(root.clone()));
         let folder = st.notes.create_dir("", "Math").unwrap();
         let rel = new_note(&mut st, Some(&folder), NewName::FirstLine(UNTITLED), "", Caret::Start).unwrap();
@@ -3404,6 +3507,78 @@ mod tests {
         st.open_note.as_mut().unwrap().text = "Editing again".into();
         assert!(st.save_all());
         assert_eq!(st.open_note.as_ref().unwrap().rel, "Biology/Lab.md");
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn automatic_names_follow_their_file_links_and_moves() {
+        let root = std::env::temp_dir().join(format!("magnetite-auto-name-identity-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let mut st = AppState::new(crate::storage::Storage::new(root.clone()));
+        let folder = st.notes.create_dir("", "Bio").unwrap();
+        new_note(&mut st, Some(&folder), NewName::FirstLine(UNTITLED), "", Caret::Start).unwrap();
+        st.open_note.as_mut().unwrap().text = "Draft".into();
+        assert!(st.save_open_note());
+        assert_eq!(st.open_note.as_ref().unwrap().rel, "Bio/Draft.md");
+        st.open_note.as_mut().unwrap().text = "Final".into();
+        assert!(st.save_open_note());
+        let final_rel = "Bio/Final.md";
+        assert_eq!(st.open_note.as_ref().unwrap().rel, final_rel);
+
+        // [[Draft]] and [[Untitled]] still open the renamed note.
+        assert_eq!(alias_target(&st, &parse_link("Draft"), "Bio/Index.md").as_deref(), Some(final_rel));
+        assert_eq!(alias_target(&st, &parse_link(UNTITLED), "Bio/Index.md").as_deref(), Some(final_rel));
+
+        // A dirty note moved to another folder gets its automatic name there.
+        let dest = st.notes.create_dir("", "Archive").unwrap();
+        st.open_note.as_mut().unwrap().text = "Summary".into();
+        move_item(&mut st, final_rel, &dest);
+        assert_eq!(st.open_note.as_ref().unwrap().rel, "Archive/Summary.md");
+        assert_eq!(alias_target(&st, &parse_link("Draft"), "Bio/Index.md").as_deref(), Some("Archive/Summary.md"));
+
+        // A sync tool moves the note away and another file takes its path:
+        // editing that file's first line must not rename it.
+        st.open_note = None;
+        std::fs::rename(root.join("notes/Archive/Summary.md"), root.join("notes/Moved.md")).unwrap();
+        st.notes.write("Archive/Summary.md", "Someone else's summary").unwrap();
+        st.notes.scan();
+        assert!(st.open_note("Archive/Summary.md"));
+        st.open_note.as_mut().unwrap().text = "Unrelated".into();
+        assert!(st.save_open_note());
+        assert_eq!(st.open_note.as_ref().unwrap().rel, "Archive/Summary.md");
+        assert!(st.store.auto_note_names.is_empty());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_failed_filename_update_is_retried_on_the_next_save() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = std::env::temp_dir().join(format!("magnetite-auto-name-retry-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let mut st = AppState::new(crate::storage::Storage::new(root.clone()));
+        let folder = st.notes.create_dir("", "Chem").unwrap();
+        new_note(&mut st, Some(&folder), NewName::FirstLine(UNTITLED), "", Caret::Start).unwrap();
+        let dir = root.join("notes/Chem");
+        let rel = st.open_note.as_ref().unwrap().rel.clone();
+        // The text reaches disk, then the filename update fails.
+        st.open_note.as_mut().unwrap().text = "Titration".into();
+        assert!(st.flush_note());
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o555)).unwrap();
+        if std::fs::write(dir.join("probe"), "").is_ok() {
+            // Permissions are not enforced (e.g. running as root): nothing to test.
+            std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+            std::fs::remove_dir_all(root).unwrap();
+            return;
+        }
+        follow_first_line(&mut st);
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(st.open_note.as_ref().unwrap().rel, rel);
+        assert!(rename_pending(&st));
+        // Save again without another edit: the update is retried.
+        assert!(st.save_open_note());
+        assert_eq!(st.open_note.as_ref().unwrap().rel, "Chem/Titration.md");
+        assert!(!rename_pending(&st));
         std::fs::remove_dir_all(root).unwrap();
     }
 

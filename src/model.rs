@@ -596,6 +596,44 @@ impl Default for Settings {
 // ---------------------------------------------------------------------------
 
 /// All task data. Serialised as one JSON document (`tasks.json`).
+/// An automatic note name and the file it belongs to.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct AutoName {
+    /// The first-line text the filename was made from.
+    pub base: String,
+    /// Content hash of the note as Magnetite last saved or opened it. A file
+    /// with other content at the same path is not this note, so its record
+    /// is dropped instead of renaming an unrelated file.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hash: Option<u64>,
+}
+
+impl AutoName {
+    pub fn new(base: impl Into<String>, hash: Option<u64>) -> Self {
+        Self { base: base.into(), hash }
+    }
+}
+
+impl<'de> Deserialize<'de> for AutoName {
+    /// Accepts the plain base name written by earlier builds.
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(untagged)]
+        enum Repr {
+            Base(String),
+            Full {
+                base: String,
+                #[serde(default)]
+                hash: Option<u64>,
+            },
+        }
+        Ok(match Repr::deserialize(d)? {
+            Repr::Base(base) => AutoName { base, hash: None },
+            Repr::Full { base, hash } => AutoName { base, hash },
+        })
+    }
+}
+
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct TaskStore {
     #[serde(default = "one")]
@@ -609,7 +647,11 @@ pub struct TaskStore {
     /// First-line names assigned by the editor, keyed by note path. A missing
     /// entry means the filename belongs to the user (including older notes).
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
-    pub auto_note_names: std::collections::BTreeMap<String, String>,
+    pub auto_note_names: std::collections::BTreeMap<String, AutoName>,
+    /// Where notes renamed from their first line went, keyed by their old
+    /// path, so `[[Old name]]` links keep opening the note.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub note_aliases: std::collections::BTreeMap<String, String>,
     /// Set by every mutation; cleared by the storage layer after a save.
     #[serde(skip)]
     pub dirty: bool,
