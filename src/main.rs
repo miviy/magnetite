@@ -7,6 +7,8 @@
 #![cfg_attr(all(not(debug_assertions), windows), windows_subsystem = "windows")]
 
 mod app;
+mod chrome;
+mod customize;
 mod icons;
 mod model;
 mod notes;
@@ -61,15 +63,19 @@ fn main() -> eframe::Result {
     // at this same folder would otherwise autosave an older task snapshot.
     let data_lock = storage::lock_data_dir(&root);
 
+    let viewport = egui::ViewportBuilder::default()
+        .with_title("Magnetite")
+        .with_app_id("magnetite")
+        .with_inner_size([1180.0, 760.0])
+        .with_min_inner_size([560.0, 380.0])
+        // A tiny procedurally drawn icon; also stops eframe from decoding
+        // its large default logo (saves ~8 MB on macOS).
+        .with_icon(std::sync::Arc::new(app_icon()));
+    // The integrated title bar needs the app to draw its controls, so the
+    // startup error window keeps the standard one.
+    let integrated = data_lock.is_ok() && !storage::peek_standard_title_bar(&root);
     let options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default()
-            .with_title("Magnetite")
-            .with_app_id("magnetite")
-            .with_inner_size([1180.0, 760.0])
-            .with_min_inner_size([560.0, 380.0])
-            // A tiny procedurally drawn icon; also stops eframe from decoding
-            // its large default logo (saves ~8 MB on macOS).
-            .with_icon(std::sync::Arc::new(app_icon())),
+        viewport: chrome::configure(viewport, integrated),
         // Lean GL context: no MSAA, depth or stencil buffers (egui needs none).
         multisampling: 0,
         depth_buffer: 0,

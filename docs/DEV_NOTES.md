@@ -48,6 +48,43 @@ Key shared APIs:
   `st.open_note(rel)`, `st.flush_note()`. `OpenNote.last_edit = Some(Instant::now())` after edits
   triggers idle auto-save in app.rs.
 
+## Desktop design conventions
+
+Keep new UI consistent with these shared pieces instead of styling each view by hand.
+
+* **Icons are painted, never font glyphs.** The bundled and system fonts lack many symbols
+  (✕, ▾, 📂 and others render as empty boxes on macOS). Use `icons::Icon` with `icons::paint` /
+  `icons::paint_sized`, `icons::button` (flat 28×26 icon button), `icons::small_button` (in-row
+  controls such as removing a tag), `icons::labeled_button` (icon + label), `icons::menu_button`
+  (label + chevron; open its menu with `egui::Popup::menu(&response)`) and `icons::disclosure`
+  for collapsible rows. Menus and context menus are text only.
+* **One selection style.** `theme::selected_fill(visuals)` marks the current item everywhere:
+  sidebar rows, task rows, the open note, Settings pages and toggled toolbar buttons. Hover uses
+  `visuals.widgets.hovered.weak_bg_fill`. `widgets::paint_item_bg` applies both.
+* **Navigation rows.** `widgets::nav_row` (28 pt rows, icon column at `NAV_ICON_X`, label at
+  `NAV_LABEL_X`, optional muted count) is used by the task sidebar, the notes trash and Settings;
+  the notes tree uses the same row height and fills.
+* **Choices and filters.** `widgets::segmented` for mutually exclusive modes (Tasks/Notes, task
+  views, board grouping, calendar Month/Week); `widgets::search_field` for filter fields.
+* **No badges for metadata.** Task rows and cards show list names as a colour dot plus muted text
+  and tags as plain `#tag` text. Counts are plain muted numbers. Under a day header the row shows
+  only the time, not the date again.
+* **Window chrome** (`chrome.rs`): by default the top bar is the title bar. On macOS the window
+  uses a full-size content view with a transparent title bar, so the system traffic lights sit in
+  the bar (`chrome::leading_inset` keeps 72 pt free, none in full screen). On Windows and Linux the
+  window is undecorated and the bar draws minimize/maximize/close; `chrome::resize_edges` resizes
+  from the edges. `chrome::title_bar_area` must run before the bar's widgets so they keep their
+  clicks. `Settings::standard_title_bar` is read once at startup (`storage::peek_standard_title_bar`),
+  so the running mode lives in `AppState::integrated_title_bar`.
+* **Customization** (`customize.rs`): sidebar layouts and toolbar tools are stored as string ids
+  (`LayoutItem::id`), never enum names, so unknown ids are skipped instead of breaking
+  `settings.json`, and items a saved layout lacks appear with their default visibility. Check
+  `settings.tasks_section` / `settings.notes_section` before offering anything from the other
+  section (shortcuts, palette results, cross-links); `AppState::validate_section` keeps the window
+  on a section that is on.
+* **Save state** is a single indicator in the top bar (a quiet check mark, or "Saving…"), with the
+  data folder or note path on hover. There is no separate status bar.
+
 ## egui 0.35 API facts (differs from older egui!)
 
 Sources: `~/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/egui-0.35.0/src/` (also

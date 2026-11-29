@@ -32,6 +32,7 @@ use eframe::egui::{
 };
 use egui::text::{LayoutJob, TextFormat, TextWrapping};
 
+use crate::icons::{self, Icon};
 use crate::model::{Id as TaskId, List, Priority, SortBy, Status, Task, TaskStore, LIST_COLORS};
 use crate::state::{priority_rank, AppState, Selection, Smart};
 use crate::theme::{self, Palette};
@@ -521,9 +522,32 @@ struct Meta {
     galley: Arc<Galley>,
     /// Relative to the card's top-left corner once laid out.
     rect: Rect,
-    pill: Option<Color32>,
+    /// What precedes the text: nothing, a painted icon or a list's colour dot.
+    lead: Lead,
     tip: Tip,
 }
+
+#[derive(Clone, Copy)]
+enum Lead {
+    None,
+    Icon(Icon, Color32),
+    Dot(Color32),
+}
+
+impl Lead {
+    /// Width of the lead and its gap before any text.
+    fn width(self, has_text: bool) -> f32 {
+        let gap = if has_text { 3.0 } else { 0.0 };
+        match self {
+            Lead::None => 0.0,
+            Lead::Icon(..) => META_ICON + gap,
+            Lead::Dot(_) => 7.0 + gap + 2.0,
+        }
+    }
+}
+
+/// Size of the icons in a card's meta row.
+const META_ICON: f32 = 12.0;
 
 struct CardLayout {
     title: Arc<Galley>,
@@ -602,14 +626,12 @@ fn toolbar(ui: &mut egui::Ui, st: &AppState, bs: &mut BoardUi) {
     let h = ui.spacing().interact_size.y;
     ui.allocate_ui_with_layout(vec2(ui.available_width(), h), Layout::right_to_left(Align::Center), |ui| {
         let weak = ui.visuals().weak_text_color();
-        for g in GroupBy::ALL.iter().rev() {
-            let r = ui.add(egui::Button::selectable(bs.group == *g, g.label())).on_hover_text(g.tooltip());
-            if r.clicked() && bs.group != *g {
-                bs.group = *g;
-                bs.adding = None;
-                bs.add_text.clear();
-            }
+        let options: Vec<(GroupBy, &str, String)> = GroupBy::ALL.iter().map(|g| (*g, g.label(), g.tooltip().to_owned())).collect();
+        if widgets::segmented(ui, &mut bs.group, &options, false) {
+            bs.adding = None;
+            bs.add_text.clear();
         }
+        ui.add_space(4.0);
         ui.label(RichText::new("Group by").small().color(weak));
         ui.add_space(8.0);
         ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
@@ -934,11 +956,10 @@ fn column_header(ui: &mut egui::Ui, v: &View, col: &Column, rect: Rect, bs: &mut
         bs.add_text.clear();
     }
 
-    // Count badge.
+    // Task count, quiet like the sidebar's.
     let count = painter.layout_no_wrap(col.total.to_string(), v.small.clone(), v.pal.muted);
     let bw = count.size().x + 12.0;
     let badge = Rect::from_center_size(pos2(plus.left() - 4.0 - bw * 0.5, cy), vec2(bw, 18.0));
-    painter.rect_filled(badge, 9, v.pal.muted.gamma_multiply(0.16));
     painter.galley(badge.center() - count.size() * 0.5, count, v.pal.muted);
 
     // Title (elided to fit).
@@ -1183,46 +1204,47 @@ fn layout_card(painter: &Painter, v: &View, t: &Task, w: f32, meta: &mut Vec<Met
 fn layout_meta(painter: &Painter, v: &View, t: &Task, max_w: f32, out: &mut Vec<Meta>) -> f32 {
     out.clear();
     let pal = &v.pal;
-    let mut push = |text: String, color: Color32, pill: bool, tip: Tip| {
+    let mut push = |text: String, color: Color32, lead: Lead, tip: Tip| {
         let galley = painter.layout_no_wrap(text, v.small.clone(), color);
-        out.push(Meta { galley, rect: Rect::NOTHING, pill: pill.then_some(color), tip });
+        out.push(Meta { galley, rect: Rect::NOTHING, lead, tip });
     };
     if let Some((s, c)) = widgets::due_label(t, v.now, pal) {
-        push(s, c, false, Tip::Due);
+        push(s, c, Lead::None, Tip::Due);
     }
     if t.recurrence.is_some() {
-        push("↻".to_owned(), pal.muted, false, Tip::Recurrence);
+        push(String::new(), pal.muted, Lead::Icon(Icon::Repeat, pal.muted), Tip::Recurrence);
     }
     if t.reminder.is_some() {
-        push("🔔".to_owned(), pal.muted, false, Tip::Reminder);
+        push(String::new(), pal.muted, Lead::Icon(Icon::Bell, pal.muted), Tip::Reminder);
     }
     let (done, total) = t.subtask_progress();
     if total > 0 {
         let c = if done == total { pal.ok } else { pal.muted };
-        push(format!("☑ {done}/{total}"), c, false, Tip::Subtasks);
+        push(format!("{done}/{total}"), c, Lead::Icon(Icon::Checklist, c), Tip::Subtasks);
     }
     if !t.notes.trim().is_empty() || t.note.is_some() {
-        push("📝".to_owned(), pal.muted, false, Tip::Notes);
+        push(String::new(), pal.muted, Lead::Icon(Icon::Text, pal.muted), Tip::Notes);
     }
     for tag in t.tags.iter().take(MAX_TAGS) {
-        push(format!("#{}", widgets::ellipsize(tag, 18)), tag_color(tag), true, Tip::Tags);
+        push(format!("#{}", widgets::ellipsize(tag, 18)), tag_color(tag), Lead::None, Tip::Tags);
     }
     if t.tags.len() > MAX_TAGS {
-        push(format!("+{}", t.tags.len() - MAX_TAGS), pal.muted, false, Tip::Tags);
+        push(format!("+{}", t.tags.len() - MAX_TAGS), pal.muted, Lead::None, Tip::Tags);
     }
     if v.list_pills {
         if let Some(l) = v.store.list(t.list) {
-            push(widgets::ellipsize(&l.name, 20), theme::rgb(l.color), true, Tip::List);
+            push(widgets::ellipsize(&l.name, 20), pal.muted, Lead::Dot(theme::rgb(l.color)), Tip::List);
         }
     }
     if t.important {
-        push("★".to_owned(), pal.warn, false, Tip::Important);
+        push(String::new(), pal.warn, Lead::Icon(Icon::StarFilled, pal.warn), Tip::Important);
     }
 
     let row_h = v.small_h + 2.0;
     let (mut x, mut y) = (0.0_f32, 0.0_f32);
     for m in out.iter_mut() {
-        let w = (m.galley.size().x + if m.pill.is_some() { 12.0 } else { 0.0 }).min(max_w);
+        let has_text = m.galley.size().x > 0.0;
+        let w = (m.galley.size().x + m.lead.width(has_text)).min(max_w);
         if x > 0.0 && x + w > max_w {
             x = 0.0;
             y += row_h + META_ROW_GAP;
@@ -1282,12 +1304,15 @@ fn paint_card(
     for m in meta {
         let r = m.rect.translate(rect.min.to_vec2());
         let gh = m.galley.size().y;
-        if let Some(c) = m.pill {
-            p.rect_filled(r, 8, c.gamma_multiply(0.15));
-            p.galley(pos2(r.left() + 6.0, r.center().y - gh * 0.5), m.galley.clone(), c);
-        } else {
-            p.galley(pos2(r.left(), r.center().y - gh * 0.5), m.galley.clone(), v.pal.muted);
+        match m.lead {
+            Lead::None => {}
+            Lead::Icon(icon, c) => icons::paint_sized(&p, pos2(r.left() + META_ICON / 2.0, r.center().y), icon, c, META_ICON),
+            Lead::Dot(c) => {
+                p.circle_filled(pos2(r.left() + 3.5, r.center().y), 3.5, c);
+            }
         }
+        let x = r.left() + m.lead.width(true);
+        p.galley(pos2(x, r.center().y - gh * 0.5), m.galley.clone(), v.pal.muted);
     }
 }
 
@@ -2351,7 +2376,7 @@ mod ui_tests {
         let r = h.rect(card_id(a));
         h.click(r.center(), PointerButton::Secondary);
         assert!(egui::Popup::is_any_open(&h.ctx));
-        assert!(h.shows("✔  Complete"));
+        assert!(h.shows("Complete"));
         h.key(Key::Escape);
         h.frames(2);
     }

@@ -27,6 +27,7 @@ use eframe::egui::{
     PointerButton, Pos2, Rect, RichText, Sense, Stroke, StrokeKind,
 };
 
+use crate::icons::{self, Icon};
 use crate::model::{Id, SortBy, Task, TaskStore};
 use crate::state::{AppState, Selection, Smart};
 use crate::theme::{self, Palette};
@@ -737,7 +738,7 @@ fn completed_link(ui: &mut egui::Ui, st: &mut AppState, text: &str) {
         ui.add_space(TEXT_X - 8.0);
         let r = ui
             .add(egui::Button::new(RichText::new(text).small().color(muted)).frame(false))
-            .on_hover_text("Toggle completed tasks (also in the header: ✔)");
+            .on_hover_text("Show or hide completed tasks (also the check button in the header)");
         if r.clicked() {
             st.settings.show_completed = !st.settings.show_completed;
             st.settings_dirty = true;
@@ -997,13 +998,7 @@ fn draw_header(
         let cy = rect.bottom() - 15.0;
         let hovered = resp.hovered();
         let arrow_color = if hovered { vis.text_color() } else { pal.muted };
-        painter.text(
-            pos2(rect.left() + 10.0, cy),
-            Align2::CENTER_CENTER,
-            if collapsed { "\u{23F5}" } else { "\u{23F7}" },
-            FontId::proportional(10.0),
-            arrow_color,
-        );
+        icons::disclosure(painter, pos2(rect.left() + 10.0, cy), !collapsed, arrow_color);
         let mut x = rect.left() + 22.0;
         if let GroupKey::List(l) = key {
             painter.circle_filled(pos2(x + 4.0, cy), 4.0, widgets::list_color(&st.store, l));
@@ -1090,7 +1085,12 @@ fn draw_task(
     let Some(task) = task_at(&st.store, id, idx) else { return };
     let done = task.is_done();
     let important = task.important;
-    let has_meta = has_meta(task, v.show_list_pill, st.settings.show_task_tags);
+    // Under a day header ("Today", "Tomorrow") the row shows only the time.
+    let group_day = match key {
+        GroupKey::Day(d) if task.due == Some(d) => Some(d),
+        _ => None,
+    };
+    let has_meta = has_meta(task, v.show_list_pill, st.settings.show_task_tags, group_day.is_some());
     let mut title_cy = rect.center().y;
     if ui.is_rect_visible(rect) {
         let pal = &v.pal;
@@ -1101,7 +1101,7 @@ fn draw_task(
         }
         let bg = rect.shrink2(vec2(2.0, 1.0));
         if selected {
-            painter.rect_filled(bg, 6.0, vis.selection.bg_fill.gamma_multiply(0.45));
+            painter.rect_filled(bg, 6.0, theme::selected_fill(vis));
         } else if hovered {
             painter.rect_filled(bg, 6.0, pal.card_hover);
         } else {
@@ -1143,18 +1143,19 @@ fn draw_task(
             painter.galley(pos2(text_x, title_top), galley, title_color);
         }
         if has_meta {
-            paint_meta(&painter, st, task, pal, text_x, rect.center().y + 9.0, rect.right() - STAR_W, v.show_list_pill);
+            let meta = Meta { x0: text_x, cy: rect.center().y + 9.0, max_x: rect.right() - STAR_W, show_list: v.show_list_pill, group_day };
+            paint_meta(&painter, st, task, pal, meta);
         }
 
         if important || hovered {
-            let (glyph, color) = if important {
-                ("★", pal.warn)
+            let (icon, color) = if important {
+                (Icon::StarFilled, pal.warn)
             } else if star.hovered() {
-                ("☆", vis.text_color())
+                (Icon::Star, vis.text_color())
             } else {
-                ("☆", pal.muted)
+                (Icon::Star, pal.muted)
             };
-            painter.text(star_rect.center(), Align2::CENTER_CENTER, glyph, FontId::proportional(16.0), color);
+            icons::paint(&painter, star_rect.center(), icon, color);
         }
     }
 
@@ -1255,9 +1256,9 @@ fn draw_rename_field(ui: &mut egui::Ui, st: &mut AppState, ls: &mut ListState, r
     }
 }
 
-fn has_meta(t: &Task, show_list: bool, show_tags: bool) -> bool {
+fn has_meta(t: &Task, show_list: bool, show_tags: bool, due_in_header: bool) -> bool {
     show_list
-        || t.due.is_some()
+        || (t.due.is_some() && (!due_in_header || t.due_time.is_some()))
         || t.recurrence.is_some()
         || t.reminder.is_some()
         || !t.subtasks.is_empty()
@@ -1268,86 +1269,120 @@ fn has_meta(t: &Task, show_list: bool, show_tags: bool) -> bool {
         || (show_tags && !t.tags.is_empty())
 }
 
+/// Where the metadata line goes and what the surrounding view already shows.
+struct Meta {
+    x0: f32,
+    cy: f32,
+    max_x: f32,
+    show_list: bool,
+    /// The due date named by the group header, if the task is due that day.
+    group_day: Option<NaiveDate>,
+}
+
+/// One part of the metadata line.
+enum MetaItem {
+    Text(String, Color32),
+    Icon(Icon, Option<String>, Color32),
+    /// A list: its colour and name.
+    List(Color32, String),
+}
+
 /// The small second line: due, repeat, reminder, subtasks, notes, link,
 /// estimate, focus sessions, list and tags. Stops with "…" when out of room.
-#[allow(clippy::too_many_arguments)]
-fn paint_meta(painter: &egui::Painter, st: &AppState, t: &Task, pal: &Palette, x0: f32, cy: f32, max_x: f32, show_list: bool) {
+fn paint_meta(painter: &egui::Painter, st: &AppState, t: &Task, pal: &Palette, m: Meta) {
+    const ICON: f32 = 12.0;
+    const GAP: f32 = 10.0;
     let font = FontId::proportional(META_SIZE);
-    let mut x = x0;
-    let mut put = |text: String, color: Color32, pill: Option<Color32>| -> bool {
-        if x >= max_x {
+    let mut x = m.x0;
+    let mut put = |item: MetaItem| -> bool {
+        if x >= m.max_x {
             return false;
         }
-        let g = painter.layout_no_wrap(text, font.clone(), color);
-        let pad = if pill.is_some() { 5.0 } else { 0.0 };
-        let w = g.size().x + 2.0 * pad;
-        if x + w > max_x {
-            painter.text(pos2(x, cy), Align2::LEFT_CENTER, "\u{2026}", font.clone(), pal.muted);
-            x = max_x;
+        let (lead, text, color) = match &item {
+            MetaItem::Text(text, color) => (0.0, Some(text.as_str()), *color),
+            MetaItem::Icon(_, text, color) => (ICON + if text.is_some() { 3.0 } else { 0.0 }, text.as_deref(), *color),
+            MetaItem::List(_, name) => (12.0, Some(name.as_str()), pal.muted),
+        };
+        let galley = text.map(|s| painter.layout_no_wrap(s.to_owned(), font.clone(), color));
+        let w = lead + galley.as_ref().map_or(0.0, |g| g.size().x);
+        if x + w > m.max_x {
+            painter.text(pos2(x, m.cy), Align2::LEFT_CENTER, "\u{2026}", font.clone(), pal.muted);
+            x = m.max_x;
             return false;
         }
-        let h = g.size().y;
-        if let Some(c) = pill {
-            let r = Rect::from_min_size(pos2(x, cy - h / 2.0 - 1.0), vec2(w, h + 2.0));
-            painter.rect_filled(r, 7.0, c.gamma_multiply(0.16));
+        match item {
+            MetaItem::Icon(icon, _, color) => icons::paint_sized(painter, pos2(x + ICON / 2.0, m.cy), icon, color, ICON),
+            MetaItem::List(dot, _) => {
+                painter.circle_filled(pos2(x + 3.5, m.cy), 3.5, dot);
+            }
+            MetaItem::Text(..) => {}
         }
-        painter.galley(pos2(x + pad, cy - h / 2.0), g, color);
-        x += w + 8.0;
+        if let Some(g) = galley {
+            let h = g.size().y;
+            painter.galley(pos2(x + lead, m.cy - h / 2.0), g, color);
+        }
+        x += w + GAP;
         true
     };
 
     if let Some((label, color)) = widgets::due_label(t, st.now, pal) {
-        if !put(label, color, None) {
-            return;
+        let label = match (m.group_day, t.due_time) {
+            (Some(_), Some(time)) => Some(widgets::friendly_time(time)),
+            (Some(_), None) => None,
+            (None, _) => Some(label),
+        };
+        if let Some(label) = label {
+            if !put(MetaItem::Text(label, color)) {
+                return;
+            }
         }
     }
-    if t.recurrence.is_some() && !put("\u{21bb}".into(), pal.muted, None) {
+    if t.recurrence.is_some() && !put(MetaItem::Icon(Icon::Repeat, None, pal.muted)) {
         return;
     }
     if let Some(rem) = t.reminder {
-        let mut s = String::from("🔔 ");
+        let mut s = String::new();
         if rem.date() != st.today && Some(rem.date()) != t.due {
             s.push_str(&widgets::friendly_date(rem.date(), st.today));
             s.push(' ');
         }
         s.push_str(&widgets::friendly_time(rem.time()));
         let color = if t.reminder_fired { pal.muted.gamma_multiply(0.6) } else { pal.muted };
-        if !put(s, color, None) {
+        if !put(MetaItem::Icon(Icon::Bell, Some(s), color)) {
             return;
         }
     }
     if !t.subtasks.is_empty() {
         let (d, n) = t.subtask_progress();
         let color = if d == n { pal.ok } else { pal.muted };
-        if !put(format!("☑ {d}/{n}"), color, None) {
+        if !put(MetaItem::Icon(Icon::Checklist, Some(format!("{d}/{n}")), color)) {
             return;
         }
     }
-    if !t.notes.trim().is_empty() && !put("📝".into(), pal.muted, None) {
+    if !t.notes.trim().is_empty() && !put(MetaItem::Icon(Icon::Text, None, pal.muted)) {
         return;
     }
-    if t.note.is_some() && !put("🔗".into(), pal.muted, None) {
+    if t.note.is_some() && !put(MetaItem::Icon(Icon::Link, None, pal.muted)) {
         return;
     }
-    if let Some(m) = t.estimate_min.filter(|m| *m > 0) {
-        if !put(format!("⏱ {}", format_minutes(m)), pal.muted, None) {
+    if let Some(min) = t.estimate_min.filter(|m| *m > 0) {
+        if !put(MetaItem::Icon(Icon::Clock, Some(format_minutes(min)), pal.muted)) {
             return;
         }
     }
-    if t.pomodoros > 0 && !put(format!("🍅 {}", t.pomodoros), pal.muted, None) {
+    if t.pomodoros > 0 && !put(MetaItem::Icon(Icon::Timer, Some(t.pomodoros.to_string()), pal.muted)) {
         return;
     }
-    if show_list {
+    if m.show_list {
         if let Some(l) = st.store.list(t.list) {
-            let c = theme::rgb(l.color);
-            if !put(l.name.clone(), c, Some(c)) {
+            if !put(MetaItem::List(theme::rgb(l.color), l.name.clone())) {
                 return;
             }
         }
     }
     if st.settings.show_task_tags {
         for tag in &t.tags {
-            if !put(format!("#{tag}"), pal.accent, Some(pal.accent)) {
+            if !put(MetaItem::Text(format!("#{tag}"), pal.muted)) {
                 break;
             }
         }

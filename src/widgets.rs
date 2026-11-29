@@ -105,10 +105,10 @@ pub fn date_picker_button(
         // by this picker's id. It is removed again when the popup closes.
         let month_key = ui.id().with("date_picker_month");
         let text = match *value {
-            Some(d) => RichText::new(format!("\u{1F4C5}  {}", friendly_date(d, today))),
-            None => RichText::new("\u{1F4C5}  Set date").color(ui.visuals().weak_text_color()),
+            Some(d) => RichText::new(friendly_date(d, today)),
+            None => RichText::new("Set date").color(ui.visuals().weak_text_color()),
         };
-        let button = egui::Button::new(text);
+        let button = egui::Button::new((crate::icons::slot(ui), text));
         // Clicks inside the calendar (month navigation) must not close it.
         let config = MenuConfig::new().close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside);
         let content = |ui: &mut egui::Ui| calendar_popup(ui, month_key, value, today, week_starts_monday);
@@ -117,6 +117,8 @@ pub fn date_picker_button(
         } else {
             MenuButton::from_button(button).config(config).ui(ui, content)
         };
+        let icon_color = ui.style().interact(&resp).text_color();
+        crate::icons::paint_leading(ui, &resp, crate::icons::Icon::Calendar, icon_color);
         match inner {
             Some(r) => changed = r.inner,
             None => {
@@ -504,4 +506,155 @@ mod date_picker_tests {
         assert_eq!(contrast_text(Color32::from_rgb(94, 129, 244)), Color32::WHITE);
         assert_eq!(contrast_text(Color32::from_rgb(251, 188, 5)), Color32::BLACK);
     }
+}
+
+// ---------------------------------------------------------------------------
+// Navigation rows, segmented controls and search fields
+// ---------------------------------------------------------------------------
+
+/// Height of a sidebar or settings navigation row.
+pub const NAV_ROW_H: f32 = 28.0;
+/// Left edge of a navigation row's icon column, and of its label.
+pub const NAV_ICON_X: f32 = 10.0;
+pub const NAV_LABEL_X: f32 = 32.0;
+
+/// What a navigation row shows before its label.
+#[derive(Clone, Copy, Debug)]
+pub enum NavMark {
+    Icon(crate::icons::Icon, Option<Color32>),
+    /// A list's colour.
+    Dot(Color32),
+    /// A collapsible group (open or closed).
+    Disclosure(bool),
+}
+
+/// Background of a navigation row or list item: the selection tint, the hover
+/// tint, or nothing. Every list in the app highlights its current item this way.
+pub fn paint_item_bg(ui: &egui::Ui, rect: egui::Rect, selected: bool, hovered: bool) {
+    let fill = if selected {
+        Some(theme::selected_fill(ui.visuals()))
+    } else if hovered {
+        Some(ui.visuals().widgets.hovered.weak_bg_fill)
+    } else {
+        None
+    };
+    if let Some(fill) = fill {
+        ui.painter().rect_filled(rect, 6.0, fill);
+    }
+}
+
+/// Paint a row mark centred on `center`. Selected rows tint icons with the accent.
+pub fn paint_mark(ui: &egui::Ui, center: egui::Pos2, mark: NavMark, selected: bool, accent: Color32) {
+    let painter = ui.painter();
+    let muted = ui.visuals().weak_text_color();
+    match mark {
+        NavMark::Icon(icon, color) => {
+            let c = color.unwrap_or(if selected { accent } else { muted });
+            crate::icons::paint(painter, center, icon, c);
+        }
+        NavMark::Dot(c) => {
+            painter.circle_filled(center, 4.0, c);
+        }
+        NavMark::Disclosure(open) => crate::icons::disclosure(painter, center, open, muted),
+    }
+}
+
+/// One clickable row in a sidebar or navigation list: mark, label and an
+/// optional count on the right. `indent` shifts the mark and label together.
+pub fn nav_row(
+    ui: &mut egui::Ui,
+    selected: bool,
+    mark: NavMark,
+    label: &str,
+    count: Option<(usize, Color32)>,
+    indent: f32,
+    accent: Color32,
+) -> egui::Response {
+    let (rect, resp) = ui.allocate_exact_size(egui::vec2(ui.available_width(), NAV_ROW_H), egui::Sense::click());
+    resp.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::SelectableLabel, ui.is_enabled(), selected, label));
+    if ui.is_rect_visible(rect) {
+        paint_item_bg(ui, rect, selected, resp.hovered() || resp.has_focus());
+        let vis = ui.visuals();
+        let cy = rect.center().y;
+        let left = rect.left() + indent;
+        paint_mark(ui, egui::pos2(left + NAV_ICON_X + 7.0, cy), mark, selected, accent);
+        let font = egui::FontId::proportional(14.0);
+        let count_text = count.filter(|(n, _)| *n > 0).map(|(n, c)| (n.to_string(), c));
+        let count_w = count_text.as_ref().map_or(0.0, |(t, _)| {
+            ui.painter().layout_no_wrap(t.clone(), egui::FontId::proportional(12.0), Color32::PLACEHOLDER).size().x + 12.0
+        });
+        let label_x = left + NAV_LABEL_X;
+        let max_w = (rect.right() - 8.0 - count_w - label_x).max(10.0);
+        let color = if selected { vis.strong_text_color() } else { vis.text_color() };
+        let mut job = egui::text::LayoutJob::single_section(label.to_owned(), egui::TextFormat::simple(font, color));
+        job.wrap = egui::text::TextWrapping::truncate_at_width(max_w);
+        let galley = ui.painter().layout_job(job);
+        ui.painter().galley(egui::pos2(label_x, cy - galley.size().y / 2.0), galley, color);
+        if let Some((text, c)) = count_text {
+            ui.painter().text(egui::pos2(rect.right() - 9.0, cy), egui::Align2::RIGHT_CENTER, text, egui::FontId::proportional(12.0), c);
+        }
+    }
+    resp
+}
+
+/// A row of mutually exclusive choices on one track: `(value, label, tooltip)`,
+/// where an empty tooltip shows none. Returns true when the value changed.
+/// `fill` stretches the segments over the available width.
+pub fn segmented<T: Copy + PartialEq>(ui: &mut egui::Ui, value: &mut T, options: &[(T, &str, String)], fill: bool) -> bool {
+    let font = egui::TextStyle::Button.resolve(ui.style());
+    let pad = 12.0;
+    let h = 26.0;
+    let widths: Vec<f32> = options
+        .iter()
+        .map(|(_, label, _)| ui.painter().layout_no_wrap((*label).to_owned(), font.clone(), Color32::PLACEHOLDER).size().x + 2.0 * pad)
+        .collect();
+    let natural: f32 = widths.iter().sum::<f32>() + 4.0;
+    let total = if fill { ui.available_width().max(natural) } else { natural };
+    let extra = (total - natural) / options.len().max(1) as f32;
+    let (track, _) = ui.allocate_exact_size(egui::vec2(total, h), egui::Sense::hover());
+    let vis = ui.visuals().clone();
+    if ui.is_rect_visible(track) {
+        ui.painter().rect_filled(track, 7.0, vis.extreme_bg_color);
+        ui.painter().rect_stroke(track, 7.0, egui::Stroke::new(1.0, vis.widgets.noninteractive.bg_stroke.color), egui::StrokeKind::Inside);
+    }
+    let mut changed = false;
+    let mut x = track.left() + 2.0;
+    for ((option, label, tip), w) in options.iter().zip(widths) {
+        let w = w + extra;
+        let rect = egui::Rect::from_min_size(egui::pos2(x, track.top() + 2.0), egui::vec2(w, h - 4.0));
+        x += w;
+        let id = ui.id().with(("segment", *label));
+        let resp = ui.interact(rect, id, egui::Sense::click());
+        let selected = *value == *option;
+        resp.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::SelectableLabel, ui.is_enabled(), selected, *label));
+        if ui.is_rect_visible(rect) {
+            if selected {
+                ui.painter().rect_filled(rect, 5.0, vis.widgets.inactive.bg_fill);
+            } else if resp.hovered() {
+                ui.painter().rect_filled(rect, 5.0, vis.widgets.hovered.weak_bg_fill);
+            }
+            let color = if selected { vis.strong_text_color() } else { vis.weak_text_color() };
+            ui.painter().text(rect.center(), egui::Align2::CENTER_CENTER, *label, font.clone(), color);
+        }
+        let resp = if tip.is_empty() { resp } else { resp.on_hover_text(tip.as_str()) };
+        if resp.clicked() && !selected {
+            *value = *option;
+            changed = true;
+        }
+    }
+    changed
+}
+
+/// A single-line search or filter field with a magnifier inside it.
+pub fn search_field(ui: &mut egui::Ui, text: &mut String, hint: &str, width: f32) -> egui::Response {
+    let resp = ui.add(
+        egui::TextEdit::singleline(text)
+            .hint_text(hint)
+            .desired_width(width)
+            .margin(egui::Margin { left: 26, right: 6, top: 4, bottom: 4 }),
+    );
+    let color = ui.visuals().weak_text_color();
+    let c = egui::pos2(resp.rect.left() + 14.0, resp.rect.center().y);
+    crate::icons::paint_sized(ui.painter(), c, crate::icons::Icon::Find, color, 12.0);
+    resp
 }

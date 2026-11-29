@@ -14,8 +14,11 @@ use eframe::egui::{self, Align, Color32, Key, KeyboardShortcut, Layout, Modifier
 use crate::model::{self, Id, SortBy, ThemeChoice, ViewMode, LIST_COLORS};
 use crate::state::{AppState, Confirm, ConfirmAction, NameDialog, Section, Selection, Smart, ToastKind};
 use crate::storage::Storage;
+use crate::icons::{self, Icon};
 use crate::theme;
 use crate::views::{self, DragTask};
+use crate::customize::{LayoutItem, TaskNav};
+use crate::widgets::{self, NavMark};
 
 const TOAST_SECS: f32 = 4.5;
 const TASK_SAVE_DEBOUNCE: Duration = Duration::from_millis(600);
@@ -137,15 +140,17 @@ impl MagnetiteApp {
             return;
         }
         // Most specific (more modifiers) first: consume_shortcut ignores extra
-        // Shift, so Cmd+Shift+N must be checked before Cmd+N.
-        if sc(cmd_shift, Key::N) {
+        // Shift, so Cmd+Shift+N must be checked before Cmd+N. A section that
+        // is turned off ignores its shortcuts.
+        let (tasks_on, notes_on) = (st.settings.tasks_section, st.settings.notes_section);
+        if notes_on && sc(cmd_shift, Key::N) {
             st.section = Section::Notes;
             st.notes_ui.request_new_note = true;
         }
-        if sc(cmd_shift, Key::T) {
+        if tasks_on && sc(cmd_shift, Key::T) {
             st.section = Section::Tasks;
         }
-        if sc(cmd_shift, Key::E) {
+        if notes_on && sc(cmd_shift, Key::E) {
             st.section = Section::Notes;
         }
         if sc(cmd_shift, Key::F) {
@@ -157,7 +162,7 @@ impl MagnetiteApp {
         if (!editor_owns_k && sc(cmd, Key::K)) || (!reading_shortcut && sc(cmd, Key::P)) {
             st.palette.toggle();
         }
-        if sc(cmd, Key::N) {
+        if tasks_on && sc(cmd, Key::N) {
             st.section = Section::Tasks;
             st.focus_quick_add = true;
         }
@@ -324,78 +329,118 @@ impl MagnetiteApp {
 
     fn sidebar(&mut self, ui: &mut egui::Ui) {
         let st = &mut self.st;
-        ui.add_space(6.0);
-        ui.horizontal(|ui| {
-            let w = (ui.available_width() - ui.spacing().item_spacing.x) / 2.0;
-            for (sec, label) in [(Section::Tasks, "Tasks"), (Section::Notes, "Notes")] {
-                let sel = st.section == sec;
-                let b = egui::Button::selectable(sel, RichText::new(label).strong()).min_size(egui::vec2(w, 28.0));
-                if ui.add(b).clicked() {
-                    st.section = sec;
-                }
+        ui.add_space(8.0);
+        // With one section turned off there is nothing to switch between.
+        if st.settings.tasks_section && st.settings.notes_section {
+            let mut section = st.section;
+            let sections = [
+                (Section::Tasks, "Tasks", format!("Tasks  {}", shortcut_text(ui.ctx(), "Shift+T"))),
+                (Section::Notes, "Notes", format!("Notes  {}", shortcut_text(ui.ctx(), "Shift+E"))),
+            ];
+            if widgets::segmented(ui, &mut section, &sections, true) {
+                st.section = section;
             }
-        });
-        ui.add_space(4.0);
-        ui.separator();
+            ui.add_space(6.0);
+        }
         match st.section {
             Section::Tasks => {
-                egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| Self::task_sidebar(ui, st));
+                egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+                    ui.spacing_mut().item_spacing.y = 2.0;
+                    Self::task_sidebar(ui, st);
+                });
             }
             Section::Notes => crate::notes::ui::sidebar(ui, st),
         }
     }
 
-    fn sidebar_row(
-        ui: &mut egui::Ui,
-        selected: bool,
-        icon: (&str, Option<Color32>),
-        label: &str,
-        count: usize,
-        overdue: bool,
-    ) -> egui::Response {
-        let pal_danger = if ui.visuals().dark_mode { Color32::from_rgb(240, 98, 88) } else { Color32::from_rgb(200, 40, 30) };
-        let h = 26.0;
-        let (rect, resp) = ui.allocate_exact_size(egui::vec2(ui.available_width(), h), egui::Sense::click());
-        if ui.is_rect_visible(rect) {
-            let vis = ui.visuals();
-            if selected {
-                ui.painter().rect_filled(rect, 6.0, vis.selection.bg_fill.gamma_multiply(0.6));
-            } else if resp.hovered() {
-                ui.painter().rect_filled(rect, 6.0, vis.widgets.hovered.weak_bg_fill);
-            }
-            let text_color = vis.text_color();
-            let galley_icon = ui.painter().layout_no_wrap(icon.0.to_string(), egui::FontId::proportional(14.0), icon.1.unwrap_or(text_color));
-            ui.painter().galley(egui::pos2(rect.left() + 8.0, rect.center().y - galley_icon.size().y / 2.0), galley_icon, text_color);
-            let count_w = if count > 0 { 30.0 } else { 0.0 };
-            let max_label_w = (rect.width() - 34.0 - count_w).max(10.0);
-            let label = fit_text(ui, label, max_label_w, egui::FontId::proportional(14.0));
-            ui.painter().text(egui::pos2(rect.left() + 30.0, rect.center().y), egui::Align2::LEFT_CENTER, label, egui::FontId::proportional(14.0), text_color);
-            if count > 0 {
-                let c = if overdue { pal_danger } else { vis.weak_text_color() };
-                ui.painter().text(egui::pos2(rect.right() - 8.0, rect.center().y), egui::Align2::RIGHT_CENTER, count.to_string(), egui::FontId::proportional(12.0), c);
-            }
-        }
-        resp
+    fn smart_icon(s: Smart) -> Icon {
+        TaskNav::Smart(s).icon()
     }
 
     fn task_sidebar(ui: &mut egui::Ui, st: &mut AppState) {
-        ui.add_space(4.0);
+        let pal = theme::palette(ui, &st.settings);
+        let items = st.settings.task_sidebar.shown::<TaskNav>();
+        if items.is_empty() {
+            Self::empty_sidebar(ui, st);
+            return;
+        }
         let overdue = st.overdue_count();
-        for s in Smart::ALL {
-            let sel = Selection::Smart(s);
-            let count = if s == Smart::Completed { 0 } else { st.count_for(&sel) };
-            let r = Self::sidebar_row(ui, st.selection == sel, (s.icon(), None), s.label(), count, s == Smart::Today && overdue > 0);
-            if r.clicked() {
-                st.selected_task = None;
-                st.selection = sel;
-                st.filter.clear();
+        let counts = SidebarCounts::collect(&st.store);
+        for (i, item) in items.into_iter().enumerate() {
+            match item {
+                TaskNav::Smart(s) => {
+                    let sel = Selection::Smart(s);
+                    let count = if s == Smart::Completed { 0 } else { st.count_for(&sel) };
+                    let color = if s == Smart::Today && overdue > 0 { pal.danger } else { pal.muted };
+                    let mark = NavMark::Icon(Self::smart_icon(s), None);
+                    let r = widgets::nav_row(ui, st.selection == sel, mark, s.label(), Some((count, color)), 0.0, pal.accent);
+                    if r.clicked() {
+                        st.selected_task = None;
+                        st.selection = sel;
+                        st.filter.clear();
+                    }
+                    Self::hide_menu(&r, st, item);
+                }
+                TaskNav::Lists => {
+                    if i > 0 {
+                        ui.add_space(8.0);
+                    }
+                    Self::lists_group(ui, st, &counts, &pal);
+                }
+                TaskNav::Tags => {
+                    if i > 0 {
+                        ui.add_space(8.0);
+                    }
+                    Self::tags_group(ui, st, &counts, &pal);
+                }
             }
         }
-        ui.add_space(8.0);
+        ui.add_space(12.0);
+    }
+
+    /// A small caption above a group of sidebar rows; right-click for options.
+    fn caption(ui: &mut egui::Ui, text: &str) -> egui::Response {
         ui.horizontal(|ui| {
-            ui.label(RichText::new("LISTS").small().strong().color(ui.visuals().weak_text_color()));
+            ui.add_space(widgets::NAV_ICON_X);
+            ui.add(egui::Label::new(RichText::new(text).small().strong().color(ui.visuals().weak_text_color())).sense(egui::Sense::click()))
+        })
+        .inner
+    }
+
+    /// Right-click options shared by every Tasks sidebar item.
+    fn hide_menu(response: &egui::Response, st: &mut AppState, item: TaskNav) {
+        response.context_menu(|ui| {
+            if ui.button("Hide from sidebar").clicked() {
+                st.settings.task_sidebar = st.settings.task_sidebar.with_shown(item, false);
+                st.settings_dirty = true;
+                st.toast(format!("{} is hidden. Show it again in Settings > Sidebar.", item.label()));
+                ui.close();
+            }
+            if ui.button("Customize sidebar\u{2026}").clicked() {
+                crate::settings_ui::open_tab(st, crate::settings_ui::SettingsTab::Sidebar);
+                ui.close();
+            }
+        });
+    }
+
+    /// What a sidebar shows when every item is hidden.
+    pub fn empty_sidebar(ui: &mut egui::Ui, st: &mut AppState) {
+        ui.add_space(12.0);
+        ui.vertical_centered(|ui| {
+            ui.label(RichText::new("Nothing is shown here").color(ui.visuals().weak_text_color()));
+            if ui.button("Customize sidebar\u{2026}").clicked() {
+                crate::settings_ui::open_tab(st, crate::settings_ui::SettingsTab::Sidebar);
+            }
+        });
+    }
+
+    fn lists_group(ui: &mut egui::Ui, st: &mut AppState, counts: &SidebarCounts, pal: &theme::Palette) {
+        let caption = ui.horizontal(|ui| {
+            ui.add_space(widgets::NAV_ICON_X);
+            let label = ui.add(egui::Label::new(RichText::new("Lists").small().strong().color(pal.muted)).sense(egui::Sense::click()));
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                ui.menu_button(RichText::new("+").strong(), |ui| {
+                let plus = icons::button(ui, Icon::Plus, false, "New list or folder");
+                egui::Popup::menu(&plus).show(|ui| {
                     if ui.button("New list").clicked() {
                         st.name_dialog = Some((NameDialog::NewList { folder: None }, String::new()));
                         ui.close();
@@ -404,13 +449,12 @@ impl MagnetiteApp {
                         st.name_dialog = Some((NameDialog::NewFolder, String::new()));
                         ui.close();
                     }
-                })
-                .response
-                .on_hover_text("New list or folder");
+                });
             });
-        });
+            label
+        }).inner;
+        Self::hide_menu(&caption, st, TaskNav::Lists);
 
-        let counts = SidebarCounts::collect(&st.store);
         // Top-level lists.
         let top: Vec<Id> = st.store.lists_in(None).iter().map(|l| l.id).collect();
         for lid in top {
@@ -422,11 +466,10 @@ impl MagnetiteApp {
         for (fid, name, collapsed) in folders {
             let sel = Selection::Folder(fid);
             let count = counts.folders.get(&fid).copied().unwrap_or_default();
-            let icon = (if collapsed { "▸" } else { "▾" }, None);
-            let r = Self::sidebar_row(ui, st.selection == sel, icon, &name, count, false);
+            let r = widgets::nav_row(ui, st.selection == sel, NavMark::Disclosure(!collapsed), &name, Some((count, pal.muted)), 0.0, pal.accent);
             // Clicking the arrow area toggles; clicking the name selects the folder.
             if r.clicked() {
-                let on_arrow = r.interact_pointer_pos().is_some_and(|p| p.x < r.rect.left() + 26.0);
+                let on_arrow = r.interact_pointer_pos().is_some_and(|p| p.x < r.rect.left() + widgets::NAV_LABEL_X - 4.0);
                 if on_arrow {
                     if let Some(f) = st.store.folder_mut(fid) {
                         f.collapsed = !f.collapsed;
@@ -469,13 +512,16 @@ impl MagnetiteApp {
             }
         }
 
+    }
+
+    fn tags_group(ui: &mut egui::Ui, st: &mut AppState, counts: &SidebarCounts, pal: &theme::Palette) {
         // Tags.
         if !counts.tags.is_empty() {
-            ui.add_space(8.0);
-            ui.label(RichText::new("TAGS").small().strong().color(ui.visuals().weak_text_color()));
-            for (tag, count) in counts.tags {
+            let caption = Self::caption(ui, "Tags");
+            Self::hide_menu(&caption, st, TaskNav::Tags);
+            for (tag, count) in counts.tags.clone() {
                 let selected = matches!(&st.selection, Selection::Tag(active) if model::tag_eq(active, &tag));
-                let r = Self::sidebar_row(ui, selected, ("#", None), &tag, count, false);
+                let r = widgets::nav_row(ui, selected, NavMark::Icon(Icon::Hash, None), &tag, Some((count, pal.muted)), 0.0, pal.accent);
                 if r.clicked() {
                     st.selected_task = None;
                     st.selection = Selection::Tag(tag);
@@ -483,7 +529,6 @@ impl MagnetiteApp {
                 }
             }
         }
-        ui.add_space(12.0);
     }
 
     fn list_row(ui: &mut egui::Ui, st: &mut AppState, lid: Id, indent: f32, count: usize) {
@@ -492,13 +537,9 @@ impl MagnetiteApp {
         let color = theme::rgb(list.color);
         let folder = list.folder;
         let sel = Selection::List(lid);
-        let r = ui
-            .horizontal(|ui| {
-                ui.add_space(indent);
-                ui.spacing_mut().item_spacing.x = 0.0;
-                Self::sidebar_row(ui, st.selection == sel, ("●", Some(color)), &name, count, false)
-            })
-            .inner;
+        let muted = ui.visuals().weak_text_color();
+        let accent = theme::accent(&st.settings);
+        let r = widgets::nav_row(ui, st.selection == sel, NavMark::Dot(color), &name, Some((count, muted)), indent, accent);
         // Drop target: dragging a task here moves it to this list.
         if let Some(p) = r.dnd_hover_payload::<DragTask>() {
             let _ = p;
@@ -579,28 +620,37 @@ impl MagnetiteApp {
 
     fn top_bar(&mut self, ui: &mut egui::Ui) {
         let st = &mut self.st;
-        let compact = ui.available_width() < 720.0;
-        ui.horizontal(|ui| {
-            ui.add_space(4.0);
+        let integrated = st.integrated_title_bar;
+        // Empty space in the bar moves the window; the widgets keep their clicks.
+        crate::chrome::title_bar_area(ui, integrated);
+        let inset = crate::chrome::leading_inset(ui.ctx(), integrated);
+        let compact = ui.available_width() - inset - crate::chrome::buttons_width(integrated) < 720.0;
+        let size = egui::vec2(ui.available_width(), ui.available_height().max(26.0));
+        ui.allocate_ui_with_layout(size, Layout::left_to_right(Align::Center), |ui| {
+            ui.add_space(4.0 + inset);
             if crate::widgets::sidebar_toggle(ui, !st.focus_mode).clicked() {
                 st.focus_mode = !st.focus_mode;
             }
-            let search_w = if compact { 64.0 } else { (ui.available_width() * 0.38).clamp(160.0, 420.0) };
-            let hint = if compact { "Search" } else { "Search tasks, notes and commands…" };
-            let b = egui::Button::new(RichText::new(hint).color(ui.visuals().weak_text_color())).min_size(egui::vec2(search_w, 24.0));
-            if ui.add(b).clicked() {
+            let search_w = if compact { 96.0 } else { (ui.available_width() * 0.38).clamp(160.0, 420.0) };
+            if search_button(ui, search_w, compact, (st.settings.tasks_section, st.settings.notes_section)).clicked() {
                 st.palette.toggle();
             }
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                ui.add_space(4.0);
-                if ui.add(egui::Button::new("⚙").frame(false)).on_hover_text("Settings").clicked() {
+                crate::chrome::window_buttons(ui, integrated);
+                if integrated && !cfg!(target_os = "macos") {
+                    ui.add_space(6.0);
+                }
+                ui.spacing_mut().item_spacing.x = 2.0;
+                if icons::button(ui, Icon::Gear, st.show_settings, &format!("Settings  {}", shortcut_text(ui.ctx(), ","))).clicked() {
                     st.show_settings = !st.show_settings;
                 }
-                if ui.add(egui::Button::new("⌨").frame(false)).on_hover_text("Keyboard shortcuts (F1)").clicked() {
+                if icons::button(ui, Icon::Keyboard, st.show_shortcuts, "Keyboard shortcuts  F1").clicked() {
                     st.show_shortcuts = !st.show_shortcuts;
                 }
-                ui.separator();
+                icons::separator(ui);
+                ui.spacing_mut().item_spacing.x = 8.0;
                 crate::pomodoro::compact(ui, st);
+                save_indicator(ui, st);
             });
         });
     }
@@ -610,66 +660,67 @@ impl MagnetiteApp {
         let compact = ui.available_width() < 700.0;
         let heading = |ui: &mut egui::Ui, st: &AppState| {
             let title = st.selection_title();
-            let open = st.count_for(&st.selection);
-            let room = if compact { ui.available_width() } else { ui.available_width() - 480.0 };
-            ui.add(egui::Label::new(RichText::new(fit_text(ui, &title, (room - 62.0).max(42.0), egui::TextStyle::Heading.resolve(ui.style()))).heading()).truncate())
+            let room = if compact { ui.available_width() } else { ui.available_width() - 470.0 };
+            ui.add(egui::Label::new(RichText::new(fit_text(ui, &title, room.max(42.0), egui::TextStyle::Heading.resolve(ui.style()))).heading()).truncate())
                 .on_hover_text(title);
-            if open > 0 { ui.weak(format!("{open} open")); }
         };
 
         if compact {
             ui.horizontal(|ui| heading(ui, st));
+            ui.add_space(2.0);
             ui.horizontal_wrapped(|ui| {
-                egui::ComboBox::from_id_salt("compact_view")
-                    .width(72.0)
-                    .selected_text(st.settings.view.label())
-                    .show_ui(ui, |ui| {
-                        for view in ViewMode::ALL {
-                            if ui.selectable_value(&mut st.settings.view, view, view.label()).changed() {
-                                st.settings_dirty = true;
-                            }
+                let view = icons::menu_button(ui, st.settings.view.label(), "Task view");
+                egui::Popup::menu(&view).show(|ui| {
+                    ui.set_min_width(120.0);
+                    for option in ViewMode::ALL {
+                        if ui.selectable_value(&mut st.settings.view, option, option.label()).changed() {
+                            st.settings_dirty = true;
                         }
-                    });
+                    }
+                });
                 Self::task_filters(ui, st);
             });
         } else {
             ui.horizontal(|ui| {
                 heading(ui, st);
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    for view in ViewMode::ALL.iter().rev() {
-                        if ui.selectable_value(&mut st.settings.view, *view, view.label())
-                            .on_hover_text(format!("{} view", view.label())).changed()
-                        {
-                            st.settings_dirty = true;
-                        }
+                    let views: Vec<(ViewMode, &str, String)> = ViewMode::ALL
+                        .iter()
+                        .zip(1..)
+                        .map(|(v, n)| (*v, v.label(), format!("{} view  {}", v.label(), shortcut_text(ui.ctx(), &n.to_string()))))
+                        .collect();
+                    if widgets::segmented(ui, &mut st.settings.view, &views, false) {
+                        st.settings_dirty = true;
                     }
-                    ui.separator();
+                    ui.add_space(4.0);
                     Self::task_filters(ui, st);
                 });
             });
         }
-        ui.add_space(4.0);
+        ui.add_space(6.0);
         crate::quickadd::quick_add_bar(ui, st);
         ui.add_space(6.0);
     }
 
     fn task_filters(ui: &mut egui::Ui, st: &mut AppState) {
-        if ui.toggle_value(&mut st.settings.show_completed, "✔").on_hover_text("Show completed tasks").changed() {
+        ui.spacing_mut().item_spacing.x = 4.0;
+        let tip = if st.settings.show_completed { "Hide completed tasks" } else { "Show completed tasks" };
+        if icons::button(ui, Icon::Check, st.settings.show_completed, tip).clicked() {
+            st.settings.show_completed = !st.settings.show_completed;
             st.settings_dirty = true;
         }
-        egui::ComboBox::from_id_salt("sort")
-            .selected_text(st.settings.sort.label())
-            .width(90.0)
-            .show_ui(ui, |ui| {
-                for sort in SortBy::ALL {
-                    if ui.selectable_value(&mut st.settings.sort, sort, sort.label()).changed() {
-                        st.settings_dirty = true;
-                    }
+        let sort = icons::menu_button(ui, st.settings.sort.label(), "Sort tasks");
+        egui::Popup::menu(&sort).show(|ui| {
+            ui.set_min_width(140.0);
+            for option in SortBy::ALL {
+                if ui.selectable_value(&mut st.settings.sort, option, option.label()).changed() {
+                    st.settings_dirty = true;
                 }
-            })
-            .response.on_hover_text("Sort tasks");
-        let width = (ui.available_width() - 4.0).clamp(64.0, 200.0);
-        let response = ui.add(egui::TextEdit::singleline(&mut st.filter).hint_text("Filter…").desired_width(width));
+            }
+        });
+        // The room left on this line, so a narrow header keeps the filter beside the menus.
+        let width = (ui.available_size_before_wrap().x - 4.0).clamp(84.0, 200.0);
+        let response = widgets::search_field(ui, &mut st.filter, "Filter", width);
         if response.lost_focus() && ui.input(|i| i.key_pressed(Key::Escape)) {
             st.filter.clear();
             response.surrender_focus();
@@ -746,25 +797,6 @@ impl MagnetiteApp {
         if detail_page || self.st.section != Section::Tasks || self.st.settings.view != ViewMode::List {
             views::list::finish_pending_rename(ui.ctx(), &mut self.st);
         }
-    }
-
-    fn status_bar(&mut self, ui: &mut egui::Ui) {
-        let st = &self.st;
-        ui.horizontal(|ui| {
-            let weak = ui.visuals().weak_text_color();
-            let open = st.store.tasks.iter().filter(|t| !t.is_done()).count();
-            let overdue = st.overdue_count();
-            ui.label(RichText::new(format!("{open} open")).small().color(weak));
-            if overdue > 0 {
-                ui.label(RichText::new(format!("{overdue} overdue")).small().color(Color32::from_rgb(230, 90, 80)));
-            }
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                let unsaved = st.store.dirty || st.settings_dirty || st.open_note.as_ref().is_some_and(|n| n.last_edit.is_some());
-                let (txt, tip) = if unsaved { ("Saving…", "Changes are saved automatically") } else { ("✔ Saved", "All changes saved") };
-                ui.label(RichText::new(txt).small().color(weak))
-                    .on_hover_text(format!("{tip}\nData folder: {}", st.storage.root.display()));
-            });
-        });
     }
 
     // ------------------------------------------------------------------
@@ -934,7 +966,7 @@ impl MagnetiteApp {
         let mut undo: Option<usize> = None;
         let mut dismiss: Option<usize> = None;
         egui::Area::new(egui::Id::new("toasts"))
-            .anchor(egui::Align2::RIGHT_BOTTOM, egui::vec2(-16.0, -34.0))
+            .anchor(egui::Align2::RIGHT_BOTTOM, egui::vec2(-16.0, -16.0))
             .order(egui::Order::Foreground)
             .interactable(true)
             .show(ctx, |ui| {
@@ -956,7 +988,9 @@ impl MagnetiteApp {
                                 if t.undo_task.is_some() && ui.add(egui::Button::new(RichText::new("Undo").strong().color(fg)).frame(false)).clicked() {
                                     undo = Some(i);
                                 }
-                                if ui.add(egui::Button::new(RichText::new("✕").color(fg)).frame(false)).clicked() {
+                                let (rect, close) = ui.allocate_exact_size(egui::vec2(18.0, 18.0), egui::Sense::click());
+                                icons::paint_sized(ui.painter(), rect.center(), Icon::Close, fg, 11.0);
+                                if close.on_hover_text("Dismiss").clicked() {
                                     dismiss = Some(i);
                                 }
                             });
@@ -1003,18 +1037,21 @@ impl eframe::App for MagnetiteApp {
         }
         self.sync_style(&ctx);
         self.handle_shortcuts(&ctx);
+        self.st.validate_section();
         self.st.validate_selection();
 
-        egui::Panel::top("top_bar")
-            .frame(egui::Frame::side_top_panel(ui.style()).inner_margin(egui::Margin::symmetric(6, 5)))
-            .show(ui, |ui| self.top_bar(ui));
-        // The open editor has its own save indicator and word count.
-        if self.st.section != Section::Notes || self.st.open_note.is_none() {
-            egui::Panel::bottom("status_bar")
-                .frame(egui::Frame::side_top_panel(ui.style()).inner_margin(egui::Margin::symmetric(10, 2)))
-                .show(ui, |ui| self.status_bar(ui));
-        }
-
+        let integrated = self.st.integrated_title_bar;
+        crate::chrome::resize_edges(&ctx, integrated);
+        let mut top = egui::Panel::top("top_bar");
+        top = if integrated {
+            // As tall as a system title bar, with the window buttons flush right.
+            let right = if cfg!(target_os = "macos") { 6 } else { 0 };
+            top.exact_size(crate::chrome::BAR_H)
+                .frame(egui::Frame::side_top_panel(ui.style()).inner_margin(egui::Margin { left: 6, right, top: 0, bottom: 0 }))
+        } else {
+            top.frame(egui::Frame::side_top_panel(ui.style()).inner_margin(egui::Margin::symmetric(6, 5)))
+        };
+        top.show(ui, |ui| self.top_bar(ui));
         self.content_panels(ui);
 
         self.guard_close(&ctx);
@@ -1042,6 +1079,62 @@ impl eframe::App for MagnetiteApp {
 // ----------------------------------------------------------------------
 // Helpers
 // ----------------------------------------------------------------------
+
+/// The top bar's search entry: looks like a field, opens the command palette.
+/// `sections`: whether Tasks and Notes are on, so the hint names only what it searches.
+fn search_button(ui: &mut egui::Ui, width: f32, compact: bool, sections: (bool, bool)) -> egui::Response {
+    let (rect, resp) = ui.allocate_exact_size(egui::vec2(width, 26.0), egui::Sense::click());
+    resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, ui.is_enabled(), "Search"));
+    if ui.is_rect_visible(rect) {
+        let vis = ui.visuals();
+        let stroke = if resp.hovered() { vis.widgets.hovered.bg_stroke } else { vis.widgets.inactive.bg_stroke };
+        ui.painter().rect_filled(rect, 6.0, vis.extreme_bg_color);
+        ui.painter().rect_stroke(rect, 6.0, egui::Stroke::new(1.0, stroke.color), egui::StrokeKind::Inside);
+        let weak = vis.weak_text_color();
+        icons::paint_sized(ui.painter(), egui::pos2(rect.left() + 15.0, rect.center().y), Icon::Find, weak, 12.0);
+        let hint = match (compact, sections) {
+            (true, _) => "Search",
+            (false, (true, false)) => "Search tasks and commands",
+            (false, (false, true)) => "Search notes and commands",
+            (false, _) => "Search tasks, notes and commands",
+        };
+        let font = egui::FontId::proportional(13.5);
+        ui.painter().text(egui::pos2(rect.left() + 28.0, rect.center().y), egui::Align2::LEFT_CENTER, hint, font, weak);
+        if !compact {
+            let keys = shortcut_text(ui.ctx(), "K");
+            ui.painter().text(egui::pos2(rect.right() - 9.0, rect.center().y), egui::Align2::RIGHT_CENTER, keys, egui::FontId::proportional(12.0), weak);
+        }
+    }
+    resp.on_hover_text(format!("Search  {}", shortcut_text(ui.ctx(), "K")))
+}
+
+/// Whether everything is on disk: a quiet check mark, or "Saving…" while a
+/// change waits for the next automatic save. Details appear on hover.
+fn save_indicator(ui: &mut egui::Ui, st: &AppState) {
+    let note = st.open_note.as_ref().filter(|_| st.section == Section::Notes);
+    let unsaved = st.store.dirty || st.settings_dirty || st.open_note.as_ref().is_some_and(|n| n.last_edit.is_some());
+    let weak = ui.visuals().weak_text_color();
+    let resp = if unsaved {
+        ui.label(RichText::new("Saving\u{2026}").small().color(weak))
+    } else {
+        let (rect, resp) = ui.allocate_exact_size(egui::vec2(18.0, 24.0), egui::Sense::hover());
+        icons::paint_sized(ui.painter(), rect.center(), Icon::Check, weak, 12.0);
+        resp
+    };
+    resp.on_hover_ui(|ui| {
+        ui.label(if unsaved { "Changes are saved automatically" } else { "All changes saved" });
+        if let Some(note) = note {
+            if let Some(m) = note.disk_mtime {
+                ui.label(format!("Note last saved {}", crate::notes::ui::relative_time(m, std::time::SystemTime::now())));
+            }
+            if let Ok(path) = st.notes.abs(&note.rel) {
+                ui.weak(path.display().to_string());
+            }
+        } else {
+            ui.weak(format!("Data folder: {}", st.storage.root.display()));
+        }
+    });
+}
 
 /// Truncate a label at a character boundary using its actual font metrics.
 fn fit_text(ui: &egui::Ui, s: &str, max_w: f32, font: egui::FontId) -> String {
@@ -1111,7 +1204,7 @@ mod layout_tests {
     use eframe::egui::{epaint::Shape, Event, FullOutput, Id, PointerButton, Pos2, RawInput, Rect};
     use eframe::App;
 
-    fn label_center(frame: &FullOutput, title: &str) -> Pos2 {
+    pub(super) fn label_center(frame: &FullOutput, title: &str) -> Pos2 {
         fn find(shape: &Shape, title: &str) -> Option<Rect> {
             match shape {
                 Shape::Text(t) if t.galley.text() == title => Some(t.galley.rect.translate(t.pos.to_vec2())),
@@ -1123,6 +1216,53 @@ mod layout_tests {
             let rect = find(&clipped.shape, title)?.intersect(clipped.clip_rect);
             rect.is_positive().then(|| rect.center())
         }).unwrap_or_else(|| panic!("No visible label {title:?}"))
+    }
+
+    #[test]
+    fn integrated_title_bar_moves_the_window_from_empty_space_only() {
+        let root = std::env::temp_dir().join(format!("magnetite-title-bar-{}", std::process::id()));
+        let ctx = egui::Context::default();
+        let mut app = MagnetiteApp::new(&eframe::CreationContext::_new_kittest(ctx.clone()), root.clone());
+        assert!(app.st.integrated_title_bar, "the integrated bar is the default");
+        let mut frame = eframe::Frame::_new_kittest();
+        let mut run = |app: &mut MagnetiteApp, events| {
+            let raw = RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(1100.0, 640.0))),
+                events,
+                ..Default::default()
+            };
+            ctx.run_ui(raw, |ui| app.ui(ui, &mut frame))
+        };
+        let press = |pos, pressed| Event::PointerButton { pos, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE };
+        let starts_drag = |out: &FullOutput| {
+            out.viewport_output.values().any(|v| v.commands.contains(&egui::ViewportCommand::StartDrag))
+        };
+        run(&mut app, vec![]);
+        let output = run(&mut app, vec![]);
+
+        // The search field in the bar keeps its click.
+        let search = label_center(&output, "Search tasks, notes and commands");
+        run(&mut app, vec![Event::PointerMoved(search), press(search, true)]);
+        let out = run(&mut app, vec![press(search, false)]);
+        assert!(app.st.palette.open);
+        assert!(!starts_drag(&out));
+        app.st.palette.open = false;
+        // Let the closed palette's backdrop leave the hit test.
+        run(&mut app, vec![]);
+        run(&mut app, vec![]);
+
+        // Empty space between the search field and the right-hand controls drags the window.
+        let empty = Pos2::new(800.0, crate::chrome::BAR_H / 2.0);
+        run(&mut app, vec![Event::PointerMoved(empty), press(empty, true)]);
+        let mut dragged = false;
+        for dx in [4.0, 12.0, 24.0] {
+            let out = run(&mut app, vec![Event::PointerMoved(empty + egui::vec2(dx, 0.0))]);
+            dragged |= starts_drag(&out);
+        }
+        run(&mut app, vec![press(empty + egui::vec2(24.0, 0.0), false)]);
+        assert!(dragged, "dragging the bar's empty space should move the window");
+        assert!(!app.st.palette.open);
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
@@ -1193,10 +1333,16 @@ mod layout_tests {
             };
             ctx.run_ui(raw, |ui| app.ui(ui, &mut frame))
         };
+        // Click a visible label, or (with an empty label) the detail panel's painted close button.
+        let close_ctx = ctx.clone();
         let mut click = |app: &mut MagnetiteApp, width: f32, label: &str| {
             run(app, width, vec![]);
             let output = run(app, width, vec![]);
-            let pos = label_center(&output, label);
+            let pos = if label.is_empty() {
+                close_ctx.read_response(Id::new(views::detail::CLOSE_ID)).expect("No close button").rect.center()
+            } else {
+                label_center(&output, label)
+            };
             for pressed in [true, false] {
                 run(app, width, vec![Event::PointerMoved(pos), Event::PointerButton {
                     pos, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE,
@@ -1206,7 +1352,7 @@ mod layout_tests {
         // On a narrow window a task takes over the center, so its title has real editing space.
         click(&mut app, 560.0, "Study project");
         assert!(app.st.selected_task.is_some());
-        click(&mut app, 560.0, "✕");
+        click(&mut app, 560.0, "");
         assert!(app.st.selected_task.is_none());
         click(&mut app, 560.0, "Notes");
         assert_eq!(app.st.section, Section::Notes);
@@ -1258,13 +1404,14 @@ mod entry_tests {
         app: MagnetiteApp,
         frame: eframe::Frame,
         time: f64,
+        last: Option<egui::FullOutput>,
     }
 
     impl Window {
         fn open(root: &std::path::Path) -> Self {
             let ctx = egui::Context::default();
             let app = MagnetiteApp::new(&eframe::CreationContext::_new_kittest(ctx.clone()), root.to_path_buf());
-            Self { ctx, app, frame: eframe::Frame::_new_kittest(), time: 0.0 }
+            Self { ctx, app, frame: eframe::Frame::_new_kittest(), time: 0.0, last: None }
         }
 
         fn frame(&mut self, events: Vec<Event>) {
@@ -1277,7 +1424,7 @@ mod entry_tests {
                 ..Default::default()
             };
             let (app, frame) = (&mut self.app, &mut self.frame);
-            let _ = self.ctx.run_ui(raw, |ui| app.ui(ui, frame));
+            self.last = Some(self.ctx.run_ui(raw, |ui| app.ui(ui, frame)));
         }
 
         fn key(&mut self, key: Key, modifiers: Modifiers) {
@@ -1400,6 +1547,91 @@ mod entry_tests {
         }
         assert!(app.st.reminder_alerts.contains(&id));
         assert!(root.join("tasks.json").is_file());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    fn visible(w: &Window, text: &str) -> bool {
+        fn find(shape: &egui::epaint::Shape, text: &str) -> bool {
+            match shape {
+                egui::epaint::Shape::Text(t) => t.galley.text() == text,
+                egui::epaint::Shape::Vec(v) => v.iter().any(|s| find(s, text)),
+                _ => false,
+            }
+        }
+        w.last.as_ref().is_some_and(|out| out.shapes.iter().any(|c| c.clip_rect.is_positive() && find(&c.shape, text)))
+    }
+
+    #[test]
+    fn a_notes_only_setup_hides_tasks_and_keeps_them_for_later() {
+        let root = std::env::temp_dir().join(format!("magnetite-notes-only-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let mut w = Window::open(&root);
+        let inbox = w.app.st.store.inbox_id();
+        let id = w.app.st.store.add_task(inbox, "Read chapter four");
+        w.app.st.store.task_mut(id).unwrap().reminder = Some(model::now());
+        w.app.st.settings.notifications = false;
+        w.app.st.settings.tasks_section = false;
+        w.frame(vec![]);
+        w.frame(vec![]);
+        assert_eq!(w.app.st.section, Section::Notes);
+        assert!(!visible(&w, "Tasks"), "no section switch with one section");
+        assert!(visible(&w, "Notebooks") || visible(&w, "No notebooks yet") || visible(&w, "Trash"));
+
+        // Task shortcuts do nothing, and reminders wait.
+        w.key(Key::N, Modifiers::COMMAND);
+        w.key(Key::T, Modifiers::COMMAND | Modifiers::SHIFT);
+        assert_eq!(w.app.st.section, Section::Notes);
+        assert!(w.app.st.reminder_alerts.is_empty());
+        assert!(w.app.st.store.task(id).is_some(), "the task is kept");
+
+        // Turning Tasks back on brings the section and its reminder back.
+        w.app.st.settings.tasks_section = true;
+        w.frame(vec![]);
+        w.frame(vec![]);
+        assert!(visible(&w, "Tasks"));
+        assert!(w.app.st.reminder_alerts.contains(&id));
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_tasks_only_setup_ignores_note_shortcuts() {
+        let root = std::env::temp_dir().join(format!("magnetite-tasks-only-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let mut w = Window::open(&root);
+        w.app.st.settings.notes_section = false;
+        w.app.st.section = Section::Notes;
+        w.frame(vec![]);
+        w.frame(vec![]);
+        assert_eq!(w.app.st.section, Section::Tasks);
+        assert!(!visible(&w, "Notes"));
+        w.key(Key::N, Modifiers::COMMAND | Modifiers::SHIFT);
+        w.key(Key::E, Modifiers::COMMAND | Modifiers::SHIFT);
+        w.frame(vec![]);
+        assert_eq!(w.app.st.section, Section::Tasks);
+        assert!(w.app.st.open_note.is_none());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn the_tasks_sidebar_follows_the_chosen_order_and_visibility() {
+        use crate::customize::{SidebarLayout, TaskNav};
+        let root = std::env::temp_dir().join(format!("magnetite-sidebar-order-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let mut w = Window::open(&root);
+        let inbox = w.app.st.store.inbox_id();
+        let id = w.app.st.store.add_task(inbox, "Quiz");
+        w.app.st.store.task_mut(id).unwrap().tags = vec!["exam".into()];
+        let mut items = SidebarLayout::default().items::<TaskNav>();
+        let tags = items.pop().unwrap();
+        items.insert(0, tags); // Tags first
+        items.iter_mut().find(|(i, _)| *i == TaskNav::Smart(Smart::Upcoming)).unwrap().1 = false;
+        w.app.st.settings.task_sidebar = SidebarLayout::from_items(&items);
+        w.frame(vec![]);
+        w.frame(vec![]);
+        assert!(!visible(&w, "Next 7 days"));
+        let y = |w: &Window, text: &str| super::layout_tests::label_center(w.last.as_ref().unwrap(), text).y;
+        assert!(y(&w, "Tags") < y(&w, "All tasks"));
+        assert!(y(&w, "All tasks") < y(&w, "Lists"));
         std::fs::remove_dir_all(root).unwrap();
     }
 

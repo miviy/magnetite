@@ -125,6 +125,9 @@ pub struct AppState {
     pub now: NaiveDateTime,
     /// Last time data was flushed to disk.
     pub last_save: Instant,
+    /// The window was opened with the integrated title bar. Changing the
+    /// setting takes effect at the next launch, so this can differ from it.
+    pub integrated_title_bar: bool,
 }
 
 impl AppState {
@@ -144,6 +147,8 @@ impl AppState {
             store.tasks.extend(archived);
             store.tasks.sort_by_key(|t| t.id);
         }
+        let settings_standard_title_bar = settings.standard_title_bar;
+        let settings_tasks_section = settings.tasks_section;
         let mut notes = NoteStore::new(storage.notes_root());
         notes.scan();
         Self {
@@ -156,7 +161,7 @@ impl AppState {
             open_note: None,
             editor: EditorState::default(),
             notes_ui: NotesUi::default(),
-            section: Section::Tasks,
+            section: if settings_tasks_section { Section::Tasks } else { Section::Notes },
             selected_task: None,
             filter: String::new(),
             toasts,
@@ -174,6 +179,7 @@ impl AppState {
             today: model::today(),
             now: model::now(),
             last_save: Instant::now(),
+            integrated_title_bar: !settings_standard_title_bar,
         }
     }
 
@@ -258,6 +264,18 @@ impl AppState {
     }
 
     /// Fall back to Today if the selected list/folder no longer exists.
+    /// Keep the window on a section that is turned on.
+    pub fn validate_section(&mut self) {
+        match self.section {
+            Section::Tasks if !self.settings.tasks_section && self.settings.notes_section => self.section = Section::Notes,
+            Section::Notes if !self.settings.notes_section && self.settings.tasks_section => self.section = Section::Tasks,
+            _ => {}
+        }
+        if !self.settings.tasks_section {
+            self.selected_task = None;
+        }
+    }
+
     pub fn validate_selection(&mut self) {
         let ok = match &self.selection {
             Selection::List(id) => self.store.list(*id).is_some(),

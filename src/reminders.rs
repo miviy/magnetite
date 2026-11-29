@@ -60,6 +60,10 @@ fn pending_reminder(t: &Task) -> Option<NaiveDateTime> {
 /// so this cannot loop), otherwise the time until the earliest pending
 /// reminder (at least one second), or `None` when nothing is scheduled.
 pub fn tick(st: &mut AppState) -> Option<Duration> {
+    // Reminders pause while the Tasks section is off; due ones fire when it returns.
+    if !st.settings.tasks_section {
+        return None;
+    }
     let now = st.now;
     let mut next: Option<NaiveDateTime> = None;
     let mut due_now = false;

@@ -3,16 +3,17 @@
 //! Icons are painted rather than drawn from a font, so they stay crisp at any
 //! zoom and never fall back to a missing-glyph box.
 
-use std::f32::consts::{FRAC_PI_2, FRAC_PI_4, PI};
+use std::f32::consts::{FRAC_PI_2, FRAC_PI_4, PI, TAU};
 
 use eframe::egui::{
-    self, pos2, vec2, Align2, Color32, FontId, Painter, Pos2, Rect, Response, RichText, Sense, Shape, Stroke,
-    StrokeKind, Ui,
+    self, emath::TSTransform, pos2, vec2, Align2, Color32, FontId, Painter, Pos2, Rect, Response, RichText, Sense,
+    Shape, Stroke, StrokeKind, Ui,
 };
 
 /// Height of toolbar buttons; icon buttons are square-ish at this height.
 pub const BUTTON_H: f32 = 26.0;
-const ICON_W: f32 = 28.0;
+/// Width of an icon button.
+pub const ICON_W: f32 = 28.0;
 /// Side of the square every icon is drawn in.
 const BOX: f32 = 14.0;
 
@@ -32,83 +33,149 @@ pub enum Icon {
     Chevron,
     Indent,
     Outdent,
+    // Navigation and app chrome.
+    Sun,
+    Calendar,
+    Stack,
+    Star,
+    StarFilled,
+    Archive,
+    Check,
+    Hash,
+    Folder,
+    Notebook,
+    Page,
+    Trash,
+    Gear,
+    Keyboard,
+    Close,
+    // Task details.
+    Repeat,
+    Bell,
+    Text,
+    Clock,
+    Timer,
+    // Notes toolbar inserts and reordering.
+    Table,
+    CodeBlock,
+    Divider,
+    ArrowUp,
+    ArrowDown,
 }
 
-/// Paint `icon` centred on `center`.
+/// Paint `icon` centred on `center` at the standard 14-point size.
 pub fn paint(painter: &Painter, center: Pos2, icon: Icon, color: Color32) {
+    paint_sized(painter, center, icon, color, BOX);
+}
+
+/// Paint `icon` centred on `center`, scaled to fit a `size`-point square.
+pub fn paint_sized(painter: &Painter, center: Pos2, icon: Icon, color: Color32, size: f32) {
+    let mut shapes = shapes(painter, center, icon, color);
+    let scale = size / BOX;
+    if (scale - 1.0).abs() > f32::EPSILON {
+        // Scale about the centre so the icon stays where it was asked to be.
+        let t = TSTransform::new(center.to_vec2() * (1.0 - scale), scale);
+        for shape in &mut shapes {
+            shape.transform(t);
+        }
+    }
+    painter.extend(shapes);
+}
+
+/// Points along a circular arc from angle `a0` to `a1` (radians, clockwise on screen).
+fn arc(c: Pos2, radius: f32, a0: f32, a1: f32) -> Vec<Pos2> {
+    let steps = ((a1 - a0).abs() / TAU * 28.0).ceil().max(2.0) as usize;
+    (0..=steps).map(|i| {
+        let a = a0 + (a1 - a0) * i as f32 / steps as f32;
+        c + radius * vec2(a.cos(), a.sin())
+    }).collect()
+}
+
+/// The ten corners of a five-pointed star.
+fn star_points(c: Pos2, outer: f32) -> [Pos2; 10] {
+    let inner = outer * 0.45;
+    std::array::from_fn(|i| {
+        let a = -FRAC_PI_2 + i as f32 * PI / 5.0;
+        let rad = if i % 2 == 0 { outer } else { inner };
+        c + rad * vec2(a.cos(), a.sin())
+    })
+}
+
+#[allow(clippy::too_many_lines)]
+fn shapes(painter: &Painter, center: Pos2, icon: Icon, color: Color32) -> Vec<Shape> {
     let r = Rect::from_center_size(center, vec2(BOX, BOX));
     let stroke = Stroke::new(1.4, color);
     let fine = Stroke::new(1.1, color);
     let rows = [r.top() + 2.5, r.center().y, r.bottom() - 2.5];
-    let rule = |y: f32, from: f32, to: f32| {
-        painter.line_segment([pos2(from, y), pos2(to, y)], stroke);
+    let mut out: Vec<Shape> = Vec::with_capacity(8);
+    let rule = |out: &mut Vec<Shape>, y: f32, from: f32, to: f32| {
+        out.push(Shape::line_segment([pos2(from, y), pos2(to, y)], stroke));
     };
+    let c = r.center();
     match icon {
         Icon::Bullets => {
             for y in rows {
-                painter.circle_filled(pos2(r.left() + 1.6, y), 1.5, color);
-                rule(y, r.left() + 5.0, r.right());
+                out.push(Shape::circle_filled(pos2(r.left() + 1.6, y), 1.5, color));
+                rule(&mut out, y, r.left() + 5.0, r.right());
             }
         }
         Icon::Numbers => {
             for (digit, y) in ["1", "2", "3"].into_iter().zip(rows) {
-                painter.text(
-                    pos2(r.left() + 1.8, y),
-                    Align2::CENTER_CENTER,
-                    digit,
-                    FontId::proportional(6.5),
-                    color,
-                );
-                rule(y, r.left() + 5.0, r.right());
+                let galley = painter.layout_no_wrap(digit.to_owned(), FontId::proportional(6.5), color);
+                let pos = Align2::CENTER_CENTER.anchor_size(pos2(r.left() + 1.8, y), galley.size()).min;
+                out.push(Shape::galley(pos, galley, color));
+                rule(&mut out, y, r.left() + 5.0, r.right());
             }
         }
         Icon::Checklist => {
             for (checked, y) in [(true, r.top() + 3.5), (false, r.bottom() - 3.5)] {
                 let b = Rect::from_center_size(pos2(r.left() + 2.6, y), vec2(5.2, 5.2));
-                painter.rect_stroke(b, 1.0, fine, StrokeKind::Inside);
+                out.push(Shape::rect_stroke(b, 1.0, fine, StrokeKind::Inside));
                 if checked {
                     let tick = vec![
                         pos2(b.left() + 1.2, y),
                         pos2(b.center().x - 0.2, b.bottom() - 1.3),
                         pos2(b.right() - 1.0, b.top() + 1.1),
                     ];
-                    painter.add(Shape::line(tick, fine));
+                    out.push(Shape::line(tick, fine));
                 }
-                rule(y, r.left() + 7.5, r.right());
+                rule(&mut out, y, r.left() + 7.5, r.right());
             }
         }
         Icon::Quote => {
-            painter.line_segment(
-                [
-                    pos2(r.left() + 1.0, r.top() + 1.0),
-                    pos2(r.left() + 1.0, r.bottom() - 1.0),
-                ],
+            out.push(Shape::line_segment(
+                [pos2(r.left() + 1.0, r.top() + 1.0), pos2(r.left() + 1.0, r.bottom() - 1.0)],
                 Stroke::new(2.2, color),
-            );
+            ));
             for (i, y) in rows.into_iter().enumerate() {
-                rule(y, r.left() + 5.0, if i == 2 { r.right() - 4.0 } else { r.right() });
+                rule(&mut out, y, r.left() + 5.0, if i == 2 { r.right() - 4.0 } else { r.right() });
+            }
+        }
+        Icon::Text => {
+            for (i, y) in rows.into_iter().enumerate() {
+                rule(&mut out, y, r.left() + 1.0, if i == 2 { r.right() - 5.0 } else { r.right() - 1.0 });
             }
         }
         Icon::Link => {
             // Two overlapping links of a chain along the rising diagonal.
             let dir = vec2((-FRAC_PI_4).cos(), (-FRAC_PI_4).sin());
             for side in [-1.0, 1.0] {
-                let c = r.center() + dir * (3.0 * side);
-                painter.add(Shape::closed_line(stadium(c, dir, 2.1, 2.4), stroke));
+                let lc = c + dir * (3.0 * side);
+                out.push(Shape::closed_line(stadium(lc, dir, 2.1, 2.4), stroke));
             }
         }
         Icon::Find => {
-            let lens = r.center() - vec2(1.8, 1.8);
-            painter.circle_stroke(lens, 4.3, stroke);
-            painter.line_segment([lens + vec2(3.0, 3.0), r.right_bottom()], stroke);
+            let lens = c - vec2(1.8, 1.8);
+            out.push(Shape::circle_stroke(lens, 4.3, stroke));
+            out.push(Shape::line_segment([lens + vec2(3.0, 3.0), r.right_bottom()], stroke));
         }
         Icon::Reading => {
             let left = r.left() + 0.5;
             let right = r.right() - 0.5;
-            let mid = r.center().x;
+            let mid = c.x;
             for edge in [left, right] {
                 let shoulder = (edge + mid) * 0.5;
-                painter.add(Shape::closed_line(
+                out.push(Shape::closed_line(
                     vec![
                         pos2(mid, r.top() + 3.5),
                         pos2(shoulder, r.top() + 1.5),
@@ -122,61 +189,258 @@ pub fn paint(painter: &Painter, center: Pos2, icon: Icon, color: Color32) {
             }
         }
         Icon::Outline => {
-            painter.rect_stroke(r.shrink2(vec2(0.0, 1.0)), 1.5, stroke, StrokeKind::Inside);
+            out.push(Shape::rect_stroke(r.shrink2(vec2(0.0, 1.0)), 1.5, stroke, StrokeKind::Inside));
             let x = r.right() - 4.5;
-            painter.line_segment([pos2(x, r.top() + 1.0), pos2(x, r.bottom() - 1.0)], fine);
+            out.push(Shape::line_segment([pos2(x, r.top() + 1.0), pos2(x, r.bottom() - 1.0)], fine));
         }
         Icon::Home => {
-            painter.add(Shape::line(
-                vec![r.left_center(), pos2(r.center().x, r.top() + 1.0), r.right_center()],
-                stroke,
-            ));
-            painter.add(Shape::line(
+            out.push(Shape::line(vec![r.left_center(), pos2(c.x, r.top() + 1.0), r.right_center()], stroke));
+            out.push(Shape::line(
                 vec![
-                    pos2(r.left() + 2.0, r.center().y),
+                    pos2(r.left() + 2.0, c.y),
                     pos2(r.left() + 2.0, r.bottom() - 1.0),
                     pos2(r.right() - 2.0, r.bottom() - 1.0),
-                    pos2(r.right() - 2.0, r.center().y),
+                    pos2(r.right() - 2.0, c.y),
                 ],
                 stroke,
             ));
         }
         Icon::More => {
             for x in [-5.0, 0.0, 5.0] {
-                painter.circle_filled(r.center() + vec2(x, 0.0), 1.4, color);
+                out.push(Shape::circle_filled(c + vec2(x, 0.0), 1.4, color));
             }
         }
         Icon::Plus => {
-            rule(r.center().y, r.left() + 2.0, r.right() - 2.0);
-            painter.line_segment(
-                [pos2(r.center().x, r.top() + 2.0), pos2(r.center().x, r.bottom() - 2.0)],
-                stroke,
-            );
+            rule(&mut out, c.y, r.left() + 2.0, r.right() - 2.0);
+            out.push(Shape::line_segment([pos2(c.x, r.top() + 2.0), pos2(c.x, r.bottom() - 2.0)], stroke));
+        }
+        Icon::Close => {
+            let d = 4.0;
+            out.push(Shape::line_segment([c + vec2(-d, -d), c + vec2(d, d)], stroke));
+            out.push(Shape::line_segment([c + vec2(-d, d), c + vec2(d, -d)], stroke));
         }
         Icon::Indent | Icon::Outdent => {
-            rule(rows[0], r.left(), r.right());
-            rule(rows[1], r.left() + 6.0, r.right());
-            rule(rows[2], r.left(), r.right());
+            rule(&mut out, rows[0], r.left(), r.right());
+            rule(&mut out, rows[1], r.left() + 6.0, r.right());
+            rule(&mut out, rows[2], r.left(), r.right());
             let (y, near, far) = (rows[1], r.left() + 0.5, r.left() + 4.0);
             let (base, tip) = if icon == Icon::Indent { (near, far) } else { (far, near) };
-            painter.add(Shape::convex_polygon(
+            out.push(Shape::convex_polygon(
                 vec![pos2(base, y - 2.5), pos2(tip, y), pos2(base, y + 2.5)],
                 color,
                 Stroke::NONE,
             ));
         }
         Icon::Chevron => {
-            let c = r.center();
-            painter.add(Shape::line(
+            out.push(Shape::line(vec![pos2(c.x - 3.0, c.y - 1.5), pos2(c.x, c.y + 1.5), pos2(c.x + 3.0, c.y - 1.5)], fine));
+        }
+        Icon::Sun => {
+            out.push(Shape::circle_stroke(c, 2.9, stroke));
+            for i in 0..8 {
+                let a = i as f32 * FRAC_PI_4;
+                let d = vec2(a.cos(), a.sin());
+                out.push(Shape::line_segment([c + d * 4.9, c + d * 6.4], fine));
+            }
+        }
+        Icon::Calendar => {
+            let body = Rect::from_min_max(pos2(r.left() + 0.8, r.top() + 2.0), pos2(r.right() - 0.8, r.bottom() - 0.8));
+            out.push(Shape::rect_stroke(body, 2.0, stroke, StrokeKind::Inside));
+            out.push(Shape::line_segment([pos2(body.left(), body.top() + 3.6), pos2(body.right(), body.top() + 3.6)], fine));
+            for x in [c.x - 3.0, c.x + 3.0] {
+                out.push(Shape::line_segment([pos2(x, r.top() + 0.5), pos2(x, r.top() + 3.5)], stroke));
+            }
+            for (dx, dy) in [(-3.0, 1.7), (0.0, 1.7), (3.0, 1.7), (-3.0, 4.2), (0.0, 4.2)] {
+                out.push(Shape::circle_filled(c + vec2(dx, dy), 0.75, color));
+            }
+        }
+        Icon::Stack => {
+            let front = Rect::from_min_max(pos2(r.left() + 0.8, r.top() + 4.0), pos2(r.right() - 3.6, r.bottom() - 0.8));
+            out.push(Shape::rect_stroke(front, 1.5, stroke, StrokeKind::Inside));
+            out.push(Shape::line(
                 vec![
-                    pos2(c.x - 3.0, c.y - 1.5),
-                    pos2(c.x, c.y + 1.5),
-                    pos2(c.x + 3.0, c.y - 1.5),
+                    pos2(front.left() + 3.0, front.top()),
+                    pos2(front.left() + 3.0, r.top() + 1.2),
+                    pos2(r.right() - 0.8, r.top() + 1.2),
+                    pos2(r.right() - 0.8, front.bottom() - 3.0),
+                    pos2(front.right(), front.bottom() - 3.0),
                 ],
                 fine,
             ));
         }
+        Icon::Star | Icon::StarFilled => {
+            let pts = star_points(c + vec2(0.0, 0.6), 6.6);
+            if icon == Icon::StarFilled {
+                // A star is concave: fill its pentagon core and five points separately.
+                let core: Vec<Pos2> = pts.iter().skip(1).step_by(2).copied().collect();
+                out.push(Shape::convex_polygon(core, color, Stroke::NONE));
+                for i in (0..10).step_by(2) {
+                    let tri = vec![pts[(i + 9) % 10], pts[i], pts[i + 1]];
+                    out.push(Shape::convex_polygon(tri, color, Stroke::new(0.6, color)));
+                }
+            } else {
+                out.push(Shape::closed_line(pts.to_vec(), fine));
+            }
+        }
+        Icon::Archive => {
+            let lid = Rect::from_min_max(pos2(r.left() + 0.6, r.top() + 1.5), pos2(r.right() - 0.6, r.top() + 5.2));
+            out.push(Shape::rect_stroke(lid, 1.0, fine, StrokeKind::Inside));
+            out.push(Shape::line(
+                vec![
+                    pos2(lid.left() + 1.2, lid.bottom()),
+                    pos2(lid.left() + 1.2, r.bottom() - 1.0),
+                    pos2(lid.right() - 1.2, r.bottom() - 1.0),
+                    pos2(lid.right() - 1.2, lid.bottom()),
+                ],
+                fine,
+            ));
+            out.push(Shape::line_segment([pos2(c.x - 2.2, lid.bottom() + 2.6), pos2(c.x + 2.2, lid.bottom() + 2.6)], stroke));
+        }
+        Icon::Check => {
+            out.push(Shape::line(vec![pos2(r.left() + 1.5, c.y + 0.3), pos2(c.x - 1.2, r.bottom() - 2.8), pos2(r.right() - 1.0, r.top() + 3.0)], stroke));
+        }
+        Icon::Hash => {
+            for x in [c.x - 1.8, c.x + 2.6] {
+                out.push(Shape::line_segment([pos2(x + 0.9, r.top() + 1.5), pos2(x - 0.9, r.bottom() - 1.5)], fine));
+            }
+            for y in [c.y - 2.3, c.y + 2.3] {
+                out.push(Shape::line_segment([pos2(r.left() + 1.5, y), pos2(r.right() - 1.0, y)], fine));
+            }
+        }
+        Icon::Folder => {
+            let (l, t, rt, b) = (r.left() + 0.6, r.top() + 2.0, r.right() - 0.6, r.bottom() - 1.5);
+            out.push(Shape::closed_line(
+                vec![pos2(l, t), pos2(l + 4.6, t), pos2(l + 6.2, t + 1.8), pos2(rt, t + 1.8), pos2(rt, b), pos2(l, b)],
+                fine,
+            ));
+            out.push(Shape::line_segment([pos2(l, t + 3.8), pos2(rt, t + 3.8)], fine));
+        }
+        Icon::Notebook => {
+            let cover = Rect::from_min_max(pos2(r.left() + 1.5, r.top() + 0.8), pos2(r.right() - 1.5, r.bottom() - 0.8));
+            out.push(Shape::rect_stroke(cover, 1.5, fine, StrokeKind::Inside));
+            let spine = cover.left() + 3.0;
+            out.push(Shape::line_segment([pos2(spine, cover.top()), pos2(spine, cover.bottom())], fine));
+            out.push(Shape::line_segment([pos2(spine + 2.0, c.y - 1.8), pos2(cover.right() - 2.0, c.y - 1.8)], fine));
+        }
+        Icon::Page => {
+            let (l, t, rt, b) = (r.left() + 2.0, r.top() + 0.8, r.right() - 2.0, r.bottom() - 0.8);
+            let fold = 3.6;
+            out.push(Shape::closed_line(
+                vec![pos2(l, t), pos2(rt - fold, t), pos2(rt, t + fold), pos2(rt, b), pos2(l, b)],
+                fine,
+            ));
+            out.push(Shape::line(vec![pos2(rt - fold, t), pos2(rt - fold, t + fold), pos2(rt, t + fold)], fine));
+            for y in [c.y + 0.5, c.y + 3.2] {
+                out.push(Shape::line_segment([pos2(l + 2.2, y), pos2(rt - 2.2, y)], fine));
+            }
+        }
+        Icon::Trash => {
+            out.push(Shape::line_segment([pos2(r.left() + 1.0, r.top() + 3.0), pos2(r.right() - 1.0, r.top() + 3.0)], stroke));
+            out.push(Shape::line(
+                vec![pos2(c.x - 2.2, r.top() + 3.0), pos2(c.x - 2.2, r.top() + 1.0), pos2(c.x + 2.2, r.top() + 1.0), pos2(c.x + 2.2, r.top() + 3.0)],
+                fine,
+            ));
+            out.push(Shape::line(
+                vec![pos2(r.left() + 2.6, r.top() + 3.0), pos2(r.left() + 3.4, r.bottom() - 0.8), pos2(r.right() - 3.4, r.bottom() - 0.8), pos2(r.right() - 2.6, r.top() + 3.0)],
+                fine,
+            ));
+            for x in [c.x - 1.4, c.x + 1.4] {
+                out.push(Shape::line_segment([pos2(x, r.top() + 5.5), pos2(x, r.bottom() - 3.0)], fine));
+            }
+        }
+        Icon::Gear => {
+            out.push(Shape::circle_stroke(c, 4.4, stroke));
+            out.push(Shape::circle_stroke(c, 1.7, fine));
+            for i in 0..8 {
+                let a = i as f32 * FRAC_PI_4 + PI / 8.0;
+                let d = vec2(a.cos(), a.sin());
+                out.push(Shape::line_segment([c + d * 4.6, c + d * 6.6], Stroke::new(2.0, color)));
+            }
+        }
+        Icon::Keyboard => {
+            let body = Rect::from_min_max(pos2(r.left() + 0.3, r.top() + 2.5), pos2(r.right() - 0.3, r.bottom() - 2.5));
+            out.push(Shape::rect_stroke(body, 1.8, fine, StrokeKind::Inside));
+            for (row, y) in [(0, body.top() + 2.8), (1, body.top() + 5.0)] {
+                for k in 0..4 {
+                    let x = body.left() + 2.6 + k as f32 * 2.6 + if row == 1 { 1.3 } else { 0.0 };
+                    out.push(Shape::circle_filled(pos2(x, y), 0.65, color));
+                }
+            }
+            out.push(Shape::line_segment([pos2(c.x - 2.8, body.bottom() - 2.2), pos2(c.x + 2.8, body.bottom() - 2.2)], fine));
+        }
+        Icon::Repeat => {
+            let pts = arc(c, 4.8, -PI * 0.35, PI * 1.35);
+            let end = *pts.last().unwrap_or(&c);
+            out.push(Shape::line(pts, stroke));
+            // Arrowhead pointing along the arc's direction at its end.
+            let a = PI * 1.35;
+            let tangent = vec2(-a.sin(), a.cos());
+            let normal = vec2(a.cos(), a.sin());
+            out.push(Shape::convex_polygon(
+                vec![end + tangent * 2.6, end + normal * 2.4 - tangent * 0.6, end - normal * 2.4 - tangent * 0.6],
+                color,
+                Stroke::NONE,
+            ));
+        }
+        Icon::Bell => {
+            let top = r.top() + 1.6;
+            let mut pts = vec![pos2(r.left() + 1.5, r.bottom() - 3.0)];
+            pts.push(pos2(r.left() + 3.2, r.bottom() - 5.0));
+            pts.extend(arc(pos2(c.x, top + 4.0), 3.8, PI, TAU));
+            pts.push(pos2(r.right() - 3.2, r.bottom() - 5.0));
+            pts.push(pos2(r.right() - 1.5, r.bottom() - 3.0));
+            out.push(Shape::closed_line(pts, fine));
+            out.push(Shape::line_segment([pos2(c.x - 1.6, r.bottom() - 1.2), pos2(c.x + 1.6, r.bottom() - 1.2)], stroke));
+        }
+        Icon::Clock => {
+            out.push(Shape::circle_stroke(c, 6.0, fine));
+            out.push(Shape::line(vec![pos2(c.x, c.y - 3.6), c, pos2(c.x + 2.6, c.y + 1.4)], fine));
+        }
+        Icon::Table => {
+            let t = Rect::from_min_max(pos2(r.left() + 0.8, r.top() + 2.0), pos2(r.right() - 0.8, r.bottom() - 2.0));
+            out.push(Shape::rect_stroke(t, 1.5, fine, StrokeKind::Inside));
+            out.push(Shape::line_segment([pos2(t.left(), t.top() + 3.4), pos2(t.right(), t.top() + 3.4)], fine));
+            out.push(Shape::line_segment([pos2(t.left(), c.y + 1.9), pos2(t.right(), c.y + 1.9)], fine));
+            out.push(Shape::line_segment([pos2(c.x, t.top()), pos2(c.x, t.bottom())], fine));
+        }
+        Icon::CodeBlock => {
+            let b = Rect::from_min_max(pos2(r.left() + 0.6, r.top() + 1.5), pos2(r.right() - 0.6, r.bottom() - 1.5));
+            out.push(Shape::rect_stroke(b, 2.0, fine, StrokeKind::Inside));
+            out.push(Shape::line(vec![pos2(c.x - 1.6, c.y - 2.6), pos2(c.x - 4.0, c.y), pos2(c.x - 1.6, c.y + 2.6)], fine));
+            out.push(Shape::line(vec![pos2(c.x + 1.6, c.y - 2.6), pos2(c.x + 4.0, c.y), pos2(c.x + 1.6, c.y + 2.6)], fine));
+        }
+        Icon::Divider => {
+            rule(&mut out, c.y, r.left() + 0.5, r.right() - 0.5);
+            for y in [r.top() + 2.5, r.bottom() - 2.5] {
+                out.push(Shape::line_segment([pos2(r.left() + 3.0, y), pos2(r.right() - 3.0, y)], Stroke::new(1.0, color.gamma_multiply(0.45))));
+            }
+        }
+        Icon::ArrowUp | Icon::ArrowDown => {
+            let dir = if icon == Icon::ArrowUp { -1.0 } else { 1.0 };
+            out.push(Shape::line_segment([pos2(c.x, c.y - 5.0 * dir), pos2(c.x, c.y + 5.0 * dir)], stroke));
+            out.push(Shape::line(
+                vec![pos2(c.x - 3.5, c.y + 1.5 * dir), pos2(c.x, c.y + 5.0 * dir), pos2(c.x + 3.5, c.y + 1.5 * dir)],
+                stroke,
+            ));
+        }
+        Icon::Timer => {
+            let face = c + vec2(0.0, 1.0);
+            out.push(Shape::circle_stroke(face, 5.4, fine));
+            out.push(Shape::line_segment([pos2(c.x - 1.8, r.top() + 0.6), pos2(c.x + 1.8, r.top() + 0.6)], stroke));
+            out.push(Shape::line_segment([face, face + vec2(2.2, -2.6)], fine));
+        }
     }
+    out
+}
+
+/// Small disclosure triangle (▸ / ▾) used by collapsible rows.
+pub fn disclosure(painter: &Painter, c: Pos2, open: bool, color: Color32) {
+    let s = 3.5;
+    let pts = if open {
+        vec![pos2(c.x - s, c.y - s * 0.55), pos2(c.x + s, c.y - s * 0.55), pos2(c.x, c.y + s * 0.75)]
+    } else {
+        vec![pos2(c.x - s * 0.55, c.y - s), pos2(c.x + s * 0.75, c.y), pos2(c.x - s * 0.55, c.y + s)]
+    };
+    painter.add(Shape::convex_polygon(pts, color, Stroke::NONE));
 }
 
 /// Outline of a pill shape centred on `c`, `half_len` along `dir`.
@@ -200,7 +464,7 @@ fn colors(ui: &Ui, response: &Response, selected: bool) -> (Option<Color32>, Col
         return (None, v.weak_text_color());
     }
     let fill = if selected {
-        Some(v.selection.bg_fill)
+        Some(crate::theme::selected_fill(v))
     } else if response.hovered() || response.has_focus() {
         Some(v.widgets.hovered.weak_bg_fill)
     } else {
@@ -216,6 +480,10 @@ fn colors(ui: &Ui, response: &Response, selected: bool) -> (Option<Color32>, Col
 
 fn flat_button(ui: &mut Ui, size: egui::Vec2, selected: bool, label: &str) -> (Response, Color32) {
     let (rect, response) = ui.allocate_exact_size(size, Sense::click());
+    flat_button_paint(ui, rect, response, selected, label)
+}
+
+fn flat_button_paint(ui: &Ui, rect: Rect, response: Response, selected: bool, label: &str) -> (Response, Color32) {
     response.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::Button, ui.is_enabled(), selected, label));
     let (fill, fg) = colors(ui, &response, selected);
     if let Some(fill) = fill.filter(|_| ui.is_rect_visible(rect)) {
@@ -227,6 +495,16 @@ fn flat_button(ui: &mut Ui, size: egui::Vec2, selected: bool, label: &str) -> (R
 /// A flat square button showing a painted icon. `tip` names the action.
 pub fn button(ui: &mut Ui, icon: Icon, selected: bool, tip: &str) -> Response {
     let (response, fg) = flat_button(ui, vec2(ICON_W, BUTTON_H), selected, tip);
+    paint(ui.painter(), response.rect.center(), icon, fg);
+    response.on_hover_text(tip)
+}
+
+/// [`button`] with a fixed widget id, for controls that tests or other code
+/// need to find again.
+pub fn button_with_id(ui: &mut Ui, id: egui::Id, icon: Icon, selected: bool, tip: &str) -> Response {
+    let rect = ui.allocate_space(vec2(ICON_W, BUTTON_H)).1;
+    let response = ui.interact(rect, id, Sense::click());
+    let (response, fg) = flat_button_paint(ui, rect, response, selected, tip);
     paint(ui.painter(), response.rect.center(), icon, fg);
     response.on_hover_text(tip)
 }
@@ -268,6 +546,45 @@ pub fn menu_button(ui: &mut Ui, text: impl Into<RichText>, tip: &str) -> Respons
         fg,
     );
     response.on_hover_text(tip)
+}
+
+/// A small, frameless icon button for controls inside a row (remove a tag,
+/// delete a subtask). `color` is its resting colour.
+pub fn small_button(ui: &mut Ui, icon: Icon, color: Color32, tip: &str) -> Response {
+    let (rect, response) = ui.allocate_exact_size(vec2(18.0, 18.0), Sense::click());
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, ui.is_enabled(), tip));
+    if ui.is_rect_visible(rect) {
+        let active = response.hovered() || response.has_focus();
+        if active {
+            ui.painter().rect_filled(rect, 4.0, ui.visuals().widgets.hovered.weak_bg_fill);
+        }
+        let tint = if active { ui.visuals().strong_text_color() } else { color };
+        paint_sized(ui.painter(), rect.center(), icon, tint, 10.0);
+    }
+    response.on_hover_text(tip)
+}
+
+/// A standard button with a painted icon before its label.
+pub fn labeled_button(ui: &mut Ui, icon: Icon, text: impl Into<egui::WidgetText>) -> Response {
+    let id = ui.next_auto_id().with("icon");
+    let out = egui::Button::new((egui::Atom::custom(id, vec2(BOX, BOX)), text.into())).atom_ui(ui);
+    if let Some(rect) = out.rect(id) {
+        let color = ui.style().interact(&out.response).text_color();
+        paint(ui.painter(), rect.center(), icon, color);
+    }
+    out.response
+}
+
+/// Room for an icon at the start of a button's label; paint it with
+/// [`paint_leading`] once the button (for example a menu button) is added.
+pub fn slot(ui: &Ui) -> egui::Atom<'static> {
+    egui::Atom::custom(ui.next_auto_id().with("icon_slot"), vec2(BOX, BOX))
+}
+
+/// Paint `icon` into the [`slot`] at the start of an added button.
+pub fn paint_leading(ui: &Ui, response: &Response, icon: Icon, color: Color32) {
+    let x = response.rect.left() + ui.spacing().button_padding.x + BOX / 2.0;
+    paint(ui.painter(), pos2(x, response.rect.center().y), icon, color);
 }
 
 /// A thin vertical rule between toolbar groups.

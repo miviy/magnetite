@@ -164,6 +164,12 @@ fn visuals(dark: bool, accent: Color32) -> Visuals {
     v.selection.bg_fill = accent.gamma_multiply(if dark { 0.55 } else { 0.35 });
     v.selection.stroke = Stroke::new(1.0, if dark { Color32::WHITE } else { Color32::BLACK });
     v.hyperlink_color = accent;
+    // egui's stock text is dim for reading notes and scanning lists. Lift the
+    // body text and pin the muted shade so secondary text stays distinct.
+    let (text, button_text, weak) = if dark { (205, 210, 128) } else { (40, 35, 118) };
+    v.widgets.noninteractive.fg_stroke.color = Color32::from_gray(text);
+    v.widgets.inactive.fg_stroke.color = Color32::from_gray(button_text);
+    v.weak_text_color = Some(Color32::from_gray(weak));
     if dark {
         v.panel_fill = Color32::from_rgb(30, 31, 34);
         v.window_fill = Color32::from_rgb(37, 38, 42);
@@ -178,6 +184,12 @@ fn visuals(dark: bool, accent: Color32) -> Visuals {
         v.code_bg_color = Color32::from_rgb(236, 237, 241);
     }
     v
+}
+
+/// Background of the current item in any list: a sidebar row, a task row,
+/// the open note or a settings page.
+pub fn selected_fill(v: &Visuals) -> Color32 {
+    v.selection.bg_fill.gamma_multiply(if v.dark_mode { 0.62 } else { 0.55 })
 }
 
 /// Colours that views share, resolved for the current theme.
