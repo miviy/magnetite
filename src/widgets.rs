@@ -633,6 +633,9 @@ pub fn segmented<T: Copy + PartialEq>(ui: &mut egui::Ui, value: &mut T, options:
             } else if resp.hovered() {
                 ui.painter().rect_filled(rect, 5.0, vis.widgets.hovered.weak_bg_fill);
             }
+            if resp.has_focus() {
+                ui.painter().rect_stroke(rect, 5.0, vis.selection.stroke, egui::StrokeKind::Inside);
+            }
             let color = if selected { vis.strong_text_color() } else { vis.weak_text_color() };
             ui.painter().text(rect.center(), egui::Align2::CENTER_CENTER, *label, font.clone(), color);
         }

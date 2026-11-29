@@ -295,14 +295,13 @@ pub fn sidebar(ui: &mut egui::Ui, st: &mut AppState) {
     ui.add_space(4.0);
     sidebar_header(ui, st, &mut actions);
     ui.add_space(2.0);
+    refresh_filter(st);
 
     // Items before the notebooks sit above the tree; items after them are
     // pinned to the bottom (Trash, by default).
     let items = st.settings.note_sidebar.shown::<NoteNav>();
     if items.is_empty() {
         crate::app::MagnetiteApp::empty_sidebar(ui, st);
-        apply_all(ui, st, actions);
-        return;
     }
     let tree_at = items.iter().position(|i| *i == NoteNav::Notebooks);
     let (above, below) = match tree_at {
@@ -313,6 +312,7 @@ pub fn sidebar(ui: &mut egui::Ui, st: &mut AppState) {
     for &item in above {
         nav_item(ui, st, item, &pal, &mut actions);
     }
+    new_folder_prompt(ui, st, &pal, &mut actions);
     if tree_at.is_none() {
         apply_all(ui, st, actions);
         return;
@@ -576,11 +576,23 @@ fn template_items(ui: &mut egui::Ui, actions: &mut Vec<Action>) {
     }
 }
 
-fn tree_area(ui: &mut egui::Ui, st: &mut AppState, pal: &Palette, actions: &mut Vec<Action>) {
-    if st.notes_ui.new_folder.is_some() {
-        new_folder_prompt(ui, st, pal, actions);
+fn refresh_filter(st: &mut AppState) {
+    let key = scan_key(st);
+    let entries = &st.notes.entries;
+    let nui = &mut st.notes_ui;
+    if nui.filter_dirty || nui.filter_key != key {
+        let needle = nui.filter.trim();
+        if needle.is_empty() {
+            nui.filter_mask.clear();
+        } else {
+            nui.filter_mask = filter_mask(entries, &needle.to_lowercase());
+        }
+        nui.filter_key = key;
+        nui.filter_dirty = false;
     }
+}
 
+fn tree_area(ui: &mut egui::Ui, st: &mut AppState, pal: &Palette, actions: &mut Vec<Action>) {
     if st.notes.entries.is_empty() {
         if st.notes_ui.new_folder.is_none() {
             ui.weak("No notebooks yet");
@@ -588,16 +600,9 @@ fn tree_area(ui: &mut egui::Ui, st: &mut AppState, pal: &Palette, actions: &mut 
         return;
     }
 
-    let key = scan_key(st);
-    let filtering = !st.notes_ui.filter.trim().is_empty();
     let entries = &st.notes.entries;
     let nui = &mut st.notes_ui;
-    if filtering && (nui.filter_dirty || nui.filter_key != key) {
-        let needle = nui.filter.trim().to_lowercase();
-        nui.filter_mask = filter_mask(entries, &needle);
-        nui.filter_key = key;
-        nui.filter_dirty = false;
-    }
+    let filtering = !nui.filter.trim().is_empty();
     let mut rows = std::mem::take(&mut nui.rows);
     visible_rows(entries, &nui.expanded, filtering.then_some(nui.filter_mask.as_slice()), &mut rows);
 
@@ -3518,6 +3523,20 @@ mod tests {
         run(&mut st, vec![], 700.0);
         run(&mut st, vec![Action::OpenFirstMatch], 700.0);
         assert_eq!(open_rel(&st), renamed);
+
+        // The filter and new folder prompt still work without the notebook tree.
+        st.settings.note_sidebar = st.settings.note_sidebar.with_shown(NoteNav::Notebooks, false);
+        st.notes_ui.filter = "recursion".into();
+        st.notes_ui.filter_dirty = true;
+        run(&mut st, vec![Action::OpenFirstMatch], 700.0);
+        assert_eq!(open_rel(&st), "Notes/Recursion.md");
+        run(&mut st, vec![Action::PromptNotebook], 700.0);
+        run(&mut st, vec![], 700.0);
+        assert!(ctx.memory(|m| m.has_focus(egui::Id::new(NEW_FOLDER_ID))));
+        st.notes_ui.new_folder.as_mut().unwrap().buf = "Hidden tree notebook".into();
+        run(&mut st, vec![Action::CommitNewFolder], 700.0);
+        assert!(is_dir(&st.notes.entries, "Hidden tree notebook"));
+
         run(&mut st, vec![Action::CloseNote], 1280.0);
         run(&mut st, vec![], 1280.0);
         assert!(st.open_note.is_none());

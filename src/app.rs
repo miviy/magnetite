@@ -72,8 +72,8 @@ pub struct MagnetiteApp {
 }
 
 impl MagnetiteApp {
-    pub fn new(cc: &eframe::CreationContext<'_>, root: PathBuf) -> Self {
-        let st = AppState::new(Storage::new(root));
+    pub fn new(cc: &eframe::CreationContext<'_>, root: PathBuf, integrated: bool) -> Self {
+        let st = AppState::with_title_bar(Storage::new(root), integrated);
         let mut app = Self { st, applied_theme: None, applied_tooltips: None, applied_fonts: None, save_due: None, discard_on_exit: false, was_focused: true, keyboard_focus_last_frame: false };
         app.sync_style(&cc.egui_ctx);
         app
@@ -140,10 +140,9 @@ impl MagnetiteApp {
             return;
         }
         // Most specific (more modifiers) first: consume_shortcut ignores extra
-        // Shift, so Cmd+Shift+N must be checked before Cmd+N. A section that
-        // is turned off ignores its shortcuts.
+        // Shift, so consume Cmd+Shift+N before Cmd+N even when Notes is off.
         let (tasks_on, notes_on) = (st.settings.tasks_section, st.settings.notes_section);
-        if notes_on && sc(cmd_shift, Key::N) {
+        if sc(cmd_shift, Key::N) && notes_on {
             st.section = Section::Notes;
             st.notes_ui.request_new_note = true;
         }
@@ -632,7 +631,8 @@ impl MagnetiteApp {
                 st.focus_mode = !st.focus_mode;
             }
             let search_w = if compact { 96.0 } else { (ui.available_width() * 0.38).clamp(160.0, 420.0) };
-            if search_button(ui, search_w, compact, (st.settings.tasks_section, st.settings.notes_section)).clicked() {
+            let search = search_button(ui, search_w, compact, (st.settings.tasks_section, st.settings.notes_section));
+            if search.clicked() {
                 st.palette.toggle();
             }
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -651,6 +651,14 @@ impl MagnetiteApp {
                 ui.spacing_mut().item_spacing.x = 8.0;
                 crate::pomodoro::compact(ui, st);
                 save_indicator(ui, st);
+                #[cfg(test)]
+                ui.ctx().data_mut(|data| {
+                    let gap = egui::Rect::from_min_max(
+                        search.rect.right_top(),
+                        egui::pos2(ui.next_widget_position().x, search.rect.bottom()),
+                    );
+                    data.insert_temp(egui::Id::new("top_bar_test_gap"), gap);
+                });
             });
         });
     }
@@ -1221,9 +1229,14 @@ mod layout_tests {
     #[test]
     fn integrated_title_bar_moves_the_window_from_empty_space_only() {
         let root = std::env::temp_dir().join(format!("magnetite-title-bar-{}", std::process::id()));
+        let storage = Storage::new(root.clone());
+        storage.ensure_dirs().unwrap();
+        storage.save_settings(&crate::model::Settings { standard_title_bar: true, ..Default::default() }).unwrap();
         let ctx = egui::Context::default();
-        let mut app = MagnetiteApp::new(&eframe::CreationContext::_new_kittest(ctx.clone()), root.clone());
-        assert!(app.st.integrated_title_bar, "the integrated bar is the default");
+        let mut app = MagnetiteApp::new(&eframe::CreationContext::_new_kittest(ctx.clone()), root.clone(), true);
+        // The launch mode can disagree with the preference loaded for next time.
+        assert!(app.st.integrated_title_bar);
+        assert!(app.st.settings.standard_title_bar);
         let mut frame = eframe::Frame::_new_kittest();
         let mut run = |app: &mut MagnetiteApp, events| {
             let raw = RawInput {
@@ -1252,7 +1265,9 @@ mod layout_tests {
         run(&mut app, vec![]);
 
         // Empty space between the search field and the right-hand controls drags the window.
-        let empty = Pos2::new(800.0, crate::chrome::BAR_H / 2.0);
+        let gap = ctx.data(|data| data.get_temp::<Rect>(Id::new("top_bar_test_gap"))).unwrap();
+        assert!(gap.is_positive(), "the top bar should have empty space");
+        let empty = gap.center();
         run(&mut app, vec![Event::PointerMoved(empty), press(empty, true)]);
         let mut dragged = false;
         for dx in [4.0, 12.0, 24.0] {
@@ -1269,7 +1284,7 @@ mod layout_tests {
     fn tasks_sidebar_keeps_its_width_until_the_divider_is_dragged() {
         let root = std::env::temp_dir().join(format!("magnetite-sidebar-width-{}", std::process::id()));
         let ctx = egui::Context::default();
-        let mut app = MagnetiteApp::new(&eframe::CreationContext::_new_kittest(ctx.clone()), root.clone());
+        let mut app = MagnetiteApp::new(&eframe::CreationContext::_new_kittest(ctx.clone()), root.clone(), true);
         let mut frame = eframe::Frame::_new_kittest();
         let folder = app.st.store.add_folder("Classes");
         for i in 0..30 {
@@ -1317,7 +1332,7 @@ mod layout_tests {
     fn task_and_notes_navigation_survives_minimum_window_and_resize() {
         let root = std::env::temp_dir().join(format!("magnetite-shell-layout-{}", std::process::id()));
         let ctx = egui::Context::default();
-        let mut app = MagnetiteApp::new(&eframe::CreationContext::_new_kittest(ctx.clone()), root.clone());
+        let mut app = MagnetiteApp::new(&eframe::CreationContext::_new_kittest(ctx.clone()), root.clone(), true);
         let mut frame = eframe::Frame::_new_kittest();
         let inbox = app.st.store.inbox_id();
         app.st.store.add_task(inbox, "Study project");
@@ -1410,7 +1425,7 @@ mod entry_tests {
     impl Window {
         fn open(root: &std::path::Path) -> Self {
             let ctx = egui::Context::default();
-            let app = MagnetiteApp::new(&eframe::CreationContext::_new_kittest(ctx.clone()), root.to_path_buf());
+            let app = MagnetiteApp::new(&eframe::CreationContext::_new_kittest(ctx.clone()), root.to_path_buf(), true);
             Self { ctx, app, frame: eframe::Frame::_new_kittest(), time: 0.0, last: None }
         }
 
@@ -1604,7 +1619,11 @@ mod entry_tests {
         w.frame(vec![]);
         assert_eq!(w.app.st.section, Section::Tasks);
         assert!(!visible(&w, "Notes"));
+        assert!(w.ctx.memory(|m| m.focused().is_none()));
         w.key(Key::N, Modifiers::COMMAND | Modifiers::SHIFT);
+        assert!(w.ctx.memory(|m| m.focused().is_none()), "Shift+N must not focus quick add");
+        w.key(Key::N, Modifiers::COMMAND);
+        assert!(w.ctx.memory(|m| m.focused().is_some()), "plain Cmd/Ctrl+N must focus quick add");
         w.key(Key::E, Modifiers::COMMAND | Modifiers::SHIFT);
         w.frame(vec![]);
         assert_eq!(w.app.st.section, Section::Tasks);

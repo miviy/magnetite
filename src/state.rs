@@ -131,7 +131,12 @@ pub struct AppState {
 }
 
 impl AppState {
+    #[cfg(test)]
     pub fn new(storage: Storage) -> Self {
+        Self::with_title_bar(storage, true)
+    }
+
+    pub fn with_title_bar(storage: Storage, integrated_title_bar: bool) -> Self {
         let _ = storage.ensure_dirs();
         let (settings, settings_error) = storage.load_settings();
         let (mut store, load_err) = storage.load_tasks();
@@ -147,7 +152,6 @@ impl AppState {
             store.tasks.extend(archived);
             store.tasks.sort_by_key(|t| t.id);
         }
-        let settings_standard_title_bar = settings.standard_title_bar;
         let settings_tasks_section = settings.tasks_section;
         let mut notes = NoteStore::new(storage.notes_root());
         notes.scan();
@@ -179,7 +183,7 @@ impl AppState {
             today: model::today(),
             now: model::now(),
             last_save: Instant::now(),
-            integrated_title_bar: !settings_standard_title_bar,
+            integrated_title_bar,
         }
     }
 

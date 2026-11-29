@@ -102,7 +102,7 @@ fn main() -> eframe::Result {
     eframe::run_native("Magnetite", options, Box::new(move |cc| {
         #[cfg(target_os = "macos")]
         macos_quit::install(&cc.egui_ctx);
-        Ok(Box::new(app::MagnetiteApp::new(cc, root)))
+        Ok(Box::new(app::MagnetiteApp::new(cc, root, integrated)))
     }))
 }
 
