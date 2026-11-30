@@ -29,19 +29,19 @@ pub fn task_context_menu(ui: &mut egui::Ui, st: &mut AppState, id: Id) {
     let cur_list = task.list;
     let today = st.today;
 
-    if ui.button(if done { "↺  Mark not done" } else { "✔  Complete" }).clicked() {
+    if ui.button(if done { "Mark not done" } else { "Complete" }).clicked() {
         let rolled = st.store.toggle_done(id);
         if rolled {
             st.toast_ok("Recurring task: next occurrence scheduled");
         }
         ui.close();
     }
-    if ui.button("✏  Open details").clicked() {
+    if ui.button("Open details").clicked() {
         st.select_task(id);
         ui.close();
     }
     ui.separator();
-    ui.menu_button("📅  Due", |ui| {
+    ui.menu_button("Due", |ui| {
         let set = |st: &mut AppState, day: Option<chrono::NaiveDate>| {
             if st.store.task(id).is_some_and(|task| task.due != day) {
                 if let Some(task) = st.store.task_mut(id) {
@@ -70,7 +70,7 @@ pub fn task_context_menu(ui: &mut egui::Ui, st: &mut AppState, id: Id) {
             ui.close();
         }
     });
-    ui.menu_button("⚑  Priority", |ui| {
+    ui.menu_button("Priority", |ui| {
         for p in Priority::ALL.iter().rev() {
             if ui.button(p.label()).clicked() {
                 if let Some(t) = st.store.task_mut(id) {
@@ -80,7 +80,7 @@ pub fn task_context_menu(ui: &mut egui::Ui, st: &mut AppState, id: Id) {
             }
         }
     });
-    ui.menu_button("▦  Status", |ui| {
+    ui.menu_button("Status", |ui| {
         for s in Status::ALL {
             if ui.button(s.label()).clicked() {
                 if st.store.set_status(id, s) {
@@ -90,13 +90,13 @@ pub fn task_context_menu(ui: &mut egui::Ui, st: &mut AppState, id: Id) {
             }
         }
     });
-    if ui.button(if important { "☆  Unmark important" } else { "★  Mark important" }).clicked() {
+    if ui.button(if important { "Unmark important" } else { "Mark important" }).clicked() {
         if let Some(t) = st.store.task_mut(id) {
             t.important = !t.important;
         }
         ui.close();
     }
-    ui.menu_button("➡  Move to list", |ui| {
+    ui.menu_button("Move to list", |ui| {
         let lists: Vec<(Id, String)> = {
             let mut v: Vec<(Id, String)> = Vec::new();
             for l in st.store.lists_in(None) {
@@ -119,17 +119,17 @@ pub fn task_context_menu(ui: &mut egui::Ui, st: &mut AppState, id: Id) {
         });
     });
     ui.separator();
-    if ui.button("⏱  Start focus session").clicked() {
+    if ui.button("Start focus session").clicked() {
         crate::pomodoro::start_for_task(st, id);
         ui.close();
     }
-    if ui.button("⧉  Duplicate").clicked() {
+    if ui.button("Duplicate").clicked() {
         if let Some(n) = st.store.duplicate_task(id) {
             st.select_task(n);
         }
         ui.close();
     }
-    if ui.button("🗑  Delete").clicked() {
+    if ui.button("Delete").clicked() {
         st.delete_task_with_undo(id);
         ui.close();
     }

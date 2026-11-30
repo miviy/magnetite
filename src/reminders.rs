@@ -39,7 +39,7 @@ const NOTIFY_TITLE_CHARS: usize = 120;
 const NOTIFY_BODY_CHARS: usize = 300;
 const ALERT_WIDTH: f32 = 310.0;
 /// Distance of the toast stack from the bottom edge (see `app.rs`).
-const TOAST_BOTTOM_OFFSET: f32 = 34.0;
+const TOAST_BOTTOM_OFFSET: f32 = 16.0;
 
 // ===========================================================================
 // Firing
@@ -60,6 +60,12 @@ fn pending_reminder(t: &Task) -> Option<NaiveDateTime> {
 /// so this cannot loop), otherwise the time until the earliest pending
 /// reminder (at least one second), or `None` when nothing is scheduled.
 pub fn tick(st: &mut AppState) -> Option<Duration> {
+    // Reminders pause while the Tasks section is off; due ones fire when it returns.
+    if !st.settings.tasks_section {
+        st.reminders_paused_since.get_or_insert(st.now);
+        return None;
+    }
+    let paused_since = st.reminders_paused_since.take();
     let now = st.now;
     let mut next: Option<NaiveDateTime> = None;
     let mut due_now = false;
@@ -72,7 +78,7 @@ pub fn tick(st: &mut AppState) -> Option<Duration> {
         }
     }
     if due_now {
-        fire_due(st, now);
+        fire_due(st, now, paused_since);
         return Some(Duration::ZERO);
     }
     next.map(|r| until(now, r))
@@ -83,15 +89,23 @@ fn until(now: NaiveDateTime, at: NaiveDateTime) -> Duration {
     (at - now).to_std().unwrap_or(Duration::ZERO).max(Duration::from_secs(1))
 }
 
-fn fire_due(st: &mut AppState, now: NaiveDateTime) {
+/// `paused_since`: Tasks was turned off then and has just come back. Reminders
+/// that came due during the pause are not "missed": they alert like new ones.
+fn fire_due(st: &mut AppState, now: NaiveDateTime, paused_since: Option<NaiveDateTime>) {
     let mut fresh = Vec::new();
     let mut stale = Vec::new();
     let mut fresh_count = 0;
     let mut stale_count = 0;
+    let mut paused_count = 0;
     for task in &mut st.store.tasks {
         let Some(at) = pending_reminder(task).filter(|r| *r <= now) else { continue };
         task.reminder_fired = true;
-        if now - at > TimeDelta::hours(STALE_AFTER_HOURS) {
+        let during_pause = paused_since.is_some_and(|p| at >= p);
+        if during_pause {
+            paused_count += 1;
+            fresh_count += 1;
+            keep_latest(&mut fresh, (at, task.id), MAX_QUEUED_ALERTS);
+        } else if now - at > TimeDelta::hours(STALE_AFTER_HOURS) {
             stale_count += 1;
             keep_latest(&mut stale, (at, task.id), MAX_STALE_ALERTS);
         } else {
@@ -118,6 +132,20 @@ fn fire_due(st: &mut AppState, now: NaiveDateTime) {
     }
     if stale_count > 0 {
         st.toast(missed_summary(stale_count));
+    }
+    if paused_count > 0 {
+        st.toast(paused_summary(paused_count));
+    }
+}
+
+/// Says how many reminders came due while Tasks was off, and whether some of
+/// them could not get an alert card.
+fn paused_summary(n: usize) -> String {
+    let what = if n == 1 { "1 reminder came due".to_string() } else { format!("{n} reminders came due") };
+    if n > MAX_QUEUED_ALERTS {
+        format!("{what} while Tasks was off. The latest {MAX_QUEUED_ALERTS} are shown.")
+    } else {
+        format!("{what} while Tasks was off")
     }
 }
 
@@ -232,7 +260,8 @@ enum AlertAction {
 
 /// Show in-app reminder alerts queued in `st.reminder_alerts` (called every frame).
 pub fn show(ctx: &egui::Context, st: &mut AppState) {
-    if st.reminder_alerts.is_empty() {
+    // With Tasks turned off, alerts already queued wait (hidden) until it returns.
+    if st.reminder_alerts.is_empty() || !st.settings.tasks_section {
         return;
     }
     // Drop alerts whose task is gone, completed, or was rescheduled elsewhere

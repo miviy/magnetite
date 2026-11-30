@@ -1638,9 +1638,8 @@ pub fn quick_add_bar(ui: &mut egui::Ui, st: &mut AppState) {
     let mut field: Option<egui::Response> = None;
     ui.horizontal(|ui| {
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            ui.menu_button(RichText::new(" ? ").strong(), syntax_help)
-                .response
-                .on_hover_text("Examples for dates, tags and repeating tasks");
+            let help = crate::icons::text_button(ui, RichText::new("?").strong(), false, "Examples for dates, tags and repeating tasks");
+            egui::Popup::menu(&help).show(syntax_help);
             let can_add = !st.quick_add_text.trim().is_empty();
             if ui.add_enabled(can_add, egui::Button::new("Add")).on_hover_text("Add task (Enter)").clicked() {
                 add_clicked = true;
@@ -1709,7 +1708,7 @@ fn preview_row(ui: &mut egui::Ui, st: &AppState, p: &Parsed) {
             },
             None => {
                 if let Some(l) = st.store.list(st.default_list_for_selection()) {
-                    widgets::pill(ui, &format!("\u{1f4c2} {}", l.name), pal.muted).on_hover_text("List (type @name to choose)");
+                    widgets::pill(ui, &l.name, pal.muted).on_hover_text("List (type @name to choose)");
                 }
             }
         }

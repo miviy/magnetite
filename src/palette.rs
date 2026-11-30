@@ -396,6 +396,7 @@ enum Cmd {
     GoTasks,
     GoNotes,
     ReloadNotes,
+    Customize,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -758,6 +759,7 @@ fn commands(st: &AppState, mac: bool) -> Vec<CmdInfo> {
     push(Cmd::GoTasks, "Go to Tasks".into(), "section todos switch", "\u{2714}", none(), shortcut(mac, "Shift+T"));
     push(Cmd::GoNotes, "Go to Notes".into(), "section notebooks markdown switch", "\u{1f4dd}", none(), shortcut(mac, "Shift+E"));
     push(Cmd::Settings, "Settings".into(), "preferences options configure", "\u{2699}", none(), shortcut(mac, ","));
+    push(Cmd::Customize, "Customize sidebar and toolbar".into(), "layout sections hide show reorder items tools preferences", "\u{2699}", none(), none());
     push(Cmd::Shortcuts, "Keyboard shortcuts".into(), "keys hotkeys help cheatsheet", "\u{2328}", none(), "F1".into());
     push(Cmd::SaveNow, "Save now".into(), "write disk sync", "\u{1f4be}", none(), shortcut(mac, "S"));
     push(Cmd::ReloadNotes, "Reload notes from disk".into(), "rescan refresh files sync", "\u{1f504}", none(), none());
@@ -765,6 +767,17 @@ fn commands(st: &AppState, mac: bool) -> Vec<CmdInfo> {
 }
 
 /// Commands suggested for an empty query.
+/// Whether a command belongs to a section that is turned off.
+fn cmd_available(st: &AppState, c: Cmd) -> bool {
+    let tasks = st.settings.tasks_section;
+    let notes = st.settings.notes_section;
+    match c {
+        Cmd::Go(_) | Cmd::View(_) | Cmd::NewTask | Cmd::NewList | Cmd::NewFolder | Cmd::ToggleCompleted | Cmd::Sort(_) | Cmd::GoTasks => tasks,
+        Cmd::NewNote | Cmd::GoNotes | Cmd::ReloadNotes => notes,
+        _ => true,
+    }
+}
+
 fn is_suggested(c: Cmd) -> bool {
     matches!(
         c,
@@ -828,6 +841,9 @@ fn build_items(st: &AppState, query: &str, hits: &[(String, usize, String)], hit
     if matches!(scope, Scope::All | Scope::Commands) {
         let mut v: Vec<Item> = Vec::new();
         for c in commands(st, mac) {
+            if !cmd_available(st, c.cmd) {
+                continue;
+            }
             if empty && scope == Scope::All && !is_suggested(c.cmd) {
                 continue;
             }
@@ -856,7 +872,9 @@ fn build_items(st: &AppState, query: &str, hits: &[(String, usize, String)], hit
     }
 
     // Lists, folders, tags (and smart lists under `@`).
-    if matches!(scope, Scope::All | Scope::Places | Scope::Tags) {
+    // A section that is turned off contributes nothing.
+    let (tasks_on, notes_on) = (st.settings.tasks_section, st.settings.notes_section);
+    if tasks_on && matches!(scope, Scope::All | Scope::Places | Scope::Tags) {
         let mut v: Vec<Item> = Vec::new();
         let mut consider = |mut it: Item, name: &str, alt: Option<&str>| {
             if empty {
@@ -926,7 +944,7 @@ fn build_items(st: &AppState, query: &str, hits: &[(String, usize, String)], hit
     }
 
     // Tasks.
-    if scope == Scope::All && !empty {
+    if tasks_on && scope == Scope::All && !empty {
         let needle = text.to_lowercase();
         let deep = needle.chars().count() >= NOTE_TEXT_MIN_CHARS;
         // (done, score, index, matched in title)
@@ -964,7 +982,7 @@ fn build_items(st: &AppState, query: &str, hits: &[(String, usize, String)], hit
     }
 
     // Notes by name (recently edited first for an empty query).
-    if matches!(scope, Scope::All | Scope::Notes) {
+    if notes_on && matches!(scope, Scope::All | Scope::Notes) {
         let limit = cap(scope, Group::Notes, empty);
         let mut v: Vec<Item> = Vec::new();
         if empty {
@@ -1009,7 +1027,7 @@ fn build_items(st: &AppState, query: &str, hits: &[(String, usize, String)], hit
     }
 
     // Note contents (cached hits for this exact needle only).
-    if matches!(scope, Scope::All | Scope::Notes) && !empty && hits_for == text.to_lowercase() {
+    if notes_on && matches!(scope, Scope::All | Scope::Notes) && !empty && hits_for == text.to_lowercase() {
         let limit = cap(scope, Group::NoteText, empty);
         for (rel, line, snippet) in hits.iter().filter(|h| h.1 > 0).take(limit) {
             let label = if snippet.is_empty() { "(empty line)".to_string() } else { snippet.clone() };
@@ -1088,6 +1106,33 @@ fn note_item(rel: &str, name: &str) -> Item {
     let parent = rel.rfind('/').map(|i| &rel[..i]).unwrap_or("");
     it.detail = if parent.is_empty() { "Notes".to_string() } else { parent.replace('/', " / ") };
     it
+}
+
+/// The painted icon that stands for a palette glyph, so results match the
+/// sidebar and toolbars (and never show a missing-glyph box). Glyphs without
+/// a painted counterpart are drawn as text.
+fn painted_icon(glyph: &str) -> Option<crate::icons::Icon> {
+    use crate::icons::Icon as I;
+    Some(match glyph {
+        "\u{2600}" | "\u{1f319}" | "\u{1f5a5}" => I::Sun,
+        "\u{1f4c5}" => I::Calendar,
+        "\u{2630}" | "\u{25a3}" => I::Stack,
+        "\u{2605}" => I::Star,
+        "\u{2601}" => I::Archive,
+        "\u{2714}" | "\u{2611}" | "\u{1f4be}" => I::Check,
+        "\u{1f4dd}" => I::Page,
+        "\u{1f4c1}" => I::Folder,
+        "\u{1f50e}" => I::Find,
+        "#" => I::Hash,
+        "+" => I::Plus,
+        "\u{2699}" => I::Gear,
+        "\u{2328}" => I::Keyboard,
+        "\u{1f504}" => I::Repeat,
+        "\u{1f503}" => I::Text,
+        "\u{2728}" => I::Outline,
+        "\u{25b6}" | "\u{23f8}" | "\u{23ed}" | "\u{23f9}" => I::Timer,
+        _ => return None,
+    })
 }
 
 fn task_item(st: &AppState, t: &crate::model::Task) -> Item {
@@ -1238,6 +1283,7 @@ fn run_command(st: &mut AppState, c: Cmd) {
         Cmd::StopFocus => pomodoro::stop(st),
         Cmd::Settings => st.show_settings = true,
         Cmd::Shortcuts => st.show_shortcuts = true,
+        Cmd::Customize => crate::settings_ui::open_tab(st, crate::settings_ui::SettingsTab::Sidebar),
         Cmd::SaveNow => {
             if st.save_all() {
                 st.toast_ok("Saved");
@@ -1322,14 +1368,20 @@ fn ui_frame(ctx: &egui::Context, st: &mut AppState, p: &mut Palette) -> bool {
             let pal = theme::palette(ui, &st.settings);
 
             // Search field.
+            let hint = match (st.settings.tasks_section, st.settings.notes_section) {
+                (true, false) => "Search tasks and lists\u{2026} or type > for commands",
+                (false, true) => "Search notes\u{2026} or type > for commands",
+                _ => "Search tasks, notes, lists\u{2026} or type > for commands",
+            };
             let te_resp = ui
                 .horizontal(|ui| {
-                    ui.label(egui::RichText::new("\u{1f50d}").size(16.0).color(pal.muted));
+                    let (icon, _) = ui.allocate_exact_size(egui::vec2(20.0, 20.0), egui::Sense::hover());
+                    crate::icons::paint_sized(ui.painter(), icon.center(), crate::icons::Icon::Find, pal.muted, 15.0);
                     let (scope, _) = parse_query(&p.query);
                     let pill_w = if scope == Scope::All { 0.0 } else { 120.0 };
                     let te = egui::TextEdit::singleline(&mut p.query)
                         .id(id.with("query"))
-                        .hint_text("Search tasks, notes, lists\u{2026} or type > for commands")
+                        .hint_text(hint)
                         .font(FontId::proportional(16.0))
                         .char_limit(200)
                         .frame(egui::Frame::NONE)
@@ -1406,7 +1458,7 @@ fn ui_frame(ctx: &egui::Context, st: &mut AppState, p: &mut Palette) -> bool {
 
             ui.add_space(2.0);
             ui.separator();
-            footer(ui, &pal);
+            footer(ui, &pal, st.settings.tasks_section, st.settings.notes_section);
         });
 
     if let Some(i) = activate_idx {
@@ -1515,7 +1567,12 @@ fn result_row(ui: &mut egui::Ui, it: &Item, highlighted: bool, pal: &theme::Pale
         }
         Icon::Glyph(g) => {
             let c = if it.done { pal.muted } else { text_color.gamma_multiply(0.8) };
-            painter.text(icon_c, Align2::CENTER_CENTER, g, FontId::proportional(14.0), c);
+            match painted_icon(g) {
+                Some(icon) => crate::icons::paint(painter, icon_c, icon, c),
+                None => {
+                    painter.text(icon_c, Align2::CENTER_CENTER, g, FontId::proportional(14.0), c);
+                }
+            }
         }
     }
 
@@ -1555,12 +1612,20 @@ fn result_row(ui: &mut egui::Ui, it: &Item, highlighted: bool, pal: &theme::Pale
     resp.on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
-fn footer(ui: &mut egui::Ui, pal: &theme::Palette) {
+fn footer(ui: &mut egui::Ui, pal: &theme::Palette, tasks: bool, notes: bool) {
     ui.horizontal(|ui| {
         let small = |s: &str| egui::RichText::new(s).small().color(pal.muted);
         ui.label(small("↑ ↓ to move, Enter to open, Esc to close"));
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            ui.label(small("> commands   # tags   @ lists   / notes"));
+            // Only the scopes of the sections that are on.
+            let mut scopes = String::from("> commands");
+            if tasks {
+                scopes.push_str("   # tags   @ lists");
+            }
+            if notes {
+                scopes.push_str("   / notes");
+            }
+            ui.label(small(&scopes));
         });
     });
 }

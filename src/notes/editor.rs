@@ -92,9 +92,23 @@ struct ParagraphAtCaret {
     level: u8,
 }
 
-/// The formatting controls, drawn by the note bar. The picked command is
-/// applied to the text by the next [`show`].
-pub(super) fn toolbar(ui: &mut egui::Ui, note: &OpenNote, ed: &mut EditorState) {
+/// The formatting controls, drawn by the note bar: the chosen `tools`, as
+/// many as fit in `budget` points. The picked command is applied to the text
+/// by the next [`show`].
+pub(super) fn toolbar(ui: &mut egui::Ui, note: &OpenNote, ed: &mut EditorState, tools: &[crate::customize::Tool], budget: f32) {
+    let level = caret_level(note, ed);
+    if let Some(action) = toolbar::show(ui, level, tools, budget) {
+        ed.pending = Some(action);
+    }
+}
+
+/// Draw a toolbar tool's icon, for lists of tools outside the toolbar.
+pub(crate) fn paint_tool_icon(ui: &egui::Ui, center: egui::Pos2, tool: crate::customize::Tool, color: egui::Color32) {
+    toolbar::paint_icon(ui, center, tool, color);
+}
+
+/// Heading level of the caret's line, cached until the caret or text changes.
+fn caret_level(note: &OpenNote, ed: &mut EditorState) -> u8 {
     let cursor = ed.selection.end;
     let current = ed.paragraph.as_ref().filter(|p| {
         p.cursor == cursor && p.edited == note.last_edit && p.saved_hash == note.saved_hash
@@ -110,9 +124,7 @@ pub(super) fn toolbar(ui: &mut egui::Ui, note: &OpenNote, ed: &mut EditorState) 
             level
         }
     };
-    if let Some(action) = toolbar::show(ui, level) {
-        ed.pending = Some(action);
-    }
+    level
 }
 
 struct LayoutCache {
@@ -462,8 +474,13 @@ pub fn show(
         scroll = scroll.vertical_scroll_offset(0.0);
     }
     scroll.show(ui, |ui| {
-        let height = ui.available_height().max(48.0);
-        let width = ui.available_width().min(settings.editor_max_width).max(1.0);
+        // Keep a margin on both sides of the text (less in a narrow window)
+        // and centre the column when the page is wider than the line length.
+        let avail = ui.available_width();
+        let gutter = (avail * 0.05).clamp(8.0, 32.0);
+        let width = (avail - 2.0 * gutter).min(settings.editor_max_width).max(1.0);
+        ui.add_space(14.0);
+        let height = (ui.available_height() - 24.0).max(48.0);
         ui.vertical_centered(|ui| {
             ui.set_max_width(width);
             ui.with_layout(egui::Layout::top_down(Align::Min), |ui| {

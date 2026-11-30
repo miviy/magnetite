@@ -1,17 +1,26 @@
 //! Controls for the selected settings tab. Every row gets its default from
 //! the same Settings instance used when creating a new profile.
 use super::{hex, parse_days, plural_days, reminder_label, zoom_slider, REMINDER_CHOICES};
+use crate::customize::{self, LayoutItem, NoteNav, SidebarLayout, TaskNav, Tool};
+use crate::icons::{self, Icon};
 use crate::model::{Settings, Smart, SortBy, ThemeChoice, ViewMode, LIST_COLORS, MAX_REMINDER_SNOOZE_MIN};
 use crate::theme;
 use eframe::egui::{self, Response, RichText, Ui};
 
-fn group(ui: &mut Ui, title: &str, rows: impl FnOnce(&mut Ui)) {
-    ui.add_space(7.0);
+/// Width of the label column (label plus reset arrow). Every group on every
+/// page uses the same width, so the controls line up in one column.
+pub(super) fn label_column(ui: &Ui) -> f32 {
+    (ui.available_width() * 0.45).min(206.0)
+}
+
+pub(super) fn group(ui: &mut Ui, title: &str, rows: impl FnOnce(&mut Ui)) {
+    ui.add_space(8.0);
     ui.label(RichText::new(title).font(theme::bold(15.0)));
-    let column_width = (ui.available_width() * 0.40).min(160.0);
+    ui.add_space(2.0);
     egui::Grid::new(title)
         .num_columns(2)
-        .min_col_width(column_width)
+        .min_col_width(label_column(ui))
+        .min_row_height(26.0)
         .spacing([12.0, 6.0])
         .show(ui, rows);
     ui.add_space(4.0);
@@ -96,7 +105,8 @@ fn number<T: egui::emath::Numeric>(
     )
 }
 
-pub(super) fn general(ui: &mut Ui, s: &mut Settings, d: &Settings) {
+/// `integrated_now`: the open window uses the integrated title bar.
+pub(super) fn general(ui: &mut Ui, s: &mut Settings, d: &Settings, integrated_now: bool) {
     group(ui, "Appearance", |ui| {
         row(ui, "Theme", &mut s.theme, d.theme, |ui, v| {
             use ThemeChoice::*;
@@ -128,6 +138,12 @@ pub(super) fn general(ui: &mut Ui, s: &mut Settings, d: &Settings) {
             number(ui, v, 160.0..=420.0, " pt", 1.0)
         });
         toggle(ui, "System fonts", &mut s.system_fonts, d.system_fonts);
+        toggle(ui, "Standard title bar", &mut s.standard_title_bar, d.standard_title_bar);
+        if s.standard_title_bar == integrated_now {
+            ui.label("");
+            ui.label(RichText::new("Applies when you reopen Magnetite").small().color(ui.visuals().weak_text_color()));
+            ui.end_row();
+        }
     });
     group(ui, "Interaction", |ui| {
         toggle(ui, "Tool tips", &mut s.tool_tips, d.tool_tips);
@@ -215,6 +231,141 @@ pub(super) fn notes(ui: &mut Ui, s: &mut Settings, d: &Settings) {
             d.editor_continue_lists,
         );
     });
+    toolbar_tools(ui, s, d);
+}
+
+/// Which formatting tools the toolbar shows, and in which order. Chosen tools
+/// come first; tools that don't fit the window move into its + menu.
+fn toolbar_tools(ui: &mut Ui, s: &mut Settings, d: &Settings) {
+    ui.add_space(8.0);
+    ui.label(RichText::new("Toolbar tools").font(theme::bold(15.0)));
+    ui.label(RichText::new("Tools that don't fit the window move into the toolbar's + menu.").small().color(ui.visuals().weak_text_color()));
+    ui.add_space(4.0);
+    let chosen = customize::tools(&s.note_toolbar);
+    let mut rows: Vec<(Tool, bool)> = chosen.iter().map(|t| (*t, true)).collect();
+    rows.extend(Tool::ALL.iter().filter(|t| !chosen.contains(t)).map(|t| (*t, false)));
+    let paint = |ui: &Ui, c: egui::Pos2, tool: Tool, color: egui::Color32| crate::notes::editor::paint_tool_icon(ui, c, tool, color);
+    if let Some(edit) = order_list(ui, "tools", &rows, chosen.len(), paint) {
+        apply_edit(&mut rows, edit);
+        // A newly chosen tool joins the end of the chosen ones; an unchosen one leaves them.
+        let mut tools: Vec<Tool> = rows.iter().filter(|(_, on)| *on).map(|(t, _)| *t).collect();
+        if let ListEdit::Toggle(i) = edit {
+            let tool = rows[i].0;
+            tools.retain(|t| *t != tool);
+            if rows[i].1 {
+                let pos = chosen.len().min(tools.len());
+                tools.insert(pos, tool);
+            }
+        }
+        s.note_toolbar = tools.iter().map(|t| t.id().to_owned()).collect();
+    }
+    if ui.add_enabled(s.note_toolbar != d.note_toolbar, egui::Button::new("Restore default tools")).clicked() {
+        s.note_toolbar.clone_from(&d.note_toolbar);
+    }
+}
+
+/// The Sidebar page: which sections exist, and what each sidebar shows.
+pub(super) fn sidebar(ui: &mut Ui, s: &mut Settings, d: &Settings) {
+    group(ui, "Sections", |ui| {
+        // One section always stays on, so the window is never empty.
+        let only_tasks = s.tasks_section && !s.notes_section;
+        let only_notes = s.notes_section && !s.tasks_section;
+        row(ui, "Tasks", &mut s.tasks_section, d.tasks_section, |ui, v| {
+            let text = if *v { "On" } else { "Off" };
+            ui.add_enabled(!only_tasks, egui::Checkbox::new(v, text)).on_disabled_hover_text("Keep at least one section")
+        });
+        row(ui, "Notes", &mut s.notes_section, d.notes_section, |ui, v| {
+            let text = if *v { "On" } else { "Off" };
+            ui.add_enabled(!only_notes, egui::Checkbox::new(v, text)).on_disabled_hover_text("Keep at least one section")
+        });
+    });
+    ui.label(
+        RichText::new("Turning a section off hides it and keeps everything in it. Task reminders pause while Tasks is off.")
+            .small()
+            .color(ui.visuals().weak_text_color()),
+    );
+    layout_group::<TaskNav>(ui, "Tasks sidebar", &mut s.task_sidebar, &d.task_sidebar, |i| i.icon());
+    layout_group::<NoteNav>(ui, "Notes sidebar", &mut s.note_sidebar, &d.note_sidebar, |i| i.icon());
+}
+
+fn layout_group<T: LayoutItem>(ui: &mut Ui, title: &str, layout: &mut SidebarLayout, default: &SidebarLayout, icon: fn(T) -> Icon) {
+    ui.add_space(12.0);
+    ui.label(RichText::new(title).font(theme::bold(15.0)));
+    ui.add_space(4.0);
+    let mut rows = layout.items::<T>();
+    let paint = |ui: &Ui, c: egui::Pos2, item: T, color: egui::Color32| icons::paint(ui.painter(), c, icon(item), color);
+    let len = rows.len();
+    if let Some(edit) = order_list(ui, title, &rows, len, paint) {
+        apply_edit(&mut rows, edit);
+        *layout = SidebarLayout::from_items(&rows);
+    }
+    if ui.add_enabled(layout != default, egui::Button::new(format!("Restore the {}", title.to_lowercase()))).clicked() {
+        *layout = default.clone();
+    }
+}
+
+/// A change made in an [`order_list`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ListEdit {
+    Toggle(usize),
+    /// Swap with the row above.
+    Up(usize),
+    Down(usize),
+}
+
+fn apply_edit<T>(rows: &mut [(T, bool)], edit: ListEdit) {
+    match edit {
+        ListEdit::Toggle(i) => rows[i].1 = !rows[i].1,
+        ListEdit::Up(i) => rows.swap(i - 1, i),
+        ListEdit::Down(i) => rows.swap(i, i + 1),
+    }
+}
+
+/// Rows with a checkbox, an icon and a name. The first `movable` rows can be
+/// moved up and down among themselves. Returns the change the user made.
+fn order_list<T: LayoutItem>(
+    ui: &mut Ui,
+    salt: &str,
+    rows: &[(T, bool)],
+    movable: usize,
+    paint: impl Fn(&Ui, egui::Pos2, T, egui::Color32),
+) -> Option<ListEdit> {
+    let mut edit = None;
+    let width = ui.available_width().min(380.0);
+    ui.push_id(salt, |ui| {
+        ui.spacing_mut().item_spacing.y = 0.0;
+        for (i, (item, shown)) in rows.iter().enumerate() {
+            ui.allocate_ui_with_layout(egui::vec2(width, 28.0), egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                ui.set_min_size(egui::vec2(width, 28.0));
+                let mut on = *shown;
+                let check = ui.checkbox(&mut on, "").on_hover_text(if *shown { "Shown" } else { "Hidden" });
+                let (rect, _) = ui.allocate_exact_size(egui::vec2(20.0, 20.0), egui::Sense::hover());
+                let color = if *shown { ui.visuals().text_color() } else { ui.visuals().weak_text_color() };
+                paint(ui, rect.center(), *item, color);
+                let name = RichText::new(item.label()).color(color);
+                let label = ui.add(egui::Label::new(name).sense(egui::Sense::click()));
+                let check = check.labelled_by(label.id);
+                if check.changed() || label.clicked() {
+                    edit = Some(ListEdit::Toggle(i));
+                }
+                if i < movable {
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let muted = ui.visuals().weak_text_color();
+                        let down = ui.add_enabled_ui(i + 1 < movable, |ui| icons::small_button(ui, Icon::ArrowDown, muted, &format!("Move {} down", item.label()))).inner;
+                        let up = ui.add_enabled_ui(i > 0, |ui| icons::small_button(ui, Icon::ArrowUp, muted, &format!("Move {} up", item.label()))).inner;
+                        if down.clicked() {
+                            edit = Some(ListEdit::Down(i));
+                        }
+                        if up.clicked() {
+                            edit = Some(ListEdit::Up(i));
+                        }
+                    });
+                }
+            });
+        }
+    });
+    ui.add_space(4.0);
+    edit
 }
 
 pub(super) fn focus(ui: &mut Ui, s: &mut Settings, d: &Settings) {

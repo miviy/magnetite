@@ -15,6 +15,7 @@ use chrono::{Duration, NaiveDate, NaiveDateTime, NaiveTime, Timelike};
 use eframe::egui::text::{LayoutJob, TextFormat};
 use eframe::egui::{self, vec2, Align2, Color32, FontId, Key, Margin, RichText, Sense, Stroke};
 
+use crate::icons::{self, Icon};
 use crate::model::{contains_ci, Id, Priority, RecurUnit, Recurrence, Status, Subtask, Task, TaskStore};
 use crate::state::AppState;
 use crate::theme::{self, Palette};
@@ -41,6 +42,8 @@ const TASKS_NOTEBOOK: &str = "Tasks";
 const STATE_ID: &str = "tempo.detail.state";
 const SCROLL_ID: &str = "tempo.detail.scroll";
 const TITLE_ID: &str = "tempo.detail.title";
+/// The header's close button.
+pub const CLOSE_ID: &str = "tempo.detail.close";
 const NOTES_ID: &str = "tempo.detail.notes";
 const TAG_INPUT_ID: &str = "tempo.detail.tag_input";
 const SUB_ADD_ID: &str = "tempo.detail.sub_add";
@@ -262,7 +265,9 @@ fn header(ui: &mut egui::Ui, t: &mut Task, ds: &mut DetailState, env: &Env, acti
             egui::Frame::new().inner_margin(Margin::symmetric(4, 2))
         };
         let color = if done { env.pal.muted } else { ui.visuals().text_color() };
-        let width = (ui.available_width() - 30.0).max(40.0);
+        // Leave exactly the close button's width, or the panel grows each frame.
+        let close_w = icons::ICON_W + ui.spacing().item_spacing.x;
+        let width = (ui.available_width() - close_w).max(40.0);
         let mut title = ds.title_draft.take().unwrap_or_else(|| t.title.clone());
         let resp = ui.add(
             egui::TextEdit::multiline(&mut title)
@@ -300,8 +305,8 @@ fn header(ui: &mut egui::Ui, t: &mut Task, ds: &mut DetailState, env: &Env, acti
             ds.title_backup = None;
         }
 
-        let close = ui.add(egui::Button::new(RichText::new("✕").size(15.0).color(env.pal.muted)).frame(false));
-        if close.on_hover_text("Close details (Esc)").clicked() {
+        let close = icons::button_with_id(ui, egui::Id::new(CLOSE_ID), Icon::Close, false, "Close details (Esc)");
+        if close.clicked() {
             *action = Some(Action::Close);
         }
     });
@@ -339,9 +344,12 @@ fn properties(ui: &mut egui::Ui, st: &AppState, t: &mut Task, ds: &mut DetailSta
     });
     prop_row(ui, "Estimate", "Estimated effort", m, |ui| estimate_editor(ui, t));
     prop_row(ui, "Tags", "Tags group tasks across lists (see the sidebar)", m, |ui| tags_editor(ui, &st.store, t, ds, env));
-    prop_row(ui, "Linked note", "A Markdown note that belongs to this task", m, |ui| {
-        note_link(ui, st, t, ds, env, action)
-    });
+    // With Notes turned off the link is kept but not offered.
+    if st.settings.notes_section {
+        prop_row(ui, "Linked note", "A Markdown note that belongs to this task", m, |ui| {
+            note_link(ui, st, t, ds, env, action)
+        });
+    }
 }
 
 // ----- individual properties ----------------------------------------------
@@ -479,7 +487,8 @@ fn reminder_editor(ui: &mut egui::Ui, t: &mut Task, env: &Env) {
                 t.reminder = Some(rem.date().and_time(time));
             }
         }
-        ui.menu_button(RichText::new("Quick ▾").small(), |ui| {
+        let quick = icons::menu_button(ui, "Quick", "Quick reminder presets");
+        egui::Popup::menu(&quick).show(|ui| {
             for p in ReminderPreset::ALL {
                 let value = reminder_preset(p, t.due, t.due_time, env.now);
                 let usable = value.filter(|v| *v > env.now);
@@ -503,12 +512,10 @@ fn reminder_editor(ui: &mut egui::Ui, t: &mut Task, env: &Env) {
                 t.reminder = None;
                 ui.close();
             }
-        })
-        .response
-        .on_hover_text("Quick reminder presets");
+        });
         if let Some(rem) = t.reminder {
             if t.reminder_fired {
-                ui.label(RichText::new("✔ fired").small().color(env.pal.muted))
+                ui.label(RichText::new("Fired").small().color(env.pal.muted))
                     .on_hover_text("This reminder was already shown. Change it to be reminded again.");
             } else if rem <= env.now {
                 ui.label(RichText::new("In the past").small().color(env.pal.warn));
@@ -673,8 +680,7 @@ fn tag_chip(ui: &mut egui::Ui, tag: &str, color: Color32) -> bool {
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 0.0;
                 ui.label(RichText::new(format!("#{tag}")).small().color(color));
-                let x = egui::Button::new(RichText::new("✕").small().color(color)).frame(false).small();
-                if ui.add(x).on_hover_text(format!("Remove #{tag}")).clicked() {
+                if icons::small_button(ui, Icon::Close, color, &format!("Remove #{tag}")).clicked() {
                     remove = true;
                 }
             });
@@ -686,7 +692,7 @@ fn note_link(ui: &mut egui::Ui, st: &AppState, t: &mut Task, ds: &mut DetailStat
     if let Some(rel) = t.note.clone() {
         ui.horizontal_wrapped(|ui| {
             let exists = st.notes.entries.iter().any(|e| !e.is_dir && e.rel == rel);
-            let mut text = RichText::new(format!("📝 {}", note_display_name(&rel)));
+            let mut text = RichText::new(note_display_name(&rel));
             if !exists {
                 text = text.strikethrough().color(env.pal.muted);
             }
@@ -699,8 +705,8 @@ fn note_link(ui: &mut egui::Ui, st: &AppState, t: &mut Task, ds: &mut DetailStat
             if r.clicked() {
                 *action = Some(Action::OpenNote(rel.clone()));
             }
-            let unlink = egui::Button::new(RichText::new("✕").color(env.pal.muted)).frame(false).small();
-            if ui.add(unlink).on_hover_text("Unlink the note (the note itself is kept)").clicked() {
+            let unlink = icons::button(ui, Icon::Close, false, "Unlink the note (the note itself is kept)");
+            if unlink.clicked() {
                 t.note = None;
             }
         });
@@ -714,14 +720,14 @@ fn link_note_menu(ui: &mut egui::Ui, st: &AppState, t: &mut Task, ds: &mut Detai
     let just_opened = !ds.note_menu_open;
     // Clicks into the filter field must not close the menu.
     let config = MenuConfig::new().close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside);
-    let button = egui::Button::new(RichText::new("🔗 Link note…").color(env.pal.muted));
+    let button = egui::Button::new(RichText::new("Link note\u{2026}").color(env.pal.muted));
     let (resp, inner) = MenuButton::from_button(button).config(config).ui(ui, |ui| {
         ui.set_min_width(240.0);
         ui.set_max_width(320.0);
         let filter = ui.add(
             egui::TextEdit::singleline(&mut ds.note_filter)
                 .id(egui::Id::new(NOTE_FILTER_ID))
-                .hint_text("🔍 Filter notes…")
+                .hint_text("Filter notes\u{2026}")
                 .desired_width(f32::INFINITY),
         );
         if just_opened {
@@ -856,7 +862,7 @@ fn subtasks(ui: &mut egui::Ui, t: &mut Task, ds: &mut DetailState, env: &Env) {
                 if ui.add_enabled(i + 1 < len, small("↓")).on_hover_text("Move down").clicked() {
                     op = Some(SubOp::Move(i, 1));
                 }
-                if ui.add(small("✕")).on_hover_text("Delete subtask").clicked() {
+                if icons::small_button(ui, Icon::Close, muted, "Delete subtask").clicked() {
                     op = Some(SubOp::Delete(i));
                 }
             }
@@ -968,18 +974,19 @@ fn footer(ui: &mut egui::Ui, t: &Task, env: &Env, action: &mut Option<Action>) {
             ui.label(small(format!("Completed {n} time{}", if n == 1 { "" } else { "s" })));
         }
         if t.pomodoros > 0 {
-            ui.label(small(format!("🍅 {}", t.pomodoros))).on_hover_text("Focus sessions spent on this task");
+            let n = t.pomodoros;
+            ui.label(small(format!("{n} focus session{}", if n == 1 { "" } else { "s" })));
         }
     });
     ui.add_space(4.0);
     ui.horizontal_wrapped(|ui| {
-        if ui.button("⏱ Focus").on_hover_text("Start a focus (pomodoro) session for this task").clicked() {
+        if icons::labeled_button(ui, Icon::Timer, "Focus").on_hover_text("Start a focus (pomodoro) session for this task").clicked() {
             *action = Some(Action::Focus);
         }
-        if ui.button("⧉ Duplicate").on_hover_text("Create a copy of this task").clicked() {
+        if ui.button("Duplicate").on_hover_text("Create a copy of this task").clicked() {
             *action = Some(Action::Duplicate);
         }
-        let delete = egui::Button::new(RichText::new("🗑 Delete").color(env.pal.danger));
+        let delete = egui::Button::new(RichText::new("Delete").color(env.pal.danger));
         if ui.add(delete).on_hover_text("Delete this task (can be undone)").clicked() {
             *action = Some(Action::Delete);
         }

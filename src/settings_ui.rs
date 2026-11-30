@@ -33,6 +33,7 @@ mod tests_window;
 pub enum SettingsTab {
     #[default]
     General,
+    Sidebar,
     Tasks,
     Notes,
     Focus,
@@ -40,8 +41,21 @@ pub enum SettingsTab {
 }
 
 impl SettingsTab {
-    const TABS: [(Self, &'static str); 5] = [
+    fn icon(self) -> crate::icons::Icon {
+        use crate::icons::Icon;
+        match self {
+            Self::General => Icon::Gear,
+            Self::Sidebar => Icon::Outline,
+            Self::Tasks => Icon::Check,
+            Self::Notes => Icon::Page,
+            Self::Focus => Icon::Timer,
+            Self::Advanced => Icon::Folder,
+        }
+    }
+
+    const TABS: [(Self, &'static str); 6] = [
         (Self::General, "General"),
+        (Self::Sidebar, "Sidebar"),
         (Self::Tasks, "Tasks"),
         (Self::Notes, "Notes"),
         (Self::Focus, "Focus"),
@@ -50,7 +64,12 @@ impl SettingsTab {
 }
 
 pub fn open_focus(st: &mut AppState) {
-    st.settings_tab = SettingsTab::Focus;
+    open_tab(st, SettingsTab::Focus);
+}
+
+/// Open Settings at `tab`.
+pub fn open_tab(st: &mut AppState, tab: SettingsTab) {
+    st.settings_tab = tab;
     st.show_settings = true;
 }
 
@@ -123,7 +142,7 @@ pub fn show(ctx: &egui::Context, st: &mut AppState) {
         .fade_in(false)
         .fade_out(false)
         .open(&mut open)
-        .default_size([584.0, 430.0])
+        .default_size([620.0, 520.0])
         .min_size([265.0, 120.0])
         .collapsible(false)
         .pivot(egui::Align2::CENTER_CENTER)
@@ -133,15 +152,17 @@ pub fn show(ctx: &egui::Context, st: &mut AppState) {
             let side_navigation = ui.available_width() >= 550.0;
             if side_navigation {
                 egui::Panel::left("settings_pages")
-                    .exact_size(108.0)
+                    .exact_size(136.0)
                     .resizable(false)
-                    .frame(egui::Frame::NONE.inner_margin(egui::Margin { right: 10, ..Default::default() }))
+                    .frame(egui::Frame::NONE.inner_margin(egui::Margin { right: 10, top: 4, ..Default::default() }))
                     .show(ui, |ui| {
-                        ui.with_layout(Layout::top_down_justified(Align::Min), |ui| {
-                            for (page, label) in SettingsTab::TABS {
-                                ui.selectable_value(&mut tab, page, label);
+                        ui.spacing_mut().item_spacing.y = 2.0;
+                        for (page, label) in SettingsTab::TABS {
+                            let mark = widgets::NavMark::Icon(page.icon(), None);
+                            if widgets::nav_row(ui, tab == page, mark, label, None, 0.0, pal.accent).clicked() {
+                                tab = page;
                             }
-                        });
+                        }
                     });
             } else {
                 ui.horizontal_wrapped(|ui| {
@@ -158,9 +179,10 @@ pub fn show(ctx: &egui::Context, st: &mut AppState) {
                     let defaults = Settings::default();
                     match tab {
                         SettingsTab::General => {
-                            preferences::general(ui, &mut s, &defaults);
+                            preferences::general(ui, &mut s, &defaults, st.integrated_title_bar);
                             if ui.button("Keyboard shortcuts").on_hover_text("Show available shortcuts (F1).").clicked() { pending.shortcuts = true; }
                         }
+                        SettingsTab::Sidebar => preferences::sidebar(ui, &mut s, &defaults),
                         SettingsTab::Tasks => preferences::tasks(ui, &mut s, &defaults),
                         SettingsTab::Notes => preferences::notes(ui, &mut s, &defaults),
                         SettingsTab::Focus => {
@@ -301,10 +323,10 @@ fn data_section(ui: &mut egui::Ui, st: &AppState, pal: &Palette, archive: Option
         ui.label("Current data folder");
         ui.add(egui::Label::new(RichText::new(&root).monospace()).selectable(true).wrap());
         ui.horizontal(|ui| {
-            if ui.button("\u{1f4c2} Open data folder").on_hover_text("Show it in your file manager").clicked() {
+            if ui.button("Open data folder").on_hover_text("Show it in your file manager").clicked() {
                 pending.open_folder = true;
             }
-            if ui.button("\u{1f4cb} Copy path").clicked() {
+            if ui.button("Copy path").clicked() {
                 pending.copy_path = true;
             }
         });
@@ -350,7 +372,7 @@ fn data_section(ui: &mut egui::Ui, st: &AppState, pal: &Palette, archive: Option
             {
                 pending.export = true;
             }
-            let label = if archive.is_some() { "\u{1f4e6} Hide archived tasks" } else { "\u{1f4e6} Archived tasks\u{2026}" };
+            let label = if archive.is_some() { "Hide archived tasks" } else { "Archived tasks\u{2026}" };
             if ui.add(egui::Button::selectable(archive.is_some(), label)).clicked() {
                 pending.toggle_archive = true;
             }

@@ -637,16 +637,16 @@ fn toolbar(ui: &mut egui::Ui, cs: &mut CalState, monday: bool, today: NaiveDate,
         }
     };
     let modes = |ui: &mut egui::Ui, cs: &mut CalState| {
-        // Segmented Month | Week (right-to-left: rightmost first).
-        for (mode, label, key) in [(CalMode::Week, "Week", "W"), (CalMode::Month, "Month", "M")] {
-            let r = ui.add(egui::Button::selectable(cs.mode == mode, label));
-            if r.on_hover_text(format!("{label} view ({key})")).clicked() {
-                cs.set_mode(mode);
-            }
+        let mut mode = cs.mode;
+        let options = [(CalMode::Month, "Month", "Month view (M)".to_owned()), (CalMode::Week, "Week", "Week view (W)".to_owned())];
+        if widgets::segmented(ui, &mut mode, &options, false) {
+            cs.set_mode(mode);
         }
         if cs.mode == CalMode::Month {
-            ui.toggle_value(&mut cs.show_day_panel, "☰ Day")
-                .on_hover_text("Show or hide the selected day's agenda");
+            let r = crate::icons::text_button(ui, "Day", cs.show_day_panel, "Show or hide the selected day's agenda");
+            if r.clicked() {
+                cs.show_day_panel = !cs.show_day_panel;
+            }
         }
         ui.separator();
         let real = g.entries.iter().filter(|e| !e.ghost);

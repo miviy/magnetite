@@ -165,7 +165,7 @@ fn settings_tabs_are_reachable_and_browsing_keeps_preferences_clean() {
                 .data(|d| d.get_temp::<Arc<ArchiveView>>(temp_id(ARCHIVE_ID)).is_some())
         };
         assert!(!archive_is_loaded(&window));
-        let archive = "📦 Archived tasks…";
+        let archive = "Archived tasks…";
         window.scroll_to(archive);
         window.click_label(archive);
         assert!(archive_is_loaded(&window));

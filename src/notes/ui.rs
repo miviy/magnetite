@@ -30,6 +30,7 @@ use eframe::egui::{
     UiBuilder,
 };
 
+use crate::customize::{LayoutItem, NoteNav};
 use crate::icons::{self, Icon};
 use crate::model::contains_ci;
 use crate::notes::editor;
@@ -40,15 +41,17 @@ use crate::theme::{self, Palette};
 /// Rescan the notes folder at most this often (while visible and focused).
 const RESCAN_EVERY: Duration = Duration::from_secs(5);
 /// Height of a tree row (all rows are equal so the tree can be virtualised).
-const ROW_H: f32 = 24.0;
+const ROW_H: f32 = crate::widgets::NAV_ROW_H;
 /// Horizontal indent per tree level.
 const INDENT: f32 = 14.0;
 const OUTLINE_ROW_H: f32 = 22.0;
 const RECENT_COUNT: usize = 4;
 /// The outline panel is only shown when the note area is at least this wide.
 const OUTLINE_MIN_WIDTH: f32 = 900.0;
-/// Approximate width of the formatting controls in the note bar.
-const TOOLBAR_W: f32 = 470.0;
+/// Below this width the formatting controls get their own row in the note bar.
+const SHARED_BAR_MIN: f32 = 650.0;
+/// Room the formatting controls leave for the view controls and the note's name.
+const BAR_RIGHT_RESERVE: f32 = 280.0;
 const UNTITLED: &str = "Untitled";
 const DAILY_NOTEBOOK: &str = "Daily";
 const DEFAULT_NOTEBOOK: &str = "Notes";
@@ -93,15 +96,6 @@ impl Template {
             Template::Meeting => "Meeting notes",
             Template::WeeklyReview => "Weekly review",
             Template::Blank => "Blank note",
-        }
-    }
-
-    fn icon(self) -> &'static str {
-        match self {
-            Template::Lecture => "🎓",
-            Template::Meeting => "👥",
-            Template::WeeklyReview => "📆",
-            Template::Blank => "📄",
         }
     }
 
@@ -301,9 +295,31 @@ pub fn sidebar(ui: &mut egui::Ui, st: &mut AppState) {
     ui.add_space(4.0);
     sidebar_header(ui, st, &mut actions);
     ui.add_space(2.0);
+    refresh_filter(st);
 
-    // Tree on top, trash pinned to the bottom. The bottom area's height is
-    // measured each frame; if it changes we redo the pass (no visible jump).
+    // Items before the notebooks sit above the tree; items after them are
+    // pinned to the bottom (Trash, by default).
+    let items = st.settings.note_sidebar.shown::<NoteNav>();
+    if items.is_empty() {
+        crate::app::MagnetiteApp::empty_sidebar(ui, st);
+    }
+    let tree_at = items.iter().position(|i| *i == NoteNav::Notebooks);
+    let (above, below) = match tree_at {
+        Some(i) => (&items[..i], &items[i + 1..]),
+        None => (&items[..], &[][..]),
+    };
+    ui.spacing_mut().item_spacing.y = 2.0;
+    for &item in above {
+        nav_item(ui, st, item, &pal, &mut actions);
+    }
+    new_folder_prompt(ui, st, &pal, &mut actions);
+    if tree_at.is_none() {
+        apply_all(ui, st, actions);
+        return;
+    }
+
+    // The tree fills the middle. The bottom area's height is measured each
+    // frame; if it changes we redo the pass (no visible jump).
     let full = ui.available_rect_before_wrap();
     let bottom_h = st.notes_ui.bottom_h.clamp(0.0, (full.height() * 0.75).max(0.0));
     let split_y = (full.bottom() - bottom_h).max(full.top());
@@ -315,7 +331,7 @@ pub fn sidebar(ui: &mut egui::Ui, st: &mut AppState) {
     });
     let used = ui
         .scope_builder(UiBuilder::new().max_rect(bottom_rect).id_salt("notes_bottom_area"), |ui| {
-            bottom_area(ui, st, &pal, &mut actions);
+            bottom_area(ui, st, &pal, below, &mut actions);
         })
         .response
         .rect
@@ -502,15 +518,10 @@ fn scan_key(st: &AppState) -> ScanKey {
 
 fn sidebar_header(ui: &mut egui::Ui, st: &mut AppState, actions: &mut Vec<Action>) {
     ui.horizontal(|ui| {
-        let menu_w = 30.0;
+        let menu_w = 28.0;
         let w = (ui.available_width() - menu_w - ui.spacing().item_spacing.x).max(40.0);
         let nui = &mut st.notes_ui;
-        let r = ui.add(
-            egui::TextEdit::singleline(&mut nui.filter)
-                .hint_text("Filter notes…")
-                .desired_width(w)
-                .char_limit(200),
-        );
+        let r = crate::widgets::search_field(ui, &mut nui.filter, "Filter notes", w);
         if r.changed() {
             nui.filter_dirty = true;
         }
@@ -523,29 +534,28 @@ fn sidebar_header(ui: &mut egui::Ui, st: &mut AppState, actions: &mut Vec<Action
             }
         }
         r.on_hover_text("Show only notes whose name contains this text (Enter opens the first match, Esc clears)");
-        ui.menu_button(RichText::new("+").size(14.0), |ui| new_menu(ui, actions))
-            .response
-            .on_hover_text("New note, notebook, section, daily note or template");
+        let plus = icons::button(ui, Icon::Plus, false, "New note, notebook, section, daily note or template");
+        egui::Popup::menu(&plus).show(|ui| new_menu(ui, actions));
     });
 }
 
 fn new_menu(ui: &mut egui::Ui, actions: &mut Vec<Action>) {
     ui.set_min_width(220.0);
     let shortcut = crate::app::shortcut_text(ui.ctx(), "Shift+N");
-    if ui.add(egui::Button::new("📄  New note").shortcut_text(shortcut)).clicked() {
+    if ui.add(egui::Button::new("New note").shortcut_text(shortcut)).clicked() {
         actions.push(Action::NewNote(None));
         ui.close();
     }
-    if ui.button("📓  New notebook…").on_hover_text("A top-level folder, e.g. one per class").clicked() {
+    if ui.button("New notebook…").on_hover_text("A top-level folder, e.g. one per class").clicked() {
         actions.push(Action::PromptNotebook);
         ui.close();
     }
-    if ui.button("📁  New section…").on_hover_text("A folder inside the current notebook").clicked() {
+    if ui.button("New section…").on_hover_text("A folder inside the current notebook").clicked() {
         actions.push(Action::PromptSection(None));
         ui.close();
     }
     ui.separator();
-    if ui.button("📅  Today's daily note").on_hover_text("Opens (or creates) today's note in \u{201c}Daily\u{201d}").clicked() {
+    if ui.button("Today's daily note").on_hover_text("Opens (or creates) today's note in \u{201c}Daily\u{201d}").clicked() {
         actions.push(Action::Daily);
         ui.close();
     }
@@ -559,18 +569,30 @@ fn new_menu(ui: &mut egui::Ui, actions: &mut Vec<Action>) {
 
 fn template_items(ui: &mut egui::Ui, actions: &mut Vec<Action>) {
     for t in Template::ALL {
-        if ui.button(format!("{}  {}", t.icon(), t.label())).on_hover_text(t.hint()).clicked() {
+        if ui.button(t.label()).on_hover_text(t.hint()).clicked() {
             actions.push(Action::Template(t));
             ui.close();
         }
     }
 }
 
-fn tree_area(ui: &mut egui::Ui, st: &mut AppState, pal: &Palette, actions: &mut Vec<Action>) {
-    if st.notes_ui.new_folder.is_some() {
-        new_folder_prompt(ui, st, pal, actions);
+fn refresh_filter(st: &mut AppState) {
+    let key = scan_key(st);
+    let entries = &st.notes.entries;
+    let nui = &mut st.notes_ui;
+    if nui.filter_dirty || nui.filter_key != key {
+        let needle = nui.filter.trim();
+        if needle.is_empty() {
+            nui.filter_mask.clear();
+        } else {
+            nui.filter_mask = filter_mask(entries, &needle.to_lowercase());
+        }
+        nui.filter_key = key;
+        nui.filter_dirty = false;
     }
+}
 
+fn tree_area(ui: &mut egui::Ui, st: &mut AppState, pal: &Palette, actions: &mut Vec<Action>) {
     if st.notes.entries.is_empty() {
         if st.notes_ui.new_folder.is_none() {
             ui.weak("No notebooks yet");
@@ -578,16 +600,9 @@ fn tree_area(ui: &mut egui::Ui, st: &mut AppState, pal: &Palette, actions: &mut 
         return;
     }
 
-    let key = scan_key(st);
-    let filtering = !st.notes_ui.filter.trim().is_empty();
     let entries = &st.notes.entries;
     let nui = &mut st.notes_ui;
-    if filtering && (nui.filter_dirty || nui.filter_key != key) {
-        let needle = nui.filter.trim().to_lowercase();
-        nui.filter_mask = filter_mask(entries, &needle);
-        nui.filter_key = key;
-        nui.filter_dirty = false;
-    }
+    let filtering = !nui.filter.trim().is_empty();
     let mut rows = std::mem::take(&mut nui.rows);
     visible_rows(entries, &nui.expanded, filtering.then_some(nui.filter_mask.as_slice()), &mut rows);
 
@@ -601,6 +616,7 @@ fn tree_area(ui: &mut egui::Ui, st: &mut AppState, pal: &Palette, actions: &mut 
     }
 
     // One-shot scroll so a newly opened / created item is visible.
+    ui.spacing_mut().item_spacing.y = 2.0;
     let row_step = ROW_H + ui.spacing().item_spacing.y;
     let mut area = egui::ScrollArea::vertical().id_salt("notes_tree").auto_shrink([false, false]);
     if let Some(target) = nui.scroll_to.take() {
@@ -625,6 +641,7 @@ fn tree_area(ui: &mut egui::Ui, st: &mut AppState, pal: &Palette, actions: &mut 
         filtering,
         dragging: egui::DragAndDrop::has_payload_of_type::<NoteDrag>(ui.ctx()),
         now: SystemTime::now(),
+        tasks_on: st.settings.tasks_section,
     };
     let rename = &mut nui.rename;
     let (off, view) = nui.tree_scroll;
@@ -655,14 +672,15 @@ struct RowCtx<'a> {
     filtering: bool,
     dragging: bool,
     now: SystemTime,
+    /// The Tasks section is on (notes can become tasks).
+    tasks_on: bool,
 }
 
-fn entry_icon(e: &NoteEntry, expanded: bool) -> &'static str {
-    match (e.is_dir, e.depth == 0, expanded) {
-        (true, true, _) => "📓",
-        (true, false, true) => "📂",
-        (true, false, false) => "📁",
-        (false, _, _) => "📄",
+fn entry_icon(e: &NoteEntry) -> Icon {
+    match (e.is_dir, e.depth == 0) {
+        (true, true) => Icon::Notebook,
+        (true, false) => Icon::Folder,
+        (false, _) => Icon::Page,
     }
 }
 
@@ -676,13 +694,7 @@ fn tree_row(ui: &mut egui::Ui, e: &NoteEntry, rc: &RowCtx, rename: &mut Option<R
     if let Some(r) = rename.as_mut().filter(|r| r.rel == e.rel) {
         let (rect, _) = ui.allocate_exact_size(egui::vec2(width, ROW_H), Sense::hover());
         let icon_x = rect.left() + indent_x + 14.0;
-        ui.painter().text(
-            egui::pos2(icon_x + 8.0, rect.center().y),
-            Align2::CENTER_CENTER,
-            entry_icon(e, expanded),
-            FontId::proportional(13.0),
-            rc.pal.muted,
-        );
+        icons::paint(ui.painter(), egui::pos2(icon_x + 8.0, rect.center().y), entry_icon(e), rc.pal.muted);
         let edit_rect = Rect::from_min_max(
             egui::pos2(icon_x + 20.0, rect.top() + 1.0),
             egui::pos2((rect.right() - 4.0).max(icon_x + 60.0), rect.bottom() - 1.0),
@@ -739,22 +751,20 @@ fn tree_row(ui: &mut egui::Ui, e: &NoteEntry, rc: &RowCtx, rename: &mut Option<R
         if drop_hover {
             painter.rect_filled(rect, 6.0, rc.pal.accent.gamma_multiply(0.25));
             painter.rect_stroke(rect, 6.0, Stroke::new(1.0, rc.pal.accent), egui::StrokeKind::Inside);
-        } else if is_open {
-            painter.rect_filled(rect, 6.0, vis.selection.bg_fill.gamma_multiply(0.6));
-        } else if resp.hovered() && !rc.dragging {
-            painter.rect_filled(rect, 6.0, vis.widgets.hovered.weak_bg_fill);
+        } else if is_open || (resp.hovered() && !rc.dragging) {
+            crate::widgets::paint_item_bg(ui, rect, is_open, true);
         } else if is_current {
             painter.rect_filled(rect, 6.0, vis.faint_bg_color);
         }
         let cy = rect.center().y;
         let mut x = rect.left() + indent_x;
         if e.is_dir {
-            paint_chevron(painter, egui::pos2(x + 5.0, cy), expanded, rc.pal.muted);
+            icons::disclosure(painter, egui::pos2(x + 5.0, cy), expanded, rc.pal.muted);
         }
         x += 14.0;
-        let icon_color = if is_notebook || is_open { rc.pal.accent } else { rc.pal.muted };
-        painter.text(egui::pos2(x + 8.0, cy), Align2::CENTER_CENTER, entry_icon(e, expanded), FontId::proportional(13.0), icon_color);
-        x += 20.0;
+        let icon_color = if is_open { rc.pal.accent } else { rc.pal.muted };
+        icons::paint(painter, egui::pos2(x + 8.0, cy), entry_icon(e), icon_color);
+        x += 22.0;
         let font = if is_notebook { theme::bold(14.0) } else { FontId::proportional(14.0) };
         let color = if is_open { vis.strong_text_color() } else { vis.text_color() };
         paint_truncated(painter, egui::pos2(x, cy), &e.name, font, color, rect.right() - 6.0 - x);
@@ -766,7 +776,7 @@ fn tree_row(ui: &mut egui::Ui, e: &NoteEntry, rc: &RowCtx, rename: &mut Option<R
     if resp.double_clicked() {
         actions.push(Action::StartRename(e.rel.clone(), e.name.clone()));
     }
-    resp.context_menu(|ui| item_menu(ui, e, rc.entries, rc.pal, actions));
+    resp.context_menu(|ui| item_menu(ui, e, rc, actions));
     if !rc.dragging {
         resp.on_hover_ui(|ui| row_tooltip(ui, e, rc));
     }
@@ -789,41 +799,42 @@ fn row_tooltip(ui: &mut egui::Ui, e: &NoteEntry, rc: &RowCtx) {
     ui.label(RichText::new(hint).small().color(rc.pal.muted));
 }
 
-fn item_menu(ui: &mut egui::Ui, e: &NoteEntry, entries: &[NoteEntry], pal: &Palette, actions: &mut Vec<Action>) {
+fn item_menu(ui: &mut egui::Ui, e: &NoteEntry, rc: &RowCtx, actions: &mut Vec<Action>) {
+    let (entries, pal) = (rc.entries, rc.pal);
     ui.set_min_width(200.0);
     if e.is_dir {
-        if ui.button("📄  New note here").clicked() {
+        if ui.button("New note here").clicked() {
             actions.push(Action::NewNote(Some(e.rel.clone())));
             ui.close();
         }
         // Items may be created at most MAX_DEPTH - 1 levels deep (store rule).
         let can_nest = depth_of(&e.rel) + 2 <= MAX_DEPTH;
-        let r = ui.add_enabled(can_nest, egui::Button::new("📁  New section here"));
+        let r = ui.add_enabled(can_nest, egui::Button::new("New section here"));
         if r.on_disabled_hover_text("Folders can't be nested any deeper").clicked() {
             actions.push(Action::PromptSection(Some(e.rel.clone())));
             ui.close();
         }
         ui.separator();
     }
-    if ui.button("✏  Rename").clicked() {
+    if ui.button("Rename").clicked() {
         actions.push(Action::StartRename(e.rel.clone(), e.name.clone()));
         ui.close();
     }
-    ui.menu_button("➡  Move to", |ui| move_menu(ui, e, entries, actions));
-    if ui.button("📂  Reveal in file manager").clicked() {
+    ui.menu_button("Move to", |ui| move_menu(ui, e, entries, actions));
+    if ui.button("Reveal in file manager").clicked() {
         actions.push(Action::Reveal(e.rel.clone()));
         ui.close();
     }
-    if ui.button("📋  Copy path").clicked() {
+    if ui.button("Copy path").clicked() {
         actions.push(Action::CopyPath(e.rel.clone()));
         ui.close();
     }
-    if !e.is_dir && ui.button("☑  Create task from note").clicked() {
+    if !e.is_dir && rc.tasks_on && ui.button("Create task from note").clicked() {
         actions.push(Action::CreateTask(e.rel.clone()));
         ui.close();
     }
     ui.separator();
-    if ui.button(RichText::new("🗑  Delete…").color(pal.danger)).clicked() {
+    if ui.button(RichText::new("Delete…").color(pal.danger)).clicked() {
         actions.push(Action::Delete(e.rel.clone()));
         ui.close();
     }
@@ -832,12 +843,12 @@ fn item_menu(ui: &mut egui::Ui, e: &NoteEntry, entries: &[NoteEntry], pal: &Pale
 fn move_menu(ui: &mut egui::Ui, e: &NoteEntry, entries: &[NoteEntry], actions: &mut Vec<Action>) {
     ui.set_min_width(180.0);
     egui::ScrollArea::vertical().max_height(320.0).show(ui, |ui| {
-        if ui.add_enabled(can_move(entries, &e.rel, ""), egui::Button::new("⬆  Top level")).clicked() {
+        if ui.add_enabled(can_move(entries, &e.rel, ""), egui::Button::new("Top level")).clicked() {
             actions.push(Action::MoveTo(e.rel.clone(), String::new()));
             ui.close();
         }
         for d in entries.iter().filter(|d| d.is_dir) {
-            let label = format!("{}{}  {}", "    ".repeat(d.depth), entry_icon(d, false), d.name);
+            let label = format!("{}{}", "    ".repeat(d.depth), d.name);
             if ui.add_enabled(can_move(entries, &e.rel, &d.rel), egui::Button::new(label)).clicked() {
                 actions.push(Action::MoveTo(e.rel.clone(), d.rel.clone()));
                 ui.close();
@@ -880,7 +891,7 @@ fn new_folder_prompt(ui: &mut egui::Ui, st: &mut AppState, pal: &Palette, action
     ui.add_space(4.0);
 }
 
-fn bottom_area(ui: &mut egui::Ui, st: &mut AppState, pal: &Palette, actions: &mut Vec<Action>) {
+fn bottom_area(ui: &mut egui::Ui, st: &mut AppState, pal: &Palette, items: &[NoteNav], actions: &mut Vec<Action>) {
     // While dragging: a drop zone that moves the item to the top level.
     if let Some(p) = egui::DragAndDrop::payload::<NoteDrag>(ui.ctx()) {
         if can_move(&st.notes.entries, &p.0, "") {
@@ -895,7 +906,7 @@ fn bottom_area(ui: &mut egui::Ui, st: &mut AppState, pal: &Palette, actions: &mu
             painter.text(
                 rect.center(),
                 Align2::CENTER_CENTER,
-                "⬆  Drop here to move to the top level",
+                "Drop here to move to the top level",
                 FontId::proportional(12.5),
                 if hover { pal.accent } else { pal.muted },
             );
@@ -905,13 +916,72 @@ fn bottom_area(ui: &mut egui::Ui, st: &mut AppState, pal: &Palette, actions: &mu
         }
     }
 
-    ui.separator();
+    if !items.is_empty() {
+        ui.separator();
+    }
+    for &item in items {
+        nav_item(ui, st, item, pal, actions);
+    }
+    ui.add_space(2.0);
+}
+
+/// A Notes sidebar item other than the notebook tree.
+fn nav_item(ui: &mut egui::Ui, st: &mut AppState, item: NoteNav, pal: &Palette, actions: &mut Vec<Action>) {
+    use crate::widgets::{nav_row, NavMark};
+    let mark = NavMark::Icon(item.icon(), None);
+    let response = match item {
+        NoteNav::Notebooks => return,
+        NoteNav::Trash => {
+            trash_item(ui, st, pal, actions);
+            return;
+        }
+        NoteNav::Home => {
+            let r = nav_row(ui, st.open_note.is_none(), mark, item.label(), None, 0.0, pal.accent);
+            if r.clicked() {
+                actions.push(Action::CloseNote);
+            }
+            r.on_hover_text("Recently edited notes")
+        }
+        NoteNav::Daily => {
+            let stem = st.today.format("%Y-%m-%d").to_string();
+            let open = st.open_note.as_ref().is_some_and(|n| {
+                n.rel.eq_ignore_ascii_case(&format!("{DAILY_NOTEBOOK}/{stem}.md"))
+            });
+            let r = nav_row(ui, open, mark, item.label(), None, 0.0, pal.accent);
+            if r.clicked() {
+                actions.push(Action::Daily);
+            }
+            r.on_hover_text(format!("Open or create today's note in \u{201c}{DAILY_NOTEBOOK}\u{201d}"))
+        }
+    };
+    hide_menu(&response, st, item);
+}
+
+/// Right-click options shared by the Notes sidebar items.
+fn hide_menu(response: &egui::Response, st: &mut AppState, item: NoteNav) {
+    response.context_menu(|ui| {
+        if ui.button("Hide from sidebar").clicked() {
+            st.settings.note_sidebar = st.settings.note_sidebar.with_shown(item, false);
+            st.settings_dirty = true;
+            st.toast(format!("{} is hidden. Show it again in Settings > Sidebar.", item.label()));
+            ui.close();
+        }
+        if ui.button("Customize sidebar\u{2026}").clicked() {
+            crate::settings_ui::open_tab(st, crate::settings_ui::SettingsTab::Sidebar);
+            ui.close();
+        }
+    });
+}
+
+fn trash_item(ui: &mut egui::Ui, st: &mut AppState, pal: &Palette, actions: &mut Vec<Action>) {
     let nui = &mut st.notes_ui;
     let items = nui.trash.get_or_insert_with(|| st.notes.trash_items());
     let n = items.len();
-    let b = egui::Button::selectable(nui.show_trash, format!("🗑  Trash ({n})"))
-        .min_size(egui::vec2(ui.available_width(), 24.0));
-    if ui.add(b).on_hover_text("Deleted notes stay here until you empty the trash").clicked() {
+    let muted = pal.muted;
+    let mark = crate::widgets::NavMark::Icon(Icon::Trash, None);
+    let b = crate::widgets::nav_row(ui, nui.show_trash, mark, "Trash", Some((n, muted)), 0.0, pal.accent);
+    let b = b.on_hover_text("Deleted notes stay here until you empty the trash");
+    if b.clicked() {
         actions.push(Action::ToggleTrash);
     }
     if nui.show_trash {
@@ -932,7 +1002,7 @@ fn bottom_area(ui: &mut egui::Ui, st: &mut AppState, pal: &Palette, actions: &mu
             }
         }
     }
-    ui.add_space(2.0);
+    hide_menu(&b, st, NoteNav::Trash);
 }
 
 fn trash_row(ui: &mut egui::Ui, name: &str, origin: &str, now: NaiveDateTime, pal: &Palette, actions: &mut Vec<Action>) {
@@ -949,13 +1019,7 @@ fn trash_row(ui: &mut egui::Ui, name: &str, origin: &str, now: NaiveDateTime, pa
         let is_note = has_md_ext(origin);
         let x = rect.left() + 6.0;
         let max_w = btn_rect.left() - 6.0 - (x + 20.0);
-        painter.text(
-            egui::pos2(x + 8.0, rect.top() + 11.0),
-            Align2::CENTER_CENTER,
-            if is_note { "📄" } else { "📁" },
-            FontId::proportional(12.0),
-            pal.muted,
-        );
+        icons::paint_sized(painter, egui::pos2(x + 8.0, rect.top() + 11.0), if is_note { Icon::Page } else { Icon::Folder }, pal.muted, 12.0);
         paint_truncated(painter, egui::pos2(x + 20.0, rect.top() + 11.0), display_name(origin), FontId::proportional(13.5), vis.text_color(), max_w);
         let parent = parent_rel(origin);
         let place = if parent.is_empty() { "Top level" } else { parent };
@@ -1007,14 +1071,16 @@ fn drag_ghost(ui: &egui::Ui, st: &AppState, pal: &Palette) {
     let Some(pos) = ctx.pointer_interact_pos() else { return };
     ctx.set_cursor_icon(egui::CursorIcon::Grabbing);
     let is_dir = st.notes.entries.iter().any(|e| e.is_dir && e.rel == p.0);
-    let text = format!("{}  {}", if is_dir { "📁" } else { "📄" }, display_name(&p.0));
+    let text = display_name(&p.0).to_owned();
     let painter = ctx.layer_painter(egui::LayerId::new(egui::Order::Tooltip, egui::Id::new("notes_drag_ghost")));
     let color = ui.visuals().text_color();
     let galley = painter.layout_no_wrap(text, FontId::proportional(13.0), color);
-    let rect = Rect::from_min_size(pos + egui::vec2(14.0, 6.0), galley.size() + egui::vec2(16.0, 8.0));
+    let rect = Rect::from_min_size(pos + egui::vec2(14.0, 6.0), galley.size() + egui::vec2(36.0, 8.0));
     painter.rect_filled(rect, 6.0, ui.visuals().window_fill);
     painter.rect_stroke(rect, 6.0, Stroke::new(1.0, pal.border), egui::StrokeKind::Inside);
-    painter.galley(rect.min + egui::vec2(8.0, 4.0), galley, color);
+    let icon = if is_dir { Icon::Folder } else { Icon::Page };
+    icons::paint_sized(&painter, egui::pos2(rect.left() + 16.0, rect.center().y), icon, pal.muted, 12.0);
+    painter.galley(rect.min + egui::vec2(28.0, 4.0), galley, color);
 }
 
 // ---------------------------------------------------------------------------
@@ -1056,7 +1122,7 @@ fn home_contents(ui: &mut egui::Ui, st: &AppState, pal: &Palette, actions: &mut 
     ui.horizontal(|ui| {
         ui.label(RichText::new("Notes").font(theme::bold(24.0)));
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            if ui.button("New note").clicked() {
+            if icons::labeled_button(ui, Icon::Plus, "New note").clicked() {
                 actions.push(Action::NewNote(None));
             }
         });
@@ -1118,7 +1184,7 @@ fn note_page(ui: &mut egui::Ui, st: &mut AppState) {
     let status_rect = egui::Panel::bottom("note_footer")
         .resizable(false)
         .frame(egui::Frame::NONE.inner_margin(Margin { left: 0, right: 0, top: 4, bottom: 0 }))
-        .show(ui, |ui| footer(ui, st, &pal))
+        .show(ui, |ui| footer(ui, st))
         .inner;
 
     let wide = ui.available_width() > OUTLINE_MIN_WIDTH;
@@ -1133,16 +1199,15 @@ fn note_page(ui: &mut egui::Ui, st: &mut AppState) {
         if !st.notes_ui.outline.items.is_empty() {
             egui::Panel::right("note_outline")
                 .resizable(true)
-                .default_size(200.0)
+                .default_size(190.0)
                 .size_range(150.0..=360.0)
-                .frame(egui::Frame::NONE.inner_margin(Margin { left: 12, right: 0, top: 0, bottom: 0 }))
+                .frame(egui::Frame::NONE.inner_margin(Margin { left: 14, right: 0, top: 8, bottom: 0 }))
                 .show(ui, |ui| outline_panel(ui, st, &pal, &mut actions));
         }
     } else if !st.settings.editor_show_outline && st.notes_ui.outline.valid {
         st.notes_ui.outline = OutlineCache::default();
     }
 
-    ui.add_space(12.0);
     if let Some(note) = st.open_note.as_mut() {
         let out = editor::show(ui, note, &mut st.editor, &st.settings);
         if out.changed {
@@ -1170,12 +1235,16 @@ fn note_bar(ui: &mut egui::Ui, st: &mut AppState, pal: &Palette, wide: bool, act
     if st.open_note.is_none() {
         return;
     }
-    let formatting = !editor::is_reading(&st.editor) && st.settings.editor_show_toolbar;
-    let own_row = formatting && ui.available_width() < TOOLBAR_W + 180.0;
+    let tools = crate::customize::tools(&st.settings.note_toolbar);
+    let formatting = !editor::is_reading(&st.editor) && st.settings.editor_show_toolbar && !tools.is_empty();
+    let row = ui.available_width();
+    // Sharing a row, the tools leave room for the view controls and the note's
+    // name; a narrow page gives them a row of their own.
+    let own_row = formatting && row < SHARED_BAR_MIN;
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 2.0;
         if let Some(note) = st.open_note.as_ref().filter(|_| formatting && !own_row) {
-            editor::toolbar(ui, note, &mut st.editor);
+            editor::toolbar(ui, note, &mut st.editor, &tools, row - BAR_RIGHT_RESERVE);
         }
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
             ui.spacing_mut().item_spacing.x = 2.0;
@@ -1185,9 +1254,9 @@ fn note_bar(ui: &mut egui::Ui, st: &mut AppState, pal: &Palette, wide: bool, act
     });
     if own_row {
         if let Some(note) = st.open_note.as_ref() {
-            ui.horizontal_wrapped(|ui| {
-                ui.spacing_mut().item_spacing = egui::vec2(2.0, 4.0);
-                editor::toolbar(ui, note, &mut st.editor);
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 2.0;
+                editor::toolbar(ui, note, &mut st.editor, &tools, row);
             });
         }
     }
@@ -1197,7 +1266,8 @@ fn note_bar(ui: &mut egui::Ui, st: &mut AppState, pal: &Palette, wide: bool, act
 fn view_controls(ui: &mut egui::Ui, st: &mut AppState, pal: &Palette, wide: bool, actions: &mut Vec<Action>) {
     let Some(note) = st.open_note.as_ref() else { return };
     let more = icons::button(ui, Icon::More, false, "Note actions");
-    egui::Popup::menu(&more).show(|ui| more_menu(ui, &note.rel, pal, actions));
+    let tasks_on = st.settings.tasks_section;
+    egui::Popup::menu(&more).show(|ui| more_menu(ui, &note.rel, pal, tasks_on, actions));
 
     let shown = st.settings.editor_show_outline && wide;
     let outline = ui.add_enabled_ui(wide, |ui| icons::button(ui, Icon::Outline, shown, "Show or hide the heading outline")).inner;
@@ -1282,7 +1352,7 @@ fn location(ui: &mut egui::Ui, st: &mut AppState, pal: &Palette, actions: &mut V
     }
 }
 
-fn more_menu(ui: &mut egui::Ui, rel: &str, pal: &Palette, actions: &mut Vec<Action>) {
+fn more_menu(ui: &mut egui::Ui, rel: &str, pal: &Palette, tasks_on: bool, actions: &mut Vec<Action>) {
     ui.set_min_width(200.0);
     if ui.button("All notes").clicked() {
         actions.push(Action::CloseNote);
@@ -1300,7 +1370,7 @@ fn more_menu(ui: &mut egui::Ui, rel: &str, pal: &Palette, actions: &mut Vec<Acti
     if ui.button("Copy as Markdown").clicked() {
         actions.push(Action::CopyMarkdown);
     }
-    if ui.button("Make a task from this note").on_hover_text("Adds a task to the Inbox that links here").clicked() {
+    if tasks_on && ui.button("Make a task from this note").on_hover_text("Adds a task to the Inbox that links here").clicked() {
         actions.push(Action::CreateTask(rel.to_string()));
     }
     ui.separator();
@@ -1322,7 +1392,6 @@ fn refresh_outline(cache: &mut OutlineCache, note: &OpenNote) {
 }
 
 fn outline_panel(ui: &mut egui::Ui, st: &mut AppState, pal: &Palette, actions: &mut Vec<Action>) {
-    ui.add_space(6.0);
     section_caption(ui, "Outline", pal);
     let items = &st.notes_ui.outline.items;
     let min_level = items.iter().map(|h| h.0).min().unwrap_or(1);
@@ -1357,33 +1426,12 @@ fn outline_panel(ui: &mut egui::Ui, st: &mut AppState, pal: &Palette, actions: &
     );
 }
 
-/// Footer: save state on the right (details on hover). Returns the free space
-/// on the left, where `note_page` paints the editor's word count.
-fn footer(ui: &mut egui::Ui, st: &AppState, pal: &Palette) -> Option<Rect> {
-    let note = st.open_note.as_ref()?;
+/// Footer: the editor's word count, painted by `note_page` once the editor
+/// has run. Save state lives in the top bar with the rest of the app's.
+fn footer(ui: &mut egui::Ui, st: &AppState) -> Option<Rect> {
+    st.open_note.as_ref()?;
     let (row, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 18.0), Sense::hover());
-    let builder = UiBuilder::new().max_rect(row).layout(Layout::right_to_left(Align::Center));
-    let used = ui
-        .scope_builder(builder, |ui| {
-            if note.last_edit.is_some() {
-                ui.label(RichText::new("Save pending").small().color(pal.warn)).on_hover_text("Saves when you pause typing");
-                return;
-            }
-            ui.label(RichText::new("✔ Saved").small().color(pal.muted)).on_hover_ui(|ui| {
-                if let Some(m) = note.disk_mtime {
-                    ui.label(format!("Last edited {}", relative_time(m, SystemTime::now())));
-                }
-                if let Ok(p) = st.notes.abs(&note.rel) {
-                    ui.weak(p.display().to_string());
-                }
-            });
-        })
-        .response
-        .rect;
-    st.settings.editor_show_word_count.then(|| {
-        let right = (used.left() - 12.0).clamp(row.left(), row.right());
-        Rect::from_min_max(row.min, egui::pos2(right, row.max.y))
-    })
+    st.settings.editor_show_word_count.then_some(row)
 }
 
 // ---------------------------------------------------------------------------
@@ -2103,17 +2151,6 @@ fn paint_truncated(painter: &egui::Painter, pos: Pos2, text: &str, font: FontId,
     let galley = painter.layout_job(job);
     let y = pos.y - galley.size().y / 2.0;
     painter.galley(egui::pos2(pos.x, y), galley, color);
-}
-
-/// Small disclosure triangle (▸ / ▾), painted so it doesn't depend on fonts.
-fn paint_chevron(painter: &egui::Painter, c: Pos2, open: bool, color: Color32) {
-    let s = 3.5;
-    let pts = if open {
-        vec![egui::pos2(c.x - s, c.y - s * 0.55), egui::pos2(c.x + s, c.y - s * 0.55), egui::pos2(c.x, c.y + s * 0.75)]
-    } else {
-        vec![egui::pos2(c.x - s * 0.55, c.y - s), egui::pos2(c.x + s * 0.75, c.y), egui::pos2(c.x - s * 0.55, c.y + s)]
-    };
-    painter.add(egui::Shape::convex_polygon(pts, color, Stroke::NONE));
 }
 
 // ---------------------------------------------------------------------------
@@ -3486,6 +3523,20 @@ mod tests {
         run(&mut st, vec![], 700.0);
         run(&mut st, vec![Action::OpenFirstMatch], 700.0);
         assert_eq!(open_rel(&st), renamed);
+
+        // The filter and new folder prompt still work without the notebook tree.
+        st.settings.note_sidebar = st.settings.note_sidebar.with_shown(NoteNav::Notebooks, false);
+        st.notes_ui.filter = "recursion".into();
+        st.notes_ui.filter_dirty = true;
+        run(&mut st, vec![Action::OpenFirstMatch], 700.0);
+        assert_eq!(open_rel(&st), "Notes/Recursion.md");
+        run(&mut st, vec![Action::PromptNotebook], 700.0);
+        run(&mut st, vec![], 700.0);
+        assert!(ctx.memory(|m| m.has_focus(egui::Id::new(NEW_FOLDER_ID))));
+        st.notes_ui.new_folder.as_mut().unwrap().buf = "Hidden tree notebook".into();
+        run(&mut st, vec![Action::CommitNewFolder], 700.0);
+        assert!(is_dir(&st.notes.entries, "Hidden tree notebook"));
+
         run(&mut st, vec![Action::CloseNote], 1280.0);
         run(&mut st, vec![], 1280.0);
         assert!(st.open_note.is_none());

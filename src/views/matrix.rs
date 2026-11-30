@@ -550,12 +550,11 @@ fn quadrant_header(ui: &mut egui::Ui, v: &View, q: Quadrant, rect: Rect, tasks: 
     let title_w = title.size().x;
     painter.galley(pos2(title_x, cy - title.size().y * 0.5), title, v.text);
 
-    // Count badge.
+    // Task count, quiet like the sidebar's.
     let count = painter.layout_no_wrap(tasks.len().to_string(), v.small.clone(), v.pal.muted);
     let bw = count.size().x + 12.0;
     let badge = Rect::from_min_size(pos2(title_x + title_w + 8.0, cy - 9.0), vec2(bw, 18.0));
     if badge.right() <= rect.right() {
-        painter.rect_filled(badge, 9, v.pal.muted.gamma_multiply(0.16));
         painter.galley(badge.center() - count.size() * 0.5, count, v.pal.muted);
     }
 
@@ -1304,7 +1303,7 @@ mod ui_tests {
         h.click(r.center(), PointerButton::Secondary);
         assert!(egui::Popup::is_any_open(&h.ctx));
         assert!(h.shows("Automatic (not urgent now)"));
-        assert!(h.shows("✔  Complete"));
+        assert!(h.shows("Complete"));
         let p = h.text_pos("Urgent").expect("Urgent item");
         h.click(p, PointerButton::Primary);
         assert_eq!(h.st.store.task(eliminate).unwrap().urgent, Some(true));

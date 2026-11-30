@@ -485,6 +485,21 @@ pub fn record_fingerprint(record: &[u8]) -> u64 {
 }
 
 /// Clamp settings loaded from disk to sane ranges (hand edits, old versions).
+/// The title bar preference alone, read before the window exists. Unlike
+/// [`Storage::load_settings`] this never moves an unreadable file aside: the
+/// full load that follows reports and preserves it.
+pub fn peek_standard_title_bar(root: &Path) -> bool {
+    #[derive(serde::Deserialize, Default)]
+    #[serde(default)]
+    struct TitleBar {
+        standard_title_bar: bool,
+    }
+    fs::read(root.join(SETTINGS_FILE))
+        .ok()
+        .and_then(|bytes| serde_json::from_slice::<TitleBar>(&bytes).ok())
+        .is_some_and(|t| t.standard_title_bar)
+}
+
 pub fn sanitize_settings(mut s: Settings) -> Settings {
     let d = Settings::default();
     if !(0.2..=5.0).contains(&s.zoom) || !s.zoom.is_finite() {
@@ -511,6 +526,10 @@ pub fn sanitize_settings(mut s: Settings) -> Settings {
     s.pomodoro_long_break_min = s.pomodoro_long_break_min.clamp(1, 120);
     s.pomodoro_long_every = s.pomodoro_long_every.clamp(1, 12);
     s.auto_urgent_days = s.auto_urgent_days.min(60);
+    if !s.tasks_section && !s.notes_section {
+        // A hand-edited file can't leave the window empty.
+        s.tasks_section = true;
+    }
     s
 }
 
@@ -523,6 +542,51 @@ mod tests {
         let _ = fs::remove_dir_all(&p);
         fs::create_dir_all(&p).unwrap();
         p
+    }
+
+    #[test]
+    fn title_bar_peek_reads_only_the_preference_and_never_moves_the_file() {
+        let dir = tmpdir("title-bar-peek");
+        assert!(!peek_standard_title_bar(&dir), "a missing file means the integrated bar");
+        let storage = Storage::new(dir.clone());
+        storage.save_settings(&Settings { standard_title_bar: true, ..Settings::default() }).unwrap();
+        assert!(peek_standard_title_bar(&dir));
+        let path = dir.join(SETTINGS_FILE);
+        fs::write(&path, b"{ not json").unwrap();
+        assert!(!peek_standard_title_bar(&dir));
+        // The full load, not the peek, reports and preserves an unreadable file.
+        assert_eq!(fs::read(&path).unwrap(), b"{ not json");
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn sidebar_sections_and_toolbar_choices_survive_a_restart() {
+        use crate::customize::{default_tools, NoteNav, SidebarLayout, TaskNav};
+        let dir = tmpdir("layout-choices");
+        let storage = Storage::new(dir.clone());
+        let mut tasks = SidebarLayout::default().items::<TaskNav>();
+        tasks.rotate_left(6); // Lists and Tags first
+        tasks[3].1 = false;
+        let settings = Settings {
+            notes_section: false,
+            task_sidebar: SidebarLayout::from_items(&tasks),
+            note_sidebar: SidebarLayout::default().with_shown(NoteNav::Home, true),
+            note_toolbar: ["link", "bold", "table"].map(String::from).to_vec(),
+            ..Settings::default()
+        };
+        storage.save_settings(&settings).unwrap();
+        let (loaded, error) = Storage::new(dir.clone()).load_settings();
+        assert!(error.is_none());
+        assert_eq!(loaded, settings);
+        assert_eq!(loaded.task_sidebar.items::<TaskNav>(), tasks);
+
+        // Both sections off can only come from a hand edit; Tasks comes back.
+        fs::write(dir.join(SETTINGS_FILE), br#"{"tasks_section": false, "notes_section": false, "note_toolbar": ["bold", "glitter"]}"#).unwrap();
+        let (loaded, _) = Storage::new(dir.clone()).load_settings();
+        assert!(loaded.tasks_section && !loaded.notes_section);
+        assert_eq!(crate::customize::tools(&loaded.note_toolbar), [crate::customize::Tool::Bold]);
+        assert_ne!(loaded.note_toolbar, default_tools());
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

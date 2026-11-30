@@ -550,6 +550,18 @@ pub struct Settings {
     pub accent: [u8; 3],
     /// Sidebar width (points).
     pub sidebar_width: f32,
+    /// Use the system's standard title bar instead of the integrated one.
+    /// Read when the window is created, so a change applies on the next launch.
+    pub standard_title_bar: bool,
+    /// The Tasks and Notes sections. At least one stays on; turning one off
+    /// hides it but keeps its data.
+    pub tasks_section: bool,
+    pub notes_section: bool,
+    /// Order and visibility of the sidebar items of each section.
+    pub task_sidebar: crate::customize::SidebarLayout,
+    pub note_sidebar: crate::customize::SidebarLayout,
+    /// Tools on the notes formatting toolbar, in order (ids from `customize::Tool`).
+    pub note_toolbar: Vec<String>,
 }
 
 impl Default for Settings {
@@ -587,6 +599,12 @@ impl Default for Settings {
             system_fonts: true,
             accent: [94, 129, 244],
             sidebar_width: 230.0,
+            standard_title_bar: false,
+            tasks_section: true,
+            notes_section: true,
+            task_sidebar: Default::default(),
+            note_sidebar: Default::default(),
+            note_toolbar: crate::customize::default_tools(),
         }
     }
 }
