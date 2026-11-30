@@ -128,6 +128,9 @@ pub struct AppState {
     /// The window was opened with the integrated title bar. Changing the
     /// setting takes effect at the next launch, so this can differ from it.
     pub integrated_title_bar: bool,
+    /// When reminders paused because Tasks was turned off. Reminders that came
+    /// due since then alert normally when Tasks returns, however long ago.
+    pub reminders_paused_since: Option<NaiveDateTime>,
 }
 
 impl AppState {
@@ -184,6 +187,7 @@ impl AppState {
             now: model::now(),
             last_save: Instant::now(),
             integrated_title_bar,
+            reminders_paused_since: None,
         }
     }
 

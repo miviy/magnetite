@@ -1584,10 +1584,18 @@ mod entry_tests {
         let inbox = w.app.st.store.inbox_id();
         let id = w.app.st.store.add_task(inbox, "Read chapter four");
         w.app.st.store.task_mut(id).unwrap().reminder = Some(model::now());
+        // Six more came due during a long pause: none may be lost as "stale".
+        let long_ago = model::now() - chrono::Duration::hours(20);
+        let paused: Vec<model::Id> = (0..6).map(|i| w.app.st.store.add_task(inbox, &format!("Paused {i}"))).collect();
         w.app.st.settings.notifications = false;
         w.app.st.settings.tasks_section = false;
         w.frame(vec![]);
         w.frame(vec![]);
+        // The pause began before these came due.
+        w.app.st.reminders_paused_since = Some(long_ago - chrono::Duration::hours(1));
+        for &p in &paused {
+            w.app.st.store.task_mut(p).unwrap().reminder = Some(long_ago);
+        }
         assert_eq!(w.app.st.section, Section::Notes);
         assert!(!visible(&w, "Tasks"), "no section switch with one section");
         assert!(visible(&w, "Notebooks") || visible(&w, "No notebooks yet") || visible(&w, "Trash"));
@@ -1605,14 +1613,17 @@ mod entry_tests {
         w.frame(vec![]);
         assert!(visible(&w, "Tasks"));
         assert!(w.app.st.reminder_alerts.contains(&id));
+        assert!(paused.iter().all(|p| w.app.st.reminder_alerts.contains(p)), "every paused reminder alerts");
+        assert!(w.app.st.toasts.iter().any(|t| t.text == "7 reminders came due while Tasks was off"));
+        assert!(!w.app.st.toasts.iter().any(|t| t.text.contains("closed")));
         w.frame(vec![]); // a new floating area is laid out invisibly first
-        assert!(visible(&w, "Read chapter four"), "the alert shows again");
+        assert!(visible(&w, "\u{23f0} Reminders (7)"), "the alerts show again");
 
         // An alert already on screen hides while Tasks is off.
         w.app.st.settings.tasks_section = false;
         w.frame(vec![]);
         w.frame(vec![]);
-        assert!(!visible(&w, "Read chapter four"));
+        assert!(!visible(&w, "\u{23f0} Reminders (7)"));
         assert!(w.app.st.reminder_alerts.contains(&id), "and waits for Tasks to return");
         std::fs::remove_dir_all(root).unwrap();
     }
