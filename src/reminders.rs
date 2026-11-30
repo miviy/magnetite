@@ -236,7 +236,8 @@ enum AlertAction {
 
 /// Show in-app reminder alerts queued in `st.reminder_alerts` (called every frame).
 pub fn show(ctx: &egui::Context, st: &mut AppState) {
-    if st.reminder_alerts.is_empty() {
+    // With Tasks turned off, alerts already queued wait (hidden) until it returns.
+    if st.reminder_alerts.is_empty() || !st.settings.tasks_section {
         return;
     }
     // Drop alerts whose task is gone, completed, or was rescheduled elsewhere

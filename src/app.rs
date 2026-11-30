@@ -1605,6 +1605,15 @@ mod entry_tests {
         w.frame(vec![]);
         assert!(visible(&w, "Tasks"));
         assert!(w.app.st.reminder_alerts.contains(&id));
+        w.frame(vec![]); // a new floating area is laid out invisibly first
+        assert!(visible(&w, "Read chapter four"), "the alert shows again");
+
+        // An alert already on screen hides while Tasks is off.
+        w.app.st.settings.tasks_section = false;
+        w.frame(vec![]);
+        w.frame(vec![]);
+        assert!(!visible(&w, "Read chapter four"));
+        assert!(w.app.st.reminder_alerts.contains(&id), "and waits for Tasks to return");
         std::fs::remove_dir_all(root).unwrap();
     }
 
