@@ -40,7 +40,11 @@ impl Window {
             events,
             ..Default::default()
         };
-        let output = self.ctx.run_ui(raw, |ui| show(ui.ctx(), &mut self.st));
+        // As in the window: a shortcut being typed takes its keys first.
+        let output = self.ctx.run_ui(raw, |ui| {
+            capture_shortcut(ui.ctx(), &mut self.st);
+            show(ui.ctx(), &mut self.st);
+        });
         self.labels.clear();
         for painted in &output.shapes {
             collect_labels(&painted.shape, screen.intersect(painted.clip_rect), &mut self.labels);
@@ -101,6 +105,17 @@ impl Window {
         self.position(label);
     }
 
+    fn key(&mut self, key: egui::Key, modifiers: Modifiers) {
+        for pressed in [true, false] {
+            self.frame(vec![Event::Key { key, physical_key: None, pressed, repeat: false, modifiers }]);
+        }
+        self.settle();
+    }
+
+    fn visible(&self, label: &str) -> bool {
+        self.labels.iter().any(|(text, _)| text == label)
+    }
+
     fn click_row(&mut self, row: &str, control: &str) {
         let y = self.position(row).y;
         let at = self
@@ -153,6 +168,7 @@ fn settings_tabs_are_reachable_and_browsing_keeps_preferences_clean() {
             ("Tasks", "Compact rows"),
             ("Notes", "Formatting toolbar"),
             ("Focus", "Focus session"),
+            ("Shortcuts", "Search and commands"),
             ("Advanced", "Saving and storage"),
         ] {
             window.click_label(tab);
@@ -235,4 +251,76 @@ fn tool_tips_obey_hover_delay_and_saved_switch() {
     window.time += 10.0;
     window.settle();
     assert!(!is_visible(&window));
+}
+
+#[test]
+fn shortcuts_can_be_found_changed_cleared_and_restored() {
+    use crate::customize::Tool;
+    use crate::shortcuts::{Action, Chord};
+    let keys = |text: &str| Chord::parse(text).unwrap();
+    let (bold, italic) = (Action::Format(Tool::Bold), Action::Format(Tool::Italic));
+    let (cmd_b, cmd_i) = (keys("Cmd+B"), keys("Cmd+I"));
+    let mut window = Window::new("shortcuts", egui::vec2(1180.0, 760.0));
+    window.click_label("Shortcuts");
+    assert!(window.visible("Anywhere") && window.visible("Search and commands"));
+
+    // Find an action by name.
+    window.click_label("Find an action or keys");
+    window.frame(vec![Event::Text("italic".into())]);
+    window.settle();
+    assert!(window.visible("Italic") && !window.visible("Bold") && !window.visible("Search and commands"));
+
+    // Change it: click its keys, then press the new ones.
+    window.click_label(&cmd_i.label());
+    assert!(window.visible("Press the new shortcut, or Esc to cancel."));
+    window.key(egui::Key::B, Modifiers::COMMAND);
+    assert_eq!(window.st.recording_shortcut, None);
+    assert_eq!(window.st.keymap.keys(italic), [cmd_b]);
+    assert!(window.st.settings_dirty);
+
+    // Find both actions by their keys: they now compete in the editor.
+    window.click_label("italic");
+    window.key(egui::Key::A, Modifiers::COMMAND);
+    window.frame(vec![Event::Text("cmd b".into())]);
+    window.settle();
+    assert!(window.visible("Bold") && window.visible("Italic"));
+    assert!(window.visible("2 shortcuts compete with another in the same place."));
+    let conflict = |other: &str| format!("{} is also used by {other}.", cmd_b.label());
+    assert!(window.visible(&conflict("Bold")) && window.visible(&conflict("Italic")));
+
+    // Take the keys away from Bold, which is left without a shortcut.
+    window.click_label("Remove from Bold");
+    assert_eq!(window.st.keymap.keys(bold), []);
+    assert!(!window.visible("Bold"), "Bold no longer has these keys");
+    assert!(!window.visible(&conflict("Bold")));
+
+    // Its own reset arrow brings Bold's default back; the conflict returns.
+    window.click_label("cmd b");
+    window.key(egui::Key::A, Modifiers::COMMAND);
+    window.frame(vec![Event::Text("bold".into())]);
+    window.settle();
+    assert!(window.visible("None"));
+    let reset = egui::Id::new(("settings.reset", "Bold"));
+    let arrow = window.ctx.read_response(reset).expect("a changed shortcut has a reset arrow");
+    window.click(arrow.rect.center());
+    assert_eq!(window.st.keymap.keys(bold), [cmd_b]);
+    assert!(window.visible(&conflict("Italic")));
+
+    // Keys that would type in the editor are refused with the reason; Esc cancels.
+    window.click_label(&cmd_b.label());
+    window.key(egui::Key::B, Modifiers::NONE);
+    let refused = if crate::shortcuts::MAC { "In the note editor, B types text. Add \u{2318} or Ctrl." } else { "In the note editor, B types text. Add Ctrl or Alt." };
+    assert!(window.visible(refused), "{:?}", window.labels);
+    assert!(window.st.recording_shortcut.is_some());
+    window.key(egui::Key::Escape, Modifiers::NONE);
+    assert_eq!(window.st.recording_shortcut, None);
+    assert!(window.st.show_settings, "Esc cancels typing a shortcut, not Settings");
+    assert_eq!(window.st.keymap.keys(bold), [cmd_b]);
+
+    // Restore everything at once.
+    window.click_label("Restore all defaults");
+    assert!(window.st.settings.shortcuts.is_empty());
+    assert_eq!(window.st.keymap.keys(italic), [cmd_i]);
+    assert!(window.st.save_all());
+    assert!(AppState::new(window.st.storage.clone()).settings.shortcuts.is_empty());
 }

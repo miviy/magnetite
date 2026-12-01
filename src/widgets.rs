@@ -7,7 +7,8 @@ use crate::model::{Priority, Task, TaskStore};
 use crate::theme::{self, Palette};
 
 /// Painted at the current display scale, with a larger keyboard and pointer target.
-pub fn sidebar_toggle(ui: &mut egui::Ui, shown: bool) -> egui::Response {
+/// `keys`: the focus mode shortcut as shown, or empty without one.
+pub fn sidebar_toggle(ui: &mut egui::Ui, shown: bool, keys: &str) -> egui::Response {
     let label = if shown { "Hide sidebar" } else { "Show sidebar" };
     let button = egui::Button::new("").frame_when_inactive(false).min_size(egui::vec2(28.0, 26.0));
     let response = ui.add(button);
@@ -18,7 +19,11 @@ pub fn sidebar_toggle(ui: &mut egui::Ui, shown: bool) -> egui::Response {
     let divider = icon.left() + 5.5;
     ui.painter().line_segment([egui::pos2(divider, icon.top() + 1.0), egui::pos2(divider, icon.bottom() - 1.0)], stroke);
     response.on_hover_ui(|ui| {
-        ui.label(format!("{label} ({})", crate::app::shortcut_text(ui.ctx(), "Shift+F")));
+        if keys.is_empty() {
+            ui.label(label);
+        } else {
+            ui.label(format!("{label} ({keys})"));
+        }
     })
 }
 

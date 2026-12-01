@@ -9,7 +9,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
-use eframe::egui::{self, Align, Color32, Key, KeyboardShortcut, Layout, Modifiers, RichText};
+use eframe::egui::{self, Align, Color32, Key, Layout, Modifiers, RichText};
 
 use crate::model::{self, Id, SortBy, ThemeChoice, ViewMode, LIST_COLORS};
 use crate::state::{AppState, Confirm, ConfirmAction, NameDialog, Section, Selection, Smart, ToastKind};
@@ -18,6 +18,7 @@ use crate::icons::{self, Icon};
 use crate::theme;
 use crate::views::{self, DragTask};
 use crate::customize::{LayoutItem, TaskNav};
+use crate::shortcuts::{Action, Active, Keymap, Scope, MAC};
 use crate::widgets::{self, NavMark};
 
 const TOAST_SECS: f32 = 4.5;
@@ -75,6 +76,8 @@ impl MagnetiteApp {
     pub fn new(cc: &eframe::CreationContext<'_>, root: PathBuf, integrated: bool) -> Self {
         let st = AppState::with_title_bar(Storage::new(root), integrated);
         let mut app = Self { st, applied_theme: None, applied_tooltips: None, applied_fonts: None, save_due: None, discard_on_exit: false, was_focused: true, keyboard_focus_last_frame: false };
+        // Zooming follows the customizable shortcuts instead of egui's fixed keys.
+        cc.egui_ctx.options_mut(|o| o.zoom_with_keyboard = false);
         app.sync_style(&cc.egui_ctx);
         app
     }
@@ -103,31 +106,50 @@ impl MagnetiteApp {
 
     fn handle_shortcuts(&mut self, ctx: &egui::Context) {
         let st = &mut self.st;
-        if st.confirm.is_some() || st.name_dialog.is_some() {
-            // The modal owns Enter, Escape and text editing shortcuts.
+        st.key_scopes = Active::default();
+        if st.confirm.is_some() || st.name_dialog.is_some() || st.recording_shortcut.is_some() {
+            // The modal owns Enter, Escape and text editing shortcuts, and a
+            // shortcut being typed in Settings gets every key press.
             return;
         }
-        let cmd = Modifiers::COMMAND;
-        let cmd_shift = Modifiers::COMMAND | Modifiers::SHIFT;
-        let sc = |m: Modifiers, k: Key| ctx.input_mut(|i| i.consume_shortcut(&KeyboardShortcut::new(m, k)));
-        if sc(cmd, Key::Comma) {
-            st.show_settings = !st.show_settings;
-            return;
+        let typing = ctx.memory(|m| m.focused().is_some());
+        let settings = st.show_settings;
+        let tasks = st.section == Section::Tasks && !settings;
+        let note = st.section == Section::Notes && st.open_note.is_some() && !settings;
+        st.key_scopes = Active {
+            window: true,
+            tasks,
+            task_list: tasks && !typing && !st.palette.open && !egui::Popup::is_any_open(ctx),
+            note,
+            // The editor reports its focus after drawing, so this is last frame's.
+            editor: note && st.editor.focused,
+            typing,
+        };
+        let active = st.key_scopes;
+        let (tasks_on, notes_on) = (st.settings.tasks_section, st.settings.notes_section);
+        let selected = st.selected_task.is_some();
+        // The rest belong to the task list, the note page and the editor,
+        // which take their own keys while they draw.
+        let wants = |a: Action| {
+            let section_on = match a.section() {
+                Some(Section::Tasks) => tasks_on,
+                Some(Section::Notes) => notes_on,
+                None => true,
+            };
+            section_on
+                && (!settings || a.works_in_settings())
+                && match a {
+                    Action::CompleteTask | Action::DeleteTask => selected,
+                    Action::UndoDelete => true,
+                    _ => matches!(a.scope(), Scope::Anywhere | Scope::Tasks),
+                }
+        };
+        while let Some(action) = ctx.input_mut(|i| st.keymap.take(i, active, wants)) {
+            if Self::run_shortcut(ctx, st, action) {
+                return;
+            }
         }
-        // Cmd+Shift+S is the editor's strikethrough, and consume_shortcut ignores
-        // extra Shift: take only S presses whose own modifiers lack Shift.
-        let save = ctx.input_mut(|i| {
-            let pos = i.events.iter().position(|e| {
-                matches!(e, egui::Event::Key { key: Key::S, pressed: true, modifiers, .. } if modifiers.command && !modifiers.shift && !modifiers.alt)
-            });
-            pos.map(|p| i.events.remove(p)).is_some()
-        });
-        if save && st.save_all() {
-            st.toast_ok("Saved");
-        }
-        if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::F1)) {
-            st.show_shortcuts = !st.show_shortcuts;
-        }
+
         if st.show_settings {
             if !self.keyboard_focus_last_frame && !egui::Popup::is_any_open(ctx)
                 && ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape)) {
@@ -139,84 +161,80 @@ impl MagnetiteApp {
             }
             return;
         }
-        // Most specific (more modifiers) first: consume_shortcut ignores extra
-        // Shift, so consume Cmd+Shift+N before Cmd+N even when Notes is off.
-        let (tasks_on, notes_on) = (st.settings.tasks_section, st.settings.notes_section);
-        if sc(cmd_shift, Key::N) && notes_on {
-            st.section = Section::Notes;
-            st.notes_ui.request_new_note = true;
-        }
-        if tasks_on && sc(cmd_shift, Key::T) {
-            st.section = Section::Tasks;
-        }
-        if notes_on && sc(cmd_shift, Key::E) {
-            st.section = Section::Notes;
-        }
-        if sc(cmd_shift, Key::F) {
-            st.focus_mode = !st.focus_mode;
-        }
-        // While typing in a note, Cmd+K belongs to the editor (insert link).
-        let editor_owns_k = st.section == Section::Notes && st.editor.focused;
-        let reading_shortcut = st.section == Section::Notes && ctx.input(|i| i.modifiers.shift);
-        if (!editor_owns_k && sc(cmd, Key::K)) || (!reading_shortcut && sc(cmd, Key::P)) {
-            st.palette.toggle();
-        }
-        if tasks_on && sc(cmd, Key::N) {
-            st.section = Section::Tasks;
-            st.focus_quick_add = true;
-        }
-        if st.section == Section::Tasks {
-            for (k, v) in [(Key::Num1, ViewMode::List), (Key::Num2, ViewMode::Kanban), (Key::Num3, ViewMode::Matrix), (Key::Num4, ViewMode::Calendar)] {
-                if sc(cmd, k) {
-                    st.settings.view = v;
-                    st.settings_dirty = true;
-                }
-            }
-        }
 
-        // Keys that only apply when no text field has focus.
-        let typing = ctx.memory(|m| m.focused().is_some());
-        if !typing {
-            // egui clears keyboard focus at the start of an Escape frame. Let
-            // the field that just lost focus finish or cancel its edit first.
-            if !self.keyboard_focus_last_frame && !egui::Popup::is_any_open(ctx)
-                && ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape)) {
-                if st.palette.open {
-                    st.palette.open = false;
-                } else if st.show_shortcuts {
-                    st.show_shortcuts = false;
-                } else if st.focus_mode {
-                    st.focus_mode = false;
-                } else {
-                    st.selected_task = None;
+        // egui clears keyboard focus at the start of an Escape frame. Let the
+        // field that just lost focus finish or cancel its edit first.
+        if !typing && !self.keyboard_focus_last_frame && !egui::Popup::is_any_open(ctx)
+            && ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape)) {
+            if st.palette.open {
+                st.palette.open = false;
+            } else if st.show_shortcuts {
+                st.show_shortcuts = false;
+            } else if st.focus_mode {
+                st.focus_mode = false;
+            } else {
+                st.selected_task = None;
+            }
+        }
+    }
+
+    /// Do what a shortcut asks. Returns true when the rest of this frame's
+    /// keys should wait (the Settings window opened or closed).
+    fn run_shortcut(ctx: &egui::Context, st: &mut AppState, action: Action) -> bool {
+        match action {
+            Action::Settings => {
+                st.show_settings = !st.show_settings;
+                return true;
+            }
+            Action::Save => {
+                if st.save_all() {
+                    st.toast_ok("Saved");
                 }
             }
-            if st.section == Section::Tasks {
+            Action::Help => st.show_shortcuts = !st.show_shortcuts,
+            Action::ZoomIn => egui::gui_zoom::zoom_in(ctx),
+            Action::ZoomOut => egui::gui_zoom::zoom_out(ctx),
+            Action::ZoomReset => ctx.set_zoom_factor(1.0),
+            Action::Search => st.palette.toggle(),
+            Action::NewTask => {
+                st.section = Section::Tasks;
+                st.focus_quick_add = true;
+            }
+            Action::NewNote => {
+                st.section = Section::Notes;
+                st.notes_ui.request_new_note = true;
+            }
+            Action::GoToTasks => st.section = Section::Tasks,
+            Action::GoToNotes => st.section = Section::Notes,
+            Action::FocusMode => st.focus_mode = !st.focus_mode,
+            Action::View(view) => {
+                st.settings.view = view;
+                st.settings_dirty = true;
+            }
+            Action::CompleteTask => {
                 if let Some(id) = st.selected_task {
-                    let del = ctx.input_mut(|i| {
-                        i.consume_key(Modifiers::NONE, Key::Delete) || i.consume_key(Modifiers::NONE, Key::Backspace)
-                    });
-                    if del {
-                        st.delete_task_with_undo(id);
-                    }
-                    if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Space)) && st.store.toggle_done(id) {
+                    if st.store.toggle_done(id) {
                         st.toast_ok("Recurring task: next occurrence scheduled");
                     }
                 }
-                if sc(cmd, Key::Z) {
-                    // Undo the most recent deletion still on screen.
-                    if let Some(pos) = st.toasts.iter().rposition(|t| t.undo_task.is_some()) {
-                        let t = st.toasts.remove(pos);
-                        if let Some(task) = t.undo_task {
-                            st.undo_delete(task);
-                        }
-                    }
-                }
-                if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Slash)) {
-                    st.palette.toggle();
+            }
+            Action::DeleteTask => {
+                if let Some(id) = st.selected_task {
+                    st.delete_task_with_undo(id);
                 }
             }
+            Action::UndoDelete => {
+                // Undo the most recent deletion still on screen.
+                if let Some(pos) = st.toasts.iter().rposition(|t| t.undo_task.is_some()) {
+                    let t = st.toasts.remove(pos);
+                    if let Some(task) = t.undo_task {
+                        st.undo_delete(task);
+                    }
+                }
+            }
+            _ => {}
         }
+        false
     }
 
     // ------------------------------------------------------------------
@@ -333,8 +351,8 @@ impl MagnetiteApp {
         if st.settings.tasks_section && st.settings.notes_section {
             let mut section = st.section;
             let sections = [
-                (Section::Tasks, "Tasks", format!("Tasks  {}", shortcut_text(ui.ctx(), "Shift+T"))),
-                (Section::Notes, "Notes", format!("Notes  {}", shortcut_text(ui.ctx(), "Shift+E"))),
+                (Section::Tasks, "Tasks", st.keymap.tip("Tasks", Action::GoToTasks)),
+                (Section::Notes, "Notes", st.keymap.tip("Notes", Action::GoToNotes)),
             ];
             if widgets::segmented(ui, &mut section, &sections, true) {
                 st.section = section;
@@ -627,11 +645,12 @@ impl MagnetiteApp {
         let size = egui::vec2(ui.available_width(), ui.available_height().max(26.0));
         ui.allocate_ui_with_layout(size, Layout::left_to_right(Align::Center), |ui| {
             ui.add_space(4.0 + inset);
-            if crate::widgets::sidebar_toggle(ui, !st.focus_mode).clicked() {
+            if crate::widgets::sidebar_toggle(ui, !st.focus_mode, &st.keymap.hint(Action::FocusMode)).clicked() {
                 st.focus_mode = !st.focus_mode;
             }
             let search_w = if compact { 96.0 } else { (ui.available_width() * 0.38).clamp(160.0, 420.0) };
-            let search = search_button(ui, search_w, compact, (st.settings.tasks_section, st.settings.notes_section));
+            let search_keys = st.keymap.hint(Action::Search);
+            let search = search_button(ui, search_w, compact, (st.settings.tasks_section, st.settings.notes_section), &search_keys);
             if search.clicked() {
                 st.palette.toggle();
             }
@@ -641,10 +660,10 @@ impl MagnetiteApp {
                     ui.add_space(6.0);
                 }
                 ui.spacing_mut().item_spacing.x = 2.0;
-                if icons::button(ui, Icon::Gear, st.show_settings, &format!("Settings  {}", shortcut_text(ui.ctx(), ","))).clicked() {
+                if icons::button(ui, Icon::Gear, st.show_settings, &st.keymap.tip("Settings", Action::Settings)).clicked() {
                     st.show_settings = !st.show_settings;
                 }
-                if icons::button(ui, Icon::Keyboard, st.show_shortcuts, "Keyboard shortcuts  F1").clicked() {
+                if icons::button(ui, Icon::Keyboard, st.show_shortcuts, &st.keymap.tip("Keyboard shortcuts", Action::Help)).clicked() {
                     st.show_shortcuts = !st.show_shortcuts;
                 }
                 icons::separator(ui);
@@ -694,8 +713,7 @@ impl MagnetiteApp {
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     let views: Vec<(ViewMode, &str, String)> = ViewMode::ALL
                         .iter()
-                        .zip(1..)
-                        .map(|(v, n)| (*v, v.label(), format!("{} view  {}", v.label(), shortcut_text(ui.ctx(), &n.to_string()))))
+                        .map(|v| (*v, v.label(), st.keymap.tip(&format!("{} view", v.label()), Action::View(*v))))
                         .collect();
                     if widgets::segmented(ui, &mut st.settings.view, &views, false) {
                         st.settings_dirty = true;
@@ -915,13 +933,17 @@ impl MagnetiteApp {
 
         if st.show_shortcuts {
             let mut open = true;
+            let mut customize = false;
             egui::Window::new("Keyboard shortcuts")
                 .open(&mut open)
                 .collapsible(false)
                 .resizable(false)
                 .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
-                .show(ctx, shortcuts_help);
-            st.show_shortcuts = open;
+                .show(ctx, |ui| customize = shortcuts_help(ui, &st.keymap, &st.settings));
+            st.show_shortcuts = open && !customize;
+            if customize {
+                crate::settings_ui::open_tab(st, crate::settings_ui::SettingsTab::Shortcuts);
+            }
         }
     }
 
@@ -1036,7 +1058,7 @@ impl eframe::App for MagnetiteApp {
         self.st.today = model::today();
         self.st.now = model::now();
 
-        // Keep settings.zoom in sync with built-in Cmd +/- zooming.
+        // Keep settings.zoom in sync with zooming by keyboard.
         let z = ctx.zoom_factor();
         if (z - self.st.settings.zoom).abs() > 0.001 && self.applied_theme.is_some_and(|a| a.2 == (self.st.settings.zoom * 100.0).round() as u32) {
             self.st.settings.zoom = z;
@@ -1044,6 +1066,8 @@ impl eframe::App for MagnetiteApp {
             self.applied_theme = self.applied_theme.map(|(t, a, _)| (t, a, (z * 100.0).round() as u32));
         }
         self.sync_style(&ctx);
+        self.st.sync_keymap();
+        crate::settings_ui::capture_shortcut(&ctx, &mut self.st);
         self.handle_shortcuts(&ctx);
         self.st.validate_section();
         self.st.validate_selection();
@@ -1090,7 +1114,8 @@ impl eframe::App for MagnetiteApp {
 
 /// The top bar's search entry: looks like a field, opens the command palette.
 /// `sections`: whether Tasks and Notes are on, so the hint names only what it searches.
-fn search_button(ui: &mut egui::Ui, width: f32, compact: bool, sections: (bool, bool)) -> egui::Response {
+/// `keys`: the search shortcut as shown, or empty without one.
+fn search_button(ui: &mut egui::Ui, width: f32, compact: bool, sections: (bool, bool), keys: &str) -> egui::Response {
     let (rect, resp) = ui.allocate_exact_size(egui::vec2(width, 26.0), egui::Sense::click());
     resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, ui.is_enabled(), "Search"));
     if ui.is_rect_visible(rect) {
@@ -1108,12 +1133,11 @@ fn search_button(ui: &mut egui::Ui, width: f32, compact: bool, sections: (bool, 
         };
         let font = egui::FontId::proportional(13.5);
         ui.painter().text(egui::pos2(rect.left() + 28.0, rect.center().y), egui::Align2::LEFT_CENTER, hint, font, weak);
-        if !compact {
-            let keys = shortcut_text(ui.ctx(), "K");
+        if !compact && !keys.is_empty() {
             ui.painter().text(egui::pos2(rect.right() - 9.0, rect.center().y), egui::Align2::RIGHT_CENTER, keys, egui::FontId::proportional(12.0), weak);
         }
     }
-    resp.on_hover_text(format!("Search  {}", shortcut_text(ui.ctx(), "K")))
+    resp.on_hover_text(if keys.is_empty() { "Search".to_owned() } else { format!("Search  {keys}") })
 }
 
 /// Whether everything is on disk: a quiet check mark, or "Saving…" while a
@@ -1164,46 +1188,60 @@ fn fit_text(ui: &egui::Ui, s: &str, max_w: f32, font: egui::FontId) -> String {
     chars[..lo].iter().collect::<String>() + "…"
 }
 
-/// "Ctrl+K" or "⌘K" depending on platform.
-pub fn shortcut_text(ctx: &egui::Context, key: &str) -> String {
-    if ctx.os() == egui::os::OperatingSystem::Mac { format!("⌘{key}") } else { format!("Ctrl+{key}") }
-}
-
-fn shortcuts_help(ui: &mut egui::Ui) {
-    let m = if ui.ctx().os() == egui::os::OperatingSystem::Mac { "⌘" } else { "Ctrl+" };
-    let rows: &[(&str, String)] = &[
-        ("Search / command palette", format!("{m}K  or  /")),
-        ("New task (quick add)", format!("{m}N")),
-        ("New note", format!("{m}Shift+N")),
-        ("Go to Tasks / Notes", format!("{m}Shift+T  /  {m}Shift+E")),
-        ("List / Board / Matrix / Calendar", format!("{m}1 … {m}4")),
-        ("Save now", format!("{m}S")),
-        ("Settings", format!("{m},")),
-        ("Focus mode (hide sidebar)", format!("{m}Shift+F")),
-        ("Zoom in / out / reset", format!("{m}+  {m}-  {m}0")),
-        ("Complete selected task", "Space".into()),
-        ("Delete selected task", "Delete".into()),
-        ("Undo delete", format!("{m}Z")),
-        ("Close / deselect", "Esc".into()),
-        ("Note editor", String::new()),
-        ("Bold / Italic / Strikethrough", format!("{m}B  /  {m}I  /  {m}Shift+S")),
-        ("Inline code / Link", format!("{m}E  /  {m}K (in editor)")),
-        ("Heading 1–6 / Normal text", format!("{m}Alt+1…6  /  {m}Alt+0")),
-        ("Bulleted / numbered / checklist", format!("{m}Shift+8  /  {m}Shift+7  /  {m}Shift+9")),
-        ("Find in note", format!("{m}F")),
-        ("Toggle reading view", format!("{m}Shift+P")),
-    ];
-    egui::Grid::new("shortcuts").num_columns(2).spacing([24.0, 6.0]).striped(true).show(ui, |ui| {
-        for (a, b) in rows {
-            if b.is_empty() {
-                ui.label(RichText::new(*a).strong());
-            } else {
-                ui.label(*a);
+/// The Keyboard shortcuts window: the shortcuts in effect, grouped by where
+/// they work. Returns true when the person asked to change them.
+fn shortcuts_help(ui: &mut egui::Ui, keymap: &Keymap, s: &model::Settings) -> bool {
+    let on = |a: &Action| match a.section() {
+        Some(Section::Tasks) => s.tasks_section,
+        Some(Section::Notes) => s.notes_section,
+        None => true,
+    };
+    let group = |ui: &mut egui::Ui, scope: Scope| {
+        let mut rows: Vec<(&str, String)> = Action::ALL
+            .iter()
+            .filter(|a| a.scope() == scope && on(a))
+            .filter_map(|a| {
+                let keys = keymap.all_hints(*a, "  or  ");
+                (!keys.is_empty()).then(|| (a.label(), keys))
+            })
+            .collect();
+        // Keys that can't be changed.
+        match scope {
+            Scope::Anywhere => rows.push(("Close, cancel or deselect", "Esc".into())),
+            Scope::Editor if s.notes_section => rows.push(("Indent / outdent list item", "Tab  /  Shift+Tab".into())),
+            _ => {}
+        }
+        if rows.is_empty() {
+            return;
+        }
+        ui.label(RichText::new(scope.label()).font(theme::bold(14.0)));
+        // One minimum width keeps the keys of every group in one column.
+        egui::Grid::new(("shortcuts", scope)).num_columns(2).min_col_width(172.0).spacing([24.0, 5.0]).striped(true).show(ui, |ui| {
+            for (label, keys) in rows {
+                ui.label(label);
+                ui.label(RichText::new(keys).monospace());
+                ui.end_row();
             }
-            ui.label(RichText::new(b).monospace());
-            ui.end_row();
+        });
+        ui.add_space(10.0);
+    };
+    let max_h = (ui.ctx().content_rect().height() - 160.0).max(160.0);
+    egui::ScrollArea::vertical().max_height(max_h).auto_shrink([true, true]).show(ui, |ui| {
+        if ui.ctx().content_rect().width() >= 900.0 {
+            ui.horizontal_top(|ui| {
+                ui.vertical(|ui| [Scope::Anywhere, Scope::Tasks, Scope::TaskList].into_iter().for_each(|sc| group(ui, sc)));
+                ui.add_space(28.0);
+                ui.vertical(|ui| [Scope::Note, Scope::Editor].into_iter().for_each(|sc| group(ui, sc)));
+            });
+        } else {
+            Scope::ALL.into_iter().for_each(|sc| group(ui, sc));
         }
     });
+    ui.separator();
+    let modified = if MAC { "\u{2318}, Ctrl or Option" } else { "Ctrl or Alt" };
+    ui.label(RichText::new(format!("Keys without {modified} work when no text field has focus.")).small().color(ui.visuals().weak_text_color()));
+    ui.add_space(2.0);
+    ui.button("Customize shortcuts\u{2026}").on_hover_text("Settings > Shortcuts").clicked()
 }
 
 #[cfg(test)]
@@ -1625,6 +1663,101 @@ mod entry_tests {
         w.frame(vec![]);
         assert!(!visible(&w, "\u{23f0} Reminders (7)"));
         assert!(w.app.st.reminder_alerts.contains(&id), "and waits for Tasks to return");
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    impl Window {
+        fn click(&mut self, text: &str) {
+            let at = super::layout_tests::label_center(self.last.as_ref().unwrap(), text);
+            let button = |pressed| Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: Modifiers::NONE };
+            self.frame(vec![Event::PointerMoved(at)]);
+            self.frame(vec![button(true)]);
+            self.frame(vec![button(false)]);
+            self.frame(vec![]);
+        }
+    }
+
+    #[test]
+    fn a_changed_shortcut_works_in_the_window_and_after_a_restart() {
+        use crate::shortcuts::Chord;
+        let root = std::env::temp_dir().join(format!("magnetite-custom-shortcut-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let quick_add = Id::new("tempo.quick_add");
+        let (old, new) = (Chord::parse("Cmd+N").unwrap(), Chord::parse("Cmd+Alt+T").unwrap());
+        let mut w = Window::open(&root);
+        w.frame(vec![]);
+        w.frame(vec![]);
+        assert!(visible(&w, &format!("Press {} to add a task", old.label())));
+
+        // Settings > Shortcuts: click New task's keys and press the new ones.
+        w.key(Key::Comma, Modifiers::COMMAND);
+        w.frame(vec![]);
+        w.click("Shortcuts");
+        w.click(&old.label());
+        assert!(w.app.st.recording_shortcut.is_some());
+        w.key(Key::T, Modifiers::COMMAND | Modifiers::ALT);
+        assert!(w.app.st.recording_shortcut.is_none());
+        assert_eq!(w.app.st.keymap.keys(Action::NewTask), [new]);
+        assert!(visible(&w, &new.label()));
+        w.key(Key::Comma, Modifiers::COMMAND);
+        assert!(!w.app.st.show_settings);
+
+        // The old keys do nothing now; the new ones focus quick add.
+        w.key(Key::N, Modifiers::COMMAND);
+        assert!(!w.ctx.memory(|m| m.has_focus(quick_add)));
+        assert!(visible(&w, &format!("Press {} to add a task", new.label())), "hints follow the change");
+        w.key(Key::F1, Modifiers::NONE);
+        w.frame(vec![]);
+        assert!(visible(&w, "Keyboard shortcuts") && visible(&w, &new.label()) && !visible(&w, &old.label()));
+        w.key(Key::F1, Modifiers::NONE);
+        w.key(Key::T, Modifiers::COMMAND | Modifiers::ALT);
+        assert!(w.ctx.memory(|m| m.has_focus(quick_add)));
+
+        // Saved, and still in effect after reopening.
+        std::thread::sleep(TASK_SAVE_DEBOUNCE + Duration::from_millis(150));
+        w.frame(vec![]);
+        let saved = std::fs::read_to_string(root.join("settings.json")).unwrap();
+        assert!(saved.contains("\"new_task\"") && saved.contains("Cmd+Alt+T"), "{saved}");
+        drop(w);
+        let mut w = Window::open(&root);
+        w.frame(vec![]);
+        w.frame(vec![]);
+        w.key(Key::N, Modifiers::COMMAND);
+        assert!(!w.ctx.memory(|m| m.has_focus(quick_add)));
+        w.key(Key::T, Modifiers::COMMAND | Modifiers::ALT);
+        assert!(w.ctx.memory(|m| m.has_focus(quick_add)), "the changed shortcut survives a restart");
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn the_same_keys_search_the_app_and_link_in_the_editor_and_follow_changes() {
+        let root = std::env::temp_dir().join(format!("magnetite-shared-keys-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let mut w = Window::open(&root);
+        w.frame(vec![]);
+        w.frame(vec![]);
+        // While typing in a note, Cmd/Ctrl+K inserts a link.
+        w.key(Key::N, Modifiers::COMMAND | Modifiers::SHIFT);
+        w.frame(vec![Event::Text("Lecture ".into())]);
+        w.key(Key::K, Modifiers::COMMAND);
+        assert_eq!(w.app.st.open_note.as_ref().unwrap().text, "Lecture [](url)");
+        assert!(!w.app.st.palette.open);
+        // Elsewhere it searches.
+        w.key(Key::T, Modifiers::COMMAND | Modifiers::SHIFT);
+        w.key(Key::K, Modifiers::COMMAND);
+        assert!(w.app.st.palette.open);
+        w.key(Key::K, Modifiers::COMMAND);
+        assert!(!w.app.st.palette.open);
+
+        // Move Insert link to Cmd/Ctrl+L: then Cmd/Ctrl+K searches even while typing.
+        w.app.st.settings.shortcuts.insert("insert_link".into(), vec!["Cmd+L".into()]);
+        w.key(Key::N, Modifiers::COMMAND | Modifiers::SHIFT);
+        w.frame(vec![Event::Text("Lab ".into())]);
+        w.key(Key::L, Modifiers::COMMAND);
+        assert_eq!(w.app.st.open_note.as_ref().unwrap().text, "Lab [](url)");
+        w.key(Key::K, Modifiers::COMMAND);
+        assert!(w.app.st.palette.open);
+        assert_eq!(w.app.st.open_note.as_ref().unwrap().text, "Lab [](url)");
         std::fs::remove_dir_all(root).unwrap();
     }
 

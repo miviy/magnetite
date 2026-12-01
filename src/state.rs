@@ -131,6 +131,12 @@ pub struct AppState {
     /// When reminders paused because Tasks was turned off. Reminders that came
     /// due since then alert normally when Tasks returns, however long ago.
     pub reminders_paused_since: Option<NaiveDateTime>,
+    /// The keyboard shortcuts in effect, built from `settings.shortcuts`.
+    pub keymap: crate::shortcuts::Keymap,
+    /// Where shortcuts work this frame (set by the window before drawing).
+    pub key_scopes: crate::shortcuts::Active,
+    /// A shortcut being typed in Settings; all key presses go to it.
+    pub recording_shortcut: Option<crate::shortcuts::Recording>,
 }
 
 impl AppState {
@@ -156,6 +162,7 @@ impl AppState {
             store.tasks.sort_by_key(|t| t.id);
         }
         let settings_tasks_section = settings.tasks_section;
+        let keymap = crate::shortcuts::Keymap::new(&settings.shortcuts);
         let mut notes = NoteStore::new(storage.notes_root());
         notes.scan();
         Self {
@@ -188,6 +195,16 @@ impl AppState {
             last_save: Instant::now(),
             integrated_title_bar,
             reminders_paused_since: None,
+            keymap,
+            key_scopes: Default::default(),
+            recording_shortcut: None,
+        }
+    }
+
+    /// Rebuild the shortcuts after `settings.shortcuts` changed.
+    pub fn sync_keymap(&mut self) {
+        if !self.keymap.is_for(&self.settings.shortcuts) {
+            self.keymap = crate::shortcuts::Keymap::new(&self.settings.shortcuts);
         }
     }
 
