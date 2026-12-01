@@ -850,6 +850,10 @@ fn start_rename(ctx: &egui::Context, st: &AppState, ls: &mut ListState, id: Id) 
     ls.rename = Some(Rename { id, text: t.title.clone(), focus_pending: true, waited: 0 });
 }
 
+pub fn is_renaming(ctx: &egui::Context) -> bool {
+    ctx.data(|d| d.get_temp::<ListState>(egui::Id::new(STATE_ID))).is_some_and(|ls| ls.rename.is_some())
+}
+
 /// A view switch or window close can remove the field before it receives a blur event.
 pub fn finish_pending_rename(ctx: &egui::Context, st: &mut AppState) {
     let rename = ctx.data_mut(|d| d.get_temp_mut_or_default::<ListState>(egui::Id::new(STATE_ID)).rename.take());

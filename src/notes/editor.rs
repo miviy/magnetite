@@ -37,6 +37,7 @@ pub struct EditorState {
     deferred_input: Vec<egui::Event>,
     /// Reading mode was requested while typed input was still queued.
     toggle_after_input: bool,
+    rename_after_input: bool,
     /// A toolbar command picked in the note bar, applied by `show`.
     pending: Option<Action>,
     /// Scroll to the top on the next frame shown in writing / reading mode.
@@ -189,6 +190,7 @@ pub(super) fn status_line<'a>(note: &OpenNote, ed: &'a mut EditorState) -> &'a s
 pub struct EditorOutput {
     pub changed: bool,
     pub open_link: Option<String>,
+    pub rename: bool,
 }
 
 fn cursors(selection: &Range<usize>) -> CCursorRange {
@@ -272,6 +274,7 @@ fn may_change_text_or_selection(event: &egui::Event) -> bool {
             | Event::Text(_)
             | Event::Paste(_)
             | Event::Cut
+            | Event::Ime(_)
             | Event::PointerButton { pressed: true, .. }
     )
 }
@@ -324,6 +327,7 @@ pub fn show(
     settings: &Settings,
     keymap: &Keymap,
     active: Active,
+    palette_open: bool,
 ) -> EditorOutput {
     let id = ui.make_persistent_id("markdown_body");
     if ed.reset_widget {
@@ -354,18 +358,23 @@ pub fn show(
             scroll_to = ed.jump.take();
         }
     }
+    if !ed.reading && ed.find.open && consume(ui, Modifiers::NONE, Key::Escape) {
+        ed.find.open = false;
+        ed.focus_body = true;
+    }
+    if body_focused && !ed.reading {
+        order_editor_input(ui, &mut ed.deferred_input, keymap);
+    }
+    // A rename queued behind an edit is replayed through order_editor_input
+    // before the title can take focus away from the body.
+    if ui.input_mut(|i| keymap.take(i, active, |a| a == Shortcut::RenameNote)).is_some() {
+        ed.rename_after_input = true;
+    }
     let style = Style::from_ui(ui, settings);
     if !ed.reading {
-        if ed.find.open && consume(ui, Modifiers::NONE, Key::Escape) {
-            ed.find.open = false;
-            ed.focus_body = true;
-        }
         // A toolbar command never applies to provisional IME text.
         let mut action = ed.pending.take().filter(|_| !ed.composing);
-        if body_focused {
-            order_editor_input(ui, &mut ed.deferred_input, keymap);
-        }
-        if ui.input_mut(|i| keymap.take(i, active, |a| a == Shortcut::FindInNote)).is_some() {
+        if !palette_open && ui.input_mut(|i| keymap.take(i, active, |a| a == Shortcut::FindInNote)).is_some() {
             ed.find.start();
         }
         if body_focused {
@@ -570,6 +579,9 @@ pub fn show(
         toggle_mode(ed);
         ui.ctx().request_repaint();
     }
+    if ed.deferred_input.is_empty() && !ed.composing {
+        output.rename = std::mem::take(&mut ed.rename_after_input);
+    }
     output
 }
 
@@ -638,7 +650,7 @@ mod tests {
             let _ = self.ctx.run_ui(input, |ui| {
                 egui::CentralPanel::default().show(ui, |ui| {
                     let active = Active { window: true, note: true, ..Default::default() };
-                    show(ui, &mut self.note, &mut self.editor, &self.settings, &self.keymap, active);
+                    show(ui, &mut self.note, &mut self.editor, &self.settings, &self.keymap, active, false);
                 });
             });
         }

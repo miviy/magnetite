@@ -1176,11 +1176,6 @@ fn note_page(ui: &mut egui::Ui, st: &mut AppState) {
     let pal = theme::palette(ui, &st.settings);
     let mut actions: Vec<Action> = Vec::new();
 
-    // Rename the open note (F2 unless changed).
-    if ui.input_mut(|i| st.keymap.take(i, st.key_scopes, |a| a == Shortcut::RenameNote)).is_some() {
-        st.notes_ui.title_focus = TitleFocus::SelectAll;
-    }
-
     let status_rect = egui::Panel::bottom("note_footer")
         .resizable(false)
         .frame(egui::Frame::NONE.inner_margin(Margin { left: 0, right: 0, top: 4, bottom: 0 }))
@@ -1209,7 +1204,11 @@ fn note_page(ui: &mut egui::Ui, st: &mut AppState) {
     }
 
     if let Some(note) = st.open_note.as_mut() {
-        let out = editor::show(ui, note, &mut st.editor, &st.settings, &st.keymap, st.key_scopes);
+        let out = editor::show(ui, note, &mut st.editor, &st.settings, &st.keymap, st.key_scopes, st.palette.open);
+        if out.rename {
+            st.notes_ui.title_focus = TitleFocus::SelectAll;
+            ui.ctx().request_repaint();
+        }
         if out.changed {
             note.last_edit = Some(Instant::now());
             st.notes_ui.outline.stale = true;

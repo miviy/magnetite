@@ -204,6 +204,9 @@ fn action_row(ui: &mut Ui, s: &mut Settings, keymap: &Keymap, recording: &mut Op
                         if ui.small_button(format!("Remove from {}", other.label())).clicked() {
                             let rest: Vec<Chord> = keymap.keys(other).iter().copied().filter(|k| *k != chord).collect();
                             shortcuts::set_keys(&mut s.shortcuts, other, &rest);
+                            if recording.as_ref().is_some_and(|r| r.action == other) {
+                                *recording = None;
+                            }
                         }
                     });
                 }

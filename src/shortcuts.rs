@@ -186,7 +186,7 @@ impl Chord {
         !(m.cmd || m.ctrl || (m.alt && !MAC) || is_function_key(self.key))
     }
 
-    /// Lowercase spellings to search by, without spaces or plus signs.
+    /// Lowercase spellings to search by, without spaces or chord separators.
     fn search_forms(self) -> [String; 2] {
         let m = self.mods;
         let key = key_label(self.key).to_lowercase();
@@ -235,7 +235,7 @@ fn key_label(key: Key) -> &'static str {
 }
 
 /// Lowercase, with ⌘/⌥/⇧ and long modifier names in their short form and
-/// without spaces or plus signs, so "Cmd + K", "⌘K" and "command k" agree.
+/// without spaces or chord separators, so "Cmd + K", "⌘K" and "command k" agree.
 pub fn normalize_query(text: &str) -> String {
     let mut s = text.to_lowercase();
     for (from, to) in [
@@ -251,7 +251,13 @@ pub fn normalize_query(text: &str) -> String {
     if !MAC {
         s = s.replace("cmd", "ctrl");
     }
-    s.retain(|c| !c.is_whitespace() && c != '+');
+    s.retain(|c| !c.is_whitespace());
+    // A trailing plus is the key itself; any earlier plus separates parts.
+    let plus_key = s.ends_with('+');
+    s.retain(|c| c != '+');
+    if plus_key {
+        s.push('+');
+    }
     s
 }
 
@@ -698,7 +704,7 @@ pub fn refusal(chord: Chord, scope: Scope) -> Option<String> {
     let reason = match chord.key {
         Key::Escape => "Esc closes and cancels, so it can't be a shortcut.".to_owned(),
         Key::Tab if !(m.cmd || m.ctrl || m.alt) => "Tab moves between controls and indents list items.".to_owned(),
-        Key::X | Key::C | Key::V if m.cmd && !m.ctrl => format!("{label} cuts, copies or pastes."),
+        Key::X | Key::C | Key::V if m.cmd => format!("{label} cuts, copies or pastes."),
         Key::Q if m.cmd && !m.ctrl => format!("{label} quits Magnetite."),
         Key::H if MAC && m.cmd && !m.ctrl && !m.shift => format!("{label} hides apps in macOS."),
         Key::Space if MAC && m.cmd => format!("{label} belongs to macOS."),
@@ -727,6 +733,8 @@ pub struct Active {
     pub window: bool,
     pub tasks: bool,
     pub task_list: bool,
+    /// App task actions also work in the other task views.
+    pub task_actions: bool,
     pub note: bool,
     pub editor: bool,
     /// A text field or other control has keyboard focus.
@@ -734,12 +742,13 @@ pub struct Active {
 }
 
 impl Active {
-    fn has(self, scope: Scope) -> bool {
+    fn has(self, action: Action) -> bool {
         self.window
-            && match scope {
+            && match action.scope() {
                 Scope::Anywhere => true,
                 Scope::Tasks => self.tasks,
-                Scope::TaskList => self.task_list,
+                Scope::TaskList => self.task_list || (self.task_actions
+                    && matches!(action, Action::CompleteTask | Action::DeleteTask | Action::UndoDelete)),
                 Scope::Note => self.note,
                 Scope::Editor => self.editor,
             }
@@ -769,7 +778,11 @@ impl Keymap {
                 let keys = match saved.get(action.id()) {
                     Some(names) => {
                         let mut keys: Vec<Chord> = Vec::with_capacity(names.len());
-                        for chord in names.iter().filter_map(|n| Chord::parse(n)) {
+                        let mut parsed = names.iter().filter_map(|n| Chord::parse(n)).peekable();
+                        if !names.is_empty() && parsed.peek().is_none() {
+                            return (action, action.defaults().to_vec());
+                        }
+                        for chord in parsed {
                             if !keys.contains(&chord) && refusal(chord, action.scope()).is_none() {
                                 keys.push(chord);
                             }
@@ -821,7 +834,7 @@ impl Keymap {
         let mut best: Option<Action> = None;
         for (action, keys) in &self.keys {
             let scope = action.scope();
-            if !active.has(scope) || !keys.contains(&chord) {
+            if !active.has(*action) || !keys.contains(&chord) {
                 continue;
             }
             if best.is_none_or(|b| scope.depth() > b.scope().depth()) {
@@ -895,7 +908,12 @@ impl Keymap {
 /// right after the key, and a field the shortcut focuses would receive it.
 pub fn remove_press(events: &mut Vec<egui::Event>, index: usize) {
     let types_text = matches!(events.get(index), Some(egui::Event::Key { key, modifiers, .. })
-        if Chord::from_event(*key, *modifiers).is_some_and(Chord::types_text));
+        if Chord::from_event(*key, *modifiers).is_some_and(|chord| {
+            // egui-winit can emit text for Alt on any platform. Non-Mac Alt
+            // bindings still work in fields, so discard their text here.
+            let m = chord.mods;
+            chord.types_text() || (m.alt && !m.cmd && !m.ctrl)
+        }));
     events.remove(index);
     if !types_text {
         return;
@@ -992,6 +1010,8 @@ mod tests {
             assert_eq!(Chord::parse(bad), None, "{bad:?}");
         }
         let mut saved = BTreeMap::new();
+        saved.insert("new_note".to_owned(), vec!["Cmd+Sparkles".to_owned()]);
+        assert_eq!(Keymap::new(&saved).keys(Action::NewNote), Action::NewNote.defaults());
         saved.insert("new_note".to_owned(), vec!["Cmd+Sparkles".to_owned(), "F6".to_owned(), "F6".to_owned()]);
         saved.insert("from_a_newer_version".to_owned(), vec!["F7".to_owned()]);
         let keymap = Keymap::new(&saved);
@@ -1101,6 +1121,11 @@ mod tests {
         assert!(refusal(chord("Escape"), Scope::Anywhere).is_some());
         assert!(refusal(chord("Tab"), Scope::TaskList).is_some());
         assert!(refusal(chord("Cmd+C"), Scope::TaskList).is_some());
+        assert!(refusal(chord("Cmd+Ctrl+C"), editor).is_some());
+        assert!(refusal(chord("Cmd+Alt+V"), editor).is_some());
+        if MAC {
+            assert_eq!(refusal(chord("Ctrl+C"), editor), None);
+        }
         assert!(refusal(chord("Cmd+Q"), Scope::Anywhere).is_some());
         assert!(refusal(chord("Cmd+A"), Scope::Anywhere).is_some());
         assert!(refusal(chord("Cmd+Z"), Scope::Editor).is_some());
@@ -1120,6 +1145,12 @@ mod tests {
         let by_keys = keymap.search(if MAC { "\u{2318}K" } else { "ctrl + k" });
         assert_eq!(by_keys, [Action::Search, Action::Format(Tool::Link)]);
         assert_eq!(keymap.search("cmd shift n"), [Action::NewNote]);
+        assert_eq!(keymap.search("Cmd+K"), keymap.search("Cmd K"));
+        assert_eq!(keymap.search("+"), [Action::ZoomIn]);
+        assert_eq!(keymap.search("\u{2318}+"), [Action::ZoomIn]);
+        let mut saved = BTreeMap::new();
+        set_keys(&mut saved, Action::ZoomIn, &[chord("Ctrl+Plus")]);
+        assert_eq!(Keymap::new(&saved).search("Ctrl++"), [Action::ZoomIn]);
         assert_eq!(keymap.search(""), Action::ALL);
     }
 
@@ -1143,6 +1174,14 @@ mod tests {
         input.events = vec![press(Key::N, Modifiers::NONE, false), egui::Event::Text("n".into()), press(Key::A, Modifiers::NONE, false), egui::Event::Text("a".into())];
         assert_eq!(keymap.take(&mut input, idle, |_| true), Some(Action::NewNote));
         assert_eq!(input.events, [press(Key::A, Modifiers::NONE, false), egui::Event::Text("a".into())]);
+        if !MAC {
+            set_keys(&mut saved, Action::NewNote, &[chord("Alt+N")]);
+            let keymap = Keymap::new(&saved);
+            let mut input = egui::InputState::default();
+            input.events = vec![press(Key::N, Modifiers::ALT, false), egui::Event::Text("n".into())];
+            assert_eq!(keymap.take(&mut input, typing(), |_| true), Some(Action::NewNote));
+            assert!(input.events.is_empty());
+        }
         // A shortcut with Cmd types nothing, so the next text stays.
         let mut input = egui::InputState::default();
         input.events = vec![press(Key::N, Modifiers::COMMAND, false), egui::Event::Text("x".into())];

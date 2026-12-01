@@ -104,7 +104,7 @@ impl MagnetiteApp {
     // Shortcuts
     // ------------------------------------------------------------------
 
-    fn handle_shortcuts(&mut self, ctx: &egui::Context) {
+    fn handle_shortcuts(&mut self, ctx: &egui::Context, width: f32) {
         let st = &mut self.st;
         st.key_scopes = Active::default();
         if st.confirm.is_some() || st.name_dialog.is_some() || st.recording_shortcut.is_some() {
@@ -112,42 +112,52 @@ impl MagnetiteApp {
             // shortcut being typed in Settings gets every key press.
             return;
         }
-        let typing = ctx.memory(|m| m.focused().is_some());
-        let settings = st.show_settings;
-        let tasks = st.section == Section::Tasks && !settings;
-        let note = st.section == Section::Notes && st.open_note.is_some() && !settings;
-        st.key_scopes = Active {
-            window: true,
-            tasks,
-            task_list: tasks && !typing && !st.palette.open && !egui::Popup::is_any_open(ctx),
-            note,
-            // The editor reports its focus after drawing, so this is last frame's.
-            editor: note && st.editor.focused,
-            typing,
-        };
-        let active = st.key_scopes;
-        let (tasks_on, notes_on) = (st.settings.tasks_section, st.settings.notes_section);
-        let selected = st.selected_task.is_some();
-        // The rest belong to the task list, the note page and the editor,
-        // which take their own keys while they draw.
-        let wants = |a: Action| {
-            let section_on = match a.section() {
-                Some(Section::Tasks) => tasks_on,
-                Some(Section::Notes) => notes_on,
-                None => true,
+        let initial_zoom = ctx.zoom_factor();
+        let mut zoom = initial_zoom;
+        let settings_changed = loop {
+            let settings = st.show_settings;
+            let tasks = st.section == Section::Tasks && st.settings.tasks_section && !settings;
+            let note = st.section == Section::Notes && st.settings.notes_section && st.open_note.is_some() && !settings;
+            let typing = ctx.memory(|m| m.focused().is_some()) || (tasks && st.focus_quick_add);
+            let task_actions = tasks && !typing && !st.palette.open && !egui::Popup::is_any_open(ctx);
+            st.key_scopes = Active {
+                window: true,
+                tasks,
+                task_actions,
+                task_list: task_actions && st.settings.view == ViewMode::List
+                    && Self::task_list_visible(ctx, st, width) && !views::list::is_renaming(ctx),
+                note,
+                // The editor reports its focus after drawing, so this is last frame's.
+                editor: note && st.editor.focused,
+                typing,
             };
-            section_on
-                && (!settings || a.works_in_settings())
-                && match a {
-                    Action::CompleteTask | Action::DeleteTask => selected,
-                    Action::UndoDelete => true,
-                    _ => matches!(a.scope(), Scope::Anywhere | Scope::Tasks),
-                }
-        };
-        while let Some(action) = ctx.input_mut(|i| st.keymap.take(i, active, wants)) {
-            if Self::run_shortcut(ctx, st, action) {
-                return;
+            let wants = |a: Action| {
+                let section_on = match a.section() {
+                    Some(Section::Tasks) => st.settings.tasks_section,
+                    Some(Section::Notes) => st.settings.notes_section,
+                    None => true,
+                };
+                section_on
+                    && (!settings || a.works_in_settings())
+                    && match a {
+                        Action::CompleteTask | Action::DeleteTask => st.selected_task.is_some(),
+                        Action::UndoDelete => true,
+                        _ => matches!(a.scope(), Scope::Anywhere | Scope::Tasks),
+                    }
+            };
+            let Some(action) = ctx.input_mut(|i| st.keymap.take(i, st.key_scopes, wants)) else {
+                break false;
+            };
+            if Self::run_shortcut(st, action, &mut zoom) {
+                break true;
             }
+        };
+        if zoom != initial_zoom {
+            ctx.set_zoom_factor(zoom);
+        }
+        if settings_changed {
+            st.key_scopes = Active::default();
+            return;
         }
 
         if st.show_settings {
@@ -164,7 +174,7 @@ impl MagnetiteApp {
 
         // egui clears keyboard focus at the start of an Escape frame. Let the
         // field that just lost focus finish or cancel its edit first.
-        if !typing && !self.keyboard_focus_last_frame && !egui::Popup::is_any_open(ctx)
+        if !st.key_scopes.typing && !self.keyboard_focus_last_frame && !egui::Popup::is_any_open(ctx)
             && ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape)) {
             if st.palette.open {
                 st.palette.open = false;
@@ -180,7 +190,7 @@ impl MagnetiteApp {
 
     /// Do what a shortcut asks. Returns true when the rest of this frame's
     /// keys should wait (the Settings window opened or closed).
-    fn run_shortcut(ctx: &egui::Context, st: &mut AppState, action: Action) -> bool {
+    fn run_shortcut(st: &mut AppState, action: Action, zoom: &mut f32) -> bool {
         match action {
             Action::Settings => {
                 st.show_settings = !st.show_settings;
@@ -192,9 +202,12 @@ impl MagnetiteApp {
                 }
             }
             Action::Help => st.show_shortcuts = !st.show_shortcuts,
-            Action::ZoomIn => egui::gui_zoom::zoom_in(ctx),
-            Action::ZoomOut => egui::gui_zoom::zoom_out(ctx),
-            Action::ZoomReset => ctx.set_zoom_factor(1.0),
+            Action::ZoomIn | Action::ZoomOut => {
+                let step = if action == Action::ZoomIn { 0.1 } else { -0.1 };
+                // Match egui's zoom steps and bounds, but accumulate within this pass.
+                *zoom = ((*zoom + step).clamp(0.2, 5.0) * 10.0).round() / 10.0;
+            }
+            Action::ZoomReset => *zoom = 1.0,
             Action::Search => st.palette.toggle(),
             Action::NewTask => {
                 st.section = Section::Tasks;
@@ -769,6 +782,19 @@ impl MagnetiteApp {
         }
     }
 
+    fn task_list_visible(ctx: &egui::Context, st: &AppState, width: f32) -> bool {
+        if st.focus_mode || st.selected_task.is_none() {
+            return true;
+        }
+        // The detail view replaces the list on narrow windows. Use the
+        // cached sidebar width, clamped to the same bounds as content_panels.
+        let sidebar_limit = (width - 350.0).clamp(160.0, 420.0);
+        let sidebar = egui::containers::panel::PanelState::load(ctx, egui::Id::new("sidebar"))
+            .map_or(st.settings.sidebar_width, |p| p.size().x)
+            .clamp(160.0, sidebar_limit);
+        width >= 700.0 && width - sidebar >= 660.0
+    }
+
     fn content_panels(&mut self, ui: &mut egui::Ui) {
         let width = ui.available_width();
         let sidebar_limit = (width - 350.0).clamp(160.0, 420.0);
@@ -1068,7 +1094,7 @@ impl eframe::App for MagnetiteApp {
         self.sync_style(&ctx);
         self.st.sync_keymap();
         crate::settings_ui::capture_shortcut(&ctx, &mut self.st);
-        self.handle_shortcuts(&ctx);
+        self.handle_shortcuts(&ctx, ui.available_width());
         self.st.validate_section();
         self.st.validate_selection();
 
@@ -1677,6 +1703,94 @@ mod entry_tests {
         }
     }
 
+    fn press(key: Key, modifiers: Modifiers) -> Event {
+        Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers }
+    }
+
+    #[test]
+    fn task_shortcuts_follow_the_view_and_section_within_a_batch() {
+        let root = std::env::temp_dir().join(format!("magnetite-task-shortcut-scopes-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let mut w = Window::open(&root);
+        let inbox = w.app.st.store.inbox_id();
+        let id = w.app.st.store.add_task(inbox, "Keep until deleted");
+        w.app.st.selection = crate::state::Selection::List(inbox);
+        w.app.st.select_task(id);
+        w.app.st.settings.view = ViewMode::List;
+        w.app.st.settings.shortcuts.insert("select_next_task".into(), vec!["F3".into()]);
+        w.app.st.settings.shortcuts.insert("search".into(), vec!["F3".into()]);
+        w.frame(vec![press(Key::F3, Modifiers::NONE)]);
+        assert!(!w.app.st.palette.open, "the list claims the shared key");
+
+        w.frame(vec![press(Key::Num2, Modifiers::COMMAND), press(Key::F3, Modifiers::NONE)]);
+        assert!(w.app.st.palette.open, "the list no longer claims the shared key after switching views");
+        w.app.st.palette.open = false;
+        w.frame(vec![]);
+        if let Some(focus) = w.ctx.memory(|m| m.focused()) {
+            w.ctx.memory_mut(|m| m.surrender_focus(focus));
+        }
+
+        w.frame(vec![press(Key::E, Modifiers::COMMAND | Modifiers::SHIFT), press(Key::Delete, Modifiers::NONE)]);
+        assert_eq!(w.app.st.section, Section::Notes);
+        assert!(w.app.st.store.task(id).is_some(), "Delete cannot act in Notes");
+        w.app.st.section = Section::Tasks;
+        w.app.st.select_task(id);
+        w.frame(vec![press(Key::Delete, Modifiers::NONE)]);
+        assert!(w.app.st.store.task(id).is_none(), "Delete works in Kanban");
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn zoom_shortcuts_apply_in_order_within_a_batch() {
+        let root = std::env::temp_dir().join(format!("magnetite-zoom-shortcuts-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let mut w = Window::open(&root);
+        let zoom_in = press(Key::Equals, Modifiers::COMMAND);
+        let reset = press(Key::Num0, Modifiers::COMMAND);
+        w.frame(vec![zoom_in.clone(), reset.clone()]);
+        w.frame(vec![]);
+        assert_eq!(w.ctx.zoom_factor(), 1.0, "reset supersedes earlier zoom");
+        w.frame(vec![zoom_in.clone()]);
+        w.frame(vec![]);
+        assert_eq!(w.ctx.zoom_factor(), 1.1);
+        w.frame(vec![zoom_in.clone(), zoom_in]);
+        w.frame(vec![]);
+        assert_eq!(w.ctx.zoom_factor(), 1.3, "both presses count");
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn note_shortcuts_respect_palette_input_and_finish_body_edits_before_rename() {
+        let root = std::env::temp_dir().join(format!("magnetite-note-shortcuts-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let mut w = Window::open(&root);
+        let title = Id::new("notes_title_edit");
+        w.key(Key::N, Modifiers::COMMAND | Modifiers::SHIFT);
+        w.frame(vec![Event::Text("Note".into())]);
+        w.key(Key::Enter, Modifiers::NONE);
+        w.frame(vec![press(Key::F2, Modifiers::NONE)]);
+        w.frame(vec![]);
+        assert!(w.ctx.memory(|m| m.has_focus(title)), "F2 works by itself from the body");
+        crate::notes::editor::jump_to(&mut w.app.st.editor, "Note\n".len());
+        w.frame(vec![]);
+        w.frame(vec![Event::Text("Before".into()), press(Key::B, Modifiers::COMMAND), Event::Text("Queued".into())]);
+        w.frame(vec![press(Key::F2, Modifiers::NONE)]);
+        let body = &w.app.st.open_note.as_ref().unwrap().text;
+        assert!(body.contains("Before") && body.contains("Queued"), "{body:?}");
+        assert!(!w.ctx.memory(|m| m.has_focus(title)));
+        w.frame(vec![]);
+        w.frame(vec![]);
+        assert!(w.ctx.memory(|m| m.has_focus(title)));
+
+        w.app.st.palette.open = true;
+        w.key(Key::F, Modifiers::COMMAND);
+        assert!(!visible(&w, "Find in note"));
+        w.key(Key::Escape, Modifiers::NONE);
+        w.key(Key::F, Modifiers::COMMAND);
+        assert!(visible(&w, "Find in note"));
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
     #[test]
     fn a_changed_shortcut_works_in_the_window_and_after_a_restart() {
         use crate::shortcuts::Chord;
@@ -1694,9 +1808,10 @@ mod entry_tests {
         w.frame(vec![]);
         w.click("Shortcuts");
         w.click(&old.label());
-        assert!(w.app.st.recording_shortcut.is_some());
+        assert_eq!(w.app.st.recording_shortcut.as_ref().map(|r| r.action), Some(Action::NewTask));
         w.key(Key::T, Modifiers::COMMAND | Modifiers::ALT);
         assert!(w.app.st.recording_shortcut.is_none());
+        assert_eq!(w.app.st.settings.shortcuts[Action::NewTask.id()], ["Cmd+Alt+T"]);
         assert_eq!(w.app.st.keymap.keys(Action::NewTask), [new]);
         assert!(visible(&w, &new.label()));
         w.key(Key::Comma, Modifiers::COMMAND);
