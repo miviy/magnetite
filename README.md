@@ -21,10 +21,31 @@ On macOS, run `./scripts/bundle-macos.sh` to build a standalone **Magnetite.app*
 - The window controls sit in Magnetite's top bar instead of a separate title bar. Drag empty space in the bar to move the window. Double-click that space to maximize or restore the window on Windows and Linux. On macOS, double-clicking follows your system title bar preference. To get the standard title bar back, turn on Settings > General > Standard title bar and reopen Magnetite.
 - Settings > Sidebar chooses which items each sidebar shows and in which order, and can turn the Tasks or Notes section off entirely. A turned-off section keeps all of its data; task reminders pause until Tasks is back on. Right-click a sidebar item to hide it. Settings > Notes > Toolbar tools chooses and orders the formatting tools; tools that don't fit the window move into the toolbar's + menu.
 - Keep Magnetite open for reminders and the focus timer. Desktop alerts depend on your system's notification settings.
+- Open a note's earlier versions with **Version history** in its "…" menu (Cmd+Alt+Shift+H, Ctrl+Alt+Shift+H on other platforms). Pick a version to see what it changed, then restore it. The text a restore replaces becomes a version too, so a restore can be undone the same way. A task's details panel has a **History** button that lists what each earlier version would change back, such as its notes or due date.
 
 ## Data
 
 By default Magnetite uses `~/Documents/Tempo`, or `~/Tempo` when the Documents folder does not exist. This is the original data location. Tasks live in `tasks.json`, settings in `settings.json`, archived tasks in `archive.jsonl`, and notebooks under `notes/`. Back up the entire folder to keep them together.
+
+```text
+Tempo/
+  tasks.json
+  task-history.jsonl          earlier versions of tasks, one per line
+  archive.jsonl
+  settings.json
+  notes/
+    CS 101/
+      Syllabus.md
+      .history/               hidden: earlier versions of the notes in this folder
+        Syllabus/
+          2026-12-01 09-14-02.md
+          2026-12-01 10-30-07 restored from 2026-12-01 09-14-02.md
+    .trash/
+```
+
+Each note version is an ordinary Markdown copy named by when that text was written, so you can open one in any editor. Magnetite keeps a version when you come back to a note after a break of five minutes or more, every ten minutes while you keep writing, before an edit that removes a lot of text, and before a restore. Saves in between keep nothing, so a long writing session adds a handful of versions rather than hundreds. Versions from the last two days are all kept; older ones thin out to one per hour, then per day after a month and per week after a year, and the oldest version is always kept.
+
+A note's history moves with it when you rename, move, trash or restore it in Magnetite, and emptying the trash deletes it. History is tied to the file name: if you rename a note in another app, rename its folder in `.history` the same way. History folders and files are private to your user account. To remove a note's versions, use **Delete versions** in its version history; a task's History section has the same button.
 
 To try a separate workspace, pass a data folder for that launch:
 

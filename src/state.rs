@@ -9,6 +9,7 @@ use std::time::Instant;
 use chrono::{Duration, NaiveDate, NaiveDateTime};
 
 pub use crate::model::Smart;
+use crate::history::tasks::TaskHistory;
 use crate::model::{self, Id, Priority, Settings, SortBy, Task, TaskStore};
 use crate::notes::editor::EditorState;
 use crate::notes::store::{NoteStore, OpenNote};
@@ -63,6 +64,10 @@ pub enum ConfirmAction {
     DeleteFolder(Id),
     /// Delete a note or notes folder (moves it to the trash).
     TrashNote(String),
+    /// Permanently delete the earlier versions of a note.
+    ClearNoteHistory(String),
+    /// Permanently delete the earlier versions of a task.
+    ClearTaskHistory(Id),
     /// Permanently delete exactly these trash items (the ones the user saw).
     EmptyNoteTrash(Vec<(String, u64)>),
     QuitWithoutSaving,
@@ -88,6 +93,8 @@ pub enum NameDialog {
 pub struct AppState {
     pub storage: Storage,
     pub store: TaskStore,
+    /// Earlier versions of tasks (recorded whenever the store is saved).
+    pub task_history: TaskHistory,
     pub settings: Settings,
     pub settings_dirty: bool,
 
@@ -155,12 +162,21 @@ impl AppState {
             store.tasks.extend(archived);
             store.tasks.sort_by_key(|t| t.id);
         }
+        let loaded_at = std::fs::metadata(storage.tasks_path())
+            .and_then(|m| m.modified())
+            .map_or_else(|_| model::now(), |t| chrono::DateTime::<chrono::Local>::from(t).naive_local());
+        let task_history = TaskHistory::new(storage.root.join(crate::history::tasks::FILE), &store, loaded_at);
+        // Thin old versions and forget deleted tasks' (archived tasks keep theirs).
+        if let Err(e) = task_history.compact(&store, |visit| storage.for_each_archived(|t| visit(&t))) {
+            toasts.push(Toast { text: format!("Could not tidy the task history: {e}"), kind: ToastKind::Error, created: Instant::now(), undo_task: None });
+        }
         let settings_tasks_section = settings.tasks_section;
         let mut notes = NoteStore::new(storage.notes_root());
         notes.scan();
         Self {
             storage,
             store,
+            task_history,
             selection: Selection::Smart(settings.startup_list),
             settings,
             settings_dirty,
@@ -397,7 +413,9 @@ impl AppState {
     /// Save the open note if it has unsaved changes.
     pub fn flush_note(&mut self) -> bool {
         let Some(note) = self.open_note.as_mut() else { return true };
-        match self.notes.save(note) {
+        let result = self.notes.save(note);
+        self.report_history_warning();
+        match result {
             Ok(Some(backup)) => {
                 self.notes.scan();
                 self.toast(format!("Saved note. External edits were kept in {backup}"));
@@ -428,10 +446,28 @@ impl AppState {
         true
     }
 
+    /// A version history problem from a note operation that otherwise worked.
+    pub fn report_history_warning(&mut self) {
+        if let Some(warning) = self.notes.history_warning.take() {
+            self.toast_err(warning);
+        }
+    }
+
+    /// Save the task store if it changed, keeping earlier versions of edited
+    /// tasks first. A history problem is reported but never blocks the save.
+    pub fn save_tasks(&mut self) -> std::io::Result<()> {
+        if self.store.dirty {
+            if let Err(e) = self.task_history.record(&self.store) {
+                self.toast_err(format!("Saved, but could not keep earlier versions of tasks: {e}"));
+            }
+        }
+        self.storage.save_tasks(&mut self.store)
+    }
+
     pub fn save_all(&mut self) -> bool {
         // A filename change can also update a task link and its naming record.
         let mut saved = self.save_open_note();
-        if let Err(e) = self.storage.save_tasks(&mut self.store) {
+        if let Err(e) = self.save_tasks() {
             self.toast_err(format!("Could not save tasks: {e}"));
             saved = false;
         }

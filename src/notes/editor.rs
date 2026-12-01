@@ -602,6 +602,7 @@ mod tests {
                     saved_hash: hash_str(text),
                     last_edit: None,
                     disk_mtime: None,
+                    checkpoint: None,
                 },
                 editor: EditorState::default(),
                 settings: Settings::default(),

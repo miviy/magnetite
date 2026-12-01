@@ -38,6 +38,8 @@ use crate::notes::store::{parent_rel, sanitize_component, NoteEntry, OpenNote, M
 use crate::state::{AppState, Confirm, ConfirmAction};
 use crate::theme::{self, Palette};
 
+mod history;
+
 /// Rescan the notes folder at most this often (while visible and focused).
 const RESCAN_EVERY: Duration = Duration::from_secs(5);
 /// Height of a tree row (all rows are equal so the tree can be virtualised).
@@ -170,6 +172,8 @@ pub struct NotesUi {
     rename_pending: std::collections::BTreeSet<String>,
     /// Set by the global Cmd+Shift+N shortcut: create a new note.
     pub request_new_note: bool,
+    /// Set by Cmd+Alt+Shift+H and the palette: show the open note's versions.
+    pub request_history: bool,
     /// Expanded folders (rel paths).
     expanded: HashSet<String>,
     /// Folder new notes go into (last opened note's folder or clicked folder).
@@ -209,6 +213,8 @@ pub struct NotesUi {
     /// File-manager processes we launched; reaped without blocking.
     /// Running helper processes and what each one opens (for error reports).
     children: Vec<(Child, String)>,
+    /// The open note's version history, shown instead of the editor.
+    history: Option<history::HistoryView>,
 }
 
 impl Default for NotesUi {
@@ -216,6 +222,7 @@ impl Default for NotesUi {
         Self {
             rename_pending: std::collections::BTreeSet::new(),
             request_new_note: false,
+            request_history: false,
             expanded: HashSet::new(),
             current_folder: None,
             rename: None,
@@ -242,7 +249,15 @@ impl Default for NotesUi {
             bottom_h: 34.0,
             tree_scroll: (0.0, 0.0),
             children: Vec::new(),
+            history: None,
         }
+    }
+}
+
+impl NotesUi {
+    /// Leave the version history, back to the note. Returns whether it was open.
+    pub fn close_history(&mut self) -> bool {
+        self.history.take().is_some()
     }
 }
 
@@ -280,6 +295,7 @@ enum Action {
     ToggleReading,
     JumpTo(usize),
     Link(String),
+    History,
 }
 
 // ---------------------------------------------------------------------------
@@ -410,6 +426,9 @@ fn tick(ui: &egui::Ui, st: &mut AppState) {
     if std::mem::take(&mut st.notes_ui.request_new_note) {
         new_note(st, None, NewName::FirstLine(UNTITLED), "", Caret::Start);
     }
+    if std::mem::take(&mut st.notes_ui.request_history) {
+        history::open(st);
+    }
 
     sync_open_note(st);
 }
@@ -469,7 +488,12 @@ fn check_external_change(st: &mut AppState) {
     }
     let key = Some((rel, Some(disk_note.saved_hash)));
     if !note.is_dirty() {
+        // The text Magnetite saved stays recoverable as a version.
+        if let Err(e) = st.notes.keep_before_reload(note) {
+            st.toast_err(format!("Could not keep the replaced text as a version: {e}"));
+        }
         st.open_note = Some(disk_note);
+        history::reload(st);
         st.editor.on_note_opened();
         st.notes_ui.outline.stale = true;
         check_auto_name(st);
@@ -1172,6 +1196,9 @@ fn recent_row(ui: &mut egui::Ui, e: &NoteEntry, now: SystemTime, pal: &Palette) 
 // ---------------------------------------------------------------------------
 
 fn note_page(ui: &mut egui::Ui, st: &mut AppState) {
+    if history::page(ui, st) {
+        return;
+    }
     let pal = theme::palette(ui, &st.settings);
     let mut actions: Vec<Action> = Vec::new();
 
@@ -1369,6 +1396,10 @@ fn more_menu(ui: &mut egui::Ui, rel: &str, pal: &Palette, tasks_on: bool, action
     }
     if ui.button("Copy as Markdown").clicked() {
         actions.push(Action::CopyMarkdown);
+    }
+    let history = egui::Button::new("Version history").shortcut_text(crate::app::shortcut_text(ui.ctx(), "Alt+Shift+H"));
+    if ui.add(history).on_hover_text("See, compare and restore earlier versions of this note").clicked() {
+        actions.push(Action::History);
     }
     if tasks_on && ui.button("Make a task from this note").on_hover_text("Adds a task to the Inbox that links here").clicked() {
         actions.push(Action::CreateTask(rel.to_string()));
@@ -1569,6 +1600,7 @@ fn apply(ui: &egui::Ui, st: &mut AppState, action: Action) {
         Action::ToggleReading => editor::toggle_mode(&mut st.editor),
         Action::JumpTo(c) => editor::jump_to(&mut st.editor, c),
         Action::Link(link) => handle_link(ui, st, &link),
+        Action::History => history::open(st),
     }
 }
 
@@ -1898,6 +1930,9 @@ fn path_changed(st: &mut AppState, old: &str, new: &str) {
     }
     if let Some(r) = nui.scroll_to.as_deref().and_then(|t| rewrite_rel(old, new, t)) {
         nui.scroll_to = Some(r);
+    }
+    if let Some(view) = nui.history.as_mut() {
+        view.follow(old, new);
     }
 
     // Tasks link notes by path: keep those links working.
@@ -2391,6 +2426,11 @@ pub(crate) fn follow_first_line(st: &mut AppState) {
             st.toast_err(format!("Note saved. Could not update its filename: {e}. Save again to retry."));
         }
     }
+}
+
+/// A note's versions changed on disk (for example, they were deleted).
+pub(crate) fn history_changed(st: &mut AppState) {
+    history::reload(st);
 }
 
 /// The open note was just written: its automatic-name record now identifies
