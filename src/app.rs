@@ -1762,6 +1762,25 @@ mod entry_tests {
     }
 
     #[test]
+    fn a_shortcut_on_a_plain_letter_leaves_its_letter_out_of_the_new_note() {
+        let root = std::env::temp_dir().join(format!("magnetite-letter-shortcut-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let mut w = Window::open(&root);
+        w.app.st.settings.shortcuts.insert("new_note".into(), vec!["N".into()]);
+        w.frame(vec![]);
+        w.frame(vec![]);
+        assert!(w.ctx.memory(|m| m.focused().is_none()));
+        // Pressing N reports the key and the text it typed in the same frame.
+        let n = |pressed| Event::Key { key: Key::N, physical_key: None, pressed, repeat: false, modifiers: Modifiers::NONE };
+        w.frame(vec![n(true), Event::Text("n".into())]);
+        w.frame(vec![n(false)]);
+        w.frame(vec![]);
+        w.frame(vec![Event::Text("Cell".into())]);
+        assert_eq!(w.app.st.open_note.as_ref().expect("N made a note").text, "Cell");
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn a_tasks_only_setup_ignores_note_shortcuts() {
         let root = std::env::temp_dir().join(format!("magnetite-tasks-only-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);

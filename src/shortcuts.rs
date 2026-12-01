@@ -846,7 +846,7 @@ impl Keymap {
     /// Like [`Self::find`], removing the key press so nothing else sees it.
     pub fn take(&self, input: &mut egui::InputState, active: Active, wants: impl Fn(Action) -> bool) -> Option<Action> {
         let (index, action) = self.find(&input.events, active, wants)?;
-        input.events.remove(index);
+        remove_press(&mut input.events, index);
         Some(action)
     }
 
@@ -887,6 +887,26 @@ impl Keymap {
     pub fn search(&self, query: &str) -> Vec<Action> {
         let query = normalize_query(query);
         self.keys.iter().filter(|(a, keys)| a.matches(&query, keys)).map(|(a, _)| *a).collect()
+    }
+}
+
+/// Remove the key press at `index`, with the text it typed if it is a key
+/// that types (such as N alone): egui reports that text as a separate event
+/// right after the key, and a field the shortcut focuses would receive it.
+pub fn remove_press(events: &mut Vec<egui::Event>, index: usize) {
+    let types_text = matches!(events.get(index), Some(egui::Event::Key { key, modifiers, .. })
+        if Chord::from_event(*key, *modifiers).is_some_and(Chord::types_text));
+    events.remove(index);
+    if !types_text {
+        return;
+    }
+    // The text follows its key, before the next key press.
+    let text = events[index..]
+        .iter()
+        .take_while(|e| !matches!(e, egui::Event::Key { pressed: true, .. }))
+        .position(|e| matches!(e, egui::Event::Text(_)));
+    if let Some(offset) = text {
+        events.remove(index + offset);
     }
 }
 
@@ -1114,6 +1134,21 @@ mod tests {
         // A press that egui marks as a repeat (it missed the key's release) still counts.
         let missed_release = vec![press(Key::T, Modifiers::COMMAND | Modifiers::SHIFT, true)];
         assert_eq!(keymap.find(&missed_release, list, |_| true), Some((0, Action::GoToTasks)));
+        // A key that types takes its text along, so a field it focuses gets none.
+        let mut saved = BTreeMap::new();
+        set_keys(&mut saved, Action::NewNote, &[chord("N")]);
+        let keymap = Keymap::new(&saved);
+        let idle = Active { window: true, ..Default::default() };
+        let mut input = egui::InputState::default();
+        input.events = vec![press(Key::N, Modifiers::NONE, false), egui::Event::Text("n".into()), press(Key::A, Modifiers::NONE, false), egui::Event::Text("a".into())];
+        assert_eq!(keymap.take(&mut input, idle, |_| true), Some(Action::NewNote));
+        assert_eq!(input.events, [press(Key::A, Modifiers::NONE, false), egui::Event::Text("a".into())]);
+        // A shortcut with Cmd types nothing, so the next text stays.
+        let mut input = egui::InputState::default();
+        input.events = vec![press(Key::N, Modifiers::COMMAND, false), egui::Event::Text("x".into())];
+        assert_eq!(Keymap::default().take(&mut input, idle, |_| true), Some(Action::NewTask));
+        assert_eq!(input.events, [egui::Event::Text("x".into())]);
+        let keymap = Keymap::default();
         // Exact modifiers: ⌘Shift+P is not ⌘P.
         let shifted = vec![press(Key::P, Modifiers::COMMAND | Modifiers::SHIFT, false)];
         assert_eq!(keymap.find(&shifted, list, |_| true), None);

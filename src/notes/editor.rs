@@ -342,7 +342,7 @@ pub fn show(
     let reading_key = ui.input_mut(|i| {
         let (at, _) = keymap.find(&i.events, active, |a| a == Shortcut::ReadingView)?;
         let edits_first = i.events[..at].iter().any(may_change_text_or_selection);
-        i.events.remove(at);
+        crate::shortcuts::remove_press(&mut i.events, at);
         Some(edits_first)
     });
     if let Some(edits_first) = reading_key {
