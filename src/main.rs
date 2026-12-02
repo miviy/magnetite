@@ -9,6 +9,7 @@
 mod app;
 mod chrome;
 mod customize;
+mod history;
 mod icons;
 mod model;
 mod notes;
