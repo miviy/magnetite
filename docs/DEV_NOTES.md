@@ -167,6 +167,24 @@ if t != orig { if let Some(dst) = st.store.task_mut(id) { *dst = t; } }
 Use `st.store.set_status` / `toggle_done` for completion (handles recurrence + bookkeeping).
 When a task's `reminder` changes, reset `reminder_fired = false`.
 
+## Version history
+
+`history/` holds the shared rules: `worth_keeping` (when the text an edit replaces becomes a
+version), `retained` (thinning by age) and a line `diff`. A version is always *replaced* content,
+so the newest state is the note or task itself.
+
+* Notes (`notes/history.rs`): `NoteStore::save` calls `checkpoint` with the bytes it already read
+  for conflict detection; `rename`, `move_to`, `trash`, `restore` and `empty_trash` move or delete
+  the note's `.history/<name>` folder. Add the same to any new operation that moves a note file.
+  History problems never fail the main operation: they land in `NoteStore::history_warning`, which
+  app.rs turns into a toast. Read and delete only through `version_path` (it refuses links and
+  anything not named like a version).
+* Tasks (`history/tasks.rs`): versions are recorded in one place, `AppState::save_tasks`, by
+  comparing each task with how it was last saved. Always save the store through
+  `st.save_tasks()`, never `st.storage.save_tasks` directly, or edits skip the history.
+* The UI lives in `notes/ui/history.rs` (replaces the editor while open) and the History section
+  of `views/detail.rs`.
+
 ## Other contracts added
 
 * `st.editor.focused` (EditorState): set by the editor each frame; app.rs leaves Cmd+K to the

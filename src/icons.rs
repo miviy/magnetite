@@ -60,6 +60,8 @@ pub enum Icon {
     Timer,
     /// A place (event location).
     Pin,
+    /// Version history: a clock face turning back.
+    History,
     // Notes toolbar inserts and reordering.
     Table,
     CodeBlock,
@@ -410,6 +412,21 @@ fn shapes(painter: &Painter, center: Pos2, icon: Icon, color: Color32) -> Vec<Sh
         Icon::Clock => {
             out.push(Shape::circle_stroke(c, 6.0, fine));
             out.push(Shape::line(vec![pos2(c.x, c.y - 3.6), c, pos2(c.x + 2.6, c.y + 1.4)], fine));
+        }
+        Icon::History => {
+            // Most of a clock face, open at the left, with an arrowhead
+            // turning it back (counter-clockwise).
+            let (radius, a0) = (5.8, PI * 0.92);
+            out.push(Shape::line(arc(c, radius, a0, a0 + PI * 1.62), fine));
+            let start = c + radius * vec2(a0.cos(), a0.sin());
+            let tangent = vec2(-a0.sin(), a0.cos());
+            let normal = vec2(a0.cos(), a0.sin());
+            out.push(Shape::convex_polygon(
+                vec![start - tangent * 2.6, start + normal * 2.2 + tangent * 0.6, start - normal * 2.2 + tangent * 0.6],
+                color,
+                Stroke::NONE,
+            ));
+            out.push(Shape::line(vec![pos2(c.x, c.y - 3.2), c, pos2(c.x + 2.3, c.y + 1.3)], fine));
         }
         Icon::Table => {
             let t = Rect::from_min_max(pos2(r.left() + 0.8, r.top() + 2.0), pos2(r.right() - 0.8, r.bottom() - 2.0));

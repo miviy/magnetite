@@ -7,9 +7,11 @@
 //! Tempo/
 //!   tasks.json        all folders, lists and active tasks
 //!   calendar.json     calendars, events and subscribed calendars
+//!   task-history.jsonl earlier versions of tasks (see `history`)
 //!   archive.jsonl     old completed tasks, one JSON object per line
 //!   settings.json     preferences
 //!   notes/            Markdown notes: notes/<Notebook>/<Section>/<Note>.md
+//!     <folder>/.history/<Note>/  earlier versions of each note
 //!     .trash/         deleted notes (restorable)
 //! ```
 

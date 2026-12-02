@@ -141,6 +141,8 @@ impl MagnetiteApp {
                         Action::CompleteTask | Action::DeleteTask => st.selected_task.is_some(),
                         Action::UndoDelete | Action::NewEvent => true,
                         Action::DeleteEvent => st.selected_event.is_some(),
+                        // Shown instead of the editor, so the window takes its key.
+                        Action::VersionHistory => true,
                         _ => matches!(a.scope(), Scope::Anywhere | Scope::Tasks),
                     }
             };
@@ -179,6 +181,8 @@ impl MagnetiteApp {
                 st.palette.open = false;
             } else if st.show_shortcuts {
                 st.show_shortcuts = false;
+            } else if st.section == Section::Notes && st.notes_ui.close_history() {
+                // Back from version history to the note.
             } else if st.focus_mode {
                 st.focus_mode = false;
             } else {
@@ -216,6 +220,11 @@ impl MagnetiteApp {
             Action::NewNote => {
                 st.section = Section::Notes;
                 st.notes_ui.request_new_note = true;
+            }
+            Action::VersionHistory => {
+                if !st.notes_ui.close_history() {
+                    st.notes_ui.request_history = true;
+                }
             }
             Action::GoToTasks => st.section = Section::Tasks,
             Action::GoToNotes => st.section = Section::Notes,
@@ -271,7 +280,7 @@ impl MagnetiteApp {
                 want(due - now);
             } else {
                 let mut retry = false;
-                if let Err(e) = self.st.storage.save_tasks(&mut self.st.store) {
+                if let Err(e) = self.st.save_tasks() {
                     self.st.toast_err(format!("Could not save tasks: {e}"));
                     retry = true;
                 }
@@ -309,6 +318,8 @@ impl MagnetiteApp {
                 want(idle + Duration::from_secs(5));
             }
         }
+
+        self.st.report_history_warning();
 
         // Save everything when the window loses focus (cheap insurance).
         let focused = ctx.input(|i| i.focused);
@@ -1025,6 +1036,20 @@ impl MagnetiteApp {
                     Err(e) => st.toast_err(format!("Could not delete: {e}")),
                 }
             }
+            ConfirmAction::ClearNoteHistory(rel) => {
+                match st.notes.clear_history(&rel) {
+                    Ok(n) => st.toast(format!("Deleted {n} earlier version{}", if n == 1 { "" } else { "s" })),
+                    Err(e) => st.toast_err(format!("Could not delete the version history: {e}")),
+                }
+                crate::notes::ui::history_changed(st);
+            }
+            ConfirmAction::ClearTaskHistory(id) => {
+                let Some(task) = st.store.task(id).cloned() else { return };
+                match st.task_history.clear(&task) {
+                    Ok(n) => st.toast(format!("Deleted {n} earlier version{}", if n == 1 { "" } else { "s" })),
+                    Err(e) => st.toast_err(format!("Could not delete the task history: {e}")),
+                }
+            }
             ConfirmAction::EmptyNoteTrash(names) => {
                 let result = st.notes.empty_trash(&names);
                 // Forget names for every item that is really gone, even if a
@@ -1592,6 +1617,138 @@ mod entry_tests {
             self.press(pos, false);
             self.frame(vec![]);
         }
+
+        fn shows(&self, text: &str) -> bool {
+            fn find(shape: &egui::epaint::Shape, text: &str) -> bool {
+                match shape {
+                    egui::epaint::Shape::Text(t) => t.galley.text() == text,
+                    egui::epaint::Shape::Vec(shapes) => shapes.iter().any(|s| find(s, text)),
+                    _ => false,
+                }
+            }
+            self.last.as_ref().is_some_and(|out| out.shapes.iter().any(|c| find(&c.shape, text)))
+        }
+
+        /// Quit the way the window does: save everything.
+        fn quit(mut self) {
+            self.app.on_exit(None);
+        }
+    }
+
+    /// The scenario version history exists for, through the whole window:
+    /// sample data written before the app starts, a note edited and renamed,
+    /// a restart, an earlier version restored, and another restart, with
+    /// every version still there. A task makes the same trip.
+    #[test]
+    fn earlier_versions_survive_rename_and_restarts_and_restore_without_loss() {
+        let root = std::env::temp_dir().join(format!("magnetite-history-scenario-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let notes = root.join("notes");
+        // Sample data: last week's lecture note, and a task with details.
+        let original = "# Recursion\n\nA function that calls itself.\n\n## Base case\nStops the recursion.\n";
+        let rel = "CS 101/Lectures/Recursion.md";
+        std::fs::create_dir_all(notes.join("CS 101/Lectures")).unwrap();
+        std::fs::write(notes.join(rel), original).unwrap();
+        let last_week = std::time::SystemTime::now() - Duration::from_secs(7 * 24 * 3600);
+        std::fs::File::options().write(true).open(notes.join(rel)).unwrap().set_modified(last_week).unwrap();
+        let due = chrono::NaiveDate::from_ymd_opt(2026, 12, 4).unwrap();
+        let task = {
+            let w = Window::open(&root);
+            let mut w = w;
+            let st = &mut w.app.st;
+            let id = st.store.add_task(st.store.inbox_id(), "Problem set 4");
+            let t = st.store.task_mut(id).unwrap();
+            t.notes = "Questions 1-6. Show all work and cite the lecture.".into();
+            t.due = Some(due);
+            w.quit();
+            id
+        };
+
+        // Session 1: edit the note, rename it, and rework the task.
+        let mut w = Window::open(&root);
+        w.frame(vec![]);
+        assert!(w.app.st.open_note(rel));
+        crate::notes::editor::start_writing(&mut w.app.st.editor, original.chars().count());
+        w.frame(vec![]);
+        w.frame(vec![]);
+        w.frame(vec![Event::Text("\n## Call stack\nEach call gets its own frame.\n".into())]);
+        w.key(Key::S, Modifiers::COMMAND);
+        let edited = format!("{original}\n## Call stack\nEach call gets its own frame.\n");
+        assert_eq!(std::fs::read_to_string(notes.join(rel)).unwrap(), edited);
+        // Rename from the note's name field: leave the text, F2, type, Enter.
+        w.key(Key::Escape, Modifiers::NONE);
+        w.frame(vec![]);
+        w.key(Key::F2, Modifiers::NONE);
+        w.frame(vec![]);
+        w.frame(vec![Event::Text("Recursion and the call stack".into())]);
+        w.key(Key::Enter, Modifiers::NONE);
+        w.frame(vec![]);
+        let renamed = "CS 101/Lectures/Recursion and the call stack.md";
+        assert_eq!(w.app.st.open_note.as_ref().unwrap().rel, renamed);
+        {
+            let st = &mut w.app.st;
+            let t = st.store.task_mut(task).unwrap();
+            t.notes.clear();
+            t.due = Some(due + chrono::Duration::days(5));
+        }
+        w.quit();
+        let renamed_text = std::fs::read_to_string(notes.join(renamed)).unwrap();
+        assert!(renamed_text.starts_with("# Recursion and the call stack\n"), "the heading follows the name");
+        assert!(!notes.join("CS 101/Lectures/.history/Recursion").exists(), "history moved with the note");
+
+        // Session 2: restart and restore last week's version from the history page.
+        let mut w = Window::open(&root);
+        w.frame(vec![]);
+        assert!(w.app.st.open_note(renamed));
+        w.frame(vec![]);
+        w.key(Key::H, Modifiers::COMMAND | Modifiers::ALT | Modifiers::SHIFT);
+        w.frame(vec![]);
+        assert!(w.shows("Version history") && w.shows("Current version"));
+        assert!(!w.shows("Restore this version"), "the current version has nothing to restore");
+        w.key(Key::ArrowDown, Modifiers::NONE);
+        w.frame(vec![]);
+        assert!(w.shows("The oldest version kept") && w.shows("Restore this version"));
+        w.click("Restore this version");
+        assert!(!w.shows("Current version"), "back to the note after restoring");
+        assert_eq!(w.app.st.open_note.as_ref().unwrap().text, original);
+        assert_eq!(std::fs::read_to_string(notes.join(renamed)).unwrap(), original);
+
+        // The task: open its details, show History, restore the version before the edits.
+        w.key(Key::T, Modifiers::COMMAND | Modifiers::SHIFT);
+        w.app.st.selection = Selection::Smart(model::Smart::All);
+        w.app.st.select_task(task);
+        // The restore's toast sits over the panel's buttons until it fades.
+        w.app.st.toasts.clear();
+        w.frame(vec![]);
+        w.frame(vec![]);
+        w.click("History");
+        // The section scrolls into view (animated).
+        for _ in 0..12 {
+            w.frame(vec![]);
+        }
+        assert!(w.shows("Notes \u{b7} Due date"), "the version lists what it changes back");
+        w.click("Restore");
+        // Back to the task: the version just kept is not left under the pointer.
+        assert!(!w.shows("Delete versions\u{2026}"));
+        let t = w.app.st.store.task(task).unwrap();
+        assert_eq!((t.notes.as_str(), t.due), ("Questions 1-6. Show all work and cite the lecture.", Some(due)));
+        w.quit();
+
+        // Session 3: everything is still on disk, including what each restore replaced.
+        let w = Window::open(&root);
+        let st = &w.app.st;
+        assert_eq!(std::fs::read_to_string(notes.join(renamed)).unwrap(), original);
+        let versions = st.notes.versions(renamed).unwrap();
+        let texts: Vec<String> = versions.iter().map(|v| st.notes.version_text(renamed, v).unwrap()).collect();
+        assert_eq!(texts, [original.to_string(), renamed_text, original.to_string()]);
+        assert_eq!(versions[2].restored_from, Some(versions[0].at));
+        let task = st.store.task(task).unwrap();
+        assert_eq!((task.notes.as_str(), task.due), ("Questions 1-6. Show all work and cite the lecture.", Some(due)));
+        let earlier = st.task_history.versions(task).unwrap();
+        assert!(earlier.iter().any(|v| v.task.notes.is_empty() && v.task.due == Some(due + chrono::Duration::days(5))), "the replaced details are kept");
+        assert!(earlier.iter().any(|v| v.task.notes.starts_with("Questions 1-6") && v.task.due == Some(due)));
+        w.quit();
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

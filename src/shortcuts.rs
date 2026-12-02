@@ -42,6 +42,7 @@ const NONE: Mods = Mods { cmd: false, ctrl: false, alt: false, shift: false };
 const CMD: Mods = Mods { cmd: true, ..NONE };
 const CMD_SHIFT: Mods = Mods { cmd: true, shift: true, ..NONE };
 const CMD_ALT: Mods = Mods { cmd: true, alt: true, ..NONE };
+const CMD_ALT_SHIFT: Mods = Mods { cmd: true, alt: true, shift: true, ..NONE };
 const ALT: Mods = Mods { alt: true, ..NONE };
 
 /// One key with its modifiers, such as ⌘Shift+N.
@@ -377,6 +378,7 @@ pub enum Action {
     ReadingView,
     FindInNote,
     RenameNote,
+    VersionHistory,
     /// A formatting toolbar tool (not the style menu or indenting).
     Format(Tool),
     /// A paragraph style: 0 is body text, 1–6 the heading levels.
@@ -419,6 +421,7 @@ impl Action {
         Self::ReadingView,
         Self::FindInNote,
         Self::RenameNote,
+        Self::VersionHistory,
         Self::Format(Tool::Bold),
         Self::Format(Tool::Italic),
         Self::Format(Tool::Strikethrough),
@@ -478,6 +481,7 @@ impl Action {
             Self::ReadingView => "reading_view",
             Self::FindInNote => "find_in_note",
             Self::RenameNote => "rename_note",
+            Self::VersionHistory => "version_history",
             Self::Format(tool) => match tool {
                 Tool::Bold => "bold",
                 Tool::Italic => "italic",
@@ -547,6 +551,7 @@ impl Action {
             Self::ReadingView => "Reading view",
             Self::FindInNote => "Find and replace",
             Self::RenameNote => "Rename note",
+            Self::VersionHistory => "Version history",
             Self::Format(tool) => match tool {
                 Tool::Link => "Insert link",
                 Tool::Table => "Insert table",
@@ -593,6 +598,7 @@ impl Action {
             Self::ReadingView => "preview read render",
             Self::FindInNote => "search replace",
             Self::RenameNote => "title name",
+            Self::VersionHistory => "versions earlier previous restore revisions changes",
             Self::Format(_) => "format formatting toolbar",
             Self::Heading(_) => "style paragraph heading title",
         }
@@ -626,7 +632,7 @@ impl Action {
             | Self::MoveTaskDown
             | Self::UndoDelete => Scope::TaskList,
             Self::NewEvent | Self::DeleteEvent => Scope::Calendar,
-            Self::ReadingView | Self::FindInNote | Self::RenameNote => Scope::Note,
+            Self::ReadingView | Self::FindInNote | Self::RenameNote | Self::VersionHistory => Scope::Note,
             Self::Format(_) | Self::Heading(_) => Scope::Editor,
         }
     }
@@ -689,6 +695,7 @@ impl Action {
             Self::ReadingView => &[ch!(CMD_SHIFT, P)],
             Self::FindInNote => &[ch!(CMD, F)],
             Self::RenameNote => &[ch!(NONE, F2)],
+            Self::VersionHistory => &[ch!(CMD_ALT_SHIFT, H)],
             Self::Format(tool) => match tool {
                 Tool::Bold => &[ch!(CMD, B)],
                 Tool::Italic => &[ch!(CMD, I)],

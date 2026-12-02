@@ -50,6 +50,9 @@ pub struct NoteStore {
     pub root: PathBuf,
     pub entries: Vec<NoteEntry>,
     pub last_scan: Option<Instant>,
+    /// A version history problem during a save or file operation that
+    /// otherwise succeeded, for the app to report.
+    pub history_warning: Option<String>,
 }
 
 /// A note currently open in the editor.
@@ -63,6 +66,9 @@ pub struct OpenNote {
     pub last_edit: Option<Instant>,
     /// File modification time when loaded/saved (detects external edits).
     pub disk_mtime: Option<SystemTime>,
+    /// When this editing session last kept a version of the note, or first
+    /// saved it: the periodic checkpoint while writing counts from here.
+    pub checkpoint: Option<Instant>,
 }
 
 impl OpenNote {
@@ -124,7 +130,7 @@ pub fn sanitize_component(name: &str) -> Option<String> {
 
 impl NoteStore {
     pub fn new(root: PathBuf) -> Self {
-        Self { root, entries: Vec::new(), last_scan: None }
+        Self { root, entries: Vec::new(), last_scan: None, history_warning: None }
     }
 
     /// Convert a relative `/` path to an absolute path, rejecting anything
@@ -254,25 +260,30 @@ impl NoteStore {
             text,
             last_edit: None,
             disk_mtime: self.mtime(rel),
+            checkpoint: None,
         })
     }
 
     /// Save changes. When another program also edited the file, move the
     /// revision on disk aside, beside the note, and return the copy's path.
     /// Moving (not copying) keeps exactly the revision the save displaces.
-    pub fn save(&self, note: &mut OpenNote) -> io::Result<Option<String>> {
+    /// Otherwise the replaced text may become a version (see `history`).
+    pub fn save(&mut self, note: &mut OpenNote) -> io::Result<Option<String>> {
         let hash = hash_str(&note.text);
         if hash == note.saved_hash {
             note.last_edit = None;
             return Ok(None);
         }
         let path = self.abs(&note.rel)?;
-        let conflict = match fs::read(&path) {
-            // Lossy decoding is safe for display only. Preserve original bytes before editing.
-            Ok(bytes) => !std::str::from_utf8(&bytes).is_ok_and(|disk| hash_str(disk) == note.saved_hash || disk == note.text),
-            Err(e) if e.kind() == io::ErrorKind::NotFound => false,
+        let on_disk = match fs::read(&path) {
+            Ok(bytes) => Some(bytes),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => None,
             Err(e) => return Err(e),
         };
+        // Lossy decoding is safe for display only. Preserve original bytes before editing.
+        let conflict = on_disk
+            .as_deref()
+            .is_some_and(|bytes| !std::str::from_utf8(bytes).is_ok_and(|disk| hash_str(disk) == note.saved_hash || disk == note.text));
         let backup = if conflict {
             let backup = self.conflict_backup(&note.rel, |backup_path| rename_no_replace(&path, backup_path))?;
             if let Err(error) = atomic_create(&path, note.text.as_bytes()) {
@@ -284,6 +295,13 @@ impl NoteStore {
             }
             Some(backup)
         } else {
+            if let Some(replaced) = on_disk.as_deref().filter(|bytes| *bytes != note.text.as_bytes()) {
+                let replaced_at = fs::metadata(&path).and_then(|m| m.modified()).ok();
+                // History never stands in the way of saving the note itself.
+                if let Err(e) = self.checkpoint(note, replaced, replaced_at) {
+                    self.history_warning = Some(format!("Saved, but could not keep an earlier version: {e}"));
+                }
+            }
             atomic_write(&path, note.text.as_bytes())?;
             None
         };
@@ -291,6 +309,14 @@ impl NoteStore {
         note.last_edit = None;
         note.disk_mtime = self.mtime(&note.rel);
         Ok(backup)
+    }
+
+    /// After a note moved from `from` to `to`, take its history along.
+    fn follow_history(&mut self, from: &str, to: &str) {
+        if let Err(e) = self.move_history(from, to) {
+            let name = to.rsplit('/').next().unwrap_or(to);
+            self.history_warning = Some(format!("Could not move the version history of \u{201c}{name}\u{201d}: {e}"));
+        }
     }
 
     /// Publish a conflict copy beside `rel` with `publish`, which must fail
@@ -352,6 +378,9 @@ impl NoteStore {
         } else {
             rename_no_replace(&src, &dst).map_err(|e| if e.kind() == io::ErrorKind::AlreadyExists { taken() } else { e })?;
         }
+        if !is_dir {
+            self.follow_history(rel, &new_rel);
+        }
         self.scan();
         Ok(new_rel)
     }
@@ -401,13 +430,18 @@ impl NoteStore {
             return Ok(new_rel);
         }
         let dst = self.abs(&new_rel)?;
-        rename_no_replace(&self.abs(rel)?, &dst).map_err(|e| {
+        let src = self.abs(rel)?;
+        let is_dir = src.is_dir();
+        rename_no_replace(&src, &dst).map_err(|e| {
             if e.kind() == io::ErrorKind::AlreadyExists {
                 io::Error::new(io::ErrorKind::AlreadyExists, "An item with that name already exists there")
             } else {
                 e
             }
         })?;
+        if !is_dir {
+            self.follow_history(rel, &new_rel);
+        }
         self.scan();
         Ok(new_rel)
     }
@@ -433,7 +467,8 @@ impl NoteStore {
         let file = format!("{}{ext}", truncate_bytes(stem, room));
         // Reserve the sidecar exclusively, then move the item in without
         // replacing anything. A name taken by another attempt moves on.
-        let identity = file_identity(&fs::symlink_metadata(&src)?);
+        let meta = fs::symlink_metadata(&src)?;
+        let identity = file_identity(&meta);
         for i in 1..=10_000 {
             let name = if i == 1 { format!("{ts} {file}") } else { format!("{ts}-{i} {file}") };
             let origin = trash_root.join(format!(".{name}.origin"));
@@ -444,8 +479,12 @@ impl NoteStore {
             }
             match rename_no_replace(&src, &trash_root.join(&name)) {
                 Ok(()) => {
+                    let trashed = format!("{TRASH_DIR}/{name}");
+                    if !meta.is_dir() {
+                        self.follow_history(rel, &trashed);
+                    }
                     self.scan();
-                    return Ok(format!("{TRASH_DIR}/{name}"));
+                    return Ok(trashed);
                 }
                 Err(e) => {
                     // Ours, created just above. Kept only if this move failed
@@ -521,8 +560,12 @@ impl NoteStore {
             return Err(io::Error::other("Folders are nested too deeply"));
         }
         let rel = self.free_rel(&parent, &stem, ext)?;
+        let is_dir = src.is_dir();
         rename_no_replace(&src, &self.abs(&rel)?)?;
         let _ = fs::remove_file(origin_file);
+        if !is_dir {
+            self.follow_history(&format!("{TRASH_DIR}/{trash_name}"), &rel);
+        }
         self.scan();
         Ok(rel)
     }
@@ -565,6 +608,12 @@ impl NoteStore {
                 return Err(e);
             }
             let _ = fs::remove_file(trash_root.join(format!(".{name}.origin")));
+            // A deleted note's versions go with it (a folder's went inside it).
+            if !meta.is_dir() {
+                if let Err(e) = self.clear_history(&format!("{TRASH_DIR}/{name}")) {
+                    self.history_warning = Some(format!("Could not delete the version history of a deleted note: {e}"));
+                }
+            }
             n += 1;
         }
         Ok(n)
@@ -603,7 +652,7 @@ impl NoteStore {
 
 /// Distinguishes a file from a later one at the same path: the inode on
 /// Unix, the modification time and size elsewhere.
-fn file_identity(meta: &fs::Metadata) -> u64 {
+pub(super) fn file_identity(meta: &fs::Metadata) -> u64 {
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
@@ -834,7 +883,7 @@ mod tests {
     #[test]
     fn non_utf8_note_bytes_survive_first_save() {
         let root = tmp("verify-non-utf8");
-        let notes = NoteStore::new(root.clone());
+        let mut notes = NoteStore::new(root.clone());
         let rel = "Chimie.md";
         fs::write(root.join(rel), b"r\xe9action\n").unwrap();
         let mut open = notes.open(rel).unwrap();

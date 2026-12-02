@@ -718,7 +718,7 @@ fn restore_archived(st: &mut AppState, row: &ArchivedRow, reopen: bool) {
             st.store.next_id = st.store.next_id.max(id.saturating_add(1));
             st.store.tasks.push(task);
             st.store.dirty = true;
-            if let Err(e) = st.storage.save_tasks(&mut st.store) {
+            if let Err(e) = st.save_tasks() {
                 st.store.delete_task(id);
                 st.toast_err(format!("Could not restore: {e}"));
                 return;
@@ -763,7 +763,7 @@ fn restore_archived(st: &mut AppState, row: &ArchivedRow, reopen: bool) {
         st.store.dirty = true;
         Some(new_id)
     };
-    if let Err(e) = st.storage.save_tasks(&mut st.store) {
+    if let Err(e) = st.save_tasks() {
         if let Some(id) = inserted_id { st.store.delete_task(id); }
         st.toast_err(format!("Could not restore: {e}"));
         return;
