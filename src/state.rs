@@ -266,8 +266,10 @@ impl AppState {
         self.push_toast_full(text, kind, undo_task, None);
     }
     fn push_toast_full(&mut self, text: String, kind: ToastKind, undo_task: Option<Task>, undo_event: Option<Box<crate::events::Event>>) {
-        // Keep at most a handful; collapse exact repeats.
-        self.toasts.retain(|t| t.text != text);
+        // Keep at most a handful; collapse exact repeats of plain messages.
+        // A toast that can undo something is never merged away.
+        let plain = undo_task.is_none() && undo_event.is_none();
+        self.toasts.retain(|t| !plain || t.text != text || t.undo_task.is_some() || t.undo_event.is_some());
         if self.toasts.len() >= 4 {
             self.toasts.remove(0);
         }
@@ -393,8 +395,15 @@ impl AppState {
         if self.selected_task.is_some_and(|id| self.store.task(id).is_none()) {
             self.selected_task = None;
         }
-        if self.selected_event.is_some_and(|r| self.events.event(r.id).is_none()) {
-            self.selected_event = None;
+        if let Some(r) = self.selected_event {
+            match self.events.event(r.id) {
+                None => self.selected_event = None,
+                // The occurrence moved (a refresh, an undo): show the event itself.
+                Some(e) if r.at.is_some_and(|at| !e.occurs_at(at)) => {
+                    self.selected_event = Some(EventRef { id: r.id, at: None });
+                }
+                Some(_) => {}
+            }
         }
     }
 

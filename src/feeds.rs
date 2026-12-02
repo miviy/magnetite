@@ -168,7 +168,11 @@ fn fetch(url: &str) -> Result<Vec<u8>, String> {
         if read.is_err() || body.len() > ics::MAX_BYTES {
             let _ = child.kill();
         }
-        read.map_err(|e| format!("Download failed: {e}"))?;
+        if let Err(e) = read {
+            // Reap it, so no finished curl lingers.
+            let _ = child.wait();
+            return Err(format!("Download failed: {e}"));
+        }
     }
     let mut err = String::new();
     if let Some(e) = child.stderr.take() {
@@ -279,16 +283,35 @@ fn pick_file() -> Picked {
         hide_console(&mut cmd);
         match cmd.output() {
             Ok(out) => {
-                let text = String::from_utf8_lossy(&out.stdout);
-                let path = text.trim_end_matches(['\r', '\n']);
                 // A cancelled dialog exits with an error and prints nothing.
-                return Ok((out.status.success() && !path.is_empty()).then(|| PathBuf::from(path)));
+                return Ok((out.status.success()).then(|| path_from_output(out.stdout)).flatten());
             }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
             Err(e) => return Err(format!("Could not open the file chooser: {e}")),
         }
     }
     Err(NO_PICKER.into())
+}
+
+/// The chosen path, without the line end the chooser prints. On macOS and
+/// Linux the bytes are used as they are, so a file name that isn't valid
+/// UTF-8 still opens; Windows' chooser script writes UTF-8.
+fn path_from_output(mut bytes: Vec<u8>) -> Option<PathBuf> {
+    while bytes.last().is_some_and(|b| *b == b'\n' || *b == b'\r') {
+        bytes.pop();
+    }
+    if bytes.is_empty() {
+        return None;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStringExt;
+        Some(PathBuf::from(std::ffi::OsString::from_vec(bytes)))
+    }
+    #[cfg(not(unix))]
+    {
+        Some(PathBuf::from(String::from_utf8_lossy(&bytes).into_owned()))
+    }
 }
 
 /// Open an `http(s)` link in the default browser.

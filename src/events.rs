@@ -199,9 +199,30 @@ impl Event {
 
     /// Does an occurrence of this event start at `start`?
     pub fn occurs_at(&self, start: NaiveDateTime) -> bool {
-        let mut v = Vec::with_capacity(1);
-        self.occurrences(start, start + Duration::seconds(1), &mut v);
-        v.contains(&start)
+        let Some(rule) = self.repeat else { return start == self.start };
+        let (first, d) = (self.start.date(), start.date());
+        // Checked on the rule itself, so long events that overlap many
+        // occurrences can't hide the one asked about.
+        start.time() == self.start.time()
+            && d >= first
+            && self.repeat_until.is_none_or(|u| d <= u)
+            && !self.skip.contains(&d)
+            && (d == first || rule.next_on_or_after(first, d) == Some(d))
+    }
+
+    /// Can the whole series move by `delta`? A rule every few weeks on
+    /// several weekdays can't when a day would cross into another week: its
+    /// weeks run Monday to Sunday, so that day would land in the wrong week.
+    pub fn can_shift(&self, delta: Duration) -> bool {
+        let Some(rule) = self.repeat.filter(|r| r.unit == RecurUnit::Week && r.every > 1 && r.weekdays & 0x7f != 0) else {
+            return true;
+        };
+        let Some(start) = self.start.checked_add_signed(delta) else { return false };
+        let days = (start.date() - self.start.date()).num_days();
+        let r = days.rem_euclid(7);
+        // Apart from whole weeks, every chosen weekday must stay inside its week.
+        let fits = |off: i64| (0..7).filter(|d| rule.weekdays & (1 << d) != 0).all(|d| (0..7).contains(&(d + off)));
+        r == 0 || fits(r) || fits(r - 7)
     }
 
     /// Shift the event (a whole series) by `delta`, moving its weekdays,
@@ -234,15 +255,18 @@ impl Event {
         self.location = clip(&single_line(&self.location), MAX_FIELD_CHARS);
         self.url = clip(self.url.trim(), MAX_FIELD_CHARS);
         self.notes = clip(&self.notes, MAX_NOTES_CHARS);
+        // Checked arithmetic: a hand-edited file can hold the last
+        // representable day, and loading must never panic.
+        let later = |t: NaiveDateTime, by: Duration| t.checked_add_signed(by).unwrap_or(t);
         if self.all_day {
             self.start = self.start.date().and_time(NaiveTime::MIN);
-            let end_day = if self.end.time() == NaiveTime::MIN { self.end.date() } else { self.end.date() + Duration::days(1) };
+            let end_day = if self.end.time() == NaiveTime::MIN { self.end.date() } else { self.end.date().succ_opt().unwrap_or(self.end.date()) };
             self.end = end_day.and_time(NaiveTime::MIN);
             if self.end <= self.start {
-                self.end = self.start + Duration::days(1);
+                self.end = later(self.start, Duration::days(1));
             }
         } else if self.end < self.start {
-            self.end = self.start + Duration::hours(1);
+            self.end = later(self.start, Duration::hours(1));
         }
         if let Some(rule) = self.repeat.as_mut() {
             rule.every = rule.every.max(1);
@@ -454,14 +478,22 @@ impl EventStore {
             .map(|e| (e.uid.clone(), e.id))
             .collect();
         self.events.retain(|e| e.calendar != calendar);
+        // Kept ids first, so a new id can never be one still to be kept.
+        let mut fresh = Vec::new();
         for mut e in events {
-            e.id = match kept.remove(&e.uid) {
-                Some(id) if !e.uid.is_empty() => id,
-                _ => self.alloc_id(),
-            };
             e.calendar = calendar;
             e.alert_min = None;
             e.normalize();
+            match kept.remove(&e.uid).filter(|_| !e.uid.is_empty()) {
+                Some(id) => {
+                    e.id = id;
+                    self.events.push(e);
+                }
+                None => fresh.push(e),
+            }
+        }
+        for mut e in fresh {
+            e.id = self.alloc_id();
             self.events.push(e);
         }
         self.dirty = true;
@@ -579,6 +611,9 @@ impl EventStore {
         let delta = new_start - from;
         if delta.is_zero() {
             return Some(id);
+        }
+        if scope == Scope::All && !e.can_shift(delta) {
+            return None;
         }
         let target = match scope {
             Scope::One(s) if e.repeat.is_some() => self.detach(id, s)?,
@@ -805,6 +840,49 @@ mod tests {
         let one = s.insert(Event::new(cal, "Dentist", dt(2026, 11, 5, 15, 0), dt(2026, 11, 5, 16, 0)));
         assert!(s.delete_occurrence(one, dt(2026, 11, 5, 15, 0)));
         assert!(s.event(one).is_none());
+    }
+
+    #[test]
+    fn a_series_every_two_weeks_moves_only_within_its_weeks() {
+        let mut s = EventStore::with_defaults();
+        let cal = s.writable_default();
+        // Every other week on Friday and Sunday, from Friday Nov 6, 2026.
+        let mut e = Event::new(cal, "Shift", dt(2026, 11, 6, 9, 0), dt(2026, 11, 6, 10, 0));
+        e.repeat = Some(Recurrence { weekdays: 0b1010000, ..Recurrence::simple(2, RecurUnit::Week) });
+        let id = s.insert(e);
+        // A day later would put Sunday's occurrence on a Monday of the next week.
+        assert_eq!(s.move_to(id, Scope::All, dt(2026, 11, 7, 9, 0)), None);
+        assert_eq!(s.event(id).unwrap().start, dt(2026, 11, 6, 9, 0));
+        // Earlier in the week is fine: Wednesday and Friday.
+        assert_eq!(s.move_to(id, Scope::All, dt(2026, 11, 4, 9, 0)), Some(id));
+        let rule = s.event(id).unwrap().repeat.unwrap();
+        assert_eq!(rule.weekdays, 0b10100);
+        // Any time of day, and a single occurrence, can always move.
+        assert!(s.move_to(id, Scope::All, dt(2026, 11, 4, 13, 0)).is_some());
+        assert!(s.move_to(id, Scope::One(dt(2026, 11, 6, 13, 0)), dt(2026, 11, 9, 13, 0)).is_some());
+        // Weekly series rotate freely.
+        let mut weekly = Event::new(cal, "Weekly", dt(2026, 11, 6, 9, 0), dt(2026, 11, 6, 10, 0));
+        weekly.repeat = Some(Recurrence { weekdays: 0b1010000, ..Recurrence::simple(1, RecurUnit::Week) });
+        let w = s.insert(weekly);
+        assert!(s.move_to(w, Scope::All, dt(2026, 11, 7, 9, 0)).is_some());
+    }
+
+    #[test]
+    fn long_events_and_the_last_day_never_break_lookups() {
+        // Each occurrence lasts 402 days, so hundreds overlap any moment.
+        let mut long = Event::new(1, "Long", dt(2026, 1, 1, 9, 0), dt(2027, 2, 7, 9, 0));
+        long.repeat = Some(Recurrence::simple(1, RecurUnit::Day));
+        assert!(long.occurs_at(dt(2027, 1, 20, 9, 0)));
+        assert!(!long.occurs_at(dt(2027, 1, 20, 10, 0)));
+        let last = NaiveDate::MAX.and_time(NaiveTime::MIN);
+        let mut s = EventStore::default();
+        s.calendars.push(Calendar { id: 1, name: "A".into(), color: [0; 3], visible: true, order: 0, feed: None });
+        let mut edge = Event::new(1, "Edge", last, last);
+        edge.all_day = true;
+        edge.id = 2;
+        s.events.push(edge);
+        s.normalize();
+        assert_eq!(s.events.len(), 1);
     }
 
     #[test]

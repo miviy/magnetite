@@ -13,6 +13,8 @@
 //! Export writes floating local times, so a weekly 9am class stays at 9am
 //! across daylight-saving changes wherever the file is opened.
 
+use std::rc::Rc;
+
 use chrono::{DateTime, Datelike, Duration, Local, NaiveDate, NaiveDateTime, NaiveTime, TimeZone, Utc, Weekday};
 
 use crate::events::{self, Event};
@@ -27,6 +29,13 @@ const MAX_LINE: usize = 256 * 1024;
 /// Occurrences written out for a rule that has no equivalent here
 /// ("second Tuesday of every month").
 const MAX_EXPANDED: usize = 400;
+/// Days looked at when writing out such a rule (ten years).
+const MAX_EXPAND_DAYS: i64 = 3660;
+/// Longest TZID kept; longer ones are treated as unknown.
+const MAX_TZID: usize = 128;
+/// Excluded and extra dates kept per event, and in the whole file.
+const MAX_DATES_PER_EVENT: usize = 1000;
+const MAX_DATES: usize = 100_000;
 /// Nested components tracked (VCALENDAR > VEVENT > VALARM needs three).
 const MAX_DEPTH: usize = 8;
 
@@ -45,6 +54,9 @@ pub struct Imported {
     pub skipped: usize,
     /// The file had more than [`MAX_EVENTS`] events.
     pub truncated: bool,
+    /// The file ended properly (`END:VCALENDAR`). A download that stops
+    /// early parses but is incomplete, so a subscription keeps its old copy.
+    pub complete: bool,
 }
 
 /// Parse `.ics` text, converting UTC times with the system time zone.
@@ -203,8 +215,14 @@ fn multi_line(s: &str, max: usize) -> String {
 #[derive(Clone, Debug, PartialEq)]
 struct RawTime {
     value: String,
-    tzid: Option<String>,
+    /// Shared by every value of one property, so a long list doesn't copy it.
+    tzid: Option<Rc<str>>,
     date_only: bool,
+}
+
+/// A property's TZID, if it is short enough to be a real one.
+fn tzid_param(p: &Prop) -> Option<Rc<str>> {
+    p.param("TZID").map(str::trim).filter(|t| !t.is_empty() && t.len() <= MAX_TZID).map(Rc::from)
 }
 
 impl RawTime {
@@ -214,14 +232,14 @@ impl RawTime {
             return None;
         }
         let date_only = p.param("VALUE").is_some_and(|v| v.eq_ignore_ascii_case("DATE")) || value.len() == 8;
-        Some(Self { value, tzid: p.param("TZID").map(|t| t.trim().to_string()), date_only })
+        Some(Self { value, tzid: tzid_param(p), date_only })
     }
 
-    /// Every value of a list property such as EXDATE.
-    fn list_from_prop(p: &Prop, out: &mut Vec<RawTime>) {
+    /// Up to `room` values of a list property such as EXDATE or RDATE.
+    fn list_from_prop(p: &Prop, out: &mut Vec<RawTime>, room: usize) {
         let date_only = p.param("VALUE").is_some_and(|v| v.eq_ignore_ascii_case("DATE"));
-        let tzid = p.param("TZID").map(|t| t.trim().to_string());
-        for v in p.value.split(',').map(str::trim).filter(|v| !v.is_empty() && v.len() <= 32).take(1000) {
+        let tzid = tzid_param(p);
+        for v in p.value.split(',').map(str::trim).filter(|v| !v.is_empty() && v.len() <= 32).take(room) {
             out.push(RawTime { value: v.to_string(), tzid: tzid.clone(), date_only: date_only || v.len() == 8 });
         }
     }
@@ -424,6 +442,8 @@ struct Rule {
     bymonth: Vec<u32>,
     until: Option<RawTime>,
     count: Option<u32>,
+    /// First day of the week, 0 = Monday (the default).
+    wkst: u32,
     /// Parts with no equivalent here (BYSETPOS, BYHOUR, …).
     other: bool,
 }
@@ -458,7 +478,10 @@ fn parse_rule(s: &str) -> Rule {
             }
             "BYMONTHDAY" => r.bymonthday.extend(v.split(',').take(64).filter_map(|x| x.trim().parse::<i32>().ok())),
             "BYMONTH" => r.bymonth.extend(v.split(',').take(12).filter_map(|x| x.trim().parse::<u32>().ok())),
-            "WKST" => {}
+            "WKST" => match weekday_code(v) {
+                Some(wd) => r.wkst = wd.num_days_from_monday(),
+                None => r.other = true,
+            },
             _ => r.other = true,
         }
     }
@@ -468,10 +491,55 @@ fn parse_rule(s: &str) -> Rule {
 /// How a rule maps onto this app's repeats.
 enum Plan {
     Repeat(Recurrence),
-    /// The nth weekday of a month (monthly, or yearly in one month).
-    Nth { months: u32, nth: i8, wd: Weekday },
-    /// No equivalent: keep the first occurrence only.
+    /// No equivalent repeat: the dates are written out one by one.
+    Expand(Matcher),
+    /// Not understood: keep the first occurrence only.
     FirstOnly,
+}
+
+/// The dates of a rule, tested one day at a time (for rules written out as
+/// separate events).
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Matcher {
+    /// Every `every` days.
+    Days { every: u32 },
+    /// Every `every` weeks counted from `wkst` (0 = Monday), on the weekdays
+    /// in `mask` (0 = the first day's weekday).
+    Weeks { every: u32, mask: u8, wkst: u32 },
+    /// Day `day` of every `months`th month. A month without that day is
+    /// skipped, not shortened to its last day.
+    MonthDay { months: u32, day: u32 },
+    /// The `nth` weekday (negative counts from the end) of every `months`th month.
+    Nth { months: u32, nth: i8, wd: Weekday },
+}
+
+impl Matcher {
+    fn from_recurrence(r: &Recurrence, start: NaiveDate) -> Self {
+        let every = u32::from(r.every.max(1));
+        match r.unit {
+            RecurUnit::Day => Matcher::Days { every },
+            RecurUnit::Week => Matcher::Weeks { every, mask: r.weekdays & 0x7f, wkst: 0 },
+            RecurUnit::Month => Matcher::MonthDay { months: every, day: start.day() },
+            RecurUnit::Year => Matcher::MonthDay { months: 12 * every, day: start.day() },
+        }
+    }
+
+    /// Is `d` (on or after `start`) one of the rule's dates?
+    fn hits(&self, start: NaiveDate, d: NaiveDate) -> bool {
+        let months = || (d.year() - start.year()) * 12 + d.month0() as i32 - start.month0() as i32;
+        match *self {
+            Matcher::Days { every } => (d - start).num_days() % i64::from(every.max(1)) == 0,
+            Matcher::Weeks { every, mask, wkst } => {
+                let back = (start.weekday().num_days_from_monday() + 7 - wkst) % 7;
+                let first_week = start - Duration::days(i64::from(back));
+                let week = (d - first_week).num_days().div_euclid(7);
+                let mask = if mask == 0 { 1 << start.weekday().num_days_from_monday() } else { mask };
+                week % i64::from(every.max(1)) == 0 && mask & (1 << d.weekday().num_days_from_monday()) != 0
+            }
+            Matcher::MonthDay { months: m, day } => months() % m.max(1) as i32 == 0 && d.day() == day,
+            Matcher::Nth { months: m, nth, wd } => months() % m.max(1) as i32 == 0 && nth_weekday(d.year(), d.month(), nth, wd) == Some(d),
+        }
+    }
 }
 
 fn plan(rule: &Rule, start: NaiveDate) -> Plan {
@@ -483,6 +551,16 @@ fn plan(rule: &Rule, start: NaiveDate) -> Plan {
     let plain: Option<u8> = rule.byday.iter().try_fold(0u8, |mask, (n, wd)| (*n == 0).then(|| mask | (1 << wd.num_days_from_monday())));
     let month_day_ok = rule.bymonthday.is_empty() || rule.bymonthday == [start.day() as i32];
     let month_ok = rule.bymonth.is_empty() || rule.bymonth == [start.month()];
+    // This app clamps a missing day to the month's end (Jan 31 → Feb 28);
+    // iCalendar skips such months.
+    let clamps = start.day() > 28;
+    let repeat_or_expand = |r: Recurrence| {
+        if clamps && matches!(r.unit, RecurUnit::Month | RecurUnit::Year) {
+            Plan::Expand(Matcher::from_recurrence(&r, start))
+        } else {
+            Plan::Repeat(r)
+        }
+    };
     match unit {
         RecurUnit::Day if rule.bymonthday.is_empty() && rule.bymonth.is_empty() => match plain {
             Some(0) => Plan::Repeat(Recurrence::simple(every, RecurUnit::Day)),
@@ -491,18 +569,30 @@ fn plan(rule: &Rule, start: NaiveDate) -> Plan {
             _ => Plan::FirstOnly,
         },
         RecurUnit::Week if rule.bymonthday.is_empty() && rule.bymonth.is_empty() => match plain {
-            Some(mask) => Plan::Repeat(Recurrence { weekdays: mask, ..Recurrence::simple(every, RecurUnit::Week) }),
+            Some(mask) => {
+                // Weeks here run Monday to Sunday. A rule every few weeks whose
+                // days fall on both sides of a different week start groups
+                // them differently, so it is written out instead.
+                let below = (1u8 << rule.wkst) - 1;
+                if every > 1 && rule.wkst != 0 && mask & below != 0 && mask & !below != 0 {
+                    Plan::Expand(Matcher::Weeks { every: u32::from(every), mask, wkst: rule.wkst })
+                } else {
+                    Plan::Repeat(Recurrence { weekdays: mask, ..Recurrence::simple(every, RecurUnit::Week) })
+                }
+            }
             None => Plan::FirstOnly,
         },
         RecurUnit::Month if rule.bymonth.is_empty() => match (rule.byday.as_slice(), month_day_ok) {
-            ([], true) => Plan::Repeat(Recurrence::simple(every, RecurUnit::Month)),
-            ([(nth, wd)], _) if *nth != 0 && rule.bymonthday.is_empty() => Plan::Nth { months: u32::from(every), nth: *nth, wd: *wd },
+            ([], true) => repeat_or_expand(Recurrence::simple(every, RecurUnit::Month)),
+            ([(nth, wd)], _) if *nth != 0 && rule.bymonthday.is_empty() => {
+                Plan::Expand(Matcher::Nth { months: u32::from(every), nth: *nth, wd: *wd })
+            }
             _ => Plan::FirstOnly,
         },
         RecurUnit::Year => match (rule.byday.as_slice(), month_ok, month_day_ok) {
-            ([], true, true) => Plan::Repeat(Recurrence::simple(every, RecurUnit::Year)),
+            ([], true, true) => repeat_or_expand(Recurrence::simple(every, RecurUnit::Year)),
             ([(nth, wd)], true, _) if *nth != 0 && rule.bymonthday.is_empty() => {
-                Plan::Nth { months: 12 * u32::from(every), nth: *nth, wd: *wd }
+                Plan::Expand(Matcher::Nth { months: 12 * u32::from(every), nth: *nth, wd: *wd })
             }
             _ => Plan::FirstOnly,
         },
@@ -526,6 +616,9 @@ struct RawEvent {
     duration: Option<i64>,
     rrule: Option<String>,
     exdates: Vec<RawTime>,
+    /// Extra dates (RDATE), and whether any were periods (not kept).
+    rdates: Vec<RawTime>,
+    rdate_periods: bool,
     recurrence_id: Option<RawTime>,
     cancelled: bool,
     alert_min: Option<u32>,
@@ -543,6 +636,8 @@ struct Reader {
     zone_rules: Vec<ZoneRule>,
     zones: Vec<(String, Vec<ZoneRule>)>,
     default_zone: Option<String>,
+    /// EXDATE and RDATE values kept so far, in the whole file.
+    dates: usize,
     out: Imported,
 }
 
@@ -596,6 +691,9 @@ impl Reader {
         // Tolerate a missing END by closing back to the matching BEGIN.
         let Some(pos) = self.stack.iter().rposition(|c| c == name) else { return };
         self.stack.truncate(pos);
+        if name == "VCALENDAR" && pos == 0 {
+            self.out.complete = true;
+        }
         match name {
             "VEVENT" => {
                 if let Some(e) = self.event.take() {
@@ -652,7 +750,17 @@ impl Reader {
             "DTEND" => e.end = RawTime::from_prop(p),
             "DURATION" => e.duration = parse_duration(p.value),
             "RRULE" if e.rrule.is_none() => e.rrule = Some(p.value.chars().take(1000).collect()),
-            "EXDATE" if e.exdates.len() < 1000 => RawTime::list_from_prop(p, &mut e.exdates),
+            "EXDATE" | "RDATE" => {
+                let list = if p.name == "EXDATE" { &mut e.exdates } else { &mut e.rdates };
+                if p.name == "RDATE" && p.param("VALUE").is_some_and(|v| v.eq_ignore_ascii_case("PERIOD")) {
+                    e.rdate_periods = true;
+                    return;
+                }
+                let room = MAX_DATES_PER_EVENT.saturating_sub(list.len()).min(MAX_DATES.saturating_sub(self.dates));
+                let before = list.len();
+                RawTime::list_from_prop(p, list, room);
+                self.dates += list.len() - before;
+            }
             "RECURRENCE-ID" => e.recurrence_id = RawTime::from_prop(p),
             "STATUS" => e.cancelled = p.value.trim().eq_ignore_ascii_case("CANCELLED"),
             _ => {}
@@ -711,28 +819,51 @@ impl Reader {
             return parse_date(t.value.get(..8)?).map(|d| (d.and_time(NaiveTime::MIN), true));
         }
         let (wall, utc) = parse_datetime(&t.value)?;
+        Some((self.wall_to_local(t, wall, utc, to_local), false))
+    }
+
+    /// Local time of a wall-clock time in `t`'s zone (UTC when `utc`).
+    fn wall_to_local(&self, t: &RawTime, wall: NaiveDateTime, utc: bool, to_local: &dyn Fn(NaiveDateTime) -> NaiveDateTime) -> NaiveDateTime {
         if utc {
-            return Some((to_local(wall), false));
+            return to_local(wall);
         }
         let zone = t.tzid.as_deref().or(self.default_zone.as_deref());
-        let Some(zone) = zone else { return Some((wall, false)) };
+        let Some(zone) = zone else { return wall };
         if is_utc_zone(zone) {
-            return Some((to_local(wall), false));
+            return to_local(wall);
         }
         match self.zones.iter().find(|(id, _)| id == zone).and_then(|(_, rules)| zone_offset(rules, wall)) {
-            Some(offset) => Some((to_local(wall - Duration::seconds(i64::from(offset))), false)),
+            Some(offset) => to_local(wall - Duration::seconds(i64::from(offset))),
             // Unknown zone: most likely the user's own.
-            None => Some((wall, false)),
+            None => wall,
         }
+    }
+
+    /// The source wall-clock start of a timed time with a zone, when the
+    /// zone's distance from local time changes during the year (a calendar
+    /// kept in another country, or in UTC): repeating it in local time would
+    /// drift by an hour, so its dates are converted one by one.
+    fn drifting_wall(&self, t: &RawTime, to_local: &dyn Fn(NaiveDateTime) -> NaiveDateTime) -> Option<(NaiveDateTime, bool)> {
+        if t.date_only {
+            return None;
+        }
+        let (wall, utc) = parse_datetime(&t.value)?;
+        let gap = |w: NaiveDateTime| self.wall_to_local(t, w, utc, to_local) - w;
+        let first = gap(wall);
+        (1..=12)
+            .filter_map(|k| wall.checked_add_signed(Duration::days(30 * k)))
+            .any(|w| gap(w) != first)
+            .then_some((wall, utc))
     }
 
     fn finish(mut self, to_local: &dyn Fn(NaiveDateTime) -> NaiveDateTime) -> Imported {
         let raw = std::mem::take(&mut self.events);
-        // Moved or cancelled occurrences of a series, by UID: their original starts.
-        let mut overridden: Vec<(String, NaiveDate)> = Vec::new();
+        // Moved or cancelled occurrences of a series, by UID: their original
+        // local starts (an all-day RECURRENCE-ID names its whole day).
+        let mut overridden: Vec<(String, Excluded)> = Vec::new();
         for e in raw.iter().filter(|e| e.recurrence_id.is_some()) {
-            if let Some((t, _)) = e.recurrence_id.as_ref().and_then(|r| self.resolve(r, to_local)) {
-                overridden.push((e.uid.clone(), t.date()));
+            if let Some(x) = e.recurrence_id.as_ref().and_then(|r| self.excluded(r, to_local)) {
+                overridden.push((e.uid.clone(), x));
             }
         }
         let mut out = Vec::new();
@@ -752,10 +883,11 @@ impl Reader {
             let end = match (&e.end, e.duration) {
                 (Some(end), _) => self.resolve(end, to_local).map(|(t, _)| t),
                 (None, Some(secs)) => start.checked_add_signed(Duration::seconds(secs)),
-                (None, None) if all_day => Some(start + Duration::days(1)),
+                (None, None) if all_day => start.checked_add_signed(Duration::days(1)),
                 (None, None) => Some(start),
             };
-            let end = end.filter(|t| *t >= start).unwrap_or(if all_day { start + Duration::days(1) } else { start });
+            let one_day = start.checked_add_signed(Duration::days(1)).unwrap_or(start);
+            let end = end.filter(|t| *t >= start).unwrap_or(if all_day { one_day } else { start });
             let mut ev = Event::new(0, e.summary.clone(), start, end);
             ev.all_day = all_day;
             ev.location = e.location.clone();
@@ -766,28 +898,72 @@ impl Reader {
             if ev.title.trim().is_empty() {
                 ev.title = "Untitled event".into();
             }
-            if e.recurrence_id.is_some() {
-                // A moved occurrence: its own event, apart from the series.
-                ev.uid = format!("{}#{}", e.uid, start.format("%Y%m%dT%H%M%S"));
+            if let Some(rid) = &e.recurrence_id {
+                // A moved occurrence: its own event, apart from the series,
+                // named by the occurrence it replaces (as written, so it is
+                // the same on every computer and every refresh).
+                ev.uid = format!("{}#{}", e.uid, rid.value);
                 out.push(ev);
                 continue;
             }
-            let mut skip: Vec<NaiveDate> = e.exdates.iter().filter_map(|x| self.resolve(x, to_local)).map(|(t, _)| t.date()).collect();
-            skip.extend(overridden.iter().filter(|(uid, _)| !uid.is_empty() && *uid == e.uid).map(|(_, d)| *d));
+            let mut skip: Vec<Excluded> = e.exdates.iter().filter_map(|x| self.excluded(x, to_local)).collect();
+            skip.extend(overridden.iter().filter(|(uid, _)| !uid.is_empty() && *uid == e.uid).map(|(_, x)| *x));
+            let len = ev.duration();
+            let base = ev.clone();
             match &e.rrule {
-                None => out.push(ev),
-                Some(text) => self.apply_rule(ev, &parse_rule(text), skip, to_local, &mut out),
+                None => {
+                    self.push(&mut out, ev);
+                }
+                Some(text) => {
+                    let source = e.start.as_ref().and_then(|s| self.drifting_wall(s, to_local).map(|w| (s, w)));
+                    self.apply_rule(ev, &parse_rule(text), &skip, source, to_local, &mut out);
+                }
+            }
+            // Extra dates (RDATE) become separate events.
+            for r in &e.rdates {
+                let Some((at, _)) = self.resolve(r, to_local) else { continue };
+                if at == start {
+                    continue;
+                }
+                let mut copy = base.clone();
+                copy.start = at;
+                copy.end = at.checked_add_signed(len).unwrap_or(at);
+                copy.uid = format!("{}#{}", e.uid, r.value);
+                self.push(&mut out, copy);
+            }
+            if e.rdate_periods {
+                self.out.simplified += 1;
             }
         }
         self.out.events = out;
         self.out
     }
 
+    /// Add an event unless the file's event limit is reached.
+    fn push(&mut self, out: &mut Vec<Event>, ev: Event) -> bool {
+        if out.len() >= MAX_EVENTS {
+            self.out.truncated = true;
+            return false;
+        }
+        out.push(ev);
+        true
+    }
+
+    /// An EXDATE or RECURRENCE-ID: a whole day, or one local start time.
+    fn excluded(&self, t: &RawTime, to_local: &dyn Fn(NaiveDateTime) -> NaiveDateTime) -> Option<Excluded> {
+        let (at, date_only) = self.resolve(t, to_local)?;
+        Some(if date_only { Excluded::Day(at.date()) } else { Excluded::At(at) })
+    }
+
+    /// `source`: the start's property and wall-clock time, for a start whose
+    /// zone drifts against local time (see [`Self::drifting_wall`]).
+    #[allow(clippy::too_many_arguments)]
     fn apply_rule(
         &mut self,
         mut ev: Event,
         rule: &Rule,
-        skip: Vec<NaiveDate>,
+        skip: &[Excluded],
+        source: Option<(&RawTime, (NaiveDateTime, bool))>,
         to_local: &dyn Fn(NaiveDateTime) -> NaiveDateTime,
         out: &mut Vec<Event>,
     ) {
@@ -797,7 +973,12 @@ impl Reader {
             let (t, date_only) = self.resolve(u, to_local)?;
             Some(if !date_only && t.time() < start.time() { t.date().pred_opt()? } else { t.date() })
         });
-        match plan(rule, start.date()) {
+        let plan = match plan(rule, start.date()) {
+            // Repeating in local time would drift: write the dates out.
+            Plan::Repeat(rec) if source.is_some() => Plan::Expand(Matcher::from_recurrence(&rec, source.map_or(start, |s| s.1 .0).date())),
+            p => p,
+        };
+        match plan {
             Plan::Repeat(rec) => {
                 ev.repeat = Some(rec);
                 ev.repeat_until = until;
@@ -815,42 +996,85 @@ impl Reader {
                     }
                     ev.repeat_until = Some(ev.repeat_until.map_or(last, |u| u.min(last)));
                 }
-                ev.skip = skip;
+                // A timed exclusion names one occurrence: only its start time counts.
+                ev.skip = skip
+                    .iter()
+                    .filter_map(|x| match *x {
+                        Excluded::Day(d) => Some(d),
+                        Excluded::At(t) if ev.all_day || t.time() == start.time() => Some(t.date()),
+                        Excluded::At(_) => None,
+                    })
+                    .collect();
                 ev.skip.sort_unstable();
                 ev.skip.dedup();
-                out.push(ev);
+                self.push(out, ev);
             }
-            Plan::Nth { months, nth, wd } => {
+            Plan::Expand(matcher) => {
+                let (wall, utc) = source.map_or((start, false), |s| s.1);
+                let raw = source.map(|s| s.0);
+                // A rule without an end is written out around today.
+                let today = to_local(Utc::now().naive_utc()).date();
+                let open = until.is_none() && rule.count.is_none();
+                let first_day = wall.date();
+                let from = if open { first_day.max(today - Duration::days(366)) } else { first_day };
+                let horizon = if open { today + Duration::days(2 * 366) } else { first_day + Duration::days(MAX_EXPAND_DAYS) };
+                let count = rule.count.map(|c| c as usize);
+                let (mut seen, mut made) = (0usize, 0usize);
+                let mut cut = false;
                 let len = ev.duration();
-                let limit = rule.count.unwrap_or(MAX_EXPANDED as u32).min(MAX_EXPANDED as u32) as usize;
-                let last = until.unwrap_or(start.date() + Duration::days(5 * 366));
-                let mut month = start.date().with_day(1).unwrap_or(start.date());
-                let mut made = 0;
-                for _ in 0..(MAX_EXPANDED * 12) {
-                    if made >= limit || month > last {
-                        break;
-                    }
-                    if let Some(day) = nth_weekday(month.year(), month.month(), nth, wd) {
-                        if day >= start.date() && day <= last {
-                            made += 1;
-                            if !skip.contains(&day) {
-                                let mut copy = ev.clone();
-                                copy.start = day.and_time(start.time());
-                                copy.end = copy.start + len;
-                                copy.uid = format!("{}#{}", ev.uid, day.format("%Y%m%d"));
-                                out.push(copy);
+                let mut day = first_day;
+                while day <= horizon {
+                    // The first day always counts, as iCalendar's DTSTART does.
+                    if day == first_day || matcher.hits(first_day, day) {
+                        let w = day.and_time(wall.time());
+                        let at = match raw {
+                            Some(t) => self.wall_to_local(t, w, utc, to_local),
+                            None => w,
+                        };
+                        if until.is_some_and(|u| at.date() > u) || count.is_some_and(|c| seen >= c) {
+                            break;
+                        }
+                        seen += 1;
+                        let excluded = skip.iter().any(|x| match *x {
+                            Excluded::Day(d) => d == at.date(),
+                            Excluded::At(t) => t == at,
+                        });
+                        if day >= from && !excluded {
+                            if made >= MAX_EXPANDED {
+                                cut = true;
+                                break;
                             }
+                            let mut copy = ev.clone();
+                            copy.start = at;
+                            copy.end = at.checked_add_signed(len).unwrap_or(at);
+                            copy.uid = format!("{}#{}", ev.uid, day.format("%Y%m%d"));
+                            if !self.push(out, copy) {
+                                return;
+                            }
+                            made += 1;
                         }
                     }
-                    month = crate::model::add_months(month, months as i32);
+                    let Some(next) = day.succ_opt() else { break };
+                    day = next;
+                }
+                // A finite rule with more dates than are written out is reported.
+                if cut && !open {
+                    self.out.simplified += 1;
                 }
             }
             Plan::FirstOnly => {
                 self.out.simplified += 1;
-                out.push(ev);
+                self.push(out, ev);
             }
         }
     }
+}
+
+/// An excluded occurrence: a whole day, or one start time.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Excluded {
+    Day(NaiveDate),
+    At(NaiveDateTime),
 }
 
 /// `#RRGGBB` (or `RRGGBB`), ignoring a trailing alpha pair.
@@ -897,7 +1121,10 @@ pub fn write(name: &str, events: &[&Event], deadlines: &[&Task], stamp: DateTime
             w.prop("DTEND;VALUE=DATE", &e.end.format("%Y%m%d").to_string());
         } else {
             w.prop("DTSTART", &e.start.format("%Y%m%dT%H%M%S").to_string());
-            w.prop("DTEND", &e.end.format("%Y%m%dT%H%M%S").to_string());
+            // A moment without length has no DTEND (it must come after DTSTART).
+            if e.end > e.start {
+                w.prop("DTEND", &e.end.format("%Y%m%dT%H%M%S").to_string());
+            }
         }
         w.prop("SUMMARY", &escape(&e.title));
         if !e.location.is_empty() {
@@ -934,11 +1161,7 @@ pub fn write(name: &str, events: &[&Event], deadlines: &[&Task], stamp: DateTime
         w.prop("UID", &format!("task-{}-{}@magnetite", t.id, t.created.format("%Y%m%dT%H%M%S")));
         w.prop("DTSTAMP", &stamp);
         match t.due_time {
-            Some(time) => {
-                let at = due.and_time(time).format("%Y%m%dT%H%M%S").to_string();
-                w.prop("DTSTART", &at);
-                w.prop("DTEND", &at);
-            }
+            Some(time) => w.prop("DTSTART", &due.and_time(time).format("%Y%m%dT%H%M%S").to_string()),
             None => {
                 w.prop("DTSTART;VALUE=DATE", &due.format("%Y%m%d").to_string());
                 w.prop("DTEND;VALUE=DATE", &(due + Duration::days(1)).format("%Y%m%d").to_string());
@@ -1042,7 +1265,16 @@ mod tests {
         d(y, m, day).and_hms_opt(h, mi, 0).unwrap()
     }
     /// The test machine's zone is irrelevant: pretend local time is UTC−5.
+    /// The test machine's own zone is irrelevant: pretend it is New York
+    /// (UTC−4 from the second Sunday of March to the first of November).
     fn eastern(utc: NaiveDateTime) -> NaiveDateTime {
+        let y = utc.year();
+        let begins = nth_weekday(y, 3, 2, Weekday::Sun).unwrap().and_hms_opt(7, 0, 0).unwrap();
+        let ends = nth_weekday(y, 11, 1, Weekday::Sun).unwrap().and_hms_opt(6, 0, 0).unwrap();
+        utc - Duration::hours(if utc >= begins && utc < ends { 4 } else { 5 })
+    }
+    /// A machine on UTC−5 all year (no daylight time).
+    fn fixed_minus_five(utc: NaiveDateTime) -> NaiveDateTime {
         utc - Duration::hours(5)
     }
     fn parse(text: &str) -> Imported {
@@ -1138,10 +1370,9 @@ END:VCALENDAR\r\n";
         assert!(moved.repeat.is_none());
         assert_ne!(moved.uid, bio.uid);
 
-        // October is daylight time in New York: 14:00Z → 10:00 at UTC−4, but
-        // the conversion uses the machine's zone (UTC−5 here): 9:00.
+        // October is daylight time in New York: 14:00Z is 10:00 there.
         let oh = find("Office hours with a very long title that goes on and on and is folded across lines");
-        assert_eq!(oh.start, dt(2026, 10, 15, 9, 0));
+        assert_eq!(oh.start, dt(2026, 10, 15, 10, 0));
         assert_eq!(oh.url, "https://meet.example.com/abc-defg");
 
         let brk = find("Thanksgiving break");
@@ -1151,11 +1382,22 @@ END:VCALENDAR\r\n";
 
     #[test]
     fn daylight_time_rules_apply_to_zoned_times() {
-        // 9:00 in New York in October (EDT, UTC−4) is 13:00Z = 8:00 at UTC−5.
         let text = GOOGLE.replace("20261102T090000\r\nDTEND;TZID=America/New_York:20261102T101500", "20261005T090000\r\nDTEND;TZID=America/New_York:20261005T101500");
+        // In New York itself the class stays a 9:00 repeating event.
         let got = parse(&text);
         let bio = got.events.iter().find(|e| e.title == "Biology 101").unwrap();
-        assert_eq!(bio.start, dt(2026, 10, 5, 8, 0));
+        assert_eq!(bio.start, dt(2026, 10, 5, 9, 0));
+        assert!(bio.repeat.is_some());
+        // On a machine without daylight time, 9:00 New York is 8:00 in October
+        // (13:00Z) but 9:00 in November (14:00Z): the dates are written out.
+        let got = parse_with(&text, fixed_minus_five).unwrap();
+        let bio: Vec<_> = got.events.iter().filter(|e| e.title == "Biology 101").collect();
+        assert!(bio.iter().all(|e| e.repeat.is_none()));
+        let starts: Vec<_> = bio.iter().map(|e| e.start).collect();
+        assert!(starts.contains(&dt(2026, 10, 5, 8, 0)) && starts.contains(&dt(2026, 11, 2, 9, 0)), "{starts:?}");
+        // The skipped and moved Wednesdays stay out; the series ends December 9.
+        assert!(!starts.iter().any(|s| s.date() == d(2026, 11, 25) || s.date() == d(2026, 11, 18)));
+        assert_eq!(starts.iter().max().map(|s| s.date()), Some(d(2026, 12, 9)));
         assert_eq!(nth_weekday(2026, 3, 2, Weekday::Sun), Some(d(2026, 3, 8)));
         assert_eq!(nth_weekday(2026, 10, -1, Weekday::Sun), Some(d(2026, 10, 25)));
         assert_eq!(nth_weekday(2026, 2, 5, Weekday::Mon), None);
@@ -1186,6 +1428,44 @@ END:VCALENDAR\r\n";
         let got = event("FREQ=MONTHLY;BYDAY=MO,TU;BYSETPOS=-1");
         assert_eq!((got.events.len(), got.simplified), (1, 1));
         assert!(got.events[0].repeat.is_none());
+    }
+
+    #[test]
+    fn rules_this_app_cannot_repeat_are_written_out_exactly() {
+        let event = |start: &str, rule: &str| {
+            let text = ics(&format!("BEGIN:VEVENT\r\nUID:x\r\nDTSTART:{start}\r\nRRULE:{rule}\r\nSUMMARY:x\r\nEND:VEVENT"));
+            parse(&text).events.iter().map(|e| e.start).collect::<Vec<_>>()
+        };
+        // Months without a 31st are skipped, not shortened.
+        assert_eq!(event("20270131T090000", "FREQ=MONTHLY;COUNT=3"), [dt(2027, 1, 31, 9, 0), dt(2027, 3, 31, 9, 0), dt(2027, 5, 31, 9, 0)]);
+        // RFC 5545's example: every other week on Tuesday and Sunday, weeks starting Sunday.
+        let rfc = event("19970805T090000", "FREQ=WEEKLY;INTERVAL=2;COUNT=4;BYDAY=TU,SU;WKST=SU");
+        let rfc_day = |m, day| NaiveDate::from_ymd_opt(1997, m, day).unwrap().and_hms_opt(9, 0, 0).unwrap();
+        assert_eq!(rfc, [rfc_day(8, 5), rfc_day(8, 17), rfc_day(8, 19), rfc_day(8, 31)]);
+        // With weeks starting Monday the same days map to a normal repeat.
+        let text = ics("BEGIN:VEVENT\r\nUID:x\r\nDTSTART:19970805T090000\r\nRRULE:FREQ=WEEKLY;INTERVAL=2;BYDAY=TU,TH;WKST=SU\r\nEND:VEVENT");
+        assert!(parse(&text).events[0].repeat.is_some());
+        // A long finite rule is written out in full, up to the limit.
+        assert_eq!(event("20261102T090000", "FREQ=MONTHLY;BYDAY=1MO;COUNT=72").len(), 72);
+    }
+
+    #[test]
+    fn exceptions_extra_dates_and_moved_occurrences() {
+        let text = ics("BEGIN:VEVENT\r\nUID:s@x\r\nDTSTART:20261102T090000\r\nRRULE:FREQ=DAILY;COUNT=5\r\n\
+EXDATE:20261103T100000,20261104T090000\r\nRDATE:20261120T090000\r\nSUMMARY:x\r\nEND:VEVENT\r\n\
+BEGIN:VEVENT\r\nUID:s@x\r\nRECURRENCE-ID:20261105T090000\r\nDTSTART:20261105T140000\r\nSUMMARY:x moved\r\nEND:VEVENT");
+        let got = parse(&text);
+        let series = got.events.iter().find(|e| e.repeat.is_some()).unwrap();
+        // Only the EXDATE at the series' own time removes an occurrence.
+        assert_eq!(series.skip, [d(2026, 11, 4), d(2026, 11, 5)]);
+        let moved = got.events.iter().find(|e| e.title == "x moved").unwrap();
+        assert_eq!(moved.uid, "s@x#20261105T090000", "named by the occurrence it replaces");
+        let extra = got.events.iter().find(|e| e.repeat.is_none() && e.title == "x").unwrap();
+        assert_eq!(extra.start, dt(2026, 11, 20, 9, 0));
+        assert!(got.complete);
+        // A download that stops early is marked incomplete.
+        let cut = "BEGIN:VCALENDAR\r\nBEGIN:VEVENT\r\nDTSTART:20261102T090000\r\nSUMMARY:x\r\nEND:VEVENT\r\nBEGIN:VEV";
+        assert!(!parse_with(cut, eastern).unwrap().complete);
     }
 
     #[test]

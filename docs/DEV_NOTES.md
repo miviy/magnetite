@@ -181,7 +181,10 @@ When a task's `reminder` changes, reset `reminder_fired = false`.
   `st.events: EventStore` (`events.rs`, saved as `calendar.json` with the same crash-safe
   pattern as tasks). Mutate through `insert`, `event_mut` (marks dirty), `move_to`, `resize`,
   `delete_occurrence`. A repeating event stores its `Recurrence` once; `Event::occurrences`
-  projects only the visible range, so never expand a series into stored copies. Edits from a
+  projects only the visible range, so never expand a series made here into stored copies.
+  The one exception is `.ics` import: a rule the native `Recurrence` can't represent exactly
+  (nth weekday, month-end days, a non-Monday week start, or a zone whose daylight time differs
+  from local time) is written out as separate events, bounded by `ics::MAX_EXPANDED`. Edits from a
   drag go through `planner::change_event`, which asks "this one or all" for a repeating event.
   `st.selected_event` opens the editor panel (the task detail panel's slot). Subscribed calendars
   (`Calendar::feed`) are read-only; `replace_feed_events` swaps in a fresh copy and keeps ids by UID.

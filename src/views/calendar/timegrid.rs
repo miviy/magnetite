@@ -74,7 +74,9 @@ struct Layout {
     strip: Vec<Vec<StripItem>>,
 }
 
-fn gather(st: &AppState, start: NaiveDate, days: usize) -> Layout {
+fn gather(st: &AppState, start: NaiveDate, days: usize, hour_h: f32) -> Layout {
+    // A short block is drawn at least MIN_BLOCK_H tall: lay it out that tall.
+    let min_len = ((MIN_BLOCK_H + 2.0) / hour_h.max(1.0) * 60.0).ceil() as i64;
     let mut segs = Vec::new();
     let mut strip: Vec<Vec<StripItem>> = vec![Vec::new(); days];
     let end = add_days(start, days as i64);
@@ -128,14 +130,15 @@ fn gather(st: &AppState, start: NaiveDate, days: usize) -> Layout {
     for day in 0..days {
         let mut idxs: Vec<usize> = segs.iter().enumerate().filter(|(_, s)| s.day == day).map(|(i, _)| i).collect();
         idxs.sort_by_key(|&i| (segs[i].top, -segs[i].bottom));
-        assign_columns(&mut segs, &idxs);
+        assign_columns(&mut segs, &idxs, min_len);
     }
     Layout { segs, strip }
 }
 
 /// Side-by-side columns for overlapping segments of one day (`order` is
 /// sorted by start). Each cluster of overlapping segments shares its width.
-fn assign_columns(segs: &mut [Seg], order: &[usize]) {
+/// `min_len` is how many minutes the shortest drawn block covers.
+fn assign_columns(segs: &mut [Seg], order: &[usize], min_len: i64) {
     let mut cluster: Vec<usize> = Vec::new();
     let mut cols_end: Vec<i64> = Vec::new();
     let mut cluster_end = i64::MIN;
@@ -149,7 +152,7 @@ fn assign_columns(segs: &mut [Seg], order: &[usize]) {
     };
     for &i in order {
         // A short item still takes up room on screen.
-        let (top, bottom) = (segs[i].top, segs[i].bottom.max(segs[i].top + 20));
+        let (top, bottom) = (segs[i].top, segs[i].bottom.max(segs[i].top + min_len));
         if top >= cluster_end && !cluster.is_empty() {
             flush(segs, &mut cluster, &mut cols_end);
         }
@@ -200,7 +203,7 @@ impl Geo {
 #[allow(clippy::too_many_arguments)]
 pub(super) fn show(ui: &mut egui::Ui, st: &mut AppState, cs: &CalState, rect: Rect, start: NaiveDate, days: usize, pal: &Palette, acts: &mut Acts) {
     let days = days.clamp(1, 7);
-    let layout = gather(st, start, days);
+    let layout = gather(st, start, days, st.settings.calendar_hour_height);
     let hour_h = st.settings.calendar_hour_height;
     let col_w = ((rect.width() - GUTTER) / days as f32).max(24.0);
     let left = rect.left() + GUTTER;
@@ -236,7 +239,9 @@ pub(super) fn show(ui: &mut egui::Ui, st: &mut AppState, cs: &CalState, rect: Re
     }
 
     // ----- all-day strip -----
-    let rows = layout.strip.iter().map(Vec::len).max().unwrap_or(0).min(STRIP_MAX_ROWS + 1);
+    // The Day view has room for more all-day rows (and nowhere else to go).
+    let max_rows = if days == 1 { 3 * STRIP_MAX_ROWS } else { STRIP_MAX_ROWS };
+    let rows = layout.strip.iter().map(Vec::len).max().unwrap_or(0).min(max_rows + 1);
     let strip_h = 6.0 + rows.max(1) as f32 * (STRIP_ROW + 2.0);
     let strip = Rect::from_min_size(egui::pos2(rect.left(), rect.top() + HDR), egui::vec2(rect.width(), strip_h));
     painter.text(egui::pos2(rect.left() + GUTTER - 8.0, strip.top() + 4.0 + STRIP_ROW / 2.0), Align2::RIGHT_CENTER, "all day", FontId::proportional(10.5), pal.muted);
@@ -253,7 +258,7 @@ pub(super) fn show(ui: &mut egui::Ui, st: &mut AppState, cs: &CalState, rect: Re
         } else if resp.clicked() {
             acts.select_day = Some(date);
         }
-        let shown = if items.len() > STRIP_MAX_ROWS + 1 { STRIP_MAX_ROWS } else { items.len() };
+        let shown = if items.len() > max_rows + 1 { max_rows } else { items.len() };
         for (k, item) in items.iter().take(shown).enumerate() {
             let r = Rect::from_min_size(egui::pos2(cell.left() + 2.0, cell.top() + 4.0 + k as f32 * (STRIP_ROW + 2.0)), egui::vec2(col_w - 4.0, STRIP_ROW));
             match *item {
@@ -266,7 +271,10 @@ pub(super) fn show(ui: &mut egui::Ui, st: &mut AppState, cs: &CalState, rect: Re
             let more = ui.interact(r, EId::new(("magnetite.tg.more", day)), Sense::click());
             let c = if more.hovered() { text } else { pal.muted };
             painter.text(egui::pos2(r.left() + 6.0, r.center().y), Align2::LEFT_CENTER, format!("+{} more", items.len() - shown), FontId::proportional(11.5), c);
-            if more.on_hover_text("Show this day").clicked() {
+            // The hidden items, by name; in a Week view a click shows the day.
+            let hidden: Vec<String> = items[shown..].iter().take(20).filter_map(|i| strip_title(st, i)).collect();
+            let more = more.on_hover_text(hidden.join("\n"));
+            if more.clicked() && days > 1 {
                 acts.open_day = Some(date);
             }
         }
@@ -302,6 +310,14 @@ pub(super) fn show(ui: &mut egui::Ui, st: &mut AppState, cs: &CalState, rect: Re
     if let Some(day) = strip_drop {
         let r = Rect::from_min_size(egui::pos2(left + day as f32 * col_w, strip.top()), egui::vec2(col_w, strip_h));
         painter.rect_stroke(r.shrink(1.0), 3, Stroke::new(2.0, pal.accent), StrokeKind::Inside);
+    }
+}
+
+/// Title of an all-day strip item, for the "+N more" list.
+fn strip_title(st: &AppState, item: &StripItem) -> Option<String> {
+    match *item {
+        StripItem::Event(e) => event_at(st, e.idx, e.id).map(|ev| ev.title.clone()),
+        StripItem::Task { idx, id } => task_at(st, idx, id).map(|t| format!("Due: {}", t.title)),
     }
 }
 
@@ -364,7 +380,8 @@ fn grid(ui: &mut egui::Ui, st: &mut AppState, cs: &CalState, geo: &Geo, content:
         let pointer = ui.ctx().pointer_interact_pos();
         if let (Some(p), Some(pos)) = (super::released::<DragEvent>(&resp), pointer) {
             // Keep the spot where the block was grabbed under the pointer.
-            let to = snap(geo.time_at(day, pos.y, latest) - Duration::minutes(p.grab_min.rem_euclid(24 * 60)), SNAP_MIN);
+            // The grabbed spot (a later day of a long event included) lands under the pointer.
+            let to = snap(geo.time_at(day, pos.y, latest) - Duration::minutes(p.grab_min), SNAP_MIN);
             if st.events.event(p.id).is_some_and(|e| e.all_day) {
                 acts.retime_event = Some((p.id, p.at, geo.time_at(day, pos.y, latest), false));
             } else {
@@ -378,7 +395,7 @@ fn grid(ui: &mut egui::Ui, st: &mut AppState, cs: &CalState, geo: &Geo, content:
         if let Some(pos) = pointer.filter(|_| resp.contains_pointer()) {
             if let Some(p) = resp.dnd_hover_payload::<DragEvent>() {
                 let len = st.events.event(p.id).map_or(60, |e| if e.all_day { i64::from(st.settings.calendar_event_minutes) } else { e.duration().num_minutes() });
-                let grab = if st.events.event(p.id).is_some_and(|e| e.all_day) { 0 } else { p.grab_min.rem_euclid(24 * 60) };
+                let grab = if st.events.event(p.id).is_some_and(|e| e.all_day) { 0 } else { p.grab_min };
                 hover_drop = Some((day, geo.time_at(day, pos.y, latest) - Duration::minutes(grab), len.max(15)));
             } else if resp.dnd_hover_payload::<DragTask>().is_some() {
                 hover_drop = Some((day, geo.time_at(day, pos.y, latest), 0));
@@ -405,7 +422,8 @@ fn grid(ui: &mut egui::Ui, st: &mut AppState, cs: &CalState, geo: &Geo, content:
         let still = ui.input(|i| i.pointer.primary_down());
         if let Some(pos) = ui.ctx().pointer_interact_pos() {
             let to = geo.time_at(day, pos.y, 24 * 60);
-            let (a, b) = if to >= from { (from, to.max(from + Duration::minutes(i64::from(SNAP_MIN)))) } else { (to, from + Duration::minutes(i64::from(SNAP_MIN))) };
+            let (a, b) = if to >= from { (from, to) } else { (to, from) };
+            let b = b.max(a + Duration::minutes(i64::from(SNAP_MIN)));
             let r = span_rect(geo, day, a, b);
             painter.rect(r.shrink2(egui::vec2(2.0, 0.5)), 5, pal.accent.gamma_multiply(0.30), Stroke::new(1.5, pal.accent), StrokeKind::Inside);
             painter.text(r.left_top() + egui::vec2(8.0, 4.0), Align2::LEFT_TOP, events::time_range(a, b, false), FontId::proportional(11.5), text);
@@ -624,12 +642,17 @@ mod tests {
     fn overlapping_items_share_the_column() {
         // 9–10, 9:30–11 and 10–10:30 overlap; 12–13 stands alone.
         let mut segs = vec![seg(540, 600), seg(570, 660), seg(600, 630), seg(720, 780)];
-        assign_columns(&mut segs, &[0, 1, 2, 3]);
+        assign_columns(&mut segs, &[0, 1, 2, 3], 20);
         let cols: Vec<_> = segs.iter().map(|s| (s.col, s.cols)).collect();
         assert_eq!(cols, [(0, 2), (1, 2), (0, 2), (0, 1)]);
         // Back-to-back items don't overlap.
         let mut segs = vec![seg(540, 600), seg(600, 660)];
-        assign_columns(&mut segs, &[0, 1]);
+        assign_columns(&mut segs, &[0, 1], 20);
         assert!(segs.iter().all(|s| s.cols == 1));
+        // At a short hour height a 30-minute block is drawn taller than 30
+        // minutes, so the next one moves beside it instead of under it.
+        let mut segs = vec![seg(540, 570), seg(570, 600)];
+        assign_columns(&mut segs, &[0, 1], 45);
+        assert!(segs.iter().all(|s| s.cols == 2));
     }
 }

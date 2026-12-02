@@ -323,9 +323,17 @@ pub fn new_event_popup(ctx: &egui::Context, st: &mut AppState, pal: &Palette) {
         let text = if na.text.trim().is_empty() { "New event".to_string() } else { na.text.clone() };
         if na.as_task {
             if let Some(id) = super::add_task_on(st, na.start.date(), &text) {
-                // A grid slot gives the task its time unless the text named one.
+                // A grid slot gives the task its time unless the text named one,
+                // with the default reminder a typed time would have had.
                 if !na.all_day && st.store.task(id).is_some_and(|t| t.due_time.is_none()) {
                     super::set_due(st, id, na.start.date(), Some(na.start.time()));
+                    if let Some(min) = st.settings.default_reminder_min {
+                        let at = na.start.checked_sub_signed(Duration::minutes(i64::from(min))).filter(|at| *at > st.now);
+                        if let (Some(at), Some(t)) = (at, st.store.task_mut(id)) {
+                            t.reminder = Some(at);
+                            t.reminder_fired = false;
+                        }
+                    }
                 }
                 keep = false;
             }
@@ -455,7 +463,8 @@ pub fn panel(ui: &mut egui::Ui, st: &mut AppState) {
     if !read_only && e != orig {
         // Only real edits reach the store (and the disk).
         e.title = crate::model::clean_name(&e.title, &orig.title);
-        if e.start != orig.start || e.end != orig.end || e.alert_min != orig.alert_min || e.repeat != orig.repeat {
+        // A new start, alert or rule asks again; a new end alone doesn't.
+        if e.start != orig.start || e.alert_min != orig.alert_min || e.repeat != orig.repeat {
             e.alerted = Some(st.now);
         }
         if e.calendar != orig.calendar {
@@ -645,6 +654,16 @@ fn repeat_editor(ui: &mut egui::Ui, st: &AppState, e: &mut Event, pal: &Palette)
             });
         }
         ui.label(RichText::new("Changes here apply to every occurrence. Drag one in the calendar to move only that one.").small().color(pal.muted));
+        // The first occurrence falls on a chosen weekday.
+        if rule.unit == RecurUnit::Week && rule.weekdays & 0x7f != 0 {
+            for _ in 0..7 {
+                if rule.weekdays & (1 << e.start.weekday().num_days_from_monday()) != 0 {
+                    break;
+                }
+                e.start += Duration::days(1);
+                e.end += Duration::days(1);
+            }
+        }
         e.repeat = Some(rule);
     });
 }

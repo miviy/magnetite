@@ -689,7 +689,7 @@ pub fn show(ui: &mut egui::Ui, st: &mut AppState) {
         ctx.request_repaint();
     }
 
-    unscheduled_tray(ui, st, g.unscheduled, &pal, &mut acts);
+    unscheduled_tray(ui, st, g.unscheduled, Scope::Tasks, &pal, &mut acts);
     ui.add_space(4.0);
 
     let avail = ui.available_rect_before_wrap();
@@ -950,6 +950,10 @@ fn set_due(st: &mut AppState, id: Id, day: NaiveDate, time: Option<NaiveTime>) {
     let before = t.due_datetime();
     reschedule(&mut t, day);
     t.due_time = time;
+    if t.due_datetime() != before {
+        // A snooze belonged to the old deadline's reminder.
+        t.snoozed_until = None;
+    }
     if let (Some(before), Some(after), Some(rem)) = (before, t.due_datetime(), orig.reminder) {
         if orig.due_time.is_some() && time.is_some() {
             // Keep the reminder's offset from a timed deadline.
@@ -1144,7 +1148,8 @@ fn chip(
     let sense = if ghost { Sense::click() } else { Sense::click_and_drag() };
     let resp = ui.interact(r, eid, sense);
     let ring_c = egui::pos2(r.left() + 8.0, r.center().y);
-    let ring = (!ghost && day.is_some()).then(|| ui.interact(Rect::from_center_size(ring_c, egui::vec2(16.0, 16.0)), eid.with("ring"), Sense::click()));
+    // A ghost (an upcoming repeat) can't be completed, so it has no ring.
+    let ring = (!ghost).then(|| ui.interact(Rect::from_center_size(ring_c, egui::vec2(16.0, 16.0)), eid.with("ring"), Sense::click()));
     let dragging = !ghost && resp.dragged();
     {
         let Some(t) = task_at(st, idx, id) else { return };
@@ -1169,8 +1174,9 @@ fn chip(
             if lk.outline != Stroke::NONE && !ghost {
                 p.rect_stroke(r, 4, Stroke::new(1.0, fade(lk.outline.color, alpha * 0.8)), StrokeKind::Inside);
             }
-            let ring_hover = ring.as_ref().is_some_and(|x| x.hovered());
-            paint_ring(p, ring_c, 4.5, fade(lk.bar, alpha), t.is_done(), ring_hover, pal);
+            if let Some(ring) = ring.as_ref() {
+                paint_ring(p, ring_c, 4.5, fade(lk.bar, alpha), t.is_done(), ring.hovered(), pal);
+            }
             let pos = egui::pos2(r.left() + 16.0, r.center().y - galley.size().y * 0.5);
             p.galley(pos, galley, lk.text);
         }
@@ -1857,7 +1863,7 @@ fn card(ui: &mut egui::Ui, st: &mut AppState, e: &Entry, r: Rect, date: NaiveDat
 /// Most chips shown in the tray (the rest are counted; use the filter).
 const TRAY_MAX: usize = 150;
 
-fn unscheduled_tray(ui: &mut egui::Ui, st: &mut AppState, count: usize, pal: &Palette, acts: &mut Acts) {
+fn unscheduled_tray(ui: &mut egui::Ui, st: &mut AppState, count: usize, scope: Scope, pal: &Palette, acts: &mut Acts) {
     let title = RichText::new(format!("Unscheduled ({count})")).color(pal.muted);
     let out = egui::CollapsingHeader::new(title).id_salt("cal_unscheduled").default_open(false).show(ui, |ui| {
         if count == 0 {
@@ -1872,7 +1878,12 @@ fn unscheduled_tray(ui: &mut egui::Ui, st: &mut AppState, count: usize, pal: &Pa
             .tasks
             .iter()
             .enumerate()
-            .filter(|(_, t)| t.due.is_none() && (show_done || !t.is_done()) && st.in_selection(t) && t.matches(&needle))
+            .filter(|(_, t)| {
+                // The Calendar shows every undated task, as its count says.
+                let planner = scope == Scope::Planner;
+                let shown = if planner { !t.is_done() } else { (show_done || !t.is_done()) && st.in_selection(t) && t.matches(&needle) };
+                t.due.is_none() && shown
+            })
             .map(|(i, t)| (t.is_done(), priority_rank(t.priority), t.order, i, t.id))
             .collect();
         items.sort_unstable();

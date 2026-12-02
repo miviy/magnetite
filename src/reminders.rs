@@ -276,7 +276,8 @@ pub fn show(ctx: &egui::Context, st: &mut AppState) {
     }
     if events_on {
         let events = &st.events;
-        st.event_alerts.retain(|(id, _)| events.event(*id).is_some());
+        // An occurrence that moved or was deleted no longer alerts.
+        st.event_alerts.retain(|(id, at)| events.event(*id).is_some_and(|e| e.occurs_at(*at)));
     }
     let task_n = if st.settings.tasks_section { st.reminder_alerts.len() } else { 0 };
     let event_n = if st.settings.calendar_section { st.event_alerts.len() } else { 0 };

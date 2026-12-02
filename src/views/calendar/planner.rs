@@ -164,6 +164,13 @@ fn load_state(ctx: &egui::Context, st: &AppState) -> CalState {
     cs.planner = true;
     cs.work_week = !st.settings.calendar_weekends;
     cs.follow_today(st.today, st.settings.week_starts_monday);
+    // A Monday-to-Friday week has no weekend: a Saturday or Sunday (picked in
+    // the mini month, or today) shows the coming week from its Monday.
+    if cs.work_week && cs.mode == CalMode::Week && super::is_weekend(cs.selected) {
+        let monday = week_start(cs.selected, true) + Duration::days(7);
+        cs.selected = monday;
+        cs.anchor = monday;
+    }
     cs
 }
 
@@ -208,7 +215,7 @@ pub fn central(ui: &mut egui::Ui, st: &mut AppState) {
     let (start, days) = cs.range(monday);
     if st.events.show_tasks && st.settings.tasks_section {
         let unscheduled = st.store.tasks.iter().filter(|t| t.due.is_none() && !t.is_done()).count();
-        super::unscheduled_tray(ui, st, unscheduled, &pal, &mut acts);
+        super::unscheduled_tray(ui, st, unscheduled, Scope::Planner, &pal, &mut acts);
         ui.add_space(4.0);
     }
 
@@ -719,6 +726,7 @@ pub fn change_event(st: &mut AppState, id: Id, at: NaiveDateTime, change: Change
 }
 
 fn apply_change(st: &mut AppState, id: Id, at: NaiveDateTime, which: Which, change: Change) {
+    let title = st.events.event(id).map(|e| widgets::ellipsize(&e.title, 40)).unwrap_or_default();
     let target = match change {
         Change::Move(to) => st.events.move_to(id, which, to),
         Change::Resize(end) => st.events.resize(id, which, end),
@@ -745,6 +753,11 @@ fn apply_change(st: &mut AppState, id: Id, at: NaiveDateTime, which: Which, chan
             return;
         }
     };
+    if target.is_none() && matches!(change, Change::Move(_) | Change::Retime(..)) && which == Which::All {
+        st.toast(format!(
+            "\u{201c}{title}\u{201d} repeats every few weeks, and that move would put some of its days in the wrong week. Move one occurrence, or change its days in the editor."
+        ));
+    }
     // Keep the editor on the event that now holds the moved occurrence.
     if let Some(new) = target {
         if st.selected_event.is_some_and(|r| r.id == id) {
@@ -810,7 +823,8 @@ fn scope_dialog(ctx: &egui::Context, st: &mut AppState) {
                 choice = Some(None);
             }
         });
-        if ui.input(|i| i.key_pressed(Key::Enter)) {
+        // Enter picks the first choice, unless a button has the keyboard (its own Enter wins).
+        if choice.is_none() && ui.memory(|m| m.focused().is_none()) && ui.input(|i| i.key_pressed(Key::Enter)) {
             choice = Some(Some(Which::One(p.at)));
         }
     });
@@ -1004,6 +1018,9 @@ fn import_dialog(ctx: &egui::Context, st: &mut AppState) {
                 if imp.data.simplified == 1 { "" } else { "s" }
             )).small().weak());
         }
+        if !imp.data.complete {
+            ui.label(RichText::new("The file seems to be cut off, so some events may be missing.").small().weak());
+        }
         if imp.data.truncated {
             ui.label(RichText::new(format!("Only the first {} events are imported.", ics::MAX_EVENTS)).small().weak());
         }
@@ -1092,10 +1109,13 @@ fn subscribe_dialog(ctx: &egui::Context, st: &mut AppState) {
             ui.label("Name");
             ui.add_enabled(!form.busy, egui::TextEdit::singleline(&mut form.name).hint_text("From the calendar").desired_width(160.0));
             ui.label("Refresh");
-            egui::ComboBox::from_id_salt("magnetite.subscribe.refresh").selected_text(refresh_label(form.refresh_min)).show_ui(ui, |ui| {
-                for m in REFRESH_CHOICES {
-                    ui.selectable_value(&mut form.refresh_min, m, refresh_label(m));
-                }
+            // Locked while the link is checked: that check already carries the choice.
+            ui.add_enabled_ui(!form.busy, |ui| {
+                egui::ComboBox::from_id_salt("magnetite.subscribe.refresh").selected_text(refresh_label(form.refresh_min)).show_ui(ui, |ui| {
+                    for m in REFRESH_CHOICES {
+                        ui.selectable_value(&mut form.refresh_min, m, refresh_label(m));
+                    }
+                });
             });
         });
         ui.add_space(6.0);
@@ -1171,6 +1191,8 @@ pub fn refresh(ctx: &egui::Context, st: &mut AppState, id: Id) {
 
 fn finish_fetch(st: &mut AppState, target: FetchTarget, result: Option<feeds::Fetched>) {
     let result = result.unwrap_or_else(|| Err("The download stopped unexpectedly.".into()));
+    // A calendar cut off mid-download would drop the events it no longer has.
+    let result = result.and_then(|d| if d.complete { Ok(d) } else { Err("The download was incomplete. The last copy is kept.".into()) });
     match target {
         FetchTarget::Calendar(id) => {
             let Some(cal) = st.events.calendar(id) else { return };
