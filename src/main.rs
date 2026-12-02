@@ -20,6 +20,7 @@ mod pomodoro;
 mod quickadd;
 mod reminders;
 mod settings_ui;
+mod shortcuts;
 mod state;
 mod storage;
 mod theme;

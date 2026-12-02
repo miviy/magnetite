@@ -15,6 +15,7 @@ use super::{
     store::{hash_str, OpenNote},
 };
 use crate::model::Settings;
+use crate::shortcuts::{Action as Shortcut, Active, Chord, Keymap, Scope};
 use find::FindBar;
 use toolbar::Action;
 
@@ -36,6 +37,7 @@ pub struct EditorState {
     deferred_input: Vec<egui::Event>,
     /// Reading mode was requested while typed input was still queued.
     toggle_after_input: bool,
+    rename_after_input: bool,
     /// A toolbar command picked in the note bar, applied by `show`.
     pending: Option<Action>,
     /// Scroll to the top on the next frame shown in writing / reading mode.
@@ -95,9 +97,9 @@ struct ParagraphAtCaret {
 /// The formatting controls, drawn by the note bar: the chosen `tools`, as
 /// many as fit in `budget` points. The picked command is applied to the text
 /// by the next [`show`].
-pub(super) fn toolbar(ui: &mut egui::Ui, note: &OpenNote, ed: &mut EditorState, tools: &[crate::customize::Tool], budget: f32) {
+pub(super) fn toolbar(ui: &mut egui::Ui, note: &OpenNote, ed: &mut EditorState, tools: &[crate::customize::Tool], budget: f32, keymap: &Keymap) {
     let level = caret_level(note, ed);
-    if let Some(action) = toolbar::show(ui, level, tools, budget) {
+    if let Some(action) = toolbar::show(ui, level, tools, budget, keymap) {
         ed.pending = Some(action);
     }
 }
@@ -188,6 +190,7 @@ pub(super) fn status_line<'a>(note: &OpenNote, ed: &'a mut EditorState) -> &'a s
 pub struct EditorOutput {
     pub changed: bool,
     pub open_link: Option<String>,
+    pub rename: bool,
 }
 
 fn cursors(selection: &Range<usize>) -> CCursorRange {
@@ -271,13 +274,14 @@ fn may_change_text_or_selection(event: &egui::Event) -> bool {
             | Event::Text(_)
             | Event::Paste(_)
             | Event::Cut
+            | Event::Ime(_)
             | Event::PointerButton { pressed: true, .. }
     )
 }
 
 /// TextEdit owns the caret. If a cursor move or edit and an editor command arrive
 /// together, let TextEdit apply the earlier events before running the command.
-fn order_editor_input(ui: &egui::Ui, deferred: &mut Vec<egui::Event>) {
+fn order_editor_input(ui: &egui::Ui, deferred: &mut Vec<egui::Event>, keymap: &Keymap) {
     use egui::Event;
     ui.input_mut(|input| {
         if !deferred.is_empty() {
@@ -287,7 +291,8 @@ fn order_editor_input(ui: &egui::Ui, deferred: &mut Vec<egui::Event>) {
         for (index, event) in input.events.iter().enumerate() {
             let command = matches!(event, Event::Key { pressed: true, key, modifiers, .. }
                 if modifiers.command || (matches!(key, Key::Enter | Key::Tab)
-                    && (*modifiers == Modifiers::NONE || *modifiers == Modifiers::SHIFT)));
+                    && (*modifiers == Modifiers::NONE || *modifiers == Modifiers::SHIFT))
+                    || Chord::from_event(*key, *modifiers).is_some_and(|c| keymap.binds(c, &[Scope::Note, Scope::Editor])));
             if earlier_edit && command {
                 *deferred = input.events.split_off(index);
                 break;
@@ -313,11 +318,16 @@ fn format_action(action: Action, text: &mut String, selection: Range<usize>) -> 
     }
 }
 
+/// `keymap` and `active`: the shortcuts in effect and where they work this
+/// frame; the editor takes the keys of its own actions and the note's.
 pub fn show(
     ui: &mut egui::Ui,
     note: &mut OpenNote,
     ed: &mut EditorState,
     settings: &Settings,
+    keymap: &Keymap,
+    active: Active,
+    palette_open: bool,
 ) -> EditorOutput {
     let id = ui.make_persistent_id("markdown_body");
     if ed.reset_widget {
@@ -327,17 +337,16 @@ pub fn show(
         ed.reset_widget = false;
     }
     let body_focused = ui.memory(|m| m.has_focus(id));
+    // Whether the editor's own shortcuts apply follows this frame's focus.
+    let active = Active { editor: active.note && body_focused && !ed.reading, typing: active.typing || body_focused, ..active };
     let mut output = EditorOutput::default();
     let mut scroll_to = ed.jump.take();
     // Typing that arrives before the shortcut in this frame (or is still
     // queued from an earlier one) is applied first; then the mode switches.
     let reading_key = ui.input_mut(|i| {
-        let at = i.events.iter().position(|e| {
-            matches!(e, egui::Event::Key { key: Key::P, pressed: true, modifiers, .. }
-                if modifiers.matches_logically(Modifiers::COMMAND | Modifiers::SHIFT) && modifiers.shift)
-        })?;
+        let (at, _) = keymap.find(&i.events, active, |a| a == Shortcut::ReadingView)?;
         let edits_first = i.events[..at].iter().any(may_change_text_or_selection);
-        i.events.remove(at);
+        crate::shortcuts::remove_press(&mut i.events, at);
         Some(edits_first)
     });
     if let Some(edits_first) = reading_key {
@@ -349,19 +358,26 @@ pub fn show(
             scroll_to = ed.jump.take();
         }
     }
+    if !ed.reading && ed.find.open && consume(ui, Modifiers::NONE, Key::Escape) {
+        ed.find.open = false;
+        ed.focus_body = true;
+    }
+    if body_focused && !ed.reading {
+        order_editor_input(ui, &mut ed.deferred_input, keymap);
+    }
+    // A rename queued behind an edit is replayed through order_editor_input
+    // before the title can take focus away from the body.
+    if ui.input_mut(|i| keymap.take(i, active, |a| a == Shortcut::RenameNote)).is_some() {
+        ed.rename_after_input = true;
+    }
     let style = Style::from_ui(ui, settings);
     if !ed.reading {
-        if ed.find.open && consume(ui, Modifiers::NONE, Key::Escape) {
-            ed.find.open = false;
-            ed.focus_body = true;
-        }
         // A toolbar command never applies to provisional IME text.
         let mut action = ed.pending.take().filter(|_| !ed.composing);
+        if !palette_open && ui.input_mut(|i| keymap.take(i, active, |a| a == Shortcut::FindInNote)).is_some() {
+            ed.find.start();
+        }
         if body_focused {
-            order_editor_input(ui, &mut ed.deferred_input);
-            if consume(ui, Modifiers::COMMAND, Key::F) {
-                ed.find.start();
-            }
             // A platform may send a composition commit and Enter in the same
             // update. Leave the whole sequence to TextEdit when IME is active,
             // and never format provisional composition text.
@@ -369,7 +385,10 @@ pub fn show(
             if ime_event || ed.composing {
                 action = None;
             } else {
-                action = action.or_else(|| toolbar::shortcut(ui));
+                action = action.or_else(|| {
+                    let shortcut = ui.input_mut(|i| keymap.take(i, active, |a| a.scope() == Scope::Editor))?;
+                    toolbar::for_shortcut(shortcut)
+                });
             }
             if !ime_event && !ed.composing {
                 if action.is_none()
@@ -560,6 +579,9 @@ pub fn show(
         toggle_mode(ed);
         ui.ctx().request_repaint();
     }
+    if ed.deferred_input.is_empty() && !ed.composing {
+        output.rename = std::mem::take(&mut ed.rename_after_input);
+    }
     output
 }
 
@@ -588,6 +610,7 @@ mod tests {
         note: OpenNote,
         editor: EditorState,
         settings: Settings,
+        keymap: Keymap,
     }
 
     impl Harness {
@@ -605,6 +628,7 @@ mod tests {
                 },
                 editor: EditorState::default(),
                 settings: Settings::default(),
+                keymap: Keymap::default(),
             };
             jump_to(&mut h.editor, text.chars().count());
             h.frame(Vec::new(), Modifiers::NONE);
@@ -625,7 +649,8 @@ mod tests {
             };
             let _ = self.ctx.run_ui(input, |ui| {
                 egui::CentralPanel::default().show(ui, |ui| {
-                    show(ui, &mut self.note, &mut self.editor, &self.settings);
+                    let active = Active { window: true, note: true, ..Default::default() };
+                    show(ui, &mut self.note, &mut self.editor, &self.settings, &self.keymap, active, false);
                 });
             });
         }

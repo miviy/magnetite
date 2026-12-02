@@ -598,6 +598,9 @@ pub struct Settings {
     pub note_sidebar: crate::customize::SidebarLayout,
     /// Tools on the notes formatting toolbar, in order (ids from `customize::Tool`).
     pub note_toolbar: Vec<String>,
+    /// Keyboard shortcuts that differ from the defaults: action id → key names
+    /// (see `shortcuts`). An empty list turns an action's shortcut off.
+    pub shortcuts: std::collections::BTreeMap<String, Vec<String>>,
 }
 
 impl Default for Settings {
@@ -648,6 +651,7 @@ impl Default for Settings {
             task_sidebar: Default::default(),
             note_sidebar: Default::default(),
             note_toolbar: crate::customize::default_tools(),
+            shortcuts: Default::default(),
         }
     }
 }

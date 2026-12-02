@@ -26,8 +26,11 @@ use crate::theme::{self, Palette};
 use crate::widgets;
 
 mod preferences;
+mod shortcuts;
 #[cfg(test)]
 mod tests_window;
+
+pub use shortcuts::capture as capture_shortcut;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum SettingsTab {
@@ -38,6 +41,7 @@ pub enum SettingsTab {
     Calendar,
     Notes,
     Focus,
+    Shortcuts,
     Advanced,
 }
 
@@ -51,17 +55,19 @@ impl SettingsTab {
             Self::Calendar => Icon::Calendar,
             Self::Notes => Icon::Page,
             Self::Focus => Icon::Timer,
+            Self::Shortcuts => Icon::Keyboard,
             Self::Advanced => Icon::Folder,
         }
     }
 
-    const TABS: [(Self, &'static str); 7] = [
+    const TABS: [(Self, &'static str); 8] = [
         (Self::General, "General"),
         (Self::Sidebar, "Sidebar"),
         (Self::Tasks, "Tasks"),
         (Self::Calendar, "Calendar"),
         (Self::Notes, "Notes"),
         (Self::Focus, "Focus"),
+        (Self::Shortcuts, "Shortcuts"),
         (Self::Advanced, "Advanced"),
     ];
 }
@@ -141,6 +147,7 @@ pub fn show(ctx: &egui::Context, st: &mut AppState) {
     let mut pending = Pending::default();
     let mut open = true;
     let mut tab = st.settings_tab;
+    let mut recording = st.recording_shortcut.take();
     egui::Window::new("Settings")
         .fade_in(false)
         .fade_out(false)
@@ -183,7 +190,9 @@ pub fn show(ctx: &egui::Context, st: &mut AppState) {
                     match tab {
                         SettingsTab::General => {
                             preferences::general(ui, &mut s, &defaults, st.integrated_title_bar);
-                            if ui.button("Keyboard shortcuts").on_hover_text("Show available shortcuts (F1).").clicked() { pending.shortcuts = true; }
+                            let keys = st.keymap.hint(crate::shortcuts::Action::Help);
+                            let tip = if keys.is_empty() { "Show available shortcuts.".to_owned() } else { format!("Show available shortcuts ({keys}).") };
+                            if ui.button("Keyboard shortcuts").on_hover_text(tip).clicked() { pending.shortcuts = true; }
                         }
                         SettingsTab::Sidebar => preferences::sidebar(ui, &mut s, &defaults),
                         SettingsTab::Tasks => preferences::tasks(ui, &mut s, &defaults),
@@ -193,6 +202,7 @@ pub fn show(ctx: &egui::Context, st: &mut AppState) {
                             preferences::focus(ui, &mut s, &defaults);
                             notifications_section(ui, &s, &mut pending);
                         }
+                        SettingsTab::Shortcuts => shortcuts::page(ui, &mut s, &st.keymap, &mut recording),
                         SettingsTab::Advanced => {
                             preferences::advanced(ui, &mut s, &defaults);
                             let archive = ctx.data(|d| d.get_temp::<Arc<ArchiveView>>(temp_id(ARCHIVE_ID)));
@@ -212,12 +222,15 @@ pub fn show(ctx: &egui::Context, st: &mut AppState) {
         });
     }
     st.settings_tab = tab;
+    // Typing a shortcut ends with the page it started on.
+    st.recording_shortcut = recording.filter(|_| open && tab == SettingsTab::Shortcuts);
     if s != st.settings {
         if s.sidebar_width != st.settings.sidebar_width {
             ctx.data_mut(|d| d.remove::<egui::containers::panel::PanelState>(egui::Id::new("sidebar")));
         }
         st.settings = s;
         st.settings_dirty = true;
+        st.sync_keymap();
         ctx.request_repaint();
     }
     st.show_settings = open;
@@ -232,6 +245,8 @@ fn forget_temp_state(ctx: &egui::Context) {
             d.remove::<Arc<ArchiveView>>(temp_id(ARCHIVE_ID));
             d.remove::<Option<DataFolderEdit>>(temp_id(DIR_INPUT_ID));
             d.remove::<f32>(temp_id(ZOOM_ID));
+            d.remove::<String>(temp_id(shortcuts::QUERY_ID));
+            d.remove::<bool>(temp_id(shortcuts::ONLY_CONFLICTS_ID));
         });
     }
 }
