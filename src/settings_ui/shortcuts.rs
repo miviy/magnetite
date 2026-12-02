@@ -87,11 +87,21 @@ pub(super) fn page(ui: &mut Ui, s: &mut Settings, keymap: &Keymap, recording: &m
     let mut only_conflicts = ui.data(|d| d.get_temp::<bool>(conflicts_id)).unwrap_or(false);
 
     ui.add_space(8.0);
-    ui.horizontal(|ui| {
-        let width = (ui.available_width() - 150.0).clamp(140.0, 320.0);
+    // Leave room for the button as the current font measures it: a row wider
+    // than the window would widen the window, and the field with it, every frame.
+    // When even the narrowest field doesn't fit, the button wraps instead.
+    let restore_label = "Restore all defaults";
+    let button_w = egui::WidgetText::from(restore_label)
+        .into_galley(ui, Some(egui::TextWrapMode::Extend), f32::INFINITY, egui::TextStyle::Button)
+        .size()
+        .x
+        + 2.0 * ui.spacing().button_padding.x;
+    ui.horizontal_wrapped(|ui| {
+        let room = ui.available_width() - button_w - ui.spacing().item_spacing.x;
+        let width = room.clamp(140.0, 320.0).min(ui.available_width());
         crate::widgets::search_field(ui, &mut query, "Find an action or keys", width)
             .on_hover_text("Search by name, by where it works, or by keys such as Cmd+K");
-        let restore = ui.add_enabled(!s.shortcuts.is_empty(), egui::Button::new("Restore all defaults"));
+        let restore = ui.add_enabled(!s.shortcuts.is_empty(), egui::Button::new(restore_label));
         if restore.on_disabled_hover_text("Every shortcut has its default").clicked() {
             s.shortcuts.clear();
             *recording = None;

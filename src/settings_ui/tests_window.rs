@@ -324,3 +324,25 @@ fn shortcuts_can_be_found_changed_cleared_and_restored() {
     assert!(window.st.save_all());
     assert!(AppState::new(window.st.storage.clone()).settings.shortcuts.is_empty());
 }
+
+#[test]
+fn the_shortcuts_page_keeps_its_width_with_wide_fonts() {
+    // Wide fonts (DejaVu on Linux) once made the search row overflow, and the
+    // window grew a little every frame. Enlarged glyphs reproduce that.
+    let mut window = Window::new("shortcuts-width", egui::vec2(1180.0, 760.0));
+    let mut fonts = theme::fonts(false);
+    for data in fonts.font_data.values_mut() {
+        Arc::make_mut(data).tweak.scale = 1.35;
+    }
+    window.ctx.set_fonts(fonts);
+    window.settle();
+    // The window is centred, so a wider window moves its left-hand page list.
+    let width = |w: &Window| w.position("General").x;
+    let before = width(&window);
+    window.click_label("Shortcuts");
+    for _ in 0..6 {
+        window.frame(Vec::new());
+    }
+    let after = width(&window);
+    assert!((after - before).abs() < 0.5, "the window widened: its page list moved from x={before} to x={after}");
+}
