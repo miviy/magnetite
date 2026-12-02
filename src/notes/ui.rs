@@ -26,7 +26,7 @@ use chrono::{Datelike, NaiveDate, NaiveDateTime};
 use eframe::egui::{
     self,
     text::{CCursor, CCursorRange, LayoutJob, TextWrapping},
-    Align, Align2, Color32, FontId, Key, Layout, Margin, Modifiers, Pos2, Rect, RichText, Sense, Stroke, TextFormat,
+    Align, Align2, Color32, FontId, Key, Layout, Margin, Pos2, Rect, RichText, Sense, Stroke, TextFormat,
     UiBuilder,
 };
 
@@ -34,6 +34,7 @@ use crate::customize::{LayoutItem, NoteNav};
 use crate::icons::{self, Icon};
 use crate::model::contains_ci;
 use crate::notes::editor;
+use crate::shortcuts::Action as Shortcut;
 use crate::notes::store::{parent_rel, sanitize_component, NoteEntry, OpenNote, MAX_DEPTH};
 use crate::state::{AppState, Confirm, ConfirmAction};
 use crate::theme::{self, Palette};
@@ -517,6 +518,7 @@ fn scan_key(st: &AppState) -> ScanKey {
 // ---------------------------------------------------------------------------
 
 fn sidebar_header(ui: &mut egui::Ui, st: &mut AppState, actions: &mut Vec<Action>) {
+    let new_note_keys = st.keymap.hint(Shortcut::NewNote);
     ui.horizontal(|ui| {
         let menu_w = 28.0;
         let w = (ui.available_width() - menu_w - ui.spacing().item_spacing.x).max(40.0);
@@ -535,14 +537,13 @@ fn sidebar_header(ui: &mut egui::Ui, st: &mut AppState, actions: &mut Vec<Action
         }
         r.on_hover_text("Show only notes whose name contains this text (Enter opens the first match, Esc clears)");
         let plus = icons::button(ui, Icon::Plus, false, "New note, notebook, section, daily note or template");
-        egui::Popup::menu(&plus).show(|ui| new_menu(ui, actions));
+        egui::Popup::menu(&plus).show(|ui| new_menu(ui, &new_note_keys, actions));
     });
 }
 
-fn new_menu(ui: &mut egui::Ui, actions: &mut Vec<Action>) {
+fn new_menu(ui: &mut egui::Ui, new_note_keys: &str, actions: &mut Vec<Action>) {
     ui.set_min_width(220.0);
-    let shortcut = crate::app::shortcut_text(ui.ctx(), "Shift+N");
-    if ui.add(egui::Button::new("New note").shortcut_text(shortcut)).clicked() {
+    if ui.add(egui::Button::new("New note").shortcut_text(new_note_keys)).clicked() {
         actions.push(Action::NewNote(None));
         ui.close();
     }
@@ -1175,12 +1176,6 @@ fn note_page(ui: &mut egui::Ui, st: &mut AppState) {
     let pal = theme::palette(ui, &st.settings);
     let mut actions: Vec<Action> = Vec::new();
 
-    // F2: rename the open note (when no text field has focus).
-    let typing = ui.ctx().memory(|m| m.focused().is_some());
-    if !typing && !st.show_settings && ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::F2)) {
-        st.notes_ui.title_focus = TitleFocus::SelectAll;
-    }
-
     let status_rect = egui::Panel::bottom("note_footer")
         .resizable(false)
         .frame(egui::Frame::NONE.inner_margin(Margin { left: 0, right: 0, top: 4, bottom: 0 }))
@@ -1209,7 +1204,11 @@ fn note_page(ui: &mut egui::Ui, st: &mut AppState) {
     }
 
     if let Some(note) = st.open_note.as_mut() {
-        let out = editor::show(ui, note, &mut st.editor, &st.settings);
+        let out = editor::show(ui, note, &mut st.editor, &st.settings, &st.keymap, st.key_scopes, st.palette.open);
+        if out.rename {
+            st.notes_ui.title_focus = TitleFocus::SelectAll;
+            ui.ctx().request_repaint();
+        }
         if out.changed {
             note.last_edit = Some(Instant::now());
             st.notes_ui.outline.stale = true;
@@ -1244,7 +1243,7 @@ fn note_bar(ui: &mut egui::Ui, st: &mut AppState, pal: &Palette, wide: bool, act
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 2.0;
         if let Some(note) = st.open_note.as_ref().filter(|_| formatting && !own_row) {
-            editor::toolbar(ui, note, &mut st.editor, &tools, row - BAR_RIGHT_RESERVE);
+            editor::toolbar(ui, note, &mut st.editor, &tools, row - BAR_RIGHT_RESERVE, &st.keymap);
         }
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
             ui.spacing_mut().item_spacing.x = 2.0;
@@ -1256,7 +1255,7 @@ fn note_bar(ui: &mut egui::Ui, st: &mut AppState, pal: &Palette, wide: bool, act
         if let Some(note) = st.open_note.as_ref() {
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 2.0;
-                editor::toolbar(ui, note, &mut st.editor, &tools, row);
+                editor::toolbar(ui, note, &mut st.editor, &tools, row, &st.keymap);
             });
         }
     }
@@ -1267,7 +1266,8 @@ fn view_controls(ui: &mut egui::Ui, st: &mut AppState, pal: &Palette, wide: bool
     let Some(note) = st.open_note.as_ref() else { return };
     let more = icons::button(ui, Icon::More, false, "Note actions");
     let tasks_on = st.settings.tasks_section;
-    egui::Popup::menu(&more).show(|ui| more_menu(ui, &note.rel, pal, tasks_on, actions));
+    let rename_keys = st.keymap.hint(Shortcut::RenameNote);
+    egui::Popup::menu(&more).show(|ui| more_menu(ui, &note.rel, pal, tasks_on, &rename_keys, actions));
 
     let shown = st.settings.editor_show_outline && wide;
     let outline = ui.add_enabled_ui(wide, |ui| icons::button(ui, Icon::Outline, shown, "Show or hide the heading outline")).inner;
@@ -1275,13 +1275,12 @@ fn view_controls(ui: &mut egui::Ui, st: &mut AppState, pal: &Palette, wide: bool
         actions.push(Action::ToggleOutline);
     }
     let reading = editor::is_reading(&st.editor);
-    let keys = crate::app::shortcut_text(ui.ctx(), "Shift+P");
-    let tip = if reading { format!("Back to editing  {keys}") } else { format!("Reading view  {keys}") };
+    let tip = st.keymap.tip(if reading { "Back to editing" } else { "Reading view" }, Shortcut::ReadingView);
     if icons::button(ui, Icon::Reading, reading, &tip).clicked() {
         actions.push(Action::ToggleReading);
     }
     if !reading {
-        let tip = format!("Find and replace  {}", crate::app::shortcut_text(ui.ctx(), "F"));
+        let tip = st.keymap.tip("Find and replace", Shortcut::FindInNote);
         if icons::button(ui, Icon::Find, editor::find_open(&st.editor), &tip).clicked() {
             editor::toggle_find(&mut st.editor);
         }
@@ -1291,11 +1290,12 @@ fn view_controls(ui: &mut egui::Ui, st: &mut AppState, pal: &Palette, wide: bool
 /// The note's folders and its name, laid out right to left (so the name sits
 /// next to the view controls). Folders reveal themselves in the sidebar.
 fn location(ui: &mut egui::Ui, st: &mut AppState, pal: &Palette, actions: &mut Vec<Action>) {
+    let rename_tip = st.keymap.tip("Rename", Shortcut::RenameNote);
     let Some(note) = st.open_note.as_ref() else { return };
     let nui = &mut st.notes_ui;
     let room = ui.available_width() - 16.0;
     if room < 72.0 {
-        // No room for the name: F2 renames in the sidebar instead.
+        // No room for the name: renaming happens in the sidebar instead.
         if std::mem::take(&mut nui.title_focus) != TitleFocus::None {
             actions.push(Action::StartRename(note.rel.clone(), note.title().to_string()));
         }
@@ -1332,7 +1332,7 @@ fn location(ui: &mut egui::Ui, st: &mut AppState, pal: &Palette, actions: &mut V
         }
     }
     if !r.has_focus() {
-        r.on_hover_text("Rename  F2");
+        r.on_hover_text(rename_tip);
     }
 
     for (end, _) in note.rel.rmatch_indices('/') {
@@ -1352,12 +1352,12 @@ fn location(ui: &mut egui::Ui, st: &mut AppState, pal: &Palette, actions: &mut V
     }
 }
 
-fn more_menu(ui: &mut egui::Ui, rel: &str, pal: &Palette, tasks_on: bool, actions: &mut Vec<Action>) {
+fn more_menu(ui: &mut egui::Ui, rel: &str, pal: &Palette, tasks_on: bool, rename_keys: &str, actions: &mut Vec<Action>) {
     ui.set_min_width(200.0);
     if ui.button("All notes").clicked() {
         actions.push(Action::CloseNote);
     }
-    if ui.add(egui::Button::new("Rename").shortcut_text("F2")).clicked() {
+    if ui.add(egui::Button::new("Rename").shortcut_text(rename_keys)).clicked() {
         actions.push(Action::FocusTitle);
     }
     let reveal = if ui.ctx().os() == egui::os::OperatingSystem::Mac { "Show in Finder" } else { "Show in file manager" };

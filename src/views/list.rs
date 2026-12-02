@@ -15,20 +15,22 @@
 //!   right-click opens the shared task menu. Rows are drag sources for
 //!   [`DragTask`] (drop onto sidebar lists); inside the view a drop reorders
 //!   (manual sort), moves to another list (grouped by list) or reschedules
-//!   (grouped by day). Keyboard: ↑/↓, Home/End, Alt+↑/↓ to move the
-//!   selected task, Enter to rename, ⌘D / Ctrl+D to duplicate.
+//!   (grouped by day). Keyboard (customizable, see `shortcuts`): ↑/↓,
+//!   Home/End, Alt+↑/↓ to move the selected task, Enter to rename, ⌘D /
+//!   Ctrl+D to duplicate.
 
 use std::time::Duration;
 
 use chrono::{Datelike, NaiveDate};
 use eframe::egui::text::{LayoutJob, TextFormat, TextWrapping};
 use eframe::egui::{
-    self, pos2, vec2, Align2, Color32, CursorIcon, FontId, Key, KeyboardShortcut, LayerId, Modifiers, Order,
+    self, pos2, vec2, Align2, Color32, CursorIcon, FontId, Key, LayerId, Order,
     PointerButton, Pos2, Rect, RichText, Sense, Stroke, StrokeKind,
 };
 
 use crate::icons::{self, Icon};
 use crate::model::{Id, SortBy, Task, TaskStore};
+use crate::shortcuts::Action as Shortcut;
 use crate::state::{AppState, Selection, Smart};
 use crate::theme::{self, Palette};
 use crate::views::DragTask;
@@ -448,8 +450,13 @@ pub fn format_minutes(m: u32) -> String {
 }
 
 /// Friendly empty-state text: `(icon, title, hint)`.
+/// `new_task_keys`: the New task shortcut as shown, or empty without one.
 fn empty_message(sel: &Selection, filter: &str, new_task_keys: &str) -> (&'static str, String, String) {
-    let add = format!("Press {new_task_keys} to add a task");
+    let add = if new_task_keys.is_empty() {
+        "Type in the bar above to add a task".to_owned()
+    } else {
+        format!("Press {new_task_keys} to add a task")
+    };
     if !filter.is_empty() {
         return ("🔍", format!("No tasks match \u{201c}{filter}\u{201d}"), "Try another word or clear the filter".into());
     }
@@ -747,9 +754,9 @@ fn completed_link(ui: &mut egui::Ui, st: &mut AppState, text: &str) {
 }
 
 fn empty_state(ui: &mut egui::Ui, st: &mut AppState, link: Option<&str>) {
-    let keys = if ui.ctx().os() == egui::os::OperatingSystem::Mac { "\u{2318}N" } else { "Ctrl+N" };
+    let keys = st.keymap.hint(Shortcut::NewTask);
     let filter = st.filter.trim().to_string();
-    let (icon, title, hint) = empty_message(&st.selection, &filter, keys);
+    let (icon, title, hint) = empty_message(&st.selection, &filter, &keys);
     let muted = ui.visuals().weak_text_color();
     ui.vertical_centered(|ui| {
         ui.add_space((ui.available_height() * 0.22).clamp(16.0, 160.0));
@@ -782,65 +789,57 @@ fn handle_keys(ctx: &egui::Context, st: &mut AppState, ls: &mut ListState, rows:
     if ls.rename.is_some() || ctx.memory(|m| m.focused().is_some()) {
         return;
     }
-    if st.show_settings || st.show_shortcuts || st.confirm.is_some() || st.name_dialog.is_some() || st.palette.open
+    // The keyboard shortcuts window may stay open while trying the keys.
+    if st.show_settings || st.confirm.is_some() || st.name_dialog.is_some() || st.palette.open
         || egui::Popup::is_any_open(ctx)
     {
         return;
     }
     let selected = st.selected_task.filter(|s| rows.iter().any(|r| r.task_id() == Some(*s)));
+    let can_move = selected.is_some() && manual && matches!(grouping, Grouping::Plain | Grouping::ByList);
+    let wants = |a: Shortcut| match a {
+        Shortcut::SelectPrevious | Shortcut::SelectNext | Shortcut::SelectFirst | Shortcut::SelectLast => true,
+        Shortcut::RenameTask | Shortcut::DuplicateTask => selected.is_some(),
+        // Moving keeps the manual order (only shown in plain or by-list grouping).
+        Shortcut::MoveTaskUp | Shortcut::MoveTaskDown => can_move,
+        _ => false,
+    };
+    let Some(action) = ctx.input_mut(|i| st.keymap.take(i, st.key_scopes, wants)) else { return };
 
-    // Alt+↑/↓ moves the selected task (manual order only). Checked before the
-    // plain arrows because `consume_key` ignores extra modifiers.
-    let can_move = manual && matches!(grouping, Grouping::Plain | Grouping::ByList);
-    if let Some(s) = selected.filter(|_| can_move) {
-        let up = ctx.input_mut(|i| i.consume_key(Modifiers::ALT, Key::ArrowUp));
-        let down = !up && ctx.input_mut(|i| i.consume_key(Modifiers::ALT, Key::ArrowDown));
-        if up || down {
-            let delta = if up { -1 } else { 1 };
-            if let Some(n) = neighbor_in_group(rows, s, delta) {
-                let before = if up { Some(n) } else { reorder_anchor(&st.store, s, n, true) };
-                st.store.reorder(s, before);
-                ls.scroll_to_selected = true;
-            }
-            return;
-        }
-    }
-
-    let (up, down, home, end) = ctx.input_mut(|i| {
-        (
-            i.consume_key(Modifiers::NONE, Key::ArrowUp),
-            i.consume_key(Modifiers::NONE, Key::ArrowDown),
-            i.consume_key(Modifiers::NONE, Key::Home),
-            i.consume_key(Modifiers::NONE, Key::End),
-        )
-    });
-    let target = if up {
-        step_selection(rows, selected, -1)
-    } else if down {
-        step_selection(rows, selected, 1)
-    } else if home {
-        step_selection(rows, None, 1)
-    } else if end {
-        step_selection(rows, None, -1)
-    } else {
-        None
+    let target = match action {
+        Shortcut::SelectPrevious => step_selection(rows, selected, -1),
+        Shortcut::SelectNext => step_selection(rows, selected, 1),
+        Shortcut::SelectFirst => step_selection(rows, None, 1),
+        Shortcut::SelectLast => step_selection(rows, None, -1),
+        _ => None,
     };
     if let Some(t) = target {
         st.select_task(t);
         ls.scroll_to_selected = true;
         return;
     }
-
     let Some(s) = selected else { return };
-    if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Enter)) {
-        start_rename(ctx, st, ls, s);
-        ls.scroll_to_selected = true;
-    } else if ctx.input_mut(|i| i.consume_shortcut(&KeyboardShortcut::new(Modifiers::COMMAND, Key::D))) {
-        if let Some(n) = st.store.duplicate_task(s) {
-            st.select_task(n);
-            ls.scroll_to_selected = true;
-            st.toast("Task duplicated");
+    match action {
+        Shortcut::MoveTaskUp | Shortcut::MoveTaskDown => {
+            let up = action == Shortcut::MoveTaskUp;
+            if let Some(n) = neighbor_in_group(rows, s, if up { -1 } else { 1 }) {
+                let before = if up { Some(n) } else { reorder_anchor(&st.store, s, n, true) };
+                st.store.reorder(s, before);
+                ls.scroll_to_selected = true;
+            }
         }
+        Shortcut::RenameTask => {
+            start_rename(ctx, st, ls, s);
+            ls.scroll_to_selected = true;
+        }
+        Shortcut::DuplicateTask => {
+            if let Some(n) = st.store.duplicate_task(s) {
+                st.select_task(n);
+                ls.scroll_to_selected = true;
+                st.toast("Task duplicated");
+            }
+        }
+        _ => {}
     }
 }
 
@@ -849,6 +848,10 @@ fn start_rename(ctx: &egui::Context, st: &AppState, ls: &mut ListState, id: Id) 
     // Fresh editor state: no undo history from a previous rename, cursor at end.
     ctx.data_mut(|d| d.remove::<egui::text_edit::TextEditState>(egui::Id::new(RENAME_ID)));
     ls.rename = Some(Rename { id, text: t.title.clone(), focus_pending: true, waited: 0 });
+}
+
+pub fn is_renaming(ctx: &egui::Context) -> bool {
+    ctx.data(|d| d.get_temp::<ListState>(egui::Id::new(STATE_ID))).is_some_and(|ls| ls.rename.is_some())
 }
 
 /// A view switch or window close can remove the field before it receives a blur event.
@@ -1876,7 +1879,7 @@ mod ui_tests {
     use crate::model::{RecurUnit, Recurrence, Status, Subtask};
     use crate::storage::Storage;
     use chrono::{Duration as CDuration, NaiveTime};
-    use eframe::egui::{Event, RawInput};
+    use eframe::egui::{Event, Modifiers, RawInput};
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     static COUNTER: AtomicUsize = AtomicUsize::new(0);
@@ -1922,6 +1925,9 @@ mod ui_tests {
                 st.today = crate::model::today();
                 st.now = crate::model::now();
                 st.validate_selection();
+                // The window sets where shortcuts work before drawing a view.
+                let typing = ui.ctx().memory(|m| m.focused().is_some());
+                st.key_scopes = crate::shortcuts::Active { window: true, tasks: true, task_list: !typing, typing, ..Default::default() };
                 if st.selected_task.is_some() {
                     egui::Panel::right("detail").default_size(360.0).show(ui, |ui| crate::views::detail::show(ui, st));
                 }

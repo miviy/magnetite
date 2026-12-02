@@ -1,7 +1,7 @@
-use eframe::egui::{self, Key, Modifiers, RichText};
+use eframe::egui::{self, RichText};
 
-use super::consume;
 use crate::customize::{LayoutItem, Tool};
+use crate::shortcuts::{Action as Shortcut, Keymap};
 use crate::icons::{self, Icon};
 use crate::notes::markdown::{commands::Lines, List};
 
@@ -27,31 +27,13 @@ const DIVIDER: &str = "---";
 /// Paragraph styles by heading level (0 = body text).
 pub(super) const STYLES: [&str; 7] = ["Text", "Title", "Heading", "Subheading", "Heading 4", "Heading 5", "Heading 6"];
 
-pub(super) fn shortcut(ui: &egui::Ui) -> Option<Action> {
-    let cmd = Modifiers::COMMAND;
-    let shift = cmd | Modifiers::SHIFT;
-    let alt = cmd | Modifiers::ALT;
-    let bindings = [
-        (shift, Key::S, Action::Inline("~~")),
-        (shift, Key::H, Action::Inline("==")),
-        (shift, Key::Num7, NUMBER),
-        (shift, Key::Num8, BULLET),
-        (shift, Key::Num9, TASK),
-        (alt, Key::Num0, Action::Lines(Lines::Heading(0))),
-        (alt, Key::Num1, Action::Lines(Lines::Heading(1))),
-        (alt, Key::Num2, Action::Lines(Lines::Heading(2))),
-        (alt, Key::Num3, Action::Lines(Lines::Heading(3))),
-        (alt, Key::Num4, Action::Lines(Lines::Heading(4))),
-        (alt, Key::Num5, Action::Lines(Lines::Heading(5))),
-        (alt, Key::Num6, Action::Lines(Lines::Heading(6))),
-        (cmd, Key::B, Action::Inline("**")),
-        (cmd, Key::I, Action::Inline("*")),
-        (cmd, Key::E, Action::Inline("`")),
-        (cmd, Key::K, Action::Link),
-    ];
-    bindings
-        .into_iter()
-        .find_map(|(m, k, op)| consume(ui, m, k).then_some(op))
+/// The command a formatting shortcut runs.
+pub(super) fn for_shortcut(shortcut: Shortcut) -> Option<Action> {
+    match shortcut {
+        Shortcut::Format(tool) => Some(action(tool)),
+        Shortcut::Heading(level) => Some(Action::Lines(Lines::Heading(level.min(6)))),
+        _ => None,
+    }
 }
 
 /// What a tool does when picked.
@@ -79,23 +61,13 @@ fn action(tool: Tool) -> Action {
 }
 
 /// The keyboard shortcut shown beside a tool, if it has one.
-fn keys(ui: &egui::Ui, tool: Tool) -> String {
-    let mac = ui.ctx().os() == egui::os::OperatingSystem::Mac;
-    // The bundled fonts have ⌘ but not ⌥ or ⇧, so those keys are spelled out.
-    let cmd = if mac { "⌘" } else { "Ctrl+" };
+fn keys(keymap: &Keymap, tool: Tool) -> String {
     match tool {
-        Tool::Bold => format!("{cmd}B"),
-        Tool::Italic => format!("{cmd}I"),
-        Tool::Strikethrough => format!("{cmd}Shift+S"),
-        Tool::Code => format!("{cmd}E"),
-        Tool::Highlight => format!("{cmd}Shift+H"),
-        Tool::Bullets => format!("{cmd}Shift+8"),
-        Tool::Numbers => format!("{cmd}Shift+7"),
-        Tool::Checklist => format!("{cmd}Shift+9"),
+        // Tab indents list items; it can't be changed.
         Tool::Indent => "Tab".to_owned(),
         Tool::Outdent => "Shift+Tab".to_owned(),
-        Tool::Link => format!("{cmd}K"),
-        Tool::Style | Tool::Quote | Tool::Table | Tool::CodeBlock | Tool::Divider | Tool::Date => String::new(),
+        Tool::Style => String::new(),
+        _ => keymap.hint(Shortcut::Format(tool)),
     }
 }
 
@@ -192,14 +164,13 @@ fn fitting(widths: &[f32], groups: &[u8], spacing: f32, budget: f32) -> usize {
 /// The formatting controls for the note bar: the chosen `tools`, in order,
 /// as many as fit in `budget` points; the rest go into a + menu. `level` is
 /// the caret line's heading level. Returns the command the user picked.
-pub(super) fn show(ui: &mut egui::Ui, level: u8, tools: &[Tool], budget: f32) -> Option<Action> {
+pub(super) fn show(ui: &mut egui::Ui, level: u8, tools: &[Tool], budget: f32, keymap: &Keymap) -> Option<Action> {
     let mut action = None;
-    let alt = if ui.ctx().os() == egui::os::OperatingSystem::Mac { "⌘Option+" } else { "Ctrl+Alt+" };
     let styles = |ui: &mut egui::Ui, action: &mut Option<Action>| {
         ui.set_min_width(180.0);
         for (i, name) in STYLES.iter().enumerate() {
             let text = if i == 0 { RichText::new(*name) } else { RichText::new(*name).strong() };
-            let item = egui::Button::selectable(i == usize::from(level), text).shortcut_text(format!("{alt}{i}"));
+            let item = egui::Button::selectable(i == usize::from(level), text).shortcut_text(keymap.hint(Shortcut::Heading(i as u8)));
             if ui.add(item).clicked() {
                 *action = Some(Action::Lines(Lines::Heading(i as u8)));
                 ui.close();
@@ -216,7 +187,7 @@ pub(super) fn show(ui: &mut egui::Ui, level: u8, tools: &[Tool], budget: f32) ->
         if i > 0 && tool.group() != visible[i - 1].group() {
             icons::separator(ui);
         }
-        let shortcut = keys(ui, tool);
+        let shortcut = keys(keymap, tool);
         let tip = if shortcut.is_empty() { tool.label().to_owned() } else { format!("{}  {shortcut}", tool.label()) };
         let response = match (tool, icon(tool)) {
             (Tool::Style, _) => {
@@ -243,7 +214,7 @@ pub(super) fn show(ui: &mut egui::Ui, level: u8, tools: &[Tool], budget: f32) ->
                     let button = egui::Button::new(label).right_text(SubMenuButton::RIGHT_ARROW);
                     SubMenuButton::from_button(button).ui(ui, |ui| styles(ui, &mut action)).0
                 } else {
-                    let response = ui.add(egui::Button::new(label).shortcut_text(keys(ui, tool)));
+                    let response = ui.add(egui::Button::new(label).shortcut_text(keys(keymap, tool)));
                     if response.clicked() {
                         action = Some(self::action(tool));
                     }
