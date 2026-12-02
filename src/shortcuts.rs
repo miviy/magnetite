@@ -778,16 +778,18 @@ impl Keymap {
                 let keys = match saved.get(action.id()) {
                     Some(names) => {
                         let mut keys: Vec<Chord> = Vec::with_capacity(names.len());
-                        let mut parsed = names.iter().filter_map(|n| Chord::parse(n)).peekable();
-                        if !names.is_empty() && parsed.peek().is_none() {
-                            return (action, action.defaults().to_vec());
-                        }
-                        for chord in parsed {
+                        for chord in names.iter().filter_map(|n| Chord::parse(n)) {
                             if !keys.contains(&chord) && refusal(chord, action.scope()).is_none() {
                                 keys.push(chord);
                             }
                         }
-                        keys
+                        // Only an empty list clears a shortcut. A list with no
+                        // usable keys (unreadable or refused) keeps the defaults.
+                        if keys.is_empty() && !names.is_empty() {
+                            action.defaults().to_vec()
+                        } else {
+                            keys
+                        }
                     }
                     None => action.defaults().to_vec(),
                 };
@@ -1012,6 +1014,13 @@ mod tests {
         let mut saved = BTreeMap::new();
         saved.insert("new_note".to_owned(), vec!["Cmd+Sparkles".to_owned()]);
         assert_eq!(Keymap::new(&saved).keys(Action::NewNote), Action::NewNote.defaults());
+        // Readable but refused keys leave nothing usable either: keep the defaults.
+        saved.insert("new_note".to_owned(), vec!["Cmd+Q".to_owned(), "Escape".to_owned()]);
+        assert_eq!(Keymap::new(&saved).keys(Action::NewNote), Action::NewNote.defaults());
+        saved.insert("new_note".to_owned(), vec!["Cmd+Q".to_owned(), "F6".to_owned()]);
+        assert_eq!(Keymap::new(&saved).keys(Action::NewNote), [chord("F6")]);
+        saved.insert("new_note".to_owned(), vec![]);
+        assert_eq!(Keymap::new(&saved).keys(Action::NewNote), [], "an empty list clears the shortcut");
         saved.insert("new_note".to_owned(), vec!["Cmd+Sparkles".to_owned(), "F6".to_owned(), "F6".to_owned()]);
         saved.insert("from_a_newer_version".to_owned(), vec!["F7".to_owned()]);
         let keymap = Keymap::new(&saved);
