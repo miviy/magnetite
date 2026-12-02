@@ -119,18 +119,19 @@ pub fn changed_fields(a: &Task, b: &Task) -> Vec<Field> {
 }
 
 /// An edit worth a version: it changed the task's content. Ticking subtasks
-/// and completing a repeating task (which moves its dates forward) are
-/// everyday progress that one click reverses, so they don't count.
+/// and completing a task are everyday progress that one click reverses, so
+/// their effects don't count: completing a repeating task moves its dates
+/// forward and unticks its subtasks. Other changes saved together with a
+/// completion still do.
 fn edited(before: &Task, after: &Task) -> bool {
-    if after.completions != before.completions {
-        return false;
-    }
-    let ticked_only = |f: &Field| {
-        *f == Field::Subtasks
-            && before.subtasks.len() == after.subtasks.len()
-            && before.subtasks.iter().zip(&after.subtasks).all(|(x, y)| x.title == y.title)
-    };
-    changed_fields(before, after).iter().any(|f| !ticked_only(f))
+    let completed = after.completions != before.completions;
+    let ticked_only = before.subtasks.len() == after.subtasks.len()
+        && before.subtasks.iter().zip(&after.subtasks).all(|(x, y)| x.title == y.title);
+    changed_fields(before, after).iter().any(|f| match f {
+        Field::Subtasks => !ticked_only,
+        Field::Due | Field::Start | Field::Reminder => !completed,
+        _ => true,
+    })
 }
 
 /// The text of a task, for spotting edits that remove much of it.
@@ -511,6 +512,28 @@ mod tests {
         assert_ne!(store.task(id).unwrap().due, Some(day(3)), "rolled forward");
         assert!(history.versions(store.task(id).unwrap()).unwrap().is_empty());
         assert!(!history.path().exists());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn an_edit_saved_together_with_completing_the_task_is_kept() {
+        let dir = tmp("edit-and-complete");
+        let mut store = TaskStore::with_defaults();
+        let id = store.add_task(store.inbox_id(), "Weekly reading");
+        {
+            let t = store.task_mut(id).unwrap();
+            t.notes = "Chapter 4 summary, then the discussion questions".into();
+            t.recurrence = Some(crate::model::Recurrence::simple(1, crate::model::RecurUnit::Week));
+            t.due = Some(day(3));
+        }
+        let mut history = TaskHistory::new(dir.join(FILE), &store, crate::model::now());
+        // Within one save: the notes are cleared, then the task is ticked off.
+        store.task_mut(id).unwrap().notes.clear();
+        store.set_status(id, crate::model::Status::Done);
+        history.record(&store).unwrap();
+        let versions = history.versions(store.task(id).unwrap()).unwrap();
+        assert_eq!(versions.len(), 1, "the cleared notes are not lost behind the completion");
+        assert_eq!(versions[0].task.notes, "Chapter 4 summary, then the discussion questions");
         fs::remove_dir_all(dir).unwrap();
     }
 
