@@ -9,8 +9,11 @@
 mod app;
 mod chrome;
 mod customize;
+mod events;
+mod feeds;
 mod history;
 mod icons;
+mod ics;
 mod model;
 mod notes;
 mod palette;

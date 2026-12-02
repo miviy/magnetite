@@ -273,18 +273,20 @@ pub enum Scope {
     Anywhere,
     Tasks,
     TaskList,
+    Calendar,
     Note,
     Editor,
 }
 
 impl Scope {
-    pub const ALL: [Self; 5] = [Self::Anywhere, Self::Tasks, Self::TaskList, Self::Note, Self::Editor];
+    pub const ALL: [Self; 6] = [Self::Anywhere, Self::Tasks, Self::TaskList, Self::Calendar, Self::Note, Self::Editor];
 
     pub fn label(self) -> &'static str {
         match self {
             Self::Anywhere => "Anywhere",
             Self::Tasks => "Tasks",
             Self::TaskList => "Task list",
+            Self::Calendar => "Calendar",
             Self::Note => "Open note",
             Self::Editor => "Note editor",
         }
@@ -295,6 +297,7 @@ impl Scope {
             Self::Anywhere => "Anywhere in the window, also while typing.",
             Self::Tasks => "In Tasks, also while typing.",
             Self::TaskList => "In Tasks, when no text field has focus.",
+            Self::Calendar => "In Calendar, when no text field has focus.",
             Self::Note => "While a note is open, also while typing in it.",
             Self::Editor => "While typing in a note. These win over the same keys elsewhere.",
         }
@@ -306,6 +309,7 @@ impl Scope {
             Self::Anywhere => "anywhere",
             Self::Tasks => "in Tasks",
             Self::TaskList => "in the task list",
+            Self::Calendar => "in the calendar",
             Self::Note => "while a note is open",
             Self::Editor => "in the note editor",
         }
@@ -314,7 +318,7 @@ impl Scope {
     fn parent(self) -> Option<Self> {
         match self {
             Self::Anywhere => None,
-            Self::Tasks | Self::Note => Some(Self::Anywhere),
+            Self::Tasks | Self::Calendar | Self::Note => Some(Self::Anywhere),
             Self::TaskList => Some(Self::Tasks),
             Self::Editor => Some(Self::Note),
         }
@@ -337,7 +341,7 @@ impl Scope {
     /// Shortcuts here work while a text field has focus, so the keys that
     /// edit text must stay with the field.
     fn while_typing(self) -> bool {
-        self != Self::TaskList
+        !matches!(self, Self::TaskList | Self::Calendar)
     }
 }
 
@@ -349,6 +353,7 @@ pub enum Action {
     NewNote,
     GoToTasks,
     GoToNotes,
+    GoToCalendar,
     FocusMode,
     Settings,
     Help,
@@ -368,6 +373,8 @@ pub enum Action {
     MoveTaskUp,
     MoveTaskDown,
     UndoDelete,
+    NewEvent,
+    DeleteEvent,
     ReadingView,
     FindInNote,
     RenameNote,
@@ -386,6 +393,7 @@ impl Action {
         Self::NewNote,
         Self::GoToTasks,
         Self::GoToNotes,
+        Self::GoToCalendar,
         Self::FocusMode,
         Self::Save,
         Self::Settings,
@@ -408,6 +416,8 @@ impl Action {
         Self::MoveTaskUp,
         Self::MoveTaskDown,
         Self::UndoDelete,
+        Self::NewEvent,
+        Self::DeleteEvent,
         Self::ReadingView,
         Self::FindInNote,
         Self::RenameNote,
@@ -443,6 +453,9 @@ impl Action {
             Self::NewNote => "new_note",
             Self::GoToTasks => "go_to_tasks",
             Self::GoToNotes => "go_to_notes",
+            Self::GoToCalendar => "go_to_calendar",
+            Self::NewEvent => "new_event",
+            Self::DeleteEvent => "delete_event",
             Self::FocusMode => "focus_mode",
             Self::Settings => "settings",
             Self::Help => "shortcuts_help",
@@ -510,6 +523,9 @@ impl Action {
             Self::NewNote => "New note",
             Self::GoToTasks => "Go to Tasks",
             Self::GoToNotes => "Go to Notes",
+            Self::GoToCalendar => "Go to Calendar",
+            Self::NewEvent => "New event",
+            Self::DeleteEvent => "Delete selected event",
             Self::FocusMode => "Focus mode (hide sidebar)",
             Self::Settings => "Settings",
             Self::Help => "Keyboard shortcuts",
@@ -563,6 +579,9 @@ impl Action {
             Self::NewTask => "add create quick todo",
             Self::NewNote => "add create page document markdown",
             Self::GoToTasks | Self::GoToNotes => "section switch",
+            Self::GoToCalendar => "section switch schedule week month",
+            Self::NewEvent => "add create class appointment meeting",
+            Self::DeleteEvent => "remove trash occurrence",
             Self::FocusMode => "zen distraction free sidebar",
             Self::Settings => "preferences options",
             Self::Help => "help cheat sheet keys hotkeys",
@@ -592,6 +611,7 @@ impl Action {
             | Self::NewNote
             | Self::GoToTasks
             | Self::GoToNotes
+            | Self::GoToCalendar
             | Self::FocusMode
             | Self::Settings
             | Self::Help
@@ -611,6 +631,7 @@ impl Action {
             | Self::MoveTaskUp
             | Self::MoveTaskDown
             | Self::UndoDelete => Scope::TaskList,
+            Self::NewEvent | Self::DeleteEvent => Scope::Calendar,
             Self::ReadingView | Self::FindInNote | Self::RenameNote | Self::VersionHistory => Scope::Note,
             Self::Format(_) | Self::Heading(_) => Scope::Editor,
         }
@@ -621,15 +642,17 @@ impl Action {
         matches!(self, Self::Settings | Self::Help | Self::Save | Self::ZoomIn | Self::ZoomOut | Self::ZoomReset)
     }
 
-    /// Belongs to the Tasks or Notes section, so it is left out while that
-    /// section is turned off.
+    /// Belongs to the Tasks, Calendar or Notes section, so it is left out
+    /// while that section is turned off.
     pub fn section(self) -> Option<crate::state::Section> {
         use crate::state::Section;
         match self {
             Self::NewTask | Self::GoToTasks => Some(Section::Tasks),
             Self::NewNote | Self::GoToNotes => Some(Section::Notes),
+            Self::GoToCalendar => Some(Section::Calendar),
             _ => match self.scope() {
                 Scope::Tasks | Scope::TaskList => Some(Section::Tasks),
+                Scope::Calendar => Some(Section::Calendar),
                 Scope::Note | Scope::Editor => Some(Section::Notes),
                 Scope::Anywhere => None,
             },
@@ -643,6 +666,10 @@ impl Action {
             Self::NewNote => &[ch!(CMD_SHIFT, N)],
             Self::GoToTasks => &[ch!(CMD_SHIFT, T)],
             Self::GoToNotes => &[ch!(CMD_SHIFT, E)],
+            // ⌘⇧C can't be used: ⌘C copies.
+            Self::GoToCalendar => &[ch!(CMD_SHIFT, D)],
+            Self::NewEvent => &[ch!(CMD, N)],
+            Self::DeleteEvent => &[ch!(NONE, Delete), ch!(NONE, Backspace)],
             Self::FocusMode => &[ch!(CMD_SHIFT, F)],
             Self::Settings => &[ch!(CMD, Comma)],
             Self::Help => &[ch!(NONE, F1)],
@@ -742,6 +769,8 @@ pub struct Active {
     pub task_list: bool,
     /// App task actions also work in the other task views.
     pub task_actions: bool,
+    /// The Calendar section, with no text field focused and no dialog open.
+    pub calendar: bool,
     pub note: bool,
     pub editor: bool,
     /// A text field or other control has keyboard focus.
@@ -756,6 +785,7 @@ impl Active {
                 Scope::Tasks => self.tasks,
                 Scope::TaskList => self.task_list || (self.task_actions
                     && matches!(action, Action::CompleteTask | Action::DeleteTask | Action::UndoDelete)),
+                Scope::Calendar => self.calendar,
                 Scope::Note => self.note,
                 Scope::Editor => self.editor,
             }

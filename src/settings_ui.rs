@@ -38,6 +38,7 @@ pub enum SettingsTab {
     General,
     Sidebar,
     Tasks,
+    Calendar,
     Notes,
     Focus,
     Shortcuts,
@@ -51,6 +52,7 @@ impl SettingsTab {
             Self::General => Icon::Gear,
             Self::Sidebar => Icon::Outline,
             Self::Tasks => Icon::Check,
+            Self::Calendar => Icon::Calendar,
             Self::Notes => Icon::Page,
             Self::Focus => Icon::Timer,
             Self::Shortcuts => Icon::Keyboard,
@@ -58,10 +60,11 @@ impl SettingsTab {
         }
     }
 
-    const TABS: [(Self, &'static str); 7] = [
+    const TABS: [(Self, &'static str); 8] = [
         (Self::General, "General"),
         (Self::Sidebar, "Sidebar"),
         (Self::Tasks, "Tasks"),
+        (Self::Calendar, "Calendar"),
         (Self::Notes, "Notes"),
         (Self::Focus, "Focus"),
         (Self::Shortcuts, "Shortcuts"),
@@ -193,6 +196,7 @@ pub fn show(ctx: &egui::Context, st: &mut AppState) {
                         }
                         SettingsTab::Sidebar => preferences::sidebar(ui, &mut s, &defaults),
                         SettingsTab::Tasks => preferences::tasks(ui, &mut s, &defaults),
+                        SettingsTab::Calendar => preferences::calendar(ui, &mut s, &defaults),
                         SettingsTab::Notes => preferences::notes(ui, &mut s, &defaults),
                         SettingsTab::Focus => {
                             preferences::focus(ui, &mut s, &defaults);

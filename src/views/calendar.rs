@@ -1,4 +1,6 @@
-//! Calendar view: a month grid and a week board.
+//! Calendar views: the Tasks section's month grid and week board, and the
+//! shared pieces of the Calendar section (`planner`), which adds events and
+//! Day/Week time grids (`timegrid`) with an event editor (`editor`).
 //!
 //! * Only tasks inside the visible range (42 or 7 days) are gathered each
 //!   frame, into one small sorted `Vec`, so the per-frame cost does not grow
@@ -27,11 +29,28 @@ use eframe::egui::{
     UiBuilder,
 };
 
+use chrono::NaiveDateTime;
+
 use crate::model::{self, Id, Recurrence, Task};
 use crate::state::{priority_rank, AppState, Selection, Smart};
 use crate::theme::{self, Palette};
 use crate::views::{self, DragTask};
 use crate::widgets;
+
+pub mod editor;
+pub mod planner;
+mod timegrid;
+
+/// Drag-and-drop payload for one occurrence of an event.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct DragEvent {
+    pub id: Id,
+    /// Start of the occurrence being dragged.
+    pub at: NaiveDateTime,
+    /// Minutes between the event's start and where it was grabbed, so a
+    /// block dropped in a time grid lands where it was let go.
+    pub grab_min: i64,
+}
 
 // ---------------------------------------------------------------------------
 // Pure date helpers (unit-tested)
@@ -43,6 +62,8 @@ pub enum CalMode {
     #[default]
     Month,
     Week,
+    /// One day (Calendar section only).
+    Day,
 }
 
 /// Days shown by the month grid (always 6 full weeks, so the grid never jumps).
@@ -75,6 +96,7 @@ pub fn visible_range(mode: CalMode, anchor: NaiveDate, monday_first: bool) -> (N
     match mode {
         CalMode::Month => (month_grid_start(anchor, monday_first), MONTH_DAYS),
         CalMode::Week => (week_start(anchor, monday_first), 7),
+        CalMode::Day => (anchor, 1),
     }
 }
 
@@ -88,6 +110,7 @@ pub fn shift_period(mode: CalMode, d: NaiveDate, dir: i32) -> NaiveDate {
     match mode {
         CalMode::Month => model::add_months(d, dir),
         CalMode::Week => add_days(d, 7 * i64::from(dir)),
+        CalMode::Day => add_days(d, i64::from(dir)),
     }
 }
 
@@ -98,7 +121,10 @@ pub fn month_title(d: NaiveDate) -> String {
 
 /// "Nov 16 – 22, 2026", "Nov 30 – Dec 6, 2026" or "Dec 28, 2026 – Jan 3, 2027".
 pub fn week_title(start: NaiveDate) -> String {
-    let end = add_days(start, 6);
+    range_title(start, add_days(start, 6))
+}
+
+fn range_title(start: NaiveDate, end: NaiveDate) -> String {
     if start.year() != end.year() {
         format!("{} \u{2013} {}", start.format("%b %-d, %Y"), end.format("%b %-d, %Y"))
     } else if start.month() != end.month() {
@@ -106,6 +132,11 @@ pub fn week_title(start: NaiveDate) -> String {
     } else {
         format!("{} \u{2013} {}", start.format("%b %-d"), end.format("%-d, %Y"))
     }
+}
+
+/// Title for `n` days from `start` ("Nov 30 \u{2013} Dec 4, 2026" for a work week).
+pub fn week_title_n(start: NaiveDate, n: usize) -> String {
+    range_title(start, add_days(start, n.max(1) as i64 - 1))
 }
 
 /// ISO week number of the week starting at `start`.
@@ -122,7 +153,7 @@ pub fn weekday_names(monday_first: bool) -> [&'static str; 7] {
     }
 }
 
-fn is_weekend(d: NaiveDate) -> bool {
+pub fn is_weekend(d: NaiveDate) -> bool {
     matches!(d.weekday(), Weekday::Sat | Weekday::Sun)
 }
 
@@ -280,6 +311,11 @@ struct QuickAdd {
 #[derive(Clone, Debug)]
 struct CalState {
     mode: CalMode,
+    /// Week shows Monday to Friday only (Calendar section setting).
+    work_week: bool,
+    /// Month shown by the Calendar section's mini month, when browsed away
+    /// from the current period.
+    mini: Option<NaiveDate>,
     /// Defines the visible period (any day inside it).
     anchor: NaiveDate,
     /// Highlighted day; always inside the visible period.
@@ -293,12 +329,16 @@ struct CalState {
     panel_day: Option<NaiveDate>,
     /// `today` last frame (to follow the date when the app stays open overnight).
     seen_today: NaiveDate,
+    /// The Calendar section's state (events, Day view, new-event popup).
+    planner: bool,
 }
 
 impl CalState {
     fn new(today: NaiveDate) -> Self {
         Self {
             mode: CalMode::Month,
+            work_week: false,
+            mini: None,
             anchor: today,
             selected: today,
             show_day_panel: true,
@@ -306,10 +346,14 @@ impl CalState {
             panel_text: String::new(),
             panel_day: None,
             seen_today: today,
+            planner: false,
         }
     }
 
     fn range(&self, monday: bool) -> (NaiveDate, usize) {
+        if self.work_week && self.mode == CalMode::Week {
+            return (week_start(self.anchor, true), 5);
+        }
         visible_range(self.mode, self.anchor, monday)
     }
 
@@ -326,7 +370,7 @@ impl CalState {
             let (start, _) = self.range(monday);
             self.selected = match self.mode {
                 CalMode::Month => first_of_month(self.anchor),
-                CalMode::Week => start,
+                CalMode::Week | CalMode::Day => start,
             };
         }
     }
@@ -391,14 +435,24 @@ struct Entry {
     time: Option<NaiveTime>,
     prio: u8,
     order: i64,
+    /// Start of the occurrence for an event entry; `None` for a task.
+    event: Option<NaiveDateTime>,
 }
 
 impl Entry {
-    /// Open before done, all-day before timed (then by time), real before
-    /// ghost, then priority and manual order.
-    fn key(&self) -> (u8, bool, Option<NaiveTime>, bool, u8, i64, Id) {
-        (self.day, self.done, self.time, self.ghost, self.prio, self.order, self.id)
+    /// Open before done, all-day before timed (then by time), events before
+    /// tasks at the same time, real before ghost, then priority and manual order.
+    fn key(&self) -> (u8, bool, Option<NaiveTime>, bool, bool, u8, i64, Id) {
+        (self.day, self.done, self.time, self.event.is_none(), self.ghost, self.prio, self.order, self.id)
     }
+}
+
+/// What a calendar gathers: one selection's tasks (Tasks section) or every
+/// dated task plus events (Calendar section).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Scope {
+    Tasks,
+    Planner,
 }
 
 struct Gathered {
@@ -422,22 +476,31 @@ fn show_done(st: &AppState) -> bool {
     st.settings.show_completed || st.selection == Selection::Smart(Smart::Completed)
 }
 
-fn gather(st: &AppState, start: NaiveDate, days: usize) -> Gathered {
+/// Does the Calendar section show this task? Every dated task when task due
+/// dates are on (Tasks itself must be on too).
+fn planner_shows_tasks(st: &AppState) -> bool {
+    st.settings.tasks_section && st.events.show_tasks
+}
+
+fn gather(st: &AppState, start: NaiveDate, days: usize, scope: Scope) -> Gathered {
     let days = days.min(MONTH_DAYS);
-    let needle = st.filter.trim().to_lowercase();
-    let show_done = show_done(st);
+    let planner = scope == Scope::Planner;
+    let needle = if planner { String::new() } else { st.filter.trim().to_lowercase() };
+    let show_done = if planner { true } else { show_done(st) };
+    let tasks_on = !planner || planner_shows_tasks(st);
+    let in_scope = |t: &Task| planner || st.in_selection(t);
     let end = add_days(start, days as i64);
     let ghost_from = start.max(st.today);
     let mut entries: Vec<Entry> = Vec::new();
     let mut occ: Vec<NaiveDate> = Vec::new();
     let mut unscheduled = 0;
-    for (idx, t) in st.store.tasks.iter().enumerate() {
+    for (idx, t) in st.store.tasks.iter().enumerate().filter(|_| tasks_on) {
         let done = t.is_done();
         if done && !show_done {
             continue;
         }
         let Some(due) = t.due else {
-            if st.in_selection(t) && t.matches(&needle) {
+            if in_scope(t) && t.matches(&needle) && (!planner || !done) {
                 unscheduled += 1;
             }
             continue;
@@ -447,7 +510,7 @@ fn gather(st: &AppState, start: NaiveDate, days: usize) -> Gathered {
         if !in_view && rule.is_none() {
             continue;
         }
-        if !st.in_selection(t) || !t.matches(&needle) {
+        if !in_scope(t) || !t.matches(&needle) {
             continue;
         }
         let base = Entry {
@@ -459,6 +522,7 @@ fn gather(st: &AppState, start: NaiveDate, days: usize) -> Gathered {
             time: t.due_time,
             prio: priority_rank(t.priority),
             order: t.order,
+            event: None,
         };
         if in_view {
             entries.push(Entry { day: (due - start).num_days() as u8, ..base });
@@ -470,6 +534,28 @@ fn gather(st: &AppState, start: NaiveDate, days: usize) -> Gathered {
             let first_due = if rule.from_completion { st.today } else { due };
             occurrences_in_range(first_due, rule, ghost_from, end, &mut occ);
             entries.extend(occ.iter().map(|&d| Entry { day: (d - start).num_days() as u8, ghost: true, ..base }));
+        }
+    }
+    if planner {
+        for o in visible_occurrences(st, start, days) {
+            // An event appears on every day it touches.
+            let last = o.last_day();
+            let mut d = o.start.date().max(start);
+            while d <= last && d < end {
+                let time = (!o.all_day && d == o.start.date()).then(|| o.start.time());
+                entries.push(Entry {
+                    day: (d - start).num_days() as u8,
+                    idx: o.idx,
+                    id: o.id,
+                    ghost: false,
+                    done: false,
+                    time,
+                    prio: 0,
+                    order: 0,
+                    event: Some(o.start),
+                });
+                d = add_days(d, 1);
+            }
         }
     }
     entries.sort_unstable_by_key(Entry::key);
@@ -489,6 +575,65 @@ fn task_at(st: &AppState, idx: usize, id: Id) -> Option<&Task> {
     st.store.tasks.get(idx).filter(|t| t.id == id).or_else(|| st.store.task(id))
 }
 
+/// The same for events.
+fn event_at(st: &AppState, idx: usize, id: Id) -> Option<&crate::events::Event> {
+    st.events.events.get(idx).filter(|e| e.id == id).or_else(|| st.events.event(id))
+}
+
+/// One occurrence of an event on screen.
+#[derive(Clone, Copy, Debug)]
+struct Occ {
+    /// Index into `st.events.events` (verified against `id` before use).
+    idx: usize,
+    id: Id,
+    calendar: Id,
+    start: NaiveDateTime,
+    end: NaiveDateTime,
+    all_day: bool,
+}
+
+impl Occ {
+    /// Last day the occurrence covers (an end at midnight belongs to the day before).
+    fn last_day(&self) -> NaiveDate {
+        if self.end > self.start && self.end.time() == NaiveTime::MIN {
+            add_days(self.end.date(), -1)
+        } else {
+            self.end.date()
+        }
+    }
+}
+
+/// Occurrences of events in visible calendars that overlap `days` days from `start`.
+fn visible_occurrences(st: &AppState, start: NaiveDate, days: usize) -> Vec<Occ> {
+    let from = start.and_time(NaiveTime::MIN);
+    let until = add_days(start, days as i64).and_time(NaiveTime::MIN);
+    let visible: Vec<Id> = st.events.calendars.iter().filter(|c| c.visible).map(|c| c.id).collect();
+    let mut out = Vec::new();
+    let mut starts = Vec::new();
+    for (idx, e) in st.events.events.iter().enumerate() {
+        if !visible.contains(&e.calendar) {
+            continue;
+        }
+        starts.clear();
+        e.occurrences(from, until, &mut starts);
+        let len = e.duration();
+        out.extend(starts.iter().map(|&s| Occ { idx, id: e.id, calendar: e.calendar, start: s, end: s + len, all_day: e.all_day }));
+    }
+    out
+}
+
+/// Colour of a calendar (grey for a missing one).
+fn calendar_color(st: &AppState, calendar: Id) -> Color32 {
+    st.events.calendar(calendar).map(|c| theme::rgb(c.color)).unwrap_or(Color32::GRAY)
+}
+
+/// Text that stays readable on a solid `fill`.
+fn text_on(fill: Color32) -> Color32 {
+    let [r, g, b, _] = fill.to_array();
+    let luma = 0.299 * f32::from(r) + 0.587 * f32::from(g) + 0.114 * f32::from(b);
+    if luma > 160.0 { Color32::from_rgb(28, 30, 34) } else { Color32::WHITE }
+}
+
 /// Interactions collected while drawing and applied afterwards.
 #[derive(Default)]
 struct Acts {
@@ -499,6 +644,20 @@ struct Acts {
     toggle_done: Option<Id>,
     quick_add_at: Option<(NaiveDate, Pos2)>,
     show_panel: bool,
+    /// An event occurrence was clicked.
+    select_event: Option<(Id, NaiveDateTime)>,
+    /// Move an occurrence (event, occurrence start, new start).
+    move_event: Option<(Id, NaiveDateTime, NaiveDateTime)>,
+    /// Change an occurrence's end (event, occurrence start, new end).
+    resize_event: Option<(Id, NaiveDateTime, NaiveDateTime)>,
+    /// Make an all-day event timed or the other way round (event, occurrence, new start, all day).
+    retime_event: Option<(Id, NaiveDateTime, NaiveDateTime, bool)>,
+    /// Give a task a due date and time (`None` = all day).
+    set_due: Option<(Id, NaiveDate, Option<NaiveTime>)>,
+    /// Start a new event (or task) here.
+    new_event: Option<editor::NewAt>,
+    /// Show this day in the Day view.
+    open_day: Option<NaiveDate>,
 }
 
 // ---------------------------------------------------------------------------
@@ -516,18 +675,21 @@ pub fn show(ui: &mut egui::Ui, st: &mut AppState) {
 
     let want_quick_add = keyboard(&ctx, st, &mut cs, monday);
 
+    if cs.mode == CalMode::Day {
+        cs.set_mode(CalMode::Week);
+    }
     let before = cs.range(monday);
-    let mut g = gather(st, before.0, before.1);
+    let mut g = gather(st, before.0, before.1, Scope::Tasks);
     toolbar(ui, &mut cs, monday, st.today, &pal, &g);
     let (start, days) = cs.range(monday);
     if (start, days) != before {
         // Navigated this frame: draw the new period now; the toolbar's
         // summary catches up on the next (single) repaint.
-        g = gather(st, start, days);
+        g = gather(st, start, days, Scope::Tasks);
         ctx.request_repaint();
     }
 
-    unscheduled_tray(ui, st, g.unscheduled, &pal, &mut acts);
+    unscheduled_tray(ui, st, g.unscheduled, Scope::Tasks, &pal, &mut acts);
     ui.add_space(4.0);
 
     let avail = ui.available_rect_before_wrap();
@@ -542,7 +704,7 @@ pub fn show(ui: &mut egui::Ui, st: &mut AppState) {
             }
             r
         }
-        CalMode::Week => week_view(ui, st, &cs, avail, start, &g, &pal, &mut acts),
+        CalMode::Week | CalMode::Day => week_view(ui, st, &cs, avail, start, &g, &pal, &mut acts),
     };
     ui.advance_cursor_after_rect(avail);
 
@@ -560,6 +722,7 @@ pub fn show(ui: &mut egui::Ui, st: &mut AppState) {
 /// Returns `true` when Enter asked for a quick-add on the selected day.
 fn keyboard(ctx: &egui::Context, st: &AppState, cs: &mut CalState, monday: bool) -> bool {
     let busy = cs.quick_add.is_some()
+        || st.cal.busy()
         || st.palette.open
         || st.show_settings
         || st.show_shortcuts
@@ -573,17 +736,25 @@ fn keyboard(ctx: &egui::Context, st: &AppState, cs: &mut CalState, monday: bool)
     let mut quick = false;
     ctx.input_mut(|i| {
         let mut key = |k: Key| i.consume_key(Modifiers::NONE, k);
-        let step = |cs: &mut CalState, n: i64| cs.select_follow(add_days(cs.selected, n), monday);
+        let step = |cs: &mut CalState, n: i64| {
+            let mut d = add_days(cs.selected, n);
+            // A Monday-to-Friday week skips the weekend.
+            while cs.work_week && cs.mode == CalMode::Week && is_weekend(d) {
+                d = add_days(d, n.signum());
+            }
+            cs.select_follow(d, monday)
+        };
         if key(Key::ArrowLeft) {
             step(cs, -1);
         }
         if key(Key::ArrowRight) {
             step(cs, 1);
         }
-        if key(Key::ArrowUp) {
+        // In a Day view, up and down are free for scrolling the hours.
+        if cs.mode != CalMode::Day && key(Key::ArrowUp) {
             step(cs, -7);
         }
-        if key(Key::ArrowDown) {
+        if cs.mode != CalMode::Day && key(Key::ArrowDown) {
             step(cs, 7);
         }
         if key(Key::PageUp) {
@@ -601,6 +772,9 @@ fn keyboard(ctx: &egui::Context, st: &AppState, cs: &mut CalState, monday: bool)
         if key(Key::W) {
             cs.set_mode(CalMode::Week);
         }
+        if cs.planner && key(Key::D) {
+            cs.set_mode(CalMode::Day);
+        }
         if key(Key::Enter) {
             quick = true;
         }
@@ -613,7 +787,7 @@ fn toolbar(ui: &mut egui::Ui, cs: &mut CalState, monday: bool, today: NaiveDate,
     let navigation = |ui: &mut egui::Ui, cs: &mut CalState| {
         let (prev, next) = match cs.mode {
             CalMode::Month => ("Previous month (PgUp)", "Next month (PgDn)"),
-            CalMode::Week => ("Previous week (PgUp)", "Next week (PgDn)"),
+            CalMode::Week | CalMode::Day => ("Previous week (PgUp)", "Next week (PgDn)"),
         };
         if ui.button("◀").on_hover_text(prev).clicked() {
             cs.go(-1, monday);
@@ -629,7 +803,7 @@ fn toolbar(ui: &mut egui::Ui, cs: &mut CalState, monday: bool, today: NaiveDate,
         let (start, _) = cs.range(monday);
         let title = match cs.mode {
             CalMode::Month => month_title(cs.anchor),
-            CalMode::Week => week_title(start),
+            CalMode::Week | CalMode::Day => week_title(start),
         };
         ui.add(egui::Label::new(RichText::new(title).font(theme::bold(18.0))).truncate());
         if cs.mode == CalMode::Week && !compact {
@@ -713,6 +887,30 @@ fn apply(st: &mut AppState, cs: &mut CalState, acts: Acts, monday: bool) {
             st.select_task(id);
         }
     }
+    if let Some((id, at)) = acts.select_event {
+        st.select_event(id, Some(at));
+    }
+    if let Some((id, at, to)) = acts.move_event {
+        planner::change_event(st, id, at, planner::Change::Move(to));
+    }
+    if let Some((id, at, end)) = acts.resize_event {
+        planner::change_event(st, id, at, planner::Change::Resize(end));
+    }
+    if let Some((id, at, to, all_day)) = acts.retime_event {
+        planner::change_event(st, id, at, planner::Change::Retime(to, all_day));
+    }
+    if let Some((id, day, time)) = acts.set_due {
+        set_due(st, id, day, time);
+    }
+    if let Some(new) = acts.new_event {
+        cs.select(new.start.date(), monday);
+        st.cal.new_event = Some(new);
+    }
+    if let Some(day) = acts.open_day {
+        cs.select(day, monday);
+        cs.set_mode(CalMode::Day);
+        cs.anchor = day;
+    }
     if let Some((day, pos)) = acts.quick_add_at {
         cs.select(day, monday);
         cs.quick_add = Some(QuickAdd { day, text: String::new(), pos, fresh: true });
@@ -741,6 +939,32 @@ fn move_task(st: &mut AppState, id: Id, day: Option<NaiveDate>) {
             None => "Due date removed (not shown in this view)".to_string(),
         };
         st.toast(msg);
+    }
+}
+
+/// Give a task a due date and a time of day (`None` keeps it all day). The
+/// reminder moves by the same amount, like a drag between days.
+fn set_due(st: &mut AppState, id: Id, day: NaiveDate, time: Option<NaiveTime>) {
+    let Some(orig) = st.store.task(id) else { return };
+    let mut t = orig.clone();
+    let before = t.due_datetime();
+    reschedule(&mut t, day);
+    t.due_time = time;
+    if t.due_datetime() != before {
+        // A snooze belonged to the old deadline's reminder.
+        t.snoozed_until = None;
+    }
+    if let (Some(before), Some(after), Some(rem)) = (before, t.due_datetime(), orig.reminder) {
+        if orig.due_time.is_some() && time.is_some() {
+            // Keep the reminder's offset from a timed deadline.
+            t.reminder = rem.checked_add_signed(after - before).or(Some(rem));
+            t.reminder_fired = t.reminder.is_some_and(|r| r <= st.now) && orig.reminder_fired;
+        }
+    }
+    if t != *orig {
+        if let Some(dst) = st.store.task_mut(id) {
+            *dst = t;
+        }
     }
 }
 
@@ -817,7 +1041,6 @@ fn line(ui: &egui::Ui, parts: &[(&str, TextFormat)], width: f32) -> Arc<Galley> 
 /// Visual attributes of a task chip / card.
 struct Look {
     bar: Color32,
-    fill: Color32,
     text: Color32,
     time: Color32,
     outline: Stroke,
@@ -825,23 +1048,12 @@ struct Look {
 }
 
 fn look(ui: &egui::Ui, st: &AppState, t: &Task, ghost: bool, pal: &Palette) -> Look {
-    let dark = ui.visuals().dark_mode;
     let list = widgets::list_color(&st.store, t.list);
     let done = t.is_done();
     let overdue = !ghost && t.is_overdue(st.now);
-    let fill_a = if ghost {
-        0.10
-    } else if done {
-        0.12
-    } else if dark {
-        0.28
-    } else {
-        0.20
-    };
     let text_color = ui.visuals().text_color();
     Look {
         bar: if ghost || done { list.gamma_multiply(0.5) } else { list },
-        fill: list.gamma_multiply(fill_a),
         text: if overdue {
             pal.danger
         } else if done || ghost {
@@ -917,7 +1129,10 @@ fn task_tooltip(ui: &mut egui::Ui, st: &AppState, id: Id, ghost: Option<NaiveDat
     }
 }
 
-/// Draw one chip (month cell / tray) and handle its interactions.
+/// Draw one task chip (month cell / tray) and handle its interactions.
+///
+/// A task shows a completion ring in its list's colour and no fill, so it
+/// reads differently from an event, which is a filled block.
 #[allow(clippy::too_many_arguments)]
 fn chip(
     ui: &mut egui::Ui,
@@ -932,6 +1147,9 @@ fn chip(
     let eid = EId::new(("cal_chip", id, ghost, day));
     let sense = if ghost { Sense::click() } else { Sense::click_and_drag() };
     let resp = ui.interact(r, eid, sense);
+    let ring_c = egui::pos2(r.left() + 8.0, r.center().y);
+    // A ghost (an upcoming repeat) can't be completed, so it has no ring.
+    let ring = (!ghost).then(|| ui.interact(Rect::from_center_size(ring_c, egui::vec2(16.0, 16.0)), eid.with("ring"), Sense::click()));
     let dragging = !ghost && resp.dragged();
     {
         let Some(t) = task_at(st, idx, id) else { return };
@@ -946,24 +1164,31 @@ fn chip(
                 (time.as_deref().unwrap_or(""), fmt(small, fade(lk.time, alpha), false, false)),
                 (&t.title, fmt(FontId::proportional(12.0), fade(lk.text, alpha), lk.strike, ghost)),
             ],
-            r.width() - 10.0,
+            r.width() - 20.0,
         );
         if ui.is_rect_visible(r) {
             let p = ui.painter();
-            let hover = resp.hovered() && !dragging;
-            let fill = if hover { lk.fill.gamma_multiply(1.6) } else { lk.fill };
-            p.rect(r, 4, fade(fill, alpha), lk.outline, StrokeKind::Inside);
-            p.rect_filled(
-                Rect::from_min_size(r.min, egui::vec2(3.0, r.height())),
-                CornerRadius { nw: 4, sw: 4, ne: 0, se: 0 },
-                fade(lk.bar, alpha),
-            );
-            let pos = egui::pos2(r.left() + 6.0, r.center().y - galley.size().y * 0.5);
+            if resp.hovered() && !dragging {
+                p.rect_filled(r, 4, ui.visuals().widgets.hovered.weak_bg_fill);
+            }
+            if lk.outline != Stroke::NONE && !ghost {
+                p.rect_stroke(r, 4, Stroke::new(1.0, fade(lk.outline.color, alpha * 0.8)), StrokeKind::Inside);
+            }
+            if let Some(ring) = ring.as_ref() {
+                paint_ring(p, ring_c, 4.5, fade(lk.bar, alpha), t.is_done(), ring.hovered(), pal);
+            }
+            let pos = egui::pos2(r.left() + 16.0, r.center().y - galley.size().y * 0.5);
             p.galley(pos, galley, lk.text);
         }
         if dragging {
             let g = line(ui, &[(&t.title, fmt(FontId::proportional(12.0), ui.visuals().text_color(), false, false))], 220.0);
             drag_preview(ui.ctx(), g, lk.bar, pal);
+        }
+    }
+    if let Some(ring) = ring {
+        let tip = if task_at(st, idx, id).is_some_and(Task::is_done) { "Mark not done" } else { "Complete" };
+        if ring.on_hover_text(tip).clicked() {
+            acts.toggle_done = Some(id);
         }
     }
     if !ghost {
@@ -977,12 +1202,112 @@ fn chip(
     resp.context_menu(|ui| views::task_context_menu(ui, st, id));
 }
 
-/// Shared drop-target behaviour of a day cell / column.
+/// A task's completion ring: hollow in its list colour, filled with a tick when done.
+fn paint_ring(p: &egui::Painter, c: Pos2, radius: f32, color: Color32, done: bool, hovered: bool, pal: &Palette) {
+    if done {
+        p.circle_filled(c, radius + 0.5, color);
+        tick(p, c, radius, Color32::WHITE);
+    } else {
+        p.circle_stroke(c, radius, Stroke::new(1.4, if hovered { pal.ok } else { color }));
+        if hovered {
+            tick(p, c, radius, pal.ok);
+        }
+    }
+}
+
+/// A painted check mark inside a ring of `radius`.
+fn tick(p: &egui::Painter, c: Pos2, radius: f32, color: Color32) {
+    let s = radius * 0.5;
+    let pts = vec![c + egui::vec2(-s, 0.0), c + egui::vec2(-s * 0.25, s * 0.75), c + egui::vec2(s, -s * 0.7)];
+    p.add(egui::Shape::line(pts, Stroke::new(1.4, color)));
+}
+
+/// Fill, text and edge colours of an event block. A timed event is a tinted
+/// block with a solid edge; an all-day event is solid.
+struct EventLook {
+    fill: Color32,
+    text: Color32,
+    muted: Color32,
+    edge: Color32,
+}
+
+fn event_look(ui: &egui::Ui, color: Color32, solid: bool, alpha: f32) -> EventLook {
+    let dark = ui.visuals().dark_mode;
+    if solid {
+        let text = text_on(color);
+        return EventLook { fill: fade(color, alpha), text: fade(text, alpha), muted: fade(text.gamma_multiply(0.8), alpha), edge: fade(color, alpha) };
+    }
+    let tint = color.gamma_multiply(if dark { 0.34 } else { 0.22 });
+    let text = ui.visuals().strong_text_color();
+    EventLook { fill: fade(tint, alpha), text: fade(text, alpha), muted: fade(ui.visuals().text_color().gamma_multiply(0.8), alpha), edge: fade(color, alpha) }
+}
+
+/// Draw one event chip in a month cell and handle its interactions.
+#[allow(clippy::too_many_arguments)]
+fn event_chip(ui: &mut egui::Ui, st: &mut AppState, e: &Entry, r: Rect, day: NaiveDate, faded: bool, pal: &Palette, acts: &mut Acts) {
+    let Some(at) = e.event else { return };
+    let eid = EId::new(("cal_event", e.id, at, day));
+    let read_only = event_at(st, e.idx, e.id).is_none_or(|ev| st.events.is_read_only(ev.calendar));
+    let resp = ui.interact(r, eid, if read_only { Sense::click() } else { Sense::click_and_drag() });
+    let dragging = resp.dragged();
+    {
+        let Some(ev) = event_at(st, e.idx, e.id) else { return };
+        let color = calendar_color(st, ev.calendar);
+        let solid = ev.all_day || e.time.is_none();
+        let alpha = if dragging { 0.35 } else if faded { 0.6 } else { 1.0 };
+        let lk = event_look(ui, color, solid, alpha);
+        let time = e.time.map(|t| format!("{} ", widgets::friendly_time(t)));
+        let small = FontId::proportional(11.0);
+        let galley = line(
+            ui,
+            &[(time.as_deref().unwrap_or(""), fmt(small, lk.muted, false, false)), (&ev.title, fmt(FontId::proportional(12.0), lk.text, false, false))],
+            r.width() - 10.0,
+        );
+        if ui.is_rect_visible(r) {
+            let p = ui.painter();
+            let fill = if resp.hovered() && !dragging { lk.fill.gamma_multiply(1.25) } else { lk.fill };
+            p.rect_filled(r, 4, fill);
+            if !solid {
+                p.rect_filled(Rect::from_min_size(r.min, egui::vec2(3.0, r.height())), CornerRadius { nw: 4, sw: 4, ne: 0, se: 0 }, lk.edge);
+            }
+            p.galley(egui::pos2(r.left() + 6.0, r.center().y - galley.size().y * 0.5), galley, lk.text);
+        }
+        if dragging {
+            let g = line(ui, &[(&ev.title, fmt(FontId::proportional(12.0), ui.visuals().text_color(), false, false))], 220.0);
+            drag_preview(ui.ctx(), g, color, pal);
+        }
+    }
+    if !read_only {
+        // Dragged from a later day of a multi-day event: keep that offset.
+        let grab_min = (day - at.date()).num_days() * 24 * 60;
+        resp.dnd_set_drag_payload(DragEvent { id: e.id, at, grab_min });
+    }
+    let resp = resp.on_hover_cursor(CursorIcon::PointingHand).on_hover_ui(|ui| planner::event_tooltip(ui, st, e.id, at));
+    if resp.clicked() {
+        acts.select_event = Some((e.id, at));
+        acts.select_day = Some(day);
+    }
+    resp.context_menu(|ui| planner::event_menu(ui, st, e.id, at));
+}
+
+/// The payload released over `resp`, if it is a `T`. (egui's own take
+/// would also throw away a payload of another type, so a target that accepts
+/// both tasks and events must look before it takes.)
+fn released<T: std::any::Any + Send + Sync>(resp: &egui::Response) -> Option<Arc<T>> {
+    if egui::DragAndDrop::has_payload_of_type::<T>(&resp.ctx) { resp.dnd_release_payload::<T>() } else { None }
+}
+
+/// Shared drop-target behaviour of a day cell / column: tasks move to the
+/// day; events move to it at the same time of day.
 fn day_target(resp: &egui::Response, day: NaiveDate, acts: &mut Acts) -> bool {
-    if let Some(p) = resp.dnd_release_payload::<DragTask>() {
+    if let Some(p) = released::<DragTask>(resp) {
         acts.drop = Some((p.0, Some(day)));
     }
-    resp.dnd_hover_payload::<DragTask>().is_some()
+    if let Some(p) = released::<DragEvent>(resp) {
+        let to = day.and_time(p.at.time()) - Duration::days(p.grab_min.div_euclid(24 * 60));
+        acts.move_event = Some((p.id, p.at, to));
+    }
+    resp.dnd_hover_payload::<DragTask>().is_some() || resp.dnd_hover_payload::<DragEvent>().is_some()
 }
 
 // ---------------------------------------------------------------------------
@@ -1076,7 +1401,11 @@ fn month_grid(
         for (k, e) in day_entries.iter().take(shown).enumerate() {
             let y = chips_top + k as f32 * (CHIP_H + CHIP_GAP);
             let cr = Rect::from_min_size(egui::pos2(r.left() + 3.0, y), egui::vec2(r.width() - 6.0, CHIP_H));
-            chip(ui, st, (e.idx, e.id, e.ghost), cr, Some(date), !in_month, pal, acts);
+            if e.event.is_some() {
+                event_chip(ui, st, e, cr, date, !in_month, pal, acts);
+            } else {
+                chip(ui, st, (e.idx, e.id, e.ghost), cr, Some(date), !in_month, pal, acts);
+            }
         }
         if n > shown {
             let more = n - shown;
@@ -1095,7 +1424,8 @@ fn month_grid(
                     FontId::proportional(11.5),
                     c,
                 );
-                if resp.on_hover_text("Show all tasks of this day").clicked() {
+                let tip = if cs.planner { "Show everything on this day" } else { "Show all tasks of this day" };
+                if resp.on_hover_text(tip).clicked() {
                     acts.select_day = Some(date);
                     acts.show_panel = true;
                 }
@@ -1107,7 +1437,11 @@ fn month_grid(
         }
 
         if cell.double_clicked() {
-            acts.quick_add_at = Some((date, r.left_top() + egui::vec2(4.0, 24.0)));
+            if cs.planner {
+                acts.new_event = Some(editor::NewAt::all_day(date, r.left_top() + egui::vec2(4.0, 24.0)));
+            } else {
+                acts.quick_add_at = Some((date, r.left_top() + egui::vec2(4.0, 24.0)));
+            }
         } else if cell.clicked() {
             acts.select_day = Some(date);
         }
@@ -1172,7 +1506,7 @@ fn day_panel(
                 widgets::pill(ui, s, c);
             }
         });
-        let open = entries.iter().filter(|e| !e.ghost && !e.done).count();
+        let open = entries.iter().filter(|e| e.event.is_none() && !e.ghost && !e.done).count();
         let sub = match open {
             0 => day.format("%B %-d, %Y").to_string(),
             n => format!("{} ({n} open)", day.format("%B %-d, %Y")),
@@ -1185,14 +1519,19 @@ fn day_panel(
             if entries.is_empty() {
                 ui.add_space(6.0);
                 ui.label(RichText::new("Nothing scheduled").color(pal.muted));
-                ui.label(
-                    RichText::new("Double-click a day or type below to add a task. Drag tasks between days to reschedule.")
-                        .small()
-                        .color(pal.muted),
-                );
+                let help = if cs.planner {
+                    "Double-click a day or type below to add an event. Drag events and tasks between days to move them."
+                } else {
+                    "Double-click a day or type below to add a task. Drag tasks between days to reschedule."
+                };
+                ui.label(RichText::new(help).small().color(pal.muted));
             }
             for e in entries {
-                day_row(ui, st, e, day, pal, acts);
+                if e.event.is_some() {
+                    event_row(ui, st, e, day, pal, acts);
+                } else {
+                    day_row(ui, st, e, day, pal, acts);
+                }
             }
         });
 
@@ -1200,17 +1539,28 @@ fn day_panel(
             Some(draft_day) if !cs.panel_text.is_empty() => draft_day,
             _ => day,
         };
-        let hint = format!("Add a task on {}\u{2026}", day.format("%a, %b %-d"));
+        let noun = if cs.planner { "an event" } else { "a task" };
+        let hint = format!("Add {noun} on {}\u{2026}", day.format("%a, %b %-d"));
         if target != day {
             ui.label(RichText::new(format!("Draft for {}", target.format("%a, %b %-d"))).small().color(pal.muted));
         }
         let te = ui.add(egui::TextEdit::singleline(&mut cs.panel_text).hint_text(hint).desired_width(f32::INFINITY));
-        let te = te.on_hover_text("Press Enter to add. A time like \u{201c}2pm\u{201d} or \u{201c}14:30\u{201d} sets the due time.");
+        let tip = if cs.planner {
+            "Press Enter to add. A time like \u{201c}2pm\u{201d} or \u{201c}9\u{2013}10:15am\u{201d} sets when it happens; without one it lasts all day."
+        } else {
+            "Press Enter to add. A time like \u{201c}2pm\u{201d} or \u{201c}14:30\u{201d} sets the due time."
+        };
+        let te = te.on_hover_text(tip);
         cs.panel_day = (!cs.panel_text.is_empty()).then_some(target);
         if te.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
             let text = std::mem::take(&mut cs.panel_text);
             cs.panel_day = None;
-            if add_task_on(st, target, &text).is_some() {
+            let added = if cs.planner {
+                editor::add_from_text(st, editor::NewAt::all_day(target, Pos2::ZERO), &text, None).is_some()
+            } else {
+                add_task_on(st, target, &text).is_some()
+            };
+            if added {
                 te.request_focus(); // keep typing the next one
             }
         }
@@ -1264,6 +1614,38 @@ fn day_row(ui: &mut egui::Ui, st: &mut AppState, e: &Entry, day: NaiveDate, pal:
             acts.select_task = Some(e.id);
         }
         r.context_menu(|ui| views::task_context_menu(ui, st, e.id));
+    });
+}
+
+/// An event in the day agenda: colour edge, time range, title and place.
+fn event_row(ui: &mut egui::Ui, st: &mut AppState, e: &Entry, day: NaiveDate, pal: &Palette, acts: &mut Acts) {
+    let Some(at) = e.event else { return };
+    let (title, when, place, color, read_only) = {
+        let Some(ev) = event_at(st, e.idx, e.id) else { return };
+        let when = crate::events::time_range(at, at + ev.duration(), ev.all_day);
+        (ev.title.clone(), when, ev.location.clone(), calendar_color(st, ev.calendar), st.events.is_read_only(ev.calendar))
+    };
+    ui.horizontal(|ui| {
+        let (edge, _) = ui.allocate_exact_size(egui::vec2(18.0, 18.0), Sense::hover());
+        ui.painter().rect_filled(Rect::from_center_size(edge.center(), egui::vec2(4.0, 16.0)), 2, color);
+        ui.add_sized([92.0, 18.0], egui::Label::new(RichText::new(when).small().color(pal.muted)).truncate());
+        let r = ui.add(egui::Label::new(RichText::new(&title).strong()).truncate().sense(if read_only { Sense::click() } else { Sense::click_and_drag() }));
+        if !read_only {
+            r.dnd_set_drag_payload(DragEvent { id: e.id, at, grab_min: (day - at.date()).num_days() * 24 * 60 });
+            if r.dragged() {
+                let g = line(ui, &[(&title, fmt(FontId::proportional(12.0), ui.visuals().text_color(), false, false))], 220.0);
+                drag_preview(ui.ctx(), g, color, pal);
+            }
+        }
+        let r = r.on_hover_cursor(CursorIcon::PointingHand).on_hover_ui(|ui| planner::event_tooltip(ui, st, e.id, at));
+        if r.clicked() {
+            acts.select_event = Some((e.id, at));
+        }
+        r.context_menu(|ui| planner::event_menu(ui, st, e.id, at));
+        // The place only when there is room for more than a sliver of it.
+        if !place.is_empty() && ui.available_width() > 70.0 {
+            ui.add(egui::Label::new(RichText::new(place).small().color(pal.muted)).truncate());
+        }
     });
 }
 
@@ -1481,7 +1863,7 @@ fn card(ui: &mut egui::Ui, st: &mut AppState, e: &Entry, r: Rect, date: NaiveDat
 /// Most chips shown in the tray (the rest are counted; use the filter).
 const TRAY_MAX: usize = 150;
 
-fn unscheduled_tray(ui: &mut egui::Ui, st: &mut AppState, count: usize, pal: &Palette, acts: &mut Acts) {
+fn unscheduled_tray(ui: &mut egui::Ui, st: &mut AppState, count: usize, scope: Scope, pal: &Palette, acts: &mut Acts) {
     let title = RichText::new(format!("Unscheduled ({count})")).color(pal.muted);
     let out = egui::CollapsingHeader::new(title).id_salt("cal_unscheduled").default_open(false).show(ui, |ui| {
         if count == 0 {
@@ -1496,7 +1878,12 @@ fn unscheduled_tray(ui: &mut egui::Ui, st: &mut AppState, count: usize, pal: &Pa
             .tasks
             .iter()
             .enumerate()
-            .filter(|(_, t)| t.due.is_none() && (show_done || !t.is_done()) && st.in_selection(t) && t.matches(&needle))
+            .filter(|(_, t)| {
+                // The Calendar shows every undated task, as its count says.
+                let planner = scope == Scope::Planner;
+                let shown = if planner { !t.is_done() } else { (show_done || !t.is_done()) && st.in_selection(t) && t.matches(&needle) };
+                t.due.is_none() && shown
+            })
             .map(|(i, t)| (t.is_done(), priority_rank(t.priority), t.order, i, t.id))
             .collect();
         items.sort_unstable();
@@ -1526,7 +1913,7 @@ fn unscheduled_tray(ui: &mut egui::Ui, st: &mut AppState, count: usize, pal: &Pa
     if h.dnd_hover_payload::<DragTask>().is_some() {
         ui.painter().rect_stroke(h.rect.expand(1.0), 4, Stroke::new(2.0, pal.accent), StrokeKind::Inside);
     }
-    if let Some(p) = h.dnd_release_payload::<DragTask>() {
+    if let Some(p) = released::<DragTask>(&h) {
         acts.drop = Some((p.0, None));
     }
     h.on_hover_text("Tasks without a due date. Drag one onto a day to schedule it, or drop a task here to remove its date.");
@@ -1758,7 +2145,7 @@ mod tests {
         let task = h.st.store.task_mut(id).unwrap();
         task.due = Some(d(2026, 11, 2));
         task.recurrence = Some(Recurrence { from_completion: true, ..Recurrence::simple(3, RecurUnit::Day) });
-        let visible = gather(&h.st, h.st.today, 7);
+        let visible = gather(&h.st, h.st.today, 7, Scope::Tasks);
         let days: Vec<_> = visible.entries.iter().filter(|e| e.id == id && e.ghost).map(|e| e.day).collect();
         assert_eq!(days, [3, 6]);
     }
@@ -1931,7 +2318,7 @@ mod tests {
     #[test]
     fn entry_ordering() {
         let t = |h| NaiveTime::from_hms_opt(h, 0, 0);
-        let e = |time, ghost, done, prio| Entry { day: 0, idx: 0, id: 1, ghost, done, time, prio, order: 0 };
+        let e = |time, ghost, done, prio| Entry { day: 0, idx: 0, id: 1, ghost, done, time, prio, order: 0, event: None };
         let mut v = [e(t(9), false, false, 3), e(None, false, true, 3), e(t(8), true, false, 3), e(None, false, false, 0)];
         v.sort_by_key(Entry::key);
         // All-day open first, then by time (ghost at 8 before real at 9), done last.

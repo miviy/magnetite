@@ -31,6 +31,9 @@ pub enum Icon {
     More,
     Plus,
     Chevron,
+    /// Previous / next (chevrons pointing left and right).
+    Back,
+    Forward,
     Indent,
     Outdent,
     // Navigation and app chrome.
@@ -55,6 +58,8 @@ pub enum Icon {
     Text,
     Clock,
     Timer,
+    /// A place (event location).
+    Pin,
     /// Version history: a clock face turning back.
     History,
     // Notes toolbar inserts and reordering.
@@ -235,6 +240,17 @@ fn shapes(painter: &Painter, center: Pos2, icon: Icon, color: Color32) -> Vec<Sh
         }
         Icon::Chevron => {
             out.push(Shape::line(vec![pos2(c.x - 3.0, c.y - 1.5), pos2(c.x, c.y + 1.5), pos2(c.x + 3.0, c.y - 1.5)], fine));
+        }
+        Icon::Back | Icon::Forward => {
+            let dir = if icon == Icon::Back { -1.0 } else { 1.0 };
+            out.push(Shape::line(vec![pos2(c.x - 1.8 * dir, c.y - 4.0), pos2(c.x + 2.2 * dir, c.y), pos2(c.x - 1.8 * dir, c.y + 4.0)], stroke));
+        }
+        Icon::Pin => {
+            let head = pos2(c.x, c.y - 1.8);
+            let mut pts = arc(head, 4.2, PI * 0.8, PI * 2.2);
+            pts.push(pos2(c.x, r.bottom() - 0.5));
+            out.push(Shape::closed_line(pts, fine));
+            out.push(Shape::circle_stroke(head, 1.4, fine));
         }
         Icon::Sun => {
             out.push(Shape::circle_stroke(c, 2.9, stroke));

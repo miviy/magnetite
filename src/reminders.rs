@@ -258,17 +258,30 @@ enum AlertAction {
     Dismiss,
 }
 
-/// Show in-app reminder alerts queued in `st.reminder_alerts` (called every frame).
+/// Show in-app reminder alerts queued in `st.reminder_alerts` and event
+/// alerts queued in `st.event_alerts` (called every frame).
 pub fn show(ctx: &egui::Context, st: &mut AppState) {
-    // With Tasks turned off, alerts already queued wait (hidden) until it returns.
-    if st.reminder_alerts.is_empty() || !st.settings.tasks_section {
+    // With a section turned off, its alerts already queued wait (hidden) until it returns.
+    let tasks_on = st.settings.tasks_section && !st.reminder_alerts.is_empty();
+    let events_on = st.settings.calendar_section && !st.event_alerts.is_empty();
+    if !tasks_on && !events_on {
         return;
     }
     // Drop alerts whose task is gone, completed, or was rescheduled elsewhere
-    // (editing or snoozing a reminder resets `reminder_fired`).
-    let store = &st.store;
-    st.reminder_alerts.retain(|id| store.task(*id).is_some_and(|t| !t.is_done() && t.reminder_fired));
-    if st.reminder_alerts.is_empty() {
+    // (editing or snoozing a reminder resets `reminder_fired`), and alerts of
+    // deleted events.
+    if tasks_on {
+        let store = &st.store;
+        st.reminder_alerts.retain(|id| store.task(*id).is_some_and(|t| !t.is_done() && t.reminder_fired));
+    }
+    if events_on {
+        let events = &st.events;
+        // An occurrence that moved or was deleted no longer alerts.
+        st.event_alerts.retain(|(id, at)| events.event(*id).is_some_and(|e| e.occurs_at(*at)));
+    }
+    let task_n = if st.settings.tasks_section { st.reminder_alerts.len() } else { 0 };
+    let event_n = if st.settings.calendar_section { st.event_alerts.len() } else { 0 };
+    if task_n + event_n == 0 {
         return;
     }
 
@@ -283,6 +296,7 @@ pub fn show(ctx: &egui::Context, st: &mut AppState) {
     }
 
     let mut action: Option<(Id, AlertAction)> = None;
+    let mut event_action: Option<((Id, NaiveDateTime), EventAction)> = None;
     let mut dismiss_all = false;
     let view: &AppState = st;
     egui::Area::new(egui::Id::new("tempo.reminder_alerts"))
@@ -292,7 +306,7 @@ pub fn show(ctx: &egui::Context, st: &mut AppState) {
             let pal = theme::palette(ui, &view.settings);
             egui::Frame::popup(ui.style()).inner_margin(egui::Margin::same(10)).show(ui, |ui| {
                 ui.set_width(ALERT_WIDTH);
-                let n = view.reminder_alerts.len();
+                let n = task_n + event_n;
                 ui.horizontal(|ui| {
                     let head = if n == 1 { "\u{23f0} Reminder".to_string() } else { format!("\u{23f0} Reminders ({n})") };
                     ui.label(RichText::new(head).font(theme::bold(14.0)).color(pal.accent));
@@ -306,7 +320,7 @@ pub fn show(ctx: &egui::Context, st: &mut AppState) {
                     }
                 });
                 ui.add_space(4.0);
-                for &id in view.reminder_alerts.iter().take(MAX_VISIBLE_ALERTS) {
+                for &id in view.reminder_alerts.iter().take(task_n.min(MAX_VISIBLE_ALERTS)) {
                     // Each card's widgets (and an open Snooze menu) belong to its
                     // task, not to its slot, so they never move to another alert.
                     let card = ui.scope_builder(egui::UiBuilder::new().id_salt(("reminder_alert", id)), |ui| {
@@ -317,6 +331,16 @@ pub fn show(ctx: &egui::Context, st: &mut AppState) {
                     }
                     ui.add_space(4.0);
                 }
+                let room = MAX_VISIBLE_ALERTS.saturating_sub(task_n);
+                for &key in view.event_alerts.iter().take(event_n.min(room)) {
+                    let card = ui.scope_builder(egui::UiBuilder::new().id_salt(("event_alert", key.0, key.1)), |ui| {
+                        event_card(ui, view, &pal, key)
+                    });
+                    if let Some(a) = card.inner {
+                        event_action = Some((key, a));
+                    }
+                    ui.add_space(4.0);
+                }
                 if n > MAX_VISIBLE_ALERTS {
                     ui.label(RichText::new(format!("+{} more", n - MAX_VISIBLE_ALERTS)).small().color(pal.muted));
                 }
@@ -324,12 +348,87 @@ pub fn show(ctx: &egui::Context, st: &mut AppState) {
         });
 
     if dismiss_all {
-        st.reminder_alerts.clear();
+        if st.settings.tasks_section {
+            st.reminder_alerts.clear();
+        }
+        if st.settings.calendar_section {
+            st.event_alerts.clear();
+        }
         return;
     }
     if let Some((id, action)) = action {
         apply_alert_action(st, id, action);
     }
+    if let Some((key, action)) = event_action {
+        st.event_alerts.retain(|k| *k != key);
+        match action {
+            EventAction::Open => {
+                st.section = Section::Calendar;
+                st.focus_mode = false;
+                st.cal.jump_to = Some(key.1.date());
+                st.select_event(key.0, Some(key.1));
+            }
+            EventAction::Join => {
+                if let Some(url) = st.events.event(key.0).map(|e| e.url.clone()) {
+                    if let Err(e) = crate::feeds::open_link(&url) {
+                        st.toast_err(e);
+                    }
+                }
+            }
+            EventAction::Dismiss => {}
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum EventAction {
+    Open,
+    Join,
+    Dismiss,
+}
+
+/// One event alert card: when it starts, where, and a link to join.
+fn event_card(ui: &mut egui::Ui, st: &AppState, pal: &Palette, (id, start): (Id, NaiveDateTime)) -> Option<EventAction> {
+    let e = st.events.event(id)?;
+    let color = st.events.calendar(e.calendar).map_or(egui::Color32::GRAY, |c| theme::rgb(c.color));
+    let mut action = None;
+    egui::Frame::new()
+        .fill(pal.card)
+        .stroke(egui::Stroke::new(1.0, pal.border))
+        .corner_radius(8)
+        .inner_margin(egui::Margin::symmetric(8, 6))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal(|ui| {
+                let (bar, _) = ui.allocate_exact_size(egui::vec2(10.0, 16.0), egui::Sense::hover());
+                ui.painter().rect_filled(egui::Rect::from_center_size(bar.center(), egui::vec2(4.0, 14.0)), 2, color);
+                let title_w = (ui.available_width() - 28.0).max(40.0);
+                ui.scope(|ui| {
+                    ui.set_max_width(title_w);
+                    ui.add(egui::Label::new(RichText::new(&e.title).font(theme::bold(14.0))).truncate());
+                });
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    let b = egui::Button::new(RichText::new("\u{2716}").color(pal.muted)).frame(false);
+                    if ui.add(b).on_hover_text("Dismiss").clicked() {
+                        action = Some(EventAction::Dismiss);
+                    }
+                });
+            });
+            ui.horizontal(|ui| {
+                ui.add_space(14.0);
+                ui.label(RichText::new(crate::views::calendar::planner::alert_body(st, id, start)).small().color(pal.muted));
+            });
+            ui.horizontal(|ui| {
+                ui.add_space(14.0);
+                if crate::ics::safe_link(&e.url).is_some() && ui.button("Join").on_hover_text(&e.url).clicked() {
+                    action = Some(EventAction::Join);
+                }
+                if ui.button("\u{2197} Open").on_hover_text("Show the event in the calendar").clicked() {
+                    action = Some(EventAction::Open);
+                }
+            });
+        });
+    action
 }
 
 fn apply_alert_action(st: &mut AppState, id: Id, action: AlertAction) {

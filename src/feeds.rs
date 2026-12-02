@@ -1,0 +1,435 @@
+//! Getting calendars in and out: subscribed links, the file picker, reading
+//! `.ics` files and opening links.
+//!
+//! Everything that waits on the network or on a system dialog runs on a
+//! short-lived helper thread and reports back through a channel, so the
+//! window never blocks. The helper wakes the UI once with
+//! `request_repaint`; nothing polls.
+//!
+//! Security:
+//! * Links are fetched with the system `curl`, started directly (no shell)
+//!   with `-q` so no `.curlrc` can change its behaviour, HTTPS only (also
+//!   after redirects), and hard limits on time, redirects and size.
+//! * A subscription address usually contains a secret token. It is kept in
+//!   `calendar.json` (created readable only by you) and the window only ever
+//!   shows its host.
+//! * Only `http(s)` links are opened, by the system's opener, on a click.
+
+use std::io::Read;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::mpsc::{self, Receiver, TryRecvError};
+
+use eframe::egui;
+
+use crate::ics;
+
+/// Longest subscription address accepted.
+pub const MAX_URL_LEN: usize = 2048;
+
+/// Clean up a pasted calendar address: `webcal://` becomes `https://`.
+/// Plain `http://`, embedded passwords, spaces and other schemes are refused.
+pub fn normalize_url(input: &str) -> Result<String, String> {
+    let s = input.trim().trim_matches(|c| matches!(c, '"' | '\'' | '<' | '>'));
+    if s.is_empty() {
+        return Err("Paste the calendar's address.".into());
+    }
+    if s.len() > MAX_URL_LEN {
+        return Err("That address is too long.".into());
+    }
+    if s.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return Err("A calendar address can't contain spaces.".into());
+    }
+    let scheme_end = s.find("://").ok_or("Paste a link that starts with https:// or webcal://.")?;
+    let rest = &s[scheme_end + 3..];
+    match s[..scheme_end].to_ascii_lowercase().as_str() {
+        "https" | "webcal" | "webcals" => {}
+        "http" => {
+            return Err("Use the https:// address. Plain http would send the calendar's private link unencrypted.".into())
+        }
+        _ => return Err("Paste a link that starts with https:// or webcal://.".into()),
+    }
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    if authority.contains('@') {
+        return Err("Addresses with a user name or password aren't supported.".into());
+    }
+    let host = authority.rsplit_once(':').map_or(authority, |(h, port)| {
+        if port.bytes().all(|b| b.is_ascii_digit()) { h } else { authority }
+    });
+    let host_ok = !host.is_empty() && host.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '[' | ']' | ':'));
+    if !host_ok {
+        return Err("That address has no valid server name.".into());
+    }
+    Ok(format!("https://{rest}"))
+}
+
+/// What the window shows of an address: its host, never the secret path.
+pub fn display_url(url: &str) -> String {
+    let rest = url.split_once("://").map_or(url, |(_, r)| r);
+    let host = rest.split(['/', '?', '#']).next().unwrap_or("");
+    if rest.len() > host.len() { format!("{host}/\u{2026}") } else { host.to_string() }
+}
+
+/// Result of fetching and reading a linked calendar.
+pub type Fetched = Result<ics::Imported, String>;
+
+/// Fetch and parse a calendar on a helper thread.
+pub fn start_fetch(url: String, ctx: egui::Context) -> Receiver<Fetched> {
+    let (tx, rx) = mpsc::channel();
+    let spawned = std::thread::Builder::new().name("magnetite-feed".into()).spawn(move || {
+        let result = fetch(&url).and_then(|bytes| ics::parse(&String::from_utf8_lossy(&bytes)));
+        let _ = tx.send(result);
+        ctx.request_repaint();
+    });
+    if let Err(e) = spawned {
+        let (tx, rx) = mpsc::channel();
+        let _ = tx.send(Err(format!("Could not start the download: {e}")));
+        return rx;
+    }
+    rx
+}
+
+/// A finished background job, or `None` while it is still running.
+pub fn poll<T>(rx: &Receiver<T>) -> Option<Option<T>> {
+    match rx.try_recv() {
+        Ok(v) => Some(Some(v)),
+        Err(TryRecvError::Empty) => None,
+        // The helper died without answering.
+        Err(TryRecvError::Disconnected) => Some(None),
+    }
+}
+
+/// A system program by its fixed path (so nothing earlier on PATH can stand
+/// in for it), falling back to a PATH lookup of `name`.
+fn system_tool(unix_path: &str, windows_system32: &str, name: &str) -> Command {
+    if cfg!(windows) {
+        let system = std::env::var_os("SystemRoot").map(|r| PathBuf::from(r).join("System32").join(windows_system32));
+        return Command::new(system.filter(|p| p.is_file()).unwrap_or_else(|| PathBuf::from(name)));
+    }
+    if !unix_path.is_empty() && Path::new(unix_path).is_file() { Command::new(unix_path) } else { Command::new(name) }
+}
+
+fn hide_console(_cmd: &mut Command) {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        _cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+}
+
+/// The `curl` invocation for `url` (already normalised to `https://`).
+fn curl(url: &str) -> Command {
+    let mut cmd = system_tool("/usr/bin/curl", "curl.exe", "curl");
+    let max = ics::MAX_BYTES.to_string();
+    let agent = format!("Magnetite/{}", env!("CARGO_PKG_VERSION"));
+    cmd.args([
+        "-q", // must come first: ignore ~/.curlrc
+        "--silent",
+        "--show-error",
+        "--fail",
+        "--location",
+        "--max-redirs",
+        "5",
+        "--proto",
+        "=https",
+        "--proto-redir",
+        "=https",
+        "--connect-timeout",
+        "15",
+        "--max-time",
+        "60",
+        "--max-filesize",
+        &max,
+        "--globoff",
+        "--user-agent",
+        &agent,
+        "--header",
+        "Accept: text/calendar, text/plain;q=0.8, */*;q=0.5",
+        url,
+    ]);
+    cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
+    hide_console(&mut cmd);
+    cmd
+}
+
+fn fetch(url: &str) -> Result<Vec<u8>, String> {
+    if !url.starts_with("https://") {
+        return Err("Only https:// calendars can be fetched.".into());
+    }
+    let mut child = curl(url).spawn().map_err(|e| match e.kind() {
+        std::io::ErrorKind::NotFound => "Refreshing linked calendars needs curl, which wasn't found on this computer.".to_string(),
+        _ => format!("Could not start curl: {e}"),
+    })?;
+    let mut body = Vec::new();
+    if let Some(out) = child.stdout.take() {
+        // Never hold more than the limit, whatever the server sends.
+        let read = out.take(ics::MAX_BYTES as u64 + 1).read_to_end(&mut body);
+        if read.is_err() || body.len() > ics::MAX_BYTES {
+            let _ = child.kill();
+        }
+        if let Err(e) = read {
+            // Reap it, so no finished curl lingers.
+            let _ = child.wait();
+            return Err(format!("Download failed: {e}"));
+        }
+    }
+    let mut err = String::new();
+    if let Some(e) = child.stderr.take() {
+        let _ = e.take(4096).read_to_string(&mut err);
+    }
+    let status = child.wait().map_err(|e| format!("Download failed: {e}"))?;
+    if body.len() > ics::MAX_BYTES {
+        return Err(format!("The calendar is larger than {} MB.", ics::MAX_BYTES / (1024 * 1024)));
+    }
+    if status.success() {
+        return Ok(body);
+    }
+    Err(curl_error(status.code(), &err))
+}
+
+/// A short, friendly reason for a failed download (never the address).
+fn curl_error(code: Option<i32>, stderr: &str) -> String {
+    match code {
+        Some(1) => "The link redirected to an address that isn't https.".into(),
+        Some(6) => "Couldn't find the server. Check the address and your connection.".into(),
+        Some(7) => "Couldn't connect to the server.".into(),
+        Some(22) => {
+            let status = stderr.split_whitespace().last().filter(|s| s.len() == 3 && s.bytes().all(|b| b.is_ascii_digit()));
+            match status {
+                Some("401" | "403") => "The server refused access. The link may have been reset.".into(),
+                Some("404" | "410") => "The calendar wasn't found. The link may have changed.".into(),
+                Some(code) => format!("The server answered with error {code}."),
+                None => "The server refused the request.".into(),
+            }
+        }
+        Some(28) => "The server took too long to answer.".into(),
+        Some(35 | 51 | 53 | 54 | 58 | 59 | 60 | 77 | 80 | 82 | 83 | 90 | 91) => {
+            "The secure connection failed (the server's certificate isn't trusted).".into()
+        }
+        Some(47) => "Too many redirects.".into(),
+        Some(63) => format!("The calendar is larger than {} MB.", ics::MAX_BYTES / (1024 * 1024)),
+        Some(c) => format!("The download failed (curl error {c})."),
+        None => "The download was interrupted.".into(),
+    }
+}
+
+/// Read an `.ics` file the user chose or dropped.
+pub fn read_calendar_file(path: &Path) -> Result<String, String> {
+    let meta = std::fs::metadata(path).map_err(|e| format!("Could not open the file: {e}"))?;
+    if !meta.is_file() {
+        return Err("That isn't a file.".into());
+    }
+    if meta.len() > ics::MAX_BYTES as u64 {
+        return Err(format!("The file is larger than {} MB.", ics::MAX_BYTES / (1024 * 1024)));
+    }
+    let mut bytes = Vec::new();
+    std::fs::File::open(path)
+        .and_then(|f| f.take(ics::MAX_BYTES as u64 + 1).read_to_end(&mut bytes))
+        .map_err(|e| format!("Could not read the file: {e}"))?;
+    Ok(String::from_utf8_lossy(&bytes).into_owned())
+}
+
+/// Result of the file picker: `Ok(None)` when cancelled.
+pub type Picked = Result<Option<PathBuf>, String>;
+
+/// Show the system's "open file" dialog on a helper thread.
+pub fn start_pick(ctx: egui::Context) -> Receiver<Picked> {
+    let (tx, rx) = mpsc::channel();
+    let spawned = std::thread::Builder::new().name("magnetite-pick".into()).spawn(move || {
+        let _ = tx.send(pick_file());
+        ctx.request_repaint();
+    });
+    if spawned.is_err() {
+        let (tx, rx) = mpsc::channel();
+        let _ = tx.send(Err(NO_PICKER.into()));
+        return rx;
+    }
+    rx
+}
+
+const NO_PICKER: &str = "No file chooser is available. Drop the .ics file onto the window instead.";
+
+fn pick_file() -> Picked {
+    let candidates: Vec<Command> = if cfg!(target_os = "macos") {
+        let mut c = Command::new("/usr/bin/osascript");
+        c.args([
+            "-e",
+            r#"POSIX path of (choose file with prompt "Choose a calendar file (.ics) to import" of type {"ics", "com.apple.ical.ics"})"#,
+        ]);
+        vec![c]
+    } else if cfg!(windows) {
+        let mut c = system_tool("", "WindowsPowerShell\\v1.0\\powershell.exe", "powershell.exe");
+        c.args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-STA",
+            "-Command",
+            "[Console]::OutputEncoding = [Text.Encoding]::UTF8; Add-Type -AssemblyName System.Windows.Forms; \
+             $d = New-Object System.Windows.Forms.OpenFileDialog; \
+             $d.Filter = 'Calendar files (*.ics)|*.ics|All files (*.*)|*.*'; \
+             if ($d.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) { [Console]::Out.Write($d.FileName) }",
+        ]);
+        vec![c]
+    } else {
+        let mut z = Command::new("zenity");
+        z.args(["--file-selection", "--title=Import a calendar", "--file-filter=Calendar files (.ics) | *.ics *.ICS"]);
+        let mut k = Command::new("kdialog");
+        k.args(["--getopenfilename", ".", "*.ics *.ICS|Calendar files"]);
+        vec![z, k]
+    };
+    for mut cmd in candidates {
+        cmd.stdin(Stdio::null()).stderr(Stdio::null());
+        hide_console(&mut cmd);
+        match cmd.output() {
+            Ok(out) => {
+                // A cancelled dialog exits with an error and prints nothing.
+                return Ok((out.status.success()).then(|| path_from_output(out.stdout)).flatten());
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(format!("Could not open the file chooser: {e}")),
+        }
+    }
+    Err(NO_PICKER.into())
+}
+
+/// The chosen path, without the line end the chooser prints. On macOS and
+/// Linux the bytes are used as they are, so a file name that isn't valid
+/// UTF-8 still opens; Windows' chooser script writes UTF-8.
+fn path_from_output(mut bytes: Vec<u8>) -> Option<PathBuf> {
+    while bytes.last().is_some_and(|b| *b == b'\n' || *b == b'\r') {
+        bytes.pop();
+    }
+    if bytes.is_empty() {
+        return None;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStringExt;
+        Some(PathBuf::from(std::ffi::OsString::from_vec(bytes)))
+    }
+    #[cfg(not(unix))]
+    {
+        Some(PathBuf::from(String::from_utf8_lossy(&bytes).into_owned()))
+    }
+}
+
+/// Open an `http(s)` link in the default browser.
+pub fn open_link(url: &str) -> Result<(), String> {
+    let url = ics::safe_link(url).ok_or("Only web links (https://) can be opened.")?;
+    let mut cmd = if cfg!(target_os = "macos") {
+        Command::new("/usr/bin/open")
+    } else if cfg!(windows) {
+        Command::new("explorer.exe")
+    } else {
+        Command::new("xdg-open")
+    };
+    cmd.arg(url);
+    crate::reminders::spawn_reaped(&mut cmd).map_err(|e| format!("Could not open the link: {e}"))
+}
+
+/// Show a file selected in the file manager (its folder where that isn't possible).
+pub fn reveal(path: &Path) -> std::io::Result<()> {
+    let path = std::path::absolute(path)?;
+    if cfg!(target_os = "macos") {
+        crate::reminders::spawn_reaped(Command::new("/usr/bin/open").arg("-R").arg(&path))
+    } else if cfg!(windows) {
+        let mut arg = std::ffi::OsString::from("/select,");
+        arg.push(path.as_os_str());
+        crate::reminders::spawn_reaped(Command::new("explorer.exe").arg(arg))
+    } else {
+        crate::reminders::open_in_file_manager(path.parent().unwrap_or(&path))
+    }
+}
+
+/// A file name for an exported calendar: "Classes 2026-12-01.ics".
+pub fn export_file_name(calendar: &str, day: chrono::NaiveDate) -> String {
+    let clean: String = calendar
+        .chars()
+        .map(|c| if c.is_alphanumeric() || matches!(c, ' ' | '-' | '_') { c } else { '-' })
+        .take(60)
+        .collect();
+    let clean = clean.trim().trim_matches('-');
+    let base = if clean.is_empty() { "Calendar" } else { clean };
+    format!("{base} {}.ics", day.format("%Y-%m-%d"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn addresses_are_normalised_and_unsafe_ones_refused() {
+        let ok = |s: &str| normalize_url(s).unwrap();
+        assert_eq!(
+            ok(" webcal://calendar.google.com/calendar/ical/abc%40group/private-123/basic.ics "),
+            "https://calendar.google.com/calendar/ical/abc%40group/private-123/basic.ics"
+        );
+        assert_eq!(ok("HTTPS://outlook.office365.com/owa/calendar/x/reachcalendar.ics"), "https://outlook.office365.com/owa/calendar/x/reachcalendar.ics");
+        assert_eq!(ok("\"https://school.instructure.com:443/feeds/calendars/user_X.ics\""), "https://school.instructure.com:443/feeds/calendars/user_X.ics");
+        for bad in [
+            "",
+            "http://example.com/a.ics",
+            "ftp://example.com/a.ics",
+            "file:///etc/passwd",
+            "https://user:pass@example.com/a.ics",
+            "https://exa mple.com/a.ics",
+            "https:///nohost",
+            "https://-oProxyCommand=x/a",
+            "javascript:alert(1)",
+            "example.com/a.ics",
+        ] {
+            assert!(normalize_url(bad).is_err(), "{bad}");
+        }
+        assert!(normalize_url(&format!("https://a.example/{}", "x".repeat(MAX_URL_LEN))).is_err());
+    }
+
+    #[test]
+    fn only_the_host_is_shown() {
+        assert_eq!(display_url("https://calendar.google.com/calendar/ical/secret/basic.ics"), "calendar.google.com/\u{2026}");
+        assert_eq!(display_url("https://example.com"), "example.com");
+    }
+
+    #[test]
+    fn curl_runs_https_only_without_a_shell_or_config() {
+        let cmd = curl("https://example.com/a.ics");
+        let args: Vec<_> = cmd.get_args().map(|a| a.to_string_lossy().into_owned()).collect();
+        assert_eq!(args[0], "-q");
+        for pair in [["--proto", "=https"], ["--proto-redir", "=https"], ["--max-redirs", "5"]] {
+            assert!(args.windows(2).any(|w| w == pair), "{pair:?}");
+        }
+        assert!(args.contains(&"--max-filesize".to_string()));
+        assert_eq!(args.last().map(String::as_str), Some("https://example.com/a.ics"));
+        assert!(fetch("http://example.com/a.ics").is_err());
+    }
+
+    #[test]
+    fn friendly_errors_never_include_the_address() {
+        assert!(curl_error(Some(22), "curl: (22) The requested URL returned error: 404").contains("wasn't found"));
+        assert!(curl_error(Some(22), "curl: (22) The requested URL returned error: 403").contains("refused"));
+        assert!(curl_error(Some(6), "curl: (6) Could not resolve host: x").contains("Couldn't find"));
+        assert!(curl_error(Some(60), "").contains("certificate"));
+        assert!(curl_error(None, "").contains("interrupted"));
+    }
+
+    #[test]
+    fn export_names_are_safe_file_names() {
+        let day = chrono::NaiveDate::from_ymd_opt(2026, 12, 1).unwrap();
+        assert_eq!(export_file_name("Classes", day), "Classes 2026-12-01.ics");
+        assert_eq!(export_file_name("../../etc/passwd", day), "etc-passwd 2026-12-01.ics");
+        assert_eq!(export_file_name("///", day), "Calendar 2026-12-01.ics");
+        assert_eq!(export_file_name("Física · Año 1", day), "Física - Año 1 2026-12-01.ics");
+    }
+
+    #[test]
+    fn calendar_files_are_size_checked() {
+        let dir = std::env::temp_dir().join(format!("magnetite-feeds-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("a.ics");
+        std::fs::write(&file, "BEGIN:VCALENDAR\r\nEND:VCALENDAR\r\n").unwrap();
+        assert!(read_calendar_file(&file).unwrap().starts_with("BEGIN:VCALENDAR"));
+        assert!(read_calendar_file(&dir).is_err());
+        assert!(read_calendar_file(&dir.join("missing.ics")).is_err());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+}

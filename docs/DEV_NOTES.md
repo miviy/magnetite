@@ -65,7 +65,7 @@ Keep new UI consistent with these shared pieces instead of styling each view by 
   `NAV_LABEL_X`, optional muted count) is used by the task sidebar, the notes trash and Settings;
   the notes tree uses the same row height and fills.
 * **Choices and filters.** `widgets::segmented` for mutually exclusive modes (Tasks/Notes, task
-  views, board grouping, calendar Month/Week); `widgets::search_field` for filter fields.
+  views, board grouping, calendar Day/Week/Month); `widgets::search_field` for filter fields.
 * **No badges for metadata.** Task rows and cards show list names as a colour dot plus muted text
   and tags as plain `#tag` text. Counts are plain muted numbers. Under a day header the row shows
   only the time, not the date again.
@@ -195,5 +195,22 @@ so the newest state is the note or task itself.
 * `st.notes_ui.request_new_note`: set by Cmd+Shift+N and the palette; notes UI creates a note.
 * `st.name_dialog = Some((NameDialog::NewList{folder: None}, String::new()))` opens the app's
   name dialog (new list/folder, rename).
+* Calendar section (`views/calendar/planner.rs`, `timegrid.rs`, `editor.rs`): events live in
+  `st.events: EventStore` (`events.rs`, saved as `calendar.json` with the same crash-safe
+  pattern as tasks). Mutate through `insert`, `event_mut` (marks dirty), `move_to`, `resize`,
+  `delete_occurrence`. A repeating event stores its `Recurrence` once; `Event::occurrences`
+  projects only the visible range, so never expand a series made here into stored copies.
+  The one exception is `.ics` import: a rule the native `Recurrence` can't represent exactly
+  (nth weekday, month-end days, a non-Monday week start, or a zone whose daylight time differs
+  from local time) is written out as separate events, bounded by `ics::MAX_EXPANDED`. Edits from a
+  drag go through `planner::change_event`, which asks "this one or all" for a repeating event.
+  `st.selected_event` opens the editor panel (the task detail panel's slot). Subscribed calendars
+  (`Calendar::feed`) are read-only; `replace_feed_events` swaps in a fresh copy and keeps ids by UID.
+* Drop targets that accept both `DragTask` and `calendar::DragEvent` must use
+  `calendar::released::<T>()`: egui's `dnd_release_payload` throws away a payload of the wrong type.
+* `ics.rs` parses untrusted input: keep its size, line, field and event caps, and never follow
+  anything a file asks for (alarm actions, attachments). `feeds.rs` runs `curl` directly with
+  `-q`, HTTPS-only protocols and size/time limits; subscription URLs are secrets, so the UI shows
+  only `feeds::display_url`, never the full address.
 * `st.confirm = Some(Confirm{..})` with `ConfirmAction::{DeleteList, DeleteFolder, TrashNote(rel),
   EmptyNoteTrash}` opens a confirmation dialog handled by app.rs.
