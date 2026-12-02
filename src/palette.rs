@@ -353,17 +353,19 @@ enum Group {
     Commands,
     Places,
     Tasks,
+    Events,
     Notes,
     NoteText,
 }
 
 impl Group {
-    const ALL: [Group; 5] = [Group::Commands, Group::Places, Group::Tasks, Group::Notes, Group::NoteText];
+    const ALL: [Group; 6] = [Group::Commands, Group::Places, Group::Tasks, Group::Events, Group::Notes, Group::NoteText];
     fn title(self) -> &'static str {
         match self {
             Group::Commands => "COMMANDS",
             Group::Places => "LISTS, FOLDERS & TAGS",
             Group::Tasks => "TASKS",
+            Group::Events => "EVENTS",
             Group::Notes => "NOTES",
             Group::NoteText => "IN NOTES",
         }
@@ -397,6 +399,11 @@ enum Cmd {
     GoNotes,
     ReloadNotes,
     Customize,
+    GoCalendar,
+    NewEvent,
+    ImportCalendar,
+    SubscribeCalendar,
+    ExportCalendar,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -407,6 +414,7 @@ enum Target {
     Folder(Id),
     Tag(String),
     Task(Id),
+    Event(Id),
     Note(String),
     NoteLine(String, usize),
 }
@@ -758,6 +766,11 @@ fn commands(st: &AppState, mac: bool) -> Vec<CmdInfo> {
     push(Cmd::FocusMode, fm.into(), "zen distraction free hide sidebar toggle", "\u{2728}", none(), shortcut(mac, "Shift+F"));
     push(Cmd::GoTasks, "Go to Tasks".into(), "section todos switch", "\u{2714}", none(), shortcut(mac, "Shift+T"));
     push(Cmd::GoNotes, "Go to Notes".into(), "section notebooks markdown switch", "\u{1f4dd}", none(), shortcut(mac, "Shift+E"));
+    push(Cmd::GoCalendar, "Go to Calendar".into(), "section schedule week month day agenda switch", "\u{1f4c5}", none(), shortcut(mac, "Shift+C"));
+    push(Cmd::NewEvent, "New event".into(), "add create class appointment meeting lecture calendar", "+", none(), none());
+    push(Cmd::ImportCalendar, "Import calendar file\u{2026}".into(), "ics ical open load google outlook apple", "\u{2b07}", none(), none());
+    push(Cmd::SubscribeCalendar, "Subscribe to a calendar by link\u{2026}".into(), "ics ical webcal url google outlook icloud canvas sync feed", "\u{1f517}", none(), none());
+    push(Cmd::ExportCalendar, "Export calendar\u{2026}".into(), "ics ical save share google outlook apple backup", "\u{2b06}", none(), none());
     push(Cmd::Settings, "Settings".into(), "preferences options configure", "\u{2699}", none(), shortcut(mac, ","));
     push(Cmd::Customize, "Customize sidebar and toolbar".into(), "layout sections hide show reorder items tools preferences", "\u{2699}", none(), none());
     push(Cmd::Shortcuts, "Keyboard shortcuts".into(), "keys hotkeys help cheatsheet", "\u{2328}", none(), "F1".into());
@@ -774,6 +787,7 @@ fn cmd_available(st: &AppState, c: Cmd) -> bool {
     match c {
         Cmd::Go(_) | Cmd::View(_) | Cmd::NewTask | Cmd::NewList | Cmd::NewFolder | Cmd::ToggleCompleted | Cmd::Sort(_) | Cmd::GoTasks => tasks,
         Cmd::NewNote | Cmd::GoNotes | Cmd::ReloadNotes => notes,
+        Cmd::GoCalendar | Cmd::NewEvent | Cmd::ImportCalendar | Cmd::SubscribeCalendar | Cmd::ExportCalendar => st.settings.calendar_section,
         _ => true,
     }
 }
@@ -813,6 +827,7 @@ fn cap(scope: Scope, group: Group, empty: bool) -> usize {
         (Scope::All, Group::Commands, false) => 6,
         (Scope::All, Group::Places, false) => 6,
         (Scope::All, Group::Tasks, false) => 12,
+        (Scope::All, Group::Events, false) => 8,
         (Scope::All, Group::Notes, false) => 8,
         (Scope::All, Group::NoteText, false) => 8,
         (Scope::All, _, true) => 0,
@@ -981,6 +996,32 @@ fn build_items(st: &AppState, query: &str, hits: &[(String, usize, String)], hit
         }
     }
 
+    // Events, by title or place.
+    if st.settings.calendar_section && scope == Scope::All && !empty {
+        let needle = text.to_lowercase();
+        let mut found: Vec<(i32, usize)> = Vec::new();
+        for (i, e) in st.events.events.iter().enumerate() {
+            match fuzzy_score(&q, &e.title) {
+                Some(score) if score >= floor => found.push((score, i)),
+                _ if needle.chars().count() >= NOTE_TEXT_MIN_CHARS && e.matches(&needle) => found.push((floor.max(0) - 1, i)),
+                _ => {}
+            }
+        }
+        found.sort_by(|a, b| b.0.cmp(&a.0));
+        found.truncate(cap(scope, Group::Events, empty));
+        for (score, i) in found {
+            let Some(e) = st.events.events.get(i) else { continue };
+            let color = st.events.calendar(e.calendar).map_or(Color32::GRAY, |c| theme::rgb(c.color));
+            let mut it = Item::new(Group::Events, Target::Event(e.id), e.title.clone(), Icon::Dot(color));
+            it.score = score;
+            it.hl = fuzzy_indices(&q, &e.title).map(|(_, p)| p).unwrap_or_default();
+            let next = next_occurrence(e, st.now);
+            let when = crate::widgets::friendly_date(next.date(), st.today);
+            it.detail = if e.all_day { when } else { format!("{when} {}", crate::widgets::friendly_time(next.time())) };
+            out.push(it);
+        }
+    }
+
     // Notes by name (recently edited first for an empty query).
     if notes_on && matches!(scope, Scope::All | Scope::Notes) {
         let limit = cap(scope, Group::Notes, empty);
@@ -1051,7 +1092,7 @@ fn order_groups(items: &mut [Item], empty: bool) {
         items.sort_by_key(|it| it.group.index());
         return;
     }
-    let mut best = [i32::MIN; 5];
+    let mut best = [i32::MIN; Group::ALL.len()];
     for it in items.iter() {
         let b = &mut best[it.group.index()];
         *b = (*b).max(it.score);
@@ -1061,7 +1102,7 @@ fn order_groups(items: &mut [Item], empty: bool) {
         let last = |g: &Group| *g == Group::NoteText;
         last(a).cmp(&last(b)).then_with(|| best[b.index()].cmp(&best[a.index()])).then_with(|| a.cmp(b))
     });
-    let mut rank = [0usize; 5];
+    let mut rank = [0usize; Group::ALL.len()];
     for (r, g) in order.iter().enumerate() {
         rank[g.index()] = r;
     }
@@ -1133,6 +1174,13 @@ fn painted_icon(glyph: &str) -> Option<crate::icons::Icon> {
         "\u{25b6}" | "\u{23f8}" | "\u{23ed}" | "\u{23f9}" => I::Timer,
         _ => return None,
     })
+}
+
+/// The next time an event happens (its last time when it is over).
+fn next_occurrence(e: &crate::events::Event, now: chrono::NaiveDateTime) -> chrono::NaiveDateTime {
+    let mut v = Vec::new();
+    e.occurrences(now, now + chrono::Duration::days(400), &mut v);
+    v.first().copied().unwrap_or(e.start)
 }
 
 fn task_item(st: &AppState, t: &crate::model::Task) -> Item {
@@ -1217,6 +1265,18 @@ fn activate(st: &mut AppState, target: &Target) {
         }
         Target::Tag(tag) => go_tasks(st, Selection::Tag(tag.clone())),
         Target::Task(id) => open_task(st, *id),
+        Target::Event(id) => {
+            if let Some(e) = st.events.event(*id) {
+                let at = next_occurrence(e, st.now);
+                if let Some(c) = st.events.calendar_mut(e.calendar) {
+                    c.visible = true;
+                }
+                st.section = Section::Calendar;
+                st.focus_mode = false;
+                st.cal.jump_to = Some(at.date());
+                st.select_event(*id, Some(at));
+            }
+        }
         Target::Note(rel) => {
             st.open_note(rel);
         }
@@ -1291,6 +1351,23 @@ fn run_command(st: &mut AppState, c: Cmd) {
         }
         Cmd::GoTasks => st.section = Section::Tasks,
         Cmd::GoNotes => st.section = Section::Notes,
+        Cmd::GoCalendar => st.section = Section::Calendar,
+        Cmd::NewEvent => {
+            st.section = Section::Calendar;
+            st.cal.request_new_event = true;
+        }
+        Cmd::ImportCalendar => {
+            st.section = Section::Calendar;
+            st.cal.request_import = true;
+        }
+        Cmd::SubscribeCalendar => {
+            st.section = Section::Calendar;
+            crate::views::calendar::planner::open_subscribe(st);
+        }
+        Cmd::ExportCalendar => {
+            st.section = Section::Calendar;
+            crate::views::calendar::planner::open_export(st);
+        }
         Cmd::ReloadNotes => {
             st.notes.scan();
             let n = st.notes.notes().count();

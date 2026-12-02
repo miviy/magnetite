@@ -3,7 +3,7 @@
 use super::{hex, parse_days, plural_days, reminder_label, zoom_slider, REMINDER_CHOICES};
 use crate::customize::{self, LayoutItem, NoteNav, SidebarLayout, TaskNav, Tool};
 use crate::icons::{self, Icon};
-use crate::model::{Settings, Smart, SortBy, ThemeChoice, ViewMode, LIST_COLORS, MAX_REMINDER_SNOOZE_MIN};
+use crate::model::{CalendarView, Settings, Smart, SortBy, ThemeChoice, ViewMode, CALENDAR_HOUR_HEIGHT, LIST_COLORS, MAX_REMINDER_SNOOZE_MIN};
 use crate::theme;
 use eframe::egui::{self, Response, RichText, Ui};
 
@@ -156,6 +156,68 @@ pub(super) fn general(ui: &mut Ui, s: &mut Settings, d: &Settings, integrated_no
     });
 }
 
+/// The Calendar page: layout, the time grid and new-event defaults.
+pub(super) fn calendar(ui: &mut Ui, s: &mut Settings, d: &Settings) {
+    group(ui, "Layout", |ui| {
+        row(ui, "Open in", &mut s.calendar_view, d.calendar_view, |ui, v| choice(ui, v, &CalendarView::ALL, CalendarView::label));
+        row(ui, "Week starts on", &mut s.week_starts_monday, d.week_starts_monday, |ui, v| {
+            choice(ui, v, &[true, false], |monday| if monday { "Monday" } else { "Sunday" })
+        });
+        row(ui, "Weekends in Week view", &mut s.calendar_weekends, d.calendar_weekends, |ui, v| {
+            let text = if *v { "Shown" } else { "Hidden (Monday to Friday)" };
+            ui.checkbox(v, text)
+        });
+    });
+    group(ui, "Day and Week grid", |ui| {
+        row(ui, "Scroll to", &mut s.calendar_day_start, d.calendar_day_start, |ui, v| {
+            ui.add(
+                egui::DragValue::new(v)
+                    .range(0..=23)
+                    .speed(0.1)
+                    .clamp_existing_to_range(false)
+                    .custom_formatter(|h, _| crate::widgets::friendly_time(chrono::NaiveTime::from_hms_opt(h as u32 % 24, 0, 0).unwrap_or_default())),
+            )
+            .on_hover_text("The hour the Day and Week views show first")
+        });
+        row(ui, "Hour height", &mut s.calendar_hour_height, d.calendar_hour_height, |ui, v| {
+            ui.add(egui::Slider::new(v, CALENDAR_HOUR_HEIGHT).clamping(egui::SliderClamping::Edits).step_by(4.0).suffix(" pt"))
+                .on_hover_text("Taller hours fit more text; shorter hours fit more of the day")
+        });
+    });
+    group(ui, "New events", |ui| {
+        row(ui, "Length", &mut s.calendar_event_minutes, d.calendar_event_minutes, |ui, v| {
+            choice(ui, v, &[15, 30, 45, 50, 60, 75, 90, 120], |m| match m {
+                15 => "15 minutes",
+                30 => "30 minutes",
+                45 => "45 minutes",
+                50 => "50 minutes",
+                60 => "1 hour",
+                75 => "1 hour 15 minutes",
+                90 => "1 hour 30 minutes",
+                120 => "2 hours",
+                _ => "Custom",
+            })
+        });
+        row(ui, "Alert", &mut s.calendar_alert_min, d.calendar_alert_min, |ui, v| {
+            let mut choices: Vec<Option<u32>> = vec![None];
+            choices.extend(crate::events::ALERT_CHOICES.iter().map(|m| Some(*m)));
+            egui::ComboBox::from_id_salt("settings.calendar_alert")
+                .selected_text(crate::events::alert_label(*v))
+                .show_ui(ui, |ui| {
+                    for c in choices {
+                        ui.selectable_value(v, c, crate::events::alert_label(c));
+                    }
+                })
+                .response
+        });
+    });
+    ui.label(
+        RichText::new("Alerts use your desktop notification settings (Settings \u{203a} Focus). Subscribed calendars never alert.")
+            .small()
+            .color(ui.visuals().weak_text_color()),
+    );
+}
+
 pub(super) fn tasks(ui: &mut Ui, s: &mut Settings, d: &Settings) {
     group(ui, "Task lists", |ui| {
         row(ui, "Open on startup", &mut s.startup_list, d.startup_list, |ui, v| {
@@ -268,11 +330,15 @@ fn toolbar_tools(ui: &mut Ui, s: &mut Settings, d: &Settings) {
 pub(super) fn sidebar(ui: &mut Ui, s: &mut Settings, d: &Settings) {
     group(ui, "Sections", |ui| {
         // One section always stays on, so the window is never empty.
-        let only_tasks = s.tasks_section && !s.notes_section;
-        let only_notes = s.notes_section && !s.tasks_section;
+        let on = [s.tasks_section, s.calendar_section, s.notes_section].iter().filter(|v| **v).count();
+        let (only_tasks, only_calendar, only_notes) = (on == 1 && s.tasks_section, on == 1 && s.calendar_section, on == 1 && s.notes_section);
         row(ui, "Tasks", &mut s.tasks_section, d.tasks_section, |ui, v| {
             let text = if *v { "On" } else { "Off" };
             ui.add_enabled(!only_tasks, egui::Checkbox::new(v, text)).on_disabled_hover_text("Keep at least one section")
+        });
+        row(ui, "Calendar", &mut s.calendar_section, d.calendar_section, |ui, v| {
+            let text = if *v { "On" } else { "Off" };
+            ui.add_enabled(!only_calendar, egui::Checkbox::new(v, text)).on_disabled_hover_text("Keep at least one section")
         });
         row(ui, "Notes", &mut s.notes_section, d.notes_section, |ui, v| {
             let text = if *v { "On" } else { "Off" };
@@ -280,7 +346,7 @@ pub(super) fn sidebar(ui: &mut Ui, s: &mut Settings, d: &Settings) {
         });
     });
     ui.label(
-        RichText::new("Turning a section off hides it and keeps everything in it. Task reminders pause while Tasks is off.")
+        RichText::new("Turning a section off hides it and keeps everything in it. Task reminders pause while Tasks is off; event alerts and calendar updates pause while Calendar is off.")
             .small()
             .color(ui.visuals().weak_text_color()),
     );

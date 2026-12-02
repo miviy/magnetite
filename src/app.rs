@@ -142,6 +142,7 @@ impl MagnetiteApp {
         // Most specific (more modifiers) first: consume_shortcut ignores extra
         // Shift, so consume Cmd+Shift+N before Cmd+N even when Notes is off.
         let (tasks_on, notes_on) = (st.settings.tasks_section, st.settings.notes_section);
+        let calendar_on = st.settings.calendar_section;
         if sc(cmd_shift, Key::N) && notes_on {
             st.section = Section::Notes;
             st.notes_ui.request_new_note = true;
@@ -152,6 +153,9 @@ impl MagnetiteApp {
         if notes_on && sc(cmd_shift, Key::E) {
             st.section = Section::Notes;
         }
+        if calendar_on && sc(cmd_shift, Key::C) {
+            st.section = Section::Calendar;
+        }
         if sc(cmd_shift, Key::F) {
             st.focus_mode = !st.focus_mode;
         }
@@ -160,6 +164,10 @@ impl MagnetiteApp {
         let reading_shortcut = st.section == Section::Notes && ctx.input(|i| i.modifiers.shift);
         if (!editor_owns_k && sc(cmd, Key::K)) || (!reading_shortcut && sc(cmd, Key::P)) {
             st.palette.toggle();
+        }
+        if st.section == Section::Calendar && sc(cmd, Key::N) {
+            // In the calendar, "new" means a new event.
+            st.cal.request_new_event = true;
         }
         if tasks_on && sc(cmd, Key::N) {
             st.section = Section::Tasks;
@@ -189,6 +197,23 @@ impl MagnetiteApp {
                     st.focus_mode = false;
                 } else {
                     st.selected_task = None;
+                    st.selected_event = None;
+                }
+            }
+            if st.section == Section::Calendar && !st.cal.busy() {
+                if let Some(sel) = st.selected_event {
+                    let del = ctx.input_mut(|i| {
+                        i.consume_key(Modifiers::NONE, Key::Delete) || i.consume_key(Modifiers::NONE, Key::Backspace)
+                    });
+                    if del {
+                        let at = sel.at.or_else(|| st.events.event(sel.id).map(|e| e.start));
+                        if let Some(at) = at {
+                            views::calendar::planner::change_event(st, sel.id, at, views::calendar::planner::Change::Delete);
+                        }
+                    }
+                }
+                if sc(cmd, Key::Z) {
+                    undo_last_delete(st);
                 }
             }
             if st.section == Section::Tasks {
@@ -204,13 +229,7 @@ impl MagnetiteApp {
                     }
                 }
                 if sc(cmd, Key::Z) {
-                    // Undo the most recent deletion still on screen.
-                    if let Some(pos) = st.toasts.iter().rposition(|t| t.undo_task.is_some()) {
-                        let t = st.toasts.remove(pos);
-                        if let Some(task) = t.undo_task {
-                            st.undo_delete(task);
-                        }
-                    }
+                    undo_last_delete(st);
                 }
                 if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Slash)) {
                     st.palette.toggle();
@@ -233,7 +252,7 @@ impl MagnetiteApp {
         let mut want = |d: Duration| next = Some(next.map_or(d, |n: Duration| n.min(d)));
 
         let now = Instant::now();
-        if self.st.store.dirty || self.st.settings_dirty {
+        if self.st.store.dirty || self.st.events.dirty || self.st.settings_dirty {
             let due = *self.save_due.get_or_insert(now + TASK_SAVE_DEBOUNCE);
             if now < due {
                 want(due - now);
@@ -241,6 +260,10 @@ impl MagnetiteApp {
                 let mut retry = false;
                 if let Err(e) = self.st.storage.save_tasks(&mut self.st.store) {
                     self.st.toast_err(format!("Could not save tasks: {e}"));
+                    retry = true;
+                }
+                if let Err(e) = self.st.storage.save_events(&mut self.st.events) {
+                    self.st.toast_err(format!("Could not save the calendar: {e}"));
                     retry = true;
                 }
                 if self.st.settings_dirty {
@@ -294,6 +317,9 @@ impl MagnetiteApp {
         if let Some(d) = crate::reminders::tick(&mut self.st) {
             want(d);
         }
+        if let Some(d) = views::calendar::planner::tick(ctx, &mut self.st) {
+            want(d);
+        }
         if let Some(d) = crate::pomodoro::tick(&mut self.st) {
             want(d);
         }
@@ -329,13 +355,17 @@ impl MagnetiteApp {
     fn sidebar(&mut self, ui: &mut egui::Ui) {
         let st = &mut self.st;
         ui.add_space(8.0);
-        // With one section turned off there is nothing to switch between.
-        if st.settings.tasks_section && st.settings.notes_section {
+        // With only one section turned on there is nothing to switch between.
+        if st.section_count() > 1 {
             let mut section = st.section;
-            let sections = [
+            let sections: Vec<(Section, &str, String)> = [
                 (Section::Tasks, "Tasks", format!("Tasks  {}", shortcut_text(ui.ctx(), "Shift+T"))),
+                (Section::Calendar, "Calendar", format!("Calendar  {}", shortcut_text(ui.ctx(), "Shift+C"))),
                 (Section::Notes, "Notes", format!("Notes  {}", shortcut_text(ui.ctx(), "Shift+E"))),
-            ];
+            ]
+            .into_iter()
+            .filter(|(s, _, _)| s.enabled(&st.settings))
+            .collect();
             if widgets::segmented(ui, &mut section, &sections, true) {
                 st.section = section;
             }
@@ -348,6 +378,7 @@ impl MagnetiteApp {
                     Self::task_sidebar(ui, st);
                 });
             }
+            Section::Calendar => views::calendar::planner::sidebar(ui, st),
             Section::Notes => crate::notes::ui::sidebar(ui, st),
         }
     }
@@ -747,6 +778,7 @@ impl MagnetiteApp {
                     ViewMode::Calendar => views::calendar::show(ui, st),
                 }
             }
+            Section::Calendar => views::calendar::planner::central(ui, st),
             Section::Notes => crate::notes::ui::central(ui, st),
         }
     }
@@ -754,7 +786,10 @@ impl MagnetiteApp {
     fn content_panels(&mut self, ui: &mut egui::Ui) {
         let width = ui.available_width();
         let sidebar_limit = (width - 350.0).clamp(160.0, 420.0);
-        let mut wants_detail = !self.st.focus_mode && self.st.section == Section::Tasks && self.st.selected_task.is_some();
+        let in_calendar = self.st.section == Section::Calendar;
+        let event_open = in_calendar && self.st.selected_event.is_some();
+        let task_open = matches!(self.st.section, Section::Tasks | Section::Calendar) && self.st.selected_task.is_some();
+        let mut wants_detail = !self.st.focus_mode && (event_open || task_open);
         // On a small screen details replace the task view. Leave a clear path
         // back via the detail header's close button or the quick-add shortcut.
         if wants_detail && self.st.focus_quick_add && width - self.st.settings.sidebar_width < 660.0 {
@@ -790,17 +825,24 @@ impl MagnetiteApp {
         }
         let remaining = ui.available_width();
         let detail_page = detail_replaces_sidebar || (wants_detail && remaining < 660.0);
+        let detail = |ui: &mut egui::Ui, st: &mut AppState| {
+            if event_open {
+                views::calendar::editor::panel(ui, st);
+            } else {
+                views::detail::show(ui, st);
+            }
+        };
         if wants_detail && !detail_page {
             egui::Panel::right("detail")
                 .resizable(true)
-                .default_size(360.0)
+                .default_size(if event_open { 340.0 } else { 360.0 })
                 .size_range(280.0..=(remaining - 350.0).min(640.0))
-                .show(ui, |ui| views::detail::show(ui, &mut self.st));
+                .show(ui, |ui| detail(ui, &mut self.st));
         }
         egui::CentralPanel::default()
             .frame(egui::Frame::central_panel(ui.style()).inner_margin(egui::Margin::symmetric(16, 8)))
             .show(ui, |ui| {
-                if detail_page { views::detail::show(ui, &mut self.st); } else { self.central(ui); }
+                if detail_page { detail(ui, &mut self.st); } else { self.central(ui); }
             });
         if detail_page || self.st.section != Section::Tasks || self.st.settings.view != ViewMode::List {
             views::list::finish_pending_rename(ui.ctx(), &mut self.st);
@@ -913,6 +955,9 @@ impl MagnetiteApp {
             }
         }
 
+        views::calendar::planner::dialogs(ctx, st);
+        views::calendar::planner::dropped_files(ctx, st);
+
         if st.show_shortcuts {
             let mut open = true;
             egui::Window::new("Keyboard shortcuts")
@@ -993,7 +1038,8 @@ impl MagnetiteApp {
                         .show(ui, |ui| {
                             ui.horizontal(|ui| {
                                 ui.label(RichText::new(&t.text).color(fg));
-                                if t.undo_task.is_some() && ui.add(egui::Button::new(RichText::new("Undo").strong().color(fg)).frame(false)).clicked() {
+                                let can_undo = t.undo_task.is_some() || t.undo_event.is_some();
+                                if can_undo && ui.add(egui::Button::new(RichText::new("Undo").strong().color(fg)).frame(false)).clicked() {
                                     undo = Some(i);
                                 }
                                 let (rect, close) = ui.allocate_exact_size(egui::vec2(18.0, 18.0), egui::Sense::click());
@@ -1010,6 +1056,9 @@ impl MagnetiteApp {
             let t = self.st.toasts.remove(i);
             if let Some(task) = t.undo_task {
                 self.st.undo_delete(task);
+            }
+            if let Some(event) = t.undo_event {
+                self.st.undo_delete_event(*event);
             }
         } else if let Some(i) = dismiss {
             self.st.toasts.remove(i);
@@ -1088,6 +1137,19 @@ impl eframe::App for MagnetiteApp {
 // Helpers
 // ----------------------------------------------------------------------
 
+/// Undo the most recent deletion (task or event) still offered in a toast.
+fn undo_last_delete(st: &mut AppState) {
+    if let Some(pos) = st.toasts.iter().rposition(|t| t.undo_task.is_some() || t.undo_event.is_some()) {
+        let t = st.toasts.remove(pos);
+        if let Some(task) = t.undo_task {
+            st.undo_delete(task);
+        }
+        if let Some(event) = t.undo_event {
+            st.undo_delete_event(*event);
+        }
+    }
+}
+
 /// The top bar's search entry: looks like a field, opens the command palette.
 /// `sections`: whether Tasks and Notes are on, so the hint names only what it searches.
 fn search_button(ui: &mut egui::Ui, width: f32, compact: bool, sections: (bool, bool)) -> egui::Response {
@@ -1120,7 +1182,7 @@ fn search_button(ui: &mut egui::Ui, width: f32, compact: bool, sections: (bool, 
 /// change waits for the next automatic save. Details appear on hover.
 fn save_indicator(ui: &mut egui::Ui, st: &AppState) {
     let note = st.open_note.as_ref().filter(|_| st.section == Section::Notes);
-    let unsaved = st.store.dirty || st.settings_dirty || st.open_note.as_ref().is_some_and(|n| n.last_edit.is_some());
+    let unsaved = st.store.dirty || st.events.dirty || st.settings_dirty || st.open_note.as_ref().is_some_and(|n| n.last_edit.is_some());
     let weak = ui.visuals().weak_text_color();
     let resp = if unsaved {
         ui.label(RichText::new("Saving\u{2026}").small().color(weak))
@@ -1175,7 +1237,7 @@ fn shortcuts_help(ui: &mut egui::Ui) {
         ("Search / command palette", format!("{m}K  or  /")),
         ("New task (quick add)", format!("{m}N")),
         ("New note", format!("{m}Shift+N")),
-        ("Go to Tasks / Notes", format!("{m}Shift+T  /  {m}Shift+E")),
+        ("Go to Tasks / Calendar / Notes", format!("{m}Shift+T  /  {m}Shift+C  /  {m}Shift+E")),
         ("List / Board / Matrix / Calendar", format!("{m}1 … {m}4")),
         ("Save now", format!("{m}S")),
         ("Settings", format!("{m},")),
@@ -1185,6 +1247,12 @@ fn shortcuts_help(ui: &mut egui::Ui) {
         ("Delete selected task", "Delete".into()),
         ("Undo delete", format!("{m}Z")),
         ("Close / deselect", "Esc".into()),
+        ("Calendar", String::new()),
+        ("New event", format!("Enter  or  {m}N")),
+        ("Day / Week / Month", "D  /  W  /  M".into()),
+        ("Previous / next period, today", "PgUp  /  PgDn,  T".into()),
+        ("Move the selected day", "Arrow keys".into()),
+        ("Delete the selected event", "Delete".into()),
         ("Note editor", String::new()),
         ("Bold / Italic / Strikethrough", format!("{m}B  /  {m}I  /  {m}Shift+S")),
         ("Inline code / Link", format!("{m}E  /  {m}K (in editor)")),
@@ -1452,6 +1520,35 @@ mod entry_tests {
             self.frame(vec![Event::Text(text.into())]);
             self.key(Key::Enter, Modifiers::NONE);
         }
+
+        fn rect(&self, id: Id) -> Rect {
+            self.ctx.read_response(id).unwrap_or_else(|| panic!("widget {id:?} not found")).interact_rect
+        }
+
+        fn press(&mut self, pos: Pos2, pressed: bool) {
+            let button = Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Modifiers::NONE };
+            self.frame(vec![Event::PointerMoved(pos), button]);
+        }
+
+        /// Press at `from`, move to `to` over several frames, release there.
+        fn drag(&mut self, from: Pos2, to: Pos2) {
+            self.frame(vec![Event::PointerMoved(from)]);
+            self.press(from, true);
+            for i in 1..=8 {
+                self.frame(vec![Event::PointerMoved(from.lerp(to, i as f32 / 8.0))]);
+            }
+            self.press(to, false);
+            self.frame(vec![]);
+            self.frame(vec![]);
+        }
+
+        fn click_text(&mut self, text: &str) {
+            let pos = super::layout_tests::label_center(self.last.as_ref().unwrap(), text);
+            self.frame(vec![Event::PointerMoved(pos)]);
+            self.press(pos, true);
+            self.press(pos, false);
+            self.frame(vec![]);
+        }
     }
 
     #[test]
@@ -1589,6 +1686,7 @@ mod entry_tests {
         let paused: Vec<model::Id> = (0..6).map(|i| w.app.st.store.add_task(inbox, &format!("Paused {i}"))).collect();
         w.app.st.settings.notifications = false;
         w.app.st.settings.tasks_section = false;
+        w.app.st.settings.calendar_section = false;
         w.frame(vec![]);
         w.frame(vec![]);
         // The pause began before these came due.
@@ -1671,6 +1769,74 @@ mod entry_tests {
         let y = |w: &Window, text: &str| super::layout_tests::label_center(w.last.as_ref().unwrap(), text).y;
         assert!(y(&w, "Tags") < y(&w, "All tasks"));
         assert!(y(&w, "All tasks") < y(&w, "Lists"));
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    /// Enter a class, move it, reschedule an assignment, quit and reopen:
+    /// the class keeps its new times and repeat, the task its new deadline.
+    #[test]
+    fn a_class_and_a_deadline_keep_their_new_times_after_reopening() {
+        use crate::views::calendar::week_start;
+        let root = std::env::temp_dir().join(format!("magnetite-calendar-e2e-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let mut w = Window::open(&root);
+        w.app.st.settings.calendar_view = model::CalendarView::Week;
+        w.frame(vec![]);
+        w.key(Key::C, Modifiers::COMMAND | Modifiers::SHIFT);
+        assert_eq!(w.app.st.section, Section::Calendar);
+        w.frame(vec![]);
+
+        // Enter opens the new-event popup; one line describes the class.
+        w.key(Key::Enter, Modifiers::NONE);
+        w.frame(vec![Event::Text("Biology 101 9-10:15am every mon wed".into())]);
+        w.key(Key::Enter, Modifiers::NONE);
+        let class = w.app.st.events.events.iter().find(|e| e.title == "Biology 101").expect("the class was added").clone();
+        assert_eq!((class.start.time(), class.end.time()), (NaiveTime::from_hms_opt(9, 0, 0).unwrap(), NaiveTime::from_hms_opt(10, 15, 0).unwrap()));
+        assert_eq!(class.repeat.map(|r| r.weekdays), Some(0b101));
+        let first = class.start.date();
+
+        // An assignment due at 5pm on the day of the first class.
+        let inbox = w.app.st.store.inbox_id();
+        let task = w.app.st.store.add_task(inbox, "Lab report");
+        let t = w.app.st.store.task_mut(task).unwrap();
+        t.due = Some(first);
+        t.due_time = NaiveTime::from_hms_opt(17, 0, 0);
+
+        // Show the week of the first class.
+        if week_start(first, true) != week_start(model::today(), true) {
+            w.key(Key::PageDown, Modifiers::NONE);
+        }
+        w.frame(vec![]);
+        w.frame(vec![]);
+        let day = (first - week_start(first, true)).num_days() as usize;
+        let col_w = w.rect(Id::new(("magnetite.tg.hdr", 1usize))).left() - w.rect(Id::new(("magnetite.tg.hdr", 0usize))).left();
+        let hour = w.app.st.settings.calendar_hour_height;
+
+        // Drag the class two hours later; it repeats, so move every class.
+        let block = w.rect(Id::new(("magnetite.tg.event", class.id, class.start, day)));
+        w.drag(block.center(), block.center() + egui::vec2(0.0, 2.0 * hour));
+        assert!(w.app.st.cal.scope_prompt.is_some(), "a repeating class asks which classes move");
+        w.click_text("All events");
+        let moved = w.app.st.events.event(class.id).unwrap();
+        assert_eq!((moved.start, moved.end), (class.start + chrono::Duration::hours(2), class.end + chrono::Duration::hours(2)));
+
+        // Drag the deadline to the next day, two hours earlier (3pm).
+        w.frame(vec![]);
+        let marker = w.rect(Id::new(("magnetite.tg.task", task)));
+        let grab = egui::pos2(marker.center().x, marker.top() + 3.0);
+        w.drag(grab, grab + egui::vec2(col_w, -2.0 * hour));
+        let t = w.app.st.store.task(task).unwrap();
+        assert_eq!((t.due, t.due_time), (first.succ_opt(), NaiveTime::from_hms_opt(15, 0, 0)));
+
+        w.key(Key::S, Modifiers::COMMAND);
+        drop(w);
+        let reopened = Window::open(&root);
+        let class_back = reopened.app.st.events.events.iter().find(|e| e.title == "Biology 101").expect("the class was saved");
+        assert_eq!((class_back.start, class_back.end), (class.start + chrono::Duration::hours(2), class.end + chrono::Duration::hours(2)));
+        assert_eq!(class_back.repeat, class.repeat);
+        let task_back = reopened.app.st.store.tasks.iter().find(|t| t.title == "Lab report").expect("the task was saved");
+        assert_eq!((task_back.due, task_back.due_time), (first.succ_opt(), NaiveTime::from_hms_opt(15, 0, 0)));
+        drop(reopened);
         std::fs::remove_dir_all(root).unwrap();
     }
 

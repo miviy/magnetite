@@ -9,6 +9,7 @@ use std::time::Instant;
 use chrono::{Duration, NaiveDate, NaiveDateTime};
 
 pub use crate::model::Smart;
+use crate::events::EventStore;
 use crate::model::{self, Id, Priority, Settings, SortBy, Task, TaskStore};
 use crate::notes::editor::EditorState;
 use crate::notes::store::{NoteStore, OpenNote};
@@ -20,7 +21,32 @@ use crate::storage::Storage;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Section {
     Tasks,
+    Calendar,
     Notes,
+}
+
+impl Section {
+    /// Is this section turned on in Settings?
+    pub fn enabled(self, settings: &Settings) -> bool {
+        match self {
+            Section::Tasks => settings.tasks_section,
+            Section::Calendar => settings.calendar_section,
+            Section::Notes => settings.notes_section,
+        }
+    }
+
+    /// The first section that is on (Tasks, then Calendar, then Notes).
+    pub fn first_enabled(settings: &Settings) -> Section {
+        [Section::Tasks, Section::Calendar, Section::Notes].into_iter().find(|s| s.enabled(settings)).unwrap_or(Section::Tasks)
+    }
+}
+
+/// An event picked in the calendar: the event and, for a repeating one, the
+/// occurrence that was clicked.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct EventRef {
+    pub id: Id,
+    pub at: Option<NaiveDateTime>,
 }
 
 /// What the task area is showing.
@@ -47,6 +73,8 @@ pub struct Toast {
     pub created: Instant,
     /// Optional undo payload: a deleted task that can be restored.
     pub undo_task: Option<Task>,
+    /// Optional undo payload: a deleted event that can be restored.
+    pub undo_event: Option<Box<crate::events::Event>>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -90,6 +118,16 @@ pub struct AppState {
     pub store: TaskStore,
     pub settings: Settings,
     pub settings_dirty: bool,
+
+    /// Calendars and events (`calendar.json`).
+    pub events: EventStore,
+    /// Event shown in the event editor.
+    pub selected_event: Option<EventRef>,
+    /// Calendar dialogs and background work (subscriptions, file picker).
+    pub cal: crate::views::calendar::planner::CalendarUi,
+    /// Events whose alert fired and whose in-app card is still showing:
+    /// the event and the start of the occurrence.
+    pub event_alerts: Vec<(Id, NaiveDateTime)>,
 
     pub notes: NoteStore,
     pub open_note: Option<OpenNote>,
@@ -143,10 +181,11 @@ impl AppState {
         let _ = storage.ensure_dirs();
         let (settings, settings_error) = storage.load_settings();
         let (mut store, load_err) = storage.load_tasks();
+        let (events, events_err) = storage.load_events();
         let mut toasts = Vec::new();
         let settings_dirty = settings_error.is_some() && matches!(storage.settings_path().try_exists(), Ok(false));
-        for e in [load_err, settings_error].into_iter().flatten() {
-            toasts.push(Toast { text: e, kind: ToastKind::Error, created: Instant::now(), undo_task: None });
+        for e in [load_err, events_err, settings_error].into_iter().flatten() {
+            toasts.push(Toast { text: e, kind: ToastKind::Error, created: Instant::now(), undo_task: None, undo_event: None });
         }
         // Move old completed tasks out of memory into the archive file.
         let archived = store.take_archivable(settings.auto_archive_days, model::now());
@@ -155,7 +194,7 @@ impl AppState {
             store.tasks.extend(archived);
             store.tasks.sort_by_key(|t| t.id);
         }
-        let settings_tasks_section = settings.tasks_section;
+        let first_section = Section::first_enabled(&settings);
         let mut notes = NoteStore::new(storage.notes_root());
         notes.scan();
         Self {
@@ -164,11 +203,15 @@ impl AppState {
             selection: Selection::Smart(settings.startup_list),
             settings,
             settings_dirty,
+            events,
+            selected_event: None,
+            cal: Default::default(),
+            event_alerts: Vec::new(),
             notes,
             open_note: None,
             editor: EditorState::default(),
             notes_ui: NotesUi::default(),
-            section: if settings_tasks_section { Section::Tasks } else { Section::Notes },
+            section: first_section,
             selected_task: None,
             filter: String::new(),
             toasts,
@@ -203,12 +246,42 @@ impl AppState {
         self.push_toast(text.into(), ToastKind::Error, None);
     }
     fn push_toast(&mut self, text: String, kind: ToastKind, undo_task: Option<Task>) {
+        self.push_toast_full(text, kind, undo_task, None);
+    }
+    fn push_toast_full(&mut self, text: String, kind: ToastKind, undo_task: Option<Task>, undo_event: Option<Box<crate::events::Event>>) {
         // Keep at most a handful; collapse exact repeats.
         self.toasts.retain(|t| t.text != text);
         if self.toasts.len() >= 4 {
             self.toasts.remove(0);
         }
-        self.toasts.push(Toast { text, kind, created: Instant::now(), undo_task });
+        self.toasts.push(Toast { text, kind, created: Instant::now(), undo_task, undo_event });
+    }
+
+    /// Delete a whole event, offering Undo in a toast.
+    pub fn delete_event_with_undo(&mut self, id: Id) {
+        if let Some(e) = self.events.delete(id) {
+            if self.selected_event.is_some_and(|r| r.id == id) {
+                self.selected_event = None;
+            }
+            let title = crate::widgets::ellipsize(&e.title, 40);
+            self.push_toast_full(format!("Deleted \u{201c}{title}\u{201d}"), ToastKind::Info, None, Some(Box::new(e)));
+        }
+    }
+
+    /// Put back an event removed by `delete_event_with_undo`.
+    pub fn undo_delete_event(&mut self, event: crate::events::Event) {
+        if self.events.event(event.id).is_none() && self.events.calendar(event.calendar).is_some() {
+            self.events.events.push(event);
+            self.events.dirty = true;
+        } else {
+            self.events.insert(event);
+        }
+    }
+
+    /// Show an event in the editor (and only that).
+    pub fn select_event(&mut self, id: Id, at: Option<NaiveDateTime>) {
+        self.selected_task = None;
+        self.selected_event = Some(EventRef { id, at });
     }
 
     /// Delete a task, offering Undo in a toast.
@@ -243,6 +316,7 @@ impl AppState {
     // ----- selection helpers ------------------------------------------
 
     pub fn select_task(&mut self, id: Id) {
+        self.selected_event = None;
         self.selected_task = Some(id);
     }
 
@@ -274,14 +348,20 @@ impl AppState {
     /// Fall back to Today if the selected list/folder no longer exists.
     /// Keep the window on a section that is turned on.
     pub fn validate_section(&mut self) {
-        match self.section {
-            Section::Tasks if !self.settings.tasks_section && self.settings.notes_section => self.section = Section::Notes,
-            Section::Notes if !self.settings.notes_section && self.settings.tasks_section => self.section = Section::Tasks,
-            _ => {}
+        if !self.section.enabled(&self.settings) {
+            self.section = Section::first_enabled(&self.settings);
         }
         if !self.settings.tasks_section {
             self.selected_task = None;
         }
+        if !self.settings.calendar_section {
+            self.selected_event = None;
+        }
+    }
+
+    /// How many sections are turned on.
+    pub fn section_count(&self) -> usize {
+        [Section::Tasks, Section::Calendar, Section::Notes].into_iter().filter(|s| s.enabled(&self.settings)).count()
     }
 
     pub fn validate_selection(&mut self) {
@@ -295,6 +375,9 @@ impl AppState {
         }
         if self.selected_task.is_some_and(|id| self.store.task(id).is_none()) {
             self.selected_task = None;
+        }
+        if self.selected_event.is_some_and(|r| self.events.event(r.id).is_none()) {
+            self.selected_event = None;
         }
     }
 
@@ -433,6 +516,10 @@ impl AppState {
         let mut saved = self.save_open_note();
         if let Err(e) = self.storage.save_tasks(&mut self.store) {
             self.toast_err(format!("Could not save tasks: {e}"));
+            saved = false;
+        }
+        if let Err(e) = self.storage.save_events(&mut self.events) {
+            self.toast_err(format!("Could not save the calendar: {e}"));
             saved = false;
         }
         if self.settings_dirty {
