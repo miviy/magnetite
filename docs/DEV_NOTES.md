@@ -82,6 +82,20 @@ Keep new UI consistent with these shared pieces instead of styling each view by 
   `settings.tasks_section` / `settings.notes_section` before offering anything from the other
   section (shortcuts, palette results, cross-links); `AppState::validate_section` keeps the window
   on a section that is on.
+* **Keyboard shortcuts** (`shortcuts.rs`) are customizable. Each one is a `shortcuts::Action`
+  with a stable string id (saved in `settings.shortcuts`, which holds only changes from the
+  defaults), a label, a `Scope` and default `Chord`s. Don't match an action's keys with
+  `consume_shortcut`: take them where the action runs with
+  `st.keymap.take(input, st.key_scopes, |a| ...)`. `app.rs` takes the Anywhere and Tasks keys and
+  completing, deleting and undoing tasks; the list view takes its navigation keys; the note page
+  and editor take theirs. `handle_shortcuts` sets `st.key_scopes` before anything draws. An inner
+  scope wins (Note editor > Open note > Anywhere, Task list > Tasks > Anywhere), so the same keys
+  can mean different things; the same keys twice in one scope is a conflict that Settings >
+  Shortcuts flags. Matching is exact: extra Shift or Alt never matches. Keys that type text (no
+  ⌘/Ctrl, and on macOS no Option) work only while no widget has focus, and the editor refuses
+  them. Show keys with `st.keymap.hint(action)` or `st.keymap.tip(text, action)`; never write key
+  text by hand. egui's own zoom keys are off (`zoom_with_keyboard = false`); zooming is a shortcut
+  action too. Esc, Tab/Shift+Tab, palette navigation and Enter/Esc inside fields stay fixed.
 * **Save state** is a single indicator in the top bar (a quiet check mark, or "Saving…"), with the
   data folder or note path on hover. There is no separate status bar.
 
@@ -107,6 +121,7 @@ guessing from older egui versions.
 * Drag & drop: `ui.dnd_drag_source(id, payload, |ui| ..)`, `response.dnd_hover_payload::<T>()`,
   `response.dnd_release_payload::<T>()`, `ui.dnd_drop_zone::<T, _>(frame, |ui| ..)`.
 * Keyboard: `ctx.input_mut(|i| i.consume_shortcut(&KeyboardShortcut::new(Modifiers::COMMAND, Key::B)))`.
+  (App actions go through `shortcuts::Keymap` instead; see Desktop design conventions.)
   `Modifiers::COMMAND` is Cmd on macOS and Ctrl elsewhere. `consume_shortcut` matches even if extra
   Shift is held ⇒ check the Shift variant FIRST.
 * `ctx.memory(|m| m.focused())` → focused widget id, if any.

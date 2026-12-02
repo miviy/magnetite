@@ -22,6 +22,7 @@ use eframe::egui::{
 
 use crate::model::{Id, SortBy, ThemeChoice, ViewMode};
 use crate::pomodoro::{self, Phase};
+use crate::shortcuts::Action as Shortcut;
 use crate::state::{AppState, NameDialog, Section, Selection, Smart};
 use crate::theme;
 
@@ -398,6 +399,7 @@ enum Cmd {
     ReloadNotes,
     NoteHistory,
     Customize,
+    CustomizeShortcuts,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -591,14 +593,14 @@ impl Palette {
         true
     }
 
-    fn rebuild_if_needed(&mut self, st: &AppState, mac: bool, force: bool) -> bool {
+    fn rebuild_if_needed(&mut self, st: &AppState, force: bool) -> bool {
         let key = DataKey::of(st);
         let fresh = !force && self.built.as_ref().is_some_and(|(q, k)| *q == self.query && *k == key);
         if fresh {
             return false;
         }
         let same_query = self.built.as_ref().is_some_and(|(q, _)| *q == self.query);
-        self.items = build_items(st, &self.query, &self.note_hits, &self.note_hits_for, mac);
+        self.items = build_items(st, &self.query, &self.note_hits, &self.note_hits_for);
         self.built = Some((self.query.clone(), key));
         if !same_query {
             // egui restores the old scroll offset: bring the first row into view.
@@ -629,11 +631,6 @@ impl Palette {
 // ---------------------------------------------------------------------------
 // Building results
 // ---------------------------------------------------------------------------
-
-/// Shortcut text: "⌘N" on macOS, "Ctrl+N" elsewhere.
-fn shortcut(mac: bool, keys: &str) -> String {
-    if mac { format!("\u{2318}{keys}") } else { format!("Ctrl+{keys}") }
-}
 
 struct CmdInfo {
     cmd: Cmd,
@@ -685,14 +682,15 @@ fn quoted(s: &str, max: usize) -> String {
 }
 
 /// All commands available right now, in their natural order.
-fn commands(st: &AppState, mac: bool) -> Vec<CmdInfo> {
+fn commands(st: &AppState) -> Vec<CmdInfo> {
+    let keys = |a: Shortcut| st.keymap.hint(a);
     let mut v: Vec<CmdInfo> = Vec::with_capacity(40);
     let mut push = |cmd: Cmd, label: Cow<'static, str>, keywords: &'static str, icon: &'static str, detail: String, hint: String| {
         v.push(CmdInfo { cmd, label, keywords, icon, detail, hint });
     };
     let none = String::new;
-    push(Cmd::NewTask, "New task".into(), "add create todo item quick", "+", none(), shortcut(mac, "N"));
-    push(Cmd::NewNote, "New note".into(), "add create markdown write page document", "\u{1f4dd}", none(), shortcut(mac, "Shift+N"));
+    push(Cmd::NewTask, "New task".into(), "add create todo item quick", "+", none(), keys(Shortcut::NewTask));
+    push(Cmd::NewNote, "New note".into(), "add create markdown write page document", "\u{1f4dd}", none(), keys(Shortcut::NewNote));
     for s in Smart::ALL {
         let kw = match s {
             Smart::Today => "smart list due now overdue",
@@ -726,7 +724,7 @@ fn commands(st: &AppState, mac: bool) -> Vec<CmdInfo> {
             none(),
         );
     }
-    for (i, vm) in ViewMode::ALL.into_iter().enumerate() {
+    for vm in ViewMode::ALL {
         let kw = match vm {
             ViewMode::List => "layout rows",
             ViewMode::Kanban => "layout kanban columns status",
@@ -734,7 +732,7 @@ fn commands(st: &AppState, mac: bool) -> Vec<CmdInfo> {
             ViewMode::Calendar => "layout month week schedule dates",
         };
         let detail = if st.settings.view == vm { "current".to_string() } else { none() };
-        push(Cmd::View(vm), view_label(vm).into(), kw, "\u{25a3}", detail, shortcut(mac, &(i + 1).to_string()));
+        push(Cmd::View(vm), view_label(vm).into(), kw, "\u{25a3}", detail, keys(Shortcut::View(vm)));
     }
     let folder_name = context_folder(st).and_then(|f| st.store.folder(f)).map(|f| format!("in {}", f.name));
     push(Cmd::NewList, "New list".into(), "add create project class course", "+", folder_name.unwrap_or_default(), none());
@@ -756,17 +754,18 @@ fn commands(st: &AppState, mac: bool) -> Vec<CmdInfo> {
         push(Cmd::Sort(s), sort_label(s).into(), "order arrange", "\u{1f503}", detail, none());
     }
     let fm: &'static str = if st.focus_mode { "Exit focus mode" } else { "Enter focus mode" };
-    push(Cmd::FocusMode, fm.into(), "zen distraction free hide sidebar toggle", "\u{2728}", none(), shortcut(mac, "Shift+F"));
-    push(Cmd::GoTasks, "Go to Tasks".into(), "section todos switch", "\u{2714}", none(), shortcut(mac, "Shift+T"));
-    push(Cmd::GoNotes, "Go to Notes".into(), "section notebooks markdown switch", "\u{1f4dd}", none(), shortcut(mac, "Shift+E"));
-    push(Cmd::Settings, "Settings".into(), "preferences options configure", "\u{2699}", none(), shortcut(mac, ","));
+    push(Cmd::FocusMode, fm.into(), "zen distraction free hide sidebar toggle", "\u{2728}", none(), keys(Shortcut::FocusMode));
+    push(Cmd::GoTasks, "Go to Tasks".into(), "section todos switch", "\u{2714}", none(), keys(Shortcut::GoToTasks));
+    push(Cmd::GoNotes, "Go to Notes".into(), "section notebooks markdown switch", "\u{1f4dd}", none(), keys(Shortcut::GoToNotes));
+    push(Cmd::Settings, "Settings".into(), "preferences options configure", "\u{2699}", none(), keys(Shortcut::Settings));
     push(Cmd::Customize, "Customize sidebar and toolbar".into(), "layout sections hide show reorder items tools preferences", "\u{2699}", none(), none());
-    push(Cmd::Shortcuts, "Keyboard shortcuts".into(), "keys hotkeys help cheatsheet", "\u{2328}", none(), "F1".into());
-    push(Cmd::SaveNow, "Save now".into(), "write disk sync", "\u{1f4be}", none(), shortcut(mac, "S"));
+    push(Cmd::Shortcuts, "Keyboard shortcuts".into(), "keys hotkeys help cheatsheet", "\u{2328}", none(), keys(Shortcut::Help));
+    push(Cmd::CustomizeShortcuts, "Customize keyboard shortcuts".into(), "keys hotkeys change rebind remap preferences", "\u{2328}", none(), none());
+    push(Cmd::SaveNow, "Save now".into(), "write disk sync", "\u{1f4be}", none(), keys(Shortcut::Save));
     push(Cmd::ReloadNotes, "Reload notes from disk".into(), "rescan refresh files sync", "\u{1f504}", none(), none());
     if let Some(note) = st.open_note.as_ref() {
         let label = format!("Version history of {}", quoted(note.title(), 40));
-        push(Cmd::NoteHistory, label.into(), "versions earlier previous restore revisions changes undo", "\u{1f552}", none(), shortcut(mac, "Alt+Shift+H"));
+        push(Cmd::NoteHistory, label.into(), "versions earlier previous restore revisions changes undo", "\u{1f552}", none(), keys(Shortcut::VersionHistory));
     }
     v
 }
@@ -832,7 +831,7 @@ fn sort_scored(v: &mut [Item]) {
     v.sort_by(|a, b| b.score.cmp(&a.score).then_with(|| a.label.chars().count().cmp(&b.label.chars().count())));
 }
 
-fn build_items(st: &AppState, query: &str, hits: &[(String, usize, String)], hits_for: &str, mac: bool) -> Vec<Item> {
+fn build_items(st: &AppState, query: &str, hits: &[(String, usize, String)], hits_for: &str) -> Vec<Item> {
     let (scope, text) = parse_query(query);
     let q = fold_lower(text);
     let qlen = q.chars().filter(|c| !c.is_whitespace()).count();
@@ -845,7 +844,7 @@ fn build_items(st: &AppState, query: &str, hits: &[(String, usize, String)], hit
     // Commands.
     if matches!(scope, Scope::All | Scope::Commands) {
         let mut v: Vec<Item> = Vec::new();
-        for c in commands(st, mac) {
+        for c in commands(st) {
             if !cmd_available(st, c.cmd) {
                 continue;
             }
@@ -1289,6 +1288,7 @@ fn run_command(st: &mut AppState, c: Cmd) {
         Cmd::Settings => st.show_settings = true,
         Cmd::Shortcuts => st.show_shortcuts = true,
         Cmd::Customize => crate::settings_ui::open_tab(st, crate::settings_ui::SettingsTab::Sidebar),
+        Cmd::CustomizeShortcuts => crate::settings_ui::open_tab(st, crate::settings_ui::SettingsTab::Shortcuts),
         Cmd::SaveNow => {
             if st.save_all() {
                 st.toast_ok("Saved");
@@ -1357,7 +1357,6 @@ fn ui_frame(ctx: &egui::Context, st: &mut AppState, p: &mut Palette) -> bool {
         return true;
     }
 
-    let mac = ctx.os() == egui::os::OperatingSystem::Mac;
     let screen = ctx.content_rect();
     let width = (screen.width() * 0.9).min(640.0);
     let top = (screen.height() * 0.12).clamp(12.0, 96.0);
@@ -1424,7 +1423,7 @@ fn ui_frame(ctx: &egui::Context, st: &mut AppState, p: &mut Palette) -> bool {
             }
 
             let hits_changed = p.update_text_search(ui.ctx(), st);
-            p.rebuild_if_needed(st, mac, hits_changed);
+            p.rebuild_if_needed(st, hits_changed);
             p.navigate(step);
             if enter && !p.items.is_empty() {
                 activate_idx = Some(p.highlight.min(p.items.len() - 1));
@@ -1918,7 +1917,7 @@ mod tests {
         let st = &mut t.st;
         st.notes.write("aaaaaaaaaa\u{e9}aaaaax.md", "x").unwrap();
         st.notes.scan();
-        let found = |st: &AppState, q: &str| build_items(st, q, &[], "", false).iter().any(|i| i.group == Group::Notes);
+        let found = |st: &AppState, q: &str| build_items(st, q, &[], "").iter().any(|i| i.group == Group::Notes);
         assert!(found(st, "/\u{e9}x"));
         assert!(found(st, "/e\u{301}x"));
     }
@@ -1938,14 +1937,14 @@ mod tests {
         st.store.task_mut(tagged).unwrap().notes = "remember the mathematics book".into();
 
         // Empty query: suggested commands + places, natural group order.
-        let items = build_items(st, "", &[], "", false);
+        let items = build_items(st, "", &[], "");
         assert!(items.iter().any(|i| i.target == Target::Cmd(Cmd::NewTask)));
         assert!(items.iter().any(|i| i.target == Target::List(math)));
         assert!(items.iter().all(|i| i.group != Group::Tasks));
         assert!(items.windows(2).all(|w| w[0].group <= w[1].group));
 
         // "math": list, folder-qualified list, tasks (open first, done marked).
-        let items = build_items(st, "math", &[], "", false);
+        let items = build_items(st, "math", &[], "");
         let tasks: Vec<&Item> = items.iter().filter(|i| i.group == Group::Tasks).collect();
         assert_eq!(tasks[0].target, Target::Task(hw));
         assert!(!tasks[0].done);
@@ -1967,11 +1966,11 @@ mod tests {
         }
 
         // Prefix scopes.
-        let items = build_items(st, "#err", &[], "", false);
+        let items = build_items(st, "#err", &[], "");
         assert_eq!(labels(&items), vec![(Group::Places, "errands".to_string())]);
-        let items = build_items(st, ">theme", &[], "", false);
+        let items = build_items(st, ">theme", &[], "");
         assert!(!items.is_empty() && items.iter().all(|i| i.group == Group::Commands));
-        let items = build_items(st, "@", &[], "", false);
+        let items = build_items(st, "@", &[], "");
         assert!(items.iter().all(|i| i.group == Group::Places));
         assert!(items.iter().any(|i| i.target == Target::Smart(Smart::Today)));
         assert!(items.iter().any(|i| i.target == Target::Folder(folder)));
@@ -2024,7 +2023,7 @@ mod tests {
         activate(st, &Target::Cmd(Cmd::StartFocus));
         assert!(st.pomodoro.is_running());
         assert_eq!(st.pomodoro.task, Some(tagged));
-        let items = build_items(st, ">focus", &[], "", false);
+        let items = build_items(st, ">focus", &[], "");
         assert!(items.iter().any(|i| i.target == Target::Cmd(Cmd::PauseFocus)));
         assert!(!items.iter().any(|i| i.target == Target::Cmd(Cmd::StartFocus)));
         activate(st, &Target::Cmd(Cmd::PauseFocus));
@@ -2043,7 +2042,7 @@ mod tests {
         st.notes.scan();
         let entry = st.notes.notes().find(|e| e.name == "Révision").unwrap();
         for query in ["Révision", "Re\u{301}vision"] {
-            let items = build_items(st, &format!("/{query}"), &[], "", false);
+            let items = build_items(st, &format!("/{query}"), &[], "");
             assert_eq!(items[0].label, "Révision");
             assert_eq!(items[0].target, Target::Note(entry.rel.clone()));
             assert_eq!(items[0].hl, (0..8).collect::<Vec<_>>());
@@ -2061,25 +2060,25 @@ mod tests {
         st.notes.scan();
 
         // Empty query lists recent notes.
-        let items = build_items(st, "", &[], "", false);
+        let items = build_items(st, "", &[], "");
         assert!(items.iter().any(|i| i.group == Group::Notes && i.target == Target::Note(rel.clone())));
 
         // Name match.
-        let items = build_items(st, "/recur", &[], "", false);
+        let items = build_items(st, "/recur", &[], "");
         assert!(items.iter().all(|i| matches!(i.group, Group::Notes | Group::NoteText)));
         assert_eq!(items[0].target, Target::Note(rel.clone()));
 
         // Text hits appear only for the needle they were fetched for, and last.
         let hits = st.notes.search("call stack", 20);
         assert!(hits.iter().any(|h| h.0 == rel && h.1 == 3));
-        let items = build_items(st, "call stack", &hits, "call stack", false);
+        let items = build_items(st, "call stack", &hits, "call stack");
         let text_items: Vec<&Item> = items.iter().filter(|i| i.group == Group::NoteText).collect();
         assert_eq!(text_items.len(), 1);
         assert_eq!(text_items[0].target, Target::NoteLine(rel.clone(), 3));
         assert!(text_items[0].detail.contains("line 3"));
         assert!(!text_items[0].hl.is_empty());
         assert_eq!(items.last().map(|i| i.group), Some(Group::NoteText));
-        let stale = build_items(st, "call stac", &hits, "call stack", false);
+        let stale = build_items(st, "call stac", &hits, "call stack");
         assert!(stale.iter().all(|i| i.group != Group::NoteText));
 
         activate(st, &Target::NoteLine(rel.clone(), 3));
