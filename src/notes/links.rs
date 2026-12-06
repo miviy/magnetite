@@ -644,6 +644,8 @@ fn rewrite_dest(names: &Names, kind: LinkKind, written: &str, cur_rel: &str, goa
         Goal::Note(rel) => (rel, true),
         Goal::Folder(dir) => (dir, false),
     };
+    // A folder link written with a trailing `/` keeps it.
+    let slash = if !is_note && path.ends_with('/') { "/" } else { "" };
     let without_ext = |p: &str| -> String {
         let p = nfc(p).into_owned();
         if is_note && !ext {
@@ -662,16 +664,16 @@ fn rewrite_dest(names: &Names, kind: LinkKind, written: &str, cur_rel: &str, goa
                 let rooted_at = forms.iter().position(|f| f.starts_with('/')).unwrap_or(0);
                 forms.rotate_left(rooted_at);
             }
-            forms.into_iter().map(|f| format!("{}{anchor}", encode_wiki(&f))).collect()
+            forms.into_iter().map(|f| format!("{}{slash}{anchor}", encode_wiki(&f))).collect()
         }
         LinkKind::Markdown => {
             let spaces = angle || path.contains(' ');
             let encode = |p: String| {
                 let p = encode_md(&p, spaces);
                 if angle {
-                    format!("<{p}{anchor}>")
+                    format!("<{p}{slash}{anchor}>")
                 } else {
-                    format!("{p}{anchor}")
+                    format!("{p}{slash}{anchor}")
                 }
             };
             let relative = without_ext(&relative_path(parent_rel(cur_rel), target));
@@ -1099,7 +1101,8 @@ impl LinkIndex {
         }
         let named = |dest: &str| {
             let t = parse_link(dest);
-            let stem = link_stem(&t.path);
+            // A folder link may end in `/` (`[[Topics/]]`).
+            let stem = link_stem(t.path.trim_end_matches('/'));
             !stem.is_empty()
                 && (stems.contains(&fold(stem)) || sanitize_component(stem).is_some_and(|s| stems.contains(&fold(&s))))
         };

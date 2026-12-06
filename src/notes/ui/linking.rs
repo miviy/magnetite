@@ -776,12 +776,13 @@ mod tests {
         for (parent, name) in [("", "Topics"), ("", "Other"), ("Other", "Topics"), ("", "Class"), ("", "Lab")] {
             st.notes.create_dir(parent, name).unwrap();
         }
-        st.notes.create_note("Class", "Index", "See [[Topics]].").unwrap();
+        st.notes.create_note("Class", "Index", "See [[Topics]], [[Topics/]] and [all](Topics/).").unwrap();
         st.notes.create_note("Lab", "Index", "See [[Topics]].").unwrap();
 
         move_item(&mut st, "Other/Topics", "Class");
         assert!(st.notes.exists("Class/Topics"));
-        assert_eq!(st.notes.read("Class/Index.md").unwrap(), "See [[/Topics]].");
+        // Links ending in `/` are rewritten too, and keep their slash.
+        assert_eq!(st.notes.read("Class/Index.md").unwrap(), "See [[/Topics]], [[/Topics/]] and [all](../Topics/).");
 
         st.notes_ui.new_folder = Some(NewFolder { parent: "Lab".into(), buf: "Topics".into(), focus: false });
         commit_new_folder(&mut st);
