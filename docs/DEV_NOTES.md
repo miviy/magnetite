@@ -185,6 +185,32 @@ so the newest state is the note or task itself.
 * The UI lives in `notes/ui/history.rs` (replaces the editor while open) and the History section
   of `views/detail.rs`.
 
+## Images in notes
+
+`notes/images/` is split by job: `links` (pure Markdown parsing, formatting and rewriting),
+`attach` (the store's file operations), `import` (copies off the UI thread), `cache` (probing,
+decoding, textures) and `view` (layout and drawing in the editor and reading view).
+
+* Links are plain Markdown relative to the note (`<…>` when the path has spaces), so notes open
+  in other apps. `NoteStore::rename`, `move_to`, `trash` and `restore` call `follow_images` /
+  `follow_images_in_folder`, which move `X.assets` and rewrite relative links in the file. Each
+  rewrite is recorded in `NoteStore::link_rewrites` so `path_changed` can apply the same edits to
+  the open note (only when its text is the one the store rewrote). Add the same hook to any new
+  operation that moves a note. Like history, problems become warnings, never a failed move.
+* Never read an image file on the UI thread. `ImageCache` sends header probes and decodes to one
+  worker thread (it exits when idle); a probe whose file stamp is unchanged is answered without
+  reading. Textures are decoded at the drawn size, dropped after 45 s off screen, and kept under a
+  128 MiB budget. JPEG sizes come from the markers (`jpeg_size`), never a full read.
+* Drops come from `raw.dropped_files`. The editor takes everything except `.ics`, which stays for
+  the calendar. `Imports` copies on a background thread and answers per file; finished copies
+  are inserted through `EditorState::insert_image`, one undo step each.
+* In the editor, pictures are room opened under their line by shifting galley rows (`open_gaps`),
+  so the TextEdit's caret, selection and undo keep working on the plain text. The gapped galley is
+  cached by base galley, cache generation and look; never rebuild it every frame.
+* Security: `Request::Open` reaches the system opener only for an existing file that
+  `attach::looks_like_image`; the search for a missing file is bounded and skips hidden folders and
+  links. Web and `data:` images are shown as links, never fetched.
+
 ## Other contracts added
 
 * `st.editor.focused` (EditorState): set by the editor each frame; app.rs leaves Cmd+K to the

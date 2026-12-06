@@ -2,7 +2,13 @@
 mod find;
 mod toolbar;
 
-use std::{fmt::Write, ops::Range, sync::Arc, time::Instant};
+use std::{
+    fmt::Write,
+    ops::Range,
+    path::{Path, PathBuf},
+    sync::Arc,
+    time::{Duration, Instant},
+};
 
 use eframe::egui::{
     self,
@@ -11,10 +17,15 @@ use eframe::egui::{
 };
 
 use super::{
+    images::{
+        cache::ImageCache,
+        links,
+        view::{self, Embed, Look, Pictures, Placed, Relink, Request},
+    },
     markdown::{self, commands, Block, List, Style},
     store::{hash_str, OpenNote},
 };
-use crate::model::Settings;
+use crate::model::{ImageDisplay, Settings};
 use crate::shortcuts::{Action as Shortcut, Active, Chord, Keymap, Scope};
 use find::FindBar;
 use toolbar::Action;
@@ -45,6 +56,17 @@ pub struct EditorState {
     /// a rename keeps the position. The scroll areas keep stable ids, so
     /// opening notes does not accumulate scroll state.
     reset_scroll: [bool; 2],
+    /// Decoded images, kept across notes (each image is dropped when it
+    /// hasn't been drawn for a while).
+    images: ImageCache,
+    /// Image markup to insert at the caret (finished drops), in order.
+    inserts: Vec<String>,
+    /// Images to point at another file once it was copied.
+    relinks: Vec<(Relink, String)>,
+    caret_line: Option<CaretLine>,
+    /// A scroll to this character, repeated for a moment while pictures
+    /// above it load and change size: (character, image generation, when).
+    settle: Option<(usize, u64, Instant)>,
 }
 
 impl EditorState {
@@ -62,9 +84,58 @@ impl EditorState {
             reset_widget: true,
             reading: self.reading,
             reset_scroll: [true; 2],
+            images: std::mem::take(&mut self.images),
             ..Self::default()
         };
     }
+
+    /// Insert image markup at the caret of the open note on the next frame.
+    pub(crate) fn insert_image(&mut self, markup: String) {
+        self.inserts.push(markup);
+    }
+
+    /// Point an image of the open note at a new destination on the next frame.
+    pub(crate) fn relink_image(&mut self, relink: Relink, dest: String) {
+        self.relinks.push((relink, dest));
+    }
+
+    /// The open note's text was replaced outside the editor (its image links
+    /// followed a move): keep the caret at `selection` and start a new undo
+    /// history, since the old one would bring the old links back.
+    pub(crate) fn text_replaced(&mut self, selection: Range<usize>) {
+        self.selection = selection;
+        self.reset_widget = true;
+        self.jump = None;
+        self.layout = None;
+    }
+
+    pub(crate) fn selection(&self) -> Range<usize> {
+        self.selection.clone()
+    }
+
+    /// Look at an image file again soon (it was just written).
+    pub(crate) fn refresh_image(&mut self, path: &Path) {
+        self.images.refresh(path);
+    }
+}
+
+/// The note line the caret is on, cached until the caret or text changes.
+struct CaretLine {
+    cursor: usize,
+    edited: Option<Instant>,
+    saved_hash: u64,
+    line: usize,
+}
+
+fn caret_line(note: &OpenNote, ed: &mut EditorState) -> usize {
+    let cursor = ed.selection.end;
+    if let Some(c) = ed.caret_line.as_ref().filter(|c| c.cursor == cursor && c.edited == note.last_edit && c.saved_hash == note.saved_hash) {
+        return c.line;
+    }
+    let byte = commands::byte_at(&note.text, cursor);
+    let line = note.text.as_bytes()[..byte].iter().filter(|b| **b == b'\n').count();
+    ed.caret_line = Some(CaretLine { cursor, edited: note.last_edit, saved_hash: note.saved_hash, line });
+    line
 }
 
 /// Start writing in a just-created note: edit mode, caret at `char_index`.
@@ -137,6 +208,20 @@ struct LayoutCache {
     needle: String,
     active: Option<usize>,
     galley: Arc<egui::Galley>,
+    /// The note the text belongs to and the images found in it.
+    note: String,
+    root: PathBuf,
+    embeds: Vec<Embed>,
+    gaps: Option<Gaps>,
+}
+
+/// The galley with room for images, and where they go.
+struct Gaps {
+    base: Arc<egui::Galley>,
+    generation: u64,
+    look: Look,
+    galley: Arc<egui::Galley>,
+    placed: Vec<Placed>,
 }
 
 pub(crate) fn jump_to(ed: &mut EditorState, char_index: usize) {
@@ -191,6 +276,10 @@ pub struct EditorOutput {
     pub changed: bool,
     pub open_link: Option<String>,
     pub rename: bool,
+    /// Files dropped on the note, to add at the caret.
+    pub dropped: Vec<PathBuf>,
+    /// Image requests the notes UI carries out (open, reveal, relink).
+    pub images: Vec<Request>,
 }
 
 fn cursors(selection: &Range<usize>) -> CCursorRange {
@@ -225,6 +314,37 @@ fn layout(
     system_fonts: bool,
     search: (&str, Option<usize>),
     editing: bool,
+    pics: &mut Pictures<'_>,
+) -> Arc<egui::Galley> {
+    let base = text_layout(cache, ui, text, width, style, system_fonts, search, editing, pics);
+    let Some(c) = cache.as_mut() else { return base };
+    if pics.look.display != ImageDisplay::Inline || c.embeds.is_empty() {
+        c.gaps = None;
+        return base;
+    }
+    // Sizes change only when the cache learns something (its generation).
+    let generation = pics.cache.generation();
+    if let Some(g) = c.gaps.as_ref().filter(|g| Arc::ptr_eq(&g.base, &base) && g.generation == generation && g.look == pics.look) {
+        return Arc::clone(&g.galley);
+    }
+    let items = view::sized(pics, ui.ctx(), &c.embeds, width);
+    let (galley, placed) = view::open_gaps(&base, &items, width);
+    c.gaps = Some(Gaps { base, generation, look: pics.look, galley: Arc::clone(&galley), placed });
+    galley
+}
+
+/// The highlighted text alone, laid out again only when something changed.
+#[allow(clippy::too_many_arguments)]
+fn text_layout(
+    cache: &mut Option<LayoutCache>,
+    ui: &egui::Ui,
+    text: &str,
+    width: f32,
+    style: Style,
+    system_fonts: bool,
+    search: (&str, Option<usize>),
+    editing: bool,
+    pics: &Pictures<'_>,
 ) -> Arc<egui::Galley> {
     let (needle, active) = search;
     let pixels_per_point = ui.ctx().pixels_per_point();
@@ -235,6 +355,8 @@ fn layout(
             && c.pixels_per_point == pixels_per_point
             && c.needle == needle
             && c.active == active
+            && c.note == pics.note
+            && c.root == pics.root
             && c.galley.text() == text
         {
             if !editing {
@@ -250,6 +372,11 @@ fn layout(
     let mut job = markdown::highlight(text, style, &hits, active);
     job.wrap.max_width = width;
     let galley = ui.fonts_mut(|fonts| fonts.layout_job(job));
+    // The images are found again only when the text or the note changed.
+    let embeds = match cache.take() {
+        Some(c) if c.note == pics.note && c.root == pics.root && c.galley.text() == text => c.embeds,
+        _ => view::embeds(text, pics.root, pics.note),
+    };
     *cache = Some(LayoutCache {
         style,
         system_fonts,
@@ -258,6 +385,10 @@ fn layout(
         needle: needle.to_owned(),
         active,
         galley: Arc::clone(&galley),
+        note: pics.note.to_owned(),
+        root: pics.root.to_path_buf(),
+        embeds,
+        gaps: None,
     });
     galley
 }
@@ -318,12 +449,53 @@ fn format_action(action: Action, text: &mut String, selection: Range<usize>) -> 
     }
 }
 
+/// How long a jump keeps its target in view while pictures above it load.
+const SETTLE: Duration = Duration::from_millis(1500);
+
+/// Make `change` with undo if the text still reads as it did, keeping the
+/// selection on the same characters.
+fn apply_change(ctx: &egui::Context, id: Id, note: &mut OpenNote, ed: &mut EditorState, change: &view::Change) -> bool {
+    if !change.applies_to(&note.text) {
+        return false;
+    }
+    let edits = [change.as_edit()];
+    let selection = links::shift_char_index(&note.text, &edits, ed.selection.start)..links::shift_char_index(&note.text, &edits, ed.selection.end);
+    checkpoint(ctx, id, &note.text, &ed.selection);
+    note.text.replace_range(change.range.clone(), &change.text);
+    ed.selection = selection;
+    true
+}
+
+/// Take the files dropped on the window this frame, except calendar files
+/// (the calendar imports those).
+fn take_dropped_files(ui: &egui::Ui) -> Vec<PathBuf> {
+    ui.input_mut(|i| {
+        let mut taken = Vec::new();
+        i.raw.dropped_files.retain(|f| match &f.path {
+            Some(path) if !is_calendar_file(path) => {
+                taken.push(path.clone());
+                false
+            }
+            _ => true,
+        });
+        taken
+    })
+}
+
+fn is_calendar_file(path: &Path) -> bool {
+    path.extension().is_some_and(|e| e.eq_ignore_ascii_case("ics"))
+}
+
+/// `root`: the notes folder, which the note's image links are relative to.
 /// `keymap` and `active`: the shortcuts in effect and where they work this
 /// frame; the editor takes the keys of its own actions and the note's.
+// Each input is a separate part of the app state the editor reads.
+#[allow(clippy::too_many_arguments)]
 pub fn show(
     ui: &mut egui::Ui,
     note: &mut OpenNote,
     ed: &mut EditorState,
+    root: &Path,
     settings: &Settings,
     keymap: &Keymap,
     active: Active,
@@ -336,11 +508,34 @@ pub fn show(
         egui::text_edit::TextEditState::default().store(ui.ctx(), id);
         ed.reset_widget = false;
     }
+    ed.images.begin_frame();
+    let area = ui.available_rect_before_wrap();
     let body_focused = ui.memory(|m| m.has_focus(id));
     // Whether the editor's own shortcuts apply follows this frame's focus.
     let active = Active { editor: active.note && body_focused && !ed.reading, typing: active.typing || body_focused, ..active };
-    let mut output = EditorOutput::default();
+    let mut output = EditorOutput { dropped: take_dropped_files(ui), ..EditorOutput::default() };
+    let dragging_files = ui.input(|i| i.raw.hovered_files.iter().any(|f| f.path.as_deref().is_none_or(|p| !is_calendar_file(p))));
     let mut scroll_to = ed.jump.take();
+    // Finished drops and relinks, in the order they arrived. Never into
+    // provisional IME text: they wait for the composition to end.
+    if !ed.composing && (!ed.inserts.is_empty() || !ed.relinks.is_empty()) {
+        for markup in std::mem::take(&mut ed.inserts) {
+            let (change, caret) = view::insertion(&note.text, ed.selection.end, &markup);
+            if apply_change(ui.ctx(), id, note, ed, &change) {
+                ed.selection = caret..caret;
+                scroll_to = Some(caret);
+                output.changed = true;
+            }
+        }
+        for (relink, dest) in std::mem::take(&mut ed.relinks) {
+            if let Some(change) = view::relink_change(&note.text, &relink, &dest) {
+                output.changed |= apply_change(ui.ctx(), id, note, ed, &change);
+            }
+        }
+        if output.changed && scroll_to.is_none() {
+            select(ui.ctx(), id, &ed.selection);
+        }
+    }
     // Typing that arrives before the shortcut in this frame (or is still
     // queued from an earlier one) is applied first; then the mode switches.
     let reading_key = ui.input_mut(|i| {
@@ -485,6 +680,27 @@ pub fn show(
         }
     }
 
+    // Pictures above a jump target change its position as their sizes
+    // arrive: follow it for a moment, until the user scrolls or types.
+    let generation = ed.images.generation();
+    let mut rescroll = None;
+    if let Some(target) = scroll_to {
+        ed.settle = Some((target, generation, Instant::now()));
+    } else if let Some((target, seen, since)) = ed.settle {
+        let user = ui.input(|i| i.events.iter().any(|e| may_change_text_or_selection(e) || matches!(e, egui::Event::MouseWheel { .. })));
+        if user || since.elapsed() > SETTLE {
+            ed.settle = None;
+        } else if seen != generation {
+            rescroll = Some(target);
+            ed.settle = Some((target, generation, since));
+        }
+    }
+    let look = Look::of(settings);
+    let accent = crate::theme::accent(settings);
+    let warn = crate::theme::palette(ui, settings).warn;
+    let mut requests: Vec<Request> = Vec::new();
+    let mut caret_rect = None;
+
     let scroll_id = if ed.reading { "reading" } else { "writing" };
     let mut scroll = egui::ScrollArea::vertical()
         .id_salt(scroll_id)
@@ -505,7 +721,9 @@ pub fn show(
             ui.with_layout(egui::Layout::top_down(Align::Min), |ui| {
                 if ed.reading {
                     ed.focused = false;
-                    let r = markdown::render(ui, &note.text, style, scroll_to);
+                    let mut pics = Pictures { cache: &mut ed.images, root, note: &note.rel, look, accent, warn, caret_line: None, out: Vec::new() };
+                    let r = markdown::render(ui, &note.text, style, scroll_to.or(rescroll), Some(&mut pics));
+                    requests.append(&mut pics.out);
                     if let Some(line) = r.toggle_task {
                         checkpoint(ui.ctx(), id, &note.text, &ed.selection);
                         output.changed |= commands::toggle_task(&mut note.text, line);
@@ -513,8 +731,10 @@ pub fn show(
                     output.open_link = r.link;
                     return;
                 }
+                let caret = ed.focused.then(|| caret_line(note, ed));
                 let needle = if ed.find.open { &ed.find.query } else { "" };
                 let editing = ed.focused;
+                let mut pics = Pictures { cache: &mut ed.images, root, note: &note.rel, look, accent, warn, caret_line: caret, out: Vec::new() };
                 let mut layouter = |ui: &egui::Ui, b: &dyn egui::TextBuffer, w: f32| {
                     layout(
                         &mut ed.layout,
@@ -525,6 +745,7 @@ pub fn show(
                         settings.system_fonts,
                         (needle, ed.find.open.then_some(ed.find.active)),
                         editing,
+                        &mut pics,
                     )
                 };
                 let r = TextEdit::multiline(&mut note.text)
@@ -545,12 +766,34 @@ pub fn show(
                     let range = cursor.as_sorted_char_range();
                     ed.selection = range.start.0..range.end.0;
                 }
-                if let Some(target) = scroll_to {
+                if let Some(target) = scroll_to.or(rescroll) {
                     let rect = r
                         .galley
                         .pos_from_cursor(CCursor::new(target))
                         .translate(r.galley_pos.to_vec2());
                     ui.scroll_to_rect(rect, Some(Align::Center));
+                }
+                if dragging_files {
+                    let caret = r.galley.pos_from_cursor(CCursor::new(ed.selection.end));
+                    caret_rect = Some(caret.translate(r.galley_pos.to_vec2()));
+                }
+                // The images go in the room the layout left for them, over
+                // the text field, so their clicks and menus are their own.
+                if let Some(c) = ed.layout.as_ref() {
+                    if let Some(gaps) = c.gaps.as_ref().filter(|g| Arc::ptr_eq(&g.galley, &r.galley)) {
+                        let offset = r.galley_pos.to_vec2();
+                        for p in &gaps.placed {
+                            if let Some(e) = c.embeds.get(p.embed) {
+                                view::draw(ui, p.rect.translate(offset), e, &note.text, &mut pics);
+                            }
+                        }
+                    }
+                    if look.display == ImageDisplay::OnHover {
+                        let hovered = response.hover_pos().and_then(|pos| view::char_under(&r.galley, (pos - r.galley_pos).to_pos2()));
+                        if let Some(e) = hovered.and_then(|i| view::embed_at_char(&c.embeds, i)) {
+                            response.clone().on_hover_ui_at_pointer(|ui| view::preview(ui, e, &mut pics));
+                        }
+                    }
                 }
                 if response.clicked() {
                     if let Some(pos) = response
@@ -560,15 +803,47 @@ pub fn show(
                         let cursor = r.galley.cursor_from_pos(pos - r.galley_pos).index.0;
                         if ui.input(|i| i.modifiers.command || i.modifiers.ctrl) {
                             output.open_link = markdown::link_at(&note.text, cursor);
+                            // Command-click on an image opens its file.
+                            let image = ed.layout.as_ref().and_then(|c| view::embed_at_char(&c.embeds, cursor));
+                            if let (None, Some(e)) = (&output.open_link, image) {
+                                match &e.file {
+                                    Some(file) => pics.out.push(Request::Open(file.clone())),
+                                    None => output.open_link = view::link_text(e, &note.text),
+                                }
+                            }
                         } else if let Some(line) = checkbox_at(&note.text, cursor) {
                             checkpoint(ui.ctx(), id, &note.text, &ed.selection);
                             output.changed |= commands::toggle_task(&mut note.text, line);
                         }
                     }
                 }
+                requests.append(&mut pics.out);
             });
         });
     });
+    if dragging_files {
+        view::drop_overlay(ui, area, caret_rect.filter(|_| !ed.reading), accent);
+    }
+    for request in requests {
+        match request {
+            Request::Change(change) => {
+                if !ed.composing && apply_change(ui.ctx(), id, note, ed, &change) {
+                    output.changed = true;
+                    select(ui.ctx(), id, &ed.selection);
+                    ui.ctx().request_repaint();
+                }
+            }
+            Request::Caret(at) => {
+                if !ed.reading {
+                    ed.selection = at..at;
+                    select(ui.ctx(), id, &ed.selection);
+                    ui.memory_mut(|m| m.request_focus(id));
+                    ui.ctx().request_repaint();
+                }
+            }
+            other => output.images.push(other),
+        }
+    }
     // Provisional composition text is not an edit to save yet: keep pushing
     // the idle autosave out until the composition is committed or cancelled.
     if output.changed || (ed.composing && note.last_edit.is_some()) {
@@ -583,6 +858,19 @@ pub fn show(
         output.rename = std::mem::take(&mut ed.rename_after_input);
     }
     output
+}
+
+/// Sizes of the images laid out in the editor this frame, in order.
+#[cfg(test)]
+pub(crate) fn placed_image_sizes(ed: &EditorState) -> Vec<egui::Vec2> {
+    let Some(c) = ed.layout.as_ref() else { return Vec::new() };
+    c.gaps.as_ref().map(|g| g.placed.iter().map(|p| p.rect.size()).collect()).unwrap_or_default()
+}
+
+/// Image relinks waiting for the next frame.
+#[cfg(test)]
+pub(crate) fn pending_relinks(ed: &EditorState) -> &[(Relink, String)] {
+    &ed.relinks
 }
 
 /// Only the three source characters in the checkbox are click targets.
@@ -607,10 +895,14 @@ mod tests {
 
     struct Harness {
         ctx: Context,
+        root: PathBuf,
         note: OpenNote,
         editor: EditorState,
         settings: Settings,
         keymap: Keymap,
+        out: EditorOutput,
+        /// Dropped files the editor left for others this frame.
+        left: Vec<egui::DroppedFile>,
     }
 
     impl Harness {
@@ -619,6 +911,7 @@ mod tests {
             ctx.set_fonts(crate::theme::fonts(false));
             let mut h = Self {
                 ctx,
+                root: std::env::temp_dir().join("magnetite-editor-tests-no-notes"),
                 note: OpenNote {
                     rel: "Math/Calculus.md".into(),
                     text: text.into(),
@@ -630,6 +923,8 @@ mod tests {
                 editor: EditorState::default(),
                 settings: Settings::default(),
                 keymap: Keymap::default(),
+                out: EditorOutput::default(),
+                left: Vec::new(),
             };
             jump_to(&mut h.editor, text.chars().count());
             h.frame(Vec::new(), Modifiers::NONE);
@@ -638,22 +933,30 @@ mod tests {
         }
 
         fn frame(&mut self, events: Vec<Event>, modifiers: Modifiers) {
+            self.frame_dropping(events, modifiers, Vec::new());
+        }
+
+        fn frame_dropping(&mut self, events: Vec<Event>, modifiers: Modifiers, dropped_files: Vec<egui::DroppedFile>) {
             let input = RawInput {
                 events,
                 modifiers,
                 focused: true,
+                dropped_files,
                 screen_rect: Some(egui::Rect::from_min_size(
                     egui::Pos2::ZERO,
                     egui::vec2(800., 600.),
                 )),
                 ..Default::default()
             };
+            let (mut out, mut left) = (EditorOutput::default(), Vec::new());
             let _ = self.ctx.run_ui(input, |ui| {
                 egui::CentralPanel::default().show(ui, |ui| {
                     let active = Active { window: true, note: true, ..Default::default() };
-                    show(ui, &mut self.note, &mut self.editor, &self.settings, &self.keymap, active, false);
+                    out = show(ui, &mut self.note, &mut self.editor, &self.root, &self.settings, &self.keymap, active, false);
                 });
+                left = ui.input(|i| i.raw.dropped_files.clone());
             });
+            (self.out, self.left) = (out, left);
         }
 
         fn key(&mut self, modifiers: Modifiers, key: Key) {
@@ -867,5 +1170,86 @@ mod tests {
             .map(|s| s.byte_range.start.0..s.byte_range.end.0)
             .collect();
         assert_eq!(underlined, vec![4..7]);
+    }
+
+    #[test]
+    fn finished_drops_go_in_at_the_caret_on_their_own_lines_with_undo() {
+        let mut h = Harness::new("Cells divide");
+        h.editor.insert_image("![a](N.assets/a.png)".into());
+        h.editor.insert_image("![b](N.assets/b.png)".into());
+        h.frame(vec![], Modifiers::NONE);
+        assert_eq!(h.note.text, "Cells divide\n![a](N.assets/a.png)\n![b](N.assets/b.png)\n");
+        assert!(h.out.changed && h.note.last_edit.is_some());
+        // Each picture is one undo step.
+        h.key(Modifiers::COMMAND, Key::Z);
+        assert_eq!(h.note.text, "Cells divide\n![a](N.assets/a.png)\n");
+        h.key(Modifiers::COMMAND, Key::Z);
+        assert_eq!(h.note.text, "Cells divide");
+        h.key(Modifiers::COMMAND | Modifiers::SHIFT, Key::Z);
+        h.key(Modifiers::COMMAND | Modifiers::SHIFT, Key::Z);
+        assert_eq!(h.note.text, "Cells divide\n![a](N.assets/a.png)\n![b](N.assets/b.png)\n");
+        // Typing goes on below the pictures.
+        let end = h.note.text.chars().count();
+        jump_to(&mut h.editor, end);
+        h.frame(vec![], Modifiers::NONE);
+        h.frame(vec![Event::Text("More".into())], Modifiers::NONE);
+        assert!(h.note.text.ends_with("![b](N.assets/b.png)\nMore"), "{}", h.note.text);
+    }
+
+    #[test]
+    fn a_found_file_relinks_the_image_it_was_found_for() {
+        let mut h = Harness::new("![a](gone.png)\ntext ![b](gone.png)\n");
+        let near = h.note.text.rfind("![b]").unwrap();
+        h.editor.relink_image(Relink { dest: "gone.png".into(), near }, "<found it.png>".into());
+        h.frame(vec![], Modifiers::NONE);
+        assert_eq!(h.note.text, "![a](gone.png)\ntext ![b](<found it.png>)\n");
+        h.key(Modifiers::COMMAND, Key::Z);
+        assert_eq!(h.note.text, "![a](gone.png)\ntext ![b](gone.png)\n");
+    }
+
+    #[test]
+    fn the_note_takes_dropped_files_but_leaves_calendar_files_to_the_calendar() {
+        let mut h = Harness::new("x");
+        let file = |p: &str| egui::DroppedFile { path: Some(PathBuf::from(p)), ..Default::default() };
+        h.frame_dropping(vec![], Modifiers::NONE, vec![file("/a/photo.png"), file("/a/cal.ics"), file("/a/notes.txt")]);
+        assert_eq!(h.out.dropped, [PathBuf::from("/a/photo.png"), PathBuf::from("/a/notes.txt")]);
+        assert_eq!(h.left.iter().filter_map(|f| f.path.clone()).collect::<Vec<_>>(), [PathBuf::from("/a/cal.ics")]);
+        // Nothing is inserted until a copy finishes.
+        assert_eq!(h.note.text, "x");
+    }
+
+    #[test]
+    fn pictures_get_room_below_their_line_once_their_size_is_known() {
+        let root = std::env::temp_dir().join(format!("magnetite-editor-images-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("Math/Calculus.assets")).unwrap();
+        image::RgbaImage::from_pixel(120, 60, image::Rgba([9, 9, 9, 255])).save(root.join("Math/Calculus.assets/wide.png")).unwrap();
+        let mut h = Harness::new("Limits\n![w](Calculus.assets/wide.png) ![m](Calculus.assets/missing.png)\nAfter");
+        h.root = root.clone();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while placed_image_sizes(&h.editor).first() != Some(&egui::vec2(120.0, 60.0)) && Instant::now() < deadline {
+            h.frame(vec![], Modifiers::NONE);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let sizes = placed_image_sizes(&h.editor);
+        assert_eq!(sizes.first(), Some(&egui::vec2(120.0, 60.0)), "{sizes:?}");
+        // The missing one gets a card offering to find it.
+        assert_eq!(sizes.len(), 2);
+        assert!(sizes[1].y >= 60.0, "{sizes:?}");
+        // The images belong to this note's folder: another note doesn't reuse them.
+        h.note.rel = "Other.md".into();
+        h.frame(vec![], Modifiers::NONE);
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while placed_image_sizes(&h.editor).first() == Some(&egui::vec2(120.0, 60.0)) && Instant::now() < deadline {
+            h.frame(vec![], Modifiers::NONE);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_ne!(placed_image_sizes(&h.editor).first(), Some(&egui::vec2(120.0, 60.0)));
+        // Links only: no room at all.
+        h.note.rel = "Math/Calculus.md".into();
+        h.settings.image_display = ImageDisplay::Link;
+        h.frame(vec![], Modifiers::NONE);
+        assert!(placed_image_sizes(&h.editor).is_empty());
+        std::fs::remove_dir_all(root).unwrap();
     }
 }

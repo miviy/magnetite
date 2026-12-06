@@ -18,7 +18,8 @@
 //! except through `NoteStore`, and every error becomes a toast.
 
 use std::collections::HashSet;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::mpsc::Receiver;
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant, SystemTime};
 
@@ -33,7 +34,14 @@ use eframe::egui::{
 use crate::customize::{LayoutItem, NoteNav};
 use crate::icons::{self, Icon};
 use crate::model::contains_ci;
+use crate::model::ImageStorage;
 use crate::notes::editor;
+use crate::notes::images::{
+    attach, clean_folder,
+    import::{Done, Imports, Purpose},
+    links,
+    view::Request,
+};
 use crate::shortcuts::Action as Shortcut;
 use crate::notes::store::{parent_rel, sanitize_component, NoteEntry, OpenNote, MAX_DEPTH};
 use crate::state::{AppState, Confirm, ConfirmAction};
@@ -216,6 +224,17 @@ pub struct NotesUi {
     children: Vec<(Child, String)>,
     /// The open note's version history, shown instead of the editor.
     history: Option<history::HistoryView>,
+    /// Image files being added to notes.
+    imports: Imports,
+    /// The file chooser, open to pick an image for a note.
+    image_pick: Option<ImagePick>,
+}
+
+/// A file chooser asking for an image, and what it is for.
+struct ImagePick {
+    rx: Receiver<crate::feeds::Picked>,
+    note: String,
+    purpose: Purpose,
 }
 
 impl Default for NotesUi {
@@ -251,6 +270,8 @@ impl Default for NotesUi {
             tree_scroll: (0.0, 0.0),
             children: Vec::new(),
             history: None,
+            imports: Imports::default(),
+            image_pick: None,
         }
     }
 }
@@ -297,6 +318,7 @@ enum Action {
     JumpTo(usize),
     Link(String),
     History,
+    InsertImage,
 }
 
 // ---------------------------------------------------------------------------
@@ -430,8 +452,117 @@ fn tick(ui: &egui::Ui, st: &mut AppState) {
     if std::mem::take(&mut st.notes_ui.request_history) {
         history::open(st);
     }
+    images_tick(ctx, st);
 
     sync_open_note(st);
+}
+
+/// Keep the hidden shared image folder in step with Settings, and take
+/// finished image copies and file choices.
+fn images_tick(ctx: &egui::Context, st: &mut AppState) {
+    let folder = clean_folder(&st.settings.image_folder).unwrap_or_else(|| crate::model::DEFAULT_IMAGE_FOLDER.to_owned());
+    if st.notes.image_folder != folder {
+        st.notes.image_folder = folder;
+        st.notes.scan();
+    }
+    for done in st.notes_ui.imports.take() {
+        finish_import(st, done);
+    }
+    let Some(pick) = st.notes_ui.image_pick.as_ref() else { return };
+    let Some(result) = crate::feeds::poll(&pick.rx) else { return };
+    let Some(pick) = st.notes_ui.image_pick.take() else { return };
+    match result {
+        Some(Ok(Some(path))) => {
+            let storage = st.settings.image_storage;
+            add_images(ctx, st, pick.note, vec![path], pick.purpose, storage);
+        }
+        Some(Ok(None)) => {}
+        Some(Err(e)) => st.toast_err(e),
+        None => st.toast_err("The file chooser closed without an answer"),
+    }
+}
+
+/// Add image files to the note at `note`, in the background.
+fn add_images(ctx: &egui::Context, st: &mut AppState, note: String, files: Vec<PathBuf>, purpose: Purpose, storage: ImageStorage) {
+    let (root, shared) = (st.notes.root.clone(), st.settings.image_folder.clone());
+    st.notes_ui.imports.start(ctx, root, note, files, purpose, storage, shared);
+}
+
+/// Put a finished image copy into its note: at the caret, or as the new
+/// file of an image that was missing.
+fn finish_import(st: &mut AppState, done: Done) {
+    let name = done.source.file_name().map_or_else(|| done.source.display().to_string(), |n| n.to_string_lossy().into_owned());
+    let added = match done.result {
+        Ok(added) => added,
+        Err(e) => {
+            st.toast_err(format!("Couldn't add \u{201c}{name}\u{201d}: {e}"));
+            return;
+        }
+    };
+    let Some(note) = st.open_note.as_ref().filter(|n| n.rel == done.note) else {
+        st.toast(format!("\u{201c}{name}\u{201d} wasn't added: \u{201c}{}\u{201d} was closed first", display_name(&done.note)));
+        return;
+    };
+    // The file may sit where a missing image was looked for: look again now.
+    let file = links::parse_destination(&added.dest).and_then(|d| attach::resolve_file(&st.notes.root, &note.rel, &d.target));
+    if let Some(file) = file {
+        st.editor.refresh_image(&file);
+    }
+    match done.purpose {
+        Purpose::Insert => st.editor.insert_image(added.markup),
+        Purpose::Relink(relink) => st.editor.relink_image(relink, added.dest),
+    }
+}
+
+/// Ask for an image file for the open note.
+fn pick_image(ctx: &egui::Context, st: &mut AppState, purpose: Purpose) {
+    // One chooser at a time.
+    if st.notes_ui.image_pick.is_some() {
+        return;
+    }
+    let Some(note) = st.open_note.as_ref().map(|n| n.rel.clone()) else { return };
+    let rx = crate::feeds::start_pick(ctx.clone(), crate::feeds::PickKind::Image);
+    st.notes_ui.image_pick = Some(ImagePick { rx, note, purpose });
+}
+
+/// Carry out what a click or menu choice on an image asked for.
+fn image_request(ctx: &egui::Context, st: &mut AppState, request: Request) {
+    let Some(note) = st.open_note.as_ref().map(|n| n.rel.clone()) else { return };
+    let name = |p: &Path| p.file_name().map_or_else(|| p.display().to_string(), |n| n.to_string_lossy().into_owned());
+    match request {
+        Request::Open(path) => {
+            // Only ever hand an image to the system opener, never a program
+            // or script that a note's link names.
+            if !attach::looks_like_image(&path) {
+                st.toast_err(format!("\u{201c}{}\u{201d} isn't an image, so it isn't opened from the note", name(&path)));
+            } else if !path.is_file() {
+                st.toast_err(format!("\u{201c}{}\u{201d} isn't there anymore", name(&path)));
+            } else {
+                spawn_helper(st, open_command(&path), "the image");
+            }
+        }
+        Request::Reveal(path) => {
+            if path.exists() {
+                spawn_helper(st, reveal_command(&path), "the file manager");
+            } else {
+                st.toast_err(format!("\u{201c}{}\u{201d} isn't there anymore", name(&path)));
+            }
+        }
+        Request::Locate(relink) => pick_image(ctx, st, Purpose::Relink(relink)),
+        Request::Use(relink, file) => {
+            let storage = st.settings.image_storage;
+            add_images(ctx, st, note, vec![file], Purpose::Relink(relink), storage);
+        }
+        Request::CopyIn(relink, file) => {
+            let storage = match st.settings.image_storage {
+                ImageStorage::LinkOriginal => ImageStorage::NoteFolder,
+                storage => storage,
+            };
+            add_images(ctx, st, note, vec![file], Purpose::Relink(relink), storage);
+        }
+        // The editor makes these itself.
+        Request::Change(_) | Request::Caret(_) => {}
+    }
 }
 
 fn rescan(st: &mut AppState, refresh_trash: bool) {
@@ -1231,7 +1362,7 @@ fn note_page(ui: &mut egui::Ui, st: &mut AppState) {
     }
 
     if let Some(note) = st.open_note.as_mut() {
-        let out = editor::show(ui, note, &mut st.editor, &st.settings, &st.keymap, st.key_scopes, st.palette.open);
+        let out = editor::show(ui, note, &mut st.editor, &st.notes.root, &st.settings, &st.keymap, st.key_scopes, st.palette.open);
         if out.rename {
             st.notes_ui.title_focus = TitleFocus::SelectAll;
             ui.ctx().request_repaint();
@@ -1242,6 +1373,13 @@ fn note_page(ui: &mut egui::Ui, st: &mut AppState) {
         }
         if let Some(link) = out.open_link {
             actions.push(Action::Link(link));
+        }
+        if !out.dropped.is_empty() {
+            let (note, storage) = (note.rel.clone(), st.settings.image_storage);
+            add_images(ui.ctx(), st, note, out.dropped, Purpose::Insert, storage);
+        }
+        for request in out.images {
+            image_request(ui.ctx(), st, request);
         }
     }
     // The status line is painted after the editor so it reflects this
@@ -1389,6 +1527,9 @@ fn more_menu(ui: &mut egui::Ui, rel: &str, pal: &Palette, tasks_on: bool, keys: 
     }
     if ui.add(egui::Button::new("Rename").shortcut_text(rename_keys)).clicked() {
         actions.push(Action::FocusTitle);
+    }
+    if ui.button("Insert image\u{2026}").on_hover_text("Adds it at the caret. You can also drop images onto the note").clicked() {
+        actions.push(Action::InsertImage);
     }
     let reveal = if ui.ctx().os() == egui::os::OperatingSystem::Mac { "Show in Finder" } else { "Show in file manager" };
     if ui.button(reveal).clicked() {
@@ -1604,6 +1745,7 @@ fn apply(ui: &egui::Ui, st: &mut AppState, action: Action) {
         Action::JumpTo(c) => editor::jump_to(&mut st.editor, c),
         Action::Link(link) => handle_link(ui, st, &link),
         Action::History => history::open(st),
+        Action::InsertImage => pick_image(ui.ctx(), st, Purpose::Insert),
     }
 }
 
@@ -1914,6 +2056,28 @@ fn path_changed(st: &mut AppState, old: &str, new: &str) {
             // re-reveal (that would steal the caller's scroll target).
             nui.revealed_for = Some(n.rel.clone());
             nui.conflict_warned = None;
+            nui.outline.stale = true;
+        }
+    }
+    // Images being added, or chosen, for a note that moved go with it.
+    nui.imports.follow(old, new);
+    if let Some(pick) = nui.image_pick.as_mut() {
+        if let Some(r) = rewrite_rel(old, new, &pick.note) {
+            pick.note = r;
+        }
+    }
+    // The move rewrote the open note's image links on disk (it was saved
+    // first): make the same edits to the open text, keeping the caret.
+    let rewrites = std::mem::take(&mut st.notes.link_rewrites);
+    if let Some(n) = st.open_note.as_mut() {
+        if let Some(rw) = rewrites.iter().find(|r| r.rel == n.rel).filter(|r| r.before == n.saved_hash && !n.is_dirty()) {
+            let selection = st.editor.selection();
+            let shift = |i| links::shift_char_index(&n.text, &rw.edits, i);
+            let selection = shift(selection.start)..shift(selection.end);
+            n.text = links::apply(&n.text, &rw.edits);
+            n.saved_hash = crate::notes::store::hash_str(&n.text);
+            n.disk_mtime = st.notes.mtime(&n.rel);
+            st.editor.text_replaced(selection);
             nui.outline.stale = true;
         }
     }
@@ -2547,7 +2711,8 @@ pub fn name_from_text(text: &str) -> Option<String> {
         lines.next(); // YAML front matter
         lines.by_ref().find(|l| l.trim_end() == "---")?;
     }
-    let line = lines.map(str::trim).find(|l| !l.is_empty())?;
+    // An image is not a title: the first line with words is.
+    let line = lines.map(str::trim).find(|l| !l.is_empty() && !crate::notes::markdown::only_images(l))?;
     if crate::notes::markdown::is_fence_line(line) {
         return None;
     }
@@ -3870,6 +4035,89 @@ mod tests {
         commit_title(&mut st);
         assert!(st.notes.exists(rel));
         assert!(!st.notes.exists("Lecture.md"));
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    /// Wait for background image copies, then hand them to the note.
+    fn finish_images(st: &mut AppState, ctx: &egui::Context) {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while st.notes_ui.imports.busy() && Instant::now() < deadline {
+            images_tick(ctx, st);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        images_tick(ctx, st);
+    }
+
+    #[test]
+    fn image_links_follow_moves_trash_and_relinks_of_their_note() {
+        let root = std::env::temp_dir().join(format!("magnetite-image-moves-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let notes = root.join("notes");
+        let mut st = AppState::new(crate::storage::Storage::new(root.clone()));
+        let ctx = egui::Context::default();
+        let bio = st.notes.create_dir("", "Bio").unwrap();
+        std::fs::create_dir_all(notes.join("Attachments")).unwrap();
+        std::fs::create_dir_all(notes.join("Bio/Cells.assets")).unwrap();
+        std::fs::write(notes.join("Attachments/cell.png"), crate::notes::images::test_png(1)).unwrap();
+        std::fs::write(notes.join("Bio/Cells.assets/own.png"), crate::notes::images::test_png(2)).unwrap();
+        let outside = root.join("Elsewhere/far.png");
+        std::fs::create_dir_all(outside.parent().unwrap()).unwrap();
+        std::fs::write(&outside, crate::notes::images::test_png(3)).unwrap();
+        let far = links::absolute_link(&outside.canonicalize().unwrap()).unwrap();
+        let text = format!("Cells\n![cell](../Attachments/cell.png)\n![own](Cells.assets/own.png)\n![far](<{far}>)\nEnd");
+        st.notes.write("Bio/Cells.md", &text).unwrap();
+        st.notes.scan();
+        assert!(st.open_note("Bio/Cells.md"));
+        // The image folder and the shared folder are not notes-tree folders.
+        assert!(st.notes.entries.iter().all(|e| !e.rel.ends_with(".assets") && e.rel != "Attachments"), "{:?}", st.notes.entries);
+        let end = text.chars().count();
+        editor::jump_to(&mut st.editor, end);
+
+        // Moved deeper: the shared folder is one more level up, its own
+        // folder goes with it, the outside file stays as it is.
+        let lab = st.notes.create_dir(&bio, "Lab").unwrap();
+        move_item(&mut st, "Bio/Cells.md", &lab);
+        let moved = text.replace("../Attachments/", "../../Attachments/");
+        let n = st.open_note.as_ref().unwrap();
+        assert_eq!((n.rel.as_str(), n.text.as_str()), ("Bio/Lab/Cells.md", moved.as_str()));
+        assert!(!n.is_dirty(), "the open text is what is on disk");
+        assert_eq!(std::fs::read_to_string(notes.join("Bio/Lab/Cells.md")).unwrap(), moved);
+        assert!(notes.join("Bio/Lab/Cells.assets/own.png").is_file() && !notes.join("Bio/Cells.assets").exists());
+        assert_eq!(st.editor.selection(), end + 3..end + 3, "the caret stays on the same character");
+
+        // Renamed: its folder takes the new name and the link follows.
+        st.notes_ui.rename = Some(Rename { rel: "Bio/Lab/Cells.md".into(), buf: "Cell biology".into(), orig: "Cells".into(), focus: false });
+        commit_rename(&mut st);
+        let renamed = moved.replace("Cells.assets/", "<Cell biology.assets/").replace("own.png)", "own.png>)");
+        assert_eq!(st.open_note.as_ref().unwrap().text, renamed);
+        assert!(notes.join("Bio/Lab/Cell biology.assets/own.png").is_file());
+
+        // Trash and restore: its pictures go and come back with it.
+        st.open_note = None;
+        let trashed = st.notes.trash("Bio/Lab/Cell biology.md").unwrap();
+        assert!(!notes.join("Bio/Lab/Cell biology.assets").exists());
+        restore(&mut st, trashed.rsplit('/').next().unwrap());
+        assert_eq!(st.open_note.as_ref().unwrap().rel, "Bio/Lab/Cell biology.md");
+        assert!(notes.join("Bio/Lab/Cell biology.assets/own.png").is_file());
+        assert_eq!(st.open_note.as_ref().unwrap().text, renamed);
+
+        // The outside picture moves away; the copy found for it is kept
+        // with the note and the link points there.
+        let found = root.join("Downloads/far.png");
+        std::fs::create_dir_all(found.parent().unwrap()).unwrap();
+        std::fs::rename(&outside, &found).unwrap();
+        let dest = format!("<{far}>");
+        let near = renamed.find("![far]").unwrap();
+        let relink = crate::notes::images::view::Relink { dest: dest.clone(), near };
+        image_request(&ctx, &mut st, Request::Use(relink.clone(), found.clone()));
+        finish_images(&mut st, &ctx);
+        assert_eq!(editor::pending_relinks(&st.editor), [(relink, "<Cell biology.assets/far.png>".to_owned())]);
+        assert!(notes.join("Bio/Lab/Cell biology.assets/far.png").is_file());
+
+        // Programs and scripts named by a note are never opened.
+        std::fs::write(root.join("run.command"), "echo hi").unwrap();
+        image_request(&ctx, &mut st, Request::Open(root.join("run.command")));
+        assert!(st.notes_ui.children.is_empty());
         std::fs::remove_dir_all(root).unwrap();
     }
 }

@@ -591,6 +591,15 @@ pub fn sanitize_settings(mut s: Settings) -> Settings {
     s.calendar_day_start = s.calendar_day_start.min(23);
     s.calendar_event_minutes = s.calendar_event_minutes.clamp(5, 24 * 60);
     s.calendar_alert_min = s.calendar_alert_min.map(|m| m.min(7 * 24 * 60));
+    s.image_width = s.image_width.clamp(*crate::model::IMAGE_WIDTH_PCT.start(), *crate::model::IMAGE_WIDTH_PCT.end());
+    if !crate::model::IMAGE_MAX_HEIGHT.contains(&s.image_max_height) || !s.image_max_height.is_finite() {
+        s.image_max_height = d.image_max_height;
+    }
+    // A hand-edited folder that can't be a notebook-relative path falls back.
+    match crate::notes::images::clean_folder(&s.image_folder) {
+        Some(folder) => s.image_folder = folder,
+        None => s.image_folder = d.image_folder.clone(),
+    }
     if !s.tasks_section && !s.notes_section && !s.calendar_section {
         // A hand-edited file can't leave the window empty.
         s.tasks_section = true;

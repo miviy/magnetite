@@ -53,6 +53,14 @@ pub struct NoteStore {
     /// A version history problem during a save or file operation that
     /// otherwise succeeded, for the app to report.
     pub history_warning: Option<String>,
+    /// Likewise for a note's images (its image folder or links).
+    pub image_warning: Option<String>,
+    /// The shared image folder (Settings), hidden from the tree while it
+    /// holds only images.
+    pub image_folder: String,
+    /// Image links rewritten in note files by the last move (see
+    /// [`crate::notes::images::attach::LinkRewrite`]).
+    pub link_rewrites: Vec<crate::notes::images::attach::LinkRewrite>,
 }
 
 /// A note currently open in the editor.
@@ -130,7 +138,15 @@ pub fn sanitize_component(name: &str) -> Option<String> {
 
 impl NoteStore {
     pub fn new(root: PathBuf) -> Self {
-        Self { root, entries: Vec::new(), last_scan: None, history_warning: None }
+        Self {
+            root,
+            entries: Vec::new(),
+            last_scan: None,
+            history_warning: None,
+            image_warning: None,
+            image_folder: crate::model::DEFAULT_IMAGE_FOLDER.to_owned(),
+            link_rewrites: Vec::new(),
+        }
     }
 
     /// Convert a relative `/` path to an absolute path, rejecting anything
@@ -164,7 +180,7 @@ impl NoteStore {
     pub fn scan(&mut self) {
         let mut out = Vec::new();
         let _ = fs::create_dir_all(&self.root);
-        scan_dir(&self.root, "", 0, &mut out);
+        scan_dir(&self.root, "", 0, &self.image_folder, &mut out);
         self.entries = out;
         self.last_scan = Some(Instant::now());
     }
@@ -185,6 +201,7 @@ impl NoteStore {
     /// Create a folder (notebook when `parent` is empty). Returns its rel path.
     pub fn create_dir(&mut self, parent: &str, name: &str) -> io::Result<String> {
         let name = sanitize_component(name).ok_or_else(|| io::Error::other("Please enter a name"))?;
+        self.check_folder_name(parent, &name)?;
         let rel = self.unique_rel(parent, &name, None)?;
         fs::create_dir_all(self.abs(&rel)?)?;
         self.scan();
@@ -199,6 +216,17 @@ impl NoteStore {
         atomic_write(&self.abs(&rel)?, content.as_bytes())?;
         self.scan();
         Ok(rel)
+    }
+
+    /// Refuse a folder name that would be taken for a note's image folder
+    /// (and so hidden from the tree).
+    fn check_folder_name(&self, parent: &str, name: &str) -> io::Result<()> {
+        let Some(stem) = name.strip_suffix(crate::notes::images::ASSETS_SUFFIX) else { return Ok(()) };
+        let note = if parent.is_empty() { format!("{stem}.{NOTE_EXT}") } else { format!("{parent}/{stem}.{NOTE_EXT}") };
+        if self.exists(&note) {
+            return Err(io::Error::other(format!("\u{201c}{name}\u{201d} is the name of the image folder of the note \u{201c}{stem}\u{201d}")));
+        }
+        Ok(())
     }
 
     /// First free `parent/name[ N][.ext]`.
@@ -353,6 +381,9 @@ impl NoteStore {
         let is_dir = src.is_dir();
         let name = sanitize_component(new_name).ok_or_else(|| io::Error::other("Please enter a name"))?;
         let parent = parent_rel(rel);
+        if is_dir {
+            self.check_folder_name(parent, &name)?;
+        }
         let file = if is_dir { name } else { format!("{name}.{NOTE_EXT}") };
         let new_rel = if parent.is_empty() { file } else { format!("{parent}/{file}") };
         if new_rel == rel {
@@ -378,8 +409,11 @@ impl NoteStore {
         } else {
             rename_no_replace(&src, &dst).map_err(|e| if e.kind() == io::ErrorKind::AlreadyExists { taken() } else { e })?;
         }
-        if !is_dir {
+        if is_dir {
+            self.follow_images_in_folder(rel, &new_rel);
+        } else {
             self.follow_history(rel, &new_rel);
+            self.follow_images(rel, &new_rel, Some(rel));
         }
         self.scan();
         Ok(new_rel)
@@ -439,8 +473,11 @@ impl NoteStore {
                 e
             }
         })?;
-        if !is_dir {
+        if is_dir {
+            self.follow_images_in_folder(rel, &new_rel);
+        } else {
             self.follow_history(rel, &new_rel);
+            self.follow_images(rel, &new_rel, Some(rel));
         }
         self.scan();
         Ok(new_rel)
@@ -482,6 +519,8 @@ impl NoteStore {
                     let trashed = format!("{TRASH_DIR}/{name}");
                     if !meta.is_dir() {
                         self.follow_history(rel, &trashed);
+                        // Its links keep the paths they had; restoring puts it back there.
+                        self.follow_images(rel, &trashed, None);
                     }
                     self.scan();
                     return Ok(trashed);
@@ -519,11 +558,13 @@ impl NoteStore {
     pub fn trash_items(&self) -> Vec<(String, String)> {
         let Ok(trash_root) = self.abs(TRASH_DIR) else { return Vec::new() };
         let Ok(rd) = fs::read_dir(&trash_root) else { return Vec::new() };
-        let mut v: Vec<(String, String)> = rd
-            .filter_map(|e| e.ok())
-            .filter_map(|e| {
-                let name = e.file_name().to_string_lossy().into_owned();
-                if name.starts_with('.') {
+        let names: Vec<String> = rd.filter_map(|e| e.ok()).map(|e| e.file_name().to_string_lossy().into_owned()).collect();
+        let mut v: Vec<(String, String)> = names
+            .iter()
+            .filter_map(|name| {
+                let name = name.clone();
+                // A trashed note's image folder travels with it, not as an item.
+                if name.starts_with('.') || is_assets_of(&name, &names) {
                     return None;
                 }
                 let origin = fs::read_to_string(trash_root.join(format!(".{name}.origin")))
@@ -564,7 +605,9 @@ impl NoteStore {
         rename_no_replace(&src, &self.abs(&rel)?)?;
         let _ = fs::remove_file(origin_file);
         if !is_dir {
-            self.follow_history(&format!("{TRASH_DIR}/{trash_name}"), &rel);
+            let trashed = format!("{TRASH_DIR}/{trash_name}");
+            self.follow_history(&trashed, &rel);
+            self.follow_images(&trashed, &rel, Some(&origin));
         }
         self.scan();
         Ok(rel)
@@ -612,6 +655,9 @@ impl NoteStore {
             if !meta.is_dir() {
                 if let Err(e) = self.clear_history(&format!("{TRASH_DIR}/{name}")) {
                     self.history_warning = Some(format!("Could not delete the version history of a deleted note: {e}"));
+                }
+                if let Err(e) = self.delete_assets(&format!("{TRASH_DIR}/{name}")) {
+                    self.image_warning = Some(format!("Could not delete the images of a deleted note: {e}"));
                 }
             }
             n += 1;
@@ -686,7 +732,33 @@ pub(crate) fn display_name(s: &str) -> std::borrow::Cow<'_, str> {
     icu_normalizer::ComposingNormalizer::new_nfc().normalize(s)
 }
 
-fn scan_dir(dir: &Path, rel_prefix: &str, depth: usize, out: &mut Vec<NoteEntry>) {
+/// `name` is the image folder of a note listed in `names` (`X.assets` beside `X.md`).
+fn is_assets_of(name: &str, names: &[String]) -> bool {
+    let Some(stem) = name.strip_suffix(crate::notes::images::ASSETS_SUFFIX).filter(|s| !s.is_empty()) else { return false };
+    names.iter().any(|n| n.len() == stem.len() + 3 && n.starts_with(stem) && n[stem.len()..].eq_ignore_ascii_case(".md"))
+}
+
+/// A folder that holds files only, no notes and no folders: one Magnetite
+/// keeps images in, so the tree leaves it out.
+fn only_files(dir: &Path) -> bool {
+    let Ok(rd) = fs::read_dir(dir) else { return false };
+    for e in rd.filter_map(|e| e.ok()) {
+        let name = e.file_name();
+        let name = name.to_string_lossy();
+        if name.starts_with('.') {
+            continue;
+        }
+        match e.file_type() {
+            Ok(ft) if ft.is_dir() => return false,
+            Ok(ft) if ft.is_file() && name.to_ascii_lowercase().ends_with(".md") => return false,
+            Err(_) => return false,
+            _ => {}
+        }
+    }
+    true
+}
+
+fn scan_dir(dir: &Path, rel_prefix: &str, depth: usize, image_folder: &str, out: &mut Vec<NoteEntry>) {
     if depth > MAX_DEPTH {
         return;
     }
@@ -709,10 +781,16 @@ fn scan_dir(dir: &Path, rel_prefix: &str, depth: usize, out: &mut Vec<NoteEntry>
     let key = |s: &String| s.to_lowercase();
     dirs.sort_by_key(|d| key(&d.0));
     notes.sort_by_key(|n| key(&n.0));
+    let note_names: Vec<String> = notes.iter().map(|n| n.0.clone()).collect();
     for (name, mtime) in dirs {
         let rel = if rel_prefix.is_empty() { name.clone() } else { format!("{rel_prefix}/{name}") };
+        // Image folders (a note's own, or the shared one) stay out of the
+        // tree while they hold only files.
+        if (is_assets_of(&name, &note_names) || rel == image_folder) && only_files(&dir.join(&name)) {
+            continue;
+        }
         out.push(NoteEntry { rel: rel.clone(), name: display_name(&name).into_owned(), is_dir: true, depth, modified: mtime });
-        scan_dir(&dir.join(&name), &rel, depth + 1, out);
+        scan_dir(&dir.join(&name), &rel, depth + 1, image_folder, out);
     }
     for (name, mtime) in notes {
         let rel = if rel_prefix.is_empty() { name.clone() } else { format!("{rel_prefix}/{name}") };

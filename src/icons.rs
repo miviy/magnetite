@@ -68,6 +68,8 @@ pub enum Icon {
     Divider,
     ArrowUp,
     ArrowDown,
+    /// A picture in a note.
+    Image,
 }
 
 /// Paint `icon` centred on `center` at the standard 14-point size.
@@ -446,6 +448,16 @@ fn shapes(painter: &Painter, center: Pos2, icon: Icon, color: Color32) -> Vec<Sh
             for y in [r.top() + 2.5, r.bottom() - 2.5] {
                 out.push(Shape::line_segment([pos2(r.left() + 3.0, y), pos2(r.right() - 3.0, y)], Stroke::new(1.0, color.gamma_multiply(0.45))));
             }
+        }
+        Icon::Image => {
+            let frame = Rect::from_min_max(pos2(r.left() + 0.6, r.top() + 1.8), pos2(r.right() - 0.6, r.bottom() - 1.8));
+            out.push(Shape::rect_stroke(frame, 1.5, fine, StrokeKind::Inside));
+            let base = frame.bottom() - 1.8;
+            out.push(Shape::line(
+                vec![pos2(frame.left() + 1.6, base), pos2(c.x - 1.4, c.y - 0.4), pos2(c.x + 1.0, base - 2.0), pos2(c.x + 2.6, base - 3.4), pos2(frame.right() - 1.6, base)],
+                fine,
+            ));
+            out.push(Shape::circle_filled(pos2(frame.right() - 3.2, frame.top() + 3.0), 1.1, color));
         }
         Icon::ArrowUp | Icon::ArrowDown => {
             let dir = if icon == Icon::ArrowUp { -1.0 } else { 1.0 };

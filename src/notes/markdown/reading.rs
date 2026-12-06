@@ -1,6 +1,13 @@
 //! Read-only rendering with live checkboxes and explicitly activated links.
-use super::{classify, fenced_line, inline, Block, Ink, List, Style};
-use eframe::egui::{self, text::LayoutJob, Align, CursorIcon, Label, Layout, Response, Sense};
+use std::ops::Range;
+
+use super::{classify, fenced_line, inline, Block, Face, Ink, List, Span, Style};
+use crate::model::ImageDisplay;
+use crate::notes::images::{
+    links,
+    view::{self, Embed, Pictures, Request},
+};
+use eframe::egui::{self, text::LayoutJob, Align, CursorIcon, Label, Layout, Sense};
 
 #[derive(Default)]
 pub(crate) struct ResponseData {
@@ -8,32 +15,76 @@ pub(crate) struct ResponseData {
     pub link: Option<String>,
 }
 
-fn paragraph(
-    ui: &mut egui::Ui,
-    text: &str,
-    kind: Block,
-    style: Style,
-    result: &mut ResponseData,
-) -> Response {
-    paragraph_with(ui, text, kind, style, result, false)
+fn paragraph(ui: &mut egui::Ui, text: &str, kind: Block, style: Style, out: &mut Out<'_, '_>) {
+    paragraph_with(ui, text, kind, style, out, false);
+}
+
+/// Where a link in the reading view goes.
+#[derive(Clone, Copy)]
+enum Target<'a> {
+    Url(&'a str),
+    /// The image at this index of the paragraph's images.
+    Image(usize),
+}
+
+/// What rendering collects, and what drawing images needs.
+pub(crate) struct Out<'r, 'p> {
+    data: ResponseData,
+    pics: Option<&'r mut Pictures<'p>>,
+    /// The whole note: an image is found by where its text is in it.
+    note: &'r str,
+    /// In a table, images are links, so each cell stays one line.
+    table: bool,
+}
+
+/// An image link's text: its alt text without a width, or its file name.
+fn image_label(alt: &str, embed: &Embed) -> String {
+    let (alt, _) = links::split_alt(alt);
+    let alt = unescape(alt.trim());
+    if !alt.is_empty() {
+        return alt.into_owned();
+    }
+    match embed.file.as_deref().and_then(|f| f.file_name()) {
+        Some(name) => name.to_string_lossy().into_owned(),
+        None => "image".to_owned(),
+    }
 }
 
 /// `strong` sets the whole paragraph in bold (table headers), keeping code
 /// spans monospace.
-fn paragraph_with(
-    ui: &mut egui::Ui,
-    text: &str,
-    kind: Block,
-    style: Style,
-    result: &mut ResponseData,
-    strong: bool,
-) -> Response {
+fn paragraph_with(ui: &mut egui::Ui, text: &str, kind: Block, style: Style, out: &mut Out<'_, '_>, strong: bool) {
+    let display = out.pics.as_ref().map(|p| p.look.display);
+    let inline_images = display == Some(ImageDisplay::Inline) && !out.table && !matches!(kind, Block::Heading(_));
     let mut job = LayoutJob::default();
     let mut links = Vec::new();
+    let mut images: Vec<Embed> = Vec::new();
+    let mut shown_inline: Vec<Embed> = Vec::new();
     let mut char_pos = 0;
-    inline(text, |span| {
+    let note = out.note;
+    let pics = out.pics.as_deref();
+    inline(text, |mut span| {
         if span.ink == Ink::Marker {
             return;
+        }
+        if let Ink::Image(dest) = span.ink {
+            match pics.and_then(|p| view::embed_in(note, span.text, dest, p.root, p.note)) {
+                Some(e) if inline_images && e.file.is_some() => {
+                    // Drawn below the text instead of its alt text.
+                    shown_inline.push(e);
+                    return;
+                }
+                Some(e) => {
+                    let label = image_label(span.text, &e);
+                    let end = char_pos + label.chars().count();
+                    links.push((char_pos..end, Target::Image(images.len())));
+                    images.push(e);
+                    let link = Span { ink: Ink::Link(dest), face: Face { code: false, ..span.face }, ..span };
+                    job.append(&label, 0.0, style.format(kind, link));
+                    char_pos = end;
+                    return;
+                }
+                None => {}
+            }
         }
         // A link label keeps its backslash escapes in the source ("\\["):
         // show the characters they stand for.
@@ -43,7 +94,10 @@ fn paragraph_with(
         };
         let end = char_pos + shown.chars().count();
         if let Ink::Link(url) = span.ink {
-            links.push((char_pos..end, url));
+            links.push((char_pos..end, Target::Url(url)));
+        }
+        if let Ink::Image(_) = span.ink {
+            span.face.code = true;
         }
         let mut format = style.format(kind, span);
         if strong && !span.face.code {
@@ -52,9 +106,35 @@ fn paragraph_with(
         job.append(&shown, 0.0, format);
         char_pos = end;
     });
+    // A line of only images shows no empty line of text above them.
+    let only_images = job.text.trim().is_empty() && !shown_inline.is_empty();
+    if !only_images {
+        linked_label(ui, job, &links, &images, style, out);
+    }
+    if let (false, Some(pics)) = (shown_inline.is_empty(), out.pics.as_deref_mut()) {
+        view::row(ui, &shown_inline, note, pics);
+    }
+}
+
+/// Follow a link: open an image's file, or hand the address on.
+fn follow(target: Target<'_>, images: &[Embed], out: &mut Out<'_, '_>) {
+    match target {
+        Target::Url(url) => out.data.link = Some(url.to_owned()),
+        Target::Image(i) => {
+            let Some(e) = images.get(i) else { return };
+            match (&e.file, out.pics.as_deref_mut()) {
+                (Some(file), Some(pics)) => pics.out.push(Request::Open(file.clone())),
+                _ => out.data.link = view::link_text(e, out.note),
+            }
+        }
+    }
+}
+
+fn linked_label(ui: &mut egui::Ui, mut job: LayoutJob, links: &[(Range<usize>, Target<'_>)], images: &[Embed], style: Style, out: &mut Out<'_, '_>) {
     job.wrap.max_width = ui.available_width().max(1.0);
     if links.is_empty() {
-        return ui.add(Label::new(job).wrap());
+        ui.add(Label::new(job).wrap());
+        return;
     }
     let (pos, galley, response) = Label::new(job)
         .wrap()
@@ -64,8 +144,8 @@ fn paragraph_with(
     // position: open its only link, or list its links as focusable buttons.
     let chooser = response.id.with("links");
     if response.clicked() && response.interact_pointer_pos().is_none() {
-        if let [(_, url)] = links.as_slice() {
-            result.link = Some((*url).to_owned());
+        if let [(_, target)] = links {
+            follow(*target, images, out);
         } else {
             let open = !ui.data(|d| d.get_temp::<bool>(chooser).unwrap_or(false));
             ui.data_mut(|d| d.insert_temp(chooser, open));
@@ -76,30 +156,46 @@ fn paragraph_with(
     let link_at = |p: egui::Pos2| {
         glyph_at(&galley, (p - pos).to_pos2()).and_then(|index| links.iter().find(|(r, _)| r.contains(&index)))
     };
-    if let Some((_, url)) = response.hover_pos().and_then(link_at) {
+    if let Some((_, target)) = response.hover_pos().and_then(link_at) {
         ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
-        response.clone().on_hover_text(*url);
+        match *target {
+            Target::Url(url) => {
+                response.clone().on_hover_text(url);
+            }
+            Target::Image(i) => {
+                if let (Some(e), Some(pics)) = (images.get(i), out.pics.as_deref_mut()) {
+                    if pics.look.display == ImageDisplay::OnHover {
+                        response.clone().on_hover_ui_at_pointer(|ui| view::preview(ui, e, pics));
+                    } else if let Some(file) = &e.file {
+                        response.clone().on_hover_text(file.display().to_string());
+                    }
+                }
+            }
+        }
     }
     // Follow a link only for a pointer click on it, at the click's position.
     if response.clicked() {
-        if let Some((_, url)) = response.interact_pointer_pos().and_then(link_at) {
-            result.link = Some((*url).to_owned());
+        if let Some((_, target)) = response.interact_pointer_pos().and_then(link_at) {
+            follow(*target, images, out);
         }
     }
     ui.painter().galley(pos, galley.clone(), style.text);
     if links.len() > 1 && ui.data(|d| d.get_temp::<bool>(chooser).unwrap_or(false)) {
         ui.horizontal_wrapped(|ui| {
-            for (range, url) in &links {
+            for (range, target) in links {
                 let label: String = text_of(&galley, range.clone());
-                let b = ui.small_button(if label.trim().is_empty() { (*url).to_owned() } else { label });
-                if b.on_hover_text(*url).clicked() {
-                    result.link = Some((*url).to_owned());
+                let tip = match *target {
+                    Target::Url(url) => url.to_owned(),
+                    Target::Image(i) => images.get(i).and_then(|e| e.file.as_ref()).map(|f| f.display().to_string()).unwrap_or_default(),
+                };
+                let b = ui.small_button(if label.trim().is_empty() { tip.clone() } else { label });
+                if b.on_hover_text(tip).clicked() {
+                    follow(*target, images, out);
                     ui.data_mut(|d| d.remove::<bool>(chooser));
                 }
             }
         });
     }
-    response
 }
 
 /// The characters of `range` in a laid-out paragraph.
@@ -185,13 +281,16 @@ fn separator_row(line: &str) -> bool {
     })
 }
 
+/// `pics`: what showing the note's images needs; without it, images show
+/// as their alt text.
 pub(crate) fn render(
     ui: &mut egui::Ui,
     text: &str,
     style: Style,
     jump: Option<usize>,
+    pics: Option<&mut Pictures<'_>>,
 ) -> ResponseData {
-    let mut result = ResponseData::default();
+    let mut out = Out { data: ResponseData::default(), pics, note: text, table: false };
     let mut input = text.split_inclusive('\n').enumerate().peekable();
     let mut offset = 0;
     let mut fence = None;
@@ -253,7 +352,7 @@ pub(crate) fn render(
                             super::heading_title(body).unwrap_or(""),
                             b.kind,
                             style,
-                            &mut result,
+                            &mut out,
                         );
                     }
                     Block::Item(list, checked) => {
@@ -266,7 +365,7 @@ pub(crate) fn render(
                                 List::Task => {
                                     let mut value = checked;
                                     if ui.checkbox(&mut value, "").changed() {
-                                        result.toggle_task = Some(index);
+                                        out.data.toggle_task = Some(index);
                                     }
                                 }
                                 List::Quote => {
@@ -291,10 +390,10 @@ pub(crate) fn render(
                                         super::heading_title(title).unwrap_or(""),
                                         para.kind,
                                         style,
-                                        &mut result,
+                                        &mut out,
                                     );
                                 } else {
-                                    paragraph(ui, body, b.kind, style, &mut result);
+                                    paragraph(ui, body, b.kind, style, &mut out);
                                 }
                             });
                         });
@@ -307,11 +406,12 @@ pub(crate) fn render(
                                 && separator_row(s)
                                 && table_cells(s).count() == table_cells(line).count()
                         }) {
-                            paragraph(ui, line, Block::Plain, style, &mut result);
+                            paragraph(ui, line, Block::Plain, style, &mut out);
                             return;
                         }
                         let cols = table_cells(line).count();
                         let space = ui.available_width() / cols.max(1) as f32;
+                        out.table = true;
                         egui::Grid::new(("md-table", index))
                             .striped(true)
                             .min_col_width(0.0)
@@ -319,7 +419,7 @@ pub(crate) fn render(
                             .show(ui, |ui| {
                                 for cell in table_cells(line) {
                                     let cell = decode_pipes(cell.trim());
-                                    paragraph_with(ui, &cell, Block::Plain, style, &mut result, true);
+                                    paragraph_with(ui, &cell, Block::Plain, style, &mut out, true);
                                 }
                                 ui.end_row();
                                 if let Some((_, s)) = input.next() {
@@ -335,18 +435,19 @@ pub(crate) fn render(
                                             &decode_pipes(cell.trim()),
                                             Block::Plain,
                                             style,
-                                            &mut result,
+                                            &mut out,
                                         );
                                     }
                                     ui.end_row();
                                 }
                             });
+                        out.table = false;
                     }
                     Block::Plain if line.trim().is_empty() => {
                         ui.add_space(style.size * 0.4);
                     }
                     Block::Plain => {
-                        paragraph(ui, line, Block::Plain, style, &mut result);
+                        paragraph(ui, line, Block::Plain, style, &mut out);
                     }
                 }
             })
@@ -355,7 +456,7 @@ pub(crate) fn render(
             area.scroll_to_me(Some(Align::Center));
         }
     }
-    result
+    out.data
 }
 
 #[cfg(test)]

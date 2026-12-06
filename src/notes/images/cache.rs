@@ -1,0 +1,795 @@
+//! Decoded images for the notes on screen.
+//!
+//! The UI thread never reads an image file. A worker thread reads headers
+//! (size and orientation), decodes pictures straight to the size they are
+//! shown at, and uploads them as textures; it starts when there is work and
+//! exits after a quiet spell. The cache keeps only what was drawn recently,
+//! within a fixed memory budget, and notices when a file changes or appears.
+
+use std::collections::{HashMap, HashSet};
+use std::fs;
+use std::io::{BufReader, Read};
+use std::path::{Path, PathBuf};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender, TryRecvError};
+use std::time::{Duration, Instant, SystemTime};
+
+use eframe::egui::{self, TextureHandle, TextureOptions};
+use image::metadata::Orientation;
+
+use super::attach::{self, MAX_IMAGE_BYTES};
+
+/// Texture memory kept for images, in bytes (RGBA).
+const TEXTURE_BUDGET: usize = 128 * 1024 * 1024;
+/// A texture not drawn for this long is released.
+const TEXTURE_IDLE: Duration = Duration::from_secs(45);
+/// What is known about a file not drawn for this long is forgotten.
+const ENTRY_IDLE: Duration = Duration::from_secs(10 * 60);
+/// How often a file on screen is checked for changes (or for appearing).
+const RECHECK: Duration = Duration::from_secs(3);
+/// The worker exits after this long without work.
+const WORKER_IDLE: Duration = Duration::from_secs(20);
+/// Most jobs waiting for the worker at once; more wait for a later frame.
+const MAX_IN_FLIGHT: usize = 4;
+/// Largest picture side Magnetite decodes, in pixels.
+const MAX_SIDE: u32 = 20_000;
+/// Memory a decoder may use for one picture.
+const MAX_DECODE_BYTES: u64 = 512 * 1024 * 1024;
+
+/// What is known about an image file.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Probe {
+    /// Not looked at yet.
+    Pending,
+    /// A picture of this many pixels, as shown (after EXIF rotation).
+    Size([u32; 2]),
+    /// No file there.
+    Missing,
+    /// An image format Magnetite can't draw (SVG, HEIC, …).
+    Unsupported,
+    /// Can't be shown, and why.
+    Broken(String),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Stamp {
+    len: u64,
+    modified: Option<SystemTime>,
+}
+
+struct Entry {
+    probe: Probe,
+    stamp: Option<Stamp>,
+    /// When the file was last looked at (or a look was asked for).
+    checked: Option<Instant>,
+    probing: bool,
+    texture: Option<TextureHandle>,
+    /// The size the texture was decoded to fit, in pixels.
+    fit: [u32; 2],
+    decoding: bool,
+    decode_failed: Option<String>,
+    /// When the image was last laid out or drawn.
+    used: Instant,
+    /// When its texture was last drawn.
+    drawn: Instant,
+}
+
+impl Entry {
+    fn new(now: Instant) -> Self {
+        Self { probe: Probe::Pending, stamp: None, checked: None, probing: false, texture: None, fit: [0, 0], decoding: false, decode_failed: None, used: now, drawn: now }
+    }
+
+    fn texture_bytes(&self) -> usize {
+        self.texture.as_ref().map_or(0, |t| t.size()[0] * t.size()[1] * 4)
+    }
+}
+
+enum Job {
+    /// Read the header, unless the file is still `known`.
+    Probe { path: PathBuf, known: Option<Stamp> },
+    /// Decode the picture to fit inside `fit` pixels.
+    Decode { path: PathBuf, fit: [u32; 2] },
+}
+
+enum Done {
+    Probed { path: PathBuf, stamp: Option<Stamp>, probe: Probe },
+    /// The file is as it was: nothing to redo.
+    Unchanged { path: PathBuf },
+    Decoded { path: PathBuf, fit: [u32; 2], texture: Result<TextureHandle, String> },
+}
+
+struct Worker {
+    jobs: Sender<Job>,
+    done: Receiver<Done>,
+}
+
+/// Files with the same name as a missing image, found by a search.
+#[derive(Clone, Debug, Default)]
+pub struct Found {
+    pub searching: bool,
+    pub candidates: Vec<PathBuf>,
+}
+
+/// Decoded images and what is known about image files.
+#[derive(Default)]
+pub struct ImageCache {
+    entries: HashMap<PathBuf, Entry>,
+    worker: Option<Worker>,
+    in_flight: usize,
+    /// Bumped whenever a picture's size becomes known or changes, so laid
+    /// out text that reserves room for images knows to update.
+    generation: u64,
+    /// Missing files and where files of the same name were found.
+    found: HashMap<PathBuf, Found>,
+    search: Option<Receiver<HashMap<String, Vec<PathBuf>>>>,
+    /// Names searched for by the running search.
+    searching: HashSet<String>,
+}
+
+impl ImageCache {
+    /// Changes whenever a picture size becomes known.
+    pub fn generation(&self) -> u64 {
+        self.generation
+    }
+
+    /// Take finished work and release what hasn't been drawn lately. Call
+    /// once per frame before drawing images.
+    pub fn begin_frame(&mut self) {
+        let now = Instant::now();
+        self.receive();
+        self.receive_search();
+        self.entries.retain(|_, e| e.decoding || e.probing || now.duration_since(e.used) < ENTRY_IDLE);
+        for e in self.entries.values_mut() {
+            if e.texture.is_some() && now.duration_since(e.drawn) > TEXTURE_IDLE {
+                e.texture = None;
+                e.fit = [0, 0];
+            }
+        }
+        let mut total: usize = self.entries.values().map(Entry::texture_bytes).sum();
+        if total > TEXTURE_BUDGET {
+            // Least recently drawn first; anything drawn this second stays.
+            let mut order: Vec<(Instant, PathBuf)> =
+                self.entries.iter().filter(|(_, e)| e.texture.is_some()).map(|(p, e)| (e.drawn, p.clone())).collect();
+            order.sort();
+            for (used, path) in order {
+                if total <= TEXTURE_BUDGET || now.duration_since(used) < Duration::from_secs(1) {
+                    break;
+                }
+                if let Some(e) = self.entries.get_mut(&path) {
+                    total -= e.texture_bytes();
+                    e.texture = None;
+                    e.fit = [0, 0];
+                }
+            }
+        }
+        if self.found.len() > 256 {
+            self.found.clear();
+        }
+    }
+
+    /// What is known about `path`. Asks the worker to look when it hasn't, or
+    /// when it last did a while ago (files change and reappear).
+    pub fn probe(&mut self, ctx: &egui::Context, path: &Path) -> Probe {
+        let now = Instant::now();
+        let entry = self.entries.entry(path.to_path_buf()).or_insert_with(|| Entry::new(now));
+        entry.used = now;
+        let stale = entry.checked.is_none_or(|t| now.duration_since(t) > RECHECK);
+        if stale && !entry.probing && !entry.decoding && self.in_flight < MAX_IN_FLIGHT {
+            entry.probing = true;
+            entry.checked = Some(now);
+            let job = Job::Probe { path: path.to_path_buf(), known: entry.stamp };
+            self.send(ctx, job);
+        }
+        self.entries.get(path).map_or(Probe::Pending, |e| e.probe.clone())
+    }
+
+    /// The texture for `path`, decoded to fit `fit` pixels, if there is one
+    /// yet. A smaller texture is returned while a sharper one is decoded.
+    pub fn texture(&mut self, ctx: &egui::Context, path: &Path, fit: [u32; 2]) -> Option<&TextureHandle> {
+        let max_side = ctx.input(|i| i.max_texture_side).min(MAX_SIDE as usize) as u32;
+        let fit = [fit[0].clamp(1, max_side), fit[1].clamp(1, max_side)];
+        let now = Instant::now();
+        let in_flight = self.in_flight;
+        let entry = self.entries.get_mut(path)?;
+        entry.used = now;
+        entry.drawn = now;
+        let Probe::Size(size) = entry.probe else { return None };
+        // Decode again only for a clearly larger box the picture can fill.
+        let wanted = fitted(size, fit);
+        let have = fitted(size, entry.fit);
+        let sharper = entry.texture.is_none() || (wanted[0] > have[0] + have[0] / 4 && have[0] < size[0]);
+        if sharper && !entry.decoding && entry.decode_failed.is_none() && in_flight < MAX_IN_FLIGHT {
+            entry.decoding = true;
+            let bucket = [round_up(fit[0]).min(max_side), round_up(fit[1]).min(max_side)];
+            self.send(ctx, Job::Decode { path: path.to_path_buf(), fit: bucket });
+        }
+        self.entries.get(path)?.texture.as_ref()
+    }
+
+    /// Why the picture at `path` couldn't be decoded, if it couldn't.
+    pub fn decode_error(&self, path: &Path) -> Option<&str> {
+        self.entries.get(path)?.decode_failed.as_deref()
+    }
+
+    /// Look for files named like the missing `path` in the notes folder and
+    /// the usual places pictures come from. Searches run one at a time.
+    pub fn find(&mut self, ctx: &egui::Context, path: &Path, root: &Path) -> Found {
+        if let Some(f) = self.found.get(path) {
+            return f.clone();
+        }
+        let Some(name) = path.file_name().map(|n| n.to_string_lossy().to_lowercase()) else { return Found::default() };
+        if self.search.is_some() {
+            // Asked for again when the running search ends.
+            return Found { searching: true, candidates: Vec::new() };
+        }
+        let mut names: HashSet<String> = HashSet::new();
+        names.insert(name);
+        self.searching = names.clone();
+        let (tx, rx) = mpsc::channel();
+        let roots = search_roots(root);
+        let ctx = ctx.clone();
+        let spawned = std::thread::Builder::new().name("magnetite-find-image".into()).spawn(move || {
+            let _ = tx.send(search(&roots, &names));
+            ctx.request_repaint();
+        });
+        if spawned.is_ok() {
+            self.search = Some(rx);
+            self.found.insert(path.to_path_buf(), Found { searching: true, candidates: Vec::new() });
+        } else {
+            self.found.insert(path.to_path_buf(), Found::default());
+        }
+        Found { searching: spawned.is_ok(), candidates: Vec::new() }
+    }
+
+    /// What a search for the missing `path` found, if one was asked for.
+    pub fn found(&self, path: &Path) -> Option<&Found> {
+        self.found.get(path)
+    }
+
+    /// Forget a search result, so the next `find` looks again.
+    pub fn forget_found(&mut self, path: &Path) {
+        if !self.found.get(path).is_some_and(|f| f.searching) {
+            self.found.remove(path);
+        }
+    }
+
+    /// Look at `path` again on the next frame (it was just written or moved).
+    pub fn refresh(&mut self, path: &Path) {
+        if let Some(e) = self.entries.get_mut(path) {
+            e.checked = None;
+        }
+        self.found.remove(path);
+    }
+
+    fn send(&mut self, ctx: &egui::Context, job: Job) {
+        let job = match &self.worker {
+            Some(w) => match w.jobs.send(job) {
+                Ok(()) => {
+                    self.in_flight += 1;
+                    return;
+                }
+                // The worker exited after a quiet spell: start another.
+                Err(mpsc::SendError(job)) => job,
+            },
+            None => job,
+        };
+        let (jobs_tx, jobs_rx) = mpsc::channel();
+        let (done_tx, done_rx) = mpsc::channel();
+        let ctx2 = ctx.clone();
+        let spawned = std::thread::Builder::new().name("magnetite-images".into()).spawn(move || worker(jobs_rx, done_tx, ctx2));
+        if spawned.is_err() {
+            self.worker = None;
+            self.fail(job, "Magnetite couldn't start loading images");
+            return;
+        }
+        let _ = jobs_tx.send(job);
+        self.worker = Some(Worker { jobs: jobs_tx, done: done_rx });
+        self.in_flight += 1;
+    }
+
+    fn fail(&mut self, job: Job, why: &str) {
+        let path = match job {
+            Job::Probe { path, .. } | Job::Decode { path, .. } => path,
+        };
+        if let Some(e) = self.entries.get_mut(&path) {
+            e.probing = false;
+            e.decoding = false;
+            e.probe = Probe::Broken(why.to_owned());
+        }
+    }
+
+    fn receive(&mut self) {
+        loop {
+            let done = match self.worker.as_ref().map(|w| w.done.try_recv()) {
+                Some(Ok(done)) => done,
+                Some(Err(TryRecvError::Disconnected)) => {
+                    // It exited after a quiet spell; a job sent just as it
+                    // did is lost, so anything still waiting is asked again.
+                    self.worker = None;
+                    self.in_flight = 0;
+                    for e in self.entries.values_mut() {
+                        if e.probing {
+                            e.checked = None;
+                        }
+                        e.probing = false;
+                        e.decoding = false;
+                    }
+                    break;
+                }
+                Some(Err(TryRecvError::Empty)) | None => break,
+            };
+            self.in_flight = self.in_flight.saturating_sub(1);
+            match done {
+                Done::Unchanged { path } => {
+                    if let Some(e) = self.entries.get_mut(&path) {
+                        e.probing = false;
+                    }
+                }
+                Done::Probed { path, stamp, probe } => {
+                    let Some(e) = self.entries.get_mut(&path) else { continue };
+                    e.probing = false;
+                    if e.probe != probe || e.stamp != stamp {
+                        // A different file now: everything decoded from the old one goes.
+                        if e.stamp != stamp {
+                            e.texture = None;
+                            e.fit = [0, 0];
+                            e.decode_failed = None;
+                        }
+                        e.probe = probe;
+                        e.stamp = stamp;
+                        self.generation = self.generation.wrapping_add(1);
+                        if !matches!(e.probe, Probe::Missing) {
+                            self.found.remove(&path);
+                        }
+                    }
+                }
+                Done::Decoded { path, fit, texture } => {
+                    let Some(e) = self.entries.get_mut(&path) else { continue };
+                    e.decoding = false;
+                    match texture {
+                        Ok(t) => {
+                            e.texture = Some(t);
+                            e.fit = fit;
+                            e.decode_failed = None;
+                        }
+                        Err(why) => e.decode_failed = Some(why),
+                    }
+                }
+            }
+        }
+    }
+
+    fn receive_search(&mut self) {
+        let Some(rx) = self.search.as_ref() else { return };
+        let result = match rx.try_recv() {
+            Ok(result) => result,
+            Err(TryRecvError::Empty) => return,
+            Err(TryRecvError::Disconnected) => HashMap::new(),
+        };
+        self.search = None;
+        // Cards listing what was found change height.
+        self.generation = self.generation.wrapping_add(1);
+        let names = std::mem::take(&mut self.searching);
+        // Results for every waiting path searched for; others search next.
+        self.found.retain(|path, f| {
+            if !f.searching {
+                return true;
+            }
+            let Some(name) = path.file_name().map(|n| n.to_string_lossy().to_lowercase()) else { return false };
+            if !names.contains(&name) {
+                return false;
+            }
+            f.searching = false;
+            f.candidates = result.get(&name).cloned().unwrap_or_default();
+            true
+        });
+    }
+}
+
+/// `size` scaled down (never up) to fit inside `fit`.
+pub fn fitted(size: [u32; 2], fit: [u32; 2]) -> [u32; 2] {
+    if size[0] == 0 || size[1] == 0 {
+        return [0, 0];
+    }
+    let scale = (fit[0] as f64 / size[0] as f64).min(fit[1] as f64 / size[1] as f64).min(1.0);
+    [((size[0] as f64 * scale).round() as u32).max(1), ((size[1] as f64 * scale).round() as u32).max(1)]
+}
+
+/// Requested sizes in steps of 256 pixels, so resizing the window a little
+/// never decodes a picture again.
+fn round_up(px: u32) -> u32 {
+    px.div_ceil(256).max(1) * 256
+}
+
+fn worker(jobs: Receiver<Job>, done: Sender<Done>, ctx: egui::Context) {
+    loop {
+        let job = match jobs.recv_timeout(WORKER_IDLE) {
+            Ok(job) => job,
+            Err(RecvTimeoutError::Timeout) => {
+                // Let the UI see this worker is gone, in case a job was sent
+                // just now and has to be asked again.
+                drop(done);
+                ctx.request_repaint();
+                return;
+            }
+            Err(RecvTimeoutError::Disconnected) => return,
+        };
+        let answer = match job {
+            Job::Probe { path, known } => {
+                // Only the file's size and time are read for a file seen before.
+                let same = known.is_some() && fs::metadata(&path).is_ok_and(|m| m.is_file() && Some(stamp_of(&m)) == known);
+                if same {
+                    Done::Unchanged { path }
+                } else {
+                    let (stamp, probe) = read_header(&path);
+                    Done::Probed { path, stamp, probe }
+                }
+            }
+            Job::Decode { path, fit } => Done::Decoded { texture: decode_texture(&ctx, &path, fit), path, fit },
+        };
+        // A file that is as it was needs no new frame; the answer is taken
+        // with the next one.
+        let news = !matches!(answer, Done::Unchanged { .. });
+        if done.send(answer).is_err() {
+            return;
+        }
+        if news {
+            ctx.request_repaint();
+        }
+    }
+}
+
+fn stamp_of(meta: &fs::Metadata) -> Stamp {
+    Stamp { len: meta.len(), modified: meta.modified().ok() }
+}
+
+/// Size and orientation from the file's header.
+fn read_header(path: &Path) -> (Option<Stamp>, Probe) {
+    let meta = match fs::metadata(path) {
+        Ok(meta) => meta,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return (None, Probe::Missing),
+        Err(e) => return (None, Probe::Broken(format!("Can't read it: {e}"))),
+    };
+    // Never open a pipe or device: only ordinary files.
+    if !meta.is_file() {
+        return (None, Probe::Broken("It isn't a file".into()));
+    }
+    let stamp = Some(stamp_of(&meta));
+    if meta.len() > MAX_IMAGE_BYTES {
+        return (stamp, Probe::Broken(format!("It is larger than {} MB", MAX_IMAGE_BYTES / (1024 * 1024))));
+    }
+    match attach::sniff(path) {
+        Ok(Some(attach::Kind::Picture(image::ImageFormat::Jpeg))) => {
+            // The JPEG decoder reads the whole file to report a size; the
+            // markers before the picture data are enough.
+            if let Some(size) = fs::File::open(path).ok().and_then(|f| jpeg_size(BufReader::new(f))) {
+                return (stamp, checked_size(size));
+            }
+        }
+        Ok(Some(attach::Kind::Picture(_))) => {}
+        Ok(Some(attach::Kind::Other)) => return (stamp, Probe::Unsupported),
+        Ok(None) => return (stamp, Probe::Broken(format!("It isn't an image Magnetite can show ({})", attach::SHOWN_FORMATS))),
+        Err(e) => return (stamp, Probe::Broken(format!("Can't read it: {e}"))),
+    }
+    let result = (|| -> image::ImageResult<[u32; 2]> {
+        use image::ImageDecoder;
+        let mut decoder = reader(path)?.into_decoder()?;
+        let (w, h) = decoder.dimensions();
+        let rotated = matches!(
+            decoder.orientation().unwrap_or(Orientation::NoTransforms),
+            Orientation::Rotate90 | Orientation::Rotate270 | Orientation::Rotate90FlipH | Orientation::Rotate270FlipH
+        );
+        Ok(if rotated { [h, w] } else { [w, h] })
+    })();
+    match result {
+        Ok(size) => (stamp, checked_size(size)),
+        Err(e) => (stamp, Probe::Broken(describe(&e))),
+    }
+}
+
+fn checked_size([w, h]: [u32; 2]) -> Probe {
+    if w == 0 || h == 0 {
+        Probe::Broken("The image is empty".into())
+    } else if w > MAX_SIDE || h > MAX_SIDE {
+        Probe::Broken("The image is too large to show".into())
+    } else {
+        Probe::Size([w, h])
+    }
+}
+
+/// A JPEG's size as shown (EXIF rotation applied), from the markers before
+/// the picture data. At most 1 MiB is read; `None` leaves it to the decoder.
+fn jpeg_size(r: impl Read) -> Option<[u32; 2]> {
+    let mut r = r.take(1024 * 1024);
+    let byte = |r: &mut dyn Read| -> Option<u8> {
+        let mut b = [0u8];
+        r.read_exact(&mut b).ok().map(|()| b[0])
+    };
+    if byte(&mut r)? != 0xFF || byte(&mut r)? != 0xD8 {
+        return None;
+    }
+    let mut quarter_turn = false;
+    loop {
+        if byte(&mut r)? != 0xFF {
+            return None;
+        }
+        let mut marker = byte(&mut r)?;
+        while marker == 0xFF {
+            marker = byte(&mut r)?;
+        }
+        match marker {
+            // Markers without a length.
+            0x01 | 0xD0..=0xD7 => continue,
+            // The picture data or the end came before a frame header.
+            0xD9 | 0xDA => return None,
+            _ => {}
+        }
+        let len = u16::from_be_bytes([byte(&mut r)?, byte(&mut r)?]) as usize;
+        let body = len.checked_sub(2)?;
+        let frame = matches!(marker, 0xC0..=0xCF) && !matches!(marker, 0xC4 | 0xC8 | 0xCC);
+        if frame {
+            let mut head = [0u8; 5];
+            r.read_exact(&mut head).ok()?;
+            let h = u32::from(u16::from_be_bytes([head[1], head[2]]));
+            let w = u32::from(u16::from_be_bytes([head[3], head[4]]));
+            // A height of 0 is given later in the file: let the decoder do it.
+            if w == 0 || h == 0 {
+                return None;
+            }
+            return Some(if quarter_turn { [h, w] } else { [w, h] });
+        }
+        if marker == 0xE1 && !quarter_turn {
+            let mut data = vec![0u8; body];
+            r.read_exact(&mut data).ok()?;
+            quarter_turn = exif_orientation(&data).is_some_and(|o| (5..=8).contains(&o));
+        } else {
+            let skipped = std::io::copy(&mut (&mut r).take(body as u64), &mut std::io::sink()).ok()?;
+            if skipped != body as u64 {
+                return None;
+            }
+        }
+    }
+}
+
+/// The orientation tag (1–8) of an APP1 `Exif` segment.
+fn exif_orientation(app1: &[u8]) -> Option<u16> {
+    let tiff = app1.strip_prefix(b"Exif\0\0")?;
+    let le = match tiff.get(..2)? {
+        b"II" => true,
+        b"MM" => false,
+        _ => return None,
+    };
+    let u16_at = |at: usize| -> Option<u16> {
+        let b: [u8; 2] = tiff.get(at..at.checked_add(2)?)?.try_into().ok()?;
+        Some(if le { u16::from_le_bytes(b) } else { u16::from_be_bytes(b) })
+    };
+    let u32_at = |at: usize| -> Option<u32> {
+        let b: [u8; 4] = tiff.get(at..at.checked_add(4)?)?.try_into().ok()?;
+        Some(if le { u32::from_le_bytes(b) } else { u32::from_be_bytes(b) })
+    };
+    if u16_at(2)? != 42 {
+        return None;
+    }
+    let ifd = u32_at(4)? as usize;
+    let count = u16_at(ifd)? as usize;
+    (0..count.min(256)).find_map(|i| {
+        let entry = ifd.checked_add(2 + i * 12)?;
+        // Tag 0x0112, a SHORT.
+        (u16_at(entry)? == 0x0112 && u16_at(entry + 2)? == 3).then(|| u16_at(entry + 8)).flatten()
+    })
+}
+
+fn reader(path: &Path) -> image::ImageResult<image::ImageReader<BufReader<fs::File>>> {
+    let file = fs::File::open(path)?;
+    let mut reader = image::ImageReader::new(BufReader::new(file)).with_guessed_format()?;
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(MAX_SIDE);
+    limits.max_image_height = Some(MAX_SIDE);
+    limits.max_alloc = Some(MAX_DECODE_BYTES);
+    reader.limits(limits);
+    Ok(reader)
+}
+
+fn describe(e: &image::ImageError) -> String {
+    match e {
+        image::ImageError::Limits(_) => "The image is too large to show".into(),
+        image::ImageError::Unsupported(_) => format!("Magnetite can't show this kind of image ({})", attach::SHOWN_FORMATS),
+        image::ImageError::IoError(e) => format!("Can't read it: {e}"),
+        _ => "The image file is damaged".into(),
+    }
+}
+
+/// Decode the picture, turn it upright, scale it to fit `fit` pixels and
+/// upload it.
+fn decode_texture(ctx: &egui::Context, path: &Path, fit: [u32; 2]) -> Result<TextureHandle, String> {
+    let picture = (|| -> image::ImageResult<image::DynamicImage> {
+        use image::ImageDecoder;
+        let mut decoder = reader(path)?.into_decoder()?;
+        let orientation = decoder.orientation().unwrap_or(Orientation::NoTransforms);
+        let mut picture = image::DynamicImage::from_decoder(decoder)?;
+        picture.apply_orientation(orientation);
+        Ok(picture)
+    })()
+    .map_err(|e| describe(&e))?;
+    let [w, h] = fitted([picture.width(), picture.height()], fit);
+    let picture = if w < picture.width() {
+        // Good quality for the large reductions photos need, and quick.
+        picture.resize_exact(w, h, image::imageops::FilterType::Triangle)
+    } else {
+        picture
+    };
+    let rgba = picture.into_rgba8();
+    let size = [rgba.width() as usize, rgba.height() as usize];
+    let color = egui::ColorImage::from_rgba_unmultiplied(size, rgba.as_raw());
+    let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    Ok(ctx.load_texture(format!("note-image:{name}"), color, TextureOptions::LINEAR))
+}
+
+/// Where to look for a missing image: the notes folder, then the folders
+/// pictures usually come from. A folder that holds the notes (the default
+/// data folder is in Documents) is still searched; `search` skips the part
+/// it already walked.
+fn search_roots(notes: &Path) -> Vec<PathBuf> {
+    let mut roots = vec![notes.to_path_buf()];
+    if let Some(home) = super::links::home_dir() {
+        roots.extend(["Downloads", "Desktop", "Pictures", "Documents"].map(|dir| home.join(dir)));
+    }
+    roots
+}
+
+/// Files named one of `names` (lowercase) under `roots`, the first roots
+/// first. Each folder is walked once, even when roots nest. Links are not
+/// followed, and the walk is bounded so a huge folder can't keep it busy.
+fn search(roots: &[PathBuf], names: &HashSet<String>) -> HashMap<String, Vec<PathBuf>> {
+    const MAX_ENTRIES: usize = 60_000;
+    const MAX_DEPTH: usize = 8;
+    const MAX_PER_NAME: usize = 5;
+    let mut out: HashMap<String, Vec<PathBuf>> = HashMap::new();
+    let mut seen = 0usize;
+    for (i, root) in roots.iter().enumerate() {
+        let walked = &roots[..i];
+        if walked.iter().any(|w| root.starts_with(w)) {
+            continue;
+        }
+        let mut stack = vec![(root.clone(), 0usize)];
+        while let Some((dir, depth)) = stack.pop() {
+            let Ok(rd) = fs::read_dir(&dir) else { continue };
+            for e in rd.filter_map(Result::ok) {
+                seen += 1;
+                if seen > MAX_ENTRIES {
+                    return out;
+                }
+                let name = e.file_name().to_string_lossy().into_owned();
+                // Hidden folders hold history, trash and app data.
+                if name.starts_with('.') {
+                    continue;
+                }
+                let Ok(ft) = e.file_type() else { continue };
+                if ft.is_dir() {
+                    let path = e.path();
+                    if depth < MAX_DEPTH && !walked.contains(&path) {
+                        stack.push((path, depth + 1));
+                    }
+                } else if ft.is_file() {
+                    let key = crate::notes::store::display_name(&name).to_lowercase();
+                    if names.contains(&key) {
+                        let list = out.entry(key).or_default();
+                        let path = e.path();
+                        if list.len() < MAX_PER_NAME && !list.contains(&path) {
+                            list.push(path);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fitting_never_enlarges_and_keeps_proportions() {
+        assert_eq!(fitted([4000, 3000], [1024, 1024]), [1024, 768]);
+        assert_eq!(fitted([100, 50], [1024, 1024]), [100, 50]);
+        assert_eq!(fitted([1, 10_000], [512, 512]), [1, 512]);
+        assert_eq!(fitted([0, 10], [512, 512]), [0, 0]);
+        assert_eq!(round_up(1), 256);
+        assert_eq!(round_up(256), 256);
+        assert_eq!(round_up(257), 512);
+    }
+
+    #[test]
+    fn headers_report_size_missing_and_broken_files() {
+        let dir = std::env::temp_dir().join(format!("magnetite-image-cache-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let png = dir.join("wide.png");
+        let img = image::RgbaImage::from_pixel(30, 20, image::Rgba([1, 2, 3, 255]));
+        img.save_with_format(&png, image::ImageFormat::Png).unwrap();
+        assert_eq!(read_header(&png).1, Probe::Size([30, 20]));
+        assert_eq!(read_header(&dir.join("gone.png")).1, Probe::Missing);
+        fs::write(dir.join("text.png"), "not a picture").unwrap();
+        assert!(matches!(read_header(&dir.join("text.png")).1, Probe::Broken(_)));
+        fs::write(dir.join("chart.svg"), "<svg/>").unwrap();
+        assert_eq!(read_header(&dir.join("chart.svg")).1, Probe::Unsupported);
+        assert!(matches!(read_header(&dir).1, Probe::Broken(_)));
+        // A truncated picture fails to decode with a message, never a panic.
+        let bytes = fs::read(&png).unwrap();
+        fs::write(dir.join("cut.png"), &bytes[..bytes.len() / 2]).unwrap();
+        let ctx = egui::Context::default();
+        let _ = read_header(&dir.join("cut.png"));
+        assert!(decode_texture(&ctx, &dir.join("cut.png"), [64, 64]).is_err());
+        let t = decode_texture(&ctx, &png, [15, 15]).unwrap();
+        assert_eq!(t.size(), [15, 10]);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// A JPEG header: SOI, an APP1 with the given EXIF orientation, a frame
+    /// header of `w`×`h`, then the start of the picture data.
+    fn jpeg(w: u16, h: u16, orientation: Option<u16>) -> Vec<u8> {
+        let mut out = vec![0xFF, 0xD8];
+        if let Some(o) = orientation {
+            let mut tiff = b"MM\0\x2a\0\0\0\x08".to_vec();
+            tiff.extend([0, 1, 0x01, 0x12, 0, 3, 0, 0, 0, 1]);
+            tiff.extend(o.to_be_bytes());
+            tiff.extend([0, 0, 0, 0, 0, 0]);
+            let mut app1 = b"Exif\0\0".to_vec();
+            app1.extend(tiff);
+            out.extend([0xFF, 0xE1]);
+            out.extend(((app1.len() + 2) as u16).to_be_bytes());
+            out.extend(app1);
+        }
+        // An unrelated segment to skip, with fill bytes before the next marker.
+        out.extend([0xFF, 0xE0, 0, 4, 1, 2, 0xFF]);
+        out.extend([0xFF, 0xC0, 0, 11, 8]);
+        out.extend(h.to_be_bytes());
+        out.extend(w.to_be_bytes());
+        out.extend([1, 1, 0x11, 0]);
+        out.extend([0xFF, 0xDA, 0, 2]);
+        out
+    }
+
+    #[test]
+    fn jpeg_sizes_come_from_the_markers() {
+        assert_eq!(jpeg_size(&jpeg(640, 480, None)[..]), Some([640, 480]));
+        assert_eq!(jpeg_size(&jpeg(640, 480, Some(1))[..]), Some([640, 480]));
+        assert_eq!(jpeg_size(&jpeg(640, 480, Some(6))[..]), Some([480, 640]));
+        assert_eq!(jpeg_size(&jpeg(640, 480, Some(8))[..]), Some([480, 640]));
+        assert_eq!(jpeg_size(&jpeg(640, 0, None)[..]), None);
+        let whole = jpeg(640, 480, Some(6));
+        // Cut anywhere before the width and height have been read.
+        for cut in 0..whole.len() - 8 {
+            assert_eq!(jpeg_size(&whole[..cut]), None, "cut at {cut}");
+        }
+        assert_eq!(jpeg_size(&b"not a jpeg"[..]), None);
+        // And it agrees with the decoder on a real file.
+        let mut real = Vec::new();
+        image::DynamicImage::ImageRgb8(image::RgbImage::new(37, 21))
+            .write_to(&mut std::io::Cursor::new(&mut real), image::ImageFormat::Jpeg)
+            .unwrap();
+        assert_eq!(jpeg_size(&real[..]), Some([37, 21]));
+    }
+
+    #[test]
+    fn search_finds_files_by_name_within_bounds() {
+        let dir = std::env::temp_dir().join(format!("magnetite-image-search-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("a/b")).unwrap();
+        fs::create_dir_all(dir.join(".hidden")).unwrap();
+        fs::write(dir.join("a/b/Photo.PNG"), "x").unwrap();
+        fs::write(dir.join(".hidden/photo.png"), "x").unwrap();
+        let names: HashSet<String> = ["photo.png".to_owned()].into();
+        let found = search(std::slice::from_ref(&dir), &names);
+        assert_eq!(found.get("photo.png").map(Vec::len), Some(1));
+        // Notes inside a searched folder (the data folder in Documents):
+        // the rest of that folder is searched too, the notes only once.
+        let notes = dir.join("Tempo/notes");
+        fs::create_dir_all(notes.join("Bio")).unwrap();
+        fs::write(notes.join("Bio/photo.png"), "x").unwrap();
+        let found = search(&[notes.clone(), dir.clone(), notes.join("Bio")], &names);
+        assert_eq!(found["photo.png"], [notes.join("Bio/photo.png"), dir.join("a/b/Photo.PNG")]);
+        fs::remove_dir_all(dir).unwrap();
+    }
+}

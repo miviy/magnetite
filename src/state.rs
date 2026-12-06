@@ -560,6 +560,9 @@ impl AppState {
         if let Some(warning) = self.notes.history_warning.take() {
             self.toast_err(warning);
         }
+        if let Some(warning) = self.notes.image_warning.take() {
+            self.toast_err(warning);
+        }
     }
 
     /// Save the task store if it changed, keeping earlier versions of edited

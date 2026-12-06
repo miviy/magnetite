@@ -1633,6 +1633,123 @@ mod entry_tests {
         fn quit(mut self) {
             self.app.on_exit(None);
         }
+
+        /// Files dropped onto the window from the file manager, in one frame.
+        fn drop_files(&mut self, paths: &[&std::path::Path]) {
+            self.time += 0.05;
+            let raw = RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(1180.0, 790.0))),
+                time: Some(self.time),
+                focused: true,
+                dropped_files: paths.iter().map(|p| egui::DroppedFile { path: Some(p.to_path_buf()), ..Default::default() }).collect(),
+                ..Default::default()
+            };
+            let (app, frame) = (&mut self.app, &mut self.frame);
+            self.last = Some(self.ctx.run_ui(raw, |ui| app.ui(ui, frame)));
+        }
+
+        /// Frames until background work makes `done` true (copies, decoding).
+        fn wait_for(&mut self, what: &str, done: impl Fn(&Self) -> bool) {
+            let deadline = std::time::Instant::now() + Duration::from_secs(10);
+            while !done(self) {
+                assert!(std::time::Instant::now() < deadline, "timed out waiting for {what}");
+                std::thread::sleep(Duration::from_millis(5));
+                self.frame(vec![]);
+            }
+        }
+
+        /// Pictures painted last frame: textured shapes other than text.
+        fn pictures_painted(&self) -> usize {
+            fn count(shape: &egui::epaint::Shape) -> usize {
+                match shape {
+                    egui::epaint::Shape::Mesh(m) if m.texture_id != egui::TextureId::default() => 1,
+                    egui::epaint::Shape::Rect(r) if r.brush.as_ref().is_some_and(|b| b.fill_texture_id != egui::TextureId::default()) => 1,
+                    egui::epaint::Shape::Vec(shapes) => shapes.iter().map(count).sum(),
+                    _ => 0,
+                }
+            }
+            self.last.as_ref().map_or(0, |out| out.shapes.iter().map(|c| count(&c.shape)).sum())
+        }
+    }
+
+    /// The scenario images exist for, through the whole window: two photos
+    /// with the same name dropped at the caret, each kept with the note,
+    /// shown inline and undoable; then the note is renamed and the app
+    /// restarted, and the pictures still show.
+    #[test]
+    fn dropped_photos_with_one_name_survive_rename_and_restart() {
+        use crate::notes::editor::placed_image_sizes;
+        let root = std::env::temp_dir().join(format!("magnetite-images-scenario-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let notes = root.join("notes");
+        let original = "# Week 1\n\nMitosis has four phases.\n";
+        let rel = "CS 101/Week 1.md";
+        std::fs::create_dir_all(notes.join("CS 101")).unwrap();
+        std::fs::write(notes.join(rel), original).unwrap();
+        // Two different photos called photo.png, outside the notes folder.
+        let (downloads, desktop) = (root.join("Downloads/photo.png"), root.join("Desktop/photo.png"));
+        for (path, size, shade) in [(&downloads, (40, 30), 200), (&desktop, (30, 40), 90)] {
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            image::RgbaImage::from_pixel(size.0, size.1, image::Rgba([shade, 40, 40, 255])).save(path).unwrap();
+        }
+
+        let mut w = Window::open(&root);
+        w.frame(vec![]);
+        assert!(w.app.st.open_note(rel));
+        crate::notes::editor::start_writing(&mut w.app.st.editor, original.chars().count());
+        w.frame(vec![]);
+        w.frame(vec![]);
+        w.drop_files(&[&downloads, &desktop]);
+        let both = format!("{original}![photo](<Week 1.assets/photo.png>)\n![photo](<Week 1.assets/photo 2.png>)\n");
+        w.wait_for("both copies", |w| w.app.st.open_note.as_ref().is_some_and(|n| n.text == both));
+        // Each photo was copied, not moved, and neither overwrote the other.
+        let assets = notes.join("CS 101/Week 1.assets");
+        assert_eq!(std::fs::read(assets.join("photo.png")).unwrap(), std::fs::read(&downloads).unwrap());
+        assert_eq!(std::fs::read(assets.join("photo 2.png")).unwrap(), std::fs::read(&desktop).unwrap());
+        assert!(downloads.exists() && desktop.exists());
+        let sizes = [egui::vec2(40.0, 30.0), egui::vec2(30.0, 40.0)];
+        w.wait_for("both pictures", |w| placed_image_sizes(&w.app.st.editor) == sizes && w.pictures_painted() == 2);
+
+        // Each drop is one undo step.
+        w.key(Key::Z, Modifiers::COMMAND);
+        w.key(Key::Z, Modifiers::COMMAND);
+        assert_eq!(w.app.st.open_note.as_ref().unwrap().text, original);
+        w.key(Key::Z, Modifiers::COMMAND | Modifiers::SHIFT);
+        w.key(Key::Z, Modifiers::COMMAND | Modifiers::SHIFT);
+        assert_eq!(w.app.st.open_note.as_ref().unwrap().text, both);
+        w.key(Key::S, Modifiers::COMMAND);
+        assert_eq!(std::fs::read_to_string(notes.join(rel)).unwrap(), both);
+
+        // Rename from the name field: the links and the folder follow.
+        w.key(Key::Escape, Modifiers::NONE);
+        w.frame(vec![]);
+        w.key(Key::F2, Modifiers::NONE);
+        w.frame(vec![]);
+        w.frame(vec![Event::Text("Cell division".into())]);
+        w.key(Key::Enter, Modifiers::NONE);
+        w.frame(vec![]);
+        let renamed = "CS 101/Cell division.md";
+        let moved = "# Cell division\n\nMitosis has four phases.\n![photo](<Cell division.assets/photo.png>)\n![photo](<Cell division.assets/photo 2.png>)\n";
+        let note = w.app.st.open_note.as_ref().unwrap();
+        assert_eq!((note.rel.as_str(), note.text.as_str()), (renamed, moved));
+        // The links were rewritten on disk by the move; the heading waits for a save.
+        w.key(Key::S, Modifiers::COMMAND);
+        assert_eq!(std::fs::read_to_string(notes.join(renamed)).unwrap(), moved);
+        assert!(!assets.exists());
+        assert!(notes.join("CS 101/Cell division.assets/photo 2.png").is_file());
+        let listed: Vec<&str> = w.app.st.notes.entries.iter().map(|e| e.rel.as_str()).collect();
+        assert_eq!(listed, ["CS 101", renamed], "the image folder stays out of the tree");
+        w.wait_for("the pictures after the rename", |w| placed_image_sizes(&w.app.st.editor) == sizes);
+        w.quit();
+
+        // Restart: the note opens with its pictures.
+        let mut w = Window::open(&root);
+        w.frame(vec![]);
+        assert!(w.app.st.open_note(renamed));
+        crate::notes::editor::start_writing(&mut w.app.st.editor, 0);
+        w.wait_for("the pictures after a restart", |w| placed_image_sizes(&w.app.st.editor) == sizes && w.pictures_painted() == 2);
+        w.quit();
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     /// The scenario version history exists for, through the whole window:
