@@ -1,12 +1,19 @@
 //! Places in the open note that must survive edits made while a file is
-//! still being copied: where it was dropped, and which image a found file
-//! is for. A mark is a byte offset that follows every change to the text.
+//! still being copied: where it was dropped (a point), and the link of the
+//! image a found file is for (a span). Marks follow every change to the
+//! text, by byte offsets.
+//!
+//! A span is lost as soon as an edit touches it, so a relink never writes
+//! over a link the user (or another relink) changed meanwhile. The one
+//! exception is a rewrite that keeps a link pointing at the same file
+//! after a move (`follow_rewrite`).
 //!
 //! Marks exist only while copies run, so the cost is nil otherwise: with
 //! marks, each change is compared with the text they refer to (common
-//! prefix and suffix), and known multi-part edits (a move rewriting
-//! links) are followed exactly.
+//! prefix and suffix), and edits the editor knows exactly (a replace-all,
+//! a move's rewrite) are followed as they are.
 
+use std::ops::Range;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use super::links::Edit;
@@ -29,6 +36,8 @@ pub enum Gravity {
 struct Mark {
     id: u64,
     at: usize,
+    /// The end of a span; `at` for a point.
+    end: usize,
     gravity: Gravity,
     /// The text at the mark was deleted or replaced.
     lost: bool,
@@ -46,29 +55,51 @@ pub struct Marks {
 impl Marks {
     /// A new mark at byte `at` of `text`, for `waiting` files.
     pub fn add(&mut self, text: &str, at: usize, gravity: Gravity, waiting: usize) -> u64 {
+        self.add_mark(text, at..at, gravity, waiting)
+    }
+
+    /// A new mark on the bytes `span` of `text`, for one file. Text typed
+    /// right before it moves it along.
+    pub fn add_span(&mut self, text: &str, span: Range<usize>) -> u64 {
+        self.add_mark(text, span, Gravity::After, 1)
+    }
+
+    fn add_mark(&mut self, text: &str, span: Range<usize>, gravity: Gravity, waiting: usize) -> u64 {
         self.follow(text);
         if self.marks.is_empty() {
             self.text = text.to_owned();
         }
-        let mut at = at.min(text.len());
-        while !text.is_char_boundary(at) {
-            at -= 1;
-        }
+        let boundary = |mut i: usize| {
+            i = i.min(text.len());
+            while !text.is_char_boundary(i) {
+                i -= 1;
+            }
+            i
+        };
+        let (at, end) = (boundary(span.start), boundary(span.end));
         let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
-        self.marks.push(Mark { id, at, gravity, lost: false, waiting: waiting.max(1) });
+        self.marks.push(Mark { id, at, end: end.max(at), gravity, lost: false, waiting: waiting.max(1) });
         id
     }
 
-    /// Where the mark is in the text last followed, and whether the text
-    /// there is gone.
+    /// Where the mark starts in the text last followed, and whether the
+    /// text there is gone (or, for a span, was changed).
     pub fn get(&self, id: u64) -> Option<(usize, bool)> {
-        self.marks.iter().find(|m| m.id == id).map(|m| (m.at, m.lost))
+        self.span(id).map(|(span, lost)| (span.start, lost))
     }
 
-    /// Move a mark (the next file of a drop goes after the one inserted).
+    /// The bytes a mark covers in the text last followed, and whether it
+    /// is lost.
+    pub fn span(&self, id: u64) -> Option<(Range<usize>, bool)> {
+        self.marks.iter().find(|m| m.id == id).map(|m| (m.at..m.end, m.lost))
+    }
+
+    /// Move a mark to a point (the next file of a drop goes after the one
+    /// inserted).
     pub fn set(&mut self, id: u64, at: usize) {
         if let Some(m) = self.marks.iter_mut().find(|m| m.id == id) {
             m.at = at.min(self.text.len());
+            m.end = m.at;
         }
     }
 
@@ -102,38 +133,65 @@ impl Marks {
             tail -= 1;
         }
         let edit = Edit { range: start..old.len() - tail, text: text[start..new.len() - tail].to_owned() };
-        self.shift(&[edit]);
+        self.shift(&[edit], false);
         self.text = text.to_owned();
     }
 
-    /// `edits` (sorted, not overlapping, on the text last followed) made
-    /// `text`: move the marks exactly.
+    /// The user's `edits` (sorted, not overlapping, on the text last
+    /// followed) made `text`: move the marks exactly, as edits apart.
     pub fn follow_edits(&mut self, edits: &[Edit], text: &str) {
-        if self.marks.is_empty() {
-            return;
+        if !self.marks.is_empty() {
+            self.shift(edits, false);
+            self.text = text.to_owned();
         }
-        self.shift(edits);
-        self.text = text.to_owned();
     }
 
-    fn shift(&mut self, edits: &[Edit]) {
+    /// Like `follow_edits`, for a rewrite that keeps each link naming the
+    /// same file: a span the rewrite changed inside stays, and grows or
+    /// shrinks with it.
+    pub fn follow_rewrite(&mut self, edits: &[Edit], text: &str) {
+        if !self.marks.is_empty() {
+            self.shift(edits, true);
+            self.text = text.to_owned();
+        }
+    }
+
+    fn shift(&mut self, edits: &[Edit], rewrite: bool) {
         for m in &mut self.marks {
-            let mut delta: isize = 0;
+            // How much the text before the mark, and inside it, grew.
+            let (mut before, mut inside) = (0isize, 0isize);
             for e in edits {
                 let (start, end) = (e.range.start, e.range.end);
-                let inserted_here = start == end && m.at == start;
-                if m.at < start || (inserted_here && m.gravity == Gravity::Before) {
+                let delta = e.text.len() as isize - (end - start) as isize;
+                if m.at == m.end {
+                    let inserted_here = start == end && m.at == start;
+                    if m.at < start || (inserted_here && m.gravity == Gravity::Before) {
+                        break;
+                    }
+                    if m.at < end {
+                        // Inside text that was deleted or replaced.
+                        m.lost = true;
+                        (m.at, m.end) = (start, start);
+                        break;
+                    }
+                    before += delta;
+                } else if end <= m.at {
+                    before += delta;
+                } else if start >= m.end {
                     break;
-                }
-                if m.at < end {
-                    // Inside text that was deleted or replaced.
+                } else if rewrite && start >= m.at && end <= m.end {
+                    inside += delta;
+                } else {
+                    // The span itself was edited: it now marks where it began.
                     m.lost = true;
-                    m.at = start;
+                    m.at = m.at.min(start);
+                    m.end = m.at;
+                    inside = 0;
                     break;
                 }
-                delta += e.text.len() as isize - (end - start) as isize;
             }
-            m.at = m.at.saturating_add_signed(delta);
+            m.at = m.at.saturating_add_signed(before);
+            m.end = m.end.saturating_add_signed(before + inside);
         }
     }
 }
@@ -181,6 +239,32 @@ mod tests {
         marks.follow_edits(&edits, &moved);
         assert_eq!(marks.get(second), Some((19, false)));
         assert!(moved[19..].starts_with("![b](../y.png)"));
+    }
+
+    #[test]
+    fn a_span_is_lost_when_anything_inside_it_changes_except_a_rewrite() {
+        let mut marks = Marks::default();
+        let text = "![a](gone.png)\n![a](other.png)\n";
+        // Deleting the first line: the second shares its start, but the
+        // link of the first was still changed, so it isn't taken for it.
+        let first = marks.add_span(text, 5..13);
+        marks.follow("![a](other.png)\n");
+        assert_eq!(marks.span(first), Some((5..5, true)));
+        // Replacing text on both sides of a link, apart, keeps it.
+        let text = "foo![i](i.png)foo";
+        let link = marks.add_span(text, 8..13);
+        let edits = [Edit { range: 0..3, text: "barbaz".into() }, Edit { range: 14..17, text: "bar".into() }];
+        marks.follow_edits(&edits, &super::super::links::apply(text, &edits));
+        assert_eq!(marks.span(link), Some((11..16, false)));
+        // A rewrite inside it keeps it; the same edit by the user doesn't.
+        let text = "barbaz![i](i.png)bar";
+        let edit = [Edit { range: 11..16, text: "../i.png".into() }];
+        let moved = super::super::links::apply(text, &edit);
+        marks.follow_rewrite(&edit, &moved);
+        assert_eq!(marks.span(link), Some((11..19, false)));
+        let typed = moved.replace("../i.png", "mine.png");
+        marks.follow(&typed);
+        assert_eq!(marks.span(link).map(|(_, lost)| lost), Some(true));
     }
 
     #[test]

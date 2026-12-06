@@ -468,6 +468,9 @@ fn images_tick(ctx: &egui::Context, st: &mut AppState) {
     for done in st.notes_ui.imports.take(&st.notes) {
         finish_import(st, done);
     }
+    for (file, e) in st.notes_ui.imports.discard_errors() {
+        st.toast_err(format!("Could not remove the unused copy \u{201c}{}\u{201d}: {e}", display_name(&file)));
+    }
     let Some(pick) = st.notes_ui.image_pick.as_ref() else { return };
     let Some(result) = crate::feeds::poll(&pick.rx) else { return };
     let Some(pick) = st.notes_ui.image_pick.take() else { return };
@@ -507,9 +510,7 @@ fn finish_import(st: &mut AppState, done: Done) {
     let Some(note) = st.open_note.as_ref().filter(|n| n.rel == done.note) else {
         // Its mark went with the note. A copy nothing links to is taken back.
         st.editor.release_mark(done.purpose.mark());
-        if let Err(e) = st.notes.discard_copy(&added) {
-            st.toast_err(format!("Could not remove the unused copy of \u{201c}{name}\u{201d}: {e}"));
-        }
+        st.notes_ui.imports.discard(&st.notes, &added);
         st.toast(format!("\u{201c}{name}\u{201d} wasn't added: \u{201c}{}\u{201d} was closed first", display_name(&done.note)));
         return;
     };
@@ -2064,9 +2065,14 @@ pub(crate) fn relocate_auto_names(st: &mut AppState, old: &str, new: Option<&str
 /// Update every reference to a renamed / moved item.
 fn path_changed(st: &mut AppState, old: &str, new: &str) {
     relocate_auto_names(st, old, Some(new));
+    // Image files that went along: files first, then the note or folder.
+    let mut moved = std::mem::take(&mut st.notes.image_moves);
+    moved.push((old.to_owned(), new.to_owned()));
     let nui = &mut st.notes_ui;
     if let Some(n) = st.open_note.as_mut() {
         if let Some(r) = rewrite_rel(old, new, &n.rel) {
+            // Pictures still to go into it get links for where it is now.
+            st.editor.note_moved(&n.rel, &r, &moved);
             n.rel = r;
             nui.title_for = None; // resync the title field with the (sanitised) new name
             // Its folders were re-keyed below / revealed by the caller; don't
@@ -2077,7 +2083,9 @@ fn path_changed(st: &mut AppState, old: &str, new: &str) {
         }
     }
     // Images being added, or chosen, for a note that moved go with it.
-    nui.imports.follow(old, new);
+    for (from, to) in &moved {
+        nui.imports.follow(from, to);
+    }
     if let Some(pick) = nui.image_pick.as_mut() {
         if let Some(r) = rewrite_rel(old, new, &pick.note) {
             pick.note = r;
@@ -2093,10 +2101,11 @@ fn path_changed(st: &mut AppState, old: &str, new: &str) {
                 let selection = st.editor.selection();
                 let shift = |i| links::shift_char_index(&n.text, &rw.edits, i);
                 let selection = shift(selection.start)..shift(selection.end);
-                n.text = links::apply(&n.text, &rw.edits);
+                let after = links::apply(&n.text, &rw.edits);
+                let before = std::mem::replace(&mut n.text, after);
                 n.saved_hash = crate::notes::store::hash_str(&n.text);
                 n.disk_mtime = st.notes.mtime(&n.rel);
-                st.editor.text_replaced(selection, &rw.edits, &n.text);
+                st.editor.text_replaced(selection, &before, &rw.edits, &n.text);
                 nui.outline.stale = true;
             }
             // Another program changed the file before the move rewrote it:

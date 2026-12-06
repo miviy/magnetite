@@ -155,15 +155,23 @@ pub fn rename_no_replace(src: &Path, dst: &Path) -> io::Result<()> {
             return Ok(());
         }
         let error = io::Error::last_os_error();
-        // Filesystems without an exclusive rename fall back to check-then-rename.
+        // Filesystems without an exclusive rename take the way below.
         if !matches!(error.raw_os_error(), Some(libc::EINVAL | libc::ENOTSUP | libc::ENOSYS)) {
             return Err(error);
         }
     }
-    // Files: a hard link publishes the name only if it is free, then the old
-    // name is removed. Folders can't be hard-linked, so they fall back to a
-    // check right before the rename.
-    if fs::symlink_metadata(src)?.is_file() {
+    rename_claiming(src, dst)
+}
+
+/// `rename_no_replace` without an exclusive rename. A file is hard-linked
+/// to its new name, which publishes it only if the name is free, and the
+/// old name is removed. Without hard links (and for folders) the new name
+/// is first claimed with an empty placeholder that only this call could
+/// create, and the rename then replaces that placeholder: a name that
+/// someone else took is never replaced.
+fn rename_claiming(src: &Path, dst: &Path) -> io::Result<()> {
+    let meta = fs::symlink_metadata(src)?;
+    if meta.is_file() {
         match fs::hard_link(src, dst) {
             Ok(()) => {
                 return match fs::remove_file(src) {
@@ -181,10 +189,25 @@ pub fn rename_no_replace(src: &Path, dst: &Path) -> io::Result<()> {
             Err(_) => {} // the volume has no hard links
         }
     }
-    if dst.symlink_metadata().is_ok() {
-        return Err(io::Error::from(io::ErrorKind::AlreadyExists));
+    if !meta.is_dir() {
+        fs::OpenOptions::new().write(true).create_new(true).open(dst)?;
+        return fs::rename(src, dst).inspect_err(|_| {
+            let _ = fs::remove_file(dst);
+        });
     }
-    fs::rename(src, dst)
+    // A rename may replace an empty folder on Unix; Windows never lets a
+    // rename replace a folder, so there the rename itself refuses.
+    #[cfg(unix)]
+    {
+        fs::create_dir(dst)?;
+        fs::rename(src, dst).inspect_err(|_| {
+            let _ = fs::remove_dir(dst);
+        })
+    }
+    #[cfg(not(unix))]
+    {
+        fs::rename(src, dst)
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -616,6 +639,34 @@ mod tests {
         let _ = fs::remove_dir_all(&p);
         fs::create_dir_all(&p).unwrap();
         p
+    }
+
+    #[test]
+    fn a_rename_without_an_exclusive_rename_never_replaces_a_name_taken() {
+        let dir = tmpdir("rename-claiming");
+        fs::write(dir.join("a"), "a").unwrap();
+        fs::write(dir.join("taken"), "kept").unwrap();
+        assert_eq!(rename_claiming(&dir.join("a"), &dir.join("taken")).unwrap_err().kind(), io::ErrorKind::AlreadyExists);
+        assert_eq!(fs::read_to_string(dir.join("taken")).unwrap(), "kept");
+        rename_claiming(&dir.join("a"), &dir.join("b")).unwrap();
+        assert_eq!(fs::read_to_string(dir.join("b")).unwrap(), "a");
+        assert!(!dir.join("a").exists());
+        // Folders, onto a free name and onto a taken one.
+        fs::create_dir_all(dir.join("f/inner")).unwrap();
+        fs::create_dir(dir.join("g")).unwrap();
+        assert_eq!(rename_claiming(&dir.join("f"), &dir.join("g")).unwrap_err().kind(), io::ErrorKind::AlreadyExists);
+        rename_claiming(&dir.join("f"), &dir.join("h")).unwrap();
+        assert!(dir.join("h/inner").is_dir() && !dir.join("f").exists());
+        // A link can't be hard-linked: it takes the placeholder way.
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink("b", dir.join("l")).unwrap();
+            assert_eq!(rename_claiming(&dir.join("l"), &dir.join("taken")).unwrap_err().kind(), io::ErrorKind::AlreadyExists);
+            assert_eq!(fs::read_to_string(dir.join("taken")).unwrap(), "kept");
+            rename_claiming(&dir.join("l"), &dir.join("m")).unwrap();
+            assert_eq!(fs::read_link(dir.join("m")).unwrap(), Path::new("b"));
+        }
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

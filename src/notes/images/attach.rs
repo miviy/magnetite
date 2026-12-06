@@ -4,7 +4,7 @@
 //! never touches the filesystem itself.
 
 use std::fs;
-use std::io::{self, BufReader, Read};
+use std::io::{self, BufReader, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, SystemTime};
@@ -45,15 +45,14 @@ pub enum Kind {
 /// Look at the first bytes of a file (never its name alone) to tell whether
 /// it is an image. `Ok(None)`: not an image.
 pub fn sniff(path: &Path) -> io::Result<Option<Kind>> {
+    sniff_file(&open_image(path)?, path)
+}
+
+/// `sniff` on an open file (read from its start), named `path`.
+fn sniff_file(mut file: &fs::File, path: &Path) -> io::Result<Option<Kind>> {
     let mut head = [0u8; 64];
-    let mut file = open_image(path)?;
-    let mut n = 0;
-    while n < head.len() {
-        match file.read(&mut head[n..])? {
-            0 => break,
-            k => n += k,
-        }
-    }
+    file.seek(SeekFrom::Start(0))?;
+    let n = read_full(&mut file, &mut head)?;
     if let Ok(format) = image::guess_format(&head[..n]) {
         if format.reading_enabled() {
             return Ok(Some(Kind::Picture(format)));
@@ -62,16 +61,28 @@ pub fn sniff(path: &Path) -> io::Result<Option<Kind>> {
     Ok(has_image_extension(path, OTHER_IMAGE_EXTS).then_some(Kind::Other))
 }
 
-/// Remove the unfinished copies (`.….part` files) in `dir` that were made
-/// at least `age` ago. The age is taken from when the file last changed on
-/// disk (its status time where there is one), never from the time a copy
-/// takes over from its source.
+/// The name of an unfinished copy: `.{process}-{count}.part`.
+fn part_name(count: u64) -> String {
+    format!(".{}-{count}.part", std::process::id())
+}
+
+/// Whether `name` is one `part_name` makes (in any process).
+fn is_part_name(name: &str) -> bool {
+    let Some(inner) = name.strip_prefix('.').and_then(|n| n.strip_suffix(".part")) else { return false };
+    let Some((pid, count)) = inner.split_once('-') else { return false };
+    let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+    digits(pid) && digits(count)
+}
+
+/// Remove the unfinished copies in `dir` that were made at least `age`
+/// ago. The age is taken from when the file last changed on disk (its
+/// status time where there is one), never from the time a copy takes over
+/// from its source.
 fn remove_leftovers(dir: &Path, age: Duration) {
     let Ok(entries) = fs::read_dir(dir) else { return };
     let Some(before) = SystemTime::now().checked_sub(age) else { return };
     for entry in entries.flatten() {
-        let name = entry.file_name();
-        if !name.to_str().is_some_and(|n| n.starts_with('.') && n.ends_with(".part")) {
+        if !entry.file_name().to_str().is_some_and(is_part_name) {
             continue;
         }
         // Not followed through links: only a file of its own is removed.
@@ -176,8 +187,10 @@ enum FolderMove {
     /// (it holds notes or folders), so it stays where it is.
     Untouched,
     /// The folder's new name was taken by an image folder: the files went
-    /// into it, these (old, new) with a number added to their name.
-    Merged(Vec<(String, String)>),
+    /// into it, `moved` (old name, new name) with a number added where the
+    /// name was taken. `emptied`: nothing stayed behind. `failed`: what
+    /// stopped the files that stayed (links and the like stay quietly).
+    Merged { moved: Vec<(String, String)>, emptied: bool, failed: Option<io::Error> },
     /// The folder's new name is taken by a folder that holds notes.
     Blocked(String),
 }
@@ -201,14 +214,14 @@ impl NoteStore {
     /// Add the image at `source` to the note at `note_rel`, kept the way
     /// `storage` says, and return the Markdown that shows it.
     pub fn add_image(&self, note_rel: &str, source: &Path, storage: ImageStorage, shared_folder: &str) -> io::Result<Added> {
-        let meta = fs::metadata(source)?;
-        if !meta.is_file() {
+        if !fs::metadata(source)?.is_file() {
             return Err(refuse("Only image files can be added to a note"));
         }
-        if meta.len() > MAX_IMAGE_BYTES {
-            return Err(refuse(format!("It is larger than {} MB", MAX_IMAGE_BYTES / (1024 * 1024))));
-        }
-        let kind = sniff(source)?.ok_or_else(|| refuse(format!("It isn't an image ({SHOWN_FORMATS})")))?;
+        // Everything below reads this one file, even if the path is given
+        // to another file meanwhile (a sync app replacing it, say).
+        let file = open_image(source).map_err(|e| if e.kind() == io::ErrorKind::Other { refuse(e.to_string()) } else { e })?;
+        let len = file.metadata()?.len();
+        let kind = sniff_file(&file, source)?.ok_or_else(|| refuse(format!("It isn't an image ({SHOWN_FORMATS})")))?;
         let original = source.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
         let mut name = sanitize_component(&original).unwrap_or_else(|| "Image".to_owned());
         if !name.contains('.') {
@@ -244,7 +257,7 @@ impl NoteStore {
             let file = source_real.file_name().and_then(|n| n.to_str()).ok_or_else(|| refuse("Its name can't be written in a link"))?;
             (format!("{folder}/{file}"), true, None)
         } else {
-            match self.store_copy(&folder, &name, source, meta.len(), make_parents)? {
+            match self.store_copy(&folder, &name, &file, len, make_parents)? {
                 Stored::Named(rel, reused) => (rel, reused, None),
                 Stored::Unnamed(part) => (format!("{folder}/{name}"), false, Some(part)),
             }
@@ -255,9 +268,10 @@ impl NoteStore {
     }
 
     /// `added` was made for the note at `made_for`, which is at `now_at`
-    /// after the `moves` (old, new) that happened meanwhile. Link the file
-    /// where it is now; a new copy kept with the note goes into the note's
-    /// current image folder. Called only after a move, so rarely.
+    /// after the `moves` (old, new) of notes, folders and image files that
+    /// happened meanwhile. Link the file where it is now (it may have moved
+    /// even if the note didn't); a new copy kept with the note goes into
+    /// the note's current image folder. Does nothing without moves.
     pub(crate) fn settle(&self, mut added: Added, made_for: &str, now_at: &str, moves: &[(String, String)], kept_with_note: bool) -> io::Result<Added> {
         // Outside the notes folder: an absolute link works from anywhere.
         let Some(file) = added.file.clone() else { return Ok(added) };
@@ -272,7 +286,7 @@ impl NoteStore {
                     return Err(e);
                 }
             }
-        } else if made_for == now_at {
+        } else if moves.is_empty() {
             return Ok(added);
         }
         let is_file = |rel: &str| self.abs(rel).is_ok_and(|p| p.is_file());
@@ -320,13 +334,10 @@ impl NoteStore {
         Err(io::Error::other("Could not find a free file name"))
     }
 
-    /// Take back a copy made for a note that closed before it could be
-    /// linked. A file that was already there is never touched.
-    pub(crate) fn discard_copy(&self, added: &Added) -> io::Result<()> {
-        if let Some(part) = &added.staged {
-            return fs::remove_file(part);
-        }
-        let Some(rel) = added.file.as_deref().filter(|_| !added.reused) else { return Ok(()) };
+    /// Remove the copy at `rel` (relative to the notes root), made for a
+    /// note that closed before it could be linked, and its folder if that
+    /// is now empty. `Imports::discard` decides that nothing links it.
+    pub(crate) fn discard_copy(&self, rel: &str) -> io::Result<()> {
         let path = self.abs(rel)?;
         fs::remove_file(&path)?;
         if let Some(dir) = path.parent().filter(|d| *d != self.root) {
@@ -354,34 +365,35 @@ impl NoteStore {
         Ok(dir)
     }
 
-    /// The folder copies are made in. The first time in a run, copies a
-    /// crash left there are removed.
-    fn incoming(&self) -> PathBuf {
+    /// The folder copies are made in, made if needed and never a link. The
+    /// first time in a run, copies a crash left there are removed.
+    fn incoming(&self) -> io::Result<PathBuf> {
         static SWEPT: AtomicBool = AtomicBool::new(false);
         let dir = self.root.join(INCOMING_DIR);
+        fs::create_dir_all(&dir)?;
+        if !fs::symlink_metadata(&dir)?.is_dir() {
+            return Err(refuse("The folder for incoming images isn't a folder"));
+        }
         if !SWEPT.swap(true, Ordering::Relaxed) {
             remove_leftovers(&dir, LEFTOVER_AGE);
         }
-        dir
+        Ok(dir)
     }
 
-    /// A private copy of `source` in `dir`: a new file of its own, so no
-    /// other copy can write into it.
-    fn stage(&self, source: &Path, dir: &Path) -> io::Result<PathBuf> {
+    /// A private copy of `source` in the checked folder `dir`: a new file
+    /// of its own, so no other copy can write into it. At most
+    /// `MAX_IMAGE_BYTES` are copied, whatever the file grew to.
+    fn stage(&self, source: &fs::File, dir: &Path) -> io::Result<PathBuf> {
         static NEXT: AtomicU64 = AtomicU64::new(0);
-        fs::create_dir_all(dir)?;
-        if !fs::symlink_metadata(dir)?.is_dir() {
-            return Err(refuse("The folder for incoming images isn't a folder"));
-        }
         for _ in 0..100 {
-            let part = dir.join(format!(".{}-{}.part", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed)));
-            match fs::OpenOptions::new().write(true).create_new(true).open(&part) {
-                Ok(file) => drop(file),
+            let part = dir.join(part_name(NEXT.fetch_add(1, Ordering::Relaxed)));
+            let mut out = match fs::OpenOptions::new().write(true).create_new(true).open(&part) {
+                Ok(out) => out,
                 Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
                 Err(e) => return Err(e),
-            }
-            let copied = fs::copy(source, &part).and_then(|_| fs::OpenOptions::new().write(true).open(&part)?.sync_all());
-            if let Err(e) = copied {
+            };
+            if let Err(e) = copy_limited(source, &mut out) {
+                drop(out);
                 let _ = fs::remove_file(&part);
                 return Err(e);
             }
@@ -395,13 +407,13 @@ impl NoteStore {
     /// reused. The copy appears under its final name only once complete, and
     /// never replaces an existing file. Returns its rel path and whether it
     /// was reused.
-    fn store_copy(&self, folder: &str, name: &str, source: &Path, len: u64, make_parents: bool) -> io::Result<Stored> {
+    fn store_copy(&self, folder: &str, name: &str, source: &fs::File, len: u64, make_parents: bool) -> io::Result<Stored> {
         let mut staged: Option<PathBuf> = None;
         let result = match self.image_dir(folder, make_parents) {
             Ok(mut dir) => self.publish(folder, &mut dir, make_parents, name, source, len, &mut staged),
             // The note's folder is gone: it moved. Copy now, name it later.
             Err(e) if e.kind() == io::ErrorKind::NotFound && !make_parents => {
-                self.stage(source, &self.incoming()).map(Stored::Unnamed)
+                self.stage(source, &self.incoming()?).map(Stored::Unnamed)
             }
             Err(e) => Err(e),
         };
@@ -415,7 +427,7 @@ impl NoteStore {
     /// (cleared once it is handed on), so the caller can clean it up.
     // The loop's state is passed in so the caller can always clean up.
     #[allow(clippy::too_many_arguments)]
-    fn publish(&self, folder: &str, dir: &mut PathBuf, make_parents: bool, name: &str, source: &Path, len: u64, staged: &mut Option<PathBuf>) -> io::Result<Stored> {
+    fn publish(&self, folder: &str, dir: &mut PathBuf, make_parents: bool, name: &str, source: &fs::File, len: u64, staged: &mut Option<PathBuf>) -> io::Result<Stored> {
         let mut names = numbered(name).take(10_000);
         let mut candidate = names.next().unwrap_or_else(|| name.to_owned());
         let mut retries = 0;
@@ -435,7 +447,7 @@ impl NoteStore {
             }
             let part = match staged.clone() {
                 Some(part) => part,
-                None => staged.insert(self.stage(source, &self.incoming())?).clone(),
+                None => staged.insert(self.stage(source, &self.incoming()?)?).clone(),
             };
             retries += 1;
             if retries > 100 {
@@ -471,12 +483,25 @@ impl NoteStore {
     /// Problems never fail the move itself; they become a warning.
     pub(crate) fn follow_images(&mut self, from: &str, to: &str, links_from: Option<&str>) {
         self.link_rewrites.clear();
+        self.image_moves.clear();
         let (src, dst) = (assets_rel(from), assets_rel(to));
         // Where the note's images are now, if they were moved or stayed
-        // somewhere its links must follow, and files renamed on the way.
-        let (images_at, renamed) = match self.move_assets(from, to) {
-            Ok(FolderMove::Moved) => (dst, Vec::new()),
-            Ok(FolderMove::Merged(renamed)) => (dst, renamed),
+        // somewhere its links must follow, and files moved one by one.
+        let (images_at, moved) = match self.move_assets(from, to) {
+            Ok(FolderMove::Moved) => {
+                self.image_moves.extend(src.clone().zip(dst.clone()));
+                (dst.clone(), Vec::new())
+            }
+            Ok(FolderMove::Merged { moved, emptied, failed }) => {
+                if let Some(e) = failed {
+                    self.warn_images(format!("Some images of \u{201c}{}\u{201d} were left where they were: {e}", note_name(to)));
+                }
+                if let (Some(s), Some(d)) = (&src, &dst) {
+                    self.image_moves.extend(moved.iter().map(|(old, new)| (format!("{s}/{old}"), format!("{d}/{new}"))));
+                }
+                // Files that weren't moved are still found where they stayed.
+                (if emptied { dst.clone() } else { src.clone() }, moved)
+            }
             Ok(FolderMove::Untouched) => (None, Vec::new()),
             Ok(FolderMove::Blocked(folder)) => {
                 let name = note_name(to);
@@ -491,16 +516,26 @@ impl NoteStore {
         let Some(links_from) = links_from else { return };
         let mut map = vec![(from.to_owned(), to.to_owned())];
         if let (Some(written), Some(now)) = (assets_rel(links_from), images_at) {
-            // Renamed files first: the first mapping that fits is used.
-            for (old, new) in renamed {
-                if let Some(old) = src.as_deref().and_then(|s| crate::notes::ui::rewrite_rel(s, &written, &old)) {
-                    map.push((old, new));
-                }
+            // Files moved one by one first: the first mapping that fits is used.
+            if let Some(d) = &dst {
+                map.extend(moved.iter().map(|(old, new)| (format!("{written}/{old}"), format!("{d}/{new}"))));
             }
             map.push((written, now));
         }
         if let Err(e) = self.rewrite_note(links_from, to, &map) {
             self.warn_images(format!("Could not update the image links in \u{201c}{}\u{201d}: {e}", note_name(to)));
+        }
+        // Its versions are still kept under its old name (the history
+        // folder moves after this).
+        let failed = self.rewrite_version_links(from, &links::Move { from: links_from, to, moved: &map });
+        self.warn_versions(failed, to);
+    }
+
+    /// Report earlier versions whose image links couldn't follow a move.
+    fn warn_versions(&mut self, failed: usize, note: &str) {
+        if failed > 0 {
+            let versions = if failed == 1 { "version" } else { "versions" };
+            self.warn_images(format!("Could not update the image links in {failed} earlier {versions} of \u{201c}{}\u{201d}", note_name(note)));
         }
     }
 
@@ -520,19 +555,26 @@ impl NoteStore {
     /// links of every note inside it pointing at the same files.
     pub(crate) fn follow_images_in_folder(&mut self, from: &str, to: &str) {
         self.link_rewrites.clear();
+        self.image_moves.clear();
         let Ok(dir) = self.abs(to) else { return };
         let mut notes = Vec::new();
         collect_notes(&dir, "", 0, &mut notes);
         let map = [(from.to_owned(), to.to_owned())];
-        let mut failed = 0;
+        let (mut failed, mut versions_failed) = (0, 0);
         for suffix in notes {
             let (old, new) = (format!("{from}/{suffix}"), format!("{to}/{suffix}"));
             if self.rewrite_note(&old, &new, &map).is_err() {
                 failed += 1;
             }
+            // History is kept beside each note, so it moved with the folder.
+            versions_failed += self.rewrite_version_links(&new, &links::Move { from: &old, to: &new, moved: &map });
         }
         if failed > 0 {
             self.warn_images(format!("Could not update the image links in {failed} note{}", if failed == 1 { "" } else { "s" }));
+        }
+        if versions_failed > 0 {
+            let versions = if versions_failed == 1 { "version" } else { "versions" };
+            self.warn_images(format!("Could not update the image links in {versions_failed} earlier {versions} of notes in \u{201c}{}\u{201d}", note_name(to)));
         }
     }
 
@@ -593,28 +635,35 @@ impl NoteStore {
                     return Ok(FolderMove::Blocked(dst_rel.rsplit('/').next().unwrap_or(&dst_rel).to_owned()));
                 }
                 // Images already there under that name: the note's join them.
-                let mut renamed = Vec::new();
-                for e in fs::read_dir(&src)?.filter_map(Result::ok) {
-                    let Some(name) = e.file_name().to_str().map(str::to_owned) else { continue };
-                    if !e.file_type().is_ok_and(|t| t.is_file()) {
+                // Only ordinary files move; what moved is reported even if
+                // a later file can't, so every link can still be made right.
+                let (mut moved, mut failed) = (Vec::new(), None);
+                'files: for entry in fs::read_dir(&src)?.filter_map(Result::ok) {
+                    let Some(name) = entry.file_name().to_str().map(str::to_owned) else { continue };
+                    if !entry.file_type().is_ok_and(|t| t.is_file()) {
                         continue;
                     }
                     let mut candidates = numbered(&name).take(10_000);
                     loop {
-                        let candidate = candidates.next().ok_or_else(|| io::Error::other("Could not find a free file name"))?;
-                        match rename_no_replace(&e.path(), &dst.join(&candidate)) {
-                            Ok(()) if candidate == name => break,
+                        let Some(candidate) = candidates.next() else {
+                            failed = Some(io::Error::other("Could not find a free file name"));
+                            break 'files;
+                        };
+                        match rename_no_replace(&entry.path(), &dst.join(&candidate)) {
                             Ok(()) => {
-                                renamed.push((format!("{src_rel}/{name}"), format!("{dst_rel}/{candidate}")));
+                                moved.push((name.clone(), candidate));
                                 break;
                             }
                             Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
-                            Err(e) => return Err(e),
+                            Err(e) => {
+                                failed = Some(e);
+                                break 'files;
+                            }
                         }
                     }
                 }
-                let _ = fs::remove_dir(&src);
-                Ok(FolderMove::Merged(renamed))
+                let emptied = fs::remove_dir(&src).is_ok();
+                Ok(FolderMove::Merged { moved, emptied, failed })
             }
             Err(e) => Err(e),
         }
@@ -662,9 +711,9 @@ fn moved_path(rel: &str, moves: &[(String, String)]) -> String {
     at
 }
 
-/// Whether two files hold the same bytes.
-fn same_content(a: &Path, b: &Path) -> io::Result<bool> {
-    if let (Ok(ma), Ok(mb)) = (fs::metadata(a), fs::metadata(b)) {
+/// Whether the file at `a` holds the same bytes as the open file `b`.
+fn same_content(a: &Path, mut b: &fs::File) -> io::Result<bool> {
+    if let (Ok(ma), Ok(mb)) = (fs::metadata(a), b.metadata()) {
         if ma.len() != mb.len() {
             return Ok(false);
         }
@@ -672,7 +721,8 @@ fn same_content(a: &Path, b: &Path) -> io::Result<bool> {
             return Ok(true);
         }
     }
-    let (mut ra, mut rb) = (BufReader::new(fs::File::open(a)?), BufReader::new(fs::File::open(b)?));
+    b.seek(SeekFrom::Start(0))?;
+    let (mut ra, mut rb) = (BufReader::new(fs::File::open(a)?), BufReader::new(b));
     let (mut ba, mut bb) = (vec![0u8; 64 * 1024], vec![0u8; 64 * 1024]);
     loop {
         let n = read_full(&mut ra, &mut ba)?;
@@ -684,6 +734,18 @@ fn same_content(a: &Path, b: &Path) -> io::Result<bool> {
             return Ok(true);
         }
     }
+}
+
+/// Copy the open file `source`, from its start, into `out` and flush it to
+/// disk. Refuses a file that grew past `MAX_IMAGE_BYTES`.
+fn copy_limited(mut source: &fs::File, out: &mut fs::File) -> io::Result<()> {
+    source.seek(SeekFrom::Start(0))?;
+    let copied = io::copy(&mut source.take(MAX_IMAGE_BYTES + 1), out)?;
+    if copied > MAX_IMAGE_BYTES {
+        return Err(refuse(format!("It is larger than {} MB", MAX_IMAGE_BYTES / (1024 * 1024))));
+    }
+    out.flush()?;
+    out.sync_all()
 }
 
 fn read_full(r: &mut impl Read, buf: &mut [u8]) -> io::Result<usize> {
@@ -819,18 +881,151 @@ mod tests {
         fs::create_dir_all(&root).unwrap();
         let store = NoteStore::new(root.clone());
         fs::write(base.join("a.png"), png(1)).unwrap();
-        let incoming = root.join(INCOMING_DIR);
-        let (one, two) = (store.stage(&base.join("a.png"), &incoming).unwrap(), store.stage(&base.join("a.png"), &incoming).unwrap());
+        let source = open_image(&base.join("a.png")).unwrap();
+        let incoming = store.incoming().unwrap();
+        let (one, two) = (store.stage(&source, &incoming).unwrap(), store.stage(&source, &incoming).unwrap());
         assert_ne!(one, two);
         assert_eq!((fs::read(&one).unwrap(), fs::read(&two).unwrap()), (png(1), png(1)));
         // Copies a crash left behind go once old enough; nothing else does.
-        fs::create_dir(incoming.join(".kept.part")).unwrap();
+        fs::create_dir(incoming.join(".1-2.part")).unwrap();
+        fs::write(incoming.join(".notes.part"), "mine").unwrap();
         fs::write(incoming.join("photo.png"), png(2)).unwrap();
         remove_leftovers(&incoming, LEFTOVER_AGE);
         assert!(one.is_file() && two.is_file(), "recent copies stay");
         remove_leftovers(&incoming, Duration::ZERO);
         assert!(!one.exists() && !two.exists());
-        assert!(incoming.join(".kept.part").is_dir() && incoming.join("photo.png").is_file());
+        assert!(incoming.join(".1-2.part").is_dir() && incoming.join(".notes.part").is_file() && incoming.join("photo.png").is_file());
+        fs::remove_dir_all(base).unwrap();
+    }
+
+    #[test]
+    fn a_read_only_image_is_copied_and_a_link_is_never_used_as_the_copy_folder() {
+        let base = tmp("read-only");
+        let root = base.join("notes");
+        fs::create_dir_all(&root).unwrap();
+        let store = NoteStore::new(root.clone());
+        let source = base.join("a.png");
+        fs::write(&source, png(1)).unwrap();
+        let mut perms = fs::metadata(&source).unwrap().permissions();
+        perms.set_readonly(true);
+        fs::set_permissions(&source, perms).unwrap();
+        let added = store.add_image("N.md", &source, ImageStorage::SharedFolder, "Media").unwrap();
+        assert_eq!(fs::read(root.join(added.file.unwrap())).unwrap(), png(1));
+        // The folder copies are made in, swapped for a link, is refused.
+        #[cfg(unix)]
+        {
+            fs::remove_dir_all(root.join(INCOMING_DIR)).unwrap();
+            fs::create_dir(base.join("elsewhere")).unwrap();
+            std::os::unix::fs::symlink(base.join("elsewhere"), root.join(INCOMING_DIR)).unwrap();
+            assert!(store.incoming().is_err());
+        }
+        fs::remove_dir_all(base).unwrap();
+    }
+
+    #[test]
+    fn a_merge_links_each_file_where_it_went_even_if_some_stayed() {
+        let base = tmp("merge-map");
+        let root = base.join("notes");
+        let mut store = NoteStore::new(root.clone());
+        let note = store.create_note("", "A", "![p](A.assets/p.png) ![q](A.assets/q.png)\n").unwrap();
+        fs::create_dir_all(root.join("A.assets")).unwrap();
+        fs::write(base.join("p.png"), png(1)).unwrap();
+        fs::write(root.join("A.assets/q.png"), png(2)).unwrap();
+        fs::create_dir_all(root.join("B.assets")).unwrap();
+        fs::write(root.join("B.assets/p.png"), png(3)).unwrap();
+        fs::write(root.join("B.assets/q.png"), png(4)).unwrap();
+        // A link in the folder isn't moved, so its picture is still found
+        // where it was, never as the other note's file of that name.
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(base.join("p.png"), root.join("A.assets/p.png")).unwrap();
+        #[cfg(not(unix))]
+        fs::write(root.join("A.assets/p.png"), png(1)).unwrap();
+        let renamed = store.rename(&note, "B").unwrap();
+        let text = fs::read_to_string(root.join(&renamed)).unwrap();
+        if cfg!(unix) {
+            assert_eq!(text, "![p](A.assets/p.png) ![q](<B.assets/q 2.png>)\n");
+            assert_eq!(store.image_moves, [("A.assets/q.png".to_owned(), "B.assets/q 2.png".to_owned())]);
+        }
+        assert_eq!(fs::read(root.join("B.assets/q 2.png")).unwrap(), png(2));
+        assert_eq!((fs::read(root.join("B.assets/p.png")).unwrap(), fs::read(root.join("B.assets/q.png")).unwrap()), (png(3), png(4)));
+        fs::remove_dir_all(base).unwrap();
+    }
+
+    /// A file that can't be moved stops a merge part way: every link still
+    /// finds its own picture, moved or not.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_merge_that_stops_part_way_keeps_every_link_on_its_picture() {
+        let base = tmp("merge-stop");
+        let root = base.join("notes");
+        let mut store = NoteStore::new(root.clone());
+        let note = store.create_note("", "A", "![a](A.assets/a.png) ![b](A.assets/b.png) ![c](A.assets/c.png)\n").unwrap();
+        fs::create_dir_all(root.join("A.assets")).unwrap();
+        for (name, n) in [("a", 1), ("b", 2), ("c", 3)] {
+            fs::write(root.join(format!("A.assets/{name}.png")), png(n)).unwrap();
+        }
+        fs::create_dir_all(root.join("B.assets")).unwrap();
+        fs::write(root.join("B.assets/a.png"), png(9)).unwrap();
+        let locked = root.join("A.assets/b.png");
+        let flags = |flag: &str| assert!(std::process::Command::new("chflags").arg(flag).arg(&locked).status().unwrap().success());
+        flags("uchg");
+        let renamed = store.rename(&note, "B").unwrap();
+        flags("nouchg");
+        assert!(store.image_warning.take().is_some_and(|w| w.contains("were left where they were")));
+        let text = fs::read_to_string(root.join(&renamed)).unwrap();
+        let mut found = Vec::new();
+        for r in crate::notes::markdown::images(&text) {
+            let dest = links::parse_destination(&text[r.dest.clone()]).unwrap();
+            let file = resolve_file(&root, &renamed, &dest.target).unwrap();
+            found.push(fs::read(&file).unwrap());
+        }
+        assert_eq!(found, [png(1), png(2), png(3)], "{text}");
+        fs::remove_dir_all(base).unwrap();
+    }
+
+    #[test]
+    fn earlier_versions_keep_finding_their_pictures_after_a_rename() {
+        let base = tmp("versions");
+        let root = base.join("notes");
+        let mut store = NoteStore::new(root.clone());
+        let note = store.create_note("Bio", "A", "![x](A.assets/x.png)\n").unwrap();
+        fs::create_dir_all(root.join("Bio/A.assets")).unwrap();
+        fs::write(root.join("Bio/A.assets/x.png"), png(1)).unwrap();
+        store.keep_version(&note, b"Old ![x](A.assets/x.png) ![s](../Media/s.png)\n", None, None).unwrap();
+        let renamed = store.rename(&note, "B").unwrap();
+        fs::create_dir_all(root.join("Deep")).unwrap();
+        store.move_to("Bio", "Deep").unwrap();
+        let moved = format!("Deep/{renamed}");
+        let versions = store.versions(&moved).unwrap();
+        assert!(!versions.is_empty());
+        let text = store.version_text(&moved, versions.first().unwrap()).unwrap();
+        assert_eq!(text, "Old ![x](B.assets/x.png) ![s](../../Media/s.png)\n");
+        fs::remove_dir_all(base).unwrap();
+    }
+
+    #[test]
+    fn a_waiting_link_follows_its_file_wherever_a_move_took_it() {
+        let base = tmp("settle-moves");
+        let root = base.join("notes");
+        let mut store = NoteStore::new(root.clone());
+        fs::write(base.join("p.png"), png(1)).unwrap();
+        let journal = store.create_note("", "Journal", "").unwrap();
+        // A copy kept with its note waits while the note is renamed onto a
+        // folder of images that has a file of the same name.
+        let added = store.add_image("A.md", &base.join("p.png"), ImageStorage::NoteFolder, "").unwrap();
+        let linked = store.add_image(&journal, &root.join("A.assets/p.png"), ImageStorage::LinkOriginal, "").unwrap();
+        store.create_note("", "A", "").unwrap();
+        fs::create_dir_all(root.join("B.assets")).unwrap();
+        fs::write(root.join("B.assets/p.png"), png(2)).unwrap();
+        store.rename("A.md", "B").unwrap();
+        let mut moves = store.image_moves.clone();
+        moves.push(("A.md".to_owned(), "B.md".to_owned()));
+        let added = store.settle(added, "A.md", "B.md", &moves, true).unwrap();
+        assert_eq!(added.dest, "<B.assets/p 2.png>");
+        // Another note linking that file follows it too, though it stayed put.
+        let linked = store.settle(linked, &journal, &journal, &moves, false).unwrap();
+        assert_eq!(linked.dest, "<B.assets/p 2.png>");
+        assert_eq!(fs::read(root.join("B.assets/p 2.png")).unwrap(), png(1));
         fs::remove_dir_all(base).unwrap();
     }
 
@@ -924,12 +1119,11 @@ mod tests {
         let moves = [("Old/CS/B.md".to_owned(), "Old/CS/Deep/B.md".to_owned())];
         let linked = store.settle(linked, "Old/CS/B.md", "Old/CS/Deep/B.md", &moves, false).unwrap();
         assert_eq!(linked.dest, "../B.assets/a.png");
-        // A copy for a note that closed is taken back; files already there stay.
-        let extra = store.add_image("Old/CS/B.md", &base.join("a.png"), ImageStorage::SharedFolder, "Media").unwrap();
-        store.discard_copy(&extra).unwrap();
-        assert!(!root.join("Media").exists());
-        store.discard_copy(&linked).unwrap();
         assert!(root.join("Old/CS/B.assets/a.png").is_file());
+        // A copy for a note that closed is taken back, with its folder.
+        let extra = store.add_image("Old/CS/B.md", &base.join("a.png"), ImageStorage::SharedFolder, "Media").unwrap();
+        store.discard_copy(extra.file.as_deref().unwrap()).unwrap();
+        assert!(!root.join("Media").exists());
         fs::remove_dir_all(base).unwrap();
     }
 

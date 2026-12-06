@@ -2,6 +2,7 @@
 //! slow drive, or still downloading from a cloud folder, and typing must not
 //! wait for it. Results come back in the order the files were given.
 
+use std::collections::HashMap;
 use std::io;
 use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver, Sender};
@@ -60,9 +61,17 @@ struct Sent {
 pub struct Imports {
     channel: Option<(Sender<Sent>, Receiver<Sent>)>,
     pending: usize,
-    /// Notes and folders moved while files were being added: (old, new).
-    /// Each batch follows only the moves made after it started.
+    /// Notes, folders and image files moved while files were being added:
+    /// (old, new). Each batch follows only the moves made after it started.
     moves: Vec<(String, String)>,
+    /// The files (relative to the notes root) that results linked since
+    /// the imports running began, with how many results link each. An
+    /// identical copy is shared: another note's import may reuse it.
+    linked: HashMap<String, usize>,
+    /// Unused copies to take back once no running import could reuse them.
+    discards: Vec<String>,
+    /// Copies that couldn't be taken back: (file, why).
+    discard_failed: Vec<(String, io::Error)>,
 }
 
 impl Imports {
@@ -81,6 +90,9 @@ impl Imports {
     ) {
         if files.is_empty() {
             return;
+        }
+        if self.pending == 0 {
+            self.linked.clear();
         }
         let sender = self.channel.get_or_insert_with(mpsc::channel).0.clone();
         let tx = sender.clone();
@@ -138,12 +150,47 @@ impl Imports {
                 }
             }
             let result = sent.result.and_then(|added| store.settle(added, &sent.note, &note, moves, sent.with_note));
+            if let Some(file) = result.as_ref().ok().and_then(|added| added.file.clone()) {
+                *self.linked.entry(file).or_default() += 1;
+            }
             out.push(Done { note, source: sent.source, purpose: sent.purpose, result });
         }
         if self.pending == 0 {
             self.moves.clear();
+            self.flush_discards(store);
         }
         out
+    }
+
+    /// Take back the copy `added` made for a note that closed before it was
+    /// linked: once no running import could still reuse it, and only if no
+    /// other result linked it. A file that was already there stays.
+    pub fn discard(&mut self, store: &NoteStore, added: &Added) {
+        if let Some(part) = &added.staged {
+            let _ = std::fs::remove_file(part);
+        }
+        if let Some(file) = added.file.clone().filter(|_| !added.reused) {
+            self.discards.push(file);
+        }
+        if self.pending == 0 {
+            self.flush_discards(store);
+        }
+    }
+
+    fn flush_discards(&mut self, store: &NoteStore) {
+        for file in std::mem::take(&mut self.discards) {
+            if self.linked.get(&file).is_some_and(|&n| n > 1) {
+                continue;
+            }
+            if let Err(e) = store.discard_copy(&file) {
+                self.discard_failed.push((file, e));
+            }
+        }
+    }
+
+    /// Copies that couldn't be taken back since the last call.
+    pub fn discard_errors(&mut self) -> Vec<(String, io::Error)> {
+        std::mem::take(&mut self.discard_failed)
     }
 }
 
@@ -196,6 +243,37 @@ mod tests {
         assert_eq!(fs::read(root.join("Courses/CS/Week 1.assets/a.png")).unwrap(), crate::notes::images::test_png(1));
         assert_eq!(fs::read(root.join("Courses/CS/Week 1.assets/b.png")).unwrap(), crate::notes::images::test_png(2));
         assert!(!root.join("CS").exists(), "the old folder isn't made again");
+        fs::remove_dir_all(base).unwrap();
+    }
+
+    #[test]
+    fn a_copy_another_note_also_links_is_never_taken_back() {
+        let base = std::env::temp_dir().join(format!("magnetite-import-shared-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let root = base.join("notes");
+        fs::create_dir_all(&root).unwrap();
+        fs::write(base.join("a.png"), crate::notes::images::test_png(1)).unwrap();
+        fs::write(base.join("b.png"), crate::notes::images::test_png(2)).unwrap();
+        let ctx = egui::Context::default();
+        let store = NoteStore::new(root.clone());
+        let mut imports = Imports::default();
+        let shared = ImageStorage::SharedFolder;
+        // The same picture for two notes: one copy, which both link.
+        imports.start(&ctx, root.clone(), "A.md".into(), vec![base.join("a.png")], Purpose::Insert(None), shared, "Media".into());
+        imports.start(&ctx, root.clone(), "B.md".into(), vec![base.join("a.png")], Purpose::Insert(None), shared, "Media".into());
+        let done = wait(&mut imports, &store, 2);
+        let files: Vec<_> = done.iter().map(|d| d.result.as_ref().unwrap().file.clone()).collect();
+        assert_eq!(files, [Some("Media/a.png".to_owned()), Some("Media/a.png".to_owned())]);
+        // The note whose import made the copy was closed: the other keeps it.
+        let made = done.iter().find(|d| d.result.as_ref().is_ok_and(|a| !a.reused)).unwrap();
+        imports.discard(&store, made.result.as_ref().unwrap());
+        assert!(root.join("Media/a.png").is_file());
+        // A copy only a closed note had is taken back.
+        imports.start(&ctx, root.clone(), "C.md".into(), vec![base.join("b.png")], Purpose::Insert(None), shared, "Media".into());
+        let done = wait(&mut imports, &store, 1);
+        imports.discard(&store, done[0].result.as_ref().unwrap());
+        assert!(!root.join("Media/b.png").exists() && root.join("Media/a.png").is_file());
+        assert!(imports.discard_errors().is_empty());
         fs::remove_dir_all(base).unwrap();
     }
 

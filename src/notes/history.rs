@@ -27,6 +27,7 @@ use std::time::{Instant, SystemTime};
 
 use chrono::NaiveDateTime;
 
+use super::images::links;
 use super::store::{file_identity, hash_str, parent_rel, NoteStore, OpenNote};
 use crate::history::{retained, worth_keeping, PAUSE};
 use crate::storage::{atomic_create, atomic_write, rename_no_replace};
@@ -274,6 +275,37 @@ impl NoteStore {
             }
         }
         Ok(versions.len())
+    }
+
+    /// Make a move's image-link rewrite in every earlier version kept for
+    /// the note at `rel`, so a restored version still finds its pictures.
+    /// A version that isn't UTF-8 is left as it is. Returns how many
+    /// versions could not be rewritten.
+    pub(crate) fn rewrite_version_links(&self, rel: &str, mv: &links::Move<'_>) -> usize {
+        let Ok(versions) = self.versions(rel) else { return 1 };
+        let mut failed = 0;
+        for v in versions {
+            let Ok(path) = self.version_path(rel, &v.file) else {
+                failed += 1;
+                continue;
+            };
+            let text = match fs::read_to_string(&path) {
+                Ok(text) => text,
+                Err(e) if e.kind() == io::ErrorKind::InvalidData => continue,
+                Err(_) => {
+                    failed += 1;
+                    continue;
+                }
+            };
+            if !text.contains("![") {
+                continue;
+            }
+            let edits = links::rewrite(&text, mv);
+            if !edits.is_empty() && atomic_write(&path, links::apply(&text, &edits).as_bytes()).is_err() {
+                failed += 1;
+            }
+        }
+        failed
     }
 
     /// After the note at `from` moved to `to`: move its history along,

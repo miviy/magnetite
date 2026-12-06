@@ -394,18 +394,28 @@ pub fn insertion(text: &str, caret: usize, markup: &str) -> (Change, usize) {
     (Change { range: at..at, expect: String::new(), text: insert }, caret)
 }
 
-/// Point the image named by `relink` at `dest` (a formatted destination):
-/// the image starting at `at` when its mark was followed there, else the
-/// nearest one that still has the destination it had.
-pub fn relink_change(text: &str, relink: &Relink, at: Option<usize>, dest: &str) -> Option<Change> {
+/// The bytes naming the file in the link of the image `relink` names: the
+/// image with that destination nearest where it was.
+pub fn relink_span(text: &str, relink: &Relink) -> Option<Range<usize>> {
     let refs = markdown::images(text);
-    let r = match at {
-        Some(at) => refs.iter().find(|r| r.markup.start == at)?,
-        None => refs.iter().filter(|r| text[r.dest.clone()] == relink.dest).min_by_key(|r| r.markup.start.abs_diff(relink.near))?,
+    let r = refs.iter().filter(|r| text[r.dest.clone()] == relink.dest).min_by_key(|r| r.markup.start.abs_diff(relink.near))?;
+    dest_span(text, r)
+}
+
+fn dest_span(text: &str, r: &markdown::ImageRef) -> Option<Range<usize>> {
+    let span = links::parse_destination(text.get(r.dest.clone())?)?.span;
+    Some(r.dest.start + span.start..r.dest.start + span.end)
+}
+
+/// Point the image named by `relink` at `dest` (a formatted destination):
+/// the image whose link is at `span` when its mark followed it there
+/// unchanged, else the nearest one that still has the destination it had.
+pub fn relink_change(text: &str, relink: &Relink, span: Option<Range<usize>>, dest: &str) -> Option<Change> {
+    let range = match span {
+        Some(span) => markdown::images(text).iter().any(|r| dest_span(text, r).as_ref() == Some(&span)).then_some(span)?,
+        None => relink_span(text, relink)?,
     };
-    let span = links::parse_destination(&text[r.dest.clone()])?.span;
-    let range = r.dest.start + span.start..r.dest.start + span.end;
-    Some(Change { expect: text[range.clone()].to_owned(), range, text: dest.to_owned() })
+    Some(Change { expect: text.get(range.clone())?.to_owned(), range, text: dest.to_owned() })
 }
 
 /// "Show in Finder", or what the file manager is called elsewhere.
@@ -795,10 +805,11 @@ mod tests {
         let c = relink_change(twice, &r, None, "<found it.png>").unwrap();
         assert_eq!(links::apply(twice, &[c.as_edit()]), "![a](gone.png)\n![b](<found it.png>)\n");
         assert_eq!(relink_change(twice, &Relink { dest: "other.png".into(), near: 0, mark: None }, None, "x.png"), None);
-        // With its place followed, only the image starting there.
-        let c = relink_change(twice, &r, Some(0), "x.png").unwrap();
+        assert_eq!(relink_span(twice, &r), Some(20..28));
+        // With its link followed, only the image whose link is there.
+        let c = relink_change(twice, &r, Some(5..13), "x.png").unwrap();
         assert_eq!(links::apply(twice, &[c.as_edit()]), "![a](x.png)\n![b](gone.png)\n");
-        assert_eq!(relink_change(twice, &r, Some(3), "x.png"), None);
+        assert_eq!(relink_change(twice, &r, Some(3..13), "x.png"), None);
     }
 
     #[test]

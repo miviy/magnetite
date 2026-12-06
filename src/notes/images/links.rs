@@ -326,6 +326,11 @@ pub fn relative(note_rel: &str, target: &Resolved) -> String {
         out.extend(std::iter::repeat_n("..", dir.len() - common));
         out.extend(target.parts[common..].iter().map(String::as_str));
     }
+    // A first part that would read as a URL scheme (`ab:photo.png`) or the
+    // home folder (`~`) is marked as relative.
+    if out.first().is_some_and(|first| *first == "~" || has_scheme(first)) {
+        out.insert(0, ".");
+    }
     out.join("/")
 }
 
@@ -424,7 +429,7 @@ fn rewrite_one(text: &str, r: &ImageRef, mv: &Move<'_>) -> Option<Edit> {
         }
     }
     let new_rel = relative(mv.to, &target);
-    if new_rel == *rel || new_rel.is_empty() {
+    if new_rel.strip_prefix("./").unwrap_or(&new_rel) == rel || new_rel.is_empty() {
         return None;
     }
     let start = r.dest.start + dest.span.start;
@@ -544,6 +549,12 @@ mod tests {
         assert_eq!(resolve("A/n.md", "../../Pictures/x.png").to_path(root), Path::new("/data/Pictures/x.png"));
         let parts = root_parts(root, Path::new("/data/notes/Attachments/x.png")).unwrap();
         assert_eq!(relative("A/B/n.md", &Resolved { up: 0, parts }), "../../Attachments/x.png");
+        // A name that would read as a URL or the home folder stays a file here.
+        for name in ["ab:photo.png", "~"] {
+            let link = relative("n.md", &Resolved { up: 0, parts: vec![name.to_owned(), "x.png".to_owned()] });
+            assert_eq!(link, format!("./{name}/x.png"));
+            assert_eq!(classify(&link), Target::Relative(format!("{name}/x.png")));
+        }
         assert_eq!(root_parts(root, Path::new("/elsewhere/x.png")), None);
     }
 

@@ -204,20 +204,30 @@ decoding, textures) and `view` (layout and drawing in the editor and reading vie
 * Drops come from `raw.dropped_files`. The editor takes everything except `.ics`, which stays for
   the calendar. `Imports` copies on a background thread and answers per file; finished copies
   are inserted through `EditorState::insert_image`, one undo step each.
-* Copies are written to a unique `create_new` file in the hidden `notes/.incoming` folder and only
-  then published under their name with `rename_no_replace`, so two copies never share a file and
-  a moving note takes no half-written file along. `Imports::take` runs `NoteStore::settle` on the
-  UI thread: it applies only the moves recorded after the batch started, links the file where it
-  is, and adopts a note-folder copy into the note's current `.assets` folder (or names a copy
-  whose folder vanished). Copies a crash left in `.incoming` are removed after a day.
-* A drop point and the image a found file is for are `Marks` (byte offsets with gravity) in the
-  editor while copies run. They follow every frame's change by prefix/suffix diff, and rewrites
-  exactly through `EditorState::text_replaced`; a mark whose text was deleted is `lost`, and the
-  file is then not inserted or relinked. Release a mark on every path that drops its file.
+* `add_image` opens the source once (`open_image`) and sniffs, compares and copies from that
+  handle, never the path again. Copies are written into a unique `create_new` file in the hidden
+  `notes/.incoming` folder (checked to be a real folder) and only then published under their name
+  with `rename_no_replace`, so two copies never share a file and a moving note takes no
+  half-written file along. Copies a crash left there (`part_name` files only) go after a day.
+* `Imports::take` runs `NoteStore::settle` on the UI thread: it applies only the moves recorded
+  after the batch started (notes, folders, and the image files of `NoteStore::image_moves`, files
+  first), links the file where it is, and adopts a note-folder copy into the note's current
+  `.assets` folder. A copy for a closed note goes through `Imports::discard`, which waits until no
+  running import could reuse it and keeps it if another result links it.
+* A drop point (a point) and the link of the image a found file is for (a span over its
+  destination) are `Marks` in the editor while copies run. They follow every frame's change by
+  prefix/suffix diff, and known edits exactly: the find bar's replacements (`follow_edits`) and a
+  move's rewrite (`text_replaced` → `follow_rewrite`, after following the text it applies to). Any
+  edit inside a span except a rewrite loses it, so a relink never overwrites a link changed
+  meanwhile; a lost drop point still takes its picture where the text around it was deleted.
+  Release a mark on every path that drops its file. Queued pictures follow a move (`note_moved`).
 * Only a folder holding nothing but files (`store::files_only`) is treated as a note's image
   folder: moved, deleted, hidden in the tree and in trash items. Moving onto a taken image folder
-  merges into it (`FolderMove::Merged`, clashes numbered, links rewritten); a folder with notes
-  in the way stays put and the links point to where the images stayed.
+  merges into it (`FolderMove::Merged`): only ordinary files move, each mapped one by one (also
+  when the merge stops part way), clashes numbered. A folder with notes in the way stays put and
+  the links point to where the images stayed.
+* A move rewrites image links in the note's earlier versions too (`rewrite_version_links`), so a
+  restored version finds its pictures. `follow_images` therefore runs before `follow_history`.
 * In the editor, pictures are room opened under their line by shifting galley rows (`open_gaps`),
   so the TextEdit's caret, selection and undo keep working on the plain text. The gapped galley is
   cached by base galley, cache generation and look; never rebuild it every frame.

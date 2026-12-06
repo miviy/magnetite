@@ -186,14 +186,12 @@ impl ImageCache {
         let entry = self.entries.entry(path.to_path_buf()).or_insert_with(|| Entry::new(now));
         entry.used = now;
         let stale = entry.checked.is_none_or(|t| now.duration_since(t) > RECHECK);
-        if stale && !entry.probing && !entry.decoding {
-            if self.in_flight < MAX_IN_FLIGHT {
+        if stale && !entry.probing && !entry.decoding && self.room() {
+            if let Some(entry) = self.entries.get_mut(path) {
                 entry.probing = true;
                 entry.checked = Some(now);
                 let job = Job::Probe { path: path.to_path_buf(), known: entry.stamp };
                 self.send(ctx, job);
-            } else {
-                self.starved.store(true, Ordering::Relaxed);
             }
         }
         self.entries.get(path).map_or(Probe::Pending, |e| e.probe.clone())
@@ -205,7 +203,6 @@ impl ImageCache {
         let max_side = ctx.input(|i| i.max_texture_side).min(MAX_SIDE as usize) as u32;
         let fit = [fit[0].clamp(1, max_side), fit[1].clamp(1, max_side)];
         let now = Instant::now();
-        let in_flight = self.in_flight;
         let entry = self.entries.get_mut(path)?;
         entry.used = now;
         entry.drawn = now;
@@ -214,16 +211,29 @@ impl ImageCache {
         let wanted = fitted(size, fit);
         let have = fitted(size, entry.fit);
         let sharper = entry.texture.is_none() || (wanted[0] > have[0] + have[0] / 4 && have[0] < size[0]);
-        if sharper && !entry.decoding && entry.decode_failed.is_none() {
-            if in_flight < MAX_IN_FLIGHT {
+        if sharper && !entry.decoding && entry.decode_failed.is_none() && self.room() {
+            if let Some(entry) = self.entries.get_mut(path).filter(|e| !e.decoding) {
                 entry.decoding = true;
                 let bucket = [round_up(fit[0]).min(max_side), round_up(fit[1]).min(max_side)];
                 self.send(ctx, Job::Decode { path: path.to_path_buf(), fit: bucket });
-            } else {
-                self.starved.store(true, Ordering::Relaxed);
             }
         }
         self.entries.get(path)?.texture.as_ref()
+    }
+
+    /// Whether the worker can take another job now. When it is full, the
+    /// worker is asked to wake the UI with its next answer (`starved`), and
+    /// answers it already sent are taken: one sent just before the flag was
+    /// set is seen here, so no job waits for a frame that never comes.
+    fn room(&mut self) -> bool {
+        if self.in_flight < MAX_IN_FLIGHT {
+            return true;
+        }
+        // Paired with the worker's swap: an answer sent before it cleared
+        // the flag is in the channel by the time this reads it.
+        self.starved.swap(true, Ordering::AcqRel);
+        self.receive();
+        self.in_flight < MAX_IN_FLIGHT
     }
 
     /// Why the picture at `path` couldn't be decoded, if it couldn't.
@@ -467,7 +477,7 @@ fn worker(jobs: Receiver<Job>, done: Sender<Done>, ctx: egui::Context, starved: 
         if done.send(answer).is_err() {
             return;
         }
-        if news || starved.swap(false, Ordering::Relaxed) {
+        if starved.swap(false, Ordering::AcqRel) || news {
             ctx.request_repaint();
         }
     }
@@ -817,6 +827,25 @@ mod tests {
     fn a_search_finds_a_name_written_either_way_in_unicode() {
         // "café" decomposed (e + combining accent) and composed.
         assert_eq!(search_key(Path::new("/x/Cafe\u{301}.PNG")), search_key(Path::new("/y/caf\u{e9}.png")));
+    }
+
+    #[test]
+    fn a_full_worker_takes_room_already_freed_instead_of_waiting() {
+        let ctx = egui::Context::default();
+        let mut cache = ImageCache::default();
+        let (jobs, _jobs) = std::sync::mpsc::channel();
+        let (answers, done) = std::sync::mpsc::channel();
+        cache.worker = Some(Worker { jobs, done });
+        cache.in_flight = MAX_IN_FLIGHT;
+        // An answer that asked for no frame came after this frame took the
+        // answers: the next image still goes out now, not at the next frame.
+        answers.send(Done::Unchanged { path: PathBuf::from("/x/a.png") }).unwrap();
+        cache.probe(&ctx, Path::new("/x/b.png"));
+        assert!(cache.entries[Path::new("/x/b.png")].probing);
+        assert_eq!(cache.in_flight, MAX_IN_FLIGHT);
+        // Still full: it waits, and the worker is asked to wake the UI.
+        cache.probe(&ctx, Path::new("/x/c.png"));
+        assert!(!cache.entries[Path::new("/x/c.png")].probing && cache.starved.load(Ordering::Acquire));
     }
 
     #[test]

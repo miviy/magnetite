@@ -62,6 +62,9 @@ pub struct NoteStore {
     /// Image links rewritten in note files by the last move (see
     /// [`crate::notes::images::attach::LinkRewrite`]).
     pub link_rewrites: Vec<crate::notes::images::attach::LinkRewrite>,
+    /// Image files and folders the last note move took along: (old, new),
+    /// files before folders. A file in a merged folder can get a number.
+    pub image_moves: Vec<(String, String)>,
 }
 
 /// A note currently open in the editor.
@@ -147,6 +150,7 @@ impl NoteStore {
             image_warning: None,
             image_folder: crate::model::DEFAULT_IMAGE_FOLDER.to_owned(),
             link_rewrites: Vec::new(),
+            image_moves: Vec::new(),
         }
     }
 
@@ -413,8 +417,10 @@ impl NoteStore {
         if is_dir {
             self.follow_images_in_folder(rel, &new_rel);
         } else {
-            self.follow_history(rel, &new_rel);
+            // Images first: their links are rewritten in the versions
+            // still kept under the old name too.
             self.follow_images(rel, &new_rel, Some(rel));
+            self.follow_history(rel, &new_rel);
         }
         self.scan();
         Ok(new_rel)
@@ -477,8 +483,10 @@ impl NoteStore {
         if is_dir {
             self.follow_images_in_folder(rel, &new_rel);
         } else {
-            self.follow_history(rel, &new_rel);
+            // Images first: their links are rewritten in the versions
+            // still kept under the old name too.
             self.follow_images(rel, &new_rel, Some(rel));
+            self.follow_history(rel, &new_rel);
         }
         self.scan();
         Ok(new_rel)
@@ -609,8 +617,8 @@ impl NoteStore {
         let _ = fs::remove_file(origin_file);
         if !is_dir {
             let trashed = format!("{TRASH_DIR}/{trash_name}");
-            self.follow_history(&trashed, &rel);
             self.follow_images(&trashed, &rel, Some(&origin));
+            self.follow_history(&trashed, &rel);
         }
         self.scan();
         Ok(rel)
@@ -789,11 +797,14 @@ fn scan_dir(dir: &Path, rel_prefix: &str, depth: usize, image_folder: &str, out:
         let rel = if rel_prefix.is_empty() { name.clone() } else { format!("{rel_prefix}/{name}") };
         // Image folders stay out of the tree while they hold only files: a
         // note's own folder, and the shared one once it has images (an
-        // empty notebook of that name stays visible).
-        let hidden = match files_only(&dir.join(&name)) {
-            Some(has_files) => is_assets_of(&name, &stems) || (rel == image_folder && has_files),
-            None => false,
-        };
+        // empty notebook of that name stays visible). Only folders named
+        // like one are opened to look.
+        let assets = is_assets_of(&name, &stems);
+        let hidden = (assets || rel == image_folder)
+            && match files_only(&dir.join(&name)) {
+                Some(has_files) => assets || has_files,
+                None => false,
+            };
         if hidden {
             continue;
         }

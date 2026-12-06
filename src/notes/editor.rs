@@ -108,6 +108,30 @@ impl EditorState {
         self.inserts.push((markup, mark));
     }
 
+    /// The open note moved from `from` to `to`, taking along the image
+    /// files and folders in `moved` (old, new): rewrite the links of
+    /// pictures still waiting to go in, as the note's own links were.
+    pub(crate) fn note_moved(&mut self, from: &str, to: &str, moved: &[(String, String)]) {
+        let mv = links::Move { from, to, moved };
+        for (markup, _) in &mut self.inserts {
+            let edits = links::rewrite(markup, &mv);
+            *markup = links::apply(markup, &edits);
+        }
+        // A destination alone is rewritten as the link it will be.
+        let follow = |dest: &mut String| {
+            let link = format!("![]({dest})");
+            let edits = links::rewrite(&link, &mv);
+            let link = links::apply(&link, &edits);
+            if let Some(moved) = link.strip_prefix("![](").and_then(|l| l.strip_suffix(')')) {
+                *dest = moved.to_owned();
+            }
+        };
+        for (relink, dest) in &mut self.relinks {
+            follow(&mut relink.dest);
+            follow(dest);
+        }
+    }
+
     /// Point an image of the open note at a new destination on the next frame.
     pub(crate) fn relink_image(&mut self, relink: Relink, dest: String) {
         self.relinks.push((relink, dest));
@@ -127,11 +151,13 @@ impl EditorState {
     }
 
     /// The open note's text became `text` outside the editor through
-    /// `edits` (its image links followed a move): keep the caret at
-    /// `selection`, keep marks on their places, and start a new undo
-    /// history, since the old one would bring the old links back.
-    pub(crate) fn text_replaced(&mut self, selection: Range<usize>, edits: &[links::Edit], text: &str) {
-        self.marks.follow_edits(edits, text);
+    /// `edits` on `before` (its image links followed a move): keep the
+    /// caret at `selection`, keep marks on their places, and start a new
+    /// undo history, since the old one would bring the old links back.
+    pub(crate) fn text_replaced(&mut self, selection: Range<usize>, before: &str, edits: &[links::Edit], text: &str) {
+        // The marks may not have seen the last frame's typing yet.
+        self.marks.follow(before);
+        self.marks.follow_rewrite(edits, text);
         self.selection = selection;
         self.reset_widget = true;
         self.jump = None;
@@ -560,8 +586,12 @@ pub fn show(
     if !ed.composing && (!ed.inserts.is_empty() || !ed.relinks.is_empty()) {
         for (markup, mark) in std::mem::take(&mut ed.inserts) {
             let caret = commands::byte_at(&note.text, ed.selection.end);
-            // Where it was dropped, which typing since may have moved.
-            let at = mark.and_then(|m| ed.marks.get(m)).map_or(caret, |(at, _)| at);
+            // Where it was dropped, which typing since may have moved (where
+            // the text around it was deleted, if it was).
+            let at = match mark.and_then(|m| ed.marks.get(m)) {
+                Some((at, _)) if note.text.is_char_boundary(at) => at,
+                _ => caret,
+            };
             let (change, after) = view::insertion(&note.text, note.text[..at].chars().count(), &markup);
             if apply_change(ui.ctx(), id, note, ed, &change) {
                 ed.marks.follow(&note.text);
@@ -579,11 +609,12 @@ pub fn show(
             ed.release_mark(mark);
         }
         for (relink, dest) in std::mem::take(&mut ed.relinks) {
-            let placed = relink.mark.and_then(|m| ed.marks.get(m));
+            let placed = relink.mark.and_then(|m| ed.marks.span(m));
             ed.release_mark(relink.mark);
+            // A link edited meanwhile (by hand or by another relink) stays.
             let change = match placed {
                 Some((_, true)) => None,
-                Some((at, false)) => view::relink_change(&note.text, &relink, Some(at), &dest),
+                Some((span, false)) => view::relink_change(&note.text, &relink, Some(span), &dest),
                 None => view::relink_change(&note.text, &relink, None, &dest),
             };
             if change.is_some_and(|c| apply_change(ui.ctx(), id, note, ed, &c)) {
@@ -721,9 +752,12 @@ pub fn show(
         }
         if ed.find.open {
             let ctx = ui.ctx().clone();
+            ed.marks.follow(&note.text);
             let result = ed.find.show(ui, &mut note.text, |original| {
                 checkpoint(&ctx, id, original, &ed.selection)
             });
+            // Replacements apart from each other leave the images between them.
+            ed.marks.follow_edits(&result.edits, &note.text);
             output.changed |= result.changed;
             if let Some(selection) = result.select {
                 scroll_to = Some(selection.start);
@@ -933,7 +967,7 @@ pub(crate) fn placed_image_sizes(ed: &EditorState) -> Vec<egui::Vec2> {
 /// through edits while its file is found and copied.
 fn mark_image_request(ed: &mut EditorState, note: &OpenNote, request: Request) -> Request {
     let mut mark = |mut relink: Relink| {
-        relink.mark = Some(ed.marks.add(&note.text, relink.near, Gravity::After, 1));
+        relink.mark = view::relink_span(&note.text, &relink).map(|span| ed.marks.add_span(&note.text, span));
         relink
     };
     match request {
@@ -1333,6 +1367,90 @@ mod tests {
         h.frame(vec![], Modifiers::NONE);
         assert_eq!(h.note.text, "![a](gone.png)\n");
         assert_eq!(h.out.missed, 1);
+    }
+
+    /// "Find it" on the image whose link is `dest`, nearest `near`.
+    fn locate(h: &mut Harness, dest: &str, near: usize) -> Relink {
+        let request = Request::Locate(Relink { dest: dest.into(), near, mark: None });
+        let Request::Locate(relink) = super::mark_image_request(&mut h.editor, &h.note, request) else { panic!() };
+        assert!(relink.mark.is_some());
+        relink
+    }
+
+    #[test]
+    fn a_found_file_never_writes_over_a_link_changed_meanwhile() {
+        let text = "![a](gone.png)\n![a](other.png)\n";
+        // The user retyped the link while the file was copied: theirs stays.
+        let mut h = Harness::new(text);
+        let relink = locate(&mut h, "gone.png", 0);
+        h.note.text = text.replace("gone.png", "mine.png");
+        h.frame(vec![], Modifiers::NONE);
+        h.editor.relink_image(relink, "found.png".into());
+        h.frame(vec![], Modifiers::NONE);
+        assert_eq!((h.note.text.as_str(), h.out.missed), ("![a](mine.png)\n![a](other.png)\n", 1));
+        // Two files chosen in turn: the later choice stays even when the
+        // earlier one finishes last.
+        let mut h = Harness::new(text);
+        let (first, second) = (locate(&mut h, "gone.png", 0), locate(&mut h, "gone.png", 0));
+        h.editor.relink_image(second, "second.png".into());
+        h.frame(vec![], Modifiers::NONE);
+        h.editor.relink_image(first, "first.png".into());
+        h.frame(vec![], Modifiers::NONE);
+        assert_eq!((h.note.text.as_str(), h.out.missed), ("![a](second.png)\n![a](other.png)\n", 1));
+        // Its line deleted: the next line, which starts the same, isn't
+        // taken for it.
+        let mut h = Harness::new(text);
+        let relink = locate(&mut h, "gone.png", 0);
+        h.note.text = "![a](other.png)\n".into();
+        h.frame(vec![], Modifiers::NONE);
+        h.editor.relink_image(relink, "found.png".into());
+        h.frame(vec![], Modifiers::NONE);
+        assert_eq!((h.note.text.as_str(), h.out.missed), ("![a](other.png)\n", 1));
+        // A move rewriting the link keeps it: the found file still goes in.
+        let mut h = Harness::new(text);
+        let relink = locate(&mut h, "gone.png", 0);
+        let edits = [links::Edit { range: 5..13, text: "../gone.png".into() }];
+        let after = links::apply(text, &edits);
+        h.note.text = after.clone();
+        h.editor.text_replaced(0..0, text, &edits, &after);
+        h.editor.relink_image(relink, "../found.png".into());
+        h.frame(vec![], Modifiers::NONE);
+        assert_eq!((h.note.text.as_str(), h.out.missed), ("![a](../found.png)\n![a](other.png)\n", 0));
+    }
+
+    #[test]
+    fn a_rewrite_right_after_typing_keeps_drop_points_in_place() {
+        let text = "# N\n![a](N.assets/a.png)\n\u{4e2d}";
+        let mut h = Harness::new(text);
+        jump_to(&mut h.editor, text.chars().count());
+        h.frame(vec![], Modifiers::NONE);
+        let file = egui::DroppedFile { path: Some(PathBuf::from("/a/b.png")), ..Default::default() };
+        h.frame_dropping(vec![], Modifiers::NONE, vec![file]);
+        let mark = h.out.drop_mark;
+        // Typed before a rename that rewrote the links, with no frame between.
+        h.note.text.insert(2, '\u{e9}');
+        let before = h.note.text.clone();
+        let moved = [("N.assets".to_owned(), "\u{e9}N.assets".to_owned())];
+        let edits = links::rewrite(&before, &links::Move { from: "N.md", to: "\u{e9}N.md", moved: &moved });
+        let after = links::apply(&before, &edits);
+        h.note.text = after.clone();
+        h.editor.text_replaced(0..0, &before, &edits, &after);
+        h.editor.insert_image("![b](\u{e9}N.assets/b.png)".into(), mark);
+        h.frame(vec![], Modifiers::NONE);
+        assert_eq!(h.note.text, "# \u{e9}N\n![a](\u{e9}N.assets/a.png)\n\u{4e2d}\n![b](\u{e9}N.assets/b.png)\n");
+    }
+
+    #[test]
+    fn pictures_waiting_to_go_in_follow_their_note_when_it_moves() {
+        let mut h = Harness::new("Text\n");
+        jump_to(&mut h.editor, 5);
+        h.frame(vec![], Modifiers::NONE);
+        h.editor.insert_image("![p](../Attachments/p.png)".into(), None);
+        h.editor.insert_image("![a](Cells.assets/a.png)".into(), None);
+        let moved = [("Bio/Cells.assets".to_owned(), "Bio/Lab/Cells.assets".to_owned()), ("Bio/Cells.md".to_owned(), "Bio/Lab/Cells.md".to_owned())];
+        h.editor.note_moved("Bio/Cells.md", "Bio/Lab/Cells.md", &moved);
+        h.frame(vec![], Modifiers::NONE);
+        assert_eq!(h.note.text, "Text\n![p](../../Attachments/p.png)\n![a](Cells.assets/a.png)\n");
     }
 
     #[test]
