@@ -375,22 +375,33 @@ pub fn removal(embed: &Embed, text: &str) -> Option<Change> {
 
 /// Insert `markup` at the caret (a character index) on a line of its own.
 /// Returns the change and where the caret goes: the start of the line after.
+/// On an empty line the picture goes above it and the empty line stays, so
+/// a blank line between paragraphs still parts them.
 pub fn insertion(text: &str, caret: usize, markup: &str) -> (Change, usize) {
     let at = commands::byte_at(text, caret);
     let (before, after) = text.split_at(at);
-    let mut insert = String::with_capacity(markup.len() + 2);
-    if !before.is_empty() && !before.ends_with('\n') {
-        insert.push('\n');
+    let line_start = before.is_empty() || before.ends_with('\n');
+    // Line breaks it adds are the kind the note uses.
+    let nl = if text.contains("\r\n") { "\r\n" } else { "\n" };
+    let mut insert = String::with_capacity(markup.len() + 4);
+    if !line_start {
+        insert.push_str(nl);
     }
     insert.push_str(markup);
-    let mut caret = caret + insert.chars().count() + 1;
-    if after.starts_with('\n') {
+    let line_break = ["\r\n", "\n"].into_iter().find(|b| after.starts_with(b));
+    let skip = match line_break {
+        Some(b) if line_start => {
+            insert.push_str(b);
+            0
+        }
         // The caret moves past the line break already there.
-    } else if after.starts_with("\r\n") {
-        caret += 1;
-    } else {
-        insert.push('\n');
-    }
+        Some(b) => b.len(),
+        None => {
+            insert.push_str(nl);
+            0
+        }
+    };
+    let caret = caret + insert.chars().count() + skip;
     (Change { range: at..at, expect: String::new(), text: insert }, caret)
 }
 
@@ -799,6 +810,20 @@ mod tests {
         assert_eq!((links::apply("line\n", &[c.as_edit()]), caret), ("line\n![i](i.png)\n".to_owned(), 17));
         let (c, caret) = insertion("a\nb", 1, "![i](i.png)");
         assert_eq!((links::apply("a\nb", &[c.as_edit()]), caret), ("a\n![i](i.png)\nb".to_owned(), 14));
+        // On the blank line between paragraphs: it stays, below the picture,
+        // and the caret with it, so the next picture keeps it too.
+        let (c, caret) = insertion("a\n\nb", 2, "![i](i.png)");
+        assert_eq!((links::apply("a\n\nb", &[c.as_edit()]), caret), ("a\n![i](i.png)\n\nb".to_owned(), 14));
+        let (c, caret) = insertion("\nb", 0, "![i](i.png)");
+        assert_eq!((links::apply("\nb", &[c.as_edit()]), caret), ("![i](i.png)\n\nb".to_owned(), 12));
+        // A note with Windows line breaks gets them in the line it gains.
+        let crlf = "a\r\n\r\nb";
+        let (c, caret) = insertion(crlf, 3, "![i](i.png)");
+        assert_eq!((links::apply(crlf, &[c.as_edit()]), caret), ("a\r\n![i](i.png)\r\n\r\nb".to_owned(), 16));
+        let (c, caret) = insertion(crlf, 1, "![i](i.png)");
+        assert_eq!((links::apply(crlf, &[c.as_edit()]), caret), ("a\r\n![i](i.png)\r\n\r\nb".to_owned(), 16));
+        let (c, caret) = insertion("a\r\nb", 4, "![i](i.png)");
+        assert_eq!((links::apply("a\r\nb", &[c.as_edit()]), caret), ("a\r\nb\r\n![i](i.png)\r\n".to_owned(), 19));
         // Without a mark, a relink finds the image by what it said, nearest where it was.
         let twice = "![a](gone.png)\n![b](gone.png)\n";
         let r = Relink { dest: "gone.png".into(), near: 15, mark: None };

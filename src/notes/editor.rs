@@ -1582,6 +1582,20 @@ mod tests {
     }
 
     #[test]
+    fn pictures_dropped_in_turn_keep_the_blank_line_below_them() {
+        let text = "Pictures go here:\n\nThe end.";
+        let mut h = Harness::new(text);
+        jump_to(&mut h.editor, "Pictures go here:".len());
+        h.frame(vec![], Modifiers::NONE);
+        // Two drops, each finished before the next arrived.
+        for markup in ["![a](N.assets/a.png)", "![b](N.assets/b.png)"] {
+            h.editor.insert_image(markup.into(), None);
+            h.frame(vec![], Modifiers::NONE);
+        }
+        assert_eq!(h.note.text, "Pictures go here:\n![a](N.assets/a.png)\n![b](N.assets/b.png)\n\nThe end.");
+    }
+
+    #[test]
     fn a_found_file_relinks_the_image_it_was_found_for() {
         let mut h = Harness::new("![a](gone.png)\ntext ![b](gone.png)\n");
         let near = h.note.text.rfind("![b]").unwrap();

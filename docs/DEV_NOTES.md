@@ -203,7 +203,9 @@ decoding, textures) and `view` (layout and drawing in the editor and reading vie
   128 MiB budget. JPEG sizes come from the markers (`jpeg_size`), never a full read.
 * Drops come from `raw.dropped_files`. The editor takes everything except `.ics`, which stays for
   the calendar. `Imports` copies on a background thread and answers per file; finished copies
-  are inserted through `EditorState::insert_image`, one undo step each.
+  are inserted through `EditorState::insert_image`, one undo step each. A picture goes on a line
+  of its own (`view::insertion`); on an empty line it goes above it, so the blank line that parts
+  two paragraphs survives a run of drops.
 * `add_image` opens the source once (`open_image`) and sniffs, compares and copies from that
   handle, never the path again. Copies are written into a unique `create_new` file in the hidden
   `notes/.incoming` folder (checked to be a real folder) and only then published under their name
