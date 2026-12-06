@@ -287,7 +287,11 @@ impl Out<'_> {
         let styled = STYLED.iter().find(|(n, _)| *n == name).map(|(_, f)| *f);
         let marks = styled.is_some() || SECTIONS.iter().any(|(n, _, _)| *n == name);
         match name {
-            _ if depth >= MAX_NESTING => self.span(&line[at..i], Ink::Command, face, scale),
+            // Too deep: the rest stays plain text, never highlighted further.
+            _ if depth >= MAX_NESTING => {
+                self.span(&line[at..i], Ink::Command, face, scale);
+                return i;
+            }
             "begin" | "end" | "label" | "vspace" | "hspace" | "noindent" | "centering" | "newpage" | "clearpage"
             | "medskip" | "bigskip" | "smallskip" | "vfill" | "hfill" => {
                 // Structure and layout recede: the command and its argument.
@@ -535,7 +539,9 @@ pub(crate) fn wrap_environment(text: &mut String, selection: Range<usize>, env: 
     let r = byte_range(text, selection);
     let span = line_span(text, &r);
     let lines: Vec<&str> = text[span.clone()].split('\n').collect();
-    let crlf = lines.iter().any(|l| l.ends_with('\r'));
+    // The lines' own endings, else the one before them (the last line of a
+    // file has none).
+    let crlf = lines.iter().any(|l| l.ends_with('\r')) || text[..span.start].ends_with("\r\n");
     let last_cr = lines.last().is_some_and(|l| l.ends_with('\r'));
     let nl = if crlf { "\r\n" } else { "\n" };
     let base = {
@@ -754,9 +760,12 @@ mod tests {
         assert!(text_of(&|f| f.italics && f.color == Color32::GRAY).starts_with("% note"));
         assert_eq!(text_of(&|f| f.background == Color32::GOLD), "both");
         assert_eq!(text_of(&|f| f.background == Color32::LIGHT_GRAY), "% not a comment {\n");
-        // Deep or unbalanced nesting stays cheap and literal.
+        // Deep or unbalanced nesting stays cheap and literal, and balanced
+        // nesting far past the limit doesn't recurse past it.
         let deep = "\\textbf{".repeat(5000);
         assert_eq!(highlight(&deep, style(), &[], None).text, deep);
+        let nested = "\\textbf{".repeat(20_000) + "x" + &"}".repeat(20_000);
+        assert_eq!(highlight(&nested, style(), &[], None).text, nested);
     }
 
     #[test]
@@ -798,6 +807,10 @@ mod tests {
         let caret = wrap_environment(&mut s, 0..10, "itemize", Body::Items);
         assert_eq!(s, "\\begin{itemize}\r\n  \\item milk\r\n\r\n  \\item eggs\r\n\\end{itemize}\r\n");
         assert_eq!(&s[..caret.start], "\\begin{itemize}\r\n  \\item milk\r\n\r\n  \\item eggs");
+        // The last line of a Windows file takes the line ending before it.
+        let mut tail = "Intro\r\n".to_owned();
+        wrap_environment(&mut tail, 7..7, "itemize", Body::Items);
+        assert_eq!(tail, "Intro\r\n\\begin{itemize}\r\n  \\item \r\n\\end{itemize}");
         let mut empty = String::new();
         let caret = wrap_environment(&mut empty, 0..0, "enumerate", Body::Items);
         assert_eq!(empty, "\\begin{enumerate}\n  \\item \n\\end{enumerate}");
