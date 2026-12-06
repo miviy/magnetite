@@ -2063,6 +2063,11 @@ fn commit_new_folder(st: &mut AppState) {
 
 fn commit_rename(st: &mut AppState) {
     let Some(r) = st.notes_ui.rename.take() else { return };
+    // An unedited name stays exactly as it is ("Report.md" for Report.md.md
+    // is a name, not a typed extension).
+    if r.buf.trim() == r.orig.trim() {
+        return;
+    }
     let is_folder = is_dir(&st.notes.entries, &r.rel);
     let name = if is_folder { r.buf.trim() } else { without_own_ext(r.buf.trim(), &r.rel) };
     if name.is_empty() || name == r.orig {
@@ -4142,6 +4147,29 @@ mod tests {
         assert_eq!(st.open_note.as_ref().unwrap().rel, "Notes/Self.txt");
         assert_eq!(st.open_note.as_ref().unwrap().text, "See [[Self.md]] and [[List]].");
         assert_eq!(st.notes.read("Notes/Self.txt").unwrap(), "See [[Self.md]] and [[List]].");
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn unedited_names_that_look_like_extensions_stay() {
+        let root = std::env::temp_dir().join(format!("magnetite-unedited-names-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let mut st = AppState::new(crate::storage::Storage::new(root.clone()));
+        let nb = st.notes.create_dir("", "Notes").unwrap();
+        for file in ["Report.md.md", "data.txt.txt"] {
+            std::fs::write(root.join("notes/Notes").join(file), "x").unwrap();
+        }
+        st.notes.scan();
+        for (rel, orig) in [("Notes/Report.md.md", "Report.md"), ("Notes/data.txt.txt", "data.txt")] {
+            st.notes_ui.rename = Some(Rename { rel: rel.into(), orig: orig.into(), buf: orig.into(), focus: false });
+            commit_rename(&mut st);
+            assert!(st.notes.exists(rel), "{rel} keeps its name");
+        }
+        // Typing the extension out still names the file without doubling it.
+        st.notes_ui.rename = Some(Rename { rel: "Notes/data.txt.txt".into(), orig: "data.txt".into(), buf: "facts.txt".into(), focus: false });
+        commit_rename(&mut st);
+        assert!(st.notes.exists("Notes/facts.txt"));
+        assert!(is_dir(&st.notes.entries, &nb));
         std::fs::remove_dir_all(root).unwrap();
     }
 

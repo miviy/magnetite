@@ -1329,9 +1329,13 @@ impl LinkIndex {
                         headings_of(open_text)
                     } else if let Some(h) = self.indexed_headings(&rel) {
                         Rc::clone(h)
-                    } else {
-                        // Not indexed (very large): read it for this list.
+                    } else if Format::of(&rel) == Some(Format::Markdown) && within_index_limit(notes, &rel) {
+                        // Not indexed yet: read it for this list.
                         notes.read(&rel).map(|text| headings_of(&text)).unwrap_or_else(|_| Rc::from(Vec::new()))
+                    } else {
+                        // Other documents have no headings to link to, and a
+                        // note too large to index is never read here.
+                        Rc::from(Vec::new())
                     };
                     (list, nfc(file_stem(&rel)).into_owned())
                 }
@@ -1374,6 +1378,11 @@ impl LinkIndex {
             });
         }
     }
+}
+
+/// The file at `rel` is small enough to index (and read while typing).
+fn within_index_limit(notes: &NoteStore, rel: &str) -> bool {
+    notes.abs(rel).ok().and_then(|p| std::fs::metadata(p).ok()).is_some_and(|m| m.len() <= MAX_INDEXED_BYTES)
 }
 
 /// Read and parse a note for the index: its links and headings (none, and
@@ -1765,6 +1774,27 @@ mod tests {
         assert!(index.links_of("Plain.txt").is_empty());
         index.update("Plain.txt", "[[Index]] again", None);
         assert_eq!(index.backlinks("Index.md"), ["Real.md".to_string()]);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn heading_suggestions_read_only_markdown_notes() {
+        let root = std::env::temp_dir().join(format!("magnetite-links-headings-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("Index.md"), "x").unwrap();
+        std::fs::write(root.join("data.csv"), "# Fake\n1,2\n").unwrap();
+        std::fs::write(root.join("Notes.md"), "# Real\n").unwrap();
+        let mut notes = NoteStore::new(root.clone());
+        notes.scan();
+        let mut index = LinkIndex::default();
+        index.refresh(&notes, &BTreeMap::new(), None);
+        let mut out = Vec::new();
+        index.suggest(&notes, "data.csv#", "Index.md", "", 10, &mut out);
+        assert!(out.iter().all(|s| !s.label.contains("Fake")), "a data file is never read for headings");
+        out.clear();
+        index.suggest(&notes, "Notes#", "Index.md", "", 10, &mut out);
+        assert!(out.iter().any(|s| s.label.contains("Real")));
         std::fs::remove_dir_all(root).unwrap();
     }
 
