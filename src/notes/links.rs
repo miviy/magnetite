@@ -666,6 +666,41 @@ pub(crate) struct Fix {
     pub kind: LinkKind,
     pub from: String,
     pub to: String,
+    /// The note (or folder, with `folder`) the link should lead to, so a
+    /// fix that has to wait can be written for wherever it is by then.
+    pub goal: String,
+    pub folder: bool,
+}
+
+/// A fix that had to wait, brought up to date with the notes as they are.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum Retarget {
+    /// The fix, with the destination its goal needs now.
+    Fix(Fix),
+    /// The goal no longer exists (trashed or deleted).
+    Gone,
+    /// No link text leads to the goal.
+    Unnamed,
+}
+
+/// Bring a waiting `fix` for a link in the note at `src` up to date:
+/// write it for wherever its goal is now.
+pub(crate) fn retarget(names: &Names, src: &str, fix: &Fix) -> Retarget {
+    let goal = if fix.folder {
+        if !names.is_folder(&fix.goal) {
+            return Retarget::Gone;
+        }
+        Goal::Folder(&fix.goal)
+    } else {
+        if !names.is_note(&fix.goal) {
+            return Retarget::Gone;
+        }
+        Goal::Note(&fix.goal)
+    };
+    match rewrite_dest(names, fix.kind, &fix.from, src, goal) {
+        Some(to) => Retarget::Fix(Fix { to, ..fix.clone() }),
+        None => Retarget::Unnamed,
+    }
 }
 
 /// `text` with every link written `fix.from` (of `fix.kind`) given the
@@ -1081,7 +1116,14 @@ impl LinkIndex {
                 };
                 match rewrite_dest(new, l.kind, &l.dest, &src, goal) {
                     Some(to) if to != *l.dest => {
-                        plan.fixes.entry(src.clone()).or_default().push(Fix { kind: l.kind, from: l.dest.to_string(), to });
+                        let fix = Fix {
+                            kind: l.kind,
+                            from: l.dest.to_string(),
+                            to,
+                            goal: goal_rel.clone(),
+                            folder: matches!(goal, Goal::Folder(_)),
+                        };
+                        plan.fixes.entry(src.clone()).or_default().push(fix);
                     }
                     Some(_) => {}
                     None => plan.lost.push((src.clone(), l.dest.to_string())),
@@ -1425,8 +1467,8 @@ mod tests {
     fn applying_fixes_moves_the_caret_with_the_text() {
         let text = "See [[Old]] and [x](Old.md) but `[[Old]]` and [[Old|label]]";
         let fixes = [
-            Fix { kind: LinkKind::Wiki, from: "Old".into(), to: "Newer name".into() },
-            Fix { kind: LinkKind::Markdown, from: "Old.md".into(), to: "Newer%20name.md".into() },
+            Fix { kind: LinkKind::Wiki, from: "Old".into(), to: "Newer name".into(), goal: "Newer name.md".into(), folder: false },
+            Fix { kind: LinkKind::Markdown, from: "Old.md".into(), to: "Newer%20name.md".into(), goal: "Newer name.md".into(), folder: false },
         ];
         let (out, edits) = apply_fixes(text, &fixes).unwrap();
         assert_eq!(out, "See [[Newer name]] and [x](Newer%20name.md) but `[[Old]]` and [[Newer name|label]]");

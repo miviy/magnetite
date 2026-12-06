@@ -7,7 +7,8 @@
 //! editors and sync tools. A link that can't be rewritten shows in red, and
 //! the page shows a warning until it is fixed or dismissed.
 use super::*;
-use crate::notes::links::{apply_fixes, moved_char_index, Fix, Plan};
+use crate::notes::links::{apply_fixes, moved_char_index, retarget, Fix, Plan, Retarget};
+use crate::notes::store::hash_str;
 
 /// Most notes listed under "Linked from" (each one is read for its line).
 const MAX_LINKED_FROM: usize = 100;
@@ -36,16 +37,52 @@ pub(super) struct Backlink {
     at: usize,
 }
 
-/// Links that could not be updated after a file operation.
+/// Links in one note that could not be updated after file operations:
+/// either rewrites that failed (`fixes`, to try again) or links that now
+/// find a different note and can't be pointed back (`lost`).
 pub(super) struct LinkProblem {
     /// The note holding the links (its path now).
     note: String,
     /// Why (the error, or what the links do now).
     reason: String,
-    /// The rewrites still to make (to try again).
+    /// The rewrites still to make. Each keeps its goal, so a retry writes
+    /// the destination the goal needs by then.
     fixes: Vec<Fix>,
-    /// How many links are affected.
-    links: usize,
+    /// Destinations, as written, that now lead to a different note.
+    lost: Vec<String>,
+}
+
+impl LinkProblem {
+    fn links(&self) -> usize {
+        self.fixes.len() + self.lost.len()
+    }
+}
+
+/// Record a problem, merged with an earlier one of the same kind for the
+/// same note: a later fix for the same link replaces the earlier one.
+fn add_problem(problems: &mut Vec<LinkProblem>, new: LinkProblem) {
+    let kind = new.fixes.is_empty();
+    let Some(old) = problems.iter_mut().find(|p| p.note == new.note && p.fixes.is_empty() == kind) else {
+        problems.push(new);
+        return;
+    };
+    for fix in new.fixes {
+        old.fixes.retain(|f| !(f.kind == fix.kind && f.from == fix.from));
+        old.fixes.push(fix);
+    }
+    for dest in new.lost {
+        if !old.lost.contains(&dest) {
+            old.lost.push(dest);
+        }
+    }
+    old.reason = if kind { lost_reason(&old.lost) } else { new.reason };
+}
+
+fn lost_reason(lost: &[String]) -> String {
+    match lost {
+        [one] => format!("\u{201c}{}\u{201d} now leads to a different note", one.trim()),
+        many => format!("{} now lead to different notes", count(many.len(), "link")),
+    }
 }
 
 /// Bring the index up to date with the files (cheap when nothing changed).
@@ -129,18 +166,12 @@ fn apply_plan(st: &mut AppState, plan: Plan) {
                 links += n;
                 wrote |= st.open_note.as_ref().is_none_or(|o| o.rel != rel);
             }
-            Err(reason) => {
-                let n = fixes.len();
-                problems.push(LinkProblem { note: rel, reason, fixes, links: n });
-            }
+            Err(reason) => add_problem(&mut problems, LinkProblem { note: rel, reason, fixes, lost: Vec::new() }),
         }
     }
     for (rel, dest) in plan.lost {
-        let reason = format!("\u{201c}{}\u{201d} now leads to a different note", dest.trim());
-        match problems.iter_mut().find(|p| p.note == rel && p.fixes.is_empty()) {
-            Some(p) => p.links += 1,
-            None => problems.push(LinkProblem { note: rel, reason, fixes: Vec::new(), links: 1 }),
-        }
+        let lost = vec![dest];
+        add_problem(&mut problems, LinkProblem { note: rel, reason: lost_reason(&lost), fixes: Vec::new(), lost });
     }
     st.report_history_warning();
     if wrote {
@@ -151,11 +182,8 @@ fn apply_plan(st: &mut AppState, plan: Plan) {
     }
     if !problems.is_empty() {
         st.toast_err("Some links couldn't be updated: they now show in red");
-        let nui = &mut st.notes_ui;
         for p in problems {
-            // A newer problem with the same note replaces the older one.
-            nui.link_problems.retain(|old| !(old.note == p.note && old.fixes.is_empty() == p.fixes.is_empty()));
-            nui.link_problems.push(p);
+            add_problem(&mut st.notes_ui.link_problems, p);
         }
     }
 }
@@ -175,20 +203,35 @@ fn rewrite_note(st: &mut AppState, rel: &str, fixes: &[Fix]) -> Result<usize, St
         return Ok(edits.len());
     }
     let mut changed = 0;
-    st.notes
+    let mut hashes = None;
+    let wrote = st
+        .notes
         .rewrite(rel, |text| {
-            let (text, edits) = apply_fixes(text, fixes)?;
+            let (new, edits) = apply_fixes(text, fixes)?;
             changed = edits.len();
-            Some(text)
+            hashes = Some((hash_str(text), hash_str(&new)));
+            Some(new)
         })
-        .map(|_| changed)
-        .map_err(|e| e.to_string())
+        .map_err(|e| e.to_string())?;
+    // A note named from its first line is recognized by its content: the
+    // naming record follows the rewrite, if it described the old content.
+    if let (true, Some((old, new))) = (wrote, hashes) {
+        if let Some(record) = st.store.auto_note_names.get_mut(crate::notes::path_key(rel).as_ref()) {
+            if record.hash == Some(old) {
+                record.hash = Some(new);
+                st.store.dirty = true;
+            }
+        }
+    }
+    Ok(if wrote { changed } else { 0 })
 }
 
-/// Try the rewrites that failed again.
+/// Try the rewrites that failed again, each written for wherever its goal
+/// is now. A fix whose goal is gone is dropped: its link shows in red.
 pub(super) fn retry(st: &mut AppState) {
     links_before(st);
     let problems = std::mem::take(&mut st.notes_ui.link_problems);
+    let names = Names::new(&st.notes.entries, &st.store.note_aliases);
     let mut fixed = 0;
     for mut p in problems {
         if p.fixes.is_empty() {
@@ -198,11 +241,29 @@ pub(super) fn retry(st: &mut AppState) {
         if !st.notes.exists(&p.note) {
             continue; // deleted or moved away since
         }
+        let mut unnamed = Vec::new();
+        let mut fixes = Vec::new();
+        for f in &p.fixes {
+            match retarget(&names, &p.note, f) {
+                Retarget::Fix(f) => fixes.push(f),
+                Retarget::Gone => {}
+                Retarget::Unnamed => unnamed.push(f.clone()),
+            }
+        }
+        if !unnamed.is_empty() {
+            let reason = "no link text leads to the note it should open".to_owned();
+            let problem = LinkProblem { note: p.note.clone(), reason, fixes: unnamed, lost: Vec::new() };
+            add_problem(&mut st.notes_ui.link_problems, problem);
+        }
+        if fixes.is_empty() {
+            continue;
+        }
+        p.fixes = fixes;
         match rewrite_note(st, &p.note, &p.fixes) {
             Ok(n) => fixed += n,
             Err(reason) => {
                 p.reason = reason;
-                st.notes_ui.link_problems.push(p);
+                add_problem(&mut st.notes_ui.link_problems, p);
             }
         }
     }
@@ -216,11 +277,17 @@ pub(super) fn retry(st: &mut AppState) {
     }
 }
 
-/// A note moved from `old` to `new`: so do its reported problems.
+/// A note or folder moved from `old` to `new`: so do the notes with
+/// problems and the goals of their waiting fixes.
 pub(super) fn problems_moved(nui: &mut NotesUi, old: &str, new: &str) {
     for p in &mut nui.link_problems {
         if let Some(moved) = rewrite_rel(old, new, &p.note) {
             p.note = moved;
+        }
+        for f in &mut p.fixes {
+            if let Some(moved) = rewrite_rel(old, new, &f.goal) {
+                f.goal = moved;
+            }
         }
     }
 }
@@ -430,7 +497,7 @@ pub(super) fn problems_banner(ui: &mut egui::Ui, st: &AppState, pal: &Palette, a
     if problems.is_empty() {
         return;
     }
-    let links: usize = problems.iter().map(|p| p.links).sum();
+    let links: usize = problems.iter().map(LinkProblem::links).sum();
     let can_retry = problems.iter().any(|p| !p.fixes.is_empty());
     egui::Frame::NONE
         .fill(pal.danger.gamma_multiply(0.12))
@@ -631,6 +698,95 @@ mod tests {
         assert_ne!(now.as_deref(), Some("Math/Linear maps.md"));
         assert!(st.toasts.iter().any(|t| t.text.contains("updating links is off")));
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    /// A rename that rewrites links in a closed note keeps that note's
+    /// automatic name working. A first-line rename that rewrites a link
+    /// inside the renamed note reaches the disk before another note opens.
+    #[test]
+    fn rewrites_keep_automatic_names_and_reach_the_disk() {
+        let root = std::env::temp_dir().join(format!("magnetite-links-auto-names-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let mut st = AppState::new(Storage::new(root.clone()));
+        let math = st.notes.create_dir("", "Math").unwrap();
+        let physics = st.notes.create_dir("", "Physics").unwrap();
+        st.notes.create_note(&math, "B", "").unwrap();
+        new_note(&mut st, Some(&physics), NewName::FirstLine(UNTITLED), "", Caret::Start).unwrap();
+        edit(&mut st, "Alpha\nSee [[B]].");
+        assert!(st.save_all());
+        assert_eq!(open_rel(&st), "Physics/Alpha.md");
+        new_note(&mut st, Some(&physics), NewName::FirstLine(UNTITLED), "", Caret::Start).unwrap();
+        edit(&mut st, "Gamma\nAfter [[Alpha]].");
+        assert!(st.save_all());
+        assert_eq!(open_rel(&st), "Physics/Gamma.md");
+
+        // Alpha takes the name "B": its own [[B]] would now open itself, so
+        // it is rewritten to Math's B, and switching notes saves that.
+        assert!(st.open_note("Physics/Alpha.md"));
+        edit(&mut st, "B\nSee [[B]].");
+        assert!(st.open_note("Physics/Gamma.md"));
+        assert_eq!(st.notes.read("Physics/B.md").unwrap(), "B\nSee [[Math/B]].");
+
+        // Gamma was rewritten while closed and still names itself.
+        assert_eq!(st.open_note.as_ref().unwrap().text, "Gamma\nAfter [[B]].");
+        assert!(st.store.auto_note_names.contains_key("Physics/Gamma.md"));
+        edit(&mut st, "Delta\nAfter [[B]].");
+        assert!(st.save_all());
+        assert_eq!(open_rel(&st), "Physics/Delta.md");
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    /// A fix that has to wait follows its note through later renames, so
+    /// trying again writes where the note is now.
+    #[test]
+    fn waiting_fixes_follow_later_renames() {
+        let root = std::env::temp_dir().join(format!("magnetite-links-retarget-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let mut st = AppState::new(Storage::new(root.clone()));
+        let math = st.notes.create_dir("", "Math").unwrap();
+        st.notes.create_dir("", "Physics").unwrap();
+        st.notes.create_note(&math, "A", "").unwrap();
+        let lab = st.notes.abs("Physics/Lab.md").unwrap();
+        std::fs::write(&lab, b"See [[A]] \xff\n").unwrap();
+        st.notes.scan();
+        let rename = |st: &mut AppState, rel: &str, from: &str, to: &str| {
+            st.notes_ui.rename = Some(Rename { rel: rel.into(), orig: from.into(), buf: to.into(), focus: false });
+            commit_rename(st);
+        };
+        rename(&mut st, "Math/A.md", "A", "B");
+        assert_eq!(st.notes_ui.link_problems.len(), 1);
+        rename(&mut st, "Math/B.md", "B", "C");
+        assert_eq!(st.notes_ui.link_problems[0].fixes[0].goal, "Math/C.md");
+
+        std::fs::write(&lab, "See [[A]] fixed\n").unwrap();
+        st.notes.scan();
+        run(&mut st, vec![Action::RetryLinks]);
+        assert_eq!(st.notes.read("Physics/Lab.md").unwrap(), "See [[C]] fixed\n");
+        assert!(st.notes_ui.link_problems.is_empty());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn problems_for_one_note_merge() {
+        let fix = |from: &str, to: &str| Fix {
+            kind: crate::notes::markdown::LinkKind::Wiki,
+            from: from.into(),
+            to: to.into(),
+            goal: format!("{to}.md"),
+            folder: false,
+        };
+        let failed = |fixes| LinkProblem { note: "Lab.md".into(), reason: "denied".into(), fixes, lost: Vec::new() };
+        let lost = |dest: &str| LinkProblem { note: "Lab.md".into(), reason: String::new(), fixes: Vec::new(), lost: vec![dest.into()] };
+        let mut all = Vec::new();
+        add_problem(&mut all, failed(vec![fix("A", "B")]));
+        add_problem(&mut all, failed(vec![fix("X", "Y"), fix("A", "C")]));
+        add_problem(&mut all, lost("Q"));
+        add_problem(&mut all, lost("Q"));
+        add_problem(&mut all, lost("R"));
+        assert_eq!(all.len(), 2);
+        let tos: Vec<&str> = all[0].fixes.iter().map(|f| f.to.as_str()).collect();
+        assert_eq!(tos, ["Y", "C"]);
+        assert_eq!((all[1].links(), all[1].reason.as_str()), (2, "2 links now lead to different notes"));
     }
 
     #[test]
