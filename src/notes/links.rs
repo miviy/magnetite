@@ -1151,7 +1151,9 @@ impl LinkIndex {
         for src_old in sources {
             let file = &self.files[src_old];
             let src = mapped(src_old);
-            if is_within(&src, TRASH_DIR) || !new.is_note(&src) {
+            // Only Markdown notes are rewritten: a note that became plain
+            // text or code keeps its text exactly as it is.
+            if is_within(&src, TRASH_DIR) || !new.is_note(&src) || Format::of(&src) != Some(Format::Markdown) {
                 continue;
             }
             let moved = src != *src_old;

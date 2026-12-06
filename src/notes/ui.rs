@@ -4135,6 +4135,13 @@ mod tests {
         for dest in ["[[List]]", "List"] {
             assert_eq!(resolve_link_note(&st, &parse_link(dest), "Notes/Index.md").as_deref(), Some("Notes/List.txt"));
         }
+        // The converted document itself keeps its text exactly, links and all.
+        let own = st.notes.create_note(&nb, "Self", Format::Markdown, "See [[Self.md]] and [[List]].").unwrap();
+        assert!(st.open_note(&own));
+        change_format(&mut st, Format::Text);
+        assert_eq!(st.open_note.as_ref().unwrap().rel, "Notes/Self.txt");
+        assert_eq!(st.open_note.as_ref().unwrap().text, "See [[Self.md]] and [[List]].");
+        assert_eq!(st.notes.read("Notes/Self.txt").unwrap(), "See [[Self.md]] and [[List]].");
         std::fs::remove_dir_all(root).unwrap();
     }
 

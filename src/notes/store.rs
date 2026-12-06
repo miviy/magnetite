@@ -430,11 +430,15 @@ impl NoteStore {
         self.rename_with_ext(rel, new_name, None)
     }
 
-    /// Give a document another format: the same name and text with the
-    /// format's extension. Returns the new rel path.
+    /// Give a document another format: the same text and exactly the same
+    /// name (never cleaned up like a typed one), with the format's
+    /// extension. Returns the new rel path.
     pub fn change_format(&mut self, rel: &str, format: Format) -> io::Result<String> {
-        let stem = format::stem(rel).to_owned();
-        self.rename_with_ext(rel, &stem, Some(format.ext()))
+        let (stem, _) = split_ext(rel).ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "Not a document"))?;
+        let parent = parent_rel(rel);
+        let file = format!("{stem}.{}", format.ext());
+        let new_rel = if parent.is_empty() { file } else { format!("{parent}/{file}") };
+        self.rename_to(rel, &new_rel)
     }
 
     /// Rename in place; a file gets extension `ext`, or keeps its own.
@@ -449,12 +453,21 @@ impl NoteStore {
             None => name,
         };
         let new_rel = if parent.is_empty() { file } else { format!("{parent}/{file}") };
+        self.rename_to(rel, &new_rel)
+    }
+
+    /// Move the note or folder at `rel` to `new_rel` in the same folder,
+    /// never replacing another item, its history following.
+    fn rename_to(&mut self, rel: &str, new_rel: &str) -> io::Result<String> {
         if new_rel == rel {
-            return Ok(new_rel);
+            return Ok(new_rel.to_owned());
         }
-        let dst = self.abs(&new_rel)?;
+        let src = self.abs(rel)?;
+        let is_dir = src.is_dir();
+        let parent = parent_rel(rel);
+        let dst = self.abs(new_rel)?;
         let taken = || io::Error::new(io::ErrorKind::AlreadyExists, "An item with that name already exists");
-        if super::equivalent_name(&new_rel, rel) {
+        if super::equivalent_name(new_rel, rel) {
             // Allow case-only renames on case-insensitive filesystems, where the
             // destination is the source itself. A differently cased destination
             // can be a distinct note on Linux, so look for an exact entry.
@@ -473,10 +486,10 @@ impl NoteStore {
             rename_no_replace(&src, &dst).map_err(|e| if e.kind() == io::ErrorKind::AlreadyExists { taken() } else { e })?;
         }
         if !is_dir {
-            self.follow_history(rel, &new_rel);
+            self.follow_history(rel, new_rel);
         }
         self.scan();
-        Ok(new_rel)
+        Ok(new_rel.to_owned())
     }
 
     /// Rename a saved note to its first line, preserving existing files. Add
@@ -1055,6 +1068,24 @@ mod tests {
         fs::write(root.join("Shopping.TXT"), "theirs").unwrap();
         let backup = s.save(&mut open).unwrap().unwrap();
         assert_eq!(backup, "Shopping (external edit).TXT");
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_format_change_keeps_the_name_exactly() {
+        let root = tmp("format-name");
+        let mut s = NoteStore::new(root.clone());
+        let long = "w".repeat(130);
+        fs::write(root.join(format!("{long}.txt")), "x").unwrap();
+        s.scan();
+        assert_eq!(s.change_format(&format!("{long}.txt"), Format::Markdown).unwrap(), format!("{long}.md"));
+        #[cfg(unix)]
+        {
+            fs::write(root.join("Plan: draft  .txt"), "y").unwrap();
+            s.scan();
+            assert_eq!(s.change_format("Plan: draft  .txt", Format::Latex).unwrap(), "Plan: draft  .tex");
+        }
+        assert_eq!(s.read(&format!("{long}.md")).unwrap(), "x");
         fs::remove_dir_all(root).unwrap();
     }
 
