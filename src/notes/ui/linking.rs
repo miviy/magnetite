@@ -347,7 +347,7 @@ pub(super) fn refresh_linked_from(st: &mut AppState) {
         });
     }
     let total = sources.len();
-    let broken = index.broken_links(&st.notes, &note.rel, MAX_BROKEN);
+    let broken = index.broken_links(&note.rel, MAX_BROKEN);
     nui.linked_from = LinkedFrom { key: Some(key), rows, total, broken };
 }
 
@@ -638,7 +638,7 @@ mod tests {
         assert!(st.notes.read("Physics/Momentum.md").unwrap().contains("[[Vector algebra#Dot product]]"));
         assert!(st.open_note("Physics/Momentum.md"));
         refresh_index(&mut st);
-        assert!(!st.notes_ui.links.broken(&st.notes, "Vector algebra#Dot product", "Physics/Momentum.md"));
+        assert!(!st.notes_ui.links.broken("Vector algebra#Dot product", "Physics/Momentum.md"));
         run(&mut st, vec![Action::Link("Vector algebra#Dot product".into())]);
         assert_eq!(open_rel(&st), "Physics/Vector algebra.md");
         // Back again, through the "Linked from" list.
@@ -763,6 +763,30 @@ mod tests {
         run(&mut st, vec![Action::RetryLinks]);
         assert_eq!(st.notes.read("Physics/Lab.md").unwrap(), "See [[C]] fixed\n");
         assert!(st.notes_ui.link_problems.is_empty());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    /// A folder that arrives nearer to a folder link, by a move or as a new
+    /// folder, doesn't take the link: it is rewritten to the folder it named.
+    #[test]
+    fn folder_links_keep_their_folder() {
+        let root = std::env::temp_dir().join(format!("magnetite-links-folders-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let mut st = AppState::new(Storage::new(root.clone()));
+        for (parent, name) in [("", "Topics"), ("", "Other"), ("Other", "Topics"), ("", "Class"), ("", "Lab")] {
+            st.notes.create_dir(parent, name).unwrap();
+        }
+        st.notes.create_note("Class", "Index", "See [[Topics]].").unwrap();
+        st.notes.create_note("Lab", "Index", "See [[Topics]].").unwrap();
+
+        move_item(&mut st, "Other/Topics", "Class");
+        assert!(st.notes.exists("Class/Topics"));
+        assert_eq!(st.notes.read("Class/Index.md").unwrap(), "See [[/Topics]].");
+
+        st.notes_ui.new_folder = Some(NewFolder { parent: "Lab".into(), buf: "Topics".into(), focus: false });
+        commit_new_folder(&mut st);
+        assert!(st.notes.exists("Lab/Topics"));
+        assert_eq!(st.notes.read("Lab/Index.md").unwrap(), "See [[/Topics]].");
         std::fs::remove_dir_all(root).unwrap();
     }
 

@@ -549,7 +549,7 @@ pub fn show(
     }
     let link_gen = links.map(|l| l.index.generation());
     let cur_rel = note.rel.as_str();
-    let broken = |dest: &str| links.is_some_and(|l| l.index.broken(l.notes, dest, cur_rel));
+    let broken = |dest: &str| links.is_some_and(|l| l.index.broken(dest, cur_rel));
     scroll.show(ui, |ui| {
         // Keep a margin on both sides of the text (less in a narrow window)
         // and centre the column when the page is wider than the line length.

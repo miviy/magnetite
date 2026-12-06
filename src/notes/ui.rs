@@ -1845,8 +1845,11 @@ fn commit_new_folder(st: &mut AppState) {
     if name.is_empty() {
         return;
     }
+    links_before(st);
     match st.notes.create_dir(&nf.parent, name) {
         Ok(rel) => {
+            // A folder link that named another folder keeps leading there.
+            links_after(st, &[], std::slice::from_ref(&rel));
             reveal_folder(&mut st.notes_ui, &rel);
             st.notes_ui.scroll_to = Some(rel);
         }

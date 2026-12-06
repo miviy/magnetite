@@ -14,7 +14,6 @@
 //!   now lead elsewhere are rewritten in the files themselves.
 //! * [`LinkIndex::suggest`] ranks notes and headings while `[[` is typed.
 
-use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::hash::{Hash, Hasher};
 use std::ops::Range;
@@ -33,8 +32,6 @@ const FILE_EXTS: &[&str] = &[
 ];
 /// Notes larger than this are listed but their links are not indexed.
 const MAX_INDEXED_BYTES: u64 = 8 << 20;
-/// Notes whose headings are remembered for checking `#heading` links.
-const HEADING_CACHE: usize = 128;
 
 // ---------------------------------------------------------------------------
 // Parsing a link destination
@@ -775,6 +772,18 @@ pub(crate) struct Link {
 struct FileLinks {
     mtime: Option<SystemTime>,
     links: Vec<Link>,
+    /// For checking `#heading` links. `None` when the note wasn't read
+    /// (too large or unreadable): its headings are unknown.
+    headings: Option<Headings>,
+}
+
+/// The headings of `text`, for the index.
+fn headings_of(text: &str) -> Headings {
+    super::markdown::outline(text).into_iter().map(|(level, title, _)| (level, title)).collect()
+}
+
+fn same_links(a: &[Link], b: &[Link]) -> bool {
+    a.len() == b.len() && a.iter().zip(b).all(|(a, b)| a.dest == b.dest && a.kind == b.kind)
 }
 
 /// The distinct note links of `text`, unresolved.
@@ -802,9 +811,9 @@ pub(crate) struct LinkIndex {
     files: HashMap<String, FileLinks>,
     names: Names,
     backlinks: HashMap<String, Vec<String>>,
-    /// Changes whenever any link could lead somewhere else.
+    /// Changes whenever any link could lead somewhere else, or a note's
+    /// headings changed (a `#heading` link may now lead nowhere).
     gen: u64,
-    headings: RefCell<HashMap<String, (Option<SystemTime>, Headings)>>,
 }
 
 /// One note in a list of suggestions shown while typing a link.
@@ -854,26 +863,32 @@ impl LinkIndex {
         self.files.retain(|rel, _| names.is_note(rel));
         let removed = self.files.len() != before;
         let mut changed: Vec<String> = Vec::new();
+        let mut headings_changed = false;
         for e in notes.entries.iter().filter(|e| !e.is_dir) {
             let fresh = self.files.get(&e.rel).is_some_and(|f| e.modified.is_some() && f.mtime == e.modified);
             if fresh {
                 continue;
             }
-            let links = match open {
-                Some((rel, text)) if rel == e.rel => note_links(text),
-                _ => read_links(notes, &e.rel),
+            let (links, headings) = match open {
+                Some((rel, text)) if rel == e.rel => (note_links(text), Some(headings_of(text))),
+                _ => read_note(notes, &e.rel),
             };
-            // Edits that leave the links alone change nothing here.
+            // An edit that leaves the links alone only matters for the
+            // `#heading` links into this note, when its headings changed.
             if let Some(f) = self.files.get_mut(&e.rel) {
-                if f.links.len() == links.len() && f.links.iter().zip(&links).all(|(a, b)| a.dest == b.dest && a.kind == b.kind) {
+                if same_links(&f.links, &links) {
                     f.mtime = e.modified;
+                    if f.headings != headings {
+                        f.headings = headings;
+                        headings_changed = true;
+                    }
                     continue;
                 }
             }
-            self.files.insert(e.rel.clone(), FileLinks { mtime: e.modified, links });
+            self.files.insert(e.rel.clone(), FileLinks { mtime: e.modified, links, headings });
             changed.push(e.rel.clone());
         }
-        let any = renamed || !changed.is_empty() || removed || !self.built;
+        let relinked = renamed || !changed.is_empty() || removed || !self.built;
         if renamed || !self.built {
             let rels: Vec<String> = self.files.keys().cloned().collect();
             self.resolve_files(&rels);
@@ -881,8 +896,11 @@ impl LinkIndex {
             self.resolve_files(&changed);
         }
         self.built = true;
-        if any {
+        if relinked {
             self.rebuild_backlinks();
+        }
+        let any = relinked || headings_changed;
+        if any {
             self.gen = self.gen.wrapping_add(1);
         }
         any
@@ -898,12 +916,15 @@ impl LinkIndex {
         for l in &mut links {
             l.to = self.names.to(&l.dest, rel);
         }
-        let same = self.files.get(rel).is_some_and(|f| {
-            f.links.len() == links.len() && f.links.iter().zip(&links).all(|(a, b)| a.dest == b.dest && a.kind == b.kind && a.to == b.to)
-        });
-        self.files.insert(rel.to_owned(), FileLinks { mtime, links });
-        if !same {
+        let headings = Some(headings_of(text));
+        let old = self.files.get(rel);
+        let relinked = old.is_none_or(|f| !same_links(&f.links, &links) || f.links.iter().zip(&links).any(|(a, b)| a.to != b.to));
+        let reheaded = old.is_none_or(|f| f.headings != headings);
+        self.files.insert(rel.to_owned(), FileLinks { mtime, links, headings });
+        if relinked {
             self.rebuild_backlinks();
+        }
+        if relinked || reheaded {
             self.gen = self.gen.wrapping_add(1);
         }
     }
@@ -968,13 +989,13 @@ impl LinkIndex {
     /// The links in the note at `rel` (as last indexed) that lead nowhere,
     /// at most `limit`: (destination as written, whether it is a note in
     /// the trash).
-    pub(crate) fn broken_links(&self, notes: &NoteStore, rel: &str, limit: usize) -> Vec<(String, bool)> {
+    pub(crate) fn broken_links(&self, rel: &str, limit: usize) -> Vec<(String, bool)> {
         let mut out: Vec<(String, bool)> = Vec::new();
         for l in self.links_of(rel) {
             if out.len() >= limit {
                 break;
             }
-            if self.broken(notes, &l.dest, rel) && !out.iter().any(|(d, _)| **d == *l.dest) {
+            if self.broken(&l.dest, rel) && !out.iter().any(|(d, _)| **d == *l.dest) {
                 let trashed = matches!(self.names.target(&l.dest, rel), Target::Trashed(_));
                 out.push((l.dest.to_string(), trashed));
             }
@@ -993,35 +1014,20 @@ impl LinkIndex {
         sources.len()
     }
 
-    /// The headings of the note at `rel` (read from disk, then remembered
-    /// until the note changes).
-    pub(crate) fn headings(&self, notes: &NoteStore, rel: &str) -> Headings {
-        let mtime = self.names.by_rel.get(rel).and_then(|&i| self.names.modified[i as usize]);
-        let mut cache = self.headings.borrow_mut();
-        if let Some((at, h)) = cache.get(rel) {
-            if *at == mtime && mtime.is_some() {
-                return Rc::clone(h);
-            }
-        }
-        let list: Headings = match notes.read(rel) {
-            Ok(text) => super::markdown::outline(&text).into_iter().map(|(level, title, _)| (level, title)).collect(),
-            Err(_) => Rc::from(Vec::new()),
-        };
-        if cache.len() >= HEADING_CACHE {
-            cache.clear();
-        }
-        cache.insert(rel.to_owned(), (mtime, Rc::clone(&list)));
-        list
+    /// The headings of the note at `rel`, as indexed (`None` when unknown).
+    fn indexed_headings(&self, rel: &str) -> Option<&Headings> {
+        self.files.get(rel).and_then(|f| f.headings.as_ref())
     }
 
     /// Whether the link `dest`, written in the note at `cur_rel`, leads
     /// nowhere: no such note, a note in the trash, or a missing heading.
-    pub(crate) fn broken(&self, notes: &NoteStore, dest: &str, cur_rel: &str) -> bool {
+    /// A heading in a note too large to index isn't checked.
+    pub(crate) fn broken(&self, dest: &str, cur_rel: &str) -> bool {
         match self.names.target(dest, cur_rel) {
             Target::Missing | Target::Trashed(_) => true,
-            Target::Note(rel) => match parse_link(dest).anchor {
-                Some(anchor) => !self.headings(notes, &rel).iter().any(|(_, title)| heading_matches(title, &anchor)),
-                None => false,
+            Target::Note(rel) => match (parse_link(dest).anchor, self.indexed_headings(&rel)) {
+                (Some(anchor), Some(headings)) => !headings.iter().any(|(_, title)| heading_matches(title, &anchor)),
+                _ => false,
             },
             _ => false,
         }
@@ -1050,6 +1056,14 @@ impl LinkIndex {
                 if rel == to || is_within(rel, to) {
                     stems.insert(key.clone());
                 }
+            }
+            // Folder links name folders: a folder arriving nearer to a link
+            // can win it too.
+            for dir in self.names.dirs.iter().filter(|d| *d == old || is_within(d, old)) {
+                stems.insert(fold(nfc(file_stem(dir)).as_ref()));
+            }
+            for dir in new.dirs.iter().filter(|d| *d == to || is_within(d, to)) {
+                stems.insert(fold(nfc(file_stem(dir)).as_ref()));
             }
         }
         for rel in created {
@@ -1235,15 +1249,17 @@ impl LinkIndex {
         out: &mut Vec<Suggestion>,
     ) {
         let (headings, label): (Headings, String) = if note.trim().is_empty() {
-            let list: Headings = super::markdown::outline(open_text).into_iter().map(|(l, t, _)| (l, t)).collect();
-            (list, String::new())
+            (headings_of(open_text), String::new())
         } else {
             match self.names.resolve(&parse_link(note), cur_rel) {
                 Some(rel) if !is_within(&rel, TRASH_DIR) => {
                     let list = if rel == cur_rel {
-                        super::markdown::outline(open_text).into_iter().map(|(l, t, _)| (l, t)).collect()
+                        headings_of(open_text)
+                    } else if let Some(h) = self.indexed_headings(&rel) {
+                        Rc::clone(h)
                     } else {
-                        self.headings(notes, &rel)
+                        // Not indexed (very large): read it for this list.
+                        notes.read(&rel).map(|text| headings_of(&text)).unwrap_or_else(|_| Rc::from(Vec::new()))
                     };
                     (list, nfc(file_stem(&rel)).into_owned())
                 }
@@ -1288,13 +1304,17 @@ impl LinkIndex {
     }
 }
 
-/// Read and parse a note for the index (empty when unreadable or huge).
-fn read_links(notes: &NoteStore, rel: &str) -> Vec<Link> {
-    let Ok(path) = notes.abs(rel) else { return Vec::new() };
+/// Read and parse a note for the index: its links and headings (none, and
+/// headings unknown, when it is unreadable or huge).
+fn read_note(notes: &NoteStore, rel: &str) -> (Vec<Link>, Option<Headings>) {
+    let Ok(path) = notes.abs(rel) else { return (Vec::new(), None) };
     if std::fs::metadata(&path).is_ok_and(|m| m.len() > MAX_INDEXED_BYTES) {
-        return Vec::new();
+        return (Vec::new(), None);
     }
-    notes.read(rel).map(|text| note_links(&text)).unwrap_or_default()
+    match notes.read(rel) {
+        Ok(text) => (note_links(&text), Some(headings_of(&text))),
+        Err(_) => (Vec::new(), None),
+    }
 }
 
 /// Where a note created for the link `typed` goes: the folder part of the
@@ -1509,6 +1529,43 @@ mod tests {
         let headings: Vec<&str> = out.iter().map(|s| s.insert.as_str()).collect();
         assert_eq!(headings, ["#Genes", "#Alleles %7C traits"]);
         assert_eq!(out[1].kind, SuggestKind::Heading(2));
+    }
+
+    /// A change to a note's headings alone (made in another editor) is
+    /// seen at the next rescan: `#heading` links into it are checked again.
+    #[test]
+    fn heading_changes_recheck_heading_links() {
+        let root = std::env::temp_dir().join(format!("magnetite-links-headings-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let start = SystemTime::now() - std::time::Duration::from_secs(3600);
+        let write = |name: &str, text: &str, minutes: u64| {
+            let path = root.join(name);
+            std::fs::write(&path, text).unwrap();
+            let at = start + std::time::Duration::from_secs(60 * minutes);
+            std::fs::File::options().write(true).open(&path).unwrap().set_modified(at).unwrap();
+        };
+        write("A.md", "# A\n## Old\n", 0);
+        write("B.md", "See [[A#Old]] and [[A#New]].", 0);
+        let mut notes = NoteStore::new(root.clone());
+        notes.scan();
+        let mut index = LinkIndex::default();
+        index.refresh(&notes, &BTreeMap::new(), Some(("B.md", "See [[A#Old]] and [[A#New]].")));
+        assert!(!index.broken("A#Old", "B.md") && index.broken("A#New", "B.md"));
+        let gen = index.generation();
+
+        // Text that leaves links and headings alone changes nothing.
+        write("A.md", "# A\n## Old\nMore notes.\n", 1);
+        notes.scan();
+        index.refresh(&notes, &BTreeMap::new(), None);
+        assert_eq!(index.generation(), gen);
+
+        write("A.md", "# A\n## New\nMore notes.\n", 2);
+        notes.scan();
+        index.refresh(&notes, &BTreeMap::new(), None);
+        assert_ne!(index.generation(), gen);
+        assert!(index.broken("A#Old", "B.md") && !index.broken("A#New", "B.md"));
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
