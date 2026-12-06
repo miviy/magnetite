@@ -790,6 +790,30 @@ mod tests {
         std::fs::remove_dir_all(root).unwrap();
     }
 
+    /// A note named like a file is linked, listed and updated like any
+    /// other note; a link to a real attachment is left alone.
+    #[test]
+    fn notes_named_like_files_are_linked_notes() {
+        let root = std::env::temp_dir().join(format!("magnetite-links-file-names-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let mut st = AppState::new(Storage::new(root.clone()));
+        let dir = st.notes.create_dir("", "Notes").unwrap();
+        let report = st.notes.create_note(&dir, "Report.pdf", "").unwrap();
+        assert_eq!(report, "Notes/Report.pdf.md");
+        st.notes.create_note(&dir, "Index", "See [[Report.pdf]] and [[photo.png]].").unwrap();
+        std::fs::write(st.notes.abs("Notes/photo.png").unwrap(), b"png").unwrap();
+        st.notes.scan();
+        links_before(&mut st);
+        assert_eq!(st.notes_ui.links.backlinks(&report), ["Notes/Index.md"]);
+        assert!(!st.notes_ui.links.broken("photo.png", "Notes/Index.md"));
+
+        st.notes_ui.rename = Some(Rename { rel: report, orig: "Report.pdf".into(), buf: "Summary".into(), focus: false });
+        commit_rename(&mut st);
+        assert_eq!(st.notes.read("Notes/Index.md").unwrap(), "See [[Summary]] and [[photo.png]].");
+        assert!(st.notes_ui.link_problems.is_empty());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
     #[test]
     fn problems_for_one_note_merge() {
         let fix = |from: &str, to: &str| Fix {

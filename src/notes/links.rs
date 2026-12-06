@@ -210,14 +210,17 @@ pub(crate) fn fold(s: &str) -> String {
     icu_normalizer::ComposingNormalizer::new_nfc().normalize(&super::case_fold(s)).into_owned()
 }
 
-/// Whether a link's destination can lead to a note (not a web address, a
-/// same-note anchor or an attachment).
+/// Whether a link's destination can lead to a note: not a web address or a
+/// same-note anchor. A destination that looks like an attachment counts
+/// too, because a note can be named like a file (`Report.pdf.md` is linked
+/// as `[[Report.pdf]]`) and a note wins over an attachment, as when the
+/// link is followed. One that finds no note is indexed as leading nowhere,
+/// and isn't marked broken (see [`Names::target`]).
 fn note_link(kind: LinkKind, dest: &str) -> bool {
     if kind == LinkKind::Url || external_url(dest).is_some() || other_url_scheme(dest).is_some() {
         return false;
     }
-    let t = parse_link(dest);
-    !t.path.is_empty() && !is_file_link(&t.path)
+    !parse_link(dest).path.is_empty()
 }
 
 // ---------------------------------------------------------------------------
@@ -1431,7 +1434,14 @@ mod tests {
         );
         let indexed: Vec<String> = note_links(text).into_iter().map(|l| l.dest.into()).collect();
         assert_eq!(indexed, ["Cells", "Diagram", "../Bio/Cells.md#Parts", "quoted"]);
-        assert!(note_links("[[#Only an anchor]] [[photo.png]] [x](mailto:a@b.c) [[Cells]] [[Cells]]").len() == 1);
+        // Anchors alone and mail links are not notes. A name that looks like a
+        // file still is: a note can be called `photo.png`.
+        let indexed: Vec<String> =
+            note_links("[[#Only an anchor]] [[photo.png]] [x](mailto:a@b.c) [[Cells]] [[Cells]]")
+                .into_iter()
+                .map(|l| l.dest.into())
+                .collect();
+        assert_eq!(indexed, ["photo.png", "Cells"]);
     }
 
     #[test]
