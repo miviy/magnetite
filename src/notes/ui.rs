@@ -1851,6 +1851,12 @@ fn new_document(st: &mut AppState, folder: Option<&str>, format: Format) -> Opti
 
 /// Create a note (in `folder`, or the current folder) and open it for writing.
 fn new_note(st: &mut AppState, folder: Option<&str>, name: NewName, format: Format, content: &str, caret: Caret) -> Option<String> {
+    new_file(st, folder, name, format.ext(), content, caret)
+}
+
+/// [`new_note`] with the file's extension as given: a link to `config.yml`
+/// makes `config.yml`, which the same link then finds again.
+fn new_file(st: &mut AppState, folder: Option<&str>, name: NewName, ext: &str, content: &str, caret: Caret) -> Option<String> {
     // Save the open note first: if that fails, the editor stays on it and no
     // unused file is created.
     commit_title(st);
@@ -1865,7 +1871,7 @@ fn new_note(st: &mut AppState, folder: Option<&str>, name: NewName, format: Form
         NewName::FirstLine(title) => (title, true),
         NewName::Fixed(title) => (title, false),
     };
-    match st.notes.create_note(&folder, title, format, content) {
+    match st.notes.create_file(&folder, title, ext, content) {
         Ok(rel) => {
             let key = super::path_key(&rel).into_owned();
             if follow {
@@ -2332,9 +2338,13 @@ fn handle_link(ui: &egui::Ui, st: &mut AppState, raw: &str) {
         st.toast_err(format!("Can't open the link \u{201c}{}\u{201d}", raw.trim()));
         return;
     };
-    // A link that names an extension makes that kind of document.
-    let format = Format::of(&target.path).unwrap_or_else(|| st.settings.note_kind().note_format());
-    if let Some(rel) = new_note(st, folder.as_deref(), NewName::Fixed(&name), format, "", Caret::Start) {
+    // A link that names an extension makes that kind of document, with
+    // exactly that extension, so following the link again finds it.
+    let ext = match format::ext_of(&target.path) {
+        Some(ext) => ext.to_owned(),
+        None => st.settings.note_kind().note_format().ext().to_owned(),
+    };
+    if let Some(rel) = new_file(st, folder.as_deref(), NewName::Fixed(&name), &ext, "", Caret::Start) {
         st.toast_ok(format!("Created \u{201c}{}\u{201d}", display_name(&rel)));
     }
 }
@@ -2749,6 +2759,7 @@ fn alias_target(st: &AppState, t: &LinkTarget, cur_rel: &str, by_name: bool) -> 
     let file = with_md(&t.path);
     let cands = [if t.root { None } else { join_rel(parent_rel(cur_rel), &file) }, join_rel("", &file)];
     let stem = link_stem(&t.path);
+    let want_ext = format::ext_of(&t.path);
     let nb = notebook_of(cur_rel);
     // An exact old path first, then one that differs only in letter case.
     let by_path = cands
@@ -2759,8 +2770,12 @@ fn alias_target(st: &AppState, t: &LinkTarget, cur_rel: &str, by_name: bool) -> 
     let by_name_match = || {
         // Names match as for live notes, also in their file-name-safe form.
         let safe = sanitize_component(stem).filter(|s| s != stem);
+        // A link that names an extension only takes an old name with that extension.
+        let ext_ok = |old: &str| want_ext.is_none_or(|want| format::ext_of(old).is_some_and(|ext| ext.eq_ignore_ascii_case(want)));
         let named = |old: &&String| {
-            !stem.is_empty() && (eq_ci(link_stem(old), stem) || safe.as_deref().is_some_and(|s| eq_ci(link_stem(old), s)))
+            !stem.is_empty()
+                && ext_ok(old)
+                && (eq_ci(link_stem(old), stem) || safe.as_deref().is_some_and(|s| eq_ci(link_stem(old), s)))
         };
         let mut matches = aliases.iter().filter(|(old, _)| named(old));
         let all: Vec<_> = matches.by_ref().collect();
@@ -4234,6 +4249,35 @@ mod tests {
         let meeting = st.open_note.as_ref().unwrap();
         assert!(meeting.rel.ends_with("Meeting.txt"), "{}", meeting.rel);
         assert!(meeting.text.contains("\nDate: ") && !meeting.text.contains("**"));
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn links_that_name_an_extension_create_and_find_exactly_that_file() {
+        let root = std::env::temp_dir().join(format!("magnetite-link-ext-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let mut st = AppState::new(crate::storage::Storage::new(root.clone()));
+        let nb = st.notes.create_dir("", "Code").unwrap();
+        let index = st.notes.create_note(&nb, "Index", Format::Markdown, "").unwrap();
+        let ctx = egui::Context::default();
+        let follow = |st: &mut AppState, raw: &str| {
+            let _ = ctx.run_ui(Default::default(), |ui| handle_link(ui, st, raw));
+        };
+        // A link to a missing document makes it under the extension it names,
+        // and following it again opens that same file.
+        for _ in 0..2 {
+            assert!(st.open_note(&index));
+            follow(&mut st, "[[config.yml]]");
+            assert_eq!(st.open_note.as_ref().unwrap().rel, "Code/config.yml");
+        }
+        assert!(!st.notes.exists("Code/config.yaml") && !st.notes.exists("Code/config 2.yml"));
+        // An old automatic name answers only links with its own extension.
+        st.notes.create_note(&nb, "Shopping", Format::Markdown, "").unwrap();
+        st.store.note_aliases.insert("Code/List.md".into(), "Code/Shopping.md".into());
+        assert_eq!(alias_lookup(&st, "List", "Code/Index.md").as_deref(), Some("Code/Shopping.md"));
+        assert_eq!(alias_lookup(&st, "List.md", "Code/Index.md").as_deref(), Some("Code/Shopping.md"));
+        assert_eq!(alias_lookup(&st, "List.txt", "Code/Index.md"), None);
+        assert_eq!(st.notes.create_file("", "x", "png", "").unwrap_err().kind(), std::io::ErrorKind::InvalidInput);
         std::fs::remove_dir_all(root).unwrap();
     }
 

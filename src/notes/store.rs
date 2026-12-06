@@ -224,8 +224,17 @@ impl NoteStore {
     /// Create a document with initial content. Returns its rel path. The
     /// name is made unique by appending " 2", " 3", … if needed.
     pub fn create_note(&mut self, parent: &str, title: &str, format: Format, content: &str) -> io::Result<String> {
+        self.create_file(parent, title, format.ext(), content)
+    }
+
+    /// Create a document with extension `ext` as written (`yml`, not the
+    /// format's usual `yaml`), which must be a document's.
+    pub fn create_file(&mut self, parent: &str, title: &str, ext: &str, content: &str) -> io::Result<String> {
+        if Format::from_ext(ext).is_none() {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, format!("\u{201c}.{ext}\u{201d} files aren't documents")));
+        }
         let name = sanitize_component(title).unwrap_or_else(|| "Untitled".to_string());
-        let rel = self.unique_rel(parent, &name, Some(format.ext()))?;
+        let rel = self.unique_rel(parent, &name, Some(ext))?;
         atomic_write(&self.abs(&rel)?, content.as_bytes())?;
         self.scan();
         Ok(rel)
