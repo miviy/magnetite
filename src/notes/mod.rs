@@ -5,6 +5,7 @@ pub mod format;
 pub mod history;
 mod latex;
 mod lines;
+pub mod links;
 pub mod markdown;
 mod paper;
 pub mod store;

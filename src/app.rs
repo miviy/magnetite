@@ -1028,11 +1028,22 @@ impl MagnetiteApp {
             ConfirmAction::TrashNote(rel) => {
                 let closes_note = st.open_note.as_ref().is_some_and(|n| n.rel == rel || n.rel.starts_with(&format!("{rel}/")));
                 if closes_note && !st.flush_note() { return; }
+                crate::notes::ui::links_before(st);
+                let linked = crate::notes::ui::linked_into(st, &rel);
                 match st.notes.trash(&rel) {
                     Ok(trashed) => {
                         crate::notes::ui::relocate_auto_names(st, &rel, Some(&trashed));
                         if closes_note { st.open_note = None; }
-                        st.toast("Moved to trash (restore it from the Trash in the notes sidebar)");
+                        crate::notes::ui::links_after(st, &[(rel.clone(), trashed)], &[]);
+                        if linked > 0 {
+                            st.toast(format!(
+                                "Moved to trash. {linked} note{} link{} to it: those links show in red until you restore it.",
+                                if linked == 1 { "" } else { "s" },
+                                if linked == 1 { "s" } else { "" },
+                            ));
+                        } else {
+                            st.toast("Moved to trash (restore it from the Trash in the notes sidebar)");
+                        }
                     }
                     Err(e) => st.toast_err(format!("Could not delete: {e}")),
                 }
@@ -1810,6 +1821,58 @@ mod entry_tests {
         assert_eq!(w.app.st.editor.format(), crate::notes::format::Format::Text);
         w.quit();
         assert_eq!(std::fs::read(notes.join("CS 101/Groceries.txt")).unwrap(), edited.as_bytes());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    /// Typing `[[` in a note shows suggestions over the page. Clicking one
+    /// inserts its link and typing carries on in the note. Picking "Create"
+    /// makes the note without leaving this one. The linked note's side
+    /// panel then lists this note.
+    #[test]
+    fn wiki_link_suggestions_through_the_whole_window() {
+        let root = std::env::temp_dir().join(format!("magnetite-wiki-window-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let notes = root.join("notes");
+        std::fs::create_dir_all(notes.join("Physics")).unwrap();
+        std::fs::create_dir_all(notes.join("Math")).unwrap();
+        let lecture = "# Lecture 1\n\nMomentum.\n";
+        std::fs::write(notes.join("Physics/Lecture 1.md"), lecture).unwrap();
+        std::fs::write(notes.join("Math/Vectors.md"), "# Vectors\n\n## Dot product\n").unwrap();
+
+        let mut w = Window::open(&root);
+        w.frame(vec![]);
+        assert!(w.app.st.open_note("Physics/Lecture 1.md"));
+        crate::notes::editor::start_writing(&mut w.app.st.editor, lecture.chars().count());
+        w.frame(vec![]);
+        w.frame(vec![]);
+        w.frame(vec![Event::Text("See [[vec".into())]);
+        w.frame(vec![]);
+        assert!(w.shows("Vectors") && w.shows("Math"), "the suggestion names the note and its folder");
+        assert!(w.shows("Enter to link  \u{b7}  Esc to close"));
+        w.click_text("Vectors");
+        w.frame(vec![]);
+        assert!(w.app.st.open_note.as_ref().unwrap().text.ends_with("See [[Vectors]]"));
+        assert!(!w.shows("Enter to link  \u{b7}  Esc to close"), "the list closes");
+        assert!(w.app.st.editor.focused, "the note keeps the caret");
+
+        // A missing note: the last row creates it, and this note stays open.
+        w.frame(vec![Event::Text(" and [[Optics".into())]);
+        w.frame(vec![]);
+        assert!(w.shows("Create \u{201c}Optics\u{201d}"));
+        w.key(Key::Enter, Modifiers::NONE);
+        w.frame(vec![]);
+        assert!(notes.join("Physics/Optics.md").exists());
+        let note = w.app.st.open_note.as_ref().unwrap();
+        assert_eq!(note.rel, "Physics/Lecture 1.md");
+        assert!(note.text.ends_with("See [[Vectors]] and [[Optics]]"));
+        w.key(Key::S, Modifiers::COMMAND);
+
+        // Vectors lists the lecture that links to it.
+        assert!(w.app.st.open_note("Math/Vectors.md"));
+        w.frame(vec![]);
+        w.frame(vec![]);
+        assert!(w.shows("Linked from 1") && w.shows("Lecture 1"));
+        w.quit();
         std::fs::remove_dir_all(root).unwrap();
     }
 

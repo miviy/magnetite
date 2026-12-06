@@ -112,7 +112,7 @@ pub fn history_rel(rel: &str) -> Option<String> {
 }
 
 /// Local time, to the second, of a file time.
-fn local(t: SystemTime) -> NaiveDateTime {
+pub(super) fn local(t: SystemTime) -> NaiveDateTime {
     let at = chrono::DateTime::<chrono::Local>::from(t).naive_local();
     chrono::Timelike::with_nanosecond(&at, 0).unwrap_or(at)
 }

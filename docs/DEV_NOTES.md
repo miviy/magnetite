@@ -217,6 +217,26 @@ so the newest state is the note or task itself.
 * The UI lives in `notes/ui/history.rs` (replaces the editor while open) and the History section
   of `views/detail.rs`.
 
+## Links between notes
+
+* `notes/links.rs` holds the logic, with no UI. `markdown::for_each_link` finds links outside
+  code. `Names` resolves a destination in this order: a path relative to the note, then from the
+  root, then old paths in `note_aliases`, then the note name, preferring the note's own notebook.
+  `LinkIndex` keeps each note's links, the backlinks, and a `generation` that changes whenever a
+  link may lead somewhere else. `plan` works out the rewrites that keep every link leading where it
+  led after an operation.
+* Nothing is stored besides the notes. The index lives in memory and is rebuilt from the files
+  when the store is rescanned, re-reading only notes whose mtime changed.
+* Every operation that moves, renames, creates, trashes or restores a note calls
+  `notes::ui::links_before(st)` before it and `links_after(st, moves, created)` after it. Add both
+  to any new operation of that kind. The open note is rewritten in the editor buffer, then
+  autosaved. Other notes go through `NoteStore::rewrite`, which keeps the replaced text as a
+  version and refuses files that aren't UTF-8. Rewrites that fail go to `NotesUi.link_problems`,
+  shown as the red warning above the note.
+* The editor receives `editor::Links { index, notes }`. It uses them for the `[[` suggestions
+  (`editor/suggest.rs`) and to show links in red where `LinkIndex::broken` is true. The layout
+  cache includes the index generation in its key, so the red marks follow renames.
+
 ## Other contracts added
 
 * `st.editor.focused` (EditorState): set by the editor each frame; app.rs leaves Cmd+K to the

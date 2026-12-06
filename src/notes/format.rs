@@ -337,10 +337,18 @@ impl Format {
         }
     }
 
-    /// The source styled for editing, with find matches marked.
-    pub(crate) fn highlight(self, text: &str, style: Style, found: &[Range<usize>], active: Option<usize>) -> LayoutJob {
+    /// The source styled for editing, with find matches marked. In
+    /// Markdown, links for which `broken` is true show as leading nowhere.
+    pub(crate) fn highlight(
+        self,
+        text: &str,
+        style: Style,
+        found: &[Range<usize>],
+        active: Option<usize>,
+        broken: &dyn Fn(&str) -> bool,
+    ) -> LayoutJob {
         match self {
-            Format::Markdown => markdown::highlight(text, style, found, active),
+            Format::Markdown => markdown::highlight_with(text, style, found, active, broken),
             Format::Latex => latex::highlight(text, style, found, active),
             Format::Text | Format::Code(_) => lines::literal(text, style, self.monospace(), found, active),
         }

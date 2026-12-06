@@ -622,6 +622,7 @@ mod tests {
             weak: Color32::GRAY,
             accent: Color32::BLUE,
             link: Color32::LIGHT_BLUE,
+            broken: Color32::RED,
             code_bg: Color32::LIGHT_GRAY,
             highlight: Color32::YELLOW,
             find: Color32::GOLD,

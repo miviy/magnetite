@@ -402,14 +402,14 @@ fn build_preview(st: &AppState, view: &HistoryView, key: PreviewKey, style: Styl
         Some(Ok(base)) if view.show_changes => {
             let shown = Shown::compare(&base, &text);
             summary = shown.summary(view.selected.is_none());
-            let job = paint_changes(format.highlight(&shown.text, style, &[], None), &shown.byte_marks, colors);
+            let job = paint_changes(format.highlight(&shown.text, style, &[], None, &|_| false), &shown.byte_marks, colors);
             (job, shown.char_marks)
         }
         Some(Ok(base)) => {
             summary = Shown::compare(&base, &text).summary(view.selected.is_none());
-            (format.highlight(&text, style, &[], None), Vec::new())
+            (format.highlight(&text, style, &[], None, &|_| false), Vec::new())
         }
-        _ => (format.highlight(&text, style, &[], None), Vec::new()),
+        _ => (format.highlight(&text, style, &[], None, &|_| false), Vec::new()),
     };
     if is_current_text && view.selected.is_some() {
         summary = if summary.is_empty() { "Same text as now".into() } else { format!("{summary} \u{b7} same text as now") };

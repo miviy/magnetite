@@ -193,7 +193,7 @@ pub(crate) fn fence_depth(state: Option<Fence>) -> u8 {
 /// Whether `line`, which follows `prefix`, is inside a fenced code block
 /// (not counting its own fence markers). A fence opened inside a block
 /// quote ends when `line` leaves the quote.
-fn inside_code(prefix: &str, line: &str) -> bool {
+pub(crate) fn inside_code(prefix: &str, line: &str) -> bool {
     let mut state = None;
     for line in prefix.lines() {
         fenced_line(line, &mut state);
@@ -252,6 +252,8 @@ pub(crate) struct Style {
     pub(crate) weak: Color32,
     pub(crate) accent: Color32,
     pub(crate) link: Color32,
+    /// Links that lead nowhere (a missing note or heading).
+    pub(crate) broken: Color32,
     pub(crate) code_bg: Color32,
     pub(crate) highlight: Color32,
     pub(crate) find: Color32,
@@ -273,6 +275,7 @@ impl Style {
             weak: v.weak_text_color(),
             accent: theme::accent(s),
             link: v.hyperlink_color,
+            broken: if dark { Color32::from_rgb(240, 98, 88) } else { Color32::from_rgb(200, 40, 30) },
             code_bg: v.code_bg_color,
             highlight: if dark {
                 Color32::from_rgb(100, 81, 18)
@@ -755,17 +758,38 @@ impl Paint {
     }
 }
 
+/// [`highlight_with`] marking no link as broken (the editor and previews go
+/// through `Format::highlight`).
+#[cfg(test)]
 pub(crate) fn highlight(
     text: &str,
     style: Style,
     found: &[Range<usize>],
     active: Option<usize>,
 ) -> LayoutJob {
+    highlight_with(text, style, found, active, &|_| false)
+}
+
+/// [`highlight`], drawing the links for which `broken` returns true (given
+/// the link's destination as written) in the warning colour.
+pub(crate) fn highlight_with(
+    text: &str,
+    style: Style,
+    found: &[Range<usize>],
+    active: Option<usize>,
+    broken: &dyn Fn(&str) -> bool,
+) -> LayoutJob {
     let mut job = LayoutJob::default();
     job.text.reserve(text.len());
     let mut paint = Paint::new(text, found, active, &style);
     let mut append = |span: Span<'_>, block: Block, accent: bool| {
         let mut format = style.format(block, span);
+        if let Ink::Link(dest) = span.ink {
+            if broken(dest) {
+                format.color = style.broken;
+                format.underline = Stroke::new(1.0, style.broken);
+            }
+        }
         if accent {
             format.color = style.accent;
         }
@@ -808,6 +832,55 @@ pub(crate) fn highlight(
     job
 }
 
+/// How a link is written.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum LinkKind {
+    /// `[[destination]]` or `[[destination|label]]` (also `![[…]]`).
+    Wiki,
+    /// `[label](destination)`.
+    Markdown,
+    /// An autolink (`<https://…>`) or a bare web address.
+    Url,
+}
+
+/// A link found in note text: its destination as written and that
+/// destination's byte range in the text.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct LinkSpan<'a> {
+    pub dest: &'a str,
+    pub range: Range<usize>,
+    pub kind: LinkKind,
+}
+
+/// Every link in `text`, in order, by the same rules the editor and the
+/// reading view use: nothing inside code blocks or code spans, and nothing
+/// escaped with a backslash.
+pub(crate) fn for_each_link<'a>(text: &'a str, mut found: impl FnMut(LinkSpan<'a>)) {
+    let mut fence = None;
+    let mut offset = 0;
+    for line in text.split_inclusive('\n') {
+        let start = offset;
+        offset += line.len();
+        if fenced_line(line, &mut fence) {
+            continue;
+        }
+        let body = line.trim_end_matches(['\r', '\n']);
+        inline(body, |span| {
+            let Ink::Link(dest) = span.ink else { return };
+            // Every destination is a slice of `body`.
+            let at = dest.as_ptr() as usize - body.as_ptr() as usize;
+            let kind = if body[..at].ends_with("[[") {
+                LinkKind::Wiki
+            } else if body[..at].ends_with("](") {
+                LinkKind::Markdown
+            } else {
+                LinkKind::Url
+            };
+            found(LinkSpan { dest, range: start + at..start + at + dest.len(), kind });
+        });
+    }
+}
+
 pub(crate) fn link_at(text: &str, cursor: usize) -> Option<String> {
     let pos = commands::byte_at(text, cursor);
     let start = text[..pos].rfind('\n').map_or(0, |i| i + 1);
@@ -842,6 +915,7 @@ mod tests {
             weak: Color32::GRAY,
             accent: Color32::BLUE,
             link: Color32::LIGHT_BLUE,
+            broken: Color32::RED,
             code_bg: Color32::LIGHT_GRAY,
             highlight: Color32::YELLOW,
             find: Color32::GOLD,
@@ -878,6 +952,25 @@ mod tests {
             "strong and italic *literal* a*b"
         );
         assert_eq!(visible("``a`b`` unmatched `"), "a`b unmatched `");
+    }
+
+    #[test]
+    fn links_that_lead_nowhere_are_red() {
+        let style = text_style();
+        let text = "[[Here]] and [[Gone|label]] and [x](gone.md) `[[Gone]]`";
+        let job = highlight_with(text, style, &[], None, &|dest| dest.starts_with("Gone") || dest == "gone.md");
+        let red: Vec<&str> = job
+            .sections
+            .iter()
+            .filter(|s| s.format.color == style.broken)
+            .map(|s| &text[s.byte_range.start.0..s.byte_range.end.0])
+            .collect();
+        // The visible text of each link that leads nowhere turns red.
+        assert_eq!(red, ["label", "x"]);
+        let mut found = Vec::new();
+        for_each_link(text, |l| found.push((l.dest, l.kind, &text[l.range])));
+        assert_eq!(found.iter().filter(|f| f.0 == f.2).count(), found.len());
+        assert_eq!(found.iter().map(|f| f.1).collect::<Vec<_>>(), [LinkKind::Wiki, LinkKind::Wiki, LinkKind::Markdown]);
     }
 
     #[test]
