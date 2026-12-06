@@ -565,6 +565,8 @@ pub struct Settings {
     pub editor_font_size: f32,
     /// Maximum width of the note text column (readability), in points.
     pub editor_max_width: f32,
+    /// Rule the note page like notebook paper. Only drawn, never saved in a note.
+    pub editor_notebook_paper: bool,
     /// Seconds of idle typing before a note auto-saves.
     pub autosave_secs: f32,
     /// Use system fonts so bold/headings render with a real bold face.
@@ -634,6 +636,7 @@ impl Default for Settings {
             editor_show_outline: true,
             editor_font_size: 16.0,
             editor_max_width: 760.0,
+            editor_notebook_paper: false,
             autosave_secs: 1.0,
             system_fonts: true,
             accent: [94, 129, 244],
