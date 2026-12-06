@@ -362,31 +362,32 @@ pub(crate) fn natural_cmp(a: &str, b: &str) -> Ordering {
     }
 }
 
-/// Enter: a new line with the indentation the caret's line starts with, in
-/// the line ending the line already uses (`\r\n` in Windows files). `None`
-/// when a plain newline does just that, so the text field types it.
+/// Enter: a new line, in place of any selection, with the indentation the
+/// line starts with and in the line ending it already uses (`\r\n` in
+/// Windows files). `None` when a plain newline does just that, so the text
+/// field types it.
 pub(crate) fn enter(text: &mut String, selection: Range<usize>, keep_indent: bool, before_edit: impl FnOnce(&str)) -> Option<Range<usize>> {
-    let r = byte_range(text, selection);
-    if !r.is_empty() {
-        return None;
+    let mut r = byte_range(text, selection);
+    // Never split a "\r\n": an end between its halves leaves both.
+    let splits = |at: usize| at > 0 && text[..at].ends_with('\r') && text[at..].starts_with('\n');
+    if splits(r.start) {
+        r.start -= 1;
     }
-    let mut pos = r.start;
-    // Never split a "\r\n".
-    if pos > 0 && text[..pos].ends_with('\r') && text[pos..].starts_with('\n') {
-        pos -= 1;
+    if r.end > r.start && splits(r.end) {
+        r.end -= 1;
     }
-    let start = text[..pos].rfind('\n').map_or(0, |n| n + 1);
-    let end = text[pos..].find('\n').map_or(text.len(), |n| pos + n);
+    let start = text[..r.start].rfind('\n').map_or(0, |n| n + 1);
+    let end = text[r.start..].find('\n').map_or(text.len(), |n| r.start + n);
     let line = &text[start..end];
     let crlf = line.ends_with('\r') || text[..start].ends_with("\r\n");
-    let indent = if keep_indent { &line[..leading_ws(line).min(pos - start)] } else { "" };
+    let indent = if keep_indent { &line[..leading_ws(line).min(r.start - start)] } else { "" };
     if indent.is_empty() && !crlf {
         return None;
     }
     let insertion = format!("{}{indent}", if crlf { "\r\n" } else { "\n" });
     before_edit(text);
-    text.insert_str(pos, &insertion);
-    let caret = text[..pos + insertion.len()].chars().count();
+    text.replace_range(r.clone(), &insertion);
+    let caret = text[..r.start + insertion.len()].chars().count();
     Some(caret..caret)
 }
 
@@ -514,6 +515,18 @@ mod tests {
         let mut s = "ab\r\ncd".to_owned();
         enter(&mut s, 3..3, true, |_| {}).unwrap();
         assert_eq!(s, "ab\r\n\r\ncd");
+        // A selection is replaced by the document's own line ending.
+        let mut s = "alpha\r\nbeta\r\n".to_owned();
+        assert_eq!(enter(&mut s, 0..7, true, |_| {}), Some(2..2));
+        assert_eq!(s, "\r\nbeta\r\n");
+        let mut s = "alpha\r\nbeta\r\n".to_owned();
+        enter(&mut s, 0..6, true, |_| {}).unwrap();
+        assert_eq!(s, "\r\n\r\nbeta\r\n", "a selection ending inside \"\\r\\n\" keeps it whole");
+        let mut s = "\tx = 1\r\ny".to_owned();
+        enter(&mut s, 1..6, true, |_| {}).unwrap();
+        assert_eq!(s, "\t\r\n\t\r\ny");
+        let mut lf = "alpha\nbeta".to_owned();
+        assert_eq!(enter(&mut lf, 0..5, true, |_| {}), None, "the text field replaces it with \"\\n\" itself");
     }
 
     #[test]

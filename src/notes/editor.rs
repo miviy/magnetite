@@ -935,10 +935,14 @@ mod tests {
         h.frame(vec![], Modifiers::NONE);
         h.key(Modifiers::NONE, Key::Tab);
         assert!(h.note.text.starts_with("    def"));
-        // A Windows line ending stays one.
+        // A Windows line ending stays one, also when Enter replaces a selection.
         let mut crlf = Harness::document("a.json", "{\r\n  \"a\": 1");
         crlf.key(Modifiers::NONE, Key::Enter);
         assert_eq!(crlf.note.text, "{\r\n  \"a\": 1\r\n  ");
+        let mut list = Harness::document("List.txt", "alpha\r\nbeta\r\n");
+        list.key(Modifiers::COMMAND, Key::A);
+        list.key(Modifiers::NONE, Key::Enter);
+        assert_eq!(list.note.text, "\r\n");
     }
 
     #[test]
