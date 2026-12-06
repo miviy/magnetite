@@ -425,6 +425,29 @@ impl ViewMode {
     }
 }
 
+/// Layout of the Calendar section.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+pub enum CalendarView {
+    Day,
+    #[default]
+    Week,
+    Month,
+}
+
+impl CalendarView {
+    pub const ALL: [CalendarView; 3] = [CalendarView::Day, CalendarView::Week, CalendarView::Month];
+    pub fn label(self) -> &'static str {
+        match self {
+            CalendarView::Day => "Day",
+            CalendarView::Week => "Week",
+            CalendarView::Month => "Month",
+        }
+    }
+}
+
+/// Hour heights offered for the Day and Week grids.
+pub const CALENDAR_HOUR_HEIGHT: std::ops::RangeInclusive<f32> = 28.0..=120.0;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub enum ThemeChoice {
     #[default]
@@ -553,10 +576,23 @@ pub struct Settings {
     /// Use the system's standard title bar instead of the integrated one.
     /// Read when the window is created, so a change applies on the next launch.
     pub standard_title_bar: bool,
-    /// The Tasks and Notes sections. At least one stays on; turning one off
-    /// hides it but keeps its data.
+    /// The Tasks, Calendar and Notes sections. At least one stays on;
+    /// turning one off hides it but keeps its data.
     pub tasks_section: bool,
     pub notes_section: bool,
+    pub calendar_section: bool,
+    /// Calendar section layout.
+    pub calendar_view: CalendarView,
+    /// Hour the Day and Week grids scroll to when opened.
+    pub calendar_day_start: u8,
+    /// Height of one hour in the Day and Week grids, in points.
+    pub calendar_hour_height: f32,
+    /// Show Saturday and Sunday in the Week grid.
+    pub calendar_weekends: bool,
+    /// Length of a new event, in minutes.
+    pub calendar_event_minutes: u32,
+    /// Alert for new events, in minutes before the start.
+    pub calendar_alert_min: Option<u32>,
     /// Order and visibility of the sidebar items of each section.
     pub task_sidebar: crate::customize::SidebarLayout,
     pub note_sidebar: crate::customize::SidebarLayout,
@@ -621,6 +657,13 @@ impl Default for Settings {
             standard_title_bar: false,
             tasks_section: true,
             notes_section: true,
+            calendar_section: true,
+            calendar_view: CalendarView::Week,
+            calendar_day_start: 8,
+            calendar_hour_height: 48.0,
+            calendar_weekends: true,
+            calendar_event_minutes: 60,
+            calendar_alert_min: None,
             task_sidebar: Default::default(),
             note_sidebar: Default::default(),
             note_toolbar: crate::customize::default_tools(),

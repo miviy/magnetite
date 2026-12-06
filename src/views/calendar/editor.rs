@@ -1,0 +1,853 @@
+//! Creating and editing events.
+//!
+//! * The quick popup takes one line, the way the task quick-add does:
+//!   "Biology 9–10:15am every mon wed until dec 12 @Classes". A time range
+//!   sets the start and end, a single time starts an event of the default
+//!   length, and no time makes it all day. The same popup can add a task due
+//!   at that moment instead.
+//! * The editor panel edits the selected event with the clone / compare /
+//!   write-back pattern, so the store is only marked dirty by real changes.
+//!   A repeating event is edited as a whole series; a single occurrence is
+//!   changed by dragging it in the calendar.
+
+use chrono::{Datelike, Duration, NaiveDate, NaiveDateTime, NaiveTime, Timelike};
+use eframe::egui::{self, Align, Color32, Id as EId, Key, Layout, Order, Pos2, RichText, Sense, Stroke};
+
+use super::{parse_time_token, planner};
+use crate::events::{self, Event};
+use crate::icons::{self, Icon};
+use crate::model::{Id, RecurUnit, Recurrence};
+use crate::state::AppState;
+use crate::theme::{self, Palette};
+use crate::widgets;
+
+/// The editor panel's close button.
+pub const CLOSE_ID: &str = "magnetite.event.close";
+const TITLE_ID: &str = "magnetite.event.title";
+const POPUP_ID: &str = "magnetite.new_event";
+const POPUP_TEXT_ID: &str = "magnetite.new_event.text";
+const WEEKDAY_LETTERS: [&str; 7] = ["M", "T", "W", "T", "F", "S", "S"];
+
+// ===========================================================================
+// Quick entry
+// ===========================================================================
+
+/// Where a new event starts out: a slot in the grid, a day, or "next hour".
+#[derive(Clone, Debug)]
+pub struct NewAt {
+    pub start: NaiveDateTime,
+    pub end: NaiveDateTime,
+    pub all_day: bool,
+    /// Where the popup appears.
+    pub pos: Pos2,
+    text: String,
+    calendar: Option<Id>,
+    as_task: bool,
+    /// First frame: focus the field and ignore the click that opened it.
+    fresh: bool,
+}
+
+impl NewAt {
+    pub fn timed(start: NaiveDateTime, end: NaiveDateTime, pos: Pos2) -> Self {
+        Self { start, end: end.max(start), all_day: false, pos, text: String::new(), calendar: None, as_task: false, fresh: true }
+    }
+
+    pub fn all_day(day: NaiveDate, pos: Pos2) -> Self {
+        let start = day.and_time(NaiveTime::MIN);
+        Self { all_day: true, ..Self::timed(start, start + Duration::days(1), pos) }
+    }
+}
+
+/// What a line of text describes.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Draft {
+    pub title: String,
+    pub start: NaiveDateTime,
+    pub end: NaiveDateTime,
+    pub all_day: bool,
+    pub repeat: Option<Recurrence>,
+    pub until: Option<NaiveDate>,
+    /// Typed after `@`.
+    pub calendar: Option<String>,
+}
+
+/// Read a quick-entry line against the slot it was typed into. Dates are
+/// read relative to that slot's day, so "3pm" stays on the day it was typed
+/// into and "every mon" starts from there.
+pub fn parse_event(text: &str, at: &NewAt, monday: bool, default_min: u32) -> Option<Draft> {
+    let anchor = at.start.date().and_time(NaiveTime::MIN);
+    let (rest, range) = split_range(text.trim());
+    let (rest, until) = split_until(&rest, anchor, monday);
+    let p = crate::quickadd::parse(&rest, anchor, monday);
+    let title = p.title.trim().to_string();
+    if title.is_empty() {
+        return None;
+    }
+    let date = p.due.unwrap_or(at.start.date());
+    let slot = (at.end - at.start).max(Duration::minutes(5));
+    let (mut start, mut end, all_day) = if let Some((a, b)) = range {
+        let end = if b > a { date.and_time(b) } else { date.and_time(b) + Duration::days(1) };
+        (date.and_time(a), end, false)
+    } else if let Some(t) = p.due_time {
+        let len = p.estimate_min.map(|m| Duration::minutes(i64::from(m))).unwrap_or(if at.all_day {
+            Duration::minutes(i64::from(default_min))
+        } else {
+            slot
+        });
+        (date.and_time(t), date.and_time(t) + len, false)
+    } else if at.all_day {
+        (date.and_time(NaiveTime::MIN), date.and_time(NaiveTime::MIN) + Duration::days(1), true)
+    } else {
+        let s = date.and_time(at.start.time());
+        (s, s + slot, false)
+    };
+    let repeat = p.recurrence.map(|r| Recurrence { from_completion: false, ..r });
+    // A weekly class on Mon and Wed starts on the first of those days.
+    if let Some(r) = repeat.filter(|r| r.unit == RecurUnit::Week && r.weekdays & 0x7f != 0) {
+        for _ in 0..7 {
+            if r.weekdays & (1 << start.weekday().num_days_from_monday()) != 0 {
+                break;
+            }
+            start += Duration::days(1);
+            end += Duration::days(1);
+        }
+    }
+    Some(Draft { title, start, end, all_day, repeat, until: until.filter(|_| repeat.is_some()), calendar: p.list })
+}
+
+/// Take a time range ("9-10:15am", "2pm to 3:30pm", "from 9 to 10am") out
+/// of the text. Bare numbers ("pages 10-12") are not times.
+fn split_range(text: &str) -> (String, Option<(NaiveTime, NaiveTime)>) {
+    let words: Vec<&str> = text.split_whitespace().collect();
+    let joined = |skip: std::ops::RangeInclusive<usize>| {
+        let mut from = *skip.start();
+        // "at 9-10am", "from 9 to 10am": the connector goes too.
+        if from > 0 && matches!(words[from - 1].to_ascii_lowercase().as_str(), "at" | "from" | "@") {
+            from -= 1;
+        }
+        words.iter().enumerate().filter(|(i, _)| *i < from || *i > *skip.end()).map(|(_, w)| *w).collect::<Vec<_>>().join(" ")
+    };
+    for i in 0..words.len() {
+        let w = words[i].trim_start_matches('@');
+        if let Some((a, b)) = w.split_once(['-', '\u{2013}', '\u{2014}']) {
+            if let Some(r) = range(a, b) {
+                return (joined(i..=i), Some(r));
+            }
+        }
+        if i + 2 < words.len() && matches!(words[i + 1].to_ascii_lowercase().as_str(), "-" | "\u{2013}" | "\u{2014}" | "to" | "till") {
+            if let Some(r) = range(w, words[i + 2]) {
+                return (joined(i..=i + 2), Some(r));
+            }
+        }
+    }
+    (text.to_string(), None)
+}
+
+fn range(a: &str, b: &str) -> Option<(NaiveTime, NaiveTime)> {
+    let (a, b) = (a.trim().to_ascii_lowercase(), b.trim().trim_end_matches([',', '.', ';']).to_ascii_lowercase());
+    let half = |s: &str| {
+        if s.ends_with("pm") {
+            Some(true)
+        } else if s.ends_with("am") {
+            Some(false)
+        } else {
+            None
+        }
+    };
+    let marked = |s: &str| half(s).is_some() || s.contains(':');
+    if a.is_empty() || b.is_empty() || !(marked(&a) || marked(&b)) {
+        return None;
+    }
+    let tb = clock(&b, half(&a))?;
+    let ta = clock(&a, half(&b))?;
+    if ta < tb {
+        return Some((ta, tb));
+    }
+    // "11-1pm" means from 11am.
+    if half(&a).is_none() && half(&b) == Some(true) {
+        let morning = clock(&a, Some(false))?;
+        if morning < tb {
+            return Some((morning, tb));
+        }
+    }
+    // Both ends written out in full: past midnight ("22:00-02:00").
+    (marked(&a) && marked(&b) && ta != tb).then_some((ta, tb))
+}
+
+/// A clock time; a bare hour ("9") takes the other end's am/pm, or reads as
+/// a 24-hour time when neither end has one.
+fn clock(s: &str, half: Option<bool>) -> Option<NaiveTime> {
+    if let Some(t) = parse_time_token(s) {
+        return Some(t);
+    }
+    if !s.bytes().all(|b| b.is_ascii_digit() || b == b':') {
+        return None;
+    }
+    match half {
+        Some(pm) => parse_time_token(&format!("{s}{}", if pm { "pm" } else { "am" })),
+        None if !s.contains(':') => parse_time_token(&format!("{s}:00")),
+        None => None,
+    }
+}
+
+/// Take "until <date>" off a repeating entry.
+fn split_until(text: &str, now: NaiveDateTime, monday: bool) -> (String, Option<NaiveDate>) {
+    let words: Vec<&str> = text.split_whitespace().collect();
+    let repeats = words.iter().any(|w| matches!(w.to_ascii_lowercase().as_str(), "every" | "daily" | "weekly" | "monthly" | "yearly"));
+    let Some(pos) = words.iter().position(|w| matches!(w.to_ascii_lowercase().as_str(), "until" | "till" | "through" | "thru")) else {
+        return (text.to_string(), None);
+    };
+    if !repeats || pos + 1 >= words.len() {
+        return (text.to_string(), None);
+    }
+    // "@Classes" or "#lab" after the date belong to the whole entry.
+    let (marks, date): (Vec<&str>, Vec<&str>) = words[pos + 1..].iter().partition(|w| w.starts_with(['@', '#', '!', '~']));
+    let date = date.join(" ");
+    let p = crate::quickadd::parse(&date, now, monday);
+    // Only a date: everything was read (the parser then gives the text back as the title).
+    match p.due {
+        Some(d) if p.title == date && p.due_time.is_none() && p.recurrence.is_none() => {
+            let rest: Vec<&str> = words[..pos].iter().chain(marks.iter()).copied().collect();
+            (rest.join(" "), Some(d))
+        }
+        _ => (text.to_string(), None),
+    }
+}
+
+/// Create the event described by `text` in `at`'s slot. Returns its id.
+pub fn add_from_text(st: &mut AppState, at: NewAt, text: &str, calendar: Option<Id>) -> Option<Id> {
+    let d = parse_event(text, &at, st.settings.week_starts_monday, st.settings.calendar_event_minutes)?;
+    let named = d.calendar.as_deref().and_then(|n| {
+        st.events.calendars.iter().find(|c| !c.read_only() && c.name.eq_ignore_ascii_case(n.trim())).map(|c| c.id)
+    });
+    let cal = named.or(calendar).unwrap_or_else(|| st.events.writable_default());
+    let mut e = Event::new(cal, d.title.clone(), d.start, d.end);
+    e.all_day = d.all_day;
+    e.repeat = d.repeat;
+    e.repeat_until = d.until;
+    e.alert_min = st.settings.calendar_alert_min;
+    // Occurrences already under way don't alert.
+    e.alerted = Some(st.now);
+    let id = st.events.insert(e);
+    st.events.default_calendar = cal;
+    let when = if d.all_day {
+        widgets::friendly_date(d.start.date(), st.today)
+    } else {
+        format!("{}, {}", widgets::friendly_date(d.start.date(), st.today), events::time_range(d.start, d.end, false))
+    };
+    st.toast_ok(format!("Added \u{201c}{}\u{201d} ({when})", widgets::ellipsize(&d.title, 40)));
+    Some(id)
+}
+
+/// The floating "new event" popup (`st.cal.new_event`).
+pub fn new_event_popup(ctx: &egui::Context, st: &mut AppState, pal: &Palette) {
+    let Some(mut na) = st.cal.new_event.take() else { return };
+    let mut keep = true;
+    let mut submit = false;
+    let mut details = false;
+    let monday = st.settings.week_starts_monday;
+    let preview = parse_event(if na.text.trim().is_empty() { "x" } else { &na.text }, &na, monday, st.settings.calendar_event_minutes);
+    let cal = na.calendar.unwrap_or_else(|| st.events.writable_default());
+    let calendars: Vec<(Id, String, Color32)> =
+        st.events.calendars_sorted().iter().filter(|c| !c.read_only()).map(|c| (c.id, c.name.clone(), theme::rgb(c.color))).collect();
+    let tasks_on = st.settings.tasks_section;
+    let area = egui::Area::new(EId::new(POPUP_ID)).order(Order::Foreground).fixed_pos(na.pos).constrain(true).show(ctx, |ui| {
+        egui::Frame::popup(ui.style()).show(ui, |ui| {
+            ui.set_width(300.0);
+            ui.horizontal(|ui| {
+                if tasks_on {
+                    let mut task = na.as_task;
+                    let opts = [(false, "Event", "A class or appointment with a start and end".to_owned()), (true, "Task", "A task due at this time".to_owned())];
+                    if widgets::segmented(ui, &mut task, &opts, false) {
+                        na.as_task = task;
+                    }
+                }
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    let when = match &preview {
+                        Some(d) if !na.as_task && d.all_day => d.start.format("%a, %b %-d").to_string(),
+                        Some(d) if !na.as_task => format!("{}, {}", d.start.format("%a, %b %-d"), events::time_range(d.start, d.end, false)),
+                        _ if na.all_day => na.start.format("%a, %b %-d").to_string(),
+                        _ => format!("{}, due {}", na.start.format("%a, %b %-d"), widgets::friendly_time(na.start.time())),
+                    };
+                    ui.add(egui::Label::new(RichText::new(when).small().color(pal.muted)).truncate());
+                });
+            });
+            ui.add_space(4.0);
+            let hint = if na.as_task { "Task title, e.g. \u{201c}Lab report\u{201d}" } else { "Title, e.g. \u{201c}Biology 9\u{2013}10:15am every mon wed\u{201d}" };
+            let te = ui.add(egui::TextEdit::singleline(&mut na.text).id(EId::new(POPUP_TEXT_ID)).hint_text(hint).desired_width(f32::INFINITY));
+            if na.fresh {
+                te.request_focus();
+            }
+            if te.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
+                submit = true;
+            }
+            if let Some(r) = preview.as_ref().and_then(|d| d.repeat.map(|r| (r, d.until))).filter(|_| !na.as_task && !na.text.trim().is_empty()) {
+                let until = r.1.map(|u| format!(" until {}", u.format("%b %-d"))).unwrap_or_default();
+                ui.label(RichText::new(format!("{}{until}", r.0.describe())).small().color(pal.muted));
+            }
+            ui.add_space(4.0);
+            ui.horizontal(|ui| {
+                if !na.as_task {
+                    let current = calendars.iter().find(|c| c.0 == cal).map(|c| (c.1.clone(), c.2)).unwrap_or_default();
+                    egui::ComboBox::from_id_salt("magnetite.new_event.calendar")
+                        .selected_text(dot_text(&current.0, current.1, ui))
+                        .width(130.0)
+                        .truncate()
+                        .show_ui(ui, |ui| {
+                            for (id, name, color) in &calendars {
+                                if ui.add(egui::Button::selectable(*id == cal, dot_text(name, *color, ui))).clicked() {
+                                    na.calendar = Some(*id);
+                                }
+                            }
+                        });
+                }
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    let label = RichText::new("Add").color(Color32::WHITE);
+                    if ui.add_enabled(!na.text.trim().is_empty(), egui::Button::new(label).fill(pal.accent)).clicked() {
+                        submit = true;
+                    }
+                    if !na.as_task && ui.button("More options").on_hover_text("Add it and open all its details").clicked() {
+                        details = true;
+                    }
+                });
+            });
+        });
+    });
+    if ctx.input(|i| i.key_pressed(Key::Escape)) {
+        keep = false;
+    }
+    if !na.fresh && area.response.clicked_elsewhere() && !submit && !details {
+        keep = false;
+    }
+    if submit || details {
+        let text = if na.text.trim().is_empty() { "New event".to_string() } else { na.text.clone() };
+        if na.as_task {
+            if let Some(id) = super::add_task_on(st, na.start.date(), &text) {
+                // A grid slot gives the task its time unless the text named one,
+                // with the default reminder a typed time would have had.
+                if !na.all_day && st.store.task(id).is_some_and(|t| t.due_time.is_none()) {
+                    super::set_due(st, id, na.start.date(), Some(na.start.time()));
+                    if let Some(min) = st.settings.default_reminder_min {
+                        let at = na.start.checked_sub_signed(Duration::minutes(i64::from(min))).filter(|at| *at > st.now);
+                        if let (Some(at), Some(t)) = (at, st.store.task_mut(id)) {
+                            t.reminder = Some(at);
+                            t.reminder_fired = false;
+                        }
+                    }
+                }
+                keep = false;
+            }
+        } else if let Some(id) = add_from_text(st, na.clone(), &text, Some(cal)) {
+            if details {
+                let at = st.events.event(id).map(|e| e.start);
+                st.select_event(id, at);
+                ctx.memory_mut(|m| m.request_focus(EId::new(TITLE_ID)));
+            }
+            keep = false;
+        }
+    }
+    if keep {
+        na.fresh = false;
+        st.cal.new_event = Some(na);
+    }
+}
+
+fn dot_text(name: &str, color: Color32, ui: &egui::Ui) -> egui::text::LayoutJob {
+    let mut job = egui::text::LayoutJob::default();
+    job.append("\u{25cf}  ", 0.0, egui::TextFormat::simple(egui::FontId::proportional(12.0), color));
+    job.append(name, 0.0, egui::TextFormat::simple(egui::FontId::proportional(14.0), ui.visuals().text_color()));
+    job
+}
+
+// ===========================================================================
+// Editor panel
+// ===========================================================================
+
+/// The right-side panel for `st.selected_event`.
+pub fn panel(ui: &mut egui::Ui, st: &mut AppState) {
+    let Some(sel) = st.selected_event else { return };
+    let Some(orig) = st.events.event(sel.id).cloned() else {
+        st.selected_event = None;
+        return;
+    };
+    let pal = theme::palette(ui, &st.settings);
+    let read_only = st.events.is_read_only(orig.calendar);
+    let mut e = orig.clone();
+    let mut close = false;
+    let mut delete = false;
+    let mut duplicate = false;
+    egui::ScrollArea::vertical().id_salt("magnetite.event.scroll").auto_shrink([false, false]).show(ui, |ui| {
+        ui.add_space(8.0);
+        // Header: calendar and close.
+        ui.horizontal(|ui| {
+            if read_only {
+                let cal = st.events.calendar(e.calendar);
+                let (name, color) = cal.map(|c| (c.name.clone(), theme::rgb(c.color))).unwrap_or_default();
+                ui.label(dot_text(&name, color, ui));
+            } else {
+                calendar_combo(ui, st, &mut e);
+            }
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if icons::button_with_id(ui, EId::new(CLOSE_ID), Icon::Close, false, "Close (Esc)").clicked() {
+                    close = true;
+                }
+            });
+        });
+        ui.add_space(6.0);
+        if read_only {
+            read_only_view(ui, st, &e, sel.at, &pal);
+            return;
+        }
+        // While the title is being edited it may be empty for a moment (clear
+        // it and type a new one); the event keeps its last non-empty title.
+        let title_id = EId::new(TITLE_ID);
+        let draft_id = title_id.with(("draft", sel.id));
+        let focused = ui.memory(|m| m.has_focus(title_id));
+        let mut text = if focused { ui.data(|d| d.get_temp::<String>(draft_id)) } else { None }.unwrap_or_else(|| e.title.clone());
+        let title = ui.add(
+            egui::TextEdit::singleline(&mut text)
+                .id(title_id)
+                .font(theme::bold(18.0))
+                .hint_text("Event title")
+                .desired_width(f32::INFINITY),
+        );
+        if !text.trim().is_empty() {
+            e.title.clone_from(&text);
+        }
+        if title.has_focus() {
+            ui.data_mut(|d| d.insert_temp(draft_id, text));
+        } else {
+            ui.data_mut(|d| d.remove::<String>(draft_id));
+        }
+        ui.add_space(8.0);
+        times(ui, st, &mut e, &pal);
+        ui.add_space(4.0);
+        repeat_editor(ui, st, &mut e, &pal);
+        ui.add_space(4.0);
+        row(ui, Icon::Bell, "Alert", &pal, |ui| alert_combo(ui, &mut e));
+        ui.add_space(8.0);
+        row(ui, Icon::Pin, "Place", &pal, |ui| {
+            ui.add(egui::TextEdit::singleline(&mut e.location).hint_text("Room, building or address").desired_width(f32::INFINITY));
+        });
+        row(ui, Icon::Link, "Link", &pal, |ui| {
+            ui.horizontal(|ui| {
+                let open = crate::ics::safe_link(&e.url);
+                let w = ui.available_width() - if open.is_some() { 56.0 } else { 0.0 };
+                ui.add(egui::TextEdit::singleline(&mut e.url).hint_text("Meeting or course page").desired_width(w.max(60.0)));
+                if let Some(url) = open {
+                    if ui.button("Open").on_hover_text(&url).clicked() {
+                        if let Err(err) = crate::feeds::open_link(&url) {
+                            st.toast_err(err);
+                        }
+                    }
+                }
+            });
+        });
+        row(ui, Icon::Text, "Notes", &pal, |ui| {
+            ui.add(egui::TextEdit::multiline(&mut e.notes).hint_text("Notes").desired_rows(4).desired_width(f32::INFINITY));
+        });
+        ui.add_space(10.0);
+        ui.separator();
+        ui.horizontal(|ui| {
+            if ui.button("Duplicate").on_hover_text("A copy of this event, one week later").clicked() {
+                duplicate = true;
+            }
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                let label = if e.repeat.is_some() { "Delete\u{2026}" } else { "Delete" };
+                if ui.add(egui::Button::new(RichText::new(label).color(pal.danger))).clicked() {
+                    delete = true;
+                }
+            });
+        });
+    });
+    if !read_only && e != orig {
+        // Only real edits reach the store (and the disk).
+        e.title = crate::model::clean_name(&e.title, &orig.title);
+        // A new start, alert or rule asks again; a new end alone doesn't.
+        if e.start != orig.start || e.alert_min != orig.alert_min || e.repeat != orig.repeat {
+            e.alerted = Some(st.now);
+        }
+        if e.calendar != orig.calendar {
+            st.events.default_calendar = e.calendar;
+        }
+        if let Some(dst) = st.events.event_mut(sel.id) {
+            *dst = e;
+        }
+    }
+    if duplicate {
+        if let Some(mut copy) = st.events.event(sel.id).cloned() {
+            copy.shift(Duration::weeks(1));
+            copy.uid = String::new();
+            copy.alerted = Some(st.now);
+            let id = st.events.insert(copy);
+            st.select_event(id, None);
+        }
+    }
+    if delete {
+        planner::change_event(st, sel.id, sel.at.unwrap_or(orig.start), planner::Change::Delete);
+    }
+    if close {
+        st.selected_event = None;
+    }
+}
+
+/// One labelled property row with an icon.
+fn row(ui: &mut egui::Ui, icon: Icon, tip: &str, pal: &Palette, add: impl FnOnce(&mut egui::Ui)) {
+    ui.horizontal_top(|ui| {
+        let (rect, resp) = ui.allocate_exact_size(egui::vec2(22.0, 24.0), Sense::hover());
+        icons::paint(ui.painter(), rect.center(), icon, pal.muted);
+        resp.on_hover_text(tip);
+        ui.vertical(add);
+    });
+}
+
+fn calendar_combo(ui: &mut egui::Ui, st: &AppState, e: &mut Event) {
+    let calendars: Vec<(Id, String, Color32)> =
+        st.events.calendars_sorted().iter().filter(|c| !c.read_only()).map(|c| (c.id, c.name.clone(), theme::rgb(c.color))).collect();
+    let current = calendars.iter().find(|c| c.0 == e.calendar).map(|c| (c.1.clone(), c.2)).unwrap_or_default();
+    egui::ComboBox::from_id_salt("magnetite.event.calendar").selected_text(dot_text(&current.0, current.1, ui)).width(170.0).truncate().show_ui(ui, |ui| {
+        for (id, name, color) in &calendars {
+            if ui.add(egui::Button::selectable(*id == e.calendar, dot_text(name, *color, ui))).clicked() {
+                e.calendar = *id;
+            }
+        }
+    });
+}
+
+/// All day, start and end.
+fn times(ui: &mut egui::Ui, st: &AppState, e: &mut Event, pal: &Palette) {
+    let today = st.today;
+    let monday = st.settings.week_starts_monday;
+    let len = e.duration();
+    row(ui, Icon::Clock, "When", pal, |ui| {
+        let mut all_day = e.all_day;
+        if ui.checkbox(&mut all_day, "All day").changed() {
+            e.all_day = all_day;
+            if all_day {
+                let first = e.start.date();
+                let last = (e.end - Duration::seconds(1)).date().max(first);
+                e.start = first.and_time(NaiveTime::MIN);
+                e.end = last.and_time(NaiveTime::MIN) + Duration::days(1);
+            } else {
+                let hour = NaiveTime::from_hms_opt((u32::from(st.settings.calendar_day_start) + 1).min(22), 0, 0).unwrap_or(NaiveTime::MIN);
+                e.start = e.start.date().and_time(hour);
+                e.end = e.start + Duration::minutes(i64::from(st.settings.calendar_event_minutes));
+            }
+        }
+        // Starts: moving the start keeps the length.
+        ui.horizontal(|ui| {
+            ui.add_sized([40.0, 20.0], egui::Label::new(RichText::new("Starts").color(pal.muted)));
+            let mut day = Some(e.start.date());
+            if widgets::date_picker_button(ui, "magnetite.event.start_day", &mut day, today, monday) {
+                if let Some(d) = day {
+                    e.start = d.and_time(e.start.time());
+                    e.end = e.start + len;
+                }
+            }
+            if !e.all_day {
+                let mut t = e.start.time();
+                if time_select(ui, "magnetite.event.start_time", &mut t, None) {
+                    e.start = e.start.date().and_time(t);
+                    e.end = e.start + len;
+                }
+            }
+        });
+        ui.horizontal(|ui| {
+            ui.add_sized([40.0, 20.0], egui::Label::new(RichText::new("Ends").color(pal.muted)));
+            // An all-day event's end is the midnight after its last day.
+            let shown_end = if e.all_day { e.end - Duration::days(1) } else { e.end };
+            let mut day = Some(shown_end.date());
+            if widgets::date_picker_button(ui, "magnetite.event.end_day", &mut day, today, monday) {
+                if let Some(d) = day {
+                    e.end = if e.all_day { d.and_time(NaiveTime::MIN) + Duration::days(1) } else { d.and_time(e.end.time()) };
+                }
+            }
+            if !e.all_day {
+                let mut t = e.end.time();
+                let from = (e.end.date() == e.start.date()).then(|| e.start.time());
+                if time_select(ui, "magnetite.event.end_time", &mut t, from) {
+                    e.end = e.end.date().and_time(t);
+                }
+            }
+        });
+        if e.end < e.start || (e.all_day && e.end <= e.start) {
+            e.end = if e.all_day { e.start + Duration::days(1) } else { e.start + Duration::minutes(15) };
+        }
+    });
+}
+
+fn repeat_editor(ui: &mut egui::Ui, st: &AppState, e: &mut Event, pal: &Palette) {
+    row(ui, Icon::Repeat, "Repeat", pal, |ui| {
+        let label = |u: Option<RecurUnit>| match u {
+            None => "Doesn\u{2019}t repeat",
+            Some(RecurUnit::Day) => "Daily",
+            Some(RecurUnit::Week) => "Weekly",
+            Some(RecurUnit::Month) => "Monthly",
+            Some(RecurUnit::Year) => "Yearly",
+        };
+        let current = e.repeat.map(|r| r.unit);
+        egui::ComboBox::from_id_salt("magnetite.event.repeat").selected_text(label(current)).width(150.0).show_ui(ui, |ui| {
+            for u in [None, Some(RecurUnit::Day), Some(RecurUnit::Week), Some(RecurUnit::Month), Some(RecurUnit::Year)] {
+                if ui.selectable_label(current == u, label(u)).clicked() && current != u {
+                    e.repeat = u.map(|unit| {
+                        let mut r = Recurrence::simple(1, unit);
+                        if unit == RecurUnit::Week {
+                            r.weekdays = 1 << e.start.weekday().num_days_from_monday();
+                        }
+                        r
+                    });
+                    if e.repeat.is_none() {
+                        e.repeat_until = None;
+                        e.skip.clear();
+                    }
+                }
+            }
+        });
+        let Some(mut rule) = e.repeat else { return };
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("Every").color(pal.muted));
+            let unit = match rule.unit {
+                RecurUnit::Day => "day",
+                RecurUnit::Week => "week",
+                RecurUnit::Month => "month",
+                RecurUnit::Year => "year",
+            };
+            let mut every = rule.every;
+            ui.add(egui::DragValue::new(&mut every).range(1..=99).speed(0.1));
+            ui.label(RichText::new(if every == 1 { unit.to_string() } else { format!("{unit}s") }).color(pal.muted));
+            rule.every = every.max(1);
+        });
+        if rule.unit == RecurUnit::Week {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 3.0;
+                for (i, letter) in WEEKDAY_LETTERS.iter().enumerate() {
+                    let on = rule.weekdays & (1 << i) != 0;
+                    let r = weekday_toggle(ui, letter, on, pal);
+                    let names = ["Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday"];
+                    if r.on_hover_text(names[i]).clicked() {
+                        let mask = rule.weekdays ^ (1 << i);
+                        // At least one day stays on.
+                        if mask & 0x7f != 0 {
+                            rule.weekdays = mask;
+                        }
+                    }
+                }
+            });
+        }
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("Until").color(pal.muted));
+            let mut until = e.repeat_until;
+            if widgets::date_picker_button(ui, "magnetite.event.until", &mut until, st.today, st.settings.week_starts_monday) {
+                e.repeat_until = until.map(|u| u.max(e.start.date()));
+            }
+            if e.repeat_until.is_none() {
+                ui.label(RichText::new("forever").small().color(pal.muted));
+            }
+        });
+        if !e.skip.is_empty() {
+            ui.horizontal(|ui| {
+                let n = e.skip.len();
+                ui.label(RichText::new(format!("{n} date{} skipped", if n == 1 { "" } else { "s" })).small().color(pal.muted));
+                if ui.small_button("Restore").on_hover_text("Bring back deleted occurrences").clicked() {
+                    e.skip.clear();
+                }
+            });
+        }
+        ui.label(RichText::new("Changes here apply to every occurrence. Drag one in the calendar to move only that one.").small().color(pal.muted));
+        // The first occurrence falls on a chosen weekday.
+        if rule.unit == RecurUnit::Week && rule.weekdays & 0x7f != 0 {
+            for _ in 0..7 {
+                if rule.weekdays & (1 << e.start.weekday().num_days_from_monday()) != 0 {
+                    break;
+                }
+                e.start += Duration::days(1);
+                e.end += Duration::days(1);
+            }
+        }
+        e.repeat = Some(rule);
+    });
+}
+
+fn weekday_toggle(ui: &mut egui::Ui, letter: &str, on: bool, pal: &Palette) -> egui::Response {
+    let (rect, resp) = ui.allocate_exact_size(egui::vec2(24.0, 24.0), Sense::click());
+    let p = ui.painter();
+    if on {
+        p.circle_filled(rect.center(), 11.0, pal.accent);
+    } else {
+        p.circle_stroke(rect.center(), 11.0, Stroke::new(1.0, if resp.hovered() { pal.accent } else { pal.border }));
+    }
+    let color = if on { Color32::WHITE } else { ui.visuals().text_color() };
+    p.text(rect.center(), egui::Align2::CENTER_CENTER, letter, egui::FontId::proportional(12.0), color);
+    resp
+}
+
+fn alert_combo(ui: &mut egui::Ui, e: &mut Event) {
+    egui::ComboBox::from_id_salt("magnetite.event.alert").selected_text(events::alert_label(e.alert_min)).width(150.0).show_ui(ui, |ui| {
+        if ui.selectable_label(e.alert_min.is_none(), "None").clicked() {
+            e.alert_min = None;
+        }
+        for m in events::ALERT_CHOICES {
+            if ui.selectable_label(e.alert_min == Some(m), events::alert_label(Some(m))).clicked() {
+                e.alert_min = Some(m);
+            }
+        }
+    });
+}
+
+fn read_only_view(ui: &mut egui::Ui, st: &mut AppState, e: &Event, at: Option<NaiveDateTime>, pal: &Palette) {
+    ui.label(RichText::new(&e.title).font(theme::bold(18.0)));
+    let start = at.unwrap_or(e.start);
+    let day = start.format("%A, %B %-d, %Y").to_string();
+    ui.label(format!("{day}\n{}", events::time_range(start, start + e.duration(), e.all_day)));
+    if let Some(r) = e.repeat {
+        let until = e.repeat_until.map(|u| format!(" until {}", u.format("%b %-d, %Y"))).unwrap_or_default();
+        ui.label(RichText::new(format!("{}{until}", r.describe())).color(pal.muted));
+    }
+    if !e.location.is_empty() {
+        row(ui, Icon::Pin, "Place", pal, |ui| {
+            ui.add(egui::Label::new(&e.location).selectable(true).wrap());
+        });
+    }
+    if let Some(url) = crate::ics::safe_link(&e.url) {
+        row(ui, Icon::Link, "Link", pal, |ui| {
+            if ui.link(widgets::ellipsize(&url, 48)).on_hover_text(&url).clicked() {
+                if let Err(err) = crate::feeds::open_link(&url) {
+                    st.toast_err(err);
+                }
+            }
+        });
+    }
+    if !e.notes.is_empty() {
+        row(ui, Icon::Text, "Notes", pal, |ui| {
+            ui.add(egui::Label::new(&e.notes).selectable(true).wrap());
+        });
+    }
+    ui.add_space(10.0);
+    ui.label(RichText::new("From a subscribed calendar, so it can\u{2019}t be changed here. Right-click it to copy it into one of your calendars.").small().color(pal.muted));
+}
+
+/// A time button that opens a list in 15-minute steps (and takes typing).
+/// `from` adds each choice's length from that time ("10:15am  1h 15m").
+pub fn time_select(ui: &mut egui::Ui, salt: &str, value: &mut NaiveTime, from: Option<NaiveTime>) -> bool {
+    let mut changed = false;
+    let id = ui.make_persistent_id(salt);
+    let opened = ui.data(|d| d.get_temp::<bool>(id.with("open")).is_some());
+    let inner = egui::ComboBox::from_id_salt(salt)
+        .selected_text(widgets::friendly_time(*value))
+        .width(84.0)
+        .height(260.0)
+        .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+        .show_ui(ui, |ui| {
+            ui.set_min_width(150.0);
+            let mut typed = ui.data(|d| d.get_temp::<String>(id.with("typed"))).unwrap_or_default();
+            let r = ui.add(egui::TextEdit::singleline(&mut typed).hint_text("Type a time").desired_width(140.0));
+            if r.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
+                if let Some(t) = clock(&typed.trim().to_ascii_lowercase().replace(' ', ""), None) {
+                    *value = t;
+                    changed = true;
+                    typed.clear();
+                    ui.close();
+                }
+            }
+            ui.data_mut(|d| d.insert_temp(id.with("typed"), typed));
+            ui.separator();
+            for i in 0..96u32 {
+                let Some(t) = NaiveTime::from_hms_opt(i / 4, (i % 4) * 15, 0) else { continue };
+                if from.is_some_and(|f| t <= f) {
+                    continue;
+                }
+                let mut label = widgets::friendly_time(t);
+                if let Some(f) = from {
+                    label.push_str(&format!("   {}", crate::quickadd::format_minutes(((t - f).num_minutes()) as u32)));
+                }
+                let near = (i64::from(value.num_seconds_from_midnight() / 60) - i64::from(i * 15)).abs() < 15;
+                let r = ui.selectable_label(t == *value, label);
+                if near && !opened {
+                    r.scroll_to_me(Some(Align::Center));
+                }
+                if r.clicked() {
+                    *value = t;
+                    changed = true;
+                    ui.close();
+                }
+            }
+        });
+    if inner.inner.is_some() {
+        ui.data_mut(|d| d.insert_temp(id.with("open"), true));
+    } else if opened {
+        ui.data_mut(|d| {
+            d.remove::<bool>(id.with("open"));
+            d.remove::<String>(id.with("typed"));
+        });
+    }
+    changed
+}
+
+// ===========================================================================
+// Tests
+// ===========================================================================
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn d(y: i32, m: u32, day: u32) -> NaiveDate {
+        NaiveDate::from_ymd_opt(y, m, day).unwrap()
+    }
+    fn dt(y: i32, m: u32, day: u32, h: u32, mi: u32) -> NaiveDateTime {
+        d(y, m, day).and_hms_opt(h, mi, 0).unwrap()
+    }
+    fn slot() -> NewAt {
+        NewAt::timed(dt(2026, 12, 2, 13, 0), dt(2026, 12, 2, 14, 0), Pos2::ZERO)
+    }
+    fn parse(text: &str, at: &NewAt) -> Draft {
+        parse_event(text, at, true, 60).unwrap_or_else(|| panic!("{text}"))
+    }
+
+    #[test]
+    fn time_ranges_set_start_and_end() {
+        let day = NewAt::all_day(d(2026, 12, 2), Pos2::ZERO);
+        let x = parse("Biology 9-10:15am", &day);
+        assert_eq!((x.title.as_str(), x.start, x.end, x.all_day), ("Biology", dt(2026, 12, 2, 9, 0), dt(2026, 12, 2, 10, 15), false));
+        let x = parse("Lab from 2pm to 4:30pm", &day);
+        assert_eq!((x.title.as_str(), x.start, x.end), ("Lab", dt(2026, 12, 2, 14, 0), dt(2026, 12, 2, 16, 30)));
+        let x = parse("Seminar 11-12:30pm", &day);
+        assert_eq!((x.start, x.end), (dt(2026, 12, 2, 11, 0), dt(2026, 12, 2, 12, 30)));
+        let x = parse("Shift 22:00 - 02:00", &day);
+        assert_eq!((x.start, x.end), (dt(2026, 12, 2, 22, 0), dt(2026, 12, 3, 2, 0)));
+        // Page numbers are not times.
+        let x = parse("Read pages 10-12", &day);
+        assert_eq!((x.title.as_str(), x.all_day), ("Read pages 10-12", true));
+    }
+
+    #[test]
+    fn single_times_dates_and_slots() {
+        // No time in a grid slot: the slot's times.
+        let x = parse("Office hours", &slot());
+        assert_eq!((x.start, x.end), (dt(2026, 12, 2, 13, 0), dt(2026, 12, 2, 14, 0)));
+        // A single time keeps the slot's length.
+        let x = parse("Dentist 3pm", &slot());
+        assert_eq!((x.title.as_str(), x.start, x.end), ("Dentist", dt(2026, 12, 2, 15, 0), dt(2026, 12, 2, 16, 0)));
+        // A date and time typed into an all-day slot: the default length.
+        let day = NewAt::all_day(d(2026, 12, 2), Pos2::ZERO);
+        let x = parse("Advisor meeting fri 10am", &day);
+        assert_eq!((x.start, x.end), (dt(2026, 12, 4, 10, 0), dt(2026, 12, 4, 11, 0)));
+        assert!(parse_event("   ", &day, true, 60).is_none());
+    }
+
+    #[test]
+    fn weekly_classes_with_an_end_date() {
+        let day = NewAt::all_day(d(2026, 12, 1), Pos2::ZERO);
+        let x = parse("Chemistry 1-2:15pm every mon wed until dec 16 @Classes", &day);
+        assert_eq!(x.title, "Chemistry");
+        let r = x.repeat.unwrap();
+        assert_eq!((r.unit, r.weekdays), (RecurUnit::Week, 0b101));
+        assert_eq!(x.until, Some(d(2026, 12, 16)));
+        assert_eq!(x.calendar.as_deref(), Some("Classes"));
+        // Begins on the first chosen weekday on or after the slot's day (a Tuesday): Wednesday.
+        assert_eq!((x.start, x.end), (dt(2026, 12, 2, 13, 0), dt(2026, 12, 2, 14, 15)));
+        // "until" without a repeat stays in the title.
+        let x = parse("Wait until noon", &day);
+        assert!(x.until.is_none());
+    }
+}

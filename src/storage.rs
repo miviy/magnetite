@@ -6,6 +6,7 @@
 //! ```text
 //! Tempo/
 //!   tasks.json        all folders, lists and active tasks
+//!   calendar.json     calendars, events and subscribed calendars
 //!   task-history.jsonl earlier versions of tasks (see `history`)
 //!   archive.jsonl     old completed tasks, one JSON object per line
 //!   settings.json     preferences
@@ -19,9 +20,11 @@ use std::io::{self, BufRead, BufReader, BufWriter, Write};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::path::{Path, PathBuf};
 
+use crate::events::EventStore;
 use crate::model::{Settings, Task, TaskStore};
 
 pub const TASKS_FILE: &str = "tasks.json";
+pub const CALENDAR_FILE: &str = "calendar.json";
 pub const ARCHIVE_FILE: &str = "archive.jsonl";
 pub const SETTINGS_FILE: &str = "settings.json";
 pub const NOTES_DIR: &str = "notes";
@@ -264,11 +267,17 @@ pub struct Storage {
     // A failed load must never turn into an autosave over the only copy.
     task_file_unreadable: std::cell::Cell<bool>,
     settings_file_unreadable: std::cell::Cell<bool>,
+    calendar_file_unreadable: std::cell::Cell<bool>,
 }
 
 impl Storage {
     pub fn new(root: PathBuf) -> Self {
-        Self { root, task_file_unreadable: false.into(), settings_file_unreadable: false.into() }
+        Self {
+            root,
+            task_file_unreadable: false.into(),
+            settings_file_unreadable: false.into(),
+            calendar_file_unreadable: false.into(),
+        }
     }
 
     pub fn tasks_path(&self) -> PathBuf {
@@ -276,6 +285,9 @@ impl Storage {
     }
     pub fn archive_path(&self) -> PathBuf {
         self.root.join(ARCHIVE_FILE)
+    }
+    pub fn calendar_path(&self) -> PathBuf {
+        self.root.join(CALENDAR_FILE)
     }
     pub fn settings_path(&self) -> PathBuf {
         self.root.join(SETTINGS_FILE)
@@ -353,6 +365,51 @@ impl Storage {
         }
         let bytes = serde_json::to_vec(store).map_err(io::Error::other)?;
         save_after_load(&self.tasks_path(), &bytes, &self.task_file_unreadable)?;
+        store.dirty = false;
+        Ok(())
+    }
+
+    /// Load calendars and events. A missing file yields the starter
+    /// calendars; an unreadable one is moved aside like `tasks.json`.
+    pub fn load_events(&self) -> (EventStore, Option<String>) {
+        let path = self.calendar_path();
+        self.calendar_file_unreadable.set(false);
+        match fs::read(&path) {
+            Ok(bytes) => match serde_json::from_slice::<EventStore>(&bytes) {
+                Ok(mut s) => {
+                    s.normalize();
+                    s.dirty = false;
+                    (s, None)
+                }
+                Err(e) => {
+                    self.calendar_file_unreadable.set(true);
+                    let message = match self.quarantine(&path) {
+                        Ok(backup) => format!("Could not read calendar.json ({e}). The original is at {}", backup.display()),
+                        Err(error) => format!("Could not preserve the unreadable calendar.json: {error}"),
+                    };
+                    (EventStore::with_defaults(), Some(message))
+                }
+            },
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                let mut fresh = EventStore::with_defaults();
+                // Written with the first event, not just for opening the app.
+                fresh.dirty = false;
+                (fresh, None)
+            }
+            Err(e) => {
+                self.calendar_file_unreadable.set(true);
+                (EventStore::with_defaults(), Some(format!("Could not open calendar.json: {e}")))
+            }
+        }
+    }
+
+    /// Save calendars and events if dirty; clears the dirty flag on success.
+    pub fn save_events(&self, store: &mut EventStore) -> io::Result<()> {
+        if !store.dirty {
+            return Ok(());
+        }
+        let bytes = serde_json::to_vec(store).map_err(io::Error::other)?;
+        save_after_load(&self.calendar_path(), &bytes, &self.calendar_file_unreadable)?;
         store.dirty = false;
         Ok(())
     }
@@ -528,7 +585,13 @@ pub fn sanitize_settings(mut s: Settings) -> Settings {
     s.pomodoro_long_break_min = s.pomodoro_long_break_min.clamp(1, 120);
     s.pomodoro_long_every = s.pomodoro_long_every.clamp(1, 12);
     s.auto_urgent_days = s.auto_urgent_days.min(60);
-    if !s.tasks_section && !s.notes_section {
+    if !crate::model::CALENDAR_HOUR_HEIGHT.contains(&s.calendar_hour_height) || !s.calendar_hour_height.is_finite() {
+        s.calendar_hour_height = d.calendar_hour_height;
+    }
+    s.calendar_day_start = s.calendar_day_start.min(23);
+    s.calendar_event_minutes = s.calendar_event_minutes.clamp(5, 24 * 60);
+    s.calendar_alert_min = s.calendar_alert_min.map(|m| m.min(7 * 24 * 60));
+    if !s.tasks_section && !s.notes_section && !s.calendar_section {
         // A hand-edited file can't leave the window empty.
         s.tasks_section = true;
     }
@@ -582,12 +645,16 @@ mod tests {
         assert_eq!(loaded, settings);
         assert_eq!(loaded.task_sidebar.items::<TaskNav>(), tasks);
 
-        // Both sections off can only come from a hand edit; Tasks comes back.
-        fs::write(dir.join(SETTINGS_FILE), br#"{"tasks_section": false, "notes_section": false, "note_toolbar": ["bold", "glitter"]}"#).unwrap();
+        // Every section off can only come from a hand edit; Tasks comes back.
+        fs::write(dir.join(SETTINGS_FILE), br#"{"tasks_section": false, "notes_section": false, "calendar_section": false, "note_toolbar": ["bold", "glitter"]}"#).unwrap();
         let (loaded, _) = Storage::new(dir.clone()).load_settings();
-        assert!(loaded.tasks_section && !loaded.notes_section);
+        assert!(loaded.tasks_section && !loaded.notes_section && !loaded.calendar_section);
         assert_eq!(crate::customize::tools(&loaded.note_toolbar), [crate::customize::Tool::Bold]);
         assert_ne!(loaded.note_toolbar, default_tools());
+        // A settings file from before the Calendar section turns it on.
+        fs::write(dir.join(SETTINGS_FILE), br#"{"tasks_section": false}"#).unwrap();
+        let (loaded, _) = Storage::new(dir.clone()).load_settings();
+        assert!(!loaded.tasks_section && loaded.calendar_section && loaded.notes_section);
         fs::remove_dir_all(dir).unwrap();
     }
 
