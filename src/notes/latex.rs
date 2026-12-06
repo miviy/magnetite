@@ -42,12 +42,12 @@ const VERBATIM: [&str; 3] = ["verbatim", "lstlisting", "minted"];
 
 /// Commands whose argument is styled like their effect.
 const STYLED: [(&str, Face); 6] = [
-    ("textbf", Face { bold: true, italic: false, mono: false }),
-    ("textit", Face { bold: false, italic: true, mono: false }),
-    ("emph", Face { bold: false, italic: true, mono: false }),
-    ("textsl", Face { bold: false, italic: true, mono: false }),
-    ("texttt", Face { bold: false, italic: false, mono: true }),
-    ("underline", Face { bold: false, italic: false, mono: false }),
+    ("textbf", Face { bold: true, italic: false, mono: false, link: false }),
+    ("textit", Face { bold: false, italic: true, mono: false, link: false }),
+    ("emph", Face { bold: false, italic: true, mono: false, link: false }),
+    ("textsl", Face { bold: false, italic: true, mono: false, link: false }),
+    ("texttt", Face { bold: false, italic: false, mono: true, link: false }),
+    ("underline", Face { bold: false, italic: false, mono: false, link: false }),
 ];
 
 pub(crate) const TABLE: &str =
@@ -61,11 +61,18 @@ struct Face {
     bold: bool,
     italic: bool,
     mono: bool,
+    /// A link's label: its text reads as a link.
+    link: bool,
 }
 
 impl Face {
     fn with(self, other: Face) -> Face {
-        Face { bold: self.bold || other.bold, italic: self.italic || other.italic, mono: self.mono || other.mono }
+        Face {
+            bold: self.bold || other.bold,
+            italic: self.italic || other.italic,
+            mono: self.mono || other.mono,
+            link: self.link || other.link,
+        }
     }
 }
 
@@ -215,6 +222,7 @@ struct Out<'a> {
 
 impl Out<'_> {
     fn span(&mut self, s: &str, ink: Ink, face: Face, scale: f32) {
+        let ink = if face.link && ink == Ink::Body { Ink::Link } else { ink };
         let size = self.style.size * scale;
         let font = if face.mono {
             FontId::monospace(size)
@@ -280,8 +288,9 @@ impl Out<'_> {
         let marks = styled.is_some() || SECTIONS.iter().any(|(n, _, _)| *n == name);
         match name {
             _ if depth >= MAX_NESTING => self.span(&line[at..i], Ink::Command, face, scale),
-            "begin" | "end" => {
-                // Structure recedes: the command and its environment's name.
+            "begin" | "end" | "label" | "vspace" | "hspace" | "noindent" | "centering" | "newpage" | "clearpage"
+            | "medskip" | "bigskip" | "smallskip" | "vfill" | "hfill" => {
+                // Structure and layout recede: the command and its argument.
                 let to = argument(i, braces).map_or(i, |c| c + 1);
                 self.span(&line[at..to], Ink::Marker, face, scale);
                 return to;
@@ -296,7 +305,7 @@ impl Out<'_> {
                     Some(label_close) => {
                         // The address fades back; the label reads as a link.
                         self.span(&line[at..close + 2], Ink::Marker, face, scale);
-                        self.tokens(line, close + 2..label_close, face, scale, braces, depth + 1);
+                        self.tokens(line, close + 2..label_close, face.with(Face { link: true, ..Face::default() }), scale, braces, depth + 1);
                         self.span("}", Ink::Marker, face, scale);
                         return label_close + 1;
                     }
@@ -729,7 +738,7 @@ mod tests {
 
     #[test]
     fn styled_source_keeps_every_character() {
-        let text = "\\section*{Intro to $\\alpha$}\r\n\\textbf{bold \\emph{both}} 50\\% % note\n\\begin{verbatim}\n% not a comment {\n\\end{verbatim}\n$$x$$ $open";
+        let text = "\\section*{Intro to $\\alpha$}\\label{s}\r\n\\textbf{bold \\emph{both}} 50\\% \\href{https://x.test}{the \\emph{site}} % note\n\\begin{verbatim}\n% not a comment {\n\\end{verbatim}\n$$x$$ $open";
         let job = highlight(text, style(), &super::super::markdown::matches(text, "BOTH"), Some(0));
         assert_eq!(job.text, text);
         let text_of = |pred: &dyn Fn(&TextFormat) -> bool| -> String {
@@ -738,6 +747,8 @@ mod tests {
         // Only commands without a visible effect stay tinted; formatting and
         // structure fade back like Markdown's marks.
         assert_eq!(text_of(&|f| f.color == Color32::BLUE), "\\alpha");
+        assert_eq!(text_of(&|f| f.color == Color32::LIGHT_BLUE && f.underline != egui::Stroke::NONE), "the site");
+        assert!(text_of(&|f| f.color == Color32::GRAY).contains("\\label{s}"));
         let faded = text_of(&|f| f.color == Color32::GRAY && !f.italics);
         assert!(faded.starts_with("\\section*{") && faded.contains("\\textbf{\\emph{}}") && faded.contains("\\begin{verbatim}"), "{faded}");
         assert!(text_of(&|f| f.italics && f.color == Color32::GRAY).starts_with("% note"));

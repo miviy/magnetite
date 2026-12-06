@@ -320,7 +320,11 @@ pub(crate) fn render(
                                     }
                                 }
                                 List::Quote => {
-                                    ui.colored_label(style.accent, "┃");
+                                    // Painted: "┃" is missing from some fonts.
+                                    let h = style.line_height(ui);
+                                    let (rect, _) = ui.allocate_exact_size(egui::vec2(8.0, h), Sense::hover());
+                                    let bar = egui::Rect::from_center_size(rect.center(), egui::vec2(3.0, h * 0.9));
+                                    ui.painter().rect_filled(bar, 1.5, style.accent);
                                 }
                                 List::Number => {
                                     ui.colored_label(

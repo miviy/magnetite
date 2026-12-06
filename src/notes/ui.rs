@@ -1347,23 +1347,17 @@ fn note_page(ui: &mut egui::Ui, st: &mut AppState) {
             .frame(egui::Frame::NONE.inner_margin(Margin { left: 0, right: 0, top: 2, bottom: 2 }))
             .show(ui, |ui| linking::problems_banner(ui, st, &pal, &mut actions));
     }
+    // The side panel holds the outline (in formats that have one) and the
+    // notes that link here.
     let outline = st.settings.editor_show_outline && format.has_outline();
     if outline && wide {
         if let Some(note) = st.open_note.as_ref() {
             refresh_outline(&mut st.notes_ui.outline, note, format);
         }
-        if !st.notes_ui.outline.items.is_empty() {
-            egui::Panel::right("note_outline")
-                .resizable(true)
-                .default_size(190.0)
-                .size_range(150.0..=360.0)
-                .frame(egui::Frame::NONE.inner_margin(Margin { left: 14, right: 0, top: 8, bottom: 0 }))
-                .show(ui, |ui| outline_panel(ui, st, &pal, &mut actions));
-        }
     } else if !outline && st.notes_ui.outline.valid {
         st.notes_ui.outline = OutlineCache::default();
     }
-    let outline_in_panel = st.settings.editor_show_outline && wide && !st.notes_ui.outline.items.is_empty();
+    let outline_in_panel = outline && wide && !st.notes_ui.outline.items.is_empty();
     if outline_in_panel || links_in_panel {
         egui::Panel::right("note_outline")
             .resizable(true)
