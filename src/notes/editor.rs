@@ -664,10 +664,10 @@ pub fn show(
                     {
                         let cursor = r.galley.cursor_from_pos(pos - r.galley_pos).index.0;
                         if ui.input(|i| i.modifiers.command || i.modifiers.ctrl) {
-                            output.open_link = if markdown {
-                                markdown::link_at(&note.text, cursor)
-                            } else {
-                                lines::url_at(&note.text, cursor)
+                            output.open_link = match format {
+                                Format::Markdown => markdown::link_at(&note.text, cursor),
+                                Format::Latex => latex::url_at(&note.text, cursor),
+                                _ => lines::url_at(&note.text, cursor),
                             };
                         } else if let Some(line) = checkbox_at(&note.text, cursor).filter(|_| markdown) {
                             checkpoint(ui.ctx(), id, &note.text, &ed.selection);

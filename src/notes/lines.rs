@@ -272,13 +272,14 @@ pub(crate) fn change_case(text: &mut String, selection: Range<usize>, case: Case
     }
 }
 
-/// Sort the selected lines, or the paragraph at the caret, in natural order
+/// Sort the selected lines, or the paragraph at the caret when nothing is
+/// selected (a selection is never widened), in natural order
 /// ("Week 2" before "Week 10"), ignoring letter case. Lines already in that
 /// order are sorted the other way round. Line endings stay where they were.
 pub(crate) fn sort_lines(text: &mut String, selection: Range<usize>) -> Range<usize> {
     let r = byte_range(text, selection);
     let mut span = line_span(text, &r);
-    if !text[span.clone()].contains('\n') {
+    if r.is_empty() {
         span = paragraph(text, span);
     }
     let lines: Vec<&str> = text[span.clone()].split('\n').collect();
@@ -492,10 +493,13 @@ mod tests {
         assert_eq!(natural_cmp("a2", "a10"), Ordering::Less);
         assert_eq!(natural_cmp("a", "ab"), Ordering::Less);
         assert_eq!(natural_cmp("B", "a"), Ordering::Greater);
-        // A lone line has nothing to sort.
+        // A lone line has nothing to sort, and a selected one is never widened.
         let mut one = "only".to_owned();
         sort_lines(&mut one, 0..0);
         assert_eq!(one, "only");
+        let mut code = "z\nb\na\n".to_owned();
+        assert_eq!(sort_lines(&mut code, 2..4), 2..4);
+        assert_eq!(code, "z\nb\na\n");
     }
 
     #[test]

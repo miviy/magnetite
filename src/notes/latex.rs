@@ -9,7 +9,7 @@ use std::ops::Range;
 use eframe::egui::{text::LayoutJob, Color32, FontId, TextFormat};
 
 use super::lines::{self, line_span, Edit};
-use super::markdown::commands::{byte_range, is_web_url, selection_after};
+use super::markdown::commands::{byte_at, byte_range, is_web_url, selection_after};
 use super::markdown::{pairs, Paint, Style};
 use crate::theme;
 
@@ -363,6 +363,50 @@ fn structural(text: &str) -> bool {
     STRUCTURAL.contains(&name)
 }
 
+/// The web address of the `\href` or `\url` under the caret (anywhere on
+/// the command, its address or its label), with LaTeX's escapes undone;
+/// otherwise a bare address.
+pub(crate) fn url_at(text: &str, cursor: usize) -> Option<String> {
+    let pos = byte_at(text, cursor);
+    let start = text[..pos].rfind('\n').map_or(0, |n| n + 1);
+    let line = text[start..].split('\n').next()?;
+    let at = pos - start;
+    let code = &line[..comment_start(line).unwrap_or(line.len())];
+    let mut braces = None;
+    for (i, _) in code.match_indices('\\').filter(|(i, _)| !escaped(code, *i)) {
+        let rest = &code[i + 1..];
+        let name = &rest[..rest.bytes().take_while(u8::is_ascii_alphabetic).count()];
+        let open = i + 1 + name.len();
+        if !matches!(name, "href" | "url") || code.as_bytes().get(open) != Some(&b'{') {
+            continue;
+        }
+        let braces = braces.get_or_insert_with(|| pairs(code, b'{', b'}'));
+        let Some(&close) = braces.get(&open) else { continue };
+        let mut end = close + 1;
+        if name == "href" && code.as_bytes().get(end) == Some(&b'{') {
+            end = braces.get(&end).map_or(end, |c| c + 1);
+        }
+        if (i..end).contains(&at) {
+            let url = unescape(&code[open + 1..close]);
+            return is_web_url(&url).then_some(url);
+        }
+    }
+    lines::url_at(text, cursor)
+}
+
+/// Text with LaTeX's escaped punctuation (`\%`, `\#`, `\_`…) as written.
+fn unescape(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut chars = s.chars().peekable();
+    while let Some(c) = chars.next() {
+        match chars.peek() {
+            Some(next) if c == '\\' && next.is_ascii_punctuation() => out.extend(chars.next()),
+            _ => out.push(c),
+        }
+    }
+    out
+}
+
 /// `%` and `#` end or break a command's argument unless escaped.
 fn escape_url(url: &str) -> String {
     url.replace('%', "\\%").replace('#', "\\#")
@@ -587,6 +631,16 @@ mod tests {
         let mut pasted = "100% docs".to_owned();
         insert_link(&mut pasted, 0..9, Some("https://e.test/#a"));
         assert_eq!(pasted, "\\href{https://e.test/\\#a}{100% docs}");
+        // Clicking a link opens its address with the escapes undone.
+        let doc = "See \\href{https://e.test/a\\%20b\\#s}{Example} or \\url{https://ctan.org/x\\_y} or https://bare.test % \\url{https://hidden.test}";
+        let at = |needle: &str| doc[..doc.find(needle).unwrap()].chars().count() + 1;
+        assert_eq!(url_at(doc, at("Example")).as_deref(), Some("https://e.test/a%20b#s"));
+        assert_eq!(url_at(doc, at("20b")).as_deref(), Some("https://e.test/a%20b#s"));
+        assert_eq!(url_at(doc, at("ctan")).as_deref(), Some("https://ctan.org/x_y"));
+        assert_eq!(url_at(doc, at("bare")).as_deref(), Some("https://bare.test"));
+        assert_eq!(url_at(doc, at("See")), None);
+        let made = href("label", "https://e.test/100%#top");
+        assert_eq!(url_at(&made, 2).as_deref(), Some("https://e.test/100%#top"), "what insert_link writes opens as it was");
 
         let mut doc = "text\nmore".to_owned();
         let sel = insert_lines(&mut doc, 2..2, TABLE);
