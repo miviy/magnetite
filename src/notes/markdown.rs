@@ -7,7 +7,7 @@ use crate::{model::Settings, theme};
 use eframe::egui::{self, text::LayoutJob, Color32, FontId, Stroke, TextFormat};
 use std::{collections::HashMap, ops::Range};
 
-pub(crate) use reading::render_with;
+pub(crate) use reading::render;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum List {
@@ -260,6 +260,12 @@ pub(crate) struct Style {
 }
 
 impl Style {
+    /// Height of a line of body text, which is also the spacing of the
+    /// notebook paper rules below the text.
+    pub(crate) fn line_height(&self, ui: &egui::Ui) -> f32 {
+        ui.fonts_mut(|fonts| fonts.row_height(&FontId::proportional(self.size)))
+    }
+
     pub(crate) fn from_ui(ui: &egui::Ui, s: &Settings) -> Self {
         let v = ui.visuals();
         let dark = v.dark_mode;

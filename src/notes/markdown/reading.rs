@@ -1,11 +1,14 @@
 //! Read-only rendering with live checkboxes and explicitly activated links.
 use super::{classify, fenced_line, inline, Block, Ink, List, Style};
+use crate::notes::paper;
 use eframe::egui::{self, text::LayoutJob, Align, CursorIcon, Label, Layout, Response, Sense};
 
 #[derive(Default)]
 pub(crate) struct ResponseData {
     pub toggle_task: Option<usize>,
     pub link: Option<String>,
+    /// Notebook paper rules, collected while the page is laid out.
+    rules: Option<paper::Lines>,
 }
 
 /// What a render collects, and how it tells broken links apart.
@@ -64,13 +67,19 @@ fn paragraph_with(
         char_pos = end;
     });
     job.wrap.max_width = ui.available_width().max(1.0);
+    // Laid out here so its rows can be ruled; the label keeps it as it is.
+    let galley = ui.fonts_mut(|fonts| fonts.layout_job(job));
     if links.is_empty() {
-        return ui.add(Label::new(job).wrap());
+        let response = ui.add(Label::new(galley.clone()));
+        if let Some(rules) = &mut result.out.rules {
+            rules.wraps(response.rect.top(), &galley);
+        }
+        return response;
     }
-    let (pos, galley, response) = Label::new(job)
-        .wrap()
-        .sense(Sense::click())
-        .layout_in_ui(ui);
+    let (pos, galley, response) = Label::new(galley).sense(Sense::click()).layout_in_ui(ui);
+    if let Some(rules) = &mut result.out.rules {
+        rules.wraps(pos.y, &galley);
+    }
     // Keyboard activation (Enter on the focused paragraph) has no pointer
     // position: open its only link, or list its links as focusable buttons.
     let chooser = response.id.with("links");
@@ -200,16 +209,31 @@ fn separator_row(line: &str) -> bool {
     })
 }
 
-/// The reading view of `text`, drawing the links for which `broken` returns
-/// true (given the destination as written) in the warning colour.
-pub(crate) fn render_with(
+/// The reading view of `text`. Links for which `broken` returns true (given
+/// the destination as written) are drawn in the warning colour.
+///
+/// `page`: the width of the page when it is ruled as notebook paper. Then
+/// each line sits on a rule: blocks follow one another without gaps and a
+/// blank line is one ruled line.
+pub(crate) fn render(
     ui: &mut egui::Ui,
     text: &str,
     style: Style,
     jump: Option<usize>,
+    page: Option<egui::Rangef>,
     broken: &dyn Fn(&str) -> bool,
 ) -> ResponseData {
     let mut result = Sink { out: ResponseData::default(), broken };
+    let pitch = style.line_height(ui);
+    let ruled = page.is_some();
+    let slot = page.map(|page| {
+        result.out.rules = Some(paper::Lines::new(ui, page));
+        // List rows, table rows and checkboxes one line of text tall.
+        let spacing = ui.spacing_mut();
+        spacing.item_spacing.y = 0.0;
+        spacing.interact_size.y = pitch;
+        paper::reserve(ui)
+    });
     let mut input = text.split_inclusive('\n').enumerate().peekable();
     let mut offset = 0;
     let mut fence = None;
@@ -217,9 +241,10 @@ pub(crate) fn render_with(
         let start = offset;
         offset += line.chars().count();
         let line = line.trim_end_matches(['\r', '\n']);
+        let code = fenced_line(line, &mut fence);
         let area = ui
             .vertical(|ui| {
-                if fenced_line(line, &mut fence) {
+                if code {
                     // Code inside a block quote is shown without its quote markers.
                     let depth = super::fence_depth(fence);
                     let mut code = String::new();
@@ -241,6 +266,7 @@ pub(crate) fn render_with(
                         }
                         code.push_str(body);
                     }
+                    // A code block covers the rules behind it.
                     egui::Frame::new()
                         .fill(style.code_bg)
                         .inner_margin(8.0)
@@ -261,6 +287,12 @@ pub(crate) fn render_with(
                 let b = classify(line);
                 let body = &line[b.indent + b.prefix..];
                 match b.kind {
+                    Block::Rule if ruled => {
+                        // A line of its own, the break drawn over its rule.
+                        let (rect, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), pitch), Sense::hover());
+                        let color = ui.visuals().widgets.noninteractive.bg_stroke.color;
+                        ui.painter().add(paper::sharp_hline(ui, rect.x_range(), rect.bottom(), color));
+                    }
                     Block::Rule => {
                         ui.separator();
                     }
@@ -330,16 +362,22 @@ pub(crate) fn render_with(
                         }
                         let cols = table_cells(line).count();
                         let space = ui.available_width() / cols.max(1) as f32;
+                        // On paper the rules mark the rows instead of stripes.
                         egui::Grid::new(("md-table", index))
-                            .striped(true)
+                            .striped(!ruled)
                             .min_col_width(0.0)
                             .max_col_width(space.max(24.0))
                             .show(ui, |ui| {
+                                let mut bottom = f32::NEG_INFINITY;
                                 for cell in table_cells(line) {
                                     let cell = decode_pipes(cell.trim());
-                                    paragraph_with(ui, &cell, Block::Plain, style, &mut result, true);
+                                    let r = paragraph_with(ui, &cell, Block::Plain, style, &mut result, true);
+                                    bottom = bottom.max(r.rect.bottom());
                                 }
                                 ui.end_row();
+                                if let Some(rules) = &mut result.out.rules {
+                                    rules.add(bottom);
+                                }
                                 if let Some((_, s)) = input.next() {
                                     offset += s.chars().count();
                                 }
@@ -347,21 +385,26 @@ pub(crate) fn render_with(
                                     input.next_if(|(_, s)| s.trim_start().starts_with('|'))
                                 {
                                     offset += row.chars().count();
+                                    let mut bottom = f32::NEG_INFINITY;
                                     for cell in table_cells(row).take(cols) {
-                                        paragraph(
+                                        let r = paragraph(
                                             ui,
                                             &decode_pipes(cell.trim()),
                                             Block::Plain,
                                             style,
                                             &mut result,
                                         );
+                                        bottom = bottom.max(r.rect.bottom());
                                     }
                                     ui.end_row();
+                                    if let Some(rules) = &mut result.out.rules {
+                                        rules.add(bottom);
+                                    }
                                 }
                             });
                     }
                     Block::Plain if line.trim().is_empty() => {
-                        ui.add_space(style.size * 0.4);
+                        ui.add_space(if ruled { pitch } else { style.size * 0.4 });
                     }
                     Block::Plain => {
                         paragraph(ui, line, Block::Plain, style, &mut result);
@@ -369,9 +412,15 @@ pub(crate) fn render_with(
                 }
             })
             .response;
+        if let Some(rules) = result.out.rules.as_mut().filter(|_| !code) {
+            rules.add(area.rect.bottom());
+        }
         if jump.is_some_and(|at| at >= start && (at < offset || input.peek().is_none())) {
             area.scroll_to_me(Some(Align::Center));
         }
+    }
+    if let (Some(slot), Some(rules)) = (slot, result.out.rules.take()) {
+        rules.paint(ui, slot, ui.min_rect().bottom(), pitch);
     }
     result.out
 }

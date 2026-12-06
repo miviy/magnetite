@@ -573,6 +573,8 @@ pub struct Settings {
     pub link_auto_update: bool,
     /// The side panel lists the notes that link to the open note.
     pub editor_show_backlinks: bool,
+    /// Rule the note page like notebook paper. Only drawn, never saved in a note.
+    pub editor_notebook_paper: bool,
     /// Seconds of idle typing before a note auto-saves.
     pub autosave_secs: f32,
     /// Use system fonts so bold/headings render with a real bold face.
@@ -646,6 +648,7 @@ impl Default for Settings {
             link_suggestion_rows: 8,
             link_auto_update: true,
             editor_show_backlinks: true,
+            editor_notebook_paper: false,
             autosave_secs: 1.0,
             system_fonts: true,
             accent: [94, 129, 244],
