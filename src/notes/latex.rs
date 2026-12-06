@@ -1,12 +1,17 @@
-//! LaTeX documents: styled source, the section outline and the toolbar's
-//! commands. As with Markdown, every source character stays visible:
-//! commands are tinted, braces and comments muted, section titles set larger,
-//! and `\textbf{…}`, `\emph{…}`, `\texttt{…}` and math show their effect.
+//! LaTeX documents: styled source, the reading view, the section outline
+//! and the toolbar's commands. As with Markdown, every source character
+//! stays visible while editing, styled like the result: formatting commands
+//! and braces fade back like Markdown's marks, section titles are set
+//! larger, `\textbf{…}`, `\emph{…}`, `\texttt{…}`, math and link labels show
+//! their effect, other commands are tinted and comments muted.
+mod reading;
+
+pub(crate) use reading::Reading;
 
 use std::collections::HashMap;
 use std::ops::Range;
 
-use eframe::egui::{text::LayoutJob, Color32, FontId, TextFormat};
+use eframe::egui::{self, text::LayoutJob, Color32, FontId, TextFormat};
 
 use super::lines::{self, line_span, Edit};
 use super::markdown::commands::{byte_at, byte_range, is_web_url, selection_after};
@@ -70,6 +75,7 @@ enum Ink {
     Command,
     Marker,
     Comment,
+    Link,
 }
 
 /// A sectioning command at the start of a line.
@@ -223,8 +229,10 @@ impl Out<'_> {
                 Ink::Body => self.style.text,
                 Ink::Command => self.style.accent,
                 Ink::Marker | Ink::Comment => self.style.weak,
+                Ink::Link => self.style.link,
             },
             italics: face.italic || ink == Ink::Comment,
+            underline: if ink == Ink::Link { egui::Stroke::new(1.0, self.style.link) } else { egui::Stroke::NONE },
             background: if face.mono { self.style.code_bg } else { Color32::TRANSPARENT },
             ..Default::default()
         };
@@ -242,6 +250,80 @@ impl Out<'_> {
         if end < line.len() {
             self.span(&line[end..], Ink::Comment, Face::default(), scale);
         }
+    }
+
+    /// Style the command at `line[at..]` (with `letters` letters in its name)
+    /// and the arguments that show its effect; returns where styling goes on.
+    #[allow(clippy::too_many_arguments)]
+    fn command(
+        &mut self,
+        line: &str,
+        at: usize,
+        letters: usize,
+        end: usize,
+        face: Face,
+        scale: f32,
+        braces: &mut Option<HashMap<usize, usize>>,
+        depth: u8,
+    ) -> usize {
+        let name = &line[at + 1..at + 1 + letters];
+        let mut i = at + 1 + letters;
+        let bytes = line.as_bytes();
+        // The argument starting at `from`, when it closes on this line.
+        let argument = |from: usize, braces: &mut Option<HashMap<usize, usize>>| -> Option<usize> {
+            if bytes.get(from) != Some(&b'{') {
+                return None;
+            }
+            braces.get_or_insert_with(|| pairs(line, b'{', b'}')).get(&from).copied().filter(|&c| c < end)
+        };
+        let styled = STYLED.iter().find(|(n, _)| *n == name).map(|(_, f)| *f);
+        let marks = styled.is_some() || SECTIONS.iter().any(|(n, _, _)| *n == name);
+        match name {
+            _ if depth >= MAX_NESTING => self.span(&line[at..i], Ink::Command, face, scale),
+            "begin" | "end" => {
+                // Structure recedes: the command and its environment's name.
+                let to = argument(i, braces).map_or(i, |c| c + 1);
+                self.span(&line[at..to], Ink::Marker, face, scale);
+                return to;
+            }
+            "href" | "url" => {
+                let Some(close) = argument(i, braces) else {
+                    self.span(&line[at..i], Ink::Command, face, scale);
+                    return i;
+                };
+                let label = if name == "href" { argument(close + 1, braces) } else { None };
+                match label {
+                    Some(label_close) => {
+                        // The address fades back; the label reads as a link.
+                        self.span(&line[at..close + 2], Ink::Marker, face, scale);
+                        self.tokens(line, close + 2..label_close, face, scale, braces, depth + 1);
+                        self.span("}", Ink::Marker, face, scale);
+                        return label_close + 1;
+                    }
+                    None => {
+                        self.span(&line[at..i + 1], Ink::Marker, face, scale);
+                        self.span(&line[i + 1..close], Ink::Link, face, scale);
+                        self.span("}", Ink::Marker, face, scale);
+                        return close + 1;
+                    }
+                }
+            }
+            _ => self.span(&line[at..i], if marks { Ink::Marker } else { Ink::Command }, face, scale),
+        }
+        // A section's or style's argument shows the effect, its braces faded.
+        if let Some(extra) = styled.or(marks.then_some(Face::default())) {
+            if line[i..].starts_with('*') && styled.is_none() {
+                self.span("*", Ink::Marker, face, scale);
+                i += 1;
+            }
+            if let Some(close) = argument(i, braces) {
+                self.span("{", Ink::Marker, face, scale);
+                self.tokens(line, i + 1..close, face.with(extra), scale, braces, depth + 1);
+                self.span("}", Ink::Marker, face, scale);
+                i = close + 1;
+            }
+        }
+        i
     }
 
     /// Style `line[range]`, which holds no comment. `braces` pairs the line's
@@ -268,19 +350,7 @@ impl Out<'_> {
                         self.span(&line[i..i + len], Ink::Marker, face, scale);
                         i += len;
                     } else {
-                        let name = &line[i + 1..i + 1 + letters];
-                        self.span(&line[i..i + 1 + letters], Ink::Command, face, scale);
-                        i += 1 + letters;
-                        let styled = STYLED.iter().find(|(n, _)| *n == name).map(|(_, f)| *f);
-                        if let Some(extra) = styled.filter(|_| depth < MAX_NESTING && bytes.get(i) == Some(&b'{')) {
-                            let close = braces.get_or_insert_with(|| pairs(line, b'{', b'}')).get(&i).copied();
-                            if let Some(close) = close.filter(|&c| c < range.end) {
-                                self.span("{", Ink::Marker, face, scale);
-                                self.tokens(line, i + 1..close, face.with(extra), scale, braces, depth + 1);
-                                self.span("}", Ink::Marker, face, scale);
-                                i = close + 1;
-                            }
-                        }
+                        i = self.command(line, i, letters, range.end, face, scale, braces, depth);
                     }
                     plain = i;
                 }
@@ -566,7 +636,11 @@ mod tests {
         let text_of = |pred: &dyn Fn(&TextFormat) -> bool| -> String {
             job.sections.iter().filter(|s| pred(&s.format)).map(|s| &text[s.byte_range.start.0..s.byte_range.end.0]).collect()
         };
-        assert_eq!(text_of(&|f| f.color == Color32::BLUE), "\\section\\alpha\\textbf\\emph\\begin\\end");
+        // Only commands without a visible effect stay tinted; formatting and
+        // structure fade back like Markdown's marks.
+        assert_eq!(text_of(&|f| f.color == Color32::BLUE), "\\alpha");
+        let faded = text_of(&|f| f.color == Color32::GRAY && !f.italics);
+        assert!(faded.starts_with("\\section*{") && faded.contains("\\textbf{\\emph{}}") && faded.contains("\\begin{verbatim}"), "{faded}");
         assert!(text_of(&|f| f.italics && f.color == Color32::GRAY).starts_with("% note"));
         assert_eq!(text_of(&|f| f.background == Color32::GOLD), "both");
         assert_eq!(text_of(&|f| f.background == Color32::LIGHT_GRAY), "% not a comment {\n");

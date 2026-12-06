@@ -122,7 +122,9 @@ by hand: use `Format::of`, `format::stem` (name without extension), `format::lab
   meaning (Cmd+K searches in a `.txt`).
 * **Generic commands** (indent, comment, case, sort, Enter that keeps indentation and
   `\r\n`, URLs under the pointer) live in `notes/lines.rs`; LaTeX styling, outline and
-  commands in `notes/latex.rs`. Every highlighter keeps all source characters and marks
+  commands in `notes/latex.rs`. LaTeX's reading view (`notes/latex/reading.rs`) turns the
+  source into Markdown and hands it to the Markdown reader, so it shares its look, links
+  and Notebook paper; `Reading::position` maps a source caret to the page for scrolling. Every highlighter keeps all source characters and marks
   find matches through `markdown::Paint`.
 * **History** of a non-Markdown document lives in `.history/.<ext>/<name>` with versions
   named `<stamp>.<ext>`, so it can't collide with a Markdown note's `.history/<name>`.

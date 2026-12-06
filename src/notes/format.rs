@@ -292,8 +292,10 @@ impl Format {
         }
     }
 
+    /// A reading view shows the document set like a page (LaTeX's is drawn
+    /// by the Markdown reader from a sketch of the page).
     pub fn reading_view(self) -> bool {
-        self == Format::Markdown
+        matches!(self, Format::Markdown | Format::Latex)
     }
 
     pub fn has_outline(self) -> bool {

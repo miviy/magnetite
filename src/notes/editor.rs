@@ -50,6 +50,8 @@ pub struct EditorState {
     rename_after_input: bool,
     /// A toolbar command picked in the note bar, applied by `show`.
     pending: Option<Action>,
+    /// A LaTeX document's reading view, rebuilt when its text changes.
+    latex_view: Option<(TextKey, latex::Reading)>,
     /// Scroll to the top on the next frame shown in writing / reading mode.
     /// Set for every opened note, so switching notes starts at the top while
     /// a rename keeps the position. The scroll areas keep stable ids, so
@@ -119,6 +121,9 @@ pub(super) fn toggle_find(ed: &mut EditorState) {
         ed.find.start();
     }
 }
+
+/// Identifies one state of the open note's text without hashing it.
+type TextKey = (u64, Option<Instant>, usize);
 
 /// Avoid traversing from the start of a long note on hover-only repaints.
 struct ParagraphAtCaret {
@@ -605,6 +610,18 @@ pub fn show(
         ui.vertical_centered(|ui| {
             ui.set_max_width(width);
             ui.with_layout(egui::Layout::top_down(Align::Min), |ui| {
+                if reading && format == Format::Latex {
+                    ed.focused = false;
+                    let key = (note.saved_hash, note.last_edit, note.text.len());
+                    if ed.latex_view.as_ref().is_none_or(|(k, _)| *k != key) {
+                        ed.latex_view = Some((key, latex::Reading::new(&note.text)));
+                    }
+                    if let Some((_, view)) = ed.latex_view.as_ref() {
+                        let jump = scroll_to.map(|at| view.position(&note.text, at));
+                        output.open_link = markdown::render(ui, &view.markdown, style, jump, ruled).link;
+                    }
+                    return;
+                }
                 if reading {
                     ed.focused = false;
                     let r = markdown::render(ui, &note.text, style, scroll_to, ruled);
@@ -957,6 +974,16 @@ mod tests {
         assert_eq!(h.note.text, "\\begin{enumerate}\n  \\item \\section{\\textbf{word}}\n\\end{enumerate}");
         h.key(Modifiers::NONE, Key::Enter);
         assert!(h.note.text.contains("\\section{\\textbf{word}}\n  \\item \n"));
+        // The reading view shows the page, without changing the source.
+        let source = h.note.text.clone();
+        h.key(Modifiers::COMMAND | Modifiers::SHIFT, Key::P);
+        assert!(is_reading(&h.editor));
+        h.frame(vec![], Modifiers::NONE);
+        let (_, view) = h.editor.latex_view.as_ref().expect("reading view");
+        assert!(view.markdown.starts_with("1. ## **word**") || view.markdown.contains("**word**"), "{}", view.markdown);
+        assert_eq!(h.note.text, source);
+        h.key(Modifiers::COMMAND | Modifiers::SHIFT, Key::P);
+        assert!(!is_reading(&h.editor));
     }
 
     #[test]
