@@ -240,6 +240,9 @@ decoding, textures) and `view` (layout and drawing in the editor and reading vie
 * Security: `Request::Open` reaches the system opener only for an existing file that
   `attach::looks_like_image`; the search for a missing file is bounded and skips hidden folders and
   links. Web and `data:` images are shown as links, never fetched.
+* **Find it** searches the notes first and goes on to Downloads, Desktop, Pictures and Documents
+  only for a name the notes don't have: macOS asks the user before an app first reads those
+  folders, and the search waits on that question.
 
 ## Links between notes
 

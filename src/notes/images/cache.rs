@@ -241,8 +241,9 @@ impl ImageCache {
         self.entries.get(path)?.decode_failed.as_deref()
     }
 
-    /// Look for files named like the missing `path` in the notes folder and
-    /// the usual places pictures come from. Searches run one at a time.
+    /// Look for files named like the missing `path` in the notes folder or,
+    /// if none is there, the usual places pictures come from. Searches run
+    /// one at a time.
     pub fn find(&mut self, ctx: &egui::Context, path: &Path, root: &Path) -> Found {
         if let Some(f) = self.found.get(path) {
             return f.clone();
@@ -688,15 +689,25 @@ fn search_roots(notes: &Path) -> Vec<PathBuf> {
 }
 
 /// Files named one of `names` (lowercase) under `roots`, the first roots
-/// first. Each folder is walked once, even when roots nest. Links are not
+/// first. A name found under the first root (the notes) isn't looked for
+/// further: that file needs no copying, and the folders outside, which
+/// macOS may ask about before an app reads them, stay closed for it.
+/// Each folder is walked once, even when roots nest. Links are not
 /// followed, and the walk is bounded so a huge folder can't keep it busy.
 fn search(roots: &[PathBuf], names: &HashSet<String>) -> HashMap<String, Vec<PathBuf>> {
     const MAX_ENTRIES: usize = 60_000;
     const MAX_DEPTH: usize = 8;
     const MAX_PER_NAME: usize = 5;
     let mut out: HashMap<String, Vec<PathBuf>> = HashMap::new();
+    let mut wanted = names.clone();
     let mut seen = 0usize;
     for (i, root) in roots.iter().enumerate() {
+        if i == 1 {
+            wanted.retain(|name| !out.contains_key(name));
+            if wanted.is_empty() {
+                return out;
+            }
+        }
         let walked = &roots[..i];
         if walked.iter().any(|w| root.starts_with(w)) {
             continue;
@@ -722,7 +733,7 @@ fn search(roots: &[PathBuf], names: &HashSet<String>) -> HashMap<String, Vec<Pat
                     }
                 } else if ft.is_file() {
                     let key = crate::notes::store::display_name(&name).to_lowercase();
-                    if names.contains(&key) {
+                    if wanted.contains(&key) {
                         let list = out.entry(key).or_default();
                         let path = e.path();
                         if list.len() < MAX_PER_NAME && !list.contains(&path) {
@@ -870,13 +881,25 @@ mod tests {
         let names: HashSet<String> = ["photo.png".to_owned()].into();
         let found = search(std::slice::from_ref(&dir), &names);
         assert_eq!(found.get("photo.png").map(Vec::len), Some(1));
-        // Notes inside a searched folder (the data folder in Documents):
-        // the rest of that folder is searched too, the notes only once.
+        // Nested roots: each folder is walked once.
         let notes = dir.join("Tempo/notes");
         fs::create_dir_all(notes.join("Bio")).unwrap();
+        let found = search(&[notes.clone(), dir.clone(), dir.join("a")], &names);
+        assert_eq!(found["photo.png"], [dir.join("a/b/Photo.PNG")]);
+        // A name the notes have isn't looked for outside them (the folders
+        // there may need macOS's permission); other names still are. The
+        // notes sit inside a searched folder, as the data folder sits in
+        // Documents.
         fs::write(notes.join("Bio/photo.png"), "x").unwrap();
-        let found = search(&[notes.clone(), dir.clone(), notes.join("Bio")], &names);
-        assert_eq!(found["photo.png"], [notes.join("Bio/photo.png"), dir.join("a/b/Photo.PNG")]);
+        fs::write(dir.join("gel.png"), "x").unwrap();
+        let both: HashSet<String> = ["photo.png".to_owned(), "gel.png".to_owned()].into();
+        let found = search(&[notes.clone(), dir.clone(), notes.join("Bio")], &both);
+        assert_eq!(found["photo.png"], [notes.join("Bio/photo.png")]);
+        assert_eq!(found["gel.png"], [dir.join("gel.png")]);
+        // Everything found in the notes: nothing outside is opened.
+        let missing = dir.join("not-a-folder");
+        let found = search(&[notes.clone(), missing], &names);
+        assert_eq!(found["photo.png"], [notes.join("Bio/photo.png")]);
         fs::remove_dir_all(dir).unwrap();
     }
 }

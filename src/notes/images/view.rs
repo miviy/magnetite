@@ -613,7 +613,7 @@ fn missing_actions(ui: &mut Ui, embed: &Embed, text: &str, file: &Path, pics: &m
             ui.label(RichText::new("Searching\u{2026}").small().color(ui.visuals().weak_text_color()));
         } else {
             let label = if found.is_some() { "Search again" } else { "Find it" };
-            let tip = "Look for a file with this name in your notes, Downloads, Desktop, Pictures and Documents";
+            let tip = "Look for a file with this name in your notes, then in Downloads, Desktop, Pictures and Documents";
             if ui.small_button(label).on_hover_text(tip).clicked() {
                 pics.cache.forget_found(file);
                 pics.cache.find(ui.ctx(), file, pics.root);
