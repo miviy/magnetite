@@ -15,7 +15,7 @@
 //!   shows its host.
 //! * Only `http(s)` links are opened, by the system's opener, on a click.
 
-use std::io::Read;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
@@ -30,7 +30,14 @@ pub const MAX_URL_LEN: usize = 2048;
 /// Clean up a pasted calendar address: `webcal://` becomes `https://`.
 /// Plain `http://`, embedded passwords, spaces and other schemes are refused.
 pub fn normalize_url(input: &str) -> Result<String, String> {
-    let s = input.trim().trim_matches(|c| matches!(c, '"' | '\'' | '<' | '>'));
+    calendar_address(input).map(|rest| format!("https://{rest}"))
+}
+
+/// The validated address after the scheme, borrowed for display or download.
+fn calendar_address(input: &str) -> Result<&str, String> {
+    let s = input.trim();
+    let s = [('"', '"'), ('\'', '\''), ('<', '>')].into_iter()
+        .find_map(|(open, close)| s.strip_prefix(open)?.strip_suffix(close)).unwrap_or(s);
     if s.is_empty() {
         return Err("Paste the calendar's address.".into());
     }
@@ -53,19 +60,23 @@ pub fn normalize_url(input: &str) -> Result<String, String> {
     if authority.contains('@') {
         return Err("Addresses with a user name or password aren't supported.".into());
     }
-    let host = authority.rsplit_once(':').map_or(authority, |(h, port)| {
-        if port.bytes().all(|b| b.is_ascii_digit()) { h } else { authority }
-    });
-    let host_ok = !host.is_empty() && host.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '[' | ']' | ':'));
-    if !host_ok {
+    let (host, port) = authority.rsplit_once(':')
+        .filter(|_| !authority.ends_with(']'))
+        .map_or((authority, None), |(h, p)| (h, Some(p)));
+    let host_ok = if let Some(ip) = host.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
+        ip.parse::<std::net::Ipv6Addr>().is_ok()
+    } else {
+        !host.is_empty() && host.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-'))
+    };
+    if !host_ok || port.is_some_and(|p| !p.bytes().all(|b| b.is_ascii_digit()) || p.parse::<u16>().is_err()) {
         return Err("That address has no valid server name.".into());
     }
-    Ok(format!("https://{rest}"))
+    Ok(rest)
 }
 
 /// What the window shows of an address: its host, never the secret path.
 pub fn display_url(url: &str) -> String {
-    let rest = url.split_once("://").map_or(url, |(_, r)| r);
+    let Ok(rest) = calendar_address(url) else { return "Invalid calendar address".into() };
     let host = rest.split(['/', '?', '#']).next().unwrap_or("");
     if rest.len() > host.len() { format!("{host}/\u{2026}") } else { host.to_string() }
 }
@@ -118,8 +129,8 @@ fn hide_console(_cmd: &mut Command) {
     }
 }
 
-/// The `curl` invocation for `url` (already normalised to `https://`).
-fn curl(url: &str) -> Command {
+/// Supply the private URL over stdin so process listings only show options.
+fn curl() -> Command {
     let mut cmd = system_tool("/usr/bin/curl", "curl.exe", "curl");
     let max = ics::MAX_BYTES.to_string();
     let agent = format!("Magnetite/{}", env!("CARGO_PKG_VERSION"));
@@ -146,21 +157,33 @@ fn curl(url: &str) -> Command {
         &agent,
         "--header",
         "Accept: text/calendar, text/plain;q=0.8, */*;q=0.5",
-        url,
+        "--config",
+        "-",
     ]);
-    cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
+    cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
     hide_console(&mut cmd);
     cmd
 }
 
+fn curl_url_config(url: &str) -> Result<String, String> {
+    // Revalidate addresses loaded from disk, too. No newlines or controls
+    // can reach curl's config parser. Escape its two quoting characters.
+    let url = normalize_url(url)?.replace('\\', "\\\\").replace('"', "\\\"");
+    Ok(format!("url = \"{url}\"\n"))
+}
+
 fn fetch(url: &str) -> Result<Vec<u8>, String> {
-    if !url.starts_with("https://") {
-        return Err("Only https:// calendars can be fetched.".into());
-    }
-    let mut child = curl(url).spawn().map_err(|e| match e.kind() {
+    let config = curl_url_config(url)?;
+    let mut child = curl().spawn().map_err(|e| match e.kind() {
         std::io::ErrorKind::NotFound => "Refreshing linked calendars needs curl, which wasn't found on this computer.".to_string(),
         _ => format!("Could not start curl: {e}"),
     })?;
+    let sent = child.stdin.take().expect("curl stdin is piped").write_all(config.as_bytes());
+    if let Err(e) = sent {
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err(format!("Could not send the calendar address to curl: {e}"));
+    }
     let mut body = Vec::new();
     if let Some(out) = child.stdout.take() {
         // Never hold more than the limit, whatever the server sends.
@@ -227,7 +250,10 @@ pub fn read_calendar_file(path: &Path) -> Result<String, String> {
     std::fs::File::open(path)
         .and_then(|f| f.take(ics::MAX_BYTES as u64 + 1).read_to_end(&mut bytes))
         .map_err(|e| format!("Could not read the file: {e}"))?;
-    Ok(String::from_utf8_lossy(&bytes).into_owned())
+    if bytes.len() > ics::MAX_BYTES {
+        return Err(format!("The file is larger than {} MB.", ics::MAX_BYTES / (1024 * 1024)));
+    }
+    Ok(String::from_utf8(bytes).unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned()))
 }
 
 /// Result of the file picker: `Ok(None)` when cancelled.
@@ -367,6 +393,8 @@ mod tests {
         );
         assert_eq!(ok("HTTPS://outlook.office365.com/owa/calendar/x/reachcalendar.ics"), "https://outlook.office365.com/owa/calendar/x/reachcalendar.ics");
         assert_eq!(ok("\"https://school.instructure.com:443/feeds/calendars/user_X.ics\""), "https://school.instructure.com:443/feeds/calendars/user_X.ics");
+        assert_eq!(ok("webcal://[::1]:8443/feed"), "https://[::1]:8443/feed");
+        assert_eq!(ok("webcal://[::1]/feed"), "https://[::1]/feed");
         for bad in [
             "",
             "http://example.com/a.ics",
@@ -375,6 +403,9 @@ mod tests {
             "https://user:pass@example.com/a.ics",
             "https://exa mple.com/a.ics",
             "https:///nohost",
+            "https://example.com:invalid/feed",
+            "https://example.com:70000/feed",
+            "https://[invalid]/feed",
             "https://-oProxyCommand=x/a",
             "javascript:alert(1)",
             "example.com/a.ics",
@@ -388,19 +419,30 @@ mod tests {
     fn only_the_host_is_shown() {
         assert_eq!(display_url("https://calendar.google.com/calendar/ical/secret/basic.ics"), "calendar.google.com/\u{2026}");
         assert_eq!(display_url("https://example.com"), "example.com");
+        assert_eq!(display_url("https://user:private@example.com/feed"), "Invalid calendar address");
+        assert_eq!(display_url("private-token"), "Invalid calendar address");
     }
 
     #[test]
     fn curl_runs_https_only_without_a_shell_or_config() {
-        let cmd = curl("https://example.com/a.ics");
+        let cmd = curl();
         let args: Vec<_> = cmd.get_args().map(|a| a.to_string_lossy().into_owned()).collect();
         assert_eq!(args[0], "-q");
         for pair in [["--proto", "=https"], ["--proto-redir", "=https"], ["--max-redirs", "5"]] {
             assert!(args.windows(2).any(|w| w == pair), "{pair:?}");
         }
         assert!(args.contains(&"--max-filesize".to_string()));
-        assert_eq!(args.last().map(String::as_str), Some("https://example.com/a.ics"));
+        assert!(args.ends_with(&["--config".to_string(), "-".to_string()]));
+        assert!(!args.iter().any(|arg| arg.contains("://")));
         assert!(fetch("http://example.com/a.ics").is_err());
+    }
+
+    #[test]
+    fn subscription_address_is_a_single_quoted_config_value() {
+        assert_eq!(curl_url_config(r#"https://example.com/a\b?x="abc"&y=z"#).unwrap(),
+            "url = \"https://example.com/a\\\\b?x=\\\"abc\\\"&y=z\"\n");
+        assert_eq!(curl_url_config("https://example.com/a'").unwrap(), "url = \"https://example.com/a'\"\n");
+        assert!(curl_url_config("https://example.com/a\nb").is_err());
     }
 
     #[test]

@@ -1482,7 +1482,7 @@ mod layout_tests {
         let mut app = MagnetiteApp::new(&eframe::CreationContext::_new_kittest(ctx.clone()), root.clone(), true);
         let mut frame = eframe::Frame::_new_kittest();
         let inbox = app.st.store.inbox_id();
-        app.st.store.add_task(inbox, "Study project");
+        let task = app.st.store.add_task(inbox, "Study project");
         app.st.selection = Selection::List(inbox);
         let initial_sidebar = 330.0;
         app.st.settings.sidebar_width = initial_sidebar;
@@ -1516,6 +1516,14 @@ mod layout_tests {
         assert!(app.st.selected_task.is_some());
         click(&mut app, 560.0, "");
         assert!(app.st.selected_task.is_none());
+        // Even a long filter leaves its recovery action visible at minimum width.
+        app.st.filter = "unmatched ".repeat(120);
+        click(&mut app, 560.0, "Clear filter");
+        assert!(app.st.filter.is_empty());
+        app.st.store.set_status(task, model::Status::Done);
+        click(&mut app, 560.0, "Show 1 completed");
+        assert!(app.st.settings.show_completed);
+        app.st.store.set_status(task, model::Status::Todo);
         click(&mut app, 560.0, "Notes");
         assert_eq!(app.st.section, Section::Notes);
         click(&mut app, 560.0, "New note");
