@@ -1641,6 +1641,18 @@ mod entry_tests {
             self.last.as_ref().is_some_and(|out| out.shapes.iter().any(|c| find(&c.shape, text)))
         }
 
+        /// How many times `text` is drawn as a piece of text.
+        fn count(&self, text: &str) -> usize {
+            fn find(shape: &egui::epaint::Shape, text: &str) -> usize {
+                match shape {
+                    egui::epaint::Shape::Text(t) => usize::from(t.galley.text() == text),
+                    egui::epaint::Shape::Vec(shapes) => shapes.iter().map(|s| find(s, text)).sum(),
+                    _ => 0,
+                }
+            }
+            self.last.as_ref().map_or(0, |out| out.shapes.iter().map(|c| find(&c.shape, text)).sum())
+        }
+
         /// Quit the way the window does: save everything.
         fn quit(mut self) {
             self.app.on_exit(None);
@@ -1821,6 +1833,35 @@ mod entry_tests {
         assert_eq!(w.app.st.editor.format(), crate::notes::format::Format::Text);
         w.quit();
         assert_eq!(std::fs::read(notes.join("CS 101/Groceries.txt")).unwrap(), edited.as_bytes());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    /// A LaTeX report through the whole window: one side panel with its
+    /// sections, LaTeX tools only, and a reading view set like a page.
+    #[test]
+    fn a_latex_report_edits_and_reads_through_the_whole_window() {
+        let root = std::env::temp_dir().join(format!("magnetite-latex-window-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let notes = root.join("notes");
+        std::fs::create_dir_all(notes.join("Physics")).unwrap();
+        let source = "\\title{Pendulum}\n\\begin{document}\n\\maketitle\n\\section{Introduction}\nWe time \\textbf{swings}, see the \\href{https://e.test}{article}.\n\\section{Method}\n\\begin{quote}\nErrors were small.\n\\end{quote}\n\\end{document}\n";
+        std::fs::write(notes.join("Physics/Lab report.tex"), source).unwrap();
+        let mut w = Window::open(&root);
+        w.frame(vec![]);
+        assert!(w.app.st.open_note("Physics/Lab report.tex"));
+        w.frame(vec![]);
+        w.frame(vec![]);
+        assert_eq!(w.count("Outline"), 1, "one side panel lists the sections");
+        assert!(w.shows("Introduction") && w.shows("Method"));
+        assert!(w.shows(".tex") && w.shows("x\u{b2}"), "the LaTeX toolbar, with its math tool");
+        // The reading view: the page, its title from \maketitle, the link label.
+        w.key(Key::P, Modifiers::COMMAND | Modifiers::SHIFT);
+        w.frame(vec![]);
+        w.frame(vec![]);
+        assert!(w.shows("Pendulum") && w.shows("Errors were small."));
+        assert_eq!(w.count("Outline"), 1);
+        assert_eq!(std::fs::read_to_string(notes.join("Physics/Lab report.tex")).unwrap(), source, "reading changes nothing");
+        w.quit();
         std::fs::remove_dir_all(root).unwrap();
     }
 
