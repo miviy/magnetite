@@ -210,6 +210,22 @@ pub(crate) fn fold(s: &str) -> String {
     icu_normalizer::ComposingNormalizer::new_nfc().normalize(&super::case_fold(s)).into_owned()
 }
 
+/// Following `dest` opens a web address (or refuses another URL scheme)
+/// before any note is looked up, whatever notes exist.
+fn opens_elsewhere(dest: &str) -> bool {
+    external_url(dest).is_some() || other_url_scheme(dest).is_some()
+}
+
+/// A note's path as a link writes it: without `.md`, unless what is left
+/// still ends in `.md`. A note titled `Report.md` is the file `Report.md.md`,
+/// and the link `Report.md` would name a different file.
+fn link_path(p: &str) -> &str {
+    match p.len().checked_sub(3).and_then(|n| p.get(..n)) {
+        Some(stem) if has_md_ext(p) && !has_md_ext(stem) => stem,
+        _ => p,
+    }
+}
+
 /// Whether a link's destination can lead to a note: not a web address or a
 /// same-note anchor. A destination that looks like an attachment counts
 /// too, because a note can be named like a file (`Report.pdf.md` is linked
@@ -217,10 +233,7 @@ pub(crate) fn fold(s: &str) -> String {
 /// link is followed. One that finds no note is indexed as leading nowhere,
 /// and isn't marked broken (see [`Names::target`]).
 fn note_link(kind: LinkKind, dest: &str) -> bool {
-    if kind == LinkKind::Url || external_url(dest).is_some() || other_url_scheme(dest).is_some() {
-        return false;
-    }
-    !parse_link(dest).path.is_empty()
+    kind != LinkKind::Url && !opens_elsewhere(dest) && !parse_link(dest).path.is_empty()
 }
 
 // ---------------------------------------------------------------------------
@@ -460,7 +473,7 @@ impl Names {
 
     /// Where the link `dest`, written in the note at `cur_rel`, leads.
     pub(crate) fn target(&self, dest: &str, cur_rel: &str) -> Target {
-        if external_url(dest).is_some() || other_url_scheme(dest).is_some() {
+        if opens_elsewhere(dest) {
             return Target::Elsewhere;
         }
         let t = parse_link(dest);
@@ -489,8 +502,8 @@ impl Names {
     /// The shortest wiki link text that leads from `cur_rel` to the note at
     /// `rel`: its name when that is unambiguous, else its path.
     pub(crate) fn wiki_dest(&self, rel: &str, cur_rel: &str) -> String {
-        let name = nfc(file_stem(rel)).into_owned();
-        let vault = nfc(rel.strip_suffix(".md").unwrap_or(rel)).into_owned();
+        let name = nfc(link_path(rel.rsplit('/').next().unwrap_or(rel))).into_owned();
+        let vault = nfc(link_path(rel)).into_owned();
         [name, vault.clone(), format!("/{vault}")]
             .into_iter()
             .map(|form| encode_wiki(&form))
@@ -499,13 +512,21 @@ impl Names {
     }
 
     /// `dest`, written in `cur_rel`, opens the note at `rel` (with or without
-    /// the help of old names).
+    /// the help of old names). A note named like a web address, such as
+    /// `www.example.com`, isn't reached by that name: following it opens
+    /// the website.
     fn leads_to_note(&self, dest: &str, cur_rel: &str, rel: &str) -> bool {
+        if opens_elsewhere(dest) {
+            return false;
+        }
         let t = parse_link(dest);
         self.resolve_direct(&t, cur_rel).is_some_and(|r| r == rel) && self.resolve(&t, cur_rel).is_some_and(|r| r == rel)
     }
 
     fn leads_to_folder(&self, dest: &str, cur_rel: &str, dir: &str) -> bool {
+        if opens_elsewhere(dest) {
+            return false;
+        }
         let t = parse_link(dest);
         self.resolve(&t, cur_rel).is_none() && self.folder(&t, cur_rel).is_some_and(|d| d == dir)
     }
@@ -621,9 +642,10 @@ fn rewrite_dest(names: &Names, kind: LinkKind, written: &str, cur_rel: &str, goa
     };
     let without_ext = |p: &str| -> String {
         let p = nfc(p).into_owned();
-        match p.strip_suffix(".md") {
-            Some(stem) if is_note && !ext => stem.to_string(),
-            _ => p,
+        if is_note && !ext {
+            link_path(&p).to_owned()
+        } else {
+            p
         }
     };
     let forms: Vec<String> = match kind {
@@ -1223,7 +1245,7 @@ impl LinkIndex {
                 insert: self.names.wiki_dest(rel, cur_rel),
             });
         }
-        if !typed.is_empty() && !exists && !typed.contains(['[', ']', '|']) {
+        if !typed.is_empty() && !exists && !typed.contains(['[', ']', '|']) && !opens_elsewhere(typed) {
             let folder = new_note_folder(&self.names, typed, cur_rel);
             let name = link_stem(&parse_link(typed).path).to_owned();
             if !name.is_empty() {
@@ -1539,6 +1561,46 @@ mod tests {
         let headings: Vec<&str> = out.iter().map(|s| s.insert.as_str()).collect();
         assert_eq!(headings, ["#Genes", "#Alleles %7C traits"]);
         assert_eq!(out[1].kind, SuggestKind::Heading(2));
+        // A web address can't become a note link: it would open the website.
+        index.suggest(&store, "www.example.com", "Bio/Genetics.md", "", 8, &mut out);
+        assert!(out.iter().all(|s| s.kind != SuggestKind::Create));
+    }
+
+    /// Generated link text always opens the note it was made for: never a
+    /// website, and never a different note that drops a needed `.md`.
+    #[test]
+    fn link_text_for_notes_named_like_web_addresses_or_md_files() {
+        let n = names(&[
+            "Web",
+            "Web/www.example.com.md",
+            "Web/Other.md",
+            "www.top.org.md",
+            "Docs",
+            "Docs/Report.md.md",
+            "Docs/Report.md",
+            "Docs/Index.md",
+            "Inbox.md",
+        ]);
+        let note = |rel: &str| Target::Note(rel.into());
+        // The name alone opens the website, so the path is written instead.
+        let web = n.wiki_dest("Web/www.example.com.md", "Inbox.md");
+        assert_eq!(web, "Web/www.example.com");
+        assert_eq!(n.target(&web, "Inbox.md"), note("Web/www.example.com.md"));
+        let top = n.wiki_dest("www.top.org.md", "Inbox.md");
+        assert_eq!(top, "/www.top.org");
+        assert_eq!(n.target(&top, "Inbox.md"), note("www.top.org.md"));
+        // A note titled `Report.md` keeps its `.md`: `Report.md` is the other note.
+        let report = n.wiki_dest("Docs/Report.md.md", "Docs/Index.md");
+        assert_eq!(report, "Report.md.md");
+        assert_eq!(n.target(&report, "Docs/Index.md"), note("Docs/Report.md.md"));
+        assert_eq!(n.wiki_dest("Docs/Report.md", "Docs/Index.md"), "Report");
+        // Rewritten links follow the same rules.
+        let w = |cur: &str, goal: &str| rewrite_dest(&n, LinkKind::Wiki, "Old", cur, Goal::Note(goal));
+        let m = |cur: &str, goal: &str| rewrite_dest(&n, LinkKind::Markdown, "Old", cur, Goal::Note(goal));
+        assert_eq!(w("Inbox.md", "Web/www.example.com.md").as_deref(), Some("Web/www.example.com"));
+        assert_eq!(w("Docs/Index.md", "Docs/Report.md.md").as_deref(), Some("Report.md.md"));
+        assert_eq!(m("Web/Other.md", "Web/www.example.com.md").as_deref(), Some("/Web/www.example.com"));
+        assert_eq!(m("Docs/Index.md", "Docs/Report.md.md").as_deref(), Some("Report.md.md"));
     }
 
     /// A change to a note's headings alone (made in another editor) is
