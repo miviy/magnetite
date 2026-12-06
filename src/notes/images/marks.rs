@@ -94,6 +94,13 @@ impl Marks {
         self.marks.iter().find(|m| m.id == id).map(|m| (m.at..m.end, m.lost))
     }
 
+    /// The live spans over exactly `span` of `text` (requests for the same
+    /// image).
+    pub fn spans_over(&mut self, text: &str, span: &Range<usize>) -> Vec<u64> {
+        self.follow(text);
+        self.marks.iter().filter(|m| !m.lost && m.end > m.at && m.at == span.start && m.end == span.end).map(|m| m.id).collect()
+    }
+
     /// Move a mark to a point (the next file of a drop goes after the one
     /// inserted).
     pub fn set(&mut self, id: u64, at: usize) {

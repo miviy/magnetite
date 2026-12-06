@@ -222,6 +222,8 @@ decoding, textures) and `view` (layout and drawing in the editor and reading vie
   outside change to the open text with more than one edit must report them this way. Any
   edit inside a span except a rewrite loses it, so a relink never overwrites a link changed
   meanwhile; a lost drop point still takes its picture where the text around it was deleted.
+  A file chosen again for the same image supersedes the earlier request (`superseded`), so the
+  latest choice wins whichever copy finishes first.
   Release a mark on every path that drops its file. Queued pictures follow a move (`note_moved`).
 * Only a folder holding nothing but files (`store::files_only`) is treated as a note's image
   folder: moved, deleted, hidden in the tree and in trash items. Moving onto a taken image folder

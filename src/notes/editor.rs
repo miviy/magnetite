@@ -75,6 +75,9 @@ pub struct EditorState {
     relinks: Vec<(Relink, String)>,
     /// Where files still being copied go, followed through edits.
     marks: Marks,
+    /// Relinks a later choice for the same image replaced: their files
+    /// change nothing when they arrive.
+    superseded: Vec<u64>,
     caret_line: Option<CaretLine>,
     /// A scroll to this character, repeated for a moment while pictures
     /// above it load and change size: (character, image generation, when).
@@ -106,8 +109,9 @@ impl EditorState {
     /// text on the next frame).
     pub fn on_note_reloaded(&mut self) {
         let marks = std::mem::take(&mut self.marks);
+        let superseded = std::mem::take(&mut self.superseded);
         self.on_note_opened();
-        self.marks = marks;
+        (self.marks, self.superseded) = (marks, superseded);
     }
 
     /// Insert image markup into the open note on the next frame, at the
@@ -155,6 +159,9 @@ impl EditorState {
     pub(crate) fn release_mark(&mut self, mark: Option<u64>) {
         if let Some(mark) = mark {
             self.marks.release(mark);
+            if self.marks.span(mark).is_none() {
+                self.superseded.retain(|m| *m != mark);
+            }
         }
     }
 
@@ -665,8 +672,12 @@ pub fn show(
             ed.release_mark(mark);
         }
         for (relink, dest) in std::mem::take(&mut ed.relinks) {
+            let superseded = relink.mark.is_some_and(|m| ed.superseded.contains(&m));
             let placed = relink.mark.and_then(|m| ed.marks.span(m));
             ed.release_mark(relink.mark);
+            if superseded {
+                continue;
+            }
             // A link edited meanwhile (by hand or by another relink) stays.
             let change = match placed {
                 Some((_, true)) => None,
@@ -1069,7 +1080,12 @@ pub(crate) fn placed_image_sizes(ed: &EditorState) -> Vec<egui::Vec2> {
 /// through edits while its file is found and copied.
 fn mark_image_request(ed: &mut EditorState, note: &OpenNote, request: Request) -> Request {
     let mut mark = |mut relink: Relink| {
-        relink.mark = view::relink_span(&note.text, &relink).map(|span| ed.marks.add_span(&note.text, span));
+        relink.mark = view::relink_span(&note.text, &relink).map(|span| {
+            // A file chosen again for this image replaces the earlier choice.
+            let earlier = ed.marks.spans_over(&note.text, &span);
+            ed.superseded.extend(earlier);
+            ed.marks.add_span(&note.text, span)
+        });
         relink
     };
     match request {
@@ -1646,15 +1662,31 @@ mod tests {
         h.editor.relink_image(relink, "found.png".into());
         h.frame(vec![], Modifiers::NONE);
         assert_eq!((h.note.text.as_str(), h.out.missed), ("![a](mine.png)\n![a](other.png)\n", 1));
-        // Two files chosen in turn: the later choice stays even when the
-        // earlier one finishes last.
+        // Two files chosen in turn: the later choice goes in whichever
+        // finishes first, and the earlier one is no mistake to report.
+        for later_first in [false, true] {
+            let mut h = Harness::new(text);
+            let (first, second) = (locate(&mut h, "gone.png", 0), locate(&mut h, "gone.png", 0));
+            let mut done = [(first, "first.png"), (second, "second.png")];
+            if later_first {
+                done.reverse();
+            }
+            for (relink, dest) in done {
+                h.editor.relink_image(relink, dest.into());
+                h.frame(vec![], Modifiers::NONE);
+                assert_eq!(h.out.missed, 0, "later first: {later_first}");
+            }
+            assert_eq!(h.note.text, "![a](second.png)\n![a](other.png)\n", "later first: {later_first}");
+            assert!(h.editor.superseded.is_empty());
+        }
+        // A later choice that fails takes the earlier one with it.
         let mut h = Harness::new(text);
         let (first, second) = (locate(&mut h, "gone.png", 0), locate(&mut h, "gone.png", 0));
-        h.editor.relink_image(second, "second.png".into());
-        h.frame(vec![], Modifiers::NONE);
+        h.editor.release_mark(second.mark);
         h.editor.relink_image(first, "first.png".into());
         h.frame(vec![], Modifiers::NONE);
-        assert_eq!((h.note.text.as_str(), h.out.missed), ("![a](second.png)\n![a](other.png)\n", 1));
+        assert_eq!((h.note.text.as_str(), h.out.missed), (text, 0));
+        assert!(h.editor.superseded.is_empty());
         // Its line deleted: the next line, which starts the same, isn't
         // taken for it.
         let mut h = Harness::new(text);
