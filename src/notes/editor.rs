@@ -4,6 +4,7 @@
 mod find;
 mod formatted;
 mod images;
+mod suggest;
 mod toolbar;
 
 use std::{fmt::Write, ops::Range, path::PathBuf, sync::Arc, time::Instant};
@@ -16,11 +17,13 @@ use eframe::egui::{
 
 use super::{
     markdown::{self, commands, Block, List, Style},
+    paper,
     store::{hash_str, OpenNote},
 };
 use crate::model::Settings;
 use crate::shortcuts::{Action as Shortcut, Active, Chord, Keymap, Scope};
 use find::FindBar;
+pub(crate) use suggest::Links;
 use toolbar::Action;
 
 pub(super) use super::markdown::outline;
@@ -34,6 +37,8 @@ pub struct EditorState {
     jump: Option<usize>,
     focus_body: bool,
     find: FindBar,
+    /// Notes and headings to link to, while typing after `[[`.
+    links: suggest::LinkPopup,
     layout: Option<LayoutCache>,
     stats: WordCount,
     paragraph: Option<ParagraphAtCaret>,
@@ -44,6 +49,9 @@ pub struct EditorState {
     rename_after_input: bool,
     /// A toolbar command picked in the note bar, applied by `show`.
     pending: Option<Action>,
+    /// The selection was moved from outside (the text was rewritten): hand
+    /// it to the text field on the next frame.
+    reselect: bool,
     /// Scroll to the top on the next frame shown in writing / reading mode.
     /// Set for every opened note, so switching notes starts at the top while
     /// a rename keeps the position. The scroll areas keep stable ids, so
@@ -144,6 +152,8 @@ struct LayoutCache {
     system_fonts: bool,
     needle: String,
     active: Option<usize>,
+    /// The link index generation broken links were marked for.
+    links: Option<u64>,
     galley: Arc<egui::Galley>,
 }
 
@@ -151,6 +161,18 @@ pub(crate) fn jump_to(ed: &mut EditorState, char_index: usize) {
     ed.jump = Some(char_index);
     ed.selection = char_index..char_index;
     ed.focus_body = !ed.reading;
+}
+
+/// The selection, as char indices.
+pub(crate) fn selection(ed: &EditorState) -> (usize, usize) {
+    (ed.selection.start, ed.selection.end)
+}
+
+/// Move the selection after the note's text was rewritten from outside,
+/// without scrolling.
+pub(crate) fn set_selection(ed: &mut EditorState, selection: Range<usize>) {
+    ed.selection = selection;
+    ed.reselect = true;
 }
 
 pub(super) fn is_reading(ed: &EditorState) -> bool {
@@ -199,6 +221,9 @@ pub struct EditorOutput {
     pub changed: bool,
     pub open_link: Option<String>,
     pub rename: bool,
+    /// A link to a note that doesn't exist was inserted from the
+    /// suggestions: create that note (the destination as written).
+    pub create_note: Option<String>,
 }
 
 fn cursors(selection: &Range<usize>) -> CCursorRange {
@@ -221,6 +246,9 @@ fn checkpoint(ctx: &egui::Context, id: Id, text: &str, selection: &Range<usize>)
     state.store(ctx, id);
 }
 
+/// The link index generation, and whether a link destination leads nowhere.
+type BrokenLinks<'a> = (Option<u64>, &'a dyn Fn(&str) -> bool);
+
 // The layouter closure passes each input through; grouping them would only
 // add a struct built every frame.
 #[allow(clippy::too_many_arguments)]
@@ -233,8 +261,10 @@ fn layout(
     system_fonts: bool,
     search: (&str, Option<usize>),
     editing: bool,
+    broken: BrokenLinks,
 ) -> Arc<egui::Galley> {
     let (needle, active) = search;
+    let (links, broken) = broken;
     let pixels_per_point = ui.ctx().pixels_per_point();
     if let Some(c) = cache {
         if c.style == style
@@ -243,6 +273,7 @@ fn layout(
             && c.pixels_per_point == pixels_per_point
             && c.needle == needle
             && c.active == active
+            && c.links == links
             && c.galley.text() == text
         {
             if !editing {
@@ -255,7 +286,7 @@ fn layout(
         }
     }
     let hits = markdown::matches(text, needle);
-    let mut job = markdown::highlight(text, style, &hits, active);
+    let mut job = markdown::highlight_with(text, style, &hits, active, broken);
     job.wrap.max_width = width;
     let galley = ui.fonts_mut(|fonts| fonts.layout_job(job));
     *cache = Some(LayoutCache {
@@ -265,6 +296,7 @@ fn layout(
         pixels_per_point,
         needle: needle.to_owned(),
         active,
+        links,
         galley: Arc::clone(&galley),
     });
     galley
@@ -326,8 +358,21 @@ fn format_action(action: Action, text: &mut String, selection: Range<usize>) -> 
     }
 }
 
+/// Write the link destination picked from the suggestions.
+fn insert_pick(ctx: &egui::Context, id: Id, note: &mut OpenNote, ed: &mut EditorState, pick: suggest::Pick, output: &mut EditorOutput) -> usize {
+    checkpoint(ctx, id, &note.text, &ed.selection);
+    let caret = suggest::insert_link(&mut note.text, pick.start, ed.selection.end.max(pick.start), &pick.insert);
+    ed.selection = caret..caret;
+    output.changed = true;
+    if pick.create {
+        output.create_note = Some(pick.insert);
+    }
+    caret
+}
+
 /// `keymap` and `active`: the shortcuts in effect and where they work this
 /// frame; the editor takes the keys of its own actions and the note's.
+/// `links`: the other notes, for link suggestions and marking broken links.
 /// `resolve` finds a picture link's file inside the notes folder.
 #[allow(clippy::too_many_arguments)]
 pub fn show(
@@ -338,6 +383,7 @@ pub fn show(
     keymap: &Keymap,
     active: Active,
     palette_open: bool,
+    links: Option<Links>,
     resolve: &dyn Fn(&str) -> Option<PathBuf>,
 ) -> EditorOutput {
     let id = ui.make_persistent_id("markdown_body");
@@ -401,7 +447,7 @@ pub fn show(
         ed.rename_after_input = true;
     }
     if formatted && !ed.reading {
-        formatted::show(ui, note, ed, settings, keymap, active, palette_open, resolve, scroll_to, &mut output);
+        formatted::show(ui, note, ed, settings, keymap, active, palette_open, links, resolve, scroll_to, &mut output);
         finish(ui, note, ed, &mut output);
         return output;
     }
@@ -427,6 +473,10 @@ pub fn show(
                 });
             }
             if !ime_event && !ed.composing {
+                // The open suggestions take Up, Down, Enter, Tab and Escape.
+                if let Some(pick) = ed.links.keys(ui) {
+                    scroll_to = Some(insert_pick(ui.ctx(), id, note, ed, pick, &mut output));
+                }
                 if action.is_none()
                     && ui.input(|i| i.key_pressed(Key::Tab))
                     && markdown::classify(commands::current_line(&note.text, ed.selection.start))
@@ -490,6 +540,11 @@ pub fn show(
             ed.deferred_input.clear();
             ed.composing = false;
         }
+        // A suggestion clicked last frame (the click took focus from the text).
+        if let Some(pick) = ed.links.take_click() {
+            scroll_to = Some(insert_pick(ui.ctx(), id, note, ed, pick, &mut output));
+            ed.focus_body = true;
+        }
 
         if let Some(action) = action {
             checkpoint(ui.ctx(), id, &note.text, &ed.selection);
@@ -513,7 +568,7 @@ pub fn show(
                 ed.focus_body = true;
             }
         }
-        if scroll_to.is_some() {
+        if std::mem::take(&mut ed.reselect) || scroll_to.is_some() {
             select(ui.ctx(), id, &ed.selection);
         }
         if std::mem::take(&mut ed.focus_body) {
@@ -528,10 +583,15 @@ pub fn show(
     if std::mem::take(&mut ed.reset_scroll[usize::from(ed.reading)]) || note.text.is_empty() {
         scroll = scroll.vertical_scroll_offset(0.0);
     }
+    let link_gen = links.map(|l| l.index.generation());
+    let cur_rel = note.rel.as_str();
+    let broken = |dest: &str| links.is_some_and(|l| l.index.broken(dest, cur_rel));
     scroll.show(ui, |ui| {
         // Keep a margin on both sides of the text (less in a narrow window)
         // and centre the column when the page is wider than the line length.
         let avail = ui.available_width();
+        // Notebook paper is ruled across the whole page, margins included.
+        let ruled = settings.editor_notebook_paper.then_some(ui.max_rect().x_range());
         let gutter = (avail * 0.05).clamp(8.0, 32.0);
         let width = (avail - 2.0 * gutter).min(settings.editor_max_width).max(1.0);
         ui.add_space(14.0);
@@ -541,7 +601,8 @@ pub fn show(
             ui.with_layout(egui::Layout::top_down(Align::Min), |ui| {
                 if ed.reading {
                     ed.focused = false;
-                    let r = markdown::render(ui, &note.text, style, scroll_to);
+                    ed.links.close();
+                    let r = markdown::render(ui, &note.text, style, scroll_to, ruled, &broken);
                     if let Some(line) = r.toggle_task {
                         checkpoint(ui.ctx(), id, &note.text, &ed.selection);
                         output.changed |= commands::toggle_task(&mut note.text, line);
@@ -561,8 +622,10 @@ pub fn show(
                         settings.system_fonts,
                         (needle, ed.find.open.then_some(ed.find.active)),
                         editing,
+                        (link_gen, &broken),
                     )
                 };
+                let rules = ruled.map(|page| (page, paper::reserve(ui)));
                 let r = TextEdit::multiline(&mut note.text)
                     .hint_text("Write a note…")
                     .id(id)
@@ -574,12 +637,40 @@ pub fn show(
                     .font(egui::FontId::proportional(settings.editor_font_size))
                     .layouter(&mut layouter)
                     .show(ui);
+                if let Some((page, slot)) = rules {
+                    paper::under_text(ui, slot, page, r.galley_pos, &r.galley, style.line_height(ui));
+                }
                 let response = &r.response.response;
                 ed.focused = response.has_focus();
                 output.changed |= response.changed();
                 if let Some(cursor) = r.cursor_range {
                     let range = cursor.as_sorted_char_range();
                     ed.selection = range.start.0..range.end.0;
+                }
+                match links.filter(|_| settings.link_suggestions && !ed.composing) {
+                    Some(links) if ed.focused => {
+                        let rows = settings.link_suggestion_rows.clamp(3, 15) as usize;
+                        ed.links.track(&note.text, &ed.selection, response.changed(), links, &note.rel, rows);
+                    }
+                    // A click on the list takes focus before the list sees it.
+                    Some(_) if ed.links.awaiting_click(ui) => {}
+                    _ => ed.links.close(),
+                }
+                if let Some(start) = ed.links.start() {
+                    let anchor = r
+                        .galley
+                        .pos_from_cursor(CCursor::new(start.saturating_sub(2)))
+                        .translate(r.galley_pos.to_vec2());
+                    if r.text_clip_rect.intersects(anchor) {
+                        ed.links.show(ui, anchor, settings);
+                    }
+                    // Escape closes the list instead of leaving the text.
+                    ui.memory_mut(|m| {
+                        m.set_focus_lock_filter(
+                            id,
+                            egui::EventFilter { tab: true, horizontal_arrows: true, vertical_arrows: true, escape: true },
+                        )
+                    });
                 }
                 if let Some(target) = scroll_to {
                     let rect = r
@@ -653,6 +744,13 @@ mod tests {
         editor: EditorState,
         settings: Settings,
         keymap: Keymap,
+        links: Option<(crate::notes::links::LinkIndex, crate::notes::store::NoteStore)>,
+        /// The last note the editor asked to create.
+        created: Option<String>,
+        /// What the last frame painted.
+        shapes: Vec<egui::epaint::ClippedShape>,
+        /// Width of a panel beside the editor, like the heading outline.
+        side_panel: Option<f32>,
     }
 
     impl Harness {
@@ -674,6 +772,10 @@ mod tests {
                 // editing has its own in `formatted`.
                 settings: Settings { editor_markdown: true, ..Settings::default() },
                 keymap: Keymap::default(),
+                links: None,
+                created: None,
+                shapes: Vec::new(),
+                side_panel: None,
             };
             jump_to(&mut h.editor, text.chars().count());
             h.frame(Vec::new(), Modifiers::NONE);
@@ -692,12 +794,76 @@ mod tests {
                 )),
                 ..Default::default()
             };
-            let _ = self.ctx.run_ui(input, |ui| {
+            let output = self.ctx.run_ui(input, |ui| {
                 egui::CentralPanel::default().show(ui, |ui| {
+                    if let Some(width) = self.side_panel {
+                        // As the note page does with its heading outline.
+                        egui::Panel::right("side").resizable(false).exact_size(width).show(ui, |_| {});
+                    }
                     let active = Active { window: true, note: true, ..Default::default() };
-                    show(ui, &mut self.note, &mut self.editor, &self.settings, &self.keymap, active, false, &|_| None);
+                    let links = self.links.as_ref().map(|(index, notes)| Links { index, notes });
+                    let out = show(ui, &mut self.note, &mut self.editor, &self.settings, &self.keymap, active, false, links, &|_| None);
+                    if out.create_note.is_some() {
+                        self.created = out.create_note;
+                    }
                 });
             });
+            self.shapes = output.shapes;
+        }
+
+        /// The notebook paper rules the last frame drew, top to bottom.
+        fn rule_lines(&self) -> Vec<[egui::Pos2; 2]> {
+            fn walk(shape: &egui::Shape, lines: &mut Vec<[egui::Pos2; 2]>) {
+                match shape {
+                    egui::Shape::Vec(shapes) => shapes.iter().for_each(|s| walk(s, lines)),
+                    egui::Shape::LineSegment { points, stroke }
+                        if stroke.color == paper::rule_color(&egui::Visuals::dark()) =>
+                    {
+                        lines.push(*points);
+                    }
+                    _ => {}
+                }
+            }
+            let mut lines = Vec::new();
+            self.shapes.iter().for_each(|s| walk(&s.shape, &mut lines));
+            lines
+        }
+
+        /// Where the last frame drew notebook paper rules, top to bottom.
+        fn rules(&self) -> Vec<f32> {
+            self.rule_lines().iter().map(|[a, _]| a.y).collect()
+        }
+
+        /// Where the last frame drew the text that starts with `start`.
+        fn text(&self, start: &str) -> (egui::Pos2, Arc<egui::Galley>) {
+            self.shapes
+                .iter()
+                .find_map(|s| match &s.shape {
+                    egui::Shape::Text(t) if t.galley.text().starts_with(start) => Some((t.pos, Arc::clone(&t.galley))),
+                    _ => None,
+                })
+                .unwrap_or_else(|| panic!("{start:?} was not drawn"))
+        }
+
+        fn line_height(&self, size: f32) -> f32 {
+            self.ctx.fonts_mut(|f| f.row_height(&egui::FontId::proportional(size)))
+        }
+
+        /// In writing mode: every rule in view is under a row of the text,
+        /// then every `pitch` below it. Returns how many rules sit on text.
+        fn assert_rules_follow_the_text(&self, pitch: f32) -> usize {
+            let (pos, galley) = self.text(&self.note.text);
+            let rules = self.rules();
+            let ppp = self.ctx.pixels_per_point();
+            let near = |a: f32, b: f32| (a - b).abs() <= 1.0 / ppp;
+            let last = pos.y + galley.rows.last().expect("rows").max_y();
+            let on_text = rules.iter().take_while(|y| **y <= last + 0.5).count();
+            for y in &rules[..on_text] {
+                assert!(galley.rows.iter().any(|row| near(*y, pos.y + row.max_y())), "rule at {y} is not under a line");
+            }
+            let below = &rules[on_text.saturating_sub(1)..];
+            assert!(below.windows(2).all(|w| near(w[1] - w[0], pitch)), "blank lines {below:?} are not {pitch} apart");
+            on_text
         }
 
         fn key(&mut self, modifiers: Modifiers, key: Key) {
@@ -744,6 +910,80 @@ mod tests {
         assert!(!h.editor.find.open);
         h.frame(vec![Event::Text("hiver".into())], Modifiers::NONE);
         assert_eq!(h.note.text, "🎵 ÉTÉ 学 hiver");
+    }
+
+    /// A notes folder with `files`, indexed, for link suggestions.
+    fn with_notes(h: &mut Harness, name: &str, files: &[(&str, &str)]) -> std::path::PathBuf {
+        let root = std::env::temp_dir().join(format!("magnetite-editor-links-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        for (rel, text) in files {
+            let path = root.join(rel);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, text).unwrap();
+        }
+        let mut notes = crate::notes::store::NoteStore::new(root.clone());
+        notes.scan();
+        let mut index = crate::notes::links::LinkIndex::default();
+        index.refresh(&notes, &Default::default(), None);
+        h.links = Some((index, notes));
+        root
+    }
+
+    #[test]
+    fn typing_brackets_suggests_notes_and_inserts_the_pick() {
+        // The note being edited is Math/Calculus.md.
+        let mut h = Harness::new("");
+        let root = with_notes(&mut h, "pick", &[
+            ("Math/Calculus.md", ""),
+            ("Math/Calculators.md", ""),
+            ("Physics/Calculus.md", "# Calculus\n## Limits\n"),
+        ]);
+        h.frame(vec![Event::Text("See [[calcul".into())], Modifiers::NONE);
+        assert_eq!(h.editor.links.start(), Some(6));
+        // A note beside this one comes first. Physics/Calculus shares this
+        // note's name, so its link names the folder.
+        h.key(Modifiers::NONE, Key::ArrowDown);
+        h.key(Modifiers::NONE, Key::Enter);
+        assert_eq!(h.note.text, "See [[Physics/Calculus]]");
+        assert_eq!(h.editor.selection, 24..24);
+        assert!(h.editor.links.start().is_none());
+        h.frame(vec![Event::Text(" ok".into())], Modifiers::NONE);
+        assert_eq!(h.note.text, "See [[Physics/Calculus]] ok");
+
+        // Headings of a note, then a missing note to create.
+        h.frame(vec![Event::Text(" [[Physics/Calculus#lim".into())], Modifiers::NONE);
+        h.key(Modifiers::NONE, Key::Tab);
+        assert!(h.note.text.ends_with(" [[Physics/Calculus#Limits]]"), "{}", h.note.text);
+        h.frame(vec![Event::Text(" [[Optics".into())], Modifiers::NONE);
+        assert!(h.created.is_none());
+        h.key(Modifiers::NONE, Key::Enter);
+        assert!(h.note.text.ends_with(" [[Optics]]"), "{}", h.note.text);
+        assert_eq!(h.created.as_deref(), Some("Optics"));
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn escape_closes_link_suggestions_without_leaving_the_text() {
+        let mut h = Harness::new("Intro\n");
+        let root = with_notes(&mut h, "escape", &[("Math/Calculus.md", "")]);
+        h.frame(vec![Event::Text("[[ca".into())], Modifiers::NONE);
+        assert!(h.editor.links.start().is_some());
+        h.key(Modifiers::NONE, Key::Escape);
+        assert!(h.editor.links.start().is_none());
+        assert!(h.editor.focused);
+        // Stays closed while typing in the same link; Enter is a new line.
+        h.frame(vec![Event::Text("l".into())], Modifiers::NONE);
+        assert!(h.editor.links.start().is_none());
+        h.key(Modifiers::NONE, Key::Enter);
+        assert_eq!(h.note.text, "Intro\n[[cal\n");
+        // Moving the caret into an existing link doesn't open the list.
+        h.key(Modifiers::NONE, Key::ArrowUp);
+        assert!(h.editor.links.start().is_none());
+        // Turned off in Settings: no list.
+        h.settings.link_suggestions = false;
+        h.frame(vec![Event::Text("[[c".into())], Modifiers::NONE);
+        assert!(h.editor.links.start().is_none());
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
@@ -911,5 +1151,115 @@ mod tests {
             .map(|s| s.byte_range.start.0..s.byte_range.end.0)
             .collect();
         assert_eq!(underlined, vec![4..7]);
+    }
+
+    #[test]
+    fn notebook_paper_rules_each_line_and_leaves_the_text_alone() {
+        let text = "# Lab report\nThe pendulum swung for a while before it settled down, so the second \
+                    trial started late and the timing below is approximate.\n\n| Trial | Result |\n| --- | --- |\n\
+                    | 1 | 4.2 s |\n![Pendulum](pendulum.png)\n";
+        let mut h = Harness::new(text);
+        assert!(h.rules().is_empty(), "off by default");
+        h.settings.editor_notebook_paper = true;
+        h.frame(vec![], Modifiers::NONE);
+        let pitch = h.line_height(16.0);
+        let (_, galley) = h.text(text);
+        // Every row has its rule, the wrapped one too, and the rules carry
+        // on down the page.
+        assert_eq!(h.assert_rules_follow_the_text(pitch), galley.rows.len());
+        assert!(galley.rows.len() > text.lines().count(), "the long line wraps");
+        assert!(*h.rules().last().expect("rules") > 600.0 - 2.0 * pitch);
+        let (pos, _) = h.text(text);
+        assert!(h.rules()[0] - pos.y > pitch * 1.5, "the heading line is taller");
+        // Only drawn: the text, its layout and its saved state are untouched,
+        // and typing works as before.
+        assert_eq!(h.note.text, text);
+        assert_eq!(galley.job.text, text);
+        assert!(h.note.last_edit.is_none());
+        h.frame(vec![Event::Text("Done.".into())], Modifiers::NONE);
+        assert_eq!(h.note.text, format!("{text}Done."));
+        h.assert_rules_follow_the_text(pitch);
+    }
+
+    #[test]
+    fn notebook_paper_follows_scrolling_zoom_and_font_size() {
+        let text: String = (1..=400).map(|n| format!("Line {n}\n")).collect();
+        // Opened with the caret at the end, the view scrolls down to it.
+        let mut h = Harness::new(&text);
+        h.settings.editor_notebook_paper = true;
+        let pitch = h.line_height(16.0);
+        let mut tops = Vec::new();
+        for _ in 0..40 {
+            h.frame(vec![], Modifiers::NONE);
+            // Only the lines in view are ruled, however long the note.
+            let ruled = h.assert_rules_follow_the_text(pitch);
+            assert!(ruled < 40, "{ruled} rules for one screen of 400 lines");
+            tops.push(h.text("Line 1\n").0.y);
+        }
+        tops.dedup();
+        assert!(tops.len() > 2 && tops.last() < tops.first(), "the text scrolled: {tops:?}");
+        h.ctx.set_zoom_factor(1.5);
+        h.frame(vec![], Modifiers::NONE);
+        h.frame(vec![], Modifiers::NONE);
+        h.assert_rules_follow_the_text(h.line_height(16.0));
+        h.settings.editor_font_size = 24.0;
+        h.frame(vec![], Modifiers::NONE);
+        let pitch = h.line_height(24.0);
+        assert!(pitch > h.line_height(16.0) * 1.4);
+        h.assert_rules_follow_the_text(pitch);
+    }
+
+    #[test]
+    fn reading_view_paper_puts_each_line_on_a_rule() {
+        let text = "# Lab report\nSetup notes.\n\n| Trial | Result |\n| --- | --- |\n| 1 | 4.2 s |\n| 2 | 4.1 s |\n\n\
+                    - [ ] Plot the data\n- [x] Weigh the bob\n\n```\nlet g = 9.81;\n```\n![Pendulum](pendulum.png)\n---\nEnd.\n";
+        let mut h = Harness::new(text);
+        h.settings.editor_notebook_paper = true;
+        h.key(Modifiers::COMMAND | Modifiers::SHIFT, Key::P);
+        assert!(is_reading(&h.editor));
+        h.frame(vec![], Modifiers::NONE);
+        let rules = h.rules();
+        let pitch = h.line_height(16.0);
+        let on_rule = |start: &str| {
+            let (pos, galley) = h.text(start);
+            let bottom = pos.y + galley.rows[0].max_y();
+            assert!(rules.iter().any(|y| (y - bottom).abs() <= 1.0), "{start:?} ends at {bottom}, rules {rules:?}");
+            bottom
+        };
+        for line in ["Lab report", "Trial", "Result", "4.2 s", "2", "Pendulum", "End."] {
+            on_rule(line);
+        }
+        // Lines follow one another a line apart, as on paper; a blank line
+        // is one ruled line.
+        let apart = |a: &str, b: &str| (on_rule(b) - on_rule(a)) / pitch;
+        assert!((apart("Plot the data", "Weigh the bob") - 1.0).abs() < 0.05);
+        assert!((apart("Setup notes.", "Trial") - 2.0).abs() < 0.05);
+        // A code block covers the paper; no rule runs through its text.
+        let (pos, galley) = h.text("let g");
+        assert!(!rules.iter().any(|y| (pos.y..pos.y + galley.size().y).contains(y)));
+        // Never two rules closer than a line, then blank lines to the bottom.
+        assert!(rules.windows(2).all(|w| w[1] - w[0] >= pitch - 1.0), "{rules:?}");
+        assert!(*rules.last().expect("rules") > 600.0 - 2.0 * pitch);
+        assert_eq!(h.note.text, text);
+        assert!(h.note.last_edit.is_none());
+    }
+
+    #[test]
+    fn notebook_paper_stays_on_the_page_beside_a_panel() {
+        for reading in [false, true] {
+            let mut h = Harness::new("# Title\nA line.\n");
+            h.side_panel = Some(200.0);
+            h.settings.editor_notebook_paper = true;
+            if reading {
+                h.key(Modifiers::COMMAND | Modifiers::SHIFT, Key::P);
+            }
+            h.frame(vec![], Modifiers::NONE);
+            let lines = h.rule_lines();
+            assert!(!lines.is_empty());
+            // The page ends where the panel begins; the panel stays plain.
+            let page_end = 800.0 - 200.0;
+            assert!(lines.iter().all(|[a, b]| a.x >= 0.0 && b.x <= page_end), "reading {reading}: {lines:?}");
+            assert!(lines.iter().all(|[_, b]| b.x > page_end - 40.0), "rules reach across the page");
+        }
     }
 }

@@ -1,11 +1,20 @@
 //! Read-only rendering with live checkboxes and explicitly activated links.
 use super::{classify, fenced_line, inline, Block, Ink, List, Style};
+use crate::notes::paper;
 use eframe::egui::{self, text::LayoutJob, Align, CursorIcon, Label, Layout, Response, Sense};
 
 #[derive(Default)]
 pub(crate) struct ResponseData {
     pub toggle_task: Option<usize>,
     pub link: Option<String>,
+    /// Notebook paper rules, collected while the page is laid out.
+    rules: Option<paper::Lines>,
+}
+
+/// What a render collects, and how it tells broken links apart.
+struct Sink<'a> {
+    out: ResponseData,
+    broken: &'a dyn Fn(&str) -> bool,
 }
 
 fn paragraph(
@@ -13,7 +22,7 @@ fn paragraph(
     text: &str,
     kind: Block,
     style: Style,
-    result: &mut ResponseData,
+    result: &mut Sink<'_>,
 ) -> Response {
     paragraph_with(ui, text, kind, style, result, false)
 }
@@ -25,7 +34,7 @@ fn paragraph_with(
     text: &str,
     kind: Block,
     style: Style,
-    result: &mut ResponseData,
+    result: &mut Sink<'_>,
     strong: bool,
 ) -> Response {
     let mut job = LayoutJob::default();
@@ -42,10 +51,15 @@ fn paragraph_with(
             _ => std::borrow::Cow::Borrowed(span.text),
         };
         let end = char_pos + shown.chars().count();
-        if let Ink::Link(url) = span.ink {
-            links.push((char_pos..end, url));
-        }
         let mut format = style.format(kind, span);
+        if let Ink::Link(url) = span.ink {
+            let broken = (result.broken)(url);
+            if broken {
+                format.color = style.broken;
+                format.underline = egui::Stroke::new(1.0, style.broken);
+            }
+            links.push((char_pos..end, url, broken));
+        }
         if strong && !span.face.code {
             format.font_id = crate::theme::bold(format.font_id.size);
         }
@@ -53,19 +67,25 @@ fn paragraph_with(
         char_pos = end;
     });
     job.wrap.max_width = ui.available_width().max(1.0);
+    // Laid out here so its rows can be ruled; the label keeps it as it is.
+    let galley = ui.fonts_mut(|fonts| fonts.layout_job(job));
     if links.is_empty() {
-        return ui.add(Label::new(job).wrap());
+        let response = ui.add(Label::new(galley.clone()));
+        if let Some(rules) = &mut result.out.rules {
+            rules.wraps(response.rect.top(), &galley);
+        }
+        return response;
     }
-    let (pos, galley, response) = Label::new(job)
-        .wrap()
-        .sense(Sense::click())
-        .layout_in_ui(ui);
+    let (pos, galley, response) = Label::new(galley).sense(Sense::click()).layout_in_ui(ui);
+    if let Some(rules) = &mut result.out.rules {
+        rules.wraps(pos.y, &galley);
+    }
     // Keyboard activation (Enter on the focused paragraph) has no pointer
     // position: open its only link, or list its links as focusable buttons.
     let chooser = response.id.with("links");
     if response.clicked() && response.interact_pointer_pos().is_none() {
-        if let [(_, url)] = links.as_slice() {
-            result.link = Some((*url).to_owned());
+        if let [(_, url, _)] = links.as_slice() {
+            result.out.link = Some((*url).to_owned());
         } else {
             let open = !ui.data(|d| d.get_temp::<bool>(chooser).unwrap_or(false));
             ui.data_mut(|d| d.insert_temp(chooser, open));
@@ -74,26 +94,30 @@ fn paragraph_with(
     // A cursor snaps to the nearest caret, including blank space past a row.
     // Links only respond over one of their actual glyphs.
     let link_at = |p: egui::Pos2| {
-        glyph_at(&galley, (p - pos).to_pos2()).and_then(|index| links.iter().find(|(r, _)| r.contains(&index)))
+        glyph_at(&galley, (p - pos).to_pos2()).and_then(|index| links.iter().find(|(r, _, _)| r.contains(&index)))
     };
-    if let Some((_, url)) = response.hover_pos().and_then(link_at) {
+    if let Some((_, url, broken)) = response.hover_pos().and_then(link_at) {
         ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
-        response.clone().on_hover_text(*url);
+        if *broken {
+            response.clone().on_hover_text(format!("{url}\nNothing here yet. Click to create it."));
+        } else {
+            response.clone().on_hover_text(*url);
+        }
     }
     // Follow a link only for a pointer click on it, at the click's position.
     if response.clicked() {
-        if let Some((_, url)) = response.interact_pointer_pos().and_then(link_at) {
-            result.link = Some((*url).to_owned());
+        if let Some((_, url, _)) = response.interact_pointer_pos().and_then(link_at) {
+            result.out.link = Some((*url).to_owned());
         }
     }
     ui.painter().galley(pos, galley.clone(), style.text);
     if links.len() > 1 && ui.data(|d| d.get_temp::<bool>(chooser).unwrap_or(false)) {
         ui.horizontal_wrapped(|ui| {
-            for (range, url) in &links {
+            for (range, url, _) in &links {
                 let label: String = text_of(&galley, range.clone());
                 let b = ui.small_button(if label.trim().is_empty() { (*url).to_owned() } else { label });
                 if b.on_hover_text(*url).clicked() {
-                    result.link = Some((*url).to_owned());
+                    result.out.link = Some((*url).to_owned());
                     ui.data_mut(|d| d.remove::<bool>(chooser));
                 }
             }
@@ -185,13 +209,31 @@ pub(super) fn separator_row(line: &str) -> bool {
     })
 }
 
+/// The reading view of `text`. Links for which `broken` returns true (given
+/// the destination as written) are drawn in the warning colour.
+///
+/// `page`: the width of the page when it is ruled as notebook paper. Then
+/// each line sits on a rule: blocks follow one another without gaps and a
+/// blank line is one ruled line.
 pub(crate) fn render(
     ui: &mut egui::Ui,
     text: &str,
     style: Style,
     jump: Option<usize>,
+    page: Option<egui::Rangef>,
+    broken: &dyn Fn(&str) -> bool,
 ) -> ResponseData {
-    let mut result = ResponseData::default();
+    let mut result = Sink { out: ResponseData::default(), broken };
+    let pitch = style.line_height(ui);
+    let ruled = page.is_some();
+    let slot = page.map(|page| {
+        result.out.rules = Some(paper::Lines::new(ui, page));
+        // List rows, table rows and checkboxes one line of text tall.
+        let spacing = ui.spacing_mut();
+        spacing.item_spacing.y = 0.0;
+        spacing.interact_size.y = pitch;
+        paper::reserve(ui)
+    });
     let mut input = text.split_inclusive('\n').enumerate().peekable();
     let mut offset = 0;
     let mut fence = None;
@@ -199,9 +241,10 @@ pub(crate) fn render(
         let start = offset;
         offset += line.chars().count();
         let line = line.trim_end_matches(['\r', '\n']);
+        let code = fenced_line(line, &mut fence);
         let area = ui
             .vertical(|ui| {
-                if fenced_line(line, &mut fence) {
+                if code {
                     // Code inside a block quote is shown without its quote markers.
                     let depth = super::fence_depth(fence);
                     let mut code = String::new();
@@ -223,6 +266,7 @@ pub(crate) fn render(
                         }
                         code.push_str(body);
                     }
+                    // A code block covers the rules behind it.
                     egui::Frame::new()
                         .fill(style.code_bg)
                         .inner_margin(8.0)
@@ -243,6 +287,12 @@ pub(crate) fn render(
                 let b = classify(line);
                 let body = &line[b.indent + b.prefix..];
                 match b.kind {
+                    Block::Rule if ruled => {
+                        // A line of its own, the break drawn over its rule.
+                        let (rect, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), pitch), Sense::hover());
+                        let color = ui.visuals().widgets.noninteractive.bg_stroke.color;
+                        ui.painter().add(paper::sharp_hline(ui, rect.x_range(), rect.bottom(), color));
+                    }
                     Block::Rule => {
                         ui.separator();
                     }
@@ -266,7 +316,7 @@ pub(crate) fn render(
                                 List::Task => {
                                     let mut value = checked;
                                     if ui.checkbox(&mut value, "").changed() {
-                                        result.toggle_task = Some(index);
+                                        result.out.toggle_task = Some(index);
                                     }
                                 }
                                 List::Quote => {
@@ -312,16 +362,22 @@ pub(crate) fn render(
                         }
                         let cols = table_cells(line).count();
                         let space = ui.available_width() / cols.max(1) as f32;
+                        // On paper the rules mark the rows instead of stripes.
                         egui::Grid::new(("md-table", index))
-                            .striped(true)
+                            .striped(!ruled)
                             .min_col_width(0.0)
                             .max_col_width(space.max(24.0))
                             .show(ui, |ui| {
+                                let mut bottom = f32::NEG_INFINITY;
                                 for cell in table_cells(line) {
                                     let cell = decode_pipes(cell.trim());
-                                    paragraph_with(ui, &cell, Block::Plain, style, &mut result, true);
+                                    let r = paragraph_with(ui, &cell, Block::Plain, style, &mut result, true);
+                                    bottom = bottom.max(r.rect.bottom());
                                 }
                                 ui.end_row();
+                                if let Some(rules) = &mut result.out.rules {
+                                    rules.add(bottom);
+                                }
                                 if let Some((_, s)) = input.next() {
                                     offset += s.chars().count();
                                 }
@@ -329,21 +385,26 @@ pub(crate) fn render(
                                     input.next_if(|(_, s)| s.trim_start().starts_with('|'))
                                 {
                                     offset += row.chars().count();
+                                    let mut bottom = f32::NEG_INFINITY;
                                     for cell in table_cells(row).take(cols) {
-                                        paragraph(
+                                        let r = paragraph(
                                             ui,
                                             &decode_pipes(cell.trim()),
                                             Block::Plain,
                                             style,
                                             &mut result,
                                         );
+                                        bottom = bottom.max(r.rect.bottom());
                                     }
                                     ui.end_row();
+                                    if let Some(rules) = &mut result.out.rules {
+                                        rules.add(bottom);
+                                    }
                                 }
                             });
                     }
                     Block::Plain if line.trim().is_empty() => {
-                        ui.add_space(style.size * 0.4);
+                        ui.add_space(if ruled { pitch } else { style.size * 0.4 });
                     }
                     Block::Plain => {
                         paragraph(ui, line, Block::Plain, style, &mut result);
@@ -351,11 +412,17 @@ pub(crate) fn render(
                 }
             })
             .response;
+        if let Some(rules) = result.out.rules.as_mut().filter(|_| !code) {
+            rules.add(area.rect.bottom());
+        }
         if jump.is_some_and(|at| at >= start && (at < offset || input.peek().is_none())) {
             area.scroll_to_me(Some(Align::Center));
         }
     }
-    result
+    if let (Some(slot), Some(rules)) = (slot, result.out.rules.take()) {
+        rules.paint(ui, slot, ui.min_rect().bottom(), pitch);
+    }
+    result.out
 }
 
 #[cfg(test)]

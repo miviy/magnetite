@@ -18,11 +18,13 @@ use std::{
     hash::{Hash, Hasher},
     ops::Range,
     path::PathBuf,
+    rc::Rc,
     sync::Arc,
 };
 
 use eframe::egui::{
     self,
+    emath::Rangef,
     text::{CCursor, LayoutJob},
     vec2, Align, Color32, CursorIcon, Event, EventFilter, FontId, Galley, Id, Key, Layout, Modifiers, Pos2, Rect,
     Sense, Stroke, StrokeKind, TextEdit, TextFormat, UiBuilder, Vec2,
@@ -31,6 +33,7 @@ use eframe::egui::{
 use super::{
     images::{Images, Pic},
     may_change_text_or_selection, select,
+    suggest::{self, Links},
     toolbar::{self, Action},
     EditorOutput, EditorState,
 };
@@ -41,6 +44,7 @@ use crate::notes::{
         rich::{self, Attr, Back, Caret, Content, Doc, FieldKey, FieldKind, Kind, LineStyle, Link, TableOp},
         Block, List, Style,
     },
+    paper,
     store::OpenNote,
 };
 use crate::shortcuts::{Action as Shortcut, Active, Chord, Keymap, Scope};
@@ -140,6 +144,14 @@ pub(crate) struct Formatted {
     reported: Option<(u64, Sel)>,
     /// The column's top-left on screen this frame.
     origin: Pos2,
+    /// Notebook paper rules collected while painting, when the paper is on.
+    rules: Option<paper::Lines>,
+    /// The focused field's text was written this frame (for link suggestions).
+    typed: bool,
+    /// The field the link suggestions were last following.
+    links_field: Option<FieldKey>,
+    /// The open note's path, for working out where its links lead.
+    rel: Rc<str>,
 }
 
 /// Everything a frame's edits need besides the editor's own state.
@@ -152,6 +164,45 @@ struct Cx<'a> {
     now: f64,
     /// An input method is composing text in the focused field.
     composing: bool,
+    marks: LinkMarks<'a>,
+}
+
+/// Where links lead, for drawing the ones that lead nowhere in red.
+#[derive(Clone, Copy)]
+struct LinkMarks<'a> {
+    /// The link index generation (`None` without an index).
+    gen: Option<u64>,
+    /// Whether a link (with its visible text) leads to no note or heading.
+    broken: &'a dyn Fn(&Link, &str) -> bool,
+}
+
+/// For each character, whether it belongs to a link that leads nowhere;
+/// empty when the text has no links.
+fn broken_chars(text: &str, attrs: &[Attr], broken: &dyn Fn(&Link, &str) -> bool) -> Vec<bool> {
+    if !attrs.iter().any(|a| a.link.is_some()) {
+        return Vec::new();
+    }
+    let chars: Vec<char> = text.chars().collect();
+    let mut out = vec![false; attrs.len()];
+    let mut i = 0;
+    while i < attrs.len() {
+        let Some(link) = attrs[i].link.as_deref() else {
+            i += 1;
+            continue;
+        };
+        let mut j = i + 1;
+        while j < attrs.len() && attrs[j].link == attrs[i].link {
+            j += 1;
+        }
+        if matches!(link, Link::Wiki(_) | Link::Url(_)) {
+            let label: String = chars.get(i..j).unwrap_or_default().iter().collect();
+            if broken(link, &label) {
+                out[i..j].fill(true);
+            }
+        }
+        i = j;
+    }
+    out
 }
 
 // ---------------------------------------------------------------------------
@@ -398,7 +449,15 @@ fn format_for(style: &Style, look: Look, attr: &Attr) -> TextFormat {
 
 /// The layout job for a field: `attrs` holds one style per character of
 /// `text`; `hits` are find matches (visible ranges, the active one marked).
-fn field_job(text: &str, attrs: &[Attr], look: Look, style: &Style, wrap: f32, hits: &[(Range<usize>, bool)]) -> LayoutJob {
+fn field_job(
+    text: &str,
+    attrs: &[Attr],
+    look: Look,
+    style: &Style,
+    wrap: f32,
+    hits: &[(Range<usize>, bool)],
+    broken: &dyn Fn(&Link, &str) -> bool,
+) -> LayoutJob {
     let mut job = LayoutJob::default();
     job.wrap.max_width = wrap.max(MIN_WRAP);
     // A space typed at the end of a line must show, as in any text editor.
@@ -409,10 +468,15 @@ fn field_job(text: &str, attrs: &[Attr], look: Look, style: &Style, wrap: f32, h
         return job;
     }
     let hit_at = |i: usize| hits.iter().find(|(r, _)| r.contains(&i)).map(|(_, active)| *active);
+    let bad = broken_chars(text, attrs, broken);
     let mut run_start = 0;
-    let mut run_key: Option<(&Attr, Option<bool>)> = None;
-    let push = |job: &mut LayoutJob, from: usize, to: usize, key: (&Attr, Option<bool>)| {
+    let mut run_key: Option<(&Attr, Option<bool>, bool)> = None;
+    let push = |job: &mut LayoutJob, from: usize, to: usize, key: (&Attr, Option<bool>, bool)| {
         let mut f = format_for(style, look, key.0);
+        if key.2 {
+            f.color = style.broken;
+            f.underline = Stroke::new(1.0, style.broken);
+        }
         if let Some(active) = key.1 {
             f.background = style.find;
             if active {
@@ -422,7 +486,7 @@ fn field_job(text: &str, attrs: &[Attr], look: Look, style: &Style, wrap: f32, h
         job.append(&text[from..to], 0.0, f);
     };
     for (i, (b, _)) in text.char_indices().enumerate() {
-        let key = (attrs.get(i).unwrap_or(&plain), hit_at(i));
+        let key = (attrs.get(i).unwrap_or(&plain), hit_at(i), bad.get(i).copied().unwrap_or(false));
         if let Some(prev) = run_key.filter(|k| *k != key) {
             push(&mut job, run_start, b, prev);
             run_start = b;
@@ -572,13 +636,25 @@ impl Formatted {
         out
     }
 
-    fn field_galley(&mut self, ui: &egui::Ui, style: &Style, key: FieldKey, look: Look, wrap: f32, hits: &[(Range<usize>, bool)]) -> Arc<Galley> {
+    #[allow(clippy::too_many_arguments)]
+    fn field_galley(
+        &mut self,
+        ui: &egui::Ui,
+        style: &Style,
+        key: FieldKey,
+        look: Look,
+        wrap: f32,
+        hits: &[(Range<usize>, bool)],
+        marks: LinkMarks,
+    ) -> Arc<Galley> {
         let source = self.doc.field_range(key).map_or("", |r| &self.doc.src[r]);
-        let id = hash_of((source, key.row == 0 && look.strong, look.mono, format!("{:?}", look.kind), wrap.to_bits(), hits));
+        // Only a field that can hold a note link depends on where links lead.
+        let gen = if source.contains('[') { marks.gen } else { None };
+        let id = hash_of((source, key.row == 0 && look.strong, look.mono, look.kind, wrap.to_bits(), hits, gen));
         let doc = &self.doc;
         self.layouts.get(ui, id, || {
             let rich = doc.rich(key);
-            field_job(&rich.content.text, &rich.content.attr, look, style, wrap, hits)
+            field_job(&rich.content.text, &rich.content.attr, look, style, wrap, hits, marks.broken)
         })
     }
 
@@ -591,6 +667,7 @@ impl Formatted {
         width: f32,
         hits: Option<(&[Range<usize>], usize)>,
         resolve: &dyn Fn(&str) -> Option<PathBuf>,
+        marks: LinkMarks,
     ) {
         let now = ui.input(|i| i.time);
         let size = style.size;
@@ -629,7 +706,7 @@ impl Formatted {
                     let pad = (size * 0.12).round();
                     let look = Look { kind: text_kind(s), strong: false, mono: false };
                     let hits = self.field_hits(key, hits);
-                    let galley = self.field_galley(ui, style, key, look, wrap, &hits);
+                    let galley = self.field_galley(ui, style, key, look, wrap, &hits, marks);
                     let height = above + pad + galley.size().y + pad + below;
                     let hit = Rect::from_min_size(Pos2::ZERO, vec2(width, height));
                     Geo {
@@ -646,7 +723,7 @@ impl Formatted {
                         for (c, w) in natural.iter_mut().enumerate() {
                             let key = FieldKey { block: i, row: r, col: c };
                             let look = Look { kind: Block::Plain, strong: r == 0, mono: false };
-                            let g = self.field_galley(ui, style, key, look, f32::INFINITY, &[]);
+                            let g = self.field_galley(ui, style, key, look, f32::INFINITY, &[], marks);
                             *w = w.max(g.size().x + 2.0 * CELL_PAD.x);
                         }
                     }
@@ -667,7 +744,7 @@ impl Formatted {
                             let look = Look { kind: Block::Plain, strong: r == 0, mono: false };
                             let wrap = (widths[c] - 2.0 * CELL_PAD.x).max(MIN_WRAP);
                             let hits = self.field_hits(key, hits);
-                            let galley = self.field_galley(ui, style, key, look, wrap, &hits);
+                            let galley = self.field_galley(ui, style, key, look, wrap, &hits, marks);
                             row_h = row_h.max(galley.size().y + 2.0 * CELL_PAD.y);
                             fields.push(FieldGeo {
                                 key,
@@ -696,7 +773,7 @@ impl Formatted {
                     let look = Look { kind: Block::Plain, strong: false, mono: true };
                     let wrap = (width - 2.0 * CODE_PAD).max(MIN_WRAP);
                     let hits = self.field_hits(key, hits);
-                    let galley = self.field_galley(ui, style, key, look, wrap, &hits);
+                    let galley = self.field_galley(ui, style, key, look, wrap, &hits, marks);
                     let margin = size * 0.25;
                     let frame = Rect::from_min_size(egui::pos2(0.0, margin), vec2(width, galley.size().y + 2.0 * CODE_PAD));
                     let height = frame.height() + 2.0 * margin;
@@ -948,9 +1025,90 @@ impl Formatted {
         let kind = if insert.is_empty() { EditKind::Deleting } else { EditKind::Typing };
         let change = rich::edit(&self.doc, key, range.clone(), &insert, &attr);
         self.apply_with(cx, change.text, Sel::field(key, before), |_| Sel::field(key, after), kind);
+        self.typed = true;
+        let caret = range.start + insert.chars().count();
         if insert.ends_with(' ') && range.is_empty() {
-            self.autoformat(cx, key, range.start + insert.chars().count());
+            self.autoformat(cx, key, caret);
+        } else if insert.ends_with(']') && range.is_empty() {
+            self.autolink(cx, key, caret);
         }
+    }
+
+    /// `[[name]]` or `[[name|text]]` typed as plain text becomes a link to
+    /// that note, as its own undo step (undo leaves the brackets as typed).
+    fn autolink(&mut self, cx: &mut Cx, key: FieldKey, caret: usize) {
+        if !matches!(self.doc.field_kind(key), Some(FieldKind::Line | FieldKind::Cell)) {
+            return;
+        }
+        let c = &self.content;
+        let chars: Vec<char> = c.text.chars().take(caret).collect();
+        let Some(close) = chars.len().checked_sub(2).filter(|&i| chars[i..] == [']', ']']) else { return };
+        let Some(open) = (0..close.saturating_sub(1)).rev().find(|&i| chars[i] == '[' && chars[i + 1] == '[') else { return };
+        let inner: String = chars[open + 2..close].iter().collect();
+        if inner.trim().is_empty() || inner.contains(['[', ']', '\n', '\t']) || inner.chars().count() > 200 {
+            return;
+        }
+        // Only plain text: not inside code or an existing link.
+        if c.attr.get(open..caret).is_none_or(|a| a.iter().any(|a| a.link.is_some() || a.has(rich::CODE))) {
+            return;
+        }
+        let (link, label) = match inner.split_once('|') {
+            Some((target, label)) if !target.trim().is_empty() && !label.trim().is_empty() => {
+                (Link::Wiki(Some(target.trim().to_owned())), label.to_owned())
+            }
+            Some(_) => return,
+            None => (Link::Wiki(None), inner),
+        };
+        let attr = Attr { marks: c.attr[open].marks, link: Some(Rc::new(link)) };
+        let n = label.chars().count();
+        let change = rich::edit(&self.doc, key, open..caret, &label, &attr);
+        self.apply(cx, change.text, Caret::Field(key, open + n), EditKind::Other);
+    }
+
+    /// Write the note picked from the link suggestions in place of the `[[`
+    /// and the name typed after it.
+    fn insert_pick(&mut self, cx: &mut Cx, pick: suggest::Pick) {
+        let Focus::Field(key) = self.sel.focus else { return };
+        if self.buf != self.content.text && !cx.composing {
+            let before = self.sel.range.clone();
+            self.commit(cx, before);
+        }
+        let c = &self.content;
+        let n = c.len();
+        let start = pick.start.saturating_sub(2).min(n);
+        let mut end = self.sel.range.end.clamp(start, n);
+        // Brackets already typed after the caret close this link.
+        if c.text.chars().skip(end).take(2).eq("]]".chars()) {
+            end += 2;
+        }
+        let marks = c.attr.get(start).map_or(0, |a| a.marks & !rich::CODE);
+        let attr = Attr { marks, link: Some(Rc::new(Link::Wiki(None))) };
+        let change = rich::edit(&self.doc, key, start..end, &pick.insert, &attr);
+        let caret = start + pick.insert.chars().count();
+        self.apply(cx, change.text, Caret::Field(key, caret), EditKind::Other);
+        if pick.create {
+            cx.output.create_note = Some(pick.insert);
+        }
+    }
+
+    /// Open, follow or close the link suggestions after this frame's typing.
+    fn track_links(&mut self, popup: &mut suggest::LinkPopup, links: Links, note: &OpenNote, rows: usize) {
+        let typed = std::mem::take(&mut self.typed);
+        let Focus::Field(key) = self.sel.focus else {
+            popup.close();
+            return;
+        };
+        if self.links_field != Some(key) {
+            // A list opened in another line or cell doesn't follow the caret here.
+            popup.close();
+            self.links_field = Some(key);
+        }
+        let in_code = self.sel.range.end.checked_sub(1).and_then(|i| self.content.attr.get(i)).is_some_and(|a| a.has(rich::CODE));
+        if in_code || self.buf != self.content.text || !matches!(self.doc.field_kind(key), Some(FieldKind::Line | FieldKind::Cell)) {
+            popup.close();
+            return;
+        }
+        popup.track_field(&self.content.text, &note.text, &self.sel.range, typed, links, &note.rel, rows);
     }
 
     /// "# ", "- ", "1. ", "> " or "[ ] " typed at the start of a plain line
@@ -1756,6 +1914,7 @@ impl Formatted {
     #[allow(clippy::too_many_lines)]
     fn paint(&mut self, ui: &mut egui::Ui, origin: Pos2, width: f32, style: &Style, cx: &mut Cx, area: Rect) {
         let geo = std::mem::take(&mut self.geo);
+        self.galley = None;
         let mut actions: Vec<Do> = Vec::new();
         let focus = self.sel.focus;
         let editing = self.active || self.want_focus;
@@ -1906,6 +2065,16 @@ impl Formatted {
             }
 
             // The fields: painted, or the live TextEdit for the caret's.
+            let line_block = matches!(g.deco, Deco::Line { .. });
+            if let Some(lines) = self.rules.as_mut() {
+                match &g.deco {
+                    // On paper the rules mark the rows of a table.
+                    Deco::Table { rows, .. } => rows.iter().skip(1).for_each(|y| lines.add(origin.y + g.top + y)),
+                    Deco::Rule | Deco::Picture { .. } => lines.add(rect.bottom()),
+                    // A code block covers the rules behind it.
+                    Deco::Line { .. } | Deco::Code { .. } => {}
+                }
+            }
             for f in &g.fields {
                 let pos = at(f.text);
                 let hit = f.hit.translate(origin.to_vec2() + vec2(0.0, g.top));
@@ -1930,6 +2099,7 @@ impl Formatted {
                     let look = f.look;
                     let content = &self.content;
                     let pending = self.pending.as_ref();
+                    let broken = cx.marks.broken;
                     let mut layouter = |ui: &egui::Ui, buf: &dyn egui::TextBuffer, wrap: f32| {
                         let text = buf.as_str();
                         let attrs: Cow<'_, [Attr]> = if text == content.text {
@@ -1937,7 +2107,7 @@ impl Formatted {
                         } else {
                             Cow::Owned(provisional(content, text, pending))
                         };
-                        ui.fonts_mut(|fonts| fonts.layout_job(field_job(text, &attrs, look, style, wrap, &[])))
+                        ui.fonts_mut(|fonts| fonts.layout_job(field_job(text, &attrs, look, style, wrap, &[], broken)))
                     };
                     let base_font = format_for(style, look, &Attr::default()).font_id;
                     let te_rect = Rect::from_min_size(pos, vec2(f.wrap, f.galley.size().y.max(1.0)));
@@ -1970,6 +2140,11 @@ impl Formatted {
                         }
                     }
                     self.galley = Some((f.key, Arc::clone(&out.galley), out.galley_pos));
+                    if let Some(lines) = self.rules.as_mut().filter(|_| line_block) {
+                        for row in &out.galley.rows {
+                            lines.add(out.galley_pos.y + row.max_y());
+                        }
+                    }
                     if response.has_focus() {
                         if let Some(c) = out.cursor_range {
                             let r = c.as_sorted_char_range();
@@ -1990,6 +2165,11 @@ impl Formatted {
                     response
                 } else {
                     painter.galley(pos, Arc::clone(&f.galley), style.text);
+                    if let Some(lines) = self.rules.as_mut().filter(|_| line_block) {
+                        for row in &f.galley.rows {
+                            lines.add(pos.y + row.max_y());
+                        }
+                    }
                     let r = ui.interact(hit, id, Sense::click_and_drag());
                     let command = ui.input(|i| i.modifiers.command);
                     let link_at = |p: Pos2| -> Option<String> {
@@ -2260,6 +2440,7 @@ pub(super) fn show(
     keymap: &Keymap,
     active: Active,
     palette_open: bool,
+    links: Option<Links>,
     resolve: &dyn Fn(&str) -> Option<PathBuf>,
     scroll_to: Option<usize>,
     output: &mut EditorOutput,
@@ -2267,8 +2448,13 @@ pub(super) fn show(
     let base = ui.make_persistent_id("formatted_body");
     let f = &mut ed.rich;
     f.images.set_note(&note.rel);
+    if *f.rel != *note.rel {
+        f.rel = note.rel.as_str().into();
+    }
     f.sync(&note.text);
     let style = Style::from_ui(ui, settings);
+    let rel = Rc::clone(&f.rel);
+    let broken = move |link: &Link, label: &str| links.is_some_and(|l| l.index.broken(link.target(label), &rel));
     let mut cx = Cx {
         ctx: ui.ctx().clone(),
         note,
@@ -2277,7 +2463,19 @@ pub(super) fn show(
         base,
         now: ui.input(|i| i.time),
         composing: ed.composing,
+        marks: LinkMarks { gen: links.map(|l| l.index.generation()), broken: &broken },
     };
+    if std::mem::take(&mut ed.reselect) {
+        // The text was rewritten from outside (a renamed note's links): the
+        // caret keeps its place without scrolling.
+        f.select_chars(&cx.note.text, ed.selection.clone());
+        f.scroll = Scroll::None;
+    }
+    // A suggestion clicked last frame (the click took focus from the text).
+    if let Some(pick) = ed.links.take_click() {
+        f.insert_pick(&mut cx, pick);
+        f.want_focus = true;
+    }
 
     if let Some(ch) = scroll_to {
         let at = commands::byte_at(&cx.note.text, ch);
@@ -2318,6 +2516,10 @@ pub(super) fn show(
 
     let mut action = ed.pending.take().filter(|_| !ed.composing);
     if has_focus && !ime_event && !ed.composing {
+        // The open suggestions take Up, Down, Enter, Tab and Escape.
+        if let Some(pick) = ed.links.keys(ui) {
+            f.insert_pick(&mut cx, pick);
+        }
         if let Some((at, event, shortcut)) = f.pick(ui, keymap, active) {
             match shortcut.and_then(toolbar::for_shortcut) {
                 Some(a) => action = action.or(Some(a)),
@@ -2366,10 +2568,17 @@ pub(super) fn show(
         let left = ui.max_rect().left() + ((avail - width) / 2.0).max(0.0);
         let origin = egui::pos2(left.round(), ui.cursor().top().round());
         f.origin = origin;
-        f.layout(ui, &style, width, hits, resolve);
+        f.layout(ui, &style, width, hits, resolve, cx.marks);
         let room = (ui.clip_rect().height() * 0.4).max(48.0);
+        // Notebook paper is ruled across the whole page, margins included.
+        let page: Rangef = ui.max_rect().x_range();
+        let slot = settings.editor_notebook_paper.then(|| paper::reserve(ui));
+        f.rules = slot.map(|_| paper::Lines::new(ui, page));
         let (area, _) = ui.allocate_exact_size(vec2(avail, f.total + room), Sense::hover());
         f.paint(ui, origin, width, &style, &mut cx, area);
+        if let (Some(slot), Some(lines)) = (slot, f.rules.take()) {
+            lines.paint(ui, slot, origin.y + f.total, style.line_height(ui));
+        }
         // Bring the caret into view after a jump or a move between blocks.
         let wanted = std::mem::take(&mut f.scroll);
         if wanted != Scroll::None {
@@ -2386,7 +2595,30 @@ pub(super) fn show(
                 ui.scroll_to_rect(rect, (wanted == Scroll::Center).then_some(Align::Center));
             }
         }
-        f.link_bubble(ui, &mut cx);
+        // Link suggestions while typing after `[[`.
+        let focused = ui.memory(|m| m.has_focus(f.focus_id(base)));
+        match links.filter(|_| settings.link_suggestions && !cx.composing) {
+            Some(l) if focused => {
+                let rows = settings.link_suggestion_rows.clamp(3, 15) as usize;
+                f.track_links(&mut ed.links, l, cx.note, rows);
+            }
+            // A click on the list takes focus before the list sees it.
+            Some(_) if ed.links.awaiting_click(ui) => {}
+            _ => ed.links.close(),
+        }
+        if let Some(start) = ed.links.start() {
+            if let Some((_, galley, pos)) = &f.galley {
+                let anchor = galley.pos_from_cursor(CCursor::new(start.saturating_sub(2))).translate(pos.to_vec2());
+                if ui.clip_rect().intersects(anchor) {
+                    ed.links.show(ui, anchor, settings);
+                }
+            }
+            // Escape closes the list instead of leaving the text.
+            let filter = EventFilter { tab: true, horizontal_arrows: true, vertical_arrows: true, escape: true };
+            ui.memory_mut(|m| m.set_focus_lock_filter(f.focus_id(base), filter));
+        } else {
+            f.link_bubble(ui, &mut cx);
+        }
         f.link_editor(ui, origin, &mut cx);
     });
     f.layouts.end();
@@ -2409,6 +2641,11 @@ mod tests {
         settings: Settings,
         keymap: Keymap,
         opened: Vec<String>,
+        links: Option<(crate::notes::links::LinkIndex, crate::notes::store::NoteStore)>,
+        /// The last note the editor asked to create.
+        created: Option<String>,
+        /// What the last frame painted.
+        shapes: Vec<egui::epaint::ClippedShape>,
     }
 
     fn press(key: Key, modifiers: Modifiers) -> Event {
@@ -2433,6 +2670,9 @@ mod tests {
                 settings: Settings::default(),
                 keymap: Keymap::default(),
                 opened: Vec::new(),
+                links: None,
+                created: None,
+                shapes: Vec::new(),
             };
             jump_to(&mut h.ed, text.chars().count());
             h.frame(Vec::new());
@@ -2450,14 +2690,21 @@ mod tests {
                 ..Default::default()
             };
             let mut opened = None;
-            let _ = self.ctx.run_ui(input, |ui| {
+            let mut created = None;
+            let output = self.ctx.run_ui(input, |ui| {
                 egui::CentralPanel::default().show(ui, |ui| {
                     let active = Active { window: true, note: true, ..Default::default() };
-                    let out = editor_show(ui, &mut self.note, &mut self.ed, &self.settings, &self.keymap, active, false, &|_| None);
+                    let links = self.links.as_ref().map(|(index, notes)| Links { index, notes });
+                    let out = editor_show(ui, &mut self.note, &mut self.ed, &self.settings, &self.keymap, active, false, links, &|_| None);
                     opened = out.open_link;
+                    created = out.create_note;
                 });
             });
             self.opened.extend(opened);
+            if created.is_some() {
+                self.created = created;
+            }
+            self.shapes = output.shapes;
         }
 
         fn frame(&mut self, events: Vec<Event>) {
@@ -2506,6 +2753,50 @@ mod tests {
 
         fn sel(&self) -> Sel {
             self.f().sel.clone()
+        }
+
+        /// A notes folder holding `files` (and this note), indexed for links.
+        fn with_notes(&mut self, name: &str, files: &[(&str, &str)]) -> std::path::PathBuf {
+            let root = std::env::temp_dir().join(format!("magnetite-formatted-links-{name}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&root);
+            let own = [(self.note.rel.as_str(), self.note.text.as_str())];
+            for (rel, text) in files.iter().chain(&own) {
+                let path = root.join(rel);
+                std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+                std::fs::write(path, text).unwrap();
+            }
+            let mut notes = crate::notes::store::NoteStore::new(root.clone());
+            notes.scan();
+            let mut index = crate::notes::links::LinkIndex::default();
+            index.refresh(&notes, &Default::default(), None);
+            self.links = Some((index, notes));
+            root
+        }
+
+        /// Colours of the painted text that starts with `start`.
+        fn colors_of(&self, start: &str) -> Vec<Color32> {
+            fn find(shape: &egui::Shape, start: &str) -> Option<Vec<Color32>> {
+                match shape {
+                    egui::Shape::Text(t) if t.galley.text().starts_with(start) => {
+                        Some(t.galley.job.sections.iter().map(|s| s.format.color).collect())
+                    }
+                    egui::Shape::Vec(v) => v.iter().find_map(|s| find(s, start)),
+                    _ => None,
+                }
+            }
+            self.shapes.iter().find_map(|c| find(&c.shape, start)).unwrap_or_else(|| panic!("{start:?} not painted"))
+        }
+
+        /// How many notebook paper rules the last frame drew.
+        fn rules(&self) -> usize {
+            fn count(shape: &egui::Shape) -> usize {
+                match shape {
+                    egui::Shape::Vec(v) => v.iter().map(count).sum(),
+                    egui::Shape::LineSegment { stroke, .. } if stroke.color == paper::rule_color(&egui::Visuals::dark()) => 1,
+                    _ => 0,
+                }
+            }
+            self.shapes.iter().map(|c| count(&c.shape)).sum()
         }
     }
 
@@ -2776,6 +3067,71 @@ mod tests {
         assert_eq!(history.undo(&mut other), None);
         assert_eq!(other, "zzz");
         assert!(history.undo.is_empty() && history.redo.is_empty());
+    }
+
+    #[test]
+    fn typing_brackets_suggests_notes_and_writes_the_link() {
+        let mut h = H::new("");
+        let root = h.with_notes("pick", &[("Math/Vectors.md", "# Vectors\n## Dot product\n"), ("Biology/Week 2.md", "")]);
+        h.typed("See [[vec");
+        assert_eq!(h.ed.links.start(), Some(6), "the list follows the name typed after [[");
+        h.key(Modifiers::NONE, Key::Enter);
+        assert_eq!(h.note.text, "See [[Vectors]]");
+        assert_eq!(h.sel(), Sel::caret(FieldKey::body(0), 11));
+        assert!(h.ed.links.start().is_none());
+        // Typing on after the link doesn't extend it.
+        h.typed(" first");
+        assert_eq!(h.note.text, "See [[Vectors]] first");
+        // A heading of a note, then a missing note to create.
+        h.typed(", [[Vectors#dot");
+        h.key(Modifiers::NONE, Key::Tab);
+        assert!(h.note.text.ends_with(", [[Vectors#Dot product]]"), "{}", h.note.text);
+        h.typed(" and [[Optics");
+        h.key(Modifiers::NONE, Key::Enter);
+        assert!(h.note.text.ends_with(" and [[Optics]]"), "{}", h.note.text);
+        assert_eq!(h.created.as_deref(), Some("Optics"));
+        // Escape closes the list and keeps the caret in the note.
+        h.typed(" [[we");
+        assert!(h.ed.links.start().is_some());
+        h.key(Modifiers::NONE, Key::Escape);
+        assert!(h.ed.links.start().is_none() && h.ed.focused);
+        // The unfinished brackets stay text (an open `[[` needs no escaping).
+        assert!(h.note.text.ends_with("[[Optics]] [[we"), "{}", h.note.text);
+        assert!(h.f().doc.rich(FieldKey::body(0)).content.text.ends_with("Optics [[we"));
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_wiki_link_typed_in_full_becomes_a_link_and_undo_keeps_the_brackets() {
+        let mut h = H::new("Read ");
+        h.typed("[[Week 2|last week]]");
+        assert_eq!(h.note.text, "Read [[Week 2|last week]]");
+        assert_eq!(h.f().doc.rich(FieldKey::body(0)).content.text, "Read last week");
+        h.key(Modifiers::COMMAND, Key::Z);
+        assert_eq!(h.f().doc.rich(FieldKey::body(0)).content.text, "Read [[Week 2|last week]]", "the characters as typed");
+        assert_ne!(h.note.text, "Read [[Week 2|last week]]");
+        // In a table cell too, and the cell's pipe is escaped.
+        let mut h = H::new("| a |\n| --- |\n| x |");
+        h.click_end(cell(0, 1, 0));
+        h.typed(" [[Cells]]");
+        assert_eq!(h.note.text, "| a |\n| --- |\n| x [[Cells]] |");
+    }
+
+    #[test]
+    fn links_to_missing_notes_are_red_and_paper_rules_follow_the_lines() {
+        let mut h = H::new("Fine [[Vectors]] and broken [[Nowhere]]\n\nlast");
+        let root = h.with_notes("broken", &[("Math/Vectors.md", "")]);
+        h.click_end(FieldKey::body(2));
+        h.frame(Vec::new());
+        let red = Style::from_ui(&egui::Ui::new(h.ctx.clone(), Id::new("t"), UiBuilder::new()), &h.settings).broken;
+        let colors = h.colors_of("Fine Vectors");
+        assert_eq!(colors.iter().filter(|c| **c == red).count(), 1, "only the missing note's link: {colors:?}");
+        assert_eq!(h.rules(), 0);
+        h.settings.editor_notebook_paper = true;
+        h.frame(Vec::new());
+        h.frame(Vec::new());
+        assert!(h.rules() > 3, "a rule under each line and on down the page");
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
