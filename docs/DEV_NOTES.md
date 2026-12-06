@@ -242,5 +242,11 @@ so the newest state is the note or task itself.
   anything a file asks for (alarm actions, attachments). `feeds.rs` runs `curl` directly with
   `-q`, HTTPS-only protocols and size/time limits; subscription URLs are secrets, so the UI shows
   only `feeds::display_url`, never the full address.
+* Notebook paper (`notes/paper.rs`) is display only. The rules are painted into a shape slot
+  reserved before the text (`paper::reserve`), placed from the rows the text was laid out in, so
+  they never touch the buffer, the layout job or the editor's layout cache. Writing mode rules each
+  galley row (`paper::under_text`). The reading view collects the bottom of each block and wrapped
+  row in `paper::Lines` and, while the paper is on, lays blocks out without vertical spacing so
+  every line sits on a rule. Only the rules in view are made.
 * `st.confirm = Some(Confirm{..})` with `ConfirmAction::{DeleteList, DeleteFolder, TrashNote(rel),
   EmptyNoteTrash}` opens a confirmation dialog handled by app.rs.

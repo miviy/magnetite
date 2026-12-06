@@ -299,6 +299,7 @@ pub(super) fn notes(ui: &mut Ui, s: &mut Settings, d: &Settings) {
             d.editor_max_width,
             |ui, v| number(ui, v, 300.0..=4000.0, " pt", 2.0),
         );
+        toggle(ui, "Notebook paper", &mut s.editor_notebook_paper, d.editor_notebook_paper);
         toggle(
             ui,
             "Formatting toolbar",

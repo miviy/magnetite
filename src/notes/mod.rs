@@ -6,6 +6,7 @@ pub mod history;
 mod latex;
 mod lines;
 pub mod markdown;
+mod paper;
 pub mod store;
 pub mod ui;
 
