@@ -5,11 +5,13 @@
 //! - `attach`: the store's file operations (copy, dedupe, follow moves).
 //! - `cache`: background probing, decoding and texture eviction.
 //! - `import`: adding dropped or chosen files off the UI thread.
+//! - `marks`: places in the open note that follow edits while files copy.
 //! - `view`: laying images out in the editor and reading view.
 pub mod attach;
 pub mod cache;
 pub mod import;
 pub mod links;
+pub mod marks;
 pub mod view;
 
 pub use attach::clean_folder;

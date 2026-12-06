@@ -14,6 +14,7 @@
 //! Only names and metadata are kept in memory; a note's text is loaded when
 //! it is opened and dropped when another note is opened.
 
+use std::collections::HashSet;
 use std::fs;
 use std::io;
 use std::path::{Component, Path, PathBuf};
@@ -559,12 +560,14 @@ impl NoteStore {
         let Ok(trash_root) = self.abs(TRASH_DIR) else { return Vec::new() };
         let Ok(rd) = fs::read_dir(&trash_root) else { return Vec::new() };
         let names: Vec<String> = rd.filter_map(|e| e.ok()).map(|e| e.file_name().to_string_lossy().into_owned()).collect();
+        let stems: HashSet<&str> = names.iter().filter(|n| n.to_ascii_lowercase().ends_with(".md")).map(|n| &n[..n.len() - 3]).collect();
         let mut v: Vec<(String, String)> = names
             .iter()
             .filter_map(|name| {
                 let name = name.clone();
                 // A trashed note's image folder travels with it, not as an item.
-                if name.starts_with('.') || is_assets_of(&name, &names) {
+                let images = || is_assets_of(&name, &stems) && files_only(&trash_root.join(&name)).is_some();
+                if name.starts_with('.') || images() {
                     return None;
                 }
                 let origin = fs::read_to_string(trash_root.join(format!(".{name}.origin")))
@@ -657,7 +660,7 @@ impl NoteStore {
                     self.history_warning = Some(format!("Could not delete the version history of a deleted note: {e}"));
                 }
                 if let Err(e) = self.delete_assets(&format!("{TRASH_DIR}/{name}")) {
-                    self.image_warning = Some(format!("Could not delete the images of a deleted note: {e}"));
+                    self.warn_images(format!("Could not delete the images of a deleted note: {e}"));
                 }
             }
             n += 1;
@@ -732,30 +735,30 @@ pub(crate) fn display_name(s: &str) -> std::borrow::Cow<'_, str> {
     icu_normalizer::ComposingNormalizer::new_nfc().normalize(s)
 }
 
-/// `name` is the image folder of a note listed in `names` (`X.assets` beside `X.md`).
-fn is_assets_of(name: &str, names: &[String]) -> bool {
-    let Some(stem) = name.strip_suffix(crate::notes::images::ASSETS_SUFFIX).filter(|s| !s.is_empty()) else { return false };
-    names.iter().any(|n| n.len() == stem.len() + 3 && n.starts_with(stem) && n[stem.len()..].eq_ignore_ascii_case(".md"))
+/// `name` is the image folder of a note whose stem is in `stems` (`X.assets` beside `X.md`).
+fn is_assets_of(name: &str, stems: &HashSet<&str>) -> bool {
+    name.strip_suffix(crate::notes::images::ASSETS_SUFFIX).is_some_and(|stem| !stem.is_empty() && stems.contains(stem))
 }
 
-/// A folder that holds files only, no notes and no folders: one Magnetite
-/// keeps images in, so the tree leaves it out.
-fn only_files(dir: &Path) -> bool {
-    let Ok(rd) = fs::read_dir(dir) else { return false };
+/// Whether a folder holds files only, no notes and no folders: one Magnetite
+/// keeps images in. `Some(true)` when it has at least one file, `Some(false)`
+/// when it is empty, `None` when it holds notes or folders (or can't be read).
+pub(crate) fn files_only(dir: &Path) -> Option<bool> {
+    let rd = fs::read_dir(dir).ok()?;
+    let mut any = false;
     for e in rd.filter_map(|e| e.ok()) {
         let name = e.file_name();
         let name = name.to_string_lossy();
         if name.starts_with('.') {
             continue;
         }
-        match e.file_type() {
-            Ok(ft) if ft.is_dir() => return false,
-            Ok(ft) if ft.is_file() && name.to_ascii_lowercase().ends_with(".md") => return false,
-            Err(_) => return false,
-            _ => {}
+        let ft = e.file_type().ok()?;
+        if ft.is_dir() || (ft.is_file() && name.to_ascii_lowercase().ends_with(".md")) {
+            return None;
         }
+        any = true;
     }
-    true
+    Some(any)
 }
 
 fn scan_dir(dir: &Path, rel_prefix: &str, depth: usize, image_folder: &str, out: &mut Vec<NoteEntry>) {
@@ -781,12 +784,17 @@ fn scan_dir(dir: &Path, rel_prefix: &str, depth: usize, image_folder: &str, out:
     let key = |s: &String| s.to_lowercase();
     dirs.sort_by_key(|d| key(&d.0));
     notes.sort_by_key(|n| key(&n.0));
-    let note_names: Vec<String> = notes.iter().map(|n| n.0.clone()).collect();
+    let stems: HashSet<&str> = notes.iter().map(|n| &n.0[..n.0.len() - 3]).collect();
     for (name, mtime) in dirs {
         let rel = if rel_prefix.is_empty() { name.clone() } else { format!("{rel_prefix}/{name}") };
-        // Image folders (a note's own, or the shared one) stay out of the
-        // tree while they hold only files.
-        if (is_assets_of(&name, &note_names) || rel == image_folder) && only_files(&dir.join(&name)) {
+        // Image folders stay out of the tree while they hold only files: a
+        // note's own folder, and the shared one once it has images (an
+        // empty notebook of that name stays visible).
+        let hidden = match files_only(&dir.join(&name)) {
+            Some(has_files) => is_assets_of(&name, &stems) || (rel == image_folder && has_files),
+            None => false,
+        };
+        if hidden {
             continue;
         }
         out.push(NoteEntry { rel: rel.clone(), name: display_name(&name).into_owned(), is_dir: true, depth, modified: mtime });
@@ -808,6 +816,22 @@ mod tests {
         let _ = fs::remove_dir_all(&p);
         fs::create_dir_all(&p).unwrap();
         p
+    }
+
+    #[test]
+    fn a_notebook_named_like_the_shared_image_folder_shows_until_it_holds_images() {
+        let root = tmp("shared-folder");
+        let mut store = NoteStore::new(root.clone());
+        store.image_folder = "Attachments".into();
+        store.create_dir("", "Attachments").unwrap();
+        assert!(store.entries.iter().any(|e| e.rel == "Attachments"), "a new empty notebook stays visible");
+        fs::write(root.join("Attachments/photo.png"), b"x").unwrap();
+        store.scan();
+        assert!(!store.entries.iter().any(|e| e.rel == "Attachments"));
+        fs::write(root.join("Attachments/Plan.md"), "").unwrap();
+        store.scan();
+        assert!(store.entries.iter().any(|e| e.rel == "Attachments"), "with notes it is a notebook");
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

@@ -20,6 +20,7 @@ use super::{
     images::{
         cache::ImageCache,
         links,
+        marks::{Gravity, Marks},
         view::{self, Embed, Look, Pictures, Placed, Relink, Request},
     },
     markdown::{self, commands, Block, List, Style},
@@ -59,10 +60,13 @@ pub struct EditorState {
     /// Decoded images, kept across notes (each image is dropped when it
     /// hasn't been drawn for a while).
     images: ImageCache,
-    /// Image markup to insert at the caret (finished drops), in order.
-    inserts: Vec<String>,
+    /// Image markup to insert (finished drops), in order, each at its
+    /// drop's mark (at the caret without one).
+    inserts: Vec<(String, Option<u64>)>,
     /// Images to point at another file once it was copied.
     relinks: Vec<(Relink, String)>,
+    /// Where files still being copied go, followed through edits.
+    marks: Marks,
     caret_line: Option<CaretLine>,
     /// A scroll to this character, repeated for a moment while pictures
     /// above it load and change size: (character, image generation, when).
@@ -89,9 +93,19 @@ impl EditorState {
         };
     }
 
-    /// Insert image markup at the caret of the open note on the next frame.
-    pub(crate) fn insert_image(&mut self, markup: String) {
-        self.inserts.push(markup);
+    /// The open note was reloaded from disk: like opening it, but files
+    /// still being copied for it keep their places (followed into the new
+    /// text on the next frame).
+    pub fn on_note_reloaded(&mut self) {
+        let marks = std::mem::take(&mut self.marks);
+        self.on_note_opened();
+        self.marks = marks;
+    }
+
+    /// Insert image markup into the open note on the next frame, at the
+    /// drop's `mark` (at the caret without one).
+    pub(crate) fn insert_image(&mut self, markup: String, mark: Option<u64>) {
+        self.inserts.push((markup, mark));
     }
 
     /// Point an image of the open note at a new destination on the next frame.
@@ -99,10 +113,25 @@ impl EditorState {
         self.relinks.push((relink, dest));
     }
 
-    /// The open note's text was replaced outside the editor (its image links
-    /// followed a move): keep the caret at `selection` and start a new undo
+    /// Mark the caret of the open note (`text`) as where `files` chosen
+    /// files go once copied.
+    pub(crate) fn mark_caret(&mut self, text: &str, files: usize) -> u64 {
+        self.marks.add(text, commands::byte_at(text, self.selection.end), Gravity::Before, files)
+    }
+
+    /// A file for `mark` won't arrive (it failed, or the chooser closed).
+    pub(crate) fn release_mark(&mut self, mark: Option<u64>) {
+        if let Some(mark) = mark {
+            self.marks.release(mark);
+        }
+    }
+
+    /// The open note's text became `text` outside the editor through
+    /// `edits` (its image links followed a move): keep the caret at
+    /// `selection`, keep marks on their places, and start a new undo
     /// history, since the old one would bring the old links back.
-    pub(crate) fn text_replaced(&mut self, selection: Range<usize>) {
+    pub(crate) fn text_replaced(&mut self, selection: Range<usize>, edits: &[links::Edit], text: &str) {
+        self.marks.follow_edits(edits, text);
         self.selection = selection;
         self.reset_widget = true;
         self.jump = None;
@@ -278,6 +307,11 @@ pub struct EditorOutput {
     pub rename: bool,
     /// Files dropped on the note, to add at the caret.
     pub dropped: Vec<PathBuf>,
+    /// The mark at the caret where `dropped` go.
+    pub drop_mark: Option<u64>,
+    /// Found files that weren't linked: their image was deleted or changed
+    /// while the file was copied.
+    pub missed: usize,
     /// Image requests the notes UI carries out (open, reveal, relink).
     pub images: Vec<Request>,
 }
@@ -509,27 +543,54 @@ pub fn show(
         ed.reset_widget = false;
     }
     ed.images.begin_frame();
+    ed.marks.follow(&note.text);
     let area = ui.available_rect_before_wrap();
     let body_focused = ui.memory(|m| m.has_focus(id));
     // Whether the editor's own shortcuts apply follows this frame's focus.
     let active = Active { editor: active.note && body_focused && !ed.reading, typing: active.typing || body_focused, ..active };
     let mut output = EditorOutput { dropped: take_dropped_files(ui), ..EditorOutput::default() };
+    if !output.dropped.is_empty() {
+        let at = commands::byte_at(&note.text, ed.selection.end);
+        output.drop_mark = Some(ed.marks.add(&note.text, at, Gravity::Before, output.dropped.len()));
+    }
     let dragging_files = ui.input(|i| i.raw.hovered_files.iter().any(|f| f.path.as_deref().is_none_or(|p| !is_calendar_file(p))));
     let mut scroll_to = ed.jump.take();
     // Finished drops and relinks, in the order they arrived. Never into
     // provisional IME text: they wait for the composition to end.
     if !ed.composing && (!ed.inserts.is_empty() || !ed.relinks.is_empty()) {
-        for markup in std::mem::take(&mut ed.inserts) {
-            let (change, caret) = view::insertion(&note.text, ed.selection.end, &markup);
+        for (markup, mark) in std::mem::take(&mut ed.inserts) {
+            let caret = commands::byte_at(&note.text, ed.selection.end);
+            // Where it was dropped, which typing since may have moved.
+            let at = mark.and_then(|m| ed.marks.get(m)).map_or(caret, |(at, _)| at);
+            let (change, after) = view::insertion(&note.text, note.text[..at].chars().count(), &markup);
             if apply_change(ui.ctx(), id, note, ed, &change) {
-                ed.selection = caret..caret;
-                scroll_to = Some(caret);
+                ed.marks.follow(&note.text);
+                if let Some(m) = mark {
+                    // The next picture of the drop goes below this one.
+                    ed.marks.set(m, commands::byte_at(&note.text, after));
+                }
+                // The caret follows the pictures unless it went elsewhere meanwhile.
+                if at == caret && ed.selection.is_empty() {
+                    ed.selection = after..after;
+                    scroll_to = Some(after);
+                }
                 output.changed = true;
             }
+            ed.release_mark(mark);
         }
         for (relink, dest) in std::mem::take(&mut ed.relinks) {
-            if let Some(change) = view::relink_change(&note.text, &relink, &dest) {
-                output.changed |= apply_change(ui.ctx(), id, note, ed, &change);
+            let placed = relink.mark.and_then(|m| ed.marks.get(m));
+            ed.release_mark(relink.mark);
+            let change = match placed {
+                Some((_, true)) => None,
+                Some((at, false)) => view::relink_change(&note.text, &relink, Some(at), &dest),
+                None => view::relink_change(&note.text, &relink, None, &dest),
+            };
+            if change.is_some_and(|c| apply_change(ui.ctx(), id, note, ed, &c)) {
+                ed.marks.follow(&note.text);
+                output.changed = true;
+            } else {
+                output.missed += 1;
             }
         }
         if output.changed && scroll_to.is_none() {
@@ -841,7 +902,8 @@ pub fn show(
                     ui.ctx().request_repaint();
                 }
             }
-            other => output.images.push(other),
+            // A found file goes to this image even if the text moves meanwhile.
+            other => output.images.push(mark_image_request(ed, note, other)),
         }
     }
     // Provisional composition text is not an edit to save yet: keep pushing
@@ -865,6 +927,21 @@ pub fn show(
 pub(crate) fn placed_image_sizes(ed: &EditorState) -> Vec<egui::Vec2> {
     let Some(c) = ed.layout.as_ref() else { return Vec::new() };
     c.gaps.as_ref().map(|g| g.placed.iter().map(|p| p.rect.size()).collect()).unwrap_or_default()
+}
+
+/// Mark the image a request to relink names, so its place is followed
+/// through edits while its file is found and copied.
+fn mark_image_request(ed: &mut EditorState, note: &OpenNote, request: Request) -> Request {
+    let mut mark = |mut relink: Relink| {
+        relink.mark = Some(ed.marks.add(&note.text, relink.near, Gravity::After, 1));
+        relink
+    };
+    match request {
+        Request::Locate(relink) => Request::Locate(mark(relink)),
+        Request::Use(relink, file) => Request::Use(mark(relink), file),
+        Request::CopyIn(relink, file) => Request::CopyIn(mark(relink), file),
+        other => other,
+    }
 }
 
 /// Image relinks waiting for the next frame.
@@ -1175,8 +1252,8 @@ mod tests {
     #[test]
     fn finished_drops_go_in_at_the_caret_on_their_own_lines_with_undo() {
         let mut h = Harness::new("Cells divide");
-        h.editor.insert_image("![a](N.assets/a.png)".into());
-        h.editor.insert_image("![b](N.assets/b.png)".into());
+        h.editor.insert_image("![a](N.assets/a.png)".into(), None);
+        h.editor.insert_image("![b](N.assets/b.png)".into(), None);
         h.frame(vec![], Modifiers::NONE);
         assert_eq!(h.note.text, "Cells divide\n![a](N.assets/a.png)\n![b](N.assets/b.png)\n");
         assert!(h.out.changed && h.note.last_edit.is_some());
@@ -1200,11 +1277,62 @@ mod tests {
     fn a_found_file_relinks_the_image_it_was_found_for() {
         let mut h = Harness::new("![a](gone.png)\ntext ![b](gone.png)\n");
         let near = h.note.text.rfind("![b]").unwrap();
-        h.editor.relink_image(Relink { dest: "gone.png".into(), near }, "<found it.png>".into());
+        h.editor.relink_image(Relink { dest: "gone.png".into(), near, mark: None }, "<found it.png>".into());
         h.frame(vec![], Modifiers::NONE);
         assert_eq!(h.note.text, "![a](gone.png)\ntext ![b](<found it.png>)\n");
         h.key(Modifiers::COMMAND, Key::Z);
         assert_eq!(h.note.text, "![a](gone.png)\ntext ![b](gone.png)\n");
+    }
+
+    #[test]
+    fn dropped_files_go_where_they_were_dropped_even_after_typing_elsewhere() {
+        let mut h = Harness::new("Intro\nEnd");
+        jump_to(&mut h.editor, 5);
+        h.frame(vec![], Modifiers::NONE);
+        let file = |p: &str| egui::DroppedFile { path: Some(PathBuf::from(p)), ..Default::default() };
+        h.frame_dropping(vec![], Modifiers::NONE, vec![file("/a/one.png"), file("/a/two.png")]);
+        let mark = h.out.drop_mark;
+        assert!(mark.is_some());
+        // While the files copy, the caret moves to the end and typing goes on there.
+        jump_to(&mut h.editor, 9);
+        h.frame(vec![], Modifiers::NONE);
+        h.frame(vec![Event::Text(" here".into())], Modifiers::NONE);
+        assert_eq!(h.note.text, "Intro\nEnd here");
+        h.editor.insert_image("![one](N.assets/one.png)".into(), mark);
+        h.editor.insert_image("![two](N.assets/two.png)".into(), mark);
+        h.frame(vec![], Modifiers::NONE);
+        assert_eq!(h.note.text, "Intro\n![one](N.assets/one.png)\n![two](N.assets/two.png)\nEnd here");
+        // The caret stayed after what was typed.
+        assert_eq!(h.editor.selection, 64..64);
+        assert!(h.editor.marks.get(mark.unwrap()).is_none(), "the mark goes with its last file");
+    }
+
+    #[test]
+    fn a_found_file_follows_its_image_and_skips_one_deleted_meanwhile() {
+        let text = "![a](gone.png)\n![b](gone.png)\n";
+        let mut h = Harness::new(text);
+        // "Find it" on the second image: the editor marks its place.
+        let near = text.rfind("![b]").unwrap();
+        let request = Request::Locate(Relink { dest: "gone.png".into(), near, mark: None });
+        let Request::Locate(relink) = super::mark_image_request(&mut h.editor, &h.note, request) else { panic!() };
+        // Text typed above it moves it down.
+        jump_to(&mut h.editor, 0);
+        h.frame(vec![], Modifiers::NONE);
+        h.frame(vec![Event::Text("Top\n".into())], Modifiers::NONE);
+        h.editor.relink_image(relink.clone(), "found.png".into());
+        h.frame(vec![], Modifiers::NONE);
+        assert_eq!(h.note.text, "Top\n![a](gone.png)\n![b](found.png)\n");
+        assert_eq!(h.out.missed, 0);
+        // Deleted while its file was copied: nothing else is relinked.
+        let mut h = Harness::new(text);
+        let request = Request::Locate(Relink { dest: "gone.png".into(), near, mark: None });
+        let Request::Locate(relink) = super::mark_image_request(&mut h.editor, &h.note, request) else { panic!() };
+        h.note.text.replace_range(near.., "");
+        h.frame(vec![], Modifiers::NONE);
+        h.editor.relink_image(relink, "found.png".into());
+        h.frame(vec![], Modifiers::NONE);
+        assert_eq!(h.note.text, "![a](gone.png)\n");
+        assert_eq!(h.out.missed, 1);
     }
 
     #[test]

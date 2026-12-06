@@ -10,7 +10,9 @@ use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io::{BufReader, Read};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender, TryRecvError};
+use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
 
 use eframe::egui::{self, TextureHandle, TextureOptions};
@@ -90,6 +92,14 @@ enum Job {
     Decode { path: PathBuf, fit: [u32; 2] },
 }
 
+impl Job {
+    fn path(&self) -> &Path {
+        match self {
+            Job::Probe { path, .. } | Job::Decode { path, .. } => path,
+        }
+    }
+}
+
 enum Done {
     Probed { path: PathBuf, stamp: Option<Stamp>, probe: Probe },
     /// The file is as it was: nothing to redo.
@@ -115,6 +125,9 @@ pub struct ImageCache {
     entries: HashMap<PathBuf, Entry>,
     worker: Option<Worker>,
     in_flight: usize,
+    /// Set when a job waited because the worker was full: the worker then
+    /// wakes the UI with its next answer, even one that changes nothing.
+    starved: Arc<AtomicBool>,
     /// Bumped whenever a picture's size becomes known or changes, so laid
     /// out text that reserves room for images knows to update.
     generation: u64,
@@ -173,11 +186,15 @@ impl ImageCache {
         let entry = self.entries.entry(path.to_path_buf()).or_insert_with(|| Entry::new(now));
         entry.used = now;
         let stale = entry.checked.is_none_or(|t| now.duration_since(t) > RECHECK);
-        if stale && !entry.probing && !entry.decoding && self.in_flight < MAX_IN_FLIGHT {
-            entry.probing = true;
-            entry.checked = Some(now);
-            let job = Job::Probe { path: path.to_path_buf(), known: entry.stamp };
-            self.send(ctx, job);
+        if stale && !entry.probing && !entry.decoding {
+            if self.in_flight < MAX_IN_FLIGHT {
+                entry.probing = true;
+                entry.checked = Some(now);
+                let job = Job::Probe { path: path.to_path_buf(), known: entry.stamp };
+                self.send(ctx, job);
+            } else {
+                self.starved.store(true, Ordering::Relaxed);
+            }
         }
         self.entries.get(path).map_or(Probe::Pending, |e| e.probe.clone())
     }
@@ -197,10 +214,14 @@ impl ImageCache {
         let wanted = fitted(size, fit);
         let have = fitted(size, entry.fit);
         let sharper = entry.texture.is_none() || (wanted[0] > have[0] + have[0] / 4 && have[0] < size[0]);
-        if sharper && !entry.decoding && entry.decode_failed.is_none() && in_flight < MAX_IN_FLIGHT {
-            entry.decoding = true;
-            let bucket = [round_up(fit[0]).min(max_side), round_up(fit[1]).min(max_side)];
-            self.send(ctx, Job::Decode { path: path.to_path_buf(), fit: bucket });
+        if sharper && !entry.decoding && entry.decode_failed.is_none() {
+            if in_flight < MAX_IN_FLIGHT {
+                entry.decoding = true;
+                let bucket = [round_up(fit[0]).min(max_side), round_up(fit[1]).min(max_side)];
+                self.send(ctx, Job::Decode { path: path.to_path_buf(), fit: bucket });
+            } else {
+                self.starved.store(true, Ordering::Relaxed);
+            }
         }
         self.entries.get(path)?.texture.as_ref()
     }
@@ -216,7 +237,7 @@ impl ImageCache {
         if let Some(f) = self.found.get(path) {
             return f.clone();
         }
-        let Some(name) = path.file_name().map(|n| n.to_string_lossy().to_lowercase()) else { return Found::default() };
+        let Some(name) = search_key(path) else { return Found::default() };
         if self.search.is_some() {
             // Asked for again when the running search ends.
             return Found { searching: true, candidates: Vec::new() };
@@ -267,15 +288,27 @@ impl ImageCache {
                     self.in_flight += 1;
                     return;
                 }
-                // The worker exited after a quiet spell: start another.
-                Err(mpsc::SendError(job)) => job,
+                // The worker exited after a quiet spell: take what it
+                // answered and forget the jobs it never will, then start another.
+                Err(mpsc::SendError(job)) => {
+                    self.receive();
+                    self.worker_gone();
+                    // This job is in flight again, with the new worker.
+                    if let Some(e) = self.entries.get_mut(job.path()) {
+                        match job {
+                            Job::Probe { .. } => (e.probing, e.checked) = (true, Some(Instant::now())),
+                            Job::Decode { .. } => e.decoding = true,
+                        }
+                    }
+                    job
+                }
             },
             None => job,
         };
         let (jobs_tx, jobs_rx) = mpsc::channel();
         let (done_tx, done_rx) = mpsc::channel();
-        let ctx2 = ctx.clone();
-        let spawned = std::thread::Builder::new().name("magnetite-images".into()).spawn(move || worker(jobs_rx, done_tx, ctx2));
+        let (ctx2, starved) = (ctx.clone(), self.starved.clone());
+        let spawned = std::thread::Builder::new().name("magnetite-images".into()).spawn(move || worker(jobs_rx, done_tx, ctx2, starved));
         if spawned.is_err() {
             self.worker = None;
             self.fail(job, "Magnetite couldn't start loading images");
@@ -286,11 +319,22 @@ impl ImageCache {
         self.in_flight += 1;
     }
 
+    /// The worker is gone: a job sent just as it exited is lost, so
+    /// anything still waiting is asked again.
+    fn worker_gone(&mut self) {
+        self.worker = None;
+        self.in_flight = 0;
+        for e in self.entries.values_mut() {
+            if e.probing {
+                e.checked = None;
+            }
+            e.probing = false;
+            e.decoding = false;
+        }
+    }
+
     fn fail(&mut self, job: Job, why: &str) {
-        let path = match job {
-            Job::Probe { path, .. } | Job::Decode { path, .. } => path,
-        };
-        if let Some(e) = self.entries.get_mut(&path) {
+        if let Some(e) = self.entries.get_mut(job.path()) {
             e.probing = false;
             e.decoding = false;
             e.probe = Probe::Broken(why.to_owned());
@@ -302,17 +346,8 @@ impl ImageCache {
             let done = match self.worker.as_ref().map(|w| w.done.try_recv()) {
                 Some(Ok(done)) => done,
                 Some(Err(TryRecvError::Disconnected)) => {
-                    // It exited after a quiet spell; a job sent just as it
-                    // did is lost, so anything still waiting is asked again.
-                    self.worker = None;
-                    self.in_flight = 0;
-                    for e in self.entries.values_mut() {
-                        if e.probing {
-                            e.checked = None;
-                        }
-                        e.probing = false;
-                        e.decoding = false;
-                    }
+                    // It exited after a quiet spell.
+                    self.worker_gone();
                     break;
                 }
                 Some(Err(TryRecvError::Empty)) | None => break,
@@ -374,7 +409,7 @@ impl ImageCache {
             if !f.searching {
                 return true;
             }
-            let Some(name) = path.file_name().map(|n| n.to_string_lossy().to_lowercase()) else { return false };
+            let Some(name) = search_key(path) else { return false };
             if !names.contains(&name) {
                 return false;
             }
@@ -400,7 +435,7 @@ fn round_up(px: u32) -> u32 {
     px.div_ceil(256).max(1) * 256
 }
 
-fn worker(jobs: Receiver<Job>, done: Sender<Done>, ctx: egui::Context) {
+fn worker(jobs: Receiver<Job>, done: Sender<Done>, ctx: egui::Context, starved: Arc<AtomicBool>) {
     loop {
         let job = match jobs.recv_timeout(WORKER_IDLE) {
             Ok(job) => job,
@@ -426,13 +461,13 @@ fn worker(jobs: Receiver<Job>, done: Sender<Done>, ctx: egui::Context) {
             }
             Job::Decode { path, fit } => Done::Decoded { texture: decode_texture(&ctx, &path, fit), path, fit },
         };
-        // A file that is as it was needs no new frame; the answer is taken
-        // with the next one.
+        // A file that is as it was needs no new frame (the answer is taken
+        // with the next one), unless a job is waiting for the room it frees.
         let news = !matches!(answer, Done::Unchanged { .. });
         if done.send(answer).is_err() {
             return;
         }
-        if news {
+        if news || starved.swap(false, Ordering::Relaxed) {
             ctx.request_repaint();
         }
     }
@@ -461,7 +496,7 @@ fn read_header(path: &Path) -> (Option<Stamp>, Probe) {
         Ok(Some(attach::Kind::Picture(image::ImageFormat::Jpeg))) => {
             // The JPEG decoder reads the whole file to report a size; the
             // markers before the picture data are enough.
-            if let Some(size) = fs::File::open(path).ok().and_then(|f| jpeg_size(BufReader::new(f))) {
+            if let Some(size) = attach::open_image(path).ok().and_then(|f| jpeg_size(BufReader::new(f))) {
                 return (stamp, checked_size(size));
             }
         }
@@ -579,7 +614,7 @@ fn exif_orientation(app1: &[u8]) -> Option<u16> {
 }
 
 fn reader(path: &Path) -> image::ImageResult<image::ImageReader<BufReader<fs::File>>> {
-    let file = fs::File::open(path)?;
+    let file = attach::open_image(path)?;
     let mut reader = image::ImageReader::new(BufReader::new(file)).with_guessed_format()?;
     let mut limits = image::Limits::default();
     limits.max_image_width = Some(MAX_SIDE);
@@ -611,7 +646,7 @@ fn decode_texture(ctx: &egui::Context, path: &Path, fit: [u32; 2]) -> Result<Tex
     })()
     .map_err(|e| describe(&e))?;
     let [w, h] = fitted([picture.width(), picture.height()], fit);
-    let picture = if w < picture.width() {
+    let picture = if [w, h] != [picture.width(), picture.height()] {
         // Good quality for the large reductions photos need, and quick.
         picture.resize_exact(w, h, image::imageops::FilterType::Triangle)
     } else {
@@ -622,6 +657,12 @@ fn decode_texture(ctx: &egui::Context, path: &Path, fit: [u32; 2]) -> Result<Tex
     let color = egui::ColorImage::from_rgba_unmultiplied(size, rgba.as_raw());
     let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
     Ok(ctx.load_texture(format!("note-image:{name}"), color, TextureOptions::LINEAR))
+}
+
+/// The name a search for a missing file looks for: composed and lowercase,
+/// the way `search` reads names in folders.
+fn search_key(path: &Path) -> Option<String> {
+    path.file_name().map(|n| crate::notes::store::display_name(&n.to_string_lossy()).to_lowercase())
 }
 
 /// Where to look for a missing image: the notes folder, then the folders
@@ -770,6 +811,23 @@ mod tests {
             .write_to(&mut std::io::Cursor::new(&mut real), image::ImageFormat::Jpeg)
             .unwrap();
         assert_eq!(jpeg_size(&real[..]), Some([37, 21]));
+    }
+
+    #[test]
+    fn a_search_finds_a_name_written_either_way_in_unicode() {
+        // "café" decomposed (e + combining accent) and composed.
+        assert_eq!(search_key(Path::new("/x/Cafe\u{301}.PNG")), search_key(Path::new("/y/caf\u{e9}.png")));
+    }
+
+    #[test]
+    fn a_tall_thin_picture_is_scaled_to_fit_both_ways() {
+        let dir = std::env::temp_dir().join(format!("magnetite-image-thin-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        image::RgbaImage::from_pixel(1, 1000, image::Rgba([1, 2, 3, 255])).save(dir.join("thin.png")).unwrap();
+        let texture = decode_texture(&egui::Context::default(), &dir.join("thin.png"), [256, 256]).unwrap();
+        assert_eq!(texture.size(), [1, 256]);
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

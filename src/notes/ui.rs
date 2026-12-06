@@ -465,26 +465,30 @@ fn images_tick(ctx: &egui::Context, st: &mut AppState) {
         st.notes.image_folder = folder;
         st.notes.scan();
     }
-    for done in st.notes_ui.imports.take() {
+    for done in st.notes_ui.imports.take(&st.notes) {
         finish_import(st, done);
     }
     let Some(pick) = st.notes_ui.image_pick.as_ref() else { return };
     let Some(result) = crate::feeds::poll(&pick.rx) else { return };
     let Some(pick) = st.notes_ui.image_pick.take() else { return };
+    if let Some(Ok(Some(path))) = result {
+        let storage = st.settings.image_storage;
+        add_images(ctx, st, pick.note, vec![path], pick.purpose, storage);
+        return;
+    }
+    // Nothing chosen: nothing will arrive at the place it was for.
+    st.editor.release_mark(pick.purpose.mark());
     match result {
-        Some(Ok(Some(path))) => {
-            let storage = st.settings.image_storage;
-            add_images(ctx, st, pick.note, vec![path], pick.purpose, storage);
-        }
-        Some(Ok(None)) => {}
         Some(Err(e)) => st.toast_err(e),
         None => st.toast_err("The file chooser closed without an answer"),
+        _ => {}
     }
 }
 
 /// Add image files to the note at `note`, in the background.
 fn add_images(ctx: &egui::Context, st: &mut AppState, note: String, files: Vec<PathBuf>, purpose: Purpose, storage: ImageStorage) {
-    let (root, shared) = (st.notes.root.clone(), st.settings.image_folder.clone());
+    // The folder in effect, as the notes tree hides it (Settings may hold an invalid one).
+    let (root, shared) = (st.notes.root.clone(), st.notes.image_folder.clone());
     st.notes_ui.imports.start(ctx, root, note, files, purpose, storage, shared);
 }
 
@@ -495,11 +499,17 @@ fn finish_import(st: &mut AppState, done: Done) {
     let added = match done.result {
         Ok(added) => added,
         Err(e) => {
+            st.editor.release_mark(done.purpose.mark());
             st.toast_err(format!("Couldn't add \u{201c}{name}\u{201d}: {e}"));
             return;
         }
     };
     let Some(note) = st.open_note.as_ref().filter(|n| n.rel == done.note) else {
+        // Its mark went with the note. A copy nothing links to is taken back.
+        st.editor.release_mark(done.purpose.mark());
+        if let Err(e) = st.notes.discard_copy(&added) {
+            st.toast_err(format!("Could not remove the unused copy of \u{201c}{name}\u{201d}: {e}"));
+        }
         st.toast(format!("\u{201c}{name}\u{201d} wasn't added: \u{201c}{}\u{201d} was closed first", display_name(&done.note)));
         return;
     };
@@ -509,7 +519,7 @@ fn finish_import(st: &mut AppState, done: Done) {
         st.editor.refresh_image(&file);
     }
     match done.purpose {
-        Purpose::Insert => st.editor.insert_image(added.markup),
+        Purpose::Insert(mark) => st.editor.insert_image(added.markup, mark),
         Purpose::Relink(relink) => st.editor.relink_image(relink, added.dest),
     }
 }
@@ -517,10 +527,10 @@ fn finish_import(st: &mut AppState, done: Done) {
 /// Ask for an image file for the open note.
 fn pick_image(ctx: &egui::Context, st: &mut AppState, purpose: Purpose) {
     // One chooser at a time.
-    if st.notes_ui.image_pick.is_some() {
+    let Some(note) = st.open_note.as_ref().map(|n| n.rel.clone()).filter(|_| st.notes_ui.image_pick.is_none()) else {
+        st.editor.release_mark(purpose.mark());
         return;
-    }
-    let Some(note) = st.open_note.as_ref().map(|n| n.rel.clone()) else { return };
+    };
     let rx = crate::feeds::start_pick(ctx.clone(), crate::feeds::PickKind::Image);
     st.notes_ui.image_pick = Some(ImagePick { rx, note, purpose });
 }
@@ -626,7 +636,7 @@ fn check_external_change(st: &mut AppState) {
         }
         st.open_note = Some(disk_note);
         history::reload(st);
-        st.editor.on_note_opened();
+        st.editor.on_note_reloaded();
         st.notes_ui.outline.stale = true;
         check_auto_name(st);
     } else if st.notes_ui.conflict_warned != key {
@@ -1376,7 +1386,10 @@ fn note_page(ui: &mut egui::Ui, st: &mut AppState) {
         }
         if !out.dropped.is_empty() {
             let (note, storage) = (note.rel.clone(), st.settings.image_storage);
-            add_images(ui.ctx(), st, note, out.dropped, Purpose::Insert, storage);
+            add_images(ui.ctx(), st, note, out.dropped, Purpose::Insert(out.drop_mark), storage);
+        }
+        if out.missed > 0 {
+            st.toast("The image was changed while its file was being added, so its link stayed as it was");
         }
         for request in out.images {
             image_request(ui.ctx(), st, request);
@@ -1745,7 +1758,11 @@ fn apply(ui: &egui::Ui, st: &mut AppState, action: Action) {
         Action::JumpTo(c) => editor::jump_to(&mut st.editor, c),
         Action::Link(link) => handle_link(ui, st, &link),
         Action::History => history::open(st),
-        Action::InsertImage => pick_image(ui.ctx(), st, Purpose::Insert),
+        Action::InsertImage => {
+            // The chosen file goes where the caret is now, even if typing moves on.
+            let mark = st.open_note.as_ref().map(|n| st.editor.mark_caret(&n.text, 1));
+            pick_image(ui.ctx(), st, Purpose::Insert(mark));
+        }
     }
 }
 
@@ -2069,16 +2086,23 @@ fn path_changed(st: &mut AppState, old: &str, new: &str) {
     // The move rewrote the open note's image links on disk (it was saved
     // first): make the same edits to the open text, keeping the caret.
     let rewrites = std::mem::take(&mut st.notes.link_rewrites);
+    let mut reload = false;
     if let Some(n) = st.open_note.as_mut() {
-        if let Some(rw) = rewrites.iter().find(|r| r.rel == n.rel).filter(|r| r.before == n.saved_hash && !n.is_dirty()) {
-            let selection = st.editor.selection();
-            let shift = |i| links::shift_char_index(&n.text, &rw.edits, i);
-            let selection = shift(selection.start)..shift(selection.end);
-            n.text = links::apply(&n.text, &rw.edits);
-            n.saved_hash = crate::notes::store::hash_str(&n.text);
-            n.disk_mtime = st.notes.mtime(&n.rel);
-            st.editor.text_replaced(selection);
-            nui.outline.stale = true;
+        match rewrites.iter().find(|r| r.rel == n.rel) {
+            Some(rw) if rw.before == n.saved_hash && !n.is_dirty() => {
+                let selection = st.editor.selection();
+                let shift = |i| links::shift_char_index(&n.text, &rw.edits, i);
+                let selection = shift(selection.start)..shift(selection.end);
+                n.text = links::apply(&n.text, &rw.edits);
+                n.saved_hash = crate::notes::store::hash_str(&n.text);
+                n.disk_mtime = st.notes.mtime(&n.rel);
+                st.editor.text_replaced(selection, &rw.edits, &n.text);
+                nui.outline.stale = true;
+            }
+            // Another program changed the file before the move rewrote it:
+            // take the rewritten file now, before the stale links are edited.
+            Some(_) => reload = !n.is_dirty(),
+            None => {}
         }
     }
     if nui.expanded.iter().any(|k| rewrite_rel(old, new, k).is_some()) {
@@ -2118,6 +2142,9 @@ fn path_changed(st: &mut AppState, old: &str, new: &str) {
         if let Some(np) = t.note.as_deref().and_then(|p| rewrite_rel(old, new, p)) {
             t.note = Some(np);
         }
+    }
+    if reload {
+        check_external_change(st);
     }
 }
 
@@ -2582,6 +2609,8 @@ pub(crate) fn follow_first_line(st: &mut AppState) {
             // The note lives at this name again: links to it need no alias.
             st.store.note_aliases.remove(super::path_key(&new_rel).as_ref());
             path_changed(st, &old, &new_rel);
+            // The move may have rewritten the note's image links (and its saved hash).
+            let hash = st.open_note.as_ref().filter(|n| n.rel == new_rel).map_or(hash, |n| n.saved_hash);
             st.store.auto_note_names.insert(super::path_key(&new_rel).into_owned(), crate::model::AutoName::new(name, Some(hash)));
             // Links that name the old file keep opening the note.
             st.store.note_aliases.insert(super::path_key(&old).into_owned(), new_rel);
@@ -4049,6 +4078,61 @@ mod tests {
     }
 
     #[test]
+    fn an_automatic_name_keeps_following_after_its_image_links_were_rewritten() {
+        let root = std::env::temp_dir().join(format!("magnetite-auto-name-images-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let mut st = AppState::new(crate::storage::Storage::new(root.clone()));
+        let rel = new_note(&mut st, None, NewName::FirstLine(UNTITLED), "", Caret::Start).unwrap();
+        let assets = links::assets_rel(&rel).unwrap();
+        std::fs::create_dir_all(st.notes.abs(&assets).unwrap()).unwrap();
+        std::fs::write(st.notes.abs(&format!("{assets}/a.png")).unwrap(), crate::notes::images::test_png(1)).unwrap();
+        let n = st.open_note.as_mut().unwrap();
+        n.text = format!("# Cells\n![a](<{}>)\n", assets.rsplit('/').next().unwrap().to_owned() + "/a.png");
+        n.last_edit = Some(Instant::now());
+        assert!(st.save_all());
+        let n = st.open_note.as_ref().unwrap();
+        assert_eq!((n.rel.as_str(), n.text.as_str()), ("Notes/Cells.md", "# Cells\n![a](Cells.assets/a.png)\n"));
+        let record = st.store.auto_note_names.get(super::super::path_key("Notes/Cells.md").as_ref()).map(|r| r.hash);
+        assert_eq!(record, Some(Some(n.saved_hash)), "the record is of the text on disk now");
+        check_auto_name(&mut st);
+        assert!(st.store.auto_note_names.contains_key(super::super::path_key("Notes/Cells.md").as_ref()));
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_copy_for_a_closed_note_is_removed_and_a_changed_file_is_reloaded_after_a_move() {
+        let root = std::env::temp_dir().join(format!("magnetite-image-closed-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let notes = root.join("notes");
+        let mut st = AppState::new(crate::storage::Storage::new(root.clone()));
+        let ctx = egui::Context::default();
+        let bio = st.notes.create_dir("", "Bio").unwrap();
+        st.notes.write("Bio/Cells.md", "Cells\n").unwrap();
+        st.notes.write("Bio/Other.md", "Other\n").unwrap();
+        st.notes.scan();
+        assert!(st.open_note("Bio/Cells.md"));
+        let photo = root.join("photo.png");
+        std::fs::write(&photo, crate::notes::images::test_png(1)).unwrap();
+        // The note closes before its picture is copied: no copy is left behind.
+        add_images(&ctx, &mut st, "Bio/Cells.md".into(), vec![photo], Purpose::Insert(None), ImageStorage::NoteFolder);
+        assert!(st.open_note("Bio/Other.md"));
+        finish_images(&mut st, &ctx);
+        assert!(!notes.join("Bio/Cells.assets").exists());
+        assert!(st.toasts.iter().any(|t| t.text.contains("was closed first")));
+
+        // Another program changed the open note just before it moved: the
+        // open text becomes the moved file, links and all.
+        assert!(st.open_note("Bio/Cells.md"));
+        std::fs::write(notes.join("Bio/Cells.md"), "Cells\n![x](../Attachments/x.png)\n").unwrap();
+        let lab = st.notes.create_dir(&bio, "Lab").unwrap();
+        move_item(&mut st, "Bio/Cells.md", &lab);
+        let n = st.open_note.as_ref().unwrap();
+        assert_eq!((n.rel.as_str(), n.text.as_str()), ("Bio/Lab/Cells.md", "Cells\n![x](../../Attachments/x.png)\n"));
+        assert!(!n.is_dirty());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn image_links_follow_moves_trash_and_relinks_of_their_note() {
         let root = std::env::temp_dir().join(format!("magnetite-image-moves-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
@@ -4108,7 +4192,7 @@ mod tests {
         std::fs::rename(&outside, &found).unwrap();
         let dest = format!("<{far}>");
         let near = renamed.find("![far]").unwrap();
-        let relink = crate::notes::images::view::Relink { dest: dest.clone(), near };
+        let relink = crate::notes::images::view::Relink { dest: dest.clone(), near, mark: None };
         image_request(&ctx, &mut st, Request::Use(relink.clone(), found.clone()));
         finish_images(&mut st, &ctx);
         assert_eq!(editor::pending_relinks(&st.editor), [(relink, "<Cell biology.assets/far.png>".to_owned())]);

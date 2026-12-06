@@ -204,6 +204,20 @@ decoding, textures) and `view` (layout and drawing in the editor and reading vie
 * Drops come from `raw.dropped_files`. The editor takes everything except `.ics`, which stays for
   the calendar. `Imports` copies on a background thread and answers per file; finished copies
   are inserted through `EditorState::insert_image`, one undo step each.
+* Copies are written to a unique `create_new` file in the hidden `notes/.incoming` folder and only
+  then published under their name with `rename_no_replace`, so two copies never share a file and
+  a moving note takes no half-written file along. `Imports::take` runs `NoteStore::settle` on the
+  UI thread: it applies only the moves recorded after the batch started, links the file where it
+  is, and adopts a note-folder copy into the note's current `.assets` folder (or names a copy
+  whose folder vanished). Copies a crash left in `.incoming` are removed after a day.
+* A drop point and the image a found file is for are `Marks` (byte offsets with gravity) in the
+  editor while copies run. They follow every frame's change by prefix/suffix diff, and rewrites
+  exactly through `EditorState::text_replaced`; a mark whose text was deleted is `lost`, and the
+  file is then not inserted or relinked. Release a mark on every path that drops its file.
+* Only a folder holding nothing but files (`store::files_only`) is treated as a note's image
+  folder: moved, deleted, hidden in the tree and in trash items. Moving onto a taken image folder
+  merges into it (`FolderMove::Merged`, clashes numbered, links rewritten); a folder with notes
+  in the way stays put and the links point to where the images stayed.
 * In the editor, pictures are room opened under their line by shifting galley rows (`open_gaps`),
   so the TextEdit's caret, selection and undo keep working on the plain text. The gapped galley is
   cached by base galley, cache generation and look; never rebuild it every frame.

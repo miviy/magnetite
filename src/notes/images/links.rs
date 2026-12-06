@@ -329,9 +329,9 @@ pub fn relative(note_rel: &str, target: &Resolved) -> String {
     out.join("/")
 }
 
-/// The relative link from the note at `note_rel` to an absolute file, when
-/// the file is inside `root`; `None` otherwise.
-pub fn relative_to_root(root: &Path, file: &Path, note_rel: &str) -> Option<String> {
+/// The parts of an absolute file's path inside `root`; `None` when the
+/// file is outside it (or its name can't be written in a link).
+pub fn root_parts(root: &Path, file: &Path) -> Option<Vec<String>> {
     let inside = file.strip_prefix(root).ok()?;
     let mut parts = Vec::new();
     for c in inside.components() {
@@ -340,10 +340,7 @@ pub fn relative_to_root(root: &Path, file: &Path, note_rel: &str) -> Option<Stri
             _ => return None,
         }
     }
-    if parts.is_empty() {
-        return None;
-    }
-    Some(relative(note_rel, &Resolved { up: 0, parts }))
+    (!parts.is_empty()).then_some(parts)
 }
 
 /// An absolute path written for a link: `/` separators everywhere.
@@ -545,8 +542,9 @@ mod tests {
         assert_eq!(resolve("A/B/n.md", "../../../x.png"), Resolved { up: 1, parts: vec!["x.png".into()] });
         let root = Path::new("/data/notes");
         assert_eq!(resolve("A/n.md", "../../Pictures/x.png").to_path(root), Path::new("/data/Pictures/x.png"));
-        assert_eq!(relative_to_root(root, Path::new("/data/notes/Attachments/x.png"), "A/B/n.md").as_deref(), Some("../../Attachments/x.png"));
-        assert_eq!(relative_to_root(root, Path::new("/elsewhere/x.png"), "n.md"), None);
+        let parts = root_parts(root, Path::new("/data/notes/Attachments/x.png")).unwrap();
+        assert_eq!(relative("A/B/n.md", &Resolved { up: 0, parts }), "../../Attachments/x.png");
+        assert_eq!(root_parts(root, Path::new("/elsewhere/x.png")), None);
     }
 
     #[test]

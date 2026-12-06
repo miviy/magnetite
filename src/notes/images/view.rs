@@ -81,7 +81,7 @@ impl Embed {
     }
 
     fn relink(&self, text: &str) -> Relink {
-        Relink { dest: text.get(self.dest.clone()).unwrap_or_default().to_owned(), near: self.markup.start }
+        Relink { dest: text.get(self.dest.clone()).unwrap_or_default().to_owned(), near: self.markup.start, mark: None }
     }
 }
 
@@ -313,14 +313,18 @@ pub enum Request {
     Caret(usize),
 }
 
-/// Which image to point at another file, found again by its destination
-/// text nearest where it was (the note may change while a file is copied).
+/// Which image to point at another file. The note may change while the
+/// file is found and copied: the editor marks the image's place and
+/// follows it through edits; without that mark (the note was reopened),
+/// the image with this destination nearest where it was is used.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Relink {
     /// Everything between its parentheses, as written.
     pub dest: String,
     /// Byte offset of its markup when asked.
     pub near: usize,
+    /// The editor's mark on the image (see `marks`).
+    pub mark: Option<u64>,
 }
 
 /// A replacement in the note's text, made only if the text there still
@@ -390,10 +394,15 @@ pub fn insertion(text: &str, caret: usize, markup: &str) -> (Change, usize) {
     (Change { range: at..at, expect: String::new(), text: insert }, caret)
 }
 
-/// Point the image named by `relink` at `dest` (a formatted destination).
-pub fn relink_change(text: &str, relink: &Relink, dest: &str) -> Option<Change> {
+/// Point the image named by `relink` at `dest` (a formatted destination):
+/// the image starting at `at` when its mark was followed there, else the
+/// nearest one that still has the destination it had.
+pub fn relink_change(text: &str, relink: &Relink, at: Option<usize>, dest: &str) -> Option<Change> {
     let refs = markdown::images(text);
-    let r = refs.iter().filter(|r| text[r.dest.clone()] == relink.dest).min_by_key(|r| r.markup.start.abs_diff(relink.near))?;
+    let r = match at {
+        Some(at) => refs.iter().find(|r| r.markup.start == at)?,
+        None => refs.iter().filter(|r| text[r.dest.clone()] == relink.dest).min_by_key(|r| r.markup.start.abs_diff(relink.near))?,
+    };
     let span = links::parse_destination(&text[r.dest.clone()])?.span;
     let range = r.dest.start + span.start..r.dest.start + span.end;
     Some(Change { expect: text[range.clone()].to_owned(), range, text: dest.to_owned() })
@@ -780,12 +789,16 @@ mod tests {
         assert_eq!((links::apply("line\n", &[c.as_edit()]), caret), ("line\n![i](i.png)\n".to_owned(), 17));
         let (c, caret) = insertion("a\nb", 1, "![i](i.png)");
         assert_eq!((links::apply("a\nb", &[c.as_edit()]), caret), ("a\n![i](i.png)\nb".to_owned(), 14));
-        // A relink finds the image by what it said, nearest where it was.
+        // Without a mark, a relink finds the image by what it said, nearest where it was.
         let twice = "![a](gone.png)\n![b](gone.png)\n";
-        let r = Relink { dest: "gone.png".into(), near: 15 };
-        let c = relink_change(twice, &r, "<found it.png>").unwrap();
+        let r = Relink { dest: "gone.png".into(), near: 15, mark: None };
+        let c = relink_change(twice, &r, None, "<found it.png>").unwrap();
         assert_eq!(links::apply(twice, &[c.as_edit()]), "![a](gone.png)\n![b](<found it.png>)\n");
-        assert_eq!(relink_change(twice, &Relink { dest: "other.png".into(), near: 0 }, "x.png"), None);
+        assert_eq!(relink_change(twice, &Relink { dest: "other.png".into(), near: 0, mark: None }, None, "x.png"), None);
+        // With its place followed, only the image starting there.
+        let c = relink_change(twice, &r, Some(0), "x.png").unwrap();
+        assert_eq!(links::apply(twice, &[c.as_edit()]), "![a](x.png)\n![b](gone.png)\n");
+        assert_eq!(relink_change(twice, &r, Some(3), "x.png"), None);
     }
 
     #[test]

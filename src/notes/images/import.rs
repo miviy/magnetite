@@ -9,7 +9,6 @@ use std::sync::mpsc::{self, Receiver, Sender};
 use eframe::egui;
 
 use super::attach::Added;
-use super::links;
 use super::view::Relink;
 use crate::model::ImageStorage;
 use crate::notes::store::NoteStore;
@@ -18,10 +17,20 @@ use crate::notes::ui::rewrite_rel;
 /// What an added image is for.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Purpose {
-    /// Insert it at the caret.
-    Insert,
+    /// Insert it where it was dropped: the editor's mark, else the caret.
+    Insert(Option<u64>),
     /// Point this image of the note at it.
     Relink(Relink),
+}
+
+impl Purpose {
+    /// The editor mark waiting for this file.
+    pub fn mark(&self) -> Option<u64> {
+        match self {
+            Purpose::Insert(mark) => *mark,
+            Purpose::Relink(relink) => relink.mark,
+        }
+    }
 }
 
 /// One file added (or not).
@@ -40,6 +49,10 @@ struct Sent {
     source: PathBuf,
     purpose: Purpose,
     result: io::Result<Added>,
+    /// Kept in the note's own image folder.
+    with_note: bool,
+    /// How many of `Imports::moves` had happened when the batch started.
+    moves_before: usize,
 }
 
 /// Files being added to notes.
@@ -48,6 +61,7 @@ pub struct Imports {
     channel: Option<(Sender<Sent>, Receiver<Sent>)>,
     pending: usize,
     /// Notes and folders moved while files were being added: (old, new).
+    /// Each batch follows only the moves made after it started.
     moves: Vec<(String, String)>,
 }
 
@@ -72,13 +86,14 @@ impl Imports {
         let tx = sender.clone();
         self.pending += files.len();
         let ctx = ctx.clone();
+        let (with_note, moves_before) = (storage == ImageStorage::NoteFolder, self.moves.len());
+        let sent = move |note: &str, source, purpose: &Purpose, result| Sent { note: note.to_owned(), source, purpose: purpose.clone(), result, with_note, moves_before };
         let (note2, files2, purpose2) = (note.clone(), files.clone(), purpose.clone());
         let job = move || {
             let store = NoteStore::new(root);
             for source in files {
                 let result = store.add_image(&note, &source, storage, &shared_folder);
-                let sent = Sent { note: note.clone(), source, purpose: purpose.clone(), result };
-                if tx.send(sent).is_err() {
+                if tx.send(sent(&note, source, &purpose, result)).is_err() {
                     return;
                 }
                 ctx.request_repaint();
@@ -88,7 +103,7 @@ impl Imports {
             // Answer each file here, so none is waited for forever.
             for source in files2 {
                 let result = Err(io::Error::other(format!("Magnetite couldn't start copying: {e}")));
-                let _ = sender.send(Sent { note: note2.clone(), source, purpose: purpose2.clone(), result });
+                let _ = sender.send(sent(&note2, source, &purpose2, result));
             }
         }
     }
@@ -107,19 +122,22 @@ impl Imports {
         }
     }
 
-    /// Files finished since the last call.
-    pub fn take(&mut self) -> Vec<Done> {
+    /// Files finished since the last call. A file whose note moved while
+    /// it was added is linked for where the note is now, and a copy kept
+    /// with the note goes to the note's current folder (through `store`).
+    pub fn take(&mut self, store: &NoteStore) -> Vec<Done> {
         let Some((_, rx)) = &self.channel else { return Vec::new() };
         let mut out = Vec::new();
         while let Ok(sent) = rx.try_recv() {
             self.pending = self.pending.saturating_sub(1);
+            let moves = self.moves.get(sent.moves_before..).unwrap_or_default();
             let mut note = sent.note.clone();
-            for (old, new) in &self.moves {
+            for (old, new) in moves {
                 if let Some(moved) = rewrite_rel(old, new, &note) {
                     note = moved;
                 }
             }
-            let result = sent.result.map(|added| written_for(added, &sent.note, &note));
+            let result = sent.result.and_then(|added| store.settle(added, &sent.note, &note, moves, sent.with_note));
             out.push(Done { note, source: sent.source, purpose: sent.purpose, result });
         }
         if self.pending == 0 {
@@ -129,28 +147,21 @@ impl Imports {
     }
 }
 
-/// `added`, written for the note at `from`, rewritten for the note now at `to`.
-fn written_for(added: Added, from: &str, to: &str) -> Added {
-    if from == to {
-        return added;
-    }
-    let mut moved = vec![(from.to_owned(), to.to_owned())];
-    if let (Some(a), Some(b)) = (links::assets_rel(from), links::assets_rel(to)) {
-        moved.push((a, b));
-    }
-    let edits = links::rewrite(&added.markup, &links::Move { from, to, moved: &moved });
-    if edits.is_empty() {
-        return added;
-    }
-    let markup = links::apply(&added.markup, &edits);
-    let dest = crate::notes::markdown::images(&markup).first().map_or_else(|| added.dest.clone(), |r| markup[r.dest.clone()].to_owned());
-    Added { markup, dest, reused: added.reused }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::fs;
+    use std::time::{Duration, Instant};
+
+    fn wait(imports: &mut Imports, store: &NoteStore, count: usize) -> Vec<Done> {
+        let mut done = Vec::new();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while done.len() < count && Instant::now() < deadline {
+            done.extend(imports.take(store));
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        done
+    }
 
     #[test]
     fn files_are_added_in_the_background_in_order_and_follow_moves() {
@@ -163,35 +174,51 @@ mod tests {
         fs::write(base.join("b.png"), crate::notes::images::test_png(2)).unwrap();
         fs::write(base.join("c.txt"), "text").unwrap();
         let ctx = egui::Context::default();
+        let mut store = NoteStore::new(root.clone());
         let mut imports = Imports::default();
         let files = vec![base.join("a.png"), base.join("c.txt"), base.join("b.png")];
-        imports.start(&ctx, root.clone(), "CS/Week 1.md".into(), files, Purpose::Insert, ImageStorage::NoteFolder, String::new());
+        imports.start(&ctx, root.clone(), "CS/Week 1.md".into(), files, Purpose::Insert(None), ImageStorage::NoteFolder, String::new());
         assert!(imports.busy());
-        // The note moves deeper while the files are added.
+        // The note's folder moves deeper while the files are added, before
+        // or after each copy lands.
+        fs::create_dir_all(root.join("Courses")).unwrap();
+        store.move_to("CS", "Courses").unwrap();
         imports.follow("CS", "Courses/CS");
-        let mut done = Vec::new();
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-        while done.len() < 3 && std::time::Instant::now() < deadline {
-            done.extend(imports.take());
-            std::thread::sleep(std::time::Duration::from_millis(5));
-        }
+        let done = wait(&mut imports, &store, 3);
         assert!(!imports.busy());
         let names: Vec<_> = done.iter().map(|d| d.source.file_name().unwrap().to_owned()).collect();
         assert_eq!(names, ["a.png", "c.txt", "b.png"]);
         assert!(done.iter().all(|d| d.note == "Courses/CS/Week 1.md"));
-        // Links written for the old place still say the same relative thing
-        // (the image folder moves with the note).
+        // Either way each copy is in the note's folder now, and its link finds it.
         assert_eq!(done[0].result.as_ref().unwrap().markup, "![a](<Week 1.assets/a.png>)");
+        assert_eq!(done[2].result.as_ref().unwrap().markup, "![b](<Week 1.assets/b.png>)");
         assert_eq!(done[1].result.as_ref().unwrap_err().kind(), io::ErrorKind::InvalidInput);
-        assert!(root.join("CS/Week 1.assets/b.png").is_file());
+        assert_eq!(fs::read(root.join("Courses/CS/Week 1.assets/a.png")).unwrap(), crate::notes::images::test_png(1));
+        assert_eq!(fs::read(root.join("Courses/CS/Week 1.assets/b.png")).unwrap(), crate::notes::images::test_png(2));
+        assert!(!root.join("CS").exists(), "the old folder isn't made again");
         fs::remove_dir_all(base).unwrap();
     }
 
     #[test]
-    fn links_to_shared_folders_follow_a_note_that_moved_deeper() {
-        let added = Added { markup: "![x](../Attachments/x.png)".into(), dest: "../Attachments/x.png".into(), reused: false };
-        let moved = written_for(added, "CS/N.md", "CS/Deep/N.md");
-        assert_eq!(moved.markup, "![x](../../Attachments/x.png)");
-        assert_eq!(moved.dest, "../../Attachments/x.png");
+    fn a_move_applies_only_to_files_added_before_it() {
+        let base = std::env::temp_dir().join(format!("magnetite-import-moves-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let root = base.join("notes");
+        fs::create_dir_all(&root).unwrap();
+        fs::write(base.join("a.png"), crate::notes::images::test_png(1)).unwrap();
+        fs::write(base.join("b.png"), crate::notes::images::test_png(2)).unwrap();
+        let ctx = egui::Context::default();
+        let store = NoteStore::new(root.clone());
+        let mut imports = Imports::default();
+        let shared = ImageStorage::SharedFolder;
+        imports.start(&ctx, root.clone(), "A.md".into(), vec![base.join("a.png")], Purpose::Insert(None), shared, "Attachments".into());
+        // A.md becomes B.md; then a new A.md gets a file of its own.
+        imports.follow("A.md", "B.md");
+        imports.start(&ctx, root.clone(), "A.md".into(), vec![base.join("b.png")], Purpose::Insert(None), shared, "Attachments".into());
+        let done = wait(&mut imports, &store, 2);
+        // Batches run side by side: find each by its file.
+        let note_of = |file: &str| done.iter().find(|d| d.source.ends_with(file)).map(|d| d.note.as_str());
+        assert_eq!((note_of("a.png"), note_of("b.png")), (Some("B.md"), Some("A.md")));
+        fs::remove_dir_all(base).unwrap();
     }
 }
