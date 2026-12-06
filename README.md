@@ -1,6 +1,6 @@
 # Magnetite
 
-Magnetite is a local desktop app for class notes, assignments, and everyday tasks. Organize tasks into folders and lists, then switch between list, kanban, Eisenhower matrix, and calendar views. Notes live in notebooks and sections as ordinary Markdown files.
+Magnetite is a local desktop app for class notes, assignments, and everyday tasks. Organize tasks into folders and lists, then switch between list, kanban, Eisenhower matrix, and calendar views. Notes live in notebooks and sections as ordinary files: Markdown notes side by side with plain text, LaTeX, and code or data files.
 
 ## Run
 
@@ -16,6 +16,8 @@ On macOS, run `./scripts/bundle-macos.sh` to build a standalone **Magnetite.app*
 
 - Type `Essay fri 5pm !high #english every week` in the quick-add bar. Open the resulting task to adjust its schedule, add subtasks, or link a note. Monthly repeats advance from the previous due date. For example, January 31 becomes February 28 in a non-leap year, then March 28.
 - Switch to Notes and use the new-item menu to create a notebook for a class. A new note opens with the cursor in the body. Start typing and its first line becomes the filename. Rename it to keep a fixed name. Use the toolbar or type Markdown for headings, lists, and links.
+- Keep other text documents in a notebook too. Use **New document** in the + menu (or a folder's right-click menu) to create plain text, a LaTeX document, or a code or data file such as Python, JSON or CSV. Existing `.txt`, `.tex` and code files in the notes folder show up on their own, with their extension after the name. Each format has its own toolbar: plain text offers case, sorting, indenting and the date and time, LaTeX writes `\textbf{}`, sections and `itemize` lists, and code comments lines in its own syntax (Cmd+/). Text is saved exactly as typed, Windows line endings included, so `# not a heading` or `- [ ] milk` in a `.txt` file stays literal. Click the extension beside a document's name to change its format; only the extension changes. Files over 2 MB, and files that aren't text, open in another app from their menu.
+- Settings > Notes > Documents chooses the format of new notes (Markdown by default) and can turn on **Markdown in plain text** to edit `.txt` files with the Markdown tools and reading view. Toolbar tools are chosen separately for Markdown, plain text, LaTeX and code.
 - Press Cmd+K (Ctrl+K on other platforms) to search. Inside the note editor this shortcut inserts a link. F1 shows the other shortcuts.
 - To change a shortcut, open Settings > Shortcuts. Search for an action by name or by keys, click its shortcut and press the new keys, use + to add another, × to remove one, or the undo arrow to restore its default. The same keys can mean different things in different places, such as Cmd+K for search and for a link while typing in a note. Two actions that compete for the same keys in the same place are flagged, with a button to remove the keys from one of them. Menus, tooltips, the command palette and F1 help show your choices.
 - Open Settings with Cmd+, (Ctrl+, on other platforms) to choose your startup list, adjust the note editor, or set timer and reminder behavior. A small undo arrow appears beside each changed preference to restore its default. Under General, turn Tool tips on or off and set the hover delay. Advanced contains autosave, archiving, and the data folder.
@@ -37,16 +39,20 @@ Tempo/
   notes/
     CS 101/
       Syllabus.md
+      Reading list.txt
       .history/               hidden: earlier versions of the notes in this folder
         Syllabus/
           2026-12-01 09-14-02.md
           2026-12-01 10-30-07 restored from 2026-12-01 09-14-02.md
+        .txt/                 versions of documents other than Markdown notes
+          Reading list/
+            2026-12-02 08-00-41.txt
     .trash/
 ```
 
-Each note version is an ordinary Markdown copy named by when that text was written, so you can open one in any editor. Magnetite keeps a version when you come back to a note after a break of five minutes or more, every ten minutes while you keep writing, before an edit that removes a lot of text, and before a restore. Saves in between keep nothing, so a long writing session adds a handful of versions rather than hundreds. Versions from the last two days are all kept; older ones thin out to one per hour, then per day after a month and per week after a year, and the oldest version is always kept.
+Each note version is an ordinary copy with the note's own extension, named by when that text was written, so you can open one in any editor. Magnetite keeps a version when you come back to a note after a break of five minutes or more, every ten minutes while you keep writing, before an edit that removes a lot of text, and before a restore. Saves in between keep nothing, so a long writing session adds a handful of versions rather than hundreds. Versions from the last two days are all kept; older ones thin out to one per hour, then per day after a month and per week after a year, and the oldest version is always kept.
 
-A note's history moves with it when you rename, move, trash or restore it in Magnetite, and emptying the trash deletes it. History is tied to the file name: if you rename a note in another app, rename its folder in `.history` the same way. History folders and files are private to your user account. To remove a note's versions, use **Delete versions** in its version history; a task's History section has the same button.
+A note's history moves with it when you rename, move, trash or restore it in Magnetite, and emptying the trash deletes it. History is tied to the file name: if you rename a note in another app, rename its folder in `.history` the same way (for a `.txt` file, the folder under `.history/.txt`). History folders and files are private to your user account. To remove a note's versions, use **Delete versions** in its version history; a task's History section has the same button.
 
 To try a separate workspace, pass a data folder for that launch:
 

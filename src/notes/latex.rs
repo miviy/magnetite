@@ -1,0 +1,609 @@
+//! LaTeX documents: styled source, the section outline and the toolbar's
+//! commands. As with Markdown, every source character stays visible:
+//! commands are tinted, braces and comments muted, section titles set larger,
+//! and `\textbf{…}`, `\emph{…}`, `\texttt{…}` and math show their effect.
+
+use std::collections::HashMap;
+use std::ops::Range;
+
+use eframe::egui::{text::LayoutJob, Color32, FontId, TextFormat};
+
+use super::lines::{self, line_span, Edit};
+use super::markdown::commands::{byte_range, is_web_url, selection_after};
+use super::markdown::{pairs, Paint, Style};
+use crate::theme;
+
+/// Sectioning commands: name, style level (see `Format::styles`) and outline rank.
+const SECTIONS: [(&str, u8, u8); 6] = [
+    ("part", 6, 1),
+    ("chapter", 5, 2),
+    ("section", 1, 3),
+    ("subsection", 2, 4),
+    ("subsubsection", 3, 5),
+    ("paragraph", 4, 6),
+];
+
+/// Commands that make a line structure rather than text: a section style
+/// leaves such lines alone.
+const STRUCTURAL: [&str; 26] = [
+    "begin", "end", "documentclass", "usepackage", "item", "label", "maketitle", "title", "author", "date",
+    "newcommand", "renewcommand", "input", "include", "bibliography", "bibliographystyle", "tableofcontents",
+    "hline", "centering", "caption", "includegraphics", "newpage", "clearpage", "appendix", "printbibliography",
+    "addbibresource",
+];
+
+/// Environments whose contents are shown literally.
+const VERBATIM: [&str; 3] = ["verbatim", "lstlisting", "minted"];
+
+/// Commands whose argument is styled like their effect.
+const STYLED: [(&str, Face); 6] = [
+    ("textbf", Face { bold: true, italic: false, mono: false }),
+    ("textit", Face { bold: false, italic: true, mono: false }),
+    ("emph", Face { bold: false, italic: true, mono: false }),
+    ("textsl", Face { bold: false, italic: true, mono: false }),
+    ("texttt", Face { bold: false, italic: false, mono: true }),
+    ("underline", Face { bold: false, italic: false, mono: false }),
+];
+
+pub(crate) const TABLE: &str =
+    "\\begin{tabular}{lll}\n  Column 1 & Column 2 & Column 3 \\\\\n  \\hline\n   &  &  \\\\\n   &  &  \\\\\n\\end{tabular}";
+
+/// Deeper nesting than this is shown as plain text.
+const MAX_NESTING: u8 = 12;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct Face {
+    bold: bool,
+    italic: bool,
+    mono: bool,
+}
+
+impl Face {
+    fn with(self, other: Face) -> Face {
+        Face { bold: self.bold || other.bold, italic: self.italic || other.italic, mono: self.mono || other.mono }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Ink {
+    Body,
+    Command,
+    Marker,
+    Comment,
+}
+
+/// A sectioning command at the start of a line.
+struct Section {
+    level: u8,
+    rank: u8,
+    /// The command's name, without the backslash.
+    name: Range<usize>,
+    /// The title, between the braces.
+    title: Range<usize>,
+    /// From the backslash to the closing brace.
+    command: Range<usize>,
+}
+
+fn section(line: &str) -> Option<Section> {
+    let lead = line.len() - line.trim_start_matches([' ', '\t']).len();
+    let rest = line[lead..].strip_prefix('\\')?;
+    let len = rest.bytes().take_while(u8::is_ascii_alphabetic).count();
+    let &(_, level, rank) = SECTIONS.iter().find(|(name, _, _)| *name == &rest[..len])?;
+    let name = lead + 1..lead + 1 + len;
+    let mut at = name.end;
+    if line[at..].starts_with('*') {
+        at += 1;
+    }
+    if line[at..].starts_with('[') {
+        at += line[at..].find(']')? + 1;
+    }
+    if !line[at..].starts_with('{') {
+        return None;
+    }
+    let close = *pairs(line, b'{', b'}').get(&at)?;
+    Some(Section { level, rank, name, title: at + 1..close, command: lead..close + 1 })
+}
+
+/// The paragraph style of a line: a section's level, 0 for text.
+pub(crate) fn section_level(line: &str) -> u8 {
+    section(line).map_or(0, |s| s.level)
+}
+
+/// Readable text of LaTeX source: commands and braces dropped.
+fn plain(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut chars = s.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '\\' => match chars.peek() {
+                Some(n) if n.is_ascii_alphabetic() => {
+                    while chars.next_if(char::is_ascii_alphabetic).is_some() {}
+                }
+                Some(_) => out.extend(chars.next()),
+                None => {}
+            },
+            '{' | '}' => {}
+            '~' => out.push(' '),
+            c => out.push(c),
+        }
+    }
+    out.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn escaped(s: &str, at: usize) -> bool {
+    s.as_bytes()[..at].iter().rev().take_while(|b| **b == b'\\').count() % 2 == 1
+}
+
+/// The first unescaped `%` of a line, which starts a comment.
+fn comment_start(line: &str) -> Option<usize> {
+    line.match_indices('%').map(|(i, _)| i).find(|&i| !escaped(line, i))
+}
+
+/// The verbatim environment a line opens, if any.
+fn opens_verbatim(line: &str) -> Option<&'static str> {
+    let code = &line[..comment_start(line).unwrap_or(line.len())];
+    VERBATIM.into_iter().find(|env| code.contains(&format!("\\begin{{{env}}}")))
+}
+
+/// Headings: (rank, title, char index of the line).
+pub(crate) fn outline(text: &str) -> Vec<(u8, String, usize)> {
+    let mut out = Vec::new();
+    let mut verbatim: Option<&str> = None;
+    let mut chars = 0;
+    for line in text.split_inclusive('\n') {
+        if let Some(env) = verbatim {
+            if line.contains(&format!("\\end{{{env}}}")) {
+                verbatim = None;
+            }
+        } else if let Some(s) = section(line) {
+            let title = plain(&line[s.title.clone()]);
+            if !title.is_empty() {
+                out.push((s.rank, title, chars));
+            }
+        } else {
+            verbatim = opens_verbatim(line);
+        }
+        chars += line.chars().count();
+    }
+    out
+}
+
+pub(crate) fn highlight(text: &str, style: Style, found: &[Range<usize>], active: Option<usize>) -> LayoutJob {
+    let mut job = LayoutJob::default();
+    job.text.reserve(text.len());
+    let mut out = Out { job: &mut job, paint: Paint::new(text, found, active, &style), style };
+    let mut verbatim: Option<&str> = None;
+    for line in text.split_inclusive('\n') {
+        if let Some(env) = verbatim {
+            match line.find(&format!("\\end{{{env}}}")) {
+                Some(end) => {
+                    out.code(&line[..end]);
+                    out.line(&line[end..], 1.0, Face::default());
+                    verbatim = None;
+                }
+                None => out.code(line),
+            }
+            continue;
+        }
+        let (size, face) = match section(line).map(|s| s.level) {
+            Some(5 | 6) => (1.55, Face { bold: true, ..Face::default() }),
+            Some(1) => (1.3, Face { bold: true, ..Face::default() }),
+            Some(2) => (1.15, Face { bold: true, ..Face::default() }),
+            Some(_) => (1.0, Face { bold: true, ..Face::default() }),
+            None => (1.0, Face::default()),
+        };
+        out.line(line, size, face);
+        verbatim = opens_verbatim(line);
+    }
+    if text.is_empty() {
+        out.span("", Ink::Body, Face::default(), 1.0);
+    }
+    job
+}
+
+struct Out<'a> {
+    job: &'a mut LayoutJob,
+    paint: Paint,
+    style: Style,
+}
+
+impl Out<'_> {
+    fn span(&mut self, s: &str, ink: Ink, face: Face, scale: f32) {
+        let size = self.style.size * scale;
+        let font = if face.mono {
+            FontId::monospace(size)
+        } else if face.bold || ink == Ink::Command && scale > 1.0 {
+            theme::bold(size)
+        } else {
+            FontId::proportional(size)
+        };
+        let format = TextFormat {
+            font_id: font,
+            color: match ink {
+                Ink::Body => self.style.text,
+                Ink::Command => self.style.accent,
+                Ink::Marker | Ink::Comment => self.style.weak,
+            },
+            italics: face.italic || ink == Ink::Comment,
+            background: if face.mono { self.style.code_bg } else { Color32::TRANSPARENT },
+            ..Default::default()
+        };
+        self.paint.append(self.job, s, &format);
+    }
+
+    fn code(&mut self, s: &str) {
+        self.span(s, Ink::Body, Face { mono: true, ..Face::default() }, 1.0);
+    }
+
+    fn line(&mut self, line: &str, scale: f32, face: Face) {
+        let end = comment_start(line).unwrap_or(line.len());
+        let mut braces = None;
+        self.tokens(line, 0..end, face, scale, &mut braces, 0);
+        if end < line.len() {
+            self.span(&line[end..], Ink::Comment, Face::default(), scale);
+        }
+    }
+
+    /// Style `line[range]`, which holds no comment. `braces` pairs the line's
+    /// braces, found once when a styled command first needs them.
+    fn tokens(&mut self, line: &str, range: Range<usize>, face: Face, scale: f32, braces: &mut Option<HashMap<usize, usize>>, depth: u8) {
+        let mut i = range.start;
+        let mut plain = i;
+        let bytes = line.as_bytes();
+        macro_rules! flush {
+            () => {
+                if plain < i {
+                    self.span(&line[plain..i], Ink::Body, face, scale);
+                }
+            };
+        }
+        while i < range.end {
+            match bytes[i] {
+                b'\\' => {
+                    flush!();
+                    let letters = bytes[i + 1..range.end].iter().take_while(|b| b.is_ascii_alphabetic()).count();
+                    if letters == 0 {
+                        // A control symbol such as \% or \\.
+                        let len = 1 + line[i + 1..range.end].chars().next().map_or(0, char::len_utf8);
+                        self.span(&line[i..i + len], Ink::Marker, face, scale);
+                        i += len;
+                    } else {
+                        let name = &line[i + 1..i + 1 + letters];
+                        self.span(&line[i..i + 1 + letters], Ink::Command, face, scale);
+                        i += 1 + letters;
+                        let styled = STYLED.iter().find(|(n, _)| *n == name).map(|(_, f)| *f);
+                        if let Some(extra) = styled.filter(|_| depth < MAX_NESTING && bytes.get(i) == Some(&b'{')) {
+                            let close = braces.get_or_insert_with(|| pairs(line, b'{', b'}')).get(&i).copied();
+                            if let Some(close) = close.filter(|&c| c < range.end) {
+                                self.span("{", Ink::Marker, face, scale);
+                                self.tokens(line, i + 1..close, face.with(extra), scale, braces, depth + 1);
+                                self.span("}", Ink::Marker, face, scale);
+                                i = close + 1;
+                            }
+                        }
+                    }
+                    plain = i;
+                }
+                b'$' => {
+                    flush!();
+                    let mark = if line[i..range.end].starts_with("$$") { "$$" } else { "$" };
+                    let from = i + mark.len();
+                    let close = line[from..range.end].match_indices(mark).map(|(n, _)| from + n).find(|&n| !escaped(line, n));
+                    match close.filter(|_| depth < MAX_NESTING) {
+                        Some(close) => {
+                            self.span(mark, Ink::Marker, face, scale);
+                            self.tokens(line, from..close, face.with(Face { italic: true, ..Face::default() }), scale, braces, depth + 1);
+                            self.span(mark, Ink::Marker, face, scale);
+                            i = close + mark.len();
+                        }
+                        None => {
+                            self.span(mark, Ink::Body, face, scale);
+                            i = from;
+                        }
+                    }
+                    plain = i;
+                }
+                b'{' | b'}' => {
+                    flush!();
+                    self.span(&line[i..i + 1], Ink::Marker, face, scale);
+                    i += 1;
+                    plain = i;
+                }
+                _ => i += line[i..].chars().next().map_or(1, char::len_utf8),
+            }
+        }
+        flush!();
+    }
+}
+
+/// Make the lines the selection touches sections of `level` (0: text).
+pub(crate) fn set_section(text: &mut String, selection: Range<usize>, level: u8) -> Range<usize> {
+    let name = SECTIONS.iter().find(|(_, l, _)| *l == level).map(|(n, _, _)| *n);
+    let r = byte_range(text, selection);
+    let span = line_span(text, &r);
+    if let Some(name) = name.filter(|_| text[span.clone()].trim().is_empty() && !text[span.clone()].contains('\n')) {
+        // An empty line: start a section and type its title.
+        let start = span.start + (span.len() - text[span.clone()].trim_start_matches([' ', '\t']).len());
+        let open = format!("\\{name}{{");
+        text.insert_str(start, &format!("{open}}}"));
+        let at = text[..start + open.len()].chars().count();
+        return at..at;
+    }
+    let mut edits = Vec::new();
+    let mut at = span.start;
+    for line in text[span.clone()].split('\n') {
+        match (section(line), name) {
+            (Some(s), Some(name)) => edits.push(Edit::replace(at + s.name.start, s.name.len(), name)),
+            (Some(s), None) => {
+                edits.push(Edit::replace(at + s.command.start, s.title.start - s.command.start, ""));
+                edits.push(Edit::replace(at + s.title.end, 1, ""));
+            }
+            (None, Some(name)) => {
+                // The title ends before a comment, and lines that hold no
+                // text (comments, \begin, \item…) stay as they are.
+                let lead = line.len() - line.trim_start_matches([' ', '\t']).len();
+                let code = &line[..comment_start(line).unwrap_or(line.len())];
+                let end = code.trim_end_matches('\r').trim_end().len();
+                if end > lead && !structural(&line[lead..end]) {
+                    edits.push(Edit::insert(at + lead, &format!("\\{name}{{")));
+                    edits.push(Edit::insert_after(at + end, "}"));
+                }
+            }
+            _ => {}
+        }
+        at += line.len() + 1;
+    }
+    lines::apply(text, r, edits)
+}
+
+/// Whether text starts with a command that structures the document.
+fn structural(text: &str) -> bool {
+    let Some(rest) = text.strip_prefix('\\') else { return false };
+    let name = &rest[..rest.bytes().take_while(u8::is_ascii_alphabetic).count()];
+    STRUCTURAL.contains(&name)
+}
+
+/// `%` and `#` end or break a command's argument unless escaped.
+fn escape_url(url: &str) -> String {
+    url.replace('%', "\\%").replace('#', "\\#")
+}
+
+/// A link with a label: what pasting an address over selected text makes.
+pub(crate) fn href(label: &str, url: &str) -> String {
+    format!("\\href{{{}}}{{{label}}}", escape_url(url))
+}
+
+/// `\href{url}{label}` for the selection, `\url{…}` for a selected address,
+/// or a link to a pasted address.
+pub(crate) fn insert_link(text: &mut String, selection: Range<usize>, pasted: Option<&str>) -> Range<usize> {
+    let r = byte_range(text, selection);
+    let label = &text[r.clone()];
+    let (replacement, pick) = match pasted {
+        Some(url) => {
+            let s = href(label, url);
+            let end = s.len();
+            (s, end..end)
+        }
+        None if is_web_url(label) => {
+            let s = format!("\\url{{{}}}", escape_url(label));
+            let end = s.len();
+            (s, end..end)
+        }
+        None => (format!("\\href{{url}}{{{label}}}"), 6..9),
+    };
+    let start = r.start;
+    text.replace_range(r, &replacement);
+    selection_after(text, start + pick.start..start + pick.end)
+}
+
+/// How lines go inside an environment.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Body {
+    /// Indented, each one an `\item`.
+    Items,
+    Indented,
+    /// Exactly as they are (verbatim).
+    Literal,
+}
+
+/// Put the lines the selection touches in an environment. On an empty line,
+/// start an empty one. The caret ends on the last line inside it.
+pub(crate) fn wrap_environment(text: &mut String, selection: Range<usize>, env: &str, body_kind: Body) -> Range<usize> {
+    let r = byte_range(text, selection);
+    let span = line_span(text, &r);
+    let lines: Vec<&str> = text[span.clone()].split('\n').collect();
+    let crlf = lines.iter().any(|l| l.ends_with('\r'));
+    let last_cr = lines.last().is_some_and(|l| l.ends_with('\r'));
+    let nl = if crlf { "\r\n" } else { "\n" };
+    let base = {
+        let first = lines.iter().find(|l| !l.trim().is_empty()).unwrap_or(&"");
+        first[..first.len() - first.trim_start_matches([' ', '\t']).len()].to_owned()
+    };
+    let item = if body_kind == Body::Items { "\\item " } else { "" };
+    let mut out = format!("{base}\\begin{{{env}}}");
+    let literal = body_kind == Body::Literal;
+    let mut body: Vec<&str> =
+        lines.iter().map(|l| if literal { l.trim_end_matches('\r') } else { l.trim_end_matches('\r').trim() }).collect();
+    if body.iter().all(|l| l.trim().is_empty()) {
+        body = vec![""];
+    }
+    for line in &body {
+        out.push_str(nl);
+        if literal {
+            out.push_str(line);
+        } else if !line.is_empty() || body.len() == 1 {
+            out.push_str(&format!("{base}  {item}{line}"));
+        }
+    }
+    let caret = out.len();
+    out.push_str(nl);
+    out.push_str(&format!("{base}\\end{{{env}}}"));
+    if last_cr {
+        out.push('\r');
+    }
+    let start = span.start;
+    text.replace_range(span, &out);
+    let at = text[..start + caret].chars().count();
+    at..at
+}
+
+/// A block of whole lines at the caret: on its own line, replacing an empty
+/// one. The block is selected.
+pub(crate) fn insert_lines(text: &mut String, selection: Range<usize>, block: &str) -> Range<usize> {
+    let r = byte_range(text, selection);
+    let span = line_span(text, &r);
+    let line = &text[span.clone()];
+    let crlf = line.ends_with('\r') || text[..span.start].ends_with("\r\n");
+    let block = if crlf { block.replace('\n', "\r\n") } else { block.to_owned() };
+    let (at, inserted) = if line.trim().is_empty() {
+        let keep_cr = usize::from(line.ends_with('\r'));
+        text.replace_range(span.start..span.end - keep_cr, &block);
+        (span.start, block.len())
+    } else {
+        let at = span.end - usize::from(line.ends_with('\r'));
+        let nl = if crlf { "\r\n" } else { "\n" };
+        text.insert_str(at, &format!("{nl}{block}"));
+        (at + nl.len(), block.len())
+    };
+    selection_after(text, at..at + inserted)
+}
+
+/// Enter in a list continues it with another `\item`; on an empty item it
+/// ends the list. Elsewhere the new line keeps the indentation.
+pub(crate) fn enter(text: &mut String, selection: Range<usize>, continue_lists: bool, before_edit: impl FnOnce(&str)) -> Option<Range<usize>> {
+    let r = byte_range(text, selection.clone());
+    if r.is_empty() && continue_lists {
+        let start = text[..r.start].rfind('\n').map_or(0, |n| n + 1);
+        let end = text[r.start..].find('\n').map_or(text.len(), |n| r.start + n);
+        let line = &text[start..end];
+        let content = line.trim_end_matches('\r');
+        let lead = content.len() - content.trim_start_matches([' ', '\t']).len();
+        let is_item = content[lead..].strip_prefix("\\item").is_some_and(|rest| !rest.starts_with(|c: char| c.is_ascii_alphabetic()));
+        if is_item && r.start >= start + lead + "\\item".len() && r.start <= start + content.len() {
+            if content[lead + "\\item".len()..].trim().is_empty() {
+                before_edit(text);
+                text.replace_range(start + lead..start + content.len(), "");
+                let at = text[..start + lead].chars().count();
+                return Some(at..at);
+            }
+            let crlf = line.ends_with('\r') || text[..start].ends_with("\r\n");
+            let insertion = format!("{}{}\\item ", if crlf { "\r\n" } else { "\n" }, &content[..lead]);
+            before_edit(text);
+            text.insert_str(r.start, &insertion);
+            let at = text[..r.start + insertion.len()].chars().count();
+            return Some(at..at);
+        }
+    }
+    lines::enter(text, selection, true, before_edit)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn style() -> Style {
+        Style {
+            size: 16.0,
+            text: Color32::BLACK,
+            weak: Color32::GRAY,
+            accent: Color32::BLUE,
+            link: Color32::LIGHT_BLUE,
+            code_bg: Color32::LIGHT_GRAY,
+            highlight: Color32::YELLOW,
+            find: Color32::GOLD,
+        }
+    }
+
+    #[test]
+    fn styled_source_keeps_every_character() {
+        let text = "\\section*{Intro to $\\alpha$}\r\n\\textbf{bold \\emph{both}} 50\\% % note\n\\begin{verbatim}\n% not a comment {\n\\end{verbatim}\n$$x$$ $open";
+        let job = highlight(text, style(), &super::super::markdown::matches(text, "BOTH"), Some(0));
+        assert_eq!(job.text, text);
+        let text_of = |pred: &dyn Fn(&TextFormat) -> bool| -> String {
+            job.sections.iter().filter(|s| pred(&s.format)).map(|s| &text[s.byte_range.start.0..s.byte_range.end.0]).collect()
+        };
+        assert_eq!(text_of(&|f| f.color == Color32::BLUE), "\\section\\alpha\\textbf\\emph\\begin\\end");
+        assert!(text_of(&|f| f.italics && f.color == Color32::GRAY).starts_with("% note"));
+        assert_eq!(text_of(&|f| f.background == Color32::GOLD), "both");
+        assert_eq!(text_of(&|f| f.background == Color32::LIGHT_GRAY), "% not a comment {\n");
+        // Deep or unbalanced nesting stays cheap and literal.
+        let deep = "\\textbf{".repeat(5000);
+        assert_eq!(highlight(&deep, style(), &[], None).text, deep);
+    }
+
+    #[test]
+    fn outline_lists_sections_outside_verbatim_and_comments() {
+        let text = "% \\section{Hidden}\n\\chapter{Start}\n  \\section[Short]{Long \\emph{title}~here}\n\\begin{verbatim}\n\\section{Code}\n\\end{verbatim}\n\\subsection*{Last}";
+        let o = outline(text);
+        let titles: Vec<(u8, &str)> = o.iter().map(|(r, t, _)| (*r, t.as_str())).collect();
+        assert_eq!(titles, [(2, "Start"), (3, "Long title here"), (4, "Last")]);
+        assert_eq!(o[1].2, text[..text.find("  \\section").unwrap()].chars().count());
+    }
+
+    #[test]
+    fn section_style_changes_wraps_and_removes() {
+        let mut s = "Intro\n\\section{Methods}\\label{m}".to_owned();
+        let all = 0..s.chars().count();
+        let sel = set_section(&mut s, all, 2);
+        assert_eq!(s, "\\subsection{Intro}\n\\subsection{Methods}\\label{m}");
+        set_section(&mut s, sel, 0);
+        assert_eq!(s, "Intro\nMethods\\label{m}");
+        // Structure and comments stay; a title ends before its comment.
+        let doc = "\\documentclass{article}\n\\begin{document}\n% note\nIntro 50\\% % why\n  \\item x\n\\textbf{Key}";
+        let mut s = doc.to_owned();
+        let all = 0..s.chars().count();
+        set_section(&mut s, all, 2);
+        assert_eq!(
+            s,
+            "\\documentclass{article}\n\\begin{document}\n% note\n\\subsection{Intro 50\\%} % why\n  \\item x\n\\subsection{\\textbf{Key}}"
+        );
+        let mut empty = "  ".to_owned();
+        assert_eq!(set_section(&mut empty, 2..2, 1), 11..11);
+        assert_eq!(empty, "  \\section{}");
+        assert_eq!(section_level("\\chapter*{X}"), 5);
+        assert_eq!(section_level("\\section text"), 0);
+    }
+
+    #[test]
+    fn lists_links_and_blocks() {
+        let mut s = "milk\r\n\r\neggs\r\n".to_owned();
+        let caret = wrap_environment(&mut s, 0..10, "itemize", Body::Items);
+        assert_eq!(s, "\\begin{itemize}\r\n  \\item milk\r\n\r\n  \\item eggs\r\n\\end{itemize}\r\n");
+        assert_eq!(&s[..caret.start], "\\begin{itemize}\r\n  \\item milk\r\n\r\n  \\item eggs");
+        let mut empty = String::new();
+        let caret = wrap_environment(&mut empty, 0..0, "enumerate", Body::Items);
+        assert_eq!(empty, "\\begin{enumerate}\n  \\item \n\\end{enumerate}");
+        assert_eq!(&empty[..caret.start], "\\begin{enumerate}\n  \\item ");
+
+        let mut code = "  x = 1\n\ty".to_owned();
+        let all = 0..code.chars().count();
+        wrap_environment(&mut code, all, "verbatim", Body::Literal);
+        assert_eq!(code, "  \\begin{verbatim}\n  x = 1\n\ty\n  \\end{verbatim}");
+
+        let mut link = "CTAN".to_owned();
+        let sel = insert_link(&mut link, 0..4, None);
+        assert_eq!(link, "\\href{url}{CTAN}");
+        assert_eq!(&link[sel], "url");
+        let mut pasted = "100% docs".to_owned();
+        insert_link(&mut pasted, 0..9, Some("https://e.test/#a"));
+        assert_eq!(pasted, "\\href{https://e.test/\\#a}{100% docs}");
+
+        let mut doc = "text\nmore".to_owned();
+        let sel = insert_lines(&mut doc, 2..2, TABLE);
+        assert!(doc.starts_with("text\n\\begin{tabular}") && doc.ends_with("\\end{tabular}\nmore"));
+        assert_eq!(sel.start, 5);
+    }
+
+    #[test]
+    fn enter_continues_items_and_leaves_an_empty_one() {
+        let mut s = "  \\item first".to_owned();
+        let end = s.chars().count();
+        let caret = enter(&mut s, end..end, true, |_| {}).unwrap();
+        assert_eq!(s, "  \\item first\n  \\item ");
+        let caret = enter(&mut s, caret, true, |_| {}).unwrap();
+        assert_eq!(s, "  \\item first\n  ");
+        assert_eq!(caret.start, s.chars().count());
+        let mut other = "\\itemize".to_owned();
+        assert_eq!(enter(&mut other, 8..8, true, |_| {}), None);
+    }
+}

@@ -24,7 +24,10 @@ use crate::history::diff::{self, Change};
 use crate::history::{day_label, time_label, when_label};
 use crate::icons::{self, Icon};
 use crate::notes::history::Version;
-use crate::notes::markdown::{self, Style};
+use crate::notes::format::Format;
+use crate::notes::markdown::Style;
+#[cfg(test)]
+use crate::notes::markdown;
 use crate::state::{AppState, Confirm, ConfirmAction};
 use crate::theme::{self, Palette};
 
@@ -51,9 +54,9 @@ enum Row {
     Version(usize),
 }
 
-/// What a preview shows: the selection, whether changes are marked, and the
-/// note's current text (by hash).
-type PreviewKey = (Option<usize>, bool, u64);
+/// What a preview shows: the selection, whether changes are marked, the
+/// note's current text (by hash) and the format it is styled in.
+type PreviewKey = (Option<usize>, bool, u64, Format);
 
 struct Preview {
     key: PreviewKey,
@@ -359,7 +362,8 @@ fn bar(ui: &mut egui::Ui, st: &AppState, pal: &Palette, act: &mut Option<Act>) {
 fn refresh_preview(ui: &egui::Ui, st: &mut AppState) {
     let Some(note) = st.open_note.as_ref() else { return };
     let Some(view) = st.notes_ui.history.as_ref() else { return };
-    let key = (view.selected, view.show_changes, note.saved_hash);
+    let format = Format::of(&view.rel).unwrap_or_default().editing(st.settings.markdown_in_text);
+    let key = (view.selected, view.show_changes, note.saved_hash, format);
     if view.preview.as_ref().is_some_and(|p| p.key == key) {
         return;
     }
@@ -372,6 +376,7 @@ fn refresh_preview(ui: &egui::Ui, st: &mut AppState) {
 }
 
 fn build_preview(st: &AppState, view: &HistoryView, key: PreviewKey, style: Style, colors: &ChangeColors) -> Preview {
+    let format = key.3;
     let note_text = st.open_note.as_ref().map_or("", |n| n.text.as_str());
     let read = |i: usize| st.notes.version_text(&view.rel, &view.versions[i]);
     let (text, base) = match view.selected {
@@ -397,14 +402,14 @@ fn build_preview(st: &AppState, view: &HistoryView, key: PreviewKey, style: Styl
         Some(Ok(base)) if view.show_changes => {
             let shown = Shown::compare(&base, &text);
             summary = shown.summary(view.selected.is_none());
-            let job = paint_changes(markdown::highlight(&shown.text, style, &[], None), &shown.byte_marks, colors);
+            let job = paint_changes(format.highlight(&shown.text, style, &[], None), &shown.byte_marks, colors);
             (job, shown.char_marks)
         }
         Some(Ok(base)) => {
             summary = Shown::compare(&base, &text).summary(view.selected.is_none());
-            (markdown::highlight(&text, style, &[], None), Vec::new())
+            (format.highlight(&text, style, &[], None), Vec::new())
         }
-        _ => (markdown::highlight(&text, style, &[], None), Vec::new()),
+        _ => (format.highlight(&text, style, &[], None), Vec::new()),
     };
     if is_current_text && view.selected.is_some() {
         summary = if summary.is_empty() { "Same text as now".into() } else { format!("{summary} \u{b7} same text as now") };
