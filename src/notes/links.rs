@@ -580,12 +580,16 @@ fn encode_wiki(s: &str) -> String {
     out
 }
 
-/// A path as a Markdown link destination (spaces and brackets encoded).
-fn encode_md(s: &str) -> String {
+/// A path as a Markdown link destination. Parentheses are always encoded:
+/// the editor pairs them to find where a link ends, inside `<…>` too, so a
+/// lone one would end the link early or leave it open. So are `<`, `>`,
+/// `#` and anything that would decode as an escape. Spaces are kept with
+/// `spaces` (inside `<…>`, or a link already written with raw spaces).
+fn encode_md(s: &str, spaces: bool) -> String {
     let mut out = String::with_capacity(s.len());
     for (i, c) in s.char_indices() {
         match c {
-            ' ' => out.push_str("%20"),
+            ' ' if !spaces => out.push_str("%20"),
             '(' => out.push_str("%28"),
             ')' => out.push_str("%29"),
             '<' => out.push_str("%3C"),
@@ -661,14 +665,13 @@ fn rewrite_dest(names: &Names, kind: LinkKind, written: &str, cur_rel: &str, goa
             forms.into_iter().map(|f| format!("{}{anchor}", encode_wiki(&f))).collect()
         }
         LinkKind::Markdown => {
-            let raw_spaces = !angle && path.contains(' ');
+            let spaces = angle || path.contains(' ');
             let encode = |p: String| {
+                let p = encode_md(&p, spaces);
                 if angle {
                     format!("<{p}{anchor}>")
-                } else if raw_spaces {
-                    format!("{}{anchor}", p.replace('(', "%28").replace(')', "%29"))
                 } else {
-                    format!("{}{anchor}", encode_md(&p))
+                    format!("{p}{anchor}")
                 }
             };
             let relative = without_ext(&relative_path(parent_rel(cur_rel), target));
@@ -1494,6 +1497,25 @@ mod tests {
         let tricky = n.wiki_dest("Bio/C# basics.md", "Math/Limits.md");
         assert_eq!(tricky, "C%23 basics");
         assert_eq!(n.resolve(&parse_link(&tricky), "Math/Limits.md").as_deref(), Some("Bio/C# basics.md"));
+    }
+
+    /// A rewritten Markdown link is still a link to the editor, which pairs
+    /// parentheses without regard to `<…>`: a lone one in a name is encoded.
+    #[test]
+    fn rewritten_markdown_links_stay_links() {
+        let n = names(&["Bio", "Bio/New(.md", "Bio/C# notes).md", "Bio/Index.md"]);
+        for (written, goal, want) in [
+            ("<Old.md>", "Bio/New(.md", "<New%28.md>"),
+            ("<Old note.md>", "Bio/C# notes).md", "<C%23 notes%29.md>"),
+            ("Old note.md", "Bio/New(.md", "New%28.md"),
+            ("Old.md", "Bio/C# notes).md", "C%23%20notes%29.md"),
+        ] {
+            let dest = rewrite_dest(&n, LinkKind::Markdown, written, "Bio/Index.md", Goal::Note(goal));
+            assert_eq!(dest.as_deref(), Some(want), "{written} → {goal}");
+            let found: Vec<String> = note_links(&format!("[x]({want}) after")).into_iter().map(|l| l.dest.into()).collect();
+            assert_eq!(found, [want], "{want} is read back as a link");
+            assert_eq!(n.target(want, "Bio/Index.md"), Target::Note(goal.into()));
+        }
     }
 
     #[test]
