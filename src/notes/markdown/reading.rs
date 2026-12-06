@@ -7,30 +7,36 @@ use crate::notes::images::{
     links,
     view::{self, Embed, Pictures, Request},
 };
-use eframe::egui::{self, text::LayoutJob, Align, CursorIcon, Label, Layout, Sense};
+use crate::notes::paper;
+use eframe::egui::{self, text::LayoutJob, Align, CursorIcon, Label, Layout, Response, Sense};
 
 #[derive(Default)]
 pub(crate) struct ResponseData {
     pub toggle_task: Option<usize>,
     pub link: Option<String>,
+    /// Notebook paper rules, collected while the page is laid out.
+    rules: Option<paper::Lines>,
 }
 
-fn paragraph(ui: &mut egui::Ui, text: &str, kind: Block, style: Style, out: &mut Out<'_, '_>) {
-    paragraph_with(ui, text, kind, style, out, false);
+fn paragraph(ui: &mut egui::Ui, text: &str, kind: Block, style: Style, out: &mut Out<'_, '_>) -> Response {
+    paragraph_with(ui, text, kind, style, out, false)
 }
 
 /// Where a link in the reading view goes.
 #[derive(Clone, Copy)]
 enum Target<'a> {
-    Url(&'a str),
+    /// An address, and whether it leads nowhere (a note not written yet).
+    Url(&'a str, bool),
     /// The image at this index of the paragraph's images.
     Image(usize),
 }
 
-/// What rendering collects, and what drawing images needs.
+/// What rendering collects, and what drawing images and marking links needs.
 pub(crate) struct Out<'r, 'p> {
     data: ResponseData,
     pics: Option<&'r mut Pictures<'p>>,
+    /// Whether a link destination, as written, leads nowhere.
+    broken: &'r dyn Fn(&str) -> bool,
     /// The whole note: an image is found by where its text is in it.
     note: &'r str,
     /// In a table, images are links, so each cell stays one line.
@@ -52,7 +58,7 @@ fn image_label(alt: &str, embed: &Embed) -> String {
 
 /// `strong` sets the whole paragraph in bold (table headers), keeping code
 /// spans monospace.
-fn paragraph_with(ui: &mut egui::Ui, text: &str, kind: Block, style: Style, out: &mut Out<'_, '_>, strong: bool) {
+fn paragraph_with(ui: &mut egui::Ui, text: &str, kind: Block, style: Style, out: &mut Out<'_, '_>, strong: bool) -> Response {
     let display = out.pics.as_ref().map(|p| p.look.display);
     let inline_images = display == Some(ImageDisplay::Inline) && !out.table && !matches!(kind, Block::Heading(_));
     let mut job = LayoutJob::default();
@@ -60,7 +66,7 @@ fn paragraph_with(ui: &mut egui::Ui, text: &str, kind: Block, style: Style, out:
     let mut images: Vec<Embed> = Vec::new();
     let mut shown_inline: Vec<Embed> = Vec::new();
     let mut char_pos = 0;
-    let note = out.note;
+    let (note, broken_link) = (out.note, out.broken);
     let pics = out.pics.as_deref();
     inline(text, |mut span| {
         if span.ink == Ink::Marker {
@@ -93,33 +99,50 @@ fn paragraph_with(ui: &mut egui::Ui, text: &str, kind: Block, style: Style, out:
             _ => std::borrow::Cow::Borrowed(span.text),
         };
         let end = char_pos + shown.chars().count();
-        if let Ink::Link(url) = span.ink {
-            links.push((char_pos..end, Target::Url(url)));
-        }
         if let Ink::Image(_) = span.ink {
             span.face.code = true;
         }
         let mut format = style.format(kind, span);
+        if let Ink::Link(url) = span.ink {
+            let broken = broken_link(url);
+            if broken {
+                format.color = style.broken;
+                format.underline = egui::Stroke::new(1.0, style.broken);
+            }
+            links.push((char_pos..end, Target::Url(url, broken)));
+        }
         if strong && !span.face.code {
             format.font_id = crate::theme::bold(format.font_id.size);
         }
         job.append(&shown, 0.0, format);
         char_pos = end;
     });
-    // A line of only images shows no empty line of text above them.
-    let only_images = job.text.trim().is_empty() && !shown_inline.is_empty();
-    if !only_images {
-        linked_label(ui, job, &links, &images, style, out);
+    if shown_inline.is_empty() {
+        return linked_label(ui, job, &links, &images, style, out);
     }
-    if let (false, Some(pics)) = (shown_inline.is_empty(), out.pics.as_deref_mut()) {
-        view::row(ui, &shown_inline, note, pics);
+    // A line of only images shows no empty line of text above them.
+    let label = (!job.text.trim().is_empty()).then(|| linked_label(ui, job, &links, &images, style, out));
+    if let (Some(label), Some(rules)) = (&label, out.data.rules.as_mut()) {
+        // The text sits on its own rule; the block's rule is below the pictures.
+        rules.add(label.rect.bottom());
+    }
+    let row = ui
+        .scope(|ui| {
+            if let Some(pics) = out.pics.as_deref_mut() {
+                view::row(ui, &shown_inline, note, pics);
+            }
+        })
+        .response;
+    match label {
+        Some(label) => label.union(row),
+        None => row,
     }
 }
 
 /// Follow a link: open an image's file, or hand the address on.
 fn follow(target: Target<'_>, images: &[Embed], out: &mut Out<'_, '_>) {
     match target {
-        Target::Url(url) => out.data.link = Some(url.to_owned()),
+        Target::Url(url, _) => out.data.link = Some(url.to_owned()),
         Target::Image(i) => {
             let Some(e) = images.get(i) else { return };
             match (&e.file, out.pics.as_deref_mut()) {
@@ -130,16 +153,21 @@ fn follow(target: Target<'_>, images: &[Embed], out: &mut Out<'_, '_>) {
     }
 }
 
-fn linked_label(ui: &mut egui::Ui, mut job: LayoutJob, links: &[(Range<usize>, Target<'_>)], images: &[Embed], style: Style, out: &mut Out<'_, '_>) {
+fn linked_label(ui: &mut egui::Ui, mut job: LayoutJob, links: &[(Range<usize>, Target<'_>)], images: &[Embed], style: Style, out: &mut Out<'_, '_>) -> Response {
     job.wrap.max_width = ui.available_width().max(1.0);
+    // Laid out here so its rows can be ruled; the label keeps it as it is.
+    let galley = ui.fonts_mut(|fonts| fonts.layout_job(job));
     if links.is_empty() {
-        ui.add(Label::new(job).wrap());
-        return;
+        let response = ui.add(Label::new(galley.clone()));
+        if let Some(rules) = &mut out.data.rules {
+            rules.wraps(response.rect.top(), &galley);
+        }
+        return response;
     }
-    let (pos, galley, response) = Label::new(job)
-        .wrap()
-        .sense(Sense::click())
-        .layout_in_ui(ui);
+    let (pos, galley, response) = Label::new(galley).sense(Sense::click()).layout_in_ui(ui);
+    if let Some(rules) = &mut out.data.rules {
+        rules.wraps(pos.y, &galley);
+    }
     // Keyboard activation (Enter on the focused paragraph) has no pointer
     // position: open its only link, or list its links as focusable buttons.
     let chooser = response.id.with("links");
@@ -159,7 +187,10 @@ fn linked_label(ui: &mut egui::Ui, mut job: LayoutJob, links: &[(Range<usize>, T
     if let Some((_, target)) = response.hover_pos().and_then(link_at) {
         ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
         match *target {
-            Target::Url(url) => {
+            Target::Url(url, true) => {
+                response.clone().on_hover_text(format!("{url}\nNothing here yet. Click to create it."));
+            }
+            Target::Url(url, false) => {
                 response.clone().on_hover_text(url);
             }
             Target::Image(i) => {
@@ -185,7 +216,7 @@ fn linked_label(ui: &mut egui::Ui, mut job: LayoutJob, links: &[(Range<usize>, T
             for (range, target) in links {
                 let label: String = text_of(&galley, range.clone());
                 let tip = match *target {
-                    Target::Url(url) => url.to_owned(),
+                    Target::Url(url, _) => url.to_owned(),
                     Target::Image(i) => images.get(i).and_then(|e| e.file.as_ref()).map(|f| f.display().to_string()).unwrap_or_default(),
                 };
                 let b = ui.small_button(if label.trim().is_empty() { tip.clone() } else { label });
@@ -196,6 +227,7 @@ fn linked_label(ui: &mut egui::Ui, mut job: LayoutJob, links: &[(Range<usize>, T
             }
         });
     }
+    response
 }
 
 /// The characters of `range` in a laid-out paragraph.
@@ -281,6 +313,13 @@ fn separator_row(line: &str) -> bool {
     })
 }
 
+/// The reading view of `text`. Links for which `broken` returns true (given
+/// the destination as written) are drawn in the warning colour.
+///
+/// `page`: the width of the page when it is ruled as notebook paper. Then
+/// each line sits on a rule: blocks follow one another without gaps and a
+/// blank line is one ruled line.
+///
 /// `pics`: what showing the note's images needs; without it, images show
 /// as their alt text.
 pub(crate) fn render(
@@ -288,9 +327,21 @@ pub(crate) fn render(
     text: &str,
     style: Style,
     jump: Option<usize>,
+    page: Option<egui::Rangef>,
+    broken: &dyn Fn(&str) -> bool,
     pics: Option<&mut Pictures<'_>>,
 ) -> ResponseData {
-    let mut out = Out { data: ResponseData::default(), pics, note: text, table: false };
+    let mut out = Out { data: ResponseData::default(), pics, broken, note: text, table: false };
+    let pitch = style.line_height(ui);
+    let ruled = page.is_some();
+    let slot = page.map(|page| {
+        out.data.rules = Some(paper::Lines::new(ui, page));
+        // List rows, table rows and checkboxes one line of text tall.
+        let spacing = ui.spacing_mut();
+        spacing.item_spacing.y = 0.0;
+        spacing.interact_size.y = pitch;
+        paper::reserve(ui)
+    });
     let mut input = text.split_inclusive('\n').enumerate().peekable();
     let mut offset = 0;
     let mut fence = None;
@@ -298,9 +349,10 @@ pub(crate) fn render(
         let start = offset;
         offset += line.chars().count();
         let line = line.trim_end_matches(['\r', '\n']);
+        let code = fenced_line(line, &mut fence);
         let area = ui
             .vertical(|ui| {
-                if fenced_line(line, &mut fence) {
+                if code {
                     // Code inside a block quote is shown without its quote markers.
                     let depth = super::fence_depth(fence);
                     let mut code = String::new();
@@ -322,6 +374,7 @@ pub(crate) fn render(
                         }
                         code.push_str(body);
                     }
+                    // A code block covers the rules behind it.
                     egui::Frame::new()
                         .fill(style.code_bg)
                         .inner_margin(8.0)
@@ -342,6 +395,12 @@ pub(crate) fn render(
                 let b = classify(line);
                 let body = &line[b.indent + b.prefix..];
                 match b.kind {
+                    Block::Rule if ruled => {
+                        // A line of its own, the break drawn over its rule.
+                        let (rect, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), pitch), Sense::hover());
+                        let color = ui.visuals().widgets.noninteractive.bg_stroke.color;
+                        ui.painter().add(paper::sharp_hline(ui, rect.x_range(), rect.bottom(), color));
+                    }
                     Block::Rule => {
                         ui.separator();
                     }
@@ -412,16 +471,22 @@ pub(crate) fn render(
                         let cols = table_cells(line).count();
                         let space = ui.available_width() / cols.max(1) as f32;
                         out.table = true;
+                        // On paper the rules mark the rows instead of stripes.
                         egui::Grid::new(("md-table", index))
-                            .striped(true)
+                            .striped(!ruled)
                             .min_col_width(0.0)
                             .max_col_width(space.max(24.0))
                             .show(ui, |ui| {
+                                let mut bottom = f32::NEG_INFINITY;
                                 for cell in table_cells(line) {
                                     let cell = decode_pipes(cell.trim());
-                                    paragraph_with(ui, &cell, Block::Plain, style, &mut out, true);
+                                    let r = paragraph_with(ui, &cell, Block::Plain, style, &mut out, true);
+                                    bottom = bottom.max(r.rect.bottom());
                                 }
                                 ui.end_row();
+                                if let Some(rules) = &mut out.data.rules {
+                                    rules.add(bottom);
+                                }
                                 if let Some((_, s)) = input.next() {
                                     offset += s.chars().count();
                                 }
@@ -429,22 +494,27 @@ pub(crate) fn render(
                                     input.next_if(|(_, s)| s.trim_start().starts_with('|'))
                                 {
                                     offset += row.chars().count();
+                                    let mut bottom = f32::NEG_INFINITY;
                                     for cell in table_cells(row).take(cols) {
-                                        paragraph(
+                                        let r = paragraph(
                                             ui,
                                             &decode_pipes(cell.trim()),
                                             Block::Plain,
                                             style,
                                             &mut out,
                                         );
+                                        bottom = bottom.max(r.rect.bottom());
                                     }
                                     ui.end_row();
+                                    if let Some(rules) = &mut out.data.rules {
+                                        rules.add(bottom);
+                                    }
                                 }
                             });
                         out.table = false;
                     }
                     Block::Plain if line.trim().is_empty() => {
-                        ui.add_space(style.size * 0.4);
+                        ui.add_space(if ruled { pitch } else { style.size * 0.4 });
                     }
                     Block::Plain => {
                         paragraph(ui, line, Block::Plain, style, &mut out);
@@ -452,9 +522,15 @@ pub(crate) fn render(
                 }
             })
             .response;
+        if let Some(rules) = out.data.rules.as_mut().filter(|_| !code) {
+            rules.add(area.rect.bottom());
+        }
         if jump.is_some_and(|at| at >= start && (at < offset || input.peek().is_none())) {
             area.scroll_to_me(Some(Align::Center));
         }
+    }
+    if let (Some(slot), Some(rules)) = (slot, out.data.rules.take()) {
+        rules.paint(ui, slot, ui.min_rect().bottom(), pitch);
     }
     out.data
 }

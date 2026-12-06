@@ -593,6 +593,9 @@ pub fn sanitize_settings(mut s: Settings) -> Settings {
     if !(300.0..=4000.0).contains(&s.editor_max_width) || !s.editor_max_width.is_finite() {
         s.editor_max_width = d.editor_max_width;
     }
+    if !(3..=15).contains(&s.link_suggestion_rows) {
+        s.link_suggestion_rows = d.link_suggestion_rows;
+    }
     if !(0.2..=60.0).contains(&s.autosave_secs) || !s.autosave_secs.is_finite() {
         s.autosave_secs = d.autosave_secs;
     }

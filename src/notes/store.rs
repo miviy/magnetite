@@ -344,6 +344,26 @@ impl NoteStore {
         Ok(backup)
     }
 
+    /// Change a note that isn't open: `edit` gets its text and returns the
+    /// new text, or `None` to leave it. The replaced text is kept as a
+    /// version first. A note that isn't valid UTF-8 is refused rather than
+    /// rewritten from a lossy reading. Returns whether the file changed.
+    pub fn rewrite(&mut self, rel: &str, edit: impl FnOnce(&str) -> Option<String>) -> io::Result<bool> {
+        let path = self.abs(rel)?;
+        let bytes = fs::read(&path)?;
+        let Ok(text) = std::str::from_utf8(&bytes) else {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "it isn't plain UTF-8 text"));
+        };
+        let Some(new) = edit(text).filter(|new| new != text) else { return Ok(false) };
+        // The version is named by when the replaced text was written.
+        let written = fs::metadata(&path).and_then(|m| m.modified()).ok().map(super::history::local);
+        if let Err(e) = self.keep_version(rel, &bytes, written, None) {
+            self.history_warning = Some(format!("Links were updated, but an earlier version could not be kept: {e}"));
+        }
+        atomic_write(&path, new.as_bytes())?;
+        Ok(true)
+    }
+
     /// After a note moved from `from` to `to`, take its history along.
     fn follow_history(&mut self, from: &str, to: &str) {
         if let Err(e) = self.move_history(from, to) {

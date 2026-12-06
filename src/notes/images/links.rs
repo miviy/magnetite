@@ -113,7 +113,7 @@ fn classify(token: &str) -> Target {
         if let Some(rest) = path.strip_prefix("localhost") {
             path = rest;
         }
-        let decoded = crate::notes::ui::percent_decode(path);
+        let decoded = crate::notes::links::percent_decode(path);
         return match absolute(&decoded) {
             Some(p) => Target::Absolute(p),
             None => Target::Remote,
@@ -122,7 +122,7 @@ fn classify(token: &str) -> Target {
     if has_scheme(token) {
         return Target::Remote;
     }
-    let decoded = crate::notes::ui::percent_decode(token);
+    let decoded = crate::notes::links::percent_decode(token);
     if let Some(p) = absolute(&decoded) {
         return Target::Absolute(p);
     }

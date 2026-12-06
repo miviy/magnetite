@@ -216,8 +216,10 @@ decoding, textures) and `view` (layout and drawing in the editor and reading vie
   running import could reuse it and keeps it if another result links it.
 * A drop point (a point) and the link of the image a found file is for (a span over its
   destination) are `Marks` in the editor while copies run. They follow every frame's change by
-  prefix/suffix diff, and known edits exactly: the find bar's replacements (`follow_edits`) and a
-  move's rewrite (`text_replaced` → `follow_rewrite`, after following the text it applies to). Any
+  prefix/suffix diff, and known edits exactly: the find bar's replacements (`follow_edits`), the
+  note-link updates `links_after` makes to the open note (`text_edited`), and a move's image-link
+  rewrite (`text_replaced` → `follow_rewrite`, after following the text it applies to). Any
+  outside change to the open text with more than one edit must report them this way. Any
   edit inside a span except a rewrite loses it, so a relink never overwrites a link changed
   meanwhile; a lost drop point still takes its picture where the text around it was deleted.
   Release a mark on every path that drops its file. Queued pictures follow a move (`note_moved`).
@@ -234,6 +236,26 @@ decoding, textures) and `view` (layout and drawing in the editor and reading vie
 * Security: `Request::Open` reaches the system opener only for an existing file that
   `attach::looks_like_image`; the search for a missing file is bounded and skips hidden folders and
   links. Web and `data:` images are shown as links, never fetched.
+
+## Links between notes
+
+* `notes/links.rs` holds the logic, with no UI. `markdown::for_each_link` finds links outside
+  code. `Names` resolves a destination in this order: a path relative to the note, then from the
+  root, then old paths in `note_aliases`, then the note name, preferring the note's own notebook.
+  `LinkIndex` keeps each note's links, the backlinks, and a `generation` that changes whenever a
+  link may lead somewhere else. `plan` works out the rewrites that keep every link leading where it
+  led after an operation.
+* Nothing is stored besides the notes. The index lives in memory and is rebuilt from the files
+  when the store is rescanned, re-reading only notes whose mtime changed.
+* Every operation that moves, renames, creates, trashes or restores a note calls
+  `notes::ui::links_before(st)` before it and `links_after(st, moves, created)` after it. Add both
+  to any new operation of that kind. The open note is rewritten in the editor buffer, then
+  autosaved. Other notes go through `NoteStore::rewrite`, which keeps the replaced text as a
+  version and refuses files that aren't UTF-8. Rewrites that fail go to `NotesUi.link_problems`,
+  shown as the red warning above the note.
+* The editor receives `editor::Links { index, notes }`. It uses them for the `[[` suggestions
+  (`editor/suggest.rs`) and to show links in red where `LinkIndex::broken` is true. The layout
+  cache includes the index generation in its key, so the red marks follow renames.
 
 ## Other contracts added
 
@@ -262,5 +284,11 @@ decoding, textures) and `view` (layout and drawing in the editor and reading vie
   anything a file asks for (alarm actions, attachments). `feeds.rs` runs `curl` directly with
   `-q`, HTTPS-only protocols and size/time limits; subscription URLs are secrets, so the UI shows
   only `feeds::display_url`, never the full address.
+* Notebook paper (`notes/paper.rs`) is display only. The rules are painted into a shape slot
+  reserved before the text (`paper::reserve`), placed from the rows the text was laid out in, so
+  they never touch the buffer, the layout job or the editor's layout cache. Writing mode rules each
+  galley row (`paper::under_text`). The reading view collects the bottom of each block and wrapped
+  row in `paper::Lines` and, while the paper is on, lays blocks out without vertical spacing so
+  every line sits on a rule. Only the rules in view are made.
 * `st.confirm = Some(Confirm{..})` with `ConfirmAction::{DeleteList, DeleteFolder, TrashNote(rel),
   EmptyNoteTrash}` opens a confirmation dialog handled by app.rs.

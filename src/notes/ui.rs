@@ -43,8 +43,17 @@ use crate::notes::images::{
     view::Request,
 };
 use crate::shortcuts::Action as Shortcut;
+use crate::notes::links::{
+    external_url, has_md_ext, heading_matches, is_file_link, join_rel, link_stem, other_url_scheme, parse_link, LinkIndex,
+    LinkTarget, Names,
+};
+#[cfg(test)]
+use crate::notes::links::{percent_decode, slug};
 use crate::notes::store::{parent_rel, sanitize_component, NoteEntry, OpenNote, MAX_DEPTH};
 use crate::state::{AppState, Confirm, ConfirmAction};
+
+mod linking;
+pub(crate) use linking::{linked_into, links_after, links_before};
 use crate::theme::{self, Palette};
 
 mod history;
@@ -73,13 +82,6 @@ const AUTO_NAME_CHARS: usize = 60;
 const TITLE_ID: &str = "notes_title_edit";
 const RENAME_ID: &str = "notes_tree_rename";
 const NEW_FOLDER_ID: &str = "notes_new_folder";
-/// Link targets with these extensions are attachments, opened with the
-/// system's default app instead of being treated as notes.
-const FILE_EXTS: &[&str] = &[
-    "png", "jpg", "jpeg", "gif", "svg", "webp", "bmp", "pdf", "txt", "csv", "json", "html", "htm", "doc", "docx",
-    "xls", "xlsx", "ppt", "pptx", "odt", "zip", "mp3", "mp4", "mov", "wav", "m4a",
-];
-
 // ---------------------------------------------------------------------------
 // Public types
 // ---------------------------------------------------------------------------
@@ -228,6 +230,12 @@ pub struct NotesUi {
     imports: Imports,
     /// The file chooser, open to pick an image for a note.
     image_pick: Option<ImagePick>,
+    /// Where every note's links lead, and which notes link to each note.
+    links: LinkIndex,
+    /// Links that could not be updated after a move (shown as a warning).
+    link_problems: Vec<linking::LinkProblem>,
+    /// The open note's backlinks and broken links, for the side panel.
+    linked_from: linking::LinkedFrom,
 }
 
 /// A file chooser asking for an image, and what it is for.
@@ -272,6 +280,9 @@ impl Default for NotesUi {
             history: None,
             imports: Imports::default(),
             image_pick: None,
+            links: LinkIndex::default(),
+            link_problems: Vec::new(),
+            linked_from: linking::LinkedFrom::default(),
         }
     }
 }
@@ -319,6 +330,12 @@ enum Action {
     Link(String),
     History,
     InsertImage,
+    /// Open a note with the caret at a char index (a link to the open note).
+    OpenAt(String, usize),
+    /// Create the note a link inserted from the suggestions names.
+    CreateLinked(String),
+    RetryLinks,
+    DismissLinkProblems,
 }
 
 // ---------------------------------------------------------------------------
@@ -455,6 +472,10 @@ fn tick(ui: &egui::Ui, st: &mut AppState) {
     images_tick(ctx, st);
 
     sync_open_note(st);
+    // Re-reads only the notes that changed since the last scan.
+    if st.notes_ui.links.stale(&st.notes) {
+        linking::refresh_index(st);
+    }
 }
 
 /// Keep the hidden shared image folder in step with Settings, and take
@@ -1294,6 +1315,10 @@ fn home_contents(ui: &mut egui::Ui, st: &AppState, pal: &Palette, actions: &mut 
             }
         });
     });
+    if !st.notes_ui.link_problems.is_empty() {
+        ui.add_space(12.0);
+        linking::problems_banner(ui, st, pal, actions);
+    }
     if st.notes_ui.home.recent.is_empty() {
         return;
     }
@@ -1345,35 +1370,60 @@ fn note_page(ui: &mut egui::Ui, st: &mut AppState) {
     let pal = theme::palette(ui, &st.settings);
     let mut actions: Vec<Action> = Vec::new();
 
+    let wide = ui.available_width() > OUTLINE_MIN_WIDTH;
+    if st.settings.editor_show_backlinks {
+        linking::refresh_linked_from(st);
+    }
+    let links_in_panel = wide && linking::panel_has_links(st);
     let status_rect = egui::Panel::bottom("note_footer")
         .resizable(false)
         .frame(egui::Frame::NONE.inner_margin(Margin { left: 0, right: 0, top: 4, bottom: 0 }))
-        .show(ui, |ui| footer(ui, st))
+        .show(ui, |ui| footer(ui, st, &pal, !links_in_panel, &mut actions))
         .inner;
 
-    let wide = ui.available_width() > OUTLINE_MIN_WIDTH;
     egui::Panel::top("note_bar")
         .resizable(false)
         .frame(egui::Frame::NONE.inner_margin(Margin { left: 0, right: 0, top: 0, bottom: 4 }))
         .show(ui, |ui| note_bar(ui, st, &pal, wide, &mut actions));
+    if !st.notes_ui.link_problems.is_empty() {
+        egui::Panel::top("link_problems")
+            .resizable(false)
+            .frame(egui::Frame::NONE.inner_margin(Margin { left: 0, right: 0, top: 2, bottom: 2 }))
+            .show(ui, |ui| linking::problems_banner(ui, st, &pal, &mut actions));
+    }
     if st.settings.editor_show_outline && wide {
         if let Some(note) = st.open_note.as_ref() {
             refresh_outline(&mut st.notes_ui.outline, note);
         }
-        if !st.notes_ui.outline.items.is_empty() {
-            egui::Panel::right("note_outline")
-                .resizable(true)
-                .default_size(190.0)
-                .size_range(150.0..=360.0)
-                .frame(egui::Frame::NONE.inner_margin(Margin { left: 14, right: 0, top: 8, bottom: 0 }))
-                .show(ui, |ui| outline_panel(ui, st, &pal, &mut actions));
-        }
     } else if !st.settings.editor_show_outline && st.notes_ui.outline.valid {
         st.notes_ui.outline = OutlineCache::default();
     }
+    let outline_in_panel = st.settings.editor_show_outline && wide && !st.notes_ui.outline.items.is_empty();
+    if outline_in_panel || links_in_panel {
+        egui::Panel::right("note_outline")
+            .resizable(true)
+            .default_size(210.0)
+            .size_range(150.0..=360.0)
+            .frame(egui::Frame::NONE.inner_margin(Margin { left: 14, right: 0, top: 8, bottom: 0 }))
+            .show(ui, |ui| {
+                egui::ScrollArea::vertical().id_salt("note_side_panel").auto_shrink([false, false]).show(ui, |ui| {
+                    if outline_in_panel {
+                        outline_panel(ui, st, &pal, &mut actions);
+                        ui.add_space(14.0);
+                    }
+                    if links_in_panel {
+                        linking::panel(ui, st, &pal, &mut actions);
+                    }
+                });
+            });
+    }
 
     if let Some(note) = st.open_note.as_mut() {
-        let out = editor::show(ui, note, &mut st.editor, &st.notes.root, &st.settings, &st.keymap, st.key_scopes, st.palette.open);
+        let links = editor::Links { index: &st.notes_ui.links, notes: &st.notes };
+        let out = editor::show(ui, note, &mut st.editor, &st.notes.root, &st.settings, &st.keymap, st.key_scopes, st.palette.open, Some(links));
+        if let Some(dest) = out.create_note {
+            actions.push(Action::CreateLinked(dest));
+        }
         if out.rename {
             st.notes_ui.title_focus = TitleFocus::SelectAll;
             ui.ctx().request_repaint();
@@ -1580,47 +1630,57 @@ fn refresh_outline(cache: &mut OutlineCache, note: &OpenNote) {
     cache.valid = true;
 }
 
-fn outline_panel(ui: &mut egui::Ui, st: &mut AppState, pal: &Palette, actions: &mut Vec<Action>) {
+/// The heading outline, inside the side panel's scroll area. Rows outside
+/// the view only reserve their space.
+fn outline_panel(ui: &mut egui::Ui, st: &AppState, pal: &Palette, actions: &mut Vec<Action>) {
     section_caption(ui, "Outline", pal);
     let items = &st.notes_ui.outline.items;
     let min_level = items.iter().map(|h| h.0).min().unwrap_or(1);
-    egui::ScrollArea::vertical().id_salt("note_outline_rows").auto_shrink([false, false]).show_rows(
-        ui,
-        OUTLINE_ROW_H,
-        items.len(),
-        |ui, range| {
-            for i in range {
-                let Some((level, title, idx)) = items.get(i) else { continue };
-                let (rect, resp) = ui.allocate_exact_size(egui::vec2(ui.available_width(), OUTLINE_ROW_H), Sense::click());
-                if ui.is_rect_visible(rect) {
-                    let vis = ui.visuals();
-                    let painter = ui.painter();
-                    if resp.hovered() {
-                        painter.rect_filled(rect, 5.0, vis.widgets.hovered.weak_bg_fill);
-                    }
-                    let depth = level.saturating_sub(min_level) as f32;
-                    let x = rect.left() + 6.0 + depth * 12.0;
-                    let (font, color) = if *level == min_level {
-                        (theme::bold(13.0), vis.text_color())
-                    } else {
-                        (FontId::proportional(13.0), if depth > 1.0 { pal.muted } else { vis.text_color() })
-                    };
-                    paint_truncated(painter, egui::pos2(x, rect.center().y), title, font, color, rect.right() - 4.0 - x);
-                }
-                if resp.on_hover_text("Jump to this heading").clicked() {
-                    actions.push(Action::JumpTo(*idx));
-                }
-            }
-        },
-    );
+    for (level, title, idx) in items {
+        let (rect, resp) = ui.allocate_exact_size(egui::vec2(ui.available_width(), OUTLINE_ROW_H), Sense::click());
+        if !ui.is_rect_visible(rect) {
+            continue;
+        }
+        let vis = ui.visuals();
+        let painter = ui.painter();
+        if resp.hovered() {
+            painter.rect_filled(rect, 5.0, vis.widgets.hovered.weak_bg_fill);
+        }
+        let depth = level.saturating_sub(min_level) as f32;
+        let x = rect.left() + 6.0 + depth * 12.0;
+        let (font, color) = if *level == min_level {
+            (theme::bold(13.0), vis.text_color())
+        } else {
+            (FontId::proportional(13.0), if depth > 1.0 { pal.muted } else { vis.text_color() })
+        };
+        paint_truncated(painter, egui::pos2(x, rect.center().y), title, font, color, rect.right() - 4.0 - x);
+        if resp.on_hover_text("Jump to this heading").clicked() {
+            actions.push(Action::JumpTo(*idx));
+        }
+    }
 }
 
-/// Footer: the editor's word count, painted by `note_page` once the editor
-/// has run. Save state lives in the top bar with the rest of the app's.
-fn footer(ui: &mut egui::Ui, st: &AppState) -> Option<Rect> {
+/// Footer: the editor's word count (painted by `note_page` once the editor
+/// has run) and, when the side panel doesn't list them, the notes that link
+/// here. Save state lives in the top bar with the rest of the app's.
+fn footer(ui: &mut egui::Ui, st: &AppState, pal: &Palette, links: bool, actions: &mut Vec<Action>) -> Option<Rect> {
     st.open_note.as_ref()?;
-    let (row, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 18.0), Sense::hover());
-    st.settings.editor_show_word_count.then_some(row)
+    let row = ui.available_rect_before_wrap();
+    let row = Rect::from_min_size(row.min, egui::vec2(row.width(), 18.0));
+    ui.allocate_rect(row, Sense::hover());
+    let mut status = row;
+    if links && st.settings.editor_show_backlinks {
+        let used = ui
+            .scope_builder(UiBuilder::new().max_rect(row).layout(Layout::right_to_left(Align::Center)), |ui| {
+                linking::footer_button(ui, st, pal, actions);
+            })
+            .response
+            .rect;
+        if used.width() > 1.0 {
+            status.max.x = (used.left() - 12.0).max(status.left());
+        }
+    }
+    st.settings.editor_show_word_count.then_some(status)
 }
 
 // ---------------------------------------------------------------------------
@@ -1757,6 +1817,14 @@ fn apply(ui: &egui::Ui, st: &mut AppState, action: Action) {
         }
         Action::ToggleReading => editor::toggle_mode(&mut st.editor),
         Action::JumpTo(c) => editor::jump_to(&mut st.editor, c),
+        Action::OpenAt(rel, at) => {
+            if open_note(st, &rel) {
+                editor::jump_to(&mut st.editor, at);
+            }
+        }
+        Action::CreateLinked(dest) => linking::create_linked(st, &dest),
+        Action::RetryLinks => linking::retry(st),
+        Action::DismissLinkProblems => st.notes_ui.link_problems.clear(),
         Action::Link(link) => handle_link(ui, st, &link),
         Action::History => history::open(st),
         Action::InsertImage => {
@@ -1845,8 +1913,11 @@ fn new_note(st: &mut AppState, folder: Option<&str>, name: NewName, content: &st
         NewName::FirstLine(title) => (title, true),
         NewName::Fixed(title) => (title, false),
     };
+    links_before(st);
     match st.notes.create_note(&folder, title, content) {
         Ok(rel) => {
+            // Links elsewhere that already use this name keep their note.
+            links_after(st, &[], std::slice::from_ref(&rel));
             let key = super::path_key(&rel).into_owned();
             if follow {
                 let hash = Some(super::store::hash_str(content));
@@ -1934,8 +2005,11 @@ fn commit_new_folder(st: &mut AppState) {
     if name.is_empty() {
         return;
     }
+    links_before(st);
     match st.notes.create_dir(&nf.parent, name) {
         Ok(rel) => {
+            // A folder link that named another folder keeps leading there.
+            links_after(st, &[], std::slice::from_ref(&rel));
             reveal_folder(&mut st.notes_ui, &rel);
             st.notes_ui.scroll_to = Some(rel);
         }
@@ -1952,6 +2026,7 @@ fn commit_rename(st: &mut AppState) {
     let affects_open = st.open_note.as_ref().is_some_and(|n| n.rel == r.rel || is_within(&n.rel, &r.rel));
     let was_open = st.open_note.as_ref().is_some_and(|n| n.rel == r.rel);
     if affects_open && !st.flush_note() { return; }
+    links_before(st);
     match st.notes.rename(&r.rel, name) {
         Ok(new_rel) => {
             st.store.dirty |= st.store.auto_note_names.remove(super::path_key(&r.rel).as_ref()).is_some();
@@ -1959,6 +2034,7 @@ fn commit_rename(st: &mut AppState) {
             if was_open {
                 sync_open_heading(st, &r.orig);
             }
+            links_after(st, &[(r.rel.clone(), new_rel)], &[]);
         }
         Err(e) => st.toast_err(format!("Could not rename \u{201c}{}\u{201d}: {e}", r.orig)),
     }
@@ -1983,11 +2059,13 @@ fn commit_title(st: &mut AppState) {
     }
     let old_rel = note.rel.clone();
     if !st.flush_note() { return; }
+    links_before(st);
     match st.notes.rename(&old_rel, &new_title) {
         Ok(new_rel) => {
             st.store.dirty |= st.store.auto_note_names.remove(super::path_key(&old_rel).as_ref()).is_some();
             path_changed(st, &old_rel, &new_rel);
             sync_open_heading(st, &old_title);
+            links_after(st, &[(old_rel, new_rel)], &[]);
         }
         Err(e) => {
             st.toast_err(format!("Could not rename: {e}"));
@@ -2134,6 +2212,7 @@ fn path_changed(st: &mut AppState, old: &str, new: &str) {
     if let Some(view) = nui.history.as_mut() {
         view.follow(old, new);
     }
+    linking::problems_moved(nui, old, new);
 
     // Tasks link notes by path: keep those links working.
     let mut changed = false;
@@ -2167,9 +2246,11 @@ fn move_item(st: &mut AppState, rel: &str, dest: &str) {
         return;
     }
     let saved_changes = st.open_note.as_ref().map(|n| n.saved_hash) != before;
+    links_before(st);
     match st.notes.move_to(rel, dest) {
         Ok(new_rel) => {
             path_changed(st, rel, &new_rel);
+            links_after(st, &[(rel.to_owned(), new_rel.clone())], &[]);
             reveal_folder(&mut st.notes_ui, dest);
             st.notes_ui.scroll_to = Some(new_rel);
         }
@@ -2201,9 +2282,12 @@ fn ask_delete(st: &mut AppState, rel: String) {
 
 fn restore(st: &mut AppState, trash_name: &str) {
     st.notes_ui.trash = None;
+    links_before(st);
     match st.notes.restore(trash_name) {
         Ok(rel) => {
-            relocate_auto_names(st, &format!("{}/{trash_name}", super::store::TRASH_DIR), Some(&rel));
+            let trashed = format!("{}/{trash_name}", super::store::TRASH_DIR);
+            relocate_auto_names(st, &trashed, Some(&rel));
+            links_after(st, &[(trashed, rel.clone())], std::slice::from_ref(&rel));
             st.toast_ok(format!("Restored \u{201c}{}\u{201d}", display_name(&rel)));
             if is_dir(&st.notes.entries, &rel) {
                 reveal_folder(&mut st.notes_ui, &rel);
@@ -2414,10 +2498,6 @@ fn last_component(rel: &str) -> &str {
     rel.rsplit('/').next().unwrap_or(rel)
 }
 
-fn has_md_ext(p: &str) -> bool {
-    p.len() > 3 && p.get(p.len() - 3..).is_some_and(|s| s.eq_ignore_ascii_case(".md"))
-}
-
 /// Display name of a rel path: last component without a `.md` extension.
 pub fn display_name(rel: &str) -> &str {
     let file = last_component(rel);
@@ -2600,6 +2680,7 @@ pub(crate) fn follow_first_line(st: &mut AppState) {
     };
     let old = note.rel.clone();
     let hash = note.saved_hash;
+    links_before(st);
     // A name that another note's old links still point to stays reserved for
     // that note; the note itself can take back a name it had before.
     let aliases = &st.store.note_aliases;
@@ -2621,9 +2702,11 @@ pub(crate) fn follow_first_line(st: &mut AppState) {
             // The move may have rewritten the note's image links (and its saved hash).
             let hash = st.open_note.as_ref().filter(|n| n.rel == new_rel).map_or(hash, |n| n.saved_hash);
             st.store.auto_note_names.insert(super::path_key(&new_rel).into_owned(), crate::model::AutoName::new(name, Some(hash)));
-            // Links that name the old file keep opening the note.
-            st.store.note_aliases.insert(super::path_key(&old).into_owned(), new_rel);
+            // Links that name the old file keep opening the note, even in
+            // files the link update can't reach.
+            st.store.note_aliases.insert(super::path_key(&old).into_owned(), new_rel.clone());
             st.store.dirty = true;
+            links_after(st, &[(old, new_rel)], &[]);
         }
         Err(e) => {
             // Retried on the next Save, even without another edit.
@@ -2642,6 +2725,7 @@ pub(crate) fn history_changed(st: &mut AppState) {
 /// this content, whatever happens to the file next (move, trash, rename).
 pub(crate) fn note_saved(st: &mut AppState) {
     let Some(note) = st.open_note.as_ref() else { return };
+    st.notes_ui.links.update(&note.rel, &note.text, note.disk_mtime);
     if let Some(record) = st.store.auto_note_names.get_mut(super::path_key(&note.rel).as_ref()) {
         if record.hash != Some(note.saved_hash) {
             record.hash = Some(note.saved_hash);
@@ -2686,57 +2770,11 @@ fn alias_chain_end<'a>(aliases: &'a std::collections::BTreeMap<String, String>, 
     Some(target)
 }
 
-/// The note a link reaches through the old name of an automatically renamed
-/// note, following later renames. `None` when no alias leads to a note. A
-/// note that is in the trash is returned with its trash path.
 /// The note a link opens: live notes and old names of renamed notes, exact
 /// paths before names. A note in the trash is returned with its trash path.
+/// (The same rules as the link index, from the notes as they are now.)
 fn resolve_link_note(st: &AppState, t: &LinkTarget, cur_rel: &str) -> Option<String> {
-    resolve_note_path(t, &st.notes.entries, cur_rel)
-        .or_else(|| alias_target(st, t, cur_rel, false))
-        .or_else(|| resolve_note_name(t, &st.notes.entries, cur_rel))
-        .or_else(|| alias_target(st, t, cur_rel, true))
-}
-
-/// With `by_name`, the old name may match anywhere (preferring the current
-/// notebook); otherwise only the link's own path matches.
-fn alias_target(st: &AppState, t: &LinkTarget, cur_rel: &str, by_name: bool) -> Option<String> {
-    let aliases = &st.store.note_aliases;
-    if aliases.is_empty() || t.path.is_empty() {
-        return None;
-    }
-    let file = with_md(&t.path);
-    let cands = [if t.root { None } else { join_rel(parent_rel(cur_rel), &file) }, join_rel("", &file)];
-    let stem = link_stem(&t.path);
-    let nb = notebook_of(cur_rel);
-    // An exact old path first, then one that differs only in letter case.
-    let by_path = cands
-        .iter()
-        .flatten()
-        .find_map(|c| aliases.get_key_value(super::path_key(c).as_ref()))
-        .or_else(|| cands.iter().flatten().find_map(|c| aliases.iter().find(|(old, _)| eq_ci(old, c))));
-    let by_name_match = || {
-        // Names match as for live notes, also in their file-name-safe form.
-        let safe = sanitize_component(stem).filter(|s| s != stem);
-        let named = |old: &&String| {
-            !stem.is_empty() && (eq_ci(display_name(old), stem) || safe.as_deref().is_some_and(|s| eq_ci(display_name(old), s)))
-        };
-        let mut matches = aliases.iter().filter(|(old, _)| named(old));
-        let all: Vec<_> = matches.by_ref().collect();
-        all.iter().find(|(old, _)| !nb.is_empty() && notebook_of(old) == nb).or(all.first()).copied()
-    };
-    let (_, mut rel) = if by_name { by_name_match()? } else { by_path? };
-    for _ in 0..16 {
-        let key = super::path_key(rel);
-        if let Some(e) = st.notes.entries.iter().find(|e| !e.is_dir && super::path_key(&e.rel) == key) {
-            return Some(e.rel.clone());
-        }
-        if is_within(rel, super::store::TRASH_DIR) {
-            return Some(rel.clone());
-        }
-        rel = aliases.get(key.as_ref())?;
-    }
-    None
+    Names::new(&st.notes.entries, &st.store.note_aliases).resolve(t, cur_rel)
 }
 
 /// The file name a note gets from its first line: that line's text without
@@ -2869,198 +2907,13 @@ pub fn template_content(t: Template, title: &str, notebook: &str, today: NaiveDa
     }
 }
 
-/// Case-insensitive ASCII prefix test (never panics on UTF-8 input).
-fn starts_with_ci(s: &str, prefix: &str) -> bool {
-    s.get(..prefix.len()).is_some_and(|p| p.eq_ignore_ascii_case(prefix))
-}
-
-/// The URL to open for a web or e-mail link: `http(s)://…`, `mailto:…`, or
-/// `www.…` (opened as https). Other schemes are deliberately not opened.
-pub fn external_url(link: &str) -> Option<String> {
-    let l = link.trim();
-    if starts_with_ci(l, "www.") && l.len() > 4 {
-        return Some(format!("https://{l}"));
-    }
-    for prefix in ["http://", "https://", "mailto:"] {
-        if starts_with_ci(l, prefix) && l.len() > prefix.len() {
-            return Some(l.to_string());
-        }
-    }
-    None
-}
-
-/// The scheme of a URL that is *not* a web/e-mail link (`file://`,
-/// `ftp://`, `zotero://`, …). Such links are not opened: handing arbitrary
-/// URLs to the OS can launch programs.
-pub fn other_url_scheme(link: &str) -> Option<&str> {
-    let l = link.trim();
-    let i = l.find("://")?;
-    let scheme = &l[..i];
-    let valid = scheme.len() >= 2
-        && scheme.chars().next().is_some_and(|c| c.is_ascii_alphabetic())
-        && scheme.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'));
-    (valid && external_url(l).is_none()).then_some(scheme)
-}
-
-/// A link to something inside the notes folder.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct LinkTarget {
-    /// `/`-separated path without `./` prefix ("" for a same-note anchor).
-    pub path: String,
-    /// Heading anchor after `#`, if any.
-    pub anchor: Option<String>,
-    /// The path started with `/` (relative to the notes root).
-    pub root: bool,
-}
-
-/// Decode `%XX` escapes (invalid escapes are kept as-is).
-pub fn percent_decode(s: &str) -> String {
-    if !s.contains('%') {
-        return s.to_string();
-    }
-    let b = s.as_bytes();
-    let mut out: Vec<u8> = Vec::with_capacity(b.len());
-    let mut i = 0;
-    while i < b.len() {
-        if b[i] == b'%' && i + 2 < b.len() {
-            let hex = |c: u8| (c as char).to_digit(16);
-            if let (Some(h), Some(l)) = (hex(b[i + 1]), hex(b[i + 2])) {
-                out.push((h * 16 + l) as u8);
-                i += 3;
-                continue;
-            }
-        }
-        out.push(b[i]);
-        i += 1;
-    }
-    String::from_utf8_lossy(&out).into_owned()
-}
-
-/// Parse a link target as produced by the editor: `[[Note]]`, `[[Note|alias]]`,
-/// `Note`, `sub/Note.md`, `../Other%20note.md#heading`, `<a b.md>`, `#heading`.
-pub fn parse_link(raw: &str) -> LinkTarget {
-    let mut s = raw.trim();
-    if let Some(inner) = s.strip_prefix("[[").and_then(|x| x.strip_suffix("]]")) {
-        s = inner;
-    }
-    if let Some(inner) = s.strip_prefix('<').and_then(|x| x.strip_suffix('>')) {
-        s = inner;
-    }
-    if let Some(i) = s.find('|') {
-        s = &s[..i];
-    }
-    let (path, anchor) = match s.find('#') {
-        Some(i) => (&s[..i], Some(&s[i + 1..])),
-        None => (s, None),
-    };
-    let decoded = percent_decode(path.trim()).replace('\\', "/");
-    let root = decoded.starts_with('/');
-    let mut p = decoded.trim_start_matches('/');
-    while let Some(rest) = p.strip_prefix("./") {
-        p = rest;
-    }
-    LinkTarget {
-        path: p.trim().to_string(),
-        anchor: anchor.map(|a| percent_decode(a.trim())).filter(|a| !a.is_empty()),
-        root,
-    }
-}
-
-/// Join a relative link onto folder `base`, resolving `.` and `..`.
-/// `None` if it escapes the notes root or is empty.
-pub fn join_rel(base: &str, rel: &str) -> Option<String> {
-    let mut parts: Vec<&str> = base.split('/').filter(|s| !s.is_empty()).collect();
-    for p in rel.split('/') {
-        match p {
-            "" | "." => {}
-            ".." => {
-                parts.pop()?;
-            }
-            p => parts.push(p),
-        }
-    }
-    (!parts.is_empty()).then(|| parts.join("/"))
-}
-
-fn with_md(p: &str) -> String {
-    if has_md_ext(p) {
-        p.to_string()
-    } else {
-        format!("{p}.md")
-    }
-}
-
-/// Last path component of a link without `.md`.
-fn link_stem(path: &str) -> &str {
-    display_name(path).trim()
-}
-
 /// Unicode-aware, allocation-free case-insensitive equality.
 use super::link_name_eq as eq_ci;
 
-/// Does the link point at an attachment (image, PDF, …) rather than a note?
-fn is_file_link(path: &str) -> bool {
-    let file = last_component(path);
-    match file.rfind('.') {
-        Some(i) if i > 0 => {
-            let ext = &file[i + 1..];
-            FILE_EXTS.iter().any(|x| x.eq_ignore_ascii_case(ext))
-        }
-        _ => false,
-    }
-}
-
-/// Resolve a note link: relative to the current note's folder, then from
-/// the notes root (exact, then case-insensitive), then by note name
-/// anywhere (preferring the current notebook). Names are also compared in
-/// their file-name-safe form, so `[[Week 1: Intro]]` finds `Week 1- Intro.md`.
+/// A note link resolved without old names, from `entries` alone.
 #[cfg(test)]
 pub fn resolve_note_link(t: &LinkTarget, entries: &[NoteEntry], cur_rel: &str) -> Option<String> {
-    resolve_note_path(t, entries, cur_rel).or_else(|| resolve_note_name(t, entries, cur_rel))
-}
-
-/// A note at the link's path: relative, then from the root; exact, then
-/// case-insensitive.
-fn resolve_note_path(t: &LinkTarget, entries: &[NoteEntry], cur_rel: &str) -> Option<String> {
-    if t.path.is_empty() {
-        return None;
-    }
-    let file = with_md(&t.path);
-    let cands = [if t.root { None } else { join_rel(parent_rel(cur_rel), &file) }, join_rel("", &file)];
-    let notes = || entries.iter().filter(|e| !e.is_dir);
-    for c in cands.iter().flatten() {
-        if let Some(e) = notes().find(|e| e.rel == *c) {
-            return Some(e.rel.clone());
-        }
-    }
-    for c in cands.iter().flatten() {
-        if let Some(e) = notes().find(|e| eq_ci(&e.rel, c)) {
-            return Some(e.rel.clone());
-        }
-    }
-    None
-}
-
-/// A note with the link's name anywhere, preferring the current notebook.
-fn resolve_note_name(t: &LinkTarget, entries: &[NoteEntry], cur_rel: &str) -> Option<String> {
-    let notes = || entries.iter().filter(|e| !e.is_dir);
-    let stem = link_stem(&t.path);
-    if stem.is_empty() {
-        return None;
-    }
-    let safe = sanitize_component(stem);
-    let safe = safe.as_deref().filter(|s| *s != stem);
-    let nb = notebook_of(cur_rel);
-    let mut fallback = None;
-    for e in notes().filter(|e| eq_ci(&e.name, stem) || safe.is_some_and(|s| eq_ci(&e.name, s))) {
-        if !nb.is_empty() && notebook_of(&e.rel) == nb {
-            return Some(e.rel.clone());
-        }
-        if fallback.is_none() {
-            fallback = Some(e.rel.clone());
-        }
-    }
-    fallback
+    Names::new(entries, &Default::default()).resolve(t, cur_rel)
 }
 
 /// A link that names a folder (`[[CS 101]]`, `Lectures/`): relative to the
@@ -3100,23 +2953,9 @@ pub fn new_note_target(t: &LinkTarget, entries: &[NoteEntry], cur_rel: &str) -> 
     (folder, name)
 }
 
-/// GitHub-style heading slug: "Key ideas!" → "key-ideas".
-fn slug(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    for c in s.trim().chars() {
-        if c.is_alphanumeric() || c == '_' {
-            out.extend(c.to_lowercase());
-        } else if c == ' ' || c == '-' {
-            out.push('-');
-        }
-    }
-    out
-}
-
 /// Char index of the heading an anchor refers to.
 fn find_heading(items: &[(u8, String, usize)], anchor: &str) -> Option<usize> {
-    let want = slug(anchor);
-    items.iter().find(|(_, title, _)| eq_ci(title, anchor) || (!want.is_empty() && slug(title) == want)).map(|h| h.2)
+    items.iter().find(|(_, title, _)| heading_matches(title, anchor)).map(|h| h.2)
 }
 
 #[cfg(test)]
@@ -3583,8 +3422,8 @@ mod tests {
         assert!(!is_file_link(".png"));
         assert!(!is_file_link("folder.png/Note"));
         assert_eq!(link_stem("Lectures/Week 1.md"), "Week 1");
-        assert_eq!(with_md("a"), "a.md");
-        assert_eq!(with_md("a.MD"), "a.MD");
+        assert_eq!(crate::notes::links::with_md("a"), "a.md");
+        assert_eq!(crate::notes::links::with_md("a.MD"), "a.MD");
         assert!(eq_ci("ÉCOLE", "école"));
         assert!(!eq_ci("abc", "abd"));
     }
@@ -3917,7 +3756,8 @@ mod tests {
 
     fn alias_lookup(st: &AppState, raw: &str, cur: &str) -> Option<String> {
         let t = parse_link(raw);
-        alias_target(st, &t, cur, false).or_else(|| alias_target(st, &t, cur, true))
+        let names = Names::new(&st.notes.entries, &st.store.note_aliases);
+        names.alias(&t, cur, false).or_else(|| names.alias(&t, cur, true))
     }
 
     #[test]

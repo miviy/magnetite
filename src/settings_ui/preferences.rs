@@ -276,6 +276,7 @@ pub(super) fn notes(ui: &mut Ui, s: &mut Settings, d: &Settings) {
             d.editor_max_width,
             |ui, v| number(ui, v, 300.0..=4000.0, " pt", 2.0),
         );
+        toggle(ui, "Notebook paper", &mut s.editor_notebook_paper, d.editor_notebook_paper);
         toggle(
             ui,
             "Formatting toolbar",
@@ -297,6 +298,16 @@ pub(super) fn notes(ui: &mut Ui, s: &mut Settings, d: &Settings) {
         );
     });
     images(ui, s, d);
+    group(ui, "Links", |ui| {
+        toggle(ui, "Suggest notes after [[", &mut s.link_suggestions, d.link_suggestions);
+        ui.add_enabled_ui(s.link_suggestions, |ui| {
+            row(ui, "Suggestions shown", &mut s.link_suggestion_rows, d.link_suggestion_rows, |ui, v| {
+                number(ui, v, 3..=15, "", 0.05)
+            });
+        });
+        toggle(ui, "Update links when notes move", &mut s.link_auto_update, d.link_auto_update);
+        toggle(ui, "Show linked notes", &mut s.editor_show_backlinks, d.editor_show_backlinks);
+    });
     toolbar_tools(ui, s, d);
 }
 

@@ -2,7 +2,9 @@
 pub mod editor;
 pub mod history;
 pub mod images;
+pub mod links;
 pub mod markdown;
+mod paper;
 pub mod store;
 pub mod ui;
 
