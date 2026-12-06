@@ -81,6 +81,8 @@ struct Builder {
     /// A table or display math being collected: its environment, first line and text.
     block: Option<(&'static str, usize, String)>,
     verbatim: Option<&'static str>,
+    /// How deep the pieces of the current line are read.
+    depth: u32,
 }
 
 impl Builder {
@@ -117,7 +119,20 @@ impl Builder {
         self.finish_block();
     }
 
+    /// Read one line (or the rest of one). Lines split at environment
+    /// commands read their pieces in turn; past `MAX_DEPTH` pieces the rest
+    /// of a line is read as text, so a pathological line stays cheap.
     fn line(&mut self, t: &str, blank: bool, n: usize) {
+        if self.depth >= u32::from(MAX_DEPTH) * 8 {
+            self.text(t, n);
+            return;
+        }
+        self.depth += 1;
+        self.line_inner(t, blank, n);
+        self.depth -= 1;
+    }
+
+    fn line_inner(&mut self, t: &str, blank: bool, n: usize) {
         if let Some((env, _, text)) = self.block.as_mut() {
             // A table or display math ends at its closing command, wherever
             // it is on the line; what follows it is read as usual.
@@ -844,6 +859,10 @@ mod tests {
         // Deep nesting stays cheap and readable.
         let deep = "\\textbf{".repeat(3000) + "x";
         assert!(Reading::new(&deep).markdown.contains('x'));
+        let nested = "\\textbf{".repeat(20_000) + "x" + &"}".repeat(20_000);
+        assert!(Reading::new(&nested).markdown.contains('x'));
+        let envs = "\\begin{quote}a".repeat(50_000);
+        assert!(Reading::new(&envs).markdown.contains('a'));
         assert_eq!(Reading::new("").markdown, "");
     }
 
