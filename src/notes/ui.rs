@@ -2147,6 +2147,8 @@ fn change_format(st: &mut AppState, format: Format) {
     if !st.flush_note() {
         return;
     }
+    // Like a rename: links to the document keep leading to it.
+    links_before(st);
     match st.notes.change_format(&old, format) {
         Ok(new_rel) => {
             path_changed(st, &old, &new_rel);
@@ -2156,6 +2158,7 @@ fn change_format(st: &mut AppState, format: Format) {
                 st.store.dirty |= st.store.auto_note_names.remove(super::path_key(&new_rel).as_ref()).is_some();
             }
             st.toast_ok(format!("Changed to {}: {}", format.name(), format::label(&new_rel)));
+            links_after(st, &[(old, new_rel)], &[]);
         }
         Err(e) => st.toast_err(format!("Could not change the format: {e}")),
     }
@@ -4111,6 +4114,27 @@ mod tests {
         assert_eq!(alias_lookup(&st, "List.md", "Code/Index.md").as_deref(), Some("Code/Shopping.md"));
         assert_eq!(alias_lookup(&st, "List.txt", "Code/Index.md"), None);
         assert_eq!(st.notes.create_file("", "x", "png", "").unwrap_err().kind(), std::io::ErrorKind::InvalidInput);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn changing_a_format_keeps_links_to_the_document() {
+        let root = std::env::temp_dir().join(format!("magnetite-format-links-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let mut st = AppState::new(crate::storage::Storage::new(root.clone()));
+        let nb = st.notes.create_dir("", "Notes").unwrap();
+        let list = st.notes.create_note(&nb, "List", Format::Text, "milk").unwrap();
+        st.notes.create_note(&nb, "Index", Format::Markdown, "See [[List.txt]] and [List](List.txt).").unwrap();
+        assert!(st.open_note(&list));
+        change_format(&mut st, Format::Markdown);
+        assert_eq!(st.open_note.as_ref().unwrap().rel, "Notes/List.md");
+        assert_eq!(st.notes.read("Notes/Index.md").unwrap(), "See [[List]] and [List](List).");
+        // Back again: the links as written still lead to it, so they stay.
+        change_format(&mut st, Format::Text);
+        assert_eq!(st.notes.read("Notes/Index.md").unwrap(), "See [[List]] and [List](List).");
+        for dest in ["[[List]]", "List"] {
+            assert_eq!(resolve_link_note(&st, &parse_link(dest), "Notes/Index.md").as_deref(), Some("Notes/List.txt"));
+        }
         std::fs::remove_dir_all(root).unwrap();
     }
 

@@ -239,11 +239,11 @@ fn opens_elsewhere(dest: &str) -> bool {
 }
 
 /// A note's path as a link writes it: without `.md`, unless what is left
-/// still ends in `.md`. A note titled `Report.md` is the file `Report.md.md`,
-/// and the link `Report.md` would name a different file.
+/// still ends in a document's extension. A note titled `Report.txt` is the
+/// file `Report.txt.md`, and the link `Report.txt` would name a text file.
 fn link_path(p: &str) -> &str {
     match p.len().checked_sub(3).and_then(|n| p.get(..n)) {
-        Some(stem) if has_md_ext(p) && !has_md_ext(stem) => stem,
+        Some(stem) if has_md_ext(p) && Format::of(stem).is_none() => stem,
         _ => p,
     }
 }
@@ -1740,6 +1740,11 @@ mod tests {
         assert_eq!(n.wiki_dest("Notebook/Notes.txt", "Notebook/Index.md"), "Notes.txt");
         assert!(is_file_link("scan.pdf") && !is_file_link("List.txt"));
         assert_eq!(n.target("[[B/List.txt]]", "Notebook/Index.md"), Target::Note("Notebook/B/List.txt".into()));
+        // A Markdown note named like a file keeps its ".md" in links.
+        let n = names(&["Notebook", "Notebook/Index.md", "Notebook/Report.txt.md", "Notebook/Old.md.md"]);
+        assert_eq!(n.wiki_dest("Notebook/Report.txt.md", "Notebook/Index.md"), "Report.txt.md");
+        assert_eq!(n.wiki_dest("Notebook/Old.md.md", "Notebook/Index.md"), "Old.md.md");
+        assert_eq!(n.resolve(&parse_link("[[Report.txt.md]]"), "Notebook/Index.md").as_deref(), Some("Notebook/Report.txt.md"));
     }
 
     #[test]
