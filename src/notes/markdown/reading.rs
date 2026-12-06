@@ -8,12 +8,18 @@ pub(crate) struct ResponseData {
     pub link: Option<String>,
 }
 
+/// What a render collects, and how it tells broken links apart.
+struct Sink<'a> {
+    out: ResponseData,
+    broken: &'a dyn Fn(&str) -> bool,
+}
+
 fn paragraph(
     ui: &mut egui::Ui,
     text: &str,
     kind: Block,
     style: Style,
-    result: &mut ResponseData,
+    result: &mut Sink<'_>,
 ) -> Response {
     paragraph_with(ui, text, kind, style, result, false)
 }
@@ -25,7 +31,7 @@ fn paragraph_with(
     text: &str,
     kind: Block,
     style: Style,
-    result: &mut ResponseData,
+    result: &mut Sink<'_>,
     strong: bool,
 ) -> Response {
     let mut job = LayoutJob::default();
@@ -42,10 +48,15 @@ fn paragraph_with(
             _ => std::borrow::Cow::Borrowed(span.text),
         };
         let end = char_pos + shown.chars().count();
-        if let Ink::Link(url) = span.ink {
-            links.push((char_pos..end, url));
-        }
         let mut format = style.format(kind, span);
+        if let Ink::Link(url) = span.ink {
+            let broken = (result.broken)(url);
+            if broken {
+                format.color = style.broken;
+                format.underline = egui::Stroke::new(1.0, style.broken);
+            }
+            links.push((char_pos..end, url, broken));
+        }
         if strong && !span.face.code {
             format.font_id = crate::theme::bold(format.font_id.size);
         }
@@ -64,8 +75,8 @@ fn paragraph_with(
     // position: open its only link, or list its links as focusable buttons.
     let chooser = response.id.with("links");
     if response.clicked() && response.interact_pointer_pos().is_none() {
-        if let [(_, url)] = links.as_slice() {
-            result.link = Some((*url).to_owned());
+        if let [(_, url, _)] = links.as_slice() {
+            result.out.link = Some((*url).to_owned());
         } else {
             let open = !ui.data(|d| d.get_temp::<bool>(chooser).unwrap_or(false));
             ui.data_mut(|d| d.insert_temp(chooser, open));
@@ -74,26 +85,30 @@ fn paragraph_with(
     // A cursor snaps to the nearest caret, including blank space past a row.
     // Links only respond over one of their actual glyphs.
     let link_at = |p: egui::Pos2| {
-        glyph_at(&galley, (p - pos).to_pos2()).and_then(|index| links.iter().find(|(r, _)| r.contains(&index)))
+        glyph_at(&galley, (p - pos).to_pos2()).and_then(|index| links.iter().find(|(r, _, _)| r.contains(&index)))
     };
-    if let Some((_, url)) = response.hover_pos().and_then(link_at) {
+    if let Some((_, url, broken)) = response.hover_pos().and_then(link_at) {
         ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
-        response.clone().on_hover_text(*url);
+        if *broken {
+            response.clone().on_hover_text(format!("{url}\nNothing here yet. Click to create it."));
+        } else {
+            response.clone().on_hover_text(*url);
+        }
     }
     // Follow a link only for a pointer click on it, at the click's position.
     if response.clicked() {
-        if let Some((_, url)) = response.interact_pointer_pos().and_then(link_at) {
-            result.link = Some((*url).to_owned());
+        if let Some((_, url, _)) = response.interact_pointer_pos().and_then(link_at) {
+            result.out.link = Some((*url).to_owned());
         }
     }
     ui.painter().galley(pos, galley.clone(), style.text);
     if links.len() > 1 && ui.data(|d| d.get_temp::<bool>(chooser).unwrap_or(false)) {
         ui.horizontal_wrapped(|ui| {
-            for (range, url) in &links {
+            for (range, url, _) in &links {
                 let label: String = text_of(&galley, range.clone());
                 let b = ui.small_button(if label.trim().is_empty() { (*url).to_owned() } else { label });
                 if b.on_hover_text(*url).clicked() {
-                    result.link = Some((*url).to_owned());
+                    result.out.link = Some((*url).to_owned());
                     ui.data_mut(|d| d.remove::<bool>(chooser));
                 }
             }
@@ -185,13 +200,16 @@ fn separator_row(line: &str) -> bool {
     })
 }
 
-pub(crate) fn render(
+/// The reading view of `text`, drawing the links for which `broken` returns
+/// true (given the destination as written) in the warning colour.
+pub(crate) fn render_with(
     ui: &mut egui::Ui,
     text: &str,
     style: Style,
     jump: Option<usize>,
+    broken: &dyn Fn(&str) -> bool,
 ) -> ResponseData {
-    let mut result = ResponseData::default();
+    let mut result = Sink { out: ResponseData::default(), broken };
     let mut input = text.split_inclusive('\n').enumerate().peekable();
     let mut offset = 0;
     let mut fence = None;
@@ -266,7 +284,7 @@ pub(crate) fn render(
                                 List::Task => {
                                     let mut value = checked;
                                     if ui.checkbox(&mut value, "").changed() {
-                                        result.toggle_task = Some(index);
+                                        result.out.toggle_task = Some(index);
                                     }
                                 }
                                 List::Quote => {
@@ -355,7 +373,7 @@ pub(crate) fn render(
             area.scroll_to_me(Some(Align::Center));
         }
     }
-    result
+    result.out
 }
 
 #[cfg(test)]
