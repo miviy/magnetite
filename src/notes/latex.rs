@@ -583,7 +583,8 @@ pub(crate) fn insert_lines(text: &mut String, selection: Range<usize>, block: &s
 }
 
 /// Enter in a list continues it with another `\item`; on an empty item it
-/// ends the list. Elsewhere the new line keeps the indentation.
+/// leaves the list (see [`leave_list`]). Elsewhere the new line keeps the
+/// indentation.
 pub(crate) fn enter(text: &mut String, selection: Range<usize>, continue_lists: bool, before_edit: impl FnOnce(&str)) -> Option<Range<usize>> {
     let r = byte_range(text, selection.clone());
     if r.is_empty() && continue_lists {
@@ -595,8 +596,19 @@ pub(crate) fn enter(text: &mut String, selection: Range<usize>, continue_lists: 
         let is_item = content[lead..].strip_prefix("\\item").is_some_and(|rest| !rest.starts_with(|c: char| c.is_ascii_alphabetic()));
         if is_item && r.start >= start + lead + "\\item".len() && r.start <= start + content.len() {
             if content[lead + "\\item".len()..].trim().is_empty() {
-                before_edit(text);
-                text.replace_range(start + lead..start + content.len(), "");
+                let len = content.len();
+                let mut before = Some(before_edit);
+                let mut edit = |original: &str| {
+                    if let Some(f) = before.take() {
+                        f(original);
+                    }
+                };
+                if let Some(at) = leave_list(text, start, &mut edit) {
+                    return Some(at..at);
+                }
+                // Not inside a list environment: just drop the marker.
+                edit(text);
+                text.replace_range(start + lead..start + len, "");
                 let at = text[..start + lead].chars().count();
                 return Some(at..at);
             }
@@ -609,6 +621,92 @@ pub(crate) fn enter(text: &mut String, selection: Range<usize>, continue_lists: 
         }
     }
     lines::enter(text, selection, true, before_edit)
+}
+
+/// The list environments Enter continues and leaves.
+const LISTS: [&str; 3] = ["itemize", "enumerate", "description"];
+
+/// The list environment `\begin{…}` or `\end{…}` (as `which`) at the start
+/// of `s`.
+fn list_env<'a>(s: &'a str, which: &str) -> Option<&'a str> {
+    let rest = s.strip_prefix('\\')?.strip_prefix(which)?.strip_prefix('{')?;
+    let name = &rest[..rest.find('}')?];
+    LISTS.contains(&name).then_some(name)
+}
+
+/// Enter on the empty `\item` line starting at byte `start` leaves the
+/// innermost list around it, with the caret after the list: the item goes;
+/// a list left with no items goes entirely; in the middle of a list, the
+/// list ends there and starts again after the caret's new line. Returns the
+/// caret (a char index), or `None` with the text untouched when the line is
+/// in no list environment.
+fn leave_list(text: &mut String, start: usize, before_edit: impl FnOnce(&str)) -> Option<usize> {
+    // Lines as byte ranges, each without its "\n" (a "\r" stays).
+    let mut lines: Vec<Range<usize>> = Vec::new();
+    let mut at = 0;
+    for line in text.split('\n') {
+        lines.push(at..at + line.len());
+        at += line.len() + 1;
+    }
+    let ci = lines.iter().position(|l| l.start == start)?;
+    let content = |i: usize| text[lines[i].clone()].trim_end_matches('\r');
+    let indent = |i: usize| {
+        let c = content(i);
+        c[..c.len() - c.trim_start_matches([' ', '\t']).len()].to_owned()
+    };
+    // The innermost list environment still open above the line.
+    let mut open: Vec<(&str, usize)> = Vec::new();
+    for i in 0..ci {
+        let line = content(i);
+        let code = &line[..comment_start(line).unwrap_or(line.len())];
+        for (k, _) in code.match_indices('\\') {
+            if let Some(env) = list_env(&code[k..], "begin") {
+                open.push((env, i));
+            } else if let Some(env) = list_env(&code[k..], "end") {
+                if open.last().is_some_and(|(e, _)| *e == env) {
+                    open.pop();
+                }
+            }
+        }
+    }
+    let (env, begin) = open.pop()?;
+    let env = env.to_owned();
+    let blank = |i: usize| content(i).trim().is_empty();
+    let next = (ci + 1..lines.len()).find(|&i| !blank(i));
+    let prev = (0..ci).rev().find(|&i| !blank(i));
+    let ends_here = next.filter(|&i| list_env(content(i).trim_start(), "end") == Some(env.as_str()));
+    let crlf = text[lines[ci].clone()].ends_with('\r') || text[..start].ends_with("\r\n");
+    let nl = if crlf { "\r\n" } else { "\n" };
+    let caret = match ends_here {
+        // The only item: the empty list goes, the caret stays where it was.
+        Some(end) if prev == Some(begin) => {
+            let base = indent(begin);
+            let range = lines[begin].start..lines[end].start + content(end).len();
+            before_edit(text);
+            text.replace_range(range, &base);
+            lines[begin].start + base.len()
+        }
+        // The last item: it goes, and a new line follows the list.
+        Some(end) => {
+            let base = indent(end);
+            let after_end = lines[end].start + content(end).len();
+            let item = lines[ci].start..lines[ci].end + 1;
+            before_edit(text);
+            text.insert_str(after_end, &format!("{nl}{base}"));
+            text.replace_range(item.clone(), "");
+            after_end + nl.len() + base.len() - item.len()
+        }
+        // In the middle: the list ends here and goes on after the new line.
+        None => {
+            let base = indent(begin);
+            let line = lines[ci].start..lines[ci].start + content(ci).len();
+            let end = format!("{base}\\end{{{env}}}{nl}{base}");
+            before_edit(text);
+            text.replace_range(line.clone(), &format!("{end}{nl}{base}\\begin{{{env}}}"));
+            line.start + end.len()
+        }
+    };
+    Some(text[..caret].chars().count())
 }
 
 #[cfg(test)]
@@ -734,5 +832,22 @@ mod tests {
         assert_eq!(caret.start, s.chars().count());
         let mut other = "\\itemize".to_owned();
         assert_eq!(enter(&mut other, 8..8, true, |_| {}), None);
+        // In an environment, an empty item leaves the list.
+        let caret_after = |s: &str, needle: &str| s[..s.find(needle).unwrap() + needle.len()].chars().count();
+        let mut last = "\\begin{itemize}\r\n  \\item a\r\n  \\item \r\n\\end{itemize}\r\nafter".to_owned();
+        let at = caret_after(&last, "\\item \r");
+        let caret = enter(&mut last, at - 1..at - 1, true, |_| {}).unwrap();
+        assert_eq!(last, "\\begin{itemize}\r\n  \\item a\r\n\\end{itemize}\r\n\r\nafter");
+        assert_eq!(caret.start, caret_after(&last, "\\end{itemize}\r\n"));
+        let mut only = "Intro\n  \\begin{enumerate}\n    \\item \n  \\end{enumerate}\nmore".to_owned();
+        let at = caret_after(&only, "\\item ");
+        let caret = enter(&mut only, at..at, true, |_| {}).unwrap();
+        assert_eq!(only, "Intro\n  \nmore");
+        assert_eq!(caret.start, "Intro\n  ".chars().count());
+        let mut middle = "\\begin{itemize}\n\\item a\n\\item \n\\item b\n\\end{itemize}".to_owned();
+        let at = caret_after(&middle, "\\item a\n\\item ");
+        let caret = enter(&mut middle, at..at, true, |_| {}).unwrap();
+        assert_eq!(middle, "\\begin{itemize}\n\\item a\n\\end{itemize}\n\n\\begin{itemize}\n\\item b\n\\end{itemize}");
+        assert_eq!(caret.start, caret_after(&middle, "\\end{itemize}\n"));
     }
 }

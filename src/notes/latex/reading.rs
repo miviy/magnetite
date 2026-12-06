@@ -87,13 +87,8 @@ impl Builder {
     fn document(&mut self, source: &str) {
         let mut body = !source.contains("\\begin{document}");
         for (n, raw) in source.lines().enumerate() {
-            if let Some(env) = self.verbatim {
-                if raw.contains(&format!("\\end{{{env}}}")) {
-                    self.emit("~~~~~~", n);
-                    self.verbatim = None;
-                } else {
-                    self.emit(raw.trim_end_matches('\r'), n);
-                }
+            if self.verbatim.is_some() {
+                self.verbatim_text(raw.trim_end_matches('\r'), n);
                 continue;
             }
             let code = &raw[..comment_start(raw).unwrap_or(raw.len())];
@@ -124,13 +119,32 @@ impl Builder {
 
     fn line(&mut self, t: &str, blank: bool, n: usize) {
         if let Some((env, _, text)) = self.block.as_mut() {
-            let ends = t.starts_with(&format!("\\end{{{env}}}")) || (*env == "\\[" && t.starts_with("\\]"));
-            if ends {
-                self.finish_block();
-            } else {
-                text.push_str(t);
-                text.push(' ');
+            // A table or display math ends at its closing command, wherever
+            // it is on the line; what follows it is read as usual.
+            let close = if *env == "\\[" { "\\]".to_owned() } else { format!("\\end{{{env}}}") };
+            match t.find(&close) {
+                Some(at) => {
+                    text.push_str(&t[..at]);
+                    text.push(' ');
+                    self.finish_block();
+                    let rest = t[at + close.len()..].trim();
+                    if !rest.is_empty() {
+                        self.line(rest, false, n);
+                    }
+                }
+                None => {
+                    text.push_str(t);
+                    text.push(' ');
+                }
             }
+            return;
+        }
+        // An environment that begins or ends inside the line: the text
+        // before it, then the rest.
+        if let Some(at) = environment_at(t).filter(|&at| at > 0) {
+            let (before, rest) = t.split_at(at);
+            self.line(before.trim_end(), false, n);
+            self.line(rest, false, n);
             return;
         }
         if t.is_empty() {
@@ -140,13 +154,26 @@ impl Builder {
             return;
         }
         if let Some(env) = environment(t, "begin") {
+            let rest = skip_arguments(env, &t["\\begin{".len() + env.len() + 1..]);
             self.begin(env, n);
+            // Text on the same line goes inside the environment.
+            if self.verbatim.is_some() {
+                if !rest.is_empty() {
+                    self.verbatim_text(rest, n);
+                }
+            } else if !rest.trim().is_empty() {
+                self.line(rest.trim(), false, n);
+            }
             return;
         }
-        if environment(t, "end").is_some() {
+        if let Some(env) = environment(t, "end") {
             self.envs.pop();
             // A list that ends inside another goes on without a gap.
             if self.in_list() { self.flush() } else { self.blank() }
+            let rest = t["\\end{".len() + env.len() + 1..].trim();
+            if !rest.is_empty() {
+                self.line(rest, false, n);
+            }
             return;
         }
         if let Some(math) = t.strip_prefix("\\[") {
@@ -240,6 +267,26 @@ impl Builder {
             "quote" | "quotation" | "verse" => Env::Quote,
             _ => Env::Other,
         });
+    }
+
+    /// A line inside a verbatim environment, which may close it.
+    fn verbatim_text(&mut self, raw: &str, n: usize) {
+        let Some(env) = self.verbatim else { return };
+        let close = format!("\\end{{{env}}}");
+        match raw.find(&close) {
+            Some(at) => {
+                if !raw[..at].trim().is_empty() {
+                    self.emit(&raw[..at], n);
+                }
+                self.emit("~~~~~~", n);
+                self.verbatim = None;
+                let rest = raw[at + close.len()..].trim();
+                if !rest.is_empty() {
+                    self.line(rest, false, n);
+                }
+            }
+            None => self.emit(raw, n),
+        }
     }
 
     fn item(&mut self, rest: &str, n: usize) {
@@ -365,6 +412,42 @@ impl Builder {
 fn environment<'a>(t: &'a str, which: &str) -> Option<&'a str> {
     let rest = t.strip_prefix('\\')?.strip_prefix(which)?.strip_prefix('{')?;
     Some(&rest[..rest.find('}')?])
+}
+
+/// Where the first `\begin{…}` or `\end{…}` in `t` starts.
+fn environment_at(t: &str) -> Option<usize> {
+    t.match_indices('\\').map(|(i, _)| i).find(|&i| !escaped(t, i) && (t[i..].starts_with("\\begin{") || t[i..].starts_with("\\end{")))
+}
+
+/// The text after an environment's opening arguments: optional `[…]`, and
+/// the `{…}` arguments of the environments that take them (a table's
+/// column layout, minted's language).
+fn skip_arguments<'a>(env: &str, mut rest: &'a str) -> &'a str {
+    let braced = match env {
+        "tabular" | "array" | "minted" => 1,
+        "tabular*" | "tabularx" => 2,
+        _ => 0,
+    };
+    let mut taken = 0;
+    loop {
+        let t = rest.trim_start();
+        if t.starts_with('[') {
+            match t.find(']') {
+                Some(close) => rest = &t[close + 1..],
+                None => return rest,
+            }
+        } else if t.starts_with('{') && taken < braced {
+            match pairs(t, b'{', b'}').get(&0) {
+                Some(&close) => {
+                    rest = &t[close + 1..];
+                    taken += 1;
+                }
+                None => return rest,
+            }
+        } else {
+            return rest;
+        }
+    }
 }
 
 /// `\name{argument}` at the start of `t`, with optional `*` and `[...]`.
@@ -762,6 +845,17 @@ mod tests {
         let deep = "\\textbf{".repeat(3000) + "x";
         assert!(Reading::new(&deep).markdown.contains('x'));
         assert_eq!(Reading::new("").markdown, "");
+    }
+
+    #[test]
+    fn environments_may_share_a_line_with_text() {
+        let read = |s: &str| Reading::new(s).markdown;
+        assert_eq!(read("Before\n\\begin{equation}x=1\\end{equation}\nAfter"), "Before\n\n*x\\=1*\n\nAfter\n");
+        assert_eq!(read("\\begin{quote}Quoted\\end{quote}\nAfter"), "> Quoted\n\nAfter\n");
+        assert_eq!(read("Text \\begin{quote}in\\end{quote} more"), "Text\n\n> in\n\nmore\n");
+        assert_eq!(read("\\begin{verbatim}a*b\\end{verbatim} then"), "~~~~~~\na*b\n~~~~~~\nthen\n");
+        assert_eq!(read("\\begin{tabular}{ll} A & B \\\\ 1 & 2 \\end{tabular}"), "| A | B |\n| --- | --- |\n| 1 | 2 |\n\n");
+        assert_eq!(read("\\begin{itemize} \\item one \\end{itemize}"), "- one\n\n");
     }
 
     #[test]
