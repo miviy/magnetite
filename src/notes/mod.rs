@@ -1,6 +1,7 @@
 //! Markdown notes: file store, editor, and notes UI.
 pub mod editor;
 pub mod history;
+pub mod links;
 pub mod markdown;
 mod paper;
 pub mod store;

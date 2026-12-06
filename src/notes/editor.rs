@@ -1,5 +1,6 @@
 //! The edit and reading surfaces share a single plain Markdown buffer.
 mod find;
+mod suggest;
 mod toolbar;
 
 use std::{fmt::Write, ops::Range, sync::Arc, time::Instant};
@@ -18,6 +19,7 @@ use super::{
 use crate::model::Settings;
 use crate::shortcuts::{Action as Shortcut, Active, Chord, Keymap, Scope};
 use find::FindBar;
+pub(crate) use suggest::Links;
 use toolbar::Action;
 
 pub(super) use super::markdown::outline;
@@ -31,6 +33,8 @@ pub struct EditorState {
     jump: Option<usize>,
     focus_body: bool,
     find: FindBar,
+    /// Notes and headings to link to, while typing after `[[`.
+    links: suggest::LinkPopup,
     layout: Option<LayoutCache>,
     stats: WordCount,
     paragraph: Option<ParagraphAtCaret>,
@@ -41,6 +45,9 @@ pub struct EditorState {
     rename_after_input: bool,
     /// A toolbar command picked in the note bar, applied by `show`.
     pending: Option<Action>,
+    /// The selection was moved from outside (the text was rewritten): hand
+    /// it to the text field on the next frame.
+    reselect: bool,
     /// Scroll to the top on the next frame shown in writing / reading mode.
     /// Set for every opened note, so switching notes starts at the top while
     /// a rename keeps the position. The scroll areas keep stable ids, so
@@ -137,6 +144,8 @@ struct LayoutCache {
     system_fonts: bool,
     needle: String,
     active: Option<usize>,
+    /// The link index generation broken links were marked for.
+    links: Option<u64>,
     galley: Arc<egui::Galley>,
 }
 
@@ -144,6 +153,18 @@ pub(crate) fn jump_to(ed: &mut EditorState, char_index: usize) {
     ed.jump = Some(char_index);
     ed.selection = char_index..char_index;
     ed.focus_body = !ed.reading;
+}
+
+/// The selection, as char indices.
+pub(crate) fn selection(ed: &EditorState) -> (usize, usize) {
+    (ed.selection.start, ed.selection.end)
+}
+
+/// Move the selection after the note's text was rewritten from outside,
+/// without scrolling.
+pub(crate) fn set_selection(ed: &mut EditorState, selection: Range<usize>) {
+    ed.selection = selection;
+    ed.reselect = true;
 }
 
 pub(super) fn is_reading(ed: &EditorState) -> bool {
@@ -192,6 +213,9 @@ pub struct EditorOutput {
     pub changed: bool,
     pub open_link: Option<String>,
     pub rename: bool,
+    /// A link to a note that doesn't exist was inserted from the
+    /// suggestions: create that note (the destination as written).
+    pub create_note: Option<String>,
 }
 
 fn cursors(selection: &Range<usize>) -> CCursorRange {
@@ -214,6 +238,9 @@ fn checkpoint(ctx: &egui::Context, id: Id, text: &str, selection: &Range<usize>)
     state.store(ctx, id);
 }
 
+/// The link index generation, and whether a link destination leads nowhere.
+type BrokenLinks<'a> = (Option<u64>, &'a dyn Fn(&str) -> bool);
+
 // The layouter closure passes each input through; grouping them would only
 // add a struct built every frame.
 #[allow(clippy::too_many_arguments)]
@@ -226,8 +253,10 @@ fn layout(
     system_fonts: bool,
     search: (&str, Option<usize>),
     editing: bool,
+    broken: BrokenLinks,
 ) -> Arc<egui::Galley> {
     let (needle, active) = search;
+    let (links, broken) = broken;
     let pixels_per_point = ui.ctx().pixels_per_point();
     if let Some(c) = cache {
         if c.style == style
@@ -236,6 +265,7 @@ fn layout(
             && c.pixels_per_point == pixels_per_point
             && c.needle == needle
             && c.active == active
+            && c.links == links
             && c.galley.text() == text
         {
             if !editing {
@@ -248,7 +278,7 @@ fn layout(
         }
     }
     let hits = markdown::matches(text, needle);
-    let mut job = markdown::highlight(text, style, &hits, active);
+    let mut job = markdown::highlight_with(text, style, &hits, active, broken);
     job.wrap.max_width = width;
     let galley = ui.fonts_mut(|fonts| fonts.layout_job(job));
     *cache = Some(LayoutCache {
@@ -258,6 +288,7 @@ fn layout(
         pixels_per_point,
         needle: needle.to_owned(),
         active,
+        links,
         galley: Arc::clone(&galley),
     });
     galley
@@ -319,8 +350,22 @@ fn format_action(action: Action, text: &mut String, selection: Range<usize>) -> 
     }
 }
 
+/// Write the link destination picked from the suggestions.
+fn insert_pick(ctx: &egui::Context, id: Id, note: &mut OpenNote, ed: &mut EditorState, pick: suggest::Pick, output: &mut EditorOutput) -> usize {
+    checkpoint(ctx, id, &note.text, &ed.selection);
+    let caret = suggest::insert_link(&mut note.text, pick.start, ed.selection.end.max(pick.start), &pick.insert);
+    ed.selection = caret..caret;
+    output.changed = true;
+    if pick.create {
+        output.create_note = Some(pick.insert);
+    }
+    caret
+}
+
 /// `keymap` and `active`: the shortcuts in effect and where they work this
 /// frame; the editor takes the keys of its own actions and the note's.
+/// `links`: the other notes, for link suggestions and marking broken links.
+#[allow(clippy::too_many_arguments)]
 pub fn show(
     ui: &mut egui::Ui,
     note: &mut OpenNote,
@@ -329,6 +374,7 @@ pub fn show(
     keymap: &Keymap,
     active: Active,
     palette_open: bool,
+    links: Option<Links>,
 ) -> EditorOutput {
     let id = ui.make_persistent_id("markdown_body");
     if ed.reset_widget {
@@ -392,6 +438,10 @@ pub fn show(
                 });
             }
             if !ime_event && !ed.composing {
+                // The open suggestions take Up, Down, Enter, Tab and Escape.
+                if let Some(pick) = ed.links.keys(ui) {
+                    scroll_to = Some(insert_pick(ui.ctx(), id, note, ed, pick, &mut output));
+                }
                 if action.is_none()
                     && ui.input(|i| i.key_pressed(Key::Tab))
                     && markdown::classify(commands::current_line(&note.text, ed.selection.start))
@@ -455,6 +505,11 @@ pub fn show(
             ed.deferred_input.clear();
             ed.composing = false;
         }
+        // A suggestion clicked last frame (the click took focus from the text).
+        if let Some(pick) = ed.links.take_click() {
+            scroll_to = Some(insert_pick(ui.ctx(), id, note, ed, pick, &mut output));
+            ed.focus_body = true;
+        }
 
         if let Some(action) = action {
             checkpoint(ui.ctx(), id, &note.text, &ed.selection);
@@ -478,7 +533,7 @@ pub fn show(
                 ed.focus_body = true;
             }
         }
-        if scroll_to.is_some() {
+        if std::mem::take(&mut ed.reselect) || scroll_to.is_some() {
             select(ui.ctx(), id, &ed.selection);
         }
         if std::mem::take(&mut ed.focus_body) {
@@ -493,6 +548,9 @@ pub fn show(
     if std::mem::take(&mut ed.reset_scroll[usize::from(ed.reading)]) || note.text.is_empty() {
         scroll = scroll.vertical_scroll_offset(0.0);
     }
+    let link_gen = links.map(|l| l.index.generation());
+    let cur_rel = note.rel.as_str();
+    let broken = |dest: &str| links.is_some_and(|l| l.index.broken(dest, cur_rel));
     scroll.show(ui, |ui| {
         // Keep a margin on both sides of the text (less in a narrow window)
         // and centre the column when the page is wider than the line length.
@@ -508,7 +566,8 @@ pub fn show(
             ui.with_layout(egui::Layout::top_down(Align::Min), |ui| {
                 if ed.reading {
                     ed.focused = false;
-                    let r = markdown::render(ui, &note.text, style, scroll_to, ruled);
+                    ed.links.close();
+                    let r = markdown::render(ui, &note.text, style, scroll_to, ruled, &broken);
                     if let Some(line) = r.toggle_task {
                         checkpoint(ui.ctx(), id, &note.text, &ed.selection);
                         output.changed |= commands::toggle_task(&mut note.text, line);
@@ -528,6 +587,7 @@ pub fn show(
                         settings.system_fonts,
                         (needle, ed.find.open.then_some(ed.find.active)),
                         editing,
+                        (link_gen, &broken),
                     )
                 };
                 let rules = ruled.map(|page| (page, paper::reserve(ui)));
@@ -551,6 +611,31 @@ pub fn show(
                 if let Some(cursor) = r.cursor_range {
                     let range = cursor.as_sorted_char_range();
                     ed.selection = range.start.0..range.end.0;
+                }
+                match links.filter(|_| settings.link_suggestions && !ed.composing) {
+                    Some(links) if ed.focused => {
+                        let rows = settings.link_suggestion_rows.clamp(3, 15) as usize;
+                        ed.links.track(&note.text, &ed.selection, response.changed(), links, &note.rel, rows);
+                    }
+                    // A click on the list takes focus before the list sees it.
+                    Some(_) if ed.links.awaiting_click(ui) => {}
+                    _ => ed.links.close(),
+                }
+                if let Some(start) = ed.links.start() {
+                    let anchor = r
+                        .galley
+                        .pos_from_cursor(CCursor::new(start.saturating_sub(2)))
+                        .translate(r.galley_pos.to_vec2());
+                    if r.text_clip_rect.intersects(anchor) {
+                        ed.links.show(ui, anchor, settings);
+                    }
+                    // Escape closes the list instead of leaving the text.
+                    ui.memory_mut(|m| {
+                        m.set_focus_lock_filter(
+                            id,
+                            egui::EventFilter { tab: true, horizontal_arrows: true, vertical_arrows: true, escape: true },
+                        )
+                    });
                 }
                 if let Some(target) = scroll_to {
                     let rect = r
@@ -618,6 +703,9 @@ mod tests {
         editor: EditorState,
         settings: Settings,
         keymap: Keymap,
+        links: Option<(crate::notes::links::LinkIndex, crate::notes::store::NoteStore)>,
+        /// The last note the editor asked to create.
+        created: Option<String>,
         /// What the last frame painted.
         shapes: Vec<egui::epaint::ClippedShape>,
         /// Width of a panel beside the editor, like the heading outline.
@@ -641,6 +729,8 @@ mod tests {
                 editor: EditorState::default(),
                 settings: Settings::default(),
                 keymap: Keymap::default(),
+                links: None,
+                created: None,
                 shapes: Vec::new(),
                 side_panel: None,
             };
@@ -668,7 +758,11 @@ mod tests {
                         egui::Panel::right("side").resizable(false).exact_size(width).show(ui, |_| {});
                     }
                     let active = Active { window: true, note: true, ..Default::default() };
-                    show(ui, &mut self.note, &mut self.editor, &self.settings, &self.keymap, active, false);
+                    let links = self.links.as_ref().map(|(index, notes)| Links { index, notes });
+                    let out = show(ui, &mut self.note, &mut self.editor, &self.settings, &self.keymap, active, false, links);
+                    if out.create_note.is_some() {
+                        self.created = out.create_note;
+                    }
                 });
             });
             self.shapes = output.shapes;
@@ -773,6 +867,80 @@ mod tests {
         assert!(!h.editor.find.open);
         h.frame(vec![Event::Text("hiver".into())], Modifiers::NONE);
         assert_eq!(h.note.text, "🎵 ÉTÉ 学 hiver");
+    }
+
+    /// A notes folder with `files`, indexed, for link suggestions.
+    fn with_notes(h: &mut Harness, name: &str, files: &[(&str, &str)]) -> std::path::PathBuf {
+        let root = std::env::temp_dir().join(format!("magnetite-editor-links-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        for (rel, text) in files {
+            let path = root.join(rel);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, text).unwrap();
+        }
+        let mut notes = crate::notes::store::NoteStore::new(root.clone());
+        notes.scan();
+        let mut index = crate::notes::links::LinkIndex::default();
+        index.refresh(&notes, &Default::default(), None);
+        h.links = Some((index, notes));
+        root
+    }
+
+    #[test]
+    fn typing_brackets_suggests_notes_and_inserts_the_pick() {
+        // The note being edited is Math/Calculus.md.
+        let mut h = Harness::new("");
+        let root = with_notes(&mut h, "pick", &[
+            ("Math/Calculus.md", ""),
+            ("Math/Calculators.md", ""),
+            ("Physics/Calculus.md", "# Calculus\n## Limits\n"),
+        ]);
+        h.frame(vec![Event::Text("See [[calcul".into())], Modifiers::NONE);
+        assert_eq!(h.editor.links.start(), Some(6));
+        // A note beside this one comes first. Physics/Calculus shares this
+        // note's name, so its link names the folder.
+        h.key(Modifiers::NONE, Key::ArrowDown);
+        h.key(Modifiers::NONE, Key::Enter);
+        assert_eq!(h.note.text, "See [[Physics/Calculus]]");
+        assert_eq!(h.editor.selection, 24..24);
+        assert!(h.editor.links.start().is_none());
+        h.frame(vec![Event::Text(" ok".into())], Modifiers::NONE);
+        assert_eq!(h.note.text, "See [[Physics/Calculus]] ok");
+
+        // Headings of a note, then a missing note to create.
+        h.frame(vec![Event::Text(" [[Physics/Calculus#lim".into())], Modifiers::NONE);
+        h.key(Modifiers::NONE, Key::Tab);
+        assert!(h.note.text.ends_with(" [[Physics/Calculus#Limits]]"), "{}", h.note.text);
+        h.frame(vec![Event::Text(" [[Optics".into())], Modifiers::NONE);
+        assert!(h.created.is_none());
+        h.key(Modifiers::NONE, Key::Enter);
+        assert!(h.note.text.ends_with(" [[Optics]]"), "{}", h.note.text);
+        assert_eq!(h.created.as_deref(), Some("Optics"));
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn escape_closes_link_suggestions_without_leaving_the_text() {
+        let mut h = Harness::new("Intro\n");
+        let root = with_notes(&mut h, "escape", &[("Math/Calculus.md", "")]);
+        h.frame(vec![Event::Text("[[ca".into())], Modifiers::NONE);
+        assert!(h.editor.links.start().is_some());
+        h.key(Modifiers::NONE, Key::Escape);
+        assert!(h.editor.links.start().is_none());
+        assert!(h.editor.focused);
+        // Stays closed while typing in the same link; Enter is a new line.
+        h.frame(vec![Event::Text("l".into())], Modifiers::NONE);
+        assert!(h.editor.links.start().is_none());
+        h.key(Modifiers::NONE, Key::Enter);
+        assert_eq!(h.note.text, "Intro\n[[cal\n");
+        // Moving the caret into an existing link doesn't open the list.
+        h.key(Modifiers::NONE, Key::ArrowUp);
+        assert!(h.editor.links.start().is_none());
+        // Turned off in Settings: no list.
+        h.settings.link_suggestions = false;
+        h.frame(vec![Event::Text("[[c".into())], Modifiers::NONE);
+        assert!(h.editor.links.start().is_none());
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

@@ -551,6 +551,12 @@ impl AppState {
         }
         if self.open_note.as_ref().map(|n| n.saved_hash) != before || crate::notes::ui::rename_pending(self) {
             crate::notes::ui::follow_first_line(self);
+            // The new name can rewrite links in the note itself (a link that
+            // would now open the note it is in). Save those as well, before a
+            // caller replaces the open note.
+            if self.open_note.as_ref().is_some_and(|n| n.is_dirty()) {
+                return self.flush_note();
+            }
         }
         true
     }
