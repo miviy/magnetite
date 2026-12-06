@@ -1,0 +1,2156 @@
+//! The model behind formatted editing.
+//!
+//! A note is read into blocks: lines of text, tables, code, images and
+//! dividers. Each editable part of a block (a line's contents, a table cell,
+//! a code block's body) is a *field* with visible text and styles, and every
+//! visible character remembers the Markdown bytes it came from.
+//!
+//! The Markdown stays the only copy of the note. An edit first tries the
+//! smallest change to the user's own source; each candidate is parsed back
+//! and kept only when it shows exactly what the editor expects. Otherwise the
+//! field is written out again from its visible text and styles. Typed
+//! characters are never dropped: if nothing matches, the plain splice wins.
+use super::{
+    classify, fence_depth, fenced_line, inline,
+    reading::{decode_pipes, escaped_at, separator_row, table_cells},
+    Block, Face, Ink, List, Span, Style,
+};
+use eframe::egui::TextFormat;
+use std::{borrow::Cow, ops::Range, rc::Rc};
+
+pub(crate) const BOLD: u8 = 1;
+pub(crate) const ITALIC: u8 = 1 << 1;
+pub(crate) const STRIKE: u8 = 1 << 2;
+pub(crate) const MARK: u8 = 1 << 3;
+pub(crate) const CODE: u8 = 1 << 4;
+const EMPHASIS: u8 = BOLD | ITALIC | STRIKE | MARK;
+
+// ---------------------------------------------------------------------------
+// Visible text and styles
+// ---------------------------------------------------------------------------
+
+/// What a run of visible text links to.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum Link {
+    /// `[label](destination)`.
+    Url(String),
+    /// `<https://…>`: the address is the text.
+    Auto,
+    /// A web address written as plain text.
+    Bare,
+    /// `[[target]]` (`None`: the text is the target) or `[[target|label]]`.
+    Wiki(Option<String>),
+    /// `![description](destination)`.
+    Image(String),
+}
+
+impl Link {
+    /// What following the link opens, given its visible text.
+    pub(crate) fn target<'a>(&'a self, text: &'a str) -> &'a str {
+        match self {
+            Link::Url(d) | Link::Image(d) => d,
+            Link::Wiki(Some(t)) => t,
+            Link::Auto | Link::Bare | Link::Wiki(None) => text,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Attr {
+    pub marks: u8,
+    pub link: Option<Rc<Link>>,
+}
+
+impl Attr {
+    pub(crate) fn has(&self, mark: u8) -> bool {
+        self.marks & mark != 0
+    }
+
+    /// What must match for two characters to look the same. Emphasis on a
+    /// space can't always be written (`**bold **` doesn't close), and a bare
+    /// web address follows from its text.
+    fn key(&self, c: char) -> (u8, Option<&Link>) {
+        let marks = if c.is_whitespace() { self.marks & CODE } else { self.marks };
+        (marks, self.link.as_deref().filter(|l| **l != Link::Bare))
+    }
+}
+
+/// Visible text with one set of styles per character.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct Content {
+    pub text: String,
+    pub attr: Vec<Attr>,
+}
+
+impl Content {
+    #[cfg(test)]
+    pub(crate) fn plain(text: &str) -> Self {
+        Self { text: text.to_owned(), attr: vec![Attr::default(); text.chars().count()] }
+    }
+
+    pub(crate) fn len(&self) -> usize {
+        self.attr.len()
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.attr.is_empty()
+    }
+
+    /// Byte offset of character `i` in `text`.
+    pub(crate) fn byte(&self, i: usize) -> usize {
+        byte_of(&self.text, i)
+    }
+
+    pub(crate) fn splice(&mut self, r: Range<usize>, s: &str, attr: &Attr) {
+        let r = r.start.min(self.len())..r.end.min(self.len());
+        let bytes = self.byte(r.start)..self.byte(r.end);
+        self.text.replace_range(bytes, s);
+        self.attr.splice(r, std::iter::repeat_n(attr.clone(), s.chars().count()));
+    }
+
+    pub(crate) fn slice(&self, r: Range<usize>) -> Content {
+        let r = r.start.min(self.len())..r.end.min(self.len());
+        Content { text: self.text[self.byte(r.start)..self.byte(r.end)].to_owned(), attr: self.attr[r].to_vec() }
+    }
+
+    pub(crate) fn append(&mut self, other: &Content) {
+        self.text.push_str(&other.text);
+        self.attr.extend_from_slice(&other.attr);
+    }
+
+    /// The styles text typed at boundary `i` takes: those of the character
+    /// before it. Links and code continue only inside themselves, so typing
+    /// at either edge of a link or code span writes ordinary text.
+    pub(crate) fn inherit(&self, i: usize) -> Attr {
+        let n = self.len();
+        if n == 0 {
+            return Attr::default();
+        }
+        let base = if i > 0 { &self.attr[i - 1] } else { &self.attr[0] };
+        let mut attr = Attr { marks: base.marks & EMPHASIS, link: None };
+        if i > 0 && i < n {
+            let (l, r) = (&self.attr[i - 1], &self.attr[i]);
+            if l.marks & r.marks & CODE != 0 {
+                attr.marks |= CODE;
+            }
+            if l.link.is_some() && l.link == r.link {
+                attr.link.clone_from(&l.link);
+            }
+        }
+        attr
+    }
+
+    /// Whether every visible (non-space) character in `r` has `mark`.
+    pub(crate) fn all_have(&self, r: Range<usize>, mark: u8) -> bool {
+        let mut any = false;
+        for (c, a) in self.text.chars().zip(&self.attr).skip(r.start).take(r.len()) {
+            if !c.is_whitespace() {
+                any = true;
+                if !a.has(mark) {
+                    return false;
+                }
+            }
+        }
+        any
+    }
+
+    /// The form Markdown can express: a link label has one style, and no
+    /// code inside it.
+    pub(crate) fn normalized(mut self) -> Content {
+        let mut i = 0;
+        while i < self.attr.len() {
+            let Some(link) = self.attr[i].link.clone() else {
+                i += 1;
+                continue;
+            };
+            let marks = self.attr[i].marks & EMPHASIS;
+            while i < self.attr.len() && self.attr[i].link.as_ref() == Some(&link) {
+                self.attr[i].marks = marks;
+                i += 1;
+            }
+        }
+        self
+    }
+
+    /// Looks the same as `other`.
+    pub(crate) fn same(&self, other: &Content) -> bool {
+        self.text == other.text
+            && self.attr.len() == other.attr.len()
+            && self.text.chars().zip(self.attr.iter().zip(&other.attr)).all(|(c, (a, b))| a.key(c) == b.key(c))
+    }
+
+    /// Whether any character has a style or link.
+    pub(crate) fn styled(&self) -> bool {
+        self.attr.iter().any(|a| a.marks != 0 || a.link.is_some())
+    }
+}
+
+pub(crate) fn byte_of(text: &str, i: usize) -> usize {
+    text.char_indices().nth(i).map_or(text.len(), |(b, _)| b)
+}
+
+/// A field's visible content and where each character came from.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct Rich {
+    pub content: Content,
+    /// Source byte range of each visible character, relative to the field.
+    pub src: Vec<Range<usize>>,
+    /// Source byte ranges of hidden markup, in order.
+    hidden: Vec<Range<usize>>,
+    /// Links with an empty label: markup that shows nothing.
+    empty_links: usize,
+    /// Length of the field's source.
+    len: usize,
+}
+
+impl Rich {
+    /// A field whose text is its own source (code).
+    pub(crate) fn literal(s: &str) -> Self {
+        let mut r = Rich { len: s.len(), ..Default::default() };
+        for (i, c) in s.char_indices() {
+            r.push(c, i..i + c.len_utf8(), Attr::default());
+        }
+        r
+    }
+
+    fn push(&mut self, c: char, src: Range<usize>, attr: Attr) {
+        self.content.text.push(c);
+        self.content.attr.push(attr);
+        self.src.push(src);
+    }
+
+    pub(crate) fn len(&self) -> usize {
+        self.src.len()
+    }
+
+    /// Source offsets where text inserted at visible boundary `i` may go,
+    /// from just after the previous character to just before the next one.
+    fn gap(&self, i: usize) -> Vec<usize> {
+        let i = i.min(self.len());
+        let lo = if i == 0 { 0 } else { self.src[i - 1].end };
+        let hi = if i == self.len() { self.len } else { self.src[i].start };
+        let mut points = vec![lo];
+        points.extend(self.hidden.iter().filter(|h| h.start >= lo && h.end <= hi).map(|h| h.end));
+        points.push(hi);
+        points.dedup();
+        points
+    }
+
+    /// Source byte span of visible characters `r` (`r` non-empty).
+    fn span(&self, r: &Range<usize>) -> Range<usize> {
+        self.src[r.start].start..self.src[r.end - 1].end
+    }
+
+    /// The source byte offset for caret position `i`.
+    pub(crate) fn source_at(&self, i: usize) -> usize {
+        if i == 0 {
+            0
+        } else {
+            self.src.get(i - 1).map_or(self.len, |r| r.end)
+        }
+    }
+
+    /// The caret position for source byte offset `at`.
+    pub(crate) fn visible_at(&self, at: usize) -> usize {
+        self.src.partition_point(|r| r.end <= at)
+    }
+
+    /// Hidden markup right before `at` / right after `at`.
+    fn hidden_ending_at(&self, at: usize) -> Option<usize> {
+        let mut start = None;
+        let mut pos = at;
+        while let Some(h) = self.hidden.iter().rev().find(|h| h.end == pos && h.start < pos) {
+            start = Some(h.start);
+            pos = h.start;
+        }
+        start
+    }
+
+    fn hidden_starting_at(&self, at: usize) -> Option<usize> {
+        let mut end = None;
+        let mut pos = at;
+        while let Some(h) = self.hidden.iter().find(|h| h.start == pos && h.end > pos) {
+            end = Some(h.end);
+            pos = h.end;
+        }
+        end
+    }
+}
+
+/// Read one field of inline Markdown, using the same rules as reading view.
+pub(crate) fn parse_inline(s: &str) -> Rich {
+    let base = s.as_ptr() as usize;
+    let mut r = Rich { len: s.len(), ..Default::default() };
+    let mut last_marker: Option<Range<usize>> = None;
+    let mut image: Option<usize> = None;
+    inline(s, |span| {
+        let at = span.text.as_ptr() as usize - base;
+        let end = at + span.text.len();
+        let before = last_marker.as_ref().filter(|m| m.end == at).map(|m| &s[m.clone()]);
+        let f = span.face;
+        let mark = |on: bool, bit: u8| if on { bit } else { 0 };
+        let marks = mark(f.bold, BOLD)
+            | mark(f.italic, ITALIC)
+            | mark(f.strike, STRIKE)
+            | mark(f.highlight, MARK)
+            | mark(f.code, CODE);
+        match span.ink {
+            Ink::Marker => {
+                if let Some(first) = image.take() {
+                    if let Some(dest) = span.text.strip_prefix("](").and_then(|t| t.strip_suffix(')')) {
+                        let link = Some(Rc::new(Link::Image(dest.to_owned())));
+                        if first == r.content.len() {
+                            r.empty_links += 1;
+                        }
+                        for a in &mut r.content.attr[first..] {
+                            a.link.clone_from(&link);
+                            a.marks &= !CODE;
+                        }
+                    }
+                }
+                r.hidden.push(at..end);
+                last_marker = Some(at..end);
+                return;
+            }
+            Ink::Link(dest) => {
+                let kind = match before {
+                    Some("[[") => Link::Wiki(None),
+                    Some(m) if m.ends_with('|') => Link::Wiki(Some(dest.to_owned())),
+                    Some("[") => Link::Url(dest.to_owned()),
+                    Some("<") => Link::Auto,
+                    _ => Link::Bare,
+                };
+                if span.text.is_empty() {
+                    r.empty_links += 1;
+                }
+                let attr = Attr { marks: marks & !CODE, link: Some(Rc::new(kind)) };
+                // A label keeps its backslash escapes in the source.
+                let mut chars = span.text.char_indices().peekable();
+                while let Some((i, c)) = chars.next() {
+                    if c == '\\' {
+                        if let Some(&(j, next)) = chars.peek().filter(|(_, n)| n.is_ascii_punctuation()) {
+                            chars.next();
+                            r.push(next, at + i..at + j + next.len_utf8(), attr.clone());
+                            continue;
+                        }
+                    }
+                    r.push(c, at + i..at + i + c.len_utf8(), attr.clone());
+                }
+            }
+            Ink::Code | Ink::Body => {
+                if span.ink == Ink::Code && before == Some("![") {
+                    image = Some(r.content.len());
+                }
+                let mut start = at;
+                if span.ink == Ink::Body && before == Some("\\") {
+                    // The escaped character owns its backslash.
+                    r.hidden.pop();
+                    start = at - 1;
+                }
+                let attr = Attr { marks, link: None };
+                for (i, c) in span.text.char_indices() {
+                    let from = if i == 0 { start } else { at + i };
+                    r.push(c, from..at + i + c.len_utf8(), attr.clone());
+                }
+            }
+        }
+        last_marker = None;
+    });
+    r
+}
+
+impl Style {
+    /// The text format for a character with `attr` in a block of `kind`.
+    pub(crate) fn rich_format(&self, kind: Block, attr: &Attr) -> TextFormat {
+        let image = matches!(attr.link.as_deref(), Some(Link::Image(_)));
+        let face = Face {
+            bold: attr.has(BOLD),
+            italic: attr.has(ITALIC),
+            strike: attr.has(STRIKE),
+            highlight: attr.has(MARK),
+            code: attr.has(CODE) || image,
+        };
+        let ink = if image || attr.has(CODE) {
+            Ink::Code
+        } else if attr.link.is_some() {
+            Ink::Link("")
+        } else {
+            Ink::Body
+        };
+        self.format(kind, Span { text: "", ink, face })
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Writing Markdown
+// ---------------------------------------------------------------------------
+
+/// Escape characters that would otherwise start Markdown.
+pub(crate) fn escape_text(s: &str) -> String {
+    let chars: Vec<char> = s.chars().collect();
+    let mut out = String::with_capacity(s.len() + 4);
+    for (i, &c) in chars.iter().enumerate() {
+        let next = chars.get(i + 1).copied();
+        let prev = i.checked_sub(1).map(|p| chars[p]);
+        let escape = match c {
+            '\\' | '*' | '_' | '`' | '[' | ']' => true,
+            '~' | '=' => next == Some(c) || prev == Some(c),
+            '<' => chars[i + 1..].starts_with(&['h', 't', 't', 'p']),
+            _ => false,
+        };
+        if escape {
+            out.push('\\');
+        }
+        out.push(c);
+    }
+    out
+}
+
+/// One unit of output: a character, a code span or a link.
+enum Atom {
+    Char(usize),
+    Code(Range<usize>),
+    Link(Range<usize>),
+}
+
+/// Markdown that reads back as `c`: emphasis nests properly and opens and
+/// closes next to visible characters, as the reading rules require.
+pub(crate) fn markdown(c: &Content) -> String {
+    let chars: Vec<char> = c.text.chars().collect();
+    let n = chars.len();
+    let mut atoms = Vec::new();
+    let mut i = 0;
+    while i < n {
+        let a = &c.attr[i];
+        let mut j = i + 1;
+        if a.link.is_some() {
+            while j < n && c.attr[j].link == a.link {
+                j += 1;
+            }
+            atoms.push(Atom::Link(i..j));
+        } else if a.has(CODE) {
+            while j < n && c.attr[j].link.is_none() && c.attr[j].marks == a.marks {
+                j += 1;
+            }
+            atoms.push(Atom::Code(i..j));
+        } else {
+            atoms.push(Atom::Char(i));
+        }
+        i = j;
+    }
+    // Emphasis per atom; a space takes only what continues on both sides.
+    let first = |atom: &Atom| match atom {
+        Atom::Char(i) => *i,
+        Atom::Code(r) | Atom::Link(r) => r.start,
+    };
+    let is_space = |atom: &Atom| matches!(atom, Atom::Char(i) if chars[*i].is_whitespace());
+    let own: Vec<u8> = atoms.iter().map(|a| c.attr[first(a)].marks & EMPHASIS).collect();
+    let mut emphasis = own.clone();
+    for k in 0..atoms.len() {
+        if is_space(&atoms[k]) {
+            let before = (0..k).rev().find(|&p| !is_space(&atoms[p])).map_or(0, |p| own[p]);
+            let after = (k + 1..atoms.len()).find(|&p| !is_space(&atoms[p])).map_or(0, |p| own[p]);
+            emphasis[k] = before & after;
+        }
+    }
+    let mut out = String::with_capacity(c.text.len() + 8);
+    // Open marks with the delimiter each one was opened with.
+    let mut open: Vec<(u8, &'static str)> = Vec::new();
+    for (k, atom) in atoms.iter().enumerate() {
+        let want = emphasis[k];
+        close_to(&mut out, &mut open, want);
+        let mut new = want & !open.iter().fold(0, |acc, (m, _)| acc | m);
+        if new & (BOLD | ITALIC) == BOLD | ITALIC && !out.ends_with('*') {
+            // Bold italic opens as one `***` run, as people write it.
+            out.push_str("***");
+            open.push((BOLD | ITALIC, "***"));
+            new &= !(BOLD | ITALIC);
+        }
+        for m in [BOLD, ITALIC, STRIKE, MARK] {
+            if new & m != 0 {
+                open_mark(&mut out, &mut open, m);
+            }
+        }
+        match atom {
+            Atom::Char(i) => {
+                let ch = chars[*i];
+                let prev = i.checked_sub(1).map(|p| chars[p]);
+                let next = chars.get(i + 1).copied();
+                let escape = match ch {
+                    '\\' | '*' | '_' | '`' | '[' | ']' => true,
+                    '~' | '=' => next == Some(ch) || prev == Some(ch),
+                    '<' => chars[i + 1..].starts_with(&['h', 't', 't', 'p']),
+                    _ => false,
+                };
+                if escape {
+                    out.push('\\');
+                }
+                out.push(ch);
+            }
+            Atom::Code(r) => {
+                let code: String = chars[r.clone()].iter().collect();
+                let mut longest = 0;
+                let mut run = 0;
+                for ch in code.chars() {
+                    run = if ch == '`' { run + 1 } else { 0 };
+                    longest = longest.max(run);
+                }
+                let fence = "`".repeat(longest + 1);
+                out.push_str(&fence);
+                out.push_str(&code);
+                out.push_str(&fence);
+            }
+            Atom::Link(r) => {
+                let text: String = chars[r.clone()].iter().collect();
+                match c.attr.get(r.start).and_then(|a| a.link.as_deref()) {
+                    // A link atom is always a link run; written as text if not.
+                    None => out.push_str(&text),
+                    Some(Link::Url(dest)) => {
+                        out.push('[');
+                        for ch in text.chars() {
+                            if matches!(ch, '[' | ']' | '\\') {
+                                out.push('\\');
+                            }
+                            out.push(ch);
+                        }
+                        out.push_str("](");
+                        out.push_str(dest);
+                        out.push(')');
+                    }
+                    Some(Link::Image(dest)) => {
+                        out.push_str("![");
+                        out.push_str(&text);
+                        out.push_str("](");
+                        out.push_str(dest);
+                        out.push(')');
+                    }
+                    Some(Link::Auto) => {
+                        out.push('<');
+                        out.push_str(&text);
+                        out.push('>');
+                    }
+                    Some(Link::Bare) => out.push_str(&text),
+                    Some(Link::Wiki(None)) => {
+                        out.push_str("[[");
+                        out.push_str(&text);
+                        out.push_str("]]");
+                    }
+                    Some(Link::Wiki(Some(target))) => {
+                        out.push_str("[[");
+                        out.push_str(target);
+                        out.push('|');
+                        out.push_str(&text);
+                        out.push_str("]]");
+                    }
+                }
+            }
+        }
+    }
+    close_to(&mut out, &mut open, 0);
+    out
+}
+
+/// Close open marks until only those in `keep` remain, innermost first, and
+/// reopen any wanted mark that had to close on the way (a `***` run closes
+/// as a whole).
+fn close_to(out: &mut String, open: &mut Vec<(u8, &'static str)>, keep: u8) {
+    let Some(lowest) = open.iter().position(|(m, _)| m & !keep != 0) else { return };
+    let reopen = open[lowest..].iter().fold(0, |acc, (m, _)| acc | m) & keep;
+    for (_, delim) in open.drain(lowest..).rev() {
+        out.push_str(delim);
+    }
+    for m in [BOLD, ITALIC, STRIKE, MARK] {
+        if reopen & m != 0 {
+            open_mark(out, open, m);
+        }
+    }
+}
+
+/// Open `mark`. Bold and italic right after another `*` use underscores, so
+/// two openings never merge into one `***` run.
+fn open_mark(out: &mut String, open: &mut Vec<(u8, &'static str)>, mark: u8) {
+    let after_star = out.ends_with('*');
+    let delim = match mark {
+        BOLD if after_star => "__",
+        BOLD => "**",
+        ITALIC if after_star => "_",
+        ITALIC => "*",
+        STRIKE => "~~",
+        _ => "==",
+    };
+    out.push_str(delim);
+    open.push((mark, delim));
+}
+
+/// Escape a line's first character when it would start a heading, list,
+/// quote, divider, table or code fence.
+fn escape_line_start(s: &str) -> Cow<'_, str> {
+    let body = s.trim_start_matches([' ', '\t']);
+    let at = s.len() - body.len();
+    let digits = body.bytes().take_while(u8::is_ascii_digit).count();
+    let insert = if digits > 0 && matches!(body.as_bytes().get(digits), Some(b'.' | b')')) {
+        Some(at + digits)
+    } else if matches!(body.as_bytes().first(), Some(b'#' | b'>' | b'-' | b'+' | b'*' | b'|' | b'`' | b'~' | b'=' | b'_')) {
+        Some(at)
+    } else {
+        None
+    };
+    match insert {
+        Some(i) => Cow::Owned(format!("{}\\{}", &s[..i], &s[i..])),
+        None => Cow::Borrowed(s),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Lines
+// ---------------------------------------------------------------------------
+
+/// How a line of text looks: its heading level and list marker.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct LineStyle {
+    pub heading: u8,
+    pub list: Option<List>,
+    pub checked: bool,
+    /// Leading spaces before a list marker (nesting).
+    pub indent: usize,
+}
+
+/// A line split into its hidden prefix (`## `, `- [ ] `), its editable
+/// contents, and a hidden suffix (a heading's closing hashes).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct LineParts {
+    pub style: LineStyle,
+    pub content: Range<usize>,
+}
+
+pub(crate) fn parse_line(line: &str) -> LineParts {
+    let b = classify(line);
+    let para = super::paragraph_style(line);
+    let mut style = LineStyle { list: b.kind.list(), checked: matches!(b.kind, Block::Item(_, true)), ..Default::default() };
+    let mut start = match b.kind {
+        Block::Item(..) => b.indent + b.prefix,
+        _ => 0,
+    };
+    let mut end = line.len();
+    if let Block::Heading(n) = para.kind {
+        style.heading = n;
+        start = para.indent + para.prefix;
+        let t = line[start..].trim_end();
+        let before = t.trim_end_matches('#');
+        if before.len() < t.len() && (before.is_empty() || before.ends_with(char::is_whitespace)) {
+            end = start + before.trim_end().len();
+        }
+    }
+    if style.heading > 0 || style.list.is_some() {
+        style.indent = b.indent;
+        // Spaces after a marker don't show.
+        let body = &line[start..end];
+        start += body.len() - body.trim_start().len();
+    }
+    LineParts { style, content: start..end }
+}
+
+/// The marker that gives a line `style` (nothing for plain text).
+fn line_prefix(style: LineStyle, number: usize) -> String {
+    let mut s = " ".repeat(style.indent);
+    match style.list {
+        Some(List::Bullet) => s.push_str("- "),
+        Some(List::Number) => s.push_str(&format!("{number}. ")),
+        Some(List::Task) => s.push_str(if style.checked { "- [x] " } else { "- [ ] " }),
+        Some(List::Quote) => s.push_str("> "),
+        None => s.clear(),
+    }
+    if style.heading > 0 {
+        s.push_str(&"#".repeat(usize::from(style.heading.min(6))));
+        s.push(' ');
+    }
+    s
+}
+
+/// A plain line that holds only an image: shown as the picture.
+pub(crate) fn standalone_image(line: &str) -> Option<Image> {
+    let t = line.trim();
+    if let Some(inner) = t.strip_prefix("![[").and_then(|x| x.strip_suffix("]]")) {
+        if inner.trim().is_empty() || inner.contains("]]") || inner.contains("[[") {
+            return None;
+        }
+        let (dest, alt) = inner.split_once('|').unwrap_or((inner, ""));
+        return Some(Image { alt: alt.trim().to_owned(), dest: dest.trim().to_owned(), embed: true });
+    }
+    if !t.starts_with("![") || !t.ends_with(')') {
+        return None;
+    }
+    let mut parts: Vec<(Ink<'_>, &str)> = Vec::new();
+    inline(t, |s| parts.push((s.ink, s.text)));
+    let [(Ink::Marker, "!["), (Ink::Code, alt), (Ink::Marker, close)] = parts.as_slice() else {
+        return None;
+    };
+    let dest = close.strip_prefix("](")?.strip_suffix(')')?.trim();
+    // `<an address with spaces>`, and an optional title after the address:
+    // ![x](a.png "Title").
+    let dest = match dest.strip_prefix('<').and_then(|d| d.split_once('>')) {
+        Some((inside, _)) => inside,
+        None => match dest.find(char::is_whitespace) {
+            Some(i) if dest[i..].trim_start().starts_with(['"', '\'', '(']) => &dest[..i],
+            _ => dest,
+        },
+    };
+    Some(Image { alt: (*alt).to_owned(), dest: dest.to_owned(), embed: false })
+}
+
+/// Whether `line` would be read as `style` with `want` as its contents and
+/// change nothing else about the note's structure.
+fn line_reads_as(line: &str, style: LineStyle, want: &Content, empty_links: usize) -> bool {
+    if super::is_fence_line(line) || standalone_image(line).is_some() {
+        return false;
+    }
+    if matches!(classify(line).kind, Block::Rule | Block::Table) {
+        return false;
+    }
+    let parts = parse_line(line);
+    if parts.style != style {
+        return false;
+    }
+    let rich = parse_inline(&line[parts.content]);
+    rich.empty_links <= empty_links && rich.content.same(want)
+}
+
+// ---------------------------------------------------------------------------
+// Tables
+// ---------------------------------------------------------------------------
+
+/// Raw cells of a table row (byte ranges in `line`), split like reading view.
+pub(crate) fn cell_spans(line: &str) -> Vec<Range<usize>> {
+    let lead = line.len() - line.trim_start().len();
+    let trimmed = line.trim();
+    let mut start = lead;
+    let mut end = lead + trimmed.len();
+    if trimmed.starts_with('|') {
+        start += 1;
+    }
+    let row = &line[start..end];
+    if row.ends_with('|') && !escaped_at(row, row.len() - 1) {
+        end -= 1;
+    }
+    let mut cells = Vec::new();
+    let mut from = start;
+    let mut escaped = false;
+    for (i, ch) in line[start..end].char_indices() {
+        if ch == '|' && !escaped {
+            cells.push(from..start + i);
+            from = start + i + 1;
+        }
+        escaped = ch == '\\' && !escaped;
+    }
+    cells.push(from..end);
+    cells
+}
+
+/// The editable part of a raw cell: without leading spaces and one space of
+/// padding at the end (so a space typed at the end of a cell stays).
+fn cell_content(line: &str, raw: Range<usize>) -> Range<usize> {
+    let s = &line[raw.clone()];
+    if s.trim().is_empty() {
+        let at = raw.start + s.len().min(1);
+        return at..at;
+    }
+    let start = raw.start + (s.len() - s.trim_start().len());
+    let end = raw.end - usize::from(s.ends_with(' '));
+    start..end.max(start)
+}
+
+/// A cell's Markdown inside a row: every pipe escaped.
+fn encode_cell(s: &str) -> String {
+    s.replace('|', "\\|")
+}
+
+fn has_end_pipe(line: &str) -> bool {
+    let t = line.trim();
+    t.len() > 1 && t.ends_with('|') && !escaped_at(t, t.len() - 1)
+}
+
+/// `line` rebuilt from its raw cells after `edit` changes them.
+fn rebuild_row(line: &str, edit: impl FnOnce(&mut Vec<String>)) -> String {
+    let indent = &line[..line.len() - line.trim_start().len()];
+    let end_pipe = has_end_pipe(line);
+    let mut cells: Vec<String> = cell_spans(line).into_iter().map(|r| line[r].to_owned()).collect();
+    edit(&mut cells);
+    let mut out = format!("{indent}|{}", cells.join("|"));
+    if end_pipe || cells.len() == 1 {
+        out.push('|');
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// The document
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Image {
+    pub alt: String,
+    pub dest: String,
+    /// Written `![[file]]`.
+    pub embed: bool,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct Code {
+    /// The code between the fences (without the last line break).
+    pub body: Range<usize>,
+    /// Whether any line lies between the fences.
+    pub has_lines: bool,
+    pub lang: String,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct Row {
+    /// The row's line, without its line break.
+    pub line: Range<usize>,
+    /// Editable content of each cell (absolute byte ranges).
+    pub cells: Vec<Range<usize>>,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct Table {
+    /// The header first, then the body rows.
+    pub rows: Vec<Row>,
+    pub cols: usize,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) enum Kind {
+    Text(LineParts),
+    Rule,
+    Image(Image),
+    Code(Code),
+    /// Shown and edited as its Markdown source (code inside a quote).
+    Raw,
+    Table(Table),
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct Blk {
+    /// The block's lines, without the last line break.
+    pub range: Range<usize>,
+    pub kind: Kind,
+}
+
+/// An editable part of a block: `row` and `col` pick a table cell.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub(crate) struct FieldKey {
+    pub block: usize,
+    pub row: usize,
+    pub col: usize,
+}
+
+impl FieldKey {
+    pub(crate) fn body(block: usize) -> Self {
+        Self { block, row: 0, col: 0 }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum FieldKind {
+    /// A line's contents.
+    Line,
+    /// A table cell.
+    Cell,
+    /// Text that is its own source: code.
+    Literal,
+}
+
+pub(crate) struct Doc {
+    pub src: String,
+    pub blocks: Vec<Blk>,
+    /// The note's line break.
+    pub newline: &'static str,
+}
+
+impl Default for Doc {
+    fn default() -> Self {
+        Doc::parse("")
+    }
+}
+
+impl Doc {
+    pub(crate) fn parse(text: &str) -> Doc {
+        let mut lines: Vec<Range<usize>> = Vec::new();
+        let mut at = 0;
+        for raw in text.split_inclusive('\n') {
+            let line = raw.trim_end_matches(['\r', '\n']);
+            lines.push(at..at + line.len());
+            at += raw.len();
+        }
+        let newline = if text.contains("\r\n") { "\r\n" } else { "\n" };
+        let mut blocks = Vec::new();
+        let mut fence = None;
+        let mut i = 0;
+        while i < lines.len() {
+            let line = &text[lines[i].clone()];
+            if fenced_line(line, &mut fence) {
+                // Mirrors reading view: the block runs to its closing fence,
+                // or until the quote it was opened in ends.
+                let depth = fence_depth(fence);
+                let mut j = i + 1;
+                let mut closed = false;
+                while j < lines.len() {
+                    let next = &text[lines[j].clone()];
+                    if depth > 0 && super::quote_prefix(next).0 < depth {
+                        break;
+                    }
+                    let mut after = fence;
+                    fenced_line(next, &mut after);
+                    fence = after;
+                    j += 1;
+                    if fence.is_none() {
+                        closed = true;
+                        break;
+                    }
+                }
+                let range = lines[i].start..lines[j - 1].end;
+                let kind = if depth > 0 {
+                    Kind::Raw
+                } else {
+                    let body_end = if closed { j - 1 } else { j };
+                    let has_lines = body_end > i + 1;
+                    let body = if has_lines {
+                        lines[i + 1].start..lines[body_end - 1].end
+                    } else {
+                        let at = lines.get(i + 1).map_or(text.len(), |l| l.start);
+                        at..at
+                    };
+                    let lang = line.trim_start().trim_start_matches(['`', '~']).trim().to_owned();
+                    Kind::Code(Code { body, has_lines, lang })
+                };
+                blocks.push(Blk { range, kind });
+                i = j;
+                continue;
+            }
+            let b = classify(line);
+            match b.kind {
+                Block::Rule => {
+                    blocks.push(Blk { range: lines[i].clone(), kind: Kind::Rule });
+                    i += 1;
+                    continue;
+                }
+                Block::Table => {
+                    let header = table_cells(line).count();
+                    let is_table = lines.get(i + 1).is_some_and(|l| {
+                        let s = &text[l.clone()];
+                        s.contains('|') && separator_row(s) && table_cells(s).count() == header
+                    });
+                    if is_table {
+                        let row = |l: &Range<usize>| {
+                            let s = &text[l.clone()];
+                            let cells = cell_spans(s)
+                                .into_iter()
+                                .map(|raw| {
+                                    let c = cell_content(s, raw);
+                                    l.start + c.start..l.start + c.end
+                                })
+                                .collect();
+                            Row { line: l.clone(), cells }
+                        };
+                        let mut rows = vec![row(&lines[i])];
+                        let mut j = i + 2;
+                        while j < lines.len() && text[lines[j].clone()].trim_start().starts_with('|') {
+                            rows.push(row(&lines[j]));
+                            j += 1;
+                        }
+                        blocks.push(Blk {
+                            range: lines[i].start..lines[j - 1].end,
+                            kind: Kind::Table(Table { rows, cols: header }),
+                        });
+                        i = j;
+                        continue;
+                    }
+                }
+                Block::Plain => {
+                    if let Some(image) = standalone_image(line) {
+                        blocks.push(Blk { range: lines[i].clone(), kind: Kind::Image(image) });
+                        i += 1;
+                        continue;
+                    }
+                }
+                _ => {}
+            }
+            let mut parts = parse_line(line);
+            parts.content = lines[i].start + parts.content.start..lines[i].start + parts.content.end;
+            blocks.push(Blk { range: lines[i].clone(), kind: Kind::Text(parts) });
+            i += 1;
+        }
+        // The empty line after a final line break, as in a text editor.
+        if text.is_empty() || text.ends_with('\n') {
+            blocks.push(Blk {
+                range: text.len()..text.len(),
+                kind: Kind::Text(LineParts { style: LineStyle::default(), content: text.len()..text.len() }),
+            });
+        }
+        Doc { src: text.to_owned(), blocks, newline }
+    }
+
+    /// The byte range just after a block, including its line break.
+    fn end_with_break(&self, block: usize) -> usize {
+        let end = self.blocks[block].range.end;
+        if self.src[end..].starts_with("\r\n") {
+            end + 2
+        } else if self.src[end..].starts_with('\n') {
+            end + 1
+        } else {
+            end
+        }
+    }
+
+    pub(crate) fn field_kind(&self, key: FieldKey) -> Option<FieldKind> {
+        match &self.blocks.get(key.block)?.kind {
+            Kind::Text(_) if key.row == 0 && key.col == 0 => Some(FieldKind::Line),
+            Kind::Code(_) | Kind::Raw if key.row == 0 && key.col == 0 => Some(FieldKind::Literal),
+            Kind::Table(t) if key.row < t.rows.len() && key.col < t.cols => Some(FieldKind::Cell),
+            _ => None,
+        }
+    }
+
+    /// The byte range a field's source occupies (for a missing cell, an
+    /// empty range at the end of its row).
+    pub(crate) fn field_range(&self, key: FieldKey) -> Option<Range<usize>> {
+        let b = self.blocks.get(key.block)?;
+        match &b.kind {
+            Kind::Text(p) => Some(p.content.clone()),
+            Kind::Code(c) => Some(c.body.clone()),
+            Kind::Raw => Some(b.range.clone()),
+            Kind::Table(t) => {
+                let row = t.rows.get(key.row)?;
+                Some(row.cells.get(key.col).cloned().unwrap_or(row.line.end..row.line.end))
+            }
+            Kind::Rule | Kind::Image(_) => None,
+        }
+    }
+
+    /// A field's Markdown (a cell's with its escaped pipes decoded).
+    pub(crate) fn field_source(&self, key: FieldKey) -> Cow<'_, str> {
+        let Some(range) = self.field_range(key) else { return Cow::Borrowed("") };
+        let s = &self.src[range];
+        match self.field_kind(key) {
+            Some(FieldKind::Cell) => decode_pipes(s),
+            _ => Cow::Borrowed(s),
+        }
+    }
+
+    /// The visible content of a field.
+    pub(crate) fn rich(&self, key: FieldKey) -> Rich {
+        let source = self.field_source(key);
+        match self.field_kind(key) {
+            Some(FieldKind::Literal) => Rich::literal(&source),
+            Some(_) => parse_inline(&source),
+            None => Rich::default(),
+        }
+    }
+
+    /// The whole note with a field's source replaced by `new` (a cell's
+    /// pipes get escaped).
+    pub(crate) fn replace_field(&self, key: FieldKey, new: &str) -> String {
+        let Some(range) = self.field_range(key) else { return self.src.clone() };
+        let b = &self.blocks[key.block];
+        let mut out = String::with_capacity(self.src.len() + new.len() + 8);
+        match &b.kind {
+            Kind::Table(t) => {
+                let row = &t.rows[key.row];
+                let line = &self.src[row.line.clone()];
+                let encoded = encode_cell(new);
+                let new_line = if key.col < row.cells.len() {
+                    let rel = range.start - row.line.start..range.end - row.line.start;
+                    // A space at the end of the text needs padding after it,
+                    // or it would read as the padding itself.
+                    let pad = if encoded.ends_with(' ') && !line[rel.end..].starts_with(' ') { " " } else { "" };
+                    format!("{}{}{}{}", &line[..rel.start], encoded, pad, &line[rel.end..])
+                } else {
+                    let mut s = line.trim_end().to_owned();
+                    if !has_end_pipe(line) {
+                        s.push_str(" |");
+                    }
+                    for c in row.cells.len()..=key.col {
+                        if c == key.col {
+                            s.push(' ');
+                            s.push_str(&encoded);
+                            s.push_str(" |");
+                        } else {
+                            s.push_str("  |");
+                        }
+                    }
+                    s
+                };
+                out.push_str(&self.src[..row.line.start]);
+                out.push_str(&new_line);
+                out.push_str(&self.src[row.line.end..]);
+            }
+            Kind::Code(c) if !c.has_lines && !new.is_empty() => {
+                // The first code line needs a line of its own.
+                out.push_str(&self.src[..range.start]);
+                out.push_str(new);
+                out.push_str(self.newline);
+                out.push_str(&self.src[range.start..]);
+            }
+            _ => {
+                out.push_str(&self.src[..range.start]);
+                out.push_str(new);
+                out.push_str(&self.src[range.end..]);
+            }
+        }
+        out
+    }
+
+    /// The block holding source byte `at` (the last one starting at or
+    /// before it).
+    pub(crate) fn block_at(&self, at: usize) -> usize {
+        self.blocks.partition_point(|b| b.range.start <= at).saturating_sub(1)
+    }
+
+    /// Where source byte `at` is, as a field and caret position (or a whole
+    /// block for images and dividers).
+    pub(crate) fn locate(&self, at: usize) -> Caret {
+        let block = self.block_at(at);
+        let Some(b) = self.blocks.get(block) else { return Caret::Field(FieldKey::body(0), 0) };
+        match &b.kind {
+            Kind::Rule | Kind::Image(_) => Caret::Block(block),
+            Kind::Table(t) => {
+                let row = t.rows.iter().rposition(|r| r.line.start <= at).unwrap_or(0);
+                let cells = &t.rows[row].cells;
+                let col = cells.iter().rposition(|c| c.start <= at).unwrap_or(0).min(t.cols - 1);
+                let key = FieldKey { block, row, col };
+                let range = self.field_range(key).unwrap_or(at..at);
+                let rich = self.rich(key);
+                let rel = decode_pipes(&self.src[range.start..at.clamp(range.start, range.end)]).len();
+                Caret::Field(key, rich.visible_at(rel))
+            }
+            _ => {
+                let key = FieldKey::body(block);
+                let range = self.field_range(key).unwrap_or(at..at);
+                if at <= range.start {
+                    return Caret::Field(key, 0);
+                }
+                let rich = self.rich(key);
+                Caret::Field(key, rich.visible_at(at.min(range.end) - range.start))
+            }
+        }
+    }
+
+    /// The source byte offset of a caret position.
+    pub(crate) fn offset(&self, key: FieldKey, at: usize) -> usize {
+        let Some(range) = self.field_range(key) else {
+            return self.blocks.get(key.block).map_or(self.src.len(), |b| b.range.start);
+        };
+        let rich = self.rich(key);
+        let rel = rich.source_at(at);
+        if self.field_kind(key) == Some(FieldKind::Cell) {
+            // Decoded offsets differ from the row's by one per escaped pipe.
+            let decoded = &self.field_source(key)[..rel.min(self.field_source(key).len())];
+            let pipes = decoded.matches('|').count();
+            return (range.start + rel + pipes).min(range.end);
+        }
+        range.start + rel
+    }
+
+    /// The line number (from 0) a byte offset is on.
+    pub(crate) fn line_index(&self, at: usize) -> usize {
+        self.src[..at.min(self.src.len())].bytes().filter(|b| *b == b'\n').count()
+    }
+
+
+
+    pub(crate) fn last_field(&self, block: usize) -> Option<FieldKey> {
+        match &self.blocks.get(block)?.kind {
+            Kind::Text(_) | Kind::Code(_) | Kind::Raw => Some(FieldKey::body(block)),
+            Kind::Table(t) => Some(FieldKey { block, row: t.rows.len() - 1, col: t.cols - 1 }),
+            Kind::Rule | Kind::Image(_) => None,
+        }
+    }
+
+    pub(crate) fn table(&self, block: usize) -> Option<&Table> {
+        match &self.blocks.get(block)?.kind {
+            Kind::Table(t) => Some(t),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn line(&self, block: usize) -> Option<&LineParts> {
+        match &self.blocks.get(block)?.kind {
+            Kind::Text(p) => Some(p),
+            _ => None,
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Edits
+// ---------------------------------------------------------------------------
+
+/// Where the caret goes after an edit.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Caret {
+    /// A caret position in a field of the edited note.
+    Field(FieldKey, usize),
+    /// An image or divider, selected as a whole.
+    Block(usize),
+    /// A source byte offset in the edited note.
+    Source(usize),
+}
+
+/// An edited note and where its caret goes.
+#[derive(Clone, Debug)]
+pub(crate) struct Change {
+    pub text: String,
+    pub caret: Caret,
+}
+
+/// The first candidate that reads as wanted, else `fallback`.
+fn choose(cands: impl IntoIterator<Item = String>, ok: impl Fn(&str) -> bool, fallback: String) -> String {
+    cands.into_iter().find(|c| ok(c)).unwrap_or(fallback)
+}
+
+/// Candidate sources for a field after `range` (visible) becomes `insert`:
+/// the plain splice at each place the gap allows, then with the inserted
+/// text escaped.
+fn splices(rich: &Rich, src: &str, range: &Range<usize>, insert: &str) -> Vec<String> {
+    let mut spans: Vec<Range<usize>> = Vec::new();
+    if range.is_empty() {
+        spans.extend(rich.gap(range.start).into_iter().map(|p| p..p));
+    } else {
+        // Also try removing the markup around the deleted text, so deleting
+        // a whole bold word leaves no empty `****` behind.
+        let span = rich.span(range);
+        let lo = rich.hidden_ending_at(span.start);
+        let hi = rich.hidden_starting_at(span.end);
+        spans.push(span.clone());
+        if let Some(lo) = lo {
+            spans.push(lo..span.end);
+        }
+        if let Some(hi) = hi {
+            spans.push(span.start..hi);
+        }
+        if let (Some(lo), Some(hi)) = (lo, hi) {
+            spans.push(lo..hi);
+        }
+    }
+    let escaped = escape_text(insert);
+    let mut out = Vec::with_capacity(spans.len() * 2);
+    for text in [insert, escaped.as_str()] {
+        for s in &spans {
+            out.push(format!("{}{}{}", &src[..s.start], text, &src[s.end..]));
+        }
+        if escaped == insert {
+            break;
+        }
+    }
+    out
+}
+
+/// A text line's full source for `want`, keeping `prefix`/`suffix`, trying
+/// `cands` (the user's own Markdown) before writing it out again.
+fn line_with(prefix: &str, suffix: &str, style: LineStyle, want: &Content, empty_links: usize, cands: Vec<String>) -> String {
+    let fallback = cands.first().cloned().unwrap_or_else(|| escape_text(&want.text));
+    let fallback = format!("{prefix}{fallback}{suffix}");
+    let canonical = markdown(want);
+    let started = escape_line_start(&canonical).into_owned();
+    let mut all: Vec<String> = cands.into_iter().map(|c| format!("{prefix}{c}{suffix}")).collect();
+    all.push(format!("{prefix}{canonical}{suffix}"));
+    all.push(format!("{prefix}{started}{suffix}"));
+    // A heading's closing hashes can swallow a trailing space.
+    all.push(format!("{prefix}{started}"));
+    // Plain text, if the styles can't be written.
+    all.push(format!("{prefix}{}", escape_line_start(&escape_text(&want.text))));
+    choose(all, |line| line_reads_as(line, style, want, empty_links), fallback)
+}
+
+/// The content of a cell for `want`, trying `cands` first.
+fn cell_with(want: &Content, empty_links: usize, cands: Vec<String>) -> String {
+    let fallback = cands.first().cloned().unwrap_or_else(|| escape_text(&want.text));
+    let mut all = cands;
+    all.push(markdown(want));
+    all.push(escape_text(&want.text));
+    choose(
+        all,
+        |c| {
+            let encoded = encode_cell(c);
+            // Leading spaces and the end padding don't belong to the cell.
+            if encoded.starts_with(char::is_whitespace) {
+                return false;
+            }
+            let rich = parse_inline(&decode_pipes(&encoded));
+            cell_spans(&format!("|{encoded}|")).len() == 1 && rich.empty_links <= empty_links && rich.content.same(want)
+        },
+        fallback,
+    )
+}
+
+/// Write `want` into a field, preferring `cands`.
+fn write_field(doc: &Doc, key: FieldKey, want: &Content, empty_links: usize, cands: Vec<String>) -> String {
+    match doc.field_kind(key) {
+        Some(FieldKind::Line) => {
+            let b = &doc.blocks[key.block];
+            let Kind::Text(parts) = &b.kind else { return doc.src.clone() };
+            let prefix = &doc.src[b.range.start..parts.content.start];
+            let suffix = &doc.src[parts.content.end..b.range.end];
+            let line = line_with(prefix, suffix, parts.style, want, empty_links, cands);
+            format!("{}{}{}", &doc.src[..b.range.start], line, &doc.src[b.range.end..])
+        }
+        Some(FieldKind::Cell) => doc.replace_field(key, &cell_with(want, empty_links, cands)),
+        Some(FieldKind::Literal) => doc.replace_field(key, &want.text),
+        None => doc.src.clone(),
+    }
+}
+
+/// Replace visible characters `range` of a field with `insert` styled `attr`.
+pub(crate) fn edit(doc: &Doc, key: FieldKey, range: Range<usize>, insert: &str, attr: &Attr) -> Change {
+    let rich = doc.rich(key);
+    let range = range.start.min(rich.len())..range.end.min(rich.len());
+    let caret = Caret::Field(key, range.start + insert.chars().count());
+    if doc.field_kind(key) == Some(FieldKind::Literal) {
+        let src = doc.field_source(key);
+        let bytes = byte_of(&src, range.start)..byte_of(&src, range.end);
+        let new = format!("{}{}{}", &src[..bytes.start], insert, &src[bytes.end..]);
+        return Change { text: doc.replace_field(key, &new), caret };
+    }
+    let mut want = rich.content.clone();
+    want.splice(range.clone(), insert, attr);
+    let want = want.normalized();
+    let src = doc.field_source(key);
+    let cands = splices(&rich, &src, &range, insert);
+    Change { text: write_field(doc, key, &want, rich.empty_links, cands), caret }
+}
+
+/// Add or remove `mark` on visible characters `range`.
+pub(crate) fn set_mark(doc: &Doc, key: FieldKey, range: Range<usize>, mark: u8, on: bool) -> Change {
+    let rich = doc.rich(key);
+    let range = range.start.min(rich.len())..range.end.min(rich.len());
+    let mut want = rich.content.clone();
+    for a in &mut want.attr[range.clone()] {
+        if on {
+            a.marks |= mark;
+        } else {
+            a.marks &= !mark;
+        }
+    }
+    let want = want.normalized();
+    let mut cands = Vec::new();
+    if on && !range.is_empty() {
+        // The smallest change: markers around the selection's source.
+        let src = doc.field_source(key);
+        let span = rich.span(&range);
+        let delim = match mark {
+            BOLD => "**",
+            ITALIC => "*",
+            STRIKE => "~~",
+            MARK => "==",
+            _ => "`",
+        };
+        cands.push(format!("{}{delim}{}{delim}{}", &src[..span.start], &src[span.clone()], &src[span.end..]));
+    }
+    Change { text: write_field(doc, key, &want, rich.empty_links, cands), caret: Caret::Field(key, range.end) }
+}
+
+/// Link visible characters `range` to `link`, or remove their link. With an
+/// empty range, `label` is inserted as the link's text.
+pub(crate) fn set_link(doc: &Doc, key: FieldKey, range: Range<usize>, link: Option<Link>, label: &str) -> Change {
+    let rich = doc.rich(key);
+    let range = range.start.min(rich.len())..range.end.min(rich.len());
+    let mut want = rich.content.clone();
+    let link = link.map(Rc::new);
+    let mut end = range.end;
+    if range.is_empty() {
+        let mut attr = want.inherit(range.start);
+        attr.marks &= !CODE;
+        attr.link.clone_from(&link);
+        want.splice(range.clone(), label, &attr);
+        end = range.start + label.chars().count();
+    } else {
+        for a in &mut want.attr[range.clone()] {
+            a.link.clone_from(&link);
+            a.marks &= !CODE;
+        }
+    }
+    Change { text: write_field(doc, key, &want.normalized(), rich.empty_links, Vec::new()), caret: Caret::Field(key, end) }
+}
+
+/// The visible characters of the link around caret position `at`.
+pub(crate) fn link_extent(c: &Content, at: usize) -> Option<Range<usize>> {
+    let pick = |i: usize| c.attr.get(i).and_then(|a| a.link.clone());
+    let link = pick(at).or_else(|| at.checked_sub(1).and_then(pick))?;
+    let probe = if pick(at).as_ref() == Some(&link) { at } else { at - 1 };
+    let mut start = probe;
+    while start > 0 && c.attr[start - 1].link.as_ref() == Some(&link) {
+        start -= 1;
+    }
+    let mut end = probe + 1;
+    while end < c.len() && c.attr[end].link.as_ref() == Some(&link) {
+        end += 1;
+    }
+    Some(start..end)
+}
+
+/// What a copy of visible characters `range` puts on the clipboard: plain
+/// text, or Markdown when it has styles or links.
+pub(crate) fn copy_text(c: &Content, range: Range<usize>) -> String {
+    let part = c.slice(range);
+    if part.styled() {
+        markdown(&part.normalized())
+    } else {
+        part.text
+    }
+}
+
+/// Insert pasted Markdown at the caret (replacing `range`).
+pub(crate) fn paste(doc: &Doc, key: FieldKey, range: Range<usize>, pasted: &str) -> Change {
+    let rich = doc.rich(key);
+    let range = range.start.min(rich.len())..range.end.min(rich.len());
+    let src = doc.field_source(key);
+    let span = if range.is_empty() {
+        let p = rich.source_at(range.start);
+        p..p
+    } else {
+        rich.span(&range)
+    };
+    match doc.field_kind(key) {
+        Some(FieldKind::Cell) => {
+            let flat = pasted.replace("\r\n", " ").replace(['\r', '\n'], " ");
+            let new = format!("{}{}{}", &src[..span.start], flat, &src[span.end..]);
+            let at = parse_inline(&new).visible_at(span.start + flat.len());
+            Change { text: doc.replace_field(key, &new), caret: Caret::Field(key, at) }
+        }
+        Some(_) => {
+            let pasted = if doc.newline == "\r\n" {
+                pasted.replace("\r\n", "\n").replace('\n', "\r\n")
+            } else {
+                pasted.replace("\r\n", "\n")
+            };
+            let start = doc.field_range(key).map_or(0, |r| r.start);
+            let new = format!("{}{}{}", &src[..span.start], pasted, &src[span.end..]);
+            Change { text: doc.replace_field(key, &new), caret: Caret::Source(start + span.start + pasted.len()) }
+        }
+        None => Change { text: doc.src.clone(), caret: Caret::Source(0) },
+    }
+}
+
+/// The line `style` gives a line holding `content` (candidates first).
+fn render_line(style: LineStyle, number: usize, keep_prefix: Option<&str>, want: &Content, cands: Vec<String>) -> String {
+    let prefix = keep_prefix.map_or_else(|| line_prefix(style, number), str::to_owned);
+    line_with(&prefix, "", style, want, usize::MAX, cands)
+}
+
+/// The number on a numbered list line.
+fn list_number(line: &str) -> Option<usize> {
+    let body = line.trim_start();
+    let digits = body.bytes().take_while(u8::is_ascii_digit).count();
+    body[..digits].parse().ok()
+}
+
+/// Enter at visible position `at` of a text line (after deleting `sel`):
+/// split it, continuing a list; an empty list item stops the list.
+pub(crate) fn split(doc: &Doc, key: FieldKey, sel: Range<usize>, continue_lists: bool) -> Change {
+    // Delete the selection first, then split the result.
+    if !sel.is_empty() {
+        let first = edit(doc, key, sel.clone(), "", &Attr::default());
+        let doc2 = Doc::parse(&first.text);
+        return split(&doc2, key, sel.start..sel.start, continue_lists);
+    }
+    let at = sel.start;
+    let b = &doc.blocks[key.block];
+    let Kind::Text(parts) = &b.kind else {
+        return Change { text: doc.src.clone(), caret: Caret::Field(key, at) };
+    };
+    let rich = doc.rich(key);
+    let style = parts.style;
+    let line = &doc.src[b.range.clone()];
+    let src = doc.field_source(key);
+    let n = rich.len();
+    let nl = doc.newline;
+    let before = &doc.src[..b.range.start];
+    let after = &doc.src[b.range.end..];
+    let prefix = &doc.src[b.range.start..parts.content.start];
+    let suffix = &doc.src[parts.content.end..b.range.end];
+    let next_key = FieldKey::body(key.block + 1);
+
+    if style.list.is_some() && n == 0 {
+        // An empty item ends the list.
+        let caret = Caret::Field(key, 0);
+        return if continue_lists {
+            Change { text: format!("{before}{after}"), caret }
+        } else {
+            Change { text: format!("{before}{line}{nl}{after}"), caret: Caret::Field(next_key, 0) }
+        };
+    }
+    let plain = style == LineStyle::default();
+    if plain && at == n {
+        let t = rich.content.text.trim();
+        if matches!(t, "---" | "***" | "___") {
+            return Change { text: format!("{before}---{nl}{after}"), caret: Caret::Field(next_key, 0) };
+        }
+        if let Some(lang) = t.strip_prefix("```").filter(|l| !l.contains('`')) {
+            let fence = format!("```{}", lang.trim());
+            return Change { text: format!("{before}{fence}{nl}{nl}```{after}"), caret: Caret::Field(FieldKey::body(key.block), 0) };
+        }
+    }
+    if style.heading > 0 && style.list.is_none() && at == 0 && n > 0 {
+        // Enter at the start of a heading adds an empty line above it.
+        return Change { text: format!("{before}{nl}{line}{after}"), caret: Caret::Field(next_key, 0) };
+    }
+    let left = rich.content.slice(0..at);
+    let right = rich.content.slice(at..n);
+    let gap = rich.gap(at);
+    let left_src = render_line(style, 0, Some(prefix), &left, gap.iter().map(|&p| src[..p].to_owned()).collect());
+    // A heading keeps its closing hashes on the first line.
+    let left_line = if suffix.is_empty() { left_src } else { format!("{left_src}{suffix}") };
+    let mut next = style;
+    next.checked = false;
+    if !continue_lists {
+        next.list = None;
+        next.indent = 0;
+    }
+    if style.heading > 0 && at == n {
+        next.heading = 0;
+    }
+    let number = list_number(prefix).map_or(1, |k| k + 1);
+    let right_cands = gap.iter().map(|&p| src[p..].to_owned()).collect();
+    let kept = continued_prefix(prefix, style, next, number);
+    let right_line = render_line(next, number, kept.as_deref(), &right, right_cands);
+    let mut text = format!("{before}{left_line}{nl}{right_line}{after}");
+    if next.list == Some(List::Number) {
+        text = renumber(&text, doc.line_index(b.range.start) + 1);
+    }
+    Change { text, caret: Caret::Field(next_key, 0) }
+}
+
+/// The marker for the line after a list item, written like the item's own
+/// (`*` bullets stay `*`, `3)` continues as `4)`).
+fn continued_prefix(prefix: &str, style: LineStyle, next: LineStyle, number: usize) -> Option<String> {
+    if style.heading > 0 || next.heading > 0 || next.list != style.list || next.indent != style.indent {
+        return None;
+    }
+    let indent = &prefix[..style.indent.min(prefix.len())];
+    let body = &prefix[indent.len()..];
+    match style.list? {
+        List::Bullet | List::Quote => Some(prefix.to_owned()),
+        List::Task => Some(format!("{indent}{}[ ] ", &body[..body.find('[')?])),
+        List::Number => {
+            let digits = body.bytes().take_while(u8::is_ascii_digit).count();
+            let delim = body[digits..].chars().next()?;
+            Some(format!("{indent}{number}{delim} "))
+        }
+    }
+}
+
+/// Number the numbered items after line `from` (same nesting) one up from
+/// the item on that line, stopping where the list ends.
+pub(crate) fn renumber(text: &str, from: usize) -> String {
+    let lines: Vec<&str> = text.split_inclusive('\n').collect();
+    let Some(first) = lines.get(from) else { return text.to_owned() };
+    let s = classify(first.trim_end_matches(['\r', '\n']));
+    if s.kind.list() != Some(List::Number) {
+        return text.to_owned();
+    }
+    let indent = s.indent;
+    let Some(mut number) = list_number(first) else { return text.to_owned() };
+    let mut out: Vec<String> = lines.iter().map(|l| (*l).to_owned()).collect();
+    for line in out.iter_mut().skip(from + 1) {
+        let body = line.trim_end_matches(['\r', '\n']);
+        let s = classify(body);
+        if s.indent > indent && s.kind.list().is_some() {
+            continue;
+        }
+        if s.indent != indent || s.kind.list() != Some(List::Number) {
+            break;
+        }
+        number += 1;
+        let digits = body[s.indent..].bytes().take_while(u8::is_ascii_digit).count();
+        line.replace_range(s.indent..s.indent + digits, &number.to_string());
+    }
+    out.concat()
+}
+
+/// What Backspace at the start of a text line does.
+pub(crate) enum Back {
+    Edit(Change),
+    /// Move the caret (into a table or code block, or onto an image).
+    Move(Caret),
+    Nothing,
+}
+
+/// Backspace at the start of a text line: a heading or list marker goes
+/// first; then the line joins the one above.
+pub(crate) fn backspace_at_start(doc: &Doc, block: usize) -> Back {
+    let key = FieldKey::body(block);
+    let Some(parts) = doc.line(block) else { return Back::Nothing };
+    let rich = doc.rich(key);
+    let b = &doc.blocks[block];
+    if parts.style != LineStyle::default() {
+        let src = doc.field_source(key).into_owned();
+        let line = render_line(LineStyle::default(), 0, Some(""), &rich.content, vec![src]);
+        let text = format!("{}{}{}", &doc.src[..b.range.start], line, &doc.src[b.range.end..]);
+        let text = renumber(&text, doc.line_index(b.range.start).saturating_sub(1));
+        return Back::Edit(Change { text, caret: Caret::Field(key, 0) });
+    }
+    let Some(prev) = block.checked_sub(1) else { return Back::Nothing };
+    join(doc, prev, block)
+}
+
+/// Delete at the end of a text line: the next line joins it.
+pub(crate) fn delete_at_end(doc: &Doc, block: usize) -> Back {
+    if block + 1 >= doc.blocks.len() || doc.line(block).is_none() {
+        return Back::Nothing;
+    }
+    join(doc, block, block + 1)
+}
+
+/// Join text line `lower` onto block `upper` (the block above it).
+fn join(doc: &Doc, upper: usize, lower: usize) -> Back {
+    let up = &doc.blocks[upper];
+    let low = &doc.blocks[lower];
+    if doc.line(lower).is_none() {
+        return match &low.kind {
+            Kind::Rule | Kind::Image(_) => Back::Move(Caret::Block(lower)),
+            _ => Back::Nothing,
+        };
+    }
+    match &up.kind {
+        Kind::Text(up_parts) => {
+            let up_key = FieldKey::body(upper);
+            let low_key = FieldKey::body(lower);
+            let up_rich = doc.rich(up_key);
+            let low_rich = doc.rich(low_key);
+            let start = up.range.start;
+            if up_rich.len() == 0 && up_parts.style == LineStyle::default() {
+                // An empty line above simply goes away.
+                let text = format!("{}{}", &doc.src[..start], &doc.src[low.range.start..]);
+                return Back::Edit(Change { text, caret: Caret::Field(up_key, 0) });
+            }
+            let mut want = up_rich.content.clone();
+            let at = want.len();
+            want.append(&low_rich.content);
+            let prefix = &doc.src[start..up_parts.content.start];
+            let suffix = &doc.src[up_parts.content.end..up.range.end];
+            let raw = format!("{}{}", doc.field_source(up_key), doc.field_source(low_key));
+            let line = line_with(prefix, suffix, up_parts.style, &want, usize::MAX, vec![raw]);
+            let text = format!("{}{}{}", &doc.src[..start], line, &doc.src[low.range.end..]);
+            Back::Edit(Change { text, caret: Caret::Field(up_key, at) })
+        }
+        Kind::Rule | Kind::Image(_) => Back::Move(Caret::Block(upper)),
+        Kind::Table(_) | Kind::Code(_) | Kind::Raw => match doc.last_field(upper) {
+            Some(k) => Back::Move(Caret::Field(k, doc.rich(k).len())),
+            None => Back::Nothing,
+        },
+    }
+}
+
+/// Remove a whole block (an image, divider, table or code block).
+pub(crate) fn remove_block(doc: &Doc, block: usize) -> Change {
+    let start = doc.blocks[block].range.start;
+    let end = doc.end_with_break(block);
+    if end > doc.blocks[block].range.end || start == 0 {
+        let text = format!("{}{}", &doc.src[..start], &doc.src[end..]);
+        return Change { text, caret: Caret::Source(start) };
+    }
+    // The last line: take the line break before it instead.
+    let head = &doc.src[..start];
+    let head = head.strip_suffix('\n').map_or(head, |h| h.strip_suffix('\r').unwrap_or(h));
+    Change { text: head.to_owned(), caret: Caret::Source(head.len()) }
+}
+
+/// Insert an empty text line after `block` (or before it), with `text`.
+pub(crate) fn insert_line(doc: &Doc, block: usize, below: bool, text: &str) -> Change {
+    let nl = doc.newline;
+    let b = &doc.blocks[block];
+    if below {
+        let end = b.range.end;
+        let new = format!("{}{nl}{}{}", &doc.src[..end], escape_line_start(&escape_text(text)), &doc.src[end..]);
+        Change { text: new, caret: Caret::Field(FieldKey::body(block + 1), text.chars().count()) }
+    } else {
+        let start = b.range.start;
+        let new = format!("{}{}{nl}{}", &doc.src[..start], escape_line_start(&escape_text(text)), &doc.src[start..]);
+        Change { text: new, caret: Caret::Field(FieldKey::body(block), text.chars().count()) }
+    }
+}
+
+/// A whole line of plain text, escaped so it reads back as typed.
+pub(crate) fn plain_line(text: &str) -> String {
+    escape_line_start(&escape_text(text)).into_owned()
+}
+
+/// Keep only the find matches formatted view shows: inside one field and
+/// covering visible characters only (not markup or a link's address).
+pub(crate) fn retain_visible(text: &str, hits: &mut Vec<Range<usize>>) {
+    if hits.is_empty() {
+        return;
+    }
+    let doc = Doc::parse(text);
+    // Matches come in order, so a field is parsed once for all of its own.
+    let mut field: Option<(FieldKey, Range<usize>, Rich)> = None;
+    hits.retain(|h| {
+        let Caret::Field(key, _) = doc.locate(h.start) else { return false };
+        if field.as_ref().is_none_or(|f| f.0 != key) {
+            let Some(range) = doc.field_range(key) else { return false };
+            field = Some((key, range, doc.rich(key)));
+        }
+        let Some((_, range, rich)) = field.as_ref() else { return false };
+        if h.start < range.start || h.end > range.end || h.is_empty() {
+            return false;
+        }
+        let (start, end) = (h.start - range.start, h.end - range.start);
+        let mut at = start;
+        let mut i = rich.visible_at(start);
+        while at < end {
+            match rich.src.get(i) {
+                // Hidden markup between visible characters breaks the match.
+                Some(src) if src.start <= at => at = src.end,
+                _ => return false,
+            }
+            i += 1;
+        }
+        true
+    });
+}
+
+/// A Markdown shortcut typed at the start of a plain line ("# ", "- ",
+/// "1. ", "> ", "[ ] "): the style it asks for and how many visible
+/// characters it used.
+pub(crate) fn shortcut(text: &str) -> Option<(LineStyle, usize)> {
+    let hashes = text.bytes().take_while(|b| *b == b'#').count();
+    if (1..=6).contains(&hashes) && text[hashes..].starts_with(' ') {
+        return Some((LineStyle { heading: hashes as u8, ..Default::default() }, hashes + 1));
+    }
+    let list = |list, used| Some((LineStyle { list: Some(list), ..Default::default() }, used));
+    for (marker, kind) in [("- [ ] ", List::Task), ("[ ] ", List::Task), ("[] ", List::Task)] {
+        if text.starts_with(marker) {
+            return list(kind, marker.len());
+        }
+    }
+    for marker in ["- [x] ", "[x] "] {
+        if text.starts_with(marker) {
+            return Some((LineStyle { list: Some(List::Task), checked: true, ..Default::default() }, marker.len()));
+        }
+    }
+    if text.starts_with("- ") || text.starts_with("* ") || text.starts_with("+ ") {
+        return list(List::Bullet, 2);
+    }
+    if text.starts_with("> ") {
+        return list(List::Quote, 2);
+    }
+    let digits = text.bytes().take_while(u8::is_ascii_digit).count();
+    if digits > 0 && digits < 10 && (text[digits..].starts_with(". ") || text[digits..].starts_with(") ")) {
+        return list(List::Number, digits + 2);
+    }
+    None
+}
+
+/// Give a plain line the style of a shortcut typed at its start, dropping
+/// the shortcut's characters.
+pub(crate) fn apply_shortcut(doc: &Doc, block: usize, style: LineStyle, used: usize) -> Change {
+    let key = FieldKey::body(block);
+    let rich = doc.rich(key);
+    let b = &doc.blocks[block];
+    let rest = rich.content.slice(used..rich.len());
+    let src = doc.field_source(key);
+    let cut = rich.source_at(used).min(src.len());
+    let number = list_number(&rich.content.text).unwrap_or(1);
+    let line = render_line(style, number, None, &rest, vec![src[cut..].to_owned()]);
+    let text = format!("{}{}{}", &doc.src[..b.range.start], line, &doc.src[b.range.end..]);
+    Change { text, caret: Caret::Field(key, 0) }
+}
+
+
+/// Table edits.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum TableOp {
+    /// Insert an empty row before row `n` (rows count the header as 0).
+    InsertRow(usize),
+    DeleteRow(usize),
+    /// Insert an empty column before column `n`.
+    InsertCol(usize),
+    DeleteCol(usize),
+    Delete,
+}
+
+pub(crate) fn table_op(doc: &Doc, block: usize, op: TableOp) -> Option<Change> {
+    let t = doc.table(block)?;
+    let b = &doc.blocks[block];
+    let nl = doc.newline;
+    let cols = t.cols;
+    match op {
+        TableOp::InsertRow(r) => {
+            let r = r.clamp(1, t.rows.len());
+            let row = format!("|{}", "  |".repeat(cols));
+            let text = if r < t.rows.len() {
+                let at = t.rows[r].line.start;
+                format!("{}{row}{nl}{}", &doc.src[..at], &doc.src[at..])
+            } else {
+                let at = b.range.end;
+                format!("{}{nl}{row}{}", &doc.src[..at], &doc.src[at..])
+            };
+            Some(Change { text, caret: Caret::Field(FieldKey { block, row: r, col: 0 }, 0) })
+        }
+        TableOp::DeleteRow(r) => {
+            if r == 0 || r >= t.rows.len() {
+                return None;
+            }
+            let line = t.rows[r].line.clone();
+            // Remove the row with the line break before it.
+            let head = &doc.src[..line.start];
+            let start = head.strip_suffix('\n').map_or(head, |h| h.strip_suffix('\r').unwrap_or(h)).len();
+            let text = format!("{}{}", &doc.src[..start], &doc.src[line.end..]);
+            let row = r.min(t.rows.len() - 2);
+            Some(Change { text, caret: Caret::Field(FieldKey { block, row, col: 0 }, 0) })
+        }
+        TableOp::InsertCol(c) | TableOp::DeleteCol(c) => {
+            let insert = matches!(op, TableOp::InsertCol(_));
+            if !insert && cols <= 1 {
+                return table_op(doc, block, TableOp::Delete);
+            }
+            let mut out = String::with_capacity(doc.src.len() + 64);
+            out.push_str(&doc.src[..b.range.start]);
+            let lines: Vec<&str> = doc.src[b.range.clone()].split('\n').collect();
+            for (i, raw) in lines.iter().enumerate() {
+                let (line, cr) = raw.strip_suffix('\r').map_or((*raw, ""), |l| (l, "\r"));
+                let new = rebuild_row(line, |cells| {
+                    if insert {
+                        while cells.len() < c {
+                            cells.push("  ".to_owned());
+                        }
+                        let cell = if i == 1 { " --- " } else { "  " };
+                        cells.insert(c.min(cells.len()), cell.to_owned());
+                    } else if c < cells.len() {
+                        cells.remove(c);
+                    }
+                });
+                if i > 0 {
+                    out.push('\n');
+                }
+                out.push_str(&new);
+                out.push_str(cr);
+            }
+            out.push_str(&doc.src[b.range.end..]);
+            let col = if insert { c } else { c.min(cols - 2) };
+            Some(Change { text: out, caret: Caret::Field(FieldKey { block, row: 0, col }, 0) })
+        }
+        TableOp::Delete => Some(remove_block(doc, block)),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn rich(s: &str) -> Rich {
+        parse_inline(s)
+    }
+
+    fn text_of(change: &Change) -> &str {
+        &change.text
+    }
+
+    #[test]
+    fn visible_text_hides_markup_and_maps_back_to_source() {
+        let r = rich(r"**bold** and [[Week 1|lecture]] \* [x](https://e.test) `a*b`");
+        assert_eq!(r.content.text, "bold and lecture * x a*b");
+        assert!(r.content.attr[0].has(BOLD));
+        let lecture = r.content.text.find("lecture").unwrap();
+        assert_eq!(r.content.attr[lecture].link.as_deref(), Some(&Link::Wiki(Some("Week 1".into()))));
+        // The escaped star owns its backslash.
+        let star = r.content.text.chars().position(|c| c == '*').unwrap();
+        let s = r"**bold** and [[Week 1|lecture]] \* [x](https://e.test) `a*b`";
+        assert_eq!(&s[r.src[star].clone()], r"\*");
+        let x = r.content.text.chars().position(|c| c == 'x').unwrap();
+        assert_eq!(r.content.attr[x].link.as_deref(), Some(&Link::Url("https://e.test".into())));
+        assert!(r.content.attr.last().unwrap().has(CODE));
+    }
+
+    #[test]
+    fn markdown_round_trips_styles() {
+        for s in [
+            "plain text",
+            "**bold** then *italic* then ***both***",
+            "a ~~gone~~ and ==marked== word",
+            "[label](https://e.test/x) and [[Note]] and [[Note|alias]]",
+            "`code` and ``a`b``",
+            "![diagram](assets/cell.png)",
+            r"literal \*stars\* and \_under\_",
+            "**bold with [link](https://e.test) inside**",
+            "<https://e.test>",
+        ] {
+            let r = rich(s);
+            let md = markdown(&r.content);
+            assert!(rich(&md).content.same(&r.content), "{s} → {md}");
+        }
+    }
+
+    #[test]
+    fn adjacent_emphasis_never_merges_into_one_run() {
+        let mut c = Content::plain("ab");
+        c.attr[0].marks = BOLD | ITALIC;
+        c.attr[1].marks = BOLD;
+        let md = markdown(&c);
+        assert!(rich(&md).content.same(&c), "{md}");
+        let mut c = Content::plain("one two");
+        c.attr[..3].iter_mut().for_each(|a| a.marks = BOLD);
+        c.attr[4..].iter_mut().for_each(|a| a.marks = ITALIC);
+        let md = markdown(&c);
+        assert!(rich(&md).content.same(&c), "{md}");
+    }
+
+    #[test]
+    fn typing_keeps_the_users_markdown_and_escapes_markers() {
+        let doc = Doc::parse("Some __bold__ text\n");
+        let key = FieldKey::body(0);
+        // Typing inside the bold word keeps the underscores.
+        let c = edit(&doc, key, 7..7, "e", &Attr { marks: BOLD, link: None });
+        assert_eq!(text_of(&c), "Some __boeld__ text\n");
+        // A typed star stays literal: alone it needs no escape...
+        let c = edit(&doc, key, 0..0, "*", &Attr::default());
+        assert_eq!(text_of(&c), "*Some __bold__ text\n");
+        // ...but one that would close it gets one.
+        let doc2 = Doc::parse(&c.text);
+        let c = edit(&doc2, key, 5..5, "*", &Attr::default());
+        assert_eq!(text_of(&c), "*Some\\* __bold__ text\n");
+        assert_eq!(Doc::parse(&c.text).rich(key).content.text, "*Some* bold text");
+        // A space typed after bold text with bold still on moves the marker.
+        let doc = Doc::parse("**bold**");
+        let c = edit(&doc, key, 4..4, " x", &Attr { marks: BOLD, link: None });
+        assert_eq!(text_of(&c), "**bold x**");
+        // A heading's '#' typed as text doesn't make a heading.
+        let doc = Doc::parse("");
+        let c = edit(&doc, key, 0..0, "# not a heading", &Attr::default());
+        assert_eq!(text_of(&c), "\\# not a heading");
+    }
+
+    #[test]
+    fn deleting_a_styled_word_leaves_no_markup() {
+        let doc = Doc::parse("a **bold** b");
+        let c = edit(&doc, FieldKey::body(0), 2..6, "", &Attr::default());
+        assert_eq!(text_of(&c), "a  b");
+        let doc = Doc::parse("see [x](https://e.test) now");
+        let c = edit(&doc, FieldKey::body(0), 4..5, "", &Attr::default());
+        assert_eq!(text_of(&c), "see  now");
+    }
+
+    #[test]
+    fn line_parts_hide_markers_and_closing_hashes() {
+        let p = parse_line("## Title ##");
+        assert_eq!(p.style.heading, 2);
+        assert_eq!(&"## Title ##"[p.content], "Title");
+        let p = parse_line("  - [x] done");
+        assert_eq!(p.style, LineStyle { heading: 0, list: Some(List::Task), checked: true, indent: 2 });
+        assert_eq!(&"  - [x] done"[p.content], "done");
+        let p = parse_line("  indented plain");
+        assert_eq!(p.content, 0..16);
+        let doc = Doc::parse("## Title ##");
+        let c = edit(&doc, FieldKey::body(0), 5..5, "s", &Attr::default());
+        assert_eq!(text_of(&c), "## Titles ##");
+    }
+
+    #[test]
+    fn document_blocks_follow_reading_view() {
+        let text = "# Cells\n\n| Part | Job |\n| --- | --- |\n| Nucleus | DNA \\| RNA |\n\n![cell](assets/cell.png)\n---\n```py\nx = 1\n```\n> ```\n> q\n> ```\nend";
+        let doc = Doc::parse(text);
+        let kinds: Vec<&str> = doc
+            .blocks
+            .iter()
+            .map(|b| match b.kind {
+                Kind::Text(_) => "text",
+                Kind::Rule => "rule",
+                Kind::Image(_) => "image",
+                Kind::Code(_) => "code",
+                Kind::Raw => "raw",
+                Kind::Table(_) => "table",
+            })
+            .collect();
+        assert_eq!(kinds, ["text", "text", "table", "text", "image", "rule", "code", "raw", "text"]);
+        let t = doc.table(2).unwrap();
+        assert_eq!(t.rows.len(), 2);
+        let cell = FieldKey { block: 2, row: 1, col: 1 };
+        assert_eq!(doc.field_source(cell), "DNA | RNA");
+        assert_eq!(doc.rich(cell).content.text, "DNA | RNA");
+        let Kind::Code(code) = &doc.blocks[6].kind else { panic!() };
+        assert_eq!(&text[code.body.clone()], "x = 1");
+        assert_eq!(code.lang, "py");
+    }
+
+    #[test]
+    fn cells_match_reading_view_splitting() {
+        for line in ["| a | b |", "|| Name |", r"| Head \| text | Even \\| End \||", "| x", "|"] {
+            let spans: Vec<&str> = cell_spans(line).into_iter().map(|r| line[r].trim()).collect();
+            let reading: Vec<&str> = table_cells(line).map(str::trim).collect();
+            assert_eq!(spans, reading, "{line}");
+        }
+    }
+
+    #[test]
+    fn editing_a_cell_escapes_pipes_and_keeps_the_row() {
+        let text = "| Part | Job |\n| --- | --- |\n| Nucleus |  |\n";
+        let doc = Doc::parse(text);
+        let key = FieldKey { block: 0, row: 1, col: 1 };
+        let c = edit(&doc, key, 0..0, "DNA | RNA", &Attr::default());
+        assert_eq!(text_of(&c), "| Part | Job |\n| --- | --- |\n| Nucleus | DNA \\| RNA |\n");
+        let doc = Doc::parse(&c.text);
+        assert_eq!(doc.rich(key).content.text, "DNA | RNA");
+        // A space typed at the end of a cell stays for the next character.
+        let c = edit(&doc, key, 9..9, " ", &Attr::default());
+        let doc = Doc::parse(&c.text);
+        assert_eq!(doc.rich(key).content.text, "DNA | RNA ");
+        let c = edit(&doc, key, 10..10, "x", &Attr::default());
+        assert!(c.text.contains("| DNA \\| RNA x |"), "{}", c.text);
+    }
+
+    #[test]
+    fn typing_into_a_missing_cell_extends_the_row() {
+        let doc = Doc::parse("| a | b | c |\n| - | - | - |\n| 1 |\n");
+        let doc = Doc::parse(&doc.src.replace("| - | - | - |", "| --- | --- | --- |"));
+        let key = FieldKey { block: 0, row: 1, col: 2 };
+        let c = edit(&doc, key, 0..0, "z", &Attr::default());
+        assert_eq!(c.text, "| a | b | c |\n| --- | --- | --- |\n| 1 |  | z |\n");
+    }
+
+    #[test]
+    fn table_rows_and_columns() {
+        let text = "| a | b |\n| --- | --- |\n| 1 | 2 |";
+        let doc = Doc::parse(text);
+        let c = table_op(&doc, 0, TableOp::InsertRow(2)).unwrap();
+        assert_eq!(c.text, "| a | b |\n| --- | --- |\n| 1 | 2 |\n|  |  |");
+        let c = table_op(&doc, 0, TableOp::InsertCol(1)).unwrap();
+        assert_eq!(c.text, "| a |  | b |\n| --- | --- | --- |\n| 1 |  | 2 |");
+        let c = table_op(&doc, 0, TableOp::DeleteCol(0)).unwrap();
+        assert_eq!(c.text, "| b |\n| --- |\n| 2 |");
+        let c = table_op(&doc, 0, TableOp::DeleteRow(1)).unwrap();
+        assert_eq!(c.text, "| a | b |\n| --- | --- |");
+        assert!(table_op(&doc, 0, TableOp::DeleteRow(0)).is_none());
+        let doc = Doc::parse(&format!("{text}\nafter"));
+        assert_eq!(table_op(&doc, 0, TableOp::Delete).unwrap().text, "after");
+    }
+
+    #[test]
+    fn enter_splits_and_continues_lists() {
+        let doc = Doc::parse("- **milk** and eggs\nnext");
+        let c = split(&doc, FieldKey::body(0), 9..9, true);
+        assert_eq!(c.text, "- **milk** and \n- eggs\nnext");
+        let doc = Doc::parse("1. one\n2. two");
+        let c = split(&doc, FieldKey::body(0), 3..3, true);
+        assert_eq!(c.text, "1. one\n2. \n3. two");
+        let doc = Doc::parse("- [x] done");
+        let c = split(&doc, FieldKey::body(0), 4..4, true);
+        assert_eq!(c.text, "- [x] done\n- [ ] ");
+        // An empty item stops the list.
+        let doc = Doc::parse("- a\n- ");
+        let c = split(&doc, FieldKey::body(1), 0..0, true);
+        assert_eq!(c.text, "- a\n");
+        // A heading split at its end continues with plain text.
+        let doc = Doc::parse("# Title");
+        assert_eq!(split(&doc, FieldKey::body(0), 5..5, true).text, "# Title\n");
+        // Splitting bold text writes both halves out again.
+        let doc = Doc::parse("**ab**");
+        assert_eq!(split(&doc, FieldKey::body(0), 1..1, true).text, "**a**\n**b**");
+    }
+
+    #[test]
+    fn backspace_removes_markers_then_joins_lines() {
+        let doc = Doc::parse("first\n## Second");
+        let Back::Edit(c) = backspace_at_start(&doc, 1) else { panic!() };
+        assert_eq!(c.text, "first\nSecond");
+        let doc = Doc::parse(&c.text);
+        let Back::Edit(c) = backspace_at_start(&doc, 1) else { panic!() };
+        assert_eq!(c.text, "firstSecond");
+        assert_eq!(c.caret, Caret::Field(FieldKey::body(0), 5));
+        // An empty line above disappears.
+        let doc = Doc::parse("\nitem");
+        let Back::Edit(c) = backspace_at_start(&doc, 1) else { panic!() };
+        assert_eq!(c.text, "item");
+        assert_eq!(c.caret, Caret::Field(FieldKey::body(0), 0));
+        let doc = Doc::parse("x\n\n---\ny");
+        assert!(matches!(backspace_at_start(&doc, 3), Back::Move(Caret::Block(2))));
+    }
+
+    #[test]
+    fn shortcuts_turn_plain_lines_into_styles() {
+        assert_eq!(shortcut("## x").map(|s| s.0.heading), Some(2));
+        assert_eq!(shortcut("- ").map(|s| s.0.list), Some(Some(List::Bullet)));
+        assert_eq!(shortcut("[] ").map(|s| s.0.list), Some(Some(List::Task)));
+        assert_eq!(shortcut("12. ").map(|s| s.1), Some(4));
+        assert!(shortcut("#hashtag").is_none());
+        let doc = Doc::parse("\\- rest");
+        let c = apply_shortcut(&doc, 0, LineStyle { list: Some(List::Bullet), ..Default::default() }, 2);
+        assert_eq!(c.text, "- rest");
+    }
+
+    #[test]
+    fn locate_and_offset_agree() {
+        let text = "# Head\n| a | b |\n| --- | --- |\n| x\\|y | z |\n**b** c";
+        let doc = Doc::parse(text);
+        let at = text.find("z").unwrap();
+        let Caret::Field(key, i) = doc.locate(at) else { panic!() };
+        assert_eq!((key.row, key.col, i), (1, 1, 0));
+        assert_eq!(doc.offset(key, i), at);
+        let y = text.find('y').unwrap();
+        let Caret::Field(key, i) = doc.locate(y) else { panic!() };
+        assert_eq!((key.col, i), (0, 2));
+        assert_eq!(doc.offset(key, i), y);
+        let c = text.rfind('c').unwrap();
+        let Caret::Field(key, i) = doc.locate(c) else { panic!() };
+        assert_eq!(i, 2);
+        assert_eq!(doc.offset(key, i), c);
+    }
+
+    #[test]
+    fn links_can_be_added_and_removed() {
+        let doc = Doc::parse("read the notes");
+        let key = FieldKey::body(0);
+        let c = set_link(&doc, key, 9..14, Some(Link::Wiki(Some("Week 1".into()))), "");
+        assert_eq!(c.text, "read the [[Week 1|notes]]");
+        let doc = Doc::parse(&c.text);
+        let c = set_link(&doc, key, 9..14, None, "");
+        assert_eq!(c.text, "read the notes");
+        let doc = Doc::parse("go ");
+        let c = set_link(&doc, key, 3..3, Some(Link::Url("https://e.test".into())), "site");
+        assert_eq!(c.text, "go [site](https://e.test)");
+        assert_eq!(link_extent(&Doc::parse(&c.text).rich(key).content, 5), Some(3..7));
+    }
+
+    #[test]
+    fn marks_toggle_with_the_smallest_change() {
+        let doc = Doc::parse("make this bold");
+        let key = FieldKey::body(0);
+        let c = set_mark(&doc, key, 5..9, BOLD, true);
+        assert_eq!(c.text, "make **this** bold");
+        let doc = Doc::parse(&c.text);
+        let c = set_mark(&doc, key, 5..9, BOLD, false);
+        assert_eq!(c.text, "make this bold");
+    }
+
+    #[test]
+    fn copy_gives_plain_text_unless_styled() {
+        let r = rich("plain **bold**");
+        assert_eq!(copy_text(&r.content, 0..5), "plain");
+        assert_eq!(copy_text(&r.content, 6..10), "**bold**");
+    }
+
+    #[test]
+    fn code_blocks_take_their_first_line() {
+        let doc = Doc::parse("```\n```");
+        let c = edit(&doc, FieldKey::body(0), 0..0, "x", &Attr::default());
+        assert_eq!(c.text, "```\nx\n```");
+        let doc = Doc::parse("```\na\n```");
+        let c = edit(&doc, FieldKey::body(0), 1..1, "\nb", &Attr::default());
+        assert_eq!(c.text, "```\na\nb\n```");
+    }
+
+    #[test]
+    fn crlf_notes_keep_their_line_breaks() {
+        let doc = Doc::parse("- a\r\nb\r\n");
+        let c = split(&doc, FieldKey::body(0), 1..1, true);
+        assert_eq!(c.text, "- a\r\n- \r\nb\r\n");
+    }
+
+    #[test]
+    fn standalone_images_are_recognised() {
+        assert_eq!(standalone_image("![Cell](assets/cell.png)").map(|i| i.dest), Some("assets/cell.png".into()));
+        assert_eq!(standalone_image("  ![[cell.png|A cell]] ").map(|i| (i.dest, i.alt)), Some(("cell.png".into(), "A cell".into())));
+        assert_eq!(standalone_image(r#"![x](<my file.png> "t")"#).map(|i| i.dest), Some("my file.png".into()));
+        assert!(standalone_image("see ![x](a.png)").is_none());
+        assert!(standalone_image("![x](a.png) and more").is_none());
+    }
+}

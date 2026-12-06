@@ -1633,6 +1633,124 @@ mod entry_tests {
         fn quit(mut self) {
             self.app.on_exit(None);
         }
+
+        /// Where a picture (any texture but the font's) was drawn last frame.
+        fn picture(&self) -> Option<Rect> {
+            fn find(shape: &egui::epaint::Shape) -> Option<Rect> {
+                match shape {
+                    egui::epaint::Shape::Mesh(m) if m.texture_id != egui::TextureId::default() => Some(m.calc_bounds()),
+                    egui::epaint::Shape::Vec(shapes) => shapes.iter().find_map(find),
+                    _ => None,
+                }
+            }
+            self.last.as_ref()?.shapes.iter().find_map(|c| find(&c.shape))
+        }
+
+        fn note_text(&self) -> &str {
+            &self.app.st.open_note.as_ref().expect("a note is open").text
+        }
+    }
+
+    /// The formatted editor on a real class note with a table, a wiki link
+    /// and a picture kept in the notes folder, through the whole window:
+    /// table cells clicked, typed in, tabbed through and undone, a sentence
+    /// added, a checklist started, then saved, the app restarted and the
+    /// Markdown read back exactly.
+    #[test]
+    fn a_class_note_is_edited_formatted_saved_and_reopened_intact() {
+        let root = std::env::temp_dir().join(format!("magnetite-formatted-note-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let notes = root.join("notes");
+        let rel = "Biology/Week 3.md";
+        let original = "# Cell biology\n\nSee [[Week 2|last week]] first.\n\n| Organelle | Job |\n| --- | --- |\n| Nucleus | DNA |\n| Ribosome |  |\n\n![[cell.png]]\n";
+        std::fs::create_dir_all(notes.join("Biology")).unwrap();
+        std::fs::write(notes.join(rel), original).unwrap();
+        std::fs::write(notes.join("Biology/Week 2.md"), "# Week 2\n").unwrap();
+        image::RgbaImage::from_pixel(120, 80, image::Rgba([40, 120, 200, 255])).save(notes.join("Biology/cell.png")).unwrap();
+
+        let mut w = Window::open(&root);
+        w.frame(vec![]);
+        assert!(!w.app.st.settings.editor_markdown, "formatted editing is the default");
+        assert!(w.app.st.open_note(rel));
+        crate::notes::editor::start_writing(&mut w.app.st.editor, 0);
+        w.frame(vec![]);
+        w.frame(vec![]);
+        // It reads as a document: the link's label and the cells, no marks.
+        assert!(w.shows("Cell biology") && w.shows("See last week first.") && w.shows("Organelle") && w.shows("Nucleus"));
+        assert!(!w.shows("# Cell biology") && !w.shows("| Organelle | Job |"));
+        // The picture loads off the UI thread and is drawn at its own size.
+        for _ in 0..300 {
+            w.frame(vec![]);
+            if w.picture().is_some() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let picture = w.picture().expect("the picture from the notes folder is drawn");
+        assert!((picture.width() - 120.0).abs() < 1.0 && (picture.height() - 80.0).abs() < 1.0, "{picture:?}");
+
+        // Click a cell, add to it, Tab through the next row to its empty cell.
+        w.click_text("DNA");
+        w.key(Key::End, Modifiers::NONE);
+        w.frame(vec![Event::Text(" and RNA".into())]);
+        w.key(Key::Tab, Modifiers::NONE);
+        w.key(Key::Tab, Modifiers::NONE);
+        w.frame(vec![Event::Text("Makes proteins".into())]);
+        w.frame(vec![]);
+        assert!(w.note_text().contains("| Nucleus | DNA and RNA |\n| Ribosome | Makes proteins |\n"), "{}", w.note_text());
+        // Undo takes back the last edit only; redo puts it back.
+        w.key(Key::Z, Modifiers::COMMAND);
+        assert!(w.note_text().contains("| Nucleus | DNA and RNA |\n| Ribosome |  |\n"), "{}", w.note_text());
+        w.key(Key::Z, Modifiers::COMMAND | Modifiers::SHIFT);
+        assert!(w.note_text().contains("| Ribosome | Makes proteins |\n"), "{}", w.note_text());
+        // Tab in the last cell adds a row.
+        w.key(Key::Tab, Modifiers::NONE);
+        w.frame(vec![Event::Text("Mitochondrion".into())]);
+        w.key(Key::Tab, Modifiers::NONE);
+        w.frame(vec![Event::Text("Energy (ATP)".into())]);
+        w.frame(vec![]);
+
+        // A sentence after the link, clicked into without following it.
+        w.click_text("See last week first.");
+        w.key(Key::End, Modifiers::NONE);
+        w.frame(vec![Event::Text(" Review it before the quiz.".into())]);
+        w.frame(vec![]);
+        assert_eq!(w.app.st.open_note.as_ref().unwrap().rel, rel, "a plain click doesn't open the link");
+
+        // Below the picture: a checklist, started the way it's written.
+        let below = w.picture().expect("picture still drawn").center_bottom() + egui::vec2(0.0, 24.0);
+        w.press(below, true);
+        w.press(below, false);
+        w.frame(vec![]);
+        w.frame(vec![Event::Text("[ ] ".into())]);
+        w.frame(vec![Event::Text("Read chapter 4".into())]);
+        w.key(Key::Enter, Modifiers::NONE);
+        w.frame(vec![Event::Text("Lab report".into())]);
+        w.frame(vec![]);
+
+        w.key(Key::S, Modifiers::COMMAND);
+        let expected = "# Cell biology\n\nSee [[Week 2|last week]] first. Review it before the quiz.\n\n\
+            | Organelle | Job |\n| --- | --- |\n| Nucleus | DNA and RNA |\n| Ribosome | Makes proteins |\n| Mitochondrion | Energy (ATP) |\n\n\
+            ![[cell.png]]\n- [ ] Read chapter 4\n- [ ] Lab report";
+        assert_eq!(std::fs::read_to_string(notes.join(rel)).unwrap(), expected);
+        w.quit();
+
+        // Restart: the same Markdown, shown formatted again, and the source
+        // view in Settings shows it unchanged.
+        let mut w = Window::open(&root);
+        w.frame(vec![]);
+        assert!(w.app.st.open_note(rel));
+        w.frame(vec![]);
+        w.frame(vec![]);
+        assert_eq!(w.note_text(), expected);
+        assert!(w.shows("See last week first. Review it before the quiz.") && w.shows("Energy (ATP)") && w.shows("Read chapter 4"));
+        w.app.st.settings.editor_markdown = true;
+        w.frame(vec![]);
+        w.frame(vec![]);
+        assert_eq!(w.note_text(), expected);
+        w.quit();
+        assert_eq!(std::fs::read_to_string(notes.join(rel)).unwrap(), expected);
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     /// The scenario version history exists for, through the whole window:
@@ -2087,11 +2205,13 @@ mod entry_tests {
         let mut w = Window::open(&root);
         w.frame(vec![]);
         w.frame(vec![]);
-        // While typing in a note, Cmd/Ctrl+K inserts a link.
+        // While typing in a note, Cmd/Ctrl+K edits a link.
         w.key(Key::N, Modifiers::COMMAND | Modifiers::SHIFT);
         w.frame(vec![Event::Text("Lecture ".into())]);
         w.key(Key::K, Modifiers::COMMAND);
-        assert_eq!(w.app.st.open_note.as_ref().unwrap().text, "Lecture [](url)");
+        w.frame(vec![]);
+        assert!(visible(&w, "Web address or note name"), "the link editor opens");
+        assert_eq!(w.app.st.open_note.as_ref().unwrap().text, "Lecture ");
         assert!(!w.app.st.palette.open);
         // Elsewhere it searches.
         w.key(Key::T, Modifiers::COMMAND | Modifiers::SHIFT);
@@ -2100,8 +2220,10 @@ mod entry_tests {
         w.key(Key::K, Modifiers::COMMAND);
         assert!(!w.app.st.palette.open);
 
-        // Move Insert link to Cmd/Ctrl+L: then Cmd/Ctrl+K searches even while typing.
+        // Move Insert link to Cmd/Ctrl+L: then Cmd/Ctrl+K searches even while
+        // typing (here in Markdown source, which inserts the link's markup).
         w.app.st.settings.shortcuts.insert("insert_link".into(), vec!["Cmd+L".into()]);
+        w.app.st.settings.editor_markdown = true;
         w.key(Key::N, Modifiers::COMMAND | Modifiers::SHIFT);
         w.frame(vec![Event::Text("Lab ".into())]);
         w.key(Key::L, Modifiers::COMMAND);

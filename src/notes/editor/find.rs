@@ -10,7 +10,9 @@ pub(super) struct FindBar {
     pub query: String,
     replacement: String,
     focus: bool,
-    key: Option<u64>,
+    /// Count only matches formatted editing shows (not markup).
+    pub visible_only: bool,
+    key: Option<(u64, bool)>,
     hits: Vec<Range<usize>>,
     pub(super) active: usize,
 }
@@ -29,14 +31,22 @@ impl FindBar {
     }
 
     fn refresh(&mut self, text: &str) -> bool {
-        let key = hash_str(text);
+        let key = (hash_str(text), self.visible_only);
         if self.key == Some(key) {
             return false;
         }
         self.hits = markdown::matches(text, &self.query);
+        if self.visible_only {
+            markdown::rich::retain_visible(text, &mut self.hits);
+        }
         self.active = self.active.min(self.hits.len().saturating_sub(1));
         self.key = Some(key);
         true
+    }
+
+    /// The matches (byte ranges) as of the last time the bar was shown.
+    pub fn hits(&self) -> &[Range<usize>] {
+        &self.hits
     }
 
     fn selected(&self, text: &str) -> Option<Range<usize>> {

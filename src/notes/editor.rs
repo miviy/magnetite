@@ -1,8 +1,12 @@
 //! The edit and reading surfaces share a single plain Markdown buffer.
+//! Writing is either formatted (the note edited as it reads, see
+//! [`formatted`]) or the Markdown source in one text field.
 mod find;
+mod formatted;
+mod images;
 mod toolbar;
 
-use std::{fmt::Write, ops::Range, sync::Arc, time::Instant};
+use std::{fmt::Write, ops::Range, path::PathBuf, sync::Arc, time::Instant};
 
 use eframe::egui::{
     self,
@@ -45,6 +49,10 @@ pub struct EditorState {
     /// a rename keeps the position. The scroll areas keep stable ids, so
     /// opening notes does not accumulate scroll state.
     reset_scroll: [bool; 2],
+    /// Formatted editing's own state.
+    rich: formatted::Formatted,
+    /// Whether the last frame wrote in formatted mode.
+    formatted_mode: Option<bool>,
 }
 
 impl EditorState {
@@ -155,7 +163,7 @@ pub(super) fn toggle_mode(ed: &mut EditorState) {
     if ed.composing {
         return;
     }
-    if !ed.deferred_input.is_empty() {
+    if !ed.deferred_input.is_empty() || !ed.rich.idle() {
         // Apply queued typing first; `show` switches modes afterwards.
         ed.toggle_after_input = true;
         return;
@@ -320,6 +328,8 @@ fn format_action(action: Action, text: &mut String, selection: Range<usize>) -> 
 
 /// `keymap` and `active`: the shortcuts in effect and where they work this
 /// frame; the editor takes the keys of its own actions and the note's.
+/// `resolve` finds a picture link's file inside the notes folder.
+#[allow(clippy::too_many_arguments)]
 pub fn show(
     ui: &mut egui::Ui,
     note: &mut OpenNote,
@@ -328,15 +338,35 @@ pub fn show(
     keymap: &Keymap,
     active: Active,
     palette_open: bool,
+    resolve: &dyn Fn(&str) -> Option<PathBuf>,
 ) -> EditorOutput {
     let id = ui.make_persistent_id("markdown_body");
+    let formatted = !settings.editor_markdown;
+    if ed.formatted_mode != Some(formatted) {
+        if ed.formatted_mode.is_some() && !ed.composing {
+            // Switching modes keeps the text and the caret's place in it; the
+            // two undo histories start over, since neither knows the other's
+            // edits.
+            ed.reset_widget = true;
+            ed.rich.reset_history();
+            ed.deferred_input.clear();
+            ed.jump = Some(ed.selection.start);
+            ed.focus_body = ed.focused;
+            ed.layout = None;
+        }
+        ed.formatted_mode = Some(formatted);
+    }
     if ed.reset_widget {
         // A single slot also releases the previous note's undo data. An undo
         // after switching or externally reloading can never restore another note.
         egui::text_edit::TextEditState::default().store(ui.ctx(), id);
         ed.reset_widget = false;
     }
-    let body_focused = ui.memory(|m| m.has_focus(id));
+    let body_focused = if formatted { ed.focused && !ed.reading } else { ui.memory(|m| m.has_focus(id)) };
+    if formatted && body_focused {
+        // Typing queued last frame comes first, as in source editing.
+        ed.rich.replay(ui);
+    }
     // Whether the editor's own shortcuts apply follows this frame's focus.
     let active = Active { editor: active.note && body_focused && !ed.reading, typing: active.typing || body_focused, ..active };
     let mut output = EditorOutput::default();
@@ -362,7 +392,7 @@ pub fn show(
         ed.find.open = false;
         ed.focus_body = true;
     }
-    if body_focused && !ed.reading {
+    if body_focused && !ed.reading && !formatted {
         order_editor_input(ui, &mut ed.deferred_input, keymap);
     }
     // A rename queued behind an edit is replayed through order_editor_input
@@ -370,6 +400,12 @@ pub fn show(
     if ui.input_mut(|i| keymap.take(i, active, |a| a == Shortcut::RenameNote)).is_some() {
         ed.rename_after_input = true;
     }
+    if formatted && !ed.reading {
+        formatted::show(ui, note, ed, settings, keymap, active, palette_open, resolve, scroll_to, &mut output);
+        finish(ui, note, ed, &mut output);
+        return output;
+    }
+    ed.find.visible_only = false;
     let style = Style::from_ui(ui, settings);
     if !ed.reading {
         // A toolbar command never applies to provisional IME text.
@@ -569,20 +605,26 @@ pub fn show(
             });
         });
     });
+    finish(ui, note, ed, &mut output);
+    output
+}
+
+/// What every frame of the editor ends with, in either writing mode.
+fn finish(ui: &egui::Ui, note: &mut OpenNote, ed: &mut EditorState, output: &mut EditorOutput) {
     // Provisional composition text is not an edit to save yet: keep pushing
     // the idle autosave out until the composition is committed or cancelled.
     if output.changed || (ed.composing && note.last_edit.is_some()) {
         note.last_edit = Some(Instant::now());
     }
-    if ed.toggle_after_input && ed.deferred_input.is_empty() && !ed.composing {
+    let idle = ed.deferred_input.is_empty() && ed.rich.idle() && !ed.composing;
+    if ed.toggle_after_input && idle {
         ed.toggle_after_input = false;
         toggle_mode(ed);
         ui.ctx().request_repaint();
     }
-    if ed.deferred_input.is_empty() && !ed.composing {
+    if idle {
         output.rename = std::mem::take(&mut ed.rename_after_input);
     }
-    output
 }
 
 /// Only the three source characters in the checkbox are click targets.
@@ -628,7 +670,9 @@ mod tests {
                     checkpoint: None,
                 },
                 editor: EditorState::default(),
-                settings: Settings::default(),
+                // These tests cover Markdown source editing; formatted
+                // editing has its own in `formatted`.
+                settings: Settings { editor_markdown: true, ..Settings::default() },
                 keymap: Keymap::default(),
             };
             jump_to(&mut h.editor, text.chars().count());
@@ -651,7 +695,7 @@ mod tests {
             let _ = self.ctx.run_ui(input, |ui| {
                 egui::CentralPanel::default().show(ui, |ui| {
                     let active = Active { window: true, note: true, ..Default::default() };
-                    show(ui, &mut self.note, &mut self.editor, &self.settings, &self.keymap, active, false);
+                    show(ui, &mut self.note, &mut self.editor, &self.settings, &self.keymap, active, false, &|_| None);
                 });
             });
         }

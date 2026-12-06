@@ -1107,6 +1107,8 @@ dependencies = [
  "num-traits",
  "png",
  "tiff",
+ "zune-core",
+ "zune-jpeg",
 ]
 
 [[package]]
@@ -1317,6 +1319,7 @@ dependencies = [
  "chrono",
  "eframe",
  "icu_normalizer",
+ "image",
  "libc",
  "objc2 0.6.5",
  "objc2-app-kit 0.3.2",

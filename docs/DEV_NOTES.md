@@ -11,8 +11,9 @@ Magnetite is a memory-frugal productivity app in Rust built on **eframe/egui 0.3
   `ctx.request_repaint_after(d)`; never call `request_repaint()` every frame.
 * **No new dependencies** unless absolutely unavoidable (ask the integrator first). Current deps:
   `eframe` (glow, default_fonts, wayland, x11), `serde`, `serde_json`, and `chrono`. The editor uses
-  `icu_normalizer` and `unicode-segmentation` for Unicode text. On macOS, `objc2` and
-  `objc2-app-kit` connect the Quit menu item to the window’s save-on-close handling.
+  `icu_normalizer` and `unicode-segmentation` for Unicode text, and `image` (PNG and JPEG only;
+  eframe already builds it for the clipboard) for pictures in formatted notes. On macOS, `objc2`
+  and `objc2-app-kit` connect the Quit menu item to the window’s save-on-close handling.
 * **Correctness first.** No panics on user data: no `unwrap()` on anything derived from user input
   or files, careful char vs byte indexing (text is UTF-8; egui cursors are *char* indices).
 * Polished UX: consistent spacing, hover tooltips, keyboard support, empty states.
@@ -184,6 +185,29 @@ so the newest state is the note or task itself.
   `st.save_tasks()`, never `st.storage.save_tasks` directly, or edits skip the history.
 * The UI lives in `notes/ui/history.rs` (replaces the editor while open) and the History section
   of `views/detail.rs`.
+
+## Formatted note editing
+
+`settings.editor_markdown == false` (the default) edits notes formatted; `true` is the Markdown
+source editor. The Markdown text stays the only document either way.
+
+* `markdown/rich.rs` is the model: `Doc::parse` splits the note into blocks (one per line, plus
+  tables, fenced code, standalone pictures and rules) whose fields hold visible text with
+  per-character styles and source spans. Every edit (`edit`, `split`, `table_op`, …) returns new
+  Markdown that changes only the affected source and is checked by parsing it again, so text the
+  editor didn't touch is kept byte for byte.
+* `editor/formatted.rs` draws it. Every block is laid out each frame from a cache keyed by its
+  content, so heights are exact; only visible blocks are painted. Only the caret's field is a live
+  `TextEdit`, sharing its egui `Id` with the painted text so a press starts a drag selection.
+  At most one command key is handled per frame and keys behind it wait for the next frame, so
+  fast typing never runs out of order; input-method text is left to the `TextEdit` until it is
+  committed. Undo is the editor's own history of text splices (500 steps / 8 MB); switching modes
+  or a change from outside starts it over.
+* `editor/images.rs` shows standalone picture lines. Links resolve only through
+  `NoteStore::abs` (no symbolic links, nothing outside the notes folder) and web addresses are
+  never fetched. Files over 40 MB or 20,000 px aren't decoded; decoding runs on at most two
+  background threads, scales down to 2048 px, and textures are evicted past a 160 MB budget.
+* Find in formatted mode counts only text the reader sees (`FindBar::visible_only`).
 
 ## Other contracts added
 

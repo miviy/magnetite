@@ -2,6 +2,7 @@
 //! character, while the reading view uses the same tokens with markers hidden.
 pub(crate) mod commands;
 mod reading;
+pub(crate) mod rich;
 
 use crate::{model::Settings, theme};
 use eframe::egui::{self, text::LayoutJob, Color32, FontId, Stroke, TextFormat};
@@ -247,14 +248,14 @@ pub(crate) fn outline(text: &str) -> Vec<(u8, String, usize)> {
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct Style {
-    size: f32,
-    text: Color32,
-    weak: Color32,
-    accent: Color32,
-    link: Color32,
-    code_bg: Color32,
-    highlight: Color32,
-    find: Color32,
+    pub(crate) size: f32,
+    pub(crate) text: Color32,
+    pub(crate) weak: Color32,
+    pub(crate) accent: Color32,
+    pub(crate) link: Color32,
+    pub(crate) code_bg: Color32,
+    pub(crate) highlight: Color32,
+    pub(crate) find: Color32,
 }
 
 impl Style {
@@ -564,7 +565,9 @@ fn inline<'a>(s: &'a str, mut emit: impl FnMut(Span<'a>)) {
                     openings[n] = Some(tokens.len());
                 }
                 tokens.push(Token {
-                    text: mark,
+                    // A slice of the line (not the constant) so every span
+                    // knows where it came from.
+                    text: &s[pos..after],
                     piece: Piece::Delimiter { index: n, paired },
                 });
                 pos = after;

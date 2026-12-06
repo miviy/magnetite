@@ -1,0 +1,208 @@
+//! Pictures shown in formatted notes.
+//!
+//! Only files inside the notes folder are read (the caller resolves a link
+//! through the note store, which refuses links that leave it or follow a
+//! symbolic link), never anything from the web. Files are decoded off the UI
+//! thread with size limits, scaled down to at most `MAX_SIDE` pixels, and
+//! kept as textures only while there is room in a fixed budget.
+use eframe::egui::{self, ColorImage, TextureHandle, TextureOptions, Vec2};
+use std::{
+    collections::HashMap,
+    path::{Path, PathBuf},
+    sync::mpsc,
+};
+
+/// Larger files aren't read.
+const MAX_FILE: u64 = 40 << 20;
+/// Longest side kept, in pixels.
+const MAX_SIDE: u32 = 2048;
+/// Pictures larger than this aren't decoded at all.
+const MAX_DIMENSION: u32 = 20_000;
+/// Texture memory kept for pictures not on screen.
+const BUDGET: usize = 160 << 20;
+/// Pictures decoded at once.
+const THREADS: usize = 2;
+/// A link that found no file is looked up again after this many seconds.
+const RETRY: f64 = 3.0;
+
+enum Entry {
+    Waiting,
+    Ready { texture: TextureHandle, used: u64 },
+    Failed(&'static str),
+}
+
+pub(super) enum Pic {
+    Ready(egui::TextureId),
+    Loading,
+    Failed(&'static str),
+}
+
+type Decoded = (PathBuf, Result<ColorImage, &'static str>);
+
+pub(super) struct Images {
+    entries: HashMap<PathBuf, Entry>,
+    /// Decoded size of every picture seen, kept after its texture is freed
+    /// so the page keeps its layout.
+    sizes: HashMap<PathBuf, Vec2>,
+    queue: Vec<PathBuf>,
+    running: usize,
+    tx: mpsc::Sender<Decoded>,
+    rx: mpsc::Receiver<Decoded>,
+    frame: u64,
+    bytes: usize,
+    /// The note links are resolved from, and what each link found.
+    note: String,
+    resolved: HashMap<String, (Option<PathBuf>, f64)>,
+}
+
+impl Default for Images {
+    fn default() -> Self {
+        let (tx, rx) = mpsc::channel();
+        Self {
+            entries: HashMap::new(),
+            sizes: HashMap::new(),
+            queue: Vec::new(),
+            running: 0,
+            tx,
+            rx,
+            frame: 0,
+            bytes: 0,
+            note: String::new(),
+            resolved: HashMap::new(),
+        }
+    }
+}
+
+impl Images {
+    /// Links resolve from the note's folder: forget them if it moved.
+    pub(super) fn set_note(&mut self, rel: &str) {
+        if self.note != rel {
+            rel.clone_into(&mut self.note);
+            self.resolved.clear();
+        }
+    }
+
+    /// The file a picture link points at, if it is in the notes folder.
+    pub(super) fn path(&mut self, dest: &str, now: f64, resolve: &dyn Fn(&str) -> Option<PathBuf>) -> Option<PathBuf> {
+        if let Some((path, when)) = self.resolved.get(dest) {
+            if path.is_some() || now - when < RETRY {
+                return path.clone();
+            }
+        }
+        let path = resolve(dest);
+        self.resolved.insert(dest.to_owned(), (path.clone(), now));
+        path
+    }
+
+    /// The picture's size in pixels, once it has been decoded.
+    pub(super) fn size_of(&self, path: &Path) -> Option<Vec2> {
+        self.sizes.get(path).copied()
+    }
+
+    /// The picture to draw now, loading it if needed.
+    pub(super) fn get(&mut self, ctx: &egui::Context, path: &Path) -> Pic {
+        self.receive(ctx);
+        match self.entries.get_mut(path) {
+            Some(Entry::Ready { texture, used }) => {
+                *used = self.frame;
+                Pic::Ready(texture.id())
+            }
+            Some(Entry::Failed(why)) => Pic::Failed(why),
+            Some(Entry::Waiting) => Pic::Loading,
+            None => {
+                self.entries.insert(path.to_owned(), Entry::Waiting);
+                self.queue.push(path.to_owned());
+                self.start(ctx);
+                Pic::Loading
+            }
+        }
+    }
+
+    fn start(&mut self, ctx: &egui::Context) {
+        while self.running < THREADS {
+            let Some(path) = self.queue.pop() else { break };
+            let tx = self.tx.clone();
+            let repaint = ctx.clone();
+            let job = path.clone();
+            let spawned = std::thread::Builder::new().name("picture".into()).spawn(move || {
+                let result = decode(&job);
+                let _ = tx.send((job, result));
+                repaint.request_repaint();
+            });
+            match spawned {
+                Ok(_) => self.running += 1,
+                Err(_) => {
+                    self.entries.insert(path, Entry::Failed("Couldn't load the picture"));
+                }
+            }
+        }
+    }
+
+    fn receive(&mut self, ctx: &egui::Context) {
+        while let Ok((path, result)) = self.rx.try_recv() {
+            self.running = self.running.saturating_sub(1);
+            let entry = match result {
+                Ok(image) => {
+                    let [w, h] = image.size;
+                    self.sizes.insert(path.clone(), egui::vec2(w as f32, h as f32));
+                    self.bytes += w * h * 4;
+                    let name = format!("note-picture:{}", path.display());
+                    Entry::Ready { texture: ctx.load_texture(name, image, TextureOptions::LINEAR), used: self.frame }
+                }
+                Err(why) => Entry::Failed(why),
+            };
+            self.entries.insert(path, entry);
+        }
+        self.start(ctx);
+    }
+
+    /// Free the textures used longest ago while over budget, never one drawn
+    /// this frame. A freed picture loads again when it comes into view.
+    pub(super) fn end_frame(&mut self) {
+        let frame = self.frame;
+        self.frame += 1;
+        while self.bytes > BUDGET {
+            let oldest = self
+                .entries
+                .iter()
+                .filter_map(|(p, e)| match e {
+                    Entry::Ready { used, .. } if *used < frame => Some((*used, p.clone())),
+                    _ => None,
+                })
+                .min();
+            let Some((_, path)) = oldest else { break };
+            if let Some(Entry::Ready { texture, .. }) = self.entries.remove(&path) {
+                let [w, h] = texture.size();
+                self.bytes = self.bytes.saturating_sub(w * h * 4);
+            }
+        }
+    }
+}
+
+fn decode(path: &Path) -> Result<ColorImage, &'static str> {
+    let meta = std::fs::metadata(path).map_err(|_| "Couldn't read the picture")?;
+    if !meta.is_file() {
+        return Err("Picture not found in the notes folder");
+    }
+    if meta.len() > MAX_FILE {
+        return Err("The picture is too large to show");
+    }
+    let bytes = std::fs::read(path).map_err(|_| "Couldn't read the picture")?;
+    let mut reader = image::ImageReader::new(std::io::Cursor::new(bytes))
+        .with_guessed_format()
+        .map_err(|_| "Couldn't read the picture")?;
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(MAX_DIMENSION);
+    limits.max_image_height = Some(MAX_DIMENSION);
+    limits.max_alloc = Some(512 << 20);
+    reader.limits(limits);
+    let picture = reader.decode().map_err(|_| "Only PNG and JPEG pictures are shown")?;
+    let picture = if picture.width() > MAX_SIDE || picture.height() > MAX_SIDE {
+        picture.resize(MAX_SIDE, MAX_SIDE, image::imageops::FilterType::Triangle)
+    } else {
+        picture
+    };
+    let rgba = picture.to_rgba8();
+    let size = [rgba.width() as usize, rgba.height() as usize];
+    Ok(ColorImage::from_rgba_unmultiplied(size, rgba.as_raw()))
+}

@@ -292,6 +292,7 @@ enum Action {
     FocusTitle,
     CloseNote,
     CopyMarkdown,
+    ToggleMarkdownSource,
     ToggleOutline,
     ToggleReading,
     JumpTo(usize),
@@ -1231,7 +1232,10 @@ fn note_page(ui: &mut egui::Ui, st: &mut AppState) {
     }
 
     if let Some(note) = st.open_note.as_mut() {
-        let out = editor::show(ui, note, &mut st.editor, &st.settings, &st.keymap, st.key_scopes, st.palette.open);
+        let notes = &st.notes;
+        let folder = parent_rel(&note.rel).to_owned();
+        let resolve = |raw: &str| attachment(notes, &folder, raw);
+        let out = editor::show(ui, note, &mut st.editor, &st.settings, &st.keymap, st.key_scopes, st.palette.open, &resolve);
         if out.rename {
             st.notes_ui.title_focus = TitleFocus::SelectAll;
             ui.ctx().request_repaint();
@@ -1295,7 +1299,8 @@ fn view_controls(ui: &mut egui::Ui, st: &mut AppState, pal: &Palette, wide: bool
     let tasks_on = st.settings.tasks_section;
     let rename_keys = st.keymap.hint(Shortcut::RenameNote);
     let history_keys = st.keymap.hint(Shortcut::VersionHistory);
-    egui::Popup::menu(&more).show(|ui| more_menu(ui, &note.rel, pal, tasks_on, [&rename_keys, &history_keys], actions));
+    let markdown = st.settings.editor_markdown;
+    egui::Popup::menu(&more).show(|ui| more_menu(ui, &note.rel, pal, tasks_on, markdown, [&rename_keys, &history_keys], actions));
 
     let shown = st.settings.editor_show_outline && wide;
     let outline = ui.add_enabled_ui(wide, |ui| icons::button(ui, Icon::Outline, shown, "Show or hide the heading outline")).inner;
@@ -1381,7 +1386,9 @@ fn location(ui: &mut egui::Ui, st: &mut AppState, pal: &Palette, actions: &mut V
 }
 
 /// `keys`: the current shortcuts for Rename and Version history.
-fn more_menu(ui: &mut egui::Ui, rel: &str, pal: &Palette, tasks_on: bool, keys: [&str; 2], actions: &mut Vec<Action>) {
+/// `markdown`: notes are edited as Markdown source.
+#[allow(clippy::too_many_arguments)]
+fn more_menu(ui: &mut egui::Ui, rel: &str, pal: &Palette, tasks_on: bool, markdown: bool, keys: [&str; 2], actions: &mut Vec<Action>) {
     let [rename_keys, history_keys] = keys;
     ui.set_min_width(200.0);
     if ui.button("All notes").clicked() {
@@ -1399,6 +1406,10 @@ fn more_menu(ui: &mut egui::Ui, rel: &str, pal: &Palette, tasks_on: bool, keys: 
     }
     if ui.button("Copy as Markdown").clicked() {
         actions.push(Action::CopyMarkdown);
+    }
+    let source = egui::Button::selectable(markdown, "Edit Markdown source");
+    if ui.add(source).on_hover_text("Edit the Markdown with its symbols instead of formatted text (for every note; also in Settings)").clicked() {
+        actions.push(Action::ToggleMarkdownSource);
     }
     let history = egui::Button::new("Version history").shortcut_text(history_keys);
     if ui.add(history).on_hover_text("See, compare and restore earlier versions of this note").clicked() {
@@ -1595,6 +1606,10 @@ fn apply(ui: &egui::Ui, st: &mut AppState, action: Action) {
                 ui.ctx().copy_text(n.text.clone());
                 st.toast("Copied as Markdown");
             }
+        }
+        Action::ToggleMarkdownSource => {
+            st.settings.editor_markdown = !st.settings.editor_markdown;
+            st.settings_dirty = true;
         }
         Action::ToggleOutline => {
             st.settings.editor_show_outline = !st.settings.editor_show_outline;
@@ -2068,17 +2083,10 @@ fn handle_link(ui: &egui::Ui, st: &mut AppState, raw: &str) {
 
     if is_file_link(&target.path) {
         // An attachment next to the notes: open it with the default app.
-        let candidates =
-            [if target.root { None } else { join_rel(parent_rel(&cur_rel), &target.path) }, join_rel("", &target.path)];
-        for rel in candidates.iter().flatten() {
-            if let Ok(p) = st.notes.abs(rel) {
-                if p.is_file() {
-                    spawn_helper(st, open_command(&p), "the file");
-                    return;
-                }
-            }
+        match attachment(&st.notes, parent_rel(&cur_rel), raw) {
+            Some(p) => spawn_helper(st, open_command(&p), "the file"),
+            None => st.toast_err(format!("Couldn't find \u{201c}{}\u{201d}", target.path)),
         }
-        st.toast_err(format!("Couldn't find \u{201c}{}\u{201d}", target.path));
         return;
     }
 
@@ -2092,6 +2100,21 @@ fn handle_link(ui: &egui::Ui, st: &mut AppState, raw: &str) {
     if let Some(rel) = new_note(st, folder.as_deref(), NewName::Fixed(&name), "", Caret::Start) {
         st.toast_ok(format!("Created \u{201c}{}\u{201d}", display_name(&rel)));
     }
+}
+
+/// The file a link points at inside the notes folder: relative to `folder`
+/// (the linking note's), then from the root. Never a web address, and never
+/// a path that leaves the notes folder or goes through a symbolic link.
+fn attachment(notes: &super::store::NoteStore, folder: &str, raw: &str) -> Option<std::path::PathBuf> {
+    if external_url(raw).is_some() || other_url_scheme(raw).is_some() {
+        return None;
+    }
+    let target = parse_link(raw);
+    if target.path.is_empty() {
+        return None;
+    }
+    let candidates = [if target.root { None } else { join_rel(folder, &target.path) }, join_rel("", &target.path)];
+    candidates.iter().flatten().find_map(|rel| notes.abs(rel).ok().filter(|p| p.is_file()))
 }
 
 fn jump_to_anchor(st: &mut AppState, anchor: &str) {

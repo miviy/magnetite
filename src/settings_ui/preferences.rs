@@ -263,6 +263,10 @@ pub(super) fn tasks(ui: &mut Ui, s: &mut Settings, d: &Settings) {
 
 pub(super) fn notes(ui: &mut Ui, s: &mut Settings, d: &Settings) {
     group(ui, "Note editor", |ui| {
+        row(ui, "Editing", &mut s.editor_markdown, d.editor_markdown, |ui, v| {
+            choice(ui, v, &[false, true], |markdown| if markdown { "Markdown source" } else { "Formatted" })
+                .on_hover_text("Formatted: notes look as they read while you type, like a word processor.\nMarkdown source: edit the plain Markdown with its symbols.\nThe file is the same either way.")
+        });
         row(ui, "Font size", &mut s.editor_font_size, d.editor_font_size, |ui, v| {
             number(ui, v, 8.0..=40.0, " pt", 0.2)
         });

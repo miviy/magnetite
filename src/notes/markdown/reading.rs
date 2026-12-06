@@ -108,7 +108,7 @@ fn text_of(galley: &egui::Galley, range: std::ops::Range<usize>) -> String {
 }
 
 /// `s` with Markdown backslash escapes of ASCII punctuation removed.
-fn unescape(s: &str) -> std::borrow::Cow<'_, str> {
+pub(super) fn unescape(s: &str) -> std::borrow::Cow<'_, str> {
     if !s.contains('\\') {
         return s.into();
     }
@@ -141,13 +141,13 @@ fn glyph_at(galley: &egui::Galley, p: egui::Pos2) -> Option<usize> {
 }
 
 /// Whether the byte at `at` is escaped by an odd run of backslashes before it.
-fn escaped_at(s: &str, at: usize) -> bool {
+pub(super) fn escaped_at(s: &str, at: usize) -> bool {
     !s.as_bytes()[..at].iter().rev().take_while(|&&b| b == b'\\').count().is_multiple_of(2)
 }
 
 /// Cells of a table row. At most one unescaped border pipe is removed at each
 /// edge, so `|| Name |` keeps its empty first cell.
-fn table_cells(line: &str) -> impl Iterator<Item = &str> {
+pub(super) fn table_cells(line: &str) -> impl Iterator<Item = &str> {
     let line = line.trim();
     let line = line.strip_prefix('|').unwrap_or(line);
     let row = match line.strip_suffix('|') {
@@ -164,7 +164,7 @@ fn table_cells(line: &str) -> impl Iterator<Item = &str> {
 
 /// A cell's text with escaped pipes decoded. GFM requires `\|` for a literal
 /// pipe in a cell, inside code spans too, and drops the backslash.
-fn decode_pipes(cell: &str) -> std::borrow::Cow<'_, str> {
+pub(super) fn decode_pipes(cell: &str) -> std::borrow::Cow<'_, str> {
     if !cell.contains("\\|") {
         return cell.into();
     }
@@ -178,7 +178,7 @@ fn decode_pipes(cell: &str) -> std::borrow::Cow<'_, str> {
     out.into()
 }
 
-fn separator_row(line: &str) -> bool {
+pub(super) fn separator_row(line: &str) -> bool {
     table_cells(line).all(|c| {
         let s = c.trim().trim_matches(':');
         s.len() >= 3 && s.bytes().all(|c| c == b'-')
