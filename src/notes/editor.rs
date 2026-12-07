@@ -139,19 +139,22 @@ impl EditorState {
         self.inserts.push((markup, mark));
     }
 
-    /// The open note moved from `from` to `to`, taking along the image
-    /// files and folders in `moved` (old, new): rewrite the links of
-    /// pictures still waiting to go in, as the note's own links were.
+    /// The open note moved from `from` to `to` (or stayed, `from == to`),
+    /// and the image files and folders in `moved` (old, new) moved: rewrite
+    /// the links of pictures still waiting to go in, as the note's own
+    /// links were.
     pub(crate) fn note_moved(&mut self, from: &str, to: &str, moved: &[(String, String)]) {
         let mv = links::Move { from, to, moved };
+        // A note that stayed changes only links to files that moved.
+        let rewrite = |text: &str| if from == to { links::follow_files(text, from, moved) } else { links::rewrite(text, &mv) };
         for (markup, _) in &mut self.inserts {
-            let edits = links::rewrite(markup, &mv);
+            let edits = rewrite(markup);
             *markup = links::apply(markup, &edits);
         }
         // A destination alone is rewritten as the link it will be.
         let follow = |dest: &mut String| {
             let link = format!("![]({dest})");
-            let edits = links::rewrite(&link, &mv);
+            let edits = rewrite(&link);
             let link = links::apply(&link, &edits);
             if let Some(moved) = link.strip_prefix("![](").and_then(|l| l.strip_suffix(')')) {
                 *dest = moved.to_owned();
@@ -181,6 +184,10 @@ impl EditorState {
             if self.marks.span(mark).is_none() {
                 self.superseded.retain(|m| *m != mark);
                 self.choosing.retain(|(m, _)| *m != mark);
+                // A chooser that returns a file later has nothing left of it to replace.
+                for (_, earlier) in &mut self.choosing {
+                    earlier.retain(|m| *m != mark);
+                }
             }
         }
     }
@@ -777,8 +784,9 @@ pub fn show(
         && ui.input(|i| i.raw.hovered_files.iter().any(|f| f.path.as_deref().is_none_or(|p| !is_calendar_file(p))));
     let mut scroll_to = ed.jump.take();
     // Finished drops and relinks, in the order they arrived. Never into
-    // provisional IME text: they wait for the composition to end.
-    if !ed.composing && (!ed.inserts.is_empty() || !ed.relinks.is_empty()) {
+    // provisional IME text: they wait for the composition to end, and for
+    // the text to be Markdown again if it stopped being.
+    if !ed.composing && format == Format::Markdown && (!ed.inserts.is_empty() || !ed.relinks.is_empty()) {
         for (markup, mark) in std::mem::take(&mut ed.inserts) {
             let caret = commands::byte_at(&note.text, ed.selection.end);
             // Where it was dropped, which typing since may have moved (where
@@ -818,11 +826,14 @@ pub fn show(
                 (_, Some((span, false))) => view::relink_change(&note.text, &relink, Some(span), &dest),
                 (None, None) => view::relink_change(&note.text, &relink, None, &dest),
             };
-            if change.is_some_and(|c| apply_change(ui.ctx(), id, note, ed, &c)) {
-                ed.marks.follow(&note.text);
-                output.changed = true;
-            } else {
-                output.missed += 1;
+            match change.filter(|c| apply_change(ui.ctx(), id, note, ed, c)) {
+                Some(c) => {
+                    // A chooser still open for the same image keeps its
+                    // place on it: the file chosen there replaces this one.
+                    ed.marks.follow_rewrite(&[c.as_edit()], &note.text);
+                    output.changed = true;
+                }
+                None => output.missed += 1,
             }
         }
         if output.changed && scroll_to.is_none() {
@@ -1269,6 +1280,12 @@ fn mark_image_request(ed: &mut EditorState, note: &OpenNote, request: Request) -
 pub(crate) fn drop_place(ed: &mut EditorState, text: &str, mark: u64) -> Option<usize> {
     ed.marks.follow(text);
     ed.marks.get(mark).map(|(at, _)| at)
+}
+
+/// Pictures waiting for the next frame to go into the text.
+#[cfg(test)]
+pub(crate) fn pending_inserts(ed: &EditorState) -> Vec<&str> {
+    ed.inserts.iter().map(|(markup, _)| markup.as_str()).collect()
 }
 
 /// Image relinks waiting for the next frame.
@@ -1991,6 +2008,27 @@ mod tests {
         h.frame(vec![], Modifiers::NONE);
         assert_eq!((h.note.text.as_str(), h.out.missed), (text, 0));
         assert!(h.editor.superseded.is_empty());
+        // The earlier choice goes in while the chooser is still open: the
+        // file chosen then still replaces it, and closing the chooser
+        // without one keeps it.
+        for cancel in [false, true] {
+            let mut h = Harness::new(text);
+            let first = choose(&mut h, "gone.png", 0);
+            let open = locate(&mut h, "gone.png", 0);
+            h.editor.relink_image(first, "first.png".into());
+            h.frame(vec![], Modifiers::NONE);
+            assert_eq!(h.note.text, "![a](first.png)\n![a](other.png)\n");
+            if cancel {
+                h.editor.release_mark(open.mark);
+            } else {
+                h.editor.chosen(open.mark);
+                h.editor.relink_image(open, "second.png".into());
+                h.frame(vec![], Modifiers::NONE);
+            }
+            let want = if cancel { "first.png" } else { "second.png" };
+            assert_eq!((h.note.text.as_str(), h.out.missed), (format!("![a]({want})\n![a](other.png)\n").as_str(), 0));
+            assert!(h.editor.superseded.is_empty() && h.editor.choosing.is_empty(), "cancel: {cancel}");
+        }
         // A chooser closed without a file replaces nothing: the earlier
         // choice still goes in.
         let mut h = Harness::new(text);
@@ -2141,12 +2179,17 @@ mod tests {
             std::thread::sleep(Duration::from_millis(5));
         }
         assert!(placed_image_sizes(&h.editor).is_empty());
+        // A picture finished for it waits while it isn't edited as Markdown.
+        h.editor.insert_image("![n](new.png)".into(), None);
+        h.frame(vec![], Modifiers::NONE);
+        assert_eq!((h.note.text.as_str(), super::pending_inserts(&h.editor).len()), ("![w](Plan.assets/wide.png)\nAfter", 1));
         // Edited as Markdown, the same file shows its picture and takes drops.
         h.settings.markdown_in_text = true;
         h.frame_dropping(vec![], Modifiers::NONE, vec![file("/a/one.png")]);
         assert!(h.out.drop_mark.is_some());
         settle(&mut h);
         assert_eq!(placed_image_sizes(&h.editor).first(), Some(&egui::vec2(120.0, 60.0)));
+        assert!(h.note.text.contains("![n](new.png)") && super::pending_inserts(&h.editor).is_empty());
         std::fs::remove_dir_all(root).unwrap();
     }
 
@@ -2158,16 +2201,16 @@ mod tests {
         image::RgbaImage::from_pixel(120, 60, image::Rgba([9, 9, 9, 255])).save(root.join("Math/Calculus.assets/wide.png")).unwrap();
         let mut h = Harness::new("Limits\n![w](Calculus.assets/wide.png) ![m](Calculus.assets/missing.png)\nAfter");
         h.root = root.clone();
+        // The missing one gets a card offering to find it (no longer the
+        // taller tile shown while its file is looked at).
+        let ready = |sizes: &[egui::Vec2]| sizes.len() == 2 && sizes[0] == egui::vec2(120.0, 60.0) && sizes[1].y == view::CARD_H;
         let deadline = Instant::now() + Duration::from_secs(10);
-        while placed_image_sizes(&h.editor).first() != Some(&egui::vec2(120.0, 60.0)) && Instant::now() < deadline {
+        while !ready(&placed_image_sizes(&h.editor)) && Instant::now() < deadline {
             h.frame(vec![], Modifiers::NONE);
             std::thread::sleep(Duration::from_millis(5));
         }
         let sizes = placed_image_sizes(&h.editor);
-        assert_eq!(sizes.first(), Some(&egui::vec2(120.0, 60.0)), "{sizes:?}");
-        // The missing one gets a card offering to find it.
-        assert_eq!(sizes.len(), 2);
-        assert!(sizes[1].y >= 60.0, "{sizes:?}");
+        assert!(ready(&sizes), "{sizes:?}");
         // The images belong to this note's folder: another note doesn't reuse them.
         h.note.rel = "Other.md".into();
         h.frame(vec![], Modifiers::NONE);

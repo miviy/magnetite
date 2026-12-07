@@ -237,7 +237,10 @@ decoding, textures) and `view` (layout and drawing in the editor and reading vie
 * Pictures belong to Markdown. They are shown, dropped and inserted only where the text is edited as
   Markdown (`Format::editing`, so a `.txt` with Markdown in plain text too); elsewhere a drop is
   refused with a toast. Only `.md` notes have an image folder (`links::assets_owner`): a
-  `.markdown` beside one would claim the same folder. Moves rewrite image links only in Markdown
+  `.markdown` beside one would claim the same folder. Any other note keeps the pictures added to it
+  in the shared folder when Settings says "beside the note" (`attach::storage_for`). Pictures that
+  finish after the text stopped being Markdown are not added (`finish_import`), and queued ones
+  wait in the editor until it is Markdown again. Moves rewrite image links only in Markdown
   files, so other formats keep their text exactly, and a folder holding a document of any format is
   never taken for an image folder (`store::files_only`).
 * Never read an image file on the UI thread. `ImageCache` sends header probes and decodes to one
@@ -279,11 +282,13 @@ decoding, textures) and `view` (layout and drawing in the editor and reading vie
   same letters stays between the same ones.
   Release a mark on every path that drops its file. Queued pictures follow a move (`note_moved`).
 * Only a folder holding nothing but files (`store::files_only`) is treated as a note's image
-  folder: moved, deleted, hidden in the tree and in trash items. The shared folder is hidden only
+  folder: moved, deleted, hidden in the tree and in trash items. A folder inside it, even a hidden
+  one, or an entry that can't be read makes it the user's folder. The shared folder is hidden only
   while it holds pictures alone (`store::pictures_only`, by name), and Settings can never name it
   like a note's own folder (`clean_folder` refuses `*.assets`), so no folder serves both. Moving onto a taken image folder
   merges into it (`FolderMove::Merged`): only ordinary files move, each mapped one by one (also
-  when the merge stops part way), clashes numbered. A folder with notes in the way stays put and
+  when the merge stops part way), clashes numbered. Links to files that weren't there keep naming
+  the old folder, never the other folder's file of that name. A folder with notes in the way stays put and
   the links point to where the images stayed.
 * A move rewrites image links in the note's earlier versions too (`rewrite_version_links`), so a
   restored version finds its pictures. `follow_images` therefore runs before `follow_history`.

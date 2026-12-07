@@ -66,7 +66,7 @@ fn paragraph_with(ui: &mut egui::Ui, text: &str, kind: Block, style: Style, out:
     let mut images: Vec<Embed> = Vec::new();
     let mut shown_inline: Vec<Embed> = Vec::new();
     let mut char_pos = 0;
-    let (note, broken_link) = (out.note, out.broken);
+    let (note, broken_link, table) = (out.note, out.broken, out.table);
     let pics = out.pics.as_deref();
     inline(text, |mut span| {
         if span.ink == Ink::Marker {
@@ -96,6 +96,9 @@ fn paragraph_with(ui: &mut egui::Ui, text: &str, kind: Block, style: Style, out:
         // show the characters they stand for.
         let shown = match span.ink {
             Ink::Link(_) => unescape(span.text),
+            // In a table cell `\|` is a pipe, in code too (elsewhere the
+            // backslash is an escape, which reads as a marker).
+            _ if table => decode_pipes(span.text),
             _ => std::borrow::Cow::Borrowed(span.text),
         };
         let end = char_pos + shown.chars().count();
@@ -290,8 +293,8 @@ fn table_cells(line: &str) -> impl Iterator<Item = &str> {
     })
 }
 
-/// A cell's text with escaped pipes decoded. GFM requires `\|` for a literal
-/// pipe in a cell, inside code spans too, and drops the backslash.
+/// Text of a table cell with escaped pipes decoded. GFM requires `\|` for
+/// a literal pipe in a cell, inside code spans too, and drops the backslash.
 fn decode_pipes(cell: &str) -> std::borrow::Cow<'_, str> {
     if !cell.contains("\\|") {
         return cell.into();
@@ -482,9 +485,10 @@ pub(crate) fn render(
                             .max_col_width(space.max(24.0))
                             .show(ui, |ui| {
                                 let mut bottom = f32::NEG_INFINITY;
+                                // Cells stay slices of the note, so their
+                                // images are found in it.
                                 for cell in table_cells(line) {
-                                    let cell = decode_pipes(cell.trim());
-                                    let r = paragraph_with(ui, &cell, Block::Plain, style, &mut out, true);
+                                    let r = paragraph_with(ui, cell.trim(), Block::Plain, style, &mut out, true);
                                     bottom = bottom.max(r.rect.bottom());
                                 }
                                 ui.end_row();
@@ -500,13 +504,7 @@ pub(crate) fn render(
                                     offset += row.chars().count();
                                     let mut bottom = f32::NEG_INFINITY;
                                     for cell in table_cells(row).take(cols) {
-                                        let r = paragraph(
-                                            ui,
-                                            &decode_pipes(cell.trim()),
-                                            Block::Plain,
-                                            style,
-                                            &mut out,
-                                        );
+                                        let r = paragraph(ui, cell.trim(), Block::Plain, style, &mut out);
                                         bottom = bottom.max(r.rect.bottom());
                                     }
                                     ui.end_row();
@@ -542,6 +540,32 @@ pub(crate) fn render(
 #[cfg(test)]
 mod tests {
     use super::{decode_pipes, separator_row, table_cells};
+    use crate::notes::markdown::{inline, Ink};
+
+    /// A cell with an escaped pipe is still a slice of the note: its image
+    /// is found there, so it stays a picture link in the reading view.
+    #[test]
+    fn images_in_cells_with_escaped_pipes_are_found_in_the_note() {
+        let note = "| ![p](p.png) \\| caption | `a\\|b` |\n| --- | --- |\n";
+        let line = note.lines().next().unwrap();
+        let cells: Vec<&str> = table_cells(line).map(str::trim).collect();
+        let mut found = Vec::new();
+        inline(cells[0], |span| {
+            if let Ink::Image(dest) = span.ink {
+                found.push(crate::notes::images::view::embed_in(note, span.text, dest, std::path::Path::new("/notes"), "N.md").is_some());
+            }
+        });
+        assert_eq!(found, [true]);
+        // Its escaped pipe reads as a pipe: the backslash is a marker.
+        let mut text = String::new();
+        inline(cells[0], |span| {
+            if span.ink != Ink::Marker && !matches!(span.ink, Ink::Image(_)) {
+                text.push_str(span.text);
+            }
+        });
+        assert_eq!(text.trim(), "| caption");
+        assert_eq!(decode_pipes(cells[1]), "`a|b`");
+    }
 
     #[test]
     fn link_labels_show_their_escaped_characters() {

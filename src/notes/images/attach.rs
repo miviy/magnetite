@@ -208,11 +208,23 @@ pub struct LinkRewrite {
     pub rel: String,
     /// Hash of the text the edits apply to.
     pub before: u64,
+    /// Hash of the text written.
+    pub after: u64,
     pub edits: Vec<links::Edit>,
 }
 
 fn refuse(text: impl Into<String>) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidInput, text.into())
+}
+
+/// How pictures added to the note at `note_rel` are kept under `setting`.
+/// A note without a folder of its own beside it (only `.md` notes have
+/// one, see [`links::assets_owner`]) keeps them in the shared folder.
+pub fn storage_for(note_rel: &str, setting: ImageStorage) -> ImageStorage {
+    match setting {
+        ImageStorage::NoteFolder if assets_rel(note_rel).is_none() => ImageStorage::SharedFolder,
+        setting => setting,
+    }
 }
 
 impl NoteStore {
@@ -455,8 +467,21 @@ impl NoteStore {
             let rel = format!("{folder}/{candidate}");
             match fs::symlink_metadata(&path) {
                 Ok(meta) => {
-                    if meta.is_file() && meta.len() == len && same_content(&path, source)? {
-                        return Ok(Stored::Named(rel, true));
+                    if meta.is_file() && meta.len() == len {
+                        match same_content(&path, source) {
+                            Ok(true) => return Ok(Stored::Named(rel, true)),
+                            Ok(false) => {}
+                            // It went while being compared (its folder moved
+                            // with the note, say): look at the name again.
+                            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                                retries += 1;
+                                if retries > 100 {
+                                    return Err(io::Error::other("The image folder kept changing while the image was copied"));
+                                }
+                                continue;
+                            }
+                            Err(e) => return Err(e),
+                        }
                     }
                     candidate = names.next().ok_or_else(|| io::Error::other("Could not find a free file name"))?;
                     continue;
@@ -518,8 +543,11 @@ impl NoteStore {
                 if let (Some(s), Some(d)) = (&src, &dst) {
                     self.image_moves.extend(moved.iter().map(|(old, new)| (format!("{s}/{old}"), format!("{d}/{new}"))));
                 }
-                // Files that weren't moved are still found where they stayed.
-                (if emptied { dst.clone() } else { src.clone() }, moved)
+                // Files that weren't moved are still found where they
+                // stayed. Once none stayed, a link to a file that wasn't
+                // there keeps naming the old folder, never a file of the
+                // same name in the other one.
+                (if emptied { None } else { src.clone() }, moved)
             }
             Ok(FolderMove::Untouched) => (None, Vec::new()),
             Ok(FolderMove::Blocked(folder)) => {
@@ -536,12 +564,14 @@ impl NoteStore {
         // exactly as it was written.
         let Some(links_from) = links_from.filter(|_| Format::of(to) == Some(Format::Markdown)) else { return };
         let mut map = vec![(from.to_owned(), to.to_owned())];
-        if let (Some(written), Some(now)) = (assets_rel(links_from), images_at) {
+        if let Some(written) = assets_rel(links_from) {
             // Files moved one by one first: the first mapping that fits is used.
             if let Some(d) = &dst {
                 map.extend(moved.iter().map(|(old, new)| (format!("{written}/{old}"), format!("{d}/{new}"))));
             }
-            map.push((written, now));
+            if let Some(now) = images_at {
+                map.push((written, now));
+            }
         }
         if let Err(e) = self.rewrite_note(links_from, to, &map) {
             self.warn_images(format!("Could not update the image links in \u{201c}{}\u{201d}: {e}", note_name(to)));
@@ -615,8 +645,9 @@ impl NoteStore {
         if edits.is_empty() {
             return Ok(());
         }
-        atomic_write(&path, links::apply(&text, &edits).as_bytes())?;
-        self.link_rewrites.push(LinkRewrite { rel: to.to_owned(), before: hash_str(&text), edits });
+        let new = links::apply(&text, &edits);
+        atomic_write(&path, new.as_bytes())?;
+        self.link_rewrites.push(LinkRewrite { rel: to.to_owned(), before: hash_str(&text), after: hash_str(&new), edits });
         Ok(())
     }
 
@@ -969,6 +1000,26 @@ mod tests {
         }
         assert_eq!(fs::read(root.join("B.assets/q 2.png")).unwrap(), png(2));
         assert_eq!((fs::read(root.join("B.assets/p.png")).unwrap(), fs::read(root.join("B.assets/q.png")).unwrap()), (png(3), png(4)));
+        fs::remove_dir_all(base).unwrap();
+    }
+
+    /// A merge that empties the folder links each moved file where it went.
+    /// A link to a file that wasn't there stays as written: it never takes
+    /// the other folder's picture of that name.
+    #[test]
+    fn a_missing_picture_never_becomes_the_other_folders_after_a_merge() {
+        let base = tmp("merge-missing");
+        let root = base.join("notes");
+        let mut store = NoteStore::new(root.clone());
+        let note = store.create_note("", "A", Format::Markdown, "![p](A.assets/p.png) ![q](A.assets/q.png)\n").unwrap();
+        fs::create_dir_all(root.join("A.assets")).unwrap();
+        fs::write(root.join("A.assets/q.png"), png(2)).unwrap();
+        fs::create_dir_all(root.join("B.assets")).unwrap();
+        fs::write(root.join("B.assets/p.png"), png(3)).unwrap();
+        let renamed = store.rename(&note, "B").unwrap();
+        assert!(!root.join("A.assets").exists());
+        assert_eq!(fs::read_to_string(root.join(&renamed)).unwrap(), "![p](A.assets/p.png) ![q](B.assets/q.png)\n");
+        assert_eq!(store.image_moves, [("A.assets/q.png".to_owned(), "B.assets/q.png".to_owned())]);
         fs::remove_dir_all(base).unwrap();
     }
 

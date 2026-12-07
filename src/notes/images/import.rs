@@ -135,6 +135,19 @@ impl Imports {
         if self.pending > 0 {
             self.moves.push((old.to_owned(), new.to_owned()));
         }
+        // Copies already linked, or given up, went along: they are known
+        // where they are now, so a result settled there counts with them.
+        let moved: Vec<(String, String)> = self.linked.keys().filter_map(|f| Some((f.clone(), rewrite_rel(old, new, f)?))).collect();
+        for (from, to) in moved {
+            if let Some(n) = self.linked.remove(&from) {
+                *self.linked.entry(to).or_default() += n;
+            }
+        }
+        for (file, _) in &mut self.discards {
+            if let Some(moved) = rewrite_rel(old, new, file) {
+                *file = moved;
+            }
+        }
     }
 
     /// Files finished since the last call. A file whose note moved while
@@ -291,6 +304,40 @@ mod tests {
         fs::rename(root.join("Media/other.tmp"), root.join("Media/b.png")).unwrap();
         wait(&mut imports, &store, 1);
         assert_eq!(fs::read_to_string(root.join("Media/b.png")).unwrap(), "someone else's");
+        assert!(imports.discard_errors().is_empty());
+        fs::remove_dir_all(base).unwrap();
+    }
+
+    /// One import made a shared copy; another note's import reused it and
+    /// linked it first. The folder holding the copy moves, then the note
+    /// the copy was made for closes: the copy the other note links stays.
+    #[test]
+    fn a_shared_copy_moved_with_its_folder_is_still_known_as_linked() {
+        let base = std::env::temp_dir().join(format!("magnetite-import-shared-move-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let root = base.join("notes");
+        fs::create_dir_all(root.join("Class/Media")).unwrap();
+        fs::write(root.join("Class/Media/p.png"), crate::notes::images::test_png(1)).unwrap();
+        let mut store = NoteStore::new(root.clone());
+        let mut imports = Imports::default();
+        let (tx, rx) = mpsc::channel();
+        imports.channel = Some((tx.clone(), rx));
+        imports.pending = 2;
+        let result = |reused| {
+            let dest = "Class/Media/p.png".to_owned();
+            Ok(Added { markup: format!("![p]({dest})"), file: Some(dest.clone()), dest, alt: "p".into(), reused, staged: None })
+        };
+        let sent = |note: &str, reused| Sent { note: note.into(), source: base.join("p.png"), purpose: Purpose::Insert(None), result: result(reused), with_note: false, moves_before: 0 };
+        tx.send(sent("B.md", true)).unwrap();
+        assert_eq!(imports.take(&store).len(), 1);
+        store.rename("Class", "Archive").unwrap();
+        imports.follow("Class", "Archive");
+        tx.send(sent("A.md", false)).unwrap();
+        let done = imports.take(&store);
+        let made = done[0].result.as_ref().unwrap();
+        assert_eq!(made.file.as_deref(), Some("Archive/Media/p.png"));
+        imports.discard(&store, made);
+        assert!(root.join("Archive/Media/p.png").is_file());
         assert!(imports.discard_errors().is_empty());
         fs::remove_dir_all(base).unwrap();
     }

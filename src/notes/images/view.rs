@@ -27,7 +27,7 @@ const LOADING_W: f32 = 320.0;
 const LOADING_H: f32 = 120.0;
 /// Cards about files that can't be shown.
 const CARD_W: f32 = 460.0;
-const CARD_H: f32 = 86.0;
+pub(crate) const CARD_H: f32 = 86.0;
 const CANDIDATE_H: f32 = 24.0;
 const NOTE_H: f32 = 20.0;
 /// Most found files a card lists.
@@ -101,7 +101,7 @@ pub fn embeds(text: &str, root: &Path, note: &str) -> Vec<Embed> {
 
 /// The embed whose alt text and destination are the slices `alt` and `dest`
 /// of `text`, as the reading view's tokenizer hands them out. `None` for
-/// text that was copied rather than sliced (table cells with escapes).
+/// text that was copied rather than sliced.
 pub fn embed_in(text: &str, alt: &str, dest: &str, root: &Path, note: &str) -> Option<Embed> {
     let start = offset_in(text, alt)?;
     let alt_range = start..start + alt.len();

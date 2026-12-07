@@ -134,11 +134,8 @@ fn classify(token: &str) -> Target {
     }
     // A backslash typed in the link is a Windows separator; an encoded one
     // (`%5C`, as a Unix file name's backslash is written) is part of a name.
-    let mut rel = crate::notes::links::percent_decode(&token.replace('\\', "/"));
-    while let Some(rest) = rel.strip_prefix("./") {
-        rel = rest.to_owned();
-    }
-    Target::Relative(rel)
+    let rel = crate::notes::links::percent_decode(&token.replace('\\', "/"));
+    Target::Relative(rel.trim_start_matches("./").to_owned())
 }
 
 /// `scheme:` of a URL (at least two letters, so `C:/` stays a drive).
@@ -475,6 +472,15 @@ mod tests {
 
     fn rel(s: &str) -> Target {
         Target::Relative(s.to_owned())
+    }
+
+    /// However many `./` a link starts with, reading it takes one pass.
+    #[test]
+    fn a_link_starting_with_many_dot_slashes_is_read_at_once() {
+        let token = format!("{}x.png", "./".repeat(200_000));
+        let start = std::time::Instant::now();
+        assert_eq!(classify(&token), Target::Relative("x.png".into()));
+        assert!(start.elapsed() < std::time::Duration::from_secs(1), "{:?}", start.elapsed());
     }
 
     /// A note that stayed where it was: only links to files that moved

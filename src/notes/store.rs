@@ -269,7 +269,15 @@ impl NoteStore {
         let Some(stem) = name.strip_suffix(crate::notes::images::ASSETS_SUFFIX) else { return Ok(()) };
         let ext = Format::Markdown.ext();
         let note = if parent.is_empty() { format!("{stem}.{ext}") } else { format!("{parent}/{stem}.{ext}") };
-        if self.exists(&note) {
+        // As the tree judges it (`Stem.MD` too, on a volume that tells it
+        // from `Stem.md`), and as the volume finds the note.
+        let owner = || {
+            let entries = fs::read_dir(self.abs(parent)?)?;
+            io::Result::Ok(entries.filter_map(Result::ok).any(|e| {
+                e.file_type().is_ok_and(|t| t.is_file()) && assets_owner(&e.file_name().to_string_lossy()) == Some(stem)
+            }))
+        };
+        if self.exists(&note) || owner().unwrap_or(false) {
             return Err(io::Error::other(format!("\u{201c}{name}\u{201d} is the name of the image folder of the note \u{201c}{stem}\u{201d}")));
         }
         Ok(())
@@ -885,15 +893,21 @@ fn is_assets_of(name: &str, stems: &HashSet<&str>) -> bool {
 pub(crate) fn files_only(dir: &Path) -> Option<bool> {
     let rd = fs::read_dir(dir).ok()?;
     let mut any = false;
-    for e in rd.filter_map(|e| e.ok()) {
+    // An entry that can't be read might be a note: then it isn't one.
+    for e in rd {
+        let e = e.ok()?;
+        let ft = e.file_type().ok()?;
+        // A folder in it, hidden or not, is the user's.
+        if ft.is_dir() {
+            return None;
+        }
         let name = e.file_name();
         let name = name.to_string_lossy();
         if name.starts_with('.') {
             continue;
         }
-        let ft = e.file_type().ok()?;
         // A document of any format is one of the user's notes.
-        if ft.is_dir() || (ft.is_file() && Format::of(&name).is_some()) {
+        if ft.is_file() && Format::of(&name).is_some() {
             return None;
         }
         any = true;
@@ -907,7 +921,8 @@ pub(crate) fn files_only(dir: &Path) -> Option<bool> {
 fn pictures_only(dir: &Path) -> bool {
     let Ok(rd) = fs::read_dir(dir) else { return false };
     let mut any = false;
-    for e in rd.filter_map(Result::ok) {
+    for e in rd {
+        let Ok(e) = e else { return false };
         let name = e.file_name();
         let name = name.to_string_lossy();
         if name.starts_with('.') || name.eq_ignore_ascii_case("Thumbs.db") || name.eq_ignore_ascii_case("desktop.ini") {
@@ -1006,6 +1021,41 @@ mod tests {
         fs::write(root.join("Attachments/Plan.md"), "").unwrap();
         store.scan();
         assert!(store.entries.iter().any(|e| e.rel == "Attachments"), "with notes it is a notebook");
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    /// Only a folder of files is an image folder: a folder inside it, even
+    /// a hidden one, makes it the user's. Hidden files don't count.
+    #[test]
+    fn a_folder_inside_even_hidden_means_it_is_not_an_image_folder() {
+        let root = tmp("files-only");
+        fs::create_dir_all(root.join("A.assets/.archive")).unwrap();
+        fs::write(root.join("A.assets/photo.png"), b"x").unwrap();
+        assert_eq!(files_only(&root.join("A.assets")), None);
+        fs::remove_dir(root.join("A.assets/.archive")).unwrap();
+        fs::write(root.join("A.assets/.DS_Store"), b"x").unwrap();
+        assert_eq!(files_only(&root.join("A.assets")), Some(true));
+        fs::remove_file(root.join("A.assets/photo.png")).unwrap();
+        assert_eq!(files_only(&root.join("A.assets")), Some(false));
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    /// A folder named like a note's image folder is refused, so it never
+    /// disappears from the tree: also beside `Plan.MD`, which the tree
+    /// takes for the folder's owner on a volume that tells it from
+    /// `Plan.md`. Another note's name doesn't reserve it.
+    #[test]
+    fn a_folder_is_never_named_like_a_notes_image_folder() {
+        let root = tmp("folder-owner");
+        let mut store = NoteStore::new(root.clone());
+        fs::write(root.join("Plan.MD"), "").unwrap();
+        store.scan();
+        assert!(store.create_dir("", "Plan.assets").is_err());
+        assert!(!root.join("Plan.assets").exists());
+        fs::write(root.join("Other.txt"), "").unwrap();
+        store.create_dir("", "Other.assets").unwrap();
+        store.scan();
+        assert!(store.entries.iter().any(|e| e.rel == "Other.assets"));
         fs::remove_dir_all(root).unwrap();
     }
 

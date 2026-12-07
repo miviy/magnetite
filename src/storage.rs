@@ -168,7 +168,8 @@ pub fn rename_no_replace(src: &Path, dst: &Path) -> io::Result<()> {
 /// old name is removed. Without hard links (and for folders) the new name
 /// is first claimed with an empty placeholder that only this call could
 /// create, and the rename then replaces that placeholder: a name that
-/// someone else took is never replaced.
+/// someone else took is never replaced. A move that fails takes back only
+/// the entry it made: one put in its place meanwhile stays.
 fn rename_claiming(src: &Path, dst: &Path) -> io::Result<()> {
     let meta = fs::symlink_metadata(src)?;
     if meta.is_file() {
@@ -179,7 +180,7 @@ fn rename_claiming(src: &Path, dst: &Path) -> io::Result<()> {
                     Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
                     Err(e) => {
                         // Undo the new name so the move either happens or doesn't.
-                        let _ = fs::remove_file(dst);
+                        remove_own(dst, entry_identity(&meta), false);
                         Err(e)
                     }
                     ok => ok,
@@ -190,18 +191,19 @@ fn rename_claiming(src: &Path, dst: &Path) -> io::Result<()> {
         }
     }
     if !meta.is_dir() {
-        fs::OpenOptions::new().write(true).create_new(true).open(dst)?;
-        return fs::rename(src, dst).inspect_err(|_| {
-            let _ = fs::remove_file(dst);
-        });
+        let placeholder = fs::OpenOptions::new().write(true).create_new(true).open(dst)?.metadata()?;
+        return fs::rename(src, dst).inspect_err(|_| remove_own(dst, entry_identity(&placeholder), false));
     }
     // A rename may replace an empty folder on Unix; Windows never lets a
     // rename replace a folder, so there the rename itself refuses.
     #[cfg(unix)]
     {
         fs::create_dir(dst)?;
+        let placeholder = fs::symlink_metadata(dst).map(|m| entry_identity(&m));
         fs::rename(src, dst).inspect_err(|_| {
-            let _ = fs::remove_dir(dst);
+            if let Ok(made) = placeholder {
+                remove_own(dst, made, true);
+            }
         })
     }
     #[cfg(not(unix))]
@@ -216,6 +218,29 @@ fn rename_claiming(src: &Path, dst: &Path) -> io::Result<()> {
                 e
             }
         })
+    }
+}
+
+/// What tells an entry apart from one put at its name later: device and
+/// inode on Unix; elsewhere its size and when it was last written.
+fn entry_identity(meta: &fs::Metadata) -> (u64, u64) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        (meta.dev(), meta.ino())
+    }
+    #[cfg(not(unix))]
+    {
+        let written = meta.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok());
+        (meta.len(), written.map_or(0, |d| d.as_nanos() as u64))
+    }
+}
+
+/// Remove `path` if it is still the entry `made` identifies (one this
+/// call created); anything else there now stays.
+fn remove_own(path: &Path, made: (u64, u64), dir: bool) {
+    if fs::symlink_metadata(path).is_ok_and(|m| entry_identity(&m) == made) {
+        let _ = if dir { fs::remove_dir(path) } else { fs::remove_file(path) };
     }
 }
 
@@ -678,6 +703,25 @@ mod tests {
             rename_claiming(&dir.join("l"), &dir.join("m")).unwrap();
             assert_eq!(fs::read_link(dir.join("m")).unwrap(), Path::new("b"));
         }
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// A move that fails takes back only its own placeholder: a file a
+    /// sync app put at the name meanwhile stays.
+    #[test]
+    fn a_failed_move_never_removes_what_took_its_placeholders_place() {
+        let dir = tmpdir("rename-rollback");
+        let placeholder = dir.join("claimed");
+        let made = entry_identity(&fs::OpenOptions::new().write(true).create_new(true).open(&placeholder).unwrap().metadata().unwrap());
+        fs::write(dir.join("theirs.tmp"), "someone else's").unwrap();
+        fs::rename(dir.join("theirs.tmp"), &placeholder).unwrap();
+        remove_own(&placeholder, made, false);
+        assert_eq!(fs::read_to_string(&placeholder).unwrap(), "someone else's");
+        // Still its own: it goes.
+        let mine = dir.join("mine");
+        let made = entry_identity(&fs::OpenOptions::new().write(true).create_new(true).open(&mine).unwrap().metadata().unwrap());
+        remove_own(&mine, made, false);
+        assert!(!mine.exists());
         fs::remove_dir_all(dir).unwrap();
     }
 
