@@ -902,6 +902,9 @@ fn link_note_menu(ui: &mut egui::Ui, st: &AppState, t: &mut Task, ds: &mut Detai
                 let folder = parent_dir(&e.rel);
                 let mut job = LayoutJob::default();
                 job.append(&e.name, 0.0, TextFormat::simple(FontId::proportional(14.0), ui.visuals().text_color()));
+                if let Some(ext) = e.shown_ext() {
+                    job.append(&format!(".{ext}"), 0.0, TextFormat::simple(FontId::proportional(14.0), env.pal.muted));
+                }
                 if !folder.is_empty() {
                     job.append(folder, 8.0, TextFormat::simple(FontId::proportional(11.5), env.pal.muted));
                 }
@@ -1190,9 +1193,9 @@ fn create_linked_note(st: &mut AppState, id: Id) {
             return;
         }
     };
-    match st.notes.create_note(&parent, &name, &content) {
+    match st.notes.create_note(&parent, &name, crate::notes::format::Format::Markdown, &content) {
         Ok(rel) => {
-            let shown = rel.strip_suffix(".md").unwrap_or(&rel).to_string();
+            let shown = crate::notes::format::label(&rel).to_string();
             if let Some(t) = st.store.task_mut(id) {
                 t.note = Some(rel);
             }
@@ -1258,10 +1261,9 @@ fn note_template(t: &Task, today: NaiveDate) -> String {
     s
 }
 
-/// File stem of a note path: `CS 101/Intro.md` -> `Intro`.
+/// How a note path is named: `CS 101/Intro.md` -> `Intro`, `List.txt` -> `List.txt`.
 fn note_display_name(rel: &str) -> &str {
-    let file = rel.rsplit('/').next().unwrap_or(rel);
-    file.strip_suffix(".md").unwrap_or(file)
+    crate::notes::format::label(rel)
 }
 
 /// Folder part of a note path ("" at the root).

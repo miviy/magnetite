@@ -7,9 +7,13 @@
 //!   page: a bar with the formatting controls, the note's location and name
 //!   and view controls; the outline, the editor and a status footer.
 //!
-//! Notes need no title: a new note opens in plain text, and while a note's
+//! Notes need no title: a new note opens ready for typing, and while a note's
 //! name is managed by the editor, saving it updates its filename from the
 //! first line. An explicit rename gives the user control over that filename.
+//!
+//! Notebooks hold other documents too (see [`super::format`]): plain text,
+//! LaTeX, code and data files. Each is named and listed like a note, with
+//! its extension shown, and opens with the tools of its own format.
 //!
 //! Everything shown is derived from `st.notes.entries` (names + mtimes only).
 //! Per-frame work is limited to the visible rows; derived lists (filter
@@ -34,9 +38,10 @@ use crate::customize::{LayoutItem, NoteNav};
 use crate::icons::{self, Icon};
 use crate::model::contains_ci;
 use crate::notes::editor;
+use crate::notes::format::{self, Format, Kind, Lang};
 use crate::shortcuts::Action as Shortcut;
 use crate::notes::links::{
-    external_url, has_md_ext, heading_matches, is_file_link, join_rel, link_stem, other_url_scheme, parse_link, LinkIndex,
+    external_url, heading_matches, is_file_link, join_rel, link_stem, other_url_scheme, parse_link, LinkIndex,
     LinkTarget, Names,
 };
 #[cfg(test)]
@@ -132,6 +137,7 @@ enum TitleFocus {
     SelectAll,
 }
 
+
 /// Inline rename of a tree item.
 struct Rename {
     rel: String,
@@ -156,6 +162,7 @@ type ScanKey = (Option<Instant>, usize);
 struct OutlineCache {
     valid: bool,
     stale: bool,
+    format: Format,
     rel: String,
     len: usize,
     hash: u64,
@@ -286,7 +293,12 @@ enum Action {
     PromptSection(Option<String>),
     CommitNewFolder,
     CancelNewFolder,
+    /// In a folder (or the current one), in the default format.
     NewNote(Option<String>),
+    NewDocument(Option<String>, Format),
+    ChangeFormat(Format),
+    /// Save, then open the file with the system's default app.
+    OpenExternally(String),
     Template(Template),
     Daily,
     MoveTo(String, String),
@@ -301,6 +313,8 @@ enum Action {
     OpenRoot,
     CommitTitle,
     FocusTitle,
+    /// Back to the text after naming the note.
+    FocusBody,
     CloseNote,
     CopyMarkdown,
     ToggleOutline,
@@ -442,7 +456,8 @@ fn tick(ui: &egui::Ui, st: &mut AppState) {
     }
 
     if std::mem::take(&mut st.notes_ui.request_new_note) {
-        new_note(st, None, NewName::FirstLine(UNTITLED), "", Caret::Start);
+        let format = st.settings.note_kind().note_format();
+        new_document(st, None, format);
     }
     if std::mem::take(&mut st.notes_ui.request_history) {
         history::open(st);
@@ -564,6 +579,7 @@ fn scan_key(st: &AppState) -> ScanKey {
 
 fn sidebar_header(ui: &mut egui::Ui, st: &mut AppState, actions: &mut Vec<Action>) {
     let new_note_keys = st.keymap.hint(Shortcut::NewNote);
+    let default = st.settings.note_kind().note_format();
     ui.horizontal(|ui| {
         let menu_w = 28.0;
         let w = (ui.available_width() - menu_w - ui.spacing().item_spacing.x).max(40.0);
@@ -581,17 +597,22 @@ fn sidebar_header(ui: &mut egui::Ui, st: &mut AppState, actions: &mut Vec<Action
             }
         }
         r.on_hover_text("Show only notes whose name contains this text (Enter opens the first match, Esc clears)");
-        let plus = icons::button(ui, Icon::Plus, false, "New note, notebook, section, daily note or template");
-        egui::Popup::menu(&plus).show(|ui| new_menu(ui, &new_note_keys, actions));
+        let plus = icons::button(ui, Icon::Plus, false, "New note or document, notebook, section, daily note or template");
+        egui::Popup::menu(&plus).show(|ui| new_menu(ui, &new_note_keys, default, actions));
     });
 }
 
-fn new_menu(ui: &mut egui::Ui, new_note_keys: &str, actions: &mut Vec<Action>) {
+fn new_menu(ui: &mut egui::Ui, new_note_keys: &str, default: Format, actions: &mut Vec<Action>) {
     ui.set_min_width(220.0);
-    if ui.add(egui::Button::new("New note").shortcut_text(new_note_keys)).clicked() {
+    if ui.add(egui::Button::new("New note").shortcut_text(new_note_keys)).on_hover_text(format!("A new {} note", default.name())).clicked() {
         actions.push(Action::NewNote(None));
         ui.close();
     }
+    ui.menu_button("New document", |ui| {
+        if let Some(f) = format_menu(ui, None, Some(default)) {
+            actions.push(Action::NewDocument(None, f));
+        }
+    });
     if ui.button("New notebook…").on_hover_text("A top-level folder, e.g. one per class").clicked() {
         actions.push(Action::PromptNotebook);
         ui.close();
@@ -611,6 +632,37 @@ fn new_menu(ui: &mut egui::Ui, new_note_keys: &str, actions: &mut Vec<Action>) {
         actions.push(Action::OpenRoot);
         ui.close();
     }
+}
+
+/// The document formats, as menu items: the note formats, then code and
+/// data languages in a submenu. `current` is checked, and `default` marked.
+/// Returns the format picked.
+fn format_menu(ui: &mut egui::Ui, current: Option<Format>, default: Option<Format>) -> Option<Format> {
+    let mut picked = None;
+    let mut item = |ui: &mut egui::Ui, f: Format, label: &str| {
+        let note = if Some(f) == default { "default" } else { "" };
+        let button = egui::Button::selectable(Some(f) == current, label).shortcut_text(note);
+        if ui.add(button).on_hover_text(format!("A .{} file", f.ext())).clicked() {
+            picked = Some(f);
+            ui.close();
+        }
+    };
+    ui.set_min_width(200.0);
+    item(ui, Format::Markdown, "Markdown note");
+    item(ui, Format::Text, "Plain text");
+    item(ui, Format::Latex, "LaTeX document");
+    let in_code = current.is_some_and(|f| f.kind() == Kind::Code);
+    let code_label = if in_code { format!("Code and data: {}", current.map_or("", Format::name)) } else { "Code and data".to_owned() };
+    ui.menu_button(code_label, |ui| {
+        ui.set_min_width(160.0);
+        egui::ScrollArea::vertical().max_height(360.0).show(ui, |ui| {
+            for lang in Lang::all() {
+                let f = Format::Code(lang);
+                item(ui, f, f.name());
+            }
+        });
+    });
+    picked
 }
 
 fn template_items(ui: &mut egui::Ui, actions: &mut Vec<Action>) {
@@ -688,6 +740,7 @@ fn tree_area(ui: &mut egui::Ui, st: &mut AppState, pal: &Palette, actions: &mut 
         dragging: egui::DragAndDrop::has_payload_of_type::<NoteDrag>(ui.ctx()),
         now: SystemTime::now(),
         tasks_on: st.settings.tasks_section,
+        default_format: st.settings.note_kind().note_format(),
     };
     let rename = &mut nui.rename;
     let (off, view) = nui.tree_scroll;
@@ -720,14 +773,41 @@ struct RowCtx<'a> {
     now: SystemTime,
     /// The Tasks section is on (notes can become tasks).
     tasks_on: bool,
+    /// The format new notes are written in.
+    default_format: Format,
 }
 
 fn entry_icon(e: &NoteEntry) -> Icon {
     match (e.is_dir, e.depth == 0) {
         (true, true) => Icon::Notebook,
         (true, false) => Icon::Folder,
-        (false, _) => Icon::Page,
+        (false, _) => document_icon(e.format),
     }
+}
+
+fn document_icon(format: Option<Format>) -> Icon {
+    match format.map(Format::kind) {
+        Some(Kind::Code) => Icon::CodeFile,
+        _ => Icon::Page,
+    }
+}
+
+/// Paint a document's name with its extension (if shown) muted after it.
+#[allow(clippy::too_many_arguments)]
+fn paint_label(painter: &egui::Painter, pos: Pos2, name: &str, ext: Option<&str>, font: FontId, color: Color32, muted: Color32, max_w: f32) {
+    if max_w < 8.0 || name.is_empty() {
+        return;
+    }
+    let mut job = LayoutJob::default();
+    job.append(name, 0.0, TextFormat::simple(font.clone(), color));
+    if let Some(ext) = ext {
+        job.append(".", 0.0, TextFormat::simple(font.clone(), muted));
+        job.append(ext, 0.0, TextFormat::simple(font, muted));
+    }
+    job.wrap = TextWrapping::truncate_at_width(max_w);
+    let galley = painter.layout_job(job);
+    let y = pos.y - galley.size().y / 2.0;
+    painter.galley(egui::pos2(pos.x, y), galley, color);
 }
 
 fn tree_row(ui: &mut egui::Ui, e: &NoteEntry, rc: &RowCtx, rename: &mut Option<Rename>, actions: &mut Vec<Action>) {
@@ -813,7 +893,7 @@ fn tree_row(ui: &mut egui::Ui, e: &NoteEntry, rc: &RowCtx, rename: &mut Option<R
         x += 22.0;
         let font = if is_notebook { theme::bold(14.0) } else { FontId::proportional(14.0) };
         let color = if is_open { vis.strong_text_color() } else { vis.text_color() };
-        paint_truncated(painter, egui::pos2(x, cy), &e.name, font, color, rect.right() - 6.0 - x);
+        paint_label(painter, egui::pos2(x, cy), &e.name, e.shown_ext(), font, color, rc.pal.muted, rect.right() - 6.0 - x);
     }
 
     if resp.clicked() {
@@ -829,12 +909,16 @@ fn tree_row(ui: &mut egui::Ui, e: &NoteEntry, rc: &RowCtx, rename: &mut Option<R
 }
 
 fn row_tooltip(ui: &mut egui::Ui, e: &NoteEntry, rc: &RowCtx) {
-    ui.label(RichText::new(&e.name).strong());
+    ui.label(RichText::new(e.label()).strong());
     if e.is_dir {
         let n = rc.entries.iter().filter(|x| !x.is_dir && is_within(&x.rel, &e.rel)).count();
         ui.label(format!("{n} note{}", if n == 1 { "" } else { "s" }));
-    } else if let Some(m) = e.modified {
-        ui.label(format!("Edited {}", relative_time(m, rc.now)));
+    } else {
+        let kind = e.format.map_or("", Format::name);
+        match e.modified {
+            Some(m) => ui.label(format!("{kind} \u{b7} edited {}", relative_time(m, rc.now))),
+            None => ui.label(kind),
+        };
     }
     ui.label(RichText::new(rc.root.join(&e.rel).display().to_string()).small().color(rc.pal.muted));
     let hint = if e.is_dir && e.depth == 0 {
@@ -853,6 +937,11 @@ fn item_menu(ui: &mut egui::Ui, e: &NoteEntry, rc: &RowCtx, actions: &mut Vec<Ac
             actions.push(Action::NewNote(Some(e.rel.clone())));
             ui.close();
         }
+        ui.menu_button("New document here", |ui| {
+            if let Some(f) = format_menu(ui, None, Some(rc.default_format)) {
+                actions.push(Action::NewDocument(Some(e.rel.clone()), f));
+            }
+        });
         // Items may be created at most MAX_DEPTH - 1 levels deep (store rule).
         let can_nest = depth_of(&e.rel) + 2 <= MAX_DEPTH;
         let r = ui.add_enabled(can_nest, egui::Button::new("New section here"));
@@ -873,6 +962,10 @@ fn item_menu(ui: &mut egui::Ui, e: &NoteEntry, rc: &RowCtx, actions: &mut Vec<Ac
     }
     if ui.button("Copy path").clicked() {
         actions.push(Action::CopyPath(e.rel.clone()));
+        ui.close();
+    }
+    if !e.is_dir && ui.button("Open with default app").on_hover_text("Saves it first, then opens it in the app your system uses for this kind of file").clicked() {
+        actions.push(Action::OpenExternally(e.rel.clone()));
         ui.close();
     }
     if !e.is_dir && rc.tasks_on && ui.button("Create task from note").clicked() {
@@ -991,7 +1084,7 @@ fn nav_item(ui: &mut egui::Ui, st: &mut AppState, item: NoteNav, pal: &Palette, 
         NoteNav::Daily => {
             let stem = st.today.format("%Y-%m-%d").to_string();
             let open = st.open_note.as_ref().is_some_and(|n| {
-                n.rel.eq_ignore_ascii_case(&format!("{DAILY_NOTEBOOK}/{stem}.md"))
+                parent_rel(&n.rel).eq_ignore_ascii_case(DAILY_NOTEBOOK) && n.title() == stem && n.format().names_from_first_line()
             });
             let r = nav_row(ui, open, mark, item.label(), None, 0.0, pal.accent);
             if r.clicked() {
@@ -1062,10 +1155,11 @@ fn trash_row(ui: &mut egui::Ui, name: &str, origin: &str, now: NaiveDateTime, pa
         if resp.hovered() {
             painter.rect_filled(rect, 6.0, vis.widgets.hovered.weak_bg_fill);
         }
-        let is_note = has_md_ext(origin);
+        let doc = Format::of(origin);
         let x = rect.left() + 6.0;
         let max_w = btn_rect.left() - 6.0 - (x + 20.0);
-        icons::paint_sized(painter, egui::pos2(x + 8.0, rect.top() + 11.0), if is_note { Icon::Page } else { Icon::Folder }, pal.muted, 12.0);
+        let icon = if doc.is_some() { document_icon(doc) } else { Icon::Folder };
+        icons::paint_sized(painter, egui::pos2(x + 8.0, rect.top() + 11.0), icon, pal.muted, 12.0);
         paint_truncated(painter, egui::pos2(x + 20.0, rect.top() + 11.0), display_name(origin), FontId::proportional(13.5), vis.text_color(), max_w);
         let parent = parent_rel(origin);
         let place = if parent.is_empty() { "Top level" } else { parent };
@@ -1118,13 +1212,13 @@ fn drag_ghost(ui: &egui::Ui, st: &AppState, pal: &Palette) {
     ctx.set_cursor_icon(egui::CursorIcon::Grabbing);
     let is_dir = st.notes.entries.iter().any(|e| e.is_dir && e.rel == p.0);
     let text = display_name(&p.0).to_owned();
+    let icon = if is_dir { Icon::Folder } else { document_icon(Format::of(&p.0)) };
     let painter = ctx.layer_painter(egui::LayerId::new(egui::Order::Tooltip, egui::Id::new("notes_drag_ghost")));
     let color = ui.visuals().text_color();
     let galley = painter.layout_no_wrap(text, FontId::proportional(13.0), color);
     let rect = Rect::from_min_size(pos + egui::vec2(14.0, 6.0), galley.size() + egui::vec2(36.0, 8.0));
     painter.rect_filled(rect, 6.0, ui.visuals().window_fill);
     painter.rect_stroke(rect, 6.0, Stroke::new(1.0, pal.border), egui::StrokeKind::Inside);
-    let icon = if is_dir { Icon::Folder } else { Icon::Page };
     icons::paint_sized(&painter, egui::pos2(rect.left() + 16.0, rect.center().y), icon, pal.muted, 12.0);
     painter.galley(rect.min + egui::vec2(28.0, 4.0), galley, color);
 }
@@ -1203,7 +1297,7 @@ fn recent_row(ui: &mut egui::Ui, e: &NoteEntry, now: SystemTime, pal: &Palette) 
         let show_date = rect.width() >= 320.0;
         let x = rect.left() + 4.0;
         let max_w = rect.right() - x - if show_date { 105.0 } else { 4.0 };
-        paint_truncated(painter, egui::pos2(x, rect.top() + 13.0), &e.name, FontId::proportional(14.0), vis.text_color(), max_w);
+        paint_label(painter, egui::pos2(x, rect.top() + 13.0), &e.name, e.shown_ext(), FontId::proportional(14.0), vis.text_color(), pal.muted, max_w);
         let parent = parent_rel(&e.rel);
         let place = if parent.is_empty() { "Top level" } else { parent };
         paint_truncated(painter, egui::pos2(x, rect.top() + 28.0), place, FontId::proportional(11.5), pal.muted, max_w);
@@ -1225,6 +1319,10 @@ fn note_page(ui: &mut egui::Ui, st: &mut AppState) {
     if history::page(ui, st) {
         return;
     }
+    if let Some(note) = st.open_note.as_ref() {
+        editor::sync(&mut st.editor, note, &st.settings);
+    }
+    let format = st.editor.format();
     let pal = theme::palette(ui, &st.settings);
     let mut actions: Vec<Action> = Vec::new();
 
@@ -1249,14 +1347,17 @@ fn note_page(ui: &mut egui::Ui, st: &mut AppState) {
             .frame(egui::Frame::NONE.inner_margin(Margin { left: 0, right: 0, top: 2, bottom: 2 }))
             .show(ui, |ui| linking::problems_banner(ui, st, &pal, &mut actions));
     }
-    if st.settings.editor_show_outline && wide {
+    // The side panel holds the outline (in formats that have one) and the
+    // notes that link here.
+    let outline = st.settings.editor_show_outline && format.has_outline();
+    if outline && wide {
         if let Some(note) = st.open_note.as_ref() {
-            refresh_outline(&mut st.notes_ui.outline, note);
+            refresh_outline(&mut st.notes_ui.outline, note, format);
         }
-    } else if !st.settings.editor_show_outline && st.notes_ui.outline.valid {
+    } else if !outline && st.notes_ui.outline.valid {
         st.notes_ui.outline = OutlineCache::default();
     }
-    let outline_in_panel = st.settings.editor_show_outline && wide && !st.notes_ui.outline.items.is_empty();
+    let outline_in_panel = outline && wide && !st.notes_ui.outline.items.is_empty();
     if outline_in_panel || links_in_panel {
         egui::Panel::right("note_outline")
             .resizable(true)
@@ -1311,7 +1412,9 @@ fn note_bar(ui: &mut egui::Ui, st: &mut AppState, pal: &Palette, wide: bool, act
     if st.open_note.is_none() {
         return;
     }
-    let tools = crate::customize::tools(&st.settings.note_toolbar);
+    let format = st.editor.format();
+    let tools: Vec<crate::customize::Tool> =
+        crate::customize::toolbar(&st.settings, format.kind()).into_iter().filter(|t| format.allows(*t)).collect();
     let formatting = !editor::is_reading(&st.editor) && st.settings.editor_show_toolbar && !tools.is_empty();
     let row = ui.available_width();
     // Sharing a row, the tools leave room for the view controls and the note's
@@ -1341,21 +1444,27 @@ fn note_bar(ui: &mut egui::Ui, st: &mut AppState, pal: &Palette, wide: bool, act
 /// Find, reading view, outline and the "more" menu, laid out right to left.
 fn view_controls(ui: &mut egui::Ui, st: &mut AppState, pal: &Palette, wide: bool, actions: &mut Vec<Action>) {
     let Some(note) = st.open_note.as_ref() else { return };
+    let format = st.editor.format();
     let more = icons::button(ui, Icon::More, false, "Note actions");
     let tasks_on = st.settings.tasks_section;
     let rename_keys = st.keymap.hint(Shortcut::RenameNote);
     let history_keys = st.keymap.hint(Shortcut::VersionHistory);
-    egui::Popup::menu(&more).show(|ui| more_menu(ui, &note.rel, pal, tasks_on, [&rename_keys, &history_keys], actions));
+    egui::Popup::menu(&more).show(|ui| more_menu(ui, note, pal, tasks_on, [&rename_keys, &history_keys], actions));
 
-    let shown = st.settings.editor_show_outline && wide;
-    let outline = ui.add_enabled_ui(wide, |ui| icons::button(ui, Icon::Outline, shown, "Show or hide the heading outline")).inner;
-    if outline.on_disabled_hover_text("Outline (needs a wider window)").clicked() {
-        actions.push(Action::ToggleOutline);
+    if format.has_outline() {
+        let shown = st.settings.editor_show_outline && wide;
+        let tip = if format == Format::Latex { "Show or hide the section outline" } else { "Show or hide the heading outline" };
+        let outline = ui.add_enabled_ui(wide, |ui| icons::button(ui, Icon::Outline, shown, tip)).inner;
+        if outline.on_disabled_hover_text("Outline (needs a wider window)").clicked() {
+            actions.push(Action::ToggleOutline);
+        }
     }
     let reading = editor::is_reading(&st.editor);
-    let tip = st.keymap.tip(if reading { "Back to editing" } else { "Reading view" }, Shortcut::ReadingView);
-    if icons::button(ui, Icon::Reading, reading, &tip).clicked() {
-        actions.push(Action::ToggleReading);
+    if format.reading_view() {
+        let tip = st.keymap.tip(if reading { "Back to editing" } else { "Reading view" }, Shortcut::ReadingView);
+        if icons::button(ui, Icon::Reading, reading, &tip).clicked() {
+            actions.push(Action::ToggleReading);
+        }
     }
     if !reading {
         let tip = st.keymap.tip("Find and replace", Shortcut::FindInNote);
@@ -1380,6 +1489,7 @@ fn location(ui: &mut egui::Ui, st: &mut AppState, pal: &Palette, actions: &mut V
         return;
     }
     ui.add_space(12.0);
+    format_chip(ui, note, st.settings.markdown_in_text, pal, actions);
     let id = egui::Id::new(TITLE_ID);
     let font = FontId::proportional(14.0);
     if nui.title_focus != TitleFocus::None {
@@ -1396,17 +1506,22 @@ fn location(ui: &mut egui::Ui, st: &mut AppState, pal: &Palette, actions: &mut V
             .margin(Margin::symmetric(4, 2))
             .hint_text(UNTITLED)
             .char_limit(NAME_LIMIT)
-            .desired_width((text_w + 4.0).clamp(40.0, room.min(320.0))),
+            .desired_width((text_w + 4.0).clamp(20.0, room.min(320.0))),
     );
     if r.hovered() && !r.has_focus() {
         ui.painter().rect_stroke(r.rect, 4.0, Stroke::new(1.0, pal.border), egui::StrokeKind::Inside);
     }
     if r.lost_focus() {
-        if ui.input(|i| i.key_pressed(Key::Escape)) {
+        let escape = ui.input(|i| i.key_pressed(Key::Escape));
+        if escape {
             nui.title_buf.clear();
             nui.title_buf.push_str(note.title());
         } else {
             actions.push(Action::CommitTitle);
+        }
+        // Enter and Esc go back to the text; a click elsewhere goes there.
+        if escape || ui.input(|i| i.key_pressed(Key::Enter)) {
+            actions.push(Action::FocusBody);
         }
     }
     if !r.has_focus() {
@@ -1430,8 +1545,32 @@ fn location(ui: &mut egui::Ui, st: &mut AppState, pal: &Palette, actions: &mut V
     }
 }
 
+/// The note's extension after its name, muted. It names the format and
+/// opens a menu that changes it (renaming only the extension).
+fn format_chip(ui: &mut egui::Ui, note: &OpenNote, markdown_in_text: bool, pal: &Palette, actions: &mut Vec<Action>) {
+    let Some(ext) = format::ext_of(&note.rel) else { return };
+    let format = note.format();
+    let chip = ui.add(egui::Button::new(RichText::new(format!(".{ext}")).size(12.5).color(pal.muted)).frame(false).small());
+    let tip = if format == Format::Text && markdown_in_text {
+        "Plain text, edited with the Markdown tools (Settings \u{203a} Notes). Click to change the format.".to_owned()
+    } else {
+        format!("{}. Click to change the format.", format.name())
+    };
+    let chip = chip.on_hover_text(tip);
+    egui::Popup::menu(&chip).show(|ui| {
+        ui.label(RichText::new("Format").small().strong().color(pal.muted));
+        if let Some(f) = format_menu(ui, Some(format), None).filter(|f| *f != format) {
+            actions.push(Action::ChangeFormat(f));
+        }
+        ui.separator();
+        ui.label(RichText::new("The text stays exactly as it is.").small().color(pal.muted));
+    });
+}
+
 /// `keys`: the current shortcuts for Rename and Version history.
-fn more_menu(ui: &mut egui::Ui, rel: &str, pal: &Palette, tasks_on: bool, keys: [&str; 2], actions: &mut Vec<Action>) {
+fn more_menu(ui: &mut egui::Ui, note: &OpenNote, pal: &Palette, tasks_on: bool, keys: [&str; 2], actions: &mut Vec<Action>) {
+    let rel = note.rel.as_str();
+    let format = note.format();
     let [rename_keys, history_keys] = keys;
     ui.set_min_width(200.0);
     if ui.button("All notes").clicked() {
@@ -1447,9 +1586,17 @@ fn more_menu(ui: &mut egui::Ui, rel: &str, pal: &Palette, tasks_on: bool, keys: 
     if ui.button("Copy path").clicked() {
         actions.push(Action::CopyPath(rel.to_string()));
     }
-    if ui.button("Copy as Markdown").clicked() {
+    if ui.button(if format == Format::Markdown { "Copy as Markdown" } else { "Copy all text" }).clicked() {
         actions.push(Action::CopyMarkdown);
     }
+    if ui.button("Open with default app").on_hover_text("Saves the note, then opens it in the app your system uses for this kind of file").clicked() {
+        actions.push(Action::OpenExternally(rel.to_string()));
+    }
+    ui.menu_button(format!("Format: {}", format.name()), |ui| {
+        if let Some(f) = format_menu(ui, Some(format), None).filter(|f| *f != format) {
+            actions.push(Action::ChangeFormat(f));
+        }
+    });
     let history = egui::Button::new("Version history").shortcut_text(history_keys);
     if ui.add(history).on_hover_text("See, compare and restore earlier versions of this note").clicked() {
         actions.push(Action::History);
@@ -1463,11 +1610,18 @@ fn more_menu(ui: &mut egui::Ui, rel: &str, pal: &Palette, tasks_on: bool, keys: 
     }
 }
 
-fn refresh_outline(cache: &mut OutlineCache, note: &OpenNote) {
-    if cache.valid && !cache.stale && cache.rel == note.rel && cache.len == note.text.len() && cache.hash == note.saved_hash {
+fn refresh_outline(cache: &mut OutlineCache, note: &OpenNote, format: Format) {
+    if cache.valid
+        && !cache.stale
+        && cache.format == format
+        && cache.rel == note.rel
+        && cache.len == note.text.len()
+        && cache.hash == note.saved_hash
+    {
         return;
     }
-    cache.items = editor::outline(&note.text);
+    cache.items = format.outline(&note.text);
+    cache.format = format;
     cache.rel.clone_from(&note.rel);
     cache.len = note.text.len();
     cache.hash = note.saved_hash;
@@ -1581,7 +1735,22 @@ fn apply(ui: &egui::Ui, st: &mut AppState, action: Action) {
         Action::CommitNewFolder => commit_new_folder(st),
         Action::CancelNewFolder => st.notes_ui.new_folder = None,
         Action::NewNote(folder) => {
-            new_note(st, folder.as_deref(), NewName::FirstLine(UNTITLED), "", Caret::Start);
+            let format = st.settings.note_kind().note_format();
+            new_document(st, folder.as_deref(), format);
+        }
+        Action::NewDocument(folder, format) => {
+            new_document(st, folder.as_deref(), format);
+        }
+        Action::ChangeFormat(format) => change_format(st, format),
+        Action::OpenExternally(rel) => {
+            let affects_open = st.open_note.as_ref().is_some_and(|n| n.rel == rel);
+            if affects_open && !st.flush_note() {
+                return;
+            }
+            match st.notes.abs(&rel) {
+                Ok(p) => spawn_helper(st, open_command(&p), "the file"),
+                Err(e) => st.toast_err(format!("Could not open it: {e}")),
+            }
         }
         Action::Template(t) => new_from_template(st, t),
         Action::Daily => open_daily(st),
@@ -1644,6 +1813,7 @@ fn apply(ui: &egui::Ui, st: &mut AppState, action: Action) {
         }
         Action::CommitTitle => commit_title(st),
         Action::FocusTitle => st.notes_ui.title_focus = TitleFocus::SelectAll,
+        Action::FocusBody => editor::focus_body(&mut st.editor),
         Action::CloseNote => {
             commit_title(st);
             if st.save_open_note() {
@@ -1653,7 +1823,7 @@ fn apply(ui: &egui::Ui, st: &mut AppState, action: Action) {
         Action::CopyMarkdown => {
             if let Some(n) = st.open_note.as_ref() {
                 ui.ctx().copy_text(n.text.clone());
-                st.toast("Copied as Markdown");
+                st.toast(if n.format() == Format::Markdown { "Copied as Markdown" } else { "Copied" });
             }
         }
         Action::ToggleOutline => {
@@ -1737,8 +1907,26 @@ enum NewName<'a> {
     Fixed(&'a str),
 }
 
+/// A new empty document. Notes and plain text are named after their first
+/// line; other documents are named first: the name field takes focus.
+fn new_document(st: &mut AppState, folder: Option<&str>, format: Format) -> Option<String> {
+    if format.names_from_first_line() {
+        return new_note(st, folder, NewName::FirstLine(UNTITLED), format, "", Caret::Start);
+    }
+    let rel = new_note(st, folder, NewName::Fixed(UNTITLED), format, "", Caret::Start)?;
+    editor::hold_focus(&mut st.editor);
+    st.notes_ui.title_focus = TitleFocus::SelectAll;
+    Some(rel)
+}
+
 /// Create a note (in `folder`, or the current folder) and open it for writing.
-fn new_note(st: &mut AppState, folder: Option<&str>, name: NewName, content: &str, caret: Caret) -> Option<String> {
+fn new_note(st: &mut AppState, folder: Option<&str>, name: NewName, format: Format, content: &str, caret: Caret) -> Option<String> {
+    new_file(st, folder, name, format.ext(), content, caret)
+}
+
+/// [`new_note`] with the file's extension as given: a link to `config.yml`
+/// makes `config.yml`, which the same link then finds again.
+fn new_file(st: &mut AppState, folder: Option<&str>, name: NewName, ext: &str, content: &str, caret: Caret) -> Option<String> {
     // Save the open note first: if that fails, the editor stays on it and no
     // unused file is created.
     commit_title(st);
@@ -1754,7 +1942,7 @@ fn new_note(st: &mut AppState, folder: Option<&str>, name: NewName, content: &st
         NewName::Fixed(title) => (title, false),
     };
     links_before(st);
-    match st.notes.create_note(&folder, title, content) {
+    match st.notes.create_file(&folder, title, ext, content) {
         Ok(rel) => {
             // Links elsewhere that already use this name keep their note.
             links_after(st, &[], std::slice::from_ref(&rel));
@@ -1789,23 +1977,35 @@ fn new_note(st: &mut AppState, folder: Option<&str>, name: NewName, content: &st
     }
 }
 
-/// First `base`, `base 2`, `base 3`, … that doesn't exist in `folder`
-/// (so a template's heading matches the file name).
-fn free_title(st: &AppState, folder: &str, base: &str) -> String {
-    let path = |t: &str| if folder.is_empty() { format!("{t}.md") } else { format!("{folder}/{t}.md") };
+/// First `base`, `base 2`, `base 3`, … that doesn't exist in `folder` with
+/// extension `ext` (so a template's heading matches the file name).
+fn free_title(st: &AppState, folder: &str, base: &str, ext: &str) -> String {
+    let path = |t: &str| if folder.is_empty() { format!("{t}.{ext}") } else { format!("{folder}/{t}.{ext}") };
     if !st.notes.exists(&path(base)) {
         return base.to_string();
     }
     (2..1000).map(|i| format!("{base} {i}")).find(|t| !st.notes.exists(&path(t))).unwrap_or_else(|| base.to_string())
 }
 
+/// Templates and daily notes are written for notes: plain text when that is
+/// the default, Markdown otherwise.
+fn note_template_format(st: &AppState) -> Format {
+    if st.settings.note_kind() == Kind::Text { Format::Text } else { Format::Markdown }
+}
+
+/// Template content in `format`.
+fn in_format(markdown: String, format: Format) -> String {
+    if format == Format::Text { plain_text(&markdown) } else { markdown }
+}
+
 fn new_from_template(st: &mut AppState, t: Template) {
     let Some(folder) = target_folder(st) else { return };
     let today = st.today;
-    let title = free_title(st, &folder, &template_title(t, today));
-    let content = template_content(t, &title, notebook_of_folder(&folder), today, st.settings.week_starts_monday);
+    let format = note_template_format(st);
+    let title = free_title(st, &folder, &template_title(t, today), format.ext());
+    let content = in_format(template_content(t, &title, notebook_of_folder(&folder), today, st.settings.week_starts_monday), format);
     let caret = if t == Template::Blank { Caret::Start } else { Caret::FirstLineEnd };
-    new_note(st, Some(&folder), NewName::FirstLine(&title), &content, caret);
+    new_note(st, Some(&folder), NewName::FirstLine(&title), format, &content, caret);
 }
 
 fn open_daily(st: &mut AppState) {
@@ -1821,10 +2021,13 @@ fn open_daily(st: &mut AppState) {
         },
     };
     let stem = st.today.format("%Y-%m-%d").to_string();
-    let rel = format!("{notebook}/{stem}.md");
-    if st.notes.exists(&rel) {
-        open_note(st, &rel);
-        return;
+    // Today's note may be in either note format.
+    for ext in [Format::Markdown.ext(), Format::Text.ext()] {
+        let rel = format!("{notebook}/{stem}.{ext}");
+        if st.notes.exists(&rel) {
+            open_note(st, &rel);
+            return;
+        }
     }
     let today = st.today;
     let mut due: Vec<&crate::model::Task> = st
@@ -1835,8 +2038,9 @@ fn open_daily(st: &mut AppState) {
         .collect();
     due.sort_by_key(|t| (t.due, std::cmp::Reverse(t.priority), t.order));
     let tasks: Vec<(String, bool)> = due.iter().map(|t| (t.title.clone(), t.due.is_some_and(|d| d < today))).collect();
-    let content = daily_note(today, &tasks);
-    new_note(st, Some(&notebook), NewName::Fixed(&stem), &content, Caret::End);
+    let format = note_template_format(st);
+    let content = in_format(daily_note(today, &tasks), format);
+    new_note(st, Some(&notebook), NewName::Fixed(&stem), format, &content, Caret::End);
 }
 
 fn commit_new_folder(st: &mut AppState) {
@@ -1859,7 +2063,13 @@ fn commit_new_folder(st: &mut AppState) {
 
 fn commit_rename(st: &mut AppState) {
     let Some(r) = st.notes_ui.rename.take() else { return };
-    let name = r.buf.trim();
+    // An unedited name stays exactly as it is ("Report.md" for Report.md.md
+    // is a name, not a typed extension).
+    if r.buf.trim() == r.orig.trim() {
+        return;
+    }
+    let is_folder = is_dir(&st.notes.entries, &r.rel);
+    let name = if is_folder { r.buf.trim() } else { without_own_ext(r.buf.trim(), &r.rel) };
     if name.is_empty() || name == r.orig {
         return;
     }
@@ -1887,7 +2097,7 @@ fn commit_title(st: &mut AppState) {
         return; // the buffer belongs to another note
     }
     let old_title = note.title().to_string();
-    let new_title = st.notes_ui.title_buf.trim().to_string();
+    let new_title = without_own_ext(st.notes_ui.title_buf.trim(), &note.rel).to_string();
     if st.notes_ui.title_buf == old_title || new_title == old_title {
         // Only surrounding spaces were typed: no draft remains to block naming.
         st.notes_ui.title_buf = old_title;
@@ -1914,9 +2124,58 @@ fn commit_title(st: &mut AppState) {
     }
 }
 
+/// The rules `note` is edited by. Read from the note, not the editor, which
+/// learns of a newly opened note only when it draws it.
+fn editing_format(st: &AppState, note: &OpenNote) -> Format {
+    note.format().editing(st.settings.markdown_in_text)
+}
+
+/// A name typed for the document at `rel`, without its own extension when
+/// typed out ("fib.py" for `fib.py`). Any other ending is part of the name:
+/// a format changes only through the format menu.
+fn without_own_ext<'a>(typed: &'a str, rel: &str) -> &'a str {
+    match (format::split_ext(typed), format::ext_of(rel)) {
+        (Some((stem, ext)), Some(own)) if ext.eq_ignore_ascii_case(own) && !stem.trim().is_empty() => stem.trim_end(),
+        _ => typed,
+    }
+}
+
+/// Give the open note another format: the same name and text with the
+/// format's extension.
+fn change_format(st: &mut AppState, format: Format) {
+    let Some(note) = st.open_note.as_ref() else { return };
+    if note.format() == format {
+        return;
+    }
+    commit_title(st);
+    let Some(old) = st.open_note.as_ref().map(|n| n.rel.clone()) else { return };
+    if !st.flush_note() {
+        return;
+    }
+    // Like a rename: links to the document keep leading to it.
+    links_before(st);
+    match st.notes.change_format(&old, format) {
+        Ok(new_rel) => {
+            path_changed(st, &old, &new_rel);
+            st.report_history_warning();
+            // Only notes and plain text follow their first line.
+            if !format.names_from_first_line() {
+                st.store.dirty |= st.store.auto_note_names.remove(super::path_key(&new_rel).as_ref()).is_some();
+            }
+            st.toast_ok(format!("Changed to {}: {}", format.name(), format::label(&new_rel)));
+            links_after(st, &[(old, new_rel)], &[]);
+        }
+        Err(e) => st.toast_err(format!("Could not change the format: {e}")),
+    }
+}
+
 /// After renaming the open note: keep a first-line `# Title` heading that
-/// mirrored the old title in step with the new one.
+/// mirrored the old title in step with the new one (in Markdown only: other
+/// documents keep their text exactly).
 fn sync_open_heading(st: &mut AppState, old_title: &str) {
+    if st.open_note.as_ref().is_none_or(|n| editing_format(st, n) != Format::Markdown) {
+        return;
+    }
     let Some(n) = st.open_note.as_mut() else { return };
     let new_title = n.title().to_string();
     if let Some(text) = sync_heading(&n.text, old_title, &new_title) {
@@ -2101,7 +2360,7 @@ fn restore(st: &mut AppState, trash_name: &str) {
 }
 
 fn create_task_from_note(st: &mut AppState, rel: &str) {
-    let title = display_name(rel).to_string();
+    let title = format::stem(rel).to_string();
     let inbox = st.store.inbox_id();
     let id = st.store.add_task(inbox, &title);
     if let Some(t) = st.store.task_mut(id) {
@@ -2173,14 +2432,25 @@ fn handle_link(ui: &egui::Ui, st: &mut AppState, raw: &str) {
         st.toast_err(format!("Can't open the link \u{201c}{}\u{201d}", raw.trim()));
         return;
     };
-    if let Some(rel) = new_note(st, folder.as_deref(), NewName::Fixed(&name), "", Caret::Start) {
+    let ext = new_link_ext(st, &target);
+    if let Some(rel) = new_file(st, folder.as_deref(), NewName::Fixed(&name), &ext, "", Caret::Start) {
         st.toast_ok(format!("Created \u{201c}{}\u{201d}", display_name(&rel)));
+    }
+}
+
+/// The extension of a document made for a link to a missing one: the link's
+/// own when it names one (exactly as written, so following the link again
+/// finds it), else that of the default note format.
+fn new_link_ext(st: &AppState, target: &LinkTarget) -> String {
+    match format::ext_of(&target.path) {
+        Some(ext) => ext.to_owned(),
+        None => st.settings.note_kind().note_format().ext().to_owned(),
     }
 }
 
 fn jump_to_anchor(st: &mut AppState, anchor: &str) {
     let Some(note) = st.open_note.as_ref() else { return };
-    let items = editor::outline(&note.text);
+    let items = editing_format(st, note).outline(&note.text);
     match find_heading(&items, anchor) {
         Some(idx) => editor::jump_to(&mut st.editor, idx),
         None => st.toast(format!("No heading \u{201c}{anchor}\u{201d} in this note")),
@@ -2298,14 +2568,10 @@ fn last_component(rel: &str) -> &str {
     rel.rsplit('/').next().unwrap_or(rel)
 }
 
-/// Display name of a rel path: last component without a `.md` extension.
+/// How a rel path is named to the user: a Markdown note without its
+/// extension, any other document with it, a folder by its name.
 pub fn display_name(rel: &str) -> &str {
-    let file = last_component(rel);
-    if has_md_ext(file) {
-        file.get(..file.len() - 3).unwrap_or(file)
-    } else {
-        file
-    }
+    format::label(rel)
 }
 
 /// Notebook (first path component) a note belongs to; "" for top-level notes.
@@ -2386,7 +2652,8 @@ pub fn filter_mask(entries: &[NoteEntry], needle_lower: &str) -> Vec<bool> {
     let mut mask = vec![false; entries.len()];
     let mut keep: HashSet<&str> = HashSet::new();
     for (i, e) in entries.iter().enumerate() {
-        if !e.is_dir && contains_ci(&e.name, &needle_lower) {
+        // The extension counts too: ".txt" shows every text file.
+        if !e.is_dir && contains_ci(&e.label(), &needle_lower) {
             mask[i] = true;
             keep.extend(ancestors(&e.rel));
         }
@@ -2458,6 +2725,11 @@ fn trash_deleted_at(name: &str) -> Option<NaiveDateTime> {
 pub(crate) fn follow_first_line(st: &mut AppState) {
     let Some(note) = st.open_note.as_ref() else { return };
     let key = super::path_key(&note.rel).into_owned();
+    if !note.format().names_from_first_line() {
+        st.notes_ui.rename_pending.remove(&note.rel);
+        return;
+    }
+    let format = editing_format(st, note);
     let Some(record) = st.store.auto_note_names.get_mut(&key) else {
         st.notes_ui.rename_pending.remove(&note.rel);
         return;
@@ -2474,7 +2746,7 @@ pub(crate) fn follow_first_line(st: &mut AppState) {
         st.notes_ui.rename_pending.insert(note.rel.clone());
         return;
     }
-    let Some(name) = name_from_text(&note.text).filter(|name| !super::same_spelling(&previous, name)) else {
+    let Some(name) = name_for(format, &note.text).filter(|name| !super::same_spelling(&previous, name)) else {
         st.notes_ui.rename_pending.remove(&note.rel);
         return;
     };
@@ -2600,6 +2872,39 @@ pub fn name_from_text(text: &str) -> Option<String> {
     let plain = plain.replace(": ", " - ");
     let plain = plain.trim().trim_end_matches(['.', ',', ';', ':', '!']).trim_end();
     sanitize_component(shorten(plain, AUTO_NAME_CHARS))
+}
+
+/// The file name a document gets from its first line: Markdown without its
+/// markup, other text exactly as written (less what file names can't hold).
+pub fn name_for(format: Format, text: &str) -> Option<String> {
+    if format == Format::Markdown {
+        return name_from_text(text);
+    }
+    let line = text.lines().map(str::trim).find(|l| !l.is_empty())?;
+    let plain: String = line.chars().filter(|c| !matches!(c, '?' | '*' | '"' | '<' | '>' | '|')).collect();
+    let plain = plain.replace(": ", " - ");
+    let plain = plain.trim().trim_end_matches(['.', ',', ';', ':', '!']).trim_end();
+    sanitize_component(shorten(plain, AUTO_NAME_CHARS))
+}
+
+/// Markdown as plain text: headings without their marks, inline markup
+/// removed, list marks kept as written, hard line breaks trimmed.
+pub fn plain_text(markdown: &str) -> String {
+    use crate::notes::markdown::{classify, heading_title, visible_inline, Block};
+    let mut out = String::with_capacity(markdown.len());
+    for line in markdown.split_inclusive('\n') {
+        let body = line.trim_end_matches(['\r', '\n']);
+        let newline = &line[body.len()..];
+        let b = classify(body);
+        let plain = match b.kind {
+            Block::Heading(_) => heading_title(&body[b.indent + b.prefix..]).unwrap_or("").to_owned(),
+            Block::Item(..) => format!("{}{}", &body[..b.indent + b.prefix], visible_inline(&body[b.indent + b.prefix..])),
+            _ => visible_inline(body),
+        };
+        out.push_str(plain.trim_end());
+        out.push_str(newline);
+    }
+    out
 }
 
 /// `s` cut to at most `max` characters, preferably at a word boundary.
@@ -2793,16 +3098,20 @@ mod tests {
             is_dir: true,
             depth: depth_of(rel),
             modified: None,
+            format: None,
+            len: 0,
         }
     }
 
     fn note(rel: &str) -> NoteEntry {
         NoteEntry {
             rel: rel.into(),
-            name: display_name(rel).into(),
+            name: format::stem(rel).into(),
             is_dir: false,
             depth: depth_of(rel),
             modified: None,
+            format: Format::of(rel),
+            len: 0,
         }
     }
 
@@ -3473,7 +3782,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
         let state = || AppState::new(crate::storage::Storage::new(root.clone()));
         let mut st = state();
-        let initial = new_note(&mut st, None, NewName::FirstLine(UNTITLED), "", Caret::Start).unwrap();
+        let initial = new_note(&mut st, None, NewName::FirstLine(UNTITLED), Format::Markdown, "", Caret::Start).unwrap();
         assert_eq!(st.open_note.as_ref().unwrap().text, "");
         assert!(!editor::is_reading(&st.editor));
         let edit = |st: &mut AppState, text: &str| {
@@ -3524,9 +3833,9 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
         let mut st = AppState::new(crate::storage::Storage::new(root.clone()));
         let folder = st.notes.create_dir("", "Math").unwrap();
-        let rel = new_note(&mut st, Some(&folder), NewName::FirstLine(UNTITLED), "", Caret::Start).unwrap();
+        let rel = new_note(&mut st, Some(&folder), NewName::FirstLine(UNTITLED), Format::Markdown, "", Caret::Start).unwrap();
         let long = "生".repeat(40);
-        st.notes.create_note(&folder, &long, "Existing").unwrap();
+        st.notes.create_note(&folder, &long, Format::Markdown, "Existing").unwrap();
         st.open_note.as_mut().unwrap().text = long;
         assert!(st.save_open_note());
         let collision = st.open_note.as_ref().unwrap().rel.clone();
@@ -3563,7 +3872,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
         let mut st = AppState::new(crate::storage::Storage::new(root.clone()));
         let folder = st.notes.create_dir("", "Bio").unwrap();
-        new_note(&mut st, Some(&folder), NewName::FirstLine(UNTITLED), "", Caret::Start).unwrap();
+        new_note(&mut st, Some(&folder), NewName::FirstLine(UNTITLED), Format::Markdown, "", Caret::Start).unwrap();
         st.open_note.as_mut().unwrap().text = "Draft".into();
         assert!(st.save_open_note());
         assert_eq!(st.open_note.as_ref().unwrap().rel, "Bio/Draft.md");
@@ -3623,13 +3932,13 @@ mod tests {
             assert!(st.save_open_note());
             st.open_note.as_ref().unwrap().rel.clone()
         };
-        new_note(&mut st, Some(&folder), NewName::FirstLine(UNTITLED), "", Caret::Start).unwrap();
+        new_note(&mut st, Some(&folder), NewName::FirstLine(UNTITLED), Format::Markdown, "", Caret::Start).unwrap();
         assert_eq!(write(&mut st, "Draft"), "Hist/Draft.md");
         let first = write(&mut st, "Final");
         assert_eq!(first, "Hist/Final.md");
 
         // Another note named "Draft" doesn't take the name [[Draft]] links use.
-        new_note(&mut st, Some(&folder), NewName::FirstLine(UNTITLED), "", Caret::Start).unwrap();
+        new_note(&mut st, Some(&folder), NewName::FirstLine(UNTITLED), Format::Markdown, "", Caret::Start).unwrap();
         assert_eq!(write(&mut st, "Draft"), "Hist/Draft 2.md");
         assert_eq!(write(&mut st, "draft"), "Hist/draft 2.md", "old names are reserved caselessly");
         assert_eq!(alias_lookup(&st, "Draft", "Hist/Index.md").as_deref(), Some(first.as_str()));
@@ -3653,8 +3962,8 @@ mod tests {
         let mut st = AppState::new(crate::storage::Storage::new(root.clone()));
         let bio = st.notes.create_dir("", "Bio").unwrap();
         let chem = st.notes.create_dir("", "Chem").unwrap();
-        st.notes.create_note(&chem, "Draft", "unrelated").unwrap();
-        new_note(&mut st, Some(&bio), NewName::FirstLine(UNTITLED), "", Caret::Start).unwrap();
+        st.notes.create_note(&chem, "Draft", Format::Markdown, "unrelated").unwrap();
+        new_note(&mut st, Some(&bio), NewName::FirstLine(UNTITLED), Format::Markdown, "", Caret::Start).unwrap();
         st.open_note.as_mut().unwrap().text = "Draft".into();
         assert!(st.save_open_note());
         st.open_note.as_mut().unwrap().text = "Final".into();
@@ -3675,7 +3984,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
         let mut st = AppState::new(crate::storage::Storage::new(root.clone()));
         let folder = st.notes.create_dir("", "Chem").unwrap();
-        new_note(&mut st, Some(&folder), NewName::FirstLine(UNTITLED), "", Caret::Start).unwrap();
+        new_note(&mut st, Some(&folder), NewName::FirstLine(UNTITLED), Format::Markdown, "", Caret::Start).unwrap();
         let dir = root.join("notes/Chem");
         let rel = st.open_note.as_ref().unwrap().rel.clone();
         // The text reaches disk, then the filename update fails.
@@ -3697,6 +4006,181 @@ mod tests {
         assert_eq!(st.open_note.as_ref().unwrap().rel, "Chem/Titration.md");
         assert!(!rename_pending(&st));
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    /// Plain text documents through creating, naming, renaming, linking,
+    /// searching, changing format, trash and restore: the text on disk stays
+    /// byte for byte what was typed, and the extension stays.
+    #[test]
+    fn plain_text_documents_keep_their_text_and_extension() {
+        let root = std::env::temp_dir().join(format!("magnetite-plain-text-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let mut st = AppState::new(crate::storage::Storage::new(root.clone()));
+        st.settings.note_format = Kind::Text.id().into();
+        let disk = |rel: &str| std::fs::read(root.join("notes").join(rel)).unwrap();
+        let edit = |st: &mut AppState, text: &str| {
+            let n = st.open_note.as_mut().unwrap();
+            n.text = text.to_owned();
+            n.last_edit = Some(Instant::now());
+        };
+
+        // A new note in the default format, named from its first line as written.
+        let format = st.settings.note_kind().note_format();
+        let rel = new_document(&mut st, None, format).unwrap();
+        assert_eq!(rel, "Notes/Untitled.txt");
+        let text = "# Groceries: *today*\r\n- [ ] milk\r\n1. eggs\r\n[[Lecture]] `x`\r\n";
+        edit(&mut st, text);
+        assert!(st.save_all());
+        let named = st.open_note.as_ref().unwrap().rel.clone();
+        assert_eq!(named, "Notes/# Groceries - today.txt");
+        assert_eq!(disk(&named), text.as_bytes());
+
+        // Renaming keeps the extension (typing it doesn't double it) and the text.
+        sync_open_note(&mut st);
+        st.notes_ui.title_buf = "Groceries.txt".into();
+        commit_title(&mut st);
+        assert_eq!(st.open_note.as_ref().unwrap().rel, "Notes/Groceries.txt");
+        let plan = st.notes.create_note("Notes", "Plan", Format::Text, "# Plan\n").unwrap();
+        assert!(st.open_note(&plan));
+        sync_open_note(&mut st);
+        st.notes_ui.title_buf = "Agenda".into();
+        commit_title(&mut st);
+        assert!(st.save_all());
+        assert_eq!(disk("Notes/Agenda.txt"), b"# Plan\n", "plain text has no heading to keep in step");
+
+        // Links find plain text by name, or by name and extension; search finds its text.
+        st.notes.scan();
+        let lookup = |st: &AppState, raw: &str| resolve_link_note(st, &parse_link(raw), "Other/Index.md");
+        assert_eq!(lookup(&st, "[[Groceries]]").as_deref(), Some("Notes/Groceries.txt"));
+        assert_eq!(lookup(&st, "[[groceries.TXT]]").as_deref(), Some("Notes/Groceries.txt"));
+        assert_eq!(lookup(&st, "[[Groceries.md]]"), None);
+        assert!(st.notes.search("milk", 10).iter().any(|h| h.0 == "Notes/Groceries.txt" && h.1 == 2));
+        assert!(!is_file_link("Notes/Groceries.txt"));
+
+        // Another format renames the extension only; the bytes stay.
+        assert!(st.open_note("Notes/Groceries.txt"));
+        change_format(&mut st, Format::Markdown);
+        assert_eq!(st.open_note.as_ref().unwrap().rel, "Notes/Groceries.md");
+        assert_eq!(disk("Notes/Groceries.md"), text.as_bytes());
+        change_format(&mut st, Format::Text);
+        assert_eq!(st.open_note.as_ref().unwrap().rel, "Notes/Groceries.txt");
+
+        // Trash and restore keep it a text file.
+        st.open_note = None;
+        let trashed = st.notes.trash("Notes/Groceries.txt").unwrap();
+        assert!(trashed.ends_with(" Groceries.txt"));
+        restore(&mut st, trashed.rsplit('/').next().unwrap());
+        assert_eq!(st.open_note.as_ref().unwrap().rel, "Notes/Groceries.txt");
+        assert_eq!(disk("Notes/Groceries.txt"), text.as_bytes());
+
+        // Code files are named first, never after their first line.
+        let py = new_document(&mut st, Some("Notes"), Format::of("x.py").unwrap()).unwrap();
+        assert_eq!(py, "Notes/Untitled.py");
+        assert_eq!(st.notes_ui.title_focus, TitleFocus::SelectAll);
+        edit(&mut st, "import os\n");
+        assert!(st.save_all());
+        assert_eq!(st.open_note.as_ref().unwrap().rel, "Notes/Untitled.py");
+
+        // A daily note and a template follow the default note format.
+        open_daily(&mut st);
+        let daily = st.open_note.as_ref().unwrap();
+        assert!(daily.rel.ends_with(".txt"));
+        assert!(daily.text.starts_with(&long_date(st.today)) && !daily.text.contains('#'));
+        new_from_template(&mut st, Template::Meeting);
+        let meeting = st.open_note.as_ref().unwrap();
+        assert!(meeting.rel.ends_with("Meeting.txt"), "{}", meeting.rel);
+        assert!(meeting.text.contains("\nDate: ") && !meeting.text.contains("**"));
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn links_that_name_an_extension_create_and_find_exactly_that_file() {
+        let root = std::env::temp_dir().join(format!("magnetite-link-ext-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let mut st = AppState::new(crate::storage::Storage::new(root.clone()));
+        let nb = st.notes.create_dir("", "Code").unwrap();
+        let index = st.notes.create_note(&nb, "Index", Format::Markdown, "").unwrap();
+        let ctx = egui::Context::default();
+        let follow = |st: &mut AppState, raw: &str| {
+            let _ = ctx.run_ui(Default::default(), |ui| handle_link(ui, st, raw));
+        };
+        // A link to a missing document makes it under the extension it names,
+        // and following it again opens that same file.
+        for _ in 0..2 {
+            assert!(st.open_note(&index));
+            follow(&mut st, "[[config.yml]]");
+            assert_eq!(st.open_note.as_ref().unwrap().rel, "Code/config.yml");
+        }
+        assert!(!st.notes.exists("Code/config.yaml") && !st.notes.exists("Code/config 2.yml"));
+        // An old automatic name answers only links with its own extension.
+        st.notes.create_note(&nb, "Shopping", Format::Markdown, "").unwrap();
+        st.store.note_aliases.insert("Code/List.md".into(), "Code/Shopping.md".into());
+        assert_eq!(alias_lookup(&st, "List", "Code/Index.md").as_deref(), Some("Code/Shopping.md"));
+        assert_eq!(alias_lookup(&st, "List.md", "Code/Index.md").as_deref(), Some("Code/Shopping.md"));
+        assert_eq!(alias_lookup(&st, "List.txt", "Code/Index.md"), None);
+        assert_eq!(st.notes.create_file("", "x", "png", "").unwrap_err().kind(), std::io::ErrorKind::InvalidInput);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn changing_a_format_keeps_links_to_the_document() {
+        let root = std::env::temp_dir().join(format!("magnetite-format-links-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let mut st = AppState::new(crate::storage::Storage::new(root.clone()));
+        let nb = st.notes.create_dir("", "Notes").unwrap();
+        let list = st.notes.create_note(&nb, "List", Format::Text, "milk").unwrap();
+        st.notes.create_note(&nb, "Index", Format::Markdown, "See [[List.txt]] and [List](List.txt).").unwrap();
+        assert!(st.open_note(&list));
+        change_format(&mut st, Format::Markdown);
+        assert_eq!(st.open_note.as_ref().unwrap().rel, "Notes/List.md");
+        assert_eq!(st.notes.read("Notes/Index.md").unwrap(), "See [[List]] and [List](List).");
+        // Back again: the links as written still lead to it, so they stay.
+        change_format(&mut st, Format::Text);
+        assert_eq!(st.notes.read("Notes/Index.md").unwrap(), "See [[List]] and [List](List).");
+        for dest in ["[[List]]", "List"] {
+            assert_eq!(resolve_link_note(&st, &parse_link(dest), "Notes/Index.md").as_deref(), Some("Notes/List.txt"));
+        }
+        // The converted document itself keeps its text exactly, links and all.
+        let own = st.notes.create_note(&nb, "Self", Format::Markdown, "See [[Self.md]] and [[List]].").unwrap();
+        assert!(st.open_note(&own));
+        change_format(&mut st, Format::Text);
+        assert_eq!(st.open_note.as_ref().unwrap().rel, "Notes/Self.txt");
+        assert_eq!(st.open_note.as_ref().unwrap().text, "See [[Self.md]] and [[List]].");
+        assert_eq!(st.notes.read("Notes/Self.txt").unwrap(), "See [[Self.md]] and [[List]].");
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn unedited_names_that_look_like_extensions_stay() {
+        let root = std::env::temp_dir().join(format!("magnetite-unedited-names-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let mut st = AppState::new(crate::storage::Storage::new(root.clone()));
+        let nb = st.notes.create_dir("", "Notes").unwrap();
+        for file in ["Report.md.md", "data.txt.txt"] {
+            std::fs::write(root.join("notes/Notes").join(file), "x").unwrap();
+        }
+        st.notes.scan();
+        for (rel, orig) in [("Notes/Report.md.md", "Report.md"), ("Notes/data.txt.txt", "data.txt")] {
+            st.notes_ui.rename = Some(Rename { rel: rel.into(), orig: orig.into(), buf: orig.into(), focus: false });
+            commit_rename(&mut st);
+            assert!(st.notes.exists(rel), "{rel} keeps its name");
+        }
+        // Typing the extension out still names the file without doubling it.
+        st.notes_ui.rename = Some(Rename { rel: "Notes/data.txt.txt".into(), orig: "data.txt".into(), buf: "facts.txt".into(), focus: false });
+        commit_rename(&mut st);
+        assert!(st.notes.exists("Notes/facts.txt"));
+        assert!(is_dir(&st.notes.entries, &nb));
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn literal_names_and_plain_text_from_markdown() {
+        assert_eq!(name_for(Format::Text, "  \n# Plan: *v2*?\nmore").as_deref(), Some("# Plan - v2"));
+        assert_eq!(name_for(Format::Markdown, "# Plan: *v2*?").as_deref(), Some("Plan - v2"));
+        assert_eq!(plain_text("# Title\n\n**Date:** today  \n- [ ] _task_\n"), "Title\n\nDate: today\n- [ ] task\n");
+        assert_eq!(without_own_ext("fib.py", "CS/x.py"), "fib");
+        assert_eq!(without_own_ext("Notes on Vue.js", "CS/x.md"), "Notes on Vue.js");
+        assert_eq!(without_own_ext(".py", "CS/x.py"), ".py");
     }
 
     #[test]
