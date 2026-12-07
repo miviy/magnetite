@@ -86,6 +86,9 @@ pub struct NoteStore {
     /// The shared image folder (Settings), hidden from the tree while it
     /// holds only images.
     pub image_folder: String,
+    /// Plain text is edited as Markdown (Settings): its image links follow
+    /// moves too.
+    pub markdown_in_text: bool,
     /// Image links rewritten in note files by the last move (see
     /// [`crate::notes::images::attach::LinkRewrite`]).
     pub link_rewrites: Vec<crate::notes::images::attach::LinkRewrite>,
@@ -180,6 +183,7 @@ impl NoteStore {
             history_warning: None,
             image_warning: None,
             image_folder: crate::model::DEFAULT_IMAGE_FOLDER.to_owned(),
+            markdown_in_text: false,
             link_rewrites: Vec::new(),
             image_moves: Vec::new(),
         }

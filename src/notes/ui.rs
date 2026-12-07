@@ -501,6 +501,7 @@ fn images_tick(ctx: &egui::Context, st: &mut AppState) {
         st.notes.image_folder = folder;
         st.notes.scan();
     }
+    st.notes.markdown_in_text = st.settings.markdown_in_text;
     for done in st.notes_ui.imports.take(&st.notes) {
         finish_import(st, done);
     }

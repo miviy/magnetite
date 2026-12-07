@@ -228,6 +228,12 @@ pub fn storage_for(note_rel: &str, setting: ImageStorage) -> ImageStorage {
 }
 
 impl NoteStore {
+    /// Whether the document at `rel` is edited as Markdown, and so holds
+    /// image links that follow moves.
+    pub(crate) fn holds_image_links(&self, rel: &str) -> bool {
+        Format::of(rel).is_some_and(|f| f.editing(self.markdown_in_text) == Format::Markdown)
+    }
+
     /// Add the image at `source` to the note at `note_rel`, kept the way
     /// `storage` says, and return the Markdown that shows it.
     pub fn add_image(&self, note_rel: &str, source: &Path, storage: ImageStorage, shared_folder: &str) -> io::Result<Added> {
@@ -560,9 +566,9 @@ impl NoteStore {
                 (src.clone(), Vec::new())
             }
         };
-        // Only Markdown holds image links: other formats keep their text
-        // exactly as it was written.
-        let Some(links_from) = links_from.filter(|_| Format::of(to) == Some(Format::Markdown)) else { return };
+        // Only text edited as Markdown holds image links: anything else
+        // keeps its text exactly as it was written.
+        let Some(links_from) = links_from.filter(|_| self.holds_image_links(to)) else { return };
         let mut map = vec![(from.to_owned(), to.to_owned())];
         if let Some(written) = assets_rel(links_from) {
             // Files moved one by one first: the first mapping that fits is used.
@@ -609,7 +615,7 @@ impl NoteStore {
         self.image_moves.clear();
         let Ok(dir) = self.abs(to) else { return };
         let mut notes = Vec::new();
-        collect_notes(&dir, "", 0, &mut notes);
+        collect_notes(&dir, "", 0, self.markdown_in_text, &mut notes);
         let map = [(from.to_owned(), to.to_owned())];
         let (mut failed, mut versions_failed) = (0, 0);
         for suffix in notes {
@@ -813,7 +819,9 @@ fn read_full(r: &mut impl Read, buf: &mut [u8]) -> io::Result<usize> {
 
 /// Notes under `dir` (relative paths), at the depths the tree shows,
 /// skipping hidden folders (trash, history).
-fn collect_notes(dir: &Path, prefix: &str, depth: usize, out: &mut Vec<String>) {
+/// The notes under `dir` whose text is edited as Markdown (plain text too
+/// with `markdown_in_text`), relative to it.
+fn collect_notes(dir: &Path, prefix: &str, depth: usize, markdown_in_text: bool, out: &mut Vec<String>) {
     if depth > MAX_DEPTH {
         return;
     }
@@ -826,8 +834,8 @@ fn collect_notes(dir: &Path, prefix: &str, depth: usize, out: &mut Vec<String>) 
         let Ok(ft) = e.file_type() else { continue };
         let rel = if prefix.is_empty() { name.clone() } else { format!("{prefix}/{name}") };
         if ft.is_dir() {
-            collect_notes(&e.path(), &rel, depth + 1, out);
-        } else if ft.is_file() && Format::of(&name) == Some(Format::Markdown) {
+            collect_notes(&e.path(), &rel, depth + 1, markdown_in_text, out);
+        } else if ft.is_file() && Format::of(&name).is_some_and(|f| f.editing(markdown_in_text) == Format::Markdown) {
             out.push(rel);
         }
     }
@@ -1150,6 +1158,37 @@ mod tests {
         let note = store.rename(&note, "Goals").unwrap();
         assert!(root.join("Goals.assets/a.png").is_file());
         assert_eq!(fs::read_to_string(root.join(note)).unwrap(), "![a](Goals.assets/a.png)\n");
+        fs::remove_dir_all(base).unwrap();
+    }
+
+    /// Plain text edited as Markdown (Settings) holds image links: they
+    /// follow its moves, and a folder's, like a note's. It still has no
+    /// image folder of its own.
+    #[test]
+    fn plain_text_edited_as_markdown_keeps_its_pictures_through_moves() {
+        let base = tmp("formats-markdown-text");
+        let root = base.join("notes");
+        let mut store = NoteStore::new(root.clone());
+        store.markdown_in_text = true;
+        fs::create_dir_all(root.join("Media")).unwrap();
+        fs::write(root.join("Media/a.png"), "x").unwrap();
+        let text = "![a](Media/a.png)\n";
+        let txt = store.create_file("", "Plan", "txt", text).unwrap();
+        let code = store.create_file("", "Plan", "py", text).unwrap();
+        store.create_dir("", "Work").unwrap();
+        let txt = store.move_to(&txt, "Work").unwrap();
+        let code = store.move_to(&code, "Work").unwrap();
+        assert_eq!(fs::read_to_string(root.join(&txt)).unwrap(), "![a](../Media/a.png)\n");
+        assert_eq!(fs::read_to_string(root.join(&code)).unwrap(), text, "code is never Markdown");
+        store.rename("Work", "Projects").unwrap();
+        store.create_dir("", "Archive").unwrap();
+        let moved = store.move_to("Projects", "Archive").unwrap();
+        assert_eq!(fs::read_to_string(root.join(format!("{moved}/Plan.txt"))).unwrap(), "![a](../../Media/a.png)\n");
+        assert!(!root.join("Archive/Projects/Plan.assets").exists());
+        // Turned off, plain text is plain: its text stays as written.
+        store.markdown_in_text = false;
+        let back = store.move_to(&format!("{moved}/Plan.txt"), "").unwrap();
+        assert_eq!(fs::read_to_string(root.join(back)).unwrap(), "![a](../../Media/a.png)\n");
         fs::remove_dir_all(base).unwrap();
     }
 

@@ -240,9 +240,10 @@ decoding, textures) and `view` (layout and drawing in the editor and reading vie
   `.markdown` beside one would claim the same folder. Any other note keeps the pictures added to it
   in the shared folder when Settings says "beside the note" (`attach::storage_for`). Pictures that
   finish after the text stopped being Markdown are not added (`finish_import`), and queued ones
-  wait in the editor until it is Markdown again. Moves rewrite image links only in Markdown
-  files, so other formats keep their text exactly, and a folder holding a document of any format is
-  never taken for an image folder (`store::files_only`).
+  wait in the editor until it is Markdown again. Moves rewrite image links only in text edited as
+  Markdown (`NoteStore::holds_image_links`, which knows the Markdown in plain text setting, kept in
+  step by `images_tick`), so other formats keep their text exactly, and a folder holding a document
+  of any format is never taken for an image folder (`store::files_only`).
 * Never read an image file on the UI thread. `ImageCache` sends header probes and decodes to one
   worker thread (it exits when idle); a probe whose file stamp is unchanged is answered without
   reading. Textures are decoded at the drawn size, dropped after 45 s off screen, and kept under a

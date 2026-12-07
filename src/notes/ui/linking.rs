@@ -262,12 +262,12 @@ pub(super) fn image_links_after(st: &mut AppState, moved: &[(String, String)], d
     if moved.is_empty() {
         return;
     }
-    // Only Markdown holds image links.
+    // Only text edited as Markdown holds image links.
     let notes: Vec<String> = st
         .notes
         .entries
         .iter()
-        .filter(|e| !e.is_dir && e.format == Some(Format::Markdown) && e.rel != done && !is_within(&e.rel, done))
+        .filter(|e| !e.is_dir && st.notes.holds_image_links(&e.rel) && e.rel != done && !is_within(&e.rel, done))
         .map(|e| e.rel.clone())
         .collect();
     let (mut wrote, mut failed) = (false, 0);

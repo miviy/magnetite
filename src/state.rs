@@ -218,6 +218,7 @@ impl AppState {
         let first_section = Section::first_enabled(&settings);
         let keymap = crate::shortcuts::Keymap::new(&settings.shortcuts);
         let mut notes = NoteStore::new(storage.notes_root());
+        notes.markdown_in_text = settings.markdown_in_text;
         notes.scan();
         Self {
             storage,
