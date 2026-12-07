@@ -131,6 +131,7 @@ impl MagnetiteApp {
                 note,
                 // The editor reports its focus after drawing, so this is last frame's.
                 editor: note && st.editor.focused,
+                editor_unavailable: st.editor.format().tool_set().complement(),
                 typing,
             };
             let wants = |a: Action| {
@@ -1648,6 +1649,18 @@ mod entry_tests {
             self.last.as_ref().is_some_and(|out| out.shapes.iter().any(|c| find(&c.shape, text)))
         }
 
+        /// How many times `text` is drawn as a piece of text.
+        fn count(&self, text: &str) -> usize {
+            fn find(shape: &egui::epaint::Shape, text: &str) -> usize {
+                match shape {
+                    egui::epaint::Shape::Text(t) => usize::from(t.galley.text() == text),
+                    egui::epaint::Shape::Vec(shapes) => shapes.iter().map(|s| find(s, text)).sum(),
+                    _ => 0,
+                }
+            }
+            self.last.as_ref().map_or(0, |out| out.shapes.iter().map(|c| find(&c.shape, text)).sum())
+        }
+
         /// Quit the way the window does: save everything.
         fn quit(mut self) {
             self.app.on_exit(None);
@@ -1766,6 +1779,96 @@ mod entry_tests {
         let earlier = st.task_history.versions(task).unwrap();
         assert!(earlier.iter().any(|v| v.task.notes.is_empty() && v.task.due == Some(due + chrono::Duration::days(5))), "the replaced details are kept");
         assert!(earlier.iter().any(|v| v.task.notes.starts_with("Questions 1-6") && v.task.due == Some(due)));
+        w.quit();
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    /// An existing plain text file with Markdown-looking lines and Windows
+    /// line endings, edited through the whole window and read back from disk
+    /// outside the app: every byte not typed is unchanged.
+    #[test]
+    fn an_existing_text_file_stays_literal_through_editing_renaming_and_restarts() {
+        let root = std::env::temp_dir().join(format!("magnetite-plain-text-window-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let notes = root.join("notes");
+        std::fs::create_dir_all(notes.join("CS 101")).unwrap();
+        let original = "# Not a heading\r\n- [ ] milk **bold?**\r\n1) eggs _maybe_\r\n[[Not a link]] `code` > quote\r\n\tindented line\r\n";
+        std::fs::write(notes.join("CS 101/Shopping.txt"), original).unwrap();
+
+        let mut w = Window::open(&root);
+        w.frame(vec![]);
+        assert!(w.app.st.notes.entries.iter().any(|e| e.rel == "CS 101/Shopping.txt" && e.shown_ext() == Some("txt")));
+        assert!(w.app.st.open_note("CS 101/Shopping.txt"));
+        let line_end = original.find("**\r\n").unwrap() + 2;
+        crate::notes::editor::start_writing(&mut w.app.st.editor, line_end);
+        w.frame(vec![]);
+        w.frame(vec![]);
+        assert!(w.shows(".txt"), "the extension shows beside the name");
+        assert!(!w.shows("Text") && !w.shows("B"), "no paragraph style or bold in plain text");
+        w.frame(vec![Event::Text(" and bread".into())]);
+        w.key(Key::Enter, Modifiers::NONE);
+        w.frame(vec![Event::Text("butter".into())]);
+        // Markdown keys do nothing here; Cmd+K is search again.
+        w.key(Key::B, Modifiers::COMMAND);
+        w.key(Key::Num8, Modifiers::COMMAND | Modifiers::SHIFT);
+        w.key(Key::K, Modifiers::COMMAND);
+        assert!(w.app.st.palette.open, "Cmd+K opens search in a document without links");
+        w.key(Key::Escape, Modifiers::NONE);
+        w.frame(vec![]);
+        w.key(Key::S, Modifiers::COMMAND);
+        let edited = "# Not a heading\r\n- [ ] milk **bold?** and bread\r\nbutter\r\n1) eggs _maybe_\r\n[[Not a link]] `code` > quote\r\n\tindented line\r\n";
+        assert_eq!(std::fs::read(notes.join("CS 101/Shopping.txt")).unwrap(), edited.as_bytes());
+
+        // Rename from the name field: the extension and every byte stay.
+        w.key(Key::Escape, Modifiers::NONE);
+        w.frame(vec![]);
+        w.key(Key::F2, Modifiers::NONE);
+        w.frame(vec![]);
+        w.frame(vec![Event::Text("Groceries".into())]);
+        w.key(Key::Enter, Modifiers::NONE);
+        w.frame(vec![]);
+        assert_eq!(w.app.st.open_note.as_ref().unwrap().rel, "CS 101/Groceries.txt");
+        w.quit();
+        assert!(!notes.join("CS 101/Shopping.txt").exists());
+        assert_eq!(std::fs::read(notes.join("CS 101/Groceries.txt")).unwrap(), edited.as_bytes());
+
+        // After a restart it opens as plain text again, unchanged.
+        let mut w = Window::open(&root);
+        w.frame(vec![]);
+        assert!(w.app.st.open_note("CS 101/Groceries.txt"));
+        w.frame(vec![]);
+        assert_eq!(w.app.st.open_note.as_ref().unwrap().text, edited);
+        assert_eq!(w.app.st.editor.format(), crate::notes::format::Format::Text);
+        w.quit();
+        assert_eq!(std::fs::read(notes.join("CS 101/Groceries.txt")).unwrap(), edited.as_bytes());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    /// A LaTeX report through the whole window: one side panel with its
+    /// sections, LaTeX tools only, and a reading view set like a page.
+    #[test]
+    fn a_latex_report_edits_and_reads_through_the_whole_window() {
+        let root = std::env::temp_dir().join(format!("magnetite-latex-window-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let notes = root.join("notes");
+        std::fs::create_dir_all(notes.join("Physics")).unwrap();
+        let source = "\\title{Pendulum}\n\\begin{document}\n\\maketitle\n\\section{Introduction}\nWe time \\textbf{swings}, see the \\href{https://e.test}{article}.\n\\section{Method}\n\\begin{quote}\nErrors were small.\n\\end{quote}\n\\end{document}\n";
+        std::fs::write(notes.join("Physics/Lab report.tex"), source).unwrap();
+        let mut w = Window::open(&root);
+        w.frame(vec![]);
+        assert!(w.app.st.open_note("Physics/Lab report.tex"));
+        w.frame(vec![]);
+        w.frame(vec![]);
+        assert_eq!(w.count("Outline"), 1, "one side panel lists the sections");
+        assert!(w.shows("Introduction") && w.shows("Method"));
+        assert!(w.shows(".tex") && w.shows("x\u{b2}"), "the LaTeX toolbar, with its math tool");
+        // The reading view: the page, its title from \maketitle, the link label.
+        w.key(Key::P, Modifiers::COMMAND | Modifiers::SHIFT);
+        w.frame(vec![]);
+        w.frame(vec![]);
+        assert!(w.shows("Pendulum") && w.shows("Errors were small."));
+        assert_eq!(w.count("Outline"), 1);
+        assert_eq!(std::fs::read_to_string(notes.join("Physics/Lab report.tex")).unwrap(), source, "reading changes nothing");
         w.quit();
         std::fs::remove_dir_all(root).unwrap();
     }

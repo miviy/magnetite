@@ -3,14 +3,21 @@
 //! ```text
 //! CS 101/
 //!   Syllabus.md
+//!   Reading list.txt
 //!   .history/
 //!     Syllabus/
 //!       2026-12-01 09-14-02.md
 //!       2026-12-01 10-30-07 restored from 2026-12-01 09-14-02.md
+//!     .txt/
+//!       Reading list/
+//!         2026-12-02 08-00-41.txt
 //! ```
 //!
 //! Each version is an exact copy of the note as it was, named by when that
-//! text was written, so any editor can open it. A note's history follows it
+//! text was written and with the note's extension, so any editor can open
+//! it. Documents other than Markdown notes keep theirs under `.<extension>`,
+//! which no note name can start with, so `Reading list.txt` and a Markdown
+//! note called `Reading list` never share a history. A note's history follows it
 //! when Magnetite renames, moves, trashes or restores it, and a folder
 //! carries its `.history` along. History belongs to a name: after renaming a
 //! note in another app, rename its folder in `.history` the same way.
@@ -27,6 +34,7 @@ use std::time::{Instant, SystemTime};
 
 use chrono::NaiveDateTime;
 
+use super::format::{split_ext, Format};
 use super::store::{file_identity, hash_str, parent_rel, NoteStore, OpenNote};
 use crate::history::{retained, worth_keeping, PAUSE};
 use crate::storage::{atomic_create, atomic_write, rename_no_replace};
@@ -50,7 +58,8 @@ pub struct Version {
 }
 
 impl Version {
-    fn name(at: NaiveDateTime, seq: u32, restored_from: Option<NaiveDateTime>) -> String {
+    /// `ext`: the note's extension, in lowercase.
+    fn name(at: NaiveDateTime, seq: u32, restored_from: Option<NaiveDateTime>, ext: &str) -> String {
         let mut name = at.format(STAMP).to_string();
         if seq > 1 {
             name.push_str(&format!(" ({seq})"));
@@ -59,13 +68,15 @@ impl Version {
             name.push_str(RESTORED);
             name.push_str(&from.format(STAMP).to_string());
         }
-        name.push_str(".md");
+        name.push('.');
+        name.push_str(ext);
         name
     }
 
-    /// Read a version's file name; anything else in the folder is ignored.
-    fn parse(file: &str) -> Option<Self> {
-        let stem = file.strip_suffix(".md")?;
+    /// Read the file name of a version of a note with extension `ext`;
+    /// anything else in the folder is ignored.
+    fn parse(file: &str, ext: &str) -> Option<Self> {
+        let stem = file.strip_suffix(ext)?.strip_suffix('.')?;
         let at = NaiveDateTime::parse_from_str(stem.get(..STAMP_LEN)?, STAMP).ok()?;
         let mut rest = &stem[STAMP_LEN..];
         let mut seq = 1;
@@ -81,16 +92,22 @@ impl Version {
     }
 }
 
-/// The history folder of the note at `rel`: `.history/<name>` in the note's
-/// folder. `None` for paths that are not notes.
+/// The extension of a note's versions: the note's own, in lowercase.
+/// `None` for paths that are not documents.
+fn version_ext(rel: &str) -> Option<String> {
+    let (_, ext) = split_ext(rel)?;
+    Format::from_ext(ext)?;
+    Some(ext.to_ascii_lowercase())
+}
+
+/// The history folder of the note at `rel`, in the note's folder:
+/// `.history/<name>` for a Markdown note, `.history/.<ext>/<name>` for any
+/// other document. `None` for paths that are not documents.
 pub fn history_rel(rel: &str) -> Option<String> {
-    let file = rel.rsplit('/').next()?;
-    let cut = file.len().checked_sub(3).filter(|&i| i > 0 && file.is_char_boundary(i))?;
-    if !file[cut..].eq_ignore_ascii_case(".md") {
-        return None;
-    }
+    let (stem, _) = split_ext(rel)?;
+    let ext = version_ext(rel)?;
     let parent = parent_rel(rel);
-    let dir = format!("{HISTORY_DIR}/{}", &file[..cut]);
+    let dir = if ext == "md" { format!("{HISTORY_DIR}/{stem}") } else { format!("{HISTORY_DIR}/.{ext}/{stem}") };
     Some(if parent.is_empty() { dir } else { format!("{parent}/{dir}") })
 }
 
@@ -119,7 +136,7 @@ fn not_a_note() -> io::Error {
 }
 
 /// Versions in a history folder, oldest first.
-fn versions_in(dir: &Path) -> io::Result<Vec<Version>> {
+fn versions_in(dir: &Path, ext: &str) -> io::Result<Vec<Version>> {
     let entries = match fs::read_dir(dir) {
         Ok(entries) => entries,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
@@ -132,7 +149,7 @@ fn versions_in(dir: &Path) -> io::Result<Vec<Version>> {
         if !entry.file_type()?.is_file() {
             continue;
         }
-        if let Some(v) = entry.file_name().to_str().and_then(Version::parse) {
+        if let Some(v) = entry.file_name().to_str().and_then(|f| Version::parse(f, ext)) {
             out.push(v);
         }
     }
@@ -143,8 +160,8 @@ fn versions_in(dir: &Path) -> io::Result<Vec<Version>> {
 impl NoteStore {
     /// Earlier versions of the note at `rel`, oldest first.
     pub fn versions(&self, rel: &str) -> io::Result<Vec<Version>> {
-        let Some(dir) = history_rel(rel) else { return Ok(Vec::new()) };
-        versions_in(&self.abs(&dir)?)
+        let (Some(dir), Some(ext)) = (history_rel(rel), version_ext(rel)) else { return Ok(Vec::new()) };
+        versions_in(&self.abs(&dir)?, &ext)
     }
 
     /// The exact bytes of a version.
@@ -166,7 +183,8 @@ impl NoteStore {
 
     fn version_path(&self, rel: &str, file: &str) -> io::Result<PathBuf> {
         let dir = history_rel(rel).ok_or_else(not_a_note)?;
-        if Version::parse(file).is_none() || file.contains(['/', '\\']) {
+        let ext = version_ext(rel).ok_or_else(not_a_note)?;
+        if Version::parse(file, &ext).is_none() || file.contains(['/', '\\']) {
             return Err(io::Error::new(io::ErrorKind::InvalidInput, "Not a version file"));
         }
         // `abs` refuses a link at any step, the version file included.
@@ -206,10 +224,11 @@ impl NoteStore {
             at = at.max(newest.at);
         }
         let dir = self.abs(&history_rel(rel).ok_or_else(not_a_note)?)?;
+        let ext = version_ext(rel).ok_or_else(not_a_note)?;
         create_private_dir(&dir)?;
         let mut seq = next_seq(&versions, at);
         loop {
-            match atomic_create(&dir.join(Version::name(at, seq, restored_from)), bytes) {
+            match atomic_create(&dir.join(Version::name(at, seq, restored_from, &ext)), bytes) {
                 Ok(()) => break,
                 Err(e) if e.kind() == io::ErrorKind::AlreadyExists && seq < 1000 => seq += 1,
                 Err(e) => return Err(e),
@@ -266,20 +285,17 @@ impl NoteStore {
             fs::remove_file(self.version_path(rel, &v.file)?)?;
         }
         if let Some(dir) = history_rel(rel) {
-            let dir = self.abs(&dir)?;
-            // Tidy up folders that are now empty (fails harmlessly otherwise).
-            let _ = fs::remove_dir(&dir);
-            if let Some(parent) = dir.parent() {
-                let _ = fs::remove_dir(parent);
-            }
+            remove_empty_history(&self.abs(&dir)?);
         }
         Ok(versions.len())
     }
 
     /// After the note at `from` moved to `to`: move its history along,
     /// merging into any history already kept under the new name.
+    /// A move to another extension (a format change) renames each version.
     pub(super) fn move_history(&self, from: &str, to: &str) -> io::Result<()> {
         let (Some(src_rel), Some(dst_rel)) = (history_rel(from), history_rel(to)) else { return Ok(()) };
+        let (Some(from_ext), Some(to_ext)) = (version_ext(from), version_ext(to)) else { return Ok(()) };
         let src = self.abs(&src_rel)?;
         let src_meta = match fs::symlink_metadata(&src) {
             Ok(meta) if meta.is_dir() => meta,
@@ -291,23 +307,29 @@ impl NoteStore {
         if let Some(parent) = dst.parent() {
             create_private_dir(parent)?;
         }
-        // A case-only rename on a case-insensitive volume: the destination
-        // is the source itself.
-        if super::equivalent_name(&src_rel, &dst_rel)
-            && fs::symlink_metadata(&dst).is_ok_and(|meta| file_identity(&meta) == file_identity(&src_meta))
-        {
-            return fs::rename(&src, &dst);
-        }
-        match rename_no_replace(&src, &dst) {
-            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
-            result => return result,
+        if from_ext == to_ext {
+            // A case-only rename on a case-insensitive volume: the destination
+            // is the source itself.
+            if super::equivalent_name(&src_rel, &dst_rel)
+                && fs::symlink_metadata(&dst).is_ok_and(|meta| file_identity(&meta) == file_identity(&src_meta))
+            {
+                return fs::rename(&src, &dst);
+            }
+            match rename_no_replace(&src, &dst) {
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
+                Ok(()) => {
+                    remove_empty_history(&src);
+                    return Ok(());
+                }
+                result => return result,
+            }
         }
         create_private_dir(&dst)?;
-        let mut merged = versions_in(&dst)?;
-        for v in versions_in(&src)? {
+        let mut merged = versions_in(&dst, &to_ext)?;
+        for v in versions_in(&src, &from_ext)? {
             let mut seq = next_seq(&merged, v.at);
             loop {
-                match rename_no_replace(&src.join(&v.file), &dst.join(Version::name(v.at, seq, v.restored_from))) {
+                match rename_no_replace(&src.join(&v.file), &dst.join(Version::name(v.at, seq, v.restored_from, &to_ext))) {
                     Ok(()) => break,
                     Err(e) if e.kind() == io::ErrorKind::AlreadyExists && seq < 1000 => seq += 1,
                     Err(e) => return Err(e),
@@ -315,8 +337,25 @@ impl NoteStore {
             }
             merged.push(Version { seq, ..v });
         }
-        let _ = fs::remove_dir(&src);
+        remove_empty_history(&src);
         Ok(())
+    }
+}
+
+/// Remove a note's history folder if it is empty, and the `.<ext>` and
+/// `.history` folders above it that it leaves empty (fails harmlessly
+/// on anything that still holds files).
+fn remove_empty_history(dir: &Path) {
+    if fs::remove_dir(dir).is_err() {
+        return;
+    }
+    let mut up = dir.parent();
+    while let Some(parent) = up {
+        let is_root = parent.file_name().is_some_and(|n| n == HISTORY_DIR);
+        if fs::remove_dir(parent).is_err() || is_root {
+            break;
+        }
+        up = parent.parent();
     }
 }
 
@@ -347,15 +386,20 @@ mod tests {
         let at = NaiveDateTime::parse_from_str("2026-12-01 09-14-02", STAMP).unwrap();
         let later = NaiveDateTime::parse_from_str("2026-12-01 10-30-07", STAMP).unwrap();
         for (seq, from) in [(1, None), (3, None), (1, Some(at)), (2, Some(at))] {
-            let name = Version::name(later, seq, from);
-            assert_eq!(Version::parse(&name), Some(Version { file: name.clone(), at: later, seq, restored_from: from }));
+            for ext in ["md", "txt", "py"] {
+                let name = Version::name(later, seq, from, ext);
+                assert_eq!(Version::parse(&name, ext), Some(Version { file: name.clone(), at: later, seq, restored_from: from }));
+            }
         }
-        assert_eq!(Version::name(later, 1, Some(at)), "2026-12-01 10-30-07 restored from 2026-12-01 09-14-02.md");
-        for other in ["notes.md", "2026-12-01 10-30-07.txt", "2026-12-01 10-30-07 (1).md", "2026-12-01 10-30-07 copy.md", ".2026-12-01 10-30-07.md"] {
-            assert_eq!(Version::parse(other), None, "{other}");
+        assert_eq!(Version::name(later, 1, Some(at), "md"), "2026-12-01 10-30-07 restored from 2026-12-01 09-14-02.md");
+        for other in ["notes.md", "2026-12-01 10-30-07.txt", "2026-12-01 10-30-07 (1).md", "2026-12-01 10-30-07 copy.md", ".2026-12-01 10-30-07.md", "2026-12-01 10-30-07md"] {
+            assert_eq!(Version::parse(other, "md"), None, "{other}");
         }
         assert_eq!(history_rel("CS 101/Lectures/Intro.md").as_deref(), Some("CS 101/Lectures/.history/Intro"));
         assert_eq!(history_rel("Inbox.MD").as_deref(), Some(".history/Inbox"));
+        assert_eq!(history_rel("CS 101/List.TXT").as_deref(), Some("CS 101/.history/.txt/List"));
+        assert_eq!(history_rel("List.txt.md").as_deref(), Some(".history/List.txt"));
+        assert_eq!(history_rel("photo.png"), None);
         assert_eq!(history_rel("CS 101"), None);
         assert_eq!(history_rel(".md"), None);
     }
@@ -364,7 +408,7 @@ mod tests {
     fn saving_keeps_the_original_then_only_meaningful_moments() {
         let root = tmp("policy");
         let mut s = NoteStore::new(root.clone());
-        let rel = s.create_note("Biology", "Cells", "# Cells\nMitosis\n").unwrap();
+        let rel = s.create_note("Biology", "Cells", Format::Markdown, "# Cells\nMitosis\n").unwrap();
         age(&root, &rel, 60);
         let mut note = s.open(&rel).unwrap();
         // A typing session: the first save keeps the text it replaced, which
@@ -400,7 +444,7 @@ mod tests {
     fn a_new_note_keeps_no_empty_or_half_typed_versions() {
         let root = tmp("new-note");
         let mut s = NoteStore::new(root.clone());
-        let rel = s.create_note("", "Untitled", "").unwrap();
+        let rel = s.create_note("", "Untitled", Format::Markdown, "").unwrap();
         let mut note = s.open(&rel).unwrap();
         for chunk in ["Plan", " for", " Friday"] {
             note.text.push_str(chunk);
@@ -419,7 +463,7 @@ mod tests {
     fn restore_keeps_the_replaced_text_and_marks_the_restore() {
         let root = tmp("restore");
         let mut s = NoteStore::new(root.clone());
-        let rel = s.create_note("", "Essay", "First draft").unwrap();
+        let rel = s.create_note("", "Essay", Format::Markdown, "First draft").unwrap();
         age(&root, &rel, 30);
         let mut note = s.open(&rel).unwrap();
         note.text = "Second draft, much shorter".into();
@@ -445,7 +489,7 @@ mod tests {
         let root = tmp("follow");
         let mut s = NoteStore::new(root.clone());
         let nb = s.create_dir("", "History").unwrap();
-        let rel = s.create_note(&nb, "Rome", "Founded 753 BC").unwrap();
+        let rel = s.create_note(&nb, "Rome", Format::Markdown, "Founded 753 BC").unwrap();
         age(&root, &rel, 30);
         let mut note = s.open(&rel).unwrap();
         note.text = "Founded 753 BC by Romulus".into();
@@ -486,7 +530,7 @@ mod tests {
     fn moving_onto_an_existing_history_merges_both() {
         let root = tmp("merge");
         let mut s = NoteStore::new(root.clone());
-        let a = s.create_note("", "Draft", "A").unwrap();
+        let a = s.create_note("", "Draft", Format::Markdown, "A").unwrap();
         s.keep_version(&a, b"A0", None, None).unwrap();
         // Versions left under another name (say, a note deleted in Finder).
         let b = "Final.md";
@@ -500,6 +544,32 @@ mod tests {
         fs::remove_dir_all(root).unwrap();
     }
 
+    #[test]
+    fn other_formats_keep_their_own_history_through_a_format_change() {
+        let root = tmp("formats");
+        let mut s = NoteStore::new(root.clone());
+        // A text file and a Markdown note whose name ends like its file name.
+        let txt = s.create_note("", "List", Format::Text, "milk").unwrap();
+        let md = s.create_note("", "List.txt", Format::Markdown, "# md").unwrap();
+        assert_eq!((txt.as_str(), md.as_str()), ("List.txt", "List.txt.md"));
+        s.keep_version(&txt, b"eggs", None, None).unwrap();
+        s.keep_version(&md, b"# old", None, None).unwrap();
+        assert_eq!(texts(&s, &txt), ["eggs"]);
+        assert_eq!(texts(&s, &md), ["# old"]);
+        assert!(s.versions(&txt).unwrap()[0].file.ends_with(".txt"));
+        // Another format: the text file's versions follow, renamed to match.
+        let as_md = s.change_format(&txt, Format::Markdown).unwrap();
+        assert_eq!(as_md, "List.md");
+        assert_eq!(texts(&s, &as_md), ["eggs"]);
+        assert!(s.versions(&as_md).unwrap()[0].file.ends_with(".md"));
+        assert!(!root.join(".history/.txt").exists(), "the emptied folder is tidied up");
+        assert_eq!(texts(&s, &md), ["# old"], "the other note's history is untouched");
+        assert_eq!(s.clear_history(&as_md).unwrap(), 1);
+        assert_eq!(s.clear_history(&md).unwrap(), 1);
+        assert!(!root.join(HISTORY_DIR).exists());
+        fs::remove_dir_all(root).unwrap();
+    }
+
     #[cfg(unix)]
     #[test]
     fn links_in_history_are_never_followed() {
@@ -507,12 +577,12 @@ mod tests {
         let outside = tmp("links-outside");
         fs::write(outside.join("secret.md"), "outside").unwrap();
         let mut s = NoteStore::new(root.clone());
-        let rel = s.create_note("", "Note", "x").unwrap();
+        let rel = s.create_note("", "Note", Format::Markdown, "x").unwrap();
         fs::create_dir_all(root.join(".history/Note")).unwrap();
         let planted = "2026-01-01 00-00-00.md";
         std::os::unix::fs::symlink(outside.join("secret.md"), root.join(".history/Note").join(planted)).unwrap();
         assert!(s.versions(&rel).unwrap().is_empty(), "a link is not listed");
-        let fake = Version::parse(planted).unwrap();
+        let fake = Version::parse(planted, "md").unwrap();
         assert!(s.read_version(&rel, &fake).is_err());
         assert_eq!(s.clear_history(&rel).unwrap(), 0);
         // A linked history folder is refused outright.

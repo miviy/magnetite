@@ -1031,11 +1031,11 @@ fn build_items(st: &AppState, query: &str, hits: &[(String, usize, String)], hit
         let limit = cap(scope, Group::Notes, empty);
         let mut v: Vec<Item> = Vec::new();
         if empty {
-            let mut recent: Vec<(&str, &str, Option<std::time::SystemTime>)> =
-                st.notes.notes().map(|e| (e.rel.as_str(), e.name.as_str(), e.modified)).collect();
+            let mut recent: Vec<(&str, std::borrow::Cow<str>, Option<std::time::SystemTime>)> =
+                st.notes.notes().map(|e| (e.rel.as_str(), e.label(), e.modified)).collect();
             recent.sort_by(|a, b| b.2.cmp(&a.2));
             for (rel, name, _) in recent.into_iter().take(limit) {
-                v.push(note_item(rel, name));
+                v.push(note_item(rel, &name));
             }
         } else {
             let q = crate::notes::store::display_name(&q);
@@ -1043,9 +1043,10 @@ fn build_items(st: &AppState, query: &str, hits: &[(String, usize, String)], hit
             // the threshold follows the query actually scored.
             let qlen = q.chars().filter(|c| !c.is_whitespace()).count();
             let floor = if qlen > MAX_Q { i32::MIN } else { min_score(qlen) };
-            let mut found: Vec<(i32, &str, &str, bool)> = Vec::new();
+            let mut found: Vec<(i32, &str, std::borrow::Cow<str>, bool)> = Vec::new();
             for e in st.notes.notes() {
-                let main = fuzzy_score(&q, &e.name);
+                let label = e.label();
+                let main = fuzzy_score(&q, &label);
                 let path = e.rel.strip_suffix(".md").unwrap_or(&e.rel);
                 let alt = fuzzy_score(&q, &crate::notes::store::display_name(path)).map(|s| s - 8);
                 let score = match (main, alt) {
@@ -1055,15 +1056,15 @@ fn build_items(st: &AppState, query: &str, hits: &[(String, usize, String)], hit
                     (None, None) => continue,
                 };
                 if score >= floor {
-                    found.push((score, e.rel.as_str(), e.name.as_str(), main.is_some()));
+                    found.push((score, e.rel.as_str(), label, main.is_some()));
                 }
             }
             found.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.2.chars().count().cmp(&b.2.chars().count())));
             for (score, rel, name, on_name) in found.into_iter().take(limit) {
-                let mut it = note_item(rel, name);
+                let mut it = note_item(rel, &name);
                 it.score = score;
                 if on_name {
-                    it.hl = fuzzy_indices(&q, name).map(|(_, p)| p).unwrap_or_default();
+                    it.hl = fuzzy_indices(&q, &name).map(|(_, p)| p).unwrap_or_default();
                 }
                 v.push(it);
             }
@@ -1140,10 +1141,10 @@ fn fill_place_detail(st: &AppState, it: &mut Item) {
     }
 }
 
-/// Display name of a note from its relative path ("CS 101/Intro.md" → "Intro").
+/// Display name of a note from its relative path ("CS 101/Intro.md" → "Intro",
+/// "List.txt" → "List.txt").
 fn note_name(rel: &str) -> &str {
-    let file = rel.rsplit('/').next().unwrap_or(rel);
-    file.strip_suffix(".md").unwrap_or(file)
+    crate::notes::format::label(rel)
 }
 
 fn note_item(rel: &str, name: &str) -> Item {
@@ -2115,7 +2116,7 @@ mod tests {
     fn note_search_accepts_composed_and_decomposed_names() {
         let mut t = tmp_state("accent-search");
         let st = &mut t.st;
-        st.notes.create_note("", "Re\u{301}vision", "Chapter 1").unwrap();
+        st.notes.create_note("", "Re\u{301}vision", crate::notes::format::Format::Markdown, "Chapter 1").unwrap();
         st.notes.scan();
         let entry = st.notes.notes().find(|e| e.name == "Révision").unwrap();
         for query in ["Révision", "Re\u{301}vision"] {
@@ -2132,8 +2133,8 @@ mod tests {
     fn notes_and_note_text_results() {
         let mut t = tmp_state("notes");
         let st = &mut t.st;
-        let rel = st.notes.create_note("", "Recursion lecture", "# Recursion\n\nBase case and the call stack\n").unwrap();
-        st.notes.create_note("", "Shopping", "milk\n").unwrap();
+        let rel = st.notes.create_note("", "Recursion lecture", crate::notes::format::Format::Markdown, "# Recursion\n\nBase case and the call stack\n").unwrap();
+        st.notes.create_note("", "Shopping", crate::notes::format::Format::Markdown, "milk\n").unwrap();
         st.notes.scan();
 
         // Empty query lists recent notes.

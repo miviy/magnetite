@@ -21,14 +21,15 @@ use std::rc::Rc;
 use std::time::SystemTime;
 
 use super::markdown::{for_each_link, LinkKind};
+use super::format::{self, stem as file_stem, Format, Kind};
 use super::store::{display_name as nfc, parent_rel, sanitize_component, NoteEntry, NoteStore, TRASH_DIR};
-use super::ui::{display_name as file_stem, is_within, notebook_of, rewrite_rel};
+use super::ui::{is_within, notebook_of, rewrite_rel};
 
 /// Link targets with these extensions are attachments, opened with the
-/// system's default app instead of being treated as notes.
+/// system's default app. Documents (see `Format`) open in Magnetite.
 const FILE_EXTS: &[&str] = &[
-    "png", "jpg", "jpeg", "gif", "svg", "webp", "bmp", "pdf", "txt", "csv", "json", "html", "htm", "doc", "docx",
-    "xls", "xlsx", "ppt", "pptx", "odt", "zip", "mp3", "mp4", "mov", "wav", "m4a",
+    "png", "jpg", "jpeg", "gif", "svg", "webp", "bmp", "pdf", "html", "htm", "doc", "docx", "xls", "xlsx", "ppt",
+    "pptx", "odt", "zip", "mp3", "mp4", "mov", "wav", "m4a",
 ];
 /// Notes larger than this are listed but their links are not indexed.
 const MAX_INDEXED_BYTES: u64 = 8 << 20;
@@ -121,21 +122,42 @@ pub(super) fn has_md_ext(p: &str) -> bool {
     p.len() > 3 && p.get(p.len() - 3..).is_some_and(|s| s.eq_ignore_ascii_case(".md"))
 }
 
+/// The file a note link names: as written when it has a document's
+/// extension, otherwise a Markdown note.
 pub(super) fn with_md(p: &str) -> String {
-    if has_md_ext(p) {
+    if Format::of(p).is_some() {
         p.to_string()
     } else {
         format!("{p}.md")
     }
 }
 
-/// Last path component of a link without `.md`.
+/// Last path component of a link without a document's extension.
 pub(super) fn link_stem(path: &str) -> &str {
     file_stem(path).trim()
 }
 
+/// Notes before other documents when a bare name could mean several.
+fn format_rank(rel: &str) -> u8 {
+    match Format::of(rel).map(Format::kind) {
+        Some(Kind::Markdown) => 0,
+        Some(Kind::Text) => 1,
+        Some(Kind::Latex) => 2,
+        _ => 3,
+    }
+}
+
+/// A link that names an extension (`[[List.txt]]`) only reaches a document
+/// with that extension; one that names none reaches any.
+fn ext_allows(link_path: &str, rel: &str) -> bool {
+    format::ext_of(link_path).is_none_or(|want| format::ext_of(rel).is_some_and(|ext| ext.eq_ignore_ascii_case(want)))
+}
+
 /// Does the link point at an attachment (image, PDF, …) rather than a note?
 pub(super) fn is_file_link(path: &str) -> bool {
+    if Format::of(path).is_some() {
+        return false;
+    }
     let file = path.rsplit('/').next().unwrap_or(path);
     match file.rfind('.') {
         Some(i) if i > 0 => {
@@ -217,11 +239,11 @@ fn opens_elsewhere(dest: &str) -> bool {
 }
 
 /// A note's path as a link writes it: without `.md`, unless what is left
-/// still ends in `.md`. A note titled `Report.md` is the file `Report.md.md`,
-/// and the link `Report.md` would name a different file.
+/// still ends in a document's extension. A note titled `Report.txt` is the
+/// file `Report.txt.md`, and the link `Report.txt` would name a text file.
 fn link_path(p: &str) -> &str {
     match p.len().checked_sub(3).and_then(|n| p.get(..n)) {
-        Some(stem) if has_md_ext(p) && !has_md_ext(stem) => stem,
+        Some(stem) if has_md_ext(p) && Format::of(stem).is_none() => stem,
         _ => p,
     }
 }
@@ -277,6 +299,9 @@ pub(crate) struct Names {
     by_key: HashMap<String, u32>,
     by_rel_fold: HashMap<String, u32>,
     by_name: HashMap<String, Vec<u32>>,
+    /// Folded path without its extension, per document: an extensionless
+    /// link path (`[[B/List]]`) reaches `B/List.txt` too.
+    by_stem_path: HashMap<String, Vec<u32>>,
     dirs: Vec<String>,
     dir_rel: HashMap<String, u32>,
     dir_fold: HashMap<String, u32>,
@@ -320,6 +345,8 @@ impl Names {
             first_index(&mut n.by_rel_fold, path_key.clone(), i);
             let name_key = fold(&e.name);
             n.by_name.entry(name_key.clone()).or_default().push(i);
+            let stem_path = format::ext_of(&e.rel).map_or(e.rel.as_str(), |ext| &e.rel[..e.rel.len() - ext.len() - 1]);
+            n.by_stem_path.entry(fold(stem_path)).or_default().push(i);
             n.notes.push(e.rel.clone());
             n.names.push(e.name.clone());
             n.name_keys.push(name_key);
@@ -363,13 +390,26 @@ impl Names {
             .iter()
             .flatten()
             .find_map(|c| self.by_rel.get(c))
-            .or_else(|| cands.iter().flatten().find_map(|c| self.by_rel_fold.get(&fold(c))));
-        found.map(|&i| &self.notes[i as usize])
+            .or_else(|| cands.iter().flatten().find_map(|c| self.by_rel_fold.get(&fold(c))))
+            .copied()
+            .or_else(|| {
+                // No Markdown note there: an extensionless path reaches any
+                // document at that path, notes first.
+                if Format::of(&t.path).is_some() {
+                    return None;
+                }
+                Self::candidates(t, cur_rel, &t.path).iter().flatten().find_map(|c| {
+                    let docs = self.by_stem_path.get(&fold(c))?;
+                    docs.iter().copied().min_by_key(|&i| format_rank(&self.notes[i as usize]))
+                })
+            });
+        found.map(|i| &self.notes[i as usize])
     }
 
-    /// A note with the link's name anywhere, preferring the current notebook.
-    /// Names are also compared in their file-name-safe form, so
-    /// `[[Week 1: Intro]]` finds `Week 1- Intro.md`.
+    /// A note with the link's name anywhere, preferring the current notebook,
+    /// then notes over other documents. Names are also compared in their
+    /// file-name-safe form, so `[[Week 1: Intro]]` finds `Week 1- Intro.md`.
+    /// A link that names an extension only finds a document with it.
     fn by_name(&self, t: &LinkTarget, cur_rel: &str) -> Option<&String> {
         let stem = link_stem(&t.path);
         if stem.is_empty() {
@@ -380,15 +420,10 @@ impl Names {
         let safe = sanitize_component(stem).filter(|s| s != stem).map(|s| fold(&s));
         let safe = safe.as_ref().and_then(|s| self.by_name.get(s)).unwrap_or(&empty);
         let nb = notebook_of(cur_rel);
-        let mut fallback = None;
-        for i in merged(plain, safe) {
-            let rel = &self.notes[i as usize];
-            if !nb.is_empty() && notebook_of(rel) == nb {
-                return Some(rel);
-            }
-            fallback.get_or_insert(rel);
-        }
-        fallback
+        merged(plain, safe)
+            .map(|i| &self.notes[i as usize])
+            .filter(|rel| ext_allows(&t.path, rel))
+            .min_by_key(|rel| (nb.is_empty() || notebook_of(rel) != nb, format_rank(rel)))
     }
 
     /// The note an old name leads to, following later renames. With
@@ -408,7 +443,7 @@ impl Names {
             let plain = self.alias_names.get(&fold(stem)).unwrap_or(&empty);
             let safe = sanitize_component(stem).filter(|s| s != stem).map(|s| fold(&s));
             let safe = safe.as_ref().and_then(|s| self.alias_names.get(s)).unwrap_or(&empty);
-            let mut all: Vec<&String> = plain.iter().chain(safe).collect();
+            let mut all: Vec<&String> = plain.iter().chain(safe).filter(|old| ext_allows(&t.path, old)).collect();
             all.sort();
             all.dedup();
             let nb = notebook_of(cur_rel);
@@ -899,7 +934,10 @@ impl LinkIndex {
             if fresh {
                 continue;
             }
+            // Only Markdown notes hold links; other documents are never read
+            // here (nor rewritten: their text stays exactly as written).
             let (links, headings) = match open {
+                _ if e.format != Some(Format::Markdown) => (Vec::new(), None),
                 Some((rel, text)) if rel == e.rel => (note_links(text), Some(headings_of(text))),
                 _ => read_note(notes, &e.rel),
             };
@@ -942,11 +980,12 @@ impl LinkIndex {
         if !self.built || !self.names.is_note(rel) {
             return;
         }
-        let mut links = note_links(text);
+        let markdown = Format::of(rel) == Some(Format::Markdown);
+        let mut links = if markdown { note_links(text) } else { Vec::new() };
         for l in &mut links {
             l.to = self.names.to(&l.dest, rel);
         }
-        let headings = Some(headings_of(text));
+        let headings = markdown.then(|| headings_of(text));
         let old = self.files.get(rel);
         let relinked = old.is_none_or(|f| !same_links(&f.links, &links) || f.links.iter().zip(&links).any(|(a, b)| a.to != b.to));
         let reheaded = old.is_none_or(|f| f.headings != headings);
@@ -1112,7 +1151,9 @@ impl LinkIndex {
         for src_old in sources {
             let file = &self.files[src_old];
             let src = mapped(src_old);
-            if is_within(&src, TRASH_DIR) || !new.is_note(&src) {
+            // Only Markdown notes are rewritten: a note that became plain
+            // text or code keeps its text exactly as it is.
+            if is_within(&src, TRASH_DIR) || !new.is_note(&src) || Format::of(&src) != Some(Format::Markdown) {
                 continue;
             }
             let moved = src != *src_old;
@@ -1253,7 +1294,7 @@ impl LinkIndex {
         }
         if !typed.is_empty() && !exists && !typed.contains(['[', ']', '|']) && !opens_elsewhere(typed) {
             let folder = new_note_folder(&self.names, typed, cur_rel);
-            let name = link_stem(&parse_link(typed).path).to_owned();
+            let name = format::label(&parse_link(typed).path).trim().to_owned();
             if !name.is_empty() {
                 out.push(Suggestion {
                     kind: SuggestKind::Create,
@@ -1288,9 +1329,13 @@ impl LinkIndex {
                         headings_of(open_text)
                     } else if let Some(h) = self.indexed_headings(&rel) {
                         Rc::clone(h)
-                    } else {
-                        // Not indexed (very large): read it for this list.
+                    } else if Format::of(&rel) == Some(Format::Markdown) && within_index_limit(notes, &rel) {
+                        // Not indexed yet: read it for this list.
                         notes.read(&rel).map(|text| headings_of(&text)).unwrap_or_else(|_| Rc::from(Vec::new()))
+                    } else {
+                        // Other documents have no headings to link to, and a
+                        // note too large to index is never read here.
+                        Rc::from(Vec::new())
                     };
                     (list, nfc(file_stem(&rel)).into_owned())
                 }
@@ -1333,6 +1378,11 @@ impl LinkIndex {
             });
         }
     }
+}
+
+/// The file at `rel` is small enough to index (and read while typing).
+fn within_index_limit(notes: &NoteStore, rel: &str) -> bool {
+    notes.abs(rel).ok().and_then(|p| std::fs::metadata(p).ok()).is_some_and(|m| m.len() <= MAX_INDEXED_BYTES)
 }
 
 /// Read and parse a note for the index: its links and headings (none, and
@@ -1417,17 +1467,33 @@ mod tests {
 
     fn note(rel: &str) -> NoteEntry {
         let name = file_stem(rel).to_string();
-        NoteEntry { rel: rel.into(), name: nfc(&name).into_owned(), is_dir: false, depth: rel.matches('/').count(), modified: None }
+        NoteEntry {
+            rel: rel.into(),
+            name: nfc(&name).into_owned(),
+            is_dir: false,
+            depth: rel.matches('/').count(),
+            modified: None,
+            format: Format::of(rel),
+            len: 0,
+        }
     }
 
     fn dir(rel: &str) -> NoteEntry {
-        NoteEntry { rel: rel.into(), name: rel.rsplit('/').next().unwrap().into(), is_dir: true, depth: rel.matches('/').count(), modified: None }
+        NoteEntry {
+            rel: rel.into(),
+            name: rel.rsplit('/').next().unwrap().into(),
+            is_dir: true,
+            depth: rel.matches('/').count(),
+            modified: None,
+            format: None,
+            len: 0,
+        }
     }
 
     fn names(rels: &[&str]) -> Names {
         let mut entries = Vec::new();
         for rel in rels {
-            if rel.ends_with(".md") {
+            if Format::of(rel).is_some() {
                 entries.push(note(rel));
             } else {
                 entries.push(dir(rel));
@@ -1662,6 +1728,73 @@ mod tests {
         index.refresh(&notes, &BTreeMap::new(), None);
         assert_ne!(index.generation(), gen);
         assert!(index.broken("A#Old", "B.md") && !index.broken("A#New", "B.md"));
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn links_reach_documents_of_every_format() {
+        let n = names(&[
+            "Notebook", "Notebook/A", "Notebook/A/List.txt", "Notebook/B", "Notebook/B/List.txt", "Notebook/Index.md",
+            "Notebook/Notes.md", "Notebook/Notes.txt", "Notebook/fib.py",
+        ]);
+        let r = |dest: &str| n.resolve(&parse_link(dest), "Notebook/Index.md");
+        // An extensionless path reaches the document in that folder, not
+        // another with the same name.
+        assert_eq!(r("[[B/List]]").as_deref(), Some("Notebook/B/List.txt"));
+        assert_eq!(r("[[A/List]]").as_deref(), Some("Notebook/A/List.txt"));
+        // A bare name prefers the Markdown note; an extension picks the file.
+        assert_eq!(r("[[Notes]]").as_deref(), Some("Notebook/Notes.md"));
+        assert_eq!(r("[[notes.TXT]]").as_deref(), Some("Notebook/Notes.txt"));
+        assert_eq!(r("[[fib]]").as_deref(), Some("Notebook/fib.py"));
+        assert_eq!(r("[[fib.md]]"), None);
+        assert_eq!(n.wiki_dest("Notebook/B/List.txt", "Notebook/Index.md"), "Notebook/B/List.txt");
+        assert_eq!(n.wiki_dest("Notebook/Notes.txt", "Notebook/Index.md"), "Notes.txt");
+        assert!(is_file_link("scan.pdf") && !is_file_link("List.txt"));
+        assert_eq!(n.target("[[B/List.txt]]", "Notebook/Index.md"), Target::Note("Notebook/B/List.txt".into()));
+        // A Markdown note named like a file keeps its ".md" in links.
+        let n = names(&["Notebook", "Notebook/Index.md", "Notebook/Report.txt.md", "Notebook/Old.md.md"]);
+        assert_eq!(n.wiki_dest("Notebook/Report.txt.md", "Notebook/Index.md"), "Report.txt.md");
+        assert_eq!(n.wiki_dest("Notebook/Old.md.md", "Notebook/Index.md"), "Old.md.md");
+        assert_eq!(n.resolve(&parse_link("[[Report.txt.md]]"), "Notebook/Index.md").as_deref(), Some("Notebook/Report.txt.md"));
+    }
+
+    #[test]
+    fn only_markdown_notes_count_as_linking() {
+        let root = std::env::temp_dir().join(format!("magnetite-links-formats-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("Index.md"), "# Index").unwrap();
+        std::fs::write(root.join("Real.md"), "See [[Index]].").unwrap();
+        std::fs::write(root.join("Plain.txt"), "[[Index]] is just text here.").unwrap();
+        let mut notes = NoteStore::new(root.clone());
+        notes.scan();
+        let mut index = LinkIndex::default();
+        index.refresh(&notes, &BTreeMap::new(), None);
+        assert_eq!(index.backlinks("Index.md"), ["Real.md".to_string()]);
+        assert!(index.links_of("Plain.txt").is_empty());
+        index.update("Plain.txt", "[[Index]] again", None);
+        assert_eq!(index.backlinks("Index.md"), ["Real.md".to_string()]);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn heading_suggestions_read_only_markdown_notes() {
+        let root = std::env::temp_dir().join(format!("magnetite-links-heading-suggestions-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("Index.md"), "x").unwrap();
+        std::fs::write(root.join("data.csv"), "# Fake\n1,2\n").unwrap();
+        std::fs::write(root.join("Notes.md"), "# Real\n").unwrap();
+        let mut notes = NoteStore::new(root.clone());
+        notes.scan();
+        let mut index = LinkIndex::default();
+        index.refresh(&notes, &BTreeMap::new(), None);
+        let mut out = Vec::new();
+        index.suggest(&notes, "data.csv#", "Index.md", "", 10, &mut out);
+        assert!(out.iter().all(|s| !s.label.contains("Fake")), "a data file is never read for headings");
+        out.clear();
+        index.suggest(&notes, "Notes#", "Index.md", "", 10, &mut out);
+        assert!(out.iter().any(|s| s.label.contains("Real")));
         std::fs::remove_dir_all(root).unwrap();
     }
 
