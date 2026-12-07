@@ -240,7 +240,8 @@ so the newest state is the note or task itself.
   (`[[Cells#Cells]]` → `[[Cell biology#Cell biology]]`, `[x](Cells.md#cells)` →
   `[x](Cell%20biology.md#cell-biology)`). The note's own `[[#Title]]` links count too, though
   they aren't indexed. Anchors to other headings stay. A rename that leaves the heading alone (the
-  note wasn't open) leaves anchors alone. A fix that has to wait keeps its new anchor (`retarget`).
+  note wasn't open) leaves anchors alone. A fix that has to wait keeps its new anchor (`retarget`),
+  and follows later renames of the heading (`retitle_fix`).
 * The editor receives `editor::Links { index, notes }`. It uses them for the `[[` suggestions
   (`editor/suggest.rs`) and to show links in red where `LinkIndex::broken` is true. The layout
   cache includes the index generation in its key, so the red marks follow renames.

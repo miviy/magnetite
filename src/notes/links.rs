@@ -835,6 +835,15 @@ fn with_anchor(kind: LinkKind, dest: &str, anchor: &str) -> String {
     format!("{}{encoded}{}", &dest[..range.start], &dest[range.end..])
 }
 
+/// A fix waiting to be retried, for a link into a note whose title heading
+/// a rename just rewrote: the anchor it writes follows the heading, as in
+/// [`LinkIndex::retitle`].
+pub(crate) fn retitle_fix(fix: &mut Fix, t: &Retitle) {
+    if let Some(anchor) = parse_link(&fix.to).anchor.and_then(|a| retitled_anchor(&a, t.old, t.new)) {
+        fix.to = with_anchor(fix.kind, &fix.to, &anchor);
+    }
+}
+
 /// Give the link `dest` (of `kind`, in the note at `src`) the new title as
 /// its anchor if it named the old one: in the plan's fix for that link, or
 /// in a new fix.

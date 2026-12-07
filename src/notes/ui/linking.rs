@@ -7,7 +7,7 @@
 //! editors and sync tools. A link that can't be rewritten shows in red, and
 //! the page shows a warning until it is fixed or dismissed.
 use super::*;
-use crate::notes::links::{apply_fixes, moved_char_index, retarget, Fix, Plan, Retarget, Retitle};
+use crate::notes::links::{apply_fixes, moved_char_index, retarget, retitle_fix, Fix, Plan, Retarget, Retitle};
 use crate::notes::store::hash_str;
 
 /// Most notes listed under "Linked from" (each one is read for its line).
@@ -116,6 +116,12 @@ pub(super) fn links_after_retitle(st: &mut AppState, moves: &[(String, String)],
     let mut plan = st.notes_ui.links.plan(&names, moves, created);
     if let Some(t) = retitle {
         let goal = moves.iter().find_map(|(old, to)| rewrite_rel(old, to, t.rel));
+        // Rewrites still waiting to be retried (their goals already moved
+        // with the note) write the new title too.
+        let waiting = st.notes_ui.link_problems.iter_mut().flat_map(|p| &mut p.fixes);
+        for f in waiting.filter(|f| !f.folder && Some(&f.goal) == goal.as_ref()) {
+            retitle_fix(f, t);
+        }
         let own = st.open_note.as_ref().filter(|n| Some(&n.rel) == goal.as_ref()).map(|n| n.text.as_str());
         st.notes_ui.links.retitle(&mut plan, &names, moves, t, own);
     }
@@ -924,6 +930,42 @@ mod tests {
         rename(&mut st, "Bio/Cells #.md", "Cells #", "Biology");
         assert_eq!(st.open_note.as_ref().unwrap().text, "# Biology\nSee [[#Biology]].\n");
         assert_eq!(st.notes.read("Bio/Lab.md").unwrap(), "[[Biology#Biology]] [[Biology#biology]]\n");
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    /// A rewrite that fails waits with the new title as its anchor; when the
+    /// title changes again before the retry, the waiting anchor follows.
+    #[test]
+    fn waiting_anchor_fixes_follow_later_retitles() {
+        let root = std::env::temp_dir().join(format!("magnetite-links-retitle-waiting-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let mut st = AppState::new(Storage::new(root.clone()));
+        let bio = st.notes.create_dir("", "Bio").unwrap();
+        st.notes.create_note(&bio, "Cells", crate::notes::format::Format::Markdown, "# Cells\n").unwrap();
+        // A note that isn't UTF-8 can't be rewritten.
+        let lab = st.notes.abs("Bio/Lab.md").unwrap();
+        std::fs::write(&lab, b"See [[Cells#Cells]] \xff\n").unwrap();
+        st.notes.scan();
+        let rename = |st: &mut AppState, rel: &str, from: &str, to: &str| {
+            st.notes_ui.rename = Some(Rename { rel: rel.into(), orig: from.into(), buf: to.into(), focus: false });
+            commit_rename(st);
+        };
+        assert!(st.open_note("Bio/Cells.md"));
+        rename(&mut st, "Bio/Cells.md", "Cells", "Cell biology");
+        let waiting = |st: &AppState| {
+            let f = &st.notes_ui.link_problems[0].fixes[0];
+            (f.goal.clone(), parse_link(&f.to).anchor)
+        };
+        assert_eq!(waiting(&st), ("Bio/Cell biology.md".into(), Some("Cell biology".into())));
+        rename(&mut st, "Bio/Cell biology.md", "Cell biology", "Biology");
+        assert_eq!(st.open_note.as_ref().unwrap().text, "# Biology\n");
+        assert_eq!(waiting(&st), ("Bio/Biology.md".into(), Some("Biology".into())));
+
+        std::fs::write(&lab, "See [[Cells#Cells]] fixed\n").unwrap();
+        st.notes.scan();
+        run(&mut st, vec![Action::RetryLinks]);
+        assert_eq!(st.notes.read("Bio/Lab.md").unwrap(), "See [[Biology#Biology]] fixed\n");
+        assert!(st.notes_ui.link_problems.is_empty());
         std::fs::remove_dir_all(root).unwrap();
     }
 
