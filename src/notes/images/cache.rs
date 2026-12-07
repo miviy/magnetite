@@ -651,6 +651,13 @@ fn decode_texture(ctx: &egui::Context, path: &Path, fit: [u32; 2]) -> Result<Tex
         use image::ImageDecoder;
         let mut decoder = reader(path)?.into_decoder()?;
         let orientation = decoder.orientation().unwrap_or(Orientation::NoTransforms);
+        // The pixels count against the budget too: the decoder's limits
+        // don't reserve them, and a picture within the side limit can still
+        // need more memory than that.
+        if decoder.total_bytes() > MAX_DECODE_BYTES {
+            use image::error::{LimitError, LimitErrorKind};
+            return Err(image::ImageError::Limits(LimitError::from_kind(LimitErrorKind::InsufficientMemory)));
+        }
         let mut picture = image::DynamicImage::from_decoder(decoder)?;
         picture.apply_orientation(orientation);
         Ok(picture)
@@ -750,6 +757,47 @@ fn search(roots: &[PathBuf], names: &HashSet<String>) -> HashMap<String, Vec<Pat
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A PNG whose header says `w` × `h` RGBA pixels, with no pixel data.
+    fn png_header(w: u32, h: u32) -> Vec<u8> {
+        fn crc(bytes: &[u8]) -> u32 {
+            let mut c = !0u32;
+            for b in bytes {
+                c ^= u32::from(*b);
+                for _ in 0..8 {
+                    c = if c & 1 == 1 { 0xEDB8_8320 ^ (c >> 1) } else { c >> 1 };
+                }
+            }
+            !c
+        }
+        let chunk = |kind: &[u8], data: &[u8]| {
+            let mut out = (data.len() as u32).to_be_bytes().to_vec();
+            let body = [kind, data].concat();
+            out.extend(&body);
+            out.extend(crc(&body).to_be_bytes());
+            out
+        };
+        let mut ihdr = [w.to_be_bytes(), h.to_be_bytes()].concat();
+        ihdr.extend([8, 6, 0, 0, 0]);
+        [b"\x89PNG\r\n\x1a\n".to_vec(), chunk(b"IHDR", &ihdr), chunk(b"IDAT", &[]), chunk(b"IEND", &[])].concat()
+    }
+
+    #[test]
+    fn a_picture_needing_more_memory_than_the_budget_is_never_decoded() {
+        let dir = std::env::temp_dir().join(format!("magnetite-image-budget-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        // Within the side limit, but 12,000 × 12,000 RGBA pixels need 576 MB.
+        let big = dir.join("big.png");
+        fs::write(&big, png_header(12_000, 12_000)).unwrap();
+        let ctx = egui::Context::default();
+        assert_eq!(decode_texture(&ctx, &big, [512, 512]).err().as_deref(), Some("The image is too large to show"));
+        // A small one with the same missing pixels is merely damaged.
+        let small = dir.join("small.png");
+        fs::write(&small, png_header(100, 100)).unwrap();
+        assert_eq!(decode_texture(&ctx, &small, [512, 512]).err().as_deref(), Some("The image file is damaged"));
+        fs::remove_dir_all(dir).unwrap();
+    }
 
     #[test]
     fn fitting_never_enlarges_and_keeps_proportions() {

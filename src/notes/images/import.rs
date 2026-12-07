@@ -68,8 +68,11 @@ pub struct Imports {
     /// the imports running began, with how many results link each. An
     /// identical copy is shared: another note's import may reuse it.
     linked: HashMap<String, usize>,
-    /// Unused copies to take back once no running import could reuse them.
-    discards: Vec<String>,
+    /// Unused copies to take back once no running import could reuse them,
+    /// with each file's identity when it was given up: a file found there
+    /// later that isn't the copy (the note moved it, or another app put
+    /// one there) stays.
+    discards: Vec<(String, u64)>,
     /// Copies that couldn't be taken back: (file, why).
     discard_failed: Vec<(String, io::Error)>,
 }
@@ -170,7 +173,9 @@ impl Imports {
             let _ = std::fs::remove_file(part);
         }
         if let Some(file) = added.file.clone().filter(|_| !added.reused) {
-            self.discards.push(file);
+            if let Some(identity) = store.identity_of(&file) {
+                self.discards.push((file, identity));
+            }
         }
         if self.pending == 0 {
             self.flush_discards(store);
@@ -178,11 +183,11 @@ impl Imports {
     }
 
     fn flush_discards(&mut self, store: &NoteStore) {
-        for file in std::mem::take(&mut self.discards) {
+        for (file, identity) in std::mem::take(&mut self.discards) {
             if self.linked.get(&file).is_some_and(|&n| n > 1) {
                 continue;
             }
-            if let Err(e) = store.discard_copy(&file) {
+            if let Err(e) = store.discard_copy(&file, identity) {
                 self.discard_failed.push((file, e));
             }
         }
@@ -273,6 +278,19 @@ mod tests {
         let done = wait(&mut imports, &store, 1);
         imports.discard(&store, done[0].result.as_ref().unwrap());
         assert!(!root.join("Media/b.png").exists() && root.join("Media/a.png").is_file());
+        assert!(imports.discard_errors().is_empty());
+        // Given up while another import runs, a copy waits; a different
+        // file put at its name meanwhile (by a sync app) is never removed.
+        imports.start(&ctx, root.clone(), "C.md".into(), vec![base.join("b.png")], Purpose::Insert(None), shared, "Media".into());
+        let done = wait(&mut imports, &store, 1);
+        fs::write(base.join("c.png"), crate::notes::images::test_png(3)).unwrap();
+        imports.start(&ctx, root.clone(), "D.md".into(), vec![base.join("c.png")], Purpose::Insert(None), shared, "Media".into());
+        imports.discard(&store, done[0].result.as_ref().unwrap());
+        assert!(root.join("Media/b.png").is_file(), "it waits for the running import");
+        fs::write(root.join("Media/other.tmp"), "someone else's").unwrap();
+        fs::rename(root.join("Media/other.tmp"), root.join("Media/b.png")).unwrap();
+        wait(&mut imports, &store, 1);
+        assert_eq!(fs::read_to_string(root.join("Media/b.png")).unwrap(), "someone else's");
         assert!(imports.discard_errors().is_empty());
         fs::remove_dir_all(base).unwrap();
     }

@@ -132,7 +132,9 @@ fn classify(token: &str) -> Target {
             return Target::Absolute(home.join(rest));
         }
     }
-    let mut rel = decoded.replace('\\', "/");
+    // A backslash typed in the link is a Windows separator; an encoded one
+    // (`%5C`, as a Unix file name's backslash is written) is part of a name.
+    let mut rel = crate::notes::links::percent_decode(&token.replace('\\', "/"));
     while let Some(rest) = rel.strip_prefix("./") {
         rel = rest.to_owned();
     }
@@ -561,6 +563,15 @@ mod tests {
             assert_eq!(classify(&link), Target::Relative(format!("{name}/x.png")));
         }
         assert_eq!(root_parts(root, Path::new("/elsewhere/x.png")), None);
+        // A backslash in a Unix file name stays part of the name; one typed
+        // in a link separates folders.
+        if cfg!(unix) {
+            let link = format_destination(&relative("n.md", &Resolved { up: 0, parts: vec!["lab\\plot.png".into()] }));
+            assert_eq!(link, "lab%5Cplot.png");
+            let Target::Relative(rel) = classify(&link) else { panic!("{link}") };
+            assert_eq!(resolve("n.md", &rel).to_path(root), root.join("lab\\plot.png"));
+        }
+        assert_eq!(classify("lab\\plot.png"), Target::Relative("lab/plot.png".into()));
     }
 
     #[test]

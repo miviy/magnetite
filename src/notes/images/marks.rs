@@ -126,20 +126,21 @@ impl Marks {
     /// The text changed to `text` in one place (typing, a paste, undo, an
     /// edit the editor made): move the marks with it.
     pub fn follow(&mut self, text: &str) {
+        self.follow_change(text, None);
+    }
+
+    /// As `follow`, for a change that left the caret at byte `caret` of
+    /// `text`. Typing in a run of the same letters could have happened at
+    /// any of them; the caret tells which.
+    pub fn follow_near(&mut self, text: &str, caret: usize) {
+        self.follow_change(text, Some(caret));
+    }
+
+    fn follow_change(&mut self, text: &str, caret: Option<usize>) {
         if self.marks.is_empty() || self.text == text {
             return;
         }
-        let (old, new) = (self.text.as_bytes(), text.as_bytes());
-        let mut start = old.iter().zip(new).take_while(|(a, b)| a == b).count();
-        while !text.is_char_boundary(start) || !self.text.is_char_boundary(start) {
-            start -= 1;
-        }
-        let room = old.len().min(new.len()) - start;
-        let mut tail = old.iter().rev().zip(new.iter().rev()).take(room).take_while(|(a, b)| a == b).count();
-        while !self.text.is_char_boundary(old.len() - tail) || !text.is_char_boundary(new.len() - tail) {
-            tail -= 1;
-        }
-        let edit = Edit { range: start..old.len() - tail, text: text[start..new.len() - tail].to_owned() };
+        let edit = inferred_edit(&self.text, text, caret);
         self.shift(&[edit], false);
         self.text = text.to_owned();
     }
@@ -203,6 +204,46 @@ impl Marks {
     }
 }
 
+/// The one edit that made `new` from `old`: what lies between their
+/// common start and end. An insertion or a deletion inside a run of the
+/// same text fits several places; with `caret` (where the caret was left,
+/// in `new`), the place at it is taken.
+fn inferred_edit(old: &str, new: &str, caret: Option<usize>) -> Edit {
+    let (o, n) = (old.as_bytes(), new.as_bytes());
+    let mut start = o.iter().zip(n).take_while(|(a, b)| a == b).count();
+    while !new.is_char_boundary(start) || !old.is_char_boundary(start) {
+        start -= 1;
+    }
+    let room = o.len().min(n.len()) - start;
+    let mut tail = o.iter().rev().zip(n.iter().rev()).take(room).take_while(|(a, b)| a == b).count();
+    while !old.is_char_boundary(o.len() - tail) || !new.is_char_boundary(n.len() - tail) {
+        tail -= 1;
+    }
+    let (removed, inserted) = (o.len() - tail - start, n.len() - tail - start);
+    if let Some(caret) = caret.filter(|_| removed == 0 || inserted == 0) {
+        // The same bytes inserted (or deleted) anywhere from `lo` to `start`
+        // give the same text.
+        let same_end = o.iter().rev().zip(n.iter().rev()).take_while(|(a, b)| a == b).count();
+        let lo = o.len().min(n.len()).saturating_sub(same_end);
+        // Typing leaves the caret after what it inserted, deleting where
+        // the text was.
+        let want = if removed == 0 { caret.saturating_sub(inserted) } else { caret };
+        let fits = |s: usize| {
+            old.is_char_boundary(s) && new.is_char_boundary(s) && old.is_char_boundary(s + removed) && new.is_char_boundary(s + inserted)
+        };
+        if lo <= start {
+            let mut s = want.clamp(lo, start);
+            while s > lo && !fits(s) {
+                s -= 1;
+            }
+            if fits(s) {
+                (start, tail) = (s, o.len() - s - removed);
+            }
+        }
+    }
+    Edit { range: start..o.len() - tail, text: new[start..n.len() - tail].to_owned() }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -233,6 +274,33 @@ mod tests {
         assert!(!marks.marks.is_empty());
         marks.release(drop);
         assert!(marks.marks.is_empty() && marks.text.is_empty());
+    }
+
+    #[test]
+    fn typing_in_a_run_of_the_same_letters_goes_where_the_caret_says() {
+        // A drop between the second and third `a`.
+        let mut m = Marks::default();
+        let drop = m.add("aaaa", 2, Gravity::Before, 1);
+        // An `a` typed at the start: the caret is left after it.
+        m.follow_near("aaaaa", 1);
+        assert_eq!(m.get(drop), Some((3, false)));
+        // Deleted again from the start (the caret stays there).
+        m.follow_near("aaaa", 0);
+        assert_eq!(m.get(drop), Some((2, false)));
+        // Typed at the drop point itself: the picture stays before it.
+        m.follow_near("aaaaa", 3);
+        assert_eq!(m.get(drop), Some((2, false)));
+        // Typed after it.
+        m.follow_near("aaaaaa", 5);
+        assert_eq!(m.get(drop), Some((2, false)));
+        // Several letters at once in a run of accented ones.
+        let mut m = Marks::default();
+        let drop = m.add("\u{e9}\u{e9}\u{e9}", 4, Gravity::Before, 1);
+        m.follow_near("\u{e9}\u{e9}\u{e9}\u{e9}\u{e9}", 4);
+        assert_eq!(m.get(drop), Some((8, false)));
+        // A caret that can't have made the change still finds one that could.
+        m.follow_near("\u{e9}\u{e9}\u{e9}\u{e9}\u{e9}x", 1);
+        assert_eq!(m.get(drop), Some((8, false)));
     }
 
     #[test]

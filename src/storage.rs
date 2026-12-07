@@ -206,7 +206,16 @@ fn rename_claiming(src: &Path, dst: &Path) -> io::Result<()> {
     }
     #[cfg(not(unix))]
     {
-        fs::rename(src, dst)
+        fs::rename(src, dst).map_err(|e| {
+            // Windows refuses a taken name with "access denied": report it
+            // as taken, as the other platforms do. Looking after the refusal
+            // decides nothing, so it opens no race.
+            if e.kind() == io::ErrorKind::PermissionDenied && fs::symlink_metadata(dst).is_ok() {
+                io::Error::new(io::ErrorKind::AlreadyExists, e)
+            } else {
+                e
+            }
+        })
     }
 }
 

@@ -144,10 +144,14 @@ pub fn looks_like_image(path: &Path) -> bool {
 }
 
 /// A shared image folder as written in Settings, made safe: each part a
-/// valid file name, at most four levels, never hidden.
+/// valid file name, at most four levels, never hidden, and never a name a
+/// note's own image folder has.
 pub fn clean_folder(folder: &str) -> Option<String> {
     let parts: Vec<String> = folder.split(['/', '\\']).filter(|p| !p.trim().is_empty()).filter_map(sanitize_component).collect();
-    if parts.is_empty() || parts.len() > 4 {
+    // A folder named like a note's own (`Lab.assets`) would go with that
+    // note to the trash, other notes' pictures and all.
+    let assets = |p: &String| p.to_lowercase().ends_with(super::ASSETS_SUFFIX);
+    if parts.is_empty() || parts.len() > 4 || parts.iter().any(assets) {
         return None;
     }
     Some(parts.join("/"))
@@ -249,7 +253,7 @@ impl NoteStore {
                 refuse("Only .md notes keep images in a folder beside them. Settings > Notes > Images can keep them in a shared folder instead")
             })?,
             ImageStorage::SharedFolder => {
-                clean_folder(shared_folder).ok_or_else(|| refuse("The shared image folder in Settings isn't a valid folder name"))?
+                clean_folder(shared_folder).ok_or_else(|| refuse("The shared image folder in Settings isn't a valid folder name, or is named like a note's own image folder"))?
             }
         };
         // A file already in that folder is linked where it is, not copied again.
@@ -337,10 +341,22 @@ impl NoteStore {
         Err(io::Error::other("Could not find a free file name"))
     }
 
+    /// The identity of the file (not a link or folder) at `rel`, to know
+    /// it again later.
+    pub(crate) fn identity_of(&self, rel: &str) -> Option<u64> {
+        let meta = fs::symlink_metadata(self.abs(rel).ok()?).ok()?;
+        meta.is_file().then(|| file_identity(&meta))
+    }
+
     /// Remove the copy at `rel` (relative to the notes root), made for a
     /// note that closed before it could be linked, and its folder if that
-    /// is now empty. `Imports::discard` decides that nothing links it.
-    pub(crate) fn discard_copy(&self, rel: &str) -> io::Result<()> {
+    /// is now empty: only while it is still the file `identity` names.
+    /// `Imports::discard` decides that nothing links it.
+    pub(crate) fn discard_copy(&self, rel: &str, identity: u64) -> io::Result<()> {
+        // Replaced or moved meanwhile: it isn't the copy any more.
+        if self.identity_of(rel) != Some(identity) {
+            return Ok(());
+        }
         let path = self.abs(rel)?;
         fs::remove_file(&path)?;
         if let Some(dir) = path.parent().filter(|d| *d != self.root) {
@@ -1103,6 +1119,31 @@ mod tests {
     }
 
     #[test]
+    fn a_folder_restored_under_another_name_keeps_its_links_on_its_pictures() {
+        let base = tmp("restore-folder");
+        let root = base.join("notes");
+        let mut store = NoteStore::new(root.clone());
+        store.create_dir("", "Project").unwrap();
+        store.create_dir("Project", "Sub").unwrap();
+        fs::create_dir_all(root.join("Project/media")).unwrap();
+        fs::write(root.join("Project/media/a.png"), "x").unwrap();
+        let text = "![a](../../Project/media/a.png) ![b](../media/a.png)\n";
+        store.create_note("Project/Sub", "N", Format::Markdown, text).unwrap();
+        let trashed = store.trash("Project").unwrap();
+        // Back in its place: nothing changes.
+        let back = store.restore(trashed.rsplit('/').next().unwrap()).unwrap();
+        assert_eq!(back, "Project");
+        assert_eq!(fs::read_to_string(root.join("Project/Sub/N.md")).unwrap(), text);
+        // Back under another name, its name taken meanwhile.
+        let trashed = store.trash("Project").unwrap();
+        store.create_dir("", "Project").unwrap();
+        let back = store.restore(trashed.rsplit('/').next().unwrap()).unwrap();
+        assert_eq!(back, "Project 2");
+        assert_eq!(fs::read_to_string(root.join("Project 2/Sub/N.md")).unwrap(), "![a](../media/a.png) ![b](../media/a.png)\n");
+        fs::remove_dir_all(base).unwrap();
+    }
+
+    #[test]
     fn restoring_next_to_a_taken_image_folder_joins_it_and_keeps_every_file() {
         let base = tmp("restore-clash");
         let root = base.join("notes");
@@ -1175,7 +1216,8 @@ mod tests {
         assert!(root.join("Old/CS/B.assets/a.png").is_file());
         // A copy for a note that closed is taken back, with its folder.
         let extra = store.add_image("Old/CS/B.md", &base.join("a.png"), ImageStorage::SharedFolder, "Media").unwrap();
-        store.discard_copy(extra.file.as_deref().unwrap()).unwrap();
+        let file = extra.file.as_deref().unwrap();
+        store.discard_copy(file, store.identity_of(file).unwrap()).unwrap();
         assert!(!root.join("Media").exists());
         fs::remove_dir_all(base).unwrap();
     }
@@ -1188,5 +1230,8 @@ mod tests {
         assert_eq!(clean_folder(".hidden").as_deref(), Some("hidden"));
         assert_eq!(clean_folder("").as_deref(), None);
         assert_eq!(clean_folder("a/b/c/d/e"), None);
+        assert_eq!(clean_folder("Lab.assets"), None);
+        assert_eq!(clean_folder("Bio/Lab.ASSETS/shared"), None);
+        assert_eq!(clean_folder("assets").as_deref(), Some("assets"));
     }
 }

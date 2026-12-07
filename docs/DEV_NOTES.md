@@ -253,7 +253,8 @@ decoding, textures) and `view` (layout and drawing in the editor and reading vie
   after the batch started (notes, folders, and the image files of `NoteStore::image_moves`, files
   first), links the file where it is, and adopts a note-folder copy into the note's current
   `.assets` folder. A copy for a closed note goes through `Imports::discard`, which waits until no
-  running import could reuse it and keeps it if another result links it.
+  running import could reuse it and keeps it if another result links it. It records the
+  copy's file identity and deletes only that file, never one that replaced it at that name.
 * A drop point (a point) and the link of the image a found file is for (a span over its
   destination) are `Marks` in the editor while copies run. They follow every frame's change by
   prefix/suffix diff, and known edits exactly: the find bar's replacements (`follow_edits`), the
@@ -263,10 +264,18 @@ decoding, textures) and `view` (layout and drawing in the editor and reading vie
   edit inside a span except a rewrite loses it, so a relink never overwrites a link changed
   meanwhile; a lost drop point still takes its picture where the text around it was deleted.
   A file chosen again for the same image supersedes the earlier request (`superseded`), so the
-  latest choice wins whichever copy finishes first.
+  latest choice wins whichever copy finishes first; for the file chooser only once it returns a
+  file (`choosing`, `EditorState::chosen`). A finished file whose mark is gone (its note was
+  closed, even if it was opened again) is never placed by guessing: `finish_import` takes the
+  copy back, and a relink never falls back to searching by destination. A reload keeps the
+  marks and the finished pictures still queued. The start of each frame follows the last
+  frame's typing with the caret as a hint (`Marks::follow_near`), so a drop inside a run of the
+  same letters stays between the same ones.
   Release a mark on every path that drops its file. Queued pictures follow a move (`note_moved`).
 * Only a folder holding nothing but files (`store::files_only`) is treated as a note's image
-  folder: moved, deleted, hidden in the tree and in trash items. Moving onto a taken image folder
+  folder: moved, deleted, hidden in the tree and in trash items. The shared folder is hidden only
+  while it holds pictures alone (`store::pictures_only`, by name), and Settings can never name it
+  like a note's own folder (`clean_folder` refuses `*.assets`), so no folder serves both. Moving onto a taken image folder
   merges into it (`FolderMove::Merged`): only ordinary files move, each mapped one by one (also
   when the merge stops part way), clashes numbered. A folder with notes in the way stays put and
   the links point to where the images stayed.

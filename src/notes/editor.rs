@@ -89,6 +89,9 @@ pub struct EditorState {
     /// Relinks a later choice for the same image replaced: their files
     /// change nothing when they arrive.
     superseded: Vec<u64>,
+    /// Relinks waiting in the file chooser, with the earlier requests for
+    /// the same image they replace once a file is chosen.
+    choosing: Vec<(u64, Vec<u64>)>,
     caret_line: Option<CaretLine>,
     /// A scroll to this character, repeated for a moment while pictures
     /// above it load and change size: (character, image generation, when).
@@ -118,12 +121,16 @@ impl EditorState {
 
     /// The open note was reloaded from disk: like opening it, but files
     /// still being copied for it keep their places (followed into the new
-    /// text on the next frame).
+    /// text on the next frame), and finished ones still go in.
     pub fn on_note_reloaded(&mut self) {
         let marks = std::mem::take(&mut self.marks);
         let superseded = std::mem::take(&mut self.superseded);
+        let choosing = std::mem::take(&mut self.choosing);
+        let inserts = std::mem::take(&mut self.inserts);
+        let relinks = std::mem::take(&mut self.relinks);
         self.on_note_opened();
-        (self.marks, self.superseded) = (marks, superseded);
+        (self.marks, self.superseded, self.choosing) = (marks, superseded, choosing);
+        (self.inserts, self.relinks) = (inserts, relinks);
     }
 
     /// Insert image markup into the open note on the next frame, at the
@@ -173,7 +180,23 @@ impl EditorState {
             self.marks.release(mark);
             if self.marks.span(mark).is_none() {
                 self.superseded.retain(|m| *m != mark);
+                self.choosing.retain(|(m, _)| *m != mark);
             }
+        }
+    }
+
+    /// Whether the open note still waits for a file at `mark`: not once it
+    /// was closed or opened again, which forgets its marks.
+    pub(crate) fn has_mark(&self, mark: u64) -> bool {
+        self.marks.span(mark).is_some()
+    }
+
+    /// The file chooser for the relink at `mark` returned a file: it now
+    /// replaces earlier requests for the same image.
+    pub(crate) fn chosen(&mut self, mark: Option<u64>) {
+        if let Some(i) = self.choosing.iter().position(|(m, _)| Some(*m) == mark) {
+            let (_, earlier) = self.choosing.swap_remove(i);
+            self.superseded.extend(earlier);
         }
     }
 
@@ -731,7 +754,8 @@ pub fn show(
         ed.reset_widget = false;
     }
     ed.images.begin_frame();
-    ed.marks.follow(&note.text);
+    // Last frame's typing: the caret it left says where it went.
+    ed.marks.follow_near(&note.text, commands::byte_at(&note.text, ed.selection.end));
     let area = ui.available_rect_before_wrap();
     let body_focused = ui.memory(|m| m.has_focus(id));
     // Whether the editor's own shortcuts apply follows this frame's focus.
@@ -784,11 +808,13 @@ pub fn show(
             if superseded {
                 continue;
             }
-            // A link edited meanwhile (by hand or by another relink) stays.
-            let change = match placed {
-                Some((_, true)) => None,
-                Some((span, false)) => view::relink_change(&note.text, &relink, Some(span), &dest),
-                None => view::relink_change(&note.text, &relink, None, &dest),
+            // A link edited meanwhile (by hand or by another relink) stays,
+            // and so does every link once the request's mark is gone: the
+            // image is never guessed by its destination then.
+            let change = match (relink.mark, placed) {
+                (_, Some((_, true))) | (Some(_), None) => None,
+                (_, Some((span, false))) => view::relink_change(&note.text, &relink, Some(span), &dest),
+                (None, None) => view::relink_change(&note.text, &relink, None, &dest),
             };
             if change.is_some_and(|c| apply_change(ui.ctx(), id, note, ed, &c)) {
                 ed.marks.follow(&note.text);
@@ -1213,19 +1239,25 @@ pub(crate) fn placed_image_sizes(ed: &EditorState) -> Vec<egui::Vec2> {
 /// Mark the image a request to relink names, so its place is followed
 /// through edits while its file is found and copied.
 fn mark_image_request(ed: &mut EditorState, note: &OpenNote, request: Request) -> Request {
-    let mut mark = |mut relink: Relink| {
+    // A file chosen again for this image replaces the earlier choice: at
+    // once, or for the file chooser once it returns a file.
+    let mut mark = |mut relink: Relink, chooser: bool| {
         relink.mark = view::relink_span(&note.text, &relink).map(|span| {
-            // A file chosen again for this image replaces the earlier choice.
             let earlier = ed.marks.spans_over(&note.text, &span);
-            ed.superseded.extend(earlier);
-            ed.marks.add_span(&note.text, span)
+            let mark = ed.marks.add_span(&note.text, span);
+            if chooser {
+                ed.choosing.push((mark, earlier));
+            } else {
+                ed.superseded.extend(earlier);
+            }
+            mark
         });
         relink
     };
     match request {
-        Request::Locate(relink) => Request::Locate(mark(relink)),
-        Request::Use(relink, file) => Request::Use(mark(relink), file),
-        Request::CopyIn(relink, file) => Request::CopyIn(mark(relink), file),
+        Request::Locate(relink) => Request::Locate(mark(relink, true)),
+        Request::Use(relink, file) => Request::Use(mark(relink, false), file),
+        Request::CopyIn(relink, file) => Request::CopyIn(mark(relink, false), file),
         other => other,
     }
 }
@@ -1914,6 +1946,13 @@ mod tests {
         relink
     }
 
+    /// As `locate`, with the file chooser returning a file.
+    fn choose(h: &mut Harness, dest: &str, near: usize) -> Relink {
+        let relink = locate(h, dest, near);
+        h.editor.chosen(relink.mark);
+        relink
+    }
+
     #[test]
     fn a_found_file_never_writes_over_a_link_changed_meanwhile() {
         let text = "![a](gone.png)\n![a](other.png)\n";
@@ -1929,7 +1968,7 @@ mod tests {
         // finishes first, and the earlier one is no mistake to report.
         for later_first in [false, true] {
             let mut h = Harness::new(text);
-            let (first, second) = (locate(&mut h, "gone.png", 0), locate(&mut h, "gone.png", 0));
+            let (first, second) = (choose(&mut h, "gone.png", 0), choose(&mut h, "gone.png", 0));
             let mut done = [(first, "first.png"), (second, "second.png")];
             if later_first {
                 done.reverse();
@@ -1944,12 +1983,31 @@ mod tests {
         }
         // A later choice that fails takes the earlier one with it.
         let mut h = Harness::new(text);
-        let (first, second) = (locate(&mut h, "gone.png", 0), locate(&mut h, "gone.png", 0));
+        let (first, second) = (choose(&mut h, "gone.png", 0), choose(&mut h, "gone.png", 0));
         h.editor.release_mark(second.mark);
         h.editor.relink_image(first, "first.png".into());
         h.frame(vec![], Modifiers::NONE);
         assert_eq!((h.note.text.as_str(), h.out.missed), (text, 0));
         assert!(h.editor.superseded.is_empty());
+        // A chooser closed without a file replaces nothing: the earlier
+        // choice still goes in.
+        let mut h = Harness::new(text);
+        let first = choose(&mut h, "gone.png", 0);
+        let cancelled = locate(&mut h, "gone.png", 0);
+        h.editor.release_mark(cancelled.mark);
+        h.editor.relink_image(first, "first.png".into());
+        h.frame(vec![], Modifiers::NONE);
+        assert_eq!((h.note.text.as_str(), h.out.missed), ("![a](first.png)\n![a](other.png)\n", 0));
+        assert!(h.editor.superseded.is_empty() && h.editor.choosing.is_empty());
+        // A request whose mark is gone (its note was opened again) never
+        // guesses the image by its destination.
+        let mut h = Harness::new(text);
+        let relink = choose(&mut h, "gone.png", 0);
+        h.editor.on_note_opened();
+        assert!(!h.editor.has_mark(relink.mark.unwrap()));
+        h.editor.relink_image(relink, "found.png".into());
+        h.frame(vec![], Modifiers::NONE);
+        assert_eq!((h.note.text.as_str(), h.out.missed), (text, 1));
         // Its line deleted: the next line, which starts the same, isn't
         // taken for it.
         let mut h = Harness::new(text);
@@ -2015,6 +2073,43 @@ mod tests {
         assert_eq!(h.left.iter().filter_map(|f| f.path.clone()).collect::<Vec<_>>(), [PathBuf::from("/a/cal.ics")]);
         // Nothing is inserted until a copy finishes.
         assert_eq!(h.note.text, "x");
+    }
+
+    #[test]
+    fn a_drop_inside_repeated_letters_stays_between_the_same_ones() {
+        let mut h = Harness::new("aaaa");
+        jump_to(&mut h.editor, 2);
+        h.frame(vec![], Modifiers::NONE);
+        let file = egui::DroppedFile { path: Some(PathBuf::from("/a/one.png")), ..Default::default() };
+        h.frame_dropping(vec![], Modifiers::NONE, vec![file]);
+        let mark = h.out.drop_mark;
+        jump_to(&mut h.editor, 0);
+        h.frame(vec![], Modifiers::NONE);
+        h.frame(vec![Event::Text("a".into())], Modifiers::NONE);
+        assert_eq!(h.note.text, "aaaaa");
+        h.editor.insert_image("![one](N.assets/one.png)".into(), mark);
+        h.frame(vec![], Modifiers::NONE);
+        assert_eq!(h.note.text, "aaa\n![one](N.assets/one.png)\naa");
+    }
+
+    #[test]
+    fn finished_pictures_still_go_in_when_their_note_is_reloaded() {
+        let mut h = Harness::new("Intro\nEnd ![a](gone.png)");
+        jump_to(&mut h.editor, 5);
+        h.frame(vec![], Modifiers::NONE);
+        let file = egui::DroppedFile { path: Some(PathBuf::from("/a/one.png")), ..Default::default() };
+        h.frame_dropping(vec![], Modifiers::NONE, vec![file]);
+        let mark = h.out.drop_mark;
+        let relink = choose(&mut h, "gone.png", 10);
+        // Finished in the same pass as a reload (a rename that also changed
+        // the note on disk).
+        h.editor.insert_image("![one](N.assets/one.png)".into(), mark);
+        h.editor.relink_image(relink, "found.png".into());
+        h.note.text.push_str("\nMore");
+        h.editor.on_note_reloaded();
+        h.frame(vec![], Modifiers::NONE);
+        assert_eq!(h.note.text, "Intro\n![one](N.assets/one.png)\nEnd ![a](found.png)\nMore");
+        assert_eq!(h.out.missed, 0);
     }
 
     #[test]

@@ -511,6 +511,7 @@ fn images_tick(ctx: &egui::Context, st: &mut AppState) {
     let Some(result) = crate::feeds::poll(&pick.rx) else { return };
     let Some(pick) = st.notes_ui.image_pick.take() else { return };
     if let Some(Ok(Some(path))) = result {
+        st.editor.chosen(pick.purpose.mark());
         let storage = st.settings.image_storage;
         add_images(ctx, st, pick.note, vec![path], pick.purpose, storage);
         return;
@@ -543,8 +544,11 @@ fn finish_import(st: &mut AppState, done: Done) {
             return;
         }
     };
-    let Some(note) = st.open_note.as_ref().filter(|n| n.rel == done.note) else {
-        // Its mark went with the note. A copy nothing links to is taken back.
+    // Its mark goes with the note: once the note was closed (even if it was
+    // opened again since), the picture has no place, and a copy nothing
+    // links to is taken back.
+    let open = st.open_note.as_ref().filter(|n| n.rel == done.note && done.purpose.mark().is_none_or(|m| st.editor.has_mark(m)));
+    let Some(note) = open else {
         st.editor.release_mark(done.purpose.mark());
         st.notes_ui.imports.discard(&st.notes, &added);
         st.toast(format!("\u{201c}{name}\u{201d} wasn't added: \u{201c}{}\u{201d} was closed first", display_name(&done.note)));

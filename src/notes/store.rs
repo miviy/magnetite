@@ -725,7 +725,13 @@ impl NoteStore {
         let is_dir = src.is_dir();
         rename_no_replace(&src, &self.abs(&rel)?)?;
         let _ = fs::remove_file(origin_file);
-        if !is_dir {
+        if is_dir {
+            // Its notes' links were written for where it was; a folder back
+            // under another name takes them along, as a rename does.
+            if rel != origin {
+                self.follow_images_in_folder(&origin, &rel);
+            }
+        } else {
             let trashed = format!("{TRASH_DIR}/{trash_name}");
             self.follow_images(&trashed, &rel, Some(&origin));
             self.follow_history(&trashed, &rel);
@@ -895,6 +901,26 @@ pub(crate) fn files_only(dir: &Path) -> Option<bool> {
     Some(any)
 }
 
+/// Whether a folder holds pictures and nothing else (hidden files and the
+/// thumbnail caches systems leave aside), judged by their names. Only then
+/// is a folder with the shared image folder's name kept out of the tree.
+fn pictures_only(dir: &Path) -> bool {
+    let Ok(rd) = fs::read_dir(dir) else { return false };
+    let mut any = false;
+    for e in rd.filter_map(Result::ok) {
+        let name = e.file_name();
+        let name = name.to_string_lossy();
+        if name.starts_with('.') || name.eq_ignore_ascii_case("Thumbs.db") || name.eq_ignore_ascii_case("desktop.ini") {
+            continue;
+        }
+        match e.file_type() {
+            Ok(ft) if ft.is_file() && crate::notes::images::attach::looks_like_image(Path::new(&*name)) => any = true,
+            _ => return false,
+        }
+    }
+    any
+}
+
 fn scan_dir(dir: &Path, rel_prefix: &str, depth: usize, image_folder: &str, out: &mut Vec<NoteEntry>) {
     if depth > MAX_DEPTH {
         return;
@@ -926,12 +952,11 @@ fn scan_dir(dir: &Path, rel_prefix: &str, depth: usize, image_folder: &str, out:
         // note's own folder, and the shared one once it has images (an
         // empty notebook of that name stays visible). Only folders named
         // like one are opened to look.
-        let assets = is_assets_of(&name, &stems);
-        let hidden = (assets || rel == image_folder)
-            && match files_only(&dir.join(&name)) {
-                Some(has_files) => assets || has_files,
-                None => false,
-            };
+        let hidden = if is_assets_of(&name, &stems) {
+            files_only(&dir.join(&name)).is_some()
+        } else {
+            rel == image_folder && pictures_only(&dir.join(&name))
+        };
         if hidden {
             continue;
         }
@@ -974,6 +999,10 @@ mod tests {
         fs::write(root.join("Attachments/photo.png"), b"x").unwrap();
         store.scan();
         assert!(!store.entries.iter().any(|e| e.rel == "Attachments"));
+        fs::write(root.join("Attachments/report.pdf"), "").unwrap();
+        store.scan();
+        assert!(store.entries.iter().any(|e| e.rel == "Attachments"), "a file that isn't a picture shows it");
+        fs::remove_file(root.join("Attachments/report.pdf")).unwrap();
         fs::write(root.join("Attachments/Plan.md"), "").unwrap();
         store.scan();
         assert!(store.entries.iter().any(|e| e.rel == "Attachments"), "with notes it is a notebook");
