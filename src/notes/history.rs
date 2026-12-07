@@ -296,6 +296,21 @@ impl NoteStore {
     /// A version that isn't UTF-8 is left as it is. Returns how many
     /// versions could not be rewritten.
     pub(crate) fn rewrite_version_links(&self, rel: &str, mv: &links::Move<'_>) -> usize {
+        self.rewrite_versions(rel, |text| links::rewrite(text, mv))
+    }
+
+    /// After a move took image files along (`moved` maps old paths to new
+    /// ones), make the links to them in every earlier version kept for the
+    /// note at `rel` follow, as its own text did. Returns how many versions
+    /// could not be rewritten.
+    pub(crate) fn follow_files_in_versions(&self, rel: &str, moved: &[(String, String)]) -> usize {
+        self.rewrite_versions(rel, |text| links::follow_files(text, rel, moved))
+    }
+
+    /// Apply `edits`' image-link edits to every earlier version kept for the
+    /// note at `rel`, leaving any that isn't UTF-8 as it is. Returns how
+    /// many versions could not be rewritten.
+    fn rewrite_versions(&self, rel: &str, edits: impl Fn(&str) -> Vec<links::Edit>) -> usize {
         let Ok(versions) = self.versions(rel) else { return 1 };
         let mut failed = 0;
         for v in versions {
@@ -314,7 +329,7 @@ impl NoteStore {
             if !text.contains("![") {
                 continue;
             }
-            let edits = links::rewrite(&text, mv);
+            let edits = edits(&text);
             if !edits.is_empty() && atomic_write(&path, links::apply(&text, &edits).as_bytes()).is_err() {
                 failed += 1;
             }

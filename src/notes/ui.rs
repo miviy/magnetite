@@ -4667,6 +4667,13 @@ mod tests {
         st.notes.write("Plain.txt", "![own](Cells.assets/own.png)\n").unwrap();
         let open = "Open: ![own](Cells.assets/own.png)\nEnd\n";
         st.notes.write("Lab.md", open).unwrap();
+        // Earlier versions show the picture too, even where the text no
+        // longer does.
+        st.notes.write("Old.md", "No pictures now\n").unwrap();
+        let shown = "Was: ![own](Cells.assets/own.png) ![other](other.png)\n";
+        for rel in ["Old.md", "Lab.md", "Plain.txt"] {
+            st.notes.keep_version(rel, shown.as_bytes(), None, None).unwrap();
+        }
         st.notes.scan();
         assert!(st.open_note("Lab.md"));
         let end = open.chars().count();
@@ -4679,6 +4686,15 @@ mod tests {
         let review = review.replacen("./Cells.assets/", "Biology.assets/", 1);
         assert_eq!(st.notes.read("Review.md").unwrap(), review);
         assert_eq!(st.notes.read("Plain.txt").unwrap(), "![own](Cells.assets/own.png)\n", "only Markdown holds image links");
+        let version = |st: &AppState, rel: &str| {
+            let versions = st.notes.versions(rel).unwrap();
+            assert_eq!(versions.len(), 1, "{rel}");
+            st.notes.version_text(rel, &versions[0]).unwrap()
+        };
+        let followed = shown.replace("Cells.assets/", "Biology.assets/");
+        assert_eq!(version(&st, "Old.md"), followed);
+        assert_eq!(version(&st, "Lab.md"), followed);
+        assert_eq!(version(&st, "Plain.txt"), shown);
         let n = st.open_note.as_ref().unwrap();
         let open = open.replace("Cells.assets/", "Biology.assets/");
         assert_eq!(n.text, open);

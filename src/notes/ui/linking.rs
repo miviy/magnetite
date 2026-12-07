@@ -256,8 +256,9 @@ fn rewrite_on_disk(st: &mut AppState, rel: &str, edit: impl FnOnce(&str) -> Opti
 /// ones: a note's image folder, files of it, or a folder), image links in
 /// other notes that lead to those files follow them. The open note's links
 /// change in the editor (saved with the next autosave), any other note's
-/// on disk. `done` is the note or folder that moved: its own links already
-/// followed.
+/// on disk, and those in every note's earlier versions too, so a restored
+/// version still finds its pictures. `done` is the note or folder that
+/// moved: its own links already followed.
 pub(super) fn image_links_after(st: &mut AppState, moved: &[(String, String)], done: &str) {
     if moved.is_empty() {
         return;
@@ -270,8 +271,11 @@ pub(super) fn image_links_after(st: &mut AppState, moved: &[(String, String)], d
         .filter(|e| !e.is_dir && st.notes.holds_image_links(&e.rel) && e.rel != done && !is_within(&e.rel, done))
         .map(|e| e.rel.clone())
         .collect();
-    let (mut wrote, mut failed) = (false, 0);
+    let (mut wrote, mut failed, mut versions_failed) = (false, 0, 0);
     for rel in notes {
+        // Even a note whose text no longer shows the picture may have shown
+        // it in a version that can be restored.
+        versions_failed += st.notes.follow_files_in_versions(&rel, moved);
         let follow = |text: &str| Some(links::follow_files(text, &rel, moved)).filter(|edits| !edits.is_empty());
         if let Some(n) = st.open_note.as_mut().filter(|n| n.rel == rel) {
             let Some(edits) = follow(&n.text) else { continue };
@@ -305,6 +309,9 @@ pub(super) fn image_links_after(st: &mut AppState, moved: &[(String, String)], d
     }
     if failed > 0 {
         st.toast_err(format!("Could not update the image links in {} that show pictures from \u{201c}{}\u{201d}", count(failed, "other note"), display_name(done)));
+    }
+    if versions_failed > 0 {
+        st.toast_err(format!("Could not update the image links in {} of other notes that show pictures from \u{201c}{}\u{201d}", count(versions_failed, "earlier version"), display_name(done)));
     }
 }
 
