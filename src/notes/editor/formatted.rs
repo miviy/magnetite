@@ -2578,6 +2578,7 @@ pub(super) fn show(
     let base = ui.make_persistent_id("formatted_body");
     let f = &mut ed.rich;
     f.images.set_note(&note.rel);
+    f.images.poll(ui.ctx());
     if *f.rel != *note.rel {
         f.rel = note.rel.as_str().into();
     }
@@ -2789,6 +2790,8 @@ mod tests {
         created: Option<String>,
         /// What the last frame painted.
         shapes: Vec<egui::epaint::ClippedShape>,
+        /// The file every picture link finds (none by default).
+        picture: Option<PathBuf>,
     }
 
     fn press(key: Key, modifiers: Modifiers) -> Event {
@@ -2816,6 +2819,7 @@ mod tests {
                 links: None,
                 created: None,
                 shapes: Vec::new(),
+                picture: None,
             };
             jump_to(&mut h.ed, text.chars().count());
             h.frame(Vec::new());
@@ -2834,11 +2838,13 @@ mod tests {
             };
             let mut opened = None;
             let mut created = None;
+            let picture = self.picture.clone();
+            let resolve = move |_: &str| picture.clone();
             let output = self.ctx.run_ui(input, |ui| {
                 egui::CentralPanel::default().show(ui, |ui| {
                     let active = Active { window: true, note: true, ..Default::default() };
                     let links = self.links.as_ref().map(|(index, notes)| Links { index, notes });
-                    let out = editor_show(ui, &mut self.note, &mut self.ed, &self.settings, &self.keymap, active, false, links, &|_| None);
+                    let out = editor_show(ui, &mut self.note, &mut self.ed, &self.settings, &self.keymap, active, false, links, &resolve);
                     opened = out.open_link;
                     created = out.create_note;
                 });
@@ -3382,5 +3388,45 @@ mod tests {
         let mut h = H::new("b\n\na");
         run(&mut h, Action::Tool(Tool::Sort));
         assert_eq!(h.note.text, "b\n\na");
+    }
+
+    /// A picture whose file finishes loading between two frames is drawn
+    /// at its own size in the first frame that shows it, not stretched into
+    /// the box that held its place while it loaded.
+    #[test]
+    fn a_picture_is_drawn_at_its_own_size_from_the_first_frame() {
+        fn drawn(shapes: &[egui::epaint::ClippedShape]) -> Option<Rect> {
+            fn find(shape: &egui::epaint::Shape) -> Option<Rect> {
+                match shape {
+                    egui::epaint::Shape::Mesh(m) if m.texture_id != egui::TextureId::default() => Some(m.calc_bounds()),
+                    egui::epaint::Shape::Vec(shapes) => shapes.iter().find_map(find),
+                    _ => None,
+                }
+            }
+            shapes.iter().find_map(|c| find(&c.shape))
+        }
+        let dir = std::env::temp_dir().join(format!("magnetite-formatted-picture-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("cell.png");
+        image::RgbaImage::from_pixel(120, 80, image::Rgba([40, 120, 200, 255])).save(&file).unwrap();
+        let mut h = H::new("Notes");
+        h.picture = Some(file);
+        // The picture's link appears; its file starts loading.
+        h.note.text = "Notes\n\n![cell](cell.png)".into();
+        h.frame(Vec::new());
+        let mut shown = None;
+        for _ in 0..500 {
+            // Long enough for the file to load before the next frame.
+            std::thread::sleep(std::time::Duration::from_millis(10));
+            h.frame(Vec::new());
+            shown = drawn(&h.shapes);
+            if shown.is_some() {
+                break;
+            }
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+        let shown = shown.expect("the picture is drawn once loaded");
+        assert!((shown.width() - 120.0).abs() < 1.0 && (shown.height() - 80.0).abs() < 1.0, "{shown:?}");
     }
 }

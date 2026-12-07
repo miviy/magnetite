@@ -111,11 +111,21 @@ impl Images {
         self.sizes.get(path).copied()
     }
 
-    /// The picture to draw now, loading it if needed. A file that changed
-    /// since it was read (saved again, or finished copying) loads again.
-    pub(super) fn get(&mut self, ctx: &egui::Context, path: &Path) -> Pic {
+    /// Take in the pictures decoded since the last frame. Called once a
+    /// frame before the page is laid out, so a picture is first drawn with
+    /// its own size, never stretched into the box that held its place.
+    pub(super) fn poll(&mut self, ctx: &egui::Context) {
         let now = ctx.input(|i| i.time);
         self.receive(ctx, now);
+    }
+
+    /// The picture to draw now, loading it if needed. A file that changed
+    /// since it was read (saved again, or finished copying) loads again.
+    /// Pictures that finish meanwhile wait for the next frame's [`poll`].
+    ///
+    /// [`poll`]: Self::poll
+    pub(super) fn get(&mut self, ctx: &egui::Context, path: &Path) -> Pic {
+        let now = ctx.input(|i| i.time);
         let stale = match self.entries.get_mut(path) {
             Some(Entry::Ready { stamp, .. } | Entry::Failed { stamp, .. }) if now - stamp.checked >= RECHECK => {
                 stamp.checked = now;

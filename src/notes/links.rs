@@ -1962,7 +1962,7 @@ mod tests {
 
     #[test]
     fn heading_suggestions_read_only_markdown_notes() {
-        let root = std::env::temp_dir().join(format!("magnetite-links-headings-{}", std::process::id()));
+        let root = std::env::temp_dir().join(format!("magnetite-links-heading-suggestions-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(&root).unwrap();
         std::fs::write(root.join("Index.md"), "x").unwrap();
