@@ -284,7 +284,9 @@ decoding, textures) and `view` (layout and drawing in the editor and reading vie
   restored version finds its pictures. `follow_images` therefore runs before `follow_history`.
 * In the editor, pictures are room opened under their line by shifting galley rows (`open_gaps`),
   so the TextEdit's caret, selection and undo keep working on the plain text. The gapped galley is
-  cached by base galley, cache generation and look; never rebuild it every frame.
+  cached by base galley, cache generation and look; never rebuild it every frame. The generation
+  changes whenever the room a picture needs may have: a size becomes known or changes, a card
+  takes its place (a failed decode), or search results change a card's height.
 * Security: `Request::Open` reaches the system opener only for an existing file that
   `attach::looks_like_image`; the search for a missing file is bounded and skips hidden folders and
   links. Web and `data:` images are shown as links, never fetched.

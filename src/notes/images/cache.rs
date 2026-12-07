@@ -128,8 +128,9 @@ pub struct ImageCache {
     /// Set when a job waited because the worker was full: the worker then
     /// wakes the UI with its next answer, even one that changes nothing.
     starved: Arc<AtomicBool>,
-    /// Bumped whenever a picture's size becomes known or changes, so laid
-    /// out text that reserves room for images knows to update.
+    /// Bumped whenever a picture's size becomes known or changes, or a card
+    /// takes its place, so laid out text that reserves room for images
+    /// knows to update.
     generation: u64,
     /// Missing files and where files of the same name were found.
     found: HashMap<PathBuf, Found>,
@@ -139,7 +140,7 @@ pub struct ImageCache {
 }
 
 impl ImageCache {
-    /// Changes whenever a picture size becomes known.
+    /// Changes whenever the room a picture needs may have changed.
     pub fn generation(&self) -> u64 {
         self.generation
     }
@@ -349,6 +350,8 @@ impl ImageCache {
             e.probing = false;
             e.decoding = false;
             e.probe = Probe::Broken(why.to_owned());
+            // A card takes the picture's place, at its own size.
+            self.generation = self.generation.wrapping_add(1);
         }
     }
 
@@ -397,7 +400,13 @@ impl ImageCache {
                             e.fit = fit;
                             e.decode_failed = None;
                         }
-                        Err(why) => e.decode_failed = Some(why),
+                        Err(why) => {
+                            if e.decode_failed.is_none() {
+                                // A card takes the picture's place, at its own size.
+                                self.generation = self.generation.wrapping_add(1);
+                            }
+                            e.decode_failed = Some(why);
+                        }
                     }
                 }
             }
@@ -905,6 +914,35 @@ mod tests {
         // Still full: it waits, and the worker is asked to wake the UI.
         cache.probe(&ctx, Path::new("/x/c.png"));
         assert!(!cache.entries[Path::new("/x/c.png")].probing && cache.starved.load(Ordering::Acquire));
+    }
+
+    /// A picture whose size was known but whose pixels turn out damaged
+    /// is drawn as a card: text laid out around the picture makes room
+    /// for the card instead.
+    #[test]
+    fn a_picture_that_fails_to_decode_asks_for_new_room() {
+        let ctx = egui::Context::default();
+        let mut cache = ImageCache::default();
+        let (jobs, _jobs) = std::sync::mpsc::channel();
+        let (answers, done) = std::sync::mpsc::channel();
+        cache.worker = Some(Worker { jobs, done });
+        let path = PathBuf::from("/x/damaged.png");
+        answers.send(Done::Probed { path: path.clone(), stamp: None, probe: Probe::Size([40, 30]) }).unwrap();
+        cache.probe(&ctx, &path);
+        cache.begin_frame();
+        assert_eq!(cache.probe(&ctx, &path), Probe::Size([40, 30]));
+        assert!(cache.texture(&ctx, &path, [40, 30]).is_none());
+        let before = cache.generation();
+        let damaged = || Done::Decoded { path: path.clone(), fit: [64, 64], texture: Err("The image file is damaged".into()) };
+        answers.send(damaged()).unwrap();
+        cache.begin_frame();
+        assert_eq!(cache.decode_error(&path), Some("The image file is damaged"));
+        assert_ne!(cache.generation(), before);
+        // The same answer again changes nothing.
+        let after = cache.generation();
+        answers.send(damaged()).unwrap();
+        cache.begin_frame();
+        assert_eq!(cache.generation(), after);
     }
 
     #[test]
