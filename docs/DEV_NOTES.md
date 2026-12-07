@@ -258,7 +258,8 @@ decoding, textures) and `view` (layout and drawing in the editor and reading vie
 * A drop point (a point) and the link of the image a found file is for (a span over its
   destination) are `Marks` in the editor while copies run. They follow every frame's change by
   prefix/suffix diff, and known edits exactly: the find bar's replacements (`follow_edits`), the
-  note-link updates `links_after` makes to the open note (`text_edited`), and a move's image-link
+  note-link updates `links_after` and `links_after_retitle` make to the open note
+  (`text_edited`, which first follows any change it hasn't seen yet), and a move's image-link
   rewrite (`text_replaced` → `follow_rewrite`, after following the text it applies to). Any
   outside change to the open text with more than one edit must report them this way. Any
   edit inside a span except a rewrite loses it, so a relink never overwrites a link changed

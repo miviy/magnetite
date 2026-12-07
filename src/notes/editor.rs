@@ -215,9 +215,11 @@ impl EditorState {
     }
 
     /// The open note's text became `text` outside the editor through
-    /// `edits` on `before` (its note links followed a move), keeping its
-    /// undo history: drop places and images waiting for a file follow the
-    /// edits exactly, as they follow typing.
+    /// `edits` on `before` (its note links followed a move or a new
+    /// title), keeping its undo history: drop places and images waiting
+    /// for a file follow the edits exactly, as they follow typing. A change
+    /// that made `before` and wasn't followed yet (a rename's new title
+    /// heading) is followed first.
     pub(crate) fn text_edited(&mut self, before: &str, edits: &[links::Edit], text: &str) {
         self.marks.follow(before);
         self.marks.follow_edits(edits, text);

@@ -644,6 +644,30 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
+    /// A picture still being copied into the open note keeps its place
+    /// when renaming the note rewrites its title heading and its own links
+    /// to that heading, above and below the picture.
+    #[test]
+    fn a_drop_place_stays_put_when_the_note_is_retitled_around_it() {
+        let root = std::env::temp_dir().join(format!("magnetite-links-drop-retitle-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let mut st = AppState::new(Storage::new(root.clone()));
+        let text = "# Cells\n\nUp: [[#Cells]].\nMiddle\nDown: [top](#cells).\n";
+        st.notes.create_note("", "Cells", Format::Markdown, text).unwrap();
+        assert!(st.open_note("Cells.md"));
+        let at = text.find("Middle").unwrap();
+        editor::set_selection(&mut st.editor, at..at);
+        let mark = st.editor.mark_caret(text, 1);
+        st.notes_ui.rename = Some(Rename { rel: "Cells.md".into(), orig: "Cells".into(), buf: "Cell biology".into(), focus: false });
+        commit_rename(&mut st);
+        assert_eq!(open_rel(&st), "Cell biology.md");
+        let now = st.open_note.as_ref().unwrap().text.clone();
+        assert_eq!(now, "# Cell biology\n\nUp: [[#Cell biology]].\nMiddle\nDown: [top](#cell-biology).\n");
+        assert_eq!(editor::drop_place(&mut st.editor, &now, mark), now.find("Middle"));
+        drop(st);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
     /// Two class notes link to each other (one link picked from the
     /// suggestions, one to a heading). One note moves to another notebook
     /// and gets a new name, the other gets a new name from its first line.
