@@ -232,10 +232,12 @@ decoding, textures) and `view` (layout and drawing in the editor and reading vie
 * Other notes can link pictures kept with a note, or in a folder (linking files where they are).
   After a rename or move, `path_changed` passes the files that moved (`NoteStore::image_moves`, or
   the folder) to `linking::image_links_after`, which rewrites only links to those files
-  (`links::follow_files`): the open note's in the editor, every other Markdown note's on disk
-  through `NoteStore::rewrite`, which keeps a version. Their earlier versions follow too
-  (`follow_files_in_versions`), even where the text no longer shows the picture: unlike note links,
-  a restored version would otherwise show a missing picture. The trash leaves them alone, like note links.
+  (`links::follow_files`) on disk through `NoteStore::rewrite_unversioned`; the open note's in
+  the editor too, and its saved text on disk unless another program changed it there (unsaved
+  changes stay unsaved). Their earlier versions follow afterwards (`follow_files_in_versions`),
+  even where the text no longer shows the picture: unlike note links, a restored version would
+  otherwise show a missing picture. No version keeps the old links, since followed they would be
+  the new text. The trash leaves them alone, like note links.
 * Pictures belong to Markdown. They are shown, dropped and inserted only where the text is edited as
   Markdown (`Format::editing`, so a `.txt` with Markdown in plain text too); elsewhere a drop is
   refused with a toast. Only `.md` notes have an image folder (`links::assets_owner`): a

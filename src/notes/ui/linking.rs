@@ -224,21 +224,23 @@ fn rewrite_note(st: &mut AppState, rel: &str, fixes: &[Fix]) -> Result<usize, St
         st.notes_ui.outline.stale = true;
         return Ok(edits.len());
     }
-    rewrite_on_disk(st, rel, |text| apply_fixes(text, fixes).map(|(new, edits)| (new, edits.len()))).map_err(|e| e.to_string())
+    rewrite_on_disk(st, rel, true, |text| apply_fixes(text, fixes).map(|(new, edits)| (new, edits.len()))).map_err(|e| e.to_string())
 }
 
 /// Rewrite the note at `rel` on disk with `edit`, which gives the new text
-/// and how many links it changed (`None`: nothing to change). Returns how
-/// many links changed.
-fn rewrite_on_disk(st: &mut AppState, rel: &str, edit: impl FnOnce(&str) -> Option<(String, usize)>) -> std::io::Result<usize> {
+/// and how many links it changed (`None`: nothing to change), keeping the
+/// replaced text as a version when `versioned`. Returns how many links
+/// changed.
+fn rewrite_on_disk(st: &mut AppState, rel: &str, versioned: bool, edit: impl FnOnce(&str) -> Option<(String, usize)>) -> std::io::Result<usize> {
     let mut changed = 0;
     let mut hashes = None;
-    let wrote = st.notes.rewrite(rel, |text| {
+    let edit = |text: &str| {
         let (new, links) = edit(text)?;
         changed = links;
         hashes = Some((hash_str(text), hash_str(&new)));
         Some(new)
-    })?;
+    };
+    let wrote = if versioned { st.notes.rewrite(rel, edit) } else { st.notes.rewrite_unversioned(rel, edit) }?;
     // A note named from its first line is recognized by its content: the
     // naming record follows the rewrite, if it described the old content.
     if let (true, Some((old, new))) = (wrote, hashes) {
@@ -254,9 +256,8 @@ fn rewrite_on_disk(st: &mut AppState, rel: &str, edit: impl FnOnce(&str) -> Opti
 
 /// After a move took image files along (`moved` maps old paths to new
 /// ones: a note's image folder, files of it, or a folder), image links in
-/// other notes that lead to those files follow them. The open note's links
-/// change in the editor (saved with the next autosave), any other note's
-/// on disk, and those in every note's earlier versions too, so a restored
+/// other notes that lead to those files follow them: on disk, in the open
+/// note's editor too, and in every note's earlier versions, so a restored
 /// version still finds its pictures. `done` is the note or folder that
 /// moved: its own links already followed.
 pub(super) fn image_links_after(st: &mut AppState, moved: &[(String, String)], done: &str) {
@@ -273,22 +274,7 @@ pub(super) fn image_links_after(st: &mut AppState, moved: &[(String, String)], d
         .collect();
     let (mut wrote, mut failed, mut versions_failed) = (false, 0, 0);
     for rel in notes {
-        // Even a note whose text no longer shows the picture may have shown
-        // it in a version that can be restored.
-        versions_failed += st.notes.follow_files_in_versions(&rel, moved);
         let follow = |text: &str| Some(links::follow_files(text, &rel, moved)).filter(|edits| !edits.is_empty());
-        if let Some(n) = st.open_note.as_mut().filter(|n| n.rel == rel) {
-            let Some(edits) = follow(&n.text) else { continue };
-            let (start, end) = editor::selection(&st.editor);
-            let shift = |i| links::shift_char_index(&n.text, &edits, i);
-            let selection = shift(start)..shift(end);
-            let after = links::apply(&n.text, &edits);
-            let before = std::mem::replace(&mut n.text, after);
-            st.editor.text_replaced(selection, &before, &edits, &n.text);
-            n.last_edit = Some(Instant::now());
-            st.notes_ui.outline.stale = true;
-            continue;
-        }
         let rewrite = |text: &str| {
             if !text.contains("![") {
                 return None;
@@ -296,12 +282,49 @@ pub(super) fn image_links_after(st: &mut AppState, moved: &[(String, String)], d
             let edits = follow(text)?;
             Some((links::apply(text, &edits), edits.len()))
         };
-        match rewrite_on_disk(st, &rel, rewrite) {
-            Ok(changed) => wrote |= changed > 0,
+        // The open note's text changes in the editor. Its saved text
+        // changes on disk too, unless another program changed it there:
+        // the version its next save may keep shows the links followed.
+        let saved = st.open_note.as_ref().filter(|n| n.rel == rel).map(|n| n.saved_hash);
+        if let Some(n) = st.open_note.as_mut().filter(|n| n.rel == rel) {
+            if let Some(edits) = follow(&n.text) {
+                let (start, end) = editor::selection(&st.editor);
+                let shift = |i| links::shift_char_index(&n.text, &edits, i);
+                let selection = shift(start)..shift(end);
+                let after = links::apply(&n.text, &edits);
+                let before = std::mem::replace(&mut n.text, after);
+                st.editor.text_replaced(selection, &before, &edits, &n.text);
+                n.last_edit = Some(Instant::now());
+                st.notes_ui.outline.stale = true;
+            }
+        }
+        let mut new_saved = None;
+        let result = match saved {
+            Some(saved) => rewrite_on_disk(st, &rel, false, |text| {
+                let (new, changed) = rewrite(text).filter(|_| hash_str(text) == saved)?;
+                new_saved = Some(hash_str(&new));
+                Some((new, changed))
+            }),
+            // Its versions follow too, so the replaced text, followed the
+            // same way, would be the new text: no version is kept.
+            None => rewrite_on_disk(st, &rel, false, rewrite),
+        };
+        match result {
+            Ok(changed) => {
+                wrote |= changed > 0;
+                // Unsaved changes stay unsaved, on top of the new saved text.
+                if let (Some(hash), Some(n)) = (new_saved, st.open_note.as_mut().filter(|n| n.rel == rel)) {
+                    n.saved_hash = hash;
+                    n.disk_mtime = st.notes.mtime(&rel);
+                }
+            }
             // Not plain text: it is left as it is.
             Err(e) if e.kind() == std::io::ErrorKind::InvalidData => {}
             Err(_) => failed += 1,
         }
+        // Even a note whose text no longer shows the picture may have shown
+        // it in a version that can be restored.
+        versions_failed += st.notes.follow_files_in_versions(&rel, moved);
     }
     st.report_history_warning();
     if wrote {

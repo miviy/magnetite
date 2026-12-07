@@ -472,8 +472,11 @@ fn inline<'a>(s: &'a str, mut emit: impl FnMut(Span<'a>)) {
             let target = &s[pos + 2..end];
             finish_plain!();
             push!(&s[pos..pos + 2], Ink::Marker);
-            if let Some((destination, label)) = target.split_once('|') {
-                push!(&target[..destination.len() + 1], Ink::Marker);
+            if let Some((written, label)) = target.split_once('|') {
+                // In a table the separator is written `\|`; no note's name
+                // ends in a backslash.
+                let destination = written.strip_suffix('\\').unwrap_or(written);
+                push!(&target[..written.len() + 1], Ink::Marker);
                 push!(label, Ink::Link(destination));
             } else {
                 push!(target, Ink::Link(target));
@@ -1135,6 +1138,15 @@ mod tests {
         assert!(!only_images("`![a](a.png)`"));
         // The alt text is styled like code and is never a clickable link.
         assert_eq!(link_at("![a](a.png)", 2), None);
+    }
+
+    #[test]
+    fn a_wiki_link_with_its_separator_escaped_for_a_table_leads_to_the_note() {
+        let cell = "| [[Notes.md\\|Week 1]] |";
+        assert_eq!(link_at(cell, cell.find("Week").unwrap()).as_deref(), Some("Notes.md"));
+        assert_eq!(visible(cell), "| Week 1 |");
+        let plain = "[[Notes.md|Week 1]]";
+        assert_eq!(link_at(plain, plain.find("Week").unwrap()).as_deref(), Some("Notes.md"));
     }
 
     #[test]

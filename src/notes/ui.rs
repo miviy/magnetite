@@ -4665,7 +4665,7 @@ mod tests {
         let review = "![own](./Cells.assets/own.png) ![lab](Photos/lab.png)\n![other](./other.png) `![code](Cells.assets/own.png)`\n";
         st.notes.write("Review.md", review).unwrap();
         st.notes.write("Plain.txt", "![own](Cells.assets/own.png)\n").unwrap();
-        let open = "Open: ![own](Cells.assets/own.png)\nEnd\n";
+        let open = "Open: ![own](Cells.assets/own.png) ![lab](Photos/lab.png)\nEnd\n";
         st.notes.write("Lab.md", open).unwrap();
         // Earlier versions show the picture too, even where the text no
         // longer does.
@@ -4695,21 +4695,39 @@ mod tests {
         assert_eq!(version(&st, "Old.md"), followed);
         assert_eq!(version(&st, "Lab.md"), followed);
         assert_eq!(version(&st, "Plain.txt"), shown);
+        // A note whose links followed keeps no version of the old ones:
+        // they would follow too, giving the text it has now.
+        assert!(st.notes.versions("Review.md").unwrap().is_empty());
         let n = st.open_note.as_ref().unwrap();
         let open = open.replace("Cells.assets/", "Biology.assets/");
         assert_eq!(n.text, open);
-        assert!(n.is_dirty(), "the open note is saved by the next autosave");
+        assert!(!n.is_dirty(), "its saved text followed on disk too");
+        assert_eq!(st.notes.read("Lab.md").unwrap(), open);
         assert_eq!(st.editor.selection(), end + 2..end + 2, "the caret stays on the same character");
         assert!(st.save_all());
         assert_eq!(st.notes.read("Lab.md").unwrap(), open);
 
         // A folder of pictures gets a new name, while a picture from it
-        // still waits to go into the open note.
+        // still waits to go into the open note, which has unsaved changes.
         st.editor.insert_image("![lab](Photos/lab.png)".into(), None);
+        st.open_note.as_mut().unwrap().text.push_str("Unsaved\n");
         st.notes_ui.rename = Some(Rename { rel: "Photos".into(), buf: "Pictures".into(), orig: "Photos".into(), focus: false });
         commit_rename(&mut st);
         assert!(notes.join("Pictures/lab.png").is_file());
         assert_eq!(editor::pending_inserts(&st.editor), ["![lab](Pictures/lab.png)"]);
+        let saved = open.replace("Photos/lab.png", "Pictures/lab.png");
+        let n = st.open_note.as_ref().unwrap();
+        assert_eq!(n.text, format!("{saved}Unsaved\n"));
+        assert!(n.is_dirty(), "unsaved changes stay unsaved");
+        assert_eq!(st.notes.read("Lab.md").unwrap(), saved);
+        // Saved after a while, the text it replaces becomes a version: with
+        // the links followed.
+        let long_ago = std::time::SystemTime::now() - std::time::Duration::from_secs(3600);
+        std::fs::File::options().write(true).open(notes.join("Lab.md")).unwrap().set_modified(long_ago).unwrap();
+        st.open_note.as_mut().unwrap().disk_mtime = st.notes.mtime("Lab.md");
+        assert!(st.save_all());
+        let versions = st.notes.versions("Lab.md").unwrap();
+        assert_eq!(st.notes.version_text("Lab.md", versions.last().unwrap()).unwrap(), saved);
         assert_eq!(st.notes.read("Review.md").unwrap(), review.replace("Photos/lab.png", "Pictures/lab.png"));
         assert_eq!(st.notes.read("Pictures/Album.md").unwrap(), "![lab](lab.png)\n");
 

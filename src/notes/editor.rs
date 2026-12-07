@@ -217,6 +217,8 @@ impl EditorState {
         self.marks.follow_rewrite(edits, text);
         self.selection = selection;
         self.reset_widget = true;
+        // The new text field state has no caret of its own: hand it this one.
+        self.reselect = true;
         self.jump = None;
         self.layout = None;
     }
@@ -2067,6 +2069,24 @@ mod tests {
         h.editor.relink_image(relink, "../found.png".into());
         h.frame(vec![], Modifiers::NONE);
         assert_eq!((h.note.text.as_str(), h.out.missed), ("![a](../found.png)\n![a](other.png)\n", 0));
+    }
+
+    #[test]
+    fn a_rewrite_from_outside_keeps_the_caret_on_its_character_while_typing() {
+        let text = "![a](N.assets/a.png) one\ntwo";
+        let mut h = Harness::new(text);
+        jump_to(&mut h.editor, 22);
+        h.frame(vec![], Modifiers::NONE);
+        assert!(h.editor.focused);
+        let edits = [links::Edit { range: 5..13, text: "Moved.assets".into() }];
+        let after = links::apply(text, &edits);
+        h.note.text = after.clone();
+        h.editor.text_replaced(26..26, text, &edits, &after);
+        h.frame(vec![], Modifiers::NONE);
+        assert!(h.editor.focused);
+        assert_eq!(h.editor.selection(), 26..26);
+        h.frame(vec![Event::Text("x".into())], Modifiers::NONE);
+        assert_eq!(h.note.text, "![a](Moved.assets/a.png) oxne\ntwo");
     }
 
     #[test]

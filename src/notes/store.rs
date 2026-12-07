@@ -420,16 +420,30 @@ impl NoteStore {
     /// version first. A note that isn't valid UTF-8 is refused rather than
     /// rewritten from a lossy reading. Returns whether the file changed.
     pub fn rewrite(&mut self, rel: &str, edit: impl FnOnce(&str) -> Option<String>) -> io::Result<bool> {
+        self.rewrite_file(rel, true, edit)
+    }
+
+    /// Like [`Self::rewrite`], keeping no version: for a change made to the
+    /// note's earlier versions too (image links following their files), so
+    /// the replaced text, changed the same way, would be the new text. It
+    /// may be the open note's file, whose saved text the caller then updates.
+    pub fn rewrite_unversioned(&mut self, rel: &str, edit: impl FnOnce(&str) -> Option<String>) -> io::Result<bool> {
+        self.rewrite_file(rel, false, edit)
+    }
+
+    fn rewrite_file(&mut self, rel: &str, keep: bool, edit: impl FnOnce(&str) -> Option<String>) -> io::Result<bool> {
         let path = self.abs(rel)?;
         let bytes = fs::read(&path)?;
         let Ok(text) = std::str::from_utf8(&bytes) else {
             return Err(io::Error::new(io::ErrorKind::InvalidData, "it isn't plain UTF-8 text"));
         };
         let Some(new) = edit(text).filter(|new| new != text) else { return Ok(false) };
-        // The version is named by when the replaced text was written.
-        let written = fs::metadata(&path).and_then(|m| m.modified()).ok().map(super::history::local);
-        if let Err(e) = self.keep_version(rel, &bytes, written, None) {
-            self.history_warning = Some(format!("Links were updated, but an earlier version could not be kept: {e}"));
+        if keep {
+            // The version is named by when the replaced text was written.
+            let written = fs::metadata(&path).and_then(|m| m.modified()).ok().map(super::history::local);
+            if let Err(e) = self.keep_version(rel, &bytes, written, None) {
+                self.history_warning = Some(format!("Links were updated, but an earlier version could not be kept: {e}"));
+            }
         }
         atomic_write(&path, new.as_bytes())?;
         Ok(true)
@@ -595,6 +609,11 @@ impl NoteStore {
         let dst = self.abs(&new_rel)?;
         let src = self.abs(rel)?;
         let is_dir = src.is_dir();
+        if is_dir {
+            // Beside a note it is named for, it would be taken for that
+            // note's image folder.
+            self.check_folder_name(dest_dir, file)?;
+        }
         rename_no_replace(&src, &dst).map_err(|e| {
             if e.kind() == io::ErrorKind::AlreadyExists {
                 io::Error::new(io::ErrorKind::AlreadyExists, "An item with that name already exists there")
@@ -1060,6 +1079,17 @@ mod tests {
         store.create_dir("", "Other.assets").unwrap();
         store.scan();
         assert!(store.entries.iter().any(|e| e.rel == "Other.assets"));
+        // Nor moved in beside the note it is named for.
+        fs::create_dir_all(root.join("Loose/Plan.assets")).unwrap();
+        fs::create_dir_all(root.join("Work")).unwrap();
+        fs::write(root.join("Work/Plan.MD"), "").unwrap();
+        store.scan();
+        assert!(store.move_to("Loose/Plan.assets", "Work").is_err());
+        assert!(root.join("Loose/Plan.assets").is_dir() && !root.join("Work/Plan.assets").exists());
+        assert!(store.move_to("Loose/Plan.assets", "").is_err(), "Plan.MD is at the top too");
+        fs::create_dir_all(root.join("Spare")).unwrap();
+        store.scan();
+        assert_eq!(store.move_to("Loose/Plan.assets", "Spare").unwrap(), "Spare/Plan.assets", "no note there owns it");
         fs::remove_dir_all(root).unwrap();
     }
 
