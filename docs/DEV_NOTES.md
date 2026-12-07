@@ -233,6 +233,15 @@ so the newest state is the note or task itself.
   autosaved. Other notes go through `NoteStore::rewrite`, which keeps the replaced text as a
   version and refuses files that aren't UTF-8. Rewrites that fail go to `NotesUi.link_problems`,
   shown as the red warning above the note.
+* Renaming the open note also rewrites its first-line `# Title` (`sync_open_heading`), so the
+  rename calls `links_after_retitle` with a `links::Retitle`. `LinkIndex::retitle` then adds to the
+  plan: an anchor that named the old title gets the new one in the form it used, text or slug
+  (titles as Markdown reads the heading, so `# Cells #` is "Cells")
+  (`[[Cells#Cells]]` → `[[Cell biology#Cell biology]]`, `[x](Cells.md#cells)` →
+  `[x](Cell%20biology.md#cell-biology)`). The note's own `[[#Title]]` links count too, though
+  they aren't indexed. Anchors to other headings stay. A rename that leaves the heading alone (the
+  note wasn't open) leaves anchors alone. A fix that has to wait keeps its new anchor (`retarget`),
+  and follows later renames of the heading (`retitle_fix`).
 * The editor receives `editor::Links { index, notes }`. It uses them for the `[[` suggestions
   (`editor/suggest.rs`) and to show links in red where `LinkIndex::broken` is true. The layout
   cache includes the index generation in its key, so the red marks follow renames.
