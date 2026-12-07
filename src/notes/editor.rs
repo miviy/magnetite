@@ -1,4 +1,6 @@
-//! The edit and reading surfaces share a single plain Markdown buffer.
+//! The edit and reading surfaces share a single buffer: the document's text
+//! exactly as it is on disk. Its format decides the markup shown, the tools
+//! and what Enter, Tab, pasting and clicking do.
 mod find;
 mod suggest;
 mod toolbar;
@@ -24,22 +26,29 @@ use super::{
         marks::{Gravity, Marks},
         view::{self, Embed, Look, Pictures, Placed, Relink, Request},
     },
+    format::Format,
+    latex, lines,
     markdown::{self, commands, Block, List, Style},
     paper,
     store::{hash_str, OpenNote},
 };
+use crate::customize::Tool;
 use crate::model::{ImageDisplay, Settings};
 use crate::shortcuts::{Action as Shortcut, Active, Chord, Keymap, Scope};
 use find::FindBar;
 pub(crate) use suggest::Links;
 use toolbar::Action;
 
+#[cfg(test)]
 pub(super) use super::markdown::outline;
 
 #[derive(Default)]
 pub struct EditorState {
     pub focused: bool,
+    /// Reading view is chosen; it shows only in formats that have it.
     reading: bool,
+    /// The rules the open document is edited by.
+    format: Format,
     reset_widget: bool,
     selection: Range<usize>,
     jump: Option<usize>,
@@ -57,6 +66,8 @@ pub struct EditorState {
     rename_after_input: bool,
     /// A toolbar command picked in the note bar, applied by `show`.
     pending: Option<Action>,
+    /// A LaTeX document's reading view, rebuilt when its text changes.
+    latex_view: Option<(TextKey, latex::Reading)>,
     /// The selection was moved from outside (the text was rewritten): hand
     /// it to the text field on the next frame.
     reselect: bool,
@@ -98,6 +109,7 @@ impl EditorState {
         *self = Self {
             reset_widget: true,
             reading: self.reading,
+            format: self.format,
             reset_scroll: [true; 2],
             images: std::mem::take(&mut self.images),
             ..Self::default()
@@ -196,6 +208,29 @@ impl EditorState {
     pub(crate) fn refresh_image(&mut self, path: &Path) {
         self.images.refresh(path);
     }
+
+    /// The rules the open document is edited by.
+    pub fn format(&self) -> Format {
+        self.format
+    }
+}
+
+/// Follow the open document's format (it changes when the document's
+/// extension or the Markdown in plain text setting does). Called before
+/// anything about the note is drawn.
+pub(crate) fn sync(ed: &mut EditorState, note: &OpenNote, settings: &Settings) {
+    ed.format = note.format().editing(settings.markdown_in_text);
+}
+
+/// Leave keyboard focus where it is instead of moving it to the text
+/// (a new document is named first).
+pub(crate) fn hold_focus(ed: &mut EditorState) {
+    ed.focus_body = false;
+}
+
+/// Put the caret back in the text, where it was.
+pub(crate) fn focus_body(ed: &mut EditorState) {
+    ed.focus_body = !is_reading(ed);
 }
 
 /// The note line the caret is on, cached until the caret or text changes.
@@ -236,50 +271,53 @@ pub(super) fn toggle_find(ed: &mut EditorState) {
     }
 }
 
+/// Identifies one state of the open note's text without hashing it.
+type TextKey = (u64, Option<Instant>, usize);
+
 /// Avoid traversing from the start of a long note on hover-only repaints.
 struct ParagraphAtCaret {
+    format: Format,
     cursor: usize,
     edited: Option<Instant>,
     saved_hash: u64,
     level: u8,
 }
 
-/// The formatting controls, drawn by the note bar: the chosen `tools`, as
-/// many as fit in `budget` points. The picked command is applied to the text
-/// by the next [`show`].
-pub(super) fn toolbar(ui: &mut egui::Ui, note: &OpenNote, ed: &mut EditorState, tools: &[crate::customize::Tool], budget: f32, keymap: &Keymap) {
+/// The formatting controls, drawn by the note bar: the chosen `tools` that
+/// work in the document's format, as many as fit in `budget` points. The
+/// picked command is applied to the text by the next [`show`].
+pub(super) fn toolbar(ui: &mut egui::Ui, note: &OpenNote, ed: &mut EditorState, tools: &[Tool], budget: f32, keymap: &Keymap) {
     let level = caret_level(note, ed);
-    if let Some(action) = toolbar::show(ui, level, tools, budget, keymap) {
+    if let Some(action) = toolbar::show(ui, ed.format, level, tools, budget, keymap) {
         ed.pending = Some(action);
     }
 }
 
-/// Draw a toolbar tool's icon, for lists of tools outside the toolbar.
-pub(crate) fn paint_tool_icon(ui: &egui::Ui, center: egui::Pos2, tool: crate::customize::Tool, color: egui::Color32) {
-    toolbar::paint_icon(ui, center, tool, color);
+/// Draw a toolbar tool's icon as it looks in `format`, for lists of tools
+/// outside the toolbar.
+pub(crate) fn paint_tool_icon(ui: &egui::Ui, center: egui::Pos2, tool: Tool, format: Format, color: egui::Color32) {
+    toolbar::paint_icon(ui, center, tool, format, color);
 }
 
-/// Heading level of the caret's line, cached until the caret or text changes.
+/// Paragraph style of the caret's line, cached until the caret or text changes.
 fn caret_level(note: &OpenNote, ed: &mut EditorState) -> u8 {
     let cursor = ed.selection.end;
+    let format = ed.format;
     let current = ed.paragraph.as_ref().filter(|p| {
-        p.cursor == cursor && p.edited == note.last_edit && p.saved_hash == note.saved_hash
+        p.format == format && p.cursor == cursor && p.edited == note.last_edit && p.saved_hash == note.saved_hash
     });
-    let level = match current {
+    match current {
         Some(p) => p.level,
         None => {
-            let level = match markdown::paragraph_style(commands::current_line(&note.text, cursor)).kind {
-                Block::Heading(n) => n,
-                _ => 0,
-            };
-            ed.paragraph = Some(ParagraphAtCaret { cursor, edited: note.last_edit, saved_hash: note.saved_hash, level });
+            let level = format.style_of(commands::current_line(&note.text, cursor));
+            ed.paragraph = Some(ParagraphAtCaret { format, cursor, edited: note.last_edit, saved_hash: note.saved_hash, level });
             level
         }
-    };
-    level
+    }
 }
 
 struct LayoutCache {
+    format: Format,
     style: Style,
     width: f32,
     pixels_per_point: f32,
@@ -308,7 +346,7 @@ struct Gaps {
 pub(crate) fn jump_to(ed: &mut EditorState, char_index: usize) {
     ed.jump = Some(char_index);
     ed.selection = char_index..char_index;
-    ed.focus_body = !ed.reading;
+    ed.focus_body = !is_reading(ed);
 }
 
 /// The selection, as char indices.
@@ -323,14 +361,15 @@ pub(crate) fn set_selection(ed: &mut EditorState, selection: Range<usize>) {
     ed.reselect = true;
 }
 
+/// Reading view is showing: it was chosen and the format has one.
 pub(super) fn is_reading(ed: &EditorState) -> bool {
-    ed.reading
+    ed.reading && ed.format.reading_view()
 }
 
 pub(super) fn toggle_mode(ed: &mut EditorState) {
     // Reading mode has no text field to finish an IME composition in: wait
     // until the composition is committed or cancelled.
-    if ed.composing {
+    if ed.composing || !ed.format.reading_view() {
         return;
     }
     if !ed.deferred_input.is_empty() {
@@ -414,6 +453,7 @@ fn layout(
     ui: &egui::Ui,
     text: &str,
     width: f32,
+    format: Format,
     style: Style,
     system_fonts: bool,
     search: (&str, Option<usize>),
@@ -421,7 +461,7 @@ fn layout(
     broken: BrokenLinks,
     pics: &mut Pictures<'_>,
 ) -> Arc<egui::Galley> {
-    let base = text_layout(cache, ui, text, width, style, system_fonts, search, editing, broken, pics);
+    let base = text_layout(cache, ui, text, width, format, style, system_fonts, search, editing, broken, pics);
     let Some(c) = cache.as_mut() else { return base };
     if pics.look.display != ImageDisplay::Inline || c.embeds.is_empty() {
         c.gaps = None;
@@ -445,6 +485,7 @@ fn text_layout(
     ui: &egui::Ui,
     text: &str,
     width: f32,
+    format: Format,
     style: Style,
     system_fonts: bool,
     search: (&str, Option<usize>),
@@ -456,7 +497,8 @@ fn text_layout(
     let (links, broken) = broken;
     let pixels_per_point = ui.ctx().pixels_per_point();
     if let Some(c) = cache {
-        if c.style == style
+        if c.format == format
+            && c.style == style
             && c.width == width
             && c.system_fonts == system_fonts
             && c.pixels_per_point == pixels_per_point
@@ -477,15 +519,18 @@ fn text_layout(
         }
     }
     let hits = markdown::matches(text, needle);
-    let mut job = markdown::highlight_with(text, style, &hits, active, broken);
+    let mut job = format.highlight(text, style, &hits, active, broken);
     job.wrap.max_width = width;
     let galley = ui.fonts_mut(|fonts| fonts.layout_job(job));
     // The images are found again only when the text or the note changed.
+    // Only Markdown has pictures.
     let embeds = match cache.take() {
-        Some(c) if c.note == pics.note && c.root == pics.root && c.galley.text() == text => c.embeds,
+        _ if format != Format::Markdown => Vec::new(),
+        Some(c) if c.format == format && c.note == pics.note && c.root == pics.root && c.galley.text() == text => c.embeds,
         _ => view::embeds(text, pics.root, pics.note),
     };
     *cache = Some(LayoutCache {
+        format,
         style,
         system_fonts,
         width,
@@ -545,16 +590,67 @@ fn order_editor_input(ui: &egui::Ui, deferred: &mut Vec<egui::Event>, keymap: &K
     }
 }
 
-fn format_action(action: Action, text: &mut String, selection: Range<usize>) -> Range<usize> {
+const MD_CODE_BLOCK: &str = "```\ncode\n```";
+const MD_TABLE: &str = "| Column 1 | Column 2 | Column 3 |\n| --- | --- | --- |\n|  |  |  |\n|  |  |  |";
+
+/// Apply a command in the document's own syntax. A tool the format doesn't
+/// have changes nothing.
+fn format_action(format: Format, action: Action, text: &mut String, selection: Range<usize>) -> Range<usize> {
+    use commands::Lines;
     match action {
-        Action::Inline(marker) => commands::toggle_inline(text, selection, marker),
-        Action::Lines(lines) => commands::format_lines(text, selection, lines),
-        Action::Link => commands::insert_link(text, selection, None),
-        Action::Block(block) => commands::insert_block(text, selection, block),
-        Action::Date => {
-            let today = crate::model::today().format("%b %-d, %Y").to_string();
-            commands::insert_text(text, selection, &today)
-        }
+        Action::Case(case) => lines::change_case(text, selection, case),
+        Action::Tab => lines::tab(text, selection, format.indent()),
+        Action::Heading(n) => match format {
+            Format::Markdown => commands::format_lines(text, selection, Lines::Heading(n.min(6))),
+            Format::Latex => latex::set_section(text, selection, n.min(4)),
+            _ => selection,
+        },
+        Action::Tool(tool) if !format.allows(tool) => selection,
+        Action::Tool(tool) => match (format, tool) {
+            (_, Tool::Date) => commands::insert_text(text, selection, &crate::model::today().format("%b %-d, %Y").to_string()),
+            (_, Tool::Time) => commands::insert_text(text, selection, &crate::model::now().format("%-I:%M %p").to_string()),
+            (_, Tool::Sort) => lines::sort_lines(text, selection),
+            (_, Tool::Comment) => match format.comment() {
+                Some(marks) => lines::toggle_comment(text, selection, marks),
+                None => selection,
+            },
+            (Format::Markdown, tool) => match tool {
+                Tool::Bold => commands::toggle_inline(text, selection, "**"),
+                Tool::Italic => commands::toggle_inline(text, selection, "*"),
+                Tool::Strikethrough => commands::toggle_inline(text, selection, "~~"),
+                Tool::Code => commands::toggle_inline(text, selection, "`"),
+                Tool::Highlight => commands::toggle_inline(text, selection, "=="),
+                Tool::Bullets => commands::format_lines(text, selection, Lines::List(List::Bullet)),
+                Tool::Numbers => commands::format_lines(text, selection, Lines::List(List::Number)),
+                Tool::Checklist => commands::format_lines(text, selection, Lines::List(List::Task)),
+                Tool::Quote => commands::format_lines(text, selection, Lines::List(List::Quote)),
+                Tool::Indent => commands::format_lines(text, selection, Lines::Indent),
+                Tool::Outdent => commands::format_lines(text, selection, Lines::Outdent),
+                Tool::Link => commands::insert_link(text, selection, None),
+                Tool::Table => commands::insert_block(text, selection, MD_TABLE),
+                Tool::CodeBlock => commands::insert_block(text, selection, MD_CODE_BLOCK),
+                Tool::Divider => commands::insert_block(text, selection, "---"),
+                _ => selection,
+            },
+            (Format::Latex, tool) => match tool {
+                Tool::Bold => lines::toggle_wrap(text, selection, "\\textbf{", "}"),
+                Tool::Italic => lines::toggle_wrap(text, selection, "\\emph{", "}"),
+                Tool::Code => lines::toggle_wrap(text, selection, "\\texttt{", "}"),
+                Tool::Math => lines::toggle_wrap(text, selection, "$", "$"),
+                Tool::Bullets => latex::wrap_environment(text, selection, "itemize", latex::Body::Items),
+                Tool::Numbers => latex::wrap_environment(text, selection, "enumerate", latex::Body::Items),
+                Tool::Quote => latex::wrap_environment(text, selection, "quote", latex::Body::Indented),
+                Tool::CodeBlock => latex::wrap_environment(text, selection, "verbatim", latex::Body::Literal),
+                Tool::Table => latex::insert_lines(text, selection, latex::TABLE),
+                Tool::Link => latex::insert_link(text, selection, None),
+                Tool::Indent => lines::indent(text, selection, format.indent()),
+                Tool::Outdent => lines::outdent(text, selection, format.indent()),
+                _ => selection,
+            },
+            (_, Tool::Indent) => lines::indent(text, selection, format.indent()),
+            (_, Tool::Outdent) => lines::outdent(text, selection, format.indent()),
+            _ => selection,
+        },
     }
 }
 
@@ -625,6 +721,9 @@ pub fn show(
     links: Option<Links>,
 ) -> EditorOutput {
     let id = ui.make_persistent_id("markdown_body");
+    sync(ed, note, settings);
+    let format = ed.format;
+    let markdown = format == Format::Markdown;
     if ed.reset_widget {
         // A single slot also releases the previous note's undo data. An undo
         // after switching or externally reloading can never restore another note.
@@ -636,13 +735,20 @@ pub fn show(
     let area = ui.available_rect_before_wrap();
     let body_focused = ui.memory(|m| m.has_focus(id));
     // Whether the editor's own shortcuts apply follows this frame's focus.
-    let active = Active { editor: active.note && body_focused && !ed.reading, typing: active.typing || body_focused, ..active };
+    let active = Active {
+        editor: active.note && body_focused && !is_reading(ed),
+        editor_unavailable: format.tool_set().complement(),
+        typing: active.typing || body_focused,
+        ..active
+    };
     let mut output = EditorOutput { dropped: take_dropped_files(ui), ..EditorOutput::default() };
-    if !output.dropped.is_empty() {
+    if !output.dropped.is_empty() && format == Format::Markdown {
         let at = commands::byte_at(&note.text, ed.selection.end);
         output.drop_mark = Some(ed.marks.add(&note.text, at, Gravity::Before, output.dropped.len()));
     }
-    let dragging_files = ui.input(|i| i.raw.hovered_files.iter().any(|f| f.path.as_deref().is_none_or(|p| !is_calendar_file(p))));
+    // Pictures go only in Markdown: elsewhere a drop shows no place for them.
+    let dragging_files = format == Format::Markdown
+        && ui.input(|i| i.raw.hovered_files.iter().any(|f| f.path.as_deref().is_none_or(|p| !is_calendar_file(p))));
     let mut scroll_to = ed.jump.take();
     // Finished drops and relinks, in the order they arrived. Never into
     // provisional IME text: they wait for the composition to end.
@@ -698,13 +804,13 @@ pub fn show(
     // Typing that arrives before the shortcut in this frame (or is still
     // queued from an earlier one) is applied first; then the mode switches.
     let reading_key = ui.input_mut(|i| {
-        let (at, _) = keymap.find(&i.events, active, |a| a == Shortcut::ReadingView)?;
+        let (at, _) = keymap.find(&i.events, active, |a| a == Shortcut::ReadingView && format.reading_view())?;
         let edits_first = i.events[..at].iter().any(may_change_text_or_selection);
         crate::shortcuts::remove_press(&mut i.events, at);
         Some(edits_first)
     });
     if let Some(edits_first) = reading_key {
-        if edits_first && !ed.reading {
+        if edits_first && !is_reading(ed) {
             ed.toggle_after_input = true;
         } else {
             // With typing still queued, this only schedules the switch.
@@ -712,11 +818,11 @@ pub fn show(
             scroll_to = ed.jump.take();
         }
     }
-    if !ed.reading && ed.find.open && consume(ui, Modifiers::NONE, Key::Escape) {
+    if !is_reading(ed) && ed.find.open && consume(ui, Modifiers::NONE, Key::Escape) {
         ed.find.open = false;
         ed.focus_body = true;
     }
-    if body_focused && !ed.reading {
+    if body_focused && !is_reading(ed) {
         order_editor_input(ui, &mut ed.deferred_input, keymap);
     }
     // A rename queued behind an edit is replayed through order_editor_input
@@ -725,7 +831,7 @@ pub fn show(
         ed.rename_after_input = true;
     }
     let style = Style::from_ui(ui, settings);
-    if !ed.reading {
+    if !is_reading(ed) {
         // A toolbar command never applies to provisional IME text.
         let mut action = ed.pending.take().filter(|_| !ed.composing);
         if !palette_open && ui.input_mut(|i| keymap.take(i, active, |a| a == Shortcut::FindInNote)).is_some() {
@@ -749,22 +855,8 @@ pub fn show(
                 if let Some(pick) = ed.links.keys(ui) {
                     scroll_to = Some(insert_pick(ui.ctx(), id, note, ed, pick, &mut output));
                 }
-                if action.is_none()
-                    && ui.input(|i| i.key_pressed(Key::Tab))
-                    && markdown::classify(commands::current_line(&note.text, ed.selection.start))
-                        .kind
-                        .list()
-                        .is_some()
-                {
-                    for (modifiers, op) in [
-                        (Modifiers::SHIFT, commands::Lines::Outdent),
-                        (Modifiers::NONE, commands::Lines::Indent),
-                    ] {
-                        if consume(ui, modifiers, Key::Tab) {
-                            action = Some(Action::Lines(op));
-                            break;
-                        }
-                    }
+                if action.is_none() && ui.input(|i| i.key_pressed(Key::Tab)) {
+                    action = tab_action(ui, format, &note.text, &ed.selection);
                 }
                 if ui.input(|i| {
                     i.events.iter().any(|e| {
@@ -773,24 +865,40 @@ pub fn show(
                 } if *modifiers == Modifiers::NONE)
                     })
                 }) {
-                    if let Some(selection) = commands::enter(
-                        &mut note.text, ed.selection.clone(), settings.editor_continue_lists,
-                        |original| checkpoint(ui.ctx(), id, original, &ed.selection),
-                    ) {
+                    let before = |original: &str| checkpoint(ui.ctx(), id, original, &ed.selection);
+                    let selection = ed.selection.clone();
+                    let continue_lists = settings.editor_continue_lists;
+                    let entered = match format {
+                        Format::Markdown => {
+                            // Markdown keeps its own newlines; Windows line endings stay.
+                            let crlf = commands::current_line(&note.text, selection.start).ends_with('\r');
+                            let mut before = Some(before);
+                            let mut edit = |original: &str| {
+                                if let Some(f) = before.take() {
+                                    f(original);
+                                }
+                            };
+                            commands::enter(&mut note.text, selection.clone(), continue_lists, &mut edit)
+                                .or_else(|| crlf.then(|| lines::enter(&mut note.text, selection, false, &mut edit)).flatten())
+                        }
+                        Format::Latex => latex::enter(&mut note.text, selection, continue_lists, before),
+                        _ => lines::enter(&mut note.text, selection, true, before),
+                    };
+                    if let Some(selection) = entered {
                         consume(ui, Modifiers::NONE, Key::Enter);
                         ed.selection = selection;
                         scroll_to = Some(ed.selection.end);
                         output.changed = true;
                     }
                 }
-                if !ed.selection.is_empty() {
+                if !ed.selection.is_empty() && matches!(format, Format::Markdown | Format::Latex) {
                     ui.input_mut(|i| {
                         for event in &mut i.events {
                             if let egui::Event::Paste(url) = event {
                                 if commands::is_web_url(url) {
                                     let selected = &note.text
                                         [commands::byte_range(&note.text, ed.selection.clone())];
-                                    *url = commands::link_markup(selected, url);
+                                    *url = if markdown { commands::link_markup(selected, url) } else { latex::href(selected, url) };
                                 }
                             }
                             if may_change_text_or_selection(event) {
@@ -821,7 +929,7 @@ pub fn show(
         if let Some(action) = action {
             checkpoint(ui.ctx(), id, &note.text, &ed.selection);
             let before = hash_str(&note.text);
-            ed.selection = format_action(action, &mut note.text, ed.selection.clone());
+            ed.selection = format_action(format, action, &mut note.text, ed.selection.clone());
             output.changed |= before != hash_str(&note.text);
             scroll_to = Some(ed.selection.end);
             ed.focus_body = true;
@@ -872,11 +980,12 @@ pub fn show(
     let mut requests: Vec<Request> = Vec::new();
     let mut caret_rect = None;
 
-    let scroll_id = if ed.reading { "reading" } else { "writing" };
+    let reading = is_reading(ed);
+    let scroll_id = if reading { "reading" } else { "writing" };
     let mut scroll = egui::ScrollArea::vertical()
         .id_salt(scroll_id)
         .auto_shrink([false, false]);
-    if std::mem::take(&mut ed.reset_scroll[usize::from(ed.reading)]) || note.text.is_empty() {
+    if std::mem::take(&mut ed.reset_scroll[usize::from(reading)]) || note.text.is_empty() {
         scroll = scroll.vertical_scroll_offset(0.0);
     }
     let link_gen = links.map(|l| l.index.generation());
@@ -896,7 +1005,21 @@ pub fn show(
         ui.vertical_centered(|ui| {
             ui.set_max_width(width);
             ui.with_layout(egui::Layout::top_down(Align::Min), |ui| {
-                if ed.reading {
+                if reading && format == Format::Latex {
+                    ed.focused = false;
+                    ed.links.close();
+                    let key = (note.saved_hash, note.last_edit, note.text.len());
+                    if ed.latex_view.as_ref().is_none_or(|(k, _)| *k != key) {
+                        ed.latex_view = Some((key, latex::Reading::new(&note.text)));
+                    }
+                    if let Some((_, view)) = ed.latex_view.as_ref() {
+                        let jump = scroll_to.map(|at| view.position(&note.text, at));
+                        // A sketch of the page: LaTeX's figures aren't drawn.
+                        output.open_link = markdown::render(ui, &view.markdown, style, jump, ruled, &broken, None).link;
+                    }
+                    return;
+                }
+                if reading {
                     ed.focused = false;
                     ed.links.close();
                     let mut pics = Pictures { cache: &mut ed.images, root, note: &note.rel, look, accent, warn, caret_line: None, out: Vec::new() };
@@ -919,6 +1042,7 @@ pub fn show(
                         ui,
                         b.as_str(),
                         w,
+                        format,
                         style,
                         settings.system_fonts,
                         (needle, ed.find.open.then_some(ed.find.active)),
@@ -927,16 +1051,21 @@ pub fn show(
                         &mut pics,
                     )
                 };
+                let font = if format.monospace() {
+                    egui::FontId::monospace(settings.editor_font_size)
+                } else {
+                    egui::FontId::proportional(settings.editor_font_size)
+                };
                 let rules = ruled.map(|page| (page, paper::reserve(ui)));
                 let r = TextEdit::multiline(&mut note.text)
-                    .hint_text("Write a note…")
+                    .hint_text(format.hint())
                     .id(id)
                     .frame(egui::Frame::NONE)
                     .lock_focus(true)
                     .cursor_at_end(false)
                     .min_size(egui::vec2(0.0, height))
                     .desired_width(width)
-                    .font(egui::FontId::proportional(settings.editor_font_size))
+                    .font(font)
                     .layouter(&mut layouter)
                     .show(ui);
                 if let Some((page, slot)) = rules {
@@ -949,7 +1078,8 @@ pub fn show(
                     let range = cursor.as_sorted_char_range();
                     ed.selection = range.start.0..range.end.0;
                 }
-                match links.filter(|_| settings.link_suggestions && !ed.composing) {
+                // Note links are Markdown's: other formats get no suggestions.
+                match links.filter(|_| settings.link_suggestions && !ed.composing && markdown) {
                     Some(links) if ed.focused => {
                         let rows = settings.link_suggestion_rows.clamp(3, 15) as usize;
                         ed.links.track(&note.text, &ed.selection, response.changed(), links, &note.rel, rows);
@@ -1010,7 +1140,11 @@ pub fn show(
                     {
                         let cursor = r.galley.cursor_from_pos(pos - r.galley_pos).index.0;
                         if ui.input(|i| i.modifiers.command || i.modifiers.ctrl) {
-                            output.open_link = markdown::link_at(&note.text, cursor);
+                            output.open_link = match format {
+                                Format::Markdown => markdown::link_at(&note.text, cursor),
+                                Format::Latex => latex::url_at(&note.text, cursor),
+                                _ => lines::url_at(&note.text, cursor),
+                            };
                             // Command-click on an image opens its file.
                             let image = ed.layout.as_ref().and_then(|c| view::embed_at_char(&c.embeds, cursor));
                             if let (None, Some(e)) = (&output.open_link, image) {
@@ -1019,7 +1153,7 @@ pub fn show(
                                     None => output.open_link = view::link_text(e, &note.text),
                                 }
                             }
-                        } else if let Some(line) = checkbox_at(&note.text, cursor) {
+                        } else if let Some(line) = checkbox_at(&note.text, cursor).filter(|_| markdown) {
                             checkpoint(ui.ctx(), id, &note.text, &ed.selection);
                             output.changed |= commands::toggle_task(&mut note.text, line);
                         }
@@ -1030,7 +1164,7 @@ pub fn show(
         });
     });
     if dragging_files {
-        view::drop_overlay(ui, area, caret_rect.filter(|_| !ed.reading), accent);
+        view::drop_overlay(ui, area, caret_rect.filter(|_| !reading), accent);
     }
     for request in requests {
         match request {
@@ -1042,7 +1176,7 @@ pub fn show(
                 }
             }
             Request::Caret(at) => {
-                if !ed.reading {
+                if !reading {
                     ed.selection = at..at;
                     select(ui.ctx(), id, &ed.selection);
                     ui.memory_mut(|m| m.request_focus(id));
@@ -1109,6 +1243,26 @@ pub(crate) fn pending_relinks(ed: &EditorState) -> &[(Relink, String)] {
     &ed.relinks
 }
 
+/// What Tab does here, taking the key press. In Markdown it indents list
+/// items (and never replaces a selection that spans lines); in other
+/// formats it indents the selected lines or types one level of indentation.
+fn tab_action(ui: &egui::Ui, format: Format, text: &str, selection: &Range<usize>) -> Option<Action> {
+    if format == Format::Markdown {
+        let spans_lines = text[commands::byte_range(text, selection.clone())].contains('\n');
+        let list = markdown::classify(commands::current_line(text, selection.start)).kind.list().is_some();
+        if !list && !spans_lines {
+            return None; // the text field types a tab
+        }
+    }
+    if consume(ui, Modifiers::SHIFT, Key::Tab) {
+        Some(Action::Tool(Tool::Outdent))
+    } else if consume(ui, Modifiers::NONE, Key::Tab) {
+        Some(if format == Format::Markdown { Action::Tool(Tool::Indent) } else { Action::Tab })
+    } else {
+        None
+    }
+}
+
 /// Only the three source characters in the checkbox are click targets.
 fn checkbox_at(text: &str, cursor: usize) -> Option<usize> {
     let byte = commands::byte_at(text, cursor);
@@ -1150,13 +1304,17 @@ mod tests {
 
     impl Harness {
         fn new(text: &str) -> Self {
+            Self::document("Math/Calculus.md", text)
+        }
+
+        fn document(rel: &str, text: &str) -> Self {
             let ctx = Context::default();
             ctx.set_fonts(crate::theme::fonts(false));
             let mut h = Self {
                 ctx,
                 root: std::env::temp_dir().join("magnetite-editor-tests-no-notes"),
                 note: OpenNote {
-                    rel: "Math/Calculus.md".into(),
+                    rel: rel.into(),
                     text: text.into(),
                     saved_hash: hash_str(text),
                     last_edit: None,
@@ -1284,6 +1442,97 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn plain_text_keeps_markdown_looking_text_literal() {
+        let text = "- [ ] milk\n# Not a heading **really**";
+        let mut h = Harness::document("Lists/Shopping.txt", text);
+        assert_eq!(h.editor.format(), Format::Text);
+        // Markdown shortcuts change nothing, and Enter starts no list.
+        h.key(Modifiers::COMMAND, Key::A);
+        for key in [Key::B, Key::I, Key::K] {
+            h.key(Modifiers::COMMAND, key);
+        }
+        h.key(Modifiers::COMMAND | Modifiers::ALT, Key::Num1);
+        assert_eq!(h.note.text, text);
+        jump_to(&mut h.editor, 10);
+        h.frame(vec![], Modifiers::NONE);
+        h.key(Modifiers::NONE, Key::Enter);
+        assert_eq!(h.note.text, "- [ ] milk\n\n# Not a heading **really**");
+        // A pasted address replaces the selection as it is.
+        h.key(Modifiers::COMMAND, Key::A);
+        h.frame(vec![Event::Paste("https://example.test".into())], Modifiers::NONE);
+        assert_eq!(h.note.text, "https://example.test");
+        // No reading view, and the text is laid out in one plain style.
+        h.key(Modifiers::COMMAND | Modifiers::SHIFT, Key::P);
+        assert!(!is_reading(&h.editor));
+        h.frame(vec![], Modifiers::NONE);
+        assert_eq!(h.editor.layout.as_ref().expect("layout").galley.job.sections.len(), 1);
+    }
+
+    #[test]
+    fn markdown_in_plain_text_follows_the_setting() {
+        let mut h = Harness::document("Shopping.txt", "milk");
+        h.settings.markdown_in_text = true;
+        h.key(Modifiers::COMMAND, Key::A);
+        h.key(Modifiers::COMMAND, Key::B);
+        assert_eq!(h.note.text, "**milk**");
+        assert_eq!(h.editor.format(), Format::Markdown);
+        h.key(Modifiers::COMMAND | Modifiers::SHIFT, Key::P);
+        assert!(is_reading(&h.editor));
+    }
+
+    #[test]
+    fn code_keeps_indentation_and_comments_in_its_own_syntax() {
+        let mut h = Harness::document("CS/fib.py", "def f():\n    return 1");
+        h.key(Modifiers::NONE, Key::Enter);
+        h.frame(vec![Event::Text("x".into())], Modifiers::NONE);
+        assert_eq!(h.note.text, "def f():\n    return 1\n    x");
+        h.key(Modifiers::COMMAND, Key::Slash);
+        assert_eq!(h.note.text, "def f():\n    return 1\n    # x");
+        h.key(Modifiers::COMMAND, Key::A);
+        h.key(Modifiers::NONE, Key::Tab);
+        assert_eq!(h.note.text, "    def f():\n        return 1\n        # x");
+        h.key(Modifiers::SHIFT, Key::Tab);
+        assert_eq!(h.note.text, "def f():\n    return 1\n    # x");
+        // Tab with no selection types the language's indentation.
+        jump_to(&mut h.editor, 0);
+        h.frame(vec![], Modifiers::NONE);
+        h.key(Modifiers::NONE, Key::Tab);
+        assert!(h.note.text.starts_with("    def"));
+        // A Windows line ending stays one, also when Enter replaces a selection.
+        let mut crlf = Harness::document("a.json", "{\r\n  \"a\": 1");
+        crlf.key(Modifiers::NONE, Key::Enter);
+        assert_eq!(crlf.note.text, "{\r\n  \"a\": 1\r\n  ");
+        let mut list = Harness::document("List.txt", "alpha\r\nbeta\r\n");
+        list.key(Modifiers::COMMAND, Key::A);
+        list.key(Modifiers::NONE, Key::Enter);
+        assert_eq!(list.note.text, "\r\n");
+    }
+
+    #[test]
+    fn latex_tools_write_latex() {
+        let mut h = Harness::document("Essay.tex", "word");
+        h.key(Modifiers::COMMAND, Key::A);
+        h.key(Modifiers::COMMAND, Key::B);
+        assert_eq!(h.note.text, "\\textbf{word}");
+        h.key(Modifiers::COMMAND | Modifiers::ALT, Key::Num1);
+        assert_eq!(h.note.text, "\\section{\\textbf{word}}");
+        h.key(Modifiers::COMMAND | Modifiers::SHIFT, Key::Num7);
+        assert_eq!(h.note.text, "\\begin{enumerate}\n  \\item \\section{\\textbf{word}}\n\\end{enumerate}");
+        h.key(Modifiers::NONE, Key::Enter);
+        assert!(h.note.text.contains("\\section{\\textbf{word}}\n  \\item \n"));
+        // The reading view shows the page, without changing the source.
+        let source = h.note.text.clone();
+        h.key(Modifiers::COMMAND | Modifiers::SHIFT, Key::P);
+        assert!(is_reading(&h.editor));
+        h.frame(vec![], Modifiers::NONE);
+        let (_, view) = h.editor.latex_view.as_ref().expect("reading view");
+        assert!(view.markdown.starts_with("1. ## **word**") || view.markdown.contains("**word**"), "{}", view.markdown);
+        assert_eq!(h.note.text, source);
+        h.key(Modifiers::COMMAND | Modifiers::SHIFT, Key::P);
+        assert!(!is_reading(&h.editor));
     }
 
     #[test]
@@ -1766,6 +2015,42 @@ mod tests {
         assert_eq!(h.left.iter().filter_map(|f| f.path.clone()).collect::<Vec<_>>(), [PathBuf::from("/a/cal.ics")]);
         // Nothing is inserted until a copy finishes.
         assert_eq!(h.note.text, "x");
+    }
+
+    #[test]
+    fn pictures_show_and_go_in_only_where_the_text_is_markdown() {
+        let root = std::env::temp_dir().join(format!("magnetite-editor-formats-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("Plan.assets")).unwrap();
+        image::RgbaImage::from_pixel(120, 60, image::Rgba([9, 9, 9, 255])).save(root.join("Plan.assets/wide.png")).unwrap();
+        let mut h = Harness::new("![w](Plan.assets/wide.png)\nAfter");
+        h.root = root.clone();
+        h.note.rel = "Plan.txt".into();
+        let file = |p: &str| egui::DroppedFile { path: Some(PathBuf::from(p)), ..Default::default() };
+        let settle = |h: &mut Harness| {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while placed_image_sizes(&h.editor).first() != Some(&egui::vec2(120.0, 60.0)) && Instant::now() < deadline {
+                h.frame(vec![], Modifiers::NONE);
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        };
+        // Plain text: the link is text, and a drop has no place to go (it is
+        // still taken, so the note page can say why).
+        h.frame_dropping(vec![], Modifiers::NONE, vec![file("/a/one.png")]);
+        assert_eq!(h.out.dropped, [PathBuf::from("/a/one.png")]);
+        assert!(h.out.drop_mark.is_none());
+        for _ in 0..20 {
+            h.frame(vec![], Modifiers::NONE);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(placed_image_sizes(&h.editor).is_empty());
+        // Edited as Markdown, the same file shows its picture and takes drops.
+        h.settings.markdown_in_text = true;
+        h.frame_dropping(vec![], Modifiers::NONE, vec![file("/a/one.png")]);
+        assert!(h.out.drop_mark.is_some());
+        settle(&mut h);
+        assert_eq!(placed_image_sizes(&h.editor).first(), Some(&egui::vec2(120.0, 60.0)));
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

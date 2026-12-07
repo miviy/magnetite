@@ -1,7 +1,11 @@
-//! Markdown notes: file store, editor, and notes UI.
+//! Notes: Markdown notes and other text documents, their file store,
+//! editor and UI.
 pub mod editor;
+pub mod format;
 pub mod history;
 pub mod images;
+mod latex;
+mod lines;
 pub mod links;
 pub mod markdown;
 mod paper;

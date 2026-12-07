@@ -247,16 +247,16 @@ pub(crate) fn outline(text: &str) -> Vec<(u8, String, usize)> {
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct Style {
-    size: f32,
-    text: Color32,
-    weak: Color32,
-    accent: Color32,
-    link: Color32,
+    pub(crate) size: f32,
+    pub(crate) text: Color32,
+    pub(crate) weak: Color32,
+    pub(crate) accent: Color32,
+    pub(crate) link: Color32,
     /// Links that lead nowhere (a missing note or heading).
-    broken: Color32,
-    code_bg: Color32,
-    highlight: Color32,
-    find: Color32,
+    pub(crate) broken: Color32,
+    pub(crate) code_bg: Color32,
+    pub(crate) highlight: Color32,
+    pub(crate) find: Color32,
 }
 
 impl Style {
@@ -343,7 +343,7 @@ impl Lookahead {
 }
 
 /// Index matched punctuation once per line when a link is encountered.
-fn pairs(text: &str, open: u8, close: u8) -> HashMap<usize, usize> {
+pub(crate) fn pairs(text: &str, open: u8, close: u8) -> HashMap<usize, usize> {
     let mut stack = Vec::new();
     let mut pairs = HashMap::new();
     let mut bytes = text.bytes().enumerate().peekable();
@@ -712,6 +712,58 @@ pub(crate) fn matches(text: &str, needle: &str) -> Vec<Range<usize>> {
         .collect()
 }
 
+/// Appends spans of source text to a layout job, marking find matches.
+/// Each span continues exactly where the previous one ended, so positions
+/// in the job are positions in the source.
+pub(crate) struct Paint {
+    hits: Vec<Range<usize>>,
+    next: usize,
+    active: Option<Range<usize>>,
+    find: Color32,
+    underline: Color32,
+}
+
+impl Paint {
+    pub(crate) fn new(text: &str, found: &[Range<usize>], active: Option<usize>, style: &Style) -> Self {
+        // TextEdit can call its layouter again with a freshly edited buffer
+        // during the same frame, before the find panel recomputes its ranges.
+        let valid = |r: &Range<usize>| r.start < r.end && text.get(r.clone()).is_some();
+        Self {
+            hits: found.iter().filter(|r| valid(r)).cloned().collect(),
+            next: 0,
+            active: active.and_then(|i| found.get(i)).filter(|r| valid(r)).cloned(),
+            find: style.find,
+            underline: style.text,
+        }
+    }
+
+    pub(crate) fn append(&mut self, job: &mut LayoutJob, text: &str, format: &TextFormat) {
+        let base = job.text.len();
+        let end = base + text.len();
+        let mut start = base;
+        while start < end {
+            while self.hits.get(self.next).is_some_and(|r| r.end <= start) {
+                self.next += 1;
+            }
+            let hit = self.hits.get(self.next);
+            let in_match = hit.is_some_and(|r| r.start <= start && start < r.end);
+            let stop = hit.map_or(end, |r| end.min(if in_match { r.end } else { r.start }));
+            let mut f = format.clone();
+            if in_match {
+                f.background = self.find;
+                if hit == self.active.as_ref() {
+                    f.underline = Stroke::new(2.0, self.underline);
+                }
+            }
+            job.append(&text[start - base..stop - base], 0.0, f);
+            start = stop;
+        }
+    }
+}
+
+/// [`highlight_with`] marking no link as broken (the editor and previews go
+/// through `Format::highlight`).
+#[cfg(test)]
 pub(crate) fn highlight(
     text: &str,
     style: Style,
@@ -732,15 +784,8 @@ pub(crate) fn highlight_with(
 ) -> LayoutJob {
     let mut job = LayoutJob::default();
     job.text.reserve(text.len());
-    // TextEdit can call its layouter again with a freshly edited buffer during
-    // the same frame, before the find panel recomputes its byte ranges.
-    let mut hits = found
-        .iter()
-        .filter(|r| r.start < r.end && text.get((*r).clone()).is_some())
-        .peekable();
-    let active_range = active.and_then(|index| found.get(index));
+    let mut paint = Paint::new(text, found, active, &style);
     let mut append = |span: Span<'_>, block: Block, accent: bool| {
-        let base = job.text.len();
         let mut format = style.format(block, span);
         if let Ink::Link(dest) = span.ink {
             if broken(dest) {
@@ -748,26 +793,10 @@ pub(crate) fn highlight_with(
                 format.underline = Stroke::new(1.0, style.broken);
             }
         }
-        let mut start = base;
-        let end = base + span.text.len();
-        while start < end {
-            while hits.next_if(|r| r.end <= start).is_some() {}
-            let hit = hits.peek().copied();
-            let in_match = hit.is_some_and(|r| r.start <= start && start < r.end);
-            let next = hit.map_or(end, |r| end.min(if in_match { r.end } else { r.start }));
-            let mut f = format.clone();
-            if in_match {
-                f.background = style.find;
-                if hit == active_range {
-                    f.underline = Stroke::new(2.0, style.text);
-                }
-            }
-            if accent {
-                f.color = style.accent;
-            }
-            job.append(&span.text[start - base..next - base], 0.0, f);
-            start = next;
+        if accent {
+            format.color = style.accent;
         }
+        paint.append(&mut job, span.text, &format);
     };
     let mut fence = None;
     for line in text.split_inclusive('\n') {

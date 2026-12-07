@@ -659,7 +659,7 @@ pub struct Settings {
     /// Order and visibility of the sidebar items of each section.
     pub task_sidebar: crate::customize::SidebarLayout,
     pub note_sidebar: crate::customize::SidebarLayout,
-    /// Tools on the notes formatting toolbar, in order (ids from `customize::Tool`).
+    /// Tools on the Markdown toolbar, in order (ids from `customize::Tool`).
     pub note_toolbar: Vec<String>,
     /// Where images dropped into a note are kept.
     pub image_storage: ImageStorage,
@@ -671,9 +671,25 @@ pub struct Settings {
     pub image_width: u8,
     /// Tallest an image is shown, in points.
     pub image_max_height: f32,
+    /// Toolbars of the other document kinds, by `format::Kind` id. A kind
+    /// that isn't listed has its default tools.
+    pub format_toolbars: std::collections::BTreeMap<String, Vec<String>>,
+    /// The kind new notes are written in (a `format::Kind` id).
+    pub note_format: String,
+    /// Edit plain text files with the Markdown tools, styling and reading view.
+    pub markdown_in_text: bool,
     /// Keyboard shortcuts that differ from the defaults: action id → key names
     /// (see `shortcuts`). An empty list turns an action's shortcut off.
     pub shortcuts: std::collections::BTreeMap<String, Vec<String>>,
+}
+
+impl Settings {
+    /// The kind new notes are written in. An unknown saved value means Markdown.
+    pub fn note_kind(&self) -> crate::notes::format::Kind {
+        crate::notes::format::Kind::from_id(&self.note_format)
+            .filter(|k| crate::notes::format::Kind::NOTES.contains(k))
+            .unwrap_or(crate::notes::format::Kind::Markdown)
+    }
 }
 
 impl Default for Settings {
@@ -734,6 +750,9 @@ impl Default for Settings {
             image_display: ImageDisplay::Inline,
             image_width: 100,
             image_max_height: 480.0,
+            format_toolbars: Default::default(),
+            note_format: crate::notes::format::Kind::Markdown.id().to_owned(),
+            markdown_in_text: false,
             shortcuts: Default::default(),
         }
     }

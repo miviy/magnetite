@@ -7,6 +7,7 @@ use crate::model::{
     CalendarView, ImageDisplay, ImageStorage, Settings, Smart, SortBy, ThemeChoice, ViewMode, CALENDAR_HOUR_HEIGHT, IMAGE_MAX_HEIGHT, IMAGE_WIDTH_PCT,
     LIST_COLORS, MAX_REMINDER_SNOOZE_MIN,
 };
+use crate::notes::format::Kind;
 use crate::theme;
 use eframe::egui::{self, Response, RichText, Ui};
 
@@ -265,6 +266,31 @@ pub(super) fn tasks(ui: &mut Ui, s: &mut Settings, d: &Settings) {
 }
 
 pub(super) fn notes(ui: &mut Ui, s: &mut Settings, d: &Settings) {
+    group(ui, "Documents", |ui| {
+        row(ui, "New notes", &mut s.note_format, d.note_format.clone(), |ui, v| {
+            let current = Kind::from_id(v).filter(|k| Kind::NOTES.contains(k)).unwrap_or(Kind::Markdown);
+            egui::ComboBox::from_id_salt("note_format")
+                .selected_text(current.label())
+                .show_ui(ui, |ui| {
+                    for kind in Kind::NOTES {
+                        if ui.selectable_label(kind == current, kind.label()).clicked() {
+                            *v = kind.id().to_owned();
+                        }
+                    }
+                })
+                .response
+                .on_hover_text(
+                    "The format of new notes, notes made from links and, in Markdown or plain text, daily notes \
+                     and templates. Any other kind is a click away in the + menu.",
+                )
+        });
+        row(ui, "Markdown in plain text", &mut s.markdown_in_text, d.markdown_in_text, |ui, v| {
+            let text = if *v { "On" } else { "Off" };
+            ui.checkbox(v, text).on_hover_text(
+                "Edit .txt files with the Markdown tools, styling, outline and reading view. The files stay plain text.",
+            )
+        });
+    });
     group(ui, "Note editor", |ui| {
         row(ui, "Font size", &mut s.editor_font_size, d.editor_font_size, |ui, v| {
             number(ui, v, 8.0..=40.0, " pt", 0.2)
@@ -340,18 +366,41 @@ fn images(ui: &mut Ui, s: &mut Settings, d: &Settings) {
     });
 }
 
-/// Which formatting tools the toolbar shows, and in which order. Chosen tools
-/// come first; tools that don't fit the window move into its + menu.
+/// Which formatting tools the toolbar shows for each kind of document, and
+/// in which order. Chosen tools come first; tools that don't fit the window
+/// move into its + menu.
 fn toolbar_tools(ui: &mut Ui, s: &mut Settings, d: &Settings) {
     ui.add_space(8.0);
     ui.label(RichText::new("Toolbar tools").font(theme::bold(15.0)));
-    ui.label(RichText::new("Tools that don't fit the window move into the toolbar's + menu.").small().color(ui.visuals().weak_text_color()));
-    ui.add_space(4.0);
-    let chosen = customize::tools(&s.note_toolbar);
+    ui.label(
+        RichText::new("Each kind of document has the tools of its own syntax. Tools that don't fit the window move into the toolbar's + menu.")
+            .small()
+            .color(ui.visuals().weak_text_color()),
+    );
+    ui.add_space(6.0);
+    let id = egui::Id::new("settings.toolbar_kind");
+    let mut kind = ui.data(|m| m.get_temp::<Kind>(id)).unwrap_or(Kind::Markdown);
+    let options: Vec<(Kind, &str, String)> =
+        Kind::ALL.iter().map(|k| (*k, k.label(), format!("The toolbar of {} documents", k.label()))).collect();
+    if crate::widgets::segmented(ui, &mut kind, &options, false) {
+        ui.data_mut(|m| m.insert_temp(id, kind));
+    }
+    ui.add_space(6.0);
+    if kind == Kind::Text && s.markdown_in_text {
+        ui.label(
+            RichText::new("Plain text files use the Markdown tools while Markdown in plain text is on.")
+                .small()
+                .color(ui.visuals().weak_text_color()),
+        );
+        ui.add_space(4.0);
+    }
+    let chosen = customize::toolbar(s, kind);
     let mut rows: Vec<(Tool, bool)> = chosen.iter().map(|t| (*t, true)).collect();
-    rows.extend(Tool::ALL.iter().filter(|t| !chosen.contains(t)).map(|t| (*t, false)));
-    let paint = |ui: &Ui, c: egui::Pos2, tool: Tool, color: egui::Color32| crate::notes::editor::paint_tool_icon(ui, c, tool, color);
-    if let Some(edit) = order_list(ui, "tools", &rows, chosen.len(), paint) {
+    rows.extend(kind.tools().iter().filter(|t| !chosen.contains(t)).map(|t| (*t, false)));
+    let example = kind.example();
+    let paint = |ui: &Ui, c: egui::Pos2, tool: Tool, color: egui::Color32| crate::notes::editor::paint_tool_icon(ui, c, tool, example, color);
+    let label = |tool: Tool| example.tool_label(tool);
+    if let Some(edit) = order_list(ui, kind.id(), &rows, chosen.len(), label, paint) {
         apply_edit(&mut rows, edit);
         // A newly chosen tool joins the end of the chosen ones; an unchosen one leaves them.
         let mut tools: Vec<Tool> = rows.iter().filter(|(_, on)| *on).map(|(t, _)| *t).collect();
@@ -363,10 +412,22 @@ fn toolbar_tools(ui: &mut Ui, s: &mut Settings, d: &Settings) {
                 tools.insert(pos, tool);
             }
         }
-        s.note_toolbar = tools.iter().map(|t| t.id().to_owned()).collect();
+        let ids: Vec<String> = tools.iter().map(|t| t.id().to_owned()).collect();
+        if kind == Kind::Markdown {
+            s.note_toolbar = ids;
+        } else if tools == kind.default_tools() {
+            s.format_toolbars.remove(kind.id());
+        } else {
+            s.format_toolbars.insert(kind.id().to_owned(), ids);
+        }
     }
-    if ui.add_enabled(s.note_toolbar != d.note_toolbar, egui::Button::new("Restore default tools")).clicked() {
-        s.note_toolbar.clone_from(&d.note_toolbar);
+    let changed = customize::toolbar(s, kind) != customize::toolbar(d, kind);
+    if ui.add_enabled(changed, egui::Button::new(format!("Restore the {} tools", kind.label()))).clicked() {
+        if kind == Kind::Markdown {
+            s.note_toolbar.clone_from(&d.note_toolbar);
+        } else {
+            s.format_toolbars.remove(kind.id());
+        }
     }
 }
 
@@ -405,7 +466,7 @@ fn layout_group<T: LayoutItem>(ui: &mut Ui, title: &str, layout: &mut SidebarLay
     let mut rows = layout.items::<T>();
     let paint = |ui: &Ui, c: egui::Pos2, item: T, color: egui::Color32| icons::paint(ui.painter(), c, icon(item), color);
     let len = rows.len();
-    if let Some(edit) = order_list(ui, title, &rows, len, paint) {
+    if let Some(edit) = order_list(ui, title, &rows, len, |item: T| item.label(), paint) {
         apply_edit(&mut rows, edit);
         *layout = SidebarLayout::from_items(&rows);
     }
@@ -438,6 +499,7 @@ fn order_list<T: LayoutItem>(
     salt: &str,
     rows: &[(T, bool)],
     movable: usize,
+    name_of: impl Fn(T) -> &'static str,
     paint: impl Fn(&Ui, egui::Pos2, T, egui::Color32),
 ) -> Option<ListEdit> {
     let mut edit = None;
@@ -452,7 +514,7 @@ fn order_list<T: LayoutItem>(
                 let (rect, _) = ui.allocate_exact_size(egui::vec2(20.0, 20.0), egui::Sense::hover());
                 let color = if *shown { ui.visuals().text_color() } else { ui.visuals().weak_text_color() };
                 paint(ui, rect.center(), *item, color);
-                let name = RichText::new(item.label()).color(color);
+                let name = RichText::new(name_of(*item)).color(color);
                 let label = ui.add(egui::Label::new(name).sense(egui::Sense::click()));
                 let check = check.labelled_by(label.id);
                 if check.changed() || label.clicked() {
@@ -461,8 +523,8 @@ fn order_list<T: LayoutItem>(
                 if i < movable {
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         let muted = ui.visuals().weak_text_color();
-                        let down = ui.add_enabled_ui(i + 1 < movable, |ui| icons::small_button(ui, Icon::ArrowDown, muted, &format!("Move {} down", item.label()))).inner;
-                        let up = ui.add_enabled_ui(i > 0, |ui| icons::small_button(ui, Icon::ArrowUp, muted, &format!("Move {} up", item.label()))).inner;
+                        let down = ui.add_enabled_ui(i + 1 < movable, |ui| icons::small_button(ui, Icon::ArrowDown, muted, &format!("Move {} down", name_of(*item)))).inner;
+                        let up = ui.add_enabled_ui(i > 0, |ui| icons::small_button(ui, Icon::ArrowUp, muted, &format!("Move {} up", name_of(*item)))).inner;
                         if down.clicked() {
                             edit = Some(ListEdit::Down(i));
                         }

@@ -8,6 +8,7 @@
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 
+use crate::notes::format::{split_ext, Format};
 use crate::notes::markdown::{self, ImageRef};
 use crate::notes::store::parent_rel;
 
@@ -437,16 +438,20 @@ fn rewrite_one(text: &str, r: &ImageRef, mv: &Move<'_>) -> Option<Edit> {
 }
 
 /// The folder (relative to the notes root) that holds a note's own images:
-/// `Lectures/Week 1.assets` for `Lectures/Week 1.md`. `None` for non-notes.
+/// `Lectures/Week 1.assets` for `Lectures/Week 1.md`. `None` for any other
+/// file (see [`assets_owner`]).
 pub fn assets_rel(note_rel: &str) -> Option<String> {
-    let file = note_rel.rsplit('/').next()?;
-    let cut = file.len().checked_sub(3).filter(|&i| i > 0 && file.is_char_boundary(i))?;
-    if !file[cut..].eq_ignore_ascii_case(".md") {
-        return None;
-    }
-    let dir = format!("{}{ASSETS_SUFFIX}", &file[..cut]);
+    let stem = assets_owner(note_rel.rsplit('/').next()?)?;
+    let dir = format!("{stem}{ASSETS_SUFFIX}");
     let parent = parent_rel(note_rel);
     Some(if parent.is_empty() { dir } else { format!("{parent}/{dir}") })
+}
+
+/// The stem of a file name that has an image folder beside it: `Week 1`
+/// for `Week 1.md`. Only `.md` notes have one: a `Week 1.markdown` beside
+/// it would claim the same folder, and other formats never hold pictures.
+pub fn assets_owner(file: &str) -> Option<&str> {
+    split_ext(file).filter(|(_, ext)| ext.eq_ignore_ascii_case(Format::Markdown.ext())).map(|(stem, _)| stem)
 }
 
 /// Suffix of a note's own image folder.
@@ -597,5 +602,9 @@ mod tests {
         assert_eq!(assets_rel("Top.MD").as_deref(), Some("Top.assets"));
         assert_eq!(assets_rel("Folder"), None);
         assert_eq!(assets_rel(".md"), None);
+        // Other formats, and other Markdown extensions, have no image folder.
+        for other in ["Notes.txt", "Notes.tex", "fib.py", "Notes.markdown", "Notes.md.txt"] {
+            assert_eq!(assets_rel(other), None, "{other}");
+        }
     }
 }

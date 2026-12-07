@@ -323,8 +323,9 @@ pub(super) fn create_linked(st: &mut AppState, dest: &str) {
         Some(f) => f,
         None => return,
     };
+    let ext = new_link_ext(st, &target);
     links_before(st);
-    match st.notes.create_note(&folder, &name, "") {
+    match st.notes.create_file(&folder, &name, &ext, "") {
         Ok(rel) => {
             if st.store.auto_note_names.remove(crate::notes::path_key(&rel).as_ref()).is_some() {
                 st.store.dirty = true;
@@ -606,8 +607,8 @@ mod tests {
         let root = std::env::temp_dir().join(format!("magnetite-links-drop-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         let mut st = AppState::new(Storage::new(root.clone()));
-        st.notes.create_note("", "Vectors", "# Vectors\n").unwrap();
-        st.notes.create_note("", "Lab", "").unwrap();
+        st.notes.create_note("", "Vectors", Format::Markdown, "# Vectors\n").unwrap();
+        st.notes.create_note("", "Lab", Format::Markdown, "").unwrap();
         assert!(st.open_note("Lab.md"));
         let text = "See [[Vectors]].\nMiddle\nAlso [[Vectors]].\n";
         edit(&mut st, text);
@@ -636,10 +637,10 @@ mod tests {
         let mut st = AppState::new(Storage::new(root.clone()));
         let math = st.notes.create_dir("", "Math").unwrap();
         let physics = st.notes.create_dir("", "Physics").unwrap();
-        st.notes.create_note(&math, "Vectors", "# Vectors\n\n## Dot product\nA · B\n").unwrap();
+        st.notes.create_note(&math, "Vectors", crate::notes::format::Format::Markdown, "# Vectors\n\n## Dot product\nA · B\n").unwrap();
 
         // Lecture 1 is named from its first line and links to Vectors.
-        let lecture = new_note(&mut st, Some(&physics), NewName::FirstLine(UNTITLED), "", Caret::Start).unwrap();
+        let lecture = new_note(&mut st, Some(&physics), NewName::FirstLine(UNTITLED), crate::notes::format::Format::Markdown, "", Caret::Start).unwrap();
         links_before(&mut st);
         let mut found = Vec::new();
         st.notes_ui.links.suggest(&st.notes, "vec", &lecture, "", 8, &mut found);
@@ -709,15 +710,15 @@ mod tests {
         let mut st = AppState::new(Storage::new(root.clone()));
         let math = st.notes.create_dir("", "Math").unwrap();
         let physics = st.notes.create_dir("", "Physics").unwrap();
-        st.notes.create_note(&math, "Matrices", "").unwrap();
-        st.notes.create_note(&physics, "Lab", "Uses [[Matrices]].").unwrap();
+        st.notes.create_note(&math, "Matrices", crate::notes::format::Format::Markdown, "").unwrap();
+        st.notes.create_note(&physics, "Lab", crate::notes::format::Format::Markdown, "Uses [[Matrices]].").unwrap();
         // A note that isn't UTF-8 can't be rewritten safely.
         let odd = st.notes.abs("Physics/Odd.md").unwrap();
         std::fs::write(&odd, b"See [[Matrices]] \xff\n").unwrap();
         st.notes.scan();
 
         // Physics gets its own "Matrices": the name would now find it first.
-        new_note(&mut st, Some(&physics), NewName::Fixed("Matrices"), "", Caret::Start).unwrap();
+        new_note(&mut st, Some(&physics), NewName::Fixed("Matrices"), crate::notes::format::Format::Markdown, "", Caret::Start).unwrap();
         assert_eq!(st.notes.read("Physics/Lab.md").unwrap(), "Uses [[Math/Matrices]].");
         let problems = &st.notes_ui.link_problems;
         assert_eq!(problems.len(), 1);
@@ -752,12 +753,12 @@ mod tests {
         let mut st = AppState::new(Storage::new(root.clone()));
         let math = st.notes.create_dir("", "Math").unwrap();
         let physics = st.notes.create_dir("", "Physics").unwrap();
-        st.notes.create_note(&math, "B", "").unwrap();
-        new_note(&mut st, Some(&physics), NewName::FirstLine(UNTITLED), "", Caret::Start).unwrap();
+        st.notes.create_note(&math, "B", crate::notes::format::Format::Markdown, "").unwrap();
+        new_note(&mut st, Some(&physics), NewName::FirstLine(UNTITLED), crate::notes::format::Format::Markdown, "", Caret::Start).unwrap();
         edit(&mut st, "Alpha\nSee [[B]].");
         assert!(st.save_all());
         assert_eq!(open_rel(&st), "Physics/Alpha.md");
-        new_note(&mut st, Some(&physics), NewName::FirstLine(UNTITLED), "", Caret::Start).unwrap();
+        new_note(&mut st, Some(&physics), NewName::FirstLine(UNTITLED), crate::notes::format::Format::Markdown, "", Caret::Start).unwrap();
         edit(&mut st, "Gamma\nAfter [[Alpha]].");
         assert!(st.save_all());
         assert_eq!(open_rel(&st), "Physics/Gamma.md");
@@ -787,7 +788,7 @@ mod tests {
         let mut st = AppState::new(Storage::new(root.clone()));
         let math = st.notes.create_dir("", "Math").unwrap();
         st.notes.create_dir("", "Physics").unwrap();
-        st.notes.create_note(&math, "A", "").unwrap();
+        st.notes.create_note(&math, "A", crate::notes::format::Format::Markdown, "").unwrap();
         let lab = st.notes.abs("Physics/Lab.md").unwrap();
         std::fs::write(&lab, b"See [[A]] \xff\n").unwrap();
         st.notes.scan();
@@ -818,8 +819,8 @@ mod tests {
         for (parent, name) in [("", "Topics"), ("", "Other"), ("Other", "Topics"), ("", "Class"), ("", "Lab")] {
             st.notes.create_dir(parent, name).unwrap();
         }
-        st.notes.create_note("Class", "Index", "See [[Topics]], [[Topics/]] and [all](Topics/).").unwrap();
-        st.notes.create_note("Lab", "Index", "See [[Topics]].").unwrap();
+        st.notes.create_note("Class", "Index", crate::notes::format::Format::Markdown, "See [[Topics]], [[Topics/]] and [all](Topics/).").unwrap();
+        st.notes.create_note("Lab", "Index", crate::notes::format::Format::Markdown, "See [[Topics]].").unwrap();
 
         move_item(&mut st, "Other/Topics", "Class");
         assert!(st.notes.exists("Class/Topics"));
@@ -841,9 +842,9 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
         let mut st = AppState::new(Storage::new(root.clone()));
         let dir = st.notes.create_dir("", "Notes").unwrap();
-        let report = st.notes.create_note(&dir, "Report.pdf", "").unwrap();
+        let report = st.notes.create_note(&dir, "Report.pdf", crate::notes::format::Format::Markdown, "").unwrap();
         assert_eq!(report, "Notes/Report.pdf.md");
-        st.notes.create_note(&dir, "Index", "See [[Report.pdf]] and [[photo.png]].").unwrap();
+        st.notes.create_note(&dir, "Index", crate::notes::format::Format::Markdown, "See [[Report.pdf]] and [[photo.png]].").unwrap();
         std::fs::write(st.notes.abs("Notes/photo.png").unwrap(), b"png").unwrap();
         st.notes.scan();
         links_before(&mut st);

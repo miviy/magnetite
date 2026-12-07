@@ -1,18 +1,22 @@
-//! Markdown notes on disk.
+//! Notes and other documents on disk.
 //!
-//! Notes are plain `.md` files in a folder tree under `<data>/notes`:
+//! Notes are ordinary files in a folder tree under `<data>/notes`: Markdown
+//! notes beside plain text, LaTeX, code and data files (see [`Format`]).
 //!
 //! ```text
 //! notes/
 //!   CS 101/                  <- notebook (e.g. a class)
 //!     Lectures/              <- optional section (any depth up to MAX_DEPTH)
 //!       2026-11-20 Recursion.md
+//!       fib.py
 //!     Syllabus.md
+//!     Reading list.txt
 //!   .trash/                  <- deleted notes, restorable
 //! ```
 //!
 //! Only names and metadata are kept in memory; a note's text is loaded when
-//! it is opened and dropped when another note is opened.
+//! it is opened and dropped when another note is opened. A document keeps
+//! its extension through every rename, move, trash and restore.
 
 use std::collections::HashSet;
 use std::fs;
@@ -20,23 +24,46 @@ use std::io;
 use std::path::{Component, Path, PathBuf};
 use std::time::{Instant, SystemTime};
 
+use super::format::{self, split_ext, Format};
+use super::images::links::assets_owner;
 use crate::storage::{atomic_create, atomic_write, rename_no_replace};
 
 pub const TRASH_DIR: &str = ".trash";
 pub const MAX_DEPTH: usize = 6;
-pub const NOTE_EXT: &str = "md";
+/// Documents larger than this open elsewhere: laying out so much text would
+/// make typing slow and take a lot of memory. Search skips them too.
+pub const MAX_EDIT_BYTES: u64 = 2 * 1024 * 1024;
 
 /// One entry of the flattened notes tree (directory or note).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct NoteEntry {
     /// Path relative to the notes root, `/`-separated, e.g. `CS 101/Lectures/Intro.md`.
     pub rel: String,
-    /// Display name (file stem for notes, folder name for directories).
+    /// Display name (file name without its extension for notes, folder name for directories).
     pub name: String,
     pub is_dir: bool,
     /// 0 = notebook (top-level folder) or top-level note.
     pub depth: usize,
     pub modified: Option<SystemTime>,
+    /// `None` for folders.
+    pub format: Option<Format>,
+    /// File size in bytes (0 for folders).
+    pub len: u64,
+}
+
+impl NoteEntry {
+    /// The extension shown after the name: every document's but a Markdown note's.
+    pub fn shown_ext(&self) -> Option<&str> {
+        self.format.filter(|f| *f != Format::Markdown).and_then(|_| format::ext_of(&self.rel))
+    }
+
+    /// The name as shown in lists: `Shopping.txt`, but `Intro` for `Intro.md`.
+    pub fn label(&self) -> std::borrow::Cow<'_, str> {
+        match self.shown_ext() {
+            Some(ext) => format!("{}.{ext}", self.name).into(),
+            None => self.name.as_str().into(),
+        }
+    }
 }
 
 
@@ -87,9 +114,13 @@ impl OpenNote {
     pub fn is_dirty(&self) -> bool {
         hash_str(&self.text) != self.saved_hash
     }
+    /// The file name without its extension.
     pub fn title(&self) -> &str {
-        let file = self.rel.rsplit('/').next().unwrap_or(&self.rel);
-        file.strip_suffix(".md").unwrap_or(file)
+        format::stem(&self.rel)
+    }
+    /// The format its extension names.
+    pub fn format(&self) -> Format {
+        Format::of(&self.rel).unwrap_or_default()
     }
 }
 
@@ -213,11 +244,20 @@ impl NoteStore {
         Ok(rel)
     }
 
-    /// Create a note with initial content. Returns its rel path. The name is
-    /// made unique by appending " 2", " 3", … if needed.
-    pub fn create_note(&mut self, parent: &str, title: &str, content: &str) -> io::Result<String> {
+    /// Create a document with initial content. Returns its rel path. The
+    /// name is made unique by appending " 2", " 3", … if needed.
+    pub fn create_note(&mut self, parent: &str, title: &str, format: Format, content: &str) -> io::Result<String> {
+        self.create_file(parent, title, format.ext(), content)
+    }
+
+    /// Create a document with extension `ext` as written (`yml`, not the
+    /// format's usual `yaml`), which must be a document's.
+    pub fn create_file(&mut self, parent: &str, title: &str, ext: &str, content: &str) -> io::Result<String> {
+        if Format::from_ext(ext).is_none() {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, format!("\u{201c}.{ext}\u{201d} files aren't documents")));
+        }
         let name = sanitize_component(title).unwrap_or_else(|| "Untitled".to_string());
-        let rel = self.unique_rel(parent, &name, Some(NOTE_EXT))?;
+        let rel = self.unique_rel(parent, &name, Some(ext))?;
         atomic_write(&self.abs(&rel)?, content.as_bytes())?;
         self.scan();
         Ok(rel)
@@ -227,7 +267,8 @@ impl NoteStore {
     /// (and so hidden from the tree).
     fn check_folder_name(&self, parent: &str, name: &str) -> io::Result<()> {
         let Some(stem) = name.strip_suffix(crate::notes::images::ASSETS_SUFFIX) else { return Ok(()) };
-        let note = if parent.is_empty() { format!("{stem}.{NOTE_EXT}") } else { format!("{parent}/{stem}.{NOTE_EXT}") };
+        let ext = Format::Markdown.ext();
+        let note = if parent.is_empty() { format!("{stem}.{ext}") } else { format!("{parent}/{stem}.{ext}") };
         if self.exists(&note) {
             return Err(io::Error::other(format!("\u{201c}{name}\u{201d} is the name of the image folder of the note \u{201c}{stem}\u{201d}")));
         }
@@ -284,9 +325,27 @@ impl NoteStore {
         self.abs(rel).ok().and_then(|p| fs::metadata(p).ok()).and_then(|m| m.modified().ok())
     }
 
-    /// Open a note: read it and build the editor state.
+    /// Open a note: read it and build the editor state. Files too large to
+    /// edit, and files that aren't text, are refused with a message that says so.
     pub fn open(&self, rel: &str) -> io::Result<OpenNote> {
-        let text = self.read(rel)?;
+        let path = self.abs(rel)?;
+        let len = fs::metadata(&path)?.len();
+        let name = format::label(rel);
+        if len > MAX_EDIT_BYTES {
+            let mb = len as f64 / (1024.0 * 1024.0);
+            let msg = format!("\u{201c}{name}\u{201d} is too large to edit here ({mb:.1} MB). Open it in another app from its menu.");
+            return Err(io::Error::new(io::ErrorKind::InvalidData, msg));
+        }
+        let bytes = fs::read(&path)?;
+        if let Some(reason) = not_text(&bytes) {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, format!("\u{201c}{name}\u{201d} {reason}. Open it in another app from its menu.")));
+        }
+        // Tolerate invalid UTF-8 instead of refusing to open (a save keeps
+        // the original bytes in a backup).
+        let text = match String::from_utf8(bytes) {
+            Ok(s) => s,
+            Err(e) => String::from_utf8_lossy(e.as_bytes()).into_owned(),
+        };
         Ok(OpenNote {
             rel: rel.to_string(),
             saved_hash: hash_str(&text),
@@ -380,14 +439,15 @@ impl NoteStore {
         const SUFFIX: &str = " (external edit)";
         let parent = parent_rel(rel);
         let file = rel.rsplit('/').next().unwrap_or(rel);
-        let stem = file.strip_suffix(".md").unwrap_or(file);
+        let (stem, ext) = split_ext(file).map_or((file, ""), |(stem, ext)| (stem, ext));
+        let dot_ext = if ext.is_empty() { String::new() } else { format!(".{ext}") };
         // Room for the suffix, a collision counter and the extension.
-        let stem = truncate_bytes(stem, 255 - SUFFIX.len() - " 10000".len() - ".md".len());
+        let stem = truncate_bytes(stem, 255usize.saturating_sub(SUFFIX.len() + " 10000".len() + dot_ext.len()));
         // The parent is checked once; any entry already at a candidate name,
         // a link included, is a collision that moves on to the next name.
         let dir = self.abs(parent)?;
         for i in 1..=10_000 {
-            let name = if i == 1 { format!("{stem}{SUFFIX}.{NOTE_EXT}") } else { format!("{stem}{SUFFIX} {i}.{NOTE_EXT}") };
+            let name = if i == 1 { format!("{stem}{SUFFIX}{dot_ext}") } else { format!("{stem}{SUFFIX} {i}{dot_ext}") };
             let leaf = dir.join(&name);
             let backup = if parent.is_empty() { name } else { format!("{parent}/{name}") };
             match publish(&leaf) {
@@ -399,9 +459,25 @@ impl NoteStore {
         Err(io::Error::other("Could not find a free name"))
     }
 
-    /// Rename a note or folder in place. `new_name` is a display name (the
-    /// `.md` extension is added for notes). Returns the new rel path.
+    /// Rename a note or folder in place. `new_name` is a display name: a
+    /// document keeps its extension. Returns the new rel path.
     pub fn rename(&mut self, rel: &str, new_name: &str) -> io::Result<String> {
+        self.rename_with_ext(rel, new_name, None)
+    }
+
+    /// Give a document another format: the same text and exactly the same
+    /// name (never cleaned up like a typed one), with the format's
+    /// extension. Returns the new rel path.
+    pub fn change_format(&mut self, rel: &str, format: Format) -> io::Result<String> {
+        let (stem, _) = split_ext(rel).ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "Not a document"))?;
+        let parent = parent_rel(rel);
+        let file = format!("{stem}.{}", format.ext());
+        let new_rel = if parent.is_empty() { file } else { format!("{parent}/{file}") };
+        self.rename_to(rel, &new_rel)
+    }
+
+    /// Rename in place; a file gets extension `ext`, or keeps its own.
+    pub fn rename_with_ext(&mut self, rel: &str, new_name: &str, ext: Option<&str>) -> io::Result<String> {
         let src = self.abs(rel)?;
         let is_dir = src.is_dir();
         let name = sanitize_component(new_name).ok_or_else(|| io::Error::other("Please enter a name"))?;
@@ -409,14 +485,27 @@ impl NoteStore {
         if is_dir {
             self.check_folder_name(parent, &name)?;
         }
-        let file = if is_dir { name } else { format!("{name}.{NOTE_EXT}") };
+        let ext = ext.or_else(|| split_ext(rel).map(|(_, ext)| ext));
+        let file = match ext.filter(|_| !is_dir) {
+            Some(ext) => format!("{name}.{ext}"),
+            None => name,
+        };
         let new_rel = if parent.is_empty() { file } else { format!("{parent}/{file}") };
+        self.rename_to(rel, &new_rel)
+    }
+
+    /// Move the note or folder at `rel` to `new_rel` in the same folder,
+    /// never replacing another item, its history following.
+    fn rename_to(&mut self, rel: &str, new_rel: &str) -> io::Result<String> {
         if new_rel == rel {
-            return Ok(new_rel);
+            return Ok(new_rel.to_owned());
         }
-        let dst = self.abs(&new_rel)?;
+        let src = self.abs(rel)?;
+        let is_dir = src.is_dir();
+        let parent = parent_rel(rel);
+        let dst = self.abs(new_rel)?;
         let taken = || io::Error::new(io::ErrorKind::AlreadyExists, "An item with that name already exists");
-        if super::equivalent_name(&new_rel, rel) {
+        if super::equivalent_name(new_rel, rel) {
             // Allow case-only renames on case-insensitive filesystems, where the
             // destination is the source itself. A differently cased destination
             // can be a distinct note on Linux, so look for an exact entry.
@@ -435,15 +524,15 @@ impl NoteStore {
             rename_no_replace(&src, &dst).map_err(|e| if e.kind() == io::ErrorKind::AlreadyExists { taken() } else { e })?;
         }
         if is_dir {
-            self.follow_images_in_folder(rel, &new_rel);
+            self.follow_images_in_folder(rel, new_rel);
         } else {
             // Images first: their links are rewritten in the versions
             // still kept under the old name too.
-            self.follow_images(rel, &new_rel, Some(rel));
-            self.follow_history(rel, &new_rel);
+            self.follow_images(rel, new_rel, Some(rel));
+            self.follow_history(rel, new_rel);
         }
         self.scan();
-        Ok(new_rel)
+        Ok(new_rel.to_owned())
     }
 
     /// Rename a saved note to its first line, preserving existing files. Add
@@ -452,8 +541,9 @@ impl NoteStore {
     pub(super) fn rename_from_line(&mut self, rel: &str, name: &str, reserved: impl Fn(&str) -> bool) -> io::Result<String> {
         let base = sanitize_component(name).ok_or_else(|| io::Error::other("Empty first line"))?;
         let parent = parent_rel(rel).to_owned();
+        let ext = split_ext(rel).map_or(String::new(), |(_, ext)| format!(".{ext}"));
         let target = |name: &str| {
-            let file = format!("{name}.{NOTE_EXT}");
+            let file = format!("{name}{ext}");
             if parent.is_empty() { file } else { format!("{parent}/{file}") }
         };
         if !reserved(&target(&base)) {
@@ -525,15 +615,15 @@ impl NoteStore {
         let ts = chrono::Local::now().format("%Y%m%d-%H%M%S").to_string();
         // Both the item and its ".<name>.origin" sidecar must fit the 255-byte
         // filename limit. The sidecar keeps the full original path for restore.
-        let (stem, ext) = match file.strip_suffix(".md") {
-            Some(stem) => (stem, ".md"),
-            None => (file, ""),
+        let meta = fs::symlink_metadata(&src)?;
+        let (stem, ext) = match split_ext(file).filter(|_| !meta.is_dir()) {
+            Some((stem, ext)) => (stem, format!(".{ext}")),
+            None => (file, String::new()),
         };
-        let room = 255 - ".".len() - ".origin".len() - format!("{ts}-10000 ").len() - ext.len();
+        let room = 255usize.saturating_sub(".".len() + ".origin".len() + format!("{ts}-10000 ").len() + ext.len());
         let file = format!("{}{ext}", truncate_bytes(stem, room));
         // Reserve the sidecar exclusively, then move the item in without
-        // replacing anything. A name taken by another attempt moves on.
-        let meta = fs::symlink_metadata(&src)?;
+        // replacing anything.  A name taken by another attempt moves on.
         let identity = file_identity(&meta);
         for i in 1..=10_000 {
             let name = if i == 1 { format!("{ts} {file}") } else { format!("{ts}-{i} {file}") };
@@ -588,7 +678,7 @@ impl NoteStore {
         let Ok(trash_root) = self.abs(TRASH_DIR) else { return Vec::new() };
         let Ok(rd) = fs::read_dir(&trash_root) else { return Vec::new() };
         let names: Vec<String> = rd.filter_map(|e| e.ok()).map(|e| e.file_name().to_string_lossy().into_owned()).collect();
-        let stems: HashSet<&str> = names.iter().filter(|n| n.to_ascii_lowercase().ends_with(".md")).map(|n| &n[..n.len() - 3]).collect();
+        let stems: HashSet<&str> = names.iter().filter_map(|n| assets_owner(n)).collect();
         let mut v: Vec<(String, String)> = names
             .iter()
             .filter_map(|name| {
@@ -620,8 +710,8 @@ impl NoteStore {
             .unwrap_or_else(|_| trash_name.split_once(' ').map_or(trash_name, |(_, file)| file).to_owned());
         let parent = parent_rel(&origin).to_string();
         let file = origin.rsplit('/').next().unwrap_or(&origin).to_string();
-        let (stem, ext) = match file.strip_suffix(".md") {
-            Some(s) => (s.to_string(), Some(NOTE_EXT)),
+        let (stem, ext) = match split_ext(&file).filter(|_| !src.is_dir()) {
+            Some((stem, ext)) => (stem.to_string(), Some(ext.to_string())),
             None => (file.clone(), None),
         };
         // Recreate the parent folder if it was removed meanwhile.
@@ -631,7 +721,7 @@ impl NoteStore {
         if parent_depth(&parent) > MAX_DEPTH {
             return Err(io::Error::other("Folders are nested too deeply"));
         }
-        let rel = self.free_rel(&parent, &stem, ext)?;
+        let rel = self.free_rel(&parent, &stem, ext.as_deref())?;
         let is_dir = src.is_dir();
         rename_no_replace(&src, &self.abs(&rel)?)?;
         let _ = fs::remove_file(origin_file);
@@ -710,11 +800,17 @@ impl NoteStore {
             if out.len() >= limit {
                 break;
             }
-            if crate::model::contains_ci(&display_name(&e.name), &name_needle) {
-                out.push((e.rel.clone(), 0, e.name.clone()));
+            if crate::model::contains_ci(&display_name(&e.label()), &name_needle) {
+                out.push((e.rel.clone(), 0, e.label().into_owned()));
+                continue;
+            }
+            if e.len > MAX_EDIT_BYTES {
                 continue;
             }
             let Ok(text) = self.read(&e.rel) else { continue };
+            if text.contains('\0') {
+                continue; // not text
+            }
             for (i, line) in text.lines().enumerate() {
                 if crate::model::contains_ci(line, needle_lower) {
                     let snippet: String = line.trim().chars().take(140).collect();
@@ -725,6 +821,15 @@ impl NoteStore {
         }
         out
     }
+}
+
+/// Why `bytes` can't be edited as text, if they can't: a NUL byte near the
+/// start marks a binary file, a UTF-16 byte order mark another encoding.
+fn not_text(bytes: &[u8]) -> Option<&'static str> {
+    if bytes.starts_with(&[0xFF, 0xFE]) || bytes.starts_with(&[0xFE, 0xFF]) {
+        return Some("uses UTF-16 text encoding, which Magnetite can't edit");
+    }
+    bytes[..bytes.len().min(8192)].contains(&0).then_some("isn't a text file")
 }
 
 /// Distinguishes a file from a later one at the same path: the inode on
@@ -781,7 +886,8 @@ pub(crate) fn files_only(dir: &Path) -> Option<bool> {
             continue;
         }
         let ft = e.file_type().ok()?;
-        if ft.is_dir() || (ft.is_file() && name.to_ascii_lowercase().ends_with(".md")) {
+        // A document of any format is one of the user's notes.
+        if ft.is_dir() || (ft.is_file() && Format::of(&name).is_some()) {
             return None;
         }
         any = true;
@@ -795,24 +901,25 @@ fn scan_dir(dir: &Path, rel_prefix: &str, depth: usize, image_folder: &str, out:
     }
     let Ok(rd) = fs::read_dir(dir) else { return };
     let mut dirs: Vec<(String, Option<SystemTime>)> = Vec::new();
-    let mut notes: Vec<(String, Option<SystemTime>)> = Vec::new();
+    let mut notes: Vec<(String, Option<SystemTime>, Format, u64)> = Vec::new();
     for e in rd.filter_map(|e| e.ok()) {
         let name = e.file_name().to_string_lossy().into_owned();
         if name.starts_with('.') {
             continue; // hidden files, .trash, temp files
         }
         let Ok(ft) = e.file_type() else { continue };
-        let mtime = e.metadata().ok().and_then(|m| m.modified().ok());
         if ft.is_dir() {
-            dirs.push((name, mtime));
-        } else if ft.is_file() && name.to_ascii_lowercase().ends_with(".md") {
-            notes.push((name, mtime));
+            dirs.push((name, e.metadata().ok().and_then(|m| m.modified().ok())));
+        } else if let Some(format) = Format::of(&name).filter(|_| ft.is_file()) {
+            let meta = e.metadata().ok();
+            let mtime = meta.as_ref().and_then(|m| m.modified().ok());
+            notes.push((name, mtime, format, meta.map_or(0, |m| m.len())));
         }
     }
     let key = |s: &String| s.to_lowercase();
     dirs.sort_by_key(|d| key(&d.0));
     notes.sort_by_key(|n| key(&n.0));
-    let stems: HashSet<&str> = notes.iter().map(|n| &n.0[..n.0.len() - 3]).collect();
+    let stems: HashSet<&str> = notes.iter().filter_map(|n| assets_owner(&n.0)).collect();
     for (name, mtime) in dirs {
         let rel = if rel_prefix.is_empty() { name.clone() } else { format!("{rel_prefix}/{name}") };
         // Image folders stay out of the tree while they hold only files: a
@@ -828,13 +935,21 @@ fn scan_dir(dir: &Path, rel_prefix: &str, depth: usize, image_folder: &str, out:
         if hidden {
             continue;
         }
-        out.push(NoteEntry { rel: rel.clone(), name: display_name(&name).into_owned(), is_dir: true, depth, modified: mtime });
+        out.push(NoteEntry {
+            rel: rel.clone(),
+            name: display_name(&name).into_owned(),
+            is_dir: true,
+            depth,
+            modified: mtime,
+            format: None,
+            len: 0,
+        });
         scan_dir(&dir.join(&name), &rel, depth + 1, image_folder, out);
     }
-    for (name, mtime) in notes {
+    for (name, mtime, format, len) in notes {
         let rel = if rel_prefix.is_empty() { name.clone() } else { format!("{rel_prefix}/{name}") };
-        let stem = display_name(&name[..name.len() - 3]).into_owned();
-        out.push(NoteEntry { rel, name: stem, is_dir: false, depth, modified: mtime });
+        let stem = display_name(format::stem(&name)).into_owned();
+        out.push(NoteEntry { rel, name: stem, is_dir: false, depth, modified: mtime, format: Some(format), len });
     }
 }
 
@@ -887,7 +1002,7 @@ mod tests {
     fn autosave_preserves_external_edits() {
         let root = tmp("conflict");
         let mut notes = NoteStore::new(root.clone());
-        let rel = notes.create_note("", "Lecture", "Original").unwrap();
+        let rel = notes.create_note("", "Lecture", Format::Markdown, "Original").unwrap();
         let mut open = notes.open(&rel).unwrap();
         open.text.push_str(" with local edits");
         fs::write(root.join(&rel), "External revision").unwrap();
@@ -906,9 +1021,9 @@ mod tests {
         let nb = s.create_dir("", "CS 101").unwrap();
         assert_eq!(nb, "CS 101");
         let sec = s.create_dir(&nb, "Lectures").unwrap();
-        let n1 = s.create_note(&sec, "Intro", "# Intro\n").unwrap();
+        let n1 = s.create_note(&sec, "Intro", Format::Markdown, "# Intro\n").unwrap();
         assert_eq!(n1, "CS 101/Lectures/Intro.md");
-        let n2 = s.create_note(&sec, "Intro", "").unwrap();
+        let n2 = s.create_note(&sec, "Intro", Format::Markdown, "").unwrap();
         assert_eq!(n2, "CS 101/Lectures/Intro 2.md");
         assert_eq!(s.notebooks().count(), 1);
         assert_eq!(s.notes().count(), 2);
@@ -944,7 +1059,7 @@ mod tests {
         s.trash(&back).unwrap();
         let names: Vec<(String, u64)> =
             s.trash_items().into_iter().map(|(name, _)| { let id = s.trash_identity(&name).unwrap(); (name, id) }).collect();
-        let late = s.create_note("", "Late", "x").unwrap();
+        let late = s.create_note("", "Late", Format::Markdown, "x").unwrap();
         s.trash(&late).unwrap();
         // A replacement under a confirmed name is a different item.
         let reused = (names[0].0.clone(), names[0].1.wrapping_add(1));
@@ -1002,11 +1117,11 @@ mod tests {
     fn rename_and_move_refuse_an_existing_destination() {
         let root = tmp("no-replace");
         let mut s = NoteStore::new(root.clone());
-        let a = s.create_note("", "A", "a").unwrap();
-        s.create_note("", "B", "b").unwrap();
+        let a = s.create_note("", "A", Format::Markdown, "a").unwrap();
+        s.create_note("", "B", Format::Markdown, "b").unwrap();
         assert_eq!(s.rename(&a, "B").unwrap_err().kind(), io::ErrorKind::AlreadyExists);
         let nb = s.create_dir("", "NB").unwrap();
-        s.create_note(&nb, "A", "other").unwrap();
+        s.create_note(&nb, "A", Format::Markdown, "other").unwrap();
         assert_eq!(s.move_to(&a, &nb).unwrap_err().kind(), io::ErrorKind::AlreadyExists);
         assert_eq!(s.read("B.md").unwrap(), "b");
         assert_eq!(s.read("NB/A.md").unwrap(), "other");
@@ -1034,9 +1149,9 @@ mod tests {
     fn case_only_rename_non_ascii() {
         let root = tmp("verify-case-unicode");
         let mut s = NoteStore::new(root.clone());
-        let ascii = s.create_note("", "intro", "x").unwrap();
+        let ascii = s.create_note("", "intro", Format::Markdown, "x").unwrap();
         let r0 = s.rename(&ascii, "Intro");
-        let n = s.create_note("", "\u{e9}conomie", "x").unwrap();
+        let n = s.create_note("", "\u{e9}conomie", Format::Markdown, "x").unwrap();
         let r1 = s.rename(&n, "\u{c9}conomie");
         let nb = s.create_dir("", "\u{fc}ber").unwrap();
         let r2 = s.rename(&nb, "\u{dc}ber");
@@ -1044,6 +1159,71 @@ mod tests {
         assert_eq!(r0.map_err(|e| e.to_string()).as_deref(), Ok("Intro.md"));
         assert_eq!(r1.map_err(|e| e.to_string()).as_deref(), Ok("\u{c9}conomie.md"));
         assert_eq!(r2.map_err(|e| e.to_string()).as_deref(), Ok("\u{dc}ber"));
+    }
+
+    #[test]
+    fn documents_of_every_format_are_listed_and_keep_their_extension() {
+        let root = tmp("formats");
+        let mut s = NoteStore::new(root.clone());
+        for file in ["List.TXT", "fib.py", "Essay.tex", "photo.png", "Readme.md", ".hidden.txt"] {
+            fs::write(root.join(file), "x").unwrap();
+        }
+        s.scan();
+        let listed: Vec<(&str, &str, Option<&str>)> = s.notes().map(|e| (e.rel.as_str(), e.name.as_str(), e.shown_ext())).collect();
+        assert_eq!(
+            listed,
+            [("Essay.tex", "Essay", Some("tex")), ("fib.py", "fib", Some("py")), ("List.TXT", "List", Some("TXT")), ("Readme.md", "Readme", None)]
+        );
+        assert_eq!(s.rename("List.TXT", "Shopping").unwrap(), "Shopping.TXT");
+        assert_eq!(s.change_format("fib.py", Format::Text).unwrap(), "fib.txt");
+        assert!(s.rename("fib.txt", "Readme").is_ok(), "Readme.txt is free beside Readme.md");
+        assert!(s.change_format("Essay.tex", Format::Markdown).is_ok());
+        // Another program's edit is kept beside it with the same extension.
+        let mut open = s.open("Shopping.TXT").unwrap();
+        open.text.push_str(" mine");
+        fs::write(root.join("Shopping.TXT"), "theirs").unwrap();
+        let backup = s.save(&mut open).unwrap().unwrap();
+        assert_eq!(backup, "Shopping (external edit).TXT");
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_format_change_keeps_the_name_exactly() {
+        let root = tmp("format-name");
+        let mut s = NoteStore::new(root.clone());
+        let long = "w".repeat(130);
+        fs::write(root.join(format!("{long}.txt")), "x").unwrap();
+        s.scan();
+        assert_eq!(s.change_format(&format!("{long}.txt"), Format::Markdown).unwrap(), format!("{long}.md"));
+        #[cfg(unix)]
+        {
+            fs::write(root.join("Plan: draft  .txt"), "y").unwrap();
+            s.scan();
+            assert_eq!(s.change_format("Plan: draft  .txt", Format::Latex).unwrap(), "Plan: draft  .tex");
+        }
+        assert_eq!(s.read(&format!("{long}.md")).unwrap(), "x");
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn files_too_large_or_not_text_open_elsewhere() {
+        let root = tmp("guards");
+        let mut s = NoteStore::new(root.clone());
+        fs::write(root.join("big.csv"), vec![b'a'; MAX_EDIT_BYTES as usize + 1]).unwrap();
+        fs::write(root.join("video.ts"), b"G\0\0\x10binary").unwrap();
+        fs::write(root.join("wide.txt"), b"\xff\xfeh\0i\0").unwrap();
+        fs::write(root.join("ok.txt"), b"hello").unwrap();
+        s.scan();
+        let big = s.open("big.csv").unwrap_err().to_string();
+        assert!(big.contains("too large") && big.contains("big.csv"), "{big}");
+        assert!(s.open("video.ts").unwrap_err().to_string().contains("isn't a text file"));
+        assert!(s.open("wide.txt").unwrap_err().to_string().contains("UTF-16"));
+        assert_eq!(s.open("ok.txt").unwrap().text, "hello");
+        // Search reads only what can be edited.
+        assert!(s.search("binary", 10).is_empty());
+        assert!(s.search("aaaa", 10).is_empty());
+        assert_eq!(s.search("hello", 10).len(), 1);
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
@@ -1055,7 +1235,7 @@ mod tests {
             let _ = fs::remove_dir_all(&root);
             return; // refusing the reserved name is fine
         };
-        let note = s.create_note(&dir, "Flexbox", "x").unwrap();
+        let note = s.create_note(&dir, "Flexbox", Format::Markdown, "x").unwrap();
         let dir_listed = s.entries.iter().any(|e| e.rel == dir);
         let note_listed = s.entries.iter().any(|e| e.rel == note);
         let entries = s.entries.clone();

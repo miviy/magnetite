@@ -11,7 +11,8 @@ use std::time::{Duration, SystemTime};
 
 use super::links::{self, assets_rel, format_destination, markup, Resolved};
 use crate::model::ImageStorage;
-use crate::notes::store::{file_identity, files_only, hash_str, parent_rel, sanitize_component, NoteStore, MAX_DEPTH, NOTE_EXT};
+use crate::notes::format::Format;
+use crate::notes::store::{file_identity, files_only, hash_str, parent_rel, sanitize_component, NoteStore, MAX_DEPTH};
 use crate::storage::{atomic_write, rename_no_replace};
 
 /// Largest image file Magnetite copies into a note (and shows).
@@ -244,7 +245,9 @@ impl NoteStore {
                 let dest = format_destination(&dest);
                 return Ok(Added { markup: markup(&alt, &dest), dest, alt, file, reused: true, staged: None });
             }
-            ImageStorage::NoteFolder => assets_rel(note_rel).ok_or_else(|| refuse("Images can only be added to notes"))?,
+            ImageStorage::NoteFolder => assets_rel(note_rel).ok_or_else(|| {
+                refuse("Only .md notes keep images in a folder beside them. Settings > Notes > Images can keep them in a shared folder instead")
+            })?,
             ImageStorage::SharedFolder => {
                 clean_folder(shared_folder).ok_or_else(|| refuse("The shared image folder in Settings isn't a valid folder name"))?
             }
@@ -513,7 +516,9 @@ impl NoteStore {
                 (src.clone(), Vec::new())
             }
         };
-        let Some(links_from) = links_from else { return };
+        // Only Markdown holds image links: other formats keep their text
+        // exactly as it was written.
+        let Some(links_from) = links_from.filter(|_| Format::of(to) == Some(Format::Markdown)) else { return };
         let mut map = vec![(from.to_owned(), to.to_owned())];
         if let (Some(written), Some(now)) = (assets_rel(links_from), images_at) {
             // Files moved one by one first: the first mapping that fits is used.
@@ -775,7 +780,7 @@ fn collect_notes(dir: &Path, prefix: &str, depth: usize, out: &mut Vec<String>) 
         let rel = if prefix.is_empty() { name.clone() } else { format!("{prefix}/{name}") };
         if ft.is_dir() {
             collect_notes(&e.path(), &rel, depth + 1, out);
-        } else if ft.is_file() && Path::new(&name).extension().is_some_and(|x| x.eq_ignore_ascii_case(NOTE_EXT)) {
+        } else if ft.is_file() && Format::of(&name) == Some(Format::Markdown) {
             out.push(rel);
         }
     }
@@ -808,7 +813,7 @@ mod tests {
         let root = base.join("notes");
         let mut store = NoteStore::new(root.clone());
         fs::create_dir_all(root.join("CS 101")).unwrap();
-        let note = store.create_note("CS 101", "Week 1", "").unwrap();
+        let note = store.create_note("CS 101", "Week 1", Format::Markdown, "").unwrap();
         let (a, b) = (base.join("a"), base.join("b"));
         fs::create_dir_all(&a).unwrap();
         fs::create_dir_all(&b).unwrap();
@@ -927,7 +932,7 @@ mod tests {
         let base = tmp("merge-map");
         let root = base.join("notes");
         let mut store = NoteStore::new(root.clone());
-        let note = store.create_note("", "A", "![p](A.assets/p.png) ![q](A.assets/q.png)\n").unwrap();
+        let note = store.create_note("", "A", Format::Markdown, "![p](A.assets/p.png) ![q](A.assets/q.png)\n").unwrap();
         fs::create_dir_all(root.join("A.assets")).unwrap();
         fs::write(base.join("p.png"), png(1)).unwrap();
         fs::write(root.join("A.assets/q.png"), png(2)).unwrap();
@@ -959,7 +964,7 @@ mod tests {
         let base = tmp("merge-stop");
         let root = base.join("notes");
         let mut store = NoteStore::new(root.clone());
-        let note = store.create_note("", "A", "![a](A.assets/a.png) ![b](A.assets/b.png) ![c](A.assets/c.png)\n").unwrap();
+        let note = store.create_note("", "A", Format::Markdown, "![a](A.assets/a.png) ![b](A.assets/b.png) ![c](A.assets/c.png)\n").unwrap();
         fs::create_dir_all(root.join("A.assets")).unwrap();
         for (name, n) in [("a", 1), ("b", 2), ("c", 3)] {
             fs::write(root.join(format!("A.assets/{name}.png")), png(n)).unwrap();
@@ -988,7 +993,7 @@ mod tests {
         let base = tmp("versions");
         let root = base.join("notes");
         let mut store = NoteStore::new(root.clone());
-        let note = store.create_note("Bio", "A", "![x](A.assets/x.png)\n").unwrap();
+        let note = store.create_note("Bio", "A", Format::Markdown, "![x](A.assets/x.png)\n").unwrap();
         fs::create_dir_all(root.join("Bio/A.assets")).unwrap();
         fs::write(root.join("Bio/A.assets/x.png"), png(1)).unwrap();
         store.keep_version(&note, b"Old ![x](A.assets/x.png) ![s](../Media/s.png)\n", None, None).unwrap();
@@ -1009,12 +1014,12 @@ mod tests {
         let root = base.join("notes");
         let mut store = NoteStore::new(root.clone());
         fs::write(base.join("p.png"), png(1)).unwrap();
-        let journal = store.create_note("", "Journal", "").unwrap();
+        let journal = store.create_note("", "Journal", Format::Markdown, "").unwrap();
         // A copy kept with its note waits while the note is renamed onto a
         // folder of images that has a file of the same name.
         let added = store.add_image("A.md", &base.join("p.png"), ImageStorage::NoteFolder, "").unwrap();
         let linked = store.add_image(&journal, &root.join("A.assets/p.png"), ImageStorage::LinkOriginal, "").unwrap();
-        store.create_note("", "A", "").unwrap();
+        store.create_note("", "A", Format::Markdown, "").unwrap();
         fs::create_dir_all(root.join("B.assets")).unwrap();
         fs::write(root.join("B.assets/p.png"), png(2)).unwrap();
         store.rename("A.md", "B").unwrap();
@@ -1034,7 +1039,7 @@ mod tests {
         let base = tmp("owned");
         let root = base.join("notes");
         let mut store = NoteStore::new(root.clone());
-        let note = store.create_note("", "Project", "").unwrap();
+        let note = store.create_note("", "Project", Format::Markdown, "").unwrap();
         // The user's own folder that happens to be named like an image folder.
         fs::create_dir_all(root.join("Project.assets")).unwrap();
         fs::write(root.join("Project.assets/Meeting.md"), "keep me").unwrap();
@@ -1050,11 +1055,59 @@ mod tests {
     }
 
     #[test]
+    fn other_formats_never_take_a_notes_images_or_have_their_text_rewritten() {
+        let base = tmp("formats");
+        let root = base.join("notes");
+        let mut store = NoteStore::new(root.clone());
+        let note = store.create_note("", "Plan", Format::Markdown, "![a](Plan.assets/a.png)\n").unwrap();
+        fs::create_dir_all(root.join("Plan.assets")).unwrap();
+        fs::write(root.join("Plan.assets/a.png"), "x").unwrap();
+        // Documents beside it with the same name, holding text that reads
+        // like an image link.
+        let text = "![a](Plan.assets/a.png)\n";
+        let txt = store.create_file("", "Plan", "txt", text).unwrap();
+        let code = store.create_file("", "Plan", "py", text).unwrap();
+        let markdown = store.create_file("", "Plan", "markdown", text).unwrap();
+        store.create_dir("", "Later").unwrap();
+        store.scan();
+        assert!(!store.entries.iter().any(|e| e.rel == "Plan.assets"), "the note's own folder stays hidden");
+        let txt = store.rename(&txt, "Ideas").unwrap();
+        let code = store.move_to(&code, "Later").unwrap();
+        let trashed = store.trash(&markdown).unwrap();
+        assert!(root.join("Plan.assets/a.png").is_file(), "only Plan.md's own moves take its pictures");
+        assert!(!root.join("Ideas.assets").exists() && !root.join("Later/Plan.assets").exists());
+        assert_eq!(fs::read_to_string(root.join(&txt)).unwrap(), text);
+        assert_eq!(fs::read_to_string(root.join(&code)).unwrap(), text, "a moved code file keeps its text");
+        assert_eq!(fs::read_to_string(root.join(&trashed)).unwrap(), text);
+        // The Markdown note itself still takes them.
+        let note = store.rename(&note, "Goals").unwrap();
+        assert!(root.join("Goals.assets/a.png").is_file());
+        assert_eq!(fs::read_to_string(root.join(note)).unwrap(), "![a](Goals.assets/a.png)\n");
+        fs::remove_dir_all(base).unwrap();
+    }
+
+    #[test]
+    fn a_folder_holding_a_document_of_any_format_is_never_taken_as_images() {
+        let base = tmp("document-in-assets");
+        let root = base.join("notes");
+        let mut store = NoteStore::new(root.clone());
+        let note = store.create_note("", "Project", Format::Markdown, "").unwrap();
+        fs::create_dir_all(root.join("Project.assets")).unwrap();
+        fs::write(root.join("Project.assets/photo.png"), "x").unwrap();
+        fs::write(root.join("Project.assets/todo.txt"), "keep me").unwrap();
+        store.scan();
+        assert!(store.entries.iter().any(|e| e.rel == "Project.assets/todo.txt"), "the document shows in the tree");
+        store.rename(&note, "Work").unwrap();
+        assert!(root.join("Project.assets/todo.txt").is_file() && !root.join("Work.assets").exists());
+        fs::remove_dir_all(base).unwrap();
+    }
+
+    #[test]
     fn restoring_next_to_a_taken_image_folder_joins_it_and_keeps_every_file() {
         let base = tmp("restore-clash");
         let root = base.join("notes");
         let mut store = NoteStore::new(root.clone());
-        let note = store.create_note("", "Cells", "![a](Cells.assets/a.png) ![b](Cells.assets/b.png)\n").unwrap();
+        let note = store.create_note("", "Cells", Format::Markdown, "![a](Cells.assets/a.png) ![b](Cells.assets/b.png)\n").unwrap();
         fs::create_dir_all(root.join("Cells.assets")).unwrap();
         fs::write(root.join("Cells.assets/a.png"), png(1)).unwrap();
         fs::write(root.join("Cells.assets/b.png"), png(2)).unwrap();
@@ -1077,7 +1130,7 @@ mod tests {
         let base = tmp("blocked");
         let root = base.join("notes");
         let mut store = NoteStore::new(root.clone());
-        let note = store.create_note("", "A", "![a](A.assets/a.png)\n").unwrap();
+        let note = store.create_note("", "A", Format::Markdown, "![a](A.assets/a.png)\n").unwrap();
         fs::create_dir_all(root.join("A.assets")).unwrap();
         fs::write(root.join("A.assets/a.png"), png(1)).unwrap();
         fs::create_dir_all(root.join("B.assets")).unwrap();

@@ -70,6 +70,10 @@ pub enum Icon {
     ArrowDown,
     /// A picture in a note.
     Image,
+    /// Sort lines: rules getting shorter beside a downward arrow.
+    Sort,
+    /// A code or data file in the notes tree.
+    CodeFile,
 }
 
 /// Paint `icon` centred on `center` at the standard 14-point size.
@@ -159,6 +163,27 @@ fn shapes(painter: &Painter, center: Pos2, icon: Icon, color: Color32) -> Vec<Sh
             for (i, y) in rows.into_iter().enumerate() {
                 rule(&mut out, y, r.left() + 5.0, if i == 2 { r.right() - 4.0 } else { r.right() });
             }
+        }
+        Icon::Sort => {
+            for (i, y) in rows.into_iter().enumerate() {
+                rule(&mut out, y, r.left() + 0.5, r.left() + 8.5 - 2.6 * i as f32);
+            }
+            let x = r.right() - 2.0;
+            out.push(Shape::line_segment([pos2(x, r.top() + 1.0), pos2(x, r.bottom() - 1.0)], fine));
+            out.push(Shape::line(vec![pos2(x - 2.6, r.bottom() - 3.6), pos2(x, r.bottom() - 1.0), pos2(x + 2.6, r.bottom() - 3.6)], fine));
+        }
+        Icon::CodeFile => {
+            // The page outline with angle brackets in place of its lines.
+            let (l, t, rt, b) = (r.left() + 2.0, r.top() + 0.8, r.right() - 2.0, r.bottom() - 0.8);
+            let fold = 3.6;
+            out.push(Shape::closed_line(
+                vec![pos2(l, t), pos2(rt - fold, t), pos2(rt, t + fold), pos2(rt, b), pos2(l, b)],
+                fine,
+            ));
+            out.push(Shape::line(vec![pos2(rt - fold, t), pos2(rt - fold, t + fold), pos2(rt, t + fold)], fine));
+            let y = c.y + 1.6;
+            out.push(Shape::line(vec![pos2(c.x - 0.6, y - 2.0), pos2(c.x - 2.6, y), pos2(c.x - 0.6, y + 2.0)], fine));
+            out.push(Shape::line(vec![pos2(c.x + 0.6, y - 2.0), pos2(c.x + 2.6, y), pos2(c.x + 0.6, y + 2.0)], fine));
         }
         Icon::Text => {
             for (i, y) in rows.into_iter().enumerate() {
