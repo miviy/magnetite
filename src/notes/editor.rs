@@ -685,6 +685,12 @@ pub fn show(
         }
         if std::mem::take(&mut ed.focus_body) {
             ui.memory_mut(|m| m.request_focus(id));
+            // egui takes keyboard focus from every widget a click misses in
+            // the frame it lands (a toolbar button's), so ask again next frame.
+            if ui.input(|i| i.pointer.any_click()) {
+                ed.focus_body = true;
+                ui.ctx().request_repaint();
+            }
         }
     }
 

@@ -1675,6 +1675,48 @@ mod entry_tests {
         }
     }
 
+    /// A toolbar click takes keyboard focus from the text in the frame it
+    /// lands; the editor takes it back, so typing and undo carry on after a
+    /// menu command or a button, in the formatted and the source editor.
+    #[test]
+    fn toolbar_commands_leave_the_caret_in_the_text() {
+        for source in [false, true] {
+            let root = std::env::temp_dir().join(format!("magnetite-toolbar-focus-{}-{source}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&root);
+            std::fs::create_dir_all(root.join("notes/QA")).unwrap();
+            std::fs::write(root.join("notes/QA/T.md"), "say hello there\n").unwrap();
+            let mut w = Window::open(&root);
+            w.app.st.settings.note_toolbar.push("case".into());
+            w.app.st.settings.editor_markdown = source;
+            w.frame(vec![]);
+            assert!(w.app.st.open_note("QA/T.md"));
+            crate::notes::editor::start_writing(&mut w.app.st.editor, 12);
+            w.frame(vec![]);
+            w.frame(vec![]);
+            // A menu command: the word around the caret in capitals.
+            w.click_text("Aa");
+            w.click_text("UPPERCASE");
+            assert_eq!(w.note_text(), "say hello THERE\n", "source: {source}");
+            w.key(Key::End, Modifiers::NONE);
+            w.frame(vec![Event::Text("!".into())]);
+            w.frame(vec![]);
+            assert_eq!(w.note_text(), "say hello THERE!\n", "source: {source}");
+            // Undo reaches the text (the source editor groups quick edits).
+            w.key(Key::Z, Modifiers::COMMAND);
+            assert!(!w.note_text().contains('!'), "source: {source}: {:?}", w.note_text());
+            // A button: italic for what's typed next.
+            w.key(Key::End, Modifiers::NONE);
+            let line = w.note_text().trim_end().to_owned();
+            w.frame(vec![Event::Text(" ".into())]);
+            w.click_text("I");
+            w.frame(vec![Event::Text("now".into())]);
+            w.frame(vec![]);
+            assert_eq!(w.note_text(), format!("{line} *now*\n"), "source: {source}");
+            w.quit();
+            let _ = std::fs::remove_dir_all(&root);
+        }
+    }
+
     /// The formatted editor on a real class note with a table, a wiki link
     /// and a picture kept in the notes folder, through the whole window:
     /// table cells clicked, typed in, tabbed through and undone, a sentence

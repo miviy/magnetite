@@ -2695,6 +2695,7 @@ pub(super) fn show(
         scroll = scroll.vertical_scroll_offset(0.0);
     }
     let hits = ed.find.open.then(|| (ed.find.hits(), ed.find.active));
+    let asked_focus = f.want_focus;
     scroll.show(ui, |ui| {
         let avail = ui.available_width();
         let gutter = (avail * 0.05).clamp(8.0, 32.0);
@@ -2760,6 +2761,13 @@ pub(super) fn show(
     f.images.end_frame();
     f.report(&cx.note.text, &mut ed.selection);
     ed.focused = ui.memory(|m| m.has_focus(f.focus_id(base)));
+    // egui takes keyboard focus from every widget a click misses in the
+    // frame it lands, so focus asked for while a click lands elsewhere (a
+    // toolbar button) is asked for again in the next frame.
+    if asked_focus && !ed.focused && ui.input(|i| i.pointer.any_click()) {
+        f.want_focus = true;
+        ui.ctx().request_repaint();
+    }
 }
 
 #[cfg(test)]
