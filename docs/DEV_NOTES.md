@@ -236,6 +236,7 @@ so the newest state is the note or task itself.
 * Renaming the open note also rewrites its first-line `# Title` (`sync_open_heading`), so the
   rename calls `links_after_retitle` with a `links::Retitle`. `LinkIndex::retitle` then adds to the
   plan: an anchor that named the old title gets the new one in the form it used, text or slug
+  (titles as Markdown reads the heading, so `# Cells #` is "Cells")
   (`[[Cells#Cells]]` → `[[Cell biology#Cell biology]]`, `[x](Cells.md#cells)` →
   `[x](Cell%20biology.md#cell-biology)`). The note's own `[[#Title]]` links count too, though
   they aren't indexed. Anchors to other headings stay. A rename that leaves the heading alone (the

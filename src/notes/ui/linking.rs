@@ -899,6 +899,34 @@ mod tests {
         std::fs::remove_dir_all(root).unwrap();
     }
 
+    /// A title ending in ` #` reads as a heading without those closing
+    /// hashes, so anchors follow the heading's text, not the file name.
+    #[test]
+    fn anchors_follow_the_heading_text_not_the_file_name() {
+        let root = std::env::temp_dir().join(format!("magnetite-links-retitle-hashes-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let mut st = AppState::new(Storage::new(root.clone()));
+        let bio = st.notes.create_dir("", "Bio").unwrap();
+        st.notes.create_note(&bio, "Cells", crate::notes::format::Format::Markdown, "# Cells\nSee [[#Cells]].\n").unwrap();
+        st.notes.create_note(&bio, "Lab", crate::notes::format::Format::Markdown, "[[Cells#Cells]] [[Cells#cells]]\n").unwrap();
+        let rename = |st: &mut AppState, rel: &str, from: &str, to: &str| {
+            st.notes_ui.rename = Some(Rename { rel: rel.into(), orig: from.into(), buf: to.into(), focus: false });
+            commit_rename(st);
+        };
+        assert!(st.open_note("Bio/Cells.md"));
+        // `# Cells #` still reads as the heading "Cells": anchors stay.
+        rename(&mut st, "Bio/Cells.md", "Cells", "Cells #");
+        assert_eq!(open_rel(&st), "Bio/Cells #.md");
+        assert_eq!(st.open_note.as_ref().unwrap().text, "# Cells #\nSee [[#Cells]].\n");
+        let lab = st.notes.read("Bio/Lab.md").unwrap();
+        assert!(lab.contains("#Cells]] ") && lab.ends_with("#cells]]\n"), "{lab}");
+        // And from there, anchors to "Cells" follow the next title.
+        rename(&mut st, "Bio/Cells #.md", "Cells #", "Biology");
+        assert_eq!(st.open_note.as_ref().unwrap().text, "# Biology\nSee [[#Biology]].\n");
+        assert_eq!(st.notes.read("Bio/Lab.md").unwrap(), "[[Biology#Biology]] [[Biology#biology]]\n");
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
     /// With link updates off, a rename that rewrites the title heading says
     /// that anchors to it stopped working, even where the note's name in
     /// the link still finds it.

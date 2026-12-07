@@ -2082,7 +2082,7 @@ fn commit_rename(st: &mut AppState) {
             st.store.dirty |= st.store.auto_note_names.remove(super::path_key(&r.rel).as_ref()).is_some();
             path_changed(st, &r.rel, &new_rel);
             let retitled = if was_open { sync_open_heading(st, &r.orig) } else { None };
-            let retitle = retitled.as_deref().map(|new| Retitle { rel: &r.rel, old: r.orig.trim(), new });
+            let retitle = retitled.as_ref().map(|(old, new)| Retitle { rel: &r.rel, old, new });
             linking::links_after_retitle(st, &[(r.rel.clone(), new_rel)], &[], retitle.as_ref());
         }
         Err(e) => st.toast_err(format!("Could not rename \u{201c}{}\u{201d}: {e}", r.orig)),
@@ -2114,7 +2114,7 @@ fn commit_title(st: &mut AppState) {
             st.store.dirty |= st.store.auto_note_names.remove(super::path_key(&old_rel).as_ref()).is_some();
             path_changed(st, &old_rel, &new_rel);
             let retitled = sync_open_heading(st, &old_title);
-            let retitle = retitled.as_deref().map(|new| Retitle { rel: &old_rel, old: old_title.trim(), new });
+            let retitle = retitled.as_ref().map(|(old, new)| Retitle { rel: &old_rel, old, new });
             linking::links_after_retitle(st, &[(old_rel.clone(), new_rel)], &[], retitle.as_ref());
         }
         Err(e) => {
@@ -2171,9 +2171,10 @@ fn change_format(st: &mut AppState, format: Format) {
 
 /// After renaming the open note: keep a first-line `# Title` heading that
 /// mirrored the old title in step with the new one (in Markdown only: other
-/// documents keep their text exactly). Returns the heading's new text when
-/// it changed.
-fn sync_open_heading(st: &mut AppState, old_title: &str) -> Option<String> {
+/// documents keep their text exactly). When it changed, returns the
+/// heading's text before and after as Markdown reads it, which drops closing
+/// hashes (`# Cells #` reads as `Cells`), so anchors can follow it.
+fn sync_open_heading(st: &mut AppState, old_title: &str) -> Option<(String, String)> {
     if st.open_note.as_ref().is_none_or(|n| editing_format(st, n) != Format::Markdown) {
         return None;
     }
@@ -2183,7 +2184,8 @@ fn sync_open_heading(st: &mut AppState, old_title: &str) -> Option<String> {
     n.text = text;
     n.last_edit = Some(Instant::now());
     st.notes_ui.outline.stale = true;
-    Some(new_title)
+    let heading = |title: &str| crate::notes::markdown::heading_title(title).map(str::to_owned);
+    heading(old_title).zip(heading(&new_title))
 }
 
 /// Keep ownership of automatic names, and the targets of links to their old
