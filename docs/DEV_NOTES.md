@@ -206,7 +206,8 @@ source editor. The Markdown text stays the only document either way.
 * `editor/images.rs` shows standalone picture lines. Links resolve only through
   `NoteStore::abs` (no symbolic links, nothing outside the notes folder) and web addresses are
   never fetched. Files over 40 MB or 20,000 px aren't decoded; decoding runs on at most two
-  background threads, scales down to 2048 px, and textures are evicted past a 160 MB budget.
+  background threads (256 MB each at most), scales down to 2048 px, and textures are evicted past a
+  160 MB budget. A shown picture's file is checked every two seconds; one that changed loads again.
 * Find in formatted mode counts only text the reader sees (`FindBar::visible_only`).
 * Links between notes work the same in both modes: `[[` suggestions follow the caret's field
   (`LinkPopup::track_field`, with the note's full text for context), broken links are drawn red

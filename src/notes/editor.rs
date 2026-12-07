@@ -179,13 +179,19 @@ pub(super) fn is_reading(ed: &EditorState) -> bool {
     ed.reading
 }
 
+/// Nothing typed into formatted editing is waiting to be written. Only asked
+/// while it is the writing mode: in source editing it never runs to catch up.
+fn formatted_idle(ed: &EditorState) -> bool {
+    ed.formatted_mode != Some(true) || ed.rich.idle()
+}
+
 pub(super) fn toggle_mode(ed: &mut EditorState) {
     // Reading mode has no text field to finish an IME composition in: wait
     // until the composition is committed or cancelled.
     if ed.composing {
         return;
     }
-    if !ed.deferred_input.is_empty() || !ed.rich.idle() {
+    if !ed.deferred_input.is_empty() || !formatted_idle(ed) {
         // Apply queued typing first; `show` switches modes afterwards.
         ed.toggle_after_input = true;
         return;
@@ -389,12 +395,14 @@ pub fn show(
     let id = ui.make_persistent_id("markdown_body");
     let formatted = !settings.editor_markdown;
     if ed.formatted_mode != Some(formatted) {
+        // Input the formatted editor hasn't written (an unfinished input
+        // method composition) is dropped, never written in a later frame.
+        ed.rich.reset_history();
         if ed.formatted_mode.is_some() && !ed.composing {
             // Switching modes keeps the text and the caret's place in it; the
             // two undo histories start over, since neither knows the other's
             // edits.
             ed.reset_widget = true;
-            ed.rich.reset_history();
             ed.deferred_input.clear();
             ed.jump = Some(ed.selection.start);
             ed.focus_body = ed.focused;
@@ -707,7 +715,7 @@ fn finish(ui: &egui::Ui, note: &mut OpenNote, ed: &mut EditorState, output: &mut
     if output.changed || (ed.composing && note.last_edit.is_some()) {
         note.last_edit = Some(Instant::now());
     }
-    let idle = ed.deferred_input.is_empty() && ed.rich.idle() && !ed.composing;
+    let idle = ed.deferred_input.is_empty() && formatted_idle(ed) && !ed.composing;
     if ed.toggle_after_input && idle {
         ed.toggle_after_input = false;
         toggle_mode(ed);

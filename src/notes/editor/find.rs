@@ -136,7 +136,24 @@ impl FindBar {
         });
         if replace || replace_all {
             checkpoint(text);
-            if replace_all {
+            if self.visible_only {
+                // Formatted editing replaces what the reader sees: the
+                // replacement is text, never Markdown.
+                let hits: Vec<Range<usize>> = if replace_all {
+                    self.hits.clone()
+                } else {
+                    self.hits.get(self.active).cloned().into_iter().collect()
+                };
+                let (replaced, ends) = markdown::rich::replace_visible(text, &hits, &self.replacement);
+                result.changed = replaced != *text;
+                *text = replaced;
+                self.key = None;
+                self.refresh(text);
+                if !replace_all {
+                    let next = ends.first().copied().flatten().unwrap_or(0);
+                    self.active = self.hits.iter().position(|h| h.start >= next).unwrap_or(0);
+                }
+            } else if replace_all {
                 // Build once to avoid repeatedly shifting the tail of a long
                 // note when many scattered matches change length.
                 let mut replaced = String::with_capacity(text.len());

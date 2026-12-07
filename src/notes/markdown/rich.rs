@@ -1037,6 +1037,21 @@ impl Doc {
         }
     }
 
+    /// Where source byte `at` falls in a field's source as
+    /// [`Self::field_source`] gives it (a cell's escaped pipes decoded).
+    pub(crate) fn field_offset(&self, key: FieldKey, at: usize) -> usize {
+        let Some(range) = self.field_range(key) else { return 0 };
+        let at = at.clamp(range.start, range.end);
+        match self.field_kind(key) {
+            Some(FieldKind::Cell) => {
+                // Between `\` and the pipe it escapes is the pipe's place.
+                let escaped = at > range.start && self.src[..at].ends_with('\\') && self.src[at..].starts_with('|');
+                decode_pipes(&self.src[range.start..at - usize::from(escaped)]).len()
+            }
+            _ => at - range.start,
+        }
+    }
+
     /// The visible content of a field.
     pub(crate) fn rich(&self, key: FieldKey) -> Rich {
         let source = self.field_source(key);
@@ -1118,10 +1133,7 @@ impl Doc {
                 let cells = &t.rows[row].cells;
                 let col = cells.iter().rposition(|c| c.start <= at).unwrap_or(0).min(t.cols - 1);
                 let key = FieldKey { block, row, col };
-                let range = self.field_range(key).unwrap_or(at..at);
-                let rich = self.rich(key);
-                let rel = decode_pipes(&self.src[range.start..at.clamp(range.start, range.end)]).len();
-                Caret::Field(key, rich.visible_at(rel))
+                Caret::Field(key, self.rich(key).visible_at(self.field_offset(key, at)))
             }
             _ => {
                 let key = FieldKey::body(block);
@@ -1313,10 +1325,81 @@ pub(crate) fn edit(doc: &Doc, key: FieldKey, range: Range<usize>, insert: &str, 
     }
     let mut want = rich.content.clone();
     want.splice(range.clone(), insert, attr);
+    keep_wiki_target(&rich.content, &mut want, &range, insert, attr);
     let want = want.normalized();
     let src = doc.field_source(key);
     let cands = splices(&rich, &src, &range, insert);
     Change { text: write_field(doc, key, &want, rich.empty_links, cands), caret }
+}
+
+/// A `|` typed into the text of a `[[note]]` link would make the text
+/// before it the link's target. The link keeps leading to the same note
+/// instead, with the typed text as its label: `[[note|label]]`.
+fn keep_wiki_target(old: &Content, want: &mut Content, range: &Range<usize>, insert: &str, attr: &Attr) {
+    if !insert.contains('|') || attr.link.as_deref() != Some(&Link::Wiki(None)) {
+        return;
+    }
+    let Some(ext) = link_extent(old, range.start).filter(|e| old.attr[e.start].link == attr.link) else { return };
+    let target: String = old.text.chars().skip(ext.start).take(ext.len()).collect();
+    if target.trim().is_empty() {
+        return;
+    }
+    let named = Some(Rc::new(Link::Wiki(Some(target))));
+    let end = (ext.end.max(range.end) - range.len() + insert.chars().count()).min(want.len());
+    for a in &mut want.attr[ext.start.min(range.start)..end] {
+        if a.link == attr.link {
+            a.link.clone_from(&named);
+        }
+    }
+}
+
+/// The styles text typed over visible characters `range` takes: those of the
+/// character before the caret, or of the first replaced character (a replaced
+/// link label stays a link).
+pub(crate) fn typing_attr(c: &Content, range: &Range<usize>) -> Attr {
+    if c.is_empty() || range.is_empty() || range.start >= c.len() {
+        return c.inherit(range.start.min(c.len()));
+    }
+    let end = range.end.min(c.len());
+    let mut a = c.attr[range.start].clone();
+    if c.attr[range.start..end].iter().any(|x| x.link != a.link) {
+        a.link = None;
+    }
+    if !c.attr[range.start..end].iter().all(|x| x.has(CODE)) {
+        a.marks &= !CODE;
+    }
+    a
+}
+
+/// Replace find matches (source byte ranges, in order, each covering only
+/// visible text of one field) with `with` as text the reader sees: written
+/// through the same edits as typing, so a `|` in a cell or a `*` in a line
+/// stays a character. Returns the new note and, for each match, where its
+/// replacement ends (`None` if the match no longer fit the note).
+pub(crate) fn replace_visible(text: &str, hits: &[Range<usize>], with: &str) -> (String, Vec<Option<usize>>) {
+    let mut out = text.to_owned();
+    let mut ends = vec![None; hits.len()];
+    // Last match first: an edit rewrites only its own line or row, so the
+    // matches before it keep their offsets.
+    for (i, h) in hits.iter().enumerate().rev() {
+        if out.get(h.clone()) != text.get(h.clone()) {
+            continue;
+        }
+        let doc = Doc::parse(&out);
+        let (Caret::Field(key, a), Caret::Field(kb, b)) = (doc.locate(h.start), doc.locate(h.end)) else { continue };
+        if key != kb || a >= b {
+            continue;
+        }
+        let attr = typing_attr(&doc.rich(key).content, &(a..b));
+        let change = edit(&doc, key, a..b, with, &attr);
+        let delta = change.text.len() as isize - out.len() as isize;
+        ends[i] = Some((h.end as isize + delta) as usize);
+        for e in ends.iter_mut().skip(i + 1).flatten() {
+            *e = (*e as isize + delta) as usize;
+        }
+        out = change.text;
+    }
+    (out, ends)
 }
 
 /// Add or remove `mark` on visible characters `range`.
@@ -1690,11 +1773,12 @@ pub(crate) fn retain_visible(text: &str, hits: &mut Vec<Range<usize>>) {
             let Some(range) = doc.field_range(key) else { return false };
             field = Some((key, range, doc.rich(key)));
         }
-        let Some((_, range, rich)) = field.as_ref() else { return false };
+        let Some((key, range, rich)) = field.as_ref() else { return false };
         if h.start < range.start || h.end > range.end || h.is_empty() {
             return false;
         }
-        let (start, end) = (h.start - range.start, h.end - range.start);
+        // In the field's own source (a cell's escaped pipes decoded).
+        let (start, end) = (doc.field_offset(*key, h.start), doc.field_offset(*key, h.end));
         let mut at = start;
         let mut i = rich.visible_at(start);
         while at < end {
@@ -1918,6 +2002,48 @@ mod tests {
         let doc = Doc::parse("");
         let c = edit(&doc, key, 0..0, "# not a heading", &Attr::default());
         assert_eq!(text_of(&c), "\\# not a heading");
+    }
+
+    #[test]
+    fn a_bar_typed_into_a_note_link_keeps_where_it_leads() {
+        let doc = Doc::parse("See [[Week 2]] now");
+        let key = FieldKey::body(0);
+        let attr = doc.rich(key).content.inherit(8);
+        let c = edit(&doc, key, 8..8, "|", &attr);
+        assert_eq!(text_of(&c), "See [[Week 2|Week| 2]] now");
+        let r = Doc::parse(&c.text).rich(key);
+        assert_eq!(r.content.text, "See Week| 2 now");
+        assert_eq!(r.content.attr[4].link.as_deref(), Some(&Link::Wiki(Some("Week 2".into()))));
+    }
+
+    #[test]
+    fn replacing_what_the_reader_sees_writes_text_not_markdown() {
+        let text = "| Part | Job |\n| --- | --- |\n| Nucleus | DNA |\nThe DNA is *here*\n";
+        let hits = super::super::matches(text, "DNA");
+        let (out, ends) = replace_visible(text, &hits, "DNA | *RNA*");
+        assert_eq!(out, "| Part | Job |\n| --- | --- |\n| Nucleus | DNA \\| \\*RNA\\* |\nThe DNA | \\*RNA\\* is *here*\n");
+        let doc = Doc::parse(&out);
+        assert_eq!(doc.rich(FieldKey { block: 0, row: 1, col: 1 }).content.text, "DNA | *RNA*");
+        assert_eq!(doc.rich(FieldKey::body(1)).content.text, "The DNA | *RNA* is here");
+        // Each replacement's end, in the new text.
+        let first = ends[0].unwrap();
+        assert_eq!(&out[..first], "| Part | Job |\n| --- | --- |\n| Nucleus | DNA \\| \\*RNA\\*");
+        assert!(out[..ends[1].unwrap()].ends_with("The DNA | \\*RNA\\*"));
+    }
+
+    #[test]
+    fn find_keeps_matches_after_an_escaped_pipe_in_a_cell() {
+        let text = "| a | b |\n| --- | --- |\n| DNA \\| RNA | x |\n";
+        let mut hits = super::super::matches(text, "RNA");
+        retain_visible(text, &mut hits);
+        assert_eq!(hits.len(), 1, "the match after the escaped pipe is visible");
+        // Only the pipe the reader sees counts, not the borders.
+        let mut bars = super::super::matches(text, "|");
+        retain_visible(text, &mut bars);
+        assert_eq!(bars.len(), 1);
+        let doc = Doc::parse(text);
+        let cell = FieldKey { block: 0, row: 1, col: 0 };
+        assert_eq!(doc.locate(hits[0].start), Caret::Field(cell, 6));
     }
 
     #[test]

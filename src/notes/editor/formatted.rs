@@ -41,7 +41,7 @@ use crate::model::Settings;
 use crate::notes::{
     markdown::{
         commands,
-        rich::{self, Attr, Back, Caret, Content, Doc, FieldKey, FieldKind, Kind, LineStyle, Link, TableOp},
+        rich::{self, typing_attr, Attr, Back, Caret, Content, Doc, FieldKey, FieldKind, Kind, LineStyle, Link, TableOp},
         Block, List, Style,
     },
     paper,
@@ -535,24 +535,6 @@ fn diff(old: &str, new: &str, caret: Option<usize>) -> (Range<usize>, String) {
     (p..end, b[p..p + added].iter().collect())
 }
 
-/// The styles text typed over `range` takes: those of the character before
-/// the caret, or of the first replaced character (a replaced link label stays
-/// a link).
-fn typing_attr(c: &Content, range: &Range<usize>) -> Attr {
-    if c.is_empty() || range.is_empty() || range.start >= c.len() {
-        return c.inherit(range.start.min(c.len()));
-    }
-    let end = range.end.min(c.len());
-    let mut a = c.attr[range.start].clone();
-    if c.attr[range.start..end].iter().any(|x| x.link != a.link) {
-        a.link = None;
-    }
-    if !c.attr[range.start..end].iter().all(|x| x.has(rich::CODE)) {
-        a.marks &= !rich::CODE;
-    }
-    a
-}
-
 /// The word around caret position `at` (letters, digits, `'` and `_`).
 fn word_at(text: &str, at: usize) -> Option<Range<usize>> {
     let chars: Vec<char> = text.chars().collect();
@@ -629,8 +611,8 @@ impl Formatted {
                 break;
             }
             let rich = rich.get_or_insert_with(|| self.doc.rich(key));
-            let a = rich.visible_at(h.start.saturating_sub(range.start));
-            let b = rich.visible_at(h.end.min(range.end) - range.start).max(a + 1);
+            let a = rich.visible_at(self.doc.field_offset(key, h.start));
+            let b = rich.visible_at(self.doc.field_offset(key, h.end)).max(a + 1);
             out.push((a..b, i == active));
         }
         out
@@ -835,6 +817,8 @@ impl Formatted {
         self.deferred.clear();
         self.pending = None;
         self.link = None;
+        // Provisional input-method text is dropped, never written later.
+        self.buf.clone_from(&self.content.text);
     }
 
     /// Nothing typed is waiting to be written into the note.
@@ -1651,11 +1635,7 @@ impl Formatted {
                 let kind = self.doc.field_kind(key);
                 let url = pasted.trim();
                 if kind == Some(FieldKind::Literal) {
-                    let text = if self.doc.newline == "\r\n" {
-                        pasted.replace("\r\n", "\n").replace('\n', "\r\n")
-                    } else {
-                        pasted.replace("\r\n", "\n")
-                    };
+                    let text = self.with_newlines(pasted);
                     let c = rich::edit(&self.doc, key, range, &text, &Attr::default());
                     self.apply(cx, c.text, c.caret, EditKind::Other);
                 } else if !range.is_empty() && commands::is_web_url(url) {
@@ -1670,14 +1650,26 @@ impl Formatted {
             Focus::Block(b) => {
                 let end = self.doc.blocks[b].range.end;
                 let nl = self.doc.newline;
+                let pasted = self.with_newlines(pasted);
                 let text = format!("{}{nl}{pasted}{}", &self.doc.src[..end], &self.doc.src[end..]);
                 let at = end + nl.len() + pasted.len();
                 self.apply(cx, text, Caret::Source(at), EditKind::Other);
             }
             Focus::All => {
+                let pasted = self.with_newlines(pasted);
                 let at = pasted.len();
-                self.apply(cx, pasted.to_owned(), Caret::Source(at), EditKind::Other);
+                self.apply(cx, pasted, Caret::Source(at), EditKind::Other);
             }
+        }
+    }
+
+    /// Pasted text with the note's own line breaks.
+    fn with_newlines(&self, pasted: &str) -> String {
+        let unix = pasted.replace("\r\n", "\n");
+        if self.doc.newline == "\r\n" {
+            unix.replace('\n', "\r\n")
+        } else {
+            unix
         }
     }
 
@@ -2262,9 +2254,12 @@ impl Formatted {
         }
         self.geo = geo;
 
-        // The TextEdit's typing, then what the clicks asked for.
+        // The TextEdit's typing, then what the clicks asked for. Typing that
+        // followed a command this frame is written too: the command's edit
+        // already reset the buffer to the new text, and the next command,
+        // waiting for the next frame, must see this typing in the note.
         if let Some(before) = before {
-            if !cx.output.changed && self.buf != self.content.text && !cx.composing {
+            if self.buf != self.content.text && !cx.composing {
                 self.commit(cx, before);
             }
         }
@@ -2516,6 +2511,11 @@ pub(super) fn show(
 
     let mut action = ed.pending.take().filter(|_| !ed.composing);
     if has_focus && !ime_event && !ed.composing {
+        // A command acts on the note with everything typed before it.
+        if f.buf != f.content.text {
+            let before = f.sel.range.clone();
+            f.commit(&mut cx, before);
+        }
         // The open suggestions take Up, Down, Enter, Tab and Escape.
         if let Some(pick) = ed.links.keys(ui) {
             f.insert_pick(&mut cx, pick);
@@ -3067,6 +3067,49 @@ mod tests {
         assert_eq!(history.undo(&mut other), None);
         assert_eq!(other, "zzz");
         assert!(history.undo.is_empty() && history.redo.is_empty());
+    }
+
+    #[test]
+    fn switching_modes_mid_composition_drops_the_provisional_text() {
+        let mut h = H::new("abc");
+        // An input method's unfinished text, when Settings switches modes.
+        h.ed.rich.buf.push('か');
+        h.ed.composing = true;
+        h.settings.editor_markdown = true;
+        h.frame(Vec::new());
+        h.ed.composing = false;
+        // Source editing doesn't wait for the formatted editor.
+        super::super::toggle_mode(&mut h.ed);
+        h.frame(Vec::new());
+        assert!(h.ed.reading, "reading view opens");
+        super::super::toggle_mode(&mut h.ed);
+        h.settings.editor_markdown = false;
+        h.frame(Vec::new());
+        h.frame(Vec::new());
+        assert!(!h.ed.reading);
+        assert_eq!(h.note.text, "abc", "the provisional text is never written");
+    }
+
+    #[test]
+    fn pasting_onto_a_picture_uses_the_notes_line_breaks() {
+        let mut h = H::new("![x](a.png)\r\nend");
+        h.ed.rich.set_sel(Sel::block(0));
+        h.ed.rich.want_focus = true;
+        h.frame(Vec::new());
+        h.frame(vec![Event::Paste("one\ntwo".into())]);
+        h.frame(Vec::new());
+        assert_eq!(h.note.text, "![x](a.png)\r\none\r\ntwo\r\nend");
+    }
+
+    #[test]
+    fn typing_between_two_commands_in_one_frame_is_kept() {
+        let enter = || press(Key::Enter, Modifiers::NONE);
+        let mut h = H::new("- milk");
+        h.frame(vec![enter(), Event::Text("eggs".into()), enter(), Event::Text("tea".into())]);
+        for _ in 0..4 {
+            h.frame(Vec::new());
+        }
+        assert_eq!(h.note.text, "- milk\n- eggs\n- tea");
     }
 
     #[test]

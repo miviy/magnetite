@@ -10,6 +10,7 @@ use std::{
     collections::HashMap,
     path::{Path, PathBuf},
     sync::mpsc,
+    time::SystemTime,
 };
 
 /// Larger files aren't read.
@@ -24,11 +25,22 @@ const BUDGET: usize = 160 << 20;
 const THREADS: usize = 2;
 /// A link that found no file is looked up again after this many seconds.
 const RETRY: f64 = 3.0;
+/// How often a shown picture's file is checked for changes, in seconds.
+const RECHECK: f64 = 2.0;
+/// Memory one decode may allocate.
+const MAX_ALLOC: u64 = 256 << 20;
+
+/// When a picture's file last changed, and when that was last looked at.
+#[derive(Clone, Copy)]
+struct Stamp {
+    modified: Option<SystemTime>,
+    checked: f64,
+}
 
 enum Entry {
     Waiting,
-    Ready { texture: TextureHandle, used: u64 },
-    Failed(&'static str),
+    Ready { texture: TextureHandle, used: u64, stamp: Stamp },
+    Failed { why: &'static str, stamp: Stamp },
 }
 
 pub(super) enum Pic {
@@ -37,7 +49,7 @@ pub(super) enum Pic {
     Failed(&'static str),
 }
 
-type Decoded = (PathBuf, Result<ColorImage, &'static str>);
+type Decoded = (PathBuf, Option<SystemTime>, Result<ColorImage, &'static str>);
 
 pub(super) struct Images {
     entries: HashMap<PathBuf, Entry>,
@@ -99,61 +111,82 @@ impl Images {
         self.sizes.get(path).copied()
     }
 
-    /// The picture to draw now, loading it if needed.
+    /// The picture to draw now, loading it if needed. A file that changed
+    /// since it was read (saved again, or finished copying) loads again.
     pub(super) fn get(&mut self, ctx: &egui::Context, path: &Path) -> Pic {
-        self.receive(ctx);
+        let now = ctx.input(|i| i.time);
+        self.receive(ctx, now);
+        let stale = match self.entries.get_mut(path) {
+            Some(Entry::Ready { stamp, .. } | Entry::Failed { stamp, .. }) if now - stamp.checked >= RECHECK => {
+                stamp.checked = now;
+                modified(path) != stamp.modified
+            }
+            _ => false,
+        };
+        if stale {
+            if let Some(Entry::Ready { texture, .. }) = self.entries.remove(path) {
+                let [w, h] = texture.size();
+                self.bytes = self.bytes.saturating_sub(w * h * 4);
+            }
+        }
         match self.entries.get_mut(path) {
-            Some(Entry::Ready { texture, used }) => {
+            Some(Entry::Ready { texture, used, .. }) => {
                 *used = self.frame;
                 Pic::Ready(texture.id())
             }
-            Some(Entry::Failed(why)) => Pic::Failed(why),
+            Some(Entry::Failed { why, .. }) => Pic::Failed(why),
             Some(Entry::Waiting) => Pic::Loading,
             None => {
                 self.entries.insert(path.to_owned(), Entry::Waiting);
                 self.queue.push(path.to_owned());
-                self.start(ctx);
+                self.start(ctx, now);
                 Pic::Loading
             }
         }
     }
 
-    fn start(&mut self, ctx: &egui::Context) {
+    fn start(&mut self, ctx: &egui::Context, now: f64) {
         while self.running < THREADS {
             let Some(path) = self.queue.pop() else { break };
             let tx = self.tx.clone();
             let repaint = ctx.clone();
             let job = path.clone();
             let spawned = std::thread::Builder::new().name("picture".into()).spawn(move || {
+                let modified = modified(&job);
                 let result = decode(&job);
-                let _ = tx.send((job, result));
+                let _ = tx.send((job, modified, result));
                 repaint.request_repaint();
             });
             match spawned {
                 Ok(_) => self.running += 1,
                 Err(_) => {
-                    self.entries.insert(path, Entry::Failed("Couldn't load the picture"));
+                    let stamp = Stamp { modified: None, checked: now };
+                    self.entries.insert(path, Entry::Failed { why: "Couldn't load the picture", stamp });
                 }
             }
         }
     }
 
-    fn receive(&mut self, ctx: &egui::Context) {
-        while let Ok((path, result)) = self.rx.try_recv() {
+    fn receive(&mut self, ctx: &egui::Context, now: f64) {
+        while let Ok((path, modified, result)) = self.rx.try_recv() {
             self.running = self.running.saturating_sub(1);
+            let stamp = Stamp { modified, checked: now };
             let entry = match result {
                 Ok(image) => {
                     let [w, h] = image.size;
                     self.sizes.insert(path.clone(), egui::vec2(w as f32, h as f32));
                     self.bytes += w * h * 4;
                     let name = format!("note-picture:{}", path.display());
-                    Entry::Ready { texture: ctx.load_texture(name, image, TextureOptions::LINEAR), used: self.frame }
+                    Entry::Ready { texture: ctx.load_texture(name, image, TextureOptions::LINEAR), used: self.frame, stamp }
                 }
-                Err(why) => Entry::Failed(why),
+                Err(why) => Entry::Failed { why, stamp },
             };
-            self.entries.insert(path, entry);
+            if let Some(Entry::Ready { texture, .. }) = self.entries.insert(path, entry) {
+                let [w, h] = texture.size();
+                self.bytes = self.bytes.saturating_sub(w * h * 4);
+            }
         }
-        self.start(ctx);
+        self.start(ctx, now);
     }
 
     /// Free the textures used longest ago while over budget, never one drawn
@@ -179,6 +212,11 @@ impl Images {
     }
 }
 
+/// When the file at `path` last changed, if it can be read.
+fn modified(path: &Path) -> Option<SystemTime> {
+    std::fs::metadata(path).and_then(|m| m.modified()).ok()
+}
+
 fn decode(path: &Path) -> Result<ColorImage, &'static str> {
     let meta = std::fs::metadata(path).map_err(|_| "Couldn't read the picture")?;
     if !meta.is_file() {
@@ -194,9 +232,13 @@ fn decode(path: &Path) -> Result<ColorImage, &'static str> {
     let mut limits = image::Limits::default();
     limits.max_image_width = Some(MAX_DIMENSION);
     limits.max_image_height = Some(MAX_DIMENSION);
-    limits.max_alloc = Some(512 << 20);
+    limits.max_alloc = Some(MAX_ALLOC);
     reader.limits(limits);
-    let picture = reader.decode().map_err(|_| "Only PNG and JPEG pictures are shown")?;
+    let picture = reader.decode().map_err(|e| match e {
+        image::ImageError::Unsupported(_) => "Only PNG and JPEG pictures are shown",
+        image::ImageError::Limits(_) => "The picture is too large to show",
+        _ => "Couldn't read the picture",
+    })?;
     let picture = if picture.width() > MAX_SIDE || picture.height() > MAX_SIDE {
         picture.resize(MAX_SIDE, MAX_SIDE, image::imageops::FilterType::Triangle)
     } else {
