@@ -711,7 +711,8 @@ pub(crate) enum Retarget {
 }
 
 /// Bring a waiting `fix` for a link in the note at `src` up to date:
-/// write it for wherever its goal is now.
+/// write it for wherever its goal is now. The anchor stays the one the fix
+/// writes, which a rename of the title heading may have changed.
 pub(crate) fn retarget(names: &Names, src: &str, fix: &Fix) -> Retarget {
     let goal = if fix.folder {
         if !names.is_folder(&fix.goal) {
@@ -724,9 +725,96 @@ pub(crate) fn retarget(names: &Names, src: &str, fix: &Fix) -> Retarget {
         }
         Goal::Note(&fix.goal)
     };
+    if parse_link(&fix.from).path.is_empty() {
+        // `#heading` alone names the note it is in, wherever that is.
+        return Retarget::Fix(fix.clone());
+    }
     match rewrite_dest(names, fix.kind, &fix.from, src, goal) {
-        Some(to) => Retarget::Fix(Fix { to, ..fix.clone() }),
+        Some(to) => Retarget::Fix(Fix { to: anchor_as_in(&to, &fix.to), ..fix.clone() }),
         None => Retarget::Unnamed,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Anchors to a note's title heading
+// ---------------------------------------------------------------------------
+
+/// A rename that also rewrote the note's title heading (`# old` became
+/// `# new`, see [`LinkIndex::retitle`]).
+pub(crate) struct Retitle<'a> {
+    /// The note's path before the rename.
+    pub rel: &'a str,
+    pub old: &'a str,
+    pub new: &'a str,
+}
+
+/// Where the anchor of a link destination as written lies: after its first
+/// `#`, up to a `|` or the `>` of a `<…>` destination, as [`parse_link`]
+/// reads it.
+fn anchor_range(dest: &str) -> Option<Range<usize>> {
+    let mut start = dest.len() - dest.trim_start().len();
+    let mut s = dest.trim();
+    if let Some(inner) = s.strip_prefix('<').and_then(|x| x.strip_suffix('>')) {
+        s = inner;
+        start += 1;
+    }
+    if let Some(i) = s.find('|') {
+        s = &s[..i];
+    }
+    let hash = s.find('#')?;
+    Some(start + hash + 1..start + s.len())
+}
+
+/// `dest` with the anchor that `like` is written with (both as written).
+fn anchor_as_in(dest: &str, like: &str) -> String {
+    match (anchor_range(dest), anchor_range(like)) {
+        (Some(a), Some(b)) => format!("{}{}{}", &dest[..a.start], &like[b], &dest[a.end..]),
+        _ => dest.to_owned(),
+    }
+}
+
+/// The anchor to write in place of `anchor` (decoded) when it named a title
+/// heading `old` that now reads `new`: the new title in the form the link
+/// used, its text or its slug. `None` when it names another heading, or
+/// still names the title.
+fn retitled_anchor(anchor: &str, old: &str, new: &str) -> Option<String> {
+    if !heading_matches(old, anchor) || heading_matches(new, anchor) {
+        return None;
+    }
+    let as_slug = anchor != old && slug(anchor) == anchor && !slug(new).is_empty();
+    Some(if as_slug { slug(new) } else { new.to_owned() })
+}
+
+/// `dest` (a link of `kind`, as written) with its anchor replaced by
+/// `anchor`, encoded the way the rest of `dest` is.
+fn with_anchor(kind: LinkKind, dest: &str, anchor: &str) -> String {
+    let Some(range) = anchor_range(dest) else { return dest.to_owned() };
+    let encoded = match kind {
+        LinkKind::Wiki => encode_wiki(anchor),
+        _ => {
+            let t = dest.trim();
+            let angle = t.len() >= 2 && t.starts_with('<') && t.ends_with('>');
+            encode_md(anchor, angle || dest.contains(' '))
+        }
+    };
+    format!("{}{encoded}{}", &dest[..range.start], &dest[range.end..])
+}
+
+/// Give the link `dest` (of `kind`, in the note at `src`) the new title as
+/// its anchor if it named the old one: in the plan's fix for that link, or
+/// in a new fix.
+fn retitle_link(plan: &mut Plan, src: &str, kind: LinkKind, dest: &str, goal: &str, t: &Retitle) {
+    let Some(anchor) = parse_link(dest).anchor.and_then(|a| retitled_anchor(&a, t.old, t.new)) else { return };
+    let fixes = plan.fixes.entry(src.to_owned()).or_default();
+    match fixes.iter_mut().find(|f| f.kind == kind && f.from == dest) {
+        Some(f) => f.to = with_anchor(kind, &f.to, &anchor),
+        None => fixes.push(Fix {
+            kind,
+            from: dest.to_owned(),
+            to: with_anchor(kind, dest, &anchor),
+            goal: goal.to_owned(),
+            folder: false,
+        }),
     }
 }
 
@@ -1070,9 +1158,7 @@ impl LinkIndex {
     /// notes as they were. Links that led nowhere are left alone: a note
     /// created or restored under their name is what they asked for.
     pub(crate) fn plan(&self, new: &Names, moves: &[(String, String)], created: &[String]) -> Plan {
-        let mapped = |rel: &str| -> String {
-            moves.iter().find_map(|(old, to)| rewrite_rel(old, to, rel)).unwrap_or_else(|| rel.to_owned())
-        };
+        let mapped = |rel: &str| moved(moves, rel);
         let touched = |rel: &str| moves.iter().any(|(old, _)| rel == old || is_within(rel, old));
         // Names that could now win a link written as a name.
         let mut stems: HashSet<String> = HashSet::new();
@@ -1176,6 +1262,39 @@ impl LinkIndex {
             }
         }
         plan
+    }
+
+    /// For a rename that also rewrote the note's title heading: adds to
+    /// `plan` (made by [`LinkIndex::plan`] for the same `moves`) the
+    /// rewrites that keep `#anchor` links to that heading working. An anchor
+    /// that named the old title, by its text or its slug, gets the new
+    /// title in the same form; anchors to other headings are left alone.
+    /// `own` is the renamed note's text when it is open, for its links to
+    /// its own headings (`[[#Title]]`), which aren't indexed.
+    pub(crate) fn retitle(&self, plan: &mut Plan, new: &Names, moves: &[(String, String)], t: &Retitle, own: Option<&str>) {
+        let goal = moved(moves, t.rel);
+        let mut sources: Vec<&String> = self.files.keys().collect();
+        sources.sort();
+        for src_old in sources {
+            let src = moved(moves, src_old);
+            if is_within(&src, TRASH_DIR) || !new.is_note(&src) {
+                continue;
+            }
+            for l in &self.files[src_old].links {
+                let into = matches!(&l.to, To::Note(to) if **to == *t.rel);
+                if into && !plan.lost.iter().any(|(n, d)| *n == src && *d == *l.dest) {
+                    retitle_link(plan, &src, l.kind, &l.dest, &goal, t);
+                }
+            }
+        }
+        if let Some(text) = own {
+            let mut seen: HashSet<(LinkKind, &str)> = HashSet::new();
+            for_each_link(text, |span| {
+                if span.kind != LinkKind::Url && parse_link(span.dest).path.is_empty() && seen.insert((span.kind, span.dest)) {
+                    retitle_link(plan, &goal, span.kind, span.dest, &goal, t);
+                }
+            });
+        }
     }
 
     /// Suggestions for the text typed after `[[` in the note at `cur_rel`
@@ -1411,6 +1530,11 @@ impl Plan {
     }
 }
 
+/// Where `rel` is after `moves` (a moved folder takes its contents along).
+fn moved(moves: &[(String, String)], rel: &str) -> String {
+    moves.iter().find_map(|(old, to)| rewrite_rel(old, to, rel)).unwrap_or_else(|| rel.to_owned())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1538,6 +1662,56 @@ mod tests {
         assert_eq!(m("Cells", "Bio/Index.md").as_deref(), Some("Cell%20biology"));
         let folder = rewrite_dest(&n, LinkKind::Wiki, "Old notes", "Chem/Lab.md", Goal::Folder("Bio/Notes"));
         assert_eq!(folder.as_deref(), Some("Bio/Notes"));
+    }
+
+    /// When the title heading `# Cells` becomes `# Cell biology`, anchors
+    /// that named it get the new title in the form they used: its text, or
+    /// its slug. Anchors to other headings, and anchors that still name the
+    /// title, stay as they are.
+    #[test]
+    fn anchors_to_a_retitled_heading_keep_their_form() {
+        let retitled = |kind: LinkKind, dest: &str, old: &str, new: &str| {
+            let anchor = parse_link(dest).anchor.and_then(|a| retitled_anchor(&a, old, new))?;
+            Some(with_anchor(kind, dest, &anchor))
+        };
+        let w = |dest: &str| retitled(LinkKind::Wiki, dest, "Cells", "Cell biology");
+        let m = |dest: &str| retitled(LinkKind::Markdown, dest, "Cells", "Cell biology");
+        assert_eq!(w("Cell biology#Cells").as_deref(), Some("Cell biology#Cell biology"));
+        assert_eq!(w("Cell biology#cells").as_deref(), Some("Cell biology#cell-biology"));
+        assert_eq!(w("Cell biology#CELLS").as_deref(), Some("Cell biology#Cell biology"));
+        assert_eq!(w("#Cells").as_deref(), Some("#Cell biology"));
+        assert_eq!(w("Cell biology#Parts"), None);
+        assert_eq!(w("Cell biology"), None);
+        assert_eq!(m("Cell%20biology.md#Cells").as_deref(), Some("Cell%20biology.md#Cell%20biology"));
+        assert_eq!(m("Cell%20biology.md#cells").as_deref(), Some("Cell%20biology.md#cell-biology"));
+        assert_eq!(m("<Cell biology.md#Cells>").as_deref(), Some("<Cell biology.md#Cell biology>"));
+        assert_eq!(m("#cells").as_deref(), Some("#cell-biology"));
+        assert_eq!(m("../Bio/Cell%20biology.md#parts"), None);
+        // A new title that still matches the anchor needs nothing.
+        assert_eq!(retitled(LinkKind::Wiki, "Cells#cells", "Cells", "CELLS"), None);
+        assert_eq!(retitled(LinkKind::Wiki, "Ideas#key-ideas", "Key ideas", "Key Ideas"), None);
+        // Characters that would end the link are encoded, and decode back.
+        for (kind, dest, want, text) in [
+            (LinkKind::Wiki, "A#Cells", "A#C%23 [draft%5D (1)", "[[A#C%23 [draft%5D (1)]] after"),
+            (LinkKind::Markdown, "A.md#Cells", "A.md#C%23%20[draft]%20%281%29", "[x](A.md#C%23%20[draft]%20%281%29) after"),
+        ] {
+            let out = retitled(kind, dest, "Cells", "C# [draft] (1)");
+            assert_eq!(out.as_deref(), Some(want));
+            assert_eq!(parse_link(want).anchor.as_deref(), Some("C# [draft] (1)"));
+            let found: Vec<String> = note_links(text).into_iter().map(|l| l.dest.into()).collect();
+            assert_eq!(found, [want], "{want} is read back as a link");
+        }
+    }
+
+    /// A rewrite that has to wait keeps the anchor it was planned with.
+    #[test]
+    fn waiting_fixes_keep_their_new_anchor() {
+        let n = names(&["Bio", "Bio/Cell biology.md", "Bio/Lab.md"]);
+        let fix = |kind, from: &str, to: &str| Fix { kind, from: from.into(), to: to.into(), goal: "Bio/Cell biology.md".into(), folder: false };
+        let wiki = fix(LinkKind::Wiki, "Cells#Cells", "Cell biology#Cell biology");
+        assert_eq!(retarget(&n, "Bio/Lab.md", &wiki), Retarget::Fix(wiki.clone()));
+        let own = fix(LinkKind::Markdown, "#cells", "#cell-biology");
+        assert_eq!(retarget(&n, "Bio/Cell biology.md", &own), Retarget::Fix(own.clone()));
     }
 
     #[test]

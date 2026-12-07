@@ -37,7 +37,7 @@ use crate::notes::editor;
 use crate::shortcuts::Action as Shortcut;
 use crate::notes::links::{
     external_url, has_md_ext, heading_matches, is_file_link, join_rel, link_stem, other_url_scheme, parse_link, LinkIndex,
-    LinkTarget, Names,
+    LinkTarget, Names, Retitle,
 };
 #[cfg(test)]
 use crate::notes::links::{percent_decode, slug};
@@ -1871,10 +1871,9 @@ fn commit_rename(st: &mut AppState) {
         Ok(new_rel) => {
             st.store.dirty |= st.store.auto_note_names.remove(super::path_key(&r.rel).as_ref()).is_some();
             path_changed(st, &r.rel, &new_rel);
-            if was_open {
-                sync_open_heading(st, &r.orig);
-            }
-            links_after(st, &[(r.rel.clone(), new_rel)], &[]);
+            let retitled = if was_open { sync_open_heading(st, &r.orig) } else { None };
+            let retitle = retitled.as_deref().map(|new| Retitle { rel: &r.rel, old: r.orig.trim(), new });
+            linking::links_after_retitle(st, &[(r.rel.clone(), new_rel)], &[], retitle.as_ref());
         }
         Err(e) => st.toast_err(format!("Could not rename \u{201c}{}\u{201d}: {e}", r.orig)),
     }
@@ -1904,8 +1903,9 @@ fn commit_title(st: &mut AppState) {
         Ok(new_rel) => {
             st.store.dirty |= st.store.auto_note_names.remove(super::path_key(&old_rel).as_ref()).is_some();
             path_changed(st, &old_rel, &new_rel);
-            sync_open_heading(st, &old_title);
-            links_after(st, &[(old_rel, new_rel)], &[]);
+            let retitled = sync_open_heading(st, &old_title);
+            let retitle = retitled.as_deref().map(|new| Retitle { rel: &old_rel, old: old_title.trim(), new });
+            linking::links_after_retitle(st, &[(old_rel.clone(), new_rel)], &[], retitle.as_ref());
         }
         Err(e) => {
             st.toast_err(format!("Could not rename: {e}"));
@@ -1915,15 +1915,16 @@ fn commit_title(st: &mut AppState) {
 }
 
 /// After renaming the open note: keep a first-line `# Title` heading that
-/// mirrored the old title in step with the new one.
-fn sync_open_heading(st: &mut AppState, old_title: &str) {
-    let Some(n) = st.open_note.as_mut() else { return };
+/// mirrored the old title in step with the new one. Returns the heading's
+/// new text when it changed.
+fn sync_open_heading(st: &mut AppState, old_title: &str) -> Option<String> {
+    let n = st.open_note.as_mut()?;
     let new_title = n.title().to_string();
-    if let Some(text) = sync_heading(&n.text, old_title, &new_title) {
-        n.text = text;
-        n.last_edit = Some(Instant::now());
-        st.notes_ui.outline.stale = true;
-    }
+    let text = sync_heading(&n.text, old_title, &new_title)?;
+    n.text = text;
+    n.last_edit = Some(Instant::now());
+    st.notes_ui.outline.stale = true;
+    Some(new_title)
 }
 
 /// Keep ownership of automatic names, and the targets of links to their old
