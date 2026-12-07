@@ -8,7 +8,7 @@
 //! the page shows a warning until it is fixed or dismissed.
 use super::*;
 use crate::notes::images::links::Edit;
-use crate::notes::links::{apply_fixes, moved_char_index, retarget, Fix, Plan, Retarget};
+use crate::notes::links::{apply_fixes, moved_char_index, retarget, retitle_fix, Fix, Plan, Retarget, Retitle};
 use crate::notes::store::hash_str;
 
 /// Most notes listed under "Linked from" (each one is read for its line).
@@ -107,8 +107,25 @@ pub(crate) fn links_before(st: &mut AppState) {
 /// links may already use. Rewrites links so that each keeps leading where
 /// it led before.
 pub(crate) fn links_after(st: &mut AppState, moves: &[(String, String)], created: &[String]) {
+    links_after_retitle(st, moves, created, None);
+}
+
+/// [`links_after`] for a rename that also rewrote the note's title heading:
+/// links to that heading by its old text or slug get the new one.
+pub(super) fn links_after_retitle(st: &mut AppState, moves: &[(String, String)], created: &[String], retitle: Option<&Retitle>) {
     let names = Names::new(&st.notes.entries, &st.store.note_aliases);
-    let plan = st.notes_ui.links.plan(&names, moves, created);
+    let mut plan = st.notes_ui.links.plan(&names, moves, created);
+    if let Some(t) = retitle {
+        let goal = moves.iter().find_map(|(old, to)| rewrite_rel(old, to, t.rel));
+        // Rewrites still waiting to be retried (their goals already moved
+        // with the note) write the new title too.
+        let waiting = st.notes_ui.link_problems.iter_mut().flat_map(|p| &mut p.fixes);
+        for f in waiting.filter(|f| !f.folder && Some(&f.goal) == goal.as_ref()) {
+            retitle_fix(f, t);
+        }
+        let own = st.open_note.as_ref().filter(|n| Some(&n.rel) == goal.as_ref()).map(|n| n.text.as_str());
+        st.notes_ui.links.retitle(&mut plan, &names, moves, t, own);
+    }
     if plan.is_empty() {
         refresh_index(st);
         return;
@@ -132,8 +149,10 @@ fn warn_unchanged(st: &mut AppState, names: &Names, plan: &Plan) {
     let mut notes: HashSet<&str> = plan.lost.iter().map(|(n, _)| n.as_str()).collect();
     for (rel, fixes) in &plan.fixes {
         for f in fixes {
-            let now = names.resolve(&parse_link(&f.from), rel);
-            if now.is_none() || now != names.resolve(&parse_link(&f.to), rel) {
+            let (from, to) = (parse_link(&f.from), parse_link(&f.to));
+            let now = names.resolve(&from, rel);
+            // A changed anchor names a heading that changed.
+            if from.anchor != to.anchor || now.is_none() || now != names.resolve(&to, rel) {
                 links += 1;
                 notes.insert(rel);
             }
@@ -855,6 +874,159 @@ mod tests {
         commit_rename(&mut st);
         assert_eq!(st.notes.read("Notes/Index.md").unwrap(), "See [[Summary]] and [[photo.png]].");
         assert!(st.notes_ui.link_problems.is_empty());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    /// Renaming the open note rewrites its title heading. Anchors that
+    /// named the old title, by its text or its slug, in wiki and Markdown
+    /// links, in other notes and in the note itself, get the new one;
+    /// anchors to other headings stay. A rename that leaves the heading as
+    /// it was leaves the anchors as they were.
+    #[test]
+    fn anchors_to_the_title_heading_follow_a_rename() {
+        let root = std::env::temp_dir().join(format!("magnetite-links-retitle-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let mut st = AppState::new(Storage::new(root.clone()));
+        let bio = st.notes.create_dir("", "Bio").unwrap();
+        st.notes.create_note(&bio, "Cells", crate::notes::format::Format::Markdown, "# Cells\n\n## Parts\nUp: [[#Cells]], [top](#cells), [[Cells#Cells]]; [[#Parts]].\n").unwrap();
+        st.notes
+            .create_note(
+                &bio,
+                "Lab",
+                crate::notes::format::Format::Markdown,
+                "[[Cells#Cells]] [[Cells#cells]] [[Cells#Parts]] [[Cells#Cells|the top]]\n\
+                 [a](Cells.md#Cells) [b](Cells.md#cells) [c](<Cells.md#Cells>) [d](Cells.md#parts)\n",
+            )
+            .unwrap();
+
+        // From the breadcrumb, with the note open.
+        assert!(st.open_note("Bio/Cells.md"));
+        st.notes_ui.rename = Some(Rename { rel: "Bio/Cells.md".into(), orig: "Cells".into(), buf: "Cell biology".into(), focus: false });
+        commit_rename(&mut st);
+        assert_eq!(open_rel(&st), "Bio/Cell biology.md");
+        assert_eq!(
+            st.open_note.as_ref().unwrap().text,
+            "# Cell biology\n\n## Parts\nUp: [[#Cell biology]], [top](#cell-biology), [[Cell biology#Cell biology]]; [[#Parts]].\n"
+        );
+        assert_eq!(
+            st.notes.read("Bio/Lab.md").unwrap(),
+            "[[Cell biology#Cell biology]] [[Cell biology#cell-biology]] [[Cell biology#Parts]] [[Cell biology#Cell biology|the top]]\n\
+             [a](Cell%20biology.md#Cell%20biology) [b](Cell%20biology.md#cell-biology) [c](<Cell biology.md#Cell biology>) \
+             [d](Cell%20biology.md#parts)\n"
+        );
+        assert!(st.notes_ui.link_problems.is_empty());
+        assert!(st.save_all());
+        refresh_index(&mut st);
+        for dest in ["Cell biology#Cell biology", "Cell biology#cell-biology", "Cell%20biology.md#Cell%20biology", "<Cell biology.md#Cell biology>"] {
+            assert!(!st.notes_ui.links.broken(dest, "Bio/Lab.md"), "{dest}");
+        }
+
+        // From the title field, a second time.
+        st.notes_ui.title_for = Some("Bio/Cell biology.md".into());
+        st.notes_ui.title_buf = "Biology".into();
+        commit_title(&mut st);
+        assert_eq!(open_rel(&st), "Bio/Biology.md");
+        assert_eq!(
+            st.open_note.as_ref().unwrap().text,
+            "# Biology\n\n## Parts\nUp: [[#Biology]], [top](#biology), [[Biology#Biology]]; [[#Parts]].\n"
+        );
+        let lab = st.notes.read("Bio/Lab.md").unwrap();
+        assert!(lab.starts_with("[[Biology#Biology]] [[Biology#biology]] [[Biology#Parts]] [[Biology#Biology|the top]]\n"), "{lab}");
+        assert!(lab.contains("[a](Biology.md#Biology) [b](Biology.md#biology) [c](<Biology.md#Biology>) [d](Biology.md#parts)"), "{lab}");
+        assert!(st.save_all());
+
+        // Renamed while another note is open, the note keeps its heading, so
+        // the open note's links keep their anchors.
+        assert!(st.open_note("Bio/Lab.md"));
+        st.notes_ui.rename = Some(Rename { rel: "Bio/Biology.md".into(), orig: "Biology".into(), buf: "Life".into(), focus: false });
+        commit_rename(&mut st);
+        assert!(st.notes.read("Bio/Life.md").unwrap().starts_with("# Biology\n"));
+        let lab = &st.open_note.as_ref().unwrap().text;
+        assert!(lab.starts_with("[[Life#Biology]] [[Life#biology]] [[Life#Parts]] [[Life#Biology|the top]]\n"), "{lab}");
+        assert!(lab.contains("[a](Life.md#Biology) [b](Life.md#biology) [c](<Life.md#Biology>) [d](Life.md#parts)"), "{lab}");
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    /// A title ending in ` #` reads as a heading without those closing
+    /// hashes, so anchors follow the heading's text, not the file name.
+    #[test]
+    fn anchors_follow_the_heading_text_not_the_file_name() {
+        let root = std::env::temp_dir().join(format!("magnetite-links-retitle-hashes-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let mut st = AppState::new(Storage::new(root.clone()));
+        let bio = st.notes.create_dir("", "Bio").unwrap();
+        st.notes.create_note(&bio, "Cells", crate::notes::format::Format::Markdown, "# Cells\nSee [[#Cells]].\n").unwrap();
+        st.notes.create_note(&bio, "Lab", crate::notes::format::Format::Markdown, "[[Cells#Cells]] [[Cells#cells]]\n").unwrap();
+        let rename = |st: &mut AppState, rel: &str, from: &str, to: &str| {
+            st.notes_ui.rename = Some(Rename { rel: rel.into(), orig: from.into(), buf: to.into(), focus: false });
+            commit_rename(st);
+        };
+        assert!(st.open_note("Bio/Cells.md"));
+        // `# Cells #` still reads as the heading "Cells": anchors stay.
+        rename(&mut st, "Bio/Cells.md", "Cells", "Cells #");
+        assert_eq!(open_rel(&st), "Bio/Cells #.md");
+        assert_eq!(st.open_note.as_ref().unwrap().text, "# Cells #\nSee [[#Cells]].\n");
+        let lab = st.notes.read("Bio/Lab.md").unwrap();
+        assert!(lab.contains("#Cells]] ") && lab.ends_with("#cells]]\n"), "{lab}");
+        // And from there, anchors to "Cells" follow the next title.
+        rename(&mut st, "Bio/Cells #.md", "Cells #", "Biology");
+        assert_eq!(st.open_note.as_ref().unwrap().text, "# Biology\nSee [[#Biology]].\n");
+        assert_eq!(st.notes.read("Bio/Lab.md").unwrap(), "[[Biology#Biology]] [[Biology#biology]]\n");
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    /// A rewrite that fails waits with the new title as its anchor; when the
+    /// title changes again before the retry, the waiting anchor follows.
+    #[test]
+    fn waiting_anchor_fixes_follow_later_retitles() {
+        let root = std::env::temp_dir().join(format!("magnetite-links-retitle-waiting-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let mut st = AppState::new(Storage::new(root.clone()));
+        let bio = st.notes.create_dir("", "Bio").unwrap();
+        st.notes.create_note(&bio, "Cells", crate::notes::format::Format::Markdown, "# Cells\n").unwrap();
+        // A note that isn't UTF-8 can't be rewritten.
+        let lab = st.notes.abs("Bio/Lab.md").unwrap();
+        std::fs::write(&lab, b"See [[Cells#Cells]] \xff\n").unwrap();
+        st.notes.scan();
+        let rename = |st: &mut AppState, rel: &str, from: &str, to: &str| {
+            st.notes_ui.rename = Some(Rename { rel: rel.into(), orig: from.into(), buf: to.into(), focus: false });
+            commit_rename(st);
+        };
+        assert!(st.open_note("Bio/Cells.md"));
+        rename(&mut st, "Bio/Cells.md", "Cells", "Cell biology");
+        let waiting = |st: &AppState| {
+            let f = &st.notes_ui.link_problems[0].fixes[0];
+            (f.goal.clone(), parse_link(&f.to).anchor)
+        };
+        assert_eq!(waiting(&st), ("Bio/Cell biology.md".into(), Some("Cell biology".into())));
+        rename(&mut st, "Bio/Cell biology.md", "Cell biology", "Biology");
+        assert_eq!(st.open_note.as_ref().unwrap().text, "# Biology\n");
+        assert_eq!(waiting(&st), ("Bio/Biology.md".into(), Some("Biology".into())));
+
+        std::fs::write(&lab, "See [[Cells#Cells]] fixed\n").unwrap();
+        st.notes.scan();
+        run(&mut st, vec![Action::RetryLinks]);
+        assert_eq!(st.notes.read("Bio/Lab.md").unwrap(), "See [[Biology#Biology]] fixed\n");
+        assert!(st.notes_ui.link_problems.is_empty());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    /// With link updates off, a rename that rewrites the title heading says
+    /// that anchors to it stopped working, even where the note's name in
+    /// the link still finds it.
+    #[test]
+    fn anchors_left_alone_are_reported() {
+        let root = std::env::temp_dir().join(format!("magnetite-links-retitle-off-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let mut st = AppState::new(Storage::new(root.clone()));
+        let bio = st.notes.create_dir("", "Bio").unwrap();
+        st.notes.create_note(&bio, "Cells", crate::notes::format::Format::Markdown, "# Cells\nSee [[#Cells]].\n").unwrap();
+        st.settings.link_auto_update = false;
+        assert!(st.open_note("Bio/Cells.md"));
+        st.notes_ui.rename = Some(Rename { rel: "Bio/Cells.md".into(), orig: "Cells".into(), buf: "Cell biology".into(), focus: false });
+        commit_rename(&mut st);
+        assert_eq!(st.open_note.as_ref().unwrap().text, "# Cell biology\nSee [[#Cells]].\n");
+        assert!(st.toasts.iter().any(|t| t.text.starts_with("1 link in 1 note no longer leads")));
         std::fs::remove_dir_all(root).unwrap();
     }
 
