@@ -14,14 +14,14 @@ pub(crate) fn byte_range(text: &str, selection: Range<usize>) -> Range<usize> {
     start..start + byte_at(&text[start..], selection.end.abs_diff(selection.start))
 }
 
-fn selection_after(text: &str, bytes: Range<usize>) -> Range<usize> {
+pub(crate) fn selection_after(text: &str, bytes: Range<usize>) -> Range<usize> {
     let start = text[..bytes.start].chars().count();
     start..start + text[bytes].chars().count()
 }
 
 // Expand on grapheme boundaries so formatting never separates a base letter
 // from its accents or vowel signs.
-fn word_at(text: &str, cursor: usize) -> Option<Range<usize>> {
+pub(crate) fn word_at(text: &str, cursor: usize) -> Option<Range<usize>> {
     let from = text[..cursor].rfind('\n').map_or(0, |offset| offset + 1);
     let line = text[from..].split('\n').next()?;
     let mut word = None;

@@ -205,6 +205,16 @@ pub enum Tool {
     CodeBlock,
     Divider,
     Date,
+    /// The current time at the caret.
+    Time,
+    /// UPPERCASE, lowercase or Title Case (a menu).
+    Case,
+    /// Sort the selected lines, or the paragraph at the caret.
+    Sort,
+    /// Comment lines in or out, in the document's own comment syntax.
+    Comment,
+    /// Inline math (LaTeX).
+    Math,
 }
 
 impl LayoutItem for Tool {
@@ -226,6 +236,11 @@ impl LayoutItem for Tool {
         Tool::CodeBlock,
         Tool::Divider,
         Tool::Date,
+        Tool::Time,
+        Tool::Case,
+        Tool::Sort,
+        Tool::Comment,
+        Tool::Math,
     ];
 
     fn id(self) -> &'static str {
@@ -247,6 +262,11 @@ impl LayoutItem for Tool {
             Tool::CodeBlock => "code_block",
             Tool::Divider => "divider",
             Tool::Date => "date",
+            Tool::Time => "time",
+            Tool::Case => "case",
+            Tool::Sort => "sort",
+            Tool::Comment => "comment",
+            Tool::Math => "math",
         }
     }
 
@@ -269,6 +289,11 @@ impl LayoutItem for Tool {
             Tool::CodeBlock => "Code block",
             Tool::Divider => "Divider",
             Tool::Date => "Today's date",
+            Tool::Time => "Current time",
+            Tool::Case => "Change case",
+            Tool::Sort => "Sort lines",
+            Tool::Comment => "Comment lines",
+            Tool::Math => "Math",
         }
     }
 }
@@ -278,16 +303,63 @@ impl Tool {
     pub fn group(self) -> u8 {
         match self {
             Tool::Style => 0,
-            Tool::Bold | Tool::Italic | Tool::Strikethrough | Tool::Code | Tool::Highlight => 1,
-            Tool::Bullets | Tool::Numbers | Tool::Checklist | Tool::Quote | Tool::Indent | Tool::Outdent => 2,
-            Tool::Link | Tool::Table | Tool::CodeBlock | Tool::Divider | Tool::Date => 3,
+            Tool::Bold | Tool::Italic | Tool::Strikethrough | Tool::Code | Tool::Highlight | Tool::Math | Tool::Case => 1,
+            Tool::Bullets
+            | Tool::Numbers
+            | Tool::Checklist
+            | Tool::Quote
+            | Tool::Indent
+            | Tool::Outdent
+            | Tool::Comment
+            | Tool::Sort => 2,
+            Tool::Link | Tool::Table | Tool::CodeBlock | Tool::Divider | Tool::Date | Tool::Time => 3,
         }
+    }
+
+    fn bit(self) -> u32 {
+        let index = Tool::ALL.iter().position(|t| *t == self).unwrap_or(0);
+        1 << index
     }
 }
 
-/// The default toolbar: every tool, in the default order.
+/// A set of toolbar tools, small enough to copy around every frame.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub struct ToolSet(u32);
+
+impl ToolSet {
+    pub fn of(tools: &[Tool]) -> Self {
+        Self(tools.iter().fold(0, |bits, t| bits | t.bit()))
+    }
+
+    pub fn contains(self, tool: Tool) -> bool {
+        self.0 & tool.bit() != 0
+    }
+
+    pub fn with(self, tool: Tool) -> Self {
+        Self(self.0 | tool.bit())
+    }
+
+    /// Every tool that is not in this set.
+    pub fn complement(self) -> Self {
+        Self(!self.0 & ToolSet::of(Tool::ALL).0)
+    }
+}
+
+/// The default Markdown toolbar (also the toolbar of earlier versions).
 pub fn default_tools() -> Vec<String> {
-    Tool::ALL.iter().map(|t| t.id().to_owned()).collect()
+    crate::notes::format::Kind::Markdown.default_tools().iter().map(|t| t.id().to_owned()).collect()
+}
+
+/// The toolbar of a kind of document: the tools chosen for it, in order, or
+/// its default tools. Tools the kind can't use are left out.
+pub fn toolbar(settings: &crate::model::Settings, kind: crate::notes::format::Kind) -> Vec<Tool> {
+    use crate::notes::format::Kind;
+    let saved = match kind {
+        Kind::Markdown => Some(&settings.note_toolbar),
+        other => settings.format_toolbars.get(other.id()),
+    };
+    let chosen = saved.map_or_else(|| kind.default_tools().to_vec(), |ids| tools(ids));
+    chosen.into_iter().filter(|t| kind.tools().contains(t)).collect()
 }
 
 /// The chosen toolbar tools, in order, skipping unknown or repeated ids.
@@ -345,6 +417,11 @@ mod tests {
     fn tool_lists_keep_order_and_drop_unknown_or_repeated_ids() {
         let ids = ["link", "bold", "sparkles", "bold", "table"].map(String::from);
         assert_eq!(tools(&ids), [Tool::Link, Tool::Bold, Tool::Table]);
-        assert_eq!(tools(&default_tools()), Tool::ALL);
+        // The Markdown toolbar of earlier versions stays the default.
+        assert_eq!(tools(&default_tools()), &Tool::ALL[..17]);
+        assert!(Tool::ALL.len() <= 32, "ToolSet holds one bit per tool");
+        let set = ToolSet::of(&[Tool::Bold, Tool::Math]);
+        assert!(set.contains(Tool::Math) && !set.contains(Tool::Italic));
+        assert!(set.complement().contains(Tool::Italic) && !set.complement().contains(Tool::Bold));
     }
 }

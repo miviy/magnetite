@@ -18,7 +18,7 @@ use std::collections::BTreeMap;
 
 use eframe::egui::{self, Key, Modifiers};
 
-use crate::customize::Tool;
+use crate::customize::{Tool, ToolSet};
 use crate::model::ViewMode;
 
 /// Shortcuts are shown and matched for the platform the app runs on.
@@ -443,6 +443,10 @@ impl Action {
         Self::Format(Tool::CodeBlock),
         Self::Format(Tool::Divider),
         Self::Format(Tool::Date),
+        Self::Format(Tool::Time),
+        Self::Format(Tool::Sort),
+        Self::Format(Tool::Comment),
+        Self::Format(Tool::Math),
     ];
 
     /// The id saved in `settings.json`. Never change one: saved choices use it.
@@ -497,7 +501,11 @@ impl Action {
                 Tool::CodeBlock => "insert_code_block",
                 Tool::Divider => "insert_divider",
                 Tool::Date => "insert_date",
-                Tool::Style | Tool::Indent | Tool::Outdent => "",
+                Tool::Time => "insert_time",
+                Tool::Sort => "sort_lines",
+                Tool::Comment => "toggle_comment",
+                Tool::Math => "inline_math",
+                Tool::Style | Tool::Indent | Tool::Outdent | Tool::Case => "",
             },
             Self::Heading(level) => match level {
                 0 => "normal_text",
@@ -558,6 +566,9 @@ impl Action {
                 Tool::CodeBlock => "Insert code block",
                 Tool::Divider => "Insert divider",
                 Tool::Date => "Insert today's date",
+                Tool::Time => "Insert the current time",
+                Tool::Comment => "Comment or uncomment lines",
+                Tool::Math => "Inline math (LaTeX)",
                 other => crate::customize::LayoutItem::label(other),
             },
             Self::Heading(level) => match level {
@@ -599,6 +610,8 @@ impl Action {
             Self::FindInNote => "search replace",
             Self::RenameNote => "title name",
             Self::VersionHistory => "versions earlier previous restore revisions changes",
+            Self::Format(Tool::Comment) => "format toolbar code latex comment out",
+            Self::Format(Tool::Sort) => "format toolbar order alphabetical lines",
             Self::Format(_) => "format formatting toolbar",
             Self::Heading(_) => "style paragraph heading title",
         }
@@ -706,6 +719,7 @@ impl Action {
                 Tool::Numbers => &[ch!(CMD_SHIFT, Num7)],
                 Tool::Bullets => &[ch!(CMD_SHIFT, Num8)],
                 Tool::Checklist => &[ch!(CMD_SHIFT, Num9)],
+                Tool::Comment => &[ch!(CMD, Slash)],
                 _ => &[],
             },
             Self::Heading(level) => match level {
@@ -773,6 +787,9 @@ pub struct Active {
     pub calendar: bool,
     pub note: bool,
     pub editor: bool,
+    /// Tools the open document's format doesn't have: their keys keep the
+    /// meaning they have outside the editor.
+    pub editor_unavailable: ToolSet,
     /// A text field or other control has keyboard focus.
     pub typing: bool,
 }
@@ -787,7 +804,14 @@ impl Active {
                     && matches!(action, Action::CompleteTask | Action::DeleteTask | Action::UndoDelete)),
                 Scope::Calendar => self.calendar,
                 Scope::Note => self.note,
-                Scope::Editor => self.editor,
+                Scope::Editor => {
+                    self.editor
+                        && match action {
+                            Action::Format(tool) => !self.editor_unavailable.contains(tool),
+                            Action::Heading(_) => !self.editor_unavailable.contains(Tool::Style),
+                            _ => true,
+                        }
+                }
             }
     }
 }
@@ -1100,6 +1124,10 @@ mod tests {
         assert_eq!(keymap.resolve(cmd_k, window), Some(Action::Search));
         let editing = Active { window: true, note: true, editor: true, typing: true, ..Default::default() };
         assert_eq!(keymap.resolve(cmd_k, editing), Some(Action::Format(Tool::Link)));
+        // In a document without links (plain text), the keys mean Search again.
+        let plain_text = Active { editor_unavailable: ToolSet::of(&[Tool::Link, Tool::Style]), ..editing };
+        assert_eq!(keymap.resolve(cmd_k, plain_text), Some(Action::Search));
+        assert_eq!(keymap.resolve(chord("Cmd+Alt+1"), plain_text), None);
         // Same keys in nested scopes overlap; they don't conflict.
         assert_eq!(keymap.conflicts(Action::Search), []);
         assert_eq!(keymap.overlaps(Action::Search), [(cmd_k, Action::Format(Tool::Link))]);

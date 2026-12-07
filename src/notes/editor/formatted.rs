@@ -37,8 +37,10 @@ use super::{
     toolbar::{self, Action},
     EditorOutput, EditorState,
 };
+use crate::customize::Tool;
 use crate::model::Settings;
 use crate::notes::{
+    lines::Case,
     markdown::{
         commands,
         rich::{self, typing_attr, Attr, Back, Caret, Content, Doc, FieldKey, FieldKind, Kind, LineStyle, Link, TableOp},
@@ -536,6 +538,19 @@ fn diff(old: &str, new: &str, caret: Option<usize>) -> (Range<usize>, String) {
 }
 
 /// The word around caret position `at` (letters, digits, `'` and `_`).
+/// Length of a numbered list marker's indent, number and `.` or `)`, at
+/// the start of a line's prefix; 0 for any other prefix.
+fn number_len(prefix: &str) -> usize {
+    let digits = prefix.trim_start();
+    let indent = prefix.len() - digits.len();
+    let n = digits.bytes().take_while(u8::is_ascii_digit).count();
+    if n > 0 && matches!(digits.as_bytes().get(n), Some(b'.' | b')')) {
+        indent + n + 1
+    } else {
+        0
+    }
+}
+
 fn word_at(text: &str, at: usize) -> Option<Range<usize>> {
     let chars: Vec<char> = text.chars().collect();
     let word = |c: char| c.is_alphanumeric() || c == '\'' || c == '_';
@@ -1692,51 +1707,171 @@ impl Formatted {
     fn format(&mut self, cx: &mut Cx, action: Action) {
         let Focus::Field(key) = self.sel.focus else { return };
         let kind = self.doc.field_kind(key);
-        let range = self.sel.range.clone();
+        let line = kind == Some(FieldKind::Line);
         self.want_focus = true;
         match action {
-            Action::Inline(marker) => {
-                if kind == Some(FieldKind::Literal) {
-                    return;
-                }
-                let mark = match marker {
-                    "**" => rich::BOLD,
-                    "*" => rich::ITALIC,
-                    "~~" => rich::STRIKE,
-                    "`" => rich::CODE,
-                    "==" => rich::MARK,
-                    _ => return,
-                };
-                // With no selection, a word around the caret is styled; else
-                // the next typed characters are.
-                let target = if range.is_empty() { word_at(&self.content.text, range.start) } else { Some(range.clone()) };
-                let Some(target) = target else {
-                    let mut attr = self.pending.clone().unwrap_or_else(|| self.content.inherit(range.start));
-                    attr.marks ^= mark;
-                    self.pending = Some(attr);
-                    return;
-                };
-                let on = !self.content.all_have(target.clone(), mark);
-                let c = rich::set_mark(&self.doc, key, target, mark, on);
-                self.apply_sel(cx, c.text, Sel::field(key, range), EditKind::Other);
-            }
-            Action::Lines(op) => {
-                if kind == Some(FieldKind::Line) {
-                    self.line_op(cx, key, op);
-                }
-            }
-            Action::Link => self.open_link_editor(key),
-            Action::Block(block) => self.insert_block(cx, key, block),
-            Action::Date => {
-                if kind.is_none() {
-                    return;
-                }
-                let today = crate::model::today().format("%b %-d, %Y").to_string();
-                let attr = typing_attr(&self.content, &range);
-                let c = rich::edit(&self.doc, key, range, &today, &attr);
-                self.apply(cx, c.text, c.caret, EditKind::Other);
-            }
+            Action::Heading(level) if line => self.line_op(cx, key, commands::Lines::Heading(level.min(6))),
+            Action::Case(case) => self.change_case(cx, key, case),
+            Action::Tool(tool) => match tool {
+                Tool::Bold => self.toggle_mark(cx, key, rich::BOLD),
+                Tool::Italic => self.toggle_mark(cx, key, rich::ITALIC),
+                Tool::Strikethrough => self.toggle_mark(cx, key, rich::STRIKE),
+                Tool::Code => self.toggle_mark(cx, key, rich::CODE),
+                Tool::Highlight => self.toggle_mark(cx, key, rich::MARK),
+                Tool::Bullets if line => self.line_op(cx, key, commands::Lines::List(List::Bullet)),
+                Tool::Numbers if line => self.line_op(cx, key, commands::Lines::List(List::Number)),
+                Tool::Checklist if line => self.line_op(cx, key, commands::Lines::List(List::Task)),
+                Tool::Quote if line => self.line_op(cx, key, commands::Lines::List(List::Quote)),
+                Tool::Indent if line => self.line_op(cx, key, commands::Lines::Indent),
+                Tool::Outdent if line => self.line_op(cx, key, commands::Lines::Outdent),
+                Tool::Sort if line => self.sort_lines(cx, key),
+                Tool::Link => self.open_link_editor(key),
+                Tool::Table => self.insert_block(cx, key, super::MD_TABLE),
+                Tool::CodeBlock => self.insert_block(cx, key, super::MD_CODE_BLOCK),
+                Tool::Divider => self.insert_block(cx, key, "---"),
+                Tool::Date => self.insert_text(cx, key, &crate::model::today().format("%b %-d, %Y").to_string()),
+                Tool::Time => self.insert_text(cx, key, &crate::model::now().format("%-I:%M %p").to_string()),
+                // Menus (Style, Case) send their own actions; comments and
+                // math aren't Markdown's.
+                _ => {}
+            },
+            // Tab in a field is handled as a key; headings only style lines.
+            Action::Heading(_) | Action::Tab => {}
         }
+    }
+
+    /// Bold, italic and the like: on the selection, the word around the
+    /// caret, or else the next characters typed.
+    fn toggle_mark(&mut self, cx: &mut Cx, key: FieldKey, mark: u8) {
+        if !matches!(self.doc.field_kind(key), Some(FieldKind::Line | FieldKind::Cell)) {
+            return;
+        }
+        let range = self.sel.range.clone();
+        let target = if range.is_empty() { word_at(&self.content.text, range.start) } else { Some(range.clone()) };
+        let Some(target) = target else {
+            let mut attr = self.pending.clone().unwrap_or_else(|| self.content.inherit(range.start));
+            attr.marks ^= mark;
+            self.pending = Some(attr);
+            return;
+        };
+        let on = !self.content.all_have(target.clone(), mark);
+        let c = rich::set_mark(&self.doc, key, target, mark, on);
+        self.apply_sel(cx, c.text, Sel::field(key, range), EditKind::Other);
+    }
+
+    /// Change the case of the selection, or of the word around the caret,
+    /// keeping its styles.
+    fn change_case(&mut self, cx: &mut Cx, key: FieldKey, case: Case) {
+        if self.doc.field_kind(key).is_none() {
+            return;
+        }
+        let range = self.sel.range.clone();
+        let target = if range.is_empty() { word_at(&self.content.text, range.start) } else { Some(range.clone()) };
+        let Some(target) = target else { return };
+        let old = self.content.slice(target.clone()).text;
+        let new = case.apply(&old);
+        if new == old {
+            return;
+        }
+        let same_length = new.chars().count() == target.len();
+        let c = rich::set_text(&self.doc, key, target, &new);
+        if same_length {
+            self.apply_sel(cx, c.text, Sel::field(key, range), EditKind::Other);
+        } else {
+            self.apply(cx, c.text, c.caret, EditKind::Other);
+        }
+    }
+
+    /// Type `text` over the selection, styled like the text around it.
+    fn insert_text(&mut self, cx: &mut Cx, key: FieldKey, text: &str) {
+        if self.doc.field_kind(key).is_none() {
+            return;
+        }
+        let range = self.sel.range.clone();
+        let attr = typing_attr(&self.content, &range);
+        let c = rich::edit(&self.doc, key, range, text, &attr);
+        self.apply(cx, c.text, c.caret, EditKind::Other);
+    }
+
+    /// Sort the lines around the caret's line that look like it (a list's
+    /// items, a paragraph's lines) by the text they show, in natural order
+    /// ignoring letter case; lines already in that order are sorted the
+    /// other way round. Each item keeps its own marker and checkbox, a
+    /// numbered list keeps its numbers in place, and the caret stays with
+    /// its line.
+    fn sort_lines(&mut self, cx: &mut Cx, key: FieldKey) {
+        let doc = &self.doc;
+        let Some(style) = doc.line(key.block).map(|p| p.style) else { return };
+        let like = |b: usize| {
+            doc.line(b).is_some_and(|p| {
+                !p.content.is_empty() && p.style.heading == style.heading && p.style.list == style.list && p.style.indent == style.indent
+            })
+        };
+        // Neighbouring lines, with only a line break between them.
+        let joined = |b: usize| {
+            let (Some(a), Some(n)) = (doc.blocks.get(b), doc.blocks.get(b + 1)) else { return false };
+            doc.src.get(a.range.end..n.range.start).is_some_and(|gap| gap == "\n" || gap == "\r\n")
+        };
+        if !like(key.block) {
+            return;
+        }
+        let mut first = key.block;
+        while first > 0 && like(first - 1) && joined(first - 1) {
+            first -= 1;
+        }
+        let mut last = key.block;
+        while like(last + 1) && joined(last) {
+            last += 1;
+        }
+        if first == last {
+            return;
+        }
+        // Each line: its hidden prefix, the rest of its source, and the text
+        // it shows.
+        let mut items = Vec::with_capacity(last - first + 1);
+        for b in first..=last {
+            let blk = &doc.blocks[b];
+            let Kind::Text(parts) = &blk.kind else { return };
+            let (Some(prefix), Some(rest)) = (doc.src.get(blk.range.start..parts.content.start), doc.src.get(parts.content.start..blk.range.end))
+            else {
+                return;
+            };
+            items.push((prefix, rest, doc.rich(FieldKey::body(b)).content.text));
+        }
+        let order = |a: &usize, b: &usize| {
+            let (x, y) = (&items[*a].2, &items[*b].2);
+            crate::notes::lines::natural_cmp(x, y).then_with(|| x.cmp(y))
+        };
+        let mut sorted: Vec<usize> = (0..items.len()).collect();
+        if sorted.is_sorted_by(|a, b| order(a, b) != std::cmp::Ordering::Greater) {
+            sorted.sort_by(|a, b| order(b, a));
+        } else {
+            sorted.sort_by(order);
+        }
+        let numbered = style.list == Some(List::Number);
+        let mut out = String::with_capacity(doc.blocks[last].range.end - doc.blocks[first].range.start);
+        for (at, &from) in sorted.iter().enumerate() {
+            if at > 0 {
+                let gap = &doc.src[doc.blocks[first + at - 1].range.end..doc.blocks[first + at].range.start];
+                out.push_str(gap);
+            }
+            let (prefix, rest, _) = &items[from];
+            if numbered {
+                // The number stays where it was; the checkbox moves.
+                let here = items[at].0;
+                out.push_str(&here[..number_len(here)]);
+                out.push_str(&prefix[number_len(prefix)..]);
+            } else {
+                out.push_str(prefix);
+            }
+            out.push_str(rest);
+        }
+        let range = doc.blocks[first].range.start..doc.blocks[last].range.end;
+        let mut text = doc.src.clone();
+        text.replace_range(range, &out);
+        let moved = sorted.iter().position(|&i| first + i == key.block).unwrap_or(0);
+        let r = self.sel.range.clone();
+        self.apply_sel(cx, text, Sel::field(FieldKey::body(first + moved), r), EditKind::Other);
     }
 
     /// Insert a table, code block or divider after the caret's block (in
@@ -3183,5 +3318,61 @@ mod tests {
         let w = column_widths(&[40.0, 900.0], 400.0, 30.0);
         assert_eq!(w[0], 40.0);
         assert!((w.iter().sum::<f32>() - 400.0).abs() < 0.01);
+    }
+
+    /// Run a toolbar command, as a click on the note bar does.
+    fn run(h: &mut H, action: Action) {
+        h.ed.pending = Some(action);
+        h.frame(Vec::new());
+    }
+
+    #[test]
+    fn toolbar_commands_act_on_what_the_reader_sees() {
+        let mut h = H::new("Shopping");
+        run(&mut h, Action::Heading(2));
+        assert_eq!(h.note.text, "## Shopping");
+        run(&mut h, Action::Heading(0));
+        assert_eq!(h.note.text, "Shopping");
+        // A change of case keeps the word's styles and the selection.
+        let mut h = H::new("say **hello** there");
+        h.ed.rich.set_sel(Sel::field(FieldKey::body(0), 4..9));
+        run(&mut h, Action::Case(Case::Upper));
+        assert_eq!(h.note.text, "say **HELLO** there");
+        assert_eq!(h.f().sel.range, 4..9);
+        run(&mut h, Action::Case(Case::Title));
+        assert_eq!(h.note.text, "say **Hello** there");
+        h.key(Modifiers::COMMAND, Key::Z);
+        assert_eq!(h.note.text, "say **HELLO** there");
+        // A character the source writes as an escape is rewritten instead.
+        let mut h = H::new(r"a \*b");
+        h.ed.rich.set_sel(Sel::field(FieldKey::body(0), 0..4));
+        run(&mut h, Action::Case(Case::Upper));
+        assert_eq!(h.note.text, r"A \*B");
+        // The time is typed at the caret.
+        let mut h = H::new("At ");
+        run(&mut h, Action::Tool(Tool::Time));
+        assert!(h.note.text.len() > 3 && (h.note.text.ends_with("AM") || h.note.text.ends_with("PM")), "{}", h.note.text);
+    }
+
+    #[test]
+    fn sorting_orders_items_by_their_text_and_keeps_their_checkboxes() {
+        let mut h = H::new("# Fruit\n- [ ] pear\n- [x] apple\n- [ ] Banana\n\nnot sorted");
+        h.ed.rich.set_sel(Sel::field(FieldKey::body(1), 2..2));
+        run(&mut h, Action::Tool(Tool::Sort));
+        assert_eq!(h.note.text, "# Fruit\n- [x] apple\n- [ ] Banana\n- [ ] pear\n\nnot sorted");
+        // The caret stays in "pear", now the last item.
+        assert_eq!(h.f().sel.focus, Focus::Field(FieldKey::body(3)));
+        assert_eq!(h.f().sel.range, 2..2);
+        // Sorted lines are sorted the other way round.
+        run(&mut h, Action::Tool(Tool::Sort));
+        assert_eq!(h.note.text, "# Fruit\n- [ ] pear\n- [ ] Banana\n- [x] apple\n\nnot sorted");
+        // A numbered list keeps its numbers in place.
+        let mut h = H::new("1. pear\r\n2. apple\r\n3. fig");
+        run(&mut h, Action::Tool(Tool::Sort));
+        assert_eq!(h.note.text, "1. apple\r\n2. fig\r\n3. pear");
+        // A lone line has nothing to sort with.
+        let mut h = H::new("b\n\na");
+        run(&mut h, Action::Tool(Tool::Sort));
+        assert_eq!(h.note.text, "b\n\na");
     }
 }

@@ -22,7 +22,7 @@ Magnetite is a memory-frugal productivity app in Rust built on **eframe/egui 0.3
 
 The shell in `app.rs` handles navigation, shortcuts and save scheduling. Task views
 share `AppState` and edit the model through `TaskStore`. The note editor works on
-one open Markdown document at a time. The notes sidebar owns navigation between
+one open document at a time. The notes sidebar owns navigation between
 documents and `NoteStore` owns filesystem operations.
 
 Key shared APIs:
@@ -99,6 +99,38 @@ Keep new UI consistent with these shared pieces instead of styling each view by 
   action too. Esc, Tab/Shift+Tab, palette navigation and Enter/Esc inside fields stay fixed.
 * **Save state** is a single indicator in the top bar (a quiet check mark, or "Saving…"), with the
   data folder or note path on hover. There is no separate status bar.
+
+## Document formats
+
+`notes/format.rs` decides everything that differs between kinds of documents. A file's
+extension gives its `Format` (Markdown, Text, Latex, or Code with a language from the
+`LANGUAGES` table); `Kind` groups formats that share a toolbar. Never branch on `.md`
+by hand: use `Format::of`, `format::stem` (name without extension), `format::label`
+(what users see: `Intro`, `List.txt`) and `NoteEntry::shown_ext`.
+
+* **Literal text.** The editor and the store never convert text. Saving writes the buffer
+  as it is; renames, moves, trash and restore keep the extension; a format change renames
+  only the extension (`NoteStore::change_format`, which also moves history).
+* **Editing rules** come from `Format::editing(settings.markdown_in_text)`: plain text
+  follows Markdown rules only when that setting is on. Ask the note
+  (`OpenNote::format`), not `EditorState::format`, outside the editor's own drawing: the
+  editor learns of a newly opened note when it draws it. `editor::sync` runs before the
+  note bar.
+* **Tools.** `Kind::tools` lists what a kind can use, `Format::allows` narrows it per
+  language (no comments in JSON), and `Format::tool_label` names a tool in that syntax.
+  `editor::format_action` applies a tool in the document's syntax; add new behaviour there.
+  `Active::editor_unavailable` lets the keys of tools a format lacks keep their outer
+  meaning (Cmd+K searches in a `.txt`).
+* **Generic commands** (indent, comment, case, sort, Enter that keeps indentation and
+  `\r\n`, URLs under the pointer) live in `notes/lines.rs`; LaTeX styling, outline and
+  commands in `notes/latex.rs`. LaTeX's reading view (`notes/latex/reading.rs`) turns the
+  source into Markdown and hands it to the Markdown reader, so it shares its look, links
+  and Notebook paper; `Reading::position` maps a source caret to the page for scrolling. Every highlighter keeps all source characters and marks
+  find matches through `markdown::Paint`.
+* **History** of a non-Markdown document lives in `.history/.<ext>/<name>` with versions
+  named `<stamp>.<ext>`, so it can't collide with a Markdown note's `.history/<name>`.
+* Files over `MAX_EDIT_BYTES` and files that aren't text are refused by `NoteStore::open`
+  with a message, and skipped by search.
 
 ## egui 0.35 API facts (differs from older egui!)
 
@@ -189,7 +221,13 @@ so the newest state is the note or task itself.
 ## Formatted note editing
 
 `settings.editor_markdown == false` (the default) edits notes formatted; `true` is the Markdown
-source editor. The Markdown text stays the only document either way.
+source editor. The Markdown text stays the only document either way. Only documents whose editing
+format is Markdown (`.md`, and `.txt` with "Markdown in plain text") are edited formatted; plain
+text, LaTeX and code always use the source editor, and the "Edit Markdown source" menu item shows
+only for Markdown. In formatted mode the toolbar's commands act on what the reader sees: a change
+of case keeps each character's styles (`rich::set_text`), and Sort orders the neighbouring lines
+of the same kind by their visible text, keeping checkboxes with their items and a numbered list's
+numbers in place.
 
 * `markdown/rich.rs` is the model: `Doc::parse` splits the note into blocks (one per line, plus
   tables, fenced code, standalone pictures and rules) whose fields hold visible text with

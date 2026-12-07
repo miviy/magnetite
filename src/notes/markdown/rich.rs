@@ -1353,6 +1353,49 @@ fn keep_wiki_target(old: &Content, want: &mut Content, range: &Range<usize>, ins
     }
 }
 
+/// Replace visible characters `range` with `new` one character for another,
+/// each keeping its styles (a change of case). The user's Markdown changes
+/// only where those characters are written. When the number of characters
+/// changes (ß becomes SS), `new` is typed over the range instead.
+pub(crate) fn set_text(doc: &Doc, key: FieldKey, range: Range<usize>, new: &str) -> Change {
+    let rich = doc.rich(key);
+    let range = range.start.min(rich.len())..range.end.min(rich.len());
+    if new.chars().count() != range.len() || doc.field_kind(key) == Some(FieldKind::Literal) {
+        let attr = typing_attr(&rich.content, &range);
+        return edit(doc, key, range, new, &attr);
+    }
+    let src = doc.field_source(key);
+    let mut want = Content { text: String::with_capacity(rich.content.text.len()), attr: rich.content.attr.clone() };
+    let mut cand = String::with_capacity(src.len());
+    // The smallest change: each character swapped where it's written. One
+    // written as an escape or entity leaves only the rewrite from `want`.
+    let mut cands = Vec::new();
+    let mut from = 0;
+    let mut written = true;
+    let mut replaced = new.chars();
+    for (i, c) in rich.content.text.chars().enumerate() {
+        let Some(n) = range.contains(&i).then(|| replaced.next()).flatten() else {
+            want.text.push(c);
+            continue;
+        };
+        want.text.push(n);
+        let span = rich.src.get(i).cloned().unwrap_or_default();
+        match (src.get(from..span.start), src.get(span.clone())) {
+            (Some(gap), Some(s)) if written && s.chars().eq([c]) => {
+                cand.push_str(gap);
+                cand.push(n);
+                from = span.end;
+            }
+            _ => written = false,
+        }
+    }
+    if let Some(rest) = src.get(from..).filter(|_| written) {
+        cand.push_str(rest);
+        cands.push(cand);
+    }
+    Change { text: write_field(doc, key, &want, rich.empty_links, cands), caret: Caret::Field(key, range.end) }
+}
+
 /// The styles text typed over visible characters `range` takes: those of the
 /// character before the caret, or of the first replaced character (a replaced
 /// link label stays a link).
