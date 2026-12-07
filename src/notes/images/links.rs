@@ -409,27 +409,37 @@ pub struct Move<'a> {
 /// files after a move. Absolute paths and URLs never change, and a link that
 /// still reads the same is left exactly as written.
 pub fn rewrite(text: &str, mv: &Move<'_>) -> Vec<Edit> {
-    let mut edits = Vec::new();
-    for r in markdown::images(text) {
-        if let Some(e) = rewrite_one(text, &r, mv) {
-            edits.push(e);
-        }
-    }
-    edits
+    markdown::images(text).iter().filter_map(|r| rewrite_one(text, r, mv, false)).collect()
 }
 
-fn rewrite_one(text: &str, r: &ImageRef, mv: &Move<'_>) -> Option<Edit> {
+/// The edits that keep the relative image links of the note at `note`,
+/// which stayed where it was, leading to files that moved (`moved` maps old
+/// paths to new ones; a folder takes its contents along). Every other link
+/// is left exactly as written.
+pub fn follow_files(text: &str, note: &str, moved: &[(String, String)]) -> Vec<Edit> {
+    let mv = Move { from: note, to: note, moved };
+    markdown::images(text).iter().filter_map(|r| rewrite_one(text, r, &mv, true)).collect()
+}
+
+/// The edit for one image link, if it needs one. With `only_moved`, only a
+/// link to a file that moved changes.
+fn rewrite_one(text: &str, r: &ImageRef, mv: &Move<'_>, only_moved: bool) -> Option<Edit> {
     let raw = &text[r.dest.clone()];
     let dest = parse_destination(raw)?;
     let Target::Relative(rel) = &dest.target else { return None };
     let mut target = resolve(mv.from, rel);
+    let mut file_moved = false;
     if let Some(path) = target.rel() {
         for (old, new) in mv.moved {
             if let Some(moved) = crate::notes::ui::rewrite_rel(old, new, &path) {
+                file_moved = moved != path;
                 target.parts = moved.split('/').map(str::to_owned).collect();
                 break;
             }
         }
+    }
+    if only_moved && !file_moved {
+        return None;
     }
     let new_rel = relative(mv.to, &target);
     if new_rel.strip_prefix("./").unwrap_or(&new_rel) == rel || new_rel.is_empty() {
@@ -465,6 +475,24 @@ mod tests {
 
     fn rel(s: &str) -> Target {
         Target::Relative(s.to_owned())
+    }
+
+    /// A note that stayed where it was: only links to files that moved
+    /// change, written from where the note is.
+    #[test]
+    fn links_to_files_that_moved_follow_them_and_no_others_change() {
+        let text = "![a](../A.assets/x.png) ![b](<../A.assets/sub/y z.png>) ![c](./../A.assets/x.png)\n\
+                    ![d](./kept.png) ![e](../A.assets2/x.png) ![f](https://e.com/A.assets/x.png)\n";
+        let moved = [("A.assets".to_owned(), "Bio/A 2.assets".to_owned())];
+        let out = apply(text, &follow_files(text, "Notes/B.md", &moved));
+        assert_eq!(
+            out,
+            "![a](<../Bio/A 2.assets/x.png>) ![b](<../Bio/A 2.assets/sub/y z.png>) ![c](<../Bio/A 2.assets/x.png>)\n\
+             ![d](./kept.png) ![e](../A.assets2/x.png) ![f](https://e.com/A.assets/x.png)\n"
+        );
+        // A mapping that changes nothing leaves even unusual spellings alone.
+        let same = [("A.assets".to_owned(), "A.assets".to_owned())];
+        assert!(follow_files(text, "Notes/B.md", &same).is_empty());
     }
 
     #[test]

@@ -224,17 +224,21 @@ fn rewrite_note(st: &mut AppState, rel: &str, fixes: &[Fix]) -> Result<usize, St
         st.notes_ui.outline.stale = true;
         return Ok(edits.len());
     }
+    rewrite_on_disk(st, rel, |text| apply_fixes(text, fixes).map(|(new, edits)| (new, edits.len()))).map_err(|e| e.to_string())
+}
+
+/// Rewrite the note at `rel` on disk with `edit`, which gives the new text
+/// and how many links it changed (`None`: nothing to change). Returns how
+/// many links changed.
+fn rewrite_on_disk(st: &mut AppState, rel: &str, edit: impl FnOnce(&str) -> Option<(String, usize)>) -> std::io::Result<usize> {
     let mut changed = 0;
     let mut hashes = None;
-    let wrote = st
-        .notes
-        .rewrite(rel, |text| {
-            let (new, edits) = apply_fixes(text, fixes)?;
-            changed = edits.len();
-            hashes = Some((hash_str(text), hash_str(&new)));
-            Some(new)
-        })
-        .map_err(|e| e.to_string())?;
+    let wrote = st.notes.rewrite(rel, |text| {
+        let (new, links) = edit(text)?;
+        changed = links;
+        hashes = Some((hash_str(text), hash_str(&new)));
+        Some(new)
+    })?;
     // A note named from its first line is recognized by its content: the
     // naming record follows the rewrite, if it described the old content.
     if let (true, Some((old, new))) = (wrote, hashes) {
@@ -246,6 +250,62 @@ fn rewrite_note(st: &mut AppState, rel: &str, fixes: &[Fix]) -> Result<usize, St
         }
     }
     Ok(if wrote { changed } else { 0 })
+}
+
+/// After a move took image files along (`moved` maps old paths to new
+/// ones: a note's image folder, files of it, or a folder), image links in
+/// other notes that lead to those files follow them. The open note's links
+/// change in the editor (saved with the next autosave), any other note's
+/// on disk. `done` is the note or folder that moved: its own links already
+/// followed.
+pub(super) fn image_links_after(st: &mut AppState, moved: &[(String, String)], done: &str) {
+    if moved.is_empty() {
+        return;
+    }
+    // Only Markdown holds image links.
+    let notes: Vec<String> = st
+        .notes
+        .entries
+        .iter()
+        .filter(|e| !e.is_dir && e.format == Some(Format::Markdown) && e.rel != done && !is_within(&e.rel, done))
+        .map(|e| e.rel.clone())
+        .collect();
+    let (mut wrote, mut failed) = (false, 0);
+    for rel in notes {
+        let follow = |text: &str| Some(links::follow_files(text, &rel, moved)).filter(|edits| !edits.is_empty());
+        if let Some(n) = st.open_note.as_mut().filter(|n| n.rel == rel) {
+            let Some(edits) = follow(&n.text) else { continue };
+            let (start, end) = editor::selection(&st.editor);
+            let shift = |i| links::shift_char_index(&n.text, &edits, i);
+            let selection = shift(start)..shift(end);
+            let after = links::apply(&n.text, &edits);
+            let before = std::mem::replace(&mut n.text, after);
+            st.editor.text_replaced(selection, &before, &edits, &n.text);
+            n.last_edit = Some(Instant::now());
+            st.notes_ui.outline.stale = true;
+            continue;
+        }
+        let rewrite = |text: &str| {
+            if !text.contains("![") {
+                return None;
+            }
+            let edits = follow(text)?;
+            Some((links::apply(text, &edits), edits.len()))
+        };
+        match rewrite_on_disk(st, &rel, rewrite) {
+            Ok(changed) => wrote |= changed > 0,
+            // Not plain text: it is left as it is.
+            Err(e) if e.kind() == std::io::ErrorKind::InvalidData => {}
+            Err(_) => failed += 1,
+        }
+    }
+    st.report_history_warning();
+    if wrote {
+        st.notes.scan();
+    }
+    if failed > 0 {
+        st.toast_err(format!("Could not update the image links in {} that show pictures from \u{201c}{}\u{201d}", count(failed, "other note"), display_name(done)));
+    }
 }
 
 /// The edits [`apply_fixes`] made (ranges of the old text, and the length

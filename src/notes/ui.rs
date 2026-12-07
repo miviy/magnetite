@@ -2417,6 +2417,13 @@ fn path_changed(st: &mut AppState, old: &str, new: &str) {
     relocate_auto_names(st, old, Some(new));
     // Image files that went along: files first, then the note or folder.
     let mut moved = std::mem::take(&mut st.notes.image_moves);
+    // Other notes may show pictures from the files that moved: the note's
+    // own images, or anything in a folder.
+    let files = match moved.is_empty() {
+        false => moved.clone(),
+        true if is_dir(&st.notes.entries, new) => vec![(old.to_owned(), new.to_owned())],
+        true => Vec::new(),
+    };
     moved.push((old.to_owned(), new.to_owned()));
     let nui = &mut st.notes_ui;
     if let Some(n) = st.open_note.as_mut() {
@@ -2503,6 +2510,7 @@ fn path_changed(st: &mut AppState, old: &str, new: &str) {
             t.note = Some(np);
         }
     }
+    linking::image_links_after(st, &files, new);
     if reload {
         check_external_change(st);
     }
@@ -4548,6 +4556,65 @@ mod tests {
         std::fs::write(root.join("run.command"), "echo hi").unwrap();
         image_request(&ctx, &mut st, Request::Open(root.join("run.command")));
         assert!(st.notes_ui.children.is_empty());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    /// Other notes can show pictures kept with a note, or in a folder
+    /// (linked where they are). When those files move with their note or
+    /// folder, the links follow: the open note's in the editor, the others'
+    /// on disk. Links to anything else stay exactly as written.
+    #[test]
+    fn pictures_shown_by_other_notes_stay_shown_when_their_files_move() {
+        let root = std::env::temp_dir().join(format!("magnetite-image-moves-elsewhere-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let notes = root.join("notes");
+        let mut st = AppState::new(crate::storage::Storage::new(root.clone()));
+        std::fs::create_dir_all(notes.join("Cells.assets")).unwrap();
+        std::fs::create_dir_all(notes.join("Photos")).unwrap();
+        std::fs::write(notes.join("Cells.assets/own.png"), crate::notes::images::test_png(1)).unwrap();
+        std::fs::write(notes.join("Photos/lab.png"), crate::notes::images::test_png(2)).unwrap();
+        std::fs::write(notes.join("other.png"), crate::notes::images::test_png(3)).unwrap();
+        st.notes.write("Cells.md", "# Cells\n![own](Cells.assets/own.png)\n").unwrap();
+        st.notes.write("Photos/Album.md", "![lab](lab.png)\n").unwrap();
+        let review = "![own](./Cells.assets/own.png) ![lab](Photos/lab.png)\n![other](./other.png) `![code](Cells.assets/own.png)`\n";
+        st.notes.write("Review.md", review).unwrap();
+        st.notes.write("Plain.txt", "![own](Cells.assets/own.png)\n").unwrap();
+        let open = "Open: ![own](Cells.assets/own.png)\nEnd\n";
+        st.notes.write("Lab.md", open).unwrap();
+        st.notes.scan();
+        assert!(st.open_note("Lab.md"));
+        let end = open.chars().count();
+        editor::jump_to(&mut st.editor, end);
+
+        // The note with the pictures gets a new name.
+        st.notes_ui.rename = Some(Rename { rel: "Cells.md".into(), buf: "Biology".into(), orig: "Cells".into(), focus: false });
+        commit_rename(&mut st);
+        assert!(notes.join("Biology.assets/own.png").is_file());
+        let review = review.replacen("./Cells.assets/", "Biology.assets/", 1);
+        assert_eq!(st.notes.read("Review.md").unwrap(), review);
+        assert_eq!(st.notes.read("Plain.txt").unwrap(), "![own](Cells.assets/own.png)\n", "only Markdown holds image links");
+        let n = st.open_note.as_ref().unwrap();
+        let open = open.replace("Cells.assets/", "Biology.assets/");
+        assert_eq!(n.text, open);
+        assert!(n.is_dirty(), "the open note is saved by the next autosave");
+        assert_eq!(st.editor.selection(), end + 2..end + 2, "the caret stays on the same character");
+        assert!(st.save_all());
+        assert_eq!(st.notes.read("Lab.md").unwrap(), open);
+
+        // A folder of pictures gets a new name.
+        st.notes_ui.rename = Some(Rename { rel: "Photos".into(), buf: "Pictures".into(), orig: "Photos".into(), focus: false });
+        commit_rename(&mut st);
+        assert!(notes.join("Pictures/lab.png").is_file());
+        assert_eq!(st.notes.read("Review.md").unwrap(), review.replace("Photos/lab.png", "Pictures/lab.png"));
+        assert_eq!(st.notes.read("Pictures/Album.md").unwrap(), "![lab](lab.png)\n");
+
+        // A note moving without pictures, or to the trash, leaves others alone.
+        let before = st.notes.read("Review.md").unwrap();
+        st.notes_ui.rename = Some(Rename { rel: "Lab.md".into(), buf: "Lab notes".into(), orig: "Lab".into(), focus: false });
+        commit_rename(&mut st);
+        st.open_note = None;
+        st.notes.trash("Biology.md").unwrap();
+        assert_eq!(st.notes.read("Review.md").unwrap(), before);
         std::fs::remove_dir_all(root).unwrap();
     }
 }

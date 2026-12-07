@@ -229,6 +229,11 @@ decoding, textures) and `view` (layout and drawing in the editor and reading vie
   rewrite is recorded in `NoteStore::link_rewrites` so `path_changed` can apply the same edits to
   the open note (only when its text is the one the store rewrote). Add the same hook to any new
   operation that moves a note. Like history, problems become warnings, never a failed move.
+* Other notes can link pictures kept with a note, or in a folder (linking files where they are).
+  After a rename or move, `path_changed` passes the files that moved (`NoteStore::image_moves`, or
+  the folder) to `linking::image_links_after`, which rewrites only links to those files
+  (`links::follow_files`): the open note's in the editor, every other Markdown note's on disk
+  through `NoteStore::rewrite`, which keeps a version. The trash leaves them alone, like note links.
 * Pictures belong to Markdown. They are shown, dropped and inserted only where the text is edited as
   Markdown (`Format::editing`, so a `.txt` with Markdown in plain text too); elsewhere a drop is
   refused with a toast. Only `.md` notes have an image folder (`links::assets_owner`): a
