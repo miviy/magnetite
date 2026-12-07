@@ -537,7 +537,6 @@ fn diff(old: &str, new: &str, caret: Option<usize>) -> (Range<usize>, String) {
     (p..end, b[p..p + added].iter().collect())
 }
 
-/// The word around caret position `at` (letters, digits, `'` and `_`).
 /// Length of a numbered list marker's indent, number and `.` or `)`, at
 /// the start of a line's prefix; 0 for any other prefix.
 fn number_len(prefix: &str) -> usize {
@@ -551,6 +550,7 @@ fn number_len(prefix: &str) -> usize {
     }
 }
 
+/// The word around caret position `at` (letters, digits, `'` and `_`).
 fn word_at(text: &str, at: usize) -> Option<Range<usize>> {
     let chars: Vec<char> = text.chars().collect();
     let word = |c: char| c.is_alphanumeric() || c == '\'' || c == '_';
