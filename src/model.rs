@@ -445,6 +445,59 @@ impl CalendarView {
     }
 }
 
+/// Where an image added to a note is kept.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+pub enum ImageStorage {
+    /// A copy in a folder beside the note, named after it (`Lecture.assets/`).
+    #[default]
+    NoteFolder,
+    /// A copy in one folder shared by every note (`image_folder`).
+    SharedFolder,
+    /// No copy: the note links to the image where it already is.
+    LinkOriginal,
+}
+
+impl ImageStorage {
+    pub const ALL: [ImageStorage; 3] = [ImageStorage::NoteFolder, ImageStorage::SharedFolder, ImageStorage::LinkOriginal];
+    pub fn label(self) -> &'static str {
+        match self {
+            ImageStorage::NoteFolder => "A folder for each note",
+            ImageStorage::SharedFolder => "One shared folder",
+            ImageStorage::LinkOriginal => "Link to the original file",
+        }
+    }
+}
+
+/// How images show in a note.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+pub enum ImageDisplay {
+    /// Always shown in the note, below their line.
+    #[default]
+    Inline,
+    /// Shown as links; the picture appears while the pointer rests on one.
+    OnHover,
+    /// Shown as links only.
+    Link,
+}
+
+impl ImageDisplay {
+    pub const ALL: [ImageDisplay; 3] = [ImageDisplay::Inline, ImageDisplay::OnHover, ImageDisplay::Link];
+    pub fn label(self) -> &'static str {
+        match self {
+            ImageDisplay::Inline => "Always",
+            ImageDisplay::OnHover => "When pointing at the link",
+            ImageDisplay::Link => "Never (links only)",
+        }
+    }
+}
+
+/// Image width as a share of the text column, in percent.
+pub const IMAGE_WIDTH_PCT: std::ops::RangeInclusive<u8> = 10..=100;
+/// Tallest an image is shown, in points.
+pub const IMAGE_MAX_HEIGHT: std::ops::RangeInclusive<f32> = 60.0..=2000.0;
+/// Default name of the shared attachments folder.
+pub const DEFAULT_IMAGE_FOLDER: &str = "Attachments";
+
 /// Hour heights offered for the Day and Week grids.
 pub const CALENDAR_HOUR_HEIGHT: std::ops::RangeInclusive<f32> = 28.0..=120.0;
 
@@ -608,6 +661,16 @@ pub struct Settings {
     pub note_sidebar: crate::customize::SidebarLayout,
     /// Tools on the Markdown toolbar, in order (ids from `customize::Tool`).
     pub note_toolbar: Vec<String>,
+    /// Where images dropped into a note are kept.
+    pub image_storage: ImageStorage,
+    /// The shared image folder, relative to the notes folder (`ImageStorage::SharedFolder`).
+    pub image_folder: String,
+    /// How images show in notes.
+    pub image_display: ImageDisplay,
+    /// Widest an image is shown, as a share of the text column (percent).
+    pub image_width: u8,
+    /// Tallest an image is shown, in points.
+    pub image_max_height: f32,
     /// Toolbars of the other document kinds, by `format::Kind` id. A kind
     /// that isn't listed has its default tools.
     pub format_toolbars: std::collections::BTreeMap<String, Vec<String>>,
@@ -682,6 +745,11 @@ impl Default for Settings {
             task_sidebar: Default::default(),
             note_sidebar: Default::default(),
             note_toolbar: crate::customize::default_tools(),
+            image_storage: ImageStorage::NoteFolder,
+            image_folder: DEFAULT_IMAGE_FOLDER.to_owned(),
+            image_display: ImageDisplay::Inline,
+            image_width: 100,
+            image_max_height: 480.0,
             format_toolbars: Default::default(),
             note_format: crate::notes::format::Kind::Markdown.id().to_owned(),
             markdown_in_text: false,

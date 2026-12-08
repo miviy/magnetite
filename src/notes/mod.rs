@@ -3,6 +3,7 @@
 pub mod editor;
 pub mod format;
 pub mod history;
+pub mod images;
 mod latex;
 mod lines;
 pub mod links;

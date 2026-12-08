@@ -218,6 +218,7 @@ impl AppState {
         let first_section = Section::first_enabled(&settings);
         let keymap = crate::shortcuts::Keymap::new(&settings.shortcuts);
         let mut notes = NoteStore::new(storage.notes_root());
+        notes.markdown_in_text = settings.markdown_in_text;
         notes.scan();
         Self {
             storage,
@@ -568,6 +569,9 @@ impl AppState {
     /// A version history problem from a note operation that otherwise worked.
     pub fn report_history_warning(&mut self) {
         if let Some(warning) = self.notes.history_warning.take() {
+            self.toast_err(warning);
+        }
+        if let Some(warning) = self.notes.image_warning.take() {
             self.toast_err(warning);
         }
     }

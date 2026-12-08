@@ -259,49 +259,73 @@ pub fn read_calendar_file(path: &Path) -> Result<String, String> {
 /// Result of the file picker: `Ok(None)` when cancelled.
 pub type Picked = Result<Option<PathBuf>, String>;
 
+/// What the file chooser asks for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PickKind {
+    Calendar,
+    Image,
+}
+
 /// Show the system's "open file" dialog on a helper thread.
-pub fn start_pick(ctx: egui::Context) -> Receiver<Picked> {
+pub fn start_pick(ctx: egui::Context, kind: PickKind) -> Receiver<Picked> {
     let (tx, rx) = mpsc::channel();
     let spawned = std::thread::Builder::new().name("magnetite-pick".into()).spawn(move || {
-        let _ = tx.send(pick_file());
+        let _ = tx.send(pick_file(kind));
         ctx.request_repaint();
     });
     if spawned.is_err() {
         let (tx, rx) = mpsc::channel();
-        let _ = tx.send(Err(NO_PICKER.into()));
+        let _ = tx.send(Err(no_picker(kind).into()));
         return rx;
     }
     rx
 }
 
-const NO_PICKER: &str = "No file chooser is available. Drop the .ics file onto the window instead.";
+fn no_picker(kind: PickKind) -> &'static str {
+    match kind {
+        PickKind::Calendar => "No file chooser is available. Drop the .ics file onto the window instead.",
+        PickKind::Image => "No file chooser is available. Drop the image onto the note instead.",
+    }
+}
 
-fn pick_file() -> Picked {
+fn pick_file(kind: PickKind) -> Picked {
+    // Prompt, macOS types, Windows filter, Linux title and patterns.
+    let (prompt, mac_types, win_filter, title, patterns) = match kind {
+        PickKind::Calendar => (
+            "Choose a calendar file (.ics) to import",
+            r#"{"ics", "com.apple.ical.ics"}"#,
+            "Calendar files (*.ics)|*.ics",
+            "Import a calendar",
+            "*.ics *.ICS",
+        ),
+        PickKind::Image => (
+            "Choose an image",
+            r#"{"public.image"}"#,
+            "Images|*.png;*.jpg;*.jpeg;*.gif;*.webp;*.bmp;*.svg;*.heic;*.tif;*.tiff",
+            "Choose an image",
+            "*.png *.jpg *.jpeg *.gif *.webp *.bmp *.svg *.heic *.tif *.tiff *.PNG *.JPG *.JPEG *.GIF *.WEBP *.BMP",
+        ),
+    };
     let candidates: Vec<Command> = if cfg!(target_os = "macos") {
         let mut c = Command::new("/usr/bin/osascript");
-        c.args([
-            "-e",
-            r#"POSIX path of (choose file with prompt "Choose a calendar file (.ics) to import" of type {"ics", "com.apple.ical.ics"})"#,
-        ]);
+        c.args(["-e", &format!(r#"POSIX path of (choose file with prompt "{prompt}" of type {mac_types})"#)]);
         vec![c]
     } else if cfg!(windows) {
         let mut c = system_tool("", "WindowsPowerShell\\v1.0\\powershell.exe", "powershell.exe");
-        c.args([
-            "-NoProfile",
-            "-NonInteractive",
-            "-STA",
-            "-Command",
+        let script = format!(
             "[Console]::OutputEncoding = [Text.Encoding]::UTF8; Add-Type -AssemblyName System.Windows.Forms; \
              $d = New-Object System.Windows.Forms.OpenFileDialog; \
-             $d.Filter = 'Calendar files (*.ics)|*.ics|All files (*.*)|*.*'; \
-             if ($d.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) { [Console]::Out.Write($d.FileName) }",
-        ]);
+             $d.Filter = '{win_filter}|All files (*.*)|*.*'; \
+             if ($d.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {{ [Console]::Out.Write($d.FileName) }}"
+        );
+        c.args(["-NoProfile", "-NonInteractive", "-STA", "-Command", &script]);
         vec![c]
     } else {
+        let label = if kind == PickKind::Calendar { "Calendar files (.ics)" } else { "Images" };
         let mut z = Command::new("zenity");
-        z.args(["--file-selection", "--title=Import a calendar", "--file-filter=Calendar files (.ics) | *.ics *.ICS"]);
+        z.args(["--file-selection", &format!("--title={title}"), &format!("--file-filter={label} | {patterns}")]);
         let mut k = Command::new("kdialog");
-        k.args(["--getopenfilename", ".", "*.ics *.ICS|Calendar files"]);
+        k.args(["--getopenfilename", ".", &format!("{patterns}|{label}")]);
         vec![z, k]
     };
     for mut cmd in candidates {
@@ -316,7 +340,7 @@ fn pick_file() -> Picked {
             Err(e) => return Err(format!("Could not open the file chooser: {e}")),
         }
     }
-    Err(NO_PICKER.into())
+    Err(no_picker(kind).into())
 }
 
 /// The chosen path, without the line end the chooser prints. On macOS and

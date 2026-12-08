@@ -961,7 +961,7 @@ fn color_swatches(ui: &mut egui::Ui, color: &mut [u8; 3]) {
 /// Show the system file picker; the chosen file opens the import dialog.
 pub fn start_import(ctx: &egui::Context, st: &mut AppState) {
     if st.cal.pick.is_none() {
-        st.cal.pick = Some(feeds::start_pick(ctx.clone()));
+        st.cal.pick = Some(feeds::start_pick(ctx.clone(), feeds::PickKind::Calendar));
     }
 }
 
