@@ -15,7 +15,7 @@ use super::{
     reading::{decode_pipes, escaped_at, separator_row, table_cells},
     Block, Face, Ink, List, Span, Style,
 };
-use crate::notes::images::links::Edit;
+use crate::notes::images::links::{apply, Edit};
 use eframe::egui::TextFormat;
 use std::{borrow::Cow, ops::Range, rc::Rc};
 
@@ -778,10 +778,23 @@ fn rebuild_row(line: &str, edit: impl FnOnce(&mut Vec<String>)) -> String {
     let indent = &line[..line.len() - line.trim_start().len()];
     let end_pipe = has_end_pipe(line);
     let mut cells: Vec<String> = cell_spans(line).into_iter().map(|r| line[r].to_owned()).collect();
+    if !end_pipe {
+        // The last cell may get a separator after it: spaced from it, a
+        // backslash it ends with can't escape that. (Any other cell already
+        // has a separator after it.)
+        if let Some(last) = cells.last_mut().filter(|c| !c.ends_with(char::is_whitespace)) {
+            last.push(' ');
+        }
+    }
     edit(&mut cells);
+    // Without a closing pipe the line's end would drop a blank last cell
+    // (and a lone cell would be no row).
+    let closed = end_pipe || cells.len() == 1 || cells.last().is_some_and(|c| c.trim().is_empty());
     let mut out = format!("{indent}|{}", cells.join("|"));
-    if end_pipe || cells.len() == 1 {
+    if closed {
         out.push('|');
+    } else {
+        out.truncate(out.trim_end().len());
     }
     out
 }
@@ -1081,12 +1094,18 @@ impl Doc {
                     // lone backslash, or it would escape the next pipe.
                     let trailing = encoded.bytes().rev().take_while(|&b| b == b'\\').count();
                     let after = &line[rel.end..];
-                    let pad = if (encoded.ends_with(' ') && !after.starts_with(' ')) || (trailing % 2 == 1 && after.starts_with('|')) {
+                    // The last cell of a row without a closing pipe ends with
+                    // the line, which drops spaces at its end: they need one.
+                    let open_end = key.col + 1 == row.cells.len() && !has_end_pipe(line);
+                    let pad = if open_end && encoded.ends_with(char::is_whitespace) {
+                        " |"
+                    } else if (encoded.ends_with(' ') && !after.starts_with(' ')) || (trailing % 2 == 1 && after.starts_with('|')) {
                         " "
                     } else {
                         ""
                     };
-                    format!("{}{}{}{}", &line[..rel.start], encoded, pad, &line[rel.end..])
+                    let after = if open_end && !pad.is_empty() { after.trim_end() } else { after };
+                    format!("{}{}{}{}", &line[..rel.start], encoded, pad, after)
                 } else {
                     let mut s = line.trim_end().to_owned();
                     if !has_end_pipe(line) {
@@ -1438,11 +1457,7 @@ pub(crate) fn typing_attr(c: &Content, range: &Range<usize>) -> Attr {
 /// replacement ends (`None` if the match no longer fit the note), and the
 /// edits that made the new note (sorted, apart, on `text`).
 pub(crate) fn replace_visible(text: &str, hits: &[Range<usize>], with: &str) -> (String, Vec<Option<usize>>, Vec<Edit>) {
-    // Each match as a field and the characters it covers there. An edit
-    // rewrites only its own line or row, and leaves the characters before
-    // it as they were, so matches are replaced last first by position, even
-    // when an edit writes its line out again in other Markdown.
-    let mut doc = Doc::parse(text);
+    let doc = Doc::parse(text);
     let spots: Vec<Option<(FieldKey, Range<usize>)>> = hits
         .iter()
         .map(|h| match (doc.locate(h.start), doc.locate(h.end)) {
@@ -1450,7 +1465,124 @@ pub(crate) fn replace_visible(text: &str, hits: &[Range<usize>], with: &str) -> 
             _ => None,
         })
         .collect();
-    let mut ends = vec![None; hits.len()];
+    replace_by_part(&doc, &spots, with).unwrap_or_else(|| replace_one_by_one(doc, &spots, with))
+}
+
+/// A match's edit rewrites only its own line, table row or code block, so
+/// each of those is rewritten apart from the rest of the note (a table row
+/// with the table's header) and the note is put together once. `None` when a
+/// part doesn't read the same on its own.
+fn replace_by_part(doc: &Doc, spots: &[Option<(FieldKey, Range<usize>)>], with: &str) -> Option<(String, Vec<Option<usize>>, Vec<Edit>)> {
+    let mut groups: Vec<((usize, usize), Vec<usize>)> = Vec::new();
+    for (i, spot) in spots.iter().enumerate() {
+        let Some((key, _)) = spot else { continue };
+        let row = if matches!(doc.blocks[key.block].kind, Kind::Table(_)) { key.row } else { 0 };
+        match groups.last_mut() {
+            Some((part, members)) if *part == (key.block, row) => members.push(i),
+            _ => groups.push(((key.block, row), vec![i])),
+        }
+    }
+    let mut ends = vec![None; spots.len()];
+    let mut edits = Vec::with_capacity(groups.len());
+    let mut shift = 0isize;
+    for ((block, row), members) in groups {
+        let part = Part::of(doc, block, row)?;
+        let alone = Doc::parse(&part.text);
+        let key_in = |key: FieldKey| FieldKey { block: 0, row: part.row, col: key.col };
+        for &i in &members {
+            let (key, _) = spots[i].as_ref()?;
+            let k = key_in(*key);
+            if alone.field_kind(k) != doc.field_kind(*key) || !alone.rich(k).content.same(&doc.rich(*key).content) {
+                return None;
+            }
+        }
+        let mut now = alone;
+        let mut placed = Vec::new();
+        for &i in members.iter().rev() {
+            let (key, r) = spots[i].as_ref()?;
+            let k = key_in(*key);
+            let rich = now.rich(k);
+            if r.end > rich.len() {
+                continue;
+            }
+            let attr = typing_attr(&rich.content, r);
+            let change = edit(&now, k, r.clone(), with, &attr);
+            placed.push((i, k, r.start + with.chars().count()));
+            now = Doc::parse(&change.text);
+        }
+        // Only the part's own line may change, never the header around it.
+        let tail = part.text.len() - part.own.end;
+        let new_end = now.src.len().checked_sub(tail)?;
+        if new_end < part.own.start || now.src[..part.own.start] != part.text[..part.own.start] || now.src[new_end..] != part.text[part.own.end..] {
+            return None;
+        }
+        let start = part.at.start.checked_add_signed(shift)?;
+        for (i, k, at) in placed {
+            ends[i] = Some(start + now.offset(k, at).checked_sub(part.own.start)?);
+        }
+        let (old, new) = (&part.text[part.own.clone()], &now.src[part.own.start..new_end]);
+        shift += new.len() as isize - old.len() as isize;
+        let (from, to) = differing(old, new);
+        if !from.is_empty() || !to.is_empty() {
+            edits.push(Edit { range: part.at.start + from.start..part.at.start + from.end, text: new[to].to_owned() });
+        }
+    }
+    Some((apply(&doc.src, &edits), ends, edits))
+}
+
+/// A line, table row or code block of a note, as a note of its own: a row
+/// comes with its table's header and separator row.
+struct Part {
+    text: String,
+    /// The bytes of `text` that are the part itself.
+    own: Range<usize>,
+    /// Where the part is in the note.
+    at: Range<usize>,
+    /// Its row in `text` (a table's body row is row 1).
+    row: usize,
+}
+
+impl Part {
+    fn of(doc: &Doc, block: usize, row: usize) -> Option<Self> {
+        let b = doc.blocks.get(block)?;
+        let Kind::Table(t) = &b.kind else {
+            let text = doc.src.get(b.range.clone())?.to_owned();
+            return Some(Part { own: 0..text.len(), text, at: b.range.clone(), row: 0 });
+        };
+        let head = t.rows.first()?.line.clone();
+        let sep = head.end + doc.src.get(head.end..)?.find('\n')? + 1;
+        let sep_end = sep + doc.src[sep..].find('\n').unwrap_or(doc.src.len() - sep);
+        if row == 0 {
+            let end = if doc.src[..sep_end].ends_with('\r') { sep_end - 1 } else { sep_end };
+            let text = doc.src[head.start..end].to_owned();
+            return Some(Part { text, own: 0..head.len(), at: head, row: 0 });
+        }
+        let line = t.rows.get(row)?.line.clone();
+        let lead = doc.src.get(head.start..(sep_end + 1).min(line.start))?;
+        let text = format!("{lead}{}", &doc.src[line.clone()]);
+        Some(Part { own: lead.len()..text.len(), text, at: line, row: 1 })
+    }
+}
+
+/// The bytes where `old` and `new` differ: what lies between their common
+/// start and end, in each.
+fn differing(old: &str, new: &str) -> (Range<usize>, Range<usize>) {
+    let mut start = old.bytes().zip(new.bytes()).take_while(|(a, b)| a == b).count();
+    while !old.is_char_boundary(start) {
+        start -= 1;
+    }
+    let room = old.len().min(new.len()) - start;
+    let mut same_end = old.bytes().rev().zip(new.bytes().rev()).take(room).take_while(|(a, b)| a == b).count();
+    while !old.is_char_boundary(old.len() - same_end) || !new.is_char_boundary(new.len() - same_end) {
+        same_end -= 1;
+    }
+    (start..old.len() - same_end, start..new.len() - same_end)
+}
+
+/// Each match replaced in the whole note, last first, parsing the note again
+/// after each: for parts that don't read the same on their own.
+fn replace_one_by_one(mut doc: Doc, spots: &[Option<(FieldKey, Range<usize>)>], with: &str) -> (String, Vec<Option<usize>>, Vec<Edit>) {
+    let mut ends = vec![None; spots.len()];
     let mut edits = Vec::new();
     for (i, spot) in spots.iter().enumerate().rev() {
         let Some((key, r)) = spot else { continue };
@@ -1472,16 +1604,8 @@ pub(crate) fn replace_visible(text: &str, hits: &[Range<usize>], with: &str) -> 
 /// and end) to `edits`, which made `old` from an earlier text: the edits stay
 /// sorted, apart and on that earlier text, merging where they meet.
 fn compose_edit(edits: &mut Vec<Edit>, old: &str, new: &str) {
-    let mut start = old.bytes().zip(new.bytes()).take_while(|(a, b)| a == b).count();
-    while !old.is_char_boundary(start) {
-        start -= 1;
-    }
-    let room = old.len().min(new.len()) - start;
-    let mut same_end = old.bytes().rev().zip(new.bytes().rev()).take(room).take_while(|(a, b)| a == b).count();
-    while !old.is_char_boundary(old.len() - same_end) || !new.is_char_boundary(new.len() - same_end) {
-        same_end -= 1;
-    }
-    let (end, new_end) = (old.len() - same_end, new.len() - same_end);
+    let (changed, into) = differing(old, new);
+    let (start, end, new_end) = (changed.start, changed.end, into.end);
     if start == end && start == new_end {
         return;
     }
@@ -1619,7 +1743,10 @@ pub(crate) fn paste(doc: &Doc, key: FieldKey, range: Range<usize>, pasted: &str)
     };
     match doc.field_kind(key) {
         Some(FieldKind::Cell) => {
+            // A cell's source has its pipes decoded: `a\|b` pasted is `a|b`,
+            // as it reads, and is escaped once when written.
             let flat = pasted.replace("\r\n", " ").replace(['\r', '\n'], " ");
+            let flat = decode_pipes(&flat);
             let new = format!("{}{}{}", &src[..span.start], flat, &src[span.end..]);
             let at = parse_inline(&new).visible_at(span.start + flat.len());
             Change { text: doc.replace_field(key, &new), caret: Caret::Field(key, at) }
@@ -1896,12 +2023,14 @@ pub(crate) fn visible_matches(text: &str, query: &str) -> Vec<Range<usize>> {
     }
     let doc = Doc::parse(text);
     for (block, b) in doc.blocks.iter().enumerate() {
-        let (rows, cols) = match &b.kind {
-            Kind::Table(t) => (t.rows.len(), t.cols),
+        // A table's cells that are there: one a short row leaves out is empty.
+        let cells: Vec<usize> = match &b.kind {
+            Kind::Table(t) => t.rows.iter().map(|r| r.cells.len().min(t.cols)).collect(),
             Kind::Rule | Kind::Image => continue,
-            _ => (1, 1),
+            _ => vec![1],
         };
-        for key in (0..rows).flat_map(|row| (0..cols).map(move |col| FieldKey { block, row, col })) {
+        let keys = cells.into_iter().enumerate().flat_map(|(row, n)| (0..n).map(move |col| FieldKey { block, row, col }));
+        for key in keys {
             // What a field shows only leaves out characters of its Markdown,
             // so one without the query's letters in order can't hold a match.
             let source = doc.field_range(key).and_then(|r| doc.src.get(r)).unwrap_or("");
@@ -2446,6 +2575,54 @@ mod tests {
     }
 
     #[test]
+    fn pasting_an_escaped_pipe_into_a_cell_keeps_the_table() {
+        let key = FieldKey { block: 0, row: 0, col: 0 };
+        for pasted in ["a\\|b", "a|b"] {
+            let doc = Doc::parse("| x | y |\n| --- | --- |\n| 1 | 2 |\n");
+            let c = paste(&doc, key, 0..1, pasted);
+            let after = Doc::parse(&c.text);
+            assert_eq!(after.table(0).map(|t| t.cols), Some(2), "{pasted:?}: {}", c.text);
+            assert_eq!(after.rich(key).content.text, "a|b", "{pasted:?}");
+            assert_eq!(after.rich(FieldKey { block: 0, row: 0, col: 1 }).content.text, "y");
+            assert_eq!(c.caret, Caret::Field(key, 3), "{pasted:?}");
+        }
+    }
+
+    #[test]
+    fn a_new_column_after_a_backslash_ending_a_row_is_its_own() {
+        // The row's last cell ends in a backslash and the row has no closing
+        // pipe: a column after it, or the cell alone, gets a separator.
+        let text = "| a | b\n| --- | ---\n| x | y\\";
+        let y = FieldKey { block: 0, row: 1, col: 1 };
+        for (op, want_col) in [(TableOp::InsertCol(2), 1), (TableOp::DeleteCol(0), 0)] {
+            let c = table_op(&Doc::parse(text), 0, op).unwrap();
+            let after = Doc::parse(&c.text);
+            let key = FieldKey { col: want_col, ..y };
+            assert_eq!(after.rich(key).content.text, "y\\", "{op:?}: {}", c.text);
+            assert_eq!(after.table(0).map(|t| t.rows[1].cells.len()), after.table(0).map(|t| t.cols), "{op:?}: {}", c.text);
+        }
+        // Even backslashes and escaped pipes are left as they are.
+        let c = table_op(&Doc::parse("| a | b |\n| --- | --- |\n| x\\\\ | y\\| |"), 0, TableOp::InsertCol(2)).unwrap();
+        assert_eq!(c.text, "| a | b |  |\n| --- | --- | --- |\n| x\\\\ | y\\| |  |");
+    }
+
+    #[test]
+    fn a_space_typed_at_the_end_of_a_row_without_a_closing_pipe_stays() {
+        let key = FieldKey { block: 0, row: 1, col: 1 };
+        let doc = Doc::parse("| a | b\n| --- | ---\n| 1 | b");
+        let c = edit(&doc, key, 1..1, " ", &Attr::default());
+        assert_eq!(c.text, "| a | b\n| --- | ---\n| 1 | b  |");
+        let doc = Doc::parse(&c.text);
+        assert_eq!((doc.rich(key).content.text.as_str(), c.caret), ("b ", Caret::Field(key, 2)));
+        let c = edit(&doc, key, 2..2, "c", &Attr::default());
+        assert_eq!(c.text, "| a | b\n| --- | ---\n| 1 | b c |");
+        // A row with its closing pipe keeps its form.
+        let doc = Doc::parse("| a | b |\n| --- | --- |\n| 1 | b |");
+        let c = edit(&doc, key, 1..1, " ", &Attr::default());
+        assert_eq!(c.text, "| a | b |\n| --- | --- |\n| 1 | b  |");
+    }
+
+    #[test]
     fn code_typed_under_a_fence_that_ends_the_note_goes_on_its_own_line() {
         for (text, want) in [("```", "```\nx\n"), ("```\n", "```\nx\n"), ("```py\n```", "```py\nx\n```")] {
             let doc = Doc::parse(text);
@@ -2513,6 +2690,41 @@ mod tests {
         assert_eq!(edits.len(), 1, "{edits:?}");
         compose_edit(&mut edits, "aZZZef", "aZZZef");
         assert_eq!(edits.len(), 1);
+    }
+
+    #[test]
+    fn replacing_part_by_part_gives_what_replacing_one_by_one_does() {
+        let cases = [
+            ("a**a** a\n- a *a*\n1. a\n> a", "a", "bb"),
+            ("| a | a |\n| --- | --- |\n| a | é a |\n| x |\n\nafter a", "a", "x|y"),
+            ("| a | b\r\n| --- | ---\r\n| a a | a\r\n", "a", "*"),
+            ("```\na code a\n```\na", "a", "z"),
+            ("see [a](http://a.org) and [[a|a]] a", "a", "q"),
+        ];
+        for (text, query, with) in cases {
+            let doc = Doc::parse(text);
+            let hits = visible_matches(text, query);
+            let spots: Vec<_> = hits
+                .iter()
+                .map(|h| match (doc.locate(h.start), doc.locate(h.end)) {
+                    (Caret::Field(key, a), Caret::Field(kb, b)) if key == kb && a < b => Some((key, a..b)),
+                    _ => None,
+                })
+                .collect();
+            let fast = replace_by_part(&doc, &spots, with).expect("each part reads the same on its own");
+            let slow = replace_one_by_one(Doc::parse(text), &spots, with);
+            assert_eq!((&fast.0, &fast.1), (&slow.0, &slow.1), "{text:?}");
+            assert_eq!(apply(text, &fast.2), fast.0);
+        }
+        // Thousands of matches are replaced without parsing the note again
+        // for each one.
+        let big: String = (0..20_000).map(|i| format!("- todo item {i}\n")).collect();
+        let hits = visible_matches(&big, "todo");
+        let started = std::time::Instant::now();
+        let (out, ends, edits) = replace_visible(&big, &hits, "done");
+        assert!(started.elapsed() < std::time::Duration::from_secs(5), "{:?}", started.elapsed());
+        assert!(!out.contains("todo") && out.matches("done").count() == 20_000);
+        assert_eq!((ends.iter().flatten().count(), edits.len()), (20_000, 20_000));
     }
 
     #[test]

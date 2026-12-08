@@ -779,7 +779,23 @@ pub fn show(
     let format = ed.format;
     let markdown = format == Format::Markdown;
     // Only Markdown is edited formatted; other formats show their source.
-    let formatted = markdown && !settings.editor_markdown;
+    let wanted = markdown && !settings.editor_markdown;
+    // Typing still queued in the mode being left is written there first:
+    // its Enter or Tab means something else in the other editor. (Each
+    // frame runs at least one queued command, and an editor without focus
+    // drops its queue, so this ends.)
+    let queued = match ed.formatted_mode {
+        Some(true) => ed.rich.queued(),
+        Some(false) => !ed.deferred_input.is_empty(),
+        None => false,
+    };
+    let formatted = match ed.formatted_mode {
+        Some(was) if was != wanted && markdown && queued && !ed.composing && !is_reading(ed) => {
+            ui.ctx().request_repaint();
+            was
+        }
+        _ => wanted,
+    };
     if ed.formatted_mode != Some(formatted) {
         // Input the formatted editor hasn't written (an unfinished input
         // method composition) is dropped, never written in a later frame.
@@ -1125,8 +1141,18 @@ pub fn show(
                     let r = markdown::render(ui, &note.text, style, scroll_to.or(rescroll), ruled, &broken, Some(&mut pics));
                     requests.append(&mut pics.out);
                     if let Some(line) = r.toggle_task {
-                        checkpoint(ui.ctx(), id, &note.text, &ed.selection);
-                        output.changed |= commands::toggle_task(&mut note.text, line);
+                        // Formatted editing keeps its own history: the tick is
+                        // a step of it, as one made there is.
+                        let old = (ed.formatted_mode == Some(true)).then(|| note.text.clone());
+                        if old.is_none() {
+                            checkpoint(ui.ctx(), id, &note.text, &ed.selection);
+                        }
+                        if commands::toggle_task(&mut note.text, line) {
+                            output.changed = true;
+                            if let Some(old) = old {
+                                ed.rich.changed_outside(&old, &note.text, ed.selection.clone(), ui.input(|i| i.time));
+                            }
+                        }
                     }
                     output.open_link = r.link;
                     return;

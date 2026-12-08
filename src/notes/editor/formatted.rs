@@ -41,7 +41,7 @@ use crate::icons::{self, Icon};
 use crate::model::{ImageDisplay, Settings};
 use crate::notes::{
     images::{
-        links::split_alt,
+        links::{self, split_alt},
         view::{self, Embed, Pictures, Request},
     },
     lines::Case,
@@ -397,6 +397,7 @@ struct Look {
 }
 
 /// A field's place in its block (relative to the column's top-left).
+#[derive(Clone)]
 struct FieldGeo {
     key: FieldKey,
     /// Where its text starts.
@@ -420,7 +421,9 @@ enum Marker {
 
 enum Deco {
     Line { marker: Marker, indent: f32, marker_w: f32, quote: bool },
-    Table { cols: Vec<f32>, rows: Vec<f32> },
+    /// Column and row edges; `blank`: what a cell a short row leaves out
+    /// shows (it has no geometry of its own, see [`Geo::field`]).
+    Table { cols: Vec<f32>, rows: Vec<f32>, blank: Arc<Galley> },
     Code { frame: Rect, lang: String },
     Rule,
     /// A line of nothing but pictures.
@@ -430,10 +433,65 @@ enum Deco {
 struct Geo {
     top: f32,
     height: f32,
+    /// In key order. A table has only the cells its rows hold.
     fields: Vec<FieldGeo>,
     deco: Deco,
     /// The block's pictures, under its text.
     tiles: Vec<Tile>,
+}
+
+impl Geo {
+    /// A field's place: as laid out, or for a cell a short row leaves out,
+    /// from the table's grid. A table with a long header and short rows
+    /// stores and measures only the cells there are.
+    fn field(&self, key: FieldKey) -> Option<Cow<'_, FieldGeo>> {
+        if let Ok(i) = self.fields.binary_search_by_key(&key, |f| f.key) {
+            return Some(Cow::Borrowed(&self.fields[i]));
+        }
+        let Deco::Table { cols, rows, blank } = &self.deco else { return None };
+        let (&left, &right) = (cols.get(key.col)?, cols.get(key.col + 1)?);
+        let (&top, &bottom) = (rows.get(key.row)?, rows.get(key.row + 1)?);
+        let (pad, wrap) = cell_inset(right - left);
+        Some(Cow::Owned(FieldGeo {
+            key,
+            text: vec2(left + pad, top + CELL_PAD.y),
+            wrap,
+            galley: Arc::clone(blank),
+            look: cell_look(key.row),
+            hit: Rect::from_min_max(egui::pos2(left, top), egui::pos2(right, bottom)),
+            hits: Vec::new(),
+        }))
+    }
+
+    /// The fields to draw and give clicks to: a table's cells in `view`
+    /// (relative to the block) and the caret's, every other block's all.
+    fn fields_in(&self, block: usize, view: Rect, caret: Option<FieldKey>) -> Vec<Cow<'_, FieldGeo>> {
+        let Deco::Table { cols, rows, .. } = &self.deco else { return self.fields.iter().map(Cow::Borrowed).collect() };
+        let shown = |edges: &[f32], from: f32, to: f32| {
+            let n = edges.len().saturating_sub(1);
+            edges.get(1..).map_or(0, |e| e.partition_point(|&end| end <= from))..edges[..n].partition_point(|&start| start < to)
+        };
+        let (rs, cs) = (shown(rows, view.top(), view.bottom()), shown(cols, view.left(), view.right()));
+        let mut out: Vec<_> = rs
+            .flat_map(|row| cs.clone().map(move |col| FieldKey { block, row, col }))
+            .filter_map(|key| self.field(key))
+            .collect();
+        if let Some(key) = caret.filter(|k| k.block == block && !out.iter().any(|f| f.key == *k)) {
+            out.extend(self.field(key));
+        }
+        out
+    }
+}
+
+/// How a table cell's text sits in a column `width` wide: its padding and
+/// wrap width. Text stays inside its column, however narrow.
+fn cell_inset(width: f32) -> (f32, f32) {
+    let pad = CELL_PAD.x.min(width * 0.15);
+    (pad, (width - 2.0 * pad).max(1.0))
+}
+
+fn cell_look(row: usize) -> Look {
+    Look { kind: Block::Plain, strong: row == 0, mono: false }
 }
 
 /// A picture, or for an image shown as a link, its label (relative to the
@@ -484,7 +542,8 @@ fn field_job(
     broken: &dyn Fn(&Link, &str) -> bool,
 ) -> LayoutJob {
     let mut job = LayoutJob::default();
-    job.wrap.max_width = wrap.max(MIN_WRAP);
+    // The width given: a narrow table column's is less than any line's.
+    job.wrap.max_width = wrap.max(1.0);
     // A space typed at the end of a line must show, as in any text editor.
     job.keep_trailing_whitespace = true;
     let plain = Attr::default();
@@ -734,15 +793,19 @@ impl Formatted {
                 }
                 Kind::Table(t) => {
                     let cols = t.cols.max(1);
-                    let mut natural = vec![0.0f32; cols];
-                    for r in 0..t.rows.len() {
-                        for (c, w) in natural.iter_mut().enumerate() {
+                    // Only the cells there are: one a short row leaves out
+                    // is empty, as wide as its padding.
+                    let mut natural = vec![2.0 * CELL_PAD.x; cols];
+                    for (r, row) in t.rows.iter().enumerate() {
+                        for (c, w) in natural.iter_mut().enumerate().take(row.cells.len()) {
                             let key = FieldKey { block: i, row: r, col: c };
-                            let look = Look { kind: Block::Plain, strong: r == 0, mono: false };
-                            let g = self.field_galley(ui, style, key, look, f32::INFINITY, &[], marks);
+                            let g = self.field_galley(ui, style, key, cell_look(r), f32::INFINITY, &[], marks);
                             *w = w.max(g.size().x + 2.0 * CELL_PAD.x);
                         }
                     }
+                    let blank = self.layouts.get(ui, hash_of(("blank cell", style.size.to_bits())), || {
+                        field_job("", &[], cell_look(1), style, 1.0, &[], marks.broken)
+                    });
                     let widths = column_widths(&natural, width, size * 3.0);
                     let mut xs = vec![0.0];
                     for w in &widths {
@@ -751,16 +814,14 @@ impl Formatted {
                     let mut fields = Vec::new();
                     let mut ys = vec![0.0];
                     let top = size * 0.3;
-                    for r in 0..t.rows.len() {
+                    for (r, row) in t.rows.iter().enumerate() {
                         let row_top = top + ys.last().copied().unwrap_or(0.0);
-                        let mut row_h: f32 = 0.0;
+                        let mut row_h: f32 = blank.size().y + 2.0 * CELL_PAD.y;
                         let start = fields.len();
-                        for c in 0..cols {
+                        for c in 0..row.cells.len().min(cols) {
                             let key = FieldKey { block: i, row: r, col: c };
-                            let look = Look { kind: Block::Plain, strong: r == 0, mono: false };
-                            // Text stays inside its column, however narrow.
-                            let pad = CELL_PAD.x.min(widths[c] * 0.15);
-                            let wrap = (widths[c] - 2.0 * pad).max(1.0);
+                            let look = cell_look(r);
+                            let (pad, wrap) = cell_inset(widths[c]);
                             let hits = self.field_hits(key, hits);
                             let galley = self.field_galley(ui, style, key, look, wrap, &hits, marks);
                             row_h = row_h.max(galley.size().y + 2.0 * CELL_PAD.y);
@@ -774,14 +835,15 @@ impl Formatted {
                                 hits,
                             });
                         }
-                        for (c, f) in fields[start..].iter_mut().enumerate() {
+                        for f in &mut fields[start..] {
+                            let c = f.key.col;
                             f.hit = Rect::from_min_max(egui::pos2(xs[c], row_top), egui::pos2(xs[c + 1], row_top + row_h));
                         }
                         ys.push(ys.last().copied().unwrap_or(0.0) + row_h);
                     }
                     let rows: Vec<f32> = ys.iter().map(|y| y + top).collect();
                     let height = top + ys.last().copied().unwrap_or(0.0) + TABLE_STRIP;
-                    Geo { top: y, height, fields, deco: Deco::Table { cols: xs, rows }, tiles: Vec::new() }
+                    Geo { top: y, height, fields, deco: Deco::Table { cols: xs, rows, blank }, tiles: Vec::new() }
                 }
                 Kind::Code(_) | Kind::Raw => {
                     let key = FieldKey::body(i);
@@ -908,8 +970,9 @@ impl Formatted {
         self.link = None;
         self.select_chars(text, selection);
         self.history.record(old, text, before, self.sel.clone(), EditKind::Other, now);
-        // The caret's field may be another one now: typing goes on there.
-        self.want_focus = self.active;
+        // The caret's field may be another one now: typing goes on there
+        // (as it does after an earlier change still waiting for that).
+        self.want_focus |= self.active;
     }
 
     /// Find the note's images again if the text, the note or the notes
@@ -938,6 +1001,11 @@ impl Formatted {
     /// Nothing typed is waiting to be written into the note.
     pub(super) fn idle(&self) -> bool {
         self.deferred.is_empty() && self.buf == self.content.text
+    }
+
+    /// Input is waiting for the next frame (behind a command).
+    pub(super) fn queued(&self) -> bool {
+        !self.deferred.is_empty()
     }
 
     /// Parse again if the note changed outside this editor (a reload, find
@@ -988,7 +1056,10 @@ impl Formatted {
             Kind::Table(t) => {
                 let row = if from_end { t.rows.len().saturating_sub(1) } else { 0 };
                 let col = x
-                    .and_then(|x| self.geo.get(b).and_then(|g| g.fields.iter().filter(|f| f.key.row == row).position(|f| x < f.hit.right())))
+                    .and_then(|x| match &self.geo.get(b)?.deco {
+                        Deco::Table { cols, .. } => cols.get(1..)?.iter().position(|&right| x < right),
+                        _ => None,
+                    })
                     .unwrap_or(if from_end { t.cols.saturating_sub(1) } else { 0 });
                 FieldKey { block: b, row, col: col.min(t.cols.saturating_sub(1)) }
             }
@@ -1002,8 +1073,8 @@ impl Formatted {
         Sel::caret(key, at)
     }
 
-    fn field_geo(&self, key: FieldKey) -> Option<&FieldGeo> {
-        self.geo.get(key.block)?.fields.iter().find(|f| f.key == key)
+    fn field_geo(&self, key: FieldKey) -> Option<Cow<'_, FieldGeo>> {
+        self.geo.get(key.block)?.field(key)
     }
 
     /// The caret position in `key` nearest to `x` on its last (or first) row.
@@ -1232,7 +1303,7 @@ impl Formatted {
         self.reparse(&cx.note.text);
         self.set_sel(sel);
         cx.output.changed = true;
-        self.want_focus = self.active;
+        self.want_focus |= self.active;
         cx.ctx.request_repaint();
     }
 
@@ -1322,12 +1393,26 @@ fn link_for(target: &str, label: &str) -> Link {
     }
 }
 
+/// A destination typed for a picture, as Markdown: one with spaces and
+/// nothing after it goes in angle brackets, so it reads as one.
+fn image_dest(typed: &str) -> String {
+    let t = typed.trim();
+    let whole = links::parse_destination(t).is_some_and(|d| d.span.end == t.len());
+    if whole && !t.starts_with('<') && t.contains(char::is_whitespace) {
+        format!("<{}>", t.replace('<', "%3C").replace('>', "%3E"))
+    } else {
+        t.to_owned()
+    }
+}
+
 struct LinkEdit {
     key: FieldKey,
     range: Range<usize>,
     text: String,
     target: String,
     existing: bool,
+    /// The destination when the link edited is a picture's: it stays one.
+    image: Option<String>,
     focus: bool,
     /// Where it opens, relative to the column.
     anchor: Vec2,
@@ -1483,10 +1568,13 @@ impl Formatted {
         let collapsed = r.is_empty();
         match (k, kind) {
             (Key::Enter, Some(FieldKind::Literal)) => {
-                if !(m.shift || m.command) {
-                    return false;
+                if m.shift || m.command {
+                    self.leave_below(cx, key.block);
+                } else {
+                    // The note's own line break (a text box would put in \n).
+                    let c = rich::edit(&self.doc, key, r, self.doc.newline, &Attr::default());
+                    self.apply(cx, c.text, c.caret, EditKind::Other);
                 }
-                self.leave_below(cx, key.block);
             }
             (Key::Enter, Some(FieldKind::Line)) => {
                 let c = rich::split(&self.doc, key, r, cx.settings.editor_continue_lists);
@@ -2029,12 +2117,12 @@ impl Formatted {
         };
         let range = existing.clone().unwrap_or_else(|| self.sel.range.clone());
         let text = self.content.slice(range.clone()).text;
-        let target = existing
-            .as_ref()
-            .and_then(|r| self.content.attr.get(r.start))
-            .and_then(|a| a.link.as_deref())
-            .map(|l| l.target(&text).to_owned())
-            .unwrap_or_default();
+        let link = existing.as_ref().and_then(|r| self.content.attr.get(r.start)).and_then(|a| a.link.as_deref());
+        let target = link.map(|l| l.target(&text).to_owned()).unwrap_or_default();
+        let image = match link {
+            Some(Link::Image(dest)) => Some(dest.clone()),
+            _ => None,
+        };
         let anchor = self
             .field_geo(key)
             .map(|f| {
@@ -2044,7 +2132,7 @@ impl Formatted {
                 vec2(f.text.x + caret.min.x, top + f.text.y + caret.max.y + 4.0)
             })
             .unwrap_or_default();
-        self.link = Some(LinkEdit { key, range, text, target, existing: existing.is_some(), focus: true, anchor });
+        self.link = Some(LinkEdit { key, range, text, target, existing: existing.is_some(), image, focus: true, anchor });
     }
 
     fn finish_link(&mut self, cx: &mut Cx, edit: LinkEdit, remove: bool) {
@@ -2062,7 +2150,11 @@ impl Formatted {
             return;
         }
         let label = if edit.text.trim().is_empty() { target.to_owned() } else { edit.text.clone() };
-        let link = link_for(target, &label);
+        let link = match &edit.image {
+            Some(dest) if dest.trim() == target => Link::Image(dest.clone()),
+            Some(_) => Link::Image(image_dest(target)),
+            None => link_for(target, &label),
+        };
         let current = self.content.slice(range.clone()).text;
         let n = label.chars().count();
         let text = if range.is_empty() {
@@ -2237,7 +2329,7 @@ impl Formatted {
                         Marker::Check(checked) => check = Some((mid, *checked)),
                     }
                 }
-                Deco::Table { cols, rows } => {
+                Deco::Table { cols, rows, .. } => {
                     let (Some(&right), Some(&first), Some(&last)) = (cols.last(), rows.first(), rows.last()) else { continue };
                     let table = Rect::from_min_max(at(vec2(0.0, first)), at(vec2(right, last)));
                     if let Some(&header) = rows.get(1) {
@@ -2312,7 +2404,12 @@ impl Formatted {
                     Deco::Line { .. } | Deco::Code { .. } => {}
                 }
             }
-            for f in &g.fields {
+            let view = clip.translate(-(origin.to_vec2() + vec2(0.0, g.top)));
+            let caret = match focus {
+                Focus::Field(k) => Some(k),
+                _ => None,
+            };
+            for f in &g.fields_in(i, view, caret) {
                 let pos = at(f.text);
                 let hit = f.hit.translate(origin.to_vec2() + vec2(0.0, g.top));
                 let id = cx.base.with(f.key);
@@ -2350,6 +2447,10 @@ impl Formatted {
                     let base_font = format_for(style, look, &Attr::default()).font_id;
                     let te_rect = Rect::from_min_size(pos, vec2(f.wrap, f.galley.size().y.max(1.0)));
                     let mut child = ui.new_child(UiBuilder::new().max_rect(te_rect).layout(Layout::top_down(Align::Min)));
+                    if is_cell {
+                        // A letter wider than its column stays in its cell.
+                        child.shrink_clip_rect(hit);
+                    }
                     let mut edit = TextEdit::multiline(&mut self.buf)
                         .id(id)
                         .frame(egui::Frame::NONE)
@@ -2409,6 +2510,7 @@ impl Formatted {
                     }
                     response
                 } else {
+                    let painter = if is_cell { painter.with_clip_rect(hit) } else { painter.clone() };
                     painter.galley(pos, Arc::clone(&f.galley), style.text);
                     if let Some(lines) = self.rules.as_mut().filter(|_| line_block) {
                         for row in &f.galley.rows {
@@ -2649,7 +2751,8 @@ impl Formatted {
                     let text = ui.add(TextEdit::singleline(&mut edit.text).hint_text("Shown in the note").desired_width(240.0));
                     ui.end_row();
                     ui.label("Link");
-                    let target = ui.add(TextEdit::singleline(&mut edit.target).hint_text("Web address or note name").desired_width(240.0));
+                    let hint = if edit.image.is_some() { "Picture file or web address" } else { "Web address or note name" };
+                    let target = ui.add(TextEdit::singleline(&mut edit.target).hint_text(hint).desired_width(240.0));
                     ui.end_row();
                     if std::mem::take(&mut edit.focus) {
                         if edit.text.is_empty() { &text } else { &target }.request_focus();
@@ -2970,6 +3073,9 @@ pub(super) fn show(
     f.layouts.end();
     f.report(&cx.note.text, &mut ed.selection);
     ed.focused = ui.memory(|m| m.has_focus(f.focus_id(base)));
+    // As the frame leaves it: a change arriving before the next frame
+    // (a dropped picture) knows focus went on to the caret's new field.
+    ed.rich.active = ed.focused;
     // egui takes keyboard focus from every widget a click misses in the
     // frame it lands, so focus asked for while a click lands elsewhere (a
     // toolbar button) is asked for again in the next frame.
@@ -3095,7 +3201,7 @@ mod tests {
         fn field_pos(&self, key: FieldKey, offset: Vec2) -> Pos2 {
             let f = self.f();
             let g = &f.geo[key.block];
-            let fg = g.fields.iter().find(|x| x.key == key).expect("field laid out");
+            let fg = g.field(key).expect("field laid out");
             f.origin + vec2(0.0, g.top) + fg.text + offset
         }
 
@@ -3111,7 +3217,7 @@ mod tests {
         /// Click just after the end of a field's text.
         fn click_end(&mut self, key: FieldKey) {
             let f = self.f();
-            let fg = f.geo[key.block].fields.iter().find(|x| x.key == key).expect("field");
+            let fg = f.geo[key.block].field(key).expect("field");
             let row = fg.galley.rows.last().map_or(5.0, |r| r.rect().center().y);
             let pos = self.field_pos(key, vec2(fg.galley.size().x + 1.0, row));
             self.click_at(pos);
@@ -3431,17 +3537,173 @@ mod tests {
 
     #[test]
     fn text_stays_inside_its_column_in_a_table_too_wide_for_the_page() {
-        let cols = 40;
-        let row = |c: &str| format!("|{}", format!(" {c} |").repeat(cols));
-        let text = format!("{}\n{}\n{}\nend", row("h"), row("---"), row("x"));
+        // 40 columns are narrower than a line's least width; 150 are
+        // narrower than a letter.
+        for cols in [40, 150] {
+            let row = |c: &str| format!("|{}", format!(" {c} |").repeat(cols));
+            let text = format!("{}\n{}\n{}\nend", row("Head"), row("---"), row("x x x x"));
+            let mut h = H::new(&text);
+            h.frame(Vec::new());
+            let (f, origin) = (h.f(), h.f().origin);
+            let g = &f.geo[0];
+            let Deco::Table { cols: xs, rows, .. } = &g.deco else { panic!("a table") };
+            let column = |x: f32| xs.iter().rposition(|&left| left <= x - origin.x).expect("in the table");
+            for fg in &g.fields {
+                let (left, right) = (xs[fg.key.col], xs[fg.key.col + 1]);
+                assert!(fg.text.x >= left && fg.text.x + fg.wrap <= right + 0.01, "{cols} columns, column {}: {left}..{right}, wrap {}", fg.key.col, fg.wrap);
+                if cols == 40 {
+                    let drawn = fg.text.x + fg.galley.rect.max.x;
+                    assert!(drawn <= right + 0.01, "column {}: {left}..{right}, text to {drawn}", fg.key.col);
+                }
+            }
+            // What is drawn of a cell stays in it.
+            let table_bottom = origin.y + g.top + rows.last().copied().unwrap_or(0.0);
+            let mut cells = 0;
+            for c in &h.shapes {
+                let egui::Shape::Text(t) = &c.shape else { continue };
+                if t.pos.y > table_bottom || !matches!(t.galley.text(), "Head" | "x x x x") {
+                    continue;
+                }
+                cells += 1;
+                let col = column(t.pos.x);
+                assert!(c.clip_rect.right() <= origin.x + xs[col + 1] + 0.01, "{cols} columns, column {col} drawn up to {}", c.clip_rect.right());
+            }
+            assert!(cells >= 2 * 10, "{cols} columns: {cells} cells drawn");
+        }
+    }
+
+    #[test]
+    fn a_long_header_over_short_rows_measures_only_the_cells_there_are() {
+        // About 40 KB of Markdown standing for five million cells.
+        let cols = 512;
+        let mut text = format!("|{}\n|{}\n", " h |".repeat(cols), " --- |".repeat(cols));
+        text.push_str(&"| x |\n".repeat(10_000));
         let mut h = H::new(&text);
         h.frame(Vec::new());
-        let g = &h.f().geo[0];
-        let Deco::Table { cols: xs, .. } = &g.deco else { panic!("a table") };
-        for f in &g.fields {
-            let (left, right) = (xs[f.key.col], xs[f.key.col + 1]);
-            assert!(f.text.x >= left && f.text.x + f.wrap <= right + 0.01, "column {}: {left}..{right}, text {} + {}", f.key.col, f.text.x, f.wrap);
+        assert_eq!(h.f().geo[0].fields.len(), cols + 10_000);
+
+        // Cells a row leaves out still take clicks, Tab and typing.
+        let mut h = H::new("| a | b | c | d |\n| --- | --- | --- | --- |\n| x |\n\nend");
+        h.click_at(h.field_pos(cell(0, 1, 2), vec2(2.0, 5.0)));
+        assert_eq!(h.sel().focus, Focus::Field(cell(0, 1, 2)));
+        h.typed("y");
+        h.key(Modifiers::NONE, Key::Tab);
+        h.typed("z");
+        assert_eq!(h.note.text, "| a | b | c | d |\n| --- | --- | --- | --- |\n| x |  | y | z |\n\nend");
+        // And only the cells there are have a place of their own.
+        assert_eq!(h.f().geo[0].fields.len(), 8);
+    }
+
+    #[test]
+    fn enter_in_code_writes_the_notes_own_line_break() {
+        for nl in ["\n", "\r\n"] {
+            let mut h = H::new(&format!("```{nl}ab{nl}```{nl}end"));
+            h.ed.rich.set_sel(Sel::caret(FieldKey::body(0), 1));
+            h.frame(Vec::new());
+            h.key(Modifiers::NONE, Key::Enter);
+            h.typed("c");
+            assert_eq!(h.note.text, format!("```{nl}a{nl}cb{nl}```{nl}end"), "{nl:?}");
+            // Shift+Enter still leaves the code.
+            h.key(Modifiers::SHIFT, Key::Enter);
+            assert_eq!(h.sel().focus, Focus::Field(FieldKey::body(1)), "{nl:?}");
         }
+    }
+
+    #[test]
+    fn the_link_editor_keeps_a_picture_a_picture() {
+        let mut h = H::new("See ![diagram](cell.png) here");
+        let apply = |h: &mut H, target: Option<&str>| {
+            h.ed.rich.set_sel(Sel::caret(FieldKey::body(0), 6));
+            h.frame(Vec::new());
+            h.ed.rich.open_link_editor(FieldKey::body(0));
+            if let (Some(t), Some(edit)) = (target, h.ed.rich.link.as_mut()) {
+                t.clone_into(&mut edit.target);
+            }
+            h.frame(Vec::new());
+            h.key(Modifiers::NONE, Key::Enter);
+            assert!(h.f().link.is_none(), "applied");
+        };
+        apply(&mut h, None);
+        assert_eq!(h.note.text, "See ![diagram](cell.png) here");
+        // A new place with a space in it stays one destination.
+        apply(&mut h, Some("my cell.png"));
+        assert_eq!(h.note.text, "See ![diagram](<my cell.png>) here");
+        apply(&mut h, Some("cell.png \"The cell\""));
+        assert_eq!(h.note.text, "See ![diagram](cell.png \"The cell\") here");
+        // Other links are still worked out from what is typed.
+        let mut h = H::new("See notes here");
+        h.ed.rich.set_sel(Sel::field(FieldKey::body(0), 4..9));
+        h.frame(Vec::new());
+        h.ed.rich.open_link_editor(FieldKey::body(0));
+        h.ed.rich.link.as_mut().expect("open").target = "Week 2".into();
+        h.frame(Vec::new());
+        h.key(Modifiers::NONE, Key::Enter);
+        assert_eq!(h.note.text, "See [[Week 2|notes]] here");
+    }
+
+    #[test]
+    fn typing_queued_when_the_mode_switches_is_written_first() {
+        let typing = || vec![Event::Text("A".into()), press(Key::Enter, Modifiers::NONE), Event::Text("B".into())];
+        // Formatted to source.
+        let mut h = H::new("x");
+        h.frame(typing());
+        assert!(h.ed.rich.queued(), "Enter and what follows wait a frame");
+        h.settings.editor_markdown = true;
+        for _ in 0..3 {
+            h.frame(Vec::new());
+        }
+        assert_eq!((h.note.text.as_str(), h.ed.formatted_mode), ("xA\nB", Some(false)));
+        // Source to formatted.
+        h.frame(vec![Event::Text("C".into()), press(Key::Enter, Modifiers::NONE), Event::Text("D".into())]);
+        assert!(!h.ed.deferred_input.is_empty(), "Enter and what follows wait a frame");
+        h.settings.editor_markdown = false;
+        for _ in 0..3 {
+            h.frame(Vec::new());
+        }
+        assert_eq!((h.note.text.as_str(), h.ed.formatted_mode), ("xA\nBC\nD", Some(true)));
+    }
+
+    #[test]
+    fn a_box_ticked_in_reading_view_is_a_step_formatted_undo_takes_back() {
+        let mut h = H::new("- [ ] buy milk\nend");
+        super::super::toggle_mode(&mut h.ed);
+        h.frame(Vec::new());
+        h.frame(Vec::new());
+        let label = h
+            .shapes
+            .iter()
+            .find_map(|c| match &c.shape {
+                egui::Shape::Text(t) if t.galley.text().starts_with("buy milk") => Some(t.pos + vec2(0.0, t.galley.size().y / 2.0)),
+                _ => None,
+            })
+            .expect("reading view shows the item");
+        // The box is just before its text.
+        h.click_at(label - vec2(14.0, 0.0));
+        assert_eq!(h.note.text, "- [x] buy milk\nend");
+        super::super::toggle_mode(&mut h.ed);
+        h.frame(Vec::new());
+        h.frame(Vec::new());
+        h.key(Modifiers::COMMAND, Key::Z);
+        assert_eq!(h.note.text, "- [ ] buy milk\nend");
+        h.key(Modifiers::COMMAND | Modifiers::SHIFT, Key::Z);
+        assert_eq!(h.note.text, "- [x] buy milk\nend");
+    }
+
+    #[test]
+    fn pictures_placed_a_frame_apart_leave_the_caret_typing() {
+        // Each picture takes the caret to a line of its own; the second
+        // lands before the editor has seen focus follow it to the first.
+        let mut h = H::new("Mitosis");
+        for name in ["a.png", "b.png"] {
+            h.ed.inserts.push((format!("![{name}]({name})"), None));
+            h.frame(Vec::new());
+        }
+        h.typed("x");
+        assert_eq!(h.note.text.matches('x').count(), 1, "typing goes on: {:?}", h.note.text);
+        h.key(Modifiers::COMMAND, Key::Z);
+        h.key(Modifiers::COMMAND, Key::Z);
+        h.key(Modifiers::COMMAND, Key::Z);
+        assert_eq!(h.note.text, "Mitosis");
     }
 
     #[test]

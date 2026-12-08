@@ -240,12 +240,17 @@ numbers in place.
   and code fields are written directly. `Attr::link_at` tells links apart, so two side by side
   (`[[Alpha]][[Beta]]`) stay two.
 * `editor/formatted.rs` draws it. Every block is laid out each frame from a cache keyed by its
-  content, so heights are exact; only visible blocks are painted. Only the caret's field is a live
-  `TextEdit`, sharing its egui `Id` with the painted text so a press starts a drag selection.
+  content, so heights are exact; only visible blocks, and a table's visible cells, are painted. A
+  table stores geometry only for the cells its rows hold (`Geo::field` places a cell a short row
+  leaves out from the grid), so a long header over short rows costs what its text does. Only the
+  caret's field is a live `TextEdit`, sharing its egui `Id` with the painted text so a press
+  starts a drag selection; a cell's text is clipped to its cell.
   At most one command key is handled per frame and keys behind it wait for the next frame, so
-  fast typing never runs out of order; input-method text is left to the `TextEdit` until it is
-  committed. Undo is the editor's own history of text splices (500 steps / 8 MB); switching modes
-  or a change from outside starts it over.
+  fast typing never runs out of order; a mode switch waits until those are written in the mode
+  they were typed in. Input-method text is left to the `TextEdit` until it is committed. Undo is
+  the editor's own history of text splices (500 steps / 8 MB); switching modes or a change from
+  outside starts it over, except changes it records (`changed_outside`: picture drops and menus,
+  a box ticked in reading view).
 * Pictures come from `notes/images`, as in the source editor and reading view (see "Images in
   notes" below). A plain line of nothing but images (`rich::pictures_line`) is a block of
   pictures; images in a line or table are drawn under it (`Formatted::place_pictures`), lined up
@@ -257,7 +262,8 @@ numbers in place.
 * Find in formatted mode searches the text the reader sees, field by field
   (`rich::visible_matches`): markup, escapes and link addresses never match, and words split by
   markup do. Replace All works by field and visible position, last match first
-  (`rich::replace_visible`), and reports its edits on the text as it was, so drop marks follow.
+  (`rich::replace_visible`), a line or table row at a time (each reparsed on its own, not the
+  whole note per match), and reports its edits on the text as it was, so drop marks follow.
 * Links between notes work the same in both modes: `[[` suggestions follow the caret's field
   (`LinkPopup::track_field`, with the note's full text for context), broken links are drawn red
   (the galley cache key includes `LinkIndex::generation` only for fields containing `[`), and a
