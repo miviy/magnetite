@@ -1,5 +1,7 @@
 # Magnetite
 
+[![codecov](https://codecov.io/gh/miviy/magnetite/graph/badge.svg)](https://codecov.io/gh/miviy/magnetite)
+
 Magnetite is a local desktop app for class notes, assignments, and everyday tasks. Organize tasks into folders and lists, then switch between list, kanban, Eisenhower matrix, and calendar views. Plan your week in the Calendar, where classes and appointments sit next to assignment deadlines. Notes live in notebooks and sections as ordinary files: Markdown notes side by side with plain text, LaTeX, and code or data files.
 
 ## Run

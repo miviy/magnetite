@@ -25,3 +25,38 @@ jobs:
 
       - name: Run tests
         run: cargo +stable test --locked
+
+  coverage:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install Linux build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libwayland-dev libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev libxkbcommon-dev
+
+      - name: Install llvm-tools
+        run: rustup component add llvm-tools-preview --toolchain stable
+
+      # CI-only tool; it is not a dependency of the app.
+      - name: Install cargo-llvm-cov
+        uses: taiki-e/install-action@9f78f439ff4ba5688fff80825994fe9316579347 # v2
+        with:
+          tool: cargo-llvm-cov
+
+      - name: Measure coverage
+        run: cargo +stable llvm-cov --locked --lcov --output-path lcov.info
+
+      # Pull requests from forks get no secrets, so the upload is allowed to
+      # fail there without failing the job.
+      - name: Upload to Codecov
+        uses: codecov/codecov-action@303a32d7a59b442fa8d48b6a1cc6825c09c847a5 # v7.1.1
+        with:
+          files: lcov.info
+          disable_search: true
+          fail_ci_if_error: false
+          token: ${{ secrets.CODECOV_TOKEN }}
