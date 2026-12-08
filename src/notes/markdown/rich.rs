@@ -1300,10 +1300,11 @@ pub(crate) struct Change {
 enum Unwritable<'a> {
     /// Leave the field as it is: a change of style that can't be made.
     Keep,
-    /// These styles instead (typed text as plain text, the rest of the field
-    /// as it was); failing those, the wanted text in a line that stays a line
-    /// and a cell that stays one cell.
-    As(&'a Content),
+    /// The first of these styles that can be written instead (typed text as
+    /// plain text, then the code or link it touches too, the rest of the
+    /// field as it was); failing those, the wanted text in a line that stays
+    /// a line and a cell that stays one cell.
+    As(&'a [Content]),
 }
 
 /// Candidate sources for a field after `range` (visible) becomes `insert`:
@@ -1409,6 +1410,7 @@ fn write_field(doc: &Doc, key: FieldKey, want: &Content, empty_links: usize, can
         Unwritable::As(loose) => Some(loose),
         Unwritable::Keep => None,
     };
+    let instead_with = |with: &dyn Fn(&Content) -> Option<String>| instead.into_iter().flatten().find_map(with);
     match doc.field_kind(key) {
         Some(FieldKind::Line) => {
             let b = &doc.blocks[key.block];
@@ -1416,7 +1418,7 @@ fn write_field(doc: &Doc, key: FieldKey, want: &Content, empty_links: usize, can
             let prefix = &doc.src[b.range.start..parts.content.start];
             let suffix = &doc.src[parts.content.end..b.range.end];
             let with = |want: &Content| line_with(prefix, suffix, parts.style, want, empty_links, &cands);
-            let line = match with(want).or_else(|| instead.and_then(with)) {
+            let line = match with(want).or_else(|| instead_with(&with)) {
                 Some(line) => line,
                 None if instead.is_none() => return doc.src.clone(),
                 None => line_text(prefix, suffix, parts.style, want, empty_links, &cands),
@@ -1425,7 +1427,7 @@ fn write_field(doc: &Doc, key: FieldKey, want: &Content, empty_links: usize, can
         }
         Some(FieldKind::Cell) => {
             let with = |want: &Content| cell_with(want, empty_links, &cands);
-            let cell = match with(want).or_else(|| instead.and_then(with)) {
+            let cell = match with(want).or_else(|| instead_with(&with)) {
                 Some(cell) => cell,
                 None if instead.is_none() => return doc.src.clone(),
                 None => cell_text(want, empty_links, &cands),
@@ -1437,14 +1439,34 @@ fn write_field(doc: &Doc, key: FieldKey, want: &Content, empty_links: usize, can
     }
 }
 
-/// `want` with characters `typed` as plain text (keeping emphasis): what
-/// typing writes when the styles it would take can't be written.
-fn typed_plain(want: &Content, typed: Range<usize>) -> Content {
+/// What typing writes when the styles it would take can't be written, in
+/// the order to try them: `want` with characters `typed` as plain text
+/// (keeping emphasis); then also the code and link reaching them, as when a
+/// deletion leaves inline code starting with a backtick.
+fn typed_plain(want: &Content, typed: Range<usize>) -> [Content; 2] {
+    let plain = |a: &Attr| Attr { marks: a.marks & EMPHASIS, ..Attr::default() };
     let mut loose = want.clone();
-    for a in loose.attr.get_mut(typed).into_iter().flatten() {
-        *a = Attr { marks: a.marks & EMPHASIS, ..Attr::default() };
+    for a in loose.attr.get_mut(typed.clone()).into_iter().flatten() {
+        *a = plain(a);
     }
-    loose.normalized()
+    let mut looser = loose.clone();
+    let n = looser.len();
+    for edge in [typed.start.checked_sub(1), Some(typed.end).filter(|&e| e < n)].into_iter().flatten() {
+        let a = &looser.attr[edge];
+        let run = if a.link.is_some() {
+            link_extent(&looser, edge).unwrap_or(edge..edge + 1)
+        } else if a.has(CODE) {
+            let code = |i: &usize| looser.attr[*i].has(CODE) && looser.attr[*i].link.is_none();
+            let start = (0..edge).rev().take_while(code).last().unwrap_or(edge);
+            start..(edge..n).take_while(code).last().map_or(edge + 1, |e| e + 1)
+        } else {
+            continue;
+        };
+        for a in &mut looser.attr[run] {
+            *a = plain(a);
+        }
+    }
+    [loose.normalized(), looser.normalized()]
 }
 
 /// Replace visible characters `range` of a field with `insert` styled `attr`.
@@ -3445,6 +3467,19 @@ mod tests {
         let attr = typing_attr(&doc.rich(key).content, &(1..4));
         let out = edit(&doc, key, 1..4, "`", &attr).text;
         assert_eq!(out, "`t`\\` *b* c");
+        // So does a deletion that leaves code or a web address that can't be
+        // written: that code or address goes plain, the picture stays.
+        for (text, cut, shows) in [
+            ("see ``a`b`` and ![diagram](cell.png)", 4..5, "see `b and diagram"),
+            ("see ``a`b`` and ![diagram](cell.png)", 6..7, "see a` and diagram"),
+            ("<https://a.org> and ![diagram](cell.png)", 0..8, "a.org and diagram"),
+        ] {
+            let out = edit(&Doc::parse(text), key, cut, "", &Attr::default()).text;
+            let c = Doc::parse(&out).rich(key).content;
+            assert_eq!(c.text, shows, "{out:?}");
+            let picture = c.text.find("diagram").unwrap();
+            assert!(matches!(c.attr[picture].link.as_deref(), Some(Link::Image(d)) if d == "cell.png"), "{out:?}");
+        }
         // A style that can't be written leaves the line as it was.
         let text = "\\` see ![diagram](cell.png)";
         let doc = Doc::parse(text);

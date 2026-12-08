@@ -239,7 +239,8 @@ numbers in place.
   only if parsing it again gives the wanted text and styles. When no candidate can hold the
   styles (inline code can't start with a backtick: the reader takes a code span exactly as
   written), a change of style leaves the field as it was, and typing writes the typed text plain
-  with the rest of the field as it was; failing that, the first way that shows the wanted text and
+  with the rest of the field as it was, then also the code or link the edit touches (a deletion
+  that leaves code starting with a backtick); failing that, the first way that shows the wanted text and
   keeps the note's structure wins, so a line never turns into a code fence and a cell never splits. Row and column changes (`table_op`)
   and code fields are written directly; a code block's fences get longer when its new code has a
   line that would close it (`Doc::keep_fenced`). `Attr::link_at` tells links apart, so two side
