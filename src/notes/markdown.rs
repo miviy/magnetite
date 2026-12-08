@@ -2,6 +2,7 @@
 //! character, while the reading view uses the same tokens with markers hidden.
 pub(crate) mod commands;
 mod reading;
+pub(crate) mod rich;
 
 use crate::{model::Settings, theme};
 use eframe::egui::{self, text::LayoutJob, Color32, FontId, Stroke, TextFormat};
@@ -9,7 +10,7 @@ use std::{collections::HashMap, ops::Range};
 
 pub(crate) use reading::render;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) enum List {
     Bullet,
     Number,
@@ -28,7 +29,7 @@ impl List {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) enum Block {
     Plain,
     Heading(u8),
@@ -579,7 +580,9 @@ fn inline<'a>(s: &'a str, mut emit: impl FnMut(Span<'a>)) {
                     openings[n] = Some(tokens.len());
                 }
                 tokens.push(Token {
-                    text: mark,
+                    // A slice of the line (not the constant) so every span
+                    // knows where it came from.
+                    text: &s[pos..after],
                     piece: Piece::Delimiter { index: n, paired },
                 });
                 pos = after;

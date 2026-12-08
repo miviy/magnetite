@@ -10,7 +10,9 @@ pub(super) struct FindBar {
     pub query: String,
     replacement: String,
     focus: bool,
-    key: Option<u64>,
+    /// Count only matches formatted editing shows (not markup).
+    pub visible_only: bool,
+    key: Option<(u64, bool)>,
     hits: Vec<Range<usize>>,
     pub(super) active: usize,
 }
@@ -31,14 +33,23 @@ impl FindBar {
     }
 
     fn refresh(&mut self, text: &str) -> bool {
-        let key = hash_str(text);
+        let key = (hash_str(text), self.visible_only);
         if self.key == Some(key) {
             return false;
         }
-        self.hits = markdown::matches(text, &self.query);
+        self.hits = if self.visible_only {
+            markdown::rich::visible_matches(text, &self.query)
+        } else {
+            markdown::matches(text, &self.query)
+        };
         self.active = self.active.min(self.hits.len().saturating_sub(1));
         self.key = Some(key);
         true
+    }
+
+    /// The matches (byte ranges) as of the last time the bar was shown.
+    pub fn hits(&self) -> &[Range<usize>] {
+        &self.hits
     }
 
     fn selected(&self, text: &str) -> Option<Range<usize>> {
@@ -136,7 +147,22 @@ impl FindBar {
     /// Replace the current match, or every match (`all`), in `text`.
     fn replace(&mut self, text: &mut String, all: bool) -> Result {
         let mut result = Result::default();
-        if all {
+        if self.visible_only {
+            // Formatted editing replaces what the reader sees: the
+            // replacement is text, never Markdown.
+            let hits: Vec<Range<usize>> =
+                if all { self.hits.clone() } else { self.hits.get(self.active).cloned().into_iter().collect() };
+            let (replaced, ends, edits) = markdown::rich::replace_visible(text, &hits, &self.replacement);
+            result.changed = replaced != *text;
+            result.edits = edits;
+            *text = replaced;
+            self.key = None;
+            self.refresh(text);
+            if !all {
+                let next = ends.first().copied().flatten().unwrap_or(0);
+                self.active = self.hits.iter().position(|h| h.start >= next).unwrap_or(0);
+            }
+        } else if all {
             // Build once to avoid repeatedly shifting the tail of a long
             // note when many scattered matches change length.
             let mut replaced = String::with_capacity(text.len());

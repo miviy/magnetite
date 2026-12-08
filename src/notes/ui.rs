@@ -338,6 +338,7 @@ enum Action {
     FocusBody,
     CloseNote,
     CopyMarkdown,
+    ToggleMarkdownSource,
     ToggleOutline,
     ToggleReading,
     JumpTo(usize),
@@ -1619,7 +1620,9 @@ fn view_controls(ui: &mut egui::Ui, st: &mut AppState, pal: &Palette, wide: bool
     let rename_keys = st.keymap.hint(Shortcut::RenameNote);
     let history_keys = st.keymap.hint(Shortcut::VersionHistory);
     let pictures = format == Format::Markdown;
-    egui::Popup::menu(&more).show(|ui| more_menu(ui, note, pal, tasks_on, pictures, [&rename_keys, &history_keys], actions));
+    // Markdown can be edited formatted or as its source.
+    let source = pictures.then_some(st.settings.editor_markdown);
+    egui::Popup::menu(&more).show(|ui| more_menu(ui, note, pal, tasks_on, pictures, source, [&rename_keys, &history_keys], actions));
 
     if format.has_outline() {
         let shown = st.settings.editor_show_outline && wide;
@@ -1739,7 +1742,20 @@ fn format_chip(ui: &mut egui::Ui, note: &OpenNote, markdown_in_text: bool, pal: 
 
 /// `keys`: the current shortcuts for Rename and Version history.
 /// `pictures`: the note is edited as Markdown, so pictures can go in.
-fn more_menu(ui: &mut egui::Ui, note: &OpenNote, pal: &Palette, tasks_on: bool, pictures: bool, keys: [&str; 2], actions: &mut Vec<Action>) {
+/// `source`: for a document edited as Markdown, whether its source is edited
+/// instead of formatted text.
+// Each flag decides a separate item of the menu.
+#[allow(clippy::too_many_arguments)]
+fn more_menu(
+    ui: &mut egui::Ui,
+    note: &OpenNote,
+    pal: &Palette,
+    tasks_on: bool,
+    pictures: bool,
+    source: Option<bool>,
+    keys: [&str; 2],
+    actions: &mut Vec<Action>,
+) {
     let rel = note.rel.as_str();
     let format = note.format();
     let [rename_keys, history_keys] = keys;
@@ -1762,6 +1778,12 @@ fn more_menu(ui: &mut egui::Ui, note: &OpenNote, pal: &Palette, tasks_on: bool, 
     }
     if ui.button(if format == Format::Markdown { "Copy as Markdown" } else { "Copy all text" }).clicked() {
         actions.push(Action::CopyMarkdown);
+    }
+    if let Some(source) = source {
+        let item = egui::Button::selectable(source, "Edit Markdown source");
+        if ui.add(item).on_hover_text("Edit the Markdown with its symbols instead of formatted text (for every note; also in Settings)").clicked() {
+            actions.push(Action::ToggleMarkdownSource);
+        }
     }
     if ui.button("Open with default app").on_hover_text("Saves the note, then opens it in the app your system uses for this kind of file").clicked() {
         actions.push(Action::OpenExternally(rel.to_string()));
@@ -1999,6 +2021,10 @@ fn apply(ui: &egui::Ui, st: &mut AppState, action: Action) {
                 ui.ctx().copy_text(n.text.clone());
                 st.toast(if n.format() == Format::Markdown { "Copied as Markdown" } else { "Copied" });
             }
+        }
+        Action::ToggleMarkdownSource => {
+            st.settings.editor_markdown = !st.settings.editor_markdown;
+            st.settings_dirty = true;
         }
         Action::ToggleOutline => {
             st.settings.editor_show_outline = !st.settings.editor_show_outline;
@@ -2655,17 +2681,10 @@ fn handle_link(ui: &egui::Ui, st: &mut AppState, raw: &str) {
 
     if is_file_link(&target.path) {
         // An attachment next to the notes: open it with the default app.
-        let candidates =
-            [if target.root { None } else { join_rel(parent_rel(&cur_rel), &target.path) }, join_rel("", &target.path)];
-        for rel in candidates.iter().flatten() {
-            if let Ok(p) = st.notes.abs(rel) {
-                if p.is_file() {
-                    spawn_helper(st, open_command(&p), "the file");
-                    return;
-                }
-            }
+        match attachment(&st.notes, parent_rel(&cur_rel), raw) {
+            Some(p) => spawn_helper(st, open_command(&p), "the file"),
+            None => st.toast_err(format!("Couldn't find \u{201c}{}\u{201d}", target.path)),
         }
-        st.toast_err(format!("Couldn't find \u{201c}{}\u{201d}", target.path));
         return;
     }
 
@@ -2680,6 +2699,21 @@ fn handle_link(ui: &egui::Ui, st: &mut AppState, raw: &str) {
     if let Some(rel) = new_file(st, folder.as_deref(), NewName::Fixed(&name), &ext, "", Caret::Start) {
         st.toast_ok(format!("Created \u{201c}{}\u{201d}", display_name(&rel)));
     }
+}
+
+/// The file a link points at inside the notes folder: relative to `folder`
+/// (the linking note's), then from the root. Never a web address, and never
+/// a path that leaves the notes folder or goes through a symbolic link.
+fn attachment(notes: &super::store::NoteStore, folder: &str, raw: &str) -> Option<std::path::PathBuf> {
+    if external_url(raw).is_some() || other_url_scheme(raw).is_some() {
+        return None;
+    }
+    let target = parse_link(raw);
+    if target.path.is_empty() {
+        return None;
+    }
+    let candidates = [if target.root { None } else { join_rel(folder, &target.path) }, join_rel("", &target.path)];
+    candidates.iter().flatten().find_map(|rel| notes.abs(rel).ok().filter(|p| p.is_file()))
 }
 
 /// The extension of a document made for a link to a missing one: the link's

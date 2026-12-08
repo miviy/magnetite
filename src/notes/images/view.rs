@@ -202,7 +202,7 @@ fn tile_size(tile: &Tile, embed: &Embed, column: f32, look: &Look, cache: &Image
 
 /// Offsets of tiles of `sizes` placed left to right, wrapping at `column`,
 /// and the height they take.
-fn flow(sizes: &[Vec2], column: f32) -> (Vec<Vec2>, f32) {
+pub(crate) fn flow(sizes: &[Vec2], column: f32) -> (Vec<Vec2>, f32) {
     let mut out = Vec::with_capacity(sizes.len());
     let (mut x, mut y, mut row) = (0.0f32, 0.0f32, 0.0f32);
     for s in sizes {
@@ -234,14 +234,14 @@ pub struct Pictures<'a> {
 
 /// The images of an editor note, sized: (line, embed index, size).
 pub fn sized(pics: &mut Pictures<'_>, ctx: &egui::Context, embeds: &[Embed], column: f32) -> Vec<(usize, usize, Vec2)> {
-    embeds
-        .iter()
-        .enumerate()
-        .filter_map(|(i, e)| {
-            let t = tile(pics.cache, ctx, e.file.as_deref()?);
-            Some((e.line, i, tile_size(&t, e, column, &pics.look, pics.cache)))
-        })
-        .collect()
+    embeds.iter().enumerate().filter_map(|(i, e)| Some((e.line, i, size_of(pics, ctx, e, column)?))).collect()
+}
+
+/// The room the image of `embed` takes in a column `column` points wide:
+/// the picture, its placeholder or a card. `None` when it names no file.
+pub fn size_of(pics: &mut Pictures<'_>, ctx: &egui::Context, embed: &Embed, column: f32) -> Option<Vec2> {
+    let t = tile(pics.cache, ctx, embed.file.as_deref()?);
+    Some(tile_size(&t, embed, column, &pics.look, pics.cache))
 }
 
 /// Where an image goes, relative to the galley it was placed in.

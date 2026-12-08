@@ -111,6 +111,15 @@ pub(crate) fn link_markup(label: &str, url: &str) -> String {
         out.push(c);
     }
     out.push_str("](");
+    out.push_str(&link_dest(url));
+    out.push(')');
+    out
+}
+
+/// A web address as a link's destination: spaces and parentheses
+/// percent-encoded, so `(` and `)` in it can't end the link early.
+pub(crate) fn link_dest(url: &str) -> String {
+    let mut out = String::with_capacity(url.len());
     for c in url.chars() {
         match c {
             '(' => out.push_str("%28"),
@@ -119,7 +128,6 @@ pub(crate) fn link_markup(label: &str, url: &str) -> String {
             c => out.push(c),
         }
     }
-    out.push(')');
     out
 }
 

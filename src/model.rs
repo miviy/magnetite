@@ -614,6 +614,8 @@ pub struct Settings {
     pub editor_show_word_count: bool,
     pub editor_continue_lists: bool,
     pub editor_show_outline: bool,
+    /// Edit notes as Markdown source instead of formatted text.
+    pub editor_markdown: bool,
     /// Editor body font size in points.
     pub editor_font_size: f32,
     /// Maximum width of the note text column (readability), in points.
@@ -721,6 +723,7 @@ impl Default for Settings {
             editor_show_word_count: true,
             editor_continue_lists: true,
             editor_show_outline: true,
+            editor_markdown: false,
             editor_font_size: 16.0,
             editor_max_width: 760.0,
             link_suggestions: true,
