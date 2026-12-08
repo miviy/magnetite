@@ -2195,23 +2195,33 @@ impl Formatted {
         let current = self.content.slice(range.clone()).text;
         let n = label.chars().count();
         let text = if range.is_empty() {
-            rich::set_link(&self.doc, key, range.clone(), Some(link), &label).text
+            rich::set_link(&self.doc, key, range.clone(), Some(link.clone()), &label).text
         } else if label == current {
-            rich::set_link(&self.doc, key, range.clone(), Some(link), "").text
+            rich::set_link(&self.doc, key, range.clone(), Some(link.clone()), "").text
         } else {
             let mut attr = typing_attr(&self.content, &range);
             attr.link = None;
             let first = rich::edit(&self.doc, key, range.clone(), &label, &attr);
             let doc = Doc::parse(&first.text);
-            rich::set_link(&doc, key, range.start..range.start + n, Some(link), "").text
+            rich::set_link(&doc, key, range.start..range.start + n, Some(link.clone()), "").text
         };
-        // A picture is never lost to a link that doesn't read as one: the
-        // note stays as it was and the form open, to change what was typed.
-        let still_picture = || {
+        // What can't be written as asked leaves the note as it was and the
+        // form open, to change what was typed: the text must carry a link,
+        // and a picture the one asked for, at an address that reads back
+        // (unless it is the address the picture already had).
+        let applied = || {
             let attrs = Doc::parse(&text).rich(key).content.attr;
-            attrs.get(range.start..range.start + n).is_some_and(|a| a.iter().all(|a| matches!(a.link.as_deref(), Some(Link::Image(_)))))
+            attrs.get(range.start..range.start + n).is_some_and(|a| {
+                a.iter().all(|a| match (a.link.as_deref(), &link) {
+                    (Some(Link::Image(have)), Link::Image(want)) => {
+                        have == want && (edit.image.as_ref() == Some(want) || links::parse_destination(want).is_some())
+                    }
+                    (Some(Link::Image(_)), _) | (Some(_), Link::Image(_)) | (None, _) => false,
+                    (Some(_), _) => true,
+                })
+            })
         };
-        if edit.image.is_some() && !still_picture() {
+        if !applied() {
             self.want_focus = false;
             self.link = Some(LinkEdit { refused: true, focus: true, ..edit });
             return;
@@ -2810,7 +2820,8 @@ impl Formatted {
                     }
                 });
                 if edit.refused {
-                    ui.colored_label(ui.visuals().warn_fg_color, "This can't be written as a picture link.");
+                    let what = if edit.image.is_some() { "a picture link" } else { "a link here" };
+                    ui.colored_label(ui.visuals().warn_fg_color, format!("This can't be written as {what}."));
                 }
                 ui.horizontal(|ui| {
                     if ui.button("Apply").clicked() {
@@ -3688,16 +3699,25 @@ mod tests {
         assert_eq!(dest, Some(links::Target::Relative("cell( draft.png".into())));
         apply(&mut h, Some("a)b.png"));
         assert_eq!(h.note.text, "See ![diagram](a\\)b.png) here");
-        // What can't be a picture link leaves the picture, and the form stays.
-        let before = h.note.text.clone();
-        h.ed.rich.set_sel(Sel::caret(FieldKey::body(0), 6));
-        h.frame(Vec::new());
-        h.ed.rich.open_link_editor(FieldKey::body(0));
-        h.ed.rich.link.as_mut().expect("open").target = "a\\".into();
-        h.frame(Vec::new());
-        h.key(Modifiers::NONE, Key::Enter);
-        assert_eq!(h.note.text, before);
-        assert!(h.f().link.as_ref().is_some_and(|e| e.refused && e.target == "a\\"), "the form stays open");
+        // What can't be a picture link leaves the picture, and the form
+        // stays: one ending in a lone backslash, or an address the picture
+        // couldn't be found by (`<` never closed).
+        for bad in ["a\\", "<cell.png"] {
+            let before = h.note.text.clone();
+            h.ed.rich.link = None;
+            h.ed.rich.set_sel(Sel::caret(FieldKey::body(0), 6));
+            h.frame(Vec::new());
+            h.ed.rich.open_link_editor(FieldKey::body(0));
+            h.ed.rich.link.as_mut().expect("open").target = bad.into();
+            h.frame(Vec::new());
+            h.key(Modifiers::NONE, Key::Enter);
+            assert_eq!(h.note.text, before, "{bad}");
+            assert!(h.f().link.as_ref().is_some_and(|e| e.refused && e.target == bad), "the form stays open: {bad}");
+        }
+        // An address in angle brackets is applied as written.
+        h.ed.rich.link = None;
+        apply(&mut h, Some("<my cell.png>"));
+        assert_eq!(h.note.text, "See ![diagram](<my cell.png>) here");
         // Other links are still worked out from what is typed.
         let mut h = H::new("See notes here");
         h.ed.rich.set_sel(Sel::field(FieldKey::body(0), 4..9));

@@ -11,8 +11,8 @@ Magnetite is a memory-frugal productivity app in Rust built on **eframe/egui 0.3
   `ctx.request_repaint_after(d)`; never call `request_repaint()` every frame.
 * **No new dependencies** unless absolutely unavoidable (ask the integrator first). Current deps:
   `eframe` (glow, default_fonts, wayland, x11), `serde`, `serde_json`, and `chrono`. The editor uses
-  `icu_normalizer` and `unicode-segmentation` for Unicode text, and `image` (PNG and JPEG only;
-  eframe already builds it for the clipboard) for pictures in formatted notes. On macOS, `objc2`
+  `icu_normalizer` and `unicode-segmentation` for Unicode text, and `image` (PNG, JPEG, GIF, WebP
+  and BMP decoders only; eframe already builds it for the clipboard) for pictures in notes. On macOS, `objc2`
   and `objc2-app-kit` connect the Quit menu item to the window’s save-on-close handling.
 * **Correctness first.** No panics on user data: no `unwrap()` on anything derived from user input
   or files, careful char vs byte indexing (text is UTF-8; egui cursors are *char* indices).
@@ -238,8 +238,9 @@ numbers in place.
   byte. Edits to the text of a line or cell try the user's own Markdown first and keep a candidate
   only if parsing it again gives the wanted text and styles. When no candidate can hold the
   styles (inline code can't start with a backtick: the reader takes a code span exactly as
-  written), the first that shows the wanted text and keeps the note's structure wins, so a line
-  never turns into a code fence and a cell never splits. Row and column changes (`table_op`)
+  written), a change of style leaves the field as it was, and typing writes the typed text plain
+  with the rest of the field as it was; failing that, the first way that shows the wanted text and
+  keeps the note's structure wins, so a line never turns into a code fence and a cell never splits. Row and column changes (`table_op`)
   and code fields are written directly; a code block's fences get longer when its new code has a
   line that would close it (`Doc::keep_fenced`). `Attr::link_at` tells links apart, so two side
   by side (`[[Alpha]][[Beta]]`) stay two.
@@ -269,9 +270,12 @@ numbers in place.
   or table row at a time. Each part first gets every match replaced at once where it is written
   (`replace_plainly`) and is read again once; that is kept only if every field shows what typing
   over each match shows and each line passes typing's own line test (`line_reads_as`). Otherwise
-  the part's matches go through `edit` one by one, last first. A field is read once for all its
-  matches (`Field`), so thousands of matches in one long line take milliseconds. The edits are
-  reported on the text as it was, one per match, so drop marks follow.
+  the part's matches go through `edit` one by one, last first, reading the part again after each,
+  which is slower on a long line. A field is read once for all its matches (`Field`), so on the
+  one-pass path thousands of matches in one long line take milliseconds. The edits are reported
+  on the text as it was so drop marks follow: one per match on the one-pass path; one by one, a
+  match's edit is its own source where nothing around it changed, a grown code fence is an edit of
+  its own, edits that overlap merge, and a replacement that puts back the same text is no edit.
 * Links between notes work the same in both modes: `[[` suggestions follow the caret's field
   (`LinkPopup::track_field`, with the note's full text for context), broken links are drawn red
   (the galley cache key includes `LinkIndex::generation` only for fields containing `[`), and a

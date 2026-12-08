@@ -1293,15 +1293,17 @@ pub(crate) struct Change {
     pub caret: Caret,
 }
 
-/// The first candidate that reads as wanted. When none does (styles the
-/// Markdown can't hold, such as code starting with a backtick), the first
-/// that shows the wanted text and keeps the note's structure, else `plain`:
-/// never one that turns the line into a code fence or splits a cell.
-fn choose(mut cands: Vec<String>, reads: impl Fn(&str) -> bool, keeps: impl Fn(&str) -> bool, plain: String) -> String {
-    if let Some(i) = cands.iter().position(|c| reads(c)) {
-        return cands.swap_remove(i);
-    }
-    cands.into_iter().find(|c| keeps(c)).unwrap_or(plain)
+/// What to write when no way of writing a field shows the wanted styles
+/// (inline code can't start with a backtick: the reader takes a code span
+/// exactly as written).
+#[derive(Clone, Copy)]
+enum Unwritable<'a> {
+    /// Leave the field as it is: a change of style that can't be made.
+    Keep,
+    /// These styles instead (typed text as plain text, the rest of the field
+    /// as it was); failing those, the wanted text in a line that stays a line
+    /// and a cell that stays one cell.
+    As(&'a Content),
 }
 
 /// Candidate sources for a field after `range` (visible) becomes `insert`:
@@ -1341,63 +1343,108 @@ fn splices(rich: &Rich, src: &str, range: &Range<usize>, insert: &str) -> Vec<St
     out
 }
 
-/// A text line's full source for `want`, keeping `prefix`/`suffix`, trying
-/// `cands` (the user's own Markdown) before writing it out again.
-fn line_with(prefix: &str, suffix: &str, style: LineStyle, want: &Content, empty_links: usize, cands: Vec<String>) -> String {
+/// Ways to write a text line showing `want`, keeping `prefix`/`suffix`:
+/// `cands` (the user's own Markdown) first, then written out again, and
+/// plain text last.
+fn line_ways(prefix: &str, suffix: &str, want: &Content, cands: &[String]) -> Vec<String> {
     let canonical = markdown(want);
     let started = escape_line_start(&canonical).into_owned();
-    let mut all: Vec<String> = cands.into_iter().map(|c| format!("{prefix}{c}{suffix}")).collect();
+    let mut all: Vec<String> = cands.iter().map(|c| format!("{prefix}{c}{suffix}")).collect();
     all.push(format!("{prefix}{canonical}{suffix}"));
     all.push(format!("{prefix}{started}{suffix}"));
     // A heading's closing hashes can swallow a trailing space.
     all.push(format!("{prefix}{started}"));
-    // Plain text, if the styles can't be written.
-    let plain = format!("{prefix}{}", escape_line_start(&escape_text(&want.text)));
-    all.push(plain.clone());
-    choose(
-        all,
-        |line| line_reads_as(line, style, want, empty_links),
-        |line| line_reading(line, style).is_some_and(|r| r.empty_links <= empty_links && r.content.text == want.text),
-        plain,
-    )
+    all.push(format!("{prefix}{}", escape_line_start(&escape_text(&want.text))));
+    all
 }
 
-/// The content of a cell for `want`, trying `cands` first.
-fn cell_with(want: &Content, empty_links: usize, cands: Vec<String>) -> String {
-    let plain = escape_text(&want.text);
-    let mut all = cands;
+/// The first way to write a text line that reads as `style` showing `want`.
+fn line_with(prefix: &str, suffix: &str, style: LineStyle, want: &Content, empty_links: usize, cands: &[String]) -> Option<String> {
+    line_ways(prefix, suffix, want, cands).into_iter().find(|line| line_reads_as(line, style, want, empty_links))
+}
+
+/// When no way shows `want`'s styles: the first that shows its text and
+/// keeps the note's structure (never a code fence), else its text alone.
+fn line_text(prefix: &str, suffix: &str, style: LineStyle, want: &Content, empty_links: usize, cands: &[String]) -> String {
+    let mut ways = line_ways(prefix, suffix, want, cands);
+    let plain = ways.pop().unwrap_or_default();
+    ways.into_iter()
+        .find(|line| line_reading(line, style).is_some_and(|r| r.empty_links <= empty_links && r.content.text == want.text))
+        .unwrap_or(plain)
+}
+
+/// What a cell written as `c` shows, if it stays one cell.
+fn cell_reading(c: &str, empty_links: usize) -> Option<Rich> {
+    let encoded = encode_cell(c);
+    // Leading spaces and the end padding don't belong to the cell.
+    let one = !encoded.starts_with(char::is_whitespace) && cell_spans(&format!("|{encoded}|")).len() == 1;
+    one.then(|| parse_inline(&decode_pipes(&encoded))).filter(|r| r.empty_links <= empty_links)
+}
+
+/// Ways to write a cell showing `want`: `cands` first, plain text last.
+fn cell_ways(want: &Content, cands: &[String]) -> Vec<String> {
+    let mut all = cands.to_vec();
     all.push(markdown(want));
-    all.push(plain.clone());
-    // What a cell written so shows, if it stays one cell.
-    let reading = |c: &str| {
-        let encoded = encode_cell(c);
-        // Leading spaces and the end padding don't belong to the cell.
-        let one = !encoded.starts_with(char::is_whitespace) && cell_spans(&format!("|{encoded}|")).len() == 1;
-        one.then(|| parse_inline(&decode_pipes(&encoded))).filter(|r| r.empty_links <= empty_links)
-    };
-    choose(
-        all,
-        |c| reading(c).is_some_and(|r| r.content.same(want)),
-        |c| reading(c).is_some_and(|r| r.content.text == want.text),
-        plain,
-    )
+    all.push(escape_text(&want.text));
+    all
 }
 
-/// Write `want` into a field, preferring `cands`.
-fn write_field(doc: &Doc, key: FieldKey, want: &Content, empty_links: usize, cands: Vec<String>) -> String {
+/// The first way to write a cell that shows `want`.
+fn cell_with(want: &Content, empty_links: usize, cands: &[String]) -> Option<String> {
+    cell_ways(want, cands).into_iter().find(|c| cell_reading(c, empty_links).is_some_and(|r| r.content.same(want)))
+}
+
+/// When no way shows `want`'s styles: the first that shows its text in one
+/// cell, else its text alone.
+fn cell_text(want: &Content, empty_links: usize, cands: &[String]) -> String {
+    let mut ways = cell_ways(want, cands);
+    let plain = ways.pop().unwrap_or_default();
+    ways.into_iter().find(|c| cell_reading(c, empty_links).is_some_and(|r| r.content.text == want.text)).unwrap_or(plain)
+}
+
+/// Write `want` into a field, preferring `cands`; `unwritable` says what to
+/// do when no way of writing it shows `want`.
+fn write_field(doc: &Doc, key: FieldKey, want: &Content, empty_links: usize, cands: Vec<String>, unwritable: Unwritable) -> String {
+    let instead = match unwritable {
+        Unwritable::As(loose) => Some(loose),
+        Unwritable::Keep => None,
+    };
     match doc.field_kind(key) {
         Some(FieldKind::Line) => {
             let b = &doc.blocks[key.block];
             let Kind::Text(parts) = &b.kind else { return doc.src.clone() };
             let prefix = &doc.src[b.range.start..parts.content.start];
             let suffix = &doc.src[parts.content.end..b.range.end];
-            let line = line_with(prefix, suffix, parts.style, want, empty_links, cands);
+            let with = |want: &Content| line_with(prefix, suffix, parts.style, want, empty_links, &cands);
+            let line = match with(want).or_else(|| instead.and_then(with)) {
+                Some(line) => line,
+                None if instead.is_none() => return doc.src.clone(),
+                None => line_text(prefix, suffix, parts.style, want, empty_links, &cands),
+            };
             format!("{}{}{}", &doc.src[..b.range.start], line, &doc.src[b.range.end..])
         }
-        Some(FieldKind::Cell) => doc.replace_field(key, &cell_with(want, empty_links, cands)),
+        Some(FieldKind::Cell) => {
+            let with = |want: &Content| cell_with(want, empty_links, &cands);
+            let cell = match with(want).or_else(|| instead.and_then(with)) {
+                Some(cell) => cell,
+                None if instead.is_none() => return doc.src.clone(),
+                None => cell_text(want, empty_links, &cands),
+            };
+            doc.replace_field(key, &cell)
+        }
         Some(FieldKind::Literal) => doc.replace_field(key, &want.text),
         None => doc.src.clone(),
     }
+}
+
+/// `want` with characters `typed` as plain text (keeping emphasis): what
+/// typing writes when the styles it would take can't be written.
+fn typed_plain(want: &Content, typed: Range<usize>) -> Content {
+    let mut loose = want.clone();
+    for a in loose.attr.get_mut(typed).into_iter().flatten() {
+        *a = Attr { marks: a.marks & EMPHASIS, ..Attr::default() };
+    }
+    loose.normalized()
 }
 
 /// Replace visible characters `range` of a field with `insert` styled `attr`.
@@ -1417,7 +1464,8 @@ pub(crate) fn edit(doc: &Doc, key: FieldKey, range: Range<usize>, insert: &str, 
     let want = want.normalized();
     let src = doc.field_source(key);
     let cands = splices(&rich, &src, &range, insert);
-    Change { text: write_field(doc, key, &want, rich.empty_links, cands), caret }
+    let loose = typed_plain(&want, range.start..range.start + insert.chars().count());
+    Change { text: write_field(doc, key, &want, rich.empty_links, cands, Unwritable::As(&loose)), caret }
 }
 
 /// A `|` typed into the text of a `[[note]]` link would make the text
@@ -1481,7 +1529,8 @@ pub(crate) fn set_text(doc: &Doc, key: FieldKey, range: Range<usize>, new: &str)
         cand.push_str(rest);
         cands.push(cand);
     }
-    Change { text: write_field(doc, key, &want, rich.empty_links, cands), caret: Caret::Field(key, range.end) }
+    let loose = typed_plain(&want, range.clone());
+    Change { text: write_field(doc, key, &want, rich.empty_links, cands, Unwritable::As(&loose)), caret: Caret::Field(key, range.end) }
 }
 
 /// The styles text typed over visible characters `range` takes: those of the
@@ -1736,7 +1785,9 @@ fn replace_plainly(doc: &Doc, hits: &[Hit], with: &str) -> Option<(Doc, Vec<Hit>
         }
         let new = Doc::parse(&apply(&doc.src, &edits));
         if reads_replaced(doc, &new, &fields, with) {
-            return Some((new, hits.iter().rev().cloned().collect(), edits));
+            // The same text put back is no edit: a drop there stays.
+            let changed = edits.into_iter().filter(|e| doc.src[e.range.clone()] != e.text).collect();
+            return Some((new, hits.iter().rev().cloned().collect(), changed));
         }
     }
     None
@@ -1925,13 +1976,59 @@ fn match_change(old: &str, new: &str, cover: Range<usize>) -> (Range<usize>, Ran
     (start..end, start..into.end + (end - changed.end))
 }
 
+/// The parts of `old` a match's replacement changed, each with what it
+/// became in `new`: as [`match_change`] gives them, except that when the
+/// lines stay as many (a code block's fences grown), each changed line is a
+/// part of its own, so a drop in a line between them keeps its place.
+fn match_changes(old: &str, new: &str, cover: Range<usize>) -> Vec<(Range<usize>, Range<usize>)> {
+    let one = match_change(old, new, cover.clone());
+    let (was, now) = (&old[one.0.clone()], &new[one.1.clone()]);
+    let breaks = was.matches('\n').count();
+    if breaks == 0 || breaks != now.matches('\n').count() {
+        return vec![one];
+    }
+    let mut parts = Vec::new();
+    let (mut at, mut into) = (one.0.start, one.1.start);
+    for (x, y) in was.split('\n').zip(now.split('\n')) {
+        if x != y {
+            let line = at..at + x.len();
+            let (c, i) = if line.start <= cover.start && cover.end <= line.end {
+                match_change(x, y, cover.start - at..cover.end - at)
+            } else {
+                differing(x, y)
+            };
+            parts.push((c.start + at..c.end + at, i.start + into..i.end + into));
+        }
+        at += x.len() + 1;
+        into += y.len() + 1;
+    }
+    parts
+}
+
 /// Add a match's replacement (`old` to `new`, around its source `cover`) to
 /// `edits`, which made `old` from an earlier text: the edits stay sorted,
-/// apart and on that earlier text, merging only where they meet.
+/// apart and on that earlier text, merging only where they meet. A part
+/// left as it was (the same text put back) is no edit.
 fn compose_edit(edits: &mut Vec<Edit>, old: &str, new: &str, cover: Range<usize>) {
-    let (changed, into) = match_change(old, new, cover);
-    let (start, end, new_end) = (changed.start, changed.end, into.end);
-    if start == end && start == new_end {
+    let parts = match_changes(old, new, cover);
+    if let [(changed, into)] = &parts[..] {
+        compose_part(edits, old, new, changed.clone(), into.end);
+        return;
+    }
+    // Each part made in turn, last first, so those before it keep their place.
+    let mut text = old.to_owned();
+    for (changed, into) in parts.into_iter().rev() {
+        let next = format!("{}{}{}", &text[..changed.start], &new[into.clone()], &text[changed.end..]);
+        compose_part(edits, &text, &next, changed.clone(), changed.start + into.len());
+        text = next;
+    }
+}
+
+/// [`compose_edit`] for one part: bytes `changed` of `old` became
+/// `changed.start..new_end` of `new`, the rest of the two the same.
+fn compose_part(edits: &mut Vec<Edit>, old: &str, new: &str, changed: Range<usize>, new_end: usize) {
+    let (start, end) = (changed.start, changed.end);
+    if old.get(start..end) == new.get(start..new_end) {
         return;
     }
     // Each edit's place in `old`, and how far `old` is shifted from the
@@ -2000,7 +2097,7 @@ pub(crate) fn set_mark(doc: &Doc, key: FieldKey, range: Range<usize>, mark: u8, 
         };
         cands.push(format!("{}{delim}{}{delim}{}", &src[..span.start], &src[span.clone()], &src[span.end..]));
     }
-    Change { text: write_field(doc, key, &want, rich.empty_links, cands), caret: Caret::Field(key, range.end) }
+    Change { text: write_field(doc, key, &want, rich.empty_links, cands, Unwritable::Keep), caret: Caret::Field(key, range.end) }
 }
 
 /// Link visible characters `range` to `link`, or remove their link. With an
@@ -2026,7 +2123,7 @@ pub(crate) fn set_link(doc: &Doc, key: FieldKey, range: Range<usize>, link: Opti
             a.marks &= !CODE;
         }
     }
-    Change { text: write_field(doc, key, &want.normalized(), rich.empty_links, Vec::new()), caret: Caret::Field(key, end) }
+    Change { text: write_field(doc, key, &want.normalized(), rich.empty_links, Vec::new(), Unwritable::Keep), caret: Caret::Field(key, end) }
 }
 
 /// The visible characters of the link around caret position `at`.
@@ -2073,7 +2170,7 @@ pub(crate) fn paste(doc: &Doc, key: FieldKey, range: Range<usize>, pasted: &str)
             // as it reads, and is escaped once when written.
             let flat = pasted.replace("\r\n", " ").replace(['\r', '\n'], " ");
             let flat = decode_pipes(&flat);
-            let (new, end) = joined(&src[..span.start], &flat, &src[span.end..]);
+            let (new, end) = joined(&src[..span.start], &flat, &src[span.end..], &rich.content, &range);
             let at = parse_inline(&new).visible_at(end);
             Change { text: doc.replace_field(key, &new), caret: Caret::Field(key, at) }
         }
@@ -2087,7 +2184,7 @@ pub(crate) fn paste(doc: &Doc, key: FieldKey, range: Range<usize>, pasted: &str)
             let (new, end) = if kind == FieldKind::Literal {
                 (format!("{}{}{}", &src[..span.start], pasted, &src[span.end..]), span.start + pasted.len())
             } else {
-                joined(&src[..span.start], &pasted, &src[span.end..])
+                joined(&src[..span.start], &pasted, &src[span.end..], &rich.content, &range)
             };
             Change { text: doc.replace_field(key, &new), caret: Caret::Source(start + end) }
         }
@@ -2096,29 +2193,48 @@ pub(crate) fn paste(doc: &Doc, key: FieldKey, range: Range<usize>, pasted: &str)
 }
 
 /// Markdown `pasted` between `before` and `after`, each still reading as it
-/// did: a lone backslash ending one would escape the next one's first
-/// character, so it gets a backslash of its own. With where `pasted` ends.
-fn joined(before: &str, pasted: &str, after: &str) -> (String, usize) {
+/// did (`was`, the pasted text going over its visible characters `range`).
+/// A lone backslash ending one can escape the next one's first character;
+/// it gets a backslash of its own where that would change what the text
+/// around the paste shows (never in code, where backslashes are text).
+/// With where `pasted` ends.
+fn joined(before: &str, pasted: &str, after: &str, was: &Content, range: &Range<usize>) -> (String, usize) {
     let lone = |s: &str| s.bytes().rev().take_while(|&b| b == b'\\').count() % 2 == 1;
     let escapable = |s: &str| s.chars().next().is_some_and(|c| c.is_ascii_punctuation());
-    let mut out = String::with_capacity(before.len() + pasted.len() + after.len() + 2);
-    out.push_str(before);
-    if lone(before) && (escapable(pasted) || pasted.is_empty() && escapable(after)) {
-        out.push('\\');
-    }
-    out.push_str(pasted);
-    if lone(pasted) && escapable(after) {
-        out.push('\\');
-    }
-    let end = out.len();
-    out.push_str(after);
-    (out, end)
+    let join = |escape_before: bool, escape_after: bool| {
+        let mut out = String::with_capacity(before.len() + pasted.len() + after.len() + 2);
+        out.push_str(before);
+        if escape_before {
+            out.push('\\');
+        }
+        out.push_str(pasted);
+        if escape_after {
+            out.push('\\');
+        }
+        let end = out.len();
+        out.push_str(after);
+        (out, end)
+    };
+    let tail = was.len().saturating_sub(range.end);
+    // Whether the text before / after the paste still shows as it did.
+    let keeps_before = |s: &str| {
+        let now = parse_inline(s).content;
+        now.len() >= range.start && now.slice(0..range.start).same(&was.slice(0..range.start))
+    };
+    let keeps_after = |s: &str| {
+        let now = parse_inline(s).content;
+        now.len() >= tail && now.slice(now.len() - tail..now.len()).same(&was.slice(range.end..was.len()))
+    };
+    let escape_before =
+        lone(before) && (escapable(pasted) || pasted.is_empty() && escapable(after)) && !keeps_before(&join(false, false).0);
+    let escape_after = lone(pasted) && escapable(after) && !keeps_after(&join(escape_before, false).0);
+    join(escape_before, escape_after)
 }
 
 /// The line `style` gives a line holding `content` (candidates first).
 fn render_line(style: LineStyle, number: usize, keep_prefix: Option<&str>, want: &Content, cands: Vec<String>) -> String {
     let prefix = keep_prefix.map_or_else(|| line_prefix(style, number), str::to_owned);
-    line_with(&prefix, "", style, want, usize::MAX, cands)
+    line_with(&prefix, "", style, want, usize::MAX, &cands).unwrap_or_else(|| line_text(&prefix, "", style, want, usize::MAX, &cands))
 }
 
 /// The number on a numbered list line.
@@ -2313,7 +2429,9 @@ fn join(doc: &Doc, upper: usize, lower: usize) -> Back {
             let prefix = &doc.src[start..up_parts.content.start];
             let suffix = &doc.src[up_parts.content.end..up.range.end];
             let raw = format!("{}{}", doc.field_source(up_key), doc.field_source(low_key));
-            let line = line_with(prefix, suffix, up_parts.style, &want, usize::MAX, vec![raw]);
+            let cands = [raw];
+            let line = line_with(prefix, suffix, up_parts.style, &want, usize::MAX, &cands)
+                .unwrap_or_else(|| line_text(prefix, suffix, up_parts.style, &want, usize::MAX, &cands));
             let text = format!("{}{}{}", &doc.src[..start], line, &doc.src[low.range.end..]);
             Back::Edit(Change { text, caret: Caret::Field(up_key, at) })
         }
@@ -2961,6 +3079,15 @@ mod tests {
         let after = Doc::parse(&c.text);
         assert_eq!(after.rich(line).content.text, "a\\b", "{}", c.text);
         assert!(after.rich(line).content.attr[2].has(ITALIC), "{}", c.text);
+        // In code a backslash is text: pasting next to one adds none.
+        let doc = Doc::parse("see `a\\z` here");
+        let c = paste(&doc, line, 6..7, "*");
+        assert_eq!(c.text, "see `a\\*` here");
+        let c = paste(&doc, line, 5..5, "x\\");
+        assert_eq!(c.text, "see `ax\\\\z` here");
+        let doc = Doc::parse("| `a\\z` | y |\n| --- | --- |");
+        let c = paste(&doc, key, 2..3, "*");
+        assert_eq!(c.text, "| `a\\*` | y |\n| --- | --- |");
     }
 
     #[test]
@@ -3302,6 +3429,61 @@ mod tests {
         let new = Doc::parse(&out);
         assert!(matches!(&new.blocks[0].kind, Kind::Table(t) if t.cols == 2), "{out:?}");
         assert_eq!(new.rich(key).content.text, "`", "{out:?}");
+        // The rest of the line keeps its pictures and links: only the typed
+        // text goes in plain.
+        let text = "`todo` see ![diagram](cell.png) and [x](http://a.org)";
+        let doc = Doc::parse(text);
+        let attr = typing_attr(&doc.rich(key).content, &(0..4));
+        let out = edit(&doc, key, 0..4, "```", &attr).text;
+        let c = Doc::parse(&out).rich(key).content;
+        assert_eq!(c.text, "``` see diagram and x", "{out:?}");
+        assert!(matches!(c.attr[8].link.as_deref(), Some(Link::Image(d)) if d == "cell.png"), "{out:?}");
+        assert!(matches!(c.attr[20].link.as_deref(), Some(Link::Url(d)) if d == "http://a.org"), "{out:?}");
+        // A backtick typed at the end of inline code goes in after it, and
+        // the rest of the line keeps its styles.
+        let doc = Doc::parse("`todo` *b* c");
+        let attr = typing_attr(&doc.rich(key).content, &(1..4));
+        let out = edit(&doc, key, 1..4, "`", &attr).text;
+        assert_eq!(out, "`t`\\` *b* c");
+        // A style that can't be written leaves the line as it was.
+        let text = "\\` see ![diagram](cell.png)";
+        let doc = Doc::parse(text);
+        assert_eq!(doc.rich(key).content.text, "` see diagram");
+        assert_eq!(set_mark(&doc, key, 0..1, CODE, true).text, text);
+    }
+
+    #[test]
+    fn a_replacement_that_changes_nothing_moves_no_drop() {
+        use crate::notes::images::marks::{Gravity, Marks};
+        let text = "todo X";
+        let hits = visible_matches(text, "todo");
+        let doc = Doc::parse(text);
+        let one_by_one = replace_one_by_one(Doc::parse(text), &place_matches(&doc, &hits), "todo");
+        for (out, ends, edits) in [replace_visible(text, &hits, "todo"), one_by_one] {
+            assert_eq!((out.as_str(), ends), (text, vec![Some(4)]));
+            let mut marks = Marks::default();
+            let drop = marks.add(text, 2, Gravity::Before, 1);
+            marks.follow_edits(&edits, &out);
+            assert_eq!(marks.get(drop), Some((2, false)), "{edits:?}");
+        }
+        // A change of case is a change.
+        assert_eq!(replace_visible("Todo X", &visible_matches("Todo X", "todo"), "todo").2.len(), 1);
+    }
+
+    #[test]
+    fn a_drop_in_a_code_block_stays_out_of_its_grown_fences() {
+        use crate::notes::images::marks::{Gravity, Marks};
+        // Backticks put in for each `a` make the fences longer; the drop at
+        // the second `a` stays at the start of that line.
+        let text = "```\na\na\n```";
+        let mut marks = Marks::default();
+        let drop = marks.add(text, 6, Gravity::Before, 1);
+        let (out, _, edits) = replace_visible(text, &visible_matches(text, "a"), "```");
+        assert_eq!(out, "````\n```\n```\n````");
+        assert_eq!(apply(text, &edits), out);
+        assert_eq!(edits.len(), 4, "{edits:?}");
+        marks.follow_edits(&edits, &out);
+        assert_eq!(marks.get(drop).map(|(at, _)| at), Some(9));
     }
 
     #[test]
