@@ -306,6 +306,8 @@ enum Ink<'a> {
     Marker,
     Link(&'a str),
     Code,
+    /// The alt text of an image embed, with the raw destination.
+    Image(&'a str),
 }
 
 #[derive(Clone, Copy)]
@@ -398,10 +400,11 @@ fn bare_url(tail: &str) -> Option<&str> {
 
 /// The visible text of an inline paragraph, using the same Markdown rules
 /// as reading view for labels, code, escapes and emphasis.
+/// The text a line shows, without markup or images.
 pub(super) fn visible_inline(line: &str) -> String {
     let mut plain = String::new();
     inline(line, |span| {
-        if span.ink != Ink::Marker {
+        if span.ink != Ink::Marker && !matches!(span.ink, Ink::Image(_)) {
             plain.push_str(span.text);
         }
     });
@@ -469,8 +472,11 @@ fn inline<'a>(s: &'a str, mut emit: impl FnMut(Span<'a>)) {
             let target = &s[pos + 2..end];
             finish_plain!();
             push!(&s[pos..pos + 2], Ink::Marker);
-            if let Some((destination, label)) = target.split_once('|') {
-                push!(&target[..destination.len() + 1], Ink::Marker);
+            if let Some((written, label)) = target.split_once('|') {
+                // In a table the separator is written `\|`; no note's name
+                // ends in a backslash.
+                let destination = written.strip_suffix('\\').unwrap_or(written);
+                push!(&target[..written.len() + 1], Ink::Marker);
                 push!(label, Ink::Link(destination));
             } else {
                 push!(target, Ink::Link(target));
@@ -505,7 +511,7 @@ fn inline<'a>(s: &'a str, mut emit: impl FnMut(Span<'a>)) {
             push!(&s[pos..label_start], Ink::Marker);
             push!(
                 &s[label_start..middle],
-                if image { Ink::Code } else { Ink::Link(link) }
+                if image { Ink::Image(link) } else { Ink::Link(link) }
             );
             push!(&s[middle..end + 1], Ink::Marker);
             pos = end + 1;
@@ -602,7 +608,7 @@ fn inline<'a>(s: &'a str, mut emit: impl FnMut(Span<'a>)) {
             italic: flags[0] || flags[1] || flags[4] || flags[5],
             strike: flags[6],
             highlight: flags[7],
-            code: ink == Ink::Code,
+            code: matches!(ink, Ink::Code | Ink::Image(_)),
         };
         emit(Span {
             text: t.text,
@@ -832,6 +838,82 @@ pub(crate) fn highlight_with(
     job
 }
 
+/// An image embed, `![alt](destination)`, outside code.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ImageRef {
+    /// Byte range of the whole markup.
+    pub markup: Range<usize>,
+    /// Byte range of the alt text between the brackets.
+    pub alt: Range<usize>,
+    /// Byte range of everything between the parentheses.
+    pub dest: Range<usize>,
+    /// Line of the note it is on, from 0.
+    pub line: usize,
+}
+
+/// Where a line's inline content starts, after any list, quote or heading
+/// marker (the same split the editor highlights with).
+fn content_start(line: &str) -> usize {
+    let para = paragraph_style(line);
+    if matches!(para.kind, Block::Heading(_)) {
+        para.indent + para.prefix
+    } else {
+        let b = classify(line.trim_end_matches(['\r', '\n']));
+        b.indent + b.prefix
+    }
+}
+
+/// Every image embed in `text`, in order, by the same rules the editor uses
+/// to style them: nothing inside code spans or fenced code counts.
+pub(crate) fn images(text: &str) -> Vec<ImageRef> {
+    let mut out = Vec::new();
+    if !text.contains("![") {
+        return out;
+    }
+    let mut fence = None;
+    let mut offset = 0;
+    for (index, line) in text.split_inclusive('\n').enumerate() {
+        let start = offset;
+        offset += line.len();
+        // The fence state must see every line, so check it first.
+        if fenced_line(line, &mut fence) || !line.contains("![") {
+            continue;
+        }
+        let line = line.trim_end_matches(['\r', '\n']);
+        let prefix = content_start(line).min(line.len());
+        let mut at = start + prefix;
+        inline(&line[prefix..], |span| {
+            if let Ink::Image(dest) = span.ink {
+                let alt = at..at + span.text.len();
+                let dest = alt.end + 2..alt.end + 2 + dest.len();
+                out.push(ImageRef { markup: alt.start - 2..dest.end + 1, alt, dest, line: index });
+            }
+            at += span.text.len();
+        });
+    }
+    out
+}
+
+/// The line holds images and nothing else but whitespace.
+pub(crate) fn only_images(line: &str) -> bool {
+    let line = line.trim_end_matches(['\r', '\n']);
+    if !line.contains("![") {
+        return false;
+    }
+    let refs = images(line);
+    if refs.is_empty() {
+        return false;
+    }
+    let mut last = 0;
+    for r in &refs {
+        if !line[last..r.markup.start].trim().is_empty() {
+            return false;
+        }
+        last = r.markup.end;
+    }
+    line[last..].trim().is_empty()
+}
+
 /// How a link is written.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) enum LinkKind {
@@ -1035,6 +1117,36 @@ mod tests {
         assert_eq!(link_at("<https://example.test>", 3).as_deref(), Some("https://example.test"));
         let many = "<https://example.test ".repeat(200) + ">";
         assert_eq!(link_at(&many, 3).as_deref(), Some("https://example.test"));
+    }
+
+    #[test]
+    fn images_are_found_outside_code_with_exact_ranges() {
+        let text = "# Lab\n- ![Cell **wall**](<a b.png>) and ![](c.png)\n`![no](x.png)`\n```\n![no](y.png)\n```\n> ![é](d%20e.png \"T\")\r\n";
+        let refs = images(text);
+        let found: Vec<(&str, &str, usize)> = refs.iter().map(|r| (&text[r.alt.clone()], &text[r.dest.clone()], r.line)).collect();
+        assert_eq!(
+            found,
+            [("Cell **wall**", "<a b.png>", 1), ("", "c.png", 1), ("é", "d%20e.png \"T\"", 6)]
+        );
+        for r in &refs {
+            assert!(text[r.markup.clone()].starts_with("!["));
+            assert!(text[r.markup.clone()].ends_with(')'));
+        }
+        assert!(images("no images here").is_empty());
+        assert!(only_images("  ![a](a.png) ![b](b.png) \n"));
+        assert!(!only_images("see ![a](a.png)"));
+        assert!(!only_images("`![a](a.png)`"));
+        // The alt text is styled like code and is never a clickable link.
+        assert_eq!(link_at("![a](a.png)", 2), None);
+    }
+
+    #[test]
+    fn a_wiki_link_with_its_separator_escaped_for_a_table_leads_to_the_note() {
+        let cell = "| [[Notes.md\\|Week 1]] |";
+        assert_eq!(link_at(cell, cell.find("Week").unwrap()).as_deref(), Some("Notes.md"));
+        assert_eq!(visible(cell), "| Week 1 |");
+        let plain = "[[Notes.md|Week 1]]";
+        assert_eq!(link_at(plain, plain.find("Week").unwrap()).as_deref(), Some("Notes.md"));
     }
 
     #[test]

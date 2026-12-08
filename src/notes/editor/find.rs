@@ -1,6 +1,6 @@
 //! Match ranges are byte indices in the original UTF-8 text. Convert a range
 //! to character indices only when handing the selection back to TextEdit.
-use crate::notes::{markdown, store::hash_str};
+use crate::notes::{images::links::Edit, markdown, store::hash_str};
 use eframe::egui::{self, Key};
 use std::ops::Range;
 
@@ -19,6 +19,8 @@ pub(super) struct FindBar {
 pub(super) struct Result {
     pub select: Option<Range<usize>>,
     pub changed: bool,
+    /// The replacements made, on the text as it was.
+    pub edits: Vec<Edit>,
 }
 
 impl FindBar {
@@ -126,30 +128,60 @@ impl FindBar {
         });
         if replace || replace_all {
             checkpoint(text);
-            if replace_all {
-                // Build once to avoid repeatedly shifting the tail of a long
-                // note when many scattered matches change length.
-                let mut replaced = String::with_capacity(text.len());
-                let mut from = 0;
-                for hit in &self.hits {
-                    replaced.push_str(&text[from..hit.start]);
-                    replaced.push_str(&self.replacement);
-                    from = hit.end;
-                }
-                replaced.push_str(&text[from..]);
-                result.changed = replaced != *text;
-                *text = replaced;
-            } else if let Some(hit) = self.hits.get(self.active).cloned() {
-                result.changed = text[hit.clone()] != self.replacement;
-                let next = hit.start + self.replacement.len();
-                text.replace_range(hit, &self.replacement);
-                self.key = None;
-                self.refresh(text);
-                self.active = self.hits.iter().position(|h| h.start >= next).unwrap_or(0);
-            }
-            self.refresh(text);
-            result.select = self.selected(text);
+            result = self.replace(text, replace_all);
         }
         result
+    }
+
+    /// Replace the current match, or every match (`all`), in `text`.
+    fn replace(&mut self, text: &mut String, all: bool) -> Result {
+        let mut result = Result::default();
+        if all {
+            // Build once to avoid repeatedly shifting the tail of a long
+            // note when many scattered matches change length.
+            let mut replaced = String::with_capacity(text.len());
+            let mut from = 0;
+            for hit in &self.hits {
+                replaced.push_str(&text[from..hit.start]);
+                replaced.push_str(&self.replacement);
+                from = hit.end;
+                result.edits.push(Edit { range: hit.clone(), text: self.replacement.clone() });
+            }
+            replaced.push_str(&text[from..]);
+            result.changed = replaced != *text;
+            *text = replaced;
+        } else if let Some(hit) = self.hits.get(self.active).cloned() {
+            result.changed = text[hit.clone()] != self.replacement;
+            result.edits.push(Edit { range: hit.clone(), text: self.replacement.clone() });
+            let next = hit.start + self.replacement.len();
+            text.replace_range(hit, &self.replacement);
+            self.key = None;
+            self.refresh(text);
+            self.active = self.hits.iter().position(|h| h.start >= next).unwrap_or(0);
+        }
+        self.refresh(text);
+        result.select = self.selected(text);
+        result
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn replacements_report_each_edit_on_the_text_as_it_was() {
+        let mut bar = FindBar { query: "foo".into(), replacement: "barbaz".into(), ..FindBar::default() };
+        let mut text = "foo![i](i.png)foo".to_owned();
+        bar.refresh(&text);
+        let result = bar.replace(&mut text, true);
+        assert_eq!(text, "barbaz![i](i.png)barbaz");
+        assert!(result.changed);
+        assert_eq!(result.edits.iter().map(|e| e.range.clone()).collect::<Vec<_>>(), [0..3, 14..17]);
+        let mut text = "foo foo".to_owned();
+        bar.key = None;
+        bar.refresh(&text);
+        let result = bar.replace(&mut text, false);
+        assert_eq!((text.as_str(), result.edits.len()), ("barbaz foo", 1));
     }
 }

@@ -27,6 +27,7 @@ On macOS, run `./scripts/bundle-macos.sh` to build a standalone **Magnetite.app*
 - Open Settings with Cmd+, (Ctrl+, on other platforms) to choose your startup list, adjust the note editor, or set timer and reminder behavior. A small undo arrow appears beside each changed preference to restore its default. Under General, turn Tool tips on or off and set the hover delay. Advanced contains autosave, archiving, and the data folder.
 - The window controls sit in Magnetite's top bar instead of a separate title bar. Drag empty space in the bar to move the window. Double-click that space to maximize or restore the window on Windows and Linux. On macOS, double-clicking follows your system title bar preference. To get the standard title bar back, turn on Settings > General > Standard title bar and reopen Magnetite.
 - Settings > Sidebar chooses which items each sidebar shows and in which order, and can turn the Tasks or Notes section off entirely. A turned-off section keeps all of its data; task reminders pause until Tasks is back on. Right-click a sidebar item to hide it. Settings > Notes > Toolbar tools chooses and orders the formatting tools; tools that don't fit the window move into the toolbar's + menu.
+- Drop an image file onto a Markdown note while you write and it goes in at the cursor, on its own line, shown in place. **Insert image…** in the note's "…" menu does the same. By default Magnetite keeps a copy in a folder beside the note (`Week 1.assets/` for `Week 1.md`); a plain text note edited as Markdown, which has no such folder, keeps its pictures in the shared folder. Settings > Notes > Images can keep copies in one shared folder instead, or link each file where it is. A different picture with a name already taken is saved as `photo 2.png`; the same picture dropped twice is stored once. Links are ordinary Markdown, such as `![photo](<Week 1.assets/photo.png>)`, so the note opens in other editors, and they follow the note when you rename, move, trash or restore it. Right-click a picture to resize it, open it, show it in its folder or remove it from the note (the file is kept). If a linked file goes missing, the picture's card offers **Find it**, which looks in your notes and, if it isn't there, in Downloads, Desktop, Pictures and Documents, and **Choose file…**. The same settings choose how pictures show (in place, as links that preview on hover, or as plain links) and how wide and tall they may be.
 - Keep Magnetite open for reminders and the focus timer. Desktop alerts depend on your system's notification settings.
 - Open a note's earlier versions with **Version history** in its "…" menu (Cmd+Alt+Shift+H, Ctrl+Alt+Shift+H on other platforms). Pick a version to see what it changed, then restore it. The text a restore replaces becomes a version too, so a restore can be undone the same way. A task's details panel has a **History** button that lists what each earlier version would change back, such as its notes or due date.
 
@@ -41,8 +42,11 @@ Tempo/
   archive.jsonl
   settings.json
   notes/
+    Attachments/              shared image folder, when chosen in Settings
     CS 101/
       Syllabus.md
+      Syllabus.assets/        images dropped into Syllabus.md
+        photo.png
       Reading list.txt
       .history/               hidden: earlier versions of the notes in this folder
         Syllabus/
@@ -59,6 +63,8 @@ Links between notes are stored only as text inside the notes. Magnetite builds i
 Each note version is an ordinary copy with the note's own extension, named by when that text was written, so you can open one in any editor. Magnetite keeps a version when you come back to a note after a break of five minutes or more, every ten minutes while you keep writing, before an edit that removes a lot of text, and before a restore. Saves in between keep nothing, so a long writing session adds a handful of versions rather than hundreds. Versions from the last two days are all kept; older ones thin out to one per hour, then per day after a month and per week after a year, and the oldest version is always kept.
 
 A note's history moves with it when you rename, move, trash or restore it in Magnetite, and emptying the trash deletes it. History is tied to the file name: if you rename a note in another app, rename its folder in `.history` the same way (for a `.txt` file, the folder under `.history/.txt`). History folders and files are private to your user account. To remove a note's versions, use **Delete versions** in its version history; a task's History section has the same button.
+
+A note's image folder moves with it the same way and is deleted when the trash is emptied. If the note's new place already has an image folder by that name, the two are combined and clashing pictures are numbered. Only a folder that holds nothing but files counts as an image folder: a folder of your own notes named like one is never moved, emptied or hidden. The notes tree leaves out image folders and the shared image folder while it holds only pictures. Other notes that show a picture from a note's image folder, or from a folder you rename or move, keep showing it: their links follow the file. A picture still copying when you type, move or rename the note still goes where you dropped it. The image links in earlier versions follow too, the note's own and other notes', so a restored version still shows its pictures. Magnetite shows PNG, JPEG, GIF, WebP and BMP images up to 100 MB from files on your computer; it never downloads pictures that a note links on the web.
 
 To try a separate workspace, pass a data folder for that launch:
 

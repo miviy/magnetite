@@ -1,5 +1,12 @@
 //! Read-only rendering with live checkboxes and explicitly activated links.
-use super::{classify, fenced_line, inline, Block, Ink, List, Style};
+use std::ops::Range;
+
+use super::{classify, fenced_line, inline, Block, Face, Ink, List, Span, Style};
+use crate::model::ImageDisplay;
+use crate::notes::images::{
+    links,
+    view::{self, Embed, Pictures, Request},
+};
 use crate::notes::paper;
 use eframe::egui::{self, text::LayoutJob, Align, CursorIcon, Label, Layout, Response, Sense};
 
@@ -11,54 +18,101 @@ pub(crate) struct ResponseData {
     rules: Option<paper::Lines>,
 }
 
-/// What a render collects, and how it tells broken links apart.
-struct Sink<'a> {
-    out: ResponseData,
-    broken: &'a dyn Fn(&str) -> bool,
+fn paragraph(ui: &mut egui::Ui, text: &str, kind: Block, style: Style, out: &mut Out<'_, '_>) -> Response {
+    paragraph_with(ui, text, kind, style, out, false)
 }
 
-fn paragraph(
-    ui: &mut egui::Ui,
-    text: &str,
-    kind: Block,
-    style: Style,
-    result: &mut Sink<'_>,
-) -> Response {
-    paragraph_with(ui, text, kind, style, result, false)
+/// Where a link in the reading view goes.
+#[derive(Clone, Copy)]
+enum Target<'a> {
+    /// An address, and whether it leads nowhere (a note not written yet).
+    Url(&'a str, bool),
+    /// The image at this index of the paragraph's images.
+    Image(usize),
+}
+
+/// What rendering collects, and what drawing images and marking links needs.
+pub(crate) struct Out<'r, 'p> {
+    data: ResponseData,
+    pics: Option<&'r mut Pictures<'p>>,
+    /// Whether a link destination, as written, leads nowhere.
+    broken: &'r dyn Fn(&str) -> bool,
+    /// The whole note: an image is found by where its text is in it.
+    note: &'r str,
+    /// In a table, images are links, so each cell stays one line.
+    table: bool,
+}
+
+/// An image link's text: its alt text without a width, or its file name.
+fn image_label(alt: &str, embed: &Embed) -> String {
+    let (alt, _) = links::split_alt(alt);
+    let alt = unescape(alt.trim());
+    if !alt.is_empty() {
+        return alt.into_owned();
+    }
+    match embed.file.as_deref().and_then(|f| f.file_name()) {
+        Some(name) => name.to_string_lossy().into_owned(),
+        None => "image".to_owned(),
+    }
 }
 
 /// `strong` sets the whole paragraph in bold (table headers), keeping code
 /// spans monospace.
-fn paragraph_with(
-    ui: &mut egui::Ui,
-    text: &str,
-    kind: Block,
-    style: Style,
-    result: &mut Sink<'_>,
-    strong: bool,
-) -> Response {
+fn paragraph_with(ui: &mut egui::Ui, text: &str, kind: Block, style: Style, out: &mut Out<'_, '_>, strong: bool) -> Response {
+    let display = out.pics.as_ref().map(|p| p.look.display);
+    let inline_images = display == Some(ImageDisplay::Inline) && !out.table && !matches!(kind, Block::Heading(_));
     let mut job = LayoutJob::default();
     let mut links = Vec::new();
+    let mut images: Vec<Embed> = Vec::new();
+    let mut shown_inline: Vec<Embed> = Vec::new();
     let mut char_pos = 0;
-    inline(text, |span| {
+    let (note, broken_link, table) = (out.note, out.broken, out.table);
+    let pics = out.pics.as_deref();
+    inline(text, |mut span| {
         if span.ink == Ink::Marker {
             return;
+        }
+        if let Ink::Image(dest) = span.ink {
+            match pics.and_then(|p| view::embed_in(note, span.text, dest, p.root, p.note)) {
+                Some(e) if inline_images && e.file.is_some() => {
+                    // Drawn below the text instead of its alt text.
+                    shown_inline.push(e);
+                    return;
+                }
+                Some(e) => {
+                    let label = image_label(span.text, &e);
+                    let end = char_pos + label.chars().count();
+                    links.push((char_pos..end, Target::Image(images.len())));
+                    images.push(e);
+                    let link = Span { ink: Ink::Link(dest), face: Face { code: false, ..span.face }, ..span };
+                    job.append(&label, 0.0, style.format(kind, link));
+                    char_pos = end;
+                    return;
+                }
+                None => {}
+            }
         }
         // A link label keeps its backslash escapes in the source ("\\["):
         // show the characters they stand for.
         let shown = match span.ink {
             Ink::Link(_) => unescape(span.text),
+            // In a table cell `\|` is a pipe, in code too (elsewhere the
+            // backslash is an escape, which reads as a marker).
+            _ if table => decode_pipes(span.text),
             _ => std::borrow::Cow::Borrowed(span.text),
         };
         let end = char_pos + shown.chars().count();
+        if let Ink::Image(_) = span.ink {
+            span.face.code = true;
+        }
         let mut format = style.format(kind, span);
         if let Ink::Link(url) = span.ink {
-            let broken = (result.broken)(url);
+            let broken = broken_link(url);
             if broken {
                 format.color = style.broken;
                 format.underline = egui::Stroke::new(1.0, style.broken);
             }
-            links.push((char_pos..end, url, broken));
+            links.push((char_pos..end, Target::Url(url, broken)));
         }
         if strong && !span.face.code {
             format.font_id = crate::theme::bold(format.font_id.size);
@@ -66,26 +120,63 @@ fn paragraph_with(
         job.append(&shown, 0.0, format);
         char_pos = end;
     });
+    if shown_inline.is_empty() {
+        return linked_label(ui, job, &links, &images, style, out);
+    }
+    // A line of only images shows no empty line of text above them.
+    let label = (!job.text.trim().is_empty()).then(|| linked_label(ui, job, &links, &images, style, out));
+    if let (Some(label), Some(rules)) = (&label, out.data.rules.as_mut()) {
+        // The text sits on its own rule; the block's rule is below the pictures.
+        rules.add(label.rect.bottom());
+    }
+    let row = ui
+        .scope(|ui| {
+            if let Some(pics) = out.pics.as_deref_mut() {
+                view::row(ui, &shown_inline, note, pics);
+            }
+        })
+        .response;
+    match label {
+        Some(label) => label.union(row),
+        None => row,
+    }
+}
+
+/// Follow a link: open an image's file, or hand the address on.
+fn follow(target: Target<'_>, images: &[Embed], out: &mut Out<'_, '_>) {
+    match target {
+        Target::Url(url, _) => out.data.link = Some(url.to_owned()),
+        Target::Image(i) => {
+            let Some(e) = images.get(i) else { return };
+            match (&e.file, out.pics.as_deref_mut()) {
+                (Some(file), Some(pics)) => pics.out.push(Request::Open(file.clone())),
+                _ => out.data.link = view::link_text(e, out.note),
+            }
+        }
+    }
+}
+
+fn linked_label(ui: &mut egui::Ui, mut job: LayoutJob, links: &[(Range<usize>, Target<'_>)], images: &[Embed], style: Style, out: &mut Out<'_, '_>) -> Response {
     job.wrap.max_width = ui.available_width().max(1.0);
     // Laid out here so its rows can be ruled; the label keeps it as it is.
     let galley = ui.fonts_mut(|fonts| fonts.layout_job(job));
     if links.is_empty() {
         let response = ui.add(Label::new(galley.clone()));
-        if let Some(rules) = &mut result.out.rules {
+        if let Some(rules) = &mut out.data.rules {
             rules.wraps(response.rect.top(), &galley);
         }
         return response;
     }
     let (pos, galley, response) = Label::new(galley).sense(Sense::click()).layout_in_ui(ui);
-    if let Some(rules) = &mut result.out.rules {
+    if let Some(rules) = &mut out.data.rules {
         rules.wraps(pos.y, &galley);
     }
     // Keyboard activation (Enter on the focused paragraph) has no pointer
     // position: open its only link, or list its links as focusable buttons.
     let chooser = response.id.with("links");
     if response.clicked() && response.interact_pointer_pos().is_none() {
-        if let [(_, url, _)] = links.as_slice() {
-            result.out.link = Some((*url).to_owned());
+        if let [(_, target)] = links {
+            follow(*target, images, out);
         } else {
             let open = !ui.data(|d| d.get_temp::<bool>(chooser).unwrap_or(false));
             ui.data_mut(|d| d.insert_temp(chooser, open));
@@ -94,30 +185,46 @@ fn paragraph_with(
     // A cursor snaps to the nearest caret, including blank space past a row.
     // Links only respond over one of their actual glyphs.
     let link_at = |p: egui::Pos2| {
-        glyph_at(&galley, (p - pos).to_pos2()).and_then(|index| links.iter().find(|(r, _, _)| r.contains(&index)))
+        glyph_at(&galley, (p - pos).to_pos2()).and_then(|index| links.iter().find(|(r, _)| r.contains(&index)))
     };
-    if let Some((_, url, broken)) = response.hover_pos().and_then(link_at) {
+    if let Some((_, target)) = response.hover_pos().and_then(link_at) {
         ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
-        if *broken {
-            response.clone().on_hover_text(format!("{url}\nNothing here yet. Click to create it."));
-        } else {
-            response.clone().on_hover_text(*url);
+        match *target {
+            Target::Url(url, true) => {
+                response.clone().on_hover_text(format!("{url}\nNothing here yet. Click to create it."));
+            }
+            Target::Url(url, false) => {
+                response.clone().on_hover_text(url);
+            }
+            Target::Image(i) => {
+                if let (Some(e), Some(pics)) = (images.get(i), out.pics.as_deref_mut()) {
+                    if pics.look.display == ImageDisplay::OnHover {
+                        response.clone().on_hover_ui_at_pointer(|ui| view::preview(ui, e, pics));
+                    } else if let Some(file) = &e.file {
+                        response.clone().on_hover_text(file.display().to_string());
+                    }
+                }
+            }
         }
     }
     // Follow a link only for a pointer click on it, at the click's position.
     if response.clicked() {
-        if let Some((_, url, _)) = response.interact_pointer_pos().and_then(link_at) {
-            result.out.link = Some((*url).to_owned());
+        if let Some((_, target)) = response.interact_pointer_pos().and_then(link_at) {
+            follow(*target, images, out);
         }
     }
     ui.painter().galley(pos, galley.clone(), style.text);
     if links.len() > 1 && ui.data(|d| d.get_temp::<bool>(chooser).unwrap_or(false)) {
         ui.horizontal_wrapped(|ui| {
-            for (range, url, _) in &links {
+            for (range, target) in links {
                 let label: String = text_of(&galley, range.clone());
-                let b = ui.small_button(if label.trim().is_empty() { (*url).to_owned() } else { label });
-                if b.on_hover_text(*url).clicked() {
-                    result.out.link = Some((*url).to_owned());
+                let tip = match *target {
+                    Target::Url(url, _) => url.to_owned(),
+                    Target::Image(i) => images.get(i).and_then(|e| e.file.as_ref()).map(|f| f.display().to_string()).unwrap_or_default(),
+                };
+                let b = ui.small_button(if label.trim().is_empty() { tip.clone() } else { label });
+                if b.on_hover_text(tip).clicked() {
+                    follow(*target, images, out);
                     ui.data_mut(|d| d.remove::<bool>(chooser));
                 }
             }
@@ -186,8 +293,8 @@ fn table_cells(line: &str) -> impl Iterator<Item = &str> {
     })
 }
 
-/// A cell's text with escaped pipes decoded. GFM requires `\|` for a literal
-/// pipe in a cell, inside code spans too, and drops the backslash.
+/// Text of a table cell with escaped pipes decoded. GFM requires `\|` for
+/// a literal pipe in a cell, inside code spans too, and drops the backslash.
 fn decode_pipes(cell: &str) -> std::borrow::Cow<'_, str> {
     if !cell.contains("\\|") {
         return cell.into();
@@ -215,6 +322,9 @@ fn separator_row(line: &str) -> bool {
 /// `page`: the width of the page when it is ruled as notebook paper. Then
 /// each line sits on a rule: blocks follow one another without gaps and a
 /// blank line is one ruled line.
+///
+/// `pics`: what showing the note's images needs; without it, images show
+/// as their alt text.
 pub(crate) fn render(
     ui: &mut egui::Ui,
     text: &str,
@@ -222,12 +332,13 @@ pub(crate) fn render(
     jump: Option<usize>,
     page: Option<egui::Rangef>,
     broken: &dyn Fn(&str) -> bool,
+    pics: Option<&mut Pictures<'_>>,
 ) -> ResponseData {
-    let mut result = Sink { out: ResponseData::default(), broken };
+    let mut out = Out { data: ResponseData::default(), pics, broken, note: text, table: false };
     let pitch = style.line_height(ui);
     let ruled = page.is_some();
     let slot = page.map(|page| {
-        result.out.rules = Some(paper::Lines::new(ui, page));
+        out.data.rules = Some(paper::Lines::new(ui, page));
         // List rows, table rows and checkboxes one line of text tall.
         let spacing = ui.spacing_mut();
         spacing.item_spacing.y = 0.0;
@@ -303,7 +414,7 @@ pub(crate) fn render(
                             super::heading_title(body).unwrap_or(""),
                             b.kind,
                             style,
-                            &mut result,
+                            &mut out,
                         );
                     }
                     Block::Item(list, checked) => {
@@ -316,7 +427,7 @@ pub(crate) fn render(
                                 List::Task => {
                                     let mut value = checked;
                                     if ui.checkbox(&mut value, "").changed() {
-                                        result.out.toggle_task = Some(index);
+                                        out.data.toggle_task = Some(index);
                                     }
                                 }
                                 List::Quote => {
@@ -345,10 +456,10 @@ pub(crate) fn render(
                                         super::heading_title(title).unwrap_or(""),
                                         para.kind,
                                         style,
-                                        &mut result,
+                                        &mut out,
                                     );
                                 } else {
-                                    paragraph(ui, body, b.kind, style, &mut result);
+                                    paragraph(ui, body, b.kind, style, &mut out);
                                 }
                             });
                         });
@@ -361,11 +472,12 @@ pub(crate) fn render(
                                 && separator_row(s)
                                 && table_cells(s).count() == table_cells(line).count()
                         }) {
-                            paragraph(ui, line, Block::Plain, style, &mut result);
+                            paragraph(ui, line, Block::Plain, style, &mut out);
                             return;
                         }
                         let cols = table_cells(line).count();
                         let space = ui.available_width() / cols.max(1) as f32;
+                        out.table = true;
                         // On paper the rules mark the rows instead of stripes.
                         egui::Grid::new(("md-table", index))
                             .striped(!ruled)
@@ -373,13 +485,14 @@ pub(crate) fn render(
                             .max_col_width(space.max(24.0))
                             .show(ui, |ui| {
                                 let mut bottom = f32::NEG_INFINITY;
+                                // Cells stay slices of the note, so their
+                                // images are found in it.
                                 for cell in table_cells(line) {
-                                    let cell = decode_pipes(cell.trim());
-                                    let r = paragraph_with(ui, &cell, Block::Plain, style, &mut result, true);
+                                    let r = paragraph_with(ui, cell.trim(), Block::Plain, style, &mut out, true);
                                     bottom = bottom.max(r.rect.bottom());
                                 }
                                 ui.end_row();
-                                if let Some(rules) = &mut result.out.rules {
+                                if let Some(rules) = &mut out.data.rules {
                                     rules.add(bottom);
                                 }
                                 if let Some((_, s)) = input.next() {
@@ -391,47 +504,68 @@ pub(crate) fn render(
                                     offset += row.chars().count();
                                     let mut bottom = f32::NEG_INFINITY;
                                     for cell in table_cells(row).take(cols) {
-                                        let r = paragraph(
-                                            ui,
-                                            &decode_pipes(cell.trim()),
-                                            Block::Plain,
-                                            style,
-                                            &mut result,
-                                        );
+                                        let r = paragraph(ui, cell.trim(), Block::Plain, style, &mut out);
                                         bottom = bottom.max(r.rect.bottom());
                                     }
                                     ui.end_row();
-                                    if let Some(rules) = &mut result.out.rules {
+                                    if let Some(rules) = &mut out.data.rules {
                                         rules.add(bottom);
                                     }
                                 }
                             });
+                        out.table = false;
                     }
                     Block::Plain if line.trim().is_empty() => {
                         ui.add_space(if ruled { pitch } else { style.size * 0.4 });
                     }
                     Block::Plain => {
-                        paragraph(ui, line, Block::Plain, style, &mut result);
+                        paragraph(ui, line, Block::Plain, style, &mut out);
                     }
                 }
             })
             .response;
-        if let Some(rules) = result.out.rules.as_mut().filter(|_| !code) {
+        if let Some(rules) = out.data.rules.as_mut().filter(|_| !code) {
             rules.add(area.rect.bottom());
         }
         if jump.is_some_and(|at| at >= start && (at < offset || input.peek().is_none())) {
             area.scroll_to_me(Some(Align::Center));
         }
     }
-    if let (Some(slot), Some(rules)) = (slot, result.out.rules.take()) {
+    if let (Some(slot), Some(rules)) = (slot, out.data.rules.take()) {
         rules.paint(ui, slot, ui.min_rect().bottom(), pitch);
     }
-    result.out
+    out.data
 }
 
 #[cfg(test)]
 mod tests {
     use super::{decode_pipes, separator_row, table_cells};
+    use crate::notes::markdown::{inline, Ink};
+
+    /// A cell with an escaped pipe is still a slice of the note: its image
+    /// is found there, so it stays a picture link in the reading view.
+    #[test]
+    fn images_in_cells_with_escaped_pipes_are_found_in_the_note() {
+        let note = "| ![p](p.png) \\| caption | `a\\|b` |\n| --- | --- |\n";
+        let line = note.lines().next().unwrap();
+        let cells: Vec<&str> = table_cells(line).map(str::trim).collect();
+        let mut found = Vec::new();
+        inline(cells[0], |span| {
+            if let Ink::Image(dest) = span.ink {
+                found.push(crate::notes::images::view::embed_in(note, span.text, dest, std::path::Path::new("/notes"), "N.md").is_some());
+            }
+        });
+        assert_eq!(found, [true]);
+        // Its escaped pipe reads as a pipe: the backslash is a marker.
+        let mut text = String::new();
+        inline(cells[0], |span| {
+            if span.ink != Ink::Marker && !matches!(span.ink, Ink::Image(_)) {
+                text.push_str(span.text);
+            }
+        });
+        assert_eq!(text.trim(), "| caption");
+        assert_eq!(decode_pipes(cells[1]), "`a|b`");
+    }
 
     #[test]
     fn link_labels_show_their_escaped_characters() {
