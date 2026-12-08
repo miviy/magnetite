@@ -703,18 +703,17 @@ pub(crate) fn pictures_line(line: &str) -> bool {
 /// Whether `line` would be read as `style` with `want` as its contents and
 /// change nothing else about the note's structure.
 fn line_reads_as(line: &str, style: LineStyle, want: &Content, empty_links: usize) -> bool {
-    if super::is_fence_line(line) || pictures_line(line) {
-        return false;
-    }
-    if matches!(classify(line).kind, Block::Rule | Block::Table) {
-        return false;
+    line_reading(line, style).is_some_and(|rich| rich.empty_links <= empty_links && rich.content.same(want))
+}
+
+/// What `line` shows, if it reads as a line of `style` and changes nothing
+/// else about the note's structure.
+fn line_reading(line: &str, style: LineStyle) -> Option<Rich> {
+    if super::is_fence_line(line) || pictures_line(line) || matches!(classify(line).kind, Block::Rule | Block::Table) {
+        return None;
     }
     let parts = parse_line(line);
-    if parts.style != style {
-        return false;
-    }
-    let rich = parse_inline(&line[parts.content]);
-    rich.empty_links <= empty_links && rich.content.same(want)
+    (parts.style == style).then(|| parse_inline(&line[parts.content]))
 }
 
 // ---------------------------------------------------------------------------
@@ -1097,7 +1096,9 @@ impl Doc {
                     // The last cell of a row without a closing pipe ends with
                     // the line, which drops spaces at its end: they need one.
                     let open_end = key.col + 1 == row.cells.len() && !has_end_pipe(line);
-                    let pad = if open_end && encoded.ends_with(char::is_whitespace) {
+                    // So does an empty one: its pipe would read as the
+                    // row's closing one.
+                    let pad = if open_end && (encoded.trim().is_empty() || encoded.ends_with(char::is_whitespace)) {
                         " |"
                     } else if (encoded.ends_with(' ') && !after.starts_with(' ')) || (trailing % 2 == 1 && after.starts_with('|')) {
                         " "
@@ -1143,7 +1144,50 @@ impl Doc {
                 out.push_str(&self.src[range.end..]);
             }
         }
+        if matches!(b.kind, Kind::Code(_)) {
+            return self.keep_fenced(key.block, out);
+        }
         out
+    }
+
+    /// `text`, this note with code block `block`'s code changed, with the
+    /// block's fences made longer than any line of the new code that would
+    /// close it: backticks typed or pasted on a line of their own stay code
+    /// instead of ending the block.
+    fn keep_fenced(&self, block: usize, text: String) -> String {
+        let Some(Blk { range, kind: Kind::Code(code) }) = self.blocks.get(block) else { return text };
+        let open_end = range.start + self.src[range.clone()].find(['\r', '\n']).unwrap_or(range.len());
+        let Some(fence) = super::fence_marker(&self.src[range.start..open_end]) else { return text };
+        let closed = if code.has_lines { range.end > code.body.end } else { range.end > open_end };
+        // The closing fence's line, in `text`.
+        let grew = text.len() as isize - self.src.len() as isize;
+        let close = closed.then(|| {
+            let start = self.src[..range.end].rfind('\n').map_or(0, |p| p + 1);
+            start.saturating_add_signed(grew)..range.end.saturating_add_signed(grew)
+        });
+        let body_start = text[open_end..].find('\n').map_or(text.len(), |p| open_end + p + 1);
+        let body_end = close.as_ref().map_or(text.len(), |c| c.start).max(body_start);
+        let Some(lines) = text.get(body_start..body_end) else { return text };
+        let closes = |line: &str| {
+            let mut state = Some(fence);
+            fenced_line(line, &mut state);
+            state.is_none()
+        };
+        if !lines.lines().any(closes) {
+            return text;
+        }
+        let run = |line: &str| line.trim_start_matches(' ').bytes().take_while(|&b| b == fence.0).count();
+        let longer = char::from(fence.0).to_string().repeat(lines.lines().map(run).max().unwrap_or(0) + 1);
+        // A fence line's run of marks, to swap for the longer one.
+        let marks = |line: Range<usize>| {
+            let at = line.end - text[line.clone()].trim_start_matches(' ').len();
+            at..at + run(&text[line])
+        };
+        let mut edits = vec![Edit { range: marks(range.start..open_end), text: longer.clone() }];
+        if let Some(close) = close.filter(|c| c.end <= text.len()) {
+            edits.push(Edit { range: marks(close), text: longer });
+        }
+        apply(&text, &edits)
     }
 
     /// The block holding source byte `at` (the last one starting at or
@@ -1155,32 +1199,31 @@ impl Doc {
     /// Where source byte `at` is, as a field and caret position (or a whole
     /// block for images and dividers).
     pub(crate) fn locate(&self, at: usize) -> Caret {
+        match self.field_at(at) {
+            Ok(key) => Caret::Field(key, Field::new(self, key).visible(at)),
+            Err(block) => Caret::Block(block),
+        }
+    }
+
+    /// The field holding source byte `at`, or the block when that is a
+    /// divider or a line of pictures.
+    fn field_at(&self, at: usize) -> Result<FieldKey, usize> {
         let block = self.block_at(at);
-        let Some(b) = self.blocks.get(block) else { return Caret::Field(FieldKey::body(0), 0) };
-        match &b.kind {
-            Kind::Rule | Kind::Image => Caret::Block(block),
-            Kind::Table(t) => {
-                let row = t.rows.iter().rposition(|r| r.line.start <= at).unwrap_or(0);
-                let cells = &t.rows[row].cells;
-                let col = cells.iter().rposition(|c| c.start <= at).unwrap_or(0).min(t.cols - 1);
-                let key = FieldKey { block, row, col };
-                Caret::Field(key, self.rich(key).visible_at(self.field_offset(key, at)))
+        match self.blocks.get(block).map(|b| &b.kind) {
+            Some(Kind::Rule | Kind::Image) => Err(block),
+            Some(Kind::Table(t)) => {
+                let row = t.rows.partition_point(|r| r.line.start <= at).saturating_sub(1);
+                let cells = t.rows.get(row).map_or(&[][..], |r| &r.cells);
+                let col = cells.partition_point(|c| c.start <= at).saturating_sub(1).min(t.cols.saturating_sub(1));
+                Ok(FieldKey { block, row, col })
             }
-            _ => {
-                let key = FieldKey::body(block);
-                let range = self.field_range(key).unwrap_or(at..at);
-                if at <= range.start {
-                    return Caret::Field(key, 0);
-                }
-                let rich = self.rich(key);
-                Caret::Field(key, rich.visible_at(at.min(range.end) - range.start))
-            }
+            _ => Ok(FieldKey::body(block)),
         }
     }
 
     /// The source byte offset of a caret position.
     pub(crate) fn offset(&self, key: FieldKey, at: usize) -> usize {
-        self.source_offset(key, self.rich(key).source_at(at))
+        Field::new(self, key).offset(at)
     }
 
     /// The note's byte offset of byte `rel` of a field's source as
@@ -1250,9 +1293,15 @@ pub(crate) struct Change {
     pub caret: Caret,
 }
 
-/// The first candidate that reads as wanted, else `fallback`.
-fn choose(cands: impl IntoIterator<Item = String>, ok: impl Fn(&str) -> bool, fallback: String) -> String {
-    cands.into_iter().find(|c| ok(c)).unwrap_or(fallback)
+/// The first candidate that reads as wanted. When none does (styles the
+/// Markdown can't hold, such as code starting with a backtick), the first
+/// that shows the wanted text and keeps the note's structure, else `plain`:
+/// never one that turns the line into a code fence or splits a cell.
+fn choose(mut cands: Vec<String>, reads: impl Fn(&str) -> bool, keeps: impl Fn(&str) -> bool, plain: String) -> String {
+    if let Some(i) = cands.iter().position(|c| reads(c)) {
+        return cands.swap_remove(i);
+    }
+    cands.into_iter().find(|c| keeps(c)).unwrap_or(plain)
 }
 
 /// Candidate sources for a field after `range` (visible) becomes `insert`:
@@ -1295,8 +1344,6 @@ fn splices(rich: &Rich, src: &str, range: &Range<usize>, insert: &str) -> Vec<St
 /// A text line's full source for `want`, keeping `prefix`/`suffix`, trying
 /// `cands` (the user's own Markdown) before writing it out again.
 fn line_with(prefix: &str, suffix: &str, style: LineStyle, want: &Content, empty_links: usize, cands: Vec<String>) -> String {
-    let fallback = cands.first().cloned().unwrap_or_else(|| escape_text(&want.text));
-    let fallback = format!("{prefix}{fallback}{suffix}");
     let canonical = markdown(want);
     let started = escape_line_start(&canonical).into_owned();
     let mut all: Vec<String> = cands.into_iter().map(|c| format!("{prefix}{c}{suffix}")).collect();
@@ -1305,28 +1352,34 @@ fn line_with(prefix: &str, suffix: &str, style: LineStyle, want: &Content, empty
     // A heading's closing hashes can swallow a trailing space.
     all.push(format!("{prefix}{started}"));
     // Plain text, if the styles can't be written.
-    all.push(format!("{prefix}{}", escape_line_start(&escape_text(&want.text))));
-    choose(all, |line| line_reads_as(line, style, want, empty_links), fallback)
+    let plain = format!("{prefix}{}", escape_line_start(&escape_text(&want.text)));
+    all.push(plain.clone());
+    choose(
+        all,
+        |line| line_reads_as(line, style, want, empty_links),
+        |line| line_reading(line, style).is_some_and(|r| r.empty_links <= empty_links && r.content.text == want.text),
+        plain,
+    )
 }
 
 /// The content of a cell for `want`, trying `cands` first.
 fn cell_with(want: &Content, empty_links: usize, cands: Vec<String>) -> String {
-    let fallback = cands.first().cloned().unwrap_or_else(|| escape_text(&want.text));
+    let plain = escape_text(&want.text);
     let mut all = cands;
     all.push(markdown(want));
-    all.push(escape_text(&want.text));
+    all.push(plain.clone());
+    // What a cell written so shows, if it stays one cell.
+    let reading = |c: &str| {
+        let encoded = encode_cell(c);
+        // Leading spaces and the end padding don't belong to the cell.
+        let one = !encoded.starts_with(char::is_whitespace) && cell_spans(&format!("|{encoded}|")).len() == 1;
+        one.then(|| parse_inline(&decode_pipes(&encoded))).filter(|r| r.empty_links <= empty_links)
+    };
     choose(
         all,
-        |c| {
-            let encoded = encode_cell(c);
-            // Leading spaces and the end padding don't belong to the cell.
-            if encoded.starts_with(char::is_whitespace) {
-                return false;
-            }
-            let rich = parse_inline(&decode_pipes(&encoded));
-            cell_spans(&format!("|{encoded}|")).len() == 1 && rich.empty_links <= empty_links && rich.content.same(want)
-        },
-        fallback,
+        |c| reading(c).is_some_and(|r| r.content.same(want)),
+        |c| reading(c).is_some_and(|r| r.content.text == want.text),
+        plain,
     )
 }
 
@@ -1458,15 +1511,83 @@ pub(crate) fn typing_attr(c: &Content, range: &Range<usize>) -> Attr {
 /// edits that made the new note (sorted, apart, on `text`).
 pub(crate) fn replace_visible(text: &str, hits: &[Range<usize>], with: &str) -> (String, Vec<Option<usize>>, Vec<Edit>) {
     let doc = Doc::parse(text);
-    let spots: Vec<Option<(FieldKey, Range<usize>)>> = hits
-        .iter()
-        .map(|h| match (doc.locate(h.start), doc.locate(h.end)) {
-            (Caret::Field(key, a), Caret::Field(kb, b)) if key == kb && a < b => Some((key, a..b)),
-            _ => None,
-        })
-        .collect();
+    let spots = place_matches(&doc, hits);
     replace_by_part(&doc, &spots, with).unwrap_or_else(|| replace_one_by_one(doc, &spots, with))
 }
+
+/// A field read once, to place many matches and carets in it.
+struct Field {
+    key: FieldKey,
+    rich: Rich,
+    /// Its source bytes in the note.
+    range: Range<usize>,
+    /// Each escaped pipe of a cell: where it is in the cell's source as
+    /// [`Doc::field_source`] gives it, and in the note's (after its `\`),
+    /// from the cell's start.
+    pipes: Vec<(usize, usize)>,
+}
+
+impl Field {
+    fn new(doc: &Doc, key: FieldKey) -> Self {
+        let pipes = match doc.field_kind(key) {
+            Some(FieldKind::Cell) => doc.field_source(key).match_indices('|').enumerate().map(|(j, (p, _))| (p, p + j + 1)).collect(),
+            _ => Vec::new(),
+        };
+        let range = doc.field_range(key).unwrap_or_else(|| {
+            let at = doc.blocks.get(key.block).map_or(doc.src.len(), |b| b.range.start);
+            at..at
+        });
+        Field { key, rich: doc.rich(key), range, pipes }
+    }
+
+    /// The note's byte offset of byte `rel` of the field's source (as
+    /// [`Doc::source_offset`]).
+    fn note_offset(&self, rel: usize) -> usize {
+        (self.range.start + rel + self.pipes.partition_point(|p| p.0 < rel)).min(self.range.end)
+    }
+
+    /// The caret position for the note's byte `at` (as [`Doc::locate`]).
+    fn visible(&self, at: usize) -> usize {
+        if at <= self.range.start {
+            return 0;
+        }
+        let x = at.min(self.range.end) - self.range.start;
+        let before = self.pipes.partition_point(|p| p.1 < x);
+        // Between a pipe's `\` and the pipe is the pipe's place.
+        let rel = if self.pipes.get(before).is_some_and(|p| p.1 == x) { x - 1 - before } else { x - before };
+        self.rich.visible_at(rel)
+    }
+
+    /// The note's byte offset of caret position `at` (as [`Doc::offset`]).
+    fn offset(&self, at: usize) -> usize {
+        self.note_offset(self.rich.source_at(at))
+    }
+}
+
+/// The field each match is in and its visible characters there (`None` for
+/// one not inside one field), reading each field once.
+fn place_matches(doc: &Doc, hits: &[Range<usize>]) -> Vec<Option<(FieldKey, Range<usize>)>> {
+    let mut field: Option<Field> = None;
+    hits.iter()
+        .map(|h| {
+            let key = doc.field_at(h.start).ok().filter(|&k| doc.field_at(h.end) == Ok(k))?;
+            if field.as_ref().is_some_and(|f| f.key != key) {
+                field = None;
+            }
+            let f = field.get_or_insert_with(|| Field::new(doc, key));
+            let (a, b) = (f.visible(h.start), f.visible(h.end));
+            (a < b).then_some((key, a..b))
+        })
+        .collect()
+}
+
+/// A match to replace: its index among all matches, its field and its
+/// visible characters there.
+type Hit = (usize, FieldKey, Range<usize>);
+
+/// A field with matches, each match's visible characters with the styles
+/// its replacement takes.
+type Cuts = (Field, Vec<(Range<usize>, Attr)>);
 
 /// A match's edit rewrites only its own line, table row or code block, so
 /// each of those is rewritten apart from the rest of the note (a table row
@@ -1488,32 +1609,21 @@ fn replace_by_part(doc: &Doc, spots: &[Option<(FieldKey, Range<usize>)>], with: 
     for ((block, row), members) in groups {
         let part = Part::of(doc, block, row)?;
         let alone = Doc::parse(&part.text);
-        let key_in = |key: FieldKey| FieldKey { block: 0, row: part.row, col: key.col };
+        let mut hits: Vec<Hit> = Vec::with_capacity(members.len());
         for &i in &members {
-            let (key, _) = spots[i].as_ref()?;
-            let k = key_in(*key);
-            if alone.field_kind(k) != doc.field_kind(*key) || !alone.rich(k).content.same(&doc.rich(*key).content) {
+            let (key, r) = spots[i].as_ref()?;
+            let k = FieldKey { block: 0, row: part.row, col: key.col };
+            // A field's matches come together: it is compared once.
+            let new_field = hits.last().is_none_or(|&(_, last, _)| last != k);
+            if new_field && (alone.field_kind(k) != doc.field_kind(*key) || !alone.rich(k).content.same(&doc.rich(*key).content)) {
                 return None;
             }
+            hits.push((i, k, r.clone()));
         }
-        let mut now = alone;
-        let mut placed = Vec::new();
-        // Each match's own edit (on the part as it was), so a drop waiting
-        // between two matches of a line keeps its place.
-        let mut part_edits = Vec::new();
-        for &i in members.iter().rev() {
-            let (key, r) = spots[i].as_ref()?;
-            let k = key_in(*key);
-            let rich = now.rich(k);
-            if r.end > rich.len() {
-                continue;
-            }
-            let attr = typing_attr(&rich.content, r);
-            let change = edit(&now, k, r.clone(), with, &attr);
-            placed.push((i, k, r.start + with.chars().count()));
-            compose_edit(&mut part_edits, &now.src, &change.text);
-            now = Doc::parse(&change.text);
-        }
+        let (now, placed, part_edits) = match replace_plainly(&alone, &hits, with) {
+            Some(done) => done,
+            None => replace_each(alone, &hits, with),
+        };
         // Only the part's own line may change, never the header around it.
         let tail = part.text.len() - part.own.end;
         let new_end = now.src.len().checked_sub(tail)?;
@@ -1521,8 +1631,8 @@ fn replace_by_part(doc: &Doc, spots: &[Option<(FieldKey, Range<usize>)>], with: 
             return None;
         }
         let start = part.at.start.checked_add_signed(shift)?;
-        for (i, k, at) in placed {
-            ends[i] = Some(start + now.offset(k, at).checked_sub(part.own.start)?);
+        for (i, at) in ends_in(&now, placed, with) {
+            ends[i] = Some(start + at.checked_sub(part.own.start)?);
         }
         shift += (new_end - part.own.start) as isize - part.own.len() as isize;
         for e in part_edits {
@@ -1534,6 +1644,163 @@ fn replace_by_part(doc: &Doc, spots: &[Option<(FieldKey, Range<usize>)>], with: 
         }
     }
     Some((apply(&doc.src, &edits), ends, edits))
+}
+
+/// Each match replaced through the same edit as typing over it, last first,
+/// reading the note again after each. Returns the new note, the matches
+/// replaced (last first) and each one's own edit, on `doc`'s text.
+fn replace_each(mut doc: Doc, hits: &[Hit], with: &str) -> (Doc, Vec<Hit>, Vec<Edit>) {
+    let mut placed = Vec::new();
+    let mut edits = Vec::new();
+    for (i, key, r) in hits.iter().rev() {
+        let rich = doc.rich(*key);
+        if r.end > rich.len() {
+            continue;
+        }
+        let attr = typing_attr(&rich.content, r);
+        let change = edit(&doc, *key, r.clone(), with, &attr);
+        placed.push((*i, *key, r.clone()));
+        compose_edit(&mut edits, &doc.src, &change.text, match_source(&doc, &rich, *key, r));
+        doc = Doc::parse(&change.text);
+    }
+    (doc, placed, edits)
+}
+
+/// Every match of a part replaced at once where it is written, and the
+/// part read once more: when every field then shows what typing over each
+/// match shows. Tried as typing tries them: the replacement as typed, then
+/// with Markdown's characters escaped outside code, and a deletion also
+/// with the markup right around the match. `None` when none reads so, for
+/// [`replace_each`]. Returns as that does.
+fn replace_plainly(doc: &Doc, hits: &[Hit], with: &str) -> Option<(Doc, Vec<Hit>, Vec<Edit>)> {
+    struct Spot {
+        /// The match's source bytes in the part.
+        span: Range<usize>,
+        /// Those and the markup right around them (a deletion's).
+        wrapped: Range<usize>,
+        /// Code, a web address or in one: written as typed.
+        code: bool,
+        cell: bool,
+    }
+    // Each field with matches, with each match's styles.
+    let mut fields: Vec<Cuts> = Vec::new();
+    let mut spots = Vec::with_capacity(hits.len());
+    for (_, key, r) in hits {
+        if fields.last().is_none_or(|(f, _)| f.key != *key) {
+            fields.push((Field::new(doc, *key), Vec::new()));
+        }
+        let (field, cuts) = fields.last_mut()?;
+        let rich = &field.rich;
+        if r.is_empty() || r.end > rich.len() || cuts.last().is_some_and(|(last, _)| last.end > r.start) {
+            return None;
+        }
+        let attr = typing_attr(&rich.content, r);
+        // Typing `|` into a `[[note]]` link's text keeps its target.
+        if with.contains('|') && matches!(attr.link.as_deref(), Some(Link::Wiki(_))) {
+            return None;
+        }
+        let span = rich.span(r);
+        let wrapped = match with.is_empty().then(|| (rich.hidden_ending_at(span.start), rich.hidden_starting_at(span.end))) {
+            Some((Some(lo), Some(hi))) => lo..hi,
+            _ => span.clone(),
+        };
+        let kind = doc.field_kind(*key);
+        let in_note = |s: Range<usize>| field.note_offset(s.start)..field.note_offset(s.end);
+        spots.push(Spot {
+            span: in_note(span),
+            wrapped: in_note(wrapped),
+            code: kind == Some(FieldKind::Literal) || attr.has(CODE) || matches!(attr.link.as_deref(), Some(Link::Auto | Link::Bare)),
+            cell: kind == Some(FieldKind::Cell),
+        });
+        cuts.push((r.clone(), attr));
+    }
+    let escaped = escape_text(with);
+    let mut ways = vec![(false, false)];
+    if escaped != with {
+        ways.push((true, false));
+    }
+    if spots.iter().any(|s| s.wrapped != s.span) {
+        ways.push((false, true));
+    }
+    for (escape, unwrap) in ways {
+        let edits: Vec<Edit> = spots
+            .iter()
+            .map(|s| {
+                let text = if escape && !s.code { escaped.as_str() } else { with };
+                let range = if unwrap { s.wrapped.clone() } else { s.span.clone() };
+                Edit { range, text: if s.cell { encode_cell(text) } else { text.to_owned() } }
+            })
+            .collect();
+        if edits.windows(2).any(|w| w[0].range.end > w[1].range.start) {
+            continue;
+        }
+        let new = Doc::parse(&apply(&doc.src, &edits));
+        if reads_replaced(doc, &new, &fields, with) {
+            return Some((new, hits.iter().rev().cloned().collect(), edits));
+        }
+    }
+    None
+}
+
+/// Whether `new` has the blocks `old` has, each field showing what it did
+/// with the visible characters `fields` list replaced by `with` in their
+/// styles, and each line passing what typing asks of a line.
+fn reads_replaced(old: &Doc, new: &Doc, fields: &[Cuts], with: &str) -> bool {
+    if old.blocks.len() != new.blocks.len() {
+        return false;
+    }
+    // What a field should show, and how many empty links it may have.
+    let wanted = |key: FieldKey| match fields.iter().find(|(f, _)| f.key == key) {
+        Some((f, cuts)) => (spliced(&f.rich.content, cuts, with), f.rich.empty_links),
+        None => {
+            let was = old.rich(key);
+            (was.content, was.empty_links)
+        }
+    };
+    let shows = |key: FieldKey| {
+        let (want, empty_links) = wanted(key);
+        let now = new.rich(key);
+        now.empty_links <= empty_links && now.content.same(&want)
+    };
+    old.blocks.iter().zip(&new.blocks).enumerate().all(|(block, (a, b))| match (&a.kind, &b.kind) {
+        (Kind::Text(parts), Kind::Text(_)) => {
+            let (want, empty_links) = wanted(FieldKey::body(block));
+            line_reads_as(&new.src[b.range.clone()], parts.style, &want, empty_links)
+        }
+        (Kind::Code(_), Kind::Code(_)) | (Kind::Raw, Kind::Raw) => shows(FieldKey::body(block)),
+        (Kind::Rule, Kind::Rule) | (Kind::Image, Kind::Image) => true,
+        (Kind::Table(x), Kind::Table(y)) => {
+            x.cols == y.cols
+                && x.rows.len() == y.rows.len()
+                && x.rows.iter().zip(&y.rows).all(|(p, q)| p.cells.len() == q.cells.len())
+                && (0..x.rows.len()).all(|row| (0..x.cols).all(|col| shows(FieldKey { block, row, col })))
+        }
+        _ => false,
+    })
+}
+
+/// `content` with each of `cuts` (visible characters, in order, apart)
+/// replaced by `with` in the styles given, in one pass.
+fn spliced(content: &Content, cuts: &[(Range<usize>, Attr)], with: &str) -> Content {
+    let n = with.chars().count();
+    let mut out = Content { text: String::with_capacity(content.text.len()), attr: Vec::with_capacity(content.len()) };
+    let mut rest = content.text.chars().zip(&content.attr);
+    let mut at = 0;
+    for (r, attr) in cuts {
+        for (c, a) in rest.by_ref().take(r.start - at) {
+            out.text.push(c);
+            out.attr.push(a.clone());
+        }
+        rest.by_ref().take(r.len()).for_each(drop);
+        out.text.push_str(with);
+        out.attr.extend(std::iter::repeat_n(attr.clone(), n));
+        at = r.end;
+    }
+    for (c, a) in rest {
+        out.text.push(c);
+        out.attr.push(a.clone());
+    }
+    out.normalized()
 }
 
 /// A line, table row or code block of a note, as a note of its own: a row
@@ -1585,32 +1852,84 @@ fn differing(old: &str, new: &str) -> (Range<usize>, Range<usize>) {
     (start..old.len() - same_end, start..new.len() - same_end)
 }
 
-/// Each match replaced in the whole note, last first, parsing the note again
-/// after each: for parts that don't read the same on their own.
-fn replace_one_by_one(mut doc: Doc, spots: &[Option<(FieldKey, Range<usize>)>], with: &str) -> (String, Vec<Option<usize>>, Vec<Edit>) {
+/// Each match replaced in the whole note, last first, reading the note
+/// again after each: for parts that don't read the same on their own.
+fn replace_one_by_one(doc: Doc, spots: &[Option<(FieldKey, Range<usize>)>], with: &str) -> (String, Vec<Option<usize>>, Vec<Edit>) {
+    let hits: Vec<Hit> = spots.iter().enumerate().filter_map(|(i, s)| s.clone().map(|(k, r)| (i, k, r))).collect();
+    let (doc, placed, edits) = replace_each(doc, &hits, with);
     let mut ends = vec![None; spots.len()];
-    let mut edits = Vec::new();
-    for (i, spot) in spots.iter().enumerate().rev() {
-        let Some((key, r)) = spot else { continue };
-        let rich = doc.rich(*key);
-        if r.end > rich.len() {
-            continue;
-        }
-        let attr = typing_attr(&rich.content, r);
-        let change = edit(&doc, *key, r.clone(), with, &attr);
-        ends[i] = Some((*key, r.start + with.chars().count()));
-        compose_edit(&mut edits, &doc.src, &change.text);
-        doc = Doc::parse(&change.text);
+    for (i, at) in ends_in(&doc, placed, with) {
+        ends[i] = Some(at);
     }
-    let ends = ends.into_iter().map(|e| e.map(|(key, at)| doc.offset(key, at))).collect();
     (doc.src, ends, edits)
 }
 
-/// Add the change from `old` to `new` (what lies between their common start
-/// and end) to `edits`, which made `old` from an earlier text: the edits stay
-/// sorted, apart and on that earlier text, merging where they meet.
-fn compose_edit(edits: &mut Vec<Edit>, old: &str, new: &str) {
+/// The source bytes of visible characters `r` of field `key`.
+fn match_source(doc: &Doc, rich: &Rich, key: FieldKey, r: &Range<usize>) -> Range<usize> {
+    match (rich.src.get(r.start), r.end.checked_sub(1).and_then(|last| rich.src.get(last))) {
+        (Some(a), Some(z)) => doc.source_offset(key, a.start)..doc.source_offset(key, z.end),
+        _ => 0..0,
+    }
+}
+
+/// Where each replacement ends among the visible characters of its field
+/// once all are made. `placed`: the matches replaced, last first; one
+/// replaced before another in its field moves it by how much it grew.
+fn replaced_ends(placed: Vec<Hit>, with: &str) -> Vec<(usize, FieldKey, usize)> {
+    let n = with.chars().count();
+    let mut out = Vec::with_capacity(placed.len());
+    let mut field = None;
+    let mut grew = 0isize;
+    for (i, key, r) in placed.into_iter().rev() {
+        if field != Some(key) {
+            (field, grew) = (Some(key), 0);
+        }
+        out.push((i, key, (r.start + n).saturating_add_signed(grew)));
+        grew += n as isize - r.len() as isize;
+    }
+    out
+}
+
+/// Where each replacement ends in `doc`, the note they made (`placed` as
+/// [`replaced_ends`] takes it), reading each field once.
+fn ends_in(doc: &Doc, placed: Vec<Hit>, with: &str) -> Vec<(usize, usize)> {
+    let mut field: Option<Field> = None;
+    replaced_ends(placed, with)
+        .into_iter()
+        .map(|(i, key, at)| {
+            if field.as_ref().is_some_and(|f| f.key != key) {
+                field = None;
+            }
+            (i, field.get_or_insert_with(|| Field::new(doc, key)).offset(at))
+        })
+        .collect()
+}
+
+/// The bytes of `old` a match's replacement changed, and what they became
+/// in `new`: its own source `cover` when the rest is as it was, otherwise
+/// all that differs, `cover` included. (A drop at the end of a match then
+/// goes after the replacement, never inside it.)
+fn match_change(old: &str, new: &str, cover: Range<usize>) -> (Range<usize>, Range<usize>) {
+    let tail = old.len().saturating_sub(cover.end);
+    let kept = cover.end <= old.len()
+        && new.len() >= cover.start + tail
+        && old.get(..cover.start) == new.get(..cover.start)
+        && old.get(cover.end..) == new.get(new.len() - tail..);
+    if kept {
+        return (cover.clone(), cover.start..new.len() - tail);
+    }
     let (changed, into) = differing(old, new);
+    let start = changed.start.min(cover.start);
+    let end = changed.end.max(cover.end.min(old.len()));
+    // After `changed.end` the two are the same.
+    (start..end, start..into.end + (end - changed.end))
+}
+
+/// Add a match's replacement (`old` to `new`, around its source `cover`) to
+/// `edits`, which made `old` from an earlier text: the edits stay sorted,
+/// apart and on that earlier text, merging only where they meet.
+fn compose_edit(edits: &mut Vec<Edit>, old: &str, new: &str, cover: Range<usize>) {
+    let (changed, into) = match_change(old, new, cover);
     let (start, end, new_end) = (changed.start, changed.end, into.end);
     if start == end && start == new_end {
         return;
@@ -1624,14 +1943,15 @@ fn compose_edit(edits: &mut Vec<Edit>, old: &str, new: &str) {
     for (i, e) in edits.iter().enumerate() {
         let at = e.range.start.saturating_add_signed(shift);
         let after = shift + e.text.len() as isize - e.range.len() as isize;
-        if at > end {
+        // Edits that only touch stay two: a drop between them keeps its place.
+        if at >= end {
             insert_at = i;
             if first.is_none() {
                 first = Some((i, shift, at));
             }
             break;
         }
-        if at + e.text.len() >= start {
+        if at + e.text.len() > start {
             first.get_or_insert((i, shift, at));
             last = Some((i, after, at + e.text.len()));
         }
@@ -1753,22 +2073,46 @@ pub(crate) fn paste(doc: &Doc, key: FieldKey, range: Range<usize>, pasted: &str)
             // as it reads, and is escaped once when written.
             let flat = pasted.replace("\r\n", " ").replace(['\r', '\n'], " ");
             let flat = decode_pipes(&flat);
-            let new = format!("{}{}{}", &src[..span.start], flat, &src[span.end..]);
-            let at = parse_inline(&new).visible_at(span.start + flat.len());
+            let (new, end) = joined(&src[..span.start], &flat, &src[span.end..]);
+            let at = parse_inline(&new).visible_at(end);
             Change { text: doc.replace_field(key, &new), caret: Caret::Field(key, at) }
         }
-        Some(_) => {
+        Some(kind) => {
             let pasted = if doc.newline == "\r\n" {
                 pasted.replace("\r\n", "\n").replace('\n', "\r\n")
             } else {
                 pasted.replace("\r\n", "\n")
             };
             let start = doc.field_range(key).map_or(0, |r| r.start);
-            let new = format!("{}{}{}", &src[..span.start], pasted, &src[span.end..]);
-            Change { text: doc.replace_field(key, &new), caret: Caret::Source(start + span.start + pasted.len()) }
+            let (new, end) = if kind == FieldKind::Literal {
+                (format!("{}{}{}", &src[..span.start], pasted, &src[span.end..]), span.start + pasted.len())
+            } else {
+                joined(&src[..span.start], &pasted, &src[span.end..])
+            };
+            Change { text: doc.replace_field(key, &new), caret: Caret::Source(start + end) }
         }
         None => Change { text: doc.src.clone(), caret: Caret::Source(0) },
     }
+}
+
+/// Markdown `pasted` between `before` and `after`, each still reading as it
+/// did: a lone backslash ending one would escape the next one's first
+/// character, so it gets a backslash of its own. With where `pasted` ends.
+fn joined(before: &str, pasted: &str, after: &str) -> (String, usize) {
+    let lone = |s: &str| s.bytes().rev().take_while(|&b| b == b'\\').count() % 2 == 1;
+    let escapable = |s: &str| s.chars().next().is_some_and(|c| c.is_ascii_punctuation());
+    let mut out = String::with_capacity(before.len() + pasted.len() + after.len() + 2);
+    out.push_str(before);
+    if lone(before) && (escapable(pasted) || pasted.is_empty() && escapable(after)) {
+        out.push('\\');
+    }
+    out.push_str(pasted);
+    if lone(pasted) && escapable(after) {
+        out.push('\\');
+    }
+    let end = out.len();
+    out.push_str(after);
+    (out, end)
 }
 
 /// The line `style` gives a line holding `content` (candidates first).
@@ -2049,13 +2393,16 @@ pub(crate) fn visible_matches(text: &str, query: &str) -> Vec<Range<usize>> {
             if wanted.peek().is_some() {
                 continue;
             }
-            let rich = doc.rich(key);
-            let shown = &rich.content.text;
+            let field = Field::new(&doc, key);
+            let shown = &field.rich.content.text;
+            // Characters before the last match counted, up to that byte.
+            let (mut first, mut counted) = (0, 0);
             for m in super::matches(shown, query) {
-                let first = shown[..m.start].chars().count();
+                first += shown[counted..m.start].chars().count();
+                counted = m.start;
                 let last = first + shown[m].chars().count() - 1;
-                if let (Some(a), Some(z)) = (rich.src.get(first), rich.src.get(last)) {
-                    out.push(doc.source_offset(key, a.start)..doc.source_offset(key, z.end));
+                if let (Some(a), Some(z)) = (field.rich.src.get(first), field.rich.src.get(last)) {
+                    out.push(field.note_offset(a.start)..field.note_offset(z.end));
                 }
             }
         }
@@ -2595,6 +2942,39 @@ mod tests {
     }
 
     #[test]
+    fn pasting_next_to_a_lone_backslash_keeps_it_a_backslash() {
+        // CodeRabbit's case: `\|b` pasted after a cell's trailing backslash.
+        let key = FieldKey { block: 0, row: 0, col: 0 };
+        let doc = Doc::parse("| a\\ | y |\n| --- | --- |\n");
+        let c = paste(&doc, key, 2..2, "\\|b");
+        let after = Doc::parse(&c.text);
+        assert_eq!(after.table(0).map(|t| t.rows[0].cells.len()), Some(2), "{}", c.text);
+        assert_eq!(after.rich(key).content.text, "a\\|b");
+        assert_eq!(after.rich(FieldKey { col: 1, ..key }).content.text, "y");
+        assert_eq!(c.caret, Caret::Field(key, 4));
+        // In a line: before pasted markup, and a pasted backslash before
+        // markup that follows.
+        let line = FieldKey::body(0);
+        let c = paste(&Doc::parse("a\\"), line, 2..2, "*b*");
+        assert_eq!(Doc::parse(&c.text).rich(line).content.text, "a\\b", "{}", c.text);
+        let c = paste(&Doc::parse("*b*"), line, 0..0, "a\\");
+        let after = Doc::parse(&c.text);
+        assert_eq!(after.rich(line).content.text, "a\\b", "{}", c.text);
+        assert!(after.rich(line).content.attr[2].has(ITALIC), "{}", c.text);
+    }
+
+    #[test]
+    fn deleting_the_last_cell_of_a_row_without_a_closing_pipe_keeps_the_table() {
+        let key = FieldKey { block: 0, row: 0, col: 1 };
+        let doc = Doc::parse("| a | b\n| --- | ---\n| 1 | 2");
+        let c = edit(&doc, key, 0..1, "", &Attr::default());
+        let after = Doc::parse(&c.text);
+        assert_eq!(after.table(0).map(|t| t.rows[0].cells.len()), Some(2), "{}", c.text);
+        assert_eq!(after.rich(key).content.text, "");
+        assert_eq!(after.rich(FieldKey { row: 1, ..key }).content.text, "2");
+    }
+
+    #[test]
     fn a_new_column_after_a_backslash_ending_a_row_is_its_own() {
         // The row's last cell ends in a backslash and the row has no closing
         // pipe: a column after it, or the cell alone, gets a separator.
@@ -2687,15 +3067,22 @@ mod tests {
             assert_eq!(apply(text, &edits), out, "{text:?} {edits:?}");
             assert!(edits.windows(2).all(|w| w[0].range.end <= w[1].range.start), "{edits:?}");
         }
-        // Edits that meet are merged into one on the earlier text.
+        // Edits that overlap are merged into one on the earlier text.
         let mut edits = Vec::new();
-        compose_edit(&mut edits, "abcdef", "abcXef");
-        compose_edit(&mut edits, "abcXef", "aYcXef");
-        compose_edit(&mut edits, "aYcXef", "aZZZef");
+        compose_edit(&mut edits, "abcdef", "abcXef", 3..4);
+        compose_edit(&mut edits, "abcXef", "aYcXef", 1..2);
+        assert_eq!(edits.len(), 2, "{edits:?}");
+        compose_edit(&mut edits, "aYcXef", "aZZZef", 1..4);
         assert_eq!(apply("abcdef", &edits), "aZZZef");
         assert_eq!(edits.len(), 1, "{edits:?}");
-        compose_edit(&mut edits, "aZZZef", "aZZZef");
+        compose_edit(&mut edits, "aZZZef", "aZZZef", 2..2);
         assert_eq!(edits.len(), 1);
+        // Edits that only touch stay apart.
+        let mut edits = Vec::new();
+        compose_edit(&mut edits, "abcd", "abXd", 2..3);
+        compose_edit(&mut edits, "abXd", "aYXd", 1..2);
+        let edit = |range: Range<usize>, text: &str| Edit { range, text: text.into() };
+        assert_eq!(edits, vec![edit(1..2, "Y"), edit(2..3, "X")]);
     }
 
     #[test]
@@ -2741,6 +3128,218 @@ mod tests {
         assert!(started.elapsed() < std::time::Duration::from_secs(5), "{:?}", started.elapsed());
         assert!(!out.contains("todo") && out.matches("done").count() == 20_000);
         assert_eq!((ends.iter().flatten().count(), edits.len()), (20_000, 20_000));
+        // So are thousands in one long line: words, escaped Markdown, and
+        // whole bold words deleted (each took seconds to minutes when every
+        // match read the line again).
+        for (word, query, with, count) in [("todo", "todo", "done", 4000), ("a\\_b", "a_b", "c", 2000), ("**todo**", "todo", "", 2000)] {
+            let line: String = (0..count).map(|i| format!("{word} w{i} ")).collect();
+            let hits = visible_matches(&line, query);
+            let started = std::time::Instant::now();
+            let (out, ends, edits) = replace_visible(&line, &hits, with);
+            assert!(started.elapsed() < std::time::Duration::from_secs(5), "{word:?}: {:?}", started.elapsed());
+            assert_eq!(Doc::parse(&out).rich(FieldKey::body(0)).content.text, (0..count).map(|i| format!("{with} w{i} ")).collect::<String>());
+            assert_eq!((ends.iter().flatten().count(), edits.len()), (count, count));
+        }
+    }
+
+    #[test]
+    fn a_drop_waiting_at_a_match_goes_after_its_replacement() {
+        use crate::notes::images::marks::{Gravity, Marks};
+        // (note, match, replacement, where the drop waits, where it goes)
+        let cases = [
+            ("todo X", "todo", "todos", 4, 5),
+            ("aaaa X", "aa", "aaa", 2, 3),
+            ("aaaa X", "aa", "aaa", 4, 6),
+            ("**todo** X", "todo", "todos", 6, 7),
+            ("x todo", "todo", "done", 2, 2),
+        ];
+        for (text, query, with, at, want) in cases {
+            let mut marks = Marks::default();
+            let drop = marks.add(text, at, Gravity::Before, 1);
+            let hits = visible_matches(text, query);
+            let doc = Doc::parse(text);
+            let spots: Vec<_> = hits
+                .iter()
+                .map(|h| match (doc.locate(h.start), doc.locate(h.end)) {
+                    (Caret::Field(key, a), Caret::Field(kb, b)) if key == kb && a < b => Some((key, a..b)),
+                    _ => None,
+                })
+                .collect();
+            let slow = replace_one_by_one(Doc::parse(text), &spots, with);
+            let (out, _, edits) = replace_visible(text, &hits, with);
+            assert_eq!((&out, &edits), (&slow.0, &slow.2), "{text:?}");
+            marks.follow_edits(&edits, &out);
+            assert_eq!(marks.get(drop).map(|(at, _)| at), Some(want), "{text:?} → {out:?}: {edits:?}");
+        }
+    }
+
+    #[test]
+    fn each_replacement_ends_where_it_ends_in_the_new_note() {
+        for (text, query, with, want) in [
+            ("x x", "x", "yy", vec![2, 5]),
+            ("aaa bbb aaa", "aaa", "c", vec![1, 7]),
+            ("| xx | xx |\n| --- | --- |", "xx", "y", vec![3, 7]),
+            ("*x* x", "x", "yyy", vec![4, 9]),
+        ] {
+            let hits = visible_matches(text, query);
+            let (out, ends, _) = replace_visible(text, &hits, with);
+            assert_eq!(ends, want.iter().map(|&e| Some(e)).collect::<Vec<_>>(), "{text:?} → {out:?}");
+            let doc = Doc::parse(text);
+            let spots: Vec<_> = hits
+                .iter()
+                .map(|h| match (doc.locate(h.start), doc.locate(h.end)) {
+                    (Caret::Field(key, a), Caret::Field(kb, b)) if key == kb && a < b => Some((key, a..b)),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(replace_one_by_one(doc, &spots, with).1, ends, "{text:?}");
+        }
+    }
+
+    #[test]
+    fn replacing_a_part_at_once_reads_as_replacing_one_by_one() {
+        let notes = [
+            "a todo b todo c", "**todo** x **todo**", "to**do** todo", "a\\_b a_b", "*todo* and _todo_", "`todo` todo",
+            "[todo](http://x.org) todo", "[[todo]] [[a|todo]]", "<https://todo.org> https://todo.org", "# todo #",
+            "- [ ] todo\n1. todo", "> todo todo", "| todo | b |\n| --- | --- |\n| todo todo | todo |",
+            "| todo | b\n| --- | ---\n| x | todo", "```\ntodo\n```", "todo &amp; todo", "x*todo*y todo", "~~todo~~ todo",
+            "==todo== todo", "todo\\", "**todo todo**", "a **todo** b", "***todo***", "todo_todo", "x todo*y",
+            "| a\\|todo | b |\n| --- | --- |\n| x\\|todo | todo |", "todo  \ntodo",
+            // A line that would read as a table's header over the next.
+            "todo a | b |\n| --- | --- |",
+        ];
+        let withs = [
+            "", "x", "*", "**", "_", "|", "\\", "`", "[", "]", "# ", "1. ", "a*b", "*a*", "<http", "~", "==", " ", "x ", " x",
+            "&amp;", "todo todo", "[[n]]", "|x|", "```",
+        ];
+        let mut at_once = 0;
+        for text in notes {
+            for query in ["todo", "do", "o", "&", "a_b"] {
+                let hits = visible_matches(text, query);
+                for with in withs.iter().filter(|_| !hits.is_empty()) {
+                    let doc = Doc::parse(text);
+                    let spots = place_matches(&doc, &hits);
+                    let slow = replace_one_by_one(Doc::parse(text), &spots, with);
+                    let Some(fast) = replace_by_part(&doc, &spots, with) else { continue };
+                    at_once += 1;
+                    let case = format!("{text:?} {query:?} -> {with:?}: {:?} vs {:?}", fast.0, slow.0);
+                    // The same blocks, each field showing the same.
+                    let (a, b) = (Doc::parse(&fast.0), Doc::parse(&slow.0));
+                    assert_eq!(a.blocks.len(), b.blocks.len(), "{case}");
+                    for (block, (x, y)) in a.blocks.iter().zip(&b.blocks).enumerate() {
+                        assert_eq!(std::mem::discriminant(&x.kind), std::mem::discriminant(&y.kind), "{case}");
+                        for (row, col) in (0..4).flat_map(|row| (0..3).map(move |col| (row, col))) {
+                            let key = FieldKey { block, row, col };
+                            assert_eq!(a.field_kind(key), b.field_kind(key), "{case}");
+                            assert!(a.rich(key).content.same(&b.rich(key).content), "{case}");
+                        }
+                    }
+                    // Its edits make it, and each replacement ends where it says.
+                    assert_eq!(apply(text, &fast.2), fast.0, "{case}");
+                    assert_eq!(fast.1.iter().map(Option::is_some).collect::<Vec<_>>(), slow.1.iter().map(Option::is_some).collect::<Vec<_>>(), "{case}");
+                    let n = with.chars().count();
+                    for (spot, end) in spots.iter().zip(&fast.1) {
+                        let (Some((key, r)), Some(end)) = (spot, end) else { continue };
+                        // The matches before it in its field.
+                        let before: Vec<&Range<usize>> = spots.iter().flatten().filter(|(k, q)| k == key && q.start < r.start).map(|(_, q)| q).collect();
+                        let mut wanted: Vec<char> = doc.rich(*key).content.text.chars().collect();
+                        for (_, q) in spots.iter().flatten().rev().filter(|(k, _)| k == key) {
+                            wanted.splice(q.clone(), with.chars());
+                        }
+                        if a.rich(*key).content.text != wanted.iter().collect::<String>() {
+                            // What Markdown can't hold (a space starting a
+                            // line) is written as typing writes it.
+                            assert_eq!(fast.0, slow.0, "{case}");
+                            continue;
+                        }
+                        let at = r.start + n + before.len() * n - before.iter().map(|q| q.len()).sum::<usize>();
+                        assert_eq!(a.locate(*end), Caret::Field(*key, at), "{case} at {end}");
+                    }
+                }
+            }
+        }
+        assert!(at_once > 1000, "{at_once}");
+    }
+
+    #[test]
+    fn backticks_typed_in_code_never_end_its_block() {
+        let key = FieldKey::body(0);
+        for (text, typed, fences) in [
+            ("```\nlet a;\n```", "```", "````"),
+            ("```rust\nlet a;\n```\nafter", "````", "`````"),
+            ("~~~\nlet a;\n~~~", "~~~~ ", "~~~~~"),
+            ("```\nlet a;", "```", "````"),
+            ("```\n```", "```", "````"),
+        ] {
+            let doc = Doc::parse(text);
+            let len = doc.rich(key).len();
+            let out = edit(&doc, key, 0..len, typed, &Attr::default()).text;
+            let new = Doc::parse(&out);
+            assert_eq!(new.blocks.len(), doc.blocks.len(), "{out:?}");
+            assert_eq!(new.rich(key).content.text, typed, "{out:?}");
+            assert!(out.starts_with(fences) && (text.matches(['`', '~']).count() == 3 || out.trim_end_matches("\nafter").ends_with(fences)), "{out:?}");
+        }
+        // Code that doesn't close the block keeps its fences.
+        let doc = Doc::parse("```\nlet a;\n```");
+        assert_eq!(edit(&doc, key, 0..0, "``` x ", &Attr::default()).text, "```\n``` x let a;\n```");
+    }
+
+    #[test]
+    fn what_markdown_cant_hold_is_written_as_text_not_as_a_new_block() {
+        // Inline code can't start with a backtick here: the text stays
+        // what was typed, in a line that stays a line (not a code fence).
+        let key = FieldKey::body(0);
+        let doc = Doc::parse("`todo` b");
+        let attr = typing_attr(&doc.rich(key).content, &(0..4));
+        let out = edit(&doc, key, 0..4, "```", &attr).text;
+        let new = Doc::parse(&out);
+        assert!(matches!(new.blocks[..], [Blk { kind: Kind::Text(_), .. }]), "{out:?}");
+        assert_eq!(new.rich(key).content.text, "``` b", "{out:?}");
+        // In a cell, it stays one cell.
+        let doc = Doc::parse("| `a` | b |\n| --- | --- |");
+        let attr = typing_attr(&doc.rich(key).content, &(0..1));
+        let out = edit(&doc, key, 0..1, "`", &attr).text;
+        let new = Doc::parse(&out);
+        assert!(matches!(&new.blocks[0].kind, Kind::Table(t) if t.cols == 2), "{out:?}");
+        assert_eq!(new.rich(key).content.text, "`", "{out:?}");
+    }
+
+    #[test]
+    fn a_field_read_once_places_carets_as_the_note_does() {
+        let text = "| a\\|b\\|c | \\| |\n| --- | --- |\n| x **y** \\|z | w |\n\n# Head *x* #\n---\n- [ ] item";
+        let doc = Doc::parse(text);
+        // Each byte's field, as finding it row by row and cell by cell.
+        for at in 0..=text.len() {
+            let block = doc.block_at(at);
+            let want = match &doc.blocks[block].kind {
+                Kind::Rule | Kind::Image => Err(block),
+                Kind::Table(t) => {
+                    let row = t.rows.iter().rposition(|r| r.line.start <= at).unwrap_or(0);
+                    let col = t.rows[row].cells.iter().rposition(|c| c.start <= at).unwrap_or(0).min(t.cols - 1);
+                    Ok(FieldKey { block, row, col })
+                }
+                _ => Ok(FieldKey::body(block)),
+            };
+            assert_eq!(doc.field_at(at), want, "at {at}");
+        }
+        for (block, b) in doc.blocks.iter().enumerate() {
+            let keys: Vec<FieldKey> = match &b.kind {
+                Kind::Table(t) => (0..t.rows.len()).flat_map(|row| (0..t.cols).map(move |col| FieldKey { block, row, col })).collect(),
+                Kind::Rule | Kind::Image => continue,
+                _ => vec![FieldKey::body(block)],
+            };
+            for key in keys {
+                let field = Field::new(&doc, key);
+                let rich = doc.rich(key);
+                let range = doc.field_range(key).unwrap();
+                for at in range.start.saturating_sub(2)..(range.end + 2).min(text.len()) {
+                    assert_eq!(field.visible(at), rich.visible_at(doc.field_offset(key, at)), "{key:?} at {at}");
+                }
+                for rel in 0..=doc.field_source(key).len() {
+                    assert_eq!(field.note_offset(rel), doc.source_offset(key, rel), "{key:?} rel {rel}");
+                }
+            }
+        }
     }
 
     #[test]

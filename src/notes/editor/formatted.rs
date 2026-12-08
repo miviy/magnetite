@@ -1393,16 +1393,51 @@ fn link_for(target: &str, label: &str) -> Link {
     }
 }
 
-/// A destination typed for a picture, as Markdown: one with spaces and
+/// A destination typed for a picture, as Markdown: a parenthesis that
+/// would end the link early (or never) is escaped, and one with spaces and
 /// nothing after it goes in angle brackets, so it reads as one.
 fn image_dest(typed: &str) -> String {
-    let t = typed.trim();
-    let whole = links::parse_destination(t).is_some_and(|d| d.span.end == t.len());
+    let typed = typed.trim();
+    let t = if parens_balanced(typed) { Cow::Borrowed(typed) } else { Cow::Owned(escape_parens(typed)) };
+    let whole = links::parse_destination(&t).is_some_and(|d| d.span.end == t.len());
     if whole && !t.starts_with('<') && t.contains(char::is_whitespace) {
         format!("<{}>", t.replace('<', "%3C").replace('>', "%3E"))
     } else {
-        t.to_owned()
+        t.into_owned()
     }
+}
+
+/// Whether every unescaped parenthesis in `s` is closed in order.
+fn parens_balanced(s: &str) -> bool {
+    let mut depth = 0usize;
+    let mut escaped = false;
+    for c in s.chars() {
+        match c {
+            _ if escaped => escaped = false,
+            '\\' => escaped = true,
+            '(' => depth += 1,
+            ')' => match depth.checked_sub(1) {
+                Some(d) => depth = d,
+                None => return false,
+            },
+            _ => {}
+        }
+    }
+    depth == 0
+}
+
+/// `s` with each unescaped parenthesis escaped.
+fn escape_parens(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 4);
+    let mut escaped = false;
+    for c in s.chars() {
+        if !escaped && matches!(c, '(' | ')') {
+            out.push('\\');
+        }
+        escaped = !escaped && c == '\\';
+        out.push(c);
+    }
+    out
 }
 
 struct LinkEdit {
@@ -1413,6 +1448,8 @@ struct LinkEdit {
     existing: bool,
     /// The destination when the link edited is a picture's: it stays one.
     image: Option<String>,
+    /// What was typed couldn't be written as a picture: the form stays.
+    refused: bool,
     focus: bool,
     /// Where it opens, relative to the column.
     anchor: Vec2,
@@ -2132,7 +2169,7 @@ impl Formatted {
                 vec2(f.text.x + caret.min.x, top + f.text.y + caret.max.y + 4.0)
             })
             .unwrap_or_default();
-        self.link = Some(LinkEdit { key, range, text, target, existing: existing.is_some(), image, focus: true, anchor });
+        self.link = Some(LinkEdit { key, range, text, target, existing: existing.is_some(), image, refused: false, focus: true, anchor });
     }
 
     fn finish_link(&mut self, cx: &mut Cx, edit: LinkEdit, remove: bool) {
@@ -2168,6 +2205,17 @@ impl Formatted {
             let doc = Doc::parse(&first.text);
             rich::set_link(&doc, key, range.start..range.start + n, Some(link), "").text
         };
+        // A picture is never lost to a link that doesn't read as one: the
+        // note stays as it was and the form open, to change what was typed.
+        let still_picture = || {
+            let attrs = Doc::parse(&text).rich(key).content.attr;
+            attrs.get(range.start..range.start + n).is_some_and(|a| a.iter().all(|a| matches!(a.link.as_deref(), Some(Link::Image(_)))))
+        };
+        if edit.image.is_some() && !still_picture() {
+            self.want_focus = false;
+            self.link = Some(LinkEdit { refused: true, focus: true, ..edit });
+            return;
+        }
         self.apply_sel(cx, text, Sel::caret(key, range.start + n), EditKind::Other);
     }
 }
@@ -2761,6 +2809,9 @@ impl Formatted {
                         done = Some(false);
                     }
                 });
+                if edit.refused {
+                    ui.colored_label(ui.visuals().warn_fg_color, "This can't be written as a picture link.");
+                }
                 ui.horizontal(|ui| {
                     if ui.button("Apply").clicked() {
                         done = Some(false);
@@ -3630,6 +3681,23 @@ mod tests {
         assert_eq!(h.note.text, "See ![diagram](<my cell.png>) here");
         apply(&mut h, Some("cell.png \"The cell\""));
         assert_eq!(h.note.text, "See ![diagram](cell.png \"The cell\") here");
+        // A parenthesis left open is escaped, and the file is still found.
+        apply(&mut h, Some("cell( draft.png"));
+        assert_eq!(h.note.text, "See ![diagram](<cell\\( draft.png>) here");
+        let dest = links::parse_destination("<cell\\( draft.png>").map(|d| d.target);
+        assert_eq!(dest, Some(links::Target::Relative("cell( draft.png".into())));
+        apply(&mut h, Some("a)b.png"));
+        assert_eq!(h.note.text, "See ![diagram](a\\)b.png) here");
+        // What can't be a picture link leaves the picture, and the form stays.
+        let before = h.note.text.clone();
+        h.ed.rich.set_sel(Sel::caret(FieldKey::body(0), 6));
+        h.frame(Vec::new());
+        h.ed.rich.open_link_editor(FieldKey::body(0));
+        h.ed.rich.link.as_mut().expect("open").target = "a\\".into();
+        h.frame(Vec::new());
+        h.key(Modifiers::NONE, Key::Enter);
+        assert_eq!(h.note.text, before);
+        assert!(h.f().link.as_ref().is_some_and(|e| e.refused && e.target == "a\\"), "the form stays open");
         // Other links are still worked out from what is typed.
         let mut h = H::new("See notes here");
         h.ed.rich.set_sel(Sel::field(FieldKey::body(0), 4..9));

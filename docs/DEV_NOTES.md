@@ -236,9 +236,13 @@ numbers in place.
   per-character styles and source spans. Every edit (`edit`, `split`, `table_op`, …) returns new
   Markdown that changes only the affected source, so text the editor didn't touch is kept byte for
   byte. Edits to the text of a line or cell try the user's own Markdown first and keep a candidate
-  only if parsing it again gives the wanted text and styles; row and column changes (`table_op`)
-  and code fields are written directly. `Attr::link_at` tells links apart, so two side by side
-  (`[[Alpha]][[Beta]]`) stay two.
+  only if parsing it again gives the wanted text and styles. When no candidate can hold the
+  styles (inline code can't start with a backtick: the reader takes a code span exactly as
+  written), the first that shows the wanted text and keeps the note's structure wins, so a line
+  never turns into a code fence and a cell never splits. Row and column changes (`table_op`)
+  and code fields are written directly; a code block's fences get longer when its new code has a
+  line that would close it (`Doc::keep_fenced`). `Attr::link_at` tells links apart, so two side
+  by side (`[[Alpha]][[Beta]]`) stay two.
 * `editor/formatted.rs` draws it. Every block is laid out each frame from a cache keyed by its
   content, so heights are exact; only visible blocks, and a table's visible cells, are painted. A
   table stores geometry only for the cells its rows hold (`Geo::field` places a cell a short row
@@ -261,9 +265,13 @@ numbers in place.
   `Formatted::changed_outside`); drops wait while typed text is unwritten.
 * Find in formatted mode searches the text the reader sees, field by field
   (`rich::visible_matches`): markup, escapes and link addresses never match, and words split by
-  markup do. Replace All works by field and visible position, last match first
-  (`rich::replace_visible`), a line or table row at a time (each reparsed on its own, not the
-  whole note per match), and reports its edits on the text as it was, so drop marks follow.
+  markup do. Replace All works by field and visible position (`rich::replace_visible`), a line
+  or table row at a time. Each part first gets every match replaced at once where it is written
+  (`replace_plainly`) and is read again once; that is kept only if every field shows what typing
+  over each match shows and each line passes typing's own line test (`line_reads_as`). Otherwise
+  the part's matches go through `edit` one by one, last first. A field is read once for all its
+  matches (`Field`), so thousands of matches in one long line take milliseconds. The edits are
+  reported on the text as it was, one per match, so drop marks follow.
 * Links between notes work the same in both modes: `[[` suggestions follow the caret's field
   (`LinkPopup::track_field`, with the note's full text for context), broken links are drawn red
   (the galley cache key includes `LinkIndex::generation` only for fields containing `[`), and a
