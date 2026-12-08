@@ -286,7 +286,10 @@ fn atomic_replace<T>(path: &Path, commit: Commit, write: impl FnOnce(&mut BufWri
             // Volumes without hard links (exFAT, some network shares) use the
             // exclusive rename instead, which moves the temporary file.
             Commit::Create => match fs::hard_link(&tmp, path) {
-                Ok(()) => fs::remove_file(&tmp)?,
+                Ok(()) => {
+                    // The destination is already published. Cleanup is best effort.
+                    let _ = fs::remove_file(&tmp);
+                }
                 Err(e) if e.kind() == io::ErrorKind::AlreadyExists => return Err(e),
                 Err(_) => rename_no_replace(&tmp, path)?,
             },
@@ -953,6 +956,56 @@ mod tests {
         assert_eq!(storage.save_settings(&defaults).unwrap_err().kind(), io::ErrorKind::AlreadyExists);
         assert_eq!(fs::read(storage.settings_path()).unwrap(), b"{\"zoom\": 1.5}");
         fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// Allow or deny deleting `path` with a macOS ACL. Called directly
+    /// rather than through `chmod`, because a child process would briefly
+    /// share the lock file of a test running beside this one.
+    #[cfg(target_os = "macos")]
+    fn deny_delete(path: &Path, deny: bool) -> io::Result<()> {
+        use std::ffi::{c_char, c_int, c_void, CString};
+        use std::os::unix::ffi::OsStrExt;
+        extern "C" {
+            fn acl_init(count: c_int) -> *mut c_void;
+            fn acl_from_text(text: *const c_char) -> *mut c_void;
+            fn acl_set_file(path: *const c_char, kind: c_int, acl: *mut c_void) -> c_int;
+            fn acl_free(object: *mut c_void) -> c_int;
+        }
+        const ACL_TYPE_EXTENDED: c_int = 0x100;
+        const DENY: &std::ffi::CStr = c"!#acl 1\ngroup:ABCDEFAB-CDEF-ABCD-EFAB-CDEF0000000C:everyone:12:deny:delete\n";
+        let path = CString::new(path.as_os_str().as_bytes()).map_err(io::Error::other)?;
+        // SAFETY: both strings are NUL-terminated, and the ACL is freed once set.
+        unsafe {
+            let acl = if deny { acl_from_text(DENY.as_ptr()) } else { acl_init(0) };
+            if acl.is_null() {
+                return Err(io::Error::last_os_error());
+            }
+            let status = acl_set_file(path.as_ptr(), ACL_TYPE_EXTENDED, acl);
+            let error = io::Error::last_os_error();
+            acl_free(acl);
+            if status == 0 { Ok(()) } else { Err(error) }
+        }
+    }
+
+    // A macOS ACL lets the hard link succeed while the temporary file's
+    // unlink is denied, which is the cleanup failure this test needs.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn published_create_survives_temporary_file_cleanup_failure() {
+        let dir = tmpdir("cleanup-failure");
+        let path = dir.join("Created.md");
+        let mut temporary = PathBuf::new();
+        let result = atomic_replace(&path, Commit::Create, |out| {
+            out.write_all(b"complete note")?;
+            temporary = fs::read_dir(&dir)?.next().unwrap()?.path();
+            deny_delete(&temporary, true)
+        });
+        let published = fs::read(&path);
+        assert!(temporary.is_file(), "the temporary name survived the denied unlink");
+        deny_delete(&temporary, false).unwrap();
+        fs::remove_dir_all(dir).unwrap();
+        assert_eq!(published.unwrap(), b"complete note");
+        assert!(result.is_ok(), "creation already published the note: {result:?}");
     }
 
     #[test]
