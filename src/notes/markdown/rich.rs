@@ -1498,6 +1498,9 @@ fn replace_by_part(doc: &Doc, spots: &[Option<(FieldKey, Range<usize>)>], with: 
         }
         let mut now = alone;
         let mut placed = Vec::new();
+        // Each match's own edit (on the part as it was), so a drop waiting
+        // between two matches of a line keeps its place.
+        let mut part_edits = Vec::new();
         for &i in members.iter().rev() {
             let (key, r) = spots[i].as_ref()?;
             let k = key_in(*key);
@@ -1508,6 +1511,7 @@ fn replace_by_part(doc: &Doc, spots: &[Option<(FieldKey, Range<usize>)>], with: 
             let attr = typing_attr(&rich.content, r);
             let change = edit(&now, k, r.clone(), with, &attr);
             placed.push((i, k, r.start + with.chars().count()));
+            compose_edit(&mut part_edits, &now.src, &change.text);
             now = Doc::parse(&change.text);
         }
         // Only the part's own line may change, never the header around it.
@@ -1520,11 +1524,13 @@ fn replace_by_part(doc: &Doc, spots: &[Option<(FieldKey, Range<usize>)>], with: 
         for (i, k, at) in placed {
             ends[i] = Some(start + now.offset(k, at).checked_sub(part.own.start)?);
         }
-        let (old, new) = (&part.text[part.own.clone()], &now.src[part.own.start..new_end]);
-        shift += new.len() as isize - old.len() as isize;
-        let (from, to) = differing(old, new);
-        if !from.is_empty() || !to.is_empty() {
-            edits.push(Edit { range: part.at.start + from.start..part.at.start + from.end, text: new[to].to_owned() });
+        shift += (new_end - part.own.start) as isize - part.own.len() as isize;
+        for e in part_edits {
+            if e.range.start < part.own.start || e.range.end > part.own.end {
+                return None;
+            }
+            let range = part.at.start + e.range.start - part.own.start..part.at.start + e.range.end - part.own.start;
+            edits.push(Edit { range, text: e.text });
         }
     }
     Some((apply(&doc.src, &edits), ends, edits))
@@ -2713,9 +2719,19 @@ mod tests {
                 .collect();
             let fast = replace_by_part(&doc, &spots, with).expect("each part reads the same on its own");
             let slow = replace_one_by_one(Doc::parse(text), &spots, with);
-            assert_eq!((&fast.0, &fast.1), (&slow.0, &slow.1), "{text:?}");
+            assert_eq!(fast, slow, "{text:?}");
             assert_eq!(apply(text, &fast.2), fast.0);
         }
+        // A drop waiting between two matches of one line keeps its place:
+        // each match is an edit of its own.
+        use crate::notes::images::marks::{Gravity, Marks};
+        let text = "todo middle todo";
+        let mut marks = Marks::default();
+        let drop = marks.add(text, text.find("dle").unwrap(), Gravity::Before, 1);
+        let (out, _, edits) = replace_visible(text, &visible_matches(text, "todo"), "done");
+        assert_eq!(edits.len(), 2);
+        marks.follow_edits(&edits, &out);
+        assert_eq!(marks.get(drop), Some((out.find("dle").unwrap(), false)));
         // Thousands of matches are replaced without parsing the note again
         // for each one.
         let big: String = (0..20_000).map(|i| format!("- todo item {i}\n")).collect();
