@@ -225,15 +225,20 @@ source editor. The Markdown text stays the only document either way. Only docume
 format is Markdown (`.md`, and `.txt` with "Markdown in plain text") are edited formatted; plain
 text, LaTeX and code always use the source editor, and the "Edit Markdown source" menu item shows
 only for Markdown. In formatted mode the toolbar's commands act on what the reader sees: a change
-of case keeps each character's styles (`rich::set_text`), and Sort orders the neighbouring lines
+of case keeps each character's styles (`rich::set_text`) when the number of characters stays the
+same; one that changes it (`ß` to `SS`) is typed over the word in the style of its first
+character. Sort orders the neighbouring lines
 of the same kind by their visible text, keeping checkboxes with their items and a numbered list's
 numbers in place.
 
 * `markdown/rich.rs` is the model: `Doc::parse` splits the note into blocks (one per line, plus
   tables, fenced code, standalone pictures and rules) whose fields hold visible text with
   per-character styles and source spans. Every edit (`edit`, `split`, `table_op`, …) returns new
-  Markdown that changes only the affected source and is checked by parsing it again, so text the
-  editor didn't touch is kept byte for byte.
+  Markdown that changes only the affected source, so text the editor didn't touch is kept byte for
+  byte. Edits to the text of a line or cell try the user's own Markdown first and keep a candidate
+  only if parsing it again gives the wanted text and styles; row and column changes (`table_op`)
+  and code fields are written directly. `Attr::link_at` tells links apart, so two side by side
+  (`[[Alpha]][[Beta]]`) stay two.
 * `editor/formatted.rs` draws it. Every block is laid out each frame from a cache keyed by its
   content, so heights are exact; only visible blocks are painted. Only the caret's field is a live
   `TextEdit`, sharing its egui `Id` with the painted text so a press starts a drag selection.
@@ -243,12 +248,17 @@ numbers in place.
   or a change from outside starts it over.
 * `editor/images.rs` shows standalone picture lines. Links resolve only through
   `NoteStore::abs` (no symbolic links, nothing outside the notes folder) and web addresses are
-  never fetched. Files over 40 MB or 20,000 px aren't decoded; decoding runs on at most two
-  background threads (256 MB each at most), scales down to 2048 px, and textures are evicted past a
-  160 MB budget. A shown picture's file is checked every two seconds; one that changed loads again.
+  never fetched; a symbolic link is refused again when the file is read. Only PNG and JPEG are
+  decoded, told by their contents. Files over 40 MB or 20,000 px aren't decoded and a read stops
+  at 40 MB; decoding runs on at most two background threads, the decoder's allocations are capped
+  at 256 MB (reading, scaling down to 2048 px and converting use memory beyond that), and textures
+  are evicted past a 160 MB budget. Links are looked up again every three seconds. A shown picture's file is checked every two seconds; one that changed loads again.
   Finished decodes are taken in only by `Images::poll`, once a frame before layout, so a picture
   is never drawn before its size is known.
-* Find in formatted mode counts only text the reader sees (`FindBar::visible_only`).
+* Find in formatted mode searches the text the reader sees, field by field
+  (`rich::visible_matches`): markup, escapes and link addresses never match, and words split by
+  markup do. Replace All works by field and visible position, last match first
+  (`rich::replace_visible`).
 * Links between notes work the same in both modes: `[[` suggestions follow the caret's field
   (`LinkPopup::track_field`, with the note's full text for context), broken links are drawn red
   (the galley cache key includes `LinkIndex::generation` only for fields containing `[`), and a

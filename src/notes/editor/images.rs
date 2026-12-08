@@ -95,9 +95,11 @@ impl Images {
     }
 
     /// The file a picture link points at, if it is in the notes folder.
+    /// Looked up again every few seconds, so a link finds its file when it
+    /// appears, or another one when it goes.
     pub(super) fn path(&mut self, dest: &str, now: f64, resolve: &dyn Fn(&str) -> Option<PathBuf>) -> Option<PathBuf> {
         if let Some((path, when)) = self.resolved.get(dest) {
-            if path.is_some() || now - when < RETRY {
+            if now - when < RETRY {
                 return path.clone();
             }
         }
@@ -228,17 +230,32 @@ fn modified(path: &Path) -> Option<SystemTime> {
 }
 
 fn decode(path: &Path) -> Result<ColorImage, &'static str> {
-    let meta = std::fs::metadata(path).map_err(|_| "Couldn't read the picture")?;
+    use std::io::Read;
+    // Not through a symbolic link, even one put in the file's place after
+    // the link was resolved.
+    let meta = std::fs::symlink_metadata(path).map_err(|_| "Couldn't read the picture")?;
     if !meta.is_file() {
         return Err("Picture not found in the notes folder");
     }
     if meta.len() > MAX_FILE {
         return Err("The picture is too large to show");
     }
-    let bytes = std::fs::read(path).map_err(|_| "Couldn't read the picture")?;
+    // The file may have grown since: read no more than the limit allows.
+    let mut bytes = Vec::with_capacity(usize::try_from(meta.len()).unwrap_or(0));
+    std::fs::File::open(path)
+        .and_then(|f| f.take(MAX_FILE + 1).read_to_end(&mut bytes))
+        .map_err(|_| "Couldn't read the picture")?;
+    if bytes.len() as u64 > MAX_FILE {
+        return Err("The picture is too large to show");
+    }
     let mut reader = image::ImageReader::new(std::io::Cursor::new(bytes))
         .with_guessed_format()
         .map_err(|_| "Couldn't read the picture")?;
+    // Other formats the image library was built with (TIFF, for the
+    // clipboard) are never decoded here.
+    if !matches!(reader.format(), Some(image::ImageFormat::Png | image::ImageFormat::Jpeg)) {
+        return Err("Only PNG and JPEG pictures are shown");
+    }
     let mut limits = image::Limits::default();
     limits.max_image_width = Some(MAX_DIMENSION);
     limits.max_image_height = Some(MAX_DIMENSION);
@@ -257,4 +274,52 @@ fn decode(path: &Path) -> Result<ColorImage, &'static str> {
     let rgba = picture.to_rgba8();
     let size = [rgba.width() as usize, rgba.height() as usize];
     Ok(ColorImage::from_rgba_unmultiplied(size, rgba.as_raw()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn scratch(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("magnetite-images-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn only_png_and_jpeg_files_are_decoded() {
+        let dir = scratch("formats");
+        let picture = image::RgbaImage::from_pixel(3, 2, image::Rgba([1, 2, 3, 255]));
+        picture.save(dir.join("a.png")).unwrap();
+        assert_eq!(decode(&dir.join("a.png")).map(|i| i.size), Ok([3, 2]));
+        // A TIFF named like a PNG is still a TIFF.
+        picture.save_with_format(dir.join("b.png"), image::ImageFormat::Tiff).unwrap();
+        assert_eq!(decode(&dir.join("b.png")).err(), Some("Only PNG and JPEG pictures are shown"));
+        std::fs::write(dir.join("c.png"), b"not a picture").unwrap();
+        assert!(decode(&dir.join("c.png")).is_err());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_symbolic_link_put_in_a_pictures_place_is_not_followed() {
+        let dir = scratch("links");
+        image::RgbaImage::from_pixel(3, 2, image::Rgba([1, 2, 3, 255])).save(dir.join("real.png")).unwrap();
+        std::os::unix::fs::symlink(dir.join("real.png"), dir.join("link.png")).unwrap();
+        assert_eq!(decode(&dir.join("link.png")).err(), Some("Picture not found in the notes folder"));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn links_are_looked_up_again_so_a_moved_picture_is_found() {
+        let mut images = Images::default();
+        let found = std::cell::Cell::new("Biology/cell.png");
+        let resolve = |_: &str| Some(PathBuf::from(found.get()));
+        assert_eq!(images.path("cell.png", 0.0, &resolve), Some(PathBuf::from("Biology/cell.png")));
+        found.set("cell.png");
+        // Within a few seconds the answer is remembered; then asked again.
+        assert_eq!(images.path("cell.png", 1.0, &resolve), Some(PathBuf::from("Biology/cell.png")));
+        assert_eq!(images.path("cell.png", RETRY + 0.5, &resolve), Some(PathBuf::from("cell.png")));
+    }
 }

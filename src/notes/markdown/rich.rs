@@ -59,11 +59,28 @@ impl Link {
 pub(crate) struct Attr {
     pub marks: u8,
     pub link: Option<Rc<Link>>,
+    /// Which link the character belongs to: where that link starts in the
+    /// field's Markdown, or [`NEW_LINK`] for one being made. Two links side
+    /// by side (`[[Alpha]][[Beta]]`) stay two even when they read alike.
+    pub link_at: u32,
 }
+
+/// [`Attr::link_at`] of a link the editor is making.
+pub(crate) const NEW_LINK: u32 = u32::MAX;
 
 impl Attr {
     pub(crate) fn has(&self, mark: u8) -> bool {
         self.marks & mark != 0
+    }
+
+    /// Styled `marks` and part of a new link.
+    pub(crate) fn new_link(marks: u8, link: Link) -> Attr {
+        Attr { marks, link: Some(Rc::new(link)), link_at: NEW_LINK }
+    }
+
+    /// Whether both characters belong to one link.
+    pub(crate) fn same_link(&self, other: &Attr) -> bool {
+        self.link.is_some() && self.link == other.link && self.link_at == other.link_at
     }
 
     /// What must match for two characters to look the same. Emphasis on a
@@ -127,14 +144,15 @@ impl Content {
             return Attr::default();
         }
         let base = if i > 0 { &self.attr[i - 1] } else { &self.attr[0] };
-        let mut attr = Attr { marks: base.marks & EMPHASIS, link: None };
+        let mut attr = Attr { marks: base.marks & EMPHASIS, ..Attr::default() };
         if i > 0 && i < n {
             let (l, r) = (&self.attr[i - 1], &self.attr[i]);
             if l.marks & r.marks & CODE != 0 {
                 attr.marks |= CODE;
             }
-            if l.link.is_some() && l.link == r.link {
+            if l.same_link(r) {
                 attr.link.clone_from(&l.link);
+                attr.link_at = l.link_at;
             }
         }
         attr
@@ -159,12 +177,13 @@ impl Content {
     pub(crate) fn normalized(mut self) -> Content {
         let mut i = 0;
         while i < self.attr.len() {
-            let Some(link) = self.attr[i].link.clone() else {
+            if self.attr[i].link.is_none() {
                 i += 1;
                 continue;
-            };
-            let marks = self.attr[i].marks & EMPHASIS;
-            while i < self.attr.len() && self.attr[i].link.as_ref() == Some(&link) {
+            }
+            let first = self.attr[i].clone();
+            let marks = first.marks & EMPHASIS;
+            while i < self.attr.len() && self.attr[i].same_link(&first) {
                 self.attr[i].marks = marks;
                 i += 1;
             }
@@ -304,6 +323,7 @@ pub(crate) fn parse_inline(s: &str) -> Rich {
                         }
                         for a in &mut r.content.attr[first..] {
                             a.link.clone_from(&link);
+                            a.link_at = u32::try_from(at).unwrap_or(NEW_LINK - 1);
                             a.marks &= !CODE;
                         }
                     }
@@ -323,7 +343,7 @@ pub(crate) fn parse_inline(s: &str) -> Rich {
                 if span.text.is_empty() {
                     r.empty_links += 1;
                 }
-                let attr = Attr { marks: marks & !CODE, link: Some(Rc::new(kind)) };
+                let attr = Attr { marks: marks & !CODE, link: Some(Rc::new(kind)), link_at: u32::try_from(at).unwrap_or(NEW_LINK - 1) };
                 // A label keeps its backslash escapes in the source.
                 let mut chars = span.text.char_indices().peekable();
                 while let Some((i, c)) = chars.next() {
@@ -347,7 +367,7 @@ pub(crate) fn parse_inline(s: &str) -> Rich {
                     r.hidden.pop();
                     start = at - 1;
                 }
-                let attr = Attr { marks, link: None };
+                let attr = Attr { marks, ..Attr::default() };
                 for (i, c) in span.text.char_indices() {
                     let from = if i == 0 { start } else { at + i };
                     r.push(c, from..at + i + c.len_utf8(), attr.clone());
@@ -424,7 +444,7 @@ pub(crate) fn markdown(c: &Content) -> String {
         let a = &c.attr[i];
         let mut j = i + 1;
         if a.link.is_some() {
-            while j < n && c.attr[j].link == a.link {
+            while j < n && c.attr[j].same_link(a) {
                 j += 1;
             }
             atoms.push(Atom::Link(i..j));
@@ -446,12 +466,18 @@ pub(crate) fn markdown(c: &Content) -> String {
     let is_space = |atom: &Atom| matches!(atom, Atom::Char(i) if chars[*i].is_whitespace());
     let own: Vec<u8> = atoms.iter().map(|a| c.attr[first(a)].marks & EMPHASIS).collect();
     let mut emphasis = own.clone();
-    for k in 0..atoms.len() {
-        if is_space(&atoms[k]) {
-            let before = (0..k).rev().find(|&p| !is_space(&atoms[p])).map_or(0, |p| own[p]);
-            let after = (k + 1..atoms.len()).find(|&p| !is_space(&atoms[p])).map_or(0, |p| own[p]);
-            emphasis[k] = before & after;
+    let mut k = 0;
+    while k < atoms.len() {
+        if !is_space(&atoms[k]) {
+            k += 1;
+            continue;
         }
+        // A run of spaces, looked at once.
+        let end = (k..atoms.len()).find(|&p| !is_space(&atoms[p])).unwrap_or(atoms.len());
+        let before = k.checked_sub(1).map_or(0, |p| own[p]);
+        let after = own.get(end).copied().unwrap_or(0);
+        emphasis[k..end].fill(before & after);
+        k = end;
     }
     let mut out = String::with_capacity(c.text.len() + 8);
     // Open marks with the delimiter each one was opened with.
@@ -751,7 +777,9 @@ pub(crate) fn cell_spans(line: &str) -> Vec<Range<usize>> {
 fn cell_content(line: &str, raw: Range<usize>) -> Range<usize> {
     let s = &line[raw.clone()];
     if s.trim().is_empty() {
-        let at = raw.start + s.len().min(1);
+        // After the padding's first character (whole: it may be a
+        // nonbreaking space).
+        let at = raw.start + s.chars().next().map_or(0, char::len_utf8);
         return at..at;
     }
     let start = raw.start + (s.len() - s.trim_start().len());
@@ -1044,8 +1072,12 @@ impl Doc {
         let at = at.clamp(range.start, range.end);
         match self.field_kind(key) {
             Some(FieldKind::Cell) => {
-                // Between `\` and the pipe it escapes is the pipe's place.
-                let escaped = at > range.start && self.src[..at].ends_with('\\') && self.src[at..].starts_with('|');
+                // Between `\` and the pipe it escapes is the pipe's place. The
+                // pipe after the cell is its border, never escaped.
+                let escaped = at > range.start
+                    && at < range.end
+                    && self.src[at..].starts_with('|')
+                    && escaped_at(&self.src[range.start..], at - range.start);
                 decode_pipes(&self.src[range.start..at - usize::from(escaped)]).len()
             }
             _ => at - range.start,
@@ -1076,8 +1108,15 @@ impl Doc {
                 let new_line = if key.col < row.cells.len() {
                     let rel = range.start - row.line.start..range.end - row.line.start;
                     // A space at the end of the text needs padding after it,
-                    // or it would read as the padding itself.
-                    let pad = if encoded.ends_with(' ') && !line[rel.end..].starts_with(' ') { " " } else { "" };
+                    // or it would read as the padding itself; so does a
+                    // lone backslash, or it would escape the next pipe.
+                    let trailing = encoded.bytes().rev().take_while(|&b| b == b'\\').count();
+                    let after = &line[rel.end..];
+                    let pad = if (encoded.ends_with(' ') && !after.starts_with(' ')) || (trailing % 2 == 1 && after.starts_with('|')) {
+                        " "
+                    } else {
+                        ""
+                    };
                     format!("{}{}{}{}", &line[..rel.start], encoded, pad, &line[rel.end..])
                 } else {
                     let mut s = line.trim_end().to_owned();
@@ -1100,8 +1139,12 @@ impl Doc {
                 out.push_str(&self.src[row.line.end..]);
             }
             Kind::Code(c) if !c.has_lines && !new.is_empty() => {
-                // The first code line needs a line of its own.
+                // The first code line needs a line of its own, after the
+                // opening fence's line break (one ending the note has none).
                 out.push_str(&self.src[..range.start]);
+                if !self.src[..range.start].ends_with('\n') {
+                    out.push_str(self.newline);
+                }
                 out.push_str(new);
                 out.push_str(self.newline);
                 out.push_str(&self.src[range.start..]);
@@ -1149,18 +1192,22 @@ impl Doc {
 
     /// The source byte offset of a caret position.
     pub(crate) fn offset(&self, key: FieldKey, at: usize) -> usize {
+        self.source_offset(key, self.rich(key).source_at(at))
+    }
+
+    /// The note's byte offset of byte `rel` of a field's source as
+    /// [`Self::field_source`] gives it (a cell's escaped pipes decoded).
+    pub(crate) fn source_offset(&self, key: FieldKey, rel: usize) -> usize {
         let Some(range) = self.field_range(key) else {
             return self.blocks.get(key.block).map_or(self.src.len(), |b| b.range.start);
         };
-        let rich = self.rich(key);
-        let rel = rich.source_at(at);
         if self.field_kind(key) == Some(FieldKind::Cell) {
             // Decoded offsets differ from the row's by one per escaped pipe.
-            let decoded = &self.field_source(key)[..rel.min(self.field_source(key).len())];
-            let pipes = decoded.matches('|').count();
+            let source = self.field_source(key);
+            let pipes = source.get(..rel).unwrap_or(&source).matches('|').count();
             return (range.start + rel + pipes).min(range.end);
         }
-        range.start + rel
+        (range.start + rel).min(range.end)
     }
 
     /// The line number (from 0) a byte offset is on.
@@ -1339,7 +1386,7 @@ fn keep_wiki_target(old: &Content, want: &mut Content, range: &Range<usize>, ins
     if !insert.contains('|') || attr.link.as_deref() != Some(&Link::Wiki(None)) {
         return;
     }
-    let Some(ext) = link_extent(old, range.start).filter(|e| old.attr[e.start].link == attr.link) else { return };
+    let Some(ext) = link_extent(old, range.start).filter(|e| old.attr[e.start].same_link(attr)) else { return };
     let target: String = old.text.chars().skip(ext.start).take(ext.len()).collect();
     if target.trim().is_empty() {
         return;
@@ -1347,7 +1394,7 @@ fn keep_wiki_target(old: &Content, want: &mut Content, range: &Range<usize>, ins
     let named = Some(Rc::new(Link::Wiki(Some(target))));
     let end = (ext.end.max(range.end) - range.len() + insert.chars().count()).min(want.len());
     for a in &mut want.attr[ext.start.min(range.start)..end] {
-        if a.link == attr.link {
+        if a.same_link(attr) {
             a.link.clone_from(&named);
         }
     }
@@ -1405,8 +1452,9 @@ pub(crate) fn typing_attr(c: &Content, range: &Range<usize>) -> Attr {
     }
     let end = range.end.min(c.len());
     let mut a = c.attr[range.start].clone();
-    if c.attr[range.start..end].iter().any(|x| x.link != a.link) {
+    if a.link.is_some() && !c.attr[range.start..end].iter().all(|x| x.same_link(&a)) {
         a.link = None;
+        a.link_at = 0;
     }
     if !c.attr[range.start..end].iter().all(|x| x.has(CODE)) {
         a.marks &= !CODE;
@@ -1420,29 +1468,32 @@ pub(crate) fn typing_attr(c: &Content, range: &Range<usize>) -> Attr {
 /// stays a character. Returns the new note and, for each match, where its
 /// replacement ends (`None` if the match no longer fit the note).
 pub(crate) fn replace_visible(text: &str, hits: &[Range<usize>], with: &str) -> (String, Vec<Option<usize>>) {
-    let mut out = text.to_owned();
+    // Each match as a field and the characters it covers there. An edit
+    // rewrites only its own line or row, and leaves the characters before
+    // it as they were, so matches are replaced last first by position, even
+    // when an edit writes its line out again in other Markdown.
+    let mut doc = Doc::parse(text);
+    let spots: Vec<Option<(FieldKey, Range<usize>)>> = hits
+        .iter()
+        .map(|h| match (doc.locate(h.start), doc.locate(h.end)) {
+            (Caret::Field(key, a), Caret::Field(kb, b)) if key == kb && a < b => Some((key, a..b)),
+            _ => None,
+        })
+        .collect();
     let mut ends = vec![None; hits.len()];
-    // Last match first: an edit rewrites only its own line or row, so the
-    // matches before it keep their offsets.
-    for (i, h) in hits.iter().enumerate().rev() {
-        if out.get(h.clone()) != text.get(h.clone()) {
+    for (i, spot) in spots.iter().enumerate().rev() {
+        let Some((key, r)) = spot else { continue };
+        let rich = doc.rich(*key);
+        if r.end > rich.len() {
             continue;
         }
-        let doc = Doc::parse(&out);
-        let (Caret::Field(key, a), Caret::Field(kb, b)) = (doc.locate(h.start), doc.locate(h.end)) else { continue };
-        if key != kb || a >= b {
-            continue;
-        }
-        let attr = typing_attr(&doc.rich(key).content, &(a..b));
-        let change = edit(&doc, key, a..b, with, &attr);
-        let delta = change.text.len() as isize - out.len() as isize;
-        ends[i] = Some((h.end as isize + delta) as usize);
-        for e in ends.iter_mut().skip(i + 1).flatten() {
-            *e = (*e as isize + delta) as usize;
-        }
-        out = change.text;
+        let attr = typing_attr(&rich.content, r);
+        let change = edit(&doc, *key, r.clone(), with, &attr);
+        ends[i] = Some((*key, r.start + with.chars().count()));
+        doc = Doc::parse(&change.text);
     }
-    (out, ends)
+    let ends = ends.into_iter().map(|e| e.map(|(key, at)| doc.offset(key, at))).collect();
+    (doc.src, ends)
 }
 
 /// Add or remove `mark` on visible characters `range`.
@@ -1481,17 +1532,20 @@ pub(crate) fn set_link(doc: &Doc, key: FieldKey, range: Range<usize>, link: Opti
     let rich = doc.rich(key);
     let range = range.start.min(rich.len())..range.end.min(rich.len());
     let mut want = rich.content.clone();
+    let link_at = if link.is_some() { NEW_LINK } else { 0 };
     let link = link.map(Rc::new);
     let mut end = range.end;
     if range.is_empty() {
         let mut attr = want.inherit(range.start);
         attr.marks &= !CODE;
         attr.link.clone_from(&link);
+        attr.link_at = link_at;
         want.splice(range.clone(), label, &attr);
         end = range.start + label.chars().count();
     } else {
         for a in &mut want.attr[range.clone()] {
             a.link.clone_from(&link);
+            a.link_at = link_at;
             a.marks &= !CODE;
         }
     }
@@ -1500,15 +1554,15 @@ pub(crate) fn set_link(doc: &Doc, key: FieldKey, range: Range<usize>, link: Opti
 
 /// The visible characters of the link around caret position `at`.
 pub(crate) fn link_extent(c: &Content, at: usize) -> Option<Range<usize>> {
-    let pick = |i: usize| c.attr.get(i).and_then(|a| a.link.clone());
-    let link = pick(at).or_else(|| at.checked_sub(1).and_then(pick))?;
-    let probe = if pick(at).as_ref() == Some(&link) { at } else { at - 1 };
+    let linked = |i: usize| c.attr.get(i).filter(|a| a.link.is_some());
+    let probe = if linked(at).is_some() { at } else { at.checked_sub(1).filter(|&i| linked(i).is_some())? };
+    let link = &c.attr[probe];
     let mut start = probe;
-    while start > 0 && c.attr[start - 1].link.as_ref() == Some(&link) {
+    while start > 0 && c.attr[start - 1].same_link(link) {
         start -= 1;
     }
     let mut end = probe + 1;
-    while end < c.len() && c.attr[end].link.as_ref() == Some(&link) {
+    while end < c.len() && c.attr[end].same_link(link) {
         end += 1;
     }
     Some(start..end)
@@ -1635,7 +1689,7 @@ pub(crate) fn split(doc: &Doc, key: FieldKey, sel: Range<usize>, continue_lists:
     if style.heading > 0 && at == n {
         next.heading = 0;
     }
-    let number = list_number(prefix).map_or(1, |k| k + 1);
+    let number = list_number(prefix).map_or(1, |k| k.saturating_add(1));
     let right_cands = gap.iter().map(|&p| src[p..].to_owned()).collect();
     let kept = continued_prefix(prefix, style, next, number);
     let right_line = render_line(next, number, kept.as_deref(), &right, right_cands);
@@ -1686,7 +1740,7 @@ pub(crate) fn renumber(text: &str, from: usize) -> String {
         if s.indent != indent || s.kind.list() != Some(List::Number) {
             break;
         }
-        number += 1;
+        number = number.saturating_add(1);
         let digits = body[s.indent..].bytes().take_while(u8::is_ascii_digit).count();
         line.replace_range(s.indent..s.indent + digits, &number.to_string());
     }
@@ -1801,39 +1855,50 @@ pub(crate) fn plain_line(text: &str) -> String {
     escape_line_start(&escape_text(text)).into_owned()
 }
 
-/// Keep only the find matches formatted view shows: inside one field and
-/// covering visible characters only (not markup or a link's address).
-pub(crate) fn retain_visible(text: &str, hits: &mut Vec<Range<usize>>) {
-    if hits.is_empty() {
-        return;
+/// The matches of `query` (as [`super::matches`] finds them) in the text
+/// formatted editing shows, field by field: never in markup, an escape's
+/// backslash or a link's address. Each is the source byte range from its
+/// first character's Markdown to its last one's, in note order.
+pub(crate) fn visible_matches(text: &str, query: &str) -> Vec<Range<usize>> {
+    let mut out = Vec::new();
+    // Folded as `matches` folds.
+    let fold = |c: char| c.to_lowercase().map(|c| if c == 'ς' { 'σ' } else { c });
+    let needle: Vec<char> = query.chars().flat_map(fold).collect();
+    if needle.is_empty() {
+        return out;
     }
     let doc = Doc::parse(text);
-    // Matches come in order, so a field is parsed once for all of its own.
-    let mut field: Option<(FieldKey, Range<usize>, Rich)> = None;
-    hits.retain(|h| {
-        let Caret::Field(key, _) = doc.locate(h.start) else { return false };
-        if field.as_ref().is_none_or(|f| f.0 != key) {
-            let Some(range) = doc.field_range(key) else { return false };
-            field = Some((key, range, doc.rich(key)));
-        }
-        let Some((key, range, rich)) = field.as_ref() else { return false };
-        if h.start < range.start || h.end > range.end || h.is_empty() {
-            return false;
-        }
-        // In the field's own source (a cell's escaped pipes decoded).
-        let (start, end) = (doc.field_offset(*key, h.start), doc.field_offset(*key, h.end));
-        let mut at = start;
-        let mut i = rich.visible_at(start);
-        while at < end {
-            match rich.src.get(i) {
-                // Hidden markup between visible characters breaks the match.
-                Some(src) if src.start <= at => at = src.end,
-                _ => return false,
+    for (block, b) in doc.blocks.iter().enumerate() {
+        let (rows, cols) = match &b.kind {
+            Kind::Table(t) => (t.rows.len(), t.cols),
+            Kind::Rule | Kind::Image(_) => continue,
+            _ => (1, 1),
+        };
+        for key in (0..rows).flat_map(|row| (0..cols).map(move |col| FieldKey { block, row, col })) {
+            // What a field shows only leaves out characters of its Markdown,
+            // so one without the query's letters in order can't hold a match.
+            let source = doc.field_range(key).and_then(|r| doc.src.get(r)).unwrap_or("");
+            let mut wanted = needle.iter().peekable();
+            for c in source.chars().flat_map(fold) {
+                if wanted.next_if_eq(&&c).is_some() && wanted.peek().is_none() {
+                    break;
+                }
             }
-            i += 1;
+            if wanted.peek().is_some() {
+                continue;
+            }
+            let rich = doc.rich(key);
+            let shown = &rich.content.text;
+            for m in super::matches(shown, query) {
+                let first = shown[..m.start].chars().count();
+                let last = first + shown[m].chars().count() - 1;
+                if let (Some(a), Some(z)) = (rich.src.get(first), rich.src.get(last)) {
+                    out.push(doc.source_offset(key, a.start)..doc.source_offset(key, z.end));
+                }
+            }
         }
-        true
-    });
+    }
+    out
 }
 
 /// A Markdown shortcut typed at the start of a plain line ("# ", "- ",
@@ -2027,7 +2092,7 @@ mod tests {
         let doc = Doc::parse("Some __bold__ text\n");
         let key = FieldKey::body(0);
         // Typing inside the bold word keeps the underscores.
-        let c = edit(&doc, key, 7..7, "e", &Attr { marks: BOLD, link: None });
+        let c = edit(&doc, key, 7..7, "e", &Attr { marks: BOLD, ..Attr::default() });
         assert_eq!(text_of(&c), "Some __boeld__ text\n");
         // A typed star stays literal: alone it needs no escape...
         let c = edit(&doc, key, 0..0, "*", &Attr::default());
@@ -2039,7 +2104,7 @@ mod tests {
         assert_eq!(Doc::parse(&c.text).rich(key).content.text, "*Some* bold text");
         // A space typed after bold text with bold still on moves the marker.
         let doc = Doc::parse("**bold**");
-        let c = edit(&doc, key, 4..4, " x", &Attr { marks: BOLD, link: None });
+        let c = edit(&doc, key, 4..4, " x", &Attr { marks: BOLD, ..Attr::default() });
         assert_eq!(text_of(&c), "**bold x**");
         // A heading's '#' typed as text doesn't make a heading.
         let doc = Doc::parse("");
@@ -2077,12 +2142,10 @@ mod tests {
     #[test]
     fn find_keeps_matches_after_an_escaped_pipe_in_a_cell() {
         let text = "| a | b |\n| --- | --- |\n| DNA \\| RNA | x |\n";
-        let mut hits = super::super::matches(text, "RNA");
-        retain_visible(text, &mut hits);
+        let hits = visible_matches(text, "RNA");
         assert_eq!(hits.len(), 1, "the match after the escaped pipe is visible");
         // Only the pipe the reader sees counts, not the borders.
-        let mut bars = super::super::matches(text, "|");
-        retain_visible(text, &mut bars);
+        let bars = visible_matches(text, "|");
         assert_eq!(bars.len(), 1);
         let doc = Doc::parse(text);
         let cell = FieldKey { block: 0, row: 1, col: 0 };
@@ -2321,5 +2384,108 @@ mod tests {
         assert_eq!(standalone_image(r#"![x](<my file.png> "t")"#).map(|i| i.dest), Some("my file.png".into()));
         assert!(standalone_image("see ![x](a.png)").is_none());
         assert!(standalone_image("![x](a.png) and more").is_none());
+    }
+
+    #[test]
+    fn a_cell_holding_only_a_nonbreaking_space_opens_and_takes_typing() {
+        let text = "| a | b |\n| --- | --- |\n|\u{a0}| x |\n";
+        let doc = Doc::parse(text);
+        let key = FieldKey { block: 0, row: 1, col: 0 };
+        let range = doc.field_range(key).unwrap();
+        assert!(text.is_char_boundary(range.start), "{range:?}");
+        assert_eq!(doc.rich(key).content.text, "");
+        let c = edit(&doc, key, 0..0, "y", &Attr::default());
+        assert_eq!(Doc::parse(&c.text).rich(key).content.text, "y");
+    }
+
+    #[test]
+    fn a_backslash_at_the_end_of_a_cell_leaves_the_border_a_border() {
+        let doc = Doc::parse("|a|b|\n|---|---|\n|c|d|\n");
+        let key = FieldKey { block: 0, row: 0, col: 0 };
+        let c = edit(&doc, key, 1..1, "\\", &Attr::default());
+        let after = Doc::parse(&c.text);
+        assert_eq!(after.table(0).map(|t| t.cols), Some(2), "{}", c.text);
+        assert_eq!(after.rich(key).content.text, "a\\");
+        assert_eq!(after.rich(FieldKey { block: 0, row: 0, col: 1 }).content.text, "b");
+        // A border after an escaped backslash is no escaped pipe: the end of
+        // the cell is after the backslash the reader sees.
+        let doc = Doc::parse("|a\\\\|b|\n|---|---|\n");
+        assert_eq!(doc.rich(key).content.text, "a\\");
+        assert_eq!(doc.locate(4), Caret::Field(key, 2));
+    }
+
+    #[test]
+    fn code_typed_under_a_fence_that_ends_the_note_goes_on_its_own_line() {
+        for (text, want) in [("```", "```\nx\n"), ("```\n", "```\nx\n"), ("```py\n```", "```py\nx\n```")] {
+            let doc = Doc::parse(text);
+            let c = edit(&doc, FieldKey::body(0), 0..0, "x", &Attr::default());
+            assert_eq!(c.text, want, "{text:?}");
+        }
+    }
+
+    #[test]
+    fn list_numbers_too_large_to_count_on_are_kept_not_wrapped() {
+        let max = usize::MAX;
+        let doc = Doc::parse(&format!("{max}. a"));
+        let c = split(&doc, FieldKey::body(0), 1..1, true);
+        assert_eq!(c.text, format!("{max}. a\n{max}. "));
+        assert_eq!(renumber(&format!("{}. a\n1. b\n", max - 1), 0), format!("{}. a\n{max}. b\n", max - 1));
+        assert_eq!(renumber(&format!("{max}. a\n1. b\n"), 0), format!("{max}. a\n{max}. b\n"));
+    }
+
+    #[test]
+    fn replacing_works_from_what_the_reader_sees_even_when_lines_are_rewritten() {
+        // Deleting a bold word takes its markup along; the next match is
+        // found after where it was.
+        let text = "a**a** a";
+        let hits = visible_matches(text, "a");
+        assert_eq!(hits.len(), 3);
+        let (out, ends) = replace_visible(text, &hits[1..2], "");
+        assert_eq!(Doc::parse(&out).rich(FieldKey::body(0)).content.text, "a a");
+        let end = ends[0].expect("the replacement's end");
+        assert!(end <= out.len() && out[end..].contains('a'), "{out:?} {end}");
+        // A later replacement may write its line out again in other
+        // Markdown; earlier matches are still replaced.
+        let text = "\\!a __a__";
+        let hits = visible_matches(text, "a");
+        let (out, ends) = replace_visible(text, &hits, " a");
+        let line = Doc::parse(&out).rich(FieldKey::body(0)).content;
+        assert_eq!(line.text, "! a  a", "{out:?}");
+        assert!(line.attr.last().is_some_and(|a| a.has(BOLD)));
+        assert!(ends.iter().all(Option::is_some));
+    }
+
+    #[test]
+    fn find_in_formatted_text_matches_only_what_the_reader_sees() {
+        // An escape's backslash isn't shown; the character it escapes is.
+        assert!(visible_matches("a \\* b", "\\").is_empty());
+        assert_eq!(visible_matches("a \\* b", "*"), vec![2..4]);
+        // Words split by markup read as one.
+        assert_eq!(visible_matches("**a**b", "ab"), vec![2..6]);
+        // Markers, link addresses and headings' hashes aren't text.
+        assert!(visible_matches("# Title\n- [x] done [here](http://x.org)", "x").is_empty());
+        assert_eq!(visible_matches("# Title\n- [x] done", "title"), vec![2..7]);
+    }
+
+    #[test]
+    fn links_side_by_side_stay_two_links() {
+        let doc = Doc::parse("[[Alpha]][[Beta]]");
+        let key = FieldKey::body(0);
+        let c = doc.rich(key).content;
+        assert_eq!(c.text, "AlphaBeta");
+        assert_eq!(link_extent(&c, 0), Some(0..5));
+        assert_eq!(link_extent(&c, 6), Some(5..9));
+        assert_eq!(markdown(&c), "[[Alpha]][[Beta]]");
+        // Typing in one, or deleting what stood between them, keeps both.
+        assert_eq!(edit(&doc, key, 2..2, "x", &typing_attr(&c, &(2..2))).text, "[[Alxpha]][[Beta]]");
+        let doc = Doc::parse("[[A]] [[B]]");
+        assert_eq!(edit(&doc, key, 1..2, "", &Attr::default()).text, "[[A]][[B]]");
+        // A link made right after another is a link of its own.
+        let doc = Doc::parse("[[A]]B");
+        assert_eq!(set_link(&doc, key, 1..2, Some(Link::Wiki(None)), "").text, "[[A]][[B]]");
+        let doc = Doc::parse("<https://a.org><https://b.org>");
+        let c = doc.rich(key).content;
+        assert_eq!(link_extent(&c, 0), Some(0..13));
+        assert_eq!(markdown(&c), "<https://a.org><https://b.org>");
     }
 }

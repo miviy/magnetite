@@ -35,10 +35,11 @@ impl FindBar {
         if self.key == Some(key) {
             return false;
         }
-        self.hits = markdown::matches(text, &self.query);
-        if self.visible_only {
-            markdown::rich::retain_visible(text, &mut self.hits);
-        }
+        self.hits = if self.visible_only {
+            markdown::rich::visible_matches(text, &self.query)
+        } else {
+            markdown::matches(text, &self.query)
+        };
         self.active = self.active.min(self.hits.len().saturating_sub(1));
         self.key = Some(key);
         true

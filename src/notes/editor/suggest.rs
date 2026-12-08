@@ -72,6 +72,26 @@ impl LinkPopup {
         self.rect = None;
     }
 
+    /// Start over for another line or cell: an Escape and a caret seen in
+    /// the last one don't apply to it.
+    pub fn reset(&mut self) {
+        self.close();
+        self.dismissed = None;
+        self.seen = 0..0;
+    }
+
+    /// Whether the open list takes this key press (see [`Self::keys`]).
+    pub fn takes(&self, e: &egui::Event) -> bool {
+        let egui::Event::Key { key, pressed: true, modifiers, .. } = e else { return false };
+        self.start.is_some()
+            && modifiers.is_none()
+            && match key {
+                Key::Escape => true,
+                Key::ArrowDown | Key::ArrowUp | Key::Enter | Key::Tab => !self.items.is_empty(),
+                _ => false,
+            }
+    }
+
     fn pick(&mut self, i: usize) -> Option<Pick> {
         let start = self.start?;
         let item = self.items.get(i)?;

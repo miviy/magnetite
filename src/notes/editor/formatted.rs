@@ -193,7 +193,7 @@ fn broken_chars(text: &str, attrs: &[Attr], broken: &dyn Fn(&Link, &str) -> bool
             continue;
         };
         let mut j = i + 1;
-        while j < attrs.len() && attrs[j].link == attrs[i].link {
+        while j < attrs.len() && attrs[j].same_link(&attrs[i]) {
             j += 1;
         }
         if matches!(link, Link::Wiki(_) | Link::Url(_)) {
@@ -398,6 +398,9 @@ struct FieldGeo {
     look: Look,
     /// Where a click places the caret in it.
     hit: Rect,
+    /// Find's matches in it (visible characters; whether each is the
+    /// current one).
+    hits: Vec<(Range<usize>, bool)>,
 }
 
 enum Marker {
@@ -709,7 +712,7 @@ impl Formatted {
                     Geo {
                         top: y,
                         height,
-                        fields: vec![FieldGeo { key, text: vec2(x, above + pad), wrap, galley, look, hit }],
+                        fields: vec![FieldGeo { key, text: vec2(x, above + pad), wrap, galley, look, hit, hits }],
                         deco: Deco::Line { marker, indent, marker_w, quote: s.list == Some(List::Quote) },
                     }
                 }
@@ -739,17 +742,20 @@ impl Formatted {
                         for c in 0..cols {
                             let key = FieldKey { block: i, row: r, col: c };
                             let look = Look { kind: Block::Plain, strong: r == 0, mono: false };
-                            let wrap = (widths[c] - 2.0 * CELL_PAD.x).max(MIN_WRAP);
+                            // Text stays inside its column, however narrow.
+                            let pad = CELL_PAD.x.min(widths[c] * 0.15);
+                            let wrap = (widths[c] - 2.0 * pad).max(1.0);
                             let hits = self.field_hits(key, hits);
                             let galley = self.field_galley(ui, style, key, look, wrap, &hits, marks);
                             row_h = row_h.max(galley.size().y + 2.0 * CELL_PAD.y);
                             fields.push(FieldGeo {
                                 key,
-                                text: vec2(xs[c] + CELL_PAD.x, row_top + CELL_PAD.y),
+                                text: vec2(xs[c] + pad, row_top + CELL_PAD.y),
                                 wrap,
                                 galley,
                                 look,
                                 hit: Rect::NOTHING,
+                                hits,
                             });
                         }
                         for (c, f) in fields[start..].iter_mut().enumerate() {
@@ -784,6 +790,7 @@ impl Formatted {
                             galley,
                             look,
                             hit: frame,
+                            hits,
                         }],
                         deco: Deco::Code { frame, lang },
                     }
@@ -1058,7 +1065,7 @@ impl Formatted {
             Some(_) => return,
             None => (Link::Wiki(None), inner),
         };
-        let attr = Attr { marks: c.attr[open].marks, link: Some(Rc::new(link)) };
+        let attr = Attr::new_link(c.attr[open].marks, link);
         let n = label.chars().count();
         let change = rich::edit(&self.doc, key, open..caret, &label, &attr);
         self.apply(cx, change.text, Caret::Field(key, open + n), EditKind::Other);
@@ -1081,7 +1088,7 @@ impl Formatted {
             end += 2;
         }
         let marks = c.attr.get(start).map_or(0, |a| a.marks & !rich::CODE);
-        let attr = Attr { marks, link: Some(Rc::new(Link::Wiki(None))) };
+        let attr = Attr::new_link(marks, Link::Wiki(None));
         let change = rich::edit(&self.doc, key, start..end, &pick.insert, &attr);
         let caret = start + pick.insert.chars().count();
         self.apply(cx, change.text, Caret::Field(key, caret), EditKind::Other);
@@ -1099,7 +1106,7 @@ impl Formatted {
         };
         if self.links_field != Some(key) {
             // A list opened in another line or cell doesn't follow the caret here.
-            popup.close();
+            popup.reset();
             self.links_field = Some(key);
         }
         let in_code = self.sel.range.end.checked_sub(1).and_then(|i| self.content.attr.get(i)).is_some_and(|a| a.has(rich::CODE));
@@ -1210,9 +1217,9 @@ fn link_for(target: &str, label: &str) -> Link {
     let t = target.trim();
     let lower = t.to_ascii_lowercase();
     if lower.contains("://") || lower.starts_with("mailto:") {
-        Link::Url(t.replace(' ', "%20").replace('(', "%28").replace(')', "%29"))
+        Link::Url(commands::link_dest(t))
     } else if lower.starts_with("www.") {
-        Link::Url(format!("https://{}", t.replace(' ', "%20")))
+        Link::Url(format!("https://{}", commands::link_dest(t)))
     } else {
         let t = t.trim_start_matches("[[").trim_end_matches("]]").replace(['|', '[', ']'], "");
         if t == label {
@@ -1250,10 +1257,17 @@ impl Formatted {
     /// still waiting, with its index. The next command and everything after
     /// it wait for the next frame; plain typing after this one stays, and
     /// goes to whichever field holds the caret once the command has run.
-    fn pick(&mut self, ui: &egui::Ui, keymap: &Keymap, active: Active) -> Option<(usize, Event, Option<Shortcut>)> {
+    fn pick(
+        &mut self,
+        ui: &egui::Ui,
+        keymap: &Keymap,
+        active: Active,
+        suggestions: &suggest::LinkPopup,
+    ) -> Option<(usize, Event, Option<Shortcut>)> {
         let field = matches!(self.sel.focus, Focus::Field(_));
         let deferred = &mut self.deferred;
-        let is_command = |e: &Event| special(e, field) || editor_shortcut(keymap, e, active).is_some();
+        let is_command =
+            |e: &Event| special(e, field) || suggestions.takes(e) || editor_shortcut(keymap, e, active).is_some();
         let picked = ui.input_mut(|input| {
             if !deferred.is_empty() {
                 input.events.splice(0..0, deferred.drain(..));
@@ -1655,7 +1669,7 @@ impl Formatted {
                     self.apply(cx, c.text, c.caret, EditKind::Other);
                 } else if !range.is_empty() && commands::is_web_url(url) {
                     // A web address pasted over selected text links it.
-                    let c = rich::set_link(&self.doc, key, range.clone(), Some(Link::Url(url.to_owned())), "");
+                    let c = rich::set_link(&self.doc, key, range.clone(), Some(Link::Url(commands::link_dest(url))), "");
                     self.apply_sel(cx, c.text, Sel::field(key, range), EditKind::Other);
                 } else {
                     let c = rich::paste(&self.doc, key, range, pasted);
@@ -2227,14 +2241,15 @@ impl Formatted {
                     let content = &self.content;
                     let pending = self.pending.as_ref();
                     let broken = cx.marks.broken;
+                    let field_hits = &f.hits;
                     let mut layouter = |ui: &egui::Ui, buf: &dyn egui::TextBuffer, wrap: f32| {
                         let text = buf.as_str();
-                        let attrs: Cow<'_, [Attr]> = if text == content.text {
-                            Cow::Borrowed(&content.attr)
-                        } else {
-                            Cow::Owned(provisional(content, text, pending))
-                        };
-                        ui.fonts_mut(|fonts| fonts.layout_job(field_job(text, &attrs, look, style, wrap, &[], broken)))
+                        // Find's matches stay marked until the text changes.
+                        let same = text == content.text;
+                        let attrs: Cow<'_, [Attr]> =
+                            if same { Cow::Borrowed(&content.attr) } else { Cow::Owned(provisional(content, text, pending)) };
+                        let hits = if same { field_hits.as_slice() } else { &[] };
+                        ui.fonts_mut(|fonts| fonts.layout_job(field_job(text, &attrs, look, style, wrap, hits, broken)))
                     };
                     let base_font = format_for(style, look, &Attr::default()).font_id;
                     let te_rect = Rect::from_min_size(pos, vec2(f.wrap, f.galley.size().y.max(1.0)));
@@ -2652,17 +2667,22 @@ pub(super) fn show(
             let before = f.sel.range.clone();
             f.commit(&mut cx, before);
         }
-        // The open suggestions take Up, Down, Enter, Tab and Escape.
-        if let Some(pick) = ed.links.keys(ui) {
-            f.insert_pick(&mut cx, pick);
-        }
-        if let Some((at, event, shortcut)) = f.pick(ui, keymap, active) {
-            match shortcut.and_then(toolbar::for_shortcut) {
-                Some(a) => action = action.or(Some(a)),
-                None => {
-                    if !f.handle(&event, &mut cx) {
-                        // The TextEdit's own key: back where it was.
-                        ui.input_mut(|i| i.events.insert(at.min(i.events.len()), event));
+        if let Some((at, event, shortcut)) = f.pick(ui, keymap, active, &ed.links) {
+            if ed.links.takes(&event) {
+                // The open suggestions take Up, Down, Enter, Tab and Escape,
+                // once what was typed before the key is in the query.
+                ui.input_mut(|i| i.events.insert(at.min(i.events.len()), event));
+                if let Some(pick) = ed.links.keys(ui) {
+                    f.insert_pick(&mut cx, pick);
+                }
+            } else {
+                match shortcut.and_then(toolbar::for_shortcut) {
+                    Some(a) => action = action.or(Some(a)),
+                    None => {
+                        if !f.handle(&event, &mut cx) {
+                            // The TextEdit's own key: back where it was.
+                            ui.input_mut(|i| i.events.insert(at.min(i.events.len()), event));
+                        }
                     }
                 }
             }
@@ -3177,6 +3197,57 @@ mod tests {
     }
 
     #[test]
+    fn find_keeps_marking_matches_in_the_line_being_edited() {
+        let mut h = H::new("buy milk\nand more milk");
+        h.key(Modifiers::COMMAND, Key::F);
+        h.frame(vec![Event::Text("milk".into())]);
+        h.frame(Vec::new());
+        assert_eq!(h.ed.find.hits().len(), 2);
+        // Click into the second line: its live text field shows the match too.
+        h.click_end(FieldKey::body(1));
+        h.frame(Vec::new());
+        assert_eq!(h.f().sel.focus, Focus::Field(FieldKey::body(1)));
+        let marked = |h: &H, start: &str| {
+            fn find(shape: &egui::Shape, start: &str) -> Option<bool> {
+                match shape {
+                    egui::Shape::Text(t) if t.galley.text().starts_with(start) => {
+                        Some(t.galley.job.sections.iter().any(|s| s.format.background != Color32::TRANSPARENT))
+                    }
+                    egui::Shape::Vec(v) => v.iter().find_map(|s| find(s, start)),
+                    _ => None,
+                }
+            }
+            h.shapes.iter().find_map(|c| find(&c.shape, start)).unwrap_or(false)
+        };
+        assert!(marked(&h, "and more"), "the line with the caret");
+        assert!(marked(&h, "buy"), "another line");
+    }
+
+    #[test]
+    fn text_stays_inside_its_column_in_a_table_too_wide_for_the_page() {
+        let cols = 40;
+        let row = |c: &str| format!("|{}", format!(" {c} |").repeat(cols));
+        let text = format!("{}\n{}\n{}\nend", row("h"), row("---"), row("x"));
+        let mut h = H::new(&text);
+        h.frame(Vec::new());
+        let g = &h.f().geo[0];
+        let Deco::Table { cols: xs, .. } = &g.deco else { panic!("a table") };
+        for f in &g.fields {
+            let (left, right) = (xs[f.key.col], xs[f.key.col + 1]);
+            assert!(f.text.x >= left && f.text.x + f.wrap <= right + 0.01, "column {}: {left}..{right}, text {} + {}", f.key.col, f.text.x, f.wrap);
+        }
+    }
+
+    #[test]
+    fn a_web_address_pasted_over_text_links_it_even_with_parentheses() {
+        let mut h = H::new("the syllabus");
+        h.ed.rich.set_sel(Sel::field(FieldKey::body(0), 4..12));
+        h.frame(vec![Event::Paste("https://example.com/a(b".into())]);
+        h.frame(Vec::new());
+        assert_eq!(h.note.text, "the [syllabus](https://example.com/a%28b)");
+    }
+
+    #[test]
     fn a_real_class_note_round_trips_through_formatted_editing() {
         let mut h = H::new(NOTE);
         // Edit the existing Nucleus cell and the first paragraph.
@@ -3290,6 +3361,38 @@ mod tests {
         // The unfinished brackets stay text (an open `[[` needs no escaping).
         assert!(h.note.text.ends_with("[[Optics]] [[we"), "{}", h.note.text);
         assert!(h.f().doc.rich(FieldKey::body(0)).content.text.ends_with("Optics [[we"));
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_suggestion_is_chosen_with_what_was_typed_before_the_key() {
+        let mut h = H::new("");
+        let root = h.with_notes("pick-order", &[("Math/Vectors.md", ""), ("Math/Vexed.md", "")]);
+        h.typed("See [[ve");
+        assert!(h.ed.links.start().is_some());
+        // A letter and Enter in the same frame: the letter reaches the
+        // query first, so Enter picks the note the whole name asks for.
+        h.frame(vec![Event::Text("x".into()), press(Key::Enter, Modifiers::NONE)]);
+        for _ in 0..3 {
+            h.frame(Vec::new());
+        }
+        assert_eq!(h.note.text, "See [[Vexed]]");
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn escape_closes_suggestions_only_for_the_line_it_was_pressed_in() {
+        let mut h = H::new("\n[[ma");
+        let root = h.with_notes("escape-scope", &[("Math/Vectors.md", "")]);
+        h.click_end(FieldKey::body(0));
+        h.typed("[[ve");
+        assert!(h.ed.links.start().is_some());
+        h.key(Modifiers::NONE, Key::Escape);
+        assert!(h.ed.links.start().is_none());
+        // Another line, the caret at the same place in it.
+        h.click_end(FieldKey::body(1));
+        h.typed("t");
+        assert_eq!(h.ed.links.start(), Some(2), "typing after [[ in another line suggests again");
         std::fs::remove_dir_all(root).unwrap();
     }
 
