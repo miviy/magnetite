@@ -307,7 +307,8 @@ decoding, textures) and `view` (layout and drawing in the editor and reading vie
   links. Web and `data:` images are shown as links, never fetched.
 * **Find it** searches the notes first and goes on to Downloads, Desktop, Pictures and Documents
   only for a name the notes don't have: macOS asks the user before an app first reads those
-  folders, and the search waits on that question.
+  folders, and the search waits on that question. One search runs at a time; paths asked for
+  meanwhile wait in `ImageCache::found` and are searched for together next (`next_search`).
 
 ## Links between notes
 

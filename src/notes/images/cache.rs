@@ -137,6 +137,8 @@ pub struct ImageCache {
     search: Option<Receiver<HashMap<String, Vec<PathBuf>>>>,
     /// Names searched for by the running search.
     searching: HashSet<String>,
+    /// Where to search next, for paths asked for while a search ran.
+    next_search: Option<(egui::Context, PathBuf)>,
 }
 
 impl ImageCache {
@@ -244,33 +246,45 @@ impl ImageCache {
 
     /// Look for files named like the missing `path` in the notes folder or,
     /// if none is there, the usual places pictures come from. Searches run
-    /// one at a time.
+    /// one at a time: paths asked for meanwhile wait, and are all searched
+    /// for together once the running search ends.
     pub fn find(&mut self, ctx: &egui::Context, path: &Path, root: &Path) -> Found {
         if let Some(f) = self.found.get(path) {
             return f.clone();
         }
         let Some(name) = search_key(path) else { return Found::default() };
-        if self.search.is_some() {
-            // Asked for again when the running search ends.
-            return Found { searching: true, candidates: Vec::new() };
-        }
-        let mut names: HashSet<String> = HashSet::new();
-        names.insert(name);
-        self.searching = names.clone();
+        let searching = match self.search {
+            // Found by the running search if it looks for the same name,
+            // or else by the next.
+            Some(_) => {
+                if !self.searching.contains(&name) {
+                    self.next_search = Some((ctx.clone(), root.to_path_buf()));
+                }
+                true
+            }
+            None => self.start_search(ctx, root, HashSet::from([name])),
+        };
+        let found = Found { searching, candidates: Vec::new() };
+        self.found.insert(path.to_path_buf(), found.clone());
+        found
+    }
+
+    /// Search for files named one of `names` on a thread of its own.
+    /// Returns whether the search started.
+    fn start_search(&mut self, ctx: &egui::Context, root: &Path, names: HashSet<String>) -> bool {
         let (tx, rx) = mpsc::channel();
         let roots = search_roots(root);
         let ctx = ctx.clone();
+        let wanted = names.clone();
         let spawned = std::thread::Builder::new().name("magnetite-find-image".into()).spawn(move || {
-            let _ = tx.send(search(&roots, &names));
+            let _ = tx.send(search(&roots, &wanted));
             ctx.request_repaint();
         });
         if spawned.is_ok() {
             self.search = Some(rx);
-            self.found.insert(path.to_path_buf(), Found { searching: true, candidates: Vec::new() });
-        } else {
-            self.found.insert(path.to_path_buf(), Found::default());
+            self.searching = names;
         }
-        Found { searching: spawned.is_ok(), candidates: Vec::new() }
+        spawned.is_ok()
     }
 
     /// What a search for the missing `path` found, if one was asked for.
@@ -430,13 +444,22 @@ impl ImageCache {
                 return true;
             }
             let Some(name) = search_key(path) else { return false };
-            if !names.contains(&name) {
-                return false;
+            if names.contains(&name) {
+                f.searching = false;
+                f.candidates = result.get(&name).cloned().unwrap_or_default();
             }
-            f.searching = false;
-            f.candidates = result.get(&name).cloned().unwrap_or_default();
             true
         });
+        // Paths asked for while it ran: one search for all of them.
+        let waiting: HashSet<String> = self.found.iter().filter(|(_, f)| f.searching).filter_map(|(path, _)| search_key(path)).collect();
+        let next = self.next_search.take();
+        if waiting.is_empty() {
+            return;
+        }
+        if !next.is_some_and(|(ctx, root)| self.start_search(&ctx, &root, waiting)) {
+            // No search could start: nothing was found for them.
+            self.found.values_mut().for_each(|f| f.searching = false);
+        }
     }
 }
 
@@ -953,6 +976,35 @@ mod tests {
         image::RgbaImage::from_pixel(1, 1000, image::Rgba([1, 2, 3, 255])).save(dir.join("thin.png")).unwrap();
         let texture = decode_texture(&egui::Context::default(), &dir.join("thin.png"), [256, 256]).unwrap();
         assert_eq!(texture.size(), [1, 256]);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_search_asked_for_while_another_runs_runs_next() {
+        let dir = std::env::temp_dir().join(format!("magnetite-image-search-queue-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("Bio")).unwrap();
+        for name in ["first.png", "second.png", "third.png"] {
+            fs::write(dir.join("Bio").join(name), "x").unwrap();
+        }
+        let ctx = egui::Context::default();
+        let mut cache = ImageCache::default();
+        let gone = |name: &str| dir.join("Old").join(name);
+        assert!(cache.find(&ctx, &gone("first.png"), &dir).searching);
+        // Both clicked while the first search runs: they wait, then are
+        // searched for together.
+        assert!(cache.find(&ctx, &gone("second.png"), &dir).searching);
+        assert!(cache.find(&ctx, &gone("third.png"), &dir).searching);
+        assert!(cache.found(&gone("second.png")).is_some_and(|f| f.searching), "the card shows the search");
+        let start = Instant::now();
+        while cache.found.values().any(|f| f.searching) {
+            assert!(start.elapsed() < Duration::from_secs(10), "the searches finish");
+            std::thread::sleep(Duration::from_millis(5));
+            cache.begin_frame();
+        }
+        for name in ["first.png", "second.png", "third.png"] {
+            assert_eq!(cache.found(&gone(name)).unwrap().candidates, [dir.join("Bio").join(name)], "{name}");
+        }
         fs::remove_dir_all(dir).unwrap();
     }
 
