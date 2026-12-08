@@ -11,8 +11,9 @@ Magnetite is a memory-frugal productivity app in Rust built on **eframe/egui 0.3
   `ctx.request_repaint_after(d)`; never call `request_repaint()` every frame.
 * **No new dependencies** unless absolutely unavoidable (ask the integrator first). Current deps:
   `eframe` (glow, default_fonts, wayland, x11), `serde`, `serde_json`, and `chrono`. The editor uses
-  `icu_normalizer` and `unicode-segmentation` for Unicode text. On macOS, `objc2` and
-  `objc2-app-kit` connect the Quit menu item to the window’s save-on-close handling.
+  `icu_normalizer` and `unicode-segmentation` for Unicode text, and `image` (PNG, JPEG, GIF, WebP
+  and BMP decoders only; eframe already builds it for the clipboard) for pictures in notes. On macOS, `objc2`
+  and `objc2-app-kit` connect the Quit menu item to the window’s save-on-close handling.
 * **Correctness first.** No panics on user data: no `unwrap()` on anything derived from user input
   or files, careful char vs byte indexing (text is UTF-8; egui cursors are *char* indices).
 * Polished UX: consistent spacing, hover tooltips, keyboard support, empty states.
@@ -216,6 +217,73 @@ so the newest state is the note or task itself.
   `st.save_tasks()`, never `st.storage.save_tasks` directly, or edits skip the history.
 * The UI lives in `notes/ui/history.rs` (replaces the editor while open) and the History section
   of `views/detail.rs`.
+
+## Formatted note editing
+
+`settings.editor_markdown == false` (the default) edits notes formatted; `true` is the Markdown
+source editor. The Markdown text stays the only document either way. Only documents whose editing
+format is Markdown (`.md`, and `.txt` with "Markdown in plain text") are edited formatted; plain
+text, LaTeX and code always use the source editor, and the "Edit Markdown source" menu item shows
+only for Markdown. In formatted mode the toolbar's commands act on what the reader sees: a change
+of case keeps each character's styles (`rich::set_text`) when the number of characters stays the
+same; one that changes it (`ß` to `SS`) is typed over the word in the style of its first
+character. Sort orders the neighbouring lines
+of the same kind by their visible text, keeping checkboxes with their items and a numbered list's
+numbers in place.
+
+* `markdown/rich.rs` is the model: `Doc::parse` splits the note into blocks (one per line, plus
+  tables, fenced code, lines of pictures and rules) whose fields hold visible text with
+  per-character styles and source spans. Every edit (`edit`, `split`, `table_op`, …) returns new
+  Markdown that changes only the affected source, so text the editor didn't touch is kept byte for
+  byte. Edits to the text of a line or cell try the user's own Markdown first and keep a candidate
+  only if parsing it again gives the wanted text and styles. When no candidate can hold the
+  styles (inline code can't start with a backtick: the reader takes a code span exactly as
+  written), a change of style leaves the field as it was, and typing writes the typed text plain
+  with the rest of the field as it was, then also the code or link run the edit touches, one side
+  before both (a deletion that leaves code ending with a backtick next to a picture loosens the
+  code, not the picture); failing that, the first way that shows the wanted text and keeps the
+  note's structure wins, so a line never turns into a code fence and a cell never splits. A paste
+  into a cell that would split it (a pipe after a backslash in code) is typed as text instead. Row
+  and column changes (`table_op`) and code fields are written directly; a code block's fences get
+  longer when its new code has a line that would close it (`Doc::keep_fenced`). `Attr::link_at`
+  tells links apart, so two side by side (`[[Alpha]][[Beta]]`) stay two.
+* `editor/formatted.rs` draws it. Every block is laid out each frame from a cache keyed by its
+  content, so heights are exact; only visible blocks, and a table's visible cells, are painted. A
+  table stores geometry only for the cells its rows hold (`Geo::field` places a cell a short row
+  leaves out from the grid), so a long header over short rows costs what its text does. Only the
+  caret's field is a live `TextEdit`, sharing its egui `Id` with the painted text so a press
+  starts a drag selection; a cell's text is clipped to its cell.
+  At most one command key is handled per frame and keys behind it wait for the next frame, so
+  fast typing never runs out of order; a mode switch waits until those are written in the mode
+  they were typed in. Input-method text is left to the `TextEdit` until it is committed. Undo is
+  the editor's own history of text splices (500 steps / 8 MB); switching modes or a change from
+  outside starts it over, except changes it records (`changed_outside`: picture drops and menus,
+  a box ticked in reading view).
+* Pictures come from `notes/images`, as in the source editor and reading view (see "Images in
+  notes" below). A plain line of nothing but images (`rich::pictures_line`) is a block of
+  pictures; images in a line or table are drawn under it (`Formatted::place_pictures`), lined up
+  with a list item's text, and every block's height includes them. They are `view::draw` tiles,
+  with the same cards, menus and Settings; shown as links (or for a web address), a line of
+  pictures shows labels instead. Cmd+click on an image's text opens its file. Picture menus,
+  finished drops and relinks change the text as steps of formatted undo (`apply_change` →
+  `Formatted::changed_outside`); drops wait while typed text is unwritten.
+* Find in formatted mode searches the text the reader sees, field by field
+  (`rich::visible_matches`): markup, escapes and link addresses never match, and words split by
+  markup do. Replace All works by field and visible position (`rich::replace_visible`), a line
+  or table row at a time. Each part first gets every match replaced at once where it is written
+  (`replace_plainly`) and is read again once; that is kept only if every field shows what typing
+  over each match shows and each line passes typing's own line test (`line_reads_as`). Otherwise
+  the part's matches go through `edit` one by one, last first, reading the part again after each,
+  which is slower on a long line. A field is read once for all its matches (`Field`), so on the
+  one-pass path thousands of matches in one long line take milliseconds. The edits are reported
+  on the text as it was so drop marks follow: one per match on the one-pass path; one by one, a
+  match's edit is its own source where nothing around it changed, a grown code fence is an edit of
+  its own, edits that overlap merge, and a replacement that puts back the same text is no edit.
+* Links between notes work the same in both modes: `[[` suggestions follow the caret's field
+  (`LinkPopup::track_field`, with the note's full text for context), broken links are drawn red
+  (the galley cache key includes `LinkIndex::generation` only for fields containing `[`), and a
+  typed `[[name]]` or `[[name|text]]` becomes a link as its own undo step. Notebook paper rules
+  come from the laid-out rows, table row bottoms and block bottoms.
 
 ## Images in notes
 

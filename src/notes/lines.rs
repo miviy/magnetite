@@ -232,7 +232,7 @@ impl Case {
         }
     }
 
-    fn apply(self, s: &str) -> String {
+    pub(crate) fn apply(self, s: &str) -> String {
         match self {
             Case::Upper => s.to_uppercase(),
             Case::Lower => s.to_lowercase(),

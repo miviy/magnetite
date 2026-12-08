@@ -1,7 +1,10 @@
 //! The edit and reading surfaces share a single buffer: the document's text
 //! exactly as it is on disk. Its format decides the markup shown, the tools
-//! and what Enter, Tab, pasting and clicking do.
+//! and what Enter, Tab, pasting and clicking do. Markdown is written either
+//! formatted (the note edited as it reads, see [`formatted`]) or as its
+//! source in one text field, like every other format.
 mod find;
+mod formatted;
 mod suggest;
 mod toolbar;
 
@@ -76,6 +79,10 @@ pub struct EditorState {
     /// a rename keeps the position. The scroll areas keep stable ids, so
     /// opening notes does not accumulate scroll state.
     reset_scroll: [bool; 2],
+    /// Formatted editing's own state.
+    rich: formatted::Formatted,
+    /// Whether the last frame wrote in formatted mode.
+    formatted_mode: Option<bool>,
     /// Decoded images, kept across notes (each image is dropped when it
     /// hasn't been drawn for a while).
     images: ImageCache,
@@ -400,13 +407,19 @@ pub(super) fn is_reading(ed: &EditorState) -> bool {
     ed.reading && ed.format.reading_view()
 }
 
+/// Nothing typed into formatted editing is waiting to be written. Only asked
+/// while it is the writing mode: in source editing it never runs to catch up.
+fn formatted_idle(ed: &EditorState) -> bool {
+    ed.formatted_mode != Some(true) || ed.rich.idle()
+}
+
 pub(super) fn toggle_mode(ed: &mut EditorState) {
     // Reading mode has no text field to finish an IME composition in: wait
     // until the composition is committed or cancelled.
     if ed.composing || !ed.format.reading_view() {
         return;
     }
-    if !ed.deferred_input.is_empty() {
+    if !ed.deferred_input.is_empty() || !formatted_idle(ed) {
         // Apply queued typing first; `show` switches modes afterwards.
         ed.toggle_after_input = true;
         return;
@@ -699,8 +712,15 @@ fn apply_change(ctx: &egui::Context, id: Id, note: &mut OpenNote, ed: &mut Edito
     }
     let edits = [change.as_edit()];
     let selection = links::shift_char_index(&note.text, &edits, ed.selection.start)..links::shift_char_index(&note.text, &edits, ed.selection.end);
-    checkpoint(ctx, id, &note.text, &ed.selection);
-    note.text.replace_range(change.range.clone(), &change.text);
+    if ed.formatted_mode == Some(true) {
+        // Formatted editing keeps its own history: the change is a step of it.
+        let old = note.text.clone();
+        note.text.replace_range(change.range.clone(), &change.text);
+        ed.rich.changed_outside(&old, &note.text, selection.clone(), ctx.input(|i| i.time));
+    } else {
+        checkpoint(ctx, id, &note.text, &ed.selection);
+        note.text.replace_range(change.range.clone(), &change.text);
+    }
     ed.selection = selection;
     true
 }
@@ -758,6 +778,40 @@ pub fn show(
     sync(ed, note, settings);
     let format = ed.format;
     let markdown = format == Format::Markdown;
+    // Only Markdown is edited formatted; other formats show their source.
+    let wanted = markdown && !settings.editor_markdown;
+    // Typing still queued in the mode being left is written there first:
+    // its Enter or Tab means something else in the other editor. (Each
+    // frame runs at least one queued command, and an editor without focus
+    // drops its queue, so this ends.)
+    let queued = match ed.formatted_mode {
+        Some(true) => ed.rich.queued(),
+        Some(false) => !ed.deferred_input.is_empty(),
+        None => false,
+    };
+    let formatted = match ed.formatted_mode {
+        Some(was) if was != wanted && markdown && queued && !ed.composing && !is_reading(ed) => {
+            ui.ctx().request_repaint();
+            was
+        }
+        _ => wanted,
+    };
+    if ed.formatted_mode != Some(formatted) {
+        // Input the formatted editor hasn't written (an unfinished input
+        // method composition) is dropped, never written in a later frame.
+        ed.rich.reset_history();
+        if ed.formatted_mode.is_some() && !ed.composing {
+            // Switching modes keeps the text and the caret's place in it; the
+            // two undo histories start over, since neither knows the other's
+            // edits.
+            ed.reset_widget = true;
+            ed.deferred_input.clear();
+            ed.jump = Some(ed.selection.start);
+            ed.focus_body = ed.focused;
+            ed.layout = None;
+        }
+        ed.formatted_mode = Some(formatted);
+    }
     if ed.reset_widget {
         // A single slot also releases the previous note's undo data. An undo
         // after switching or externally reloading can never restore another note.
@@ -768,7 +822,11 @@ pub fn show(
     // Last frame's typing: the caret it left says where it went.
     ed.marks.follow_near(&note.text, commands::byte_at(&note.text, ed.selection.end));
     let area = ui.available_rect_before_wrap();
-    let body_focused = ui.memory(|m| m.has_focus(id));
+    let body_focused = if formatted { ed.focused && !is_reading(ed) } else { ui.memory(|m| m.has_focus(id)) };
+    if formatted && body_focused {
+        // Typing queued last frame comes first, as in source editing.
+        ed.rich.replay(ui);
+    }
     // Whether the editor's own shortcuts apply follows this frame's focus.
     let active = Active {
         editor: active.note && body_focused && !is_reading(ed),
@@ -786,9 +844,10 @@ pub fn show(
         && ui.input(|i| i.raw.hovered_files.iter().any(|f| f.path.as_deref().is_none_or(|p| !is_calendar_file(p))));
     let mut scroll_to = ed.jump.take();
     // Finished drops and relinks, in the order they arrived. Never into
-    // provisional IME text: they wait for the composition to end, and for
-    // the text to be Markdown again if it stopped being.
-    if !ed.composing && format == Format::Markdown && (!ed.inserts.is_empty() || !ed.relinks.is_empty()) {
+    // provisional IME text or under typing not yet written: they wait for
+    // it, and for the text to be Markdown again if it stopped being.
+    let ready = !ed.composing && (!formatted || ed.rich.idle());
+    if ready && format == Format::Markdown && (!ed.inserts.is_empty() || !ed.relinks.is_empty()) {
         for (markup, mark) in std::mem::take(&mut ed.inserts) {
             let caret = commands::byte_at(&note.text, ed.selection.end);
             // Where it was dropped, which typing since may have moved (where
@@ -863,7 +922,7 @@ pub fn show(
         ed.find.open = false;
         ed.focus_body = true;
     }
-    if body_focused && !is_reading(ed) {
+    if body_focused && !is_reading(ed) && !formatted {
         order_editor_input(ui, &mut ed.deferred_input, keymap);
     }
     // A rename queued behind an edit is replayed through order_editor_input
@@ -871,6 +930,15 @@ pub fn show(
     if ui.input_mut(|i| keymap.take(i, active, |a| a == Shortcut::RenameNote)).is_some() {
         ed.rename_after_input = true;
     }
+    if formatted && !is_reading(ed) {
+        let caret = formatted::show(ui, note, ed, root, settings, keymap, active, palette_open, links, scroll_to, &mut output);
+        if dragging_files {
+            view::drop_overlay(ui, area, caret, crate::theme::accent(settings));
+        }
+        finish(ui, note, ed, &mut output);
+        return output;
+    }
+    ed.find.visible_only = false;
     let style = Style::from_ui(ui, settings);
     if !is_reading(ed) {
         // A toolbar command never applies to provisional IME text.
@@ -997,6 +1065,12 @@ pub fn show(
         }
         if std::mem::take(&mut ed.focus_body) {
             ui.memory_mut(|m| m.request_focus(id));
+            // egui takes keyboard focus from every widget a click misses in
+            // the frame it lands (a toolbar button's), so ask again next frame.
+            if ui.input(|i| i.pointer.any_click()) {
+                ed.focus_body = true;
+                ui.ctx().request_repaint();
+            }
         }
     }
 
@@ -1067,8 +1141,18 @@ pub fn show(
                     let r = markdown::render(ui, &note.text, style, scroll_to.or(rescroll), ruled, &broken, Some(&mut pics));
                     requests.append(&mut pics.out);
                     if let Some(line) = r.toggle_task {
-                        checkpoint(ui.ctx(), id, &note.text, &ed.selection);
-                        output.changed |= commands::toggle_task(&mut note.text, line);
+                        // Formatted editing keeps its own history: the tick is
+                        // a step of it, as one made there is.
+                        let old = (ed.formatted_mode == Some(true)).then(|| note.text.clone());
+                        if old.is_none() {
+                            checkpoint(ui.ctx(), id, &note.text, &ed.selection);
+                        }
+                        if commands::toggle_task(&mut note.text, line) {
+                            output.changed = true;
+                            if let Some(old) = old {
+                                ed.rich.changed_outside(&old, &note.text, ed.selection.clone(), ui.input(|i| i.time));
+                            }
+                        }
                     }
                     output.open_link = r.link;
                     return;
@@ -1228,25 +1312,34 @@ pub fn show(
             other => output.images.push(mark_image_request(ed, note, other)),
         }
     }
+    finish(ui, note, ed, &mut output);
+    output
+}
+
+/// What every frame of the editor ends with, in either writing mode.
+fn finish(ui: &egui::Ui, note: &mut OpenNote, ed: &mut EditorState, output: &mut EditorOutput) {
     // Provisional composition text is not an edit to save yet: keep pushing
     // the idle autosave out until the composition is committed or cancelled.
     if output.changed || (ed.composing && note.last_edit.is_some()) {
         note.last_edit = Some(Instant::now());
     }
-    if ed.toggle_after_input && ed.deferred_input.is_empty() && !ed.composing {
+    let idle = ed.deferred_input.is_empty() && formatted_idle(ed) && !ed.composing;
+    if ed.toggle_after_input && idle {
         ed.toggle_after_input = false;
         toggle_mode(ed);
         ui.ctx().request_repaint();
     }
-    if ed.deferred_input.is_empty() && !ed.composing {
+    if idle {
         output.rename = std::mem::take(&mut ed.rename_after_input);
     }
-    output
 }
 
 /// Sizes of the images laid out in the editor this frame, in order.
 #[cfg(test)]
 pub(crate) fn placed_image_sizes(ed: &EditorState) -> Vec<egui::Vec2> {
+    if ed.formatted_mode == Some(true) {
+        return ed.rich.placed_picture_sizes();
+    }
     let Some(c) = ed.layout.as_ref() else { return Vec::new() };
     c.gaps.as_ref().map(|g| g.placed.iter().map(|p| p.rect.size()).collect()).unwrap_or_default()
 }
@@ -1375,7 +1468,9 @@ mod tests {
                     checkpoint: None,
                 },
                 editor: EditorState::default(),
-                settings: Settings::default(),
+                // These tests cover Markdown source editing; formatted
+                // editing has its own in `formatted`.
+                settings: Settings { editor_markdown: true, ..Settings::default() },
                 keymap: Keymap::default(),
                 out: EditorOutput::default(),
                 left: Vec::new(),

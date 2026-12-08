@@ -72,6 +72,26 @@ impl LinkPopup {
         self.rect = None;
     }
 
+    /// Start over for another line or cell: an Escape and a caret seen in
+    /// the last one don't apply to it.
+    pub fn reset(&mut self) {
+        self.close();
+        self.dismissed = None;
+        self.seen = 0..0;
+    }
+
+    /// Whether the open list takes this key press (see [`Self::keys`]).
+    pub fn takes(&self, e: &egui::Event) -> bool {
+        let egui::Event::Key { key, pressed: true, modifiers, .. } = e else { return false };
+        self.start.is_some()
+            && modifiers.is_none()
+            && match key {
+                Key::Escape => true,
+                Key::ArrowDown | Key::ArrowUp | Key::Enter | Key::Tab => !self.items.is_empty(),
+                _ => false,
+            }
+    }
+
     fn pick(&mut self, i: usize) -> Option<Pick> {
         let start = self.start?;
         let item = self.items.get(i)?;
@@ -118,13 +138,36 @@ impl LinkPopup {
     /// Follow the caret after the text took this frame's input: open on
     /// typing after `[[`, follow the typed text, close when the caret leaves.
     pub fn track(&mut self, text: &str, selection: &std::ops::Range<usize>, typed: bool, links: Links, cur_rel: &str, rows: usize) {
+        self.follow(text, text, true, selection, typed, links, cur_rel, rows);
+    }
+
+    /// [`Self::track`] for formatted editing: `field` is the visible text of
+    /// the line or cell holding the caret (`selection` is in it), `note` the
+    /// whole note, for its own headings.
+    #[allow(clippy::too_many_arguments)]
+    pub fn track_field(&mut self, field: &str, note: &str, selection: &std::ops::Range<usize>, typed: bool, links: Links, cur_rel: &str, rows: usize) {
+        self.follow(field, note, false, selection, typed, links, cur_rel, rows);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn follow(
+        &mut self,
+        text: &str,
+        note: &str,
+        source: bool,
+        selection: &std::ops::Range<usize>,
+        typed: bool,
+        links: Links,
+        cur_rel: &str,
+        rows: usize,
+    ) {
         let moved = self.seen != *selection;
         self.seen = selection.clone();
         if !typed && !moved {
             // Nothing to follow; only new suggestions after a rename or rescan.
             if let (Some(_), Some((gen, _))) = (self.start, self.built) {
                 if gen != links.index.generation() {
-                    links.index.suggest(links.notes, &self.query, cur_rel, text, rows, &mut self.items);
+                    links.index.suggest(links.notes, &self.query, cur_rel, note, rows, &mut self.items);
                     self.selected = self.selected.min(self.items.len().saturating_sub(1));
                     self.built = Some((links.index.generation(), rows));
                 }
@@ -148,7 +191,7 @@ impl LinkPopup {
         };
         let start = caret - query.chars().count();
         if self.start != Some(start) {
-            if !typed || self.dismissed == Some(start) || in_code_block(text, caret) {
+            if !typed || self.dismissed == Some(start) || (source && in_code_block(text, caret)) {
                 self.close();
                 return;
             }
@@ -163,7 +206,7 @@ impl LinkPopup {
                 self.query.clear();
                 self.query.push_str(query);
             }
-            links.index.suggest(links.notes, query, cur_rel, text, rows, &mut self.items);
+            links.index.suggest(links.notes, query, cur_rel, note, rows, &mut self.items);
             self.selected = self.selected.min(self.items.len().saturating_sub(1));
             self.built = Some(built);
         }

@@ -1666,6 +1666,23 @@ mod entry_tests {
             self.app.on_exit(None);
         }
 
+        /// Where a picture (any texture but the font's) was drawn last frame.
+        fn picture(&self) -> Option<Rect> {
+            fn find(shape: &egui::epaint::Shape) -> Option<Rect> {
+                match shape {
+                    egui::epaint::Shape::Mesh(m) if m.texture_id != egui::TextureId::default() => Some(m.calc_bounds()),
+                    egui::epaint::Shape::Rect(r) if r.brush.as_ref().is_some_and(|b| b.fill_texture_id != egui::TextureId::default()) => Some(r.rect),
+                    egui::epaint::Shape::Vec(shapes) => shapes.iter().find_map(find),
+                    _ => None,
+                }
+            }
+            self.last.as_ref()?.shapes.iter().find_map(|c| find(&c.shape))
+        }
+
+        fn note_text(&self) -> &str {
+            &self.app.st.open_note.as_ref().expect("a note is open").text
+        }
+
         /// Files dropped onto the window from the file manager, in one frame.
         fn drop_files(&mut self, paths: &[&std::path::Path]) {
             self.time += 0.05;
@@ -1704,84 +1721,233 @@ mod entry_tests {
         }
     }
 
-    /// The scenario images exist for, through the whole window: two photos
-    /// with the same name dropped at the caret, each kept with the note,
-    /// shown inline and undoable; then the note is renamed and the app
-    /// restarted, and the pictures still show.
+    /// A toolbar click takes keyboard focus from the text in the frame it
+    /// lands; the editor takes it back, so typing and undo carry on after a
+    /// menu command or a button, in the formatted and the source editor.
     #[test]
-    fn dropped_photos_with_one_name_survive_rename_and_restart() {
-        use crate::notes::editor::placed_image_sizes;
-        let root = std::env::temp_dir().join(format!("magnetite-images-scenario-{}", std::process::id()));
+    fn toolbar_commands_leave_the_caret_in_the_text() {
+        for source in [false, true] {
+            let root = std::env::temp_dir().join(format!("magnetite-toolbar-focus-{}-{source}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&root);
+            std::fs::create_dir_all(root.join("notes/QA")).unwrap();
+            std::fs::write(root.join("notes/QA/T.md"), "say hello there\n").unwrap();
+            let mut w = Window::open(&root);
+            w.app.st.settings.note_toolbar.push("case".into());
+            w.app.st.settings.editor_markdown = source;
+            w.frame(vec![]);
+            assert!(w.app.st.open_note("QA/T.md"));
+            crate::notes::editor::start_writing(&mut w.app.st.editor, 12);
+            w.frame(vec![]);
+            w.frame(vec![]);
+            // A menu command: the word around the caret in capitals.
+            w.click_text("Aa");
+            w.click_text("UPPERCASE");
+            assert_eq!(w.note_text(), "say hello THERE\n", "source: {source}");
+            w.key(Key::End, Modifiers::NONE);
+            w.frame(vec![Event::Text("!".into())]);
+            w.frame(vec![]);
+            assert_eq!(w.note_text(), "say hello THERE!\n", "source: {source}");
+            // Undo reaches the text (the source editor groups quick edits).
+            w.key(Key::Z, Modifiers::COMMAND);
+            assert!(!w.note_text().contains('!'), "source: {source}: {:?}", w.note_text());
+            // A button: italic for what's typed next.
+            w.key(Key::End, Modifiers::NONE);
+            let line = w.note_text().trim_end().to_owned();
+            w.frame(vec![Event::Text(" ".into())]);
+            w.click_text("I");
+            w.frame(vec![Event::Text("now".into())]);
+            w.frame(vec![]);
+            assert_eq!(w.note_text(), format!("{line} *now*\n"), "source: {source}");
+            w.quit();
+            let _ = std::fs::remove_dir_all(&root);
+        }
+    }
+
+    /// The formatted editor on a real class note with a table, a wiki link
+    /// and a picture kept in the notes folder, through the whole window:
+    /// table cells clicked, typed in, tabbed through and undone, a sentence
+    /// added, a checklist started, then saved, the app restarted and the
+    /// Markdown read back exactly.
+    #[test]
+    fn a_class_note_is_edited_formatted_saved_and_reopened_intact() {
+        let root = std::env::temp_dir().join(format!("magnetite-formatted-note-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         let notes = root.join("notes");
-        let original = "# Week 1\n\nMitosis has four phases.\n";
-        let rel = "CS 101/Week 1.md";
-        std::fs::create_dir_all(notes.join("CS 101")).unwrap();
+        let rel = "Biology/Week 3.md";
+        let original = "# Cell biology\n\nSee [[Week 2|last week]] first.\n\n| Organelle | Job |\n| --- | --- |\n| Nucleus | DNA |\n| Ribosome |  |\n\n![A cell](cell.png)\n";
+        std::fs::create_dir_all(notes.join("Biology")).unwrap();
         std::fs::write(notes.join(rel), original).unwrap();
-        // Two different photos called photo.png, outside the notes folder.
-        let (downloads, desktop) = (root.join("Downloads/photo.png"), root.join("Desktop/photo.png"));
-        for (path, size, shade) in [(&downloads, (40, 30), 200), (&desktop, (30, 40), 90)] {
-            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-            image::RgbaImage::from_pixel(size.0, size.1, image::Rgba([shade, 40, 40, 255])).save(path).unwrap();
-        }
+        std::fs::write(notes.join("Biology/Week 2.md"), "# Week 2\n").unwrap();
+        image::RgbaImage::from_pixel(120, 80, image::Rgba([40, 120, 200, 255])).save(notes.join("Biology/cell.png")).unwrap();
 
+        let mut w = Window::open(&root);
+        w.frame(vec![]);
+        assert!(!w.app.st.settings.editor_markdown, "formatted editing is the default");
+        assert!(w.app.st.open_note(rel));
+        crate::notes::editor::start_writing(&mut w.app.st.editor, 0);
+        w.frame(vec![]);
+        w.frame(vec![]);
+        // It reads as a document: the link's label and the cells, no marks.
+        assert!(w.shows("Cell biology") && w.shows("See last week first.") && w.shows("Organelle") && w.shows("Nucleus"));
+        assert!(!w.shows("# Cell biology") && !w.shows("| Organelle | Job |"));
+        // The picture loads off the UI thread and is drawn at its own size.
+        for _ in 0..300 {
+            w.frame(vec![]);
+            if w.picture().is_some() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let picture = w.picture().expect("the picture from the notes folder is drawn");
+        assert!((picture.width() - 120.0).abs() < 1.0 && (picture.height() - 80.0).abs() < 1.0, "{picture:?}");
+
+        // Click a cell, add to it, Tab through the next row to its empty cell.
+        w.click_text("DNA");
+        w.key(Key::End, Modifiers::NONE);
+        w.frame(vec![Event::Text(" and RNA".into())]);
+        w.key(Key::Tab, Modifiers::NONE);
+        w.key(Key::Tab, Modifiers::NONE);
+        w.frame(vec![Event::Text("Makes proteins".into())]);
+        w.frame(vec![]);
+        assert!(w.note_text().contains("| Nucleus | DNA and RNA |\n| Ribosome | Makes proteins |\n"), "{}", w.note_text());
+        // Undo takes back the last edit only; redo puts it back.
+        w.key(Key::Z, Modifiers::COMMAND);
+        assert!(w.note_text().contains("| Nucleus | DNA and RNA |\n| Ribosome |  |\n"), "{}", w.note_text());
+        w.key(Key::Z, Modifiers::COMMAND | Modifiers::SHIFT);
+        assert!(w.note_text().contains("| Ribosome | Makes proteins |\n"), "{}", w.note_text());
+        // Tab in the last cell adds a row.
+        w.key(Key::Tab, Modifiers::NONE);
+        w.frame(vec![Event::Text("Mitochondrion".into())]);
+        w.key(Key::Tab, Modifiers::NONE);
+        w.frame(vec![Event::Text("Energy (ATP)".into())]);
+        w.frame(vec![]);
+
+        // A sentence after the link, clicked into without following it.
+        w.click_text("See last week first.");
+        w.key(Key::End, Modifiers::NONE);
+        w.frame(vec![Event::Text(" Review it before the quiz.".into())]);
+        w.frame(vec![]);
+        assert_eq!(w.app.st.open_note.as_ref().unwrap().rel, rel, "a plain click doesn't open the link");
+
+        // Below the picture: a checklist, started the way it's written.
+        let below = w.picture().expect("picture still drawn").center_bottom() + egui::vec2(0.0, 24.0);
+        w.press(below, true);
+        w.press(below, false);
+        w.frame(vec![]);
+        w.frame(vec![Event::Text("[ ] ".into())]);
+        w.frame(vec![Event::Text("Read chapter 4".into())]);
+        w.key(Key::Enter, Modifiers::NONE);
+        w.frame(vec![Event::Text("Lab report".into())]);
+        w.frame(vec![]);
+
+        w.key(Key::S, Modifiers::COMMAND);
+        let expected = "# Cell biology\n\nSee [[Week 2|last week]] first. Review it before the quiz.\n\n\
+            | Organelle | Job |\n| --- | --- |\n| Nucleus | DNA and RNA |\n| Ribosome | Makes proteins |\n| Mitochondrion | Energy (ATP) |\n\n\
+            ![A cell](cell.png)\n- [ ] Read chapter 4\n- [ ] Lab report";
+        assert_eq!(std::fs::read_to_string(notes.join(rel)).unwrap(), expected);
+        w.quit();
+
+        // Restart: the same Markdown, shown formatted again, and the source
+        // view in Settings shows it unchanged.
         let mut w = Window::open(&root);
         w.frame(vec![]);
         assert!(w.app.st.open_note(rel));
-        crate::notes::editor::start_writing(&mut w.app.st.editor, original.chars().count());
         w.frame(vec![]);
         w.frame(vec![]);
-        w.drop_files(&[&downloads, &desktop]);
-        let both = format!("{original}![photo](<Week 1.assets/photo.png>)\n![photo](<Week 1.assets/photo 2.png>)\n");
-        w.wait_for("both copies", |w| w.app.st.open_note.as_ref().is_some_and(|n| n.text == both));
-        // Each photo was copied, not moved, and neither overwrote the other.
-        let assets = notes.join("CS 101/Week 1.assets");
-        assert_eq!(std::fs::read(assets.join("photo.png")).unwrap(), std::fs::read(&downloads).unwrap());
-        assert_eq!(std::fs::read(assets.join("photo 2.png")).unwrap(), std::fs::read(&desktop).unwrap());
-        assert!(downloads.exists() && desktop.exists());
-        let sizes = [egui::vec2(40.0, 30.0), egui::vec2(30.0, 40.0)];
-        w.wait_for("both pictures", |w| placed_image_sizes(&w.app.st.editor) == sizes && w.pictures_painted() == 2);
-
-        // Each drop is one undo step.
-        w.key(Key::Z, Modifiers::COMMAND);
-        w.key(Key::Z, Modifiers::COMMAND);
-        assert_eq!(w.app.st.open_note.as_ref().unwrap().text, original);
-        w.key(Key::Z, Modifiers::COMMAND | Modifiers::SHIFT);
-        w.key(Key::Z, Modifiers::COMMAND | Modifiers::SHIFT);
-        assert_eq!(w.app.st.open_note.as_ref().unwrap().text, both);
-        w.key(Key::S, Modifiers::COMMAND);
-        assert_eq!(std::fs::read_to_string(notes.join(rel)).unwrap(), both);
-
-        // Rename from the name field: the links and the folder follow.
-        w.key(Key::Escape, Modifiers::NONE);
+        assert_eq!(w.note_text(), expected);
+        assert!(w.shows("See last week first. Review it before the quiz.") && w.shows("Energy (ATP)") && w.shows("Read chapter 4"));
+        w.app.st.settings.editor_markdown = true;
         w.frame(vec![]);
-        w.key(Key::F2, Modifiers::NONE);
         w.frame(vec![]);
-        w.frame(vec![Event::Text("Cell division".into())]);
-        w.key(Key::Enter, Modifiers::NONE);
-        w.frame(vec![]);
-        let renamed = "CS 101/Cell division.md";
-        let moved = "# Cell division\n\nMitosis has four phases.\n![photo](<Cell division.assets/photo.png>)\n![photo](<Cell division.assets/photo 2.png>)\n";
-        let note = w.app.st.open_note.as_ref().unwrap();
-        assert_eq!((note.rel.as_str(), note.text.as_str()), (renamed, moved));
-        // The links were rewritten on disk by the move; the heading waits for a save.
-        w.key(Key::S, Modifiers::COMMAND);
-        assert_eq!(std::fs::read_to_string(notes.join(renamed)).unwrap(), moved);
-        assert!(!assets.exists());
-        assert!(notes.join("CS 101/Cell division.assets/photo 2.png").is_file());
-        let listed: Vec<&str> = w.app.st.notes.entries.iter().map(|e| e.rel.as_str()).collect();
-        assert_eq!(listed, ["CS 101", renamed], "the image folder stays out of the tree");
-        w.wait_for("the pictures after the rename", |w| placed_image_sizes(&w.app.st.editor) == sizes);
+        assert_eq!(w.note_text(), expected);
         w.quit();
+        assert_eq!(std::fs::read_to_string(notes.join(rel)).unwrap(), expected);
+        let _ = std::fs::remove_dir_all(&root);
+    }
 
-        // Restart: the note opens with its pictures.
-        let mut w = Window::open(&root);
-        w.frame(vec![]);
-        assert!(w.app.st.open_note(renamed));
-        crate::notes::editor::start_writing(&mut w.app.st.editor, 0);
-        w.wait_for("the pictures after a restart", |w| placed_image_sizes(&w.app.st.editor) == sizes && w.pictures_painted() == 2);
-        w.quit();
-        std::fs::remove_dir_all(root).unwrap();
+    /// The scenario images exist for, through the whole window: two photos
+    /// with the same name dropped at the caret, each kept with the note,
+    /// shown inline and undoable; then the note is renamed and the app
+    /// restarted, and the pictures still show. In both writing modes.
+    #[test]
+    fn dropped_photos_with_one_name_survive_rename_and_restart() {
+        // Formatted editing (the default) and the Markdown source editor.
+        for source in [false, true] {
+            use crate::notes::editor::placed_image_sizes;
+            let root = std::env::temp_dir().join(format!("magnetite-images-scenario-{}-{source}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&root);
+            let notes = root.join("notes");
+            let original = "# Week 1\n\nMitosis has four phases.\n";
+            let rel = "CS 101/Week 1.md";
+            std::fs::create_dir_all(notes.join("CS 101")).unwrap();
+            std::fs::write(notes.join(rel), original).unwrap();
+            // Two different photos called photo.png, outside the notes folder.
+            let (downloads, desktop) = (root.join("Downloads/photo.png"), root.join("Desktop/photo.png"));
+            for (path, size, shade) in [(&downloads, (40, 30), 200), (&desktop, (30, 40), 90)] {
+                std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+                image::RgbaImage::from_pixel(size.0, size.1, image::Rgba([shade, 40, 40, 255])).save(path).unwrap();
+            }
+
+            let mut w = Window::open(&root);
+            w.app.st.settings.editor_markdown = source;
+            w.frame(vec![]);
+            assert!(w.app.st.open_note(rel));
+            crate::notes::editor::start_writing(&mut w.app.st.editor, original.chars().count());
+            w.frame(vec![]);
+            w.frame(vec![]);
+            w.drop_files(&[&downloads, &desktop]);
+            let both = format!("{original}![photo](<Week 1.assets/photo.png>)\n![photo](<Week 1.assets/photo 2.png>)\n");
+            w.wait_for("both copies", |w| w.app.st.open_note.as_ref().is_some_and(|n| n.text == both));
+            // Each photo was copied, not moved, and neither overwrote the other.
+            let assets = notes.join("CS 101/Week 1.assets");
+            assert_eq!(std::fs::read(assets.join("photo.png")).unwrap(), std::fs::read(&downloads).unwrap());
+            assert_eq!(std::fs::read(assets.join("photo 2.png")).unwrap(), std::fs::read(&desktop).unwrap());
+            assert!(downloads.exists() && desktop.exists());
+            let sizes = [egui::vec2(40.0, 30.0), egui::vec2(30.0, 40.0)];
+            w.wait_for("both pictures", |w| placed_image_sizes(&w.app.st.editor) == sizes && w.pictures_painted() == 2);
+
+            // Each drop is one undo step.
+            w.key(Key::Z, Modifiers::COMMAND);
+            w.key(Key::Z, Modifiers::COMMAND);
+            assert_eq!(w.app.st.open_note.as_ref().unwrap().text, original);
+            w.key(Key::Z, Modifiers::COMMAND | Modifiers::SHIFT);
+            w.key(Key::Z, Modifiers::COMMAND | Modifiers::SHIFT);
+            assert_eq!(w.app.st.open_note.as_ref().unwrap().text, both);
+            w.key(Key::S, Modifiers::COMMAND);
+            assert_eq!(std::fs::read_to_string(notes.join(rel)).unwrap(), both);
+
+            // Rename from the name field: the links and the folder follow.
+            w.key(Key::Escape, Modifiers::NONE);
+            w.frame(vec![]);
+            w.key(Key::F2, Modifiers::NONE);
+            w.frame(vec![]);
+            w.frame(vec![Event::Text("Cell division".into())]);
+            w.key(Key::Enter, Modifiers::NONE);
+            w.frame(vec![]);
+            let renamed = "CS 101/Cell division.md";
+            let moved = "# Cell division\n\nMitosis has four phases.\n![photo](<Cell division.assets/photo.png>)\n![photo](<Cell division.assets/photo 2.png>)\n";
+            let note = w.app.st.open_note.as_ref().unwrap();
+            assert_eq!((note.rel.as_str(), note.text.as_str()), (renamed, moved));
+            // The links were rewritten on disk by the move; the heading waits for a save.
+            w.key(Key::S, Modifiers::COMMAND);
+            assert_eq!(std::fs::read_to_string(notes.join(renamed)).unwrap(), moved);
+            assert!(!assets.exists());
+            assert!(notes.join("CS 101/Cell division.assets/photo 2.png").is_file());
+            let listed: Vec<&str> = w.app.st.notes.entries.iter().map(|e| e.rel.as_str()).collect();
+            assert_eq!(listed, ["CS 101", renamed], "the image folder stays out of the tree");
+            w.wait_for("the pictures after the rename", |w| placed_image_sizes(&w.app.st.editor) == sizes);
+            w.quit();
+
+            // Restart: the note opens with its pictures.
+            let mut w = Window::open(&root);
+            w.app.st.settings.editor_markdown = source;
+            w.frame(vec![]);
+            assert!(w.app.st.open_note(renamed));
+            crate::notes::editor::start_writing(&mut w.app.st.editor, 0);
+            w.wait_for("the pictures after a restart", |w| placed_image_sizes(&w.app.st.editor) == sizes && w.pictures_painted() == 2);
+            w.quit();
+            std::fs::remove_dir_all(root).unwrap();
+        }
     }
 
     /// The scenario version history exists for, through the whole window:
@@ -2378,11 +2544,13 @@ mod entry_tests {
         let mut w = Window::open(&root);
         w.frame(vec![]);
         w.frame(vec![]);
-        // While typing in a note, Cmd/Ctrl+K inserts a link.
+        // While typing in a note, Cmd/Ctrl+K edits a link.
         w.key(Key::N, Modifiers::COMMAND | Modifiers::SHIFT);
         w.frame(vec![Event::Text("Lecture ".into())]);
         w.key(Key::K, Modifiers::COMMAND);
-        assert_eq!(w.app.st.open_note.as_ref().unwrap().text, "Lecture [](url)");
+        w.frame(vec![]);
+        assert!(visible(&w, "Web address or note name"), "the link editor opens");
+        assert_eq!(w.app.st.open_note.as_ref().unwrap().text, "Lecture ");
         assert!(!w.app.st.palette.open);
         // Elsewhere it searches.
         w.key(Key::T, Modifiers::COMMAND | Modifiers::SHIFT);
@@ -2391,8 +2559,10 @@ mod entry_tests {
         w.key(Key::K, Modifiers::COMMAND);
         assert!(!w.app.st.palette.open);
 
-        // Move Insert link to Cmd/Ctrl+L: then Cmd/Ctrl+K searches even while typing.
+        // Move Insert link to Cmd/Ctrl+L: then Cmd/Ctrl+K searches even while
+        // typing (here in Markdown source, which inserts the link's markup).
         w.app.st.settings.shortcuts.insert("insert_link".into(), vec!["Cmd+L".into()]);
+        w.app.st.settings.editor_markdown = true;
         w.key(Key::N, Modifiers::COMMAND | Modifiers::SHIFT);
         w.frame(vec![Event::Text("Lab ".into())]);
         w.key(Key::L, Modifiers::COMMAND);
