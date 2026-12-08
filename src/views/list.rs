@@ -449,31 +449,25 @@ pub fn format_minutes(m: u32) -> String {
     }
 }
 
-/// Friendly empty-state text: `(icon, title, hint)`.
-/// `new_task_keys`: the New task shortcut as shown, or empty without one.
-fn empty_message(sel: &Selection, filter: &str, new_task_keys: &str) -> (&'static str, String, String) {
+/// Title and shortcut hint when the selection has no tasks.
+fn empty_message(sel: &Selection, new_task_keys: &str) -> (String, String) {
     let add = if new_task_keys.is_empty() {
         "Type in the bar above to add a task".to_owned()
     } else {
         format!("Press {new_task_keys} to add a task")
     };
-    if !filter.is_empty() {
-        return ("🔍", format!("No tasks match \u{201c}{filter}\u{201d}"), "Try another word or clear the filter".into());
-    }
     match sel {
-        Selection::Smart(Smart::Today) => ("☀", "Nothing due today".into(), add),
-        Selection::Smart(Smart::Upcoming) => ("📅", "Nothing scheduled for the next 7 days".into(), add),
-        Selection::Smart(Smart::All) => ("🎉", "No open tasks".into(), add),
+        Selection::Smart(Smart::Today) => ("Nothing due today".into(), add),
+        Selection::Smart(Smart::Upcoming) => ("Nothing due in the next 7 days".into(), add),
+        Selection::Smart(Smart::All) => ("No open tasks".into(), add),
         Selection::Smart(Smart::Important) => {
-            ("★", "No important tasks".into(), "Star a task or give it high priority to see it here".into())
+            ("No important tasks".into(), "Star a task or give it high priority to see it here".into())
         }
-        Selection::Smart(Smart::Someday) => ("☁", "No tasks without a due date".into(), add),
-        Selection::Smart(Smart::Completed) => {
-            ("✔", "Nothing completed yet".into(), "Finished tasks show up here, grouped by day".into())
-        }
-        Selection::List(_) => ("📭", "This list is empty".into(), add),
-        Selection::Folder(_) => ("📂", "No tasks in this folder yet".into(), add),
-        Selection::Tag(t) => ("🏷", format!("No open tasks tagged #{t}"), "Add tags in the task details".into()),
+        Selection::Smart(Smart::Someday) => ("No tasks without a due date".into(), add),
+        Selection::Smart(Smart::Completed) => ("Nothing completed yet".into(), String::new()),
+        Selection::List(_) => ("This list is empty".into(), add),
+        Selection::Folder(_) => ("No tasks in this folder yet".into(), add),
+        Selection::Tag(t) => (format!("No open tasks tagged #{t}"), "Add tags in the task details".into()),
     }
 }
 
@@ -754,18 +748,23 @@ fn completed_link(ui: &mut egui::Ui, st: &mut AppState, text: &str) {
 }
 
 fn empty_state(ui: &mut egui::Ui, st: &mut AppState, link: Option<&str>) {
-    let keys = st.keymap.hint(Shortcut::NewTask);
-    let filter = st.filter.trim().to_string();
-    let (icon, title, hint) = empty_message(&st.selection, &filter, &keys);
+    let filtered = !st.filter.trim().is_empty();
+    let (title, hint) = if filtered {
+        ("No matching tasks".into(), String::new())
+    } else if link.is_some() {
+        ("No open tasks".into(), String::new())
+    } else {
+        empty_message(&st.selection, &st.keymap.hint(Shortcut::NewTask))
+    };
     let muted = ui.visuals().weak_text_color();
     ui.vertical_centered(|ui| {
         ui.add_space((ui.available_height() * 0.22).clamp(16.0, 160.0));
-        ui.label(RichText::new(icon).size(34.0).color(muted));
-        ui.add_space(6.0);
         ui.label(RichText::new(title).size(16.0));
-        ui.add_space(2.0);
-        ui.label(RichText::new(hint).color(muted));
-        if !filter.is_empty() {
+        if !hint.is_empty() {
+            ui.add_space(2.0);
+            ui.label(RichText::new(hint).color(muted));
+        }
+        if filtered {
             ui.add_space(8.0);
             if ui.button("Clear filter").clicked() {
                 st.filter.clear();
@@ -1821,13 +1820,10 @@ mod tests {
 
     #[test]
     fn empty_messages() {
-        let (icon, title, hint) = empty_message(&Selection::Smart(Smart::Today), "", "Ctrl+N");
-        assert_eq!(icon, "☀");
+        let (title, hint) = empty_message(&Selection::Smart(Smart::Today), "Ctrl+N");
         assert!(title.starts_with("Nothing due today"));
         assert_eq!(hint, "Press Ctrl+N to add a task");
-        let (_, title, _) = empty_message(&Selection::List(3), "milk", "⌘N");
-        assert_eq!(title, "No tasks match \u{201c}milk\u{201d}");
-        let (_, title, _) = empty_message(&Selection::Tag("work".into()), "", "⌘N");
+        let (title, _) = empty_message(&Selection::Tag("work".into()), "⌘N");
         assert!(title.contains("#work"));
     }
 

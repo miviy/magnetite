@@ -20,7 +20,7 @@
 
 use std::collections::HashSet;
 use std::fs;
-use std::io;
+use std::io::{self, BufRead, BufReader, Read};
 use std::path::{Component, Path, PathBuf};
 use std::time::{Instant, SystemTime};
 
@@ -242,10 +242,7 @@ impl NoteStore {
     pub fn create_dir(&mut self, parent: &str, name: &str) -> io::Result<String> {
         let name = sanitize_component(name).ok_or_else(|| io::Error::other("Please enter a name"))?;
         self.check_folder_name(parent, &name)?;
-        let rel = self.unique_rel(parent, &name, None)?;
-        fs::create_dir_all(self.abs(&rel)?)?;
-        self.scan();
-        Ok(rel)
+        self.create_unique(parent, &name, None, |path| fs::create_dir(path))
     }
 
     /// Create a document with initial content. Returns its rel path. The
@@ -261,8 +258,16 @@ impl NoteStore {
             return Err(io::Error::new(io::ErrorKind::InvalidInput, format!("\u{201c}.{ext}\u{201d} files aren't documents")));
         }
         let name = sanitize_component(title).unwrap_or_else(|| "Untitled".to_string());
-        let rel = self.unique_rel(parent, &name, Some(ext))?;
-        atomic_write(&self.abs(&rel)?, content.as_bytes())?;
+        self.create_unique(parent, &name, Some(ext), |path| atomic_create(path, content.as_bytes()))
+    }
+
+    fn create_unique(
+        &mut self, parent: &str, name: &str, ext: Option<&str>, create: impl FnMut(&Path) -> io::Result<()>,
+    ) -> io::Result<String> {
+        if parent_depth(parent) >= MAX_DEPTH {
+            return Err(io::Error::other("Folders are nested too deeply"));
+        }
+        let rel = self.place_unique(parent, name, ext, create)?;
         self.scan();
         Ok(rel)
     }
@@ -287,36 +292,30 @@ impl NoteStore {
         Ok(())
     }
 
-    /// First free `parent/name[ N][.ext]`.
-    fn unique_rel(&self, parent: &str, name: &str, ext: Option<&str>) -> io::Result<String> {
-        if parent_depth(parent) >= MAX_DEPTH {
-            return Err(io::Error::other("Folders are nested too deeply"));
-        }
-        self.free_rel(parent, name, ext)
-    }
-
-    /// First free `parent/name[ N][.ext]`, at any depth.
-    fn free_rel(&self, parent: &str, name: &str, ext: Option<&str>) -> io::Result<String> {
-        let mk = |n: &str| {
-            let file = match ext {
-                Some(e) => format!("{n}.{e}"),
-                None => n.to_string(),
-            };
-            if parent.is_empty() { file } else { format!("{parent}/{file}") }
-        };
-        // With a collision counter the name must still fit in 255 bytes.
-        let room = 255 - " 10000".len() - ext.map_or(0, |e| e.len() + 1);
+    /// Publish at the first available name. Another writer can claim a
+    /// candidate between the existence check and the exclusive operation.
+    fn place_unique(
+        &self, parent: &str, name: &str, ext: Option<&str>, mut place: impl FnMut(&Path) -> io::Result<()>,
+    ) -> io::Result<String> {
+        fs::create_dir_all(self.abs(parent)?)?;
+        let room = (255 - " 10000".len()).saturating_sub(ext.map_or(0, |e| e.len() + 1));
         let short = truncate_bytes(name, room);
-        let mut rel = mk(name);
-        let mut i = 2;
-        while self.abs(&rel)?.exists() {
-            rel = mk(&format!("{short} {i}"));
-            i += 1;
-            if i > 10_000 {
-                return Err(io::Error::other("Could not find a free name"));
+        for i in 1..=10_000 {
+            let mut file = if i == 1 { name.to_owned() } else { format!("{short} {i}") };
+            if let Some(ext) = ext {
+                file.push('.');
+                file.push_str(ext);
+            }
+            let rel = if parent.is_empty() { file } else { format!("{parent}/{file}") };
+            let path = self.abs(&rel)?;
+            if path.try_exists()? { continue; }
+            match place(&path) {
+                Ok(()) => return Ok(rel),
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+                Err(e) => return Err(e),
             }
         }
-        Ok(rel)
+        Err(io::Error::other("Could not find a free name"))
     }
 
     pub fn read(&self, rel: &str) -> io::Result<String> {
@@ -739,22 +738,17 @@ impl NoteStore {
         let origin_file = trash_root.join(format!(".{trash_name}.origin"));
         let origin = fs::read_to_string(&origin_file)
             .unwrap_or_else(|_| trash_name.split_once(' ').map_or(trash_name, |(_, file)| file).to_owned());
-        let parent = parent_rel(&origin).to_string();
-        let file = origin.rsplit('/').next().unwrap_or(&origin).to_string();
-        let (stem, ext) = match split_ext(&file).filter(|_| !src.is_dir()) {
-            Some((stem, ext)) => (stem.to_string(), Some(ext.to_string())),
-            None => (file.clone(), None),
-        };
-        // Recreate the parent folder if it was removed meanwhile.
-        fs::create_dir_all(self.abs(&parent)?)?;
+        let parent = parent_rel(&origin);
+        let file = origin.rsplit('/').next().unwrap_or(&origin);
+        let is_dir = src.is_dir();
+        let (stem, ext) = split_ext(file).filter(|_| !is_dir)
+            .map_or((file, None), |(stem, ext)| (stem, Some(ext)));
         // The scanner lists notes in folders up to MAX_DEPTH deep, so a
         // trashed item from there can go back where it was.
-        if parent_depth(&parent) > MAX_DEPTH {
+        if parent_depth(parent) > MAX_DEPTH {
             return Err(io::Error::other("Folders are nested too deeply"));
         }
-        let rel = self.free_rel(&parent, &stem, ext.as_deref())?;
-        let is_dir = src.is_dir();
-        rename_no_replace(&src, &self.abs(&rel)?)?;
+        let rel = self.place_unique(parent, stem, ext, |path| rename_no_replace(&src, path))?;
         let _ = fs::remove_file(origin_file);
         if is_dir {
             // Its notes' links were written for where it was; a folder back
@@ -823,8 +817,8 @@ impl NoteStore {
         Ok(n)
     }
 
-    /// Full-text search over every note, streaming one file at a time so memory
-    /// stays flat. Returns (rel, line number (1-based), line text) for up to
+    /// Return the first matching line of each searchable text document.
+    /// Returns (rel, line number (1-based), line text) for up to
     /// `limit` hits. `needle_lower` must be lowercase.
     pub fn search(&self, needle_lower: &str, limit: usize) -> Vec<(String, usize, String)> {
         let mut out = Vec::new();
@@ -833,6 +827,7 @@ impl NoteStore {
         }
         // Names compare in one composition (é typed or decomposed alike).
         let name_needle = display_name(needle_lower);
+        let mut bytes = Vec::new();
         for e in self.notes() {
             if out.len() >= limit {
                 break;
@@ -844,20 +839,35 @@ impl NoteStore {
             if e.len > MAX_EDIT_BYTES {
                 continue;
             }
-            let Ok(text) = self.read(&e.rel) else { continue };
-            if text.contains('\0') {
-                continue; // not text
-            }
-            for (i, line) in text.lines().enumerate() {
-                if crate::model::contains_ci(line, needle_lower) {
-                    let snippet: String = line.trim().chars().take(140).collect();
-                    out.push((e.rel.clone(), i + 1, snippet));
-                    break; // one hit per note keeps results scannable
-                }
+            let Ok(file) = self.abs(&e.rel).and_then(fs::File::open) else { continue };
+            if let Some((number, snippet)) = first_text_match(file, needle_lower, &mut bytes) {
+                out.push((e.rel.clone(), number, snippet));
             }
         }
         out
     }
+}
+
+fn first_text_match(file: fs::File, needle: &str, bytes: &mut Vec<u8>) -> Option<(usize, String)> {
+    // The file may have grown since the last directory scan.
+    let mut reader = BufReader::new(file).take(MAX_EDIT_BYTES + 1);
+    let mut hit = None;
+    for number in 1.. {
+        bytes.clear();
+        if reader.read_until(b'\n', bytes).ok()? == 0 { break; }
+        if reader.limit() == 0 || bytes.contains(&0) || (number == 1 && not_text(bytes).is_some()) {
+            return None;
+        }
+        // A NUL later in the file also disqualifies a hit. Decode and match
+        // lines only until we have a snippet, then finish the byte checks.
+        if hit.is_some() { continue; }
+        let line = String::from_utf8_lossy(bytes);
+        let line = line.strip_suffix("\r\n").or_else(|| line.strip_suffix('\n')).unwrap_or(&line);
+        if crate::model::contains_ci(line, needle) {
+            hit = Some((number, line.trim().chars().take(140).collect()));
+        }
+    }
+    hit
 }
 
 /// Why `bytes` can't be edited as text, if they can't: a NUL byte near the
@@ -1128,6 +1138,36 @@ mod tests {
     }
 
     #[test]
+    fn creating_a_note_retries_when_an_external_file_arrives() {
+        let root = tmp("creation-collision");
+        let mut notes = NoteStore::new(root.clone());
+        let first = root.join("Essay.md");
+        let rel = notes.create_unique("", "Essay", Some(Format::Markdown.ext()), |path| {
+            if path == first { fs::write(path, "Synced draft")?; }
+            atomic_create(path, b"New draft")
+        }).unwrap();
+        assert_eq!(rel, "Essay 2.md");
+        assert_eq!(notes.read("Essay.md").unwrap(), "Synced draft");
+        assert_eq!(notes.read(&rel).unwrap(), "New draft");
+        assert_eq!(notes.notes().count(), 2);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn search_preserves_line_numbers_and_lossy_utf8_snippets() {
+        let root = tmp("stream-search");
+        let mut notes = NoteStore::new(root.clone());
+        let mut bytes = vec![b'a'; 20_000];
+        bytes.extend_from_slice(b"\r\n\xff\r\n  MATCH \xff  \r\nmatch again");
+        fs::write(root.join("Draft.md"), bytes).unwrap();
+        notes.scan();
+        assert_eq!(notes.search("match", 1), vec![("Draft.md".into(), 3, "MATCH �".into())]);
+        assert_eq!(notes.search("again", 1), vec![("Draft.md".into(), 4, "match again".into())]);
+        assert!(notes.search("match", 0).is_empty());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn lifecycle() {
         let root = tmp("life");
         let mut s = NoteStore::new(root.clone());
@@ -1301,6 +1341,23 @@ mod tests {
     }
 
     #[test]
+    fn creating_and_restoring_colliding_files_keep_the_original_extension() {
+        let root = tmp("format-collision");
+        let mut s = NoteStore::new(root.clone());
+        let original = s.create_file("", "Config", "YML", "original").unwrap();
+        let second = s.create_file("", "Config", "YML", "second").unwrap();
+        assert_eq!(second, "Config 2.YML");
+        let trash = s.trash(&original).unwrap();
+        s.create_file("", "Config", "YML", "synced").unwrap();
+        let restored = s.restore(trash.strip_prefix(".trash/").unwrap()).unwrap();
+        assert_eq!(restored, "Config 3.YML");
+        assert_eq!(s.read(&original).unwrap(), "synced");
+        assert_eq!(s.read(&second).unwrap(), "second");
+        assert_eq!(s.read(&restored).unwrap(), "original");
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn a_format_change_keeps_the_name_exactly() {
         let root = tmp("format-name");
         let mut s = NoteStore::new(root.clone());
@@ -1326,7 +1383,12 @@ mod tests {
         fs::write(root.join("video.ts"), b"G\0\0\x10binary").unwrap();
         fs::write(root.join("wide.txt"), b"\xff\xfeh\0i\0").unwrap();
         fs::write(root.join("ok.txt"), b"hello").unwrap();
+        fs::write(root.join("late.ts"), b"candidate\nmore\n\0").unwrap();
+        fs::write(root.join("growing.txt"), b"candidate\n").unwrap();
         s.scan();
+        let mut grown = b"candidate\n".to_vec();
+        grown.resize(MAX_EDIT_BYTES as usize + 1, b'a');
+        fs::write(root.join("growing.txt"), grown).unwrap();
         let big = s.open("big.csv").unwrap_err().to_string();
         assert!(big.contains("too large") && big.contains("big.csv"), "{big}");
         assert!(s.open("video.ts").unwrap_err().to_string().contains("isn't a text file"));
@@ -1335,6 +1397,7 @@ mod tests {
         // Search reads only what can be edited.
         assert!(s.search("binary", 10).is_empty());
         assert!(s.search("aaaa", 10).is_empty());
+        assert!(s.search("candidate", 10).is_empty());
         assert_eq!(s.search("hello", 10).len(), 1);
         fs::remove_dir_all(root).unwrap();
     }

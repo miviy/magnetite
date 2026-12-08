@@ -342,12 +342,11 @@ fn matrix(ui: &mut egui::Ui, st: &mut AppState, ms: &mut MatrixUi) {
     toolbar(ui, st);
     ui.add_space(4.0);
 
-    let ids = st.query(false);
     let drag = egui::DragAndDrop::payload::<DragTask>(ui.ctx()).map(|p| p.0);
     let days = st.settings.auto_urgent_days;
     let (actions, menu) = {
         let store = &st.store;
-        let tasks = kanban::resolve(store, &ids);
+        let tasks = st.query_tasks(false);
         let style = ui.style().clone();
         let body = TextStyle::Body.resolve(&style);
         let small = TextStyle::Small.resolve(&style);

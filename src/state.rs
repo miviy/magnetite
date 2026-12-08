@@ -448,26 +448,30 @@ impl AppState {
         }
     }
 
-    /// Ids of tasks for the current selection, filtered and sorted.
+    /// Tasks for the current selection, filtered and sorted.
     ///
     /// * `include_done`: include completed tasks regardless of the
     ///   "show completed" setting (Board/Matrix/Calendar decide themselves).
-    pub fn query(&self, include_done: bool) -> Vec<Id> {
+    pub fn query_tasks(&self, include_done: bool) -> Vec<&Task> {
         let needle = self.filter.trim().to_lowercase();
         let show_done = include_done
             || self.settings.show_completed
             || self.selection == Selection::Smart(Smart::Completed);
-        let today_sel = self.selection == Selection::Smart(Smart::Today);
         let mut v: Vec<&Task> = self
             .store
             .tasks
             .iter()
             .filter(|t| self.in_selection(t))
-            .filter(|t| show_done || !t.is_done() || (today_sel && include_done))
+            .filter(|t| show_done || !t.is_done())
             .filter(|t| t.matches(&needle))
             .collect();
         sort_tasks(&mut v, self.settings.sort, &self.selection);
-        v.into_iter().map(|t| t.id).collect()
+        v
+    }
+
+    /// Stable IDs for views that change the store while handling input.
+    pub fn query(&self, include_done: bool) -> Vec<Id> {
+        self.query_tasks(include_done).into_iter().map(|t| t.id).collect()
     }
 
     /// Open (not done) task counts for the sidebar badge.

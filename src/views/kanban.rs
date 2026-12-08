@@ -17,7 +17,7 @@
 //! widget count low and lets a single click-and-drag target handle select,
 //! drag, the checkbox and per-icon tooltips without overlapping widgets.
 //!
-//! A few helpers at the bottom (`resolve`, `paint_check`, `add_task_for_view`,
+//! A few helpers at the bottom (`paint_check`, `add_task_for_view`,
 //! …) are shared with the Matrix view.
 
 use std::borrow::Cow;
@@ -571,12 +571,11 @@ fn board(ui: &mut egui::Ui, st: &mut AppState, bs: &mut BoardUi) {
     toolbar(ui, st, bs);
     ui.add_space(4.0);
 
-    let ids = st.query(true);
     let drag = egui::DragAndDrop::payload::<DragTask>(ui.ctx()).map(|p| p.0);
     let manual = effective_manual(st);
     let (actions, menu) = {
         let store = &st.store;
-        let tasks = resolve(store, &ids);
+        let tasks = st.query_tasks(true);
         let style = ui.style().clone();
         let body = TextStyle::Body.resolve(&style);
         let small = TextStyle::Small.resolve(&style);
@@ -1509,29 +1508,6 @@ fn create_in_column(st: &mut AppState, key: ColKey, title: &str, place: Option<P
 // Helpers shared with the Matrix view
 // ---------------------------------------------------------------------------
 
-/// Resolve task ids to references, preserving the order of `ids`, in
-/// O(n log n) (avoids one linear `store.task` scan per id). Unknown ids are
-/// skipped.
-pub(crate) fn resolve<'a>(store: &'a TaskStore, ids: &[TaskId]) -> Vec<&'a Task> {
-    let mut pos: Vec<(TaskId, usize)> = ids.iter().enumerate().map(|(i, &id)| (id, i)).collect();
-    pos.sort_unstable();
-    let mut slots: Vec<Option<&'a Task>> = vec![None; ids.len()];
-    for t in &store.tasks {
-        if let Ok(k) = pos.binary_search_by_key(&t.id, |p| p.0) {
-            // Duplicate ids in `ids`: fill every matching slot.
-            let mut j = k;
-            while j > 0 && pos[j - 1].0 == t.id {
-                j -= 1;
-            }
-            while j < pos.len() && pos[j].0 == t.id {
-                slots[pos[j].1] = Some(t);
-                j += 1;
-            }
-        }
-    }
-    slots.into_iter().flatten().collect()
-}
-
 /// Create a task for the current view: in `list`, plus whatever makes it
 /// appear in the current smart list or tag (Today/Next 7 days → due today,
 /// Important → important, #tag → tagged).
@@ -1908,20 +1884,6 @@ mod tests {
         t.reminder = Some(NaiveDate::MIN.and_hms_opt(0, 0, 0).unwrap());
         set_due_shifting(&mut t, Some(NaiveDate::MAX));
         assert_eq!(t.due, Some(NaiveDate::MAX));
-    }
-
-    #[test]
-    fn resolve_keeps_order_and_skips_unknown() {
-        let mut s = TaskStore::with_defaults();
-        let l = s.inbox_id();
-        let a = s.add_task(l, "a");
-        let b = s.add_task(l, "b");
-        let c = s.add_task(l, "c");
-        let got: Vec<TaskId> = resolve(&s, &[c, 999, a, b]).iter().map(|t| t.id).collect();
-        assert_eq!(got, vec![c, a, b]);
-        assert!(resolve(&s, &[]).is_empty());
-        let dup: Vec<TaskId> = resolve(&s, &[b, b]).iter().map(|t| t.id).collect();
-        assert_eq!(dup, vec![b, b]);
     }
 
     #[test]

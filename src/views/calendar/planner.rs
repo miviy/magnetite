@@ -1359,31 +1359,23 @@ pub fn tick(ctx: &egui::Context, st: &mut AppState) -> Option<StdDuration> {
     }
 
     // Subscriptions due for a refresh.
-    let due: Vec<(Id, StdDuration)> = st
-        .events
-        .calendars
-        .iter()
-        .filter_map(|c| {
-            let f = c.feed.as_ref()?;
-            if st.cal.refreshing(c.id) {
-                return None;
-            }
-            let wait = match (f.fetched, f.refresh_min) {
-                (None, _) => StdDuration::ZERO,
-                (Some(_), 0) => return None,
-                (Some(at), m) => (at + Duration::minutes(i64::from(m)) - st.now).to_std().unwrap_or(StdDuration::ZERO),
-            };
-            // Never retry sooner than RETRY_AFTER after the last attempt.
-            let backoff = st.cal.tried.get(&c.id).map(|t| RETRY_AFTER.saturating_sub(t.elapsed()));
-            Some((c.id, backoff.map_or(wait, |b| wait.max(b))))
-        })
-        .collect();
-    for (id, wait) in due {
+    let mut due = Vec::new();
+    for calendar in &st.events.calendars {
+        let Some(feed) = &calendar.feed else { continue };
+        if feed.refresh_min == 0 || st.cal.refreshing(calendar.id) { continue; }
+        let wait = feed.fetched.map_or(StdDuration::ZERO, |at| {
+            ((at - st.now) + Duration::minutes(i64::from(feed.refresh_min))).to_std().unwrap_or_default()
+        });
+        let backoff = st.cal.tried.get(&calendar.id).map_or(StdDuration::ZERO, |t| RETRY_AFTER.saturating_sub(t.elapsed()));
+        let wait = wait.max(backoff);
         if wait.is_zero() {
-            refresh(ctx, st, id);
+            due.push(calendar.id);
         } else {
             want(&mut next, wait.max(StdDuration::from_secs(1)));
         }
+    }
+    for id in due {
+        refresh(ctx, st, id);
     }
 
     if let Some(d) = event_alerts(st) {
@@ -1466,6 +1458,22 @@ pub fn alert_body(st: &AppState, id: Id, start: NaiveDateTime) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn manual_feed_waits_for_a_request_even_before_its_first_refresh() {
+        let root = std::env::temp_dir().join(format!("magnetite-manual-feed-{}", std::process::id()));
+        let mut st = AppState::new(crate::storage::Storage::new(root.clone()));
+        let id = st.events.add_calendar("School", [0; 3]);
+        st.events.calendar_mut(id).unwrap().feed = Some(Feed {
+            url: String::new(), refresh_min: 0, fetched: None, error: None,
+        });
+        let ctx = egui::Context::default();
+        assert_eq!(tick(&ctx, &mut st), None);
+        assert!(!st.cal.refreshing(id));
+        refresh(&ctx, &mut st, id);
+        assert!(st.cal.refreshing(id));
+        std::fs::remove_dir_all(root).unwrap();
+    }
 
     #[test]
     fn labels() {
