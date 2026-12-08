@@ -293,8 +293,11 @@ mod tests {
         let picture = image::RgbaImage::from_pixel(3, 2, image::Rgba([1, 2, 3, 255]));
         picture.save(dir.join("a.png")).unwrap();
         assert_eq!(decode(&dir.join("a.png")).map(|i| i.size), Ok([3, 2]));
-        // A TIFF named like a PNG is still a TIFF.
-        picture.save_with_format(dir.join("b.png"), image::ImageFormat::Tiff).unwrap();
+        // A TIFF named like a PNG is still a TIFF. Builds without TIFF
+        // support (Linux) can't write one; its header is enough to tell.
+        if picture.save_with_format(dir.join("b.png"), image::ImageFormat::Tiff).is_err() {
+            std::fs::write(dir.join("b.png"), b"II*\0\x08\0\0\0").unwrap();
+        }
         assert_eq!(decode(&dir.join("b.png")).err(), Some("Only PNG and JPEG pictures are shown"));
         std::fs::write(dir.join("c.png"), b"not a picture").unwrap();
         assert!(decode(&dir.join("c.png")).is_err());
