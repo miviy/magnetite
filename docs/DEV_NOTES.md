@@ -232,7 +232,7 @@ of the same kind by their visible text, keeping checkboxes with their items and 
 numbers in place.
 
 * `markdown/rich.rs` is the model: `Doc::parse` splits the note into blocks (one per line, plus
-  tables, fenced code, standalone pictures and rules) whose fields hold visible text with
+  tables, fenced code, lines of pictures and rules) whose fields hold visible text with
   per-character styles and source spans. Every edit (`edit`, `split`, `table_op`, …) returns new
   Markdown that changes only the affected source, so text the editor didn't touch is kept byte for
   byte. Edits to the text of a line or cell try the user's own Markdown first and keep a candidate
@@ -246,24 +246,116 @@ numbers in place.
   fast typing never runs out of order; input-method text is left to the `TextEdit` until it is
   committed. Undo is the editor's own history of text splices (500 steps / 8 MB); switching modes
   or a change from outside starts it over.
-* `editor/images.rs` shows standalone picture lines. Links resolve only through
-  `NoteStore::abs` (no symbolic links, nothing outside the notes folder) and web addresses are
-  never fetched; a symbolic link is refused again when the file is read. Only PNG and JPEG are
-  decoded, told by their contents. Files over 40 MB or 20,000 px aren't decoded and a read stops
-  at 40 MB; decoding runs on at most two background threads, the decoder's allocations are capped
-  at 256 MB (reading, scaling down to 2048 px and converting use memory beyond that), and textures
-  are evicted past a 160 MB budget. Links are looked up again every three seconds. A shown picture's file is checked every two seconds; one that changed loads again.
-  Finished decodes are taken in only by `Images::poll`, once a frame before layout, so a picture
-  is never drawn before its size is known.
+* Pictures come from `notes/images`, as in the source editor and reading view (see "Images in
+  notes" below). A plain line of nothing but images (`rich::pictures_line`) is a block of
+  pictures; images in a line or table are drawn under it (`Formatted::place_pictures`), lined up
+  with a list item's text, and every block's height includes them. They are `view::draw` tiles,
+  with the same cards, menus and Settings; shown as links (or for a web address), a line of
+  pictures shows labels instead. Cmd+click on an image's text opens its file. Picture menus,
+  finished drops and relinks change the text as steps of formatted undo (`apply_change` →
+  `Formatted::changed_outside`); drops wait while typed text is unwritten.
 * Find in formatted mode searches the text the reader sees, field by field
   (`rich::visible_matches`): markup, escapes and link addresses never match, and words split by
   markup do. Replace All works by field and visible position, last match first
-  (`rich::replace_visible`).
+  (`rich::replace_visible`), and reports its edits on the text as it was, so drop marks follow.
 * Links between notes work the same in both modes: `[[` suggestions follow the caret's field
   (`LinkPopup::track_field`, with the note's full text for context), broken links are drawn red
   (the galley cache key includes `LinkIndex::generation` only for fields containing `[`), and a
   typed `[[name]]` or `[[name|text]]` becomes a link as its own undo step. Notebook paper rules
   come from the laid-out rows, table row bottoms and block bottoms.
+
+## Images in notes
+
+`notes/images/` is split by job: `links` (pure Markdown parsing, formatting and rewriting),
+`attach` (the store's file operations), `import` (copies off the UI thread), `cache` (probing,
+decoding, textures) and `view` (layout and drawing in the editor and reading view).
+
+* Links are plain Markdown relative to the note (`<…>` when the path has spaces), so notes open
+  in other apps. `NoteStore::rename`, `move_to`, `trash` and `restore` call `follow_images` /
+  `follow_images_in_folder`, which move `X.assets` and rewrite relative links in the file. Each
+  rewrite is recorded in `NoteStore::link_rewrites` so `path_changed` can apply the same edits to
+  the open note (only when its text is the one the store rewrote). Add the same hook to any new
+  operation that moves a note. Like history, problems become warnings, never a failed move.
+* Other notes can link pictures kept with a note, or in a folder (linking files where they are).
+  After a rename or move, `path_changed` passes the files that moved (`NoteStore::image_moves`, or
+  the folder) to `linking::image_links_after`, which rewrites only links to those files
+  (`links::follow_files`) on disk through `NoteStore::rewrite_unversioned`; the open note's in
+  the editor too, and its saved text on disk unless another program changed it there (unsaved
+  changes stay unsaved). Their earlier versions follow afterwards (`follow_files_in_versions`),
+  even where the text no longer shows the picture: unlike note links, a restored version would
+  otherwise show a missing picture. No version keeps the old links, since followed they would be
+  the new text. The trash leaves them alone, like note links.
+* Pictures belong to Markdown. They are shown, dropped and inserted only where the text is edited as
+  Markdown (`Format::editing`, so a `.txt` with Markdown in plain text too); elsewhere a drop is
+  refused with a toast. Only `.md` notes have an image folder (`links::assets_owner`): a
+  `.markdown` beside one would claim the same folder. Any other note keeps the pictures added to it
+  in the shared folder when Settings says "beside the note" (`attach::storage_for`). Pictures that
+  finish after the text stopped being Markdown are not added (`finish_import`), and queued ones
+  wait in the editor until it is Markdown again. Moves rewrite image links only in text edited as
+  Markdown (`NoteStore::holds_image_links`, which knows the Markdown in plain text setting, kept in
+  step by `images_tick`), so other formats keep their text exactly, and a folder holding a document
+  of any format is never taken for an image folder (`store::files_only`).
+* Never read an image file on the UI thread. `ImageCache` sends header probes and decodes to one
+  worker thread (it exits when idle); a probe whose file stamp is unchanged is answered without
+  reading. Textures are decoded at the drawn size, dropped after 45 s off screen, and kept under a
+  128 MiB budget. JPEG sizes come from the markers (`jpeg_size`), never a full read.
+* Drops come from `raw.dropped_files`. The editor takes everything except `.ics`, which stays for
+  the calendar. `Imports` copies on a background thread and answers per file; finished copies
+  are inserted through `EditorState::insert_image`, one undo step each. A picture goes on a line
+  of its own (`view::insertion`); on an empty line it goes above it, so the blank line that parts
+  two paragraphs survives a run of drops.
+* `add_image` opens the source once (`open_image`) and sniffs, compares and copies from that
+  handle, never the path again. Copies are written into a unique `create_new` file in the hidden
+  `notes/.incoming` folder (checked to be a real folder) and only then published under their name
+  with `rename_no_replace`, so two copies never share a file and a moving note takes no
+  half-written file along. Copies a crash left there (`part_name` files only) go after a day.
+* `Imports::take` runs `NoteStore::settle` on the UI thread: it applies only the moves recorded
+  after the batch started (notes, folders, and the image files of `NoteStore::image_moves`, files
+  first), links the file where it is, and adopts a note-folder copy into the note's current
+  `.assets` folder. A copy for a closed note goes through `Imports::discard`, which waits until no
+  running import could reuse it and keeps it if another result links it. It records the
+  copy's file identity and deletes only that file, never one that replaced it at that name.
+* A drop point (a point) and the link of the image a found file is for (a span over its
+  destination) are `Marks` in the editor while copies run. They follow every frame's change by
+  prefix/suffix diff, and known edits exactly: the find bar's replacements (`follow_edits`), the
+  note-link updates `links_after` and `links_after_retitle` make to the open note
+  (`text_edited`, which first follows any change it hasn't seen yet), and a move's image-link
+  rewrite (`text_replaced` → `follow_rewrite`, after following the text it applies to). Any
+  outside change to the open text with more than one edit must report them this way. Any
+  edit inside a span except a rewrite loses it, so a relink never overwrites a link changed
+  meanwhile; a lost drop point still takes its picture where the text around it was deleted.
+  A file chosen again for the same image supersedes the earlier request (`superseded`), so the
+  latest choice wins whichever copy finishes first; for the file chooser only once it returns a
+  file (`choosing`, `EditorState::chosen`). A finished file whose mark is gone (its note was
+  closed, even if it was opened again) is never placed by guessing: `finish_import` takes the
+  copy back, and a relink never falls back to searching by destination. A reload keeps the
+  marks and the finished pictures still queued. The start of each frame follows the last
+  frame's typing with the caret as a hint (`Marks::follow_near`), so a drop inside a run of the
+  same letters stays between the same ones.
+  Release a mark on every path that drops its file. Queued pictures follow a move (`note_moved`).
+* Only a folder holding nothing but files (`store::files_only`) is treated as a note's image
+  folder: moved, deleted, hidden in the tree and in trash items. A folder inside it, even a hidden
+  one, or an entry that can't be read makes it the user's folder. The shared folder is hidden only
+  while it holds pictures alone (`store::pictures_only`, by name), and Settings can never name it
+  like a note's own folder (`clean_folder` refuses `*.assets`), so no folder serves both. Moving onto a taken image folder
+  merges into it (`FolderMove::Merged`): only ordinary files move, each mapped one by one (also
+  when the merge stops part way), clashes numbered. Links to files that weren't there keep naming
+  the old folder, never the other folder's file of that name. A folder with notes in the way stays put and
+  the links point to where the images stayed.
+* A move rewrites image links in the note's earlier versions too (`rewrite_version_links`), so a
+  restored version finds its pictures. `follow_images` therefore runs before `follow_history`.
+* In the editor, pictures are room opened under their line by shifting galley rows (`open_gaps`),
+  so the TextEdit's caret, selection and undo keep working on the plain text. The gapped galley is
+  cached by base galley, cache generation and look; never rebuild it every frame. The generation
+  changes whenever the room a picture needs may have: a size becomes known or changes, a card
+  takes its place (a failed decode), or search results change a card's height.
+* Security: `Request::Open` reaches the system opener only for an existing file that
+  `attach::looks_like_image`; the search for a missing file is bounded and skips hidden folders and
+  links. Web and `data:` images are shown as links, never fetched.
+* **Find it** searches the notes first and goes on to Downloads, Desktop, Pictures and Documents
+  only for a name the notes don't have: macOS asks the user before an app first reads those
+  folders, and the search waits on that question. One search runs at a time; paths asked for
+  meanwhile wait in `ImageCache::found` and are searched for together next (`next_search`).
 
 ## Links between notes
 

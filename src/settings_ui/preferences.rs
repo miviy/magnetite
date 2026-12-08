@@ -3,7 +3,10 @@
 use super::{hex, parse_days, plural_days, reminder_label, zoom_slider, REMINDER_CHOICES};
 use crate::customize::{self, LayoutItem, NoteNav, SidebarLayout, TaskNav, Tool};
 use crate::icons::{self, Icon};
-use crate::model::{CalendarView, Settings, Smart, SortBy, ThemeChoice, ViewMode, CALENDAR_HOUR_HEIGHT, LIST_COLORS, MAX_REMINDER_SNOOZE_MIN};
+use crate::model::{
+    CalendarView, ImageDisplay, ImageStorage, Settings, Smart, SortBy, ThemeChoice, ViewMode, CALENDAR_HOUR_HEIGHT, IMAGE_MAX_HEIGHT, IMAGE_WIDTH_PCT,
+    LIST_COLORS, MAX_REMINDER_SNOOZE_MIN,
+};
 use crate::notes::format::Kind;
 use crate::theme;
 use eframe::egui::{self, Response, RichText, Ui};
@@ -324,6 +327,7 @@ pub(super) fn notes(ui: &mut Ui, s: &mut Settings, d: &Settings) {
             d.editor_continue_lists,
         );
     });
+    images(ui, s, d);
     group(ui, "Links", |ui| {
         toggle(ui, "Suggest notes after [[", &mut s.link_suggestions, d.link_suggestions);
         ui.add_enabled_ui(s.link_suggestions, |ui| {
@@ -335,6 +339,35 @@ pub(super) fn notes(ui: &mut Ui, s: &mut Settings, d: &Settings) {
         toggle(ui, "Show linked notes", &mut s.editor_show_backlinks, d.editor_show_backlinks);
     });
     toolbar_tools(ui, s, d);
+}
+
+/// Where images dropped on a note are kept, and how notes show them.
+fn images(ui: &mut Ui, s: &mut Settings, d: &Settings) {
+    group(ui, "Images", |ui| {
+        row(ui, "Keep dropped images in", &mut s.image_storage, d.image_storage, |ui, v| {
+            choice(ui, v, &ImageStorage::ALL, ImageStorage::label).on_hover_text(match *v {
+                ImageStorage::NoteFolder => "A copy goes in a folder beside the note, named after it (Lecture.assets). It moves and is renamed with the note.",
+                ImageStorage::SharedFolder => "A copy goes in one folder inside your notes folder, used by every note.",
+                ImageStorage::LinkOriginal => "No copy is made: the note links to the file where it is. If the file moves, the note offers to find it again.",
+            })
+        });
+        if s.image_storage == ImageStorage::SharedFolder {
+            row(ui, "Shared folder", &mut s.image_folder, d.image_folder.clone(), |ui, v| {
+                ui.add(egui::TextEdit::singleline(v).desired_width(180.0).hint_text(crate::model::DEFAULT_IMAGE_FOLDER))
+                    .on_hover_text("A folder inside your notes folder. It is hidden from the notes list while it holds only images.")
+            });
+        }
+        row(ui, "Show images", &mut s.image_display, d.image_display, |ui, v| {
+            choice(ui, v, &ImageDisplay::ALL, ImageDisplay::label).on_hover_text("Links stay ordinary Markdown either way, so other apps can show the images too.")
+        });
+        row(ui, "Widest image", &mut s.image_width, d.image_width, |ui, v| {
+            number(ui, v, IMAGE_WIDTH_PCT, "% of the text", 0.5)
+                .on_hover_text("Pictures are never shown larger than they are. A size picked for one image (right-click it) wins.")
+        });
+        row(ui, "Tallest image", &mut s.image_max_height, d.image_max_height, |ui, v| {
+            number(ui, v, IMAGE_MAX_HEIGHT, " pt", 2.0)
+        });
+    });
 }
 
 /// Which formatting tools the toolbar shows for each kind of document, and

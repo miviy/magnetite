@@ -22,7 +22,8 @@
 //! except through `NoteStore`, and every error becomes a toast.
 
 use std::collections::HashSet;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::mpsc::Receiver;
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant, SystemTime};
 
@@ -37,7 +38,14 @@ use eframe::egui::{
 use crate::customize::{LayoutItem, NoteNav};
 use crate::icons::{self, Icon};
 use crate::model::contains_ci;
+use crate::model::ImageStorage;
 use crate::notes::editor;
+use crate::notes::images::{
+    attach, clean_folder,
+    import::{Done, Imports, Purpose},
+    links,
+    view::Request,
+};
 use crate::notes::format::{self, Format, Kind, Lang};
 use crate::shortcuts::Action as Shortcut;
 use crate::notes::links::{
@@ -225,12 +233,23 @@ pub struct NotesUi {
     children: Vec<(Child, String)>,
     /// The open note's version history, shown instead of the editor.
     history: Option<history::HistoryView>,
+    /// Image files being added to notes.
+    imports: Imports,
+    /// The file chooser, open to pick an image for a note.
+    image_pick: Option<ImagePick>,
     /// Where every note's links lead, and which notes link to each note.
     links: LinkIndex,
     /// Links that could not be updated after a move (shown as a warning).
     link_problems: Vec<linking::LinkProblem>,
     /// The open note's backlinks and broken links, for the side panel.
     linked_from: linking::LinkedFrom,
+}
+
+/// A file chooser asking for an image, and what it is for.
+struct ImagePick {
+    rx: Receiver<crate::feeds::Picked>,
+    note: String,
+    purpose: Purpose,
 }
 
 impl Default for NotesUi {
@@ -266,6 +285,8 @@ impl Default for NotesUi {
             tree_scroll: (0.0, 0.0),
             children: Vec::new(),
             history: None,
+            imports: Imports::default(),
+            image_pick: None,
             links: LinkIndex::default(),
             link_problems: Vec::new(),
             linked_from: linking::LinkedFrom::default(),
@@ -323,6 +344,7 @@ enum Action {
     JumpTo(usize),
     Link(String),
     History,
+    InsertImage,
     /// Open a note with the caret at a char index (a link to the open note).
     OpenAt(String, usize),
     /// Create the note a link inserted from the suggestions names.
@@ -463,11 +485,144 @@ fn tick(ui: &egui::Ui, st: &mut AppState) {
     if std::mem::take(&mut st.notes_ui.request_history) {
         history::open(st);
     }
+    images_tick(ctx, st);
 
     sync_open_note(st);
     // Re-reads only the notes that changed since the last scan.
     if st.notes_ui.links.stale(&st.notes) {
         linking::refresh_index(st);
+    }
+}
+
+/// Keep the hidden shared image folder in step with Settings, and take
+/// finished image copies and file choices.
+fn images_tick(ctx: &egui::Context, st: &mut AppState) {
+    let folder = clean_folder(&st.settings.image_folder).unwrap_or_else(|| crate::model::DEFAULT_IMAGE_FOLDER.to_owned());
+    if st.notes.image_folder != folder {
+        st.notes.image_folder = folder;
+        st.notes.scan();
+    }
+    st.notes.markdown_in_text = st.settings.markdown_in_text;
+    for done in st.notes_ui.imports.take(&st.notes) {
+        finish_import(st, done);
+    }
+    for (file, e) in st.notes_ui.imports.discard_errors() {
+        st.toast_err(format!("Could not remove the unused copy \u{201c}{}\u{201d}: {e}", display_name(&file)));
+    }
+    let Some(pick) = st.notes_ui.image_pick.as_ref() else { return };
+    let Some(result) = crate::feeds::poll(&pick.rx) else { return };
+    let Some(pick) = st.notes_ui.image_pick.take() else { return };
+    if let Some(Ok(Some(path))) = result {
+        st.editor.chosen(pick.purpose.mark());
+        let storage = st.settings.image_storage;
+        add_images(ctx, st, pick.note, vec![path], pick.purpose, storage);
+        return;
+    }
+    // Nothing chosen: nothing will arrive at the place it was for.
+    st.editor.release_mark(pick.purpose.mark());
+    match result {
+        Some(Err(e)) => st.toast_err(e),
+        None => st.toast_err("The file chooser closed without an answer"),
+        _ => {}
+    }
+}
+
+/// Add image files to the note at `note`, in the background.
+fn add_images(ctx: &egui::Context, st: &mut AppState, note: String, files: Vec<PathBuf>, purpose: Purpose, storage: ImageStorage) {
+    // The folder in effect, as the notes tree hides it (Settings may hold an invalid one).
+    let (root, shared) = (st.notes.root.clone(), st.notes.image_folder.clone());
+    let storage = attach::storage_for(&note, storage);
+    st.notes_ui.imports.start(ctx, root, note, files, purpose, storage, shared);
+}
+
+/// Put a finished image copy into its note: at the caret, or as the new
+/// file of an image that was missing.
+fn finish_import(st: &mut AppState, done: Done) {
+    let name = done.source.file_name().map_or_else(|| done.source.display().to_string(), |n| n.to_string_lossy().into_owned());
+    let added = match done.result {
+        Ok(added) => added,
+        Err(e) => {
+            st.editor.release_mark(done.purpose.mark());
+            st.toast_err(format!("Couldn't add \u{201c}{name}\u{201d}: {e}"));
+            return;
+        }
+    };
+    // Its mark goes with the note: once the note was closed (even if it was
+    // opened again since), the picture has no place, and a copy nothing
+    // links to is taken back.
+    let open = st.open_note.as_ref().filter(|n| n.rel == done.note && done.purpose.mark().is_none_or(|m| st.editor.has_mark(m)));
+    let Some(note) = open else {
+        st.editor.release_mark(done.purpose.mark());
+        st.notes_ui.imports.discard(&st.notes, &added);
+        st.toast(format!("\u{201c}{name}\u{201d} wasn't added: \u{201c}{}\u{201d} was closed first", display_name(&done.note)));
+        return;
+    };
+    // Markdown in plain text may have been turned off meanwhile.
+    if editing_format(st, note) != Format::Markdown {
+        st.editor.release_mark(done.purpose.mark());
+        st.notes_ui.imports.discard(&st.notes, &added);
+        st.toast(format!("\u{201c}{name}\u{201d} wasn't added: \u{201c}{}\u{201d} isn't edited as Markdown now", display_name(&done.note)));
+        return;
+    }
+    // The file may sit where a missing image was looked for: look again now.
+    let file = links::parse_destination(&added.dest).and_then(|d| attach::resolve_file(&st.notes.root, &note.rel, &d.target));
+    if let Some(file) = file {
+        st.editor.refresh_image(&file);
+    }
+    match done.purpose {
+        Purpose::Insert(mark) => st.editor.insert_image(added.markup, mark),
+        Purpose::Relink(relink) => st.editor.relink_image(relink, added.dest),
+    }
+}
+
+/// Ask for an image file for the open note.
+fn pick_image(ctx: &egui::Context, st: &mut AppState, purpose: Purpose) {
+    // One chooser at a time.
+    let Some(note) = st.open_note.as_ref().map(|n| n.rel.clone()).filter(|_| st.notes_ui.image_pick.is_none()) else {
+        st.editor.release_mark(purpose.mark());
+        return;
+    };
+    let rx = crate::feeds::start_pick(ctx.clone(), crate::feeds::PickKind::Image);
+    st.notes_ui.image_pick = Some(ImagePick { rx, note, purpose });
+}
+
+/// Carry out what a click or menu choice on an image asked for.
+fn image_request(ctx: &egui::Context, st: &mut AppState, request: Request) {
+    let Some(note) = st.open_note.as_ref().map(|n| n.rel.clone()) else { return };
+    let name = |p: &Path| p.file_name().map_or_else(|| p.display().to_string(), |n| n.to_string_lossy().into_owned());
+    match request {
+        Request::Open(path) => {
+            // Only ever hand an image to the system opener, never a program
+            // or script that a note's link names.
+            if !attach::looks_like_image(&path) {
+                st.toast_err(format!("\u{201c}{}\u{201d} isn't an image, so it isn't opened from the note", name(&path)));
+            } else if !path.is_file() {
+                st.toast_err(format!("\u{201c}{}\u{201d} isn't there anymore", name(&path)));
+            } else {
+                spawn_helper(st, open_command(&path), "the image");
+            }
+        }
+        Request::Reveal(path) => {
+            if path.exists() {
+                spawn_helper(st, reveal_command(&path), "the file manager");
+            } else {
+                st.toast_err(format!("\u{201c}{}\u{201d} isn't there anymore", name(&path)));
+            }
+        }
+        Request::Locate(relink) => pick_image(ctx, st, Purpose::Relink(relink)),
+        Request::Use(relink, file) => {
+            let storage = st.settings.image_storage;
+            add_images(ctx, st, note, vec![file], Purpose::Relink(relink), storage);
+        }
+        Request::CopyIn(relink, file) => {
+            let storage = match st.settings.image_storage {
+                ImageStorage::LinkOriginal => ImageStorage::NoteFolder,
+                storage => storage,
+            };
+            add_images(ctx, st, note, vec![file], Purpose::Relink(relink), storage);
+        }
+        // The editor makes these itself.
+        Request::Change(_) | Request::Caret(_) => {}
     }
 }
 
@@ -532,7 +687,7 @@ fn check_external_change(st: &mut AppState) {
         }
         st.open_note = Some(disk_note);
         history::reload(st);
-        st.editor.on_note_opened();
+        st.editor.on_note_reloaded();
         st.notes_ui.outline.stale = true;
         check_auto_name(st);
     } else if st.notes_ui.conflict_warned != key {
@@ -1379,11 +1534,8 @@ fn note_page(ui: &mut egui::Ui, st: &mut AppState) {
     }
 
     if let Some(note) = st.open_note.as_mut() {
-        let notes = &st.notes;
-        let folder = parent_rel(&note.rel).to_owned();
-        let resolve = |raw: &str| attachment(notes, &folder, raw);
-        let links = editor::Links { index: &st.notes_ui.links, notes };
-        let out = editor::show(ui, note, &mut st.editor, &st.settings, &st.keymap, st.key_scopes, st.palette.open, Some(links), &resolve);
+        let links = editor::Links { index: &st.notes_ui.links, notes: &st.notes };
+        let out = editor::show(ui, note, &mut st.editor, &st.notes.root, &st.settings, &st.keymap, st.key_scopes, st.palette.open, Some(links));
         if let Some(dest) = out.create_note {
             actions.push(Action::CreateLinked(dest));
         }
@@ -1397,6 +1549,20 @@ fn note_page(ui: &mut egui::Ui, st: &mut AppState) {
         }
         if let Some(link) = out.open_link {
             actions.push(Action::Link(link));
+        }
+        if out.dropped.is_empty() {
+        } else if note.format().editing(st.settings.markdown_in_text) == Format::Markdown {
+            let (note, storage) = (note.rel.clone(), st.settings.image_storage);
+            add_images(ui.ctx(), st, note, out.dropped, Purpose::Insert(out.drop_mark), storage);
+        } else {
+            let name = format::label(&note.rel).to_owned();
+            st.toast_err(format!("Pictures can go only in Markdown notes, not in \u{201c}{name}\u{201d}"));
+        }
+        if out.missed > 0 {
+            st.toast("The image was changed while its file was being added, so its link stayed as it was");
+        }
+        for request in out.images {
+            image_request(ui.ctx(), st, request);
         }
     }
     // The status line is painted after the editor so it reflects this
@@ -1453,9 +1619,10 @@ fn view_controls(ui: &mut egui::Ui, st: &mut AppState, pal: &Palette, wide: bool
     let tasks_on = st.settings.tasks_section;
     let rename_keys = st.keymap.hint(Shortcut::RenameNote);
     let history_keys = st.keymap.hint(Shortcut::VersionHistory);
+    let pictures = format == Format::Markdown;
     // Markdown can be edited formatted or as its source.
-    let source = (format == Format::Markdown).then_some(st.settings.editor_markdown);
-    egui::Popup::menu(&more).show(|ui| more_menu(ui, note, pal, tasks_on, source, [&rename_keys, &history_keys], actions));
+    let source = pictures.then_some(st.settings.editor_markdown);
+    egui::Popup::menu(&more).show(|ui| more_menu(ui, note, pal, tasks_on, pictures, source, [&rename_keys, &history_keys], actions));
 
     if format.has_outline() {
         let shown = st.settings.editor_show_outline && wide;
@@ -1574,9 +1741,21 @@ fn format_chip(ui: &mut egui::Ui, note: &OpenNote, markdown_in_text: bool, pal: 
 }
 
 /// `keys`: the current shortcuts for Rename and Version history.
+/// `pictures`: the note is edited as Markdown, so pictures can go in.
 /// `source`: for a document edited as Markdown, whether its source is edited
 /// instead of formatted text.
-fn more_menu(ui: &mut egui::Ui, note: &OpenNote, pal: &Palette, tasks_on: bool, source: Option<bool>, keys: [&str; 2], actions: &mut Vec<Action>) {
+// Each flag decides a separate item of the menu.
+#[allow(clippy::too_many_arguments)]
+fn more_menu(
+    ui: &mut egui::Ui,
+    note: &OpenNote,
+    pal: &Palette,
+    tasks_on: bool,
+    pictures: bool,
+    source: Option<bool>,
+    keys: [&str; 2],
+    actions: &mut Vec<Action>,
+) {
     let rel = note.rel.as_str();
     let format = note.format();
     let [rename_keys, history_keys] = keys;
@@ -1586,6 +1765,9 @@ fn more_menu(ui: &mut egui::Ui, note: &OpenNote, pal: &Palette, tasks_on: bool, 
     }
     if ui.add(egui::Button::new("Rename").shortcut_text(rename_keys)).clicked() {
         actions.push(Action::FocusTitle);
+    }
+    if pictures && ui.button("Insert image\u{2026}").on_hover_text("Adds it at the caret. You can also drop images onto the note").clicked() {
+        actions.push(Action::InsertImage);
     }
     let reveal = if ui.ctx().os() == egui::os::OperatingSystem::Mac { "Show in Finder" } else { "Show in file manager" };
     if ui.button(reveal).clicked() {
@@ -1860,6 +2042,11 @@ fn apply(ui: &egui::Ui, st: &mut AppState, action: Action) {
         Action::DismissLinkProblems => st.notes_ui.link_problems.clear(),
         Action::Link(link) => handle_link(ui, st, &link),
         Action::History => history::open(st),
+        Action::InsertImage => {
+            // The chosen file goes where the caret is now, even if typing moves on.
+            let mark = st.open_note.as_ref().map(|n| st.editor.mark_caret(&n.text, 1));
+            pick_image(ui.ctx(), st, Purpose::Insert(mark));
+        }
     }
 }
 
@@ -2263,9 +2450,21 @@ pub(crate) fn relocate_auto_names(st: &mut AppState, old: &str, new: Option<&str
 /// Update every reference to a renamed / moved item.
 fn path_changed(st: &mut AppState, old: &str, new: &str) {
     relocate_auto_names(st, old, Some(new));
+    // Image files that went along: files first, then the note or folder.
+    let mut moved = std::mem::take(&mut st.notes.image_moves);
+    // Other notes may show pictures from the files that moved: the note's
+    // own images, or anything in a folder.
+    let files = match moved.is_empty() {
+        false => moved.clone(),
+        true if is_dir(&st.notes.entries, new) => vec![(old.to_owned(), new.to_owned())],
+        true => Vec::new(),
+    };
+    moved.push((old.to_owned(), new.to_owned()));
     let nui = &mut st.notes_ui;
     if let Some(n) = st.open_note.as_mut() {
         if let Some(r) = rewrite_rel(old, new, &n.rel) {
+            // Pictures still to go into it get links for where it is now.
+            st.editor.note_moved(&n.rel, &r, &moved);
             n.rel = r;
             nui.title_for = None; // resync the title field with the (sanitised) new name
             // Its folders were re-keyed below / revealed by the caller; don't
@@ -2273,6 +2472,52 @@ fn path_changed(st: &mut AppState, old: &str, new: &str) {
             nui.revealed_for = Some(n.rel.clone());
             nui.conflict_warned = None;
             nui.outline.stale = true;
+        } else {
+            // It stayed, but pictures waiting to go into it may have moved.
+            st.editor.note_moved(&n.rel, &n.rel, &moved);
+        }
+    }
+    // Images being added, or chosen, for a note that moved go with it.
+    for (from, to) in &moved {
+        nui.imports.follow(from, to);
+    }
+    if let Some(pick) = nui.image_pick.as_mut() {
+        if let Some(r) = rewrite_rel(old, new, &pick.note) {
+            pick.note = r;
+        }
+    }
+    // The move rewrote the open note's image links on disk (it was saved
+    // first): make the same edits to the open text, keeping the caret.
+    let rewrites = std::mem::take(&mut st.notes.link_rewrites);
+    // A note named from its first line is recognized by its content, open
+    // or not: its naming record follows the rewrite, if it described the
+    // text the move rewrote.
+    for rw in &rewrites {
+        if let Some(record) = st.store.auto_note_names.get_mut(super::path_key(&rw.rel).as_ref()) {
+            if record.hash == Some(rw.before) {
+                record.hash = Some(rw.after);
+                st.store.dirty = true;
+            }
+        }
+    }
+    let mut reload = false;
+    if let Some(n) = st.open_note.as_mut() {
+        match rewrites.iter().find(|r| r.rel == n.rel) {
+            Some(rw) if rw.before == n.saved_hash && !n.is_dirty() => {
+                let selection = st.editor.selection();
+                let shift = |i| links::shift_char_index(&n.text, &rw.edits, i);
+                let selection = shift(selection.start)..shift(selection.end);
+                let after = links::apply(&n.text, &rw.edits);
+                let before = std::mem::replace(&mut n.text, after);
+                n.saved_hash = crate::notes::store::hash_str(&n.text);
+                n.disk_mtime = st.notes.mtime(&n.rel);
+                st.editor.text_replaced(selection, &before, &rw.edits, &n.text);
+                nui.outline.stale = true;
+            }
+            // Another program changed the file before the move rewrote it:
+            // take the rewritten file now, before the stale links are edited.
+            Some(_) => reload = !n.is_dirty(),
+            None => {}
         }
     }
     if nui.expanded.iter().any(|k| rewrite_rel(old, new, k).is_some()) {
@@ -2313,6 +2558,10 @@ fn path_changed(st: &mut AppState, old: &str, new: &str) {
         if let Some(np) = t.note.as_deref().and_then(|p| rewrite_rel(old, new, p)) {
             t.note = Some(np);
         }
+    }
+    linking::image_links_after(st, &files, new);
+    if reload {
+        check_external_change(st);
     }
 }
 
@@ -2800,6 +3049,8 @@ pub(crate) fn follow_first_line(st: &mut AppState) {
             // The note lives at this name again: links to it need no alias.
             st.store.note_aliases.remove(super::path_key(&new_rel).as_ref());
             path_changed(st, &old, &new_rel);
+            // The move may have rewritten the note's image links (and its saved hash).
+            let hash = st.open_note.as_ref().filter(|n| n.rel == new_rel).map_or(hash, |n| n.saved_hash);
             st.store.auto_note_names.insert(super::path_key(&new_rel).into_owned(), crate::model::AutoName::new(name, Some(hash)));
             // Links that name the old file keep opening the note, even in
             // files the link update can't reach.
@@ -2886,7 +3137,8 @@ pub fn name_from_text(text: &str) -> Option<String> {
         lines.next(); // YAML front matter
         lines.by_ref().find(|l| l.trim_end() == "---")?;
     }
-    let line = lines.map(str::trim).find(|l| !l.is_empty())?;
+    // An image is not a title: the first line with words is.
+    let line = lines.map(str::trim).find(|l| !l.is_empty() && !crate::notes::markdown::only_images(l))?;
     if crate::notes::markdown::is_fence_line(line) {
         return None;
     }
@@ -4223,6 +4475,303 @@ mod tests {
         commit_title(&mut st);
         assert!(st.notes.exists(rel));
         assert!(!st.notes.exists("Lecture.md"));
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    /// Wait for background image copies, then hand them to the note.
+    fn finish_images(st: &mut AppState, ctx: &egui::Context) {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while st.notes_ui.imports.busy() && Instant::now() < deadline {
+            images_tick(ctx, st);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        images_tick(ctx, st);
+    }
+
+    #[test]
+    fn an_automatic_name_keeps_following_after_its_image_links_were_rewritten() {
+        let root = std::env::temp_dir().join(format!("magnetite-auto-name-images-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let mut st = AppState::new(crate::storage::Storage::new(root.clone()));
+        let rel = new_note(&mut st, None, NewName::FirstLine(UNTITLED), Format::Markdown, "", Caret::Start).unwrap();
+        let assets = links::assets_rel(&rel).unwrap();
+        std::fs::create_dir_all(st.notes.abs(&assets).unwrap()).unwrap();
+        std::fs::write(st.notes.abs(&format!("{assets}/a.png")).unwrap(), crate::notes::images::test_png(1)).unwrap();
+        let n = st.open_note.as_mut().unwrap();
+        n.text = format!("# Cells\n![a](<{}>)\n", assets.rsplit('/').next().unwrap().to_owned() + "/a.png");
+        n.last_edit = Some(Instant::now());
+        assert!(st.save_all());
+        let n = st.open_note.as_ref().unwrap();
+        assert_eq!((n.rel.as_str(), n.text.as_str()), ("Notes/Cells.md", "# Cells\n![a](Cells.assets/a.png)\n"));
+        let record = st.store.auto_note_names.get(super::super::path_key("Notes/Cells.md").as_ref()).map(|r| r.hash);
+        assert_eq!(record, Some(Some(n.saved_hash)), "the record is of the text on disk now");
+        check_auto_name(&mut st);
+        assert!(st.store.auto_note_names.contains_key(super::super::path_key("Notes/Cells.md").as_ref()));
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    /// A closed note named from its first line moves with its folder, and
+    /// the move rewrites its image links: it still follows its first line.
+    #[test]
+    fn a_closed_automatic_name_keeps_following_after_a_move_rewrote_it() {
+        let root = std::env::temp_dir().join(format!("magnetite-auto-name-moved-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let mut st = AppState::new(crate::storage::Storage::new(root.clone()));
+        let bio = st.notes.create_dir("", "Bio").unwrap();
+        st.notes.create_dir("", "Archive").unwrap();
+        let text = "Cells\n![a](../Attachments/a.png)\n";
+        st.notes.write("Bio/Cells.md", text).unwrap();
+        st.notes.scan();
+        let key = |rel: &str| super::super::path_key(rel).into_owned();
+        let named = crate::model::AutoName::new("Cells", Some(crate::notes::store::hash_str(text)));
+        st.store.auto_note_names.insert(key("Bio/Cells.md"), named);
+        move_item(&mut st, &bio, "Archive");
+        let moved = st.notes.read("Archive/Bio/Cells.md").unwrap();
+        assert_eq!(moved, "Cells\n![a](../../Attachments/a.png)\n");
+        let record = st.store.auto_note_names.get(&key("Archive/Bio/Cells.md")).and_then(|r| r.hash);
+        assert_eq!(record, Some(crate::notes::store::hash_str(&moved)));
+        assert!(st.open_note("Archive/Bio/Cells.md"));
+        check_auto_name(&mut st);
+        assert!(st.store.auto_note_names.contains_key(&key("Archive/Bio/Cells.md")));
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    /// A plain text note edited as Markdown takes pictures with the default
+    /// setting too: it has no folder of its own beside it, so they go in
+    /// the shared folder.
+    #[test]
+    fn pictures_for_a_note_without_its_own_folder_go_in_the_shared_folder() {
+        let root = std::env::temp_dir().join(format!("magnetite-image-txt-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let notes = root.join("notes");
+        let mut st = AppState::new(crate::storage::Storage::new(root.clone()));
+        let ctx = egui::Context::default();
+        st.settings.markdown_in_text = true;
+        st.notes.write("Plan.txt", "Plan\n").unwrap();
+        st.notes.scan();
+        assert!(st.open_note("Plan.txt"));
+        let photo = root.join("photo.png");
+        std::fs::write(&photo, crate::notes::images::test_png(1)).unwrap();
+        add_images(&ctx, &mut st, "Plan.txt".into(), vec![photo], Purpose::Insert(None), ImageStorage::NoteFolder);
+        finish_images(&mut st, &ctx);
+        assert!(st.toasts.iter().all(|t| !t.text.contains("add")), "{:?}", st.toasts.iter().map(|t| &t.text).collect::<Vec<_>>());
+        assert!(notes.join("Attachments/photo.png").is_file() && !notes.join("Plan.assets").exists());
+        assert_eq!(editor::pending_inserts(&st.editor), ["![photo](Attachments/photo.png)"]);
+        // Markdown in plain text turned off before a copy finishes: the
+        // picture isn't added, and its copy is taken back.
+        let other = root.join("other.png");
+        std::fs::write(&other, crate::notes::images::test_png(2)).unwrap();
+        add_images(&ctx, &mut st, "Plan.txt".into(), vec![other], Purpose::Insert(None), ImageStorage::NoteFolder);
+        st.settings.markdown_in_text = false;
+        finish_images(&mut st, &ctx);
+        assert!(st.toasts.iter().any(|t| t.text.contains("isn't edited as Markdown now")));
+        assert!(!notes.join("Attachments/other.png").exists());
+        assert_eq!(editor::pending_inserts(&st.editor).len(), 1);
+        // A note with a folder of its own keeps using it.
+        assert_eq!(attach::storage_for("Bio/Cells.md", ImageStorage::NoteFolder), ImageStorage::NoteFolder);
+        assert_eq!(attach::storage_for("Plan.txt", ImageStorage::LinkOriginal), ImageStorage::LinkOriginal);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_copy_for_a_closed_note_is_removed_and_a_changed_file_is_reloaded_after_a_move() {
+        let root = std::env::temp_dir().join(format!("magnetite-image-closed-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let notes = root.join("notes");
+        let mut st = AppState::new(crate::storage::Storage::new(root.clone()));
+        let ctx = egui::Context::default();
+        let bio = st.notes.create_dir("", "Bio").unwrap();
+        st.notes.write("Bio/Cells.md", "Cells\n").unwrap();
+        st.notes.write("Bio/Other.md", "Other\n").unwrap();
+        st.notes.scan();
+        assert!(st.open_note("Bio/Cells.md"));
+        let photo = root.join("photo.png");
+        std::fs::write(&photo, crate::notes::images::test_png(1)).unwrap();
+        // The note closes before its picture is copied: no copy is left behind.
+        add_images(&ctx, &mut st, "Bio/Cells.md".into(), vec![photo], Purpose::Insert(None), ImageStorage::NoteFolder);
+        assert!(st.open_note("Bio/Other.md"));
+        finish_images(&mut st, &ctx);
+        assert!(!notes.join("Bio/Cells.assets").exists());
+        assert!(st.toasts.iter().any(|t| t.text.contains("was closed first")));
+
+        // Another program changed the open note just before it moved: the
+        // open text becomes the moved file, links and all.
+        assert!(st.open_note("Bio/Cells.md"));
+        std::fs::write(notes.join("Bio/Cells.md"), "Cells\n![x](../Attachments/x.png)\n").unwrap();
+        let lab = st.notes.create_dir(&bio, "Lab").unwrap();
+        move_item(&mut st, "Bio/Cells.md", &lab);
+        let n = st.open_note.as_ref().unwrap();
+        assert_eq!((n.rel.as_str(), n.text.as_str()), ("Bio/Lab/Cells.md", "Cells\n![x](../../Attachments/x.png)\n"));
+        assert!(!n.is_dirty());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn image_links_follow_moves_trash_and_relinks_of_their_note() {
+        let root = std::env::temp_dir().join(format!("magnetite-image-moves-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let notes = root.join("notes");
+        let mut st = AppState::new(crate::storage::Storage::new(root.clone()));
+        let ctx = egui::Context::default();
+        let bio = st.notes.create_dir("", "Bio").unwrap();
+        std::fs::create_dir_all(notes.join("Attachments")).unwrap();
+        std::fs::create_dir_all(notes.join("Bio/Cells.assets")).unwrap();
+        std::fs::write(notes.join("Attachments/cell.png"), crate::notes::images::test_png(1)).unwrap();
+        std::fs::write(notes.join("Bio/Cells.assets/own.png"), crate::notes::images::test_png(2)).unwrap();
+        let outside = root.join("Elsewhere/far.png");
+        std::fs::create_dir_all(outside.parent().unwrap()).unwrap();
+        std::fs::write(&outside, crate::notes::images::test_png(3)).unwrap();
+        let far = links::absolute_link(&outside.canonicalize().unwrap()).unwrap();
+        let text = format!("Cells\n![cell](../Attachments/cell.png)\n![own](Cells.assets/own.png)\n![far](<{far}>)\nEnd");
+        st.notes.write("Bio/Cells.md", &text).unwrap();
+        st.notes.scan();
+        assert!(st.open_note("Bio/Cells.md"));
+        // The image folder and the shared folder are not notes-tree folders.
+        assert!(st.notes.entries.iter().all(|e| !e.rel.ends_with(".assets") && e.rel != "Attachments"), "{:?}", st.notes.entries);
+        let end = text.chars().count();
+        editor::jump_to(&mut st.editor, end);
+
+        // Moved deeper: the shared folder is one more level up, its own
+        // folder goes with it, the outside file stays as it is.
+        let lab = st.notes.create_dir(&bio, "Lab").unwrap();
+        move_item(&mut st, "Bio/Cells.md", &lab);
+        let moved = text.replace("../Attachments/", "../../Attachments/");
+        let n = st.open_note.as_ref().unwrap();
+        assert_eq!((n.rel.as_str(), n.text.as_str()), ("Bio/Lab/Cells.md", moved.as_str()));
+        assert!(!n.is_dirty(), "the open text is what is on disk");
+        assert_eq!(std::fs::read_to_string(notes.join("Bio/Lab/Cells.md")).unwrap(), moved);
+        assert!(notes.join("Bio/Lab/Cells.assets/own.png").is_file() && !notes.join("Bio/Cells.assets").exists());
+        assert_eq!(st.editor.selection(), end + 3..end + 3, "the caret stays on the same character");
+
+        // Renamed: its folder takes the new name and the link follows.
+        st.notes_ui.rename = Some(Rename { rel: "Bio/Lab/Cells.md".into(), buf: "Cell biology".into(), orig: "Cells".into(), focus: false });
+        commit_rename(&mut st);
+        let renamed = moved.replace("Cells.assets/", "<Cell biology.assets/").replace("own.png)", "own.png>)");
+        assert_eq!(st.open_note.as_ref().unwrap().text, renamed);
+        assert!(notes.join("Bio/Lab/Cell biology.assets/own.png").is_file());
+
+        // Trash and restore: its pictures go and come back with it.
+        st.open_note = None;
+        let trashed = st.notes.trash("Bio/Lab/Cell biology.md").unwrap();
+        assert!(!notes.join("Bio/Lab/Cell biology.assets").exists());
+        restore(&mut st, trashed.rsplit('/').next().unwrap());
+        assert_eq!(st.open_note.as_ref().unwrap().rel, "Bio/Lab/Cell biology.md");
+        assert!(notes.join("Bio/Lab/Cell biology.assets/own.png").is_file());
+        assert_eq!(st.open_note.as_ref().unwrap().text, renamed);
+
+        // The outside picture moves away; the copy found for it is kept
+        // with the note and the link points there.
+        let found = root.join("Downloads/far.png");
+        std::fs::create_dir_all(found.parent().unwrap()).unwrap();
+        std::fs::rename(&outside, &found).unwrap();
+        let dest = format!("<{far}>");
+        let near = renamed.find("![far]").unwrap();
+        let relink = crate::notes::images::view::Relink { dest: dest.clone(), near, mark: None };
+        image_request(&ctx, &mut st, Request::Use(relink.clone(), found.clone()));
+        finish_images(&mut st, &ctx);
+        assert_eq!(editor::pending_relinks(&st.editor), [(relink, "<Cell biology.assets/far.png>".to_owned())]);
+        assert!(notes.join("Bio/Lab/Cell biology.assets/far.png").is_file());
+
+        // Programs and scripts named by a note are never opened.
+        std::fs::write(root.join("run.command"), "echo hi").unwrap();
+        image_request(&ctx, &mut st, Request::Open(root.join("run.command")));
+        assert!(st.notes_ui.children.is_empty());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    /// Other notes can show pictures kept with a note, or in a folder
+    /// (linked where they are). When those files move with their note or
+    /// folder, the links follow: the open note's in the editor, the others'
+    /// on disk. Links to anything else stay exactly as written.
+    #[test]
+    fn pictures_shown_by_other_notes_stay_shown_when_their_files_move() {
+        let root = std::env::temp_dir().join(format!("magnetite-image-moves-elsewhere-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let notes = root.join("notes");
+        let mut st = AppState::new(crate::storage::Storage::new(root.clone()));
+        std::fs::create_dir_all(notes.join("Cells.assets")).unwrap();
+        std::fs::create_dir_all(notes.join("Photos")).unwrap();
+        std::fs::write(notes.join("Cells.assets/own.png"), crate::notes::images::test_png(1)).unwrap();
+        std::fs::write(notes.join("Photos/lab.png"), crate::notes::images::test_png(2)).unwrap();
+        std::fs::write(notes.join("other.png"), crate::notes::images::test_png(3)).unwrap();
+        st.notes.write("Cells.md", "# Cells\n![own](Cells.assets/own.png)\n").unwrap();
+        st.notes.write("Photos/Album.md", "![lab](lab.png)\n").unwrap();
+        let review = "![own](./Cells.assets/own.png) ![lab](Photos/lab.png)\n![other](./other.png) `![code](Cells.assets/own.png)`\n";
+        st.notes.write("Review.md", review).unwrap();
+        st.notes.write("Plain.txt", "![own](Cells.assets/own.png)\n").unwrap();
+        let open = "Open: ![own](Cells.assets/own.png) ![lab](Photos/lab.png)\nEnd\n";
+        st.notes.write("Lab.md", open).unwrap();
+        // Earlier versions show the picture too, even where the text no
+        // longer does.
+        st.notes.write("Old.md", "No pictures now\n").unwrap();
+        let shown = "Was: ![own](Cells.assets/own.png) ![other](other.png)\n";
+        for rel in ["Old.md", "Lab.md", "Plain.txt"] {
+            st.notes.keep_version(rel, shown.as_bytes(), None, None).unwrap();
+        }
+        st.notes.scan();
+        assert!(st.open_note("Lab.md"));
+        let end = open.chars().count();
+        editor::jump_to(&mut st.editor, end);
+
+        // The note with the pictures gets a new name.
+        st.notes_ui.rename = Some(Rename { rel: "Cells.md".into(), buf: "Biology".into(), orig: "Cells".into(), focus: false });
+        commit_rename(&mut st);
+        assert!(notes.join("Biology.assets/own.png").is_file());
+        let review = review.replacen("./Cells.assets/", "Biology.assets/", 1);
+        assert_eq!(st.notes.read("Review.md").unwrap(), review);
+        assert_eq!(st.notes.read("Plain.txt").unwrap(), "![own](Cells.assets/own.png)\n", "only Markdown holds image links");
+        let version = |st: &AppState, rel: &str| {
+            let versions = st.notes.versions(rel).unwrap();
+            assert_eq!(versions.len(), 1, "{rel}");
+            st.notes.version_text(rel, &versions[0]).unwrap()
+        };
+        let followed = shown.replace("Cells.assets/", "Biology.assets/");
+        assert_eq!(version(&st, "Old.md"), followed);
+        assert_eq!(version(&st, "Lab.md"), followed);
+        assert_eq!(version(&st, "Plain.txt"), shown);
+        // A note whose links followed keeps no version of the old ones:
+        // they would follow too, giving the text it has now.
+        assert!(st.notes.versions("Review.md").unwrap().is_empty());
+        let n = st.open_note.as_ref().unwrap();
+        let open = open.replace("Cells.assets/", "Biology.assets/");
+        assert_eq!(n.text, open);
+        assert!(!n.is_dirty(), "its saved text followed on disk too");
+        assert_eq!(st.notes.read("Lab.md").unwrap(), open);
+        assert_eq!(st.editor.selection(), end + 2..end + 2, "the caret stays on the same character");
+        assert!(st.save_all());
+        assert_eq!(st.notes.read("Lab.md").unwrap(), open);
+
+        // A folder of pictures gets a new name, while a picture from it
+        // still waits to go into the open note, which has unsaved changes.
+        st.editor.insert_image("![lab](Photos/lab.png)".into(), None);
+        st.open_note.as_mut().unwrap().text.push_str("Unsaved\n");
+        st.notes_ui.rename = Some(Rename { rel: "Photos".into(), buf: "Pictures".into(), orig: "Photos".into(), focus: false });
+        commit_rename(&mut st);
+        assert!(notes.join("Pictures/lab.png").is_file());
+        assert_eq!(editor::pending_inserts(&st.editor), ["![lab](Pictures/lab.png)"]);
+        let saved = open.replace("Photos/lab.png", "Pictures/lab.png");
+        let n = st.open_note.as_ref().unwrap();
+        assert_eq!(n.text, format!("{saved}Unsaved\n"));
+        assert!(n.is_dirty(), "unsaved changes stay unsaved");
+        assert_eq!(st.notes.read("Lab.md").unwrap(), saved);
+        // Saved after a while, the text it replaces becomes a version: with
+        // the links followed.
+        let long_ago = std::time::SystemTime::now() - std::time::Duration::from_secs(3600);
+        std::fs::File::options().write(true).open(notes.join("Lab.md")).unwrap().set_modified(long_ago).unwrap();
+        st.open_note.as_mut().unwrap().disk_mtime = st.notes.mtime("Lab.md");
+        assert!(st.save_all());
+        let versions = st.notes.versions("Lab.md").unwrap();
+        assert_eq!(st.notes.version_text("Lab.md", versions.last().unwrap()).unwrap(), saved);
+        assert_eq!(st.notes.read("Review.md").unwrap(), review.replace("Photos/lab.png", "Pictures/lab.png"));
+        assert_eq!(st.notes.read("Pictures/Album.md").unwrap(), "![lab](lab.png)\n");
+
+        // A note moving without pictures, or to the trash, leaves others alone.
+        let before = st.notes.read("Review.md").unwrap();
+        st.notes_ui.rename = Some(Rename { rel: "Lab.md".into(), buf: "Lab notes".into(), orig: "Lab".into(), focus: false });
+        commit_rename(&mut st);
+        st.open_note = None;
+        st.notes.trash("Biology.md").unwrap();
+        assert_eq!(st.notes.read("Review.md").unwrap(), before);
         std::fs::remove_dir_all(root).unwrap();
     }
 }

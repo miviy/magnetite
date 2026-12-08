@@ -155,15 +155,24 @@ pub fn rename_no_replace(src: &Path, dst: &Path) -> io::Result<()> {
             return Ok(());
         }
         let error = io::Error::last_os_error();
-        // Filesystems without an exclusive rename fall back to check-then-rename.
+        // Filesystems without an exclusive rename take the way below.
         if !matches!(error.raw_os_error(), Some(libc::EINVAL | libc::ENOTSUP | libc::ENOSYS)) {
             return Err(error);
         }
     }
-    // Files: a hard link publishes the name only if it is free, then the old
-    // name is removed. Folders can't be hard-linked, so they fall back to a
-    // check right before the rename.
-    if fs::symlink_metadata(src)?.is_file() {
+    rename_claiming(src, dst)
+}
+
+/// `rename_no_replace` without an exclusive rename. A file is hard-linked
+/// to its new name, which publishes it only if the name is free, and the
+/// old name is removed. Without hard links (and for folders) the new name
+/// is first claimed with an empty placeholder that only this call could
+/// create, and the rename then replaces that placeholder: a name that
+/// someone else took is never replaced. A move that fails takes back only
+/// the entry it made: one put in its place meanwhile stays.
+fn rename_claiming(src: &Path, dst: &Path) -> io::Result<()> {
+    let meta = fs::symlink_metadata(src)?;
+    if meta.is_file() {
         match fs::hard_link(src, dst) {
             Ok(()) => {
                 return match fs::remove_file(src) {
@@ -171,7 +180,7 @@ pub fn rename_no_replace(src: &Path, dst: &Path) -> io::Result<()> {
                     Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
                     Err(e) => {
                         // Undo the new name so the move either happens or doesn't.
-                        let _ = fs::remove_file(dst);
+                        remove_own(dst, entry_identity(&meta), false);
                         Err(e)
                     }
                     ok => ok,
@@ -181,10 +190,58 @@ pub fn rename_no_replace(src: &Path, dst: &Path) -> io::Result<()> {
             Err(_) => {} // the volume has no hard links
         }
     }
-    if dst.symlink_metadata().is_ok() {
-        return Err(io::Error::from(io::ErrorKind::AlreadyExists));
+    if !meta.is_dir() {
+        let placeholder = fs::OpenOptions::new().write(true).create_new(true).open(dst)?.metadata()?;
+        return fs::rename(src, dst).inspect_err(|_| remove_own(dst, entry_identity(&placeholder), false));
     }
-    fs::rename(src, dst)
+    // A rename may replace an empty folder on Unix; Windows never lets a
+    // rename replace a folder, so there the rename itself refuses.
+    #[cfg(unix)]
+    {
+        fs::create_dir(dst)?;
+        let placeholder = fs::symlink_metadata(dst).map(|m| entry_identity(&m));
+        fs::rename(src, dst).inspect_err(|_| {
+            if let Ok(made) = placeholder {
+                remove_own(dst, made, true);
+            }
+        })
+    }
+    #[cfg(not(unix))]
+    {
+        fs::rename(src, dst).map_err(|e| {
+            // Windows refuses a taken name with "access denied": report it
+            // as taken, as the other platforms do. Looking after the refusal
+            // decides nothing, so it opens no race.
+            if e.kind() == io::ErrorKind::PermissionDenied && fs::symlink_metadata(dst).is_ok() {
+                io::Error::new(io::ErrorKind::AlreadyExists, e)
+            } else {
+                e
+            }
+        })
+    }
+}
+
+/// What tells an entry apart from one put at its name later: device and
+/// inode on Unix; elsewhere its size and when it was last written.
+fn entry_identity(meta: &fs::Metadata) -> (u64, u64) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        (meta.dev(), meta.ino())
+    }
+    #[cfg(not(unix))]
+    {
+        let written = meta.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok());
+        (meta.len(), written.map_or(0, |d| d.as_nanos() as u64))
+    }
+}
+
+/// Remove `path` if it is still the entry `made` identifies (one this
+/// call created); anything else there now stays.
+fn remove_own(path: &Path, made: (u64, u64), dir: bool) {
+    if fs::symlink_metadata(path).is_ok_and(|m| entry_identity(&m) == made) {
+        let _ = if dir { fs::remove_dir(path) } else { fs::remove_file(path) };
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -594,6 +651,15 @@ pub fn sanitize_settings(mut s: Settings) -> Settings {
     s.calendar_day_start = s.calendar_day_start.min(23);
     s.calendar_event_minutes = s.calendar_event_minutes.clamp(5, 24 * 60);
     s.calendar_alert_min = s.calendar_alert_min.map(|m| m.min(7 * 24 * 60));
+    s.image_width = s.image_width.clamp(*crate::model::IMAGE_WIDTH_PCT.start(), *crate::model::IMAGE_WIDTH_PCT.end());
+    if !crate::model::IMAGE_MAX_HEIGHT.contains(&s.image_max_height) || !s.image_max_height.is_finite() {
+        s.image_max_height = d.image_max_height;
+    }
+    // A hand-edited folder that can't be a notebook-relative path falls back.
+    match crate::notes::images::clean_folder(&s.image_folder) {
+        Some(folder) => s.image_folder = folder,
+        None => s.image_folder = d.image_folder.clone(),
+    }
     if !s.tasks_section && !s.notes_section && !s.calendar_section {
         // A hand-edited file can't leave the window empty.
         s.tasks_section = true;
@@ -610,6 +676,53 @@ mod tests {
         let _ = fs::remove_dir_all(&p);
         fs::create_dir_all(&p).unwrap();
         p
+    }
+
+    #[test]
+    fn a_rename_without_an_exclusive_rename_never_replaces_a_name_taken() {
+        let dir = tmpdir("rename-claiming");
+        fs::write(dir.join("a"), "a").unwrap();
+        fs::write(dir.join("taken"), "kept").unwrap();
+        assert_eq!(rename_claiming(&dir.join("a"), &dir.join("taken")).unwrap_err().kind(), io::ErrorKind::AlreadyExists);
+        assert_eq!(fs::read_to_string(dir.join("taken")).unwrap(), "kept");
+        rename_claiming(&dir.join("a"), &dir.join("b")).unwrap();
+        assert_eq!(fs::read_to_string(dir.join("b")).unwrap(), "a");
+        assert!(!dir.join("a").exists());
+        // Folders, onto a free name and onto a taken one.
+        fs::create_dir_all(dir.join("f/inner")).unwrap();
+        fs::create_dir(dir.join("g")).unwrap();
+        assert_eq!(rename_claiming(&dir.join("f"), &dir.join("g")).unwrap_err().kind(), io::ErrorKind::AlreadyExists);
+        rename_claiming(&dir.join("f"), &dir.join("h")).unwrap();
+        assert!(dir.join("h/inner").is_dir() && !dir.join("f").exists());
+        // A link can't be hard-linked: it takes the placeholder way.
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink("b", dir.join("l")).unwrap();
+            assert_eq!(rename_claiming(&dir.join("l"), &dir.join("taken")).unwrap_err().kind(), io::ErrorKind::AlreadyExists);
+            assert_eq!(fs::read_to_string(dir.join("taken")).unwrap(), "kept");
+            rename_claiming(&dir.join("l"), &dir.join("m")).unwrap();
+            assert_eq!(fs::read_link(dir.join("m")).unwrap(), Path::new("b"));
+        }
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// A move that fails takes back only its own placeholder: a file a
+    /// sync app put at the name meanwhile stays.
+    #[test]
+    fn a_failed_move_never_removes_what_took_its_placeholders_place() {
+        let dir = tmpdir("rename-rollback");
+        let placeholder = dir.join("claimed");
+        let made = entry_identity(&fs::OpenOptions::new().write(true).create_new(true).open(&placeholder).unwrap().metadata().unwrap());
+        fs::write(dir.join("theirs.tmp"), "someone else's").unwrap();
+        fs::rename(dir.join("theirs.tmp"), &placeholder).unwrap();
+        remove_own(&placeholder, made, false);
+        assert_eq!(fs::read_to_string(&placeholder).unwrap(), "someone else's");
+        // Still its own: it goes.
+        let mine = dir.join("mine");
+        let made = entry_identity(&fs::OpenOptions::new().write(true).create_new(true).open(&mine).unwrap().metadata().unwrap());
+        remove_own(&mine, made, false);
+        assert!(!mine.exists());
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

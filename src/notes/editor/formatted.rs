@@ -17,7 +17,7 @@ use std::{
     collections::HashMap,
     hash::{Hash, Hasher},
     ops::Range,
-    path::PathBuf,
+    path::{Path, PathBuf},
     rc::Rc,
     sync::Arc,
 };
@@ -31,15 +31,19 @@ use eframe::egui::{
 };
 
 use super::{
-    images::{Images, Pic},
-    may_change_text_or_selection, select,
+    mark_image_request, may_change_text_or_selection, select,
     suggest::{self, Links},
     toolbar::{self, Action},
     EditorOutput, EditorState,
 };
 use crate::customize::Tool;
-use crate::model::Settings;
+use crate::icons::{self, Icon};
+use crate::model::{ImageDisplay, Settings};
 use crate::notes::{
+    images::{
+        links::split_alt,
+        view::{self, Embed, Pictures, Request},
+    },
     lines::Case,
     markdown::{
         commands,
@@ -59,8 +63,6 @@ const CELL_PAD: Vec2 = vec2(8.0, 5.0);
 const TABLE_STRIP: f32 = 22.0;
 /// Padding inside a code block.
 const CODE_PAD: f32 = 8.0;
-/// Tallest a picture is shown, in points.
-const MAX_PICTURE_H: f32 = 480.0;
 
 // ---------------------------------------------------------------------------
 // State
@@ -131,7 +133,13 @@ pub(crate) struct Formatted {
     layouts: Layouts,
     geo: Vec<Geo>,
     total: f32,
-    images: Images,
+    /// The note's images, found again when the text, the note or the notes
+    /// folder changes, and what they were found for.
+    embeds: Vec<Embed>,
+    embeds_for: Option<(u64, Rc<str>, PathBuf)>,
+    /// What clicks on pictures asked the rest of the app for (open a file,
+    /// find a missing one).
+    requests: Vec<Request>,
     link: Option<LinkEdit>,
     /// Horizontal position kept while moving up and down between blocks.
     goal_x: Option<f32>,
@@ -415,7 +423,8 @@ enum Deco {
     Table { cols: Vec<f32>, rows: Vec<f32> },
     Code { frame: Rect, lang: String },
     Rule,
-    Picture { rect: Rect, path: Option<PathBuf>, dest: String, alt: String, web: bool },
+    /// A line of nothing but pictures.
+    Pictures,
 }
 
 struct Geo {
@@ -423,6 +432,17 @@ struct Geo {
     height: f32,
     fields: Vec<FieldGeo>,
     deco: Deco,
+    /// The block's pictures, under its text.
+    tiles: Vec<Tile>,
+}
+
+/// A picture, or for an image shown as a link, its label (relative to the
+/// column's left and the block's top).
+struct Tile {
+    /// Index in `Formatted::embeds`.
+    embed: usize,
+    rect: Rect,
+    label: Option<Arc<Galley>>,
 }
 
 fn text_kind(s: LineStyle) -> Block {
@@ -611,11 +631,6 @@ fn column_widths(natural: &[f32], total: f32, min: f32) -> Vec<f32> {
     widths
 }
 
-fn is_web(dest: &str) -> bool {
-    let d = dest.trim_start().to_ascii_lowercase();
-    d.starts_with("http://") || d.starts_with("https://") || d.starts_with("data:") || d.starts_with("//")
-}
-
 impl Formatted {
     /// Find matches inside a field, relative to its visible text.
     fn field_hits(&self, key: FieldKey, hits: Option<(&[Range<usize>], usize)>) -> Vec<(Range<usize>, bool)> {
@@ -666,15 +681,15 @@ impl Formatted {
         style: &Style,
         width: f32,
         hits: Option<(&[Range<usize>], usize)>,
-        resolve: &dyn Fn(&str) -> Option<PathBuf>,
+        pics: &mut Pictures,
         marks: LinkMarks,
     ) {
-        let now = ui.input(|i| i.time);
+        let embeds = std::mem::take(&mut self.embeds);
         let size = style.size;
         let mut geo = Vec::with_capacity(self.doc.blocks.len());
         let mut y = 0.0;
         for i in 0..self.doc.blocks.len() {
-            let g = match self.doc.blocks[i].kind.clone() {
+            let mut g = match self.doc.blocks[i].kind.clone() {
                 Kind::Text(parts) => {
                     let s = parts.style;
                     let key = FieldKey::body(i);
@@ -714,6 +729,7 @@ impl Formatted {
                         height,
                         fields: vec![FieldGeo { key, text: vec2(x, above + pad), wrap, galley, look, hit, hits }],
                         deco: Deco::Line { marker, indent, marker_w, quote: s.list == Some(List::Quote) },
+                        tiles: Vec::new(),
                     }
                 }
                 Kind::Table(t) => {
@@ -765,7 +781,7 @@ impl Formatted {
                     }
                     let rows: Vec<f32> = ys.iter().map(|y| y + top).collect();
                     let height = top + ys.last().copied().unwrap_or(0.0) + TABLE_STRIP;
-                    Geo { top: y, height, fields, deco: Deco::Table { cols: xs, rows } }
+                    Geo { top: y, height, fields, deco: Deco::Table { cols: xs, rows }, tiles: Vec::new() }
                 }
                 Kind::Code(_) | Kind::Raw => {
                     let key = FieldKey::body(i);
@@ -793,37 +809,77 @@ impl Formatted {
                             hits,
                         }],
                         deco: Deco::Code { frame, lang },
+                        tiles: Vec::new(),
                     }
                 }
-                Kind::Rule => Geo { top: y, height: size * 1.4, fields: Vec::new(), deco: Deco::Rule },
-                Kind::Image(img) => {
-                    let web = is_web(&img.dest);
-                    let path = if web { None } else { self.images.path(&img.dest, now, resolve) };
-                    // A picture pixel is a point, as in other Markdown apps, so a
-                    // note looks the same on every display; large ones fit the page.
-                    let size_px = path.as_ref().and_then(|p| self.images.size_of(p));
-                    let pad = size * 0.3;
-                    let (w, h) = match size_px {
-                        Some(pt) => {
-                            let scale = (width / pt.x).min(MAX_PICTURE_H / pt.y).min(1.0);
-                            (pt.x * scale, pt.y * scale)
-                        }
-                        None => (width.min(size * 22.0), size * 2.8),
-                    };
-                    let rect = Rect::from_min_size(egui::pos2(0.0, pad), vec2(w.max(1.0), h.max(1.0)));
-                    Geo {
-                        top: y,
-                        height: h + 2.0 * pad,
-                        fields: Vec::new(),
-                        deco: Deco::Picture { rect, path, dest: img.dest.clone(), alt: img.alt.clone(), web },
-                    }
-                }
+                Kind::Rule => Geo { top: y, height: size * 1.4, fields: Vec::new(), deco: Deco::Rule, tiles: Vec::new() },
+                // Its pictures are placed below, with every block's.
+                Kind::Image => Geo { top: y, height: 0.0, fields: Vec::new(), deco: Deco::Pictures, tiles: Vec::new() },
             };
+            self.place_pictures(ui, style, i, &mut g, width, &embeds, pics);
             y += g.height;
             geo.push(g);
         }
+        self.embeds = embeds;
         self.total = y;
         self.geo = geo;
+    }
+
+    /// Put the pictures of block `i` under its text: shown as pictures, or
+    /// as labels in a line of nothing but images when they aren't (a web
+    /// address, or Settings shows images as links). A block's height grows
+    /// by the room they take, so the page never jumps.
+    // The block's geometry and what the pictures are drawn with are separate.
+    #[allow(clippy::too_many_arguments)]
+    fn place_pictures(&mut self, ui: &egui::Ui, style: &Style, i: usize, g: &mut Geo, width: f32, embeds: &[Embed], pics: &mut Pictures) {
+        let range = self.doc.blocks[i].range.clone();
+        let lo = embeds.partition_point(|e| e.markup.start < range.start);
+        let hi = lo + embeds[lo..].partition_point(|e| e.markup.start < range.end);
+        let only_pictures = matches!(g.deco, Deco::Pictures);
+        if lo == hi && !only_pictures {
+            return;
+        }
+        let size = style.size;
+        // A list item's pictures line up with its text.
+        let x = match g.deco {
+            Deco::Line { .. } => g.fields.first().map_or(0.0, |f| f.text.x),
+            _ => 0.0,
+        };
+        let column = (width - x).max(MIN_WRAP);
+        let inline = pics.look.display == ImageDisplay::Inline;
+        let mut placed: Vec<(usize, Vec2, Option<Arc<Galley>>)> = Vec::new();
+        for (k, e) in embeds[lo..hi].iter().enumerate() {
+            let picture = if inline { view::size_of(pics, ui.ctx(), e, column) } else { None };
+            match picture {
+                Some(room) => placed.push((lo + k, room, None)),
+                // Elsewhere the image's text is in the line already.
+                None if only_pictures => {
+                    let alt = self.doc.src.get(e.alt.clone()).map_or("", |a| split_alt(a).0.trim());
+                    let name = match (&e.file, alt.is_empty()) {
+                        (_, false) => alt.to_owned(),
+                        (Some(file), true) => file.file_name().map_or_else(|| file.display().to_string(), |n| n.to_string_lossy().into_owned()),
+                        (None, true) => view::link_text(e, &self.doc.src).unwrap_or_default(),
+                    };
+                    let format = TextFormat { font_id: FontId::proportional(size), color: style.accent, ..Default::default() };
+                    let label = self.layouts.get(ui, hash_of(("picture label", &name, size.to_bits())), || LayoutJob::single_section(name, format));
+                    let room = vec2(label.size().x + size * 1.4, label.size().y.max(size));
+                    placed.push((lo + k, room, Some(label)));
+                }
+                None => {}
+            }
+        }
+        if placed.is_empty() && !only_pictures {
+            return;
+        }
+        let sizes: Vec<Vec2> = placed.iter().map(|p| p.1).collect();
+        let (offsets, height) = view::flow(&sizes, column);
+        let top = if only_pictures { size * 0.3 } else { g.height + size * 0.3 };
+        g.tiles = placed
+            .into_iter()
+            .zip(offsets)
+            .map(|((embed, room, label), off)| Tile { embed, rect: Rect::from_min_size(egui::pos2(x + off.x, top + off.y), room), label })
+            .collect();
+        g.height = top + height + if only_pictures { size * 0.3 } else { size * 0.4 };
     }
 }
 
@@ -841,6 +897,42 @@ impl Formatted {
         self.link = None;
         // Provisional input-method text is dropped, never written later.
         self.buf.clone_from(&self.content.text);
+    }
+
+    /// Take in a change the rest of the editor made to the note (a picture
+    /// dropped in, or pointed at another file) as one undo step; the caret
+    /// goes to source characters `selection` of the new text.
+    pub(super) fn changed_outside(&mut self, old: &str, text: &str, selection: Range<usize>, now: f64) {
+        let before = self.sel.clone();
+        self.reparse(text);
+        self.link = None;
+        self.select_chars(text, selection);
+        self.history.record(old, text, before, self.sel.clone(), EditKind::Other, now);
+        // The caret's field may be another one now: typing goes on there.
+        self.want_focus = self.active;
+    }
+
+    /// Find the note's images again if the text, the note or the notes
+    /// folder changed since they were last found.
+    fn find_images(&mut self, text: &str, root: &Path) {
+        let fresh = self.embeds_for.as_ref().is_some_and(|(v, rel, r)| *v == self.version && *rel == self.rel && r == root);
+        if !fresh {
+            self.embeds = view::embeds(text, root, &self.rel);
+            self.embeds_for = Some((self.version, Rc::clone(&self.rel), root.to_path_buf()));
+        }
+    }
+
+    /// Where the caret is on screen this frame (the left edge of a selected
+    /// block).
+    fn caret_rect(&self, origin: Pos2, width: f32) -> Option<Rect> {
+        match self.sel.focus {
+            Focus::Field(key) => {
+                let (k, galley, pos) = self.galley.as_ref()?;
+                (*k == key).then(|| galley.pos_from_cursor(CCursor::new(self.sel.range.end)).translate(pos.to_vec2()))
+            }
+            Focus::Block(b) => self.geo.get(b).map(|g| Rect::from_min_size(origin + vec2(0.0, g.top), vec2(width.min(2.0), g.height))),
+            Focus::All => None,
+        }
     }
 
     /// Nothing typed is waiting to be written into the note.
@@ -892,7 +984,7 @@ impl Formatted {
     fn enter_block(&self, b: usize, from_end: bool, x: Option<f32>) -> Sel {
         let Some(blk) = self.doc.blocks.get(b) else { return Sel::caret(FieldKey::body(0), 0) };
         let key = match &blk.kind {
-            Kind::Rule | Kind::Image(_) => return Sel::block(b),
+            Kind::Rule | Kind::Image => return Sel::block(b),
             Kind::Table(t) => {
                 let row = if from_end { t.rows.len().saturating_sub(1) } else { 0 };
                 let col = x
@@ -948,7 +1040,7 @@ impl Formatted {
             Focus::Field(key) => {
                 self.sel = self.resolve(Caret::Field(key, self.sel.range.start));
             }
-            Focus::Block(b) if matches!(self.doc.blocks.get(b).map(|b| &b.kind), Some(Kind::Rule | Kind::Image(_))) => {}
+            Focus::Block(b) if matches!(self.doc.blocks.get(b).map(|b| &b.kind), Some(Kind::Rule | Kind::Image)) => {}
             Focus::Block(b) => self.sel = self.resolve(Caret::Block(b)),
             Focus::All => {}
         }
@@ -1997,8 +2089,14 @@ enum Do {
     Select(Sel),
     ToggleTask(usize),
     Open(String),
+    /// Open the file of the image with this index in `Formatted::embeds`.
+    OpenImage(usize),
     Table(usize, TableOp),
     EndOfNote,
+    /// A picture's menu changes the note (a new size, taken out).
+    Change(view::Change),
+    /// A picture was clicked: the caret goes after it (source characters).
+    Caret(usize),
 }
 
 /// The character under point `p` (relative to the galley), if any.
@@ -2009,6 +2107,30 @@ fn char_at(galley: &Galley, p: Vec2) -> Option<usize> {
         let b = galley.pos_from_cursor(CCursor::new(i + 1));
         (a.min.y - b.min.y).abs() < 0.5 && a.y_range().contains(p.y) && (a.min.x..b.min.x).contains(&p.x)
     })
+}
+
+impl Formatted {
+    /// Sizes of the pictures laid out this frame, in order.
+    #[cfg(test)]
+    pub(super) fn placed_picture_sizes(&self) -> Vec<Vec2> {
+        self.geo.iter().flat_map(|g| g.tiles.iter()).filter(|t| t.label.is_none()).map(|t| t.rect.size()).collect()
+    }
+
+    /// What following the link over character `at` of field `key` does.
+    fn follow(&self, content: &Content, key: FieldKey, at: usize) -> Option<Do> {
+        if let Some(Link::Image(_)) = content.attr.get(at)?.link.as_deref() {
+            return self.image_at(key, at).map(Do::OpenImage);
+        }
+        link_target(content, at).map(Do::Open)
+    }
+
+    /// The image (index in `embeds`) whose text holds visible character
+    /// `at` of field `key`.
+    fn image_at(&self, key: FieldKey, at: usize) -> Option<usize> {
+        let byte = self.doc.offset(key, at);
+        let i = self.embeds.partition_point(|e| e.markup.end <= byte);
+        self.embeds.get(i).filter(|e| e.markup.contains(&byte)).map(|_| i)
+    }
 }
 
 /// Where the link over character `at` goes.
@@ -2053,7 +2175,9 @@ fn paint_bullet(painter: &egui::Painter, center: Pos2, size: f32, level: usize, 
 
 impl Formatted {
     #[allow(clippy::too_many_lines)]
-    fn paint(&mut self, ui: &mut egui::Ui, origin: Pos2, width: f32, style: &Style, cx: &mut Cx, area: Rect) {
+    // The page's place and look, the frame's edits and how pictures are drawn.
+    #[allow(clippy::too_many_arguments)]
+    fn paint(&mut self, ui: &mut egui::Ui, origin: Pos2, width: f32, style: &Style, cx: &mut Cx, area: Rect, pics: &mut Pictures) {
         let geo = std::mem::take(&mut self.geo);
         self.galley = None;
         let mut actions: Vec<Do> = Vec::new();
@@ -2164,42 +2288,14 @@ impl Formatted {
                         actions.push(Do::Select(Sel::block(i)));
                     }
                 }
-                Deco::Picture { rect: pic, path, dest, alt, web } => {
-                    let pic = pic.translate(origin.to_vec2() + vec2(0.0, g.top));
+                Deco::Pictures => {
+                    // Under the pictures, which keep their own clicks and menus.
                     let id = cx.base.with(("block", i));
-                    let r = ui.interact(pic, id, Sense::click());
-                    let shown = match path {
-                        Some(p) => self.images.get(&cx.ctx, p),
-                        None if *web => Pic::Failed("Pictures from the web aren't loaded"),
-                        None => Pic::Failed("Picture not found in the notes folder"),
-                    };
-                    match shown {
-                        Pic::Ready(texture) => {
-                            let uv = Rect::from_min_max(Pos2::ZERO, egui::pos2(1.0, 1.0));
-                            painter.image(texture, pic, uv, Color32::WHITE);
-                        }
-                        Pic::Loading | Pic::Failed(_) => {
-                            painter.rect_filled(pic, 6.0, visuals.faint_bg_color);
-                            painter.rect_stroke(pic, 6.0, Stroke::new(1.0, grid), StrokeKind::Inside);
-                            let note = match shown {
-                                Pic::Failed(why) => why,
-                                _ => "Loading picture…",
-                            };
-                            let name = if alt.is_empty() { dest.as_str() } else { alt.as_str() };
-                            let font = FontId::proportional((style.size * 0.8).max(10.0));
-                            let text = format!("{name} — {note}");
-                            let galley = painter.layout(text, font, style.weak, (pic.width() - 16.0).max(MIN_WRAP));
-                            painter.galley(pic.left_center() + vec2(8.0, -galley.size().y / 2.0), galley, style.weak);
-                        }
-                    }
+                    let r = ui.interact(rect, id, Sense::click());
                     if focus == Focus::Block(i) {
-                        painter.rect_stroke(pic.expand(2.0), 6.0, Stroke::new(2.0, style.accent), StrokeKind::Outside);
                         self.keep_focus(ui, id);
                     }
-                    let r = r.on_hover_text(format!("{dest}\nDouble-click to open"));
-                    if r.double_clicked() {
-                        actions.push(Do::Open(dest.clone()));
-                    } else if r.clicked() {
+                    if r.clicked() {
                         actions.push(Do::Select(Sel::block(i)));
                     }
                 }
@@ -2211,7 +2307,7 @@ impl Formatted {
                 match &g.deco {
                     // On paper the rules mark the rows of a table.
                     Deco::Table { rows, .. } => rows.iter().skip(1).for_each(|y| lines.add(origin.y + g.top + y)),
-                    Deco::Rule | Deco::Picture { .. } => lines.add(rect.bottom()),
+                    Deco::Rule | Deco::Pictures => lines.add(rect.bottom()),
                     // A code block covers the rules behind it.
                     Deco::Line { .. } | Deco::Code { .. } => {}
                 }
@@ -2270,15 +2366,22 @@ impl Formatted {
                     let response = out.response.response.clone();
                     // Cmd+click (Ctrl+click) follows a link here too.
                     let command = ui.input(|i| i.modifiers.command);
+                    let char_under = |p: Pos2| char_at(&out.galley, p - out.galley_pos);
                     if command && self.buf == self.content.text {
-                        let link_at = |p: Pos2| char_at(&out.galley, p - out.galley_pos).and_then(|at| link_target(&self.content, at));
+                        let link_at = |p: Pos2| char_under(p).and_then(|at| self.follow(&self.content, f.key, at));
                         if response.hovered() && response.hover_pos().and_then(link_at).is_some() {
                             ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
                         }
                         if response.clicked() {
-                            if let Some(target) = response.interact_pointer_pos().and_then(link_at) {
-                                actions.push(Do::Open(target));
+                            if let Some(go) = response.interact_pointer_pos().and_then(link_at) {
+                                actions.push(go);
                             }
+                        }
+                    }
+                    if pics.look.display == ImageDisplay::OnHover && self.buf == self.content.text {
+                        let image = response.hover_pos().and_then(char_under).and_then(|at| self.image_at(f.key, at));
+                        if let Some(e) = image.and_then(|i| self.embeds.get(i)) {
+                            response.clone().on_hover_ui_at_pointer(|ui| view::preview(ui, e, pics));
                         }
                     }
                     self.galley = Some((f.key, Arc::clone(&out.galley), out.galley_pos));
@@ -2314,10 +2417,16 @@ impl Formatted {
                     }
                     let r = ui.interact(hit, id, Sense::click_and_drag());
                     let command = ui.input(|i| i.modifiers.command);
-                    let link_at = |p: Pos2| -> Option<String> {
+                    let link_at = |p: Pos2| -> Option<Do> {
                         let at = char_at(&f.galley, p - pos)?;
-                        link_target(&self.doc.rich(f.key).content, at)
+                        self.follow(&self.doc.rich(f.key).content, f.key, at)
                     };
+                    if pics.look.display == ImageDisplay::OnHover {
+                        let image = r.hover_pos().and_then(|p| char_at(&f.galley, p - pos)).and_then(|at| self.image_at(f.key, at));
+                        if let Some(e) = image.and_then(|i| self.embeds.get(i)) {
+                            r.clone().on_hover_ui_at_pointer(|ui| view::preview(ui, e, pics));
+                        }
+                    }
                     if command && r.hovered() {
                         if r.hover_pos().and_then(link_at).is_some() {
                             ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
@@ -2328,7 +2437,7 @@ impl Formatted {
                     if r.is_pointer_button_down_on() && ui.input(|i| i.pointer.primary_pressed()) {
                         if let Some(p) = r.interact_pointer_pos() {
                             match link_at(p).filter(|_| command) {
-                                Some(target) => actions.push(Do::Open(target)),
+                                Some(go) => actions.push(go),
                                 None => {
                                     let at = f.galley.cursor_from_pos(p - pos).index.0;
                                     actions.push(Do::Select(Sel::caret(f.key, at)));
@@ -2381,6 +2490,45 @@ impl Formatted {
                 if r.clicked() {
                     actions.push(Do::ToggleTask(i));
                 }
+            }
+            for t in &g.tiles {
+                let Some(e) = self.embeds.get(t.embed) else { continue };
+                let tile = t.rect.translate(origin.to_vec2() + vec2(0.0, g.top));
+                match &t.label {
+                    None => {
+                        // The caret's line has its pictures outlined.
+                        pics.caret_line = (holds && editing).then_some(e.line);
+                        view::draw(ui, tile, e, &cx.note.text, pics);
+                    }
+                    Some(label) => {
+                        if focus == Focus::Block(i) {
+                            painter.rect_filled(tile.expand(2.0), 4.0, selection_fill);
+                        }
+                        let icon = tile.left_center() + vec2(style.size * 0.55, 0.0);
+                        icons::paint_sized(&painter, icon, Icon::Image, style.accent, style.size * 0.9);
+                        let text = egui::pos2(tile.left() + style.size * 1.4, tile.center().y - label.size().y / 2.0);
+                        painter.galley(text, Arc::clone(label), style.accent);
+                        let r = ui.interact(tile, cx.base.with(("picture", t.embed)), Sense::click()).on_hover_cursor(CursorIcon::PointingHand);
+                        if r.double_clicked() {
+                            actions.push(Do::OpenImage(t.embed));
+                        } else if r.clicked() {
+                            actions.push(Do::Select(Sel::block(i)));
+                        }
+                        if pics.look.display == ImageDisplay::OnHover && e.file.is_some() {
+                            r.on_hover_ui_at_pointer(|ui| view::preview(ui, e, pics));
+                        } else {
+                            r.on_hover_text("Double-click to open");
+                        }
+                    }
+                }
+            }
+        }
+        // What the pictures' clicks and menus asked for.
+        for request in pics.out.drain(..) {
+            match request {
+                Request::Change(change) => actions.push(Do::Change(change)),
+                Request::Caret(at) => actions.push(Do::Caret(at)),
+                other => self.requests.push(other),
             }
         }
 
@@ -2445,6 +2593,29 @@ impl Formatted {
                 self.want_focus = true;
             }
             Do::Open(target) => cx.output.open_link = Some(target),
+            Do::OpenImage(i) => {
+                if let Some(e) = self.embeds.get(i) {
+                    match &e.file {
+                        Some(file) => self.requests.push(Request::Open(file.clone())),
+                        // A web address opens in the browser.
+                        None => cx.output.open_link = view::link_text(e, &cx.note.text),
+                    }
+                }
+            }
+            Do::Change(change) => {
+                if !cx.composing && change.applies_to(&cx.note.text) {
+                    let mut text = cx.note.text.clone();
+                    text.replace_range(change.range.clone(), &change.text);
+                    self.want_focus = true;
+                    self.apply(cx, text, Caret::Source(change.range.start), EditKind::Other);
+                }
+            }
+            Do::Caret(at) => {
+                self.link = None;
+                self.select_chars(&cx.note.text, at..at);
+                self.scroll = Scroll::None;
+                self.want_focus = true;
+            }
             Do::Table(block, op) => {
                 if let Some(c) = rich::table_op(&self.doc, block, op) {
                     self.want_focus = true;
@@ -2577,23 +2748,23 @@ impl Formatted {
 /// Draw and edit the note in formatted mode. `scroll_to` is a source
 /// character to jump to.
 #[allow(clippy::too_many_arguments)]
+/// Returns where the caret is on screen, for showing where dropped pictures
+/// will go.
 pub(super) fn show(
     ui: &mut egui::Ui,
     note: &mut OpenNote,
     ed: &mut EditorState,
+    root: &Path,
     settings: &Settings,
     keymap: &Keymap,
     active: Active,
     palette_open: bool,
     links: Option<Links>,
-    resolve: &dyn Fn(&str) -> Option<PathBuf>,
     scroll_to: Option<usize>,
     output: &mut EditorOutput,
-) {
+) -> Option<Rect> {
     let base = ui.make_persistent_id("formatted_body");
     let f = &mut ed.rich;
-    f.images.set_note(&note.rel);
-    f.images.poll(ui.ctx());
     if *f.rel != *note.rel {
         f.rel = note.rel.as_str().into();
     }
@@ -2695,7 +2866,11 @@ pub(super) fn show(
     if ed.find.open {
         ed.find.visible_only = true;
         let mut original = None;
+        ed.marks.follow(&cx.note.text);
         let result = ed.find.show(ui, &mut cx.note.text, |o| original = Some(o.to_owned()));
+        // Replacements apart from each other leave the pictures between
+        // them where they were.
+        ed.marks.follow_edits(&result.edits, &cx.note.text);
         if let (true, Some(original)) = (result.changed, original) {
             f.replaced(&mut cx, &original);
         }
@@ -2717,6 +2892,18 @@ pub(super) fn show(
     }
     let hits = ed.find.open.then(|| (ed.find.hits(), ed.find.active));
     let asked_focus = f.want_focus;
+    let note_rel = Rc::clone(&f.rel);
+    let mut pics = Pictures {
+        cache: &mut ed.images,
+        root,
+        note: &note_rel,
+        look: view::Look::of(settings),
+        accent: crate::theme::accent(settings),
+        warn: crate::theme::palette(ui, settings).warn,
+        caret_line: None,
+        out: Vec::new(),
+    };
+    let mut caret = None;
     scroll.show(ui, |ui| {
         let avail = ui.available_width();
         let gutter = (avail * 0.05).clamp(8.0, 32.0);
@@ -2725,14 +2912,15 @@ pub(super) fn show(
         let left = ui.max_rect().left() + ((avail - width) / 2.0).max(0.0);
         let origin = egui::pos2(left.round(), ui.cursor().top().round());
         f.origin = origin;
-        f.layout(ui, &style, width, hits, resolve, cx.marks);
+        f.find_images(&cx.note.text, root);
+        f.layout(ui, &style, width, hits, &mut pics, cx.marks);
         let room = (ui.clip_rect().height() * 0.4).max(48.0);
         // Notebook paper is ruled across the whole page, margins included.
         let page: Rangef = ui.max_rect().x_range();
         let slot = settings.editor_notebook_paper.then(|| paper::reserve(ui));
         f.rules = slot.map(|_| paper::Lines::new(ui, page));
         let (area, _) = ui.allocate_exact_size(vec2(avail, f.total + room), Sense::hover());
-        f.paint(ui, origin, width, &style, &mut cx, area);
+        f.paint(ui, origin, width, &style, &mut cx, area, &mut pics);
         if let (Some(slot), Some(lines)) = (slot, f.rules.take()) {
             lines.paint(ui, slot, origin.y + f.total, style.line_height(ui));
         }
@@ -2777,18 +2965,23 @@ pub(super) fn show(
             f.link_bubble(ui, &mut cx);
         }
         f.link_editor(ui, origin, &mut cx);
+        caret = f.caret_rect(origin, width);
     });
     f.layouts.end();
-    f.images.end_frame();
     f.report(&cx.note.text, &mut ed.selection);
     ed.focused = ui.memory(|m| m.has_focus(f.focus_id(base)));
     // egui takes keyboard focus from every widget a click misses in the
     // frame it lands, so focus asked for while a click lands elsewhere (a
     // toolbar button) is asked for again in the next frame.
     if asked_focus && !ed.focused && ui.input(|i| i.pointer.any_click()) {
-        f.want_focus = true;
+        ed.rich.want_focus = true;
         ui.ctx().request_repaint();
     }
+    // A found file goes to its image even if the text moves meanwhile.
+    for request in std::mem::take(&mut ed.rich.requests) {
+        cx.output.images.push(mark_image_request(ed, cx.note, request));
+    }
+    caret
 }
 
 #[cfg(test)]
@@ -2810,8 +3003,10 @@ mod tests {
         created: Option<String>,
         /// What the last frame painted.
         shapes: Vec<egui::epaint::ClippedShape>,
-        /// The file every picture link finds (none by default).
-        picture: Option<PathBuf>,
+        /// The notes folder picture links are relative to (none by default).
+        root: PathBuf,
+        /// Picture requests the editor passed on (open a file, find one).
+        images: Vec<Request>,
     }
 
     fn press(key: Key, modifiers: Modifiers) -> Event {
@@ -2839,7 +3034,8 @@ mod tests {
                 links: None,
                 created: None,
                 shapes: Vec::new(),
-                picture: None,
+                root: std::env::temp_dir().join("magnetite-formatted-tests-no-notes"),
+                images: Vec::new(),
             };
             jump_to(&mut h.ed, text.chars().count());
             h.frame(Vec::new());
@@ -2858,18 +3054,19 @@ mod tests {
             };
             let mut opened = None;
             let mut created = None;
-            let picture = self.picture.clone();
-            let resolve = move |_: &str| picture.clone();
+            let mut images = Vec::new();
             let output = self.ctx.run_ui(input, |ui| {
                 egui::CentralPanel::default().show(ui, |ui| {
                     let active = Active { window: true, note: true, ..Default::default() };
                     let links = self.links.as_ref().map(|(index, notes)| Links { index, notes });
-                    let out = editor_show(ui, &mut self.note, &mut self.ed, &self.settings, &self.keymap, active, false, links, &resolve);
+                    let out = editor_show(ui, &mut self.note, &mut self.ed, &self.root, &self.settings, &self.keymap, active, false, links);
                     opened = out.open_link;
                     created = out.create_note;
+                    images = out.images;
                 });
             });
             self.opened.extend(opened);
+            self.images.extend(images);
             if created.is_some() {
                 self.created = created;
             }
@@ -2973,7 +3170,7 @@ mod tests {
         FieldKey { block, row, col }
     }
 
-    const NOTE: &str = "# Cell biology\n\nSee [[Week 2|last week]] first.\n\n| Organelle | Job |\n| --- | --- |\n| Nucleus | DNA |\n| Ribosome |  |\n\n![[cell.png]]\n";
+    const NOTE: &str = "# Cell biology\n\nSee [[Week 2|last week]] first.\n\n| Organelle | Job |\n| --- | --- |\n| Nucleus | DNA |\n| Ribosome |  |\n\n![A cell](cell.png)\n";
 
     #[test]
     fn a_table_cell_is_clicked_typed_in_tabbed_through_and_undone() {
@@ -3006,7 +3203,7 @@ mod tests {
         assert!(h.note.text.contains("| Mitochondrion | Energy \\| ATP |"), "{}", h.note.text);
         // The rest of the note is exactly as it was.
         assert!(h.note.text.starts_with("# Cell biology\n\nSee [[Week 2|last week]] first.\n\n| Organelle | Job |\n| --- | --- |\n| Nucleus | DNA |\n"));
-        assert!(h.note.text.ends_with("\n\n![[cell.png]]\n"));
+        assert!(h.note.text.ends_with("\n\n![A cell](cell.png)\n"));
     }
 
     #[test]
@@ -3175,7 +3372,16 @@ mod tests {
     #[test]
     fn pictures_and_links_open_and_web_pictures_are_never_fetched() {
         let mut h = H::new("![chart](https://example.com/c.png)\n\n[[Week 2|last week]]");
-        assert!(matches!(&h.f().geo[0].deco, Deco::Picture { web: true, path: None, .. }));
+        // A web picture is its label, never fetched; a double-click opens
+        // its address in the browser.
+        assert!(matches!(&h.f().geo[0].deco, Deco::Pictures));
+        let tile = h.f().geo[0].tiles.first().map(|t| (t.label.is_some(), t.rect)).expect("a label");
+        assert!(tile.0);
+        let at = h.f().origin + vec2(tile.1.center().x, h.f().geo[0].top + tile.1.center().y);
+        h.click_at(at);
+        h.click_at(at);
+        assert_eq!(h.opened, ["https://example.com/c.png"]);
+        h.opened.clear();
         // Cmd+click follows a link in a line that isn't being edited.
         let pos = h.field_pos(FieldKey::body(2), vec2(4.0, 6.0));
         h.frame_with(
@@ -3258,11 +3464,11 @@ mod tests {
         let saved = h.note.text.clone();
         assert_eq!(
             saved,
-            "# Cell biology\n\nSee [[Week 2|last week]] first. Then quiz.\n\n| Organelle | Job |\n| --- | --- |\n| Nucleus | DNA and RNA |\n| Ribosome |  |\n\n![[cell.png]]\n"
+            "# Cell biology\n\nSee [[Week 2|last week]] first. Then quiz.\n\n| Organelle | Job |\n| --- | --- |\n| Nucleus | DNA and RNA |\n| Ribosome |  |\n\n![A cell](cell.png)\n"
         );
         // Reopened, it reads the same: the wiki link, table and picture are intact.
         let doc = Doc::parse(&saved);
-        assert!(matches!(doc.blocks[6].kind, Kind::Image(ref i) if i.dest == "cell.png" && i.embed));
+        assert!(matches!(doc.blocks[6].kind, Kind::Image));
         let line = doc.rich(FieldKey::body(2));
         assert_eq!(line.content.text, "See last week first. Then quiz.");
         assert!(line.content.attr[4].link.as_deref() == Some(&Link::Wiki(Some("Week 2".into()))));
@@ -3493,43 +3699,125 @@ mod tests {
         assert_eq!(h.note.text, "b\n\na");
     }
 
+    /// Pictures painted last frame (textured shapes other than text).
+    fn pictures(shapes: &[egui::epaint::ClippedShape]) -> Vec<Rect> {
+        fn find(shape: &egui::epaint::Shape, out: &mut Vec<Rect>) {
+            match shape {
+                egui::epaint::Shape::Mesh(m) if m.texture_id != egui::TextureId::default() => out.push(m.calc_bounds()),
+                egui::epaint::Shape::Rect(r) if r.brush.as_ref().is_some_and(|b| b.fill_texture_id != egui::TextureId::default()) => out.push(r.rect),
+                egui::epaint::Shape::Vec(shapes) => shapes.iter().for_each(|s| find(s, out)),
+                _ => {}
+            }
+        }
+        let mut out = Vec::new();
+        shapes.iter().for_each(|c| find(&c.shape, &mut out));
+        out
+    }
+
+    /// A notes folder with a 120×80 picture beside the test note.
+    fn folder_with_picture(tag: &str) -> PathBuf {
+        let root = std::env::temp_dir().join(format!("magnetite-formatted-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("Biology")).unwrap();
+        image::RgbaImage::from_pixel(120, 80, image::Rgba([40, 120, 200, 255])).save(root.join("Biology/cell.png")).unwrap();
+        root
+    }
+
+    impl H {
+        /// Frames until `done`, for pictures loading off the UI thread.
+        fn until(&mut self, what: &str, done: impl Fn(&Self) -> bool) {
+            for _ in 0..500 {
+                if done(self) {
+                    return;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(5));
+                self.frame(Vec::new());
+            }
+            panic!("timed out waiting for {what}");
+        }
+    }
+
     /// A picture whose file finishes loading between two frames is drawn
     /// at its own size in the first frame that shows it, not stretched into
     /// the box that held its place while it loaded.
     #[test]
     fn a_picture_is_drawn_at_its_own_size_from_the_first_frame() {
-        fn drawn(shapes: &[egui::epaint::ClippedShape]) -> Option<Rect> {
-            fn find(shape: &egui::epaint::Shape) -> Option<Rect> {
-                match shape {
-                    egui::epaint::Shape::Mesh(m) if m.texture_id != egui::TextureId::default() => Some(m.calc_bounds()),
-                    egui::epaint::Shape::Vec(shapes) => shapes.iter().find_map(find),
-                    _ => None,
-                }
-            }
-            shapes.iter().find_map(|c| find(&c.shape))
-        }
-        let dir = std::env::temp_dir().join(format!("magnetite-formatted-picture-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        let file = dir.join("cell.png");
-        image::RgbaImage::from_pixel(120, 80, image::Rgba([40, 120, 200, 255])).save(&file).unwrap();
+        let root = folder_with_picture("picture");
         let mut h = H::new("Notes");
-        h.picture = Some(file);
+        h.root.clone_from(&root);
         // The picture's link appears; its file starts loading.
         h.note.text = "Notes\n\n![cell](cell.png)".into();
         h.frame(Vec::new());
-        let mut shown = None;
-        for _ in 0..500 {
-            // Long enough for the file to load before the next frame.
-            std::thread::sleep(std::time::Duration::from_millis(10));
-            h.frame(Vec::new());
-            shown = drawn(&h.shapes);
-            if shown.is_some() {
-                break;
-            }
-        }
-        let _ = std::fs::remove_dir_all(&dir);
-        let shown = shown.expect("the picture is drawn once loaded");
+        h.until("the picture", |h| !pictures(&h.shapes).is_empty());
+        let _ = std::fs::remove_dir_all(&root);
+        let shown = pictures(&h.shapes)[0];
         assert!((shown.width() - 120.0).abs() < 1.0 && (shown.height() - 80.0).abs() < 1.0, "{shown:?}");
+    }
+
+    /// Pictures follow Settings, as in the source editor and reading view:
+    /// under the line whose text holds them, or as links.
+    #[test]
+    fn pictures_go_under_their_line_or_show_as_links() {
+        let root = folder_with_picture("picture-display");
+        let mut h = H::new("- see ![a cell](cell.png) here\n\n![cell](cell.png)");
+        h.root.clone_from(&root);
+        h.frame(Vec::new());
+        h.until("both pictures", |h| pictures(&h.shapes).len() == 2);
+        // The line's text is drawn, and its picture below it, lined up with it.
+        let line = &h.f().geo[0];
+        assert_eq!(h.f().doc.rich(FieldKey::body(0)).content.text, "see a cell here");
+        let (text, tile) = (&line.fields[0], &line.tiles[0]);
+        assert!(tile.label.is_none() && tile.rect.top() >= text.text.y + text.galley.size().y);
+        assert!((tile.rect.left() - text.text.x).abs() < 0.5 && line.height >= tile.rect.bottom());
+        // Shown as links, the line keeps just its text; a line of pictures
+        // becomes their labels.
+        h.settings.image_display = ImageDisplay::Link;
+        h.frame(Vec::new());
+        h.frame(Vec::new());
+        let _ = std::fs::remove_dir_all(&root);
+        assert!(pictures(&h.shapes).is_empty());
+        assert!(h.f().geo[0].tiles.is_empty());
+        assert!(matches!(h.f().geo[2].tiles.as_slice(), [t] if t.label.is_some()));
+    }
+
+    /// A picture dropped on the note goes in at the caret as one step of
+    /// formatted undo, and redo puts it back.
+    #[test]
+    fn a_dropped_picture_goes_in_at_the_caret_and_undoes_in_one_step() {
+        let mut h = H::new("First line\nSecond line");
+        h.click_end(FieldKey::body(0));
+        h.ed.insert_image("![photo](<Week 3.assets/photo.png>)".into(), None);
+        h.frame(Vec::new());
+        h.frame(Vec::new());
+        assert_eq!(h.note.text, "First line\n![photo](<Week 3.assets/photo.png>)\nSecond line");
+        assert!(matches!(h.f().doc.blocks[1].kind, Kind::Image));
+        // Typing goes on after the picture.
+        h.typed("More");
+        assert_eq!(h.note.text, "First line\n![photo](<Week 3.assets/photo.png>)\nMoreSecond line");
+        h.key(Modifiers::COMMAND, Key::Z);
+        h.key(Modifiers::COMMAND, Key::Z);
+        assert_eq!(h.note.text, "First line\nSecond line");
+        h.key(Modifiers::COMMAND | Modifiers::SHIFT, Key::Z);
+        assert_eq!(h.note.text, "First line\n![photo](<Week 3.assets/photo.png>)\nSecond line");
+    }
+
+    /// Cmd+click on a picture's text in a line opens its file, like the
+    /// source editor, rather than treating its address as a note.
+    #[test]
+    fn command_click_on_a_pictures_text_opens_its_file() {
+        let mut h = H::new("see ![diagram](cell.png) now\n\nend");
+        h.click_end(FieldKey::body(2));
+        // The middle of "diagram", the picture's text.
+        let fg = &h.f().geo[0].fields[0];
+        let mid = fg.galley.pos_from_cursor(CCursor::new(7)).center().to_vec2();
+        let pos = h.field_pos(FieldKey::body(0), mid);
+        for pressed in [true, false] {
+            h.frame_with(
+                vec![Event::PointerMoved(pos), Event::PointerButton { pos, button: PointerButton::Primary, pressed, modifiers: Modifiers::COMMAND }],
+                Modifiers::COMMAND,
+            );
+        }
+        assert!(h.opened.is_empty(), "{:?}", h.opened);
+        assert_eq!(h.images, [Request::Open(h.root.join("Biology/cell.png"))]);
     }
 }

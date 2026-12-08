@@ -15,6 +15,7 @@ use super::{
     reading::{decode_pipes, escaped_at, separator_row, table_cells},
     Block, Face, Ink, List, Span, Style,
 };
+use crate::notes::images::links::Edit;
 use eframe::egui::TextFormat;
 use std::{borrow::Cow, ops::Range, rc::Rc};
 
@@ -357,8 +358,8 @@ pub(crate) fn parse_inline(s: &str) -> Rich {
                     r.push(c, at + i..at + i + c.len_utf8(), attr.clone());
                 }
             }
-            Ink::Code | Ink::Body => {
-                if span.ink == Ink::Code && before == Some("![") {
+            Ink::Code | Ink::Body | Ink::Image(_) => {
+                if matches!(span.ink, Ink::Image(_)) {
                     image = Some(r.content.len());
                 }
                 let mut start = at;
@@ -693,41 +694,16 @@ fn line_prefix(style: LineStyle, number: usize) -> String {
     s
 }
 
-/// A plain line that holds only an image: shown as the picture.
-pub(crate) fn standalone_image(line: &str) -> Option<Image> {
-    let t = line.trim();
-    if let Some(inner) = t.strip_prefix("![[").and_then(|x| x.strip_suffix("]]")) {
-        if inner.trim().is_empty() || inner.contains("]]") || inner.contains("[[") {
-            return None;
-        }
-        let (dest, alt) = inner.split_once('|').unwrap_or((inner, ""));
-        return Some(Image { alt: alt.trim().to_owned(), dest: dest.trim().to_owned(), embed: true });
-    }
-    if !t.starts_with("![") || !t.ends_with(')') {
-        return None;
-    }
-    let mut parts: Vec<(Ink<'_>, &str)> = Vec::new();
-    inline(t, |s| parts.push((s.ink, s.text)));
-    let [(Ink::Marker, "!["), (Ink::Code, alt), (Ink::Marker, close)] = parts.as_slice() else {
-        return None;
-    };
-    let dest = close.strip_prefix("](")?.strip_suffix(')')?.trim();
-    // `<an address with spaces>`, and an optional title after the address:
-    // ![x](a.png "Title").
-    let dest = match dest.strip_prefix('<').and_then(|d| d.split_once('>')) {
-        Some((inside, _)) => inside,
-        None => match dest.find(char::is_whitespace) {
-            Some(i) if dest[i..].trim_start().starts_with(['"', '\'', '(']) => &dest[..i],
-            _ => dest,
-        },
-    };
-    Some(Image { alt: (*alt).to_owned(), dest: dest.to_owned(), embed: false })
+/// A plain line that holds images and nothing else: shown as the pictures,
+/// by the rules the rest of the editor finds images with.
+pub(crate) fn pictures_line(line: &str) -> bool {
+    super::only_images(line)
 }
 
 /// Whether `line` would be read as `style` with `want` as its contents and
 /// change nothing else about the note's structure.
 fn line_reads_as(line: &str, style: LineStyle, want: &Content, empty_links: usize) -> bool {
-    if super::is_fence_line(line) || standalone_image(line).is_some() {
+    if super::is_fence_line(line) || pictures_line(line) {
         return false;
     }
     if matches!(classify(line).kind, Block::Rule | Block::Table) {
@@ -814,14 +790,6 @@ fn rebuild_row(line: &str, edit: impl FnOnce(&mut Vec<String>)) -> String {
 // The document
 // ---------------------------------------------------------------------------
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct Image {
-    pub alt: String,
-    pub dest: String,
-    /// Written `![[file]]`.
-    pub embed: bool,
-}
-
 #[derive(Clone, Debug)]
 pub(crate) struct Code {
     /// The code between the fences (without the last line break).
@@ -850,7 +818,8 @@ pub(crate) struct Table {
 pub(crate) enum Kind {
     Text(LineParts),
     Rule,
-    Image(Image),
+    /// A line of nothing but pictures.
+    Image,
     Code(Code),
     /// Shown and edited as its Markdown source (code inside a quote).
     Raw,
@@ -995,8 +964,8 @@ impl Doc {
                     }
                 }
                 Block::Plain => {
-                    if let Some(image) = standalone_image(line) {
-                        blocks.push(Blk { range: lines[i].clone(), kind: Kind::Image(image) });
+                    if pictures_line(line) {
+                        blocks.push(Blk { range: lines[i].clone(), kind: Kind::Image });
                         i += 1;
                         continue;
                     }
@@ -1051,7 +1020,7 @@ impl Doc {
                 let row = t.rows.get(key.row)?;
                 Some(row.cells.get(key.col).cloned().unwrap_or(row.line.end..row.line.end))
             }
-            Kind::Rule | Kind::Image(_) => None,
+            Kind::Rule | Kind::Image => None,
         }
     }
 
@@ -1170,7 +1139,7 @@ impl Doc {
         let block = self.block_at(at);
         let Some(b) = self.blocks.get(block) else { return Caret::Field(FieldKey::body(0), 0) };
         match &b.kind {
-            Kind::Rule | Kind::Image(_) => Caret::Block(block),
+            Kind::Rule | Kind::Image => Caret::Block(block),
             Kind::Table(t) => {
                 let row = t.rows.iter().rposition(|r| r.line.start <= at).unwrap_or(0);
                 let cells = &t.rows[row].cells;
@@ -1221,7 +1190,7 @@ impl Doc {
         match &self.blocks.get(block)?.kind {
             Kind::Text(_) | Kind::Code(_) | Kind::Raw => Some(FieldKey::body(block)),
             Kind::Table(t) => Some(FieldKey { block, row: t.rows.len() - 1, col: t.cols - 1 }),
-            Kind::Rule | Kind::Image(_) => None,
+            Kind::Rule | Kind::Image => None,
         }
     }
 
@@ -1465,9 +1434,10 @@ pub(crate) fn typing_attr(c: &Content, range: &Range<usize>) -> Attr {
 /// Replace find matches (source byte ranges, in order, each covering only
 /// visible text of one field) with `with` as text the reader sees: written
 /// through the same edits as typing, so a `|` in a cell or a `*` in a line
-/// stays a character. Returns the new note and, for each match, where its
-/// replacement ends (`None` if the match no longer fit the note).
-pub(crate) fn replace_visible(text: &str, hits: &[Range<usize>], with: &str) -> (String, Vec<Option<usize>>) {
+/// stays a character. Returns the new note, for each match where its
+/// replacement ends (`None` if the match no longer fit the note), and the
+/// edits that made the new note (sorted, apart, on `text`).
+pub(crate) fn replace_visible(text: &str, hits: &[Range<usize>], with: &str) -> (String, Vec<Option<usize>>, Vec<Edit>) {
     // Each match as a field and the characters it covers there. An edit
     // rewrites only its own line or row, and leaves the characters before
     // it as they were, so matches are replaced last first by position, even
@@ -1481,6 +1451,7 @@ pub(crate) fn replace_visible(text: &str, hits: &[Range<usize>], with: &str) -> 
         })
         .collect();
     let mut ends = vec![None; hits.len()];
+    let mut edits = Vec::new();
     for (i, spot) in spots.iter().enumerate().rev() {
         let Some((key, r)) = spot else { continue };
         let rich = doc.rich(*key);
@@ -1490,10 +1461,66 @@ pub(crate) fn replace_visible(text: &str, hits: &[Range<usize>], with: &str) -> 
         let attr = typing_attr(&rich.content, r);
         let change = edit(&doc, *key, r.clone(), with, &attr);
         ends[i] = Some((*key, r.start + with.chars().count()));
+        compose_edit(&mut edits, &doc.src, &change.text);
         doc = Doc::parse(&change.text);
     }
     let ends = ends.into_iter().map(|e| e.map(|(key, at)| doc.offset(key, at))).collect();
-    (doc.src, ends)
+    (doc.src, ends, edits)
+}
+
+/// Add the change from `old` to `new` (what lies between their common start
+/// and end) to `edits`, which made `old` from an earlier text: the edits stay
+/// sorted, apart and on that earlier text, merging where they meet.
+fn compose_edit(edits: &mut Vec<Edit>, old: &str, new: &str) {
+    let mut start = old.bytes().zip(new.bytes()).take_while(|(a, b)| a == b).count();
+    while !old.is_char_boundary(start) {
+        start -= 1;
+    }
+    let room = old.len().min(new.len()) - start;
+    let mut same_end = old.bytes().rev().zip(new.bytes().rev()).take(room).take_while(|(a, b)| a == b).count();
+    while !old.is_char_boundary(old.len() - same_end) || !new.is_char_boundary(new.len() - same_end) {
+        same_end -= 1;
+    }
+    let (end, new_end) = (old.len() - same_end, new.len() - same_end);
+    if start == end && start == new_end {
+        return;
+    }
+    // Each edit's place in `old`, and how far `old` is shifted from the
+    // earlier text before it.
+    let mut shift = 0isize;
+    let mut first = None;
+    let mut last = None;
+    let mut insert_at = edits.len();
+    for (i, e) in edits.iter().enumerate() {
+        let at = e.range.start.saturating_add_signed(shift);
+        let after = shift + e.text.len() as isize - e.range.len() as isize;
+        if at > end {
+            insert_at = i;
+            if first.is_none() {
+                first = Some((i, shift, at));
+            }
+            break;
+        }
+        if at + e.text.len() >= start {
+            first.get_or_insert((i, shift, at));
+            last = Some((i, after, at + e.text.len()));
+        }
+        shift = after;
+    }
+    match (first, last) {
+        (Some((lo, shift_lo, at_lo)), Some((hi, shift_hi, end_hi))) => {
+            let from = start.min(at_lo);
+            let to = end.max(end_hi);
+            let range_start = if start < at_lo { start.saturating_add_signed(-shift_lo) } else { edits[lo].range.start };
+            let range_end = if end > end_hi { end.saturating_add_signed(-shift_hi) } else { edits[hi].range.end };
+            let text = new[from..to - end + new_end].to_owned();
+            edits.splice(lo..=hi, [Edit { range: range_start..range_end, text }]);
+        }
+        _ => {
+            let range = start.saturating_add_signed(-shift)..end.saturating_add_signed(-shift);
+            edits.insert(insert_at, Edit { range, text: new[start..new_end].to_owned() });
+        }
+    }
 }
 
 /// Add or remove `mark` on visible characters `range`.
@@ -1787,7 +1814,7 @@ fn join(doc: &Doc, upper: usize, lower: usize) -> Back {
     let low = &doc.blocks[lower];
     if doc.line(lower).is_none() {
         return match &low.kind {
-            Kind::Rule | Kind::Image(_) => Back::Move(Caret::Block(lower)),
+            Kind::Rule | Kind::Image => Back::Move(Caret::Block(lower)),
             _ => Back::Nothing,
         };
     }
@@ -1813,7 +1840,7 @@ fn join(doc: &Doc, upper: usize, lower: usize) -> Back {
             let text = format!("{}{}{}", &doc.src[..start], line, &doc.src[low.range.end..]);
             Back::Edit(Change { text, caret: Caret::Field(up_key, at) })
         }
-        Kind::Rule | Kind::Image(_) => Back::Move(Caret::Block(upper)),
+        Kind::Rule | Kind::Image => Back::Move(Caret::Block(upper)),
         Kind::Table(_) | Kind::Code(_) | Kind::Raw => match doc.last_field(upper) {
             Some(k) => Back::Move(Caret::Field(k, doc.rich(k).len())),
             None => Back::Nothing,
@@ -1871,7 +1898,7 @@ pub(crate) fn visible_matches(text: &str, query: &str) -> Vec<Range<usize>> {
     for (block, b) in doc.blocks.iter().enumerate() {
         let (rows, cols) = match &b.kind {
             Kind::Table(t) => (t.rows.len(), t.cols),
-            Kind::Rule | Kind::Image(_) => continue,
+            Kind::Rule | Kind::Image => continue,
             _ => (1, 1),
         };
         for key in (0..rows).flat_map(|row| (0..cols).map(move |col| FieldKey { block, row, col })) {
@@ -2128,7 +2155,7 @@ mod tests {
     fn replacing_what_the_reader_sees_writes_text_not_markdown() {
         let text = "| Part | Job |\n| --- | --- |\n| Nucleus | DNA |\nThe DNA is *here*\n";
         let hits = super::super::matches(text, "DNA");
-        let (out, ends) = replace_visible(text, &hits, "DNA | *RNA*");
+        let (out, ends, _) = replace_visible(text, &hits, "DNA | *RNA*");
         assert_eq!(out, "| Part | Job |\n| --- | --- |\n| Nucleus | DNA \\| \\*RNA\\* |\nThe DNA | \\*RNA\\* is *here*\n");
         let doc = Doc::parse(&out);
         assert_eq!(doc.rich(FieldKey { block: 0, row: 1, col: 1 }).content.text, "DNA | *RNA*");
@@ -2187,7 +2214,7 @@ mod tests {
             .map(|b| match b.kind {
                 Kind::Text(_) => "text",
                 Kind::Rule => "rule",
-                Kind::Image(_) => "image",
+                Kind::Image => "image",
                 Kind::Code(_) => "code",
                 Kind::Raw => "raw",
                 Kind::Table(_) => "table",
@@ -2378,12 +2405,16 @@ mod tests {
     }
 
     #[test]
-    fn standalone_images_are_recognised() {
-        assert_eq!(standalone_image("![Cell](assets/cell.png)").map(|i| i.dest), Some("assets/cell.png".into()));
-        assert_eq!(standalone_image("  ![[cell.png|A cell]] ").map(|i| (i.dest, i.alt)), Some(("cell.png".into(), "A cell".into())));
-        assert_eq!(standalone_image(r#"![x](<my file.png> "t")"#).map(|i| i.dest), Some("my file.png".into()));
-        assert!(standalone_image("see ![x](a.png)").is_none());
-        assert!(standalone_image("![x](a.png) and more").is_none());
+    fn lines_of_pictures_are_recognised() {
+        for line in ["![Cell](assets/cell.png)", r#"![x](<my file.png> "t")"#, "  ![a](a.png) ![b](b.png) "] {
+            assert!(pictures_line(line), "{line}");
+            assert!(matches!(Doc::parse(line).blocks[0].kind, Kind::Image), "{line}");
+        }
+        for line in ["see ![x](a.png)", "![x](a.png) and more", "`![x](a.png)`", "![[cell.png]]"] {
+            assert!(!pictures_line(line), "{line}");
+        }
+        // A list item's picture stays in its line.
+        assert!(matches!(Doc::parse("- ![x](a.png)").blocks[0].kind, Kind::Text(_)));
     }
 
     #[test]
@@ -2440,7 +2471,7 @@ mod tests {
         let text = "a**a** a";
         let hits = visible_matches(text, "a");
         assert_eq!(hits.len(), 3);
-        let (out, ends) = replace_visible(text, &hits[1..2], "");
+        let (out, ends, _) = replace_visible(text, &hits[1..2], "");
         assert_eq!(Doc::parse(&out).rich(FieldKey::body(0)).content.text, "a a");
         let end = ends[0].expect("the replacement's end");
         assert!(end <= out.len() && out[end..].contains('a'), "{out:?} {end}");
@@ -2448,11 +2479,40 @@ mod tests {
         // Markdown; earlier matches are still replaced.
         let text = "\\!a __a__";
         let hits = visible_matches(text, "a");
-        let (out, ends) = replace_visible(text, &hits, " a");
+        let (out, ends, _) = replace_visible(text, &hits, " a");
         let line = Doc::parse(&out).rich(FieldKey::body(0)).content;
         assert_eq!(line.text, "! a  a", "{out:?}");
         assert!(line.attr.last().is_some_and(|a| a.has(BOLD)));
         assert!(ends.iter().all(Option::is_some));
+    }
+
+    #[test]
+    fn replacing_reports_edits_on_the_text_as_it_was() {
+        use crate::notes::images::links::apply;
+        let cases = [
+            ("a**a** a", "a", "bb"),
+            ("\\!a __a__", "a", " a"),
+            ("x a ![i](i.png)\ny a\n\n| a | a |\n| - | - |\n| a | é |\n", "a", "|"),
+            ("**ab** ab *ab*\nab", "ab", ""),
+            ("é a é", "é", "e*"),
+        ];
+        for (text, query, with) in cases {
+            let hits = visible_matches(text, query);
+            assert!(!hits.is_empty(), "{text:?}");
+            let (out, _, edits) = replace_visible(text, &hits, with);
+            assert_ne!(out, text);
+            assert_eq!(apply(text, &edits), out, "{text:?} {edits:?}");
+            assert!(edits.windows(2).all(|w| w[0].range.end <= w[1].range.start), "{edits:?}");
+        }
+        // Edits that meet are merged into one on the earlier text.
+        let mut edits = Vec::new();
+        compose_edit(&mut edits, "abcdef", "abcXef");
+        compose_edit(&mut edits, "abcXef", "aYcXef");
+        compose_edit(&mut edits, "aYcXef", "aZZZef");
+        assert_eq!(apply("abcdef", &edits), "aZZZef");
+        assert_eq!(edits.len(), 1, "{edits:?}");
+        compose_edit(&mut edits, "aZZZef", "aZZZef");
+        assert_eq!(edits.len(), 1);
     }
 
     #[test]

@@ -7,6 +7,7 @@
 //! editors and sync tools. A link that can't be rewritten shows in red, and
 //! the page shows a warning until it is fixed or dismissed.
 use super::*;
+use crate::notes::images::links::Edit;
 use crate::notes::links::{apply_fixes, moved_char_index, retarget, retitle_fix, Fix, Plan, Retarget, Retitle};
 use crate::notes::store::hash_str;
 
@@ -216,22 +217,30 @@ fn rewrite_note(st: &mut AppState, rel: &str, fixes: &[Fix]) -> Result<usize, St
         let (start, end) = editor::selection(&st.editor);
         let moved = |i| moved_char_index(&n.text, &text, &edits, i);
         editor::set_selection(&mut st.editor, moved(start)..moved(end));
+        // Pictures still being copied in keep their places.
+        st.editor.text_edited(&n.text, &with_text(&text, &edits), &text);
         n.text = text;
         n.last_edit = Some(Instant::now());
         st.notes_ui.outline.stale = true;
         return Ok(edits.len());
     }
+    rewrite_on_disk(st, rel, true, |text| apply_fixes(text, fixes).map(|(new, edits)| (new, edits.len()))).map_err(|e| e.to_string())
+}
+
+/// Rewrite the note at `rel` on disk with `edit`, which gives the new text
+/// and how many links it changed (`None`: nothing to change), keeping the
+/// replaced text as a version when `versioned`. Returns how many links
+/// changed.
+fn rewrite_on_disk(st: &mut AppState, rel: &str, versioned: bool, edit: impl FnOnce(&str) -> Option<(String, usize)>) -> std::io::Result<usize> {
     let mut changed = 0;
     let mut hashes = None;
-    let wrote = st
-        .notes
-        .rewrite(rel, |text| {
-            let (new, edits) = apply_fixes(text, fixes)?;
-            changed = edits.len();
-            hashes = Some((hash_str(text), hash_str(&new)));
-            Some(new)
-        })
-        .map_err(|e| e.to_string())?;
+    let edit = |text: &str| {
+        let (new, links) = edit(text)?;
+        changed = links;
+        hashes = Some((hash_str(text), hash_str(&new)));
+        Some(new)
+    };
+    let wrote = if versioned { st.notes.rewrite(rel, edit) } else { st.notes.rewrite_unversioned(rel, edit) }?;
     // A note named from its first line is recognized by its content: the
     // naming record follows the rewrite, if it described the old content.
     if let (true, Some((old, new))) = (wrote, hashes) {
@@ -243,6 +252,104 @@ fn rewrite_note(st: &mut AppState, rel: &str, fixes: &[Fix]) -> Result<usize, St
         }
     }
     Ok(if wrote { changed } else { 0 })
+}
+
+/// After a move took image files along (`moved` maps old paths to new
+/// ones: a note's image folder, files of it, or a folder), image links in
+/// other notes that lead to those files follow them: on disk, in the open
+/// note's editor too, and in every note's earlier versions, so a restored
+/// version still finds its pictures. `done` is the note or folder that
+/// moved: its own links already followed.
+pub(super) fn image_links_after(st: &mut AppState, moved: &[(String, String)], done: &str) {
+    if moved.is_empty() {
+        return;
+    }
+    // Only text edited as Markdown holds image links.
+    let notes: Vec<String> = st
+        .notes
+        .entries
+        .iter()
+        .filter(|e| !e.is_dir && st.notes.holds_image_links(&e.rel) && e.rel != done && !is_within(&e.rel, done))
+        .map(|e| e.rel.clone())
+        .collect();
+    let (mut wrote, mut failed, mut versions_failed) = (false, 0, 0);
+    for rel in notes {
+        let follow = |text: &str| Some(links::follow_files(text, &rel, moved)).filter(|edits| !edits.is_empty());
+        let rewrite = |text: &str| {
+            if !text.contains("![") {
+                return None;
+            }
+            let edits = follow(text)?;
+            Some((links::apply(text, &edits), edits.len()))
+        };
+        // The open note's text changes in the editor. Its saved text
+        // changes on disk too, unless another program changed it there:
+        // the version its next save may keep shows the links followed.
+        let saved = st.open_note.as_ref().filter(|n| n.rel == rel).map(|n| n.saved_hash);
+        if let Some(n) = st.open_note.as_mut().filter(|n| n.rel == rel) {
+            if let Some(edits) = follow(&n.text) {
+                let (start, end) = editor::selection(&st.editor);
+                let shift = |i| links::shift_char_index(&n.text, &edits, i);
+                let selection = shift(start)..shift(end);
+                let after = links::apply(&n.text, &edits);
+                let before = std::mem::replace(&mut n.text, after);
+                st.editor.text_replaced(selection, &before, &edits, &n.text);
+                n.last_edit = Some(Instant::now());
+                st.notes_ui.outline.stale = true;
+            }
+        }
+        let mut new_saved = None;
+        let result = match saved {
+            Some(saved) => rewrite_on_disk(st, &rel, false, |text| {
+                let (new, changed) = rewrite(text).filter(|_| hash_str(text) == saved)?;
+                new_saved = Some(hash_str(&new));
+                Some((new, changed))
+            }),
+            // Its versions follow too, so the replaced text, followed the
+            // same way, would be the new text: no version is kept.
+            None => rewrite_on_disk(st, &rel, false, rewrite),
+        };
+        match result {
+            Ok(changed) => {
+                wrote |= changed > 0;
+                // Unsaved changes stay unsaved, on top of the new saved text.
+                if let (Some(hash), Some(n)) = (new_saved, st.open_note.as_mut().filter(|n| n.rel == rel)) {
+                    n.saved_hash = hash;
+                    n.disk_mtime = st.notes.mtime(&rel);
+                }
+            }
+            // Not plain text: it is left as it is.
+            Err(e) if e.kind() == std::io::ErrorKind::InvalidData => {}
+            Err(_) => failed += 1,
+        }
+        // Even a note whose text no longer shows the picture may have shown
+        // it in a version that can be restored.
+        versions_failed += st.notes.follow_files_in_versions(&rel, moved);
+    }
+    st.report_history_warning();
+    if wrote {
+        st.notes.scan();
+    }
+    if failed > 0 {
+        st.toast_err(format!("Could not update the image links in {} that show pictures from \u{201c}{}\u{201d}", count(failed, "other note"), display_name(done)));
+    }
+    if versions_failed > 0 {
+        st.toast_err(format!("Could not update the image links in {} of other notes that show pictures from \u{201c}{}\u{201d}", count(versions_failed, "earlier version"), display_name(done)));
+    }
+}
+
+/// The edits [`apply_fixes`] made (ranges of the old text, and the length
+/// of what replaced each), each with the text it put in, read from `after`.
+fn with_text(after: &str, edits: &[(std::ops::Range<usize>, usize)]) -> Vec<Edit> {
+    let mut shift = 0isize;
+    edits
+        .iter()
+        .map(|(range, len)| {
+            let start = range.start.saturating_add_signed(shift);
+            shift += *len as isize - range.len() as isize;
+            Edit { range: range.clone(), text: after.get(start..start + len).unwrap_or_default().to_owned() }
+        })
+        .collect()
 }
 
 /// Try the rewrites that failed again, each written for wherever its goal
@@ -600,6 +707,55 @@ mod tests {
                 apply(ui, st, a);
             }
         });
+    }
+
+    /// A picture still being copied into the open note keeps its place
+    /// when a rename rewrites the note links on both sides of it.
+    #[test]
+    fn a_drop_place_stays_put_when_links_around_it_are_updated() {
+        let root = std::env::temp_dir().join(format!("magnetite-links-drop-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let mut st = AppState::new(Storage::new(root.clone()));
+        st.notes.create_note("", "Vectors", Format::Markdown, "# Vectors\n").unwrap();
+        st.notes.create_note("", "Lab", Format::Markdown, "").unwrap();
+        assert!(st.open_note("Lab.md"));
+        let text = "See [[Vectors]].\nMiddle\nAlso [[Vectors]].\n";
+        edit(&mut st, text);
+        assert!(st.save_all());
+        let at = text.find("Middle").unwrap();
+        editor::set_selection(&mut st.editor, at..at);
+        let mark = st.editor.mark_caret(text, 1);
+        st.notes_ui.rename = Some(Rename { rel: "Vectors.md".into(), orig: "Vectors".into(), buf: "Vector algebra".into(), focus: false });
+        commit_rename(&mut st);
+        let now = st.open_note.as_ref().unwrap().text.clone();
+        assert_eq!(now, "See [[Vector algebra]].\nMiddle\nAlso [[Vector algebra]].\n");
+        assert_eq!(editor::drop_place(&mut st.editor, &now, mark), now.find("Middle"));
+        drop(st);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// A picture still being copied into the open note keeps its place
+    /// when renaming the note rewrites its title heading and its own links
+    /// to that heading, above and below the picture.
+    #[test]
+    fn a_drop_place_stays_put_when_the_note_is_retitled_around_it() {
+        let root = std::env::temp_dir().join(format!("magnetite-links-drop-retitle-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let mut st = AppState::new(Storage::new(root.clone()));
+        let text = "# Cells\n\nUp: [[#Cells]].\nMiddle\nDown: [top](#cells).\n";
+        st.notes.create_note("", "Cells", Format::Markdown, text).unwrap();
+        assert!(st.open_note("Cells.md"));
+        let at = text.find("Middle").unwrap();
+        editor::set_selection(&mut st.editor, at..at);
+        let mark = st.editor.mark_caret(text, 1);
+        st.notes_ui.rename = Some(Rename { rel: "Cells.md".into(), orig: "Cells".into(), buf: "Cell biology".into(), focus: false });
+        commit_rename(&mut st);
+        assert_eq!(open_rel(&st), "Cell biology.md");
+        let now = st.open_note.as_ref().unwrap().text.clone();
+        assert_eq!(now, "# Cell biology\n\nUp: [[#Cell biology]].\nMiddle\nDown: [top](#cell-biology).\n");
+        assert_eq!(editor::drop_place(&mut st.editor, &now, mark), now.find("Middle"));
+        drop(st);
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     /// Two class notes link to each other (one link picked from the
