@@ -2206,22 +2206,20 @@ impl Formatted {
             rich::set_link(&doc, key, range.start..range.start + n, Some(link.clone()), "").text
         };
         // What can't be written as asked leaves the note as it was and the
-        // form open, to change what was typed: the text must carry a link,
-        // and a picture the one asked for, at an address that reads back
-        // (unless it is the address the picture already had).
+        // form open, to change what was typed: the text must be one link,
+        // the one asked for, and a picture's address must read back (unless
+        // it is the address the picture already had).
+        let readable = match &link {
+            Link::Image(want) => edit.image.as_ref() == Some(want) || links::parse_destination(want).is_some(),
+            _ => true,
+        };
         let applied = || {
             let attrs = Doc::parse(&text).rich(key).content.attr;
             attrs.get(range.start..range.start + n).is_some_and(|a| {
-                a.iter().all(|a| match (a.link.as_deref(), &link) {
-                    (Some(Link::Image(have)), Link::Image(want)) => {
-                        have == want && (edit.image.as_ref() == Some(want) || links::parse_destination(want).is_some())
-                    }
-                    (Some(Link::Image(_)), _) | (Some(_), Link::Image(_)) | (None, _) => false,
-                    (Some(_), _) => true,
-                })
+                a.first().is_some_and(|f| f.link.as_deref() == Some(&link)) && a.iter().all(|x| x.same_link(&a[0]))
             })
         };
-        if !applied() {
+        if !(readable && applied()) {
             self.want_focus = false;
             self.link = Some(LinkEdit { refused: true, focus: true, ..edit });
             return;
@@ -3727,6 +3725,42 @@ mod tests {
         h.frame(Vec::new());
         h.key(Modifiers::NONE, Key::Enter);
         assert_eq!(h.note.text, "See [[Week 2|notes]] here");
+    }
+
+    #[test]
+    fn the_link_editor_keeps_the_form_when_the_new_address_cant_be_written() {
+        let mut h = H::new("See [x](https://old.test) here");
+        let apply = |h: &mut H, target: &str| {
+            h.ed.rich.link = None;
+            h.ed.rich.set_sel(Sel::caret(FieldKey::body(0), 4));
+            h.frame(Vec::new());
+            h.ed.rich.open_link_editor(FieldKey::body(0));
+            target.clone_into(&mut h.ed.rich.link.as_mut().expect("open").target);
+            h.frame(Vec::new());
+            h.key(Modifiers::NONE, Key::Enter);
+        };
+        // A lone backslash at the end would escape the closing parenthesis:
+        // the old address stays, and so does the form, saying so.
+        apply(&mut h, "https://new.test/\\");
+        assert_eq!(h.note.text, "See [x](https://old.test) here");
+        assert!(h.f().link.as_ref().is_some_and(|e| e.refused), "the form stays open");
+        apply(&mut h, "https://new.test/");
+        assert_eq!(h.note.text, "See [x](https://new.test/) here");
+        assert!(h.f().link.is_none(), "applied");
+        // A long picture description with a long new address is checked
+        // once, not once per character.
+        let label = "d".repeat(20_000);
+        let mut h = H::new(&format!("See ![{label}](cell.png) here"));
+        let target = format!("<{}.png>", "p".repeat(20_000));
+        let started = std::time::Instant::now();
+        h.ed.rich.set_sel(Sel::caret(FieldKey::body(0), 5));
+        h.frame(Vec::new());
+        h.ed.rich.open_link_editor(FieldKey::body(0));
+        target.clone_into(&mut h.ed.rich.link.as_mut().expect("open").target);
+        h.frame(Vec::new());
+        h.key(Modifiers::NONE, Key::Enter);
+        assert_eq!(h.note.text, format!("See ![{label}]({target}) here"));
+        assert!(started.elapsed() < std::time::Duration::from_secs(5), "took {:?}", started.elapsed());
     }
 
     #[test]

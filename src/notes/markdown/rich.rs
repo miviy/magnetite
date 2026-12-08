@@ -1441,32 +1441,49 @@ fn write_field(doc: &Doc, key: FieldKey, want: &Content, empty_links: usize, can
 
 /// What typing writes when the styles it would take can't be written, in
 /// the order to try them: `want` with characters `typed` as plain text
-/// (keeping emphasis); then also the code and link reaching them, as when a
-/// deletion leaves inline code starting with a backtick.
-fn typed_plain(want: &Content, typed: Range<usize>) -> [Content; 2] {
+/// (keeping emphasis); then also the code or link run touching them on one
+/// side, then on both, as when a deletion leaves inline code ending with a
+/// backtick, next to a picture that can stay one.
+fn typed_plain(want: &Content, typed: Range<usize>) -> Vec<Content> {
     let plain = |a: &Attr| Attr { marks: a.marks & EMPHASIS, ..Attr::default() };
     let mut loose = want.clone();
     for a in loose.attr.get_mut(typed.clone()).into_iter().flatten() {
         *a = plain(a);
     }
-    let mut looser = loose.clone();
-    let n = looser.len();
-    for edge in [typed.start.checked_sub(1), Some(typed.end).filter(|&e| e < n)].into_iter().flatten() {
-        let a = &looser.attr[edge];
-        let run = if a.link.is_some() {
-            link_extent(&looser, edge).unwrap_or(edge..edge + 1)
+    let n = loose.len();
+    // The code or link run holding character `i`.
+    let run = |i: usize| {
+        let a = &loose.attr[i];
+        if a.link.is_some() {
+            link_extent(&loose, i)
         } else if a.has(CODE) {
-            let code = |i: &usize| looser.attr[*i].has(CODE) && looser.attr[*i].link.is_none();
-            let start = (0..edge).rev().take_while(code).last().unwrap_or(edge);
-            start..(edge..n).take_while(code).last().map_or(edge + 1, |e| e + 1)
+            let code = |j: &usize| loose.attr[*j].has(CODE) && loose.attr[*j].link.is_none();
+            let start = (0..i).rev().take_while(code).last().unwrap_or(i);
+            Some(start..(i..n).take_while(code).last().map_or(i + 1, |e| e + 1))
         } else {
-            continue;
-        };
-        for a in &mut looser.attr[run] {
-            *a = plain(a);
+            None
         }
+    };
+    let mut runs: Vec<Range<usize>> =
+        [typed.start.checked_sub(1), Some(typed.end).filter(|&e| e < n)].into_iter().flatten().filter_map(run).collect();
+    runs.dedup();
+    let relaxed = |runs: &[Range<usize>]| {
+        let mut c = loose.clone();
+        for r in runs {
+            for a in &mut c.attr[r.clone()] {
+                *a = plain(a);
+            }
+        }
+        c.normalized()
+    };
+    let mut ways = vec![relaxed(&[])];
+    if runs.len() == 2 {
+        ways.extend(runs.iter().map(|r| relaxed(std::slice::from_ref(r))));
     }
-    [loose.normalized(), looser.normalized()]
+    if !runs.is_empty() {
+        ways.push(relaxed(&runs));
+    }
+    ways
 }
 
 /// Replace visible characters `range` of a field with `insert` styled `attr`.
@@ -2193,6 +2210,12 @@ pub(crate) fn paste(doc: &Doc, key: FieldKey, range: Range<usize>, pasted: &str)
             let flat = pasted.replace("\r\n", " ").replace(['\r', '\n'], " ");
             let flat = decode_pipes(&flat);
             let (new, end) = joined(&src[..span.start], &flat, &src[span.end..], &rich.content, &range);
+            // A pipe after a lone backslash that is text (in code) would end
+            // the cell however it's written: the pasted text is typed
+            // instead, as Markdown a cell can't hold is.
+            if cell_spans(&format!("|{}|", encode_cell(&new))).len() != 1 {
+                return edit(doc, key, range.clone(), &flat, &typing_attr(&rich.content, &range));
+            }
             let at = parse_inline(&new).visible_at(end);
             Change { text: doc.replace_field(key, &new), caret: Caret::Field(key, at) }
         }
@@ -3110,6 +3133,18 @@ mod tests {
         let doc = Doc::parse("| `a\\z` | y |\n| --- | --- |");
         let c = paste(&doc, key, 2..3, "*");
         assert_eq!(c.text, "| `a\\*` | y |\n| --- | --- |");
+        // But a pipe after it, or a backslash pasted before a pipe in code,
+        // would end the cell however the code is written: what was pasted
+        // goes in as typed text, and the table keeps its columns.
+        let piped = Doc::parse("| `a\\|z` | y |\n| --- | --- |");
+        for (doc, range, pasted, shows) in [(&doc, 2..3, "|b", "a\\|b"), (&piped, 1..1, "\\", "a\\|z")] {
+            let c = paste(doc, key, range.clone(), pasted);
+            let after = Doc::parse(&c.text);
+            assert_eq!(after.table(0).map(|t| (t.cols, t.rows[0].cells.len())), Some((2, 2)), "{}", c.text);
+            assert_eq!(after.rich(key).content.text, shows, "{}", c.text);
+            assert_eq!(after.rich(FieldKey { col: 1, ..key }).content.text, "y");
+            assert_eq!(c.caret, Caret::Field(key, range.start + pasted.chars().count()));
+        }
     }
 
     #[test]
@@ -3472,6 +3507,10 @@ mod tests {
         for (text, cut, shows) in [
             ("see ``a`b`` and ![diagram](cell.png)", 4..5, "see `b and diagram"),
             ("see ``a`b`` and ![diagram](cell.png)", 6..7, "see a` and diagram"),
+            // Right next to the picture, only the code the deletion changed
+            // goes plain, on either side.
+            ("see ``a`b``![diagram](cell.png)", 6..7, "see a`diagram"),
+            ("![diagram](cell.png)``b`a`` see", 7..8, "diagram`a see"),
             ("<https://a.org> and ![diagram](cell.png)", 0..8, "a.org and diagram"),
         ] {
             let out = edit(&Doc::parse(text), key, cut, "", &Attr::default()).text;
