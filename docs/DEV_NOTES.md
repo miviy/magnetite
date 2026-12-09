@@ -132,6 +132,30 @@ by hand: use `Format::of`, `format::stem` (name without extension), `format::lab
 * Files over `MAX_EDIT_BYTES` and files that aren't text are refused by `NoteStore::open`
   with a message, and skipped by search.
 
+## MCP server (`mcp/`)
+
+`magnetite mcp` serves the Model Context Protocol on stdio for AI assistants. `tools.rs` holds the
+four tools (agenda, tasks, notes, calendar), `server.rs` the JSON-RPC (both the `initialize`
+handshake of MCP 2025-11-25 and earlier and the stateless 2026-07-28 requests), `bridge.rs` where a
+call runs.
+
+* **Context is the budget.** Clients send the tool list with every conversation and keep every
+  result. Add an `action` or a field before adding a tool, keep descriptions to one short line, and
+  answer in compact text lines, not JSON. `the_tool_list_stays_small` fails past 4,000 bytes, and
+  checks that every field a tool reads is in its schema.
+* **One writer.** While the window runs it holds the data folder's lock, so the server sends calls
+  to it over a localhost socket (port and token in `<data>/.magnetite-mcp`, readable only by the
+  user). `MagnetiteApp::logic` runs them between frames with `bridge::run_in_app`, also while the
+  window is hidden; the window saves them like any edit. With no window the server takes the lock
+  for one call and works on the files (`run_on_files`), never moving an unreadable file aside.
+  `main.rs` retries a busy lock for 3 s at startup for that reason.
+* Tools work on plain stores (`tools::Cx`), never on `AppState`. A call that fails restores the
+  stores it would have changed, so the window never keeps half a change. Note changes go through
+  `NoteStore::rewrite` / `create_file`, which keep versions; task deletions in the window get an
+  Undo toast.
+* Unknown fields and actions are errors that list the valid ones: the assistant fixes its call
+  instead of silently doing nothing.
+
 ## egui 0.35 API facts (differs from older egui!)
 
 Sources: `~/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/egui-0.35.0/src/` (also

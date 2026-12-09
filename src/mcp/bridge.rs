@@ -1,0 +1,550 @@
+//! Where a tool call runs, so that every change has one writer.
+//!
+//! The data folder has one writer at a time (`storage::lock_data_dir`). The
+//! window holds that lock while it runs and keeps tasks and events in memory,
+//! saving them whole, so a second process writing `tasks.json` would be
+//! overwritten by the window's next save (or overwrite an edit it hasn't
+//! saved yet). So:
+//!
+//! * **Magnetite is open**: the call goes to the window over a local socket.
+//!   The window runs it on its own thread, between frames, against the data
+//!   on screen, and saves it like any other edit. Nothing races.
+//! * **Magnetite is closed**: the server takes the lock for the length of one
+//!   call, reads the files, runs the call, saves, and lets go. A window
+//!   opening meanwhile waits for it (see `main.rs`).
+//!
+//! The socket listens on 127.0.0.1 only and answers only requests carrying
+//! the token in `<data>/.magnetite-mcp`, a file only the user can read.
+
+use std::fs;
+use std::io::{self, BufRead, BufReader, Read, Write};
+use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::{mpsc, Arc};
+use std::time::{Duration, Instant};
+
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+use super::tools::{self, Cx, Outcome};
+use crate::events::EventStore;
+use crate::history::tasks::TaskHistory;
+use crate::model::{Settings, TaskStore};
+use crate::notes::store::NoteStore;
+use crate::state::AppState;
+use crate::storage::{self, Storage};
+
+/// Where the window says how to reach it, in the data folder.
+pub const ENDPOINT_FILE: &str = ".magnetite-mcp";
+/// Longest request or answer on the socket (a note is at most 2 MB).
+const MAX_MESSAGE: u64 = 32 * 1024 * 1024;
+/// How long the listener waits for the window to pick a call up. Past
+/// this the call is withdrawn, so a call that timed out never happens later.
+const PICK_UP: Duration = Duration::from_secs(20);
+/// How long a caller keeps trying to reach the window or take the lock.
+const REACH: Duration = Duration::from_secs(5);
+
+#[derive(Serialize, Deserialize)]
+struct Endpoint {
+    port: u16,
+    token: String,
+}
+
+#[derive(Serialize, Deserialize)]
+struct Request {
+    token: String,
+    tool: String,
+    args: Value,
+}
+
+#[derive(Serialize, Deserialize)]
+struct Reply {
+    ok: bool,
+    text: String,
+}
+
+// ---------------------------------------------------------------------------
+// In the window
+// ---------------------------------------------------------------------------
+
+const PENDING: u8 = 0;
+const TAKEN: u8 = 1;
+const WITHDRAWN: u8 = 2;
+
+/// A tool call waiting for the window.
+pub struct Job {
+    pub tool: String,
+    pub args: Value,
+    state: Arc<AtomicU8>,
+    reply: mpsc::Sender<Outcome>,
+}
+
+impl Job {
+    /// Take the call. False when its caller already gave up: then it must
+    /// not run, since the caller was told nothing changed.
+    pub fn claim(&self) -> bool {
+        self.state.compare_exchange(PENDING, TAKEN, Ordering::AcqRel, Ordering::Acquire).is_ok()
+    }
+
+    pub fn answer(self, outcome: Outcome) {
+        let _ = self.reply.send(outcome);
+    }
+}
+
+/// The window's end: calls arrive on `jobs`. Dropping it withdraws the
+/// endpoint file; the listening thread ends with the process.
+pub struct Listener {
+    pub jobs: mpsc::Receiver<Job>,
+    path: PathBuf,
+}
+
+impl Drop for Listener {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.path);
+    }
+}
+
+/// Start listening for the data folder at `root`. `wake` is called when a
+/// call arrives, so the window runs a frame even while it is hidden.
+pub fn listen(root: &Path, wake: impl Fn() + Send + 'static) -> io::Result<Listener> {
+    let socket = TcpListener::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))?;
+    let token = new_token();
+    let path = root.join(ENDPOINT_FILE);
+    let endpoint = Endpoint { port: socket.local_addr()?.port(), token: token.clone() };
+    storage::atomic_write(&path, &serde_json::to_vec(&endpoint).map_err(io::Error::other)?)?;
+    let (tx, jobs) = mpsc::channel();
+    std::thread::Builder::new().name("mcp-listener".into()).stack_size(256 * 1024).spawn(move || {
+        for stream in socket.incoming() {
+            // A connection that fails is that caller's problem; a window
+            // that stopped taking calls ends the thread.
+            let Ok(stream) = stream else { continue };
+            if let Err(Closed) = serve_one(stream, &token, &tx, &wake) {
+                break;
+            }
+        }
+    })?;
+    Ok(Listener { jobs, path })
+}
+
+/// The window no longer takes calls.
+struct Closed;
+
+/// One connection: read a request, hand it to the window, write the answer.
+fn serve_one(stream: TcpStream, token: &str, tx: &mpsc::Sender<Job>, wake: &dyn Fn()) -> Result<(), Closed> {
+    let mut closed = false;
+    let outcome = match read_request(&stream) {
+        Some(r) if same(&r.token, token) => {
+            let state = Arc::new(AtomicU8::new(PENDING));
+            let (reply, answer) = mpsc::channel();
+            if tx.send(Job { tool: r.tool, args: r.args, state: state.clone(), reply }).is_err() {
+                closed = true;
+                Err("Magnetite is closing; try again in a moment.".to_string())
+            } else {
+                wake();
+                match answer.recv_timeout(PICK_UP) {
+                    Ok(outcome) => outcome,
+                    Err(_) if state.compare_exchange(PENDING, WITHDRAWN, Ordering::AcqRel, Ordering::Acquire).is_ok() => {
+                        Err("Magnetite is open but busy (a dialog may be waiting). Nothing was changed; try again.".into())
+                    }
+                    // Taken just now: it is running, so wait for it.
+                    Err(_) => answer
+                        .recv_timeout(Duration::from_secs(60))
+                        .unwrap_or_else(|_| Err("Magnetite took too long to answer; check whether the change was made.".into())),
+                }
+            }
+        }
+        Some(_) => Err("Wrong token: restart the MCP server".into()),
+        None => Err("Unreadable request".into()),
+    };
+    let (ok, text) = match outcome {
+        Ok(text) => (true, text),
+        Err(text) => (false, text),
+    };
+    if let Ok(mut bytes) = serde_json::to_vec(&Reply { ok, text }) {
+        bytes.push(b'\n');
+        let _ = (&stream).write_all(&bytes).and_then(|()| (&stream).flush());
+    }
+    if closed { Err(Closed) } else { Ok(()) }
+}
+
+fn read_request(stream: &TcpStream) -> Option<Request> {
+    stream.set_read_timeout(Some(Duration::from_secs(5))).ok()?;
+    stream.set_write_timeout(Some(Duration::from_secs(5))).ok()?;
+    let line = read_line(&mut BufReader::new(stream)).ok()??;
+    serde_json::from_slice(&line).ok()
+}
+
+/// Compare tokens in time independent of where they differ.
+fn same(a: &str, b: &str) -> bool {
+    a.len() == b.len() && a.bytes().zip(b.bytes()).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
+}
+
+/// 128 random bits as hex: the OS's random source where there is one,
+/// otherwise the randomly keyed hasher std seeds from it.
+fn new_token() -> String {
+    let mut bytes = [0u8; 16];
+    #[cfg(unix)]
+    let filled = fs::File::open("/dev/urandom").and_then(|mut f| f.read_exact(&mut bytes)).is_ok();
+    #[cfg(not(unix))]
+    let filled = false;
+    if !filled {
+        use std::hash::{BuildHasher, Hasher};
+        let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos());
+        for (i, chunk) in bytes.chunks_mut(8).enumerate() {
+            let mut h = std::collections::hash_map::RandomState::new().build_hasher();
+            h.write_usize(i);
+            h.write_u128(nanos);
+            h.write_u32(std::process::id());
+            chunk.copy_from_slice(&h.finish().to_le_bytes());
+        }
+    }
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+fn read_line(reader: &mut impl BufRead) -> io::Result<Option<Vec<u8>>> {
+    let mut line = Vec::new();
+    reader.take(MAX_MESSAGE).read_until(b'\n', &mut line)?;
+    Ok(line.ends_with(b"\n").then_some(line))
+}
+
+/// Run a call in the window, on the data it shows.
+pub fn run_in_app(st: &mut AppState, tool: &str, args: &Value) -> Outcome {
+    let writes = tools::writes(tool, args);
+    if writes && tool == "notes" && st.open_note.as_ref().is_some_and(|n| n.is_dirty()) && !st.save_open_note() {
+        // Typing that isn't on disk yet would otherwise end up beside the
+        // assistant's change as a conflict copy.
+        return Err("The note open in Magnetite has changes that couldn't be saved; nothing was changed".into());
+    }
+    let deleted_task = (tool == "tasks" && action(args) == "delete").then(|| id(args).and_then(|id| st.store.task(id).cloned())).flatten();
+    let deleted_event = (tool == "calendar" && action(args) == "delete" && args.get("date").is_none_or(Value::is_null))
+        .then(|| id(args).and_then(|id| st.events.event(id).cloned()))
+        .flatten();
+    let mut cx = Cx {
+        store: &mut st.store,
+        events: &mut st.events,
+        notes: &mut st.notes,
+        settings: &st.settings,
+        now: crate::model::now(),
+        touched: Vec::new(),
+    };
+    let outcome = tools::call(&mut cx, tool, args);
+    let touched = !cx.touched.is_empty();
+    if touched {
+        // Show the new text now, and new notes in the tree.
+        crate::notes::ui::outside_change(st);
+    }
+    if st.selected_task.is_some_and(|id| st.store.task(id).is_none()) {
+        st.selected_task = None;
+    }
+    if st.selected_event.is_some_and(|r| st.events.event(r.id).is_none()) {
+        st.selected_event = None;
+    }
+    if let (Ok(text), true) = (&outcome, writes) {
+        // Say what changed, with an undo for deletions.
+        // Ids are for the assistant; the window never shows them.
+        let first = text.lines().next().unwrap_or_default();
+        let first = match first.split_once(" #") {
+            Some((verb, rest)) if rest.starts_with(|c: char| c.is_ascii_digit()) => {
+                format!("{verb} {}", rest.trim_start_matches(|c: char| c.is_ascii_digit()).trim_start())
+            }
+            _ => first.to_owned(),
+        };
+        let shown = crate::widgets::ellipsize(&first, 80);
+        st.assistant_toast(format!("Assistant: {shown}"), deleted_task, deleted_event);
+    }
+    outcome
+}
+
+fn action(args: &Value) -> &str {
+    args.get("action").and_then(Value::as_str).unwrap_or("")
+}
+
+fn id(args: &Value) -> Option<crate::model::Id> {
+    args.get("id").and_then(|v| v.as_u64().or_else(|| v.as_str().and_then(|s| s.trim().parse().ok())))
+}
+
+// ---------------------------------------------------------------------------
+// In the server
+// ---------------------------------------------------------------------------
+
+/// Run a call for the data folder at `root`: through the window when it is
+/// open, else directly on the files.
+pub fn run(root: &Path, tool: &str, args: &Value) -> Outcome {
+    let deadline = Instant::now() + REACH;
+    loop {
+        match storage::lock_data_dir(root) {
+            Ok(lock) => {
+                let outcome = run_on_files(root, tool, args);
+                drop(lock);
+                return outcome;
+            }
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                if let Some(endpoint) = read_endpoint(root) {
+                    match ask_window(&endpoint, tool, args) {
+                        Ok(outcome) => return outcome,
+                        Err(Reach::NotThere) => {}
+                        Err(Reach::Lost(e)) => {
+                            return Err(format!("Lost the connection to Magnetite ({e}); check whether the change was made"));
+                        }
+                    }
+                }
+            }
+            Err(e) => return Err(format!("Can't open the data folder {}: {e}", root.display())),
+        }
+        if Instant::now() >= deadline {
+            return Err("Magnetite has the data folder open but doesn't answer. Update Magnetite, or quit it and try again.".into());
+        }
+        // Another call holds the lock for a moment, or the window is starting.
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+fn read_endpoint(root: &Path) -> Option<Endpoint> {
+    serde_json::from_slice(&fs::read(root.join(ENDPOINT_FILE)).ok()?).ok()
+}
+
+enum Reach {
+    /// Nobody listens there (yet, or anymore): safe to try again.
+    NotThere,
+    /// The request may have been delivered: never retried.
+    Lost(io::Error),
+}
+
+fn ask_window(endpoint: &Endpoint, tool: &str, args: &Value) -> Result<Outcome, Reach> {
+    let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, endpoint.port));
+    let stream = TcpStream::connect_timeout(&addr, Duration::from_secs(1)).map_err(|_| Reach::NotThere)?;
+    let lost = Reach::Lost;
+    stream.set_write_timeout(Some(Duration::from_secs(5))).map_err(lost)?;
+    // The window gets PICK_UP to start, then up to a minute to finish.
+    stream.set_read_timeout(Some(PICK_UP + Duration::from_secs(70))).map_err(lost)?;
+    let request = Request { token: endpoint.token.clone(), tool: tool.to_owned(), args: args.clone() };
+    let mut bytes = serde_json::to_vec(&request).map_err(|e| lost(io::Error::other(e)))?;
+    bytes.push(b'\n');
+    (&stream).write_all(&bytes).map_err(lost)?;
+    let mut reader = BufReader::new(&stream);
+    let line = read_line(&mut reader).map_err(lost)?.ok_or_else(|| lost(io::ErrorKind::UnexpectedEof.into()))?;
+    let reply: Reply = serde_json::from_slice(&line).map_err(|e| lost(io::Error::other(e)))?;
+    Ok(if reply.ok { Ok(reply.text) } else { Err(reply.text) })
+}
+
+/// Run a call on the files, holding the data folder's lock. A file that
+/// can't be read is reported and left exactly as it is (the window moves
+/// such a file aside when it opens; a call shouldn't).
+fn run_on_files(root: &Path, tool: &str, args: &Value) -> Outcome {
+    let storage = Storage::new(root.to_path_buf());
+    let settings = read_settings(&storage);
+    let needs_tasks = matches!(tool, "agenda" | "tasks");
+    let needs_events = matches!(tool, "agenda" | "calendar");
+    let mut store = if needs_tasks { read_tasks(&storage)? } else { TaskStore::default() };
+    let mut events = if needs_events { read_events(&storage)? } else { EventStore::default() };
+    let mut notes = NoteStore::new(storage.notes_root());
+    notes.image_folder = crate::notes::images::attach::clean_folder(&settings.image_folder)
+        .unwrap_or_else(|| crate::model::DEFAULT_IMAGE_FOLDER.to_owned());
+    notes.markdown_in_text = settings.markdown_in_text;
+    let loaded_at = fs::metadata(storage.tasks_path())
+        .and_then(|m| m.modified())
+        .map_or_else(|_| crate::model::now(), |t| chrono::DateTime::<chrono::Local>::from(t).naive_local());
+    let mut history = TaskHistory::new(root.join(crate::history::tasks::FILE), &store, loaded_at);
+    let mut cx = Cx { store: &mut store, events: &mut events, notes: &mut notes, settings: &settings, now: crate::model::now(), touched: Vec::new() };
+    let mut outcome = tools::call(&mut cx, tool, args);
+    if outcome.is_err() || !tools::writes(tool, args) {
+        return outcome;
+    }
+    let mut warning = None;
+    if needs_tasks && store.dirty {
+        if let Err(e) = history.record(&store) {
+            warning = Some(format!("(earlier versions of tasks couldn't be kept: {e})"));
+        }
+        storage.save_tasks(&mut store).map_err(|e| format!("Couldn't save tasks: {e}"))?;
+    }
+    if needs_events && events.dirty {
+        storage.save_events(&mut events).map_err(|e| format!("Couldn't save the calendar: {e}"))?;
+    }
+    if let Some(w) = notes.history_warning.take().or(warning) {
+        if let Ok(text) = outcome.as_mut() {
+            text.push('\n');
+            text.push_str(&w);
+        }
+    }
+    outcome
+}
+
+fn read_settings(storage: &Storage) -> Settings {
+    fs::read(storage.settings_path())
+        .ok()
+        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+        .map(storage::sanitize_settings)
+        .unwrap_or_default()
+}
+
+fn read_tasks(storage: &Storage) -> Result<TaskStore, String> {
+    let mut store = match fs::read(storage.tasks_path()) {
+        Ok(bytes) => {
+            let mut store: TaskStore = serde_json::from_slice(&bytes)
+                .map_err(|e| format!("tasks.json can't be read ({e}). Open Magnetite to recover it."))?;
+            store.normalize();
+            store
+        }
+        // A fresh store, numbered past archived tasks, as the window starts one.
+        Err(e) if e.kind() == io::ErrorKind::NotFound => storage.load_tasks().0,
+        Err(e) => return Err(format!("tasks.json can't be read: {e}")),
+    };
+    // Written with the first change, not for a look.
+    store.dirty = false;
+    Ok(store)
+}
+
+fn read_events(storage: &Storage) -> Result<EventStore, String> {
+    let mut events = match fs::read(storage.calendar_path()) {
+        Ok(bytes) => {
+            let mut events: EventStore = serde_json::from_slice(&bytes)
+                .map_err(|e| format!("calendar.json can't be read ({e}). Open Magnetite to recover it."))?;
+            events.normalize();
+            events
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => EventStore::with_defaults(),
+        Err(e) => return Err(format!("calendar.json can't be read: {e}")),
+    };
+    events.dirty = false;
+    Ok(events)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn tmpdir(tag: &str) -> PathBuf {
+        let p = std::env::temp_dir().join(format!("magnetite-mcp-bridge-{tag}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&p);
+        fs::create_dir_all(&p).unwrap();
+        p
+    }
+
+    #[test]
+    fn with_the_window_closed_calls_go_to_the_files() {
+        let root = tmpdir("files");
+        assert!(run(&root, "agenda", &json!({})).is_ok());
+        assert!(!root.join(storage::TASKS_FILE).exists(), "a look writes nothing");
+        let added = run(&root, "tasks", &json!({"action": "add", "title": "Buy milk"})).unwrap();
+        assert!(added.starts_with("Added #"), "{added}");
+        assert!(fs::read_to_string(root.join(storage::TASKS_FILE)).unwrap().contains("Buy milk"));
+        let id: u64 = added["Added #".len()..].split(' ').next().unwrap().parse().unwrap();
+        run(&root, "tasks", &json!({"action": "update", "id": id, "title": "Buy oat milk"})).unwrap();
+        assert!(run(&root, "tasks", &json!({"action": "list"})).unwrap().contains("Buy oat milk"));
+        assert!(fs::read_to_string(root.join(crate::history::tasks::FILE)).unwrap().contains("Buy milk"), "the old title is a version");
+        run(&root, "calendar", &json!({"action": "add", "title": "Dentist", "start": "2030-01-02 15:00"})).unwrap();
+        assert!(fs::read_to_string(root.join(storage::CALENDAR_FILE)).unwrap().contains("Dentist"));
+        // The lock is let go after each call.
+        drop(storage::lock_data_dir(&root).unwrap());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn an_unreadable_file_is_reported_and_left_as_it_is() {
+        let root = tmpdir("unreadable");
+        fs::write(root.join(storage::TASKS_FILE), "{ not json").unwrap();
+        let e = run(&root, "tasks", &json!({"action": "add", "title": "x"})).unwrap_err();
+        assert!(e.contains("tasks.json can't be read"), "{e}");
+        assert_eq!(fs::read_to_string(root.join(storage::TASKS_FILE)).unwrap(), "{ not json");
+        assert_eq!(fs::read_dir(&root).unwrap().count(), 2, "nothing moved aside: only tasks.json and the lock");
+        // Notes don't need the task file.
+        assert!(run(&root, "notes", &json!({"action": "list"})).is_ok());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn with_the_window_open_calls_change_what_it_shows() {
+        let root = tmpdir("window");
+        // The window owns the folder: it holds the lock and answers calls.
+        let lock = storage::lock_data_dir(&root).unwrap();
+        let (ready_tx, ready) = mpsc::channel();
+        let (done_tx, done) = mpsc::channel();
+        let window_root = root.clone();
+        let window = std::thread::spawn(move || {
+            let mut st = AppState::new(Storage::new(window_root.clone()));
+            let listener = listen(&window_root, || {}).unwrap();
+            ready_tx.send(()).unwrap();
+            for _ in 0..2 {
+                let job = listener.jobs.recv_timeout(Duration::from_secs(10)).unwrap();
+                assert!(job.claim());
+                let outcome = run_in_app(&mut st, &job.tool, &job.args);
+                job.answer(outcome);
+            }
+            let titles: Vec<String> = st.store.tasks.iter().map(|t| t.title.clone()).collect();
+            let toasts: Vec<String> = st.toasts.iter().map(|t| t.text.clone()).collect();
+            done_tx.send((titles, toasts)).unwrap();
+            drop(listener);
+        });
+        ready.recv().unwrap();
+        let added = run(&root, "tasks", &json!({"action": "add", "title": "From the assistant"})).unwrap();
+        assert!(added.contains("From the assistant"), "{added}");
+        assert!(run(&root, "tasks", &json!({"action": "list"})).unwrap().contains("From the assistant"));
+        let (titles, toasts) = done.recv().unwrap();
+        window.join().unwrap();
+        assert_eq!(titles, ["From the assistant"]);
+        assert!(toasts.iter().any(|t| t.starts_with("Assistant: Added From the assistant")), "{toasts:?}");
+        // Only the window writes: the server never touched tasks.json.
+        assert!(!root.join(storage::TASKS_FILE).exists());
+        assert!(!root.join(ENDPOINT_FILE).exists(), "the endpoint goes with the window");
+        drop(lock);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_wrong_token_is_refused_and_a_withdrawn_call_never_runs() {
+        let root = tmpdir("token");
+        let lock = storage::lock_data_dir(&root).unwrap();
+        let listener = listen(&root, || {}).unwrap();
+        let mut endpoint = read_endpoint(&root).unwrap();
+        endpoint.token = "0".repeat(32);
+        storage::atomic_write(&root.join(ENDPOINT_FILE), &serde_json::to_vec(&endpoint).unwrap()).unwrap();
+        let e = run(&root, "tasks", &json!({"action": "list"})).unwrap_err();
+        assert!(e.contains("Wrong token"), "{e}");
+        assert!(listener.jobs.try_recv().is_err(), "nothing reached the window");
+
+        let (reply, _answer) = mpsc::channel();
+        let job = Job { tool: "tasks".into(), args: Value::Null, state: Arc::new(AtomicU8::new(WITHDRAWN)), reply };
+        assert!(!job.claim());
+        drop(listener);
+        drop(lock);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn typing_in_the_open_note_is_saved_before_an_assistant_edits_it() {
+        let root = tmpdir("open-note");
+        let mut st = AppState::new(Storage::new(root.clone()));
+        let rel = st.notes.create_note("", "Journal", crate::notes::format::Format::Markdown, "Monday\n").unwrap();
+        assert!(st.open_note(&rel));
+        if let Some(n) = st.open_note.as_mut() {
+            n.text.push_str("typed, not saved yet\n");
+            n.last_edit = Some(Instant::now());
+        }
+        run_in_app(&mut st, "notes", &json!({"action": "append", "path": "Journal", "text": "From the assistant"})).unwrap();
+        let want = "Monday\ntyped, not saved yet\nFrom the assistant\n";
+        assert_eq!(fs::read_to_string(root.join("notes/Journal.md")).unwrap(), want);
+        let open = st.open_note.as_ref().unwrap();
+        assert_eq!((open.text.as_str(), open.is_dirty()), (want, false), "the editor shows the new text");
+        let names: Vec<String> = fs::read_dir(root.join("notes")).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect();
+        assert!(!names.iter().any(|n| n.contains("external edit")), "no conflict copy: {names:?}");
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_deletion_in_the_window_can_be_undone() {
+        let root = tmpdir("undo");
+        let mut st = AppState::new(Storage::new(root.clone()));
+        let inbox = st.store.inbox_id();
+        let id = st.store.add_task(inbox, "Keep me after all");
+        st.selected_task = Some(id);
+        run_in_app(&mut st, "tasks", &json!({"action": "delete", "id": id})).unwrap();
+        assert_eq!((st.store.task(id).is_none(), st.selected_task), (true, None));
+        let toast = st.toasts.iter().rposition(|t| t.undo_task.is_some()).expect("an undo toast");
+        let task = st.toasts.remove(toast).undo_task.unwrap();
+        st.undo_delete(task);
+        assert!(st.store.task(id).is_some());
+        fs::remove_dir_all(root).unwrap();
+    }
+}

@@ -250,7 +250,7 @@ impl Event {
     }
 
     /// Bring hand-edited or imported values into range.
-    fn normalize(&mut self) {
+    pub fn normalize(&mut self) {
         self.title = clip(&model::clean_name(&self.title, "Untitled event"), MAX_TITLE_CHARS);
         self.location = clip(&single_line(&self.location), MAX_FIELD_CHARS);
         self.url = clip(self.url.trim(), MAX_FIELD_CHARS);
@@ -580,7 +580,7 @@ impl EventStore {
 
     /// Give one occurrence its own times: it is skipped in the series and
     /// becomes a separate event. Returns the new event's id.
-    fn detach(&mut self, id: Id, start: NaiveDateTime) -> Option<Id> {
+    pub fn detach(&mut self, id: Id, start: NaiveDateTime) -> Option<Id> {
         let e = self.event(id)?;
         if e.repeat.is_none() || !e.occurs_at(start) {
             return None;

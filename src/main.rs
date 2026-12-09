@@ -14,6 +14,7 @@ mod feeds;
 mod history;
 mod icons;
 mod ics;
+mod mcp;
 mod model;
 mod notes;
 mod palette;
@@ -32,8 +33,13 @@ use eframe::egui;
 
 fn main() -> eframe::Result {
     // `--data-dir <path>` overrides the data location for this run.
-    let mut args = std::env::args_os().skip(1);
+    let mut args = std::env::args_os().skip(1).peekable();
     let mut data_dir = None;
+    // `magnetite mcp`: the MCP server an assistant starts (see mcp/mod.rs).
+    let serve_mcp = args.peek().is_some_and(|a| a == "mcp");
+    if serve_mcp {
+        args.next();
+    }
     while let Some(a) = args.next() {
         match a.to_str() {
             Some("--data-dir") => {
@@ -45,7 +51,8 @@ fn main() -> eframe::Result {
             }
             Some("-h" | "--help") => {
                 println!(
-                    "Magnetite {}\n\nUSAGE: magnetite [--data-dir <path>]\n\nData location: --data-dir, else $MAGNETITE_DIR or $TEMPO_DIR, \
+                    "Magnetite {}\n\nUSAGE: magnetite [--data-dir <path>]\n       magnetite mcp [--data-dir <path>]   \
+                     MCP server for AI assistants, on stdin/stdout\n\nData location: --data-dir, else $MAGNETITE_DIR or $TEMPO_DIR, \
                      else the folder chosen in Settings, else ~/Documents/Tempo.",
                     env!("CARGO_PKG_VERSION")
                 );
@@ -63,10 +70,17 @@ fn main() -> eframe::Result {
     }
     let desktop_launch = data_dir.is_none() && !std::io::IsTerminal::is_terminal(&std::io::stderr());
     let root = data_dir.unwrap_or_else(storage::resolve_data_dir);
+    if serve_mcp {
+        if let Err(e) = mcp::run(&root) {
+            eprintln!("magnetite mcp: {e}");
+            std::process::exit(1);
+        }
+        return Ok(());
+    }
 
     // Keep the lock alive for the window's lifetime. A second instance pointing
     // at this same folder would otherwise autosave an older task snapshot.
-    let data_lock = storage::lock_data_dir(&root);
+    let data_lock = lock_waiting_for_assistant(&root);
 
     let viewport = egui::ViewportBuilder::default()
         .with_title("Magnetite")
@@ -107,8 +121,25 @@ fn main() -> eframe::Result {
     eframe::run_native("Magnetite", options, Box::new(move |cc| {
         #[cfg(target_os = "macos")]
         macos_quit::install(&cc.egui_ctx);
-        Ok(Box::new(app::MagnetiteApp::new(cc, root, integrated)))
+        let mut app = app::MagnetiteApp::new(cc, root, integrated);
+        app.listen_for_assistants(&cc.egui_ctx);
+        Ok(Box::new(app))
     }))
+}
+
+/// Take the data folder's lock. The MCP server holds it for the moment one
+/// assistant call takes while the window is closed, so a busy lock is
+/// retried briefly before it counts as another window.
+fn lock_waiting_for_assistant(root: &std::path::Path) -> std::io::Result<std::fs::File> {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+    loop {
+        match storage::lock_data_dir(root) {
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock && std::time::Instant::now() < deadline => {
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+            other => return other,
+        }
+    }
 }
 
 struct StartupError(String);

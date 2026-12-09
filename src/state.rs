@@ -279,6 +279,10 @@ impl AppState {
     pub fn toast_err(&mut self, text: impl Into<String>) {
         self.push_toast(text.into(), ToastKind::Error, None);
     }
+    /// What an AI assistant just changed, with an undo for a deletion.
+    pub fn assistant_toast(&mut self, text: String, undo_task: Option<Task>, undo_event: Option<crate::events::Event>) {
+        self.push_toast_full(text, ToastKind::Info, undo_task, undo_event.map(Box::new));
+    }
     fn push_toast(&mut self, text: String, kind: ToastKind, undo_task: Option<Task>) {
         self.push_toast_full(text, kind, undo_task, None);
     }

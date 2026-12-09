@@ -70,16 +70,56 @@ pub struct MagnetiteApp {
     discard_on_exit: bool,
     was_focused: bool,
     keyboard_focus_last_frame: bool,
+    /// Calls from AI assistants (`magnetite mcp`), answered between frames.
+    assistants: Option<crate::mcp::bridge::Listener>,
 }
 
 impl MagnetiteApp {
     pub fn new(cc: &eframe::CreationContext<'_>, root: PathBuf, integrated: bool) -> Self {
         let st = AppState::with_title_bar(Storage::new(root), integrated);
-        let mut app = Self { st, applied_theme: None, applied_tooltips: None, applied_fonts: None, save_due: None, discard_on_exit: false, was_focused: true, keyboard_focus_last_frame: false };
+        let mut app = Self {
+            st,
+            applied_theme: None,
+            applied_tooltips: None,
+            applied_fonts: None,
+            save_due: None,
+            discard_on_exit: false,
+            was_focused: true,
+            keyboard_focus_last_frame: false,
+            assistants: None,
+        };
         // Zooming follows the customizable shortcuts instead of egui's fixed keys.
         cc.egui_ctx.options_mut(|o| o.zoom_with_keyboard = false);
         app.sync_style(&cc.egui_ctx);
         app
+    }
+
+    /// Take calls from `magnetite mcp` while this window owns the data
+    /// folder, so assistants change the data on screen instead of the files
+    /// under it. Each call wakes the window, even while it is hidden.
+    pub fn listen_for_assistants(&mut self, ctx: &egui::Context) {
+        let ctx = ctx.clone();
+        match crate::mcp::bridge::listen(&self.st.storage.root, move || ctx.request_repaint()) {
+            Ok(listener) => self.assistants = Some(listener),
+            Err(e) => eprintln!("AI assistants can't reach this window: {e}"),
+        }
+    }
+
+    /// Run the assistant calls that arrived since the last frame.
+    fn answer_assistants(&mut self) {
+        let Self { assistants, st, discard_on_exit, .. } = self;
+        let Some(listener) = assistants.as_ref() else { return };
+        while let Ok(job) = listener.jobs.try_recv() {
+            if !job.claim() {
+                continue;
+            }
+            let outcome = if *discard_on_exit {
+                Err("Magnetite is closing without saving; nothing was changed".into())
+            } else {
+                crate::mcp::bridge::run_in_app(st, &job.tool, &job.args)
+            };
+            job.answer(outcome);
+        }
     }
 
     fn sync_style(&mut self, ctx: &egui::Context) {
@@ -1135,6 +1175,7 @@ impl MagnetiteApp {
 
 impl eframe::App for MagnetiteApp {
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.answer_assistants();
         // eframe skips ui() for an occluded or minimized window. Keep deadlines
         // alive there too. Visible frames schedule after processing user edits.
         if ctx.input(|i| i.viewport().visible() == Some(false)) {
@@ -1194,6 +1235,8 @@ impl eframe::App for MagnetiteApp {
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        // No assistant calls after the last save.
+        self.assistants = None;
         if !self.discard_on_exit { self.st.save_all(); }
     }
 
