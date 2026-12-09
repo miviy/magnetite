@@ -111,7 +111,10 @@ fn main() -> eframe::Result {
         Err(error) => {
             eprintln!("Could not open {}: {error}", root.display());
             let message = if error.kind() == std::io::ErrorKind::WouldBlock {
-                format!("{} is already open in another Magnetite window.", root.display())
+                format!(
+                    "{} is busy: it is open in another Magnetite window, or an AI assistant is using it. Close the other window, or wait a moment, then reopen Magnetite.",
+                    root.display()
+                )
             } else {
                 format!("Could not open {}.\n{error}\nReconnect the drive or check the folder permissions, then reopen Magnetite.", root.display())
             };

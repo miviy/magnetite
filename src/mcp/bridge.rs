@@ -112,6 +112,12 @@ pub fn listen(root: &Path, wake: impl Fn() + Send + 'static) -> io::Result<Liste
     let token = new_token();
     let path = root.join(ENDPOINT_FILE);
     let endpoint = Endpoint { port: socket.local_addr()?.port(), token: token.clone() };
+    // A file left behind may be readable by others; atomic_write would copy
+    // its permissions. Without one, the new file stays readable only by the user.
+    match fs::remove_file(&path) {
+        Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
+        _ => {}
+    }
     storage::atomic_write(&path, &serde_json::to_vec(&endpoint).map_err(io::Error::other)?)?;
     let (tx, jobs) = mpsc::channel();
     std::thread::Builder::new().name("mcp-listener".into()).stack_size(256 * 1024).spawn(move || {
@@ -211,15 +217,40 @@ fn read_line(reader: &mut impl BufRead) -> io::Result<Option<Vec<u8>>> {
 /// Run a call in the window, on the data it shows.
 pub fn run_in_app(st: &mut AppState, tool: &str, args: &Value) -> Outcome {
     let writes = tools::writes(tool, args);
-    if writes && tool == "notes" && st.open_note.as_ref().is_some_and(|n| n.is_dirty()) && !st.save_open_note() {
-        // Typing that isn't on disk yet would otherwise end up beside the
-        // assistant's change as a conflict copy.
-        return Err("The note open in Magnetite has changes that couldn't be saved; nothing was changed".into());
+    let mut args = std::borrow::Cow::Borrowed(args);
+    // The note the call changes, and its content hash before the change.
+    let mut target: Option<(String, u64)> = None;
+    if writes && tool == "notes" {
+        // write, append and edit change a note that exists; create makes one.
+        let existing = |args: &Value, st: &AppState| {
+            let path = args.get("path").and_then(Value::as_str).filter(|_| action(args) != "create");
+            path.and_then(|p| tools::resolve_note(&st.notes, p).ok())
+        };
+        let named = existing(&args, st);
+        let open_rel = st.open_note.as_ref().map(|n| n.rel.clone());
+        if st.open_note.as_ref().is_some_and(|n| n.is_dirty()) {
+            if !st.save_open_note() {
+                // Typing that isn't on disk yet would otherwise end up beside
+                // the assistant's change as a conflict copy.
+                return Err("The note open in Magnetite has changes that couldn't be saved; nothing was changed".into());
+            }
+            // Saving can rename a note named after its first line: the call
+            // still means that note.
+            let now_rel = st.open_note.as_ref().map(|n| n.rel.clone());
+            if let (Some(before), Some(after)) = (&open_rel, now_rel) {
+                if named.as_ref() == Some(before) && after != *before {
+                    if let Some(obj) = args.to_mut().as_object_mut() {
+                        obj.insert("path".into(), Value::String(after));
+                    }
+                }
+            }
+        }
+        target = existing(&args, st).and_then(|rel| st.notes.open(&rel).ok().map(|n| (rel, n.saved_hash)));
     }
-    let deleted_task = (tool == "tasks" && action(args) == "delete").then(|| id(args).and_then(|id| st.store.task(id).cloned())).flatten();
-    let deleted_event = (tool == "calendar" && action(args) == "delete" && args.get("date").is_none_or(Value::is_null))
-        .then(|| id(args).and_then(|id| st.events.event(id).cloned()))
-        .flatten();
+    let args = args.as_ref();
+    // What a deletion would take away, for its Undo.
+    let task_before = (tool == "tasks" && action(args) == "delete").then(|| id(args).and_then(|id| st.store.task(id).cloned())).flatten();
+    let event_before = (tool == "calendar" && action(args) == "delete").then(|| id(args).and_then(|id| st.events.event(id).cloned())).flatten();
     let mut cx = Cx {
         store: &mut st.store,
         events: &mut st.events,
@@ -228,9 +259,12 @@ pub fn run_in_app(st: &mut AppState, tool: &str, args: &Value) -> Outcome {
         now: crate::model::now(),
         touched: Vec::new(),
     };
-    let outcome = tools::call(&mut cx, tool, args);
-    let touched = !cx.touched.is_empty();
-    if touched {
+    let mut outcome = tools::call(&mut cx, tool, args);
+    let touched = std::mem::take(&mut cx.touched);
+    if let Some((rel, before)) = target.filter(|(rel, _)| touched.contains(rel)) {
+        keep_auto_name(st, &rel, before);
+    }
+    if !touched.is_empty() {
         // Show the new text now, and new notes in the tree.
         crate::notes::ui::outside_change(st);
     }
@@ -240,8 +274,18 @@ pub fn run_in_app(st: &mut AppState, tool: &str, args: &Value) -> Outcome {
     if st.selected_event.is_some_and(|r| st.events.event(r.id).is_none()) {
         st.selected_event = None;
     }
+    if outcome.is_ok() && writes && matches!(tool, "tasks" | "calendar") {
+        // On disk before the assistant hears it worked. A failed save stays
+        // queued, and the window keeps retrying it.
+        let saved = if tool == "tasks" { st.save_tasks() } else { st.storage.save_events(&mut st.events) };
+        if let (Err(e), Ok(text)) = (saved, outcome.as_mut()) {
+            text.push_str(&format!("\nChanged in Magnetite but not saved to disk yet ({e}); Magnetite keeps trying. Don't repeat the change.\n"));
+        }
+    }
     if let (Ok(text), true) = (&outcome, writes) {
-        // Say what changed, with an undo for deletions.
+        // Say what changed, with an undo when an event or task is gone.
+        let deleted_task = task_before.filter(|t| st.store.task(t.id).is_none());
+        let deleted_event = event_before.filter(|e| st.events.event(e.id).is_none());
         // Ids are for the assistant; the window never shows them.
         let first = text.lines().next().unwrap_or_default();
         let first = match first.split_once(" #") {
@@ -254,6 +298,18 @@ pub fn run_in_app(st: &mut AppState, tool: &str, args: &Value) -> Outcome {
         st.assistant_toast(format!("Assistant: {shown}"), deleted_task, deleted_event);
     }
     outcome
+}
+
+/// A note named after its first line keeps that naming after an assistant
+/// edit, which Magnetite made itself and so is not another file at its path.
+fn keep_auto_name(st: &mut AppState, rel: &str, before: u64) {
+    let Ok(after) = st.notes.open(rel).map(|n| n.saved_hash) else { return };
+    if let Some(record) = st.store.auto_note_names.get_mut(crate::notes::path_key(rel).as_ref()) {
+        if record.hash == Some(before) && before != after {
+            record.hash = Some(after);
+            st.store.dirty = true;
+        }
+    }
 }
 
 fn action(args: &Value) -> &str {
@@ -436,6 +492,9 @@ mod tests {
         assert!(fs::read_to_string(root.join(crate::history::tasks::FILE)).unwrap().contains("Buy milk"), "the old title is a version");
         run(&root, "calendar", &json!({"action": "add", "title": "Dentist", "start": "2030-01-02 15:00"})).unwrap();
         assert!(fs::read_to_string(root.join(storage::CALENDAR_FILE)).unwrap().contains("Dentist"));
+        // The next call reads the saved calendar back.
+        let listed = run(&root, "calendar", &json!({"action": "list", "from": "2030-01-02"})).unwrap();
+        assert!(listed.contains("15:00-") && listed.contains("Dentist"), "{listed}");
         // The lock is let go after each call.
         drop(storage::lock_data_dir(&root).unwrap());
         fs::remove_dir_all(root).unwrap();
@@ -485,8 +544,8 @@ mod tests {
         window.join().unwrap();
         assert_eq!(titles, ["From the assistant"]);
         assert!(toasts.iter().any(|t| t.starts_with("Assistant: Added From the assistant")), "{toasts:?}");
-        // Only the window writes: the server never touched tasks.json.
-        assert!(!root.join(storage::TASKS_FILE).exists());
+        // The window saved the change before answering; it holds the only copy that writes.
+        assert!(fs::read_to_string(root.join(storage::TASKS_FILE)).unwrap().contains("From the assistant"));
         assert!(!root.join(ENDPOINT_FILE).exists(), "the endpoint goes with the window");
         drop(lock);
         fs::remove_dir_all(root).unwrap();
@@ -529,6 +588,65 @@ mod tests {
         assert_eq!((open.text.as_str(), open.is_dirty()), (want, false), "the editor shows the new text");
         let names: Vec<String> = fs::read_dir(root.join("notes")).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect();
         assert!(!names.iter().any(|n| n.contains("external edit")), "no conflict copy: {names:?}");
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_token_file_is_private_even_over_an_old_one() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = tmpdir("private");
+        let path = root.join(ENDPOINT_FILE);
+        fs::write(&path, "{}").unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+        let listener = listen(&root, || {}).unwrap();
+        assert_eq!(fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
+        assert!(read_endpoint(&root).is_some());
+        drop(listener);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_note_named_after_its_first_line_keeps_that_name_through_an_assistant_edit() {
+        let root = tmpdir("auto-name");
+        let mut st = AppState::new(Storage::new(root.clone()));
+        let rel = st.notes.create_note("", "Draft", crate::notes::format::Format::Markdown, "Draft\nbody\n").unwrap();
+        assert!(st.open_note(&rel));
+        let hash = st.open_note.as_ref().unwrap().saved_hash;
+        st.store.auto_note_names.insert(rel.clone(), crate::model::AutoName::new("Draft", Some(hash)));
+        // The user retitles it; saving first renames the file to Final.md.
+        if let Some(n) = st.open_note.as_mut() {
+            n.text = "Final\nbody\n".into();
+            n.last_edit = Some(Instant::now());
+        }
+        let out = run_in_app(&mut st, "notes", &json!({"action": "append", "path": "Draft", "text": "From the assistant"})).unwrap();
+        assert_eq!(out, "Appended to Final.md");
+        assert_eq!(fs::read_to_string(root.join("notes/Final.md")).unwrap(), "Final\nbody\nFrom the assistant\n");
+        let open = st.open_note.as_ref().unwrap();
+        assert_eq!(open.rel, "Final.md");
+        let record = st.store.auto_note_names.get("Final.md").expect("still named after its first line");
+        assert_eq!(record.hash, Some(open.saved_hash));
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn window_changes_are_saved_and_a_deleted_event_can_be_undone() {
+        let root = tmpdir("event-undo");
+        let mut st = AppState::new(Storage::new(root.clone()));
+        let added = run_in_app(&mut st, "calendar", &json!({"action": "add", "title": "Dentist", "start": "2030-01-02 15:00"})).unwrap();
+        assert!(fs::read_to_string(root.join(storage::CALENDAR_FILE)).unwrap().contains("Dentist"), "saved before the answer");
+        let id: u64 = added["Added #".len()..].split(' ').next().unwrap().parse().unwrap();
+        // A date that is the event's own still deletes all of it.
+        run_in_app(&mut st, "calendar", &json!({"action": "delete", "id": id, "date": "2030-01-02"})).unwrap();
+        assert!(st.events.event(id).is_none());
+        let toast = st.toasts.iter().rposition(|t| t.undo_event.is_some()).expect("an undo toast");
+        assert_eq!(st.toasts[toast].undo_event.as_ref().unwrap().title, "Dentist");
+        // One day of a series goes without an Undo: the series is still there.
+        let added = run_in_app(&mut st, "calendar", &json!({"action": "add", "title": "Gym", "start": "2030-01-02 07:00", "repeat": "every day"})).unwrap();
+        let id: u64 = added["Added #".len()..].split(' ').next().unwrap().parse().unwrap();
+        let toasts = st.toasts.len();
+        run_in_app(&mut st, "calendar", &json!({"action": "delete", "id": id, "date": "2030-01-03"})).unwrap();
+        assert!(st.toasts.len() > toasts && st.toasts.last().unwrap().undo_event.is_none());
         fs::remove_dir_all(root).unwrap();
     }
 

@@ -76,9 +76,11 @@ pub fn handle(text: &str, call: &mut dyn FnMut(&str, &Value) -> Outcome) -> Opti
     };
     // Notifications (initialized, cancelled, …) need no answer.
     let id = msg.get("id").cloned()?;
-    let Some(method) = msg.get("method").and_then(Value::as_str) else {
+    let method = match msg.get("method") {
+        Some(Value::String(m)) => m.as_str(),
         // A response to a request we never send.
-        return None;
+        None if msg.contains_key("result") || msg.contains_key("error") => return None,
+        _ => return Some(error(id, -32600, "Invalid request: method must be a string")),
     };
     let empty = Map::new();
     let params = msg.get("params").and_then(Value::as_object).unwrap_or(&empty);
@@ -126,7 +128,8 @@ pub fn handle(text: &str, call: &mut dyn FnMut(&str, &Value) -> Outcome) -> Opti
                 Ok(text) => (text, false),
                 Err(text) => (text, true),
             };
-            json!({"resultType": "complete", "content": [{"type": "text", "text": text.trim_end()}], "isError": is_error})
+            // Only the closing newline goes: trailing spaces can be note text.
+            json!({"resultType": "complete", "content": [{"type": "text", "text": text.trim_end_matches('\n')}], "isError": is_error})
         }
         _ => return Some(error(id, -32601, &format!("Method not found: {method}"))),
     };
@@ -190,6 +193,22 @@ mod tests {
         assert_eq!(ask(json!({"jsonrpc": "2.0", "id": 5, "method": "resources/list"})).unwrap()["error"]["code"], -32601);
         assert_eq!(handle("{not json", &mut |_, _| Ok(String::new())).unwrap()["error"]["code"], -32700);
         assert_eq!(handle("[1, 2]", &mut |_, _| Ok(String::new())).unwrap()["error"]["code"], -32600);
+        // A request with a broken method is answered, so the client doesn't wait.
+        for bad in [json!({"jsonrpc": "2.0", "id": 17, "method": 1}), json!({"jsonrpc": "2.0", "id": 18})] {
+            let r = ask(bad.clone()).unwrap_or_else(|| panic!("no answer to {bad}"));
+            assert_eq!((r["id"].clone(), r["error"]["code"].clone()), (bad["id"].clone(), json!(-32600)));
+        }
+        // A response to us needs no answer.
+        assert_eq!(ask(json!({"jsonrpc": "2.0", "id": 19, "result": {}})), None);
+    }
+
+    #[test]
+    fn tool_text_keeps_its_trailing_spaces() {
+        let r = handle(r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"notes","arguments":{}}}"#, &mut |_, _| {
+            Ok("Note.md (1 lines)\nhard break  \n\n".into())
+        })
+        .unwrap();
+        assert_eq!(r["result"]["content"][0]["text"], "Note.md (1 lines)\nhard break  ");
     }
 
     #[test]

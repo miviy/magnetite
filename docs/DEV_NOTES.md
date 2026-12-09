@@ -146,13 +146,15 @@ call runs.
 * **One writer.** While the window runs it holds the data folder's lock, so the server sends calls
   to it over a localhost socket (port and token in `<data>/.magnetite-mcp`, readable only by the
   user). `MagnetiteApp::logic` runs them between frames with `bridge::run_in_app`, also while the
-  window is hidden; the window saves them like any edit. With no window the server takes the lock
+  window is hidden; the window saves a task or calendar change before answering, and a failed
+  save is named in the answer (it stays queued, like any edit). With no window the server takes the lock
   for one call and works on the files (`run_on_files`), never moving an unreadable file aside.
   `main.rs` retries a busy lock for 3 s at startup for that reason.
-* Tools work on plain stores (`tools::Cx`), never on `AppState`. A call that fails restores the
-  stores it would have changed, so the window never keeps half a change. Note changes go through
-  `NoteStore::rewrite` / `create_file`, which keep versions; task deletions in the window get an
-  Undo toast.
+* Tools work on plain stores (`tools::Cx`), never on `AppState`. A tasks or calendar call that
+  returns an error restores the task and event stores, so the window never keeps half a change.
+  That covers memory only: a note call can leave a folder it made, and a later save can still
+  fail. Note changes go through `NoteStore::rewrite` / `create_file`, which keep versions; a task
+  or whole event deleted in the window gets an Undo toast.
 * Unknown fields and actions are errors that list the valid ones: the assistant fixes its call
   instead of silently doing nothing.
 

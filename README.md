@@ -51,7 +51,7 @@ The server is the Magnetite program itself, started as `magnetite mcp`. Give you
   ```
 
 - **Claude Code**: `claude mcp add magnetite -- /full/path/to/magnetite mcp`
-- **ChatGPT desktop app and Codex**: in ChatGPT, Settings > MCP servers > Add server, choose STDIO, and enter the path with the argument `mcp`. Or add it to `~/.codex/config.toml`, which ChatGPT and Codex share:
+- **ChatGPT desktop app and Codex**: in ChatGPT, Settings > MCP servers > Add server, choose STDIO, and enter the path with the argument `mcp`. Save the server, then select **Restart**. Or add it to `~/.codex/config.toml`, which ChatGPT and Codex share:
 
   ```toml
   [mcp_servers.magnetite]
@@ -63,7 +63,7 @@ The server is the Magnetite program itself, started as `magnetite mcp`. Give you
 
 The assistant gets four tools, kept small so they take little of its attention: **agenda** (overdue tasks, each day's events and due tasks, tasks in progress), **tasks**, **notes** and **calendar**. Dates can be written as `2026-12-12 17:00` or in words like `fri 5pm`, the same as the quick-add bar.
 
-While Magnetite is open, the assistant's changes go through the window: they show up at once, a note at the bottom says what changed, and a task or event the assistant deleted can be brought back with its **Undo**. Unsaved typing in the open note is saved first, so nothing you wrote is overwritten. While Magnetite is closed, the server works on the files directly, one change at a time. Either way, edited notes and tasks keep their earlier versions in their history.
+While Magnetite is open, the assistant's changes go through the window: they show up at once and are saved right away, a note at the bottom says what changed, and a task or a whole event the assistant deleted can be brought back with its **Undo**. Deleting one occurrence of a repeating event has no Undo. Unsaved typing in the open note is saved first, so nothing you wrote is overwritten. While Magnetite is closed, the server works on the files directly, one change at a time. Either way, edited notes and tasks keep their earlier versions in their history.
 
 To use another data folder, add `--data-dir /path/to/folder` after `mcp`.
 
