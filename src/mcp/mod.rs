@@ -14,7 +14,7 @@ use std::path::Path;
 /// Serve MCP on stdin/stdout for the data folder at `root`.
 pub fn run(root: &Path) -> std::io::Result<()> {
     eprintln!("magnetite mcp: serving {}", root.display());
-    let stdin = std::io::stdin();
+    let stdin = std::io::BufReader::new(std::io::stdin());
     let stdout = std::io::stdout();
-    server::serve(stdin.lock(), stdout.lock(), &mut |tool, args| bridge::run(root, tool, args))
+    server::serve(stdin, stdout.lock(), &mut |tool, args| bridge::run(root, tool, args))
 }

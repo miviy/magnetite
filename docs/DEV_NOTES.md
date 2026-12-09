@@ -157,6 +157,9 @@ call runs.
   or whole event deleted in the window gets an Undo toast.
 * Unknown fields and actions are errors that list the valid ones: the assistant fixes its call
   instead of silently doing nothing.
+* `server::serve` runs calls one at a time while a thread reads stdin, so a
+  `notifications/cancelled` drops a call still in the queue and keeps back the answer of the one
+  running. A call that has started always finishes; a change is never stopped halfway.
 
 ## egui 0.35 API facts (differs from older egui!)
 

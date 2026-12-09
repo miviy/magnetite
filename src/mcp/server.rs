@@ -6,7 +6,9 @@
 //! requests (`server/discover`, version in `_meta`) of MCP 2026-07-28.
 //! Only tools are offered, so the rest of the protocol is a few lines.
 
+use std::collections::VecDeque;
 use std::io::{self, BufRead, Write};
+use std::sync::mpsc;
 
 use serde_json::{json, Map, Value};
 
@@ -27,35 +29,129 @@ const MAX_LINE: u64 = 32 * 1024 * 1024;
 const INSTRUCTIONS: &str = "Magnetite holds the user's tasks, calendar and notes. For what's due or planned, call agenda first. Ids from a tool's output work in that tool.";
 
 /// Serve until stdin closes. `call` runs a tool.
-pub fn serve(input: impl BufRead, mut output: impl Write, call: &mut dyn FnMut(&str, &Value) -> Outcome) -> io::Result<()> {
-    let mut input = input.take(MAX_LINE);
-    let mut line = Vec::new();
+///
+/// Calls run one at a time, in order. A thread reads stdin meanwhile, so a
+/// `notifications/cancelled` that arrives first drops a call still waiting
+/// its turn, and one that arrives while a call runs keeps its answer back,
+/// as the protocol asks. A call that has started finishes: Magnetite never
+/// stops a change halfway.
+pub fn serve(input: impl BufRead + Send + 'static, mut output: impl Write, call: &mut dyn FnMut(&str, &Value) -> Outcome) -> io::Result<()> {
+    let (tx, lines) = mpsc::sync_channel(16);
+    std::thread::Builder::new().name("mcp-stdin".into()).spawn(move || read_lines(input, &tx))?;
+    let mut queue = VecDeque::new();
     loop {
-        line.clear();
-        input.set_limit(MAX_LINE);
-        if input.read_until(b'\n', &mut line)? == 0 {
-            return Ok(());
+        if queue.is_empty() {
+            match lines.recv() {
+                Ok(line) => take(line?, &mut queue, None),
+                Err(_) => return Ok(()), // stdin closed
+            };
         }
-        if !line.ends_with(b"\n") && input.limit() == 0 {
-            // Too long: answer, then skip the rest of that line.
-            write(&mut output, &error(Value::Null, -32600, "Request too large"))?;
-            loop {
-                line.clear();
-                input.set_limit(MAX_LINE);
-                if input.read_until(b'\n', &mut line)? == 0 || line.ends_with(b"\n") {
-                    break;
+        while let Ok(line) = lines.try_recv() {
+            take(line?, &mut queue, None);
+        }
+        let Some(next) = queue.pop_front() else { continue };
+        let reply = match next {
+            Incoming::Answer(reply) => Some(reply),
+            Incoming::Message(msg) => {
+                let id = request_id(&msg).cloned();
+                let reply = respond(msg, call);
+                // What arrived while it ran, perhaps its own cancellation.
+                let mut cancelled = false;
+                while let Ok(line) = lines.try_recv() {
+                    cancelled |= take(line?, &mut queue, id.as_ref());
                 }
+                reply.filter(|_| !cancelled)
             }
-            continue;
-        }
-        let text = String::from_utf8_lossy(&line);
-        if text.trim().is_empty() {
-            continue;
-        }
-        if let Some(reply) = handle(text.trim(), call) {
+        };
+        if let Some(reply) = reply {
             write(&mut output, &reply)?;
         }
     }
+}
+
+/// A line from stdin, or one too long to read.
+enum Line {
+    Text(Vec<u8>),
+    TooLong,
+}
+
+/// A message waiting its turn, or an answer that needs no work.
+enum Incoming {
+    Message(Map<String, Value>),
+    Answer(Value),
+}
+
+fn read_lines(input: impl BufRead, tx: &mpsc::SyncSender<io::Result<Line>>) {
+    let mut input = input.take(MAX_LINE);
+    loop {
+        let mut line = Vec::new();
+        input.set_limit(MAX_LINE);
+        let line = match input.read_until(b'\n', &mut line) {
+            Ok(0) => return,
+            Ok(_) if !line.ends_with(b"\n") && input.limit() == 0 => {
+                // Too long: skip the rest of that line.
+                loop {
+                    let mut rest = Vec::new();
+                    input.set_limit(MAX_LINE);
+                    match input.read_until(b'\n', &mut rest) {
+                        Ok(0) => break,
+                        Ok(_) if rest.ends_with(b"\n") => break,
+                        Ok(_) => {}
+                        Err(e) => {
+                            let _ = tx.send(Err(e));
+                            return;
+                        }
+                    }
+                }
+                Ok(Line::TooLong)
+            }
+            Ok(_) => Ok(Line::Text(line)),
+            Err(e) => Err(e),
+        };
+        let failed = line.is_err();
+        if tx.send(line).is_err() || failed {
+            return;
+        }
+    }
+}
+
+/// Queue a line. A cancellation drops the call it names from the queue,
+/// and returns true when it names `running`, the call under way.
+fn take(line: Line, queue: &mut VecDeque<Incoming>, running: Option<&Value>) -> bool {
+    let text = match line {
+        Line::TooLong => {
+            queue.push_back(Incoming::Answer(error(Value::Null, -32600, "Request too large")));
+            return false;
+        }
+        Line::Text(text) => text,
+    };
+    let text = String::from_utf8_lossy(&text);
+    if text.trim().is_empty() {
+        return false;
+    }
+    let msg = match serde_json::from_str(text.trim()) {
+        Ok(Value::Object(msg)) => msg,
+        Ok(_) => {
+            queue.push_back(Incoming::Answer(error(Value::Null, -32600, "Expected one JSON-RPC request per line")));
+            return false;
+        }
+        Err(_) => {
+            queue.push_back(Incoming::Answer(error(Value::Null, -32700, "Parse error")));
+            return false;
+        }
+    };
+    if msg.get("method").and_then(Value::as_str) != Some("notifications/cancelled") {
+        queue.push_back(Incoming::Message(msg));
+        return false;
+    }
+    let Some(target) = msg.get("params").and_then(|p| p.get("requestId")) else { return false };
+    queue.retain(|m| !matches!(m, Incoming::Message(m) if request_id(m) == Some(target)));
+    running == Some(target)
+}
+
+/// The id of a request (a message with a method that wants an answer).
+fn request_id(msg: &Map<String, Value>) -> Option<&Value> {
+    msg.get("method").and(msg.get("id"))
 }
 
 fn write(output: &mut impl Write, msg: &Value) -> io::Result<()> {
@@ -66,14 +162,17 @@ fn write(output: &mut impl Write, msg: &Value) -> io::Result<()> {
 }
 
 /// The answer to one message, or `None` for a notification.
-pub fn handle(text: &str, call: &mut dyn FnMut(&str, &Value) -> Outcome) -> Option<Value> {
-    let msg: Value = match serde_json::from_str(text) {
-        Ok(v) => v,
-        Err(_) => return Some(error(Value::Null, -32700, "Parse error")),
-    };
-    let Value::Object(msg) = msg else {
-        return Some(error(Value::Null, -32600, "Expected one JSON-RPC request per line"));
-    };
+#[cfg(test)]
+fn handle(text: &str, call: &mut dyn FnMut(&str, &Value) -> Outcome) -> Option<Value> {
+    match serde_json::from_str(text) {
+        Ok(Value::Object(msg)) => respond(msg, call),
+        Ok(_) => Some(error(Value::Null, -32600, "Expected one JSON-RPC request per line")),
+        Err(_) => Some(error(Value::Null, -32700, "Parse error")),
+    }
+}
+
+/// The answer to one message, or `None` for a notification.
+fn respond(msg: Map<String, Value>, call: &mut dyn FnMut(&str, &Value) -> Outcome) -> Option<Value> {
     // Notifications (initialized, cancelled, …) need no answer.
     let id = msg.get("id").cloned()?;
     let method = match msg.get("method") {
@@ -200,6 +299,70 @@ mod tests {
         }
         // A response to us needs no answer.
         assert_eq!(ask(json!({"jsonrpc": "2.0", "id": 19, "result": {}})), None);
+    }
+
+    /// Stdin in two parts: the second waits for `gate`, and `read_all`
+    /// fires once both are read (so the server has queued every line).
+    struct Script {
+        parts: VecDeque<Vec<u8>>,
+        gate: mpsc::Receiver<()>,
+        read_all: mpsc::Sender<()>,
+        served: usize,
+    }
+
+    impl std::io::Read for Script {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            let Some(part) = self.parts.front_mut() else {
+                let _ = self.read_all.send(());
+                return Ok(0);
+            };
+            if self.served == 1 {
+                self.served += 1;
+                let _ = self.gate.recv_timeout(std::time::Duration::from_secs(10));
+            }
+            let n = part.len().min(buf.len());
+            buf[..n].copy_from_slice(&part[..n]);
+            part.drain(..n);
+            if part.is_empty() {
+                self.parts.pop_front();
+                self.served += 1;
+            }
+            Ok(n)
+        }
+    }
+
+    #[test]
+    fn a_cancelled_call_never_runs_or_keeps_its_answer_back() {
+        let line = |v: Value| format!("{v}\n").into_bytes();
+        let first = [
+            line(json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "tasks", "arguments": {"action": "slow"}}})),
+            line(json!({"jsonrpc": "2.0", "id": "two", "method": "tools/call", "params": {"name": "tasks", "arguments": {"action": "waiting"}}})),
+        ]
+        .concat();
+        let second = [
+            line(json!({"jsonrpc": "2.0", "method": "notifications/cancelled", "params": {"requestId": "two", "reason": "stopped"}})),
+            line(json!({"jsonrpc": "2.0", "method": "notifications/cancelled", "params": {"requestId": 1}})),
+            line(json!({"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": "tasks", "arguments": {"action": "after"}}})),
+        ]
+        .concat();
+        let (started, gate) = mpsc::channel();
+        let (read_all, all_read) = mpsc::channel();
+        let input = io::BufReader::new(Script { parts: VecDeque::from([first, second]), gate, read_all, served: 0 });
+        let mut ran = Vec::new();
+        let mut out = Vec::new();
+        serve(input, &mut out, &mut |_, args| {
+            if args["action"] == "slow" {
+                // Both cancellations arrive while this runs.
+                started.send(()).unwrap();
+                all_read.recv_timeout(std::time::Duration::from_secs(10)).unwrap();
+            }
+            ran.push(args["action"].as_str().unwrap_or_default().to_owned());
+            Ok("done".into())
+        })
+        .unwrap();
+        assert_eq!(ran, ["slow", "after"], "the waiting call was dropped");
+        let answers: Vec<Value> = String::from_utf8(out).unwrap().lines().map(|l| serde_json::from_str(l).unwrap()).collect();
+        assert_eq!(answers.iter().map(|a| a["id"].clone()).collect::<Vec<_>>(), [json!(3)], "the running call answered nothing");
     }
 
     #[test]
