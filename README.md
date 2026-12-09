@@ -34,6 +34,39 @@ On macOS, run `./scripts/bundle-macos.sh` to build a standalone **Magnetite.app*
 - Keep Magnetite open for reminders and the focus timer. Desktop alerts depend on your system's notification settings.
 - Open a note's earlier versions with **Version history** in its "…" menu (Cmd+Alt+Shift+H, Ctrl+Alt+Shift+H on other platforms). Pick a version to see what it changed, then restore it. The text a restore replaces becomes a version too, so a restore can be undone the same way. A task's details panel has a **History** button that lists what each earlier version would change back, such as its notes or due date.
 
+## Connect an AI assistant
+
+Magnetite includes an [MCP](https://modelcontextprotocol.io) server, so Claude or ChatGPT can answer "what do I need to do today?", add and finish tasks, put events on your calendar, and read, search and write your notes. It runs on your computer and your assistant starts it: there is nothing to sign up for and nothing to keep running. What the assistant reads (a task list, a note) goes to that assistant's service like anything else you share in the chat.
+
+The server is the Magnetite program itself, started as `magnetite mcp`. Give your assistant the program's full path. For the app built by `./scripts/bundle-macos.sh`, that is `…/target/Magnetite.app/Contents/MacOS/magnetite`.
+
+- **Claude Desktop**: Settings > Developer > Edit Config, then add Magnetite to `claude_desktop_config.json` and restart Claude:
+
+  ```json
+  {
+    "mcpServers": {
+      "magnetite": { "command": "/full/path/to/magnetite", "args": ["mcp"] }
+    }
+  }
+  ```
+
+- **Claude Code**: `claude mcp add magnetite -- /full/path/to/magnetite mcp`
+- **ChatGPT desktop app and Codex**: in ChatGPT, Settings > MCP servers > Add server, choose STDIO, and enter the path with the argument `mcp`. Save the server, then select **Restart**. Or add it to `~/.codex/config.toml`, which ChatGPT and Codex share:
+
+  ```toml
+  [mcp_servers.magnetite]
+  command = "/full/path/to/magnetite"
+  args = ["mcp"]
+  ```
+
+  ChatGPT on the web can't start programs on your computer, so use the desktop app.
+
+The assistant gets four tools, kept small so they take little of its attention: **agenda** (overdue tasks, each day's events and due tasks, tasks in progress), **tasks**, **notes** and **calendar**. Dates can be written as `2026-12-12 17:00` or in words like `fri 5pm`, the same as the quick-add bar.
+
+While Magnetite is open, the assistant's changes go through the window: they show up at once and are saved right away, a note at the bottom says what changed, and a task or a whole event the assistant deleted can be brought back with its **Undo**. Deleting one occurrence of a repeating event has no Undo. Unsaved typing in the open note is saved first, so nothing you wrote is overwritten. While Magnetite is closed, the server works on the files directly, one change at a time. Either way, edited notes and tasks keep their earlier versions in their history.
+
+To use another data folder, add `--data-dir /path/to/folder` after `mcp`.
+
 ## Data
 
 By default Magnetite uses `~/Documents/Tempo`, or `~/Tempo` when the Documents folder does not exist. This is the original data location. Tasks live in `tasks.json`, calendars and events in `calendar.json`, settings in `settings.json`, archived tasks in `archive.jsonl`, and notebooks under `notes/`. Calendar exports go to `exports/`. Back up the entire folder to keep them together.
@@ -44,6 +77,7 @@ Tempo/
   task-history.jsonl          earlier versions of tasks, one per line
   archive.jsonl
   settings.json
+  .magnetite-mcp              while Magnetite is open: how its MCP server reaches the window
   notes/
     Attachments/              shared image folder, when chosen in Settings
     CS 101/

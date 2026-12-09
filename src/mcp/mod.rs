@@ -1,0 +1,20 @@
+//! An MCP (Model Context Protocol) server, so an assistant such as Claude or
+//! ChatGPT can read and change tasks, notes and the calendar.
+//!
+//! `magnetite mcp` speaks MCP over stdio; the client starts it. [`tools`] is
+//! what the assistant can do, [`server`] the protocol, and [`bridge`] makes
+//! sure the window and the server never write the same data at once.
+
+pub mod bridge;
+mod server;
+pub mod tools;
+
+use std::path::Path;
+
+/// Serve MCP on stdin/stdout for the data folder at `root`.
+pub fn run(root: &Path) -> std::io::Result<()> {
+    eprintln!("magnetite mcp: serving {}", root.display());
+    let stdin = std::io::BufReader::new(std::io::stdin());
+    let stdout = std::io::stdout();
+    server::serve(stdin, stdout.lock(), &mut |tool, args| bridge::run(root, tool, args))
+}

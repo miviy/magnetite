@@ -626,6 +626,13 @@ fn image_request(ctx: &egui::Context, st: &mut AppState, request: Request) {
     }
 }
 
+/// Another program (an AI assistant) changed files under the notes folder:
+/// show new notes, and the open note's new text when it has no unsaved
+/// changes (otherwise both versions are kept when it is saved).
+pub fn outside_change(st: &mut AppState) {
+    rescan(st, false);
+}
+
 fn rescan(st: &mut AppState, refresh_trash: bool) {
     st.notes.scan();
     st.notes_ui.last_rescan = Some(Instant::now());
