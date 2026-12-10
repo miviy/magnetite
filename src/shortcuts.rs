@@ -384,6 +384,7 @@ pub enum Action {
     FindInNote,
     RenameNote,
     VersionHistory,
+    PrintNote,
     /// A formatting toolbar tool (not the style menu or indenting).
     Format(Tool),
     /// A paragraph style: 0 is body text, 1–6 the heading levels.
@@ -430,6 +431,7 @@ impl Action {
         Self::FindInNote,
         Self::RenameNote,
         Self::VersionHistory,
+        Self::PrintNote,
         Self::Format(Tool::Bold),
         Self::Format(Tool::Italic),
         Self::Format(Tool::Strikethrough),
@@ -497,6 +499,7 @@ impl Action {
             Self::FindInNote => "find_in_note",
             Self::RenameNote => "rename_note",
             Self::VersionHistory => "version_history",
+            Self::PrintNote => "print_note",
             Self::Format(tool) => match tool {
                 Tool::Bold => "bold",
                 Tool::Italic => "italic",
@@ -574,6 +577,7 @@ impl Action {
             Self::FindInNote => "Find and replace",
             Self::RenameNote => "Rename note",
             Self::VersionHistory => "Version history",
+            Self::PrintNote => "Print note",
             Self::Format(tool) => match tool {
                 Tool::Link => "Insert link",
                 Tool::Table => "Insert table",
@@ -626,6 +630,7 @@ impl Action {
             Self::FindInNote => "search replace",
             Self::RenameNote => "title name",
             Self::VersionHistory => "versions earlier previous restore revisions changes",
+            Self::PrintNote => "printer paper pdf save export",
             Self::Format(Tool::Comment) => "format toolbar code latex comment out",
             Self::Format(Tool::Sort) => "format toolbar order alphabetical lines",
             Self::Format(_) => "format formatting toolbar",
@@ -664,7 +669,7 @@ impl Action {
             | Self::MoveTaskDown
             | Self::UndoDelete => Scope::TaskList,
             Self::NewEvent | Self::DeleteEvent => Scope::Calendar,
-            Self::ReadingView | Self::FindInNote | Self::RenameNote | Self::VersionHistory => Scope::Note,
+            Self::ReadingView | Self::FindInNote | Self::RenameNote | Self::VersionHistory | Self::PrintNote => Scope::Note,
             Self::Format(_) | Self::Heading(_) => Scope::Editor,
         }
     }
@@ -733,6 +738,8 @@ impl Action {
             Self::FindInNote => &[ch!(CMD, F)],
             Self::RenameNote => &[ch!(NONE, F2)],
             Self::VersionHistory => &[ch!(CMD_ALT_SHIFT, H)],
+            // While a note is open ⌘P prints it; elsewhere it searches.
+            Self::PrintNote => &[ch!(CMD, P)],
             Self::Format(tool) => match tool {
                 Tool::Bold => &[ch!(CMD, B)],
                 Tool::Italic => &[ch!(CMD, I)],
@@ -1152,9 +1159,14 @@ mod tests {
         let plain_text = Active { editor_unavailable: ToolSet::of(&[Tool::Link, Tool::Style]), ..editing };
         assert_eq!(keymap.resolve(cmd_k, plain_text), Some(Action::Search));
         assert_eq!(keymap.resolve(chord("Cmd+Alt+1"), plain_text), None);
+        // ⌘P prints while a note is open and searches everywhere else.
+        let cmd_p = chord("Cmd+P");
+        assert_eq!(keymap.resolve(cmd_p, window), Some(Action::Search));
+        assert_eq!(keymap.resolve(cmd_p, Active { window: true, note: true, ..Default::default() }), Some(Action::PrintNote));
+        assert_eq!(keymap.resolve(cmd_p, editing), Some(Action::PrintNote));
         // Same keys in nested scopes overlap; they don't conflict.
         assert_eq!(keymap.conflicts(Action::Search), []);
-        assert_eq!(keymap.overlaps(Action::Search), [(cmd_k, Action::Format(Tool::Link))]);
+        assert_eq!(keymap.overlaps(Action::Search), [(cmd_k, Action::Format(Tool::Link)), (cmd_p, Action::PrintNote)]);
         assert_eq!(overlap_note(Action::Search, cmd_k, Action::Format(Tool::Link)).replace('\u{2318}', "Cmd+"),
             if MAC { "Cmd+K means Insert link in the note editor." } else { "Ctrl+K means Insert link in the note editor." });
         assert!(overlap_note(Action::Format(Tool::Link), cmd_k, Action::Search).ends_with("means Search and commands elsewhere."));

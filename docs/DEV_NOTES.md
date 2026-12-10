@@ -13,7 +13,9 @@ Magnetite is a memory-frugal productivity app in Rust built on **eframe/egui 0.3
   `eframe` (glow, default_fonts, wayland, x11), `serde`, `serde_json`, and `chrono`. The editor uses
   `icu_normalizer` and `unicode-segmentation` for Unicode text, and `image` (PNG, JPEG, GIF, WebP
   and BMP decoders only; eframe already builds it for the clipboard) for pictures in notes. On macOS, `objc2`
-  and `objc2-app-kit` connect the Quit menu item to the window’s save-on-close handling.
+  and `objc2-app-kit` connect the Quit menu item to the window’s save-on-close handling and show the print
+  panel; `objc2-foundation` (already built as part of `objc2-app-kit`) is named for its types. On
+  Windows, `windows-sys` (already built for eframe) makes the print folders private to the user.
 * **Correctness first.** No panics on user data: no `unwrap()` on anything derived from user input
   or files, careful char vs byte indexing (text is UTF-8; egui cursors are *char* indices).
 * Polished UX: consistent spacing, hover tooltips, keyboard support, empty states.
@@ -168,6 +170,34 @@ by hand: use `Format::of`, `format::stem` (name without extension), `format::lab
   named `<stamp>.<ext>`, so it can't collide with a Markdown note's `.history/<name>`.
 * Files over `MAX_EDIT_BYTES` and files that aren't text are refused by `NoteStore::open`
   with a message, and skipped by search.
+
+## Printing (`notes/print.rs`)
+
+Print (button in the note bar, "…" menu, ⌘P/Ctrl+P while a note is open, palette) turns the open
+document into one HTML page: Markdown through `markdown::html` (the reading view's block and inline
+rules, every character escaped), LaTeX through its reading view, plain text and code as written.
+Pictures go in as data URLs, sized to fit the page; files over 16 MB, web images and kinds a page
+can't show print as their alt text. Every way in sets `notes_ui.request_print` to the open note's
+path; `ui::leave` prints after the editor has taken what was typed before, and only if that note is
+still open. A new note or version history asked for meanwhile waits for it.
+
+* **macOS:** `print/macos.rs` reads the HTML into an `NSAttributedString`, lays it out in an
+  `NSTextView` the paper's width (light appearance, so dark mode still prints black on white) and
+  runs an `NSPrintOperation` as a sheet on the window. AppKit turns a CSS pixel into a point, so
+  the page uses `px` there (`Medium::TextView`) and `pt` for browsers. If AppKit can't read the
+  page, it falls back to the browser. AppKit's HTML reader drops `text-indent` (keeping
+  `margin-left` only for wrapped lines) and a paragraph's `border-left`, so `hang_list_items`
+  gives each list item back its hanging mark (first line at its parent's text, a tab stop where
+  its wrapped lines start), quotes are a one-cell table, and a done item strikes only its text.
+  Sibling items share one hang, widened for numbers from 10 up (`markdown::html::list_hangs`).
+  Check layout changes on a real Mac.
+* **Windows and Linux:** the page goes in a new folder inside the temp directory's private
+  `magnetite-print` folder (`magnetite-print-<uid>` on Unix, refused if someone else made it or
+  others can open it). On Windows both folders get their own access list, owned by and open to the
+  user alone (`print/windows.rs`), since `TEMP` may be shared. The page
+  opens in the default browser, whose `window.print()` shows its dialog; the Notes opener reports
+  an opener that fails. The next print removes page folders over an hour old. Snap-packaged
+  browsers (Firefox on Ubuntu) can't read the temp directory.
 
 ## MCP server (`mcp/`)
 

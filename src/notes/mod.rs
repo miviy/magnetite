@@ -10,6 +10,7 @@ mod lines;
 pub mod links;
 pub mod markdown;
 mod paper;
+pub mod print;
 pub mod store;
 pub mod ui;
 

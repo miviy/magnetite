@@ -223,6 +223,7 @@ impl MagnetiteApp {
                         Action::DeleteEvent => st.selected_event.is_some(),
                         // Shown instead of the editor, so the window takes its key.
                         Action::VersionHistory => true,
+                        Action::PrintNote => true,
                         // Only Notes has places to go back to; elsewhere the
                         // keys keep their usual meaning.
                         Action::GoBack | Action::GoForward => st.section == Section::Notes && !st.palette.open,
@@ -311,6 +312,7 @@ impl MagnetiteApp {
                     st.notes_ui.request_history = true;
                 }
             }
+            Action::PrintNote => crate::notes::print::request(st),
             Action::Graph => {
                 st.section = Section::Notes;
                 st.notes_ui.request_graph = true;
@@ -2724,6 +2726,65 @@ mod entry_tests {
             std::fs::read_to_string(root.join("notes/Notes/Cell division.md")).unwrap(),
             "Cell division\nMitosis review"
         );
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn print_takes_what_was_typed_in_its_note_before_another_page_opens() {
+        let root = std::env::temp_dir().join(format!("magnetite-print-keys-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let mut w = Window::open(&root);
+        w.frame(vec![]);
+        w.key(Key::N, Modifiers::COMMAND | Modifiers::SHIFT);
+        w.frame(vec![Event::Text("Cell division".into())]);
+        w.frame(vec![]);
+        crate::notes::print::PRINTED.take();
+        // Typing, Print and New note, all in one frame.
+        let new_note = press(Key::N, Modifiers::COMMAND | Modifiers::SHIFT);
+        w.frame(vec![Event::Text(" review".into()), press(Key::P, Modifiers::COMMAND), new_note]);
+        for _ in 0..4 {
+            w.frame(vec![]);
+        }
+        assert_eq!(crate::notes::print::PRINTED.take(), ["Cell division review"]);
+        // Then the new note opened.
+        let open = w.app.st.open_note.as_ref().unwrap();
+        assert!(open.text.is_empty(), "{:?}", open.text);
+
+        // Text still being composed with an input method isn't in the note:
+        // printing waits for it, then gives up and says so.
+        let composing = Event::Ime(egui::ImeEvent::Preedit { text: "に".into(), active_range_chars: None });
+        w.frame(vec![composing, press(Key::P, Modifiers::COMMAND)]);
+        for _ in 0..40 {
+            w.frame(vec![]);
+        }
+        assert!(crate::notes::print::PRINTED.take().is_empty());
+        assert!(w.app.st.notes_ui.request_print.is_none());
+        assert!(w.app.st.toasts.iter().any(|t| t.text.contains("finish what you")));
+        // The composition is dropped: the note stays as it was.
+        w.frame(vec![Event::Ime(egui::ImeEvent::Preedit { text: String::new(), active_range_chars: None })]);
+        w.frame(vec![]);
+
+        // Version history waits for the print the same way.
+        w.frame(vec![Event::Text("Second".into())]);
+        w.frame(vec![]);
+        let history = press(Key::H, Modifiers::COMMAND | Modifiers::ALT | Modifiers::SHIFT);
+        w.frame(vec![Event::Text(" draft".into()), press(Key::P, Modifiers::COMMAND), history]);
+        for _ in 0..4 {
+            w.frame(vec![]);
+        }
+        assert_eq!(crate::notes::print::PRINTED.take(), ["Second draft"]);
+        assert!(w.app.st.notes_ui.close_history(), "the versions opened after");
+        w.frame(vec![]);
+
+        // A print for a note that another one replaced first doesn't print
+        // that other note.
+        let second = w.app.st.open_note.as_ref().unwrap().rel.clone();
+        let first = w.app.st.notes.notes().map(|e| e.rel.clone()).find(|rel| *rel != second).unwrap();
+        crate::notes::print::request(&mut w.app.st);
+        assert!(w.app.st.open_note(&first));
+        w.frame(vec![]);
+        assert!(crate::notes::print::PRINTED.take().is_empty());
+        assert!(w.app.st.toasts.iter().any(|t| t.text.contains("Didn\u{2019}t print")));
         std::fs::remove_dir_all(root).unwrap();
     }
 

@@ -198,6 +198,9 @@ pub struct NotesUi {
     pub request_history: bool,
     /// Set by the graph shortcut and the palette: show the note graph.
     pub request_graph: bool,
+    /// Set by Print (the button, the menu, the shortcut and the palette):
+    /// the note to print once what was typed before is in it (`leave`).
+    pub request_print: Option<String>,
     /// Back (true) and Forward (false) presses from the shortcuts, in order.
     pub request_nav: Vec<bool>,
     /// Frames `request_nav` and `request_graph` have waited for the editor
@@ -276,6 +279,7 @@ impl Default for NotesUi {
             request_new_note: false,
             request_history: false,
             request_graph: false,
+            request_print: None,
             request_nav: Vec::new(),
             leave_waits: 0,
             leave_queued: None,
@@ -367,6 +371,7 @@ enum Action {
     JumpTo(usize),
     Link(String),
     History,
+    Print,
     InsertImage,
     /// Open a note with the caret at a char index (a link to the open note).
     OpenAt(String, usize),
@@ -471,16 +476,16 @@ pub fn central(ui: &mut egui::Ui, st: &mut AppState) {
     leave(ui, st, editing);
 }
 
-/// Frames Back, Forward and the graph wait for an input method composition
-/// to end, or for queued input that stopped going down.
+/// Frames Print, Back, Forward and the graph wait for an input method
+/// composition to end, or for queued input that stopped going down.
 const LEAVE_WAIT_FRAMES: u16 = 30;
 
-/// Back, Forward and the graph, once the note page has been drawn: what was
-/// typed before their keys (in the same frame, or waiting behind a command)
-/// is then in the note that is saved and left.
+/// Print, Back, Forward and the graph, once the note page has been drawn:
+/// what was typed before their keys (in the same frame, or waiting behind a
+/// command) is then in the note that is printed, or saved and left.
 fn leave(ui: &egui::Ui, st: &mut AppState, editing: bool) {
     let nui = &st.notes_ui;
-    if nui.request_nav.is_empty() && !nui.request_graph {
+    if nui.request_nav.is_empty() && !nui.request_graph && nui.request_print.is_none() {
         return;
     }
     ui.ctx().request_repaint();
@@ -501,14 +506,33 @@ fn leave(ui: &egui::Ui, st: &mut AppState, editing: bool) {
         nui.leave_queued = None;
         if queued > 0 {
             // It stopped: stay rather than lose what was typed.
+            let leaving = !nui.request_nav.is_empty() || nui.request_graph;
             nui.request_nav.clear();
             nui.request_graph = false;
-            st.toast_err("Stayed on this note: what you typed is still being written. Try again.");
+            nui.request_print = None;
+            st.toast_err(if leaving {
+                "Stayed on this note: what you typed is still being written. Try again."
+            } else {
+                "Didn\u{2019}t print: what you typed is still being written. Try again."
+            });
             return;
+        }
+        // Still composing. Going elsewhere ends the composition, but the
+        // page would be printed without it.
+        if nui.request_print.take().is_some() {
+            st.toast_err("Didn\u{2019}t print: finish what you\u{2019}re typing, then try again.");
         }
     }
     st.notes_ui.leave_waits = 0;
     st.notes_ui.leave_queued = None;
+    // The note Print was asked for in, before going anywhere else.
+    if let Some(target) = st.notes_ui.request_print.take() {
+        if st.open_note.as_ref().is_some_and(|n| n.rel == target) {
+            super::print::print_open_note(st);
+        } else {
+            st.toast_err(format!("Didn\u{2019}t print \u{201c}{}\u{201d}: it is no longer open.", display_name(&target)));
+        }
+    }
     if std::mem::take(&mut st.notes_ui.request_graph) {
         graph::show(st);
     }
@@ -567,11 +591,14 @@ fn tick(ui: &egui::Ui, st: &mut AppState) {
         rescan(st, regained);
     }
 
-    if std::mem::take(&mut st.notes_ui.request_new_note) {
+    // A print asked for first is of the note open now (`leave` prints once
+    // the page is drawn): what would take that note's place waits for it.
+    let printing = st.notes_ui.request_print.is_some();
+    if !printing && std::mem::take(&mut st.notes_ui.request_new_note) {
         let format = st.settings.note_kind().note_format();
         new_document(st, None, format);
     }
-    if std::mem::take(&mut st.notes_ui.request_history) {
+    if !printing && std::mem::take(&mut st.notes_ui.request_history) {
         history::open(st);
         // It shows in place of the graph, if the note could be saved.
         if st.notes_ui.history.is_some() {
@@ -1732,7 +1759,7 @@ fn note_bar(ui: &mut egui::Ui, st: &mut AppState, pal: &Palette, wide: bool, act
     }
 }
 
-/// Find, reading view, outline and the "more" menu, laid out right to left.
+/// Find, reading view, outline, graph, print and the "more" menu, laid out right to left.
 fn view_controls(ui: &mut egui::Ui, st: &mut AppState, pal: &Palette, wide: bool, actions: &mut Vec<Action>) {
     let Some(note) = st.open_note.as_ref() else { return };
     let format = st.editor.format();
@@ -1740,10 +1767,16 @@ fn view_controls(ui: &mut egui::Ui, st: &mut AppState, pal: &Palette, wide: bool
     let tasks_on = st.settings.tasks_section;
     let rename_keys = st.keymap.hint(Shortcut::RenameNote);
     let history_keys = st.keymap.hint(Shortcut::VersionHistory);
+    let print_keys = st.keymap.hint(Shortcut::PrintNote);
     let pictures = format == Format::Markdown;
     // Markdown can be edited formatted or as its source.
     let source = pictures.then_some(st.settings.editor_markdown);
-    egui::Popup::menu(&more).show(|ui| more_menu(ui, note, pal, tasks_on, pictures, source, [&rename_keys, &history_keys], actions));
+    let keys = [rename_keys.as_str(), history_keys.as_str(), print_keys.as_str()];
+    egui::Popup::menu(&more).show(|ui| more_menu(ui, note, pal, tasks_on, pictures, source, keys, actions));
+    let tip = st.keymap.tip("Print or save as PDF", Shortcut::PrintNote);
+    if icons::button(ui, Icon::Print, false, &tip).clicked() {
+        actions.push(Action::Print);
+    }
     let graph_tip = st.keymap.tip("Graph: this note and the notes linked to it", Shortcut::Graph);
     if icons::button(ui, Icon::Graph, false, &graph_tip).clicked() {
         actions.push(Action::ShowGraph);
@@ -1868,7 +1901,7 @@ fn format_chip(ui: &mut egui::Ui, note: &OpenNote, markdown_in_text: bool, pal: 
     });
 }
 
-/// `keys`: the current shortcuts for Rename and Version history.
+/// `keys`: the current shortcuts for Rename, Version history and Print.
 /// `pictures`: the note is edited as Markdown, so pictures can go in.
 /// `source`: for a document edited as Markdown, whether its source is edited
 /// instead of formatted text.
@@ -1881,12 +1914,12 @@ fn more_menu(
     tasks_on: bool,
     pictures: bool,
     source: Option<bool>,
-    keys: [&str; 2],
+    keys: [&str; 3],
     actions: &mut Vec<Action>,
 ) {
     let rel = note.rel.as_str();
     let format = note.format();
-    let [rename_keys, history_keys] = keys;
+    let [rename_keys, history_keys, print_keys] = keys;
     ui.set_min_width(200.0);
     if ui.button("All notes").clicked() {
         actions.push(Action::CloseNote);
@@ -1903,6 +1936,10 @@ fn more_menu(
     }
     if ui.button("Copy path").clicked() {
         actions.push(Action::CopyPath(rel.to_string()));
+    }
+    let print = egui::Button::new("Print\u{2026}").shortcut_text(print_keys);
+    if ui.add(print).on_hover_text("Opens your computer\u{2019}s print dialog, where you can also save a PDF").clicked() {
+        actions.push(Action::Print);
     }
     if ui.button(if format == Format::Markdown { "Copy as Markdown" } else { "Copy all text" }).clicked() {
         actions.push(Action::CopyMarkdown);
@@ -2171,6 +2208,7 @@ fn apply(ui: &egui::Ui, st: &mut AppState, action: Action) {
         Action::DismissLinkProblems => st.notes_ui.link_problems.clear(),
         Action::Link(link) => handle_link(ui, st, &link),
         Action::History => history::open(st),
+        Action::Print => super::print::request(st),
         Action::ShowGraph => graph::show(st),
         Action::CloseGraph => {
             st.notes_ui.close_graph();
@@ -2686,6 +2724,9 @@ fn path_changed(st: &mut AppState, old: &str, new: &str) {
     if let Some(r) = nui.scroll_to.as_deref().and_then(|t| rewrite_rel(old, new, t)) {
         nui.scroll_to = Some(r);
     }
+    if let Some(r) = nui.request_print.as_deref().and_then(|t| rewrite_rel(old, new, t)) {
+        nui.request_print = Some(r);
+    }
     if let Some(view) = nui.history.as_mut() {
         view.follow(old, new);
     }
@@ -2890,7 +2931,7 @@ fn jump_to_anchor(st: &mut AppState, anchor: &str) {
 // External helpers (file manager / default app)
 // ---------------------------------------------------------------------------
 
-fn spawn_helper(st: &mut AppState, mut cmd: Command, what: &str) {
+pub(super) fn spawn_helper(st: &mut AppState, mut cmd: Command, what: &str) {
     match cmd.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn() {
         Ok(child) => st.notes_ui.children.push((child, what.to_owned())),
         Err(e) => st.toast_err(format!("Could not open {what}: {e}")),
@@ -2922,21 +2963,21 @@ fn reveal_command(path: &Path) -> Command {
 
 /// Open `path` (file or folder) with the default application.
 #[cfg(target_os = "macos")]
-fn open_command(path: &Path) -> Command {
+pub(super) fn open_command(path: &Path) -> Command {
     let mut c = Command::new("open");
     c.arg(path);
     c
 }
 
 #[cfg(windows)]
-fn open_command(path: &Path) -> Command {
+pub(super) fn open_command(path: &Path) -> Command {
     let mut c = Command::new("explorer");
     c.arg(path);
     c
 }
 
 #[cfg(not(any(target_os = "macos", windows)))]
-fn open_command(path: &Path) -> Command {
+pub(super) fn open_command(path: &Path) -> Command {
     let mut c = Command::new("xdg-open");
     c.arg(path);
     c
@@ -4159,6 +4200,14 @@ mod tests {
         st.notes_ui.new_folder.as_mut().unwrap().buf = "Hidden tree notebook".into();
         run(&mut st, vec![Action::CommitNewFolder], 700.0);
         assert!(is_dir(&st.notes.entries, "Hidden tree notebook"));
+
+        // The Print button and menu item wait for the editor too, then print.
+        crate::notes::print::PRINTED.take();
+        run(&mut st, vec![Action::Print], 700.0);
+        assert!(st.notes_ui.request_print.is_some());
+        run(&mut st, vec![], 700.0);
+        let text = st.open_note.as_ref().map(|n| n.text.clone()).unwrap_or_default();
+        assert_eq!(crate::notes::print::PRINTED.take(), [text]);
 
         run(&mut st, vec![Action::CloseNote], 1280.0);
         run(&mut st, vec![], 1280.0);

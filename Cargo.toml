@@ -21,7 +21,26 @@ libc = "0.2"
 
 [target.'cfg(target_os = "macos")'.dependencies]
 objc2 = "0.6"
-objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "NSApplication", "NSMenu", "NSMenuItem", "NSResponder"] }
+# Printing uses AppKit's print panel and text view. objc2-foundation is already
+# built as part of objc2-app-kit; it is named here for its types.
+objc2-app-kit = { version = "0.3", default-features = false, features = [
+    "std", "NSApplication", "NSMenu", "NSMenuItem", "NSResponder",
+    "NSAppearance", "NSAttributedString", "NSLayoutManager", "NSParagraphStyle", "NSPrintInfo", "NSPrintOperation",
+    "NSPrintPanel", "NSStringDrawing", "NSText", "NSTextContainer", "NSTextList", "NSTextStorage", "NSTextTable",
+    "NSTextView", "NSView", "NSWindow",
+] }
+objc2-foundation = { version = "0.3", default-features = false, features = [
+    "std", "NSArray", "NSAttributedString", "NSData", "NSDictionary", "NSError", "NSGeometry", "NSObject", "NSRange",
+    "NSString", "NSValue",
+] }
+
+[target.'cfg(windows)'.dependencies]
+# Printing makes its temporary folders private to the user. windows-sys is
+# already built for eframe on Windows; it is named here for its security APIs.
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation", "Win32_Security", "Win32_Security_Authorization", "Win32_Storage_FileSystem",
+    "Win32_System_SystemServices", "Win32_System_Threading",
+] }
 
 [profile.release]
 opt-level = 3

@@ -401,6 +401,7 @@ enum Cmd {
     Graph,
     ReloadNotes,
     NoteHistory,
+    PrintNote,
     Customize,
     GoCalendar,
     NewEvent,
@@ -781,6 +782,8 @@ fn commands(st: &AppState) -> Vec<CmdInfo> {
     if let Some(note) = st.open_note.as_ref() {
         let label = format!("Version history of {}", quoted(note.title(), 40));
         push(Cmd::NoteHistory, label.into(), "versions earlier previous restore revisions changes undo", "\u{1f552}", none(), keys(Shortcut::VersionHistory));
+        let label = format!("Print {}\u{2026}", quoted(note.title(), 40));
+        push(Cmd::PrintNote, label.into(), "printer paper pdf save export", "\u{1f5a8}", none(), keys(Shortcut::PrintNote));
     }
     v
 }
@@ -792,7 +795,7 @@ fn cmd_available(st: &AppState, c: Cmd) -> bool {
     let notes = st.settings.notes_section;
     match c {
         Cmd::Go(_) | Cmd::View(_) | Cmd::NewTask | Cmd::NewList | Cmd::NewFolder | Cmd::ToggleCompleted | Cmd::Sort(_) | Cmd::GoTasks => tasks,
-        Cmd::NewNote | Cmd::GoNotes | Cmd::Graph | Cmd::ReloadNotes | Cmd::NoteHistory => notes,
+        Cmd::NewNote | Cmd::GoNotes | Cmd::Graph | Cmd::ReloadNotes | Cmd::NoteHistory | Cmd::PrintNote => notes,
         Cmd::GoCalendar | Cmd::NewEvent | Cmd::ImportCalendar | Cmd::SubscribeCalendar | Cmd::ExportCalendar => st.settings.calendar_section,
         _ => true,
     }
@@ -1169,6 +1172,7 @@ fn painted_icon(glyph: &str) -> Option<crate::icons::Icon> {
         "\u{2601}" => I::Archive,
         "\u{2714}" | "\u{2611}" | "\u{1f4be}" => I::Check,
         "\u{1f4dd}" => I::Page,
+        "\u{1f5a8}" => I::Print,
         "\u{1f4c1}" => I::Folder,
         "\u{1f50e}" => I::Find,
         "#" => I::Hash,
@@ -1384,6 +1388,10 @@ fn run_command(st: &mut AppState, c: Cmd) {
         Cmd::NoteHistory => {
             st.section = Section::Notes;
             st.notes_ui.request_history = true;
+        }
+        Cmd::PrintNote => {
+            st.section = Section::Notes;
+            crate::notes::print::request(st);
         }
         Cmd::ReloadNotes => {
             st.notes.scan();
@@ -2095,6 +2103,14 @@ mod tests {
         activate(st, &Target::Cmd(Cmd::NewNote));
         assert_eq!(st.section, Section::Notes);
         assert!(st.notes_ui.request_new_note);
+        // Printing waits for the note page, like the button and the keys.
+        let week = st.notes.create_note("", "Week 1", crate::notes::format::Format::Markdown, "Cells").unwrap();
+        st.notes.scan();
+        assert!(st.open_note(&week));
+        st.section = Section::Tasks;
+        activate(st, &Target::Cmd(Cmd::PrintNote));
+        assert_eq!(st.section, Section::Notes);
+        assert_eq!(st.notes_ui.request_print.as_deref(), Some(week.as_str()));
         activate(st, &Target::Cmd(Cmd::NewTask));
         assert_eq!(st.section, Section::Tasks);
         assert!(st.focus_quick_add);

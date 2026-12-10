@@ -76,6 +76,8 @@ pub enum Icon {
     Sort,
     /// A code or data file in the notes tree.
     CodeFile,
+    /// Printing: a printer with a sheet coming out.
+    Print,
     /// The note graph: a few dots joined by lines.
     Graph,
     /// Zoom out, and its pair [`Icon::Plus`].
@@ -412,6 +414,19 @@ fn shapes(painter: &Painter, center: Pos2, icon: Icon, color: Color32) -> Vec<Sh
             for y in [c.y + 0.5, c.y + 3.2] {
                 out.push(Shape::line_segment([pos2(l + 2.2, y), pos2(rt - 2.2, y)], fine));
             }
+        }
+        Icon::Print => {
+            let (l, rt) = (r.left() + 0.6, r.right() - 0.6);
+            let (top, bottom) = (c.y - 2.2, c.y + 2.8);
+            let (pl, pr) = (l + 3.0, rt - 3.0);
+            // The sheet waiting on top, the printer's body, the printed sheet.
+            out.push(Shape::line(vec![pos2(pl, top), pos2(pl, r.top() + 0.8), pos2(pr, r.top() + 0.8), pos2(pr, top)], fine));
+            out.push(Shape::line(
+                vec![pos2(pl, bottom), pos2(l, bottom), pos2(l, top), pos2(rt, top), pos2(rt, bottom), pos2(pr, bottom)],
+                fine,
+            ));
+            out.push(Shape::closed_line(vec![pos2(pl, c.y + 0.8), pos2(pr, c.y + 0.8), pos2(pr, r.bottom() - 0.6), pos2(pl, r.bottom() - 0.6)], fine));
+            out.push(Shape::circle_filled(pos2(rt - 1.9, top + 1.7), 0.8, color));
         }
         Icon::Trash => {
             out.push(Shape::line_segment([pos2(r.left() + 1.0, r.top() + 3.0), pos2(r.right() - 1.0, r.top() + 3.0)], stroke));

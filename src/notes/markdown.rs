@@ -1,6 +1,7 @@
 //! Markdown remains the source of truth. Editing styles retain every source
 //! character, while the reading view uses the same tokens with markers hidden.
 pub(crate) mod commands;
+pub(crate) mod html;
 mod reading;
 pub(crate) mod rich;
 
