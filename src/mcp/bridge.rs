@@ -28,6 +28,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use super::access::{self, Refused};
+use super::manage;
 use super::tools::{self, Cx, Outcome};
 use crate::events::EventStore;
 use crate::history::tasks::TaskHistory;
@@ -302,16 +303,21 @@ pub fn run_in_app(st: &mut AppState, tool: &str, args: &Value) -> Outcome {
     // What a deletion would take away, for its Undo.
     let task_before = (tool == "tasks" && action(args) == "delete").then(|| id(args).and_then(|id| st.store.task(id).cloned())).flatten();
     let event_before = (tool == "calendar" && action(args) == "delete").then(|| id(args).and_then(|id| st.events.event(id).cloned())).flatten();
-    let mut cx = Cx {
-        store: &mut st.store,
-        events: &mut st.events,
-        notes: &mut st.notes,
-        settings: &st.settings,
-        now: crate::model::now(),
-        touched: Vec::new(),
+    let (mut outcome, touched) = if manage::handles(tool, args) {
+        // Renaming, moving and trashing go the sidebar's way, on the live state.
+        (manage::call(st, args), Vec::new())
+    } else {
+        let mut cx = Cx {
+            store: &mut st.store,
+            events: &mut st.events,
+            notes: &mut st.notes,
+            settings: &st.settings,
+            now: crate::model::now(),
+            touched: Vec::new(),
+        };
+        let outcome = tools::call(&mut cx, tool, args);
+        (outcome, cx.touched)
     };
-    let mut outcome = tools::call(&mut cx, tool, args);
-    let touched = std::mem::take(&mut cx.touched);
     if let Some((rel, before)) = target.filter(|(rel, _)| touched.contains(rel)) {
         keep_auto_name(st, &rel, before);
     }
@@ -325,10 +331,11 @@ pub fn run_in_app(st: &mut AppState, tool: &str, args: &Value) -> Outcome {
     if st.selected_event.is_some_and(|r| st.events.event(r.id).is_none()) {
         st.selected_event = None;
     }
-    if outcome.is_ok() && writes && matches!(tool, "tasks" | "calendar") {
+    // A note that moved takes task links and naming records along.
+    if outcome.is_ok() && writes && (matches!(tool, "tasks" | "calendar") || st.store.dirty) {
         // On disk before the assistant hears it worked. A failed save stays
         // queued, and the window keeps retrying it.
-        let saved = if tool == "tasks" { st.save_tasks() } else { st.storage.save_events(&mut st.events) };
+        let saved = if tool == "calendar" { st.storage.save_events(&mut st.events) } else { st.save_tasks() };
         if let (Err(e), Ok(text)) = (saved, outcome.as_mut()) {
             text.push_str(&format!("\nChanged in Magnetite but not saved to disk yet ({e}); Magnetite keeps trying. Don't repeat the change.\n"));
         }
@@ -446,7 +453,11 @@ fn run_on_files(root: &Path, tool: &str, args: &Value) -> Outcome {
     let settings = read_settings(&storage)?;
     // Before any file is read for the call. tools::call checks again.
     access::check(&settings.mcp, tool, args).map_err(|r| r.message())?;
-    let needs_tasks = matches!(tool, "agenda" | "tasks");
+    if manage::handles(tool, args) {
+        return manage_on_files(storage, settings, args);
+    }
+    // A link is written by the name it is found by, old names included.
+    let needs_tasks = matches!(tool, "agenda" | "tasks") || (tool == "notes" && action(args) == "link");
     let needs_events = matches!(tool, "agenda" | "calendar");
     let mut store = if needs_tasks { read_tasks(&storage)? } else { TaskStore::default() };
     let mut events = if needs_events { read_events(&storage)? } else { EventStore::default() };
@@ -477,6 +488,39 @@ fn run_on_files(root: &Path, tool: &str, args: &Value) -> Outcome {
         if let Ok(text) = outcome.as_mut() {
             text.push('\n');
             text.push_str(&w);
+        }
+    }
+    outcome
+}
+
+/// Rename, move, trash or list the links of notes with the window closed:
+/// on an app state loaded for the call (without the window's start-up
+/// housekeeping), so links follow as they do in the window.
+fn manage_on_files(storage: Storage, settings: Settings, args: &Value) -> Outcome {
+    let store = read_tasks(&storage)?;
+    let loaded_at = fs::metadata(storage.tasks_path())
+        .and_then(|m| m.modified())
+        .map_or_else(|_| crate::model::now(), |t| chrono::DateTime::<chrono::Local>::from(t).naive_local());
+    let history = TaskHistory::new(storage.root.join(crate::history::tasks::FILE), &store, loaded_at);
+    let image_folder = crate::notes::images::attach::clean_folder(&settings.image_folder);
+    let mut st = AppState::from_parts(storage, settings, store, EventStore::default(), history);
+    st.notes.image_folder = image_folder.unwrap_or_else(|| crate::model::DEFAULT_IMAGE_FOLDER.to_owned());
+    st.notes.scan();
+    let mut outcome = manage::call(&mut st, args);
+    // Task links to the notes, and naming records, moved with them.
+    if st.store.dirty {
+        st.toast_log = Some(Vec::new());
+        let saved = st.save_tasks();
+        let mut said = st.toast_log.take().unwrap_or_default();
+        if let Err(e) = saved {
+            said.push(format!("The notes moved, but Magnetite couldn't save its records of them ({e}): tasks linked to them may lead to their old paths."));
+        }
+        let text = match outcome.as_mut() {
+            Ok(text) | Err(text) => text,
+        };
+        for line in said {
+            text.push('\n');
+            text.push_str(&line);
         }
     }
     outcome
@@ -739,6 +783,106 @@ mod tests {
         let task = st.toasts.remove(toast).undo_task.unwrap();
         st.undo_delete(task);
         assert!(st.store.task(id).is_some());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn in_the_window_notes_are_renamed_moved_and_trashed_and_links_follow() {
+        let root = tmpdir("window-notes");
+        let mut st = AppState::new(Storage::new(root.clone()));
+        st.settings.mcp = access::everything();
+        st.notes.create_file("School", "Essay", "md", "# Essay\n").unwrap();
+        st.notes.create_file("", "Index", "md", "See [[Essay]].\n").unwrap();
+        let index = root.join("notes/Index.md");
+        let call = |st: &mut AppState, args: Value| run_in_app(st, "notes", &args);
+        // Moved and renamed in one go, into folders made for it.
+        let moved = call(&mut st, json!({"action": "move", "path": "Essay", "to": "Archive/2026/Essay final.md"})).unwrap();
+        assert!(moved.starts_with("Moved School/Essay.md to Archive/2026/Essay final.md"), "{moved}");
+        assert!(moved.contains("Updated 1 link in 1 note"), "{moved}");
+        assert_eq!(fs::read_to_string(&index).unwrap(), "See [[Essay final]].\n");
+        assert!(root.join("notes/Archive/2026/Essay final.md").is_file() && !root.join("notes/School/Essay.md").exists());
+        assert!(st.toasts.iter().any(|t| t.text.starts_with("Assistant: Moved School/Essay.md")));
+        // A folder keeps its name when moved into another with "Folder/".
+        let r = call(&mut st, json!({"action": "move", "path": "Archive/2026", "to": "School/"})).unwrap();
+        assert!(r.starts_with("Moved folder Archive/2026 to School/2026"), "{r}");
+        let links = call(&mut st, json!({"action": "links", "path": "Essay final"})).unwrap();
+        assert!(links.contains("Links to (0): none") && links.contains("Linked from (1): Index.md"), "{links}");
+        let links = call(&mut st, json!({"action": "links", "path": "Index"})).unwrap();
+        assert!(links.contains("Links to (1): School/2026/Essay final.md"), "{links}");
+        // Nothing replaced, and nothing left half done.
+        st.notes.create_file("School", "Plan", "md", "").unwrap();
+        let e = call(&mut st, json!({"action": "move", "path": "Index", "to": "School/Plan"})).unwrap_err();
+        assert!(e.contains("already there"), "{e}");
+        assert!(call(&mut st, json!({"action": "move", "path": "School", "to": "School/2026/Inner"})).unwrap_err().contains("inside itself"));
+        assert_eq!(call(&mut st, json!({"action": "move", "path": "Index", "to": "Index"})).unwrap(), "Index.md is already there");
+        // To the trash, folder and all; the links to it now lead nowhere.
+        let gone = call(&mut st, json!({"action": "delete", "path": "school"})).unwrap();
+        assert!(gone.starts_with("Moved folder School and everything in it to the trash\n") && gone.contains("1 other note links to it"), "{gone}");
+        assert!(st.toasts.iter().any(|t| t.text == "Assistant: Moved folder School and everything in it to the trash"));
+        assert!(!root.join("notes/School").exists() && root.join("notes/.trash").is_dir());
+        let links = call(&mut st, json!({"action": "links", "path": "Index"})).unwrap();
+        assert!(links.contains("Leading nowhere (1): Essay final"), "{links}");
+        // The recommended permissions move and delete nothing, and say so.
+        st.settings.mcp = crate::model::McpSettings::default();
+        st.notes.create_file("", "Keep", "md", "x").unwrap();
+        assert!(call(&mut st, json!({"action": "move", "path": "Keep", "to": "Kept"})).unwrap_err().contains("renaming and moving notes"));
+        assert!(call(&mut st, json!({"action": "delete", "path": "Keep"})).unwrap_err().contains("deleting notes"));
+        assert!(st.toasts.iter().any(|t| t.text == "Blocked an assistant from deleting notes (Settings > MCP)"));
+        assert!(root.join("notes/Keep.md").is_file());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn no_move_or_delete_reaches_outside_the_notes_folder() {
+        let root = tmpdir("window-escape");
+        let mut st = AppState::new(Storage::new(root.clone()));
+        st.settings.mcp = access::everything();
+        st.notes.create_file("", "Index", "md", "x").unwrap();
+        fs::write(root.join("settings.json"), "{}").unwrap();
+        for (path, to) in [("../settings.json", "Moved"), ("Index", "../Index"), ("Index", "/../../Index"), ("Index", "a/../../b"), ("Index", "..")] {
+            assert!(run_in_app(&mut st, "notes", &json!({"action": "move", "path": path, "to": to})).is_err(), "{path} to {to}");
+        }
+        for path in ["../settings.json", "..", "/..", ".trash", ".history", ""] {
+            assert!(run_in_app(&mut st, "notes", &json!({"action": "delete", "path": path})).is_err(), "{path}");
+            assert!(run_in_app(&mut st, "notes", &json!({"action": "move", "path": path, "to": "x"})).is_err(), "{path}");
+        }
+        assert_eq!(fs::read_to_string(root.join("settings.json")).unwrap(), "{}");
+        let mut outside: Vec<_> = fs::read_dir(&root).unwrap().flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect();
+        outside.sort();
+        assert!(outside.iter().all(|n| ["notes", "settings.json", ".history"].contains(&n.as_str()) || n.starts_with("tasks")), "{outside:?}");
+        assert!(root.join("notes/Index.md").is_file(), "{:?}", fs::read_dir(root.join("notes")).unwrap().flatten().map(|e| e.file_name()).collect::<Vec<_>>());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn with_the_window_closed_notes_move_with_their_links_and_tasks() {
+        let root = tmpdir("files-notes");
+        save_settings(&root, crate::model::McpSettings { notes_move: true, notes_delete: true, ..Default::default() });
+        run(&root, "notes", &json!({"action": "create", "path": "School/Essay", "text": "# Essay\n"})).unwrap();
+        run(&root, "notes", &json!({"action": "create", "path": "Index", "text": "See [[Essay]].\n"})).unwrap();
+        // A task linked to the note.
+        run(&root, "tasks", &json!({"action": "add", "title": "Finish the essay"})).unwrap();
+        let tasks_file = root.join(storage::TASKS_FILE);
+        let mut tasks: Value = serde_json::from_str(&fs::read_to_string(&tasks_file).unwrap()).unwrap();
+        tasks["tasks"][0]["note"] = json!("School/Essay.md");
+        fs::write(&tasks_file, tasks.to_string()).unwrap();
+
+        let moved = run(&root, "notes", &json!({"action": "move", "path": "School/Essay", "to": "School/Thesis"})).unwrap();
+        assert!(moved.starts_with("Moved School/Essay.md to School/Thesis.md") && moved.contains("Updated 1 link in 1 note"), "{moved}");
+        assert_eq!(fs::read_to_string(root.join("notes/Index.md")).unwrap(), "See [[Thesis]].\n");
+        assert!(fs::read_to_string(&tasks_file).unwrap().contains("\"School/Thesis.md\""), "the task's link follows");
+        let links = run(&root, "notes", &json!({"action": "links", "path": "Thesis"})).unwrap();
+        assert!(links.contains("Linked from (1): Index.md"), "{links}");
+        let gone = run(&root, "notes", &json!({"action": "delete", "path": "Thesis"})).unwrap();
+        assert!(gone.contains("1 other note links to it"), "{gone}");
+        assert!(!root.join("notes/School/Thesis.md").exists());
+        // The lock is let go, and the window's housekeeping didn't run.
+        drop(storage::lock_data_dir(&root).unwrap());
+        assert!(!root.join(storage::ARCHIVE_FILE).exists());
+        // The recommended permissions move nothing.
+        save_settings(&root, crate::model::McpSettings::default());
+        assert!(run(&root, "notes", &json!({"action": "move", "path": "Index", "to": "Moved"})).unwrap_err().contains("renaming and moving notes"));
+        assert!(root.join("notes/Index.md").is_file());
         fs::remove_dir_all(root).unwrap();
     }
 

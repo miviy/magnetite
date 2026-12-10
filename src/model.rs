@@ -615,7 +615,8 @@ pub const MAX_REMINDER_SNOOZE_MIN: u32 = 24 * 60;
 /// What AI assistants may do through `magnetite mcp` (see `mcp::access`).
 /// Each field missing from a saved file takes its recommended value, so a
 /// permission added later starts at its recommendation: on for reading and
-/// adding, off for anything that deletes or can't be restored.
+/// adding, off for anything that deletes, can't be restored, or rearranges
+/// notes (and rewrites the links in others).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct McpSettings {
@@ -633,6 +634,8 @@ pub struct McpSettings {
     pub notes_read: bool,
     pub notes_add: bool,
     pub notes_change: bool,
+    pub notes_move: bool,
+    pub notes_delete: bool,
 }
 
 impl Default for McpSettings {
@@ -653,6 +656,10 @@ impl Default for McpSettings {
             notes_add: true,
             // Replaced text stays in the note's history.
             notes_change: true,
+            // Rewrites links in other notes, and rearranges the user's own.
+            notes_move: false,
+            // To the trash, but a folder takes everything in it along.
+            notes_delete: false,
         }
     }
 }

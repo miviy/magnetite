@@ -149,6 +149,9 @@ pub struct AppState {
     pub filter: String,
 
     pub toasts: Vec<Toast>,
+    /// While `Some`, every toast's text is also kept here: what a note
+    /// operation an assistant asked for told the user, for its answer.
+    pub toast_log: Option<Vec<String>>,
     pub confirm: Option<Confirm>,
     pub name_dialog: Option<(NameDialog, String)>,
     pub show_settings: bool,
@@ -230,6 +233,17 @@ impl AppState {
         if let Err(e) = task_history.compact(&store, |visit| storage.for_each_archived(|t| visit(&t))) {
             toasts.push(Toast { text: format!("Could not tidy the task history: {e}"), kind: ToastKind::Error, created: Instant::now(), undo_task: None, undo_event: None });
         }
+        let mut st = Self::from_parts(storage, settings, store, events, task_history);
+        st.settings_dirty = settings_dirty;
+        st.toasts = toasts;
+        st.integrated_title_bar = integrated_title_bar;
+        st
+    }
+
+    /// The state over stores already loaded, without the window's start-up
+    /// housekeeping (archiving, tidying the task history, toasts): for an
+    /// assistant's note operation while the window is closed.
+    pub fn from_parts(storage: Storage, settings: Settings, store: TaskStore, events: EventStore, task_history: TaskHistory) -> Self {
         let first_section = Section::first_enabled(&settings);
         let keymap = crate::shortcuts::Keymap::new(&settings.shortcuts);
         let mut notes = NoteStore::new(storage.notes_root());
@@ -241,7 +255,7 @@ impl AppState {
             task_history,
             selection: Selection::Smart(settings.startup_list),
             settings,
-            settings_dirty,
+            settings_dirty: false,
             events,
             selected_event: None,
             cal: Default::default(),
@@ -253,7 +267,8 @@ impl AppState {
             section: first_section,
             selected_task: None,
             filter: String::new(),
-            toasts,
+            toasts: Vec::new(),
+            toast_log: None,
             confirm: None,
             name_dialog: None,
             show_settings: false,
@@ -268,7 +283,7 @@ impl AppState {
             today: model::today(),
             now: model::now(),
             last_save: Instant::now(),
-            integrated_title_bar,
+            integrated_title_bar: true,
             reminders_paused_since: None,
             keymap,
             key_scopes: Default::default(),
@@ -313,6 +328,9 @@ impl AppState {
         self.toasts.retain(|t| !plain || t.text != text || t.undo_task.is_some() || t.undo_event.is_some());
         if self.toasts.len() >= 4 {
             self.toasts.remove(0);
+        }
+        if let Some(log) = self.toast_log.as_mut() {
+            log.push(text.clone());
         }
         self.toasts.push(Toast { text, kind, created: Instant::now(), undo_task, undo_event });
     }

@@ -1182,15 +1182,8 @@ impl MagnetiteApp {
                 st.toast("Folder deleted; its lists were kept");
             }
             ConfirmAction::TrashNote(rel) => {
-                let closes_note = st.open_note.as_ref().is_some_and(|n| n.rel == rel || n.rel.starts_with(&format!("{rel}/")));
-                if closes_note && !st.flush_note() { return; }
-                crate::notes::ui::links_before(st);
-                let linked = crate::notes::ui::linked_into(st, &rel);
-                match st.notes.trash(&rel) {
-                    Ok(trashed) => {
-                        crate::notes::ui::relocate_auto_names(st, &rel, Some(&trashed));
-                        if closes_note { st.open_note = None; }
-                        crate::notes::ui::links_after(st, &[(rel.clone(), trashed)], &[]);
+                match crate::notes::ui::send_to_trash(st, &rel) {
+                    Ok(linked) => {
                         if linked > 0 {
                             st.toast(format!(
                                 "Moved to trash. {linked} note{} link{} to it: those links show in red until you restore it.",
@@ -1201,7 +1194,8 @@ impl MagnetiteApp {
                             st.toast("Moved to trash (restore it from the Trash in the notes sidebar)");
                         }
                     }
-                    Err(e) => st.toast_err(format!("Could not delete: {e}")),
+                    Err(crate::notes::ui::OpError::Failed(e)) => st.toast_err(format!("Could not delete: {e}")),
+                    Err(crate::notes::ui::OpError::Unsaved) => {}
                 }
             }
             ConfirmAction::ClearNoteHistory(rel) => {
