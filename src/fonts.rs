@@ -575,11 +575,15 @@ fn loaded_as(loaded: &Loaded, record: &str) -> bool {
 }
 
 /// Whether each area's font file, if it uses one, may be loaded now.
-pub fn usable_files(f: &FontSettings) -> Vec<bool> {
+/// Files in `gone` count as away, whatever is there now.
+pub fn usable_files(f: &FontSettings, gone: &[String]) -> Vec<bool> {
     Area::ALL
         .into_iter()
         .filter_map(|area| match Choice::parse(area.choice(f)) {
-            Some(Choice::File(path)) => Some(is_checked(f, &path.to_string_lossy())),
+            Some(Choice::File(path)) => {
+                let path = path.to_string_lossy();
+                Some(!gone.iter().any(|g| *g == path) && is_checked(f, &path))
+            }
             _ => None,
         })
         .collect()
@@ -609,6 +613,8 @@ pub struct Built {
     pub problems: Vec<String>,
     /// The font files among those choices.
     pub failed_files: Vec<String>,
+    /// Those that weren't there when they were read.
+    pub gone_files: Vec<String>,
 }
 
 /// Font definitions for `settings`. Each family starts with the chosen face
@@ -623,6 +629,7 @@ pub fn definitions(settings: &FontSettings) -> Built {
     // What couldn't be used: the reason, what is used instead, and where.
     let mut failed: Vec<(String, String, Vec<Area>)> = Vec::new();
     let mut failed_files: Vec<String> = Vec::new();
+    let mut gone_files: Vec<String> = Vec::new();
     for area in Area::ALL {
         let mut id = area.choice(settings).to_owned();
         let mut problems = Vec::new();
@@ -640,6 +647,9 @@ pub fn definitions(settings: &FontSettings) -> Built {
                 Err(problem) => {
                     if let Some(path) = id.strip_prefix(FILE).filter(|p| !failed_files.iter().any(|f| f == p)) {
                         failed_files.push(path.to_owned());
+                        if problem.contains(GONE) {
+                            gone_files.push(path.to_owned());
+                        }
                     }
                     problems.push(problem);
                     // The area's default, then the built-in font, which always loads.
@@ -690,10 +700,11 @@ pub fn definitions(settings: &FontSettings) -> Built {
             format!("{problem}, so {names} {verb} {instead}.")
         })
         .collect();
-    Built { defs, problems, failed_files }
+    Built { defs, problems, failed_files, gone_files }
 }
 
 const CHANGED: &str = "it changed since it was checked; check it again under Settings > Fonts";
+const GONE: &str = "it isn't there anymore";
 const UNCHECKED: &str = "it hasn't been checked; check it under Settings > Fonts";
 
 /// Names of a typeface's faces in `FontDefinitions::font_data`. `bold` is
@@ -992,7 +1003,7 @@ fn open(path: &Path) -> std::io::Result<std::fs::File> {
 
 fn io_message(e: &std::io::Error) -> String {
     match e.kind() {
-        std::io::ErrorKind::NotFound => "it isn't there anymore".into(),
+        std::io::ErrorKind::NotFound => GONE.into(),
         std::io::ErrorKind::PermissionDenied => "Magnetite isn't allowed to read it".into(),
         _ => e.to_string(),
     }
@@ -1842,6 +1853,32 @@ mod tests {
         let built = definitions(&settings);
         assert!(built.problems.len() == 1 && built.problems[0].contains(CHANGED), "{:?}", built.problems);
         assert_eq!(built.failed_files, [text]);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_file_away_during_a_build_is_noticed_when_it_is_back() {
+        let dir = temp("away");
+        let path = dir.join("Away.ttf");
+        std::fs::write(&path, builtin("Hack")).unwrap();
+        let text = path.to_string_lossy().into_owned();
+        let mut settings = FontSettings { per_area: true, ..Default::default() };
+        add_file(&mut settings, &path, check(&path).unwrap(), Some(Area::Code)).unwrap();
+        assert_eq!(usable_files(&settings, &[]), [true]);
+
+        // Away while fonts are built, as on a drive that was unplugged.
+        let hidden = dir.join("hidden");
+        std::fs::rename(&path, &hidden).unwrap();
+        let built = definitions(&settings);
+        assert_eq!(built.gone_files, std::slice::from_ref(&text));
+        let applied = usable_files(&settings, &built.gone_files);
+        assert_eq!(applied, [false]);
+        // Back as it was before anyone looked again: the next look differs
+        // from what was applied, so fonts are built again.
+        std::fs::rename(&hidden, &path).unwrap();
+        assert_ne!(usable_files(&settings, &[]), applied);
+        let built = definitions(&settings);
+        assert!(built.problems.is_empty() && built.gone_files.is_empty(), "{:?}", built.problems);
         std::fs::remove_dir_all(dir).unwrap();
     }
 

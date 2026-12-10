@@ -141,16 +141,16 @@ impl MagnetiteApp {
             && self.applied_files.1.elapsed() >= FONT_RECHECK
             && {
                 self.applied_files.1 = Instant::now();
-                crate::fonts::usable_files(&self.st.settings.fonts) != self.applied_files.0
+                crate::fonts::usable_files(&self.st.settings.fonts, &[]) != self.applied_files.0
             };
         let stale = std::mem::take(&mut self.st.fonts_stale);
         if self.applied_fonts.as_ref() != Some(&self.st.settings.fonts) || stale || files_back {
             let fonts = self.st.settings.fonts.clone();
             let built = crate::fonts::definitions(&fonts);
-            // Looked at after the build, so a file that went away during it
-            // counts as away, and is used again when it is back. One that is
-            // there but can't be read is offered Check again instead.
-            self.applied_files = (crate::fonts::usable_files(&fonts), Instant::now());
+            // A file that wasn't there when the build read it counts as away,
+            // so it is used again once it is back. One that is there but
+            // can't be read is offered Check again instead.
+            self.applied_files = (crate::fonts::usable_files(&fonts, &built.gone_files), Instant::now());
             ctx.set_fonts(built.defs);
             // egui takes new fonts when the next frame begins.
             ctx.request_repaint();
