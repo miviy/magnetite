@@ -145,7 +145,12 @@ can't show print as their alt text.
   `NSTextView` the paper's width (light appearance, so dark mode still prints black on white) and
   runs an `NSPrintOperation` as a sheet on the window. AppKit turns a CSS pixel into a point, so
   the page uses `px` there (`Medium::TextView`) and `pt` for browsers. If AppKit can't read the
-  page, it falls back to the browser.
+  page, it falls back to the browser. AppKit's HTML reader drops `text-indent` (keeping
+  `margin-left` only for wrapped lines) and a paragraph's `border-left`, so `hang_list_items`
+  gives each list item back its hanging mark (first line at its parent's text, a tab stop where
+  its wrapped lines start), quotes are a one-cell table, and a done item strikes only its text.
+  Sibling items share one hang, widened for numbers from 10 up (`markdown::html::group_hang`).
+  Check layout changes on a real Mac.
 * **Windows and Linux:** the page goes in a new private folder in the temp directory and opens in
   the default browser, whose `window.print()` shows its dialog. The next print removes folders over
   an hour old. Snap-packaged browsers (Firefox on Ubuntu) can't read the temp directory.

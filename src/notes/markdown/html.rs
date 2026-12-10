@@ -4,7 +4,7 @@
 //! note is escaped: nothing in a note becomes markup or script.
 
 use super::reading::{separator_row, table_cells, unescape};
-use super::{classify, fenced_line, inline, Block, Ink, List, Span};
+use super::{classify, fenced_line, inline, Block, Fence, Ink, List, Span, Structure};
 
 /// Text with `&`, `<`, `>` and quotes escaped for HTML text and attributes.
 pub(crate) fn escape(s: &str) -> String {
@@ -28,12 +28,24 @@ fn escape_into(out: &mut String, s: &str) {
     }
 }
 
-/// How far a list item's text sits right of its mark, in ems: wrapped lines
-/// line up under the text, and a nested item's mark under its parent's text.
-/// The macOS printer relies on this value.
+/// How far a list item's text sits right of where its mark starts, in ems,
+/// at the least: wrapped lines line up under the text, and a nested item's
+/// mark under its parent's text. Items numbered 10 and up get more room
+/// (see [`hang_for`]). The macOS printer takes a paragraph indented at least
+/// this far for a list item.
 pub(crate) const ITEM_HANG_EM: f32 = 1.6;
 /// Nesting deeper than this is shown at this depth.
 const MAX_DEPTH: usize = 6;
+
+/// An item that later, more indented items nest in.
+struct Open {
+    /// Its indent in the note.
+    indent: usize,
+    /// The hang its siblings share.
+    hang: f32,
+    /// Where its text starts, in ems from the page edge.
+    edge: f32,
+}
 
 /// Finds the picture of an image embed: given the alt text and destination
 /// (slices of the Markdown passed to [`body`]), the `<img>` tag to show, or
@@ -47,8 +59,8 @@ pub(crate) fn body(text: &str, pictures: &mut Pictures<'_>) -> String {
     let mut fence = None;
     // Consecutive plain lines form one paragraph, a line each.
     let mut paragraph = false;
-    // The indents of the list items that a deeper item nests in.
-    let mut parents: Vec<usize> = Vec::new();
+    // The list items that a deeper item nests in.
+    let mut parents: Vec<Open> = Vec::new();
     while let Some(line) = lines.next() {
         let line = line.trim_end_matches(['\r', '\n']);
         let code = fenced_line(line, &mut fence);
@@ -118,22 +130,31 @@ pub(crate) fn body(text: &str, pictures: &mut Pictures<'_>) -> String {
             }
             Block::Item(list, checked) => {
                 let done = list == List::Task && checked;
-                let mark = match list {
-                    List::Number => line[b.indent..b.indent + b.prefix].trim_end(),
-                    List::Task if checked => "\u{2611}",
-                    List::Task => "\u{2610}",
-                    _ => "\u{2022}",
-                };
-                // An item indented more than the one before it nests in it.
-                while parents.last().is_some_and(|&p| p >= b.indent) {
-                    parents.pop();
+                let mark = item_mark(line, &b);
+                // An item indented more than the one before it nests in it;
+                // the last one closed here is this item's sibling.
+                let mut sibling = None;
+                while parents.last().is_some_and(|p| p.indent >= b.indent) {
+                    sibling = parents.pop();
                 }
-                let depth = parents.len().min(MAX_DEPTH);
-                parents.push(b.indent);
+                let depth = parents.len();
+                let hang = match sibling {
+                    Some(sibling) => sibling.hang,
+                    None => {
+                        let open: Vec<usize> = parents.iter().map(|p| p.indent).collect();
+                        group_hang(&open, b.indent, mark, lines.clone(), fence)
+                    }
+                };
+                // The mark starts where the parent's text does.
+                let start = match depth.min(MAX_DEPTH) {
+                    0 => 0.0,
+                    d => parents[d - 1].edge,
+                };
+                parents.push(Open { indent: b.indent, hang, edge: start + hang });
                 out.push_str(&format!(
-                    "<p class=\"{}\" style=\"margin-left:{:.2}em;text-indent:-{ITEM_HANG_EM}em\"><span class=\"mark\">",
+                    "<p class=\"{}\" style=\"margin-left:{:.2}em;text-indent:-{hang:.2}em\"><span class=\"mark\" style=\"min-width:{hang:.2}em\">",
                     if done { "item done" } else { "item" },
-                    (depth + 1) as f32 * ITEM_HANG_EM,
+                    start + hang,
                 ));
                 escape_into(&mut out, mark);
                 // The space is part of the mark: a browser sizes the mark to
@@ -187,6 +208,67 @@ pub(crate) fn body(text: &str, pictures: &mut Pictures<'_>) -> String {
         out.push_str("</p>\n");
     }
     out
+}
+
+/// The mark a list item shows: its number, a box or a bullet.
+fn item_mark<'a>(line: &'a str, b: &Structure) -> &'a str {
+    match b.kind {
+        Block::Item(List::Number, _) => line[b.indent..b.indent + b.prefix].trim_end(),
+        Block::Item(List::Task, true) => "\u{2611}",
+        Block::Item(List::Task, false) => "\u{2610}",
+        _ => "\u{2022}",
+    }
+}
+
+/// The hang that `mark` needs: room for the mark and a space after it.
+/// Digits are counted at 0.7 em, wider than common fonts draw them, so a
+/// number never runs into its text.
+fn hang_for(mark: &str) -> f32 {
+    let width: f32 = mark.chars().map(|c| if c.is_ascii_digit() { 0.7 } else { 0.35 }).sum();
+    (width + 0.3).max(ITEM_HANG_EM)
+}
+
+/// The hang shared by a group of sibling items: the most that any of them
+/// needs, so their text lines up whatever their numbers. The group starts
+/// with an item at `indent` showing `mark`, nested in items at the indents
+/// `open`; `rest` is the note after it and `fence` the code fence state
+/// there. Blank lines and deeper items don't end the group.
+fn group_hang<'a>(
+    open: &[usize],
+    indent: usize,
+    mark: &str,
+    rest: impl Iterator<Item = &'a str>,
+    mut fence: Option<Fence>,
+) -> f32 {
+    let depth = open.len();
+    let mut stack = open.to_vec();
+    stack.push(indent);
+    let mut hang = hang_for(mark);
+    for line in rest {
+        let line = line.trim_end_matches(['\r', '\n']);
+        if fenced_line(line, &mut fence) {
+            break;
+        }
+        if line.trim().is_empty() {
+            continue;
+        }
+        let b = classify(line);
+        if !matches!(b.kind, Block::Item(list, _) if list != List::Quote) {
+            break;
+        }
+        while stack.last().is_some_and(|&p| p >= b.indent) {
+            stack.pop();
+        }
+        if stack.len() < depth {
+            // An item the group's parent shares a list with: the group is over.
+            break;
+        }
+        if stack.len() == depth {
+            hang = hang.max(hang_for(item_mark(line, &b)));
+        }
+        stack.push(b.indent);
+    }
+    hang
 }
 
 /// The text of a list item or quote line; a heading inside one keeps its size.
@@ -308,9 +390,9 @@ mod tests {
     #[test]
     fn lists_checklists_and_quotes_keep_their_markers() {
         let out = html("- one\n  - nested\n3. third\n- [ ] todo\n- [x] done\n> quoted\n> ## on\n> two lines\n\n> apart\n");
-        assert!(out.contains("style=\"margin-left:1.60em;text-indent:-1.6em\"><span class=\"mark\">\u{2022}\u{a0}</span>one</p>"), "{out}");
-        assert!(out.contains("margin-left:3.20em;text-indent:-1.6em\"><span class=\"mark\">\u{2022}\u{a0}</span>nested"), "{out}");
-        assert!(out.contains("margin-left:1.60em;text-indent:-1.6em\"><span class=\"mark\">3.\u{a0}</span>third"), "{out}");
+        assert!(out.contains("style=\"margin-left:1.60em;text-indent:-1.60em\"><span class=\"mark\" style=\"min-width:1.60em\">\u{2022}\u{a0}</span>one</p>"), "{out}");
+        assert!(out.contains("margin-left:3.20em;text-indent:-1.60em\"><span class=\"mark\" style=\"min-width:1.60em\">\u{2022}\u{a0}</span>nested"), "{out}");
+        assert!(out.contains("margin-left:1.60em;text-indent:-1.60em\"><span class=\"mark\" style=\"min-width:1.60em\">3.\u{a0}</span>third"), "{out}");
         assert!(out.contains("\u{2610}\u{a0}</span>todo</p>"));
         // A ticked item: only its text is struck, not the space after the box.
         assert!(out.contains("<p class=\"item done\""));
@@ -333,6 +415,43 @@ mod tests {
         // Nesting stops at the deepest level shown.
         let deep: String = (0..10).map(|i| format!("{}- x\n", " ".repeat(i * 2))).collect();
         assert_eq!(depths(&deep).last().map(String::as_str), Some("11.2"));
+    }
+
+    #[test]
+    fn sibling_items_share_a_hang_wide_enough_for_their_widest_number() {
+        let hangs = |text: &str| -> Vec<(String, String)> {
+            let out = html(text);
+            let num = |at: usize| out[at..].split('e').next().unwrap_or("").to_owned();
+            out.match_indices("margin-left:")
+                .zip(out.match_indices("text-indent:-"))
+                .map(|((m, _), (t, _))| (num(m + 12), num(t + 13)))
+                .collect()
+        };
+        let pair = |m: &str, t: &str| (m.to_owned(), t.to_owned());
+        // One to nine: the usual hang.
+        assert_eq!(hangs("1. a\n2. b\n"), [pair("1.60", "1.60"), pair("1.60", "1.60")]);
+        // Ten or more: every sibling makes room for two digits, item 9 too.
+        let ten: String = (1..=10).map(|n| format!("{n}. x\n")).collect();
+        let got = hangs(&ten);
+        assert_eq!(got.len(), 10);
+        assert!(got.iter().all(|h| *h == pair("2.05", "2.05")), "{got:?}");
+        // A blank line keeps the group; a nested list has its own hang, and
+        // starts under its parent's text.
+        assert_eq!(
+            hangs("9. a\n\n   - b\n   - c\n10. d\n"),
+            [pair("2.05", "2.05"), pair("3.65", "1.60"), pair("3.65", "1.60"), pair("2.05", "2.05")]
+        );
+        // Nested numbers widen only their own group.
+        assert_eq!(
+            hangs("- a\n  100. b\n- c\n"),
+            [pair("1.60", "1.60"), pair("4.35", "2.75"), pair("1.60", "1.60")]
+        );
+        // A paragraph ends the list, and the next list starts afresh.
+        assert_eq!(hangs("10. a\nText\n1. b\n"), [pair("2.05", "2.05"), pair("1.60", "1.60")]);
+        // A code block ends it too.
+        assert_eq!(hangs("1. a\n```\n10. code\n```\n"), [pair("1.60", "1.60")]);
+        // The mark is at least as wide as the hang, for browsers.
+        assert!(html(&ten).contains("<span class=\"mark\" style=\"min-width:2.05em\">10.\u{a0}</span>x"));
     }
 
     #[test]

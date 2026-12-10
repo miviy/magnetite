@@ -26,8 +26,8 @@ objc2 = "0.6"
 objc2-app-kit = { version = "0.3", default-features = false, features = [
     "std", "NSApplication", "NSMenu", "NSMenuItem", "NSResponder",
     "NSAppearance", "NSAttributedString", "NSLayoutManager", "NSParagraphStyle", "NSPrintInfo", "NSPrintOperation",
-    "NSPrintPanel", "NSText", "NSTextContainer", "NSTextList", "NSTextStorage", "NSTextTable", "NSTextView", "NSView",
-    "NSWindow",
+    "NSPrintPanel", "NSStringDrawing", "NSText", "NSTextContainer", "NSTextList", "NSTextStorage", "NSTextTable",
+    "NSTextView", "NSView", "NSWindow",
 ] }
 objc2-foundation = { version = "0.3", default-features = false, features = [
     "std", "NSArray", "NSAttributedString", "NSData", "NSDictionary", "NSError", "NSGeometry", "NSObject", "NSRange",
