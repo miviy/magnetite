@@ -119,7 +119,7 @@ Keep new UI consistent with these shared pieces instead of styling each view by 
   and 2× is 3200 px), and the trial doesn't know the GPU's texture limit, which egui's atlas
   can't exceed. So it is a bounded check of what egui panics on, not proof that any text
   renders. Settings keep each file's stamp (size and mtime, its bold siblings' too) from the
-  check, with the files it drew identified by a fingerprint of their bytes, the bold sibling
+  check, with the files it drew identified by the SHA-256 of their bytes (`fonts::sha256`, std only), the bold sibling
   marked; the child is told that file, prints what it drew, and the window loads only those
   bytes. A file is loaded only while its stamp and the bytes read match; otherwise the area
   falls back to its default and the file list offers **Check again**. While a choice can't be
