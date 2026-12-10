@@ -184,6 +184,9 @@ impl MagnetiteApp {
                         Action::DeleteEvent => st.selected_event.is_some(),
                         // Shown instead of the editor, so the window takes its key.
                         Action::VersionHistory => true,
+                        // Only Notes has places to go back to; elsewhere the
+                        // keys keep their usual meaning.
+                        Action::GoBack | Action::GoForward => st.section == Section::Notes && !st.palette.open,
                         _ => matches!(a.scope(), Scope::Anywhere | Scope::Tasks),
                     }
             };
@@ -224,6 +227,8 @@ impl MagnetiteApp {
                 st.show_shortcuts = false;
             } else if st.section == Section::Notes && st.notes_ui.close_history() {
                 // Back from version history to the note.
+            } else if st.section == Section::Notes && st.notes_ui.close_graph() {
+                // From the graph to the note (or all notes) under it.
             } else if st.focus_mode {
                 st.focus_mode = false;
             } else {
@@ -267,6 +272,11 @@ impl MagnetiteApp {
                     st.notes_ui.request_history = true;
                 }
             }
+            Action::Graph => {
+                st.section = Section::Notes;
+                st.notes_ui.request_graph = true;
+            }
+            Action::GoBack | Action::GoForward => st.notes_ui.request_nav.push(action == Action::GoBack),
             Action::GoToTasks => st.section = Section::Tasks,
             Action::GoToNotes => st.section = Section::Notes,
             Action::GoToCalendar => st.section = Section::Calendar,
@@ -1704,6 +1714,25 @@ mod entry_tests {
             self.last.as_ref().map_or(0, |out| out.shapes.iter().map(|c| find(&c.shape, text)).sum())
         }
 
+        /// Where `name` was drawn furthest right last frame: in the graph,
+        /// which is drawn right of the sidebar's copy of the name.
+        fn graph_label(&self, name: &str) -> Pos2 {
+            fn find(shape: &egui::epaint::Shape, name: &str, found: &mut Vec<Pos2>) {
+                match shape {
+                    egui::epaint::Shape::Text(t) if t.galley.text() == name => {
+                        found.push(t.galley.rect.translate(t.pos.to_vec2()).center())
+                    }
+                    egui::epaint::Shape::Vec(shapes) => shapes.iter().for_each(|s| find(s, name, found)),
+                    _ => {}
+                }
+            }
+            let mut found = Vec::new();
+            if let Some(out) = self.last.as_ref() {
+                out.shapes.iter().for_each(|c| find(&c.shape, name, &mut found));
+            }
+            *found.iter().max_by(|a, b| a.x.total_cmp(&b.x)).unwrap_or_else(|| panic!("{name} is not drawn"))
+        }
+
         /// Quit the way the window does: save everything.
         fn quit(mut self) {
             self.app.on_exit(None);
@@ -2195,6 +2224,386 @@ mod entry_tests {
         assert!(w.shows("Pendulum") && w.shows("Errors were small."));
         assert_eq!(w.count("Outline"), 1);
         assert_eq!(std::fs::read_to_string(notes.join("Physics/Lab report.tex")).unwrap(), source, "reading changes nothing");
+        w.quit();
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    /// The graph opens on the note being read and its neighbours. Clicking
+    /// a name opens that note, Back returns to the same graph, and another
+    /// connection can be followed from there; Forward and Esc work too.
+    #[test]
+    fn the_note_graph_opens_linked_notes_and_back_returns_to_it() {
+        let root = std::env::temp_dir().join(format!("magnetite-graph-window-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let notes = root.join("notes/CS 101");
+        std::fs::create_dir_all(&notes).unwrap();
+        std::fs::write(notes.join("Recursion.md"), "# Recursion\n\nProof: [[Induction]]. Cost: [[Big-O]].\n").unwrap();
+        std::fs::write(notes.join("Induction.md"), "# Induction\n").unwrap();
+        std::fs::write(notes.join("Big-O.md"), "# Big-O\n\nSee [[Sorting]].\n").unwrap();
+        std::fs::write(notes.join("Sorting.md"), "# Sorting\n\nMerge sort uses [[Recursion]].\n").unwrap();
+        std::fs::write(notes.join("Syllabus.md"), "# Syllabus\n\nNothing linked yet.\n").unwrap();
+        let (back, forward) = if crate::shortcuts::MAC {
+            ((Key::OpenBracket, Modifiers::COMMAND), (Key::CloseBracket, Modifiers::COMMAND))
+        } else {
+            ((Key::ArrowLeft, Modifiers::ALT), (Key::ArrowRight, Modifiers::ALT))
+        };
+
+        let mut w = Window::open(&root);
+        w.frame(vec![]);
+        assert!(w.app.st.open_note("CS 101/Recursion.md"));
+        w.frame(vec![]);
+        w.key(Key::G, Modifiers::COMMAND | Modifiers::SHIFT);
+        // Let the layout settle so names stay where they were drawn.
+        for _ in 0..150 {
+            w.frame(vec![]);
+        }
+        assert!(w.shows("4 notes, 4 links"), "the note, what it links to and what links to it");
+        // The pointer leaves the window after each click, so the line under
+        // the graph shows the counts rather than the note it rests on.
+        let click = |w: &mut Window, at: Pos2| {
+            w.frame(vec![Event::PointerMoved(at)]);
+            w.press(at, true);
+            w.press(at, false);
+            w.frame(vec![Event::PointerGone]);
+        };
+
+        let big_o = w.graph_label("Big-O");
+        let at = w.graph_label("Induction");
+        // Notes rescans every few seconds; a quick click on a name in the
+        // frame of a rescan still opens the note.
+        w.app.st.notes.scan();
+        let button = |pressed| Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: Modifiers::NONE };
+        w.frame(vec![Event::PointerMoved(at), button(true), button(false)]);
+        w.frame(vec![Event::PointerGone]);
+        assert_eq!(w.app.st.open_note.as_ref().unwrap().rel, "CS 101/Induction.md");
+        assert!(!w.shows("4 notes, 4 links"), "the note replaces the graph");
+
+        w.key(back.0, back.1);
+        w.frame(vec![]);
+        assert!(w.shows("4 notes, 4 links"), "Back returns to the graph");
+        assert!((w.graph_label("Big-O") - big_o).length() < 1.0, "nothing was moved around");
+        click(&mut w, big_o);
+        assert_eq!(w.app.st.open_note.as_ref().unwrap().rel, "CS 101/Big-O.md");
+
+        w.key(back.0, back.1);
+        w.frame(vec![]);
+        assert!(w.shows("4 notes, 4 links"));
+        w.key(forward.0, forward.1);
+        w.frame(vec![]);
+        assert_eq!(w.app.st.open_note.as_ref().unwrap().rel, "CS 101/Big-O.md", "Forward goes to the note again");
+
+        // Finding a note that isn't around this one: Enter looks in all
+        // notes and the field keeps the keys, so Esc clears it.
+        w.key(back.0, back.1);
+        w.frame(vec![]);
+        w.click_text("Find a note");
+        w.frame(vec![Event::Text("syll".into())]);
+        w.frame(vec![]);
+        assert!(w.shows("Not here"));
+        w.key(Key::Enter, Modifiers::NONE);
+        w.frame(vec![]);
+        assert!(w.shows("5 notes, 4 links"), "the note without links is there too");
+        assert!(w.shows("1 of 1"));
+        w.key(Key::Escape, Modifiers::NONE);
+        w.frame(vec![]);
+        assert!(!w.shows("1 of 1") && w.shows("5 notes, 4 links"), "Esc clears the search; the graph stays");
+        // Then opening the match.
+        w.click_text("Find a note");
+        w.frame(vec![Event::Text("syll".into())]);
+        w.frame(vec![]);
+        assert!(w.shows("1 of 1"));
+        w.key(Key::Enter, Modifiers::COMMAND);
+        w.frame(vec![]);
+        assert_eq!(w.app.st.open_note.as_ref().unwrap().rel, "CS 101/Syllabus.md");
+
+        // Esc leaves the graph for the note that is open.
+        w.key(back.0, back.1);
+        w.frame(vec![]);
+        assert!(w.shows("5 notes, 4 links"), "Back keeps the view that was chosen");
+        w.key(Key::Escape, Modifiers::NONE);
+        w.frame(vec![]);
+        assert!(!w.shows("5 notes, 4 links"));
+        assert_eq!(w.app.st.open_note.as_ref().unwrap().rel, "CS 101/Syllabus.md");
+        w.quit();
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    /// Back, Forward and the graph shortcut wait for what was typed before
+    /// them, in the same frame, to be in the note they leave; two presses in
+    /// one frame both count; and a new note is named before its graph shows.
+    #[test]
+    fn typing_then_back_or_the_graph_in_one_frame_keeps_the_typing() {
+        let root = std::env::temp_dir().join(format!("magnetite-graph-typing-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let notes = root.join("notes/Bio");
+        std::fs::create_dir_all(&notes).unwrap();
+        std::fs::write(notes.join("A.md"), "# A\n\nSee [[B]].\n").unwrap();
+        std::fs::write(notes.join("B.md"), "# B\n").unwrap();
+        std::fs::write(notes.join("C.md"), "# C\n").unwrap();
+        let back = if crate::shortcuts::MAC { press(Key::OpenBracket, Modifiers::COMMAND) } else { press(Key::ArrowLeft, Modifiers::ALT) };
+        let graph = press(Key::G, Modifiers::COMMAND | Modifiers::SHIFT);
+        let open = |w: &Window| w.app.st.open_note.as_ref().map(|n| n.rel.clone()).unwrap_or_default();
+        let body = |name: &str| std::fs::read_to_string(notes.join(name)).unwrap();
+        let write_in_b = |w: &mut Window| {
+            assert!(w.app.st.open_note("Bio/B.md"));
+            w.frame(vec![]);
+            crate::notes::editor::jump_to(&mut w.app.st.editor, "# B\n".len());
+            w.frame(vec![]);
+            w.frame(vec![]);
+        };
+
+        let mut w = Window::open(&root);
+        w.frame(vec![]);
+        for rel in ["Bio/A.md", "Bio/B.md", "Bio/C.md"] {
+            assert!(w.app.st.open_note(rel));
+            w.frame(vec![]);
+        }
+        w.frame(vec![back.clone(), back.clone()]);
+        w.frame(vec![]);
+        assert_eq!(open(&w), "Bio/A.md", "both presses count");
+
+        write_in_b(&mut w);
+        w.frame(vec![Event::Text("x".into()), back.clone()]);
+        w.frame(vec![]);
+        assert_eq!(open(&w), "Bio/A.md");
+        assert!(body("B.md").contains('x'), "typed before Back: {:?}", body("B.md"));
+
+        // Typing queued behind many commands (written one a frame) as well:
+        // more than Back waits for a queue that stopped going down.
+        write_in_b(&mut w);
+        let mut batch = Vec::new();
+        for _ in 0..40 {
+            batch.extend([Event::Text("a".into()), press(Key::Enter, Modifiers::NONE)]);
+        }
+        batch.extend([Event::Text("z".into()), back.clone()]);
+        w.frame(batch);
+        for _ in 0..60 {
+            w.frame(vec![]);
+        }
+        assert_eq!(open(&w), "Bio/A.md");
+        assert!(body("B.md").contains('z'), "typed behind 40 commands: {:?}", body("B.md"));
+
+        write_in_b(&mut w);
+        w.frame(vec![Event::Text("y".into()), graph.clone()]);
+        w.frame(vec![]);
+        assert!(w.shows("2 notes, 1 link"), "the graph around B");
+        assert!(body("B.md").contains('y'), "typed before the graph: {:?}", body("B.md"));
+
+        // A new note is named after its first line, as when it is saved.
+        w.key(Key::N, Modifiers::COMMAND | Modifiers::SHIFT);
+        w.frame(vec![Event::Text("Cells".into()), graph]);
+        w.frame(vec![]);
+        assert!(open(&w).ends_with("/Cells.md"), "{}", open(&w));
+        assert!(w.shows("1 note, 0 links"));
+        w.quit();
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    /// Back passes over a note that can no longer be opened.
+    #[test]
+    fn back_skips_a_note_that_cannot_be_opened() {
+        let root = std::env::temp_dir().join(format!("magnetite-back-skips-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let notes = root.join("notes/Bio");
+        std::fs::create_dir_all(&notes).unwrap();
+        for name in ["A", "B", "C"] {
+            std::fs::write(notes.join(format!("{name}.md")), format!("# {name}\n")).unwrap();
+        }
+        let back = if crate::shortcuts::MAC { (Key::OpenBracket, Modifiers::COMMAND) } else { (Key::ArrowLeft, Modifiers::ALT) };
+        let mut w = Window::open(&root);
+        w.frame(vec![]);
+        for rel in ["Bio/A.md", "Bio/B.md", "Bio/C.md"] {
+            assert!(w.app.st.open_note(rel));
+            w.frame(vec![]);
+        }
+        // Grown past what can be edited here, by another program.
+        std::fs::write(notes.join("B.md"), "b".repeat(crate::notes::store::MAX_EDIT_BYTES as usize + 1)).unwrap();
+        w.app.st.notes.scan();
+        w.key(back.0, back.1);
+        w.frame(vec![]);
+        assert_eq!(w.app.st.open_note.as_ref().map(|n| n.rel.as_str()), Some("Bio/A.md"));
+
+        // The note being left can't be saved: Back stays, and keeps the
+        // place to go to once it can.
+        assert!(w.app.st.open_note("Bio/C.md"));
+        w.frame(vec![]);
+        w.app.st.open_note.as_mut().unwrap().text.push_str("\nNot saved yet");
+        std::fs::remove_file(notes.join("C.md")).unwrap();
+        std::fs::create_dir(notes.join("C.md")).unwrap();
+        w.key(back.0, back.1);
+        w.frame(vec![]);
+        assert_eq!(w.app.st.open_note.as_ref().map(|n| n.rel.as_str()), Some("Bio/C.md"), "stays");
+        std::fs::remove_dir(notes.join("C.md")).unwrap();
+        w.key(back.0, back.1);
+        w.frame(vec![]);
+        assert_eq!(w.app.st.open_note.as_ref().map(|n| n.rel.as_str()), Some("Bio/A.md"), "then goes");
+        assert!(std::fs::read_to_string(notes.join("C.md")).unwrap().contains("Not saved yet"));
+        w.quit();
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    /// The menu on a note, finding with what was just typed, matches left
+    /// out by Show, and a note shown nearby that goes away.
+    #[test]
+    fn the_graph_opens_finds_and_keeps_up_with_its_notes() {
+        use crate::notes::graph::Kind;
+        let root = std::env::temp_dir().join(format!("magnetite-graph-finding-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let cs = root.join("notes/CS 101");
+        let math = root.join("notes/Math");
+        std::fs::create_dir_all(&cs).unwrap();
+        std::fs::create_dir_all(&math).unwrap();
+        std::fs::write(cs.join("Recursion.md"), "# Recursion\n\n[[Sort]], [[Sorting]] and [[Induction]].\n").unwrap();
+        for name in ["Sort", "Sorting", "Induction"] {
+            std::fs::write(cs.join(format!("{name}.md")), format!("# {name}\n")).unwrap();
+        }
+        std::fs::write(math.join("Proofs.md"), "# Proofs\n").unwrap();
+        std::fs::write(math.join("data.csv"), "a,b\n").unwrap();
+        let back = if crate::shortcuts::MAC { (Key::OpenBracket, Modifiers::COMMAND) } else { (Key::ArrowLeft, Modifiers::ALT) };
+        let open = |w: &Window| w.app.st.open_note.as_ref().map(|n| n.rel.clone()).unwrap_or_default();
+        let settle = |w: &mut Window| {
+            for _ in 0..150 {
+                w.frame(vec![]);
+            }
+        };
+        let menu = |w: &mut Window, name: &str, item: &str| {
+            let at = w.graph_label(name);
+            let right = |pressed| Event::PointerButton { pos: at, button: egui::PointerButton::Secondary, pressed, modifiers: Modifiers::NONE };
+            w.frame(vec![Event::PointerMoved(at), right(true)]);
+            w.frame(vec![right(false)]);
+            w.frame(vec![]);
+            w.click_text(item);
+        };
+
+        let mut w = Window::open(&root);
+        w.frame(vec![]);
+        assert!(w.app.st.open_note("CS 101/Recursion.md"));
+        w.frame(vec![]);
+        w.key(Key::G, Modifiers::COMMAND | Modifiers::SHIFT);
+        settle(&mut w);
+        assert!(w.shows("4 notes, 3 links"));
+
+        menu(&mut w, "Induction", "Open");
+        assert_eq!(open(&w), "CS 101/Induction.md");
+        assert_eq!(w.app.st.notes_ui.graph_visited(), Some("CS 101/Induction.md"), "marked to come back to");
+        w.key(back.0, back.1);
+        settle(&mut w);
+
+        // Showing a note in the sidebar clears a filter that hides it.
+        w.app.st.notes_ui.set_sidebar_filter("Induction");
+        w.frame(vec![]);
+        menu(&mut w, "Sort", "Show in sidebar");
+        assert_eq!(w.app.st.notes_ui.sidebar_filter(), "");
+
+        // ⌘/Ctrl+Enter opens the match for what was typed with it.
+        w.click_text("Find a note");
+        w.frame(vec![Event::Text("sor".into())]);
+        w.frame(vec![]);
+        assert!(w.shows("1 of 2"));
+        w.frame(vec![Event::Text("ting".into()), press(Key::Enter, Modifiers::COMMAND)]);
+        w.frame(vec![]);
+        assert_eq!(open(&w), "CS 101/Sorting.md");
+
+        // A match that Show leaves out isn't offered in all notes.
+        w.key(back.0, back.1);
+        w.frame(vec![]);
+        let find = w.rect(Id::new("graph_find")).center();
+        w.press(find, true);
+        w.press(find, false);
+        w.key(Key::Escape, Modifiers::NONE);
+        let f = w.app.st.notes_ui.graph_filter_mut();
+        f.kind = Kind::Notebook;
+        f.documents = false;
+        w.frame(vec![]);
+        w.press(find, true);
+        w.press(find, false);
+        w.frame(vec![Event::Text("data".into())]);
+        w.frame(vec![]);
+        assert!(w.shows("Left out"));
+        w.app.st.notes_ui.graph_filter_mut().documents = true;
+        w.frame(vec![]);
+        w.frame(vec![]);
+        assert!(w.shows("Not here"), "all notes would show it");
+
+        // The note Nearby is about goes away: all notes are shown instead.
+        let f = w.app.st.notes_ui.graph_filter_mut();
+        f.kind = Kind::Nearby;
+        f.focus = Some("CS 101/Sort.md".into());
+        w.frame(vec![]);
+        std::fs::remove_file(cs.join("Sort.md")).unwrap();
+        w.app.st.notes.scan();
+        w.frame(vec![]);
+        w.frame(vec![]);
+        assert_eq!(w.app.st.notes_ui.graph_filter_mut().kind, Kind::All);
+        assert!(!w.shows("No notes yet"));
+        w.quit();
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    /// A note dragged in the graph is let go however the drag ends (after a
+    /// rescan, or off the graph after Back with the button still down): the
+    /// graph settles and stops asking for frames, as after any change.
+    #[test]
+    fn the_graph_settles_after_a_drag_that_ends_off_the_graph() {
+        let root = std::env::temp_dir().join(format!("magnetite-graph-drag-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let notes = root.join("notes/CS 101");
+        std::fs::create_dir_all(&notes).unwrap();
+        std::fs::write(notes.join("Recursion.md"), "# Recursion\n\nProof: [[Induction]]. Cost: [[Big-O]].\n").unwrap();
+        std::fs::write(notes.join("Induction.md"), "# Induction\n").unwrap();
+        std::fs::write(notes.join("Big-O.md"), "# Big-O\n\nSee [[Recursion]].\n").unwrap();
+        let (back, forward) = if crate::shortcuts::MAC {
+            ((Key::OpenBracket, Modifiers::COMMAND), (Key::CloseBracket, Modifiers::COMMAND))
+        } else {
+            ((Key::ArrowLeft, Modifiers::ALT), (Key::ArrowRight, Modifiers::ALT))
+        };
+
+        let mut w = Window::open(&root);
+        w.frame(vec![]);
+        assert!(w.app.st.open_note("CS 101/Recursion.md"));
+        w.frame(vec![]);
+        w.key(Key::G, Modifiers::COMMAND | Modifiers::SHIFT);
+        for _ in 0..150 {
+            w.frame(vec![Event::PointerGone]);
+        }
+        assert!(!w.app.st.notes_ui.graph_moving(), "a settled graph is still");
+
+        // The notes are rescanned during a drag (as when the window loses
+        // the focus): the note stays in hand and is let go on release.
+        let drag = |w: &mut Window, from: Pos2, rescan: bool| -> Pos2 {
+            w.frame(vec![Event::PointerMoved(from)]);
+            w.press(from, true);
+            let mut to = from;
+            for k in 0..6 {
+                to += egui::vec2(-15.0, -10.0);
+                w.frame(vec![Event::PointerMoved(to)]);
+                if rescan && k == 2 {
+                    w.app.st.notes.scan();
+                }
+            }
+            assert!(w.app.st.notes_ui.graph_moving(), "the notes follow the drag");
+            to
+        };
+        let from = w.graph_label("Induction");
+        let to = drag(&mut w, from, true);
+        w.press(to, false);
+        for _ in 0..250 {
+            w.frame(vec![Event::PointerGone]);
+        }
+        assert!(!w.app.st.notes_ui.graph_moving(), "let go after a rescan");
+
+        // Back with the button still down, let go on the note, Forward.
+        let from = w.graph_label("Big-O");
+        let to = drag(&mut w, from, false);
+        w.key(back.0, back.1);
+        w.press(to, false);
+        w.frame(vec![]);
+        w.key(forward.0, forward.1);
+        for _ in 0..250 {
+            w.frame(vec![Event::PointerGone]);
+        }
+        assert!(w.shows("3 notes, 2 links"), "back on the graph");
+        assert!(!w.app.st.notes_ui.graph_moving(), "the note was let go and the graph settled");
         w.quit();
         std::fs::remove_dir_all(root).unwrap();
     }

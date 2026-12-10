@@ -1126,6 +1126,17 @@ impl LinkIndex {
         self.backlinks = back;
     }
 
+    /// Every link from one note to another, as (from, to), in no particular
+    /// order. A note's links to itself are left out.
+    pub(crate) fn note_edges(&self) -> impl Iterator<Item = (&str, &str)> + '_ {
+        self.files.iter().flat_map(|(src, f)| {
+            f.links.iter().filter_map(move |l| match &l.to {
+                To::Note(to) if **to != **src => Some((src.as_str(), &**to)),
+                _ => None,
+            })
+        })
+    }
+
     /// The notes that link to the note at `rel`, by name.
     pub(crate) fn backlinks(&self, rel: &str) -> &[String] {
         self.backlinks.get(rel).map_or(&[], Vec::as_slice)

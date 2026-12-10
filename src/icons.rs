@@ -74,6 +74,12 @@ pub enum Icon {
     Sort,
     /// A code or data file in the notes tree.
     CodeFile,
+    /// The note graph: a few dots joined by lines.
+    Graph,
+    /// Zoom out, and its pair [`Icon::Plus`].
+    Minus,
+    /// Fit everything in view: four corners.
+    Fit,
 }
 
 /// Paint `icon` centred on `center` at the standard 14-point size.
@@ -247,6 +253,26 @@ fn shapes(painter: &Painter, center: Pos2, icon: Icon, color: Color32) -> Vec<Sh
         Icon::Plus => {
             rule(&mut out, c.y, r.left() + 2.0, r.right() - 2.0);
             out.push(Shape::line_segment([pos2(c.x, r.top() + 2.0), pos2(c.x, r.bottom() - 2.0)], stroke));
+        }
+        Icon::Minus => rule(&mut out, c.y, r.left() + 2.0, r.right() - 2.0),
+        Icon::Graph => {
+            let hub = c + vec2(-0.8, 0.6);
+            let ends = [c + vec2(-5.0, -4.2), c + vec2(5.0, -3.2), c + vec2(3.4, 5.2)];
+            for end in ends {
+                out.push(Shape::line_segment([hub, end], fine));
+            }
+            out.push(Shape::line_segment([ends[1], ends[2]], fine));
+            out.push(Shape::circle_filled(hub, 2.2, color));
+            for end in ends {
+                out.push(Shape::circle_filled(end, 1.6, color));
+            }
+        }
+        Icon::Fit => {
+            let (l, t, rt, b) = (r.left() + 1.0, r.top() + 1.0, r.right() - 1.0, r.bottom() - 1.0);
+            let k = 3.6;
+            for (x, y, dx, dy) in [(l, t, 1.0, 1.0), (rt, t, -1.0, 1.0), (l, b, 1.0, -1.0), (rt, b, -1.0, -1.0)] {
+                out.push(Shape::line(vec![pos2(x + k * dx, y), pos2(x, y), pos2(x, y + k * dy)], stroke));
+            }
         }
         Icon::Close => {
             let d = 4.0;
