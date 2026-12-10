@@ -121,11 +121,13 @@ Keep new UI consistent with these shared pieces instead of styling each view by 
   renders. Settings keep each file's stamp (size and mtime, its bold siblings' too) from the
   check, with the files it drew identified by the SHA-256 of their bytes (`fonts::sha256`, std only), the bold sibling
   marked; the child is told that file, prints what it drew, and the window loads only those
-  bytes. A file is loaded only while its stamp and the bytes read match; otherwise the area
+  bytes. A check reads the files afresh, not bytes kept from before, since another file can
+  have the same size and time. A file is loaded only while its stamp and the bytes read match; otherwise the area
   falls back to its default and the file list offers **Check again**. While a choice can't be
   used, `MagnetiteApp` looks at the files every few seconds (waking a visible window for it),
-  so a file on a drive that comes back is used again (one that was away when the build read it
-  counts as away until then); one that is there but can't be read
+  so a file on a drive that comes back is used again (one that wasn't as its check found it when
+  the build read it, missing or with the bold beside it gone, counts as away until then); one
+  that is there but can't be read
   (its permissions changed, say) is offered **Check again** instead. The
   `fonts::tests::damaged_*` tests fuzz both checks. Font
   files are opened with `O_NONBLOCK` and capped at 32 MB; the chooser thread reads and checks a

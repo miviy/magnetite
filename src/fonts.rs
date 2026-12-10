@@ -613,8 +613,11 @@ pub struct Built {
     pub problems: Vec<String>,
     /// The font files among those choices.
     pub failed_files: Vec<String>,
-    /// Those that weren't there when they were read.
-    pub gone_files: Vec<String>,
+    /// Those whose files weren't as their check found them when they were
+    /// read (missing, of another size or time, or with a file beside them
+    /// gone), which a later look may find otherwise. Not those that are as
+    /// they were but can't be read or drawn.
+    pub away_files: Vec<String>,
 }
 
 /// Font definitions for `settings`. Each family starts with the chosen face
@@ -625,11 +628,11 @@ pub fn definitions(settings: &FontSettings) -> Built {
     let text = base.families.get(&FontFamily::Proportional).cloned().unwrap_or_default();
     let mono = base.families.get(&FontFamily::Monospace).cloned().unwrap_or_default();
     // Each choice is loaded once, however many areas share it.
-    let mut loaded: Vec<(String, Result<Option<Keys>, String>)> = Vec::new();
+    let mut loaded: Vec<(String, Result<Option<Keys>, Failure>)> = Vec::new();
     // What couldn't be used: the reason, what is used instead, and where.
     let mut failed: Vec<(String, String, Vec<Area>)> = Vec::new();
     let mut failed_files: Vec<String> = Vec::new();
-    let mut gone_files: Vec<String> = Vec::new();
+    let mut away_files: Vec<String> = Vec::new();
     for area in Area::ALL {
         let mut id = area.choice(settings).to_owned();
         let mut problems = Vec::new();
@@ -644,11 +647,11 @@ pub fn definitions(settings: &FontSettings) -> Built {
             };
             match result {
                 Ok(keys) => break keys,
-                Err(problem) => {
+                Err(Failure { problem, away }) => {
                     if let Some(path) = id.strip_prefix(FILE).filter(|p| !failed_files.iter().any(|f| f == p)) {
                         failed_files.push(path.to_owned());
-                        if problem.contains(GONE) {
-                            gone_files.push(path.to_owned());
+                        if away {
+                            away_files.push(path.to_owned());
                         }
                     }
                     problems.push(problem);
@@ -700,7 +703,7 @@ pub fn definitions(settings: &FontSettings) -> Built {
             format!("{problem}, so {names} {verb} {instead}.")
         })
         .collect();
-    Built { defs, problems, failed_files, gone_files }
+    Built { defs, problems, failed_files, away_files }
 }
 
 const CHANGED: &str = "it changed since it was checked; check it again under Settings > Fonts";
@@ -715,18 +718,35 @@ struct Keys {
     bold: String,
 }
 
+/// A choice that couldn't be used: why, and whether its files weren't as
+/// their check found them (see [`Built::away_files`]).
+#[derive(Clone, Debug)]
+struct Failure {
+    problem: String,
+    away: bool,
+}
+
+impl From<String> for Failure {
+    fn from(problem: String) -> Self {
+        Failure { problem, away: false }
+    }
+}
+
 /// Add the faces of choice `id` to `defs`. `Ok(None)` means egui's own
 /// fonts; `mono` is egui's code font list.
-fn load_choice(defs: &mut FontDefinitions, settings: &FontSettings, id: &str, mono: &[String]) -> Result<Option<Keys>, String> {
+fn load_choice(defs: &mut FontDefinitions, settings: &FontSettings, id: &str, mono: &[String]) -> Result<Option<Keys>, Failure> {
     let loaded = match Choice::parse(id) {
         None | Some(Choice::Preset(Preset::Builtin)) => return Ok(None),
         Some(Choice::Preset(p)) => load_preset(p)?,
         Some(Choice::File(path)) => {
             let text = path.to_string_lossy();
-            let loaded = match (stamp_with_siblings(&path), settings.checked.get(text.as_ref())) {
+            let record = settings.checked.get(text.as_ref());
+            let as_checked = |now: &Option<(String, Vec<PathBuf>)>| matches!((now, record), (Some((now, _)), Some(r)) if *now == unmarked(r));
+            let before = stamp_with_siblings(&path);
+            let loaded = match (&before, record) {
                 // Only the files that passed the check, still unchanged, and
                 // the bold the check drew.
-                (Some((now, siblings)), Some(record)) if now == unmarked(record) => marked_bold(record)
+                (Some((now, siblings)), Some(record)) if *now == unmarked(record) => marked_bold(record)
                     .map(|k| siblings.get(k).ok_or_else(|| CHANGED.to_owned()))
                     .transpose()
                     .and_then(|bold| load_file(&path, bold.map(PathBuf::as_path)))
@@ -736,7 +756,13 @@ fn load_choice(defs: &mut FontDefinitions, settings: &FontSettings, id: &str, mo
                 // Missing, or not a file: reading says which.
                 (None, _) => Err(read(&path).err().unwrap_or_else(|| CHANGED.to_owned())),
             };
-            Some(loaded.map_err(|e| format!("\u{201c}{}\u{201d} can't be used ({e})", file_label(&text)))?)
+            Some(loaded.map_err(|e| Failure {
+                problem: format!("\u{201c}{}\u{201d} can't be used ({e})", file_label(&text)),
+                // Checked, but its files didn't match the check when this
+                // began, or don't now (a file beside it that went away
+                // meanwhile isn't in the first look).
+                away: record.is_some() && (e.contains(GONE) || !as_checked(&before) || !as_checked(&stamp_with_siblings(&path))),
+            })?)
         }
     };
     Ok(match loaded {
@@ -923,6 +949,9 @@ struct Kept {
     modified: Option<SystemTime>,
     bytes: &'static [u8],
     hash: [u8; 32],
+    /// Not the file's bytes now, as far as is known: read it again. Still
+    /// counted in the budget, since nothing frees it.
+    stale: bool,
 }
 
 static KEPT: Mutex<Vec<Kept>> = Mutex::new(Vec::new());
@@ -942,8 +971,8 @@ fn read(path: &Path) -> Result<FontFile, String> {
     }
     let modified = meta.modified().ok();
     let stamp = file_stamp(&meta).unwrap_or_default();
-    let same = |k: &&Kept| k.path == path && k.len == meta.len() && k.modified == modified;
-    if let Some((bytes, hash)) = kept().iter().find(same).map(|k| (k.bytes, k.hash)) {
+    let same = |k: &Kept| k.path == path && k.len == meta.len() && k.modified == modified;
+    if let Some((bytes, hash)) = kept().iter().find(|k| same(k) && !k.stale).map(|k| (k.bytes, k.hash)) {
         return Ok(FontFile { bytes: Cow::Borrowed(bytes), faces: faces(bytes).map_err(str::to_owned)?, id: file_id(&stamp, hash) });
     }
     let mut bytes = Vec::with_capacity(usize::try_from(meta.len()).unwrap_or(0));
@@ -955,12 +984,21 @@ fn read(path: &Path) -> Result<FontFile, String> {
     let hash = sha256(&bytes);
     let id = file_id(&stamp, hash);
     let mut kept = kept();
-    // Kept by another read meanwhile, or no room: these bytes, not kept.
-    if kept.iter().any(|k| same(&k)) || kept.iter().map(|k| k.bytes.len()).sum::<usize>() + bytes.len() > KEEP_BYTES {
+    // These are the file's bytes now: any others kept for it are set
+    // aside, and the same bytes kept already (by another read meanwhile, or
+    // before a check set them aside) are used again.
+    for k in kept.iter_mut().filter(|k| k.path == path) {
+        k.stale = !(same(k) && k.hash == hash);
+    }
+    if let Some(k) = kept.iter().find(|k| k.path == path && !k.stale) {
+        return Ok(FontFile { bytes: Cow::Borrowed(k.bytes), faces, id });
+    }
+    // No room: these bytes, not kept.
+    if kept.iter().map(|k| k.bytes.len()).sum::<usize>() + bytes.len() > KEEP_BYTES {
         return Ok(FontFile { bytes: Cow::Owned(bytes), faces, id });
     }
     let bytes: &'static [u8] = Box::leak(bytes.into_boxed_slice());
-    kept.push(Kept { path: path.to_path_buf(), len: meta.len(), modified, bytes, hash });
+    kept.push(Kept { path: path.to_path_buf(), len: meta.len(), modified, bytes, hash, stale: false });
     Ok(FontFile { bytes: Cow::Borrowed(bytes), faces, id })
 }
 
@@ -1020,6 +1058,17 @@ fn sha256(bytes: &[u8]) -> [u8; 32] {
         four.copy_from_slice(&s.to_be_bytes());
     }
     out
+}
+
+/// Have the next read of each of `paths` read the file, not bytes kept from
+/// before: another file can have the same size and time.
+fn forget<'a>(paths: impl IntoIterator<Item = &'a Path>) {
+    let mut kept = kept();
+    for path in paths {
+        for k in kept.iter_mut().filter(|k| k.path == path) {
+            k.stale = true;
+        }
+    }
 }
 
 fn kept() -> std::sync::MutexGuard<'static, Vec<Kept>> {
@@ -1265,8 +1314,8 @@ pub fn apply_check(f: &mut FontSettings, purpose: Purpose, checked: Checked) -> 
 }
 
 /// Check the font file at `path`: it must load, and every character in it
-/// must draw at a sane size. Returns the record of what passed: the stamp,
-/// marking the file beside it that bold was drawn from (see [`mark`]).
+/// must draw at a sane size. Returns the record of what passed (see
+/// [`record`]). The files are read afresh, not from bytes kept earlier.
 pub fn check(path: &Path) -> Result<String, String> {
     let name = file_label(&path.to_string_lossy());
     let refuse = |e: String| format!("\u{201c}{name}\u{201d} can't be used as a font: {e}");
@@ -1275,6 +1324,7 @@ pub fn check(path: &Path) -> Result<String, String> {
     }
     let (before, siblings) = stamp_with_siblings(path)
         .ok_or_else(|| refuse(read(path).err().unwrap_or_else(|| "a file beside it that could hold its bold can't be read".into())))?;
+    forget(std::iter::once(path).chain(siblings.iter().map(PathBuf::as_path)));
     let (loaded, bold) = load_found(path, &siblings).map_err(refuse)?;
     let drawn = trial(path, bold.map(|k| siblings[k].as_path())).map_err(refuse)?;
     // What passed must be what is kept: the bytes the trial drew, from
@@ -1891,32 +1941,73 @@ mod tests {
         let built = definitions(&settings);
         assert!(built.problems.len() == 1 && built.problems[0].contains(CHANGED), "{:?}", built.problems);
         assert_eq!(built.failed_files, [text]);
+        // It is there as it was, so looking again wouldn't help.
+        assert!(built.away_files.is_empty());
         std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
     fn a_file_away_during_a_build_is_noticed_when_it_is_back() {
         let dir = temp("away");
-        let path = dir.join("Away.ttf");
+        let path = dir.join("Away-Regular.ttf");
+        let bold = dir.join("Away-Bold.ttf");
         std::fs::write(&path, builtin("Hack")).unwrap();
+        std::fs::write(&bold, builtin("Hack")).unwrap();
         let text = path.to_string_lossy().into_owned();
         let mut settings = FontSettings { per_area: true, ..Default::default() };
         add_file(&mut settings, &path, check(&path).unwrap(), Some(Area::Code)).unwrap();
+        assert_eq!(marked_bold(&settings.checked[&text]), Some(0), "its bold is drawn from the file beside it");
         assert_eq!(usable_files(&settings, &[]), [true]);
 
-        // Away while fonts are built, as on a drive that was unplugged.
+        // The file, or the bold beside it, away while fonts are built, as on
+        // a drive that was unplugged, and back before what was used is noted.
         let hidden = dir.join("hidden");
-        std::fs::rename(&path, &hidden).unwrap();
+        for away in [&path, &bold] {
+            std::fs::rename(away, &hidden).unwrap();
+            let built = definitions(&settings);
+            assert_eq!(built.away_files, std::slice::from_ref(&text), "{away:?}");
+            std::fs::rename(&hidden, away).unwrap();
+            let applied = usable_files(&settings, &built.away_files);
+            assert_eq!(applied, [false]);
+            // The next look differs from what was applied, so fonts are
+            // built again.
+            assert_ne!(usable_files(&settings, &[]), applied);
+            let built = definitions(&settings);
+            assert!(built.problems.is_empty() && built.away_files.is_empty(), "{:?}", built.problems);
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_check_reads_the_file_again() {
+        // Bytes kept from an earlier read, and another file put in its
+        // place with the same size and time: the check draws and names the
+        // file there now, and that is what is loaded.
+        let dir = temp("fresh");
+        let path = dir.join("Fresh.ttf");
+        let hack = builtin("Hack");
+        std::fs::write(&path, hack).unwrap();
+        let first = check(&path).unwrap();
+        assert!(first.ends_with(&file_id("", sha256(hack))));
+        let when = std::fs::metadata(&path).unwrap().modified().unwrap();
+        let mut other = hack.to_vec();
+        // `head`'s checksum adjustment, which nothing reads.
+        let head = table(&other, b"head");
+        other[head + 8] ^= 1;
+        std::fs::write(&path, &other).unwrap();
+        std::fs::File::options().write(true).open(&path).unwrap().set_modified(when).unwrap();
+        assert_eq!(stamp(&path).unwrap(), unmarked(&first), "same size and time");
+
+        let second = check(&path).unwrap();
+        assert_eq!(second, file_id(&unmarked(&first), sha256(&other)));
+        let mut settings = FontSettings { per_area: true, ..Default::default() };
+        add_file(&mut settings, &path, second, Some(Area::Code)).unwrap();
         let built = definitions(&settings);
-        assert_eq!(built.gone_files, std::slice::from_ref(&text));
-        let applied = usable_files(&settings, &built.gone_files);
-        assert_eq!(applied, [false]);
-        // Back as it was before anyone looked again: the next look differs
-        // from what was applied, so fonts are built again.
-        std::fs::rename(&hidden, &path).unwrap();
-        assert_ne!(usable_files(&settings, &[]), applied);
-        let built = definitions(&settings);
-        assert!(built.problems.is_empty() && built.gone_files.is_empty(), "{:?}", built.problems);
+        assert!(built.problems.is_empty(), "{:?}", built.problems);
+        // Checked again unchanged, the bytes kept are used again.
+        let before = kept().iter().filter(|k| k.path == path).count();
+        check(&path).unwrap();
+        assert_eq!(kept().iter().filter(|k| k.path == path).count(), before);
         std::fs::remove_dir_all(dir).unwrap();
     }
 
