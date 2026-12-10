@@ -2706,6 +2706,20 @@ mod entry_tests {
         let open = w.app.st.open_note.as_ref().unwrap();
         assert!(open.text.is_empty(), "{:?}", open.text);
 
+        // Text still being composed with an input method isn't in the note:
+        // printing waits for it, then gives up and says so.
+        let composing = Event::Ime(egui::ImeEvent::Preedit { text: "に".into(), active_range_chars: None });
+        w.frame(vec![composing, press(Key::P, Modifiers::COMMAND)]);
+        for _ in 0..40 {
+            w.frame(vec![]);
+        }
+        assert!(crate::notes::print::PRINTED.take().is_empty());
+        assert!(w.app.st.notes_ui.request_print.is_none());
+        assert!(w.app.st.toasts.iter().any(|t| t.text.contains("finish what you")));
+        // The composition is dropped: the note stays as it was.
+        w.frame(vec![Event::Ime(egui::ImeEvent::Preedit { text: String::new(), active_range_chars: None })]);
+        w.frame(vec![]);
+
         // Version history waits for the print the same way.
         w.frame(vec![Event::Text("Second".into())]);
         w.frame(vec![]);

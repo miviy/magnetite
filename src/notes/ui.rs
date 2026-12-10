@@ -517,6 +517,11 @@ fn leave(ui: &egui::Ui, st: &mut AppState, editing: bool) {
             });
             return;
         }
+        // Still composing. Going elsewhere ends the composition, but the
+        // page would be printed without it.
+        if nui.request_print.take().is_some() {
+            st.toast_err("Didn\u{2019}t print: finish what you\u{2019}re typing, then try again.");
+        }
     }
     st.notes_ui.leave_waits = 0;
     st.notes_ui.leave_queued = None;
