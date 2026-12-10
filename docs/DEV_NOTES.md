@@ -256,7 +256,8 @@ frame, which starts what was asked and takes in results. Nothing touches the net
   `close` has run (process exiting), after Cancel, or when the installed copy's identity changed
   since the download began (another window's update), and records the restart. An error at any
   step leaves the installed copy alone and removes the staging folder, except when the previous
-  version couldn't be put back: that folder loses its marker, is kept, and the message names it.
+  version couldn't be put back: that folder loses its marker, is kept, and the message names it
+  (and no sweep runs while nothing is at the install path, in case removing the marker failed).
 * **Restart:** `Event::Installed` sends `ViewportCommand::Close`, so `guard_close` saves as for
   any quit (a failed save keeps the window, and the page offers Restart now). After
   `run_native` returns, `main` drops the data folder lock and `restart_if_installed` (via

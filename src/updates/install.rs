@@ -135,7 +135,13 @@ impl Target {
     /// A new, private staging folder beside the target.
     pub(super) fn stage(&self) -> Result<Stage, String> {
         let folder = self.folder()?;
-        remove_stale_stages(folder);
+        // After a swap that failed halfway, a staging folder can hold the
+        // only copy of the previous version while nothing is at `path`.
+        // Its marker is removed then, but that can fail too: sweep only
+        // while the installed copy is in place.
+        if fs::symlink_metadata(&self.path).is_ok() {
+            remove_stale_stages(folder);
+        }
         let unwritable = |e: std::io::Error| {
             if matches!(e.kind(), std::io::ErrorKind::PermissionDenied | std::io::ErrorKind::ReadOnlyFilesystem) {
                 format!(
@@ -327,7 +333,8 @@ impl Stage {
     }
 
     /// Keep this folder from every cleanup: it holds the only copy of the
-    /// previous version.
+    /// previous version. If the marker can't be removed, the sweep still
+    /// passes it by while nothing is installed (`Target::stage`).
     #[cfg(any(target_os = "macos", windows))]
     fn keep_for_recovery(&mut self) {
         self.keep = true;
@@ -662,6 +669,25 @@ mod tests {
         remove_stale_stages(&dir);
         assert!(fresh.exists() && mine.exists() && unmarked.exists() && other_name.exists());
         assert!(!old.exists(), "an old staging folder is removed");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn nothing_is_swept_while_the_installed_copy_is_missing() {
+        let dir = Temp::new("stranded");
+        // A failed swap's folder whose marker couldn't be removed.
+        let stranded = dir.join(format!("{STAGE_PREFIX}5-5"));
+        fs::create_dir(&stranded).unwrap();
+        fs::write(stranded.join(MARKER), "").unwrap();
+        fs::write(stranded.join("previous.exe"), "the only copy").unwrap();
+        File::open(&stranded).unwrap().set_modified(SystemTime::now() - 2 * STALE).unwrap();
+        let target = Target::at(dir.join("magnetite"));
+        drop(target.stage().unwrap());
+        assert!(stranded.join("previous.exe").exists());
+        // Once a copy is back in place, the old folder goes.
+        fs::write(dir.join("magnetite"), "put back").unwrap();
+        drop(target.stage().unwrap());
+        assert!(!stranded.exists());
     }
 
     #[cfg(unix)]
