@@ -721,6 +721,11 @@ pub struct Settings {
     /// Keyboard shortcuts that differ from the defaults: action id → key names
     /// (see `shortcuts`). An empty list turns an action's shortcut off.
     pub shortcuts: std::collections::BTreeMap<String, Vec<String>>,
+    /// Ask GitHub for a new version once per local day while the window is
+    /// open (`updates`). Off unless chosen.
+    pub check_for_updates: bool,
+    /// The day of the last automatic check.
+    pub update_checked_on: Option<NaiveDate>,
 }
 
 impl Settings {
@@ -796,6 +801,8 @@ impl Default for Settings {
             note_format: crate::notes::format::Kind::Markdown.id().to_owned(),
             markdown_in_text: false,
             shortcuts: Default::default(),
+            check_for_updates: false,
+            update_checked_on: None,
         }
     }
 }

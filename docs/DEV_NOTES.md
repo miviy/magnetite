@@ -16,6 +16,7 @@ Magnetite is a memory-frugal productivity app in Rust built on **eframe/egui 0.3
   and `objc2-app-kit` connect the Quit menu item to the window’s save-on-close handling and show the print
   panel; `objc2-foundation` (already built as part of `objc2-app-kit`) is named for its types. On
   Windows, `windows-sys` (already built for eframe) makes the print folders private to the user.
+  `minisign-verify` (no dependencies of its own) checks update signatures.
 * **Correctness first.** No panics on user data: no `unwrap()` on anything derived from user input
   or files, careful char vs byte indexing (text is UTF-8; egui cursors are *char* indices).
 * Polished UX: consistent spacing, hover tooltips, keyboard support, empty states.
@@ -227,6 +228,49 @@ call runs.
 * `server::serve` runs calls one at a time while a thread reads stdin, so a
   `notifications/cancelled` drops a call still in the queue and keeps back the answer of the one
   running. A call that has started always finishes; a change is never stopped halfway.
+
+## Updates (`updates.rs`, `updates/install.rs`)
+
+Settings > Updates, the palette's "Check for updates" and the opt-in daily check
+(`settings.check_for_updates`, once per local `update_checked_on` day while the window is open; a
+failed daily check is silent and keeps a release found earlier) drive `st.updater`
+(`updates::Updater`). Work runs on one helper thread; `MagnetiteApp::updates` calls `tick` every
+frame, which starts what was asked and takes in results. Nothing touches the network until asked.
+
+* **Releases** come from `.github/workflows/release.yml` on a `v*` tag: one file per platform
+  (`updates::asset`; a tarred `.app` on macOS, the bare program elsewhere) plus `<file>.minisig`.
+  The trusted comment is exactly `magnetite <version> <file> <bytes>`. Only the publish job sees
+  the `MINISIGN_SECRET_KEY` secret; it verifies each signature against `packaging/update-key.pub`.
+* **Check:** `curl` (HTTPS only, `-q`, limits; `feeds::system_tool`) fetches
+  `releases/latest/download/<file>.minisig` and reads the version from its comment, for display
+  only. No GitHub API, no JSON.
+* **Install:** the signature is fetched again from the tagged release and must describe the same
+  release. The file streams through `copy_verified` (64 KB buffer, exact size, prehashed Ed25519
+  or SLH-DSA via `minisign-verify`'s stream verifier) into a staging folder beside the app
+  (`.magnetite-update-<pid>-<n>`, private to the user: 0700 on Unix, a protected user-only access
+  list on Windows via `notes::print::new_private_dir`; it holds a `.magnetite-stage` marker naming the
+  program it updates; only marked folders with that exact name are swept, and only while the
+  program they name is in place). On Windows the installed program then
+  gets the old program's access list back (`Access`, read before the old program is moved aside), so others who ran it still can. Only a file that passed is unpacked (macOS:
+  `/usr/bin/tar`), its program must print `magnetite <version>` for `--version` (time-limited,
+  output read on the side), then one rename puts it in place (`renamex_np(RENAME_SWAP)` on macOS,
+  falling back to two renames that undo; `rename` on Linux; move aside and rename back on failure
+  on Windows). The renames run under the `install::COMMIT` lock, which also refuses a swap once
+  `close` has run (process exiting), after Cancel, or when the installed copy's identity changed
+  since the download began (another window's update), and records the restart. An error at any
+  step leaves the installed copy alone and removes the staging folder, except when the previous
+  version couldn't be put back: that folder loses its marker, is kept, and the message names it
+  (if removing the marker fails, the sweep still skips it while its program is missing).
+* **Restart:** `Event::Installed` sends `ViewportCommand::Close`, so `guard_close` saves as for
+  any quit (a failed save keeps the window, and the page offers Restart now). After
+  `run_native` returns, `main` drops the data folder lock and `restart_if_installed` (via
+  `install::close`, so a swap finishing while the window closed still restarts) starts the
+  new version (`open -n` on macOS) with the same arguments plus `--finish-update <staging
+  folder>`. The new process removes that folder (it holds the old copy; on Windows only once the
+  old process exits) and shows "Updated to Magnetite X".
+* macOS: running from App Translocation or outside a `.app` is refused with a message. Releases
+  are ad-hoc signed, not notarized; files written by the updater carry no quarantine, so
+  Gatekeeper only asks on the first, browser-downloaded copy.
 
 ## egui 0.35 API facts (differs from older egui!)
 

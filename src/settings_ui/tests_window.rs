@@ -170,6 +170,7 @@ fn settings_tabs_are_reachable_and_browsing_keeps_preferences_clean() {
             ("Notes", "Formatting toolbar"),
             ("Focus", "Focus session"),
             ("Shortcuts", "Search and commands"),
+            ("Updates", env!("CARGO_PKG_VERSION")),
             ("Advanced", "Saving and storage"),
         ] {
             window.click_label(tab);
@@ -186,7 +187,6 @@ fn settings_tabs_are_reachable_and_browsing_keeps_preferences_clean() {
         window.scroll_to(archive);
         window.click_label(archive);
         assert!(archive_is_loaded(&window));
-        window.scroll_to("About");
         window.click_label("General");
         window.position("Theme");
         assert!(!archive_is_loaded(&window));

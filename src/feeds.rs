@@ -112,7 +112,7 @@ pub fn poll<T>(rx: &Receiver<T>) -> Option<Option<T>> {
 
 /// A system program by its fixed path (so nothing earlier on PATH can stand
 /// in for it), falling back to a PATH lookup of `name`.
-fn system_tool(unix_path: &str, windows_system32: &str, name: &str) -> Command {
+pub(crate) fn system_tool(unix_path: &str, windows_system32: &str, name: &str) -> Command {
     if cfg!(windows) {
         let system = std::env::var_os("SystemRoot").map(|r| PathBuf::from(r).join("System32").join(windows_system32));
         return Command::new(system.filter(|p| p.is_file()).unwrap_or_else(|| PathBuf::from(name)));
