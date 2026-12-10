@@ -8,8 +8,8 @@
 //! browser, which shows its print dialog at once.
 //!
 //! Nothing stays running: the panel belongs to AppKit, the browser to the
-//! system. The browser's copy of the page is a private temporary file that the
-//! next print removes once it is an hour old.
+//! system. The browser's copy of the page is a private temporary file that a
+//! later print removes once it is an hour old.
 
 use std::fs;
 use std::io::{self, Read, Write};
@@ -72,14 +72,15 @@ pub(crate) fn print_open_note(st: &mut AppState) {
     let format = note.format().editing(st.settings.markdown_in_text);
     let title = format::label(&note.rel).to_owned();
     let root = st.notes.root.clone();
-    let result = if cfg!(target_os = "macos") {
-        print_natively(&page(&note.text, &note.rel, format, &root, Medium::TextView), &title)
-            .or_else(|_| print_in_browser(&page(&note.text, &note.rel, format, &root, Medium::Browser)))
-    } else {
-        print_in_browser(&page(&note.text, &note.rel, format, &root, Medium::Browser))
-    };
-    if let Err(e) = result {
-        st.toast_err(e);
+    let native = cfg!(target_os = "macos")
+        && print_natively(&page(&note.text, &note.rel, format, &root, Medium::TextView), &title).is_ok();
+    if native {
+        return;
+    }
+    match write_page(&std::env::temp_dir(), &page(&note.text, &note.rel, format, &root, Medium::Browser)) {
+        // The opener is watched: if it can't open the page, a message says so.
+        Ok(path) => super::ui::spawn_helper(st, super::ui::open_command(&path), "the page to print"),
+        Err(e) => st.toast_err(format!("Could not prepare the page to print: {e}")),
     }
 }
 
@@ -115,7 +116,10 @@ pub(crate) fn page(text: &str, rel: &str, format: Format, root: &Path, medium: M
             content.push_str("<p class=\"file\">");
             content.push_str(&html::escape(label));
             content.push_str(&format!("</p>\n<pre class=\"{class}\">"));
-            content.push_str(&html::escape(text.trim_end()));
+            // Every space and blank line as written; a last line break would
+            // only end the last line.
+            let body = text.strip_suffix('\n').map_or(text, |t| t.strip_suffix('\r').unwrap_or(t));
+            content.push_str(&html::escape(body));
             content.push_str("</pre>\n");
         }
     }
@@ -149,26 +153,40 @@ fn starts_with_heading(text: &str) -> bool {
 /// The `<img>` for an image embed of the note: its file inside the page as a
 /// data URL, sized to fit the page. `None` (its alt text is shown instead)
 /// for web images, missing or unreadable files, kinds of file a page can't
-/// show and files too large to embed.
+/// show, files too large to embed and, for AppKit, pictures whose size can't
+/// be read.
 fn picture(source: &str, alt: &str, dest: &str, root: &Path, rel: &str, medium: Medium, budget: &mut usize) -> Option<String> {
     let embed = view::embed_in(source, alt, dest, root, rel)?;
     let file = embed.file.as_deref()?;
     let mime = image_type(file)?;
+    let meta = fs::metadata(file).ok()?;
     // A special file (a pipe or a device) could block or never end.
-    if !fs::metadata(file).ok()?.is_file() {
+    if !meta.is_file() {
         return None;
     }
-    let mut bytes = Vec::new();
-    fs::File::open(file).ok()?.take(MAX_IMAGE_BYTES + 1).read_to_end(&mut bytes).ok()?;
-    if bytes.len() as u64 > MAX_IMAGE_BYTES || bytes.len() > *budget {
+    // Too big for what the page has left: not even read.
+    let limit = MAX_IMAGE_BYTES.min(*budget as u64);
+    if meta.len() > limit {
+        return None;
+    }
+    let mut bytes = Vec::with_capacity(meta.len() as usize);
+    // Bounded, in case the file grew since.
+    fs::File::open(file).ok()?.take(limit + 1).read_to_end(&mut bytes).ok()?;
+    if bytes.len() as u64 > limit {
+        return None;
+    }
+    let natural = if mime == "image/svg+xml" {
+        svg_size(&bytes)
+    } else {
+        image::ImageReader::new(io::Cursor::new(&bytes)).with_guessed_format().ok().and_then(|r| r.into_dimensions().ok())
+    };
+    let room = medium.picture_box();
+    let size = natural.and_then(|(w, h)| fit(w, h, embed.width, room));
+    // AppKit would draw a picture of unknown size at whatever size it has.
+    if size.is_none() && medium == Medium::TextView {
         return None;
     }
     *budget -= bytes.len();
-    let natural = image::ImageReader::new(io::Cursor::new(&bytes))
-        .with_guessed_format()
-        .ok()
-        .and_then(|r| r.into_dimensions().ok());
-    let size = natural.and_then(|(w, h)| fit(w, h, embed.width, medium.picture_box()));
     let (alt, _) = super::images::links::split_alt(alt);
     let mut img = String::with_capacity(bytes.len() * 4 / 3 + 128);
     img.push_str("<img src=\"data:");
@@ -178,11 +196,56 @@ fn picture(source: &str, alt: &str, dest: &str, root: &Path, rel: &str, medium: 
     img.push_str("\" alt=\"");
     img.push_str(&html::escape(alt.trim()));
     img.push('"');
-    if let Some((w, h)) = size {
-        img.push_str(&format!(" width=\"{w}\" height=\"{h}\""));
+    match size {
+        Some((w, h)) => img.push_str(&format!(" width=\"{w}\" height=\"{h}\"")),
+        // A browser keeps the picture's shape inside both limits.
+        None => {
+            let width = embed.width.filter(|x| x.is_finite() && *x >= 1.0).map_or(room.0, |x| x.min(room.0));
+            img.push_str(&format!(" style=\"max-width:{width:.0}px;max-height:{:.0}px\"", room.1));
+        }
     }
     img.push('>');
     Some(img)
+}
+
+/// The size an SVG file gives itself: its `width` and `height` (plain
+/// numbers or pixels), else its `viewBox`. `None` for other units, such as
+/// percentages, and for a file it can't read.
+fn svg_size(bytes: &[u8]) -> Option<(u32, u32)> {
+    // The root element comes first, after a short prologue at most.
+    let head = String::from_utf8_lossy(&bytes[..bytes.len().min(8 * 1024)]);
+    let start = head.find("<svg")?;
+    let tag = &head[start..start + head[start..].find('>')?];
+    let attr = |name: &str| -> Option<&str> {
+        let mut rest = tag;
+        loop {
+            let at = rest.find(name)?;
+            let before = rest[..at].chars().next_back();
+            rest = &rest[at + name.len()..];
+            let after = rest.trim_start();
+            if before.is_some_and(char::is_whitespace) && after.starts_with('=') {
+                let value = after[1..].trim_start();
+                let quote = value.chars().next().filter(|c| *c == '"' || *c == '\'')?;
+                let value = &value[1..];
+                return Some(&value[..value.find(quote)?]);
+            }
+        }
+    };
+    let length = |v: &str| -> Option<f32> {
+        let v = v.trim();
+        v.strip_suffix("px").unwrap_or(v).trim().parse::<f32>().ok().filter(|x| x.is_finite() && *x >= 1.0)
+    };
+    let (w, h) = match (attr("width").and_then(length), attr("height").and_then(length)) {
+        (Some(w), Some(h)) => (w, h),
+        _ => {
+            let view: Vec<f32> = attr("viewBox")?.split([' ', ',']).filter(|s| !s.is_empty()).filter_map(|s| s.parse().ok()).collect();
+            match view[..] {
+                [_, _, w, h] if w.is_finite() && h.is_finite() && w >= 1.0 && h >= 1.0 => (w, h),
+                _ => return None,
+            }
+        }
+    };
+    Some((w.min(1e6).round() as u32, h.min(1e6).round() as u32))
 }
 
 /// The size a `w`×`h` picture prints at: never enlarged, no wider than the
@@ -230,20 +293,18 @@ fn base64(bytes: &[u8], out: &mut String) {
     }
 }
 
-/// Open `html` in the default browser, which prints it.
-fn print_in_browser(html: &str) -> Result<(), String> {
-    let path = write_page(&std::env::temp_dir(), html).map_err(|e| format!("Could not prepare the page to print: {e}"))?;
-    crate::reminders::open_in_file_manager(&path).map_err(|e| format!("Could not open the page to print: {e}"))
-}
-
 /// Write the page into a new folder of `temp` that only this user can read,
-/// after removing pages from earlier prints that are over an hour old.
+/// after removing pages from earlier prints that are over an hour old. If
+/// the page can't be written whole, nothing of it stays.
 fn write_page(temp: &Path, html: &str) -> io::Result<PathBuf> {
     remove_old_pages(temp, KEEP_PAGES);
     let dir = private_dir(temp)?;
     let path = dir.join("page.html");
-    let mut file = fs::OpenOptions::new().write(true).create_new(true).open(&path)?;
-    file.write_all(html.as_bytes())?;
+    let written = fs::OpenOptions::new().write(true).create_new(true).open(&path).and_then(|mut file| file.write_all(html.as_bytes()));
+    if let Err(e) = written {
+        let _ = fs::remove_dir_all(&dir);
+        return Err(e);
+    }
     Ok(path)
 }
 
@@ -269,20 +330,47 @@ fn private_dir(temp: &Path) -> io::Result<PathBuf> {
     Err(io::Error::new(io::ErrorKind::AlreadyExists, "no free name for a temporary folder"))
 }
 
-/// Remove the folders of pages printed more than `age` ago (best effort).
+/// Remove the folders of pages printed more than `age` ago (best effort):
+/// only folders named the way [`private_dir`] names them and, on Unix, that
+/// this user owns and only this user can open.
 fn remove_old_pages(temp: &Path, age: Duration) {
     let Ok(entries) = fs::read_dir(temp) else { return };
     for entry in entries.flatten() {
-        if !entry.file_name().to_str().is_some_and(|n| n.starts_with(TEMP_PREFIX)) {
+        if !entry.file_name().to_str().is_some_and(is_page_folder_name) {
             continue;
         }
         // The entry itself, not where a link would lead.
         let Ok(meta) = entry.metadata() else { continue };
         let old = meta.modified().ok().and_then(|m| m.elapsed().ok()).is_some_and(|e| e >= age);
-        if meta.is_dir() && old {
+        if meta.is_dir() && old && made_by_this_user(&meta) {
             let _ = fs::remove_dir_all(entry.path());
         }
     }
+}
+
+/// `magnetite-print-` followed by a process id, a hexadecimal time and an
+/// attempt number, as [`private_dir`] names its folders.
+fn is_page_folder_name(name: &str) -> bool {
+    let Some(rest) = name.strip_prefix(TEMP_PREFIX) else { return false };
+    let parts: Vec<&str> = rest.split('-').collect();
+    matches!(parts[..], [pid, stamp, attempt]
+        if !pid.is_empty() && pid.bytes().all(|b| b.is_ascii_digit())
+            && !stamp.is_empty() && stamp.bytes().all(|b| b.is_ascii_hexdigit())
+            && !attempt.is_empty() && attempt.bytes().all(|b| b.is_ascii_digit()))
+}
+
+#[cfg(unix)]
+fn made_by_this_user(meta: &fs::Metadata) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    // SAFETY: geteuid has no preconditions and cannot fail.
+    let me = unsafe { libc::geteuid() };
+    meta.uid() == me && meta.mode() & 0o777 == 0o700
+}
+
+/// The temporary folder is the user's own here.
+#[cfg(not(unix))]
+fn made_by_this_user(_meta: &fs::Metadata) -> bool {
+    true
 }
 
 /// The look of the printed page. `{u}` is the [`Medium`]'s unit, `{body}`
@@ -405,9 +493,10 @@ mod tests {
     #[test]
     fn code_and_plain_text_print_exactly_as_written() {
         let root = Path::new("/nowhere");
-        let code = page("fn main() {\n    if a < b && c { }\n}\n\n", "src/main.rs", Format::of("main.rs").unwrap(), root, Medium::Browser);
+        let code = page("fn main() {\n    if a < b && c { }  \n}\n\n", "src/main.rs", Format::of("main.rs").unwrap(), root, Medium::Browser);
         assert!(code.contains("<p class=\"file\">main.rs</p>"), "{code}");
-        assert!(code.contains("<pre class=\"code\">fn main() {\n    if a &lt; b &amp;&amp; c { }\n}</pre>"), "{code}");
+        // Trailing spaces and the blank line at the end are kept.
+        assert!(code.contains("<pre class=\"code\">fn main() {\n    if a &lt; b &amp;&amp; c { }  \n}\n</pre>"), "{code}");
         let text = page("# not a heading here", "List.txt", Format::Text, root, Medium::Browser);
         assert!(text.contains("<pre class=\"text\"># not a heading here</pre>"));
         assert!(text.contains("<title>List.txt</title>"));
@@ -440,6 +529,29 @@ mod tests {
     }
 
     #[test]
+    fn svg_pictures_are_sized_from_their_own_attributes() {
+        assert_eq!(svg_size(br#"<?xml version="1.0"?><svg xmlns="http://www.w3.org/2000/svg" width="300px" height='150'>"#), Some((300, 150)));
+        // Other units fall back to the view box; a stroke width is not a width.
+        assert_eq!(svg_size(br#"<svg stroke-width="3" width="100%" viewBox="0 0 40.4 20">"#), Some((40, 20)));
+        assert_eq!(svg_size(br#"<svg width="10em">"#), None);
+        assert_eq!(svg_size(b"not a picture"), None);
+
+        let root = tmp("svg");
+        fs::create_dir_all(root.join("a")).unwrap();
+        fs::write(root.join("a/big.svg"), br#"<svg xmlns="http://www.w3.org/2000/svg" width="3000" height="6000"></svg>"#).unwrap();
+        fs::write(root.join("a/loose.svg"), br#"<svg xmlns="http://www.w3.org/2000/svg"></svg>"#).unwrap();
+        let text = "# Shapes\n![Big](big.svg)\n![Loose|200](loose.svg)\n";
+        let mac = page(text, "a/Shapes.md", Format::Markdown, &root, Medium::TextView);
+        // Fitted to the page: 560 tall at most.
+        assert!(mac.contains("alt=\"Big\" width=\"280\" height=\"560\""), "{mac}");
+        // AppKit can't be given a size for it: its name prints instead.
+        assert!(mac.contains("<span class=\"image\">[Loose]</span>"), "{mac}");
+        let browser = page(text, "a/Shapes.md", Format::Markdown, &root, Medium::Browser);
+        assert!(browser.contains("alt=\"Loose\" style=\"max-width:200px;max-height:760px\""), "{browser}");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
     fn a_page_for_the_browser_goes_in_a_new_private_folder_and_old_ones_go() {
         let temp = tmp("pages");
         let first = write_page(&temp, "<p>one</p>").unwrap();
@@ -452,11 +564,19 @@ mod tests {
             let mode = fs::metadata(second.parent().unwrap()).unwrap().permissions().mode();
             assert_eq!(mode & 0o077, 0, "only the user can read the folder");
         }
-        // Folders from prints an hour old are removed; other files stay.
+        // Folders from prints an hour old are removed; anything else stays,
+        // even a folder whose name starts the same way.
         fs::write(temp.join("unrelated.txt"), b"x").unwrap();
+        fs::create_dir_all(temp.join("magnetite-print-archive/keep")).unwrap();
+        fs::write(temp.join("magnetite-print-archive/keep/note.txt"), b"x").unwrap();
         remove_old_pages(&temp, Duration::ZERO);
         assert!(!first.exists() && !second.exists());
         assert!(temp.join("unrelated.txt").exists());
+        assert!(temp.join("magnetite-print-archive/keep/note.txt").exists());
+        assert!(is_page_folder_name("magnetite-print-123-18efcef2256e22d4-0"));
+        for name in ["magnetite-print-", "magnetite-print-1-2", "magnetite-print-1-zz-0", "magnetite-print-1-a-0-x", "other-1-a-0"] {
+            assert!(!is_page_folder_name(name), "{name}");
+        }
         let _ = fs::remove_dir_all(&temp);
     }
 }

@@ -198,6 +198,8 @@ pub struct NotesUi {
     pub request_history: bool,
     /// Set by the graph shortcut and the palette: show the note graph.
     pub request_graph: bool,
+    /// Set by the print shortcut: print the open note.
+    pub request_print: bool,
     /// Back (true) and Forward (false) presses from the shortcuts, in order.
     pub request_nav: Vec<bool>,
     /// Frames `request_nav` and `request_graph` have waited for the editor
@@ -276,6 +278,7 @@ impl Default for NotesUi {
             request_new_note: false,
             request_history: false,
             request_graph: false,
+            request_print: false,
             request_nav: Vec::new(),
             leave_waits: 0,
             leave_queued: None,
@@ -476,12 +479,12 @@ pub fn central(ui: &mut egui::Ui, st: &mut AppState) {
 /// to end, or for queued input that stopped going down.
 const LEAVE_WAIT_FRAMES: u16 = 30;
 
-/// Back, Forward and the graph, once the note page has been drawn: what was
-/// typed before their keys (in the same frame, or waiting behind a command)
-/// is then in the note that is saved and left.
+/// Print, Back, Forward and the graph, once the note page has been drawn:
+/// what was typed before their keys (in the same frame, or waiting behind a
+/// command) is then in the note that is printed, or saved and left.
 fn leave(ui: &egui::Ui, st: &mut AppState, editing: bool) {
     let nui = &st.notes_ui;
-    if nui.request_nav.is_empty() && !nui.request_graph {
+    if nui.request_nav.is_empty() && !nui.request_graph && !nui.request_print {
         return;
     }
     ui.ctx().request_repaint();
@@ -502,14 +505,24 @@ fn leave(ui: &egui::Ui, st: &mut AppState, editing: bool) {
         nui.leave_queued = None;
         if queued > 0 {
             // It stopped: stay rather than lose what was typed.
+            let leaving = !nui.request_nav.is_empty() || nui.request_graph;
             nui.request_nav.clear();
             nui.request_graph = false;
-            st.toast_err("Stayed on this note: what you typed is still being written. Try again.");
+            nui.request_print = false;
+            st.toast_err(if leaving {
+                "Stayed on this note: what you typed is still being written. Try again."
+            } else {
+                "Didn\u{2019}t print: what you typed is still being written. Try again."
+            });
             return;
         }
     }
     st.notes_ui.leave_waits = 0;
     st.notes_ui.leave_queued = None;
+    // The note the keys were pressed in, before going anywhere else.
+    if std::mem::take(&mut st.notes_ui.request_print) {
+        super::print::print_open_note(st);
+    }
     if std::mem::take(&mut st.notes_ui.request_graph) {
         graph::show(st);
     }
@@ -2902,7 +2915,7 @@ fn jump_to_anchor(st: &mut AppState, anchor: &str) {
 // External helpers (file manager / default app)
 // ---------------------------------------------------------------------------
 
-fn spawn_helper(st: &mut AppState, mut cmd: Command, what: &str) {
+pub(super) fn spawn_helper(st: &mut AppState, mut cmd: Command, what: &str) {
     match cmd.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn() {
         Ok(child) => st.notes_ui.children.push((child, what.to_owned())),
         Err(e) => st.toast_err(format!("Could not open {what}: {e}")),
@@ -2934,21 +2947,21 @@ fn reveal_command(path: &Path) -> Command {
 
 /// Open `path` (file or folder) with the default application.
 #[cfg(target_os = "macos")]
-fn open_command(path: &Path) -> Command {
+pub(super) fn open_command(path: &Path) -> Command {
     let mut c = Command::new("open");
     c.arg(path);
     c
 }
 
 #[cfg(windows)]
-fn open_command(path: &Path) -> Command {
+pub(super) fn open_command(path: &Path) -> Command {
     let mut c = Command::new("explorer");
     c.arg(path);
     c
 }
 
 #[cfg(not(any(target_os = "macos", windows)))]
-fn open_command(path: &Path) -> Command {
+pub(super) fn open_command(path: &Path) -> Command {
     let mut c = Command::new("xdg-open");
     c.arg(path);
     c

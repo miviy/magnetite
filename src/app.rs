@@ -273,7 +273,8 @@ impl MagnetiteApp {
                     st.notes_ui.request_history = true;
                 }
             }
-            Action::PrintNote => crate::notes::print::print_open_note(st),
+            // After the editor has taken what was typed before the keys.
+            Action::PrintNote => st.notes_ui.request_print = true,
             Action::Graph => {
                 st.section = Section::Notes;
                 st.notes_ui.request_graph = true;

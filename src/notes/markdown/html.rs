@@ -3,7 +3,10 @@
 //! the printed page shows what the reading view shows. Every character of the
 //! note is escaped: nothing in a note becomes markup or script.
 
-use super::reading::{separator_row, table_cells, unescape};
+use std::borrow::Cow;
+use std::collections::VecDeque;
+
+use super::reading::{decode_pipes, separator_row, table_cells, unescape};
 use super::{classify, fenced_line, inline, Block, Fence, Ink, List, Span, Structure};
 
 /// Text with `&`, `<`, `>` and quotes escaped for HTML text and attributes.
@@ -31,7 +34,7 @@ fn escape_into(out: &mut String, s: &str) {
 /// How far a list item's text sits right of where its mark starts, in ems,
 /// at the least: wrapped lines line up under the text, and a nested item's
 /// mark under its parent's text. Items numbered 10 and up get more room
-/// (see [`hang_for`]). The macOS printer takes a paragraph indented at least
+/// (see [`list_hangs`]). The macOS printer takes a paragraph indented at least
 /// this far for a list item.
 pub(crate) const ITEM_HANG_EM: f32 = 1.6;
 /// Nesting deeper than this is shown at this depth.
@@ -41,8 +44,6 @@ const MAX_DEPTH: usize = 6;
 struct Open {
     /// Its indent in the note.
     indent: usize,
-    /// The hang its siblings share.
-    hang: f32,
     /// Where its text starts, in ems from the page edge.
     edge: f32,
 }
@@ -61,6 +62,8 @@ pub(crate) fn body(text: &str, pictures: &mut Pictures<'_>) -> String {
     let mut paragraph = false;
     // The list items that a deeper item nests in.
     let mut parents: Vec<Open> = Vec::new();
+    // The hangs of the current list's items still to come, in order.
+    let mut hangs: VecDeque<f32> = VecDeque::new();
     while let Some(line) = lines.next() {
         let line = line.trim_end_matches(['\r', '\n']);
         let code = fenced_line(line, &mut fence);
@@ -68,6 +71,7 @@ pub(crate) fn body(text: &str, pictures: &mut Pictures<'_>) -> String {
         let list_item = !code && matches!(b.kind, Block::Item(list, _) if list != List::Quote);
         if !list_item && !line.trim().is_empty() {
             parents.clear();
+            hangs.clear();
         }
         let plain_text = !code
             && matches!(b.kind, Block::Plain | Block::Table)
@@ -131,26 +135,21 @@ pub(crate) fn body(text: &str, pictures: &mut Pictures<'_>) -> String {
             Block::Item(list, checked) => {
                 let done = list == List::Task && checked;
                 let mark = item_mark(line, &b);
-                // An item indented more than the one before it nests in it;
-                // the last one closed here is this item's sibling.
-                let mut sibling = None;
+                // An item indented more than the one before it nests in it.
                 while parents.last().is_some_and(|p| p.indent >= b.indent) {
-                    sibling = parents.pop();
+                    parents.pop();
                 }
                 let depth = parents.len();
-                let hang = match sibling {
-                    Some(sibling) => sibling.hang,
-                    None => {
-                        let open: Vec<usize> = parents.iter().map(|p| p.indent).collect();
-                        group_hang(&open, b.indent, mark, lines.clone(), fence)
-                    }
-                };
+                if hangs.is_empty() {
+                    hangs = list_hangs(line, lines.clone(), fence);
+                }
+                let hang = hangs.pop_front().unwrap_or(ITEM_HANG_EM);
                 // The mark starts where the parent's text does.
                 let start = match depth.min(MAX_DEPTH) {
                     0 => 0.0,
                     d => parents[d - 1].edge,
                 };
-                parents.push(Open { indent: b.indent, hang, edge: start + hang });
+                parents.push(Open { indent: b.indent, edge: start + hang });
                 out.push_str(&format!(
                     "<p class=\"{}\" style=\"margin-left:{:.2}em;text-indent:-{hang:.2}em\"><span class=\"mark\" style=\"min-width:{hang:.2}em\">",
                     if done { "item done" } else { "item" },
@@ -171,7 +170,7 @@ pub(crate) fn body(text: &str, pictures: &mut Pictures<'_>) -> String {
                 out.push_str("<table>\n<tr>");
                 for cell in table_cells(line) {
                     out.push_str("<th>");
-                    inline_html(&mut out, cell.trim(), pictures);
+                    inline_html(&mut out, cell.trim(), true, pictures);
                     out.push_str("</th>");
                 }
                 out.push_str("</tr>\n");
@@ -182,7 +181,7 @@ pub(crate) fn body(text: &str, pictures: &mut Pictures<'_>) -> String {
                     let mut shown = 0;
                     for cell in table_cells(row).take(cols) {
                         out.push_str("<td>");
-                        inline_html(&mut out, cell.trim(), pictures);
+                        inline_html(&mut out, cell.trim(), true, pictures);
                         out.push_str("</td>");
                         shown += 1;
                     }
@@ -200,7 +199,7 @@ pub(crate) fn body(text: &str, pictures: &mut Pictures<'_>) -> String {
                     out.push_str("<p>");
                     paragraph = true;
                 }
-                inline_html(&mut out, line, pictures);
+                inline_html(&mut out, line, false, pictures);
             }
         }
     }
@@ -228,25 +227,21 @@ fn hang_for(mark: &str) -> f32 {
     (width + 0.3).max(ITEM_HANG_EM)
 }
 
-/// The hang shared by a group of sibling items: the most that any of them
-/// needs, so their text lines up whatever their numbers. The group starts
-/// with an item at `indent` showing `mark`, nested in items at the indents
-/// `open`; `rest` is the note after it and `fence` the code fence state
-/// there. Blank lines and deeper items don't end the group.
-fn group_hang<'a>(
-    open: &[usize],
-    indent: usize,
-    mark: &str,
-    rest: impl Iterator<Item = &'a str>,
-    mut fence: Option<Fence>,
-) -> f32 {
-    let depth = open.len();
-    let mut stack = open.to_vec();
-    stack.push(indent);
-    let mut hang = hang_for(mark);
-    for line in rest {
+/// The hang of each item of the list that starts with the item `first`, in
+/// order. Sibling items (nested in the same item) share the most that any of
+/// them needs, so their text lines up whatever their numbers. `rest` is the
+/// note after `first` and `fence` the code fence state there. The list goes
+/// on over blank lines and ends at any other line that isn't an item, as in
+/// [`body`]. One pass: each item joins its group as the list is read.
+fn list_hangs<'a>(first: &'a str, rest: impl Iterator<Item = &'a str>, mut fence: Option<Fence>) -> VecDeque<f32> {
+    // The open items: their indent and their group.
+    let mut open: Vec<(usize, usize)> = Vec::new();
+    // Each group's hang, and each item's group.
+    let mut groups: Vec<f32> = Vec::new();
+    let mut items: Vec<usize> = Vec::new();
+    for (i, line) in std::iter::once(first).chain(rest).enumerate() {
         let line = line.trim_end_matches(['\r', '\n']);
-        if fenced_line(line, &mut fence) {
+        if i > 0 && fenced_line(line, &mut fence) {
             break;
         }
         if line.trim().is_empty() {
@@ -256,19 +251,23 @@ fn group_hang<'a>(
         if !matches!(b.kind, Block::Item(list, _) if list != List::Quote) {
             break;
         }
-        while stack.last().is_some_and(|&p| p >= b.indent) {
-            stack.pop();
+        // The last item closed here is this one's sibling.
+        let mut sibling = None;
+        while open.last().is_some_and(|&(indent, _)| indent >= b.indent) {
+            sibling = open.pop();
         }
-        if stack.len() < depth {
-            // An item the group's parent shares a list with: the group is over.
-            break;
-        }
-        if stack.len() == depth {
-            hang = hang.max(hang_for(item_mark(line, &b)));
-        }
-        stack.push(b.indent);
+        let group = match sibling {
+            Some((_, group)) => group,
+            None => {
+                groups.push(ITEM_HANG_EM);
+                groups.len() - 1
+            }
+        };
+        groups[group] = groups[group].max(hang_for(item_mark(line, &b)));
+        open.push((b.indent, group));
+        items.push(group);
     }
-    hang
+    items.into_iter().map(|group| groups[group]).collect()
 }
 
 /// The text of a list item or quote line; a heading inside one keeps its size.
@@ -278,10 +277,10 @@ fn item_text(out: &mut String, line: &str, body: &str, pictures: &mut Pictures<'
         Block::Heading(n) => {
             let title = super::heading_title(&line[para.indent + para.prefix..]).unwrap_or("");
             out.push_str(&format!("<span class=\"h{n}\">"));
-            inline_html(out, title, pictures);
+            inline_html(out, title, false, pictures);
             out.push_str("</span>");
         }
-        _ => inline_html(out, body, pictures),
+        _ => inline_html(out, body, false, pictures),
     }
 }
 
@@ -294,16 +293,17 @@ fn starts_table(line: &str, next: Option<&str>) -> bool {
 fn heading(out: &mut String, level: u8, title: &str, pictures: &mut Pictures<'_>) {
     let n = level.clamp(1, 6);
     out.push_str(&format!("<h{n}>"));
-    inline_html(out, title, pictures);
+    inline_html(out, title, false, pictures);
     out.push_str(&format!("</h{n}>\n"));
 }
 
-/// One line of inline Markdown: emphasis, code, links and images.
-fn inline_html(out: &mut String, text: &str, pictures: &mut Pictures<'_>) {
-    inline(text, |span| span_html(out, span, pictures));
+/// One line of inline Markdown, or a table cell's (`table`): emphasis, code,
+/// links and images.
+fn inline_html(out: &mut String, text: &str, table: bool, pictures: &mut Pictures<'_>) {
+    inline(text, |span| span_html(out, span, table, pictures));
 }
 
-fn span_html(out: &mut String, span: Span<'_>, pictures: &mut Pictures<'_>) {
+fn span_html(out: &mut String, span: Span<'_>, table: bool, pictures: &mut Pictures<'_>) {
     let face = span.face;
     match span.ink {
         Ink::Marker => return,
@@ -350,7 +350,14 @@ fn span_html(out: &mut String, span: Span<'_>, pictures: &mut Pictures<'_>) {
             close.push(end);
         }
     }
-    escape_into(out, span.text);
+    // As the reading view shows it: a link label's backslash escapes ("\\[")
+    // as the characters they stand for, and `\|` in a table cell as a pipe.
+    let shown = match span.ink {
+        Ink::Link(_) => unescape(span.text),
+        _ if table => decode_pipes(span.text),
+        _ => Cow::Borrowed(span.text),
+    };
+    escape_into(out, &shown);
     for end in close.iter().rev() {
         out.push_str(end);
     }
@@ -452,6 +459,14 @@ mod tests {
         assert_eq!(hangs("1. a\n```\n10. code\n```\n"), [pair("1.60", "1.60")]);
         // The mark is at least as wide as the hang, for browsers.
         assert!(html(&ten).contains("<span class=\"mark\" style=\"min-width:2.05em\">10.\u{a0}</span>x"));
+    }
+
+    #[test]
+    fn escapes_show_as_in_the_reading_view() {
+        let link = html("See [a\\[b](https://example.com).\n");
+        assert!(link.contains("\">a[b</a>"), "{link}");
+        let table = html("| A |\n| --- |\n| `a\\|b` |\n");
+        assert!(table.contains("<td><code>a|b</code></td>"), "{table}");
     }
 
     #[test]
