@@ -2687,6 +2687,29 @@ mod entry_tests {
     }
 
     #[test]
+    fn print_takes_what_was_typed_in_its_note_before_a_new_note_opens() {
+        let root = std::env::temp_dir().join(format!("magnetite-print-keys-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let mut w = Window::open(&root);
+        w.frame(vec![]);
+        w.key(Key::N, Modifiers::COMMAND | Modifiers::SHIFT);
+        w.frame(vec![Event::Text("Cell division".into())]);
+        w.frame(vec![]);
+        crate::notes::print::PRINTED.take();
+        // Typing, Print and New note, all in one frame.
+        let new_note = press(Key::N, Modifiers::COMMAND | Modifiers::SHIFT);
+        w.frame(vec![Event::Text(" review".into()), press(Key::P, Modifiers::COMMAND), new_note]);
+        for _ in 0..4 {
+            w.frame(vec![]);
+        }
+        assert_eq!(crate::notes::print::PRINTED.take(), ["Cell division review"]);
+        // Then the new note opened.
+        let open = w.app.st.open_note.as_ref().unwrap();
+        assert!(open.text.is_empty(), "{:?}", open.text);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn switching_views_commits_inline_title_and_escape_cancels_calendar_entry() {
         let root = std::env::temp_dir().join(format!("magnetite-view-keys-{}", std::process::id()));
         let mut w = Window::open(&root);

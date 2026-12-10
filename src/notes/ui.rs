@@ -581,7 +581,9 @@ fn tick(ui: &egui::Ui, st: &mut AppState) {
         rescan(st, regained);
     }
 
-    if std::mem::take(&mut st.notes_ui.request_new_note) {
+    // A print asked for first is of the note open now (`leave` prints once
+    // the page is drawn): the new note waits for it.
+    if !st.notes_ui.request_print && std::mem::take(&mut st.notes_ui.request_new_note) {
         let format = st.settings.note_kind().note_format();
         new_document(st, None, format);
     }

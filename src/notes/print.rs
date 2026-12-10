@@ -67,9 +67,19 @@ impl Medium {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    /// The text of each note tests printed: nothing opens a print panel or
+    /// a browser.
+    pub(crate) static PRINTED: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
 /// Print the open document, or say why it can't be printed.
+#[cfg_attr(test, allow(unreachable_code))]
 pub(crate) fn print_open_note(st: &mut AppState) {
     let Some(note) = st.open_note.as_ref() else { return };
+    #[cfg(test)]
+    return PRINTED.with_borrow_mut(|printed| printed.push(note.text.clone()));
     let format = note.format().editing(st.settings.markdown_in_text);
     let title = format::label(&note.rel).to_owned();
     let root = st.notes.root.clone();
@@ -116,11 +126,10 @@ pub(crate) fn page(text: &str, rel: &str, format: Format, root: &Path, medium: M
             let class = if format == Format::Text { "text" } else { "code" };
             content.push_str("<p class=\"file\">");
             content.push_str(&html::escape(label));
-            content.push_str(&format!("</p>\n<pre class=\"{class}\">"));
-            // Every space and blank line as written; a last line break would
-            // only end the last line.
-            let body = text.strip_suffix('\n').map_or(text, |t| t.strip_suffix('\r').unwrap_or(t));
-            content.push_str(&html::escape(body));
+            // Every space and line break as written. HTML drops a line break
+            // right after `<pre>`: this one goes, and a first blank line stays.
+            content.push_str(&format!("</p>\n<pre class=\"{class}\">\n"));
+            content.push_str(&html::escape(text));
             content.push_str("</pre>\n");
         }
     }
@@ -176,11 +185,7 @@ fn picture(source: &str, alt: &str, dest: &str, root: &Path, rel: &str, medium: 
     if bytes.len() as u64 > limit {
         return None;
     }
-    let natural = if mime == "image/svg+xml" {
-        svg_size(&bytes)
-    } else {
-        image::ImageReader::new(io::Cursor::new(&bytes)).with_guessed_format().ok().and_then(|r| r.into_dimensions().ok())
-    };
+    let natural = if mime == "image/svg+xml" { svg_size(&bytes) } else { picture_size(&bytes) };
     let room = medium.picture_box();
     let size = natural.and_then(|(w, h)| fit(w, h, embed.width, room));
     // AppKit would draw a picture of unknown size at whatever size it has.
@@ -198,6 +203,11 @@ fn picture(source: &str, alt: &str, dest: &str, root: &Path, rel: &str, medium: 
     img.push_str(&html::escape(alt.trim()));
     img.push('"');
     match size {
+        // The browser works the height out from the width, which is rounded:
+        // it may not grow past the height that fits.
+        Some((w, h)) if medium == Medium::Browser => {
+            img.push_str(&format!(" width=\"{w}\" height=\"{h}\" style=\"max-height:{h}px\""));
+        }
         Some((w, h)) => img.push_str(&format!(" width=\"{w}\" height=\"{h}\"")),
         // A browser keeps the picture's shape inside both limits.
         None => {
@@ -207,6 +217,20 @@ fn picture(source: &str, alt: &str, dest: &str, root: &Path, rel: &str, medium: 
     }
     img.push('>');
     Some(img)
+}
+
+/// The size a picture shows at: its stored size, turned a quarter where its
+/// EXIF orientation says so (as photos from a phone often are).
+fn picture_size(bytes: &[u8]) -> Option<(u32, u32)> {
+    use image::metadata::Orientation;
+    use image::ImageDecoder;
+    let mut decoder = image::ImageReader::new(io::Cursor::new(bytes)).with_guessed_format().ok()?.into_decoder().ok()?;
+    let (w, h) = decoder.dimensions();
+    let turned = matches!(
+        decoder.orientation().unwrap_or(Orientation::NoTransforms),
+        Orientation::Rotate90 | Orientation::Rotate270 | Orientation::Rotate90FlipH | Orientation::Rotate270FlipH
+    );
+    Some(if turned { (h, w) } else { (w, h) })
 }
 
 /// The size an SVG file gives itself: its `width` and `height` (plain
@@ -432,7 +456,7 @@ table { border-collapse: collapse; margin: 0 0 0.8em 0; }
 th, td { border: 1{u} solid #999; padding: 3{u} 6{u}; text-align: left; vertical-align: top; }
 th { background: #f0f0f0; }
 hr { border: 0; border-top: 1{u} solid #999; margin: 0.8em 0; }
-img { max-width: 100%; height: auto; }
+img { max-width: 100%; height: auto; object-fit: contain; }
 .image { color: #666; font-style: italic; }
 .file { color: #666; font-size: 9{u}; margin-bottom: 0.8em; }
 "#;
@@ -523,9 +547,12 @@ mod tests {
         let code = page("fn main() {\n    if a < b && c { }  \n}\n\n", "src/main.rs", Format::of("main.rs").unwrap(), root, Medium::Browser);
         assert!(code.contains("<p class=\"file\">main.rs</p>"), "{code}");
         // Trailing spaces and the blank line at the end are kept.
-        assert!(code.contains("<pre class=\"code\">fn main() {\n    if a &lt; b &amp;&amp; c { }  \n}\n</pre>"), "{code}");
+        assert!(code.contains("<pre class=\"code\">\nfn main() {\n    if a &lt; b &amp;&amp; c { }  \n}\n\n</pre>"), "{code}");
         let text = page("# not a heading here", "List.txt", Format::Text, root, Medium::Browser);
-        assert!(text.contains("<pre class=\"text\"># not a heading here</pre>"));
+        assert!(text.contains("<pre class=\"text\">\n# not a heading here</pre>"));
+        // The line break HTML drops after `<pre>` is not the note's own.
+        let blank_first = page("\nafter a blank line\n", "List.txt", Format::Text, root, Medium::TextView);
+        assert!(blank_first.contains("<pre class=\"text\">\n\nafter a blank line\n</pre>"), "{blank_first}");
         assert!(text.contains("<title>List.txt</title>"));
     }
 
@@ -575,7 +602,23 @@ mod tests {
         assert!(mac.contains("<span class=\"image\">[Loose]</span>"), "{mac}");
         let browser = page(text, "a/Shapes.md", Format::Markdown, &root, Medium::Browser);
         assert!(browser.contains("alt=\"Loose\" style=\"max-width:200px;max-height:760px\""), "{browser}");
+        // A browser rounds its own way from the width: the height is capped.
+        assert!(browser.contains("alt=\"Big\" width=\"380\" height=\"760\" style=\"max-height:760px\""), "{browser}");
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_photo_turned_by_its_exif_orientation_prints_at_the_shape_it_shows() {
+        use image::ImageEncoder;
+        // A big-endian TIFF block with one entry: orientation 6 (turn right).
+        let exif = [b"MM\0*\0\0\0\x08\0\x01".as_slice(), &[0x01, 0x12, 0, 3, 0, 0, 0, 1, 0, 6, 0, 0], &[0, 0, 0, 0]].concat();
+        let mut jpeg = Vec::new();
+        let mut encoder = image::codecs::jpeg::JpegEncoder::new(&mut jpeg);
+        encoder.set_exif_metadata(exif).unwrap();
+        encoder.write_image(&[200; 40 * 20 * 3], 40, 20, image::ExtendedColorType::Rgb8).unwrap();
+        assert_eq!(picture_size(&jpeg), Some((20, 40)));
+        assert_eq!(picture_size(&crate::notes::images::test_png(1)), Some((1, 1)));
+        assert_eq!(picture_size(b"not a picture"), None);
     }
 
     #[test]
