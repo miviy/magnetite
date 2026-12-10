@@ -151,6 +151,16 @@ impl Perm {
         }
     }
 
+    /// The area's "see" permission, which every other one in it needs: an
+    /// answer, or an error, about a change shows what is there.
+    pub fn read(self) -> Perm {
+        match self.area() {
+            Area::Tasks => Perm::TasksRead,
+            Area::Calendar => Perm::CalendarRead,
+            Area::Notes => Perm::NotesRead,
+        }
+    }
+
     pub fn allowed(self, s: &McpSettings) -> bool {
         use Perm::*;
         match self {
@@ -232,6 +242,9 @@ pub fn check(s: &McpSettings, tool: &str, args: &Value) -> Result<(), Refused> {
         Some(_) => return Err(Refused::Invalid("action must be a string".into())),
     };
     match needs(tool, action) {
+        // Changing what it can't see would still show it: "Updated #4 Rent
+        // due Fri", a "No task #5", whether a find matched.
+        Some(p) if !p.read().allowed(s) => Err(Refused::Denied(p.read().doing())),
         Some(p) if p.allowed(s) => Ok(()),
         Some(p) => Err(Refused::Denied(p.doing())),
         None => Err(Refused::Invalid(format!("Unknown action \u{201c}{action}\u{201d}. Actions: {}", actions.join(", ")))),
@@ -300,6 +313,24 @@ mod tests {
         assert_eq!(check(&s, "notes", &json!({"action": 3})), Err(Refused::Invalid("action must be a string".into())));
         assert!(matches!(check(&s, "settings", &json!({"action": "update"})), Err(Refused::Invalid(_))));
         assert_eq!(check(&s, "agenda", &json!({})), Ok(()));
+    }
+
+    #[test]
+    fn nothing_in_an_area_works_without_seeing_it() {
+        // Otherwise an empty update would read a task out ("Updated #4 Rent
+        // due Fri"), and a find that matches or not would read a note.
+        let mut s = everything();
+        s.tasks_read = false;
+        for action in ["add", "update", "delete", "list"] {
+            assert_eq!(check(&s, "tasks", &json!({"action": action})), Err(Refused::Denied("seeing tasks")), "{action}");
+        }
+        assert_eq!(check(&s, "calendar", &json!({"action": "update"})), Ok(()));
+        s.notes_read = false;
+        assert_eq!(check(&s, "notes", &json!({"action": "edit"})), Err(Refused::Denied("reading notes")));
+        for p in Perm::ALL {
+            assert_eq!(p.read().area(), p.area());
+            assert!(matches!(p.read(), Perm::TasksRead | Perm::CalendarRead | Perm::NotesRead));
+        }
     }
 
     #[test]

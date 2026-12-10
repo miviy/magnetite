@@ -38,13 +38,16 @@ impl Setup {
         let plain = crate::storage::configured_data_dir().ok().flatten().unwrap_or_else(crate::storage::default_data_dir);
         let mut args = vec!["mcp".to_owned()];
         if plain != root {
+            // The assistant starts it from its own working folder.
+            let root = std::path::absolute(root).unwrap_or_else(|_| root.to_path_buf());
             args.push("--data-dir".into());
             args.push(root.display().to_string());
         }
-        Self::with(exe, &args)
+        Self::with(exe, &args, cfg!(windows))
     }
 
-    fn with(exe: Option<String>, args: &[String]) -> Self {
+    /// `windows`: the command line is for PowerShell, not a Unix shell.
+    fn with(exe: Option<String>, args: &[String], windows: bool) -> Self {
         let program = exe.clone().unwrap_or_else(|| "/full/path/to/magnetite".into());
         let json = |s: &str| serde_json::Value::from(s).to_string();
         let json_args: Vec<String> = args.iter().map(|a| json(a)).collect();
@@ -55,8 +58,8 @@ impl Setup {
         );
         let toml_args: Vec<String> = args.iter().map(|a| toml(a)).collect();
         let codex_toml = format!("[mcp_servers.magnetite]\ncommand = {}\nargs = [{}]", toml(&program), toml_args.join(", "));
-        let shell_args: Vec<String> = args.iter().map(|a| shell(a)).collect();
-        let claude_code = format!("claude mcp add --scope user magnetite -- {} {}", shell(&program), shell_args.join(" "));
+        let shell_args: Vec<String> = args.iter().map(|a| shell(a, windows)).collect();
+        let claude_code = format!("claude mcp add --scope user magnetite -- {} {}", shell(&program, windows), shell_args.join(" "));
         let translocated = exe.as_deref().is_some_and(|p| p.contains("/AppTranslocation/"));
         Self { exe, translocated, claude_json, codex_toml, claude_code }
     }
@@ -78,16 +81,25 @@ fn toml(s: &str) -> String {
     out
 }
 
-/// One shell word, quoted only when it needs it.
-fn shell(s: &str) -> String {
+/// One word for a Unix shell, or for PowerShell when `windows`, quoted
+/// only when it needs it. Both quote literally: nothing inside expands.
+fn shell(s: &str, windows: bool) -> String {
     // A backslash separates folders on Windows but escapes in a Unix shell.
-    let safe = if cfg!(windows) { "\\/._-+:@" } else { "/._-+:@," };
+    let safe = if windows { "\\/._-:" } else { "/._-+:@," };
     let plain = !s.is_empty() && s.chars().all(|c| c.is_ascii_alphanumeric() || safe.contains(c));
     if plain {
         s.to_owned()
-    } else if cfg!(windows) {
-        // cmd and PowerShell both take a double-quoted path.
-        format!("\"{}\"", s.replace('"', "\"\""))
+    } else if windows {
+        // PowerShell takes the typographic single quotes as quotes too.
+        let mut out = String::from("'");
+        for c in s.chars() {
+            if matches!(c, '\'' | '\u{2018}' | '\u{2019}' | '\u{201A}' | '\u{201B}') {
+                out.push(c);
+            }
+            out.push(c);
+        }
+        out.push('\'');
+        out
     } else {
         format!("'{}'", s.replace('\'', "'\\''"))
     }
@@ -96,7 +108,7 @@ fn shell(s: &str) -> String {
 pub(super) fn page(ui: &mut Ui, s: &mut McpSettings, d: &McpSettings, pal: &Palette, root: &Path) {
     group(ui, "AI assistants (MCP)", |ui| {
         let help = "Off: Magnetite doesn't listen for assistants, and refuses every call from one.";
-        toggle_help(ui, "Allow assistants", &mut s.enabled, d.enabled, Some(help));
+        toggle_help(ui, "Allow assistants", &mut s.enabled, d.enabled, Some(help), None);
     });
     let intro = if s.enabled {
         "Assistants such as Claude and ChatGPT can use your tasks, calendar and notes as allowed below. Magnetite runs on this computer; \
@@ -112,7 +124,10 @@ pub(super) fn page(ui: &mut Ui, s: &mut McpSettings, d: &McpSettings, pal: &Pale
             group(ui, area.label(), |ui| {
                 for p in Perm::ALL.into_iter().filter(|p| p.area() == area) {
                     let default = p.allowed(d);
-                    toggle_help(ui, p.label(), p.slot(s), default, Some(p.help()));
+                    // The rest of an area needs seeing it (access::check).
+                    let read = p.read();
+                    let blocked = (p != read && !read.allowed(s)).then(|| format!("Needs \u{201c}{}\u{201d}", read.label()));
+                    toggle_help(ui, p.label(), p.slot(s), default, Some(p.help()), blocked.as_deref());
                 }
             });
         }
@@ -126,7 +141,8 @@ pub(super) fn page(ui: &mut Ui, s: &mut McpSettings, d: &McpSettings, pal: &Pale
         super::note(
             ui,
             pal,
-            "Recommended: assistants can see and add everything, and change what Magnetite keeps earlier versions of (tasks and notes). \
+            "An assistant can only add, change or delete what it may see. \
+             Recommended: assistants can see and add everything, and change what Magnetite keeps earlier versions of (tasks and notes). \
              Deleting, and changing events, stays off. These limits cover Magnetite's own tools: an assistant that can also run commands \
              or edit files on this computer isn't held by them.",
         );
@@ -187,7 +203,7 @@ fn connect(ui: &mut Ui, pal: &Palette, setup: &Setup) {
     });
 
     client(ui, "Claude Code", |ui| {
-        ui.label("Run in a terminal:");
+        ui.label(if windows { "Run in PowerShell:" } else { "Run in a terminal:" });
         code(ui, pal, "mcp.claude_code", &setup.claude_code);
         ui.label(RichText::new("To remove").strong());
         code(ui, pal, "mcp.claude_code_remove", "claude mcp remove magnetite");
@@ -244,7 +260,7 @@ mod tests {
 
     #[test]
     fn snippets_name_the_program_and_stay_valid_for_any_path() {
-        let s = Setup::with(Some("/Applications/Magnetite.app/Contents/MacOS/magnetite".into()), &args(&["mcp"]));
+        let s = Setup::with(Some("/Applications/Magnetite.app/Contents/MacOS/magnetite".into()), &args(&["mcp"]), false);
         let parsed: serde_json::Value = serde_json::from_str(&s.claude_json).unwrap();
         assert_eq!(parsed["mcpServers"]["magnetite"]["command"], "/Applications/Magnetite.app/Contents/MacOS/magnetite");
         assert_eq!(parsed["mcpServers"]["magnetite"]["args"], serde_json::json!(["mcp"]));
@@ -254,23 +270,27 @@ mod tests {
 
         // Quotes, backslashes and spaces survive in every form.
         let odd = r#"C:\Program Files\Mag "netite"\it's.exe"#;
-        let s = Setup::with(Some(odd.into()), &args(&["mcp", "--data-dir", "/tmp/my data"]));
+        let s = Setup::with(Some(odd.into()), &args(&["mcp", "--data-dir", "/tmp/my data"]), false);
         let parsed: serde_json::Value = serde_json::from_str(&s.claude_json).unwrap();
         assert_eq!(parsed["mcpServers"]["magnetite"]["command"], odd);
         assert_eq!(parsed["mcpServers"]["magnetite"]["args"], serde_json::json!(["mcp", "--data-dir", "/tmp/my data"]));
         assert!(s.codex_toml.contains(r#"command = "C:\\Program Files\\Mag \"netite\"\\it's.exe""#), "{}", s.codex_toml);
         assert!(s.codex_toml.ends_with(r#"args = ["mcp", "--data-dir", "/tmp/my data"]"#));
-        if !cfg!(windows) {
-            assert!(s.claude_code.ends_with(r#"-- 'C:\Program Files\Mag "netite"\it'\''s.exe' mcp --data-dir '/tmp/my data'"#), "{}", s.claude_code);
-        }
+        assert!(s.claude_code.ends_with(r#"-- 'C:\Program Files\Mag "netite"\it'\''s.exe' mcp --data-dir '/tmp/my data'"#), "{}", s.claude_code);
+        // PowerShell expands $ and ` inside double quotes, never in single.
+        let s = Setup::with(Some(r"C:\Apps\magnetite.exe".into()), &args(&["mcp", "--data-dir", r"C:\Data\$project's"]), true);
+        assert!(s.claude_code.ends_with(r"-- C:\Apps\magnetite.exe mcp --data-dir 'C:\Data\$project''s'"), "{}", s.claude_code);
+        assert_eq!(shell("a`b", true), "'a`b'");
+        assert_eq!(shell("@list", true), "'@list'");
+        assert_eq!(shell("it\u{2019}s", true), "'it\u{2019}\u{2019}s'");
         assert_eq!(toml("a\nb\u{7f}"), "\"a\\u000Ab\\u007F\"");
     }
 
     #[test]
     fn a_missing_or_moving_program_is_called_out() {
-        let s = Setup::with(None, &args(&["mcp"]));
+        let s = Setup::with(None, &args(&["mcp"]), false);
         assert!(s.claude_json.contains("/full/path/to/magnetite") && s.exe.is_none());
-        let s = Setup::with(Some("/private/var/folders/x/AppTranslocation/1234/d/Magnetite.app/Contents/MacOS/magnetite".into()), &args(&["mcp"]));
+        let s = Setup::with(Some("/private/var/folders/x/AppTranslocation/1234/d/Magnetite.app/Contents/MacOS/magnetite".into()), &args(&["mcp"]), false);
         assert!(s.translocated);
     }
 
@@ -280,5 +300,9 @@ mod tests {
         assert!(!Setup::new(&plain).claude_json.contains("--data-dir"));
         let other = plain.join("elsewhere");
         assert!(Setup::new(&other).claude_json.contains("--data-dir"));
+        // A folder given relative to where Magnetite started is named in full.
+        let relative = Setup::new(Path::new("some/data"));
+        let whole = std::env::current_dir().unwrap().join("some/data").display().to_string();
+        assert!(relative.claude_json.contains(&serde_json::Value::from(whole).to_string()), "{}", relative.claude_json);
     }
 }

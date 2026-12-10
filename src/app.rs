@@ -119,8 +119,10 @@ impl MagnetiteApp {
         }
         let was_on = self.applied_mcp.as_ref().map(|m| m.enabled);
         self.applied_mcp = Some(self.st.settings.mcp.clone());
-        // On disk now: with the window closed, `magnetite mcp` reads them there.
-        if was_on.is_some() && self.st.settings_dirty && !self.discard_on_exit {
+        // On disk now: with the window closed, `magnetite mcp` reads them
+        // there. At startup this writes settings recovered from an unreadable
+        // file, which keep assistants out, in place of the missing file.
+        if self.st.settings_dirty && !self.discard_on_exit {
             match self.st.storage.save_settings(&self.st.settings) {
                 Ok(()) => self.st.settings_dirty = false,
                 Err(e) => self.st.toast_err(format!("Could not save settings: {e}")),

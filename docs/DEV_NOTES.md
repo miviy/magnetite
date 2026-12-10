@@ -233,7 +233,9 @@ call runs.
   and the file path both enforce it; `run_in_app` also checks first so a refused call has no side
   effects (not even saving the open note) and toasts the user. An action `access::needs` doesn't
   map is refused: **a new action needs a `Perm`** (and a row in the page, which lists
-  `Perm::ALL`). A new `McpSettings` field takes its `Default` when missing from a saved file, so
+  `Perm::ALL`). Every permission also needs its area's "see" one (`Perm::read`): answers and
+  errors about a change show what is there. Settings recovered from an unreadable file have
+  assistants off. A new `McpSettings` field takes its `Default` when missing from a saved file, so
   give destructive ones `false`. Off: the window drops its listener (endpoint file and port go at
   once), `magnetite mcp` refuses to start, and every call is refused. An unreadable
   `settings.json` blocks assistants rather than falling back to the defaults. Tools only get

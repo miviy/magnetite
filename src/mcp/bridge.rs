@@ -18,10 +18,10 @@
 
 use std::fs;
 use std::io::{self, BufRead, BufReader, Read, Write};
-use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream};
+use std::net::{Ipv4Addr, Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
-use std::sync::{mpsc, Arc};
+use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
@@ -100,12 +100,19 @@ pub struct Listener {
     path: PathBuf,
     port: u16,
     stop: Arc<AtomicBool>,
+    /// The connection whose request is being read, so stopping can cut it short.
+    serving: Arc<Mutex<Option<TcpStream>>>,
 }
 
 impl Drop for Listener {
     fn drop(&mut self) {
         let _ = fs::remove_file(&self.path);
         self.stop.store(true, Ordering::Release);
+        // A caller still sending its request is cut off, rather than kept
+        // until its read times out.
+        if let Some(stream) = self.serving.lock().ok().and_then(|mut s| s.take()) {
+            let _ = stream.shutdown(Shutdown::Both);
+        }
         // Wake the thread waiting for a connection, so it sees `stop` and
         // the port closes now rather than when the next caller knocks.
         let _ = TcpStream::connect_timeout(&SocketAddr::from((Ipv4Addr::LOCALHOST, self.port)), Duration::from_millis(200));
@@ -129,30 +136,44 @@ pub fn listen(root: &Path, wake: impl Fn() + Send + 'static) -> io::Result<Liste
     storage::atomic_write(&path, &serde_json::to_vec(&endpoint).map_err(io::Error::other)?)?;
     let (tx, jobs) = mpsc::channel();
     let stop = Arc::new(AtomicBool::new(false));
-    let stopped = stop.clone();
+    let serving: Arc<Mutex<Option<TcpStream>>> = Arc::default();
+    let (stopped, current) = (stop.clone(), serving.clone());
     std::thread::Builder::new().name("mcp-listener".into()).stack_size(256 * 1024).spawn(move || {
         for stream in socket.incoming() {
-            if stopped.load(Ordering::Acquire) {
-                break;
-            }
             // A connection that fails is that caller's problem; a window
             // that stopped taking calls ends the thread.
             let Ok(stream) = stream else { continue };
-            if let Err(Closed) = serve_one(stream, &token, &tx, &wake) {
+            {
+                // Checked under the lock Drop takes, so a stop either comes
+                // first or finds this connection to cut off.
+                let Ok(mut slot) = current.lock() else { break };
+                if stopped.load(Ordering::Acquire) {
+                    break;
+                }
+                *slot = stream.try_clone().ok();
+            }
+            let request = read_request(&stream);
+            // Read: from here a stop withdraws the call and the caller is
+            // told so, rather than losing the connection.
+            if let Ok(mut slot) = current.lock() {
+                *slot = None;
+            }
+            if let Err(Closed) = serve_one(stream, request, &token, &tx, &wake) {
                 break;
             }
         }
     })?;
-    Ok(Listener { jobs, path, port, stop })
+    Ok(Listener { jobs, path, port, stop, serving })
 }
 
 /// The window no longer takes calls.
 struct Closed;
 
 /// One connection: read a request, hand it to the window, write the answer.
-fn serve_one(stream: TcpStream, token: &str, tx: &mpsc::Sender<Job>, wake: &dyn Fn()) -> Result<(), Closed> {
+/// `request` is what the caller sent, read already.
+fn serve_one(stream: TcpStream, request: Option<Request>, token: &str, tx: &mpsc::Sender<Job>, wake: &dyn Fn()) -> Result<(), Closed> {
     let mut closed = false;
-    let outcome = match read_request(&stream) {
+    let outcome = match request {
         Some(r) if same(&r.token, token) => {
             let state = Arc::new(AtomicU8::new(PENDING));
             let (reply, answer) = mpsc::channel();
@@ -788,6 +809,30 @@ mod tests {
         assert_eq!(run(&root, "agenda", &json!({})), Err(access::OFF.to_owned()));
         assert!(started.elapsed() < REACH, "answered at once, not after waiting for the window");
         drop(lock);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn turning_access_off_cuts_off_a_caller_still_sending() {
+        let root = tmpdir("switch-off-slow");
+        let listener = listen(&root, || {}).unwrap();
+        let port = read_endpoint(&root).unwrap().port;
+        // Connected, half a request sent, and then nothing.
+        let mut slow = TcpStream::connect((Ipv4Addr::LOCALHOST, port)).unwrap();
+        slow.write_all(b"{\"token\":").unwrap();
+        std::thread::sleep(Duration::from_millis(100));
+        let started = Instant::now();
+        drop(listener);
+        // The caller hears the end at once, not after the 5 s read timeout.
+        slow.set_read_timeout(Some(Duration::from_secs(4))).unwrap();
+        let mut rest = Vec::new();
+        let _ = slow.read_to_end(&mut rest);
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while TcpStream::connect_timeout(&SocketAddr::from((Ipv4Addr::LOCALHOST, port)), Duration::from_millis(200)).is_ok() {
+            assert!(Instant::now() < deadline, "port {port} still open");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(started.elapsed() < Duration::from_secs(3), "{:?}", started.elapsed());
         fs::remove_dir_all(root).unwrap();
     }
 

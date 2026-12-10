@@ -1586,6 +1586,9 @@ mod tests {
         let agenda = w.ok("agenda", json!({}));
         assert!(!agenda.contains("Gym") && agenda.contains("Lecture") && agenda.contains("Tasks aren't shared"), "{agenda}");
         assert!(w.call("tasks", json!({"action": "list"})).unwrap_err().contains("seeing tasks"));
+        // An empty update would read the task out: changing needs seeing.
+        w.settings.mcp.tasks_change = true;
+        assert!(w.call("tasks", json!({"action": "update", "id": id})).unwrap_err().contains("seeing tasks"));
         // Off refuses everything, reading included.
         w.settings.mcp = crate::model::McpSettings { enabled: false, ..access::everything() };
         for (tool, args) in [("agenda", json!({})), ("notes", json!({"action": "list"})), ("tasks", json!({"action": "add", "title": "x"}))] {

@@ -498,8 +498,11 @@ impl Storage {
                 format!("Could not open settings.json: {e}")
             }
         };
-        // Keep completed tasks active until the user chooses an archive policy again.
-        (Settings { auto_archive_days: 0, ..Settings::default() }, Some(error))
+        // Keep completed tasks active until the user chooses an archive policy
+        // again, and assistants out until the user lets them in again: the
+        // lost file may have allowed less than the defaults.
+        let mcp = crate::model::McpSettings { enabled: false, ..Default::default() };
+        (Settings { auto_archive_days: 0, mcp, ..Settings::default() }, Some(error))
     }
 
     pub fn save_settings(&self, s: &Settings) -> io::Result<()> {
@@ -934,6 +937,7 @@ mod tests {
         let storage = Storage::new(dir.clone());
         fs::write(storage.settings_path(), b"invalid preferences").unwrap();
         let (s, warning) = storage.load_settings();
+        assert!(!s.mcp.enabled, "assistants stay out until the user lets them in again");
         assert!(warning.is_some());
         assert_eq!(s.auto_archive_days, 0);
         let backup = fs::read_dir(&dir).unwrap().next().unwrap().unwrap().path();

@@ -73,13 +73,18 @@ pub(super) fn reset_arrow(ui: &mut Ui, label: &str, changed: bool) -> bool {
 }
 
 pub(super) fn toggle(ui: &mut Ui, label: &str, value: &mut bool, default: bool) {
-    toggle_help(ui, label, value, default, None);
+    toggle_help(ui, label, value, default, None, None);
 }
 
-pub(super) fn toggle_help(ui: &mut Ui, label: &str, value: &mut bool, default: bool, help: Option<&str>) {
+/// A toggle with a tooltip, and greyed out with `blocked` saying why.
+pub(super) fn toggle_help(ui: &mut Ui, label: &str, value: &mut bool, default: bool, help: Option<&str>, blocked: Option<&str>) {
     row(ui, label, value, default, |ui, v| {
         let text = if *v { "On" } else { "Off" };
-        let response = ui.checkbox(v, text);
+        let response = ui.add_enabled(blocked.is_none(), egui::Checkbox::new(v, text));
+        let response = match blocked {
+            Some(why) => response.on_disabled_hover_text(why),
+            None => response,
+        };
         match help {
             Some(help) => response.on_hover_text(help),
             None => response,
