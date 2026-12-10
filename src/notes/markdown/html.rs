@@ -28,6 +28,10 @@ fn escape_into(out: &mut String, s: &str) {
     }
 }
 
+/// How far a list item's text sits right of its mark, in ems: lines after the
+/// first line up under the text. The macOS printer relies on this value.
+pub(crate) const ITEM_HANG_EM: f32 = 1.6;
+
 /// Finds the picture of an image embed: given the alt text and destination
 /// (slices of the Markdown passed to [`body`]), the `<img>` tag to show, or
 /// `None` to show the alt text instead.
@@ -87,35 +91,44 @@ pub(crate) fn body(text: &str, pictures: &mut Pictures<'_>) -> String {
         match b.kind {
             Block::Rule => out.push_str("<hr>\n"),
             Block::Heading(n) => heading(&mut out, n, super::heading_title(body).unwrap_or(""), pictures),
+            Block::Item(List::Quote, _) => {
+                // A quote's bar is the left border of a one-cell table: AppKit
+                // draws no border on a blockquote. Its lines share one bar.
+                out.push_str("<table class=\"quote\"><tr><td>");
+                item_text(&mut out, line, body, pictures);
+                while let Some(next) = lines.next_if(|s| {
+                    let s = s.trim_end_matches(['\r', '\n']);
+                    classify(s).kind.list() == Some(List::Quote) && !super::is_fence_line(s)
+                }) {
+                    let next = next.trim_end_matches(['\r', '\n']);
+                    let nb = classify(next);
+                    out.push_str("<br>\n");
+                    item_text(&mut out, next, &next[nb.indent + nb.prefix..], pictures);
+                }
+                out.push_str("</td></tr></table>\n");
+            }
             Block::Item(list, checked) => {
-                let (class, mark) = match list {
-                    List::Bullet => ("item", "\u{2022}".to_owned()),
-                    List::Number => ("item", line[b.indent..b.indent + b.prefix].trim_end().to_owned()),
-                    List::Task if checked => ("item done", "\u{2611}".to_owned()),
-                    List::Task => ("item", "\u{2610}".to_owned()),
-                    List::Quote => ("quote", String::new()),
+                let done = list == List::Task && checked;
+                let mark = match list {
+                    List::Number => line[b.indent..b.indent + b.prefix].trim_end(),
+                    List::Task if checked => "\u{2611}",
+                    List::Task => "\u{2610}",
+                    _ => "\u{2022}",
                 };
                 // Nested items are indented as far as the reading view indents them.
                 let indent = (b.indent as f32 * 0.45).min(12.0);
-                let para = super::paragraph_style(line);
-                if list == List::Quote {
-                    out.push_str(&format!("<blockquote style=\"margin-left:{indent:.2}em\">"));
-                } else {
-                    out.push_str(&format!("<p class=\"{class}\" style=\"margin-left:{:.2}em\"><span class=\"mark\">", indent + 1.6));
-                    escape_into(&mut out, &mark);
-                    out.push_str("</span>\u{a0}");
-                }
-                match para.kind {
-                    // A heading inside an item keeps its size.
-                    Block::Heading(n) => {
-                        let title = super::heading_title(&line[para.indent + para.prefix..]).unwrap_or("");
-                        out.push_str(&format!("<span class=\"h{n}\">"));
-                        inline_html(&mut out, title, pictures);
-                        out.push_str("</span>");
-                    }
-                    _ => inline_html(&mut out, body, pictures),
-                }
-                out.push_str(if list == List::Quote { "</blockquote>\n" } else { "</p>\n" });
+                out.push_str(&format!(
+                    "<p class=\"{}\" style=\"margin-left:{:.2}em;text-indent:-{ITEM_HANG_EM}em\"><span class=\"mark\">",
+                    if done { "item done" } else { "item" },
+                    indent + ITEM_HANG_EM,
+                ));
+                escape_into(&mut out, mark);
+                out.push_str("</span>\u{a0}");
+                // Only the text is struck through: AppKit would run the line
+                // from the space after the box to the end of the line.
+                out.push_str(if done { "<s>" } else { "" });
+                item_text(&mut out, line, body, pictures);
+                out.push_str(if done { "</s></p>\n" } else { "</p>\n" });
             }
             Block::Table if starts_table(line, lines.peek().copied()) => {
                 let cols = table_cells(line).count();
@@ -159,6 +172,20 @@ pub(crate) fn body(text: &str, pictures: &mut Pictures<'_>) -> String {
         out.push_str("</p>\n");
     }
     out
+}
+
+/// The text of a list item or quote line; a heading inside one keeps its size.
+fn item_text(out: &mut String, line: &str, body: &str, pictures: &mut Pictures<'_>) {
+    let para = super::paragraph_style(line);
+    match para.kind {
+        Block::Heading(n) => {
+            let title = super::heading_title(&line[para.indent + para.prefix..]).unwrap_or("");
+            out.push_str(&format!("<span class=\"h{n}\">"));
+            inline_html(out, title, pictures);
+            out.push_str("</span>");
+        }
+        _ => inline_html(out, body, pictures),
+    }
 }
 
 /// A pipe line is a table only when a divider row with as many cells follows.
@@ -265,14 +292,17 @@ mod tests {
 
     #[test]
     fn lists_checklists_and_quotes_keep_their_markers() {
-        let out = html("- one\n  - nested\n3. third\n- [ ] todo\n- [x] done\n> quoted\n");
-        assert!(out.contains("<span class=\"mark\">\u{2022}</span>\u{a0}one</p>"), "{out}");
+        let out = html("- one\n  - nested\n3. third\n- [ ] todo\n- [x] done\n> quoted\n> ## on\n> two lines\n\n> apart\n");
+        assert!(out.contains("style=\"margin-left:1.60em;text-indent:-1.6em\"><span class=\"mark\">\u{2022}</span>\u{a0}one</p>"), "{out}");
         assert!(out.contains("margin-left:2.50em"), "{out}");
         assert!(out.contains("<span class=\"mark\">3.</span>\u{a0}third"));
-        assert!(out.contains("\u{2610}</span>\u{a0}todo"));
+        assert!(out.contains("\u{2610}</span>\u{a0}todo</p>"));
+        // A ticked item: only its text is struck, not the space after the box.
         assert!(out.contains("<p class=\"item done\""));
-        assert!(out.contains("\u{2611}</span>\u{a0}done"));
-        assert!(out.contains("<blockquote style=\"margin-left:0.00em\">quoted</blockquote>"));
+        assert!(out.contains("\u{2611}</span>\u{a0}<s>done</s></p>"), "{out}");
+        // Quote lines in a row share one bar; a blank line starts another quote.
+        assert!(out.contains("<table class=\"quote\"><tr><td>quoted<br>\n<span class=\"h2\">on</span><br>\ntwo lines</td></tr></table>"), "{out}");
+        assert!(out.contains("<table class=\"quote\"><tr><td>apart</td></tr></table>"), "{out}");
     }
 
     #[test]

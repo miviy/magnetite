@@ -28,6 +28,9 @@ mod macos;
 const MAX_IMAGE_BYTES: u64 = 16 * 1024 * 1024;
 /// All the pictures of one page together.
 const MAX_PAGE_IMAGE_BYTES: usize = 64 * 1024 * 1024;
+/// The size of body text: points on paper (the CSS writes it in the
+/// [`Medium`]'s unit).
+pub(crate) const BODY_SIZE: f32 = 11.0;
 /// Folders of earlier pages for the browser start with this.
 const TEMP_PREFIX: &str = "magnetite-print-";
 /// A page for the browser is removed by a later print once it is this old.
@@ -121,7 +124,7 @@ pub(crate) fn page(text: &str, rel: &str, format: Format, root: &Path, medium: M
     out.push_str("<!DOCTYPE html>\n<html><head><meta charset=\"utf-8\">\n<title>");
     out.push_str(&html::escape(label));
     out.push_str("</title>\n<style>\n");
-    out.push_str(&CSS.replace("{u}", medium.unit()));
+    out.push_str(&CSS.replace("{body}", &BODY_SIZE.to_string()).replace("{u}", medium.unit()));
     if browser {
         out.push_str(BROWSER_CSS);
     }
@@ -282,10 +285,11 @@ fn remove_old_pages(temp: &Path, age: Duration) {
     }
 }
 
-/// The look of the printed page. `{u}` is the [`Medium`]'s unit.
+/// The look of the printed page. `{u}` is the [`Medium`]'s unit, `{body}`
+/// the size of body text.
 const CSS: &str = r#"@page { margin: 16mm; }
 html, body { background: #fff; }
-body { margin: 0; color: #000; -webkit-print-color-adjust: exact; print-color-adjust: exact; font-family: -apple-system, "Helvetica Neue", Helvetica, "Segoe UI", Arial, sans-serif; font-size: 11{u}; line-height: 1.4; }
+body { margin: 0; color: #000; -webkit-print-color-adjust: exact; print-color-adjust: exact; font-family: -apple-system, "Helvetica Neue", Helvetica, "Segoe UI", Arial, sans-serif; font-size: {body}{u}; line-height: 1.4; }
 h1, h2, h3, h4, h5, h6 { color: #000; line-height: 1.2; margin: 0.9em 0 0.35em 0; page-break-after: avoid; break-after: avoid; }
 h1 { font-size: 20{u}; }
 h2 { font-size: 16{u}; }
@@ -297,13 +301,14 @@ h4, h5, h6 { font-size: 12{u}; }
 .h3 { font-size: 13.5{u}; }
 p { margin: 0 0 0.3em 0; }
 .gap { font-size: 5{u}; line-height: 1; }
-p.item { margin-top: 0; margin-bottom: 0.2em; text-indent: -1.6em; }
-p.done { color: #666; text-decoration: line-through; }
-blockquote { margin-top: 0; margin-bottom: 0.6em; margin-right: 0; padding-left: 0.8em; border-left: 3{u} solid #999; color: #333; font-style: italic; }
+p.item { margin-top: 0; margin-bottom: 0.2em; }
+p.done { color: #666; }
+table.quote { border-collapse: collapse; margin: 0 0 0.6em 0; }
+table.quote td { border: 0; border-left: 3{u} solid #999; padding: 1{u} 0 1{u} 0.8em; color: #333; font-style: italic; }
 pre { white-space: pre-wrap; word-wrap: break-word; margin: 0 0 0.8em 0; }
 pre.code, code { font-family: Menlo, Consolas, "DejaVu Sans Mono", "Liberation Mono", monospace; }
 pre.code { font-size: 9.5{u}; background: #f3f3f3; padding: 6{u} 8{u}; }
-pre.text { font-family: inherit; font-size: 11{u}; }
+pre.text { font-family: inherit; font-size: {body}{u}; }
 code { font-size: 0.9em; background: #f0f0f0; }
 pre code { font-size: 1em; background: transparent; }
 mark { background: #ffe584; color: #000; }

@@ -11,12 +11,16 @@ use objc2::runtime::AnyObject;
 use objc2::{AnyThread, MainThreadMarker, MainThreadOnly};
 use objc2_app_kit::{
     NSAppearance, NSAppearanceCustomization, NSAppearanceNameAqua, NSApplication, NSAttributedStringDocumentFormats,
-    NSCharacterEncodingDocumentOption, NSDocumentTypeDocumentOption, NSHTMLTextDocumentType, NSPrintInfo, NSPrintOperation,
-    NSPrintPanelOptions, NSPrintingPaginationMode, NSTextView,
+    NSCharacterEncodingDocumentOption, NSDocumentTypeDocumentOption, NSHTMLTextDocumentType, NSParagraphStyle,
+    NSParagraphStyleAttributeName, NSPrintInfo, NSPrintOperation, NSPrintPanelOptions, NSPrintingPaginationMode, NSTextStorage,
+    NSTextView,
 };
 use objc2_foundation::{
-    NSAttributedString, NSCopying, NSData, NSDictionary, NSNumber, NSPoint, NSRect, NSSize, NSString, NSUTF8StringEncoding,
+    NSAttributedString, NSCopying, NSData, NSDictionary, NSMutableCopying, NSNumber, NSPoint, NSRange, NSRect, NSSize, NSString,
+    NSUTF8StringEncoding,
 };
+
+use crate::notes::markdown::html::ITEM_HANG_EM;
 
 /// Space around the text on each side of the paper, in points (3/4 inch).
 const MARGIN: f64 = 54.0;
@@ -91,12 +95,43 @@ fn laid_out(mtm: MainThreadMarker, html: &str) -> Result<(Retained<NSTextView>, 
     let (storage, layout, container) = unsafe { (view.textStorage(), view.layoutManager(), view.textContainer()) };
     let storage = storage.ok_or("The page could not be laid out.")?;
     storage.setAttributedString(&text);
+    indent_nested_items(&storage);
     if let (Some(layout), Some(container)) = (layout, container) {
         container.setWidthTracksTextView(true);
         layout.ensureLayoutForTextContainer(&container);
     }
     view.sizeToFit();
     Ok((view, info))
+}
+
+/// AppKit's HTML reader starts the first line of every paragraph at the
+/// left edge: it keeps `margin-left` only for the lines after it and drops
+/// `text-indent`. Top-level list items come out right (the mark at the edge,
+/// wrapped lines under the text), but a nested item would start under its
+/// parent's mark. Start its first line one hang left of its other lines.
+fn indent_nested_items(storage: &NSTextStorage) {
+    let hang = f64::from(super::BODY_SIZE * ITEM_HANG_EM);
+    let string = storage.string();
+    let len = storage.length();
+    let mut at = 0;
+    storage.beginEditing();
+    while at < len {
+        let range = string.paragraphRangeForRange(NSRange::new(at, 0));
+        // SAFETY: this attribute holds a paragraph style; no range is asked for.
+        let style = unsafe { storage.attribute_atIndex_effectiveRange(NSParagraphStyleAttributeName, at, std::ptr::null_mut()) };
+        if let Some(style) = style.and_then(|s| s.downcast::<NSParagraphStyle>().ok()) {
+            // Only plain paragraphs (not table cells or AppKit lists) indented past one hang.
+            let nested = style.headIndent() > hang + 0.5 && style.firstLineHeadIndent() < 0.5;
+            if nested && style.textBlocks().is_empty() && style.textLists().is_empty() {
+                let indented = style.mutableCopy();
+                indented.setFirstLineHeadIndent(style.headIndent() - hang);
+                // SAFETY: a paragraph style for the paragraph style attribute, inside the text.
+                unsafe { storage.addAttribute_value_range(NSParagraphStyleAttributeName, &indented, range) };
+            }
+        }
+        at = (range.location + range.length).max(at + 1);
+    }
+    storage.endEditing();
 }
 
 /// The page's HTML as styled text, read as UTF-8.
