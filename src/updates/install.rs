@@ -155,7 +155,7 @@ impl Target {
         let stamp = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).map_or(0, |d| d.subsec_nanos());
         for n in 0..16u32 {
             let dir = folder.join(format!("{STAGE_PREFIX}{}-{}", std::process::id(), stamp.wrapping_add(n)));
-            match private_dir(&dir) {
+            match crate::notes::print::new_private_dir(&dir) {
                 Ok(()) => {
                     let stage = Stage { dir, keep: false };
                     File::create_new(stage.dir.join(MARKER)).map_err(unwritable)?;
@@ -252,6 +252,13 @@ impl Target {
                 Err(back) => NotSwapped::Stranded { error: e, back, old },
             };
             return Err(self.not_swapped(stage, failed));
+        }
+        // The new program was made in the private staging folder, open to
+        // this user alone. Give it the access the old one had, so whoever
+        // could run Magnetite from here still can. If that fails, it stays
+        // private: it still runs for this user.
+        if let Err(e) = crate::notes::print::copy_access(&old, &self.path) {
+            eprintln!("Magnetite: the updated program keeps access for this user only: {e}");
         }
         Ok(self.path.clone())
     }
@@ -429,20 +436,6 @@ fn is_stage(dir: &Path) -> bool {
     dir.file_name().is_some_and(super::is_stage_name)
         && fs::symlink_metadata(dir).is_ok_and(|m| m.is_dir())
         && fs::symlink_metadata(dir.join(MARKER)).is_ok_and(|m| m.is_file())
-}
-
-/// Make the folder `dir`, open only to this user on Unix. On Windows it
-/// takes the access of the folder Magnetite is in, like the program beside
-/// it: whoever can change files in the staging folder could replace the
-/// program itself, and the new program keeps that access once moved.
-fn private_dir(dir: &Path) -> std::io::Result<()> {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::DirBuilderExt;
-        fs::DirBuilder::new().mode(0o700).create(dir)
-    }
-    #[cfg(not(unix))]
-    fs::create_dir(dir)
 }
 
 /// Remove staging folders a crash or a failed cleanup left behind.
@@ -625,6 +618,8 @@ mod tests {
             use std::os::unix::fs::PermissionsExt;
             assert_eq!(fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o700);
         }
+        #[cfg(windows)]
+        assert!(crate::notes::print::dir_is_private(&path));
         drop(stage.create_download().unwrap());
         assert!(stage.create_download().is_err(), "the download file is never reused");
         drop(stage);
@@ -669,6 +664,26 @@ mod tests {
         remove_stale_stages(&dir);
         assert!(fresh.exists() && mine.exists() && unmarked.exists() && other_name.exists());
         assert!(!old.exists(), "an old staging folder is removed");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn on_windows_the_new_program_gets_the_old_ones_access() {
+        use crate::notes::print::access_text;
+        let dir = Temp::new("access");
+        let installed = dir.join("magnetite.exe");
+        fs::write(&installed, "old").unwrap();
+        let before = access_text(&installed).unwrap();
+        let target = Target::at(installed.clone());
+        let mut stage = target.stage().unwrap();
+        fs::write(stage.download(), "new").unwrap();
+        let staged = access_text(&stage.download()).unwrap();
+        assert_ne!(staged, before, "the download is private in the staging folder");
+        let new = stage.download();
+        target.swap(&mut stage, &new).unwrap();
+        assert_eq!(fs::read_to_string(&installed).unwrap(), "new");
+        assert_eq!(access_text(&installed).unwrap(), before, "the program keeps the access it had");
+        assert_eq!(fs::read_to_string(stage.dir.join("previous.exe")).unwrap(), "old");
     }
 
     #[cfg(unix)]

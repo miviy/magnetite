@@ -25,6 +25,10 @@ use crate::state::AppState;
 mod macos;
 #[cfg(windows)]
 mod windows;
+#[cfg(windows)]
+pub(crate) use windows::copy_access;
+#[cfg(all(windows, test))]
+pub(crate) use windows::{access_text, private_to_this_user as dir_is_private};
 
 /// One picture larger than this is shown as its name.
 const MAX_IMAGE_BYTES: u64 = 16 * 1024 * 1024;
@@ -366,20 +370,21 @@ fn pages_folder(temp: &Path) -> io::Result<PathBuf> {
     Ok(dir)
 }
 
-/// Make the folder `dir`, which only this user can open.
+/// Make the folder `dir`, which only this user can open (also used for
+/// update staging folders). An existing folder is an `AlreadyExists` error.
 #[cfg(unix)]
-fn new_private_dir(dir: &Path) -> io::Result<()> {
+pub(crate) fn new_private_dir(dir: &Path) -> io::Result<()> {
     use std::os::unix::fs::DirBuilderExt;
     fs::DirBuilder::new().mode(0o700).create(dir)
 }
 
 #[cfg(windows)]
-fn new_private_dir(dir: &Path) -> io::Result<()> {
+pub(crate) fn new_private_dir(dir: &Path) -> io::Result<()> {
     windows::create_private_dir(dir)
 }
 
 #[cfg(not(any(unix, windows)))]
-fn new_private_dir(dir: &Path) -> io::Result<()> {
+pub(crate) fn new_private_dir(dir: &Path) -> io::Result<()> {
     fs::create_dir(dir)
 }
 

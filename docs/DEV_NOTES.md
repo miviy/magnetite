@@ -247,8 +247,10 @@ frame, which starts what was asked and takes in results. Nothing touches the net
 * **Install:** the signature is fetched again from the tagged release and must describe the same
   release. The file streams through `copy_verified` (64 KB buffer, exact size, prehashed Ed25519
   or SLH-DSA via `minisign-verify`'s stream verifier) into a staging folder beside the app
-  (`.magnetite-update-<pid>-<n>`, 0700 on Unix, holding a `.magnetite-stage` marker; only marked
-  folders with that exact name are ever swept). Only a file that passed is unpacked (macOS:
+  (`.magnetite-update-<pid>-<n>`, private to the user: 0700 on Unix, a protected user-only access
+  list on Windows via `notes::print::new_private_dir`; it holds a `.magnetite-stage` marker, and
+  only marked folders with that exact name are ever swept). On Windows the installed program then
+  gets the old program's access list back (`copy_access`), so others who ran it still can. Only a file that passed is unpacked (macOS:
   `/usr/bin/tar`), its program must print `magnetite <version>` for `--version` (time-limited,
   output read on the side), then one rename puts it in place (`renamex_np(RENAME_SWAP)` on macOS,
   falling back to two renames that undo; `rename` on Linux; move aside and rename back on failure
