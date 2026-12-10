@@ -158,9 +158,8 @@ impl Access {
         Ok(Self(descriptor))
     }
 
-    /// Give `path` this list, entry for entry, inherited entries included.
-    /// It is not merged with the folder's again: that would add this
-    /// process's default entries where the list has none of its own.
+    /// Give `path` this list, entry for entry, inherited entries included
+    /// (they came from the same folder `path` is in).
     pub(crate) fn give_to(&self, path: &Path) -> io::Result<()> {
         let path = wide(path.as_os_str());
         let (mut control, mut revision) = (0u16, 0u32);
