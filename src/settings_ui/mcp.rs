@@ -30,20 +30,26 @@ pub(super) struct Setup {
     claude_code: String,
 }
 
+/// `magnetite mcp`, naming the folder unless a plain start opens the same
+/// one. A relative folder is always named in full: the assistant starts the
+/// server from its own working folder, where it would mean somewhere else.
+fn server_args(root: &Path, plain: &Path) -> Vec<String> {
+    let mut args = vec!["mcp".to_owned()];
+    if root.is_relative() || plain != root {
+        let root = std::path::absolute(root).unwrap_or_else(|_| root.to_path_buf());
+        args.push("--data-dir".into());
+        args.push(root.display().to_string());
+    }
+    args
+}
+
 impl Setup {
     pub(super) fn new(root: &Path) -> Self {
         let exe = std::env::current_exe().ok().map(|p| p.display().to_string());
         // A plain `magnetite mcp` opens the folder a plain launch would; any
         // other folder (from --data-dir or the environment) is named.
         let plain = crate::storage::configured_data_dir().ok().flatten().unwrap_or_else(crate::storage::default_data_dir);
-        let mut args = vec!["mcp".to_owned()];
-        if plain != root {
-            // The assistant starts it from its own working folder.
-            let root = std::path::absolute(root).unwrap_or_else(|_| root.to_path_buf());
-            args.push("--data-dir".into());
-            args.push(root.display().to_string());
-        }
-        Self::with(exe, &args, cfg!(windows))
+        Self::with(exe, &server_args(root, &plain), cfg!(windows))
     }
 
     /// `windows`: the command line is for PowerShell, not a Unix shell.
@@ -303,6 +309,10 @@ mod tests {
         // A folder given relative to where Magnetite started is named in full.
         let relative = Setup::new(Path::new("some/data"));
         let whole = std::env::current_dir().unwrap().join("some/data").display().to_string();
-        assert!(relative.claude_json.contains(&serde_json::Value::from(whole).to_string()), "{}", relative.claude_json);
+        assert!(relative.claude_json.contains(&serde_json::Value::from(whole.clone()).to_string()), "{}", relative.claude_json);
+        // ...even when a plain start would open the same relative folder,
+        // since the assistant starts it from somewhere else.
+        assert_eq!(super::server_args(Path::new("some/data"), Path::new("some/data")), ["mcp", "--data-dir", whole.as_str()]);
+        assert_eq!(super::server_args(&plain, &plain), ["mcp"]);
     }
 }

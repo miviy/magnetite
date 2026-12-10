@@ -150,7 +150,9 @@ pub fn listen(root: &Path, wake: impl Fn() + Send + 'static) -> io::Result<Liste
                 if stopped.load(Ordering::Acquire) {
                     break;
                 }
-                *slot = stream.try_clone().ok();
+                // A connection that couldn't be cut off later isn't read.
+                let Ok(handle) = stream.try_clone() else { continue };
+                *slot = Some(handle);
             }
             let request = read_request(&stream);
             // Read: from here a stop withdraws the call and the caller is
@@ -393,9 +395,9 @@ pub fn run(root: &Path, tool: &str, args: &Value) -> Outcome {
                             return Err(format!("Lost the connection to Magnetite ({e}); check whether the change was made"));
                         }
                     }
-                } else if let Err(why) = may_serve(root) {
-                    // Open, but not listening: assistant access is off.
-                    return Err(why);
+                } else {
+                    // Open, but not listening: assistant access may be off.
+                    may_serve(root)?;
                 }
             }
             Err(e) => return Err(format!("Can't open the data folder {}: {e}", root.display())),
