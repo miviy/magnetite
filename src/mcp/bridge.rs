@@ -497,7 +497,13 @@ fn read_settings(storage: &Storage) -> Result<Settings, String> {
     };
     match fs::read(storage.settings_path()) {
         Ok(bytes) => serde_json::from_slice(&bytes).map(storage::sanitize_settings).map_err(|e| blocked(&e)),
-        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(Settings::default()),
+        // No file is a first run, unless an unreadable one was set aside and
+        // the window hasn't saved its safe replacement yet.
+        Err(e) if e.kind() == io::ErrorKind::NotFound => match storage.settings_set_aside() {
+            Ok(false) => Ok(Settings::default()),
+            Ok(true) => Err(blocked(&"it was set aside as unreadable")),
+            Err(e) => Err(blocked(&e)),
+        },
         Err(e) => Err(blocked(&e)),
     }
 }
@@ -764,6 +770,17 @@ mod tests {
         assert_eq!(fs::read_to_string(root.join(storage::SETTINGS_FILE)).unwrap(), "{ broken", "left for the window to repair");
         fs::remove_file(root.join(storage::SETTINGS_FILE)).unwrap();
         assert_eq!(may_serve(&root), Ok(()), "no settings yet: the recommended ones");
+        // The window set an unreadable file aside but stopped before saving
+        // its replacement: still blocked, until it saves one.
+        fs::write(root.join(storage::SETTINGS_FILE), "{ broken").unwrap();
+        let storage = Storage::new(root.clone());
+        let (safe, _) = storage.load_settings();
+        assert!(!root.join(storage::SETTINGS_FILE).exists());
+        let e = run(&root, "notes", &json!({"action": "list"})).unwrap_err();
+        assert!(e.contains("set aside") && e.contains("blocked"), "{e}");
+        assert!(may_serve(&root).is_err());
+        storage.save_settings(&safe).unwrap();
+        assert_eq!(may_serve(&root), Err(access::OFF.to_owned()));
         fs::remove_dir_all(root).unwrap();
     }
 

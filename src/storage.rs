@@ -492,7 +492,19 @@ impl Storage {
                     }
                 }
             },
-            Err(e) if e.kind() == io::ErrorKind::NotFound => return (Settings::default(), None),
+            // A first run, unless an unreadable copy was moved aside and its
+            // replacement never saved (a crash, a failed save).
+            Err(e) if e.kind() == io::ErrorKind::NotFound => match self.settings_set_aside() {
+                Ok(false) => return (Settings::default(), None),
+                Ok(true) => {
+                    self.settings_file_unreadable.set(true);
+                    "settings.json is missing and an unreadable copy was set aside earlier, so Magnetite started with assistants off and auto-archive paused.".to_owned()
+                }
+                Err(e) => {
+                    self.settings_file_unreadable.set(true);
+                    format!("Could not check the data folder for settings: {e}")
+                }
+            },
             Err(e) => {
                 self.settings_file_unreadable.set(true);
                 format!("Could not open settings.json: {e}")
@@ -503,6 +515,18 @@ impl Storage {
         // lost file may have allowed less than the defaults.
         let mcp = crate::model::McpSettings { enabled: false, ..Default::default() };
         (Settings { auto_archive_days: 0, mcp, ..Settings::default() }, Some(error))
+    }
+
+    /// Whether an unreadable settings.json was moved aside (see `quarantine`).
+    /// Until settings are saved again, a missing file isn't a first run.
+    pub fn settings_set_aside(&self) -> io::Result<bool> {
+        let set_aside = format!("{SETTINGS_FILE}.corrupt-");
+        for entry in fs::read_dir(&self.root)? {
+            if entry?.file_name().to_string_lossy().starts_with(&set_aside) {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 
     pub fn save_settings(&self, s: &Settings) -> io::Result<()> {
@@ -954,6 +978,24 @@ mod tests {
         storage.save_settings(&s).unwrap();
         storage.save_settings(&Settings { auto_archive_days: 7, ..s }).unwrap();
         assert_eq!(storage.load_settings().0.auto_archive_days, 7);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn settings_set_aside_but_never_replaced_stay_safe() {
+        let dir = tmpdir("settings-set-aside");
+        let storage = Storage::new(dir.clone());
+        let (first, warning) = storage.load_settings();
+        assert!(first.mcp.enabled && warning.is_none(), "a first run gets the recommended settings");
+        fs::write(storage.settings_path(), b"{ broken").unwrap();
+        assert!(storage.load_settings().1.is_some());
+        // The window stopped before saving the recovered settings.
+        let (s, warning) = storage.load_settings();
+        assert!(warning.is_some());
+        assert!(!s.mcp.enabled, "still no assistants");
+        assert_eq!(s.auto_archive_days, 0);
+        storage.save_settings(&s).unwrap();
+        assert_eq!(storage.load_settings(), (s, None));
         fs::remove_dir_all(dir).unwrap();
     }
 
