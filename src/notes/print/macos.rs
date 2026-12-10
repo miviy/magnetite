@@ -25,6 +25,39 @@ const MARGIN: f64 = 54.0;
 /// file name "Save as PDF" suggests). An error means nothing was shown.
 pub(super) fn print(html: &str, title: &str) -> Result<(), String> {
     let mtm = MainThreadMarker::new().ok_or("Printing has to start from the window.")?;
+    let (view, info) = laid_out(mtm, html)?;
+    let operation = NSPrintOperation::printOperationWithView_printInfo(&view, &info);
+    operation.setJobTitle(Some(&NSString::from_str(title)));
+    operation.setShowsPrintPanel(true);
+    operation.setShowsProgressPanel(true);
+    let panel = operation.printPanel();
+    panel.setOptions(
+        panel.options()
+            | NSPrintPanelOptions::ShowsCopies
+            | NSPrintPanelOptions::ShowsPageRange
+            | NSPrintPanelOptions::ShowsPaperSize
+            | NSPrintPanelOptions::ShowsOrientation
+            | NSPrintPanelOptions::ShowsScaling
+            | NSPrintPanelOptions::ShowsPreview,
+    );
+
+    let app = NSApplication::sharedApplication(mtm);
+    match app.keyWindow().or_else(|| app.mainWindow()) {
+        // SAFETY: no delegate and no callback, which AppKit allows.
+        Some(window) => unsafe {
+            operation.runOperationModalForWindow_delegate_didRunSelector_contextInfo(&window, None, None, std::ptr::null_mut());
+        },
+        // No window to attach a sheet to: the panel opens on its own.
+        None => {
+            operation.runOperation();
+        }
+    }
+    Ok(())
+}
+
+/// The page laid out in a text view the paper's width, and the print
+/// settings for it: the shared ones with this page's margins and pagination.
+fn laid_out(mtm: MainThreadMarker, html: &str) -> Result<(Retained<NSTextView>, Retained<NSPrintInfo>), String> {
     let text = styled_text(html)?;
 
     let info = NSPrintInfo::sharedPrintInfo().copy();
@@ -63,34 +96,7 @@ pub(super) fn print(html: &str, title: &str) -> Result<(), String> {
         layout.ensureLayoutForTextContainer(&container);
     }
     view.sizeToFit();
-
-    let operation = NSPrintOperation::printOperationWithView_printInfo(&view, &info);
-    operation.setJobTitle(Some(&NSString::from_str(title)));
-    operation.setShowsPrintPanel(true);
-    operation.setShowsProgressPanel(true);
-    let panel = operation.printPanel();
-    panel.setOptions(
-        panel.options()
-            | NSPrintPanelOptions::ShowsCopies
-            | NSPrintPanelOptions::ShowsPageRange
-            | NSPrintPanelOptions::ShowsPaperSize
-            | NSPrintPanelOptions::ShowsOrientation
-            | NSPrintPanelOptions::ShowsScaling
-            | NSPrintPanelOptions::ShowsPreview,
-    );
-
-    let app = NSApplication::sharedApplication(mtm);
-    match app.keyWindow().or_else(|| app.mainWindow()) {
-        // SAFETY: no delegate and no callback, which AppKit allows.
-        Some(window) => unsafe {
-            operation.runOperationModalForWindow_delegate_didRunSelector_contextInfo(&window, None, None, std::ptr::null_mut());
-        },
-        // No window to attach a sheet to: the panel opens on its own.
-        None => {
-            operation.runOperation();
-        }
-    }
-    Ok(())
+    Ok((view, info))
 }
 
 /// The page's HTML as styled text, read as UTF-8.
