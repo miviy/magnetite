@@ -612,6 +612,51 @@ impl Default for FontSettings {
 }
 pub const MAX_REMINDER_SNOOZE_MIN: u32 = 24 * 60;
 
+/// What AI assistants may do through `magnetite mcp` (see `mcp::access`).
+/// Each field missing from a saved file takes its recommended value, so a
+/// permission added later starts at its recommendation: on for reading and
+/// adding, off for anything that deletes or can't be restored.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct McpSettings {
+    /// Off: the window doesn't listen for assistants and `magnetite mcp`
+    /// refuses every call.
+    pub enabled: bool,
+    pub tasks_read: bool,
+    pub tasks_add: bool,
+    pub tasks_change: bool,
+    pub tasks_delete: bool,
+    pub calendar_read: bool,
+    pub calendar_add: bool,
+    pub calendar_change: bool,
+    pub calendar_delete: bool,
+    pub notes_read: bool,
+    pub notes_add: bool,
+    pub notes_change: bool,
+}
+
+impl Default for McpSettings {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            tasks_read: true,
+            tasks_add: true,
+            // Tasks keep their earlier versions.
+            tasks_change: true,
+            tasks_delete: false,
+            calendar_read: true,
+            calendar_add: true,
+            // Events keep no earlier versions.
+            calendar_change: false,
+            calendar_delete: false,
+            notes_read: true,
+            notes_add: true,
+            // Replaced text stays in the note's history.
+            notes_change: true,
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
@@ -721,6 +766,8 @@ pub struct Settings {
     /// Keyboard shortcuts that differ from the defaults: action id → key names
     /// (see `shortcuts`). An empty list turns an action's shortcut off.
     pub shortcuts: std::collections::BTreeMap<String, Vec<String>>,
+    /// AI assistant access (Settings > MCP).
+    pub mcp: McpSettings,
 }
 
 impl Settings {
@@ -796,6 +843,7 @@ impl Default for Settings {
             note_format: crate::notes::format::Kind::Markdown.id().to_owned(),
             markdown_in_text: false,
             shortcuts: Default::default(),
+            mcp: McpSettings::default(),
         }
     }
 }

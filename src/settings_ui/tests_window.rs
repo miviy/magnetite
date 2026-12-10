@@ -170,6 +170,7 @@ fn settings_tabs_are_reachable_and_browsing_keeps_preferences_clean() {
             ("Notes", "Formatting toolbar"),
             ("Focus", "Focus session"),
             ("Shortcuts", "Search and commands"),
+            ("MCP", "Add or remove an assistant"),
             ("Advanced", "Saving and storage"),
         ] {
             window.click_label(tab);
@@ -291,6 +292,44 @@ fn setting_changes_and_individual_reset_survive_restart() {
     assert_eq!(window.st.settings, before);
     assert!(window.st.settings_dirty && window.st.save_all());
     assert_eq!(AppState::new(storage).settings, before);
+}
+
+#[test]
+fn the_mcp_page_sets_permissions_and_turns_assistants_off() {
+    use crate::model::McpSettings;
+    let mut window = Window::new("mcp", egui::vec2(1180.0, 760.0));
+    window.click_label("MCP");
+    window.click_row("Delete tasks", "Off");
+    assert!(window.st.settings.mcp.tasks_delete);
+    window.scroll_to("Replace and edit text");
+    window.click_row("Replace and edit text", "On");
+    assert!(!window.st.settings.mcp.notes_change);
+    window.scroll_to("Use recommended permissions");
+    window.click_label("Use recommended permissions");
+    assert_eq!(window.st.settings.mcp, McpSettings::default());
+
+    window.scroll_to("Claude Code");
+    window.click_label("Claude Code");
+    window.scroll_to("claude mcp remove magnetite");
+    let setup = |w: &Window| w.ctx.data(|d| d.get_temp::<Arc<mcp::Setup>>(temp_id(mcp::SETUP_ID)));
+    assert!(setup(&window).is_some(), "worked out once while the page is open");
+
+    window.click_label("General");
+    assert!(setup(&window).is_none(), "and let go when it closes");
+    window.click_label("MCP");
+    // The page keeps its scroll position: back to the top.
+    window.frame(vec![
+        Event::PointerMoved(Pos2::ZERO + window.size * 0.55),
+        Event::MouseWheel { unit: egui::MouseWheelUnit::Point, delta: egui::vec2(0.0, 4000.0), phase: egui::TouchPhase::Move, modifiers: Modifiers::NONE },
+    ]);
+    window.settle();
+    window.click_row("Allow assistants", "On");
+    assert!(!window.st.settings.mcp.enabled);
+    assert!(window.labels.iter().any(|(l, _)| l.starts_with("Off: no assistant can connect")));
+    // The rest of the page keeps its values while access is off.
+    assert_eq!(window.st.settings.mcp, McpSettings { enabled: false, ..McpSettings::default() });
+    assert!(window.st.settings_dirty && window.st.save_all());
+    assert!(!AppState::new(window.st.storage.clone()).settings.mcp.enabled);
 }
 
 #[test]

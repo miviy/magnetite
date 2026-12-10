@@ -79,6 +79,8 @@ pub struct MagnetiteApp {
     keyboard_focus_last_frame: bool,
     /// Calls from AI assistants (`magnetite mcp`), answered between frames.
     assistants: Option<crate::mcp::bridge::Listener>,
+    /// Settings > MCP as last applied (listening, saved).
+    applied_mcp: Option<crate::model::McpSettings>,
 }
 
 impl MagnetiteApp {
@@ -96,6 +98,7 @@ impl MagnetiteApp {
             was_focused: true,
             keyboard_focus_last_frame: false,
             assistants: None,
+            applied_mcp: None,
         };
         // Zooming follows the customizable shortcuts instead of egui's fixed keys.
         cc.egui_ctx.options_mut(|o| o.zoom_with_keyboard = false);
@@ -104,13 +107,34 @@ impl MagnetiteApp {
     }
 
     /// Take calls from `magnetite mcp` while this window owns the data
-    /// folder, so assistants change the data on screen instead of the files
-    /// under it. Each call wakes the window, even while it is hidden.
-    pub fn listen_for_assistants(&mut self, ctx: &egui::Context) {
-        let ctx = ctx.clone();
-        match crate::mcp::bridge::listen(&self.st.storage.root, move || ctx.request_repaint()) {
-            Ok(listener) => self.assistants = Some(listener),
-            Err(e) => eprintln!("AI assistants can't reach this window: {e}"),
+    /// folder and Settings > MCP allows assistants, so they change the data
+    /// on screen instead of the files under it. Each call wakes the window,
+    /// even while it is hidden. Turning access off closes the port at once.
+    pub fn sync_assistants(&mut self, ctx: &egui::Context) {
+        if self.applied_mcp.as_ref() == Some(&self.st.settings.mcp) {
+            return;
+        }
+        let was_on = self.applied_mcp.as_ref().map(|m| m.enabled);
+        self.applied_mcp = Some(self.st.settings.mcp.clone());
+        // On disk now: with the window closed, `magnetite mcp` reads them there.
+        if was_on.is_some() && self.st.settings_dirty && !self.discard_on_exit {
+            match self.st.storage.save_settings(&self.st.settings) {
+                Ok(()) => self.st.settings_dirty = false,
+                Err(e) => self.st.toast_err(format!("Could not save settings: {e}")),
+            }
+        }
+        let on = self.st.settings.mcp.enabled;
+        if was_on == Some(on) {
+            return;
+        }
+        // Dropping the listener withdraws its endpoint file and port.
+        self.assistants = None;
+        if on {
+            let ctx = ctx.clone();
+            match crate::mcp::bridge::listen(&self.st.storage.root, move || ctx.request_repaint()) {
+                Ok(listener) => self.assistants = Some(listener),
+                Err(e) => eprintln!("AI assistants can't reach this window: {e}"),
+            }
         }
     }
 
@@ -1231,6 +1255,7 @@ impl MagnetiteApp {
 
 impl eframe::App for MagnetiteApp {
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.sync_assistants(ctx);
         self.answer_assistants();
         // eframe skips ui() for an occluded or minimized window. Keep deadlines
         // alive there too. Visible frames schedule after processing user edits.

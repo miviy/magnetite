@@ -72,10 +72,18 @@ pub(super) fn reset_arrow(ui: &mut Ui, label: &str, changed: bool) -> bool {
     response.on_hover_ui(|ui| { ui.label(format!("Restore the default for {label}")); }).clicked()
 }
 
-fn toggle(ui: &mut Ui, label: &str, value: &mut bool, default: bool) {
+pub(super) fn toggle(ui: &mut Ui, label: &str, value: &mut bool, default: bool) {
+    toggle_help(ui, label, value, default, None);
+}
+
+pub(super) fn toggle_help(ui: &mut Ui, label: &str, value: &mut bool, default: bool, help: Option<&str>) {
     row(ui, label, value, default, |ui, v| {
         let text = if *v { "On" } else { "Off" };
-        ui.checkbox(v, text)
+        let response = ui.checkbox(v, text);
+        match help {
+            Some(help) => response.on_hover_text(help),
+            None => response,
+        }
     });
 }
 

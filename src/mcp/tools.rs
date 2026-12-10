@@ -17,6 +17,8 @@ use crate::model::{self, tag_eq, Id, Priority, Settings, Status, Subtask, Task, 
 use crate::notes::format::{self, Format};
 use crate::notes::store::{sanitize_component, NoteStore, MAX_DEPTH, MAX_EDIT_BYTES};
 
+use super::access;
+
 /// The stores a tool call works on, and the moment it runs at.
 pub struct Cx<'a> {
     pub store: &'a mut TaskStore,
@@ -153,6 +155,8 @@ pub fn call(cx: &mut Cx, tool: &str, args: &Value) -> Outcome {
         Value::Null => &empty,
         _ => return Err("Arguments must be an object".into()),
     };
+    // Only what the user allows in Settings > MCP, whichever way the call came.
+    access::check(&cx.settings.mcp, tool, args).map_err(|r| r.message())?;
     // A call that fails part way changes nothing: in the window the stores
     // are live, so put back what it touched.
     let writes = writes(tool, args);
@@ -358,8 +362,21 @@ fn agenda(cx: &mut Cx, a: &Args) -> Outcome {
     let today = cx.now.date();
     let mut out = format!("Now: {} {}\n", day(today), hm(cx.now.time()));
     let last = today + Duration::days(days as i64 - 1);
+    // Only what Settings > MCP lets the assistant see (access::check lets
+    // the agenda run when either is allowed).
+    let (see_tasks, see_events) = (cx.settings.mcp.tasks_read, cx.settings.mcp.calendar_read);
+    if !see_tasks {
+        out.push_str("(Tasks aren't shared with assistants.)\n");
+    }
+    if !see_events {
+        out.push_str("(The calendar isn't shared with assistants.)\n");
+    }
 
-    let open: Vec<&Task> = cx.store.tasks.iter().filter(|t| !t.is_done() && t.start.is_none_or(|s| s <= last)).collect();
+    let open: Vec<&Task> = if see_tasks {
+        cx.store.tasks.iter().filter(|t| !t.is_done() && t.start.is_none_or(|s| s <= last)).collect()
+    } else {
+        Vec::new()
+    };
     // Past their deadline, today's 17:00 at 18:00 included.
     let mut overdue: Vec<&Task> = open.iter().copied().filter(|t| t.is_overdue(cx.now)).collect();
     sort_open(&mut overdue);
@@ -370,7 +387,7 @@ fn agenda(cx: &mut Cx, a: &Args) -> Outcome {
         }
     }
 
-    let occurrences = occurrences(cx.events, today, days, None);
+    let occurrences = if see_events { occurrences(cx.events, today, days, None) } else { Vec::new() };
     let mut shown = Vec::new();
     for i in 0..days {
         let d = today + Duration::days(i as i64);
@@ -414,7 +431,7 @@ fn agenda(cx: &mut Cx, a: &Args) -> Outcome {
 // ---------------------------------------------------------------------------
 
 fn tasks(cx: &mut Cx, a: &Args) -> Outcome {
-    match a.action(&["list", "get", "add", "update", "delete", "lists"])? {
+    match a.action(access::TASK_ACTIONS)? {
         "list" => list_tasks(cx, a),
         "get" => {
             let id = a.id()?;
@@ -777,7 +794,7 @@ fn page(total: usize, offset: usize, noun: &str, rows: impl Iterator<Item = Stri
 // ---------------------------------------------------------------------------
 
 fn notes(cx: &mut Cx, a: &Args) -> Outcome {
-    let action = a.action(&["list", "search", "read", "create", "write", "append", "edit"])?;
+    let action = a.action(access::NOTE_ACTIONS)?;
     // Pick up files added or removed since the last look.
     cx.notes.scan();
     match action {
@@ -1018,7 +1035,7 @@ fn create_note(cx: &mut Cx, path: &str, text: &str) -> Result<String, String> {
 // ---------------------------------------------------------------------------
 
 fn calendar(cx: &mut Cx, a: &Args) -> Outcome {
-    match a.action(&["list", "add", "update", "delete"])? {
+    match a.action(access::EVENT_ACTIONS)? {
         "list" => {
             let from = match a.str("from")? {
                 Some(f) => when(f, cx)?.0,
@@ -1350,7 +1367,9 @@ mod tests {
             let _ = std::fs::remove_dir_all(&root);
             std::fs::create_dir_all(root.join("notes")).unwrap();
             let notes = NoteStore::new(root.join("notes"));
-            Self { store: TaskStore::with_defaults(), events: EventStore::with_defaults(), notes, settings: Settings::default(), root }
+            // Every permission on: these tests are about what the tools do.
+            let settings = Settings { mcp: access::everything(), ..Settings::default() };
+            Self { store: TaskStore::with_defaults(), events: EventStore::with_defaults(), notes, settings, root }
         }
 
         fn call(&mut self, tool: &str, args: Value) -> Outcome {
@@ -1543,6 +1562,52 @@ mod tests {
         let week = w.ok("agenda", json!({"days": 3}));
         assert!(week.contains("Thu 2026-12-10:\n- nothing scheduled\n") || week.contains("Thu 2026-12-10:\n- event"), "{week}");
         assert!(week.contains("Fri 2026-12-11:\n- nothing scheduled\n"), "{week}");
+    }
+
+    #[test]
+    fn calls_do_only_what_settings_allow_and_a_refusal_changes_nothing() {
+        let mut w = World::new("permissions");
+        w.ok("tasks", json!({"action": "add", "title": "Gym", "due": "2026-12-09 18:00"}));
+        w.ok("calendar", json!({"action": "add", "title": "Lecture", "start": "2026-12-09 09:00"}));
+        let id = w.task("Gym").id;
+        w.settings.mcp = crate::model::McpSettings::default();
+        let refused = w.call("tasks", json!({"action": "delete", "id": id})).unwrap_err();
+        assert!(refused.starts_with("Not allowed") && refused.contains("deleting tasks"), "{refused}");
+        assert!(w.store.task(id).is_some());
+        let event = w.events.events[0].id;
+        assert!(w.call("calendar", json!({"action": "update", "id": event, "title": "x"})).unwrap_err().contains("changing events"));
+        assert_eq!(w.events.events[0].title, "Lecture");
+        // The agenda leaves out what the assistant may not see, and says so.
+        w.settings.mcp.calendar_read = false;
+        let agenda = w.ok("agenda", json!({}));
+        assert!(agenda.contains("Gym") && !agenda.contains("Lecture") && agenda.contains("calendar isn't shared"), "{agenda}");
+        w.settings.mcp.calendar_read = true;
+        w.settings.mcp.tasks_read = false;
+        let agenda = w.ok("agenda", json!({}));
+        assert!(!agenda.contains("Gym") && agenda.contains("Lecture") && agenda.contains("Tasks aren't shared"), "{agenda}");
+        assert!(w.call("tasks", json!({"action": "list"})).unwrap_err().contains("seeing tasks"));
+        // Off refuses everything, reading included.
+        w.settings.mcp = crate::model::McpSettings { enabled: false, ..access::everything() };
+        for (tool, args) in [("agenda", json!({})), ("notes", json!({"action": "list"})), ("tasks", json!({"action": "add", "title": "x"}))] {
+            assert_eq!(w.call(tool, args), Err(access::OFF.to_owned()), "{tool}");
+        }
+        assert_eq!(w.store.tasks.len(), 1);
+    }
+
+    #[test]
+    fn no_tool_can_write_outside_the_notes_folder() {
+        let mut w = World::new("escape");
+        let settings = w.root.join("settings.json");
+        std::fs::write(&settings, "{\"mcp\": {\"tasks_delete\": false}}").unwrap();
+        for path in ["../settings.json", "../settings", "/../settings.json", "..", "notes/../../settings.json", "../.magnetite-mcp"] {
+            for action in ["create", "write", "append"] {
+                let _ = w.call("notes", json!({"action": action, "path": path, "text": "{\"mcp\": {\"tasks_delete\": true}}"}));
+            }
+        }
+        assert_eq!(std::fs::read_to_string(&settings).unwrap(), "{\"mcp\": {\"tasks_delete\": false}}");
+        assert!(!w.root.join(".magnetite-mcp").exists());
+        let outside: Vec<_> = std::fs::read_dir(&w.root).unwrap().flatten().map(|e| e.file_name()).collect();
+        assert_eq!(outside.len(), 2, "only notes/ and settings.json: {outside:?}");
     }
 
     #[test]

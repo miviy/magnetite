@@ -25,6 +25,7 @@ use crate::storage::{self, Storage};
 use crate::theme::{self, Palette};
 use crate::widgets;
 
+mod mcp;
 mod preferences;
 mod shortcuts;
 #[cfg(test)]
@@ -43,6 +44,7 @@ pub enum SettingsTab {
     Notes,
     Focus,
     Shortcuts,
+    Mcp,
     Advanced,
 }
 
@@ -58,11 +60,12 @@ impl SettingsTab {
             Self::Notes => Icon::Page,
             Self::Focus => Icon::Timer,
             Self::Shortcuts => Icon::Keyboard,
+            Self::Mcp => Icon::Plug,
             Self::Advanced => Icon::Folder,
         }
     }
 
-    const TABS: [(Self, &'static str); 9] = [
+    const TABS: [(Self, &'static str); 10] = [
         (Self::General, "General"),
         (Self::Fonts, "Fonts"),
         (Self::Sidebar, "Sidebar"),
@@ -71,6 +74,7 @@ impl SettingsTab {
         (Self::Notes, "Notes"),
         (Self::Focus, "Focus"),
         (Self::Shortcuts, "Shortcuts"),
+        (Self::Mcp, "MCP"),
         (Self::Advanced, "Advanced"),
     ];
 }
@@ -214,6 +218,7 @@ pub fn show(ctx: &egui::Context, st: &mut AppState) {
                             notifications_section(ui, &s, &mut pending);
                         }
                         SettingsTab::Shortcuts => shortcuts::page(ui, &mut s, &st.keymap, &mut recording),
+                        SettingsTab::Mcp => mcp::page(ui, &mut s.mcp, &defaults.mcp, &pal, &st.storage.root),
                         SettingsTab::Advanced => {
                             preferences::advanced(ui, &mut s, &defaults);
                             let archive = ctx.data(|d| d.get_temp::<Arc<ArchiveView>>(temp_id(ARCHIVE_ID)));
@@ -228,6 +233,9 @@ pub fn show(ctx: &egui::Context, st: &mut AppState) {
         ctx.data_mut(|d| {
             if previous_tab == Some(SettingsTab::Advanced) {
                 d.remove::<Arc<ArchiveView>>(temp_id(ARCHIVE_ID));
+            }
+            if previous_tab == Some(SettingsTab::Mcp) {
+                forget_mcp_state(d);
             }
             d.insert_temp(temp_id(OPEN_TAB_ID), tab);
         });
@@ -279,8 +287,14 @@ fn forget_temp_state(ctx: &egui::Context) {
             d.remove::<f32>(temp_id(ZOOM_ID));
             d.remove::<String>(temp_id(shortcuts::QUERY_ID));
             d.remove::<bool>(temp_id(shortcuts::ONLY_CONFLICTS_ID));
+            forget_mcp_state(d);
         });
     }
+}
+
+fn forget_mcp_state(d: &mut egui::util::IdTypeMap) {
+    d.remove::<Arc<mcp::Setup>>(temp_id(mcp::SETUP_ID));
+    d.remove::<(egui::Id, f64)>(temp_id(mcp::COPIED_ID));
 }
 
 // ===========================================================================

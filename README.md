@@ -41,7 +41,7 @@ On macOS, run `./scripts/bundle-macos.sh` to build a standalone **Magnetite.app*
 
 Magnetite includes an [MCP](https://modelcontextprotocol.io) server, so Claude or ChatGPT can answer "what do I need to do today?", add and finish tasks, put events on your calendar, and read, search and write your notes. It runs on your computer and your assistant starts it: there is nothing to sign up for and nothing to keep running. What the assistant reads (a task list, a note) goes to that assistant's service like anything else you share in the chat.
 
-The server is the Magnetite program itself, started as `magnetite mcp`. Give your assistant the program's full path. For the app built by `./scripts/bundle-macos.sh`, that is `…/target/Magnetite.app/Contents/MacOS/magnetite`.
+The server is the Magnetite program itself, started as `magnetite mcp`. Give your assistant the program's full path. For the app built by `./scripts/bundle-macos.sh`, that is `…/target/Magnetite.app/Contents/MacOS/magnetite`. **Settings > MCP** shows the exact setup for your copy, with the program's path filled in and a Copy button, and how to remove it again.
 
 - **Claude Desktop**: Settings > Developer > Edit Config, then add Magnetite to `claude_desktop_config.json` and restart Claude:
 
@@ -53,7 +53,7 @@ The server is the Magnetite program itself, started as `magnetite mcp`. Give you
   }
   ```
 
-- **Claude Code**: `claude mcp add magnetite -- /full/path/to/magnetite mcp`
+- **Claude Code**: `claude mcp add --scope user magnetite -- /full/path/to/magnetite mcp`
 - **ChatGPT desktop app and Codex**: in ChatGPT, Settings > MCP servers > Add server, choose STDIO, and enter the path with the argument `mcp`. Save the server, then select **Restart**. Or add it to `~/.codex/config.toml`, which ChatGPT and Codex share:
 
   ```toml
@@ -69,6 +69,10 @@ The assistant gets four tools, kept small so they take little of its attention: 
 While Magnetite is open, the assistant's changes go through the window: they show up at once and are saved right away, a note at the bottom says what changed, and a task or a whole event the assistant deleted can be brought back with its **Undo**. Deleting one occurrence of a repeating event has no Undo. Unsaved typing in the open note is saved first, so nothing you wrote is overwritten. While Magnetite is closed, the server works on the files directly, one change at a time. Either way, edited notes and tasks keep their earlier versions in their history.
 
 To use another data folder, add `--data-dir /path/to/folder` after `mcp`.
+
+**What an assistant may do** is up to you, in Settings > MCP. Each kind of data has its own switches: see, add, change and delete tasks; see, add, change and delete events; read, create and append to, and replace or edit notes. The recommended settings let an assistant see and add everything and change what Magnetite keeps earlier versions of (tasks and notes); deleting anything, and changing events, is off until you turn it on. A call that isn't allowed changes nothing, and Magnetite shows a note saying what was blocked. **Allow assistants** turns it all off at once: Magnetite stops listening, `magnetite mcp` won't start, and a running one refuses every call. These switches cover Magnetite's own tools; an assistant that can also run commands or edit files on your computer isn't limited by them.
+
+To remove Magnetite from an assistant, delete the `magnetite` entry you added (Claude Desktop: from `mcpServers`; ChatGPT and Codex: the `[mcp_servers.magnetite]` lines), or run `claude mcp remove magnetite`, then restart the assistant.
 
 ## Data
 

@@ -1,0 +1,325 @@
+//! What an assistant may do: Settings > MCP, checked on every call.
+//!
+//! Every call goes through `tools::call`, which asks [`check`] before it
+//! touches anything, both in the window and in the server working on the
+//! files. An action this module doesn't name is refused, so a new action
+//! can't be used until it has a permission here.
+//!
+//! The permissions come from the window's memory or from `settings.json`.
+//! No tool can change them: tools only see `&Settings`, and notes can only
+//! be written under `notes/`. So an assistant can't widen its own access
+//! through Magnetite's tools.
+
+use serde_json::Value;
+
+use crate::model::McpSettings;
+
+/// What a refusal tells the assistant when assistant access is off.
+pub const OFF: &str = "Assistant access is turned off in Magnetite (Settings > MCP). Nothing was read or changed.";
+
+/// The actions of each tool, as their schemas list them.
+pub const TASK_ACTIONS: &[&str] = &["list", "get", "add", "update", "delete", "lists"];
+pub const NOTE_ACTIONS: &[&str] = &["list", "search", "read", "create", "write", "append", "edit"];
+pub const EVENT_ACTIONS: &[&str] = &["list", "add", "update", "delete"];
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Area {
+    Tasks,
+    Calendar,
+    Notes,
+}
+
+impl Area {
+    pub const ALL: [Area; 3] = [Area::Tasks, Area::Calendar, Area::Notes];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Area::Tasks => "Tasks",
+            Area::Calendar => "Calendar",
+            Area::Notes => "Notes",
+        }
+    }
+}
+
+/// One thing an assistant can be allowed to do.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Perm {
+    TasksRead,
+    TasksAdd,
+    TasksChange,
+    TasksDelete,
+    CalendarRead,
+    CalendarAdd,
+    CalendarChange,
+    CalendarDelete,
+    NotesRead,
+    NotesAdd,
+    NotesChange,
+}
+
+impl Perm {
+    pub const ALL: [Perm; 11] = [
+        Perm::TasksRead,
+        Perm::TasksAdd,
+        Perm::TasksChange,
+        Perm::TasksDelete,
+        Perm::CalendarRead,
+        Perm::CalendarAdd,
+        Perm::CalendarChange,
+        Perm::CalendarDelete,
+        Perm::NotesRead,
+        Perm::NotesAdd,
+        Perm::NotesChange,
+    ];
+
+    pub fn area(self) -> Area {
+        use Perm::*;
+        match self {
+            TasksRead | TasksAdd | TasksChange | TasksDelete => Area::Tasks,
+            CalendarRead | CalendarAdd | CalendarChange | CalendarDelete => Area::Calendar,
+            NotesRead | NotesAdd | NotesChange => Area::Notes,
+        }
+    }
+
+    /// The row's label in Settings > MCP, under its area's heading.
+    pub fn label(self) -> &'static str {
+        use Perm::*;
+        match self {
+            TasksRead => "See tasks and lists",
+            TasksAdd => "Add tasks",
+            TasksChange => "Change tasks",
+            TasksDelete => "Delete tasks",
+            CalendarRead => "See events",
+            CalendarAdd => "Add events",
+            CalendarChange => "Change events",
+            CalendarDelete => "Delete events",
+            NotesRead => "Read and search notes",
+            NotesAdd => "Create and append",
+            NotesChange => "Replace and edit text",
+        }
+    }
+
+    pub fn help(self) -> &'static str {
+        use Perm::*;
+        match self {
+            TasksRead => "List and search tasks and lists, and see them in the agenda.",
+            TasksAdd => "Add new tasks.",
+            TasksChange => "Edit, complete, reschedule and move tasks. Earlier versions are kept in the task history.",
+            TasksDelete => "Delete tasks. While Magnetite is open, a deleted task can be brought back with Undo.",
+            CalendarRead => "List and search events, and see them in the agenda.",
+            CalendarAdd => "Add new events.",
+            CalendarChange => "Edit and move events. Events keep no earlier versions.",
+            CalendarDelete => "Delete events, or one day of a repeating event.",
+            NotesRead => "List, search and read notes.",
+            NotesAdd => "Create notes, and add text at the end of a note.",
+            NotesChange => "Replace a note's text or edit part of it. Replaced text stays in the note's history.",
+        }
+    }
+
+    /// What it allows, for a refusal: "deleting tasks".
+    fn doing(self) -> &'static str {
+        use Perm::*;
+        match self {
+            TasksRead => "seeing tasks",
+            TasksAdd => "adding tasks",
+            TasksChange => "changing tasks",
+            TasksDelete => "deleting tasks",
+            CalendarRead => "seeing the calendar",
+            CalendarAdd => "adding events",
+            CalendarChange => "changing events",
+            CalendarDelete => "deleting events",
+            NotesRead => "reading notes",
+            NotesAdd => "adding notes",
+            NotesChange => "changing note text",
+        }
+    }
+
+    pub fn slot(self, s: &mut McpSettings) -> &mut bool {
+        use Perm::*;
+        match self {
+            TasksRead => &mut s.tasks_read,
+            TasksAdd => &mut s.tasks_add,
+            TasksChange => &mut s.tasks_change,
+            TasksDelete => &mut s.tasks_delete,
+            CalendarRead => &mut s.calendar_read,
+            CalendarAdd => &mut s.calendar_add,
+            CalendarChange => &mut s.calendar_change,
+            CalendarDelete => &mut s.calendar_delete,
+            NotesRead => &mut s.notes_read,
+            NotesAdd => &mut s.notes_add,
+            NotesChange => &mut s.notes_change,
+        }
+    }
+
+    pub fn allowed(self, s: &McpSettings) -> bool {
+        use Perm::*;
+        match self {
+            TasksRead => s.tasks_read,
+            TasksAdd => s.tasks_add,
+            TasksChange => s.tasks_change,
+            TasksDelete => s.tasks_delete,
+            CalendarRead => s.calendar_read,
+            CalendarAdd => s.calendar_add,
+            CalendarChange => s.calendar_change,
+            CalendarDelete => s.calendar_delete,
+            NotesRead => s.notes_read,
+            NotesAdd => s.notes_add,
+            NotesChange => s.notes_change,
+        }
+    }
+}
+
+/// The permission an action needs, or `None` for one Magnetite doesn't
+/// know (which is refused).
+pub fn needs(tool: &str, action: &str) -> Option<Perm> {
+    use Perm::*;
+    Some(match (tool, action) {
+        ("tasks", "list" | "get" | "lists") => TasksRead,
+        ("tasks", "add") => TasksAdd,
+        ("tasks", "update") => TasksChange,
+        ("tasks", "delete") => TasksDelete,
+        ("calendar", "list") => CalendarRead,
+        ("calendar", "add") => CalendarAdd,
+        ("calendar", "update") => CalendarChange,
+        ("calendar", "delete") => CalendarDelete,
+        ("notes", "list" | "search" | "read") => NotesRead,
+        ("notes", "create" | "append") => NotesAdd,
+        ("notes", "write" | "edit") => NotesChange,
+        _ => return None,
+    })
+}
+
+/// Why a call may not run.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Refused {
+    /// Assistant access is off.
+    Off,
+    /// The user turned this off; says what, as in [`Perm::doing`].
+    Denied(&'static str),
+    /// A tool or action Magnetite doesn't know, or a call without one.
+    Invalid(String),
+}
+
+impl Refused {
+    pub fn message(&self) -> String {
+        match self {
+            Refused::Off => OFF.to_owned(),
+            Refused::Denied(doing) => {
+                format!("Not allowed: the user has turned off {doing} for assistants in Magnetite (Settings > MCP). Nothing was changed.")
+            }
+            Refused::Invalid(why) => why.clone(),
+        }
+    }
+}
+
+/// Whether `tool` may run with `args`. Anything not named here is refused.
+pub fn check(s: &McpSettings, tool: &str, args: &Value) -> Result<(), Refused> {
+    if !s.enabled {
+        return Err(Refused::Off);
+    }
+    let actions = match tool {
+        // The agenda shows what the user lets the assistant see (tools::agenda).
+        "agenda" if s.tasks_read || s.calendar_read => return Ok(()),
+        "agenda" => return Err(Refused::Denied("seeing tasks and the calendar")),
+        "tasks" => TASK_ACTIONS,
+        "notes" => NOTE_ACTIONS,
+        "calendar" => EVENT_ACTIONS,
+        _ => return Err(Refused::Invalid(format!("Unknown tool {tool}"))),
+    };
+    let action = match args.get("action") {
+        None | Some(Value::Null) => return Err(Refused::Invalid("action is required".into())),
+        Some(Value::String(a)) => a.as_str(),
+        Some(_) => return Err(Refused::Invalid("action must be a string".into())),
+    };
+    match needs(tool, action) {
+        Some(p) if p.allowed(s) => Ok(()),
+        Some(p) => Err(Refused::Denied(p.doing())),
+        None => Err(Refused::Invalid(format!("Unknown action \u{201c}{action}\u{201d}. Actions: {}", actions.join(", ")))),
+    }
+}
+
+/// Every permission on, for tests of what the tools do.
+#[cfg(test)]
+pub fn everything() -> McpSettings {
+    let mut s = McpSettings::default();
+    for p in Perm::ALL {
+        *p.slot(&mut s) = true;
+    }
+    s
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn every_listed_action_has_a_permission_and_nothing_else_does() {
+        for (tool, actions) in [("tasks", TASK_ACTIONS), ("notes", NOTE_ACTIONS), ("calendar", EVENT_ACTIONS)] {
+            for action in actions {
+                assert!(needs(tool, action).is_some(), "{tool} {action} has no permission");
+            }
+            for odd in ["", "LIST", "remove", "rename", "move", "settings"] {
+                assert_eq!(needs(tool, odd), None, "{tool} {odd}");
+            }
+        }
+        assert_eq!(needs("shell", "list"), None);
+        // Each permission is reachable from some action, and its slot is its own.
+        for p in Perm::ALL {
+            let mut s = McpSettings { enabled: true, ..everything() };
+            *p.slot(&mut s) = false;
+            assert!(!p.allowed(&s));
+            assert_eq!(Perm::ALL.iter().filter(|q| !q.allowed(&s)).count(), 1, "{p:?} shares a field");
+        }
+    }
+
+    #[test]
+    fn the_recommended_defaults_read_and_add_but_never_delete() {
+        let s = McpSettings::default();
+        assert!(s.enabled);
+        for p in Perm::ALL {
+            let label = p.label();
+            match p {
+                Perm::TasksDelete | Perm::CalendarDelete | Perm::CalendarChange => assert!(!p.allowed(&s), "{label}"),
+                _ => assert!(p.allowed(&s), "{label}"),
+            }
+        }
+        let call = |tool: &str, action: &str| check(&s, tool, &json!({"action": action}));
+        assert_eq!(call("tasks", "delete"), Err(Refused::Denied("deleting tasks")));
+        assert_eq!(call("calendar", "update"), Err(Refused::Denied("changing events")));
+        assert_eq!(call("tasks", "update"), Ok(()));
+        assert_eq!(call("notes", "append"), Ok(()));
+    }
+
+    #[test]
+    fn unknown_or_missing_actions_and_tools_are_refused() {
+        let s = everything();
+        assert!(matches!(check(&s, "tasks", &json!({"action": "purge"})), Err(Refused::Invalid(m)) if m.contains("Actions: list, get")));
+        assert_eq!(check(&s, "tasks", &json!({})), Err(Refused::Invalid("action is required".into())));
+        assert_eq!(check(&s, "tasks", &Value::Null), Err(Refused::Invalid("action is required".into())));
+        assert_eq!(check(&s, "notes", &json!({"action": 3})), Err(Refused::Invalid("action must be a string".into())));
+        assert!(matches!(check(&s, "settings", &json!({"action": "update"})), Err(Refused::Invalid(_))));
+        assert_eq!(check(&s, "agenda", &json!({})), Ok(()));
+    }
+
+    #[test]
+    fn turned_off_refuses_everything_and_the_agenda_needs_something_to_show() {
+        let off = McpSettings { enabled: false, ..everything() };
+        for tool in ["agenda", "tasks", "notes", "calendar", "anything"] {
+            assert_eq!(check(&off, tool, &json!({"action": "list"})), Err(Refused::Off), "{tool}");
+        }
+        let mut s = everything();
+        s.tasks_read = false;
+        assert_eq!(check(&s, "agenda", &json!({})), Ok(()));
+        s.calendar_read = false;
+        assert!(matches!(check(&s, "agenda", &json!({})), Err(Refused::Denied(_))));
+    }
+
+    #[test]
+    fn a_settings_file_without_permissions_gets_the_recommended_ones() {
+        let s: McpSettings = serde_json::from_str(r#"{"tasks_delete": true, "unknown": 1}"#).unwrap();
+        assert_eq!(s, McpSettings { tasks_delete: true, ..McpSettings::default() });
+        let off: crate::model::Settings = serde_json::from_str(r#"{"mcp": {"enabled": false}}"#).unwrap();
+        assert!(!off.mcp.enabled && off.mcp.tasks_read);
+    }
+}

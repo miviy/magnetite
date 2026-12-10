@@ -134,7 +134,7 @@ fn main() -> eframe::Result {
         #[cfg(target_os = "macos")]
         macos_quit::install(&cc.egui_ctx);
         let mut app = app::MagnetiteApp::new(cc, root, integrated);
-        app.listen_for_assistants(&cc.egui_ctx);
+        app.sync_assistants(&cc.egui_ctx);
         Ok(Box::new(app))
     }))
 }
