@@ -264,7 +264,7 @@ impl Style {
     /// Height of a line of body text, which is also the spacing of the
     /// notebook paper rules below the text.
     pub(crate) fn line_height(&self, ui: &egui::Ui) -> f32 {
-        ui.fonts_mut(|fonts| fonts.row_height(&FontId::proportional(self.size)))
+        ui.fonts_mut(|fonts| fonts.row_height(&theme::note(self.size)))
     }
 
     pub(crate) fn from_ui(ui: &egui::Ui, s: &Settings) -> Self {
@@ -642,10 +642,12 @@ impl Style {
         TextFormat {
             font_id: if span.face.code || kind == Block::Table {
                 FontId::monospace(size)
-            } else if heading > 0 || span.face.bold {
-                theme::bold(size)
+            } else if heading > 0 {
+                theme::heading(size)
+            } else if span.face.bold {
+                theme::note_bold(size)
             } else {
-                FontId::proportional(size)
+                theme::note(size)
             },
             color,
             italics: span.face.italic || matches!(kind, Block::Item(List::Quote, _)),

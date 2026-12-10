@@ -621,6 +621,14 @@ pub fn peek_standard_title_bar(root: &Path) -> bool {
 
 pub fn sanitize_settings(mut s: Settings) -> Settings {
     let d = Settings::default();
+    // Settings from before font choices: "System fonts" off meant egui's own font.
+    if s.legacy_system_fonts.take() == Some(false) && s.fonts == d.fonts {
+        let builtin = crate::fonts::Preset::Builtin.id();
+        s.fonts.interface = builtin.into();
+        s.fonts.notes = builtin.into();
+        s.fonts.headings = builtin.into();
+    }
+    crate::fonts::sanitize(&mut s.fonts);
     if !(0.2..=5.0).contains(&s.zoom) || !s.zoom.is_finite() {
         s.zoom = d.zoom;
     }
@@ -1072,5 +1080,28 @@ mod tests {
         let s = sanitize_settings(s);
         assert_eq!(s.zoom, 1.0);
         assert_eq!(s.editor_font_size, Settings::default().editor_font_size);
+    }
+
+    #[test]
+    fn settings_from_before_font_choices_keep_their_font() {
+        let dir = tmpdir("legacy-fonts");
+        let storage = Storage::new(dir.clone());
+        storage.ensure_dirs().unwrap();
+        fs::write(storage.settings_path(), br#"{"system_fonts": false, "zoom": 1.25}"#).unwrap();
+        let (s, error) = storage.load_settings();
+        assert!(error.is_none());
+        assert_eq!((s.fonts.interface.as_str(), s.fonts.notes.as_str(), s.fonts.code.as_str()), ("builtin", "builtin", "builtin"));
+        assert_eq!(s.legacy_system_fonts, None);
+        storage.save_settings(&s).unwrap();
+        let saved = fs::read_to_string(storage.settings_path()).unwrap();
+        assert!(!saved.contains("system_fonts"), "the old key isn't written again");
+        assert_eq!(storage.load_settings().0, s);
+
+        // A choice from a later version falls back instead of breaking the file.
+        fs::write(storage.settings_path(), br#"{"system_fonts": true, "fonts": {"interface": "handwriting", "code": "serif"}}"#).unwrap();
+        let (s, error) = storage.load_settings();
+        assert!(error.is_none());
+        assert_eq!((s.fonts.interface.as_str(), s.fonts.code.as_str()), ("system", "serif"));
+        fs::remove_dir_all(dir).unwrap();
     }
 }

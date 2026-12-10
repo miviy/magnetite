@@ -16,7 +16,7 @@ impl Window {
         let root = std::env::temp_dir().join(format!("magnetite-settings-ui-{tag}-{}", std::process::id()));
         let mut st = AppState::new(Storage::new(root));
         let ctx = egui::Context::default();
-        ctx.set_fonts(theme::fonts(false));
+        ctx.set_fonts(theme::builtin_fonts());
         theme::apply(&ctx, &st.settings);
         st.show_settings = true;
         let mut window = Self {
@@ -165,6 +165,7 @@ fn settings_tabs_are_reachable_and_browsing_keeps_preferences_clean() {
             assert!(window.position("Theme").x > general.x + 50.0);
         }
         for (tab, label) in [
+            ("Fonts", "Preview"),
             ("Tasks", "Compact rows"),
             ("Notes", "Formatting toolbar"),
             ("Focus", "Focus session"),
@@ -192,6 +193,75 @@ fn settings_tabs_are_reachable_and_browsing_keeps_preferences_clean() {
         assert_eq!(window.st.settings, before);
         assert!(!window.st.settings_dirty);
     }
+}
+
+#[test]
+fn the_fonts_page_sets_one_font_for_all_text_or_one_per_area() {
+    use crate::fonts::{Area, Preset};
+    let mut window = Window::new("fonts", egui::vec2(1180.0, 760.0));
+    window.click_label("Fonts");
+    assert!(window.visible("Text") && window.visible("Code") && window.visible("Preview"));
+    assert!(!window.visible("Note text"), "one font for all text until asked otherwise");
+    let shown = |p: Preset, area: Area| format!("{} ({})", p.label(), p.detail(area));
+
+    // All text in the built-in font.
+    window.click_row("Text", &shown(Preset::System, Area::Interface));
+    window.click_label("Built-in");
+    assert_eq!(window.st.settings.fonts.interface, "builtin");
+    assert!(window.st.settings_dirty);
+
+    // Each area starts from the font all text had.
+    window.click_label("Each area");
+    let fonts = &window.st.settings.fonts;
+    assert!(fonts.per_area);
+    assert_eq!((fonts.notes.as_str(), fonts.headings.as_str()), ("builtin", "builtin"));
+    assert!(window.visible("Interface") && window.visible("Note text") && window.visible("Headings"));
+    window.click_row("Headings", &shown(Preset::Builtin, Area::Headings));
+    window.click_label("Monospace");
+    assert_eq!(window.st.settings.fonts.headings, "mono");
+    assert_eq!(window.st.settings.fonts.notes, "builtin", "only headings changed");
+    // The code menu names egui's code font.
+    window.position(&shown(Preset::Builtin, Area::Code));
+
+    // A font file chosen meanwhile is listed and used for the area that asked.
+    let dir = std::env::temp_dir().join(format!("magnetite-window-fonts-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("Reading.ttf");
+    std::fs::write(&path, &*egui::FontDefinitions::default().font_data["Ubuntu-Light"].font).unwrap();
+    let text = path.to_string_lossy().into_owned();
+    let checked = crate::fonts::Checked { stamp: crate::fonts::check(&path).unwrap(), path: path.clone() };
+    let per_area = window.st.settings.fonts.per_area;
+    let add = |area: Area, was: &str| crate::fonts::Purpose::Add { area: Some(area), was: was.into(), per_area };
+    window.st.font_pick = Some(crate::fonts::Pick::finished(add(Area::Notes, "builtin"), Ok(Some(checked))));
+    window.settle();
+    assert!(window.st.font_pick.is_none());
+    assert_eq!(window.st.settings.fonts.notes, format!("file:{text}"));
+    assert_eq!(window.st.settings.fonts.files, std::slice::from_ref(&text));
+    window.position("Reading.ttf");
+    assert!(!window.visible("Check again"), "it passed and hasn't changed");
+    // Unchanged, but it couldn't be read when fonts were last applied.
+    window.st.font_failed_files = vec![text.clone()];
+    window.settle();
+    window.position("couldn't be used");
+    window.position("Check again");
+    window.st.font_failed_files.clear();
+    // A file that no longer matches its check offers another.
+    window.st.settings.fonts.checked.clear();
+    window.settle();
+    window.position("Check again");
+    // A file that can't be used is named in a message instead.
+    window.st.font_pick = Some(crate::fonts::Pick::finished(add(Area::Code, "builtin"), Err("\u{201c}Broken.ttf\u{201d} can't be used".into())));
+    window.settle();
+    assert_eq!(window.st.settings.fonts.code, "builtin");
+    assert!(window.st.toasts.iter().any(|t| t.text.contains("Broken.ttf")));
+
+    // Back to one font: notes and headings follow it again.
+    window.click_label("All text");
+    assert_eq!(crate::fonts::Area::Notes.choice(&window.st.settings.fonts), "builtin");
+    assert!(window.st.save_all());
+    let reopened = AppState::new(window.st.storage.clone());
+    assert_eq!(reopened.settings.fonts, window.st.settings.fonts);
+    std::fs::remove_dir_all(dir).unwrap();
 }
 
 #[test]
@@ -330,7 +400,7 @@ fn the_shortcuts_page_keeps_its_width_with_wide_fonts() {
     // Wide fonts (DejaVu on Linux) once made the search row overflow, and the
     // window grew a little every frame. Enlarged glyphs reproduce that.
     let mut window = Window::new("shortcuts-width", egui::vec2(1180.0, 760.0));
-    let mut fonts = theme::fonts(false);
+    let mut fonts = theme::builtin_fonts();
     for data in fonts.font_data.values_mut() {
         Arc::make_mut(data).tweak.scale = 1.35;
     }

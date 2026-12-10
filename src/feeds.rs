@@ -120,7 +120,7 @@ fn system_tool(unix_path: &str, windows_system32: &str, name: &str) -> Command {
     if !unix_path.is_empty() && Path::new(unix_path).is_file() { Command::new(unix_path) } else { Command::new(name) }
 }
 
-fn hide_console(_cmd: &mut Command) {
+pub(crate) fn hide_console(_cmd: &mut Command) {
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
@@ -264,6 +264,7 @@ pub type Picked = Result<Option<PathBuf>, String>;
 pub enum PickKind {
     Calendar,
     Image,
+    Font,
 }
 
 /// Show the system's "open file" dialog on a helper thread.
@@ -285,10 +286,11 @@ fn no_picker(kind: PickKind) -> &'static str {
     match kind {
         PickKind::Calendar => "No file chooser is available. Drop the .ics file onto the window instead.",
         PickKind::Image => "No file chooser is available. Drop the image onto the note instead.",
+        PickKind::Font => "No file chooser is available on this computer.",
     }
 }
 
-fn pick_file(kind: PickKind) -> Picked {
+pub(crate) fn pick_file(kind: PickKind) -> Picked {
     // Prompt, macOS types, Windows filter, Linux title and patterns.
     let (prompt, mac_types, win_filter, title, patterns) = match kind {
         PickKind::Calendar => (
@@ -304,6 +306,13 @@ fn pick_file(kind: PickKind) -> Picked {
             "Images|*.png;*.jpg;*.jpeg;*.gif;*.webp;*.bmp;*.svg;*.heic;*.tif;*.tiff",
             "Choose an image",
             "*.png *.jpg *.jpeg *.gif *.webp *.bmp *.svg *.heic *.tif *.tiff *.PNG *.JPG *.JPEG *.GIF *.WEBP *.BMP",
+        ),
+        PickKind::Font => (
+            "Choose a font file (.ttf, .otf or .ttc)",
+            r#"{"public.font"}"#,
+            "Fonts (*.ttf;*.otf;*.ttc)|*.ttf;*.otf;*.ttc;*.otc",
+            "Choose a font",
+            "*.ttf *.otf *.ttc *.otc *.TTF *.OTF *.TTC *.OTC",
         ),
     };
     let candidates: Vec<Command> = if cfg!(target_os = "macos") {
@@ -321,26 +330,41 @@ fn pick_file(kind: PickKind) -> Picked {
         c.args(["-NoProfile", "-NonInteractive", "-STA", "-Command", &script]);
         vec![c]
     } else {
-        let label = if kind == PickKind::Calendar { "Calendar files (.ics)" } else { "Images" };
+        let label = match kind {
+            PickKind::Calendar => "Calendar files (.ics)",
+            PickKind::Image => "Images",
+            PickKind::Font => "Fonts",
+        };
         let mut z = Command::new("zenity");
         z.args(["--file-selection", &format!("--title={title}"), &format!("--file-filter={label} | {patterns}")]);
         let mut k = Command::new("kdialog");
         k.args(["--getopenfilename", ".", &format!("{patterns}|{label}")]);
         vec![z, k]
     };
+    let mut failed = None;
     for mut cmd in candidates {
-        cmd.stdin(Stdio::null()).stderr(Stdio::null());
+        cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
         hide_console(&mut cmd);
         match cmd.output() {
-            Ok(out) => {
-                // A cancelled dialog exits with an error and prints nothing.
-                return Ok((out.status.success()).then(|| path_from_output(out.stdout)).flatten());
-            }
+            Ok(out) if out.status.success() => return Ok(path_from_output(out.stdout)),
+            // A chooser that couldn't open its window (GTK exits with 1 then
+            // too, and says why): try the next.
+            Ok(out) if cant_open_display(&out.stderr) => failed = Some("The file chooser couldn't open its window".to_owned()),
+            // A cancelled dialog exits with 1.
+            Ok(out) if out.status.code() == Some(1) => return Ok(None),
+            // Anything else is a chooser that couldn't run: try the next.
+            Ok(out) => failed = Some(format!("The file chooser stopped unexpectedly ({})", out.status)),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
             Err(e) => return Err(format!("Could not open the file chooser: {e}")),
         }
     }
-    Err(no_picker(kind).into())
+    Err(failed.unwrap_or_else(|| no_picker(kind).into()))
+}
+
+/// Whether a chooser's error output says it couldn't reach the display:
+/// GTK 3 prints "cannot open display", GTK 4 "Failed to open display".
+fn cant_open_display(stderr: &[u8]) -> bool {
+    String::from_utf8_lossy(stderr).to_lowercase().contains("open display")
 }
 
 /// The chosen path, without the line end the chooser prints. On macOS and
@@ -407,6 +431,14 @@ pub fn export_file_name(calendar: &str, day: chrono::NaiveDate) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_chooser_that_cant_open_its_window_isnt_a_cancel() {
+        assert!(cant_open_display(b"(zenity:4242): Gtk-WARNING **: 10:00:00.000: cannot open display: :0\n"));
+        assert!(cant_open_display(b"(zenity:4242): Gtk-WARNING **: Failed to open display\n"));
+        assert!(!cant_open_display(b"Gtk-Message: 10:00:00.000: GtkDialog mapped without a transient parent. This is discouraged.\n"));
+        assert!(!cant_open_display(b""));
+    }
 
     #[test]
     fn addresses_are_normalised_and_unsafe_ones_refused() {

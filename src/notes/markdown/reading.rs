@@ -115,7 +115,7 @@ fn paragraph_with(ui: &mut egui::Ui, text: &str, kind: Block, style: Style, out:
             links.push((char_pos..end, Target::Url(url, broken)));
         }
         if strong && !span.face.code {
-            format.font_id = crate::theme::bold(format.font_id.size);
+            format.font_id = crate::theme::strong(&format.font_id);
         }
         job.append(&shown, 0.0, format);
         char_pos = end;

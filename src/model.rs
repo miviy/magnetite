@@ -576,6 +576,40 @@ impl SortBy {
 }
 
 pub const TOOLTIP_DELAY_MS: std::ops::RangeInclusive<u16> = 100..=3000;
+
+/// Which typeface each part of the window uses. Choices are ids from
+/// `fonts::Preset::id` or `file:` and an absolute path, so a choice this
+/// build doesn't know falls back instead of breaking `settings.json`.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(default)]
+pub struct FontSettings {
+    /// Pick fonts per area; otherwise the interface font is used for all
+    /// text, and only code has its own.
+    pub per_area: bool,
+    pub interface: String,
+    pub notes: String,
+    pub headings: String,
+    pub code: String,
+    /// Font files the user added (absolute paths), offered in every menu.
+    pub files: Vec<String>,
+    /// Each file's size and modification time when it passed the font check
+    /// (`fonts::stamp`). A file that changed since is not used until checked again.
+    pub checked: std::collections::BTreeMap<String, String>,
+}
+
+impl Default for FontSettings {
+    fn default() -> Self {
+        Self {
+            per_area: false,
+            interface: "system".into(),
+            notes: "system".into(),
+            headings: "system".into(),
+            code: "builtin".into(),
+            files: Vec::new(),
+            checked: Default::default(),
+        }
+    }
+}
 pub const MAX_REMINDER_SNOOZE_MIN: u32 = 24 * 60;
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -632,8 +666,12 @@ pub struct Settings {
     pub editor_notebook_paper: bool,
     /// Seconds of idle typing before a note auto-saves.
     pub autosave_secs: f32,
-    /// Use system fonts so bold/headings render with a real bold face.
-    pub system_fonts: bool,
+    /// Typefaces of the interface, note text, headings and code (`fonts`).
+    pub fonts: FontSettings,
+    /// `system_fonts` from settings saved before font choices existed:
+    /// `false` asked for egui's own font. Read once, never written.
+    #[serde(rename = "system_fonts", skip_serializing)]
+    pub legacy_system_fonts: Option<bool>,
     /// Accent colour.
     pub accent: [u8; 3],
     /// Sidebar width (points).
@@ -732,7 +770,8 @@ impl Default for Settings {
             editor_show_backlinks: true,
             editor_notebook_paper: false,
             autosave_secs: 1.0,
-            system_fonts: true,
+            fonts: FontSettings::default(),
+            legacy_system_fonts: None,
             accent: [94, 129, 244],
             sidebar_width: 230.0,
             standard_title_bar: false,

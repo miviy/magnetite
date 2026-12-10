@@ -42,8 +42,8 @@ Key shared APIs:
   `resp.context_menu(|ui| crate::views::task_context_menu(ui, st, id));`
 * `views::DragTask(Id)`: the drag-and-drop payload for tasks. Use it for all task drags so
   drops onto sidebar lists work everywhere.
-* `theme::palette(ui, &st.settings)` -> shared colours; `theme::bold(size)` -> bold `FontId`
-  (a real bold system font if available); `widgets::{due_label, friendly_date, friendly_time,
+* `theme::palette(ui, &st.settings)` -> shared colours; `theme::bold(size)` -> bold interface
+  `FontId`; `widgets::{due_label, friendly_date, friendly_time,
   priority_color, list_color, pill, ellipsize, date_picker_button, time_picker}`.
 * Notes: `st.notes: NoteStore` (notes/store.rs), `st.open_note: Option<OpenNote>`,
   `st.open_note(rel)`, `st.flush_note()`. `OpenNote.last_edit = Some(Instant::now())` after edits
@@ -97,6 +97,43 @@ Keep new UI consistent with these shared pieces instead of styling each view by 
   them. Show keys with `st.keymap.hint(action)` or `st.keymap.tip(text, action)`; never write key
   text by hand. egui's own zoom keys are off (`zoom_with_keyboard = false`); zooming is a shortcut
   action too. Esc, Tab/Shift+Tab, palette navigation and Enter/Esc inside fields stay fixed.
+* **Fonts** (`fonts.rs`, families in `theme.rs`). Text uses six families: `Proportional`
+  (interface), `theme::bold` (interface bold), `theme::note` / `note_bold` (note text) and
+  `theme::heading` (note headings), and `Monospace` (code). Draw note text with those, never
+  `FontId::proportional`, so Settings > Fonts reaches it; `theme::strong` makes note text bold.
+  Every `FontDefinitions` given to egui must name all six (egui panics on an unknown family):
+  tests use `theme::builtin_fonts()`. Choices are string ids (`fonts::Preset::id`, or `file:` +
+  absolute path), so unknown ones fall back. Presets are typefaces the OS ships, found from a
+  table of paths per platform; nothing new is bundled. A preset moves on to its next typeface
+  when one fails to load; once all fail it says why on every rebuild and is disabled in the
+  menu. System and Monospace stand in for the built-in fonts only when nothing of theirs is
+  installed. A font file is read only when chosen,
+  once per process while unchanged, and leaked into `'static` (64 MB budget) because egui copies
+  owned font bytes for every font set. egui panics on a font its parser rejects, on a `head`
+  with no usable units per em, and on glyphs too large for its atlas. So every file passes
+  `fonts::faces` (stricter than skrifa's `FontRef::from_index`), and when it is added, a trial
+  render of every character in a child process (`magnetite check-font <file>`, at 1 px per em,
+  refusing glyphs over 8 em); a panic there ends the child, not the window. Files are drawn
+  unhinted, so outlines scale linearly and the trial bounds a glyph's size in em at every size.
+  In pixels it also grows with text size, zoom and the display's scale (8 em at 40 pt, 500%
+  and 2× is 3200 px), and the trial doesn't know the GPU's texture limit, which egui's atlas
+  can't exceed. So it is a bounded check of what egui panics on, not proof that any text
+  renders. Settings keep each file's stamp (size and mtime, its bold siblings' too) from the
+  check, with the files it drew identified by the SHA-256 of their bytes (`fonts::sha256`, std only), the bold sibling
+  marked; the child is told that file, prints what it drew, and the window loads only those
+  bytes. A check reads the files afresh, not bytes kept from before, since another file can
+  have the same size and time. A file is loaded only while its stamp and the bytes read match; otherwise the area
+  falls back to its default and the file list offers **Check again**. While a choice can't be
+  used, `MagnetiteApp` looks at the files every few seconds (waking a visible window for it),
+  so a file on a drive that comes back is used again (one that wasn't as its check found it when
+  the build read it, missing or with the bold beside it gone, counts as away until then); one
+  that is there but can't be read
+  (its permissions changed, say) is offered **Check again** instead. The
+  `fonts::tests::damaged_*` tests fuzz both checks. Font
+  files are opened with `O_NONBLOCK` and capped at 32 MB; the chooser thread reads and checks a
+  picked file. egui applies `set_fonts` when the next frame begins, so `MagnetiteApp` calls
+  `theme::fonts_changed()` then, and any cache of laid-out galleys must include
+  `theme::font_generation()` in its key.
 * **Save state** is a single indicator in the top bar (a quiet check mark, or "Saving…"), with the
   data folder or note path on hover. There is no separate status bar.
 

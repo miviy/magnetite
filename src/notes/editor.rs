@@ -362,7 +362,8 @@ struct LayoutCache {
     style: Style,
     width: f32,
     pixels_per_point: f32,
-    system_fonts: bool,
+    /// `theme::font_generation` when laid out.
+    fonts: u64,
     needle: String,
     active: Option<usize>,
     /// The link index generation broken links were marked for.
@@ -515,13 +516,12 @@ fn layout(
     width: f32,
     format: Format,
     style: Style,
-    system_fonts: bool,
     search: (&str, Option<usize>),
     editing: bool,
     broken: BrokenLinks,
     pics: &mut Pictures<'_>,
 ) -> Arc<egui::Galley> {
-    let base = text_layout(cache, ui, text, width, format, style, system_fonts, search, editing, broken, pics);
+    let base = text_layout(cache, ui, text, width, format, style, search, editing, broken, pics);
     let Some(c) = cache.as_mut() else { return base };
     if pics.look.display != ImageDisplay::Inline || c.embeds.is_empty() {
         c.gaps = None;
@@ -547,7 +547,6 @@ fn text_layout(
     width: f32,
     format: Format,
     style: Style,
-    system_fonts: bool,
     search: (&str, Option<usize>),
     editing: bool,
     broken: BrokenLinks,
@@ -556,11 +555,12 @@ fn text_layout(
     let (needle, active) = search;
     let (links, broken) = broken;
     let pixels_per_point = ui.ctx().pixels_per_point();
+    let fonts = crate::theme::font_generation();
     if let Some(c) = cache {
         if c.format == format
             && c.style == style
             && c.width == width
-            && c.system_fonts == system_fonts
+            && c.fonts == fonts
             && c.pixels_per_point == pixels_per_point
             && c.needle == needle
             && c.active == active
@@ -592,7 +592,7 @@ fn text_layout(
     *cache = Some(LayoutCache {
         format,
         style,
-        system_fonts,
+        fonts,
         width,
         pixels_per_point,
         needle: needle.to_owned(),
@@ -1182,7 +1182,6 @@ pub fn show(
                         w,
                         format,
                         style,
-                        settings.system_fonts,
                         (needle, ed.find.open.then_some(ed.find.active)),
                         editing,
                         (link_gen, &broken),
@@ -1192,7 +1191,7 @@ pub fn show(
                 let font = if format.monospace() {
                     egui::FontId::monospace(settings.editor_font_size)
                 } else {
-                    egui::FontId::proportional(settings.editor_font_size)
+                    crate::theme::note(settings.editor_font_size)
                 };
                 let rules = ruled.map(|page| (page, paper::reserve(ui)));
                 let r = TextEdit::multiline(&mut note.text)
@@ -1468,7 +1467,7 @@ mod tests {
 
         fn document(rel: &str, text: &str) -> Self {
             let ctx = Context::default();
-            ctx.set_fonts(crate::theme::fonts(false));
+            ctx.set_fonts(crate::theme::builtin_fonts());
             let mut h = Self {
                 ctx,
                 root: std::env::temp_dir().join("magnetite-editor-tests-no-notes"),
@@ -1569,7 +1568,7 @@ mod tests {
         }
 
         fn line_height(&self, size: f32) -> f32 {
-            self.ctx.fonts_mut(|f| f.row_height(&egui::FontId::proportional(size)))
+            self.ctx.fonts_mut(|f| f.row_height(&crate::theme::note(size)))
         }
 
         /// In writing mode: every rule in view is under a row of the text,

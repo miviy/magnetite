@@ -23,6 +23,8 @@ use crate::widgets::{self, NavMark};
 
 const TOAST_SECS: f32 = 4.5;
 const TASK_SAVE_DEBOUNCE: Duration = Duration::from_millis(600);
+/// How often a font file that couldn't be used is looked at again.
+const FONT_RECHECK: Duration = Duration::from_secs(3);
 
 /// Count the whole sidebar together. A tag can occur more than once on an
 /// imported task; count it once while retaining the first spelling for display.
@@ -64,7 +66,12 @@ pub struct MagnetiteApp {
     st: AppState,
     applied_theme: Option<(ThemeChoice, [u8; 3], u32)>,
     applied_tooltips: Option<(bool, u16)>,
-    applied_fonts: Option<bool>,
+    applied_fonts: Option<crate::model::FontSettings>,
+    /// Which font files in use could be loaded when the fonts were built,
+    /// and when that was last looked at again.
+    applied_files: (Vec<bool>, Instant),
+    /// New fonts were given to egui last frame; they apply as this one begins.
+    fonts_pending: bool,
     /// Deadline for the next automatic task/settings save or retry.
     save_due: Option<Instant>,
     discard_on_exit: bool,
@@ -82,6 +89,8 @@ impl MagnetiteApp {
             applied_theme: None,
             applied_tooltips: None,
             applied_fonts: None,
+            applied_files: (Vec::new(), Instant::now()),
+            fonts_pending: false,
             save_due: None,
             discard_on_exit: false,
             was_focused: true,
@@ -123,11 +132,41 @@ impl MagnetiteApp {
     }
 
     fn sync_style(&mut self, ctx: &egui::Context) {
-        let s = &self.st.settings;
-        if self.applied_fonts != Some(s.system_fonts) {
-            ctx.set_fonts(theme::fonts(s.system_fonts));
-            self.applied_fonts = Some(s.system_fonts);
+        if std::mem::take(&mut self.fonts_pending) {
+            theme::fonts_changed();
         }
+        // A font file that couldn't be used (on a drive that was away, say)
+        // is looked at again every few seconds while the problem lasts.
+        let files_back = !self.st.font_problems.is_empty()
+            && self.applied_files.1.elapsed() >= FONT_RECHECK
+            && {
+                self.applied_files.1 = Instant::now();
+                crate::fonts::usable_files(&self.st.settings.fonts, &[]) != self.applied_files.0
+            };
+        let stale = std::mem::take(&mut self.st.fonts_stale);
+        if self.applied_fonts.as_ref() != Some(&self.st.settings.fonts) || stale || files_back {
+            let fonts = self.st.settings.fonts.clone();
+            let built = crate::fonts::definitions(&fonts);
+            // A file that wasn't as its check found it when the build read
+            // it (missing, or a file beside it gone) counts as away, so it is
+            // used again once it is back. One that is there but can't be read
+            // is offered Check again instead.
+            self.applied_files = (crate::fonts::usable_files(&fonts, &built.away_files), Instant::now());
+            ctx.set_fonts(built.defs);
+            // egui takes new fonts when the next frame begins.
+            ctx.request_repaint();
+            self.fonts_pending = true;
+            // Say once what couldn't be used, not again on every change.
+            for problem in &built.problems {
+                if !self.st.font_problems.contains(problem) {
+                    self.st.toast_err(problem.clone());
+                }
+            }
+            self.st.font_problems = built.problems;
+            self.st.font_failed_files = built.failed_files;
+            self.applied_fonts = Some(fonts);
+        }
+        let s = &self.st.settings;
         let tooltips = (s.tool_tips, s.tooltip_delay_ms);
         if self.applied_tooltips != Some(tooltips) {
             theme::apply_tooltips(ctx, s);
@@ -397,6 +436,11 @@ impl MagnetiteApp {
         }
         if let Some(d) = crate::pomodoro::tick(&mut self.st) {
             want(d);
+        }
+        // While a font file can't be used, a visible window wakes to look
+        // at it again (in sync_style).
+        if !self.st.font_problems.is_empty() && ctx.input(|i| i.viewport().visible() != Some(false)) {
+            want(FONT_RECHECK.saturating_sub(self.applied_files.1.elapsed()).max(Duration::from_millis(100)));
         }
         // Refresh relative dates ("Today", overdue colouring) at least each minute.
         want(Duration::from_secs(60));

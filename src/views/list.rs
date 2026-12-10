@@ -1902,7 +1902,7 @@ mod ui_tests {
             let st = AppState::new(Storage::new(dir.clone()));
             let ctx = egui::Context::default();
             // Registers the "bold" family (with egui's bundled fonts only).
-            ctx.set_fonts(theme::fonts(false));
+            ctx.set_fonts(theme::builtin_fonts());
             theme::apply(&ctx, &st.settings);
             Self { ctx, st, dir, time: 1000.0, pointer: pos2(-10.0, -10.0) }
         }
