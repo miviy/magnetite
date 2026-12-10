@@ -42,12 +42,12 @@ const VERBATIM: [&str; 3] = ["verbatim", "lstlisting", "minted"];
 
 /// Commands whose argument is styled like their effect.
 const STYLED: [(&str, Face); 6] = [
-    ("textbf", Face { bold: true, italic: false, mono: false, link: false }),
-    ("textit", Face { bold: false, italic: true, mono: false, link: false }),
-    ("emph", Face { bold: false, italic: true, mono: false, link: false }),
-    ("textsl", Face { bold: false, italic: true, mono: false, link: false }),
-    ("texttt", Face { bold: false, italic: false, mono: true, link: false }),
-    ("underline", Face { bold: false, italic: false, mono: false, link: false }),
+    ("textbf", Face { bold: true, italic: false, mono: false, link: false, heading: false }),
+    ("textit", Face { bold: false, italic: true, mono: false, link: false, heading: false }),
+    ("emph", Face { bold: false, italic: true, mono: false, link: false, heading: false }),
+    ("textsl", Face { bold: false, italic: true, mono: false, link: false, heading: false }),
+    ("texttt", Face { bold: false, italic: false, mono: true, link: false, heading: false }),
+    ("underline", Face { bold: false, italic: false, mono: false, link: false, heading: false }),
 ];
 
 pub(crate) const TABLE: &str =
@@ -63,6 +63,8 @@ struct Face {
     mono: bool,
     /// A link's label: its text reads as a link.
     link: bool,
+    /// A section title, in the headings font.
+    heading: bool,
 }
 
 impl Face {
@@ -72,6 +74,7 @@ impl Face {
             italic: self.italic || other.italic,
             mono: self.mono || other.mono,
             link: self.link || other.link,
+            heading: self.heading || other.heading,
         }
     }
 }
@@ -199,10 +202,10 @@ pub(crate) fn highlight(text: &str, style: Style, found: &[Range<usize>], active
             continue;
         }
         let (size, face) = match section(line).map(|s| s.level) {
-            Some(5 | 6) => (1.55, Face { bold: true, ..Face::default() }),
-            Some(1) => (1.3, Face { bold: true, ..Face::default() }),
-            Some(2) => (1.15, Face { bold: true, ..Face::default() }),
-            Some(_) => (1.0, Face { bold: true, ..Face::default() }),
+            Some(5 | 6) => (1.55, Face { heading: true, ..Face::default() }),
+            Some(1) => (1.3, Face { heading: true, ..Face::default() }),
+            Some(2) => (1.15, Face { heading: true, ..Face::default() }),
+            Some(_) => (1.0, Face { heading: true, ..Face::default() }),
             None => (1.0, Face::default()),
         };
         out.line(line, size, face);
@@ -226,8 +229,8 @@ impl Out<'_> {
         let size = self.style.size * scale;
         let font = if face.mono {
             FontId::monospace(size)
-        } else if ink == Ink::Command && scale > 1.0 {
-            // Sectioning commands, drawn like the headings they make.
+        } else if face.heading {
+            // A section line, command and title, drawn like the headings it makes.
             theme::heading(size)
         } else if face.bold {
             theme::note_bold(size)

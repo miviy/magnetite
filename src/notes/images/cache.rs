@@ -142,6 +142,13 @@ pub struct ImageCache {
 }
 
 impl ImageCache {
+    /// Whether no file is being looked at, decoded or searched for, so that
+    /// pictures keep their size until something changes.
+    #[cfg(test)]
+    pub fn idle(&self) -> bool {
+        self.search.is_none() && self.next_search.is_none() && self.entries.values().all(|e| !e.probing && !e.decoding)
+    }
+
     /// Changes whenever the room a picture needs may have changed.
     pub fn generation(&self) -> u64 {
         self.generation

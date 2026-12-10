@@ -252,13 +252,18 @@ pub fn show(ctx: &egui::Context, st: &mut AppState) {
 fn take_font_pick(st: &mut AppState) {
     let Some(pick) = st.font_pick.as_ref() else { return };
     let Some(result) = pick.poll() else { return };
-    let area = pick.area;
+    let purpose = pick.purpose.clone();
     st.font_pick = None;
-    match result.and_then(|path| match path {
-        Some(checked) => crate::fonts::add_file(&mut st.settings.fonts, &checked.path, checked.stamp, area).map(|()| true),
+    match result.and_then(|checked| match checked {
+        Some(checked) => crate::fonts::apply_check(&mut st.settings.fonts, purpose, checked),
         None => Ok(false),
     }) {
-        Ok(true) => st.settings_dirty = true,
+        Ok(true) => {
+            st.settings_dirty = true;
+            // A file that passed again with the same stamp leaves the
+            // settings as they were, yet can now be used.
+            st.fonts_stale = true;
+        }
         Ok(false) => {}
         Err(e) => st.toast_err(e),
     }
@@ -512,7 +517,7 @@ fn about_section(ui: &mut egui::Ui, pal: &Palette) {
 fn run_pending(ctx: &egui::Context, st: &mut AppState, p: Pending) {
     if let Some(request) = p.font.filter(|_| st.font_pick.is_none()) {
         st.font_pick = Some(match request {
-            preferences::FontRequest::Add(area) => crate::fonts::start_pick(ctx.clone(), area),
+            preferences::FontRequest::Add(area) => crate::fonts::start_pick(ctx.clone(), &st.settings.fonts, area),
             preferences::FontRequest::Check(path) => crate::fonts::start_check(ctx.clone(), path.into()),
         });
     }

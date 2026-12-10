@@ -338,7 +338,8 @@ fn font_preview(ui: &mut Ui, s: &Settings) {
     ui.label(RichText::new("Preview").font(theme::bold(15.0)));
     ui.add_space(2.0);
     let v = ui.visuals().clone();
-    let size = s.editor_font_size.clamp(9.0, 24.0);
+    // The note text size, as Notes allows it.
+    let size = if s.editor_font_size.is_finite() { s.editor_font_size.clamp(8.0, 40.0) } else { Settings::default().editor_font_size };
     let text = v.text_color();
     egui::Frame::new()
         .fill(v.extreme_bg_color)

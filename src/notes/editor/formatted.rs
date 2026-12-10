@@ -3208,6 +3208,10 @@ mod tests {
             h.frame(Vec::new());
             h.frame(Vec::new());
             assert!(h.ed.focused, "a jump focuses the formatted editor");
+            // A picture's file is looked at off the UI thread, and its card
+            // or picture changes the layout when the answer comes: wait for
+            // it, so that clicks land where the last frame put the text.
+            h.until("pictures to be looked at", |h| h.ed.images.idle());
             h
         }
 

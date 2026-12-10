@@ -111,10 +111,14 @@ Keep new UI consistent with these shared pieces instead of styling each view by 
   `fonts::faces` (stricter than skrifa's `FontRef::from_index`), and when it is added, a trial
   render of every character in a child process (`magnetite check-font <file>`, at 1 px per em,
   refusing glyphs over 8 em); a panic there ends the child, not the window. Files are drawn
-  unhinted, so outlines scale linearly and the one-size trial holds at every size. Settings keep
+  unhinted, so outlines scale linearly and a glyph's size at the trial's 1 px per em bounds it
+  at every size. That keeps glyphs well inside egui's atlas at the window's text sizes; it is a
+  bounded check of what egui panics on, not proof that any text renders. Settings keep
   each file's stamp (size and mtime, its bold siblings' too) from the check, and a file is
-  loaded only while its stamp matches; otherwise the area falls back and the file list offers
-  **Check again**. The `damaged_*_never_reach_egui_unchecked` tests fuzz both checks. Font
+  loaded only while its stamp matches, also for the files actually read; otherwise the area
+  falls back to its default and the file list offers **Check again**. While a choice can't be
+  used, `MagnetiteApp` looks again every few seconds, so a file on a drive that comes back is
+  used again. The `fonts::tests::damaged_*` tests fuzz both checks. Font
   files are opened with `O_NONBLOCK` and capped at 32 MB; the chooser thread reads and checks a
   picked file. egui applies `set_fonts` when the next frame begins, so `MagnetiteApp` calls
   `theme::fonts_changed()` then, and any cache of laid-out galleys must include

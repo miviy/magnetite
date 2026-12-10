@@ -224,18 +224,26 @@ fn the_fonts_page_sets_one_font_for_all_text_or_one_per_area() {
     window.position(&shown(Preset::Builtin, Area::Code));
 
     // A font file chosen meanwhile is listed and used for the area that asked.
-    let checked = crate::fonts::Checked { path: "/fonts/Reading.ttf".into(), stamp: "1:1".into() };
-    window.st.font_pick = Some(crate::fonts::Pick::finished(Some(Area::Notes), Ok(Some(checked))));
+    let dir = std::env::temp_dir().join(format!("magnetite-window-fonts-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("Reading.ttf");
+    std::fs::write(&path, &*egui::FontDefinitions::default().font_data["Ubuntu-Light"].font).unwrap();
+    let text = path.to_string_lossy().into_owned();
+    let checked = crate::fonts::Checked { stamp: crate::fonts::stamp(&path).unwrap(), path: path.clone() };
+    let add = |area: Area, was: &str| crate::fonts::Purpose::Add { area: Some(area), was: was.into() };
+    window.st.font_pick = Some(crate::fonts::Pick::finished(add(Area::Notes, "builtin"), Ok(Some(checked))));
     window.settle();
     assert!(window.st.font_pick.is_none());
-    assert_eq!(window.st.settings.fonts.notes, "file:/fonts/Reading.ttf");
-    assert_eq!(window.st.settings.fonts.files, ["/fonts/Reading.ttf"]);
-    assert_eq!(window.st.settings.fonts.checked["/fonts/Reading.ttf"], "1:1");
+    assert_eq!(window.st.settings.fonts.notes, format!("file:{text}"));
+    assert_eq!(window.st.settings.fonts.files, std::slice::from_ref(&text));
     window.position("Reading.ttf");
-    // It isn't on this computer, so it no longer matches its check.
+    assert!(!window.visible("Check again"), "it passed and hasn't changed");
+    // A file that no longer matches its check offers another.
+    window.st.settings.fonts.checked.clear();
+    window.settle();
     window.position("Check again");
     // A file that can't be used is named in a message instead.
-    window.st.font_pick = Some(crate::fonts::Pick::finished(Some(Area::Code), Err("\u{201c}Broken.ttf\u{201d} can't be used".into())));
+    window.st.font_pick = Some(crate::fonts::Pick::finished(add(Area::Code, "builtin"), Err("\u{201c}Broken.ttf\u{201d} can't be used".into())));
     window.settle();
     assert_eq!(window.st.settings.fonts.code, "builtin");
     assert!(window.st.toasts.iter().any(|t| t.text.contains("Broken.ttf")));
@@ -246,6 +254,7 @@ fn the_fonts_page_sets_one_font_for_all_text_or_one_per_area() {
     assert!(window.st.save_all());
     let reopened = AppState::new(window.st.storage.clone());
     assert_eq!(reopened.settings.fonts, window.st.settings.fonts);
+    std::fs::remove_dir_all(dir).unwrap();
 }
 
 #[test]

@@ -341,19 +341,21 @@ pub(crate) fn pick_file(kind: PickKind) -> Picked {
         k.args(["--getopenfilename", ".", &format!("{patterns}|{label}")]);
         vec![z, k]
     };
+    let mut failed = None;
     for mut cmd in candidates {
         cmd.stdin(Stdio::null()).stderr(Stdio::null());
         hide_console(&mut cmd);
         match cmd.output() {
-            Ok(out) => {
-                // A cancelled dialog exits with an error and prints nothing.
-                return Ok((out.status.success()).then(|| path_from_output(out.stdout)).flatten());
-            }
+            Ok(out) if out.status.success() => return Ok(path_from_output(out.stdout)),
+            // A cancelled dialog exits with 1 and prints nothing.
+            Ok(out) if out.status.code() == Some(1) => return Ok(None),
+            // Anything else is a chooser that couldn't run: try the next.
+            Ok(out) => failed = Some(format!("The file chooser stopped unexpectedly ({})", out.status)),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
             Err(e) => return Err(format!("Could not open the file chooser: {e}")),
         }
     }
-    Err(no_picker(kind).into())
+    Err(failed.unwrap_or_else(|| no_picker(kind).into()))
 }
 
 /// The chosen path, without the line end the chooser prints. On macOS and

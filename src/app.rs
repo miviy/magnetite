@@ -65,6 +65,9 @@ pub struct MagnetiteApp {
     applied_theme: Option<(ThemeChoice, [u8; 3], u32)>,
     applied_tooltips: Option<(bool, u16)>,
     applied_fonts: Option<crate::model::FontSettings>,
+    /// Which font files in use could be loaded when the fonts were built,
+    /// and when that was last looked at again.
+    applied_files: (Vec<bool>, Instant),
     /// New fonts were given to egui last frame; they apply as this one begins.
     fonts_pending: bool,
     /// Deadline for the next automatic task/settings save or retry.
@@ -84,6 +87,7 @@ impl MagnetiteApp {
             applied_theme: None,
             applied_tooltips: None,
             applied_fonts: None,
+            applied_files: (Vec::new(), Instant::now()),
             fonts_pending: false,
             save_due: None,
             discard_on_exit: false,
@@ -129,8 +133,18 @@ impl MagnetiteApp {
         if std::mem::take(&mut self.fonts_pending) {
             theme::fonts_changed();
         }
-        if self.applied_fonts.as_ref() != Some(&self.st.settings.fonts) {
+        // A font file that couldn't be used (on a drive that was away, say)
+        // is looked at again every few seconds while the problem lasts.
+        let files_back = !self.st.font_problems.is_empty()
+            && self.applied_files.1.elapsed() >= Duration::from_secs(3)
+            && {
+                self.applied_files.1 = Instant::now();
+                crate::fonts::usable_files(&self.st.settings.fonts) != self.applied_files.0
+            };
+        let stale = std::mem::take(&mut self.st.fonts_stale);
+        if self.applied_fonts.as_ref() != Some(&self.st.settings.fonts) || stale || files_back {
             let fonts = self.st.settings.fonts.clone();
+            self.applied_files = (crate::fonts::usable_files(&fonts), Instant::now());
             let built = crate::fonts::definitions(&fonts);
             ctx.set_fonts(built.defs);
             self.fonts_pending = true;
