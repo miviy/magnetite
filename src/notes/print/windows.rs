@@ -7,8 +7,8 @@
 //! inherit that.
 //!
 //! Update staging folders (`updates::install`) are made the same way, and
-//! `copy_access` gives the installed program back the access its
-//! predecessor had.
+//! `Access` gives the installed program back the access its predecessor
+//! had.
 
 use std::ffi::{c_void, OsStr};
 use std::io;
@@ -127,55 +127,69 @@ pub(super) fn create_dir_with(dir: &Path, sddl: &str) -> io::Result<()> {
     result
 }
 
-/// Give `to` the access list of `from`, entry for entry.
+/// A file's access list, read to be given to another file of the same
+/// folder.
 ///
-/// The list is copied as it is, including the entries `from` inherited
-/// from its folder, so it must be called for two files of the same folder
-/// (`from` lived beside `to` until it was moved aside). It is not merged
-/// with the folder again: that would add the default entries of this
-/// process (its token's) where `from` has none of its own.
-pub(crate) fn copy_access(from: &Path, to: &Path) -> io::Result<()> {
-    let (from, to) = (wide(from.as_os_str()), wide(to.as_os_str()));
-    let mut descriptor: PSECURITY_DESCRIPTOR = ptr::null_mut();
-    // SAFETY: `from` is null-terminated; the descriptor is freed below.
-    let status = unsafe {
-        GetNamedSecurityInfoW(
-            from.as_ptr(),
-            SE_FILE_OBJECT,
-            DACL_SECURITY_INFORMATION,
-            ptr::null_mut(),
-            ptr::null_mut(),
-            ptr::null_mut(),
-            ptr::null_mut(),
-            &mut descriptor,
-        )
-    };
-    if status != ERROR_SUCCESS {
-        return Err(io::Error::from_raw_os_error(status as i32));
+/// It is read while the file is still in its folder: once a file is moved
+/// to another folder, the entries it inherited from the old one read as
+/// entries of its own.
+pub(crate) struct Access(PSECURITY_DESCRIPTOR);
+
+impl Access {
+    pub(crate) fn of(path: &Path) -> io::Result<Self> {
+        let path = wide(path.as_os_str());
+        let mut descriptor: PSECURITY_DESCRIPTOR = ptr::null_mut();
+        // SAFETY: `path` is null-terminated; the descriptor is freed on drop.
+        let status = unsafe {
+            GetNamedSecurityInfoW(
+                path.as_ptr(),
+                SE_FILE_OBJECT,
+                DACL_SECURITY_INFORMATION,
+                ptr::null_mut(),
+                ptr::null_mut(),
+                ptr::null_mut(),
+                ptr::null_mut(),
+                &mut descriptor,
+            )
+        };
+        if status != ERROR_SUCCESS {
+            return Err(io::Error::from_raw_os_error(status as i32));
+        }
+        Ok(Self(descriptor))
     }
-    let (mut control, mut revision) = (0u16, 0u32);
-    // SAFETY: `descriptor` is valid until freed below, and `to` is
-    // null-terminated. A null list (open to everyone) is copied as is.
-    let result = unsafe {
-        if GetSecurityDescriptorControl(descriptor, &mut control, &mut revision) == 0 {
-            Err(io::Error::last_os_error())
-        } else {
-            // Inheriting or not, as `from` does.
+
+    /// Give `path` this list, entry for entry, inherited entries included.
+    /// It is not merged with the folder's again: that would add this
+    /// process's default entries where the list has none of its own.
+    pub(crate) fn give_to(&self, path: &Path) -> io::Result<()> {
+        let path = wide(path.as_os_str());
+        let (mut control, mut revision) = (0u16, 0u32);
+        // SAFETY: the descriptor is valid while `self` lives, and `path` is
+        // null-terminated. A null list (open to everyone) is set as is.
+        unsafe {
+            if GetSecurityDescriptorControl(self.0, &mut control, &mut revision) == 0 {
+                return Err(io::Error::last_os_error());
+            }
+            // Inheriting or not, as the file it was read from.
             let inherit = if control & SE_DACL_PROTECTED != 0 {
                 PROTECTED_DACL_SECURITY_INFORMATION
             } else {
                 UNPROTECTED_DACL_SECURITY_INFORMATION
             };
-            if SetFileSecurityW(to.as_ptr(), DACL_SECURITY_INFORMATION | inherit, descriptor) == 0 {
-                Err(io::Error::last_os_error())
-            } else {
-                Ok(())
+            if SetFileSecurityW(path.as_ptr(), DACL_SECURITY_INFORMATION | inherit, self.0) == 0 {
+                return Err(io::Error::last_os_error());
             }
         }
-    };
-    // SAFETY: GetNamedSecurityInfoW allocated it with LocalAlloc.
-    unsafe { LocalFree(descriptor) };
-    result
+        Ok(())
+    }
+}
+
+impl Drop for Access {
+    fn drop(&mut self) {
+        // SAFETY: GetNamedSecurityInfoW allocated it with LocalAlloc, and
+        // nothing uses it after this.
+        unsafe { LocalFree(self.0) };
+    }
 }
 
 /// `path`'s access list as text (SDDL), to compare two in tests.
@@ -185,7 +199,7 @@ pub(crate) fn access_text(path: &Path) -> io::Result<String> {
     let path = wide(path.as_os_str());
     let mut dacl: *mut ACL = ptr::null_mut();
     let mut descriptor: PSECURITY_DESCRIPTOR = ptr::null_mut();
-    // SAFETY: as in `copy_access`.
+    // SAFETY: as in `Access::of`.
     let status = unsafe {
         GetNamedSecurityInfoW(
             path.as_ptr(),

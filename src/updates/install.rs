@@ -241,6 +241,8 @@ impl Target {
 
     #[cfg(windows)]
     fn swap(&self, stage: &mut Stage, new: &Path) -> Result<PathBuf, String> {
+        // Read here, before it is moved aside (see `Access`).
+        let access = crate::notes::print::Access::of(&self.path);
         let old = stage.dir.join("previous.exe");
         fs::rename(&self.path, &old).map_err(|e| self.cant_replace(e))?;
         if let Err(e) = fs::rename(new, &self.path) {
@@ -255,7 +257,7 @@ impl Target {
         // this user alone. Give it the access the old one had, so whoever
         // could run Magnetite from here still can. If that fails, it stays
         // private: it still runs for this user.
-        if let Err(e) = crate::notes::print::copy_access(&old, &self.path) {
+        if let Err(e) = access.and_then(|access| access.give_to(&self.path)) {
             eprintln!("Magnetite: the updated program keeps access for this user only: {e}");
         }
         Ok(self.path.clone())

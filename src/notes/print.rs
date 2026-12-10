@@ -26,7 +26,7 @@ mod macos;
 #[cfg(windows)]
 mod windows;
 #[cfg(windows)]
-pub(crate) use windows::copy_access;
+pub(crate) use windows::Access;
 #[cfg(all(windows, test))]
 pub(crate) use windows::{access_text, private_to_this_user as dir_is_private};
 
