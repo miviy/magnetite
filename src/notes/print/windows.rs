@@ -18,12 +18,12 @@ use std::ptr;
 
 use windows_sys::Win32::Foundation::{CloseHandle, LocalFree, ERROR_SUCCESS, HANDLE};
 use windows_sys::Win32::Security::Authorization::{
-    ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW, GetNamedSecurityInfoW, SetNamedSecurityInfoW,
-    SDDL_REVISION_1, SE_FILE_OBJECT,
+    ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW, GetNamedSecurityInfoW, SDDL_REVISION_1,
+    SE_FILE_OBJECT,
 };
 use windows_sys::Win32::Security::{
-    AddAce, EqualSid, GetAce, GetSecurityDescriptorControl, GetTokenInformation, InitializeAcl, TokenUser, ACCESS_ALLOWED_ACE,
-    ACE_HEADER, ACL, DACL_SECURITY_INFORMATION, INHERITED_ACE, OWNER_SECURITY_INFORMATION, PROTECTED_DACL_SECURITY_INFORMATION,
+    EqualSid, GetAce, GetSecurityDescriptorControl, GetTokenInformation, SetFileSecurityW, TokenUser, ACCESS_ALLOWED_ACE,
+    ACE_HEADER, ACL, DACL_SECURITY_INFORMATION, OWNER_SECURITY_INFORMATION, PROTECTED_DACL_SECURITY_INFORMATION,
     PSECURITY_DESCRIPTOR, PSID, SECURITY_ATTRIBUTES, SE_DACL_PROTECTED, TOKEN_QUERY, TOKEN_USER,
     UNPROTECTED_DACL_SECURITY_INFORMATION,
 };
@@ -127,15 +127,17 @@ pub(super) fn create_dir_with(dir: &Path, sddl: &str) -> io::Result<()> {
     result
 }
 
-/// Give `to` the access list of `from`: the same entries of its own, and
-/// inheritance from its folder exactly when `from` has it. (The two are in
-/// the same folder, so `to` inherits what `from` did.)
+/// Give `to` the access list of `from`, entry for entry.
+///
+/// The list is copied as it is, including the entries `from` inherited
+/// from its folder, so it must be called for two files of the same folder
+/// (`from` lived beside `to` until it was moved aside). It is not merged
+/// with the folder again: that would add the default entries of this
+/// process (its token's) where `from` has none of its own.
 pub(crate) fn copy_access(from: &Path, to: &Path) -> io::Result<()> {
     let (from, to) = (wide(from.as_os_str()), wide(to.as_os_str()));
-    let mut dacl: *mut ACL = ptr::null_mut();
     let mut descriptor: PSECURITY_DESCRIPTOR = ptr::null_mut();
-    // SAFETY: `from` is null-terminated; `dacl` points into `descriptor`,
-    // which is freed below and not used after.
+    // SAFETY: `from` is null-terminated; the descriptor is freed below.
     let status = unsafe {
         GetNamedSecurityInfoW(
             from.as_ptr(),
@@ -143,7 +145,7 @@ pub(crate) fn copy_access(from: &Path, to: &Path) -> io::Result<()> {
             DACL_SECURITY_INFORMATION,
             ptr::null_mut(),
             ptr::null_mut(),
-            &mut dacl,
+            ptr::null_mut(),
             ptr::null_mut(),
             &mut descriptor,
         )
@@ -152,61 +154,28 @@ pub(crate) fn copy_access(from: &Path, to: &Path) -> io::Result<()> {
         return Err(io::Error::from_raw_os_error(status as i32));
     }
     let (mut control, mut revision) = (0u16, 0u32);
-    // SAFETY: `descriptor` is valid until freed below; `dacl` points into
-    // it (or is null: no list, open to everyone, which is copied as is).
-    let result = (|| unsafe {
+    // SAFETY: `descriptor` is valid until freed below, and `to` is
+    // null-terminated. A null list (open to everyone) is copied as is.
+    let result = unsafe {
         if GetSecurityDescriptorControl(descriptor, &mut control, &mut revision) == 0 {
-            return Err(io::Error::last_os_error());
-        }
-        // A protected list is set whole. Otherwise only the entries of its
-        // own are set, and the folder's are inherited again, as for `from`.
-        let own;
-        let (list, inherit) = if control & SE_DACL_PROTECTED != 0 || dacl.is_null() {
-            (dacl.cast_const(), PROTECTED_DACL_SECURITY_INFORMATION)
+            Err(io::Error::last_os_error())
         } else {
-            own = own_entries(dacl)?;
-            (own.as_ptr().cast::<ACL>(), UNPROTECTED_DACL_SECURITY_INFORMATION)
-        };
-        let status = SetNamedSecurityInfoW(to.as_ptr(), SE_FILE_OBJECT, DACL_SECURITY_INFORMATION | inherit, ptr::null_mut(), ptr::null_mut(), list, ptr::null());
-        if status == ERROR_SUCCESS { Ok(()) } else { Err(io::Error::from_raw_os_error(status as i32)) }
-    })();
+            // Inheriting or not, as `from` does.
+            let inherit = if control & SE_DACL_PROTECTED != 0 {
+                PROTECTED_DACL_SECURITY_INFORMATION
+            } else {
+                UNPROTECTED_DACL_SECURITY_INFORMATION
+            };
+            if SetFileSecurityW(to.as_ptr(), DACL_SECURITY_INFORMATION | inherit, descriptor) == 0 {
+                Err(io::Error::last_os_error())
+            } else {
+                Ok(())
+            }
+        }
+    };
     // SAFETY: GetNamedSecurityInfoW allocated it with LocalAlloc.
     unsafe { LocalFree(descriptor) };
     result
-}
-
-/// A copy of `dacl` without its inherited entries.
-///
-/// # Safety
-/// `dacl` must be a valid list.
-unsafe fn own_entries(dacl: *const ACL) -> io::Result<Vec<u64>> {
-    // SAFETY: the caller passes a valid list.
-    let (size, revision, count) = unsafe { ((*dacl).AclSize, u32::from((*dacl).AclRevision), (*dacl).AceCount) };
-    // Aligned for the list; never larger than the original.
-    let mut buf = vec![0u64; usize::from(size).div_ceil(8).max(1)];
-    let list = buf.as_mut_ptr().cast::<ACL>();
-    // SAFETY: `buf` holds at least `size` writable bytes.
-    if unsafe { InitializeAcl(list, u32::from(size), revision) } == 0 {
-        return Err(io::Error::last_os_error());
-    }
-    for i in 0..u32::from(count) {
-        let mut ace: *mut c_void = ptr::null_mut();
-        // SAFETY: `i` is below the list's count.
-        if unsafe { GetAce(dacl, i, &mut ace) } == 0 || ace.is_null() {
-            return Err(io::Error::last_os_error());
-        }
-        // SAFETY: every entry starts with its header.
-        let header = unsafe { &*ace.cast::<ACE_HEADER>() };
-        if u32::from(header.AceFlags) & INHERITED_ACE != 0 {
-            continue;
-        }
-        // SAFETY: `ace` is `AceSize` bytes long, and `list` has room: it is
-        // as large as the list the entry comes from.
-        if unsafe { AddAce(list, revision, u32::MAX, ace.cast_const(), u32::from(header.AceSize)) } == 0 {
-            return Err(io::Error::last_os_error());
-        }
-    }
-    Ok(buf)
 }
 
 /// `path`'s access list as text (SDDL), to compare two in tests.
