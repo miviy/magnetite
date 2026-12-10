@@ -21,7 +21,16 @@ libc = "0.2"
 
 [target.'cfg(target_os = "macos")'.dependencies]
 objc2 = "0.6"
-objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "NSApplication", "NSMenu", "NSMenuItem", "NSResponder"] }
+# Printing uses AppKit's print panel and text view. objc2-foundation is already
+# built as part of objc2-app-kit; it is named here for its types.
+objc2-app-kit = { version = "0.3", default-features = false, features = [
+    "std", "NSApplication", "NSMenu", "NSMenuItem", "NSResponder",
+    "NSAppearance", "NSAttributedString", "NSLayoutManager", "NSPrintInfo", "NSPrintOperation", "NSPrintPanel",
+    "NSText", "NSTextContainer", "NSTextStorage", "NSTextView", "NSView", "NSWindow",
+] }
+objc2-foundation = { version = "0.3", default-features = false, features = [
+    "std", "NSAttributedString", "NSData", "NSDictionary", "NSError", "NSGeometry", "NSObject", "NSString", "NSValue",
+] }
 
 [profile.release]
 opt-level = 3

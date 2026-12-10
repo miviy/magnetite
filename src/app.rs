@@ -184,6 +184,7 @@ impl MagnetiteApp {
                         Action::DeleteEvent => st.selected_event.is_some(),
                         // Shown instead of the editor, so the window takes its key.
                         Action::VersionHistory => true,
+                        Action::PrintNote => true,
                         _ => matches!(a.scope(), Scope::Anywhere | Scope::Tasks),
                     }
             };
@@ -267,6 +268,7 @@ impl MagnetiteApp {
                     st.notes_ui.request_history = true;
                 }
             }
+            Action::PrintNote => crate::notes::print::print_open_note(st),
             Action::GoToTasks => st.section = Section::Tasks,
             Action::GoToNotes => st.section = Section::Notes,
             Action::GoToCalendar => st.section = Section::Calendar,

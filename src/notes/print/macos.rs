@@ -1,0 +1,108 @@
+//! The Mac's own print panel. AppKit reads the page's HTML into styled text,
+//! a text view lays it out at the paper's width, and a print operation shows
+//! the panel as a sheet on the window: printers, copies, pages, paper size,
+//! a preview, and the PDF menu (Save as PDF, Open in Preview).
+//!
+//! The sheet returns at once and AppKit keeps the operation and its view
+//! until the panel closes, so the window keeps drawing meanwhile.
+
+use objc2::rc::Retained;
+use objc2::runtime::AnyObject;
+use objc2::{AnyThread, MainThreadMarker, MainThreadOnly};
+use objc2_app_kit::{
+    NSAppearance, NSAppearanceCustomization, NSAppearanceNameAqua, NSApplication, NSAttributedStringDocumentFormats,
+    NSCharacterEncodingDocumentOption, NSDocumentTypeDocumentOption, NSHTMLTextDocumentType, NSPrintInfo, NSPrintOperation,
+    NSPrintPanelOptions, NSPrintingPaginationMode, NSTextView,
+};
+use objc2_foundation::{
+    NSAttributedString, NSCopying, NSData, NSDictionary, NSNumber, NSPoint, NSRect, NSSize, NSString, NSUTF8StringEncoding,
+};
+
+/// Space around the text on each side of the paper, in points (3/4 inch).
+const MARGIN: f64 = 54.0;
+
+/// Show the print panel for `html`, titled `title` (the job's name, and the
+/// file name "Save as PDF" suggests). An error means nothing was shown.
+pub(super) fn print(html: &str, title: &str) -> Result<(), String> {
+    let mtm = MainThreadMarker::new().ok_or("Printing has to start from the window.")?;
+    let text = styled_text(html)?;
+
+    let info = NSPrintInfo::sharedPrintInfo().copy();
+    info.setLeftMargin(MARGIN);
+    info.setRightMargin(MARGIN);
+    info.setTopMargin(MARGIN);
+    info.setBottomMargin(MARGIN);
+    // One page wide, as many pages tall as the text needs.
+    info.setHorizontalPagination(NSPrintingPaginationMode::Fit);
+    info.setVerticalPagination(NSPrintingPaginationMode::Automatic);
+    info.setHorizontallyCentered(false);
+    info.setVerticallyCentered(false);
+
+    let width = (info.paperSize().width - 2.0 * MARGIN).max(144.0);
+    let frame = NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(width, 1.0));
+    let view = NSTextView::initWithFrame(NSTextView::alloc(mtm), frame);
+    view.setEditable(false);
+    view.setSelectable(false);
+    view.setDrawsBackground(false);
+    view.setHorizontallyResizable(false);
+    view.setVerticallyResizable(true);
+    view.setMinSize(NSSize::new(width, 0.0));
+    view.setMaxSize(NSSize::new(width, f64::MAX));
+    view.setTextContainerInset(NSSize::new(0.0, 0.0));
+    // Paper is white: print in the light look even when the Mac is in dark mode.
+    // SAFETY: an AppKit constant, read on the main thread.
+    if let Some(light) = NSAppearance::appearanceNamed(unsafe { NSAppearanceNameAqua }) {
+        view.setAppearance(Some(&light));
+    }
+    // SAFETY: a text view made with `initWithFrame:` has its own text system.
+    let (storage, layout, container) = unsafe { (view.textStorage(), view.layoutManager(), view.textContainer()) };
+    let storage = storage.ok_or("The page could not be laid out.")?;
+    storage.setAttributedString(&text);
+    if let (Some(layout), Some(container)) = (layout, container) {
+        container.setWidthTracksTextView(true);
+        layout.ensureLayoutForTextContainer(&container);
+    }
+    view.sizeToFit();
+
+    let operation = NSPrintOperation::printOperationWithView_printInfo(&view, &info);
+    operation.setJobTitle(Some(&NSString::from_str(title)));
+    operation.setShowsPrintPanel(true);
+    operation.setShowsProgressPanel(true);
+    let panel = operation.printPanel();
+    panel.setOptions(
+        panel.options()
+            | NSPrintPanelOptions::ShowsCopies
+            | NSPrintPanelOptions::ShowsPageRange
+            | NSPrintPanelOptions::ShowsPaperSize
+            | NSPrintPanelOptions::ShowsOrientation
+            | NSPrintPanelOptions::ShowsScaling
+            | NSPrintPanelOptions::ShowsPreview,
+    );
+
+    let app = NSApplication::sharedApplication(mtm);
+    match app.keyWindow().or_else(|| app.mainWindow()) {
+        // SAFETY: no delegate and no callback, which AppKit allows.
+        Some(window) => unsafe {
+            operation.runOperationModalForWindow_delegate_didRunSelector_contextInfo(&window, None, None, std::ptr::null_mut());
+        },
+        // No window to attach a sheet to: the panel opens on its own.
+        None => {
+            operation.runOperation();
+        }
+    }
+    Ok(())
+}
+
+/// The page's HTML as styled text, read as UTF-8.
+fn styled_text(html: &str) -> Result<Retained<NSAttributedString>, String> {
+    let data = NSData::with_bytes(html.as_bytes());
+    let utf8 = NSNumber::new_usize(NSUTF8StringEncoding);
+    // SAFETY: AppKit constants; the options are the documented key/value types.
+    let result = unsafe {
+        let keys = [NSDocumentTypeDocumentOption, NSCharacterEncodingDocumentOption];
+        let values: [&AnyObject; 2] = [NSHTMLTextDocumentType.as_ref(), utf8.as_ref()];
+        let options = NSDictionary::from_slices(&keys, &values);
+        NSAttributedString::initWithData_options_documentAttributes_error(NSAttributedString::alloc(), &data, &options, None)
+    };
+    result.map_err(|e| format!("The page could not be laid out: {}", e.localizedDescription()))
+}

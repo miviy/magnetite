@@ -344,6 +344,7 @@ enum Action {
     JumpTo(usize),
     Link(String),
     History,
+    Print,
     InsertImage,
     /// Open a note with the caret at a char index (a link to the open note).
     OpenAt(String, usize),
@@ -1618,7 +1619,7 @@ fn note_bar(ui: &mut egui::Ui, st: &mut AppState, pal: &Palette, wide: bool, act
     }
 }
 
-/// Find, reading view, outline and the "more" menu, laid out right to left.
+/// Find, reading view, outline, print and the "more" menu, laid out right to left.
 fn view_controls(ui: &mut egui::Ui, st: &mut AppState, pal: &Palette, wide: bool, actions: &mut Vec<Action>) {
     let Some(note) = st.open_note.as_ref() else { return };
     let format = st.editor.format();
@@ -1626,10 +1627,16 @@ fn view_controls(ui: &mut egui::Ui, st: &mut AppState, pal: &Palette, wide: bool
     let tasks_on = st.settings.tasks_section;
     let rename_keys = st.keymap.hint(Shortcut::RenameNote);
     let history_keys = st.keymap.hint(Shortcut::VersionHistory);
+    let print_keys = st.keymap.hint(Shortcut::PrintNote);
     let pictures = format == Format::Markdown;
     // Markdown can be edited formatted or as its source.
     let source = pictures.then_some(st.settings.editor_markdown);
-    egui::Popup::menu(&more).show(|ui| more_menu(ui, note, pal, tasks_on, pictures, source, [&rename_keys, &history_keys], actions));
+    let keys = [rename_keys.as_str(), history_keys.as_str(), print_keys.as_str()];
+    egui::Popup::menu(&more).show(|ui| more_menu(ui, note, pal, tasks_on, pictures, source, keys, actions));
+    let tip = st.keymap.tip("Print or save as PDF", Shortcut::PrintNote);
+    if icons::button(ui, Icon::Print, false, &tip).clicked() {
+        actions.push(Action::Print);
+    }
 
     if format.has_outline() {
         let shown = st.settings.editor_show_outline && wide;
@@ -1747,7 +1754,7 @@ fn format_chip(ui: &mut egui::Ui, note: &OpenNote, markdown_in_text: bool, pal: 
     });
 }
 
-/// `keys`: the current shortcuts for Rename and Version history.
+/// `keys`: the current shortcuts for Rename, Version history and Print.
 /// `pictures`: the note is edited as Markdown, so pictures can go in.
 /// `source`: for a document edited as Markdown, whether its source is edited
 /// instead of formatted text.
@@ -1760,12 +1767,12 @@ fn more_menu(
     tasks_on: bool,
     pictures: bool,
     source: Option<bool>,
-    keys: [&str; 2],
+    keys: [&str; 3],
     actions: &mut Vec<Action>,
 ) {
     let rel = note.rel.as_str();
     let format = note.format();
-    let [rename_keys, history_keys] = keys;
+    let [rename_keys, history_keys, print_keys] = keys;
     ui.set_min_width(200.0);
     if ui.button("All notes").clicked() {
         actions.push(Action::CloseNote);
@@ -1782,6 +1789,10 @@ fn more_menu(
     }
     if ui.button("Copy path").clicked() {
         actions.push(Action::CopyPath(rel.to_string()));
+    }
+    let print = egui::Button::new("Print\u{2026}").shortcut_text(print_keys);
+    if ui.add(print).on_hover_text("Opens your computer\u{2019}s print dialog, where you can also save a PDF").clicked() {
+        actions.push(Action::Print);
     }
     if ui.button(if format == Format::Markdown { "Copy as Markdown" } else { "Copy all text" }).clicked() {
         actions.push(Action::CopyMarkdown);
@@ -2049,6 +2060,7 @@ fn apply(ui: &egui::Ui, st: &mut AppState, action: Action) {
         Action::DismissLinkProblems => st.notes_ui.link_problems.clear(),
         Action::Link(link) => handle_link(ui, st, &link),
         Action::History => history::open(st),
+        Action::Print => super::print::print_open_note(st),
         Action::InsertImage => {
             // The chosen file goes where the caret is now, even if typing moves on.
             let mark = st.open_note.as_ref().map(|n| st.editor.mark_caret(&n.text, 1));

@@ -1,0 +1,456 @@
+//! Printing the open document.
+//!
+//! The document becomes a small HTML page: Markdown (and LaTeX, through its
+//! reading view) as formatted text, plain text and code as they are written,
+//! pictures embedded in the page. On macOS a text view lays the page out and
+//! AppKit shows its own print panel over the window, with its preview,
+//! printers and "Save as PDF". Elsewhere the page opens in the default
+//! browser, which shows its print dialog at once.
+//!
+//! Nothing stays running: the panel belongs to AppKit, the browser to the
+//! system. The browser's copy of the page is a private temporary file that the
+//! next print removes once it is an hour old.
+
+use std::fs;
+use std::io::{self, Read, Write};
+use std::path::{Path, PathBuf};
+use std::time::{Duration, SystemTime};
+
+use super::format::{self, Format};
+use super::images::view;
+use super::markdown::{self, html, Block};
+use crate::state::AppState;
+
+#[cfg(target_os = "macos")]
+mod macos;
+
+/// One picture larger than this is shown as its name.
+const MAX_IMAGE_BYTES: u64 = 16 * 1024 * 1024;
+/// All the pictures of one page together.
+const MAX_PAGE_IMAGE_BYTES: usize = 64 * 1024 * 1024;
+/// Folders of earlier pages for the browser start with this.
+const TEMP_PREFIX: &str = "magnetite-print-";
+/// A page for the browser is removed by a later print once it is this old.
+const KEEP_PAGES: Duration = Duration::from_secs(60 * 60);
+
+/// How lengths in the page are written. AppKit's HTML reader turns a CSS
+/// pixel into a point (1/72 inch), a browser prints one at 1/96 inch: the
+/// page names its sizes in the unit that prints them at the intended size.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Medium {
+    /// AppKit's text view (macOS).
+    TextView,
+    /// A web browser.
+    Browser,
+}
+
+impl Medium {
+    fn unit(self) -> &'static str {
+        match self {
+            Self::TextView => "px",
+            Self::Browser => "pt",
+        }
+    }
+
+    /// The widest and tallest a picture prints, in CSS pixels: the text
+    /// width of a Letter or A4 page, and less than a page's height so a
+    /// picture never needs two pages.
+    fn picture_box(self) -> (f32, f32) {
+        match self {
+            Self::TextView => (480.0, 560.0),
+            Self::Browser => (640.0, 760.0),
+        }
+    }
+}
+
+/// Print the open document, or say why it can't be printed.
+pub(crate) fn print_open_note(st: &mut AppState) {
+    let Some(note) = st.open_note.as_ref() else { return };
+    let format = note.format().editing(st.settings.markdown_in_text);
+    let title = format::label(&note.rel).to_owned();
+    let root = st.notes.root.clone();
+    let result = if cfg!(target_os = "macos") {
+        print_natively(&page(&note.text, &note.rel, format, &root, Medium::TextView), &title)
+            .or_else(|_| print_in_browser(&page(&note.text, &note.rel, format, &root, Medium::Browser)))
+    } else {
+        print_in_browser(&page(&note.text, &note.rel, format, &root, Medium::Browser))
+    };
+    if let Err(e) = result {
+        st.toast_err(e);
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn print_natively(html: &str, title: &str) -> Result<(), String> {
+    macos::print(html, title)
+}
+
+#[cfg(not(target_os = "macos"))]
+fn print_natively(_html: &str, _title: &str) -> Result<(), String> {
+    Err("Printing goes through the browser here.".to_owned())
+}
+
+/// The whole page for the document at `rel` (under `root`), written as `text`
+/// and read as `format` (Markdown, LaTeX, plain text or code).
+pub(crate) fn page(text: &str, rel: &str, format: Format, root: &Path, medium: Medium) -> String {
+    let label = format::label(rel);
+    let mut budget = MAX_PAGE_IMAGE_BYTES;
+    let mut content = String::with_capacity(text.len() * 2 + 256);
+    let mut markdown_page = |source: &str, content: &mut String| {
+        if !starts_with_heading(source) {
+            content.push_str("<h1 class=\"title\">");
+            content.push_str(&html::escape(format::stem(rel)));
+            content.push_str("</h1>\n");
+        }
+        content.push_str(&html::body(source, &mut |alt, dest| picture(source, alt, dest, root, rel, medium, &mut budget)));
+    };
+    match format {
+        Format::Markdown => markdown_page(text, &mut content),
+        Format::Latex => markdown_page(&super::latex::Reading::new(text).markdown, &mut content),
+        Format::Text | Format::Code(_) => {
+            let class = if format == Format::Text { "text" } else { "code" };
+            content.push_str("<p class=\"file\">");
+            content.push_str(&html::escape(label));
+            content.push_str(&format!("</p>\n<pre class=\"{class}\">"));
+            content.push_str(&html::escape(text.trim_end()));
+            content.push_str("</pre>\n");
+        }
+    }
+    let browser = medium == Medium::Browser;
+    let mut out = String::with_capacity(content.len() + CSS.len() + 1024);
+    out.push_str("<!DOCTYPE html>\n<html><head><meta charset=\"utf-8\">\n<title>");
+    out.push_str(&html::escape(label));
+    out.push_str("</title>\n<style>\n");
+    out.push_str(&CSS.replace("{u}", medium.unit()));
+    if browser {
+        out.push_str(BROWSER_CSS);
+    }
+    out.push_str("</style>\n</head>\n<body>\n");
+    if browser {
+        out.push_str(BROWSER_BAR);
+    }
+    out.push_str(&content);
+    if browser {
+        out.push_str(BROWSER_SCRIPT);
+    }
+    out.push_str("</body></html>\n");
+    out
+}
+
+/// The first line with text, outside code, is a heading: the page needs no
+/// title of its own.
+fn starts_with_heading(text: &str) -> bool {
+    text.lines().find(|l| !l.trim().is_empty()).is_some_and(|l| matches!(markdown::classify(l).kind, Block::Heading(_)))
+}
+
+/// The `<img>` for an image embed of the note: its file inside the page as a
+/// data URL, sized to fit the page. `None` (its alt text is shown instead)
+/// for web images, missing or unreadable files, kinds of file a page can't
+/// show and files too large to embed.
+fn picture(source: &str, alt: &str, dest: &str, root: &Path, rel: &str, medium: Medium, budget: &mut usize) -> Option<String> {
+    let embed = view::embed_in(source, alt, dest, root, rel)?;
+    let file = embed.file.as_deref()?;
+    let mime = image_type(file)?;
+    // A special file (a pipe or a device) could block or never end.
+    if !fs::metadata(file).ok()?.is_file() {
+        return None;
+    }
+    let mut bytes = Vec::new();
+    fs::File::open(file).ok()?.take(MAX_IMAGE_BYTES + 1).read_to_end(&mut bytes).ok()?;
+    if bytes.len() as u64 > MAX_IMAGE_BYTES || bytes.len() > *budget {
+        return None;
+    }
+    *budget -= bytes.len();
+    let natural = image::ImageReader::new(io::Cursor::new(&bytes))
+        .with_guessed_format()
+        .ok()
+        .and_then(|r| r.into_dimensions().ok());
+    let size = natural.and_then(|(w, h)| fit(w, h, embed.width, medium.picture_box()));
+    let (alt, _) = super::images::links::split_alt(alt);
+    let mut img = String::with_capacity(bytes.len() * 4 / 3 + 128);
+    img.push_str("<img src=\"data:");
+    img.push_str(mime);
+    img.push_str(";base64,");
+    base64(&bytes, &mut img);
+    img.push_str("\" alt=\"");
+    img.push_str(&html::escape(alt.trim()));
+    img.push('"');
+    if let Some((w, h)) = size {
+        img.push_str(&format!(" width=\"{w}\" height=\"{h}\""));
+    }
+    img.push('>');
+    Some(img)
+}
+
+/// The size a `w`×`h` picture prints at: never enlarged, no wider than the
+/// width written in the note (`![photo|300](…)`), and inside `room`.
+fn fit(w: u32, h: u32, width: Option<f32>, room: (f32, f32)) -> Option<(u32, u32)> {
+    if w == 0 || h == 0 {
+        return None;
+    }
+    let (wf, hf) = (w as f32, h as f32);
+    let mut scale = (room.0 / wf).min(room.1 / hf).min(1.0);
+    if let Some(width) = width.filter(|x| x.is_finite() && *x >= 1.0) {
+        scale = scale.min(width / wf);
+    }
+    Some(((wf * scale).round().max(1.0) as u32, (hf * scale).round().max(1.0) as u32))
+}
+
+/// The MIME type of a picture file a page can show, by its extension.
+fn image_type(file: &Path) -> Option<&'static str> {
+    let ext = file.extension()?.to_str()?.to_ascii_lowercase();
+    Some(match ext.as_str() {
+        "png" => "image/png",
+        "jpg" | "jpeg" => "image/jpeg",
+        "gif" => "image/gif",
+        "webp" => "image/webp",
+        "bmp" => "image/bmp",
+        "svg" => "image/svg+xml",
+        "heic" | "heif" if cfg!(target_os = "macos") => "image/heic",
+        "tif" | "tiff" if cfg!(target_os = "macos") => "image/tiff",
+        _ => return None,
+    })
+}
+
+/// Standard base64 with padding, appended to `out`.
+fn base64(bytes: &[u8], out: &mut String) {
+    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    for chunk in bytes.chunks(3) {
+        let n = (u32::from(chunk[0]) << 16) | (u32::from(*chunk.get(1).unwrap_or(&0)) << 8) | u32::from(*chunk.get(2).unwrap_or(&0));
+        for (i, shift) in [18u32, 12, 6, 0].into_iter().enumerate() {
+            if i <= chunk.len() {
+                out.push(char::from(ALPHABET[((n >> shift) & 63) as usize]));
+            } else {
+                out.push('=');
+            }
+        }
+    }
+}
+
+/// Open `html` in the default browser, which prints it.
+fn print_in_browser(html: &str) -> Result<(), String> {
+    let path = write_page(&std::env::temp_dir(), html).map_err(|e| format!("Could not prepare the page to print: {e}"))?;
+    crate::reminders::open_in_file_manager(&path).map_err(|e| format!("Could not open the page to print: {e}"))
+}
+
+/// Write the page into a new folder of `temp` that only this user can read,
+/// after removing pages from earlier prints that are over an hour old.
+fn write_page(temp: &Path, html: &str) -> io::Result<PathBuf> {
+    remove_old_pages(temp, KEEP_PAGES);
+    let dir = private_dir(temp)?;
+    let path = dir.join("page.html");
+    let mut file = fs::OpenOptions::new().write(true).create_new(true).open(&path)?;
+    file.write_all(html.as_bytes())?;
+    Ok(path)
+}
+
+/// A new, empty folder in `temp`. Creating it (never reusing one) means
+/// nobody else can have made it or put anything in it first.
+fn private_dir(temp: &Path) -> io::Result<PathBuf> {
+    let stamp = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).map_or(0, |d| d.as_nanos());
+    for attempt in 0..16u32 {
+        let dir = temp.join(format!("{TEMP_PREFIX}{}-{stamp:x}-{attempt}", std::process::id()));
+        #[cfg_attr(not(unix), allow(unused_mut))]
+        let mut builder = fs::DirBuilder::new();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            builder.mode(0o700);
+        }
+        match builder.create(&dir) {
+            Ok(()) => return Ok(dir),
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Err(io::Error::new(io::ErrorKind::AlreadyExists, "no free name for a temporary folder"))
+}
+
+/// Remove the folders of pages printed more than `age` ago (best effort).
+fn remove_old_pages(temp: &Path, age: Duration) {
+    let Ok(entries) = fs::read_dir(temp) else { return };
+    for entry in entries.flatten() {
+        if !entry.file_name().to_str().is_some_and(|n| n.starts_with(TEMP_PREFIX)) {
+            continue;
+        }
+        // The entry itself, not where a link would lead.
+        let Ok(meta) = entry.metadata() else { continue };
+        let old = meta.modified().ok().and_then(|m| m.elapsed().ok()).is_some_and(|e| e >= age);
+        if meta.is_dir() && old {
+            let _ = fs::remove_dir_all(entry.path());
+        }
+    }
+}
+
+/// The look of the printed page. `{u}` is the [`Medium`]'s unit.
+const CSS: &str = r#"@page { margin: 16mm; }
+html, body { background: #fff; }
+body { margin: 0; color: #000; -webkit-print-color-adjust: exact; print-color-adjust: exact; font-family: -apple-system, "Helvetica Neue", Helvetica, "Segoe UI", Arial, sans-serif; font-size: 11{u}; line-height: 1.4; }
+h1, h2, h3, h4, h5, h6 { color: #000; line-height: 1.2; margin: 0.9em 0 0.35em 0; page-break-after: avoid; break-after: avoid; }
+h1 { font-size: 20{u}; }
+h2 { font-size: 16{u}; }
+h3 { font-size: 13.5{u}; }
+h4, h5, h6 { font-size: 12{u}; }
+.h1, .h2, .h3, .h4, .h5, .h6 { font-weight: bold; }
+.h1 { font-size: 20{u}; }
+.h2 { font-size: 16{u}; }
+.h3 { font-size: 13.5{u}; }
+p { margin: 0 0 0.3em 0; }
+.gap { font-size: 5{u}; line-height: 1; }
+p.item { margin-top: 0; margin-bottom: 0.2em; text-indent: -1.6em; }
+p.done { color: #666; text-decoration: line-through; }
+blockquote { margin-top: 0; margin-bottom: 0.6em; margin-right: 0; padding-left: 0.8em; border-left: 3{u} solid #999; color: #333; font-style: italic; }
+pre { white-space: pre-wrap; word-wrap: break-word; margin: 0 0 0.8em 0; }
+pre.code, code { font-family: Menlo, Consolas, "DejaVu Sans Mono", "Liberation Mono", monospace; }
+pre.code { font-size: 9.5{u}; background: #f3f3f3; padding: 6{u} 8{u}; }
+pre.text { font-family: inherit; font-size: 11{u}; }
+code { font-size: 0.9em; background: #f0f0f0; }
+pre code { font-size: 1em; background: transparent; }
+mark { background: #ffe584; color: #000; }
+a, u { color: #0b4fa8; text-decoration: underline; }
+table { border-collapse: collapse; margin: 0 0 0.8em 0; }
+th, td { border: 1{u} solid #999; padding: 3{u} 6{u}; text-align: left; vertical-align: top; }
+th { background: #f0f0f0; }
+hr { border: 0; border-top: 1{u} solid #999; margin: 0.8em 0; }
+img { max-width: 100%; height: auto; }
+.image { color: #666; font-style: italic; }
+.file { color: #666; font-size: 9{u}; margin-bottom: 0.8em; }
+"#;
+
+/// The browser shows the page with a short note above it; paper doesn't.
+const BROWSER_CSS: &str = r#"@media screen { body { max-width: 46em; margin: 1.5em auto; padding: 0 1em; } }
+.screen { font-size: 10pt; color: #444; background: #f3f3f3; border-radius: 6px; padding: 8px 12px; margin-bottom: 1.5em; }
+.screen button { margin-left: 8px; }
+@media print { .screen { display: none; } }
+"#;
+
+const BROWSER_BAR: &str = "<div class=\"screen\">Magnetite opened this page to print it. \
+If the print dialog didn\u{2019}t open, press Ctrl+P (\u{2318}P on a Mac). \
+<button type=\"button\" onclick=\"window.print()\">Print</button></div>\n";
+
+/// Opens the print dialog once the page and its pictures have loaded. It is
+/// the page's only script, and fixed: the note's text is all escaped.
+const BROWSER_SCRIPT: &str =
+    "<script>window.addEventListener(\"load\", function () { setTimeout(function () { window.print(); }, 150); });</script>\n";
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn tmp(tag: &str) -> PathBuf {
+        let p = std::env::temp_dir().join(format!("magnetite-print-test-{tag}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&p);
+        fs::create_dir_all(&p).unwrap();
+        p
+    }
+
+    #[test]
+    fn base64_matches_the_standard_alphabet_and_padding() {
+        let enc = |b: &[u8]| {
+            let mut s = String::new();
+            base64(b, &mut s);
+            s
+        };
+        assert_eq!(enc(b""), "");
+        assert_eq!(enc(b"f"), "Zg==");
+        assert_eq!(enc(b"fo"), "Zm8=");
+        assert_eq!(enc(b"foo"), "Zm9v");
+        assert_eq!(enc(b"foobar"), "Zm9vYmFy");
+        assert_eq!(enc(&[0xff, 0xfe, 0x00, 0x3e]), "//4APg==");
+    }
+
+    #[test]
+    fn pictures_shrink_to_the_page_and_the_written_width_but_never_grow() {
+        assert_eq!(fit(200, 100, None, (480.0, 560.0)), Some((200, 100)));
+        assert_eq!(fit(2400, 1200, None, (480.0, 560.0)), Some((480, 240)));
+        assert_eq!(fit(1000, 3000, None, (480.0, 560.0)), Some((187, 560)));
+        assert_eq!(fit(1000, 500, Some(300.0), (480.0, 560.0)), Some((300, 150)));
+        assert_eq!(fit(100, 50, Some(300.0), (480.0, 560.0)), Some((100, 50)));
+        assert_eq!(fit(0, 50, None, (480.0, 560.0)), None);
+        assert_eq!(fit(100, 50, Some(f32::NAN), (480.0, 560.0)), Some((100, 50)));
+    }
+
+    #[test]
+    fn a_markdown_page_has_a_title_unless_it_starts_with_a_heading() {
+        let root = Path::new("/nowhere");
+        let page_of = |text: &str| page(text, "School/Week 1.md", Format::Markdown, root, Medium::Browser);
+        let titled = page_of("- [ ] read chapter 2\n");
+        assert!(titled.contains("<title>Week 1</title>"), "{titled}");
+        assert!(titled.contains("<h1 class=\"title\">Week 1</h1>"));
+        assert!(titled.contains("\u{2610}</span>\u{a0}read chapter 2"));
+        let headed = page_of("\n# Biology\ntext\n");
+        assert!(!headed.contains("class=\"title\""));
+        assert!(headed.contains("<h1>Biology</h1>"));
+    }
+
+    #[test]
+    fn the_page_is_measured_for_where_it_prints() {
+        let root = Path::new("/nowhere");
+        let browser = page("x", "A.md", Format::Markdown, root, Medium::Browser);
+        assert!(browser.contains("font-size: 11pt"));
+        assert!(browser.contains("window.print()"));
+        assert!(browser.contains("@media print { .screen { display: none; } }"));
+        let mac = page("x", "A.md", Format::Markdown, root, Medium::TextView);
+        assert!(mac.contains("font-size: 11px"));
+        assert!(!mac.contains("<script"));
+        assert!(!mac.contains("{u}"));
+    }
+
+    #[test]
+    fn code_and_plain_text_print_exactly_as_written() {
+        let root = Path::new("/nowhere");
+        let code = page("fn main() {\n    if a < b && c { }\n}\n\n", "src/main.rs", Format::of("main.rs").unwrap(), root, Medium::Browser);
+        assert!(code.contains("<p class=\"file\">main.rs</p>"), "{code}");
+        assert!(code.contains("<pre class=\"code\">fn main() {\n    if a &lt; b &amp;&amp; c { }\n}</pre>"), "{code}");
+        let text = page("# not a heading here", "List.txt", Format::Text, root, Medium::Browser);
+        assert!(text.contains("<pre class=\"text\"># not a heading here</pre>"));
+        assert!(text.contains("<title>List.txt</title>"));
+    }
+
+    #[test]
+    fn latex_prints_through_its_reading_view() {
+        let root = Path::new("/nowhere");
+        let tex = "\\documentclass{article}\n\\begin{document}\n\\section{Results}\nWe found \\textbf{three} things.\n\\end{document}\n";
+        let out = page(tex, "Paper.tex", Format::Latex, root, Medium::Browser);
+        assert!(out.contains(">Results</h"), "{out}");
+        assert!(out.contains("<b>three</b>"), "{out}");
+        assert!(!out.contains("documentclass"));
+    }
+
+    #[test]
+    fn pictures_are_embedded_from_the_notes_folder_and_others_show_their_name() {
+        let root = tmp("pictures");
+        fs::create_dir_all(root.join("School/Week 1.assets")).unwrap();
+        fs::write(root.join("School/Week 1.assets/cell.png"), crate::notes::images::test_png(1)).unwrap();
+        fs::write(root.join("School/notes.pdf"), b"%PDF").unwrap();
+        let text = "# Cells\n![A cell](<Week 1.assets/cell.png>)\n![Paper](notes.pdf)\n![Missing](gone.png)\n![Web](https://example.com/a.png)\n";
+        let out = page(text, "School/Week 1.md", Format::Markdown, &root, Medium::TextView);
+        assert!(out.contains("<img src=\"data:image/png;base64,iVBORw0KGgo"), "{out}");
+        assert!(out.contains("alt=\"A cell\" width=\""), "{out}");
+        for name in ["Paper", "Missing", "Web"] {
+            assert!(out.contains(&format!("<span class=\"image\">[{name}]</span>")), "{name}: {out}");
+        }
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_page_for_the_browser_goes_in_a_new_private_folder_and_old_ones_go() {
+        let temp = tmp("pages");
+        let first = write_page(&temp, "<p>one</p>").unwrap();
+        let second = write_page(&temp, "<p>two</p>").unwrap();
+        assert_ne!(first.parent(), second.parent());
+        assert_eq!(fs::read_to_string(&second).unwrap(), "<p>two</p>");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(second.parent().unwrap()).unwrap().permissions().mode();
+            assert_eq!(mode & 0o077, 0, "only the user can read the folder");
+        }
+        // Folders from prints an hour old are removed; other files stay.
+        fs::write(temp.join("unrelated.txt"), b"x").unwrap();
+        remove_old_pages(&temp, Duration::ZERO);
+        assert!(!first.exists() && !second.exists());
+        assert!(temp.join("unrelated.txt").exists());
+        let _ = fs::remove_dir_all(&temp);
+    }
+}
