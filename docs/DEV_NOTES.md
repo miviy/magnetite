@@ -232,7 +232,8 @@ call runs.
 ## Updates (`updates.rs`, `updates/install.rs`)
 
 Settings > Updates, the palette's "Check for updates" and the opt-in daily check
-(`settings.check_for_updates`, once per `update_checked_on` day) drive `st.updater`
+(`settings.check_for_updates`, once per local `update_checked_on` day while the window is open; a
+failed daily check is silent and keeps a release found earlier) drive `st.updater`
 (`updates::Updater`). Work runs on one helper thread; `MagnetiteApp::updates` calls `tick` every
 frame, which starts what was asked and takes in results. Nothing touches the network until asked.
 
@@ -245,15 +246,21 @@ frame, which starts what was asked and takes in results. Nothing touches the net
   only. No GitHub API, no JSON.
 * **Install:** the signature is fetched again from the tagged release and must describe the same
   release. The file streams through `copy_verified` (64 KB buffer, exact size, prehashed Ed25519
-  or SLH-DSA via `minisign-verify`'s stream verifier) into a 0700 staging folder beside the app
-  (`.magnetite-update-*`). Only a file that passed is unpacked (macOS: `/usr/bin/tar`), its program
-  must print `magnetite <version>` for `--version`, then one rename puts it in place
-  (`renamex_np(RENAME_SWAP)` on macOS, falling back to two renames that undo; `rename` on Linux;
-  move aside and rename back on failure on Windows). An error at any step leaves the installed
-  copy alone and removes the staging folder.
+  or SLH-DSA via `minisign-verify`'s stream verifier) into a staging folder beside the app
+  (`.magnetite-update-<pid>-<n>`, 0700 on Unix, holding a `.magnetite-stage` marker; only marked
+  folders with that exact name are ever swept). Only a file that passed is unpacked (macOS:
+  `/usr/bin/tar`), its program must print `magnetite <version>` for `--version` (time-limited,
+  output read on the side), then one rename puts it in place (`renamex_np(RENAME_SWAP)` on macOS,
+  falling back to two renames that undo; `rename` on Linux; move aside and rename back on failure
+  on Windows). The renames run under the `install::COMMIT` lock, which also refuses a swap once
+  `close` has run (process exiting), after Cancel, or when the installed copy's identity changed
+  since the download began (another window's update), and records the restart. An error at any
+  step leaves the installed copy alone and removes the staging folder, except when the previous
+  version couldn't be put back: that folder loses its marker, is kept, and the message names it.
 * **Restart:** `Event::Installed` sends `ViewportCommand::Close`, so `guard_close` saves as for
   any quit (a failed save keeps the window, and the page offers Restart now). After
-  `run_native` returns, `main` drops the data folder lock and `restart_if_installed` starts the
+  `run_native` returns, `main` drops the data folder lock and `restart_if_installed` (via
+  `install::close`, so a swap finishing while the window closed still restarts) starts the
   new version (`open -n` on macOS) with the same arguments plus `--finish-update <staging
   folder>`. The new process removes that folder (it holds the old copy; on Windows only once the
   old process exits) and shows "Updated to Magnetite X".

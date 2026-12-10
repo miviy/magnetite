@@ -79,6 +79,8 @@ pub struct MagnetiteApp {
     keyboard_focus_last_frame: bool,
     /// Calls from AI assistants (`magnetite mcp`), answered between frames.
     assistants: Option<crate::mcp::bridge::Listener>,
+    /// A release the daily check found, announced once the window shows.
+    update_notice: Option<crate::updates::Release>,
 }
 
 impl MagnetiteApp {
@@ -93,6 +95,7 @@ impl MagnetiteApp {
             fonts_pending: false,
             save_due: None,
             discard_on_exit: false,
+            update_notice: None,
             was_focused: true,
             keyboard_focus_last_frame: false,
             assistants: None,
@@ -464,12 +467,18 @@ impl MagnetiteApp {
         }
         let (event, poll) = st.updater.tick(ctx);
         match event {
-            Some(crate::updates::Event::Found(r)) => {
-                st.toast(format!("Magnetite {} is available. Install it from Settings > Updates.", r.version));
-            }
+            Some(crate::updates::Event::Found(r)) => self.update_notice = Some(r),
             // Closing saves everything; main starts the new version after.
             Some(crate::updates::Event::Installed(_)) => ctx.send_viewport_cmd(egui::ViewportCommand::Close),
             None => {}
+        }
+        // A minimized window draws no toasts, and would let this one expire
+        // unseen: it waits for a frame that shows it.
+        if self.update_notice.is_some() && ctx.input(|i| i.viewport().visible() != Some(false)) {
+            if let Some(r) = self.update_notice.take() {
+                st.toast(format!("Magnetite {} is available. Install it from Settings > Updates.", r.version));
+                ctx.request_repaint();
+            }
         }
         poll.filter(|_| st.show_settings && st.settings_tab == crate::settings_ui::SettingsTab::Updates)
     }

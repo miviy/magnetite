@@ -71,13 +71,22 @@ fn status(ui: &mut Ui, updater: &Updater, pal: &Palette, request: &mut Option<Re
         }
         State::Available(r) => {
             ui.label(RichText::new(format!("Magnetite {} is available", r.version)).font(theme::bold(14.0)));
+            // The daily check may be running; installing waits for it.
+            let checking = updater.busy();
             ui.horizontal(|ui| {
                 let install = egui::Button::new(RichText::new("Install and restart").color(egui::Color32::WHITE)).fill(pal.accent);
-                if ui.add(install).on_hover_text(format!("Download {} and restart into the new version", updates::megabytes(r.size))).clicked() {
+                let install = ui
+                    .add_enabled(!checking, install)
+                    .on_hover_text(format!("Download {} and restart into the new version", updates::megabytes(r.size)))
+                    .on_disabled_hover_text("Checking for a newer release first");
+                if install.clicked() {
                     *request = Some(Request::Install);
                 }
                 if ui.button("What's new").on_hover_text("Open the release notes on GitHub").clicked() {
                     *request = Some(Request::ReleaseNotes(*r));
+                }
+                if checking {
+                    ui.spinner();
                 }
             });
             note(ui, pal, "Everything is saved before Magnetite restarts.");

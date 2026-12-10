@@ -139,20 +139,32 @@ fn download_errors_are_plain() {
 fn staging_folder_names_are_recognised() {
     use std::ffi::OsStr;
     assert!(is_stage_name(OsStr::new(".magnetite-update-12-34")));
+    assert!(is_stage_name(OsStr::new(".magnetite-update-4194304-4294967295")));
     assert!(!is_stage_name(OsStr::new(".magnetite-update-")));
+    assert!(!is_stage_name(OsStr::new(".magnetite-update-backup")));
+    assert!(!is_stage_name(OsStr::new(".magnetite-update-12")));
+    assert!(!is_stage_name(OsStr::new(".magnetite-update-12-34-56")));
+    assert!(!is_stage_name(OsStr::new(".magnetite-update-12-")));
+    assert!(!is_stage_name(OsStr::new(".magnetite-update-12-x4")));
     assert!(!is_stage_name(OsStr::new("Magnetite.app")));
 }
 
 #[test]
-fn every_release_platform_has_a_file_name() {
-    let names = ["magnetite-macos-arm64.tar.gz", "magnetite-macos-x86_64.tar.gz", "magnetite-windows-x86_64.exe", "magnetite-linux-x86_64"];
-    if let Some(name) = asset() {
-        assert!(names.contains(&name));
-    }
+fn every_release_platform_has_its_file_name() {
+    let platforms = [
+        ("macos", "aarch64", "magnetite-macos-arm64.tar.gz"),
+        ("macos", "x86_64", "magnetite-macos-x86_64.tar.gz"),
+        ("windows", "x86_64", "magnetite-windows-x86_64.exe"),
+        ("linux", "x86_64", "magnetite-linux-x86_64"),
+    ];
     // The release workflow uses the same names.
     let workflow = include_str!("../../.github/workflows/release.yml");
-    for name in names {
+    for (os, arch, name) in platforms {
+        assert_eq!(asset_for(os, arch), Some(name), "{os} {arch}");
         assert!(workflow.contains(name), "{name} missing from release.yml");
+    }
+    for (os, arch) in [("linux", "aarch64"), ("windows", "aarch64"), ("freebsd", "x86_64")] {
+        assert_eq!(asset_for(os, arch), None, "{os} {arch} has no release");
     }
 }
 
@@ -170,4 +182,59 @@ fn an_updater_does_nothing_until_asked() {
     let mut u = Updater::default();
     u.check(false);
     assert_eq!(u.state(), &State::Checking);
+}
+
+/// `updater` as a job finished with `outcome` leaves it.
+fn finish(updater: &mut Updater, outcome: Outcome) -> Option<Event> {
+    let (tx, rx) = mpsc::channel();
+    tx.send(outcome).unwrap();
+    updater.job = Some(Job { rx, got: Arc::default(), stop: Stop::default() });
+    updater.tick(&egui::Context::default()).0
+}
+
+#[test]
+fn a_daily_check_that_fails_keeps_what_was_found() {
+    let release = Release { version: Version::parse("9.0.0").unwrap(), size: 1 };
+    let mut u = Updater { state: State::Available(release), ..Updater::default() };
+    u.check(true);
+    u.wanted = None; // as if started
+    u.quiet = true;
+    assert_eq!(finish(&mut u, Outcome::Checked(Err("offline".into()))), None);
+    assert_eq!(u.state(), &State::Available(release));
+    // One that finds nothing newer clears it.
+    u.quiet = true;
+    assert_eq!(finish(&mut u, Outcome::Checked(Ok(None))), None);
+    assert_eq!(u.state(), &State::Idle);
+    // Asked for by hand, a failure shows.
+    u.check(false);
+    u.wanted = None;
+    assert_eq!(finish(&mut u, Outcome::Checked(Err("offline".into()))), None);
+    assert_eq!(u.state(), &State::Failed("offline".into()));
+}
+
+#[test]
+fn checking_by_hand_during_the_daily_check_answers_out_loud() {
+    // The daily check hasn't started yet: it becomes the one asked for.
+    let mut u = Updater::default();
+    u.check(true);
+    u.check(false);
+    assert_eq!(u.wanted, Some(Want::Check { quiet: false }));
+    assert_eq!(u.state(), &State::Checking);
+
+    // It is running: its answer shows, even "up to date".
+    let (_tx, rx) = mpsc::channel();
+    let job = Some(Job { rx, got: Arc::default(), stop: Stop::default() });
+    let mut u = Updater { quiet: true, job, ..Updater::default() };
+    u.check(false);
+    assert_eq!(u.state(), &State::Checking);
+    assert_eq!(u.wanted, None, "no second check");
+    assert_eq!(finish(&mut u, Outcome::Checked(Ok(None))), None);
+    assert_eq!(u.state(), &State::UpToDate);
+
+    // A release found by a check answered out loud isn't announced twice.
+    let release = Release { version: Version::parse("9.0.0").unwrap(), size: 1 };
+    u.check(false);
+    u.wanted = None;
+    assert_eq!(finish(&mut u, Outcome::Checked(Ok(Some(release)))), None);
+    assert_eq!(u.state(), &State::Available(release));
 }

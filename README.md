@@ -80,7 +80,7 @@ To use another data folder, add `--data-dir /path/to/folder` after `mcp`.
 
 Pushing a version tag builds Magnetite for macOS (Apple silicon and Intel), Windows and Linux, signs each file and publishes a GitHub release (`.github/workflows/release.yml`). Copies of Magnetite find it from Settings > Updates.
 
-To release a version, change `version` in `Cargo.toml`, commit it to `main`, then tag that commit and push the tag:
+To release a version, change `version` in `Cargo.toml`, run `cargo check` so `Cargo.lock` records the new version too (the release builds use `--locked` and stop on a stale lock file), and commit both files to `main`. Then tag that commit and push the tag:
 
 ```sh
 git tag v0.2.0 && git push origin v0.2.0
@@ -96,7 +96,7 @@ Releases are signed with [minisign](https://jedisct1.github.io/minisign/). Setti
    minisign -G -E -W -p magnetite-update.pub -s ~/.minisign/magnetite-update.key
    ```
 
-   With minisign 0.11 or older, leave out `-E`.
+   `-E` asks minisign 2 for an Ed25519 key instead of its default post-quantum one. Older versions make Ed25519 keys anyway and don't know `-E`: if minisign rejects it, run the command without it.
 2. Copy `magnetite-update.pub` over `packaging/update-key.pub` and commit it. The public key is built into the app.
 3. On GitHub, open the repository's Settings > Secrets and variables > Actions, choose **New repository secret**, name it `MINISIGN_SECRET_KEY`, and paste the whole content of `~/.minisign/magnetite-update.key`.
 4. Keep a copy of the secret key somewhere safe, such as a password manager. Never commit it. Anyone with this key can publish updates that copies of Magnetite will install. Without it, copies that have this public key can't be updated, and you would have to ship a new key with a version people install by hand.

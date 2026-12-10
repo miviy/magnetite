@@ -3,8 +3,8 @@
 //! Settings > Updates (or the command palette) asks GitHub for the newest
 //! release and, when the user chooses, downloads it, checks its signature,
 //! puts it in place of the running copy and restarts. Nothing runs on its
-//! own unless "Check automatically" is on, and then only once a day, when
-//! the window opens. There is no server of our own.
+//! own unless "Check once a day" is on, and then only once per local day
+//! while the window is open. There is no server of our own.
 //!
 //! Releases come from `.github/workflows/release.yml`: one file per platform
 //! (see [`asset`]) with a minisign signature beside it (`<file>.minisig`).
@@ -53,7 +53,11 @@ pub const FINISH_FLAG: &str = "--finish-update";
 
 /// The release file for this computer, if releases are built for it.
 pub fn asset() -> Option<&'static str> {
-    match (std::env::consts::OS, std::env::consts::ARCH) {
+    asset_for(std::env::consts::OS, std::env::consts::ARCH)
+}
+
+fn asset_for(os: &str, arch: &str) -> Option<&'static str> {
+    match (os, arch) {
         ("macos", "aarch64") => Some("magnetite-macos-arm64.tar.gz"),
         ("macos", "x86_64") => Some("magnetite-macos-x86_64.tar.gz"),
         ("windows", "x86_64") => Some("magnetite-windows-x86_64.exe"),
@@ -203,7 +207,7 @@ struct Job {
 
 enum Outcome {
     Checked(Result<Option<Release>, String>),
-    Installed(Result<install::Restart, String>),
+    Installed(Result<Release, String>),
 }
 
 /// Lets the window stop a download: the running `curl` is killed.
@@ -228,9 +232,6 @@ impl Stop {
     }
 }
 
-/// The installed update, waiting for the window to close.
-static RESTART: Mutex<Option<install::Restart>> = Mutex::new(None);
-
 impl Updater {
     pub fn state(&self) -> &State {
         &self.state
@@ -249,13 +250,24 @@ impl Updater {
     }
 
     /// Ask GitHub for the newest release. A `quiet` check (the daily one)
-    /// only speaks up when there is something new.
+    /// only speaks up when there is something new. Asked while the daily
+    /// check runs, that check answers out loud instead of starting another.
     pub fn check(&mut self, quiet: bool) {
-        if !self.busy() && !matches!(self.state, State::Installed(_)) {
+        if matches!(self.state, State::Downloading(_) | State::Installed(_)) {
+            return;
+        }
+        if !self.busy() {
             self.wanted = Some(Want::Check { quiet });
-            if !quiet {
-                self.state = State::Checking;
-            }
+        } else if quiet {
+            return;
+        } else if self.job.is_some() {
+            // Not downloading, so the job under way is a check.
+            self.quiet = false;
+        } else {
+            self.wanted = Some(Want::Check { quiet: false });
+        }
+        if !quiet {
+            self.state = State::Checking;
         }
     }
 
@@ -301,12 +313,12 @@ impl Updater {
                 return (quiet.then_some(Event::Found(release)), None);
             }
             Outcome::Checked(Ok(None)) => self.state = if quiet { State::Idle } else { State::UpToDate },
-            Outcome::Checked(Err(e)) => self.state = if quiet { State::Idle } else { State::Failed(e) },
-            Outcome::Installed(Ok(restart)) => {
-                let release = restart.release;
-                if let Ok(mut slot) = RESTART.lock() {
-                    *slot = Some(restart);
-                }
+            // A daily check that failed (offline, say) says nothing and
+            // leaves what the page shows, such as a release found earlier.
+            Outcome::Checked(Err(_)) if quiet => {}
+            Outcome::Checked(Err(e)) => self.state = State::Failed(e),
+            // The restart itself was recorded with the swap (`install`).
+            Outcome::Installed(Ok(release)) => {
                 self.state = State::Installed(release);
                 return (Some(Event::Installed(release)), None);
             }
@@ -355,11 +367,10 @@ impl Updater {
 }
 
 /// After the window has closed: start the installed version, if an update
-/// was installed. Call once the data folder's lock is released.
+/// was installed. Call once the data folder's lock is released, just before
+/// the process exits: a swap under way finishes first, and none starts after.
 pub fn restart_if_installed() {
-    install::wait_for_swap();
-    let restart = RESTART.lock().ok().and_then(|mut slot| slot.take());
-    if let Some(restart) = restart {
+    if let Some(restart) = install::close() {
         if let Err(e) = restart.run() {
             eprintln!("Magnetite was updated but could not restart: {e}. Open it again to use the new version.");
         }
@@ -389,7 +400,7 @@ impl Source {
     }
 
     /// Download `release`, check it and put it in place of this copy.
-    fn install(&self, release: Release, got: &AtomicU64, stop: &Stop) -> Result<install::Restart, String> {
+    fn install(&self, release: Release, got: &AtomicU64, stop: &Stop) -> Result<Release, String> {
         if release.version <= Version::current() {
             return Err("That version is already installed.".into());
         }
@@ -441,7 +452,9 @@ impl Source {
         copied?;
         file.sync_all().map_err(|e| format!("Could not save the update: {e}"))?;
         drop(file);
-        target.put_in_place(stage, release)
+        // Cancel still counts until the first rename.
+        target.put_in_place(stage, release.version, || stop.asked())?;
+        Ok(release)
     }
 }
 
@@ -590,9 +603,13 @@ pub fn open_release_notes(release: Release) -> Result<(), String> {
     crate::feeds::open_link(&release_page(release.version))
 }
 
-/// A staging folder's name (`install::STAGE_PREFIX` and more).
+/// A staging folder's name, exactly as `install` makes them:
+/// `.magnetite-update-<pid>-<n>`.
 fn is_stage_name(name: &std::ffi::OsStr) -> bool {
-    name.to_str().is_some_and(|n| n.starts_with(install::STAGE_PREFIX) && n.len() > install::STAGE_PREFIX.len())
+    let Some(rest) = name.to_str().and_then(|n| n.strip_prefix(install::STAGE_PREFIX)) else { return false };
+    let number = |p: Option<&str>| p.is_some_and(|p| (1..=10).contains(&p.len()) && p.bytes().all(|b| b.is_ascii_digit()));
+    let mut parts = rest.split('-');
+    number(parts.next()) && number(parts.next()) && parts.next().is_none()
 }
 
 #[cfg(test)]
