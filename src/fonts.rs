@@ -174,14 +174,29 @@ impl Preset {
 
     /// The typeface this preset uses here: the first one installed that
     /// hasn't failed to load. `None` for `Built-in`, and when none is
-    /// installed. Which files exist is looked up once.
+    /// installed or every one failed.
     pub fn installed(self) -> Option<&'static Typeface> {
+        let failed = failed_typefaces();
+        self.found().iter().copied().find(|t| !failed.iter().any(|(f, _)| *f == t.regular))
+    }
+
+    /// Its typefaces whose files are here, loadable or not. Looked up once.
+    fn found(self) -> &'static [&'static Typeface] {
         static FOUND: OnceLock<Vec<(Preset, Vec<&'static Typeface>)>> = OnceLock::new();
         let found = FOUND.get_or_init(|| {
             Preset::ALL.into_iter().map(|p| (p, p.typefaces().iter().filter(|t| Path::new(t.regular).is_file()).collect())).collect()
         });
-        let failed = failed_typefaces();
-        found.iter().find(|(p, _)| *p == self).and_then(|(_, ts)| ts.iter().copied().find(|t| !failed.contains(&t.regular)))
+        found.iter().find(|(p, _)| *p == self).map_or(&[], |(_, ts)| ts.as_slice())
+    }
+
+    /// Why its typefaces here can't be used: the first one's failure, once
+    /// every one has failed to load.
+    fn unreadable(self) -> Option<String> {
+        let first = self.found().first()?;
+        if self.installed().is_some() {
+            return None;
+        }
+        failed_typefaces().iter().find(|(f, _)| *f == first.regular).map(|(_, why)| why.clone())
     }
 
     /// The typeface's name, shown next to the preset: what an area that
@@ -190,18 +205,24 @@ impl Preset {
         match (self, self.installed()) {
             (Preset::Builtin, _) if area == Area::Code => "Hack",
             (Preset::Builtin, _) => "Ubuntu Light",
-            // Without a system code font, egui's own takes its place.
-            (Preset::Mono, None) => "Hack",
+            (_, Some(t)) => t.name,
             // Without a system font, Magnetite's own.
             (Preset::System, None) => Preset::Builtin.detail(area),
-            (_, Some(t)) => t.name,
+            // Installed, but none of it loads: the area's default is used.
+            (_, None) if !self.found().is_empty() => "couldn't be read",
+            // Without a system code font, egui's own takes its place.
+            (Preset::Mono, None) => "Hack",
             (_, None) => "not installed",
         }
     }
 
     /// Whether choosing it gives what its name says.
     pub fn available(self) -> bool {
-        matches!(self, Preset::Builtin | Preset::Mono | Preset::System) || self.installed().is_some()
+        match self {
+            Preset::Builtin | Preset::System => true,
+            Preset::Mono => self.installed().is_some() || self.found().is_empty(),
+            _ => self.installed().is_some(),
+        }
     }
 
     fn typefaces(self) -> &'static [Typeface] {
@@ -217,11 +238,12 @@ impl Preset {
     }
 }
 
-/// Regular files of system typefaces that failed to load this run, so that
-/// a preset moves on to its next typeface.
-static FAILED: Mutex<Vec<&'static str>> = Mutex::new(Vec::new());
+/// Regular files of system typefaces that failed to load this run, and
+/// why, so that a preset moves on to its next typeface and every rebuild
+/// says the same.
+static FAILED: Mutex<Vec<(&'static str, String)>> = Mutex::new(Vec::new());
 
-fn failed_typefaces() -> std::sync::MutexGuard<'static, Vec<&'static str>> {
+fn failed_typefaces() -> std::sync::MutexGuard<'static, Vec<(&'static str, String)>> {
     FAILED.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
@@ -566,6 +588,7 @@ pub fn definitions(settings: &FontSettings) -> Built {
     let mut failed: Vec<(String, String, Vec<Area>)> = Vec::new();
     for area in Area::ALL {
         let mut id = area.choice(settings).to_owned();
+        let mut problems = Vec::new();
         let keys = loop {
             let result = match loaded.iter().find(|(d, _)| *d == id) {
                 Some((_, result)) => result.clone(),
@@ -578,16 +601,20 @@ pub fn definitions(settings: &FontSettings) -> Built {
             match result {
                 Ok(keys) => break keys,
                 Err(problem) => {
+                    problems.push(problem);
                     // The area's default, then the built-in font, which always loads.
                     id = if id == area.default_choice() { Preset::Builtin.id() } else { area.default_choice() }.to_owned();
-                    let instead = describe(area, &id).0;
-                    match failed.iter_mut().find(|(p, i, _)| *p == problem && *i == instead) {
-                        Some((_, _, areas)) => areas.push(area),
-                        None => failed.push((problem, instead, vec![area])),
-                    }
                 }
             }
         };
+        // What the area ends up with, after however many tries.
+        let instead = describe(area, &id).0;
+        for problem in problems {
+            match failed.iter_mut().find(|(p, i, _)| *p == problem && *i == instead) {
+                Some((_, _, areas)) => areas.push(area),
+                None => failed.push((problem, instead.clone(), vec![area])),
+            }
+        }
         let regular = keys.as_ref().map(|k| &k.regular);
         let bold = keys.as_ref().map(|k| &k.bold);
         let list = |first: Option<&String>, rest: &[String]| {
@@ -670,20 +697,18 @@ fn load_choice(defs: &mut FontDefinitions, settings: &FontSettings, id: &str, mo
 /// A preset's first installed typeface that loads. `None` when none is
 /// installed and the preset stands in for egui's own font.
 fn load_preset(p: Preset) -> Result<Option<Loaded>, String> {
-    let mut first_problem = None;
     while let Some(t) = p.installed() {
         match load(Path::new(t.regular), t.bold.map(Path::new)) {
             Ok(loaded) => return Ok(Some(loaded)),
-            Err(e) => {
-                failed_typefaces().push(t.regular);
-                first_problem.get_or_insert(format!("{} couldn't be read ({e})", t.name));
-            }
+            Err(e) => failed_typefaces().push((t.regular, format!("{} couldn't be read ({e})", t.name))),
         }
     }
-    match first_problem {
-        Some(problem) => Err(problem),
-        None if matches!(p, Preset::Mono | Preset::System) => Ok(None),
-        None => Err(format!("{} isn't installed on this computer", p.label())),
+    if let Some(problem) = p.unreadable() {
+        return Err(problem);
+    }
+    match p {
+        Preset::Mono | Preset::System => Ok(None),
+        _ => Err(format!("{} isn't installed on this computer", p.label())),
     }
 }
 

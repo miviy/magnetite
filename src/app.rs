@@ -23,6 +23,8 @@ use crate::widgets::{self, NavMark};
 
 const TOAST_SECS: f32 = 4.5;
 const TASK_SAVE_DEBOUNCE: Duration = Duration::from_millis(600);
+/// How often a font file that couldn't be used is looked at again.
+const FONT_RECHECK: Duration = Duration::from_secs(3);
 
 /// Count the whole sidebar together. A tag can occur more than once on an
 /// imported task; count it once while retaining the first spelling for display.
@@ -136,7 +138,7 @@ impl MagnetiteApp {
         // A font file that couldn't be used (on a drive that was away, say)
         // is looked at again every few seconds while the problem lasts.
         let files_back = !self.st.font_problems.is_empty()
-            && self.applied_files.1.elapsed() >= Duration::from_secs(3)
+            && self.applied_files.1.elapsed() >= FONT_RECHECK
             && {
                 self.applied_files.1 = Instant::now();
                 crate::fonts::usable_files(&self.st.settings.fonts) != self.applied_files.0
@@ -417,6 +419,11 @@ impl MagnetiteApp {
         }
         if let Some(d) = crate::pomodoro::tick(&mut self.st) {
             want(d);
+        }
+        // While a font file can't be used, a visible window wakes to look
+        // at it again (in sync_style).
+        if !self.st.font_problems.is_empty() && ctx.input(|i| i.viewport().visible() != Some(false)) {
+            want(FONT_RECHECK.saturating_sub(self.applied_files.1.elapsed()).max(Duration::from_millis(100)));
         }
         // Refresh relative dates ("Today", overdue colouring) at least each minute.
         want(Duration::from_secs(60));

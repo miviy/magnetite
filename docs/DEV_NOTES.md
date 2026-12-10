@@ -104,7 +104,9 @@ Keep new UI consistent with these shared pieces instead of styling each view by 
   Every `FontDefinitions` given to egui must name all six (egui panics on an unknown family):
   tests use `theme::builtin_fonts()`. Choices are string ids (`fonts::Preset::id`, or `file:` +
   absolute path), so unknown ones fall back. Presets are typefaces the OS ships, found from a
-  table of paths per platform; nothing new is bundled. A font file is read only when chosen,
+  table of paths per platform; nothing new is bundled. A preset moves on to its next typeface
+  when one fails to load; once all fail it says why on every rebuild and is disabled in the
+  menu (System becomes Built-in). A font file is read only when chosen,
   once per process while unchanged, and leaked into `'static` (64 MB budget) because egui copies
   owned font bytes for every font set. egui panics on a font its parser rejects, on a `head`
   with no usable units per em, and on glyphs too large for its atlas. So every file passes
@@ -117,8 +119,8 @@ Keep new UI consistent with these shared pieces instead of styling each view by 
   each file's stamp (size and mtime, its bold siblings' too) from the check, and a file is
   loaded only while its stamp matches, also for the files actually read; otherwise the area
   falls back to its default and the file list offers **Check again**. While a choice can't be
-  used, `MagnetiteApp` looks again every few seconds, so a file on a drive that comes back is
-  used again. The `fonts::tests::damaged_*` tests fuzz both checks. Font
+  used, `MagnetiteApp` looks again every few seconds (waking a visible window for it), so a
+  file on a drive that comes back is used again. The `fonts::tests::damaged_*` tests fuzz both checks. Font
   files are opened with `O_NONBLOCK` and capped at 32 MB; the chooser thread reads and checks a
   picked file. egui applies `set_fonts` when the next frame begins, so `MagnetiteApp` calls
   `theme::fonts_changed()` then, and any cache of laid-out galleys must include
