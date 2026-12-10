@@ -343,11 +343,14 @@ pub(crate) fn pick_file(kind: PickKind) -> Picked {
     };
     let mut failed = None;
     for mut cmd in candidates {
-        cmd.stdin(Stdio::null()).stderr(Stdio::null());
+        cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
         hide_console(&mut cmd);
         match cmd.output() {
             Ok(out) if out.status.success() => return Ok(path_from_output(out.stdout)),
-            // A cancelled dialog exits with 1 and prints nothing.
+            // A chooser that couldn't open its window (GTK exits with 1 then
+            // too, and says why): try the next.
+            Ok(out) if cant_open_display(&out.stderr) => failed = Some("The file chooser couldn't open its window".to_owned()),
+            // A cancelled dialog exits with 1.
             Ok(out) if out.status.code() == Some(1) => return Ok(None),
             // Anything else is a chooser that couldn't run: try the next.
             Ok(out) => failed = Some(format!("The file chooser stopped unexpectedly ({})", out.status)),
@@ -356,6 +359,12 @@ pub(crate) fn pick_file(kind: PickKind) -> Picked {
         }
     }
     Err(failed.unwrap_or_else(|| no_picker(kind).into()))
+}
+
+/// Whether a chooser's error output says it couldn't reach the display:
+/// GTK 3 prints "cannot open display", GTK 4 "Failed to open display".
+fn cant_open_display(stderr: &[u8]) -> bool {
+    String::from_utf8_lossy(stderr).to_lowercase().contains("open display")
 }
 
 /// The chosen path, without the line end the chooser prints. On macOS and
@@ -422,6 +431,14 @@ pub fn export_file_name(calendar: &str, day: chrono::NaiveDate) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_chooser_that_cant_open_its_window_isnt_a_cancel() {
+        assert!(cant_open_display(b"(zenity:4242): Gtk-WARNING **: 10:00:00.000: cannot open display: :0\n"));
+        assert!(cant_open_display(b"(zenity:4242): Gtk-WARNING **: Failed to open display\n"));
+        assert!(!cant_open_display(b"Gtk-Message: 10:00:00.000: GtkDialog mapped without a transient parent. This is discouraged.\n"));
+        assert!(!cant_open_display(b""));
+    }
 
     #[test]
     fn addresses_are_normalised_and_unsafe_ones_refused() {

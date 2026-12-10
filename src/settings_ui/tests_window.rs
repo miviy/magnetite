@@ -229,8 +229,9 @@ fn the_fonts_page_sets_one_font_for_all_text_or_one_per_area() {
     let path = dir.join("Reading.ttf");
     std::fs::write(&path, &*egui::FontDefinitions::default().font_data["Ubuntu-Light"].font).unwrap();
     let text = path.to_string_lossy().into_owned();
-    let checked = crate::fonts::Checked { stamp: crate::fonts::stamp(&path).unwrap(), path: path.clone() };
-    let add = |area: Area, was: &str| crate::fonts::Purpose::Add { area: Some(area), was: was.into() };
+    let checked = crate::fonts::Checked { stamp: crate::fonts::check(&path).unwrap(), path: path.clone() };
+    let per_area = window.st.settings.fonts.per_area;
+    let add = |area: Area, was: &str| crate::fonts::Purpose::Add { area: Some(area), was: was.into(), per_area };
     window.st.font_pick = Some(crate::fonts::Pick::finished(add(Area::Notes, "builtin"), Ok(Some(checked))));
     window.settle();
     assert!(window.st.font_pick.is_none());
@@ -238,6 +239,12 @@ fn the_fonts_page_sets_one_font_for_all_text_or_one_per_area() {
     assert_eq!(window.st.settings.fonts.files, std::slice::from_ref(&text));
     window.position("Reading.ttf");
     assert!(!window.visible("Check again"), "it passed and hasn't changed");
+    // Unchanged, but it couldn't be read when fonts were last applied.
+    window.st.font_failed_files = vec![text.clone()];
+    window.settle();
+    window.position("couldn't be used");
+    window.position("Check again");
+    window.st.font_failed_files.clear();
     // A file that no longer matches its check offers another.
     window.st.settings.fonts.checked.clear();
     window.settle();

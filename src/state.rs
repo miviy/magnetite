@@ -184,6 +184,8 @@ pub struct AppState {
     pub recording_shortcut: Option<crate::shortcuts::Recording>,
     /// Font choices that couldn't be used as asked (shown in Settings > Fonts).
     pub font_problems: Vec<String>,
+    /// The font files that couldn't be used then.
+    pub font_failed_files: Vec<String>,
     /// The file chooser open for a font file, or a file being checked.
     pub font_pick: Option<crate::fonts::Pick>,
     /// A font file passed its check again: rebuild the fonts even if the
@@ -266,6 +268,7 @@ impl AppState {
             key_scopes: Default::default(),
             recording_shortcut: None,
             font_problems: Vec::new(),
+            font_failed_files: Vec::new(),
             font_pick: None,
             fonts_stale: false,
         }

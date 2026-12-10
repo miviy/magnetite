@@ -173,6 +173,8 @@ pub(super) enum FontRequest {
 pub(super) struct FontPage<'a> {
     /// Choices that fell back to another font when fonts were last applied.
     pub problems: &'a [String],
+    /// The font files among them.
+    pub failed: &'a [String],
     /// A file chooser for a font file is open.
     pub choosing: bool,
 }
@@ -241,8 +243,12 @@ pub(super) fn fonts(ui: &mut Ui, s: &mut Settings, d: &Settings, page: FontPage<
                 remove = Some(path.clone());
             }
             ui.label(name).on_hover_text(path);
-            if !checked {
-                ui.label(RichText::new("not checked since it changed").color(pal.warn));
+            // Changed since its check, or unchanged but unusable (unreadable since its
+            // permissions changed, say): another check uses it again.
+            let failed = page.failed.contains(path);
+            if !checked || failed {
+                let why = if checked { "couldn't be used" } else { "not checked since it changed" };
+                ui.label(RichText::new(why).color(pal.warn));
                 if ui.add_enabled(!page.choosing, egui::Button::new("Check again")).on_hover_text("Check the file and use it again").clicked() {
                     check_again = Some(path.clone());
                 }

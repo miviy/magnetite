@@ -202,7 +202,7 @@ pub fn show(ctx: &egui::Context, st: &mut AppState) {
                             if ui.button("Keyboard shortcuts").on_hover_text(tip).clicked() { pending.shortcuts = true; }
                         }
                         SettingsTab::Fonts => {
-                            let page = preferences::FontPage { problems: &st.font_problems, choosing: st.font_pick.is_some() };
+                            let page = preferences::FontPage { problems: &st.font_problems, failed: &st.font_failed_files, choosing: st.font_pick.is_some() };
                             pending.font = preferences::fonts(ui, &mut s, &defaults, page);
                         }
                         SettingsTab::Sidebar => preferences::sidebar(ui, &mut s, &defaults),

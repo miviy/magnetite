@@ -106,22 +106,27 @@ Keep new UI consistent with these shared pieces instead of styling each view by 
   absolute path), so unknown ones fall back. Presets are typefaces the OS ships, found from a
   table of paths per platform; nothing new is bundled. A preset moves on to its next typeface
   when one fails to load; once all fail it says why on every rebuild and is disabled in the
-  menu (System becomes Built-in). A font file is read only when chosen,
+  menu. System and Monospace stand in for the built-in fonts only when nothing of theirs is
+  installed. A font file is read only when chosen,
   once per process while unchanged, and leaked into `'static` (64 MB budget) because egui copies
   owned font bytes for every font set. egui panics on a font its parser rejects, on a `head`
   with no usable units per em, and on glyphs too large for its atlas. So every file passes
   `fonts::faces` (stricter than skrifa's `FontRef::from_index`), and when it is added, a trial
   render of every character in a child process (`magnetite check-font <file>`, at 1 px per em,
   refusing glyphs over 8 em); a panic there ends the child, not the window. Files are drawn
-  unhinted, so outlines scale linearly and a glyph's size at the trial's 1 px per em bounds it
-  at every size. That keeps glyphs well inside egui's atlas at the window's text sizes; it is a
-  bounded check of what egui panics on, not proof that any text renders. Settings keep
-  each file's stamp (size and mtime, its bold siblings' too) from the check, marking the
-  sibling its bold was drawn from; the child is told that file, and the window loads only it.
-  A file is loaded only while its stamp matches, also for the files actually read; otherwise the area
+  unhinted, so outlines scale linearly and the trial bounds a glyph's size in em at every size.
+  In pixels it also grows with text size, zoom and the display's scale (8 em at 40 pt, 500%
+  and 2× is 3200 px), and the trial doesn't know the GPU's texture limit, which egui's atlas
+  can't exceed. So it is a bounded check of what egui panics on, not proof that any text
+  renders. Settings keep each file's stamp (size and mtime, its bold siblings' too) from the
+  check, with the files it drew identified by a fingerprint of their bytes, the bold sibling
+  marked; the child is told that file, prints what it drew, and the window loads only those
+  bytes. A file is loaded only while its stamp and the bytes read match; otherwise the area
   falls back to its default and the file list offers **Check again**. While a choice can't be
-  used, `MagnetiteApp` looks again every few seconds (waking a visible window for it), so a
-  file on a drive that comes back is used again. The `fonts::tests::damaged_*` tests fuzz both checks. Font
+  used, `MagnetiteApp` looks at the files every few seconds (waking a visible window for it),
+  so a file on a drive that comes back is used again; one that is there but can't be read
+  (its permissions changed, say) is offered **Check again** instead. The
+  `fonts::tests::damaged_*` tests fuzz both checks. Font
   files are opened with `O_NONBLOCK` and capped at 32 MB; the chooser thread reads and checks a
   picked file. egui applies `set_fonts` when the next frame begins, so `MagnetiteApp` calls
   `theme::fonts_changed()` then, and any cache of laid-out galleys must include

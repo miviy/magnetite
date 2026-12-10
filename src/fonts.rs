@@ -206,10 +206,10 @@ impl Preset {
             (Preset::Builtin, _) if area == Area::Code => "Hack",
             (Preset::Builtin, _) => "Ubuntu Light",
             (_, Some(t)) => t.name,
-            // Without a system font, Magnetite's own.
-            (Preset::System, None) => Preset::Builtin.detail(area),
             // Installed, but none of it loads: the area's default is used.
             (_, None) if !self.found().is_empty() => "couldn't be read",
+            // Without a system font, Magnetite's own.
+            (Preset::System, None) => Preset::Builtin.detail(area),
             // Without a system code font, egui's own takes its place.
             (Preset::Mono, None) => "Hack",
             (_, None) => "not installed",
@@ -219,8 +219,9 @@ impl Preset {
     /// Whether choosing it gives what its name says.
     pub fn available(self) -> bool {
         match self {
-            Preset::Builtin | Preset::System => true,
-            Preset::Mono => self.installed().is_some() || self.found().is_empty(),
+            Preset::Builtin => true,
+            // With nothing installed, they stand in for a built-in font.
+            Preset::System | Preset::Mono => self.installed().is_some() || self.found().is_empty(),
             _ => self.installed().is_some(),
         }
     }
@@ -524,15 +525,24 @@ fn stamp_with_siblings(path: &Path) -> Option<(String, Vec<PathBuf>)> {
     Some((stamp, siblings))
 }
 
-/// What a check keeps: the file's [`stamp`], with the part of the file
-/// beside it that its bold was drawn from, if any, marked `*`.
-fn mark(stamp: &str, bold: Option<usize>) -> String {
-    stamp.split(';').enumerate().map(|(i, part)| if Some(i) == bold.map(|b| b + 1) { format!("*{part}") } else { part.to_owned() }).collect::<Vec<_>>().join(";")
+/// What a check keeps: the file's [`stamp`], with the parts of the files
+/// it drew given as `files`, their ids (see [`FontFile::id`]), and the file
+/// beside it that bold was drawn from, if any, marked `*`. `None` when the
+/// ids aren't of the files in the stamp.
+fn record(stamp: &str, bold: Option<usize>, files: &[String]) -> Option<String> {
+    let mut parts: Vec<String> = stamp.split(';').map(str::to_owned).collect();
+    let mut drawn = files.iter();
+    *parts.first_mut()? = drawn.next()?.clone();
+    if let Some(k) = bold {
+        *parts.get_mut(k + 1)? = format!("*{}", drawn.next()?);
+    }
+    let record = parts.join(";");
+    (drawn.next().is_none() && unmarked(&record) == stamp).then_some(record)
 }
 
 /// The stamp in a check's record.
 fn unmarked(record: &str) -> String {
-    record.replace('*', "")
+    record.split(';').map(|part| part.trim_start_matches('*').split('@').next().unwrap_or_default()).collect::<Vec<_>>().join(";")
 }
 
 /// Which file beside it a check drew the bold from, by its place among
@@ -551,8 +561,9 @@ fn file_stamp(meta: &std::fs::Metadata) -> Option<String> {
     Some(format!("{}:{modified}", meta.len()))
 }
 
-/// Whether a font was loaded from the files its check drew: the regular
-/// file, and the bold beside it that the record marks, or none.
+/// Whether a font was loaded from the files its check drew, with the same
+/// bytes: the regular file, and the bold beside it that the record marks,
+/// or none.
 fn loaded_as(loaded: &Loaded, record: &str) -> bool {
     let regular = record.split(';').next();
     let bold = record.split(';').skip(1).find_map(|part| part.strip_prefix('*'));
@@ -596,6 +607,8 @@ pub struct Built {
     pub defs: FontDefinitions,
     /// One sentence per choice that fell back to another font.
     pub problems: Vec<String>,
+    /// The font files among those choices.
+    pub failed_files: Vec<String>,
 }
 
 /// Font definitions for `settings`. Each family starts with the chosen face
@@ -609,6 +622,7 @@ pub fn definitions(settings: &FontSettings) -> Built {
     let mut loaded: Vec<(String, Result<Option<Keys>, String>)> = Vec::new();
     // What couldn't be used: the reason, what is used instead, and where.
     let mut failed: Vec<(String, String, Vec<Area>)> = Vec::new();
+    let mut failed_files: Vec<String> = Vec::new();
     for area in Area::ALL {
         let mut id = area.choice(settings).to_owned();
         let mut problems = Vec::new();
@@ -624,6 +638,9 @@ pub fn definitions(settings: &FontSettings) -> Built {
             match result {
                 Ok(keys) => break keys,
                 Err(problem) => {
+                    if let Some(path) = id.strip_prefix(FILE).filter(|p| !failed_files.iter().any(|f| f == p)) {
+                        failed_files.push(path.to_owned());
+                    }
                     problems.push(problem);
                     // The area's default, then the built-in font, which always loads.
                     id = if id == area.default_choice() { Preset::Builtin.id() } else { area.default_choice() }.to_owned();
@@ -673,7 +690,7 @@ pub fn definitions(settings: &FontSettings) -> Built {
             format!("{problem}, so {names} {verb} {instead}.")
         })
         .collect();
-    Built { defs, problems }
+    Built { defs, problems, failed_files }
 }
 
 const CHANGED: &str = "it changed since it was checked; check it again under Settings > Fonts";
@@ -760,7 +777,7 @@ fn insert(defs: &mut FontDefinitions, id: &str, loaded: Loaded) -> Keys {
 struct Loaded {
     regular: FontData,
     bold: Option<FontData>,
-    /// The stamps of the files read, regular first (see [`file_stamp`]).
+    /// Which files were read, regular first (see [`FontFile::id`]).
     files: Vec<String>,
 }
 
@@ -770,7 +787,7 @@ fn load(regular: &Path, bold: Option<&Path>) -> Result<Loaded, String> {
     let file = read(regular)?;
     let face = pick(file.faces.iter(), 400).ok_or("it has no typeface")?;
     let regular = face_data(&file, face, 400.0);
-    let mut files = vec![file.stamp.clone()];
+    let mut files = vec![file.id.clone()];
     let bold = match bold.and_then(bold_from) {
         Some((bold, stamp)) => {
             files.push(stamp);
@@ -814,12 +831,12 @@ fn load_found(path: &Path, siblings: &[PathBuf]) -> Result<(Loaded, Option<usize
     }
 }
 
-/// The boldest-looking face of a file that holds a bold, and the file's
-/// stamp.
+/// The boldest-looking face of a file that holds a bold, and which file
+/// it was (see [`FontFile::id`]).
 fn bold_from(path: &Path) -> Option<(FontData, String)> {
     let file = read(path).ok()?;
     let face = pick(file.faces.iter(), 700)?;
-    Some((face_data(&file, face, 700.0), file.stamp))
+    Some((face_data(&file, face, 700.0), file.id))
 }
 
 /// Files beside a static font that usually hold its bold:
@@ -882,9 +899,10 @@ fn pick<'a>(faces: impl Iterator<Item = &'a Face>, weight: u16) -> Option<Face> 
 struct FontFile {
     bytes: Cow<'static, [u8]>,
     faces: Vec<Face>,
-    /// Size and modification time of the file that was read (see
-    /// [`file_stamp`]); empty if they can't be told.
-    stamp: String,
+    /// Which file was read: its size and modification time (see
+    /// [`file_stamp`]; empty if they can't be told), `@`, and a fingerprint
+    /// of its bytes.
+    id: String,
 }
 
 /// A font file kept for the rest of the process.
@@ -893,6 +911,7 @@ struct Kept {
     len: u64,
     modified: Option<SystemTime>,
     bytes: &'static [u8],
+    hash: u64,
 }
 
 static KEPT: Mutex<Vec<Kept>> = Mutex::new(Vec::new());
@@ -913,8 +932,8 @@ fn read(path: &Path) -> Result<FontFile, String> {
     let modified = meta.modified().ok();
     let stamp = file_stamp(&meta).unwrap_or_default();
     let same = |k: &&Kept| k.path == path && k.len == meta.len() && k.modified == modified;
-    if let Some(bytes) = kept().iter().find(same).map(|k| k.bytes) {
-        return Ok(FontFile { bytes: Cow::Borrowed(bytes), faces: faces(bytes).map_err(str::to_owned)?, stamp });
+    if let Some((bytes, hash)) = kept().iter().find(same).map(|k| (k.bytes, k.hash)) {
+        return Ok(FontFile { bytes: Cow::Borrowed(bytes), faces: faces(bytes).map_err(str::to_owned)?, id: file_id(&stamp, hash) });
     }
     let mut bytes = Vec::with_capacity(usize::try_from(meta.len()).unwrap_or(0));
     file.take(MAX_FILE_BYTES + 1).read_to_end(&mut bytes).map_err(|e| io_message(&e))?;
@@ -922,16 +941,36 @@ fn read(path: &Path) -> Result<FontFile, String> {
         return Err(format!("it is larger than {} MB", MAX_FILE_BYTES / (1024 * 1024)));
     }
     let faces = faces(&bytes).map_err(str::to_owned)?;
+    let hash = fingerprint(&bytes);
+    let id = file_id(&stamp, hash);
     let mut kept = kept();
-    if let Some(bytes) = kept.iter().find(same).map(|k| k.bytes) {
-        return Ok(FontFile { bytes: Cow::Borrowed(bytes), faces, stamp });
-    }
-    if kept.iter().map(|k| k.bytes.len()).sum::<usize>() + bytes.len() > KEEP_BYTES {
-        return Ok(FontFile { bytes: Cow::Owned(bytes), faces, stamp });
+    // Kept by another read meanwhile, or no room: these bytes, not kept.
+    if kept.iter().any(|k| same(&k)) || kept.iter().map(|k| k.bytes.len()).sum::<usize>() + bytes.len() > KEEP_BYTES {
+        return Ok(FontFile { bytes: Cow::Owned(bytes), faces, id });
     }
     let bytes: &'static [u8] = Box::leak(bytes.into_boxed_slice());
-    kept.push(Kept { path: path.to_path_buf(), len: meta.len(), modified, bytes });
-    Ok(FontFile { bytes: Cow::Borrowed(bytes), faces, stamp })
+    kept.push(Kept { path: path.to_path_buf(), len: meta.len(), modified, bytes, hash });
+    Ok(FontFile { bytes: Cow::Borrowed(bytes), faces, id })
+}
+
+fn file_id(stamp: &str, hash: u64) -> String {
+    format!("{stamp}@{hash:016x}")
+}
+
+/// A fingerprint of a font file's bytes, the same in every build, so that
+/// a check's record knows the bytes it drew. It tells files apart; it isn't
+/// meant to stand up to a forged file.
+fn fingerprint(bytes: &[u8]) -> u64 {
+    const K: u64 = 0x9e37_79b9_7f4a_7c15;
+    let mut h = (bytes.len() as u64 ^ 0x6d61_676e_6574_6974).wrapping_mul(K);
+    let mut words = bytes.chunks_exact(8);
+    for word in &mut words {
+        h = (h ^ u64::from_le_bytes(word.try_into().unwrap_or_default())).wrapping_mul(K).rotate_left(29);
+    }
+    let mut tail = [0u8; 8];
+    tail[..words.remainder().len()].copy_from_slice(words.remainder());
+    h = (h ^ u64::from_le_bytes(tail)).wrapping_mul(K);
+    h ^ (h >> 31)
 }
 
 fn kept() -> std::sync::MutexGuard<'static, Vec<Kept>> {
@@ -1083,8 +1122,9 @@ pub struct Pick {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Purpose {
     /// Adding a file, for `area` if one asked; `was` is the area's choice
-    /// then, so that a choice made meanwhile isn't overwritten.
-    Add { area: Option<Area>, was: String },
+    /// then and `per_area` the menus' mode, so that a choice made meanwhile
+    /// isn't overwritten, nor the file given to more areas than asked.
+    Add { area: Option<Area>, was: String, per_area: bool },
     /// Checking a listed file again.
     Check,
 }
@@ -1099,7 +1139,7 @@ pub struct Checked {
 /// chooser nor a slow disk stalls the window.
 pub fn start_pick(ctx: egui::Context, f: &FontSettings, area: Option<Area>) -> Pick {
     let was = area.map(|a| a.field(f).clone()).unwrap_or_default();
-    spawn(ctx, Purpose::Add { area, was }, None)
+    spawn(ctx, Purpose::Add { area, was, per_area: f.per_area }, None)
 }
 
 /// Check the font file at `path` again (it changed since it passed).
@@ -1159,8 +1199,8 @@ pub fn apply_check(f: &mut FontSettings, purpose: Purpose, checked: Checked) -> 
         return Err(format!("\u{201c}{name}\u{201d} changed while it was being checked. Check it again."));
     }
     match purpose {
-        Purpose::Add { area, was } => {
-            let area = area.filter(|a| *a.field(f) == was);
+        Purpose::Add { area, was, per_area } => {
+            let area = area.filter(|a| *a.field(f) == was && f.per_area == per_area);
             add_file(f, &checked.path, checked.stamp, area)?;
             Ok(true)
         }
@@ -1187,13 +1227,17 @@ pub fn check(path: &Path) -> Result<String, String> {
     let (before, siblings) = stamp_with_siblings(path)
         .ok_or_else(|| refuse(read(path).err().unwrap_or_else(|| "a file beside it that could hold its bold can't be read".into())))?;
     let (loaded, bold) = load_found(path, &siblings).map_err(refuse)?;
-    let bold_file = bold.map(|k| siblings[k].as_path());
-    trial(path, bold_file).map_err(refuse)?;
-    // The files that passed must be the files that are kept.
-    let record = mark(&before, bold);
+    let drawn = trial(path, bold.map(|k| siblings[k].as_path())).map_err(refuse)?;
+    // What passed must be what is kept: the bytes the trial drew, from
+    // files still as they were.
+    let changed = || refuse("it changed while it was being checked".into());
+    if drawn != loaded.files {
+        return Err(changed());
+    }
+    let record = record(&before, bold, &loaded.files).ok_or_else(changed)?;
     match stamp(path) {
-        Some(after) if after == before && loaded_as(&loaded, &record) => Ok(record),
-        _ => Err(refuse("it changed while it was being checked".into())),
+        Some(after) if after == before => Ok(record),
+        _ => Err(changed()),
     }
 }
 
@@ -1201,7 +1245,10 @@ pub fn check(path: &Path) -> Result<String, String> {
 /// that [`trial`] reads.
 pub fn check_command(path: &Path, bold: Option<&Path>) -> i32 {
     match trial_here(path, bold) {
-        Ok(()) => 0,
+        Ok(drawn) => {
+            println!("{}", drawn.join(" "));
+            0
+        }
         Err(e) => {
             println!("{e}");
             3
@@ -1211,9 +1258,10 @@ pub fn check_command(path: &Path, bold: Option<&Path>) -> i32 {
 
 /// Draw the whole font in a separate process, since a font egui can't draw
 /// makes it panic: in the window that would be a crash, and with the font
-/// saved in Settings, a crash on every launch.
+/// saved in Settings, a crash on every launch. Returns the ids of the files
+/// it drew (see [`FontFile::id`]).
 #[cfg(not(test))]
-fn trial(path: &Path, bold: Option<&Path>) -> Result<(), String> {
+fn trial(path: &Path, bold: Option<&Path>) -> Result<Vec<String>, String> {
     use std::process::{Command, Stdio};
     use std::time::{Duration, Instant};
     /// How long the font check may take.
@@ -1241,7 +1289,7 @@ fn trial(path: &Path, bold: Option<&Path>) -> Result<(), String> {
         let _ = out.take(1024).read_to_string(&mut message);
     }
     match status.code() {
-        Some(0) => Ok(()),
+        Some(0) => Ok(message.split_whitespace().map(str::to_owned).collect()),
         Some(3) if !message.trim().is_empty() => Err(message.trim().to_owned()),
         _ => Err("drawing it stopped the font check, so it is probably damaged".into()),
     }
@@ -1250,17 +1298,19 @@ fn trial(path: &Path, bold: Option<&Path>) -> Result<(), String> {
 /// In tests the test binary has no `check-font` command; the fonts tests
 /// use are safe to draw here.
 #[cfg(test)]
-fn trial(path: &Path, bold: Option<&Path>) -> Result<(), String> {
+fn trial(path: &Path, bold: Option<&Path>) -> Result<Vec<String>, String> {
     trial_here(path, bold)
 }
 
 /// Draw every character of the font file at `path`, in its regular and
 /// bold faces as the window would use them (bold from `bold`, if given),
 /// and refuse glyphs far larger than letters. Run in a process of its own:
-/// a font that makes egui panic ends that process, not the window.
-fn trial_here(path: &Path, bold: Option<&Path>) -> Result<(), String> {
+/// a font that makes egui panic ends that process, not the window. Returns
+/// the ids of the files drawn.
+fn trial_here(path: &Path, bold: Option<&Path>) -> Result<Vec<String>, String> {
     let loaded = load_file(path, bold)?;
-    draw_all(std::iter::once(loaded.regular).chain(loaded.bold))
+    draw_all(std::iter::once(loaded.regular).chain(loaded.bold))?;
+    Ok(loaded.files)
 }
 
 fn draw_all(faces: impl Iterator<Item = FontData>) -> Result<(), String> {
@@ -1650,14 +1700,22 @@ mod tests {
         // Added from the Note text menu, then Built-in chosen before the
         // check finished: the file is listed, the newer choice stays.
         let mut f = FontSettings { per_area: true, ..Default::default() };
-        let add = Purpose::Add { area: Some(Area::Notes), was: f.notes.clone() };
+        let add = Purpose::Add { area: Some(Area::Notes), was: f.notes.clone(), per_area: true };
         f.notes = "builtin".into();
         assert_eq!(apply_check(&mut f, add.clone(), checked()), Ok(true));
         assert_eq!(f.notes, "builtin");
         assert_eq!(f.files, std::slice::from_ref(&text));
+        // Added for Interface in Each area, then All text chosen: given to
+        // Interface it would reach every area, so it is only listed.
+        let mut f = FontSettings { per_area: true, ..Default::default() };
+        let add = Purpose::Add { area: Some(Area::Interface), was: f.interface.clone(), per_area: true };
+        f.per_area = false;
+        assert_eq!(apply_check(&mut f, add, checked()), Ok(true));
+        assert_eq!(f.interface, FontSettings::default().interface);
+        assert_eq!(f.files, std::slice::from_ref(&text));
         // Unchanged meanwhile, it is used.
         let mut f = FontSettings { per_area: true, ..Default::default() };
-        let add = Purpose::Add { area: Some(Area::Notes), was: f.notes.clone() };
+        let add = Purpose::Add { area: Some(Area::Notes), was: f.notes.clone(), per_area: true };
         apply_check(&mut f, add, checked()).unwrap();
         assert_eq!(f.notes, format!("file:{text}"));
 
@@ -1671,7 +1729,7 @@ mod tests {
         let stale = checked();
         std::fs::write(&path, builtin("Hack")).unwrap();
         let mut f = FontSettings::default();
-        let refused = apply_check(&mut f, Purpose::Add { area: Some(Area::Interface), was: "system".into() }, stale).unwrap_err();
+        let refused = apply_check(&mut f, Purpose::Add { area: Some(Area::Interface), was: "system".into(), per_area: false }, stale).unwrap_err();
         assert!(refused.contains("changed while it was being checked"), "{refused}");
         assert_eq!(f, FontSettings::default());
         std::fs::remove_dir_all(dir).unwrap();
@@ -1755,6 +1813,45 @@ mod tests {
         assert!(built.problems.len() == 1 && built.problems[0].contains(CHANGED), "{:?}", built.problems);
         egui_accepts(built.defs);
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_check_keeps_a_fingerprint_of_the_bytes_it_drew() {
+        let dir = temp("bytes");
+        let path = dir.join("Same.ttf");
+        let hack = builtin("Hack");
+        std::fs::write(&path, hack).unwrap();
+        let record = check(&path).unwrap();
+        assert_eq!(record, format!("{}@{:016x}", stamp(&path).unwrap(), fingerprint(hack)));
+        assert!(loaded_as(&load_file(&path, None).unwrap(), &record));
+
+        // A file never read here, whose bytes aren't the ones the record
+        // names, though its size and time are: not loaded.
+        let other = dir.join("Other.ttf");
+        std::fs::write(&other, hack).unwrap();
+        let mut changed = hack.to_vec();
+        let middle = changed.len() / 2;
+        changed[middle] ^= 1;
+        assert_ne!(fingerprint(hack), fingerprint(&changed));
+        let text = other.to_string_lossy().into_owned();
+        let forged = format!("{}@{:016x}", stamp(&other).unwrap(), fingerprint(&changed));
+        let mut settings = FontSettings { per_area: true, code: file_choice(&other).unwrap(), ..Default::default() };
+        settings.files.push(text.clone());
+        settings.checked.insert(text.clone(), forged);
+        assert!(is_checked(&settings, &text), "the stamp alone matches");
+        let built = definitions(&settings);
+        assert!(built.problems.len() == 1 && built.problems[0].contains(CHANGED), "{:?}", built.problems);
+        assert_eq!(built.failed_files, [text]);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn fingerprints_stay_the_same_across_builds() {
+        // Saved checks name them, so a change would ask for every font file
+        // to be checked again.
+        assert_eq!(format!("{:016x}", fingerprint(b"")), "d3d8bb0c6dd8fecf");
+        assert_eq!(format!("{:016x}", fingerprint(b"Magnetite")), "81bb3af7e65c9fe9");
+        assert_eq!(format!("{:016x}", fingerprint(&[7; 4096])), "40e638496a72f330");
     }
 
     #[test]
