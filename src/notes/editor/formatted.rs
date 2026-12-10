@@ -1008,6 +1008,11 @@ impl Formatted {
         !self.deferred.is_empty()
     }
 
+    /// How many input events are waiting.
+    pub(super) fn queued_len(&self) -> usize {
+        self.deferred.len()
+    }
+
     /// Parse again if the note changed outside this editor (a reload, find
     /// and replace in another mode, a restored version). The history no
     /// longer applies to such a text.

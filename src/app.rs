@@ -2368,19 +2368,20 @@ mod entry_tests {
         assert_eq!(open(&w), "Bio/A.md");
         assert!(body("B.md").contains('x'), "typed before Back: {:?}", body("B.md"));
 
-        // Typing queued behind many commands (written one a frame) as well.
+        // Typing queued behind many commands (written one a frame) as well:
+        // more than Back waits for a queue that stopped going down.
         write_in_b(&mut w);
         let mut batch = Vec::new();
-        for _ in 0..12 {
+        for _ in 0..40 {
             batch.extend([Event::Text("a".into()), press(Key::Enter, Modifiers::NONE)]);
         }
         batch.extend([Event::Text("z".into()), back.clone()]);
         w.frame(batch);
-        for _ in 0..30 {
+        for _ in 0..60 {
             w.frame(vec![]);
         }
         assert_eq!(open(&w), "Bio/A.md");
-        assert!(body("B.md").contains('z'), "typed behind 12 commands: {:?}", body("B.md"));
+        assert!(body("B.md").contains('z'), "typed behind 40 commands: {:?}", body("B.md"));
 
         write_in_b(&mut w);
         w.frame(vec![Event::Text("y".into()), graph.clone()]);

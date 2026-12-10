@@ -419,9 +419,11 @@ pub(crate) fn settled(ed: &EditorState) -> bool {
     !ed.composing && ed.deferred_input.is_empty() && formatted_idle(ed)
 }
 
-/// Input is waiting behind a command (it is written a command a frame).
-pub(crate) fn queued(ed: &EditorState) -> bool {
-    !ed.deferred_input.is_empty() || (ed.formatted_mode == Some(true) && ed.rich.queued())
+/// How many input events wait behind a command (they are written a command
+/// a frame).
+pub(crate) fn queued(ed: &EditorState) -> usize {
+    let rich = if ed.formatted_mode == Some(true) { ed.rich.queued_len() } else { 0 };
+    ed.deferred_input.len() + rich
 }
 
 pub(super) fn toggle_mode(ed: &mut EditorState) {

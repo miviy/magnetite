@@ -200,8 +200,11 @@ pub struct NotesUi {
     pub request_graph: bool,
     /// Back (true) and Forward (false) presses from the shortcuts, in order.
     pub request_nav: Vec<bool>,
-    /// Frames `request_nav` and `request_graph` have waited for the editor.
+    /// Frames `request_nav` and `request_graph` have waited for the editor
+    /// without it getting further.
     leave_waits: u16,
+    /// Input queued in the editor when `leave` last waited for it.
+    leave_queued: Option<usize>,
     /// Expanded folders (rel paths).
     expanded: HashSet<String>,
     /// Folder new notes go into (last opened note's folder or clicked folder).
@@ -275,6 +278,7 @@ impl Default for NotesUi {
             request_graph: false,
             request_nav: Vec::new(),
             leave_waits: 0,
+            leave_queued: None,
             expanded: HashSet::new(),
             current_folder: None,
             rename: None,
@@ -468,11 +472,8 @@ pub fn central(ui: &mut egui::Ui, st: &mut AppState) {
 }
 
 /// Frames Back, Forward and the graph wait for an input method composition
-/// to end.
-const COMPOSING_WAIT_FRAMES: u16 = 8;
-/// Input queued behind commands is written a command a frame, so it is
-/// waited for; this only keeps a stuck queue from holding them for good.
-const QUEUE_WAIT_FRAMES: u16 = 600;
+/// to end, or for queued input that stopped going down.
+const LEAVE_WAIT_FRAMES: u16 = 30;
 
 /// Back, Forward and the graph, once the note page has been drawn: what was
 /// typed before their keys (in the same frame, or waiting behind a command)
@@ -484,13 +485,30 @@ fn leave(ui: &egui::Ui, st: &mut AppState, editing: bool) {
     }
     ui.ctx().request_repaint();
     if editing && !editor::settled(&st.editor) {
-        let most = if editor::queued(&st.editor) { QUEUE_WAIT_FRAMES } else { COMPOSING_WAIT_FRAMES };
-        if st.notes_ui.leave_waits < most {
-            st.notes_ui.leave_waits += 1;
+        let queued = editor::queued(&st.editor);
+        let nui = &mut st.notes_ui;
+        // Queued input is written a command a frame: wait for as long as it
+        // goes down.
+        if nui.leave_queued.is_some_and(|was| queued < was) {
+            nui.leave_waits = 0;
+        }
+        nui.leave_queued = Some(queued);
+        if nui.leave_waits < LEAVE_WAIT_FRAMES {
+            nui.leave_waits += 1;
+            return;
+        }
+        nui.leave_waits = 0;
+        nui.leave_queued = None;
+        if queued > 0 {
+            // It stopped: stay rather than lose what was typed.
+            nui.request_nav.clear();
+            nui.request_graph = false;
+            st.toast_err("Stayed on this note: what you typed is still being written. Try again.");
             return;
         }
     }
     st.notes_ui.leave_waits = 0;
+    st.notes_ui.leave_queued = None;
     if std::mem::take(&mut st.notes_ui.request_graph) {
         graph::show(st);
     }

@@ -465,7 +465,8 @@ decoding, textures) and `view` (layout and drawing in the editor and reading vie
   every press counts, in order). It and `request_graph` are carried out in `leave`, after the
   note page is drawn and once `editor::settled`, so text typed just before the key is in the
   note that is saved and left (input queued behind commands is written a command a frame and
-  always waited for; an input method composition only a few frames). Going saves the open note
+  waited for while it goes down; if it stops, Notes stays and says so rather than drop it. An
+  input method composition is waited for a few frames). Going saves the open note
   first (and names it) and stays if it can't be saved; a note that can't be opened is passed over.
 * `Action::GoBack`/`GoForward` are only taken while Notes is showing, so Alt+Left keeps its usual
   meaning elsewhere.
