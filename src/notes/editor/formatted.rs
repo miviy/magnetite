@@ -345,14 +345,15 @@ impl History {
 /// parsed or laid out again.
 #[derive(Default)]
 struct Layouts {
-    sig: Option<(Style, u32, bool)>,
+    /// The style, pixels per point and `theme::font_generation` laid out for.
+    sig: Option<(Style, u32, u64)>,
     map: HashMap<u64, (Arc<Galley>, u32)>,
     frame: u32,
     used: usize,
 }
 
 impl Layouts {
-    fn begin(&mut self, sig: (Style, u32, bool)) {
+    fn begin(&mut self, sig: (Style, u32, u64)) {
         if self.sig != Some(sig) {
             self.map.clear();
             self.sig = Some(sig);
@@ -525,7 +526,7 @@ fn format_for(style: &Style, look: Look, attr: &Attr) -> TextFormat {
     }
     let mut f = style.rich_format(look.kind, attr);
     if look.strong && !attr.has(rich::CODE) {
-        f.font_id = crate::theme::bold(f.font_id.size);
+        f.font_id = crate::theme::strong(&f.font_id);
     }
     f
 }
@@ -761,7 +762,7 @@ impl Formatted {
                         Some(List::Number) => {
                             let line = &self.doc.src[self.doc.blocks[i].range.start..parts.content.start];
                             let number = line.trim().to_owned();
-                            let f = TextFormat { font_id: FontId::proportional(size), color: style.accent, ..Default::default() };
+                            let f = TextFormat { font_id: crate::theme::note(size), color: style.accent, ..Default::default() };
                             let n = self.layouts.get(ui, hash_of(("n", &number, size.to_bits())), || LayoutJob::single_section(number, f));
                             let w = (n.size().x + size * 0.55).max(size * 1.4);
                             (Marker::Number(n), w)
@@ -922,7 +923,7 @@ impl Formatted {
                         (Some(file), true) => file.file_name().map_or_else(|| file.display().to_string(), |n| n.to_string_lossy().into_owned()),
                         (None, true) => view::link_text(e, &self.doc.src).unwrap_or_default(),
                     };
-                    let format = TextFormat { font_id: FontId::proportional(size), color: style.accent, ..Default::default() };
+                    let format = TextFormat { font_id: crate::theme::note(size), color: style.accent, ..Default::default() };
                     let label = self.layouts.get(ui, hash_of(("picture label", &name, size.to_bits())), || LayoutJob::single_section(name, format));
                     let room = vec2(label.size().x + size * 1.4, label.size().y.max(size));
                     placed.push((lo + k, room, Some(label)));
@@ -2693,7 +2694,7 @@ impl Formatted {
         // An empty note shows what it's for.
         if cx.note.text.is_empty() {
             if let Some(f) = geo.first().and_then(|g| g.fields.first()) {
-                let font = FontId::proportional(style.size);
+                let font = crate::theme::note(style.size);
                 painter.text(origin + f.text, egui::Align2::LEFT_TOP, "Write a note…", font, style.weak);
             }
         }
@@ -3047,7 +3048,7 @@ pub(super) fn show(
         }
     }
 
-    let sig = (style, ui.ctx().pixels_per_point().to_bits(), settings.system_fonts);
+    let sig = (style, ui.ctx().pixels_per_point().to_bits(), crate::theme::font_generation());
     f.layouts.begin(sig);
     let mut scroll = egui::ScrollArea::vertical().id_salt("formatted").auto_shrink([false, false]);
     if std::mem::take(&mut ed.reset_scroll[0]) || cx.note.text.is_empty() {
@@ -3182,7 +3183,7 @@ mod tests {
     impl H {
         fn new(text: &str) -> Self {
             let ctx = Context::default();
-            ctx.set_fonts(crate::theme::fonts(false));
+            ctx.set_fonts(crate::theme::builtin_fonts());
             let mut h = Self {
                 ctx,
                 note: OpenNote {

@@ -75,6 +75,8 @@ struct Preview {
 struct PreviewLayout {
     width: f32,
     pixels_per_point: f32,
+    /// `theme::font_generation` when laid out.
+    fonts: u64,
     galley: Arc<Galley>,
     /// Margin marks: top and bottom of each changed line, relative to the text.
     bars: Vec<(f32, f32, Change)>,
@@ -556,7 +558,8 @@ fn preview(ui: &mut egui::Ui, st: &mut AppState) {
 /// The preview's galley and margin marks for `width`, laid out once.
 fn laid_out<'a>(ui: &egui::Ui, preview: &'a mut Preview, width: f32) -> &'a PreviewLayout {
     let ppp = ui.ctx().pixels_per_point();
-    if preview.layout.as_ref().is_none_or(|l| l.width != width || l.pixels_per_point != ppp) {
+    let fonts = crate::theme::font_generation();
+    if preview.layout.as_ref().is_none_or(|l| l.width != width || l.pixels_per_point != ppp || l.fonts != fonts) {
         let mut job = preview.job.clone();
         job.wrap.max_width = width;
         let galley = ui.fonts_mut(|f| f.layout_job(job));
@@ -569,7 +572,7 @@ fn laid_out<'a>(ui: &egui::Ui, preview: &'a mut Preview, width: f32) -> &'a Prev
                 (a.top(), b.bottom().max(a.bottom()), *change)
             })
             .collect();
-        preview.layout = Some(PreviewLayout { width, pixels_per_point: ppp, galley, bars });
+        preview.layout = Some(PreviewLayout { width, pixels_per_point: ppp, fonts, galley, bars });
     }
     preview.layout.as_ref().expect("laid out above")
 }

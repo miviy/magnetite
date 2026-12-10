@@ -182,6 +182,10 @@ pub struct AppState {
     pub key_scopes: crate::shortcuts::Active,
     /// A shortcut being typed in Settings; all key presses go to it.
     pub recording_shortcut: Option<crate::shortcuts::Recording>,
+    /// Font choices that couldn't be used as asked (shown in Settings > Fonts).
+    pub font_problems: Vec<String>,
+    /// The file chooser open for a font file.
+    pub font_pick: Option<crate::fonts::Pick>,
 }
 
 impl AppState {
@@ -258,6 +262,8 @@ impl AppState {
             keymap,
             key_scopes: Default::default(),
             recording_shortcut: None,
+            font_problems: Vec::new(),
+            font_pick: None,
         }
     }
 

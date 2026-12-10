@@ -120,7 +120,7 @@ fn system_tool(unix_path: &str, windows_system32: &str, name: &str) -> Command {
     if !unix_path.is_empty() && Path::new(unix_path).is_file() { Command::new(unix_path) } else { Command::new(name) }
 }
 
-fn hide_console(_cmd: &mut Command) {
+pub(crate) fn hide_console(_cmd: &mut Command) {
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
@@ -264,6 +264,7 @@ pub type Picked = Result<Option<PathBuf>, String>;
 pub enum PickKind {
     Calendar,
     Image,
+    Font,
 }
 
 /// Show the system's "open file" dialog on a helper thread.
@@ -285,10 +286,11 @@ fn no_picker(kind: PickKind) -> &'static str {
     match kind {
         PickKind::Calendar => "No file chooser is available. Drop the .ics file onto the window instead.",
         PickKind::Image => "No file chooser is available. Drop the image onto the note instead.",
+        PickKind::Font => "No file chooser is available on this computer.",
     }
 }
 
-fn pick_file(kind: PickKind) -> Picked {
+pub(crate) fn pick_file(kind: PickKind) -> Picked {
     // Prompt, macOS types, Windows filter, Linux title and patterns.
     let (prompt, mac_types, win_filter, title, patterns) = match kind {
         PickKind::Calendar => (
@@ -304,6 +306,13 @@ fn pick_file(kind: PickKind) -> Picked {
             "Images|*.png;*.jpg;*.jpeg;*.gif;*.webp;*.bmp;*.svg;*.heic;*.tif;*.tiff",
             "Choose an image",
             "*.png *.jpg *.jpeg *.gif *.webp *.bmp *.svg *.heic *.tif *.tiff *.PNG *.JPG *.JPEG *.GIF *.WEBP *.BMP",
+        ),
+        PickKind::Font => (
+            "Choose a font file (.ttf, .otf or .ttc)",
+            r#"{"public.font"}"#,
+            "Fonts (*.ttf;*.otf;*.ttc)|*.ttf;*.otf;*.ttc;*.otc",
+            "Choose a font",
+            "*.ttf *.otf *.ttc *.otc *.TTF *.OTF *.TTC *.OTC",
         ),
     };
     let candidates: Vec<Command> = if cfg!(target_os = "macos") {
@@ -321,7 +330,11 @@ fn pick_file(kind: PickKind) -> Picked {
         c.args(["-NoProfile", "-NonInteractive", "-STA", "-Command", &script]);
         vec![c]
     } else {
-        let label = if kind == PickKind::Calendar { "Calendar files (.ics)" } else { "Images" };
+        let label = match kind {
+            PickKind::Calendar => "Calendar files (.ics)",
+            PickKind::Image => "Images",
+            PickKind::Font => "Fonts",
+        };
         let mut z = Command::new("zenity");
         z.args(["--file-selection", &format!("--title={title}"), &format!("--file-filter={label} | {patterns}")]);
         let mut k = Command::new("kdialog");

@@ -64,7 +64,9 @@ pub struct MagnetiteApp {
     st: AppState,
     applied_theme: Option<(ThemeChoice, [u8; 3], u32)>,
     applied_tooltips: Option<(bool, u16)>,
-    applied_fonts: Option<bool>,
+    applied_fonts: Option<crate::model::FontSettings>,
+    /// New fonts were given to egui last frame; they apply as this one begins.
+    fonts_pending: bool,
     /// Deadline for the next automatic task/settings save or retry.
     save_due: Option<Instant>,
     discard_on_exit: bool,
@@ -82,6 +84,7 @@ impl MagnetiteApp {
             applied_theme: None,
             applied_tooltips: None,
             applied_fonts: None,
+            fonts_pending: false,
             save_due: None,
             discard_on_exit: false,
             was_focused: true,
@@ -123,11 +126,24 @@ impl MagnetiteApp {
     }
 
     fn sync_style(&mut self, ctx: &egui::Context) {
-        let s = &self.st.settings;
-        if self.applied_fonts != Some(s.system_fonts) {
-            ctx.set_fonts(theme::fonts(s.system_fonts));
-            self.applied_fonts = Some(s.system_fonts);
+        if std::mem::take(&mut self.fonts_pending) {
+            theme::fonts_changed();
         }
+        if self.applied_fonts.as_ref() != Some(&self.st.settings.fonts) {
+            let fonts = self.st.settings.fonts.clone();
+            let built = crate::fonts::definitions(&fonts);
+            ctx.set_fonts(built.defs);
+            self.fonts_pending = true;
+            // Say once what couldn't be used, not again on every change.
+            for problem in &built.problems {
+                if !self.st.font_problems.contains(problem) {
+                    self.st.toast_err(problem.clone());
+                }
+            }
+            self.st.font_problems = built.problems;
+            self.applied_fonts = Some(fonts);
+        }
+        let s = &self.st.settings;
         let tooltips = (s.tool_tips, s.tooltip_delay_ms);
         if self.applied_tooltips != Some(tooltips) {
             theme::apply_tooltips(ctx, s);

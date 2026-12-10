@@ -1,103 +1,91 @@
 //! Visual theme and font setup.
 //!
-//! egui's bundled UI font has no bold face. For proper bold headings and
-//! **strong** text we look for a regular/bold pair among fonts already installed
-//! on the system (nothing is bundled, so the binary stays small). If none is
-//! found, the `bold` family simply falls back to the regular font.
+//! Text is drawn in six font families: egui's `Proportional` (the interface)
+//! and `Monospace` (code), plus named ones for interface bold, note text, bold
+//! note text and note headings. `fonts::definitions` fills them from the font
+//! settings; [`builtin_fonts`] maps them all to egui's own fonts. Every family
+//! must exist in every `FontDefinitions` given to egui, which panics on a
+//! family it doesn't know.
 
-use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
-use eframe::egui::{
-    self, Color32, CornerRadius, FontData, FontDefinitions, FontFamily, FontId, Stroke, TextStyle, Visuals,
-};
+use eframe::egui::{self, Color32, CornerRadius, FontDefinitions, FontFamily, FontId, Stroke, TextStyle, Visuals};
 
 use crate::model::{Settings, ThemeChoice};
 
-/// Name of the bold font family. Always registered.
+/// Bold interface text.
 pub const BOLD: &str = "bold";
+/// Note text.
+pub const NOTE: &str = "note";
+/// Bold note text.
+pub const NOTE_BOLD: &str = "note-bold";
+/// Note headings (the heading font's bold face).
+pub const HEADING: &str = "heading";
 
 pub fn bold_family() -> FontFamily {
     FontFamily::Name(BOLD.into())
 }
 
-/// `FontId` for bold text at `size`.
+pub fn note_family() -> FontFamily {
+    FontFamily::Name(NOTE.into())
+}
+
+pub fn note_bold_family() -> FontFamily {
+    FontFamily::Name(NOTE_BOLD.into())
+}
+
+pub fn heading_family() -> FontFamily {
+    FontFamily::Name(HEADING.into())
+}
+
+/// `FontId` for bold interface text at `size`.
 pub fn bold(size: f32) -> FontId {
     FontId::new(size, bold_family())
 }
 
-/// Candidate (regular, bold) font file pairs per platform, best first.
-fn candidates() -> &'static [(&'static str, &'static str)] {
-    #[cfg(target_os = "macos")]
-    {
-        &[
-            ("/System/Library/Fonts/Supplemental/Arial.ttf", "/System/Library/Fonts/Supplemental/Arial Bold.ttf"),
-            ("/Library/Fonts/Arial.ttf", "/Library/Fonts/Arial Bold.ttf"),
-            ("/System/Library/Fonts/Supplemental/Verdana.ttf", "/System/Library/Fonts/Supplemental/Verdana Bold.ttf"),
-        ]
-    }
-    #[cfg(windows)]
-    {
-        &[
-            ("C:\\Windows\\Fonts\\segoeui.ttf", "C:\\Windows\\Fonts\\segoeuib.ttf"),
-            ("C:\\Windows\\Fonts\\arial.ttf", "C:\\Windows\\Fonts\\arialbd.ttf"),
-        ]
-    }
-    #[cfg(all(not(target_os = "macos"), not(windows)))]
-    {
-        &[
-            ("/usr/share/fonts/truetype/noto/NotoSans-Regular.ttf", "/usr/share/fonts/truetype/noto/NotoSans-Bold.ttf"),
-            ("/usr/share/fonts/noto/NotoSans-Regular.ttf", "/usr/share/fonts/noto/NotoSans-Bold.ttf"),
-            ("/usr/share/fonts/google-noto/NotoSans-Regular.ttf", "/usr/share/fonts/google-noto/NotoSans-Bold.ttf"),
-            ("/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf", "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf"),
-            ("/usr/share/fonts/dejavu-sans-fonts/DejaVuSans.ttf", "/usr/share/fonts/dejavu-sans-fonts/DejaVuSans-Bold.ttf"),
-            ("/usr/share/fonts/TTF/DejaVuSans.ttf", "/usr/share/fonts/TTF/DejaVuSans-Bold.ttf"),
-            ("/usr/share/fonts/dejavu/DejaVuSans.ttf", "/usr/share/fonts/dejavu/DejaVuSans-Bold.ttf"),
-            (
-                "/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf",
-                "/usr/share/fonts/truetype/liberation/LiberationSans-Bold.ttf",
-            ),
-            (
-                "/usr/share/fonts/liberation-sans/LiberationSans-Regular.ttf",
-                "/usr/share/fonts/liberation-sans/LiberationSans-Bold.ttf",
-            ),
-        ]
-    }
+/// Note text at `size`.
+pub fn note(size: f32) -> FontId {
+    FontId::new(size, note_family())
 }
 
-/// Read the first available system (regular, bold) pair once per process.
-/// The bytes are leaked into `'static` slices on purpose: egui then borrows
-/// them instead of copying owned buffers, so each font file sits in memory
-/// exactly once (and toggling the setting never re-reads or duplicates them).
-fn system_font_pair() -> Option<(&'static [u8], &'static [u8])> {
-    static PAIR: std::sync::OnceLock<Option<(&'static [u8], &'static [u8])>> = std::sync::OnceLock::new();
-    *PAIR.get_or_init(|| {
-        candidates().iter().find_map(|(reg, bold)| match (std::fs::read(reg), std::fs::read(bold)) {
-            (Ok(r), Ok(b)) => Some((&*Box::leak(r.into_boxed_slice()), &*Box::leak(b.into_boxed_slice()))),
-            _ => None,
-        })
-    })
+/// Bold note text at `size`.
+pub fn note_bold(size: f32) -> FontId {
+    FontId::new(size, note_bold_family())
 }
 
-/// Build font definitions. With `system_fonts`, a system regular/bold pair
-/// becomes the primary proportional font; egui's bundled fonts stay as
-/// fallbacks for symbols and emoji.
-pub fn fonts(system_fonts: bool) -> FontDefinitions {
+/// A note heading at `size`.
+pub fn heading(size: f32) -> FontId {
+    FontId::new(size, heading_family())
+}
+
+/// `font` made strong, for `**bold**` in a note: headings are bold already.
+pub fn strong(font: &FontId) -> FontId {
+    if font.family == heading_family() { font.clone() } else { note_bold(font.size) }
+}
+
+/// egui's own fonts, with every family the app names. Reads no files.
+pub fn builtin_fonts() -> FontDefinitions {
     let mut defs = FontDefinitions::default();
-    let mut bold_list: Vec<String> = Vec::new();
-    if system_fonts {
-        if let Some((r, b)) = system_font_pair() {
-            defs.font_data.insert("sys-regular".into(), Arc::new(FontData::from_static(r)));
-            defs.font_data.insert("sys-bold".into(), Arc::new(FontData::from_static(b)));
-            if let Some(p) = defs.families.get_mut(&FontFamily::Proportional) {
-                p.insert(0, "sys-regular".into());
-            }
-            bold_list.push("sys-bold".into());
-        }
+    let text = defs.families.get(&FontFamily::Proportional).cloned().unwrap_or_default();
+    for family in [bold_family(), note_family(), note_bold_family(), heading_family()] {
+        defs.families.insert(family, text.clone());
     }
-    let fallback = defs.families.get(&FontFamily::Proportional).cloned().unwrap_or_default();
-    bold_list.extend(fallback);
-    defs.families.insert(bold_family(), bold_list);
     defs
+}
+
+static FONT_GENERATION: AtomicU64 = AtomicU64::new(0);
+
+/// Changes whenever the fonts in use change. Anything that keeps laid-out
+/// text (a galley) between frames keys it on this as well, since a galley
+/// laid out with other fonts points into a font atlas that no longer exists.
+pub fn font_generation() -> u64 {
+    FONT_GENERATION.load(Ordering::Relaxed)
+}
+
+/// Call at the start of the first frame drawn with new fonts: egui applies
+/// `Context::set_fonts` when the next frame begins, not at once.
+pub fn fonts_changed() {
+    FONT_GENERATION.fetch_add(1, Ordering::Relaxed);
 }
 
 /// Accent colour as `Color32`.

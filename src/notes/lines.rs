@@ -14,7 +14,7 @@ use super::markdown::{Paint, Style};
 /// Text without markup: one style, with find matches marked.
 pub(crate) fn literal(text: &str, style: Style, monospace: bool, found: &[Range<usize>], active: Option<usize>) -> LayoutJob {
     let mut job = LayoutJob::default();
-    let font = if monospace { FontId::monospace(style.size) } else { FontId::proportional(style.size) };
+    let font = if monospace { FontId::monospace(style.size) } else { crate::theme::note(style.size) };
     let format = TextFormat { font_id: font, color: style.text, ..Default::default() };
     Paint::new(text, found, active, &style).append(&mut job, text, &format);
     if text.is_empty() {

@@ -1157,6 +1157,7 @@ fn card_sig(v: &View, t: &Task, w: f32) -> u64 {
     let mut h = std::collections::hash_map::DefaultHasher::new();
     w.to_bits().hash(&mut h);
     v.ppp.to_bits().hash(&mut h);
+    theme::font_generation().hash(&mut h);
     v.body.size.to_bits().hash(&mut h);
     v.small.size.to_bits().hash(&mut h);
     t.title.hash(&mut h);
@@ -1991,7 +1992,7 @@ pub(crate) mod harness {
             let _ = std::fs::remove_dir_all(&dir);
             let st = AppState::new(Storage::new(dir.clone()));
             let ctx = egui::Context::default();
-            ctx.set_fonts(crate::theme::fonts(false));
+            ctx.set_fonts(crate::theme::builtin_fonts());
             crate::theme::apply(&ctx, &st.settings);
             Self { ctx, st, view, dir, time: 0.0, texts: Vec::new() }
         }

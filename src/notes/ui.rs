@@ -3834,7 +3834,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
         let mut st = AppState::new(Storage::new(root.clone()));
         let ctx = egui::Context::default();
-        ctx.set_fonts(theme::fonts(false));
+        ctx.set_fonts(theme::builtin_fonts());
         let run = |st: &mut AppState, actions: Vec<Action>, width: f32| {
             let input = egui::RawInput {
                 screen_rect: Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(width, 800.0))),

@@ -36,6 +36,7 @@ pub use shortcuts::capture as capture_shortcut;
 pub enum SettingsTab {
     #[default]
     General,
+    Fonts,
     Sidebar,
     Tasks,
     Calendar,
@@ -50,6 +51,7 @@ impl SettingsTab {
         use crate::icons::Icon;
         match self {
             Self::General => Icon::Gear,
+            Self::Fonts => Icon::Font,
             Self::Sidebar => Icon::Outline,
             Self::Tasks => Icon::Check,
             Self::Calendar => Icon::Calendar,
@@ -60,8 +62,9 @@ impl SettingsTab {
         }
     }
 
-    const TABS: [(Self, &'static str); 8] = [
+    const TABS: [(Self, &'static str); 9] = [
         (Self::General, "General"),
+        (Self::Fonts, "Fonts"),
         (Self::Sidebar, "Sidebar"),
         (Self::Tasks, "Tasks"),
         (Self::Calendar, "Calendar"),
@@ -129,9 +132,13 @@ struct Pending {
     /// (archived id, reopen as not done)
     restore: Option<(ArchivedRow, bool)>,
     shortcuts: bool,
+    /// Add a font file, or check one again.
+    font: Option<preferences::FontRequest>,
 }
 
 pub fn show(ctx: &egui::Context, st: &mut AppState) {
+    // A font file chosen while the window was open still counts if it closed.
+    take_font_pick(st);
     if !st.show_settings {
         forget_temp_state(ctx);
         return;
@@ -194,6 +201,10 @@ pub fn show(ctx: &egui::Context, st: &mut AppState) {
                             let tip = if keys.is_empty() { "Show available shortcuts.".to_owned() } else { format!("Show available shortcuts ({keys}).") };
                             if ui.button("Keyboard shortcuts").on_hover_text(tip).clicked() { pending.shortcuts = true; }
                         }
+                        SettingsTab::Fonts => {
+                            let page = preferences::FontPage { problems: &st.font_problems, choosing: st.font_pick.is_some() };
+                            pending.font = preferences::fonts(ui, &mut s, &defaults, page);
+                        }
                         SettingsTab::Sidebar => preferences::sidebar(ui, &mut s, &defaults),
                         SettingsTab::Tasks => preferences::tasks(ui, &mut s, &defaults),
                         SettingsTab::Calendar => preferences::calendar(ui, &mut s, &defaults),
@@ -235,6 +246,22 @@ pub fn show(ctx: &egui::Context, st: &mut AppState) {
     }
     st.show_settings = open;
     run_pending(ctx, st, pending);
+}
+
+/// Use the font file the chooser returned, once it has.
+fn take_font_pick(st: &mut AppState) {
+    let Some(pick) = st.font_pick.as_ref() else { return };
+    let Some(result) = pick.poll() else { return };
+    let area = pick.area;
+    st.font_pick = None;
+    match result.and_then(|path| match path {
+        Some(checked) => crate::fonts::add_file(&mut st.settings.fonts, &checked.path, checked.stamp, area).map(|()| true),
+        None => Ok(false),
+    }) {
+        Ok(true) => st.settings_dirty = true,
+        Ok(false) => {}
+        Err(e) => st.toast_err(e),
+    }
 }
 
 /// Drop everything the window keeps in temp memory (called while closed).
@@ -483,6 +510,12 @@ fn about_section(ui: &mut egui::Ui, pal: &Palette) {
 // ===========================================================================
 
 fn run_pending(ctx: &egui::Context, st: &mut AppState, p: Pending) {
+    if let Some(request) = p.font.filter(|_| st.font_pick.is_none()) {
+        st.font_pick = Some(match request {
+            preferences::FontRequest::Add(area) => crate::fonts::start_pick(ctx.clone(), area),
+            preferences::FontRequest::Check(path) => crate::fonts::start_check(ctx.clone(), path.into()),
+        });
+    }
     if p.open_folder {
         if let Err(e) = crate::reminders::open_in_file_manager(&st.storage.root) {
             st.toast_err(format!("Could not open the folder: {e}"));

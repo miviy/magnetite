@@ -56,6 +56,8 @@ pub enum Icon {
     Repeat,
     Bell,
     Text,
+    /// Fonts: a capital A.
+    Font,
     Clock,
     Timer,
     /// A place (event location).
@@ -189,6 +191,13 @@ fn shapes(painter: &Painter, center: Pos2, icon: Icon, color: Color32) -> Vec<Sh
             for (i, y) in rows.into_iter().enumerate() {
                 rule(&mut out, y, r.left() + 1.0, if i == 2 { r.right() - 5.0 } else { r.right() - 1.0 });
             }
+        }
+        Icon::Font => {
+            let (l, rt, t, b) = (r.left() + 2.0, r.right() - 2.0, r.top() + 1.0, r.bottom() - 1.0);
+            out.push(Shape::line(vec![pos2(l, b), pos2(c.x, t), pos2(rt, b)], stroke));
+            // The crossbar, where each leg is 40% of the way up.
+            let y = b - (b - t) * 0.4;
+            out.push(Shape::line_segment([pos2(l + (c.x - l) * 0.4, y), pos2(rt - (rt - c.x) * 0.4, y)], stroke));
         }
         Icon::Link => {
             // Two overlapping links of a chain along the rising diagonal.

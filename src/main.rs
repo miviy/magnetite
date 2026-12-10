@@ -11,6 +11,7 @@ mod chrome;
 mod customize;
 mod events;
 mod feeds;
+mod fonts;
 mod history;
 mod icons;
 mod ics;
@@ -35,6 +36,12 @@ fn main() -> eframe::Result {
     // `--data-dir <path>` overrides the data location for this run.
     let mut args = std::env::args_os().skip(1).peekable();
     let mut data_dir = None;
+    // `magnetite check-font <file>`: the window's font check (see fonts.rs).
+    if args.peek().is_some_and(|a| a == fonts::CHECK_COMMAND) {
+        args.next();
+        let Some(path) = args.next() else { std::process::exit(2) };
+        std::process::exit(fonts::check_command(std::path::Path::new(&path)));
+    }
     // `magnetite mcp`: the MCP server an assistant starts (see mcp/mod.rs).
     let serve_mcp = args.peek().is_some_and(|a| a == "mcp");
     if serve_mcp {

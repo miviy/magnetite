@@ -226,10 +226,13 @@ impl Out<'_> {
         let size = self.style.size * scale;
         let font = if face.mono {
             FontId::monospace(size)
-        } else if face.bold || ink == Ink::Command && scale > 1.0 {
-            theme::bold(size)
+        } else if ink == Ink::Command && scale > 1.0 {
+            // Sectioning commands, drawn like the headings they make.
+            theme::heading(size)
+        } else if face.bold {
+            theme::note_bold(size)
         } else {
-            FontId::proportional(size)
+            theme::note(size)
         };
         let format = TextFormat {
             font_id: font,
