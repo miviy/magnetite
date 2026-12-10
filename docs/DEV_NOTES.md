@@ -151,9 +151,11 @@ can't show print as their alt text.
   its wrapped lines start), quotes are a one-cell table, and a done item strikes only its text.
   Sibling items share one hang, widened for numbers from 10 up (`markdown::html::list_hangs`).
   Check layout changes on a real Mac.
-* **Windows and Linux:** the page goes in a new private folder in the temp directory and opens in
-  the default browser, whose `window.print()` shows its dialog. The next print removes folders over
-  an hour old. Snap-packaged browsers (Firefox on Ubuntu) can't read the temp directory.
+* **Windows and Linux:** the page goes in a new folder inside the temp directory's private
+  `magnetite-print` folder (`magnetite-print-<uid>` on Unix, refused if someone else made it) and
+  opens in the default browser, whose `window.print()` shows its dialog; the Notes opener reports
+  an opener that fails. The next print removes page folders over an hour old. Snap-packaged
+  browsers (Firefox on Ubuntu) can't read the temp directory.
 
 ## MCP server (`mcp/`)
 

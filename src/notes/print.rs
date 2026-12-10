@@ -31,8 +31,9 @@ const MAX_PAGE_IMAGE_BYTES: usize = 64 * 1024 * 1024;
 /// The size of body text: points on paper (the CSS writes it in the
 /// [`Medium`]'s unit).
 pub(crate) const BODY_SIZE: f32 = 11.0;
-/// Folders of earlier pages for the browser start with this.
-const TEMP_PREFIX: &str = "magnetite-print-";
+/// Pages for the browser go in a folder of their own inside this one, in the
+/// temporary folder (named for the user on Unix, where that is shared).
+const PAGES_FOLDER: &str = "magnetite-print";
 /// A page for the browser is removed by a later print once it is this old.
 const KEEP_PAGES: Duration = Duration::from_secs(60 * 60);
 
@@ -293,12 +294,13 @@ fn base64(bytes: &[u8], out: &mut String) {
     }
 }
 
-/// Write the page into a new folder of `temp` that only this user can read,
-/// after removing pages from earlier prints that are over an hour old. If
-/// the page can't be written whole, nothing of it stays.
+/// Write the page into a new folder that only this user can read, inside
+/// [`pages_folder`], after removing pages from earlier prints that are over
+/// an hour old. If the page can't be written whole, nothing of it stays.
 fn write_page(temp: &Path, html: &str) -> io::Result<PathBuf> {
-    remove_old_pages(temp, KEEP_PAGES);
-    let dir = private_dir(temp)?;
+    let pages = pages_folder(temp)?;
+    remove_old_pages(&pages, KEEP_PAGES);
+    let dir = private_dir(&pages)?;
     let path = dir.join("page.html");
     let written = fs::OpenOptions::new().write(true).create_new(true).open(&path).and_then(|mut file| file.write_all(html.as_bytes()));
     if let Err(e) = written {
@@ -308,20 +310,47 @@ fn write_page(temp: &Path, html: &str) -> io::Result<PathBuf> {
     Ok(path)
 }
 
-/// A new, empty folder in `temp`. Creating it (never reusing one) means
-/// nobody else can have made it or put anything in it first.
-fn private_dir(temp: &Path) -> io::Result<PathBuf> {
+/// The folder of `temp` that holds printed pages and nothing else, made if
+/// it is missing. It must be a real folder (not a link) that this user owns
+/// and only this user can open: on a shared temporary folder, one that
+/// someone else made first is refused.
+fn pages_folder(temp: &Path) -> io::Result<PathBuf> {
+    #[cfg(unix)]
+    // SAFETY: geteuid has no preconditions and cannot fail.
+    let dir = temp.join(format!("{PAGES_FOLDER}-{}", unsafe { libc::geteuid() }));
+    #[cfg(not(unix))]
+    let dir = temp.join(PAGES_FOLDER);
+    match new_private_dir(&dir) {
+        Ok(()) => {}
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
+        Err(e) => return Err(e),
+    }
+    let meta = fs::symlink_metadata(&dir)?;
+    if !meta.is_dir() || !private_to_this_user(&meta) {
+        return Err(io::Error::new(io::ErrorKind::PermissionDenied, format!("{} isn\u{2019}t a private folder of yours", dir.display())));
+    }
+    Ok(dir)
+}
+
+/// Make the folder `dir`, which only this user can open (on Unix).
+fn new_private_dir(dir: &Path) -> io::Result<()> {
+    #[cfg_attr(not(unix), allow(unused_mut))]
+    let mut builder = fs::DirBuilder::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        builder.mode(0o700);
+    }
+    builder.create(dir)
+}
+
+/// A new, empty folder in `pages`. Creating it (never reusing one) means
+/// nothing can have been put in it first.
+fn private_dir(pages: &Path) -> io::Result<PathBuf> {
     let stamp = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).map_or(0, |d| d.as_nanos());
     for attempt in 0..16u32 {
-        let dir = temp.join(format!("{TEMP_PREFIX}{}-{stamp:x}-{attempt}", std::process::id()));
-        #[cfg_attr(not(unix), allow(unused_mut))]
-        let mut builder = fs::DirBuilder::new();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::DirBuilderExt;
-            builder.mode(0o700);
-        }
-        match builder.create(&dir) {
+        let dir = pages.join(format!("{}-{stamp:x}-{attempt}", std::process::id()));
+        match new_private_dir(&dir) {
             Ok(()) => return Ok(dir),
             Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
             Err(e) => return Err(e),
@@ -330,11 +359,10 @@ fn private_dir(temp: &Path) -> io::Result<PathBuf> {
     Err(io::Error::new(io::ErrorKind::AlreadyExists, "no free name for a temporary folder"))
 }
 
-/// Remove the folders of pages printed more than `age` ago (best effort):
-/// only folders named the way [`private_dir`] names them and, on Unix, that
-/// this user owns and only this user can open.
-fn remove_old_pages(temp: &Path, age: Duration) {
-    let Ok(entries) = fs::read_dir(temp) else { return };
+/// Remove the folders of pages printed more than `age` ago from `pages`
+/// (best effort): only folders named the way [`private_dir`] names them.
+fn remove_old_pages(pages: &Path, age: Duration) {
+    let Ok(entries) = fs::read_dir(pages) else { return };
     for entry in entries.flatten() {
         if !entry.file_name().to_str().is_some_and(is_page_folder_name) {
             continue;
@@ -342,17 +370,16 @@ fn remove_old_pages(temp: &Path, age: Duration) {
         // The entry itself, not where a link would lead.
         let Ok(meta) = entry.metadata() else { continue };
         let old = meta.modified().ok().and_then(|m| m.elapsed().ok()).is_some_and(|e| e >= age);
-        if meta.is_dir() && old && made_by_this_user(&meta) {
+        if meta.is_dir() && old {
             let _ = fs::remove_dir_all(entry.path());
         }
     }
 }
 
-/// `magnetite-print-` followed by a process id, a hexadecimal time and an
-/// attempt number, as [`private_dir`] names its folders.
+/// A process id, a hexadecimal time and an attempt number, as
+/// [`private_dir`] names its folders.
 fn is_page_folder_name(name: &str) -> bool {
-    let Some(rest) = name.strip_prefix(TEMP_PREFIX) else { return false };
-    let parts: Vec<&str> = rest.split('-').collect();
+    let parts: Vec<&str> = name.split('-').collect();
     matches!(parts[..], [pid, stamp, attempt]
         if !pid.is_empty() && pid.bytes().all(|b| b.is_ascii_digit())
             && !stamp.is_empty() && stamp.bytes().all(|b| b.is_ascii_hexdigit())
@@ -360,7 +387,7 @@ fn is_page_folder_name(name: &str) -> bool {
 }
 
 #[cfg(unix)]
-fn made_by_this_user(meta: &fs::Metadata) -> bool {
+fn private_to_this_user(meta: &fs::Metadata) -> bool {
     use std::os::unix::fs::MetadataExt;
     // SAFETY: geteuid has no preconditions and cannot fail.
     let me = unsafe { libc::geteuid() };
@@ -369,7 +396,7 @@ fn made_by_this_user(meta: &fs::Metadata) -> bool {
 
 /// The temporary folder is the user's own here.
 #[cfg(not(unix))]
-fn made_by_this_user(_meta: &fs::Metadata) -> bool {
+fn private_to_this_user(_meta: &fs::Metadata) -> bool {
     true
 }
 
@@ -558,25 +585,45 @@ mod tests {
         let second = write_page(&temp, "<p>two</p>").unwrap();
         assert_ne!(first.parent(), second.parent());
         assert_eq!(fs::read_to_string(&second).unwrap(), "<p>two</p>");
+        // Both in the one folder kept for pages.
+        let pages = pages_folder(&temp).unwrap();
+        assert_eq!(first.parent().unwrap().parent(), Some(pages.as_path()));
+        assert_eq!(pages.parent(), Some(temp.as_path()));
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            let mode = fs::metadata(second.parent().unwrap()).unwrap().permissions().mode();
-            assert_eq!(mode & 0o077, 0, "only the user can read the folder");
+            for dir in [pages.as_path(), second.parent().unwrap()] {
+                let mode = fs::metadata(dir).unwrap().permissions().mode();
+                assert_eq!(mode & 0o077, 0, "only the user can read {}", dir.display());
+            }
         }
-        // Folders from prints an hour old are removed; anything else stays,
-        // even a folder whose name starts the same way.
-        fs::write(temp.join("unrelated.txt"), b"x").unwrap();
-        fs::create_dir_all(temp.join("magnetite-print-archive/keep")).unwrap();
-        fs::write(temp.join("magnetite-print-archive/keep/note.txt"), b"x").unwrap();
-        remove_old_pages(&temp, Duration::ZERO);
+        // Folders from prints an hour old are removed. Nothing else is, even
+        // a folder named like a page's outside the folder for pages.
+        fs::write(pages.join("unrelated.txt"), b"x").unwrap();
+        fs::create_dir_all(pages.join("notes")).unwrap();
+        fs::create_dir_all(temp.join("123-abc-0")).unwrap();
+        fs::create_dir_all(temp.join("magnetite-print-123-abc-0")).unwrap();
+        remove_old_pages(&pages, Duration::ZERO);
         assert!(!first.exists() && !second.exists());
-        assert!(temp.join("unrelated.txt").exists());
-        assert!(temp.join("magnetite-print-archive/keep/note.txt").exists());
-        assert!(is_page_folder_name("magnetite-print-123-18efcef2256e22d4-0"));
-        for name in ["magnetite-print-", "magnetite-print-1-2", "magnetite-print-1-zz-0", "magnetite-print-1-a-0-x", "other-1-a-0"] {
+        for kept in [pages.join("unrelated.txt"), pages.join("notes"), temp.join("123-abc-0"), temp.join("magnetite-print-123-abc-0")] {
+            assert!(kept.exists(), "{}", kept.display());
+        }
+        assert!(is_page_folder_name("123-18efcef2256e22d4-0"));
+        for name in ["", "1-2", "1-zz-0", "1-a-0-x", "x-a-0", "notes"] {
             assert!(!is_page_folder_name(name), "{name}");
         }
+        let _ = fs::remove_dir_all(&temp);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_folder_for_pages_that_others_can_open_is_refused() {
+        use std::os::unix::fs::PermissionsExt;
+        let temp = tmp("shared");
+        let pages = pages_folder(&temp).unwrap();
+        fs::set_permissions(&pages, fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(write_page(&temp, "<p>x</p>").is_err());
+        assert_eq!(fs::read_dir(&pages).unwrap().count(), 0, "nothing was written");
         let _ = fs::remove_dir_all(&temp);
     }
 }
