@@ -430,6 +430,9 @@ impl MagnetiteApp {
             true
         });
 
+        if let Some(d) = self.updates(ctx) {
+            want(d);
+        }
         if let Some(d) = crate::reminders::tick(&mut self.st) {
             want(d);
         }
@@ -447,6 +450,28 @@ impl MagnetiteApp {
         // Refresh relative dates ("Today", overdue colouring) at least each minute.
         want(Duration::from_secs(60));
         next
+    }
+
+    /// The daily update check, when chosen, and what checks and installs
+    /// report. Returns when to redraw a download's progress.
+    fn updates(&mut self, ctx: &egui::Context) -> Option<Duration> {
+        let st = &mut self.st;
+        let due = st.settings.check_for_updates && st.settings.update_checked_on != Some(st.today);
+        if due && !st.updater.busy() && crate::updates::unavailable().is_none() {
+            st.settings.update_checked_on = Some(st.today);
+            st.settings_dirty = true;
+            st.updater.check(true);
+        }
+        let (event, poll) = st.updater.tick(ctx);
+        match event {
+            Some(crate::updates::Event::Found(r)) => {
+                st.toast(format!("Magnetite {} is available. Install it from Settings > Updates.", r.version));
+            }
+            // Closing saves everything; main starts the new version after.
+            Some(crate::updates::Event::Installed(_)) => ctx.send_viewport_cmd(egui::ViewportCommand::Close),
+            None => {}
+        }
+        poll.filter(|_| st.show_settings && st.settings_tab == crate::settings_ui::SettingsTab::Updates)
     }
 
     fn guard_close(&mut self, ctx: &egui::Context) {

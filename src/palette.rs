@@ -409,6 +409,7 @@ enum Cmd {
     SubscribeCalendar,
     ExportCalendar,
     CustomizeShortcuts,
+    CheckUpdates,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -777,6 +778,7 @@ fn commands(st: &AppState) -> Vec<CmdInfo> {
     push(Cmd::Customize, "Customize sidebar and toolbar".into(), "layout sections hide show reorder items tools preferences", "\u{2699}", none(), none());
     push(Cmd::Shortcuts, "Keyboard shortcuts".into(), "keys hotkeys help cheatsheet", "\u{2328}", none(), keys(Shortcut::Help));
     push(Cmd::CustomizeShortcuts, "Customize keyboard shortcuts".into(), "keys hotkeys change rebind remap preferences", "\u{2328}", none(), none());
+    push(Cmd::CheckUpdates, "Check for updates".into(), "update upgrade new version release install download latest", "\u{2b07}", none(), none());
     push(Cmd::SaveNow, "Save now".into(), "write disk sync", "\u{1f4be}", none(), keys(Shortcut::Save));
     push(Cmd::ReloadNotes, "Reload notes from disk".into(), "rescan refresh files sync", "\u{1f504}", none(), none());
     if let Some(note) = st.open_note.as_ref() {
@@ -1357,6 +1359,10 @@ fn run_command(st: &mut AppState, c: Cmd) {
         Cmd::Shortcuts => st.show_shortcuts = true,
         Cmd::Customize => crate::settings_ui::open_tab(st, crate::settings_ui::SettingsTab::Sidebar),
         Cmd::CustomizeShortcuts => crate::settings_ui::open_tab(st, crate::settings_ui::SettingsTab::Shortcuts),
+        Cmd::CheckUpdates => {
+            crate::settings_ui::open_tab(st, crate::settings_ui::SettingsTab::Updates);
+            st.updater.check(false);
+        }
         Cmd::SaveNow => {
             if st.save_all() {
                 st.toast_ok("Saved");

@@ -14,6 +14,12 @@ cargo run --release --locked
 
 On macOS, run `./scripts/bundle-macos.sh` to build a standalone **Magnetite.app** in `target/`. To run the tests, use `cargo test --locked`.
 
+## Updates
+
+Settings > Updates shows your version and has **Check for updates**. When a newer release is out, **Install and restart** downloads it from this repository's GitHub Releases, checks its signature, saves your work and reopens Magnetite in the new version. If anything goes wrong, the version you have stays as it was. Magnetite never checks on its own unless you turn on **Check once a day**, and a check sends nothing about you or your data. **Check for updates** is in the command palette too.
+
+Magnetite can update itself when it can write to the folder it is installed in. On a Mac, keep Magnetite.app in Applications (or another folder of yours) and open it from there. Releases aren't signed with an Apple Developer ID, so the first time you open a downloaded copy, macOS asks you to confirm it (Control-click the app and choose Open, or allow it in System Settings > Privacy & Security). Updates installed from inside Magnetite don't ask again, but macOS may ask again for access to your Documents folder.
+
 ## Try it
 
 - Type `Essay fri 5pm !high #english every week` in the quick-add bar. Open the resulting task to adjust its schedule, add subtasks, or link a note. Monthly repeats advance from the previous due date. For example, January 31 becomes February 28 in a non-leap year, then March 28.
@@ -69,6 +75,33 @@ The assistant gets four tools, kept small so they take little of its attention: 
 While Magnetite is open, the assistant's changes go through the window: they show up at once and are saved right away, a note at the bottom says what changed, and a task or a whole event the assistant deleted can be brought back with its **Undo**. Deleting one occurrence of a repeating event has no Undo. Unsaved typing in the open note is saved first, so nothing you wrote is overwritten. While Magnetite is closed, the server works on the files directly, one change at a time. Either way, edited notes and tasks keep their earlier versions in their history.
 
 To use another data folder, add `--data-dir /path/to/folder` after `mcp`.
+
+## Releases
+
+Pushing a version tag builds Magnetite for macOS (Apple silicon and Intel), Windows and Linux, signs each file and publishes a GitHub release (`.github/workflows/release.yml`). Copies of Magnetite find it from Settings > Updates.
+
+To release a version, change `version` in `Cargo.toml`, commit it to `main`, then tag that commit and push the tag:
+
+```sh
+git tag v0.2.0 && git push origin v0.2.0
+```
+
+The workflow stops if the tag doesn't match `Cargo.toml`.
+
+Releases are signed with [minisign](https://jedisct1.github.io/minisign/). Setting up the key takes a few minutes, once:
+
+1. Install minisign (`brew install minisign` on a Mac) and make an Ed25519 key without a password, outside the repository:
+
+   ```sh
+   minisign -G -E -W -p magnetite-update.pub -s ~/.minisign/magnetite-update.key
+   ```
+
+   With minisign 0.11 or older, leave out `-E`.
+2. Copy `magnetite-update.pub` over `packaging/update-key.pub` and commit it. The public key is built into the app.
+3. On GitHub, open the repository's Settings > Secrets and variables > Actions, choose **New repository secret**, name it `MINISIGN_SECRET_KEY`, and paste the whole content of `~/.minisign/magnetite-update.key`.
+4. Keep a copy of the secret key somewhere safe, such as a password manager. Never commit it. Anyone with this key can publish updates that copies of Magnetite will install. Without it, copies that have this public key can't be updated, and you would have to ship a new key with a version people install by hand.
+
+The workflow checks each signature against `packaging/update-key.pub` before it publishes, so a wrong key fails the release instead of shipping updates nobody can install.
 
 ## Data
 

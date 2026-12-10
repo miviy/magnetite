@@ -1,5 +1,5 @@
 //! Settings window: appearance, tasks, editor, focus timer, notifications,
-//! data (location, Markdown export, archived tasks) and about.
+//! data (location, Markdown export, archived tasks) and updates.
 //!
 //! The window edits a copy of the settings and writes it back only when
 //! something actually changed, so `settings_dirty` is never set just by
@@ -27,6 +27,7 @@ use crate::widgets;
 
 mod preferences;
 mod shortcuts;
+mod updates;
 #[cfg(test)]
 mod tests_window;
 
@@ -44,6 +45,7 @@ pub enum SettingsTab {
     Focus,
     Shortcuts,
     Advanced,
+    Updates,
 }
 
 impl SettingsTab {
@@ -59,10 +61,11 @@ impl SettingsTab {
             Self::Focus => Icon::Timer,
             Self::Shortcuts => Icon::Keyboard,
             Self::Advanced => Icon::Folder,
+            Self::Updates => Icon::ArrowDown,
         }
     }
 
-    const TABS: [(Self, &'static str); 9] = [
+    const TABS: [(Self, &'static str); 10] = [
         (Self::General, "General"),
         (Self::Fonts, "Fonts"),
         (Self::Sidebar, "Sidebar"),
@@ -72,6 +75,7 @@ impl SettingsTab {
         (Self::Focus, "Focus"),
         (Self::Shortcuts, "Shortcuts"),
         (Self::Advanced, "Advanced"),
+        (Self::Updates, "Updates"),
     ];
 }
 
@@ -134,6 +138,7 @@ struct Pending {
     shortcuts: bool,
     /// Add a font file, or check one again.
     font: Option<preferences::FontRequest>,
+    update: Option<updates::Request>,
 }
 
 pub fn show(ctx: &egui::Context, st: &mut AppState) {
@@ -218,8 +223,8 @@ pub fn show(ctx: &egui::Context, st: &mut AppState) {
                             preferences::advanced(ui, &mut s, &defaults);
                             let archive = ctx.data(|d| d.get_temp::<Arc<ArchiveView>>(temp_id(ARCHIVE_ID)));
                             data_section(ui, st, &pal, archive.as_deref(), &mut pending);
-                            about_section(ui, &pal);
                         }
+                        SettingsTab::Updates => pending.update = updates::page(ui, &mut s, &defaults, &st.updater, &pal),
                     }
                 });
             });
@@ -501,15 +506,6 @@ fn archive_row(ui: &mut egui::Ui, st: &AppState, pal: &Palette, row: &ArchivedRo
     });
 }
 
-fn about_section(ui: &mut egui::Ui, pal: &Palette) {
-    section(ui, "About", |ui| {
-        ui.horizontal(|ui| {
-            ui.label(RichText::new("Magnetite").font(theme::bold(16.0)));
-            ui.label(RichText::new(env!("CARGO_PKG_VERSION")).color(pal.muted));
-        });
-    });
-}
-
 // ===========================================================================
 // Actions
 // ===========================================================================
@@ -564,6 +560,20 @@ fn run_pending(ctx: &egui::Context, st: &mut AppState, p: Pending) {
     }
     if p.shortcuts {
         st.show_shortcuts = true;
+    }
+    match p.update {
+        Some(updates::Request::Check) => st.updater.check(false),
+        Some(updates::Request::Install) => st.updater.install(),
+        Some(updates::Request::Cancel) => st.updater.cancel(),
+        // Closing saves everything first; the new version opens after it.
+        Some(updates::Request::Restart) => ctx.send_viewport_cmd(egui::ViewportCommand::Close),
+        Some(updates::Request::ReleaseNotes(r)) => {
+            if let Err(e) = crate::updates::open_release_notes(r) { st.toast_err(e); }
+        }
+        Some(updates::Request::DownloadPage) => {
+            if let Err(e) = crate::feeds::open_link(&crate::updates::releases_page()) { st.toast_err(e); }
+        }
+        None => {}
     }
 }
 

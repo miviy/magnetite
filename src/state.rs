@@ -191,6 +191,8 @@ pub struct AppState {
     /// A font file passed its check again: rebuild the fonts even if the
     /// settings didn't change.
     pub fonts_stale: bool,
+    /// Checking for and installing a new version (Settings > Updates).
+    pub updater: crate::updates::Updater,
 }
 
 impl AppState {
@@ -208,6 +210,10 @@ impl AppState {
         let settings_dirty = settings_error.is_some() && matches!(storage.settings_path().try_exists(), Ok(false));
         for e in [load_err, events_err, settings_error].into_iter().flatten() {
             toasts.push(Toast { text: e, kind: ToastKind::Error, created: Instant::now(), undo_task: None, undo_event: None });
+        }
+        if crate::updates::just_updated() {
+            let text = format!("Updated to Magnetite {}", env!("CARGO_PKG_VERSION"));
+            toasts.push(Toast { text, kind: ToastKind::Success, created: Instant::now(), undo_task: None, undo_event: None });
         }
         // Move old completed tasks out of memory into the archive file.
         let archived = store.take_archivable(settings.auto_archive_days, model::now());
@@ -271,6 +277,7 @@ impl AppState {
             font_failed_files: Vec::new(),
             font_pick: None,
             fonts_stale: false,
+            updater: Default::default(),
         }
     }
 
