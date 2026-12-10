@@ -696,7 +696,10 @@ mod tests {
         let new = stage.download();
         target.swap(&mut stage, &new).unwrap();
         assert_eq!(fs::read_to_string(&installed).unwrap(), "new");
-        assert_eq!(access_text(&installed).unwrap(), before, "the program keeps the access it had");
+        // Setting a list marks it as inheriting automatically ("AI"); the
+        // entries are what count.
+        let entries = |text: String| text.replacen("D:AI(", "D:(", 1);
+        assert_eq!(entries(access_text(&installed).unwrap()), entries(before), "the program keeps the access it had");
         assert_eq!(fs::read_to_string(stage.dir.join("previous.exe")).unwrap(), "old");
     }
 
