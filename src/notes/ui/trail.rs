@@ -177,8 +177,8 @@ fn reachable(st: &AppState, place: &Place) -> bool {
     }
 }
 
-/// Go there, with the open note already saved. Returns false when the note
-/// there couldn't be opened (that was reported).
+/// Go there, with the open note already saved. Returns false when Notes
+/// couldn't get there (that was reported).
 fn arrive(st: &mut AppState, place: &Place) -> bool {
     match place {
         Place::Home => {
@@ -215,7 +215,19 @@ pub(super) fn go(st: &mut AppState, back: bool) {
     loop {
         let trail = &mut st.notes_ui.trail;
         let Some(target) = (if back { trail.back.pop() } else { trail.forward.pop() }) else { return };
-        if !reachable(st, &target) || !arrive(st, &target) {
+        if !reachable(st, &target) {
+            continue;
+        }
+        if !arrive(st, &target) {
+            // The note being left still couldn't be saved (opening another
+            // note saves it again, to finish naming it): stay, and keep the
+            // place to go to once it can be. Otherwise the place itself
+            // couldn't be opened: pass over it.
+            if st.open_note.as_ref().is_some_and(|n| n.is_dirty()) {
+                let trail = &mut st.notes_ui.trail;
+                if back { trail.back.push(target) } else { trail.forward.push(target) }
+                return;
+            }
             continue;
         }
         let trail = &mut st.notes_ui.trail;

@@ -201,7 +201,7 @@ pub struct NotesUi {
     /// Back (true) and Forward (false) presses from the shortcuts, in order.
     pub request_nav: Vec<bool>,
     /// Frames `request_nav` and `request_graph` have waited for the editor.
-    leave_waits: u8,
+    leave_waits: u16,
     /// Expanded folders (rel paths).
     expanded: HashSet<String>,
     /// Folder new notes go into (last opened note's folder or clicked folder).
@@ -467,8 +467,12 @@ pub fn central(ui: &mut egui::Ui, st: &mut AppState) {
     leave(ui, st, editing);
 }
 
-/// Most frames Back, Forward and the graph wait for typing to be written.
-const LEAVE_WAIT_FRAMES: u8 = 8;
+/// Frames Back, Forward and the graph wait for an input method composition
+/// to end.
+const COMPOSING_WAIT_FRAMES: u16 = 8;
+/// Input queued behind commands is written a command a frame, so it is
+/// waited for; this only keeps a stuck queue from holding them for good.
+const QUEUE_WAIT_FRAMES: u16 = 600;
 
 /// Back, Forward and the graph, once the note page has been drawn: what was
 /// typed before their keys (in the same frame, or waiting behind a command)
@@ -479,10 +483,12 @@ fn leave(ui: &egui::Ui, st: &mut AppState, editing: bool) {
         return;
     }
     ui.ctx().request_repaint();
-    // A few frames at most, whatever the editor says.
-    if editing && !editor::settled(&st.editor) && st.notes_ui.leave_waits < LEAVE_WAIT_FRAMES {
-        st.notes_ui.leave_waits += 1;
-        return;
+    if editing && !editor::settled(&st.editor) {
+        let most = if editor::queued(&st.editor) { QUEUE_WAIT_FRAMES } else { COMPOSING_WAIT_FRAMES };
+        if st.notes_ui.leave_waits < most {
+            st.notes_ui.leave_waits += 1;
+            return;
+        }
     }
     st.notes_ui.leave_waits = 0;
     if std::mem::take(&mut st.notes_ui.request_graph) {

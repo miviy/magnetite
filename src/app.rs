@@ -2368,6 +2368,20 @@ mod entry_tests {
         assert_eq!(open(&w), "Bio/A.md");
         assert!(body("B.md").contains('x'), "typed before Back: {:?}", body("B.md"));
 
+        // Typing queued behind many commands (written one a frame) as well.
+        write_in_b(&mut w);
+        let mut batch = Vec::new();
+        for _ in 0..12 {
+            batch.extend([Event::Text("a".into()), press(Key::Enter, Modifiers::NONE)]);
+        }
+        batch.extend([Event::Text("z".into()), back.clone()]);
+        w.frame(batch);
+        for _ in 0..30 {
+            w.frame(vec![]);
+        }
+        assert_eq!(open(&w), "Bio/A.md");
+        assert!(body("B.md").contains('z'), "typed behind 12 commands: {:?}", body("B.md"));
+
         write_in_b(&mut w);
         w.frame(vec![Event::Text("y".into()), graph.clone()]);
         w.frame(vec![]);
@@ -2407,6 +2421,22 @@ mod entry_tests {
         w.key(back.0, back.1);
         w.frame(vec![]);
         assert_eq!(w.app.st.open_note.as_ref().map(|n| n.rel.as_str()), Some("Bio/A.md"));
+
+        // The note being left can't be saved: Back stays, and keeps the
+        // place to go to once it can.
+        assert!(w.app.st.open_note("Bio/C.md"));
+        w.frame(vec![]);
+        w.app.st.open_note.as_mut().unwrap().text.push_str("\nNot saved yet");
+        std::fs::remove_file(notes.join("C.md")).unwrap();
+        std::fs::create_dir(notes.join("C.md")).unwrap();
+        w.key(back.0, back.1);
+        w.frame(vec![]);
+        assert_eq!(w.app.st.open_note.as_ref().map(|n| n.rel.as_str()), Some("Bio/C.md"), "stays");
+        std::fs::remove_dir(notes.join("C.md")).unwrap();
+        w.key(back.0, back.1);
+        w.frame(vec![]);
+        assert_eq!(w.app.st.open_note.as_ref().map(|n| n.rel.as_str()), Some("Bio/A.md"), "then goes");
+        assert!(std::fs::read_to_string(notes.join("C.md")).unwrap().contains("Not saved yet"));
         w.quit();
         std::fs::remove_dir_all(root).unwrap();
     }

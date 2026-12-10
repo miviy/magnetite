@@ -463,9 +463,10 @@ decoding, textures) and `view` (layout and drawing in the editor and reading vie
   `graph::follow` after a rename or move; places that no longer exist are skipped.
   `st.notes_ui.request_nav.push(back)` goes back or forward (shortcuts, mouse side buttons;
   every press counts, in order). It and `request_graph` are carried out in `leave`, after the
-  note page is drawn and once `editor::settled` (or a few frames have passed), so text typed
-  just before the key is in the note that is saved and left. Going saves the open note first
-  (and names it); a note that can't be opened is passed over.
+  note page is drawn and once `editor::settled`, so text typed just before the key is in the
+  note that is saved and left (input queued behind commands is written a command a frame and
+  always waited for; an input method composition only a few frames). Going saves the open note
+  first (and names it) and stays if it can't be saved; a note that can't be opened is passed over.
 * `Action::GoBack`/`GoForward` are only taken while Notes is showing, so Alt+Left keeps its usual
   meaning elsewhere.
 
