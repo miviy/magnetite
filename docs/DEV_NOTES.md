@@ -139,7 +139,9 @@ Print (button in the note bar, "…" menu, ⌘P/Ctrl+P while a note is open, pal
 document into one HTML page: Markdown through `markdown::html` (the reading view's block and inline
 rules, every character escaped), LaTeX through its reading view, plain text and code as written.
 Pictures go in as data URLs, sized to fit the page; files over 16 MB, web images and kinds a page
-can't show print as their alt text.
+can't show print as their alt text. Every way in sets `notes_ui.request_print` to the open note's
+path; `ui::leave` prints after the editor has taken what was typed before, and only if that note is
+still open. A new note or version history asked for meanwhile waits for it.
 
 * **macOS:** `print/macos.rs` reads the HTML into an `NSAttributedString`, lays it out in an
   `NSTextView` the paper's width (light appearance, so dark mode still prints black on white) and

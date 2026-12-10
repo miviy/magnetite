@@ -273,8 +273,7 @@ impl MagnetiteApp {
                     st.notes_ui.request_history = true;
                 }
             }
-            // After the editor has taken what was typed before the keys.
-            Action::PrintNote => st.notes_ui.request_print = true,
+            Action::PrintNote => crate::notes::print::request(st),
             Action::Graph => {
                 st.section = Section::Notes;
                 st.notes_ui.request_graph = true;
@@ -2687,7 +2686,7 @@ mod entry_tests {
     }
 
     #[test]
-    fn print_takes_what_was_typed_in_its_note_before_a_new_note_opens() {
+    fn print_takes_what_was_typed_in_its_note_before_another_page_opens() {
         let root = std::env::temp_dir().join(format!("magnetite-print-keys-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         let mut w = Window::open(&root);
@@ -2706,6 +2705,28 @@ mod entry_tests {
         // Then the new note opened.
         let open = w.app.st.open_note.as_ref().unwrap();
         assert!(open.text.is_empty(), "{:?}", open.text);
+
+        // Version history waits for the print the same way.
+        w.frame(vec![Event::Text("Second".into())]);
+        w.frame(vec![]);
+        let history = press(Key::H, Modifiers::COMMAND | Modifiers::ALT | Modifiers::SHIFT);
+        w.frame(vec![Event::Text(" draft".into()), press(Key::P, Modifiers::COMMAND), history]);
+        for _ in 0..4 {
+            w.frame(vec![]);
+        }
+        assert_eq!(crate::notes::print::PRINTED.take(), ["Second draft"]);
+        assert!(w.app.st.notes_ui.close_history(), "the versions opened after");
+        w.frame(vec![]);
+
+        // A print for a note that another one replaced first doesn't print
+        // that other note.
+        let second = w.app.st.open_note.as_ref().unwrap().rel.clone();
+        let first = w.app.st.notes.notes().map(|e| e.rel.clone()).find(|rel| *rel != second).unwrap();
+        crate::notes::print::request(&mut w.app.st);
+        assert!(w.app.st.open_note(&first));
+        w.frame(vec![]);
+        assert!(crate::notes::print::PRINTED.take().is_empty());
+        assert!(w.app.st.toasts.iter().any(|t| t.text.contains("Didn\u{2019}t print")));
         std::fs::remove_dir_all(root).unwrap();
     }
 

@@ -198,8 +198,9 @@ pub struct NotesUi {
     pub request_history: bool,
     /// Set by the graph shortcut and the palette: show the note graph.
     pub request_graph: bool,
-    /// Set by the print shortcut: print the open note.
-    pub request_print: bool,
+    /// Set by Print (the button, the menu, the shortcut and the palette):
+    /// the note to print once what was typed before is in it (`leave`).
+    pub request_print: Option<String>,
     /// Back (true) and Forward (false) presses from the shortcuts, in order.
     pub request_nav: Vec<bool>,
     /// Frames `request_nav` and `request_graph` have waited for the editor
@@ -278,7 +279,7 @@ impl Default for NotesUi {
             request_new_note: false,
             request_history: false,
             request_graph: false,
-            request_print: false,
+            request_print: None,
             request_nav: Vec::new(),
             leave_waits: 0,
             leave_queued: None,
@@ -475,8 +476,8 @@ pub fn central(ui: &mut egui::Ui, st: &mut AppState) {
     leave(ui, st, editing);
 }
 
-/// Frames Back, Forward and the graph wait for an input method composition
-/// to end, or for queued input that stopped going down.
+/// Frames Print, Back, Forward and the graph wait for an input method
+/// composition to end, or for queued input that stopped going down.
 const LEAVE_WAIT_FRAMES: u16 = 30;
 
 /// Print, Back, Forward and the graph, once the note page has been drawn:
@@ -484,7 +485,7 @@ const LEAVE_WAIT_FRAMES: u16 = 30;
 /// command) is then in the note that is printed, or saved and left.
 fn leave(ui: &egui::Ui, st: &mut AppState, editing: bool) {
     let nui = &st.notes_ui;
-    if nui.request_nav.is_empty() && !nui.request_graph && !nui.request_print {
+    if nui.request_nav.is_empty() && !nui.request_graph && nui.request_print.is_none() {
         return;
     }
     ui.ctx().request_repaint();
@@ -508,7 +509,7 @@ fn leave(ui: &egui::Ui, st: &mut AppState, editing: bool) {
             let leaving = !nui.request_nav.is_empty() || nui.request_graph;
             nui.request_nav.clear();
             nui.request_graph = false;
-            nui.request_print = false;
+            nui.request_print = None;
             st.toast_err(if leaving {
                 "Stayed on this note: what you typed is still being written. Try again."
             } else {
@@ -519,9 +520,13 @@ fn leave(ui: &egui::Ui, st: &mut AppState, editing: bool) {
     }
     st.notes_ui.leave_waits = 0;
     st.notes_ui.leave_queued = None;
-    // The note the keys were pressed in, before going anywhere else.
-    if std::mem::take(&mut st.notes_ui.request_print) {
-        super::print::print_open_note(st);
+    // The note Print was asked for in, before going anywhere else.
+    if let Some(target) = st.notes_ui.request_print.take() {
+        if st.open_note.as_ref().is_some_and(|n| n.rel == target) {
+            super::print::print_open_note(st);
+        } else {
+            st.toast_err(format!("Didn\u{2019}t print \u{201c}{}\u{201d}: it is no longer open.", display_name(&target)));
+        }
     }
     if std::mem::take(&mut st.notes_ui.request_graph) {
         graph::show(st);
@@ -582,12 +587,13 @@ fn tick(ui: &egui::Ui, st: &mut AppState) {
     }
 
     // A print asked for first is of the note open now (`leave` prints once
-    // the page is drawn): the new note waits for it.
-    if !st.notes_ui.request_print && std::mem::take(&mut st.notes_ui.request_new_note) {
+    // the page is drawn): what would take that note's place waits for it.
+    let printing = st.notes_ui.request_print.is_some();
+    if !printing && std::mem::take(&mut st.notes_ui.request_new_note) {
         let format = st.settings.note_kind().note_format();
         new_document(st, None, format);
     }
-    if std::mem::take(&mut st.notes_ui.request_history) {
+    if !printing && std::mem::take(&mut st.notes_ui.request_history) {
         history::open(st);
         // It shows in place of the graph, if the note could be saved.
         if st.notes_ui.history.is_some() {
@@ -2197,7 +2203,7 @@ fn apply(ui: &egui::Ui, st: &mut AppState, action: Action) {
         Action::DismissLinkProblems => st.notes_ui.link_problems.clear(),
         Action::Link(link) => handle_link(ui, st, &link),
         Action::History => history::open(st),
-        Action::Print => super::print::print_open_note(st),
+        Action::Print => super::print::request(st),
         Action::ShowGraph => graph::show(st),
         Action::CloseGraph => {
             st.notes_ui.close_graph();
@@ -2712,6 +2718,9 @@ fn path_changed(st: &mut AppState, old: &str, new: &str) {
     }
     if let Some(r) = nui.scroll_to.as_deref().and_then(|t| rewrite_rel(old, new, t)) {
         nui.scroll_to = Some(r);
+    }
+    if let Some(r) = nui.request_print.as_deref().and_then(|t| rewrite_rel(old, new, t)) {
+        nui.request_print = Some(r);
     }
     if let Some(view) = nui.history.as_mut() {
         view.follow(old, new);
@@ -4186,6 +4195,14 @@ mod tests {
         st.notes_ui.new_folder.as_mut().unwrap().buf = "Hidden tree notebook".into();
         run(&mut st, vec![Action::CommitNewFolder], 700.0);
         assert!(is_dir(&st.notes.entries, "Hidden tree notebook"));
+
+        // The Print button and menu item wait for the editor too, then print.
+        crate::notes::print::PRINTED.take();
+        run(&mut st, vec![Action::Print], 700.0);
+        assert!(st.notes_ui.request_print.is_some());
+        run(&mut st, vec![], 700.0);
+        let text = st.open_note.as_ref().map(|n| n.text.clone()).unwrap_or_default();
+        assert_eq!(crate::notes::print::PRINTED.take(), [text]);
 
         run(&mut st, vec![Action::CloseNote], 1280.0);
         run(&mut st, vec![], 1280.0);

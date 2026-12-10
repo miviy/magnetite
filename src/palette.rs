@@ -1389,7 +1389,10 @@ fn run_command(st: &mut AppState, c: Cmd) {
             st.section = Section::Notes;
             st.notes_ui.request_history = true;
         }
-        Cmd::PrintNote => crate::notes::print::print_open_note(st),
+        Cmd::PrintNote => {
+            st.section = Section::Notes;
+            crate::notes::print::request(st);
+        }
         Cmd::ReloadNotes => {
             st.notes.scan();
             let n = st.notes.notes().count();
@@ -2100,6 +2103,14 @@ mod tests {
         activate(st, &Target::Cmd(Cmd::NewNote));
         assert_eq!(st.section, Section::Notes);
         assert!(st.notes_ui.request_new_note);
+        // Printing waits for the note page, like the button and the keys.
+        let week = st.notes.create_note("", "Week 1", crate::notes::format::Format::Markdown, "Cells").unwrap();
+        st.notes.scan();
+        assert!(st.open_note(&week));
+        st.section = Section::Tasks;
+        activate(st, &Target::Cmd(Cmd::PrintNote));
+        assert_eq!(st.section, Section::Notes);
+        assert_eq!(st.notes_ui.request_print.as_deref(), Some(week.as_str()));
         activate(st, &Target::Cmd(Cmd::NewTask));
         assert_eq!(st.section, Section::Tasks);
         assert!(st.focus_quick_add);

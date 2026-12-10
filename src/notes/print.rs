@@ -74,6 +74,12 @@ thread_local! {
     pub(crate) static PRINTED: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
+/// Print the open document once the editor has taken what was typed before
+/// (on the next pass of the note page, or a few later; see `ui::leave`).
+pub(crate) fn request(st: &mut AppState) {
+    st.notes_ui.request_print = st.open_note.as_ref().map(|n| n.rel.clone());
+}
+
 /// Print the open document, or say why it can't be printed.
 #[cfg_attr(test, allow(unreachable_code))]
 pub(crate) fn print_open_note(st: &mut AppState) {
@@ -185,6 +191,9 @@ fn picture(source: &str, alt: &str, dest: &str, root: &Path, rel: &str, medium: 
     if bytes.len() as u64 > limit {
         return None;
     }
+    // Read is read, shown or not: a note can't make the page read a file
+    // over and over.
+    *budget -= bytes.len();
     let natural = if mime == "image/svg+xml" { svg_size(&bytes) } else { picture_size(&bytes) };
     let room = medium.picture_box();
     let size = natural.and_then(|(w, h)| fit(w, h, embed.width, room));
@@ -192,7 +201,6 @@ fn picture(source: &str, alt: &str, dest: &str, root: &Path, rel: &str, medium: 
     if size.is_none() && medium == Medium::TextView {
         return None;
     }
-    *budget -= bytes.len();
     let (alt, _) = super::images::links::split_alt(alt);
     let mut img = String::with_capacity(bytes.len() * 4 / 3 + 128);
     img.push_str("<img src=\"data:");
@@ -604,6 +612,21 @@ mod tests {
         assert!(browser.contains("alt=\"Loose\" style=\"max-width:200px;max-height:760px\""), "{browser}");
         // A browser rounds its own way from the width: the height is capped.
         assert!(browser.contains("alt=\"Big\" width=\"380\" height=\"760\" style=\"max-height:760px\""), "{browser}");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_picture_that_cant_be_shown_still_counts_against_the_page() {
+        let root = tmp("budget");
+        fs::create_dir_all(root.join("a")).unwrap();
+        fs::write(root.join("a/loose.svg"), br#"<svg xmlns="http://www.w3.org/2000/svg"></svg>"#).unwrap();
+        let len = fs::metadata(root.join("a/loose.svg")).unwrap().len() as usize;
+        let source = "![Loose](loose.svg)\n";
+        let mut budget = 1000;
+        // AppKit can't size it, so its name prints, but it was read.
+        let (alt, dest) = (&source[2..7], &source[9..18]);
+        assert_eq!(picture(source, alt, dest, &root, "a/Shapes.md", Medium::TextView, &mut budget), None);
+        assert_eq!(budget, 1000 - len);
         let _ = fs::remove_dir_all(&root);
     }
 
