@@ -521,7 +521,12 @@ impl Storage {
     /// Until settings are saved again, a missing file isn't a first run.
     pub fn settings_set_aside(&self) -> io::Result<bool> {
         let set_aside = format!("{SETTINGS_FILE}.corrupt-");
-        for entry in fs::read_dir(&self.root)? {
+        let entries = match fs::read_dir(&self.root) {
+            // No folder yet: a first run, which makes it.
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(false),
+            entries => entries?,
+        };
+        for entry in entries {
             if entry?.file_name().to_string_lossy().starts_with(&set_aside) {
                 return Ok(true);
             }
@@ -984,6 +989,8 @@ mod tests {
     #[test]
     fn settings_set_aside_but_never_replaced_stay_safe() {
         let dir = tmpdir("settings-set-aside");
+        // A folder not made yet holds nothing set aside.
+        assert!(!Storage::new(dir.join("not yet")).settings_set_aside().unwrap());
         let storage = Storage::new(dir.clone());
         let (first, warning) = storage.load_settings();
         assert!(first.mcp.enabled && warning.is_none(), "a first run gets the recommended settings");

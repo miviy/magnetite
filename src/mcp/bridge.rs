@@ -770,6 +770,7 @@ mod tests {
         assert_eq!(fs::read_to_string(root.join(storage::SETTINGS_FILE)).unwrap(), "{ broken", "left for the window to repair");
         fs::remove_file(root.join(storage::SETTINGS_FILE)).unwrap();
         assert_eq!(may_serve(&root), Ok(()), "no settings yet: the recommended ones");
+        assert_eq!(may_serve(&root.join("new")), Ok(()), "nor a folder: the first call makes it");
         // The window set an unreadable file aside but stopped before saving
         // its replacement: still blocked, until it saves one.
         fs::write(root.join(storage::SETTINGS_FILE), "{ broken").unwrap();

@@ -30,26 +30,19 @@ pub(super) struct Setup {
     claude_code: String,
 }
 
-/// `magnetite mcp`, naming the folder unless a plain start opens the same
-/// one. A relative folder is always named in full: the assistant starts the
-/// server from its own working folder, where it would mean somewhere else.
-fn server_args(root: &Path, plain: &Path) -> Vec<String> {
-    let mut args = vec!["mcp".to_owned()];
-    if root.is_relative() || plain != root {
-        let root = std::path::absolute(root).unwrap_or_else(|_| root.to_path_buf());
-        args.push("--data-dir".into());
-        args.push(root.display().to_string());
-    }
-    args
+/// `magnetite mcp` for the data folder this window uses, named in full:
+/// the assistant starts the server from its own working folder and with its
+/// own environment, where a relative folder or `MAGNETITE_DIR` would mean
+/// somewhere else.
+fn server_args(root: &Path) -> Vec<String> {
+    let root = std::path::absolute(root).unwrap_or_else(|_| root.to_path_buf());
+    vec!["mcp".to_owned(), "--data-dir".to_owned(), root.display().to_string()]
 }
 
 impl Setup {
     pub(super) fn new(root: &Path) -> Self {
         let exe = std::env::current_exe().ok().map(|p| p.display().to_string());
-        // A plain `magnetite mcp` opens the folder a plain launch would; any
-        // other folder (from --data-dir or the environment) is named.
-        let plain = crate::storage::configured_data_dir().ok().flatten().unwrap_or_else(crate::storage::default_data_dir);
-        Self::with(exe, &server_args(root, &plain), cfg!(windows))
+        Self::with(exe, &server_args(root), cfg!(windows))
     }
 
     /// `windows`: the command line is for PowerShell, not a Unix shell.
@@ -214,7 +207,12 @@ fn connect(ui: &mut Ui, pal: &Palette, setup: &Setup) {
         ui.label(RichText::new("To remove").strong());
         code(ui, pal, "mcp.claude_code_remove", "claude mcp remove magnetite");
     });
-    super::note(ui, pal, "To block every assistant at once, turn off Allow assistants above.");
+    super::note(
+        ui,
+        pal,
+        "The setup names the data folder this window uses. If you switch folders (Settings > Advanced), set the assistant up again. \
+         To block every assistant at once, turn off Allow assistants above.",
+    );
 }
 
 fn client(ui: &mut Ui, name: &str, body: impl FnOnce(&mut Ui)) {
@@ -301,18 +299,14 @@ mod tests {
     }
 
     #[test]
-    fn the_folder_is_named_only_when_a_plain_start_would_open_another() {
+    fn the_window_s_folder_is_always_named_in_full() {
+        // Even the saved folder: the assistant's environment may name another.
         let plain = crate::storage::configured_data_dir().ok().flatten().unwrap_or_else(crate::storage::default_data_dir);
-        assert!(!Setup::new(&plain).claude_json.contains("--data-dir"));
-        let other = plain.join("elsewhere");
-        assert!(Setup::new(&other).claude_json.contains("--data-dir"));
-        // A folder given relative to where Magnetite started is named in full.
+        let whole = std::path::absolute(&plain).unwrap().display().to_string();
+        assert_eq!(super::server_args(&plain), ["mcp", "--data-dir", whole.as_str()]);
+        // A folder given relative to where Magnetite started, in full.
         let relative = Setup::new(Path::new("some/data"));
         let whole = std::env::current_dir().unwrap().join("some/data").display().to_string();
-        assert!(relative.claude_json.contains(&serde_json::Value::from(whole.clone()).to_string()), "{}", relative.claude_json);
-        // ...even when a plain start would open the same relative folder,
-        // since the assistant starts it from somewhere else.
-        assert_eq!(super::server_args(Path::new("some/data"), Path::new("some/data")), ["mcp", "--data-dir", whole.as_str()]);
-        assert_eq!(super::server_args(&plain, &plain), ["mcp"]);
+        assert!(relative.claude_json.contains(&serde_json::Value::from(whole).to_string()), "{}", relative.claude_json);
     }
 }
