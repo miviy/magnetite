@@ -116,8 +116,9 @@ Keep new UI consistent with these shared pieces instead of styling each view by 
   unhinted, so outlines scale linearly and a glyph's size at the trial's 1 px per em bounds it
   at every size. That keeps glyphs well inside egui's atlas at the window's text sizes; it is a
   bounded check of what egui panics on, not proof that any text renders. Settings keep
-  each file's stamp (size and mtime, its bold siblings' too) from the check, and a file is
-  loaded only while its stamp matches, also for the files actually read; otherwise the area
+  each file's stamp (size and mtime, its bold siblings' too) from the check, marking the
+  sibling its bold was drawn from; the child is told that file, and the window loads only it.
+  A file is loaded only while its stamp matches, also for the files actually read; otherwise the area
   falls back to its default and the file list offers **Check again**. While a choice can't be
   used, `MagnetiteApp` looks again every few seconds (waking a visible window for it), so a
   file on a drive that comes back is used again. The `fonts::tests::damaged_*` tests fuzz both checks. Font

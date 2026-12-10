@@ -36,11 +36,13 @@ fn main() -> eframe::Result {
     // `--data-dir <path>` overrides the data location for this run.
     let mut args = std::env::args_os().skip(1).peekable();
     let mut data_dir = None;
-    // `magnetite check-font <file>`: the window's font check (see fonts.rs).
+    // `magnetite check-font <file> [<bold file>]`: the window's font check
+    // (see fonts.rs).
     if args.peek().is_some_and(|a| a == fonts::CHECK_COMMAND) {
         args.next();
         let Some(path) = args.next() else { std::process::exit(2) };
-        std::process::exit(fonts::check_command(std::path::Path::new(&path)));
+        let bold = args.next();
+        std::process::exit(fonts::check_command(std::path::Path::new(&path), bold.as_deref().map(std::path::Path::new)));
     }
     // `magnetite mcp`: the MCP server an assistant starts (see mcp/mod.rs).
     let serve_mcp = args.peek().is_some_and(|a| a == "mcp");

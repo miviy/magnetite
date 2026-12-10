@@ -503,20 +503,42 @@ pub fn add_file(f: &mut FontSettings, path: &Path, stamp: String, area: Option<A
 
 /// Whether the font file at `path` is as it was when it passed the check.
 pub fn is_checked(f: &FontSettings, path: &str) -> bool {
-    f.checked.get(path).is_some_and(|s| stamp(Path::new(path)).as_ref() == Some(s))
+    f.checked.get(path).is_some_and(|record| stamp(Path::new(path)).is_some_and(|now| now == unmarked(record)))
 }
 
 /// The size and modification time of a font file and of the files beside it
-/// that could hold its bold, which is drawn from them. `None` if `path`
-/// isn't a file.
+/// that could hold its bold. `None` if `path` isn't a file.
 pub fn stamp(path: &Path) -> Option<String> {
+    stamp_with_siblings(path).map(|(stamp, _)| stamp)
+}
+
+/// [`stamp`], and the files beside it that it covers, in its order.
+fn stamp_with_siblings(path: &Path) -> Option<(String, Vec<PathBuf>)> {
     let one = |path: &Path| std::fs::metadata(path).ok().filter(std::fs::Metadata::is_file).and_then(|m| file_stamp(&m));
     let mut stamp = one(path)?;
-    for bold in bold_siblings(path) {
+    let siblings = bold_siblings(path);
+    for bold in &siblings {
         stamp.push(';');
-        stamp.push_str(&one(&bold)?);
+        stamp.push_str(&one(bold)?);
     }
-    Some(stamp)
+    Some((stamp, siblings))
+}
+
+/// What a check keeps: the file's [`stamp`], with the part of the file
+/// beside it that its bold was drawn from, if any, marked `*`.
+fn mark(stamp: &str, bold: Option<usize>) -> String {
+    stamp.split(';').enumerate().map(|(i, part)| if Some(i) == bold.map(|b| b + 1) { format!("*{part}") } else { part.to_owned() }).collect::<Vec<_>>().join(";")
+}
+
+/// The stamp in a check's record.
+fn unmarked(record: &str) -> String {
+    record.replace('*', "")
+}
+
+/// Which file beside it a check drew the bold from, by its place among
+/// the siblings in the stamp.
+fn marked_bold(record: &str) -> Option<usize> {
+    record.split(';').skip(1).position(|part| part.starts_with('*'))
 }
 
 /// One file's part of a stamp: its size and modification time, which may
@@ -529,14 +551,15 @@ fn file_stamp(meta: &std::fs::Metadata) -> Option<String> {
     Some(format!("{}:{modified}", meta.len()))
 }
 
-/// Whether the files a font was loaded from are the ones in `stamp`.
-fn loaded_as(loaded: &Loaded, stamp: &str) -> bool {
-    let mut parts = stamp.split(';');
-    let regular = parts.next();
-    let siblings: Vec<&str> = parts.collect();
-    match loaded.files.split_first() {
-        Some((first, bold)) => regular == Some(first.as_str()) && bold.iter().all(|b| siblings.contains(&b.as_str())),
-        None => false,
+/// Whether a font was loaded from the files its check drew: the regular
+/// file, and the bold beside it that the record marks, or none.
+fn loaded_as(loaded: &Loaded, record: &str) -> bool {
+    let regular = record.split(';').next();
+    let bold = record.split(';').skip(1).find_map(|part| part.strip_prefix('*'));
+    match loaded.files.as_slice() {
+        [first] => regular == Some(first.as_str()) && bold.is_none(),
+        [first, beside] => regular == Some(first.as_str()) && bold == Some(beside.as_str()),
+        _ => false,
     }
 }
 
@@ -672,11 +695,14 @@ fn load_choice(defs: &mut FontDefinitions, settings: &FontSettings, id: &str, mo
         Some(Choice::Preset(p)) => load_preset(p)?,
         Some(Choice::File(path)) => {
             let text = path.to_string_lossy();
-            let loaded = match (stamp(&path), settings.checked.get(text.as_ref())) {
-                // Only the files that passed the check, still unchanged.
-                (Some(now), Some(passed)) if now == *passed => {
-                    load_file(&path).and_then(|l| if loaded_as(&l, &now) { Ok(l) } else { Err(CHANGED.to_owned()) })
-                }
+            let loaded = match (stamp_with_siblings(&path), settings.checked.get(text.as_ref())) {
+                // Only the files that passed the check, still unchanged, and
+                // the bold the check drew.
+                (Some((now, siblings)), Some(record)) if now == unmarked(record) => marked_bold(record)
+                    .map(|k| siblings.get(k).ok_or_else(|| CHANGED.to_owned()))
+                    .transpose()
+                    .and_then(|bold| load_file(&path, bold.map(PathBuf::as_path)))
+                    .and_then(|l| if loaded_as(&l, record) { Ok(l) } else { Err(CHANGED.to_owned()) }),
                 (Some(_), Some(_)) => Err(CHANGED.to_owned()),
                 (Some(_), None) => Err(UNCHECKED.to_owned()),
                 // Missing, or not a file: reading says which.
@@ -757,15 +783,14 @@ fn load(regular: &Path, bold: Option<&Path>) -> Result<Loaded, String> {
     Ok(Loaded { regular, bold, files })
 }
 
-/// A font file the user added: like [`load`], and when the file holds no
-/// bold, a bold file beside it named the usual way.
-fn load_file(path: &Path) -> Result<Loaded, String> {
+/// A font file the user added: like [`load`], with its bold drawn from
+/// `bold`, a file beside it, if given.
+fn load_file(path: &Path, bold: Option<&Path>) -> Result<Loaded, String> {
     let mut loaded = load(path, None)?;
-    if loaded.bold.is_none() {
-        if let Some((bold, stamp)) = bold_siblings(path).iter().find_map(|p| bold_from(p)) {
-            loaded.bold = Some(bold);
-            loaded.files.push(stamp);
-        }
+    if let Some(bold) = bold {
+        let (face, stamp) = bold_from(bold).ok_or("the file beside it that holds its bold can't be read")?;
+        loaded.bold = Some(face);
+        loaded.files.push(stamp);
     }
     // Hinting runs the font's own programs, which can move outlines
     // differently at every size; unhinted outlines only scale, so a glyph's
@@ -774,6 +799,19 @@ fn load_file(path: &Path) -> Result<Loaded, String> {
         face.tweak.hinting = Some(false);
     }
     Ok(loaded)
+}
+
+/// A font file as a check draws it: with its own bold, or else from the
+/// first of `siblings` that holds one, whose index comes too.
+fn load_found(path: &Path, siblings: &[PathBuf]) -> Result<(Loaded, Option<usize>), String> {
+    let own = load_file(path, None)?;
+    if own.bold.is_some() {
+        return Ok((own, None));
+    }
+    match siblings.iter().position(|p| bold_from(p).is_some()) {
+        Some(k) => Ok((load_file(path, Some(&siblings[k]))?, Some(k))),
+        None => Ok((own, None)),
+    }
 }
 
 /// The boldest-looking face of a file that holds a bold, and the file's
@@ -1117,7 +1155,7 @@ impl Pick {
 /// changed.
 pub fn apply_check(f: &mut FontSettings, purpose: Purpose, checked: Checked) -> Result<bool, String> {
     let name = file_label(&checked.path.to_string_lossy());
-    if stamp(&checked.path).as_ref() != Some(&checked.stamp) {
+    if stamp(&checked.path) != Some(unmarked(&checked.stamp)) {
         return Err(format!("\u{201c}{name}\u{201d} changed while it was being checked. Check it again."));
     }
     match purpose {
@@ -1138,27 +1176,31 @@ pub fn apply_check(f: &mut FontSettings, purpose: Purpose, checked: Checked) -> 
 }
 
 /// Check the font file at `path`: it must load, and every character in it
-/// must draw at a sane size. Returns the stamp of the file that passed.
+/// must draw at a sane size. Returns the record of what passed: the stamp,
+/// marking the file beside it that bold was drawn from (see [`mark`]).
 pub fn check(path: &Path) -> Result<String, String> {
     let name = file_label(&path.to_string_lossy());
     let refuse = |e: String| format!("\u{201c}{name}\u{201d} can't be used as a font: {e}");
     if file_choice(path).is_none() {
         return Err("Magnetite can only keep a font file whose full path is plain text".into());
     }
-    let before = stamp(path).ok_or_else(|| refuse(read(path).err().unwrap_or_else(|| "a file beside it that could hold its bold can't be read".into())))?;
-    load_file(path).map_err(refuse)?;
-    trial(path).map_err(refuse)?;
-    // The file that passed must be the file that is kept.
+    let (before, siblings) = stamp_with_siblings(path)
+        .ok_or_else(|| refuse(read(path).err().unwrap_or_else(|| "a file beside it that could hold its bold can't be read".into())))?;
+    let (loaded, bold) = load_found(path, &siblings).map_err(refuse)?;
+    let bold_file = bold.map(|k| siblings[k].as_path());
+    trial(path, bold_file).map_err(refuse)?;
+    // The files that passed must be the files that are kept.
+    let record = mark(&before, bold);
     match stamp(path) {
-        Some(after) if after == before => Ok(before),
+        Some(after) if after == before && loaded_as(&loaded, &record) => Ok(record),
         _ => Err(refuse("it changed while it was being checked".into())),
     }
 }
 
-/// `magnetite check-font <file>`: the exit code and message that [`trial`]
-/// reads.
-pub fn check_command(path: &Path) -> i32 {
-    match trial_here(path) {
+/// `magnetite check-font <file> [<bold file>]`: the exit code and message
+/// that [`trial`] reads.
+pub fn check_command(path: &Path, bold: Option<&Path>) -> i32 {
+    match trial_here(path, bold) {
         Ok(()) => 0,
         Err(e) => {
             println!("{e}");
@@ -1171,14 +1213,14 @@ pub fn check_command(path: &Path) -> i32 {
 /// makes it panic: in the window that would be a crash, and with the font
 /// saved in Settings, a crash on every launch.
 #[cfg(not(test))]
-fn trial(path: &Path) -> Result<(), String> {
+fn trial(path: &Path, bold: Option<&Path>) -> Result<(), String> {
     use std::process::{Command, Stdio};
     use std::time::{Duration, Instant};
     /// How long the font check may take.
     const CHECK_SECONDS: u64 = 30;
     let exe = std::env::current_exe().map_err(|e| format!("the font check couldn't start ({e})"))?;
     let mut command = Command::new(exe);
-    command.arg(CHECK_COMMAND).arg(path).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null());
+    command.arg(CHECK_COMMAND).arg(path).args(bold).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null());
     crate::feeds::hide_console(&mut command);
     let mut child = command.spawn().map_err(|e| format!("the font check couldn't start ({e})"))?;
     let deadline = Instant::now() + Duration::from_secs(CHECK_SECONDS);
@@ -1208,16 +1250,16 @@ fn trial(path: &Path) -> Result<(), String> {
 /// In tests the test binary has no `check-font` command; the fonts tests
 /// use are safe to draw here.
 #[cfg(test)]
-fn trial(path: &Path) -> Result<(), String> {
-    trial_here(path)
+fn trial(path: &Path, bold: Option<&Path>) -> Result<(), String> {
+    trial_here(path, bold)
 }
 
 /// Draw every character of the font file at `path`, in its regular and
-/// bold faces as the window would use them, and refuse glyphs far larger
-/// than letters. Run in a process of its own: a font that makes egui panic
-/// ends that process, not the window.
-fn trial_here(path: &Path) -> Result<(), String> {
-    let loaded = load_file(path)?;
+/// bold faces as the window would use them (bold from `bold`, if given),
+/// and refuse glyphs far larger than letters. Run in a process of its own:
+/// a font that makes egui panic ends that process, not the window.
+fn trial_here(path: &Path, bold: Option<&Path>) -> Result<(), String> {
+    let loaded = load_file(path, bold)?;
     draw_all(std::iter::once(loaded.regular).chain(loaded.bold))
 }
 
@@ -1427,8 +1469,9 @@ mod tests {
         if !Path::new(DEJAVU).is_file() {
             return;
         }
-        let loaded = load_file(Path::new(DEJAVU)).unwrap();
-        assert!(loaded.bold.is_some(), "DejaVuSans-Bold.ttf is beside it");
+        let siblings = bold_siblings(Path::new(DEJAVU));
+        let (loaded, beside) = load_found(Path::new(DEJAVU), &siblings).unwrap();
+        assert!(loaded.bold.is_some() && beside.is_some(), "DejaVuSans-Bold.ttf is beside it");
         assert_eq!(loaded.regular.index, 0);
         assert!(loaded.regular.tweak.coords.as_ref().is_empty(), "a static font has no axes");
         assert!(bold_siblings(Path::new(DEJAVU)).iter().any(|p| p.ends_with("DejaVuSans-Bold.ttf")));
@@ -1436,7 +1479,7 @@ mod tests {
         let dir = temp("alone");
         let copy = dir.join("Lonely.ttf");
         std::fs::copy(DEJAVU, &copy).unwrap();
-        let loaded = load_file(&copy).unwrap();
+        let loaded = load_found(&copy, &bold_siblings(&copy)).unwrap().0;
         assert!(loaded.bold.is_none(), "no bold beside the copy, so bold text uses the regular face");
         let mut settings = FontSettings::default();
         add_file(&mut settings, &copy, check(&copy).unwrap(), Some(Area::Interface)).unwrap();
@@ -1481,7 +1524,7 @@ mod tests {
         if !Path::new(INTER).is_file() {
             return;
         }
-        let loaded = load_file(Path::new(INTER)).unwrap();
+        let loaded = load_found(Path::new(INTER), &bold_siblings(Path::new(INTER))).unwrap().0;
         assert!(loaded.bold.is_some(), "Inter-Bold.otf is beside it");
     }
 
@@ -1666,18 +1709,51 @@ mod tests {
     }
 
     #[test]
-    fn a_font_is_loaded_only_from_the_files_its_stamp_names() {
+    fn a_font_is_loaded_only_from_the_files_its_check_drew() {
         let dir = temp("loaded-as");
         let path = dir.join("Pair-Regular.ttf");
         std::fs::write(&path, builtin("Hack")).unwrap();
-        std::fs::write(dir.join("Pair-Bold.ttf"), builtin("Hack")).unwrap();
-        let now = stamp(&path).unwrap();
-        let loaded = load_file(&path).unwrap();
-        assert_eq!(loaded.files.len(), 2, "the regular and the bold beside it");
-        assert!(loaded_as(&loaded, &now));
-        let (regular, sibling) = now.split_once(';').unwrap();
-        assert!(!loaded_as(&loaded, &format!("1:1;{sibling}")), "another regular file");
-        assert!(!loaded_as(&loaded, &format!("{regular};1:1")), "another bold file");
+        let first = dir.join("Pair-Bold.ttf");
+        let second = dir.join("Pair-Regular-Bold.ttf");
+        std::fs::write(&first, builtin("Hack")).unwrap();
+        std::fs::write(&second, builtin("Ubuntu-Light")).unwrap();
+        assert_eq!(bold_siblings(&path), [first.clone(), second.clone()]);
+
+        // The check draws the first bold beside it, and says so.
+        let record = check(&path).unwrap();
+        assert_eq!(marked_bold(&record), Some(0), "{record}");
+        assert_eq!(unmarked(&record), stamp(&path).unwrap());
+        let drawn = load_file(&path, Some(&first)).unwrap();
+        assert!(loaded_as(&drawn, &record));
+        // Not the regular face alone, nor another bold, though it is beside it too.
+        assert!(!loaded_as(&load_file(&path, None).unwrap(), &record), "without the bold it drew");
+        assert!(!loaded_as(&load_file(&path, Some(&second)).unwrap(), &record), "a bold it didn't draw");
+        let (regular, rest) = record.split_once(';').unwrap();
+        assert!(!loaded_as(&drawn, &format!("1:1;{rest}")), "another regular file");
+        assert!(!loaded_as(&drawn, &format!("{regular};*1:1;{}", rest.split_once(';').unwrap().1)), "another bold file");
+
+        let mut settings = FontSettings::default();
+        add_file(&mut settings, &path, record, Some(Area::Interface)).unwrap();
+        let built = definitions(&settings);
+        assert!(built.problems.is_empty(), "{:?}", built.problems);
+        assert!(built.defs.font_data.keys().any(|k| k.ends_with(":bold")), "with the bold beside it");
+        assert!(is_checked(&settings, &path.to_string_lossy()));
+
+        // When the first isn't a font, the check draws the second, and
+        // only the second is used.
+        std::fs::write(&first, b"not a font").unwrap();
+        assert!(!is_checked(&settings, &path.to_string_lossy()));
+        let record = check(&path).unwrap();
+        assert_eq!(marked_bold(&record), Some(1), "{record}");
+        add_file(&mut settings, &path, record, None).unwrap();
+        assert!(definitions(&settings).problems.is_empty());
+
+        // The bold it drew is gone: the file needs a new check, even though
+        // another bold is still beside it.
+        std::fs::remove_file(&second).unwrap();
+        let built = definitions(&settings);
+        assert!(built.problems.len() == 1 && built.problems[0].contains(CHANGED), "{:?}", built.problems);
+        egui_accepts(built.defs);
         std::fs::remove_dir_all(dir).unwrap();
     }
 
@@ -1732,9 +1808,9 @@ mod tests {
         std::fs::write(&path, &huge).unwrap();
         let refused = check(&path).unwrap_err();
         assert!(refused.contains("far larger than letters"), "{refused}");
-        assert_eq!(check_command(&path), 3);
+        assert_eq!(check_command(&path, None), 3);
         std::fs::write(&path, builtin("Hack")).unwrap();
-        assert_eq!(check_command(&path), 0);
+        assert_eq!(check_command(&path, None), 0);
         std::fs::remove_dir_all(dir).unwrap();
     }
 
