@@ -248,8 +248,9 @@ frame, which starts what was asked and takes in results. Nothing touches the net
   release. The file streams through `copy_verified` (64 KB buffer, exact size, prehashed Ed25519
   or SLH-DSA via `minisign-verify`'s stream verifier) into a staging folder beside the app
   (`.magnetite-update-<pid>-<n>`, private to the user: 0700 on Unix, a protected user-only access
-  list on Windows via `notes::print::new_private_dir`; it holds a `.magnetite-stage` marker, and
-  only marked folders with that exact name are ever swept). On Windows the installed program then
+  list on Windows via `notes::print::new_private_dir`; it holds a `.magnetite-stage` marker naming the
+  program it updates; only marked folders with that exact name are swept, and only while the
+  program they name is in place). On Windows the installed program then
   gets the old program's access list back (`copy_access`), so others who ran it still can. Only a file that passed is unpacked (macOS:
   `/usr/bin/tar`), its program must print `magnetite <version>` for `--version` (time-limited,
   output read on the side), then one rename puts it in place (`renamex_np(RENAME_SWAP)` on macOS,
@@ -259,7 +260,7 @@ frame, which starts what was asked and takes in results. Nothing touches the net
   since the download began (another window's update), and records the restart. An error at any
   step leaves the installed copy alone and removes the staging folder, except when the previous
   version couldn't be put back: that folder loses its marker, is kept, and the message names it
-  (and no sweep runs while nothing is at the install path, in case removing the marker failed).
+  (if removing the marker fails, the sweep still skips it while its program is missing).
 * **Restart:** `Event::Installed` sends `ViewportCommand::Close`, so `guard_close` saves as for
   any quit (a failed save keeps the window, and the page offers Restart now). After
   `run_native` returns, `main` drops the data folder lock and `restart_if_installed` (via

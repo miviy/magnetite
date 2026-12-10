@@ -20,6 +20,7 @@
 
 use std::ffi::{OsStr, OsString};
 use std::fs::{self, File};
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -30,9 +31,11 @@ use super::{Version, FINISH_FLAG};
 
 /// Staging folders are named `.magnetite-update-<pid>-<n>`.
 pub(super) const STAGE_PREFIX: &str = ".magnetite-update-";
-/// A file in every staging folder this updater made. Cleanup removes only
-/// folders that have it, and it is taken out of one that holds the only
-/// copy of the previous version.
+/// A file in every staging folder this updater made, naming the program
+/// (or app) beside it that the folder updates. Cleanup removes only folders
+/// that have it, and only while what it names is in place: a folder whose
+/// swap failed halfway may hold the only copy. The marker is also taken
+/// out of such a folder.
 const MARKER: &str = ".magnetite-stage";
 /// Staging folders older than this, left by a crash, are removed by the next update.
 const STALE: Duration = Duration::from_secs(60 * 60);
@@ -135,13 +138,7 @@ impl Target {
     /// A new, private staging folder beside the target.
     pub(super) fn stage(&self) -> Result<Stage, String> {
         let folder = self.folder()?;
-        // After a swap that failed halfway, a staging folder can hold the
-        // only copy of the previous version while nothing is at `path`.
-        // Its marker is removed then, but that can fail too: sweep only
-        // while the installed copy is in place.
-        if fs::symlink_metadata(&self.path).is_ok() {
-            remove_stale_stages(folder);
-        }
+        remove_stale_stages(folder);
         let unwritable = |e: std::io::Error| {
             if matches!(e.kind(), std::io::ErrorKind::PermissionDenied | std::io::ErrorKind::ReadOnlyFilesystem) {
                 format!(
@@ -158,7 +155,8 @@ impl Target {
             match crate::notes::print::new_private_dir(&dir) {
                 Ok(()) => {
                     let stage = Stage { dir, keep: false };
-                    File::create_new(stage.dir.join(MARKER)).map_err(unwritable)?;
+                    let name = self.path.file_name().unwrap_or_default().to_string_lossy();
+                    File::create_new(stage.dir.join(MARKER)).and_then(|mut f| f.write_all(name.as_bytes())).map_err(unwritable)?;
                     return Ok(stage);
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
@@ -341,7 +339,7 @@ impl Stage {
 
     /// Keep this folder from every cleanup: it holds the only copy of the
     /// previous version. If the marker can't be removed, the sweep still
-    /// passes it by while nothing is installed (`Target::stage`).
+    /// passes it by while what it names is missing (`remove_stale_stages`).
     #[cfg(any(target_os = "macos", windows))]
     fn keep_for_recovery(&mut self) {
         self.keep = true;
@@ -438,12 +436,27 @@ fn is_stage(dir: &Path) -> bool {
         && fs::symlink_metadata(dir.join(MARKER)).is_ok_and(|m| m.is_file())
 }
 
-/// Remove staging folders a crash or a failed cleanup left behind.
+/// What the staging folder `dir` updates, as its marker names it: a
+/// program or app in the same folder.
+fn stage_target(dir: &Path) -> Option<PathBuf> {
+    use std::io::Read;
+    let mut name = String::new();
+    File::open(dir.join(MARKER)).ok()?.take(1024).read_to_string(&mut name).ok()?;
+    let plain = Path::new(&name).file_name().is_some_and(|n| n == OsStr::new(&name));
+    plain.then(|| dir.parent().map(|p| p.join(&name))).flatten()
+}
+
+/// Remove staging folders a crash or a failed cleanup left behind, for
+/// whichever program beside them they belong to, while it is in place.
 fn remove_stale_stages(folder: &Path) {
     let Ok(entries) = fs::read_dir(folder) else { return };
     for entry in entries.flatten() {
         let path = entry.path();
         if !is_stage(&path) {
+            continue;
+        }
+        // Nothing where the update went: the previous copy may be in here.
+        if stage_target(&path).is_none_or(|t| fs::symlink_metadata(t).is_err()) {
             continue;
         }
         let old = fs::symlink_metadata(&path).ok().and_then(|m| m.modified().ok()).and_then(|m| m.elapsed().ok()).is_some_and(|age| age > STALE);
@@ -644,11 +657,12 @@ mod tests {
     #[test]
     fn only_old_staging_folders_this_updater_made_are_swept() {
         let dir = Temp::new("sweep");
+        fs::write(dir.join("magnetite"), "installed").unwrap();
         let made = |name: &str, marked: bool| {
             let path = dir.join(name);
             fs::create_dir(&path).unwrap();
             if marked {
-                fs::write(path.join(MARKER), "").unwrap();
+                fs::write(path.join(MARKER), "magnetite").unwrap();
             }
             path
         };
@@ -688,20 +702,30 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn nothing_is_swept_while_the_installed_copy_is_missing() {
+    fn no_update_sweeps_a_folder_whose_program_is_missing() {
         let dir = Temp::new("stranded");
-        // A failed swap's folder whose marker couldn't be removed.
-        let stranded = dir.join(format!("{STAGE_PREFIX}5-5"));
-        fs::create_dir(&stranded).unwrap();
-        fs::write(stranded.join(MARKER), "").unwrap();
-        fs::write(stranded.join("previous.exe"), "the only copy").unwrap();
-        File::open(&stranded).unwrap().set_modified(SystemTime::now() - 2 * STALE).unwrap();
-        let target = Target::at(dir.join("magnetite"));
-        drop(target.stage().unwrap());
-        assert!(stranded.join("previous.exe").exists());
-        // Once a copy is back in place, the old folder goes.
+        let aged = |name: &str, marker: &str| {
+            let path = dir.join(name);
+            fs::create_dir(&path).unwrap();
+            fs::write(path.join(MARKER), marker).unwrap();
+            fs::write(path.join("previous"), "a copy").unwrap();
+            File::open(&path).unwrap().set_modified(SystemTime::now() - 2 * STALE).unwrap();
+            path
+        };
+        // A failed swap of "magnetite" whose marker couldn't be removed,
+        // beside a second copy, "magnetite-beta", that updates too.
+        let stranded = aged(&format!("{STAGE_PREFIX}5-5"), "magnetite");
+        let leftover = aged(&format!("{STAGE_PREFIX}6-6"), "magnetite-beta");
+        let odd = aged(&format!("{STAGE_PREFIX}7-7"), "../magnetite-beta");
+        fs::write(dir.join("magnetite-beta"), "installed").unwrap();
+        let beta = Target::at(dir.join("magnetite-beta"));
+        drop(beta.stage().unwrap());
+        assert!(stranded.join("previous").exists(), "the only copy of the other program stays");
+        assert!(!leftover.exists(), "the second copy's own leftover goes");
+        assert!(odd.exists(), "a marker naming anything but a file beside it is left alone");
+        // Once a copy is back in place, its old folder goes too.
         fs::write(dir.join("magnetite"), "put back").unwrap();
-        drop(target.stage().unwrap());
+        drop(beta.stage().unwrap());
         assert!(!stranded.exists());
     }
 
