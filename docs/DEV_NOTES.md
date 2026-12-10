@@ -459,6 +459,41 @@ decoding, textures) and `view` (layout and drawing in the editor and reading vie
   (`editor/suggest.rs`) and to show links in red where `LinkIndex::broken` is true. The layout
   cache includes the index generation in its key, so the red marks follow renames.
 
+## Note graph and Back/Forward
+
+* `notes/graph.rs` is the model, with no UI. `Graph::build` takes the scanned entries and
+  `LinkIndex::note_edges()` (it never reads a file) and a `Filter`: nearby (within `depth` links
+  of the focus), one notebook, or everything, optionally without unlinked notes or non-Markdown
+  documents. `Layout` is a force simulation (link springs, Barnes–Hut repulsion, weak gravity)
+  that is seeded, so the same graph lays out the same way. It cools on its own and stops below
+  `ALPHA_MIN`; the page steps it a few ticks a frame within a 5 ms budget and asks for repaints
+  only while it moves, a drag holds a note, or the view glides.
+* `notes/ui/graph.rs` is the page (`GraphView` inside `NotesUi`). It replaces the note page in
+  `central` while `shown`. It is rebuilt when the link generation, the scan or the filter changes,
+  keeping each note where it was by path (`known`), except that Nearby around a new note starts
+  afresh so that note is in the middle. Notes rescans every few seconds, so a rebuild with the
+  same notes and links (`Graph::shape`) only swaps the graph in: a drag, an open menu and the
+  clickable names stay as they are. A drag that ends out of sight (the page was left with the
+  button down) still lets go of the note, or the layout would never stop. Names are placed in order (the note under the pointer and the
+  current match, then the focus and the open note, then notes lit by the hover or the search,
+  then the rest by degree) and tried below, above and beside the dot; one that fits nowhere is
+  left out.
+* `NotesUi::note_opened` hides the graph; `AppState::open_note` calls it, so opening a note from
+  anywhere leaves the graph. `st.notes_ui.request_graph` (shortcut, palette) shows it.
+* `notes/ui/trail.rs` is Back/Forward. `trail::observe` runs once a frame in `tick` and notices
+  where Notes is (home, a note, or the graph and what it shows), so a new way of opening a note
+  needs nothing extra: don't push places by hand. `path_changed` calls `Trail::follow` and
+  `graph::follow` after a rename or move; places that no longer exist are skipped.
+  `st.notes_ui.request_nav.push(back)` goes back or forward (shortcuts, mouse side buttons;
+  every press counts, in order). It and `request_graph` are carried out in `leave`, after the
+  note page is drawn and once `editor::settled`, so text typed just before the key is in the
+  note that is saved and left (input queued behind commands is written a command a frame and
+  waited for while it goes down; if it stops, Notes stays and says so rather than drop it. An
+  input method composition is waited for a few frames). Going saves the open note
+  first (and names it) and stays if it can't be saved; a note that can't be opened is passed over.
+* `Action::GoBack`/`GoForward` are only taken while Notes is showing, so Alt+Left keeps its usual
+  meaning elsewhere.
+
 ## Other contracts added
 
 * `st.editor.focused` (EditorState): set by the editor each frame; app.rs leaves Cmd+K to the

@@ -510,12 +510,15 @@ impl AppState {
     pub fn open_note(&mut self, rel: &str) -> bool {
         if self.open_note.as_ref().is_some_and(|n| n.rel == rel) {
             self.section = Section::Notes;
+            self.notes_ui.note_opened();
             return true;
         }
         if !self.save_open_note() { return false; }
         match self.notes.open(rel) {
             Ok(n) => {
                 self.open_note = Some(n);
+                // It shows instead of the graph.
+                self.notes_ui.note_opened();
                 crate::notes::ui::check_auto_name(self);
                 self.editor.on_note_opened();
                 self.section = Section::Notes;

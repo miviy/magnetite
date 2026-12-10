@@ -144,17 +144,20 @@ pub enum NoteNav {
     Home,
     /// Today's daily note.
     Daily,
+    /// The note graph.
+    Graph,
     Notebooks,
     Trash,
 }
 
 impl LayoutItem for NoteNav {
-    const ALL: &'static [Self] = &[NoteNav::Home, NoteNav::Daily, NoteNav::Notebooks, NoteNav::Trash];
+    const ALL: &'static [Self] = &[NoteNav::Home, NoteNav::Daily, NoteNav::Graph, NoteNav::Notebooks, NoteNav::Trash];
 
     fn id(self) -> &'static str {
         match self {
             NoteNav::Home => "home",
             NoteNav::Daily => "daily",
+            NoteNav::Graph => "graph",
             NoteNav::Notebooks => "notebooks",
             NoteNav::Trash => "trash",
         }
@@ -164,13 +167,14 @@ impl LayoutItem for NoteNav {
         match self {
             NoteNav::Home => "All notes",
             NoteNav::Daily => "Today's note",
+            NoteNav::Graph => "Graph",
             NoteNav::Notebooks => "Notebooks",
             NoteNav::Trash => "Trash",
         }
     }
 
     fn shown_by_default(self) -> bool {
-        matches!(self, NoteNav::Notebooks | NoteNav::Trash)
+        matches!(self, NoteNav::Graph | NoteNav::Notebooks | NoteNav::Trash)
     }
 }
 
@@ -179,6 +183,7 @@ impl NoteNav {
         match self {
             NoteNav::Home => Icon::Home,
             NoteNav::Daily => Icon::Calendar,
+            NoteNav::Graph => Icon::Graph,
             NoteNav::Notebooks => Icon::Notebook,
             NoteNav::Trash => Icon::Trash,
         }
@@ -387,11 +392,12 @@ mod tests {
         };
         assert_eq!(
             saved.items::<NoteNav>(),
-            [(NoteNav::Trash, false), (NoteNav::Notebooks, true), (NoteNav::Home, false), (NoteNav::Daily, false)]
+            [(NoteNav::Trash, false), (NoteNav::Notebooks, true), (NoteNav::Home, false), (NoteNav::Daily, false), (NoteNav::Graph, true)]
         );
-        assert_eq!(saved.shown::<NoteNav>(), [NoteNav::Notebooks]);
+        // An item added later shows at the end of a saved layout.
+        assert_eq!(saved.shown::<NoteNav>(), [NoteNav::Notebooks, NoteNav::Graph]);
         let defaults = SidebarLayout::default();
-        assert_eq!(defaults.shown::<NoteNav>(), [NoteNav::Notebooks, NoteNav::Trash]);
+        assert_eq!(defaults.shown::<NoteNav>(), [NoteNav::Graph, NoteNav::Notebooks, NoteNav::Trash]);
         assert_eq!(defaults.items::<TaskNav>().len(), TaskNav::ALL.len());
     }
 

@@ -2,6 +2,7 @@
 //! editor and UI.
 pub mod editor;
 pub mod format;
+pub mod graph;
 pub mod history;
 pub mod images;
 mod latex;

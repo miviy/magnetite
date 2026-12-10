@@ -398,6 +398,7 @@ enum Cmd {
     SaveNow,
     GoTasks,
     GoNotes,
+    Graph,
     ReloadNotes,
     NoteHistory,
     PrintNote,
@@ -766,6 +767,7 @@ fn commands(st: &AppState) -> Vec<CmdInfo> {
     push(Cmd::FocusMode, fm.into(), "zen distraction free hide sidebar toggle", "\u{2728}", none(), keys(Shortcut::FocusMode));
     push(Cmd::GoTasks, "Go to Tasks".into(), "section todos switch", "\u{2714}", none(), keys(Shortcut::GoToTasks));
     push(Cmd::GoNotes, "Go to Notes".into(), "section notebooks markdown switch", "\u{1f4dd}", none(), keys(Shortcut::GoToNotes));
+    push(Cmd::Graph, "Show note graph".into(), "map links connections backlinks network web mind brain", "\u{1f578}", none(), keys(Shortcut::Graph));
     push(Cmd::GoCalendar, "Go to Calendar".into(), "section schedule week month day agenda switch", "\u{1f4c5}", none(), keys(Shortcut::GoToCalendar));
     push(Cmd::NewEvent, "New event".into(), "add create class appointment meeting lecture calendar", "+", none(), keys(Shortcut::NewEvent));
     push(Cmd::ImportCalendar, "Import calendar file\u{2026}".into(), "ics ical open load google outlook apple", "\u{2b07}", none(), none());
@@ -793,7 +795,7 @@ fn cmd_available(st: &AppState, c: Cmd) -> bool {
     let notes = st.settings.notes_section;
     match c {
         Cmd::Go(_) | Cmd::View(_) | Cmd::NewTask | Cmd::NewList | Cmd::NewFolder | Cmd::ToggleCompleted | Cmd::Sort(_) | Cmd::GoTasks => tasks,
-        Cmd::NewNote | Cmd::GoNotes | Cmd::ReloadNotes | Cmd::NoteHistory | Cmd::PrintNote => notes,
+        Cmd::NewNote | Cmd::GoNotes | Cmd::Graph | Cmd::ReloadNotes | Cmd::NoteHistory | Cmd::PrintNote => notes,
         Cmd::GoCalendar | Cmd::NewEvent | Cmd::ImportCalendar | Cmd::SubscribeCalendar | Cmd::ExportCalendar => st.settings.calendar_section,
         _ => true,
     }
@@ -1181,6 +1183,7 @@ fn painted_icon(glyph: &str) -> Option<crate::icons::Icon> {
         "\u{1f503}" => I::Text,
         "\u{2728}" => I::Outline,
         "\u{25b6}" | "\u{23f8}" | "\u{23ed}" | "\u{23f9}" => I::Timer,
+        "\u{1f578}" => I::Graph,
         _ => return None,
     })
 }
@@ -1361,6 +1364,10 @@ fn run_command(st: &mut AppState, c: Cmd) {
         }
         Cmd::GoTasks => st.section = Section::Tasks,
         Cmd::GoNotes => st.section = Section::Notes,
+        Cmd::Graph => {
+            st.section = Section::Notes;
+            st.notes_ui.request_graph = true;
+        }
         Cmd::GoCalendar => st.section = Section::Calendar,
         Cmd::NewEvent => {
             st.section = Section::Calendar;
