@@ -155,6 +155,15 @@ impl NotesUi {
     }
 }
 
+#[cfg(test)]
+impl NotesUi {
+    /// Whether the graph is still moving (and asking for frames).
+    pub(crate) fn graph_moving(&self) -> bool {
+        let view = &self.graph;
+        view.layout.running() || view.goal.is_some() || view.drag.is_some()
+    }
+}
+
 /// Show the graph around the open note (or of every note, with none open).
 pub(super) fn show(st: &mut AppState) {
     commit_title(st);
@@ -250,18 +259,19 @@ fn install(view: &mut GraphView, graph: Graph, refocus: bool, afresh: bool, entr
     view.keys = graph.nodes.iter().map(|n| fold(&n.label)).collect();
     view.label_size = vec![None; graph.nodes.len()];
     view.found_for = None;
-    view.drag = None;
-    view.menu = None;
-    view.drawn.clear();
     let shape = graph.shape();
     let same = shape == view.shape && !refocus;
     view.shape = shape;
     if same {
-        // The same notes and links (a rescan, or a note's size changed):
-        // nothing moves.
+        // The same notes and links (Notes rescans every few seconds):
+        // nothing moves, a note being dragged stays in hand, an open menu
+        // keeps its note and the names can still be clicked where they are.
         view.graph = graph;
         return;
     }
+    view.drawn.clear();
+    view.drag = None;
+    view.menu = None;
     let nowhere = HashMap::new();
     let known = if afresh { &nowhere } else { &view.known };
     let fresh = graph.nodes.iter().filter(|n| !known.contains_key(&n.rel)).count();
@@ -407,7 +417,9 @@ fn find_field(ui: &mut egui::Ui, st: &mut AppState, pal: &Palette, actions: &mut
     refresh_matches(st);
     let view = &mut st.notes_ui.graph;
     let w = (ui.available_width() - 90.0).clamp(110.0, 210.0);
-    let r = crate::widgets::search_field(ui, &mut view.query, "Find a note", w);
+    // The choices before it change with the view, so its id is fixed.
+    let id = Some(egui::Id::new("graph_find"));
+    let r = crate::widgets::search_field_as(ui, id, &mut view.query, "Find a note", w);
     if r.changed() {
         view.found_for = None;
         view.current = 0;
@@ -664,7 +676,10 @@ fn canvas(ui: &mut egui::Ui, st: &mut AppState, pal: &Palette, actions: &mut Vec
             None => {}
         }
     }
-    if resp.drag_stopped() {
+    // Also when the drag ended out of sight (the page was left with the
+    // button down, or the release was lost): a note held for good would
+    // keep the layout running.
+    if resp.drag_stopped() || (view.drag.is_some() && !resp.dragged()) {
         if let Some(Drag::Node(_)) = view.drag {
             view.layout.release();
             ctx.request_repaint();

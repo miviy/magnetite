@@ -655,12 +655,20 @@ pub fn segmented<T: Copy + PartialEq>(ui: &mut egui::Ui, value: &mut T, options:
 
 /// A single-line search or filter field with a magnifier inside it.
 pub fn search_field(ui: &mut egui::Ui, text: &mut String, hint: &str, width: f32) -> egui::Response {
-    let resp = ui.add(
-        egui::TextEdit::singleline(text)
-            .hint_text(hint)
-            .desired_width(width)
-            .margin(egui::Margin { left: 26, right: 6, top: 4, bottom: 4 }),
-    );
+    search_field_as(ui, None, text, hint, width)
+}
+
+/// [`search_field`] with a fixed `id`, for a field whose place in its row
+/// changes with what is drawn before it: it keeps the keyboard focus.
+pub fn search_field_as(ui: &mut egui::Ui, id: Option<egui::Id>, text: &mut String, hint: &str, width: f32) -> egui::Response {
+    let mut edit = egui::TextEdit::singleline(text)
+        .hint_text(hint)
+        .desired_width(width)
+        .margin(egui::Margin { left: 26, right: 6, top: 4, bottom: 4 });
+    if let Some(id) = id {
+        edit = edit.id(id);
+    }
+    let resp = ui.add(edit);
     let color = ui.visuals().weak_text_color();
     let c = egui::pos2(resp.rect.left() + 14.0, resp.rect.center().y);
     crate::icons::paint_sized(ui.painter(), c, crate::icons::Icon::Find, color, 12.0);

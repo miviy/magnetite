@@ -448,7 +448,10 @@ decoding, textures) and `view` (layout and drawing in the editor and reading vie
 * `notes/ui/graph.rs` is the page (`GraphView` inside `NotesUi`). It replaces the note page in
   `central` while `shown`. It is rebuilt when the link generation, the scan or the filter changes,
   keeping each note where it was by path (`known`), except that Nearby around a new note starts
-  afresh so that note is in the middle. Names are placed in order (the note under the pointer and the
+  afresh so that note is in the middle. Notes rescans every few seconds, so a rebuild with the
+  same notes and links (`Graph::shape`) only swaps the graph in: a drag, an open menu and the
+  clickable names stay as they are. A drag that ends out of sight (the page was left with the
+  button down) still lets go of the note, or the layout would never stop. Names are placed in order (the note under the pointer and the
   current match, then the focus and the open note, then notes lit by the hover or the search,
   then the rest by degree) and tried below, above and beside the dot; one that fits nowhere is
   left out.

@@ -293,8 +293,9 @@ pub(crate) struct Layout {
     alpha_target: f32,
     /// The note being dragged and where the pointer holds it.
     held: Option<(usize, Pos2)>,
-    /// The note kept in the middle (the focus of "Nearby").
-    anchor: Option<usize>,
+    /// The note kept in place (the focus of "Nearby"), and where: the
+    /// middle, until it is dragged somewhere else.
+    anchor: Option<(usize, Pos2)>,
     cells: Vec<Cell>,
     next: Vec<u32>,
     stack: Vec<u32>,
@@ -360,7 +361,7 @@ impl Layout {
                 (1.0 / da.min(db), da / (da + db))
             })
             .collect();
-        let anchor = graph.focus.map(|f| f as usize);
+        let anchor = graph.focus.map(|f| (f as usize, Pos2::ZERO));
         Self {
             vel: vec![Vec2::ZERO; n],
             pos,
@@ -408,6 +409,10 @@ impl Layout {
         if let Some((i, at)) = self.held.take() {
             self.pos[i] = at;
             self.vel[i] = Vec2::ZERO;
+            // The focus stays where it was put rather than jump back.
+            if let Some(anchor) = self.anchor.as_mut().filter(|(a, _)| *a == i) {
+                anchor.1 = at;
+            }
         }
         self.alpha_target = 0.0;
     }
@@ -461,11 +466,9 @@ impl Layout {
             *v *= VELOCITY_DECAY;
             *p += *v;
         }
-        let pinned = match self.held {
-            Some((i, at)) => Some((i, at)),
-            None => self.anchor.map(|a| (a, Pos2::ZERO)),
-        };
-        if let Some((i, at)) = pinned {
+        // The focus stays put while another note is dragged, so the rest
+        // doesn't drift after it (and jump back when it is let go).
+        for (i, at) in self.anchor.into_iter().chain(self.held) {
             self.pos[i] = at;
             self.vel[i] = Vec2::ZERO;
         }
@@ -762,14 +765,26 @@ mod tests {
         let focus = layout.pos[g.focus.unwrap() as usize];
         assert_eq!(focus, Pos2::ZERO);
 
+        let focus = g.focus.unwrap() as usize;
+        let other = (focus + 1) % g.nodes.len();
         let at = Pos2::new(400.0, -300.0);
-        layout.hold(0, at);
+        layout.hold(other, at);
         layout.run(50);
         assert!(layout.running(), "keeps moving while held");
-        assert_eq!(layout.pos[0], at);
+        assert_eq!(layout.pos[other], at);
+        assert_eq!(layout.pos[focus], Pos2::ZERO, "the focus doesn't follow");
         layout.release();
         layout.run(1000);
         assert!(!layout.running());
+        assert_eq!(layout.pos[focus], Pos2::ZERO);
+
+        // The focus itself stays where it is dropped.
+        let there = Pos2::new(-120.0, 80.0);
+        layout.hold(focus, there);
+        layout.run(20);
+        layout.release();
+        layout.run(1000);
+        assert_eq!(layout.pos[focus], there);
     }
 
     #[test]

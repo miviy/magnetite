@@ -1714,6 +1714,25 @@ mod entry_tests {
             self.last.as_ref().map_or(0, |out| out.shapes.iter().map(|c| find(&c.shape, text)).sum())
         }
 
+        /// Where `name` was drawn furthest right last frame: in the graph,
+        /// which is drawn right of the sidebar's copy of the name.
+        fn graph_label(&self, name: &str) -> Pos2 {
+            fn find(shape: &egui::epaint::Shape, name: &str, found: &mut Vec<Pos2>) {
+                match shape {
+                    egui::epaint::Shape::Text(t) if t.galley.text() == name => {
+                        found.push(t.galley.rect.translate(t.pos.to_vec2()).center())
+                    }
+                    egui::epaint::Shape::Vec(shapes) => shapes.iter().for_each(|s| find(s, name, found)),
+                    _ => {}
+                }
+            }
+            let mut found = Vec::new();
+            if let Some(out) = self.last.as_ref() {
+                out.shapes.iter().for_each(|c| find(&c.shape, name, &mut found));
+            }
+            *found.iter().max_by(|a, b| a.x.total_cmp(&b.x)).unwrap_or_else(|| panic!("{name} is not drawn"))
+        }
+
         /// Quit the way the window does: save everything.
         fn quit(mut self) {
             self.app.on_exit(None);
@@ -2239,22 +2258,6 @@ mod entry_tests {
             w.frame(vec![]);
         }
         assert!(w.shows("4 notes, 4 links"), "the note, what it links to and what links to it");
-        // Names in the graph are drawn after the sidebar's.
-        let in_graph = |w: &Window, name: &str| {
-            let out = w.last.as_ref().unwrap();
-            fn find(shape: &egui::epaint::Shape, name: &str, found: &mut Vec<Pos2>) {
-                match shape {
-                    egui::epaint::Shape::Text(t) if t.galley.text() == name => {
-                        found.push(t.galley.rect.translate(t.pos.to_vec2()).center())
-                    }
-                    egui::epaint::Shape::Vec(shapes) => shapes.iter().for_each(|s| find(s, name, found)),
-                    _ => {}
-                }
-            }
-            let mut found = Vec::new();
-            out.shapes.iter().for_each(|c| find(&c.shape, name, &mut found));
-            *found.iter().max_by(|a, b| a.x.total_cmp(&b.x)).unwrap_or_else(|| panic!("{name} is not drawn"))
-        };
         // The pointer leaves the window after each click, so the line under
         // the graph shows the counts rather than the note it rests on.
         let click = |w: &mut Window, at: Pos2| {
@@ -2264,16 +2267,21 @@ mod entry_tests {
             w.frame(vec![Event::PointerGone]);
         };
 
-        let big_o = in_graph(&w, "Big-O");
-        let at = in_graph(&w, "Induction");
-        click(&mut w, at);
+        let big_o = w.graph_label("Big-O");
+        let at = w.graph_label("Induction");
+        // Notes rescans every few seconds; a quick click on a name in the
+        // frame of a rescan still opens the note.
+        w.app.st.notes.scan();
+        let button = |pressed| Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: Modifiers::NONE };
+        w.frame(vec![Event::PointerMoved(at), button(true), button(false)]);
+        w.frame(vec![Event::PointerGone]);
         assert_eq!(w.app.st.open_note.as_ref().unwrap().rel, "CS 101/Induction.md");
         assert!(!w.shows("4 notes, 4 links"), "the note replaces the graph");
 
         w.key(back.0, back.1);
         w.frame(vec![]);
         assert!(w.shows("4 notes, 4 links"), "Back returns to the graph");
-        assert!((in_graph(&w, "Big-O") - big_o).length() < 1.0, "nothing was moved around");
+        assert!((w.graph_label("Big-O") - big_o).length() < 1.0, "nothing was moved around");
         click(&mut w, big_o);
         assert_eq!(w.app.st.open_note.as_ref().unwrap().rel, "CS 101/Big-O.md");
 
@@ -2284,12 +2292,22 @@ mod entry_tests {
         w.frame(vec![]);
         assert_eq!(w.app.st.open_note.as_ref().unwrap().rel, "CS 101/Big-O.md", "Forward goes to the note again");
 
-        // Finding a note by name in the whole notebook, then opening it.
+        // Finding a note that isn't around this one: Enter looks in all
+        // notes and the field keeps the keys, so Esc clears it.
         w.key(back.0, back.1);
         w.frame(vec![]);
-        w.click_text("All notes");
-        w.frame(vec![Event::PointerGone]);
+        w.click_text("Find a note");
+        w.frame(vec![Event::Text("syll".into())]);
+        w.frame(vec![]);
+        assert!(w.shows("Not here"));
+        w.key(Key::Enter, Modifiers::NONE);
+        w.frame(vec![]);
         assert!(w.shows("5 notes, 4 links"), "the note without links is there too");
+        assert!(w.shows("1 of 1"));
+        w.key(Key::Escape, Modifiers::NONE);
+        w.frame(vec![]);
+        assert!(!w.shows("1 of 1") && w.shows("5 notes, 4 links"), "Esc clears the search; the graph stays");
+        // Then opening the match.
         w.click_text("Find a note");
         w.frame(vec![Event::Text("syll".into())]);
         w.frame(vec![]);
@@ -2306,6 +2324,74 @@ mod entry_tests {
         w.frame(vec![]);
         assert!(!w.shows("5 notes, 4 links"));
         assert_eq!(w.app.st.open_note.as_ref().unwrap().rel, "CS 101/Syllabus.md");
+        w.quit();
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    /// A note dragged in the graph is let go however the drag ends (after a
+    /// rescan, or off the graph after Back with the button still down): the
+    /// graph settles and stops asking for frames, as after any change.
+    #[test]
+    fn the_graph_settles_after_a_drag_that_ends_off_the_graph() {
+        let root = std::env::temp_dir().join(format!("magnetite-graph-drag-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let notes = root.join("notes/CS 101");
+        std::fs::create_dir_all(&notes).unwrap();
+        std::fs::write(notes.join("Recursion.md"), "# Recursion\n\nProof: [[Induction]]. Cost: [[Big-O]].\n").unwrap();
+        std::fs::write(notes.join("Induction.md"), "# Induction\n").unwrap();
+        std::fs::write(notes.join("Big-O.md"), "# Big-O\n\nSee [[Recursion]].\n").unwrap();
+        let (back, forward) = if crate::shortcuts::MAC {
+            ((Key::OpenBracket, Modifiers::COMMAND), (Key::CloseBracket, Modifiers::COMMAND))
+        } else {
+            ((Key::ArrowLeft, Modifiers::ALT), (Key::ArrowRight, Modifiers::ALT))
+        };
+
+        let mut w = Window::open(&root);
+        w.frame(vec![]);
+        assert!(w.app.st.open_note("CS 101/Recursion.md"));
+        w.frame(vec![]);
+        w.key(Key::G, Modifiers::COMMAND | Modifiers::SHIFT);
+        for _ in 0..150 {
+            w.frame(vec![Event::PointerGone]);
+        }
+        assert!(!w.app.st.notes_ui.graph_moving(), "a settled graph is still");
+
+        // The notes are rescanned during a drag (as when the window loses
+        // the focus): the note stays in hand and is let go on release.
+        let drag = |w: &mut Window, from: Pos2, rescan: bool| -> Pos2 {
+            w.frame(vec![Event::PointerMoved(from)]);
+            w.press(from, true);
+            let mut to = from;
+            for k in 0..6 {
+                to += egui::vec2(-15.0, -10.0);
+                w.frame(vec![Event::PointerMoved(to)]);
+                if rescan && k == 2 {
+                    w.app.st.notes.scan();
+                }
+            }
+            assert!(w.app.st.notes_ui.graph_moving(), "the notes follow the drag");
+            to
+        };
+        let from = w.graph_label("Induction");
+        let to = drag(&mut w, from, true);
+        w.press(to, false);
+        for _ in 0..250 {
+            w.frame(vec![Event::PointerGone]);
+        }
+        assert!(!w.app.st.notes_ui.graph_moving(), "let go after a rescan");
+
+        // Back with the button still down, let go on the note, Forward.
+        let from = w.graph_label("Big-O");
+        let to = drag(&mut w, from, false);
+        w.key(back.0, back.1);
+        w.press(to, false);
+        w.frame(vec![]);
+        w.key(forward.0, forward.1);
+        for _ in 0..250 {
+            w.frame(vec![Event::PointerGone]);
+        }
+        assert!(w.shows("3 notes, 2 links"), "back on the graph");
+        assert!(!w.app.st.notes_ui.graph_moving(), "the note was let go and the graph settled");
         w.quit();
         std::fs::remove_dir_all(root).unwrap();
     }
