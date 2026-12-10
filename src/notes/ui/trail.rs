@@ -71,8 +71,9 @@ impl Place {
                 if let Some(r) = focus.as_deref().and_then(|f| rewrite_rel(old, new, f)) {
                     *focus = Some(r);
                 }
-                if *notebook == old && !new.contains('/') {
-                    new.clone_into(notebook);
+                if *notebook == old {
+                    // Renamed, or moved into another notebook.
+                    notebook_of_folder(new).clone_into(notebook);
                 }
             }
         }
@@ -176,15 +177,11 @@ fn reachable(st: &AppState, place: &Place) -> bool {
     }
 }
 
-/// Go there. Returns false when Notes couldn't leave where it is (the open
-/// note couldn't be saved; that was reported).
+/// Go there, with the open note already saved. Returns false when the note
+/// there couldn't be opened (that was reported).
 fn arrive(st: &mut AppState, place: &Place) -> bool {
     match place {
         Place::Home => {
-            commit_title(st);
-            if !st.save_open_note() {
-                return false;
-            }
             st.open_note = None;
             st.notes_ui.graph.shown = false;
             true
@@ -201,19 +198,25 @@ fn arrive(st: &mut AppState, place: &Place) -> bool {
     }
 }
 
-/// Go back (or forward) a place, skipping notes that are gone.
+/// Go back (or forward) a place, skipping notes that are gone or can't be
+/// opened.
 pub(super) fn go(st: &mut AppState, back: bool) {
     observe(st);
+    if st.notes_ui.trail.next(back).is_none() {
+        return;
+    }
+    // The open note is saved (and named) before leaving it, so the places
+    // follow a new name. If it can't be saved (that was reported), Notes
+    // stays where it is and the place can be gone to once it can.
+    commit_title(st);
+    if !st.save_open_note() {
+        return;
+    }
     loop {
         let trail = &mut st.notes_ui.trail;
         let Some(target) = (if back { trail.back.pop() } else { trail.forward.pop() }) else { return };
-        if !reachable(st, &target) {
+        if !reachable(st, &target) || !arrive(st, &target) {
             continue;
-        }
-        if !arrive(st, &target) {
-            let trail = &mut st.notes_ui.trail;
-            if back { trail.back.push(target) } else { trail.forward.push(target) }
-            return;
         }
         let trail = &mut st.notes_ui.trail;
         if let Some(was) = trail.here.replace(target) {
@@ -294,6 +297,11 @@ mod tests {
         let mut nb = Place::Graph { kind: Kind::Notebook, focus: None, notebook: "Bio".into() };
         nb.follow("Bio", "Biology");
         assert_eq!(nb, Place::Graph { kind: Kind::Notebook, focus: None, notebook: "Biology".into() });
+        // Moved into another notebook, it is part of that one.
+        nb.follow("Biology", "Archive/Biology");
+        assert_eq!(nb, Place::Graph { kind: Kind::Notebook, focus: None, notebook: "Archive".into() });
+        nb.follow("Bio", "Elsewhere");
+        assert_eq!(nb, Place::Graph { kind: Kind::Notebook, focus: None, notebook: "Archive".into() }, "another notebook");
     }
 
     #[test]

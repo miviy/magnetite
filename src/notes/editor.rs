@@ -413,6 +413,12 @@ fn formatted_idle(ed: &EditorState) -> bool {
     ed.formatted_mode != Some(true) || ed.rich.idle()
 }
 
+/// Everything typed is in the note: no input method composition, and no
+/// input waiting behind a command for the next frame.
+pub(crate) fn settled(ed: &EditorState) -> bool {
+    !ed.composing && ed.deferred_input.is_empty() && formatted_idle(ed)
+}
+
 pub(super) fn toggle_mode(ed: &mut EditorState) {
     // Reading mode has no text field to finish an IME composition in: wait
     // until the composition is committed or cancelled.

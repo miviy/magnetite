@@ -54,6 +54,16 @@ enum Drag {
     Node(usize),
 }
 
+/// Where a search that matches nothing shown would find a note.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Elsewhere {
+    Nowhere,
+    /// All notes would show it.
+    InAll,
+    /// There is one, but what Show leaves out hides it.
+    LeftOut,
+}
+
 /// The graph page's state (lives in `NotesUi`).
 pub(crate) struct GraphView {
     /// Drawn instead of the note page and the home page.
@@ -67,7 +77,8 @@ pub(crate) struct GraphView {
     /// The query and graph shape `matches` were found for.
     found_for: Option<(String, u64)>,
     /// Notes outside this view match the query.
-    match_elsewhere: bool,
+    /// With no match here: whether all notes would show one.
+    elsewhere: Elsewhere,
     graph: Graph,
     /// Per node: its name as drawn, its folded name (for finding) and the
     /// drawn name's size once measured.
@@ -114,7 +125,7 @@ impl Default for GraphView {
             matches: Vec::new(),
             current: 0,
             found_for: None,
-            match_elsewhere: false,
+            elsewhere: Elsewhere::Nowhere,
             graph: Graph::default(),
             labels: Vec::new(),
             keys: Vec::new(),
@@ -162,13 +173,36 @@ impl NotesUi {
         let view = &self.graph;
         view.layout.running() || view.goal.is_some() || view.drag.is_some()
     }
+
+    pub(crate) fn graph_filter_mut(&mut self) -> &mut Filter {
+        &mut self.graph.filter
+    }
+
+    /// The note opened from the graph last (ringed there).
+    pub(crate) fn graph_visited(&self) -> Option<&str> {
+        self.graph.visited.as_deref()
+    }
+
+    /// Type `text` into the sidebar's filter.
+    pub(crate) fn set_sidebar_filter(&mut self, text: &str) {
+        text.clone_into(&mut self.filter);
+        self.filter_dirty = true;
+    }
+
+    pub(crate) fn sidebar_filter(&self) -> &str {
+        &self.filter
+    }
 }
 
 /// Show the graph around the open note (or of every note, with none open).
 pub(super) fn show(st: &mut AppState) {
     commit_title(st);
-    // Its unsaved links belong in the graph.
-    st.flush_note();
+    // Its unsaved links belong in the graph, and a new first line names it
+    // as saving it anywhere else would. If it can't be saved (that was
+    // reported), it stays in view.
+    if !st.save_open_note() {
+        return;
+    }
     st.notes_ui.close_history();
     let focus = st.open_note.as_ref().map(|n| n.rel.clone());
     let notebook = match focus.as_deref() {
@@ -220,18 +254,19 @@ pub(super) fn page(ui: &mut egui::Ui, st: &mut AppState) -> bool {
 
 /// Rebuild the graph if the notes, their links or the choices changed.
 fn prepare(st: &mut AppState) {
-    let key: BuildKey = (st.notes_ui.links.generation(), scan_key(st), st.notes_ui.graph.filter.clone());
+    let mut key: BuildKey = (st.notes_ui.links.generation(), scan_key(st), st.notes_ui.graph.filter.clone());
     if st.notes_ui.graph.built.as_ref() == Some(&key) {
         return;
     }
+    // The note Nearby is about is gone (trashed, or removed outside the
+    // app): show every note rather than nothing.
+    let f = &key.2;
+    if f.kind == Kind::Nearby && !f.focus.as_deref().is_some_and(|rel| st.notes.entries.iter().any(|e| !e.is_dir && e.rel == rel)) {
+        show_spot(st, Kind::All, None, key.2.notebook.clone());
+        key.2 = st.notes_ui.graph.filter.clone();
+    }
     let nui = &mut st.notes_ui;
-    let docs = st
-        .notes
-        .entries
-        .iter()
-        .filter(|e| !e.is_dir && e.format.is_some())
-        .map(|e| Doc { rel: &e.rel, note: e.format == Some(Format::Markdown) });
-    let graph = Graph::build(docs, nui.links.note_edges(), &key.2);
+    let graph = Graph::build(docs(&st.notes.entries), nui.links.note_edges(), &key.2);
     let view = &mut nui.graph;
     let new = &key.2;
     let refocus = view.built.as_ref().is_none_or(|(_, _, f)| {
@@ -243,6 +278,14 @@ fn prepare(st: &mut AppState) {
         && view.built.as_ref().is_none_or(|(_, _, f)| f.kind != Kind::Nearby || f.focus != new.focus);
     view.built = Some(key);
     install(view, graph, refocus, afresh, &st.notes.entries);
+}
+
+/// Every document the graph can show.
+fn docs(entries: &[NoteEntry]) -> impl Iterator<Item = Doc<'_>> {
+    entries
+        .iter()
+        .filter(|e| !e.is_dir && e.format.is_some())
+        .map(|e| Doc { rel: &e.rel, note: e.format == Some(Format::Markdown) })
 }
 
 /// Show `graph`, keeping every note that was already placed where it was
@@ -433,11 +476,15 @@ fn find_field(ui: &mut egui::Ui, st: &mut AppState, pal: &Palette, actions: &mut
     ));
     // The field keeps the focus on ⌘/Ctrl+Enter (a plain Enter ends it).
     let open = r.has_focus() && ui.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, Key::Enter));
-    if open && !view.matches.is_empty() {
-        let rel = view.graph.nodes[view.matches[view.current]].rel.clone();
-        view.visited = Some(rel.clone());
-        actions.push(Action::Open(rel));
+    if open {
+        // For the text typed with it, too.
+        refresh_matches(st);
+        let view = &st.notes_ui.graph;
+        if let Some(&i) = view.matches.get(view.current) {
+            actions.push(Action::GraphOpen(view.graph.nodes[i].rel.clone()));
+        }
     }
+    let view = &mut st.notes_ui.graph;
     if r.lost_focus() {
         let (enter, shift, escape) = ui.input(|i| (i.key_pressed(Key::Enter), i.modifiers.shift, i.key_pressed(Key::Escape)));
         if escape {
@@ -449,7 +496,7 @@ fn find_field(ui: &mut egui::Ui, st: &mut AppState, pal: &Palette, actions: &mut
             view.goal = Some((view.layout.pos[view.matches[view.current]], view.zoom.max(0.9)));
             view.fit = false;
             r.request_focus();
-        } else if enter && view.match_elsewhere && !all_kind {
+        } else if enter && view.elsewhere == Elsewhere::InAll && !all_kind {
             view.filter.kind = Kind::All;
             r.request_focus();
         }
@@ -459,7 +506,10 @@ fn find_field(ui: &mut egui::Ui, st: &mut AppState, pal: &Palette, actions: &mut
     }
     // Laid out right to left: this sits before the field.
     let (text, tip) = match view.matches.len() {
-        0 if view.match_elsewhere && !all_kind => ("Not here".to_owned(), "Matching notes aren't in this view. Press Enter to look in all notes."),
+        0 if view.elsewhere == Elsewhere::InAll && !all_kind => {
+            ("Not here".to_owned(), "Matching notes aren't in this view. Press Enter to look in all notes.")
+        }
+        0 if view.elsewhere == Elsewhere::LeftOut => ("Left out".to_owned(), "Matching notes are left out. Choose what to show under Show."),
         0 => ("No match".to_owned(), ""),
         n => (format!("{} of {n}", view.current + 1), ""),
     };
@@ -471,14 +521,15 @@ fn find_field(ui: &mut egui::Ui, st: &mut AppState, pal: &Palette, actions: &mut
 
 /// Find the notes whose name contains the query, if it or the graph changed.
 fn refresh_matches(st: &mut AppState) {
-    let view = &mut st.notes_ui.graph;
+    let nui = &mut st.notes_ui;
+    let view = &mut nui.graph;
     let q = fold(view.query.trim());
     if view.found_for.as_ref().is_some_and(|(fq, shape)| *fq == q && *shape == view.shape) {
         return;
     }
     let first = view.found_for.is_none() || view.found_for.as_ref().is_some_and(|(fq, _)| *fq != q);
     view.matches.clear();
-    view.match_elsewhere = false;
+    view.elsewhere = Elsewhere::Nowhere;
     if !q.is_empty() {
         let mut found: Vec<(u8, usize, std::cmp::Reverse<u32>, usize)> = view
             .keys
@@ -492,8 +543,12 @@ fn refresh_matches(st: &mut AppState) {
             .collect();
         found.sort_unstable();
         view.matches.extend(found.into_iter().map(|m| m.3));
-        if view.matches.is_empty() {
-            view.match_elsewhere = st.notes.entries.iter().any(|e| !e.is_dir && fold(&e.label()).contains(&q));
+        if view.matches.is_empty() && docs(&st.notes.entries).any(|d| fold(crate::notes::format::label(d.rel)).contains(&q)) {
+            // All notes would show it, unless what Show leaves out hides it.
+            let all = Filter { kind: Kind::All, ..view.filter.clone() };
+            let graph = Graph::build(docs(&st.notes.entries), nui.links.note_edges(), &all);
+            let shown = graph.nodes.iter().any(|n| fold(&n.label).contains(&q));
+            view.elsewhere = if shown { Elsewhere::InAll } else { Elsewhere::LeftOut };
         }
     }
     view.current = view.current.min(view.matches.len().saturating_sub(1));
@@ -699,9 +754,7 @@ fn canvas(ui: &mut egui::Ui, st: &mut AppState, pal: &Palette, actions: &mut Vec
     }
     if resp.clicked() {
         if let Some(i) = hot {
-            let rel = view.graph.nodes[i].rel.clone();
-            view.visited = Some(rel.clone());
-            actions.push(Action::Open(rel));
+            actions.push(Action::GraphOpen(view.graph.nodes[i].rel.clone()));
         }
     }
     if resp.secondary_clicked() {
@@ -745,7 +798,7 @@ fn node_status(node: &crate::notes::graph::Node) -> String {
 
 fn node_menu(ui: &mut egui::Ui, node: &crate::notes::graph::Node, kind: Kind, focus: Option<&str>, actions: &mut Vec<Action>) {
     if ui.button("Open").clicked() {
-        actions.push(Action::Open(node.rel.clone()));
+        actions.push(Action::GraphOpen(node.rel.clone()));
         ui.close();
     }
     let centred = kind == Kind::Nearby && focus == Some(node.rel.as_str());
@@ -1089,6 +1142,13 @@ pub(super) fn relayout(st: &mut AppState) {
     view.fit = true;
 }
 
+/// Open the note at `rel`, marked in the graph to come back to.
+pub(super) fn open(st: &mut AppState, rel: String) {
+    if open_note(st, &rel) {
+        st.notes_ui.graph.visited = Some(rel);
+    }
+}
+
 /// Show the notes around the note at `rel`.
 pub(super) fn around(st: &mut AppState, rel: String) {
     let notebook = notebook_of(&rel).to_owned();
@@ -1101,8 +1161,9 @@ pub(super) fn follow(nui: &mut NotesUi, old: &str, new: &str) {
     if let Some(r) = view.filter.focus.as_deref().and_then(|f| rewrite_rel(old, new, f)) {
         view.filter.focus = Some(r);
     }
-    if view.filter.notebook == old && !new.contains('/') {
-        new.clone_into(&mut view.filter.notebook);
+    if view.filter.notebook == old {
+        // Renamed, or moved into another notebook, which it is now part of.
+        notebook_of_folder(new).clone_into(&mut view.filter.notebook);
     }
     if let Some(r) = view.visited.as_deref().and_then(|f| rewrite_rel(old, new, f)) {
         view.visited = Some(r);

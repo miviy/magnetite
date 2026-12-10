@@ -461,7 +461,11 @@ decoding, textures) and `view` (layout and drawing in the editor and reading vie
   where Notes is (home, a note, or the graph and what it shows), so a new way of opening a note
   needs nothing extra: don't push places by hand. `path_changed` calls `Trail::follow` and
   `graph::follow` after a rename or move; places that no longer exist are skipped.
-  `st.notes_ui.request_nav = Some(back)` goes back or forward (shortcuts, mouse side buttons).
+  `st.notes_ui.request_nav.push(back)` goes back or forward (shortcuts, mouse side buttons;
+  every press counts, in order). It and `request_graph` are carried out in `leave`, after the
+  note page is drawn and once `editor::settled` (or a few frames have passed), so text typed
+  just before the key is in the note that is saved and left. Going saves the open note first
+  (and names it); a note that can't be opened is passed over.
 * `Action::GoBack`/`GoForward` are only taken while Notes is showing, so Alt+Left keeps its usual
   meaning elsewhere.
 

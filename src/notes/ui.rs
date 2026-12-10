@@ -198,8 +198,10 @@ pub struct NotesUi {
     pub request_history: bool,
     /// Set by the graph shortcut and the palette: show the note graph.
     pub request_graph: bool,
-    /// Set by the Back (true) and Forward (false) shortcuts.
-    pub request_nav: Option<bool>,
+    /// Back (true) and Forward (false) presses from the shortcuts, in order.
+    pub request_nav: Vec<bool>,
+    /// Frames `request_nav` and `request_graph` have waited for the editor.
+    leave_waits: u8,
     /// Expanded folders (rel paths).
     expanded: HashSet<String>,
     /// Folder new notes go into (last opened note's folder or clicked folder).
@@ -271,7 +273,8 @@ impl Default for NotesUi {
             request_new_note: false,
             request_history: false,
             request_graph: false,
-            request_nav: None,
+            request_nav: Vec::new(),
+            leave_waits: 0,
             expanded: HashSet::new(),
             current_folder: None,
             rename: None,
@@ -370,6 +373,8 @@ enum Action {
     /// The graph around the open note (or of every note).
     ShowGraph,
     CloseGraph,
+    /// Open a note from the graph (it is marked there to come back to).
+    GraphOpen(String),
     /// The graph around this note.
     GraphAround(String),
     GraphZoom(f32),
@@ -449,13 +454,42 @@ pub fn central(ui: &mut egui::Ui, st: &mut AppState) {
     tick(ui, st);
     // The sidebar (drawn first) may have opened another note this pass.
     sync_open_note(st);
-    if graph::page(ui, st) {
-        return;
-    }
-    if st.open_note.is_some() {
+    let editing = if graph::page(ui, st) {
+        false
+    } else if st.open_note.is_some() {
         note_page(ui, st);
+        // Not its version history.
+        st.notes_ui.history.is_none()
     } else {
         home_page(ui, st);
+        false
+    };
+    leave(ui, st, editing);
+}
+
+/// Most frames Back, Forward and the graph wait for typing to be written.
+const LEAVE_WAIT_FRAMES: u8 = 8;
+
+/// Back, Forward and the graph, once the note page has been drawn: what was
+/// typed before their keys (in the same frame, or waiting behind a command)
+/// is then in the note that is saved and left.
+fn leave(ui: &egui::Ui, st: &mut AppState, editing: bool) {
+    let nui = &st.notes_ui;
+    if nui.request_nav.is_empty() && !nui.request_graph {
+        return;
+    }
+    ui.ctx().request_repaint();
+    // A few frames at most, whatever the editor says.
+    if editing && !editor::settled(&st.editor) && st.notes_ui.leave_waits < LEAVE_WAIT_FRAMES {
+        st.notes_ui.leave_waits += 1;
+        return;
+    }
+    st.notes_ui.leave_waits = 0;
+    if std::mem::take(&mut st.notes_ui.request_graph) {
+        graph::show(st);
+    }
+    for back in std::mem::take(&mut st.notes_ui.request_nav) {
+        trail::go(st, back);
     }
 }
 
@@ -514,8 +548,11 @@ fn tick(ui: &egui::Ui, st: &mut AppState) {
         new_document(st, None, format);
     }
     if std::mem::take(&mut st.notes_ui.request_history) {
-        st.notes_ui.graph.shown = false;
         history::open(st);
+        // It shows in place of the graph, if the note could be saved.
+        if st.notes_ui.history.is_some() {
+            st.notes_ui.graph.shown = false;
+        }
     }
     images_tick(ctx, st);
 
@@ -524,20 +561,15 @@ fn tick(ui: &egui::Ui, st: &mut AppState) {
     if st.notes_ui.links.stale(&st.notes) {
         linking::refresh_index(st);
     }
-    if std::mem::take(&mut st.notes_ui.request_graph) {
-        graph::show(st);
-    }
-    // A mouse's back and forward buttons work like the shortcuts.
+    // A mouse's back and forward buttons work like the shortcuts (and are
+    // gone to after the page is drawn, in `leave`).
     if st.confirm.is_none() && !st.palette.open {
         let (back, forward) = ctx.input(|i| {
             (i.pointer.button_pressed(egui::PointerButton::Extra1), i.pointer.button_pressed(egui::PointerButton::Extra2))
         });
         if back || forward {
-            st.notes_ui.request_nav = Some(back);
+            st.notes_ui.request_nav.push(back);
         }
-    }
-    if let Some(back) = st.notes_ui.request_nav.take() {
-        trail::go(st, back);
     }
     trail::observe(st);
 }
@@ -2119,13 +2151,19 @@ fn apply(ui: &egui::Ui, st: &mut AppState, action: Action) {
         Action::CloseGraph => {
             st.notes_ui.close_graph();
         }
+        Action::GraphOpen(rel) => graph::open(st, rel),
         Action::GraphAround(rel) => graph::around(st, rel),
         Action::GraphZoom(factor) => graph::zoom(st, factor),
         Action::GraphFit => graph::fit(st),
         Action::GraphRelayout => graph::relayout(st),
         Action::RevealNote(rel) => {
-            reveal_folder(&mut st.notes_ui, parent_rel(&rel));
-            st.notes_ui.scroll_to = Some(rel);
+            let nui = &mut st.notes_ui;
+            reveal_folder(nui, parent_rel(&rel));
+            if !nui.filter.is_empty() {
+                nui.filter.clear(); // it may hide the note
+                nui.filter_dirty = true;
+            }
+            nui.scroll_to = Some(rel);
         }
         Action::Go(back) => trail::go(st, back),
         Action::InsertImage => {
