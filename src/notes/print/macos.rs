@@ -12,11 +12,11 @@ use objc2::{AnyThread, MainThreadMarker, MainThreadOnly};
 use objc2_app_kit::{
     NSAppearance, NSAppearanceCustomization, NSAppearanceNameAqua, NSApplication, NSAttributedStringDocumentFormats,
     NSCharacterEncodingDocumentOption, NSDocumentTypeDocumentOption, NSHTMLTextDocumentType, NSParagraphStyle,
-    NSParagraphStyleAttributeName, NSPrintInfo, NSPrintOperation, NSPrintPanelOptions, NSPrintingPaginationMode, NSTextStorage,
-    NSTextView,
+    NSParagraphStyleAttributeName, NSPrintInfo, NSPrintOperation, NSPrintPanelOptions, NSPrintingPaginationMode,
+    NSTextAlignment, NSTextStorage, NSTextTab, NSTextView,
 };
 use objc2_foundation::{
-    NSAttributedString, NSCopying, NSData, NSDictionary, NSMutableCopying, NSNumber, NSPoint, NSRange, NSRect, NSSize, NSString,
+    NSArray, NSAttributedString, NSCopying, NSData, NSDictionary, NSMutableCopying, NSNumber, NSPoint, NSRange, NSRect, NSSize, NSString,
     NSUTF8StringEncoding,
 };
 
@@ -95,7 +95,7 @@ fn laid_out(mtm: MainThreadMarker, html: &str) -> Result<(Retained<NSTextView>, 
     let (storage, layout, container) = unsafe { (view.textStorage(), view.layoutManager(), view.textContainer()) };
     let storage = storage.ok_or("The page could not be laid out.")?;
     storage.setAttributedString(&text);
-    indent_nested_items(&storage);
+    hang_list_items(&storage);
     if let (Some(layout), Some(container)) = (layout, container) {
         container.setWidthTracksTextView(true);
         layout.ensureLayoutForTextContainer(&container);
@@ -106,13 +106,17 @@ fn laid_out(mtm: MainThreadMarker, html: &str) -> Result<(Retained<NSTextView>, 
 
 /// AppKit's HTML reader starts the first line of every paragraph at the
 /// left edge: it keeps `margin-left` only for the lines after it and drops
-/// `text-indent`. Top-level list items come out right (the mark at the edge,
-/// wrapped lines under the text), but a nested item would start under its
-/// parent's mark. Start its first line one hang left of its other lines.
-fn indent_nested_items(storage: &NSTextStorage) {
+/// `text-indent`, and it sets the space after a list item's mark at its
+/// natural width. So each item (a plain paragraph indented at least one
+/// hang) gets back its first-line indent, one hang left of its other lines,
+/// and the space after its mark becomes a tab to where its other lines start:
+/// the mark hangs, and wrapped lines sit under the text.
+fn hang_list_items(storage: &NSTextStorage) {
+    const NO_BREAK_SPACE: u16 = 0xa0;
     let hang = f64::from(super::BODY_SIZE * ITEM_HANG_EM);
     let string = storage.string();
     let len = storage.length();
+    let tab = NSString::from_str("\t");
     let mut at = 0;
     storage.beginEditing();
     while at < len {
@@ -120,13 +124,23 @@ fn indent_nested_items(storage: &NSTextStorage) {
         // SAFETY: this attribute holds a paragraph style; no range is asked for.
         let style = unsafe { storage.attribute_atIndex_effectiveRange(NSParagraphStyleAttributeName, at, std::ptr::null_mut()) };
         if let Some(style) = style.and_then(|s| s.downcast::<NSParagraphStyle>().ok()) {
-            // Only plain paragraphs (not table cells or AppKit lists) indented past one hang.
-            let nested = style.headIndent() > hang + 0.5 && style.firstLineHeadIndent() < 0.5;
-            if nested && style.textBlocks().is_empty() && style.textLists().is_empty() {
-                let indented = style.mutableCopy();
-                indented.setFirstLineHeadIndent(style.headIndent() - hang);
+            // Not table cells or AppKit's own lists.
+            let text_edge = style.headIndent();
+            if text_edge > hang - 0.5 && style.textBlocks().is_empty() && style.textLists().is_empty() {
+                let item = style.mutableCopy();
+                item.setFirstLineHeadIndent((text_edge - hang).max(0.0));
+                // SAFETY: a left tab with no options.
+                let stop = unsafe {
+                    NSTextTab::initWithTextAlignment_location_options(NSTextTab::alloc(), NSTextAlignment::Left, text_edge, &NSDictionary::new())
+                };
+                item.setTabStops(Some(&NSArray::from_retained_slice(&[stop])));
                 // SAFETY: a paragraph style for the paragraph style attribute, inside the text.
-                unsafe { storage.addAttribute_value_range(NSParagraphStyleAttributeName, &indented, range) };
+                unsafe { storage.addAttribute_value_range(NSParagraphStyleAttributeName, &item, range) };
+                // The space ending the mark ("•", "12.", a box) is within its first few characters.
+                let end = (range.location + range.length).min(range.location + 8);
+                if let Some(space) = (range.location..end).find(|&i| string.characterAtIndex(i) == NO_BREAK_SPACE) {
+                    storage.replaceCharactersInRange_withString(NSRange::new(space, 1), &tab);
+                }
             }
         }
         at = (range.location + range.length).max(at + 1);

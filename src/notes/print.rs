@@ -324,6 +324,7 @@ img { max-width: 100%; height: auto; }
 
 /// The browser shows the page with a short note above it; paper doesn't.
 const BROWSER_CSS: &str = r#"@media screen { body { max-width: 46em; margin: 1.5em auto; padding: 0 1em; } }
+p.item .mark { display: inline-block; min-width: 1.6em; text-indent: 0; }
 .screen { font-size: 10pt; color: #444; background: #f3f3f3; border-radius: 6px; padding: 8px 12px; margin-bottom: 1.5em; }
 .screen button { margin-left: 8px; }
 @media print { .screen { display: none; } }
@@ -382,7 +383,7 @@ mod tests {
         let titled = page_of("- [ ] read chapter 2\n");
         assert!(titled.contains("<title>Week 1</title>"), "{titled}");
         assert!(titled.contains("<h1 class=\"title\">Week 1</h1>"));
-        assert!(titled.contains("\u{2610}</span>\u{a0}read chapter 2"));
+        assert!(titled.contains("\u{2610}\u{a0}</span>read chapter 2"));
         let headed = page_of("\n# Biology\ntext\n");
         assert!(!headed.contains("class=\"title\""));
         assert!(headed.contains("<h1>Biology</h1>"));

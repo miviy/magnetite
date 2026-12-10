@@ -28,9 +28,12 @@ fn escape_into(out: &mut String, s: &str) {
     }
 }
 
-/// How far a list item's text sits right of its mark, in ems: lines after the
-/// first line up under the text. The macOS printer relies on this value.
+/// How far a list item's text sits right of its mark, in ems: wrapped lines
+/// line up under the text, and a nested item's mark under its parent's text.
+/// The macOS printer relies on this value.
 pub(crate) const ITEM_HANG_EM: f32 = 1.6;
+/// Nesting deeper than this is shown at this depth.
+const MAX_DEPTH: usize = 6;
 
 /// Finds the picture of an image embed: given the alt text and destination
 /// (slices of the Markdown passed to [`body`]), the `<img>` tag to show, or
@@ -44,10 +47,16 @@ pub(crate) fn body(text: &str, pictures: &mut Pictures<'_>) -> String {
     let mut fence = None;
     // Consecutive plain lines form one paragraph, a line each.
     let mut paragraph = false;
+    // The indents of the list items that a deeper item nests in.
+    let mut parents: Vec<usize> = Vec::new();
     while let Some(line) = lines.next() {
         let line = line.trim_end_matches(['\r', '\n']);
         let code = fenced_line(line, &mut fence);
         let b = classify(line);
+        let list_item = !code && matches!(b.kind, Block::Item(list, _) if list != List::Quote);
+        if !list_item && !line.trim().is_empty() {
+            parents.clear();
+        }
         let plain_text = !code
             && matches!(b.kind, Block::Plain | Block::Table)
             && !line.trim().is_empty()
@@ -115,15 +124,21 @@ pub(crate) fn body(text: &str, pictures: &mut Pictures<'_>) -> String {
                     List::Task => "\u{2610}",
                     _ => "\u{2022}",
                 };
-                // Nested items are indented as far as the reading view indents them.
-                let indent = (b.indent as f32 * 0.45).min(12.0);
+                // An item indented more than the one before it nests in it.
+                while parents.last().is_some_and(|&p| p >= b.indent) {
+                    parents.pop();
+                }
+                let depth = parents.len().min(MAX_DEPTH);
+                parents.push(b.indent);
                 out.push_str(&format!(
                     "<p class=\"{}\" style=\"margin-left:{:.2}em;text-indent:-{ITEM_HANG_EM}em\"><span class=\"mark\">",
                     if done { "item done" } else { "item" },
-                    indent + ITEM_HANG_EM,
+                    (depth + 1) as f32 * ITEM_HANG_EM,
                 ));
                 escape_into(&mut out, mark);
-                out.push_str("</span>\u{a0}");
+                // The space is part of the mark: a browser sizes the mark to
+                // the hang, and the macOS printer turns it into a tab.
+                out.push_str("\u{a0}</span>");
                 // Only the text is struck through: AppKit would run the line
                 // from the space after the box to the end of the line.
                 out.push_str(if done { "<s>" } else { "" });
@@ -293,16 +308,31 @@ mod tests {
     #[test]
     fn lists_checklists_and_quotes_keep_their_markers() {
         let out = html("- one\n  - nested\n3. third\n- [ ] todo\n- [x] done\n> quoted\n> ## on\n> two lines\n\n> apart\n");
-        assert!(out.contains("style=\"margin-left:1.60em;text-indent:-1.6em\"><span class=\"mark\">\u{2022}</span>\u{a0}one</p>"), "{out}");
-        assert!(out.contains("margin-left:2.50em"), "{out}");
-        assert!(out.contains("<span class=\"mark\">3.</span>\u{a0}third"));
-        assert!(out.contains("\u{2610}</span>\u{a0}todo</p>"));
+        assert!(out.contains("style=\"margin-left:1.60em;text-indent:-1.6em\"><span class=\"mark\">\u{2022}\u{a0}</span>one</p>"), "{out}");
+        assert!(out.contains("margin-left:3.20em;text-indent:-1.6em\"><span class=\"mark\">\u{2022}\u{a0}</span>nested"), "{out}");
+        assert!(out.contains("margin-left:1.60em;text-indent:-1.6em\"><span class=\"mark\">3.\u{a0}</span>third"), "{out}");
+        assert!(out.contains("\u{2610}\u{a0}</span>todo</p>"));
         // A ticked item: only its text is struck, not the space after the box.
         assert!(out.contains("<p class=\"item done\""));
-        assert!(out.contains("\u{2611}</span>\u{a0}<s>done</s></p>"), "{out}");
+        assert!(out.contains("\u{2611}\u{a0}</span><s>done</s></p>"), "{out}");
         // Quote lines in a row share one bar; a blank line starts another quote.
         assert!(out.contains("<table class=\"quote\"><tr><td>quoted<br>\n<span class=\"h2\">on</span><br>\ntwo lines</td></tr></table>"), "{out}");
         assert!(out.contains("<table class=\"quote\"><tr><td>apart</td></tr></table>"), "{out}");
+    }
+
+    #[test]
+    fn items_nest_one_step_per_level_however_far_they_are_indented() {
+        let depths = |text: &str| -> Vec<String> {
+            html(text).match_indices("margin-left:").map(|(i, _)| html(text)[i + 12..i + 16].to_owned()).collect()
+        };
+        // Two, three or four spaces: each deeper item is one level in.
+        assert_eq!(depths("- a\n  - b\n     - c\n  - d\n- e\n"), ["1.60", "3.20", "4.80", "3.20", "1.60"]);
+        assert_eq!(depths("1. a\n    1. b\n"), ["1.60", "3.20"]);
+        // A blank line keeps the nesting; a paragraph between lists ends it.
+        assert_eq!(depths("- a\n\n  - b\nText\n  - c\n"), ["1.60", "3.20", "1.60"]);
+        // Nesting stops at the deepest level shown.
+        let deep: String = (0..10).map(|i| format!("{}- x\n", " ".repeat(i * 2))).collect();
+        assert_eq!(depths(&deep).last().map(String::as_str), Some("11.2"));
     }
 
     #[test]
