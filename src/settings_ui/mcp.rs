@@ -25,6 +25,9 @@ pub(super) struct Setup {
     exe: Option<String>,
     /// The path changes with every launch (macOS App Translocation).
     translocated: bool,
+    /// The data folder's full path couldn't be found: the snippets hold a
+    /// placeholder, since a relative folder would mean somewhere else.
+    folder_unknown: bool,
     claude_json: String,
     codex_toml: String,
     claude_code: String,
@@ -34,15 +37,23 @@ pub(super) struct Setup {
 /// the assistant starts the server from its own working folder and with its
 /// own environment, where a relative folder or `MAGNETITE_DIR` would mean
 /// somewhere else.
-fn server_args(root: &Path) -> Vec<String> {
-    let root = std::path::absolute(root).unwrap_or_else(|_| root.to_path_buf());
-    vec!["mcp".to_owned(), "--data-dir".to_owned(), root.display().to_string()]
+fn server_args(root: &Path) -> Option<Vec<String>> {
+    let root = std::path::absolute(root).ok().filter(|p| p.is_absolute())?;
+    Some(vec!["mcp".to_owned(), "--data-dir".to_owned(), root.display().to_string()])
 }
+
+const FOLDER_PLACEHOLDER: &str = "/full/path/to/data-folder";
 
 impl Setup {
     pub(super) fn new(root: &Path) -> Self {
         let exe = std::env::current_exe().ok().map(|p| p.display().to_string());
-        Self::with(exe, &server_args(root), cfg!(windows))
+        match server_args(root) {
+            Some(args) => Self::with(exe, &args, cfg!(windows)),
+            None => {
+                let args = ["mcp", "--data-dir", FOLDER_PLACEHOLDER].map(str::to_owned);
+                Self { folder_unknown: true, ..Self::with(exe, &args, cfg!(windows)) }
+            }
+        }
     }
 
     /// `windows`: the command line is for PowerShell, not a Unix shell.
@@ -60,7 +71,7 @@ impl Setup {
         let shell_args: Vec<String> = args.iter().map(|a| shell(a, windows)).collect();
         let claude_code = format!("claude mcp add --scope user magnetite -- {} {}", shell(&program, windows), shell_args.join(" "));
         let translocated = exe.as_deref().is_some_and(|p| p.contains("/AppTranslocation/"));
-        Self { exe, translocated, claude_json, codex_toml, claude_code }
+        Self { exe, translocated, folder_unknown: false, claude_json, codex_toml, claude_code }
     }
 }
 
@@ -167,6 +178,12 @@ fn connect(ui: &mut Ui, pal: &Palette, setup: &Setup) {
         None => {
             ui.colored_label(pal.warn, "Magnetite couldn't find its own program file. Use its full path in place of /full/path/to/magnetite.");
         }
+    }
+    if setup.folder_unknown {
+        ui.colored_label(
+            pal.warn,
+            format!("Magnetite couldn't find the full path of its data folder. Use it in place of {FOLDER_PLACEHOLDER}."),
+        );
     }
     if setup.translocated {
         ui.colored_label(
@@ -303,7 +320,11 @@ mod tests {
         // Even the saved folder: the assistant's environment may name another.
         let plain = crate::storage::configured_data_dir().ok().flatten().unwrap_or_else(crate::storage::default_data_dir);
         let whole = std::path::absolute(&plain).unwrap().display().to_string();
-        assert_eq!(super::server_args(&plain), ["mcp", "--data-dir", whole.as_str()]);
+        assert_eq!(super::server_args(&plain).unwrap(), ["mcp", "--data-dir", whole.as_str()]);
+        // No full path, no guess: a placeholder and a warning.
+        assert_eq!(super::server_args(Path::new("")), None);
+        let unknown = Setup::new(Path::new(""));
+        assert!(unknown.folder_unknown && unknown.claude_json.contains(FOLDER_PLACEHOLDER), "{}", unknown.claude_json);
         // A folder given relative to where Magnetite started, in full.
         let relative = Setup::new(Path::new("some/data"));
         let whole = std::env::current_dir().unwrap().join("some/data").display().to_string();
