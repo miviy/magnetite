@@ -26,6 +26,19 @@ jobs:
       - name: Run tests
         run: cargo +stable test --locked
 
+  # Temporary, for PR 17: the print folders' Windows permissions, checked on
+  # real Windows. To be removed before merging.
+  windows-print:
+    runs-on: windows-2025
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Run the print tests
+        run: cargo +stable test --locked notes::print
+
   coverage:
     runs-on: ubuntu-24.04
     timeout-minutes: 30

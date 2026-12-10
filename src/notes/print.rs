@@ -23,6 +23,8 @@ use crate::state::AppState;
 
 #[cfg(target_os = "macos")]
 mod macos;
+#[cfg(windows)]
+mod windows;
 
 /// One picture larger than this is shown as its name.
 const MAX_IMAGE_BYTES: u64 = 16 * 1024 * 1024;
@@ -358,22 +360,27 @@ fn pages_folder(temp: &Path) -> io::Result<PathBuf> {
         Err(e) => return Err(e),
     }
     let meta = fs::symlink_metadata(&dir)?;
-    if !meta.is_dir() || !private_to_this_user(&meta) {
+    if !meta.is_dir() || !private_to_this_user(&dir, &meta) {
         return Err(io::Error::new(io::ErrorKind::PermissionDenied, format!("{} isn\u{2019}t a private folder of yours", dir.display())));
     }
     Ok(dir)
 }
 
-/// Make the folder `dir`, which only this user can open (on Unix).
+/// Make the folder `dir`, which only this user can open.
+#[cfg(unix)]
 fn new_private_dir(dir: &Path) -> io::Result<()> {
-    #[cfg_attr(not(unix), allow(unused_mut))]
-    let mut builder = fs::DirBuilder::new();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::DirBuilderExt;
-        builder.mode(0o700);
-    }
-    builder.create(dir)
+    use std::os::unix::fs::DirBuilderExt;
+    fs::DirBuilder::new().mode(0o700).create(dir)
+}
+
+#[cfg(windows)]
+fn new_private_dir(dir: &Path) -> io::Result<()> {
+    windows::create_private_dir(dir)
+}
+
+#[cfg(not(any(unix, windows)))]
+fn new_private_dir(dir: &Path) -> io::Result<()> {
+    fs::create_dir(dir)
 }
 
 /// A new, empty folder in `pages`. Creating it (never reusing one) means
@@ -418,17 +425,22 @@ fn is_page_folder_name(name: &str) -> bool {
             && !attempt.is_empty() && attempt.bytes().all(|b| b.is_ascii_digit()))
 }
 
+/// The folder `dir` (with `meta`) is this user's, and no one else can open it.
 #[cfg(unix)]
-fn private_to_this_user(meta: &fs::Metadata) -> bool {
+fn private_to_this_user(_dir: &Path, meta: &fs::Metadata) -> bool {
     use std::os::unix::fs::MetadataExt;
     // SAFETY: geteuid has no preconditions and cannot fail.
     let me = unsafe { libc::geteuid() };
     meta.uid() == me && meta.mode() & 0o777 == 0o700
 }
 
-/// The temporary folder is the user's own here.
-#[cfg(not(unix))]
-fn private_to_this_user(_meta: &fs::Metadata) -> bool {
+#[cfg(windows)]
+fn private_to_this_user(dir: &Path, _meta: &fs::Metadata) -> bool {
+    windows::private_to_this_user(dir)
+}
+
+#[cfg(not(any(unix, windows)))]
+fn private_to_this_user(_dir: &Path, _meta: &fs::Metadata) -> bool {
     true
 }
 
@@ -663,6 +675,10 @@ mod tests {
                 assert_eq!(mode & 0o077, 0, "only the user can read {}", dir.display());
             }
         }
+        #[cfg(windows)]
+        for dir in [pages.as_path(), second.parent().unwrap()] {
+            assert!(windows::private_to_this_user(dir), "only the user can open {}", dir.display());
+        }
         // Folders from prints an hour old are removed. Nothing else is, even
         // a folder named like a page's outside the folder for pages.
         fs::write(pages.join("unrelated.txt"), b"x").unwrap();
@@ -690,6 +706,25 @@ mod tests {
         fs::set_permissions(&pages, fs::Permissions::from_mode(0o755)).unwrap();
         assert!(write_page(&temp, "<p>x</p>").is_err());
         assert_eq!(fs::read_dir(&pages).unwrap().count(), 0, "nothing was written");
+        let _ = fs::remove_dir_all(&temp);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_folder_for_pages_that_others_can_open_is_refused() {
+        let temp = tmp("shared");
+        // Open to everyone, as a shared temporary folder might pass on.
+        windows::create_dir_with(&temp.join(PAGES_FOLDER), "D:P(A;OICI;FA;;;WD)").unwrap();
+        assert!(!windows::private_to_this_user(&temp.join(PAGES_FOLDER)));
+        assert!(write_page(&temp, "<p>x</p>").is_err());
+        assert_eq!(fs::read_dir(temp.join(PAGES_FOLDER)).unwrap().count(), 0, "nothing was written");
+        // A folder of this user's that also lets others in is refused too.
+        let mixed = temp.join("mixed");
+        windows::create_private_dir(&mixed).unwrap();
+        assert!(windows::private_to_this_user(&mixed));
+        fs::remove_dir(&mixed).unwrap();
+        windows::create_dir_with(&mixed, "D:P(A;OICI;FA;;;OW)(A;OICI;FR;;;WD)").unwrap();
+        assert!(!windows::private_to_this_user(&mixed));
         let _ = fs::remove_dir_all(&temp);
     }
 }

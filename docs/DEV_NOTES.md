@@ -14,7 +14,8 @@ Magnetite is a memory-frugal productivity app in Rust built on **eframe/egui 0.3
   `icu_normalizer` and `unicode-segmentation` for Unicode text, and `image` (PNG, JPEG, GIF, WebP
   and BMP decoders only; eframe already builds it for the clipboard) for pictures in notes. On macOS, `objc2`
   and `objc2-app-kit` connect the Quit menu item to the window’s save-on-close handling and show the print
-  panel; `objc2-foundation` (already built as part of `objc2-app-kit`) is named for its types.
+  panel; `objc2-foundation` (already built as part of `objc2-app-kit`) is named for its types. On
+  Windows, `windows-sys` (already built for eframe) makes the print folders private to the user.
 * **Correctness first.** No panics on user data: no `unwrap()` on anything derived from user input
   or files, careful char vs byte indexing (text is UTF-8; egui cursors are *char* indices).
 * Polished UX: consistent spacing, hover tooltips, keyboard support, empty states.
@@ -154,7 +155,9 @@ still open. A new note or version history asked for meanwhile waits for it.
   Sibling items share one hang, widened for numbers from 10 up (`markdown::html::list_hangs`).
   Check layout changes on a real Mac.
 * **Windows and Linux:** the page goes in a new folder inside the temp directory's private
-  `magnetite-print` folder (`magnetite-print-<uid>` on Unix, refused if someone else made it) and
+  `magnetite-print` folder (`magnetite-print-<uid>` on Unix, refused if someone else made it or
+  others can open it). On Windows both folders get their own access list, owned by and open to the
+  user alone (`print/windows.rs`), since `TEMP` may be shared. The page
   opens in the default browser, whose `window.print()` shows its dialog; the Notes opener reports
   an opener that fails. The next print removes page folders over an hour old. Snap-packaged
   browsers (Firefox on Ubuntu) can't read the temp directory.

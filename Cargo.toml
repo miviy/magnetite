@@ -34,6 +34,14 @@ objc2-foundation = { version = "0.3", default-features = false, features = [
     "NSString", "NSValue",
 ] }
 
+[target.'cfg(windows)'.dependencies]
+# Printing makes its temporary folders private to the user. windows-sys is
+# already built for eframe on Windows; it is named here for its security APIs.
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation", "Win32_Security", "Win32_Security_Authorization", "Win32_Storage_FileSystem",
+    "Win32_System_SystemServices", "Win32_System_Threading",
+] }
+
 [profile.release]
 opt-level = 3
 lto = "fat"
