@@ -14,6 +14,12 @@ cargo run --release --locked
 
 On macOS, run `./scripts/bundle-macos.sh` to build a standalone **Magnetite.app** in `target/`. To run the tests, use `cargo test --locked`.
 
+## Updates
+
+Settings > Updates shows your version and has **Check for updates**. When a newer release is out, **Install and restart** downloads it from this repository's GitHub Releases, checks its signature, saves your work and reopens Magnetite in the new version. If anything goes wrong, the version you have stays as it was. Magnetite never checks on its own unless you turn on **Check once a day**, and a check sends nothing about you or your data. **Check for updates** is in the command palette too.
+
+Magnetite can update itself when it can write to the folder it is installed in. On a Mac, keep Magnetite.app in Applications (or another folder of yours) and open it from there. Releases aren't signed with an Apple Developer ID, so the first time you open a downloaded copy, macOS asks you to confirm it (Control-click the app and choose Open, or allow it in System Settings > Privacy & Security). Updates installed from inside Magnetite don't ask again, but macOS may ask again for access to your Documents folder.
+
 ## Try it
 
 - Type `Essay fri 5pm !high #english every week` in the quick-add bar. Open the resulting task to adjust its schedule, add subtasks, or link a note. Monthly repeats advance from the previous due date. For example, January 31 becomes February 28 in a non-leap year, then March 28.
@@ -73,6 +79,33 @@ To use another data folder, add `--data-dir /path/to/folder` after `mcp`.
 **What an assistant may do** is up to you, in Settings > MCP. Each kind of data has its own switches: see, add, change and delete tasks; see, add, change and delete events; read, create and append to, and replace or edit notes. The recommended settings let an assistant see and add everything and change what Magnetite keeps earlier versions of (tasks and notes); deleting anything, and changing events, is off until you turn it on. A call that isn't allowed changes nothing, and Magnetite shows a note saying what was blocked. **Allow assistants** turns it all off at once: Magnetite stops listening, `magnetite mcp` won't start, and a running one refuses every call. These switches cover Magnetite's own tools; an assistant that can also run commands or edit files on your computer isn't limited by them.
 
 To remove Magnetite from an assistant, delete the `magnetite` entry you added (Claude Desktop: from `mcpServers`; ChatGPT and Codex: the `[mcp_servers.magnetite]` lines), or run `claude mcp remove magnetite`, then restart the assistant.
+
+## Releases
+
+Pushing a version tag builds Magnetite for macOS (Apple silicon and Intel), Windows and Linux, signs each file and publishes a GitHub release (`.github/workflows/release.yml`). Copies of Magnetite find it from Settings > Updates.
+
+To release a version, change `version` in `Cargo.toml`, run `cargo check` so `Cargo.lock` records the new version too (the release builds use `--locked` and stop on a stale lock file), and commit both files to `main`. Then tag that commit and push the tag:
+
+```sh
+git tag v0.2.0 && git push origin v0.2.0
+```
+
+The workflow stops if the tag doesn't match `Cargo.toml`.
+
+Releases are signed with [minisign](https://jedisct1.github.io/minisign/). Setting up the key takes a few minutes, once:
+
+1. Install minisign (`brew install minisign` on a Mac) and make an Ed25519 key without a password, outside the repository:
+
+   ```sh
+   minisign -G -E -W -p magnetite-update.pub -s ~/.minisign/magnetite-update.key
+   ```
+
+   `-E` asks minisign 2 for an Ed25519 key instead of its default post-quantum one. Older versions make Ed25519 keys anyway and don't know `-E`: if minisign rejects it, run the command without it.
+2. Copy `magnetite-update.pub` over `packaging/update-key.pub` and commit it. The public key is built into the app.
+3. On GitHub, open the repository's Settings > Secrets and variables > Actions, choose **New repository secret**, name it `MINISIGN_SECRET_KEY`, and paste the whole content of `~/.minisign/magnetite-update.key`.
+4. Keep a copy of the secret key somewhere safe, such as a password manager. Never commit it. Anyone with this key can publish updates that copies of Magnetite will install. Without it, copies that have this public key can't be updated, and you would have to ship a new key with a version people install by hand.
+
+The workflow checks each signature against `packaging/update-key.pub` before it publishes, so a wrong key fails the release instead of shipping updates nobody can install.
 
 ## Data
 

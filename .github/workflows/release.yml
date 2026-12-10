@@ -1,0 +1,167 @@
+name: Release
+
+# Pushing a version tag (v1.2.3, matching Cargo.toml) builds Magnetite for
+# each platform, signs every file with the release key and publishes a
+# GitHub release. The app's updater (src/updates.rs) downloads these files
+# and checks the signatures against packaging/update-key.pub.
+#
+# The build jobs get no secrets and can't write to the repository. Only the
+# publish job, which runs no project code, sees the signing key.
+
+on:
+  push:
+    tags: ['v[0-9]+.[0-9]+.[0-9]+']
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    strategy:
+      fail-fast: true
+      matrix:
+        include:
+          - os: macos-15
+            target: aarch64-apple-darwin
+            asset: magnetite-macos-arm64.tar.gz
+            runs_here: true
+          - os: macos-15
+            target: x86_64-apple-darwin
+            asset: magnetite-macos-x86_64.tar.gz
+            runs_here: false
+          - os: windows-2025
+            target: x86_64-pc-windows-msvc
+            asset: magnetite-windows-x86_64.exe
+            runs_here: true
+          # The oldest supported Ubuntu, so the program runs on older glibc too.
+          - os: ubuntu-22.04
+            target: x86_64-unknown-linux-gnu
+            asset: magnetite-linux-x86_64
+            runs_here: true
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    env:
+      TARGET: ${{ matrix.target }}
+      ASSET: ${{ matrix.asset }}
+      # Matches LSMinimumSystemVersion in scripts/bundle-macos.sh.
+      MACOSX_DEPLOYMENT_TARGET: '11.0'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Check the tag matches Cargo.toml
+        shell: bash
+        run: |
+          version=$(grep -m1 '^version' Cargo.toml | cut -d '"' -f2)
+          if [ "v$version" != "$GITHUB_REF_NAME" ]; then
+            echo "::error::Tag $GITHUB_REF_NAME doesn't match version $version in Cargo.toml"
+            exit 1
+          fi
+
+      - name: Install Linux build dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libwayland-dev libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev libxkbcommon-dev
+
+      - name: Add the Rust target
+        shell: bash
+        run: rustup target add "$TARGET" --toolchain stable
+
+      - name: Build the macOS app
+        if: runner.os == 'macOS'
+        run: |
+          ./scripts/bundle-macos.sh "$TARGET"
+          mkdir dist
+          COPYFILE_DISABLE=1 tar -czf "dist/$ASSET" -C "target/$TARGET" Magnetite.app
+          echo "PROGRAM=target/$TARGET/Magnetite.app/Contents/MacOS/magnetite" >> "$GITHUB_ENV"
+
+      - name: Build the program
+        if: runner.os != 'macOS'
+        shell: bash
+        env:
+          # Windows: build the C runtime in, so no Visual C++ package is needed.
+          RUSTFLAGS: ${{ runner.os == 'Windows' && '-C target-feature=+crt-static' || '' }}
+        run: |
+          cargo +stable build --release --locked --target "$TARGET"
+          mkdir dist
+          ext=""
+          if [ "$RUNNER_OS" = Windows ]; then ext=.exe; fi
+          cp "target/$TARGET/release/magnetite$ext" "dist/$ASSET"
+          echo "PROGRAM=dist/$ASSET" >> "$GITHUB_ENV"
+
+      # The updater runs the same check before installing.
+      - name: Check the program starts
+        if: matrix.runs_here
+        shell: bash
+        run: |
+          answer=$("$PROGRAM" --version)
+          if [ "$answer" != "magnetite ${GITHUB_REF_NAME#v}" ]; then
+            echo "::error::$PROGRAM --version said: $answer"
+            exit 1
+          fi
+
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
+        with:
+          name: ${{ matrix.asset }}
+          path: dist/${{ matrix.asset }}
+          if-no-files-found: error
+          retention-days: 1
+
+  publish:
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7.0.0
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Install minisign
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y minisign
+
+      - name: Sign the files
+        env:
+          MINISIGN_SECRET_KEY: ${{ secrets.MINISIGN_SECRET_KEY }}
+        run: |
+          set -euo pipefail
+          if [ -z "$MINISIGN_SECRET_KEY" ]; then
+            echo "::error::The MINISIGN_SECRET_KEY secret isn't set. See Releases in README.md."
+            exit 1
+          fi
+          version="${GITHUB_REF_NAME#v}"
+          key="$RUNNER_TEMP/release.key"
+          trap 'rm -f "$key"' EXIT
+          (umask 077 && printf '%s\n' "$MINISIGN_SECRET_KEY" > "$key")
+          cd dist
+          for file in magnetite-macos-arm64.tar.gz magnetite-macos-x86_64.tar.gz magnetite-windows-x86_64.exe magnetite-linux-x86_64; do
+            size=$(stat -c %s "$file")
+            # The updater reads this exact comment: version, file name, size.
+            minisign -S -s "$key" -m "$file" -x "$file.minisig" -t "magnetite $version $file $size"
+            # Check against the key built into the app, so a mismatched key
+            # can never publish updates that no copy will accept.
+            minisign -V -H -q -p ../packaging/update-key.pub -m "$file" -x "$file.minisig"
+          done
+          sha256sum magnetite-* > SHA256SUMS
+
+      - name: Publish the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" dist/* \
+            --repo "$GITHUB_REPOSITORY" --verify-tag \
+            --title "Magnetite ${GITHUB_REF_NAME#v}" --generate-notes

@@ -81,6 +81,8 @@ pub struct MagnetiteApp {
     assistants: Option<crate::mcp::bridge::Listener>,
     /// Settings > MCP as last applied (listening, saved).
     applied_mcp: Option<crate::model::McpSettings>,
+    /// A release the daily check found, announced once the window shows.
+    update_notice: Option<crate::updates::Release>,
 }
 
 impl MagnetiteApp {
@@ -95,6 +97,7 @@ impl MagnetiteApp {
             fonts_pending: false,
             save_due: None,
             discard_on_exit: false,
+            update_notice: None,
             was_focused: true,
             keyboard_focus_last_frame: false,
             assistants: None,
@@ -454,6 +457,9 @@ impl MagnetiteApp {
             true
         });
 
+        if let Some(d) = self.updates(ctx) {
+            want(d);
+        }
         if let Some(d) = crate::reminders::tick(&mut self.st) {
             want(d);
         }
@@ -471,6 +477,34 @@ impl MagnetiteApp {
         // Refresh relative dates ("Today", overdue colouring) at least each minute.
         want(Duration::from_secs(60));
         next
+    }
+
+    /// The daily update check, when chosen, and what checks and installs
+    /// report. Returns when to redraw a download's progress.
+    fn updates(&mut self, ctx: &egui::Context) -> Option<Duration> {
+        let st = &mut self.st;
+        let due = st.settings.check_for_updates && st.settings.update_checked_on != Some(st.today);
+        if due && !st.updater.busy() && crate::updates::unavailable().is_none() {
+            st.settings.update_checked_on = Some(st.today);
+            st.settings_dirty = true;
+            st.updater.check(true);
+        }
+        let (event, poll) = st.updater.tick(ctx);
+        match event {
+            Some(crate::updates::Event::Found(r)) => self.update_notice = Some(r),
+            // Closing saves everything; main starts the new version after.
+            Some(crate::updates::Event::Installed(_)) => ctx.send_viewport_cmd(egui::ViewportCommand::Close),
+            None => {}
+        }
+        // A minimized window draws no toasts, and would let this one expire
+        // unseen: it waits for a frame that shows it.
+        if self.update_notice.is_some() && ctx.input(|i| i.viewport().visible() != Some(false)) {
+            if let Some(r) = self.update_notice.take() {
+                st.toast(format!("Magnetite {} is available. Install it from Settings > Updates.", r.version));
+                ctx.request_repaint();
+            }
+        }
+        poll.filter(|_| st.show_settings && st.settings_tab == crate::settings_ui::SettingsTab::Updates)
     }
 
     fn guard_close(&mut self, ctx: &egui::Context) {

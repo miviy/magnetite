@@ -768,6 +768,11 @@ pub struct Settings {
     pub shortcuts: std::collections::BTreeMap<String, Vec<String>>,
     /// AI assistant access (Settings > MCP).
     pub mcp: McpSettings,
+    /// Ask GitHub for a new version once per local day while the window is
+    /// open (`updates`). Off unless chosen.
+    pub check_for_updates: bool,
+    /// The day of the last automatic check.
+    pub update_checked_on: Option<NaiveDate>,
 }
 
 impl Settings {
@@ -844,6 +849,8 @@ impl Default for Settings {
             markdown_in_text: false,
             shortcuts: Default::default(),
             mcp: McpSettings::default(),
+            check_for_updates: false,
+            update_checked_on: None,
         }
     }
 }

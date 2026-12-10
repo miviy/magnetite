@@ -5,6 +5,10 @@
 //! folders are made with an access list of their own instead: owned by this
 //! user, open to this user alone, inheriting nothing. Files made in them
 //! inherit that.
+//!
+//! Update staging folders (`updates::install`) are made the same way, and
+//! `Access` gives the installed program back the access its predecessor
+//! had.
 
 use std::ffi::{c_void, OsStr};
 use std::io;
@@ -18,8 +22,10 @@ use windows_sys::Win32::Security::Authorization::{
     SE_FILE_OBJECT,
 };
 use windows_sys::Win32::Security::{
-    EqualSid, GetAce, GetTokenInformation, TokenUser, ACCESS_ALLOWED_ACE, ACE_HEADER, ACL, DACL_SECURITY_INFORMATION,
-    OWNER_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID, SECURITY_ATTRIBUTES, TOKEN_QUERY, TOKEN_USER,
+    EqualSid, GetAce, GetSecurityDescriptorControl, GetTokenInformation, SetFileSecurityW, TokenUser, ACCESS_ALLOWED_ACE,
+    ACE_HEADER, ACL, DACL_SECURITY_INFORMATION, OWNER_SECURITY_INFORMATION, PROTECTED_DACL_SECURITY_INFORMATION,
+    PSECURITY_DESCRIPTOR, PSID, SECURITY_ATTRIBUTES, SE_DACL_PROTECTED, TOKEN_QUERY, TOKEN_USER,
+    UNPROTECTED_DACL_SECURITY_INFORMATION,
 };
 use windows_sys::Win32::Storage::FileSystem::CreateDirectoryW;
 use windows_sys::Win32::System::SystemServices::{ACCESS_ALLOWED_ACE_TYPE, ACCESS_DENIED_ACE_TYPE};
@@ -121,8 +127,116 @@ pub(super) fn create_dir_with(dir: &Path, sddl: &str) -> io::Result<()> {
     result
 }
 
+/// A file's access list, read to be given to another file of the same
+/// folder.
+///
+/// It is read while the file is still in its folder: once a file is moved
+/// to another folder, the entries it inherited from the old one read as
+/// entries of its own.
+pub(crate) struct Access(PSECURITY_DESCRIPTOR);
+
+impl Access {
+    pub(crate) fn of(path: &Path) -> io::Result<Self> {
+        let path = wide(path.as_os_str());
+        let mut descriptor: PSECURITY_DESCRIPTOR = ptr::null_mut();
+        // SAFETY: `path` is null-terminated; the descriptor is freed on drop.
+        let status = unsafe {
+            GetNamedSecurityInfoW(
+                path.as_ptr(),
+                SE_FILE_OBJECT,
+                DACL_SECURITY_INFORMATION,
+                ptr::null_mut(),
+                ptr::null_mut(),
+                ptr::null_mut(),
+                ptr::null_mut(),
+                &mut descriptor,
+            )
+        };
+        if status != ERROR_SUCCESS {
+            return Err(io::Error::from_raw_os_error(status as i32));
+        }
+        Ok(Self(descriptor))
+    }
+
+    /// Give `path` this list, entry for entry, inherited entries included
+    /// (they came from the same folder `path` is in).
+    pub(crate) fn give_to(&self, path: &Path) -> io::Result<()> {
+        let path = wide(path.as_os_str());
+        let (mut control, mut revision) = (0u16, 0u32);
+        // SAFETY: the descriptor is valid while `self` lives, and `path` is
+        // null-terminated. A null list (open to everyone) is set as is.
+        unsafe {
+            if GetSecurityDescriptorControl(self.0, &mut control, &mut revision) == 0 {
+                return Err(io::Error::last_os_error());
+            }
+            // Inheriting or not, as the file it was read from.
+            let inherit = if control & SE_DACL_PROTECTED != 0 {
+                PROTECTED_DACL_SECURITY_INFORMATION
+            } else {
+                UNPROTECTED_DACL_SECURITY_INFORMATION
+            };
+            if SetFileSecurityW(path.as_ptr(), DACL_SECURITY_INFORMATION | inherit, self.0) == 0 {
+                return Err(io::Error::last_os_error());
+            }
+        }
+        Ok(())
+    }
+}
+
+impl Drop for Access {
+    fn drop(&mut self) {
+        // SAFETY: GetNamedSecurityInfoW allocated it with LocalAlloc, and
+        // nothing uses it after this.
+        unsafe { LocalFree(self.0) };
+    }
+}
+
+/// `path`'s access list as text (SDDL), to compare two in tests.
+#[cfg(test)]
+pub(crate) fn access_text(path: &Path) -> io::Result<String> {
+    use windows_sys::Win32::Security::Authorization::ConvertSecurityDescriptorToStringSecurityDescriptorW;
+    let path = wide(path.as_os_str());
+    let mut dacl: *mut ACL = ptr::null_mut();
+    let mut descriptor: PSECURITY_DESCRIPTOR = ptr::null_mut();
+    // SAFETY: as in `Access::of`.
+    let status = unsafe {
+        GetNamedSecurityInfoW(
+            path.as_ptr(),
+            SE_FILE_OBJECT,
+            DACL_SECURITY_INFORMATION,
+            ptr::null_mut(),
+            ptr::null_mut(),
+            &mut dacl,
+            ptr::null_mut(),
+            &mut descriptor,
+        )
+    };
+    if status != ERROR_SUCCESS {
+        return Err(io::Error::from_raw_os_error(status as i32));
+    }
+    let mut text: *mut u16 = ptr::null_mut();
+    // SAFETY: `descriptor` is valid; `text` is freed below.
+    let made = unsafe {
+        ConvertSecurityDescriptorToStringSecurityDescriptorW(descriptor, SDDL_REVISION_1, DACL_SECURITY_INFORMATION, &mut text, ptr::null_mut())
+    };
+    let result = if made == 0 {
+        Err(io::Error::last_os_error())
+    } else {
+        // SAFETY: the text is null-terminated.
+        let len = (0..).take_while(|&i| unsafe { *text.add(i) } != 0).count();
+        // SAFETY: `len` characters were just read.
+        let out = String::from_utf16_lossy(unsafe { std::slice::from_raw_parts(text, len) });
+        // SAFETY: the conversion allocated it with LocalAlloc.
+        unsafe { LocalFree(text.cast()) };
+        Ok(out)
+    };
+    // SAFETY: GetNamedSecurityInfoW allocated it with LocalAlloc.
+    unsafe { LocalFree(descriptor) };
+    result
+}
+
 /// `dir` is owned by this user, and its access list lets no one else in.
-pub(super) fn private_to_this_user(dir: &Path) -> bool {
+pub(crate) fn private_to_this_user(dir: &Path) -> bool {
     let Ok(user) = User::current() else { return false };
     let path = wide(dir.as_os_str());
     let mut owner: PSID = ptr::null_mut();

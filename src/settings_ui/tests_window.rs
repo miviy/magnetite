@@ -171,6 +171,7 @@ fn settings_tabs_are_reachable_and_browsing_keeps_preferences_clean() {
             ("Focus", "Focus session"),
             ("Shortcuts", "Search and commands"),
             ("MCP", "Add or remove an assistant"),
+            ("Updates", env!("CARGO_PKG_VERSION")),
             ("Advanced", "Saving and storage"),
         ] {
             window.click_label(tab);
@@ -187,7 +188,6 @@ fn settings_tabs_are_reachable_and_browsing_keeps_preferences_clean() {
         window.scroll_to(archive);
         window.click_label(archive);
         assert!(archive_is_loaded(&window));
-        window.scroll_to("About");
         window.click_label("General");
         window.position("Theme");
         assert!(!archive_is_loaded(&window));

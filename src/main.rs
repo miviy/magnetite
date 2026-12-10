@@ -27,6 +27,7 @@ mod shortcuts;
 mod state;
 mod storage;
 mod theme;
+mod updates;
 mod views;
 mod widgets;
 
@@ -66,6 +67,12 @@ fn main() -> eframe::Result {
                     env!("CARGO_PKG_VERSION")
                 );
                 return Ok(());
+            }
+            // Given by the previous version after an update (updates.rs).
+            Some(updates::FINISH_FLAG) => {
+                if let Some(stage) = args.next() {
+                    updates::finish_update(&stage);
+                }
             }
             Some("-V" | "--version") => {
                 println!("magnetite {}", env!("CARGO_PKG_VERSION"));
@@ -114,7 +121,7 @@ fn main() -> eframe::Result {
         ..Default::default()
     };
 
-    let _data_lock = match data_lock {
+    let held_lock = match data_lock {
         Ok(lock) => lock,
         Err(error) if !desktop_launch => return Err(eframe::Error::AppCreation(error.into())),
         Err(error) => {
@@ -130,13 +137,18 @@ fn main() -> eframe::Result {
             return eframe::run_native("Magnetite", options, Box::new(move |_| Ok(Box::new(StartupError(message)))));
         }
     };
-    eframe::run_native("Magnetite", options, Box::new(move |cc| {
+    let result = eframe::run_native("Magnetite", options, Box::new(move |cc| {
         #[cfg(target_os = "macos")]
         macos_quit::install(&cc.egui_ctx);
         let mut app = app::MagnetiteApp::new(cc, root, integrated);
         app.sync_assistants(&cc.egui_ctx);
         Ok(Box::new(app))
-    }))
+    }));
+    // The window has saved and closed. Free the data folder for the new
+    // version before starting it, if an update was installed.
+    drop(held_lock);
+    updates::restart_if_installed();
+    result
 }
 
 /// Take the data folder's lock. The MCP server holds it for the moment one
