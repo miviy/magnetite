@@ -893,11 +893,11 @@ fn sidebar_header(ui: &mut egui::Ui, st: &mut AppState, actions: &mut Vec<Action
         }
         r.on_hover_text("Show only notes whose name contains this text (Enter opens the first match, Esc clears)");
         let plus = icons::button(ui, Icon::Plus, false, "New note or document, notebook, section, daily note or template");
-        egui::Popup::menu(&plus).show(|ui| new_menu(ui, &new_note_keys, default, actions));
+        egui::Popup::menu(&plus).show(|ui| new_menu(ui, &new_note_keys, default, &st.settings.daily_notebook(), actions));
     });
 }
 
-fn new_menu(ui: &mut egui::Ui, new_note_keys: &str, default: Format, actions: &mut Vec<Action>) {
+fn new_menu(ui: &mut egui::Ui, new_note_keys: &str, default: Format, daily: &str, actions: &mut Vec<Action>) {
     ui.set_min_width(220.0);
     if ui.add(egui::Button::new("New note").shortcut_text(new_note_keys)).on_hover_text(format!("A new {} note", default.name())).clicked() {
         actions.push(Action::NewNote(None));
@@ -917,7 +917,7 @@ fn new_menu(ui: &mut egui::Ui, new_note_keys: &str, default: Format, actions: &m
         ui.close();
     }
     ui.separator();
-    if ui.button("Today's daily note").on_hover_text("Opens (or creates) today's note in \u{201c}Daily\u{201d}").clicked() {
+    if ui.button("Today's daily note").on_hover_text(format!("Opens (or creates) today's note in \u{201c}{daily}\u{201d}")).clicked() {
         actions.push(Action::Daily);
         ui.close();
     }

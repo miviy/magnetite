@@ -91,7 +91,7 @@ pub(super) fn page(ui: &mut Ui, s: &mut Settings, d: &Settings) {
             row_warning(ui, "Saves while you are still typing: many more writes to disk, which long notes feel.");
         }
         let help = "While you use Notes, how often it looks in your notes folder for notes changed in other apps. \
-                    It always looks when you come back to Magnetite, and never while Magnetite sits idle.";
+                    It always looks when you come back to Magnetite, and never wakes Magnetite just to look.";
         row(ui, "Look for outside changes", Some(help), &mut s.notes_rescan_secs, d.notes_rescan_secs, |ui, v| {
             number(ui, v, NOTES_RESCAN_SECS, " s", 0.1)
         });
