@@ -26,13 +26,14 @@ pub(crate) fn name_of(st: &AppState, rel: &str) -> Option<String> {
     st.notes.entries.iter().find(|e| e.rel == rel).map(|e| e.name.clone())
 }
 
-/// Rename the note or folder at `rel` in place. `typed` is cleaned up as a
-/// typed name is, and a note keeps its format. Links to it, and to what is
-/// in it, are updated; renaming the open note also renames its title
-/// heading. Returns the new path (`rel` when the name is the same).
-pub(crate) fn rename_item(st: &mut AppState, rel: &str, typed: &str) -> Result<String, OpError> {
+/// Rename the note or folder at `rel` in place to `name`, the name as it
+/// will show: a note keeps its format, so its extension is added, never
+/// taken off. Links to it, and to what is in it, are updated; renaming the
+/// open note also renames its title heading. Returns the new path (`rel`
+/// when the name is the same).
+pub(crate) fn rename_item(st: &mut AppState, rel: &str, name: &str) -> Result<String, OpError> {
     let Some(orig) = name_of(st, rel) else { return Err(OpError::Failed("It no longer exists".into())) };
-    let name = if is_dir(&st.notes.entries, rel) { typed.trim() } else { without_own_ext(typed.trim(), rel) };
+    let name = name.trim();
     if name.is_empty() {
         return Err(OpError::Failed("Please enter a name".into()));
     }

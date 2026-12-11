@@ -88,14 +88,18 @@ fn move_item(st: &mut AppState, a: &Args) -> Outcome {
     let folder_item = is_folder(st, &rel);
     let current = notes_ui::name_of(st, &rel).unwrap_or_default();
     let to = a.need_str("to")?.trim().trim_start_matches('/');
-    // "Folder/" keeps the name.
-    let (folder, name) = match to.strip_suffix('/') {
-        Some(folder) => (folder, current.as_str()),
-        None => to.rsplit_once('/').unwrap_or(("", to)),
+    // "Folder/" keeps the name as it is.
+    let (folder, typed) = match to.strip_suffix('/') {
+        Some(folder) => (folder, None),
+        None => to.rsplit_once('/').map_or(("", Some(to)), |(folder, name)| (folder, Some(name))),
     };
-    if sanitize_component(name).is_none() {
-        return Err("to needs a name, like Folder/Name".into());
+    // A note keeps its format: its own extension typed out is dropped, once.
+    let clean = match typed {
+        None => Some(current.clone()),
+        Some(name) if folder_item => sanitize_component(name.trim()),
+        Some(name) => sanitize_component(notes_ui::without_own_ext(name.trim(), &rel)),
     }
+    .ok_or("to needs a name, like Folder/Name")?;
     // Each folder as it exists already (in any case), or as it will be made.
     let mut dest = String::new();
     let mut missing = Vec::new();
@@ -125,14 +129,7 @@ fn move_item(st: &mut AppState, a: &Args) -> Outcome {
     if depth + height >= MAX_DEPTH {
         return Err("Folders would be nested too deeply".into());
     }
-    // A note keeps its format: its own extension typed out is dropped.
     let ext = crate::notes::format::split_ext(&rel).map(|(_, ext)| ext).filter(|_| !folder_item);
-    let name = name.trim();
-    let name = ext.and_then(|ext| name.len().checked_sub(ext.len() + 1).and_then(|cut| {
-        let (stem, end) = (name.get(..cut)?, name.get(cut..)?);
-        (end.eq_ignore_ascii_case(&format!(".{ext}")) && !stem.trim().is_empty()).then(|| stem.trim_end())
-    })).unwrap_or(name);
-    let clean = sanitize_component(name).unwrap_or_default();
     let moves = parent_rel(&rel) != dest;
     let renames = clean != current;
     if !moves && !renames {
@@ -162,7 +159,7 @@ fn move_item(st: &mut AppState, a: &Args) -> Outcome {
     for moving in steps {
         let step = match (moving, moves, renames) {
             (true, true, _) => notes_ui::move_into(st, &now, &dest),
-            (false, _, true) => notes_ui::rename_item(st, &now, name),
+            (false, _, true) => notes_ui::rename_item(st, &now, &clean),
             _ => continue,
         };
         now = match step {

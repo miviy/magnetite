@@ -833,6 +833,28 @@ mod tests {
     }
 
     #[test]
+    fn a_typed_extension_comes_off_once() {
+        let root = tmpdir("window-ext");
+        let mut st = AppState::new(Storage::new(root.clone()));
+        st.settings.mcp = access::everything();
+        st.notes.create_file("", "Draft", "md", "x").unwrap();
+        st.notes.create_file("", "Report.md", "md", "y").unwrap();
+        let call = |st: &mut AppState, args: Value| run_in_app(st, "notes", &args);
+        // "Report.md.md" names Report.md, a name that ends in ".md".
+        let r = call(&mut st, json!({"action": "move", "path": "Draft", "to": "Out/Report.md.md"})).unwrap();
+        assert!(r.starts_with("Moved Draft.md to Out/Report.md.md"), "{r}");
+        assert_eq!(fs::read_to_string(root.join("notes/Out/Report.md.md")).unwrap(), "x");
+        // "Folder/" keeps a name like that as it is.
+        let r = call(&mut st, json!({"action": "move", "path": "Report.md.md", "to": "Archive/"})).unwrap();
+        assert!(r.starts_with("Moved Report.md.md to Archive/Report.md.md"), "{r}");
+        assert_eq!(fs::read_to_string(root.join("notes/Archive/Report.md.md")).unwrap(), "y");
+        // And the check for a clash looks at the name it will get.
+        let e = call(&mut st, json!({"action": "move", "path": "Out/Report.md", "to": "Archive/Report.md.md"})).unwrap_err();
+        assert!(e.contains("Something named Archive/Report.md.md is already there"), "{e}");
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn no_move_or_delete_reaches_outside_the_notes_folder() {
         let root = tmpdir("window-escape");
         let mut st = AppState::new(Storage::new(root.clone()));

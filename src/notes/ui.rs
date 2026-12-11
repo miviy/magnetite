@@ -2467,7 +2467,7 @@ fn commit_rename(st: &mut AppState) {
     if name.is_empty() || name == r.orig {
         return;
     }
-    if let Err(OpError::Failed(e)) = rename_item(st, &r.rel, &r.buf) {
+    if let Err(OpError::Failed(e)) = rename_item(st, &r.rel, name) {
         st.toast_err(format!("Could not rename \u{201c}{}\u{201d}: {e}", r.orig));
     }
 }
@@ -2516,7 +2516,7 @@ fn editing_format(st: &AppState, note: &OpenNote) -> Format {
 /// A name typed for the document at `rel`, without its own extension when
 /// typed out ("fib.py" for `fib.py`). Any other ending is part of the name:
 /// a format changes only through the format menu.
-fn without_own_ext<'a>(typed: &'a str, rel: &str) -> &'a str {
+pub(crate) fn without_own_ext<'a>(typed: &'a str, rel: &str) -> &'a str {
     match (format::split_ext(typed), format::ext_of(rel)) {
         (Some((stem, ext)), Some(own)) if ext.eq_ignore_ascii_case(own) && !stem.trim().is_empty() => stem.trim_end(),
         _ => typed,
