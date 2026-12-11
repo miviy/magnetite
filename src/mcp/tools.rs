@@ -1622,7 +1622,7 @@ mod tests {
         w.ok("tasks", json!({"action": "add", "title": "Gym", "due": "2026-12-09 18:00"}));
         w.ok("calendar", json!({"action": "add", "title": "Lecture", "start": "2026-12-09 09:00"}));
         let id = w.task("Gym").id;
-        w.settings.mcp = crate::model::McpSettings::default();
+        w.settings.mcp = access::recommended();
         let refused = w.call("tasks", json!({"action": "delete", "id": id})).unwrap_err();
         assert!(refused.starts_with("Not allowed") && refused.contains("deleting tasks"), "{refused}");
         assert!(w.store.task(id).is_some());

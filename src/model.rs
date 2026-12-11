@@ -613,15 +613,16 @@ impl Default for FontSettings {
 pub const MAX_REMINDER_SNOOZE_MIN: u32 = 24 * 60;
 
 /// What AI assistants may do through `magnetite mcp` (see `mcp::access`).
-/// Each field missing from a saved file takes its recommended value, so a
-/// permission added later starts at its recommendation: on for reading and
-/// adding, off for anything that deletes, can't be restored, or rearranges
-/// notes (and rewrites the links in others).
+/// Assistants are off until the user turns them on. Each field missing from
+/// a saved file takes its recommended value, so a permission added later
+/// starts at its recommendation: on for reading and adding, off for anything
+/// that deletes, can't be restored, or rearranges notes (and rewrites the
+/// links in others).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct McpSettings {
-    /// Off: the window doesn't listen for assistants and `magnetite mcp`
-    /// refuses every call.
+    /// Off (the default): the window doesn't listen for assistants and
+    /// `magnetite mcp` refuses every call.
     pub enabled: bool,
     pub tasks_read: bool,
     pub tasks_add: bool,
@@ -641,7 +642,8 @@ pub struct McpSettings {
 impl Default for McpSettings {
     fn default() -> Self {
         Self {
-            enabled: true,
+            // Nothing connects until the user lets assistants in.
+            enabled: false,
             tasks_read: true,
             tasks_add: true,
             // Tasks keep their earlier versions.

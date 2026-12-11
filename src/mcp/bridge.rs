@@ -599,6 +599,9 @@ mod tests {
     #[test]
     fn with_the_window_closed_calls_go_to_the_files() {
         let root = tmpdir("files");
+        // Off until the user lets assistants in.
+        assert_eq!(run(&root, "agenda", &json!({})), Err(access::OFF.to_owned()));
+        save_settings(&root, access::recommended());
         assert!(run(&root, "agenda", &json!({})).is_ok());
         assert!(!root.join(storage::TASKS_FILE).exists(), "a look writes nothing");
         let added = run(&root, "tasks", &json!({"action": "add", "title": "Buy milk"})).unwrap();
@@ -621,11 +624,12 @@ mod tests {
     #[test]
     fn an_unreadable_file_is_reported_and_left_as_it_is() {
         let root = tmpdir("unreadable");
+        save_settings(&root, access::recommended());
         fs::write(root.join(storage::TASKS_FILE), "{ not json").unwrap();
         let e = run(&root, "tasks", &json!({"action": "add", "title": "x"})).unwrap_err();
         assert!(e.contains("tasks.json can't be read"), "{e}");
         assert_eq!(fs::read_to_string(root.join(storage::TASKS_FILE)).unwrap(), "{ not json");
-        assert_eq!(fs::read_dir(&root).unwrap().count(), 2, "nothing moved aside: only tasks.json and the lock");
+        assert_eq!(fs::read_dir(&root).unwrap().count(), 3, "nothing moved aside: only tasks.json, settings.json and the lock");
         // Notes don't need the task file.
         assert!(run(&root, "notes", &json!({"action": "list"})).is_ok());
         fs::remove_dir_all(root).unwrap();
@@ -634,6 +638,7 @@ mod tests {
     #[test]
     fn with_the_window_open_calls_change_what_it_shows() {
         let root = tmpdir("window");
+        save_settings(&root, access::recommended());
         // The window owns the folder: it holds the lock and answers calls.
         let lock = storage::lock_data_dir(&root).unwrap();
         let (ready_tx, ready) = mpsc::channel();
@@ -693,6 +698,7 @@ mod tests {
     fn typing_in_the_open_note_is_saved_before_an_assistant_edits_it() {
         let root = tmpdir("open-note");
         let mut st = AppState::new(Storage::new(root.clone()));
+        st.settings.mcp = access::recommended();
         let rel = st.notes.create_note("", "Journal", crate::notes::format::Format::Markdown, "Monday\n").unwrap();
         assert!(st.open_note(&rel));
         if let Some(n) = st.open_note.as_mut() {
@@ -728,6 +734,7 @@ mod tests {
     fn a_note_named_after_its_first_line_keeps_that_name_through_an_assistant_edit() {
         let root = tmpdir("auto-name");
         let mut st = AppState::new(Storage::new(root.clone()));
+        st.settings.mcp = access::recommended();
         let rel = st.notes.create_note("", "Draft", crate::notes::format::Format::Markdown, "Draft\nbody\n").unwrap();
         assert!(st.open_note(&rel));
         let hash = st.open_note.as_ref().unwrap().saved_hash;
@@ -823,7 +830,7 @@ mod tests {
         let links = call(&mut st, json!({"action": "links", "path": "Index"})).unwrap();
         assert!(links.contains("Leading nowhere (1): Essay final"), "{links}");
         // The recommended permissions move and delete nothing, and say so.
-        st.settings.mcp = crate::model::McpSettings::default();
+        st.settings.mcp = access::recommended();
         st.notes.create_file("", "Keep", "md", "x").unwrap();
         assert!(call(&mut st, json!({"action": "move", "path": "Keep", "to": "Kept"})).unwrap_err().contains("renaming and moving notes"));
         assert!(call(&mut st, json!({"action": "delete", "path": "Keep"})).unwrap_err().contains("deleting notes"));
@@ -879,7 +886,7 @@ mod tests {
     #[test]
     fn with_the_window_closed_notes_move_with_their_links_and_tasks() {
         let root = tmpdir("files-notes");
-        save_settings(&root, crate::model::McpSettings { notes_move: true, notes_delete: true, ..Default::default() });
+        save_settings(&root, crate::model::McpSettings { notes_move: true, notes_delete: true, ..access::recommended() });
         run(&root, "notes", &json!({"action": "create", "path": "School/Essay", "text": "# Essay\n"})).unwrap();
         run(&root, "notes", &json!({"action": "create", "path": "Index", "text": "See [[Essay]].\n"})).unwrap();
         // A task linked to the note.
@@ -902,7 +909,7 @@ mod tests {
         drop(storage::lock_data_dir(&root).unwrap());
         assert!(!root.join(storage::ARCHIVE_FILE).exists());
         // The recommended permissions move nothing.
-        save_settings(&root, crate::model::McpSettings::default());
+        save_settings(&root, access::recommended());
         assert!(run(&root, "notes", &json!({"action": "move", "path": "Index", "to": "Moved"})).unwrap_err().contains("renaming and moving notes"));
         assert!(root.join("notes/Index.md").is_file());
         fs::remove_dir_all(root).unwrap();
@@ -915,13 +922,14 @@ mod tests {
     #[test]
     fn with_the_window_closed_the_saved_settings_decide() {
         let root = tmpdir("files-access");
+        save_settings(&root, access::recommended());
         let added = run(&root, "tasks", &json!({"action": "add", "title": "Keep"})).unwrap();
         let id: u64 = added["Added #".len()..].split(' ').next().unwrap().parse().unwrap();
         // Recommended: no deleting.
         let e = run(&root, "tasks", &json!({"action": "delete", "id": id})).unwrap_err();
         assert!(e.contains("deleting tasks"), "{e}");
         assert!(fs::read_to_string(root.join(storage::TASKS_FILE)).unwrap().contains("Keep"));
-        save_settings(&root, crate::model::McpSettings { tasks_delete: true, ..Default::default() });
+        save_settings(&root, crate::model::McpSettings { tasks_delete: true, ..access::recommended() });
         run(&root, "tasks", &json!({"action": "delete", "id": id})).unwrap();
         // Off refuses everything, and the server won't start.
         save_settings(&root, crate::model::McpSettings { enabled: false, ..access::everything() });
@@ -935,8 +943,8 @@ mod tests {
         assert!(may_serve(&root).is_err());
         assert_eq!(fs::read_to_string(root.join(storage::SETTINGS_FILE)).unwrap(), "{ broken", "left for the window to repair");
         fs::remove_file(root.join(storage::SETTINGS_FILE)).unwrap();
-        assert_eq!(may_serve(&root), Ok(()), "no settings yet: the recommended ones");
-        assert_eq!(may_serve(&root.join("new")), Ok(()), "nor a folder: the first call makes it");
+        assert_eq!(may_serve(&root), Err(access::OFF.to_owned()), "no settings yet: off until the user turns assistants on");
+        assert_eq!(may_serve(&root.join("new")), Err(access::OFF.to_owned()), "nor a folder: off too, not an error");
         // The window set an unreadable file aside but stopped before saving
         // its replacement: still blocked, until it saves one.
         fs::write(root.join(storage::SETTINGS_FILE), "{ broken").unwrap();
@@ -955,7 +963,7 @@ mod tests {
     fn a_refused_call_in_the_window_touches_nothing_and_tells_the_user() {
         let root = tmpdir("window-access");
         let mut st = AppState::new(Storage::new(root.clone()));
-        st.settings.mcp.notes_change = false;
+        st.settings.mcp = crate::model::McpSettings { notes_change: false, ..access::recommended() };
         let rel = st.notes.create_note("", "Journal", crate::notes::format::Format::Markdown, "Monday\n").unwrap();
         assert!(st.open_note(&rel));
         if let Some(n) = st.open_note.as_mut() {

@@ -241,8 +241,9 @@ call runs.
 * `server::serve` runs calls one at a time while a thread reads stdin, so a
   `notifications/cancelled` drops a call still in the queue and keeps back the answer of the one
   running. A call that has started always finishes; a change is never stopped halfway.
-* **Permissions (`access.rs`, Settings > MCP).** `Settings::mcp` holds a master switch and one
-  flag per `access::Perm`. `tools::call` runs `access::check` before anything else, so the window
+* **Permissions (`access.rs`, Settings > MCP).** `Settings::mcp` holds a master switch (off by
+  default: nothing listens or answers until the user turns it on) and one flag per `access::Perm`.
+  Tests use `access::recommended()` / `everything()`, which turn it on. `tools::call` runs `access::check` before anything else, so the window
   and the file path both enforce it; `run_in_app` also checks first so a refused call has no side
   effects (not even saving the open note) and toasts the user. An action `access::needs` doesn't
   map is refused: **a new action needs a `Perm`** (and a row in the page, which lists

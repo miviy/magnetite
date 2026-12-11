@@ -267,14 +267,21 @@ pub fn check(s: &McpSettings, tool: &str, args: &Value) -> Result<(), Refused> {
     }
 }
 
-/// Every permission on, for tests of what the tools do.
+/// Assistants allowed in, with every permission on, for tests of what the
+/// tools do.
 #[cfg(test)]
 pub fn everything() -> McpSettings {
-    let mut s = McpSettings::default();
+    let mut s = recommended();
     for p in Perm::ALL {
         *p.slot(&mut s) = true;
     }
     s
+}
+
+/// Assistants allowed in, with the recommended permissions.
+#[cfg(test)]
+pub fn recommended() -> McpSettings {
+    McpSettings { enabled: true, ..McpSettings::default() }
 }
 
 #[cfg(test)]
@@ -304,8 +311,11 @@ mod tests {
 
     #[test]
     fn the_recommended_defaults_read_and_add_but_never_delete() {
-        let s = McpSettings::default();
-        assert!(s.enabled);
+        // Off until the user lets assistants in.
+        let off = McpSettings::default();
+        assert!(!off.enabled);
+        assert_eq!(check(&off, "agenda", &json!({})), Err(Refused::Off));
+        let s = recommended();
         for p in Perm::ALL {
             let label = p.label();
             match p {
