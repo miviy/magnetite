@@ -318,7 +318,7 @@ mod tests {
     #[test]
     fn the_window_s_folder_is_always_named_in_full() {
         // Even the saved folder: the assistant's environment may name another.
-        let plain = crate::storage::configured_data_dir().ok().flatten().unwrap_or_else(crate::storage::default_data_dir);
+        let plain = std::env::temp_dir().join("Magnetite");
         let whole = std::path::absolute(&plain).unwrap().display().to_string();
         assert_eq!(super::server_args(&plain).unwrap(), ["mcp", "--data-dir", whole.as_str()]);
         // No full path, no guess: a placeholder and a warning.

@@ -86,8 +86,9 @@ pub struct MagnetiteApp {
 }
 
 impl MagnetiteApp {
-    pub fn new(cc: &eframe::CreationContext<'_>, root: PathBuf, integrated: bool) -> Self {
-        let st = AppState::with_title_bar(Storage::new(root), integrated);
+    pub fn new(ctx: &egui::Context, root: PathBuf, integrated: bool, chosen: crate::folder::Chosen) -> Self {
+        let mut st = AppState::with_title_bar(Storage::new(root), integrated);
+        st.folder_chosen = chosen;
         let mut app = Self {
             st,
             applied_theme: None,
@@ -104,9 +105,58 @@ impl MagnetiteApp {
             applied_mcp: None,
         };
         // Zooming follows the customizable shortcuts instead of egui's fixed keys.
-        cc.egui_ctx.options_mut(|o| o.zoom_with_keyboard = false);
-        app.sync_style(&cc.egui_ctx);
+        ctx.options_mut(|o| o.zoom_with_keyboard = false);
+        app.sync_style(ctx);
         app
+    }
+
+    pub fn settings(&self) -> &model::Settings {
+        &self.st.settings
+    }
+
+    pub fn folder_chosen(&self) -> crate::folder::Chosen {
+        self.st.folder_chosen
+    }
+
+    /// A change of folder asked for in Settings or the welcome.
+    pub fn take_folder_request(&mut self) -> Option<crate::folder::Request> {
+        self.st.folder_request.take()
+    }
+
+    /// A message for the user: `ok` says it went well, otherwise it's a problem.
+    pub fn toast(&mut self, ok: bool, text: String) {
+        if ok { self.st.toast_ok(text) } else { self.st.toast_err(text) }
+    }
+
+    /// Something to know, neither good nor bad.
+    pub fn note(&mut self, text: String) {
+        self.st.toast(text);
+    }
+
+    /// Get ready for the folder to change: finish what is being typed, save
+    /// everything and stop taking assistants' calls. Refused while something
+    /// is still being written into the folder.
+    pub fn leave(&mut self, ctx: &egui::Context) -> Result<(), String> {
+        if self.st.notes_ui.adding_images() {
+            return Err("Images are still being added to a note. Try again once they're in.".into());
+        }
+        if self.st.updater.busy() {
+            return Err("Magnetite is checking for or downloading an update. Try again once it's done.".into());
+        }
+        views::list::finish_pending_rename(ctx, &mut self.st);
+        if !self.st.save_all() {
+            return Err("Magnetite couldn't save everything, so the folder wasn't changed.".into());
+        }
+        // Dropping the listener withdraws its endpoint from the folder.
+        self.assistants = None;
+        Ok(())
+    }
+
+    /// Back to work after `leave`, when the folder didn't change: say why.
+    pub fn resume(&mut self, ctx: &egui::Context, why: String) {
+        self.applied_mcp = None;
+        self.sync_assistants(ctx);
+        self.st.toast_err(why);
     }
 
     /// Take calls from `magnetite mcp` while this window owns the data
@@ -215,7 +265,7 @@ impl MagnetiteApp {
     fn handle_shortcuts(&mut self, ctx: &egui::Context, width: f32) {
         let st = &mut self.st;
         st.key_scopes = Active::default();
-        if st.confirm.is_some() || st.name_dialog.is_some() || st.recording_shortcut.is_some() {
+        if st.confirm.is_some() || st.name_dialog.is_some() || st.recording_shortcut.is_some() || st.welcome.is_some() || st.folder_dialog.is_some() {
             // The modal owns Enter, Escape and text editing shortcuts, and a
             // shortcut being typed in Settings gets every key press.
             return;
@@ -1335,6 +1385,7 @@ impl eframe::App for MagnetiteApp {
         self.guard_close(&ctx);
         self.dialogs(&ctx);
         crate::settings_ui::show(&ctx, &mut self.st);
+        crate::welcome::show(&ctx, &mut self.st);
         crate::palette::show(&ctx, &mut self.st);
         crate::reminders::show(&ctx, &mut self.st);
         self.toasts(&ctx);
@@ -1535,7 +1586,7 @@ mod layout_tests {
         storage.ensure_dirs().unwrap();
         storage.save_settings(&crate::model::Settings { standard_title_bar: true, ..Default::default() }).unwrap();
         let ctx = egui::Context::default();
-        let mut app = MagnetiteApp::new(&eframe::CreationContext::_new_kittest(ctx.clone()), root.clone(), true);
+        let mut app = MagnetiteApp::new(&ctx, root.clone(), true, crate::folder::Chosen::Saved);
         // The launch mode can disagree with the preference loaded for next time.
         assert!(app.st.integrated_title_bar);
         assert!(app.st.settings.standard_title_bar);
@@ -1586,7 +1637,7 @@ mod layout_tests {
     fn tasks_sidebar_keeps_its_width_until_the_divider_is_dragged() {
         let root = std::env::temp_dir().join(format!("magnetite-sidebar-width-{}", std::process::id()));
         let ctx = egui::Context::default();
-        let mut app = MagnetiteApp::new(&eframe::CreationContext::_new_kittest(ctx.clone()), root.clone(), true);
+        let mut app = MagnetiteApp::new(&ctx, root.clone(), true, crate::folder::Chosen::Saved);
         let mut frame = eframe::Frame::_new_kittest();
         let folder = app.st.store.add_folder("Classes");
         for i in 0..30 {
@@ -1634,7 +1685,7 @@ mod layout_tests {
     fn task_and_notes_navigation_survives_minimum_window_and_resize() {
         let root = std::env::temp_dir().join(format!("magnetite-shell-layout-{}", std::process::id()));
         let ctx = egui::Context::default();
-        let mut app = MagnetiteApp::new(&eframe::CreationContext::_new_kittest(ctx.clone()), root.clone(), true);
+        let mut app = MagnetiteApp::new(&ctx, root.clone(), true, crate::folder::Chosen::Saved);
         let mut frame = eframe::Frame::_new_kittest();
         let inbox = app.st.store.inbox_id();
         let task = app.st.store.add_task(inbox, "Study project");
@@ -1735,7 +1786,7 @@ mod entry_tests {
     impl Window {
         fn open(root: &std::path::Path) -> Self {
             let ctx = egui::Context::default();
-            let app = MagnetiteApp::new(&eframe::CreationContext::_new_kittest(ctx.clone()), root.to_path_buf(), true);
+            let app = MagnetiteApp::new(&ctx, root.to_path_buf(), true, crate::folder::Chosen::Saved);
             Self { ctx, app, frame: eframe::Frame::_new_kittest(), time: 0.0, last: None }
         }
 
@@ -1902,8 +1953,8 @@ mod entry_tests {
         for source in [false, true] {
             let root = std::env::temp_dir().join(format!("magnetite-toolbar-focus-{}-{source}", std::process::id()));
             let _ = std::fs::remove_dir_all(&root);
-            std::fs::create_dir_all(root.join("notes/QA")).unwrap();
-            std::fs::write(root.join("notes/QA/T.md"), "say hello there\n").unwrap();
+            std::fs::create_dir_all(root.join("Notes database/QA")).unwrap();
+            std::fs::write(root.join("Notes database/QA/T.md"), "say hello there\n").unwrap();
             let mut w = Window::open(&root);
             w.app.st.settings.note_toolbar.push("case".into());
             w.app.st.settings.editor_markdown = source;
@@ -1945,7 +1996,7 @@ mod entry_tests {
     fn a_class_note_is_edited_formatted_saved_and_reopened_intact() {
         let root = std::env::temp_dir().join(format!("magnetite-formatted-note-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
-        let notes = root.join("notes");
+        let notes = root.join("Notes database");
         let rel = "Biology/Week 3.md";
         let original = "# Cell biology\n\nSee [[Week 2|last week]] first.\n\n| Organelle | Job |\n| --- | --- |\n| Nucleus | DNA |\n| Ribosome |  |\n\n![A cell](cell.png)\n";
         std::fs::create_dir_all(notes.join("Biology")).unwrap();
@@ -2049,7 +2100,7 @@ mod entry_tests {
             use crate::notes::editor::placed_image_sizes;
             let root = std::env::temp_dir().join(format!("magnetite-images-scenario-{}-{source}", std::process::id()));
             let _ = std::fs::remove_dir_all(&root);
-            let notes = root.join("notes");
+            let notes = root.join("Notes database");
             let original = "# Week 1\n\nMitosis has four phases.\n";
             let rel = "CS 101/Week 1.md";
             std::fs::create_dir_all(notes.join("CS 101")).unwrap();
@@ -2131,7 +2182,7 @@ mod entry_tests {
     fn earlier_versions_survive_rename_and_restarts_and_restore_without_loss() {
         let root = std::env::temp_dir().join(format!("magnetite-history-scenario-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
-        let notes = root.join("notes");
+        let notes = root.join("Notes database");
         // Sample data: last week's lecture note, and a task with details.
         let original = "# Recursion\n\nA function that calls itself.\n\n## Base case\nStops the recursion.\n";
         let rel = "CS 101/Lectures/Recursion.md";
@@ -2246,7 +2297,7 @@ mod entry_tests {
     fn an_existing_text_file_stays_literal_through_editing_renaming_and_restarts() {
         let root = std::env::temp_dir().join(format!("magnetite-plain-text-window-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
-        let notes = root.join("notes");
+        let notes = root.join("Notes database");
         std::fs::create_dir_all(notes.join("CS 101")).unwrap();
         let original = "# Not a heading\r\n- [ ] milk **bold?**\r\n1) eggs _maybe_\r\n[[Not a link]] `code` > quote\r\n\tindented line\r\n";
         std::fs::write(notes.join("CS 101/Shopping.txt"), original).unwrap();
@@ -2306,7 +2357,7 @@ mod entry_tests {
     fn a_latex_report_edits_and_reads_through_the_whole_window() {
         let root = std::env::temp_dir().join(format!("magnetite-latex-window-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
-        let notes = root.join("notes");
+        let notes = root.join("Notes database");
         std::fs::create_dir_all(notes.join("Physics")).unwrap();
         let source = "\\title{Pendulum}\n\\begin{document}\n\\maketitle\n\\section{Introduction}\nWe time \\textbf{swings}, see the \\href{https://e.test}{article}.\n\\section{Method}\n\\begin{quote}\nErrors were small.\n\\end{quote}\n\\end{document}\n";
         std::fs::write(notes.join("Physics/Lab report.tex"), source).unwrap();
@@ -2336,7 +2387,7 @@ mod entry_tests {
     fn the_note_graph_opens_linked_notes_and_back_returns_to_it() {
         let root = std::env::temp_dir().join(format!("magnetite-graph-window-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
-        let notes = root.join("notes/CS 101");
+        let notes = root.join("Notes database/CS 101");
         std::fs::create_dir_all(&notes).unwrap();
         std::fs::write(notes.join("Recursion.md"), "# Recursion\n\nProof: [[Induction]]. Cost: [[Big-O]].\n").unwrap();
         std::fs::write(notes.join("Induction.md"), "# Induction\n").unwrap();
@@ -2436,7 +2487,7 @@ mod entry_tests {
     fn typing_then_back_or_the_graph_in_one_frame_keeps_the_typing() {
         let root = std::env::temp_dir().join(format!("magnetite-graph-typing-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
-        let notes = root.join("notes/Bio");
+        let notes = root.join("Notes database/Bio");
         std::fs::create_dir_all(&notes).unwrap();
         std::fs::write(notes.join("A.md"), "# A\n\nSee [[B]].\n").unwrap();
         std::fs::write(notes.join("B.md"), "# B\n").unwrap();
@@ -2505,7 +2556,7 @@ mod entry_tests {
     fn back_skips_a_note_that_cannot_be_opened() {
         let root = std::env::temp_dir().join(format!("magnetite-back-skips-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
-        let notes = root.join("notes/Bio");
+        let notes = root.join("Notes database/Bio");
         std::fs::create_dir_all(&notes).unwrap();
         for name in ["A", "B", "C"] {
             std::fs::write(notes.join(format!("{name}.md")), format!("# {name}\n")).unwrap();
@@ -2550,8 +2601,8 @@ mod entry_tests {
         use crate::notes::graph::Kind;
         let root = std::env::temp_dir().join(format!("magnetite-graph-finding-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
-        let cs = root.join("notes/CS 101");
-        let math = root.join("notes/Math");
+        let cs = root.join("Notes database/CS 101");
+        let math = root.join("Notes database/Math");
         std::fs::create_dir_all(&cs).unwrap();
         std::fs::create_dir_all(&math).unwrap();
         std::fs::write(cs.join("Recursion.md"), "# Recursion\n\n[[Sort]], [[Sorting]] and [[Induction]].\n").unwrap();
@@ -2648,7 +2699,7 @@ mod entry_tests {
     fn the_graph_settles_after_a_drag_that_ends_off_the_graph() {
         let root = std::env::temp_dir().join(format!("magnetite-graph-drag-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
-        let notes = root.join("notes/CS 101");
+        let notes = root.join("Notes database/CS 101");
         std::fs::create_dir_all(&notes).unwrap();
         std::fs::write(notes.join("Recursion.md"), "# Recursion\n\nProof: [[Induction]]. Cost: [[Big-O]].\n").unwrap();
         std::fs::write(notes.join("Induction.md"), "# Induction\n").unwrap();
@@ -2717,7 +2768,7 @@ mod entry_tests {
     fn wiki_link_suggestions_through_the_whole_window() {
         let root = std::env::temp_dir().join(format!("magnetite-wiki-window-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
-        let notes = root.join("notes");
+        let notes = root.join("Notes database");
         std::fs::create_dir_all(notes.join("Physics")).unwrap();
         std::fs::create_dir_all(notes.join("Math")).unwrap();
         let lecture = "# Lecture 1\n\nMomentum.\n";
@@ -2778,7 +2829,7 @@ mod entry_tests {
         w.frame(vec![Event::Text(" review".into())]);
         w.key(Key::S, Modifiers::COMMAND);
         assert_eq!(
-            std::fs::read_to_string(root.join("notes/Notes/Cell division.md")).unwrap(),
+            std::fs::read_to_string(root.join("Notes database/Notes/Cell division.md")).unwrap(),
             "Cell division\nMitosis review"
         );
         std::fs::remove_dir_all(root).unwrap();
@@ -2927,7 +2978,7 @@ mod entry_tests {
             let _ = window.ctx.run_ui(raw, |ui| app.logic(ui.ctx(), &mut window.frame));
         }
         assert!(app.st.reminder_alerts.contains(&id));
-        assert!(root.join("tasks.json").is_file());
+        assert!(root.join("Tasks/tasks.json").is_file());
         std::fs::remove_dir_all(root).unwrap();
     }
 
@@ -3136,7 +3187,7 @@ mod entry_tests {
         // Saved, and still in effect after reopening.
         std::thread::sleep(TASK_SAVE_DEBOUNCE + Duration::from_millis(150));
         w.frame(vec![]);
-        let saved = std::fs::read_to_string(root.join("settings.json")).unwrap();
+        let saved = std::fs::read_to_string(root.join("Settings/settings.json")).unwrap();
         assert!(saved.contains("\"new_task\"") && saved.contains("Cmd+Alt+T"), "{saved}");
         drop(w);
         let mut w = Window::open(&root);
@@ -3337,7 +3388,7 @@ mod entry_tests {
         std::thread::sleep(TASK_SAVE_DEBOUNCE + Duration::from_millis(150));
         window.frame(vec![]);
         assert!(!window.app.st.store.dirty);
-        let on_disk = std::fs::read_to_string(root.join("tasks.json")).unwrap();
+        let on_disk = std::fs::read_to_string(root.join("Tasks/tasks.json")).unwrap();
         assert!(on_disk.contains("Geology quiz") && on_disk.contains("Read chapter 4"));
         drop(window);
 

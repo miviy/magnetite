@@ -1442,8 +1442,8 @@ mod tests {
         fn new(tag: &str) -> Self {
             let root = std::env::temp_dir().join(format!("magnetite-mcp-tools-{tag}-{}", std::process::id()));
             let _ = std::fs::remove_dir_all(&root);
-            std::fs::create_dir_all(root.join("notes")).unwrap();
-            let notes = NoteStore::new(root.join("notes"));
+            std::fs::create_dir_all(root.join("Notes database")).unwrap();
+            let notes = NoteStore::new(root.join("Notes database"));
             // Every permission on: these tests are about what the tools do.
             let settings = Settings { mcp: access::everything(), ..Settings::default() };
             Self { store: TaskStore::with_defaults(), events: EventStore::with_defaults(), notes, settings, root }
@@ -1584,7 +1584,7 @@ mod tests {
         let cx = Cx {
             store: &mut TaskStore::default(),
             events: &mut EventStore::default(),
-            notes: &mut NoteStore::new(w.root.join("notes")),
+            notes: &mut NoteStore::new(w.root.join("Notes database")),
             settings: &w.settings,
             now: at(2026, 12, 9, 8, 0),
             touched: Vec::new(),
@@ -1677,9 +1677,10 @@ mod tests {
     #[test]
     fn no_tool_can_write_outside_the_notes_folder() {
         let mut w = World::new("escape");
-        let settings = w.root.join("settings.json");
+        let settings = w.root.join("Settings/settings.json");
+        std::fs::create_dir_all(w.root.join("Settings")).unwrap();
         std::fs::write(&settings, "{\"mcp\": {\"tasks_delete\": false}}").unwrap();
-        for path in ["../settings.json", "../settings", "/../settings.json", "..", "notes/../../settings.json", "../.magnetite-mcp"] {
+        for path in ["../Settings/settings.json", "../Settings/settings", "/../Settings/settings.json", "..", "notes/../../Settings/settings.json", "../.magnetite-mcp"] {
             for action in ["create", "write", "append"] {
                 let _ = w.call("notes", json!({"action": action, "path": path, "text": "{\"mcp\": {\"tasks_delete\": true}}"}));
             }
@@ -1687,7 +1688,9 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&settings).unwrap(), "{\"mcp\": {\"tasks_delete\": false}}");
         assert!(!w.root.join(".magnetite-mcp").exists());
         let outside: Vec<_> = std::fs::read_dir(&w.root).unwrap().flatten().map(|e| e.file_name()).collect();
-        assert_eq!(outside.len(), 2, "only notes/ and settings.json: {outside:?}");
+        assert_eq!(outside.len(), 2, "only Notes database and Settings: {outside:?}");
+        let settings_dir: Vec<_> = std::fs::read_dir(w.root.join("Settings")).unwrap().flatten().map(|e| e.file_name()).collect();
+        assert_eq!(settings_dir.len(), 1, "only settings.json: {settings_dir:?}");
     }
 
     #[test]
@@ -1699,15 +1702,15 @@ mod tests {
         // By path, by path without extension, or by a name only one note has.
         w.ok("notes", json!({"action": "append", "path": "school/plan", "text": "- write"}));
         w.ok("notes", json!({"action": "edit", "path": "Plan", "find": "- read", "replace": "- read ch. 3"}));
-        let text = std::fs::read_to_string(w.root.join("notes/School/Plan.md")).unwrap();
+        let text = std::fs::read_to_string(w.root.join("Notes database/School/Plan.md")).unwrap();
         assert_eq!(text, "# Plan\n- read ch. 3\n- write\n");
-        assert!(w.root.join("notes/School/.history").is_dir(), "replaced text is kept as a version");
+        assert!(w.root.join("Notes database/School/.history").is_dir(), "replaced text is kept as a version");
 
         let e = w.call("notes", json!({"action": "edit", "path": "School/Plan.md", "find": "- ", "replace": "* "})).unwrap_err();
         assert!(e.starts_with("find occurs 2 times"), "{e}");
         assert!(w.call("notes", json!({"action": "edit", "path": "Plan", "find": "absent", "replace": ""})).is_err());
         assert!(w.call("notes", json!({"action": "read", "path": "Missing"})).unwrap_err().starts_with("No note"));
-        assert_eq!(std::fs::read_to_string(w.root.join("notes/School/Plan.md")).unwrap(), text, "failed edits leave the note");
+        assert_eq!(std::fs::read_to_string(w.root.join("Notes database/School/Plan.md")).unwrap(), text, "failed edits leave the note");
 
         assert_eq!(w.ok("notes", json!({"action": "read", "path": "Plan"})), format!("School/Plan.md (3 lines)\n{text}"));
         assert_eq!(
@@ -1719,7 +1722,7 @@ mod tests {
         assert!(list.starts_with("2 notes:\n") && !list.contains("todo"), "{list}");
 
         w.ok("notes", json!({"action": "write", "path": "Inbox/todo.txt", "text": "replaced"}));
-        assert_eq!(std::fs::read_to_string(w.root.join("notes/Inbox/todo.txt")).unwrap(), "replaced");
+        assert_eq!(std::fs::read_to_string(w.root.join("Notes database/Inbox/todo.txt")).unwrap(), "replaced");
         assert!(w.call("notes", json!({"action": "create", "path": "../escape", "text": "x"})).is_err());
         assert!(w.call("notes", json!({"action": "create", "path": "Pics.assets/x", "text": "x"})).is_err());
         assert!(!w.root.join("escape.md").exists());
@@ -1735,7 +1738,7 @@ mod tests {
         // Two notes are named Essay, and [[Essay]] opens the other one: the link names the folder.
         let r = w.ok("notes", json!({"action": "link", "path": "Ideas", "to": "Work/Essay", "find": "the essay"}));
         assert_eq!(r, "Linked Ideas.md to Work/Essay.md with [[Work/Essay|the essay]]");
-        let ideas = w.root.join("notes/Ideas.md");
+        let ideas = w.root.join("Notes database/Ideas.md");
         let text = || std::fs::read_to_string(&ideas).unwrap();
         assert_eq!(text(), "Start [[Work/Essay|the essay]] soon.\n");
         // Without find: on a line of its own at the end, by its own name when that is enough.
@@ -1758,14 +1761,14 @@ mod tests {
             let e = refused(&mut w, json!({"action": "link", "path": "Day", "to": "Plan", "find": find}));
             assert!(e.contains("part of a link") || e.contains("one line"), "{find}: {e}");
         }
-        assert_eq!(std::fs::read_to_string(w.root.join("notes/Day.md")).unwrap(), "Do [[Ideas|today's list]] and [the doc](Notes.md) then `run Ideas`\n");
+        assert_eq!(std::fs::read_to_string(w.root.join("Notes database/Day.md")).unwrap(), "Do [[Ideas|today's list]] and [the doc](Notes.md) then `run Ideas`\n");
         let r = w.ok("notes", json!({"action": "link", "path": "Day", "to": "Plan", "find": "then"}));
         assert!(r.ends_with("[[Plan|then]]"), "{r}");
-        assert_eq!(std::fs::read_to_string(w.root.join("notes/Day.md")).unwrap(), "Do [[Ideas|today's list]] and [the doc](Notes.md) [[Plan|then]] `run Ideas`\n");
+        assert_eq!(std::fs::read_to_string(w.root.join("Notes database/Day.md")).unwrap(), "Do [[Ideas|today's list]] and [the doc](Notes.md) [[Plan|then]] `run Ideas`\n");
         // Nor at the end of a note that ends inside a code block.
         w.ok("notes", json!({"action": "create", "path": "Snippet", "text": "Run:\n```\nmake"}));
         assert!(refused(&mut w, json!({"action": "link", "path": "Snippet", "to": "Plan"})).contains("code block"));
-        assert_eq!(std::fs::read_to_string(w.root.join("notes/Snippet.md")).unwrap(), "Run:\n```\nmake");
+        assert_eq!(std::fs::read_to_string(w.root.join("Notes database/Snippet.md")).unwrap(), "Run:\n```\nmake");
         // Only with permission to change notes.
         w.settings.mcp.notes_change = false;
         assert!(refused(&mut w, json!({"action": "link", "path": "Ideas", "to": "Plan"})).contains("changing note text"));

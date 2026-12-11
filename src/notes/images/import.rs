@@ -124,7 +124,6 @@ impl Imports {
     }
 
     /// Whether files are still being added.
-    #[cfg(test)]
     pub(crate) fn busy(&self) -> bool {
         self.pending > 0
     }

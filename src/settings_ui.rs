@@ -13,7 +13,6 @@
 
 use std::collections::VecDeque;
 use std::fmt::Write as _;
-use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use chrono::NaiveDateTime;
@@ -100,7 +99,6 @@ const REMINDER_CHOICES: [u32; 5] = [5, 10, 15, 30, 60];
 
 const OPEN_TAB_ID: &str = "tempo.settings.open";
 const ARCHIVE_ID: &str = "tempo.settings.archive";
-const DIR_INPUT_ID: &str = "tempo.settings.dir_input";
 const ZOOM_ID: &str = "tempo.settings.zoom_pending";
 
 fn temp_id(key: &str) -> egui::Id {
@@ -132,8 +130,10 @@ struct ArchiveView {
 struct Pending {
     open_folder: bool,
     copy_path: bool,
-    apply_dir: Option<String>,
-    reset_dir: bool,
+    /// Move or change the Magnetite folder (a dialog).
+    change_folder: bool,
+    /// Run the welcome again.
+    welcome: bool,
     export: bool,
     test_notification: bool,
     toggle_archive: bool,
@@ -288,7 +288,6 @@ fn forget_temp_state(ctx: &egui::Context) {
         ctx.data_mut(|d| {
             d.remove::<SettingsTab>(temp_id(OPEN_TAB_ID));
             d.remove::<Arc<ArchiveView>>(temp_id(ARCHIVE_ID));
-            d.remove::<Option<DataFolderEdit>>(temp_id(DIR_INPUT_ID));
             d.remove::<f32>(temp_id(ZOOM_ID));
             d.remove::<String>(temp_id(shortcuts::QUERY_ID));
             d.remove::<bool>(temp_id(shortcuts::ONLY_CONFLICTS_ID));
@@ -389,55 +388,52 @@ fn notifications_section(ui: &mut egui::Ui, s: &Settings, pending: &mut Pending)
 
 fn data_section(ui: &mut egui::Ui, st: &AppState, pal: &Palette, archive: Option<&ArchiveView>, pending: &mut Pending) {
     section(ui, "Data", |ui| {
+        ui.label("Magnetite folder");
         let root = st.storage.root.display().to_string();
-        ui.label("Current data folder");
         ui.add(egui::Label::new(RichText::new(&root).monospace()).selectable(true).wrap());
-        ui.horizontal(|ui| {
-            if ui.button("Open data folder").on_hover_text("Show it in your file manager").clicked() {
+        note(
+            ui,
+            pal,
+            &format!(
+                "Everything Magnetite keeps is in this folder: notes in {}, and {}, {}, {} and {} beside them.",
+                storage::NOTES_DIR,
+                storage::TASKS_DIR,
+                storage::CALENDAR_DIR,
+                storage::SETTINGS_DIR,
+                storage::EXPORTS_DIR
+            ),
+        );
+        ui.horizontal_wrapped(|ui| {
+            if ui.button("Show folder").on_hover_text("Show it in your file manager").clicked() {
                 pending.open_folder = true;
             }
             if ui.button("Copy path").clicked() {
                 pending.copy_path = true;
             }
-        });
-
-        egui::CollapsingHeader::new("Change location\u{2026}").id_salt("tempo.settings.change_dir").show(ui, |ui| {
-            let id = temp_id(DIR_INPUT_ID);
-            // Take the form out before drawing: TextEdit needs mutable access
-            // and egui widgets may lock the same context while they render.
-            let mut form = ui.data_mut(|d| d.get_temp_mut_or_default::<Option<DataFolderEdit>>(id).take())
-                .unwrap_or_else(DataFolderEdit::load);
-            if let Some(error) = &form.read_error {
-                ui.colored_label(pal.danger, error);
-            } else {
-                ui.label("Saved startup folder");
-                ui.add(egui::Label::new(RichText::new(&form.saved).monospace()).selectable(true).wrap());
+            let locked = st.folder_chosen.locked_reason();
+            let change = ui
+                .add_enabled(locked.is_none(), egui::Button::new("Move or change folder\u{2026}"))
+                .on_hover_text("Move or copy everything to another place, or use another folder");
+            let change = match &locked {
+                Some(why) => change.on_disabled_hover_text(why.as_str()),
+                None => change,
+            };
+            if change.clicked() {
+                pending.change_folder = true;
             }
-            ui.horizontal(|ui| {
-                ui.label("New folder");
-                pending.reset_dir |= preferences::reset_arrow(ui, "Startup folder", form.has_override || form.draft != form.saved);
-            });
-            let field = ui.add(egui::TextEdit::singleline(&mut form.draft)
-                .hint_text("/full/path/to/folder").desired_width(f32::INFINITY));
-            let edited = form.draft != form.saved;
-            let enter = field.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
-            ui.horizontal(|ui| {
-                if ui.add_enabled(edited, egui::Button::new("Apply")).clicked() || (edited && enter) {
-                    pending.apply_dir = Some(form.draft.clone());
-                }
-            });
-            note(ui, pal, "Folder changes apply after a restart. To take your tasks and notes with you: apply the new location, quit Magnetite so it saves everything, copy the current folder's contents to the new location, then start Magnetite again.");
-            if let Some(warning) = form.launch_warning {
-                ui.colored_label(pal.warn, warning);
+            if ui.button("Run the welcome again\u{2026}").on_hover_text("The setup shown the first time: folder, look and sections").clicked() {
+                pending.welcome = true;
             }
-            ui.data_mut(|d| *d.get_temp_mut_or_default::<Option<DataFolderEdit>>(id) = Some(form));
         });
+        if let Some(why) = st.folder_chosen.locked_reason() {
+            ui.colored_label(pal.warn, why);
+        }
 
         ui.add_space(4.0);
         ui.horizontal_wrapped(|ui| {
             if ui
                 .button("\u{2b07} Export tasks to Markdown")
-                .on_hover_text("Writes export-YYYY-MM-DD.md into the data folder, grouped by folder and list")
+                .on_hover_text("Writes export-YYYY-MM-DD.md into the Exports folder, grouped by folder and list")
                 .clicked()
             {
                 pending.export = true;
@@ -540,16 +536,13 @@ fn run_pending(ctx: &egui::Context, st: &mut AppState, p: Pending) {
         ctx.copy_text(st.storage.root.display().to_string());
         st.toast("Path copied");
     }
-    if p.reset_dir {
-        match storage::reset_data_dir() {
-            Ok(()) => {
-                ctx.data_mut(|d| d.remove::<Option<DataFolderEdit>>(temp_id(DIR_INPUT_ID)));
-                st.toast_ok("Restored the default startup folder");
-            }
-            Err(e) => st.toast_err(format!("Could not reset the startup folder: {e}")),
-        }
-    } else if let Some(text) = p.apply_dir {
-        apply_data_dir(ctx, st, &text);
+    if p.change_folder && st.folder_chosen.locked_reason().is_none() {
+        st.folder_dialog = Some(Box::new(crate::welcome::FolderDialog::new(st.storage.root.clone())));
+    }
+    if p.welcome {
+        let wizard = crate::welcome::Wizard::again(&st.settings, st.storage.root.clone(), st.folder_chosen.locked_reason());
+        st.welcome = Some(Box::new(wizard));
+        st.show_settings = false;
     }
     if p.export {
         export_tasks(st);
@@ -591,108 +584,9 @@ fn run_pending(ctx: &egui::Context, st: &mut AppState, p: Pending) {
     }
 }
 
-fn home_dir() -> Option<PathBuf> {
-    let var = if cfg!(windows) { "USERPROFILE" } else { "HOME" };
-    std::env::var_os(var).filter(|v| !v.is_empty()).map(PathBuf::from)
-}
-
-/// Validate the text typed as a new data location. Accepts surrounding
-/// quotes (pasted paths) and a leading `~` for the home folder; requires an
-/// absolute path that differs from the current one.
-fn resolve_new_data_dir(input: &str, current: &Path, home: Option<&Path>) -> Result<PathBuf, String> {
-    let mut s = input.trim();
-    for q in ['"', '\''] {
-        if s.len() >= 2 && s.starts_with(q) && s.ends_with(q) {
-            s = s[1..s.len() - 1].trim();
-        }
-    }
-    if s.is_empty() {
-        return Err("Enter the full path of a folder".to_string());
-    }
-    let path = match s.strip_prefix('~') {
-        Some(rest) if rest.is_empty() || rest.starts_with(['/', '\\']) => {
-            let home = home.ok_or_else(|| "Could not find your home folder; enter a full path".to_string())?;
-            home.join(rest.trim_start_matches(['/', '\\']))
-        }
-        _ => PathBuf::from(s),
-    };
-    if !path.is_absolute() {
-        return Err(format!("\u{201c}{s}\u{201d} is not a full path (it must start from the drive or root folder)"));
-    }
-    if path == current {
-        return Err("That is already the data folder".to_string());
-    }
-    Ok(path)
-}
-
-/// Loaded only while the location editor is in use. Keeps filesystem and
-/// environment lookups out of the settings render loop.
-#[derive(Clone)]
-struct DataFolderEdit {
-    saved: String,
-    draft: String,
-    has_override: bool,
-    read_error: Option<String>,
-    launch_warning: Option<&'static str>,
-}
-
-impl DataFolderEdit {
-    fn load() -> Self {
-        let configured = storage::configured_data_dir();
-        let read_error = configured.as_ref().err().map(|e| format!("Could not read the saved folder: {e}"));
-        let path = configured.unwrap_or_default();
-        // An unreadable saved pointer is still an override the user can reset.
-        let has_override = path.is_some() || read_error.is_some();
-        let saved = path.unwrap_or_else(storage::default_data_dir).display().to_string();
-        let launch_warning = if std::env::args_os().skip(1).any(|arg| arg == "--data-dir") {
-            Some("--data-dir overrides the saved folder for this launch.")
-        } else if std::env::var_os("MAGNETITE_DIR").is_some_and(|v| !v.is_empty()) {
-            Some("MAGNETITE_DIR overrides the saved folder while it is set.")
-        } else if std::env::var_os("TEMPO_DIR").is_some_and(|v| !v.is_empty()) {
-            Some("TEMPO_DIR overrides the saved folder while it is set.")
-        } else {
-            None
-        };
-        Self { draft: saved.clone(), saved, has_override, read_error, launch_warning }
-    }
-}
-
-fn apply_data_dir(ctx: &egui::Context, st: &mut AppState, text: &str) {
-    let configured = match storage::configured_data_dir() {
-        Ok(path) => path.unwrap_or_else(storage::default_data_dir),
-        // An undecodable pointer can be replaced; startup falls back to the default.
-        Err(error) if error.kind() == std::io::ErrorKind::InvalidData => storage::default_data_dir(),
-        Err(error) => {
-            st.toast_err(format!("Could not read the saved data folder: {error}"));
-            return;
-        }
-    };
-    let path = match resolve_new_data_dir(text, &configured, home_dir().as_deref()) {
-        Ok(p) => p,
-        Err(e) => {
-            st.toast_err(e);
-            return;
-        }
-    };
-    if path.exists() && !path.is_dir() {
-        st.toast_err(format!("{} is a file, not a folder", path.display()));
-        return;
-    }
-    if let Err(e) = std::fs::create_dir_all(&path) {
-        st.toast_err(format!("Could not create {}: {e}", path.display()));
-        return;
-    }
-    if let Err(e) = storage::set_data_dir(&path) {
-        st.toast_err(format!("Could not save the new location: {e}"));
-        return;
-    }
-    st.toast_ok(format!("Saved {} as the startup folder.", path.display()));
-    ctx.data_mut(|d| d.remove::<Option<DataFolderEdit>>(temp_id(DIR_INPUT_ID)));
-}
-
 fn export_tasks(st: &mut AppState) {
     let md = export_markdown(&st.store);
-    let path = st.storage.root.join(format!("export-{}.md", st.today.format("%Y-%m-%d")));
+    let path = st.storage.exports_dir().join(format!("export-{}.md", st.today.format("%Y-%m-%d")));
     match storage::atomic_write(&path, md.as_bytes()) {
         Ok(()) => {
             let n = st.store.tasks.len();
@@ -1059,33 +953,7 @@ mod tests {
         assert!(none.is_empty());
     }
 
-    #[test]
-    fn new_data_dir_validation() {
-        let (cur, home) = if cfg!(windows) {
-            (PathBuf::from(r"C:\Users\me\Documents\Magnetite"), PathBuf::from(r"C:\Users\me"))
-        } else {
-            (PathBuf::from("/home/me/Documents/Magnetite"), PathBuf::from("/home/me"))
-        };
-        let h = Some(home.as_path());
-        assert!(resolve_new_data_dir("", &cur, h).is_err());
-        assert!(resolve_new_data_dir("   ", &cur, h).is_err());
-        assert!(resolve_new_data_dir("relative/dir", &cur, h).is_err());
-        assert!(resolve_new_data_dir("\"\"", &cur, h).is_err());
-        assert_eq!(resolve_new_data_dir("~/Sync/Magnetite", &cur, h), Ok(home.join("Sync/Magnetite")));
-        assert_eq!(resolve_new_data_dir("~", &cur, h), Ok(home.join("")));
-        assert!(resolve_new_data_dir("~other/x", &cur, h).is_err(), "~user is not expanded");
-        assert!(resolve_new_data_dir("~/x", &cur, None).is_err());
-        assert_eq!(
-            resolve_new_data_dir(&cur.display().to_string(), &cur, h),
-            Err("That is already the data folder".to_string())
-        );
-        if !cfg!(windows) {
-            assert_eq!(resolve_new_data_dir("  '/mnt/My Data'  ", &cur, h), Ok(PathBuf::from("/mnt/My Data")));
-            assert_eq!(resolve_new_data_dir("\"/tmp/x\"", &cur, h), Ok(PathBuf::from("/tmp/x")));
-        }
-    }
-
-    fn tmp_storage(tag: &str) -> (Storage, PathBuf) {
+    fn tmp_storage(tag: &str) -> (Storage, std::path::PathBuf) {
         let dir = std::env::temp_dir().join(format!("tempo-settings-{tag}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();

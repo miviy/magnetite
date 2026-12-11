@@ -265,6 +265,8 @@ pub enum PickKind {
     Calendar,
     Image,
     Font,
+    /// A folder (where the Magnetite folder goes, or is now).
+    Folder,
 }
 
 /// Show the system's "open file" dialog on a helper thread.
@@ -287,6 +289,7 @@ fn no_picker(kind: PickKind) -> &'static str {
         PickKind::Calendar => "No file chooser is available. Drop the .ics file onto the window instead.",
         PickKind::Image => "No file chooser is available. Drop the image onto the note instead.",
         PickKind::Font => "No file chooser is available on this computer.",
+        PickKind::Folder => "No folder chooser is available. Type the folder's full path instead.",
     }
 }
 
@@ -314,6 +317,7 @@ pub(crate) fn pick_file(kind: PickKind) -> Picked {
             "Choose a font",
             "*.ttf *.otf *.ttc *.otc *.TTF *.OTF *.TTC *.OTC",
         ),
+        PickKind::Folder => return pick_folder(),
     };
     let candidates: Vec<Command> = if cfg!(target_os = "macos") {
         let mut c = Command::new("/usr/bin/osascript");
@@ -334,6 +338,7 @@ pub(crate) fn pick_file(kind: PickKind) -> Picked {
             PickKind::Calendar => "Calendar files (.ics)",
             PickKind::Image => "Images",
             PickKind::Font => "Fonts",
+            PickKind::Folder => "Folders",
         };
         let mut z = Command::new("zenity");
         z.args(["--file-selection", &format!("--title={title}"), &format!("--file-filter={label} | {patterns}")]);
@@ -341,6 +346,52 @@ pub(crate) fn pick_file(kind: PickKind) -> Picked {
         k.args(["--getopenfilename", ".", &format!("{patterns}|{label}")]);
         vec![z, k]
     };
+    run_chooser(candidates, kind)
+}
+
+/// The folder chooser of the system.
+fn pick_folder() -> Picked {
+    const PROMPT: &str = "Choose a folder";
+    let candidates: Vec<Command> = if cfg!(target_os = "macos") {
+        let mut c = Command::new("/usr/bin/osascript");
+        c.args(["-e", &format!(r#"POSIX path of (choose folder with prompt "{PROMPT}")"#)]);
+        vec![c]
+    } else if cfg!(windows) {
+        let mut c = system_tool("", "WindowsPowerShell\\v1.0\\powershell.exe", "powershell.exe");
+        let script = format!(
+            "[Console]::OutputEncoding = [Text.Encoding]::UTF8; Add-Type -AssemblyName System.Windows.Forms; \
+             $d = New-Object System.Windows.Forms.FolderBrowserDialog; $d.Description = '{PROMPT}'; $d.ShowNewFolderButton = $true; \
+             if ($d.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {{ [Console]::Out.Write($d.SelectedPath) }}"
+        );
+        c.args(["-NoProfile", "-NonInteractive", "-STA", "-Command", &script]);
+        vec![c]
+    } else {
+        let mut z = Command::new("zenity");
+        z.args(["--file-selection", "--directory", &format!("--title={PROMPT}")]);
+        let mut k = Command::new("kdialog");
+        k.args(["--getexistingdirectory", ".", "--title", PROMPT]);
+        vec![z, k]
+    };
+    // macOS ends a folder's path with a slash.
+    run_chooser(candidates, PickKind::Folder).map(|picked| picked.map(without_trailing_slash))
+}
+
+fn without_trailing_slash(path: PathBuf) -> PathBuf {
+    let mut s = path.into_os_string();
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::{OsStrExt, OsStringExt};
+        let mut bytes = std::mem::take(&mut s).into_vec();
+        while bytes.len() > 1 && bytes.last() == Some(&b'/') {
+            bytes.pop();
+        }
+        s = std::ffi::OsStr::from_bytes(&bytes).to_os_string();
+    }
+    PathBuf::from(s)
+}
+
+/// Run the first chooser that is there; `Ok(None)` when cancelled.
+fn run_chooser(candidates: Vec<Command>, kind: PickKind) -> Picked {
     let mut failed = None;
     for mut cmd in candidates {
         cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());

@@ -633,6 +633,23 @@ impl Target {
     }
 }
 
+/// A folder to switch to, and what to do to get there.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Request {
+    pub target: Target,
+    pub action: Action,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Action {
+    /// Copy or move a folder's data into the new one (`Target::New` only).
+    Bring(transfer::Source, transfer::Mode),
+    /// Start an empty folder (`Target::New` only).
+    Fresh,
+    /// Open the folder that is there (`Target::Existing` or `Target::Older`).
+    Use,
+}
+
 /// Check the folder named `name` in `location` as the Magnetite folder,
 /// `current` being the one in use (if any).
 pub fn check(location: &Path, name: &str, current: Option<&Path>) -> Result<Target, String> {

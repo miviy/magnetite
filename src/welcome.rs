@@ -1,0 +1,955 @@
+//! The welcome: sets Magnetite up the first time it opens (where its folder
+//! goes, how it looks, which sections it shows) and explains how it works.
+//! It runs again from Settings > Data, and its folder step is also the
+//! dialog there that moves or changes the folder.
+//!
+//! Nothing here changes anything on disk. The welcome hands back a
+//! `folder::Request`, which the window (`shell`) carries out, and the look
+//! chosen, which goes into the folder's settings.
+
+use std::path::{Path, PathBuf};
+use std::sync::mpsc::Receiver;
+
+use eframe::egui::{self, RichText};
+
+use crate::feeds::{self, PickKind, Picked};
+use crate::folder::transfer::{Mode, Source};
+use crate::folder::{self, Action, Found, Request, Target};
+use crate::fonts::{self, Area, Preset};
+use crate::icons::{self, Icon};
+use crate::model::{FontSettings, Settings, ThemeChoice, LIST_COLORS};
+use crate::shortcuts::{Action as Shortcut, Keymap};
+use crate::state::AppState;
+use crate::storage;
+use crate::theme;
+
+/// What the welcome sets: the look, and the sections shown.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Look {
+    pub theme: ThemeChoice,
+    pub accent: [u8; 3],
+    pub zoom: f32,
+    pub fonts: FontSettings,
+    pub editor_font_size: f32,
+    pub tasks_section: bool,
+    pub calendar_section: bool,
+    pub notes_section: bool,
+}
+
+impl Look {
+    pub fn of(s: &Settings) -> Self {
+        Self {
+            theme: s.theme,
+            accent: s.accent,
+            zoom: s.zoom,
+            fonts: s.fonts.clone(),
+            editor_font_size: s.editor_font_size,
+            tasks_section: s.tasks_section,
+            calendar_section: s.calendar_section,
+            notes_section: s.notes_section,
+        }
+    }
+
+    pub fn apply(&self, s: &mut Settings) {
+        s.theme = self.theme;
+        s.accent = self.accent;
+        s.zoom = self.zoom;
+        s.fonts = self.fonts.clone();
+        s.editor_font_size = self.editor_font_size;
+        s.tasks_section = self.tasks_section;
+        s.calendar_section = self.calendar_section;
+        s.notes_section = self.notes_section;
+    }
+}
+
+/// How the welcome ended.
+pub enum Outcome {
+    Cancel,
+    /// `request` is the folder to set up or change to, if any.
+    Finish { look: Box<Look>, request: Option<Request> },
+}
+
+// ---------------------------------------------------------------------------
+// Choosing the folder
+// ---------------------------------------------------------------------------
+
+/// Where the Magnetite folder goes and what comes into it: the welcome's
+/// folder step, and the dialog that moves or changes the folder.
+pub struct FolderStep {
+    /// The folder it goes in, as typed or chosen.
+    location: String,
+    name: String,
+    /// The folder in use, when changing it.
+    current: Option<PathBuf>,
+    /// Data from an earlier version (first run).
+    found: Vec<Found>,
+    /// Which of `found` comes into the new folder; `None` starts it empty.
+    bring: Option<usize>,
+    mode: Mode,
+    /// Changing to a new folder: start it empty, leaving the data where it is.
+    start_empty: bool,
+    /// `folder::check` of the location and name as they were typed.
+    checked: Option<(String, String, Result<Target, String>)>,
+    picking: Option<Receiver<Picked>>,
+    pick_error: Option<String>,
+}
+
+impl FolderStep {
+    /// The first run: a new folder in Documents, bringing the data found.
+    pub fn first_run(found: Vec<Found>) -> Self {
+        let location = folder::default_location().map(|p| shown(&p)).unwrap_or_default();
+        // Data in a temporary folder is a test copy: offered, not chosen.
+        let bring = found.first().filter(|f| !f.temporary).map(|_| 0);
+        Self::new(location, folder::DEFAULT_NAME.to_owned(), None, found, bring)
+    }
+
+    /// Changing the folder in use: the same name, beside it to begin with.
+    pub fn change(current: PathBuf) -> Self {
+        let location = current.parent().map(shown).unwrap_or_default();
+        let name = current.file_name().map_or_else(|| folder::DEFAULT_NAME.to_owned(), |n| n.to_string_lossy().into_owned());
+        Self::new(location, name, Some(current), Vec::new(), None)
+    }
+
+    fn new(location: String, name: String, current: Option<PathBuf>, found: Vec<Found>, bring: Option<usize>) -> Self {
+        Self { location, name, current, found, bring, mode: Mode::Move, start_empty: false, checked: None, picking: None, pick_error: None }
+    }
+
+    /// What the folder as typed would be (looked at again only after a change).
+    fn status(&mut self) -> Result<Target, String> {
+        let stale = self.checked.as_ref().is_none_or(|(l, n, _)| *l != self.location || *n != self.name);
+        if stale {
+            let result = folder::check(&typed_path(&self.location), &self.name, self.current.as_deref());
+            self.checked = Some((self.location.clone(), self.name.clone(), result));
+        }
+        self.checked.as_ref().map_or_else(|| Err(String::new()), |(_, _, r)| r.clone())
+    }
+
+    /// What to do, looking at the folder once more.
+    pub fn request(&self) -> Result<Request, String> {
+        let target = folder::check(&typed_path(&self.location), &self.name, self.current.as_deref())?;
+        let action = match (&target, &self.current) {
+            (Target::New(_), Some(current)) if !self.start_empty => Action::Bring(Source::Folder(current.clone()), self.mode),
+            (Target::New(_), Some(_)) => Action::Fresh,
+            (Target::New(_), None) => match self.bring.and_then(|i| self.found.get(i)) {
+                Some(found) => Action::Bring(Source::Older(found.folder.clone()), self.mode),
+                None => Action::Fresh,
+            },
+            (Target::Existing(_) | Target::Older(_), _) => Action::Use,
+        };
+        Ok(Request { target, action })
+    }
+
+    /// The button that carries out the change.
+    fn verb(&mut self) -> &'static str {
+        match (self.status(), self.current.is_some()) {
+            (Ok(Target::New(_)), true) if self.start_empty => "Start the new folder",
+            (Ok(Target::New(_)), true) if self.mode == Mode::Copy => "Copy",
+            (Ok(Target::New(_)), true) => "Move",
+            _ => "Switch",
+        }
+    }
+
+    fn take_pick(&mut self) {
+        let Some(picked) = self.picking.as_ref().and_then(|rx| rx.try_recv().ok()) else { return };
+        self.picking = None;
+        match picked {
+            Ok(Some(path)) => {
+                // A Magnetite folder (or one from before) picked itself is
+                // the folder, not the place for a new one.
+                let is_one = matches!(folder::kind(&path), Ok(folder::Kind::Magnetite | folder::Kind::Older));
+                match (is_one, path.parent(), path.file_name()) {
+                    (true, Some(parent), Some(name)) => {
+                        self.location = shown(parent);
+                        self.name = name.to_string_lossy().into_owned();
+                    }
+                    _ => self.location = shown(&path),
+                }
+                self.pick_error = None;
+            }
+            Ok(None) => {}
+            Err(e) => self.pick_error = Some(e),
+        }
+    }
+
+    pub fn ui(&mut self, ui: &mut egui::Ui) {
+        self.take_pick();
+        let weak = ui.visuals().weak_text_color();
+        egui::Grid::new("folder_step").num_columns(2).spacing([10.0, 8.0]).show(ui, |ui| {
+            ui.label("Put it in");
+            ui.horizontal(|ui| {
+                let choosing = self.picking.is_some();
+                let button = ui
+                    .add_enabled(!choosing, egui::Button::new(if choosing { "Choosing\u{2026}" } else { "Choose\u{2026}" }))
+                    .on_hover_text("Choose the folder it goes in");
+                if button.clicked() {
+                    self.picking = Some(feeds::start_pick(ui.ctx().clone(), PickKind::Folder));
+                }
+                ui.add(egui::TextEdit::singleline(&mut self.location).hint_text("Documents").desired_width(f32::INFINITY));
+            });
+            ui.end_row();
+            ui.label("Folder name");
+            ui.add(egui::TextEdit::singleline(&mut self.name).hint_text(folder::DEFAULT_NAME).desired_width(220.0));
+            ui.end_row();
+        });
+        if let Some(error) = &self.pick_error {
+            ui.colored_label(ui.visuals().error_fg_color, error);
+        }
+        ui.add_space(6.0);
+        let status = self.status();
+        let path = match &status {
+            Ok(target) => shown(target.path()),
+            Err(_) => shown(&typed_path(&self.location).join(self.name.trim())),
+        };
+        tree(ui, &path);
+        ui.add_space(6.0);
+        let same = self.current.as_ref().is_some_and(|c| status.as_ref().is_err() && same_place(c, &typed_path(&self.location), &self.name));
+        match &status {
+            _ if same => {
+                ui.label(RichText::new("That's the folder Magnetite uses now. Choose another place or name.").color(weak));
+            }
+            Err(e) => {
+                ui.colored_label(ui.visuals().error_fg_color, e);
+            }
+            Ok(Target::New(_)) => {
+                ui.label(RichText::new("Magnetite will make this folder.").color(weak));
+                if self.current.is_some() {
+                    self.change_choices(ui);
+                } else {
+                    self.found_choices(ui);
+                }
+            }
+            Ok(Target::Existing(_)) => {
+                ui.label("There's a Magnetite folder here already: Magnetite will use it as it is.");
+                self.stays(ui);
+            }
+            Ok(Target::Older(_)) => {
+                ui.label("This folder is from an earlier version of Magnetite: its files will be sorted into the folders above.");
+                self.stays(ui);
+            }
+        }
+    }
+
+    /// Using a folder that is there: what stays where.
+    fn stays(&self, ui: &mut egui::Ui) {
+        let weak = ui.visuals().weak_text_color();
+        if let Some(current) = &self.current {
+            ui.label(RichText::new(format!("Nothing is copied: {} stays as it is.", shown(current))).color(weak));
+        } else if !self.found.is_empty() {
+            ui.label(RichText::new("Data found elsewhere stays where it is.").color(weak));
+        }
+    }
+
+    /// Changing to a new folder: move, copy or start empty.
+    fn change_choices(&mut self, ui: &mut egui::Ui) {
+        let current = self.current.as_deref().map(shown).unwrap_or_default();
+        ui.add_space(6.0);
+        ui.label(RichText::new("What happens to your notes, tasks and settings?").strong());
+        let mut choice = if self.start_empty { 2 } else if self.mode == Mode::Copy { 1 } else { 0 };
+        ui.radio_value(&mut choice, 0, "Move them there (recommended)");
+        ui.radio_value(&mut choice, 1, "Copy them there, and keep this folder as it is");
+        ui.radio_value(&mut choice, 2, "Start with an empty folder there, and leave them where they are");
+        (self.mode, self.start_empty) = match choice {
+            1 => (Mode::Copy, false),
+            2 => (Mode::Move, true),
+            _ => (Mode::Move, false),
+        };
+        let why = match choice {
+            0 => format!("Every file is copied and checked against the original before anything is removed from {current}."),
+            1 => format!("Everything is copied and checked. {current} isn't changed, and Magnetite uses the copy."),
+            _ => format!("{current} isn't changed. You can switch back to it from Settings > Data."),
+        };
+        ui.add(egui::Label::new(RichText::new(why).small().color(ui.visuals().weak_text_color())).wrap());
+    }
+
+    /// The first run: data from an earlier version to bring in.
+    fn found_choices(&mut self, ui: &mut egui::Ui) {
+        if self.found.is_empty() {
+            return;
+        }
+        let weak = ui.visuals().weak_text_color();
+        ui.add_space(8.0);
+        ui.label(RichText::new("Notes and tasks from an earlier version").strong());
+        for (i, found) in self.found.iter().enumerate() {
+            let mut text = format!("{} ({})", shown(&found.folder), found.summary());
+            if let Some(changed) = found.changed {
+                text.push_str(&format!(", changed {}", chrono::DateTime::<chrono::Local>::from(changed).format("%-d %b %Y")));
+            }
+            if found.temporary {
+                text.push_str(", in a temporary folder");
+            }
+            ui.radio_value(&mut self.bring, Some(i), text);
+        }
+        ui.radio_value(&mut self.bring, None, "Start empty, and leave them where they are");
+        if self.bring.is_some() {
+            ui.horizontal(|ui| {
+                ui.add_space(22.0);
+                let options = [
+                    (Mode::Move, "Move them", "They are copied and checked, then removed from the old folder".to_owned()),
+                    (Mode::Copy, "Copy them", "The old folder stays as it is".to_owned()),
+                ];
+                crate::widgets::segmented(ui, &mut self.mode, &options, false);
+            });
+            let why = match self.mode {
+                Mode::Move => "Every file is copied and checked before the old one is removed. Other files in the old folder stay.",
+                Mode::Copy => "The old folder stays as it is; Magnetite uses the copy.",
+            };
+            ui.add(egui::Label::new(RichText::new(why).small().color(weak)).wrap());
+        }
+    }
+}
+
+/// Whether `location`/`name` is the folder `current`.
+fn same_place(current: &Path, location: &Path, name: &str) -> bool {
+    let real = |p: &Path| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+    real(&location.join(name.trim())) == real(current)
+}
+
+/// The Magnetite folder as it will be laid out.
+fn tree(ui: &mut egui::Ui, root: &str) {
+    let v = ui.visuals().clone();
+    let accent = v.hyperlink_color;
+    egui::Frame::new()
+        .fill(v.extreme_bg_color)
+        .stroke(egui::Stroke::new(1.0, v.widgets.noninteractive.bg_stroke.color))
+        .corner_radius(8)
+        .inner_margin(egui::Margin::symmetric(12, 8))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            let row = |ui: &mut egui::Ui, indent: f32, name: &str, note: &str| {
+                ui.horizontal(|ui| {
+                    ui.add_space(indent);
+                    let (rect, _) = ui.allocate_exact_size(egui::vec2(16.0, 16.0), egui::Sense::hover());
+                    icons::paint_sized(ui.painter(), rect.center(), Icon::Folder, accent, 13.0);
+                    ui.add(egui::Label::new(name).truncate());
+                    if !note.is_empty() {
+                        ui.label(RichText::new(note).small().color(v.weak_text_color()));
+                    }
+                });
+            };
+            row(ui, 0.0, root, "");
+            row(ui, 20.0, storage::NOTES_DIR, "your notes: New note saves here");
+            row(ui, 20.0, storage::TASKS_DIR, "tasks, archive and history");
+            row(ui, 20.0, storage::CALENDAR_DIR, "events and calendars");
+            row(ui, 20.0, storage::SETTINGS_DIR, "your settings");
+            row(ui, 20.0, storage::EXPORTS_DIR, "Markdown exports");
+        });
+}
+
+/// A path for showing, with the home folder as `~`.
+pub fn shown(path: &Path) -> String {
+    #[cfg(unix)]
+    if let Some(home) = folder::home_dir() {
+        if let Ok(rest) = path.strip_prefix(&home) {
+            return if rest.as_os_str().is_empty() { "~".into() } else { format!("~/{}", rest.display()) };
+        }
+    }
+    path.display().to_string()
+}
+
+/// A typed folder: quotes around a pasted path go, and `~` is the home folder.
+fn typed_path(text: &str) -> PathBuf {
+    let mut s = text.trim();
+    for q in ['"', '\''] {
+        if s.len() >= 2 && s.starts_with(q) && s.ends_with(q) {
+            s = s[1..s.len() - 1].trim();
+        }
+    }
+    match (s.strip_prefix('~'), folder::home_dir()) {
+        (Some(rest), Some(home)) if rest.is_empty() || rest.starts_with(['/', '\\']) => home.join(rest.trim_start_matches(['/', '\\'])),
+        _ => PathBuf::from(s),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The welcome
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Step {
+    Hello,
+    Folder,
+    Look,
+    Sections,
+    Guide,
+    Ready,
+}
+
+const STEPS: [Step; 6] = [Step::Hello, Step::Folder, Step::Look, Step::Sections, Step::Guide, Step::Ready];
+
+pub struct Wizard {
+    step: Step,
+    /// The settings as chosen so far (only the look is used).
+    settings: Settings,
+    folder: FolderStep,
+    /// Run again from Settings.
+    again: Option<Again>,
+    keys: Keymap,
+    error: Option<String>,
+    /// The settings file the look started from (first run).
+    look_from: Option<PathBuf>,
+}
+
+struct Again {
+    /// The look before, for Cancel.
+    before: Look,
+    /// The folder in use.
+    current: PathBuf,
+    /// Move it or use another.
+    change: bool,
+    /// Why it can't be changed (`--data-dir`, say).
+    locked: Option<String>,
+}
+
+impl Wizard {
+    pub fn first_run(found: Vec<Found>) -> Self {
+        let settings = Settings::default();
+        let keys = Keymap::new(&settings.shortcuts);
+        Self { step: Step::Hello, settings, folder: FolderStep::first_run(found), again: None, keys, error: None, look_from: None }
+    }
+
+    /// Run again from Settings over `settings`, with `current` the folder in use.
+    pub fn again(settings: &Settings, current: PathBuf, locked: Option<String>) -> Self {
+        let again = Again { before: Look::of(settings), current: current.clone(), change: false, locked };
+        Self {
+            step: Step::Hello,
+            settings: settings.clone(),
+            folder: FolderStep::change(current),
+            again: Some(again),
+            keys: Keymap::new(&settings.shortcuts),
+            error: None,
+            look_from: None,
+        }
+    }
+
+    pub fn settings(&self) -> &Settings {
+        &self.settings
+    }
+
+    /// Setting the folder up failed: back to the folder step to say why.
+    pub fn fail(&mut self, message: String) {
+        self.error = Some(message);
+        self.step = Step::Folder;
+    }
+
+    /// The first run, leaving the folder step: start the look from the
+    /// settings of the data that will be used, if there are any.
+    fn start_look(&mut self) {
+        if self.again.is_some() {
+            return;
+        }
+        let file = match self.folder.request() {
+            Ok(Request { action: Action::Bring(Source::Older(old), _), .. }) => Some(old.join(storage::SETTINGS_FILE)),
+            Ok(Request { target: Target::Older(old), .. }) => Some(old.join(storage::SETTINGS_FILE)),
+            Ok(Request { target: Target::Existing(folder), .. }) => Some(storage::Storage::new(folder).settings_path()),
+            _ => None,
+        };
+        if file != self.look_from {
+            self.settings = file.as_deref().and_then(storage::peek_settings).unwrap_or_default();
+            self.keys = Keymap::new(&self.settings.shortcuts);
+            self.look_from = file;
+        }
+    }
+
+    /// The folder request, if this run makes one.
+    fn request(&self) -> Option<Result<Request, String>> {
+        match &self.again {
+            Some(again) if !again.change || again.locked.is_some() => None,
+            _ => Some(self.folder.request()),
+        }
+    }
+
+    fn content(&mut self, ui: &mut egui::Ui) {
+        let weak = ui.visuals().weak_text_color();
+        let index = STEPS.iter().position(|s| *s == self.step).unwrap_or(0);
+        ui.label(RichText::new(format!("Step {} of {}", index + 1, STEPS.len())).small().color(weak));
+        ui.add_space(4.0);
+        match self.step {
+            Step::Hello => self.hello(ui),
+            Step::Folder => self.folder_step(ui),
+            Step::Look => self.look(ui),
+            Step::Sections => self.sections(ui),
+            Step::Guide => self.guide(ui),
+            Step::Ready => self.ready(ui),
+        }
+        if let Some(error) = &self.error {
+            ui.add_space(8.0);
+            ui.add(egui::Label::new(RichText::new(error).color(ui.visuals().error_fg_color)).wrap());
+        }
+    }
+
+    fn nav(&mut self, ui: &mut egui::Ui) -> Option<Outcome> {
+        let index = STEPS.iter().position(|s| *s == self.step).unwrap_or(0);
+        let last = index + 1 == STEPS.len();
+        let mut outcome = None;
+        // The folder step goes on only with a folder that can be used.
+        let ready = self.step != Step::Folder
+            || match &self.again {
+                Some(again) if !again.change || again.locked.is_some() => true,
+                _ => self.folder.status().is_ok(),
+            };
+        ui.horizontal(|ui| {
+            if self.again.is_some() && ui.button("Cancel").clicked() {
+                outcome = Some(Outcome::Cancel);
+            }
+            if index > 0 && ui.button("Back").clicked() {
+                self.step = STEPS[index - 1];
+                self.error = None;
+            }
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let label = match (last, self.again.is_some()) {
+                    (false, _) if index == 0 => "Get started",
+                    (false, _) => "Next",
+                    (true, false) => "Start using Magnetite",
+                    (true, true) => "Done",
+                };
+                let button = egui::Button::new(RichText::new(label).strong().color(egui::Color32::WHITE)).fill(theme::accent(&self.settings));
+                if ui.add_enabled(ready, button).clicked() {
+                    self.error = None;
+                    if !last {
+                        if self.step == Step::Folder {
+                            self.start_look();
+                        }
+                        self.step = STEPS[index + 1];
+                    } else {
+                        match self.request().transpose() {
+                            Ok(request) => outcome = Some(Outcome::Finish { look: Box::new(Look::of(&self.settings)), request }),
+                            Err(e) => self.fail(e),
+                        }
+                    }
+                }
+            });
+        });
+        outcome
+    }
+
+    fn hello(&mut self, ui: &mut egui::Ui) {
+        if self.again.is_some() {
+            ui.heading("Set up Magnetite again");
+            ui.add_space(6.0);
+            ui.label("Go through the setup again: where your Magnetite folder is, how Magnetite looks, and which sections it shows. Nothing changes until you choose Done.");
+            return;
+        }
+        ui.heading("Welcome to Magnetite");
+        ui.add_space(6.0);
+        ui.add(egui::Label::new("Tasks, a calendar and notes in one small, fast app. Everything stays on your computer, in one folder you choose.").wrap());
+        ui.add_space(10.0);
+        ui.label("This takes a minute:");
+        for (icon, text) in [
+            (Icon::Folder, "where Magnetite keeps your notes, tasks and settings"),
+            (Icon::Sun, "how it looks"),
+            (Icon::Checklist, "which sections it shows"),
+            (Icon::Keyboard, "how to get around"),
+        ] {
+            bullet(ui, icon, text);
+        }
+        ui.add_space(6.0);
+        ui.label(RichText::new("You can change all of it later in Settings.").color(ui.visuals().weak_text_color()));
+    }
+
+    fn folder_step(&mut self, ui: &mut egui::Ui) {
+        ui.heading("Your Magnetite folder");
+        ui.add_space(6.0);
+        ui.add(
+            egui::Label::new(
+                "Magnetite keeps everything in one folder: your notes in Notes database, and your tasks, calendar, settings and exports \
+                 beside them. New notes always go into Notes database. It can be in Documents, a synced folder or another drive.",
+            )
+            .wrap(),
+        );
+        ui.add_space(10.0);
+        match &mut self.again {
+            Some(again) => {
+                if !again.change || again.locked.is_some() {
+                    tree(ui, &shown(&again.current));
+                }
+                ui.add_space(6.0);
+                if let Some(why) = &again.locked {
+                    ui.label(RichText::new(format!("It can't be changed now: {why}")).color(ui.visuals().weak_text_color()));
+                    return;
+                }
+                ui.checkbox(&mut again.change, "Move it, or use another folder");
+                if again.change {
+                    ui.add_space(6.0);
+                    self.folder.ui(ui);
+                }
+            }
+            None => self.folder.ui(ui),
+        }
+    }
+
+    fn look(&mut self, ui: &mut egui::Ui) {
+        ui.heading("How it looks");
+        ui.add_space(8.0);
+        let s = &mut self.settings;
+        egui::Grid::new("welcome_look").num_columns(2).spacing([14.0, 10.0]).show(ui, |ui| {
+            ui.label("Theme");
+            let options = [
+                (ThemeChoice::System, "System", "Light or dark, as your computer is".to_owned()),
+                (ThemeChoice::Light, "Light", String::new()),
+                (ThemeChoice::Dark, "Dark", String::new()),
+            ];
+            crate::widgets::segmented(ui, &mut s.theme, &options, false);
+            ui.end_row();
+
+            ui.label("Accent colour");
+            ui.horizontal(|ui| {
+                for colour in LIST_COLORS {
+                    if swatch(ui, colour, s.accent == colour).clicked() {
+                        s.accent = colour;
+                    }
+                }
+            });
+            ui.end_row();
+
+            ui.label("Size");
+            let mut zoom = (s.zoom * 100.0).round() as u32;
+            let options: Vec<(u32, &str, String)> =
+                [(90, "90%"), (100, "100%"), (110, "110%"), (125, "125%"), (150, "150%")].map(|(z, l)| (z, l, String::new())).into();
+            if !options.iter().any(|(z, _, _)| *z == zoom) {
+                // A size set by keyboard stays until another is picked.
+                ui.horizontal(|ui| {
+                    crate::widgets::segmented(ui, &mut zoom, &options, false);
+                    ui.label(format!("now {zoom}%"));
+                });
+            } else {
+                crate::widgets::segmented(ui, &mut zoom, &options, false);
+            }
+            if (zoom as f32 / 100.0 - s.zoom).abs() > 0.004 {
+                s.zoom = zoom as f32 / 100.0;
+            }
+            ui.end_row();
+
+            ui.label("Font");
+            if s.fonts.per_area {
+                ui.label(RichText::new("Chosen for each area in Settings > Fonts").color(ui.visuals().weak_text_color()));
+            } else {
+                let (label, _) = fonts::describe(Area::Interface, &s.fonts.interface);
+                egui::ComboBox::from_id_salt("welcome_font").selected_text(label).width(200.0).show_ui(ui, |ui| {
+                    for preset in Preset::ALL.into_iter().filter(|p| p.available()) {
+                        let chosen = s.fonts.interface == preset.id();
+                        if ui.selectable_label(chosen, preset.label()).on_hover_text(preset.detail(Area::Interface)).clicked() {
+                            *Area::Interface.field_mut(&mut s.fonts) = preset.id().to_owned();
+                        }
+                    }
+                });
+            }
+            ui.end_row();
+
+            ui.label("Note text");
+            let mut size = s.editor_font_size.round() as u32;
+            let options: Vec<(u32, &str, String)> =
+                [(14, "Small"), (16, "Medium"), (18, "Large"), (21, "Larger")].map(|(z, l)| (z, l, format!("{z} pt"))).into();
+            crate::widgets::segmented(ui, &mut size, &options, false);
+            if size as f32 != s.editor_font_size.round() {
+                s.editor_font_size = size as f32;
+            }
+            ui.end_row();
+        });
+        ui.add_space(10.0);
+        preview(ui, &self.settings);
+    }
+
+    fn sections(&mut self, ui: &mut egui::Ui) {
+        ui.heading("What Magnetite shows");
+        ui.add_space(6.0);
+        ui.label("Turn off what you don't need. Nothing is deleted: a section that's off keeps its data for later.");
+        ui.add_space(10.0);
+        let s = &mut self.settings;
+        let on = [s.tasks_section, s.calendar_section, s.notes_section].into_iter().filter(|b| *b).count();
+        let toggle = |ui: &mut egui::Ui, value: &mut bool, icon: Icon, name: &str, what: &str| {
+            ui.horizontal(|ui| {
+                // At least one section stays on.
+                ui.add_enabled(!*value || on > 1, egui::Checkbox::without_text(value));
+                let (rect, _) = ui.allocate_exact_size(egui::vec2(18.0, 18.0), egui::Sense::hover());
+                icons::paint_sized(ui.painter(), rect.center(), icon, ui.visuals().text_color(), 15.0);
+                ui.vertical(|ui| {
+                    ui.label(RichText::new(name).strong());
+                    ui.add(egui::Label::new(RichText::new(what).color(ui.visuals().weak_text_color())).wrap());
+                });
+            });
+            ui.add_space(6.0);
+        };
+        toggle(ui, &mut s.tasks_section, Icon::Check, "Tasks", "Lists, due dates, reminders, repeating tasks, a board and a priority matrix, and a focus timer.");
+        toggle(ui, &mut s.calendar_section, Icon::Calendar, "Calendar", "Your days, weeks and months, with events and timed tasks. Imports .ics calendars.");
+        toggle(ui, &mut s.notes_section, Icon::Page, "Notes", "Markdown notes with links between them, images, a graph of how they connect and every earlier version kept.");
+    }
+
+    fn guide(&mut self, ui: &mut egui::Ui) {
+        ui.heading("How to use it");
+        ui.add_space(8.0);
+        let key = |action: Shortcut| {
+            let hint = self.keys.hint(action);
+            if hint.is_empty() { String::new() } else { format!(" ({hint})") }
+        };
+        let items = [
+            (Icon::Find, format!("Search{}: find any task, note or event, and run any command by name.", key(Shortcut::Search))),
+            (
+                Icon::Check,
+                format!(
+                    "Add a task{} by typing it in plain words, like \u{201c}Essay draft fri 5pm !high #english\u{201d}. The date, time, priority and tags are picked out for you.",
+                    key(Shortcut::NewTask)
+                ),
+            ),
+            (
+                Icon::Page,
+                format!("New note{}: it goes into Notes database and saves as you type. Earlier versions are kept, so nothing is lost.", key(Shortcut::NewNote)),
+            ),
+            (Icon::Link, "Type [[ in a note to link to another one. The graph shows how your notes connect.".to_owned()),
+            (Icon::Calendar, "The calendar shows your events and timed tasks by day, week or month.".to_owned()),
+            (
+                Icon::Gear,
+                format!(
+                    "Settings{} changes all of this, moves your Magnetite folder, and runs this welcome again (under Data). {} lists every shortcut.",
+                    key(Shortcut::Settings),
+                    match self.keys.hint(Shortcut::Help) {
+                        h if h.is_empty() => "Help".to_owned(),
+                        h => h,
+                    }
+                ),
+            ),
+        ];
+        for (icon, text) in items {
+            bullet(ui, icon, &text);
+            ui.add_space(4.0);
+        }
+    }
+
+    fn ready(&mut self, ui: &mut egui::Ui) {
+        ui.heading(if self.again.is_some() { "All set" } else { "Ready to start" });
+        ui.add_space(8.0);
+        let folder = match self.request() {
+            None => self.again.as_ref().map(|a| format!("Magnetite keeps using {}.", shown(&a.current))).unwrap_or_default(),
+            Some(Err(e)) => e,
+            Some(Ok(request)) => describe(&request),
+        };
+        bullet(ui, Icon::Folder, &folder);
+        let s = &self.settings;
+        let theme = match s.theme {
+            ThemeChoice::System => "follows your computer's light or dark mode",
+            ThemeChoice::Light => "light",
+            ThemeChoice::Dark => "dark",
+        };
+        bullet(ui, Icon::Sun, &format!("The theme is {theme}, at {}% size.", (s.zoom * 100.0).round()));
+        let shown: Vec<&str> = [(s.tasks_section, "Tasks"), (s.calendar_section, "Calendar"), (s.notes_section, "Notes")]
+            .into_iter()
+            .filter_map(|(on, name)| on.then_some(name))
+            .collect();
+        bullet(ui, Icon::Checklist, &format!("Showing {}.", join(&shown)));
+        ui.add_space(8.0);
+        ui.label(RichText::new("Change any of this later in Settings.").color(ui.visuals().weak_text_color()));
+    }
+}
+
+/// What a request will do, in a sentence.
+fn describe(request: &Request) -> String {
+    let to = shown(request.target.path());
+    match &request.action {
+        Action::Bring(source, Mode::Move) => format!("Your notes and tasks move from {} into {to}.", shown(source.path())),
+        Action::Bring(source, Mode::Copy) => format!("Your notes and tasks are copied from {} into {to}.", shown(source.path())),
+        Action::Fresh => format!("Magnetite makes a new folder at {to}."),
+        Action::Use => match request.target {
+            Target::Older(_) => format!("Magnetite uses {to}, sorting its files into folders."),
+            _ => format!("Magnetite uses the folder at {to}."),
+        },
+    }
+}
+
+fn join(names: &[&str]) -> String {
+    match names {
+        [] => String::new(),
+        [one] => (*one).to_owned(),
+        [rest @ .., last] => format!("{} and {last}", rest.join(", ")),
+    }
+}
+
+fn bullet(ui: &mut egui::Ui, icon: Icon, text: &str) {
+    ui.horizontal_top(|ui| {
+        let (rect, _) = ui.allocate_exact_size(egui::vec2(20.0, 18.0), egui::Sense::hover());
+        icons::paint_sized(ui.painter(), rect.center(), icon, ui.visuals().hyperlink_color, 14.0);
+        ui.add(egui::Label::new(text).wrap());
+    });
+}
+
+/// A round colour to pick.
+fn swatch(ui: &mut egui::Ui, colour: [u8; 3], chosen: bool) -> egui::Response {
+    let (rect, response) = ui.allocate_exact_size(egui::vec2(22.0, 22.0), egui::Sense::click());
+    let painter = ui.painter();
+    painter.circle_filled(rect.center(), 8.0, theme::rgb(colour));
+    if chosen || response.hovered() {
+        let stroke = egui::Stroke::new(if chosen { 2.0 } else { 1.0 }, ui.visuals().text_color());
+        painter.circle_stroke(rect.center(), 10.5, stroke);
+    }
+    response.on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
+fn preview(ui: &mut egui::Ui, s: &Settings) {
+    use egui::text::{LayoutJob, TextFormat};
+    let v = ui.visuals().clone();
+    let size = if s.editor_font_size.is_finite() { s.editor_font_size.clamp(8.0, 40.0) } else { Settings::default().editor_font_size };
+    let text = v.text_color();
+    egui::Frame::new()
+        .fill(v.extreme_bg_color)
+        .stroke(egui::Stroke::new(1.0, v.widgets.noninteractive.bg_stroke.color))
+        .corner_radius(8)
+        .inner_margin(egui::Margin::same(12))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.label(RichText::new("Weekly plan").font(theme::heading(size * 1.55)).color(text));
+            let format = |font_id| TextFormat { font_id, color: text, ..Default::default() };
+            let mut job = LayoutJob::default();
+            job.append("Notes read like this, with ", 0.0, format(theme::note(size)));
+            job.append("bold words", 0.0, format(theme::note_bold(size)));
+            job.append(" and ", 0.0, format(theme::note(size)));
+            job.append("links", 0.0, TextFormat { color: v.hyperlink_color, ..format(theme::note(size)) });
+            job.append(".", 0.0, format(theme::note(size)));
+            ui.add(egui::Label::new(job).wrap());
+            ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                let _ = ui.button("A button");
+                let mut on = true;
+                ui.checkbox(&mut on, "A finished task");
+                ui.label(RichText::new("Lists and menus look like this.").color(v.weak_text_color()));
+            });
+        });
+}
+
+/// The first run, filling the window.
+pub fn first_run_screen(ui: &mut egui::Ui, wizard: &mut Wizard) -> Option<Outcome> {
+    let mut outcome = None;
+    crate::shell::card(ui, 620.0, |ui| {
+        wizard.content(ui);
+        ui.add_space(16.0);
+        outcome = wizard.nav(ui);
+        ui.add_space(24.0);
+    });
+    outcome
+}
+
+// ---------------------------------------------------------------------------
+// In the app: the welcome again, and the folder dialog of Settings > Data
+// ---------------------------------------------------------------------------
+
+/// The folder dialog of Settings > Data.
+pub struct FolderDialog {
+    step: FolderStep,
+    error: Option<String>,
+}
+
+impl FolderDialog {
+    pub fn new(current: PathBuf) -> Self {
+        Self { step: FolderStep::change(current), error: None }
+    }
+}
+
+/// Draw the welcome or the folder dialog, if one is open.
+pub fn show(ctx: &egui::Context, st: &mut AppState) {
+    if let Some(mut wizard) = st.welcome.take() {
+        let height = (ctx.content_rect().height() - 140.0).max(200.0);
+        let mut outcome = None;
+        egui::Modal::new(egui::Id::new("welcome_again")).show(ctx, |ui| {
+            ui.set_width(560.0_f32.min(ctx.content_rect().width() - 60.0));
+            egui::ScrollArea::vertical().max_height(height).auto_shrink([false, true]).show(ui, |ui| wizard.content(ui));
+            ui.add_space(12.0);
+            outcome = wizard.nav(ui);
+        });
+        // The look shows in the window while it is chosen.
+        let look = Look::of(&wizard.settings);
+        match outcome {
+            None => {
+                if Look::of(&st.settings) != look {
+                    look.apply(&mut st.settings);
+                }
+                st.welcome = Some(wizard);
+            }
+            Some(Outcome::Cancel) => {
+                if let Some(again) = &wizard.again {
+                    again.before.apply(&mut st.settings);
+                }
+            }
+            Some(Outcome::Finish { look, request }) => {
+                look.apply(&mut st.settings);
+                st.settings_dirty = true;
+                st.folder_request = request;
+            }
+        }
+        return;
+    }
+    if let Some(mut dialog) = st.folder_dialog.take() {
+        let current = st.storage.root.clone();
+        let mut close = false;
+        let modal = egui::Modal::new(egui::Id::new("folder_dialog")).show(ctx, |ui| {
+            ui.set_width(540.0_f32.min(ctx.content_rect().width() - 60.0));
+            ui.heading("Move or change the Magnetite folder");
+            ui.add_space(4.0);
+            ui.label(RichText::new(format!("Now: {}", shown(&current))).color(ui.visuals().weak_text_color()));
+            ui.add_space(8.0);
+            dialog.step.ui(ui);
+            if let Some(error) = &dialog.error {
+                ui.add_space(6.0);
+                ui.add(egui::Label::new(RichText::new(error).color(ui.visuals().error_fg_color)).wrap());
+            }
+            ui.add_space(12.0);
+            ui.horizontal(|ui| {
+                if ui.button("Cancel").clicked() {
+                    close = true;
+                }
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let ok = dialog.step.status().is_ok();
+                    let verb = dialog.step.verb();
+                    let button = egui::Button::new(RichText::new(verb).strong().color(egui::Color32::WHITE)).fill(theme::accent(&st.settings));
+                    if ui.add_enabled(ok, button).clicked() {
+                        match dialog.step.request() {
+                            Ok(request) => {
+                                st.folder_request = Some(request);
+                                close = true;
+                            }
+                            Err(e) => dialog.error = Some(e),
+                        }
+                    }
+                });
+            });
+        });
+        if !close && !(modal.should_close() && dialog.step.picking.is_none()) {
+            st.folder_dialog = Some(dialog);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn typed_paths_lose_quotes_and_expand_home() {
+        assert_eq!(typed_path("  '/a/b'  "), PathBuf::from("/a/b"));
+        assert_eq!(typed_path("\"/a b/c\""), PathBuf::from("/a b/c"));
+        if let Some(home) = folder::home_dir() {
+            assert_eq!(typed_path("~/Documents"), home.join("Documents"));
+            assert_eq!(typed_path("~"), home);
+        }
+        // Only a leading ~ alone or before a separator is the home folder.
+        assert_eq!(typed_path("~other/x"), PathBuf::from("~other/x"));
+    }
+
+    #[test]
+    fn the_look_goes_on_and_comes_off_whole() {
+        let mut s = Settings::default();
+        let before = Look::of(&s);
+        let mut changed = s.clone();
+        changed.theme = ThemeChoice::Light;
+        changed.zoom = 1.25;
+        changed.notes_section = false;
+        changed.fonts.interface = "serif".into();
+        Look::of(&changed).apply(&mut s);
+        assert_eq!(Look::of(&s), Look::of(&changed));
+        before.apply(&mut s);
+        assert_eq!(s, Settings::default());
+    }
+
+    #[test]
+    fn names_join_as_in_a_sentence() {
+        assert_eq!(join(&["Tasks"]), "Tasks");
+        assert_eq!(join(&["Tasks", "Notes"]), "Tasks and Notes");
+        assert_eq!(join(&["Tasks", "Calendar", "Notes"]), "Tasks, Calendar and Notes");
+    }
+}

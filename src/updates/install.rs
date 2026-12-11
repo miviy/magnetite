@@ -63,9 +63,10 @@ pub(super) fn close() -> Option<Restart> {
     commit.restart.take()
 }
 
-/// This process was started by an update (see `finish`).
+/// This process was started by an update (see `finish`). Answers yes once,
+/// so a window opened again on another folder doesn't say it again.
 pub fn just_updated() -> bool {
-    JUST_UPDATED.load(Ordering::Relaxed)
+    JUST_UPDATED.swap(false, Ordering::Relaxed)
 }
 
 /// What the update replaces.

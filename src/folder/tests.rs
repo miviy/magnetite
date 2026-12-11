@@ -1,0 +1,545 @@
+//! The Magnetite folder: where it is saved, what a folder holds, bringing
+//! folders from before into the layout, and copying or moving it without
+//! losing anything.
+
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use super::transfer::{self, Failure, Mode, Plan, Progress, Source};
+use super::*;
+
+/// A scratch folder in the system's temporary folder.
+fn tmp(tag: &str) -> PathBuf {
+    let p = std::env::temp_dir().join(format!("magnetite-folder-{tag}-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&p);
+    fs::create_dir_all(&p).unwrap();
+    p
+}
+
+/// A scratch folder outside the temporary folders, for what refuses them
+/// (saving the location, checking a place). `None` where the build folder
+/// itself is in one.
+fn lasting(tag: &str) -> Option<PathBuf> {
+    let p = Path::new(env!("CARGO_MANIFEST_DIR")).join("target").join("folder-tests").join(format!("{tag}-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&p);
+    fs::create_dir_all(&p).unwrap();
+    let p = fs::canonicalize(&p).unwrap();
+    if is_temporary(&p) {
+        eprintln!("skipped: the build folder is in a temporary folder");
+        let _ = fs::remove_dir_all(&p);
+        return None;
+    }
+    Some(p)
+}
+
+fn write(path: &Path, text: &str) {
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    fs::write(path, text).unwrap();
+}
+
+fn read(path: &Path) -> String {
+    fs::read_to_string(path).unwrap_or_else(|e| panic!("{}: {e}", path.display()))
+}
+
+fn names(dir: &Path) -> Vec<String> {
+    let mut names: Vec<String> = fs::read_dir(dir).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect();
+    names.sort();
+    names
+}
+
+/// A folder as Magnetite 0.2 left it, beside someone else's files.
+fn older_folder(root: &Path) {
+    write(&root.join("notes/School/Essay.md"), "# Essay\n");
+    write(&root.join("notes/.history/x"), "an earlier version");
+    write(&root.join("tasks.json"), r#"{"tasks": [{"id": 1}, {"id": 2}]}"#);
+    write(&root.join("tasks.json.corrupt-20261201"), "broken");
+    write(&root.join("task-history.jsonl"), "{}\n");
+    write(&root.join("archive.jsonl"), "{}\n");
+    write(&root.join("calendar.json"), "{}");
+    write(&root.join("settings.json"), r#"{"theme": "Light"}"#);
+    write(&root.join("export-2026-12-01.md"), "# Tasks\n");
+    write(&root.join("exports/Magnetite 2026-12-01.ics"), "BEGIN:VCALENDAR\n");
+    write(&root.join(LOCK_FILE), "");
+    // Someone else's, in a shared folder like the Desktop.
+    write(&root.join("holiday.jpg"), "jpeg");
+    write(&root.join("Taxes/2026.pdf"), "pdf");
+}
+
+/// The older folder's files, where the layout puts them.
+fn assert_laid_out(root: &Path) {
+    assert_eq!(read(&root.join("Notes database/School/Essay.md")), "# Essay\n");
+    assert_eq!(read(&root.join("Notes database/.history/x")), "an earlier version");
+    assert!(read(&root.join("Tasks/tasks.json")).contains("\"id\": 2"));
+    assert_eq!(read(&root.join("Tasks/tasks.json.corrupt-20261201")), "broken");
+    assert_eq!(read(&root.join("Tasks/task-history.jsonl")), "{}\n");
+    assert_eq!(read(&root.join("Tasks/archive.jsonl")), "{}\n");
+    assert_eq!(read(&root.join("Calendar/calendar.json")), "{}");
+    assert_eq!(read(&root.join("Settings/settings.json")), r#"{"theme": "Light"}"#);
+    assert_eq!(read(&root.join("Exports/export-2026-12-01.md")), "# Tasks\n");
+    assert_eq!(read(&root.join("Exports/Magnetite 2026-12-01.ics")), "BEGIN:VCALENDAR\n");
+    assert!(root.join(MARKER).is_file());
+    assert_eq!(kind(root).unwrap(), Kind::Magnetite);
+}
+
+// ---------------------------------------------------------------------------
+// Where it is
+// ---------------------------------------------------------------------------
+
+#[test]
+fn the_saved_folder_round_trips_and_refuses_temporary_or_partial_paths() {
+    let dir = tmp("config");
+    let config = Config::at(dir.join("config"));
+    assert_eq!(config.saved().unwrap(), None);
+    let folder = if cfg!(windows) { PathBuf::from(r"C:\Data\My notes\Magnetite") } else { PathBuf::from("/srv/data/My notes/Magnetite") };
+    config.save(&folder).unwrap();
+    assert_eq!(config.saved().unwrap(), Some(folder.clone()));
+    // A temporary folder (emptied by the system) is never saved.
+    assert!(config.save(&std::env::temp_dir().join("Magnetite")).is_err());
+    assert!(config.save(Path::new("relative/Magnetite")).is_err());
+    assert!(config.save(&folder.join("two\nlines")).is_err());
+    assert_eq!(config.saved().unwrap(), Some(folder), "a refused folder leaves the saved one");
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn startup_opens_the_flag_then_the_saved_folder_and_never_makes_a_missing_one() {
+    let dir = tmp("startup");
+    let config = Config::at(dir.join("config"));
+    let flag = dir.join("flagged");
+    assert_eq!(startup(Some(flag.clone()), Some(&config)), Startup::Open(flag.clone(), Chosen::Flag));
+    assert!(!flag.exists(), "deciding makes nothing");
+    if std::env::var_os("MAGNETITE_DIR").is_none() && std::env::var_os("TEMPO_DIR").is_none() {
+        assert_eq!(startup(None, Some(&config)), Startup::FirstRun);
+        assert!(matches!(startup(None, None), Startup::Unreadable(_)));
+        if let Some(place) = lasting("startup") {
+            let folder = place.join("Magnetite");
+            config.save(&folder).unwrap();
+            assert_eq!(startup(None, Some(&config)), Startup::Missing(folder.clone()));
+            assert!(!folder.exists(), "a saved folder that went missing isn't made again");
+            fs::create_dir(&folder).unwrap();
+            assert_eq!(startup(None, Some(&config)), Startup::Open(folder, Chosen::Saved));
+            fs::remove_dir_all(place).unwrap();
+        }
+    }
+    assert!(Chosen::Saved.locked_reason().is_none());
+    assert!(Chosen::Flag.locked_reason().unwrap().contains("--data-dir"));
+    assert!(Chosen::Env("MAGNETITE_DIR").locked_reason().unwrap().contains("MAGNETITE_DIR"));
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn a_move_that_stopped_part_way_saves_wherever_the_data_is() {
+    let Some(place) = lasting("recover") else { return };
+    let config = Config::at(place.join("config"));
+    let (from, to) = (place.join("Old"), place.join("New"));
+    fs::create_dir(&from).unwrap();
+    config.save(&from).unwrap();
+
+    // Stopped before the copy was in place: the old folder is still there.
+    config.begin_move(&from, &to).unwrap();
+    config.recover_move();
+    assert_eq!(config.saved().unwrap(), Some(from.clone()));
+    assert!(!place.join("config").join("data-folder-moving.txt").exists(), "the note is gone once used");
+
+    // Stopped after the folder was renamed, before the location was saved.
+    config.begin_move(&from, &to).unwrap();
+    fs::rename(&from, &to).unwrap();
+    init(&to).unwrap();
+    config.recover_move();
+    assert_eq!(config.saved().unwrap(), Some(to.clone()));
+
+    // A note naming a folder that isn't Magnetite's changes nothing.
+    let elsewhere = place.join("Elsewhere");
+    fs::create_dir(&elsewhere).unwrap();
+    config.begin_move(&to, &elsewhere).unwrap();
+    fs::rename(&to, place.join("Gone")).unwrap();
+    config.recover_move();
+    assert_eq!(config.saved().unwrap(), Some(to), "the saved folder stays, to be found again");
+    fs::remove_dir_all(place).unwrap();
+}
+
+// ---------------------------------------------------------------------------
+// What a folder holds
+// ---------------------------------------------------------------------------
+
+#[test]
+fn folders_are_told_apart_by_what_is_in_them() {
+    let root = tmp("kind");
+    assert_eq!(kind(&root.join("nothing")).unwrap(), Kind::Missing);
+    write(&root.join("file"), "x");
+    assert_eq!(kind(&root.join("file")).unwrap(), Kind::NotAFolder);
+
+    let empty = root.join("empty");
+    write(&empty.join(".DS_Store"), "");
+    write(&empty.join(LOCK_FILE), "");
+    assert_eq!(kind(&empty).unwrap(), Kind::Empty, "clutter and a lock aren't content");
+
+    let ours = root.join("ours");
+    init(&ours).unwrap();
+    assert_eq!(kind(&ours).unwrap(), Kind::Magnetite);
+    assert_eq!(names(&ours), [MARKER, "Calendar", "Exports", "Notes database", "Settings", "Tasks"]);
+    fs::write(ours.join(MARKER), "{ damaged").unwrap();
+    assert_eq!(kind(&ours).unwrap(), Kind::Magnetite, "a damaged marker still marks it");
+    fs::write(ours.join(MARKER), r#"{"layout": 2}"#).unwrap();
+    assert_eq!(kind(&ours).unwrap(), Kind::Newer);
+    fs::remove_file(ours.join(MARKER)).unwrap();
+    assert_eq!(kind(&ours).unwrap(), Kind::Magnetite, "the layout's folders without the marker");
+
+    let older = root.join("older");
+    write(&older.join("tasks.json"), "{}");
+    assert_eq!(kind(&older).unwrap(), Kind::Older);
+    let notes_only = root.join("notes-only");
+    write(&notes_only.join("notes/a.md"), "a");
+    assert_eq!(kind(&notes_only).unwrap(), Kind::Other, "a notes folder alone could be anyone's");
+    write(&notes_only.join(LOCK_FILE), "");
+    assert_eq!(kind(&notes_only).unwrap(), Kind::Older, "with Magnetite's lock it was Magnetite's");
+
+    let others = root.join("others");
+    write(&others.join("report.docx"), "x");
+    assert_eq!(kind(&others).unwrap(), Kind::Other);
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn prepare_sets_up_new_folders_and_refuses_others_unless_named_on_purpose() {
+    let root = tmp("prepare");
+    let empty = root.join("empty");
+    fs::create_dir(&empty).unwrap();
+    assert_eq!(prepare(&empty, false), Ok(Prepared::Ready));
+    assert_eq!(kind(&empty).unwrap(), Kind::Magnetite);
+    assert_eq!(prepare(&empty, false), Ok(Prepared::Ready), "again changes nothing");
+
+    let others = root.join("others");
+    write(&others.join("report.docx"), "x");
+    assert!(prepare(&others, false).is_err());
+    assert!(!others.join(MARKER).exists());
+    assert_eq!(prepare(&others, true), Ok(Prepared::Ready), "--data-dir names it on purpose");
+    assert_eq!(read(&others.join("report.docx")), "x");
+
+    let older = root.join("older");
+    older_folder(&older);
+    assert_eq!(prepare(&older, false), Ok(Prepared::Converted));
+    assert_laid_out(&older);
+
+    assert!(prepare(&root.join("missing"), true).is_err());
+    let newer = root.join("newer");
+    write(&newer.join(MARKER), r#"{"layout": 9}"#);
+    assert!(prepare(&newer, true).unwrap_err().contains("newer version"));
+    fs::remove_dir_all(root).unwrap();
+}
+
+// ---------------------------------------------------------------------------
+// Folders from before
+// ---------------------------------------------------------------------------
+
+#[test]
+fn an_older_folder_is_reorganized_in_place_leaving_other_files_alone() {
+    let root = tmp("convert");
+    older_folder(&root);
+    convert_in_place(&root).unwrap();
+    assert_laid_out(&root);
+    // Someone else's files stay where they were.
+    assert_eq!(read(&root.join("holiday.jpg")), "jpeg");
+    assert_eq!(read(&root.join("Taxes/2026.pdf")), "pdf");
+    assert!(!root.join("notes").exists() && !root.join("exports").exists() && !root.join(OLD_EXPORTS).exists());
+    assert!(!root.join("tasks.json").exists());
+    // Once is enough: it is a Magnetite folder now.
+    assert!(older_items(&root).unwrap().is_empty());
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn a_reorganization_that_stopped_part_way_carries_on() {
+    let root = tmp("resume");
+    older_folder(&root);
+    // As if it stopped after the notes, exports and tasks were moved.
+    fs::create_dir_all(root.join("Tasks")).unwrap();
+    fs::rename(root.join("notes"), root.join("Notes database")).unwrap();
+    fs::rename(root.join("exports"), root.join(OLD_EXPORTS)).unwrap();
+    fs::rename(root.join("tasks.json"), root.join("Tasks/tasks.json")).unwrap();
+    assert_eq!(kind(&root).unwrap(), Kind::Older, "the older files left still say so");
+    assert_eq!(prepare(&root, false), Ok(Prepared::Converted));
+    assert_laid_out(&root);
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn two_copies_of_one_file_stop_the_reorganization_without_losing_either() {
+    let root = tmp("both");
+    older_folder(&root);
+    write(&root.join("Tasks/tasks.json"), "the newer one");
+    let e = convert_in_place(&root).unwrap_err();
+    assert!(e.to_string().contains("both"), "{e}");
+    assert_eq!(read(&root.join("Tasks/tasks.json")), "the newer one");
+    assert!(read(&root.join("tasks.json")).contains("\"id\": 2"));
+    assert!(!root.join(MARKER).exists(), "not marked until it is done");
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn older_data_is_found_counted_and_the_fullest_comes_first() {
+    let root = tmp("find");
+    let (chosen, docs, home) = (root.join("Desktop"), root.join("Documents/Tempo"), root.join("Tempo"));
+    // What the Desktop got when 0.2 opened there: an empty start.
+    write(&chosen.join("tasks.json"), r#"{"tasks": []}"#);
+    write(&chosen.join("notes/Untitled.md"), "");
+    write(&chosen.join("holiday.jpg"), "jpeg");
+    older_folder(&docs);
+    write(&docs.join("notes/Week 1.txt"), "plain");
+    write(&docs.join("notes/photo.png"), "not a note");
+    fs::create_dir_all(&home).unwrap();
+    let found = find_older_in(Some(chosen.clone()), [docs.clone(), home, docs.clone()].into_iter());
+    let folders: Vec<&Path> = found.iter().map(|f| f.folder.as_path()).collect();
+    assert_eq!(folders, [docs.as_path(), chosen.as_path()], "an empty folder isn't data; each folder once");
+    assert_eq!((found[0].notes, found[0].tasks), (2, 2));
+    assert_eq!(found[0].summary(), "2 notes and 2 tasks");
+    assert!(found[1].chosen && !found[0].chosen);
+    assert_eq!(found[1].summary(), "1 note");
+    assert!(found.iter().all(|f| f.temporary), "these are in the temporary folder");
+    assert!(find_older_in(Some(PathBuf::from("relative")), std::iter::empty()).is_empty());
+    fs::remove_dir_all(root).unwrap();
+}
+
+// ---------------------------------------------------------------------------
+// Choosing a folder
+// ---------------------------------------------------------------------------
+
+#[test]
+fn a_chosen_place_is_checked_before_anything_is_made() {
+    let temp = tmp("check-temp");
+    assert!(check(&temp, "Magnetite", None).unwrap_err().contains("temporary"));
+    assert!(check(Path::new("relative"), "Magnetite", None).unwrap_err().contains("full path"));
+    for bad in ["", "  ", "a/b", ".hidden", "trailing.", "x:y"] {
+        assert!(check(&temp, bad, None).is_err(), "{bad:?}");
+    }
+    fs::remove_dir_all(temp).unwrap();
+
+    let Some(place) = lasting("check") else { return };
+    assert!(check(&place.join("missing"), "Magnetite", None).unwrap_err().contains("doesn't exist"));
+    assert_eq!(check(&place, "Magnetite", None), Ok(Target::New(place.join("Magnetite"))));
+    fs::create_dir(place.join("Magnetite")).unwrap();
+    assert_eq!(check(&place, " Magnetite ", None), Ok(Target::New(place.join("Magnetite"))), "empty is new");
+    init(&place.join("Magnetite")).unwrap();
+    assert_eq!(check(&place, "Magnetite", None), Ok(Target::Existing(place.join("Magnetite"))));
+    write(&place.join("Tempo/tasks.json"), "{}");
+    assert_eq!(check(&place, "Tempo", None), Ok(Target::Older(place.join("Tempo"))));
+    write(&place.join("Work/report.docx"), "x");
+    assert!(check(&place, "Work", None).unwrap_err().contains("other things"));
+    write(&place.join("file"), "x");
+    assert!(check(&place, "file", None).unwrap_err().contains("file called"));
+
+    // Changing from the folder in use: not itself, not inside it, not around it.
+    let current = place.join("Magnetite");
+    assert!(check(&place, "Magnetite", Some(&current)).unwrap_err().contains("uses now"));
+    assert!(check(&current, "Inside", Some(&current)).unwrap_err().contains("inside"));
+    let deep = place.join("Deep/Magnetite");
+    fs::create_dir_all(&deep).unwrap();
+    assert!(check(&place, "Deep", Some(&deep)).unwrap_err().contains("hold"));
+    assert_eq!(check(&place, "Moved", Some(&current)), Ok(Target::New(place.join("Moved"))));
+    fs::remove_dir_all(place).unwrap();
+}
+
+#[test]
+fn the_computer_s_own_folders_are_never_the_magnetite_folder() {
+    if let Some(home) = home_dir() {
+        assert!(is_protected(&home));
+        assert!(is_protected(&home.join("Desktop")));
+        assert!(is_protected(&home.join("documents")), "letter case doesn't matter");
+        assert!(!is_protected(&home.join("Documents").join("Magnetite")));
+    }
+    #[cfg(unix)]
+    {
+        assert!(is_protected(Path::new("/")));
+        assert!(is_protected(Path::new("/usr/local/Magnetite")));
+        assert!(is_temporary(Path::new("/tmp/Magnetite")));
+        assert!(is_temporary(Path::new("/private/var/folders/xy/T/AppTranslocation/Magnetite")));
+    }
+    assert!(is_temporary(&std::env::temp_dir().join("not-there-yet").join("Magnetite")));
+}
+
+#[test]
+fn an_emptied_folder_goes_but_one_with_other_files_stays() {
+    let root = tmp("emptied");
+    let ours = root.join("Old");
+    write(&ours.join(LOCK_FILE), "");
+    write(&ours.join(".DS_Store"), "");
+    remove_if_emptied(&ours);
+    assert!(!ours.exists());
+
+    let shared = root.join("Desktop-like");
+    write(&shared.join(LOCK_FILE), "");
+    write(&shared.join("holiday.jpg"), "jpeg");
+    remove_if_emptied(&shared);
+    assert_eq!(names(&shared), ["holiday.jpg"], "only Magnetite's lock goes");
+    fs::remove_dir_all(root).unwrap();
+}
+
+// ---------------------------------------------------------------------------
+// Copying and moving
+// ---------------------------------------------------------------------------
+
+/// A Magnetite folder in use: data, a lock, an assistant endpoint and an
+/// unfinished save.
+fn magnetite_folder(root: &Path) {
+    init(root).unwrap();
+    write(&root.join("Notes database/School/Essay.md"), "# Essay\n");
+    write(&root.join("Notes database/Empty folder/.keep"), "");
+    write(&root.join("Tasks/tasks.json"), r#"{"tasks": []}"#);
+    write(&root.join("Settings/settings.json"), "{}");
+    fs::write(root.join("Notes database/big.bin"), vec![7u8; 300_000]).unwrap();
+    write(&root.join(LOCK_FILE), "");
+    write(&root.join(crate::mcp::bridge::ENDPOINT_FILE), "port");
+    write(&root.join("Tasks/.magnetite-123-0.tmp"), "half a save");
+    #[cfg(unix)]
+    std::os::unix::fs::symlink("School/Essay.md", root.join("Notes database/Link.md")).unwrap();
+}
+
+fn same_tree(a: &Path, b: &Path) {
+    for entry in fs::read_dir(a).unwrap() {
+        let entry = entry.unwrap();
+        let name = entry.file_name();
+        let (x, y) = (entry.path(), b.join(&name));
+        let kind = fs::symlink_metadata(&x).unwrap().file_type();
+        if kind.is_symlink() {
+            assert_eq!(fs::read_link(&x).unwrap(), fs::read_link(&y).unwrap(), "{}", y.display());
+        } else if kind.is_dir() {
+            same_tree(&x, &y);
+        } else {
+            assert_eq!(fs::read(&x).unwrap(), fs::read(&y).unwrap(), "{}", y.display());
+            let times = |p: &Path| fs::metadata(p).unwrap().modified().unwrap();
+            assert_eq!(times(&x), times(&y), "{} keeps its date", y.display());
+        }
+    }
+}
+
+#[test]
+fn a_copy_is_whole_checked_and_leaves_the_original_as_it_was() {
+    let root = tmp("copy");
+    let (from, to) = (root.join("Magnetite"), root.join("Elsewhere/Magnetite"));
+    magnetite_folder(&from);
+    fs::create_dir_all(root.join("Elsewhere")).unwrap();
+    let progress = Progress::default();
+    let plan = Plan { source: Source::Folder(from.clone()), to: to.clone(), mode: Mode::Copy };
+    let copied = transfer::copy(&plan, &progress).unwrap();
+    assert!(!copied.renamed && copied.skipped.is_empty());
+    // The running window's files stay behind.
+    for left in [LOCK_FILE, crate::mcp::bridge::ENDPOINT_FILE] {
+        assert!(!to.join(left).exists(), "{left}");
+    }
+    assert!(!to.join("Tasks/.magnetite-123-0.tmp").exists());
+    for gone in [LOCK_FILE, crate::mcp::bridge::ENDPOINT_FILE, "Tasks/.magnetite-123-0.tmp"] {
+        let _ = fs::remove_file(from.join(gone));
+    }
+    same_tree(&from, &to);
+    same_tree(&to, &from);
+    assert_eq!(kind(&to).unwrap(), Kind::Magnetite);
+    let (files, total, bytes, total_bytes) = progress.counts();
+    assert_eq!((files, bytes), (total, total_bytes));
+    assert!(total_bytes >= 300_000);
+    assert_eq!(names(&root.join("Elsewhere")), ["Magnetite"], "no unfinished copy is left beside it");
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn a_move_on_one_drive_renames_the_folder_in_one_step() {
+    let root = tmp("rename");
+    let (from, to) = (root.join("Magnetite"), root.join("Moved"));
+    magnetite_folder(&from);
+    let plan = Plan { source: Source::Folder(from.clone()), to: to.clone(), mode: Mode::Move };
+    let copied = transfer::copy(&plan, &Progress::default()).unwrap();
+    assert!(copied.renamed);
+    assert!(!from.exists());
+    assert_eq!(read(&to.join("Notes database/School/Essay.md")), "# Essay\n");
+    assert!(transfer::remove_originals(&copied, &Progress::default()).is_empty(), "nothing is left to remove");
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn a_copy_never_lands_in_itself_or_on_something_there() {
+    let root = tmp("refuse");
+    let from = root.join("Magnetite");
+    magnetite_folder(&from);
+    for to in [from.clone(), from.join("Inside"), root.clone()] {
+        for mode in [Mode::Copy, Mode::Move] {
+            let plan = Plan { source: Source::Folder(from.clone()), to: to.clone(), mode };
+            assert!(matches!(transfer::copy(&plan, &Progress::default()), Err(Failure::Failed(_))), "{} {mode:?}", to.display());
+        }
+    }
+    let taken = root.join("Taken");
+    write(&taken.join("report.docx"), "x");
+    let plan = Plan { source: Source::Folder(from.clone()), to: taken.clone(), mode: Mode::Move };
+    assert!(transfer::copy(&plan, &Progress::default()).unwrap_err().message().contains("already"));
+    assert_eq!(names(&taken), ["report.docx"]);
+    assert_eq!(read(&from.join("Notes database/School/Essay.md")), "# Essay\n", "the original is untouched");
+    // An empty folder made for it is fine.
+    let empty = root.join("Empty");
+    fs::create_dir(&empty).unwrap();
+    let plan = Plan { source: Source::Folder(from.clone()), to: empty.clone(), mode: Mode::Copy };
+    transfer::copy(&plan, &Progress::default()).unwrap();
+    assert_eq!(kind(&empty).unwrap(), Kind::Magnetite);
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn a_stopped_copy_leaves_nothing_behind() {
+    let root = tmp("stop");
+    let (from, to) = (root.join("Magnetite"), root.join("Copy"));
+    magnetite_folder(&from);
+    let progress = Progress::default();
+    progress.stop();
+    let plan = Plan { source: Source::Folder(from.clone()), to: to.clone(), mode: Mode::Copy };
+    assert_eq!(transfer::copy(&plan, &progress).unwrap_err(), Failure::Stopped);
+    assert!(!to.exists());
+    assert_eq!(names(&root), ["Magnetite"], "no unfinished copy is left");
+    assert_eq!(read(&from.join("Notes database/School/Essay.md")), "# Essay\n");
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn an_older_folder_moves_into_the_layout_and_only_what_was_copied_goes() {
+    let root = tmp("bring");
+    let (old, new) = (root.join("Desktop"), root.join("Desktop/Magnetite"));
+    older_folder(&old);
+    // The new folder can be inside the old one: only Magnetite's items move.
+    let plan = Plan { source: Source::Older(old.clone()), to: new.clone(), mode: Mode::Move };
+    let copied = transfer::copy(&plan, &Progress::default()).unwrap();
+    assert!(!copied.renamed);
+    assert_laid_out(&new);
+    // Written after the copy, before the originals go: it stays.
+    std::thread::sleep(std::time::Duration::from_millis(20));
+    write(&old.join("notes/School/Essay.md"), "# Essay\nchanged meanwhile\n");
+    write(&old.join("notes/School/New.md"), "new meanwhile");
+    let kept = transfer::remove_originals(&copied, &Progress::default());
+    assert_eq!(kept, [old.join("notes/School/Essay.md")], "the one that changed");
+    assert_eq!(read(&old.join("notes/School/Essay.md")), "# Essay\nchanged meanwhile\n");
+    assert_eq!(read(&old.join("notes/School/New.md")), "new meanwhile");
+    assert!(!old.join("tasks.json").exists() && !old.join("settings.json").exists());
+    assert!(!old.join("exports/Magnetite 2026-12-01.ics").exists());
+    // Someone else's files were never touched.
+    assert_eq!(read(&old.join("holiday.jpg")), "jpeg");
+    assert_eq!(read(&old.join("Taxes/2026.pdf")), "pdf");
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn an_older_folder_copied_stays_as_it_was() {
+    let root = tmp("bring-copy");
+    let (old, new) = (root.join("Tempo"), root.join("Magnetite"));
+    older_folder(&old);
+    let before = names(&old);
+    let plan = Plan { source: Source::Older(old.clone()), to: new.clone(), mode: Mode::Copy };
+    transfer::copy(&plan, &Progress::default()).unwrap();
+    assert_laid_out(&new);
+    assert_eq!(names(&old), before);
+    assert_eq!(kind(&old).unwrap(), Kind::Older);
+    assert!(!new.join("holiday.jpg").exists(), "only Magnetite's own files come");
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn sizes_read_as_people_say_them() {
+    assert_eq!(transfer::size_label(0), "0 bytes");
+    assert_eq!(transfer::size_label(1), "1 byte");
+    assert_eq!(transfer::size_label(1536), "1.5 KB");
+    assert_eq!(transfer::size_label(50 * 1024 * 1024), "50 MB");
+}

@@ -154,10 +154,12 @@ pub struct Copied {
 /// copied: its lock, the assistants' endpoint, unfinished saves, unfinished
 /// copies.
 fn transient(name: &str) -> bool {
-    name == LOCK_FILE
-        || name == crate::mcp::bridge::ENDPOINT_FILE
-        || (name.starts_with(".magnetite-") && name.ends_with(".tmp"))
-        || name.contains(STAGING)
+    name == LOCK_FILE || name == crate::mcp::bridge::ENDPOINT_FILE || unfinished(name)
+}
+
+/// An unfinished save (`storage::atomic_write`) or copy, at any depth.
+fn unfinished(name: &str) -> bool {
+    (name.starts_with(".magnetite-") && name.ends_with(".tmp")) || name.contains(STAGING)
 }
 
 const STAGING: &str = ".magnetite-copy-";
@@ -300,6 +302,10 @@ fn list(from: &Path, to: &Path, out: &mut Vec<Entry>, skipped: &mut Vec<PathBuf>
         }
         let meta = fs::symlink_metadata(&from)?;
         let kind = meta.file_type();
+        // An unfinished save or copy, left by a crash, isn't data.
+        if from.file_name().and_then(|n| n.to_str()).is_some_and(unfinished) {
+            continue;
+        }
         if kind.is_symlink() {
             out.push(Entry { from, to, what: What::Link });
         } else if kind.is_dir() {
