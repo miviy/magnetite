@@ -11,6 +11,7 @@ mod chrome;
 mod customize;
 mod events;
 mod feeds;
+mod folder;
 mod fonts;
 mod history;
 mod icons;
