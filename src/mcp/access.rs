@@ -19,7 +19,7 @@ pub const OFF: &str = "Assistant access is turned off in Magnetite (Settings > M
 
 /// The actions of each tool, as their schemas list them.
 pub const TASK_ACTIONS: &[&str] = &["list", "get", "add", "update", "delete", "lists"];
-pub const NOTE_ACTIONS: &[&str] = &["list", "search", "read", "create", "write", "append", "edit"];
+pub const NOTE_ACTIONS: &[&str] = &["list", "search", "read", "links", "create", "write", "append", "edit", "link", "move", "delete"];
 pub const EVENT_ACTIONS: &[&str] = &["list", "add", "update", "delete"];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -55,10 +55,12 @@ pub enum Perm {
     NotesRead,
     NotesAdd,
     NotesChange,
+    NotesMove,
+    NotesDelete,
 }
 
 impl Perm {
-    pub const ALL: [Perm; 11] = [
+    pub const ALL: [Perm; 13] = [
         Perm::TasksRead,
         Perm::TasksAdd,
         Perm::TasksChange,
@@ -70,6 +72,8 @@ impl Perm {
         Perm::NotesRead,
         Perm::NotesAdd,
         Perm::NotesChange,
+        Perm::NotesMove,
+        Perm::NotesDelete,
     ];
 
     pub fn area(self) -> Area {
@@ -77,7 +81,7 @@ impl Perm {
         match self {
             TasksRead | TasksAdd | TasksChange | TasksDelete => Area::Tasks,
             CalendarRead | CalendarAdd | CalendarChange | CalendarDelete => Area::Calendar,
-            NotesRead | NotesAdd | NotesChange => Area::Notes,
+            NotesRead | NotesAdd | NotesChange | NotesMove | NotesDelete => Area::Notes,
         }
     }
 
@@ -96,6 +100,8 @@ impl Perm {
             NotesRead => "Read and search notes",
             NotesAdd => "Create and append",
             NotesChange => "Replace and edit text",
+            NotesMove => "Rename and move",
+            NotesDelete => "Delete notes",
         }
     }
 
@@ -110,9 +116,11 @@ impl Perm {
             CalendarAdd => "Add new events.",
             CalendarChange => "Edit and move events. Events keep no earlier versions.",
             CalendarDelete => "Delete events, or one day of a repeating event.",
-            NotesRead => "List, search and read notes.",
+            NotesRead => "List, search and read notes, and see what links to them.",
             NotesAdd => "Create notes, and add text at the end of a note.",
-            NotesChange => "Replace a note's text or edit part of it. Replaced text stays in the note's history.",
+            NotesChange => "Replace a note's text, edit part of it, or add a link to another note. Replaced text stays in the note's history.",
+            NotesMove => "Rename and move notes and folders. Links to them in other notes are updated, as when you move them.",
+            NotesDelete => "Move notes and folders to the trash. You can restore them from the Trash in the notes sidebar.",
         }
     }
 
@@ -131,6 +139,8 @@ impl Perm {
             NotesRead => "reading notes",
             NotesAdd => "adding notes",
             NotesChange => "changing note text",
+            NotesMove => "renaming and moving notes",
+            NotesDelete => "deleting notes",
         }
     }
 
@@ -148,6 +158,8 @@ impl Perm {
             NotesRead => &mut s.notes_read,
             NotesAdd => &mut s.notes_add,
             NotesChange => &mut s.notes_change,
+            NotesMove => &mut s.notes_move,
+            NotesDelete => &mut s.notes_delete,
         }
     }
 
@@ -175,6 +187,8 @@ impl Perm {
             NotesRead => s.notes_read,
             NotesAdd => s.notes_add,
             NotesChange => s.notes_change,
+            NotesMove => s.notes_move,
+            NotesDelete => s.notes_delete,
         }
     }
 }
@@ -192,9 +206,11 @@ pub fn needs(tool: &str, action: &str) -> Option<Perm> {
         ("calendar", "add") => CalendarAdd,
         ("calendar", "update") => CalendarChange,
         ("calendar", "delete") => CalendarDelete,
-        ("notes", "list" | "search" | "read") => NotesRead,
+        ("notes", "list" | "search" | "read" | "links") => NotesRead,
         ("notes", "create" | "append") => NotesAdd,
-        ("notes", "write" | "edit") => NotesChange,
+        ("notes", "write" | "edit" | "link") => NotesChange,
+        ("notes", "move") => NotesMove,
+        ("notes", "delete") => NotesDelete,
         _ => return None,
     })
 }
@@ -251,14 +267,21 @@ pub fn check(s: &McpSettings, tool: &str, args: &Value) -> Result<(), Refused> {
     }
 }
 
-/// Every permission on, for tests of what the tools do.
+/// Assistants allowed in, with every permission on, for tests of what the
+/// tools do.
 #[cfg(test)]
 pub fn everything() -> McpSettings {
-    let mut s = McpSettings::default();
+    let mut s = recommended();
     for p in Perm::ALL {
         *p.slot(&mut s) = true;
     }
     s
+}
+
+/// Assistants allowed in, with the recommended permissions.
+#[cfg(test)]
+pub fn recommended() -> McpSettings {
+    McpSettings { enabled: true, ..McpSettings::default() }
 }
 
 #[cfg(test)]
@@ -272,7 +295,7 @@ mod tests {
             for action in actions {
                 assert!(needs(tool, action).is_some(), "{tool} {action} has no permission");
             }
-            for odd in ["", "LIST", "remove", "rename", "move", "settings"] {
+            for odd in ["", "LIST", "remove", "rename", "trash", "settings"] {
                 assert_eq!(needs(tool, odd), None, "{tool} {odd}");
             }
         }
@@ -288,20 +311,29 @@ mod tests {
 
     #[test]
     fn the_recommended_defaults_read_and_add_but_never_delete() {
-        let s = McpSettings::default();
-        assert!(s.enabled);
+        // Off until the user lets assistants in.
+        let off = McpSettings::default();
+        assert!(!off.enabled);
+        assert_eq!(check(&off, "agenda", &json!({})), Err(Refused::Off));
+        let s = recommended();
         for p in Perm::ALL {
             let label = p.label();
             match p {
-                Perm::TasksDelete | Perm::CalendarDelete | Perm::CalendarChange => assert!(!p.allowed(&s), "{label}"),
+                Perm::TasksDelete | Perm::CalendarDelete | Perm::CalendarChange | Perm::NotesMove | Perm::NotesDelete => {
+                    assert!(!p.allowed(&s), "{label}")
+                }
                 _ => assert!(p.allowed(&s), "{label}"),
             }
         }
         let call = |tool: &str, action: &str| check(&s, tool, &json!({"action": action}));
         assert_eq!(call("tasks", "delete"), Err(Refused::Denied("deleting tasks")));
         assert_eq!(call("calendar", "update"), Err(Refused::Denied("changing events")));
+        assert_eq!(call("notes", "move"), Err(Refused::Denied("renaming and moving notes")));
+        assert_eq!(call("notes", "delete"), Err(Refused::Denied("deleting notes")));
         assert_eq!(call("tasks", "update"), Ok(()));
         assert_eq!(call("notes", "append"), Ok(()));
+        assert_eq!(call("notes", "link"), Ok(()));
+        assert_eq!(call("notes", "links"), Ok(()));
     }
 
     #[test]
@@ -326,7 +358,9 @@ mod tests {
         }
         assert_eq!(check(&s, "calendar", &json!({"action": "update"})), Ok(()));
         s.notes_read = false;
-        assert_eq!(check(&s, "notes", &json!({"action": "edit"})), Err(Refused::Denied("reading notes")));
+        for action in ["edit", "link", "move", "delete"] {
+            assert_eq!(check(&s, "notes", &json!({"action": action})), Err(Refused::Denied("reading notes")), "{action}");
+        }
         for p in Perm::ALL {
             assert_eq!(p.read().area(), p.area());
             assert!(matches!(p.read(), Perm::TasksRead | Perm::CalendarRead | Perm::NotesRead));

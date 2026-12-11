@@ -59,6 +59,8 @@ use crate::state::{AppState, Confirm, ConfirmAction};
 
 mod linking;
 pub(crate) use linking::{linked_into, links_after, links_before};
+mod manage;
+pub(crate) use manage::{make_folder, move_into, name_of, note_links, rename_item, send_to_trash, OpError};
 use crate::theme::{self, Palette};
 
 mod history;
@@ -2441,15 +2443,12 @@ fn commit_new_folder(st: &mut AppState) {
     if name.is_empty() {
         return;
     }
-    links_before(st);
-    match st.notes.create_dir(&nf.parent, name) {
+    match make_folder(st, &nf.parent, name) {
         Ok(rel) => {
-            // A folder link that named another folder keeps leading there.
-            links_after(st, &[], std::slice::from_ref(&rel));
             reveal_folder(&mut st.notes_ui, &rel);
             st.notes_ui.scroll_to = Some(rel);
         }
-        Err(e) => st.toast_err(format!("Could not create folder: {e}")),
+        Err(e) => st.toast_err(format!("Could not create folder: {}", e.message())),
     }
 }
 
@@ -2465,19 +2464,8 @@ fn commit_rename(st: &mut AppState) {
     if name.is_empty() || name == r.orig {
         return;
     }
-    let affects_open = st.open_note.as_ref().is_some_and(|n| n.rel == r.rel || is_within(&n.rel, &r.rel));
-    let was_open = st.open_note.as_ref().is_some_and(|n| n.rel == r.rel);
-    if affects_open && !st.flush_note() { return; }
-    links_before(st);
-    match st.notes.rename(&r.rel, name) {
-        Ok(new_rel) => {
-            st.store.dirty |= st.store.auto_note_names.remove(super::path_key(&r.rel).as_ref()).is_some();
-            path_changed(st, &r.rel, &new_rel);
-            let retitled = if was_open { sync_open_heading(st, &r.orig) } else { None };
-            let retitle = retitled.as_ref().map(|(old, new)| Retitle { rel: &r.rel, old, new });
-            linking::links_after_retitle(st, &[(r.rel.clone(), new_rel)], &[], retitle.as_ref());
-        }
-        Err(e) => st.toast_err(format!("Could not rename \u{201c}{}\u{201d}: {e}", r.orig)),
+    if let Err(OpError::Failed(e)) = rename_item(st, &r.rel, name) {
+        st.toast_err(format!("Could not rename \u{201c}{}\u{201d}: {e}", r.orig));
     }
 }
 
@@ -2525,7 +2513,7 @@ fn editing_format(st: &AppState, note: &OpenNote) -> Format {
 /// A name typed for the document at `rel`, without its own extension when
 /// typed out ("fib.py" for `fib.py`). Any other ending is part of the name:
 /// a format changes only through the format menu.
-fn without_own_ext<'a>(typed: &'a str, rel: &str) -> &'a str {
+pub(crate) fn without_own_ext<'a>(typed: &'a str, rel: &str) -> &'a str {
     match (format::split_ext(typed), format::ext_of(rel)) {
         (Some((stem, ext)), Some(own)) if ext.eq_ignore_ascii_case(own) && !stem.trim().is_empty() => stem.trim_end(),
         _ => typed,
@@ -2761,25 +2749,13 @@ fn move_item(st: &mut AppState, rel: &str, dest: &str) {
     if !can_move(&st.notes.entries, rel, dest) {
         return;
     }
-    // Save without renaming first, so the move still finds its source.
-    let before = st.open_note.as_ref().map(|n| n.saved_hash);
-    if st.open_note.as_ref().is_some_and(|n| n.rel == rel || is_within(&n.rel, rel)) && !st.flush_note() {
-        return;
-    }
-    let saved_changes = st.open_note.as_ref().map(|n| n.saved_hash) != before;
-    links_before(st);
-    match st.notes.move_to(rel, dest) {
+    match move_into(st, rel, dest) {
         Ok(new_rel) => {
-            path_changed(st, rel, &new_rel);
-            links_after(st, &[(rel.to_owned(), new_rel.clone())], &[]);
             reveal_folder(&mut st.notes_ui, dest);
             st.notes_ui.scroll_to = Some(new_rel);
         }
-        Err(e) => st.toast_err(format!("Could not move \u{201c}{}\u{201d}: {e}", display_name(rel))),
-    }
-    // The saved text may give the note a new automatic name (at its new path).
-    if saved_changes {
-        follow_first_line(st);
+        Err(OpError::Failed(e)) => st.toast_err(format!("Could not move \u{201c}{}\u{201d}: {e}", display_name(rel))),
+        Err(OpError::Unsaved) => {}
     }
 }
 

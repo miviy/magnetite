@@ -993,7 +993,8 @@ mod tests {
         assert!(!Storage::new(dir.join("not yet")).settings_set_aside().unwrap());
         let storage = Storage::new(dir.clone());
         let (first, warning) = storage.load_settings();
-        assert!(first.mcp.enabled && warning.is_none(), "a first run gets the recommended settings");
+        assert!(!first.mcp.enabled && warning.is_none(), "a first run gets the recommended settings, assistants off");
+        assert_eq!(first.auto_archive_days, crate::model::Settings::default().auto_archive_days);
         fs::write(storage.settings_path(), b"{ broken").unwrap();
         assert!(storage.load_settings().1.is_some());
         // The window stopped before saving the recovered settings.

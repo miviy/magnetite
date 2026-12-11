@@ -7,6 +7,7 @@
 //! [`access`] is what the user lets assistants do (Settings > MCP).
 
 pub mod access;
+mod manage;
 pub mod bridge;
 mod server;
 pub mod tools;

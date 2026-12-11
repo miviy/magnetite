@@ -47,7 +47,7 @@ pub fn list() -> Value {
         {
             "name": "agenda",
             "title": "Agenda",
-            "description": "What's on: overdue tasks, each day's events and due tasks, tasks in progress. Start here for \"what should I do today\".",
+            "description": "What's on: overdue tasks, each day's events and due tasks, tasks in progress. Start here for plans, free time and \"what should I do today\".",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -89,12 +89,13 @@ pub fn list() -> Value {
         {
             "name": "notes",
             "title": "Notes",
-            "description": "list: notes, newest first (path = folder). search: names and text. read: text (offset, limit in lines). create: new note (folders made as needed). write: replace all text. append: add text at the end. edit: replace find with replace; find must occur once. Replaced text stays in the note's history.",
+            "description": "list: notes, newest first (path = folder). search: names and text. read: text (offset, limit in lines). links: notes it links to and from. create: new note (folders made as needed). write: replace all text. append: add at the end. edit: replace find with replace; find must occur once. link: link to note `to`, around find or at the end. move: rename or move a note or folder to path `to`; links follow. delete: to the trash. Old text stays in history.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "action": {"enum": ["list", "search", "read", "create", "write", "append", "edit"]},
+                    "action": {"enum": ["list", "search", "read", "links", "create", "write", "append", "edit", "link", "move", "delete"]},
                     "path": {"type": "string", "description": "Like School/Essay.md, or a unique note name"},
+                    "to": {"type": "string"},
                     "text": {"type": "string"},
                     "find": {"type": "string"},
                     "replace": {"type": "string"},
@@ -105,7 +106,7 @@ pub fn list() -> Value {
                 "required": ["action"],
                 "additionalProperties": false
             },
-            "annotations": {"destructiveHint": false, "openWorldHint": false}
+            "annotations": {"destructiveHint": true, "openWorldHint": false}
         },
         {
             "name": "calendar",
@@ -141,7 +142,7 @@ pub fn writes(tool: &str, args: &Value) -> bool {
     let action = args.get("action").and_then(Value::as_str).unwrap_or("");
     match tool {
         "tasks" => matches!(action, "add" | "update" | "delete"),
-        "notes" => matches!(action, "create" | "write" | "append" | "edit"),
+        "notes" => matches!(action, "create" | "write" | "append" | "edit" | "link" | "move" | "delete"),
         "calendar" => matches!(action, "add" | "update" | "delete"),
         _ => false,
     }
@@ -184,7 +185,7 @@ const TASK_FIELDS: &[&str] = &[
     "action", "id", "title", "due", "status", "priority", "list", "tags", "notes", "subtasks", "repeat", "remind", "query", "show",
     "limit", "offset",
 ];
-const NOTE_FIELDS: &[&str] = &["action", "path", "text", "find", "replace", "query", "offset", "limit"];
+pub(super) const NOTE_FIELDS: &[&str] = &["action", "path", "to", "text", "find", "replace", "query", "offset", "limit"];
 const EVENT_FIELDS: &[&str] =
     &["action", "id", "title", "start", "end", "calendar", "location", "notes", "repeat", "from", "days", "date", "query"];
 
@@ -194,10 +195,10 @@ const EVENT_FIELDS: &[&str] =
 
 /// Typed access to a call's arguments. Unknown names are refused, so a
 /// misspelt field is reported instead of silently doing nothing.
-struct Args<'a>(&'a Map<String, Value>);
+pub(super) struct Args<'a>(&'a Map<String, Value>);
 
 impl<'a> Args<'a> {
-    fn new(map: &'a Map<String, Value>, known: &[&str]) -> Result<Self, String> {
+    pub(super) fn new(map: &'a Map<String, Value>, known: &[&str]) -> Result<Self, String> {
         if let Some(bad) = map.keys().find(|k| !known.contains(&k.as_str())) {
             return Err(format!("Unknown field \u{201c}{bad}\u{201d}. Fields: {}", known.join(", ")));
         }
@@ -208,7 +209,7 @@ impl<'a> Args<'a> {
         self.0.get(key).is_some_and(|v| !v.is_null())
     }
 
-    fn str(&self, key: &str) -> Result<Option<&'a str>, String> {
+    pub(super) fn str(&self, key: &str) -> Result<Option<&'a str>, String> {
         match self.0.get(key) {
             None | Some(Value::Null) => Ok(None),
             Some(Value::String(s)) => Ok(Some(s)),
@@ -216,7 +217,7 @@ impl<'a> Args<'a> {
         }
     }
 
-    fn need_str(&self, key: &str) -> Result<&'a str, String> {
+    pub(super) fn need_str(&self, key: &str) -> Result<&'a str, String> {
         self.str(key)?.ok_or_else(|| format!("{key} is required"))
     }
 
@@ -257,7 +258,7 @@ impl<'a> Args<'a> {
         }
     }
 
-    fn action(&self, actions: &[&str]) -> Result<&'a str, String> {
+    pub(super) fn action(&self, actions: &[&str]) -> Result<&'a str, String> {
         let action = self.need_str("action")?;
         if actions.contains(&action) {
             Ok(action)
@@ -877,6 +878,9 @@ fn notes(cx: &mut Cx, a: &Args) -> Outcome {
             let text = a.need_str("text")?.to_owned();
             change_note(cx, a.need_str("path")?, |_| Ok(text)).map(|rel| format!("Wrote {rel}"))
         }
+        "link" => link_note(cx, a),
+        // These move files and keep links working, on the app's whole state.
+        "links" | "move" | "delete" => Err(format!("notes {action} runs through Magnetite's notes, not on plain files")),
         "append" => {
             let text = a.need_str("text")?;
             change_note(cx, a.need_str("path")?, |old| {
@@ -906,6 +910,79 @@ fn notes(cx: &mut Cx, a: &Args) -> Outcome {
             .map(|rel| format!("Edited {rel}"))
         }
     }
+}
+
+/// Put a wiki link to the note `to` into the note at `path`: around the one
+/// occurrence of `find`, or on a line of its own at the end. The link is the
+/// shortest that leads there from that note, as the editor writes it.
+fn link_note(cx: &mut Cx, a: &Args) -> Outcome {
+    let rel = resolve_note(cx.notes, a.need_str("path")?)?;
+    if Format::of(&rel) != Some(Format::Markdown) {
+        return Err(format!("Links work in Markdown notes, and {rel} isn't one"));
+    }
+    let target = resolve_note(cx.notes, a.need_str("to")?)?;
+    if target == rel {
+        return Err("A note can't link to itself".into());
+    }
+    let dest = crate::notes::links::Names::new(&cx.notes.entries, &cx.store.note_aliases).wiki_dest(&target, &rel);
+    let find = a.str("find")?.filter(|f| !f.is_empty());
+    let link = match find {
+        Some(f) if f.contains(['\n', '\r']) || f.contains("[[") || f.contains("]]") => {
+            return Err("find must be text on one line, outside any link".into());
+        }
+        // The text stays as it was; the link leads to the note.
+        Some(f) if f != dest => format!("[[{dest}|{f}]]"),
+        _ => format!("[[{dest}]]"),
+    };
+    let written = link.clone();
+    change_note(cx, &rel, |old| {
+        use crate::notes::markdown;
+        // The new text, where the link starts in it, and how much text it replaced.
+        let (new, at, replaced) = match find {
+            None => {
+                let mut new = old.to_owned();
+                if !new.is_empty() && !new.ends_with('\n') {
+                    new.push('\n');
+                }
+                let at = new.len();
+                new.push_str(&written);
+                new.push('\n');
+                (new, at, 0)
+            }
+            Some(find) => {
+                let at = match old.match_indices(find).map(|(i, _)| i).collect::<Vec<_>>()[..] {
+                    [at] => at,
+                    [] => return Err("find wasn't found in the note (it must match exactly, including spaces)".into()),
+                    ref many => return Err(format!("find occurs {} times; include more text around it so it occurs once", many.len())),
+                };
+                // The text that shows as a link, found in one pass.
+                if markdown::link_text_ranges(old).iter().any(|r| r.start < at + find.len() && at < r.end) {
+                    return Err("find is already part of a link".into());
+                }
+                (format!("{}{written}{}", &old[..at], &old[at + find.len()..]), at, find.len())
+            }
+        };
+        // The note's links must be the ones it had, where they were, and the
+        // new one: find over a link's destination or brackets, or anything
+        // in code, would break a link or leave the new one dead text.
+        let links = |text: &str| {
+            let mut all = Vec::new();
+            markdown::for_each_link(text, |l| all.push((l.dest.to_owned(), l.range.start)));
+            all
+        };
+        let end = at + replaced;
+        let mut want: Vec<_> = links(old).into_iter().map(|(d, i)| (d, if i >= end && replaced > 0 { i - replaced + written.len() } else { i })).collect();
+        want.push((dest.clone(), at + 2));
+        want.sort_by_key(|(_, i)| *i);
+        if links(&new) != want {
+            return Err(match find {
+                Some(_) => "find is part of a link or code there; pick text outside them".into(),
+                None => "The note ends inside a code block, where a link wouldn't work; give find to link some text".into(),
+            });
+        }
+        Ok(new)
+    })?;
+    Ok(format!("Linked {rel} to {target} with {link}"))
 }
 
 fn size(len: u64) -> String {
@@ -1570,7 +1647,7 @@ mod tests {
         w.ok("tasks", json!({"action": "add", "title": "Gym", "due": "2026-12-09 18:00"}));
         w.ok("calendar", json!({"action": "add", "title": "Lecture", "start": "2026-12-09 09:00"}));
         let id = w.task("Gym").id;
-        w.settings.mcp = crate::model::McpSettings::default();
+        w.settings.mcp = access::recommended();
         let refused = w.call("tasks", json!({"action": "delete", "id": id})).unwrap_err();
         assert!(refused.starts_with("Not allowed") && refused.contains("deleting tasks"), "{refused}");
         assert!(w.store.task(id).is_some());
@@ -1646,6 +1723,52 @@ mod tests {
         assert!(w.call("notes", json!({"action": "create", "path": "../escape", "text": "x"})).is_err());
         assert!(w.call("notes", json!({"action": "create", "path": "Pics.assets/x", "text": "x"})).is_err());
         assert!(!w.root.join("escape.md").exists());
+    }
+
+    #[test]
+    fn links_are_written_by_the_name_that_finds_the_note() {
+        let mut w = World::new("link");
+        w.ok("notes", json!({"action": "create", "path": "School/Essay", "text": "# Essay\n"}));
+        w.ok("notes", json!({"action": "create", "path": "Work/Essay", "text": "# Essay\n"}));
+        w.ok("notes", json!({"action": "create", "path": "Ideas", "text": "Start the essay soon.\n"}));
+        w.ok("notes", json!({"action": "create", "path": "Code.py", "text": "x = 1\n"}));
+        // Two notes are named Essay, and [[Essay]] opens the other one: the link names the folder.
+        let r = w.ok("notes", json!({"action": "link", "path": "Ideas", "to": "Work/Essay", "find": "the essay"}));
+        assert_eq!(r, "Linked Ideas.md to Work/Essay.md with [[Work/Essay|the essay]]");
+        let ideas = w.root.join("notes/Ideas.md");
+        let text = || std::fs::read_to_string(&ideas).unwrap();
+        assert_eq!(text(), "Start [[Work/Essay|the essay]] soon.\n");
+        // Without find: on a line of its own at the end, by its own name when that is enough.
+        w.ok("notes", json!({"action": "create", "path": "Plan", "text": "no newline"}));
+        w.ok("notes", json!({"action": "link", "path": "Ideas", "to": "Plan"}));
+        assert_eq!(text(), "Start [[Work/Essay|the essay]] soon.\n[[Plan]]\n");
+        // Refused, and the note left alone.
+        let refused = |w: &mut World, args: Value| w.call("notes", args).unwrap_err();
+        assert!(refused(&mut w, json!({"action": "link", "path": "Ideas", "to": "Plan", "find": "the essay"})).contains("already part of a link"));
+        assert!(refused(&mut w, json!({"action": "link", "path": "Ideas", "to": "Plan", "find": "absent"})).contains("wasn't found"));
+        assert!(refused(&mut w, json!({"action": "link", "path": "Ideas", "to": "Plan", "find": "a]] [[b"})).contains("one line"));
+        assert!(refused(&mut w, json!({"action": "link", "path": "Ideas", "to": "Ideas"})).contains("itself"));
+        assert!(refused(&mut w, json!({"action": "link", "path": "Ideas", "to": "Missing"})).starts_with("No note"));
+        assert!(refused(&mut w, json!({"action": "link", "path": "Code.py", "to": "Plan"})).contains("Markdown"));
+        assert!(refused(&mut w, json!({"action": "link", "path": "Ideas", "to": "Essay"})).contains("could be"));
+        assert_eq!(text(), "Start [[Work/Essay|the essay]] soon.\n[[Plan]]\n");
+        // Nor over a link's destination or brackets, or in code, where it would break a link or not be one.
+        w.ok("notes", json!({"action": "create", "path": "Day", "text": "Do [[Ideas|today's list]] and [the doc](Notes.md) then `run Ideas`\n"}));
+        for find in ["Ideas|", "|", "](Notes", "Notes.md", "run Ideas", "Do [[Ideas"] {
+            let e = refused(&mut w, json!({"action": "link", "path": "Day", "to": "Plan", "find": find}));
+            assert!(e.contains("part of a link") || e.contains("one line"), "{find}: {e}");
+        }
+        assert_eq!(std::fs::read_to_string(w.root.join("notes/Day.md")).unwrap(), "Do [[Ideas|today's list]] and [the doc](Notes.md) then `run Ideas`\n");
+        let r = w.ok("notes", json!({"action": "link", "path": "Day", "to": "Plan", "find": "then"}));
+        assert!(r.ends_with("[[Plan|then]]"), "{r}");
+        assert_eq!(std::fs::read_to_string(w.root.join("notes/Day.md")).unwrap(), "Do [[Ideas|today's list]] and [the doc](Notes.md) [[Plan|then]] `run Ideas`\n");
+        // Nor at the end of a note that ends inside a code block.
+        w.ok("notes", json!({"action": "create", "path": "Snippet", "text": "Run:\n```\nmake"}));
+        assert!(refused(&mut w, json!({"action": "link", "path": "Snippet", "to": "Plan"})).contains("code block"));
+        assert_eq!(std::fs::read_to_string(w.root.join("notes/Snippet.md")).unwrap(), "Run:\n```\nmake");
+        // Only with permission to change notes.
+        w.settings.mcp.notes_change = false;
+        assert!(refused(&mut w, json!({"action": "link", "path": "Ideas", "to": "Plan"})).contains("changing note text"));
     }
 
     #[test]

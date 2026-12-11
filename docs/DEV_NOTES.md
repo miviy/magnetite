@@ -218,7 +218,20 @@ call runs.
   save is named in the answer (it stays queued, like any edit). With no window the server takes the lock
   for one call and works on the files (`run_on_files`), never moving an unreadable file aside.
   `main.rs` retries a busy lock for 3 s at startup for that reason.
-* Tools work on plain stores (`tools::Cx`), never on `AppState`. A tasks or calendar call that
+* Tools work on plain stores (`tools::Cx`), never on `AppState`, with one exception:
+  **`manage.rs`** runs notes `move`, `delete` and `links` on an `AppState`, through the sidebar's
+  own operations in `notes/ui/manage.rs` (`rename_item`, `move_into`, `send_to_trash`,
+  `note_links`), so links in other notes, task links and automatic names follow exactly as when the
+  user moves a note. The sidebar, the trash dialog and assistants all call those functions: change
+  them, not a copy. In the window this is the live state; with the window closed,
+  `bridge::manage_on_files` loads one with `AppState::from_parts`, which skips the window's
+  start-up housekeeping (archiving, tidying the task history). What the operation toasted
+  (`AppState::toast_log`) ends the answer. `link` stays in `tools.rs`: it is a text edit, and
+  writes the link `Names::wiki_dest` gives.
+* `server.rs` also offers two prompts, `today` and `week`, which run the agenda tool through the
+  same call (and permissions) and hand its text to the chat; `INSTRUCTIONS` asks the assistant to
+  call the agenda before answering about plans. Prompts cost no context until the user picks one.
+* A tasks or calendar call that
   returns an error restores the task and event stores, so the window never keeps half a change.
   That covers memory only: a note call can leave a folder it made, and a later save can still
   fail. Note changes go through `NoteStore::rewrite` / `create_file`, which keep versions; a task
@@ -228,15 +241,16 @@ call runs.
 * `server::serve` runs calls one at a time while a thread reads stdin, so a
   `notifications/cancelled` drops a call still in the queue and keeps back the answer of the one
   running. A call that has started always finishes; a change is never stopped halfway.
-* **Permissions (`access.rs`, Settings > MCP).** `Settings::mcp` holds a master switch and one
-  flag per `access::Perm`. `tools::call` runs `access::check` before anything else, so the window
+* **Permissions (`access.rs`, Settings > MCP).** `Settings::mcp` holds a master switch (off by
+  default: nothing listens or answers until the user turns it on) and one flag per `access::Perm`.
+  Tests use `access::recommended()` / `everything()`, which turn it on. `tools::call` runs `access::check` before anything else, so the window
   and the file path both enforce it; `run_in_app` also checks first so a refused call has no side
   effects (not even saving the open note) and toasts the user. An action `access::needs` doesn't
   map is refused: **a new action needs a `Perm`** (and a row in the page, which lists
   `Perm::ALL`). Every permission also needs its area's "see" one (`Perm::read`): answers and
   errors about a change show what is there. Settings recovered from an unreadable file have
   assistants off. A new `McpSettings` field takes its `Default` when missing from a saved file, so
-  give destructive ones `false`. Off: the window drops its listener (endpoint file and port go at
+  give destructive ones `false` (notes `move` is off too: it rewrites links in other notes). Off: the window drops its listener (endpoint file and port go at
   once), `magnetite mcp` refuses to start, and every call is refused. An unreadable
   `settings.json` blocks assistants rather than falling back to the defaults. Tools only get
   `&Settings` and notes stay under `notes/`, so no call can change the permissions.

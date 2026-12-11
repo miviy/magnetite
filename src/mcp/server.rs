@@ -4,7 +4,8 @@
 //! The server is "dual-era": it answers the `initialize` handshake of
 //! clients that speak MCP 2025-11-25 and earlier, and the stateless
 //! requests (`server/discover`, version in `_meta`) of MCP 2026-07-28.
-//! Only tools are offered, so the rest of the protocol is a few lines.
+//! Tools are offered, and two prompts that hand the assistant the agenda
+//! up front, so the rest of the protocol is a few lines.
 
 use std::collections::VecDeque;
 use std::io::{self, BufRead, Write};
@@ -25,8 +26,18 @@ const TOOLS_TTL_MS: u64 = 24 * 60 * 60 * 1000;
 /// A request line longer than this is refused (a note is at most 2 MB).
 const MAX_LINE: u64 = 32 * 1024 * 1024;
 
-/// Shown to the assistant once per conversation, so it stays short.
-const INSTRUCTIONS: &str = "Magnetite holds the user's tasks, calendar and notes. For what's due or planned, call agenda first. Ids from a tool's output work in that tool.";
+/// Shown to the assistant once per conversation, so it stays short. It
+/// asks the assistant to look before it answers, without being asked to.
+const INSTRUCTIONS: &str = "Magnetite holds the user's tasks, calendar and notes. When a question touches their plans, schedule, \
+deadlines or free time, call agenda first without asking; for what they wrote about something, search notes. Ids from a tool's output \
+work in that tool.";
+
+/// Prompts: the agenda for (days ahead), and how a client lists it. The
+/// user picks one in the client, which puts the agenda into the chat.
+const PROMPTS: [(&str, &str, &str, u8); 2] = [
+    ("today", "Today", "Today's events and due tasks, overdue and in-progress tasks, from Magnetite", 1),
+    ("week", "This week", "The next 7 days of events and due tasks, from Magnetite", 7),
+];
 
 /// Serve until stdin closes. `call` runs a tool.
 ///
@@ -199,7 +210,7 @@ fn respond(msg: Map<String, Value>, call: &mut dyn FnMut(&str, &Value) -> Outcom
             let version = LEGACY.iter().find(|v| **v == asked).copied().unwrap_or(LEGACY[0]);
             json!({
                 "protocolVersion": version,
-                "capabilities": {"tools": {"listChanged": false}},
+                "capabilities": {"tools": {"listChanged": false}, "prompts": {"listChanged": false}},
                 "serverInfo": server_info(),
                 "instructions": INSTRUCTIONS
             })
@@ -207,7 +218,7 @@ fn respond(msg: Map<String, Value>, call: &mut dyn FnMut(&str, &Value) -> Outcom
         "server/discover" => json!({
             "resultType": "complete",
             "supportedVersions": MODERN,
-            "capabilities": {"tools": {}},
+            "capabilities": {"tools": {}, "prompts": {}},
             "_meta": {SERVER_INFO_KEY: server_info()},
             "instructions": INSTRUCTIONS,
             "ttlMs": TOOLS_TTL_MS,
@@ -215,6 +226,40 @@ fn respond(msg: Map<String, Value>, call: &mut dyn FnMut(&str, &Value) -> Outcom
         }),
         "ping" => json!({}),
         "tools/list" => json!({"resultType": "complete", "tools": tools::list(), "ttlMs": TOOLS_TTL_MS, "cacheScope": "public"}),
+        "prompts/list" => {
+            let prompts: Vec<Value> = PROMPTS
+                .iter()
+                .map(|(name, title, description, _)| {
+                    json!({
+                        "name": name, "title": title, "description": description,
+                        "arguments": [{"name": "question", "description": "What to ask about it (optional)", "required": false}]
+                    })
+                })
+                .collect();
+            json!({"resultType": "complete", "prompts": prompts, "ttlMs": TOOLS_TTL_MS, "cacheScope": "public"})
+        }
+        "prompts/get" => {
+            let name = params.get("name").and_then(Value::as_str).unwrap_or_default();
+            let Some((_, title, _, days)) = PROMPTS.iter().find(|p| p.0 == name) else {
+                return Some(error(id, -32602, &format!("Unknown prompt: {name}")));
+            };
+            let question = match params.get("arguments").and_then(|a| a.get("question")) {
+                None | Some(Value::Null) => "",
+                Some(Value::String(q)) => q.trim(),
+                Some(_) => return Some(error(id, -32602, "question must be a string")),
+            };
+            // The same call, and the same permissions, as the agenda tool.
+            let agenda = match call("agenda", &json!({"days": days})) {
+                Ok(text) => text,
+                Err(why) => return Some(error(id, -32603, &why)),
+            };
+            let when = if *days == 1 { "today" } else { "the next 7 days" };
+            let mut text = format!("My agenda in Magnetite for {when}:\n\n{}", agenda.trim_end());
+            if !question.is_empty() {
+                text = format!("{question}\n\n{text}");
+            }
+            json!({"description": title, "messages": [{"role": "user", "content": {"type": "text", "text": text}}]})
+        }
         "tools/call" => {
             let Some(name) = params.get("name").and_then(Value::as_str) else {
                 return Some(error(id, -32602, "tools/call needs a tool name"));
@@ -269,7 +314,7 @@ mod tests {
         let init = |v: &str| ask(json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": v}})).unwrap();
         let r = init("2025-06-18");
         assert_eq!(r["result"]["protocolVersion"], "2025-06-18");
-        assert_eq!(r["result"]["capabilities"], json!({"tools": {"listChanged": false}}));
+        assert_eq!(r["result"]["capabilities"], json!({"tools": {"listChanged": false}, "prompts": {"listChanged": false}}));
         assert_eq!(r["result"]["serverInfo"]["name"], "magnetite");
         assert_eq!(init("2099-01-01")["result"]["protocolVersion"], LEGACY[0], "an unknown version gets the newest we know");
         assert_eq!(ask(json!({"jsonrpc": "2.0", "method": "notifications/initialized"})), None);
@@ -387,6 +432,35 @@ mod tests {
         assert_eq!(old["error"]["code"], -32022);
         assert_eq!(old["error"]["data"]["requested"], "1999-01-01");
         assert_eq!(old["error"]["data"]["supported"][0], "2026-07-28");
+    }
+
+    #[test]
+    fn prompts_hand_over_the_agenda_with_a_question() {
+        let init = ask(json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-11-25"}})).unwrap();
+        assert_eq!(init["result"]["capabilities"]["prompts"], json!({"listChanged": false}));
+        let list = ask(json!({"jsonrpc": "2.0", "id": 2, "method": "prompts/list"})).unwrap();
+        let names: Vec<_> = list["result"]["prompts"].as_array().unwrap().iter().map(|p| p["name"].clone()).collect();
+        assert_eq!(names, [json!("today"), json!("week")]);
+        let get = |name: &str, args: Value| ask(json!({"jsonrpc": "2.0", "id": 3, "method": "prompts/get", "params": {"name": name, "arguments": args}})).unwrap();
+        let today = get("today", json!({}));
+        let message = &today["result"]["messages"][0];
+        assert_eq!(message["role"], "user");
+        assert_eq!(message["content"]["text"], "My agenda in Magnetite for today:\n\nran agenda {\"days\":1}");
+        let week = get("week", json!({"question": "When am I free for a run?"}));
+        assert_eq!(
+            week["result"]["messages"][0]["content"]["text"],
+            "When am I free for a run?\n\nMy agenda in Magnetite for the next 7 days:\n\nran agenda {\"days\":7}"
+        );
+        assert_eq!(get("month", json!({}))["error"]["code"], -32602);
+        assert_eq!(get("today", json!({"question": 3}))["error"]["code"], -32602);
+        // A refusal (assistants off, nothing shared) is the client's error to show.
+        let refused = handle(&json!({"jsonrpc": "2.0", "id": 4, "method": "prompts/get", "params": {"name": "today"}}).to_string(), &mut |_, _| {
+            Err("Assistant access is turned off".into())
+        })
+        .unwrap();
+        assert_eq!((refused["error"]["code"].clone(), refused["error"]["message"].clone()), (json!(-32603), json!("Assistant access is turned off")));
+        let discover = ask(json!({"jsonrpc": "2.0", "id": 5, "method": "server/discover", "params": {"_meta": {VERSION_KEY: "2026-07-28"}}})).unwrap();
+        assert_eq!(discover["result"]["capabilities"], json!({"tools": {}, "prompts": {}}));
     }
 
     #[test]

@@ -299,6 +299,12 @@ fn the_mcp_page_sets_permissions_and_turns_assistants_off() {
     use crate::model::McpSettings;
     let mut window = Window::new("mcp", egui::vec2(1180.0, 760.0));
     window.click_label("MCP");
+    // Off until the user lets assistants in; the permissions wait greyed out.
+    assert!(window.labels.iter().any(|(l, _)| l.starts_with("Off: no assistant can connect")));
+    window.click_row("Delete tasks", "Off");
+    assert!(!window.st.settings.mcp.tasks_delete);
+    window.click_row("Allow assistants", "Off");
+    assert!(window.st.settings.mcp.enabled);
     window.click_row("Delete tasks", "Off");
     assert!(window.st.settings.mcp.tasks_delete);
     window.scroll_to("Replace and edit text");
@@ -306,7 +312,7 @@ fn the_mcp_page_sets_permissions_and_turns_assistants_off() {
     assert!(!window.st.settings.mcp.notes_change);
     window.scroll_to("Use recommended permissions");
     window.click_label("Use recommended permissions");
-    assert_eq!(window.st.settings.mcp, McpSettings::default());
+    assert_eq!(window.st.settings.mcp, McpSettings { enabled: true, ..McpSettings::default() });
 
     window.scroll_to("Claude Code");
     window.click_label("Claude Code");

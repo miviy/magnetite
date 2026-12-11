@@ -969,6 +969,29 @@ pub(crate) fn for_each_link<'a>(text: &'a str, mut found: impl FnMut(LinkSpan<'a
     }
 }
 
+/// The byte ranges of `text` that show as a link (what [`link_at`] finds
+/// there), in one pass.
+pub(crate) fn link_text_ranges(text: &str) -> Vec<Range<usize>> {
+    let mut fence = None;
+    let mut offset = 0;
+    let mut out = Vec::new();
+    for line in text.split_inclusive('\n') {
+        let start = offset;
+        offset += line.len();
+        if fenced_line(line, &mut fence) {
+            continue;
+        }
+        let mut at = start;
+        inline(line.trim_end_matches(['\r', '\n']), |s| {
+            if matches!(s.ink, Ink::Link(_)) {
+                out.push(at..at + s.text.len());
+            }
+            at += s.text.len();
+        });
+    }
+    out
+}
+
 pub(crate) fn link_at(text: &str, cursor: usize) -> Option<String> {
     let pos = commands::byte_at(text, cursor);
     let start = text[..pos].rfind('\n').map_or(0, |i| i + 1);
@@ -1012,6 +1035,17 @@ mod tests {
 
     fn visible(s: &str) -> String {
         visible_inline(s)
+    }
+
+    #[test]
+    fn link_text_ranges_agree_with_link_at() {
+        let text = "Ä [[Plan|today]] and [the doc](Notes.md) `[[x]]`\r\n<https://a.b> [[Été]] \\[[no]]\n```\n[[in code]]\n```\n> [[Quoted|q]] ok";
+        let ranges = link_text_ranges(text);
+        for (i, (at, _)) in text.char_indices().enumerate() {
+            let inside = ranges.iter().any(|r| r.contains(&at));
+            assert_eq!(inside, link_at(text, i).is_some(), "char {i} at byte {at}: {:?}", &text[at..]);
+        }
+        assert!(!ranges.is_empty());
     }
 
     #[test]

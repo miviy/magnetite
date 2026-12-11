@@ -124,8 +124,8 @@ pub(super) fn page(ui: &mut Ui, s: &mut McpSettings, d: &McpSettings, pal: &Pale
         "Assistants such as Claude and ChatGPT can use your tasks, calendar and notes as allowed below. Magnetite runs on this computer; \
          what an assistant reads goes to that assistant's service, like anything you share in a chat."
     } else {
-        "Off: no assistant can connect, and any that is connected is refused. Their settings stay as they are, so turning this on again \
-         is all it takes."
+        "Off: no assistant can connect, and any that is set up is refused. To let one in, turn this on and set it up below. \
+         Its setup stays as it is while this is off."
     };
     super::note(ui, pal, intro);
 
@@ -153,7 +153,7 @@ pub(super) fn page(ui: &mut Ui, s: &mut McpSettings, d: &McpSettings, pal: &Pale
             pal,
             "An assistant can only add, change or delete what it may see. \
              Recommended: assistants can see and add everything, and change what Magnetite keeps earlier versions of (tasks and notes). \
-             Deleting, and changing events, stays off. These limits cover Magnetite's own tools: an assistant that can also run commands \
+             Deleting, changing events, and renaming or moving notes stay off. These limits cover Magnetite's own tools: an assistant that can also run commands \
              or edit files on this computer isn't held by them.",
         );
     });
