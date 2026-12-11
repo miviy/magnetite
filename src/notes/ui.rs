@@ -69,8 +69,6 @@ mod graph;
 pub(crate) use graph::GraphView;
 mod trail;
 
-/// Rescan the notes folder at most this often (while visible and focused).
-const RESCAN_EVERY: Duration = Duration::from_secs(5);
 /// Height of a tree row (all rows are equal so the tree can be virtualised).
 const ROW_H: f32 = crate::widgets::NAV_ROW_H;
 /// Horizontal indent per tree level.
@@ -84,7 +82,6 @@ const SHARED_BAR_MIN: f32 = 650.0;
 /// Room the formatting controls leave for the view controls and the note's name.
 const BAR_RIGHT_RESERVE: f32 = 280.0;
 const UNTITLED: &str = "Untitled";
-const DAILY_NOTEBOOK: &str = "Daily";
 const DEFAULT_NOTEBOOK: &str = "Notes";
 /// Longest name a file may get (matches `store::sanitize_component`).
 const NAME_LIMIT: usize = 120;
@@ -588,7 +585,9 @@ fn tick(ui: &egui::Ui, st: &mut AppState) {
         (Some(a), Some(b)) => Some(a.max(b)),
         (a, b) => a.or(b),
     };
-    let due = last.is_none_or(|t| t.elapsed() >= RESCAN_EVERY);
+    // At most this often while visible and focused (Settings > Notes).
+    let every = st.settings.notes_rescan();
+    let due = last.is_none_or(|t| t.elapsed() >= every);
     if regained || (focused && due) {
         rescan(st, regained);
     }
@@ -1381,14 +1380,15 @@ fn nav_item(ui: &mut egui::Ui, st: &mut AppState, item: NoteNav, pal: &Palette, 
         }
         NoteNav::Daily => {
             let stem = st.today.format("%Y-%m-%d").to_string();
+            let notebook = st.settings.daily_notebook();
             let open = st.open_note.as_ref().is_some_and(|n| {
-                parent_rel(&n.rel).eq_ignore_ascii_case(DAILY_NOTEBOOK) && n.title() == stem && n.format().names_from_first_line()
+                parent_rel(&n.rel).eq_ignore_ascii_case(&notebook) && n.title() == stem && n.format().names_from_first_line()
             });
             let r = nav_row(ui, open, mark, item.label(), None, 0.0, pal.accent);
             if r.clicked() {
                 actions.push(Action::Daily);
             }
-            r.on_hover_text(format!("Open or create today's note in \u{201c}{DAILY_NOTEBOOK}\u{201d}"))
+            r.on_hover_text(format!("Open or create today's note in \u{201c}{notebook}\u{201d}"))
         }
         NoteNav::Graph => {
             let r = nav_row(ui, st.notes_ui.graph.shown, mark, item.label(), None, 0.0, pal.accent);
@@ -1408,11 +1408,11 @@ fn hide_menu(response: &egui::Response, st: &mut AppState, item: NoteNav) {
         if ui.button("Hide from sidebar").clicked() {
             st.settings.note_sidebar = st.settings.note_sidebar.with_shown(item, false);
             st.settings_dirty = true;
-            st.toast(format!("{} is hidden. Show it again in Settings > Sidebar.", item.label()));
+            st.toast(format!("{} is hidden. Show it again in Settings > Layout.", item.label()));
             ui.close();
         }
         if ui.button("Customize sidebar\u{2026}").clicked() {
-            crate::settings_ui::open_tab(st, crate::settings_ui::SettingsTab::Sidebar);
+            crate::settings_ui::open_tab(st, crate::settings_ui::SettingsTab::Layout);
             ui.close();
         }
     });
@@ -2403,13 +2403,15 @@ fn new_from_template(st: &mut AppState, t: Template) {
 }
 
 fn open_daily(st: &mut AppState) {
-    let existing = st.notes.notebooks().find(|e| e.name.eq_ignore_ascii_case(DAILY_NOTEBOOK)).map(|e| e.rel.clone());
+    // Settings > Notes > Daily notes; a name that can't be a notebook is "Daily".
+    let name = st.settings.daily_notebook();
+    let existing = st.notes.notebooks().find(|e| e.name.eq_ignore_ascii_case(&name)).map(|e| e.rel.clone());
     let notebook = match existing {
         Some(nb) => nb,
-        None => match st.notes.create_dir("", DAILY_NOTEBOOK) {
+        None => match st.notes.create_dir("", &name) {
             Ok(nb) => nb,
             Err(e) => {
-                st.toast_err(format!("Could not create the Daily notebook: {e}"));
+                st.toast_err(format!("Could not create the {name} notebook: {e}"));
                 return;
             }
         },
@@ -2424,16 +2426,19 @@ fn open_daily(st: &mut AppState) {
         }
     }
     let today = st.today;
-    let mut due: Vec<&crate::model::Task> = st
-        .store
-        .tasks
-        .iter()
-        .filter(|t| !t.is_done() && !t.is_deferred(today) && t.due.is_some_and(|d| d <= today))
-        .collect();
-    due.sort_by_key(|t| (t.due, std::cmp::Reverse(t.priority), t.order));
-    let tasks: Vec<(String, bool)> = due.iter().map(|t| (t.title.clone(), t.due.is_some_and(|d| d < today))).collect();
+    // The tasks list only while Tasks is on and the setting asks for it.
+    let tasks = (st.settings.daily_note_tasks && st.settings.tasks_section).then(|| {
+        let mut due: Vec<&crate::model::Task> = st
+            .store
+            .tasks
+            .iter()
+            .filter(|t| !t.is_done() && !t.is_deferred(today) && t.due.is_some_and(|d| d <= today))
+            .collect();
+        due.sort_by_key(|t| (t.due, std::cmp::Reverse(t.priority), t.order));
+        due.iter().map(|t| (t.title.clone(), t.due.is_some_and(|d| d < today))).collect::<Vec<(String, bool)>>()
+    });
     let format = note_template_format(st);
-    let content = in_format(daily_note(today, &tasks), format);
+    let content = in_format(daily_note(today, tasks.as_deref()), format);
     new_note(st, Some(&notebook), NewName::Fixed(&stem), format, &content, Caret::End);
 }
 
@@ -3417,22 +3422,26 @@ pub fn weekly_review_template(title: &str, week_of: &str) -> String {
     )
 }
 
-/// Today's daily note: heading, open tasks due today / overdue, notes.
-/// `tasks` are (title, overdue).
-pub fn daily_note(date: NaiveDate, tasks: &[(String, bool)]) -> String {
-    let mut s = format!("# {}\n\n## Tasks due today\n\n", long_date(date));
-    if tasks.is_empty() {
-        s.push_str("_Nothing due today._\n");
-    }
-    for (title, overdue) in tasks {
-        s.push_str("- [ ] ");
-        s.push_str(&one_line(title));
-        if *overdue {
-            s.push_str(" _(overdue)_");
+/// Today's daily note: heading, open tasks due today / overdue (unless
+/// `tasks` is `None`), notes. `tasks` are (title, overdue).
+pub fn daily_note(date: NaiveDate, tasks: Option<&[(String, bool)]>) -> String {
+    let mut s = format!("# {}\n\n", long_date(date));
+    if let Some(tasks) = tasks {
+        s.push_str("## Tasks due today\n\n");
+        if tasks.is_empty() {
+            s.push_str("_Nothing due today._\n");
+        }
+        for (title, overdue) in tasks {
+            s.push_str("- [ ] ");
+            s.push_str(&one_line(title));
+            if *overdue {
+                s.push_str(" _(overdue)_");
+            }
+            s.push('\n');
         }
         s.push('\n');
     }
-    s.push_str("\n## Notes\n\n");
+    s.push_str("## Notes\n\n");
     s
 }
 
@@ -3804,9 +3813,11 @@ mod tests {
     #[test]
     fn daily() {
         let d = NaiveDate::from_ymd_opt(2026, 11, 20).unwrap();
-        let s = daily_note(d, &[]);
+        let s = daily_note(d, Some(&[]));
         assert_eq!(s, "# Friday, November 20, 2026\n\n## Tasks due today\n\n_Nothing due today._\n\n## Notes\n\n");
-        let s = daily_note(d, &[("Essay".into(), false), ("Lab\nreport ".into(), true)]);
+        // Settings > Notes > Tasks due today off (or Tasks off): no task list.
+        assert_eq!(daily_note(d, None), "# Friday, November 20, 2026\n\n## Notes\n\n");
+        let s = daily_note(d, Some(&[("Essay".into(), false), ("Lab\nreport ".into(), true)]));
         assert!(s.contains("- [ ] Essay\n"));
         assert!(s.contains("- [ ] Lab report _(overdue)_\n"));
         assert!(s.ends_with("## Notes\n\n"));
@@ -4069,6 +4080,19 @@ mod tests {
         run(&mut st, vec![Action::Daily], 1280.0);
         assert_eq!(open_rel(&st), daily);
         assert!(!st.notes.exists(&format!("Daily/{} 2.md", today.format("%Y-%m-%d"))));
+        // Settings > Notes > Daily notes: another notebook, without the tasks.
+        "Journal".clone_into(&mut st.settings.daily_notebook);
+        st.settings.daily_note_tasks = false;
+        run(&mut st, vec![Action::Daily], 1280.0);
+        let journal = format!("Journal/{}.md", today.format("%Y-%m-%d"));
+        assert_eq!(open_rel(&st), journal);
+        assert!(st.open_note.as_ref().is_some_and(|n| !n.text.contains("Essay") && !n.text.contains("Tasks due today")));
+        // A name that can't be a notebook means the usual one.
+        "../outside".clone_into(&mut st.settings.daily_notebook);
+        run(&mut st, vec![Action::Daily], 1280.0);
+        assert_eq!(open_rel(&st), daily);
+        st.settings.daily_notebook = crate::model::DEFAULT_DAILY_NOTEBOOK.to_owned();
+        st.settings.daily_note_tasks = true;
 
         // New notebook and section through the inline prompt.
         run(&mut st, vec![Action::PromptNotebook], 1280.0);

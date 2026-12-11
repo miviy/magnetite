@@ -445,7 +445,7 @@ fn month_name(m: u32) -> &'static str {
 }
 
 /// Black or white, whichever reads better on `bg`.
-fn contrast_text(bg: Color32) -> Color32 {
+pub fn contrast_text(bg: Color32) -> Color32 {
     // Perceived luminance (Rec. 601 weights) on sRGB bytes is good enough here.
     let l = 0.299 * bg.r() as f32 + 0.587 * bg.g() as f32 + 0.114 * bg.b() as f32;
     if l > 160.0 { Color32::BLACK } else { Color32::WHITE }

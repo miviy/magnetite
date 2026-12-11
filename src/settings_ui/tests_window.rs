@@ -40,6 +40,7 @@ impl Window {
             events,
             ..Default::default()
         };
+        controls::SWITCHES.with(|s| s.borrow_mut().clear());
         // As in the window: a shortcut being typed takes its keys first.
         let output = self.ctx.run_ui(raw, |ui| {
             capture_shortcut(ui.ctx(), &mut self.st);
@@ -84,6 +85,51 @@ impl Window {
 
     fn click_label(&mut self, label: &str) {
         self.click(self.position(label));
+    }
+
+    /// The last `label` painted: on a menu that is open, the menu's.
+    fn click_last(&mut self, label: &str) {
+        let at = self.labels.iter().rev().find(|(text, _)| text == label).map(|(_, rect)| rect.center());
+        self.click(at.unwrap_or_else(|| panic!("Missing {label:?}. Visible labels: {:?}", self.labels)));
+    }
+
+    /// Open a page: from the sidebar, or from the page menu in a narrow window.
+    fn open_page(&mut self, tab: SettingsTab) {
+        if self.size.x >= SIDE_NAV_MIN_W + 40.0 {
+            self.click_label(tab.label());
+        } else {
+            self.click_label(self.st.settings_tab.label());
+            // The menu scrolls when the window is short.
+            let menu = self.labels.iter().rev().find(|(text, _)| SettingsTab::all().any(|t| t.label() == text)).map(|(_, r)| r.center());
+            let at = menu.expect("the page menu is open");
+            // From the top of the menu, down until the page shows.
+            for step in [2000.0, -60.0, -60.0, -60.0, -60.0, -60.0, -60.0, -60.0] {
+                if step < 0.0 && self.labels.iter().filter(|(text, _)| text == tab.label()).count() > usize::from(tab == self.st.settings_tab) {
+                    break;
+                }
+                self.frame(vec![
+                    Event::PointerMoved(at),
+                    Event::MouseWheel { unit: egui::MouseWheelUnit::Point, delta: egui::vec2(0.0, step), phase: egui::TouchPhase::Move, modifiers: Modifiers::NONE },
+                ]);
+                self.settle();
+            }
+            self.click_last(tab.label());
+        }
+        assert_eq!(self.st.settings_tab, tab);
+    }
+
+    /// Flip the switch on the row `label` (scrolled into view first).
+    fn click_switch(&mut self, label: &str) {
+        self.scroll_to(label);
+        let rect = controls::SWITCHES
+            .with(|s| s.borrow().iter().rev().find(|(l, _)| l == label).map(|(_, r)| *r))
+            .unwrap_or_else(|| panic!("No switch for {label:?}"));
+        self.click(rect.center());
+    }
+
+    fn type_text(&mut self, text: &str) {
+        self.frame(vec![Event::Text(text.into())]);
+        self.settle();
     }
 
     fn scroll_to(&mut self, label: &str) {
@@ -157,24 +203,32 @@ fn settings_tabs_are_reachable_and_browsing_keeps_preferences_clean() {
         let mut window = Window::new(tag, size);
         let before = window.st.settings.clone();
         let general = window.position("General");
-        let tasks = window.position("Tasks");
+        window.position("Search settings");
         if tag == "small" {
-            assert!((general.y - tasks.y).abs() < 2.0, "compact tabs should share a row");
+            assert!(!window.visible("Personalize"), "a narrow window lists the pages in a menu");
         } else {
-            assert!(tasks.y > general.y + 12.0, "desktop categories should run down the left");
-            assert!(window.position("Theme").x > general.x + 50.0);
+            let tasks = window.position("Tasks");
+            assert!(tasks.y > general.y + 12.0, "desktop pages should run down the left");
+            for heading in ["Personalize", "Apps", "System"] {
+                window.position(heading);
+            }
+            assert!(window.position("Open on launch").x > general.x + 50.0);
         }
         for (tab, label) in [
-            ("Fonts", "Preview"),
-            ("Tasks", "Compact rows"),
-            ("Notes", "Formatting toolbar"),
-            ("Focus", "Focus session"),
-            ("Shortcuts", "Search and commands"),
-            ("MCP", "Add or remove an assistant"),
-            ("Updates", env!("CARGO_PKG_VERSION")),
-            ("Advanced", "Saving and storage"),
+            (SettingsTab::Appearance, "Accent colour"),
+            (SettingsTab::Fonts, "Preview"),
+            (SettingsTab::Layout, "Top bar"),
+            (SettingsTab::Tasks, "Compact rows"),
+            (SettingsTab::Calendar, "Hour height"),
+            (SettingsTab::Notes, "Formatting toolbar"),
+            (SettingsTab::Focus, "Focus session"),
+            (SettingsTab::Notifications, "Default reminder"),
+            (SettingsTab::Shortcuts, "Search and commands"),
+            (SettingsTab::Mcp, "Add or remove an assistant"),
+            (SettingsTab::Updates, env!("CARGO_PKG_VERSION")),
+            (SettingsTab::Advanced, "Current data folder"),
         ] {
-            window.click_label(tab);
+            window.open_page(tab);
             window.scroll_to(label);
         }
         // Browsing the pages must not read the archive. Its in-memory view
@@ -188,8 +242,8 @@ fn settings_tabs_are_reachable_and_browsing_keeps_preferences_clean() {
         window.scroll_to(archive);
         window.click_label(archive);
         assert!(archive_is_loaded(&window));
-        window.click_label("General");
-        window.position("Theme");
+        window.open_page(SettingsTab::General);
+        window.position("Open on launch");
         assert!(!archive_is_loaded(&window));
         assert_eq!(window.st.settings, before);
         assert!(!window.st.settings_dirty);
@@ -273,7 +327,7 @@ fn setting_changes_and_individual_reset_survive_restart() {
     window.click_label("Tasks");
     let reset = egui::Id::new(("settings.reset", "Compact rows"));
     assert!(window.ctx.read_response(reset).is_none());
-    window.click_row("Compact rows", "Off");
+    window.click_switch("Compact rows");
     assert!(window.st.settings.compact_task_rows);
     assert!(window.st.settings_dirty && window.st.save_all());
     let storage = window.st.storage.clone();
@@ -286,6 +340,7 @@ fn setting_changes_and_individual_reset_survive_restart() {
     window.st.show_settings = true;
     window.settle();
     window.click_label("Tasks");
+    window.scroll_to("Compact rows");
     let arrow = window.ctx.read_response(reset).expect("changed preference has a reset arrow");
     window.click(arrow.rect.center());
     assert!(window.ctx.read_response(reset).is_none());
@@ -298,17 +353,16 @@ fn setting_changes_and_individual_reset_survive_restart() {
 fn the_mcp_page_sets_permissions_and_turns_assistants_off() {
     use crate::model::McpSettings;
     let mut window = Window::new("mcp", egui::vec2(1180.0, 760.0));
-    window.click_label("MCP");
+    window.click_label("AI assistants");
     // Off until the user lets assistants in; the permissions wait greyed out.
     assert!(window.labels.iter().any(|(l, _)| l.starts_with("Off: no assistant can connect")));
-    window.click_row("Delete tasks", "Off");
+    window.click_switch("Delete tasks");
     assert!(!window.st.settings.mcp.tasks_delete);
-    window.click_row("Allow assistants", "Off");
+    window.click_switch("Allow assistants");
     assert!(window.st.settings.mcp.enabled);
-    window.click_row("Delete tasks", "Off");
+    window.click_switch("Delete tasks");
     assert!(window.st.settings.mcp.tasks_delete);
-    window.scroll_to("Replace and edit text");
-    window.click_row("Replace and edit text", "On");
+    window.click_switch("Replace and edit text");
     assert!(!window.st.settings.mcp.notes_change);
     window.scroll_to("Use recommended permissions");
     window.click_label("Use recommended permissions");
@@ -322,14 +376,14 @@ fn the_mcp_page_sets_permissions_and_turns_assistants_off() {
 
     window.click_label("General");
     assert!(setup(&window).is_none(), "and let go when it closes");
-    window.click_label("MCP");
+    window.click_label("AI assistants");
     // The page keeps its scroll position: back to the top.
     window.frame(vec![
         Event::PointerMoved(Pos2::ZERO + window.size * 0.55),
         Event::MouseWheel { unit: egui::MouseWheelUnit::Point, delta: egui::vec2(0.0, 4000.0), phase: egui::TouchPhase::Move, modifiers: Modifiers::NONE },
     ]);
     window.settle();
-    window.click_row("Allow assistants", "On");
+    window.click_switch("Allow assistants");
     assert!(!window.st.settings.mcp.enabled);
     assert!(window.labels.iter().any(|(l, _)| l.starts_with("Off: no assistant can connect")));
     // The rest of the page keeps its values while access is off.
@@ -346,7 +400,7 @@ fn tool_tips_obey_hover_delay_and_saved_switch() {
 
     window.st.settings.tooltip_delay_ms = 1200;
     theme::apply_tooltips(&window.ctx, &window.st.settings);
-    let target = window.position("Keyboard shortcuts");
+    let target = window.position("Show the list");
     window.frame(vec![Event::PointerMoved(target)]);
     window.time += 0.8;
     window.settle();
@@ -355,7 +409,7 @@ fn tool_tips_obey_hover_delay_and_saved_switch() {
     window.settle();
     assert!(is_visible(&window));
 
-    window.click_row("Tool tips", "On");
+    window.click_switch("Tool tips");
     assert!(!window.st.settings.tool_tips);
     assert!(window.st.save_all());
     let saved = window.st.storage.load_settings().0;
@@ -460,4 +514,147 @@ fn the_shortcuts_page_keeps_its_width_with_wide_fonts() {
     }
     let after = width(&window);
     assert!((after - before).abs() < 0.5, "the window widened: its page list moved from x={before} to x={after}");
+}
+
+#[test]
+fn search_finds_every_setting_that_the_pages_show() {
+    use crate::model::ImageStorage;
+    let mut window = Window::new("index", egui::vec2(1180.0, 760.0));
+    let perms: Vec<&str> = crate::mcp::access::Perm::ALL.into_iter().map(|p| p.label()).collect();
+    for tab in SettingsTab::all() {
+        let mut drawn = std::collections::BTreeSet::new();
+        // Rows that show only for some values: one font for all text or one
+        // per area, and a shared images folder.
+        for per_area in [false, true] {
+            window.st.settings.fonts.per_area = per_area;
+            window.st.settings.image_storage = if per_area { ImageStorage::SharedFolder } else { ImageStorage::default() };
+            window.st.settings_tab = tab;
+            window.settle();
+            controls::DRAWN.with(|d| d.borrow_mut().clear());
+            window.frame(Vec::new());
+            drawn.extend(controls::DRAWN.with(|d| d.take()));
+        }
+        let mut indexed: std::collections::BTreeSet<String> =
+            pages::INDEX.iter().filter(|e| e.tab == tab).map(|e| e.label.to_owned()).collect();
+        if tab == SettingsTab::Mcp {
+            indexed.extend(perms.iter().map(|p| (*p).to_owned()));
+        }
+        assert_eq!(drawn, indexed, "{tab:?}: the search index and the page differ");
+    }
+}
+
+#[test]
+fn searching_opens_the_page_and_marks_the_setting() {
+    let mut window = Window::new("search", egui::vec2(1180.0, 760.0));
+    window.click_label("Search settings");
+    window.type_text("24 hour");
+    assert!(window.visible("Clock") && window.visible("General \u{203a} Date and time"));
+    assert!(!window.visible("Open on launch"), "results take the page's place");
+    // Enter opens the first result.
+    window.key(egui::Key::Enter, Modifiers::NONE);
+    assert_eq!(window.st.settings_tab, SettingsTab::General);
+    let marked = |w: &Window| w.ctx.data(|d| d.get_temp::<(String, f64, bool)>(temp_id(controls::HIGHLIGHT_ID))).map(|m| m.0);
+    assert_eq!(marked(&window).as_deref(), Some("Clock"));
+    assert!(window.visible("Open on launch") && window.visible("Search settings"), "the search was cleared");
+
+    // A click on a result on another page scrolls to it there.
+    window.click_label("Search settings");
+    window.type_text("snooze");
+    window.click_label("Snooze for");
+    assert_eq!(window.st.settings_tab, SettingsTab::Notifications);
+    assert_eq!(marked(&window).as_deref(), Some("Snooze for"));
+    window.position("Snooze for");
+    // The mark goes after a moment, and searching changes no setting.
+    window.time += 3.0;
+    window.settle();
+    assert_eq!(marked(&window), None);
+    window.click_label("Search settings");
+    window.type_text("nothing like this");
+    assert!(window.labels.iter().any(|(l, _)| l.starts_with("Nothing matches")));
+    window.key(egui::Key::Escape, Modifiers::NONE);
+    assert!(window.visible("Default reminder"), "Esc clears the search");
+    assert!(window.st.show_settings, "and keeps Settings open");
+    assert!(!window.st.settings_dirty);
+    // Closing forgets the search and the window's other temporary state.
+    window.click_label("Search settings");
+    window.type_text("theme");
+    window.st.show_settings = false;
+    window.settle();
+    assert!(window.ctx.data(|d| d.get_temp::<String>(temp_id(SEARCH_ID))).is_none());
+}
+
+#[test]
+fn restore_defaults_asks_first_and_restores_only_its_page() {
+    let mut window = Window::new("restore", egui::vec2(1180.0, 760.0));
+    window.st.settings.compact_task_rows = true;
+    window.st.settings.task_details.due = false;
+    window.st.settings.zoom = 1.25;
+    window.open_page(SettingsTab::Tasks);
+    window.scroll_to("Restore defaults\u{2026}");
+    window.click_label("Restore defaults\u{2026}");
+    assert!(window.visible("Put every setting on this page back to its default?"));
+    assert!(window.st.settings.compact_task_rows, "nothing changes before the answer");
+    window.click_label("Cancel");
+    assert!(window.st.settings.compact_task_rows);
+    window.click_label("Restore defaults\u{2026}");
+    window.click_label("Restore defaults");
+    let s = &window.st.settings;
+    assert!(!s.compact_task_rows && s.task_details.due);
+    assert_eq!(s.zoom, 1.25, "other pages keep their settings");
+    assert!(window.st.settings_dirty);
+}
+
+#[test]
+fn layout_switches_hide_parts_of_the_window() {
+    let mut window = Window::new("layout", egui::vec2(1180.0, 760.0));
+    window.open_page(SettingsTab::Layout);
+    window.click_switch("Search");
+    window.click_switch("Save status");
+    window.click_switch("Focus timer");
+    let s = &window.st.settings;
+    assert!(!s.top_bar.search && !s.top_bar.save_status && !s.focus_timer && s.top_bar.shortcuts);
+    // At least one section stays on.
+    window.click_switch("Tasks");
+    window.click_switch("Calendar");
+    assert!(!window.st.settings.tasks_section && !window.st.settings.calendar_section);
+    window.click_switch("Notes");
+    assert!(window.st.settings.notes_section, "the last section on can't be turned off");
+    // The same switch is on the Focus timer page.
+    window.open_page(SettingsTab::Focus);
+    window.click_switch("Focus timer");
+    assert!(window.st.settings.focus_timer);
+}
+
+#[test]
+fn open_on_launch_picks_the_section_and_remembers_the_last_one() {
+    use crate::state::Section;
+    let root = std::env::temp_dir().join(format!("magnetite-settings-launch-{}", std::process::id()));
+    let storage = Storage::new(root.clone());
+    let mut st = AppState::new(storage.clone());
+    assert_eq!(st.section, Section::Tasks);
+    let relaunch = |st: &mut AppState| {
+        st.settings_dirty = true;
+        assert!(st.save_all());
+        AppState::new(storage.clone()).section
+    };
+    "calendar".clone_into(&mut st.settings.startup_section);
+    assert_eq!(relaunch(&mut st), Section::Calendar);
+    // A section that is off is skipped.
+    st.settings.calendar_section = false;
+    assert_eq!(relaunch(&mut st), Section::Tasks);
+    st.settings.calendar_section = true;
+    // Where I left off: the section open last.
+    "last".clone_into(&mut st.settings.startup_section);
+    st.section = Section::Notes;
+    st.settings_dirty = false;
+    st.remember_section();
+    assert!(st.settings_dirty && st.settings.last_section == "notes");
+    assert_eq!(relaunch(&mut st), Section::Notes);
+    // Only while that is the choice.
+    "tasks".clone_into(&mut st.settings.startup_section);
+    st.section = Section::Calendar;
+    st.settings_dirty = false;
+    st.remember_section();
+    assert!(!st.settings_dirty && st.settings.last_section == "notes");
+    let _ = std::fs::remove_dir_all(root);
 }

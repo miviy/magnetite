@@ -10,7 +10,7 @@ use std::sync::Arc;
 
 use eframe::egui::{self, RichText, Ui};
 
-use super::preferences::{group, toggle_help};
+use super::controls::{button, group, group_title, notice, switch_row_if};
 use crate::mcp::access::{Area, Perm};
 use crate::model::McpSettings;
 use crate::theme::Palette;
@@ -118,7 +118,7 @@ fn shell(s: &str, windows: bool) -> String {
 pub(super) fn page(ui: &mut Ui, s: &mut McpSettings, d: &McpSettings, pal: &Palette, root: &Path) {
     group(ui, "AI assistants (MCP)", |ui| {
         let help = "Off: Magnetite doesn't listen for assistants, and refuses every call from one.";
-        toggle_help(ui, "Allow assistants", &mut s.enabled, d.enabled, Some(help), None);
+        switch_row_if(ui, "Allow assistants", Some(help), &mut s.enabled, d.enabled, None);
     });
     let intro = if s.enabled {
         "Assistants such as Claude and ChatGPT can use your tasks, calendar and notes as allowed below. Magnetite runs on this computer; \
@@ -127,7 +127,7 @@ pub(super) fn page(ui: &mut Ui, s: &mut McpSettings, d: &McpSettings, pal: &Pale
         "Off: no assistant can connect, and any that is set up is refused. To let one in, turn this on and set it up below. \
          Its setup stays as it is while this is off."
     };
-    super::note(ui, pal, intro);
+    notice(ui, intro);
 
     ui.add_enabled_ui(s.enabled, |ui| {
         for area in Area::ALL {
@@ -137,20 +137,20 @@ pub(super) fn page(ui: &mut Ui, s: &mut McpSettings, d: &McpSettings, pal: &Pale
                     // The rest of an area needs seeing it (access::check).
                     let read = p.read();
                     let blocked = (p != read && !read.allowed(s)).then(|| format!("Needs \u{201c}{}\u{201d}", read.label()));
-                    toggle_help(ui, p.label(), p.slot(s), default, Some(p.help()), blocked.as_deref());
+                    switch_row_if(ui, p.label(), Some(p.help()), p.slot(s), default, blocked.as_deref());
                 }
             });
         }
         let recommended = Perm::ALL.iter().all(|p| p.allowed(s) == p.allowed(d));
-        let restore = ui.add_enabled(!recommended, egui::Button::new("Use recommended permissions"));
+        ui.add_space(8.0);
+        let restore = ui.add_enabled_ui(!recommended, |ui| button(ui, "Use recommended permissions")).inner;
         if restore.on_disabled_hover_text("These are the recommended permissions").clicked() {
             for p in Perm::ALL {
                 *p.slot(s) = p.allowed(d);
             }
         }
-        super::note(
+        notice(
             ui,
-            pal,
             "An assistant can only add, change or delete what it may see. \
              Recommended: assistants can see and add everything, and change what Magnetite keeps earlier versions of (tasks and notes). \
              Deleting, changing events, and renaming or moving notes stay off. These limits cover Magnetite's own tools: an assistant that can also run commands \
@@ -167,9 +167,7 @@ pub(super) fn page(ui: &mut Ui, s: &mut McpSettings, d: &McpSettings, pal: &Pale
 }
 
 fn connect(ui: &mut Ui, pal: &Palette, setup: &Setup) {
-    ui.add_space(8.0);
-    ui.label(RichText::new("Add or remove an assistant").font(crate::theme::bold(15.0)));
-    ui.add_space(2.0);
+    group_title(ui, "Add or remove an assistant", None);
     match &setup.exe {
         Some(exe) => {
             ui.label("The assistant starts Magnetite itself, from this program:");
@@ -205,7 +203,7 @@ fn connect(ui: &mut Ui, pal: &Palette, setup: &Setup) {
         } else {
             "~/.config/Claude/claude_desktop_config.json"
         };
-        super::note(ui, pal, &format!("If the file already lists servers, add only the \"magnetite\" entry inside \"mcpServers\". The file: {file}"));
+        notice(ui, &format!("If the file already lists servers, add only the \"magnetite\" entry inside \"mcpServers\". The file: {file}"));
         ui.label(RichText::new("To remove").strong());
         ui.label("Delete the \"magnetite\" entry from \"mcpServers\", save, and restart Claude.");
     });
@@ -224,10 +222,9 @@ fn connect(ui: &mut Ui, pal: &Palette, setup: &Setup) {
         ui.label(RichText::new("To remove").strong());
         code(ui, pal, "mcp.claude_code_remove", "claude mcp remove magnetite");
     });
-    super::note(
+    notice(
         ui,
-        pal,
-        "The setup names the data folder this window uses. If you switch folders (Settings > Advanced), set the assistant up again. \
+        "The setup names the data folder this window uses. If you switch folders (Settings > Data & storage), set the assistant up again. \
          To block every assistant at once, turn off Allow assistants above.",
     );
 }

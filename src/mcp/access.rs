@@ -15,7 +15,7 @@ use serde_json::Value;
 use crate::model::McpSettings;
 
 /// What a refusal tells the assistant when assistant access is off.
-pub const OFF: &str = "Assistant access is turned off in Magnetite (Settings > MCP). Nothing was read or changed.";
+pub const OFF: &str = "Assistant access is turned off in Magnetite (Settings > AI assistants). Nothing was read or changed.";
 
 /// The actions of each tool, as their schemas list them.
 pub const TASK_ACTIONS: &[&str] = &["list", "get", "add", "update", "delete", "lists"];
@@ -231,7 +231,7 @@ impl Refused {
         match self {
             Refused::Off => OFF.to_owned(),
             Refused::Denied(doing) => {
-                format!("Not allowed: the user has turned off {doing} for assistants in Magnetite (Settings > MCP). Nothing was changed.")
+                format!("Not allowed: the user has turned off {doing} for assistants in Magnetite (Settings > AI assistants). Nothing was changed.")
             }
             Refused::Invalid(why) => why.clone(),
         }

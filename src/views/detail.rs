@@ -115,6 +115,8 @@ struct Env {
     now: NaiveDateTime,
     week_starts_monday: bool,
     auto_urgent_days: u32,
+    /// The focus timer is on (Settings > Focus timer).
+    focus_timer: bool,
 }
 
 // ---------------------------------------------------------------------------
@@ -141,6 +143,7 @@ pub fn show(ui: &mut egui::Ui, st: &mut AppState) {
         now: st.now,
         week_starts_monday: st.settings.week_starts_monday,
         auto_urgent_days: st.settings.auto_urgent_days,
+        focus_timer: st.settings.focus_timer,
     };
 
     if ds.history {
@@ -1117,7 +1120,7 @@ fn footer(ui: &mut egui::Ui, t: &Task, ds: &mut DetailState, env: &Env, action: 
         ui.spacing_mut().item_spacing.x = 12.0;
         let small = |s: String| RichText::new(s).small().color(muted);
         ui.label(small(format!("Created {}", when(t.created, env.today))))
-            .on_hover_text(t.created.format("%A, %B %-d, %Y at %H:%M").to_string());
+            .on_hover_text(format!("{} at {}", t.created.format("%A, %B %-d, %Y"), widgets::friendly_time(t.created.time())));
         if let Some(c) = t.completed {
             ui.label(small(format!("Completed {}", when(c, env.today))));
         }
@@ -1125,14 +1128,14 @@ fn footer(ui: &mut egui::Ui, t: &Task, ds: &mut DetailState, env: &Env, action: 
             let n = t.completions;
             ui.label(small(format!("Completed {n} time{}", if n == 1 { "" } else { "s" })));
         }
-        if t.pomodoros > 0 {
+        if t.pomodoros > 0 && env.focus_timer {
             let n = t.pomodoros;
             ui.label(small(format!("{n} focus session{}", if n == 1 { "" } else { "s" })));
         }
     });
     ui.add_space(4.0);
     ui.horizontal_wrapped(|ui| {
-        if icons::labeled_button(ui, Icon::Timer, "Focus").on_hover_text("Start a focus (pomodoro) session for this task").clicked() {
+        if env.focus_timer && icons::labeled_button(ui, Icon::Timer, "Focus").on_hover_text("Start a focus (pomodoro) session for this task").clicked() {
             *action = Some(Action::Focus);
         }
         let history = icons::labeled_button(ui, Icon::History, "History");

@@ -51,7 +51,7 @@ impl Jump {
 /// Width of the label column. Every group uses the same width, so controls
 /// line up in one column on every page.
 pub(super) fn label_column(ui: &Ui) -> f32 {
-    (ui.available_width() * 0.44).clamp(120.0, 240.0)
+    (ui.available_width() * 0.48).clamp(120.0, 270.0)
 }
 
 /// The page's name and what it is for.
@@ -160,6 +160,15 @@ pub(super) fn switch_row_if(ui: &mut Ui, label: &str, help: Option<&str>, value:
             None => response,
         }
     })
+}
+
+/// A row whose control is an action rather than a value (a button).
+pub(super) fn action_row(ui: &mut Ui, label: &str, help: Option<&str>, add: impl FnOnce(&mut Ui) -> Response) -> Response {
+    let (caption, _) = label_cell(ui, label, help, false);
+    let control = add(ui).labelled_by(caption.id);
+    mark_found(ui, label, caption.rect.union(control.rect));
+    ui.end_row();
+    control
 }
 
 /// The label column of a row: the label, a help mark and the reset arrow.
@@ -293,7 +302,9 @@ pub(super) fn segments<T: Copy + PartialEq>(ui: &mut Ui, value: &mut T, options:
 /// A number typed or dragged, with its unit. Existing values outside
 /// `range` are shown as they are, never clamped just by drawing.
 pub(super) fn number<T: egui::emath::Numeric>(ui: &mut Ui, value: &mut T, range: std::ops::RangeInclusive<T>, suffix: &str, speed: f64) -> Response {
-    ui.add(egui::DragValue::new(value).range(range).clamp_existing_to_range(false).speed(speed).suffix(suffix))
+    let drag = egui::DragValue::new(value).range(range).clamp_existing_to_range(false).speed(speed).suffix(suffix);
+    // "4.5 s", not "4.50 s"; whole numbers stay whole.
+    ui.add(if T::INTEGRAL { drag } else { drag.max_decimals(1) })
 }
 
 /// A slider with its value beside it, as wide as the other controls.
@@ -351,6 +362,14 @@ pub(super) fn warning(ui: &mut Ui, text: &str) {
     });
 }
 
+/// A searchable part of a page that isn't a row (a list of items, say),
+/// drawn in `rect`: search can find and mark it like a row.
+pub(super) fn target(ui: &mut Ui, label: &str, rect: egui::Rect) {
+    #[cfg(test)]
+    DRAWN.with(|d| d.borrow_mut().push(label.to_owned()));
+    mark_found(ui, label, rect);
+}
+
 /// Marks the row a search result pointed to, and scrolls it into view once.
 fn mark_found(ui: &mut Ui, label: &str, rect: egui::Rect) {
     let id = egui::Id::new(HIGHLIGHT_ID);
@@ -390,18 +409,16 @@ pub(super) fn restore_footer(ui: &mut Ui, tab: SettingsTab, changed: bool) -> bo
     ui.add_space(16.0);
     let mut confirmed = false;
     if asking && changed {
-        card(ui, |ui| {
+        // In the button's place, so the answer is where the question was asked.
+        ui.horizontal_wrapped(|ui| {
+            if danger_button(ui, "Restore defaults").clicked() {
+                confirmed = true;
+                ui.data_mut(|d| d.remove::<SettingsTab>(id));
+            }
+            if button(ui, "Cancel").clicked() {
+                ui.data_mut(|d| d.remove::<SettingsTab>(id));
+            }
             ui.label("Put every setting on this page back to its default?");
-            ui.add_space(4.0);
-            ui.horizontal(|ui| {
-                if danger_button(ui, "Restore defaults").clicked() {
-                    confirmed = true;
-                    ui.data_mut(|d| d.remove::<SettingsTab>(id));
-                }
-                if button(ui, "Cancel").clicked() {
-                    ui.data_mut(|d| d.remove::<SettingsTab>(id));
-                }
-            });
         });
     } else {
         let response = ui

@@ -33,7 +33,7 @@ use eframe::egui::{
 use egui::text::{LayoutJob, TextFormat, TextWrapping};
 
 use crate::icons::{self, Icon};
-use crate::model::{Id as TaskId, List, Priority, SortBy, Status, Task, TaskStore, LIST_COLORS};
+use crate::model::{Id as TaskId, List, Priority, SortBy, Status, Task, TaskDetails, TaskStore, LIST_COLORS};
 use crate::state::{priority_rank, AppState, Selection, Smart};
 use crate::theme::{self, Palette};
 use crate::views::{self, DragTask};
@@ -108,7 +108,22 @@ impl GroupBy {
         }
     }
 
-    fn tooltip(self) -> &'static str {
+    /// How Settings saves it (`Settings::board_group`).
+    pub fn id(self) -> &'static str {
+        match self {
+            GroupBy::Status => "status",
+            GroupBy::Priority => "priority",
+            GroupBy::List => "list",
+            GroupBy::Due => "due",
+        }
+    }
+
+    /// The grouping saved as `id`; anything else means Status.
+    pub fn from_id(id: &str) -> Self {
+        Self::ALL.into_iter().find(|g| g.id() == id).unwrap_or_default()
+    }
+
+    pub(crate) fn tooltip(self) -> &'static str {
         match self {
             GroupBy::Status => "Group by task status",
             GroupBy::Priority => "Group by priority level",
@@ -410,7 +425,6 @@ pub(crate) fn edge_scroll_speed(pos: f32, lo: f32, hi: f32, zone: f32, max: f32)
 
 #[derive(Clone, Default)]
 struct BoardUi {
-    group: GroupBy,
     /// Column whose inline "add" field is open.
     adding: Option<ColKey>,
     add_text: String,
@@ -457,6 +471,9 @@ struct View<'a> {
     now: NaiveDateTime,
     wsm: bool,
     group: GroupBy,
+    /// What cards show under the title (Settings > Tasks > Details shown).
+    details: TaskDetails,
+    tags: bool,
     selected: Option<TaskId>,
     /// Show a list pill on cards (several lists visible, not grouped by list).
     list_pills: bool,
@@ -513,6 +530,8 @@ enum Tip {
     Reminder,
     Subtasks,
     Notes,
+    Estimate,
+    Focus,
     Tags,
     List,
     Important,
@@ -568,7 +587,10 @@ pub fn show(ui: &mut egui::Ui, st: &mut AppState) {
 
 fn board(ui: &mut egui::Ui, st: &mut AppState, bs: &mut BoardUi) {
     bs.frame = bs.frame.wrapping_add(1);
-    toolbar(ui, st, bs);
+    // Kept in settings, so the board opens grouped the same way next time.
+    let group = GroupBy::from_id(&st.settings.board_group);
+    toolbar(ui, st, bs, group);
+    let group = GroupBy::from_id(&st.settings.board_group);
     ui.add_space(4.0);
 
     let drag = egui::DragAndDrop::payload::<DragTask>(ui.ctx()).map(|p| p.0);
@@ -587,9 +609,11 @@ fn board(ui: &mut egui::Ui, st: &mut AppState, bs: &mut BoardUi) {
             today: st.today,
             now: st.now,
             wsm: st.settings.week_starts_monday,
-            group: bs.group,
+            group,
+            details: st.settings.shown_task_details(),
+            tags: st.settings.show_task_tags,
             selected: st.selected_task,
-            list_pills: bs.group != GroupBy::List && !matches!(st.selection, Selection::List(_)),
+            list_pills: group != GroupBy::List && !matches!(st.selection, Selection::List(_)),
             manual,
             drag,
             drag_info: drag.and_then(|id| store.task(id)).map(|t| (t.list, t.is_done())),
@@ -621,14 +645,16 @@ fn effective_manual(st: &AppState) -> bool {
     st.settings.sort == SortBy::Manual && !matches!(st.selection, Selection::Smart(Smart::Today | Smart::Upcoming))
 }
 
-fn toolbar(ui: &mut egui::Ui, st: &AppState, bs: &mut BoardUi) {
+fn toolbar(ui: &mut egui::Ui, st: &mut AppState, bs: &mut BoardUi, mut group: GroupBy) {
     let h = ui.spacing().interact_size.y;
     ui.allocate_ui_with_layout(vec2(ui.available_width(), h), Layout::right_to_left(Align::Center), |ui| {
         let weak = ui.visuals().weak_text_color();
         let options: Vec<(GroupBy, &str, String)> = GroupBy::ALL.iter().map(|g| (*g, g.label(), g.tooltip().to_owned())).collect();
-        if widgets::segmented(ui, &mut bs.group, &options, false) {
+        if widgets::segmented(ui, &mut group, &options, false) {
             bs.adding = None;
             bs.add_text.clear();
+            group.id().clone_into(&mut st.settings.board_group);
+            st.settings_dirty = true;
         }
         ui.add_space(4.0);
         ui.label(RichText::new("Group by").small().color(weak));
@@ -1169,6 +1195,10 @@ fn card_sig(v: &View, t: &Task, w: f32) -> u64 {
     t.reminder.is_some().hash(&mut h);
     t.subtask_progress().hash(&mut h);
     (!t.notes.trim().is_empty() || t.note.is_some()).hash(&mut h);
+    t.estimate_min.hash(&mut h);
+    t.pomodoros.hash(&mut h);
+    v.details.hash(&mut h);
+    v.tags.hash(&mut h);
     t.tags.hash(&mut h);
     v.list_pills.hash(&mut h);
     if v.list_pills {
@@ -1208,30 +1238,39 @@ fn layout_meta(painter: &Painter, v: &View, t: &Task, max_w: f32, out: &mut Vec<
         let galley = painter.layout_no_wrap(text, v.small.clone(), color);
         out.push(Meta { galley, rect: Rect::NOTHING, lead, tip });
     };
-    if let Some((s, c)) = widgets::due_label(t, v.now, pal) {
+    let d = v.details;
+    if let Some((s, c)) = widgets::due_label(t, v.now, pal).filter(|_| d.due) {
         push(s, c, Lead::None, Tip::Due);
     }
-    if t.recurrence.is_some() {
+    if d.repeat && t.recurrence.is_some() {
         push(String::new(), pal.muted, Lead::Icon(Icon::Repeat, pal.muted), Tip::Recurrence);
     }
-    if t.reminder.is_some() {
+    if d.reminder && t.reminder.is_some() {
         push(String::new(), pal.muted, Lead::Icon(Icon::Bell, pal.muted), Tip::Reminder);
     }
     let (done, total) = t.subtask_progress();
-    if total > 0 {
+    if d.subtasks && total > 0 {
         let c = if done == total { pal.ok } else { pal.muted };
         push(format!("{done}/{total}"), c, Lead::Icon(Icon::Checklist, c), Tip::Subtasks);
     }
-    if !t.notes.trim().is_empty() || t.note.is_some() {
+    if d.notes && (!t.notes.trim().is_empty() || t.note.is_some()) {
         push(String::new(), pal.muted, Lead::Icon(Icon::Text, pal.muted), Tip::Notes);
     }
-    for tag in t.tags.iter().take(MAX_TAGS) {
-        push(format!("#{}", widgets::ellipsize(tag, 18)), tag_color(tag), Lead::None, Tip::Tags);
+    if let Some(min) = t.estimate_min.filter(|m| d.estimate && *m > 0) {
+        push(views::list::format_minutes(min), pal.muted, Lead::Icon(Icon::Clock, pal.muted), Tip::Estimate);
     }
-    if t.tags.len() > MAX_TAGS {
-        push(format!("+{}", t.tags.len() - MAX_TAGS), pal.muted, Lead::None, Tip::Tags);
+    if d.focus && t.pomodoros > 0 {
+        push(t.pomodoros.to_string(), pal.muted, Lead::Icon(Icon::Timer, pal.muted), Tip::Focus);
     }
-    if v.list_pills {
+    if v.tags {
+        for tag in t.tags.iter().take(MAX_TAGS) {
+            push(format!("#{}", widgets::ellipsize(tag, 18)), tag_color(tag), Lead::None, Tip::Tags);
+        }
+        if t.tags.len() > MAX_TAGS {
+            push(format!("+{}", t.tags.len() - MAX_TAGS), pal.muted, Lead::None, Tip::Tags);
+        }
+    }
+    if d.list && v.list_pills {
         if let Some(l) = v.store.list(t.list) {
             push(widgets::ellipsize(&l.name, 20), pal.muted, Lead::Dot(theme::rgb(l.color)), Tip::List);
         }
@@ -1356,6 +1395,15 @@ fn meta_tooltip(ui: &mut egui::Ui, v: &View, t: &Task, tip: Tip) {
             if let Some(n) = &t.note {
                 ui.label(format!("Linked note: {n}"));
             }
+        }
+        Tip::Estimate => {
+            if let Some(min) = t.estimate_min {
+                ui.label(format!("Estimate: {}", views::list::format_minutes(min)));
+            }
+        }
+        Tip::Focus => {
+            let n = t.pomodoros;
+            ui.label(format!("{n} focus session{}", if n == 1 { "" } else { "s" }));
         }
         Tip::Tags => {
             let all: Vec<String> = t.tags.iter().map(|g| format!("#{g}")).collect();
@@ -2123,7 +2171,7 @@ mod ui_tests {
     }
 
     fn set_group(h: &mut Harness, g: GroupBy) {
-        h.ctx.data_mut(|d| d.get_temp_mut_or_default::<BoardUi>(mem_id()).group = g);
+        g.id().clone_into(&mut h.st.settings.board_group);
         h.frames(2);
     }
 
@@ -2161,6 +2209,31 @@ mod ui_tests {
         set_group(&mut h, GroupBy::Priority);
         set_group(&mut h, GroupBy::List);
         assert!(!h.st.store.dirty);
+    }
+
+    #[test]
+    fn the_grouping_is_kept_in_settings_and_cards_follow_details_shown() {
+        let (mut h, _, [a, _, _]) = setup();
+        h.st.settings_dirty = false;
+        let at = h.text_pos("Priority").expect("the Group by choice");
+        h.click(at, PointerButton::Primary);
+        h.frames(2);
+        assert_eq!(h.st.settings.board_group, "priority");
+        assert!(h.st.settings_dirty, "saved, so the board opens this way next time");
+        assert!(h.shows("High") || h.shows("None"), "priority columns");
+
+        let task = h.st.store.task_mut(a).unwrap();
+        task.estimate_min = Some(45);
+        task.pomodoros = 2;
+        h.frames(2);
+        assert!(h.shows("45m") || h.shows("45 min"), "estimate on the card");
+        h.st.settings.task_details.estimate = false;
+        h.frames(2);
+        assert!(!h.shows("45m") && !h.shows("45 min"));
+        assert!(h.shows("2"), "focus sessions");
+        h.st.settings.focus_timer = false;
+        h.frames(2);
+        assert!(!h.shows("2"), "no focus sessions while the timer is off");
     }
 
     #[test]

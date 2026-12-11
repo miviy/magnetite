@@ -881,7 +881,7 @@ pub struct Settings {
     /// Keyboard shortcuts that differ from the defaults: action id → key names
     /// (see `shortcuts`). An empty list turns an action's shortcut off.
     pub shortcuts: std::collections::BTreeMap<String, Vec<String>>,
-    /// AI assistant access (Settings > MCP).
+    /// AI assistant access (Settings > AI assistants).
     pub mcp: McpSettings,
     /// Ask GitHub for a new version once per local day while the window is
     /// open (`updates`). Off unless chosen.
@@ -934,6 +934,12 @@ impl Settings {
         crate::notes::format::Kind::from_id(&self.note_format)
             .filter(|k| crate::notes::format::Kind::NOTES.contains(k))
             .unwrap_or(crate::notes::format::Kind::Markdown)
+    }
+
+    /// What task rows and board cards show (Settings > Tasks > Details
+    /// shown); focus sessions only while the focus timer is on.
+    pub fn shown_task_details(&self) -> TaskDetails {
+        TaskDetails { focus: self.task_details.focus && self.focus_timer, ..self.task_details }
     }
 
     pub fn start_section(&self) -> StartSection {
@@ -1658,5 +1664,62 @@ mod tests {
         let back: TaskStore = serde_json::from_str(&json).unwrap();
         assert_eq!(back.tasks, s.tasks);
         assert_eq!(back.lists, s.lists);
+    }
+
+    #[test]
+    fn settings_from_older_versions_get_the_new_defaults() {
+        // A settings file from before the Settings overhaul.
+        let old: Settings = serde_json::from_str(r#"{"theme":"Light","compact_task_rows":true,"notifications":false}"#).unwrap();
+        assert!(old.compact_task_rows && !old.notifications);
+        let d = Settings::default();
+        assert_eq!(old.startup_section, d.startup_section);
+        assert_eq!((old.clock_24h, old.reduce_motion, old.focus_timer), (false, false, true));
+        assert_eq!(old.top_bar, TopBar::default());
+        assert_eq!(old.task_details, TaskDetails::default());
+        assert_eq!(old.board_group, "status");
+        assert_eq!(old.daily_notebook(), "Daily");
+        assert!(old.daily_note_tasks && old.pomodoro_show_seconds && old.pomodoro_show_task);
+        assert!(old.pomodoro_count_sessions && old.pomodoro_notify);
+        // Parts of a group that a file doesn't name are on.
+        let partial: Settings = serde_json::from_str(r#"{"top_bar":{"search":false},"task_details":{"due":false}}"#).unwrap();
+        assert_eq!(partial.top_bar, TopBar { search: false, ..TopBar::default() });
+        assert_eq!(partial.task_details, TaskDetails { due: false, ..TaskDetails::default() });
+        // And the overhaul's settings come back as saved.
+        let mut s = Settings { clock_24h: true, focus_timer: false, ..Settings::default() };
+        s.task_details.estimate = false;
+        "notes".clone_into(&mut s.startup_section);
+        let back: Settings = serde_json::from_str(&serde_json::to_string(&s).unwrap()).unwrap();
+        assert_eq!(back, s);
+    }
+
+    #[test]
+    fn hand_edited_settings_fall_back_to_safe_values() {
+        let s: Settings = serde_json::from_str(
+            r#"{"startup_section":"elsewhere","toast_secs":100000,"notes_rescan_secs":0,"daily_notebook":"../../etc","board_group":"colour"}"#,
+        )
+        .unwrap();
+        assert_eq!(s.start_section(), StartSection::Tasks);
+        assert_eq!(s.toast_life(), std::time::Duration::from_secs(20));
+        assert_eq!(s.notes_rescan(), std::time::Duration::from_secs(2));
+        assert_eq!(s.daily_notebook(), "Daily");
+        let short = Settings { toast_secs: 0.0, notes_rescan_secs: u32::MAX, ..Settings::default() };
+        assert_eq!(short.toast_life(), std::time::Duration::from_secs(2));
+        assert_eq!(short.notes_rescan(), std::time::Duration::from_secs(120));
+        for (name, cleaned) in [
+            ("Journal", Some("Journal")),
+            ("  My   journal ", Some("My journal")),
+            ("", None),
+            ("a/b", None),
+            ("..", None),
+            ("Pictures.assets", None),
+            // A name Windows reserves for a device.
+            ("con", None),
+        ] {
+            assert_eq!(clean_notebook_name(name).as_deref(), cleaned, "{name:?}");
+        }
+        assert!(clean_notebook_name(&"x".repeat(DAILY_NOTEBOOK_CHARS + 1)).is_none());
+        // Focus sessions show on tasks only while the focus timer is on.
+        let off = Settings { focus_timer: false, ..Settings::default() };
+        assert!(!off.shown_task_details().focus && Settings::default().shown_task_details().focus);
     }
 }
