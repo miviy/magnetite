@@ -955,7 +955,23 @@ fn link_note(cx: &mut Cx, a: &Args) -> Outcome {
         if (first..first + find.chars().count()).any(|i| crate::notes::markdown::link_at(old, i).is_some()) {
             return Err("find is already part of a link".into());
         }
-        Ok(format!("{}{written}{}", &old[..at], &old[at + find.len()..]))
+        let new = format!("{}{written}{}", &old[..at], &old[at + find.len()..]);
+        // The note's links must be the ones it had, where they were, and the
+        // new one: find over a link's destination or brackets, or in code,
+        // would break a link or leave the new one dead text.
+        let links = |text: &str| {
+            let mut all = Vec::new();
+            crate::notes::markdown::for_each_link(text, |l| all.push((l.dest.to_owned(), l.range.start)));
+            all
+        };
+        let end = at + find.len();
+        let mut want: Vec<_> = links(old).into_iter().map(|(d, i)| (d, if i >= end { i - find.len() + written.len() } else { i })).collect();
+        want.push((dest.clone(), at + 2));
+        want.sort_by_key(|(_, i)| *i);
+        if links(&new) != want {
+            return Err("find is part of a link or code there; pick text outside them".into());
+        }
+        Ok(new)
     })?;
     Ok(format!("Linked {rel} to {target} with {link}"))
 }
@@ -1727,6 +1743,16 @@ mod tests {
         assert!(refused(&mut w, json!({"action": "link", "path": "Code.py", "to": "Plan"})).contains("Markdown"));
         assert!(refused(&mut w, json!({"action": "link", "path": "Ideas", "to": "Essay"})).contains("could be"));
         assert_eq!(text(), "Start [[Work/Essay|the essay]] soon.\n[[Plan]]\n");
+        // Nor over a link's destination or brackets, or in code, where it would break a link or not be one.
+        w.ok("notes", json!({"action": "create", "path": "Day", "text": "Do [[Ideas|today's list]] and [the doc](Notes.md) then `run Ideas`\n"}));
+        for find in ["Ideas|", "|", "](Notes", "Notes.md", "run Ideas", "Do [[Ideas"] {
+            let e = refused(&mut w, json!({"action": "link", "path": "Day", "to": "Plan", "find": find}));
+            assert!(e.contains("part of a link") || e.contains("one line"), "{find}: {e}");
+        }
+        assert_eq!(std::fs::read_to_string(w.root.join("notes/Day.md")).unwrap(), "Do [[Ideas|today's list]] and [the doc](Notes.md) then `run Ideas`\n");
+        let r = w.ok("notes", json!({"action": "link", "path": "Day", "to": "Plan", "find": "then"}));
+        assert!(r.ends_with("[[Plan|then]]"), "{r}");
+        assert_eq!(std::fs::read_to_string(w.root.join("notes/Day.md")).unwrap(), "Do [[Ideas|today's list]] and [the doc](Notes.md) [[Plan|then]] `run Ideas`\n");
         // Only with permission to change notes.
         w.settings.mcp.notes_change = false;
         assert!(refused(&mut w, json!({"action": "link", "path": "Ideas", "to": "Plan"})).contains("changing note text"));
