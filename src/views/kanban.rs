@@ -650,7 +650,7 @@ fn toolbar(ui: &mut egui::Ui, st: &mut AppState, bs: &mut BoardUi, mut group: Gr
     ui.allocate_ui_with_layout(vec2(ui.available_width(), h), Layout::right_to_left(Align::Center), |ui| {
         let weak = ui.visuals().weak_text_color();
         let options: Vec<(GroupBy, &str, String)> = GroupBy::ALL.iter().map(|g| (*g, g.label(), g.tooltip().to_owned())).collect();
-        if widgets::segmented(ui, &mut group, &options, false) {
+        if widgets::segmented(ui, &mut group, &options, false) && group.id() != st.settings.board_group {
             bs.adding = None;
             bs.add_text.clear();
             group.id().clone_into(&mut st.settings.board_group);

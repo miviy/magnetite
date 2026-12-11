@@ -612,7 +612,12 @@ fn running_widget(ui: &mut egui::Ui, st: &mut AppState, pal: &theme::Palette) {
         let ends = chrono::Local::now() + chrono::Duration::from_std(remaining).unwrap_or_else(|_| chrono::Duration::zero());
         format!("{} ends at {}", phase.label(), widgets::friendly_time(ends.time()))
     };
-    let countdown = if st.settings.pomodoro_show_seconds { fmt_countdown(remaining) } else { fmt_minutes(remaining) };
+    let seconds = st.settings.pomodoro_show_seconds;
+    let countdown = if seconds { fmt_countdown(remaining) } else { fmt_minutes(remaining) };
+    if !paused {
+        // From the time drawn, so a boundary crossed before housekeeping runs isn't missed.
+        ui.ctx().request_repaint_after(if seconds { until_next_second(remaining) } else { until_next_minute(remaining) });
+    }
     let r = ui
         .add(
             egui::Label::new(RichText::new(countdown).monospace().strong().color(color))

@@ -34,10 +34,11 @@ pub(super) fn tasks(ui: &mut Ui, s: &mut Settings, d: &Settings) {
     group(ui, "Board", |ui| {
         let help = "What the board's columns are. The board's own switcher changes it too.";
         row(ui, "Columns", Some(help), &mut s.board_group, d.board_group.clone(), |ui, v| {
-            let mut group = GroupBy::from_id(v);
+            let shown = GroupBy::from_id(v);
+            let mut group = shown;
             let options: Vec<(GroupBy, &str, &str)> = GroupBy::ALL.iter().map(|g| (*g, g.label(), g.tooltip())).collect();
             let response = segments(ui, &mut group, &options);
-            if group.id() != v {
+            if group != shown {
                 *v = group.id().to_owned();
             }
             response

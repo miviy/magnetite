@@ -1346,7 +1346,9 @@ fn paint_meta(painter: &egui::Painter, st: &AppState, t: &Task, pal: &Palette, m
     }
     if let Some(rem) = t.reminder.filter(|_| d.reminder) {
         let mut s = String::new();
-        if rem.date() != st.today && Some(rem.date()) != t.due {
+        // The date is left out only where the row or its day header already says it.
+        let due_date_shown = d.due || m.group_day.is_some();
+        if rem.date() != st.today && (Some(rem.date()) != t.due || !due_date_shown) {
             s.push_str(&widgets::friendly_date(rem.date(), st.today));
             s.push(' ');
         }

@@ -209,7 +209,7 @@ pub fn show(ctx: &egui::Context, st: &mut AppState) {
             let inset = egui::Margin { left: if side_navigation { 18 } else { 2 }, right: 4, ..Default::default() };
             egui::Frame::NONE.inner_margin(inset).show(ui, |ui| {
                 if !query.trim().is_empty() {
-                    search_results(ui, &query, enter, &mut jump);
+                    search_results(ui, &query, enter, &s, &mut jump);
                     return;
                 }
                 controls::page_header(ui, tab.label(), tab.about());
@@ -311,7 +311,7 @@ fn search_field(ui: &mut egui::Ui, query: &mut String, width: f32) -> bool {
 
 /// What a search found: each setting with its page and group. Clicking one
 /// (or Enter for the first) opens its page with the row marked.
-fn search_results(ui: &mut egui::Ui, query: &str, enter: bool, jump: &mut controls::Jump) {
+fn search_results(ui: &mut egui::Ui, query: &str, enter: bool, s: &Settings, jump: &mut controls::Jump) {
     let found = pages::search(query);
     let about = match found.len() {
         0 => format!("Nothing matches \u{201c}{}\u{201d}. Try another word, such as \u{201c}dark\u{201d} or \u{201c}reminder\u{201d}.", query.trim()),
@@ -332,9 +332,7 @@ fn search_results(ui: &mut egui::Ui, query: &str, enter: bool, jump: &mut contro
                     format!("{} \u{203a} {}", entry.tab.label(), entry.group)
                 };
                 if result_row(ui, entry.tab.icon(), entry.label, &place).clicked() || (i == 0 && enter) {
-                    // A page itself has no row to mark.
-                    let row = (!entry.group.is_empty()).then_some(entry.label);
-                    jump.to = Some((entry.tab, row));
+                    jump.to = Some((entry.tab, pages::row_to_mark(entry, s)));
                 }
             }
         });

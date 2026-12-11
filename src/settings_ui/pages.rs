@@ -10,7 +10,7 @@
 
 use super::SettingsTab;
 use crate::icons::Icon;
-use crate::model::Settings;
+use crate::model::{ImageStorage, Settings};
 
 /// The sidebar: groups of pages under a heading.
 pub(super) const NAV: [(&str, &[SettingsTab]); 3] = [
@@ -97,7 +97,7 @@ impl SettingsTab {
             Self::Notifications => "alerts reminders",
             Self::Shortcuts => "keys hotkeys keyboard",
             Self::Mcp => "mcp ai claude chatgpt codex assistant",
-            Self::Advanced => "data folder location backup export archive storage",
+            Self::Advanced => "data folder location startup move backup export archive storage",
             Self::Updates => "version upgrade release about",
         }
     }
@@ -244,6 +244,21 @@ pub(super) fn search(query: &str) -> Vec<Entry> {
     // Stable: equal ranks keep the order of the pages.
     found.sort_by_key(|(rank, _)| *rank);
     found.into_iter().map(|(_, entry)| entry).collect()
+}
+
+/// The row to mark when `entry` is opened, with the settings as they are:
+/// a row shown only for some values points to the setting that shows it.
+/// `None` for a page, which has no row to mark.
+pub(super) fn row_to_mark(entry: &Entry, s: &Settings) -> Option<&'static str> {
+    if entry.group.is_empty() {
+        return None;
+    }
+    Some(match (entry.tab, entry.label) {
+        (SettingsTab::Notes, "Shared folder") if s.image_storage != ImageStorage::SharedFolder => "Keep dropped images in",
+        (SettingsTab::Fonts, "Interface" | "Note text" | "Headings") if !s.fonts.per_area => "Fonts for",
+        (SettingsTab::Fonts, "Text") if s.fonts.per_area => "Fonts for",
+        (_, label) => label,
+    })
 }
 
 /// Put every setting on `tab` back to its default. Data the page lists
@@ -396,6 +411,22 @@ mod tests {
         assert!(labels("zzzz").is_empty());
         // Every word must match somewhere.
         assert!(!labels("clock banana").contains(&"Clock"));
+    }
+
+    #[test]
+    fn a_row_hidden_by_another_setting_points_to_that_setting() {
+        let entry = |tab, label| *INDEX.iter().find(|e| e.tab == tab && e.label == label).unwrap();
+        let mut s = Settings::default();
+        assert_eq!(row_to_mark(&entry(SettingsTab::Notes, "Shared folder"), &s), Some("Keep dropped images in"));
+        assert_eq!(row_to_mark(&entry(SettingsTab::Fonts, "Headings"), &s), Some("Fonts for"));
+        assert_eq!(row_to_mark(&entry(SettingsTab::Fonts, "Text"), &s), Some("Text"));
+        s.image_storage = ImageStorage::SharedFolder;
+        s.fonts.per_area = true;
+        assert_eq!(row_to_mark(&entry(SettingsTab::Notes, "Shared folder"), &s), Some("Shared folder"));
+        assert_eq!(row_to_mark(&entry(SettingsTab::Fonts, "Headings"), &s), Some("Headings"));
+        assert_eq!(row_to_mark(&entry(SettingsTab::Fonts, "Text"), &s), Some("Fonts for"));
+        let page = Entry { tab: SettingsTab::Notes, group: "", label: "Notes", words: "" };
+        assert_eq!(row_to_mark(&page, &s), None);
     }
 
     #[test]

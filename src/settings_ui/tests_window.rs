@@ -658,3 +658,24 @@ fn open_on_launch_picks_the_section_and_remembers_the_last_one() {
     assert!(!st.settings_dirty && st.settings.last_section == "notes");
     let _ = std::fs::remove_dir_all(root);
 }
+
+#[test]
+fn browsing_keeps_choices_this_version_does_not_know() {
+    let mut window = Window::new("unknown-ids", egui::vec2(1180.0, 760.0));
+    // Saved by a newer Magnetite, say.
+    "agenda".clone_into(&mut window.st.settings.startup_section);
+    "colour".clone_into(&mut window.st.settings.board_group);
+    "org".clone_into(&mut window.st.settings.note_format);
+    window.st.settings_dirty = false;
+    let before = window.st.settings.clone();
+    for tab in SettingsTab::all() {
+        window.open_page(tab);
+    }
+    assert_eq!(window.st.settings, before);
+    assert!(!window.st.settings_dirty);
+    // Until another choice is made.
+    window.open_page(SettingsTab::Tasks);
+    window.scroll_to("Priority");
+    window.click_label("Priority");
+    assert_eq!(window.st.settings.board_group, "priority");
+}

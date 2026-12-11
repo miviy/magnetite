@@ -19,9 +19,11 @@ pub(super) fn general(ui: &mut Ui, s: &mut Settings, d: &Settings, cheat_sheet: 
     group(ui, "Startup", |ui| {
         let help = "The section Magnetite shows when it opens. A section that is turned off is skipped.";
         row(ui, "Open on launch", Some(help), &mut s.startup_section, d.startup_section.clone(), |ui, v| {
-            let mut start = StartSection::from_id(v);
+            // An id this version doesn't know stays saved until another is picked.
+            let shown = StartSection::from_id(v);
+            let mut start = shown;
             let response = choice(ui, &mut start, &StartSection::ALL, StartSection::label);
-            if start.id() != v {
+            if start != shown {
                 *v = start.id().to_owned();
             }
             response
@@ -50,7 +52,7 @@ pub(super) fn general(ui: &mut Ui, s: &mut Settings, d: &Settings, cheat_sheet: 
         row(ui, "Messages stay for", Some(help), &mut s.toast_secs, d.toast_secs, |ui, v| {
             super::controls::number(ui, v, TOAST_SECS, " s", 0.05)
         });
-        let help = "Menus, panels and scrolling change at once instead of sliding. Also saves a little power.";
+        let help = "Menus, panels and jumps to another place change at once instead of sliding. Also saves a little power.";
         switch_row(ui, "Reduce motion", Some(help), &mut s.reduce_motion, d.reduce_motion);
         let tip = if cheat_sheet.is_empty() { "Show available shortcuts.".to_owned() } else { format!("Show available shortcuts ({cheat_sheet}).") };
         action_row(ui, "Keyboard shortcuts", Some("A list of every shortcut. Change them on the Shortcuts page."), |ui| {

@@ -1381,8 +1381,11 @@ fn nav_item(ui: &mut egui::Ui, st: &mut AppState, item: NoteNav, pal: &Palette, 
         NoteNav::Daily => {
             let stem = st.today.format("%Y-%m-%d").to_string();
             let notebook = st.settings.daily_notebook();
+            let wanted = crate::notes::store::display_name(&notebook);
             let open = st.open_note.as_ref().is_some_and(|n| {
-                parent_rel(&n.rel).eq_ignore_ascii_case(&notebook) && n.title() == stem && n.format().names_from_first_line()
+                crate::notes::store::display_name(parent_rel(&n.rel)).eq_ignore_ascii_case(&wanted)
+                    && n.title() == stem
+                    && n.format().names_from_first_line()
             });
             let r = nav_row(ui, open, mark, item.label(), None, 0.0, pal.accent);
             if r.clicked() {
@@ -2405,9 +2408,14 @@ fn new_from_template(st: &mut AppState, t: Template) {
 fn open_daily(st: &mut AppState) {
     // Settings > Notes > Daily notes; a name that can't be a notebook is "Daily".
     let name = st.settings.daily_notebook();
-    let existing = st.notes.notebooks().find(|e| e.name.eq_ignore_ascii_case(&name)).map(|e| e.rel.clone());
+    // Notebooks are listed by their composed (NFC) names.
+    let wanted = crate::notes::store::display_name(&name);
+    let existing = st.notes.notebooks().find(|e| e.name.eq_ignore_ascii_case(&wanted)).map(|e| e.rel.clone());
     let notebook = match existing {
         Some(nb) => nb,
+        // A folder the notebook list leaves out (one holding only pictures) is used as it is,
+        // rather than a new "Name 2" each time.
+        None if st.notes.abs(&name).is_ok_and(|p| p.is_dir()) => name,
         None => match st.notes.create_dir("", &name) {
             Ok(nb) => nb,
             Err(e) => {
@@ -4091,6 +4099,21 @@ mod tests {
         "../outside".clone_into(&mut st.settings.daily_notebook);
         run(&mut st, vec![Action::Daily], 1280.0);
         assert_eq!(open_rel(&st), daily);
+        // A decomposed accent finds its notebook again (the list holds composed names).
+        "Cafe\u{301}".clone_into(&mut st.settings.daily_notebook);
+        run(&mut st, vec![Action::Daily], 1280.0);
+        let cafe = open_rel(&st);
+        run(&mut st, vec![Action::Daily], 1280.0);
+        assert_eq!(open_rel(&st), cafe, "no second notebook");
+        // So does a folder the notebook list leaves out because it holds only pictures.
+        let pics = st.notes.abs("Pics").unwrap();
+        std::fs::create_dir_all(&pics).unwrap();
+        std::fs::write(pics.join("photo.png"), b"not really a png").unwrap();
+        rescan(&mut st, false);
+        "Pics".clone_into(&mut st.settings.daily_notebook);
+        run(&mut st, vec![Action::Daily], 1280.0);
+        assert_eq!(open_rel(&st), format!("Pics/{}.md", today.format("%Y-%m-%d")));
+        assert!(!st.notes.exists("Pics 2") && st.notes.abs("Pics 2").is_ok_and(|p| !p.exists()));
         st.settings.daily_notebook = crate::model::DEFAULT_DAILY_NOTEBOOK.to_owned();
         st.settings.daily_note_tasks = true;
 

@@ -48,9 +48,10 @@ pub(super) fn page(ui: &mut Ui, s: &mut Settings, d: &Settings) {
         let help = "The format of new notes, notes made from links and, in Markdown or plain text, daily notes \
                     and templates. Any other kind is a click away in the + menu.";
         row(ui, "New notes", Some(help), &mut s.note_format, d.note_format.clone(), |ui, v| {
-            let mut kind = Kind::from_id(v).filter(|k| Kind::NOTES.contains(k)).unwrap_or(Kind::Markdown);
+            let shown = Kind::from_id(v).filter(|k| Kind::NOTES.contains(k)).unwrap_or(Kind::Markdown);
+            let mut kind = shown;
             let response = choice(ui, &mut kind, &Kind::NOTES, Kind::label);
-            if kind.id() != v {
+            if kind != shown {
                 *v = kind.id().to_owned();
             }
             response
@@ -89,8 +90,8 @@ pub(super) fn page(ui: &mut Ui, s: &mut Settings, d: &Settings) {
         if s.autosave_secs < 0.5 {
             row_warning(ui, "Saves while you are still typing: many more writes to disk, which long notes feel.");
         }
-        let help = "How often Notes looks at your notes folder for notes changed in other apps, while Magnetite is in front. \
-                    It always looks when you come back to Magnetite.";
+        let help = "While you use Notes, how often it looks in your notes folder for notes changed in other apps. \
+                    It always looks when you come back to Magnetite, and never while Magnetite sits idle.";
         row(ui, "Look for outside changes", Some(help), &mut s.notes_rescan_secs, d.notes_rescan_secs, |ui, v| {
             number(ui, v, NOTES_RESCAN_SECS, " s", 0.1)
         });
