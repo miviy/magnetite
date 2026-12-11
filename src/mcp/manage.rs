@@ -37,6 +37,14 @@ pub fn call(st: &mut AppState, args: &Value) -> Outcome {
         "delete" => delete(st, &a),
         _ => links(st, &a),
     };
+    // Links rewritten in the open note, or its renamed heading, are on disk
+    // before the answer, so the next read sees them.
+    let outcome = match outcome {
+        Ok(text) if st.open_note.as_ref().is_some_and(|n| n.is_dirty()) && !st.flush_note() => {
+            Ok(format!("{text}\nThe note open in Magnetite has changes from this that aren't saved yet; Magnetite keeps trying."))
+        }
+        other => other,
+    };
     st.report_history_warning();
     let said = st.toast_log.take().unwrap_or_default();
     let with_said = |mut text: String| {
@@ -100,24 +108,34 @@ fn move_item(st: &mut AppState, a: &Args) -> Outcome {
         Some(name) => sanitize_component(notes_ui::without_own_ext(name.trim(), &rel)),
     }
     .ok_or("to needs a name, like Folder/Name")?;
-    // Each folder as it exists already (in any case), or as it will be made.
+    let parts: Vec<&str> = folder.split('/').filter(|p| !p.trim().is_empty()).collect();
+    if parts.len() >= MAX_DEPTH {
+        return Err("Folders would be nested too deeply".into());
+    }
+    // Each folder as it exists already (in any case, spelled as on disk), or
+    // as it will be made.
     let mut dest = String::new();
     let mut missing = Vec::new();
-    for part in folder.split('/').filter(|p| !p.trim().is_empty()) {
+    for part in parts {
         let clean = sanitize_component(part).ok_or_else(|| format!("\u{201c}{part}\u{201d} can't be a folder name"))?;
         if clean.ends_with(crate::notes::images::ASSETS_SUFFIX) {
             return Err(format!("\u{201c}{clean}\u{201d} is the name of a note's image folder"));
         }
         let within = |e: &&crate::notes::store::NoteEntry| e.is_dir && parent_rel(&e.rel) == dest && e.name.to_lowercase() == clean.to_lowercase();
-        let existing = if missing.is_empty() { st.notes.entries.iter().find(within).map(|e| e.name.clone()) } else { None };
+        let existing = if missing.is_empty() { st.notes.entries.iter().find(within) } else { None };
         let part = match existing {
-            Some(name) => name,
-            None => {
-                missing.push((dest.clone(), clean.clone()));
-                clean
-            }
+            Some(e) => e.rel.rsplit('/').next().unwrap_or(&e.rel).to_owned(),
+            None => clean,
         };
-        dest = if dest.is_empty() { part } else { format!("{dest}/{part}") };
+        let path = if dest.is_empty() { part.clone() } else { format!("{dest}/{part}") };
+        if existing.is_none() {
+            // A file the sidebar doesn't list can hold the name.
+            if st.notes.exists(&path) {
+                return Err(format!("Something named {path} is already there; pick another folder"));
+            }
+            missing.push((dest, part, path.clone()));
+        }
+        dest = path;
     }
     if dest == rel || crate::notes::ui::is_within(&dest, &rel) {
         return Err("A folder can't go inside itself".into());
@@ -150,8 +168,15 @@ fn move_item(st: &mut AppState, a: &Args) -> Outcome {
     if !move_first && taken(st, &at(parent_rel(&rel), &clean)) {
         return Err(format!("Something named {} is already there; pick another name", at(&dest, &current)));
     }
-    for (parent, name) in missing {
-        st.notes.create_dir(&parent, &name).map_err(|e| format!("Couldn't make the folder {name}: {e}"))?;
+    for (parent, name, path) in missing {
+        let made = st.notes.create_dir(&parent, &name).map_err(|e| format!("Couldn't make the folder {name}: {e}"))?;
+        if made != path {
+            // Another name than planned (something took it meanwhile): leave nothing behind.
+            if let Ok(abs) = st.notes.abs(&made) {
+                let _ = std::fs::remove_dir(abs);
+            }
+            return Err(format!("Something named {path} is already there; pick another folder"));
+        }
     }
     st.notes.scan();
     let mut now = rel.clone();
@@ -189,24 +214,31 @@ fn delete(st: &mut AppState, a: &Args) -> Outcome {
 
 fn links(st: &mut AppState, a: &Args) -> Outcome {
     let rel = resolve_note(&st.notes, a.need_str("path")?)?;
-    let found = notes_ui::note_links(st, &rel, MAX_LINKS);
-    let list = |out: &mut String, label: &str, items: Vec<String>| {
+    // One past the limit, to know when there are more.
+    let found = notes_ui::note_links(st, &rel, MAX_LINKS + 1);
+    // `all`: the list is complete, so its length is the count.
+    let list = |out: &mut String, label: &str, items: Vec<String>, all: bool| {
         let more = items.len().saturating_sub(MAX_LINKS);
-        out.push_str(&format!("\n{label} ({}): ", items.len()));
+        match (all, more) {
+            (false, 1..) => out.push_str(&format!("\n{label} (over {MAX_LINKS}): ")),
+            _ => out.push_str(&format!("\n{label} ({}): ", items.len())),
+        }
         if items.is_empty() {
             out.push_str("none");
         }
         out.push_str(&items.into_iter().take(MAX_LINKS).collect::<Vec<_>>().join(", "));
-        if more > 0 {
-            out.push_str(&format!(", and {more} more"));
+        match (all, more) {
+            (_, 0) => {}
+            (true, more) => out.push_str(&format!(", and {more} more")),
+            (false, _) => out.push_str(", and more"),
         }
     };
     let mut out = rel.clone();
-    list(&mut out, "Links to", found.to);
-    list(&mut out, "Linked from", found.from);
+    list(&mut out, "Links to", found.to, true);
+    list(&mut out, "Linked from", found.from, true);
     if !found.broken.is_empty() {
         let broken = found.broken.into_iter().map(|(dest, trashed)| if trashed { format!("{dest} (in the trash)") } else { dest }).collect();
-        list(&mut out, "Leading nowhere", broken);
+        list(&mut out, "Leading nowhere", broken, false);
     }
     out.push('\n');
     Ok(out)

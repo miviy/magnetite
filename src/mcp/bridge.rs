@@ -840,6 +840,65 @@ mod tests {
     }
 
     #[test]
+    fn a_move_goes_by_what_is_on_disk() {
+        let root = tmpdir("window-disk");
+        let mut st = AppState::new(Storage::new(root.clone()));
+        st.settings.mcp = access::everything();
+        st.notes.create_file("", "Index", "md", "x").unwrap();
+        // A folder spelled with a combining accent, as some file systems keep names.
+        fs::create_dir(root.join("notes/Cafe\u{301}")).unwrap();
+        // A file the sidebar doesn't list, named like a folder.
+        fs::write(root.join("notes/New"), "not a note").unwrap();
+        st.notes.scan();
+        let call = |st: &mut AppState, args: Value| run_in_app(st, "notes", &args);
+        let r = call(&mut st, json!({"action": "move", "path": "Index", "to": "Caf\u{e9}/Index"})).unwrap();
+        assert!(root.join("notes/Cafe\u{301}/Index.md").is_file(), "{r}");
+        let e = call(&mut st, json!({"action": "move", "path": "Index", "to": "New/Final"})).unwrap_err();
+        assert!(e.contains("Something named New is already there"), "{e}");
+        assert!(!root.join("notes/New 2").exists() && root.join("notes/Cafe\u{301}/Index.md").is_file());
+        // Too deep is refused before any of it is built.
+        let deep = format!("{}Final", "a/".repeat(50_000));
+        assert!(call(&mut st, json!({"action": "move", "path": "Index", "to": deep})).unwrap_err().contains("nested too deeply"));
+        // A list cut short says so, rather than giving its length as the count.
+        let many: String = (0..=100).map(|i| format!("[[Missing {i}]]\n")).collect();
+        st.notes.create_file("", "Many", "md", &many).unwrap();
+        let links = call(&mut st, json!({"action": "links", "path": "Many"})).unwrap();
+        assert!(links.contains("Leading nowhere (over 100): Missing 0,") && links.trim_end().ends_with(", and more"), "{links}");
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn an_open_note_moved_by_an_assistant_is_saved_under_its_final_name() {
+        let root = tmpdir("window-open-move");
+        let mut st = AppState::new(Storage::new(root.clone()));
+        st.settings.mcp = access::everything();
+        let rel = st.notes.create_note("", "Old", crate::notes::format::Format::Markdown, "# Old\nbody\n").unwrap();
+        assert!(st.open_note(&rel));
+        // Renamed: the title heading follows, on disk before the answer.
+        let r = run_in_app(&mut st, "notes", &json!({"action": "move", "path": "Old", "to": "New"})).unwrap();
+        assert!(r.starts_with("Moved Old.md to New.md"), "{r}");
+        assert_eq!(fs::read_to_string(root.join("notes/New.md")).unwrap(), "# New\nbody\n");
+        assert!(!st.open_note.as_ref().unwrap().is_dirty());
+        // Named after its first line, and the user retitled it just before a
+        // move in the sidebar: the move names where it ends up.
+        let rel = st.notes.create_note("", "Draft", crate::notes::format::Format::Markdown, "Draft\nbody\n").unwrap();
+        st.notes.create_dir("", "B").unwrap();
+        assert!(st.open_note(&rel));
+        let hash = st.open_note.as_ref().unwrap().saved_hash;
+        st.store.auto_note_names.insert(rel.clone(), crate::model::AutoName::new("Draft", Some(hash)));
+        if let Some(n) = st.open_note.as_mut() {
+            n.text = "Final\nbody\n".into();
+            n.last_edit = Some(Instant::now());
+        }
+        assert_eq!(crate::notes::ui::move_into(&mut st, &rel, "B").unwrap(), "B/Final.md");
+        assert!(root.join("notes/B/Final.md").is_file());
+        // An assistant's call saves the open note first, so it already has that name.
+        let r = run_in_app(&mut st, "notes", &json!({"action": "move", "path": "Final", "to": "B/Done"})).unwrap();
+        assert!(r.starts_with("Moved B/Final.md to B/Done.md"), "{r}");
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn a_typed_extension_comes_off_once() {
         let root = tmpdir("window-ext");
         let mut st = AppState::new(Storage::new(root.clone()));

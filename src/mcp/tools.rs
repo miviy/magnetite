@@ -936,40 +936,49 @@ fn link_note(cx: &mut Cx, a: &Args) -> Outcome {
     };
     let written = link.clone();
     change_note(cx, &rel, |old| {
-        let Some(find) = find else {
-            let mut new = old.to_owned();
-            if !new.is_empty() && !new.ends_with('\n') {
+        use crate::notes::markdown;
+        // The new text, where the link starts in it, and how much text it replaced.
+        let (new, at, replaced) = match find {
+            None => {
+                let mut new = old.to_owned();
+                if !new.is_empty() && !new.ends_with('\n') {
+                    new.push('\n');
+                }
+                let at = new.len();
+                new.push_str(&written);
                 new.push('\n');
+                (new, at, 0)
             }
-            new.push_str(&written);
-            new.push('\n');
-            return Ok(new);
+            Some(find) => {
+                let at = match old.match_indices(find).map(|(i, _)| i).collect::<Vec<_>>()[..] {
+                    [at] => at,
+                    [] => return Err("find wasn't found in the note (it must match exactly, including spaces)".into()),
+                    ref many => return Err(format!("find occurs {} times; include more text around it so it occurs once", many.len())),
+                };
+                // The text that shows as a link, found in one pass.
+                if markdown::link_text_ranges(old).iter().any(|r| r.start < at + find.len() && at < r.end) {
+                    return Err("find is already part of a link".into());
+                }
+                (format!("{}{written}{}", &old[..at], &old[at + find.len()..]), at, find.len())
+            }
         };
-        let at = match old.match_indices(find).map(|(i, _)| i).collect::<Vec<_>>()[..] {
-            [at] => at,
-            [] => return Err("find wasn't found in the note (it must match exactly, including spaces)".into()),
-            ref many => return Err(format!("find occurs {} times; include more text around it so it occurs once", many.len())),
-        };
-        // Each character as the editor sees it: inside a link, or not.
-        let first = old[..at].chars().count();
-        if (first..first + find.chars().count()).any(|i| crate::notes::markdown::link_at(old, i).is_some()) {
-            return Err("find is already part of a link".into());
-        }
-        let new = format!("{}{written}{}", &old[..at], &old[at + find.len()..]);
         // The note's links must be the ones it had, where they were, and the
-        // new one: find over a link's destination or brackets, or in code,
-        // would break a link or leave the new one dead text.
+        // new one: find over a link's destination or brackets, or anything
+        // in code, would break a link or leave the new one dead text.
         let links = |text: &str| {
             let mut all = Vec::new();
-            crate::notes::markdown::for_each_link(text, |l| all.push((l.dest.to_owned(), l.range.start)));
+            markdown::for_each_link(text, |l| all.push((l.dest.to_owned(), l.range.start)));
             all
         };
-        let end = at + find.len();
-        let mut want: Vec<_> = links(old).into_iter().map(|(d, i)| (d, if i >= end { i - find.len() + written.len() } else { i })).collect();
+        let end = at + replaced;
+        let mut want: Vec<_> = links(old).into_iter().map(|(d, i)| (d, if i >= end && replaced > 0 { i - replaced + written.len() } else { i })).collect();
         want.push((dest.clone(), at + 2));
         want.sort_by_key(|(_, i)| *i);
         if links(&new) != want {
-            return Err("find is part of a link or code there; pick text outside them".into());
+            return Err(match find {
+                Some(_) => "find is part of a link or code there; pick text outside them".into(),
+                None => "The note ends inside a code block, where a link wouldn't work; give find to link some text".into(),
+            });
         }
         Ok(new)
     })?;
@@ -1753,6 +1762,10 @@ mod tests {
         let r = w.ok("notes", json!({"action": "link", "path": "Day", "to": "Plan", "find": "then"}));
         assert!(r.ends_with("[[Plan|then]]"), "{r}");
         assert_eq!(std::fs::read_to_string(w.root.join("notes/Day.md")).unwrap(), "Do [[Ideas|today's list]] and [the doc](Notes.md) [[Plan|then]] `run Ideas`\n");
+        // Nor at the end of a note that ends inside a code block.
+        w.ok("notes", json!({"action": "create", "path": "Snippet", "text": "Run:\n```\nmake"}));
+        assert!(refused(&mut w, json!({"action": "link", "path": "Snippet", "to": "Plan"})).contains("code block"));
+        assert_eq!(std::fs::read_to_string(w.root.join("notes/Snippet.md")).unwrap(), "Run:\n```\nmake");
         // Only with permission to change notes.
         w.settings.mcp.notes_change = false;
         assert!(refused(&mut w, json!({"action": "link", "path": "Ideas", "to": "Plan"})).contains("changing note text"));

@@ -56,12 +56,14 @@ pub(crate) fn rename_item(st: &mut AppState, rel: &str, name: &str) -> Result<St
 }
 
 /// Move the note or folder at `rel` into the folder `dest` ("" = the top
-/// level), which must exist. Links follow. Returns the new path.
+/// level), which must exist. Links follow. Returns the new path (with any
+/// automatic name the open note took on the way).
 pub(crate) fn move_into(st: &mut AppState, rel: &str, dest: &str) -> Result<String, OpError> {
     if !can_move(&st.notes.entries, rel, dest) {
         return Err(OpError::Failed("It can't go there (into itself, or nested too deeply)".into()));
     }
     // Save without renaming first, so the move still finds its source.
+    let was_open = st.open_note.as_ref().is_some_and(|n| n.rel == rel);
     let before = st.open_note.as_ref().map(|n| n.saved_hash);
     if st.open_note.as_ref().is_some_and(|n| n.rel == rel || is_within(&n.rel, rel)) && !st.flush_note() {
         return Err(OpError::Unsaved);
@@ -77,7 +79,11 @@ pub(crate) fn move_into(st: &mut AppState, rel: &str, dest: &str) -> Result<Stri
     if saved_changes {
         follow_first_line(st);
     }
-    moved.map_err(|e| OpError::Failed(e.to_string()))
+    let moved = moved.map_err(|e| OpError::Failed(e.to_string()))?;
+    Ok(match st.open_note.as_ref() {
+        Some(n) if was_open => n.rel.clone(),
+        _ => moved,
+    })
 }
 
 /// Move the note or folder at `rel` to the trash, closing the open note if
@@ -91,6 +97,7 @@ pub(crate) fn send_to_trash(st: &mut AppState, rel: &str) -> Result<usize, OpErr
     links_before(st);
     let linked = linked_into(st, rel);
     let trashed = st.notes.trash(rel).map_err(|e| OpError::Failed(e.to_string()))?;
+    st.notes_ui.trash = None; // the Trash list reads it again
     relocate_auto_names(st, rel, Some(&trashed));
     if closes_note {
         st.open_note = None;
@@ -123,4 +130,23 @@ pub(crate) fn note_links(st: &mut AppState, rel: &str, limit: usize) -> NoteLink
     }
     let from = index.backlinks(rel).iter().filter(|s| s.as_str() != rel).cloned().collect();
     NoteLinks { to, from, broken: index.broken_links(rel, limit) }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn trashing_reads_the_trash_list_again() {
+        let root = std::env::temp_dir().join(format!("magnetite-manage-trash-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let mut st = AppState::new(crate::storage::Storage::new(root.clone()));
+        st.notes.create_file("", "Gone", "md", "x").unwrap();
+        st.notes.scan();
+        st.notes_ui.trash = Some(Vec::new());
+        assert_eq!(send_to_trash(&mut st, "Gone.md").unwrap(), 0);
+        assert!(st.notes_ui.trash.is_none());
+        std::fs::remove_dir_all(root).unwrap();
+    }
 }
