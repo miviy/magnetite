@@ -18,15 +18,16 @@
 
 use std::fs;
 use std::io::{self, BufRead, BufReader, Read, Write};
-use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream};
+use std::net::{Ipv4Addr, Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU8, Ordering};
-use std::sync::{mpsc, Arc};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use super::access::{self, Refused};
 use super::tools::{self, Cx, Outcome};
 use crate::events::EventStore;
 use crate::history::tasks::TaskHistory;
@@ -93,15 +94,28 @@ impl Job {
 }
 
 /// The window's end: calls arrive on `jobs`. Dropping it withdraws the
-/// endpoint file; the listening thread ends with the process.
+/// endpoint file and closes the port.
 pub struct Listener {
     pub jobs: mpsc::Receiver<Job>,
     path: PathBuf,
+    port: u16,
+    stop: Arc<AtomicBool>,
+    /// The connection whose request is being read, so stopping can cut it short.
+    serving: Arc<Mutex<Option<TcpStream>>>,
 }
 
 impl Drop for Listener {
     fn drop(&mut self) {
         let _ = fs::remove_file(&self.path);
+        self.stop.store(true, Ordering::Release);
+        // A caller still sending its request is cut off, rather than kept
+        // until its read times out.
+        if let Some(stream) = self.serving.lock().ok().and_then(|mut s| s.take()) {
+            let _ = stream.shutdown(Shutdown::Both);
+        }
+        // Wake the thread waiting for a connection, so it sees `stop` and
+        // the port closes now rather than when the next caller knocks.
+        let _ = TcpStream::connect_timeout(&SocketAddr::from((Ipv4Addr::LOCALHOST, self.port)), Duration::from_millis(200));
     }
 }
 
@@ -111,7 +125,8 @@ pub fn listen(root: &Path, wake: impl Fn() + Send + 'static) -> io::Result<Liste
     let socket = TcpListener::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))?;
     let token = new_token();
     let path = root.join(ENDPOINT_FILE);
-    let endpoint = Endpoint { port: socket.local_addr()?.port(), token: token.clone() };
+    let port = socket.local_addr()?.port();
+    let endpoint = Endpoint { port, token: token.clone() };
     // A file left behind may be readable by others; atomic_write would copy
     // its permissions. Without one, the new file stays readable only by the user.
     match fs::remove_file(&path) {
@@ -120,26 +135,47 @@ pub fn listen(root: &Path, wake: impl Fn() + Send + 'static) -> io::Result<Liste
     }
     storage::atomic_write(&path, &serde_json::to_vec(&endpoint).map_err(io::Error::other)?)?;
     let (tx, jobs) = mpsc::channel();
+    let stop = Arc::new(AtomicBool::new(false));
+    let serving: Arc<Mutex<Option<TcpStream>>> = Arc::default();
+    let (stopped, current) = (stop.clone(), serving.clone());
     std::thread::Builder::new().name("mcp-listener".into()).stack_size(256 * 1024).spawn(move || {
         for stream in socket.incoming() {
             // A connection that fails is that caller's problem; a window
             // that stopped taking calls ends the thread.
             let Ok(stream) = stream else { continue };
-            if let Err(Closed) = serve_one(stream, &token, &tx, &wake) {
+            {
+                // Checked under the lock Drop takes, so a stop either comes
+                // first or finds this connection to cut off.
+                let Ok(mut slot) = current.lock() else { break };
+                if stopped.load(Ordering::Acquire) {
+                    break;
+                }
+                // A connection that couldn't be cut off later isn't read.
+                let Ok(handle) = stream.try_clone() else { continue };
+                *slot = Some(handle);
+            }
+            let request = read_request(&stream);
+            // Read: from here a stop withdraws the call and the caller is
+            // told so, rather than losing the connection.
+            if let Ok(mut slot) = current.lock() {
+                *slot = None;
+            }
+            if let Err(Closed) = serve_one(stream, request, &token, &tx, &wake) {
                 break;
             }
         }
     })?;
-    Ok(Listener { jobs, path })
+    Ok(Listener { jobs, path, port, stop, serving })
 }
 
 /// The window no longer takes calls.
 struct Closed;
 
 /// One connection: read a request, hand it to the window, write the answer.
-fn serve_one(stream: TcpStream, token: &str, tx: &mpsc::Sender<Job>, wake: &dyn Fn()) -> Result<(), Closed> {
+/// `request` is what the caller sent, read already.
+fn serve_one(stream: TcpStream, request: Option<Request>, token: &str, tx: &mpsc::Sender<Job>, wake: &dyn Fn()) -> Result<(), Closed> {
     let mut closed = false;
-    let outcome = match read_request(&stream) {
+    let outcome = match request {
         Some(r) if same(&r.token, token) => {
             let state = Arc::new(AtomicU8::new(PENDING));
             let (reply, answer) = mpsc::channel();
@@ -150,8 +186,15 @@ fn serve_one(stream: TcpStream, token: &str, tx: &mpsc::Sender<Job>, wake: &dyn 
                 wake();
                 match answer.recv_timeout(PICK_UP) {
                     Ok(outcome) => outcome,
-                    Err(_) if state.compare_exchange(PENDING, WITHDRAWN, Ordering::AcqRel, Ordering::Acquire).is_ok() => {
-                        Err("Magnetite is open but busy (a dialog may be waiting). Nothing was changed; try again.".into())
+                    Err(e) if state.compare_exchange(PENDING, WITHDRAWN, Ordering::AcqRel, Ordering::Acquire).is_ok() => {
+                        if e == mpsc::RecvTimeoutError::Disconnected {
+                            // The window let go of the call: it is closing,
+                            // or assistant access was just turned off.
+                            closed = true;
+                            Err("Magnetite stopped taking assistant calls. Nothing was changed.".to_string())
+                        } else {
+                            Err("Magnetite is open but busy (a dialog may be waiting). Nothing was changed; try again.".into())
+                        }
                     }
                     // Taken just now: it is running, so wait for it.
                     Err(_) => answer
@@ -216,6 +259,14 @@ fn read_line(reader: &mut impl BufRead) -> io::Result<Option<Vec<u8>>> {
 
 /// Run a call in the window, on the data it shows.
 pub fn run_in_app(st: &mut AppState, tool: &str, args: &Value) -> Outcome {
+    // Before anything else, saving the open note included. tools::call
+    // checks again; this one also tells the user.
+    if let Err(refused) = access::check(&st.settings.mcp, tool, args) {
+        if let Refused::Denied(doing) = refused {
+            st.toast(format!("Blocked an assistant from {doing} (Settings > MCP)"));
+        }
+        return Err(refused.message());
+    }
     let writes = tools::writes(tool, args);
     let mut args = std::borrow::Cow::Borrowed(args);
     // The note the call changes, and its content hash before the change.
@@ -344,6 +395,9 @@ pub fn run(root: &Path, tool: &str, args: &Value) -> Outcome {
                             return Err(format!("Lost the connection to Magnetite ({e}); check whether the change was made"));
                         }
                     }
+                } else {
+                    // Open, but not listening: assistant access may be off.
+                    may_serve(root)?;
                 }
             }
             Err(e) => return Err(format!("Can't open the data folder {}: {e}", root.display())),
@@ -389,7 +443,9 @@ fn ask_window(endpoint: &Endpoint, tool: &str, args: &Value) -> Result<Outcome, 
 /// such a file aside when it opens; a call shouldn't).
 fn run_on_files(root: &Path, tool: &str, args: &Value) -> Outcome {
     let storage = Storage::new(root.to_path_buf());
-    let settings = read_settings(&storage);
+    let settings = read_settings(&storage)?;
+    // Before any file is read for the call. tools::call checks again.
+    access::check(&settings.mcp, tool, args).map_err(|r| r.message())?;
     let needs_tasks = matches!(tool, "agenda" | "tasks");
     let needs_events = matches!(tool, "agenda" | "calendar");
     let mut store = if needs_tasks { read_tasks(&storage)? } else { TaskStore::default() };
@@ -426,12 +482,30 @@ fn run_on_files(root: &Path, tool: &str, args: &Value) -> Outcome {
     outcome
 }
 
-fn read_settings(storage: &Storage) -> Settings {
-    fs::read(storage.settings_path())
-        .ok()
-        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
-        .map(storage::sanitize_settings)
-        .unwrap_or_default()
+/// Whether assistants may use the data folder at `root` at all: the server
+/// asks before it starts, and when the window is open but not listening.
+pub fn may_serve(root: &Path) -> Result<(), String> {
+    let settings = read_settings(&Storage::new(root.to_path_buf()))?;
+    if settings.mcp.enabled { Ok(()) } else { Err(access::OFF.to_owned()) }
+}
+
+/// The settings, which hold what assistants may do. A file that can't be
+/// read allows nothing, rather than the defaults: it may have said less.
+fn read_settings(storage: &Storage) -> Result<Settings, String> {
+    let blocked = |e: &dyn std::fmt::Display| {
+        format!("Magnetite's settings.json can't be read ({e}), so assistants are blocked. Open Magnetite to repair it.")
+    };
+    match fs::read(storage.settings_path()) {
+        Ok(bytes) => serde_json::from_slice(&bytes).map(storage::sanitize_settings).map_err(|e| blocked(&e)),
+        // No file is a first run, unless an unreadable one was set aside and
+        // the window hasn't saved its safe replacement yet.
+        Err(e) if e.kind() == io::ErrorKind::NotFound => match storage.settings_set_aside() {
+            Ok(false) => Ok(Settings::default()),
+            Ok(true) => Err(blocked(&"it was set aside as unreadable")),
+            Err(e) => Err(blocked(&e)),
+        },
+        Err(e) => Err(blocked(&e)),
+    }
 }
 
 fn read_tasks(storage: &Storage) -> Result<TaskStore, String> {
@@ -633,6 +707,7 @@ mod tests {
     fn window_changes_are_saved_and_a_deleted_event_can_be_undone() {
         let root = tmpdir("event-undo");
         let mut st = AppState::new(Storage::new(root.clone()));
+        st.settings.mcp = access::everything();
         let added = run_in_app(&mut st, "calendar", &json!({"action": "add", "title": "Dentist", "start": "2030-01-02 15:00"})).unwrap();
         assert!(fs::read_to_string(root.join(storage::CALENDAR_FILE)).unwrap().contains("Dentist"), "saved before the answer");
         let id: u64 = added["Added #".len()..].split(' ').next().unwrap().parse().unwrap();
@@ -654,6 +729,7 @@ mod tests {
     fn a_deletion_in_the_window_can_be_undone() {
         let root = tmpdir("undo");
         let mut st = AppState::new(Storage::new(root.clone()));
+        st.settings.mcp = access::everything();
         let inbox = st.store.inbox_id();
         let id = st.store.add_task(inbox, "Keep me after all");
         st.selected_task = Some(id);
@@ -663,6 +739,139 @@ mod tests {
         let task = st.toasts.remove(toast).undo_task.unwrap();
         st.undo_delete(task);
         assert!(st.store.task(id).is_some());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    fn save_settings(root: &Path, mcp: crate::model::McpSettings) {
+        Storage::new(root.to_path_buf()).save_settings(&Settings { mcp, ..Settings::default() }).unwrap();
+    }
+
+    #[test]
+    fn with_the_window_closed_the_saved_settings_decide() {
+        let root = tmpdir("files-access");
+        let added = run(&root, "tasks", &json!({"action": "add", "title": "Keep"})).unwrap();
+        let id: u64 = added["Added #".len()..].split(' ').next().unwrap().parse().unwrap();
+        // Recommended: no deleting.
+        let e = run(&root, "tasks", &json!({"action": "delete", "id": id})).unwrap_err();
+        assert!(e.contains("deleting tasks"), "{e}");
+        assert!(fs::read_to_string(root.join(storage::TASKS_FILE)).unwrap().contains("Keep"));
+        save_settings(&root, crate::model::McpSettings { tasks_delete: true, ..Default::default() });
+        run(&root, "tasks", &json!({"action": "delete", "id": id})).unwrap();
+        // Off refuses everything, and the server won't start.
+        save_settings(&root, crate::model::McpSettings { enabled: false, ..access::everything() });
+        assert_eq!(run(&root, "agenda", &json!({})), Err(access::OFF.to_owned()));
+        assert_eq!(may_serve(&root), Err(access::OFF.to_owned()));
+        assert_eq!(crate::mcp::run(&root).unwrap_err().to_string(), access::OFF);
+        // Settings that can't be read allow nothing, rather than the defaults.
+        fs::write(root.join(storage::SETTINGS_FILE), "{ broken").unwrap();
+        let e = run(&root, "notes", &json!({"action": "list"})).unwrap_err();
+        assert!(e.contains("settings.json can't be read") && e.contains("blocked"), "{e}");
+        assert!(may_serve(&root).is_err());
+        assert_eq!(fs::read_to_string(root.join(storage::SETTINGS_FILE)).unwrap(), "{ broken", "left for the window to repair");
+        fs::remove_file(root.join(storage::SETTINGS_FILE)).unwrap();
+        assert_eq!(may_serve(&root), Ok(()), "no settings yet: the recommended ones");
+        assert_eq!(may_serve(&root.join("new")), Ok(()), "nor a folder: the first call makes it");
+        // The window set an unreadable file aside but stopped before saving
+        // its replacement: still blocked, until it saves one.
+        fs::write(root.join(storage::SETTINGS_FILE), "{ broken").unwrap();
+        let storage = Storage::new(root.clone());
+        let (safe, _) = storage.load_settings();
+        assert!(!root.join(storage::SETTINGS_FILE).exists());
+        let e = run(&root, "notes", &json!({"action": "list"})).unwrap_err();
+        assert!(e.contains("set aside") && e.contains("blocked"), "{e}");
+        assert!(may_serve(&root).is_err());
+        storage.save_settings(&safe).unwrap();
+        assert_eq!(may_serve(&root), Err(access::OFF.to_owned()));
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_refused_call_in_the_window_touches_nothing_and_tells_the_user() {
+        let root = tmpdir("window-access");
+        let mut st = AppState::new(Storage::new(root.clone()));
+        st.settings.mcp.notes_change = false;
+        let rel = st.notes.create_note("", "Journal", crate::notes::format::Format::Markdown, "Monday\n").unwrap();
+        assert!(st.open_note(&rel));
+        if let Some(n) = st.open_note.as_mut() {
+            n.text.push_str("typed\n");
+            n.last_edit = Some(Instant::now());
+        }
+        let e = run_in_app(&mut st, "notes", &json!({"action": "write", "path": "Journal", "text": "gone"})).unwrap_err();
+        assert!(e.contains("changing note text"), "{e}");
+        assert_eq!(fs::read_to_string(root.join("notes/Journal.md")).unwrap(), "Monday\n", "not even the open note was saved");
+        assert!(st.open_note.as_ref().unwrap().is_dirty());
+        assert!(st.toasts.last().is_some_and(|t| t.text.contains("Blocked an assistant from changing note text")));
+        // Off: refused without a toast (nothing is listening then anyway).
+        st.settings.mcp.enabled = false;
+        let toasts = st.toasts.len();
+        assert_eq!(run_in_app(&mut st, "notes", &json!({"action": "list"})), Err(access::OFF.to_owned()));
+        assert_eq!(st.toasts.len(), toasts);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn turning_access_off_closes_the_port_and_callers_hear_why() {
+        let root = tmpdir("switch-off");
+        let lock = storage::lock_data_dir(&root).unwrap();
+        let listener = listen(&root, || {}).unwrap();
+        let port = read_endpoint(&root).unwrap().port;
+        drop(listener);
+        assert!(!root.join(ENDPOINT_FILE).exists());
+        // The thread saw the stop and let go of the port.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while TcpStream::connect_timeout(&SocketAddr::from((Ipv4Addr::LOCALHOST, port)), Duration::from_millis(200)).is_ok() {
+            assert!(Instant::now() < deadline, "port {port} still open");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        // The window is open (it holds the lock) but turned assistants off.
+        save_settings(&root, crate::model::McpSettings { enabled: false, ..Default::default() });
+        let started = Instant::now();
+        assert_eq!(run(&root, "agenda", &json!({})), Err(access::OFF.to_owned()));
+        assert!(started.elapsed() < REACH, "answered at once, not after waiting for the window");
+        drop(lock);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn turning_access_off_cuts_off_a_caller_still_sending() {
+        let root = tmpdir("switch-off-slow");
+        let listener = listen(&root, || {}).unwrap();
+        let port = read_endpoint(&root).unwrap().port;
+        // Connected, half a request sent, and then nothing.
+        let mut slow = TcpStream::connect((Ipv4Addr::LOCALHOST, port)).unwrap();
+        slow.write_all(b"{\"token\":").unwrap();
+        std::thread::sleep(Duration::from_millis(100));
+        let started = Instant::now();
+        drop(listener);
+        // The caller hears the end at once, not after the 5 s read timeout.
+        slow.set_read_timeout(Some(Duration::from_secs(4))).unwrap();
+        let mut rest = Vec::new();
+        let _ = slow.read_to_end(&mut rest);
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while TcpStream::connect_timeout(&SocketAddr::from((Ipv4Addr::LOCALHOST, port)), Duration::from_millis(200)).is_ok() {
+            assert!(Instant::now() < deadline, "port {port} still open");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(started.elapsed() < Duration::from_secs(3), "{:?}", started.elapsed());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_call_waiting_when_access_is_turned_off_never_runs() {
+        let root = tmpdir("switch-off-pending");
+        let lock = storage::lock_data_dir(&root).unwrap();
+        let listener = listen(&root, || {}).unwrap();
+        let caller_root = root.clone();
+        let caller = std::thread::spawn(move || run(&caller_root, "tasks", &json!({"action": "add", "title": "x"})));
+        // The call reaches the window, which turns access off before running
+        // it: the call goes with the listener, unanswered.
+        let job = listener.jobs.recv_timeout(Duration::from_secs(10)).unwrap();
+        drop(listener);
+        drop(job);
+        let e = caller.join().unwrap().unwrap_err();
+        assert!(e.contains("stopped taking assistant calls") && e.contains("Nothing was changed"), "{e}");
+        assert!(!root.join(storage::TASKS_FILE).exists());
+        drop(lock);
         fs::remove_dir_all(root).unwrap();
     }
 }

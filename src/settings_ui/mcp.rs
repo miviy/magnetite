@@ -1,0 +1,333 @@
+//! Settings > MCP: whether AI assistants may connect, what each may do, and
+//! how to add Magnetite to an assistant or take it out again.
+//!
+//! The permissions are enforced in `mcp::access`, on every call; this page
+//! only edits them. The setup text is worked out once per visit (it reads
+//! the program's path and the saved data folder) and kept in temp memory.
+
+use std::path::Path;
+use std::sync::Arc;
+
+use eframe::egui::{self, RichText, Ui};
+
+use super::preferences::{group, toggle_help};
+use crate::mcp::access::{Area, Perm};
+use crate::model::McpSettings;
+use crate::theme::Palette;
+
+pub(super) const SETUP_ID: &str = "tempo.settings.mcp_setup";
+pub(super) const COPIED_ID: &str = "tempo.settings.mcp_copied";
+
+/// How an assistant starts Magnetite's server, as each client writes it.
+#[derive(Clone, Debug, PartialEq)]
+pub(super) struct Setup {
+    /// The program's full path, if it could be found.
+    exe: Option<String>,
+    /// The path changes with every launch (macOS App Translocation).
+    translocated: bool,
+    /// The data folder's full path couldn't be found: the snippets hold a
+    /// placeholder, since a relative folder would mean somewhere else.
+    folder_unknown: bool,
+    claude_json: String,
+    codex_toml: String,
+    claude_code: String,
+}
+
+/// `magnetite mcp` for the data folder this window uses, named in full:
+/// the assistant starts the server from its own working folder and with its
+/// own environment, where a relative folder or `MAGNETITE_DIR` would mean
+/// somewhere else.
+fn server_args(root: &Path) -> Option<Vec<String>> {
+    let root = std::path::absolute(root).ok().filter(|p| p.is_absolute())?;
+    Some(vec!["mcp".to_owned(), "--data-dir".to_owned(), root.display().to_string()])
+}
+
+const FOLDER_PLACEHOLDER: &str = "/full/path/to/data-folder";
+
+impl Setup {
+    pub(super) fn new(root: &Path) -> Self {
+        let exe = std::env::current_exe().ok().map(|p| p.display().to_string());
+        match server_args(root) {
+            Some(args) => Self::with(exe, &args, cfg!(windows)),
+            None => {
+                let args = ["mcp", "--data-dir", FOLDER_PLACEHOLDER].map(str::to_owned);
+                Self { folder_unknown: true, ..Self::with(exe, &args, cfg!(windows)) }
+            }
+        }
+    }
+
+    /// `windows`: the command line is for PowerShell, not a Unix shell.
+    fn with(exe: Option<String>, args: &[String], windows: bool) -> Self {
+        let program = exe.clone().unwrap_or_else(|| "/full/path/to/magnetite".into());
+        let json = |s: &str| serde_json::Value::from(s).to_string();
+        let json_args: Vec<String> = args.iter().map(|a| json(a)).collect();
+        let claude_json = format!(
+            "{{\n  \"mcpServers\": {{\n    \"magnetite\": {{\n      \"command\": {},\n      \"args\": [{}]\n    }}\n  }}\n}}",
+            json(&program),
+            json_args.join(", ")
+        );
+        let toml_args: Vec<String> = args.iter().map(|a| toml(a)).collect();
+        let codex_toml = format!("[mcp_servers.magnetite]\ncommand = {}\nargs = [{}]", toml(&program), toml_args.join(", "));
+        let shell_args: Vec<String> = args.iter().map(|a| shell(a, windows)).collect();
+        let claude_code = format!("claude mcp add --scope user magnetite -- {} {}", shell(&program, windows), shell_args.join(" "));
+        let translocated = exe.as_deref().is_some_and(|p| p.contains("/AppTranslocation/"));
+        Self { exe, translocated, folder_unknown: false, claude_json, codex_toml, claude_code }
+    }
+}
+
+/// A TOML basic string.
+fn toml(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 2);
+    out.push('"');
+    for c in s.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            c if c.is_control() => out.push_str(&format!("\\u{:04X}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
+
+/// One word for a Unix shell, or for PowerShell when `windows`, quoted
+/// only when it needs it. Both quote literally: nothing inside expands.
+fn shell(s: &str, windows: bool) -> String {
+    // A backslash separates folders on Windows but escapes in a Unix shell.
+    let safe = if windows { "\\/._-:" } else { "/._-+:@," };
+    let plain = !s.is_empty() && s.chars().all(|c| c.is_ascii_alphanumeric() || safe.contains(c));
+    if plain {
+        s.to_owned()
+    } else if windows {
+        // PowerShell takes the typographic single quotes as quotes too.
+        let mut out = String::from("'");
+        for c in s.chars() {
+            if matches!(c, '\'' | '\u{2018}' | '\u{2019}' | '\u{201A}' | '\u{201B}') {
+                out.push(c);
+            }
+            out.push(c);
+        }
+        out.push('\'');
+        out
+    } else {
+        format!("'{}'", s.replace('\'', "'\\''"))
+    }
+}
+
+pub(super) fn page(ui: &mut Ui, s: &mut McpSettings, d: &McpSettings, pal: &Palette, root: &Path) {
+    group(ui, "AI assistants (MCP)", |ui| {
+        let help = "Off: Magnetite doesn't listen for assistants, and refuses every call from one.";
+        toggle_help(ui, "Allow assistants", &mut s.enabled, d.enabled, Some(help), None);
+    });
+    let intro = if s.enabled {
+        "Assistants such as Claude and ChatGPT can use your tasks, calendar and notes as allowed below. Magnetite runs on this computer; \
+         what an assistant reads goes to that assistant's service, like anything you share in a chat."
+    } else {
+        "Off: no assistant can connect, and any that is connected is refused. Their settings stay as they are, so turning this on again \
+         is all it takes."
+    };
+    super::note(ui, pal, intro);
+
+    ui.add_enabled_ui(s.enabled, |ui| {
+        for area in Area::ALL {
+            group(ui, area.label(), |ui| {
+                for p in Perm::ALL.into_iter().filter(|p| p.area() == area) {
+                    let default = p.allowed(d);
+                    // The rest of an area needs seeing it (access::check).
+                    let read = p.read();
+                    let blocked = (p != read && !read.allowed(s)).then(|| format!("Needs \u{201c}{}\u{201d}", read.label()));
+                    toggle_help(ui, p.label(), p.slot(s), default, Some(p.help()), blocked.as_deref());
+                }
+            });
+        }
+        let recommended = Perm::ALL.iter().all(|p| p.allowed(s) == p.allowed(d));
+        let restore = ui.add_enabled(!recommended, egui::Button::new("Use recommended permissions"));
+        if restore.on_disabled_hover_text("These are the recommended permissions").clicked() {
+            for p in Perm::ALL {
+                *p.slot(s) = p.allowed(d);
+            }
+        }
+        super::note(
+            ui,
+            pal,
+            "An assistant can only add, change or delete what it may see. \
+             Recommended: assistants can see and add everything, and change what Magnetite keeps earlier versions of (tasks and notes). \
+             Deleting, and changing events, stays off. These limits cover Magnetite's own tools: an assistant that can also run commands \
+             or edit files on this computer isn't held by them.",
+        );
+    });
+
+    let setup = ui.data(|data| data.get_temp::<Arc<Setup>>(egui::Id::new(SETUP_ID))).unwrap_or_else(|| {
+        let setup = Arc::new(Setup::new(root));
+        ui.data_mut(|data| data.insert_temp(egui::Id::new(SETUP_ID), setup.clone()));
+        setup
+    });
+    connect(ui, pal, &setup);
+}
+
+fn connect(ui: &mut Ui, pal: &Palette, setup: &Setup) {
+    ui.add_space(8.0);
+    ui.label(RichText::new("Add or remove an assistant").font(crate::theme::bold(15.0)));
+    ui.add_space(2.0);
+    match &setup.exe {
+        Some(exe) => {
+            ui.label("The assistant starts Magnetite itself, from this program:");
+            code(ui, pal, "mcp.exe", exe);
+        }
+        None => {
+            ui.colored_label(pal.warn, "Magnetite couldn't find its own program file. Use its full path in place of /full/path/to/magnetite.");
+        }
+    }
+    if setup.folder_unknown {
+        ui.colored_label(
+            pal.warn,
+            format!("Magnetite couldn't find the full path of its data folder. Use it in place of {FOLDER_PLACEHOLDER}."),
+        );
+    }
+    if setup.translocated {
+        ui.colored_label(
+            pal.warn,
+            "macOS runs this copy from a temporary place that changes at every launch. Move Magnetite to Applications, open it from \
+             there, and come back to this page.",
+        );
+    }
+    let mac = cfg!(target_os = "macos");
+    let windows = cfg!(windows);
+
+    client(ui, "Claude Desktop", |ui| {
+        ui.label("In Claude, open Settings > Developer > Edit Config, add this to the file, save it, and restart Claude:");
+        code(ui, pal, "mcp.claude", &setup.claude_json);
+        let file = if mac {
+            "~/Library/Application Support/Claude/claude_desktop_config.json"
+        } else if windows {
+            "%APPDATA%\\Claude\\claude_desktop_config.json"
+        } else {
+            "~/.config/Claude/claude_desktop_config.json"
+        };
+        super::note(ui, pal, &format!("If the file already lists servers, add only the \"magnetite\" entry inside \"mcpServers\". The file: {file}"));
+        ui.label(RichText::new("To remove").strong());
+        ui.label("Delete the \"magnetite\" entry from \"mcpServers\", save, and restart Claude.");
+    });
+
+    client(ui, "ChatGPT desktop and Codex", |ui| {
+        let file = if windows { "%USERPROFILE%\\.codex\\config.toml" } else { "~/.codex/config.toml" };
+        ui.label(format!("Both read {file}. Add these lines to it, then restart the app:"));
+        code(ui, pal, "mcp.codex", &setup.codex_toml);
+        ui.label(RichText::new("To remove").strong());
+        ui.label("Delete those lines and restart. To pause Magnetite there instead, add enabled = false under them.");
+    });
+
+    client(ui, "Claude Code", |ui| {
+        ui.label(if windows { "Run in PowerShell:" } else { "Run in a terminal:" });
+        code(ui, pal, "mcp.claude_code", &setup.claude_code);
+        ui.label(RichText::new("To remove").strong());
+        code(ui, pal, "mcp.claude_code_remove", "claude mcp remove magnetite");
+    });
+    super::note(
+        ui,
+        pal,
+        "The setup names the data folder this window uses. If you switch folders (Settings > Advanced), set the assistant up again. \
+         To block every assistant at once, turn off Allow assistants above.",
+    );
+}
+
+fn client(ui: &mut Ui, name: &str, body: impl FnOnce(&mut Ui)) {
+    egui::CollapsingHeader::new(name).id_salt(("mcp.client", name)).show(ui, |ui| {
+        ui.spacing_mut().item_spacing.y = 6.0;
+        body(ui);
+        ui.add_space(4.0);
+    });
+}
+
+/// Text to paste somewhere, selectable, with a Copy button in its corner.
+fn code(ui: &mut Ui, pal: &Palette, id: &str, text: &str) {
+    const COPY_W: f32 = 56.0;
+    let frame = egui::Frame::new()
+        .fill(pal.card)
+        .stroke(egui::Stroke::new(1.0, pal.border))
+        .corner_radius(6)
+        .inner_margin(egui::Margin { left: 8, right: COPY_W as i8 + 8, top: 6, bottom: 6 })
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            // Long lines scroll rather than wrap, so code reads as it pastes.
+            egui::ScrollArea::horizontal().id_salt(id).auto_shrink([false, true]).show(ui, |ui| {
+                ui.add(egui::Label::new(RichText::new(text).monospace()).selectable(true).extend())
+            });
+        });
+    let r = frame.response.rect;
+    let at = egui::Rect::from_min_size(egui::pos2(r.right() - COPY_W - 4.0, r.top() + 4.0), egui::vec2(COPY_W, 20.0));
+    // "Copied" for a moment after a click; one entry for the whole page.
+    let copied = egui::Id::new(COPIED_ID);
+    let now = ui.input(|i| i.time);
+    let just = ui.data(|d| d.get_temp::<(egui::Id, f64)>(copied)).is_some_and(|(which, t)| which == ui.id().with(id) && now - t < 1.5);
+    let label = if just { "Copied" } else { "Copy" };
+    // A child of its own: placing the button must not move what follows.
+    let mut corner = ui.new_child(egui::UiBuilder::new().max_rect(at).layout(egui::Layout::right_to_left(egui::Align::Min)));
+    if corner.add(egui::Button::new(RichText::new(label).small())).on_hover_text("Copy to the clipboard").clicked() {
+        ui.ctx().copy_text(text.to_owned());
+        ui.data_mut(|d| d.insert_temp(copied, (ui.id().with(id), now)));
+        ui.ctx().request_repaint_after(std::time::Duration::from_millis(1600));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn args(list: &[&str]) -> Vec<String> {
+        list.iter().map(|s| (*s).to_owned()).collect()
+    }
+
+    #[test]
+    fn snippets_name_the_program_and_stay_valid_for_any_path() {
+        let s = Setup::with(Some("/Applications/Magnetite.app/Contents/MacOS/magnetite".into()), &args(&["mcp"]), false);
+        let parsed: serde_json::Value = serde_json::from_str(&s.claude_json).unwrap();
+        assert_eq!(parsed["mcpServers"]["magnetite"]["command"], "/Applications/Magnetite.app/Contents/MacOS/magnetite");
+        assert_eq!(parsed["mcpServers"]["magnetite"]["args"], serde_json::json!(["mcp"]));
+        assert_eq!(s.codex_toml, "[mcp_servers.magnetite]\ncommand = \"/Applications/Magnetite.app/Contents/MacOS/magnetite\"\nargs = [\"mcp\"]");
+        assert_eq!(s.claude_code, "claude mcp add --scope user magnetite -- /Applications/Magnetite.app/Contents/MacOS/magnetite mcp");
+        assert!(!s.translocated);
+
+        // Quotes, backslashes and spaces survive in every form.
+        let odd = r#"C:\Program Files\Mag "netite"\it's.exe"#;
+        let s = Setup::with(Some(odd.into()), &args(&["mcp", "--data-dir", "/tmp/my data"]), false);
+        let parsed: serde_json::Value = serde_json::from_str(&s.claude_json).unwrap();
+        assert_eq!(parsed["mcpServers"]["magnetite"]["command"], odd);
+        assert_eq!(parsed["mcpServers"]["magnetite"]["args"], serde_json::json!(["mcp", "--data-dir", "/tmp/my data"]));
+        assert!(s.codex_toml.contains(r#"command = "C:\\Program Files\\Mag \"netite\"\\it's.exe""#), "{}", s.codex_toml);
+        assert!(s.codex_toml.ends_with(r#"args = ["mcp", "--data-dir", "/tmp/my data"]"#));
+        assert!(s.claude_code.ends_with(r#"-- 'C:\Program Files\Mag "netite"\it'\''s.exe' mcp --data-dir '/tmp/my data'"#), "{}", s.claude_code);
+        // PowerShell expands $ and ` inside double quotes, never in single.
+        let s = Setup::with(Some(r"C:\Apps\magnetite.exe".into()), &args(&["mcp", "--data-dir", r"C:\Data\$project's"]), true);
+        assert!(s.claude_code.ends_with(r"-- C:\Apps\magnetite.exe mcp --data-dir 'C:\Data\$project''s'"), "{}", s.claude_code);
+        assert_eq!(shell("a`b", true), "'a`b'");
+        assert_eq!(shell("@list", true), "'@list'");
+        assert_eq!(shell("it\u{2019}s", true), "'it\u{2019}\u{2019}s'");
+        assert_eq!(toml("a\nb\u{7f}"), "\"a\\u000Ab\\u007F\"");
+    }
+
+    #[test]
+    fn a_missing_or_moving_program_is_called_out() {
+        let s = Setup::with(None, &args(&["mcp"]), false);
+        assert!(s.claude_json.contains("/full/path/to/magnetite") && s.exe.is_none());
+        let s = Setup::with(Some("/private/var/folders/x/AppTranslocation/1234/d/Magnetite.app/Contents/MacOS/magnetite".into()), &args(&["mcp"]), false);
+        assert!(s.translocated);
+    }
+
+    #[test]
+    fn the_window_s_folder_is_always_named_in_full() {
+        // Even the saved folder: the assistant's environment may name another.
+        let plain = crate::storage::configured_data_dir().ok().flatten().unwrap_or_else(crate::storage::default_data_dir);
+        let whole = std::path::absolute(&plain).unwrap().display().to_string();
+        assert_eq!(super::server_args(&plain).unwrap(), ["mcp", "--data-dir", whole.as_str()]);
+        // No full path, no guess: a placeholder and a warning.
+        assert_eq!(super::server_args(Path::new("")), None);
+        let unknown = Setup::new(Path::new(""));
+        assert!(unknown.folder_unknown && unknown.claude_json.contains(FOLDER_PLACEHOLDER), "{}", unknown.claude_json);
+        // A folder given relative to where Magnetite started, in full.
+        let relative = Setup::new(Path::new("some/data"));
+        let whole = std::env::current_dir().unwrap().join("some/data").display().to_string();
+        assert!(relative.claude_json.contains(&serde_json::Value::from(whole).to_string()), "{}", relative.claude_json);
+    }
+}

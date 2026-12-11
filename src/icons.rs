@@ -84,6 +84,8 @@ pub enum Icon {
     Minus,
     /// Fit everything in view: four corners.
     Fit,
+    /// AI assistants (MCP): a plug with its cord.
+    Plug,
 }
 
 /// Paint `icon` centred on `center` at the standard 14-point size.
@@ -277,6 +279,15 @@ fn shapes(painter: &Painter, center: Pos2, icon: Icon, color: Color32) -> Vec<Sh
             for end in ends {
                 out.push(Shape::circle_filled(end, 1.6, color));
             }
+        }
+        Icon::Plug => {
+            // Two prongs on a rounded body, the cord leaving below.
+            let body = Rect::from_min_max(pos2(c.x - 4.2, c.y - 2.4), pos2(c.x + 4.2, c.y + 2.0));
+            out.push(Shape::rect_stroke(body, 2.0, fine, StrokeKind::Inside));
+            for x in [c.x - 2.0, c.x + 2.0] {
+                out.push(Shape::line_segment([pos2(x, body.top()), pos2(x, r.top() + 0.6)], fine));
+            }
+            out.push(Shape::line(vec![pos2(c.x, body.bottom()), pos2(c.x, c.y + 4.4), pos2(c.x + 2.4, r.bottom() - 0.4)], fine));
         }
         Icon::Fit => {
             let (l, t, rt, b) = (r.left() + 1.0, r.top() + 1.0, r.right() - 1.0, r.bottom() - 1.0);
