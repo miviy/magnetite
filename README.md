@@ -96,7 +96,9 @@ git tag v0.2.0 && git push origin v0.2.0
 
 The workflow stops if the tag doesn't match `Cargo.toml`.
 
-Releases are signed with [minisign](https://jedisct1.github.io/minisign/). Setting up the key takes a few minutes, once:
+Releases are signed with [minisign](https://jedisct1.github.io/minisign/). The release key is already set up: its public half is `packaging/update-key.pub`, and its secret half is the `MINISIGN_SECRET_KEY` repository secret. Copies of Magnetite built before the key existed can't check updates, so install the first signed release by hand; later ones update from Settings > Updates.
+
+To set up a new key (only if the secret key is lost or leaked):
 
 1. Install minisign (`brew install minisign` on a Mac) and make an Ed25519 key without a password, outside the repository:
 

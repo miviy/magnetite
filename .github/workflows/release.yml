@@ -162,6 +162,15 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
+          set -euo pipefail
+          # GitHub's generated notes credit each change "by @user" and list
+          # new contributors. Releases name no one, so drop those parts.
+          notes="$RUNNER_TEMP/notes.md"
+          gh api "repos/$GITHUB_REPOSITORY/releases/generate-notes" \
+            -f tag_name="$GITHUB_REF_NAME" --jq .body \
+            | tr -d '\r' \
+            | sed -E -e 's/ by @[^ ]+ in / in /' -e '/^## New Contributors/,/^$/d' \
+            > "$notes"
           gh release create "$GITHUB_REF_NAME" dist/* \
             --repo "$GITHUB_REPOSITORY" --verify-tag \
-            --title "Magnetite ${GITHUB_REF_NAME#v}" --generate-notes
+            --title "Magnetite ${GITHUB_REF_NAME#v}" --notes-file "$notes"
