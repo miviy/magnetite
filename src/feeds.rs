@@ -289,7 +289,7 @@ fn no_picker(kind: PickKind) -> &'static str {
         PickKind::Calendar => "No file chooser is available. Drop the .ics file onto the window instead.",
         PickKind::Image => "No file chooser is available. Drop the image onto the note instead.",
         PickKind::Font => "No file chooser is available on this computer.",
-        PickKind::Folder => "No folder chooser is available. Type the folder's full path instead.",
+        PickKind::Folder => "No folder chooser is available here.",
     }
 }
 

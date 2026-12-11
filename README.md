@@ -34,7 +34,7 @@ Magnetite can update itself when it can write to the folder it is installed in. 
 - Settings > Notes > Documents chooses the format of new notes (Markdown by default) and can turn on **Markdown in plain text** to edit `.txt` files with the Markdown tools and reading view. Toolbar tools are chosen separately for Markdown, plain text, LaTeX and code.
 - Press Cmd+K (Ctrl+K on other platforms) to search. Inside the note editor this shortcut inserts a link. F1 shows the other shortcuts.
 - To change a shortcut, open Settings > Shortcuts. Search for an action by name or by keys, click its shortcut and press the new keys, use + to add another, × to remove one, or the undo arrow to restore its default. The same keys can mean different things in different places, such as Cmd+K for search and for a link while typing in a note. Two actions that compete for the same keys in the same place are flagged, with a button to remove the keys from one of them. Menus, tooltips, the command palette and F1 help show your choices.
-- Open Settings with Cmd+, (Ctrl+, on other platforms) to choose your startup list, adjust the note editor, or set timer and reminder behavior. A small undo arrow appears beside each changed preference to restore its default. Under General, turn Tool tips on or off and set the hover delay. Advanced contains autosave, archiving, and the data folder.
+- Open Settings with Cmd+, (Ctrl+, on other platforms) to choose your startup list, adjust the note editor, or set timer and reminder behavior. A small undo arrow appears beside each changed preference to restore its default. Under General, turn Tool tips on or off and set the hover delay. Advanced contains autosave, archiving, and the Magnetite folder, where you can move it or run the welcome again.
 - Settings > Fonts chooses the typefaces. Use one font for all text, or pick separate fonts for the interface, note text and headings; code has its own. The choices are System, Sans serif, Serif, Book serif, Wide sans and Monospace, each a typeface your computer already has (SF Pro, Georgia and Menlo on a Mac, for example), plus Built-in, the font compiled into Magnetite. Each menu shows which typeface you'll get. **Add font file…** uses a `.ttf`, `.otf` or `.ttc` file of your own, read where it is; a bold file beside it (`Name-Bold.ttf`) gives it a bold face. Magnetite checks a file before using it, by drawing every character once in a separate process, and asks you to check it again if the file changes. A preview shows the choices at your note text size.
 - The window controls sit in Magnetite's top bar instead of a separate title bar. Drag empty space in the bar to move the window. Double-click that space to maximize or restore the window on Windows and Linux. On macOS, double-clicking follows your system title bar preference. To get the standard title bar back, turn on Settings > General > Standard title bar and reopen Magnetite.
 - Settings > Sidebar chooses which items each sidebar shows and in which order, and can turn the Tasks or Notes section off entirely. A turned-off section keeps all of its data; task reminders pause until Tasks is back on. Right-click a sidebar item to hide it. Settings > Notes > Toolbar tools chooses and orders the formatting tools; tools that don't fit the window move into the toolbar's + menu.
@@ -78,7 +78,7 @@ Magnetite asks the assistant to look at your agenda before it answers anything a
 
 While Magnetite is open, the assistant's changes go through the window: they show up at once and are saved right away, a note at the bottom says what changed, and a task or a whole event the assistant deleted can be brought back with its **Undo**. Deleting one occurrence of a repeating event has no Undo. Unsaved typing in the open note is saved first, so nothing you wrote is overwritten. While Magnetite is closed, the server works on the files directly, one change at a time. Either way, edited notes and tasks keep their earlier versions in their history.
 
-Settings > MCP shows each setup with the program and the data folder Magnetite is using filled in. Setting it up by hand, add `--data-dir /path/to/folder` after `mcp` to use a folder other than the saved one.
+Settings > MCP shows each setup with the program and the Magnetite folder in use filled in. Setting it up by hand, add `--data-dir /path/to/folder` after `mcp` to use a folder other than the saved one.
 
 **What an assistant may do** is up to you, in Settings > MCP. Each kind of data has its own switches: see, add, change and delete tasks; see, add, change and delete events; read, create and append to, replace or edit (and link), rename and move, and delete notes. An assistant can only add, change or delete where it may also see, since its answers show what is there. The recommended settings let an assistant see and add everything and change what Magnetite keeps earlier versions of (tasks and notes); deleting anything, changing events, and renaming or moving notes (which rewrites links in other notes) are off until you turn them on. A call that isn't allowed changes nothing, and Magnetite shows a note saying what was blocked. **Allow assistants** (off at first) turns it all off at once: Magnetite stops listening, `magnetite mcp` won't start, and a running one refuses every call. These switches cover Magnetite's own tools; an assistant that can also run commands or edit files on your computer isn't limited by them.
 
@@ -115,16 +115,14 @@ The workflow checks each signature against `packaging/update-key.pub` before it 
 
 ## Data
 
-By default Magnetite uses `~/Documents/Tempo`, or `~/Tempo` when the Documents folder does not exist. This is the original data location. Tasks live in `tasks.json`, calendars and events in `calendar.json`, settings in `settings.json`, archived tasks in `archive.jsonl`, and notebooks under `notes/`. Calendar exports go to `exports/`. Back up the entire folder to keep them together.
+Everything Magnetite keeps is in one folder, called **Magnetite** unless you name it something else. The first time Magnetite opens, a short welcome asks where to put that folder (Documents, unless you choose another place) and what to call it, lets you pick the theme, accent color, text size, fonts and sidebar sections while you watch them change, and shows how the app works. Settings > Advanced has **Run the welcome again…** to go through it later; Cancel there puts everything back.
+
+Inside the folder, each kind of data has its own folder. **New note** always saves into `Notes database`, and so does everything else Magnetite makes, so backing up or syncing the one folder keeps everything together.
 
 ```text
-Tempo/
-  tasks.json
-  task-history.jsonl          earlier versions of tasks, one per line
-  archive.jsonl
-  settings.json
-  .magnetite-mcp              while Magnetite is open: how its MCP server reaches the window
-  notes/
+Magnetite/
+  .magnetite-folder           marks this folder as Magnetite's, with its layout version
+  Notes database/             your notebooks
     Attachments/              shared image folder, when chosen in Settings
     CS 101/
       Syllabus.md
@@ -139,9 +137,31 @@ Tempo/
           Reading list/
             2026-12-02 08-00-41.txt
     .trash/
+  Tasks/
+    tasks.json
+    task-history.jsonl        earlier versions of tasks, one per line
+    archive.jsonl
+  Calendar/
+    calendar.json
+  Settings/
+    settings.json
+  Exports/                    calendar and task exports
+  .magnetite-mcp              while Magnetite is open: how its MCP server reaches the window
 ```
 
-Links between notes are stored only as text inside the notes. Magnetite builds its list of links and backlinks from the files when it starts and when they change, so a synced or backed-up `notes/` folder has everything. When a note gets a new name from its first line, its old name is also remembered in `tasks.json`. Links in files Magnetite couldn't update still open the note.
+To move the folder or give it another name, use **Move or change folder…** in Settings > Advanced and choose what happens to what is in it now:
+
+- **Move** copies everything to the new place, checks every file against the original, opens the copy, and only then deletes the old folder. A file that changed while it was moving keeps the old folder in place, so nothing is lost. On the same drive this is a quick rename.
+- **Copy** does the same and leaves the old folder as it was.
+- **Start empty** begins a new, empty folder and leaves the old one where it is.
+
+Choosing a folder that is already a Magnetite folder, such as one synced from another computer, switches to it. Magnetite switches folders without restarting. If an AI assistant is set up, copy its setup again from Settings > MCP afterwards, since the setup names the folder.
+
+Where the folder is gets saved outside it, in `data-folder.txt` in Magnetite's own settings folder (`~/Library/Application Support/Magnetite` on macOS, `%APPDATA%\Magnetite` on Windows, `~/.config/magnetite` on Linux). If the folder isn't there when Magnetite starts, for example on a drive that isn't connected, Magnetite says so, with **Try again**, **Find it…** for a folder you moved, and **Use another folder…**; it never makes a new, empty one in its place. Magnetite won't keep its folder in a temporary folder or inside an app.
+
+Magnetite 0.2 and earlier kept its files at the top of `~/Documents/Tempo`. The welcome finds that folder, and the one chosen in that version's Settings, and offers to move or copy it into the new layout. Only Magnetite's own files are moved: anything else in that folder stays where it is.
+
+Links between notes are stored only as text inside the notes. Magnetite builds its list of links and backlinks from the files when it starts and when they change, so a synced or backed-up `Notes database` folder has everything. When a note gets a new name from its first line, its old name is also remembered in `tasks.json`. Links in files Magnetite couldn't update still open the note.
 
 Each note version is an ordinary copy with the note's own extension, named by when that text was written, so you can open one in any editor. Magnetite keeps a version when you come back to a note after a break of five minutes or more, every ten minutes while you keep writing, before an edit that removes a lot of text, and before a restore. Saves in between keep nothing, so a long writing session adds a handful of versions rather than hundreds. Versions from the last two days are all kept; older ones thin out to one per hour, then per day after a month and per week after a year, and the oldest version is always kept.
 
@@ -155,6 +175,6 @@ To try a separate workspace, pass a data folder for that launch:
 cargo run --release --locked -- --data-dir "$HOME/Magnetite-demo"
 ```
 
-You can also set `MAGNETITE_DIR` or select a folder in Settings for future launches.
+`MAGNETITE_DIR` does the same for every launch. A folder given this way is set up like any other, and a folder from Magnetite 0.2 or earlier is reorganized in place. While one is in use, Settings can't move it.
 
 A subscribed calendar's address works like a password: anyone with it can read that calendar. Magnetite stores it in `calendar.json` (created readable only by your user account on macOS and Linux) and shows only its host name. Refreshing a subscription uses the system `curl` over HTTPS only. Magnetite never sends your own calendars anywhere.

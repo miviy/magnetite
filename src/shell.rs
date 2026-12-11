@@ -22,7 +22,7 @@ use crate::folder::transfer::{self, Copied, Failure, Mode, Phase, Plan, Progress
 use crate::folder::{self, Action, Chosen, Config, Request, Startup, Target};
 use crate::model::Settings;
 use crate::storage::{self, Storage};
-use crate::welcome::{self, Look, Wizard};
+use crate::welcome::{self, shown, Look, Wizard};
 
 /// Open the window on what `start` found.
 pub fn run(start: Startup, config: Option<Config>, desktop_launch: bool, options: impl FnOnce(bool) -> eframe::NativeOptions) -> eframe::Result {
@@ -30,21 +30,14 @@ pub fn run(start: Startup, config: Option<Config>, desktop_launch: bool, options
         Startup::Open(root, chosen) => match open_at_start(&root, chosen) {
             Ok((lock, converted)) => {
                 let integrated = !storage::peek_standard_title_bar(&root);
-                let note = converted.then(|| format!("Magnetite reorganized {} into its folder layout.", root.display()));
+                let note = converted.then(|| format!("Magnetite sorted {} into its folders.", shown(&root)));
                 (First::Open(root, chosen, lock), integrated, note)
             }
             // A launch from a terminal, or with --data-dir, says why there.
             Err(e) if !desktop_launch => return Err(eframe::Error::AppCreation(e.message.into())),
             Err(e) => (First::Problem(Problem::new(e.title, e.message, Some(root), chosen)), false, None),
         },
-        Startup::Missing(root) => {
-            let message = format!(
-                "It was at {}. If it's on a drive or in a synced folder that isn't connected, connect it and choose Try again. \
-                 If you moved it, choose Find it.",
-                root.display()
-            );
-            (First::Problem(Problem::new("Magnetite can't find its folder", message, Some(root), Chosen::Saved)), false, None)
-        }
+        Startup::Missing(root) => (First::Problem(Problem::missing(root)), false, None),
         Startup::FirstRun => (First::Welcome, false, None),
         Startup::Unreadable(e) => (First::Problem(Problem::new("Magnetite can't start", e, None, Chosen::Saved)), false, None),
     };
@@ -164,6 +157,16 @@ impl Problem {
     fn new(title: impl Into<String>, message: String, folder: Option<PathBuf>, chosen: Chosen) -> Self {
         Self { title: title.into(), message, folder, chosen, finding: None, error: None }
     }
+
+    /// The saved folder isn't there.
+    fn missing(root: PathBuf) -> Self {
+        let message = format!(
+            "It was at {}. If it's on a drive or in a synced folder that isn't connected, connect it and choose Try again. \
+             If you moved it, choose Find it.",
+            root.display()
+        );
+        Self::new("Magnetite can't find its folder", message, Some(root), Chosen::Saved)
+    }
 }
 
 /// Copying, moving or setting up a folder on a helper thread.
@@ -269,7 +272,7 @@ enum Next {
     Change(Request),
     /// Open a folder (Try again, or Find it).
     Open(PathBuf, Chosen),
-    /// Show the welcome (Set up a new folder).
+    /// Show the welcome (Use another folder).
     Welcome,
 }
 
@@ -295,6 +298,7 @@ impl Shell {
                 let carry = matches!(request.action, Action::Fresh).then(|| running.app.settings().clone());
                 self.start(ctx, request, Some(running), None, carry);
             }
+            Next::Open(root, Chosen::Saved) if !root.is_dir() => self.problem(Problem::missing(root)),
             Next::Open(root, chosen) => match open_at_start(&root, chosen) {
                 Ok((lock, converted)) => {
                     if chosen == Chosen::Saved {
@@ -307,7 +311,7 @@ impl Shell {
                     let mut app = MagnetiteApp::new(ctx, root.clone(), self.integrated, chosen);
                     app.sync_assistants(ctx);
                     if converted {
-                        app.toast(true, format!("Magnetite reorganized {} into its folder layout.", root.display()));
+                        app.toast(true, format!("Magnetite sorted {} into its folders.", shown(&root)));
                     }
                     self.stage = Stage::Running(Box::new(Running { app, lock: Some(lock), folder: root }));
                 }
@@ -411,13 +415,13 @@ impl Shell {
             let Some(cleanup) = self.cleanup.take() else { return };
             if let Stage::Running(running) = &mut self.stage {
                 let text = if kept.is_empty() {
-                    format!("Moved everything to {}.", cleanup.new.display())
+                    format!("Moved everything from {} to {}.", shown(&cleanup.old), shown(&cleanup.new))
                 } else {
                     format!(
-                        "Moved to {}. {} changed during the move and stayed in {}.",
-                        cleanup.new.display(),
-                        if kept.len() == 1 { "1 item".to_owned() } else { format!("{} items", kept.len()) },
-                        cleanup.old.display()
+                        "Moved to {}. {} changed during the move, so the old copy stayed in {}.",
+                        shown(&cleanup.new),
+                        if kept.len() == 1 { "1 file".to_owned() } else { format!("{} files", kept.len()) },
+                        shown(&cleanup.old)
                     )
                 };
                 running.app.toast(kept.is_empty(), text);
@@ -463,19 +467,22 @@ impl Shell {
                     _ => None,
                 };
                 match (mode, copied) {
+                    // Says so once the originals are gone.
                     (Some((source, Mode::Move)), Some(copied)) if !copied.renamed => {
                         let lock = old_lock.take().or(working.source_lock.take());
                         self.cleanup = Some(start_cleanup(ctx, copied, lock, source, to.clone()));
-                        running.app.toast(true, format!("Copied everything to {}. Removing the old folder\u{2026}", to.display()));
                     }
-                    (Some((_, Mode::Move)), _) => running.app.toast(true, format!("Moved to {}.", to.display())),
+                    (Some((source, Mode::Move)), _) => {
+                        running.app.toast(true, format!("Moved everything from {} to {}.", shown(source.path()), shown(&to)));
+                    }
                     (Some((source, Mode::Copy)), _) => running.app.toast(
                         true,
-                        format!("Copied to {}. The old folder at {} stays as it was.", to.display(), source.path().display()),
+                        format!("Copied everything to {}. {} stays as it was.", shown(&to), shown(source.path())),
                     ),
-                    (None, _) => running.app.toast(true, format!("Magnetite now uses {}.", to.display())),
+                    (None, _) => running.app.toast(true, format!("Magnetite now uses {}.", shown(&to))),
                 }
-                if working.from.is_some() && running.app.settings().mcp.enabled {
+                // An assistant set up before names the folder Magnetite used then.
+                if running.app.settings().mcp.enabled {
                     running.app.note("The folder changed: copy the new setup for your AI assistant from Settings > MCP.".to_owned());
                 }
                 // The old app goes without saving: it saved before the copy.
@@ -636,7 +643,7 @@ fn problem_screen(ui: &mut egui::Ui, problem: &mut Problem) -> Option<Next> {
                 Err(e) => problem.error = Some(format!("Couldn't look in {}: {e}", path.display())),
             },
             Ok(None) => {}
-            Err(e) => problem.error = Some(e),
+            Err(e) => problem.error = Some(format!("{e} Choose Use another folder\u{2026} to type where it is.")),
         }
     }
     card(ui, 520.0, |ui| {
@@ -660,7 +667,7 @@ fn problem_screen(ui: &mut egui::Ui, problem: &mut Problem) -> Option<Next> {
                 if ui.add_enabled(!finding, egui::Button::new(label)).on_hover_text("Choose where your Magnetite folder is now").clicked() {
                     problem.finding = Some(crate::feeds::start_pick(ui.ctx().clone(), crate::feeds::PickKind::Folder));
                 }
-                if ui.button("Set up a new folder\u{2026}").clicked() {
+                if ui.button("Use another folder\u{2026}").on_hover_text("Set up a new Magnetite folder, or use one that is somewhere else").clicked() {
                     next = Some(Next::Welcome);
                 }
             }

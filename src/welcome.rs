@@ -145,7 +145,8 @@ impl FolderStep {
             (Ok(Target::New(_)), true) if self.start_empty => "Start the new folder",
             (Ok(Target::New(_)), true) if self.mode == Mode::Copy => "Copy",
             (Ok(Target::New(_)), true) => "Move",
-            _ => "Switch",
+            (Ok(_), _) => "Switch",
+            (Err(_), _) => "Move",
         }
     }
 
@@ -167,7 +168,7 @@ impl FolderStep {
                 self.pick_error = None;
             }
             Ok(None) => {}
-            Err(e) => self.pick_error = Some(e),
+            Err(e) => self.pick_error = Some(format!("{e} Type the folder's full path instead.")),
         }
     }
 
@@ -526,7 +527,13 @@ impl Wizard {
         if self.again.is_some() {
             ui.heading("Set up Magnetite again");
             ui.add_space(6.0);
-            ui.label("Go through the setup again: where your Magnetite folder is, how Magnetite looks, and which sections it shows. Nothing changes until you choose Done.");
+            ui.add(
+                egui::Label::new(
+                    "Go through the setup again: where your Magnetite folder is, how Magnetite looks, and which sections it shows. \
+                     You see each change as you make it; Cancel puts everything back.",
+                )
+                .wrap(),
+            );
             return;
         }
         ui.heading("Welcome to Magnetite");
@@ -848,7 +855,11 @@ pub fn show(ctx: &egui::Context, st: &mut AppState) {
         let mut outcome = None;
         egui::Modal::new(egui::Id::new("welcome_again")).show(ctx, |ui| {
             ui.set_width(560.0_f32.min(ctx.content_rect().width() - 60.0));
-            egui::ScrollArea::vertical().max_height(height).auto_shrink([false, true]).show(ui, |ui| wizard.content(ui));
+            // As tall on every step, so the buttons stay put.
+            egui::ScrollArea::vertical().max_height(height).auto_shrink([false, true]).show(ui, |ui| {
+                ui.set_min_height(420.0_f32.min(height));
+                wizard.content(ui);
+            });
             ui.add_space(12.0);
             outcome = wizard.nav(ui);
         });
