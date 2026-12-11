@@ -54,9 +54,36 @@ pub fn friendly_date(d: NaiveDate, today: NaiveDate) -> String {
     }
 }
 
+thread_local! {
+    /// Settings > General > Clock, for the window's thread: `theme::apply`
+    /// sets it. Per thread, so tests that draw in parallel don't share it.
+    static CLOCK_24H: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Show times on a 24-hour clock (15:30) or a 12-hour one (3:30pm).
+pub fn set_clock_24h(on: bool) {
+    CLOCK_24H.with(|c| c.set(on));
+}
+
+pub fn clock_24h() -> bool {
+    CLOCK_24H.with(std::cell::Cell::get)
+}
+
+/// A time as the window shows it: "3pm" and "3:30pm", or "15:00" and "15:30".
 pub fn friendly_time(t: NaiveTime) -> String {
     use chrono::Timelike;
-    if t.minute() == 0 { t.format("%-I%P").to_string() } else { t.format("%-I:%M%P").to_string() }
+    if clock_24h() {
+        t.format("%H:%M").to_string()
+    } else if t.minute() == 0 {
+        t.format("%-I%P").to_string()
+    } else {
+        t.format("%-I:%M%P").to_string()
+    }
+}
+
+/// A time as typed into a note by the Time tool: "3:30 PM" or "15:30".
+pub fn written_time(t: NaiveTime) -> String {
+    if clock_24h() { t.format("%H:%M").to_string() } else { t.format("%-I:%M %p").to_string() }
 }
 
 /// Due label and colour for a task row, or `None` when it has no due date.
