@@ -303,7 +303,8 @@ pub fn run_in_app(st: &mut AppState, tool: &str, args: &Value) -> Outcome {
     // What a deletion would take away, for its Undo.
     let task_before = (tool == "tasks" && action(args) == "delete").then(|| id(args).and_then(|id| st.store.task(id).cloned())).flatten();
     let event_before = (tool == "calendar" && action(args) == "delete").then(|| id(args).and_then(|id| st.events.event(id).cloned())).flatten();
-    let (mut outcome, touched) = if manage::handles(tool, args) {
+    let manage = manage::handles(tool, args);
+    let (mut outcome, touched) = if manage {
         // Renaming, moving and trashing go the sidebar's way, on the live state.
         (manage::call(st, args), Vec::new())
     } else {
@@ -318,6 +319,21 @@ pub fn run_in_app(st: &mut AppState, tool: &str, args: &Value) -> Outcome {
         let outcome = tools::call(&mut cx, tool, args);
         (outcome, cx.touched)
     };
+    // A move can retitle the open note's heading, or change links in it
+    // that couldn't change on disk: saved before the answer, so the next
+    // read sees them. What saving said ends the answer.
+    let mut unsaved = false;
+    if manage && writes && outcome.is_ok() && st.open_note.as_ref().is_some_and(|n| n.is_dirty()) {
+        st.toast_log = Some(Vec::new());
+        unsaved = !st.flush_note();
+        let said = st.toast_log.take().unwrap_or_default();
+        if let Ok(text) = outcome.as_mut() {
+            for line in said {
+                text.push('\n');
+                text.push_str(&line);
+            }
+        }
+    }
     if let Some((rel, before)) = target.filter(|(rel, _)| touched.contains(rel)) {
         keep_auto_name(st, &rel, before);
     }
@@ -355,7 +371,15 @@ pub fn run_in_app(st: &mut AppState, tool: &str, args: &Value) -> Outcome {
         let shown = crate::widgets::ellipsize(&first, 80);
         st.assistant_toast(format!("Assistant: {shown}"), deleted_task, deleted_event);
     }
-    outcome
+    // The change is made, saved and shown above like any other, but the
+    // open note's part of it isn't on disk. So the answer is an error, and
+    // it says the change is made, so the assistant doesn't repeat it.
+    match outcome {
+        Ok(text) if unsaved => Err(format!(
+            "{text}\nThis is done, so don't repeat it, but the note open in Magnetite changed with it and isn't saved yet; Magnetite keeps trying."
+        )),
+        other => other,
+    }
 }
 
 /// A note named after its first line keeps that naming after an assistant
@@ -911,6 +935,49 @@ mod tests {
         // An assistant's call saves the open note first, so it already has that name.
         let r = run_in_app(&mut st, "notes", &json!({"action": "move", "path": "Final", "to": "B/Done"})).unwrap();
         assert!(r.starts_with("Moved B/Final.md to B/Done.md"), "{r}");
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_move_whose_open_note_cant_be_saved_is_an_error_that_says_it_is_done() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = tmpdir("window-open-unsaved");
+        let mut st = AppState::new(Storage::new(root.clone()));
+        st.settings.mcp = access::everything();
+        let md = crate::notes::format::Format::Markdown;
+        st.notes.create_note("", "A", md, "alpha\n").unwrap();
+        st.notes.create_dir("", "Locked").unwrap();
+        let open = st.notes.create_note("Locked", "C", md, "See [[A]]\n").unwrap();
+        assert!(st.open_note(&open));
+        let inbox = st.store.inbox_id();
+        let task = st.store.add_task(inbox, "Read A");
+        st.store.task_mut(task).unwrap().note = Some("A.md".into());
+        st.save_tasks().unwrap();
+        // The open note's folder can't be written: its link follows the move
+        // in the window, but neither on disk nor in a save after it.
+        let locked = root.join("notes/Locked");
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o555)).unwrap();
+        if fs::write(locked.join("probe"), "").is_ok() {
+            // Permissions are not enforced (e.g. running as root): nothing to test.
+            fs::set_permissions(&locked, fs::Permissions::from_mode(0o755)).unwrap();
+            fs::remove_dir_all(root).unwrap();
+            return;
+        }
+        let r = run_in_app(&mut st, "notes", &json!({"action": "move", "path": "A", "to": "Z"}));
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o755)).unwrap();
+        let text = r.expect_err("the open note isn't saved: an error");
+        assert!(text.starts_with("Moved A.md to Z.md"), "{text}");
+        assert!(text.contains("Could not save note") && text.contains("This is done, so don't repeat it"), "{text}");
+        // The move is made, and saved and shown as any other.
+        assert!(root.join("notes/Z.md").is_file() && !root.join("notes/A.md").exists());
+        let tasks = fs::read_to_string(Storage::new(root.clone()).tasks_path()).unwrap();
+        assert!(tasks.contains("Z.md") && !tasks.contains("\"A.md\""), "{tasks}");
+        assert!(st.toasts.iter().any(|t| t.text == "Assistant: Moved A.md to Z.md"));
+        // The open note keeps the followed link, and saves it once it can.
+        assert!(st.open_note.as_ref().is_some_and(|n| n.is_dirty() && n.text == "See [[Z]]\n"));
+        assert!(st.flush_note());
+        assert_eq!(fs::read_to_string(locked.join("C.md")).unwrap(), "See [[Z]]\n");
         fs::remove_dir_all(root).unwrap();
     }
 

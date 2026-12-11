@@ -37,14 +37,6 @@ pub fn call(st: &mut AppState, args: &Value) -> Outcome {
         "delete" => delete(st, &a),
         _ => links(st, &a),
     };
-    // Links rewritten in the open note, or its renamed heading, are on disk
-    // before the answer, so the next read sees them.
-    let outcome = match outcome {
-        Ok(text) if st.open_note.as_ref().is_some_and(|n| n.is_dirty()) && !st.flush_note() => {
-            Ok(format!("{text}\nThe note open in Magnetite has changes from this that aren't saved yet; Magnetite keeps trying."))
-        }
-        other => other,
-    };
     st.report_history_warning();
     let said = st.toast_log.take().unwrap_or_default();
     let with_said = |mut text: String| {
