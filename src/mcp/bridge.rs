@@ -859,6 +859,22 @@ mod tests {
         // Too deep is refused before any of it is built.
         let deep = format!("{}Final", "a/".repeat(50_000));
         assert!(call(&mut st, json!({"action": "move", "path": "Index", "to": deep})).unwrap_err().contains("nested too deeply"));
+        // A folder made for the move doesn't take over a link to another folder.
+        st.notes.create_file("Topics", "Intro", "md", "x").unwrap();
+        st.notes.create_file("Lab", "Index", "md", "See [[Topics/]].\n").unwrap();
+        st.notes.create_file("", "Loose", "md", "x").unwrap();
+        let leads_to = |st: &AppState| {
+            let text = fs::read_to_string(root.join("notes/Lab/Index.md")).unwrap();
+            let mut dest = String::new();
+            crate::notes::markdown::for_each_link(&text, |l| dest = l.dest.to_owned());
+            let names = crate::notes::links::Names::new(&st.notes.entries, &st.store.note_aliases);
+            names.folder(&crate::notes::links::parse_link(&dest), "Lab/Index.md").cloned()
+        };
+        st.notes.scan();
+        assert_eq!(leads_to(&st).as_deref(), Some("Topics"));
+        call(&mut st, json!({"action": "move", "path": "Loose", "to": "Lab/Topics/Loose"})).unwrap();
+        assert!(root.join("notes/Lab/Topics/Loose.md").is_file());
+        assert_eq!(leads_to(&st).as_deref(), Some("Topics"), "{}", fs::read_to_string(root.join("notes/Lab/Index.md")).unwrap());
         // A list cut short says so, rather than giving its length as the count.
         let many: String = (0..=100).map(|i| format!("[[Missing {i}]]\n")).collect();
         st.notes.create_file("", "Many", "md", &many).unwrap();

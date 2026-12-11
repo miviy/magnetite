@@ -55,6 +55,16 @@ pub(crate) fn rename_item(st: &mut AppState, rel: &str, name: &str) -> Result<St
     Ok(new_rel)
 }
 
+/// Make the folder `name` in `parent` ("" = the top level). A folder link
+/// that the new folder would take over keeps leading where it did. Returns
+/// the new folder's path.
+pub(crate) fn make_folder(st: &mut AppState, parent: &str, name: &str) -> Result<String, OpError> {
+    links_before(st);
+    let rel = st.notes.create_dir(parent, name).map_err(|e| OpError::Failed(e.to_string()))?;
+    links_after(st, &[], std::slice::from_ref(&rel));
+    Ok(rel)
+}
+
 /// Move the note or folder at `rel` into the folder `dest` ("" = the top
 /// level), which must exist. Links follow. Returns the new path (with any
 /// automatic name the open note took on the way).

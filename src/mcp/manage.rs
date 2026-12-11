@@ -169,7 +169,8 @@ fn move_item(st: &mut AppState, a: &Args) -> Outcome {
         return Err(format!("Something named {} is already there; pick another name", at(&dest, &current)));
     }
     for (parent, name, path) in missing {
-        let made = st.notes.create_dir(&parent, &name).map_err(|e| format!("Couldn't make the folder {name}: {e}"))?;
+        // As the sidebar makes one: folder links it would take over keep their place.
+        let made = notes_ui::make_folder(st, &parent, &name).map_err(|e| format!("Couldn't make the folder {name}: {}", e.message()))?;
         if made != path {
             // Another name than planned (something took it meanwhile): leave nothing behind.
             if let Ok(abs) = st.notes.abs(&made) {

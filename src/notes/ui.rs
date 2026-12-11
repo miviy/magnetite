@@ -60,7 +60,7 @@ use crate::state::{AppState, Confirm, ConfirmAction};
 mod linking;
 pub(crate) use linking::{linked_into, links_after, links_before};
 mod manage;
-pub(crate) use manage::{move_into, name_of, note_links, rename_item, send_to_trash, OpError};
+pub(crate) use manage::{make_folder, move_into, name_of, note_links, rename_item, send_to_trash, OpError};
 use crate::theme::{self, Palette};
 
 mod history;
@@ -2443,15 +2443,12 @@ fn commit_new_folder(st: &mut AppState) {
     if name.is_empty() {
         return;
     }
-    links_before(st);
-    match st.notes.create_dir(&nf.parent, name) {
+    match make_folder(st, &nf.parent, name) {
         Ok(rel) => {
-            // A folder link that named another folder keeps leading there.
-            links_after(st, &[], std::slice::from_ref(&rel));
             reveal_folder(&mut st.notes_ui, &rel);
             st.notes_ui.scroll_to = Some(rel);
         }
-        Err(e) => st.toast_err(format!("Could not create folder: {e}")),
+        Err(e) => st.toast_err(format!("Could not create folder: {}", e.message())),
     }
 }
 
