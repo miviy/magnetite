@@ -67,6 +67,9 @@ impl Look {
 pub struct FolderChange {
     pub request: Request,
     pub look: Option<Look>,
+    /// The welcome it came from, to go back to (choices and all) if the
+    /// change doesn't happen.
+    pub wizard: Option<Box<Wizard>>,
 }
 
 /// How the welcome ended.
@@ -80,6 +83,15 @@ pub enum Outcome {
 // Choosing the folder
 // ---------------------------------------------------------------------------
 
+/// What the folder step looks at.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Checking {
+    /// A Magnetite folder chosen as it is.
+    Folder(PathBuf),
+    /// A place and a name.
+    Typed(PathBuf, String),
+}
+
 /// Where the Magnetite folder goes and what comes into it: the welcome's
 /// folder step, and the dialog that moves or changes the folder.
 pub struct FolderStep {
@@ -88,6 +100,9 @@ pub struct FolderStep {
     /// The folder chosen with Choose…, exactly, while `location` still
     /// shows it: shown text can't hold every name (a trailing space, say).
     picked: Option<(String, PathBuf)>,
+    /// A Magnetite folder chosen with Choose…, exactly, while `location`
+    /// and `name` still show it.
+    picked_folder: Option<(String, String, PathBuf)>,
     name: String,
     /// The folder in use, when changing it.
     current: Option<PathBuf>,
@@ -98,8 +113,8 @@ pub struct FolderStep {
     mode: Mode,
     /// Changing to a new folder: start it empty, leaving the data where it is.
     start_empty: bool,
-    /// `folder::check` of the location and name as they were typed, and when.
-    checked: Option<(String, String, Result<Target, String>, std::time::Instant)>,
+    /// `folder::check` of what `checking` gave, and when.
+    checked: Option<(Checking, Result<Target, String>, std::time::Instant)>,
     picking: Option<Receiver<Picked>>,
     pick_error: Option<String>,
 }
@@ -121,7 +136,20 @@ impl FolderStep {
     }
 
     fn new(location: String, name: String, current: Option<PathBuf>, found: Vec<Found>, bring: Option<usize>) -> Self {
-        Self { location, picked: None, name, current, found, bring, mode: Mode::Move, start_empty: false, checked: None, picking: None, pick_error: None }
+        Self {
+            location,
+            picked: None,
+            picked_folder: None,
+            name,
+            current,
+            found,
+            bring,
+            mode: Mode::Move,
+            start_empty: false,
+            checked: None,
+            picking: None,
+            pick_error: None,
+        }
     }
 
     /// The place as chosen, or as typed.
@@ -136,19 +164,36 @@ impl FolderStep {
     /// and, while it can't be used, every few seconds the window is drawn
     /// (a drive connected meanwhile, say).
     fn status(&mut self) -> Result<Target, String> {
-        let stale = self.checked.as_ref().is_none_or(|(l, n, r, at)| {
-            *l != self.location || *n != self.name || (r.is_err() && at.elapsed() > std::time::Duration::from_secs(2))
+        let checking = self.checking();
+        let stale = self.checked.as_ref().is_none_or(|(c, r, at)| {
+            *c != checking || (r.is_err() && at.elapsed() > std::time::Duration::from_secs(2))
         });
         if stale {
-            let result = folder::check(&self.place(), &self.name, self.current.as_deref());
-            self.checked = Some((self.location.clone(), self.name.clone(), result, std::time::Instant::now()));
+            let result = self.target();
+            self.checked = Some((checking, result, std::time::Instant::now()));
         }
-        self.checked.as_ref().map_or_else(|| Err(String::new()), |(_, _, r, _)| r.clone())
+        self.checked.as_ref().map_or_else(|| Err(String::new()), |(_, r, _)| r.clone())
+    }
+
+    /// What is checked: a Magnetite folder chosen as it is, or the place and
+    /// name as typed (or chosen).
+    fn checking(&self) -> Checking {
+        match &self.picked_folder {
+            Some((location, name, path)) if *location == self.location && *name == self.name => Checking::Folder(path.clone()),
+            _ => Checking::Typed(self.place(), self.name.clone()),
+        }
+    }
+
+    fn target(&self) -> Result<Target, String> {
+        match self.checking() {
+            Checking::Folder(path) => folder::check_folder(&path, self.current.as_deref()),
+            Checking::Typed(place, name) => folder::check(&place, &name, self.current.as_deref()),
+        }
     }
 
     /// What to do, looking at the folder once more.
     pub fn request(&self) -> Result<Request, String> {
-        let target = folder::check(&self.place(), &self.name, self.current.as_deref())?;
+        let target = self.target()?;
         let action = match (&target, &self.current) {
             (Target::New(_), Some(current)) if !self.start_empty => Action::Bring(Source::Folder(current.clone()), self.mode),
             (Target::New(_), Some(_)) => Action::Fresh,
@@ -198,10 +243,13 @@ impl FolderStep {
                 // A Magnetite folder (or one from before) picked itself is
                 // the folder, not the place for a new one.
                 let is_one = matches!(folder::kind(&path), Ok(folder::Kind::Magnetite | folder::Kind::Older));
+                self.picked_folder = None;
                 let place = match (is_one, path.parent(), path.file_name()) {
                     (true, Some(parent), Some(name)) => {
                         self.name = name.to_string_lossy().into_owned();
-                        parent.to_path_buf()
+                        let place = parent.to_path_buf();
+                        self.picked_folder = Some((shown(&place), self.name.clone(), path.clone()));
+                        place
                     }
                     _ => path,
                 };
@@ -984,7 +1032,7 @@ pub fn show(ctx: &egui::Context, st: &mut AppState) {
                 if let Some(before) = wizard.before_look() {
                     before.apply(&mut st.settings);
                 }
-                st.folder_request = Some(FolderChange { request, look: Some(*look) });
+                st.folder_request = Some(FolderChange { request, look: Some(*look), wizard: Some(wizard) });
             }
             Some(Outcome::Finish { look, request: None }) => {
                 look.apply(&mut st.settings);
@@ -1019,7 +1067,7 @@ pub fn show(ctx: &egui::Context, st: &mut AppState) {
                     if ui.add_enabled(ok, button).clicked() {
                         match dialog.step.confirm() {
                             Ok(request) => {
-                                st.folder_request = Some(FolderChange { request, look: None });
+                                st.folder_request = Some(FolderChange { request, look: None, wizard: None });
                                 close = true;
                             }
                             Err(e) => dialog.error = Some(e),
@@ -1104,6 +1152,39 @@ mod tests {
         // What was shown, unchanged, goes ahead as shown.
         wizard.shown = Some((switch.clone(), Some(10)));
         assert!(matches!(wizard.finish(switch, 11), Some(Outcome::Finish { request: Some(Request { action: Action::Use, .. }), .. })));
+    }
+
+    // Unix: a folder name can end with a space there.
+    #[cfg(unix)]
+    #[test]
+    fn a_chosen_magnetite_folder_is_used_by_its_exact_name() {
+        let place = Path::new(env!("CARGO_MANIFEST_DIR")).join("target").join("welcome-tests").join(format!("exact-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&place);
+        std::fs::create_dir_all(&place).unwrap();
+        let place = std::fs::canonicalize(&place).unwrap();
+        if folder::is_temporary(&place) {
+            let _ = std::fs::remove_dir_all(&place);
+            return;
+        }
+        let (plain, spaced) = (place.join("Work"), place.join("Work "));
+        folder::init(&plain).unwrap();
+        folder::init(&spaced).unwrap();
+        let mut step = FolderStep::first_run(Vec::new());
+        // Typed: the name rules apply, and the space goes.
+        step.location = shown(&place);
+        step.name = "Work".into();
+        assert_eq!(step.status(), Ok(Target::Existing(plain.clone())));
+        // Chosen: that exact folder, though the text shown is the same.
+        let (tx, rx) = std::sync::mpsc::channel();
+        tx.send(Ok(Some(spaced.clone()))).unwrap();
+        step.picking = Some(rx);
+        step.take_pick();
+        assert_eq!(step.status(), Ok(Target::Existing(spaced.clone())), "looked at again for the folder chosen");
+        assert!(matches!(step.request(), Ok(Request { target: Target::Existing(p), .. }) if p == spaced));
+        // Its name edited: typed again.
+        step.name = "Work 2".into();
+        assert!(matches!(step.status(), Ok(Target::New(_))));
+        std::fs::remove_dir_all(&place).unwrap();
     }
 
     #[test]

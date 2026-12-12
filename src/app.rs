@@ -142,7 +142,7 @@ impl MagnetiteApp {
         }
         // Copied, but not in the note yet: they go in when the note shows.
         if crate::notes::editor::has_pending_images(&self.st.editor) {
-            return Err("A picture is waiting to go into the open note. Go back to the note, then try again.".into());
+            return Err("A picture is waiting to go into the open note. Go back to the note (for a plain text note, with Markdown in plain text on in Settings), then try again.".into());
         }
         if self.st.updater.busy() {
             return Err("Magnetite is checking for or downloading an update. Try again once it's done.".into());
@@ -156,18 +156,23 @@ impl MagnetiteApp {
         Ok(())
     }
 
-    /// The look the welcome chose, for this folder after all (the change of
-    /// folder it came with didn't happen).
-    pub fn apply_look(&mut self, look: &crate::welcome::Look) {
-        look.apply(&mut self.st.settings);
-        self.st.settings_dirty = true;
+    /// The folder didn't change, and nothing here did: say why. A change
+    /// from the welcome goes back to it, with what was chosen there.
+    pub fn refuse(&mut self, why: String, welcome: Option<Box<crate::welcome::Wizard>>) {
+        match welcome {
+            Some(mut wizard) => {
+                wizard.fail(why);
+                self.st.welcome = Some(wizard);
+            }
+            None => self.st.toast_err(why),
+        }
     }
 
-    /// Back to work after `leave`, when the folder didn't change: say why.
-    pub fn resume(&mut self, ctx: &egui::Context, why: String) {
+    /// Back to work after `leave`, when the folder didn't change (`refuse`).
+    pub fn resume(&mut self, ctx: &egui::Context, why: String, welcome: Option<Box<crate::welcome::Wizard>>) {
         self.applied_mcp = None;
         self.sync_assistants(ctx);
-        self.st.toast_err(why);
+        self.refuse(why, welcome);
     }
 
     /// Take calls from `magnetite mcp` while this window owns the data

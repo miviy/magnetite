@@ -827,3 +827,138 @@ fn a_link_chosen_as_the_folder_stands_for_the_folder_it_leads_to() {
     assert!(check(&place, "Broken", None).unwrap_err().contains("isn't there"));
     fs::remove_dir_all(place).unwrap();
 }
+
+// ---------------------------------------------------------------------------
+// Found in the second review
+// ---------------------------------------------------------------------------
+
+#[test]
+fn a_move_never_replaces_the_note_of_another_window_s_move() {
+    let Some(place) = lasting("note-other") else { return };
+    let config = Config::at(place.join("config"));
+    let note = place.join("config").join("data-folder-moving.txt");
+    let (a, b) = (place.join("A"), place.join("B"));
+    fs::create_dir(&a).unwrap();
+    fs::create_dir(&b).unwrap();
+    config.save(&b).unwrap();
+    // The window on B is moving it, and holds it.
+    let held = storage::lock_data_dir(&b).unwrap();
+    config.begin_move(&b, &place.join("B2")).unwrap();
+    // The window on A may not replace that note.
+    assert_eq!(config.begin_move(&a, &place.join("A2")).unwrap_err().kind(), io::ErrorKind::WouldBlock);
+    assert_eq!(read_paths(&note).unwrap(), [b.clone(), place.join("B2")]);
+    // B's window let go without moving: that note is out of date now.
+    drop(held);
+    config.begin_move(&a, &place.join("A2")).unwrap();
+    assert_eq!(read_paths(&note).unwrap(), [a.clone(), place.join("A2")]);
+
+    // The saved folder can't be read for now: the note may be all that
+    // says where the folder went, so it stays.
+    config.save(&a).unwrap();
+    let location = place.join("config").join("data-folder.txt");
+    fs::remove_file(&location).unwrap();
+    fs::create_dir(&location).unwrap();
+    config.recover_move();
+    assert!(note.exists());
+    fs::remove_dir(&location).unwrap();
+    config.save(&a).unwrap();
+    config.recover_move();
+    assert!(!note.exists(), "readable again, and A was never moved");
+    fs::remove_dir_all(place).unwrap();
+}
+
+#[test]
+fn a_reorganization_goes_only_into_real_folders_and_finishes_what_it_began() {
+    // A layout folder that is a link would take files out of the folder.
+    #[cfg(unix)]
+    {
+        let root = tmp("convert-link");
+        let elsewhere = tmp("convert-link-elsewhere");
+        older_folder(&root);
+        std::os::unix::fs::symlink(&elsewhere, root.join("Settings")).unwrap();
+        let e = convert_in_place(&root).unwrap_err();
+        assert!(e.to_string().contains("link"), "{e}");
+        assert_eq!(read(&root.join("settings.json")), r#"{"theme": "Light"}"#);
+        assert!(names(&elsewhere).is_empty());
+        assert!(root.join("notes").is_dir(), "nothing moved");
+        fs::remove_dir_all(root).unwrap();
+        fs::remove_dir_all(elsewhere).unwrap();
+    }
+
+    // Stopped after the notes went, with only an export left to move.
+    let root = tmp("convert-mark");
+    write(&root.join("notes/A.md"), "a");
+    write(&root.join("export-2026-12-01.md"), "# Tasks\n");
+    write(&root.join(CONVERTING), "");
+    fs::rename(root.join("notes"), root.join(NOTES_DIR)).unwrap();
+    assert_eq!(kind(&root).unwrap(), Kind::Older, "still a folder from before");
+    convert_in_place(&root).unwrap();
+    assert_eq!(read(&root.join("Exports/export-2026-12-01.md")), "# Tasks\n");
+    assert!(!root.join(CONVERTING).exists());
+    assert_eq!(kind(&root).unwrap(), Kind::Magnetite);
+    fs::remove_dir_all(root).unwrap();
+
+    // Calendars were only ever exported into the exports folder: one at the
+    // top is someone else's.
+    let root = tmp("convert-ics");
+    older_folder(&root);
+    write(&root.join("Travel 2026-12-01.ics"), "BEGIN:VCALENDAR\n");
+    convert_in_place(&root).unwrap();
+    assert_laid_out(&root);
+    assert_eq!(read(&root.join("Travel 2026-12-01.ics")), "BEGIN:VCALENDAR\n");
+    assert!(!root.join("Exports/Travel 2026-12-01.ics").exists());
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn stop_and_putting_the_copy_in_place_never_both_win() {
+    let progress = Progress::default();
+    assert!(progress.stop());
+    assert!(!progress.commit(), "a stop asked for first wins");
+    let progress = Progress::default();
+    assert!(progress.commit());
+    assert!(!progress.stop(), "too late once the copy is going in");
+    assert!(!progress.stopping() && !progress.can_stop());
+
+    // An empty folder chosen for the copy stays if the copy stops.
+    let root = tmp("stop-empty");
+    let (from, to) = (root.join("Magnetite"), root.join("Chosen"));
+    magnetite_folder(&from);
+    fs::create_dir(&to).unwrap();
+    let progress = Progress::default();
+    progress.stop();
+    let plan = Plan { source: Source::Folder(from.clone()), to: to.clone(), mode: Mode::Copy };
+    assert_eq!(transfer::copy(&plan, &progress).unwrap_err(), Failure::Stopped);
+    assert!(to.is_dir());
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn what_changes_or_arrives_in_the_old_folder_during_a_move_stays_and_is_named() {
+    let root = tmp("arrive");
+    let (from, to) = (root.join("Magnetite"), root.join("Elsewhere/Magnetite"));
+    magnetite_folder(&from);
+    fs::create_dir_all(root.join("Elsewhere")).unwrap();
+    let copied = transfer::copy(&Plan { source: Source::Folder(from.clone()), to, mode: Mode::Copy }, &Progress::default()).unwrap();
+    // New, right in the old folder (a sync app, say), and a file changed.
+    write(&from.join("Draft.md"), "new");
+    let settings = from.join("Settings/settings.json");
+    write(&settings, r#"{"changed": true}"#);
+    let kept = transfer::remove_originals(&copied, &Progress::default());
+    assert!(kept.contains(&from.join("Draft.md")), "{kept:?}");
+    assert!(kept.contains(&settings), "{kept:?}");
+    // The changed file is back at its own name; nothing is left set aside.
+    assert_eq!(read(&settings), r#"{"changed": true}"#);
+    let mut stack = vec![from.clone()];
+    while let Some(dir) = stack.pop() {
+        for entry in fs::read_dir(&dir).unwrap().flatten() {
+            assert!(!entry.file_name().to_string_lossy().contains(".magnetite-removing-"), "{}", entry.path().display());
+            if entry.file_type().unwrap().is_dir() {
+                stack.push(entry.path());
+            }
+        }
+    }
+    // The running window's own files aren't news.
+    assert!(!kept.iter().any(|k| k.ends_with(LOCK_FILE) || k.ends_with(crate::mcp::bridge::ENDPOINT_FILE)), "{kept:?}");
+    fs::remove_dir_all(root).unwrap();
+}

@@ -263,6 +263,11 @@ pub fn show(ctx: &egui::Context, st: &mut AppState) {
 
 /// Use the font file the chooser returned, once it has.
 fn take_font_pick(st: &mut AppState) {
+    // The welcome shows its own copy of the fonts: the result waits for it
+    // to close, so neither replaces the other.
+    if st.welcome.is_some() {
+        return;
+    }
     let Some(pick) = st.font_pick.as_ref() else { return };
     let Some(result) = pick.poll() else { return };
     let purpose = pick.purpose.clone();

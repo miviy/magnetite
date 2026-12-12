@@ -29,6 +29,9 @@ use crate::storage::{self, CALENDAR_DIR, EXPORTS_DIR, LOCK_FILE, NOTES_DIR, SETT
 pub const DEFAULT_NAME: &str = "Magnetite";
 /// Marks a folder as a Magnetite folder, with its layout's version.
 pub const MARKER: &str = ".magnetite-folder";
+/// In a folder from before while it is reorganized: until the marker is
+/// written, it is still a folder from before, whatever was moved already.
+const CONVERTING: &str = ".magnetite-converting";
 /// The layout this version writes and reads.
 const LAYOUT: u64 = 1;
 const MARKER_TEXT: &[u8] = b"{\"layout\":1}\n";
@@ -144,9 +147,20 @@ impl Config {
 
     /// Note a move about to happen, so that a crash part way leaves the
     /// saved folder naming whichever folder holds the data (`recover_move`).
+    ///
+    /// There is one note: while another window's move may still need its
+    /// note, this one is refused rather than replace it.
     pub fn begin_move(&self, from: &Path, to: &Path) -> io::Result<()> {
         let _held = self.hold_note()?;
-        write_paths(&self.dir.join(MOVING_FILE), &[from, to])
+        let note = self.dir.join(MOVING_FILE);
+        self.recover_held(&note);
+        match read_paths(&note)?.as_slice() {
+            [other, going] if other != from => Err(io::Error::new(
+                io::ErrorKind::WouldBlock,
+                format!("Magnetite is still moving {} to {}. Try again once that's done", other.display(), going.display()),
+            )),
+            _ => write_paths(&note, &[from, to]),
+        }
     }
 
     /// The move from `from` to `to` is over, done or not. A note of any
@@ -182,19 +196,33 @@ impl Config {
         }
         // From here to the end: a move begun or ended meanwhile waits.
         let Ok(_held) = self.hold_note() else { return };
-        let Ok(moving) = read_paths(&note) else { return };
+        self.recover_held(&note);
+    }
+
+    /// `recover_move`, with the note held.
+    fn recover_held(&self, note: &Path) {
+        let Ok(moving) = read_paths(note) else { return };
+        if moving.is_empty() {
+            return;
+        }
         let forget = || {
-            let _ = fs::remove_file(&note);
+            let _ = fs::remove_file(note);
         };
         let [from, to] = moving.as_slice() else {
-            // Gone meanwhile, or not a note this app writes.
+            // Not a note this app writes.
             forget();
             return;
         };
-        if self.saved().ok().flatten().as_deref() != Some(from.as_path()) {
+        match self.saved() {
+            Ok(saved) if saved.as_deref() == Some(from.as_path()) => {}
             // Another folder was saved since: the note is out of date.
-            forget();
-            return;
+            Ok(_) => {
+                forget();
+                return;
+            }
+            // Unreadable for now: the note may be all that says where the
+            // folder went.
+            Err(_) => return,
         }
         // Following links: a saved link to a folder that was renamed away
         // leads nowhere now.
@@ -393,7 +421,7 @@ pub fn kind(path: &Path) -> io::Result<Kind> {
         Err(e) if e.kind() == io::ErrorKind::NotFound => {}
         Err(e) => return Err(e),
     }
-    let (mut empty, mut older, mut locked, mut notes, mut current) = (true, false, false, false, false);
+    let (mut empty, mut older, mut locked, mut notes, mut current, mut converting) = (true, false, false, false, false, false);
     for entry in fs::read_dir(path)? {
         let entry = entry?;
         let name = entry.file_name();
@@ -403,6 +431,10 @@ pub fn kind(path: &Path) -> io::Result<Kind> {
         };
         if name == LOCK_FILE {
             locked = true;
+            continue;
+        }
+        if name == CONVERTING {
+            converting = true;
             continue;
         }
         if CLUTTER.contains(&name) {
@@ -424,8 +456,8 @@ pub fn kind(path: &Path) -> io::Result<Kind> {
         || path.join(TASKS_DIR).join(storage::TASKS_FILE).is_file()
         || path.join(SETTINGS_DIR).join(storage::SETTINGS_FILE).is_file();
     // Older files win over the layout's: a reorganization that stopped part
-    // way carries on.
-    Ok(if older || (notes && locked && !current) {
+    // way carries on (marked, in case only exports were left to move).
+    Ok(if older || (notes && locked && !current) || (converting && (notes || current)) {
         Kind::Older
     } else if current {
         Kind::Magnetite
@@ -504,14 +536,19 @@ fn data_folder(name: &str) -> Option<&'static str> {
     }
 }
 
-/// An export Magnetite wrote: tasks as `export-2026-12-01.md`, a calendar
-/// as `Name 2026-12-01.ics`. Other files in an exports folder aren't ours.
+/// A tasks export Magnetite wrote at the folder's top: `export-2026-12-01.md`.
+fn tasks_export(name: &str) -> bool {
+    name.strip_prefix("export-").and_then(|rest| rest.strip_suffix(".md")).is_some_and(dated)
+}
+
+/// An export Magnetite wrote into an exports folder: tasks as above, a
+/// calendar as `Name 2026-12-01.ics`. Other files there aren't ours.
 fn export_file(name: &str) -> bool {
-    let dated = |s: &str| chrono::NaiveDate::parse_from_str(s, "%Y-%m-%d").is_ok();
-    if let Some(date) = name.strip_prefix("export-").and_then(|rest| rest.strip_suffix(".md")) {
-        return dated(date);
-    }
-    name.strip_suffix(".ics").and_then(|rest| rest.rsplit_once(' ')).is_some_and(|(_, date)| dated(date))
+    tasks_export(name) || name.strip_suffix(".ics").and_then(|rest| rest.rsplit_once(' ')).is_some_and(|(_, date)| dated(date))
+}
+
+fn dated(s: &str) -> bool {
+    chrono::NaiveDate::parse_from_str(s, "%Y-%m-%d").is_ok()
 }
 
 /// What Magnetite 0.2 and earlier kept in `root`, and where each goes:
@@ -555,7 +592,7 @@ pub fn older_items(root: &Path) -> io::Result<Vec<OldItem>> {
             }
         } else if let Some(dir) = data_folder(name) {
             items.push(OldItem { from: path, to: Path::new(dir).join(name) });
-        } else if export_file(name) && entry.file_type()?.is_file() {
+        } else if tasks_export(name) && entry.file_type()?.is_file() {
             // An export Magnetite wrote is a file, never a link.
             items.push(OldItem { from: path, to: Path::new(EXPORTS_DIR).join(name) });
         }
@@ -605,7 +642,25 @@ fn same_entry(a: &Path, b: &Path) -> bool {
 /// every item in one place or the other and the next start carries on. The
 /// marker is written last.
 pub fn convert_in_place(root: &Path) -> io::Result<()> {
-    for item in older_items(root)? {
+    let items = older_items(root)?;
+    // Nothing goes through a link: a layout folder that is one would take
+    // the file out of the Magnetite folder.
+    for item in &items {
+        let mut at = root.to_path_buf();
+        let parents: Vec<_> = item.to.parent().map(|p| p.components().collect()).unwrap_or_default();
+        for part in parents {
+            at.push(part);
+            if fs::symlink_metadata(&at).is_ok_and(|m| m.file_type().is_symlink()) {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("{} is a link, and Magnetite won't move files through it. Put a folder there instead, then open Magnetite again", at.display()),
+                ));
+            }
+        }
+    }
+    let mark = root.join(CONVERTING);
+    storage::atomic_write(&mark, b"")?;
+    for item in items {
         let to = root.join(&item.to);
         // Already there: put there before a stop, or `exports/x` and
         // `Exports/x` are one name on this drive.
@@ -634,7 +689,9 @@ pub fn convert_in_place(root: &Path) -> io::Result<()> {
     if fs::symlink_metadata(root.join("exports")).is_ok_and(|m| m.is_dir()) && !same_entry(&root.join("exports"), &root.join(EXPORTS_DIR)) {
         let _ = fs::remove_dir(root.join("exports"));
     }
-    init(root)
+    init(root)?;
+    let _ = fs::remove_file(mark);
+    Ok(())
 }
 
 /// Data from Magnetite 0.2 and earlier, found when no folder is saved yet.
@@ -846,16 +903,37 @@ pub fn check(location: &Path, name: &str, current: Option<&Path>) -> Result<Targ
     if !place.is_dir() {
         return Err(format!("{} isn't a folder.", location.display()));
     }
-    let path = place.join(name);
-    // A link there stands for the folder it leads to: that folder is what
-    // is saved, moved and found again after a crash.
-    let path = match fs::symlink_metadata(&path) {
-        Ok(meta) if meta.file_type().is_symlink() => match fs::canonicalize(&path) {
-            Ok(real) => real,
-            Err(_) => return Err(format!("{} is a link to something that isn't there. Choose another name.", path.display())),
-        },
-        _ => path,
+    check_path(resolved(place.join(name))?, current)
+}
+
+/// A Magnetite folder (or one from before) chosen as it is, by its exact
+/// path: the name rules for a new folder don't apply to it.
+pub fn check_folder(path: &Path, current: Option<&Path>) -> Result<Target, String> {
+    let (Some(parent), Some(name)) = (path.parent(), path.file_name()) else {
+        return Err(format!("{} can't be used. Choose another folder.", path.display()));
     };
+    let parent = fs::canonicalize(parent).map_err(|e| format!("Couldn't open {}: {e}", parent.display()))?;
+    match check_path(resolved(parent.join(name))?, current)? {
+        Target::New(path) => Err(format!("{} isn't a Magnetite folder any more. Choose it again.", path.display())),
+        target => Ok(target),
+    }
+}
+
+/// A link stands for the folder it leads to: that folder is what is saved,
+/// moved and found again after a crash.
+fn resolved(path: PathBuf) -> Result<PathBuf, String> {
+    match fs::symlink_metadata(&path) {
+        Ok(meta) if meta.file_type().is_symlink() => match fs::canonicalize(&path) {
+            Ok(real) => Ok(real),
+            Err(_) => Err(format!("{} is a link to something that isn't there. Choose another name.", path.display())),
+        },
+        _ => Ok(path),
+    }
+}
+
+/// The checks of `check` for the folder's full path.
+fn check_path(path: PathBuf, current: Option<&Path>) -> Result<Target, String> {
+    let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
     if encode(&path).is_err() {
         return Err("That folder's path can't be saved. Choose another place.".into());
     }
