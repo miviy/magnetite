@@ -431,9 +431,9 @@ pub struct Wizard {
     /// The settings file the look started from (first run).
     look_from: Option<PathBuf>,
     /// The folder change the last step shows, and the pass that first drew
-    /// it: Done carries it out only once it has been on screen, and only if
-    /// it is still the same.
-    shown: Option<(Option<Result<Request, String>>, u64)>,
+    /// it (none yet: not on screen). Done carries it out only once it has
+    /// been on screen, and only if it is still the same.
+    shown: Option<(Option<Result<Request, String>>, Option<u64>)>,
 }
 
 struct Again {
@@ -485,24 +485,35 @@ impl Wizard {
         self.shown = None;
     }
 
+    /// The last step is drawn in `pass`: looked at once on arriving (Done
+    /// looks again), and on screen from the first pass that draws it.
+    fn present(&mut self, pass: u64) {
+        if self.shown.is_none() {
+            self.shown = Some((self.request(), None));
+        }
+        if let Some((_, drawn)) = &mut self.shown {
+            drawn.get_or_insert(pass);
+        }
+    }
+
     /// Done, with `request` what the folder would do now and `pass` this
-    /// pass: it goes ahead only with what the last step has shown since an
-    /// earlier pass. Otherwise the step shows the change as it is now, to be
+    /// pass: it goes ahead only with what the last step has drawn in an
+    /// earlier pass. Otherwise the step draws the change as it is now, to be
     /// confirmed again.
     fn finish(&mut self, request: Option<Result<Request, String>>, pass: u64) -> Option<Outcome> {
         match &self.shown {
-            Some((shown, drawn)) if *shown == request && *drawn < pass => match request.transpose() {
+            Some((shown, Some(drawn))) if *shown == request && *drawn < pass => match request.transpose() {
                 Ok(request) => Some(Outcome::Finish { look: Box::new(Look::of(&self.settings)), request }),
                 Err(e) => {
                     self.fail(e);
                     None
                 }
             },
-            // Drawn this pass: not seen yet.
+            // Not drawn yet, or only in this pass: not seen.
             Some((shown, _)) if *shown == request => None,
             _ => {
                 self.error = Some("What's at the folder's place changed since it was shown. Look at it again, then confirm.".into());
-                self.shown = Some((request, pass));
+                self.shown = Some((request, None));
                 None
             }
         }
@@ -806,10 +817,7 @@ impl Wizard {
     fn ready(&mut self, ui: &mut egui::Ui) {
         ui.heading(if self.again.is_some() { "All set" } else { "Ready to start" });
         ui.add_space(8.0);
-        // Looked at once on arriving here; Done looks again.
-        if self.shown.is_none() {
-            self.shown = Some((self.request(), ui.ctx().cumulative_pass_nr()));
-        }
+        self.present(ui.ctx().cumulative_pass_nr());
         let folder = match self.shown.as_ref().and_then(|(request, _)| request.as_ref()) {
             None => self.again.as_ref().map(|a| format!("Magnetite keeps using {}.", shown(&a.current))).unwrap_or_default(),
             Some(Err(e)) => e.clone(),
@@ -1072,21 +1080,27 @@ mod tests {
         let switch = Some(Ok(Request { target: Target::Existing(PathBuf::from("/data/B")), action: Action::Use }));
         let fresh = Some(Ok(Request { target: Target::New(PathBuf::from("/data/B")), action: Action::Fresh }));
         // The last step drew a switch to B in pass 5.
-        wizard.shown = Some((switch.clone(), 5));
-        // B went away before Done: nothing happens, and the new choice is shown.
+        wizard.shown = Some((switch.clone(), Some(5)));
+        // B went away before Done (pass 6): nothing happens; the new choice
+        // is to be drawn.
         assert!(wizard.finish(fresh.clone(), 6).is_none());
         assert!(wizard.error.is_some());
-        assert_eq!(wizard.shown, Some((fresh.clone(), 6)));
-        // Not before it has been drawn...
-        assert!(wizard.finish(fresh.clone(), 6).is_none());
-        // ...then Done does what it says.
-        match wizard.finish(fresh, 7) {
+        assert_eq!(wizard.shown, Some((fresh.clone(), None)));
+        // Done again before it is drawn, or in the pass that first draws it
+        // (the page is drawn before the button): still nothing.
+        assert!(wizard.finish(fresh.clone(), 7).is_none());
+        wizard.present(8);
+        assert!(wizard.finish(fresh.clone(), 8).is_none());
+        // Once it has been on screen, Done does what it says.
+        wizard.present(9);
+        assert_eq!(wizard.shown, Some((fresh.clone(), Some(8))), "on screen since it was first drawn");
+        match wizard.finish(fresh, 9) {
             Some(Outcome::Finish { request: Some(request), .. }) => assert_eq!(request.action, Action::Fresh),
             _ => panic!("Done should go ahead"),
         }
         // What was shown, unchanged, goes ahead as shown.
-        wizard.shown = Some((switch.clone(), 8));
-        assert!(matches!(wizard.finish(switch, 9), Some(Outcome::Finish { request: Some(Request { action: Action::Use, .. }), .. })));
+        wizard.shown = Some((switch.clone(), Some(10)));
+        assert!(matches!(wizard.finish(switch, 11), Some(Outcome::Finish { request: Some(Request { action: Action::Use, .. }), .. })));
     }
 
     #[test]

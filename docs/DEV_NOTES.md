@@ -253,8 +253,8 @@ nothing here may lose a file, and nothing may leave the folder half-moved.
   Saves while it is open write the look from before (`AppState::committed_settings`). Done with a
   change of folder gives the look to the folder that opens (`FolderChange`), not the one in use. The folder step
   re-runs `folder::check` only when the typed text changes. The last step looks once on arriving,
-  and Done goes ahead only if a fresh look matches what was drawn in an earlier pass
-  (`Wizard::finish`); otherwise it shows the new choice to confirm. Its result goes to
+  and Done goes ahead only if a fresh look matches what was first drawn in an earlier pass
+  (`Wizard::present`, `Wizard::finish`); otherwise it draws the new choice to confirm. Its result goes to
   `st.folder_request`, which the shell takes with `take_folder_request`.
 
 ## MCP server (`mcp/`)
