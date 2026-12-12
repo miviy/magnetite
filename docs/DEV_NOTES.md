@@ -219,8 +219,9 @@ nothing here may lose a file, and nothing may leave the folder half-moved.
   folder that is gone is never made again (`Startup::Missing`: the problem screen asks). `check`
   refuses temporary folders, folders inside an app, and the home folder, a standard folder in it
   (Documents, Desktop…), a system folder or a drive's top as the folder itself (they can hold it).
-* **Folders from before** are reorganized item by item (`older_items`, by name in `new_place`),
-  never as a whole, since one may be the Desktop: other files stay where they are.
+* **Folders from before** are reorganized item by item (`older_items`: data files by name, the
+  notes folder, and from an exports folder only the exports Magnetite wrote), never as a whole,
+  since one may be the Desktop: other files stay where they are.
   `convert_in_place` can be interrupted and run again; when an old file and its new place both
   exist it stops and names them rather than choose.
 * **Copy and move** (`transfer.rs`) copy into a hidden staging folder beside the target, read
@@ -228,9 +229,14 @@ nothing here may lose a file, and nothing may leave the folder half-moved.
   so the target is complete or absent. The lock, the MCP endpoint and unfinished `.tmp` and
   staging files are never copied. A same-drive move of a Magnetite folder is one `rename`. For a
   move, the new path is saved first (with `data-folder-moving.txt` as a journal that
-  `Config::recover_move` finishes after a crash), and only then does `remove_originals` delete the
-  originals still exactly as copied (size and modified time); anything that changed or appeared
-  stays in the old folder and is named. Free space is checked first, and Stop leaves nothing.
+  `Config::recover_move` finishes after a crash, and keeps while the old folder is locked or the new
+  one can't be reached), and only then does `remove_originals` delete the originals still exactly
+  as copied (size, modified time and a hash of the bytes; a link's target); anything that changed
+  or appeared stays in the old folder and is named. Two items for one place, or an item that would
+  land inside a copied link, refuse the copy before anything is written. Free space is checked
+  first, and Stop leaves nothing. A lock file is only ever removed by whoever holds it, while
+  holding it (`remove_if_emptied`, `ready_destination`): removed after letting go, a window that
+  already holds it and one that makes a new file could both write.
 * **Shell.** `shell::Shell` is the eframe app; `MagnetiteApp` is one stage of it (`Welcome`,
   `Problem`, `Running`, `Working`). The shell takes the folder's lock (`lock_waiting` retries a
   busy lock for 3 s, as an assistant's call holds it briefly) and runs `folder::prepare`. A change
@@ -240,7 +246,9 @@ nothing here may lose a file, and nothing may leave the folder half-moved.
   back (`resume`) with the reason. The window repaints every 100 ms only while work runs.
 * **Welcome.** `welcome::Wizard` runs first-run (drawn by the shell, before any folder is open)
   and again from Settings (a modal in the app, `st.welcome`). The look is applied to
-  `st.settings` as it changes, and Cancel restores the copy taken when it opened. The folder step
+  `st.settings` as it changes (not the sections), and Cancel restores the copy taken when it opened.
+  Saves while it is open write the look from before (`AppState::committed_settings`). Done with a
+  change of folder gives the look to the folder that opens (`FolderChange`), not the one in use. The folder step
   re-runs `folder::check` only when the typed text changes. Its result goes to
   `st.folder_request`, which the shell takes with `take_folder_request`.
 

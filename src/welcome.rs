@@ -62,6 +62,13 @@ impl Look {
     }
 }
 
+/// A change of folder asked for in the app, and the look the welcome chose
+/// for the folder that opens (`None` from the folder dialog).
+pub struct FolderChange {
+    pub request: Request,
+    pub look: Option<Look>,
+}
+
 /// How the welcome ended.
 pub enum Outcome {
     Cancel,
@@ -78,6 +85,9 @@ pub enum Outcome {
 pub struct FolderStep {
     /// The folder it goes in, as typed or chosen.
     location: String,
+    /// The folder chosen with Choose…, exactly, while `location` still
+    /// shows it: shown text can't hold every name (a trailing space, say).
+    picked: Option<(String, PathBuf)>,
     name: String,
     /// The folder in use, when changing it.
     current: Option<PathBuf>,
@@ -111,14 +121,22 @@ impl FolderStep {
     }
 
     fn new(location: String, name: String, current: Option<PathBuf>, found: Vec<Found>, bring: Option<usize>) -> Self {
-        Self { location, name, current, found, bring, mode: Mode::Move, start_empty: false, checked: None, picking: None, pick_error: None }
+        Self { location, picked: None, name, current, found, bring, mode: Mode::Move, start_empty: false, checked: None, picking: None, pick_error: None }
+    }
+
+    /// The place as chosen, or as typed.
+    fn place(&self) -> PathBuf {
+        match &self.picked {
+            Some((shown, path)) if *shown == self.location => path.clone(),
+            _ => typed_path(&self.location),
+        }
     }
 
     /// What the folder as typed would be (looked at again only after a change).
     fn status(&mut self) -> Result<Target, String> {
         let stale = self.checked.as_ref().is_none_or(|(l, n, _)| *l != self.location || *n != self.name);
         if stale {
-            let result = folder::check(&typed_path(&self.location), &self.name, self.current.as_deref());
+            let result = folder::check(&self.place(), &self.name, self.current.as_deref());
             self.checked = Some((self.location.clone(), self.name.clone(), result));
         }
         self.checked.as_ref().map_or_else(|| Err(String::new()), |(_, _, r)| r.clone())
@@ -126,7 +144,7 @@ impl FolderStep {
 
     /// What to do, looking at the folder once more.
     pub fn request(&self) -> Result<Request, String> {
-        let target = folder::check(&typed_path(&self.location), &self.name, self.current.as_deref())?;
+        let target = folder::check(&self.place(), &self.name, self.current.as_deref())?;
         let action = match (&target, &self.current) {
             (Target::New(_), Some(current)) if !self.start_empty => Action::Bring(Source::Folder(current.clone()), self.mode),
             (Target::New(_), Some(_)) => Action::Fresh,
@@ -137,6 +155,24 @@ impl FolderStep {
             (Target::Existing(_) | Target::Older(_), _) => Action::Use,
         };
         Ok(Request { target, action })
+    }
+
+    /// The request, when the folder is still as shown: what is there can
+    /// change after it was looked at (a folder deleted, say), and then the
+    /// choice is shown again rather than carried out.
+    fn confirm(&mut self) -> Result<Request, String> {
+        let shown = self.status();
+        let request = self.request();
+        let same = match (&shown, &request) {
+            (Ok(target), Ok(request)) => *target == request.target,
+            (Err(_), Err(_)) => true,
+            _ => false,
+        };
+        if !same {
+            self.checked = None;
+            return Err("What's at that place changed since it was shown. Look at the choice again, then confirm it.".into());
+        }
+        request
     }
 
     /// The button that carries out the change.
@@ -158,13 +194,15 @@ impl FolderStep {
                 // A Magnetite folder (or one from before) picked itself is
                 // the folder, not the place for a new one.
                 let is_one = matches!(folder::kind(&path), Ok(folder::Kind::Magnetite | folder::Kind::Older));
-                match (is_one, path.parent(), path.file_name()) {
+                let place = match (is_one, path.parent(), path.file_name()) {
                     (true, Some(parent), Some(name)) => {
-                        self.location = shown(parent);
                         self.name = name.to_string_lossy().into_owned();
+                        parent.to_path_buf()
                     }
-                    _ => self.location = shown(&path),
-                }
+                    _ => path,
+                };
+                self.location = shown(&place);
+                self.picked = Some((self.location.clone(), place));
                 self.pick_error = None;
             }
             Ok(None) => {}
@@ -388,6 +426,9 @@ pub struct Wizard {
     error: Option<String>,
     /// The settings file the look started from (first run).
     look_from: Option<PathBuf>,
+    /// The folder change the last step showed, which Done carries out only
+    /// if it is still the same.
+    shown: Option<Result<Request, String>>,
 }
 
 struct Again {
@@ -405,7 +446,7 @@ impl Wizard {
     pub fn first_run(found: Vec<Found>) -> Self {
         let settings = Settings::default();
         let keys = Keymap::new(&settings.shortcuts);
-        Self { step: Step::Hello, settings, folder: FolderStep::first_run(found), again: None, keys, error: None, look_from: None }
+        Self { step: Step::Hello, settings, folder: FolderStep::first_run(found), again: None, keys, error: None, look_from: None, shown: None }
     }
 
     /// Run again from Settings over `settings`, with `current` the folder in use.
@@ -419,11 +460,17 @@ impl Wizard {
             keys: Keymap::new(&settings.shortcuts),
             error: None,
             look_from: None,
+            shown: None,
         }
     }
 
     pub fn settings(&self) -> &Settings {
         &self.settings
+    }
+
+    /// Run again: the look before, as it stays saved until Done.
+    pub fn before_look(&self) -> Option<&Look> {
+        self.again.as_ref().map(|again| &again.before)
     }
 
     /// Setting the folder up failed: back to the folder step to say why.
@@ -512,9 +559,15 @@ impl Wizard {
                         }
                         self.step = STEPS[index + 1];
                     } else {
-                        match self.request().transpose() {
-                            Ok(request) => outcome = Some(Outcome::Finish { look: Box::new(Look::of(&self.settings)), request }),
-                            Err(e) => self.fail(e),
+                        let request = self.request();
+                        if self.shown.is_some() && request != self.shown {
+                            self.error = Some("What's at the folder's place changed since it was shown. Look at it again, then confirm.".into());
+                            self.shown = None;
+                        } else {
+                            match request.transpose() {
+                                Ok(request) => outcome = Some(Outcome::Finish { look: Box::new(Look::of(&self.settings)), request }),
+                                Err(e) => self.fail(e),
+                            }
                         }
                     }
                 }
@@ -662,11 +715,12 @@ impl Wizard {
         ui.label("Turn off what you don't need. Nothing is deleted: a section that's off keeps its data for later.");
         ui.add_space(10.0);
         let s = &mut self.settings;
-        let on = [s.tasks_section, s.calendar_section, s.notes_section].into_iter().filter(|b| *b).count();
-        let toggle = |ui: &mut egui::Ui, value: &mut bool, icon: Icon, name: &str, what: &str| {
+        // `others`: how many of the other sections are on, counted as each
+        // is drawn, so two changes in one frame can't turn all of them off.
+        let toggle = |ui: &mut egui::Ui, value: &mut bool, others: usize, icon: Icon, name: &str, what: &str| {
             ui.horizontal(|ui| {
                 // At least one section stays on.
-                ui.add_enabled(!*value || on > 1, egui::Checkbox::without_text(value));
+                ui.add_enabled(!*value || others > 0, egui::Checkbox::without_text(value));
                 let (rect, _) = ui.allocate_exact_size(egui::vec2(18.0, 18.0), egui::Sense::hover());
                 icons::paint_sized(ui.painter(), rect.center(), icon, ui.visuals().text_color(), 15.0);
                 ui.vertical(|ui| {
@@ -676,9 +730,12 @@ impl Wizard {
             });
             ui.add_space(6.0);
         };
-        toggle(ui, &mut s.tasks_section, Icon::Check, "Tasks", "Lists, due dates, reminders, repeating tasks, a board and a priority matrix, and a focus timer.");
-        toggle(ui, &mut s.calendar_section, Icon::Calendar, "Calendar", "Your days, weeks and months, with events and timed tasks. Imports .ics calendars.");
-        toggle(ui, &mut s.notes_section, Icon::Page, "Notes", "Markdown notes with links between them, images, a graph of how they connect and every earlier version kept.");
+        let others = usize::from(s.calendar_section) + usize::from(s.notes_section);
+        toggle(ui, &mut s.tasks_section, others, Icon::Check, "Tasks", "Lists, due dates, reminders, repeating tasks, a board and a priority matrix, and a focus timer.");
+        let others = usize::from(s.tasks_section) + usize::from(s.notes_section);
+        toggle(ui, &mut s.calendar_section, others, Icon::Calendar, "Calendar", "Your days, weeks and months, with events and timed tasks. Imports .ics calendars.");
+        let others = usize::from(s.tasks_section) + usize::from(s.calendar_section);
+        toggle(ui, &mut s.notes_section, others, Icon::Page, "Notes", "Markdown notes with links between them, images, a graph of how they connect and every earlier version kept.");
     }
 
     fn guide(&mut self, ui: &mut egui::Ui) {
@@ -724,10 +781,11 @@ impl Wizard {
     fn ready(&mut self, ui: &mut egui::Ui) {
         ui.heading(if self.again.is_some() { "All set" } else { "Ready to start" });
         ui.add_space(8.0);
-        let folder = match self.request() {
+        self.shown = self.request();
+        let folder = match &self.shown {
             None => self.again.as_ref().map(|a| format!("Magnetite keeps using {}.", shown(&a.current))).unwrap_or_default(),
-            Some(Err(e)) => e,
-            Some(Ok(request)) => describe(&request),
+            Some(Err(e)) => e.clone(),
+            Some(Ok(request)) => describe(request),
         };
         bullet(ui, Icon::Folder, &folder);
         let s = &self.settings;
@@ -863,24 +921,35 @@ pub fn show(ctx: &egui::Context, st: &mut AppState) {
             ui.add_space(12.0);
             outcome = wizard.nav(ui);
         });
-        // The look shows in the window while it is chosen.
-        let look = Look::of(&wizard.settings);
         match outcome {
             None => {
+                // The look shows in the window while it is chosen (saved
+                // only at Done: see `AppState::committed_settings`). The
+                // sections change at Done, so nothing open in one closes.
+                let mut look = Look::of(&wizard.settings);
+                (look.tasks_section, look.calendar_section, look.notes_section) =
+                    (st.settings.tasks_section, st.settings.calendar_section, st.settings.notes_section);
                 if Look::of(&st.settings) != look {
                     look.apply(&mut st.settings);
                 }
                 st.welcome = Some(wizard);
             }
             Some(Outcome::Cancel) => {
-                if let Some(again) = &wizard.again {
-                    again.before.apply(&mut st.settings);
+                if let Some(before) = wizard.before_look() {
+                    before.apply(&mut st.settings);
                 }
             }
-            Some(Outcome::Finish { look, request }) => {
+            // Another folder: the look goes into the folder that opens, and
+            // the one in use stays as it was (a copy leaves it untouched).
+            Some(Outcome::Finish { look, request: Some(request) }) => {
+                if let Some(before) = wizard.before_look() {
+                    before.apply(&mut st.settings);
+                }
+                st.folder_request = Some(FolderChange { request, look: Some(*look) });
+            }
+            Some(Outcome::Finish { look, request: None }) => {
                 look.apply(&mut st.settings);
                 st.settings_dirty = true;
-                st.folder_request = request;
             }
         }
         return;
@@ -909,9 +978,9 @@ pub fn show(ctx: &egui::Context, st: &mut AppState) {
                     let verb = dialog.step.verb();
                     let button = egui::Button::new(RichText::new(verb).strong().color(egui::Color32::WHITE)).fill(theme::accent(&st.settings));
                     if ui.add_enabled(ok, button).clicked() {
-                        match dialog.step.request() {
+                        match dialog.step.confirm() {
                             Ok(request) => {
-                                st.folder_request = Some(request);
+                                st.folder_request = Some(FolderChange { request, look: None });
                                 close = true;
                             }
                             Err(e) => dialog.error = Some(e),
@@ -955,6 +1024,17 @@ mod tests {
         assert_eq!(Look::of(&s), Look::of(&changed));
         before.apply(&mut s);
         assert_eq!(s, Settings::default());
+    }
+
+    #[test]
+    fn a_chosen_folder_is_used_exactly_until_its_text_is_edited() {
+        let mut step = FolderStep::first_run(Vec::new());
+        let odd = PathBuf::from("/srv/Work ");
+        step.location = shown(&odd);
+        step.picked = Some((step.location.clone(), odd.clone()));
+        assert_eq!(step.place(), odd, "the trailing space stays");
+        step.location.push('x');
+        assert_eq!(step.place(), typed_path(&step.location));
     }
 
     #[test]

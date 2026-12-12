@@ -22,7 +22,7 @@ use crate::folder::transfer::{self, Copied, Failure, Mode, Phase, Plan, Progress
 use crate::folder::{self, Action, Chosen, Config, Request, Startup, Target};
 use crate::model::Settings;
 use crate::storage::{self, Storage};
-use crate::welcome::{self, shown, Look, Wizard};
+use crate::welcome::{self, shown, FolderChange, Look, Wizard};
 
 /// Open the window on what `start` found.
 pub fn run(start: Startup, config: Option<Config>, desktop_launch: bool, options: impl FnOnce(bool) -> eframe::NativeOptions) -> eframe::Result {
@@ -176,8 +176,12 @@ struct Working {
     request: Request,
     /// The app that was open (a change made in Settings), as it was.
     from: Option<Box<Running>>,
-    /// First run: the welcome to go back to, and the look it chose.
-    welcome: Option<(Box<Wizard>, Look)>,
+    /// First run: the welcome to go back to.
+    welcome: Option<Box<Wizard>>,
+    /// The look the welcome chose, for the folder that opens.
+    look: Option<Look>,
+    /// The work honours Stop (a copy or move).
+    stoppable: bool,
     /// The lock of a folder from before that is being brought in.
     source_lock: Option<File>,
     /// Settings a new, empty folder starts with.
@@ -206,8 +210,8 @@ impl eframe::App for Shell {
         match &mut self.stage {
             Stage::Running(running) => {
                 running.app.ui(ui, frame);
-                if let Some(request) = running.app.take_folder_request() {
-                    next = Some(Next::Change(request));
+                if let Some(change) = running.app.take_folder_request() {
+                    next = Some(Next::Change(change));
                 }
             }
             Stage::Welcome(wizard) => {
@@ -268,8 +272,8 @@ type Job = Box<dyn FnOnce(&Progress) -> Result<Option<Copied>, Failure> + Send>;
 enum Next {
     /// The welcome finished: set up the folder.
     FirstRun(Look, Request),
-    /// Settings asked for another folder.
-    Change(Request),
+    /// Settings (or the welcome run again) asked for another folder.
+    Change(FolderChange),
     /// Open a folder (Try again, or Find it).
     Open(PathBuf, Chosen),
     /// Show the welcome (Use another folder).
@@ -281,25 +285,59 @@ impl Shell {
         match next {
             Next::FirstRun(look, request) => {
                 let Stage::Welcome(wizard) = std::mem::replace(&mut self.stage, Stage::Empty) else { return };
-                self.start(ctx, request, None, Some((wizard, look)), None);
+                self.start(ctx, request, None, Some(wizard), Some(look), None);
             }
-            Next::Change(request) => {
+            Next::Change(FolderChange { request, look }) => {
                 let Stage::Running(mut running) = std::mem::replace(&mut self.stage, Stage::Empty) else { return };
                 if let Err(e) = self.may_change(&request, &running) {
+                    if let Some(look) = &look {
+                        running.app.apply_look(look);
+                    }
                     running.app.toast(false, e);
                     self.stage = Stage::Running(running);
                     return;
                 }
                 if let Err(e) = running.app.leave(ctx) {
+                    if let Some(look) = &look {
+                        running.app.apply_look(look);
+                    }
                     running.app.resume(ctx, e);
                     self.stage = Stage::Running(running);
                     return;
                 }
                 let carry = matches!(request.action, Action::Fresh).then(|| running.app.settings().clone());
-                self.start(ctx, request, Some(running), None, carry);
+                self.start(ctx, request, Some(running), None, look, carry);
             }
-            Next::Open(root, Chosen::Saved) if !root.is_dir() => self.problem(Problem::missing(root)),
-            Next::Open(root, chosen) => match open_at_start(&root, chosen) {
+            Next::Open(root, Chosen::Saved) => {
+                // Try again: a move that stopped part way may have put the
+                // folder elsewhere, on a drive connected since.
+                let root = match &self.config {
+                    Some(config) if !root.is_dir() => {
+                        config.recover_move();
+                        config.saved().ok().flatten().filter(|saved| saved.is_dir()).unwrap_or(root)
+                    }
+                    _ => root,
+                };
+                if !root.is_dir() {
+                    return self.problem(Problem::missing(root));
+                }
+                // Checked before anything in it changes (a folder from before
+                // is reorganized when it opens).
+                if let Some(Err(e)) = self.config.as_ref().map(|c| c.can_save(&root)) {
+                    return self.problem(Problem::new("Magnetite can't use that folder", format!("{}: {e}.", root.display()), Some(root), Chosen::Saved));
+                }
+                self.open(ctx, root, Chosen::Saved);
+            }
+            Next::Open(root, chosen) => self.open(ctx, root, chosen),
+            Next::Welcome => {
+                self.stage = Stage::Welcome(Box::new(Wizard::first_run(folder::find_older())));
+            }
+        }
+    }
+
+    /// Open `root` as it is (Try again, Find it).
+    fn open(&mut self, ctx: &egui::Context, root: PathBuf, chosen: Chosen) {
+        match open_at_start(&root, chosen) {
                 Ok((lock, converted)) => {
                     if chosen == Chosen::Saved {
                         if let Some(Err(e)) = self.config.as_ref().map(|c| c.save(&root)) {
@@ -316,10 +354,6 @@ impl Shell {
                     self.stage = Stage::Running(Box::new(Running { app, lock: Some(lock), folder: root }));
                 }
                 Err(e) => self.problem(Problem::new(e.title, e.message, Some(root), chosen)),
-            },
-            Next::Welcome => {
-                self.stage = Stage::Welcome(Box::new(Wizard::first_run(folder::find_older())));
-            }
         }
     }
 
@@ -349,12 +383,14 @@ impl Shell {
         ctx: &egui::Context,
         request: Request,
         from: Option<Box<Running>>,
-        welcome: Option<(Box<Wizard>, Look)>,
+        welcome: Option<Box<Wizard>>,
+        look: Option<Look>,
         carry: Option<Settings>,
     ) {
         let progress = Arc::new(Progress::default());
         let (tx, done) = mpsc::channel();
-        let mut working = Working { progress: progress.clone(), done, request: request.clone(), from, welcome, source_lock: None, carry };
+        let stoppable = matches!(request.action, Action::Bring(..));
+        let mut working = Working { progress: progress.clone(), done, request: request.clone(), from, welcome, look, stoppable, source_lock: None, carry };
         let to = request.target.path().to_path_buf();
         let job: Job = match (&request.target, request.action) {
             (Target::New(_), Action::Bring(source, mode)) => {
@@ -375,7 +411,7 @@ impl Shell {
                 let plan = Plan { source, to, mode };
                 Box::new(move |progress| transfer::copy(&plan, progress).map(Some))
             }
-            (Target::New(_), Action::Fresh) => Box::new(move |_| make_fresh(&to).map(|_| None)),
+            (Target::New(_), Action::Fresh) => Box::new(move |_| transfer::make_new(&to).map(|_| None)),
             (Target::Existing(_) | Target::Older(_), Action::Use) => Box::new(|_| Ok(None)),
             _ => return self.fail(ctx, working, "That folder can't be used that way.".into()),
         };
@@ -410,21 +446,33 @@ impl Shell {
                 }
             }
         }
-        let finished = self.cleanup.as_ref().and_then(|c| c.done.try_recv().ok());
+        let finished = self.cleanup.as_ref().and_then(|c| match c.done.try_recv() {
+            Ok(kept) => Some(Some(kept)),
+            // The thread ended without an answer: nothing is known removed.
+            Err(mpsc::TryRecvError::Disconnected) => Some(None),
+            Err(mpsc::TryRecvError::Empty) => None,
+        });
         if let Some(kept) = finished {
             let Some(cleanup) = self.cleanup.take() else { return };
             if let Stage::Running(running) = &mut self.stage {
-                let text = if kept.is_empty() {
-                    format!("Moved everything from {} to {}.", shown(&cleanup.old), shown(&cleanup.new))
-                } else {
-                    format!(
-                        "Moved to {}. {} changed during the move, so the old copy stayed in {}.",
-                        shown(&cleanup.new),
-                        if kept.len() == 1 { "1 file".to_owned() } else { format!("{} files", kept.len()) },
-                        shown(&cleanup.old)
-                    )
+                let (ok, text) = match kept {
+                    Some(kept) if kept.is_empty() => (true, format!("Moved everything from {} to {}.", shown(&cleanup.old), shown(&cleanup.new))),
+                    Some(kept) => (
+                        false,
+                        if kept.len() == 1 {
+                            format!("Moved to {}. 1 item changed or was added during the move, so it stayed in {}.", shown(&cleanup.new), shown(&cleanup.old))
+                        } else {
+                            format!(
+                                "Moved to {}. {} items changed or were added during the move, so they stayed in {}.",
+                                shown(&cleanup.new),
+                                kept.len(),
+                                shown(&cleanup.old)
+                            )
+                        },
+                    ),
+                    None => (false, format!("Magnetite now uses {}, but couldn't remove the old copy in {}. You can delete it yourself.", shown(&cleanup.new), shown(&cleanup.old))),
                 };
-                running.app.toast(kept.is_empty(), text);
+                running.app.toast(ok, text);
             }
         }
     }
@@ -432,9 +480,13 @@ impl Shell {
     /// The work failed or was stopped: nothing changed. Back to where it began.
     fn fail(&mut self, ctx: &egui::Context, working: Working, message: String) {
         if let Some(mut from) = working.from {
+            // The look chosen with it stays, on the folder in use.
+            if let Some(look) = &working.look {
+                from.app.apply_look(look);
+            }
             from.app.resume(ctx, message);
             self.stage = Stage::Running(from);
-        } else if let Some((mut wizard, _)) = working.welcome {
+        } else if let Some(mut wizard) = working.welcome {
             wizard.fail(message);
             self.stage = Stage::Welcome(wizard);
         } else {
@@ -452,8 +504,7 @@ impl Shell {
             // The renamed folder's lock is the old one: let go of it first.
             old_lock = None;
         }
-        let look = working.welcome.as_ref().map(|(_, look)| look.clone());
-        match self.open_new(ctx, &to, look.as_ref(), working.carry.as_ref()) {
+        match self.open_new(ctx, &to, working.look.as_ref(), working.carry.as_ref()) {
             Ok(mut running) => {
                 if let Some(config) = &self.config {
                     config.end_move();
@@ -542,17 +593,6 @@ impl Shell {
     }
 }
 
-/// A new, empty Magnetite folder at `to`.
-fn make_fresh(to: &Path) -> Result<(), Failure> {
-    let failed = |e: std::io::Error| Failure::Failed(format!("Couldn't make {}: {e}", to.display()));
-    match folder::kind(to).map_err(failed)? {
-        folder::Kind::Missing => folder::make_private_dir(to).map_err(failed)?,
-        folder::Kind::Empty => {}
-        _ => return Err(Failure::Failed(format!("There's something at {} already. Choose another place or name.", to.display()))),
-    }
-    folder::init(to).map_err(failed)
-}
-
 /// Delete what a move copied, still holding the old folder's lock, then
 /// the old folder if nothing else is in it.
 fn start_cleanup(ctx: &egui::Context, copied: Copied, lock: Option<File>, source: Source, new: PathBuf) -> Cleanup {
@@ -565,15 +605,13 @@ fn start_cleanup(ctx: &egui::Context, copied: Copied, lock: Option<File>, source
         .spawn(move || {
             let kept = transfer::remove_originals(&copied, &Progress::default());
             if let Source::Older(root) = &source {
-                for emptied in ["exports", ".magnetite-old-exports"] {
-                    let _ = std::fs::remove_dir(root.join(emptied));
-                }
+                let _ = std::fs::remove_dir(root.join("exports"));
             }
-            drop(lock);
-            folder::remove_if_emptied(&root);
+            folder::remove_if_emptied(&root, lock);
             let _ = tx.send(kept);
             repaint.request_repaint();
         })
+        // Not started: the poll hears the channel close and says so.
         .ok();
     Cleanup { done, thread, old, new }
 }
@@ -637,8 +675,9 @@ fn problem_screen(ui: &mut egui::Ui, problem: &mut Problem) -> Option<Next> {
     if let Some(picked) = problem.finding.as_ref().and_then(|rx| rx.try_recv().ok()) {
         problem.finding = None;
         match picked {
+            // The folder a link leads to is the one saved and opened.
             Ok(Some(path)) => match folder::kind(&path) {
-                Ok(folder::Kind::Magnetite | folder::Kind::Older) => next = Some(Next::Open(path, Chosen::Saved)),
+                Ok(folder::Kind::Magnetite | folder::Kind::Older) => next = Some(Next::Open(std::fs::canonicalize(&path).unwrap_or(path), Chosen::Saved)),
                 Ok(_) => problem.error = Some(format!("{} isn't a Magnetite folder.", path.display())),
                 Err(e) => problem.error = Some(format!("Couldn't look in {}: {e}", path.display())),
             },
@@ -716,7 +755,7 @@ fn working_screen(ui: &mut egui::Ui, working: &mut Working) {
         );
         ui.add_space(10.0);
         let stopping = progress.stopping();
-        if progress.can_stop() && ui.add_enabled(!stopping, egui::Button::new(if stopping { "Stopping\u{2026}" } else { "Stop" })).clicked() {
+        if working.stoppable && progress.can_stop() && ui.add_enabled(!stopping, egui::Button::new(if stopping { "Stopping\u{2026}" } else { "Stop" })).clicked() {
             progress.stop();
         }
     });

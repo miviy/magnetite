@@ -24,7 +24,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
 use std::time::SystemTime;
 
-use super::{init, older_items, LOCK_FILE};
+use super::{init, older_items, CLUTTER, LOCK_FILE};
 use crate::storage;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -136,8 +136,9 @@ struct Original {
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum What {
     Dir,
-    File { len: u64, modified: Option<SystemTime> },
-    Link,
+    /// `hash`: of the bytes the copy was checked against (once copied).
+    File { len: u64, modified: Option<SystemTime>, hash: Option<u64> },
+    Link { target: PathBuf },
 }
 
 /// A finished copy: what a move may delete.
@@ -190,10 +191,17 @@ pub fn copy(plan: &Plan, progress: &Progress) -> Result<Copied, Failure> {
 
     // A move within one drive: one rename, nothing copied.
     if let (Mode::Move, Source::Folder(_)) = (plan.mode, &plan.source) {
-        if same_drive(&from, parent) && storage::rename_no_replace(&from, to).is_ok() {
-            sync_dir(parent);
+        if same_drive(&from, parent) {
+            // A rename can't be stopped: say so before, and honour a Stop
+            // asked for until then.
             progress.set_phase(Phase::Finishing);
-            return Ok(Copied { renamed: true, ..Default::default() });
+            if progress.stopping() {
+                return Err(Failure::Stopped);
+            }
+            if storage::rename_no_replace(&from, to).is_ok() {
+                sync_dir(parent);
+                return Ok(Copied { renamed: true, ..Default::default() });
+            }
         }
     }
 
@@ -225,6 +233,18 @@ pub fn copy(plan: &Plan, progress: &Progress) -> Result<Copied, Failure> {
         list(from, to, &mut entries, &mut skipped, progress).map_err(|e| failed(format!("Couldn't read {}: {e}", from.display())))?;
         if progress.stopping() {
             return Err(Failure::Stopped);
+        }
+    }
+    // Nothing goes through a link the copy makes: an item mapped inside
+    // one would be written wherever it leads (even onto its own original).
+    let links: Vec<&Path> = entries.iter().filter(|e| matches!(e.what, What::Link { .. })).map(|e| e.to.as_path()).collect();
+    for entry in &entries {
+        if let Some(link) = links.iter().find(|link| entry.to != **link && entry.to.starts_with(link)) {
+            return Err(failed(format!(
+                "{} would go inside {}, which is a link. Move one of them out of the folder, then try again.",
+                entry.from.display(),
+                link.display()
+            )));
         }
     }
     let total_bytes: u64 = entries.iter().map(|e| if let What::File { len, .. } = e.what { len } else { 0 }).sum();
@@ -307,7 +327,8 @@ fn list(from: &Path, to: &Path, out: &mut Vec<Entry>, skipped: &mut Vec<PathBuf>
             continue;
         }
         if kind.is_symlink() {
-            out.push(Entry { from, to, what: What::Link });
+            let target = fs::read_link(&from)?;
+            out.push(Entry { from, to, what: What::Link { target } });
         } else if kind.is_dir() {
             let mut inner: Vec<(PathBuf, PathBuf)> = fs::read_dir(&from)?
                 .map(|entry| entry.map(|e| (e.path(), to.join(e.file_name()))))
@@ -317,7 +338,7 @@ fn list(from: &Path, to: &Path, out: &mut Vec<Entry>, skipped: &mut Vec<PathBuf>
             out.push(Entry { from, to, what: What::Dir });
             stack.extend(inner);
         } else if kind.is_file() {
-            out.push(Entry { from, to, what: What::File { len: meta.len(), modified: meta.modified().ok() } });
+            out.push(Entry { from, to, what: What::File { len: meta.len(), modified: meta.modified().ok(), hash: None } });
         } else {
             skipped.push(from);
         }
@@ -331,6 +352,14 @@ fn copy_entry(entry: &Entry, dst: &Path, progress: &Progress) -> Result<What, Fa
     if let Some(parent) = dst.parent() {
         fs::create_dir_all(parent).map_err(failed)?;
     }
+    // Two items for one place: the second would replace the first.
+    if !matches!(entry.what, What::Dir) && fs::symlink_metadata(dst).is_ok() {
+        return Err(Failure::Failed(format!(
+            "{} would replace something else copied to {}. Nothing was changed.",
+            entry.from.display(),
+            entry.to.display()
+        )));
+    }
     match &entry.what {
         What::Dir => {
             match fs::create_dir(dst) {
@@ -339,19 +368,18 @@ fn copy_entry(entry: &Entry, dst: &Path, progress: &Progress) -> Result<What, Fa
             }
             Ok(What::Dir)
         }
-        What::Link => {
-            let target = fs::read_link(&entry.from).map_err(failed)?;
+        What::Link { target } => {
             #[cfg(unix)]
-            std::os::unix::fs::symlink(&target, dst).map_err(failed)?;
+            std::os::unix::fs::symlink(target, dst).map_err(failed)?;
             #[cfg(windows)]
             {
                 let as_dir = fs::metadata(&entry.from).is_ok_and(|m| m.is_dir());
-                let made = if as_dir { std::os::windows::fs::symlink_dir(&target, dst) } else { std::os::windows::fs::symlink_file(&target, dst) };
+                let made = if as_dir { std::os::windows::fs::symlink_dir(target, dst) } else { std::os::windows::fs::symlink_file(target, dst) };
                 made.map_err(failed)?;
             }
-            Ok(What::Link)
+            Ok(What::Link { target: target.clone() })
         }
-        What::File { len, modified } => copy_file(&entry.from, dst, *len, *modified, progress),
+        What::File { len, modified, .. } => copy_file(&entry.from, dst, *len, *modified, progress),
     }
 }
 
@@ -370,7 +398,8 @@ fn copy_file(from: &Path, to: &Path, mut len: u64, mut modified: Option<SystemTi
             }
             flush(&copy).map_err(failed)?;
         }
-        if !same_bytes(from, to, progress).map_err(failed)? {
+        let hash = same_bytes(from, to, progress).map_err(failed)?;
+        if hash.is_none() {
             if progress.stopping() {
                 return Err(Failure::Stopped);
             }
@@ -383,10 +412,10 @@ fn copy_file(from: &Path, to: &Path, mut len: u64, mut modified: Option<SystemTi
             }
         }
         let now = fs::symlink_metadata(from).map_err(failed)?;
-        if (now.len(), now.modified().ok()) == (len, modified) {
+        if hash.is_some() && (now.len(), now.modified().ok()) == (len, modified) {
             progress.files.fetch_add(1, Ordering::Relaxed);
             progress.bytes.fetch_add(len, Ordering::Relaxed);
-            return Ok(What::File { len, modified });
+            return Ok(What::File { len, modified, hash });
         }
         // Changed while it was copied: copy it as it is now.
         (len, modified) = (now.len(), now.modified().ok());
@@ -421,25 +450,42 @@ fn flush(file: &File) -> io::Result<()> {
     }
 }
 
-/// Whether two files hold the same bytes.
-fn same_bytes(a: &Path, b: &Path, progress: &Progress) -> io::Result<bool> {
+/// Whether two files hold the same bytes: if so, a hash of them, to tell
+/// later whether the original still holds them.
+fn same_bytes(a: &Path, b: &Path, progress: &Progress) -> io::Result<Option<u64>> {
     let (mut a, mut b) = (File::open(a)?, File::open(b)?);
     if a.metadata()?.len() != b.metadata()?.len() {
-        return Ok(false);
+        return Ok(None);
     }
     let (mut x, mut y) = (vec![0u8; 64 * 1024], vec![0u8; 64 * 1024]);
+    let mut hasher = std::hash::DefaultHasher::new();
     loop {
         if progress.stopping() {
-            return Ok(false);
+            return Ok(None);
         }
         let n = read_full(&mut a, &mut x)?;
         let m = read_full(&mut b, &mut y)?;
         if n != m || x[..n] != y[..m] {
-            return Ok(false);
+            return Ok(None);
         }
         if n == 0 {
-            return Ok(true);
+            return Ok(Some(std::hash::Hasher::finish(&hasher)));
         }
+        std::hash::Hasher::write(&mut hasher, &x[..n]);
+    }
+}
+
+/// The hash `same_bytes` gives a file.
+fn hash_file(path: &Path) -> io::Result<u64> {
+    let mut file = File::open(path)?;
+    let mut buf = vec![0u8; 64 * 1024];
+    let mut hasher = std::hash::DefaultHasher::new();
+    loop {
+        let n = read_full(&mut file, &mut buf)?;
+        if n == 0 {
+            return Ok(std::hash::Hasher::finish(&hasher));
+        }
+        std::hash::Hasher::write(&mut hasher, &buf[..n]);
     }
 }
 
@@ -457,20 +503,68 @@ fn read_full(file: &mut File, buf: &mut [u8]) -> io::Result<usize> {
 }
 
 /// The destination must be free: nothing there, or an empty folder (made
-/// for it), which goes so the copy can take its name.
+/// for it), which goes so the copy can take its name. Only the system's
+/// clutter and a lock no window holds go with it; anything that appears
+/// meanwhile keeps the folder, and the copy is refused.
 fn ready_destination(to: &Path) -> Result<(), Failure> {
     match super::kind(to) {
         Ok(super::Kind::Missing) => Ok(()),
         Ok(super::Kind::Empty) => {
-            for entry in fs::read_dir(to).into_iter().flatten().flatten() {
-                if entry.file_type().is_ok_and(|t| t.is_file()) {
+            let refused = |e: io::Error| Failure::Failed(format!("Couldn't use the empty folder at {}: {e}", to.display()));
+            // Held while its file goes, so a window opening the folder
+            // meanwhile gets a lock of its own (see `remove_if_emptied`).
+            let lock = match storage::lock_data_dir(to) {
+                Ok(lock) => lock,
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                    return Err(Failure::Failed(format!("{} is open in another Magnetite window. Close it, or choose another place.", to.display())));
+                }
+                Err(e) => return Err(refused(e)),
+            };
+            for entry in fs::read_dir(to).map_err(refused)?.flatten() {
+                let name = entry.file_name();
+                let ours = name.to_str().is_some_and(|n| n == LOCK_FILE || CLUTTER.contains(&n));
+                if ours && entry.file_type().is_ok_and(|t| t.is_file()) {
                     let _ = fs::remove_file(entry.path());
                 }
             }
-            fs::remove_dir(to).map_err(|e| Failure::Failed(format!("Couldn't use the empty folder at {}: {e}", to.display())))
+            drop(lock);
+            fs::remove_dir(to).map_err(refused)
         }
         Ok(_) => Err(Failure::Failed(format!("There's something at {} already. Choose another place or name.", to.display()))),
         Err(e) => Err(Failure::Failed(format!("Couldn't look at {}: {e}", to.display()))),
+    }
+}
+
+/// A new, empty Magnetite folder at `to` (nothing there, or an empty
+/// folder). Set up beside it and put in place in one step, so a failure
+/// part way leaves nothing that looks like a Magnetite folder.
+pub fn make_new(to: &Path) -> Result<(), Failure> {
+    let failed = |e: io::Error| Failure::Failed(format!("Couldn't make {}: {e}", to.display()));
+    let (Some(parent), Some(name)) = (to.parent().filter(|p| !p.as_os_str().is_empty()), to.file_name().and_then(|n| n.to_str())) else {
+        return Err(Failure::Failed(format!("{} isn't a full path.", to.display())));
+    };
+    ready_destination(to)?;
+    sweep_stale_copies(parent, name);
+    let staging = staging_folder(parent, name).map_err(failed)?;
+    let result = storage::atomic_write(&staging.join(STAGING_MARK), name.as_bytes())
+        .and_then(|_| init(&staging))
+        .and_then(|_| fs::remove_file(staging.join(STAGING_MARK)))
+        .and_then(|_| {
+            sync_tree(&staging);
+            storage::rename_no_replace(&staging, to)
+        });
+    match result {
+        Ok(()) => {
+            sync_dir(parent);
+            Ok(())
+        }
+        Err(e) => {
+            let _ = fs::remove_dir_all(&staging);
+            Err(match e.kind() {
+                io::ErrorKind::AlreadyExists => Failure::Failed(format!("Something else was put at {} meanwhile. Nothing was changed.", to.display())),
+                _ => failed(e),
+            })
+        }
     }
 }
 
@@ -504,24 +598,32 @@ fn sweep_stale_copies(parent: &Path, name: &str) {
     }
 }
 
-/// After the new location is saved: delete each original that is still as
-/// it was copied, deepest first. Returns what stayed because it changed
-/// or appeared meanwhile.
+/// After the new location is saved: delete each original that still holds
+/// exactly what was copied, deepest first. Returns what stayed because it
+/// changed or appeared meanwhile.
 pub fn remove_originals(copied: &Copied, progress: &Progress) -> Vec<PathBuf> {
     progress.set_phase(Phase::Removing);
-    let mut kept = Vec::new();
+    let mut kept: Vec<PathBuf> = Vec::new();
     for original in copied.originals.iter().rev() {
         let now = fs::symlink_metadata(&original.path);
         let removed = match (&original.what, &now) {
-            (What::File { len, modified }, Ok(meta)) if meta.is_file() && meta.len() == *len && meta.modified().ok() == *modified => {
+            // Its bytes are read again: a file can change and keep its size and date.
+            (What::File { len, modified, hash: Some(hash) }, Ok(meta))
+                if meta.is_file() && meta.len() == *len && meta.modified().ok() == *modified && hash_file(&original.path).ok() == Some(*hash) =>
+            {
                 fs::remove_file(&original.path)
             }
-            (What::Link, Ok(meta)) if meta.file_type().is_symlink() => remove_link(&original.path),
-            // A folder goes once it is empty; one holding something new stays.
-            (What::Dir, Ok(meta)) if meta.is_dir() => {
-                let _ = fs::remove_dir(&original.path);
-                Ok(())
+            (What::Link { target }, Ok(meta)) if meta.file_type().is_symlink() && fs::read_link(&original.path).ok().as_ref() == Some(target) => {
+                remove_link(&original.path)
             }
+            // A folder goes once it is empty. One that still holds something
+            // stays: what changed (said already), what couldn't be copied
+            // (said separately), or something new (said here).
+            (What::Dir, Ok(meta)) if meta.is_dir() => match fs::remove_dir(&original.path) {
+                Ok(()) => Ok(()),
+                Err(_) if kept.iter().chain(&copied.skipped).any(|p| p.starts_with(&original.path)) => Ok(()),
+                Err(e) => Err(e),
+            },
             (_, Err(e)) if e.kind() == io::ErrorKind::NotFound => Ok(()),
             _ => Err(io::Error::other("changed")),
         };
