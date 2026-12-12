@@ -382,6 +382,7 @@ enum Cmd {
     View(ViewMode),
     NewTask,
     NewNote,
+    OpenFile,
     NewList,
     NewFolder,
     ToggleCompleted,
@@ -702,6 +703,7 @@ fn commands(st: &AppState) -> Vec<CmdInfo> {
     let none = String::new;
     push(Cmd::NewTask, "New task".into(), "add create todo item quick", "+", none(), keys(Shortcut::NewTask));
     push(Cmd::NewNote, "New note".into(), "add create markdown write page document", "\u{1f4dd}", none(), keys(Shortcut::NewNote));
+    push(Cmd::OpenFile, "Open file\u{2026}".into(), "document load folder outside edit anywhere txt md tex", "\u{1f4c2}", none(), keys(Shortcut::OpenFile));
     for s in Smart::ALL {
         let kw = match s {
             Smart::Today => "smart list due now overdue",
@@ -781,6 +783,10 @@ fn commands(st: &AppState) -> Vec<CmdInfo> {
     push(Cmd::CheckUpdates, "Check for updates".into(), "update upgrade new version release install download latest", "\u{2b07}", none(), none());
     push(Cmd::SaveNow, "Save now".into(), "write disk sync", "\u{1f4be}", none(), keys(Shortcut::Save));
     push(Cmd::ReloadNotes, "Reload notes from disk".into(), "rescan refresh files sync", "\u{1f504}", none(), none());
+    if let Some(doc) = st.outside.as_ref() {
+        let label = format!("Print {}\u{2026}", quoted(doc.label(), 40));
+        push(Cmd::PrintNote, label.into(), "printer paper pdf save export", "\u{1f5a8}", none(), keys(Shortcut::PrintNote));
+    }
     if let Some(note) = st.open_note.as_ref() {
         let label = format!("Version history of {}", quoted(note.title(), 40));
         push(Cmd::NoteHistory, label.into(), "versions earlier previous restore revisions changes undo", "\u{1f552}", none(), keys(Shortcut::VersionHistory));
@@ -797,7 +803,7 @@ fn cmd_available(st: &AppState, c: Cmd) -> bool {
     let notes = st.settings.notes_section;
     match c {
         Cmd::Go(_) | Cmd::View(_) | Cmd::NewTask | Cmd::NewList | Cmd::NewFolder | Cmd::ToggleCompleted | Cmd::Sort(_) | Cmd::GoTasks => tasks,
-        Cmd::NewNote | Cmd::GoNotes | Cmd::Graph | Cmd::ReloadNotes | Cmd::NoteHistory | Cmd::PrintNote => notes,
+        Cmd::NewNote | Cmd::OpenFile | Cmd::GoNotes | Cmd::Graph | Cmd::ReloadNotes | Cmd::NoteHistory | Cmd::PrintNote => notes,
         Cmd::GoCalendar | Cmd::NewEvent | Cmd::ImportCalendar | Cmd::SubscribeCalendar | Cmd::ExportCalendar => st.settings.calendar_section,
         _ => true,
     }
@@ -1323,6 +1329,10 @@ fn run_command(st: &mut AppState, c: Cmd) {
         Cmd::NewNote => {
             st.section = Section::Notes;
             st.notes_ui.request_new_note = true;
+        }
+        Cmd::OpenFile => {
+            st.section = Section::Notes;
+            st.notes_ui.request_open_file = true;
         }
         Cmd::NewList => {
             st.name_dialog = Some((NameDialog::NewList { folder: context_folder(st) }, String::new()));

@@ -267,6 +267,8 @@ pub enum PickKind {
     Font,
     /// A folder (where the Magnetite folder goes, or is now).
     Folder,
+    /// A document to open from any folder.
+    Document,
 }
 
 /// Show the system's "open file" dialog on a helper thread.
@@ -290,6 +292,7 @@ fn no_picker(kind: PickKind) -> &'static str {
         PickKind::Image => "No file chooser is available. Drop the image onto the note instead.",
         PickKind::Font => "No file chooser is available on this computer.",
         PickKind::Folder => "No folder chooser is available here.",
+        PickKind::Document => "No file chooser is available. Drop the document onto the window instead.",
     }
 }
 
@@ -317,11 +320,20 @@ pub(crate) fn pick_file(kind: PickKind) -> Picked {
             "Choose a font",
             "*.ttf *.otf *.ttc *.otc *.TTF *.OTF *.TTC *.OTC",
         ),
+        // Any file: Magnetite says which ones it can't edit, and why.
+        PickKind::Document => (
+            "Choose a document to open",
+            "",
+            "Documents (*.md;*.txt;*.tex)|*.md;*.markdown;*.txt;*.text;*.tex",
+            "Open a document",
+            "*.md *.markdown *.txt *.text *.tex *.MD *.TXT *.TEX",
+        ),
         PickKind::Folder => return pick_folder(),
     };
     let candidates: Vec<Command> = if cfg!(target_os = "macos") {
         let mut c = Command::new("/usr/bin/osascript");
-        c.args(["-e", &format!(r#"POSIX path of (choose file with prompt "{prompt}" of type {mac_types})"#)]);
+        let of_type = if mac_types.is_empty() { String::new() } else { format!(" of type {mac_types}") };
+        c.args(["-e", &format!(r#"POSIX path of (choose file with prompt "{prompt}"{of_type})"#)]);
         vec![c]
     } else if cfg!(windows) {
         let mut c = system_tool("", "WindowsPowerShell\\v1.0\\powershell.exe", "powershell.exe");
@@ -339,11 +351,18 @@ pub(crate) fn pick_file(kind: PickKind) -> Picked {
             PickKind::Image => "Images",
             PickKind::Font => "Fonts",
             PickKind::Folder => "Folders",
+            PickKind::Document => "Documents",
         };
         let mut z = Command::new("zenity");
         z.args(["--file-selection", &format!("--title={title}"), &format!("--file-filter={label} | {patterns}")]);
         let mut k = Command::new("kdialog");
         k.args(["--getopenfilename", ".", &format!("{patterns}|{label}")]);
+        if kind == PickKind::Document {
+            // Code and data files too: everything can be picked.
+            z.arg("--file-filter=All files | *");
+            k = Command::new("kdialog");
+            k.args(["--getopenfilename", ".", &format!("{patterns}|{label}\n*|All files")]);
+        }
         vec![z, k]
     };
     run_chooser(candidates, kind)
