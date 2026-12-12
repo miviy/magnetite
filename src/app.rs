@@ -287,7 +287,8 @@ impl MagnetiteApp {
             let settings = st.show_settings;
             let tasks = st.section == Section::Tasks && st.settings.tasks_section && !settings;
             let calendar = st.section == Section::Calendar && st.settings.calendar_section && !settings;
-            let note = st.section == Section::Notes && st.settings.notes_section && st.open_note.is_some() && !settings;
+            let open = st.open_note.is_some() || st.outside.is_some();
+            let note = st.section == Section::Notes && st.settings.notes_section && open && !settings;
             let typing = ctx.memory(|m| m.focused().is_some()) || (tasks && st.focus_quick_add);
             let task_actions = tasks && !typing && !st.palette.open && !egui::Popup::is_any_open(ctx);
             st.key_scopes = Active {
@@ -397,6 +398,10 @@ impl MagnetiteApp {
                 st.section = Section::Notes;
                 st.notes_ui.request_new_note = true;
             }
+            Action::OpenFile => {
+                st.section = Section::Notes;
+                st.notes_ui.request_open_file = true;
+            }
             Action::VersionHistory => {
                 if !st.notes_ui.close_history() {
                     st.notes_ui.request_history = true;
@@ -487,6 +492,19 @@ impl MagnetiteApp {
         }
 
         let idle = Duration::from_secs_f32(self.st.settings.autosave_secs);
+        // A document from another folder saves like a note. While another
+        // app's version waits for the user's choice it isn't tried again.
+        if let Some(edited) = self.st.outside.as_ref().filter(|d| d.conflict.is_none()).and_then(|d| d.note.last_edit) {
+            let remaining = (edited + idle).saturating_duration_since(now);
+            if !remaining.is_zero() || self.st.editor.composing() {
+                want(remaining.max(Duration::from_millis(250)));
+            } else if self.st.flush_outside() {
+                ctx.request_repaint();
+            } else if let Some(doc) = self.st.outside.as_mut().filter(|d| d.conflict.is_none()) {
+                doc.note.last_edit = Some(now + Duration::from_secs(5));
+                want(idle + Duration::from_secs(5));
+            }
+        }
         if let Some(edited) = self.st.open_note.as_ref().and_then(|note| note.last_edit) {
             let remaining = (edited + idle).saturating_duration_since(now);
             if !remaining.is_zero() || self.st.editor.composing() {
@@ -1378,6 +1396,8 @@ impl eframe::App for MagnetiteApp {
         self.handle_shortcuts(&ctx, ui.available_width());
         self.st.validate_section();
         self.st.validate_selection();
+        // Before the note under the pointer would take a dropped document.
+        crate::notes::ui::take_dropped(&ctx, &mut self.st);
 
         let integrated = self.st.integrated_title_bar;
         crate::chrome::resize_edges(&ctx, integrated);
@@ -1467,7 +1487,9 @@ fn search_button(ui: &mut egui::Ui, width: f32, compact: bool, sections: (bool, 
 /// change waits for the next automatic save. Details appear on hover.
 fn save_indicator(ui: &mut egui::Ui, st: &AppState) {
     let note = st.open_note.as_ref().filter(|_| st.section == Section::Notes);
-    let unsaved = st.store.dirty || st.events.dirty || st.settings_dirty || st.open_note.as_ref().is_some_and(|n| n.last_edit.is_some());
+    let outside = st.outside.as_ref().filter(|_| st.section == Section::Notes);
+    let unsaved = st.store.dirty || st.events.dirty || st.settings_dirty || st.open_note.as_ref().is_some_and(|n| n.last_edit.is_some())
+        || st.outside.as_ref().is_some_and(|d| d.is_dirty());
     let weak = ui.visuals().weak_text_color();
     let resp = if unsaved {
         ui.label(RichText::new("Saving\u{2026}").small().color(weak))
@@ -1485,6 +1507,13 @@ fn save_indicator(ui: &mut egui::Ui, st: &AppState) {
             if let Ok(path) = st.notes.abs(&note.rel) {
                 ui.weak(path.display().to_string());
             }
+        } else if let Some(doc) = outside {
+            if doc.conflict.is_some() {
+                ui.label("Waiting for you to choose a version (above the text)");
+            } else if let Some(m) = doc.note.disk_mtime {
+                ui.label(format!("File last saved {}", crate::notes::ui::relative_time(m, std::time::SystemTime::now())));
+            }
+            ui.weak(crate::notes::outside::shown(&doc.path));
         } else {
             ui.weak(format!("Data folder: {}", st.storage.root.display()));
         }
@@ -2821,6 +2850,131 @@ mod entry_tests {
         assert!(w.shows("Linked from 1") && w.shows("Lecture 1"));
         w.quit();
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    /// The names in a folder, sorted.
+    fn names_in(dir: &std::path::Path) -> Vec<String> {
+        let mut names: Vec<String> = std::fs::read_dir(dir).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect();
+        names.sort();
+        names
+    }
+
+    /// A document from another folder, through the whole window: dropped on
+    /// it, edited and saved in place with nothing written beside it; an edit
+    /// from another app waits for a choice; New note still goes to the Notes
+    /// database; Back returns to the document.
+    #[test]
+    fn a_document_from_another_folder_is_edited_in_place_and_new_notes_stay_in_the_notes_database() {
+        let base = std::env::temp_dir().join(format!("magnetite-outside-window-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let (root, elsewhere) = (base.join("Magnetite"), base.join("Elsewhere"));
+        std::fs::create_dir_all(&elsewhere).unwrap();
+        let report = elsewhere.join("Report.md");
+        std::fs::write(&report, "# Report\n\nFirst.\n").unwrap();
+        std::fs::write(elsewhere.join("Other.txt"), "other").unwrap();
+
+        let mut w = Window::open(&root);
+        w.frame(vec![]);
+        w.drop_files(&[&report]);
+        w.frame(vec![]);
+        let doc = w.app.st.outside.as_ref().expect("the dropped document is open");
+        assert_eq!(doc.path, std::fs::canonicalize(&report).unwrap());
+        assert!(w.app.st.open_note.is_none());
+        assert_eq!(w.app.st.section, Section::Notes);
+        assert!(w.shows("Report.md"));
+
+        crate::notes::editor::start_writing(&mut w.app.st.editor, "# Report\n\nFirst.\n".chars().count());
+        w.frame(vec![]);
+        w.frame(vec![Event::Text("More.".into())]);
+        w.key(Key::S, Modifiers::COMMAND);
+        let text = w.app.st.outside.as_ref().unwrap().note.text.clone();
+        assert!(text.contains("First.") && text.ends_with("More."), "{text:?}");
+        assert_eq!(std::fs::read_to_string(&report).unwrap(), text);
+        // Only the file changed: nothing beside it, and no copy among the notes.
+        assert_eq!(names_in(&elsewhere), ["Other.txt", "Report.md"]);
+        assert!(w.app.st.notes.entries.is_empty());
+
+        // Another app saves its own version while there are unsaved edits.
+        w.frame(vec![Event::Text(" Mine.".into())]);
+        std::fs::write(&report, "Theirs.\n").unwrap();
+        w.key(Key::S, Modifiers::COMMAND);
+        assert_eq!(std::fs::read_to_string(&report).unwrap(), "Theirs.\n");
+        assert!(!w.app.st.save_all(), "closing would keep the window open");
+        w.frame(vec![]);
+        assert!(w.shows("Changed in another app"));
+        // New note waits for the choice too, and makes no empty note.
+        w.key(Key::N, Modifiers::COMMAND | Modifiers::SHIFT);
+        w.frame(vec![]);
+        assert!(w.app.st.outside.is_some() && w.app.st.open_note.is_none());
+        assert!(!root.join("Notes database/Notes").exists());
+        w.click_text("Keep both");
+        assert_eq!(w.app.st.outside.as_ref().unwrap().note.text, "Theirs.\n");
+        assert_eq!(std::fs::read_to_string(&report).unwrap(), "Theirs.\n");
+        let mine = root.join("Notes database/Notes/Report (my version).md");
+        assert_eq!(std::fs::read_to_string(mine).unwrap(), format!("{text} Mine."));
+        assert_eq!(names_in(&elsewhere), ["Other.txt", "Report.md"]);
+        assert!(w.app.st.save_all());
+
+        // New note: in the Notes database, in place of the document.
+        w.key(Key::N, Modifiers::COMMAND | Modifiers::SHIFT);
+        w.frame(vec![Event::Text("Plan".into())]);
+        w.key(Key::S, Modifiers::COMMAND);
+        assert!(w.app.st.outside.is_none());
+        assert_eq!(w.app.st.open_note.as_ref().unwrap().rel, "Notes/Plan.md");
+        assert!(root.join("Notes database/Notes/Plan.md").is_file());
+        assert_eq!(names_in(&elsewhere), ["Other.txt", "Report.md"]);
+
+        // Back to the document, which the recent list also remembers.
+        w.app.st.notes_ui.request_nav.push(true);
+        w.frame(vec![]);
+        w.frame(vec![]);
+        assert_eq!(w.app.st.outside.as_ref().map(|d| d.name.as_str()), Some("Report.md"));
+        assert!(w.app.st.open_note.is_none());
+        let recent = std::fs::read_to_string(root.join("Settings/recent-files.json")).unwrap();
+        assert!(recent.contains("Report.md"));
+        w.quit();
+        std::fs::remove_dir_all(base).unwrap();
+    }
+
+    /// Dropped documents: one in the Notes database opens as a note,
+    /// Magnetite's own files are refused, and a file that isn't UTF-8 opens
+    /// read-only (typing is taken back and nothing is written).
+    #[test]
+    fn dropped_documents_open_where_they_belong_and_locked_ones_stay_untouched() {
+        let base = std::env::temp_dir().join(format!("magnetite-outside-drops-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let root = base.join("Magnetite");
+        std::fs::create_dir_all(root.join("Notes database/Class")).unwrap();
+        std::fs::write(root.join("Notes database/Class/Intro.md"), "# Intro\n").unwrap();
+        let old = base.join("Old/latin1.txt");
+        std::fs::create_dir_all(old.parent().unwrap()).unwrap();
+        std::fs::write(&old, b"caf\xe9\n").unwrap();
+
+        let mut w = Window::open(&root);
+        w.frame(vec![]);
+        w.drop_files(&[&root.join("Notes database/Class/Intro.md")]);
+        assert_eq!(w.app.st.open_note.as_ref().map(|n| n.rel.as_str()), Some("Class/Intro.md"));
+        assert!(w.app.st.outside.is_none());
+
+        std::fs::write(root.join("Exports/Tasks.md"), "- [ ] exported").unwrap();
+        w.drop_files(&[&root.join("Exports/Tasks.md")]);
+        assert!(w.app.st.toasts.iter().any(|t| t.text.contains("one of Magnetite\u{2019}s own files")));
+        assert_eq!(w.app.st.open_note.as_ref().map(|n| n.rel.as_str()), Some("Class/Intro.md"));
+
+        w.drop_files(&[&old]);
+        w.frame(vec![]);
+        assert!(w.app.st.open_note.is_none());
+        assert!(w.shows("Read-only"));
+        crate::notes::editor::start_writing(&mut w.app.st.editor, 0);
+        w.frame(vec![]);
+        w.frame(vec![Event::Text("x".into())]);
+        w.frame(vec![]);
+        assert_eq!(w.app.st.outside.as_ref().unwrap().note.text, "caf\u{fffd}\n");
+        assert!(w.app.st.save_all());
+        assert_eq!(std::fs::read(&old).unwrap(), b"caf\xe9\n");
+        assert_eq!(names_in(old.parent().unwrap()), ["latin1.txt"]);
+        w.quit();
+        std::fs::remove_dir_all(base).unwrap();
     }
 
     #[test]

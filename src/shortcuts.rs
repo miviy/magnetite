@@ -351,6 +351,8 @@ pub enum Action {
     Search,
     NewTask,
     NewNote,
+    /// Open a document from any folder.
+    OpenFile,
     /// The note graph, centred on the open note.
     Graph,
     /// Back and forward between the places visited in Notes.
@@ -397,6 +399,7 @@ impl Action {
         Self::Search,
         Self::NewTask,
         Self::NewNote,
+        Self::OpenFile,
         Self::Graph,
         Self::GoBack,
         Self::GoForward,
@@ -465,6 +468,7 @@ impl Action {
             Self::Search => "search",
             Self::NewTask => "new_task",
             Self::NewNote => "new_note",
+            Self::OpenFile => "open_file",
             Self::Graph => "note_graph",
             Self::GoBack => "go_back",
             Self::GoForward => "go_forward",
@@ -543,6 +547,7 @@ impl Action {
             Self::Search => "Search and commands",
             Self::NewTask => "New task",
             Self::NewNote => "New note",
+            Self::OpenFile => "Open file\u{2026}",
             Self::Graph => "Note graph",
             Self::GoBack => "Back (in Notes)",
             Self::GoForward => "Forward (in Notes)",
@@ -607,6 +612,7 @@ impl Action {
             Self::Search => "palette find command open go",
             Self::NewTask => "add create quick todo",
             Self::NewNote => "add create page document markdown",
+            Self::OpenFile => "document load folder outside edit anywhere",
             Self::Graph => "map links connections backlinks network web mind brain",
             Self::GoBack | Self::GoForward => "previous next history navigate return",
             Self::GoToTasks | Self::GoToNotes => "section switch",
@@ -643,6 +649,7 @@ impl Action {
             Self::Search
             | Self::NewTask
             | Self::NewNote
+            | Self::OpenFile
             | Self::Graph
             | Self::GoBack
             | Self::GoForward
@@ -685,7 +692,7 @@ impl Action {
         use crate::state::Section;
         match self {
             Self::NewTask | Self::GoToTasks => Some(Section::Tasks),
-            Self::NewNote | Self::GoToNotes | Self::Graph | Self::GoBack | Self::GoForward => Some(Section::Notes),
+            Self::NewNote | Self::OpenFile | Self::GoToNotes | Self::Graph | Self::GoBack | Self::GoForward => Some(Section::Notes),
             Self::GoToCalendar => Some(Section::Calendar),
             _ => match self.scope() {
                 Scope::Tasks | Scope::TaskList => Some(Section::Tasks),
@@ -701,6 +708,7 @@ impl Action {
             Self::Search => &[ch!(CMD, K), ch!(CMD, P), ch!(NONE, Slash)],
             Self::NewTask => &[ch!(CMD, N)],
             Self::NewNote => &[ch!(CMD_SHIFT, N)],
+            Self::OpenFile => &[ch!(CMD, O)],
             Self::Graph => &[ch!(CMD_SHIFT, G)],
             // As in browsers: ⌘[ and ⌘] on macOS (Option+arrows move by word
             // there), Alt+arrows elsewhere.

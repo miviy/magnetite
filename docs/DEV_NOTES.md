@@ -50,7 +50,8 @@ Key shared APIs:
   priority_color, list_color, pill, ellipsize, date_picker_button, time_picker}`.
 * Notes: `st.notes: NoteStore` (notes/store.rs), `st.open_note: Option<OpenNote>`,
   `st.open_note(rel)`, `st.flush_note()`. `OpenNote.last_edit = Some(Instant::now())` after edits
-  triggers idle auto-save in app.rs.
+  triggers idle auto-save in app.rs. `st.outside` is a document opened from another folder (see
+  "Documents from other folders"); it and `st.open_note` are never both set.
 
 ## Desktop design conventions
 
@@ -251,6 +252,41 @@ nothing here may lose a file, and nothing may leave the folder half-moved.
   change of folder gives the look to the folder that opens (`FolderChange`), not the one in use. The folder step
   re-runs `folder::check` only when the typed text changes. Its result goes to
   `st.folder_request`, which the shell takes with `take_folder_request`.
+
+## Documents from other folders (`notes/outside.rs`, `notes/ui/outside.rs`)
+
+**Open file…** (home page, + menu, palette, `Shortcut::OpenFile`), a dropped document, a link in
+such a document, the recent list and Back/Forward all go through `ui::outside::open_path`.
+`outside::place` canonicalizes the path first: a file inside `Notes database` opens as a note, a
+hidden one there (`.history`, `.trash`, dotfiles) or anything else inside the Magnetite folder is
+refused, and only the rest becomes `Place::Outside`. So nothing reaches Magnetite's own files by
+this route, and a `..` or a symlink can't make a note look like an outside file or the reverse.
+
+* **One open document.** `st.outside: Option<Box<OutsideDoc>>` holds an `OpenNote` (its `rel` is
+  the file name, plus `.txt` when the extension has no `Format`, so it is edited as plain text) and
+  the folder its picture links resolve against. Opening a note saves and closes it
+  (`leave_outside`), and opening it saves and closes the note. The editor gets `links: None`, so
+  it never suggests or rewrites note links, and it never writes: dropped pictures are refused with
+  a toast, since copying them would mean writing beside the file.
+* **Writing only the file.** `OutsideDoc::save` writes through `storage::temp_file_in` beside the
+  file and renames it over, after copying the permissions (and group, and on macOS extended
+  attributes and ACLs). It writes in place instead (`write_over`: write, `set_len`, sync) when a
+  rename would change what the file is: a hard link, a file owned by another account, or a folder
+  that refuses new files. It never makes a folder. A file deleted while open is made again only if
+  its folder is still there, with `rename_no_replace` and its old permissions, and the doc says so.
+* **Never writing what can't be written.** A read-only file (permissions, macOS locked flags or
+  `access(W_OK)`) or one that isn't UTF-8 opens `locked`: the editor is read-only, edits are put
+  back with `take_back` and one toast, and saving does nothing. Reads use `O_NONBLOCK`, accept
+  only regular files and stop at `MAX_EDIT_BYTES`, so a FIFO or a huge file can't hang the window.
+* **Other apps.** `check_disk` runs on the Notes rescan cadence (a stamp check, with a full read
+  when the window regains focus). Without unsaved edits the doc takes the new text (`Disk::Reloaded`). With
+  unsaved edits it sets `conflict` and nothing is written until the user picks Keep mine, Use
+  theirs or Keep both (theirs stays in the file, ours becomes a new note in the Notes database).
+  Autosave in `app.rs` skips a doc in conflict.
+* **Recent list.** `Settings/recent-files.json` (`Storage::recent_files_path`) keeps up to
+  `RECENT_MAX` absolute paths, read the first time the home page shows. Only paths: no text.
+* No version history, no link index entry and no backlinks for these documents. Print goes
+  through `print::print_outside` with the document's folder as the root for pictures.
 
 ## MCP server (`mcp/`)
 
