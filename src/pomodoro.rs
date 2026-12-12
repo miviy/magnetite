@@ -119,6 +119,22 @@ pub fn fmt_countdown(remaining: Duration) -> String {
     if h > 0 { format!("{h}:{m:02}:{sec:02}") } else { format!("{m:02}:{sec:02}") }
 }
 
+/// The countdown in whole minutes, rounded up ("25 min", "1 h 05 min"),
+/// for when seconds are hidden.
+pub fn fmt_minutes(remaining: Duration) -> String {
+    let m = display_secs(remaining).div_ceil(60);
+    if m >= 60 { format!("{} h {:02} min", m / 60, m % 60) } else { format!("{m} min") }
+}
+
+/// Delay until the minutes shown by [`fmt_minutes`] change (plus a little
+/// slack), so a timer without seconds repaints once a minute.
+pub fn until_next_minute(remaining: Duration) -> Duration {
+    const SLACK: Duration = Duration::from_millis(5);
+    let shown = display_secs(remaining).div_ceil(60);
+    let next = Duration::from_secs(shown.saturating_sub(1) * 60);
+    remaining.saturating_sub(next).max(Duration::from_millis(1)) + SLACK
+}
+
 /// Delay until the countdown display changes next (plus a little slack so
 /// we wake just *after* the boundary, never just before it).
 pub fn until_next_second(remaining: Duration) -> Duration {
@@ -300,9 +316,14 @@ impl Pomodoro {
         }
     }
 
-    /// When the UI next needs repainting for the countdown, if at all.
-    pub fn next_repaint(&self, now: SystemTime) -> Option<Duration> {
-        if self.is_running() { Some(until_next_second(self.remaining(now))) } else { None }
+    /// When the UI next needs repainting for the countdown, if at all: each
+    /// second, or each minute while seconds are hidden.
+    pub fn next_repaint(&self, now: SystemTime, seconds: bool) -> Option<Duration> {
+        if !self.is_running() {
+            return None;
+        }
+        let remaining = self.remaining(now);
+        Some(if seconds { until_next_second(remaining) } else { until_next_minute(remaining) })
     }
 
     /// Focus sessions left until the next long break (`None` if long breaks
@@ -360,18 +381,26 @@ pub fn stop(st: &mut AppState) {
 pub fn tick(st: &mut AppState) -> Option<Duration> {
     let now = SystemTime::now();
     st.pomodoro.roll_day(st.today);
+    if !st.settings.focus_timer {
+        // Turned off in Settings: a session that was running ends here.
+        if st.pomodoro.is_active() {
+            st.pomodoro.stop(now);
+        }
+        return None;
+    }
     if let Some(ev) = st.pomodoro.advance(now, &st.settings) {
         handle_event(st, ev);
         // Housekeeping runs after drawing, so show the new phase on the next frame.
         return Some(Duration::ZERO);
     }
-    st.pomodoro.next_repaint(now)
+    st.pomodoro.next_repaint(now, st.settings.pomodoro_show_seconds)
 }
 
 fn handle_event(st: &mut AppState, ev: Event) {
     match ev {
         Event::WorkDone { task, minutes: _, next } => {
-            if let Some(t) = task.filter(|id| st.store.task(*id).is_some()).and_then(|id| st.store.task_mut(id)) {
+            let counted = task.filter(|_| st.settings.pomodoro_count_sessions);
+            if let Some(t) = counted.filter(|id| st.store.task(*id).is_some()).and_then(|id| st.store.task_mut(id)) {
                 t.pomodoros = t.pomodoros.saturating_add(1);
             }
             let brk = minutes_of(phase_len(next, &st.settings));
@@ -381,7 +410,7 @@ fn handle_event(st: &mut AppState, ev: Event) {
             } else {
                 format!("Your {brk}-minute {kind} has started.")
             };
-            if st.settings.notifications {
+            if notify(&st.settings) {
                 crate::reminders::notify("Focus session complete", &message);
             }
             st.toast_ok(format!("Focus session complete. {message}"));
@@ -394,12 +423,17 @@ fn handle_event(st: &mut AppState, ev: Event) {
             } else {
                 "Start another focus session when you're ready."
             };
-            if st.settings.notifications {
+            if notify(&st.settings) {
                 crate::reminders::notify("Break over", message);
             }
             st.toast(format!("Break over. {message}"));
         }
     }
+}
+
+/// Whether the ends of sessions and breaks send a desktop notification.
+fn notify(s: &Settings) -> bool {
+    s.notifications && s.pomodoro_notify
 }
 
 // ---------------------------------------------------------------------------
@@ -554,7 +588,8 @@ fn running_widget(ui: &mut egui::Ui, st: &mut AppState, pal: &theme::Palette) {
         return;
     }
 
-    if let Some(title) = linked.filter(|_| ui.available_width() > 270.0).and_then(|id| task_title(st, Some(id))) {
+    let show_task = st.settings.pomodoro_show_task && ui.available_width() > 270.0;
+    if let Some(title) = linked.filter(|_| show_task).and_then(|id| task_title(st, Some(id))) {
         let short = widgets::ellipsize(&title, 24);
         let r = ui
             .add(egui::Label::new(RichText::new(short).small().color(pal.muted)).sense(Sense::click()))
@@ -577,9 +612,15 @@ fn running_widget(ui: &mut egui::Ui, st: &mut AppState, pal: &theme::Palette) {
         let ends = chrono::Local::now() + chrono::Duration::from_std(remaining).unwrap_or_else(|_| chrono::Duration::zero());
         format!("{} ends at {}", phase.label(), widgets::friendly_time(ends.time()))
     };
+    let seconds = st.settings.pomodoro_show_seconds;
+    let countdown = if seconds { fmt_countdown(remaining) } else { fmt_minutes(remaining) };
+    if !paused {
+        // From the time drawn, so a boundary crossed before housekeeping runs isn't missed.
+        ui.ctx().request_repaint_after(if seconds { until_next_second(remaining) } else { until_next_minute(remaining) });
+    }
     let r = ui
         .add(
-            egui::Label::new(RichText::new(fmt_countdown(remaining)).monospace().strong().color(color))
+            egui::Label::new(RichText::new(countdown).monospace().strong().color(color))
                 .sense(Sense::click()),
         )
         .on_hover_text(format!("{time_tip}\n{tip}"));
@@ -617,7 +658,7 @@ mod tests {
         let p = Pomodoro::default();
         assert_eq!(p.phase, Phase::Idle);
         assert!(!p.is_active() && !p.is_running() && !p.is_paused());
-        assert_eq!(p.next_repaint(SystemTime::now()), None);
+        assert_eq!(p.next_repaint(SystemTime::now(), true), None);
         assert_eq!(p.remaining(SystemTime::now()), Duration::ZERO);
     }
 
@@ -673,11 +714,11 @@ mod tests {
         assert!(matches!(p.advance(finished, &s), Some(Event::WorkDone { next: Phase::LongBreak, .. })));
         let resume_at = finished + mins(60);
         assert_eq!(p.advance(resume_at, &s), None);
-        assert_eq!(p.next_repaint(resume_at), None);
+        assert_eq!(p.next_repaint(resume_at, true), None);
         assert_eq!(p.remaining(resume_at), mins(15));
 
         p.resume(resume_at);
-        assert!(p.next_repaint(resume_at).is_some());
+        assert!(p.next_repaint(resume_at, true).is_some());
         let wake = resume_at + mins(90);
         assert_eq!(p.advance(wake, &s), Some(Event::BreakDone));
         assert_eq!((p.phase, p.task, p.remaining(wake)), (Phase::Work, Some(4), mins(25)));
@@ -727,7 +768,7 @@ mod tests {
         p.start_work(None, t0, &s);
         p.pause(t0 + mins(5));
         assert!(p.is_paused());
-        assert_eq!(p.next_repaint(t0 + mins(5)), None);
+        assert_eq!(p.next_repaint(t0 + mins(5), true), None);
         // Time passes while paused: nothing happens.
         assert_eq!(p.advance(t0 + mins(100), &s), None);
         assert_eq!(p.remaining(t0 + mins(100)), mins(20));
@@ -852,6 +893,53 @@ mod tests {
         let rem = Duration::from_millis(1500);
         let after = rem - until_next_second(rem);
         assert_eq!(display_secs(after), display_secs(rem) - 1);
+    }
+
+    #[test]
+    fn turning_the_timer_off_stops_it_and_sessions_count_only_when_asked() {
+        let root = std::env::temp_dir().join(format!("magnetite-pomodoro-settings-{}", std::process::id()));
+        let mut st = AppState::new(crate::storage::Storage::new(root.clone()));
+        let task = st.store.add_task(st.store.inbox_id(), "Essay");
+        st.settings.pomodoro_count_sessions = false;
+        start(&mut st, Some(task));
+        handle_event(&mut st, Event::WorkDone { task: Some(task), minutes: 25, next: Phase::ShortBreak });
+        assert_eq!(st.store.task(task).unwrap().pomodoros, 0, "not counted");
+        st.settings.pomodoro_count_sessions = true;
+        handle_event(&mut st, Event::WorkDone { task: Some(task), minutes: 25, next: Phase::ShortBreak });
+        assert_eq!(st.store.task(task).unwrap().pomodoros, 1);
+        // Off in Settings: a running session ends at the next tick, and nothing repaints for it.
+        assert!(st.pomodoro.is_active());
+        st.settings.focus_timer = false;
+        assert_eq!(tick(&mut st), None);
+        assert!(!st.pomodoro.is_active());
+        assert!(!notify(&Settings { pomodoro_notify: false, ..Settings::default() }));
+        assert!(!notify(&Settings { notifications: false, ..Settings::default() }));
+        assert!(notify(&Settings::default()));
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn without_seconds_the_timer_shows_minutes_and_repaints_once_a_minute() {
+        assert_eq!(fmt_minutes(mins(25)), "25 min");
+        assert_eq!(fmt_minutes(mins(24) + Duration::from_millis(1)), "25 min", "rounds up like the countdown");
+        assert_eq!(fmt_minutes(Duration::from_secs(30)), "1 min");
+        assert_eq!(fmt_minutes(mins(65)), "1 h 05 min");
+        let slack = Duration::from_millis(5);
+        // 25:00 shows "25 min" until 24:00 is left.
+        assert_eq!(until_next_minute(mins(25)), mins(1) + slack);
+        assert_eq!(until_next_minute(mins(24) + Duration::from_secs(10)), Duration::from_secs(10) + slack);
+        // The last minute: wake at the end of the phase.
+        assert_eq!(until_next_minute(Duration::from_secs(40)), Duration::from_secs(40) + slack);
+        for rem in [mins(25), mins(3) + Duration::from_millis(1), Duration::from_secs(61)] {
+            let after = rem - until_next_minute(rem);
+            assert_eq!(fmt_minutes(after), fmt_minutes(rem - mins(1)), "{rem:?}");
+            assert_ne!(fmt_minutes(after), fmt_minutes(rem), "{rem:?}");
+        }
+        let mut p = Pomodoro::default();
+        let t0 = SystemTime::now();
+        p.start_work(None, t0, &settings());
+        assert_eq!(p.next_repaint(t0, false), Some(mins(1) + slack));
+        assert_eq!(p.next_repaint(t0, true), Some(Duration::from_secs(1) + slack));
     }
 
     #[test]

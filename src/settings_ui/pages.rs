@@ -1,0 +1,480 @@
+//! The pages of Settings: their names, icons and order in the sidebar, the
+//! search index of every setting, and what "Restore defaults" puts back on
+//! each page.
+//!
+//! The index is a table rather than something gathered by drawing the
+//! pages, so searching costs nothing while Settings is closed and little
+//! while it is open. `tests_window` draws every page and checks that the
+//! table and the pages name the same rows, so a new setting can't be left
+//! out of search.
+
+use super::SettingsTab;
+use crate::icons::Icon;
+use crate::model::{ImageStorage, Settings};
+
+/// The sidebar: groups of pages under a heading.
+pub(super) const NAV: [(&str, &[SettingsTab]); 3] = [
+    ("Personalize", &[SettingsTab::General, SettingsTab::Appearance, SettingsTab::Fonts, SettingsTab::Layout]),
+    ("Apps", &[SettingsTab::Tasks, SettingsTab::Calendar, SettingsTab::Notes, SettingsTab::Focus]),
+    (
+        "System",
+        &[SettingsTab::Notifications, SettingsTab::Shortcuts, SettingsTab::Mcp, SettingsTab::Advanced, SettingsTab::Updates],
+    ),
+];
+
+impl SettingsTab {
+    /// Every page, in sidebar order.
+    pub(super) fn all() -> impl Iterator<Item = SettingsTab> {
+        NAV.into_iter().flat_map(|(_, pages)| pages.iter().copied())
+    }
+
+    pub(super) fn label(self) -> &'static str {
+        match self {
+            Self::General => "General",
+            Self::Appearance => "Appearance",
+            Self::Fonts => "Fonts",
+            Self::Layout => "Layout",
+            Self::Tasks => "Tasks",
+            Self::Calendar => "Calendar",
+            Self::Notes => "Notes",
+            Self::Focus => "Focus timer",
+            Self::Notifications => "Notifications",
+            Self::Shortcuts => "Shortcuts",
+            Self::Mcp => "AI assistants",
+            Self::Advanced => "Data & storage",
+            Self::Updates => "Updates",
+        }
+    }
+
+    pub(super) fn icon(self) -> Icon {
+        match self {
+            Self::General => Icon::Gear,
+            Self::Appearance => Icon::Contrast,
+            Self::Fonts => Icon::Font,
+            Self::Layout => Icon::Layout,
+            Self::Tasks => Icon::Check,
+            Self::Calendar => Icon::Calendar,
+            Self::Notes => Icon::Page,
+            Self::Focus => Icon::Timer,
+            Self::Notifications => Icon::Bell,
+            Self::Shortcuts => Icon::Keyboard,
+            Self::Mcp => Icon::Plug,
+            Self::Advanced => Icon::Folder,
+            Self::Updates => Icon::ArrowDown,
+        }
+    }
+
+    /// One line under the page's name.
+    pub(super) fn about(self) -> &'static str {
+        match self {
+            Self::General => "How Magnetite starts, shows dates and times, and helps as you go.",
+            Self::Appearance => "Theme, colour, size and the window's frame.",
+            Self::Fonts => "Typefaces for the interface, notes, headings and code.",
+            Self::Layout => "Choose what the window shows: sections, the top bar and the sidebars.",
+            Self::Tasks => "Task lists, what each task shows, the board and the matrix.",
+            Self::Calendar => "The calendar's views, its time grid and new events.",
+            Self::Notes => "Writing, documents, daily notes, links and pictures.",
+            Self::Focus => "Focus sessions and breaks, and what the timer shows.",
+            Self::Notifications => "Desktop alerts for reminders and the focus timer.",
+            Self::Shortcuts => "Change, add or remove the keys for any action.",
+            Self::Mcp => "Let AI assistants such as Claude use your tasks, calendar and notes, and decide what they may do.",
+            Self::Advanced => "Where your data lives, exports and archived tasks.",
+            Self::Updates => "Your version of Magnetite, and new ones.",
+        }
+    }
+
+    /// Extra words a search for this page may use.
+    fn words(self) -> &'static str {
+        match self {
+            Self::General => "preferences startup",
+            Self::Appearance => "look dark light colour color theme",
+            Self::Fonts => "typeface text",
+            Self::Layout => "hide show customize sidebar toolbar top bar",
+            Self::Tasks => "todo to-do list",
+            Self::Calendar => "events schedule",
+            Self::Notes => "editor markdown documents writing",
+            Self::Focus => "pomodoro timer break",
+            Self::Notifications => "alerts reminders",
+            Self::Shortcuts => "keys hotkeys keyboard",
+            Self::Mcp => "mcp ai claude chatgpt codex assistant",
+            Self::Advanced => "data folder location startup move backup export archive storage",
+            Self::Updates => "version upgrade release about",
+        }
+    }
+}
+
+/// A setting as search finds it: the page, the group and the row's label.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct Entry {
+    pub tab: SettingsTab,
+    pub group: &'static str,
+    pub label: &'static str,
+    /// Other words someone might look for it by.
+    pub words: &'static str,
+}
+
+const fn e(tab: SettingsTab, group: &'static str, label: &'static str, words: &'static str) -> Entry {
+    Entry { tab, group, label, words }
+}
+
+use SettingsTab as T;
+
+/// Every row on every page. Keep in step with the pages (a test checks).
+pub(super) const INDEX: &[Entry] = &[
+    e(T::General, "Startup", "Open on launch", "start section first last"),
+    e(T::General, "Date and time", "Week starts on", "monday sunday first day"),
+    e(T::General, "Date and time", "Clock", "24 hour 12 hour am pm time format"),
+    e(T::General, "Help and motion", "Tool tips", "tooltips hover help explanations"),
+    e(T::General, "Help and motion", "Hover delay", "tooltip wait"),
+    e(T::General, "Help and motion", "Messages stay for", "toasts notices corner seconds"),
+    e(T::General, "Help and motion", "Reduce motion", "animations accessibility smooth scrolling"),
+    e(T::General, "Help and motion", "Keyboard shortcuts", "cheat sheet keys list help"),
+    e(T::Appearance, "Theme", "Theme", "dark light system mode night"),
+    e(T::Appearance, "Theme", "Accent colour", "color highlight tint"),
+    e(T::Appearance, "Size", "Zoom", "scale bigger smaller text size interface"),
+    e(T::Appearance, "Size", "Sidebar width", "panel"),
+    e(T::Appearance, "Window", "Standard title bar", "frame decorations system"),
+    e(T::Fonts, "Fonts", "Fonts for", "per area each one font"),
+    e(T::Fonts, "Fonts", "Text", "font typeface"),
+    e(T::Fonts, "Fonts", "Interface", "font menus"),
+    e(T::Fonts, "Fonts", "Note text", "font body"),
+    e(T::Fonts, "Fonts", "Headings", "font titles"),
+    e(T::Fonts, "Fonts", "Code", "monospace font"),
+    e(T::Layout, "Sections", "Tasks", "hide show section turn off"),
+    e(T::Layout, "Sections", "Calendar", "hide show section turn off"),
+    e(T::Layout, "Sections", "Notes", "hide show section turn off"),
+    e(T::Layout, "Top bar", "Search", "hide command palette field"),
+    e(T::Layout, "Top bar", "Focus timer", "hide pomodoro turn off"),
+    e(T::Layout, "Top bar", "Keyboard shortcuts button", "hide keys"),
+    e(T::Layout, "Top bar", "Save status", "hide saving check mark indicator"),
+    e(T::Layout, "Tasks sidebar", "Tasks sidebar", "hide reorder smart lists tags"),
+    e(T::Layout, "Notes sidebar", "Notes sidebar", "hide reorder notebooks trash graph daily"),
+    e(T::Tasks, "Lists", "Open on startup", "smart list today first"),
+    e(T::Tasks, "Lists", "Task view", "list board kanban matrix calendar"),
+    e(T::Tasks, "Lists", "Sort by", "order due priority title"),
+    e(T::Tasks, "Lists", "Show completed tasks", "done finished hide"),
+    e(T::Tasks, "Task rows", "Compact rows", "density dense"),
+    e(T::Tasks, "Task rows", "Details shown", "due date repeat reminder subtasks notes estimate focus sessions list tags hide"),
+    e(T::Tasks, "Board", "Columns", "kanban group by status priority list due"),
+    e(T::Tasks, "Matrix", "Urgent when due within", "eisenhower days"),
+    e(T::Tasks, "Completed tasks", "Archive completed after", "auto archive cleanup memory days never"),
+    e(T::Calendar, "Views", "Open in", "day week month"),
+    e(T::Calendar, "Views", "Weekends in Week view", "saturday sunday workweek"),
+    e(T::Calendar, "Day and Week grid", "Scroll to", "start hour morning"),
+    e(T::Calendar, "Day and Week grid", "Hour height", "zoom rows size"),
+    e(T::Calendar, "New events", "Length", "duration default minutes"),
+    e(T::Calendar, "New events", "Alert", "reminder notification before"),
+    e(T::Notes, "Writing", "Editing", "formatted markdown source wysiwyg mode"),
+    e(T::Notes, "Writing", "Font size", "text size bigger"),
+    e(T::Notes, "Writing", "Text column width", "line length readability"),
+    e(T::Notes, "Writing", "Notebook paper", "lines ruled lined"),
+    e(T::Notes, "Writing", "Continue lists on Enter", "bullets numbers"),
+    e(T::Notes, "Note page", "Formatting toolbar", "hide tools"),
+    e(T::Notes, "Note page", "Heading outline", "hide table of contents"),
+    e(T::Notes, "Note page", "Word count", "hide characters"),
+    e(T::Notes, "Note page", "Linked notes", "backlinks hide panel"),
+    e(T::Notes, "Documents", "New notes", "format markdown text latex"),
+    e(T::Notes, "Documents", "Markdown in plain text", "txt"),
+    e(T::Notes, "Daily notes", "Notebook", "daily journal folder name"),
+    e(T::Notes, "Daily notes", "Tasks due today", "daily journal agenda"),
+    e(T::Notes, "Links", "Suggest notes after [[", "wiki links autocomplete"),
+    e(T::Notes, "Links", "Suggestions shown", "wiki links count"),
+    e(T::Notes, "Links", "Update links when notes move", "rename wiki links"),
+    e(T::Notes, "Images", "Keep dropped images in", "pictures attachments folder"),
+    e(T::Notes, "Images", "Shared folder", "pictures attachments"),
+    e(T::Notes, "Images", "Show images", "pictures inline hover links"),
+    e(T::Notes, "Images", "Widest image", "pictures size"),
+    e(T::Notes, "Images", "Tallest image", "pictures size"),
+    e(T::Notes, "Saving and files", "Autosave delay", "save typing seconds"),
+    e(T::Notes, "Saving and files", "Look for outside changes", "rescan refresh sync other apps files"),
+    e(T::Notes, "Toolbar tools", "Toolbar tools", "formatting buttons reorder hide"),
+    e(T::Focus, "Focus timer", "Focus timer", "pomodoro turn off hide"),
+    e(T::Focus, "Focus timer", "Focus session", "pomodoro length minutes work"),
+    e(T::Focus, "Focus timer", "Short break", "pomodoro minutes"),
+    e(T::Focus, "Focus timer", "Long break", "pomodoro minutes"),
+    e(T::Focus, "Focus timer", "Long break every", "pomodoro sessions cycle"),
+    e(T::Focus, "Sessions", "Start breaks automatically", "pomodoro auto"),
+    e(T::Focus, "Sessions", "Start next focus automatically", "pomodoro auto"),
+    e(T::Focus, "Sessions", "Count sessions on tasks", "pomodoro tally"),
+    e(T::Focus, "While it runs", "Show seconds", "pomodoro countdown power battery"),
+    e(T::Focus, "While it runs", "Show the task", "pomodoro name"),
+    e(T::Notifications, "Desktop notifications", "Desktop notifications", "alerts system banners"),
+    e(T::Notifications, "Desktop notifications", "Test notification", "try sample"),
+    e(T::Notifications, "Task reminders", "Default reminder", "timed tasks before quick add"),
+    e(T::Notifications, "Task reminders", "Snooze for", "later minutes"),
+    e(T::Notifications, "Focus timer", "Session and break ends", "pomodoro alert"),
+    e(T::Mcp, "AI assistants (MCP)", "Allow assistants", "turn off mcp ai"),
+    e(T::Updates, "Automatic check", "Check once a day", "updates daily automatic"),
+];
+
+/// The settings `query` finds (the label first, then the other words), best
+/// first. Assistant permissions are listed from `mcp::access`.
+pub(super) fn search(query: &str) -> Vec<Entry> {
+    let words: Vec<String> = query.split_whitespace().map(str::to_lowercase).collect();
+    if words.is_empty() {
+        return Vec::new();
+    }
+    let perms = crate::mcp::access::Perm::ALL.into_iter().map(|p| Entry {
+        tab: SettingsTab::Mcp,
+        group: p.area().label(),
+        label: p.label(),
+        words: "assistant ai mcp permission allow",
+    });
+    let pages = SettingsTab::all().map(|tab| Entry { tab, group: "", label: tab.label(), words: tab.words() });
+    let mut found: Vec<(u8, Entry)> = pages
+        .chain(INDEX.iter().copied())
+        .chain(perms)
+        .filter_map(|entry| {
+            let label = entry.label.to_lowercase();
+            let all = format!("{label} {} {} {}", entry.group, entry.tab.label(), entry.words).to_lowercase();
+            if !words.iter().all(|w| all.contains(w.as_str())) {
+                return None;
+            }
+            let whole = words.join(" ");
+            let rank = if label.starts_with(&whole) {
+                0
+            } else if words.iter().all(|w| label.contains(w.as_str())) {
+                1
+            } else {
+                2
+            };
+            Some((rank, entry))
+        })
+        .collect();
+    // Stable: equal ranks keep the order of the pages.
+    found.sort_by_key(|(rank, _)| *rank);
+    found.into_iter().map(|(_, entry)| entry).collect()
+}
+
+/// The row to mark when `entry` is opened, with the settings as they are:
+/// a row shown only for some values points to the setting that shows it.
+/// `None` for a page, which has no row to mark.
+pub(super) fn row_to_mark(entry: &Entry, s: &Settings) -> Option<&'static str> {
+    if entry.group.is_empty() {
+        return None;
+    }
+    Some(match (entry.tab, entry.label) {
+        (SettingsTab::Notes, "Shared folder") if s.image_storage != ImageStorage::SharedFolder => "Keep dropped images in",
+        (SettingsTab::Fonts, "Interface" | "Note text" | "Headings") if !s.fonts.per_area => "Fonts for",
+        (SettingsTab::Fonts, "Text") if s.fonts.per_area => "Fonts for",
+        (_, label) => label,
+    })
+}
+
+/// Put every setting on `tab` back to its default. Data the page lists
+/// (font files and their checks) stays; pages with their own way back
+/// (Shortcuts, AI assistants) and those without a setting of their own
+/// change nothing here.
+pub(super) fn reset(tab: SettingsTab, s: &mut Settings, d: &Settings) {
+    match tab {
+        SettingsTab::General => {
+            s.startup_section.clone_from(&d.startup_section);
+            s.week_starts_monday = d.week_starts_monday;
+            s.clock_24h = d.clock_24h;
+            s.tool_tips = d.tool_tips;
+            s.tooltip_delay_ms = d.tooltip_delay_ms;
+            s.toast_secs = d.toast_secs;
+            s.reduce_motion = d.reduce_motion;
+        }
+        SettingsTab::Appearance => {
+            s.theme = d.theme;
+            s.accent = d.accent;
+            s.zoom = d.zoom;
+            s.sidebar_width = d.sidebar_width;
+            s.standard_title_bar = d.standard_title_bar;
+        }
+        SettingsTab::Fonts => {
+            let f = &mut s.fonts;
+            f.per_area = d.fonts.per_area;
+            f.interface.clone_from(&d.fonts.interface);
+            f.notes.clone_from(&d.fonts.notes);
+            f.headings.clone_from(&d.fonts.headings);
+            f.code.clone_from(&d.fonts.code);
+        }
+        SettingsTab::Layout => {
+            s.tasks_section = d.tasks_section;
+            s.calendar_section = d.calendar_section;
+            s.notes_section = d.notes_section;
+            s.top_bar = d.top_bar.clone();
+            s.focus_timer = d.focus_timer;
+            s.task_sidebar = d.task_sidebar.clone();
+            s.note_sidebar = d.note_sidebar.clone();
+        }
+        SettingsTab::Tasks => {
+            s.startup_list = d.startup_list;
+            s.view = d.view;
+            s.sort = d.sort;
+            s.show_completed = d.show_completed;
+            s.compact_task_rows = d.compact_task_rows;
+            s.task_details = d.task_details;
+            s.show_task_tags = d.show_task_tags;
+            s.board_group.clone_from(&d.board_group);
+            s.auto_urgent_days = d.auto_urgent_days;
+            s.auto_archive_days = d.auto_archive_days;
+        }
+        SettingsTab::Calendar => {
+            s.calendar_view = d.calendar_view;
+            s.calendar_weekends = d.calendar_weekends;
+            s.calendar_day_start = d.calendar_day_start;
+            s.calendar_hour_height = d.calendar_hour_height;
+            s.calendar_event_minutes = d.calendar_event_minutes;
+            s.calendar_alert_min = d.calendar_alert_min;
+        }
+        SettingsTab::Notes => {
+            s.editor_markdown = d.editor_markdown;
+            s.editor_font_size = d.editor_font_size;
+            s.editor_max_width = d.editor_max_width;
+            s.editor_notebook_paper = d.editor_notebook_paper;
+            s.editor_continue_lists = d.editor_continue_lists;
+            s.editor_show_toolbar = d.editor_show_toolbar;
+            s.editor_show_outline = d.editor_show_outline;
+            s.editor_show_word_count = d.editor_show_word_count;
+            s.editor_show_backlinks = d.editor_show_backlinks;
+            s.note_format.clone_from(&d.note_format);
+            s.markdown_in_text = d.markdown_in_text;
+            s.daily_notebook.clone_from(&d.daily_notebook);
+            s.daily_note_tasks = d.daily_note_tasks;
+            s.link_suggestions = d.link_suggestions;
+            s.link_suggestion_rows = d.link_suggestion_rows;
+            s.link_auto_update = d.link_auto_update;
+            s.image_storage = d.image_storage;
+            s.image_folder.clone_from(&d.image_folder);
+            s.image_display = d.image_display;
+            s.image_width = d.image_width;
+            s.image_max_height = d.image_max_height;
+            s.autosave_secs = d.autosave_secs;
+            s.notes_rescan_secs = d.notes_rescan_secs;
+            s.note_toolbar.clone_from(&d.note_toolbar);
+            s.format_toolbars.clone_from(&d.format_toolbars);
+        }
+        SettingsTab::Focus => {
+            s.focus_timer = d.focus_timer;
+            s.pomodoro_work_min = d.pomodoro_work_min;
+            s.pomodoro_short_break_min = d.pomodoro_short_break_min;
+            s.pomodoro_long_break_min = d.pomodoro_long_break_min;
+            s.pomodoro_long_every = d.pomodoro_long_every;
+            s.pomodoro_auto_start_breaks = d.pomodoro_auto_start_breaks;
+            s.pomodoro_auto_start_focus = d.pomodoro_auto_start_focus;
+            s.pomodoro_count_sessions = d.pomodoro_count_sessions;
+            s.pomodoro_show_seconds = d.pomodoro_show_seconds;
+            s.pomodoro_show_task = d.pomodoro_show_task;
+        }
+        SettingsTab::Notifications => {
+            s.notifications = d.notifications;
+            s.default_reminder_min = d.default_reminder_min;
+            s.reminder_snooze_min = d.reminder_snooze_min;
+            s.pomodoro_notify = d.pomodoro_notify;
+        }
+        SettingsTab::Updates => s.check_for_updates = d.check_for_updates,
+        SettingsTab::Shortcuts | SettingsTab::Mcp | SettingsTab::Advanced => {}
+    }
+}
+
+/// Whether "Restore defaults" would change anything on `tab`.
+pub(super) fn differs(tab: SettingsTab, s: &Settings, d: &Settings) -> bool {
+    let mut restored = s.clone();
+    reset(tab, &mut restored, d);
+    restored != *s
+}
+
+/// Pages that end with "Restore defaults".
+pub(super) fn has_restore(tab: SettingsTab) -> bool {
+    !matches!(tab, SettingsTab::Shortcuts | SettingsTab::Mcp | SettingsTab::Advanced)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn every_page_is_in_the_sidebar_once() {
+        let pages: Vec<SettingsTab> = SettingsTab::all().collect();
+        for page in &pages {
+            assert_eq!(pages.iter().filter(|p| *p == page).count(), 1, "{page:?}");
+            assert!(!page.label().is_empty() && !page.about().is_empty());
+        }
+        assert_eq!(pages.len(), 13);
+    }
+
+    #[test]
+    fn search_finds_by_label_by_other_words_and_by_page() {
+        let labels = |q: &str| search(q).iter().map(|e| e.label).collect::<Vec<_>>();
+        assert_eq!(labels("clock").first(), Some(&"Clock"));
+        assert!(labels("24 hour").contains(&"Clock"));
+        assert!(labels("pomodoro").contains(&"Focus timer"));
+        // A label that starts with the query comes before one that only mentions it.
+        let found = labels("focus");
+        assert!(found.iter().position(|l| *l == "Focus timer") < found.iter().position(|l| *l == "Count sessions on tasks"));
+        assert!(labels("delete tasks").contains(&"Delete tasks"), "assistant permissions too");
+        assert!(labels("NOTIFICATIONS").contains(&"Notifications"), "pages, whatever the case");
+        assert!(labels("   ").is_empty());
+        assert!(labels("zzzz").is_empty());
+        // Every word must match somewhere.
+        assert!(!labels("clock banana").contains(&"Clock"));
+    }
+
+    #[test]
+    fn a_row_hidden_by_another_setting_points_to_that_setting() {
+        let entry = |tab, label| *INDEX.iter().find(|e| e.tab == tab && e.label == label).unwrap();
+        let mut s = Settings::default();
+        assert_eq!(row_to_mark(&entry(SettingsTab::Notes, "Shared folder"), &s), Some("Keep dropped images in"));
+        assert_eq!(row_to_mark(&entry(SettingsTab::Fonts, "Headings"), &s), Some("Fonts for"));
+        assert_eq!(row_to_mark(&entry(SettingsTab::Fonts, "Text"), &s), Some("Text"));
+        s.image_storage = ImageStorage::SharedFolder;
+        s.fonts.per_area = true;
+        assert_eq!(row_to_mark(&entry(SettingsTab::Notes, "Shared folder"), &s), Some("Shared folder"));
+        assert_eq!(row_to_mark(&entry(SettingsTab::Fonts, "Headings"), &s), Some("Headings"));
+        assert_eq!(row_to_mark(&entry(SettingsTab::Fonts, "Text"), &s), Some("Fonts for"));
+        let page = Entry { tab: SettingsTab::Notes, group: "", label: "Notes", words: "" };
+        assert_eq!(row_to_mark(&page, &s), None);
+    }
+
+    #[test]
+    fn index_rows_are_unique_on_each_page() {
+        for (i, a) in INDEX.iter().enumerate() {
+            for b in &INDEX[i + 1..] {
+                assert!(!(a.tab == b.tab && a.label == b.label), "{a:?} twice");
+            }
+        }
+    }
+
+    #[test]
+    fn restore_defaults_touches_only_its_own_page() {
+        let d = Settings::default();
+        let mut changed = d.clone();
+        changed.clock_24h = true;
+        changed.zoom = 1.5;
+        changed.compact_task_rows = true;
+        changed.calendar_weekends = false;
+        changed.editor_font_size = 20.0;
+        changed.pomodoro_work_min = 50;
+        changed.notifications = false;
+        changed.top_bar.search = false;
+        changed.fonts.interface = "builtin".into();
+        changed.fonts.files = vec!["/fonts/a.ttf".into()];
+        changed.shortcuts.insert("settings".into(), vec![]);
+        changed.mcp.enabled = true;
+        for tab in SettingsTab::all() {
+            let mut s = changed.clone();
+            reset(tab, &mut s, &d);
+            let moved = |f: fn(&Settings) -> bool| f(&s) != f(&changed);
+            assert_eq!(moved(|s| s.clock_24h), tab == SettingsTab::General, "{tab:?}");
+            assert_eq!(moved(|s| s.zoom == 1.5), tab == SettingsTab::Appearance, "{tab:?}");
+            assert_eq!(moved(|s| s.compact_task_rows), tab == SettingsTab::Tasks, "{tab:?}");
+            assert_eq!(moved(|s| s.calendar_weekends), tab == SettingsTab::Calendar, "{tab:?}");
+            assert_eq!(moved(|s| s.editor_font_size == 20.0), tab == SettingsTab::Notes, "{tab:?}");
+            assert_eq!(moved(|s| s.pomodoro_work_min == 50), tab == SettingsTab::Focus, "{tab:?}");
+            assert_eq!(moved(|s| s.notifications), tab == SettingsTab::Notifications, "{tab:?}");
+            assert_eq!(moved(|s| s.top_bar.search), tab == SettingsTab::Layout, "{tab:?}");
+            assert_eq!(moved(|s| s.fonts.interface == "builtin"), tab == SettingsTab::Fonts, "{tab:?}");
+            // Never by a page's restore: the font files, shortcuts and assistants.
+            assert_eq!(s.fonts.files, changed.fonts.files);
+            assert_eq!(s.shortcuts, changed.shortcuts);
+            assert_eq!(s.mcp, changed.mcp);
+            assert_eq!(differs(tab, &changed, &d), s != changed, "{tab:?}");
+        }
+        for tab in SettingsTab::all() {
+            assert!(!differs(tab, &d, &d), "{tab:?} has nothing to restore from the defaults");
+        }
+    }
+}

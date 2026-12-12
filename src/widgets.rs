@@ -54,9 +54,36 @@ pub fn friendly_date(d: NaiveDate, today: NaiveDate) -> String {
     }
 }
 
+thread_local! {
+    /// Settings > General > Clock, for the window's thread: `theme::apply`
+    /// sets it. Per thread, so tests that draw in parallel don't share it.
+    static CLOCK_24H: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Show times on a 24-hour clock (15:30) or a 12-hour one (3:30pm).
+pub fn set_clock_24h(on: bool) {
+    CLOCK_24H.with(|c| c.set(on));
+}
+
+pub fn clock_24h() -> bool {
+    CLOCK_24H.with(std::cell::Cell::get)
+}
+
+/// A time as the window shows it: "3pm" and "3:30pm", or "15:00" and "15:30".
 pub fn friendly_time(t: NaiveTime) -> String {
     use chrono::Timelike;
-    if t.minute() == 0 { t.format("%-I%P").to_string() } else { t.format("%-I:%M%P").to_string() }
+    if clock_24h() {
+        t.format("%H:%M").to_string()
+    } else if t.minute() == 0 {
+        t.format("%-I%P").to_string()
+    } else {
+        t.format("%-I:%M%P").to_string()
+    }
+}
+
+/// A time as typed into a note by the Time tool: "3:30 PM" or "15:30".
+pub fn written_time(t: NaiveTime) -> String {
+    if clock_24h() { t.format("%H:%M").to_string() } else { t.format("%-I:%M %p").to_string() }
 }
 
 /// Due label and colour for a task row, or `None` when it has no due date.
@@ -418,7 +445,7 @@ fn month_name(m: u32) -> &'static str {
 }
 
 /// Black or white, whichever reads better on `bg`.
-fn contrast_text(bg: Color32) -> Color32 {
+pub fn contrast_text(bg: Color32) -> Color32 {
     // Perceived luminance (Rec. 601 weights) on sRGB bytes is good enough here.
     let l = 0.299 * bg.r() as f32 + 0.587 * bg.g() as f32 + 0.114 * bg.b() as f32;
     if l > 160.0 { Color32::BLACK } else { Color32::WHITE }
@@ -605,14 +632,22 @@ pub fn nav_row(
 /// A row of mutually exclusive choices on one track: `(value, label, tooltip)`,
 /// where an empty tooltip shows none. Returns true when the value changed.
 /// `fill` stretches the segments over the available width.
+/// Width of one segment of [`segmented`] around its label.
+fn segment_width(ui: &egui::Ui, font: &egui::FontId, label: &str) -> f32 {
+    const PAD: f32 = 12.0;
+    ui.painter().layout_no_wrap(label.to_owned(), font.clone(), Color32::PLACEHOLDER).size().x + 2.0 * PAD
+}
+
+/// The width [`segmented`] takes for `labels` without `fill`.
+pub fn segmented_width(ui: &egui::Ui, labels: impl IntoIterator<Item = impl AsRef<str>>) -> f32 {
+    let font = egui::TextStyle::Button.resolve(ui.style());
+    labels.into_iter().map(|l| segment_width(ui, &font, l.as_ref())).sum::<f32>() + 4.0
+}
+
 pub fn segmented<T: Copy + PartialEq>(ui: &mut egui::Ui, value: &mut T, options: &[(T, &str, String)], fill: bool) -> bool {
     let font = egui::TextStyle::Button.resolve(ui.style());
-    let pad = 12.0;
     let h = 26.0;
-    let widths: Vec<f32> = options
-        .iter()
-        .map(|(_, label, _)| ui.painter().layout_no_wrap((*label).to_owned(), font.clone(), Color32::PLACEHOLDER).size().x + 2.0 * pad)
-        .collect();
+    let widths: Vec<f32> = options.iter().map(|(_, label, _)| segment_width(ui, &font, label)).collect();
     let natural: f32 = widths.iter().sum::<f32>() + 4.0;
     let total = if fill { ui.available_width().max(natural) } else { natural };
     let extra = (total - natural) / options.len().max(1) as f32;

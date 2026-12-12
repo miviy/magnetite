@@ -1967,7 +1967,7 @@ impl Formatted {
                 Tool::CodeBlock => self.insert_block(cx, key, super::MD_CODE_BLOCK),
                 Tool::Divider => self.insert_block(cx, key, "---"),
                 Tool::Date => self.insert_text(cx, key, &crate::model::today().format("%b %-d, %Y").to_string()),
-                Tool::Time => self.insert_text(cx, key, &crate::model::now().format("%-I:%M %p").to_string()),
+                Tool::Time => self.insert_text(cx, key, &crate::widgets::written_time(crate::model::now().time())),
                 // Menus (Style, Case) send their own actions; comments and
                 // math aren't Markdown's.
                 _ => {}

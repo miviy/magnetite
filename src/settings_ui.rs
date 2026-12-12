@@ -1,5 +1,11 @@
-//! Settings window: appearance, tasks, editor, focus timer, notifications,
-//! data (location, Markdown export, archived tasks) and updates.
+//! Settings window. Pages are grouped in a sidebar (Personalize, Apps,
+//! System) with a search field above them that finds any setting by its
+//! name or by other words for it, and opens its page with the row marked.
+//!
+//! Every page is built from the same parts (`controls`): groups of rows on
+//! cards, each row a label with help on hover and a reset arrow while it
+//! differs from its default, and one control. Pages that have settings of
+//! their own end with "Restore defaults…" for that page only.
 //!
 //! The window edits a copy of the settings and writes it back only when
 //! something actually changed, so `settings_dirty` is never set just by
@@ -7,9 +13,10 @@
 //! existing values, so merely displaying a widget can never rewrite a value
 //! (egui's defaults would silently clamp/round on display).
 //!
-//! Transient UI state (the archive listing, the new-location text, a zoom
-//! value being dragged) lives in egui temp memory and is dropped as soon as
-//! the window closes, so nothing stays in RAM while settings are hidden.
+//! Transient UI state (the search text, the archive listing, the
+//! new-location text, a zoom value being dragged) lives in egui temp memory
+//! and is dropped as soon as the window closes, so nothing stays in RAM
+//! while settings are hidden.
 
 use std::collections::VecDeque;
 use std::fmt::Write as _;
@@ -25,8 +32,13 @@ use crate::storage::{self, Storage};
 use crate::theme::{self, Palette};
 use crate::widgets;
 
+mod apps;
+mod controls;
+mod fonts;
+mod general;
 mod mcp;
-mod preferences;
+mod notes;
+mod pages;
 mod shortcuts;
 mod updates;
 #[cfg(test)]
@@ -34,53 +46,25 @@ mod tests_window;
 
 pub use shortcuts::capture as capture_shortcut;
 
+/// A page of Settings. The order, names and icons are in `pages`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum SettingsTab {
     #[default]
     General,
+    Appearance,
     Fonts,
-    Sidebar,
+    /// What the window shows: sections, the top bar and the sidebars.
+    Layout,
     Tasks,
     Calendar,
     Notes,
     Focus,
+    Notifications,
     Shortcuts,
     Mcp,
+    /// "Data & storage": the data folder, exports and archived tasks.
     Advanced,
     Updates,
-}
-
-impl SettingsTab {
-    fn icon(self) -> crate::icons::Icon {
-        use crate::icons::Icon;
-        match self {
-            Self::General => Icon::Gear,
-            Self::Fonts => Icon::Font,
-            Self::Sidebar => Icon::Outline,
-            Self::Tasks => Icon::Check,
-            Self::Calendar => Icon::Calendar,
-            Self::Notes => Icon::Page,
-            Self::Focus => Icon::Timer,
-            Self::Shortcuts => Icon::Keyboard,
-            Self::Mcp => Icon::Plug,
-            Self::Advanced => Icon::Folder,
-            Self::Updates => Icon::ArrowDown,
-        }
-    }
-
-    const TABS: [(Self, &'static str); 11] = [
-        (Self::General, "General"),
-        (Self::Fonts, "Fonts"),
-        (Self::Sidebar, "Sidebar"),
-        (Self::Tasks, "Tasks"),
-        (Self::Calendar, "Calendar"),
-        (Self::Notes, "Notes"),
-        (Self::Focus, "Focus"),
-        (Self::Shortcuts, "Shortcuts"),
-        (Self::Mcp, "MCP"),
-        (Self::Advanced, "Advanced"),
-        (Self::Updates, "Updates"),
-    ];
 }
 
 pub fn open_focus(st: &mut AppState) {
@@ -90,6 +74,7 @@ pub fn open_focus(st: &mut AppState) {
 /// Open Settings at `tab`.
 pub fn open_tab(st: &mut AppState, tab: SettingsTab) {
     st.settings_tab = tab;
+    st.settings_tab_asked = true;
     st.show_settings = true;
 }
 
@@ -97,11 +82,15 @@ pub fn open_tab(st: &mut AppState, tab: SettingsTab) {
 const ARCHIVE_SHOWN: usize = 200;
 /// Choices offered for the default reminder (minutes before a timed due date).
 const REMINDER_CHOICES: [u32; 5] = [5, 10, 15, 30, 60];
+/// Windows narrower than this list the pages in a menu above the page.
+/// Wide enough that, beside the page list, controls keep their full width.
+const SIDE_NAV_MIN_W: f32 = 640.0;
 
 const OPEN_TAB_ID: &str = "tempo.settings.open";
 const ARCHIVE_ID: &str = "tempo.settings.archive";
 const DIR_INPUT_ID: &str = "tempo.settings.dir_input";
 const ZOOM_ID: &str = "tempo.settings.zoom_pending";
+const SEARCH_ID: &str = "tempo.settings.search";
 
 fn temp_id(key: &str) -> egui::Id {
     egui::Id::new(key)
@@ -141,7 +130,7 @@ struct Pending {
     restore: Option<(ArchivedRow, bool)>,
     shortcuts: bool,
     /// Add a font file, or check one again.
-    font: Option<preferences::FontRequest>,
+    font: Option<fonts::FontRequest>,
     update: Option<updates::Request>,
 }
 
@@ -161,79 +150,124 @@ pub fn show(ctx: &egui::Context, st: &mut AppState) {
 
     let mut s = st.settings.clone();
     let mut pending = Pending::default();
+    let mut jump = controls::Jump::default();
     let mut open = true;
     let mut tab = st.settings_tab;
     let mut recording = st.recording_shortcut.take();
+    let mut query = ctx.data(|d| d.get_temp::<String>(temp_id(SEARCH_ID))).unwrap_or_default();
+    if std::mem::take(&mut st.settings_tab_asked) {
+        query.clear();
+    }
     egui::Window::new("Settings")
         .fade_in(false)
         .fade_out(false)
         .open(&mut open)
-        .default_size([620.0, 520.0])
-        .min_size([265.0, 120.0])
+        .default_size([780.0, 580.0])
+        .min_size([300.0, 160.0])
         .collapsible(false)
         .pivot(egui::Align2::CENTER_CENTER)
         .default_pos(ctx.content_rect().center())
         .show(ctx, |ui| {
             let pal = theme::palette(ui, &s);
-            let side_navigation = ui.available_width() >= 550.0;
+            let side_navigation = ui.available_width() >= SIDE_NAV_MIN_W;
+            let mut enter = false;
             if side_navigation {
                 egui::Panel::left("settings_pages")
-                    .exact_size(136.0)
+                    .exact_size(186.0)
                     .resizable(false)
                     .frame(egui::Frame::NONE.inner_margin(egui::Margin { right: 10, top: 4, ..Default::default() }))
                     .show(ui, |ui| {
-                        ui.spacing_mut().item_spacing.y = 2.0;
-                        for (page, label) in SettingsTab::TABS {
-                            let mark = widgets::NavMark::Icon(page.icon(), None);
-                            if widgets::nav_row(ui, tab == page, mark, label, None, 0.0, pal.accent).clicked() {
-                                tab = page;
+                        enter = search_field(ui, &mut query, f32::INFINITY);
+                        egui::ScrollArea::vertical().id_salt("settings_pages_scroll").auto_shrink([false, false]).show(ui, |ui| {
+                            ui.spacing_mut().item_spacing.y = 2.0;
+                            for (heading, list) in pages::NAV {
+                                ui.add_space(10.0);
+                                ui.label(RichText::new(heading).small().strong().color(ui.visuals().weak_text_color()));
+                                for &page in list {
+                                    let mark = widgets::NavMark::Icon(page.icon(), None);
+                                    let selected = tab == page && query.trim().is_empty();
+                                    if widgets::nav_row(ui, selected, mark, page.label(), None, 0.0, pal.accent).clicked() {
+                                        tab = page;
+                                        query.clear();
+                                    }
+                                }
                             }
-                        }
+                        });
                     });
             } else {
-                ui.horizontal_wrapped(|ui| {
-                    for (page, label) in SettingsTab::TABS {
-                        ui.selectable_value(&mut tab, page, label);
-                    }
+                ui.horizontal(|ui| {
+                    egui::ComboBox::from_id_salt("settings_page_menu")
+                        .selected_text(tab.label())
+                        .width(150.0)
+                        .show_ui(ui, |ui| {
+                            for page in SettingsTab::all() {
+                                if ui.selectable_label(tab == page, page.label()).clicked() {
+                                    tab = page;
+                                    query.clear();
+                                }
+                            }
+                        });
+                    enter = search_field(ui, &mut query, ui.available_width());
                 });
-                ui.separator();
+                ui.add_space(4.0);
             }
-            let inset = egui::Margin { left: if side_navigation { 16 } else { 2 }, right: 4, ..Default::default() };
+            let inset = egui::Margin { left: if side_navigation { 18 } else { 2 }, right: 4, ..Default::default() };
             egui::Frame::NONE.inner_margin(inset).show(ui, |ui| {
+                if !query.trim().is_empty() {
+                    search_results(ui, &query, enter, &s, &mut jump);
+                    return;
+                }
+                controls::page_header(ui, tab.label(), tab.about());
                 egui::ScrollArea::vertical().id_salt(tab).auto_shrink([false, false]).show(ui, |ui| {
-                    ui.spacing_mut().item_spacing.y = 7.0;
+                    ui.spacing_mut().item_spacing.y = 6.0;
                     let defaults = Settings::default();
                     match tab {
                         SettingsTab::General => {
-                            preferences::general(ui, &mut s, &defaults, st.integrated_title_bar);
                             let keys = st.keymap.hint(crate::shortcuts::Action::Help);
-                            let tip = if keys.is_empty() { "Show available shortcuts.".to_owned() } else { format!("Show available shortcuts ({keys}).") };
-                            if ui.button("Keyboard shortcuts").on_hover_text(tip).clicked() { pending.shortcuts = true; }
+                            pending.shortcuts = general::general(ui, &mut s, &defaults, &keys);
                         }
+                        SettingsTab::Appearance => general::appearance(ui, &mut s, &defaults, st.integrated_title_bar),
                         SettingsTab::Fonts => {
-                            let page = preferences::FontPage { problems: &st.font_problems, failed: &st.font_failed_files, choosing: st.font_pick.is_some() };
-                            pending.font = preferences::fonts(ui, &mut s, &defaults, page);
+                            let page = fonts::FontPage { problems: &st.font_problems, failed: &st.font_failed_files, choosing: st.font_pick.is_some() };
+                            pending.font = fonts::page(ui, &mut s, &defaults, page);
                         }
-                        SettingsTab::Sidebar => preferences::sidebar(ui, &mut s, &defaults),
-                        SettingsTab::Tasks => preferences::tasks(ui, &mut s, &defaults),
-                        SettingsTab::Calendar => preferences::calendar(ui, &mut s, &defaults),
-                        SettingsTab::Notes => preferences::notes(ui, &mut s, &defaults),
-                        SettingsTab::Focus => {
-                            preferences::focus(ui, &mut s, &defaults);
-                            notifications_section(ui, &s, &mut pending);
-                        }
+                        SettingsTab::Layout => general::layout(ui, &mut s, &defaults, &mut jump),
+                        SettingsTab::Tasks => apps::tasks(ui, &mut s, &defaults),
+                        SettingsTab::Calendar => apps::calendar(ui, &mut s, &defaults, &mut jump),
+                        SettingsTab::Notes => notes::page(ui, &mut s, &defaults),
+                        SettingsTab::Focus => apps::focus(ui, &mut s, &defaults, &mut jump),
+                        SettingsTab::Notifications => pending.test_notification = apps::notifications(ui, &mut s, &defaults, &mut jump),
                         SettingsTab::Shortcuts => shortcuts::page(ui, &mut s, &st.keymap, &mut recording),
                         SettingsTab::Mcp => mcp::page(ui, &mut s.mcp, &defaults.mcp, &pal, &st.storage.root),
                         SettingsTab::Advanced => {
-                            preferences::advanced(ui, &mut s, &defaults);
                             let archive = ctx.data(|d| d.get_temp::<Arc<ArchiveView>>(temp_id(ARCHIVE_ID)));
                             data_section(ui, st, &pal, archive.as_deref(), &mut pending);
                         }
                         SettingsTab::Updates => pending.update = updates::page(ui, &mut s, &defaults, &st.updater, &pal),
                     }
+                    if pages::has_restore(tab) && controls::restore_footer(ui, tab, pages::differs(tab, &s, &defaults)) {
+                        pages::reset(tab, &mut s, &defaults);
+                    }
                 });
             });
         });
+    if let Some((to, row)) = jump.to {
+        tab = to;
+        query.clear();
+        if let Some(row) = row {
+            controls::find_row(ctx, row);
+        }
+    }
+    let saved_query = ctx.data(|d| d.get_temp::<String>(temp_id(SEARCH_ID)));
+    if saved_query.as_deref().unwrap_or_default() != query {
+        ctx.data_mut(|d| {
+            if query.is_empty() {
+                d.remove::<String>(temp_id(SEARCH_ID));
+            } else {
+                d.insert_temp(temp_id(SEARCH_ID), query);
+            }
+        });
+    }
     if previous_tab != Some(tab) {
         ctx.data_mut(|d| {
             if previous_tab == Some(SettingsTab::Advanced) {
@@ -242,6 +276,7 @@ pub fn show(ctx: &egui::Context, st: &mut AppState) {
             if previous_tab == Some(SettingsTab::Mcp) {
                 forget_mcp_state(d);
             }
+            d.remove::<SettingsTab>(temp_id(controls::RESTORE_ID));
             d.insert_temp(temp_id(OPEN_TAB_ID), tab);
         });
     }
@@ -259,6 +294,76 @@ pub fn show(ctx: &egui::Context, st: &mut AppState) {
     }
     st.show_settings = open;
     run_pending(ctx, st, pending);
+}
+
+/// The search field above the pages. Escape clears it. Returns true when
+/// Enter was pressed in it (open the first result).
+fn search_field(ui: &mut egui::Ui, query: &mut String, width: f32) -> bool {
+    let response = ui.add(
+        egui::TextEdit::singleline(query)
+            .id_salt("settings_search")
+            .hint_text("Search settings")
+            .char_limit(80)
+            .desired_width(width),
+    );
+    let response = response.on_hover_text("Find a setting by its name or what it does");
+    let enter = response.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+    if response.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+        query.clear();
+    }
+    enter
+}
+
+/// What a search found: each setting with its page and group. Clicking one
+/// (or Enter for the first) opens its page with the row marked.
+fn search_results(ui: &mut egui::Ui, query: &str, enter: bool, s: &Settings, jump: &mut controls::Jump) {
+    let found = pages::search(query);
+    let about = match found.len() {
+        0 => format!("Nothing matches \u{201c}{}\u{201d}. Try another word, such as \u{201c}dark\u{201d} or \u{201c}reminder\u{201d}.", query.trim()),
+        1 => "1 setting found. Press Enter to open it.".to_owned(),
+        n => format!("{n} settings found. Press Enter to open the first."),
+    };
+    controls::page_header(ui, "Search", &about);
+    if found.is_empty() {
+        return;
+    }
+    egui::ScrollArea::vertical().id_salt("settings_search_results").auto_shrink([false, false]).show(ui, |ui| {
+        controls::card(ui, |ui| {
+            ui.spacing_mut().item_spacing.y = 0.0;
+            for (i, entry) in found.iter().enumerate() {
+                let place = if entry.group.is_empty() || entry.group == entry.label {
+                    entry.tab.label().to_owned()
+                } else {
+                    format!("{} \u{203a} {}", entry.tab.label(), entry.group)
+                };
+                if result_row(ui, entry.tab.icon(), entry.label, &place).clicked() || (i == 0 && enter) {
+                    jump.to = Some((entry.tab, pages::row_to_mark(entry, s)));
+                }
+            }
+        });
+    });
+}
+
+/// One search result: the setting's name, and under it where it is.
+fn result_row(ui: &mut egui::Ui, icon: crate::icons::Icon, label: &str, place: &str) -> egui::Response {
+    let (rect, response) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 40.0), egui::Sense::click());
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, format!("{label}, {place}")));
+    if ui.is_rect_visible(rect) {
+        let v = ui.visuals();
+        let painter = ui.painter();
+        if response.hovered() || response.has_focus() {
+            painter.rect_filled(rect.expand2(egui::vec2(6.0, 0.0)), 6, v.widgets.hovered.weak_bg_fill);
+        }
+        let weak = v.weak_text_color();
+        crate::icons::paint(painter, egui::pos2(rect.left() + 9.0, rect.center().y), icon, weak);
+        let x = rect.left() + 28.0;
+        let width = (rect.right() - x).max(10.0);
+        let name = painter.layout(label.to_owned(), egui::TextStyle::Body.resolve(ui.style()), v.text_color(), width);
+        let at = painter.layout(place.to_owned(), egui::TextStyle::Small.resolve(ui.style()), weak, width);
+        painter.galley(egui::pos2(x, rect.top() + 4.0), name, v.text_color());
+        painter.galley(egui::pos2(x, rect.bottom() - 4.0 - at.size().y), at, weak);
+    }
+    response.on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
 /// Use the font file the chooser returned, once it has.
@@ -290,6 +395,9 @@ fn forget_temp_state(ctx: &egui::Context) {
             d.remove::<Arc<ArchiveView>>(temp_id(ARCHIVE_ID));
             d.remove::<Option<DataFolderEdit>>(temp_id(DIR_INPUT_ID));
             d.remove::<f32>(temp_id(ZOOM_ID));
+            d.remove::<String>(temp_id(SEARCH_ID));
+            d.remove::<SettingsTab>(temp_id(controls::RESTORE_ID));
+            d.remove::<(String, f64, bool)>(temp_id(controls::HIGHLIGHT_ID));
             d.remove::<String>(temp_id(shortcuts::QUERY_ID));
             d.remove::<bool>(temp_id(shortcuts::ONLY_CONFLICTS_ID));
             forget_mcp_state(d);
@@ -329,6 +437,7 @@ fn zoom_slider(ui: &mut egui::Ui, zoom: &mut f32) -> egui::Response {
     let id = temp_id(ZOOM_ID);
     let shown = (*zoom * 100.0).round().clamp(20.0, 500.0);
     let mut pct = ui.data(|d| d.get_temp::<f32>(id)).unwrap_or(shown);
+    ui.spacing_mut().slider_width = (controls::control_w(ui) - 60.0).max(40.0);
     let response = ui.add(egui::Slider::new(&mut pct, 20.0..=500.0)
         .step_by(5.0).fixed_decimals(0).suffix("%").clamping(egui::SliderClamping::Edits));
     if (pct - shown).abs() < 0.01 {
@@ -372,21 +481,6 @@ fn reminder_label(m: Option<u32>) -> String {
     }
 }
 
-fn notifications_section(ui: &mut egui::Ui, s: &Settings, pending: &mut Pending) {
-    let help = match ui.ctx().os() {
-        egui::os::OperatingSystem::Mac => "Send a sample alert. Allow Script Editor in System Settings > Notifications.",
-        egui::os::OperatingSystem::Windows => "Send a sample Windows notification.",
-        _ => "Send a sample alert through notify-send.",
-    };
-    if ui.add_enabled(s.notifications, egui::Button::new("Test notification"))
-        .on_hover_text(help)
-        .on_disabled_hover_text("Turn on desktop notifications to send a test.")
-        .clicked()
-    {
-        pending.test_notification = true;
-    }
-}
-
 fn data_section(ui: &mut egui::Ui, st: &AppState, pal: &Palette, archive: Option<&ArchiveView>, pending: &mut Pending) {
     section(ui, "Data", |ui| {
         let root = st.storage.root.display().to_string();
@@ -415,7 +509,7 @@ fn data_section(ui: &mut egui::Ui, st: &AppState, pal: &Palette, archive: Option
             }
             ui.horizontal(|ui| {
                 ui.label("New folder");
-                pending.reset_dir |= preferences::reset_arrow(ui, "Startup folder", form.has_override || form.draft != form.saved);
+                pending.reset_dir |= controls::reset_arrow(ui, "Startup folder", form.has_override || form.draft != form.saved);
             });
             let field = ui.add(egui::TextEdit::singleline(&mut form.draft)
                 .hint_text("/full/path/to/folder").desired_width(f32::INFINITY));
@@ -527,8 +621,8 @@ fn archive_row(ui: &mut egui::Ui, st: &AppState, pal: &Palette, row: &ArchivedRo
 fn run_pending(ctx: &egui::Context, st: &mut AppState, p: Pending) {
     if let Some(request) = p.font.filter(|_| st.font_pick.is_none()) {
         st.font_pick = Some(match request {
-            preferences::FontRequest::Add(area) => crate::fonts::start_pick(ctx.clone(), &st.settings.fonts, area),
-            preferences::FontRequest::Check(path) => crate::fonts::start_check(ctx.clone(), path.into()),
+            fonts::FontRequest::Add(area) => crate::fonts::start_pick(ctx.clone(), &st.settings.fonts, area),
+            fonts::FontRequest::Check(path) => crate::fonts::start_check(ctx.clone(), path.into()),
         });
     }
     if p.open_folder {

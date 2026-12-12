@@ -1,0 +1,184 @@
+//! The Notes page: writing, the note page, documents, daily notes, links,
+//! pictures, saving, and the formatting toolbar of each kind of document.
+
+use eframe::egui::{self, Ui};
+
+use super::controls::{
+    apply_edit, button, card, choice, group, group_title, number, order_list, row, row_warning, section_off, segments, slider,
+    switch_row, text_field, ListEdit,
+};
+use crate::customize::{self, LayoutItem, Tool};
+use crate::model::{
+    clean_notebook_name, ImageDisplay, ImageStorage, Settings, DEFAULT_DAILY_NOTEBOOK, IMAGE_MAX_HEIGHT, IMAGE_WIDTH_PCT, NOTES_RESCAN_QUICK,
+    NOTES_RESCAN_SECS,
+};
+use crate::notes::format::Kind;
+
+pub(super) fn page(ui: &mut Ui, s: &mut Settings, d: &Settings) {
+    if !s.notes_section {
+        section_off(ui, "Notes", &mut s.notes_section);
+    }
+    group(ui, "Writing", |ui| {
+        let help = "Formatted: notes look as they read while you type, like a word processor. \
+                    Markdown source: edit the plain Markdown with its symbols. The file is the same either way.";
+        row(ui, "Editing", Some(help), &mut s.editor_markdown, d.editor_markdown, |ui, v| {
+            segments(ui, v, &[(false, "Formatted", ""), (true, "Markdown source", "")])
+        });
+        row(ui, "Font size", Some("The size of note text. Headings grow with it."), &mut s.editor_font_size, d.editor_font_size, |ui, v| {
+            slider(ui, v, 8.0..=40.0, " pt", 0.5)
+        });
+        let help = "The widest the text gets on a wide window. Shorter lines are easier to read.";
+        row(ui, "Text column width", Some(help), &mut s.editor_max_width, d.editor_max_width, |ui, v| {
+            slider(ui, v, 300.0..=4000.0, " pt", 10.0)
+        });
+        let help = "Rule the page like notebook paper. Only drawn: nothing is added to the note.";
+        switch_row(ui, "Notebook paper", Some(help), &mut s.editor_notebook_paper, d.editor_notebook_paper);
+        let help = "Enter after a bullet, number or checkbox starts the next one. Enter on an empty one ends the list.";
+        switch_row(ui, "Continue lists on Enter", Some(help), &mut s.editor_continue_lists, d.editor_continue_lists);
+    });
+    group(ui, "Note page", |ui| {
+        switch_row(ui, "Formatting toolbar", Some("The bar of formatting tools above the note."), &mut s.editor_show_toolbar, d.editor_show_toolbar);
+        let help = "The note's headings beside it, for jumping around. Shown when the window is wide enough.";
+        switch_row(ui, "Heading outline", Some(help), &mut s.editor_show_outline, d.editor_show_outline);
+        switch_row(ui, "Word count", Some("Words and characters under the note."), &mut s.editor_show_word_count, d.editor_show_word_count);
+        let help = "The notes that link to the open note, and its links that lead nowhere.";
+        switch_row(ui, "Linked notes", Some(help), &mut s.editor_show_backlinks, d.editor_show_backlinks);
+    });
+    group(ui, "Documents", |ui| {
+        let help = "The format of new notes, notes made from links and, in Markdown or plain text, daily notes \
+                    and templates. Any other kind is a click away in the + menu.";
+        row(ui, "New notes", Some(help), &mut s.note_format, d.note_format.clone(), |ui, v| {
+            let shown = Kind::from_id(v).filter(|k| Kind::NOTES.contains(k)).unwrap_or(Kind::Markdown);
+            let mut kind = shown;
+            let response = choice(ui, &mut kind, &Kind::NOTES, Kind::label);
+            if kind != shown {
+                *v = kind.id().to_owned();
+            }
+            response
+        });
+        let help = "Edit .txt files with the Markdown tools, styling, outline and reading view. The files stay plain text.";
+        switch_row(ui, "Markdown in plain text", Some(help), &mut s.markdown_in_text, d.markdown_in_text);
+    });
+    group(ui, "Daily notes", |ui| {
+        let help = "The notebook \u{201c}Today's note\u{201d} opens and makes notes in, at the top of your notes. \
+                    Renaming it here doesn't move notes already made.";
+        row(ui, "Notebook", Some(help), &mut s.daily_notebook, d.daily_notebook.clone(), |ui, v| text_field(ui, v, DEFAULT_DAILY_NOTEBOOK));
+        match clean_notebook_name(&s.daily_notebook) {
+            None => row_warning(ui, &format!("That can't be a notebook name, so \u{201c}{DEFAULT_DAILY_NOTEBOOK}\u{201d} is used.")),
+            Some(name) if name.eq_ignore_ascii_case(&s.image_folder) && s.image_storage == ImageStorage::SharedFolder => {
+                row_warning(ui, "That is also the shared picture folder. Pick another name to keep pictures and daily notes apart.");
+            }
+            Some(_) => {}
+        }
+        let help = "A new daily note lists the open tasks due that day, and those overdue, as checkboxes.";
+        switch_row(ui, "Tasks due today", Some(help), &mut s.daily_note_tasks, d.daily_note_tasks);
+    });
+    group(ui, "Links", |ui| {
+        let help = "Typing [[ lists notes and headings to link to.";
+        switch_row(ui, "Suggest notes after [[", Some(help), &mut s.link_suggestions, d.link_suggestions);
+        let on = s.link_suggestions;
+        row(ui, "Suggestions shown", Some("The most notes that list shows at once."), &mut s.link_suggestion_rows, d.link_suggestion_rows, |ui, v| {
+            ui.add_enabled_ui(on, |ui| number(ui, v, 3..=15, "", 0.05)).inner.on_disabled_hover_text("Turn on suggestions first")
+        });
+        let help = "Renaming or moving a note rewrites the links to it in other notes, so they keep working.";
+        switch_row(ui, "Update links when notes move", Some(help), &mut s.link_auto_update, d.link_auto_update);
+    });
+    images(ui, s, d);
+    group(ui, "Saving and files", |ui| {
+        let help = "The open note saves after you stop typing for this long. It also saves when you leave it or switch apps.";
+        row(ui, "Autosave delay", Some(help), &mut s.autosave_secs, d.autosave_secs, |ui, v| number(ui, v, 0.2..=60.0, " s", 0.1));
+        if s.autosave_secs < 0.5 {
+            row_warning(ui, "Saves while you are still typing: many more writes to disk, which long notes feel.");
+        }
+        let help = "While you use Notes, how often it looks in your notes folder for notes changed in other apps. \
+                    It always looks when you come back to Magnetite, and never wakes Magnetite just to look.";
+        row(ui, "Look for outside changes", Some(help), &mut s.notes_rescan_secs, d.notes_rescan_secs, |ui, v| {
+            number(ui, v, NOTES_RESCAN_SECS, " s", 0.1)
+        });
+        if s.notes_rescan_secs < NOTES_RESCAN_QUICK {
+            row_warning(ui, "Reads the whole notes folder this often. With many notes this uses noticeable CPU and disk.");
+        }
+    });
+    toolbar_tools(ui, s, d);
+}
+
+/// Where images dropped on a note are kept, and how notes show them.
+fn images(ui: &mut Ui, s: &mut Settings, d: &Settings) {
+    group(ui, "Images", |ui| {
+        let help = "A folder for each note: a copy beside the note, named after it, that moves with it. \
+                    One shared folder: a copy in one folder used by every note. \
+                    Link to the original: no copy; if the file moves, the note offers to find it.";
+        row(ui, "Keep dropped images in", Some(help), &mut s.image_storage, d.image_storage, |ui, v| choice(ui, v, &ImageStorage::ALL, ImageStorage::label));
+        if s.image_storage == ImageStorage::SharedFolder {
+            let help = "A folder inside your notes folder. It is hidden from the notes list while it holds only images.";
+            row(ui, "Shared folder", Some(help), &mut s.image_folder, d.image_folder.clone(), |ui, v| text_field(ui, v, crate::model::DEFAULT_IMAGE_FOLDER));
+        }
+        let help = "Links stay ordinary Markdown either way, so other apps can show the images too.";
+        row(ui, "Show images", Some(help), &mut s.image_display, d.image_display, |ui, v| choice(ui, v, &ImageDisplay::ALL, ImageDisplay::label));
+        let help = "Pictures are never shown larger than they are. A size picked for one image (right-click it) wins.";
+        row(ui, "Widest image", Some(help), &mut s.image_width, d.image_width, |ui, v| slider(ui, v, IMAGE_WIDTH_PCT, "%", 1.0));
+        row(ui, "Tallest image", Some("Taller pictures are shown smaller."), &mut s.image_max_height, d.image_max_height, |ui, v| {
+            slider(ui, v, IMAGE_MAX_HEIGHT, " pt", 10.0)
+        });
+    });
+}
+
+/// Which formatting tools the toolbar shows for each kind of document, and
+/// in which order. Chosen tools come first; tools that don't fit the window
+/// move into its + menu.
+fn toolbar_tools(ui: &mut Ui, s: &mut Settings, d: &Settings) {
+    group_title(ui, "Toolbar tools", Some("Each kind of document has the tools of its own syntax. Tools that don't fit the window move into the toolbar's + menu."));
+    card(ui, |ui| {
+        let id = egui::Id::new("settings.toolbar_kind");
+        let mut kind = ui.data(|m| m.get_temp::<Kind>(id)).unwrap_or(Kind::Markdown);
+        let options: Vec<(Kind, &str, String)> =
+            Kind::ALL.iter().map(|k| (*k, k.label(), format!("The toolbar of {} documents", k.label()))).collect();
+        ui.horizontal_wrapped(|ui| {
+            if crate::widgets::segmented(ui, &mut kind, &options, false) {
+                ui.data_mut(|m| m.insert_temp(id, kind));
+            }
+        });
+        ui.add_space(4.0);
+        if kind == Kind::Text && s.markdown_in_text {
+            super::controls::muted(ui, "Plain text files use the Markdown tools while Markdown in plain text is on.");
+        }
+        let chosen = customize::toolbar(s, kind);
+        let mut rows: Vec<(Tool, bool)> = chosen.iter().map(|t| (*t, true)).collect();
+        rows.extend(kind.tools().iter().filter(|t| !chosen.contains(t)).map(|t| (*t, false)));
+        let example = kind.example();
+        let paint = |ui: &Ui, c: egui::Pos2, tool: Tool, color: egui::Color32| crate::notes::editor::paint_tool_icon(ui, c, tool, example, color);
+        let label = |tool: Tool| example.tool_label(tool);
+        if let Some(edit) = order_list(ui, kind.id(), &rows, chosen.len(), label, paint) {
+            apply_edit(&mut rows, edit);
+            // A newly chosen tool joins the end of the chosen ones; an unchosen one leaves them.
+            let mut tools: Vec<Tool> = rows.iter().filter(|(_, on)| *on).map(|(t, _)| *t).collect();
+            if let ListEdit::Toggle(i) = edit {
+                let tool = rows[i].0;
+                tools.retain(|t| *t != tool);
+                if rows[i].1 {
+                    let pos = chosen.len().min(tools.len());
+                    tools.insert(pos, tool);
+                }
+            }
+            let ids: Vec<String> = tools.iter().map(|t| t.id().to_owned()).collect();
+            if kind == Kind::Markdown {
+                s.note_toolbar = ids;
+            } else if tools == kind.default_tools() {
+                s.format_toolbars.remove(kind.id());
+            } else {
+                s.format_toolbars.insert(kind.id().to_owned(), ids);
+            }
+        }
+        ui.add_space(4.0);
+        let changed = customize::toolbar(s, kind) != customize::toolbar(d, kind);
+        let restore = ui.add_enabled_ui(changed, |ui| button(ui, &format!("Restore the {} tools", kind.label()))).inner;
+        if restore.on_disabled_hover_text("These are the default tools").clicked() {
+            if kind == Kind::Markdown {
+                s.note_toolbar.clone_from(&d.note_toolbar);
+            } else {
+                s.format_toolbars.remove(kind.id());
+            }
+        }
+        super::controls::target(ui, "Toolbar tools", ui.min_rect());
+    });
+}

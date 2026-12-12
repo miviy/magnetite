@@ -86,6 +86,14 @@ pub enum Icon {
     Fit,
     /// AI assistants (MCP): a plug with its cord.
     Plug,
+    /// More about something: an "i" in a circle.
+    Info,
+    /// Something to know before going on: "!" in a triangle.
+    Warning,
+    /// The window's layout: a frame with a sidebar and a top bar.
+    Layout,
+    /// Appearance: a circle half filled (light and dark).
+    Contrast,
 }
 
 /// Paint `icon` centred on `center` at the standard 14-point size.
@@ -288,6 +296,29 @@ fn shapes(painter: &Painter, center: Pos2, icon: Icon, color: Color32) -> Vec<Sh
                 out.push(Shape::line_segment([pos2(x, body.top()), pos2(x, r.top() + 0.6)], fine));
             }
             out.push(Shape::line(vec![pos2(c.x, body.bottom()), pos2(c.x, c.y + 4.4), pos2(c.x + 2.4, r.bottom() - 0.4)], fine));
+        }
+        Icon::Info => {
+            out.push(Shape::circle_stroke(c, 6.0, fine));
+            out.push(Shape::circle_filled(pos2(c.x, c.y - 2.9), 0.9, color));
+            out.push(Shape::line_segment([pos2(c.x, c.y - 0.8), pos2(c.x, c.y + 3.6)], stroke));
+        }
+        Icon::Warning => {
+            let (top, left, right) = (pos2(c.x, r.top() + 0.8), pos2(r.left() + 0.4, r.bottom() - 1.4), pos2(r.right() - 0.4, r.bottom() - 1.4));
+            out.push(Shape::closed_line(vec![top, right, left], fine));
+            out.push(Shape::line_segment([pos2(c.x, c.y - 2.0), pos2(c.x, c.y + 1.8)], stroke));
+            out.push(Shape::circle_filled(pos2(c.x, c.y + 3.7), 0.8, color));
+        }
+        Icon::Layout => {
+            let frame = Rect::from_min_max(pos2(r.left() + 0.5, r.top() + 1.5), pos2(r.right() - 0.5, r.bottom() - 1.5));
+            out.push(Shape::rect_stroke(frame, 1.8, fine, StrokeKind::Inside));
+            out.push(Shape::line_segment([pos2(frame.left(), frame.top() + 3.2), pos2(frame.right(), frame.top() + 3.2)], fine));
+            out.push(Shape::line_segment([pos2(frame.left() + 4.2, frame.top() + 3.2), pos2(frame.left() + 4.2, frame.bottom())], fine));
+        }
+        Icon::Contrast => {
+            out.push(Shape::circle_stroke(c, 6.0, fine));
+            let mut half = vec![pos2(c.x, c.y - 6.0)];
+            half.extend(arc(c, 6.0, -FRAC_PI_2, FRAC_PI_2));
+            out.push(Shape::convex_polygon(half, color, Stroke::NONE));
         }
         Icon::Fit => {
             let (l, t, rt, b) = (r.left() + 1.0, r.top() + 1.0, r.right() - 1.0, r.bottom() - 1.0);
