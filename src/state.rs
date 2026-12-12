@@ -200,7 +200,7 @@ pub struct AppState {
     /// environment keep Settings from changing it).
     pub folder_chosen: crate::folder::Chosen,
     /// A change of folder asked for, for the window to carry out.
-    pub folder_request: Option<crate::folder::Request>,
+    pub folder_request: Option<crate::welcome::FolderChange>,
     /// The welcome, run again from Settings.
     pub welcome: Option<Box<crate::welcome::Wizard>>,
     /// The dialog that moves or changes the folder (Settings > Data).
@@ -692,6 +692,19 @@ impl AppState {
         self.storage.save_tasks(&mut self.store)
     }
 
+    /// The settings as they are to be saved: while the welcome runs again,
+    /// with the look from before it, which stays until Done.
+    pub fn committed_settings(&self) -> std::borrow::Cow<'_, Settings> {
+        match self.welcome.as_ref().and_then(|w| w.before_look()) {
+            Some(before) => {
+                let mut settings = self.settings.clone();
+                before.apply(&mut settings);
+                std::borrow::Cow::Owned(settings)
+            }
+            None => std::borrow::Cow::Borrowed(&self.settings),
+        }
+    }
+
     pub fn save_all(&mut self) -> bool {
         // A filename change can also update a task link and its naming record.
         let mut saved = self.save_open_note();
@@ -707,7 +720,7 @@ impl AppState {
             saved = false;
         }
         if self.settings_dirty {
-            match self.storage.save_settings(&self.settings) {
+            match self.storage.save_settings(&self.committed_settings()) {
                 Ok(()) => self.settings_dirty = false,
                 Err(e) => {
                     self.toast_err(format!("Could not save settings: {e}"));

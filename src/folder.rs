@@ -32,10 +32,6 @@ pub const MARKER: &str = ".magnetite-folder";
 /// The layout this version writes and reads.
 const LAYOUT: u64 = 1;
 const MARKER_TEXT: &[u8] = b"{\"layout\":1}\n";
-/// Where a folder from before is renamed to while it is reorganized in
-/// place, so its `exports` can become `Exports` on a drive that ignores
-/// letter case.
-const OLD_EXPORTS: &str = ".magnetite-old-exports";
 /// Left behind by the system's file browsers; never counts as content.
 const CLUTTER: [&str; 3] = [".DS_Store", "Thumbs.db", "desktop.ini"];
 
@@ -122,16 +118,26 @@ impl Config {
         Ok(read_paths(&self.dir.join(LOCATION_FILE))?.into_iter().next())
     }
 
-    /// Save `folder` as the Magnetite folder. Only a full path that isn't
-    /// a temporary folder is saved.
+    /// Save `folder` as the Magnetite folder (see `can_save`).
     pub fn save(&self, folder: &Path) -> io::Result<()> {
+        self.can_save(folder)?;
+        write_paths(&self.dir.join(LOCATION_FILE), &[folder])
+    }
+
+    /// Whether `folder` can be saved: a full path, not in a temporary
+    /// folder, apart from this configuration folder, and one line.
+    pub fn can_save(&self, folder: &Path) -> io::Result<()> {
+        let refuse = |why: String| Err(io::Error::new(io::ErrorKind::InvalidInput, why));
         if !folder.is_absolute() {
-            return Err(io::Error::new(io::ErrorKind::InvalidInput, "the folder must be given by its full path"));
+            return refuse("the folder must be given by its full path".into());
         }
         if is_temporary(folder) {
-            return Err(io::Error::new(io::ErrorKind::InvalidInput, format!("{} is a temporary folder", folder.display())));
+            return refuse(format!("{} is a temporary folder, which your computer empties", folder.display()));
         }
-        write_paths(&self.dir.join(LOCATION_FILE), &[folder])
+        if self.overlaps(folder) {
+            return refuse(format!("{} holds where Magnetite keeps note of its folder", folder.display()));
+        }
+        encode(folder).map(|_| ())
     }
 
     /// Note a move about to happen, so that a crash part way leaves the
@@ -148,20 +154,47 @@ impl Config {
     /// After a crash in the middle of a move: when the saved folder is gone
     /// and the folder it was moving to is a Magnetite folder, that is where
     /// the data is now. Anything else stays as saved.
+    ///
+    /// The note stays while it may still be needed: while the folder it
+    /// leaves is held by the window moving it, and while the folder it went
+    /// to can't be reached (a drive that isn't connected).
     pub fn recover_move(&self) {
         let Ok(moving) = read_paths(&self.dir.join(MOVING_FILE)) else { return };
-        if let [from, to] = moving.as_slice() {
-            let saved = self.saved().ok().flatten();
-            if saved.as_deref() == Some(from.as_path())
-                && matches!(fs::symlink_metadata(from), Err(e) if e.kind() == io::ErrorKind::NotFound)
-                && matches!(kind(to), Ok(Kind::Magnetite))
-                && self.save(to).is_err()
-            {
-                // Keep the note for the next start to try again.
-                return;
-            }
+        let [from, to] = moving.as_slice() else {
+            self.end_move();
+            return;
+        };
+        if self.saved().ok().flatten().as_deref() != Some(from.as_path()) {
+            // Another folder was saved since: the note is out of date.
+            self.end_move();
+            return;
         }
-        self.end_move();
+        // Following links: a saved link to a folder that was renamed away
+        // leads nowhere now.
+        match fs::metadata(from) {
+            Ok(_) => {
+                // Not moved (yet). Over only if no window holds the folder.
+                if let Ok(lock) = storage::lock_data_dir(from) {
+                    drop(lock);
+                    self.end_move();
+                }
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                if matches!(kind(to), Ok(Kind::Magnetite)) && self.save(to).is_ok() {
+                    self.end_move();
+                }
+            }
+            Err(_) => {}
+        }
+    }
+
+    /// Whether this configuration folder is `path`, inside it or holds it:
+    /// the Magnetite folder can't be any of those, or moving it would move
+    /// the note of where it is.
+    pub fn overlaps(&self, path: &Path) -> bool {
+        let dir = real_path(&self.dir);
+        let path = real_path(path);
+        dir.starts_with(&path) || path.starts_with(&dir)
     }
 }
 
@@ -301,6 +334,18 @@ pub enum Kind {
 
 /// Files only Magnetite 0.2 and earlier keep at a folder's top.
 const OLDER_FILES: [&str; 5] = ["tasks.json", "calendar.json", "settings.json", "archive.jsonl", "task-history.jsonl"];
+/// Files Magnetite set aside because they couldn't be read
+/// (`tasks.json.corrupt-…`), kept beside the file they replaced.
+const SET_ASIDE: [&str; 3] = ["tasks.json", "calendar.json", "settings.json"];
+
+fn set_aside(name: &str, file: &str) -> bool {
+    name.strip_prefix(file).is_some_and(|rest| rest.starts_with(".corrupt-"))
+}
+
+/// A data file of Magnetite 0.2 and earlier, by name, at a folder's top.
+fn older_file(name: &str) -> bool {
+    OLDER_FILES.contains(&name) || SET_ASIDE.iter().any(|file| set_aside(name, file))
+}
 
 pub fn kind(path: &Path) -> io::Result<Kind> {
     let meta = match fs::metadata(path) {
@@ -336,7 +381,9 @@ pub fn kind(path: &Path) -> io::Result<Kind> {
             continue;
         }
         empty = false;
-        if OLDER_FILES.contains(&name) || name == OLD_EXPORTS {
+        // Only files count: a folder called tasks.json isn't Magnetite's.
+        let is_file = || fs::metadata(entry.path()).is_ok_and(|m| m.is_file());
+        if older_file(name) && is_file() {
             older = true;
         } else if name == "notes" {
             notes = true;
@@ -415,56 +462,112 @@ pub struct OldItem {
     pub to: PathBuf,
 }
 
-/// Where a file or folder at the top of a folder from before goes, by name.
-fn new_place(name: &str, is_dir: bool) -> Option<PathBuf> {
-    let into = |dir: &str| Some(Path::new(dir).join(name));
-    let set_aside = |file: &str| name.strip_prefix(file).is_some_and(|rest| rest.starts_with(".corrupt-"));
-    if is_dir {
-        return (name == "notes").then(|| PathBuf::from(NOTES_DIR));
-    }
+/// The layout's folder for a data file of Magnetite 0.2 and earlier.
+fn data_folder(name: &str) -> Option<&'static str> {
     match name {
-        "tasks.json" | "task-history.jsonl" | "archive.jsonl" => into(TASKS_DIR),
-        "calendar.json" => into(CALENDAR_DIR),
-        "settings.json" => into(SETTINGS_DIR),
-        _ if set_aside("tasks.json") => into(TASKS_DIR),
-        _ if set_aside("calendar.json") => into(CALENDAR_DIR),
-        _ if set_aside("settings.json") => into(SETTINGS_DIR),
-        _ if name.starts_with("export-") && name.ends_with(".md") => into(EXPORTS_DIR),
+        "tasks.json" | "task-history.jsonl" | "archive.jsonl" => Some(TASKS_DIR),
+        "calendar.json" => Some(CALENDAR_DIR),
+        "settings.json" => Some(SETTINGS_DIR),
+        _ if set_aside(name, "tasks.json") => Some(TASKS_DIR),
+        _ if set_aside(name, "calendar.json") => Some(CALENDAR_DIR),
+        _ if set_aside(name, "settings.json") => Some(SETTINGS_DIR),
         _ => None,
     }
 }
 
-/// What Magnetite 0.2 and earlier kept in `root`, and where each goes.
-/// Anything else (another app's files, if the folder is shared) stays.
+/// An export Magnetite wrote: tasks as `export-2026-12-01.md`, a calendar
+/// as `Name 2026-12-01.ics`. Other files in an exports folder aren't ours.
+fn export_file(name: &str) -> bool {
+    let dated = |s: &str| chrono::NaiveDate::parse_from_str(s, "%Y-%m-%d").is_ok();
+    if let Some(date) = name.strip_prefix("export-").and_then(|rest| rest.strip_suffix(".md")) {
+        return dated(date);
+    }
+    name.strip_suffix(".ics").and_then(|rest| rest.rsplit_once(' ')).is_some_and(|(_, date)| dated(date))
+}
+
+/// What Magnetite 0.2 and earlier kept in `root`, and where each goes:
+/// its files by name, the notes folder whole, and from an exports folder
+/// only the exports Magnetite wrote. What a reorganization that stopped part
+/// way already put in the layout counts too. Anything else (another app's
+/// files, if the folder is shared) stays. Two items that would land in one
+/// place are refused, so neither is lost.
 pub fn older_items(root: &Path) -> io::Result<Vec<OldItem>> {
     let mut items = Vec::new();
+    // Files Magnetite wrote inside one of `root`'s folders (never through a link).
+    let inside = |items: &mut Vec<OldItem>, dir: &Path, to: &str, ours: &dyn Fn(&str) -> bool| -> io::Result<()> {
+        for entry in fs::read_dir(dir)? {
+            let entry = entry?;
+            let name = entry.file_name();
+            if name.to_str().is_some_and(ours) && entry.file_type()?.is_file() {
+                items.push(OldItem { from: entry.path(), to: Path::new(to).join(name) });
+            }
+        }
+        Ok(())
+    };
     for entry in fs::read_dir(root)? {
         let entry = entry?;
         let name = entry.file_name();
         let Some(name) = name.to_str() else { continue };
         let path = entry.path();
-        // A link to a folder counts as the folder (it is copied as a link).
-        let is_dir = fs::metadata(&path).is_ok_and(|m| m.is_dir());
-        if name == "exports" || name == OLD_EXPORTS {
-            if entry.file_type()?.is_dir() {
-                // Its files go one by one into Exports.
-                for inner in fs::read_dir(&path)? {
-                    let inner = inner?;
-                    items.push(OldItem { from: inner.path(), to: Path::new(EXPORTS_DIR).join(inner.file_name()) });
-                }
-            } else if name == "exports" && is_dir {
-                items.push(OldItem { from: path, to: PathBuf::from(EXPORTS_DIR) });
+        // A link to the notes folder comes as the link; a link isn't
+        // followed into anywhere else.
+        let real_dir = entry.file_type()?.is_dir();
+        let is_dir = real_dir || fs::metadata(&path).is_ok_and(|m| m.is_dir());
+        if is_dir && (name == "notes" || name == NOTES_DIR) {
+            items.push(OldItem { from: path, to: PathBuf::from(NOTES_DIR) });
+        } else if is_dir {
+            if !real_dir {
+                continue;
             }
-            continue;
-        }
-        if let Some(to) = new_place(name, is_dir) {
-            items.push(OldItem { from: path, to });
+            match name {
+                "exports" | EXPORTS_DIR => inside(&mut items, &path, EXPORTS_DIR, &export_file)?,
+                TASKS_DIR | CALENDAR_DIR | SETTINGS_DIR => inside(&mut items, &path, name, &|file| data_folder(file) == Some(name))?,
+                _ => {}
+            }
+        } else if let Some(dir) = data_folder(name) {
+            items.push(OldItem { from: path, to: Path::new(dir).join(name) });
+        } else if export_file(name) {
+            items.push(OldItem { from: path, to: Path::new(EXPORTS_DIR).join(name) });
         }
     }
     // Folders first, then files; each in name order, so the order is the
     // same on every run.
     items.sort_by(|a, b| (a.to.components().count(), &a.to).cmp(&(b.to.components().count(), &b.to)));
+    // Letter case aside: some drives can't tell the names apart.
+    let key = |item: &OldItem| item.to.to_string_lossy().to_lowercase();
+    for (i, a) in items.iter().enumerate() {
+        if let Some(b) = items[i + 1..].iter().find(|b| key(b) == key(a)) {
+            return Err(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                format!(
+                    "both {} and {} belong in {}. Move one of them out of the folder, then try again",
+                    a.from.display(),
+                    b.from.display(),
+                    a.to.display()
+                ),
+            ));
+        }
+    }
     Ok(items)
+}
+
+/// Whether two paths name the same entry (one name on a drive that ignores
+/// letter case, say).
+fn same_entry(a: &Path, b: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        matches!((fs::symlink_metadata(a), fs::symlink_metadata(b)), (Ok(x), Ok(y)) if x.dev() == y.dev() && x.ino() == y.ino())
+    }
+    #[cfg(not(unix))]
+    {
+        let same_name = match (a.file_name().and_then(OsStr::to_str), b.file_name().and_then(OsStr::to_str)) {
+            (Some(x), Some(y)) => x.eq_ignore_ascii_case(y),
+            _ => false,
+        };
+        let parent = |p: &Path| p.parent().and_then(|p| fs::canonicalize(p).ok());
+        same_name && fs::symlink_metadata(b).is_ok() && parent(a).is_some() && parent(a) == parent(b)
+    }
 }
 
 /// Reorganize a folder from before where it is, holding its lock. Each item
@@ -472,17 +575,13 @@ pub fn older_items(root: &Path) -> io::Result<Vec<OldItem>> {
 /// every item in one place or the other and the next start carries on. The
 /// marker is written last.
 pub fn convert_in_place(root: &Path) -> io::Result<()> {
-    // `exports` and `Exports` are one name on a drive that ignores case:
-    // the old folder steps aside first.
-    let exports = root.join("exports");
-    if fs::symlink_metadata(&exports).is_ok_and(|m| m.is_dir()) {
-        match storage::rename_no_replace(&exports, &root.join(OLD_EXPORTS)) {
-            Err(e) if e.kind() != io::ErrorKind::AlreadyExists => return Err(e),
-            _ => {}
-        }
-    }
     for item in older_items(root)? {
         let to = root.join(&item.to);
+        // Already there: put there before a stop, or `exports/x` and
+        // `Exports/x` are one name on this drive.
+        if item.from == to || same_entry(&item.from, &to) {
+            continue;
+        }
         if let Some(parent) = to.parent() {
             fs::create_dir_all(parent)?;
         }
@@ -501,8 +600,9 @@ pub fn convert_in_place(root: &Path) -> io::Result<()> {
             Err(e) => return Err(e),
         }
     }
-    for emptied in ["exports", OLD_EXPORTS] {
-        let _ = fs::remove_dir(root.join(emptied));
+    // An exports folder that held only exports is left empty.
+    if fs::symlink_metadata(root.join("exports")).is_ok_and(|m| m.is_dir()) && !same_entry(&root.join("exports"), &root.join(EXPORTS_DIR)) {
+        let _ = fs::remove_dir(root.join("exports"));
     }
     init(root)
 }
@@ -519,17 +619,24 @@ pub struct Found {
     pub temporary: bool,
     /// It was the folder chosen in Settings.
     pub chosen: bool,
+    /// Everything in it was counted (nothing unreadable, not too big).
+    pub counted: bool,
 }
 
 impl Found {
     /// "14 notes and 23 tasks".
     pub fn summary(&self) -> String {
         let count = |n: usize, one: &str, many: &str| if n == 1 { format!("1 {one}") } else { format!("{n} {many}") };
-        match (self.notes, self.tasks) {
+        let text = match (self.notes, self.tasks) {
             (0, 0) => "No notes or tasks".to_owned(),
             (n, 0) => count(n, "note", "notes"),
             (0, t) => count(t, "task", "tasks"),
             (n, t) => format!("{} and {}", count(n, "note", "notes"), count(t, "task", "tasks")),
+        };
+        match (self.counted, self.notes + self.tasks) {
+            (true, _) => text,
+            (false, 0) => "Couldn't count what's in it".to_owned(),
+            (false, _) => format!("At least {text}"),
         }
     }
 }
@@ -555,39 +662,64 @@ fn find_older_in(chosen: Option<PathBuf>, defaults: impl Iterator<Item = PathBuf
         if found.iter().any(|f| fs::canonicalize(&f.folder).unwrap_or_else(|_| f.folder.clone()) == real) {
             continue;
         }
-        let (notes, mut changed) = count_notes(&folder.join("notes"));
+        // Where 0.2 kept them, or where a reorganization that stopped part
+        // way put them.
+        let notes_dir = [folder.join("notes"), folder.join(NOTES_DIR)].into_iter().find(|d| d.is_dir()).unwrap_or_else(|| folder.join("notes"));
+        let (notes, mut changed, mut counted) = count_notes(&notes_dir);
         for file in OLDER_FILES {
             if let Ok(time) = fs::metadata(folder.join(file)).and_then(|m| m.modified()) {
                 changed = changed.max(Some(time));
             }
         }
-        let tasks = count_tasks(&folder.join(storage::TASKS_FILE));
-        found.push(Found { temporary: is_temporary(&real), folder, notes, tasks, changed, chosen: was_chosen });
+        let tasks_file = [folder.join(storage::TASKS_FILE), folder.join(TASKS_DIR).join(storage::TASKS_FILE)]
+            .into_iter()
+            .find(|f| f.is_file())
+            .unwrap_or_else(|| folder.join(storage::TASKS_FILE));
+        let tasks = count_tasks(&tasks_file).unwrap_or_else(|| {
+            counted = false;
+            0
+        });
+        found.push(Found { temporary: is_temporary(&real), folder, notes, tasks, changed, chosen: was_chosen, counted });
     }
     // Real folders before temporary ones, then the most notes and tasks.
     found.sort_by_key(|f| (f.temporary, std::cmp::Reverse(f.notes + f.tasks), !f.chosen));
     found
 }
 
-/// The documents in a notes folder (not their versions or the trash), and
-/// when the newest changed. Stops counting after a while on a huge folder.
-fn count_notes(dir: &Path) -> (usize, Option<SystemTime>) {
+/// The documents in a notes folder (not their versions or the trash), when
+/// the newest changed, and whether all were counted: it stops after a while
+/// on a huge folder, and skips what it can't read.
+fn count_notes(dir: &Path) -> (usize, Option<SystemTime>, bool) {
     const LOOK_AT_MOST: usize = 20_000;
-    let (mut notes, mut changed, mut looked) = (0, None, 0);
+    let (mut notes, mut changed, mut looked, mut counted) = (0, None, 0, true);
     let mut stack = vec![dir.to_path_buf()];
     while let Some(dir) = stack.pop() {
-        let Ok(entries) = fs::read_dir(&dir) else { continue };
-        for entry in entries.flatten() {
+        let entries = match fs::read_dir(&dir) {
+            Ok(entries) => entries,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+            Err(_) => {
+                counted = false;
+                continue;
+            }
+        };
+        for entry in entries {
+            let Ok(entry) = entry else {
+                counted = false;
+                continue;
+            };
             looked += 1;
             if looked > LOOK_AT_MOST {
-                return (notes, changed);
+                return (notes, changed, false);
             }
             let name = entry.file_name();
             let Some(name) = name.to_str() else { continue };
             if name.starts_with('.') {
                 continue;
             }
-            let Ok(kind) = entry.file_type() else { continue };
+            let Ok(kind) = entry.file_type() else {
+                counted = false;
+                continue;
+            };
             if kind.is_dir() {
                 stack.push(entry.path());
             } else if kind.is_file() && crate::notes::format::Format::of(name).is_some() {
@@ -598,16 +730,21 @@ fn count_notes(dir: &Path) -> (usize, Option<SystemTime>) {
             }
         }
     }
-    (notes, changed)
+    (notes, changed, counted)
 }
 
-fn count_tasks(file: &Path) -> usize {
+/// The tasks in a tasks file: none without one, `None` when it can't be read.
+fn count_tasks(file: &Path) -> Option<usize> {
     #[derive(serde::Deserialize)]
     struct Tasks {
         #[serde(default)]
         tasks: Vec<serde::de::IgnoredAny>,
     }
-    fs::read(file).ok().and_then(|bytes| serde_json::from_slice::<Tasks>(&bytes).ok()).map_or(0, |t| t.tasks.len())
+    match fs::read(file) {
+        Ok(bytes) => serde_json::from_slice::<Tasks>(&bytes).ok().map(|t| t.tasks.len()),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Some(0),
+        Err(_) => None,
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -675,6 +812,15 @@ pub fn check(location: &Path, name: &str, current: Option<&Path>) -> Result<Targ
         return Err(format!("{} isn't a folder.", location.display()));
     }
     let path = place.join(name);
+    // A link there stands for the folder it leads to: that folder is what
+    // is saved, moved and found again after a crash.
+    let path = match fs::symlink_metadata(&path) {
+        Ok(meta) if meta.file_type().is_symlink() => match fs::canonicalize(&path) {
+            Ok(real) => real,
+            Err(_) => return Err(format!("{} is a link to something that isn't there. Choose another name.", path.display())),
+        },
+        _ => path,
+    };
     if encode(&path).is_err() {
         return Err("That folder's path can't be saved. Choose another place.".into());
     }
@@ -689,6 +835,9 @@ pub fn check(location: &Path, name: &str, current: Option<&Path>) -> Result<Targ
     }
     if is_protected(&path) {
         return Err(format!("{} belongs to your computer or holds other things. Choose a folder of its own.", path.display()));
+    }
+    if Config::user().is_some_and(|config| config.overlaps(&path)) {
+        return Err(format!("{} holds Magnetite's own settings. Choose another place.", path.display()));
     }
     if let Some(current) = current {
         let current = fs::canonicalize(current).unwrap_or_else(|_| current.to_path_buf());
@@ -811,7 +960,12 @@ pub fn is_protected(path: &Path) -> bool {
 /// Magnetite's (its lock, the assistants' endpoint, system clutter), then
 /// the folder itself if that leaves it empty. Anything else stays, and so
 /// does a standard folder like the Desktop.
-pub fn remove_if_emptied(folder: &Path) {
+///
+/// `lock` is the folder's lock, held until its file is gone: a window that
+/// opens the folder meanwhile then makes a lock file of its own and is its
+/// only writer. Removed after letting go, the name could be taken from a
+/// window that already holds it.
+pub fn remove_if_emptied(folder: &Path, lock: Option<fs::File>) {
     let Ok(entries) = fs::read_dir(folder) else { return };
     let mut others = false;
     let mut ours = Vec::new();
@@ -826,14 +980,16 @@ pub fn remove_if_emptied(folder: &Path) {
     }
     if others || is_protected(folder) {
         // Only the lock and endpoint go: they mean nothing without the data.
-        for path in ours.iter().filter(|p| p.file_name().is_some_and(|n| n == LOCK_FILE || n == crate::mcp::bridge::ENDPOINT_FILE)) {
+        for path in ours.iter().filter(|p| p.file_name().is_some_and(|n| n == crate::mcp::bridge::ENDPOINT_FILE || (n == LOCK_FILE && lock.is_some()))) {
             let _ = fs::remove_file(path);
         }
+        drop(lock);
         return;
     }
-    for path in ours {
+    for path in ours.iter().filter(|p| lock.is_some() || p.file_name().is_none_or(|n| n != LOCK_FILE)) {
         let _ = fs::remove_file(path);
     }
+    drop(lock);
     let _ = fs::remove_dir(folder);
 }
 

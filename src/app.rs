@@ -119,7 +119,7 @@ impl MagnetiteApp {
     }
 
     /// A change of folder asked for in Settings or the welcome.
-    pub fn take_folder_request(&mut self) -> Option<crate::folder::Request> {
+    pub fn take_folder_request(&mut self) -> Option<crate::welcome::FolderChange> {
         self.st.folder_request.take()
     }
 
@@ -140,6 +140,10 @@ impl MagnetiteApp {
         if self.st.notes_ui.adding_images() {
             return Err("Images are still being added to a note. Try again once they're in.".into());
         }
+        // Copied, but not in the note yet: they go in when the note shows.
+        if crate::notes::editor::has_pending_images(&self.st.editor) {
+            return Err("A picture is waiting to go into the open note. Go back to the note, then try again.".into());
+        }
         if self.st.updater.busy() {
             return Err("Magnetite is checking for or downloading an update. Try again once it's done.".into());
         }
@@ -150,6 +154,13 @@ impl MagnetiteApp {
         // Dropping the listener withdraws its endpoint from the folder.
         self.assistants = None;
         Ok(())
+    }
+
+    /// The look the welcome chose, for this folder after all (the change of
+    /// folder it came with didn't happen).
+    pub fn apply_look(&mut self, look: &crate::welcome::Look) {
+        look.apply(&mut self.st.settings);
+        self.st.settings_dirty = true;
     }
 
     /// Back to work after `leave`, when the folder didn't change: say why.
@@ -173,7 +184,7 @@ impl MagnetiteApp {
         // there. At startup this writes settings recovered from an unreadable
         // file, which keep assistants out, in place of the missing file.
         if self.st.settings_dirty && !self.discard_on_exit {
-            match self.st.storage.save_settings(&self.st.settings) {
+            match self.st.storage.save_settings(&self.st.committed_settings()) {
                 Ok(()) => self.st.settings_dirty = false,
                 Err(e) => self.st.toast_err(format!("Could not save settings: {e}")),
             }
@@ -465,7 +476,7 @@ impl MagnetiteApp {
                     retry = true;
                 }
                 if self.st.settings_dirty {
-                    match self.st.storage.save_settings(&self.st.settings) {
+                    match self.st.storage.save_settings(&self.st.committed_settings()) {
                         Ok(()) => self.st.settings_dirty = false,
                         Err(e) => {
                             self.st.toast_err(format!("Could not save settings: {e}"));
