@@ -373,7 +373,9 @@ fn copy_entry(entry: &Entry, dst: &Path, progress: &Progress) -> Result<What, Fa
             std::os::unix::fs::symlink(target, dst).map_err(failed)?;
             #[cfg(windows)]
             {
-                let as_dir = fs::metadata(&entry.from).is_ok_and(|m| m.is_dir());
+                // The link's own kind, also while what it leads to is away.
+                use std::os::windows::fs::FileTypeExt;
+                let as_dir = fs::symlink_metadata(&entry.from).is_ok_and(|m| m.file_type().is_symlink_dir());
                 let made = if as_dir { std::os::windows::fs::symlink_dir(target, dst) } else { std::os::windows::fs::symlink_file(target, dst) };
                 made.map_err(failed)?;
             }
