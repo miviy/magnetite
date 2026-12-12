@@ -98,8 +98,8 @@ pub struct FolderStep {
     mode: Mode,
     /// Changing to a new folder: start it empty, leaving the data where it is.
     start_empty: bool,
-    /// `folder::check` of the location and name as they were typed.
-    checked: Option<(String, String, Result<Target, String>)>,
+    /// `folder::check` of the location and name as they were typed, and when.
+    checked: Option<(String, String, Result<Target, String>, std::time::Instant)>,
     picking: Option<Receiver<Picked>>,
     pick_error: Option<String>,
 }
@@ -132,14 +132,18 @@ impl FolderStep {
         }
     }
 
-    /// What the folder as typed would be (looked at again only after a change).
+    /// What the folder as typed would be: looked at again after a change,
+    /// and, while it can't be used, every few seconds the window is drawn
+    /// (a drive connected meanwhile, say).
     fn status(&mut self) -> Result<Target, String> {
-        let stale = self.checked.as_ref().is_none_or(|(l, n, _)| *l != self.location || *n != self.name);
+        let stale = self.checked.as_ref().is_none_or(|(l, n, r, at)| {
+            *l != self.location || *n != self.name || (r.is_err() && at.elapsed() > std::time::Duration::from_secs(2))
+        });
         if stale {
             let result = folder::check(&self.place(), &self.name, self.current.as_deref());
-            self.checked = Some((self.location.clone(), self.name.clone(), result));
+            self.checked = Some((self.location.clone(), self.name.clone(), result, std::time::Instant::now()));
         }
-        self.checked.as_ref().map_or_else(|| Err(String::new()), |(_, _, r)| r.clone())
+        self.checked.as_ref().map_or_else(|| Err(String::new()), |(_, _, r, _)| r.clone())
     }
 
     /// What to do, looking at the folder once more.

@@ -420,9 +420,13 @@ fn cant_open_display(stderr: &[u8]) -> bool {
 
 /// The chosen path, without the line end the chooser prints. On macOS and
 /// Linux the bytes are used as they are, so a file name that isn't valid
-/// UTF-8 still opens; Windows' chooser script writes UTF-8.
+/// UTF-8 still opens; Windows' chooser script writes UTF-8. Only the one
+/// line end goes: a name can itself end with a carriage return on Unix.
 fn path_from_output(mut bytes: Vec<u8>) -> Option<PathBuf> {
-    while bytes.last().is_some_and(|b| *b == b'\n' || *b == b'\r') {
+    if bytes.last() == Some(&b'\n') {
+        bytes.pop();
+    }
+    if cfg!(windows) && bytes.last() == Some(&b'\r') {
         bytes.pop();
     }
     if bytes.is_empty() {
@@ -482,6 +486,14 @@ pub fn export_file_name(calendar: &str, day: chrono::NaiveDate) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_chosen_path_loses_only_the_line_end_the_chooser_adds() {
+        assert_eq!(path_from_output(b"/home/me/Work\n".to_vec()), Some(PathBuf::from("/home/me/Work")));
+        assert_eq!(path_from_output(b"\n".to_vec()), None);
+        #[cfg(unix)]
+        assert_eq!(path_from_output(b"/home/me/Work\r\n".to_vec()), Some(PathBuf::from("/home/me/Work\r")));
+    }
 
     #[test]
     fn a_chooser_that_cant_open_its_window_isnt_a_cancel() {

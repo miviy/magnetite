@@ -440,8 +440,8 @@ impl Shell {
                         self.fail(ctx, *working, failure.message());
                     }
                 }
-                if self.quit_when_done && matches!(self.stage, Stage::Running(_)) {
-                    self.quit_when_done = false;
+                // Quit was asked for while it ran: now it can, whatever came of it.
+                if std::mem::take(&mut self.quit_when_done) {
                     ctx.send_viewport_cmd(egui::ViewportCommand::Close);
                 }
             }

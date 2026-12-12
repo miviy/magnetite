@@ -438,8 +438,12 @@ fn a_copy_is_whole_checked_and_leaves_the_original_as_it_was() {
         assert!(!to.join(left).exists(), "{left}");
     }
     assert!(!to.join("Tasks/.magnetite-123-0.tmp").exists());
+    // ...and stay as they were in the original.
+    assert_eq!(read(&from.join(crate::mcp::bridge::ENDPOINT_FILE)), "port");
+    assert_eq!(read(&from.join("Tasks/.magnetite-123-0.tmp")), "half a save");
+    assert!(from.join(LOCK_FILE).is_file());
     for gone in [LOCK_FILE, crate::mcp::bridge::ENDPOINT_FILE, "Tasks/.magnetite-123-0.tmp"] {
-        let _ = fs::remove_file(from.join(gone));
+        fs::remove_file(from.join(gone)).unwrap();
     }
     same_tree(&from, &to);
     same_tree(&to, &from);

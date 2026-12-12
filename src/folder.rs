@@ -645,7 +645,12 @@ impl Found {
 /// default folder (`Documents/Tempo`, or `Tempo` in the home folder).
 /// The most useful comes first.
 pub fn find_older() -> Vec<Found> {
-    let chosen = older_pointer_file().and_then(|file| read_paths(&file).ok()).and_then(|paths| paths.into_iter().next());
+    // Read as 0.2 read it: the whole file, spaces around it trimmed.
+    let chosen = older_pointer_file()
+        .and_then(|file| fs::read_to_string(file).ok())
+        .map(|text| text.trim().to_owned())
+        .filter(|text| !text.is_empty())
+        .map(PathBuf::from);
     let home = home_dir();
     let defaults = home.iter().flat_map(|h| [h.join("Documents").join("Tempo"), h.join("Tempo")]);
     find_older_in(chosen, defaults)
