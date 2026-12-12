@@ -196,6 +196,15 @@ pub struct AppState {
     pub fonts_stale: bool,
     /// Checking for and installing a new version (Settings > Updates).
     pub updater: crate::updates::Updater,
+    /// How this window's Magnetite folder was chosen (`--data-dir` and the
+    /// environment keep Settings from changing it).
+    pub folder_chosen: crate::folder::Chosen,
+    /// A change of folder asked for, for the window to carry out.
+    pub folder_request: Option<crate::welcome::FolderChange>,
+    /// The welcome, run again from Settings.
+    pub welcome: Option<Box<crate::welcome::Wizard>>,
+    /// The dialog that moves or changes the folder (Settings > Data).
+    pub folder_dialog: Option<Box<crate::welcome::FolderDialog>>,
 }
 
 impl AppState {
@@ -228,7 +237,7 @@ impl AppState {
         let loaded_at = std::fs::metadata(storage.tasks_path())
             .and_then(|m| m.modified())
             .map_or_else(|_| model::now(), |t| chrono::DateTime::<chrono::Local>::from(t).naive_local());
-        let task_history = TaskHistory::new(storage.root.join(crate::history::tasks::FILE), &store, loaded_at);
+        let task_history = TaskHistory::new(storage.task_history_path(), &store, loaded_at);
         // Thin old versions and forget deleted tasks' (archived tasks keep theirs).
         if let Err(e) = task_history.compact(&store, |visit| storage.for_each_archived(|t| visit(&t))) {
             toasts.push(Toast { text: format!("Could not tidy the task history: {e}"), kind: ToastKind::Error, created: Instant::now(), undo_task: None, undo_event: None });
@@ -293,6 +302,10 @@ impl AppState {
             font_pick: None,
             fonts_stale: false,
             updater: Default::default(),
+            folder_chosen: crate::folder::Chosen::Saved,
+            folder_request: None,
+            welcome: None,
+            folder_dialog: None,
         }
     }
 
@@ -632,6 +645,19 @@ impl AppState {
         self.storage.save_tasks(&mut self.store)
     }
 
+    /// The settings as they are to be saved: while the welcome runs again,
+    /// with the look from before it, which stays until Done.
+    pub fn committed_settings(&self) -> std::borrow::Cow<'_, Settings> {
+        match self.welcome.as_ref().and_then(|w| w.before_look()) {
+            Some(before) => {
+                let mut settings = self.settings.clone();
+                before.apply(&mut settings);
+                std::borrow::Cow::Owned(settings)
+            }
+            None => std::borrow::Cow::Borrowed(&self.settings),
+        }
+    }
+
     pub fn save_all(&mut self) -> bool {
         // A filename change can also update a task link and its naming record.
         let mut saved = self.save_open_note();
@@ -644,7 +670,7 @@ impl AppState {
             saved = false;
         }
         if self.settings_dirty {
-            match self.storage.save_settings(&self.settings) {
+            match self.storage.save_settings(&self.committed_settings()) {
                 Ok(()) => self.settings_dirty = false,
                 Err(e) => {
                     self.toast_err(format!("Could not save settings: {e}"));

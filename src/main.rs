@@ -11,6 +11,7 @@ mod chrome;
 mod customize;
 mod events;
 mod feeds;
+mod folder;
 mod fonts;
 mod history;
 mod icons;
@@ -23,12 +24,14 @@ mod pomodoro;
 mod quickadd;
 mod reminders;
 mod settings_ui;
+mod shell;
 mod shortcuts;
 mod state;
 mod storage;
 mod theme;
 mod updates;
 mod views;
+mod welcome;
 mod widgets;
 
 use eframe::egui;
@@ -62,8 +65,8 @@ fn main() -> eframe::Result {
             Some("-h" | "--help") => {
                 println!(
                     "Magnetite {}\n\nUSAGE: magnetite [--data-dir <path>]\n       magnetite mcp [--data-dir <path>]   \
-                     MCP server for AI assistants, on stdin/stdout\n\nData location: --data-dir, else $MAGNETITE_DIR or $TEMPO_DIR, \
-                     else the folder chosen in Settings, else ~/Documents/Tempo.",
+                     MCP server for AI assistants, on stdin/stdout\n\nMagnetite folder: --data-dir, else $MAGNETITE_DIR or $TEMPO_DIR, \
+                     else the folder chosen in the welcome or Settings.",
                     env!("CARGO_PKG_VERSION")
                 );
                 return Ok(());
@@ -85,8 +88,16 @@ fn main() -> eframe::Result {
         }
     }
     let desktop_launch = data_dir.is_none() && !std::io::IsTerminal::is_terminal(&std::io::stderr());
-    let root = data_dir.unwrap_or_else(storage::resolve_data_dir);
+    let config = folder::Config::user();
+    let start = folder::startup(data_dir, config.as_ref());
     if serve_mcp {
+        let root = match assistants_folder(start) {
+            Ok(root) => root,
+            Err(e) => {
+                eprintln!("magnetite mcp: {e}");
+                std::process::exit(1);
+            }
+        };
         if let Err(e) = mcp::run(&root) {
             eprintln!("magnetite mcp: {e}");
             std::process::exit(1);
@@ -94,89 +105,56 @@ fn main() -> eframe::Result {
         return Ok(());
     }
 
-    // Keep the lock alive for the window's lifetime. A second instance pointing
-    // at this same folder would otherwise autosave an older task snapshot.
-    let data_lock = lock_waiting_for_assistant(&root);
-
-    let viewport = egui::ViewportBuilder::default()
-        .with_title("Magnetite")
-        .with_app_id("magnetite")
-        .with_inner_size([1180.0, 760.0])
-        .with_min_inner_size([560.0, 380.0])
-        // A tiny procedurally drawn icon; also stops eframe from decoding
-        // its large default logo (saves ~8 MB on macOS).
-        .with_icon(std::sync::Arc::new(app_icon()));
-    // The integrated title bar needs the app to draw its controls, so the
-    // startup error window keeps the standard one.
-    let integrated = data_lock.is_ok() && !storage::peek_standard_title_bar(&root);
-    let options = eframe::NativeOptions {
-        viewport: chrome::configure(viewport, integrated),
-        // Lean GL context: no MSAA, depth or stencil buffers (egui needs none).
-        multisampling: 0,
-        depth_buffer: 0,
-        stencil_buffer: 0,
-        renderer: eframe::Renderer::Glow,
-        // We persist our own state; skip eframe's RON persistence.
-        persist_window: false,
-        ..Default::default()
-    };
-
-    let held_lock = match data_lock {
-        Ok(lock) => lock,
-        Err(error) if !desktop_launch => return Err(eframe::Error::AppCreation(error.into())),
-        Err(error) => {
-            eprintln!("Could not open {}: {error}", root.display());
-            let message = if error.kind() == std::io::ErrorKind::WouldBlock {
-                format!(
-                    "{} is busy: it is open in another Magnetite window, or an AI assistant is using it. Close the other window, or wait a moment, then reopen Magnetite.",
-                    root.display()
-                )
-            } else {
-                format!("Could not open {}.\n{error}\nReconnect the drive or check the folder permissions, then reopen Magnetite.", root.display())
-            };
-            return eframe::run_native("Magnetite", options, Box::new(move |_| Ok(Box::new(StartupError(message)))));
+    let result = shell::run(start, config, desktop_launch, |integrated| {
+        let viewport = egui::ViewportBuilder::default()
+            .with_title("Magnetite")
+            .with_app_id("magnetite")
+            .with_inner_size([1180.0, 760.0])
+            .with_min_inner_size([560.0, 380.0])
+            // A tiny procedurally drawn icon; also stops eframe from decoding
+            // its large default logo (saves ~8 MB on macOS).
+            .with_icon(std::sync::Arc::new(app_icon()));
+        eframe::NativeOptions {
+            viewport: chrome::configure(viewport, integrated),
+            // Lean GL context: no MSAA, depth or stencil buffers (egui needs none).
+            multisampling: 0,
+            depth_buffer: 0,
+            stencil_buffer: 0,
+            renderer: eframe::Renderer::Glow,
+            // We persist our own state; skip eframe's RON persistence.
+            persist_window: false,
+            ..Default::default()
         }
-    };
-    let result = eframe::run_native("Magnetite", options, Box::new(move |cc| {
-        #[cfg(target_os = "macos")]
-        macos_quit::install(&cc.egui_ctx);
-        let mut app = app::MagnetiteApp::new(cc, root, integrated);
-        app.sync_assistants(&cc.egui_ctx);
-        Ok(Box::new(app))
-    }));
-    // The window has saved and closed. Free the data folder for the new
-    // version before starting it, if an update was installed.
-    drop(held_lock);
+    });
+    // The window has saved, closed and let go of its folder. Start the new
+    // version, if an update was installed.
     updates::restart_if_installed();
     result
 }
 
-/// Take the data folder's lock. The MCP server holds it for the moment one
-/// assistant call takes while the window is closed, so a busy lock is
-/// retried briefly before it counts as another window.
-fn lock_waiting_for_assistant(root: &std::path::Path) -> std::io::Result<std::fs::File> {
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
-    loop {
-        match storage::lock_data_dir(root) {
-            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock && std::time::Instant::now() < deadline => {
-                std::thread::sleep(std::time::Duration::from_millis(50));
-            }
-            other => return other,
+/// The folder an assistant's `magnetite mcp` serves: only a Magnetite folder
+/// that the window has set up. It never makes or reorganizes one.
+fn assistants_folder(start: folder::Startup) -> Result<std::path::PathBuf, String> {
+    let open_first = "Open Magnetite once to set it up, then try again.";
+    let root = match start {
+        folder::Startup::Open(root, _) => root,
+        folder::Startup::Missing(root) => {
+            return Err(format!("Magnetite's folder isn't at {} anymore. Open Magnetite to find it.", root.display()));
         }
-    }
-}
-
-struct StartupError(String);
-
-impl eframe::App for StartupError {
-    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
-        egui::CentralPanel::default().show(ui, |ui| {
-            ui.heading("Data folder unavailable");
-            ui.label(&self.0);
-            if ui.button("Close").clicked() {
-                ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
-            }
-        });
+        folder::Startup::FirstRun => return Err(format!("Magnetite hasn't been set up yet. {open_first}")),
+        folder::Startup::Unreadable(e) => return Err(e),
+    };
+    let shown = root.display();
+    match folder::kind(&root) {
+        Ok(folder::Kind::Magnetite) => Ok(root),
+        Ok(folder::Kind::Missing) => Err(format!(
+            "{shown} doesn't exist. If Magnetite's folder moved, copy the new setup from Settings > MCP into your assistant."
+        )),
+        Ok(folder::Kind::Older) => Err(format!("{shown} is from an earlier version of Magnetite. {open_first}")),
+        Ok(folder::Kind::Empty) => Err(format!("{shown} isn't set up yet. {open_first}")),
+        Ok(folder::Kind::Newer) => Err(format!("{shown} was set up by a newer version of Magnetite. Update Magnetite.")),
+        Ok(folder::Kind::NotAFolder | folder::Kind::Other) => Err(format!("{shown} isn't a Magnetite folder.")),
+        Err(e) => Err(format!("Can't look in {shown}: {e}")),
     }
 }
 

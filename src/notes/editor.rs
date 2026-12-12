@@ -1389,6 +1389,12 @@ pub(crate) fn drop_place(ed: &mut EditorState, text: &str, mark: u64) -> Option<
     ed.marks.get(mark).map(|(at, _)| at)
 }
 
+/// Pictures copied for the note that wait for the editor to show to go into
+/// the text (it doesn't while version history is open).
+pub(crate) fn has_pending_images(ed: &EditorState) -> bool {
+    !ed.inserts.is_empty() || !ed.relinks.is_empty()
+}
+
 /// Pictures waiting for the next frame to go into the text.
 #[cfg(test)]
 pub(crate) fn pending_inserts(ed: &EditorState) -> Vec<&str> {

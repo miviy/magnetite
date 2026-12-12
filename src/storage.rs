@@ -1,18 +1,25 @@
-//! Persistence: data-directory discovery, crash-safe atomic writes,
-//! loading/saving the task store and settings, and the completed-task archive.
+//! Persistence: the layout of the Magnetite folder, crash-safe atomic
+//! writes, loading/saving the task store and settings, and the
+//! completed-task archive. Where the folder is, and moving it, is `folder`.
 //!
-//! Layout of the data directory (default `~/Documents/Tempo`):
+//! Layout of the Magnetite folder (see `folder` for its name and place):
 //!
 //! ```text
-//! Tempo/
-//!   tasks.json        all folders, lists and active tasks
-//!   calendar.json     calendars, events and subscribed calendars
-//!   task-history.jsonl earlier versions of tasks (see `history`)
-//!   archive.jsonl     old completed tasks, one JSON object per line
-//!   settings.json     preferences
-//!   notes/            Markdown notes: notes/<Notebook>/<Section>/<Note>.md
+//! Magnetite/
+//!   Notes database/     notes: Notes database/<Notebook>/<Section>/<Note>.md
 //!     <folder>/.history/<Note>/  earlier versions of each note
-//!     .trash/         deleted notes (restorable)
+//!     .trash/           deleted notes (restorable)
+//!   Tasks/
+//!     tasks.json        all folders, lists and active tasks
+//!     task-history.jsonl earlier versions of tasks (see `history`)
+//!     archive.jsonl     old completed tasks, one JSON object per line
+//!   Calendar/
+//!     calendar.json     calendars, events and subscribed calendars
+//!   Settings/
+//!     settings.json     preferences
+//!   Exports/            exported tasks (Markdown) and calendars (.ics)
+//!   .magnetite-folder   marks the folder as Magnetite's (`folder::MARKER`)
+//!   .magnetite.lock     one window or assistant writes at a time
 //! ```
 
 use std::fs::{self, File, OpenOptions};
@@ -27,100 +34,76 @@ pub const TASKS_FILE: &str = "tasks.json";
 pub const CALENDAR_FILE: &str = "calendar.json";
 pub const ARCHIVE_FILE: &str = "archive.jsonl";
 pub const SETTINGS_FILE: &str = "settings.json";
-pub const NOTES_DIR: &str = "notes";
-
-fn home_dir() -> Option<PathBuf> {
-    #[cfg(windows)]
-    {
-        std::env::var_os("USERPROFILE").map(PathBuf::from)
-    }
-    #[cfg(not(windows))]
-    {
-        std::env::var_os("HOME").map(PathBuf::from)
-    }
-}
-
-/// Per-user configuration directory holding only the pointer to the data
-/// directory (so the data folder itself can live anywhere, e.g. a synced drive).
-pub fn config_dir() -> Option<PathBuf> {
-    #[cfg(target_os = "macos")]
-    {
-        home_dir().map(|h| h.join("Library/Application Support/Tempo"))
-    }
-    #[cfg(windows)]
-    {
-        std::env::var_os("APPDATA").map(|p| PathBuf::from(p).join("Tempo"))
-    }
-    #[cfg(all(not(target_os = "macos"), not(windows)))]
-    {
-        std::env::var_os("XDG_CONFIG_HOME")
-            .map(PathBuf::from)
-            .or_else(|| home_dir().map(|h| h.join(".config")))
-            .map(|p| p.join("tempo"))
-    }
-}
-
-fn pointer_file() -> Option<PathBuf> {
-    config_dir().map(|c| c.join("data_dir.txt"))
-}
-
-/// The environment overrides the saved location for this launch.
-pub fn resolve_data_dir() -> PathBuf {
-    if let Some(p) = ["MAGNETITE_DIR", "TEMPO_DIR"].iter().find_map(|key| std::env::var_os(key).filter(|p| !p.is_empty())) {
-        return PathBuf::from(p);
-    }
-    configured_data_dir().ok().flatten().unwrap_or_else(default_data_dir)
-}
-
-pub fn default_data_dir() -> PathBuf {
-    let home = home_dir().unwrap_or_else(|| PathBuf::from("."));
-    let docs = home.join("Documents");
-    if docs.is_dir() { docs.join("Tempo") } else { home.join("Tempo") }
-}
-
-fn read_data_dir_pointer(ptr: &Path) -> io::Result<Option<PathBuf>> {
-    match fs::read_to_string(ptr) {
-        Ok(raw) => Ok((!raw.trim().is_empty()).then(|| PathBuf::from(raw.trim()))),
-        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
-        Err(e) => Err(e),
-    }
-}
-
-pub fn configured_data_dir() -> io::Result<Option<PathBuf>> {
-    let ptr = pointer_file().ok_or_else(|| io::Error::other("no config directory"))?;
-    read_data_dir_pointer(&ptr)
-}
-
-fn clear_data_dir_pointer(ptr: &Path) -> io::Result<()> {
-    match fs::remove_file(ptr) {
-        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
-        result => result,
-    }
-}
-
-pub fn reset_data_dir() -> io::Result<()> {
-    let ptr = pointer_file().ok_or_else(|| io::Error::other("no config directory"))?;
-    clear_data_dir_pointer(&ptr)
-}
-
-/// Persist a new data-directory location (takes effect on next start).
-pub fn set_data_dir(dir: &Path) -> io::Result<()> {
-    let ptr = pointer_file().ok_or_else(|| io::Error::other("no config directory"))?;
-    atomic_write(&ptr, dir.to_string_lossy().as_bytes())
-}
+/// The notes: New note, and everything Notes keeps, goes here.
+pub const NOTES_DIR: &str = "Notes database";
+pub const TASKS_DIR: &str = "Tasks";
+pub const CALENDAR_DIR: &str = "Calendar";
+pub const SETTINGS_DIR: &str = "Settings";
+pub const EXPORTS_DIR: &str = "Exports";
+/// Every folder the Magnetite folder holds, in the order they are shown.
+pub const SUBFOLDERS: [&str; 5] = [NOTES_DIR, TASKS_DIR, CALENDAR_DIR, SETTINGS_DIR, EXPORTS_DIR];
+/// Held by the window, or an assistant's call, that writes the folder.
+pub const LOCK_FILE: &str = ".magnetite.lock";
 
 /// Each data directory has one writer. The OS releases this lock on exit,
 /// including after a crash. Keep the file so later openers use the same inode.
+/// The folder must exist: a folder that went missing (a drive that isn't
+/// connected) is never made again here.
 pub fn lock_data_dir(root: &Path) -> io::Result<File> {
-    fs::create_dir_all(root)?;
-    let file = OpenOptions::new().read(true).write(true).create(true).truncate(false)
-        .open(root.join(".magnetite.lock"))?;
-    file.try_lock().map_err(|error| match error {
-        std::fs::TryLockError::WouldBlock => io::Error::new(io::ErrorKind::WouldBlock,
-            format!("Magnetite already has {} open", root.display())),
-        std::fs::TryLockError::Error(error) => error,
-    })?;
-    Ok(file)
+    let path = root.join(LOCK_FILE);
+    lock_opened(open_lock(&path)?, &path, root)
+}
+
+fn open_lock(path: &Path) -> io::Result<File> {
+    OpenOptions::new().read(true).write(true).create(true).truncate(false).open(path)
+}
+
+/// Lock `file`, opened at `path`. The window holding a lock file may remove
+/// it, while it holds it (an emptied folder after a move). A window that
+/// opened the file just before then would lock a file that is no longer
+/// in the folder while another locks the one there now, so after locking,
+/// the name must still lead to the file locked; if it doesn't, start again
+/// with the file there now.
+fn lock_opened(mut file: File, path: &Path, root: &Path) -> io::Result<File> {
+    let busy = || io::Error::new(io::ErrorKind::WouldBlock, format!("Magnetite already has {} open", root.display()));
+    for _ in 0..4 {
+        file.try_lock().map_err(|error| match error {
+            std::fs::TryLockError::WouldBlock => busy(),
+            std::fs::TryLockError::Error(error) => error,
+        })?;
+        let named = match fs::metadata(path) {
+            Ok(there) => same_file(&file.metadata()?, &there),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => false,
+            Err(e) => return Err(e),
+        };
+        if named {
+            return Ok(file);
+        }
+        // Unlocks the file that was removed.
+        file = open_lock(path)?;
+    }
+    Err(busy())
+}
+
+/// Whether two files' metadata are of one file.
+fn same_file(a: &fs::Metadata, b: &fs::Metadata) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        a.dev() == b.dev() && a.ino() == b.ino()
+    }
+    #[cfg(windows)]
+    {
+        // The file's id isn't available here; a lock file is made once, so
+        // the time it was made tells two apart.
+        use std::os::windows::fs::MetadataExt;
+        a.creation_time() == b.creation_time()
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = (a, b);
+        true
+    }
 }
 
 /// Write `bytes` to `path` atomically: write a sibling temp file, fsync it,
@@ -341,24 +324,37 @@ impl Storage {
     }
 
     pub fn tasks_path(&self) -> PathBuf {
-        self.root.join(TASKS_FILE)
+        self.root.join(TASKS_DIR).join(TASKS_FILE)
     }
     pub fn archive_path(&self) -> PathBuf {
-        self.root.join(ARCHIVE_FILE)
+        self.root.join(TASKS_DIR).join(ARCHIVE_FILE)
+    }
+    pub fn task_history_path(&self) -> PathBuf {
+        self.root.join(TASKS_DIR).join(crate::history::tasks::FILE)
     }
     pub fn calendar_path(&self) -> PathBuf {
-        self.root.join(CALENDAR_FILE)
+        self.root.join(CALENDAR_DIR).join(CALENDAR_FILE)
     }
     pub fn settings_path(&self) -> PathBuf {
-        self.root.join(SETTINGS_FILE)
+        self.root.join(SETTINGS_DIR).join(SETTINGS_FILE)
     }
     pub fn notes_root(&self) -> PathBuf {
         self.root.join(NOTES_DIR)
     }
+    /// Where exported tasks and calendars go.
+    pub fn exports_dir(&self) -> PathBuf {
+        self.root.join(EXPORTS_DIR)
+    }
 
-    /// Create the directory skeleton if missing.
+    /// Create the folders of the layout that are missing.
     pub fn ensure_dirs(&self) -> io::Result<()> {
-        fs::create_dir_all(self.notes_root())
+        let mut result = Ok(());
+        for dir in SUBFOLDERS {
+            if let Err(e) = fs::create_dir_all(self.root.join(dir)) {
+                result = result.and(Err(e));
+            }
+        }
+        result
     }
 
     /// Load the task store. A missing file yields a fresh store with defaults.
@@ -521,7 +517,7 @@ impl Storage {
     /// Until settings are saved again, a missing file isn't a first run.
     pub fn settings_set_aside(&self) -> io::Result<bool> {
         let set_aside = format!("{SETTINGS_FILE}.corrupt-");
-        let entries = match fs::read_dir(&self.root) {
+        let entries = match fs::read_dir(self.root.join(SETTINGS_DIR)) {
             // No folder yet: a first run, which makes it.
             Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(false),
             entries => entries?,
@@ -635,7 +631,6 @@ pub fn record_fingerprint(record: &[u8]) -> u64 {
     h
 }
 
-/// Clamp settings loaded from disk to sane ranges (hand edits, old versions).
 /// The title bar preference alone, read before the window exists. Unlike
 /// [`Storage::load_settings`] this never moves an unreadable file aside: the
 /// full load that follows reports and preserves it.
@@ -645,12 +640,21 @@ pub fn peek_standard_title_bar(root: &Path) -> bool {
     struct TitleBar {
         standard_title_bar: bool,
     }
-    fs::read(root.join(SETTINGS_FILE))
+    fs::read(root.join(SETTINGS_DIR).join(SETTINGS_FILE))
         .ok()
         .and_then(|bytes| serde_json::from_slice::<TitleBar>(&bytes).ok())
         .is_some_and(|t| t.standard_title_bar)
 }
 
+/// The settings saved in `file`, read only: a file that is missing or
+/// can't be read gives `None` and stays exactly as it is (the window's full
+/// load reports and preserves it).
+pub fn peek_settings(file: &Path) -> Option<Settings> {
+    let bytes = fs::read(file).ok()?;
+    serde_json::from_slice::<Settings>(&bytes).ok().map(sanitize_settings)
+}
+
+/// Clamp settings loaded from disk to sane ranges (hand edits, old versions).
 pub fn sanitize_settings(mut s: Settings) -> Settings {
     let d = Settings::default();
     // Settings from before font choices: "System fonts" off meant egui's own font.
@@ -714,16 +718,58 @@ pub fn sanitize_settings(mut s: Settings) -> Settings {
 mod tests {
     use super::*;
 
+    /// A Magnetite folder of its own for one test, with the layout's folders.
     fn tmpdir(tag: &str) -> PathBuf {
+        let p = std::env::temp_dir().join(format!("tempo-test-{tag}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&p);
+        fs::create_dir_all(&p).unwrap();
+        Storage::new(p.clone()).ensure_dirs().unwrap();
+        p
+    }
+
+    /// An empty folder of its own for one test.
+    fn plain_dir(tag: &str) -> PathBuf {
         let p = std::env::temp_dir().join(format!("tempo-test-{tag}-{}", std::process::id()));
         let _ = fs::remove_dir_all(&p);
         fs::create_dir_all(&p).unwrap();
         p
     }
 
+    // Unix: a file is removed while it's open (Windows may hold the name
+    // until the last handle closes).
+    #[cfg(unix)]
+    #[test]
+    fn a_lock_file_its_holder_removed_is_never_locked_beside_the_one_there_now() {
+        let dir = plain_dir("lock-identity");
+        let path = dir.join(LOCK_FILE);
+        let holder = lock_data_dir(&dir).unwrap();
+        // Another window opens the file, then pauses before locking it.
+        let paused = open_lock(&path).unwrap();
+        // The holder removes the file while it holds it (a folder emptied by
+        // a move), and a third window locks a new one.
+        fs::remove_file(&path).unwrap();
+        drop(holder);
+        let third = lock_data_dir(&dir).unwrap();
+        // The paused window goes on, and finds the folder taken.
+        assert_eq!(lock_opened(paused, &path, &dir).unwrap_err().kind(), io::ErrorKind::WouldBlock);
+        drop(third);
+        // Once it's free, the lock is on the file the folder holds.
+        let again = lock_data_dir(&dir).unwrap();
+        assert!(same_file(&again.metadata().unwrap(), &fs::metadata(&path).unwrap()));
+        drop(again);
+        // The holder removed the folder too: nothing is made again.
+        let paused = open_lock(&path).unwrap();
+        let holder = lock_data_dir(&dir).unwrap();
+        fs::remove_file(&path).unwrap();
+        fs::remove_dir(&dir).unwrap();
+        drop(holder);
+        assert_eq!(lock_opened(paused, &path, &dir).unwrap_err().kind(), io::ErrorKind::NotFound);
+        assert!(!dir.exists());
+    }
+
     #[test]
     fn a_rename_without_an_exclusive_rename_never_replaces_a_name_taken() {
-        let dir = tmpdir("rename-claiming");
+        let dir = plain_dir("rename-claiming");
         fs::write(dir.join("a"), "a").unwrap();
         fs::write(dir.join("taken"), "kept").unwrap();
         assert_eq!(rename_claiming(&dir.join("a"), &dir.join("taken")).unwrap_err().kind(), io::ErrorKind::AlreadyExists);
@@ -753,7 +799,7 @@ mod tests {
     /// sync app put at the name meanwhile stays.
     #[test]
     fn a_failed_move_never_removes_what_took_its_placeholders_place() {
-        let dir = tmpdir("rename-rollback");
+        let dir = plain_dir("rename-rollback");
         let placeholder = dir.join("claimed");
         let made = entry_identity(&fs::OpenOptions::new().write(true).create_new(true).open(&placeholder).unwrap().metadata().unwrap());
         fs::write(dir.join("theirs.tmp"), "someone else's").unwrap();
@@ -775,7 +821,7 @@ mod tests {
         let storage = Storage::new(dir.clone());
         storage.save_settings(&Settings { standard_title_bar: true, ..Settings::default() }).unwrap();
         assert!(peek_standard_title_bar(&dir));
-        let path = dir.join(SETTINGS_FILE);
+        let path = storage.settings_path();
         fs::write(&path, b"{ not json").unwrap();
         assert!(!peek_standard_title_bar(&dir));
         // The full load, not the peek, reports and preserves an unreadable file.
@@ -805,13 +851,13 @@ mod tests {
         assert_eq!(loaded.task_sidebar.items::<TaskNav>(), tasks);
 
         // Every section off can only come from a hand edit; Tasks comes back.
-        fs::write(dir.join(SETTINGS_FILE), br#"{"tasks_section": false, "notes_section": false, "calendar_section": false, "note_toolbar": ["bold", "glitter"]}"#).unwrap();
+        fs::write(storage.settings_path(), br#"{"tasks_section": false, "notes_section": false, "calendar_section": false, "note_toolbar": ["bold", "glitter"]}"#).unwrap();
         let (loaded, _) = Storage::new(dir.clone()).load_settings();
         assert!(loaded.tasks_section && !loaded.notes_section && !loaded.calendar_section);
         assert_eq!(crate::customize::tools(&loaded.note_toolbar), [crate::customize::Tool::Bold]);
         assert_ne!(loaded.note_toolbar, default_tools());
         // A settings file from before the Calendar section turns it on.
-        fs::write(dir.join(SETTINGS_FILE), br#"{"tasks_section": false}"#).unwrap();
+        fs::write(storage.settings_path(), br#"{"tasks_section": false}"#).unwrap();
         let (loaded, _) = Storage::new(dir.clone()).load_settings();
         assert!(!loaded.tasks_section && loaded.calendar_section && loaded.notes_section);
         fs::remove_dir_all(dir).unwrap();
@@ -850,7 +896,7 @@ mod tests {
         assert!(err.is_some());
         assert!(!store.lists.is_empty());
         assert!(!st.tasks_path().exists());
-        let quarantined = fs::read_dir(&dir).unwrap().filter_map(|e| e.ok()).any(|e| {
+        let quarantined = fs::read_dir(dir.join(TASKS_DIR)).unwrap().filter_map(|e| e.ok()).any(|e| {
             e.file_name().to_string_lossy().starts_with("tasks.json.corrupt-")
         });
         assert!(quarantined);
@@ -964,12 +1010,13 @@ mod tests {
     fn unreadable_settings_preserve_archive_policy_and_original_file() {
         let dir = tmpdir("settings-recovery");
         let storage = Storage::new(dir.clone());
+        storage.ensure_dirs().unwrap();
         fs::write(storage.settings_path(), b"invalid preferences").unwrap();
         let (s, warning) = storage.load_settings();
         assert!(!s.mcp.enabled, "assistants stay out until the user lets them in again");
         assert!(warning.is_some());
         assert_eq!(s.auto_archive_days, 0);
-        let backup = fs::read_dir(&dir).unwrap().next().unwrap().unwrap().path();
+        let backup = fs::read_dir(dir.join(SETTINGS_DIR)).unwrap().next().unwrap().unwrap().path();
         assert_ne!(backup, storage.settings_path());
         assert_eq!(fs::read(backup).unwrap(), b"invalid preferences");
         fs::create_dir(storage.settings_path()).unwrap();
@@ -1054,7 +1101,7 @@ mod tests {
     #[cfg(target_os = "macos")]
     #[test]
     fn published_create_survives_temporary_file_cleanup_failure() {
-        let dir = tmpdir("cleanup-failure");
+        let dir = plain_dir("cleanup-failure");
         let path = dir.join("Created.md");
         let mut temporary = PathBuf::new();
         let result = atomic_replace(&path, Commit::Create, |out| {
@@ -1072,7 +1119,7 @@ mod tests {
 
     #[test]
     fn create_commit_preserves_a_destination_restored_during_the_write() {
-        let dir = tmpdir("settings-commit");
+        let dir = plain_dir("settings-commit");
         let path = dir.join(SETTINGS_FILE);
         let error = atomic_replace(&path, Commit::Create, |out| {
             out.write_all(b"recovered settings")?;
@@ -1096,25 +1143,6 @@ mod tests {
         fs::remove_dir(storage.tasks_path()).unwrap();
         storage.save_tasks(&mut store).unwrap();
         assert!(storage.tasks_path().is_file());
-        fs::remove_dir_all(dir).unwrap();
-    }
-
-    #[test]
-    fn resetting_data_location_only_clears_the_saved_pointer() {
-        let dir = tmpdir("location-reset");
-        let pointer = dir.join("config").join("data_dir.txt");
-        let data = dir.join("data");
-        let tasks = data.join(TASKS_FILE);
-        atomic_write(&tasks, b"existing tasks").unwrap();
-
-        assert_eq!(read_data_dir_pointer(&pointer).unwrap(), None);
-        atomic_write(&pointer, data.to_str().unwrap().as_bytes()).unwrap();
-        assert_eq!(read_data_dir_pointer(&pointer).unwrap(), Some(data));
-        clear_data_dir_pointer(&pointer).unwrap();
-        clear_data_dir_pointer(&pointer).unwrap();
-        assert_eq!(read_data_dir_pointer(&pointer).unwrap(), None);
-        assert_eq!(fs::read(tasks).unwrap(), b"existing tasks");
-        assert!(clear_data_dir_pointer(&dir).is_err());
         fs::remove_dir_all(dir).unwrap();
     }
 

@@ -200,6 +200,63 @@ still open. A new note or version history asked for meanwhile waits for it.
   an opener that fails. The next print removes page folders over an hour old. Snap-packaged
   browsers (Firefox on Ubuntu) can't read the temp directory.
 
+## The Magnetite folder (`folder.rs`, `folder/transfer.rs`, `shell.rs`, `welcome.rs`)
+
+Everything Magnetite keeps is in one folder. Treat this as the most important code in the app:
+nothing here may lose a file, and nothing may leave the folder half-moved.
+
+* **Layout.** `storage.rs` names every path (`NOTES_DIR` is `Notes database`, then `Tasks`,
+  `Calendar`, `Settings`, `Exports`; `Storage::tasks_path` and friends). Add a `Storage` method
+  for a new file rather than joining a name onto the root. `.magnetite-folder` (`{"layout":1}`)
+  marks the folder, and `folder::kind` sorts any folder into `Magnetite`, `Older` (0.2 and earlier:
+  files at the top, notes in `notes/`), `Empty`, `Newer` (refused), `Other` (someone else's),
+  `Missing` or `NotAFolder`. A new layout bumps `LAYOUT` and adds a conversion; layout 1 keeps its
+  meaning.
+* **Where.** `folder::Config` keeps only the path, in `data-folder.txt` in the per-user config
+  folder, never inside the folder itself. `startup` tries `--data-dir`, then `MAGNETITE_DIR` /
+  `TEMPO_DIR`, then the saved path. A folder named by a flag or variable may be made and adopted
+  (`prepare(root, adopt)`), and Settings can't change it (`Chosen::Flag` / `Chosen::Env`). A saved
+  folder that is gone is never made again (`Startup::Missing`: the problem screen asks). `check`
+  refuses temporary folders, folders inside an app, and the home folder, a standard folder in it
+  (Documents, Desktop…), a system folder or a drive's top as the folder itself (they can hold it).
+* **Folders from before** are reorganized item by item (`older_items`: data files by name, the
+  notes folder, and from an exports folder only the exports Magnetite wrote), never as a whole,
+  since one may be the Desktop: other files stay where they are.
+  `convert_in_place` can be interrupted and run again; when an old file and its new place both
+  exist it stops and names them rather than choose.
+* **Copy and move** (`transfer.rs`) copy into a hidden staging folder beside the target, read
+  every file back and compare it with its original, then publish with one `rename_no_replace`,
+  so the target is complete or absent. The lock, the MCP endpoint and unfinished `.tmp` and
+  staging files are never copied. A same-drive move of a Magnetite folder is one `rename`. For a
+  move, the new path is saved first (with `data-folder-moving.txt` as a journal that
+  `Config::recover_move` finishes after a crash, and keeps while the old folder is locked or the new
+  one can't be reached; every read, write and removal of it holds `data-folder-moving.lock`, and a
+  move removes only its own note), and only then does `remove_originals` delete the originals still exactly
+  as copied (size, modified time and a hash of the bytes; a link's target); anything that changed
+  or appeared stays in the old folder and is named. Two items for one place, or an item that would
+  land inside a copied link, refuse the copy before anything is written. Free space is checked
+  first, and Stop leaves nothing. A lock file is only ever removed by whoever holds it, while
+  holding it (`remove_if_emptied`, `ready_destination`): removed after letting go, a window that
+  already holds it and one that makes a new file could both write. And `storage::lock_data_dir`
+  checks after locking that the name still leads to the file it locked (else it starts again), so a
+  window that opened the file just before it was removed never locks the removed one.
+* **Shell.** `shell::Shell` is the eframe app; `MagnetiteApp` is one stage of it (`Welcome`,
+  `Problem`, `Running`, `Working`). The shell takes the folder's lock (`lock_waiting` retries a
+  busy lock for 3 s, as an assistant's call holds it briefly) and runs `folder::prepare`. A change
+  of folder needs no restart: `MagnetiteApp::leave` saves everything (it refuses while pictures
+  are copying or an update is installing), the work runs on one helper thread, and the new folder
+  opens in a new `MagnetiteApp` while the old lock is still held. On failure the old app comes
+  back (`resume`) with the reason. The window repaints every 100 ms only while work runs.
+* **Welcome.** `welcome::Wizard` runs first-run (drawn by the shell, before any folder is open)
+  and again from Settings (a modal in the app, `st.welcome`). The look is applied to
+  `st.settings` as it changes (not the sections), and Cancel restores the copy taken when it opened.
+  Saves while it is open write the look from before (`AppState::committed_settings`). Done with a
+  change of folder gives the look to the folder that opens (`FolderChange`), not the one in use. The folder step
+  re-runs `folder::check` only when the typed text changes. The last step looks once on arriving,
+  and Done goes ahead only if a fresh look matches what was first drawn in an earlier pass
+  (`Wizard::present`, `Wizard::finish`); otherwise it draws the new choice to confirm. Its result goes to
+  `st.folder_request`, which the shell takes with `take_folder_request`.
+
 ## MCP server (`mcp/`)
 
 `magnetite mcp` serves the Model Context Protocol on stdio for AI assistants. `tools.rs` holds the
@@ -217,7 +274,7 @@ call runs.
   window is hidden; the window saves a task or calendar change before answering, and a failed
   save is named in the answer (it stays queued, like any edit). With no window the server takes the lock
   for one call and works on the files (`run_on_files`), never moving an unreadable file aside.
-  `main.rs` retries a busy lock for 3 s at startup for that reason.
+  `shell::lock_waiting` retries a busy lock for 3 s for that reason.
 * Tools work on plain stores (`tools::Cx`), never on `AppState`, with one exception:
   **`manage.rs`** runs notes `move`, `delete` and `links` on an `AppState`, through the sidebar's
   own operations in `notes/ui/manage.rs` (`rename_item`, `move_into`, `send_to_trash`,
@@ -253,7 +310,7 @@ call runs.
   give destructive ones `false` (notes `move` is off too: it rewrites links in other notes). Off: the window drops its listener (endpoint file and port go at
   once), `magnetite mcp` refuses to start, and every call is refused. An unreadable
   `settings.json` blocks assistants rather than falling back to the defaults. Tools only get
-  `&Settings` and notes stay under `notes/`, so no call can change the permissions.
+  `&Settings` and notes stay under `Notes database/`, so no call can change the permissions.
 
 ## Updates (`updates.rs`, `updates/install.rs`)
 
@@ -289,7 +346,7 @@ frame, which starts what was asked and takes in results. Nothing touches the net
   (if removing the marker fails, the sweep still skips it while its program is missing).
 * **Restart:** `Event::Installed` sends `ViewportCommand::Close`, so `guard_close` saves as for
   any quit (a failed save keeps the window, and the page offers Restart now). After
-  `run_native` returns, `main` drops the data folder lock and `restart_if_installed` (via
+  `run_native` returns (the shell's `on_exit` has freed the folder and its lock), `main` calls `restart_if_installed` (via
   `install::close`, so a swap finishing while the window closed still restarts) starts the
   new version (`open -n` on macOS) with the same arguments plus `--finish-update <staging
   folder>`. The new process removes that folder (it holds the old copy; on Windows only once the
@@ -493,7 +550,7 @@ decoding, textures) and `view` (layout and drawing in the editor and reading vie
   two paragraphs survives a run of drops.
 * `add_image` opens the source once (`open_image`) and sniffs, compares and copies from that
   handle, never the path again. Copies are written into a unique `create_new` file in the hidden
-  `notes/.incoming` folder (checked to be a real folder) and only then published under their name
+  `Notes database/.incoming` folder (checked to be a real folder) and only then published under their name
   with `rename_no_replace`, so two copies never share a file and a moving note takes no
   half-written file along. Copies a crash left there (`part_name` files only) go after a day.
 * `Imports::take` runs `NoteStore::settle` on the UI thread: it applies only the moves recorded

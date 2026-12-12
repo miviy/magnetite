@@ -1306,7 +1306,7 @@ fn export(st: &mut AppState, x: &Export) {
     };
     let text = ics::write(&name, &events, &tasks, chrono::Utc::now());
     let count = events.len() + tasks.len();
-    let path = st.storage.root.join("exports").join(feeds::export_file_name(&name, st.today));
+    let path = st.storage.exports_dir().join(feeds::export_file_name(&name, st.today));
     match crate::storage::atomic_write(&path, text.as_bytes()) {
         Ok(()) => {
             st.toast_ok(format!("Exported {count} item{} to {}", if count == 1 { "" } else { "s" }, path.display()));

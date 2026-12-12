@@ -265,6 +265,8 @@ pub enum PickKind {
     Calendar,
     Image,
     Font,
+    /// A folder (where the Magnetite folder goes, or is now).
+    Folder,
 }
 
 /// Show the system's "open file" dialog on a helper thread.
@@ -287,6 +289,7 @@ fn no_picker(kind: PickKind) -> &'static str {
         PickKind::Calendar => "No file chooser is available. Drop the .ics file onto the window instead.",
         PickKind::Image => "No file chooser is available. Drop the image onto the note instead.",
         PickKind::Font => "No file chooser is available on this computer.",
+        PickKind::Folder => "No folder chooser is available here.",
     }
 }
 
@@ -314,6 +317,7 @@ pub(crate) fn pick_file(kind: PickKind) -> Picked {
             "Choose a font",
             "*.ttf *.otf *.ttc *.otc *.TTF *.OTF *.TTC *.OTC",
         ),
+        PickKind::Folder => return pick_folder(),
     };
     let candidates: Vec<Command> = if cfg!(target_os = "macos") {
         let mut c = Command::new("/usr/bin/osascript");
@@ -334,6 +338,7 @@ pub(crate) fn pick_file(kind: PickKind) -> Picked {
             PickKind::Calendar => "Calendar files (.ics)",
             PickKind::Image => "Images",
             PickKind::Font => "Fonts",
+            PickKind::Folder => "Folders",
         };
         let mut z = Command::new("zenity");
         z.args(["--file-selection", &format!("--title={title}"), &format!("--file-filter={label} | {patterns}")]);
@@ -341,6 +346,52 @@ pub(crate) fn pick_file(kind: PickKind) -> Picked {
         k.args(["--getopenfilename", ".", &format!("{patterns}|{label}")]);
         vec![z, k]
     };
+    run_chooser(candidates, kind)
+}
+
+/// The folder chooser of the system.
+fn pick_folder() -> Picked {
+    const PROMPT: &str = "Choose a folder";
+    let candidates: Vec<Command> = if cfg!(target_os = "macos") {
+        let mut c = Command::new("/usr/bin/osascript");
+        c.args(["-e", &format!(r#"POSIX path of (choose folder with prompt "{PROMPT}")"#)]);
+        vec![c]
+    } else if cfg!(windows) {
+        let mut c = system_tool("", "WindowsPowerShell\\v1.0\\powershell.exe", "powershell.exe");
+        let script = format!(
+            "[Console]::OutputEncoding = [Text.Encoding]::UTF8; Add-Type -AssemblyName System.Windows.Forms; \
+             $d = New-Object System.Windows.Forms.FolderBrowserDialog; $d.Description = '{PROMPT}'; $d.ShowNewFolderButton = $true; \
+             if ($d.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {{ [Console]::Out.Write($d.SelectedPath) }}"
+        );
+        c.args(["-NoProfile", "-NonInteractive", "-STA", "-Command", &script]);
+        vec![c]
+    } else {
+        let mut z = Command::new("zenity");
+        z.args(["--file-selection", "--directory", &format!("--title={PROMPT}")]);
+        let mut k = Command::new("kdialog");
+        k.args(["--getexistingdirectory", ".", "--title", PROMPT]);
+        vec![z, k]
+    };
+    // macOS ends a folder's path with a slash.
+    run_chooser(candidates, PickKind::Folder).map(|picked| picked.map(without_trailing_slash))
+}
+
+fn without_trailing_slash(path: PathBuf) -> PathBuf {
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStringExt;
+        let mut bytes = path.into_os_string().into_vec();
+        while bytes.len() > 1 && bytes.last() == Some(&b'/') {
+            bytes.pop();
+        }
+        PathBuf::from(std::ffi::OsString::from_vec(bytes))
+    }
+    #[cfg(not(unix))]
+    path
+}
+
+/// Run the first chooser that is there; `Ok(None)` when cancelled.
+fn run_chooser(candidates: Vec<Command>, kind: PickKind) -> Picked {
     let mut failed = None;
     for mut cmd in candidates {
         cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
@@ -369,9 +420,13 @@ fn cant_open_display(stderr: &[u8]) -> bool {
 
 /// The chosen path, without the line end the chooser prints. On macOS and
 /// Linux the bytes are used as they are, so a file name that isn't valid
-/// UTF-8 still opens; Windows' chooser script writes UTF-8.
+/// UTF-8 still opens; Windows' chooser script writes UTF-8. Only the one
+/// line end goes: a name can itself end with a carriage return on Unix.
 fn path_from_output(mut bytes: Vec<u8>) -> Option<PathBuf> {
-    while bytes.last().is_some_and(|b| *b == b'\n' || *b == b'\r') {
+    if bytes.last() == Some(&b'\n') {
+        bytes.pop();
+    }
+    if cfg!(windows) && bytes.last() == Some(&b'\r') {
         bytes.pop();
     }
     if bytes.is_empty() {
@@ -431,6 +486,14 @@ pub fn export_file_name(calendar: &str, day: chrono::NaiveDate) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_chosen_path_loses_only_the_line_end_the_chooser_adds() {
+        assert_eq!(path_from_output(b"/home/me/Work\n".to_vec()), Some(PathBuf::from("/home/me/Work")));
+        assert_eq!(path_from_output(b"\n".to_vec()), None);
+        #[cfg(unix)]
+        assert_eq!(path_from_output(b"/home/me/Work\r\n".to_vec()), Some(PathBuf::from("/home/me/Work\r")));
+    }
 
     #[test]
     fn a_chooser_that_cant_open_its_window_isnt_a_cancel() {

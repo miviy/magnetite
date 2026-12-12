@@ -28,7 +28,7 @@ WID=$(xdotool search --name Magnetite | head -1)
 xdotool windowsize $WID 1400 860 windowmove $WID 0 0 windowfocus $WID
 ```
 
-Notes live in `<data-dir>/notes/<Notebook>/<Title>.md`; write a few linked
+Notes live in `<data-dir>/Notes database/<Notebook>/<Title>.md`; write a few linked
 `[[...]]` notes there before launching to get something to look at.
 
 ## Drive and capture
