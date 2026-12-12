@@ -434,9 +434,7 @@ impl Shell {
                 match result {
                     Ok(copied) => self.switch(ctx, *working, copied),
                     Err(failure) => {
-                        if let Some(config) = &self.config {
-                            config.end_move();
-                        }
+                        end_move(self.config.as_ref(), &working.request);
                         self.fail(ctx, *working, failure.message());
                     }
                 }
@@ -506,9 +504,7 @@ impl Shell {
         }
         match self.open_new(ctx, &to, working.look.as_ref(), working.carry.as_ref()) {
             Ok(mut running) => {
-                if let Some(config) = &self.config {
-                    config.end_move();
-                }
+                end_move(self.config.as_ref(), &working.request);
                 let skipped = copied.as_ref().map_or(0, |c| c.skipped.len());
                 if skipped > 0 {
                     running.app.note(format!("{skipped} special files (not documents) couldn't be copied and stayed where they were."));
@@ -552,9 +548,7 @@ impl Shell {
                 if let Some(from) = working.from.as_mut() {
                     from.lock = old_lock;
                 }
-                if let Some(config) = &self.config {
-                    config.end_move();
-                }
+                end_move(self.config.as_ref(), &working.request);
                 let message = if copied.is_some() {
                     format!("Copied to {}, but couldn't switch to it: {message} Your data is still where it was.", to.display())
                 } else {
@@ -595,6 +589,13 @@ impl Shell {
 
 /// Delete what a move copied, still holding the old folder's lock, then
 /// the old folder if nothing else is in it.
+/// The move `request` noted is over (`Config::begin_move`).
+fn end_move(config: Option<&Config>, request: &Request) {
+    if let (Some(config), Action::Bring(Source::Folder(from), Mode::Move)) = (config, &request.action) {
+        config.end_move(from, request.target.path());
+    }
+}
+
 fn start_cleanup(ctx: &egui::Context, copied: Copied, lock: Option<File>, source: Source, new: PathBuf) -> Cleanup {
     let (tx, done) = mpsc::channel();
     let old = source.path().to_path_buf();

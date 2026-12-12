@@ -377,17 +377,17 @@ fn pick_folder() -> Picked {
 }
 
 fn without_trailing_slash(path: PathBuf) -> PathBuf {
-    let mut s = path.into_os_string();
     #[cfg(unix)]
     {
-        use std::os::unix::ffi::{OsStrExt, OsStringExt};
-        let mut bytes = std::mem::take(&mut s).into_vec();
+        use std::os::unix::ffi::OsStringExt;
+        let mut bytes = path.into_os_string().into_vec();
         while bytes.len() > 1 && bytes.last() == Some(&b'/') {
             bytes.pop();
         }
-        s = std::ffi::OsStr::from_bytes(&bytes).to_os_string();
+        PathBuf::from(std::ffi::OsString::from_vec(bytes))
     }
-    PathBuf::from(s)
+    #[cfg(not(unix))]
+    path
 }
 
 /// Run the first chooser that is there; `Ok(None)` when cancelled.

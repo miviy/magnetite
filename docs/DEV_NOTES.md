@@ -230,13 +230,16 @@ nothing here may lose a file, and nothing may leave the folder half-moved.
   staging files are never copied. A same-drive move of a Magnetite folder is one `rename`. For a
   move, the new path is saved first (with `data-folder-moving.txt` as a journal that
   `Config::recover_move` finishes after a crash, and keeps while the old folder is locked or the new
-  one can't be reached), and only then does `remove_originals` delete the originals still exactly
+  one can't be reached; every read, write and removal of it holds `data-folder-moving.lock`, and a
+  move removes only its own note), and only then does `remove_originals` delete the originals still exactly
   as copied (size, modified time and a hash of the bytes; a link's target); anything that changed
   or appeared stays in the old folder and is named. Two items for one place, or an item that would
   land inside a copied link, refuse the copy before anything is written. Free space is checked
   first, and Stop leaves nothing. A lock file is only ever removed by whoever holds it, while
   holding it (`remove_if_emptied`, `ready_destination`): removed after letting go, a window that
-  already holds it and one that makes a new file could both write.
+  already holds it and one that makes a new file could both write. And `storage::lock_data_dir`
+  checks after locking that the name still leads to the file it locked (else it starts again), so a
+  window that opened the file just before it was removed never locks the removed one.
 * **Shell.** `shell::Shell` is the eframe app; `MagnetiteApp` is one stage of it (`Welcome`,
   `Problem`, `Running`, `Working`). The shell takes the folder's lock (`lock_waiting` retries a
   busy lock for 3 s, as an assistant's call holds it briefly) and runs `folder::prepare`. A change
@@ -249,7 +252,9 @@ nothing here may lose a file, and nothing may leave the folder half-moved.
   `st.settings` as it changes (not the sections), and Cancel restores the copy taken when it opened.
   Saves while it is open write the look from before (`AppState::committed_settings`). Done with a
   change of folder gives the look to the folder that opens (`FolderChange`), not the one in use. The folder step
-  re-runs `folder::check` only when the typed text changes. Its result goes to
+  re-runs `folder::check` only when the typed text changes. The last step looks once on arriving,
+  and Done goes ahead only if a fresh look matches what was drawn in an earlier pass
+  (`Wizard::finish`); otherwise it shows the new choice to confirm. Its result goes to
   `st.folder_request`, which the shell takes with `take_folder_request`.
 
 ## MCP server (`mcp/`)

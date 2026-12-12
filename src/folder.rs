@@ -102,6 +102,8 @@ pub struct Config {
 const LOCATION_FILE: &str = "data-folder.txt";
 /// A move in progress: the folder it leaves, then the folder it goes to.
 const MOVING_FILE: &str = "data-folder-moving.txt";
+/// Held while the move note is used (`Config::hold_note`).
+const MOVING_LOCK: &str = "data-folder-moving.lock";
 
 impl Config {
     pub fn user() -> Option<Self> {
@@ -143,12 +145,27 @@ impl Config {
     /// Note a move about to happen, so that a crash part way leaves the
     /// saved folder naming whichever folder holds the data (`recover_move`).
     pub fn begin_move(&self, from: &Path, to: &Path) -> io::Result<()> {
+        let _held = self.hold_note()?;
         write_paths(&self.dir.join(MOVING_FILE), &[from, to])
     }
 
-    /// The move is over, done or not.
-    pub fn end_move(&self) {
-        let _ = fs::remove_file(self.dir.join(MOVING_FILE));
+    /// The move from `from` to `to` is over, done or not. A note of any
+    /// other move stays.
+    pub fn end_move(&self, from: &Path, to: &Path) {
+        let Ok(_held) = self.hold_note() else { return };
+        let note = self.dir.join(MOVING_FILE);
+        if read_paths(&note).is_ok_and(|paths| paths == [from, to]) {
+            let _ = fs::remove_file(note);
+        }
+    }
+
+    /// Held while the move note is read, written or removed, so that one
+    /// window's look at it and another's move never cross. The file stays.
+    fn hold_note(&self) -> io::Result<fs::File> {
+        fs::create_dir_all(&self.dir)?;
+        let file = fs::OpenOptions::new().read(true).write(true).create(true).truncate(false).open(self.dir.join(MOVING_LOCK))?;
+        file.lock()?;
+        Ok(file)
     }
 
     /// After a crash in the middle of a move: when the saved folder is gone
@@ -159,29 +176,40 @@ impl Config {
     /// leaves is held by the window moving it, and while the folder it went
     /// to can't be reached (a drive that isn't connected).
     pub fn recover_move(&self) {
-        let Ok(moving) = read_paths(&self.dir.join(MOVING_FILE)) else { return };
+        let note = self.dir.join(MOVING_FILE);
+        if fs::symlink_metadata(&note).is_err() {
+            return;
+        }
+        // From here to the end: a move begun or ended meanwhile waits.
+        let Ok(_held) = self.hold_note() else { return };
+        let Ok(moving) = read_paths(&note) else { return };
+        let forget = || {
+            let _ = fs::remove_file(&note);
+        };
         let [from, to] = moving.as_slice() else {
-            self.end_move();
+            // Gone meanwhile, or not a note this app writes.
+            forget();
             return;
         };
         if self.saved().ok().flatten().as_deref() != Some(from.as_path()) {
             // Another folder was saved since: the note is out of date.
-            self.end_move();
+            forget();
             return;
         }
         // Following links: a saved link to a folder that was renamed away
         // leads nowhere now.
         match fs::metadata(from) {
             Ok(_) => {
-                // Not moved (yet). Over only if no window holds the folder.
+                // Not moved (yet). Over only if no window holds the folder,
+                // and while none can.
                 if let Ok(lock) = storage::lock_data_dir(from) {
+                    forget();
                     drop(lock);
-                    self.end_move();
                 }
             }
             Err(e) if e.kind() == io::ErrorKind::NotFound => {
                 if matches!(kind(to), Ok(Kind::Magnetite)) && self.save(to).is_ok() {
-                    self.end_move();
+                    forget();
                 }
             }
             Err(_) => {}
@@ -420,6 +448,7 @@ pub fn init(root: &Path) -> io::Result<()> {
 
 /// Make a new folder that only its owner can open.
 pub fn make_private_dir(path: &Path) -> io::Result<()> {
+    #[cfg_attr(not(unix), allow(unused_mut))]
     let mut builder = fs::DirBuilder::new();
     #[cfg(unix)]
     std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
@@ -526,7 +555,8 @@ pub fn older_items(root: &Path) -> io::Result<Vec<OldItem>> {
             }
         } else if let Some(dir) = data_folder(name) {
             items.push(OldItem { from: path, to: Path::new(dir).join(name) });
-        } else if export_file(name) {
+        } else if export_file(name) && entry.file_type()?.is_file() {
+            // An export Magnetite wrote is a file, never a link.
             items.push(OldItem { from: path, to: Path::new(EXPORTS_DIR).join(name) });
         }
     }

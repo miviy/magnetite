@@ -50,14 +50,60 @@ pub const LOCK_FILE: &str = ".magnetite.lock";
 /// The folder must exist: a folder that went missing (a drive that isn't
 /// connected) is never made again here.
 pub fn lock_data_dir(root: &Path) -> io::Result<File> {
-    let file = OpenOptions::new().read(true).write(true).create(true).truncate(false)
-        .open(root.join(LOCK_FILE))?;
-    file.try_lock().map_err(|error| match error {
-        std::fs::TryLockError::WouldBlock => io::Error::new(io::ErrorKind::WouldBlock,
-            format!("Magnetite already has {} open", root.display())),
-        std::fs::TryLockError::Error(error) => error,
-    })?;
-    Ok(file)
+    let path = root.join(LOCK_FILE);
+    lock_opened(open_lock(&path)?, &path, root)
+}
+
+fn open_lock(path: &Path) -> io::Result<File> {
+    OpenOptions::new().read(true).write(true).create(true).truncate(false).open(path)
+}
+
+/// Lock `file`, opened at `path`. The window holding a lock file may remove
+/// it, while it holds it (an emptied folder after a move). A window that
+/// opened the file just before then would lock a file that is no longer
+/// in the folder while another locks the one there now, so after locking,
+/// the name must still lead to the file locked; if it doesn't, start again
+/// with the file there now.
+fn lock_opened(mut file: File, path: &Path, root: &Path) -> io::Result<File> {
+    let busy = || io::Error::new(io::ErrorKind::WouldBlock, format!("Magnetite already has {} open", root.display()));
+    for _ in 0..4 {
+        file.try_lock().map_err(|error| match error {
+            std::fs::TryLockError::WouldBlock => busy(),
+            std::fs::TryLockError::Error(error) => error,
+        })?;
+        let named = match fs::metadata(path) {
+            Ok(there) => same_file(&file.metadata()?, &there),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => false,
+            Err(e) => return Err(e),
+        };
+        if named {
+            return Ok(file);
+        }
+        // Unlocks the file that was removed.
+        file = open_lock(path)?;
+    }
+    Err(busy())
+}
+
+/// Whether two files' metadata are of one file.
+fn same_file(a: &fs::Metadata, b: &fs::Metadata) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        a.dev() == b.dev() && a.ino() == b.ino()
+    }
+    #[cfg(windows)]
+    {
+        // The file's id isn't available here; a lock file is made once, so
+        // the time it was made tells two apart.
+        use std::os::windows::fs::MetadataExt;
+        a.creation_time() == b.creation_time()
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = (a, b);
+        true
+    }
 }
 
 /// Write `bytes` to `path` atomically: write a sibling temp file, fsync it,
@@ -687,6 +733,38 @@ mod tests {
         let _ = fs::remove_dir_all(&p);
         fs::create_dir_all(&p).unwrap();
         p
+    }
+
+    // Unix: a file is removed while it's open (Windows may hold the name
+    // until the last handle closes).
+    #[cfg(unix)]
+    #[test]
+    fn a_lock_file_its_holder_removed_is_never_locked_beside_the_one_there_now() {
+        let dir = plain_dir("lock-identity");
+        let path = dir.join(LOCK_FILE);
+        let holder = lock_data_dir(&dir).unwrap();
+        // Another window opens the file, then pauses before locking it.
+        let paused = open_lock(&path).unwrap();
+        // The holder removes the file while it holds it (a folder emptied by
+        // a move), and a third window locks a new one.
+        fs::remove_file(&path).unwrap();
+        drop(holder);
+        let third = lock_data_dir(&dir).unwrap();
+        // The paused window goes on, and finds the folder taken.
+        assert_eq!(lock_opened(paused, &path, &dir).unwrap_err().kind(), io::ErrorKind::WouldBlock);
+        drop(third);
+        // Once it's free, the lock is on the file the folder holds.
+        let again = lock_data_dir(&dir).unwrap();
+        assert!(same_file(&again.metadata().unwrap(), &fs::metadata(&path).unwrap()));
+        drop(again);
+        // The holder removed the folder too: nothing is made again.
+        let paused = open_lock(&path).unwrap();
+        let holder = lock_data_dir(&dir).unwrap();
+        fs::remove_file(&path).unwrap();
+        fs::remove_dir(&dir).unwrap();
+        drop(holder);
+        assert_eq!(lock_opened(paused, &path, &dir).unwrap_err().kind(), io::ErrorKind::NotFound);
+        assert!(!dir.exists());
     }
 
     #[test]

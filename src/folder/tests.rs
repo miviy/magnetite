@@ -608,6 +608,43 @@ fn the_move_note_stays_while_it_may_still_be_needed() {
 }
 
 #[test]
+fn a_look_at_the_move_note_and_a_move_never_cross() {
+    let Some(dir) = lasting("note-lock") else { return };
+    let config_dir = dir.join("config");
+    let config = Config::at(config_dir.clone());
+    let note = config_dir.join("data-folder-moving.txt");
+    // No note: nothing to look at, and nothing is made.
+    config.recover_move();
+    assert!(!config_dir.exists());
+
+    // A move ends only its own note.
+    let (a, b, c) = (dir.join("A"), dir.join("B"), dir.join("C"));
+    config.begin_move(&a, &b).unwrap();
+    config.end_move(&a, &c);
+    assert!(note.exists(), "another move's note stays");
+    config.end_move(&a, &b);
+    assert!(!note.exists());
+
+    // While another window uses the note, a look at it waits: an out of
+    // date note is removed only once that window is done.
+    fs::create_dir(&c).unwrap();
+    config.save(&c).unwrap();
+    config.begin_move(&a, &b).unwrap();
+    let held = fs::OpenOptions::new().read(true).write(true).open(config_dir.join("data-folder-moving.lock")).unwrap();
+    held.lock().unwrap();
+    let looking = {
+        let config_dir = config_dir.clone();
+        std::thread::spawn(move || Config::at(config_dir).recover_move())
+    };
+    std::thread::sleep(std::time::Duration::from_millis(200));
+    assert!(note.exists(), "waits for the window using the note");
+    drop(held);
+    looking.join().unwrap();
+    assert!(!note.exists());
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
 fn the_note_of_where_the_folder_is_never_goes_inside_it() {
     let dir = tmp("overlap");
     let config = Config::at(dir.join("Settings place/magnetite"));
@@ -642,11 +679,16 @@ fn an_exports_folder_gives_up_only_the_exports_magnetite_wrote() {
     write(&root.join("exports/Invoices/2025.pdf"), "pdf");
     write(&root.join("exports/notes.txt"), "mine");
     write(&root.join("export-plan.md"), "someone else's");
+    // A link with an export's name is someone's own, not an export.
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(root.join("export-plan.md"), root.join("export-2026-11-30.md")).unwrap();
     convert_in_place(&root).unwrap();
     assert_laid_out(&root);
     assert_eq!(read(&root.join("exports/Invoices/2025.pdf")), "pdf");
     assert_eq!(read(&root.join("exports/notes.txt")), "mine");
     assert_eq!(read(&root.join("export-plan.md")), "someone else's");
+    #[cfg(unix)]
+    assert!(fs::symlink_metadata(root.join("export-2026-11-30.md")).is_ok() && !root.join("Exports/export-2026-11-30.md").exists());
     fs::remove_dir_all(root).unwrap();
 }
 

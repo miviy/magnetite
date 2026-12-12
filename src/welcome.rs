@@ -430,9 +430,10 @@ pub struct Wizard {
     error: Option<String>,
     /// The settings file the look started from (first run).
     look_from: Option<PathBuf>,
-    /// The folder change the last step showed, which Done carries out only
-    /// if it is still the same.
-    shown: Option<Result<Request, String>>,
+    /// The folder change the last step shows, and the pass that first drew
+    /// it: Done carries it out only once it has been on screen, and only if
+    /// it is still the same.
+    shown: Option<(Option<Result<Request, String>>, u64)>,
 }
 
 struct Again {
@@ -481,6 +482,30 @@ impl Wizard {
     pub fn fail(&mut self, message: String) {
         self.error = Some(message);
         self.step = Step::Folder;
+        self.shown = None;
+    }
+
+    /// Done, with `request` what the folder would do now and `pass` this
+    /// pass: it goes ahead only with what the last step has shown since an
+    /// earlier pass. Otherwise the step shows the change as it is now, to be
+    /// confirmed again.
+    fn finish(&mut self, request: Option<Result<Request, String>>, pass: u64) -> Option<Outcome> {
+        match &self.shown {
+            Some((shown, drawn)) if *shown == request && *drawn < pass => match request.transpose() {
+                Ok(request) => Some(Outcome::Finish { look: Box::new(Look::of(&self.settings)), request }),
+                Err(e) => {
+                    self.fail(e);
+                    None
+                }
+            },
+            // Drawn this pass: not seen yet.
+            Some((shown, _)) if *shown == request => None,
+            _ => {
+                self.error = Some("What's at the folder's place changed since it was shown. Look at it again, then confirm.".into());
+                self.shown = Some((request, pass));
+                None
+            }
+        }
     }
 
     /// The first run, leaving the folder step: start the look from the
@@ -546,6 +571,7 @@ impl Wizard {
             if index > 0 && ui.button("Back").clicked() {
                 self.step = STEPS[index - 1];
                 self.error = None;
+                self.shown = None;
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 let label = match (last, self.again.is_some()) {
@@ -562,16 +588,11 @@ impl Wizard {
                             self.start_look();
                         }
                         self.step = STEPS[index + 1];
+                        self.shown = None;
                     } else {
-                        let request = self.request();
-                        if self.shown.is_some() && request != self.shown {
-                            self.error = Some("What's at the folder's place changed since it was shown. Look at it again, then confirm.".into());
-                            self.shown = None;
-                        } else {
-                            match request.transpose() {
-                                Ok(request) => outcome = Some(Outcome::Finish { look: Box::new(Look::of(&self.settings)), request }),
-                                Err(e) => self.fail(e),
-                            }
+                        outcome = self.finish(self.request(), ui.ctx().cumulative_pass_nr());
+                        if outcome.is_none() {
+                            ui.ctx().request_repaint();
                         }
                     }
                 }
@@ -785,8 +806,11 @@ impl Wizard {
     fn ready(&mut self, ui: &mut egui::Ui) {
         ui.heading(if self.again.is_some() { "All set" } else { "Ready to start" });
         ui.add_space(8.0);
-        self.shown = self.request();
-        let folder = match &self.shown {
+        // Looked at once on arriving here; Done looks again.
+        if self.shown.is_none() {
+            self.shown = Some((self.request(), ui.ctx().cumulative_pass_nr()));
+        }
+        let folder = match self.shown.as_ref().and_then(|(request, _)| request.as_ref()) {
             None => self.again.as_ref().map(|a| format!("Magnetite keeps using {}.", shown(&a.current))).unwrap_or_default(),
             Some(Err(e)) => e.clone(),
             Some(Ok(request)) => describe(request),
@@ -1039,6 +1063,30 @@ mod tests {
         assert_eq!(step.place(), odd, "the trailing space stays");
         step.location.push('x');
         assert_eq!(step.place(), typed_path(&step.location));
+    }
+
+    #[test]
+    fn done_carries_out_only_the_change_that_was_on_screen() {
+        let mut wizard = Wizard::first_run(Vec::new());
+        wizard.step = Step::Ready;
+        let switch = Some(Ok(Request { target: Target::Existing(PathBuf::from("/data/B")), action: Action::Use }));
+        let fresh = Some(Ok(Request { target: Target::New(PathBuf::from("/data/B")), action: Action::Fresh }));
+        // The last step drew a switch to B in pass 5.
+        wizard.shown = Some((switch.clone(), 5));
+        // B went away before Done: nothing happens, and the new choice is shown.
+        assert!(wizard.finish(fresh.clone(), 6).is_none());
+        assert!(wizard.error.is_some());
+        assert_eq!(wizard.shown, Some((fresh.clone(), 6)));
+        // Not before it has been drawn...
+        assert!(wizard.finish(fresh.clone(), 6).is_none());
+        // ...then Done does what it says.
+        match wizard.finish(fresh, 7) {
+            Some(Outcome::Finish { request: Some(request), .. }) => assert_eq!(request.action, Action::Fresh),
+            _ => panic!("Done should go ahead"),
+        }
+        // What was shown, unchanged, goes ahead as shown.
+        wizard.shown = Some((switch.clone(), 8));
+        assert!(matches!(wizard.finish(switch, 9), Some(Outcome::Finish { request: Some(Request { action: Action::Use, .. }), .. })));
     }
 
     #[test]
