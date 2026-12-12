@@ -141,6 +141,19 @@ impl MagnetiteApp {
         if self.st.notes_ui.adding_images() {
             return Err("Images are still being added to a note. Try again once they're in.".into());
         }
+        // A file chooser's answer comes back to this window only.
+        if self.st.notes_ui.choosing_image() {
+            return Err("The window for choosing a picture is still open. Choose one or cancel it, then try again.".into());
+        }
+        if self.st.cal.choosing_file() {
+            return Err("The window for choosing a calendar file is still open. Choose one or cancel it, then try again.".into());
+        }
+        // A font file chosen in Settings goes in now if it's ready (the
+        // welcome's own font choice still wins in the new folder).
+        crate::settings_ui::take_font_pick(&mut self.st);
+        if self.st.font_pick.is_some() {
+            return Err("A font file is still being chosen or checked in Settings > Fonts. Choose one or cancel it, then try again.".into());
+        }
         // Copied, but not in the note yet: they go in when the note shows.
         if crate::notes::editor::has_pending_images(&self.st.editor) {
             return Err("A picture is waiting to go into the open note. Go back to the note (for a plain text note, with Markdown in plain text on in Settings), then try again.".into());
@@ -1655,6 +1668,22 @@ mod layout_tests {
         run(&mut app, vec![press(empty + egui::vec2(24.0, 0.0), false)]);
         assert!(dragged, "dragging the bar's empty space should move the window");
         assert!(!app.st.palette.open);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn the_folder_changes_only_once_a_font_file_being_chosen_is_in() {
+        let root = std::env::temp_dir().join(format!("magnetite-leave-font-{}", std::process::id()));
+        let ctx = egui::Context::default();
+        let mut app = MagnetiteApp::new(&ctx, root.clone(), true, crate::folder::Chosen::Saved);
+        let (pick, finish) = crate::fonts::Pick::waiting(crate::fonts::Purpose::Check);
+        app.st.font_pick = Some(pick);
+        let refused = app.leave(&ctx).unwrap_err();
+        assert!(refused.contains("font file"), "{refused}");
+        // Chosen (here: the chooser was closed): the folder can change.
+        finish.send(Ok(None)).unwrap();
+        app.leave(&ctx).unwrap();
+        assert!(app.st.font_pick.is_none());
         std::fs::remove_dir_all(root).unwrap();
     }
 

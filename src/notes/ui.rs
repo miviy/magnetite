@@ -326,6 +326,12 @@ impl NotesUi {
         self.imports.busy()
     }
 
+    /// Whether the file chooser for a picture is open: its file comes back
+    /// to this window only.
+    pub fn choosing_image(&self) -> bool {
+        self.image_pick.is_some()
+    }
+
     /// Leave the version history, back to the note. Returns whether it was open.
     pub fn close_history(&mut self) -> bool {
         self.history.take().is_some()

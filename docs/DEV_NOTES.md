@@ -234,29 +234,43 @@ nothing here may lose a file, and nothing may leave the folder half-moved.
 * **Where.** `folder::Config` keeps only the path, in `data-folder.txt` in the per-user config
   folder, never inside the folder itself. `startup` tries `--data-dir`, then `MAGNETITE_DIR` /
   `TEMPO_DIR`, then the saved path. A folder named by a flag or variable may be made and adopted
-  (`prepare(root, adopt)`), and Settings can't change it (`Chosen::Flag` / `Chosen::Env`). A saved
+  (`prepare(root, adopt)`; a lock file this launch made, `lock_data_dir_made`, is no sign of a
+  folder from before, `kind_of`), and Settings can't change it (`Chosen::Flag` / `Chosen::Env`). A saved
   folder that is gone is never made again (`Startup::Missing`: the problem screen asks). `check`
   refuses temporary folders, folders inside an app, and the home folder, a standard folder in it
   (Documents, Desktop…), a system folder or a drive's top as the folder itself (they can hold it).
 * **Folders from before** are reorganized item by item (`older_items`: data files by name, the
   notes folder, tasks exports at the top, and from an exports folder only the exports Magnetite
-  wrote), never as a whole, since one may be the Desktop: other files stay where they are.
+  wrote: a dated `.ics` must carry Magnetite's `PRODID`), never as a whole, since one may be the Desktop: other files stay where they are.
   `convert_in_place` can be interrupted and run again (`.magnetite-converting` marks it until the
   marker is written, and with any of the data already in its new folder `kind` says Older, so it
   finishes); when an old file and its new place both exist it stops and names them
-  rather than choose, and it never moves a file through a layout folder that is a link.
+  rather than choose, and it never moves a file through a layout folder that is a link. A file
+  where a layout folder goes stops it before anything moves.
 * **Copy and move** (`transfer.rs`) copy into a hidden staging folder beside the target, read
   every file back and compare it with its original, then publish with one `rename_no_replace`,
-  so the target is complete or absent. The lock, the MCP endpoint and unfinished `.tmp` and
-  staging files are never copied. A same-drive move of a Magnetite folder is one `rename`. For a
+  so the target is complete or absent; every folder in it is flushed first, and the staging mark
+  stays until the rename (so a crash's leftovers are swept). The lock, the MCP endpoint, a move's
+  mark and unfinished saves and copies are never copied, told by their exact generated names and
+  kind (`unfinished`), so a note named like one still is. Files are opened without following a link
+  (`O_NOFOLLOW`) and checked against the bytes read through that handle; a file replaced meanwhile
+  fails the copy. Copies are flushed before they count, on Windows through a handle that may write
+  (a read-only copy is made writable for that moment). Nothing is written through a link copied
+  where a folder goes (`real_folders`), and a copied link leads where its original did
+  (`Places::link_target`: to the copy of what it led to, else by its full path). A same-drive
+  move of a Magnetite folder is one `rename`. For a
   move, the new path is saved first (with `data-folder-moving.txt` as a journal that
   `Config::recover_move` finishes after a crash, and keeps while the old folder is locked or the new
-  one can't be reached; every read, write and removal of it holds `data-folder-moving.lock`, a
+  one can't be reached; the note and the saved path are flushed with their folder, and the note
+  holds a mark, `begin_move`, written as `.magnetite-moved` into the folder the move makes before it
+  appears: recovery takes a folder at the new place only with that mark; every read, write and removal of it holds `data-folder-moving.lock`, a
   move removes only its own note, and one never replaces the note of another window's move that may
   still need it: a note for a folder that isn't the saved one is out of date only once no window
   holds that folder or the one it goes to, `storage::is_held`; after a same-drive rename the new
   app keeps the lock it already held, `storage::keep_lock`, so the folder is never let go of), and only then does `remove_originals` delete the originals still exactly
-  as copied (size, modified time and a hash of the bytes; a link's target). Each file or link is
+  as copied (size, modified time and a hash of the bytes; a link's target), only while the new
+  folder is the one the copy went into (`transfer::is_made`) and each copy is still there, and never
+  when the drive didn't confirm the new folder's name (`Copied::unconfirmed`, said instead). Each file or link is
   renamed aside first, so a new version put at its name meanwhile is never the one deleted, then
   checked and deleted there (`remove_if_copied`): on Windows through one handle that no one else
   may write, rename or delete through meanwhile; elsewhere the bytes are read through an open file
@@ -275,16 +289,23 @@ nothing here may lose a file, and nothing may leave the folder half-moved.
   window that opened the file just before it was removed never locks the removed one.
 * **Shell.** `shell::Shell` is the eframe app; `MagnetiteApp` is one stage of it (`Welcome`,
   `Problem`, `Running`, `Working`). The shell takes the folder's lock (`lock_waiting` retries a
-  busy lock for 3 s, as an assistant's call holds it briefly) and runs `folder::prepare`. A change
+  busy lock for 3 s, as an assistant's call holds it briefly; for a change of folder on the helper
+  thread, handed back in `Done`) and runs `folder::prepare`. A change
   of folder needs no restart: `MagnetiteApp::leave` saves everything (it refuses while pictures
-  are copying or an update is installing), the work runs on one helper thread, and the new folder
-  opens in a new `MagnetiteApp` while the old lock is still held. A folder confirmed as it was
-  (`Action::Use`) must still be so once locked. On failure the old app comes back unchanged
+  are copying, a file chooser whose answer only it takes is open, a font file is still being
+  chosen, or an update is installing), the work runs on one helper thread, and the new folder
+  opens in a new `MagnetiteApp` while the old lock is still held. Nothing starts without a place
+  to save the folder (`config`), and a move's note goes if its work can't start. What must be at
+  the folder once locked is `Expect`: a folder confirmed as it was (`Action::Use`) still so, a
+  copy still the one put there; a folder from before being brought in is looked at again once
+  locked. A settings file that can't be read gets the look on the defaults, and says so. On failure the old app comes back unchanged
   (`resume`) with the reason, in the welcome it came from (choices kept) if it did. No second
   change starts while a move's old copy is still being removed. Try again after a move that
   couldn't open its new folder still gives it the welcome's look (`Problem::look`), and on the
-  saved folder follows a move note (`Config::where_now`); a folder chosen with Find it
-  (`Next::Found`) is opened as it is or reported missing, even if it is the saved one. The window repaints every 100 ms only while work runs.
+  saved folder follows a move note or what another window saved since (`Config::where_now`); a
+  folder chosen with Find it (`Next::Found`, with the kind found there, checked again once locked;
+  `Problem::found` keeps Try again on it) is opened as it is or reported missing, even if it is the
+  saved one. The window repaints every 100 ms only while work runs.
 * **Welcome.** `welcome::Wizard` runs first-run (drawn by the shell, before any folder is open)
   and again from Settings (a modal in the app, `st.welcome`). The look is applied to
   `st.settings` as it changes (not the sections), and Cancel restores the copy taken when it opened.
@@ -295,7 +316,9 @@ nothing here may lose a file, and nothing may leave the folder half-moved.
   field is typed in, even back to the same text). A font check
   that finishes while the welcome is open waits for it to close. The last step looks once on arriving,
   and Done goes ahead only if a fresh look matches what was first drawn in an earlier pass
-  (`Wizard::present`, `Wizard::finish`); otherwise it draws the new choice to confirm. Its result goes to
+  (`Wizard::present`, `Wizard::finish`); otherwise it draws the new choice to confirm. When the
+  folder that will be used has other settings by then, Done goes back to the look step with them.
+  The folder dialog does the same (`FolderDialog::drawn`, `confirm`). Its result goes to
   `st.folder_request`, which the shell takes with `take_folder_request`.
 
 ## MCP server (`mcp/`)

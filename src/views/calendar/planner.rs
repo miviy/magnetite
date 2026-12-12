@@ -70,6 +70,12 @@ pub struct CalendarUi {
 }
 
 impl CalendarUi {
+    /// Whether the file chooser for a calendar file is open: its file comes
+    /// back to this window only.
+    pub fn choosing_file(&self) -> bool {
+        self.pick.is_some()
+    }
+
     /// A dialog or popup owns the keyboard.
     pub fn busy(&self) -> bool {
         self.new_event.is_some()

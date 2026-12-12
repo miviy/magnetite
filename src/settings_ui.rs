@@ -367,7 +367,7 @@ fn result_row(ui: &mut egui::Ui, icon: crate::icons::Icon, label: &str, place: &
 }
 
 /// Use the font file the chooser returned, once it has.
-fn take_font_pick(st: &mut AppState) {
+pub(crate) fn take_font_pick(st: &mut AppState) {
     // The welcome shows its own copy of the fonts: the result waits for it
     // to close, so neither replaces the other.
     if st.welcome.is_some() {
