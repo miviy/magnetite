@@ -32,6 +32,12 @@ pub const MARKER: &str = ".magnetite-folder";
 /// In a folder from before while it is reorganized: until the marker is
 /// written, it is still a folder from before, whatever was moved already.
 const CONVERTING: &str = ".magnetite-converting";
+/// In a folder a move made, its mark (`Config::begin_move`) until the move
+/// is over.
+pub(crate) const MOVED_FILE: &str = ".magnetite-moved";
+/// Inside a copy that isn't finished, naming the folder it is for; gone
+/// once the copy is in place.
+const STAGING_MARK: &str = ".magnetite-unfinished-copy";
 /// The layout this version writes and reads.
 const LAYOUT: u64 = 1;
 const MARKER_TEXT: &[u8] = b"{\"layout\":1}\n";
@@ -147,29 +153,42 @@ impl Config {
 
     /// Note a move about to happen, so that a crash part way leaves the
     /// saved folder naming whichever folder holds the data (`recover_move`).
+    /// Returns the move's mark, to put in the folder it makes before that
+    /// folder appears (`transfer::Plan::moving`): what is found at `to`
+    /// later is this move's folder only if it has that mark.
     ///
     /// There is one note: while another window's move may still need its
     /// note, this one is refused rather than replace it.
-    pub fn begin_move(&self, from: &Path, to: &Path) -> io::Result<()> {
+    pub fn begin_move(&self, from: &Path, to: &Path) -> io::Result<String> {
         let _held = self.hold_note()?;
         let note = self.dir.join(MOVING_FILE);
         self.recover_held(&note);
         match read_paths(&note)?.as_slice() {
-            [other, going] if other != from => Err(io::Error::new(
+            [other, going, ..] if other != from => Err(io::Error::new(
                 io::ErrorKind::WouldBlock,
                 format!("Magnetite is still moving {} to {}. Try again once that's done", other.display(), going.display()),
             )),
-            _ => write_paths(&note, &[from, to]),
+            _ => {
+                let mark = move_mark();
+                write_paths(&note, &[from, to, Path::new(&mark)])?;
+                Ok(mark)
+            }
         }
     }
 
-    /// The move from `from` to `to` is over, done or not. A note of any
-    /// other move stays.
+    /// The move from `from` to `to` is over, done or not: its note goes,
+    /// and its mark in the folder it made. A note of any other move stays.
     pub fn end_move(&self, from: &Path, to: &Path) {
         let Ok(_held) = self.hold_note() else { return };
         let note = self.dir.join(MOVING_FILE);
-        if read_paths(&note).is_ok_and(|paths| paths == [from, to]) {
-            let _ = fs::remove_file(note);
+        let Ok(paths) = read_paths(&note) else { return };
+        if let [noted_from, noted_to, mark] = paths.as_slice() {
+            if noted_from == from && noted_to == to {
+                if moved_here(to, mark) {
+                    let _ = fs::remove_file(to.join(MOVED_FILE));
+                }
+                let _ = fs::remove_file(note);
+            }
         }
     }
 
@@ -208,7 +227,7 @@ impl Config {
         let forget = || {
             let _ = fs::remove_file(note);
         };
-        let [from, to] = moving.as_slice() else {
+        let [from, to, mark] = moving.as_slice() else {
             // Not a note this app writes.
             forget();
             return;
@@ -238,8 +257,12 @@ impl Config {
                     drop(lock);
                 }
             }
+            // Only the folder this move made, by its mark: another one
+            // put there meanwhile (the move stopped before its folder
+            // appeared) isn't where the data went, and the note stays.
             Err(e) if e.kind() == io::ErrorKind::NotFound => {
-                if matches!(kind(to), Ok(Kind::Magnetite)) && self.save(to).is_ok() {
+                if matches!(kind(to), Ok(Kind::Magnetite)) && moved_here(to, mark) && self.save(to).is_ok() {
+                    let _ = fs::remove_file(to.join(MOVED_FILE));
                     forget();
                 }
             }
@@ -247,12 +270,13 @@ impl Config {
         }
     }
 
-    /// Where the saved folder `root` is now, for Try again: when it is gone,
-    /// a move that stopped part way may have put it elsewhere (on a drive
-    /// connected since). Any other folder is just itself. A folder chosen
-    /// with Find it isn't looked up here: it is that folder or none.
+    /// Where the saved folder is now, for Try again on `root`, the folder
+    /// last tried as the saved one: when it is gone, a move that stopped
+    /// part way may have put it elsewhere (on a drive connected since), or
+    /// another window may have found where it went and saved that. A folder
+    /// chosen with Find it isn't looked up here: it is that folder or none.
     pub fn where_now(&self, root: PathBuf) -> PathBuf {
-        if root.is_dir() || self.saved().ok().flatten().as_ref() != Some(&root) {
+        if root.is_dir() {
             return root;
         }
         self.recover_move();
@@ -267,6 +291,20 @@ impl Config {
         let path = real_path(path);
         dir.starts_with(&path) || path.starts_with(&dir)
     }
+}
+
+/// A new move's mark: random, and never the same twice.
+fn move_mark() -> String {
+    use std::hash::{BuildHasher, Hasher};
+    let random = std::hash::RandomState::new().build_hasher().finish();
+    let now = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).map_or(0, |d| d.as_nanos());
+    format!("{random:016x}-{now:x}-{:x}", std::process::id())
+}
+
+/// Whether the folder at `to` is the one the move marked `mark` made.
+fn moved_here(to: &Path, mark: &Path) -> bool {
+    let mark = mark.as_os_str().as_encoded_bytes();
+    !mark.is_empty() && fs::read(to.join(MOVED_FILE)).is_ok_and(|found| found == mark)
 }
 
 /// A path as one line of a file: its bytes on Unix, UTF-8 on Windows. A
@@ -318,7 +356,9 @@ fn write_paths(file: &Path, paths: &[&Path]) -> io::Result<()> {
         bytes.extend(encode(path)?);
         bytes.push(b'\n');
     }
-    storage::atomic_write(file, &bytes)
+    storage::atomic_write(file, &bytes)?;
+    // Its name too, before anything that relies on it (a move) goes on.
+    file.parent().map_or(Ok(()), storage::sync_dir)
 }
 
 /// How this launch's folder was chosen.
@@ -419,6 +459,12 @@ fn older_file(name: &str) -> bool {
 }
 
 pub fn kind(path: &Path) -> io::Result<Kind> {
+    kind_of(path, true)
+}
+
+/// [`kind`], with the folder's lock file counted as a sign of a folder
+/// from before only when `lock_counts`: not a lock file this launch made.
+pub fn kind_of(path: &Path, lock_counts: bool) -> io::Result<Kind> {
     let meta = match fs::metadata(path) {
         Ok(meta) => meta,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Kind::Missing),
@@ -445,7 +491,7 @@ pub fn kind(path: &Path) -> io::Result<Kind> {
             continue;
         };
         if name == LOCK_FILE {
-            locked = true;
+            locked = lock_counts;
             continue;
         }
         if name == CONVERTING {
@@ -516,9 +562,20 @@ pub enum Prepared {
 /// and marker, and reorganize a folder from before. `adopt` also takes an
 /// unmarked folder with other files in it (`--data-dir` names one on purpose).
 pub fn prepare(root: &Path, adopt: bool) -> Result<Prepared, String> {
+    prepare_locked(root, adopt, false)
+}
+
+/// [`prepare`], for a folder whose lock file was made just now (`made`):
+/// that lock isn't a sign of a folder from before.
+pub fn prepare_locked(root: &Path, adopt: bool, made: bool) -> Result<Prepared, String> {
     let shown = root.display();
-    match kind(root).map_err(|e| format!("Couldn't look in {shown}: {e}"))? {
-        Kind::Magnetite | Kind::Empty => init(root).map(|_| Prepared::Ready).map_err(|e| format!("Couldn't set up {shown}: {e}")),
+    match kind_of(root, !made).map_err(|e| format!("Couldn't look in {shown}: {e}"))? {
+        Kind::Magnetite => {
+            // A copy's mark a crash left as the copy went in (`transfer::copy`).
+            let _ = fs::remove_file(root.join(STAGING_MARK));
+            init(root).map(|_| Prepared::Ready).map_err(|e| format!("Couldn't set up {shown}: {e}"))
+        }
+        Kind::Empty => init(root).map(|_| Prepared::Ready).map_err(|e| format!("Couldn't set up {shown}: {e}")),
         Kind::Other if adopt => init(root).map(|_| Prepared::Ready).map_err(|e| format!("Couldn't set up {shown}: {e}")),
         Kind::Older => convert_in_place(root).map(|_| Prepared::Converted).map_err(|e| format!("Couldn't reorganize {shown}: {e}")),
         Kind::Missing => Err(format!("{shown} isn't there.")),
@@ -572,11 +629,25 @@ fn tasks_export(name: &str) -> bool {
     name.strip_prefix("export-").and_then(|rest| rest.strip_suffix(".md")).is_some_and(dated)
 }
 
-/// An export Magnetite wrote into an exports folder: tasks as above, a
-/// calendar as `Name 2026-12-01.ics`. Other files there aren't ours.
-fn export_file(name: &str) -> bool {
-    tasks_export(name) || name.strip_suffix(".ics").and_then(|rest| rest.rsplit_once(' ')).is_some_and(|(_, date)| dated(date))
+/// An export Magnetite wrote into an exports folder (the file at `path`):
+/// tasks as above, a calendar as `Name 2026-12-01.ics` that says Magnetite
+/// made it. Other files there aren't ours.
+fn export_file(name: &str, path: &Path) -> bool {
+    let calendar = || name.strip_suffix(".ics").and_then(|rest| rest.rsplit_once(' ')).is_some_and(|(_, date)| dated(date));
+    tasks_export(name) || (calendar() && made_by_magnetite(path))
 }
+
+/// Whether the calendar file at `path` names Magnetite as what made it, as
+/// every calendar it exported does (near the top).
+fn made_by_magnetite(path: &Path) -> bool {
+    use std::io::Read;
+    let mut head = Vec::new();
+    let read = fs::File::open(path).and_then(|file| file.take(4096).read_to_end(&mut head));
+    read.is_ok() && head.split(|b| *b == b'\n').any(|line| line.strip_suffix(b"\r").unwrap_or(line) == ICS_PRODID)
+}
+
+/// The line every calendar Magnetite exported has (`ics.rs`).
+const ICS_PRODID: &[u8] = b"PRODID:-//Magnetite//Calendar//EN";
 
 fn dated(s: &str) -> bool {
     chrono::NaiveDate::parse_from_str(s, "%Y-%m-%d").is_ok()
@@ -591,11 +662,11 @@ fn dated(s: &str) -> bool {
 pub fn older_items(root: &Path) -> io::Result<Vec<OldItem>> {
     let mut items = Vec::new();
     // Files Magnetite wrote inside one of `root`'s folders (never through a link).
-    let inside = |items: &mut Vec<OldItem>, dir: &Path, to: &str, ours: &dyn Fn(&str) -> bool| -> io::Result<()> {
+    let inside = |items: &mut Vec<OldItem>, dir: &Path, to: &str, ours: &dyn Fn(&str, &Path) -> bool| -> io::Result<()> {
         for entry in fs::read_dir(dir)? {
             let entry = entry?;
             let name = entry.file_name();
-            if name.to_str().is_some_and(ours) && entry.file_type()?.is_file() {
+            if entry.file_type()?.is_file() && name.to_str().is_some_and(|name| ours(name, &entry.path())) {
                 items.push(OldItem { from: entry.path(), to: Path::new(to).join(name) });
             }
         }
@@ -618,7 +689,7 @@ pub fn older_items(root: &Path) -> io::Result<Vec<OldItem>> {
             }
             match name {
                 "exports" | EXPORTS_DIR => inside(&mut items, &path, EXPORTS_DIR, &export_file)?,
-                TASKS_DIR | CALENDAR_DIR | SETTINGS_DIR => inside(&mut items, &path, name, &|file| data_folder(file) == Some(name))?,
+                TASKS_DIR | CALENDAR_DIR | SETTINGS_DIR => inside(&mut items, &path, name, &|file, _| data_folder(file) == Some(name))?,
                 _ => {}
             }
         } else if let Some(dir) = data_folder(name) {
@@ -632,9 +703,10 @@ pub fn older_items(root: &Path) -> io::Result<Vec<OldItem>> {
     // same on every run.
     items.sort_by(|a, b| (a.to.components().count(), &a.to).cmp(&(b.to.components().count(), &b.to)));
     // Letter case aside: some drives can't tell the names apart.
-    let key = |item: &OldItem| item.to.to_string_lossy().to_lowercase();
-    for (i, a) in items.iter().enumerate() {
-        if let Some(b) = items[i + 1..].iter().find(|b| key(b) == key(a)) {
+    let mut places = std::collections::HashMap::with_capacity(items.len());
+    for (i, item) in items.iter().enumerate() {
+        if let Some(first) = places.insert(item.to.to_string_lossy().to_lowercase(), i) {
+            let (a, b) = (&items[first], item);
             return Err(io::Error::new(
                 io::ErrorKind::AlreadyExists,
                 format!(
@@ -674,6 +746,25 @@ fn same_entry(a: &Path, b: &Path) -> bool {
 /// marker is written last.
 pub fn convert_in_place(root: &Path) -> io::Result<()> {
     let items = older_items(root)?;
+    // Each of the layout's folders can be made, before anything moves: a
+    // file in the way is said now, not once half the items have gone.
+    for dir in storage::SUBFOLDERS {
+        let at = root.join(dir);
+        match fs::symlink_metadata(&at) {
+            Ok(meta) if meta.is_dir() => {}
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            // A link to a folder (one made on purpose); nothing moves
+            // through it (below).
+            Ok(meta) if meta.file_type().is_symlink() && fs::metadata(&at).is_ok_and(|m| m.is_dir()) => {}
+            Ok(_) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::AlreadyExists,
+                    format!("{} isn't a folder, and Magnetite needs a folder there. Move or rename it, then open Magnetite again", at.display()),
+                ));
+            }
+            Err(e) => return Err(e),
+        }
+    }
     // Nothing goes through a link: a layout folder that is one would take
     // the file out of the Magnetite folder.
     for item in &items {

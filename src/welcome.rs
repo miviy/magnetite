@@ -193,7 +193,15 @@ impl FolderStep {
 
     /// What to do, looking at the folder once more.
     pub fn request(&self) -> Result<Request, String> {
-        let target = self.target()?;
+        self.request_for(self.target()?)
+    }
+
+    /// What to do, as shown: the folder as last looked at.
+    fn shown_request(&mut self) -> Result<Request, String> {
+        self.status().and_then(|target| self.request_for(target))
+    }
+
+    fn request_for(&self, target: Target) -> Result<Request, String> {
         let action = match (&target, &self.current) {
             (Target::New(_), Some(current)) if !self.start_empty => Action::Bring(Source::Folder(current.clone()), self.mode),
             (Target::New(_), Some(_)) => Action::Fresh,
@@ -204,24 +212,6 @@ impl FolderStep {
             (Target::Existing(_) | Target::Older(_), _) => Action::Use,
         };
         Ok(Request { target, action })
-    }
-
-    /// The request, when the folder is still as shown: what is there can
-    /// change after it was looked at (a folder deleted, say), and then the
-    /// choice is shown again rather than carried out.
-    fn confirm(&mut self) -> Result<Request, String> {
-        let shown = self.status();
-        let request = self.request();
-        let same = match (&shown, &request) {
-            (Ok(target), Ok(request)) => *target == request.target,
-            (Err(_), Err(_)) => true,
-            _ => false,
-        };
-        if !same {
-            self.checked = None;
-            return Err("What's at that place changed since it was shown. Look at the choice again, then confirm it.".into());
-        }
-        request
     }
 
     /// The button that carries out the change.
@@ -569,6 +559,16 @@ impl Wizard {
     /// earlier pass. Otherwise the step draws the change as it is now, to be
     /// confirmed again.
     fn finish(&mut self, request: Choice, pass: u64) -> Option<Outcome> {
+        // The folder that will be used has other settings now (one put at
+        // its place since, say): its look is shown to start from, not the
+        // one the look step began with.
+        if self.again.is_none() && self.look_file() != self.look_from {
+            self.start_look();
+            self.step = Step::Look;
+            self.shown = None;
+            self.error = Some("The folder you chose has a look of its own now. Here it is: change it if you like, then go on.".into());
+            return None;
+        }
         match &self.shown {
             Some((shown, Some(drawn))) if *shown == request && *drawn < pass => match request.transpose() {
                 Ok(request) => Some(Outcome::Finish { look: Box::new(Look::of(&self.settings)), request }),
@@ -593,16 +593,21 @@ impl Wizard {
         if self.again.is_some() {
             return;
         }
-        let file = match self.folder.request() {
-            Ok(Request { action: Action::Bring(Source::Older(old), _), .. }) => Some(old.join(storage::SETTINGS_FILE)),
-            Ok(Request { target: Target::Older(old), .. }) => Some(old.join(storage::SETTINGS_FILE)),
-            Ok(Request { target: Target::Existing(folder), .. }) => Some(storage::Storage::new(folder).settings_path()),
-            _ => None,
-        };
+        let file = self.look_file();
         if file != self.look_from {
             self.settings = file.as_deref().and_then(storage::peek_settings).unwrap_or_default();
             self.keys = Keymap::new(&self.settings.shortcuts);
             self.look_from = file;
+        }
+    }
+
+    /// The settings file of the data the folder step would use, if any.
+    fn look_file(&self) -> Option<PathBuf> {
+        match self.folder.request() {
+            Ok(Request { action: Action::Bring(Source::Older(old), _), .. }) => Some(old.join(storage::SETTINGS_FILE)),
+            Ok(Request { target: Target::Older(old), .. }) => Some(old.join(storage::SETTINGS_FILE)),
+            Ok(Request { target: Target::Existing(folder), .. }) => Some(storage::Storage::new(folder).settings_path()),
+            _ => None,
         }
     }
 
@@ -769,16 +774,20 @@ impl Wizard {
             let mut zoom = (s.zoom * 100.0).round() as u32;
             let options: Vec<(u32, &str, String)> =
                 [(90, "90%"), (100, "100%"), (110, "110%"), (125, "125%"), (150, "150%")].map(|(z, l)| (z, l, String::new())).into();
-            if !options.iter().any(|(z, _, _)| *z == zoom) {
+            // Changed only by a click: the size saved stays exactly as it was
+            // until then (it is shown rounded).
+            let picked = if !options.iter().any(|(z, _, _)| *z == zoom) {
                 // A size set by keyboard stays until another is picked.
                 ui.horizontal(|ui| {
-                    crate::widgets::segmented(ui, &mut zoom, &options, false);
+                    let picked = crate::widgets::segmented(ui, &mut zoom, &options, false);
                     ui.label(format!("now {zoom}%"));
-                });
+                    picked
+                })
+                .inner
             } else {
-                crate::widgets::segmented(ui, &mut zoom, &options, false);
-            }
-            if (zoom as f32 / 100.0 - s.zoom).abs() > 0.004 {
+                crate::widgets::segmented(ui, &mut zoom, &options, false)
+            };
+            if picked {
                 s.zoom = zoom as f32 / 100.0;
             }
             ui.end_row();
@@ -803,8 +812,7 @@ impl Wizard {
             let mut size = s.editor_font_size.round() as u32;
             let options: Vec<(u32, &str, String)> =
                 [(14, "Small"), (16, "Medium"), (18, "Large"), (21, "Larger")].map(|(z, l)| (z, l, format!("{z} pt"))).into();
-            crate::widgets::segmented(ui, &mut size, &options, false);
-            if size as f32 != s.editor_font_size.round() {
+            if crate::widgets::segmented(ui, &mut size, &options, false) {
                 s.editor_font_size = size as f32;
             }
             ui.end_row();
@@ -1002,11 +1010,36 @@ pub fn first_run_screen(ui: &mut egui::Ui, wizard: &mut Wizard) -> Option<Outcom
 pub struct FolderDialog {
     step: FolderStep,
     error: Option<String>,
+    /// The change as the dialog shows it, and the pass that first drew it.
+    shown: Option<(Result<Request, String>, u64)>,
 }
 
 impl FolderDialog {
     pub fn new(current: PathBuf) -> Self {
-        Self { step: FolderStep::change(current), error: None }
+        Self { step: FolderStep::change(current), error: None, shown: None }
+    }
+
+    /// The step was drawn in `pass`, showing the change as it is now.
+    fn drawn(&mut self, pass: u64) {
+        let now = self.step.shown_request();
+        if self.shown.as_ref().is_none_or(|(shown, _)| *shown != now) {
+            self.shown = Some((now, pass));
+        }
+    }
+
+    /// The change, when what is there is still as shown, and was shown
+    /// before `pass`: what is there can change after it was looked at (a
+    /// folder deleted, say), and a folder chosen can come in as the button
+    /// is clicked. Then the change is shown again rather than carried out.
+    fn confirm(&mut self, pass: u64) -> Result<Request, String> {
+        let request = self.step.request();
+        match &self.shown {
+            Some((shown, at)) if *shown == request && *at < pass => request,
+            _ => {
+                self.step.checked = None;
+                Err("What's at that place changed since it was shown. Look at the choice again, then confirm it.".into())
+            }
+        }
     }
 }
 
@@ -1068,6 +1101,8 @@ pub fn show(ctx: &egui::Context, st: &mut AppState) {
             ui.label(RichText::new(format!("Now: {}", shown(&current))).color(ui.visuals().weak_text_color()));
             ui.add_space(8.0);
             dialog.step.ui(ui);
+            let pass = ui.ctx().cumulative_pass_nr();
+            dialog.drawn(pass);
             if let Some(error) = &dialog.error {
                 ui.add_space(6.0);
                 ui.add(egui::Label::new(RichText::new(error).color(ui.visuals().error_fg_color)).wrap());
@@ -1082,7 +1117,7 @@ pub fn show(ctx: &egui::Context, st: &mut AppState) {
                     let verb = dialog.step.verb();
                     let button = egui::Button::new(RichText::new(verb).strong().color(egui::Color32::WHITE)).fill(theme::accent(&st.settings));
                     if ui.add_enabled(ok, button).clicked() {
-                        match dialog.step.confirm() {
+                        match dialog.confirm(pass) {
                             Ok(request) => {
                                 st.folder_request = Some(FolderChange { request, look: None, wizard: None });
                                 close = true;
@@ -1221,6 +1256,35 @@ mod tests {
         step.location_edited();
         step.location.pop();
         assert_eq!(step.status(), Ok(Target::Existing(plain.clone())));
+        std::fs::remove_dir_all(&place).unwrap();
+    }
+
+    #[test]
+    fn the_folder_dialog_carries_out_only_a_change_shown_before_the_click() {
+        let place = Path::new(env!("CARGO_MANIFEST_DIR")).join("target").join("welcome-tests").join(format!("dialog-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&place);
+        std::fs::create_dir_all(&place).unwrap();
+        let place = std::fs::canonicalize(&place).unwrap();
+        let current = place.join("Magnetite");
+        folder::init(&current).unwrap();
+        let mut dialog = FolderDialog::new(current);
+        dialog.step.name = "Moved".into();
+        // Drawn in pass 1: a click in that same pass hasn't been seen.
+        dialog.drawn(1);
+        assert!(dialog.confirm(1).is_err());
+        dialog.drawn(2);
+        assert!(matches!(dialog.confirm(2), Ok(Request { target: Target::New(p), .. }) if p == place.join("Moved")));
+        // A folder chosen comes in as the button is clicked (pass 3): what
+        // goes ahead must have been on screen first.
+        let (tx, rx) = std::sync::mpsc::channel();
+        tx.send(Ok(Some(place.join("Other")))).unwrap();
+        std::fs::create_dir(place.join("Other")).unwrap();
+        dialog.step.picking = Some(rx);
+        dialog.step.take_pick();
+        dialog.drawn(3);
+        assert!(dialog.confirm(3).is_err());
+        dialog.drawn(4);
+        assert!(matches!(dialog.confirm(4), Ok(Request { target: Target::New(p), .. }) if p == place.join("Other/Moved")));
         std::fs::remove_dir_all(&place).unwrap();
     }
 

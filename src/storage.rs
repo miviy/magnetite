@@ -52,8 +52,19 @@ pub const LOCK_FILE: &str = ".magnetite.lock";
 /// The folder must exist: a folder that went missing (a drive that isn't
 /// connected) is never made again here.
 pub fn lock_data_dir(root: &Path) -> io::Result<File> {
+    lock_data_dir_made(root).map(|(file, _)| file)
+}
+
+/// [`lock_data_dir`], also saying whether the lock file was made just now
+/// (it wasn't there before): such a lock tells nothing of the folder.
+pub fn lock_data_dir_made(root: &Path) -> io::Result<(File, bool)> {
     let path = root.join(LOCK_FILE);
-    lock_opened(open_lock(&path)?, &path, root)
+    let (file, made) = match OpenOptions::new().read(true).write(true).create_new(true).open(&path) {
+        Ok(file) => (file, true),
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => (open_lock(&path)?, false),
+        Err(e) => return Err(e),
+    };
+    Ok((lock_opened(file, &path, root)?, made))
 }
 
 /// A lock held on a folder that was renamed while held, kept as the lock
@@ -66,7 +77,9 @@ pub fn keep_lock(file: File, root: &Path) -> Option<File> {
 /// Whether a window holds the folder at `root`, looked at without making
 /// anything there: no lock file is no window. Not sure counts as held.
 pub fn is_held(root: &Path) -> bool {
-    match File::open(root.join(LOCK_FILE)) {
+    // Read and write, as a lock over the network (NFS) needs, but never
+    // made or emptied here.
+    match OpenOptions::new().read(true).write(true).open(root.join(LOCK_FILE)) {
         Ok(file) => !matches!(file.try_lock(), Ok(())),
         Err(e) => e.kind() != io::ErrorKind::NotFound,
     }
@@ -121,6 +134,24 @@ pub(crate) fn same_file(a: &fs::Metadata, b: &fs::Metadata) -> bool {
     {
         let _ = (a, b);
         true
+    }
+}
+
+/// Make the names in folder `dir` (a file just put there, say) last through
+/// a power cut. Unix only: elsewhere the file system keeps them already. A
+/// drive that can't flush a folder says so, and has nothing more to do.
+pub fn sync_dir(dir: &Path) -> io::Result<()> {
+    #[cfg(unix)]
+    {
+        match File::open(dir)?.sync_all() {
+            Err(e) if matches!(e.kind(), io::ErrorKind::InvalidInput | io::ErrorKind::Unsupported) => Ok(()),
+            other => other,
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = dir;
+        Ok(())
     }
 }
 

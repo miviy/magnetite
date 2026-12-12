@@ -18,13 +18,14 @@
 //! Runs on a helper thread; `Progress` is read by the window and can stop
 //! the work until step 2.
 
+use std::collections::HashSet;
 use std::fs::{self, File};
 use std::io::{self, Read};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, AtomicU8, Ordering};
 use std::time::SystemTime;
 
-use super::{init, older_items, CLUTTER, LOCK_FILE};
+use super::{init, older_items, CLUTTER, LOCK_FILE, MOVED_FILE, STAGING_MARK};
 use crate::storage;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -58,6 +59,10 @@ pub struct Plan {
     /// The new Magnetite folder: not there yet, or empty.
     pub to: PathBuf,
     pub mode: Mode,
+    /// A move's mark (`Config::begin_move`), put in the new folder before
+    /// it appears, so the move's note can tell it is the folder this move
+    /// made.
+    pub moving: Option<String>,
 }
 
 /// How far the work is, for the window to show.
@@ -144,6 +149,8 @@ impl Failure {
 struct Original {
     path: PathBuf,
     what: What,
+    /// Where its copy is, in the new folder.
+    copy: PathBuf,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -165,25 +172,51 @@ pub struct Copied {
     /// A Magnetite folder copied whole: anything left in it after the
     /// originals go arrived meanwhile.
     root: Option<PathBuf>,
+    /// The new folder as it was put in place: its originals go only while
+    /// it is still that folder.
+    made: Option<(PathBuf, fs::Metadata)>,
+    /// The drive didn't confirm that the new folder was saved to it (its
+    /// name in the folder above wasn't flushed): a move keeps its originals.
+    pub unconfirmed: bool,
 }
 
-/// Names in a Magnetite folder that belong to the running window, never
-/// copied: its lock, the assistants' endpoint, unfinished saves, unfinished
-/// copies.
-fn transient(name: &str) -> bool {
-    name == LOCK_FILE || name == crate::mcp::bridge::ENDPOINT_FILE || unfinished(name)
+/// Whether the folder at `to` is the one `copied` went into: not one put
+/// in its place since (by a sync app, say).
+pub fn is_made(copied: &Copied, to: &Path) -> bool {
+    copied.made.as_ref().is_some_and(|(made, was)| {
+        made == to && fs::symlink_metadata(to).is_ok_and(|now| now.is_dir() && storage::same_file(&now, was))
+    })
 }
 
-/// An unfinished save (`storage::atomic_write`) or copy, at any depth.
-fn unfinished(name: &str) -> bool {
-    (name.starts_with(".magnetite-") && name.ends_with(".tmp")) || name.contains(STAGING)
+/// Names in a Magnetite folder that belong to the running window or to
+/// unfinished work, never copied: its lock, the assistants' endpoint, a
+/// move's or a copy's marks, unfinished saves and copies.
+fn transient(name: &str, is_dir: bool) -> bool {
+    let file = !is_dir && [LOCK_FILE, crate::mcp::bridge::ENDPOINT_FILE, MOVED_FILE, STAGING_MARK].contains(&name);
+    file || unfinished(name, is_dir)
+}
+
+/// An unfinished save (`storage::atomic_write`) or copy that a crash left,
+/// at any depth: by the exact name Magnetite gave it, and its kind, so a
+/// document whose name only looks like one is still copied.
+fn unfinished(name: &str, is_dir: bool) -> bool {
+    let numbered = |rest: &str| rest.split_once('-').is_some_and(|(a, b)| digits(a) && digits(b));
+    if is_dir {
+        // `.<name>.magnetite-copy-<process>-<n>`
+        name.starts_with('.') && name.rsplit_once(STAGING).is_some_and(|(_, rest)| numbered(rest))
+    } else {
+        // `.magnetite-<process>-<n>.tmp`
+        name.strip_prefix(".magnetite-").and_then(|rest| rest.strip_suffix(".tmp")).is_some_and(numbered)
+    }
+}
+
+fn digits(s: &str) -> bool {
+    !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit())
 }
 
 const STAGING: &str = ".magnetite-copy-";
 /// An original taken aside while it is checked and removed.
 const REMOVING: &str = ".magnetite-removing-";
-/// Inside a copy that isn't finished, naming the folder it is for.
-const STAGING_MARK: &str = ".magnetite-unfinished-copy";
 
 /// Copy (or, for a move within one drive, rename) the source to `plan.to`.
 pub fn copy(plan: &Plan, progress: &Progress) -> Result<Copied, Failure> {
@@ -217,11 +250,26 @@ pub fn copy(plan: &Plan, progress: &Progress) -> Result<Copied, Failure> {
                 return Err(Failure::Stopped);
             }
             let emptied = ready_destination(to)?;
+            // The folder goes marked as this move's (see `Plan::moving`).
+            let mark = from.join(MOVED_FILE);
+            if let Some(moving) = &plan.moving {
+                if let Err(e) = storage::atomic_write(&mark, moving.as_bytes()) {
+                    if emptied {
+                        restore_empty(to);
+                    }
+                    return Err(failed(format!("Couldn't write in {}: {e}", from.display())));
+                }
+            }
             if storage::rename_no_replace(&from, to).is_ok() {
-                sync_dir(parent);
+                // Should a power cut undo the rename, the move's note says
+                // where to look: nothing is deleted after a rename.
+                let _ = storage::sync_dir(parent);
                 return Ok(Copied { renamed: true, ..Default::default() });
             }
             // Copied instead (another drive after all, say).
+            if plan.moving.is_some() {
+                let _ = fs::remove_file(&mark);
+            }
             if emptied {
                 restore_empty(to);
             }
@@ -236,7 +284,8 @@ pub fn copy(plan: &Plan, progress: &Progress) -> Result<Copied, Failure> {
             for entry in entries {
                 let entry = entry.map_err(|e| failed(format!("Couldn't read {}: {e}", root.display())))?;
                 let name = entry.file_name();
-                if name.to_str().is_some_and(transient) {
+                let is_dir = entry.file_type().is_ok_and(|t| t.is_dir());
+                if name.to_str().is_some_and(|name| transient(name, is_dir)) {
                     continue;
                 }
                 items.push((entry.path(), PathBuf::from(name)));
@@ -260,14 +309,19 @@ pub fn copy(plan: &Plan, progress: &Progress) -> Result<Copied, Failure> {
     }
     // Nothing goes through a link the copy makes: an item mapped inside
     // one would be written wherever it leads (even onto its own original).
-    let links: Vec<&Path> = entries.iter().filter(|e| matches!(e.what, What::Link { .. })).map(|e| e.to.as_path()).collect();
-    for entry in &entries {
-        if let Some(link) = links.iter().find(|link| entry.to != **link && entry.to.starts_with(link)) {
-            return Err(failed(format!(
-                "{} would go inside {}, which is a link. Move one of them out of the folder, then try again.",
-                entry.from.display(),
-                link.display()
-            )));
+    let links: HashSet<&Path> = entries.iter().filter(|e| matches!(e.what, What::Link { .. })).map(|e| e.to.as_path()).collect();
+    if !links.is_empty() {
+        for (n, entry) in entries.iter().enumerate() {
+            if n % 4096 == 0 && progress.stopping() {
+                return Err(Failure::Stopped);
+            }
+            if let Some(link) = entry.to.ancestors().skip(1).find(|folder| links.contains(folder)) {
+                return Err(failed(format!(
+                    "{} would go inside {}, which is a link. Move one of them out of the folder, then try again.",
+                    entry.from.display(),
+                    link.display()
+                )));
+            }
         }
     }
     let total_bytes: u64 = entries.iter().map(|e| if let What::File { len, .. } = e.what { len } else { 0 }).sum();
@@ -284,10 +338,13 @@ pub fn copy(plan: &Plan, progress: &Progress) -> Result<Copied, Failure> {
             )));
         }
     }
+    let places = Places::new(plan.source.path(), &from, &items);
 
     // Copy into a hidden folder beside the destination.
     let staging = staging_folder(parent, name).map_err(|e| failed(format!("Couldn't make a folder in {}: {e}", parent.display())))?;
     let result = (|| {
+        // Kept until the copy is in place, so a copy a crash cut short is
+        // told apart and swept away later (`sweep_stale_copies`).
         storage::atomic_write(&staging.join(STAGING_MARK), name.as_bytes()).map_err(|e| failed(format!("Couldn't write in {}: {e}", parent.display())))?;
         progress.set_phase(Phase::Copying);
         let mut originals = Vec::with_capacity(entries.len());
@@ -295,15 +352,16 @@ pub fn copy(plan: &Plan, progress: &Progress) -> Result<Copied, Failure> {
             if progress.stopping() {
                 return Err(Failure::Stopped);
             }
-            let dst = staging.join(&entry.to);
-            let what = copy_entry(&entry, &dst, progress)?;
-            originals.push(Original { path: entry.from, what });
+            let what = copy_entry(&entry, &staging, &places, progress)?;
+            originals.push(Original { path: entry.from, what, copy: entry.to });
         }
         // The layout's folders and the marker, so the copy is a Magnetite
         // folder the moment it appears.
         init(&staging).map_err(|e| failed(format!("Couldn't finish the copy: {e}")))?;
-        let _ = fs::remove_file(staging.join(STAGING_MARK));
-        sync_tree(&staging);
+        if let Some(moving) = &plan.moving {
+            storage::atomic_write(&staging.join(MOVED_FILE), moving.as_bytes()).map_err(|e| failed(format!("Couldn't finish the copy: {e}")))?;
+        }
+        sync_tree(&staging).map_err(|e| failed(format!("Couldn't save the copy to the drive: {e}")))?;
         if !progress.commit() {
             return Err(Failure::Stopped);
         }
@@ -318,11 +376,22 @@ pub fn copy(plan: &Plan, progress: &Progress) -> Result<Copied, Failure> {
                 _ => failed(format!("Couldn't put the copy in place at {}: {e}", to.display())),
             }
         })?;
-        sync_dir(parent);
-        Ok(originals)
+        // In place: from here nothing fails. A mark left by a crash now is
+        // taken away when the folder next opens (`prepare`).
+        let _ = fs::remove_file(to.join(STAGING_MARK));
+        let made = fs::symlink_metadata(to).ok().filter(fs::Metadata::is_dir).map(|meta| (to.clone(), meta));
+        let unconfirmed = storage::sync_dir(parent).is_err() || made.is_none();
+        Ok((originals, made, unconfirmed))
     })();
     match result {
-        Ok(originals) => Ok(Copied { originals, renamed: false, skipped, root: matches!(plan.source, Source::Folder(_)).then(|| plan.source.path().to_path_buf()) }),
+        Ok((originals, made, unconfirmed)) => Ok(Copied {
+            originals,
+            renamed: false,
+            skipped,
+            root: matches!(plan.source, Source::Folder(_)).then(|| plan.source.path().to_path_buf()),
+            made,
+            unconfirmed,
+        }),
         Err(failure) => {
             if fs::remove_dir_all(&staging).is_err() && staging.exists() {
                 let failure = failure.message();
@@ -350,7 +419,7 @@ fn list(from: &Path, to: &Path, out: &mut Vec<Entry>, skipped: &mut Vec<PathBuf>
         let meta = fs::symlink_metadata(&from)?;
         let kind = meta.file_type();
         // An unfinished save or copy, left by a crash, isn't data.
-        if from.file_name().and_then(|n| n.to_str()).is_some_and(unfinished) {
+        if from.file_name().and_then(|n| n.to_str()).is_some_and(|name| unfinished(name, kind.is_dir())) {
             continue;
         }
         if kind.is_symlink() {
@@ -373,82 +442,204 @@ fn list(from: &Path, to: &Path, out: &mut Vec<Entry>, skipped: &mut Vec<PathBuf>
     Ok(())
 }
 
-/// Copy one entry; returns the original as it was when copied.
-fn copy_entry(entry: &Entry, dst: &Path, progress: &Progress) -> Result<What, Failure> {
-    let failed = |e: io::Error| Failure::Failed(format!("Couldn't copy {}: {e}", entry.from.display()));
-    if let Some(parent) = dst.parent() {
-        fs::create_dir_all(parent).map_err(failed)?;
+/// Where the items copied come from, and go: for links between them.
+struct Places {
+    /// Each item: where it is (as given, and with links worked out), and
+    /// where it goes in the new folder.
+    items: Vec<(PathBuf, PathBuf, PathBuf)>,
+}
+
+impl Places {
+    fn new(given: &Path, real: &Path, items: &[(PathBuf, PathBuf)]) -> Self {
+        let items = items
+            .iter()
+            .map(|(from, to)| {
+                let real_from = from.strip_prefix(given).map_or_else(|_| from.clone(), |rest| real.join(rest));
+                (from.clone(), real_from, to.clone())
+            })
+            .collect();
+        Self { items }
     }
-    // Two items for one place: the second would replace the first.
-    if !matches!(entry.what, What::Dir) && fs::symlink_metadata(dst).is_ok() {
-        return Err(Failure::Failed(format!(
+
+    /// What the copy of the link at `from` (to go at `to`, in the new
+    /// folder) leads to: the same place as the original. A link to
+    /// something copied leads to its copy, worked out from where the link's
+    /// copy is; a link to anything else leads there by its full path.
+    /// Nothing is followed or copied.
+    fn link_target(&self, from: &Path, to: &Path, target: &Path) -> PathBuf {
+        let Some(leads) = from.parent().and_then(|folder| tidy(&folder.join(target))) else {
+            return target.to_path_buf();
+        };
+        let copied = self.items.iter().find_map(|(given, real, item_to)| {
+            let rest = leads.strip_prefix(given).or_else(|_| leads.strip_prefix(real)).ok()?;
+            Some(if rest.as_os_str().is_empty() { item_to.clone() } else { item_to.join(rest) })
+        });
+        let Some(copy) = copied else {
+            return if target.is_absolute() { target.to_path_buf() } else { leads };
+        };
+        let here = to.parent().unwrap_or(Path::new(""));
+        // The link's own words, where they lead there still.
+        if !target.is_absolute() && tidy(&here.join(target)).as_deref() == Some(copy.as_path()) {
+            return target.to_path_buf();
+        }
+        relative(here, &copy)
+    }
+}
+
+/// `path` with `.` and `..` worked out by its words alone. `None` for a
+/// relative path that goes above where it starts.
+fn tidy(path: &Path) -> Option<PathBuf> {
+    let mut out = PathBuf::new();
+    let mut depth = 0usize;
+    for part in path.components() {
+        match part {
+            Component::CurDir => {}
+            Component::ParentDir if depth > 0 => {
+                out.pop();
+                depth -= 1;
+            }
+            // Above the top of the drive is the top.
+            Component::ParentDir if path.has_root() => {}
+            Component::ParentDir => return None,
+            Component::Normal(_) => {
+                out.push(part);
+                depth += 1;
+            }
+            Component::Prefix(_) | Component::RootDir => out.push(part),
+        }
+    }
+    Some(out)
+}
+
+/// The way from the folder `from` to `to`, both inside one folder.
+fn relative(from: &Path, to: &Path) -> PathBuf {
+    let (a, b): (Vec<_>, Vec<_>) = (from.components().collect(), to.components().collect());
+    let common = a.iter().zip(&b).take_while(|(x, y)| x == y).count();
+    let mut out = PathBuf::new();
+    for _ in common..a.len() {
+        out.push("..");
+    }
+    for part in &b[common..] {
+        out.push(part);
+    }
+    if out.as_os_str().is_empty() {
+        out.push(".");
+    }
+    out
+}
+
+/// Copy one entry into `staging`; returns the original as it was when
+/// copied.
+fn copy_entry(entry: &Entry, staging: &Path, places: &Places, progress: &Progress) -> Result<What, Failure> {
+    let failed = |e: io::Error| Failure::Failed(format!("Couldn't copy {}: {e}", entry.from.display()));
+    let taken = || {
+        Failure::Failed(format!(
             "{} would replace something else copied to {}. Nothing was changed.",
             entry.from.display(),
             entry.to.display()
-        )));
+        ))
+    };
+    // Every folder on the way is one the copy made, never a link copied
+    // there: on some drives two names that differ only in case are one.
+    if let Some(folder) = entry.to.parent() {
+        match real_folders(staging, folder) {
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => return Err(taken()),
+            other => other.map_err(failed)?,
+        }
+    }
+    let dst = staging.join(&entry.to);
+    // Two items for one place: the second would replace the first.
+    if !matches!(entry.what, What::Dir) && fs::symlink_metadata(&dst).is_ok() {
+        return Err(taken());
     }
     match &entry.what {
         What::Dir => {
-            match fs::create_dir(dst) {
-                Err(e) if !(e.kind() == io::ErrorKind::AlreadyExists && dst.is_dir()) => return Err(failed(e)),
-                _ => {}
+            match fs::create_dir(&dst) {
+                Ok(()) => {}
+                // Made already, as a folder, for something mapped inside it.
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists && fs::symlink_metadata(&dst).is_ok_and(|m| m.is_dir()) => {}
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => return Err(taken()),
+                Err(e) => return Err(failed(e)),
             }
             Ok(What::Dir)
         }
         What::Link { target } => {
+            let leads = places.link_target(&entry.from, &entry.to, target);
             #[cfg(unix)]
-            std::os::unix::fs::symlink(target, dst).map_err(failed)?;
+            std::os::unix::fs::symlink(&leads, &dst).map_err(failed)?;
             #[cfg(windows)]
             {
                 // The link's own kind, also while what it leads to is away.
                 use std::os::windows::fs::FileTypeExt;
                 let as_dir = fs::symlink_metadata(&entry.from).is_ok_and(|m| m.file_type().is_symlink_dir());
-                let made = if as_dir { std::os::windows::fs::symlink_dir(target, dst) } else { std::os::windows::fs::symlink_file(target, dst) };
+                let made = if as_dir { std::os::windows::fs::symlink_dir(&leads, &dst) } else { std::os::windows::fs::symlink_file(&leads, &dst) };
                 made.map_err(failed)?;
             }
+            // As the original was, to tell later that it still is.
             Ok(What::Link { target: target.clone() })
         }
-        What::File { len, modified, .. } => copy_file(&entry.from, dst, *len, *modified, progress),
+        What::File { len, modified, .. } => copy_file(&entry.from, &dst, *len, *modified, progress),
     }
+}
+
+/// Make each folder of `inside` (relative to `root`) that isn't there yet;
+/// each one there must be a real folder, not a link (`AlreadyExists`).
+fn real_folders(root: &Path, inside: &Path) -> io::Result<()> {
+    let mut path = root.to_path_buf();
+    for part in inside.components() {
+        path.push(part);
+        match fs::symlink_metadata(&path) {
+            Ok(meta) if meta.is_dir() => {}
+            Ok(_) => return Err(io::Error::new(io::ErrorKind::AlreadyExists, format!("{} isn't a folder", path.display()))),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => fs::create_dir(&path)?,
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
 }
 
 /// Copy a file, keep its modification time, flush it to the drive and
 /// compare it with the original byte for byte. A file that changed while
-/// it was copied is copied once more.
+/// it was copied is copied once more; one replaced meanwhile (by a link,
+/// say) isn't copied.
 fn copy_file(from: &Path, to: &Path, mut len: u64, mut modified: Option<SystemTime>, progress: &Progress) -> Result<What, Failure> {
     let failed = |e: io::Error| Failure::Failed(format!("Couldn't copy {}: {e}", from.display()));
+    let replaced = || Failure::Failed(format!("{} was replaced while it was copied. Nothing was changed; try again.", from.display()));
     for _ in 0..3 {
+        // The file listed, never what a link put at its name leads to: the
+        // copy is checked against the bytes read through this handle.
+        let mut original = open_original(from).map_err(|e| if e.kind() == io::ErrorKind::InvalidData { replaced() } else { failed(e) })?;
         fs::copy(from, to).map_err(failed)?;
-        {
-            let copy = open_for_times(to).map_err(failed)?;
-            if let Some(time) = modified {
-                // Sorting by date still works in the new folder.
-                let _ = copy.set_modified(time);
-            }
-            flush(&copy).map_err(failed)?;
+        finish_copy(to, modified).map_err(failed)?;
+        let hash = same_bytes(&mut original, to, progress).map_err(failed)?;
+        if hash.is_none() && progress.stopping() {
+            return Err(Failure::Stopped);
         }
-        let hash = same_bytes(from, to, progress).map_err(failed)?;
-        if hash.is_none() {
-            if progress.stopping() {
-                return Err(Failure::Stopped);
+        let now = original.metadata().map_err(failed)?;
+        // Still the file at that name.
+        let named = fs::symlink_metadata(from).map_err(failed)?;
+        if !named.is_file() || !storage::same_file(&named, &now) {
+            return Err(replaced());
+        }
+        let unchanged = (now.len(), now.modified().ok()) == (len, modified);
+        match hash {
+            Some(hash) if unchanged => {
+                progress.files.fetch_add(1, Ordering::Relaxed);
+                progress.bytes.fetch_add(len, Ordering::Relaxed);
+                return Ok(What::File { len, modified, hash: Some(hash) });
             }
-            let changed = fs::symlink_metadata(from).map_err(failed)?;
-            if (changed.len(), changed.modified().ok()) == (len, modified) {
+            None if unchanged => {
                 return Err(Failure::Failed(format!(
                     "The copy of {} didn't match the original. The drive may be failing; nothing was changed.",
                     from.display()
                 )));
             }
-        }
-        let now = fs::symlink_metadata(from).map_err(failed)?;
-        if hash.is_some() && (now.len(), now.modified().ok()) == (len, modified) {
-            progress.files.fetch_add(1, Ordering::Relaxed);
-            progress.bytes.fetch_add(len, Ordering::Relaxed);
-            return Ok(What::File { len, modified, hash });
+            _ => {}
         }
         // Changed while it was copied: copy it as it is now.
+        let _ = progress.total_bytes.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |total| Some(total.saturating_sub(len).saturating_add(now.len())));
         (len, modified) = (now.len(), now.modified().ok());
-        let _ = fs::remove_file(to);
+        remove_copy(to);
     }
     Err(Failure::Failed(format!(
         "{} kept changing while it was copied. Close the app that is changing it and try again.",
@@ -456,33 +647,81 @@ fn copy_file(from: &Path, to: &Path, mut len: u64, mut modified: Option<SystemTi
     )))
 }
 
-/// Open a copied file to set its time and flush it, even if it is read-only.
-fn open_for_times(path: &Path) -> io::Result<File> {
+/// Open the file at `path` to read, never through a link (where the system
+/// can tell) and never anything but a file (`InvalidData`).
+fn open_original(path: &Path) -> io::Result<File> {
+    let mut options = fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        // Not through a link, and never waiting on a pipe put there.
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    let not_a_file = || io::Error::new(io::ErrorKind::InvalidData, "not a file");
+    let file = options.open(path).map_err(|e| if fs::symlink_metadata(path).is_ok_and(|m| !m.is_file()) { not_a_file() } else { e })?;
+    if !file.metadata()?.is_file() {
+        return Err(not_a_file());
+    }
+    Ok(file)
+}
+
+/// Give a copied file its original's date and flush it to the drive,
+/// read-only or not.
+fn finish_copy(path: &Path, modified: Option<SystemTime>) -> io::Result<()> {
     #[cfg(windows)]
     {
-        use std::os::windows::fs::OpenOptionsExt;
-        // FILE_WRITE_ATTRIBUTES | GENERIC_READ: allowed on a read-only file.
-        fs::OpenOptions::new().access_mode(0x0100 | 0x8000_0000).open(path)
+        // Windows flushes only through a handle that may write, which a
+        // read-only file refuses: the copy may be written for the moment
+        // this takes, and is read-only again through that handle.
+        let mut permissions = fs::metadata(path)?.permissions();
+        let read_only = permissions.readonly();
+        if read_only {
+            #[allow(clippy::permissions_set_readonly_false)]
+            permissions.set_readonly(false);
+            fs::set_permissions(path, permissions.clone())?;
+        }
+        let file = fs::OpenOptions::new().write(true).open(path)?;
+        if let Some(time) = modified {
+            // Sorting by date still works in the new folder.
+            let _ = file.set_modified(time);
+        }
+        if read_only {
+            permissions.set_readonly(true);
+            file.set_permissions(permissions)?;
+        }
+        file.sync_all()
     }
     #[cfg(not(windows))]
     {
-        File::open(path)
+        let file = File::open(path)?;
+        if let Some(time) = modified {
+            // Sorting by date still works in the new folder.
+            let _ = file.set_modified(time);
+        }
+        file.sync_all()
     }
 }
 
-fn flush(file: &File) -> io::Result<()> {
-    match file.sync_all() {
-        // Windows flushes only with write access, which a read-only file
-        // refuses; the copy is still checked byte for byte below.
-        Err(e) if cfg!(windows) && e.kind() == io::ErrorKind::PermissionDenied => Ok(()),
-        other => other,
+/// Delete a copy that is to be made again, read-only or not.
+fn remove_copy(path: &Path) {
+    #[cfg(windows)]
+    if let Ok(meta) = fs::symlink_metadata(path) {
+        let mut permissions = meta.permissions();
+        if meta.is_file() && permissions.readonly() {
+            #[allow(clippy::permissions_set_readonly_false)]
+            permissions.set_readonly(false);
+            let _ = fs::set_permissions(path, permissions);
+        }
     }
+    let _ = fs::remove_file(path);
 }
 
-/// Whether two files hold the same bytes: if so, a hash of them, to tell
-/// later whether the original still holds them.
-fn same_bytes(a: &Path, b: &Path, progress: &Progress) -> io::Result<Option<u64>> {
-    let (mut a, mut b) = (File::open(a)?, File::open(b)?);
+/// Whether the file open as `a` (read from its start) holds the same bytes
+/// as the file at `b`: if so, a hash of them, to tell later whether the
+/// original still holds them.
+fn same_bytes(a: &mut File, b: &Path, progress: &Progress) -> io::Result<Option<u64>> {
+    let mut b = File::open(b)?;
     if a.metadata()?.len() != b.metadata()?.len() {
         return Ok(None);
     }
@@ -492,7 +731,7 @@ fn same_bytes(a: &Path, b: &Path, progress: &Progress) -> io::Result<Option<u64>
         if progress.stopping() {
             return Ok(None);
         }
-        let n = read_full(&mut a, &mut x)?;
+        let n = read_full(a, &mut x)?;
         let m = read_full(&mut b, &mut y)?;
         if n != m || x[..n] != y[..m] {
             return Ok(None);
@@ -530,19 +769,17 @@ fn read_full(file: &mut File, buf: &mut [u8]) -> io::Result<usize> {
     Ok(filled)
 }
 
-/// The destination must be free: nothing there, or an empty folder (made
-/// for it), which goes so the copy can take its name. Only the system's
-/// clutter and a lock no window holds go with it; anything that appears
-/// meanwhile keeps the folder, and the copy is refused.
 /// Whether `to` can take the new folder: nothing there, or an empty
 /// folder no window holds. Nothing is changed.
 fn check_destination(to: &Path) -> Result<(), Failure> {
     match super::kind(to) {
         Ok(super::Kind::Missing) => Ok(()),
-        Ok(super::Kind::Empty) => match storage::lock_data_dir(to) {
-            Ok(_) => Ok(()),
-            Err(e) => Err(destination_refused(to, e)),
-        },
+        // Looked at without making a lock file there: nothing is written to
+        // the destination before the copy is ready.
+        Ok(super::Kind::Empty) if storage::is_held(to) => {
+            Err(destination_refused(to, io::Error::new(io::ErrorKind::WouldBlock, "held")))
+        }
+        Ok(super::Kind::Empty) => Ok(()),
         Ok(_) => Err(Failure::Failed(format!("There's something at {} already. Choose another place or name.", to.display()))),
         Err(e) => Err(Failure::Failed(format!("Couldn't look at {}: {e}", to.display()))),
     }
@@ -599,14 +836,14 @@ pub fn make_new(to: &Path) -> Result<(), Failure> {
     check_destination(to)?;
     sweep_stale_copies(parent, name);
     let staging = staging_folder(parent, name).map_err(failed)?;
+    // The mark stays until the folder is in place (see `copy`).
     let made = storage::atomic_write(&staging.join(STAGING_MARK), name.as_bytes())
         .and_then(|_| init(&staging))
-        .and_then(|_| fs::remove_file(staging.join(STAGING_MARK)));
+        .and_then(|_| sync_tree(&staging));
     if let Err(e) = made {
         let _ = fs::remove_dir_all(&staging);
         return Err(failed(e));
     }
-    sync_tree(&staging);
     let emptied = match ready_destination(to) {
         Ok(emptied) => emptied,
         Err(failure) => {
@@ -621,7 +858,10 @@ pub fn make_new(to: &Path) -> Result<(), Failure> {
     });
     match result {
         Ok(()) => {
-            sync_dir(parent);
+            let _ = fs::remove_file(to.join(STAGING_MARK));
+            // Nothing in it yet to lose: should a power cut undo this, the
+            // folder is made again.
+            let _ = storage::sync_dir(parent);
             Ok(())
         }
         Err(e) => {
@@ -665,16 +905,40 @@ fn sweep_stale_copies(parent: &Path, name: &str) {
 }
 
 /// After the new location is saved: delete each original that still holds
-/// exactly what was copied, deepest first. Returns what stayed because it
-/// changed or appeared meanwhile.
+/// exactly what was copied, and whose copy is still in the new folder,
+/// deepest first. Returns what stayed because it changed or appeared
+/// meanwhile; `Err`, why nothing was deleted: the new folder isn't the one
+/// the copy went into (moved away by a sync app, say, and another put at
+/// its name).
 ///
 /// A file or link is first taken aside under a hidden name, so a new version
 /// put at its name meanwhile (by a sync app, say) is left alone, then checked
 /// and deleted there (`remove_if_copied`). What isn't deleted goes back.
-pub fn remove_originals(copied: &Copied, progress: &Progress) -> Vec<PathBuf> {
+pub fn remove_originals(copied: &Copied, progress: &Progress) -> Result<Vec<PathBuf>, String> {
     progress.set_phase(Phase::Removing);
+    if copied.renamed {
+        // Nothing was copied, so nothing is left behind.
+        return Ok(Vec::new());
+    }
+    let Some((made, _)) = &copied.made else {
+        return Err("the new folder couldn't be checked".into());
+    };
+    if !is_made(copied, made) {
+        return Err(format!("{} isn't the folder the copy went into anymore", made.display()));
+    }
     let mut kept: Vec<PathBuf> = Vec::new();
     for original in copied.originals.iter().rev() {
+        // A file or link goes only while its copy is there.
+        let copy = fs::symlink_metadata(made.join(&original.copy));
+        let copied_still = match &original.what {
+            What::Dir => true,
+            What::File { .. } => copy.is_ok_and(|m| m.is_file()),
+            What::Link { .. } => copy.is_ok_and(|m| m.file_type().is_symlink()),
+        };
+        if !copied_still {
+            kept.push(original.path.clone());
+            continue;
+        }
         let removed = match &original.what {
             What::Dir => match fs::symlink_metadata(&original.path) {
                 // A folder goes once it is empty. One that still holds
@@ -712,7 +976,10 @@ pub fn remove_originals(copied: &Copied, progress: &Progress) -> Vec<PathBuf> {
         if let Ok(entries) = fs::read_dir(root) {
             let mut new: Vec<PathBuf> = entries
                 .flatten()
-                .filter(|e| e.file_name().to_str().is_none_or(|n| !transient(n) && !CLUTTER.contains(&n)))
+                .filter(|e| {
+                    let is_dir = e.file_type().is_ok_and(|t| t.is_dir());
+                    e.file_name().to_str().is_none_or(|n| !transient(n, is_dir) && !CLUTTER.contains(&n))
+                })
                 .map(|e| e.path())
                 .filter(|p| !kept.iter().chain(&copied.skipped).any(|k| k.starts_with(p)))
                 .collect();
@@ -720,16 +987,17 @@ pub fn remove_originals(copied: &Copied, progress: &Progress) -> Vec<PathBuf> {
             kept.extend(new);
         }
     }
-    kept
+    Ok(kept)
 }
 
 /// Rename `path` to a hidden name beside it: `None` if it is gone.
 fn take_aside(path: &Path) -> io::Result<Option<PathBuf>> {
-    let (Some(parent), Some(name)) = (path.parent(), path.file_name()) else {
+    let (Some(parent), Some(_)) = (path.parent(), path.file_name()) else {
         return Err(io::Error::other("no name"));
     };
+    // Short, whatever the name's length: the longest names still fit.
     for n in 0..100u32 {
-        let aside = parent.join(format!(".{}{REMOVING}{}-{n}", name.to_string_lossy(), std::process::id()));
+        let aside = parent.join(format!("{REMOVING}{}-{n}", std::process::id()));
         match storage::rename_no_replace(path, &aside) {
             Ok(()) => return Ok(Some(aside)),
             Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
@@ -859,28 +1127,19 @@ fn same_drive(a: &Path, b: &Path) -> bool {
     }
 }
 
-/// Make a folder's new entries last through a power cut (Unix).
-fn sync_dir(dir: &Path) {
-    #[cfg(unix)]
-    if let Ok(d) = File::open(dir) {
-        let _ = d.sync_all();
-    }
-    #[cfg(not(unix))]
-    let _ = dir;
-}
-
-fn sync_tree(root: &Path) {
+/// Flush every folder in `root` (see `storage::sync_dir`).
+fn sync_tree(root: &Path) -> io::Result<()> {
     let mut stack = vec![root.to_path_buf()];
     while let Some(dir) = stack.pop() {
-        if let Ok(entries) = fs::read_dir(&dir) {
-            for entry in entries.flatten() {
-                if entry.file_type().is_ok_and(|t| t.is_dir()) {
-                    stack.push(entry.path());
-                }
+        for entry in fs::read_dir(&dir)? {
+            let entry = entry?;
+            if entry.file_type()?.is_dir() {
+                stack.push(entry.path());
             }
         }
-        sync_dir(&dir);
+        storage::sync_dir(&dir)?;
     }
+    Ok(())
 }
 
 /// Free space for this user on the drive holding `dir`, where it can be told.
@@ -928,4 +1187,75 @@ pub fn size_label(bytes: u64) -> String {
         unit += 1;
     }
     if value < 10.0 { format!("{value:.1} {}", UNITS[unit]) } else { format!("{value:.0} {}", UNITS[unit]) }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unfinished_work_is_told_by_its_exact_name_and_kind() {
+        assert!(unfinished(".magnetite-123-0.tmp", false));
+        assert!(unfinished(".Magnetite.magnetite-copy-42-3", true));
+        assert!(!unfinished(".magnetite-plan.tmp", false), "a name that only looks like one");
+        assert!(!unfinished("draft.magnetite-copy-ideas.md", false));
+        assert!(!unfinished(".Magnetite.magnetite-copy-42-3", false), "a file isn't a copy's folder");
+        assert!(!unfinished(".magnetite-123-0.tmp", true));
+        assert!(transient(LOCK_FILE, false) && !transient(LOCK_FILE, true));
+    }
+
+    #[test]
+    fn link_paths_are_worked_out_by_their_words() {
+        assert_eq!(tidy(Path::new("a/./b/../c")), Some(PathBuf::from("a/c")));
+        assert_eq!(tidy(Path::new("a/../../c")), None, "above where it starts");
+        #[cfg(unix)]
+        assert_eq!(tidy(Path::new("/a/../../c")), Some(PathBuf::from("/c")));
+        assert_eq!(relative(Path::new("Notes database/School"), Path::new("Tasks/tasks.json")), PathBuf::from("../../Tasks/tasks.json"));
+        assert_eq!(relative(Path::new("a"), Path::new("a/b")), PathBuf::from("b"));
+        assert_eq!(relative(Path::new("a"), Path::new("a")), PathBuf::from("."));
+    }
+
+    #[test]
+    fn a_read_only_copy_is_flushed_and_stays_read_only() {
+        let dir = std::env::temp_dir().join(format!("magnetite-transfer-flush-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("copy.md");
+        fs::write(&path, "text").unwrap();
+        let mut permissions = fs::metadata(&path).unwrap().permissions();
+        permissions.set_readonly(true);
+        fs::set_permissions(&path, permissions).unwrap();
+        let when = SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000);
+        finish_copy(&path, Some(when)).unwrap();
+        let meta = fs::metadata(&path).unwrap();
+        assert!(meta.permissions().readonly());
+        assert_eq!(meta.modified().unwrap(), when);
+        remove_copy(&path);
+        assert!(!path.exists());
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn nothing_is_copied_through_a_link() {
+        let root = std::env::temp_dir().join(format!("magnetite-transfer-unit-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(root.join("staging")).unwrap();
+        fs::create_dir_all(root.join("outside")).unwrap();
+        // A link copied where a folder is needed (two names one on a drive
+        // that ignores case, say): nothing goes inside it.
+        std::os::unix::fs::symlink(root.join("outside"), root.join("staging/Notes")).unwrap();
+        assert_eq!(real_folders(&root.join("staging"), Path::new("Notes/School")).unwrap_err().kind(), io::ErrorKind::AlreadyExists);
+        assert!(!root.join("outside/School").exists());
+        real_folders(&root.join("staging"), Path::new("Tasks/Old")).unwrap();
+        assert!(root.join("staging/Tasks/Old").is_dir());
+        // A file replaced by a link isn't read through it.
+        fs::write(root.join("outside/secret"), "not this").unwrap();
+        std::os::unix::fs::symlink(root.join("outside/secret"), root.join("file")).unwrap();
+        assert_eq!(open_original(&root.join("file")).unwrap_err().kind(), io::ErrorKind::InvalidData);
+        let failure = copy_file(&root.join("file"), &root.join("copy"), 8, None, &Progress::default()).unwrap_err();
+        assert!(failure.message().contains("replaced"), "{failure:?}");
+        assert!(!root.join("copy").exists());
+        fs::remove_dir_all(root).unwrap();
+    }
 }
