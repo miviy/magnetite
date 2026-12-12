@@ -393,9 +393,9 @@ fn the_recent_list_keeps_the_latest_once_each() {
     save_recent(&list, &files).unwrap();
     assert_eq!(load_recent(&list), files);
     // Relative paths and a damaged list are dropped, never trusted.
-    fs::write(&list, r#"{"files": ["relative.md", "/abs.md"]}"#).unwrap();
-    let kept = load_recent(&list);
-    assert!(kept.iter().all(|p| p.is_absolute()));
+    let abs = dir.join("abs.md");
+    fs::write(&list, serde_json::json!({ "files": ["relative.md", abs] }).to_string()).unwrap();
+    assert_eq!(load_recent(&list), [abs]);
     fs::write(&list, "not json").unwrap();
     assert!(load_recent(&list).is_empty());
     assert!(load_recent(&dir.join("missing.json")).is_empty());
@@ -608,5 +608,155 @@ fn saving_keeps_the_files_access_list_and_attributes() {
         assert_eq!(get_xattr(&file, "user.magnetite.test").as_deref(), Some(&b"tagged"[..]));
     }
     assert_eq!(names(&dir), ["Shared.txt"]);
+    fs::remove_dir_all(dir).unwrap();
+}
+
+/// A folder whose name isn't valid Unicode: its documents open, but the
+/// recent list (JSON) leaves them out rather than fail to save the rest.
+#[cfg(unix)]
+#[test]
+fn a_path_the_recent_list_cant_hold_never_stops_it_saving() {
+    use std::os::unix::ffi::OsStrExt;
+    let dir = tmp("recent-bytes");
+    let odd = dir.join(std::ffi::OsStr::from_bytes(b"caf\xe9")).join("Plan.md");
+    let plain = dir.join("Plan.md");
+    let mut files = vec![plain.clone()];
+    remember(&mut files, &odd);
+    assert_eq!(files, std::slice::from_ref(&plain));
+    let list = dir.join("recent-files.json");
+    save_recent(&list, &[odd, plain.clone()]).unwrap();
+    assert_eq!(load_recent(&list), [plain]);
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn text_that_isnt_utf8_says_so_before_read_only() {
+    let dir = tmp("both-locks");
+    let file = dir.join("old.txt");
+    fs::write(&file, b"caf\xe9").unwrap();
+    let mut perms = fs::metadata(&file).unwrap().permissions();
+    perms.set_readonly(true);
+    fs::set_permissions(&file, perms.clone()).unwrap();
+    let mut doc = open(&file);
+    assert_eq!(doc.locked, Some(Locked::Encoding));
+    // Made writable, it stays locked for its encoding.
+    #[allow(clippy::permissions_set_readonly_false)]
+    perms.set_readonly(false);
+    fs::set_permissions(&file, perms).unwrap();
+    doc.check_disk(true);
+    assert_eq!(doc.locked, Some(Locked::Encoding));
+    fs::remove_dir_all(dir).unwrap();
+}
+
+/// Text that reads the same but whose bytes changed encoding is another
+/// version: saved over, the bytes that weren't UTF-8 would be lost.
+#[test]
+fn text_that_reads_the_same_in_another_encoding_is_a_change() {
+    let dir = tmp("same-text");
+    let file = dir.join("Plan.txt");
+    fs::write(&file, "caf\u{fffd}").unwrap();
+    let mut doc = open(&file);
+    assert_eq!(doc.locked, None);
+    fs::write(&file, b"caf\xe9").unwrap();
+    assert_eq!(doc.check_disk(true), Disk::Reloaded);
+    assert_eq!(doc.locked, Some(Locked::Encoding));
+    // And back: UTF-8 again, it can be edited.
+    fs::write(&file, "caf\u{fffd}").unwrap();
+    assert_eq!(doc.check_disk(true), Disk::Reloaded);
+    assert_eq!(doc.locked, None);
+    // With unsaved edits, it waits for a choice.
+    edit(&mut doc, "!");
+    fs::write(&file, b"caf\xe9").unwrap();
+    assert_eq!(doc.check_disk(true), Disk::Changed(true));
+    assert!(matches!(doc.save(), Err(SaveError::Changed)));
+    assert_eq!(fs::read(&file).unwrap(), b"caf\xe9");
+    fs::remove_dir_all(dir).unwrap();
+}
+
+/// Saved larger than Magnetite edits, the file would no longer open here.
+#[test]
+fn text_too_large_to_edit_is_not_saved() {
+    let dir = tmp("too-large");
+    let file = dir.join("Big.txt");
+    let near = "a".repeat(MAX_EDIT_BYTES as usize);
+    fs::write(&file, &near).unwrap();
+    let mut doc = open(&file);
+    edit(&mut doc, "b");
+    assert!(matches!(doc.save(), Err(SaveError::TooLarge)));
+    assert!(matches!(doc.keep_mine(), Err(SaveError::TooLarge)));
+    assert!(doc.too_large && doc.is_dirty() && doc.held().is_some());
+    assert_eq!(fs::metadata(&file).unwrap().len(), MAX_EDIT_BYTES);
+    // Shortened, it saves.
+    doc.note.text.truncate(10);
+    assert_eq!(doc.save().unwrap(), Saved::Written);
+    assert!(!doc.too_large && doc.held().is_none());
+    assert_eq!(fs::read_to_string(&file).unwrap(), "a".repeat(10));
+    fs::remove_dir_all(dir).unwrap();
+}
+
+/// Writing into the file itself fails part way: what it held is written
+/// back, or, if even that fails, the error says the file may be
+/// incomplete.
+#[test]
+fn a_write_into_the_file_that_stops_part_way_is_undone_or_reported() {
+    use std::cell::Cell;
+    let dir = tmp("part-way");
+    let path = dir.join("Shared.txt");
+    fs::write(&path, "what it held").unwrap();
+    let file = || OpenOptions::new().read(true).write(true).open(&path).unwrap();
+    // A write that stops after half of its bytes.
+    let half = |f: &File, bytes: &[u8]| -> io::Result<()> {
+        put(f, &bytes[..bytes.len() / 2])?;
+        Err(io::Error::new(io::ErrorKind::StorageFull, "disk full"))
+    };
+    let first = Cell::new(true);
+    let e = write_into(&file(), b"a much longer new text", |f, b| if first.replace(false) { half(f, b) } else { put(f, b) }).unwrap_err();
+    assert!(!partly_written(&e), "put back, so nothing changed");
+    assert_eq!(fs::read_to_string(&path).unwrap(), "what it held");
+    // Putting it back fails too.
+    let e = write_into(&file(), b"a much longer new text", half).unwrap_err();
+    assert!(partly_written(&e));
+    assert!(matches!(SaveError::from(e), SaveError::Unfinished(_)));
+    fs::remove_dir_all(dir).unwrap();
+}
+
+/// After a save that stopped part way, what the file holds is this text
+/// unfinished: not another app's version to offer, and the next save
+/// finishes it.
+#[test]
+fn a_save_that_stopped_part_way_is_finished_not_offered_as_theirs() {
+    let dir = tmp("unfinished");
+    let file = dir.join("Shared.txt");
+    fs::write(&file, "first").unwrap();
+    let mut doc = open(&file);
+    edit(&mut doc, " and more");
+    // As a write that stopped part way leaves it.
+    fs::write(&file, "first and").unwrap();
+    doc.unfinished = true;
+    assert_eq!(doc.check_disk(true), Disk::Same);
+    assert!(doc.conflict.is_none() && doc.is_dirty());
+    assert_eq!(doc.save().unwrap(), Saved::Written);
+    assert!(!doc.unfinished);
+    assert_eq!(fs::read_to_string(&file).unwrap(), "first and more");
+    fs::remove_dir_all(dir).unwrap();
+}
+
+/// The permissions a file had at the last look are the ones it is saved
+/// again with after it is deleted.
+#[cfg(unix)]
+#[test]
+fn a_deleted_file_is_saved_again_with_its_latest_permissions() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tmp("latest-mode");
+    let file = dir.join("Plan.txt");
+    fs::write(&file, "text").unwrap();
+    fs::set_permissions(&file, fs::Permissions::from_mode(0o644)).unwrap();
+    let mut doc = open(&file);
+    fs::set_permissions(&file, fs::Permissions::from_mode(0o600)).unwrap();
+    assert_eq!(doc.check_disk(false), Disk::Same);
+    fs::remove_file(&file).unwrap();
+    edit(&mut doc, " again");
+    assert_eq!(doc.save().unwrap(), Saved::Recreated);
+    assert_eq!(fs::metadata(&file).unwrap().permissions().mode() & 0o777, 0o600);
     fs::remove_dir_all(dir).unwrap();
 }

@@ -493,6 +493,9 @@ struct DataKey {
     sort: SortBy,
     focus_mode: bool,
     section: Section,
+    /// The open note or document: the rows that print it or show its
+    /// versions name it, and act on whatever is open.
+    document: (Option<String>, Option<std::path::PathBuf>),
     /// Due labels ("Tomorrow") and overdue colors depend on the clock: the
     /// minute keeps both current without rebuilding on every frame.
     minute: NaiveDateTime,
@@ -515,6 +518,7 @@ impl DataKey {
             sort: st.settings.sort,
             focus_mode: st.focus_mode,
             section: st.section,
+            document: (st.open_note.as_ref().map(|n| n.rel.clone()), st.outside.as_ref().map(|d| d.path.clone())),
             minute: st.now.with_second(0).and_then(|t| t.with_nanosecond(0)).unwrap_or(st.now),
         }
     }
@@ -1330,7 +1334,7 @@ fn run_command(st: &mut AppState, c: Cmd) {
         }
         Cmd::NewNote => {
             st.section = Section::Notes;
-            st.notes_ui.request_new_note = true;
+            st.notes_ui.request_new = Some(crate::notes::ui::NewItem::Note(None));
         }
         Cmd::OpenFile => {
             st.section = Section::Notes;
@@ -2120,7 +2124,7 @@ mod tests {
         assert!(matches!(st.name_dialog, Some((NameDialog::NewList { folder: Some(f) }, _)) if f == folder));
         activate(st, &Target::Cmd(Cmd::NewNote));
         assert_eq!(st.section, Section::Notes);
-        assert!(st.notes_ui.request_new_note);
+        assert_eq!(st.notes_ui.request_new, Some(crate::notes::ui::NewItem::Note(None)));
         // Printing waits for the note page, like the button and the keys.
         let week = st.notes.create_note("", "Week 1", crate::notes::format::Format::Markdown, "Cells").unwrap();
         st.notes.scan();
@@ -2129,6 +2133,14 @@ mod tests {
         activate(st, &Target::Cmd(Cmd::PrintNote));
         assert_eq!(st.section, Section::Notes);
         assert_eq!(st.notes_ui.request_print.as_deref(), Some(week.as_str()));
+        st.notes_ui.request_print = None;
+        // The rows that name the open note are rebuilt when another opens.
+        let week2 = st.notes.create_note("", "Week 2", crate::notes::format::Format::Markdown, "More").unwrap();
+        st.notes.scan();
+        let key = DataKey::of(st);
+        assert!(st.open_note(&week2));
+        assert_ne!(DataKey::of(st), key);
+        assert!(build_items(st, ">print", &[], "").iter().any(|i| i.label.contains("Week 2")));
         activate(st, &Target::Cmd(Cmd::NewTask));
         assert_eq!(st.section, Section::Tasks);
         assert!(st.focus_quick_add);

@@ -327,9 +327,11 @@ nothing here may lose a file, and nothing may leave the folder half-moved.
 **Open file…** (home page, + menu, palette, `Shortcut::OpenFile`), a dropped document, a link in
 such a document, the recent list and Back/Forward all go through `ui::outside::open_path`. A drop,
 the chooser's answer and the recent list set `request_open` (`request_open()`), and `leave` opens
-it once the editor has applied what was typed, like Back/Forward. New note (`request_new_note`)
-waits there too, and everything that makes a note first saves what is open (`saved_before_new`),
-so a document that can't be saved keeps the Notes database unchanged, folders included.
+it once the editor has applied what was typed, like Back/Forward. New note, a new document, a
+template and the daily note (`request_new`, a `NewItem`) wait there too, from the sidebar as well
+as the shortcut: the sidebar acts before the editor draws. Everything that makes a note first
+saves what is open (`saved_before_new`), so a document that can't be saved keeps the Notes
+database unchanged, folders included.
 `outside::place` canonicalizes the path first: a file inside `Notes database` opens as a note, a
 hidden one there (`.history`, `.trash`, dotfiles) or anything else inside the Magnetite folder is
 refused, and only the rest becomes `Place::Outside`. So nothing reaches Magnetite's own files by
@@ -337,26 +339,36 @@ this route, and a `..` or a symlink can't make a note look like an outside file 
 
 * **One open document.** `st.outside: Option<Box<OutsideDoc>>` holds an `OpenNote` (its `rel` is
   the file name, plus `.txt` when the extension has no `Format`, so it is edited as plain text) and
-  the folder its picture links resolve against. Opening a note saves and closes it
-  (`leave_outside`), and opening it saves and closes the note. The editor gets `links: None`, so
+  the folder its picture links resolve against. Opening a note saves it (`flush_outside`) and
+  closes it only once the note is open; opening it saves and closes the note. Return to all notes
+  (`Action::CloseNote`) saves and closes either. The editor gets `links: None`, so
   it never suggests or rewrites note links, and it never writes: dropped pictures are refused with
   a toast, since copying them would mean writing beside the file.
 * **Writing only the file.** `OutsideDoc::save` writes through `storage::temp_file_in` beside the
-  file and renames it over, after copying the permissions (and group, and on macOS extended
-  attributes and ACLs). It writes in place instead (`write_over`: write, `set_len`, sync) when a
-  rename would change what the file is: a hard link, a file owned by another account, a folder
-  that refuses new files, or (on Linux) a file whose extended attributes, its access list among
-  them, can't be copied to the new one (`copy_attributes`). It never makes a folder. `save`
+  file and renames it over, after copying the permissions (and group, extended attributes and
+  access list on macOS and Linux). It writes in place instead (`write_in_place`: write, `set_len`,
+  sync) when a rename would change what the file is: a hard link, a file owned by another account,
+  a folder that refuses new files, or a file whose extended attributes or access list can't be
+  copied to the new one (`copy_attributes`). An in-place write reads what the file held first and
+  writes it back if the write fails part way; only if that fails too is the error `PartlyWritten`
+  (`SaveError::Unfinished`): the doc is `unfinished`, its text is never offered as another app's
+  version, and the next save finishes it without the conflict check. The stamp kept after a save
+  is the written file's own metadata, never a second look at the path. Text over
+  `MAX_EDIT_BYTES` isn't saved (`SaveError::TooLarge`, `too_large`): written, the file couldn't be
+  opened again. It never makes a folder. `save`
   passes the metadata of what it read, and `write_over` refuses (`ChangedMeanwhile`, which
   becomes a conflict) when the file changed since, checking again just before the rename. A write
   by another app in the instant between that last check and the rename is still replaced: no
   system offers a rename that replaces only an unchanged file. A file deleted while open is made again only if
   its folder is still there, with `rename_no_replace` and its old permissions, and the doc says so.
 * **Never writing what can't be written.** A read-only file (permissions, macOS locked flags or
-  `access(W_OK)`) or one that isn't UTF-8 opens `locked`: the editor is read-only, edits are put
-  back with `take_back` and one toast, and saving does nothing. Reads use `O_NONBLOCK`, accept
+  `access(W_OK)`) or one that isn't UTF-8 opens `locked` (`lock_for`; `Encoding` first, since it
+  stays when the file is made writable): the editor is read-only, edits are put back with
+  `take_back` and one toast, and saving does nothing. Reads use `O_NONBLOCK`, accept
   only regular files and stop at `MAX_EDIT_BYTES`, so a FIFO or a huge file can't hang the window.
-  `check_disk` follows permission changes (`refresh_lock`), but never locks unsaved edits.
+  `check_disk` follows permission changes (`refresh_lock`), but never locks unsaved edits, and
+  keeps the latest permissions for a file saved again after it is deleted. Text that reads the
+  same but whose bytes became (or stopped being) UTF-8 counts as changed.
 * **Where the path leads.** `path` and `dir` were resolved when the file opened. Every look and
   every save resolves them again (`moved_away`): if the file or a folder on its way became a link
   to another place (perhaps into the Magnetite folder), `elsewhere` is set and nothing is read or
@@ -366,9 +378,13 @@ this route, and a `..` or a symlink can't make a note look like an outside file 
   unsaved edits it sets `conflict` and nothing is written until the user picks Keep mine, Use
   theirs or Keep both (theirs stays in the file, ours becomes a new note in the Notes database).
   Keep both reads theirs first (`theirs`, then `take_theirs`), so a failed read makes no note.
-  Autosave in `app.rs` skips a doc in conflict.
+  Autosave in `app.rs` skips a doc in conflict, and the save indicator shows Not saved while edits
+  wait for the user (`OutsideDoc::held`). Copy into notes saves first where it can; where it
+  can't, the note keeps the edits. It refuses text a note can't hold and keeps the document open
+  unless the note opened.
 * **Recent list.** `Settings/recent-files.json` (`Storage::recent_files_path`) keeps up to
-  `RECENT_MAX` absolute paths, read the first time the home page shows. Only paths: no text.
+  `RECENT_MAX` absolute paths, read the first time the home page shows. Only paths: no text. A
+  path that isn't valid Unicode is left out (`listable`), so it never stops the list saving.
 * No version history, no link index entry and no backlinks for these documents. Print goes
   through `print::print_outside` with the document's folder as the root for pictures.
 

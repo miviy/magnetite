@@ -606,9 +606,12 @@ impl AppState {
             self.notes_ui.note_opened();
             return true;
         }
-        if !self.save_open_note() || !self.leave_outside() { return false; }
+        // The document from another folder is saved, and closed only once
+        // the note is open: if the note can't be, it stays.
+        if !self.save_open_note() || !self.flush_outside() { return false; }
         match self.notes.open(rel) {
             Ok(n) => {
+                self.outside = None;
                 self.open_note = Some(n);
                 // It shows instead of the graph.
                 self.notes_ui.note_opened();
@@ -656,6 +659,7 @@ impl AppState {
         let Some(doc) = self.outside.as_mut() else { return true };
         let was_waiting = doc.conflict.is_some();
         let was_elsewhere = doc.elsewhere;
+        let was_too_large = doc.too_large;
         let result = doc.save();
         let name = doc.label().to_owned();
         match result {
@@ -673,6 +677,12 @@ impl AppState {
             Err(SaveError::Changed) => {
                 if !was_waiting {
                     self.toast_err(format!("\u{201c}{name}\u{201d} was changed in another app. Choose which version to keep, above the text."));
+                }
+                false
+            }
+            Err(SaveError::TooLarge) => {
+                if !was_too_large {
+                    self.toast_err(format!("\u{201c}{name}\u{201d} wasn\u{2019}t saved: {}. Shorten it to save it.", crate::notes::outside::TOO_LARGE));
                 }
                 false
             }

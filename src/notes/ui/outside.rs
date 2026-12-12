@@ -155,9 +155,14 @@ pub(crate) fn take_dropped(ctx: &egui::Context, st: &mut AppState) {
     ctx.request_repaint();
 }
 
-/// A file Magnetite edits, by its extension.
+/// A file Magnetite edits, by its extension, or a file with none (a
+/// `README`, a `Makefile`), which opens as plain text if it is text.
 fn is_document(path: &Path) -> bool {
-    path.file_name().and_then(|n| n.to_str()).and_then(Format::of).is_some()
+    match path.file_name().and_then(|n| n.to_str()) {
+        Some(name) if Format::of(name).is_some() => true,
+        Some(_) => path.extension().is_none() && path.is_file(),
+        None => false,
+    }
 }
 
 /// Once per pass (from `tick`): the file chosen, and, as often as notes
@@ -504,7 +509,7 @@ fn more_menu(ui: &mut egui::Ui, doc: &OutsideDoc, source: Option<bool>, print_ke
 }
 
 fn notice_needed(st: &AppState) -> bool {
-    st.outside.as_ref().is_some_and(|d| d.elsewhere || d.conflict.is_some() || d.locked.is_some() || d.missing)
+    st.outside.as_ref().is_some_and(|d| d.elsewhere || d.conflict.is_some() || d.unfinished || (d.too_large && d.is_dirty()) || d.locked.is_some() || d.missing)
 }
 
 /// What needs the user: another app's version to choose against, a file
@@ -516,6 +521,11 @@ fn notice(ui: &mut egui::Ui, st: &AppState, pal: &Palette, actions: &mut Vec<Act
         (pal.danger, "Its path leads somewhere else", text.to_owned())
     } else if doc.conflict.is_some() {
         (pal.danger, "Changed in another app", "Another app saved a different version while you were editing here. Nothing is saved until you choose which version to keep.".to_owned())
+    } else if doc.unfinished {
+        let text = "Saving stopped part way, so the file may be incomplete. Your text is still here, and Magnetite keeps trying to save it. To keep a copy now, copy it into your notes.";
+        (pal.danger, "Not saved completely", text.to_owned())
+    } else if doc.too_large && doc.is_dirty() {
+        (pal.warn, "Too large to save", format!("Your changes aren\u{2019}t saved: {}. Shorten it to save it.", file::TOO_LARGE))
     } else if let Some(locked) = doc.locked {
         (pal.muted, "Read-only", format!("{} Copy it into your notes to edit a copy.", locked.reason()))
     } else {
@@ -557,7 +567,12 @@ fn notice(ui: &mut egui::Ui, st: &AppState, pal: &Palette, actions: &mut Vec<Act
                     if ui.button("Keep both").on_hover_text(both).clicked() {
                         actions.push(Action::Outside(Cmd::KeepBoth));
                     }
-                } else if doc.locked.is_some() && ui.button("Copy into notes").clicked() {
+                } else if doc.too_large && doc.is_dirty() && !doc.unfinished {
+                    let tip = "Close it. Changes that weren\u{2019}t saved are dropped; the file isn\u{2019}t touched.";
+                    if ui.button("Close without saving").on_hover_text(tip).clicked() {
+                        actions.push(Action::Outside(Cmd::CloseWithoutSaving));
+                    }
+                } else if (doc.unfinished || doc.locked.is_some()) && ui.button("Copy into notes").clicked() {
                     actions.push(Action::Outside(Cmd::CopyIntoNotes));
                 }
             });
@@ -664,6 +679,10 @@ fn as_note(doc: &OutsideDoc) -> (String, String, String) {
 fn keep_both(st: &mut AppState) {
     let Some(doc) = st.outside.as_mut() else { return };
     let (stem, ext, text) = as_note(doc);
+    if !fits_in_notes(st, &text) {
+        return;
+    }
+    let Some(doc) = st.outside.as_mut() else { return };
     let theirs = match doc.theirs() {
         Ok(theirs) => theirs,
         Err(e) => {
@@ -685,28 +704,57 @@ fn keep_both(st: &mut AppState) {
     }
 }
 
+/// Whether `text` fits in a note (one the Notes database opens); says why
+/// not.
+fn fits_in_notes(st: &mut AppState, text: &str) -> bool {
+    let fits = text.len() as u64 <= crate::notes::store::MAX_EDIT_BYTES;
+    if !fits {
+        st.toast_err("It is larger than 2 MB, the most a note holds, so it wasn\u{2019}t copied into your notes.");
+    }
+    fits
+}
+
 /// A note with the document's text, where new notes go, opened in its
-/// place. The file stays as it is (saved first, so nothing typed is lost).
+/// place. Its edits are saved to the file first, so nothing typed is lost.
+/// Where they can't be (its path leads elsewhere, it is read-only, another
+/// app changed it, the save failed), the note keeps them and the file
+/// stays as it is. The document stays open unless the note opened.
 fn copy_into_notes(st: &mut AppState) {
-    let Some(elsewhere) = st.outside.as_ref().map(|d| d.elsewhere) else { return };
-    // Where the path now leads, nothing is saved: the text goes to the note.
-    if !elsewhere && !st.flush_outside() {
+    let Some(doc) = st.outside.as_ref() else { return };
+    let (stem, ext, text) = as_note(doc);
+    if !fits_in_notes(st, &text) {
         return;
     }
+    let Some(doc) = st.outside.as_ref() else { return };
+    // Saving can't work there: the text goes to the note.
+    let unsavable = doc.elsewhere || doc.locked.is_some() || doc.conflict.is_some();
+    let saved = !unsavable && st.flush_outside();
     let Some(doc) = st.outside.as_mut() else { return };
-    let (stem, ext, text) = as_note(doc);
     let saved_hash = doc.note.saved_hash;
-    if elsewhere {
+    let kept_here = doc.is_dirty();
+    let unfinished = doc.unfinished;
+    if !saved {
         doc.set_aside();
     }
-    match new_file(st, None, NewName::Fixed(&stem), &ext, &text, Caret::Start) {
-        Some(rel) => st.toast_ok(format!("Copied into your notes as \u{201c}{}\u{201d}. The original file is unchanged.", display_name(&rel))),
-        // Not copied: the edits are still unsaved.
-        None => {
-            if let Some(doc) = st.outside.as_mut().filter(|_| elsewhere) {
-                doc.note.saved_hash = saved_hash;
-            }
+    let rel = new_file(st, None, NewName::Fixed(&stem), &ext, &text, Caret::Start);
+    let opened = rel.as_ref().is_some_and(|rel| st.open_note.as_ref().is_some_and(|n| &n.rel == rel));
+    if !opened {
+        // Still open, with its edits unsaved.
+        if let Some(doc) = st.outside.as_mut() {
+            doc.note.saved_hash = saved_hash;
         }
+    }
+    match rel {
+        Some(rel) if opened && unfinished => {
+            st.toast_ok(format!("Copied into your notes as \u{201c}{}\u{201d}, with your changes. The original file may still be incomplete.", display_name(&rel)));
+        }
+        Some(rel) if opened && kept_here && !saved => {
+            st.toast_ok(format!("Copied into your notes as \u{201c}{}\u{201d}, with your changes. The original file wasn\u{2019}t changed.", display_name(&rel)));
+        }
+        Some(rel) if opened => st.toast_ok(format!("Copied into your notes as \u{201c}{}\u{201d}. The original file is unchanged.", display_name(&rel))),
+        Some(rel) => st.toast_err(format!("Copied into your notes as \u{201c}{}\u{201d}, but it couldn\u{2019}t be opened. This document is still open.", display_name(&rel))),
+        // Not copied (new_file said why).
+        None => {}
     }
 }
 
@@ -825,6 +873,21 @@ mod tests {
         // A missing name without an extension means a note, as in notes.
         assert_eq!(file("Gone"), ("Gone.md".into(), false));
         assert_eq!(file("slides.pdf"), ("slides.pdf".into(), true));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn dropped_files_without_an_extension_open_as_documents() {
+        let dir = std::env::temp_dir().join(format!("magnetite-outside-drops-kind-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("Folder")).unwrap();
+        std::fs::write(dir.join("README"), "text").unwrap();
+        assert!(is_document(&dir.join("README")));
+        assert!(is_document(&dir.join("Plan.md")));
+        // Folders, pictures and calendars are left for the rest of the window.
+        assert!(!is_document(&dir.join("Folder")));
+        assert!(!is_document(&dir.join("photo.png")));
+        assert!(!is_document(&dir.join("classes.ics")));
         std::fs::remove_dir_all(dir).unwrap();
     }
 }

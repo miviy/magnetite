@@ -415,7 +415,7 @@ impl MagnetiteApp {
             }
             Action::NewNote => {
                 st.section = Section::Notes;
-                st.notes_ui.request_new_note = true;
+                st.notes_ui.request_new = Some(crate::notes::ui::NewItem::Note(None));
             }
             Action::OpenFile => {
                 st.section = Section::Notes;
@@ -1517,8 +1517,12 @@ fn save_indicator(ui: &mut egui::Ui, st: &AppState) {
     let outside = st.outside.as_ref().filter(|_| st.section == Section::Notes);
     let unsaved = st.store.dirty || st.events.dirty || st.settings_dirty || st.open_note.as_ref().is_some_and(|n| n.last_edit.is_some())
         || st.outside.as_ref().is_some_and(|d| d.is_dirty());
+    // Edits that wait for the user aren't "Saving…".
+    let held = st.outside.as_ref().and_then(|d| d.held());
     let weak = ui.visuals().weak_text_color();
-    let resp = if unsaved {
+    let resp = if held.is_some() {
+        ui.label(RichText::new("Not saved").small().color(theme::palette(ui, &st.settings).warn))
+    } else if unsaved {
         ui.label(RichText::new("Saving\u{2026}").small().color(weak))
     } else {
         let (rect, resp) = ui.allocate_exact_size(egui::vec2(18.0, 24.0), egui::Sense::hover());
@@ -1526,7 +1530,11 @@ fn save_indicator(ui: &mut egui::Ui, st: &AppState) {
         resp
     };
     resp.on_hover_ui(|ui| {
-        ui.label(if unsaved { "Changes are saved automatically" } else { "All changes saved" });
+        ui.label(match held {
+            Some(why) => why,
+            None if unsaved => "Changes are saved automatically",
+            None => "All changes saved",
+        });
         if let Some(note) = note {
             if let Some(m) = note.disk_mtime {
                 ui.label(format!("Note last saved {}", crate::notes::ui::relative_time(m, std::time::SystemTime::now())));
@@ -1535,9 +1543,7 @@ fn save_indicator(ui: &mut egui::Ui, st: &AppState) {
                 ui.weak(path.display().to_string());
             }
         } else if let Some(doc) = outside {
-            if doc.conflict.is_some() {
-                ui.label("Waiting for you to choose a version (above the text)");
-            } else if let Some(m) = doc.note.disk_mtime {
+            if let Some(m) = doc.note.disk_mtime.filter(|_| held.is_none()) {
                 ui.label(format!("File last saved {}", crate::notes::ui::relative_time(m, std::time::SystemTime::now())));
             }
             ui.weak(crate::notes::outside::shown(&doc.path));
