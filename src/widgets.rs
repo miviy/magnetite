@@ -632,14 +632,22 @@ pub fn nav_row(
 /// A row of mutually exclusive choices on one track: `(value, label, tooltip)`,
 /// where an empty tooltip shows none. Returns true when the value changed.
 /// `fill` stretches the segments over the available width.
+/// Width of one segment of [`segmented`] around its label.
+fn segment_width(ui: &egui::Ui, font: &egui::FontId, label: &str) -> f32 {
+    const PAD: f32 = 12.0;
+    ui.painter().layout_no_wrap(label.to_owned(), font.clone(), Color32::PLACEHOLDER).size().x + 2.0 * PAD
+}
+
+/// The width [`segmented`] takes for `labels` without `fill`.
+pub fn segmented_width(ui: &egui::Ui, labels: impl IntoIterator<Item = impl AsRef<str>>) -> f32 {
+    let font = egui::TextStyle::Button.resolve(ui.style());
+    labels.into_iter().map(|l| segment_width(ui, &font, l.as_ref())).sum::<f32>() + 4.0
+}
+
 pub fn segmented<T: Copy + PartialEq>(ui: &mut egui::Ui, value: &mut T, options: &[(T, &str, String)], fill: bool) -> bool {
     let font = egui::TextStyle::Button.resolve(ui.style());
-    let pad = 12.0;
     let h = 26.0;
-    let widths: Vec<f32> = options
-        .iter()
-        .map(|(_, label, _)| ui.painter().layout_no_wrap((*label).to_owned(), font.clone(), Color32::PLACEHOLDER).size().x + 2.0 * pad)
-        .collect();
+    let widths: Vec<f32> = options.iter().map(|(_, label, _)| segment_width(ui, &font, label)).collect();
     let natural: f32 = widths.iter().sum::<f32>() + 4.0;
     let total = if fill { ui.available_width().max(natural) } else { natural };
     let extra = (total - natural) / options.len().max(1) as f32;

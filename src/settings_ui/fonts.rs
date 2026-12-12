@@ -161,7 +161,7 @@ fn font_menu(ui: &mut Ui, area: Area, value: &mut String, files: &[String], can_
     };
     let weak = ui.visuals().weak_text_color();
     egui::ComboBox::from_id_salt(("settings.font", area))
-        .width(super::controls::CONTROL_W)
+        .width(super::controls::control_w(ui))
         .selected_text(shown)
         .show_ui(ui, |ui| {
             for preset in Preset::ALL {

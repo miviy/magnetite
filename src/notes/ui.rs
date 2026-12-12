@@ -2416,6 +2416,12 @@ fn open_daily(st: &mut AppState) {
         // A folder the notebook list leaves out (one holding only pictures) is used as it is,
         // rather than a new "Name 2" each time.
         None if st.notes.abs(&name).is_ok_and(|p| p.is_dir()) => name,
+        // A file by that name: creating "Name 2" would leave the next Daily looking
+        // for "Name" again, so say why instead.
+        None if st.notes.abs(&name).is_ok_and(|p| p.exists()) => {
+            st.toast_err(format!("A file named {name} is in the way of the daily notes notebook. Rename it, or choose another notebook in Settings > Notes."));
+            return;
+        }
         None => match st.notes.create_dir("", &name) {
             Ok(nb) => nb,
             Err(e) => {
@@ -4109,11 +4115,26 @@ mod tests {
         let pics = st.notes.abs("Pics").unwrap();
         std::fs::create_dir_all(&pics).unwrap();
         std::fs::write(pics.join("photo.png"), b"not really a png").unwrap();
+        "Pics".clone_into(&mut st.settings.image_folder);
+        run(&mut st, vec![], 1280.0);
         rescan(&mut st, false);
+        assert!(!st.notes.notebooks().any(|e| e.rel == "Pics"), "the shared image folder is left out of the list");
         "Pics".clone_into(&mut st.settings.daily_notebook);
         run(&mut st, vec![Action::Daily], 1280.0);
         assert_eq!(open_rel(&st), format!("Pics/{}.md", today.format("%Y-%m-%d")));
         assert!(!st.notes.exists("Pics 2") && st.notes.abs("Pics 2").is_ok_and(|p| !p.exists()));
+        st.settings.image_folder = crate::model::DEFAULT_IMAGE_FOLDER.to_owned();
+        // A file with the notebook's name is reported, not worked around with "Name 2".
+        std::fs::write(st.notes.abs("Journal.txt").unwrap(), "a note").unwrap();
+        rescan(&mut st, false);
+        "Journal.txt".clone_into(&mut st.settings.daily_notebook);
+        st.toasts.clear();
+        run(&mut st, vec![Action::Daily], 1280.0);
+        assert!(st.toasts.iter().any(|t| t.text.contains("is in the way")));
+        assert!(st.notes.abs("Journal.txt 2").is_ok_and(|p| !p.exists()));
+        st.toasts.clear();
+        std::fs::remove_file(st.notes.abs("Journal.txt").unwrap()).unwrap();
+        rescan(&mut st, false);
         st.settings.daily_notebook = crate::model::DEFAULT_DAILY_NOTEBOOK.to_owned();
         st.settings.daily_note_tasks = true;
 

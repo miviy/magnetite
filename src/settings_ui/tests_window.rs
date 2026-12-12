@@ -679,3 +679,46 @@ fn browsing_keeps_choices_this_version_does_not_know() {
     window.click_label("Priority");
     assert_eq!(window.st.settings.board_group, "priority");
 }
+
+#[test]
+fn controls_fit_the_window_beside_the_page_list_and_below_the_page_menu() {
+    // Just wide enough for the page list, and Magnetite's narrowest window (page menu).
+    for (tag, width) in [("beside-list", SIDE_NAV_MIN_W + 50.0), ("menu", 560.0)] {
+        let mut window = Window::new(&format!("fit-{tag}"), egui::vec2(width, 640.0));
+        for tab in SettingsTab::all() {
+            window.open_page(tab);
+            controls::CONTROLS.with(|c| c.borrow_mut().clear());
+            window.settle();
+            // egui names a window's area after its title.
+            let area = egui::Id::new(Some(std::borrow::Cow::Borrowed("Settings")));
+            let shown = window.ctx.memory(|m| m.area_rect(area)).expect("Settings is open");
+            assert!(shown.left() >= 0.0 && shown.right() <= width, "{tag}: {tab:?} makes Settings wider than the window: {shown:?}");
+            let drawn = controls::CONTROLS.with(|c| c.borrow().clone());
+            assert!(!drawn.is_empty() || !pages::has_restore(tab), "{tag}: {tab:?} has rows");
+            for (label, control, visible) in drawn {
+                assert!(
+                    control.right() <= visible.right() + 0.5,
+                    "{tag}: {tab:?} cuts off the control of {label:?} ({control:?} in {visible:?})"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn a_page_asked_for_while_searching_shows_that_page() {
+    let mut window = Window::new("asked-page", egui::vec2(1180.0, 760.0));
+    window.click_label("Search settings");
+    window.type_text("reminder");
+    assert!(window.visible("Default reminder"));
+    // Help > Customize shortcuts, say, while the search is open.
+    open_tab(&mut window.st, SettingsTab::Shortcuts);
+    window.settle();
+    window.position("Search and commands");
+    // Also when it is the page already open under the results.
+    window.click_label("Search settings");
+    window.type_text("reminder");
+    open_tab(&mut window.st, SettingsTab::Shortcuts);
+    window.settle();
+    window.position("Search and commands");
+}

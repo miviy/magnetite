@@ -23,6 +23,10 @@ use crate::theme;
 
 /// Width of menus, text fields and sliders, so controls line up.
 pub(super) const CONTROL_W: f32 = 220.0;
+/// The narrowest a control gets in a narrow window.
+const MIN_CONTROL_W: f32 = 100.0;
+/// Space between the label and control columns.
+const GAP: f32 = 12.0;
 /// Height of every row and button.
 pub(super) const ROW_H: f32 = 28.0;
 /// The row a search result asked to show, and when (temp memory).
@@ -52,6 +56,12 @@ impl Jump {
 /// line up in one column on every page.
 pub(super) fn label_column(ui: &Ui) -> f32 {
     (ui.available_width() * 0.48).clamp(120.0, 270.0)
+}
+
+/// Width for a menu, field or slider: [`CONTROL_W`], or what's left of the
+/// row in a window too narrow for it, so nothing is cut off.
+pub(super) fn control_w(ui: &Ui) -> f32 {
+    CONTROL_W.min(ui.available_width()).max(MIN_CONTROL_W)
 }
 
 /// The page's name and what it is for.
@@ -86,7 +96,7 @@ pub(super) fn group_about(ui: &mut Ui, title: &str, about: Option<&str>, rows: i
             .num_columns(2)
             .min_col_width(label_column(ui))
             .min_row_height(ROW_H)
-            .spacing([12.0, 4.0])
+            .spacing([GAP, 4.0])
             .show(ui, rows);
     });
 }
@@ -136,6 +146,8 @@ pub(super) fn row<T: PartialEq>(
         *value = default;
     }
     let control = edit(ui, value).labelled_by(caption.id);
+    #[cfg(test)]
+    CONTROLS.with(|c| c.borrow_mut().push((label.to_owned(), control.rect, ui.clip_rect())));
     mark_found(ui, label, caption.rect.union(control.rect));
     ui.end_row();
     control
@@ -249,8 +261,11 @@ pub(super) fn switch(ui: &mut Ui, on: &mut bool, label: &str) -> Response {
     switch_with_id(ui, id, on, label)
 }
 
+/// Width of a switch.
+pub(super) const SWITCH_W: f32 = 34.0;
+
 fn switch_with_id(ui: &mut Ui, id: egui::Id, on: &mut bool, label: &str) -> Response {
-    let size = egui::vec2(34.0, 20.0);
+    let size = egui::vec2(SWITCH_W, 20.0);
     let (_, rect) = ui.allocate_space(size);
     let mut response = ui.interact(rect, id, egui::Sense::click());
     if response.clicked() {
@@ -283,7 +298,7 @@ fn switch_with_id(ui: &mut Ui, id: egui::Id, on: &mut bool, label: &str) -> Resp
 /// A menu of choices, as wide as the other controls.
 pub(super) fn choice<T: Copy + PartialEq>(ui: &mut Ui, value: &mut T, options: &[T], label: impl Fn(T) -> &'static str) -> Response {
     egui::ComboBox::from_id_salt(ui.next_auto_id())
-        .width(CONTROL_W)
+        .width(control_w(ui))
         .selected_text(label(*value))
         .show_ui(ui, |ui| {
             for &option in options {
@@ -293,8 +308,24 @@ pub(super) fn choice<T: Copy + PartialEq>(ui: &mut Ui, value: &mut T, options: &
         .response
 }
 
-/// Two to four short choices side by side: `(value, label, tooltip)`.
+/// Two to four short choices side by side: `(value, label, tooltip)`. In a
+/// row too narrow for them side by side, the same choices in a menu.
 pub(super) fn segments<T: Copy + PartialEq>(ui: &mut Ui, value: &mut T, options: &[(T, &str, &str)]) -> Response {
+    if crate::widgets::segmented_width(ui, options.iter().map(|o| o.1)) > ui.available_width() {
+        let current = options.iter().find(|o| o.0 == *value).map_or("", |o| o.1);
+        return egui::ComboBox::from_id_salt(ui.next_auto_id())
+            .width(control_w(ui))
+            .selected_text(current)
+            .show_ui(ui, |ui| {
+                for &(option, label, tip) in options {
+                    let response = ui.selectable_value(value, option, label);
+                    if !tip.is_empty() {
+                        response.on_hover_text(tip);
+                    }
+                }
+            })
+            .response;
+    }
     let options: Vec<(T, &str, String)> = options.iter().map(|(v, l, t)| (*v, *l, (*t).to_owned())).collect();
     ui.horizontal(|ui| crate::widgets::segmented(ui, value, &options, false)).response
 }
@@ -309,13 +340,13 @@ pub(super) fn number<T: egui::emath::Numeric>(ui: &mut Ui, value: &mut T, range:
 
 /// A slider with its value beside it, as wide as the other controls.
 pub(super) fn slider<T: egui::emath::Numeric>(ui: &mut Ui, value: &mut T, range: std::ops::RangeInclusive<T>, suffix: &str, step: f64) -> Response {
-    ui.spacing_mut().slider_width = CONTROL_W - 70.0;
+    ui.spacing_mut().slider_width = (control_w(ui) - 70.0).max(40.0);
     ui.add(egui::Slider::new(value, range).clamping(egui::SliderClamping::Edits).step_by(step).suffix(suffix))
 }
 
 /// A one-line text field, as wide as the other controls.
 pub(super) fn text_field(ui: &mut Ui, value: &mut String, hint: &str) -> Response {
-    ui.add(egui::TextEdit::singleline(value).desired_width(CONTROL_W).hint_text(hint))
+    ui.add(egui::TextEdit::singleline(value).desired_width(control_w(ui)).hint_text(hint))
 }
 
 /// A button for an action.
@@ -523,4 +554,6 @@ thread_local! {
     pub(super) static DRAWN: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
     /// Where each switch was drawn, by its label.
     pub(super) static SWITCHES: std::cell::RefCell<Vec<(String, egui::Rect)>> = const { std::cell::RefCell::new(Vec::new()) };
+    /// Each row's control and the visible area it was drawn in, by its label.
+    pub(super) static CONTROLS: std::cell::RefCell<Vec<(String, egui::Rect, egui::Rect)>> = const { std::cell::RefCell::new(Vec::new()) };
 }

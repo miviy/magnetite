@@ -76,8 +76,10 @@ pub(super) fn tasks(ui: &mut Ui, s: &mut Settings, d: &Settings) {
     });
 }
 
-/// The switches for what a task shows under its title, two to a line.
+/// The switches for what a task shows under its title, two to a line (one
+/// in a narrow window).
 fn details(ui: &mut Ui, v: &mut (TaskDetails, bool)) -> egui::Response {
+    const GAP: f32 = 18.0;
     let (d, tags) = v;
     let items: [(&str, &mut bool); 9] = [
         ("Due date", &mut d.due),
@@ -90,9 +92,15 @@ fn details(ui: &mut Ui, v: &mut (TaskDetails, bool)) -> egui::Response {
         ("List", &mut d.list),
         ("Tags", tags),
     ];
-    egui::Grid::new("settings.task_details")
-        .num_columns(2)
-        .spacing([18.0, 6.0])
+    let font = egui::TextStyle::Body.resolve(ui.style());
+    let widest = items
+        .iter()
+        .map(|(label, _)| ui.painter().layout_no_wrap((*label).to_owned(), font.clone(), egui::Color32::PLACEHOLDER).size().x)
+        .fold(0.0, f32::max);
+    let per_line = if ui.available_width() >= 2.0 * (super::controls::SWITCH_W + 6.0 + widest) + GAP { 2 } else { 1 };
+    egui::Grid::new(("settings.task_details", per_line))
+        .num_columns(per_line)
+        .spacing([GAP, 6.0])
         .show(ui, |ui| {
             for (i, (label, on)) in items.into_iter().enumerate() {
                 ui.horizontal(|ui| {
@@ -104,7 +112,7 @@ fn details(ui: &mut Ui, v: &mut (TaskDetails, bool)) -> egui::Response {
                     }
                     response.labelled_by(text.id);
                 });
-                if i % 2 == 1 {
+                if i % per_line == per_line - 1 {
                     ui.end_row();
                 }
             }
@@ -162,7 +170,7 @@ pub(super) fn calendar(ui: &mut Ui, s: &mut Settings, d: &Settings, jump: &mut J
             let mut choices: Vec<Option<u32>> = vec![None];
             choices.extend(crate::events::ALERT_CHOICES.iter().map(|m| Some(*m)));
             egui::ComboBox::from_id_salt("settings.calendar_alert")
-                .width(super::controls::CONTROL_W)
+                .width(super::controls::control_w(ui))
                 .selected_text(crate::events::alert_label(*v))
                 .show_ui(ui, |ui| {
                     for c in choices {
@@ -240,7 +248,7 @@ pub(super) fn notifications(ui: &mut Ui, s: &mut Settings, d: &Settings, jump: &
         let help = "The reminder a new task with a due time gets when made with quick add.";
         row(ui, "Default reminder", Some(help), &mut s.default_reminder_min, d.default_reminder_min, |ui, v| {
             egui::ComboBox::from_id_salt("default_reminder")
-                .width(super::controls::CONTROL_W)
+                .width(super::controls::control_w(ui))
                 .selected_text(reminder_label(*v))
                 .show_ui(ui, |ui| {
                     ui.selectable_value(v, None, "None");

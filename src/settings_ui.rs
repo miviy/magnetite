@@ -74,6 +74,7 @@ pub fn open_focus(st: &mut AppState) {
 /// Open Settings at `tab`.
 pub fn open_tab(st: &mut AppState, tab: SettingsTab) {
     st.settings_tab = tab;
+    st.settings_tab_asked = true;
     st.show_settings = true;
 }
 
@@ -82,7 +83,8 @@ const ARCHIVE_SHOWN: usize = 200;
 /// Choices offered for the default reminder (minutes before a timed due date).
 const REMINDER_CHOICES: [u32; 5] = [5, 10, 15, 30, 60];
 /// Windows narrower than this list the pages in a menu above the page.
-const SIDE_NAV_MIN_W: f32 = 560.0;
+/// Wide enough that, beside the page list, controls keep their full width.
+const SIDE_NAV_MIN_W: f32 = 640.0;
 
 const OPEN_TAB_ID: &str = "tempo.settings.open";
 const ARCHIVE_ID: &str = "tempo.settings.archive";
@@ -153,6 +155,9 @@ pub fn show(ctx: &egui::Context, st: &mut AppState) {
     let mut tab = st.settings_tab;
     let mut recording = st.recording_shortcut.take();
     let mut query = ctx.data(|d| d.get_temp::<String>(temp_id(SEARCH_ID))).unwrap_or_default();
+    if std::mem::take(&mut st.settings_tab_asked) {
+        query.clear();
+    }
     egui::Window::new("Settings")
         .fade_in(false)
         .fade_out(false)
@@ -432,7 +437,7 @@ fn zoom_slider(ui: &mut egui::Ui, zoom: &mut f32) -> egui::Response {
     let id = temp_id(ZOOM_ID);
     let shown = (*zoom * 100.0).round().clamp(20.0, 500.0);
     let mut pct = ui.data(|d| d.get_temp::<f32>(id)).unwrap_or(shown);
-    ui.spacing_mut().slider_width = controls::CONTROL_W - 60.0;
+    ui.spacing_mut().slider_width = (controls::control_w(ui) - 60.0).max(40.0);
     let response = ui.add(egui::Slider::new(&mut pct, 20.0..=500.0)
         .step_by(5.0).fixed_decimals(0).suffix("%").clamping(egui::SliderClamping::Edits));
     if (pct - shown).abs() < 0.01 {
