@@ -4,7 +4,7 @@
 //! `magnetite mcp` speaks MCP over stdio; the client starts it. [`tools`] is
 //! what the assistant can do, [`server`] the protocol, and [`bridge`] makes
 //! sure the window and the server never write the same data at once.
-//! [`access`] is what the user lets assistants do (Settings > MCP).
+//! [`access`] is what the user lets assistants do (Settings > AI assistants).
 
 pub mod access;
 mod manage;

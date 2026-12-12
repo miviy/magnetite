@@ -86,6 +86,25 @@ Keep new UI consistent with these shared pieces instead of styling each view by 
   `settings.tasks_section` / `settings.notes_section` before offering anything from the other
   section (shortcuts, palette results, cross-links); `AppState::validate_section` keeps the window
   on a section that is on.
+* **Settings window** (`settings_ui.rs` and `settings_ui/`). Pages are listed in
+  `pages::NAV` under Personalize, Apps and System; `SettingsTab::label` names them (the
+  `Advanced` variant is "Data & storage", `Mcp` is "AI assistants"). Build every page from
+  `controls`: `group` (a titled card of rows), `row` / `switch_row` (label, "?" help on hover,
+  reset arrow while it differs from the default, one control), `segments` for two or three
+  choices, `choice` for more, `slider` for sizes judged by eye, `number` for counts and
+  durations, and `button` / `primary_button` / `danger_button` for actions. Help text is one or
+  two short sentences. A value that can slow Magnetite or use more memory gets a `row_warning`
+  under its row while it is set that way. Every row's label must be in `pages::INDEX` (with
+  other words people might search for); a test draws each page and compares, so search can't
+  miss a setting. Each page's settings go back to their defaults in `pages::reset`, behind the
+  page's own "Restore defaults…".
+* **New settings** are new fields at the end of `Settings` with a `Default`; the struct is
+  `#[serde(default)]`, so a file without them keeps working. Store choices as string ids
+  parsed with a fallback (`StartSection::from_id`, `GroupBy::from_id`), never as serde enums,
+  so an unknown value can't make `settings.json` unreadable, and read numbers through an
+  accessor that clamps them (`Settings::toast_life`, `notes_rescan`, `daily_notebook`).
+  `Settings::focus_timer` off hides the timer everywhere (top bar, palette, task menus) and
+  stops a running session; `shown_task_details` is what task rows and cards show.
 * **Keyboard shortcuts** (`shortcuts.rs`) are customizable. Each one is a `shortcuts::Action`
   with a stable string id (saved in `settings.shortcuts`, which holds only changes from the
   defaults), a label, a `Scope` and default `Chord`s. Don't match an action's keys with

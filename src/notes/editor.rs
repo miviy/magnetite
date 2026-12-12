@@ -668,7 +668,7 @@ fn format_action(format: Format, action: Action, text: &mut String, selection: R
         Action::Tool(tool) if !format.allows(tool) => selection,
         Action::Tool(tool) => match (format, tool) {
             (_, Tool::Date) => commands::insert_text(text, selection, &crate::model::today().format("%b %-d, %Y").to_string()),
-            (_, Tool::Time) => commands::insert_text(text, selection, &crate::model::now().format("%-I:%M %p").to_string()),
+            (_, Tool::Time) => commands::insert_text(text, selection, &crate::widgets::written_time(crate::model::now().time())),
             (_, Tool::Sort) => lines::sort_lines(text, selection),
             (_, Tool::Comment) => match format.comment() {
                 Some(marks) => lines::toggle_comment(text, selection, marks),

@@ -110,7 +110,7 @@ pub fn apply_tooltips(ctx: &egui::Context, settings: &Settings) {
     }
 }
 
-/// Apply theme, accent, spacing and zoom.
+/// Apply theme, accent, spacing, motion, the clock and zoom.
 pub fn apply(ctx: &egui::Context, settings: &Settings) {
     let pref = match settings.theme {
         ThemeChoice::Dark => egui::ThemePreference::Dark,
@@ -132,8 +132,17 @@ pub fn apply(ctx: &egui::Context, settings: &Settings) {
             style.text_styles.insert(TextStyle::Button, FontId::new(14.0, FontFamily::Proportional));
             style.text_styles.insert(TextStyle::Small, FontId::new(11.5, FontFamily::Proportional));
             style.text_styles.insert(TextStyle::Monospace, FontId::new(13.0, FontFamily::Monospace));
+            // Reduce motion: panels, menus and scrolling change at once.
+            let (animation, scroll) = if settings.reduce_motion {
+                (0.0, egui::style::ScrollAnimation::none())
+            } else {
+                (egui::Style::default().animation_time, egui::style::ScrollAnimation::default())
+            };
+            style.animation_time = animation;
+            style.scroll_animation = scroll;
         });
     }
+    crate::widgets::set_clock_24h(settings.clock_24h);
     if (ctx.zoom_factor() - settings.zoom).abs() > f32::EPSILON {
         ctx.set_zoom_factor(settings.zoom);
     }
@@ -194,12 +203,17 @@ pub struct Palette {
     pub border: Color32,
 }
 
+/// The colour of warnings: something to know before going on.
+pub fn warn(dark: bool) -> Color32 {
+    if dark { Color32::from_rgb(242, 184, 75) } else { Color32::from_rgb(190, 120, 0) }
+}
+
 pub fn palette(ui: &egui::Ui, settings: &Settings) -> Palette {
     let dark = ui.visuals().dark_mode;
     Palette {
         accent: accent(settings),
         danger: if dark { Color32::from_rgb(240, 98, 88) } else { Color32::from_rgb(200, 40, 30) },
-        warn: if dark { Color32::from_rgb(242, 184, 75) } else { Color32::from_rgb(190, 120, 0) },
+        warn: warn(dark),
         ok: if dark { Color32::from_rgb(102, 187, 106) } else { Color32::from_rgb(46, 125, 50) },
         muted: ui.visuals().weak_text_color(),
         card: if dark { Color32::from_rgb(40, 41, 46) } else { Color32::from_rgb(255, 255, 255) },

@@ -11,7 +11,7 @@ use chrono::{Duration, NaiveDate, NaiveDateTime};
 pub use crate::model::Smart;
 use crate::events::EventStore;
 use crate::history::tasks::TaskHistory;
-use crate::model::{self, Id, Priority, Settings, SortBy, Task, TaskStore};
+use crate::model::{self, Id, Priority, Settings, SortBy, StartSection, Task, TaskStore};
 use crate::notes::editor::EditorState;
 use crate::notes::store::{NoteStore, OpenNote};
 use crate::notes::ui::NotesUi;
@@ -39,6 +39,31 @@ impl Section {
     /// The first section that is on (Tasks, then Calendar, then Notes).
     pub fn first_enabled(settings: &Settings) -> Section {
         [Section::Tasks, Section::Calendar, Section::Notes].into_iter().find(|s| s.enabled(settings)).unwrap_or(Section::Tasks)
+    }
+
+    /// The section to show at launch (Settings > General > Open on launch),
+    /// or the first one that is on when that one is off.
+    pub fn at_start(settings: &Settings) -> Section {
+        let wanted = match settings.start_section() {
+            StartSection::Tasks => Section::Tasks,
+            StartSection::Calendar => Section::Calendar,
+            StartSection::Notes => Section::Notes,
+            StartSection::Last => Section::from_id(&settings.last_section).unwrap_or(Section::Tasks),
+        };
+        if wanted.enabled(settings) { wanted } else { Section::first_enabled(settings) }
+    }
+
+    /// The name kept in settings for "where I left off".
+    pub fn id(self) -> &'static str {
+        match self {
+            Section::Tasks => "tasks",
+            Section::Calendar => "calendar",
+            Section::Notes => "notes",
+        }
+    }
+
+    pub fn from_id(id: &str) -> Option<Section> {
+        [Section::Tasks, Section::Calendar, Section::Notes].into_iter().find(|s| s.id() == id)
     }
 }
 
@@ -156,6 +181,8 @@ pub struct AppState {
     pub name_dialog: Option<(NameDialog, String)>,
     pub show_settings: bool,
     pub settings_tab: crate::settings_ui::SettingsTab,
+    /// A page was asked for (`settings_ui::open_tab`): show it rather than search results.
+    pub settings_tab_asked: bool,
     pub show_shortcuts: bool,
     /// Hide sidebar + detail panel (distraction-free writing / focus).
     pub focus_mode: bool,
@@ -244,7 +271,7 @@ impl AppState {
     /// housekeeping (archiving, tidying the task history, toasts): for an
     /// assistant's note operation while the window is closed.
     pub fn from_parts(storage: Storage, settings: Settings, store: TaskStore, events: EventStore, task_history: TaskHistory) -> Self {
-        let first_section = Section::first_enabled(&settings);
+        let first_section = Section::at_start(&settings);
         let keymap = crate::shortcuts::Keymap::new(&settings.shortcuts);
         let mut notes = NoteStore::new(storage.notes_root());
         notes.markdown_in_text = settings.markdown_in_text;
@@ -273,6 +300,7 @@ impl AppState {
             name_dialog: None,
             show_settings: false,
             settings_tab: Default::default(),
+            settings_tab_asked: false,
             show_shortcuts: false,
             focus_mode: false,
             focus_quick_add: false,
@@ -434,6 +462,15 @@ impl AppState {
         }
         if !self.settings.calendar_section {
             self.selected_event = None;
+        }
+    }
+
+    /// Keep the open section in settings while "Open on launch" is "Where
+    /// I left off", so the next launch opens it.
+    pub fn remember_section(&mut self) {
+        if self.settings.start_section() == StartSection::Last && self.settings.last_section != self.section.id() {
+            self.section.id().clone_into(&mut self.settings.last_section);
+            self.settings_dirty = true;
         }
     }
 

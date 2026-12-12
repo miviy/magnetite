@@ -6,7 +6,7 @@
 
 use eframe::egui::{self, Event, Key, RichText, Ui};
 
-use super::preferences::{label_column, reset_arrow};
+use super::controls::{label_column, reset_arrow};
 use super::SettingsTab;
 use crate::icons::{self, Icon};
 use crate::model::Settings;

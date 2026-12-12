@@ -29,7 +29,7 @@ use eframe::egui::{
 };
 
 use crate::icons::{self, Icon};
-use crate::model::{Id, SortBy, Task, TaskStore};
+use crate::model::{Id, SortBy, Task, TaskDetails, TaskStore};
 use crate::shortcuts::Action as Shortcut;
 use crate::state::{AppState, Selection, Smart};
 use crate::theme::{self, Palette};
@@ -1092,7 +1092,7 @@ fn draw_task(
         GroupKey::Day(d) if task.due == Some(d) => Some(d),
         _ => None,
     };
-    let has_meta = has_meta(task, v.show_list_pill, st.settings.show_task_tags, group_day.is_some());
+    let has_meta = has_meta(task, st.settings.shown_task_details(), v.show_list_pill, st.settings.show_task_tags, group_day.is_some());
     let mut title_cy = rect.center().y;
     if ui.is_rect_visible(rect) {
         let pal = &v.pal;
@@ -1258,16 +1258,17 @@ fn draw_rename_field(ui: &mut egui::Ui, st: &mut AppState, ls: &mut ListState, r
     }
 }
 
-fn has_meta(t: &Task, show_list: bool, show_tags: bool, due_in_header: bool) -> bool {
-    show_list
-        || (t.due.is_some() && (!due_in_header || t.due_time.is_some()))
-        || t.recurrence.is_some()
-        || t.reminder.is_some()
-        || !t.subtasks.is_empty()
-        || !t.notes.trim().is_empty()
-        || t.note.is_some()
-        || t.estimate_min.is_some_and(|m| m > 0)
-        || t.pomodoros > 0
+/// Whether the row has a second line: something to show that Settings >
+/// Tasks > Details shown keeps.
+fn has_meta(t: &Task, d: TaskDetails, show_list: bool, show_tags: bool, due_in_header: bool) -> bool {
+    (d.list && show_list)
+        || (d.due && t.due.is_some() && (!due_in_header || t.due_time.is_some()))
+        || (d.repeat && t.recurrence.is_some())
+        || (d.reminder && t.reminder.is_some())
+        || (d.subtasks && !t.subtasks.is_empty())
+        || (d.notes && (!t.notes.trim().is_empty() || t.note.is_some()))
+        || (d.estimate && t.estimate_min.is_some_and(|m| m > 0))
+        || (d.focus && t.pomodoros > 0)
         || (show_tags && !t.tags.is_empty())
 }
 
@@ -1295,6 +1296,7 @@ fn paint_meta(painter: &egui::Painter, st: &AppState, t: &Task, pal: &Palette, m
     const ICON: f32 = 12.0;
     const GAP: f32 = 10.0;
     let font = FontId::proportional(META_SIZE);
+    let d = st.settings.shown_task_details();
     let mut x = m.x0;
     let mut put = |item: MetaItem| -> bool {
         if x >= m.max_x {
@@ -1327,7 +1329,7 @@ fn paint_meta(painter: &egui::Painter, st: &AppState, t: &Task, pal: &Palette, m
         true
     };
 
-    if let Some((label, color)) = widgets::due_label(t, st.now, pal) {
+    if let Some((label, color)) = widgets::due_label(t, st.now, pal).filter(|_| d.due) {
         let label = match (m.group_day, t.due_time) {
             (Some(_), Some(time)) => Some(widgets::friendly_time(time)),
             (Some(_), None) => None,
@@ -1339,12 +1341,14 @@ fn paint_meta(painter: &egui::Painter, st: &AppState, t: &Task, pal: &Palette, m
             }
         }
     }
-    if t.recurrence.is_some() && !put(MetaItem::Icon(Icon::Repeat, None, pal.muted)) {
+    if d.repeat && t.recurrence.is_some() && !put(MetaItem::Icon(Icon::Repeat, None, pal.muted)) {
         return;
     }
-    if let Some(rem) = t.reminder {
+    if let Some(rem) = t.reminder.filter(|_| d.reminder) {
         let mut s = String::new();
-        if rem.date() != st.today && Some(rem.date()) != t.due {
+        // The date is left out only where the row or its day header already says it.
+        let due_date_shown = d.due || m.group_day.is_some();
+        if rem.date() != st.today && (Some(rem.date()) != t.due || !due_date_shown) {
             s.push_str(&widgets::friendly_date(rem.date(), st.today));
             s.push(' ');
         }
@@ -1354,28 +1358,28 @@ fn paint_meta(painter: &egui::Painter, st: &AppState, t: &Task, pal: &Palette, m
             return;
         }
     }
-    if !t.subtasks.is_empty() {
-        let (d, n) = t.subtask_progress();
-        let color = if d == n { pal.ok } else { pal.muted };
-        if !put(MetaItem::Icon(Icon::Checklist, Some(format!("{d}/{n}")), color)) {
+    if d.subtasks && !t.subtasks.is_empty() {
+        let (done, n) = t.subtask_progress();
+        let color = if done == n { pal.ok } else { pal.muted };
+        if !put(MetaItem::Icon(Icon::Checklist, Some(format!("{done}/{n}")), color)) {
             return;
         }
     }
-    if !t.notes.trim().is_empty() && !put(MetaItem::Icon(Icon::Text, None, pal.muted)) {
+    if d.notes && !t.notes.trim().is_empty() && !put(MetaItem::Icon(Icon::Text, None, pal.muted)) {
         return;
     }
-    if t.note.is_some() && !put(MetaItem::Icon(Icon::Link, None, pal.muted)) {
+    if d.notes && t.note.is_some() && !put(MetaItem::Icon(Icon::Link, None, pal.muted)) {
         return;
     }
-    if let Some(min) = t.estimate_min.filter(|m| *m > 0) {
+    if let Some(min) = t.estimate_min.filter(|m| d.estimate && *m > 0) {
         if !put(MetaItem::Icon(Icon::Clock, Some(format_minutes(min)), pal.muted)) {
             return;
         }
     }
-    if t.pomodoros > 0 && !put(MetaItem::Icon(Icon::Timer, Some(t.pomodoros.to_string()), pal.muted)) {
+    if d.focus && t.pomodoros > 0 && !put(MetaItem::Icon(Icon::Timer, Some(t.pomodoros.to_string()), pal.muted)) {
         return;
     }
-    if m.show_list {
+    if d.list && m.show_list {
         if let Some(l) = st.store.list(t.list) {
             if !put(MetaItem::List(theme::rgb(l.color), l.name.clone())) {
                 return;
@@ -1978,6 +1982,24 @@ mod ui_tests {
             self.ctx.memory_mut(|m| m.request_focus(egui::Id::new(id)));
             self.idle(2);
         }
+    }
+
+    #[test]
+    fn details_shown_decide_whether_a_row_has_a_second_line() {
+        let mut store = TaskStore::with_defaults();
+        let id = store.add_task(store.inbox_id(), "Plan");
+        store.task_mut(id).unwrap().estimate_min = Some(30);
+        let t = store.task(id).unwrap();
+        let all = TaskDetails::default();
+        assert!(has_meta(t, all, false, true, false));
+        let no_estimate = TaskDetails { estimate: false, ..all };
+        assert!(!has_meta(t, no_estimate, false, true, false), "nothing else to show: one line");
+        assert!(has_meta(t, no_estimate, true, true, false), "the list where the view doesn't name it");
+        assert!(!has_meta(t, TaskDetails { list: false, ..no_estimate }, true, true, false));
+        store.task_mut(id).unwrap().tags = vec!["home".into()];
+        let t = store.task(id).unwrap();
+        assert!(has_meta(t, no_estimate, false, true, false));
+        assert!(!has_meta(t, no_estimate, false, false, false), "tags have their own switch");
     }
 
     /// A store exercising every row decoration.

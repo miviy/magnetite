@@ -264,7 +264,7 @@ pub fn run_in_app(st: &mut AppState, tool: &str, args: &Value) -> Outcome {
     // checks again; this one also tells the user.
     if let Err(refused) = access::check(&st.settings.mcp, tool, args) {
         if let Refused::Denied(doing) = refused {
-            st.toast(format!("Blocked an assistant from {doing} (Settings > MCP)"));
+            st.toast(format!("Blocked an assistant from {doing} (Settings > AI assistants)"));
         }
         return Err(refused.message());
     }
@@ -858,7 +858,7 @@ mod tests {
         st.notes.create_file("", "Keep", "md", "x").unwrap();
         assert!(call(&mut st, json!({"action": "move", "path": "Keep", "to": "Kept"})).unwrap_err().contains("renaming and moving notes"));
         assert!(call(&mut st, json!({"action": "delete", "path": "Keep"})).unwrap_err().contains("deleting notes"));
-        assert!(st.toasts.iter().any(|t| t.text == "Blocked an assistant from deleting notes (Settings > MCP)"));
+        assert!(st.toasts.iter().any(|t| t.text == "Blocked an assistant from deleting notes (Settings > AI assistants)"));
         assert!(root.join("notes/Keep.md").is_file());
         fs::remove_dir_all(root).unwrap();
     }
