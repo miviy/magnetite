@@ -119,7 +119,7 @@ pub fn task_context_menu(ui: &mut egui::Ui, st: &mut AppState, id: Id) {
         });
     });
     ui.separator();
-    if ui.button("Start focus session").clicked() {
+    if st.settings.focus_timer && ui.button("Start focus session").clicked() {
         crate::pomodoro::start_for_task(st, id);
         ui.close();
     }

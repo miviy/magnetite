@@ -113,9 +113,9 @@ pub fn day_label(day: NaiveDate, today: NaiveDate) -> String {
     }
 }
 
-/// "2:03pm"
+/// "2:03pm", or "14:03" on a 24-hour clock (Settings > General).
 pub fn time_label(at: NaiveDateTime) -> String {
-    at.format("%-I:%M%P").to_string()
+    if crate::widgets::clock_24h() { at.format("%H:%M").to_string() } else { at.format("%-I:%M%P").to_string() }
 }
 
 /// "Today, 2:03pm", "Nov 30, 2:03pm", "Nov 30, 2025, 2:03pm".

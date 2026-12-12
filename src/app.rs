@@ -21,7 +21,6 @@ use crate::customize::{LayoutItem, TaskNav};
 use crate::shortcuts::{Action, Active, Keymap, Scope, MAC};
 use crate::widgets::{self, NavMark};
 
-const TOAST_SECS: f32 = 4.5;
 const TASK_SAVE_DEBOUNCE: Duration = Duration::from_millis(600);
 /// How often a font file that couldn't be used is looked at again.
 const FONT_RECHECK: Duration = Duration::from_secs(3);
@@ -64,7 +63,9 @@ impl SidebarCounts {
 
 pub struct MagnetiteApp {
     st: AppState,
-    applied_theme: Option<(ThemeChoice, [u8; 3], u32)>,
+    /// Theme, accent, zoom (percent), reduce motion and the 24-hour clock
+    /// as last applied to the style.
+    applied_theme: Option<(ThemeChoice, [u8; 3], u32, bool, bool)>,
     applied_tooltips: Option<(bool, u16)>,
     applied_fonts: Option<crate::model::FontSettings>,
     /// Which font files in use could be loaded when the fonts were built,
@@ -142,7 +143,7 @@ impl MagnetiteApp {
         }
         // Copied, but not in the note yet: they go in when the note shows.
         if crate::notes::editor::has_pending_images(&self.st.editor) {
-            return Err("A picture is waiting to go into the open note. Go back to the note, then try again.".into());
+            return Err("A picture is waiting to go into the open note. Go back to the note (for a plain text note, with Markdown in plain text on in Settings), then try again.".into());
         }
         if self.st.updater.busy() {
             return Err("Magnetite is checking for or downloading an update. Try again once it's done.".into());
@@ -156,18 +157,23 @@ impl MagnetiteApp {
         Ok(())
     }
 
-    /// The look the welcome chose, for this folder after all (the change of
-    /// folder it came with didn't happen).
-    pub fn apply_look(&mut self, look: &crate::welcome::Look) {
-        look.apply(&mut self.st.settings);
-        self.st.settings_dirty = true;
+    /// The folder didn't change, and nothing here did: say why. A change
+    /// from the welcome goes back to it, with what was chosen there.
+    pub fn refuse(&mut self, why: String, welcome: Option<Box<crate::welcome::Wizard>>) {
+        match welcome {
+            Some(mut wizard) => {
+                wizard.fail(why);
+                self.st.welcome = Some(wizard);
+            }
+            None => self.st.toast_err(why),
+        }
     }
 
-    /// Back to work after `leave`, when the folder didn't change: say why.
-    pub fn resume(&mut self, ctx: &egui::Context, why: String) {
+    /// Back to work after `leave`, when the folder didn't change (`refuse`).
+    pub fn resume(&mut self, ctx: &egui::Context, why: String, welcome: Option<Box<crate::welcome::Wizard>>) {
         self.applied_mcp = None;
         self.sync_assistants(ctx);
-        self.st.toast_err(why);
+        self.refuse(why, welcome);
     }
 
     /// Take calls from `magnetite mcp` while this window owns the data
@@ -262,7 +268,7 @@ impl MagnetiteApp {
             theme::apply_tooltips(ctx, s);
             self.applied_tooltips = Some(tooltips);
         }
-        let key = (s.theme, s.accent, (s.zoom * 100.0).round() as u32);
+        let key = (s.theme, s.accent, (s.zoom * 100.0).round() as u32, s.reduce_motion, s.clock_24h);
         if self.applied_theme != Some(key) {
             theme::apply(ctx, s);
             self.applied_theme = Some(key);
@@ -529,7 +535,7 @@ impl MagnetiteApp {
         self.was_focused = focused;
 
         // Toast expiry.
-        let life = Duration::from_secs_f32(TOAST_SECS);
+        let life = self.st.settings.toast_life();
         self.st.toasts.retain(|toast| {
             let lifetime = if toast.kind == ToastKind::Error { life * 2 } else { life };
             let remaining = lifetime.saturating_sub(toast.created.elapsed());
@@ -703,11 +709,11 @@ impl MagnetiteApp {
             if ui.button("Hide from sidebar").clicked() {
                 st.settings.task_sidebar = st.settings.task_sidebar.with_shown(item, false);
                 st.settings_dirty = true;
-                st.toast(format!("{} is hidden. Show it again in Settings > Sidebar.", item.label()));
+                st.toast(format!("{} is hidden. Show it again in Settings > Layout.", item.label()));
                 ui.close();
             }
             if ui.button("Customize sidebar\u{2026}").clicked() {
-                crate::settings_ui::open_tab(st, crate::settings_ui::SettingsTab::Sidebar);
+                crate::settings_ui::open_tab(st, crate::settings_ui::SettingsTab::Layout);
                 ui.close();
             }
         });
@@ -719,7 +725,7 @@ impl MagnetiteApp {
         ui.vertical_centered(|ui| {
             ui.label(RichText::new("Nothing is shown here").color(ui.visuals().weak_text_color()));
             if ui.button("Customize sidebar\u{2026}").clicked() {
-                crate::settings_ui::open_tab(st, crate::settings_ui::SettingsTab::Sidebar);
+                crate::settings_ui::open_tab(st, crate::settings_ui::SettingsTab::Layout);
             }
         });
     }
@@ -923,8 +929,9 @@ impl MagnetiteApp {
             }
             let search_w = if compact { 96.0 } else { (ui.available_width() * 0.38).clamp(160.0, 420.0) };
             let search_keys = st.keymap.hint(Action::Search);
-            let search = search_button(ui, search_w, compact, (st.settings.tasks_section, st.settings.notes_section), &search_keys);
-            if search.clicked() {
+            let bar = st.settings.top_bar.clone();
+            let search = bar.search.then(|| search_button(ui, search_w, compact, (st.settings.tasks_section, st.settings.notes_section), &search_keys));
+            if search.as_ref().is_some_and(egui::Response::clicked) {
                 st.palette.toggle();
             }
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -936,21 +943,27 @@ impl MagnetiteApp {
                 if icons::button(ui, Icon::Gear, st.show_settings, &st.keymap.tip("Settings", Action::Settings)).clicked() {
                     st.show_settings = !st.show_settings;
                 }
-                if icons::button(ui, Icon::Keyboard, st.show_shortcuts, &st.keymap.tip("Keyboard shortcuts", Action::Help)).clicked() {
+                if bar.shortcuts && icons::button(ui, Icon::Keyboard, st.show_shortcuts, &st.keymap.tip("Keyboard shortcuts", Action::Help)).clicked() {
                     st.show_shortcuts = !st.show_shortcuts;
                 }
-                icons::separator(ui);
+                if st.settings.focus_timer || bar.save_status {
+                    icons::separator(ui);
+                }
                 ui.spacing_mut().item_spacing.x = 8.0;
-                crate::pomodoro::compact(ui, st);
-                save_indicator(ui, st);
+                if st.settings.focus_timer {
+                    crate::pomodoro::compact(ui, st);
+                }
+                if bar.save_status {
+                    save_indicator(ui, st);
+                }
                 #[cfg(test)]
-                ui.ctx().data_mut(|data| {
+                if let Some(search) = &search {
                     let gap = egui::Rect::from_min_max(
                         search.rect.right_top(),
                         egui::pos2(ui.next_widget_position().x, search.rect.bottom()),
                     );
-                    data.insert_temp(egui::Id::new("top_bar_test_gap"), gap);
-                });
+                    ui.ctx().data_mut(|data| data.insert_temp(egui::Id::new("top_bar_test_gap"), gap));
+                }
             });
         });
     }
@@ -1388,13 +1401,14 @@ impl eframe::App for MagnetiteApp {
         if (z - self.st.settings.zoom).abs() > 0.001 && self.applied_theme.is_some_and(|a| a.2 == (self.st.settings.zoom * 100.0).round() as u32) {
             self.st.settings.zoom = z;
             self.st.settings_dirty = true;
-            self.applied_theme = self.applied_theme.map(|(t, a, _)| (t, a, (z * 100.0).round() as u32));
+            self.applied_theme = self.applied_theme.map(|(t, a, _, m, c)| (t, a, (z * 100.0).round() as u32, m, c));
         }
         self.sync_style(&ctx);
         self.st.sync_keymap();
         crate::settings_ui::capture_shortcut(&ctx, &mut self.st);
         self.handle_shortcuts(&ctx, ui.available_width());
         self.st.validate_section();
+        self.st.remember_section();
         self.st.validate_selection();
         // Before the note under the pointer would take a dropped document.
         crate::notes::ui::take_dropped(&ctx, &mut self.st);

@@ -56,6 +56,15 @@ pub fn lock_data_dir(root: &Path) -> io::Result<File> {
     lock_opened(open_lock(&path)?, &path, root)
 }
 
+/// Whether a window holds the folder at `root`, looked at without making
+/// anything there: no lock file is no window. Not sure counts as held.
+pub fn is_held(root: &Path) -> bool {
+    match File::open(root.join(LOCK_FILE)) {
+        Ok(file) => !matches!(file.try_lock(), Ok(())),
+        Err(e) => e.kind() != io::ErrorKind::NotFound,
+    }
+}
+
 fn open_lock(path: &Path) -> io::Result<File> {
     OpenOptions::new().read(true).write(true).create(true).truncate(false).open(path)
 }
@@ -88,7 +97,7 @@ fn lock_opened(mut file: File, path: &Path, root: &Path) -> io::Result<File> {
 }
 
 /// Whether two files' metadata are of one file.
-fn same_file(a: &fs::Metadata, b: &fs::Metadata) -> bool {
+pub(crate) fn same_file(a: &fs::Metadata, b: &fs::Metadata) -> bool {
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
