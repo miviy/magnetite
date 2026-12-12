@@ -254,8 +254,12 @@ nothing here may lose a file, and nothing may leave the folder half-moved.
   move removes only its own note, and one never replaces the note of another window's move that may
   still need it), and only then does `remove_originals` delete the originals still exactly
   as copied (size, modified time and a hash of the bytes; a link's target). Each file or link is
-  renamed aside first and checked there, so a new version put at its name meanwhile is never the
-  one deleted; anything that changed or appeared (in the old folder's top too) stays and is named.
+  renamed aside first, so a new version put at its name meanwhile is never the one deleted, then
+  checked and deleted there (`remove_if_copied`): on Windows through one handle that no one else
+  may write, rename or delete through meanwhile; elsewhere the bytes are read through an open file
+  and the hidden name must still be that file (device and inode) just before the unlink. What
+  isn't deleted, changed or not, goes back to its name, and anything that changed or appeared
+  (in the old folder's top too) stays and is named.
   Two items for one place, or an item that would land inside a copied link, refuse the copy before
   anything is written. Free space is checked first, and Stop leaves nothing: an empty folder chosen
   as the destination is removed only just before the copy goes in (and comes back if that fails),

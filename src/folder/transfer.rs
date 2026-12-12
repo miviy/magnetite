@@ -504,13 +504,12 @@ fn same_bytes(a: &Path, b: &Path, progress: &Progress) -> io::Result<Option<u64>
     }
 }
 
-/// The hash `same_bytes` gives a file.
-fn hash_file(path: &Path) -> io::Result<u64> {
-    let mut file = File::open(path)?;
+/// The hash `same_bytes` gives the file open as `file`, read from its start.
+fn hash_open(file: &mut File) -> io::Result<u64> {
     let mut buf = vec![0u8; 64 * 1024];
     let mut hasher = std::hash::DefaultHasher::new();
     loop {
-        let n = read_full(&mut file, &mut buf)?;
+        let n = read_full(file, &mut buf)?;
         if n == 0 {
             return Ok(std::hash::Hasher::finish(&hasher));
         }
@@ -669,9 +668,9 @@ fn sweep_stale_copies(parent: &Path, name: &str) {
 /// exactly what was copied, deepest first. Returns what stayed because it
 /// changed or appeared meanwhile.
 ///
-/// A file or link is first taken aside under a hidden name, then checked
-/// there, so what is deleted is exactly what was checked: a new version put
-/// at its name meanwhile (by a sync app, say) is left alone.
+/// A file or link is first taken aside under a hidden name, so a new version
+/// put at its name meanwhile (by a sync app, say) is left alone, then checked
+/// and deleted there (`remove_if_copied`). What isn't deleted goes back.
 pub fn remove_originals(copied: &Copied, progress: &Progress) -> Vec<PathBuf> {
     progress.set_phase(Phase::Removing);
     let mut kept: Vec<PathBuf> = Vec::new();
@@ -691,18 +690,15 @@ pub fn remove_originals(copied: &Copied, progress: &Progress) -> Vec<PathBuf> {
                 _ => Err(io::Error::other("changed")),
             },
             what => match take_aside(&original.path) {
-                Ok(Some(aside)) => {
-                    if still_as_copied(&aside, what) {
-                        match what {
-                            What::Link { .. } => remove_link(&aside),
-                            _ => fs::remove_file(&aside),
-                        }
-                    } else {
-                        let back = put_back(&aside, &original.path);
-                        kept.push(back);
+                Ok(Some(aside)) => match remove_if_copied(&aside, what) {
+                    Ok(true) => Ok(()),
+                    // Changed, or it couldn't be deleted: it goes back, and
+                    // is reported where it is.
+                    Ok(false) | Err(_) => {
+                        kept.push(put_back(&aside, &original.path));
                         continue;
                     }
-                }
+                },
                 Ok(None) => Ok(()),
                 Err(e) => Err(e),
             },
@@ -744,17 +740,90 @@ fn take_aside(path: &Path) -> io::Result<Option<PathBuf>> {
     Err(io::Error::other("too many files set aside"))
 }
 
-/// Whether the entry at `path` is the original as it was copied: a file
-/// with the same size, date and bytes, or a link to the same place.
-fn still_as_copied(path: &Path, what: &What) -> bool {
-    let Ok(meta) = fs::symlink_metadata(path) else { return false };
-    match what {
+/// Delete the entry at `aside` if it is the original as it was copied: a
+/// file with the same size, date and bytes, or a link to the same place.
+/// `Ok(false)`: it isn't, and stays.
+///
+/// Windows: the entry is held open so that nothing else can write, rename
+/// or replace it, checked through that handle and deleted by it, so what is
+/// deleted is exactly what was checked.
+#[cfg(windows)]
+fn remove_if_copied(aside: &Path, what: &What) -> io::Result<bool> {
+    use std::os::windows::fs::OpenOptionsExt;
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::{
+        FileDispositionInfo, SetFileInformationByHandle, DELETE, FILE_DISPOSITION_INFO, FILE_FLAG_BACKUP_SEMANTICS,
+        FILE_FLAG_OPEN_REPARSE_POINT, FILE_GENERIC_READ, FILE_SHARE_READ,
+    };
+    let mut file = fs::OpenOptions::new()
+        .access_mode(FILE_GENERIC_READ | DELETE)
+        .share_mode(FILE_SHARE_READ)
+        // The link itself, not what it points to; a link to a folder too.
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS)
+        .open(aside)?;
+    let meta = file.metadata()?;
+    let same = match what {
         What::File { len, modified, hash: Some(hash) } => {
-            meta.is_file() && meta.len() == *len && meta.modified().ok() == *modified && hash_file(path).ok() == Some(*hash)
+            meta.is_file() && meta.len() == *len && meta.modified().ok() == *modified && hash_open(&mut file)? == *hash
         }
-        What::Link { target } => meta.file_type().is_symlink() && fs::read_link(path).ok().as_ref() == Some(target),
+        // Read by name, but nothing can rename or replace it while it is held.
+        What::Link { target } => meta.file_type().is_symlink() && fs::read_link(aside)? == *target,
         _ => false,
+    };
+    if !same {
+        return Ok(false);
     }
+    let info = FILE_DISPOSITION_INFO { DeleteFile: true };
+    // SAFETY: the handle is open for the call, with DELETE access, and
+    // `info` is the structure the class names, at its size.
+    let set = unsafe {
+        SetFileInformationByHandle(
+            file.as_raw_handle(),
+            FileDispositionInfo,
+            (&raw const info).cast(),
+            std::mem::size_of::<FILE_DISPOSITION_INFO>() as u32,
+        )
+    };
+    if set == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // Deleted as the handle closes.
+    drop(file);
+    Ok(true)
+}
+
+/// Delete the entry at `aside` if it is the original as it was copied: a
+/// file with the same size, date and bytes, or a link to the same place.
+/// `Ok(false)`: it isn't, and stays.
+///
+/// Elsewhere a file can't be deleted through an open handle: the bytes are
+/// read through one, and the name must still be that same file (device and
+/// inode) just before it is deleted. The hidden name is this process's own,
+/// made a moment before, so nothing else has a reason to put a file there.
+#[cfg(not(windows))]
+fn remove_if_copied(aside: &Path, what: &What) -> io::Result<bool> {
+    let before = fs::symlink_metadata(aside)?;
+    let same = match what {
+        What::File { len, modified, hash: Some(hash) } => {
+            // Only a plain file is opened (a pipe put there would block).
+            before.is_file() && {
+                let mut file = File::open(aside)?;
+                let meta = file.metadata()?;
+                storage::same_file(&meta, &before)
+                    && meta.len() == *len
+                    && meta.modified().ok() == *modified
+                    && hash_open(&mut file)? == *hash
+            }
+        }
+        What::Link { target } => before.file_type().is_symlink() && fs::read_link(aside)? == *target,
+        _ => false,
+    };
+    if !same || !storage::same_file(&fs::symlink_metadata(aside)?, &before) {
+        return Ok(false);
+    }
+    // A link too, even one to a folder.
+    fs::remove_file(aside)?;
+    Ok(true)
 }
 
 /// An original that changed goes back to its name; if something new has
@@ -774,11 +843,6 @@ fn put_back(aside: &Path, path: &Path) -> PathBuf {
         }
     }
     aside.to_path_buf()
-}
-
-fn remove_link(path: &Path) -> io::Result<()> {
-    // A link to a folder is removed as a folder on Windows.
-    fs::remove_file(path).or_else(|e| if cfg!(windows) { fs::remove_dir(path) } else { Err(e) })
 }
 
 fn same_drive(a: &Path, b: &Path) -> bool {

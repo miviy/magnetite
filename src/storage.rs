@@ -86,7 +86,7 @@ fn lock_opened(mut file: File, path: &Path, root: &Path) -> io::Result<File> {
 }
 
 /// Whether two files' metadata are of one file.
-fn same_file(a: &fs::Metadata, b: &fs::Metadata) -> bool {
+pub(crate) fn same_file(a: &fs::Metadata, b: &fs::Metadata) -> bool {
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
