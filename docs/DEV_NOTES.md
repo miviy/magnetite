@@ -301,7 +301,11 @@ nothing here may lose a file, and nothing may leave the folder half-moved.
 ## Documents from other folders (`notes/outside.rs`, `notes/ui/outside.rs`)
 
 **Open file…** (home page, + menu, palette, `Shortcut::OpenFile`), a dropped document, a link in
-such a document, the recent list and Back/Forward all go through `ui::outside::open_path`.
+such a document, the recent list and Back/Forward all go through `ui::outside::open_path`. A drop,
+the chooser's answer and the recent list set `request_open` (`request_open()`), and `leave` opens
+it once the editor has applied what was typed, like Back/Forward. New note (`request_new_note`)
+waits there too, and everything that makes a note first saves what is open (`saved_before_new`),
+so a document that can't be saved keeps the Notes database unchanged, folders included.
 `outside::place` canonicalizes the path first: a file inside `Notes database` opens as a note, a
 hidden one there (`.history`, `.trash`, dotfiles) or anything else inside the Magnetite folder is
 refused, and only the rest becomes `Place::Outside`. So nothing reaches Magnetite's own files by
@@ -316,17 +320,28 @@ this route, and a `..` or a symlink can't make a note look like an outside file 
 * **Writing only the file.** `OutsideDoc::save` writes through `storage::temp_file_in` beside the
   file and renames it over, after copying the permissions (and group, and on macOS extended
   attributes and ACLs). It writes in place instead (`write_over`: write, `set_len`, sync) when a
-  rename would change what the file is: a hard link, a file owned by another account, or a folder
-  that refuses new files. It never makes a folder. A file deleted while open is made again only if
+  rename would change what the file is: a hard link, a file owned by another account, a folder
+  that refuses new files, or (on Linux) a file whose extended attributes, its access list among
+  them, can't be copied to the new one (`copy_attributes`). It never makes a folder. `save`
+  passes the metadata of what it read, and `write_over` refuses (`ChangedMeanwhile`, which
+  becomes a conflict) when the file changed since, checking again just before the rename. A write
+  by another app in the instant between that last check and the rename is still replaced: no
+  system offers a rename that replaces only an unchanged file. A file deleted while open is made again only if
   its folder is still there, with `rename_no_replace` and its old permissions, and the doc says so.
 * **Never writing what can't be written.** A read-only file (permissions, macOS locked flags or
   `access(W_OK)`) or one that isn't UTF-8 opens `locked`: the editor is read-only, edits are put
   back with `take_back` and one toast, and saving does nothing. Reads use `O_NONBLOCK`, accept
   only regular files and stop at `MAX_EDIT_BYTES`, so a FIFO or a huge file can't hang the window.
+  `check_disk` follows permission changes (`refresh_lock`), but never locks unsaved edits.
+* **Where the path leads.** `path` and `dir` were resolved when the file opened. Every look and
+  every save resolves them again (`moved_away`): if the file or a folder on its way became a link
+  to another place (perhaps into the Magnetite folder), `elsewhere` is set and nothing is read or
+  written there until it leads back. The page offers Copy into notes and Close without saving.
 * **Other apps.** `check_disk` runs on the Notes rescan cadence (a stamp check, with a full read
   when the window regains focus). Without unsaved edits the doc takes the new text (`Disk::Reloaded`). With
   unsaved edits it sets `conflict` and nothing is written until the user picks Keep mine, Use
   theirs or Keep both (theirs stays in the file, ours becomes a new note in the Notes database).
+  Keep both reads theirs first (`theirs`, then `take_theirs`), so a failed read makes no note.
   Autosave in `app.rs` skips a doc in conflict.
 * **Recent list.** `Settings/recent-files.json` (`Storage::recent_files_path`) keeps up to
   `RECENT_MAX` absolute paths, read the first time the home page shows. Only paths: no text.

@@ -293,7 +293,7 @@ fn read_only_files_open_but_are_never_written() {
     assert!(matches!(doc.save(), Err(SaveError::Locked(Locked::ReadOnly))));
     assert!(matches!(doc.keep_mine(), Err(SaveError::Locked(Locked::ReadOnly))));
     assert_eq!(fs::read_to_string(&file).unwrap(), "fixed");
-    assert_eq!(write_over(&file, b"x").unwrap_err().kind(), io::ErrorKind::PermissionDenied);
+    assert_eq!(write_over(&file, b"x", None).unwrap_err().kind(), io::ErrorKind::PermissionDenied);
     assert_eq!(fs::read_to_string(&file).unwrap(), "fixed");
     fs::set_permissions(&file, fs::Permissions::from_mode(0o644)).unwrap();
     fs::remove_dir_all(dir).unwrap();
@@ -411,4 +411,202 @@ fn folders_are_shown_from_the_home_folder() {
     assert_eq!(shown_folder(Path::new("/srv/a.md"), None), "/srv");
     assert_eq!(shown(Path::new(r"\\?\C:\Users\a.md")), r"C:\Users\a.md");
     assert_eq!(shown(Path::new(r"\\?\UNC\server\share\a.md")), r"\\server\share\a.md");
+}
+
+#[cfg(unix)]
+#[test]
+fn a_file_made_writable_or_read_only_elsewhere_is_followed() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tmp("lock-follows");
+    let file = dir.join("Notes.txt");
+    fs::write(&file, "text").unwrap();
+    fs::set_permissions(&file, fs::Permissions::from_mode(0o444)).unwrap();
+    let mut doc = open(&file);
+    assert_eq!(doc.locked, Some(Locked::ReadOnly));
+    // Made writable in another app: it can be edited, without reopening.
+    fs::set_permissions(&file, fs::Permissions::from_mode(0o644)).unwrap();
+    assert_eq!(doc.check_disk(false), Disk::Same);
+    assert_eq!(doc.locked, None);
+    edit(&mut doc, " more");
+    assert!(!doc.take_back());
+    assert_eq!(doc.save().unwrap(), Saved::Written);
+    assert_eq!(fs::read_to_string(&file).unwrap(), "text more");
+    // Read-only again: edits are taken back from then on.
+    fs::set_permissions(&file, fs::Permissions::from_mode(0o444)).unwrap();
+    doc.check_disk(false);
+    assert_eq!(doc.locked, Some(Locked::ReadOnly));
+    edit(&mut doc, "!");
+    assert!(doc.take_back());
+    assert_eq!(doc.note.text, "text more");
+    // Unsaved edits are never taken back by a lock that came later.
+    fs::set_permissions(&file, fs::Permissions::from_mode(0o644)).unwrap();
+    doc.check_disk(false);
+    edit(&mut doc, "?");
+    fs::set_permissions(&file, fs::Permissions::from_mode(0o444)).unwrap();
+    doc.check_disk(false);
+    assert_eq!(doc.locked, None);
+    assert_eq!(doc.note.text, "text more?");
+    // Text that isn't UTF-8 stays locked whatever its permissions.
+    let latin = dir.join("latin1.txt");
+    fs::write(&latin, b"caf\xe9").unwrap();
+    let mut old = open(&latin);
+    old.check_disk(true);
+    assert_eq!(old.locked, Some(Locked::Encoding));
+    fs::set_permissions(&file, fs::Permissions::from_mode(0o644)).unwrap();
+    fs::remove_dir_all(dir).unwrap();
+}
+
+/// The file, or a folder on its way, replaced with a link to another place
+/// (here a Magnetite settings file): nothing there is read or written.
+#[cfg(unix)]
+#[test]
+fn a_path_that_now_leads_elsewhere_is_neither_read_nor_written() {
+    use std::os::unix::fs::symlink;
+    let base = tmp("swapped");
+    let (private, away) = (base.join("Magnetite/Settings"), base.join("Away"));
+    fs::create_dir_all(&private).unwrap();
+    fs::create_dir_all(base.join("Docs")).unwrap();
+    let settings = private.join("settings.json");
+    fs::write(&settings, "{\"private\":true}").unwrap();
+    let file = base.join("Docs/Plan.md");
+    fs::write(&file, "plan").unwrap();
+    let mut doc = open(&file);
+
+    // The file becomes a link to the settings file.
+    fs::remove_file(&file).unwrap();
+    symlink(&settings, &file).unwrap();
+    assert_eq!(doc.check_disk(true), Disk::Elsewhere(true));
+    assert_eq!(doc.check_disk(true), Disk::Elsewhere(false));
+    assert_eq!(doc.note.text, "plan");
+    edit(&mut doc, " edited");
+    assert!(matches!(doc.save(), Err(SaveError::Elsewhere)));
+    assert!(matches!(doc.keep_mine(), Err(SaveError::Elsewhere)));
+    assert!(doc.theirs().is_err());
+    assert_eq!(fs::read_to_string(&settings).unwrap(), "{\"private\":true}");
+
+    // Its folder becomes a link to a folder that has a file by that name,
+    // and, with the file gone, to the Magnetite folder: still nothing.
+    fs::remove_file(&file).unwrap();
+    fs::rename(base.join("Docs"), base.join("Docs before")).unwrap();
+    fs::create_dir_all(&away).unwrap();
+    fs::write(away.join("Plan.md"), "someone else's plan").unwrap();
+    symlink(&away, base.join("Docs")).unwrap();
+    assert!(matches!(doc.save(), Err(SaveError::Elsewhere)));
+    assert_eq!(fs::read_to_string(away.join("Plan.md")).unwrap(), "someone else's plan");
+    fs::remove_file(base.join("Docs")).unwrap();
+    symlink(&private, base.join("Docs")).unwrap();
+    assert!(matches!(doc.save(), Err(SaveError::Elsewhere)));
+    assert_eq!(names(&private), ["settings.json"]);
+
+    // Back as it was: saving works again, in the folder it was opened in.
+    fs::remove_file(base.join("Docs")).unwrap();
+    fs::rename(base.join("Docs before"), base.join("Docs")).unwrap();
+    assert!(matches!(doc.check_disk(false), Disk::Missing(true)));
+    assert!(!doc.elsewhere);
+    assert_eq!(doc.save().unwrap(), Saved::Recreated);
+    assert_eq!(fs::read_to_string(&file).unwrap(), "plan edited");
+    fs::remove_dir_all(base).unwrap();
+}
+
+#[test]
+fn the_other_version_is_read_before_anything_changes() {
+    let dir = tmp("theirs");
+    let file = dir.join("Plan.txt");
+    fs::write(&file, "start").unwrap();
+    let mut doc = open(&file);
+    edit(&mut doc, " mine");
+    fs::write(&file, "theirs").unwrap();
+    assert!(matches!(doc.save(), Err(SaveError::Changed)));
+    // Gone before the choice: reading it fails and nothing changes.
+    fs::remove_file(&file).unwrap();
+    assert!(doc.theirs().is_err());
+    assert_eq!(doc.note.text, "start mine");
+    assert!(doc.conflict.is_some() && doc.is_dirty());
+    fs::write(&file, "theirs, back").unwrap();
+    let theirs = doc.theirs().unwrap();
+    doc.take_theirs(theirs);
+    assert_eq!(doc.note.text, "theirs, back");
+    assert!(doc.conflict.is_none() && !doc.is_dirty());
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn a_file_changed_after_it_was_read_is_not_written_over() {
+    let dir = tmp("meanwhile");
+    let file = dir.join("Plan.txt");
+    fs::write(&file, "first").unwrap();
+    let seen = fs::metadata(&file).unwrap();
+    fs::write(&file, "another app's longer text").unwrap();
+    let e = write_over(&file, b"mine", Some(&seen)).unwrap_err();
+    assert!(changed_meanwhile(&e));
+    assert!(matches!(SaveError::from(e), SaveError::Changed));
+    assert_eq!(fs::read_to_string(&file).unwrap(), "another app's longer text");
+    assert_eq!(names(&dir), ["Plan.txt"]);
+    // Unchanged since it was read: written.
+    let seen = fs::metadata(&file).unwrap();
+    write_over(&file, b"mine", Some(&seen)).unwrap();
+    assert_eq!(fs::read_to_string(&file).unwrap(), "mine");
+    fs::remove_dir_all(dir).unwrap();
+}
+
+/// Set the extended attribute `name` of `path`; false where the file
+/// system has none.
+#[cfg(target_os = "linux")]
+fn set_xattr(path: &Path, name: &str, value: &[u8]) -> bool {
+    use std::os::unix::ffi::OsStrExt;
+    let (p, n) = (std::ffi::CString::new(path.as_os_str().as_bytes()).unwrap(), std::ffi::CString::new(name).unwrap());
+    // SAFETY: both strings are NUL-terminated and outlive the call; `value`
+    // is valid for its length.
+    unsafe { libc::setxattr(p.as_ptr(), n.as_ptr(), value.as_ptr().cast(), value.len(), 0) == 0 }
+}
+
+#[cfg(target_os = "linux")]
+fn get_xattr(path: &Path, name: &str) -> Option<Vec<u8>> {
+    use std::os::unix::ffi::OsStrExt;
+    let (p, n) = (std::ffi::CString::new(path.as_os_str().as_bytes()).unwrap(), std::ffi::CString::new(name).unwrap());
+    let mut buf = vec![0u8; 256];
+    // SAFETY: as above; `buf` is valid for its length.
+    let len = unsafe { libc::getxattr(p.as_ptr(), n.as_ptr(), buf.as_mut_ptr().cast(), buf.len()) };
+    (len >= 0).then(|| {
+        buf.truncate(len as usize);
+        buf
+    })
+}
+
+/// An access list (one more user may read) and an attribute of the user's
+/// own stay with the file when it is saved.
+#[cfg(target_os = "linux")]
+#[test]
+fn saving_keeps_the_files_access_list_and_attributes() {
+    let dir = tmp("xattr");
+    let file = dir.join("Shared.txt");
+    fs::write(&file, "before").unwrap();
+    // POSIX ACL in the kernel's format: owner rw, user 12345 r, group r,
+    // mask r, others nothing.
+    let mut acl = 2u32.to_le_bytes().to_vec();
+    for (tag, perm, id) in [(0x01u16, 6u16, u32::MAX), (0x02, 4, 12345), (0x04, 4, u32::MAX), (0x10, 4, u32::MAX), (0x20, 0, u32::MAX)] {
+        acl.extend(tag.to_le_bytes());
+        acl.extend(perm.to_le_bytes());
+        acl.extend(id.to_le_bytes());
+    }
+    let has_acl = set_xattr(&file, "system.posix_acl_access", &acl);
+    let has_user = set_xattr(&file, "user.magnetite.test", b"tagged");
+    if !has_acl && !has_user {
+        eprintln!("skipped: this file system keeps no extended attributes");
+        fs::remove_dir_all(dir).unwrap();
+        return;
+    }
+    let acl_before = get_xattr(&file, "system.posix_acl_access");
+    let mut doc = open(&file);
+    edit(&mut doc, ", after");
+    assert_eq!(doc.save().unwrap(), Saved::Written);
+    assert_eq!(fs::read_to_string(&file).unwrap(), "before, after");
+    if has_acl {
+        assert_eq!(get_xattr(&file, "system.posix_acl_access"), acl_before);
+    }
+    if has_user {
+        assert_eq!(get_xattr(&file, "user.magnetite.test").as_deref(), Some(&b"tagged"[..]));
+    }
+    assert_eq!(names(&dir), ["Shared.txt"]);
+    fs::remove_dir_all(dir).unwrap();
 }

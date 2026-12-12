@@ -271,6 +271,9 @@ pub struct NotesUi {
     /// Set by Print while a document from another folder is open: that
     /// document, to print once what was typed before is in it (`leave`).
     pub request_print_outside: Option<PathBuf>,
+    /// A document to open (dropped, chosen, or from the recent list), once
+    /// `leave` has let the editor finish what was typed.
+    pub request_open: Option<PathBuf>,
 }
 
 /// A file chooser asking for an image, and what it is for.
@@ -328,6 +331,7 @@ impl Default for NotesUi {
             trail: trail::Trail::default(),
             opener: outside::Opener::default(),
             request_print_outside: None,
+            request_open: None,
         }
     }
 }
@@ -501,12 +505,19 @@ pub fn central(ui: &mut egui::Ui, st: &mut AppState) {
 /// composition to end, or for queued input that stopped going down.
 const LEAVE_WAIT_FRAMES: u16 = 30;
 
-/// Print, Back, Forward and the graph, once the note page has been drawn:
-/// what was typed before their keys (in the same frame, or waiting behind a
-/// command) is then in the note that is printed, or saved and left.
+/// Print, New note, opening a document, Back, Forward and the graph, once
+/// the note page has been drawn: what was typed before their keys (in the
+/// same frame, or waiting behind a command) is then in the note that is
+/// printed, or saved and left.
 fn leave(ui: &egui::Ui, st: &mut AppState, editing: bool) {
     let nui = &st.notes_ui;
-    if nui.request_nav.is_empty() && !nui.request_graph && nui.request_print.is_none() && nui.request_print_outside.is_none() {
+    if nui.request_nav.is_empty()
+        && !nui.request_graph
+        && !nui.request_new_note
+        && nui.request_open.is_none()
+        && nui.request_print.is_none()
+        && nui.request_print_outside.is_none()
+    {
         return;
     }
     ui.ctx().request_repaint();
@@ -527,9 +538,11 @@ fn leave(ui: &egui::Ui, st: &mut AppState, editing: bool) {
         nui.leave_queued = None;
         if queued > 0 {
             // It stopped: stay rather than lose what was typed.
-            let leaving = !nui.request_nav.is_empty() || nui.request_graph;
+            let leaving = !nui.request_nav.is_empty() || nui.request_graph || nui.request_new_note || nui.request_open.is_some();
             nui.request_nav.clear();
             nui.request_graph = false;
+            nui.request_new_note = false;
+            nui.request_open = None;
             nui.request_print = None;
             nui.request_print_outside = None;
             st.toast_err(if leaving {
@@ -561,6 +574,13 @@ fn leave(ui: &egui::Ui, st: &mut AppState, editing: bool) {
         } else {
             st.toast_err(format!("Didn\u{2019}t print \u{201c}{}\u{201d}: it is no longer open.", crate::notes::outside::file_name(&target)));
         }
+    }
+    if std::mem::take(&mut st.notes_ui.request_new_note) {
+        let format = st.settings.note_kind().note_format();
+        new_document(st, None, format);
+    }
+    if let Some(path) = st.notes_ui.request_open.take() {
+        outside::open_path(st, &path);
     }
     if std::mem::take(&mut st.notes_ui.request_graph) {
         graph::show(st);
@@ -632,11 +652,8 @@ fn tick(ui: &egui::Ui, st: &mut AppState) {
 
     // A print asked for first is of the note open now (`leave` prints once
     // the page is drawn): what would take that note's place waits for it.
+    // (New note waits in `leave` too.)
     let printing = st.notes_ui.request_print.is_some() || st.notes_ui.request_print_outside.is_some();
-    if !printing && std::mem::take(&mut st.notes_ui.request_new_note) {
-        let format = st.settings.note_kind().note_format();
-        new_document(st, None, format);
-    }
     if st.outside.is_some() && std::mem::take(&mut st.notes_ui.request_history) {
         st.toast("Version history is kept for notes in your Notes database. Copy this document into your notes to keep its versions.");
     } else if !printing && std::mem::take(&mut st.notes_ui.request_history) {
@@ -2377,10 +2394,7 @@ fn new_note(st: &mut AppState, folder: Option<&str>, name: NewName, format: Form
 /// [`new_note`] with the file's extension as given: a link to `config.yml`
 /// makes `config.yml`, which the same link then finds again.
 fn new_file(st: &mut AppState, folder: Option<&str>, name: NewName, ext: &str, content: &str, caret: Caret) -> Option<String> {
-    // Save the open note (or document from another folder) first: if that
-    // fails, the editor stays on it and no unused file is created.
-    commit_title(st);
-    if !st.save_open_note() || !st.flush_outside() {
+    if !saved_before_new(st) {
         return None;
     }
     let folder = match folder {
@@ -2448,7 +2462,18 @@ fn in_format(markdown: String, format: Format) -> String {
     if format == Format::Text { plain_text(&markdown) } else { markdown }
 }
 
+/// Save what is open (a note, or a document from another folder) before
+/// anything is made in the Notes database: if it can't be saved, the
+/// editor stays on it and nothing is made, not even a folder.
+fn saved_before_new(st: &mut AppState) -> bool {
+    commit_title(st);
+    st.save_open_note() && st.flush_outside()
+}
+
 fn new_from_template(st: &mut AppState, t: Template) {
+    if !saved_before_new(st) {
+        return;
+    }
     let Some(folder) = target_folder(st) else { return };
     let today = st.today;
     let format = note_template_format(st);
@@ -2459,6 +2484,9 @@ fn new_from_template(st: &mut AppState, t: Template) {
 }
 
 fn open_daily(st: &mut AppState) {
+    if !saved_before_new(st) {
+        return;
+    }
     // Settings > Notes > Daily notes; a name that can't be a notebook is "Daily".
     let name = st.settings.daily_notebook();
     // Notebooks are listed by their composed (NFC) names.
@@ -4324,6 +4352,66 @@ mod tests {
         assert_eq!(find_heading(&items, "missing"), None);
         assert_eq!(find_heading(&items, "!!!"), None);
         assert_eq!(slug(" Hello World "), "hello-world");
+    }
+
+    /// A document from another folder: a link into the Notes database opens
+    /// the note at the heading it names; while the document can't be saved
+    /// (another app's version waits), New note, a template and the daily
+    /// note make nothing, not even a folder.
+    #[test]
+    fn documents_from_other_folders_link_into_notes_and_hold_back_new_ones() {
+        use crate::storage::Storage;
+        let base = std::env::temp_dir().join(format!("magnetite-outside-ui-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let (root, elsewhere) = (base.join("Magnetite"), base.join("Elsewhere"));
+        std::fs::create_dir_all(&elsewhere).unwrap();
+        let mut st = AppState::new(Storage::new(root.clone()));
+        let plan = "# Plan\n\nIntro\n\n## Goals\nLearn\n";
+        st.notes.create_note("", "Plan", Format::Markdown, plan).unwrap();
+        let doc = elsewhere.join("Doc.md");
+        std::fs::write(&doc, "See [goals](../Magnetite/Notes%20database/Plan.md#Goals).\n").unwrap();
+        let ctx = egui::Context::default();
+        ctx.set_fonts(theme::builtin_fonts());
+        let run = |st: &mut AppState, actions: Vec<Action>| {
+            let input = egui::RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(1280.0, 800.0))), focused: true, ..Default::default() };
+            let mut actions = Some(actions);
+            let _ = ctx.run_ui(input, |ui| {
+                egui::CentralPanel::default().show(ui, |ui| {
+                    central(ui, st);
+                    for a in actions.take().unwrap_or_default() {
+                        apply(ui, st, a);
+                    }
+                });
+            });
+        };
+        assert!(outside::open_path(&mut st, &doc));
+        run(&mut st, vec![Action::Link("../Magnetite/Notes%20database/Plan.md#Goals".into())]);
+        assert!(st.outside.is_none());
+        assert_eq!(st.open_note.as_ref().map(|n| n.rel.as_str()), Some("Plan.md"));
+        let (at, _) = editor::selection(&st.editor);
+        assert!(plan.chars().skip(at).collect::<String>().starts_with("## Goals"), "{at}");
+
+        // Another app's version waits for a choice.
+        assert!(outside::open_path(&mut st, &doc));
+        let open = st.outside.as_mut().unwrap();
+        open.note.text.push_str("Mine.");
+        open.note.last_edit = Some(std::time::Instant::now());
+        std::fs::write(&doc, "Theirs.").unwrap();
+        assert!(!st.flush_outside());
+        let names = |dir: &std::path::Path| {
+            let mut names: Vec<String> = std::fs::read_dir(dir).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect();
+            names.sort();
+            names
+        };
+        let before = names(&st.notes.root);
+        st.notes_ui.request_new_note = true;
+        run(&mut st, vec![]);
+        new_from_template(&mut st, Template::Lecture);
+        open_daily(&mut st);
+        assert_eq!(names(&st.notes.root), before);
+        assert!(st.outside.is_some() && st.open_note.is_none());
+        assert_eq!(std::fs::read_to_string(&doc).unwrap(), "Theirs.");
+        std::fs::remove_dir_all(base).unwrap();
     }
 
     #[test]

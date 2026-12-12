@@ -655,6 +655,7 @@ impl AppState {
         use crate::notes::outside::{SaveError, Saved};
         let Some(doc) = self.outside.as_mut() else { return true };
         let was_waiting = doc.conflict.is_some();
+        let was_elsewhere = doc.elsewhere;
         let result = doc.save();
         let name = doc.label().to_owned();
         match result {
@@ -662,6 +663,12 @@ impl AppState {
             Ok(Saved::Recreated) => {
                 self.toast(format!("\u{201c}{name}\u{201d} had been moved or deleted, so it was saved again in its folder"));
                 true
+            }
+            Err(SaveError::Elsewhere) => {
+                if !was_elsewhere {
+                    self.toast_err(format!("\u{201c}{name}\u{201d} now leads to another place, so it wasn\u{2019}t saved. Your text is still open."));
+                }
+                false
             }
             Err(SaveError::Changed) => {
                 if !was_waiting {

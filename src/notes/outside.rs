@@ -146,6 +146,8 @@ pub enum SaveError {
     /// Another app changed the file: the user picks the version to keep.
     Changed,
     Locked(Locked),
+    /// Its path leads somewhere else now (see [`OutsideDoc::elsewhere`]).
+    Elsewhere,
     Io(io::Error),
 }
 
@@ -155,6 +157,7 @@ impl std::fmt::Display for SaveError {
             SaveError::Changed => f.write_str("another app changed it"),
             SaveError::Locked(Locked::ReadOnly) => f.write_str("it is read-only"),
             SaveError::Locked(Locked::Encoding) => f.write_str("it isn\u{2019}t UTF-8 text"),
+            SaveError::Elsewhere => f.write_str(ELSEWHERE),
             SaveError::Io(e) if e.kind() == io::ErrorKind::NotFound => f.write_str("its folder isn\u{2019}t there anymore"),
             SaveError::Io(e) => e.fmt(f),
         }
@@ -163,8 +166,40 @@ impl std::fmt::Display for SaveError {
 
 impl From<io::Error> for SaveError {
     fn from(e: io::Error) -> Self {
-        SaveError::Io(e)
+        if changed_meanwhile(&e) { SaveError::Changed } else { SaveError::Io(e) }
     }
+}
+
+const ELSEWHERE: &str = "its path now leads to another place";
+
+/// Another app wrote the file while it was being saved (between the look
+/// at it and the write): it is a [`SaveError::Changed`].
+#[derive(Debug)]
+struct ChangedMeanwhile;
+
+impl std::fmt::Display for ChangedMeanwhile {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("another app changed it while it was being saved")
+    }
+}
+
+impl std::error::Error for ChangedMeanwhile {}
+
+fn changed_meanwhile(e: &io::Error) -> bool {
+    e.get_ref().is_some_and(|inner| inner.is::<ChangedMeanwhile>())
+}
+
+/// Fails with [`ChangedMeanwhile`] unless the file `now` describes is the
+/// one `seen` described: the same file, size and time.
+fn unchanged_since(now: &fs::Metadata, seen: &fs::Metadata) -> io::Result<()> {
+    #[cfg(unix)]
+    let same_file = {
+        use std::os::unix::fs::MetadataExt;
+        now.dev() == seen.dev() && now.ino() == seen.ino()
+    };
+    #[cfg(not(unix))]
+    let same_file = true;
+    if same_file && stamp(now) == stamp(seen) { Ok(()) } else { Err(io::Error::other(ChangedMeanwhile)) }
 }
 
 /// What a look at the file on disk found.
@@ -180,6 +215,8 @@ pub enum Disk {
     Changed(bool),
     /// Gone from its folder. `true` the first time.
     Missing(bool),
+    /// Its path leads to another place now. `true` the first time.
+    Elsewhere(bool),
 }
 
 /// A document open from outside the Magnetite folder.
@@ -205,6 +242,11 @@ pub struct OutsideDoc {
     pub conflict: Option<u64>,
     /// The file was gone at the last look.
     pub missing: bool,
+    /// At the last look, the path led to another place than the file that
+    /// was opened: the file, or a folder on the way, was replaced with a
+    /// link (perhaps into the Magnetite folder). Nothing is read or written
+    /// there until it leads back.
+    pub elsewhere: bool,
     /// Size and time of the file as last read or written, to notice
     /// changes without reading it.
     stamp: Option<(u64, Option<SystemTime>)>,
@@ -248,6 +290,7 @@ impl OutsideDoc {
             pristine,
             conflict: None,
             missing: false,
+            elsewhere: false,
             stamp: Some(stamp(&meta)),
             permissions: Some(meta.permissions()),
         })
@@ -291,18 +334,45 @@ impl OutsideDoc {
         if self.conflict.is_some() {
             return Err(SaveError::Changed);
         }
+        self.check_place()?;
         match read_file(&self.path) {
-            Ok((bytes, _)) => {
+            Ok((bytes, seen)) => {
                 let ours = bytes.as_deref().is_some_and(|b| std::str::from_utf8(b).is_ok_and(|disk| hash_str(disk) == self.note.saved_hash || disk == self.note.text));
                 if !ours {
                     self.conflict = Some(bytes.as_deref().map_or(0, text_hash));
                     return Err(SaveError::Changed);
                 }
-                self.write(false)
+                self.write(false, Some(&seen))
             }
-            Err(e) if e.kind() == io::ErrorKind::NotFound => self.write(true),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => self.write(true, None),
             Err(e) => Err(e.into()),
         }
+    }
+
+    /// Whether the path still leads to the file that was opened. `path`
+    /// and `dir` were resolved then, so they hold no links: if resolving
+    /// them now gives another path, something on the way was replaced.
+    fn moved_away(&self) -> bool {
+        match fs::canonicalize(&self.path) {
+            Ok(real) => real != self.path,
+            // Gone: only its folder can say (a folder that is gone too is
+            // missing, which never makes anything).
+            Err(_) => fs::canonicalize(&self.dir).is_ok_and(|real| real != self.dir),
+        }
+    }
+
+    /// [`SaveError::Elsewhere`] (and noted) when the path leads to another
+    /// place, so nothing is written there.
+    fn check_place(&mut self) -> Result<(), SaveError> {
+        self.elsewhere = self.moved_away();
+        if self.elsewhere { Err(SaveError::Elsewhere) } else { Ok(()) }
+    }
+
+    /// Keep the text open but stop asking to save it here: it was kept
+    /// somewhere else (copied into a note), or the user chose to drop it.
+    pub fn set_aside(&mut self) {
+        self.note.saved_hash = hash_str(&self.note.text);
+        self.note.last_edit = None;
     }
 
     /// Save this version over whatever the file holds now.
@@ -310,24 +380,41 @@ impl OutsideDoc {
         if let Some(locked) = self.locked {
             return Err(SaveError::Locked(locked));
         }
+        self.check_place()?;
         let gone = matches!(fs::symlink_metadata(&self.path), Err(e) if e.kind() == io::ErrorKind::NotFound);
-        let saved = self.write(gone)?;
+        let saved = self.write(gone, None)?;
         self.conflict = None;
         Ok(saved)
     }
 
     /// Open the file as it is now, dropping the unsaved edits.
     pub fn use_theirs(&mut self) -> io::Result<()> {
-        let (bytes, meta) = read_file(&self.path)?;
-        let bytes = bytes.ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "it is now too large to edit here"))?;
-        self.load(bytes, &meta)
+        let theirs = self.theirs()?;
+        self.take_theirs(theirs);
+        Ok(())
     }
 
-    /// Take `bytes`, just read with `meta`, as the saved text.
-    fn load(&mut self, bytes: Vec<u8>, meta: &fs::Metadata) -> io::Result<()> {
+    /// The file as it is now, read and checked: [`Self::take_theirs`]
+    /// opens it. Reading it changes nothing, so a step in between (keeping
+    /// the open text as a note) can fail and leave all as it was.
+    pub fn theirs(&mut self) -> io::Result<Theirs> {
+        if self.check_place().is_err() {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, ELSEWHERE));
+        }
+        let (bytes, meta) = read_file(&self.path)?;
+        let bytes = bytes.ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "it is now too large to edit here"))?;
         if let Some(reason) = not_text(&bytes) {
             return Err(io::Error::new(io::ErrorKind::InvalidData, format!("it {reason}")));
         }
+        Ok(Theirs { bytes, meta })
+    }
+
+    pub fn take_theirs(&mut self, theirs: Theirs) {
+        self.load(theirs.bytes, &theirs.meta);
+    }
+
+    /// Take `bytes` (text), just read with `meta`, as the saved text.
+    fn load(&mut self, bytes: Vec<u8>, meta: &fs::Metadata) {
         let (text, utf8) = decode(bytes);
         self.locked = if !writable(&self.path, meta) {
             Some(Locked::ReadOnly)
@@ -345,13 +432,40 @@ impl OutsideDoc {
         self.missing = false;
         self.stamp = Some(stamp(meta));
         self.permissions = Some(meta.permissions());
-        Ok(())
+    }
+
+    /// Follow a change of the file's permissions: a file made writable can
+    /// be edited again, and one made read-only stops taking edits (unless
+    /// there are unsaved ones: saving them says why it can't, and Copy into
+    /// notes keeps them). Text that isn't UTF-8 stays locked.
+    fn refresh_lock(&mut self, meta: &fs::Metadata) {
+        if self.locked == Some(Locked::Encoding) {
+            return;
+        }
+        let read_only = !writable(&self.path, meta);
+        match (self.locked, read_only) {
+            (Some(_), false) => {
+                self.locked = None;
+                self.pristine = None;
+            }
+            (None, true) if !self.is_dirty() => {
+                self.locked = Some(Locked::ReadOnly);
+                self.pristine = Some(self.note.text.clone());
+            }
+            _ => {}
+        }
     }
 
     /// Look at the file on disk. `read` compares its text even when its
     /// size and time are unchanged (sync tools can keep a file's time).
     /// Unsaved edits are never replaced.
     pub fn check_disk(&mut self, read: bool) -> Disk {
+        if self.moved_away() {
+            let first = !self.elsewhere;
+            self.elsewhere = true;
+            return Disk::Elsewhere(first);
+        }
+        self.elsewhere = false;
         let meta = match fs::metadata(&self.path) {
             Ok(meta) => meta,
             Err(e) if e.kind() == io::ErrorKind::NotFound => {
@@ -363,6 +477,7 @@ impl OutsideDoc {
             Err(_) => return Disk::Same,
         };
         self.missing = false;
+        self.refresh_lock(&meta);
         if !read && self.stamp == Some(stamp(&meta)) {
             return Disk::Same;
         }
@@ -380,14 +495,27 @@ impl OutsideDoc {
             self.conflict = Some(disk);
             return Disk::Changed(first);
         }
-        if self.load(bytes, &meta).is_ok() { Disk::Reloaded } else { Disk::Same }
+        if not_text(&bytes).is_some() {
+            return Disk::Same;
+        }
+        self.load(bytes, &meta);
+        Disk::Reloaded
     }
 
-    fn write(&mut self, gone: bool) -> Result<Saved, SaveError> {
-        if gone {
-            create_file(&self.path, self.note.text.as_bytes(), self.permissions.as_ref())?;
+    /// Write the text: over the file, which must still be the one `seen`
+    /// describes (when given), or as a new file when it is `gone`.
+    fn write(&mut self, gone: bool, seen: Option<&fs::Metadata>) -> Result<Saved, SaveError> {
+        let written = if gone {
+            create_file(&self.path, self.note.text.as_bytes(), self.permissions.as_ref())
         } else {
-            write_over(&self.path, self.note.text.as_bytes())?;
+            write_over(&self.path, self.note.text.as_bytes(), seen)
+        };
+        if let Err(e) = written {
+            if changed_meanwhile(&e) {
+                let now = read_file(&self.path).ok().and_then(|(bytes, _)| bytes);
+                self.conflict = Some(now.as_deref().map_or(0, text_hash));
+            }
+            return Err(e.into());
         }
         self.note.saved_hash = hash_str(&self.note.text);
         self.note.last_edit = None;
@@ -399,6 +527,12 @@ impl OutsideDoc {
         }
         Ok(if gone { Saved::Recreated } else { Saved::Written })
     }
+}
+
+/// The file as another app left it, read by [`OutsideDoc::theirs`].
+pub struct Theirs {
+    bytes: Vec<u8>,
+    meta: fs::Metadata,
 }
 
 fn stamp(meta: &fs::Metadata) -> (u64, Option<SystemTime>) {
@@ -497,15 +631,27 @@ fn replace_keeps_identity(meta: &fs::Metadata) -> bool {
 
 /// Write `bytes` over the existing file at `path`, which isn't Magnetite's.
 /// No folder is ever made. The new text goes to a temporary file beside it,
-/// which gets the file's permissions (on macOS also its extended attributes,
-/// such as Finder tags, and its access list) and then replaces it in one
-/// rename, so the file is never half-written. A file that replacing would
-/// change ([`replace_keeps_identity`]), or one in a folder that doesn't
-/// take new files, is written in place instead.
-pub fn write_over(path: &Path, bytes: &[u8]) -> io::Result<()> {
+/// which gets the file's permissions (and group, and its extended
+/// attributes, such as Finder tags, and its access list on macOS and
+/// Linux) and then replaces it in one rename, so the file is never
+/// half-written. A file that replacing would change
+/// ([`replace_keeps_identity`]), one whose attributes a new file can't be
+/// given, or one in a folder that doesn't take new files, is written in
+/// place instead.
+///
+/// With `seen`, the file must still be the one it describes (as it was
+/// read before saving), or nothing is written ([`ChangedMeanwhile`]). That
+/// is checked again just before the rename or the write. No system offers
+/// a rename that replaces only an unchanged file, so a write by another
+/// app in the instant between that last check and the rename is still
+/// replaced.
+pub fn write_over(path: &Path, bytes: &[u8], seen: Option<&fs::Metadata>) -> io::Result<()> {
     let meta = fs::metadata(path)?;
     if !meta.is_file() {
         return Err(io::Error::new(io::ErrorKind::InvalidInput, "it isn\u{2019}t a file"));
+    }
+    if let Some(seen) = seen {
+        unchanged_since(&meta, seen)?;
     }
     if !writable(path, &meta) {
         return Err(io::Error::new(io::ErrorKind::PermissionDenied, "it is read-only"));
@@ -513,12 +659,18 @@ pub fn write_over(path: &Path, bytes: &[u8]) -> io::Result<()> {
     if replace_keeps_identity(&meta) {
         let dir = path.parent().ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "it has no folder"))?;
         match temp_file_in(dir) {
-            Ok((tmp, file)) => return replace(path, &meta, &tmp, file, bytes),
+            Ok((tmp, file)) => {
+                if replace(path, &meta, &tmp, file, bytes)? {
+                    return Ok(());
+                }
+                // Its attributes would be lost: write the file itself.
+            }
             // A folder the user can't add files to: write the file itself.
             Err(e) if e.kind() == io::ErrorKind::PermissionDenied => {}
             Err(e) => return Err(e),
         }
     }
+    unchanged_since(&fs::metadata(path)?, &meta)?;
     let mut file = OpenOptions::new().write(true).open(path)?;
     file.write_all(bytes)?;
     // Cut what is left of a longer text only after the new one is written:
@@ -527,7 +679,11 @@ pub fn write_over(path: &Path, bytes: &[u8]) -> io::Result<()> {
     file.sync_all()
 }
 
-fn replace(path: &Path, meta: &fs::Metadata, tmp: &Path, mut file: File, bytes: &[u8]) -> io::Result<()> {
+/// Replace the file at `path` (described by `meta`) with `file`, the new
+/// temporary file at `tmp`, after writing `bytes` to it. `Ok(false)` when
+/// the file's attributes can't be given to the new one: nothing changed
+/// and the temporary file is gone.
+fn replace(path: &Path, meta: &fs::Metadata, tmp: &Path, mut file: File, bytes: &[u8]) -> io::Result<bool> {
     let result = (|| {
         file.write_all(bytes)?;
         file.set_permissions(meta.permissions())?;
@@ -542,11 +698,17 @@ fn replace(path: &Path, meta: &fs::Metadata, tmp: &Path, mut file: File, bytes: 
         }
         #[cfg(target_os = "macos")]
         copy_attributes(path, &file);
+        #[cfg(target_os = "linux")]
+        if !copy_attributes(path, &file) {
+            return Ok(false);
+        }
         file.sync_all()?;
         drop(file);
-        fs::rename(tmp, path)
+        unchanged_since(&fs::metadata(path)?, meta)?;
+        fs::rename(tmp, path)?;
+        Ok(true)
     })();
-    if result.is_err() {
+    if !matches!(result, Ok(true)) {
         let _ = fs::remove_file(tmp);
     }
     result
@@ -563,6 +725,46 @@ fn copy_attributes(from: &Path, to: &File) {
     unsafe {
         libc::fcopyfile(source.as_raw_fd(), to.as_raw_fd(), std::ptr::null_mut(), libc::COPYFILE_XATTR | libc::COPYFILE_ACL);
     }
+}
+
+/// Give `to` the extended attributes of the file at `from`: its access list
+/// (`system.posix_acl_access`) and the rest. Returns false when one can't
+/// be read or given, so the file is written in place instead. A security
+/// label the system won't let the user set is left to the folder's
+/// default, as for any new file there.
+#[cfg(target_os = "linux")]
+fn copy_attributes(from: &Path, to: &File) -> bool {
+    use std::os::fd::AsRawFd;
+    /// Fill a buffer from `call`, asked first for the size it needs.
+    fn read_all(call: impl Fn(*mut libc::c_void, usize) -> libc::ssize_t) -> Option<Vec<u8>> {
+        let size = call(std::ptr::null_mut(), 0);
+        if size < 0 {
+            return None;
+        }
+        let mut buf = vec![0u8; size as usize];
+        let got = call(buf.as_mut_ptr().cast(), buf.len());
+        // A size that changed in between: give up rather than guess.
+        (got >= 0 && got as usize == buf.len()).then_some(buf)
+    }
+    let Ok(source) = File::open(from) else { return false };
+    let (src, dst) = (source.as_raw_fd(), to.as_raw_fd());
+    // SAFETY: `src` is open and the buffer is valid for `len` bytes.
+    let names = match read_all(|buf, len| unsafe { libc::flistxattr(src, buf.cast(), len) }) {
+        Some(names) => names,
+        // A file system without extended attributes has none to keep.
+        None => return io::Error::last_os_error().raw_os_error() == Some(libc::ENOTSUP),
+    };
+    for name in names.split(|&b| b == 0).filter(|n| !n.is_empty()) {
+        let Ok(c_name) = std::ffi::CString::new(name) else { return false };
+        // SAFETY: as above; `c_name` is NUL-terminated and outlives the call.
+        let Some(value) = read_all(|buf, len| unsafe { libc::fgetxattr(src, c_name.as_ptr(), buf, len) }) else { return false };
+        // SAFETY: `dst` is open; `value` is valid for its length.
+        let set = unsafe { libc::fsetxattr(dst, c_name.as_ptr(), value.as_ptr().cast(), value.len(), 0) } == 0;
+        if !set && !name.starts_with(b"security.") {
+            return false;
+        }
+    }
+    true
 }
 
 /// Save a document whose file is gone again where it was, if its folder is

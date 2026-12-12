@@ -1963,11 +1963,17 @@ mod entry_tests {
 
         /// Files dropped onto the window from the file manager, in one frame.
         fn drop_files(&mut self, paths: &[&std::path::Path]) {
+            self.drop_files_with(vec![], paths);
+        }
+
+        /// Files dropped in the same frame as `events`.
+        fn drop_files_with(&mut self, events: Vec<Event>, paths: &[&std::path::Path]) {
             self.time += 0.05;
             let raw = RawInput {
                 screen_rect: Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(1180.0, 790.0))),
                 time: Some(self.time),
                 focused: true,
+                events,
                 dropped_files: paths.iter().map(|p| egui::DroppedFile { path: Some(p.to_path_buf()), ..Default::default() }).collect(),
                 ..Default::default()
             };
@@ -2987,6 +2993,45 @@ mod entry_tests {
         assert!(w.app.st.save_all());
         assert_eq!(std::fs::read(&old).unwrap(), b"caf\xe9\n");
         assert_eq!(names_in(old.parent().unwrap()), ["latin1.txt"]);
+        w.quit();
+        std::fs::remove_dir_all(base).unwrap();
+    }
+
+    /// What was typed just before a document is dropped on the window, or
+    /// New note is pressed, is saved in the document it was typed in (a line
+    /// break queues the rest of the typing for the next frame).
+    #[test]
+    fn typing_just_before_a_drop_or_new_note_stays_in_its_document() {
+        let base = std::env::temp_dir().join(format!("magnetite-outside-typing-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let (root, elsewhere) = (base.join("Magnetite"), base.join("Elsewhere"));
+        std::fs::create_dir_all(&elsewhere).unwrap();
+        let (first, second) = (elsewhere.join("First.txt"), elsewhere.join("Second.txt"));
+        std::fs::write(&first, "").unwrap();
+        std::fs::write(&second, "two").unwrap();
+        let mut w = Window::open(&root);
+        w.frame(vec![]);
+        w.drop_files(&[&first]);
+        w.frame(vec![]);
+        crate::notes::editor::start_writing(&mut w.app.st.editor, 0);
+        w.frame(vec![]);
+        w.drop_files_with(vec![Event::Text("a".into()), press(Key::Enter, Modifiers::NONE), Event::Text("b".into())], &[&second]);
+        for _ in 0..4 {
+            w.frame(vec![]);
+        }
+        assert_eq!(w.app.st.outside.as_ref().map(|d| d.name.as_str()), Some("Second.txt"));
+        assert_eq!(std::fs::read_to_string(&first).unwrap(), "a\nb");
+
+        crate::notes::editor::start_writing(&mut w.app.st.editor, 3);
+        w.frame(vec![]);
+        let new_note = press(Key::N, Modifiers::COMMAND | Modifiers::SHIFT);
+        w.frame(vec![Event::Text("c".into()), press(Key::Enter, Modifiers::NONE), Event::Text("d".into()), new_note]);
+        for _ in 0..4 {
+            w.frame(vec![]);
+        }
+        assert!(w.app.st.outside.is_none() && w.app.st.open_note.is_some());
+        assert_eq!(std::fs::read_to_string(&second).unwrap(), "twoc\nd");
+        assert_eq!(names_in(&elsewhere), ["First.txt", "Second.txt"]);
         w.quit();
         std::fs::remove_dir_all(base).unwrap();
     }

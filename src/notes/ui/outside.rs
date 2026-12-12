@@ -39,6 +39,8 @@ pub(super) enum Cmd {
     Choose,
     Open(PathBuf),
     Close,
+    /// Close, dropping the unsaved edits (when they can't be saved there).
+    CloseWithoutSaving,
     /// After another app changed the file: save this version over it.
     KeepMine,
     /// Load the other app's version, dropping the edits here.
@@ -73,6 +75,9 @@ pub(crate) fn open_path(st: &mut AppState, path: &Path) -> bool {
 
 fn open_outside(st: &mut AppState, path: PathBuf) -> bool {
     if st.outside.as_ref().is_some_and(|d| d.path == path) {
+        // Asked for again: as it is now (its text, if there are no unsaved
+        // edits, and whether it can be changed).
+        check_disk(st, true);
         shown_again(st);
         return true;
     }
@@ -107,6 +112,15 @@ fn shown_again(st: &mut AppState) {
     st.notes_ui.note_opened();
 }
 
+/// Open `path` (see [`open_path`]) once the page is drawn and what was
+/// typed in the open document is in it (`leave` waits for the editor), so
+/// nothing typed just before is lost when the editor turns to it.
+pub(crate) fn request_open(st: &mut AppState, path: PathBuf) {
+    st.notes_ui.request_open = Some(path);
+    // The notes page draws this pass, so the request is carried out.
+    st.section = crate::state::Section::Notes;
+}
+
 /// Ask for a document with the system's file chooser.
 pub(crate) fn choose(ctx: &egui::Context, st: &mut AppState) {
     if st.notes_ui.opener.pick.is_none() {
@@ -134,9 +148,10 @@ pub(crate) fn take_dropped(ctx: &egui::Context, st: &mut AppState) {
         taken
     });
     let Some(first) = documents.first() else { return };
-    if open_path(st, first) && documents.len() > 1 {
-        st.toast(format!("Opened \u{201c}{}\u{201d}. Drop one document at a time.", file::file_name(first)));
+    if documents.len() > 1 {
+        st.toast(format!("Opening \u{201c}{}\u{201d}. Drop one document at a time.", file::file_name(first)));
     }
+    request_open(st, first.clone());
     ctx.request_repaint();
 }
 
@@ -152,9 +167,7 @@ pub(super) fn tick(ctx: &egui::Context, st: &mut AppState, look: bool, read: boo
     if let Some(result) = st.notes_ui.opener.pick.as_ref().and_then(crate::feeds::poll) {
         st.notes_ui.opener.pick = None;
         match result {
-            Some(Ok(Some(path))) => {
-                open_path(st, &path);
-            }
+            Some(Ok(Some(path))) => request_open(st, path),
             Some(Ok(None)) => {}
             Some(Err(e)) => st.toast_err(e),
             None => st.toast_err("The file chooser closed without an answer"),
@@ -171,7 +184,10 @@ fn check_disk(st: &mut AppState, read: bool) {
     let found = doc.check_disk(read);
     let name = doc.label().to_owned();
     match found {
-        Disk::Same | Disk::Changed(false) | Disk::Missing(false) => {}
+        Disk::Same | Disk::Changed(false) | Disk::Missing(false) | Disk::Elsewhere(false) => {}
+        Disk::Elsewhere(true) => {
+            st.toast_err(format!("\u{201c}{name}\u{201d} now leads to another place, so Magnetite stopped reading and saving it. Your text is still open."));
+        }
         Disk::Reloaded => {
             st.editor.on_note_reloaded();
             st.notes_ui.outline.stale = true;
@@ -488,14 +504,17 @@ fn more_menu(ui: &mut egui::Ui, doc: &OutsideDoc, source: Option<bool>, print_ke
 }
 
 fn notice_needed(st: &AppState) -> bool {
-    st.outside.as_ref().is_some_and(|d| d.conflict.is_some() || d.locked.is_some() || d.missing)
+    st.outside.as_ref().is_some_and(|d| d.elsewhere || d.conflict.is_some() || d.locked.is_some() || d.missing)
 }
 
 /// What needs the user: another app's version to choose against, a file
 /// that can't be changed, or one that is gone.
 fn notice(ui: &mut egui::Ui, st: &AppState, pal: &Palette, actions: &mut Vec<Action>) {
     let Some(doc) = st.outside.as_ref() else { return };
-    let (color, title, text) = if doc.conflict.is_some() {
+    let (color, title, text) = if doc.elsewhere {
+        let text = "This file, or a folder on its way, was replaced with a link to another place, so Magnetite stopped reading and saving it. Your text is still here: copy it into your notes to keep it.";
+        (pal.danger, "Its path leads somewhere else", text.to_owned())
+    } else if doc.conflict.is_some() {
         (pal.danger, "Changed in another app", "Another app saved a different version while you were editing here. Nothing is saved until you choose which version to keep.".to_owned())
     } else if let Some(locked) = doc.locked {
         (pal.muted, "Read-only", format!("{} Copy it into your notes to edit a copy.", locked.reason()))
@@ -519,7 +538,15 @@ fn notice(ui: &mut egui::Ui, st: &AppState, pal: &Palette, actions: &mut Vec<Act
             ui.label(text);
             ui.add_space(4.0);
             ui.horizontal(|ui| {
-                if doc.conflict.is_some() {
+                if doc.elsewhere {
+                    if ui.button("Copy into notes").clicked() {
+                        actions.push(Action::Outside(Cmd::CopyIntoNotes));
+                    }
+                    let tip = "Close it. Changes that weren\u{2019}t saved are dropped; the file isn\u{2019}t touched.";
+                    if doc.is_dirty() && ui.button("Close without saving").on_hover_text(tip).clicked() {
+                        actions.push(Action::Outside(Cmd::CloseWithoutSaving));
+                    }
+                } else if doc.conflict.is_some() {
                     if ui.button("Keep mine").on_hover_text("Save your version over the file").clicked() {
                         actions.push(Action::Outside(Cmd::KeepMine));
                     }
@@ -549,10 +576,18 @@ pub(super) fn apply(ui: &egui::Ui, st: &mut AppState, cmd: Cmd) {
                 st.toast_err(format!("\u{201c}{}\u{201d} isn\u{2019}t there anymore, so it was removed from the list", file::file_name(&path)));
                 forget(st, &path);
             } else {
-                open_path(st, &path);
+                request_open(st, path);
             }
         }
         Cmd::Close => {
+            if st.leave_outside() {
+                st.notes_ui.graph.shown = false;
+            }
+        }
+        Cmd::CloseWithoutSaving => {
+            if let Some(doc) = st.outside.as_mut() {
+                doc.set_aside();
+            }
             if st.leave_outside() {
                 st.notes_ui.graph.shown = false;
             }
@@ -624,12 +659,26 @@ fn as_note(doc: &OutsideDoc) -> (String, String, String) {
 
 /// Keep both versions: this one as a new note (where new notes go), the
 /// other app's in the file.
+/// The other app's version is read first: if it can't be, no note is made
+/// and everything stays as it was (so trying again makes one note).
 fn keep_both(st: &mut AppState) {
-    let Some((stem, ext, text)) = st.outside.as_ref().map(|d| as_note(d)) else { return };
+    let Some(doc) = st.outside.as_mut() else { return };
+    let (stem, ext, text) = as_note(doc);
+    let theirs = match doc.theirs() {
+        Ok(theirs) => theirs,
+        Err(e) => {
+            st.toast_err(format!("Could not read the other version: {e}"));
+            return;
+        }
+    };
     let Some(folder) = target_folder(st) else { return };
     match st.notes.create_file(&folder, &format!("{stem} (my version)"), &ext, &text) {
         Ok(rel) => {
-            use_theirs(st);
+            if let Some(doc) = st.outside.as_mut() {
+                doc.take_theirs(theirs);
+            }
+            st.editor.on_note_reloaded();
+            st.notes_ui.outline.stale = true;
             st.toast_ok(format!("Your version is now the note \u{201c}{}\u{201d}", display_name(&rel)));
         }
         Err(e) => st.toast_err(format!("Could not save your version as a note: {e}")),
@@ -639,12 +688,25 @@ fn keep_both(st: &mut AppState) {
 /// A note with the document's text, where new notes go, opened in its
 /// place. The file stays as it is (saved first, so nothing typed is lost).
 fn copy_into_notes(st: &mut AppState) {
-    if !st.flush_outside() {
+    let Some(elsewhere) = st.outside.as_ref().map(|d| d.elsewhere) else { return };
+    // Where the path now leads, nothing is saved: the text goes to the note.
+    if !elsewhere && !st.flush_outside() {
         return;
     }
-    let Some((stem, ext, text)) = st.outside.as_ref().map(|d| as_note(d)) else { return };
-    if let Some(rel) = new_file(st, None, NewName::Fixed(&stem), &ext, &text, Caret::Start) {
-        st.toast_ok(format!("Copied into your notes as \u{201c}{}\u{201d}. The original file is unchanged.", display_name(&rel)));
+    let Some(doc) = st.outside.as_mut() else { return };
+    let (stem, ext, text) = as_note(doc);
+    let saved_hash = doc.note.saved_hash;
+    if elsewhere {
+        doc.set_aside();
+    }
+    match new_file(st, None, NewName::Fixed(&stem), &ext, &text, Caret::Start) {
+        Some(rel) => st.toast_ok(format!("Copied into your notes as \u{201c}{}\u{201d}. The original file is unchanged.", display_name(&rel))),
+        // Not copied: the edits are still unsaved.
+        None => {
+            if let Some(doc) = st.outside.as_mut().filter(|_| elsewhere) {
+                doc.note.saved_hash = saved_hash;
+            }
+        }
     }
 }
 
@@ -676,7 +738,8 @@ pub(super) fn follow_link(ui: &egui::Ui, st: &mut AppState, raw: &str) {
         spawn_helper(st, open_command(&path), "the file");
     } else if open_path(st, &path) {
         if let Some(anchor) = target.anchor.as_deref() {
-            jump_to_heading(st, anchor);
+            // A link into the Notes database opened a note.
+            if st.outside.is_some() { jump_to_heading(st, anchor) } else { jump_to_anchor(st, anchor) }
         }
     }
 }
