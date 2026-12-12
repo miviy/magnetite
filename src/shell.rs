@@ -537,13 +537,13 @@ impl Shell {
         let to = working.request.target.path().to_path_buf();
         let renamed = copied.as_ref().is_some_and(|c| c.renamed);
         let mut old_lock = working.from.as_mut().and_then(|from| from.lock.take());
-        if renamed {
-            // The renamed folder's lock is the old one: let go of it first.
-            old_lock = None;
-        }
+        // The renamed folder's lock is the old one: the new app goes on
+        // holding it, so the folder is never let go of on the way (another
+        // window would take the move's note for out of date).
+        let carried = if renamed { old_lock.take() } else { None };
         // A folder chosen as it was must still be so (not emptied meanwhile).
         let expect = matches!(working.request.action, Action::Use).then(|| working.request.target.clone());
-        match self.open_new(ctx, &to, working.look.as_ref(), working.carry.as_ref(), expect.as_ref()) {
+        match self.open_new(ctx, &to, carried, working.look.as_ref(), working.carry.as_ref(), expect.as_ref()) {
             Ok(mut running) => {
                 end_move(self.config.as_ref(), &working.request);
                 let skipped = copied.as_ref().map_or(0, |c| c.skipped.len());
@@ -601,10 +601,22 @@ impl Shell {
     }
 
     /// Lock and prepare `folder`, give it settings, save it as the location
-    /// and open an app on it. `expect`: what the user confirmed is there.
-    fn open_new(&self, ctx: &egui::Context, folder: &Path, look: Option<&Look>, carry: Option<&Settings>, expect: Option<&Target>) -> Result<Running, String> {
+    /// and open an app on it. `held`: its lock, already held (a folder
+    /// renamed while locked). `expect`: what the user confirmed is there.
+    fn open_new(
+        &self,
+        ctx: &egui::Context,
+        folder: &Path,
+        held: Option<File>,
+        look: Option<&Look>,
+        carry: Option<&Settings>,
+        expect: Option<&Target>,
+    ) -> Result<Running, String> {
         let config = self.config.as_ref().ok_or("Magnetite can't save where its folder is on this computer.")?;
-        let lock = lock_waiting(folder).map_err(|e| lock_message(folder, &e))?;
+        let lock = match held.and_then(|file| storage::keep_lock(file, folder)) {
+            Some(lock) => lock,
+            None => lock_waiting(folder).map_err(|e| lock_message(folder, &e))?,
+        };
         if let Some(target) = expect {
             let now = folder::kind(folder);
             let same = match target {

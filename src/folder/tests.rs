@@ -876,6 +876,11 @@ fn a_move_never_replaces_the_note_of_another_window_s_move() {
     assert_eq!(config.begin_move(&b, &place.join("B2")).unwrap_err().kind(), io::ErrorKind::WouldBlock);
     config.recover_move();
     assert_eq!(read_paths(&note).unwrap(), [a.clone(), a2.clone()], "kept while A's window moves it");
+    // The window opens A2 on the lock it already holds, never letting go
+    // on the way.
+    let held = storage::keep_lock(held, &a2).expect("the renamed folder's lock is the lock there");
+    assert!(storage::is_held(&a2));
+    assert_eq!(config.begin_move(&b, &place.join("B2")).unwrap_err().kind(), io::ErrorKind::WouldBlock);
     // That window is gone: the note is out of date, and B's move goes ahead.
     drop(held);
     config.begin_move(&b, &place.join("B2")).unwrap();

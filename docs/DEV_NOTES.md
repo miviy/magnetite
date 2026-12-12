@@ -254,7 +254,8 @@ nothing here may lose a file, and nothing may leave the folder half-moved.
   one can't be reached; every read, write and removal of it holds `data-folder-moving.lock`, a
   move removes only its own note, and one never replaces the note of another window's move that may
   still need it: a note for a folder that isn't the saved one is out of date only once no window
-  holds that folder or the one it goes to, `storage::is_held`), and only then does `remove_originals` delete the originals still exactly
+  holds that folder or the one it goes to, `storage::is_held`; after a same-drive rename the new
+  app keeps the lock it already held, `storage::keep_lock`, so the folder is never let go of), and only then does `remove_originals` delete the originals still exactly
   as copied (size, modified time and a hash of the bytes; a link's target). Each file or link is
   renamed aside first, so a new version put at its name meanwhile is never the one deleted, then
   checked and deleted there (`remove_if_copied`): on Windows through one handle that no one else

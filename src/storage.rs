@@ -54,6 +54,13 @@ pub fn lock_data_dir(root: &Path) -> io::Result<File> {
     lock_opened(open_lock(&path)?, &path, root)
 }
 
+/// A lock held on a folder that was renamed while held, kept as the lock
+/// of `root` if it is still the lock file there; else let go of.
+pub fn keep_lock(file: File, root: &Path) -> Option<File> {
+    let there = fs::metadata(root.join(LOCK_FILE)).ok()?;
+    same_file(&file.metadata().ok()?, &there).then_some(file)
+}
+
 /// Whether a window holds the folder at `root`, looked at without making
 /// anything there: no lock file is no window. Not sure counts as held.
 pub fn is_held(root: &Path) -> bool {
