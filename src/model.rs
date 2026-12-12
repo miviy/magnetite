@@ -666,6 +666,112 @@ impl Default for McpSettings {
     }
 }
 
+/// The section the window opens in. Saved as its [`StartSection::id`], so a
+/// value this build doesn't know falls back instead of breaking the file.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum StartSection {
+    Tasks,
+    Calendar,
+    Notes,
+    /// Whichever section was open when Magnetite last closed.
+    Last,
+}
+
+impl StartSection {
+    pub const ALL: [StartSection; 4] = [StartSection::Tasks, StartSection::Calendar, StartSection::Notes, StartSection::Last];
+
+    pub fn id(self) -> &'static str {
+        match self {
+            StartSection::Tasks => "tasks",
+            StartSection::Calendar => "calendar",
+            StartSection::Notes => "notes",
+            StartSection::Last => "last",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            StartSection::Tasks => "Tasks",
+            StartSection::Calendar => "Calendar",
+            StartSection::Notes => "Notes",
+            StartSection::Last => "Where I left off",
+        }
+    }
+
+    /// The choice saved as `id`; anything else means Tasks.
+    pub fn from_id(id: &str) -> Self {
+        Self::ALL.into_iter().find(|s| s.id() == id).unwrap_or(StartSection::Tasks)
+    }
+}
+
+/// What the top bar shows besides the sidebar button and Settings. Each part
+/// a saved file doesn't mention is shown.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct TopBar {
+    /// The search field (the command palette still opens with its keys).
+    pub search: bool,
+    /// The keyboard shortcuts button.
+    pub shortcuts: bool,
+    /// The saved check mark and "Saving…" (problems still show as messages).
+    pub save_status: bool,
+}
+
+impl Default for TopBar {
+    fn default() -> Self {
+        Self { search: true, shortcuts: true, save_status: true }
+    }
+}
+
+/// What a task shows under its title, in lists and on board cards. Tags have
+/// their own switch (`Settings::show_task_tags`), which is older. Each part a
+/// saved file doesn't mention is shown.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(default)]
+pub struct TaskDetails {
+    pub due: bool,
+    pub repeat: bool,
+    pub reminder: bool,
+    pub subtasks: bool,
+    /// The task's own notes and the note it links to.
+    pub notes: bool,
+    pub estimate: bool,
+    /// How many focus sessions the task had.
+    pub focus: bool,
+    /// The task's list, where the view doesn't already say it.
+    pub list: bool,
+}
+
+impl Default for TaskDetails {
+    fn default() -> Self {
+        Self { due: true, repeat: true, reminder: true, subtasks: true, notes: true, estimate: true, focus: true, list: true }
+    }
+}
+
+/// How long a message stays in the corner, in seconds.
+pub const TOAST_SECS: std::ops::RangeInclusive<f32> = 2.0..=20.0;
+/// How often Notes looks for changes made in other apps, in seconds.
+pub const NOTES_RESCAN_SECS: std::ops::RangeInclusive<u32> = 2..=120;
+/// Rescans more often than this cost noticeable CPU and disk time with many notes.
+pub const NOTES_RESCAN_QUICK: u32 = 5;
+/// The daily notes notebook when none (or no usable name) is chosen.
+pub const DEFAULT_DAILY_NOTEBOOK: &str = "Daily";
+/// Longest name the daily notes notebook may have.
+pub const DAILY_NOTEBOOK_CHARS: usize = 60;
+
+/// `name` if it can be the daily notes notebook: one folder at the top of
+/// the notes folder, not hidden, not a picture folder, nothing that reads as
+/// a path. Surrounding spaces are dropped.
+pub fn clean_notebook_name(name: &str) -> Option<String> {
+    // The rules every folder name in Notes follows; a name they would have
+    // to change (a slash, a leading dot, a Windows device name) is refused
+    // rather than quietly turned into another folder.
+    let wanted = name.split_whitespace().collect::<Vec<_>>().join(" ");
+    crate::notes::store::sanitize_component(&wanted).filter(|clean| {
+        *clean == wanted && clean.chars().count() <= DAILY_NOTEBOOK_CHARS && !clean.to_ascii_lowercase().ends_with(".assets")
+    })
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
@@ -775,13 +881,51 @@ pub struct Settings {
     /// Keyboard shortcuts that differ from the defaults: action id → key names
     /// (see `shortcuts`). An empty list turns an action's shortcut off.
     pub shortcuts: std::collections::BTreeMap<String, Vec<String>>,
-    /// AI assistant access (Settings > MCP).
+    /// AI assistant access (Settings > AI assistants).
     pub mcp: McpSettings,
     /// Ask GitHub for a new version once per local day while the window is
     /// open (`updates`). Off unless chosen.
     pub check_for_updates: bool,
     /// The day of the last automatic check.
     pub update_checked_on: Option<NaiveDate>,
+
+    // Settings overhaul. A field missing from a saved file takes its default,
+    // and every read goes through a method or a parser that falls back, so a
+    // hand-edited value can't break the window.
+    /// The section the window opens in (a [`StartSection::id`]).
+    pub startup_section: String,
+    /// The section open when the window last changed sections, for
+    /// [`StartSection::Last`] (a [`StartSection::id`] other than "last").
+    pub last_section: String,
+    /// Show times as 15:30 instead of 3:30pm.
+    pub clock_24h: bool,
+    /// No animations: menus, panels and scrolling change at once.
+    pub reduce_motion: bool,
+    /// Seconds a message stays in the corner (errors stay twice as long).
+    pub toast_secs: f32,
+    /// What the top bar shows.
+    pub top_bar: TopBar,
+    /// The focus timer: off hides it everywhere and stops a running session.
+    pub focus_timer: bool,
+    /// Details shown under a task's title.
+    pub task_details: TaskDetails,
+    /// What the board's columns are (a `kanban::GroupBy` id).
+    pub board_group: String,
+    /// Notebook that holds the daily notes, at the top of the notes folder.
+    pub daily_notebook: String,
+    /// A new daily note lists the open tasks due that day.
+    pub daily_note_tasks: bool,
+    /// Seconds between looks at the notes folder for changes made in other apps.
+    pub notes_rescan_secs: u32,
+    /// The running timer counts seconds; off, it shows minutes and the top
+    /// bar redraws once a minute instead of every second.
+    pub pomodoro_show_seconds: bool,
+    /// The running timer shows the name of the task it is for.
+    pub pomodoro_show_task: bool,
+    /// A finished focus session is added to its task's count.
+    pub pomodoro_count_sessions: bool,
+    /// A desktop notification when a focus session or a break ends.
+    pub pomodoro_notify: bool,
 }
 
 impl Settings {
@@ -790,6 +934,34 @@ impl Settings {
         crate::notes::format::Kind::from_id(&self.note_format)
             .filter(|k| crate::notes::format::Kind::NOTES.contains(k))
             .unwrap_or(crate::notes::format::Kind::Markdown)
+    }
+
+    /// What task rows and board cards show (Settings > Tasks > Details
+    /// shown); focus sessions only while the focus timer is on.
+    pub fn shown_task_details(&self) -> TaskDetails {
+        TaskDetails { focus: self.task_details.focus && self.focus_timer, ..self.task_details }
+    }
+
+    pub fn start_section(&self) -> StartSection {
+        StartSection::from_id(&self.startup_section)
+    }
+
+    /// How long an ordinary message stays in the corner.
+    pub fn toast_life(&self) -> std::time::Duration {
+        let secs = if self.toast_secs.is_finite() { self.toast_secs.clamp(*TOAST_SECS.start(), *TOAST_SECS.end()) } else { 4.5 };
+        std::time::Duration::from_secs_f32(secs)
+    }
+
+    /// How often Notes looks for changes made in other apps.
+    pub fn notes_rescan(&self) -> std::time::Duration {
+        let secs = self.notes_rescan_secs.clamp(*NOTES_RESCAN_SECS.start(), *NOTES_RESCAN_SECS.end());
+        std::time::Duration::from_secs(u64::from(secs))
+    }
+
+    /// The daily notes notebook: the chosen name, or "Daily" when it can't
+    /// be a notebook (see [`clean_notebook_name`]).
+    pub fn daily_notebook(&self) -> String {
+        clean_notebook_name(&self.daily_notebook).unwrap_or_else(|| DEFAULT_DAILY_NOTEBOOK.to_owned())
     }
 }
 
@@ -860,6 +1032,22 @@ impl Default for Settings {
             mcp: McpSettings::default(),
             check_for_updates: false,
             update_checked_on: None,
+            startup_section: StartSection::Tasks.id().to_owned(),
+            last_section: StartSection::Tasks.id().to_owned(),
+            clock_24h: false,
+            reduce_motion: false,
+            toast_secs: 4.5,
+            top_bar: TopBar::default(),
+            focus_timer: true,
+            task_details: TaskDetails::default(),
+            board_group: "status".to_owned(),
+            daily_notebook: DEFAULT_DAILY_NOTEBOOK.to_owned(),
+            daily_note_tasks: true,
+            notes_rescan_secs: NOTES_RESCAN_QUICK,
+            pomodoro_show_seconds: true,
+            pomodoro_show_task: true,
+            pomodoro_count_sessions: true,
+            pomodoro_notify: true,
         }
     }
 }
@@ -1476,5 +1664,62 @@ mod tests {
         let back: TaskStore = serde_json::from_str(&json).unwrap();
         assert_eq!(back.tasks, s.tasks);
         assert_eq!(back.lists, s.lists);
+    }
+
+    #[test]
+    fn settings_from_older_versions_get_the_new_defaults() {
+        // A settings file from before the Settings overhaul.
+        let old: Settings = serde_json::from_str(r#"{"theme":"Light","compact_task_rows":true,"notifications":false}"#).unwrap();
+        assert!(old.compact_task_rows && !old.notifications);
+        let d = Settings::default();
+        assert_eq!(old.startup_section, d.startup_section);
+        assert_eq!((old.clock_24h, old.reduce_motion, old.focus_timer), (false, false, true));
+        assert_eq!(old.top_bar, TopBar::default());
+        assert_eq!(old.task_details, TaskDetails::default());
+        assert_eq!(old.board_group, "status");
+        assert_eq!(old.daily_notebook(), "Daily");
+        assert!(old.daily_note_tasks && old.pomodoro_show_seconds && old.pomodoro_show_task);
+        assert!(old.pomodoro_count_sessions && old.pomodoro_notify);
+        // Parts of a group that a file doesn't name are on.
+        let partial: Settings = serde_json::from_str(r#"{"top_bar":{"search":false},"task_details":{"due":false}}"#).unwrap();
+        assert_eq!(partial.top_bar, TopBar { search: false, ..TopBar::default() });
+        assert_eq!(partial.task_details, TaskDetails { due: false, ..TaskDetails::default() });
+        // And the overhaul's settings come back as saved.
+        let mut s = Settings { clock_24h: true, focus_timer: false, ..Settings::default() };
+        s.task_details.estimate = false;
+        "notes".clone_into(&mut s.startup_section);
+        let back: Settings = serde_json::from_str(&serde_json::to_string(&s).unwrap()).unwrap();
+        assert_eq!(back, s);
+    }
+
+    #[test]
+    fn hand_edited_settings_fall_back_to_safe_values() {
+        let s: Settings = serde_json::from_str(
+            r#"{"startup_section":"elsewhere","toast_secs":100000,"notes_rescan_secs":0,"daily_notebook":"../../etc","board_group":"colour"}"#,
+        )
+        .unwrap();
+        assert_eq!(s.start_section(), StartSection::Tasks);
+        assert_eq!(s.toast_life(), std::time::Duration::from_secs(20));
+        assert_eq!(s.notes_rescan(), std::time::Duration::from_secs(2));
+        assert_eq!(s.daily_notebook(), "Daily");
+        let short = Settings { toast_secs: 0.0, notes_rescan_secs: u32::MAX, ..Settings::default() };
+        assert_eq!(short.toast_life(), std::time::Duration::from_secs(2));
+        assert_eq!(short.notes_rescan(), std::time::Duration::from_secs(120));
+        for (name, cleaned) in [
+            ("Journal", Some("Journal")),
+            ("  My   journal ", Some("My journal")),
+            ("", None),
+            ("a/b", None),
+            ("..", None),
+            ("Pictures.assets", None),
+            // A name Windows reserves for a device.
+            ("con", None),
+        ] {
+            assert_eq!(clean_notebook_name(name).as_deref(), cleaned, "{name:?}");
+        }
+        assert!(clean_notebook_name(&"x".repeat(DAILY_NOTEBOOK_CHARS + 1)).is_none());
+        // Focus sessions show on tasks only while the focus timer is on.
+        let off = Settings { focus_timer: false, ..Settings::default() };
+        assert!(!off.shown_task_details().focus && Settings::default().shown_task_details().focus);
     }
 }

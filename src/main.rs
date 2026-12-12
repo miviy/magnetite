@@ -148,7 +148,7 @@ fn assistants_folder(start: folder::Startup) -> Result<std::path::PathBuf, Strin
     match folder::kind(&root) {
         Ok(folder::Kind::Magnetite) => Ok(root),
         Ok(folder::Kind::Missing) => Err(format!(
-            "{shown} doesn't exist. If Magnetite's folder moved, copy the new setup from Settings > MCP into your assistant."
+            "{shown} doesn't exist. If Magnetite's folder moved, copy the new setup from Settings > AI assistants into your assistant."
         )),
         Ok(folder::Kind::Older) => Err(format!("{shown} is from an earlier version of Magnetite. {open_first}")),
         Ok(folder::Kind::Empty) => Err(format!("{shown} isn't set up yet. {open_first}")),

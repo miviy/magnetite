@@ -551,7 +551,7 @@ impl Shell {
                 }
                 // An assistant set up before names the folder Magnetite used then.
                 if running.app.settings().mcp.enabled {
-                    running.app.note("The folder changed: copy the new setup for your AI assistant from Settings > MCP.".to_owned());
+                    running.app.note("The folder changed: copy the new setup for your AI assistant from Settings > AI assistants.".to_owned());
                 }
                 // The old app goes without saving: it saved before the copy.
                 drop(working.from.take());

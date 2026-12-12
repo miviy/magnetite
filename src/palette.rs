@@ -715,7 +715,9 @@ fn commands(st: &AppState) -> Vec<CmdInfo> {
         push(Cmd::Go(s), format!("Go to {}", s.label()).into(), kw, s.icon(), detail, none());
     }
     let focus = &st.pomodoro;
-    if focus.is_active() {
+    if !st.settings.focus_timer {
+        // Turned off in Settings: no focus commands.
+    } else if focus.is_active() {
         if focus.is_paused() {
             push(Cmd::ResumeFocus, "Resume focus timer".into(), "pomodoro continue unpause", "\u{25b6}", none(), none());
         } else {
@@ -1357,7 +1359,7 @@ fn run_command(st: &mut AppState, c: Cmd) {
         Cmd::StopFocus => pomodoro::stop(st),
         Cmd::Settings => st.show_settings = true,
         Cmd::Shortcuts => st.show_shortcuts = true,
-        Cmd::Customize => crate::settings_ui::open_tab(st, crate::settings_ui::SettingsTab::Sidebar),
+        Cmd::Customize => crate::settings_ui::open_tab(st, crate::settings_ui::SettingsTab::Layout),
         Cmd::CustomizeShortcuts => crate::settings_ui::open_tab(st, crate::settings_ui::SettingsTab::Shortcuts),
         Cmd::CheckUpdates => {
             crate::settings_ui::open_tab(st, crate::settings_ui::SettingsTab::Updates);

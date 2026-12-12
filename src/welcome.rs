@@ -1,6 +1,6 @@
 //! The welcome: sets Magnetite up the first time it opens (where its folder
 //! goes, how it looks, which sections it shows) and explains how it works.
-//! It runs again from Settings > Data, and its folder step is also the
+//! It runs again from Settings > Data & storage, and its folder step is also the
 //! dialog there that moves or changes the folder.
 //!
 //! Nothing here changes anything on disk. The welcome hands back a
@@ -347,7 +347,7 @@ impl FolderStep {
         let why = match choice {
             0 => format!("Every file is copied and checked against the original before anything is removed from {current}."),
             1 => format!("Everything is copied and checked. {current} isn't changed, and Magnetite uses the copy."),
-            _ => format!("{current} isn't changed. You can switch back to it from Settings > Data."),
+            _ => format!("{current} isn't changed. You can switch back to it from Settings > Data & storage."),
         };
         ui.add(egui::Label::new(RichText::new(why).small().color(ui.visuals().weak_text_color())).wrap());
     }
@@ -978,10 +978,10 @@ pub fn first_run_screen(ui: &mut egui::Ui, wizard: &mut Wizard) -> Option<Outcom
 }
 
 // ---------------------------------------------------------------------------
-// In the app: the welcome again, and the folder dialog of Settings > Data
+// In the app: the welcome again, and the folder dialog of Settings > Data & storage
 // ---------------------------------------------------------------------------
 
-/// The folder dialog of Settings > Data.
+/// The folder dialog of Settings > Data & storage.
 pub struct FolderDialog {
     step: FolderStep,
     error: Option<String>,
