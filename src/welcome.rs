@@ -433,8 +433,11 @@ pub struct Wizard {
     /// The folder change the last step shows, and the pass that first drew
     /// it (none yet: not on screen). Done carries it out only once it has
     /// been on screen, and only if it is still the same.
-    shown: Option<(Option<Result<Request, String>>, Option<u64>)>,
+    shown: Option<(Choice, Option<u64>)>,
 }
+
+/// The folder change a run makes, if any (`Wizard::request`).
+type Choice = Option<Result<Request, String>>;
 
 struct Again {
     /// The look before, for Cancel.
@@ -500,7 +503,7 @@ impl Wizard {
     /// pass: it goes ahead only with what the last step has drawn in an
     /// earlier pass. Otherwise the step draws the change as it is now, to be
     /// confirmed again.
-    fn finish(&mut self, request: Option<Result<Request, String>>, pass: u64) -> Option<Outcome> {
+    fn finish(&mut self, request: Choice, pass: u64) -> Option<Outcome> {
         match &self.shown {
             Some((shown, Some(drawn))) if *shown == request && *drawn < pass => match request.transpose() {
                 Ok(request) => Some(Outcome::Finish { look: Box::new(Look::of(&self.settings)), request }),
@@ -539,7 +542,7 @@ impl Wizard {
     }
 
     /// The folder request, if this run makes one.
-    fn request(&self) -> Option<Result<Request, String>> {
+    fn request(&self) -> Choice {
         match &self.again {
             Some(again) if !again.change || again.locked.is_some() => None,
             _ => Some(self.folder.request()),
