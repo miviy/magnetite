@@ -2374,10 +2374,10 @@ fn new_note(st: &mut AppState, folder: Option<&str>, name: NewName, format: Form
 /// [`new_note`] with the file's extension as given: a link to `config.yml`
 /// makes `config.yml`, which the same link then finds again.
 fn new_file(st: &mut AppState, folder: Option<&str>, name: NewName, ext: &str, content: &str, caret: Caret) -> Option<String> {
-    // Save the open note first: if that fails, the editor stays on it and no
-    // unused file is created.
+    // Save the open note (or document from another folder) first: if that
+    // fails, the editor stays on it and no unused file is created.
     commit_title(st);
-    if !st.save_open_note() {
+    if !st.save_open_note() || !st.flush_outside() {
         return None;
     }
     let folder = match folder {

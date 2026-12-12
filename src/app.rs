@@ -2891,6 +2891,11 @@ mod entry_tests {
         assert!(!w.app.st.save_all(), "closing would keep the window open");
         w.frame(vec![]);
         assert!(w.shows("Changed in another app"));
+        // New note waits for the choice too, and makes no empty note.
+        w.key(Key::N, Modifiers::COMMAND | Modifiers::SHIFT);
+        w.frame(vec![]);
+        assert!(w.app.st.outside.is_some() && w.app.st.open_note.is_none());
+        assert!(!root.join("Notes database/Notes").exists());
         w.click_text("Keep both");
         assert_eq!(w.app.st.outside.as_ref().unwrap().note.text, "Theirs.\n");
         assert_eq!(std::fs::read_to_string(&report).unwrap(), "Theirs.\n");

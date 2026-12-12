@@ -669,9 +669,7 @@ pub(super) fn follow_link(ui: &egui::Ui, st: &mut AppState, raw: &str) {
         }
         return;
     }
-    let attachment = crate::notes::links::is_file_link(&target.path);
-    let name = if attachment { target.path.clone() } else { crate::notes::links::with_md(&target.path) };
-    let path = if target.root { Path::new("/").join(&name) } else { dir.join(&name) };
+    let (name, path, attachment) = link_file(&dir, &target);
     if !path.is_file() {
         st.toast_err(format!("Couldn\u{2019}t find \u{201c}{name}\u{201d} next to this document"));
     } else if attachment {
@@ -681,6 +679,25 @@ pub(super) fn follow_link(ui: &egui::Ui, st: &mut AppState, raw: &str) {
             jump_to_heading(st, anchor);
         }
     }
+}
+
+/// The file a link in a document in `dir` names, as shown and as a path,
+/// and whether it is an attachment (opened with its own app). The file
+/// named exactly comes first, so `README` and `output.log` beside the
+/// document are found; a name with no document extension then means the
+/// Markdown note, as in notes (`Next` is `Next.md`).
+fn link_file(dir: &Path, target: &LinkTarget) -> (String, PathBuf, bool) {
+    let at = |name: &str| if target.root { Path::new("/").join(name) } else { dir.join(name) };
+    let exact = at(&target.path);
+    if crate::notes::links::is_file_link(&target.path) {
+        return (target.path.clone(), exact, true);
+    }
+    if exact.is_file() {
+        return (target.path.clone(), exact, false);
+    }
+    let name = crate::notes::links::with_md(&target.path);
+    let path = at(&name);
+    (name, path, false)
 }
 
 fn jump_to_heading(st: &mut AppState, anchor: &str) {
@@ -717,5 +734,34 @@ fn image_request(st: &mut AppState, request: Request) {
             st.toast_err("Pictures can be changed only in notes in your Notes database. Copy this document into your notes first.");
         }
         Request::Change(_) | Request::Caret(_) => {}
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn links_find_the_file_named_exactly_before_the_markdown_note() {
+        let dir = std::env::temp_dir().join(format!("magnetite-outside-links-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("Next")).unwrap();
+        for name in ["README", "output.log", "Next.md", "Plan.md"] {
+            std::fs::write(dir.join(name), "text").unwrap();
+        }
+        let file = |raw: &str| {
+            let (name, path, attachment) = link_file(&dir, &parse_link(raw));
+            assert_eq!(path, dir.join(&name), "{raw}");
+            (name, attachment)
+        };
+        assert_eq!(file("README"), ("README".into(), false));
+        assert_eq!(file("output.log"), ("output.log".into(), false));
+        assert_eq!(file("./Plan.md#Goals"), ("Plan.md".into(), false));
+        // A folder named like the note isn't the file: the note is.
+        assert_eq!(file("Next"), ("Next.md".into(), false));
+        // A missing name without an extension means a note, as in notes.
+        assert_eq!(file("Gone"), ("Gone.md".into(), false));
+        assert_eq!(file("slides.pdf"), ("slides.pdf".into(), true));
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }
