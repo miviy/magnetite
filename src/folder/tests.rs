@@ -864,6 +864,22 @@ fn a_move_never_replaces_the_note_of_another_window_s_move() {
     config.save(&a).unwrap();
     config.recover_move();
     assert!(!note.exists(), "readable again, and A was never moved");
+
+    // The other way round: B is saved, and a window on A (opened with Find
+    // it, say) is moving A. A move of B waits, before A's rename and after.
+    config.save(&b).unwrap();
+    let held = storage::lock_data_dir(&a).unwrap();
+    let a2 = place.join("A2");
+    config.begin_move(&a, &a2).unwrap();
+    assert_eq!(config.begin_move(&b, &place.join("B2")).unwrap_err().kind(), io::ErrorKind::WouldBlock);
+    fs::rename(&a, &a2).unwrap();
+    assert_eq!(config.begin_move(&b, &place.join("B2")).unwrap_err().kind(), io::ErrorKind::WouldBlock);
+    config.recover_move();
+    assert_eq!(read_paths(&note).unwrap(), [a.clone(), a2.clone()], "kept while A's window moves it");
+    // That window is gone: the note is out of date, and B's move goes ahead.
+    drop(held);
+    config.begin_move(&b, &place.join("B2")).unwrap();
+    assert_eq!(read_paths(&note).unwrap(), [b.clone(), place.join("B2")]);
     fs::remove_dir_all(place).unwrap();
 }
 
@@ -907,6 +923,19 @@ fn a_reorganization_goes_only_into_real_folders_and_finishes_what_it_began() {
     assert_laid_out(&root);
     assert_eq!(read(&root.join("Travel 2026-12-01.ics")), "BEGIN:VCALENDAR\n");
     assert!(!root.join("Exports/Travel 2026-12-01.ics").exists());
+    fs::remove_dir_all(root).unwrap();
+
+    // Stopped after only a calendar went: still a reorganization to finish.
+    let root = tmp("convert-calendar");
+    write(&root.join("Calendar/calendar.json"), "{}");
+    write(&root.join("export-2026-12-01.md"), "# Tasks\n");
+    assert_eq!(kind(&root).unwrap(), Kind::Other, "without the mark, that is no folder from before");
+    write(&root.join(CONVERTING), "");
+    assert_eq!(kind(&root).unwrap(), Kind::Older);
+    convert_in_place(&root).unwrap();
+    assert_eq!(read(&root.join("Exports/export-2026-12-01.md")), "# Tasks\n");
+    assert_eq!(read(&root.join("Calendar/calendar.json")), "{}");
+    assert_eq!(kind(&root).unwrap(), Kind::Magnetite);
     fs::remove_dir_all(root).unwrap();
 }
 

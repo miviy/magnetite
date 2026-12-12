@@ -235,6 +235,19 @@ impl FolderStep {
         }
     }
 
+    /// The place was typed in: a folder chosen is no longer what is
+    /// meant, even if the text comes back to what it was (two names can
+    /// show alike).
+    fn location_edited(&mut self) {
+        self.picked = None;
+        self.picked_folder = None;
+    }
+
+    /// The name was typed in: as for the place.
+    fn name_edited(&mut self) {
+        self.picked_folder = None;
+    }
+
     fn take_pick(&mut self) {
         let Some(picked) = self.picking.as_ref().and_then(|rx| rx.try_recv().ok()) else { return };
         self.picking = None;
@@ -275,11 +288,15 @@ impl FolderStep {
                 if button.clicked() {
                     self.picking = Some(feeds::start_pick(ui.ctx().clone(), PickKind::Folder));
                 }
-                ui.add(egui::TextEdit::singleline(&mut self.location).hint_text("Documents").desired_width(f32::INFINITY));
+                if ui.add(egui::TextEdit::singleline(&mut self.location).hint_text("Documents").desired_width(f32::INFINITY)).changed() {
+                    self.location_edited();
+                }
             });
             ui.end_row();
             ui.label("Folder name");
-            ui.add(egui::TextEdit::singleline(&mut self.name).hint_text(folder::DEFAULT_NAME).desired_width(220.0));
+            if ui.add(egui::TextEdit::singleline(&mut self.name).hint_text(folder::DEFAULT_NAME).desired_width(220.0)).changed() {
+                self.name_edited();
+            }
             ui.end_row();
         });
         if let Some(error) = &self.pick_error {
@@ -1122,6 +1139,10 @@ mod tests {
         assert_eq!(step.place(), odd, "the trailing space stays");
         step.location.push('x');
         assert_eq!(step.place(), typed_path(&step.location));
+        // Edited, then back as it was: what is typed now.
+        step.location_edited();
+        step.location.pop();
+        assert_eq!(step.place(), typed_path(&step.location));
     }
 
     #[test]
@@ -1183,7 +1204,23 @@ mod tests {
         assert!(matches!(step.request(), Ok(Request { target: Target::Existing(p), .. }) if p == spaced));
         // Its name edited: typed again.
         step.name = "Work 2".into();
+        step.name_edited();
         assert!(matches!(step.status(), Ok(Target::New(_))));
+        // And back as it was shown: still what is typed, by the name rules.
+        step.name = "Work ".into();
+        assert_eq!(step.status(), Ok(Target::Existing(plain.clone())));
+        // The same for the place.
+        step.picking = Some({
+            let (tx, rx) = std::sync::mpsc::channel();
+            tx.send(Ok(Some(spaced.clone()))).unwrap();
+            rx
+        });
+        step.take_pick();
+        assert_eq!(step.status(), Ok(Target::Existing(spaced.clone())));
+        step.location.push('x');
+        step.location_edited();
+        step.location.pop();
+        assert_eq!(step.status(), Ok(Target::Existing(plain.clone())));
         std::fs::remove_dir_all(&place).unwrap();
     }
 

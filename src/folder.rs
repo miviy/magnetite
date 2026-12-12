@@ -215,9 +215,12 @@ impl Config {
         };
         match self.saved() {
             Ok(saved) if saved.as_deref() == Some(from.as_path()) => {}
-            // Another folder was saved since: the note is out of date.
+            // Another folder was saved since: the note is out of date, once
+            // no window is moving it (that window holds one of the two).
             Ok(_) => {
-                forget();
+                if !storage::is_held(from) && !storage::is_held(to) {
+                    forget();
+                }
                 return;
             }
             // Unreadable for now: the note may be all that says where the
@@ -242,6 +245,18 @@ impl Config {
             }
             Err(_) => {}
         }
+    }
+
+    /// Where the saved folder `root` is now, for Try again: when it is gone,
+    /// a move that stopped part way may have put it elsewhere (on a drive
+    /// connected since). Any other folder is just itself. A folder chosen
+    /// with Find it isn't looked up here: it is that folder or none.
+    pub fn where_now(&self, root: PathBuf) -> PathBuf {
+        if root.is_dir() || self.saved().ok().flatten().as_ref() != Some(&root) {
+            return root;
+        }
+        self.recover_move();
+        self.saved().ok().flatten().filter(|saved| saved.is_dir()).unwrap_or(root)
     }
 
     /// Whether this configuration folder is `path`, inside it or holds it:
@@ -456,8 +471,10 @@ pub fn kind(path: &Path) -> io::Result<Kind> {
         || path.join(TASKS_DIR).join(storage::TASKS_FILE).is_file()
         || path.join(SETTINGS_DIR).join(storage::SETTINGS_FILE).is_file();
     // Older files win over the layout's: a reorganization that stopped part
-    // way carries on (marked, in case only exports were left to move).
-    Ok(if older || (notes && locked && !current) || (converting && (notes || current)) {
+    // way carries on (marked, in case only exports were left to move, after
+    // any of the data had gone into its folder).
+    let begun = converting && (notes || current || moved_data(path));
+    Ok(if older || (notes && locked && !current) || begun {
         Kind::Older
     } else if current {
         Kind::Magnetite
@@ -534,6 +551,20 @@ fn data_folder(name: &str) -> Option<&'static str> {
         _ if set_aside(name, "settings.json") => Some(SETTINGS_DIR),
         _ => None,
     }
+}
+
+/// Whether any of the data a reorganization moves is in its folder now
+/// (`Calendar/calendar.json`, say). Not through a link.
+fn moved_data(root: &Path) -> bool {
+    [TASKS_DIR, CALENDAR_DIR, SETTINGS_DIR].into_iter().any(|dir| {
+        let path = root.join(dir);
+        fs::symlink_metadata(&path).is_ok_and(|m| m.is_dir())
+            && fs::read_dir(&path).is_ok_and(|entries| {
+                entries.flatten().any(|e| {
+                    e.file_name().to_str().is_some_and(|name| data_folder(name) == Some(dir)) && e.file_type().is_ok_and(|t| t.is_file())
+                })
+            })
+    })
 }
 
 /// A tasks export Magnetite wrote at the folder's top: `export-2026-12-01.md`.
