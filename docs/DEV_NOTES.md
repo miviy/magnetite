@@ -594,21 +594,22 @@ Use a temporary `--data-dir` for desktop smoke tests.
 The repository is public, and every commit and annotated tag records the UTC offset of whoever
 made it. Keep new ones at `+0000`:
 
-* **Merging:** `scripts/merge-pr.sh <number>` checks that every commit on the pull request is
-  dated `+0000`, rebase-merges it through the API, and checks what landed. A squash or
-  merge-commit merge is dated in the merging account's last known time zone, which GitHub takes
-  from the browser on github.com (a `Time-Zone: Etc/UTC` header on the API call didn't change
-  that); a rebase merge keeps each commit's own author date and records GitHub as committer.
-  To land one commit, squash the branch first. The same last known time zone dates other
-  commits GitHub writes ("Update branch", file edits), and anything done on the website
-  (merging, committing a suggestion, resolving conflicts) uses the browser's time zone, so make
-  no commits there.
+* **Merging:** `scripts/merge-pr.sh <number>` lands a reviewed pull request by fast-forwarding
+  its base branch to the pull request's head with `git push`, after checking that every commit
+  that lands is dated `+0000`; GitHub then marks the pull request merged. Every merge GitHub
+  makes itself (squash, merge commit or rebase) records the merging account with its last known
+  time zone, which GitHub takes from the browser on github.com, and a `Time-Zone` header on the
+  API call doesn't change that. The branch must contain the tip of `main`, and squashing it
+  first lands one commit. GitHub's "Update branch" button, file edits and anything else done
+  on the website (merging, committing a suggestion, resolving conflicts) write commits the same
+  way, so make no commits there.
 * **Local commits:** git takes the offset from `TZ`. Cloud sessions and CI already run in UTC;
   elsewhere use `TZ=UTC git commit`, or make that the default in your shell
   (`git() { TZ=UTC command git "$@"; }` in `~/.zshenv`). `TZ` only covers dates git makes now:
   amending, rebasing or cherry-picking keeps a commit's original author date and offset, so
   renew it too (`git commit --amend --reset-author`, `git rebase --reset-author-date`). Bring a
-  branch up to date by merging `main` locally, not with GitHub's "Update branch" button.
+  branch up to date locally (rebase onto or merge `main` under `TZ=UTC`), not with GitHub's
+  "Update branch" button.
 * **Tags:** release tags are lightweight (`git tag vX.Y.Z`), which carry no date. An annotated tag
   (`-a`) records the tagger's date and offset.
 * Author and committer emails are GitHub noreply addresses.

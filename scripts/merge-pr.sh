@@ -1,13 +1,14 @@
 #!/usr/bin/env bash
-# Merge a pull request without GitHub writing anyone's time zone into main.
+# Land a pull request without GitHub rewriting its commits.
 #
-# For a squash or merge-commit merge, GitHub dates the commit it writes in the
-# merging account's last known time zone, taken from its browser on github.com;
-# a Time-Zone header on the API call didn't change that. A rebase merge keeps
-# each commit's own author date and records GitHub as committer. So this script
-# checks that every commit on the pull request is dated in UTC, rebase-merges,
-# and checks what landed. Squash a branch into one commit first to land one
-# commit. See "Keeping commit metadata anonymous" in docs/DEV_NOTES.md.
+# Every merge GitHub makes (squash, merge commit or rebase) records the merging
+# account with that account's last known time zone, taken from its browser on
+# github.com, whatever Time-Zone header the API call sends. So this script
+# fast-forwards the base branch to the pull request's head with a plain git
+# push: the base branch gets exactly the commits that were reviewed and tested,
+# and GitHub marks the pull request merged. It first checks that every commit
+# that would land is dated in UTC. Run it once reviews and CI are done.
+# See "Keeping commit metadata anonymous" in docs/DEV_NOTES.md.
 #
 # Usage: scripts/merge-pr.sh <pull request number>
 set -euo pipefail
@@ -20,69 +21,58 @@ if [[ ! "$pr" =~ ^[1-9][0-9]*$ ]]; then
 fi
 
 # Resolve the repository once (from GH_REPO or the git remotes, as gh does) so
-# the merge and the checks look at the same one.
+# every step looks at the same one.
 repo="$(gh api 'repos/{owner}/{repo}' --jq .full_name)"
 if [[ ! "$repo" =~ ^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$ ]]; then
   echo "couldn't tell which repository to merge in" >&2
   exit 1
 fi
+url="https://github.com/$repo.git"
 
-info="$(gh api "repos/$repo/pulls/$pr" --jq '.head.sha, .base.ref')"
-head="${info%%$'\n'*}"
-base="${info#*$'\n'}"
-if [[ ! "$head" =~ ^[0-9a-f]{40}$ ]]; then
-  echo "couldn't read the head commit of #$pr" >&2
+info="$(gh api "repos/$repo/pulls/$pr" --jq '.state, .head.sha, .base.ref')"
+{ read -r state; read -r head; read -r base; } <<<"$info"
+if [[ "$state" != open || ! "$head" =~ ^[0-9a-f]{40}$ || -z "$base" ]]; then
+  echo "#$pr isn't an open pull request" >&2
   exit 1
 fi
-commits="$(gh api "repos/$repo/pulls/$pr/commits?per_page=100" --jq '.[].sha')"
-if [[ -z "$commits" || "$(wc -l <<<"$commits")" -ge 100 ]]; then
-  echo "couldn't list the commits of #$pr (squash a long branch first)" >&2
-  exit 1
-fi
-# The list must belong to the head that gets merged, not to a later push.
-if ! grep -qxF "$head" <<<"$commits"; then
-  echo "#$pr changed while it was being read; run the script again" >&2
-  exit 1
-fi
-
-# Prints each listed commit whose author or committer date isn't in UTC.
-not_utc() {
-  local c zones
-  for c in "$@"; do
-    zones="$(git log -1 --format='%ad %cd' --date=format:%z "$c")"
-    [[ "$zones" == "+0000 +0000" ]] || echo "  $c: $zones"
-  done
-}
-
-git fetch --quiet "https://github.com/$repo.git" "$head"
-# shellcheck disable=SC2086 # one SHA per line
-bad="$(not_utc $commits)"
-if [[ -n "$bad" ]]; then
-  echo "not merging #$pr: these commits aren't dated in UTC (see docs/DEV_NOTES.md):" >&2
-  echo "$bad" >&2
-  exit 1
-fi
-
-# What landed is everything after this commit (GitHub drops empty commits).
 base_tip="$(gh api "repos/$repo/branches/$base" --jq .commit.sha)"
 if [[ ! "$base_tip" =~ ^[0-9a-f]{40}$ ]]; then
   echo "couldn't read the tip of $base" >&2
   exit 1
 fi
 
-# `sha` makes GitHub refuse the merge if the branch moved since it was read.
-tip="$(gh api -X PUT "repos/$repo/pulls/$pr/merge" \
-  -f merge_method=rebase -f sha="$head" --jq .sha)"
+git fetch --quiet "$url" "$head" "$base_tip"
+if ! git merge-base --is-ancestor "$base_tip" "$head"; then
+  echo "#$pr isn't on top of $base: rebase it (TZ=UTC git rebase) and push the branch first" >&2
+  exit 1
+fi
 
-if ! git fetch --quiet "https://github.com/$repo.git" "$tip"; then
-  echo "#$pr merged as $tip, but it couldn't be fetched to check its dates" >&2
+# Exactly these commits land.
+landed="$(git rev-list "$base_tip..$head")"
+if [[ -z "$landed" ]]; then
+  echo "#$pr has nothing that isn't on $base already" >&2
   exit 1
 fi
-# shellcheck disable=SC2046 # one SHA per line
-bad="$(not_utc $(git rev-list "$base_tip..$tip"))"
+bad=""
+while read -r c; do
+  zones="$(git log -1 --format='%ad %cd' --date=format:%z "$c")"
+  [[ "$zones" == "+0000 +0000" ]] || bad+="  $c: $zones"$'\n'
+done <<<"$landed"
 if [[ -n "$bad" ]]; then
-  echo "warning: #$pr merged up to $tip, but these commits aren't dated in UTC:" >&2
-  echo "$bad" >&2
+  echo "not merging #$pr: these commits aren't dated in UTC (see docs/DEV_NOTES.md):" >&2
+  printf '%s' "$bad" >&2
   exit 1
 fi
-echo "Merged #$pr up to $tip, dated in UTC"
+
+# No force: git refuses unless this is a fast-forward of what was checked.
+git push --quiet "$url" "$head:refs/heads/$base"
+
+# GitHub notices the pull request's head on the base branch on its own.
+for _ in 1 2 3 4 5 6; do
+  if [[ "$(gh api "repos/$repo/pulls/$pr" --jq .merged)" == true ]]; then
+    echo "Merged #$pr: $base is now at $head"
+    exit 0
+  fi
+  sleep 5
+done
+echo "Pushed #$pr to $base ($head); GitHub hasn't marked it merged yet" >&2
