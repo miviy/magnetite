@@ -589,6 +589,27 @@ cargo clippy --all-targets --locked -- -D warnings
 
 Use a temporary `--data-dir` for desktop smoke tests.
 
+## Keeping commit metadata anonymous
+
+The repository is public, and every commit and annotated tag records the UTC offset of whoever
+made it. Keep new ones at `+0000`:
+
+* **Merging:** `scripts/merge-pr.sh <number> [message]` squash-merges through the API with a
+  `Time-Zone: Etc/UTC` header, then checks the merge commit's dates. Without that header GitHub
+  dates commits it makes for an API call (merges, "Update branch", file edits) in the account's
+  last known time zone, which it takes from the browser on github.com. Merging, updating a
+  branch, committing a suggestion or resolving conflicts on the website uses the browser's time
+  zone, so make no commits there.
+* **Local commits:** git takes the offset from `TZ`. Cloud sessions and CI already run in UTC;
+  elsewhere use `TZ=UTC git commit`, or make that the default in your shell
+  (`git() { TZ=UTC command git "$@"; }` in `~/.zshenv`). `TZ` only covers dates git makes now:
+  amending, rebasing or cherry-picking keeps a commit's original author date and offset, so
+  renew it too (`git commit --amend --reset-author`, `git rebase --reset-author-date`). Bring a
+  branch up to date by merging `main` locally, not with GitHub's "Update branch" button.
+* **Tags:** release tags are lightweight (`git tag vX.Y.Z`), which carry no date. An annotated tag
+  (`-a`) records the tagger's date and offset.
+* Author and committer emails are GitHub noreply addresses.
+
 ## IMPORTANT: never mark the store dirty every frame
 
 `TaskStore::task_mut`, `list_mut`, `folder_mut` set `store.dirty = true` unconditionally (which
