@@ -602,8 +602,10 @@ made it. Keep new ones at `+0000`:
   zone, so make no commits there.
 * **Local commits:** git takes the offset from `TZ`. Cloud sessions and CI already run in UTC;
   elsewhere use `TZ=UTC git commit`, or make that the default in your shell
-  (`git() { TZ=UTC command git "$@"; }` in `~/.zshenv`). Bring a branch up to date by merging
-  `main` locally, not with GitHub's "Update branch" button.
+  (`git() { TZ=UTC command git "$@"; }` in `~/.zshenv`). `TZ` only covers dates git makes now:
+  amending, rebasing or cherry-picking keeps a commit's original author date and offset, so
+  renew it too (`git commit --amend --reset-author`, `git rebase --reset-author-date`). Bring a
+  branch up to date by merging `main` locally, not with GitHub's "Update branch" button.
 * **Tags:** release tags are lightweight (`git tag vX.Y.Z`), which carry no date. An annotated tag
   (`-a`) records the tagger's date and offset.
 * Author and committer emails are GitHub noreply addresses.
