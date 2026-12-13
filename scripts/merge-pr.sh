@@ -64,6 +64,12 @@ if [[ -n "$bad" ]]; then
   exit 1
 fi
 
+# A push can't be pinned to the pull request the way a merge call can, so
+# read it again: if it was updated, retargeted or closed meanwhile, stop.
+if [[ "$(gh api "repos/$repo/pulls/$pr" --jq '.state, .head.sha, .base.ref')" != "$info" ]]; then
+  echo "#$pr changed while it was being checked; run the script again" >&2
+  exit 1
+fi
 # No force: git refuses unless this is a fast-forward of what was checked.
 git push --quiet "$url" "$head:refs/heads/$base"
 
