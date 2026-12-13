@@ -895,16 +895,26 @@ pub fn write_over(path: &Path, bytes: &[u8], seen: Option<&fs::Metadata>) -> io:
             Err(e) => return Err(e),
         }
     }
-    unchanged_since(&fs::metadata(path)?, &meta)?;
-    write_in_place(path, bytes)
+    write_in_place(path, bytes, &meta)
 }
 
-/// Write `bytes` into the file at `path` itself. What it held is read
-/// first: if the write fails part way (a full disk, a size limit), that is
-/// written back, so the file is as it was. Only if even that fails is the
-/// error [`PartlyWritten`]: the file may hold some of each version.
-fn write_in_place(path: &Path, bytes: &[u8]) -> io::Result<fs::Metadata> {
-    let file = OpenOptions::new().read(true).write(true).open(path)?;
+/// Write `bytes` into the file at `path` itself, which must still be the
+/// file `meta` describes. What it held is read first: if the write fails
+/// part way (a full disk, a size limit), that is written back, so the file
+/// is as it was. Only if even that fails is the error [`PartlyWritten`]:
+/// the file may hold some of each version.
+fn write_in_place(path: &Path, bytes: &[u8], meta: &fs::Metadata) -> io::Result<fs::Metadata> {
+    let mut options = OpenOptions::new();
+    options.read(true).write(true);
+    // A link put in the file's place since the check isn't followed.
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    let file = options.open(path)?;
+    // The file opened is the one checked, not another put in its place.
+    unchanged_since(&file.metadata()?, meta)?;
     write_into(&file, bytes, put)
 }
 

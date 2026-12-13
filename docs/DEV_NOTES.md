@@ -371,7 +371,10 @@ this route, and a `..` or a symlink can't make a note look like an outside file 
   (`replace_keeps_identity`): a hard link (on Windows too, from `GetFileInformationByHandle`), a
   file owned by another account, a group that can't be set, a folder that refuses new files, or a
   file whose extended attributes or access list can't be copied to the new one (`copy_attributes`).
-  An in-place write reads what the file held first and writes it back if the write fails part way;
+  An in-place write opens the file without following a link (`O_NOFOLLOW` on macOS and Linux) and
+  checks that what it opened is the file it checked (`unchanged_since` on the open handle), so a
+  link or file put in its place meanwhile is never written. It reads what the file held first and
+  writes it back if the write fails part way;
   only if that fails too is the error `PartlyWritten` (`SaveError::Unfinished`): the doc is
   `unfinished` (dirty even after an undo), keeps the metadata of what was `left`, and clears any
   conflict. Its text is never offered as another app's version, and the next save finishes it, but

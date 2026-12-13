@@ -911,3 +911,30 @@ fn saving_adds_no_access_list_the_file_did_not_have() {
     assert_eq!(names(&dir), ["Private.txt"]);
     fs::remove_dir_all(dir).unwrap();
 }
+
+/// A link or another file put in the file's place after the last check
+/// isn't written by an in-place write: the file a link leads to is left
+/// alone.
+#[cfg(unix)]
+#[test]
+fn an_in_place_write_never_reaches_a_file_put_in_its_place() {
+    let dir = tmp("in-place-swap");
+    let file = dir.join("a.txt");
+    let other = dir.join("other.txt");
+    fs::write(&file, "one").unwrap();
+    fs::write(&other, "keep").unwrap();
+    let meta = fs::metadata(&file).unwrap();
+    fs::remove_file(&file).unwrap();
+    std::os::unix::fs::symlink(&other, &file).unwrap();
+    assert!(write_in_place(&file, b"mine", &meta).is_err());
+    assert_eq!(fs::read_to_string(&other).unwrap(), "keep");
+    fs::remove_file(&file).unwrap();
+    fs::write(&file, "a new file").unwrap();
+    assert!(changed_meanwhile(&write_in_place(&file, b"mine", &meta).unwrap_err()));
+    assert_eq!(fs::read_to_string(&file).unwrap(), "a new file");
+    // The file that was checked is written.
+    let meta = fs::metadata(&file).unwrap();
+    write_in_place(&file, b"mine", &meta).unwrap();
+    assert_eq!(fs::read_to_string(&file).unwrap(), "mine");
+    fs::remove_dir_all(dir).unwrap();
+}
