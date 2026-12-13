@@ -3,8 +3,8 @@
 use eframe::egui::{self, Ui};
 
 use super::controls::{
-    action_row, button, choice, group, group_about, notice, number, row, row_note, row_warning, section_off, segments, slider, switch,
-    switch_row, switch_row_if, Jump,
+    action_row, button, choice, group, group_about, notice, number, row, row_note, row_warning, section_off, menu, slider, switch,
+    switch_row, switch_row_if, wide_row, Jump,
 };
 use super::{parse_days, plural_days, reminder_label, SettingsTab, REMINDER_CHOICES};
 use crate::model::{CalendarView, Settings, Smart, SortBy, TaskDetails, ViewMode, CALENDAR_HOUR_HEIGHT, MAX_REMINDER_SNOOZE_MIN};
@@ -28,7 +28,11 @@ pub(super) fn tasks(ui: &mut Ui, s: &mut Settings, d: &Settings) {
         switch_row(ui, "Compact rows", Some("Shorter rows fit more tasks on the screen."), &mut s.compact_task_rows, d.compact_task_rows);
         let help = "What each task shows under its title, in lists and on board cards.";
         let mut shown = (s.task_details, s.show_task_tags);
-        row(ui, "Details shown", Some(help), &mut shown, (d.task_details, d.show_task_tags), details);
+        let default = (d.task_details, d.show_task_tags);
+        let (reset, _) = wide_row(ui, "Details shown", Some(help), shown != default, |ui| details(ui, &mut shown));
+        if reset {
+            shown = default;
+        }
         (s.task_details, s.show_task_tags) = shown;
     });
     group(ui, "Board", |ui| {
@@ -37,7 +41,7 @@ pub(super) fn tasks(ui: &mut Ui, s: &mut Settings, d: &Settings) {
             let shown = GroupBy::from_id(v);
             let mut group = shown;
             let options: Vec<(GroupBy, &str, &str)> = GroupBy::ALL.iter().map(|g| (*g, g.label(), g.tooltip())).collect();
-            let response = segments(ui, &mut group, &options);
+            let response = menu(ui, &mut group, &options);
             if group != shown {
                 *v = group.id().to_owned();
             }
@@ -127,16 +131,16 @@ pub(super) fn calendar(ui: &mut Ui, s: &mut Settings, d: &Settings, jump: &mut J
     group(ui, "Views", |ui| {
         row(ui, "Open in", Some("The view the calendar opens in."), &mut s.calendar_view, d.calendar_view, |ui, v| {
             let options: Vec<(CalendarView, &str, &str)> = CalendarView::ALL.iter().map(|c| (*c, c.label(), "")).collect();
-            segments(ui, v, &options)
+            menu(ui, v, &options)
         });
         let help = "Off shows Monday to Friday, with more room for each day.";
         switch_row(ui, "Weekends in Week view", Some(help), &mut s.calendar_weekends, d.calendar_weekends);
-        ui.label("");
-        ui.horizontal_wrapped(|ui| {
-            ui.label(egui::RichText::new("The first day of the week and the clock are under").small());
-            jump.link(ui, "General", SettingsTab::General, Some("Week starts on"));
-        });
-        ui.end_row();
+    });
+    ui.add_space(6.0);
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing.x = 4.0;
+        ui.label(egui::RichText::new("The first day of the week and the clock are under").small().color(ui.visuals().weak_text_color()));
+        jump.link(ui, "General", SettingsTab::General, Some("Week starts on"));
     });
     group(ui, "Day and Week grid", |ui| {
         row(ui, "Scroll to", Some("The hour the Day and Week views show first."), &mut s.calendar_day_start, d.calendar_day_start, |ui, v| {
@@ -169,8 +173,7 @@ pub(super) fn calendar(ui: &mut Ui, s: &mut Settings, d: &Settings, jump: &mut J
         row(ui, "Alert", Some(help), &mut s.calendar_alert_min, d.calendar_alert_min, |ui, v| {
             let mut choices: Vec<Option<u32>> = vec![None];
             choices.extend(crate::events::ALERT_CHOICES.iter().map(|m| Some(*m)));
-            egui::ComboBox::from_id_salt("settings.calendar_alert")
-                .width(super::controls::control_w(ui))
+            super::controls::combo_box(ui, "settings.calendar_alert")
                 .selected_text(crate::events::alert_label(*v))
                 .show_ui(ui, |ui| {
                     for c in choices {
@@ -247,8 +250,7 @@ pub(super) fn notifications(ui: &mut Ui, s: &mut Settings, d: &Settings, jump: &
     group(ui, "Task reminders", |ui| {
         let help = "The reminder a new task with a due time gets when made with quick add.";
         row(ui, "Default reminder", Some(help), &mut s.default_reminder_min, d.default_reminder_min, |ui, v| {
-            egui::ComboBox::from_id_salt("default_reminder")
-                .width(super::controls::control_w(ui))
+            super::controls::combo_box(ui, "default_reminder")
                 .selected_text(reminder_label(*v))
                 .show_ui(ui, |ui| {
                     ui.selectable_value(v, None, "None");

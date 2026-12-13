@@ -5,7 +5,7 @@ use std::path::Path;
 
 use eframe::egui::{self, Response, RichText, Ui};
 
-use super::controls::{button, card, group, group_title, muted, notice, row, segments};
+use super::controls::{button, card, group, group_title, menu, muted, notice, row};
 use crate::fonts::{self, Area, Choice, Preset};
 use crate::icons::Icon;
 use crate::model::Settings;
@@ -41,7 +41,7 @@ pub(super) fn page(ui: &mut Ui, s: &mut Settings, d: &Settings, page: FontPage<'
         let was_per_area = f.per_area;
         let help = "One font for everything, or a different one for the interface, note text and headings.";
         row(ui, "Fonts for", Some(help), &mut f.per_area, d.fonts.per_area, |ui, v| {
-            segments(
+            menu(
                 ui,
                 v,
                 &[
@@ -160,8 +160,7 @@ fn font_menu(ui: &mut Ui, area: Area, value: &mut String, files: &[String], can_
         _ => format!("{name} ({detail})"),
     };
     let weak = ui.visuals().weak_text_color();
-    egui::ComboBox::from_id_salt(("settings.font", area))
-        .width(super::controls::control_w(ui))
+    super::controls::combo_box(ui, ("settings.font", area))
         .selected_text(shown)
         .show_ui(ui, |ui| {
             for preset in Preset::ALL {

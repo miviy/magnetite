@@ -711,15 +711,13 @@ impl StartSection {
 pub struct TopBar {
     /// The search field (the command palette still opens with its keys).
     pub search: bool,
-    /// The keyboard shortcuts button.
-    pub shortcuts: bool,
     /// The saved check mark and "Saving…" (problems still show as messages).
     pub save_status: bool,
 }
 
 impl Default for TopBar {
     fn default() -> Self {
-        Self { search: true, shortcuts: true, save_status: true }
+        Self { search: true, save_status: true }
     }
 }
 
@@ -883,8 +881,8 @@ pub struct Settings {
     pub shortcuts: std::collections::BTreeMap<String, Vec<String>>,
     /// AI assistant access (Settings > AI assistants).
     pub mcp: McpSettings,
-    /// Ask GitHub for a new version once per local day while the window is
-    /// open (`updates`). Off unless chosen.
+    /// Ask GitHub for a new version while the window is open, as often as
+    /// `update_frequency` says (`updates`). Off unless chosen.
     pub check_for_updates: bool,
     /// The day of the last automatic check.
     pub update_checked_on: Option<NaiveDate>,
@@ -926,6 +924,28 @@ pub struct Settings {
     pub pomodoro_count_sessions: bool,
     /// A desktop notification when a focus session or a break ends.
     pub pomodoro_notify: bool,
+
+    // Themes and the look (Settings > Appearance). Ids that this build
+    // doesn't know fall back to Magnetite's own themes.
+    /// The theme used while the window is light (a `theme::Theme` id).
+    pub light_theme: String,
+    /// The theme used while the window is dark (a `theme::Theme` id).
+    pub dark_theme: String,
+    /// Colours changed in the theme editor: theme id, then colour id
+    /// (`theme::Token::id`), then `#rrggbb`. Anything unreadable is ignored.
+    pub theme_colors: std::collections::BTreeMap<String, std::collections::BTreeMap<String, String>>,
+    /// How round corners are, in points (read through [`Settings::corners`]).
+    pub corner_radius: f32,
+    /// How much room controls get (a `theme::Density` id).
+    pub density: String,
+
+    // When the automatic update check runs (Settings > Updates).
+    /// How often (an `updates::Frequency` id).
+    pub update_frequency: String,
+    /// The day of the week for weekly checks, 0 = Monday.
+    pub update_weekday: u8,
+    /// The hour of the day a check waits for (0 to 23), or `None` for any time.
+    pub update_hour: Option<u8>,
 }
 
 impl Settings {
@@ -956,6 +976,15 @@ impl Settings {
     pub fn notes_rescan(&self) -> std::time::Duration {
         let secs = self.notes_rescan_secs.clamp(*NOTES_RESCAN_SECS.start(), *NOTES_RESCAN_SECS.end());
         std::time::Duration::from_secs(u64::from(secs))
+    }
+
+    /// How round corners are, in points.
+    pub fn corners(&self) -> f32 {
+        if self.corner_radius.is_finite() { self.corner_radius.clamp(*crate::theme::CORNERS.start(), *crate::theme::CORNERS.end()) } else { 6.0 }
+    }
+
+    pub fn density(&self) -> crate::theme::Density {
+        crate::theme::Density::from_id(&self.density)
     }
 
     /// The daily notes notebook: the chosen name, or "Daily" when it can't
@@ -1048,6 +1077,14 @@ impl Default for Settings {
             pomodoro_show_task: true,
             pomodoro_count_sessions: true,
             pomodoro_notify: true,
+            light_theme: crate::theme::DEFAULT_LIGHT.to_owned(),
+            dark_theme: crate::theme::DEFAULT_DARK.to_owned(),
+            theme_colors: Default::default(),
+            corner_radius: 6.0,
+            density: crate::theme::Density::Comfortable.id().to_owned(),
+            update_frequency: "daily".to_owned(),
+            update_weekday: 0,
+            update_hour: None,
         }
     }
 }

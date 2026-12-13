@@ -444,11 +444,41 @@ fn month_name(m: u32) -> &'static str {
     NAMES.get(m.wrapping_sub(1) as usize).copied().unwrap_or("")
 }
 
+/// How well `text` reads on `bg` (both opaque), as lightness contrast after
+/// APCA 0.0.98G: about 0 (unreadable) to 106, positive for dark text on a
+/// light colour and negative for light text on a dark one. Unlike the older
+/// WCAG ratio it tells the two apart, so white on a mid blue rates as
+/// readable, as people find it. 60 and up reads well at UI sizes; under 45
+/// is hard to read.
+pub fn text_contrast(text: Color32, bg: Color32) -> f32 {
+    fn lum(c: Color32) -> f32 {
+        let ch = |v: u8| (f32::from(v) / 255.0).powf(2.4);
+        let y = 0.212_672_9 * ch(c.r()) + 0.715_152_2 * ch(c.g()) + 0.072_175 * ch(c.b());
+        // Near black, screens and eyes tell shades apart less.
+        if y < 0.022 { y + (0.022 - y).powf(1.414) } else { y }
+    }
+    let (t, b) = (lum(text), lum(bg));
+    if b > t {
+        let s = (b.powf(0.56) - t.powf(0.57)) * 1.14;
+        if s < 0.1 { 0.0 } else { (s - 0.027) * 100.0 }
+    } else {
+        let s = (b.powf(0.65) - t.powf(0.62)) * 1.14;
+        if s > -0.1 { 0.0 } else { (s + 0.027) * 100.0 }
+    }
+}
+
 /// Black or white, whichever reads better on `bg`.
 pub fn contrast_text(bg: Color32) -> Color32 {
-    // Perceived luminance (Rec. 601 weights) on sRGB bytes is good enough here.
-    let l = 0.299 * bg.r() as f32 + 0.587 * bg.g() as f32 + 0.114 * bg.b() as f32;
-    if l > 160.0 { Color32::BLACK } else { Color32::WHITE }
+    if text_contrast(Color32::BLACK, bg).abs() > text_contrast(Color32::WHITE, bg).abs() {
+        Color32::BLACK
+    } else {
+        Color32::WHITE
+    }
+}
+
+/// `wanted` when it reads well enough on `bg`, else black or white.
+pub fn readable_on(wanted: Color32, bg: Color32) -> Color32 {
+    if text_contrast(wanted, bg).abs() >= 45.0 { wanted } else { contrast_text(bg) }
 }
 
 #[cfg(test)]
@@ -537,6 +567,18 @@ mod date_picker_tests {
         assert_eq!(weekday_headers(false)[0], "Su");
         assert_eq!(contrast_text(Color32::from_rgb(94, 129, 244)), Color32::WHITE);
         assert_eq!(contrast_text(Color32::from_rgb(251, 188, 5)), Color32::BLACK);
+        // Pale and mid accents of the built-in themes (Dracula, Rose Pine).
+        assert_eq!(contrast_text(Color32::from_rgb(0xbd, 0x93, 0xf9)), Color32::BLACK);
+        assert_eq!(contrast_text(Color32::from_rgb(0xeb, 0xbc, 0xba)), Color32::BLACK);
+        assert_eq!(contrast_text(Color32::from_rgb(30, 30, 46)), Color32::WHITE);
+        assert_eq!(text_contrast(Color32::WHITE, Color32::WHITE), 0.0);
+        assert!(text_contrast(Color32::BLACK, Color32::WHITE) > 100.0);
+        assert!(text_contrast(Color32::WHITE, Color32::BLACK) < -100.0);
+        // Red on the dark Find background reads badly, so text there turns light.
+        let find = Color32::from_rgb(117, 77, 35);
+        assert_eq!(readable_on(Color32::from_rgb(0xdc, 0x32, 0x2f), find), Color32::WHITE);
+        let light = Color32::from_gray(220);
+        assert_eq!(readable_on(light, find), light);
     }
 }
 
@@ -638,18 +680,14 @@ fn segment_width(ui: &egui::Ui, font: &egui::FontId, label: &str) -> f32 {
     ui.painter().layout_no_wrap(label.to_owned(), font.clone(), Color32::PLACEHOLDER).size().x + 2.0 * PAD
 }
 
-/// The width [`segmented`] takes for `labels` without `fill`.
-pub fn segmented_width(ui: &egui::Ui, labels: impl IntoIterator<Item = impl AsRef<str>>) -> f32 {
-    let font = egui::TextStyle::Button.resolve(ui.style());
-    labels.into_iter().map(|l| segment_width(ui, &font, l.as_ref())).sum::<f32>() + 4.0
-}
-
 pub fn segmented<T: Copy + PartialEq>(ui: &mut egui::Ui, value: &mut T, options: &[(T, &str, String)], fill: bool) -> bool {
     let font = egui::TextStyle::Button.resolve(ui.style());
     let h = 26.0;
     let widths: Vec<f32> = options.iter().map(|(_, label, _)| segment_width(ui, &font, label)).collect();
     let natural: f32 = widths.iter().sum::<f32>() + 4.0;
-    let total = if fill { ui.available_width().max(natural) } else { natural };
+    // Filling the width: never wider than it, or the panel holding it
+    // widens everything under it and its edge is cut off.
+    let total = if fill && ui.available_width().is_finite() { ui.available_width() } else { natural };
     let extra = (total - natural) / options.len().max(1) as f32;
     let (track, _) = ui.allocate_exact_size(egui::vec2(total, h), egui::Sense::hover());
     let vis = ui.visuals().clone();

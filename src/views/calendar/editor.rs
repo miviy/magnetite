@@ -302,7 +302,7 @@ pub fn new_event_popup(ctx: &egui::Context, st: &mut AppState, pal: &Palette) {
                         });
                 }
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    let label = RichText::new("Add").color(Color32::WHITE);
+                    let label = RichText::new("Add").color(crate::widgets::contrast_text(pal.accent));
                     if ui.add_enabled(!na.text.trim().is_empty(), egui::Button::new(label).fill(pal.accent)).clicked() {
                         submit = true;
                     }
@@ -676,7 +676,7 @@ fn weekday_toggle(ui: &mut egui::Ui, letter: &str, on: bool, pal: &Palette) -> e
     } else {
         p.circle_stroke(rect.center(), 11.0, Stroke::new(1.0, if resp.hovered() { pal.accent } else { pal.border }));
     }
-    let color = if on { Color32::WHITE } else { ui.visuals().text_color() };
+    let color = if on { crate::widgets::contrast_text(pal.accent) } else { ui.visuals().text_color() };
     p.text(rect.center(), egui::Align2::CENTER_CENTER, letter, egui::FontId::proportional(12.0), color);
     resp
 }

@@ -1,11 +1,11 @@
 //! Settings > Updates: the version, checking for a new one, installing it,
-//! and the opt-in daily check. The work happens in `crate::updates`.
+//! and the opt-in automatic check and its schedule. The work happens in `crate::updates`.
 use eframe::egui::{self, RichText, Ui};
 
-use super::controls::{button, group, notice, primary_button, switch_row};
+use super::controls::{button, card, group, menu, notice, primary_button, row, switch_row};
 use crate::model::Settings;
 use crate::theme::{self, Palette};
-use crate::updates::{self, Release, State, Updater};
+use crate::updates::{self, Frequency, Release, State, Updater};
 
 /// A button pressed on the page.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -20,25 +20,25 @@ pub(super) enum Request {
 
 pub(super) fn page(ui: &mut Ui, s: &mut Settings, d: &Settings, updater: &Updater, pal: &Palette) -> Option<Request> {
     let mut request = None;
-    ui.add_space(8.0);
-    ui.horizontal(|ui| {
-        ui.label(RichText::new("Magnetite").font(theme::bold(16.0)));
-        ui.label(RichText::new(env!("CARGO_PKG_VERSION")).color(pal.muted));
-    });
-    ui.add_space(4.0);
-    if let Some(why) = updates::unavailable() {
-        notice(ui, why);
-        if button(ui, "Open download page").on_hover_text(updates::releases_page()).clicked() {
-            request = Some(Request::DownloadPage);
+    ui.add_space(12.0);
+    card(ui, |ui| {
+        ui.label(RichText::new(format!("Magnetite {}", env!("CARGO_PKG_VERSION"))).font(theme::bold(15.0)));
+        ui.add_space(8.0);
+        match updates::unavailable() {
+            Some(why) => {
+                ui.add(egui::Label::new(RichText::new(why).color(pal.muted)).wrap());
+                ui.add_space(8.0);
+                if button(ui, "Open download page").on_hover_text(updates::releases_page()).clicked() {
+                    request = Some(Request::DownloadPage);
+                }
+            }
+            None => status(ui, updater, pal, &mut request),
         }
+    });
+    if updates::unavailable().is_some() {
         return request;
     }
-    status(ui, updater, pal, &mut request);
-
-    group(ui, "Automatic check", |ui| {
-        let help = "While Magnetite is open, ask once a day whether a new version is out. Nothing installs without you.";
-        switch_row(ui, "Check once a day", Some(help), &mut s.check_for_updates, d.check_for_updates);
-    });
+    schedule(ui, s, d);
     notice(
         ui,
         "A check asks GitHub for the newest release of Magnetite and sends nothing about you or your data. \
@@ -46,6 +46,50 @@ pub(super) fn page(ui: &mut Ui, s: &mut Settings, d: &Settings, updater: &Update
          checking the signature, and keeps the version you have if anything goes wrong.",
     );
     request
+}
+
+/// Whether, how often and when Magnetite checks on its own.
+fn schedule(ui: &mut Ui, s: &mut Settings, d: &Settings) {
+    group(ui, "Automatic check", |ui| {
+        let help = "Ask GitHub whether a new version is out, while Magnetite is open. Nothing installs without you.";
+        switch_row(ui, "Check automatically", Some(help), &mut s.check_for_updates, d.check_for_updates);
+        let on = s.check_for_updates;
+        let off = "Turn on Check automatically first";
+        let mut frequency = Frequency::from_id(&s.update_frequency);
+        let help = "A check missed while Magnetite was closed runs the next time it opens.";
+        row(ui, "How often", Some(help), &mut frequency, Frequency::from_id(&d.update_frequency), |ui, v| {
+            let options: Vec<(Frequency, &str, &str)> = Frequency::ALL.iter().map(|f| (*f, f.label(), "")).collect();
+            ui.add_enabled_ui(on, |ui| menu(ui, v, &options)).inner.on_disabled_hover_text(off)
+        });
+        if frequency.id() != s.update_frequency {
+            s.update_frequency = frequency.id().to_owned();
+        }
+        if frequency == Frequency::Weekly {
+            row(ui, "Day", Some("The day of the week to check."), &mut s.update_weekday, d.update_weekday, |ui, v| {
+                const DAYS: [(u8, &str, &str); 7] = [
+                    (0, "Monday", ""),
+                    (1, "Tuesday", ""),
+                    (2, "Wednesday", ""),
+                    (3, "Thursday", ""),
+                    (4, "Friday", ""),
+                    (5, "Saturday", ""),
+                    (6, "Sunday", ""),
+                ];
+                ui.add_enabled_ui(on, |ui| menu(ui, v, &DAYS)).inner.on_disabled_hover_text(off)
+            });
+        }
+        if frequency != Frequency::Launch {
+            let help = "The check waits until this time of day.";
+            row(ui, "Time", Some(help), &mut s.update_hour, d.update_hour, |ui, v| {
+                let names: Vec<String> = (0..24u32)
+                    .map(|h| format!("From {}", crate::widgets::friendly_time(chrono::NaiveTime::from_hms_opt(h, 0, 0).unwrap_or_default())))
+                    .collect();
+                let mut options: Vec<(Option<u8>, &str, &str)> = vec![(None, "Any time", "")];
+                options.extend((0..24u8).zip(&names).map(|(h, name)| (Some(h), name.as_str(), "")));
+                ui.add_enabled_ui(on, |ui| menu(ui, v, &options)).inner.on_disabled_hover_text(off)
+            });
+        }
+    });
 }
 
 fn status(ui: &mut Ui, updater: &Updater, pal: &Palette, request: &mut Option<Request>) {

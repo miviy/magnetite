@@ -962,7 +962,7 @@ pub fn show(
     if formatted && !is_reading(ed) {
         let caret = formatted::show(ui, note, ed, root, settings, keymap, active, palette_open, links, scroll_to, &mut output);
         if dragging_files {
-            view::drop_overlay(ui, area, caret, crate::theme::accent(settings));
+            view::drop_overlay(ui, area, caret, ui.visuals().hyperlink_color);
         }
         finish(ui, note, ed, &mut output);
         return output;
@@ -1119,7 +1119,7 @@ pub fn show(
         }
     }
     let look = Look::of(settings);
-    let accent = crate::theme::accent(settings);
+    let accent = ui.visuals().hyperlink_color;
     let warn = crate::theme::palette(ui, settings).warn;
     let mut requests: Vec<Request> = Vec::new();
     let mut caret_rect = None;

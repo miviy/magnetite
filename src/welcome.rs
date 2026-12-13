@@ -7,6 +7,7 @@
 //! `folder::Request`, which the window (`shell`) carries out, and the look
 //! chosen, which goes into the folder's settings.
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::Receiver;
 
@@ -17,7 +18,7 @@ use crate::folder::transfer::{Mode, Source};
 use crate::folder::{self, Action, Found, Request, Target};
 use crate::fonts::{self, Area, Preset};
 use crate::icons::{self, Icon};
-use crate::model::{FontSettings, Settings, ThemeChoice, LIST_COLORS};
+use crate::model::{FontSettings, Settings, ThemeChoice};
 use crate::shortcuts::{Action as Shortcut, Keymap};
 use crate::state::AppState;
 use crate::storage;
@@ -27,7 +28,12 @@ use crate::theme;
 #[derive(Clone, Debug, PartialEq)]
 pub struct Look {
     pub theme: ThemeChoice,
+    pub light_theme: String,
+    pub dark_theme: String,
+    pub theme_colors: BTreeMap<String, BTreeMap<String, String>>,
     pub accent: [u8; 3],
+    pub corner_radius: f32,
+    pub density: String,
     pub zoom: f32,
     pub fonts: FontSettings,
     pub editor_font_size: f32,
@@ -40,7 +46,12 @@ impl Look {
     pub fn of(s: &Settings) -> Self {
         Self {
             theme: s.theme,
+            light_theme: s.light_theme.clone(),
+            dark_theme: s.dark_theme.clone(),
+            theme_colors: s.theme_colors.clone(),
             accent: s.accent,
+            corner_radius: s.corner_radius,
+            density: s.density.clone(),
             zoom: s.zoom,
             fonts: s.fonts.clone(),
             editor_font_size: s.editor_font_size,
@@ -52,7 +63,12 @@ impl Look {
 
     pub fn apply(&self, s: &mut Settings) {
         s.theme = self.theme;
+        s.light_theme.clone_from(&self.light_theme);
+        s.dark_theme.clone_from(&self.dark_theme);
+        s.theme_colors.clone_from(&self.theme_colors);
         s.accent = self.accent;
+        s.corner_radius = self.corner_radius;
+        s.density.clone_from(&self.density);
         s.zoom = self.zoom;
         s.fonts = self.fonts.clone();
         s.editor_font_size = self.editor_font_size;
@@ -674,7 +690,8 @@ impl Wizard {
                     (true, false) => "Start using Magnetite",
                     (true, true) => "Done",
                 };
-                let button = egui::Button::new(RichText::new(label).strong().color(egui::Color32::WHITE)).fill(theme::accent(&self.settings));
+                let fill = ui.visuals().hyperlink_color;
+                let button = egui::Button::new(RichText::new(label).strong().color(crate::widgets::contrast_text(fill))).fill(fill);
                 if ui.add_enabled(ready, button).clicked() {
                     self.error = None;
                     if !last {
@@ -771,10 +788,14 @@ impl Wizard {
             ui.end_row();
 
             ui.label("Accent colour");
-            ui.horizontal(|ui| {
-                for colour in LIST_COLORS {
-                    if swatch(ui, colour, s.accent == colour).clicked() {
-                        s.accent = colour;
+            // The accents of the theme on screen; the light and dark themes
+            // both take the one picked.
+            let shown = theme::chosen(s, ui.visuals().dark_mode);
+            let now = theme::resolve(s, shown).accent;
+            ui.horizontal_wrapped(|ui| {
+                for (name, colour) in shown.named_accents() {
+                    if swatch(ui, colour, now == colour).on_hover_text(name).clicked() {
+                        set_accent(s, name, colour);
                     }
                 }
             });
@@ -958,10 +979,20 @@ fn bullet(ui: &mut egui::Ui, icon: Icon, text: &str) {
 }
 
 /// A round colour to pick.
-fn swatch(ui: &mut egui::Ui, colour: [u8; 3], chosen: bool) -> egui::Response {
+/// Makes the accent `name` (`colour` in the theme on screen) the accent of
+/// the light and the dark theme, each in its own shade of it if it has one.
+fn set_accent(s: &mut Settings, name: &str, colour: egui::Color32) {
+    for dark in [false, true] {
+        let t = theme::chosen(s, dark);
+        let own = t.named_accents().find(|(n, _)| *n == name).map_or(colour, |(_, c)| c);
+        theme::set_color(s, t, theme::Token::Accent, own);
+    }
+}
+
+fn swatch(ui: &mut egui::Ui, colour: egui::Color32, chosen: bool) -> egui::Response {
     let (rect, response) = ui.allocate_exact_size(egui::vec2(22.0, 22.0), egui::Sense::click());
     let painter = ui.painter();
-    painter.circle_filled(rect.center(), 8.0, theme::rgb(colour));
+    painter.circle_filled(rect.center(), 8.0, colour);
     if chosen || response.hovered() {
         let stroke = egui::Stroke::new(if chosen { 2.0 } else { 1.0 }, ui.visuals().text_color());
         painter.circle_stroke(rect.center(), 10.5, stroke);
@@ -1125,7 +1156,8 @@ pub fn show(ctx: &egui::Context, st: &mut AppState) {
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     let ok = dialog.step.status().is_ok();
                     let verb = dialog.step.verb();
-                    let button = egui::Button::new(RichText::new(verb).strong().color(egui::Color32::WHITE)).fill(theme::accent(&st.settings));
+                    let fill = ui.visuals().hyperlink_color;
+                    let button = egui::Button::new(RichText::new(verb).strong().color(crate::widgets::contrast_text(fill))).fill(fill);
                     if ui.add_enabled(ok, button).clicked() {
                         match dialog.confirm(pass) {
                             Ok(request) => {
@@ -1166,6 +1198,8 @@ mod tests {
         let before = Look::of(&s);
         let mut changed = s.clone();
         changed.theme = ThemeChoice::Light;
+        changed.dark_theme = "dracula".into();
+        changed.density = "compact".into();
         changed.zoom = 1.25;
         changed.notes_section = false;
         changed.fonts.interface = "serif".into();
@@ -1173,6 +1207,27 @@ mod tests {
         assert_eq!(Look::of(&s), Look::of(&changed));
         before.apply(&mut s);
         assert_eq!(s, Settings::default());
+    }
+
+    #[test]
+    fn an_accent_picked_here_shows_in_the_light_and_dark_theme() {
+        let mut s = Settings::default();
+        let (light, dark) = (theme::chosen(&s, false), theme::chosen(&s, true));
+        // An accent set before in Appearance would otherwise still win.
+        theme::set_color(&mut s, dark, theme::Token::Accent, egui::Color32::from_rgb(1, 2, 3));
+        let before = Look::of(&s);
+        let teal = |t: &theme::Theme| t.named_accents().find(|(n, _)| *n == "Teal").map(|(_, c)| c).expect("teal");
+        set_accent(&mut s, "Teal", teal(light));
+        assert_eq!(theme::resolve(&s, light).accent, teal(light));
+        assert_eq!(theme::resolve(&s, dark).accent, teal(dark), "the dark theme's own shade of it");
+        // A colour the other theme has no name for goes to it as it is.
+        let odd = egui::Color32::from_rgb(10, 200, 30);
+        set_accent(&mut s, "Not a name", odd);
+        assert_eq!((theme::resolve(&s, light).accent, theme::resolve(&s, dark).accent), (odd, odd));
+        // Cancel puts back what was there.
+        before.apply(&mut s);
+        assert_eq!(theme::resolve(&s, dark).accent, egui::Color32::from_rgb(1, 2, 3));
+        assert_eq!(theme::resolve(&s, light).accent, light.colors.accent);
     }
 
     #[test]

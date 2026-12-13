@@ -1437,15 +1437,17 @@ fn paint_drag_ghost(ctx: &egui::Context, st: &AppState, id: Id, hint: Option<&st
     let Some(task) = st.store.task(id) else { return };
     let Some(pointer) = ctx.pointer_interact_pos() else { return };
     let painter = ctx.layer_painter(LayerId::new(Order::Tooltip, egui::Id::new("tempo.list.drag_ghost")));
-    let dark = ctx.global_style().visuals.dark_mode;
-    let (fill, text) = if dark { (Color32::from_rgb(48, 50, 58), Color32::from_gray(235)) } else { (Color32::WHITE, Color32::from_gray(30)) };
+    let c = crate::theme::colors(ctx.global_style().visuals.dark_mode);
+    let (fill, text) = (c.surface, c.text);
     let mut job = LayoutJob::single_section(
         if task.title.trim().is_empty() { "Untitled".to_string() } else { task.title.clone() },
         TextFormat::simple(FontId::proportional(13.0), text),
     );
     job.wrap = TextWrapping::truncate_at_width(260.0);
     let title = painter.layout_job(job);
-    let hint_g = hint.map(|h| painter.layout_no_wrap(h.to_string(), FontId::proportional(11.0), pal.accent));
+    // Readable on the card even when a theme's accent is close to its surface.
+    let hint_color = widgets::readable_on(pal.accent, fill);
+    let hint_g = hint.map(|h| painter.layout_no_wrap(h.to_string(), FontId::proportional(11.0), hint_color));
     let w = title.size().x.max(hint_g.as_ref().map_or(0.0, |g| g.size().x)) + 20.0;
     let h = title.size().y + hint_g.as_ref().map_or(0.0, |g| g.size().y + 2.0) + 12.0;
     let rect = Rect::from_min_size(pointer + vec2(14.0, 10.0), vec2(w, h));
@@ -1456,7 +1458,7 @@ fn paint_drag_ghost(ctx: &egui::Context, st: &AppState, id: Id, hint: Option<&st
     let th = title.size().y;
     painter.galley(pos2(rect.left() + 10.0, ty), title, text);
     if let Some(g) = hint_g {
-        painter.galley(pos2(rect.left() + 10.0, ty + th + 2.0), g, pal.accent);
+        painter.galley(pos2(rect.left() + 10.0, ty + th + 2.0), g, hint_color);
     }
 }
 

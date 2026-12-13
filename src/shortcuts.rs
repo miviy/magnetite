@@ -921,12 +921,6 @@ impl Keymap {
         }
     }
 
-    /// Every shortcut of `action` as shown, joined by `separator`.
-    pub fn all_hints(&self, action: Action, separator: &str) -> String {
-        let labels: Vec<String> = self.keys(action).iter().map(|c| c.label()).collect();
-        labels.join(separator)
-    }
-
     /// The action `chord` triggers now: the innermost active scope wins, and
     /// keys that type text wait until no text field has focus.
     pub fn resolve(&self, chord: Chord, active: Active) -> Option<Action> {

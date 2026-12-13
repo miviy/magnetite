@@ -76,7 +76,11 @@ const ROW_H: f32 = crate::widgets::NAV_ROW_H;
 /// Horizontal indent per tree level.
 const INDENT: f32 = 14.0;
 const OUTLINE_ROW_H: f32 = 22.0;
-const RECENT_COUNT: usize = 4;
+const RECENT_COUNT: usize = 6;
+/// Bytes of a recent note read for the words its card shows.
+const SNIPPET_BYTES: u64 = 2048;
+/// Characters of a note a card shows.
+const SNIPPET_CHARS: usize = 140;
 /// The outline panel is only shown when the note area is at least this wide.
 const OUTLINE_MIN_WIDTH: f32 = 900.0;
 /// Below this width the formatting controls get their own row in the note bar.
@@ -197,8 +201,16 @@ struct OutlineCache {
 #[derive(Default)]
 struct HomeCache {
     key: Option<ScanKey>,
+    /// Whether .txt documents were read as Markdown for the snippets.
+    markdown_in_text: bool,
     /// Indices into `entries` of the most recently modified notes.
     recent: Vec<usize>,
+    /// The first words of each recent note, read once per scan.
+    snippets: Vec<String>,
+    /// Notebooks (top-level folders) and how many notes each holds.
+    notebooks: Vec<(String, usize)>,
+    /// How many notes there are in all.
+    notes: usize,
 }
 
 /// UI state of the notes section (lives in `AppState::notes_ui`).
@@ -1682,25 +1694,114 @@ fn home_page(ui: &mut egui::Ui, st: &mut AppState) {
     let pal = theme::palette(ui, &st.settings);
     let mut actions: Vec<Action> = Vec::new();
     let key = scan_key(st);
-    if st.notes_ui.home.key != Some(key) {
-        let entries = &st.notes.entries;
-        let home = &mut st.notes_ui.home;
-        home.recent = recent_notes(entries, RECENT_COUNT);
-        home.key = Some(key);
+    let markdown_in_text = st.settings.markdown_in_text;
+    if st.notes_ui.home.key != Some(key) || st.notes_ui.home.markdown_in_text != markdown_in_text {
+        let recent = recent_notes(&st.notes.entries, RECENT_COUNT);
+        let snippets =
+            recent.iter().map(|&i| st.notes.entries.get(i).map(|e| snippet(&st.notes, e, markdown_in_text)).unwrap_or_default()).collect();
+        let (notebooks, notes) = notebook_counts(&st.notes.entries);
+        st.notes_ui.home = HomeCache { key: Some(key), markdown_in_text, recent, snippets, notebooks, notes };
     }
     egui::ScrollArea::vertical().id_salt("notes_home").auto_shrink([false, false]).show(ui, |ui| {
         let avail = ui.available_width();
-        let col = avail.min(720.0);
+        let col = (avail - 48.0).clamp(avail.min(280.0), 880.0);
         let pad = ((avail - col) / 2.0).max(0.0);
         ui.horizontal_top(|ui| {
             ui.add_space(pad);
             ui.vertical(|ui| {
                 ui.set_width(col);
                 home_contents(ui, st, &pal, &mut actions);
+                ui.add_space(32.0);
             });
         });
     });
     apply_all(ui, st, actions);
+}
+
+/// Notebooks with how many notes each holds (in any of its sections), and
+/// how many notes there are in all.
+fn notebook_counts(entries: &[NoteEntry]) -> (Vec<(String, usize)>, usize) {
+    let mut notebooks: Vec<(String, usize)> = entries.iter().filter(|e| e.is_dir && e.depth == 0).map(|e| (e.rel.clone(), 0)).collect();
+    let mut notes = 0;
+    for e in entries.iter().filter(|e| !e.is_dir) {
+        notes += 1;
+        if let Some((top, _)) = e.rel.split_once('/') {
+            if let Some(nb) = notebooks.iter_mut().find(|(rel, _)| rel == top) {
+                nb.1 += 1;
+            }
+        }
+    }
+    (notebooks, notes)
+}
+
+/// The first words of a note, for its card: in Markdown, front matter, its
+/// title heading and marks left out; other documents as written. Reads only
+/// the start of the file.
+fn snippet(store: &crate::notes::store::NoteStore, e: &NoteEntry, markdown_in_text: bool) -> String {
+    use std::io::Read;
+    let Ok(path) = store.abs(&e.rel) else { return String::new() };
+    let mut bytes = Vec::new();
+    if std::fs::File::open(path).and_then(|f| f.take(SNIPPET_BYTES).read_to_end(&mut bytes)).is_err() {
+        return String::new();
+    }
+    let markdown = Format::of(&e.rel).unwrap_or_default().editing(markdown_in_text) == Format::Markdown;
+    snippet_of(&String::from_utf8_lossy(&bytes), &e.name, markdown)
+}
+
+fn snippet_of(text: &str, title: &str, markdown: bool) -> String {
+    let mut lines = text.lines().peekable();
+    // YAML front matter.
+    if markdown && lines.peek().is_some_and(|l| l.trim() == "---") {
+        lines.next();
+        for line in lines.by_ref() {
+            if line.trim() == "---" {
+                break;
+            }
+        }
+    }
+    let mut out = String::new();
+    for line in lines {
+        if !markdown {
+            // Plain text and code keep every character; only lines join.
+            let plain = line.trim();
+            if !plain.is_empty() {
+                if !out.is_empty() {
+                    out.push(' ');
+                }
+                out.push_str(plain);
+            }
+            if out.chars().count() >= SNIPPET_CHARS {
+                break;
+            }
+            continue;
+        }
+        let plain = line
+            .trim()
+            .trim_start_matches(['#', '>', '-', '*', '+'])
+            .trim_start()
+            .trim_start_matches("[ ] ")
+            .trim_start_matches("[x] ")
+            .trim();
+        if plain.is_empty() || (out.is_empty() && plain.eq_ignore_ascii_case(title.trim())) || plain.chars().all(|c| matches!(c, '-' | '=' | '*' | '_' | '|' | ':' | ' ')) {
+            continue;
+        }
+        if !out.is_empty() {
+            // Lines become sentences: "Monday sync. Ship it", not "Monday sync Ship it".
+            if out.ends_with(|c: char| c.is_alphanumeric()) {
+                out.push('.');
+            }
+            out.push(' ');
+        }
+        out.extend(plain.chars().filter(|c| !matches!(c, '*' | '_' | '`' | '[' | ']')));
+        if out.chars().count() >= SNIPPET_CHARS {
+            break;
+        }
+    }
+    if out.chars().count() > SNIPPET_CHARS {
+        let cut: String = out.chars().take(SNIPPET_CHARS).collect();
+        return format!("{}\u{2026}", cut.trim_end());
+    }
+    out
 }
 
 fn section_caption(ui: &mut egui::Ui, text: &str, pal: &Palette) {
@@ -1708,13 +1809,34 @@ fn section_caption(ui: &mut egui::Ui, text: &str, pal: &Palette) {
     ui.add_space(2.0);
 }
 
+/// The title of a part of the Notes page.
+fn home_heading(ui: &mut egui::Ui, text: &str) {
+    ui.label(RichText::new(text).font(theme::bold(13.5)).color(ui.visuals().strong_text_color()));
+    ui.add_space(8.0);
+}
+
 fn home_contents(ui: &mut egui::Ui, st: &AppState, pal: &Palette, actions: &mut Vec<Action>) {
-    ui.add_space(24.0);
+    let home = &st.notes_ui.home;
+    ui.add_space(28.0);
     ui.horizontal(|ui| {
-        ui.label(RichText::new("Notes").font(theme::bold(24.0)));
+        ui.vertical(|ui| {
+            ui.label(RichText::new("Notes").font(theme::bold(24.0)).color(ui.visuals().strong_text_color()));
+            let notebooks = home.notebooks.len();
+            let summary = match (home.notes, notebooks) {
+                (0, _) => "Nothing written yet.".to_owned(),
+                (n, 0) => plural(n, "note"),
+                (n, b) => format!("{} in {}", plural(n, "note"), plural(b, "notebook")),
+            };
+            ui.label(RichText::new(summary).color(pal.muted));
+        });
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            if icons::labeled_button(ui, Icon::Plus, "New note").clicked() {
+            let accent = pal.accent;
+            let new = egui::Button::new(RichText::new("New note").color(crate::widgets::contrast_text(accent))).fill(accent).stroke(egui::Stroke::NONE);
+            if ui.add(new).on_hover_text(st.keymap.tip("A new note in your Notes database", Shortcut::NewNote)).clicked() {
                 actions.push(Action::NewNote(None));
+            }
+            if icons::labeled_button(ui, Icon::Calendar, "Today").on_hover_text("Open today\u{2019}s daily note").clicked() {
+                actions.push(Action::Daily);
             }
             let tip = st.keymap.tip("Open a document from any folder to read or edit it. New notes still go to your Notes database.", Shortcut::OpenFile);
             if icons::labeled_button(ui, Icon::Folder, "Open file\u{2026}").on_hover_text(tip).clicked() {
@@ -1726,44 +1848,141 @@ fn home_contents(ui: &mut egui::Ui, st: &AppState, pal: &Palette, actions: &mut 
         ui.add_space(12.0);
         linking::problems_banner(ui, st, pal, actions);
     }
-    if !st.notes_ui.home.recent.is_empty() {
-        ui.add_space(18.0);
-        section_caption(ui, "Recently edited", pal);
-        let now = SystemTime::now();
-        for &i in &st.notes_ui.home.recent {
-            if let Some(entry) = st.notes.entries.get(i) {
-                if recent_row(ui, entry, now, pal).clicked() {
-                    actions.push(Action::Open(entry.rel.clone()));
-                }
+    let now = SystemTime::now();
+    let recent: Vec<(&NoteEntry, &str)> = home
+        .recent
+        .iter()
+        .enumerate()
+        .filter_map(|(n, &i)| st.notes.entries.get(i).map(|e| (e, home.snippets.get(n).map_or("", String::as_str))))
+        .collect();
+    if recent.is_empty() {
+        ui.add_space(28.0);
+        empty_home(ui, pal, actions);
+    } else {
+        ui.add_space(26.0);
+        home_heading(ui, "Recently edited");
+        card_grid(ui, recent.len(), 220.0, 112.0, |ui, n, rect| {
+            let (e, words) = recent[n];
+            if note_card(ui, rect, e, words, now, pal).clicked() {
+                actions.push(Action::Open(e.rel.clone()));
             }
-        }
+        });
+    }
+    if !home.notebooks.is_empty() {
+        ui.add_space(26.0);
+        home_heading(ui, "Notebooks");
+        card_grid(ui, home.notebooks.len(), 180.0, 58.0, |ui, n, rect| {
+            let (rel, count) = &home.notebooks[n];
+            if notebook_card(ui, rect, rel, *count, pal).on_hover_text("Show it in the sidebar").clicked() {
+                actions.push(Action::RevealDir(rel.clone()));
+            }
+        });
     }
     outside::recent_section(ui, st, pal, actions);
 }
 
-fn recent_row(ui: &mut egui::Ui, e: &NoteEntry, now: SystemTime, pal: &Palette) -> egui::Response {
-    let (rect, resp) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 38.0), Sense::click());
-    if ui.is_rect_visible(rect) {
-        let vis = ui.visuals();
-        let painter = ui.painter();
-        if resp.hovered() {
-            painter.rect_filled(rect, 6.0, pal.card_hover);
+fn plural(n: usize, what: &str) -> String {
+    if n == 1 { format!("1 {what}") } else { format!("{n} {what}s") }
+}
+
+/// Lays out `count` cards at least `min_w` wide, as many to a line as fit,
+/// and draws each with `card(ui, index, rect)`.
+fn card_grid(ui: &mut egui::Ui, count: usize, min_w: f32, h: f32, mut card: impl FnMut(&mut egui::Ui, usize, egui::Rect)) {
+    const GAP: f32 = 12.0;
+    let width = ui.available_width();
+    let per_line = (((width + GAP) / (min_w + GAP)).floor() as usize).clamp(1, 4);
+    let card_w = (width - GAP * (per_line - 1) as f32) / per_line as f32;
+    for line in 0..count.div_ceil(per_line) {
+        if line > 0 {
+            ui.add_space(GAP);
         }
-        let show_date = rect.width() >= 320.0;
-        let x = rect.left() + 4.0;
-        let max_w = rect.right() - x - if show_date { 105.0 } else { 4.0 };
-        paint_label(painter, egui::pos2(x, rect.top() + 13.0), &e.name, e.shown_ext(), FontId::proportional(14.0), vis.text_color(), pal.muted, max_w);
-        let parent = parent_rel(&e.rel);
-        let place = if parent.is_empty() { "Top level" } else { parent };
-        paint_truncated(painter, egui::pos2(x, rect.top() + 28.0), place, FontId::proportional(11.5), pal.muted, max_w);
-        if let Some(time) = e.modified.filter(|_| show_date) {
-            painter.text(
-                egui::pos2(rect.right() - 4.0, rect.center().y), Align2::RIGHT_CENTER, relative_time(time, now),
-                FontId::proportional(12.0), pal.muted,
-            );
+        let (row, _) = ui.allocate_exact_size(egui::vec2(width, h), Sense::hover());
+        for col in 0..per_line {
+            let n = line * per_line + col;
+            if n >= count {
+                break;
+            }
+            let x = row.left() + col as f32 * (card_w + GAP);
+            card(ui, n, egui::Rect::from_min_size(egui::pos2(x, row.top()), egui::vec2(card_w, h)));
         }
     }
+}
+
+/// A card's background, lifted while hovered.
+fn paint_card(ui: &egui::Ui, rect: egui::Rect, hovered: bool, pal: &Palette) {
+    let fill = if hovered { pal.card_hover } else { pal.card };
+    let stroke = egui::Stroke::new(1.0, if hovered { theme::mix(pal.border, pal.accent, 0.35) } else { pal.border });
+    ui.painter().rect(rect, theme::radius() + 3.0, fill, stroke, egui::StrokeKind::Inside);
+}
+
+fn note_card(ui: &mut egui::Ui, rect: egui::Rect, e: &NoteEntry, words: &str, now: SystemTime, pal: &Palette) -> egui::Response {
+    let resp = ui.interact(rect, ui.id().with(("note_card", &e.rel)), Sense::click());
+    resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, e.label()));
+    if !ui.is_rect_visible(rect) {
+        return resp;
+    }
+    paint_card(ui, rect, resp.hovered(), pal);
+    let inner = rect.shrink2(egui::vec2(14.0, 12.0));
+    let painter = ui.painter_at(rect);
+    let text = ui.visuals().strong_text_color();
+    paint_label(&painter, inner.left_top() + egui::vec2(0.0, 8.0), &e.name, e.shown_ext(), FontId::proportional(14.5), text, pal.muted, inner.width());
+    let body = if words.is_empty() { "Empty note" } else { words };
+    let mut job = LayoutJob::single_section(body.to_owned(), TextFormat::simple(FontId::proportional(12.5), pal.muted));
+    job.wrap = TextWrapping { max_width: inner.width(), max_rows: 2, break_anywhere: false, overflow_character: Some('\u{2026}') };
+    painter.galley(inner.left_top() + egui::vec2(0.0, 24.0), painter.layout_job(job), pal.muted);
+    let parent = parent_rel(&e.rel);
+    let place = if parent.is_empty() { "Top level" } else { parent };
+    let when = e.modified.map(|t| relative_time(t, now)).unwrap_or_default();
+    let footer = if when.is_empty() { place.to_owned() } else { format!("{place}  \u{b7}  {when}") };
+    paint_truncated(&painter, egui::pos2(inner.left(), inner.bottom() - 7.0), &footer, FontId::proportional(11.5), pal.muted, inner.width());
     resp
+}
+
+fn notebook_card(ui: &mut egui::Ui, rect: egui::Rect, rel: &str, count: usize, pal: &Palette) -> egui::Response {
+    let resp = ui.interact(rect, ui.id().with(("notebook_card", rel)), Sense::click());
+    resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, rel));
+    if !ui.is_rect_visible(rect) {
+        return resp;
+    }
+    paint_card(ui, rect, resp.hovered(), pal);
+    let painter = ui.painter_at(rect);
+    let icon_at = egui::pos2(rect.left() + 24.0, rect.center().y);
+    painter.circle_filled(icon_at, 14.0, theme::mix(pal.card, pal.accent, 0.16));
+    icons::paint(&painter, icon_at, Icon::Notebook, pal.accent);
+    let x = rect.left() + 48.0;
+    let w = rect.right() - x - 12.0;
+    paint_truncated(&painter, egui::pos2(x, rect.center().y - 9.0), rel, FontId::proportional(14.0), ui.visuals().strong_text_color(), w);
+    paint_truncated(&painter, egui::pos2(x, rect.center().y + 9.0), &plural(count, "note"), FontId::proportional(11.5), pal.muted, w);
+    resp
+}
+
+/// What the page shows before there is any note: a way to start.
+fn empty_home(ui: &mut egui::Ui, pal: &Palette, actions: &mut Vec<Action>) {
+    egui::Frame::new()
+        .fill(pal.card)
+        .stroke(egui::Stroke::new(1.0, pal.border))
+        .corner_radius(theme::radius() + 3.0)
+        .inner_margin(egui::Margin::same(24))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.vertical_centered(|ui| {
+                ui.label(RichText::new("Start your first note").font(theme::bold(16.0)));
+                ui.add_space(4.0);
+                ui.label(RichText::new("Notes are plain files in your Notes database, so other apps can open them too.").color(pal.muted));
+                ui.add_space(12.0);
+                ui.horizontal(|ui| {
+                    // Centre the two buttons.
+                    let w = 220.0_f32.min(ui.available_width());
+                    ui.add_space(((ui.available_width() - w) / 2.0).max(0.0));
+                    if ui.button("New note").clicked() {
+                        actions.push(Action::NewNote(None));
+                    }
+                    if ui.button("Today\u{2019}s daily note").clicked() {
+                        actions.push(Action::Daily);
+                    }
+                });
+            });
+        });
 }
 
 // ---------------------------------------------------------------------------
@@ -2221,6 +2440,11 @@ fn apply(ui: &egui::Ui, st: &mut AppState, action: Action) {
             nui.current_folder = Some(rel);
         }
         Action::RevealDir(rel) => {
+            if !st.notes_ui.filter.is_empty() {
+                // It may hide the folder.
+                st.notes_ui.filter.clear();
+                st.notes_ui.filter_dirty = true;
+            }
             reveal_folder(&mut st.notes_ui, &rel);
             st.notes_ui.scroll_to = Some(rel);
         }
@@ -3887,6 +4111,51 @@ mod tests {
     }
 
     #[test]
+    fn note_cards_show_the_first_words_without_markdown() {
+        let text = "---\ntags: [a]\n---\n# Meeting notes\n\n## Monday sync\n- [ ] Ship **the** redesign\n> Follow up\n";
+        assert_eq!(snippet_of(text, "Meeting notes", true), "Monday sync. Ship the redesign. Follow up");
+        assert_eq!(snippet_of("", "Empty", true), "");
+        assert_eq!(snippet_of("# Title only\n", "Title only", true), "");
+        let long = "word ".repeat(100);
+        for markdown in [true, false] {
+            let cut = snippet_of(&long, "x", markdown);
+            assert!(cut.ends_with('\u{2026}') && cut.chars().count() <= SNIPPET_CHARS + 1);
+            // Never splits a character.
+            assert!(snippet_of(&"\u{e9}".repeat(300), "x", markdown).chars().all(|c| c == '\u{e9}' || c == '\u{2026}'));
+        }
+    }
+
+    #[test]
+    fn plain_text_and_code_cards_keep_every_character() {
+        assert_eq!(snippet_of("-42\n\nuser_id = a_b\n", "Numbers.txt", false), "-42 user_id = a_b");
+        assert_eq!(snippet_of("---\n# not a title\n[x] done\n", "Numbers.txt", false), "--- # not a title [x] done");
+    }
+
+    #[test]
+    fn notebooks_count_the_notes_in_all_their_sections() {
+        let e = |rel: &str, is_dir: bool| NoteEntry {
+            rel: rel.into(),
+            name: rel.rsplit('/').next().unwrap_or(rel).into(),
+            is_dir,
+            depth: rel.matches('/').count(),
+            modified: None,
+            format: (!is_dir).then_some(Format::Markdown),
+            len: 0,
+        };
+        let entries = vec![
+            e("School", true),
+            e("School/Biology", true),
+            e("School/Biology/Cells.md", false),
+            e("School/Essay.md", false),
+            e("Work", true),
+            e("Reading.md", false),
+        ];
+        let (notebooks, notes) = notebook_counts(&entries);
+        assert_eq!(notebooks, vec![("School".to_owned(), 2), ("Work".to_owned(), 0)]);
+        assert_eq!(notes, 3);
+    }
+
+    #[test]
     fn relative_times() {
         let now = SystemTime::UNIX_EPOCH + Duration::from_secs(10_000_000);
         let ago_s = |s: u64| relative_time(now - Duration::from_secs(s), now);
@@ -4406,6 +4675,14 @@ mod tests {
         st.notes_ui.new_folder.as_mut().unwrap().buf = "Hidden tree notebook".into();
         run(&mut st, vec![Action::CommitNewFolder], 700.0);
         assert!(is_dir(&st.notes.entries, "Hidden tree notebook"));
+
+        // Showing a notebook in the sidebar (its card on the home page) clears
+        // a filter that would hide it.
+        st.notes_ui.filter = "recursion".into();
+        st.notes_ui.filter_dirty = true;
+        run(&mut st, vec![Action::RevealDir("Hidden tree notebook".into())], 700.0);
+        assert!(st.notes_ui.filter.is_empty());
+        assert_eq!(st.notes_ui.scroll_to.as_deref(), Some("Hidden tree notebook"));
 
         // The Print button and menu item wait for the editor too, then print.
         crate::notes::print::PRINTED.take();

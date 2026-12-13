@@ -183,7 +183,6 @@ pub struct AppState {
     pub settings_tab: crate::settings_ui::SettingsTab,
     /// A page was asked for (`settings_ui::open_tab`): show it rather than search results.
     pub settings_tab_asked: bool,
-    pub show_shortcuts: bool,
     /// Hide sidebar + detail panel (distraction-free writing / focus).
     pub focus_mode: bool,
     /// Request keyboard focus on the quick-add field next frame.
@@ -314,7 +313,6 @@ impl AppState {
             show_settings: false,
             settings_tab: Default::default(),
             settings_tab_asked: false,
-            show_shortcuts: false,
             focus_mode: false,
             focus_quick_add: false,
             quick_add_text: String::new(),

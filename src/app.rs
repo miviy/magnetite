@@ -18,7 +18,7 @@ use crate::icons::{self, Icon};
 use crate::theme;
 use crate::views::{self, DragTask};
 use crate::customize::{LayoutItem, TaskNav};
-use crate::shortcuts::{Action, Active, Keymap, Scope, MAC};
+use crate::shortcuts::{Action, Active, Scope};
 use crate::widgets::{self, NavMark};
 
 const TASK_SAVE_DEBOUNCE: Duration = Duration::from_millis(600);
@@ -63,11 +63,44 @@ impl SidebarCounts {
     }
 }
 
+/// The parts of the look `theme::apply` reads besides the tuple in
+/// `MagnetiteApp::applied_theme`.
+#[derive(Clone, Debug, PartialEq)]
+struct Look {
+    light: String,
+    dark: String,
+    colors: std::collections::BTreeMap<String, std::collections::BTreeMap<String, String>>,
+    corners: u32,
+    density: String,
+}
+
+impl Look {
+    fn of(s: &model::Settings) -> Self {
+        Look {
+            light: s.light_theme.clone(),
+            dark: s.dark_theme.clone(),
+            colors: s.theme_colors.clone(),
+            corners: s.corner_radius.to_bits(),
+            density: s.density.clone(),
+        }
+    }
+
+    fn same_as(&self, s: &model::Settings) -> bool {
+        self.light == s.light_theme
+            && self.dark == s.dark_theme
+            && self.colors == s.theme_colors
+            && self.corners == s.corner_radius.to_bits()
+            && self.density == s.density
+    }
+}
+
 pub struct MagnetiteApp {
     st: AppState,
     /// Theme, accent, zoom (percent), reduce motion and the 24-hour clock
     /// as last applied to the style.
     applied_theme: Option<(ThemeChoice, [u8; 3], u32, bool, bool)>,
+    /// The themes, changed colours, corners and density as last applied.
+    applied_look: Option<Look>,
     applied_tooltips: Option<(bool, u16)>,
     applied_fonts: Option<crate::model::FontSettings>,
     /// Which font files in use could be loaded when the fonts were built,
@@ -87,8 +120,10 @@ pub struct MagnetiteApp {
     assistants: Option<crate::mcp::bridge::Listener>,
     /// Settings > MCP as last applied (listening, saved).
     applied_mcp: Option<crate::model::McpSettings>,
-    /// A release the daily check found, announced once the window shows.
+    /// A release the automatic check found, announced once the window shows.
     update_notice: Option<crate::updates::Release>,
+    /// Whether the automatic update check ran since Magnetite opened.
+    checked_this_launch: bool,
 }
 
 impl MagnetiteApp {
@@ -98,6 +133,7 @@ impl MagnetiteApp {
         let mut app = Self {
             st,
             applied_theme: None,
+            applied_look: None,
             applied_tooltips: None,
             applied_fonts: None,
             applied_files: (Vec::new(), Instant::now()),
@@ -106,6 +142,7 @@ impl MagnetiteApp {
             discard_on_exit: false,
             close_wait: None,
             update_notice: None,
+            checked_this_launch: false,
             was_focused: true,
             keyboard_focus_last_frame: false,
             assistants: None,
@@ -291,9 +328,12 @@ impl MagnetiteApp {
             self.applied_tooltips = Some(tooltips);
         }
         let key = (s.theme, s.accent, (s.zoom * 100.0).round() as u32, s.reduce_motion, s.clock_24h);
-        if self.applied_theme != Some(key) {
+        // Compared in place: nothing is cloned on a frame where it is unchanged.
+        let look_same = self.applied_look.as_ref().is_some_and(|l| l.same_as(s));
+        if self.applied_theme != Some(key) || !look_same {
             theme::apply(ctx, s);
             self.applied_theme = Some(key);
+            self.applied_look = Some(Look::of(s));
         }
     }
 
@@ -367,11 +407,7 @@ impl MagnetiteApp {
         if st.show_settings {
             if !self.keyboard_focus_last_frame && !egui::Popup::is_any_open(ctx)
                 && ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape)) {
-                if st.show_shortcuts {
-                    st.show_shortcuts = false;
-                } else {
-                    st.show_settings = false;
-                }
+                st.show_settings = false;
             }
             return;
         }
@@ -382,8 +418,6 @@ impl MagnetiteApp {
             && ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape)) {
             if st.palette.open {
                 st.palette.open = false;
-            } else if st.show_shortcuts {
-                st.show_shortcuts = false;
             } else if st.section == Section::Notes && st.notes_ui.close_history() {
                 // Back from version history to the note.
             } else if st.section == Section::Notes && st.notes_ui.close_graph() {
@@ -410,7 +444,7 @@ impl MagnetiteApp {
                     st.toast_ok("Saved");
                 }
             }
-            Action::Help => st.show_shortcuts = !st.show_shortcuts,
+            Action::Help => crate::settings_ui::open_tab(st, crate::settings_ui::SettingsTab::Shortcuts),
             Action::ZoomIn | Action::ZoomOut => {
                 let step = if action == Action::ZoomIn { 0.1 } else { -0.1 };
                 // Match egui's zoom steps and bounds, but accumulate within this pass.
@@ -588,15 +622,21 @@ impl MagnetiteApp {
         next
     }
 
-    /// The daily update check, when chosen, and what checks and installs
-    /// report. Returns when to redraw a download's progress.
+    /// The automatic update check, when chosen and due, and what checks and
+    /// installs report. Returns when to redraw a download's progress.
     fn updates(&mut self, ctx: &egui::Context) -> Option<Duration> {
         let st = &mut self.st;
-        let due = st.settings.check_for_updates && st.settings.update_checked_on != Some(st.today);
-        if due && !st.updater.busy() && crate::updates::unavailable().is_none() {
-            st.settings.update_checked_on = Some(st.today);
-            st.settings_dirty = true;
-            st.updater.check(true);
+        if st.settings.check_for_updates && !st.updater.busy() {
+            let s = &st.settings;
+            let frequency = crate::updates::Frequency::from_id(&s.update_frequency);
+            let now = chrono::Local::now().naive_local();
+            let due = crate::updates::check_due(frequency, s.update_weekday, s.update_hour, s.update_checked_on, now, self.checked_this_launch);
+            if due && crate::updates::unavailable().is_none() {
+                st.settings.update_checked_on = Some(now.date());
+                st.settings_dirty = true;
+                self.checked_this_launch = true;
+                st.updater.check(true);
+            }
         }
         let (event, poll) = st.updater.tick(ctx);
         match event {
@@ -896,7 +936,7 @@ impl MagnetiteApp {
         let folder = list.folder;
         let sel = Selection::List(lid);
         let muted = ui.visuals().weak_text_color();
-        let accent = theme::accent(&st.settings);
+        let accent = ui.visuals().hyperlink_color;
         let r = widgets::nav_row(ui, st.selection == sel, NavMark::Dot(color), &name, Some((count, muted)), indent, accent);
         // Drop target: dragging a task here moves it to this list.
         if let Some(p) = r.dnd_hover_payload::<DragTask>() {
@@ -1004,9 +1044,6 @@ impl MagnetiteApp {
                 ui.spacing_mut().item_spacing.x = 2.0;
                 if icons::button(ui, Icon::Gear, st.show_settings, &st.keymap.tip("Settings", Action::Settings)).clicked() {
                     st.show_settings = !st.show_settings;
-                }
-                if bar.shortcuts && icons::button(ui, Icon::Keyboard, st.show_shortcuts, &st.keymap.tip("Keyboard shortcuts", Action::Help)).clicked() {
-                    st.show_shortcuts = !st.show_shortcuts;
                 }
                 if st.settings.focus_timer || bar.save_status {
                     icons::separator(ui);
@@ -1149,6 +1186,7 @@ impl MagnetiteApp {
             let sidebar_id = egui::Id::new("sidebar");
             let preferred = self.st.settings.sidebar_width.clamp(160.0, sidebar_limit);
             let r = egui::Panel::left(sidebar_id)
+                .frame(egui::Frame::side_top_panel(ui.style()).fill(theme::sidebar_fill(ui)).inner_margin(egui::Margin { left: 8, right: 8, top: 2, bottom: 2 }))
                 .resizable(true)
                 .default_size(preferred)
                 .size_range(160.0..=sidebar_limit)
@@ -1215,8 +1253,9 @@ impl MagnetiteApp {
                 ui.label(&c.message);
                 ui.add_space(12.0);
                 ui.horizontal(|ui| {
-                    let danger = Color32::from_rgb(210, 60, 50);
-                    if ui.add(egui::Button::new(RichText::new(&c.confirm_label).color(Color32::WHITE)).fill(danger)).clicked() {
+                    let danger = theme::current(ui).danger;
+                    let label = RichText::new(&c.confirm_label).color(widgets::contrast_text(danger));
+                    if ui.add(egui::Button::new(label).fill(danger).stroke(egui::Stroke::NONE)).clicked() {
                         confirmed = true;
                     }
                     if ui.button("Cancel").clicked() {
@@ -1306,20 +1345,6 @@ impl MagnetiteApp {
         views::calendar::planner::dialogs(ctx, st);
         views::calendar::planner::dropped_files(ctx, st);
 
-        if st.show_shortcuts {
-            let mut open = true;
-            let mut customize = false;
-            egui::Window::new("Keyboard shortcuts")
-                .open(&mut open)
-                .collapsible(false)
-                .resizable(false)
-                .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
-                .show(ctx, |ui| customize = shortcuts_help(ui, &st.keymap, &st.settings));
-            st.show_shortcuts = open && !customize;
-            if customize {
-                crate::settings_ui::open_tab(st, crate::settings_ui::SettingsTab::Shortcuts);
-            }
-        }
     }
 
     fn run_confirm(st: &mut AppState, action: ConfirmAction) {
@@ -1395,19 +1420,28 @@ impl MagnetiteApp {
             .interactable(true)
             .show(ctx, |ui| {
                 ui.set_max_width(360.0);
+                let c = theme::current(ui);
                 for (i, t) in self.st.toasts.iter().enumerate() {
-                    let (bg, fg) = match t.kind {
-                        ToastKind::Error => (Color32::from_rgb(120, 32, 30), Color32::WHITE),
-                        ToastKind::Success => (Color32::from_rgb(34, 90, 52), Color32::WHITE),
-                        ToastKind::Info => (Color32::from_rgb(52, 54, 62), Color32::WHITE),
+                    // Toasts look like the theme's cards; errors and successes
+                    // add a dot of their colour.
+                    let (bg, fg) = (c.surface, c.text);
+                    let dot = match t.kind {
+                        ToastKind::Error => Some(c.danger),
+                        ToastKind::Success => Some(c.success),
+                        ToastKind::Info => None,
                     };
                     egui::Frame::new()
                         .fill(bg)
-                        .corner_radius(8)
+                        .stroke(egui::Stroke::new(1.0, c.border))
+                        .corner_radius(theme::radius() + 3.0)
                         .inner_margin(egui::Margin::symmetric(12, 8))
-                        .shadow(egui::Shadow { offset: [0, 2], blur: 8, spread: 0, color: Color32::from_black_alpha(60) })
+                        .shadow(egui::Shadow { offset: [0, 4], blur: 14, spread: 0, color: Color32::from_black_alpha(50) })
                         .show(ui, |ui| {
                             ui.horizontal(|ui| {
+                                if let Some(dot) = dot {
+                                    let (rect, _) = ui.allocate_exact_size(egui::vec2(8.0, 16.0), egui::Sense::hover());
+                                    ui.painter().circle_filled(rect.center(), 3.5, dot);
+                                }
                                 ui.label(RichText::new(&t.text).color(fg));
                                 let can_undo = t.undo_task.is_some() || t.undo_event.is_some();
                                 if can_undo && ui.add(egui::Button::new(RichText::new("Undo").strong().color(fg)).frame(false)).clicked() {
@@ -1482,9 +1516,9 @@ impl eframe::App for MagnetiteApp {
             // As tall as a system title bar, with the window buttons flush right.
             let right = if cfg!(target_os = "macos") { 6 } else { 0 };
             top.exact_size(crate::chrome::BAR_H)
-                .frame(egui::Frame::side_top_panel(ui.style()).inner_margin(egui::Margin { left: 6, right, top: 0, bottom: 0 }))
+                .frame(egui::Frame::side_top_panel(ui.style()).fill(theme::sidebar_fill(ui)).inner_margin(egui::Margin { left: 6, right, top: 0, bottom: 0 }))
         } else {
-            top.frame(egui::Frame::side_top_panel(ui.style()).inner_margin(egui::Margin::symmetric(6, 5)))
+            top.frame(egui::Frame::side_top_panel(ui.style()).fill(theme::sidebar_fill(ui)).inner_margin(egui::Margin::symmetric(6, 5)))
         };
         top.show(ui, |ui| self.top_bar(ui));
         self.content_panels(ui);
@@ -1620,65 +1654,6 @@ fn fit_text(ui: &egui::Ui, s: &str, max_w: f32, font: egui::FontId) -> String {
         }
     }
     chars[..lo].iter().collect::<String>() + "…"
-}
-
-/// The Keyboard shortcuts window: the shortcuts in effect, grouped by where
-/// they work. Returns true when the person asked to change them.
-fn shortcuts_help(ui: &mut egui::Ui, keymap: &Keymap, s: &model::Settings) -> bool {
-    let on = |a: &Action| a.section().is_none_or(|sec| sec.enabled(s));
-    let group = |ui: &mut egui::Ui, scope: Scope| {
-        let mut rows: Vec<(&str, String)> = Action::ALL
-            .iter()
-            .filter(|a| a.scope() == scope && on(a))
-            .filter_map(|a| {
-                let keys = keymap.all_hints(*a, "  or  ");
-                (!keys.is_empty()).then(|| (a.label(), keys))
-            })
-            .collect();
-        // Keys that can't be changed.
-        match scope {
-            Scope::Anywhere => rows.push(("Close, cancel or deselect", "Esc".into())),
-            Scope::Editor if s.notes_section => rows.push(("Indent / outdent list item", "Tab  /  Shift+Tab".into())),
-            Scope::Calendar if s.calendar_section => rows.extend([
-                ("New event on the selected day", "Enter".into()),
-                ("Day / Week / Month", "D  /  W  /  M".into()),
-                ("Previous / next period", "PgUp  /  PgDn".into()),
-                ("Go to today", "T  or  Home".into()),
-                ("Move the selected day", "Arrow keys".into()),
-            ]),
-            _ => {}
-        }
-        if rows.is_empty() {
-            return;
-        }
-        ui.label(RichText::new(scope.label()).font(theme::bold(14.0)));
-        // One minimum width keeps the keys of every group in one column.
-        egui::Grid::new(("shortcuts", scope)).num_columns(2).min_col_width(172.0).spacing([24.0, 5.0]).striped(true).show(ui, |ui| {
-            for (label, keys) in rows {
-                ui.label(label);
-                ui.label(RichText::new(keys).monospace());
-                ui.end_row();
-            }
-        });
-        ui.add_space(10.0);
-    };
-    let max_h = (ui.ctx().content_rect().height() - 160.0).max(160.0);
-    egui::ScrollArea::vertical().max_height(max_h).auto_shrink([true, true]).show(ui, |ui| {
-        if ui.ctx().content_rect().width() >= 900.0 {
-            ui.horizontal_top(|ui| {
-                ui.vertical(|ui| [Scope::Anywhere, Scope::Tasks, Scope::TaskList].into_iter().for_each(|sc| group(ui, sc)));
-                ui.add_space(28.0);
-                ui.vertical(|ui| [Scope::Calendar, Scope::Note, Scope::Editor].into_iter().for_each(|sc| group(ui, sc)));
-            });
-        } else {
-            Scope::ALL.into_iter().for_each(|sc| group(ui, sc));
-        }
-    });
-    ui.separator();
-    let modified = if MAC { "\u{2318}, Ctrl or Option" } else { "Ctrl or Alt" };
-    ui.label(RichText::new(format!("Keys without {modified} work when no text field has focus.")).small().color(ui.visuals().weak_text_color()));
-    ui.add_space(2.0);
-    ui.button("Customize shortcuts\u{2026}").on_hover_text("Settings > Shortcuts").clicked()
 }
 
 #[cfg(test)]
@@ -3594,10 +3569,13 @@ mod entry_tests {
         w.key(Key::N, Modifiers::COMMAND);
         assert!(!w.ctx.memory(|m| m.has_focus(quick_add)));
         assert!(visible(&w, &format!("Press {} to add a task", new.label())), "hints follow the change");
+        // F1 opens Settings > Shortcuts, which shows the new keys.
         w.key(Key::F1, Modifiers::NONE);
         w.frame(vec![]);
-        assert!(visible(&w, "Keyboard shortcuts") && visible(&w, &new.label()) && !visible(&w, &old.label()));
-        w.key(Key::F1, Modifiers::NONE);
+        assert!(w.app.st.show_settings && w.app.st.settings_tab == crate::settings_ui::SettingsTab::Shortcuts);
+        assert!(visible(&w, &new.label()) && !visible(&w, &old.label()));
+        w.key(Key::Escape, Modifiers::NONE);
+        assert!(!w.app.st.show_settings);
         w.key(Key::T, Modifiers::COMMAND | Modifiers::ALT);
         assert!(w.ctx.memory(|m| m.has_focus(quick_add)));
 

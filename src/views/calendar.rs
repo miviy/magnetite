@@ -725,7 +725,6 @@ fn keyboard(ctx: &egui::Context, st: &AppState, cs: &mut CalState, monday: bool)
         || st.cal.busy()
         || st.palette.open
         || st.show_settings
-        || st.show_shortcuts
         || st.confirm.is_some()
         || st.name_dialog.is_some()
         || ctx.memory(|m| m.focused().is_some())
@@ -1375,7 +1374,7 @@ fn month_grid(
         let label = if date.day() == 1 { date.format("%b %-d").to_string() } else { date.day().to_string() };
         let is_today = date == st.today;
         let num_color = if is_today {
-            Color32::WHITE
+            widgets::contrast_text(pal.accent)
         } else if in_month {
             text_color
         } else {
@@ -1695,7 +1694,7 @@ fn week_view(
         let is_today = date == st.today;
         let name_color = if is_today { pal.accent } else { pal.muted };
         painter.text(egui::pos2(hr.center().x, hr.top() + 10.0), Align2::CENTER_CENTER, name.to_uppercase(), FontId::proportional(10.5), name_color);
-        let num_color = if is_today { Color32::WHITE } else { text_color };
+        let num_color = if is_today { widgets::contrast_text(pal.accent) } else { text_color };
         let num = painter.layout_no_wrap(date.day().to_string(), theme::bold(17.0), num_color);
         let c = egui::pos2(hr.center().x, hr.top() + 31.0);
         if is_today {

@@ -86,6 +86,10 @@ const REMINDER_CHOICES: [u32; 5] = [5, 10, 15, 30, 60];
 const SIDE_NAV_MIN_W: f32 = 640.0;
 
 const OPEN_TAB_ID: &str = "tempo.settings.open";
+/// The close button was clicked (temp memory, for one frame).
+const CLOSE_ID: &str = "tempo.settings.close";
+/// Widest a page's column gets, so rows stay easy to follow.
+const PAGE_MAX_W: f32 = 720.0;
 const ARCHIVE_ID: &str = "tempo.settings.archive";
 const ZOOM_ID: &str = "tempo.settings.zoom_pending";
 const SEARCH_ID: &str = "tempo.settings.search";
@@ -128,7 +132,6 @@ struct Pending {
     toggle_archive: bool,
     /// (archived id, reopen as not done)
     restore: Option<(ArchivedRow, bool)>,
-    shortcuts: bool,
     /// Add a font file, or check one again.
     font: Option<fonts::FontRequest>,
     update: Option<updates::Request>,
@@ -158,11 +161,16 @@ pub fn show(ctx: &egui::Context, st: &mut AppState) {
     if std::mem::take(&mut st.settings_tab_asked) {
         query.clear();
     }
+    let style = ctx.global_style();
+    let colors = theme::colors(style.visuals.dark_mode);
+    let corners = theme::radius() + 6.0;
     egui::Window::new("Settings")
+        .title_bar(false)
+        .frame(egui::Frame::window(&style).fill(colors.base).inner_margin(0).corner_radius(corners))
         .fade_in(false)
         .fade_out(false)
         .open(&mut open)
-        .default_size([780.0, 580.0])
+        .default_size([880.0, 640.0])
         .min_size([300.0, 160.0])
         .collapsible(false)
         .pivot(egui::Align2::CENTER_CENTER)
@@ -171,18 +179,35 @@ pub fn show(ctx: &egui::Context, st: &mut AppState) {
             let pal = theme::palette(ui, &s);
             let side_navigation = ui.available_width() >= SIDE_NAV_MIN_W;
             let mut enter = false;
+            let mut close = false;
             if side_navigation {
+                let round = corners.round() as u8;
                 egui::Panel::left("settings_pages")
-                    .exact_size(186.0)
+                    .exact_size(212.0)
                     .resizable(false)
-                    .frame(egui::Frame::NONE.inner_margin(egui::Margin { right: 10, top: 4, ..Default::default() }))
+                    .show_separator_line(false)
+                    .frame(
+                        egui::Frame::NONE
+                            .fill(colors.sidebar)
+                            .corner_radius(egui::CornerRadius { nw: round, sw: round, ne: 0, se: 0 })
+                            .inner_margin(egui::Margin { left: 12, right: 12, top: 18, bottom: 10 }),
+                    )
                     .show(ui, |ui| {
-                        enter = search_field(ui, &mut query, f32::INFINITY);
+                        ui.horizontal(|ui| {
+                            ui.add_space(6.0);
+                            ui.label(RichText::new("Settings").font(theme::bold(15.0)).color(ui.visuals().strong_text_color()));
+                        });
+                        ui.add_space(10.0);
+                        enter = search_field(ui, &mut query, ui.available_width());
                         egui::ScrollArea::vertical().id_salt("settings_pages_scroll").auto_shrink([false, false]).show(ui, |ui| {
-                            ui.spacing_mut().item_spacing.y = 2.0;
+                            ui.spacing_mut().item_spacing.y = 1.0;
                             for (heading, list) in pages::NAV {
-                                ui.add_space(10.0);
-                                ui.label(RichText::new(heading).small().strong().color(ui.visuals().weak_text_color()));
+                                ui.add_space(14.0);
+                                ui.horizontal(|ui| {
+                                    ui.add_space(widgets::NAV_ICON_X);
+                                    ui.label(RichText::new(heading).size(12.0).color(ui.visuals().weak_text_color()));
+                                });
+                                ui.add_space(3.0);
                                 for &page in list {
                                     let mark = widgets::NavMark::Icon(page.icon(), None);
                                     let selected = tab == page && query.trim().is_empty();
@@ -195,37 +220,51 @@ pub fn show(ctx: &egui::Context, st: &mut AppState) {
                         });
                     });
             } else {
-                ui.horizontal(|ui| {
-                    egui::ComboBox::from_id_salt("settings_page_menu")
-                        .selected_text(tab.label())
-                        .width(150.0)
-                        .show_ui(ui, |ui| {
-                            for page in SettingsTab::all() {
-                                if ui.selectable_label(tab == page, page.label()).clicked() {
-                                    tab = page;
-                                    query.clear();
+                egui::Frame::NONE.inner_margin(egui::Margin { left: 14, right: 44, top: 14, bottom: 4 }).show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        controls::combo_box(ui, "settings_page_menu")
+                            .selected_text(tab.label())
+                            .width(150.0)
+                            .show_ui(ui, |ui| {
+                                for page in SettingsTab::all() {
+                                    if ui.selectable_label(tab == page, page.label()).clicked() {
+                                        tab = page;
+                                        query.clear();
+                                    }
                                 }
-                            }
-                        });
-                    enter = search_field(ui, &mut query, ui.available_width());
+                            });
+                        enter = search_field(ui, &mut query, ui.available_width());
+                    });
                 });
-                ui.add_space(4.0);
             }
-            let inset = egui::Margin { left: if side_navigation { 18 } else { 2 }, right: 4, ..Default::default() };
+            // Close, in the window's top right corner.
+            let window = ui.max_rect();
+            let close_rect = egui::Rect::from_min_size(egui::pos2(window.right() - 40.0, window.top() + 12.0), egui::vec2(28.0, 26.0));
+            ui.scope_builder(egui::UiBuilder::new().max_rect(close_rect), |ui| {
+                if crate::icons::button(ui, crate::icons::Icon::Close, false, "Close Settings (Esc)").clicked() {
+                    close = true;
+                }
+            });
+            let inset = if side_navigation {
+                egui::Margin { left: 32, right: 12, top: 20, bottom: 0 }
+            } else {
+                egui::Margin { left: 14, right: 6, top: 6, bottom: 0 }
+            };
             egui::Frame::NONE.inner_margin(inset).show(ui, |ui| {
                 if !query.trim().is_empty() {
                     search_results(ui, &query, enter, &s, &mut jump);
                     return;
                 }
-                controls::page_header(ui, tab.label(), tab.about());
                 egui::ScrollArea::vertical().id_salt(tab).auto_shrink([false, false]).show(ui, |ui| {
+                    // Room for the scroll bar beside the cards, and a column
+                    // that stays readable in a wide window.
+                    let width = (ui.available_width() - 20.0).clamp(0.0, PAGE_MAX_W);
+                    ui.set_max_width(width);
                     ui.spacing_mut().item_spacing.y = 6.0;
+                    controls::page_header(ui, tab.label(), tab.about());
                     let defaults = Settings::default();
                     match tab {
-                        SettingsTab::General => {
-                            let keys = st.keymap.hint(crate::shortcuts::Action::Help);
-                            pending.shortcuts = general::general(ui, &mut s, &defaults, &keys);
-                        }
+                        SettingsTab::General => general::general(ui, &mut s, &defaults),
                         SettingsTab::Appearance => general::appearance(ui, &mut s, &defaults, st.integrated_title_bar),
                         SettingsTab::Fonts => {
                             let page = fonts::FontPage { problems: &st.font_problems, failed: &st.font_failed_files, choosing: st.font_pick.is_some() };
@@ -248,9 +287,16 @@ pub fn show(ctx: &egui::Context, st: &mut AppState) {
                     if pages::has_restore(tab) && controls::restore_footer(ui, tab, pages::differs(tab, &s, &defaults)) {
                         pages::reset(tab, &mut s, &defaults);
                     }
+                    ui.add_space(20.0);
                 });
             });
+            if close {
+                ui.ctx().data_mut(|d| d.insert_temp(egui::Id::new(CLOSE_ID), true));
+            }
         });
+    if ctx.data_mut(|d| d.remove_temp::<bool>(egui::Id::new(CLOSE_ID))).is_some() {
+        open = false;
+    }
     if let Some((to, row)) = jump.to {
         tab = to;
         query.clear();
@@ -299,13 +345,8 @@ pub fn show(ctx: &egui::Context, st: &mut AppState) {
 /// The search field above the pages. Escape clears it. Returns true when
 /// Enter was pressed in it (open the first result).
 fn search_field(ui: &mut egui::Ui, query: &mut String, width: f32) -> bool {
-    let response = ui.add(
-        egui::TextEdit::singleline(query)
-            .id_salt("settings_search")
-            .hint_text("Search settings")
-            .char_limit(80)
-            .desired_width(width),
-    );
+    let id = egui::Id::new("settings_search");
+    let response = widgets::search_field_as(ui, Some(id), query, "Search settings", width);
     let response = response.on_hover_text("Find a setting by its name or what it does");
     let enter = response.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
     if response.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Escape)) {
@@ -338,6 +379,9 @@ fn search_results(ui: &mut egui::Ui, query: &str, enter: bool, s: &Settings, jum
                 };
                 if result_row(ui, entry.tab.icon(), entry.label, &place).clicked() || (i == 0 && enter) {
                     jump.to = Some((entry.tab, pages::row_to_mark(entry, s)));
+                    if entry.group == "Advanced colours" {
+                        ui.data_mut(|d| d.insert_temp(egui::Id::new(general::ADVANCED_ID), true));
+                    }
                 }
             }
         });
@@ -418,10 +462,6 @@ fn forget_mcp_state(d: &mut egui::util::IdTypeMap) {
 // Sections
 // ===========================================================================
 
-fn hex(c: [u8; 3]) -> String {
-    format!("#{:02X}{:02X}{:02X}", c[0], c[1], c[2])
-}
-
 /// Zoom changes rescale the whole UI, so a value being dragged is kept
 /// aside and applied when the mouse button is released (otherwise the
 /// slider would move under the pointer while dragging).
@@ -429,7 +469,8 @@ fn zoom_slider(ui: &mut egui::Ui, zoom: &mut f32) -> egui::Response {
     let id = temp_id(ZOOM_ID);
     let shown = (*zoom * 100.0).round().clamp(20.0, 500.0);
     let mut pct = ui.data(|d| d.get_temp::<f32>(id)).unwrap_or(shown);
-    ui.spacing_mut().slider_width = (controls::control_w(ui) - 60.0).max(40.0);
+    ui.spacing_mut().interact_size.x = 64.0;
+    ui.spacing_mut().slider_width = (controls::control_w(ui) - 64.0 - ui.spacing().item_spacing.x).max(40.0);
     let response = ui.add(egui::Slider::new(&mut pct, 20.0..=500.0)
         .step_by(5.0).fixed_decimals(0).suffix("%").clamping(egui::SliderClamping::Edits));
     if (pct - shown).abs() < 0.01 {
@@ -486,8 +527,18 @@ fn data_section(ui: &mut egui::Ui, st: &AppState, pal: &Palette, archive: Option
     let locked = st.folder_chosen.locked_reason();
     controls::group_about(ui, "Magnetite folder", Some(&about), |ui| {
         let root = st.storage.root.display().to_string();
-        controls::action_row(ui, "Folder", None, |ui| ui.add(egui::Label::new(RichText::new(&root).monospace()).selectable(true).wrap()));
-        controls::action_row(ui, "Show or copy its place", None, |ui| {
+        controls::wide_row(ui, "Folder", None, false, |ui| {
+            let field = ui.visuals().text_edit_bg_color();
+            egui::Frame::new()
+                .fill(field)
+                .stroke(ui.visuals().widgets.inactive.bg_stroke)
+                .corner_radius(theme::radius())
+                .inner_margin(egui::Margin::symmetric(10, 7))
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.add(egui::Label::new(RichText::new(&root).monospace()).selectable(true).wrap());
+                });
+            ui.add_space(8.0);
             ui.horizontal_wrapped(|ui| {
                 if controls::button(ui, "Show folder").on_hover_text("Show it in your file manager").clicked() {
                     pending.open_folder = true;
@@ -495,12 +546,11 @@ fn data_section(ui: &mut egui::Ui, st: &AppState, pal: &Palette, archive: Option
                 if controls::button(ui, "Copy path").clicked() {
                     pending.copy_path = true;
                 }
-            })
-            .response
+            });
         });
         let help = "Move or copy everything to another place, or use another folder";
         controls::action_row(ui, "Move or change", Some(help), |ui| {
-            let change = ui.add_enabled(locked.is_none(), egui::Button::new("Move or change folder\u{2026}").min_size(egui::vec2(0.0, 26.0)));
+            let change = ui.add_enabled(locked.is_none(), egui::Button::new("Move or change\u{2026}").min_size(egui::vec2(0.0, controls::ROW_H)));
             let change = match &locked {
                 Some(why) => change.on_disabled_hover_text(why.as_str()),
                 None => change.on_hover_text(help),
@@ -512,7 +562,7 @@ fn data_section(ui: &mut egui::Ui, st: &AppState, pal: &Palette, archive: Option
         });
         let help = "The setup shown the first time: folder, look and sections";
         controls::action_row(ui, "Welcome", Some(help), |ui| {
-            let again = controls::button(ui, "Run the welcome again\u{2026}").on_hover_text(help);
+            let again = controls::button(ui, "Run again\u{2026}").on_hover_text(help);
             if again.clicked() {
                 pending.welcome = true;
             }
@@ -526,7 +576,7 @@ fn data_section(ui: &mut egui::Ui, st: &AppState, pal: &Palette, archive: Option
     controls::group(ui, "Exports and archive", |ui| {
         let help = "Writes export-YYYY-MM-DD.md into the Exports folder, grouped by folder and list";
         controls::action_row(ui, "Export tasks", Some(help), |ui| {
-            let export = controls::button(ui, "\u{2b07} Export to Markdown").on_hover_text(help);
+            let export = controls::button(ui, "Export to Markdown").on_hover_text(help);
             if export.clicked() {
                 pending.export = true;
             }
@@ -534,7 +584,7 @@ fn data_section(ui: &mut egui::Ui, st: &AppState, pal: &Palette, archive: Option
         });
         controls::action_row(ui, "Archived tasks", Some("Completed tasks archived from your lists, to reopen or restore"), |ui| {
             let label = if archive.is_some() { "Hide archived tasks" } else { "Archived tasks\u{2026}" };
-            let toggle = ui.add(egui::Button::selectable(archive.is_some(), label).min_size(egui::vec2(0.0, 26.0)));
+            let toggle = ui.add(egui::Button::selectable(archive.is_some(), label).min_size(egui::vec2(0.0, controls::ROW_H)));
             if toggle.clicked() {
                 pending.toggle_archive = true;
             }
@@ -662,9 +712,6 @@ fn run_pending(ctx: &egui::Context, st: &mut AppState, p: Pending) {
         restore_archived(st, &row, reopen);
         let view = Arc::new(load_archive(&st.storage));
         ctx.data_mut(|d| d.insert_temp(temp_id(ARCHIVE_ID), view));
-    }
-    if p.shortcuts {
-        st.show_shortcuts = true;
     }
     match p.update {
         Some(updates::Request::Check) => st.updater.check(false),
@@ -1021,7 +1068,6 @@ mod tests {
 
     #[test]
     fn helpers() {
-        assert_eq!(hex([94, 129, 244]), "#5E81F4");
         assert_eq!(plural_days(1.0), "1 day");
         assert_eq!(plural_days(0.0), "0 days");
         assert_eq!(plural_days(14.0), "14 days");

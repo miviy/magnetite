@@ -275,9 +275,9 @@ pub(super) fn recent_section(ui: &mut egui::Ui, st: &AppState, pal: &Palette, ac
     if recent.is_empty() {
         return;
     }
-    ui.add_space(18.0);
+    ui.add_space(26.0);
     ui.horizontal(|ui| {
-        section_caption(ui, "From other folders", pal);
+        super::home_heading(ui, "From other folders");
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
             let clear = egui::Button::new(RichText::new("Clear").small().color(pal.muted)).frame(false);
             if ui.add(clear).on_hover_text("Forget these documents. The files stay where they are.").clicked() {

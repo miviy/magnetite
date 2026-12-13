@@ -409,7 +409,6 @@ enum Cmd {
     ImportCalendar,
     SubscribeCalendar,
     ExportCalendar,
-    CustomizeShortcuts,
     CheckUpdates,
 }
 
@@ -784,8 +783,7 @@ fn commands(st: &AppState) -> Vec<CmdInfo> {
     push(Cmd::ExportCalendar, "Export calendar\u{2026}".into(), "ics ical save share google outlook apple backup", "\u{2b06}", none(), none());
     push(Cmd::Settings, "Settings".into(), "preferences options configure", "\u{2699}", none(), keys(Shortcut::Settings));
     push(Cmd::Customize, "Customize sidebar and toolbar".into(), "layout sections hide show reorder items tools preferences", "\u{2699}", none(), none());
-    push(Cmd::Shortcuts, "Keyboard shortcuts".into(), "keys hotkeys help cheatsheet", "\u{2328}", none(), keys(Shortcut::Help));
-    push(Cmd::CustomizeShortcuts, "Customize keyboard shortcuts".into(), "keys hotkeys change rebind remap preferences", "\u{2328}", none(), none());
+    push(Cmd::Shortcuts, "Keyboard shortcuts".into(), "keys hotkeys help cheatsheet customize shortcuts change rebind remap preferences", "\u{2328}", none(), keys(Shortcut::Help));
     push(Cmd::CheckUpdates, "Check for updates".into(), "update upgrade new version release install download latest", "\u{2b07}", none(), none());
     push(Cmd::SaveNow, "Save now".into(), "write disk sync", "\u{1f4be}", none(), keys(Shortcut::Save));
     push(Cmd::ReloadNotes, "Reload notes from disk".into(), "rescan refresh files sync", "\u{1f504}", none(), none());
@@ -1372,9 +1370,8 @@ fn run_command(st: &mut AppState, c: Cmd) {
         Cmd::SkipFocus => pomodoro::skip(st),
         Cmd::StopFocus => pomodoro::stop(st),
         Cmd::Settings => st.show_settings = true,
-        Cmd::Shortcuts => st.show_shortcuts = true,
+        Cmd::Shortcuts => crate::settings_ui::open_tab(st, crate::settings_ui::SettingsTab::Shortcuts),
         Cmd::Customize => crate::settings_ui::open_tab(st, crate::settings_ui::SettingsTab::Layout),
-        Cmd::CustomizeShortcuts => crate::settings_ui::open_tab(st, crate::settings_ui::SettingsTab::Shortcuts),
         Cmd::CheckUpdates => {
             crate::settings_ui::open_tab(st, crate::settings_ui::SettingsTab::Updates);
             st.updater.check(false);
@@ -2035,6 +2032,13 @@ mod tests {
         let found = |st: &AppState, q: &str| build_items(st, q, &[], "").iter().any(|i| i.group == Group::Notes);
         assert!(found(st, "/\u{e9}x"));
         assert!(found(st, "/e\u{301}x"));
+    }
+
+    #[test]
+    fn the_old_customize_command_name_still_finds_shortcuts() {
+        let t = tmp_state("customize");
+        let items = build_items(&t.st, "> customize shortcuts", &[], "");
+        assert_eq!(items.first().map(|i| i.label.as_str()), Some("Keyboard shortcuts"));
     }
 
     #[test]

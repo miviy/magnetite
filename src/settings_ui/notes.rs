@@ -4,7 +4,7 @@
 use eframe::egui::{self, Ui};
 
 use super::controls::{
-    apply_edit, button, card, choice, group, group_title, number, order_list, row, row_warning, section_off, segments, slider,
+    apply_edit, button, card, choice, group, group_title, number, order_list, row, row_warning, section_off, menu, slider,
     switch_row, text_field, ListEdit,
 };
 use crate::customize::{self, LayoutItem, Tool};
@@ -22,7 +22,7 @@ pub(super) fn page(ui: &mut Ui, s: &mut Settings, d: &Settings) {
         let help = "Formatted: notes look as they read while you type, like a word processor. \
                     Markdown source: edit the plain Markdown with its symbols. The file is the same either way.";
         row(ui, "Editing", Some(help), &mut s.editor_markdown, d.editor_markdown, |ui, v| {
-            segments(ui, v, &[(false, "Formatted", ""), (true, "Markdown source", "")])
+            menu(ui, v, &[(false, "Formatted", ""), (true, "Markdown source", "")])
         });
         row(ui, "Font size", Some("The size of note text. Headings grow with it."), &mut s.editor_font_size, d.editor_font_size, |ui, v| {
             slider(ui, v, 8.0..=40.0, " pt", 0.5)
