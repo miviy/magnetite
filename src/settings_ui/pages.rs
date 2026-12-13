@@ -78,7 +78,7 @@ impl SettingsTab {
             Self::Notifications => "Desktop alerts for reminders and the focus timer.",
             Self::Shortcuts => "Change, add or remove the keys for any action.",
             Self::Mcp => "Let AI assistants such as Claude use your tasks, calendar and notes, and decide what they may do.",
-            Self::Advanced => "Where your data lives, exports and archived tasks.",
+            Self::Advanced => "Your Magnetite folder, exports and archived tasks.",
             Self::Updates => "Your version of Magnetite, and new ones.",
         }
     }
@@ -97,7 +97,7 @@ impl SettingsTab {
             Self::Notifications => "alerts reminders",
             Self::Shortcuts => "keys hotkeys keyboard",
             Self::Mcp => "mcp ai claude chatgpt codex assistant",
-            Self::Advanced => "data folder location startup move backup export archive storage",
+            Self::Advanced => "magnetite data folder location move copy welcome setup backup export archive storage",
             Self::Updates => "version upgrade release about",
         }
     }
@@ -204,6 +204,12 @@ pub(super) const INDEX: &[Entry] = &[
     e(T::Notifications, "Task reminders", "Snooze for", "later minutes"),
     e(T::Notifications, "Focus timer", "Session and break ends", "pomodoro alert"),
     e(T::Mcp, "AI assistants (MCP)", "Allow assistants", "turn off mcp ai"),
+    e(T::Advanced, "Magnetite folder", "Folder", "data location where path notes database"),
+    e(T::Advanced, "Magnetite folder", "Show or copy its place", "open reveal finder explorer path"),
+    e(T::Advanced, "Magnetite folder", "Move or change", "move copy relocate another folder location drive"),
+    e(T::Advanced, "Magnetite folder", "Welcome", "setup again first run onboarding look"),
+    e(T::Advanced, "Exports and archive", "Export tasks", "markdown backup save"),
+    e(T::Advanced, "Exports and archive", "Archived tasks", "completed restore reopen archive"),
     e(T::Updates, "Automatic check", "Check once a day", "updates daily automatic"),
 ];
 

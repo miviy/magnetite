@@ -226,7 +226,7 @@ fn settings_tabs_are_reachable_and_browsing_keeps_preferences_clean() {
             (SettingsTab::Shortcuts, "Search and commands"),
             (SettingsTab::Mcp, "Add or remove an assistant"),
             (SettingsTab::Updates, env!("CARGO_PKG_VERSION")),
-            (SettingsTab::Advanced, "Current data folder"),
+            (SettingsTab::Advanced, "Move or change"),
         ] {
             window.open_page(tab);
             window.scroll_to(label);

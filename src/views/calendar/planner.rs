@@ -70,6 +70,12 @@ pub struct CalendarUi {
 }
 
 impl CalendarUi {
+    /// Whether the file chooser for a calendar file is open: its file comes
+    /// back to this window only.
+    pub fn choosing_file(&self) -> bool {
+        self.pick.is_some()
+    }
+
     /// A dialog or popup owns the keyboard.
     pub fn busy(&self) -> bool {
         self.new_event.is_some()
@@ -1306,7 +1312,7 @@ fn export(st: &mut AppState, x: &Export) {
     };
     let text = ics::write(&name, &events, &tasks, chrono::Utc::now());
     let count = events.len() + tasks.len();
-    let path = st.storage.root.join("exports").join(feeds::export_file_name(&name, st.today));
+    let path = st.storage.exports_dir().join(feeds::export_file_name(&name, st.today));
     match crate::storage::atomic_write(&path, text.as_bytes()) {
         Ok(()) => {
             st.toast_ok(format!("Exported {count} item{} to {}", if count == 1 { "" } else { "s" }, path.display()));

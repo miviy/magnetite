@@ -321,6 +321,17 @@ impl Default for NotesUi {
 }
 
 impl NotesUi {
+    /// Whether images are still being copied into the notes folder.
+    pub fn adding_images(&self) -> bool {
+        self.imports.busy()
+    }
+
+    /// Whether the file chooser for a picture is open: its file comes back
+    /// to this window only.
+    pub fn choosing_image(&self) -> bool {
+        self.image_pick.is_some()
+    }
+
     /// Leave the version history, back to the note. Returns whether it was open.
     pub fn close_history(&mut self) -> bool {
         self.history.take().is_some()
@@ -628,7 +639,7 @@ fn tick(ui: &egui::Ui, st: &mut AppState) {
 
 /// Keep the hidden shared image folder in step with Settings, and take
 /// finished image copies and file choices.
-fn images_tick(ctx: &egui::Context, st: &mut AppState) {
+pub(crate) fn images_tick(ctx: &egui::Context, st: &mut AppState) {
     let folder = clean_folder(&st.settings.image_folder).unwrap_or_else(|| crate::model::DEFAULT_IMAGE_FOLDER.to_owned());
     if st.notes.image_folder != folder {
         st.notes.image_folder = folder;
@@ -4435,7 +4446,7 @@ mod tests {
         // A sync tool moves the note away and another file takes its path:
         // editing that file's first line must not rename it.
         st.open_note = None;
-        std::fs::rename(root.join("notes/Archive/Summary.md"), root.join("notes/Moved.md")).unwrap();
+        std::fs::rename(root.join("Notes database/Archive/Summary.md"), root.join("Notes database/Moved.md")).unwrap();
         st.notes.write("Archive/Summary.md", "Someone else's summary").unwrap();
         st.notes.scan();
         assert!(st.open_note("Archive/Summary.md"));
@@ -4510,7 +4521,7 @@ mod tests {
         let mut st = AppState::new(crate::storage::Storage::new(root.clone()));
         let folder = st.notes.create_dir("", "Chem").unwrap();
         new_note(&mut st, Some(&folder), NewName::FirstLine(UNTITLED), Format::Markdown, "", Caret::Start).unwrap();
-        let dir = root.join("notes/Chem");
+        let dir = root.join("Notes database/Chem");
         let rel = st.open_note.as_ref().unwrap().rel.clone();
         // The text reaches disk, then the filename update fails.
         st.open_note.as_mut().unwrap().text = "Titration".into();
@@ -4542,7 +4553,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
         let mut st = AppState::new(crate::storage::Storage::new(root.clone()));
         st.settings.note_format = Kind::Text.id().into();
-        let disk = |rel: &str| std::fs::read(root.join("notes").join(rel)).unwrap();
+        let disk = |rel: &str| std::fs::read(root.join("Notes database").join(rel)).unwrap();
         let edit = |st: &mut AppState, text: &str| {
             let n = st.open_note.as_mut().unwrap();
             n.text = text.to_owned();
@@ -4682,7 +4693,7 @@ mod tests {
         let mut st = AppState::new(crate::storage::Storage::new(root.clone()));
         let nb = st.notes.create_dir("", "Notes").unwrap();
         for file in ["Report.md.md", "data.txt.txt"] {
-            std::fs::write(root.join("notes/Notes").join(file), "x").unwrap();
+            std::fs::write(root.join("Notes database/Notes").join(file), "x").unwrap();
         }
         st.notes.scan();
         for (rel, orig) in [("Notes/Report.md.md", "Report.md"), ("Notes/data.txt.txt", "data.txt")] {
@@ -4787,7 +4798,7 @@ mod tests {
     fn pictures_for_a_note_without_its_own_folder_go_in_the_shared_folder() {
         let root = std::env::temp_dir().join(format!("magnetite-image-txt-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
-        let notes = root.join("notes");
+        let notes = root.join("Notes database");
         let mut st = AppState::new(crate::storage::Storage::new(root.clone()));
         let ctx = egui::Context::default();
         st.settings.markdown_in_text = true;
@@ -4821,7 +4832,7 @@ mod tests {
     fn a_copy_for_a_closed_note_is_removed_and_a_changed_file_is_reloaded_after_a_move() {
         let root = std::env::temp_dir().join(format!("magnetite-image-closed-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
-        let notes = root.join("notes");
+        let notes = root.join("Notes database");
         let mut st = AppState::new(crate::storage::Storage::new(root.clone()));
         let ctx = egui::Context::default();
         let bio = st.notes.create_dir("", "Bio").unwrap();
@@ -4854,7 +4865,7 @@ mod tests {
     fn image_links_follow_moves_trash_and_relinks_of_their_note() {
         let root = std::env::temp_dir().join(format!("magnetite-image-moves-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
-        let notes = root.join("notes");
+        let notes = root.join("Notes database");
         let mut st = AppState::new(crate::storage::Storage::new(root.clone()));
         let ctx = egui::Context::default();
         let bio = st.notes.create_dir("", "Bio").unwrap();
@@ -4931,7 +4942,7 @@ mod tests {
     fn pictures_shown_by_other_notes_stay_shown_when_their_files_move() {
         let root = std::env::temp_dir().join(format!("magnetite-image-moves-elsewhere-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
-        let notes = root.join("notes");
+        let notes = root.join("Notes database");
         let mut st = AppState::new(crate::storage::Storage::new(root.clone()));
         std::fs::create_dir_all(notes.join("Cells.assets")).unwrap();
         std::fs::create_dir_all(notes.join("Photos")).unwrap();

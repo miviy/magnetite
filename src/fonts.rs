@@ -1276,6 +1276,13 @@ impl Pick {
         Pick { purpose, rx }
     }
 
+    /// A pick still under way, and what finishes it.
+    #[cfg(test)]
+    pub fn waiting(purpose: Purpose) -> (Self, mpsc::Sender<Result<Option<Checked>, String>>) {
+        let (tx, rx) = mpsc::channel();
+        (Pick { purpose, rx }, tx)
+    }
+
     /// The checked file once the helper is done: `Ok(None)` if the chooser
     /// was cancelled.
     pub fn poll(&self) -> Option<Result<Option<Checked>, String>> {
