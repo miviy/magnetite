@@ -483,8 +483,9 @@ pub struct Wizard {
     again: Option<Again>,
     keys: Keymap,
     error: Option<String>,
-    /// The settings file the look started from (first run).
-    look_from: Option<PathBuf>,
+    /// The settings file the look started from (first run), and the look
+    /// saved in it then.
+    look_from: (Option<PathBuf>, Option<Look>),
     /// The folder change the last step shows, and the pass that first drew
     /// it (none yet: not on screen). Done carries it out only once it has
     /// been on screen, and only if it is still the same.
@@ -509,7 +510,7 @@ impl Wizard {
     pub fn first_run(found: Vec<Found>) -> Self {
         let settings = Settings::default();
         let keys = Keymap::new(&settings.shortcuts);
-        Self { step: Step::Hello, settings, folder: FolderStep::first_run(found), again: None, keys, error: None, look_from: None, shown: None }
+        Self { step: Step::Hello, settings, folder: FolderStep::first_run(found), again: None, keys, error: None, look_from: (None, None), shown: None }
     }
 
     /// Run again from Settings over `settings`, with `current` the folder in use.
@@ -522,7 +523,7 @@ impl Wizard {
             again: Some(again),
             keys: Keymap::new(&settings.shortcuts),
             error: None,
-            look_from: None,
+            look_from: (None, None),
             shown: None,
         }
     }
@@ -560,9 +561,9 @@ impl Wizard {
     /// confirmed again.
     fn finish(&mut self, request: Choice, pass: u64) -> Option<Outcome> {
         // The folder that will be used has other settings now (one put at
-        // its place since, say): its look is shown to start from, not the
-        // one the look step began with.
-        if self.again.is_none() && self.look_file() != self.look_from {
+        // its place since, or its look changed in another window, say): its
+        // look is shown to start from, not the one the look step began with.
+        if self.again.is_none() && self.look_source().1 != self.look_from {
             self.start_look();
             self.step = Step::Look;
             self.shown = None;
@@ -593,12 +594,21 @@ impl Wizard {
         if self.again.is_some() {
             return;
         }
-        let file = self.look_file();
-        if file != self.look_from {
-            self.settings = file.as_deref().and_then(storage::peek_settings).unwrap_or_default();
+        let (settings, seen) = self.look_source();
+        if seen != self.look_from {
+            self.settings = settings.unwrap_or_default();
             self.keys = Keymap::new(&self.settings.shortcuts);
-            self.look_from = file;
+            self.look_from = seen;
         }
+    }
+
+    /// The settings saved with the data the folder step would use, if any,
+    /// and where they are with the look they hold.
+    fn look_source(&self) -> (Option<Settings>, (Option<PathBuf>, Option<Look>)) {
+        let file = self.look_file();
+        let settings = file.as_deref().and_then(storage::peek_settings);
+        let look = settings.as_ref().map(Look::of);
+        (settings, (file, look))
     }
 
     /// The settings file of the data the folder step would use, if any.
@@ -1265,6 +1275,13 @@ mod tests {
         let _ = std::fs::remove_dir_all(&place);
         std::fs::create_dir_all(&place).unwrap();
         let place = std::fs::canonicalize(&place).unwrap();
+        // A temporary folder is never offered as a place: a build in one
+        // can't run this.
+        if folder::is_temporary(&place) {
+            eprintln!("skipped: the build folder is in a temporary folder");
+            let _ = std::fs::remove_dir_all(&place);
+            return;
+        }
         let current = place.join("Magnetite");
         folder::init(&current).unwrap();
         let mut dialog = FolderDialog::new(current);

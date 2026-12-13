@@ -76,22 +76,53 @@ struct OpenError {
     message: String,
 }
 
-/// Lock and prepare the folder chosen at startup. `found`: what was at a
-/// folder chosen with Find it, which must still be there.
-fn open_at_start(root: &Path, chosen: Chosen, found: Option<folder::Kind>) -> Result<(File, bool), OpenError> {
+/// Lock and prepare the folder chosen at startup. `want`: what must still
+/// be there (a folder chosen with Find it, or one a move put there).
+fn open_at_start(root: &Path, chosen: Chosen, want: Option<&Want>) -> Result<(File, bool), OpenError> {
     let cant = |message: String| OpenError { title: "Magnetite can't open its folder", message };
     if chosen != Chosen::Saved {
         // --data-dir and the environment may name a folder to make.
         std::fs::create_dir_all(root).map_err(|e| cant(format!("Couldn't make {}: {e}", root.display())))?;
     }
     let (lock, made) = lock_waiting(root).map_err(|e| cant(lock_message(root, &e)))?;
-    if let Some(found) = found {
-        if !still(found, folder::kind_of(root, !made)) {
-            return Err(cant(changed(root)));
+    let there = match want {
+        None => true,
+        Some(Want::Kind(kind)) => still(*kind, folder::kind_of(root, !made)),
+        Some(Want::Made(folder)) => folder.is_at(root),
+    };
+    if !there {
+        let_go(lock, root, made);
+        return Err(cant(changed(root)));
+    }
+    match folder::prepare_locked(root, chosen != Chosen::Saved, made) {
+        Ok(prepared) => Ok((lock, prepared == folder::Prepared::Converted)),
+        Err(e) => {
+            let_go(lock, root, made);
+            Err(cant(e))
         }
     }
-    let prepared = folder::prepare_locked(root, chosen != Chosen::Saved, made).map_err(cant)?;
-    Ok((lock, prepared == folder::Prepared::Converted))
+}
+
+/// What a folder chosen before must still be, to open it again.
+#[derive(Clone, Debug)]
+enum Want {
+    /// Chosen with Find it, as this kind: Try again opens it or nothing (it
+    /// never follows a move).
+    Kind(folder::Kind),
+    /// The folder a move put there, not one put at its name since.
+    Made(Box<transfer::Made>),
+}
+
+/// Let go of a folder that isn't opened after all. A lock file this launch
+/// made there goes too, while still held (so it is never another window's
+/// lock): it would count later as a sign of an older Magnetite.
+fn let_go(lock: File, root: &Path, made: bool) {
+    if made {
+        if let Some(lock) = storage::keep_lock(lock, root) {
+            let _ = std::fs::remove_file(root.join(storage::LOCK_FILE));
+            drop(lock);
+        }
+    }
 }
 
 /// Whether a folder chosen as `then` is still that kind (`now`): a folder
@@ -176,14 +207,13 @@ struct Problem {
     /// The look the welcome chose for `folder`, still to be given it (Try
     /// again after a move that couldn't open the folder).
     look: Option<Box<Look>>,
-    /// `folder` was chosen with Find it, as this kind: Try again opens it
-    /// or nothing (it never follows a move).
-    found: Option<folder::Kind>,
+    /// What `folder` must still be for Try again to open it.
+    want: Option<Want>,
 }
 
 impl Problem {
     fn new(title: impl Into<String>, message: String, folder: Option<PathBuf>, chosen: Chosen) -> Self {
-        Self { title: title.into(), message, folder, chosen, finding: None, error: None, look: None, found: None }
+        Self { title: title.into(), message, folder, chosen, finding: None, error: None, look: None, want: None }
     }
 
     fn with_look(mut self, look: Option<Look>) -> Self {
@@ -191,8 +221,8 @@ impl Problem {
         self
     }
 
-    fn found(mut self, found: Option<folder::Kind>) -> Self {
-        self.found = found;
+    fn want(mut self, want: Option<Want>) -> Self {
+        self.want = want;
         self
     }
 
@@ -235,6 +265,9 @@ struct Cleanup {
     done: Receiver<Result<Vec<PathBuf>, String>>,
     thread: Option<std::thread::JoinHandle<()>>,
     old: PathBuf,
+    /// `old` is a folder from before, which may hold other things (the
+    /// Desktop, say): never one to tell the user to delete.
+    older: bool,
     new: PathBuf,
 }
 
@@ -314,6 +347,8 @@ type Job = Box<dyn FnOnce(&Progress) -> Result<Done, Failure> + Send>;
 /// there too, as they may be waited for (`lock_waiting`).
 struct Done {
     copied: Option<Copied>,
+    /// A new folder made (`Action::Fresh`).
+    made: Option<transfer::Made>,
     /// The new folder's lock, and whether its lock file was made then;
     /// `None` for a folder renamed while the window held it.
     lock: Option<std::io::Result<(File, bool)>>,
@@ -330,9 +365,10 @@ enum Next {
     /// Open a folder again (Try again), giving it a look if one is still
     /// owed.
     Open(PathBuf, Chosen, Option<Look>),
-    /// Open the folder chosen with Find it, of this kind, as the saved
-    /// folder.
-    Found(PathBuf, folder::Kind),
+    /// Open a folder as the saved folder only if it is still what it was:
+    /// chosen with Find it, or put there by a move (with the look it is
+    /// still owed).
+    Found(PathBuf, Want, Option<Look>),
     /// Show the welcome (Use another folder).
     Welcome,
 }
@@ -358,6 +394,15 @@ impl Shell {
                     self.stage = Stage::Running(running);
                     return;
                 }
+                // A font file added in Settings while the welcome was open
+                // went in just now (`leave`): the welcome's look keeps it,
+                // unless the welcome chose the fonts itself.
+                let mut look = look;
+                if let (Some(look), Some(before)) = (look.as_mut(), wizard.as_ref().and_then(|w| w.before_look())) {
+                    if look.fonts == before.fonts {
+                        look.fonts = running.app.settings().fonts.clone();
+                    }
+                }
                 let carry = matches!(request.action, Action::Fresh).then(|| running.app.settings().clone());
                 self.start(ctx, request, Some(running), wizard, look, carry);
             }
@@ -370,9 +415,10 @@ impl Shell {
                 };
                 self.open_saved(ctx, root, look, None);
             }
-            // The folder chosen with Find it is that folder or none, even
-            // when it is the saved one and a move note names another.
-            Next::Found(root, kind) => self.open_saved(ctx, root, None, Some(kind)),
+            // The folder chosen with Find it (or moved there) is that folder
+            // or none, even when it is the saved one and a move note names
+            // another.
+            Next::Found(root, want, look) => self.open_saved(ctx, root, look, Some(want)),
             Next::Open(root, chosen, look) => self.open(ctx, root, chosen, look, None),
             Next::Welcome => {
                 self.stage = Stage::Welcome(Box::new(Wizard::first_run(folder::find_older())));
@@ -381,36 +427,36 @@ impl Shell {
     }
 
     /// Open `root` to save as the folder (Try again, Find it), or say why
-    /// it can't be. `found`: what Find it saw there.
-    fn open_saved(&mut self, ctx: &egui::Context, root: PathBuf, look: Option<Look>, found: Option<folder::Kind>) {
+    /// it can't be. `want`: what must still be there.
+    fn open_saved(&mut self, ctx: &egui::Context, root: PathBuf, look: Option<Look>, want: Option<Want>) {
         if !root.is_dir() {
-            return self.problem(Problem::missing(root).with_look(look).found(found));
+            return self.problem(Problem::missing(root).with_look(look).want(want));
         }
         // Checked before anything in it changes (a folder from before is
         // reorganized when it opens).
         if let Some(Err(e)) = self.config.as_ref().map(|c| c.can_save(&root)) {
             let message = format!("{}: {e}.", root.display());
-            return self.problem(Problem::new("Magnetite can't use that folder", message, Some(root), Chosen::Saved).with_look(look).found(found));
+            return self.problem(Problem::new("Magnetite can't use that folder", message, Some(root), Chosen::Saved).with_look(look).want(want));
         }
-        self.open(ctx, root, Chosen::Saved, look, found);
+        self.open(ctx, root, Chosen::Saved, look, want);
     }
 
     /// Open `root` as it is (Try again, Find it), with the look it is
-    /// still owed, if any. `found`: what Find it saw there.
-    fn open(&mut self, ctx: &egui::Context, root: PathBuf, chosen: Chosen, look: Option<Look>, found: Option<folder::Kind>) {
-        match open_at_start(&root, chosen, found) {
+    /// still owed, if any. `want`: what must still be there.
+    fn open(&mut self, ctx: &egui::Context, root: PathBuf, chosen: Chosen, look: Option<Look>, want: Option<Want>) {
+        match open_at_start(&root, chosen, want.as_ref()) {
                 Ok((lock, converted)) => {
                     let unread = match give_settings(&root, look.as_ref(), None) {
                         Ok(unread) => unread,
                         Err(e) => {
                             drop(lock);
-                            self.problem(Problem::new("Magnetite can't open its folder", e, Some(root), chosen).with_look(look).found(found));
+                            self.problem(Problem::new("Magnetite can't open its folder", e, Some(root), chosen).with_look(look).want(want));
                             return;
                         }
                     };
                     if chosen == Chosen::Saved {
                         if let Some(Err(e)) = self.config.as_ref().map(|c| c.save(&root)) {
-                            self.problem(Problem::new("Magnetite can't save where its folder is", e.to_string(), Some(root), chosen).found(found));
+                            self.problem(Problem::new("Magnetite can't save where its folder is", e.to_string(), Some(root), chosen).want(want));
                             return;
                         }
                     }
@@ -425,7 +471,7 @@ impl Shell {
                     }
                     self.stage = Stage::Running(Box::new(Running { app, lock: Some(lock), folder: root }));
                 }
-                Err(e) => self.problem(Problem::new(e.title, e.message, Some(root), chosen).with_look(look).found(found)),
+                Err(e) => self.problem(Problem::new(e.title, e.message, Some(root), chosen).with_look(look).want(want)),
         }
     }
 
@@ -506,22 +552,25 @@ impl Shell {
                     let source_lock = match &older {
                         Some(old) => match lock_waiting(old) {
                             Ok((lock, made)) if matches!(folder::kind_of(old, !made), Ok(folder::Kind::Older)) => Some(lock),
-                            Ok(_) => return Err(Failure::Failed(changed(old))),
+                            Ok((lock, made)) => {
+                                let_go(lock, old, made);
+                                return Err(Failure::Failed(changed(old)));
+                            }
                             Err(e) => return Err(Failure::Failed(lock_message(old, &e))),
                         },
                         None => None,
                     };
                     let copied = transfer::copy(&plan, progress)?;
                     let lock = (!copied.renamed).then(|| lock_waiting(&plan.to));
-                    Ok(Done { copied: Some(copied), lock, source_lock })
+                    Ok(Done { copied: Some(copied), made: None, lock, source_lock })
                 })
             }
             (Target::New(_), Action::Fresh) => Box::new(move |_| {
-                transfer::make_new(&to)?;
-                Ok(Done { copied: None, lock: Some(lock_waiting(&to)), source_lock: None })
+                let made = transfer::make_new(&to)?;
+                Ok(Done { copied: None, made: Some(made), lock: Some(lock_waiting(&to)), source_lock: None })
             }),
             (Target::Existing(_) | Target::Older(_), Action::Use) => {
-                Box::new(move |_| Ok(Done { copied: None, lock: Some(lock_waiting(&to)), source_lock: None }))
+                Box::new(move |_| Ok(Done { copied: None, made: None, lock: Some(lock_waiting(&to)), source_lock: None }))
             }
             _ => return self.fail(ctx, working, "That folder can't be used that way.".into()),
         };
@@ -568,9 +617,10 @@ impl Shell {
                     Some(Err(why)) => (
                         false,
                         format!(
-                            "Magnetite now uses {}, but {why}, so nothing was removed from {}. Check the new folder, then delete the old one yourself.",
+                            "Magnetite now uses {}, but {why}, so nothing was removed from {}.{}",
                             shown(&cleanup.new),
-                            shown(&cleanup.old)
+                            shown(&cleanup.old),
+                            if cleanup.older { "" } else { " Once you've checked the new folder, you can delete the old one yourself." }
                         ),
                     ),
                     Some(Ok(kept)) if kept.is_empty() => (true, format!("Moved everything from {} to {}.", shown(&cleanup.old), shown(&cleanup.new))),
@@ -587,7 +637,15 @@ impl Shell {
                             )
                         },
                     ),
-                    None => (false, format!("Magnetite now uses {}, but couldn't remove the old copy in {}. You can delete it yourself.", shown(&cleanup.new), shown(&cleanup.old))),
+                    None => (
+                        false,
+                        format!(
+                            "Magnetite now uses {}, but couldn't finish removing what was moved from {}, so some of it may still be there.{}",
+                            shown(&cleanup.new),
+                            shown(&cleanup.old),
+                            if cleanup.older { "" } else { " Once you've checked the new folder, you can delete the old one yourself." }
+                        ),
+                    ),
                 };
                 running.app.toast(ok, text);
             }
@@ -612,7 +670,7 @@ impl Shell {
     /// The copy is in place (or nothing needed copying): open the app on the
     /// new folder, save it as the location, then delete a move's originals.
     fn switch(&mut self, ctx: &egui::Context, mut working: Working, done: Done) {
-        let Done { copied, lock, source_lock } = done;
+        let Done { copied, made, lock, source_lock } = done;
         working.source_lock = source_lock;
         let to = working.request.target.path().to_path_buf();
         let renamed = copied.as_ref().is_some_and(|c| c.renamed);
@@ -622,14 +680,14 @@ impl Shell {
         // window would take the move's note for out of date).
         let held = if renamed { old_lock.take().map(|file| Ok((file, false))) } else { lock };
         // A folder chosen as it was must still be so (not emptied meanwhile),
-        // and a copy the one put in place.
+        // and one made, copied or renamed there the one put in place.
         let expect = match (&working.request.action, &copied) {
             (Action::Use, _) => Expect::Chosen(&working.request.target),
-            (_, Some(copied)) if !copied.renamed => Expect::Copy(copied),
-            _ => Expect::Any,
+            (_, Some(copied)) => Expect::Made(copied.made.as_ref()),
+            _ => Expect::Made(made.as_ref()),
         };
         match self.open_new(ctx, &to, held, working.look.as_ref(), working.carry.as_ref(), expect) {
-            Ok(mut running) => {
+            Ok((mut running, saved)) => {
                 end_move(self.config.as_ref(), &working.request);
                 let skipped = copied.as_ref().map_or(0, |c| c.skipped.len());
                 if skipped > 0 {
@@ -640,22 +698,37 @@ impl Shell {
                     _ => None,
                 };
                 match (mode, copied) {
-                    // The drive didn't say the copy is safely on it: the
-                    // originals stay too.
-                    (Some((source, mode)), Some(copied)) if copied.unconfirmed => running.app.toast(
-                        false,
-                        format!(
-                            "Copied to {}, but the drive didn't confirm the copy is saved on it, so {} {}. Once you've checked the new folder, you can delete the old one yourself.",
-                            shown(&to),
-                            shown(source.path()),
-                            if mode == Mode::Move { "was kept as it was too" } else { "stays as it was" },
-                        ),
-                    ),
+                    // The drive didn't say the copy, or the new location, is
+                    // safely on it: the originals stay too.
+                    (Some((source, mode)), Some(copied)) if copied.unconfirmed || (!saved && mode == Mode::Move && !copied.renamed) => {
+                        let what = if copied.unconfirmed { "the copy is saved on it" } else { "it saved where the folder is now" };
+                        let text = match (&source, mode) {
+                            (Source::Folder(old), Mode::Move) => format!(
+                                "Copied to {}, but the drive didn't confirm {what}, so {} was kept as it was too. Once you've checked the new folder, you can delete the old one yourself.",
+                                shown(&to),
+                                shown(old)
+                            ),
+                            // A folder from before may hold other things
+                            // (the Desktop, say): nothing there is for the
+                            // user to clear out.
+                            (Source::Older(old), Mode::Move) => format!(
+                                "Copied to {}, but the drive didn't confirm {what}, so Magnetite's files in {} were kept as they were too.",
+                                shown(&to),
+                                shown(old)
+                            ),
+                            (_, Mode::Copy) => format!("Copied to {}, but the drive didn't confirm {what}. {} stays as it was.", shown(&to), shown(source.path())),
+                        };
+                        running.app.toast(false, text);
+                    }
                     // Says so once the originals are gone.
                     (Some((source, Mode::Move)), Some(copied)) if !copied.renamed => {
                         let lock = old_lock.take().or(working.source_lock.take());
                         self.cleanup = Some(start_cleanup(ctx, copied, lock, source, to.clone()));
                     }
+                    (None, _) if !saved => running.app.toast(
+                        false,
+                        format!("Magnetite now uses {}, but the drive didn't confirm it saved that: after a power cut, Magnetite may open the folder it used before.", shown(&to)),
+                    ),
                     (Some((source, Mode::Move)), _) => {
                         running.app.toast(true, format!("Moved everything from {} to {}.", shown(source.path()), shown(&to)));
                     }
@@ -679,7 +752,9 @@ impl Shell {
                     // The folder already moved: only opening it is left.
                     drop(working.from.take());
                     let message = format!("Magnetite moved its folder to {}, but couldn't open it there: {message}", to.display());
-                    self.problem(Problem::new("Magnetite can't open its folder", message, Some(to), Chosen::Saved).with_look(working.look.clone()));
+                    // Try again opens the folder moved there, or nothing.
+                    let want = copied.and_then(|c| c.made).map(|made| Want::Made(Box::new(made)));
+                    self.problem(Problem::new("Magnetite can't open its folder", message, Some(to), Chosen::Saved).with_look(working.look.clone()).want(want));
                     return;
                 }
                 if let Some(from) = working.from.as_mut() {
@@ -699,7 +774,8 @@ impl Shell {
     /// Lock and prepare `folder`, give it settings, save it as the location
     /// and open an app on it. `held`: its lock as taken already (on the
     /// helper thread, or a folder renamed while locked). `expect`: what must
-    /// be there.
+    /// be there. Once the location is saved nothing fails; with the app
+    /// comes whether the drive confirmed that save (see `Config::save`).
     fn open_new(
         &self,
         ctx: &egui::Context,
@@ -708,7 +784,7 @@ impl Shell {
         look: Option<&Look>,
         carry: Option<&Settings>,
         expect: Expect,
-    ) -> Result<Running, String> {
+    ) -> Result<(Running, bool), String> {
         let config = self.config.as_ref().ok_or("Magnetite can't save where its folder is on this computer.")?;
         let held = match held {
             Some(Ok((file, made))) => storage::keep_lock(file, folder).map(|file| (file, made)),
@@ -721,37 +797,38 @@ impl Shell {
             None => lock_waiting(folder).map_err(|e| lock_message(folder, &e))?,
         };
         let there = match expect {
-            Expect::Any | Expect::Chosen(Target::New(_)) => true,
+            Expect::Chosen(Target::New(_)) => true,
             Expect::Chosen(Target::Existing(_)) => still(folder::Kind::Magnetite, folder::kind_of(folder, !made)),
             Expect::Chosen(Target::Older(_)) => still(folder::Kind::Older, folder::kind_of(folder, !made)),
-            Expect::Copy(copied) => transfer::is_made(copied, folder),
+            Expect::Made(put) => put.is_some_and(|put| put.is_at(folder)),
         };
         if !there {
+            let_go(lock, folder, made);
             return Err(changed(folder));
         }
         folder::prepare(folder, false)?;
         let unread = give_settings(folder, look, carry)?;
-        config.save(folder).map_err(|e| format!("Couldn't save where the folder is: {e}"))?;
+        // Saved even if the drive doesn't confirm it (`Ok(false)`): what
+        // opens next is this folder, so this window opens it too.
+        let saved = config.save(folder).map_err(|e| format!("Couldn't save where the folder is: {e}"))?;
         ctx.data_mut(|d| d.clear());
         let mut app = MagnetiteApp::new(ctx, folder.to_path_buf(), self.integrated, Chosen::Saved);
         app.sync_assistants(ctx);
         if let Some(note) = unread {
             app.toast(false, note);
         }
-        Ok(Running { app, lock: Some(lock), folder: folder.to_path_buf() })
+        Ok((Running { app, lock: Some(lock), folder: folder.to_path_buf() }, saved))
     }
 }
 
 /// What must be at the folder `Shell::open_new` opens, looked at once it
 /// holds the folder.
 enum Expect<'a> {
-    /// Whatever is there: a folder just renamed there (its lock was held all
-    /// along), or a new one.
-    Any,
     /// What the user chose there (Use).
     Chosen(&'a Target),
-    /// The copy just put there, not a folder put in its place since.
-    Copy(&'a Copied),
+    /// The folder just made, copied or renamed there, not one put at its
+    /// name since (`None`: it couldn't be told, so nothing opens).
+    Made(Option<&'a transfer::Made>),
 }
 
 /// The move `request` noted is over (`Config::begin_move`).
@@ -792,6 +869,7 @@ fn give_settings(folder: &Path, look: Option<&Look>, carry: Option<&Settings>) -
 fn start_cleanup(ctx: &egui::Context, copied: Copied, lock: Option<File>, source: Source, new: PathBuf) -> Cleanup {
     let (tx, done) = mpsc::channel();
     let old = source.path().to_path_buf();
+    let older = matches!(source, Source::Older(_));
     let repaint = ctx.clone();
     let root = old.clone();
     let thread = std::thread::Builder::new()
@@ -807,7 +885,7 @@ fn start_cleanup(ctx: &egui::Context, copied: Copied, lock: Option<File>, source
         })
         // Not started: the poll hears the channel close and says so.
         .ok();
-    Cleanup { done, thread, old, new }
+    Cleanup { done, thread, old, older, new }
 }
 
 /// Apply the welcome's look to the window while no app is open.
@@ -872,7 +950,7 @@ fn problem_screen(ui: &mut egui::Ui, problem: &mut Problem) -> Option<Next> {
             // The folder a link leads to is the one saved and opened.
             Ok(Some(path)) => match folder::kind(&path) {
                 Ok(kind @ (folder::Kind::Magnetite | folder::Kind::Older)) => {
-                    next = Some(Next::Found(std::fs::canonicalize(&path).unwrap_or(path), kind));
+                    next = Some(Next::Found(std::fs::canonicalize(&path).unwrap_or(path), Want::Kind(kind), None));
                 }
                 Ok(_) => problem.error = Some(format!("{} isn't a Magnetite folder.", path.display())),
                 Err(e) => problem.error = Some(format!("Couldn't look in {}: {e}", path.display())),
@@ -893,9 +971,10 @@ fn problem_screen(ui: &mut egui::Ui, problem: &mut Problem) -> Option<Next> {
         ui.horizontal_wrapped(|ui| {
             if let Some(folder) = &problem.folder {
                 if ui.button("Try again").clicked() {
-                    next = Some(match problem.found {
-                        Some(kind) => Next::Found(folder.clone(), kind),
-                        None => Next::Open(folder.clone(), problem.chosen, problem.look.as_deref().cloned()),
+                    let look = problem.look.as_deref().cloned();
+                    next = Some(match &problem.want {
+                        Some(want) => Next::Found(folder.clone(), want.clone(), look),
+                        None => Next::Open(folder.clone(), problem.chosen, look),
                     });
                 }
             }
@@ -1007,11 +1086,11 @@ mod tests {
         // and B is neither opened nor saved, also by Try again there.
         let ctx = egui::Context::default();
         let mut window = shell(config.clone());
-        window.go(&ctx, Next::Found(a.clone(), folder::Kind::Magnetite));
+        window.go(&ctx, Next::Found(a.clone(), Want::Kind(folder::Kind::Magnetite), None));
         let Stage::Problem(problem) = &window.stage else { panic!("A is reported missing") };
         assert_eq!(problem.folder.as_deref(), Some(a.as_path()));
         assert_eq!(problem.chosen, Chosen::Saved, "Find it is still there");
-        assert_eq!(problem.found, Some(folder::Kind::Magnetite), "Try again opens A or nothing");
+        assert!(matches!(problem.want, Some(Want::Kind(folder::Kind::Magnetite))), "Try again opens A or nothing");
         assert_eq!(config.saved().unwrap(), Some(a.clone()));
         // Try again on the saved folder follows the move.
         assert_eq!(config.where_now(a.clone()), b);
@@ -1022,11 +1101,55 @@ mod tests {
         // isn't opened: an empty folder where a Magnetite folder was.
         let c = place.join("C");
         std::fs::create_dir(&c).unwrap();
-        window.go(&ctx, Next::Found(c.clone(), folder::Kind::Magnetite));
+        window.go(&ctx, Next::Found(c.clone(), Want::Kind(folder::Kind::Magnetite), None));
         let Stage::Problem(problem) = &window.stage else { panic!("C changed") };
         assert!(problem.message.contains("changed"), "{}", problem.message);
         assert!(!c.join(folder::MARKER).exists(), "C wasn't set up");
+        // Nor left a lock file that would make it look like a folder from
+        // before when tried again.
+        assert!(!c.join(storage::LOCK_FILE).exists());
         assert_eq!(config.saved().unwrap(), Some(b.clone()));
+        std::fs::remove_dir_all(place).unwrap();
+    }
+
+    /// Run the shell until the work on its helper threads is done.
+    fn settle(window: &mut Shell, ctx: &egui::Context) {
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while (matches!(window.stage, Stage::Working(_)) || window.cleanup.is_some()) && Instant::now() < deadline {
+            window.poll(ctx);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    #[test]
+    fn moving_a_folder_from_before_takes_every_original_once_the_new_folder_is_open() {
+        let Some(place) = lasting("move-older") else { return };
+        let config = Config::at(place.join("config"));
+        let (old, new) = (place.join("Desktop"), place.join("Magnetite"));
+        let write = |rel: &str, text: &str| {
+            let path = old.join(rel);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, text).unwrap();
+        };
+        write("notes/School/Essay.md", "# Essay\n");
+        write("tasks.json", r#"{"tasks": []}"#);
+        write("settings.json", r#"{"theme": "Light"}"#);
+        write("holiday.jpg", "someone else's");
+        let ctx = egui::Context::default();
+        let mut window = shell(config.clone());
+        window.stage = Stage::Welcome(Box::new(Wizard::first_run(Vec::new())));
+        let request = Request { target: Target::New(new.clone()), action: Action::Bring(Source::Older(old.clone()), Mode::Move) };
+        // The look chosen in the welcome goes into the new folder first.
+        window.go(&ctx, Next::FirstRun(Look::of(&Settings::default()), request));
+        settle(&mut window, &ctx);
+        assert!(matches!(window.stage, Stage::Running(_)), "the new folder opened");
+        assert_eq!(config.saved().unwrap(), Some(new.clone()));
+        assert_eq!(std::fs::read_to_string(new.join("Notes database/School/Essay.md")).unwrap(), "# Essay\n");
+        // Magnetite's own files went, the settings too (given the look
+        // meanwhile); the rest stayed.
+        assert!(!old.join("notes").exists() && !old.join("tasks.json").exists() && !old.join("settings.json").exists());
+        assert_eq!(std::fs::read_to_string(old.join("holiday.jpg")).unwrap(), "someone else's");
+        window.stage = Stage::Empty;
         std::fs::remove_dir_all(place).unwrap();
     }
 }

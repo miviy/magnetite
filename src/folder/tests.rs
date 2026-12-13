@@ -718,7 +718,9 @@ fn an_exports_folder_gives_up_only_the_exports_magnetite_wrote() {
     assert_eq!(read(&root.join("exports/Invoices/2025.pdf")), "pdf");
     assert_eq!(read(&root.join("exports/notes.txt")), "mine");
     assert_eq!(read(&root.join("exports/Travel 2026-12-01.ics")), theirs);
-    assert!(!root.join("Exports/Travel 2026-12-01.ics").exists());
+    // On a drive that ignores letter case, `exports` is `Exports`.
+    let one_folder = same_entry(&root.join("exports"), &root.join(EXPORTS_DIR));
+    assert!(one_folder || !root.join("Exports/Travel 2026-12-01.ics").exists());
     assert_eq!(read(&root.join("export-plan.md")), "someone else's");
     #[cfg(unix)]
     assert!(fs::symlink_metadata(root.join("export-2026-11-30.md")).is_ok() && !root.join("Exports/export-2026-11-30.md").exists());
@@ -1106,11 +1108,11 @@ fn originals_go_only_while_the_new_folder_is_the_copy() {
     fs::create_dir_all(root.join("Elsewhere")).unwrap();
     let plan = Plan { source: Source::Folder(from.clone()), to: to.clone(), mode: Mode::Copy, moving: None };
     let copied = transfer::copy(&plan, &Progress::default()).unwrap();
-    assert!(transfer::is_made(&copied, &to));
+    assert!(copied.made.as_ref().is_some_and(|made| made.is_at(&to)));
     // A sync app moved the copy aside and put an empty folder there.
     fs::rename(&to, root.join("Elsewhere/Aside")).unwrap();
     init(&to).unwrap();
-    assert!(!transfer::is_made(&copied, &to));
+    assert!(!copied.made.as_ref().is_some_and(|made| made.is_at(&to)));
     assert!(transfer::remove_originals(&copied, &Progress::default()).is_err());
     assert_eq!(read(&from.join("Notes database/School/Essay.md")), "# Essay\n", "nothing was removed");
     // Back: an original whose copy was deleted meanwhile stays.
@@ -1155,10 +1157,72 @@ fn a_copied_link_leads_where_its_original_did() {
 fn a_file_in_the_way_of_the_layout_stops_reorganizing_before_anything_moves() {
     let root = tmp("in-the-way");
     older_folder(&root);
-    write(&root.join(EXPORTS_DIR), "a file, not a folder");
+    // A layout folder the folder from before doesn't have (`exports` would
+    // be `Exports` on a drive that ignores letter case).
+    write(&root.join(TASKS_DIR), "a file, not a folder");
     let e = convert_in_place(&root).unwrap_err();
     assert!(e.to_string().contains("isn't a folder"), "{e}");
     assert!(root.join("tasks.json").is_file(), "nothing moved");
     assert!(!root.join(CONVERTING).exists());
+    fs::remove_dir_all(root).unwrap();
+}
+
+// ---------------------------------------------------------------------------
+// Found in the fourth review
+// ---------------------------------------------------------------------------
+
+#[cfg(unix)]
+#[test]
+fn a_link_that_would_lead_nowhere_in_its_new_folder_stops_reorganizing_first() {
+    let root = tmp("relative-link");
+    older_folder(&root);
+    fs::remove_file(root.join("tasks.json")).unwrap();
+    write(&root.join("data/tasks.json"), r#"{"tasks": []}"#);
+    std::os::unix::fs::symlink("data/tasks.json", root.join("tasks.json")).unwrap();
+    let e = convert_in_place(&root).unwrap_err();
+    assert!(e.to_string().contains("would lead nowhere"), "{e}");
+    assert!(root.join("notes/School/Essay.md").is_file(), "nothing moved");
+    assert!(!root.join(CONVERTING).exists());
+    // By its full path, it leads to the same file from anywhere.
+    fs::remove_file(root.join("tasks.json")).unwrap();
+    std::os::unix::fs::symlink(root.join("data/tasks.json"), root.join("tasks.json")).unwrap();
+    convert_in_place(&root).unwrap();
+    assert_eq!(read(&root.join("Tasks/tasks.json")), r#"{"tasks": []}"#);
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn an_original_stays_when_its_copy_isn_t_what_was_copied_anymore() {
+    let root = tmp("copy-changed");
+    let (from, to) = (root.join("Magnetite"), root.join("Elsewhere/Magnetite"));
+    magnetite_folder(&from);
+    write(&from.join(SETTINGS_DIR).join(crate::storage::SETTINGS_FILE), r#"{"theme": "Light"}"#);
+    fs::create_dir_all(root.join("Elsewhere")).unwrap();
+    // Copied, as a move to another drive is (one on this drive is renamed).
+    let plan = Plan { source: Source::Folder(from.clone()), to: to.clone(), mode: Mode::Copy, moving: None };
+    let copied = transfer::copy(&plan, &Progress::default()).unwrap();
+    // A sync app put another file at the copy's name; the new folder was
+    // given its look, as it is before the originals go.
+    write(&to.join("Notes database/School/Essay.md"), "# Someone else's\n");
+    write(&to.join(SETTINGS_DIR).join(crate::storage::SETTINGS_FILE), r#"{"theme": "Dark"}"#);
+    let kept = transfer::remove_originals(&copied, &Progress::default()).unwrap();
+    assert!(kept.contains(&from.join("Notes database/School/Essay.md")), "{kept:?}");
+    assert_eq!(read(&from.join("Notes database/School/Essay.md")), "# Essay\n");
+    assert!(!from.join(SETTINGS_DIR).join(crate::storage::SETTINGS_FILE).exists(), "the settings went");
+    assert!(!from.join("Tasks/tasks.json").exists(), "the rest went");
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn a_new_folder_opens_only_while_it_is_the_one_made() {
+    let root = tmp("fresh");
+    let to = root.join("Magnetite");
+    let made = transfer::make_new(&to).unwrap();
+    assert!(made.is_at(&to));
+    assert!(!to.join(STAGING_MARK).exists());
+    // A sync app put another Magnetite folder at its name.
+    fs::rename(&to, root.join("Aside")).unwrap();
+    init(&to).unwrap();
+    assert!(!made.is_at(&to));
     fs::remove_dir_all(root).unwrap();
 }

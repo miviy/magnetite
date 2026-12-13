@@ -138,6 +138,9 @@ impl MagnetiteApp {
     /// everything and stop taking assistants' calls. Refused while something
     /// is still being written into the folder.
     pub fn leave(&mut self, ctx: &egui::Context) -> Result<(), String> {
+        // A picture chooser answered while another section was shown (only
+        // Notes takes its answer as it draws): taken now, chosen or not.
+        crate::notes::ui::images_tick(ctx, &mut self.st);
         if self.st.notes_ui.adding_images() {
             return Err("Images are still being added to a note. Try again once they're in.".into());
         }
