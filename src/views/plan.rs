@@ -153,8 +153,10 @@ impl PlanState {
         }
     }
 
+    /// Overnight, move along with the date, unless something is being typed
+    /// in the Day page's field: it stays on the day it was meant for.
     fn follow_today(&mut self, span: Span, today: NaiveDate, monday: bool) {
-        if self.seen_today == today {
+        if self.seen_today == today || !self.field.text.trim().is_empty() {
             return;
         }
         if self.selected == self.seen_today {
@@ -350,6 +352,10 @@ pub fn show(ui: &mut egui::Ui, st: &mut AppState) {
     let span = st.settings.plan_span();
     let mut ps = ctx.data(|d| d.get_temp::<PlanState>(sid)).unwrap_or_else(|| PlanState::new(st.today));
     ps.follow_today(span, st.today, monday);
+    // The week may start on another day now: keep the selected day shown.
+    if !ps.visible(span, ps.selected, monday) {
+        ps.anchor = ps.selected;
+    }
     let pal = theme::palette(ui, &st.settings);
     let mut acts = Acts::default();
 
@@ -625,6 +631,7 @@ fn task_row(
     rect: Rect,
     id: Id,
     place: Place,
+    done: bool,
     plan_on: NaiveDate,
     index: &HashMap<Id, usize>,
     pal: &Palette,
@@ -650,10 +657,6 @@ fn task_row(
     let selected = st.selected_task == Some(id);
     {
         let Some(t) = task(st, index, id) else { return };
-        let done = match place {
-            Place::Day(d) => st.plan.day(d).iter().find(|e| e.task == id).is_some_and(|e| plan::is_done(e, t)),
-            Place::Carried(_) | Place::Tray => t.is_done(),
-        };
         if ui.is_rect_visible(rect) {
             let painter = ui.painter();
             widgets::paint_item_bg(ui, rect.shrink2(vec2(0.0, 1.0)), selected, hovered && !dragging);
@@ -720,7 +723,7 @@ fn task_row(
             return;
         }
     }
-    let tip = if done_of(st, index, id, place) { "Mark not done" } else { "Complete" };
+    let tip = if done { "Mark not done" } else { "Complete" };
     if check.on_hover_text(tip).clicked() {
         acts.toggle = Some((id, place));
     }
@@ -733,12 +736,10 @@ fn task_row(
     resp.context_menu(|ui| row_menu(ui, st, id, place));
 }
 
-fn done_of(st: &AppState, index: &HashMap<Id, usize>, id: Id, place: Place) -> bool {
-    let Some(t) = task(st, index, id) else { return false };
-    match place {
-        Place::Day(d) => st.plan.day(d).iter().find(|e| e.task == id).is_some_and(|e| plan::is_done(e, t)),
-        Place::Carried(_) | Place::Tray => t.is_done(),
-    }
+/// A day's planned tasks that are there to show, each with whether it is
+/// done on that day.
+fn day_rows(st: &AppState, index: &HashMap<Id, usize>, day: NaiveDate) -> Vec<(Id, bool)> {
+    st.plan.day(day).iter().filter_map(|e| task(st, index, e.task).map(|t| (e.task, plan::is_done(e, t)))).collect()
 }
 
 fn place_key(place: Place) -> (u8, Option<NaiveDate>) {
@@ -831,12 +832,13 @@ fn day_page(
             });
             for &(from, id) in carried {
                 let (r, _) = ui.allocate_exact_size(vec2(width, ROW_H), Sense::hover());
-                task_row(ui, st, r, id, Place::Carried(from), day, index, pal, acts);
+                // Carried tasks aren't done, by what carries them.
+                task_row(ui, st, r, id, Place::Carried(from), false, day, index, pal, acts);
             }
             ui.add_space(10.0);
             ui.painter().hline(ui.max_rect().x_range(), ui.cursor().top() - 5.0, Stroke::new(1.0, pal.border));
         }
-        let entries: Vec<Id> = st.plan.day(day).iter().map(|e| e.task).filter(|id| task(st, index, *id).is_some()).collect();
+        let entries = day_rows(st, index, day);
         if entries.is_empty() {
             ui.add_space(8.0);
             let what = if day == st.today { "Nothing planned for today yet." } else { "Nothing planned for this day yet." };
@@ -849,9 +851,9 @@ fn day_page(
             ui.label(RichText::new(how).small().color(pal.muted));
             ui.add_space(8.0);
         }
-        for id in entries {
+        for (id, done) in entries {
             let (r, _) = ui.allocate_exact_size(vec2(width, ROW_H), Sense::hover());
-            task_row(ui, st, r, id, Place::Day(day), day, index, pal, acts);
+            task_row(ui, st, r, id, Place::Day(day), done, day, index, pal, acts);
             rows.push((id, r));
         }
         ui.add_space(8.0);
@@ -1082,7 +1084,7 @@ fn week_board(
 
     // Lay out the cards first, so the body knows its height.
     let card_w = col_w - 8.0;
-    let mut columns: Vec<Vec<(Id, f32)>> = Vec::with_capacity(7);
+    let mut columns: Vec<Vec<(Id, f32, bool)>> = Vec::with_capacity(7);
     let mut tallest: f32 = 0.0;
     for i in 0..7 {
         let date = add_days(start, i as i64);
@@ -1092,7 +1094,7 @@ fn week_board(
             let Some(t) = task(st, index, e.task) else { continue };
             let g = card_title(ui, t, card_w, false, text_color);
             let ch = g.size().y + 14.0;
-            col.push((e.task, ch));
+            col.push((e.task, ch, plan::is_done(e, t)));
             h += ch + 4.0;
         }
         tallest = tallest.max(h);
@@ -1118,9 +1120,9 @@ fn week_board(
             }
             let mut y = cr.top() + 6.0;
             let mut rows = Vec::with_capacity(col.len());
-            for &(id, h) in col {
+            for &(id, h, done) in col {
                 let r = Rect::from_min_size(pos2(cr.left() + 4.0, y), vec2(card_w, h));
-                card(ui, st, r, id, date, index, pal, acts);
+                card(ui, st, r, id, date, done, index, pal, acts);
                 rows.push((id, r));
                 y += h + 4.0;
             }
@@ -1170,16 +1172,14 @@ fn card_title(ui: &egui::Ui, t: &Task, width: f32, done: bool, color: Color32) -
 
 /// A planned task as a card in the week board.
 #[allow(clippy::too_many_arguments)]
-fn card(ui: &mut egui::Ui, st: &mut AppState, r: Rect, id: Id, day: NaiveDate, index: &HashMap<Id, usize>, pal: &Palette, acts: &mut Acts) {
+fn card(ui: &mut egui::Ui, st: &mut AppState, r: Rect, id: Id, day: NaiveDate, done: bool, index: &HashMap<Id, usize>, pal: &Palette, acts: &mut Acts) {
     let eid = EId::new(("plan_card", id, day));
     let resp = ui.interact(r, eid, Sense::click_and_drag());
     let ring_c = pos2(r.left() + 13.0, r.top() + 14.0);
     let check = ui.interact(Rect::from_center_size(ring_c, vec2(20.0, 20.0)), eid.with("check"), Sense::click());
     let dragging = resp.dragged();
-    let done;
     {
         let Some(t) = task(st, index, id) else { return };
-        done = st.plan.day(day).iter().find(|e| e.task == id).is_some_and(|e| plan::is_done(e, t));
         let overdue_plan = !done && day < st.today;
         if ui.is_rect_visible(r) {
             let alpha = if dragging { 0.4 } else { 1.0 };
@@ -1270,14 +1270,14 @@ fn month_grid(
         let num_w = num.size().x;
         painter.galley(num_pos, num, num_color);
 
-        let entries: Vec<Id> = st.plan.day(date).iter().map(|e| e.task).filter(|id| task(st, index, *id).is_some()).collect();
+        let entries = day_rows(st, index, date);
         let n = entries.len();
         let top = r.top() + 24.0;
         let slots = ((r.bottom() - 3.0 - top + CHIP_GAP) / (CHIP_H + CHIP_GAP)).floor().max(0.0) as usize;
         let shown = if n <= slots { n } else { slots.saturating_sub(1) };
-        for (k, &id) in entries.iter().take(shown).enumerate() {
+        for (k, &(id, done)) in entries.iter().take(shown).enumerate() {
             let cr = Rect::from_min_size(pos2(r.left() + 3.0, top + k as f32 * (CHIP_H + CHIP_GAP)), vec2(r.width() - 6.0, CHIP_H));
-            chip(ui, st, cr, id, date, in_month, index, pal, acts);
+            chip(ui, st, cr, id, date, in_month, done, index, pal, acts);
         }
         if n > shown {
             let more = n - shown;
@@ -1319,16 +1319,14 @@ fn month_grid(
 
 /// A planned task on one line in a month cell.
 #[allow(clippy::too_many_arguments)]
-fn chip(ui: &mut egui::Ui, st: &mut AppState, r: Rect, id: Id, day: NaiveDate, in_month: bool, index: &HashMap<Id, usize>, pal: &Palette, acts: &mut Acts) {
+fn chip(ui: &mut egui::Ui, st: &mut AppState, r: Rect, id: Id, day: NaiveDate, in_month: bool, done: bool, index: &HashMap<Id, usize>, pal: &Palette, acts: &mut Acts) {
     let eid = EId::new(("plan_chip", id, day));
     let resp = ui.interact(r, eid, Sense::click_and_drag());
     let ring_c = pos2(r.left() + 8.0, r.center().y);
     let check = ui.interact(Rect::from_center_size(ring_c, vec2(16.0, 16.0)), eid.with("check"), Sense::click());
     let dragging = resp.dragged();
-    let done;
     {
         let Some(t) = task(st, index, id) else { return };
-        done = st.plan.day(day).iter().find(|e| e.task == id).is_some_and(|e| plan::is_done(e, t));
         if ui.is_rect_visible(r) {
             let alpha = if dragging { 0.35 } else if in_month { 1.0 } else { 0.6 };
             let painter = ui.painter();
@@ -1401,7 +1399,8 @@ fn tray(ui: &mut egui::Ui, st: &mut AppState, ps: &PlanState, rect: Rect, drops:
             }
             for id in ids {
                 let (r, _) = ui.allocate_exact_size(vec2(width, TRAY_ROW_H), Sense::hover());
-                task_row(ui, st, r, id, Place::Tray, ps.selected, &index, pal, acts);
+                // The tray lists open tasks only.
+                task_row(ui, st, r, id, Place::Tray, false, ps.selected, &index, pal, acts);
             }
         });
     });
@@ -1480,8 +1479,24 @@ fn toggle(st: &mut AppState, id: Id, place: Place) {
 
 /// Plan an existing task on `day`.
 fn plan_task(st: &mut AppState, id: Id, day: NaiveDate) {
+    plan_at(st, id, day, None);
+}
+
+/// Plan `id` on `day`, saying why not when it was done there already (a
+/// repeating task's record keeps that day).
+fn plan_at(st: &mut AppState, id: Id, day: NaiveDate, before: Option<Id>) {
     let Some(t) = st.store.task(id).cloned() else { return };
-    st.plan.plan(&t, day, None);
+    if st.plan.done_on(&t, day) {
+        let when = lower_relative(&widgets::friendly_date(day, st.today));
+        st.toast(format!("\u{201c}{}\u{201d} was already done {}. Plan its next time on another day.", widgets::ellipsize(&t.title, 40), on_day(&when)));
+        return;
+    }
+    st.plan.plan(&t, day, before);
+}
+
+/// "today", "on Dec 14": a friendly date after a verb.
+fn on_day(when: &str) -> String {
+    if ["today", "tomorrow", "yesterday"].contains(&when) { when.to_owned() } else { format!("on {when}") }
 }
 
 /// Add a new task in the selection's list (with its tag or star, as the
@@ -1514,11 +1529,13 @@ fn add_task(st: &mut AppState, day: NaiveDate, text: &str) {
 fn dropped(st: &mut AppState, dragged: Dragged, to: Option<NaiveDate>, before: Option<Id>) {
     let Some(t) = st.store.task(dragged.task()).cloned() else { return };
     match (dragged, to) {
-        (Dragged::Task(_), Some(day)) => {
-            st.plan.plan(&t, day, before);
-        }
+        (Dragged::Task(id), Some(day)) => plan_at(st, id, day, before),
         (Dragged::Planned(p), Some(day)) => {
-            st.plan.move_entry(&t, p.day, day, before);
+            if !st.plan.move_entry(&t, p.day, day, before) && p.day != day && st.plan.day(day).iter().any(|e| e.task == t.id) {
+                // A repeating task's record and its next time.
+                let when = lower_relative(&widgets::friendly_date(day, st.today));
+                st.toast(format!("\u{201c}{}\u{201d} is planned {} already.", widgets::ellipsize(&t.title, 40), on_day(&when)));
+            }
         }
         (Dragged::Planned(p), None) => {
             st.plan.unplan(p.task, p.day);
@@ -1535,7 +1552,7 @@ pub fn plan_menu(ui: &mut egui::Ui, st: &mut AppState, id: Id) {
     let planned = st.plan.open_day(&t);
     ui.menu_button("Plan", |ui| {
         for (label, day) in [("Today", today), ("Tomorrow", add_days(today, 1))] {
-            if ui.add_enabled(planned != Some(day), egui::Button::new(label)).clicked() {
+            if ui.add_enabled(planned != Some(day) && !st.plan.done_on(&t, day), egui::Button::new(label)).clicked() {
                 st.plan.plan(&t, day, None);
                 ui.close();
             }
@@ -1543,9 +1560,11 @@ pub fn plan_menu(ui: &mut egui::Ui, st: &mut AppState, id: Id) {
         let mut pick = planned;
         if widgets::date_picker_labeled(ui, ("plan_pick", id), "Pick a day", &mut pick, today, st.settings.week_starts_monday) {
             match pick {
-                Some(day) => st.plan.plan(&t, day, None),
-                None => st.plan.unplan_task(&t),
-            };
+                Some(day) => plan_task(st, id, day),
+                None => {
+                    st.plan.unplan_task(&t);
+                }
+            }
             ui.close();
         }
         if planned.is_some() {

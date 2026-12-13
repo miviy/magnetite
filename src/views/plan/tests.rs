@@ -261,3 +261,56 @@ fn the_tray_can_be_hidden() {
     h.settle();
     assert!(!h.has_widget(row_id(b, Place::Tray)));
 }
+
+#[test]
+fn the_selected_day_stays_shown_when_the_week_start_changes() {
+    let (mut h, _) = setup();
+    h.st.settings.week_starts_monday = true;
+    set_span(&mut h, Span::Week);
+    let sid = EId::new(STATE_ID);
+    let mut ps: PlanState = h.ctx.data(|d| d.get_temp(sid)).expect("the view's state");
+    let sunday = add_days(week_start(ps.anchor, true), 6);
+    ps.select(Span::Week, sunday, true);
+    h.ctx.data_mut(|d| d.insert_temp(sid, ps));
+    h.settle();
+    h.st.settings.week_starts_monday = false;
+    h.settle();
+    let ps: PlanState = h.ctx.data(|d| d.get_temp(sid)).unwrap();
+    assert_eq!(ps.selected, sunday);
+    assert!(ps.visible(Span::Week, sunday, false), "its week is the one shown");
+}
+
+#[test]
+fn a_task_being_typed_keeps_its_day_overnight() {
+    let today = NaiveDate::from_ymd_opt(2026, 12, 13).unwrap();
+    let tomorrow = add_days(today, 1);
+    let mut ps = PlanState::new(today);
+    ps.field.text = "Buy stamps".to_owned();
+    ps.follow_today(Span::Day, tomorrow, true);
+    assert_eq!((ps.anchor, ps.selected), (today, today));
+    // Added or cleared: the page moves on to the new day.
+    ps.field = Field::default();
+    ps.follow_today(Span::Day, tomorrow, true);
+    assert_eq!((ps.anchor, ps.selected), (tomorrow, tomorrow));
+}
+
+#[test]
+fn a_missing_task_file_never_empties_the_plan() {
+    let dir = std::env::temp_dir().join(format!("tempo-test-plan-missing-tasks-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let storage = crate::storage::Storage::new(dir.clone());
+    storage.ensure_dirs().unwrap();
+    std::fs::write(storage.plan_path(), "{\"days\":{\"2026-12-14\":[{\"task\":9001}]}}").unwrap();
+    let day = NaiveDate::from_ymd_opt(2026, 12, 14).unwrap();
+    let st = AppState::new(storage.clone());
+    assert_eq!(st.plan.day(day).len(), 1, "kept for when tasks.json is back");
+    assert!(!st.plan.dirty);
+    drop(st);
+    // Read, the store prunes it as usual.
+    let mut store = crate::model::TaskStore::with_defaults();
+    store.dirty = true;
+    storage.save_tasks(&mut store).unwrap();
+    let st = AppState::new(storage);
+    assert!(st.plan.day(day).is_empty());
+    let _ = std::fs::remove_dir_all(dir);
+}

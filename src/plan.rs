@@ -8,7 +8,7 @@
 //! ```text
 //! {
 //!   "days": {
-//!     "2026-12-14": [{"task":12},{"task":7,"seen":3}],
+//!     "2026-12-14": [{"task":12},{"task":7,"seen":3,"repeats":true}],
 //!     "2026-12-15": [{"task":40}]
 //!   }
 //! }
@@ -17,8 +17,10 @@
 //! A task is on at most one day at a time (its *entry*). A repeating task is
 //! the exception: completing it moves it on to its next date instead of
 //! marking it done, so the day it was done on keeps a *record* of that
-//! (`seen`, the task's completion count when it was planned, is now lower),
-//! and the task can be planned again on another day.
+//! (`seen`, the task's completion count when it was planned, is now lower;
+//! `repeats` keeps the record if the task stops repeating), and the task can
+//! be planned again on another day. A record and the task's next entry never
+//! share a day.
 
 use std::collections::{BTreeMap, HashMap};
 
@@ -69,16 +71,30 @@ pub struct Entry {
     /// completed since then was done on this day, though it moved on.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub seen: u32,
+    /// The task repeated when it was planned here, so a completion since
+    /// then stays this day's record even if it stops repeating.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub repeats: bool,
 }
 
 fn is_zero(n: &u32) -> bool {
     *n == 0
 }
 
+fn is_false(b: &bool) -> bool {
+    !*b
+}
+
+impl Entry {
+    fn new(t: &Task) -> Self {
+        Self { task: t.id, seen: t.completions, repeats: t.recurrence.is_some() }
+    }
+}
+
 /// Is this a repeating task's record of a day it was done on? Records stay
 /// where they are when the task is planned again.
 pub fn is_record(e: &Entry, t: &Task) -> bool {
-    t.recurrence.is_some() && t.completions > e.seen
+    (e.repeats || t.recurrence.is_some()) && t.completions > e.seen
 }
 
 /// Is the planned task done, as far as this day is concerned?
@@ -127,11 +143,18 @@ impl Plan {
         self.days.iter().rev().find(|(_, v)| v.iter().any(|e| e.task == t.id && !is_done(e, t))).map(|(d, _)| *d)
     }
 
+    /// Is `t` on `day` as a record of a day it was done on? It can't be
+    /// planned there again (its record would go): see [`reopen`](Self::reopen).
+    pub fn done_on(&self, t: &Task, day: NaiveDate) -> bool {
+        self.day(day).iter().any(|e| e.task == t.id && is_record(e, t))
+    }
+
     /// Plan `t` on `day`, before the entry of `before` when it is there (else
     /// last). Wherever else it was planned and not done, it moves here.
+    /// Returns false when nothing changed, or when `t` was done on `day`.
     pub fn plan(&mut self, t: &Task, day: NaiveDate, before: Option<Id>) -> bool {
-        let entry = Entry { task: t.id, seen: t.completions };
-        if self.day(day).contains(&entry) && before.is_none() {
+        let entry = Entry::new(t);
+        if (self.day(day).contains(&entry) && before.is_none()) || self.done_on(t, day) {
             return false;
         }
         self.remove_where(|d, e| e.task == t.id && (d == day || !is_record(e, t)));
@@ -141,7 +164,9 @@ impl Plan {
 
     /// Move the entry of `t` on `from` to `to` (before `before`, else last),
     /// keeping what it says: a record of a day the task was done on stays
-    /// one. Returns false when `t` isn't planned on `from`.
+    /// one. Returns false when `t` isn't planned on `from`, or when `to`
+    /// already holds another entry of it (a record and the next occurrence
+    /// never replace each other).
     pub fn move_entry(&mut self, t: &Task, from: NaiveDate, to: NaiveDate, before: Option<Id>) -> bool {
         let Some(entry) = self.day(from).iter().find(|e| e.task == t.id).copied() else { return false };
         if before == Some(t.id) {
@@ -159,10 +184,13 @@ impl Plan {
             self.dirty = true;
             return true;
         }
+        if self.day(to).iter().any(|e| e.task == t.id) {
+            return false;
+        }
         let open = !is_record(&entry, t);
-        // Its place on `from`, and any other entry of it on `to`; moving the
-        // one that isn't done also takes it off every other day.
-        self.remove_where(|d, e| e.task == t.id && (d == from || d == to || (open && !is_record(e, t))));
+        // Its place on `from`; moving the one that isn't done also takes it
+        // off every other day.
+        self.remove_where(|d, e| e.task == t.id && (d == from || (open && !is_record(e, t))));
         self.insert(to, entry, before);
         true
     }
@@ -187,6 +215,7 @@ impl Plan {
         self.remove_where(|d, e| e.task == t.id && d != day && !is_record(e, t));
         if let Some(e) = self.days.get_mut(&day).and_then(|v| v.iter_mut().find(|e| e.task == t.id)) {
             e.seen = t.completions;
+            e.repeats |= t.recurrence.is_some();
         }
         self.dirty = true;
         true
@@ -391,6 +420,57 @@ mod tests {
         assert!(!is_done(&p.day(day(14))[0], &gym));
         assert!(p.day(day(16)).is_empty());
         assert!(!p.reopen(&gym, day(14)), "only a record can be reopened");
+    }
+
+    #[test]
+    fn a_record_is_never_replaced_by_the_next_occurrence() {
+        let (mut s, t) = store(&["Gym"]);
+        if let Some(task) = s.task_mut(t[0]) {
+            task.due = Some(day(14));
+            task.recurrence = Some(Recurrence::simple(1, RecurUnit::Day));
+        }
+        let mut p = Plan::default();
+        p.plan(s.task(t[0]).unwrap(), day(14), None);
+        s.set_status(t[0], Status::Done);
+        let gym = s.task(t[0]).unwrap().clone();
+        // Planned again on the day it was done: refused, the record stays.
+        assert!(p.done_on(&gym, day(14)));
+        assert!(!p.plan(&gym, day(14), None));
+        assert!(is_done(&p.day(day(14))[0], &gym));
+        // The next occurrence and the record don't move onto each other.
+        assert!(p.plan(&gym, day(15), None));
+        assert!(!p.move_entry(&gym, day(15), day(14), None));
+        assert!(!p.move_entry(&gym, day(14), day(15), None));
+        assert_eq!((ids(&p, day(14)), ids(&p, day(15))), (vec![t[0]], vec![t[0]]));
+        assert!(is_done(&p.day(day(14))[0], &gym) && !is_done(&p.day(day(15))[0], &gym));
+        // The record can move to a free day.
+        assert!(p.move_entry(&gym, day(14), day(13), None));
+        assert!(is_done(&p.day(day(13))[0], &gym));
+    }
+
+    #[test]
+    fn a_record_stays_one_when_the_task_stops_repeating() {
+        let (mut s, t) = store(&["Gym"]);
+        if let Some(task) = s.task_mut(t[0]) {
+            task.due = Some(day(14));
+            task.recurrence = Some(Recurrence::simple(1, RecurUnit::Day));
+        }
+        let mut p = Plan::default();
+        p.plan(s.task(t[0]).unwrap(), day(14), None);
+        s.set_status(t[0], Status::Done);
+        p.plan(&s.task(t[0]).unwrap().clone(), day(15), None);
+        s.task_mut(t[0]).unwrap().recurrence = None;
+        let gym = s.task(t[0]).unwrap().clone();
+        assert!(is_done(&p.day(day(14))[0], &gym), "still done on the 14th");
+        assert!(!is_done(&p.day(day(15))[0], &gym));
+        assert!(!p.prune(&s), "and kept");
+        // A task that never repeated is open again when unticked.
+        let (mut s, t) = store(&["Essay"]);
+        let mut p = Plan::default();
+        p.plan(s.task(t[0]).unwrap(), day(14), None);
+        s.set_status(t[0], Status::Done);
+        s.set_status(t[0], Status::Todo);
+        assert!(!is_done(&p.day(day(14))[0], s.task(t[0]).unwrap()));
     }
 
     #[test]

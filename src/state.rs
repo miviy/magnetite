@@ -248,12 +248,14 @@ impl AppState {
     pub fn with_title_bar(storage: Storage, integrated_title_bar: bool) -> Self {
         let _ = storage.ensure_dirs();
         let (settings, settings_error) = storage.load_settings();
+        // A missing tasks.json loads as a fresh store: not a reason to prune.
+        let tasks_file = matches!(storage.tasks_path().try_exists(), Ok(true));
         let (mut store, load_err) = storage.load_tasks();
         let (events, events_err) = storage.load_events();
         let (mut plan, plan_err) = storage.load_plan();
         let mut toasts = Vec::new();
         let settings_dirty = settings_error.is_some() && matches!(storage.settings_path().try_exists(), Ok(false));
-        let tasks_read = load_err.is_none();
+        let tasks_read = tasks_file && load_err.is_none();
         for e in [load_err, events_err, plan_err, settings_error].into_iter().flatten() {
             toasts.push(Toast { text: e, kind: ToastKind::Error, created: Instant::now(), undo_task: None, undo_event: None });
         }
@@ -277,7 +279,8 @@ impl AppState {
             toasts.push(Toast { text: format!("Could not tidy the task history: {e}"), kind: ToastKind::Error, created: Instant::now(), undo_task: None, undo_event: None });
         }
         // Deleted and archived tasks leave the plan, but only against a task
-        // store that was read: a fresh one would empty it.
+        // store that was read: a fresh one (tasks.json missing or unreadable)
+        // would empty it.
         if tasks_read {
             plan.prune(&store);
         }
