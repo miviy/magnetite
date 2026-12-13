@@ -129,10 +129,12 @@ impl Config {
         Ok(read_paths(&self.dir.join(LOCATION_FILE))?.into_iter().next())
     }
 
-    /// Save `folder` as the Magnetite folder (see `can_save`).
-    pub fn save(&self, folder: &Path) -> io::Result<()> {
+    /// Save `folder` as the Magnetite folder (see `can_save`). `Ok(false)`:
+    /// saved, and what starts next opens it, but the drive didn't confirm
+    /// it keeps the change through a power cut (a move keeps its originals).
+    pub fn save(&self, folder: &Path) -> io::Result<bool> {
         self.can_save(folder)?;
-        write_paths(&self.dir.join(LOCATION_FILE), &[folder])
+        Ok(publish_paths(&self.dir.join(LOCATION_FILE), &[folder])?.is_ok())
     }
 
     /// Whether `folder` can be saved: a full path, not in a temporary
@@ -351,6 +353,13 @@ fn read_paths(file: &Path) -> io::Result<Vec<PathBuf>> {
 }
 
 fn write_paths(file: &Path, paths: &[&Path]) -> io::Result<()> {
+    publish_paths(file, paths)?
+}
+
+/// Write the paths to `file`: `Err`, nothing was written; `Ok(Err)`, the
+/// file is in place (and read from now on) but its name couldn't be flushed
+/// to the drive.
+fn publish_paths(file: &Path, paths: &[&Path]) -> io::Result<io::Result<()>> {
     let mut bytes = Vec::new();
     for path in paths {
         bytes.extend(encode(path)?);
@@ -358,7 +367,7 @@ fn write_paths(file: &Path, paths: &[&Path]) -> io::Result<()> {
     }
     storage::atomic_write(file, &bytes)?;
     // Its name too, before anything that relies on it (a move) goes on.
-    file.parent().map_or(Ok(()), storage::sync_dir)
+    Ok(file.parent().map_or(Ok(()), storage::sync_dir))
 }
 
 /// How this launch's folder was chosen.
@@ -763,6 +772,23 @@ pub fn convert_in_place(root: &Path) -> io::Result<()> {
                 ));
             }
             Err(e) => return Err(e),
+        }
+    }
+    // A link that leads somewhere by a way from where it is would lead
+    // nowhere once it goes into a folder below: said before anything moves.
+    for item in &items {
+        let deeper = item.to.components().count() > item.from.strip_prefix(root).map_or(1, |rest| rest.components().count());
+        let relative = fs::symlink_metadata(&item.from).is_ok_and(|m| m.file_type().is_symlink())
+            && fs::read_link(&item.from).is_ok_and(|target| target.is_relative());
+        if deeper && relative {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "{} is a link that leads to its file from where it is, so it would lead nowhere in {}. Put the file itself there instead, then open Magnetite again",
+                    item.from.display(),
+                    root.join(&item.to).parent().unwrap_or(root).display()
+                ),
+            ));
         }
     }
     // Nothing goes through a link: a layout folder that is one would take

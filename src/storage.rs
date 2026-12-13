@@ -155,6 +155,29 @@ pub fn sync_dir(dir: &Path) -> io::Result<()> {
     }
 }
 
+/// Flush the names in folder `dir` to the drive, and say so only if the
+/// drive confirmed it: a drive or system that can't flush a folder is an
+/// error here (unlike `sync_dir`), for what may delete data once it is.
+pub fn flush_dir(dir: &Path) -> io::Result<()> {
+    #[cfg(unix)]
+    {
+        File::open(dir)?.sync_all()
+    }
+    #[cfg(windows)]
+    {
+        // A folder opens only with this flag, and flushes only through a
+        // handle that may write.
+        use std::os::windows::fs::OpenOptionsExt;
+        const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+        OpenOptions::new().write(true).custom_flags(FILE_FLAG_BACKUP_SEMANTICS).open(dir)?.sync_all()
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = dir;
+        Err(io::Error::from(io::ErrorKind::Unsupported))
+    }
+}
+
 /// Write `bytes` to `path` atomically: write a sibling temp file, fsync it,
 /// then rename over the target. A crash mid-write never leaves a truncated
 /// file behind. Parent directories are created as needed.

@@ -247,18 +247,23 @@ nothing here may lose a file, and nothing may leave the folder half-moved.
   marker is written, and with any of the data already in its new folder `kind` says Older, so it
   finishes); when an old file and its new place both exist it stops and names them
   rather than choose, and it never moves a file through a layout folder that is a link. A file
-  where a layout folder goes stops it before anything moves.
+  where a layout folder goes, or a link by a relative path that would go one folder down (and lead
+  nowhere there), stops it before anything moves.
 * **Copy and move** (`transfer.rs`) copy into a hidden staging folder beside the target, read
   every file back and compare it with its original, then publish with one `rename_no_replace`,
   so the target is complete or absent; every folder in it is flushed first, and the staging mark
-  stays until the rename (so a crash's leftovers are swept). The lock, the MCP endpoint, a move's
+  stays, locked, until the rename (so a crash's leftovers are swept, and only those: the sweep skips a
+  mark someone holds; Windows lets go of it just before the rename, as a folder with a file open
+  in it may not rename there). The folder put in place is a `transfer::Made` (its identity taken before the
+  rename): it opens, and its originals go, only while the folder at that name is still that one. The lock, the MCP endpoint, a move's
   mark and unfinished saves and copies are never copied, told by their exact generated names and
   kind (`unfinished`), so a note named like one still is. Files are opened without following a link
   (`O_NOFOLLOW`) and checked against the bytes read through that handle; a file replaced meanwhile
   fails the copy. Copies are flushed before they count, on Windows through a handle that may write
   (a read-only copy is made writable for that moment). Nothing is written through a link copied
   where a folder goes (`real_folders`), and a copied link leads where its original did
-  (`Places::link_target`: to the copy of what it led to, else by its full path). A same-drive
+  (`Places::link_target`: to the copy of what it led to, else by its full path; a target with `..`
+  is looked up on the drive, since `..` after a link goes above where the link leads). A same-drive
   move of a Magnetite folder is one `rename`. For a
   move, the new path is saved first (with `data-folder-moving.txt` as a journal that
   `Config::recover_move` finishes after a crash, and keeps while the old folder is locked or the new
@@ -270,12 +275,17 @@ nothing here may lose a file, and nothing may leave the folder half-moved.
   holds that folder or the one it goes to, `storage::is_held`; after a same-drive rename the new
   app keeps the lock it already held, `storage::keep_lock`, so the folder is never let go of), and only then does `remove_originals` delete the originals still exactly
   as copied (size, modified time and a hash of the bytes; a link's target), only while the new
-  folder is the one the copy went into (`transfer::is_made`) and each copy is still there, and never
-  when the drive didn't confirm the new folder's name (`Copied::unconfirmed`, said instead). Each file or link is
+  folder is the one the copy went into (`Made::is_at`) and each copy still holds those bytes (a
+  copied link, where it was made to lead; the settings file, given the welcome's look just before,
+  need only be there), and never when the drive didn't confirm the new folder's name
+  (`storage::flush_dir`, strict: a drive or system that can't flush a folder doesn't confirm it) or
+  the saved location (`Config::save` gives `Ok(false)`: saved, and opened, but not confirmed); both
+  are said instead. Each file or link is
   renamed aside first, so a new version put at its name meanwhile is never the one deleted, then
   checked and deleted there (`remove_if_copied`): on Windows through one handle that no one else
   may write, rename or delete through meanwhile; elsewhere the bytes are read through an open file
-  and the hidden name must still be that file (device and inode) just before the unlink. What
+  and the hidden name must still be that file (device and inode), not written since it was
+  looked at (size, modified and changed times), just before the unlink. What
   isn't deleted, changed or not, goes back to its name, and anything that changed or appeared
   (in the old folder's top too) stays and is named.
   Two items for one place, or an item that would land inside a copied link, refuse the copy before
@@ -297,16 +307,22 @@ nothing here may lose a file, and nothing may leave the folder half-moved.
   chosen, or an update is installing), the work runs on one helper thread, and the new folder
   opens in a new `MagnetiteApp` while the old lock is still held. Nothing starts without a place
   to save the folder (`config`), and a move's note goes if its work can't start. What must be at
-  the folder once locked is `Expect`: a folder confirmed as it was (`Action::Use`) still so, a
-  copy still the one put there; a folder from before being brought in is looked at again once
-  locked. A settings file that can't be read gets the look on the defaults, and says so. On failure the old app comes back unchanged
+  the folder once locked is `Expect`: a folder confirmed as it was (`Action::Use`) still so, one
+  made, copied or renamed there still the one put there (`Made`); a folder from before being
+  brought in is looked at again once locked. A folder found not to be what was expected is let go
+  of (`let_go`), and a lock file this launch made there goes with it, so it is never later taken
+  for a sign of an older Magnetite. A settings file that can't be read gets the look on the defaults, and says so. On failure the old app comes back unchanged
   (`resume`) with the reason, in the welcome it came from (choices kept) if it did. No second
   change starts while a move's old copy is still being removed. Try again after a move that
   couldn't open its new folder still gives it the welcome's look (`Problem::look`), and on the
   saved folder follows a move note or what another window saved since (`Config::where_now`); a
   folder chosen with Find it (`Next::Found`, with the kind found there, checked again once locked;
-  `Problem::found` keeps Try again on it) is opened as it is or reported missing, even if it is the
-  saved one. The window repaints every 100 ms only while work runs.
+  `Problem::want` keeps Try again on it, as it keeps it on the folder a rename put there) is opened
+  as it is or reported missing, even if it is the saved one. Messages never tell the user to
+  delete a folder from before (it may be the Desktop); only a Magnetite folder copied whole.
+  `leave` first takes a picture chooser's answer that came while another section was shown, and a
+  font file added in Settings while the welcome was open stays in the welcome's look unless the
+  welcome chose fonts itself. The window repaints every 100 ms only while work runs.
 * **Welcome.** `welcome::Wizard` runs first-run (drawn by the shell, before any folder is open)
   and again from Settings (a modal in the app, `st.welcome`). The look is applied to
   `st.settings` as it changes (not the sections), and Cancel restores the copy taken when it opened.
@@ -318,7 +334,8 @@ nothing here may lose a file, and nothing may leave the folder half-moved.
   that finishes while the welcome is open waits for it to close. The last step looks once on arriving,
   and Done goes ahead only if a fresh look matches what was first drawn in an earlier pass
   (`Wizard::present`, `Wizard::finish`); otherwise it draws the new choice to confirm. When the
-  folder that will be used has other settings by then, Done goes back to the look step with them.
+  folder that will be used has other settings by then (another file, or another look saved in the
+  same one), Done goes back to the look step with them.
   The folder dialog does the same (`FolderDialog::drawn`, `confirm`). Its result goes to
   `st.folder_request`, which the shell takes with `take_folder_request`.
 

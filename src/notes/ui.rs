@@ -725,7 +725,7 @@ fn tick(ui: &egui::Ui, st: &mut AppState) {
 
 /// Keep the hidden shared image folder in step with Settings, and take
 /// finished image copies and file choices.
-fn images_tick(ctx: &egui::Context, st: &mut AppState) {
+pub(crate) fn images_tick(ctx: &egui::Context, st: &mut AppState) {
     let folder = clean_folder(&st.settings.image_folder).unwrap_or_else(|| crate::model::DEFAULT_IMAGE_FOLDER.to_owned());
     if st.notes.image_folder != folder {
         st.notes.image_folder = folder;
