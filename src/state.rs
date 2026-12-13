@@ -146,6 +146,8 @@ pub enum NameDialog {
 pub struct AppState {
     pub storage: Storage,
     pub store: TaskStore,
+    /// Which tasks are planned on which day (the Plan view, `plan.json`).
+    pub plan: crate::plan::Plan,
     /// Earlier versions of tasks (recorded whenever the store is saved).
     pub task_history: TaskHistory,
     pub settings: Settings,
@@ -248,9 +250,11 @@ impl AppState {
         let (settings, settings_error) = storage.load_settings();
         let (mut store, load_err) = storage.load_tasks();
         let (events, events_err) = storage.load_events();
+        let (mut plan, plan_err) = storage.load_plan();
         let mut toasts = Vec::new();
         let settings_dirty = settings_error.is_some() && matches!(storage.settings_path().try_exists(), Ok(false));
-        for e in [load_err, events_err, settings_error].into_iter().flatten() {
+        let tasks_read = load_err.is_none();
+        for e in [load_err, events_err, plan_err, settings_error].into_iter().flatten() {
             toasts.push(Toast { text: e, kind: ToastKind::Error, created: Instant::now(), undo_task: None, undo_event: None });
         }
         if crate::updates::just_updated() {
@@ -272,7 +276,13 @@ impl AppState {
         if let Err(e) = task_history.compact(&store, |visit| storage.for_each_archived(|t| visit(&t))) {
             toasts.push(Toast { text: format!("Could not tidy the task history: {e}"), kind: ToastKind::Error, created: Instant::now(), undo_task: None, undo_event: None });
         }
+        // Deleted and archived tasks leave the plan, but only against a task
+        // store that was read: a fresh one would empty it.
+        if tasks_read {
+            plan.prune(&store);
+        }
         let mut st = Self::from_parts(storage, settings, store, events, task_history);
+        st.plan = plan;
         st.settings_dirty = settings_dirty;
         st.toasts = toasts;
         st.integrated_title_bar = integrated_title_bar;
@@ -291,6 +301,7 @@ impl AppState {
         Self {
             storage,
             store,
+            plan: Default::default(),
             task_history,
             selection: Selection::Smart(settings.startup_list),
             settings,
@@ -769,6 +780,10 @@ impl AppState {
         }
         if let Err(e) = self.storage.save_events(&mut self.events) {
             self.toast_err(format!("Could not save the calendar: {e}"));
+            saved = false;
+        }
+        if let Err(e) = self.storage.save_plan(&mut self.plan) {
+            self.toast_err(format!("Could not save the plan: {e}"));
             saved = false;
         }
         if self.settings_dirty {

@@ -130,16 +130,39 @@ pub fn date_picker_button(
     today: NaiveDate,
     week_starts_monday: bool,
 ) -> bool {
+    let text = match *value {
+        Some(d) => RichText::new(friendly_date(d, today)),
+        None => RichText::new("Set date").color(ui.visuals().weak_text_color()),
+    };
+    date_picker_with(ui, id_salt, text, value, today, week_starts_monday)
+}
+
+/// [`date_picker_button`] that always reads `label` (for menus).
+pub fn date_picker_labeled(
+    ui: &mut egui::Ui,
+    id_salt: impl std::hash::Hash + std::fmt::Debug,
+    label: &str,
+    value: &mut Option<NaiveDate>,
+    today: NaiveDate,
+    week_starts_monday: bool,
+) -> bool {
+    date_picker_with(ui, id_salt, RichText::new(label), value, today, week_starts_monday)
+}
+
+fn date_picker_with(
+    ui: &mut egui::Ui,
+    id_salt: impl std::hash::Hash + std::fmt::Debug,
+    text: RichText,
+    value: &mut Option<NaiveDate>,
+    today: NaiveDate,
+    week_starts_monday: bool,
+) -> bool {
     use egui::containers::menu::{is_in_menu, MenuButton, MenuConfig, SubMenuButton};
     let mut changed = false;
     ui.push_id(id_salt, |ui| {
         // The month shown in the open popup lives in egui's temp memory, keyed
         // by this picker's id. It is removed again when the popup closes.
         let month_key = ui.id().with("date_picker_month");
-        let text = match *value {
-            Some(d) => RichText::new(friendly_date(d, today)),
-            None => RichText::new("Set date").color(ui.visuals().weak_text_color()),
-        };
         let button = egui::Button::new((crate::icons::slot(ui), text));
         // Clicks inside the calendar (month navigation) must not close it.
         let config = MenuConfig::new().close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside);

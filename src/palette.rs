@@ -662,6 +662,7 @@ fn view_label(v: ViewMode) -> &'static str {
         ViewMode::Kanban => "View: Board",
         ViewMode::Matrix => "View: Matrix (Eisenhower)",
         ViewMode::Calendar => "View: Calendar",
+        ViewMode::Plan => "View: Plan (day, week, month)",
     }
 }
 
@@ -748,6 +749,7 @@ fn commands(st: &AppState) -> Vec<CmdInfo> {
             ViewMode::Kanban => "layout kanban columns status",
             ViewMode::Matrix => "layout eisenhower urgent important quadrant priority",
             ViewMode::Calendar => "layout month week schedule dates",
+            ViewMode::Plan => "layout planner daily weekly monthly plan day agenda today",
         };
         let detail = if st.settings.view == vm { "current".to_string() } else { none() };
         push(Cmd::View(vm), view_label(vm).into(), kw, "\u{25a3}", detail, keys(Shortcut::View(vm)));

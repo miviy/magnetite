@@ -523,7 +523,7 @@ impl MagnetiteApp {
         let mut want = |d: Duration| next = Some(next.map_or(d, |n: Duration| n.min(d)));
 
         let now = Instant::now();
-        if self.st.store.dirty || self.st.events.dirty || self.st.settings_dirty {
+        if self.st.store.dirty || self.st.events.dirty || self.st.plan.dirty || self.st.settings_dirty {
             let due = *self.save_due.get_or_insert(now + TASK_SAVE_DEBOUNCE);
             if now < due {
                 want(due - now);
@@ -535,6 +535,10 @@ impl MagnetiteApp {
                 }
                 if let Err(e) = self.st.storage.save_events(&mut self.st.events) {
                     self.st.toast_err(format!("Could not save the calendar: {e}"));
+                    retry = true;
+                }
+                if let Err(e) = self.st.storage.save_plan(&mut self.st.plan) {
+                    self.st.toast_err(format!("Could not save the plan: {e}"));
                     retry = true;
                 }
                 if self.st.settings_dirty {
@@ -1072,7 +1076,7 @@ impl MagnetiteApp {
         let compact = ui.available_width() < 700.0;
         let heading = |ui: &mut egui::Ui, st: &AppState| {
             let title = st.selection_title();
-            let room = if compact { ui.available_width() } else { ui.available_width() - 470.0 };
+            let room = if compact { ui.available_width() } else { ui.available_width() - 520.0 };
             ui.add(egui::Label::new(RichText::new(fit_text(ui, &title, room.max(42.0), egui::TextStyle::Heading.resolve(ui.style()))).heading()).truncate())
                 .on_hover_text(title);
         };
@@ -1148,6 +1152,7 @@ impl MagnetiteApp {
                     ViewMode::Kanban => views::kanban::show(ui, st),
                     ViewMode::Matrix => views::matrix::show(ui, st),
                     ViewMode::Calendar => views::calendar::show(ui, st),
+                    ViewMode::Plan => views::plan::show(ui, st),
                 }
             }
             Section::Calendar => views::calendar::planner::central(ui, st),
@@ -1598,7 +1603,7 @@ fn search_button(ui: &mut egui::Ui, width: f32, compact: bool, sections: (bool, 
 fn save_indicator(ui: &mut egui::Ui, st: &AppState) {
     let note = st.open_note.as_ref().filter(|_| st.section == Section::Notes);
     let outside = st.outside.as_ref().filter(|_| st.section == Section::Notes);
-    let unsaved = st.store.dirty || st.events.dirty || st.settings_dirty || st.open_note.as_ref().is_some_and(|n| n.last_edit.is_some())
+    let unsaved = st.store.dirty || st.events.dirty || st.plan.dirty || st.settings_dirty || st.open_note.as_ref().is_some_and(|n| n.last_edit.is_some())
         || st.outside.as_ref().is_some_and(|d| d.is_dirty());
     // Edits that wait for the user aren't "Saving…".
     let held = st.outside.as_ref().and_then(|d| d.held());

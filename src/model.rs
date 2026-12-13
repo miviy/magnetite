@@ -404,6 +404,9 @@ pub const LIST_COLORS: [[u8; 3]; 10] = [
 // Settings
 // ---------------------------------------------------------------------------
 
+/// How the Tasks section lays out its tasks. Saved by [`ViewMode::id`] in
+/// `Settings::task_view`; `Settings::view` keeps a view that versions before
+/// the Plan view can read (see `Settings::for_disk`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
 pub enum ViewMode {
     #[default]
@@ -411,17 +414,65 @@ pub enum ViewMode {
     Kanban,
     Matrix,
     Calendar,
+    /// The days you plan tasks on (`views::plan`).
+    Plan,
 }
 
 impl ViewMode {
-    pub const ALL: [ViewMode; 4] = [ViewMode::List, ViewMode::Kanban, ViewMode::Matrix, ViewMode::Calendar];
+    pub const ALL: [ViewMode; 5] = [ViewMode::List, ViewMode::Kanban, ViewMode::Matrix, ViewMode::Calendar, ViewMode::Plan];
     pub fn label(self) -> &'static str {
         match self {
             ViewMode::List => "List",
             ViewMode::Kanban => "Board",
             ViewMode::Matrix => "Matrix",
             ViewMode::Calendar => "Calendar",
+            ViewMode::Plan => "Plan",
         }
+    }
+
+    pub fn id(self) -> &'static str {
+        match self {
+            ViewMode::List => "list",
+            ViewMode::Kanban => "board",
+            ViewMode::Matrix => "matrix",
+            ViewMode::Calendar => "calendar",
+            ViewMode::Plan => "plan",
+        }
+    }
+
+    pub fn from_id(id: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|v| v.id() == id)
+    }
+
+    /// `Settings::view` as written: only the views 0.6 and earlier know, so
+    /// an older Magnetite can still read the file (it shows the List).
+    fn serialize_known<S: serde::Serializer>(v: &ViewMode, s: S) -> Result<S::Ok, S::Error> {
+        match v {
+            ViewMode::Plan => ViewMode::List,
+            v => *v,
+        }
+        .serialize(s)
+    }
+
+    /// `Settings::view` as read: a view this build doesn't know is the List.
+    fn deserialize_known<'de, D: serde::Deserializer<'de>>(d: D) -> Result<ViewMode, D::Error> {
+        #[derive(Deserialize)]
+        enum Known {
+            List,
+            Kanban,
+            Matrix,
+            Calendar,
+            Plan,
+            #[serde(other)]
+            Other,
+        }
+        Ok(match Known::deserialize(d)? {
+            Known::List | Known::Other => ViewMode::List,
+            Known::Kanban => ViewMode::Kanban,
+            Known::Matrix => ViewMode::Matrix,
+            Known::Calendar => ViewMode::Calendar,
+            Known::Plan => ViewMode::Plan,
+        })
     }
 }
 
@@ -778,6 +829,9 @@ pub struct Settings {
     pub zoom: f32,
     pub tool_tips: bool,
     pub tooltip_delay_ms: u16,
+    /// The task view. On disk it is one that older versions know; the view
+    /// itself is `task_view`.
+    #[serde(serialize_with = "ViewMode::serialize_known", deserialize_with = "ViewMode::deserialize_known")]
     pub view: ViewMode,
     pub sort: SortBy,
     /// Smart list selected when the app starts.
@@ -946,6 +1000,18 @@ pub struct Settings {
     pub update_weekday: u8,
     /// The hour of the day a check waits for (0 to 23), or `None` for any time.
     pub update_hour: Option<u8>,
+
+    // The Plan view (Tasks).
+    /// The task view as a [`ViewMode::id`], written from `view` when saved
+    /// and read over it when loaded, so the Plan view (which `view` can't
+    /// hold on disk) is remembered. Read `view`, not this. Missing from a
+    /// file (older versions) it is empty, so that file's `view` counts.
+    #[serde(default)]
+    pub task_view: String,
+    /// What the Plan view shows: a day, a week or a month (a `plan::Span` id).
+    pub plan_span: String,
+    /// The Plan view lists the tasks still to plan beside the days.
+    pub plan_tray: bool,
 }
 
 impl Settings {
@@ -985,6 +1051,21 @@ impl Settings {
 
     pub fn density(&self) -> crate::theme::Density {
         crate::theme::Density::from_id(&self.density)
+    }
+
+    /// What the Plan view shows.
+    pub fn plan_span(&self) -> crate::plan::Span {
+        crate::plan::Span::from_id(&self.plan_span)
+    }
+
+    /// The settings as saved: `task_view` names the task view.
+    pub fn for_disk(&self) -> std::borrow::Cow<'_, Settings> {
+        if self.task_view == self.view.id() {
+            return std::borrow::Cow::Borrowed(self);
+        }
+        let mut s = self.clone();
+        s.task_view = self.view.id().to_owned();
+        std::borrow::Cow::Owned(s)
     }
 
     /// The daily notes notebook: the chosen name, or "Daily" when it can't
@@ -1085,6 +1166,9 @@ impl Default for Settings {
             update_frequency: "daily".to_owned(),
             update_weekday: 0,
             update_hour: None,
+            task_view: ViewMode::List.id().to_owned(),
+            plan_span: crate::plan::Span::Day.id().to_owned(),
+            plan_tray: true,
         }
     }
 }

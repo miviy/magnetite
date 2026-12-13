@@ -1,0 +1,465 @@
+//! The plan: which tasks you mean to do on which day (Tasks > Plan).
+//!
+//! The plan only points at tasks by id. A planned task stays the one task in
+//! its own list, with its own due date: completing or editing it anywhere is
+//! the same task everywhere, and taking it off the plan changes nothing else.
+//! It is kept in `Tasks/plan.json` (`Storage::plan_path`), one line per day:
+//!
+//! ```text
+//! {
+//!   "days": {
+//!     "2026-12-14": [{"task":12},{"task":7,"seen":3}],
+//!     "2026-12-15": [{"task":40}]
+//!   }
+//! }
+//! ```
+//!
+//! A task is on at most one day at a time (its *entry*). A repeating task is
+//! the exception: completing it moves it on to its next date instead of
+//! marking it done, so the day it was done on keeps a *record* of that
+//! (`seen`, the task's completion count when it was planned, is now lower),
+//! and the task can be planned again on another day.
+
+use std::collections::{BTreeMap, HashMap};
+
+use chrono::NaiveDate;
+use serde::{Deserialize, Serialize};
+
+use crate::model::{Id, Task, TaskStore};
+
+/// How much the Plan view shows at once (`Settings::plan_span`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Default)]
+pub enum Span {
+    #[default]
+    Day,
+    Week,
+    Month,
+}
+
+impl Span {
+    pub const ALL: [Span; 3] = [Span::Day, Span::Week, Span::Month];
+
+    pub fn id(self) -> &'static str {
+        match self {
+            Span::Day => "day",
+            Span::Week => "week",
+            Span::Month => "month",
+        }
+    }
+
+    /// An unknown or missing id (a hand edit, a newer version) means Day.
+    pub fn from_id(id: &str) -> Self {
+        Self::ALL.into_iter().find(|s| s.id() == id).unwrap_or_default()
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Span::Day => "Day",
+            Span::Week => "Week",
+            Span::Month => "Month",
+        }
+    }
+}
+
+/// One task planned on one day.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Entry {
+    pub task: Id,
+    /// The task's `completions` when it was planned. A repeating task
+    /// completed since then was done on this day, though it moved on.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub seen: u32,
+}
+
+fn is_zero(n: &u32) -> bool {
+    *n == 0
+}
+
+/// Is this a repeating task's record of a day it was done on? Records stay
+/// where they are when the task is planned again.
+pub fn is_record(e: &Entry, t: &Task) -> bool {
+    t.recurrence.is_some() && t.completions > e.seen
+}
+
+/// Is the planned task done, as far as this day is concerned?
+pub fn is_done(e: &Entry, t: &Task) -> bool {
+    t.is_done() || is_record(e, t)
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct Plan {
+    /// Each day's tasks, in the order the day shows them. No day is empty.
+    #[serde(default)]
+    days: BTreeMap<NaiveDate, Vec<Entry>>,
+    /// Set by every change; cleared by the storage layer after a save.
+    #[serde(skip)]
+    pub dirty: bool,
+}
+
+impl Plan {
+    /// What is planned on `day`, in order.
+    pub fn day(&self, day: NaiveDate) -> &[Entry] {
+        self.days.get(&day).map_or(&[], Vec::as_slice)
+    }
+
+    /// Every planned day, in date order.
+    #[cfg(test)]
+    pub fn days(&self) -> impl Iterator<Item = (NaiveDate, &[Entry])> {
+        self.days.iter().map(|(d, v)| (*d, v.as_slice()))
+    }
+
+    /// The day each task is planned on and not yet done there (one at most).
+    pub fn open_days(&self, store: &TaskStore) -> HashMap<Id, NaiveDate> {
+        let tasks = index(store);
+        let mut out = HashMap::new();
+        for (day, entries) in &self.days {
+            for e in entries {
+                if tasks.get(&e.task).is_some_and(|t| !is_done(e, t)) {
+                    out.insert(e.task, *day);
+                }
+            }
+        }
+        out
+    }
+
+    /// The day `t` is planned on and not done there yet.
+    pub fn open_day(&self, t: &Task) -> Option<NaiveDate> {
+        self.days.iter().rev().find(|(_, v)| v.iter().any(|e| e.task == t.id && !is_done(e, t))).map(|(d, _)| *d)
+    }
+
+    /// Plan `t` on `day`, before the entry of `before` when it is there (else
+    /// last). Wherever else it was planned and not done, it moves here.
+    pub fn plan(&mut self, t: &Task, day: NaiveDate, before: Option<Id>) -> bool {
+        let entry = Entry { task: t.id, seen: t.completions };
+        if self.day(day).contains(&entry) && before.is_none() {
+            return false;
+        }
+        self.remove_where(|d, e| e.task == t.id && (d == day || !is_record(e, t)));
+        self.insert(day, entry, before);
+        true
+    }
+
+    /// Move the entry of `t` on `from` to `to` (before `before`, else last),
+    /// keeping what it says: a record of a day the task was done on stays
+    /// one. Returns false when `t` isn't planned on `from`.
+    pub fn move_entry(&mut self, t: &Task, from: NaiveDate, to: NaiveDate, before: Option<Id>) -> bool {
+        let Some(entry) = self.day(from).iter().find(|e| e.task == t.id).copied() else { return false };
+        if before == Some(t.id) {
+            return false;
+        }
+        if from == to {
+            let Some(v) = self.days.get_mut(&from) else { return false };
+            let mut next: Vec<Entry> = v.iter().copied().filter(|e| e.task != t.id).collect();
+            let at = before.and_then(|b| next.iter().position(|e| e.task == b)).unwrap_or(next.len());
+            next.insert(at, entry);
+            if next == *v {
+                return false;
+            }
+            *v = next;
+            self.dirty = true;
+            return true;
+        }
+        let open = !is_record(&entry, t);
+        // Its place on `from`, and any other entry of it on `to`; moving the
+        // one that isn't done also takes it off every other day.
+        self.remove_where(|d, e| e.task == t.id && (d == from || d == to || (open && !is_record(e, t))));
+        self.insert(to, entry, before);
+        true
+    }
+
+    /// Take `task` off `day`.
+    pub fn unplan(&mut self, task: Id, day: NaiveDate) -> bool {
+        self.remove_where(|d, e| d == day && e.task == task)
+    }
+
+    /// Take `t` off the plan, except the records of days it was done on.
+    pub fn unplan_task(&mut self, t: &Task) -> bool {
+        self.remove_where(|_, e| e.task == t.id && !is_record(e, t))
+    }
+
+    /// The record of a repeating task done on `day` stands for its next
+    /// occurrence instead (completed by mistake): it is open again here and
+    /// leaves any other day.
+    pub fn reopen(&mut self, t: &Task, day: NaiveDate) -> bool {
+        if !self.day(day).iter().any(|e| e.task == t.id && is_record(e, t)) {
+            return false;
+        }
+        self.remove_where(|d, e| e.task == t.id && d != day && !is_record(e, t));
+        if let Some(e) = self.days.get_mut(&day).and_then(|v| v.iter_mut().find(|e| e.task == t.id)) {
+            e.seen = t.completions;
+        }
+        self.dirty = true;
+        true
+    }
+
+    /// Tasks planned before `today` and not done: oldest day first, each
+    /// day in its order.
+    pub fn carried(&self, today: NaiveDate, store: &TaskStore) -> Vec<(NaiveDate, Id)> {
+        let tasks = index(store);
+        self.days
+            .range(..today)
+            .flat_map(|(d, v)| v.iter().map(move |e| (*d, e)))
+            .filter(|(_, e)| tasks.get(&e.task).is_some_and(|t| !is_done(e, t)))
+            .map(|(d, e)| (d, e.task))
+            .collect()
+    }
+
+    /// Move everything [`carried`](Self::carried) to `today`, after what is
+    /// planned there. Returns how many moved.
+    pub fn carry_to(&mut self, today: NaiveDate, store: &TaskStore) -> usize {
+        let carried = self.carried(today, store);
+        let mut moved = 0;
+        for (day, id) in &carried {
+            if let Some(t) = store.task(*id) {
+                if self.move_entry(t, *day, today, None) {
+                    moved += 1;
+                }
+            }
+        }
+        moved
+    }
+
+    /// Drop what doesn't point at a task in `store` (deleted, archived), an
+    /// entry twice on one day, and a second open entry of one task (the
+    /// latest day wins). For a plan just read from disk, next to a task store
+    /// that loaded: a store that couldn't be read would empty the plan.
+    pub fn prune(&mut self, store: &TaskStore) -> bool {
+        let tasks = index(store);
+        // The day of each task's one entry that isn't a record: the latest.
+        let mut latest: HashMap<Id, NaiveDate> = HashMap::new();
+        for (day, entries) in &self.days {
+            for e in entries {
+                if tasks.get(&e.task).is_some_and(|t| !is_record(e, t)) {
+                    latest.insert(e.task, *day);
+                }
+            }
+        }
+        let before = self.days.values().map(Vec::len).sum::<usize>();
+        for (day, entries) in &mut self.days {
+            let mut seen_here: Vec<Id> = Vec::new();
+            entries.retain(|e| {
+                let Some(t) = tasks.get(&e.task) else { return false };
+                let keep = !seen_here.contains(&e.task) && (is_record(e, t) || latest.get(&e.task) == Some(day));
+                seen_here.push(e.task);
+                keep
+            });
+        }
+        self.days.retain(|_, v| !v.is_empty());
+        let changed = self.days.values().map(Vec::len).sum::<usize>() != before;
+        self.dirty |= changed;
+        changed
+    }
+
+    /// The plan as written to `plan.json`: one line per day, oldest first.
+    pub fn to_json(&self) -> serde_json::Result<String> {
+        let mut out = String::from("{\n  \"days\": {");
+        for (i, (day, entries)) in self.days.iter().enumerate() {
+            out.push_str(if i == 0 { "\n    " } else { ",\n    " });
+            out.push_str(&serde_json::to_string(&day.to_string())?);
+            out.push_str(": ");
+            out.push_str(&serde_json::to_string(entries)?);
+        }
+        out.push_str(if self.days.is_empty() { "}\n}\n" } else { "\n  }\n}\n" });
+        Ok(out)
+    }
+
+    fn insert(&mut self, day: NaiveDate, entry: Entry, before: Option<Id>) {
+        let v = self.days.entry(day).or_default();
+        let at = before.and_then(|b| v.iter().position(|e| e.task == b)).unwrap_or(v.len());
+        v.insert(at, entry);
+        self.dirty = true;
+    }
+
+    fn remove_where(&mut self, mut gone: impl FnMut(NaiveDate, &Entry) -> bool) -> bool {
+        let mut removed = false;
+        for (day, entries) in &mut self.days {
+            let n = entries.len();
+            entries.retain(|e| !gone(*day, e));
+            removed |= entries.len() != n;
+        }
+        if removed {
+            self.days.retain(|_, v| !v.is_empty());
+            self.dirty = true;
+        }
+        removed
+    }
+}
+
+fn index(store: &TaskStore) -> HashMap<Id, &Task> {
+    store.tasks.iter().map(|t| (t.id, t)).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::{RecurUnit, Recurrence, Status};
+
+    fn day(n: u32) -> NaiveDate {
+        NaiveDate::from_ymd_opt(2026, 12, n).unwrap()
+    }
+
+    fn store(titles: &[&str]) -> (TaskStore, Vec<Id>) {
+        let mut s = TaskStore::with_defaults();
+        let inbox = s.inbox_id();
+        let ids = titles.iter().map(|t| s.add_task(inbox, t)).collect();
+        (s, ids)
+    }
+
+    fn ids(plan: &Plan, d: NaiveDate) -> Vec<Id> {
+        plan.day(d).iter().map(|e| e.task).collect()
+    }
+
+    #[test]
+    fn a_task_is_planned_on_one_day_and_moves_when_planned_again() {
+        let (s, t) = store(&["Essay", "Lab", "Read"]);
+        let mut p = Plan::default();
+        assert!(p.plan(s.task(t[0]).unwrap(), day(14), None));
+        assert!(p.plan(s.task(t[1]).unwrap(), day(14), None));
+        assert!(p.plan(s.task(t[2]).unwrap(), day(14), Some(t[1])));
+        assert_eq!(ids(&p, day(14)), [t[0], t[2], t[1]]);
+        assert!(p.dirty);
+        assert!(!p.plan(s.task(t[0]).unwrap(), day(14), None), "already there");
+        assert!(p.plan(s.task(t[0]).unwrap(), day(15), None));
+        assert_eq!(ids(&p, day(14)), [t[2], t[1]]);
+        assert_eq!(ids(&p, day(15)), [t[0]]);
+        assert_eq!(p.open_day(s.task(t[0]).unwrap()), Some(day(15)));
+        // Planning only points at the task: nothing about it changes.
+        assert_eq!(s.task(t[0]).unwrap().due, None);
+    }
+
+    #[test]
+    fn entries_reorder_within_a_day_and_move_between_days() {
+        let (s, t) = store(&["A", "B", "C"]);
+        let mut p = Plan::default();
+        for id in &t {
+            p.plan(s.task(*id).unwrap(), day(14), None);
+        }
+        assert!(p.move_entry(s.task(t[2]).unwrap(), day(14), day(14), Some(t[0])));
+        assert_eq!(ids(&p, day(14)), [t[2], t[0], t[1]]);
+        assert!(!p.move_entry(s.task(t[2]).unwrap(), day(14), day(14), Some(t[0])), "dropped where it was");
+        assert!(!p.move_entry(s.task(t[0]).unwrap(), day(14), day(14), Some(t[0])), "dropped on itself");
+        assert!(p.move_entry(s.task(t[1]).unwrap(), day(14), day(16), None));
+        assert_eq!(ids(&p, day(16)), [t[1]]);
+        assert!(!p.move_entry(s.task(t[1]).unwrap(), day(14), day(16), None), "not on that day any more");
+        assert!(p.unplan(t[1], day(16)));
+        assert!(p.day(day(16)).is_empty());
+        assert!(p.days().all(|(_, v)| !v.is_empty()), "no empty days are kept");
+    }
+
+    #[test]
+    fn completing_a_planned_task_marks_it_done_where_it_is() {
+        let (mut s, t) = store(&["Essay"]);
+        let mut p = Plan::default();
+        p.plan(s.task(t[0]).unwrap(), day(14), None);
+        s.set_status(t[0], Status::Done);
+        let task = s.task(t[0]).unwrap();
+        assert!(is_done(&p.day(day(14))[0], task));
+        assert_eq!(p.open_day(task), None);
+        assert!(p.open_days(&s).is_empty());
+        // Planned again (it was ticked by mistake, say): it moves.
+        s.set_status(t[0], Status::Todo);
+        p.plan(s.task(t[0]).unwrap(), day(15), None);
+        assert!(p.day(day(14)).is_empty());
+    }
+
+    #[test]
+    fn a_repeating_task_keeps_the_day_it_was_done_and_can_be_planned_again() {
+        let (mut s, t) = store(&["Gym"]);
+        if let Some(task) = s.task_mut(t[0]) {
+            task.due = Some(day(14));
+            task.recurrence = Some(Recurrence::simple(1, RecurUnit::Day));
+        }
+        let mut p = Plan::default();
+        p.plan(s.task(t[0]).unwrap(), day(14), None);
+        assert!(s.set_status(t[0], Status::Done), "rolls on to its next date");
+        let gym = s.task(t[0]).unwrap().clone();
+        assert!(!gym.is_done());
+        assert!(is_done(&p.day(day(14))[0], &gym), "done on the 14th");
+        assert_eq!(p.open_day(&gym), None);
+        // Tomorrow's occurrence goes on tomorrow; the 14th keeps its record.
+        p.plan(&gym, day(15), None);
+        assert_eq!(ids(&p, day(14)), [t[0]]);
+        assert_eq!(ids(&p, day(15)), [t[0]]);
+        assert_eq!(p.open_day(&gym), Some(day(15)));
+        // Taking it off the plan leaves the record.
+        assert!(p.unplan_task(&gym));
+        assert_eq!(ids(&p, day(14)), [t[0]]);
+        assert!(p.day(day(15)).is_empty());
+        // Unticked on the 14th: open there again, and nowhere else.
+        p.plan(&gym, day(16), None);
+        assert!(p.reopen(&gym, day(14)));
+        assert!(!is_done(&p.day(day(14))[0], &gym));
+        assert!(p.day(day(16)).is_empty());
+        assert!(!p.reopen(&gym, day(14)), "only a record can be reopened");
+    }
+
+    #[test]
+    fn unfinished_days_carry_over_to_today_in_order() {
+        let (mut s, t) = store(&["A", "B", "C", "D"]);
+        let mut p = Plan::default();
+        p.plan(s.task(t[0]).unwrap(), day(11), None);
+        p.plan(s.task(t[1]).unwrap(), day(12), None);
+        p.plan(s.task(t[2]).unwrap(), day(12), None);
+        p.plan(s.task(t[3]).unwrap(), day(13), None);
+        s.set_status(t[2], Status::Done);
+        assert_eq!(p.carried(day(13), &s), [(day(11), t[0]), (day(12), t[1])]);
+        assert_eq!(p.carry_to(day(13), &s), 2);
+        assert_eq!(ids(&p, day(13)), [t[3], t[0], t[1]]);
+        assert_eq!(ids(&p, day(12)), [t[2]], "done stays where it was done");
+        assert!(p.carried(day(13), &s).is_empty());
+    }
+
+    #[test]
+    fn pruning_drops_deleted_tasks_duplicates_and_second_open_entries() {
+        let (mut s, t) = store(&["A", "B"]);
+        let json = format!(
+            r#"{{"days":{{"2026-12-12":[{{"task":{a}}},{{"task":999}}],"2026-12-13":[{{"task":{b}}},{{"task":{b}}},{{"task":{a}}}],"2026-12-14":[]}}}}"#,
+            a = t[0],
+            b = t[1]
+        );
+        let mut p: Plan = serde_json::from_str(&json).unwrap();
+        assert!(p.prune(&s));
+        assert!(p.dirty);
+        assert!(p.day(day(12)).is_empty(), "the missing task and A's older open entry go");
+        assert_eq!(ids(&p, day(13)), [t[1], t[0]]);
+        assert_eq!(p.days().count(), 1);
+        p.dirty = false;
+        assert!(!p.prune(&s), "nothing more to drop");
+        assert!(!p.dirty);
+        s.delete_task(t[1]);
+        assert!(p.prune(&s));
+        assert_eq!(ids(&p, day(13)), [t[0]]);
+    }
+
+    #[test]
+    fn the_file_is_one_readable_line_per_day_and_reads_back() {
+        let (s, t) = store(&["A", "B"]);
+        let mut p = Plan::default();
+        assert_eq!(p.to_json().unwrap(), "{\n  \"days\": {}\n}\n");
+        assert_eq!(serde_json::from_str::<Plan>(&p.to_json().unwrap()).unwrap(), p);
+        p.plan(s.task(t[0]).unwrap(), day(14), None);
+        p.plan(s.task(t[1]).unwrap(), day(15), None);
+        if let Some(e) = p.days.get_mut(&day(15)).and_then(|v| v.first_mut()) {
+            e.seen = 3;
+        }
+        let text = p.to_json().unwrap();
+        let expected = format!(
+            "{{\n  \"days\": {{\n    \"2026-12-14\": [{{\"task\":{a}}}],\n    \"2026-12-15\": [{{\"task\":{b},\"seen\":3}}]\n  }}\n}}\n",
+            a = t[0],
+            b = t[1]
+        );
+        assert_eq!(text, expected);
+        let mut back: Plan = serde_json::from_str(&text).unwrap();
+        back.dirty = p.dirty;
+        assert_eq!(back, p);
+    }
+
+    #[test]
+    fn span_ids_fall_back_to_day() {
+        for s in Span::ALL {
+            assert_eq!(Span::from_id(s.id()), s);
+        }
+        assert_eq!(Span::from_id(""), Span::Day);
+        assert_eq!(Span::from_id("year"), Span::Day);
+    }
+}

@@ -13,6 +13,7 @@
 //!     tasks.json        all folders, lists and active tasks
 //!     task-history.jsonl earlier versions of tasks (see `history`)
 //!     archive.jsonl     old completed tasks, one JSON object per line
+//!     plan.json         which tasks are planned on which day (`plan`)
 //!   Calendar/
 //!     calendar.json     calendars, events and subscribed calendars
 //!   Settings/
@@ -30,10 +31,12 @@ use std::path::{Path, PathBuf};
 
 use crate::events::EventStore;
 use crate::model::{Settings, Task, TaskStore};
+use crate::plan::Plan;
 
 pub const TASKS_FILE: &str = "tasks.json";
 pub const CALENDAR_FILE: &str = "calendar.json";
 pub const ARCHIVE_FILE: &str = "archive.jsonl";
+pub const PLAN_FILE: &str = "plan.json";
 pub const SETTINGS_FILE: &str = "settings.json";
 pub const RECENT_FILES_FILE: &str = "recent-files.json";
 /// The notes: New note, and everything Notes keeps, goes here.
@@ -411,6 +414,7 @@ pub struct Storage {
     task_file_unreadable: std::cell::Cell<bool>,
     settings_file_unreadable: std::cell::Cell<bool>,
     calendar_file_unreadable: std::cell::Cell<bool>,
+    plan_file_unreadable: std::cell::Cell<bool>,
 }
 
 impl Storage {
@@ -420,6 +424,7 @@ impl Storage {
             task_file_unreadable: false.into(),
             settings_file_unreadable: false.into(),
             calendar_file_unreadable: false.into(),
+            plan_file_unreadable: false.into(),
         }
     }
 
@@ -431,6 +436,10 @@ impl Storage {
     }
     pub fn task_history_path(&self) -> PathBuf {
         self.root.join(TASKS_DIR).join(crate::history::tasks::FILE)
+    }
+    /// The Plan view's days (`plan`).
+    pub fn plan_path(&self) -> PathBuf {
+        self.root.join(TASKS_DIR).join(PLAN_FILE)
     }
     pub fn calendar_path(&self) -> PathBuf {
         self.root.join(CALENDAR_DIR).join(CALENDAR_FILE)
@@ -574,6 +583,45 @@ impl Storage {
         Ok(())
     }
 
+    /// Load the plan. A missing file is an empty plan; an unreadable one is
+    /// moved aside like `tasks.json` and never saved over.
+    pub fn load_plan(&self) -> (Plan, Option<String>) {
+        let path = self.plan_path();
+        self.plan_file_unreadable.set(false);
+        match fs::read(&path) {
+            Ok(bytes) => match serde_json::from_slice::<Plan>(&bytes) {
+                Ok(mut plan) => {
+                    plan.dirty = false;
+                    (plan, None)
+                }
+                Err(e) => {
+                    self.plan_file_unreadable.set(true);
+                    let message = match self.quarantine(&path) {
+                        Ok(backup) => format!("Could not read plan.json ({e}). The original is at {}", backup.display()),
+                        Err(error) => format!("Could not preserve the unreadable plan.json: {error}"),
+                    };
+                    (Plan::default(), Some(message))
+                }
+            },
+            Err(e) if e.kind() == io::ErrorKind::NotFound => (Plan::default(), None),
+            Err(e) => {
+                self.plan_file_unreadable.set(true);
+                (Plan::default(), Some(format!("Could not open plan.json: {e}")))
+            }
+        }
+    }
+
+    /// Save the plan if it changed; clears its dirty flag on success.
+    pub fn save_plan(&self, plan: &mut Plan) -> io::Result<()> {
+        if !plan.dirty {
+            return Ok(());
+        }
+        let text = plan.to_json().map_err(io::Error::other)?;
+        save_after_load(&self.plan_path(), text.as_bytes(), &self.plan_file_unreadable)?;
+        plan.dirty = false;
+        Ok(())
+    }
+
     pub fn load_settings(&self) -> (Settings, Option<String>) {
         let path = self.settings_path();
         self.settings_file_unreadable.set(false);
@@ -635,7 +683,7 @@ impl Storage {
     }
 
     pub fn save_settings(&self, s: &Settings) -> io::Result<()> {
-        let bytes = serde_json::to_vec_pretty(s).map_err(io::Error::other)?;
+        let bytes = serde_json::to_vec_pretty(&*s.for_disk()).map_err(io::Error::other)?;
         save_after_load(&self.settings_path(), &bytes, &self.settings_file_unreadable)
     }
 
@@ -811,6 +859,11 @@ pub fn sanitize_settings(mut s: Settings) -> Settings {
         Some(folder) => s.image_folder = folder,
         None => s.image_folder = d.image_folder.clone(),
     }
+    // The task view is saved by id; `view` holds one older versions know.
+    if let Some(view) = crate::model::ViewMode::from_id(&s.task_view) {
+        s.view = view;
+    }
+    s.task_view = s.view.id().to_owned();
     if !s.tasks_section && !s.notes_section && !s.calendar_section {
         // A hand-edited file can't leave the window empty.
         s.tasks_section = true;
@@ -989,6 +1042,81 @@ mod tests {
         st.for_each_archived(|_| n += 1).unwrap();
         assert_eq!(n, 0);
         let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn the_plan_is_saved_beside_the_tasks_and_read_back() {
+        let dir = tmpdir("plan");
+        let storage = Storage::new(dir.clone());
+        let day = chrono::NaiveDate::from_ymd_opt(2026, 12, 14).unwrap();
+        let (plan, error) = storage.load_plan();
+        assert!(error.is_none() && plan.day(day).is_empty(), "no file yet: an empty plan");
+        let mut store = TaskStore::with_defaults();
+        let id = store.add_task(store.inbox_id(), "Exam");
+        let mut plan = Plan::default();
+        plan.plan(store.task(id).unwrap(), day, None);
+        storage.save_plan(&mut plan).unwrap();
+        assert!(!plan.dirty);
+        assert_eq!(storage.plan_path(), dir.join(TASKS_DIR).join(PLAN_FILE));
+        let (back, error) = storage.load_plan();
+        assert!(error.is_none());
+        assert_eq!(back.day(day), plan.day(day));
+        assert!(!back.dirty);
+        // Nothing changed: nothing is written.
+        fs::remove_file(storage.plan_path()).unwrap();
+        storage.save_plan(&mut plan).unwrap();
+        assert!(!storage.plan_path().exists());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn an_unreadable_plan_is_kept_aside_and_never_saved_over() {
+        let dir = tmpdir("plan-corrupt");
+        let storage = Storage::new(dir.clone());
+        fs::write(storage.plan_path(), b"{ not json").unwrap();
+        let (mut plan, error) = storage.load_plan();
+        assert!(error.unwrap().contains("plan.json"));
+        assert!(!storage.plan_path().exists());
+        let kept = fs::read_dir(dir.join(TASKS_DIR))
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .find(|e| e.file_name().to_string_lossy().starts_with("plan.json.corrupt-"))
+            .expect("the original, kept aside");
+        assert_eq!(fs::read(kept.path()).unwrap(), b"{ not json");
+        // A file put back meanwhile isn't saved over.
+        fs::write(storage.plan_path(), b"theirs").unwrap();
+        plan.dirty = true;
+        assert!(storage.save_plan(&mut plan).is_err());
+        assert_eq!(fs::read(storage.plan_path()).unwrap(), b"theirs");
+        fs::remove_file(storage.plan_path()).unwrap();
+        storage.save_plan(&mut plan).unwrap();
+        assert!(storage.plan_path().is_file());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn the_plan_view_is_kept_where_older_versions_can_still_read_the_settings() {
+        use crate::model::ViewMode;
+        let dir = tmpdir("plan-settings");
+        let storage = Storage::new(dir.clone());
+        let settings = Settings { view: ViewMode::Plan, ..Settings::default() };
+        storage.save_settings(&settings).unwrap();
+        let text = fs::read_to_string(storage.settings_path()).unwrap();
+        let raw: serde_json::Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(raw["view"], "List", "a view older versions know");
+        assert_eq!(raw["task_view"], "plan");
+        let (back, error) = storage.load_settings();
+        assert!(error.is_none());
+        assert_eq!(back.view, ViewMode::Plan);
+        // A file from before the Plan view keeps its view.
+        fs::write(storage.settings_path(), br#"{"view":"Matrix"}"#).unwrap();
+        assert_eq!(storage.load_settings().0.view, ViewMode::Matrix);
+        // A view this version doesn't know (a newer one's) opens the list.
+        fs::write(storage.settings_path(), br#"{"view":"Timeline","task_view":"timeline"}"#).unwrap();
+        let (back, error) = storage.load_settings();
+        assert!(error.is_none(), "{error:?}");
+        assert_eq!(back.view, ViewMode::List);
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

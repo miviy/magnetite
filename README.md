@@ -2,7 +2,7 @@
 
 [![codecov](https://codecov.io/gh/miviy/magnetite/graph/badge.svg)](https://codecov.io/gh/miviy/magnetite)
 
-Magnetite is a local desktop app for class notes, assignments, and everyday tasks. Organize tasks into folders and lists, then switch between list, kanban, Eisenhower matrix, and calendar views. Plan your week in the Calendar, where classes and appointments sit next to assignment deadlines. Notes live in notebooks and sections as ordinary files: Markdown notes side by side with plain text, LaTeX, and code or data files.
+Magnetite is a local desktop app for class notes, assignments, and everyday tasks. Organize tasks into folders and lists, then switch between list, kanban, Eisenhower matrix, calendar and planner views. Plan your week in the Calendar, where classes and appointments sit next to assignment deadlines. Notes live in notebooks and sections as ordinary files: Markdown notes side by side with plain text, LaTeX, and code or data files.
 
 ## Run
 
@@ -23,6 +23,7 @@ Magnetite can update itself when it can write to the folder it is installed in. 
 ## Try it
 
 - Type `Essay fri 5pm !high #english every week` in the quick-add bar. Open the resulting task to adjust its schedule, add subtasks, or link a note. Monthly repeats advance from the previous due date. For example, January 31 becomes February 28 in a non-leap year, then March 28.
+- Click **Plan** above the tasks (Cmd+5, Ctrl+5 on other platforms) to plan what you'll do each day. Choose **Day**, **Week** or **Month** at the right. Drag a task from **To plan** onto a day, or press its + to plan it for the selected day. In the field under a day, type a few letters to find a task and press Enter to plan it, or type a new one; ↓ picks another match or a new task. Planning never copies a task or changes its list or due date: the same task is on the day, and completing it anywhere completes it here. Drag planned tasks to reorder them, onto another day to move them, or back onto **To plan** to take them off. Tasks planned on an earlier day and not done show under today, with **Move all to today**. Right-click any task, in any view, for **Plan** > Today, Tomorrow or another day.
 - Open Calendar (Cmd+Shift+D, Ctrl+Shift+D on other platforms) and press Enter. Type `Biology 9-10:15am every mon wed until dec 16` to add a class that repeats until the end of term. In the Day and Week views, drag across empty time to create an event, drag a block to move it, or drag its bottom edge to change when it ends. Tasks with a due date show as check circles: drag one to give it a new deadline, or into the all-day row to remove its time. Events are colored blocks; tasks are check circles.
 - Bring in other calendars from the Calendar sidebar. **Import .ics file** adds a file's events; importing it again updates them instead of doubling up. **Subscribe by link** shows a calendar that lives elsewhere and keeps it up to date. That can be Google Calendar's "Secret address in iCal format", an Outlook or iCloud published calendar, or a Canvas calendar feed. **Export** writes an `.ics` file that Google Calendar, Outlook and Apple Calendar can import, optionally with your task deadlines. Subscribed calendars are read-only in Magnetite; right-click an event to copy it into one of your own calendars.
 - Switch to Notes and use the new-item menu to create a notebook for a class. A new note opens with the cursor in the body. Start typing and its first line becomes the filename. Rename it to keep a fixed name. To write on ruled lines, turn on Settings > Notes > Notebook paper. The lines follow the text in both writing and reading view, and they change only how notes look, never the files.
@@ -142,6 +143,7 @@ Magnetite/
     .trash/
   Tasks/
     tasks.json
+    plan.json                 which tasks are planned on which day (the Plan view)
     task-history.jsonl        earlier versions of tasks, one per line
     archive.jsonl
   Calendar/
