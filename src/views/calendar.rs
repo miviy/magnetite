@@ -1077,7 +1077,7 @@ fn fade(c: Color32, a: f32) -> Color32 {
 }
 
 /// Floating copy of a dragged chip that follows the pointer.
-fn drag_preview(ctx: &egui::Context, galley: Arc<Galley>, bar: Color32, pal: &Palette) {
+pub(crate) fn drag_preview(ctx: &egui::Context, galley: Arc<Galley>, bar: Color32, pal: &Palette) {
     let Some(p) = ctx.pointer_interact_pos() else { return };
     let size = egui::vec2(galley.size().x + 18.0, CHIP_H + 4.0);
     let r = Rect::from_min_size(p + egui::vec2(-size.x * 0.5, -size.y * 0.5), size);

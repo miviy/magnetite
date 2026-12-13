@@ -928,3 +928,15 @@ decoding, textures) and `view` (layout and drawing in the editor and reading vie
   every line sits on a rule. Only the rules in view are made.
 * `st.confirm = Some(Confirm{..})` with `ConfirmAction::{DeleteList, DeleteFolder, TrashNote(rel),
   EmptyNoteTrash}` opens a confirmation dialog handled by app.rs.
+* Plan view (`plan.rs` for the data, `views/plan.rs` for the view): `st.plan: Plan` maps days
+  to task ids, saved as `Tasks/plan.json` (one line per day, crash-safe like `tasks.json`; an
+  unreadable file is moved aside and never saved over). It only points at tasks: never copy a
+  task into it or change a task to plan it. A task has at most one open entry; a repeating
+  task's done days stay as records (`Entry::seen` is its completion count when planned, so the
+  day shows done after the task rolls forward; `Entry::repeats` keeps a record one if the task
+  stops repeating). A record and the task's next entry never share a day. Mutate through `plan`, `move_entry`, `unplan`,
+  `unplan_task`, `reopen` and `carry_to`, which set `plan.dirty`; app.rs saves it with the tasks.
+  `prune` runs at startup only when `tasks.json` was there and read, so a missing or failed
+  load never empties the plan; at runtime, entries whose task is missing are skipped (undo can bring the task back).
+  `Settings::view` is written as a view older versions know (Plan as List) and the real view
+  goes in `task_view`; `sanitize_settings` puts it back. New views follow the same pattern.

@@ -20,6 +20,7 @@ mod mcp;
 mod model;
 mod notes;
 mod palette;
+mod plan;
 mod pomodoro;
 mod quickadd;
 mod reminders;

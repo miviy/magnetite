@@ -5,6 +5,7 @@ pub mod detail;
 pub mod kanban;
 pub mod list;
 pub mod matrix;
+pub mod plan;
 
 use chrono::Duration;
 use eframe::egui;
@@ -70,6 +71,7 @@ pub fn task_context_menu(ui: &mut egui::Ui, st: &mut AppState, id: Id) {
             ui.close();
         }
     });
+    plan::plan_menu(ui, st, id);
     ui.menu_button("Priority", |ui| {
         for p in Priority::ALL.iter().rev() {
             if ui.button(p.label()).clicked() {

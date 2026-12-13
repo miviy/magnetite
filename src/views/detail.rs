@@ -103,6 +103,8 @@ enum Action {
     Focus,
     Duplicate,
     Delete,
+    /// Plan the task on this day, or take it off the plan (`None`).
+    Plan(Option<NaiveDate>),
     /// Restore the version at this index of the loaded history.
     Restore(usize),
     ClearHistory,
@@ -236,6 +238,13 @@ fn apply_action(st: &mut AppState, id: Id, action: Action) {
             }
         }
         Action::Delete => st.delete_task_with_undo(id),
+        Action::Plan(day) => {
+            let Some(task) = st.store.task(id).cloned() else { return };
+            match day {
+                Some(day) => st.plan.plan(&task, day, None),
+                None => st.plan.unplan_task(&task),
+            };
+        }
         Action::Restore(i) => {
             let Some(task) = st.store.task(id) else { return };
             let Some(Ok(versions)) = st.task_history.view(task) else { return };
@@ -490,6 +499,13 @@ fn properties(ui: &mut egui::Ui, st: &AppState, t: &mut Task, ds: &mut DetailSta
     prop_row(ui, "Start", "Defer: hide the task from Today and Next 7 days until this date", m, |ui| {
         start_editor(ui, t, env)
     });
+    // Kept out of the way until the planner is in use: in the Plan view, or
+    // on a task that is planned.
+    if st.settings.view == crate::model::ViewMode::Plan || st.plan.open_day(t).is_some() {
+        prop_row(ui, "Plan", "The day you mean to do it (the Plan view). It doesn't change the due date.", m, |ui| {
+            plan_editor(ui, st, t, env, action)
+        });
+    }
     prop_row(ui, "Reminder", "When to show a reminder notification", m, |ui| reminder_editor(ui, t, env));
     prop_row(ui, "Repeat", "Completing a repeating task schedules its next occurrence", m, |ui| {
         repeat_editor(ui, t, ds, env)
@@ -622,6 +638,20 @@ fn start_editor(ui: &mut egui::Ui, t: &mut Task, env: &Env) {
             } else if s > env.today {
                 ui.label(RichText::new("Hidden from Today until then").small().color(env.pal.muted));
             }
+        }
+    });
+}
+
+/// The day the task is planned on (and not done there yet).
+fn plan_editor(ui: &mut egui::Ui, st: &AppState, t: &Task, env: &Env, action: &mut Option<Action>) {
+    ui.horizontal_wrapped(|ui| {
+        let planned = st.plan.open_day(t);
+        let mut day = planned;
+        if widgets::date_picker_button(ui, "plan", &mut day, env.today, env.week_starts_monday) && day != planned {
+            *action = Some(Action::Plan(day));
+        }
+        if planned.is_some() && icons::small_button(ui, Icon::Close, env.pal.muted, "Take it off the plan").clicked() {
+            *action = Some(Action::Plan(None));
         }
     });
 }
