@@ -594,12 +594,15 @@ Use a temporary `--data-dir` for desktop smoke tests.
 The repository is public, and every commit and annotated tag records the UTC offset of whoever
 made it. Keep new ones at `+0000`:
 
-* **Merging:** `scripts/merge-pr.sh <number> [message]` squash-merges through the API with a
-  `Time-Zone: Etc/UTC` header, then checks the merge commit's dates. Without that header GitHub
-  dates commits it makes for an API call (merges, "Update branch", file edits) in the account's
-  last known time zone, which it takes from the browser on github.com. Merging, updating a
-  branch, committing a suggestion or resolving conflicts on the website uses the browser's time
-  zone, so make no commits there.
+* **Merging:** `scripts/merge-pr.sh <number>` checks that every commit on the pull request is
+  dated `+0000`, rebase-merges it through the API, and checks what landed. A squash or
+  merge-commit merge is dated in the merging account's last known time zone, which GitHub takes
+  from the browser on github.com (a `Time-Zone: Etc/UTC` header on the API call didn't change
+  that); a rebase merge keeps each commit's own author date and records GitHub as committer.
+  To land one commit, squash the branch first. The same last known time zone dates other
+  commits GitHub writes ("Update branch", file edits), and anything done on the website
+  (merging, committing a suggestion, resolving conflicts) uses the browser's time zone, so make
+  no commits there.
 * **Local commits:** git takes the offset from `TZ`. Cloud sessions and CI already run in UTC;
   elsewhere use `TZ=UTC git commit`, or make that the default in your shell
   (`git() { TZ=UTC command git "$@"; }` in `~/.zshenv`). `TZ` only covers dates git makes now:
