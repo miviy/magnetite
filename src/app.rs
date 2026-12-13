@@ -619,11 +619,13 @@ impl MagnetiteApp {
     fn guard_close(&mut self, ctx: &egui::Context) {
         let asked = ctx.input(|i| i.viewport().close_requested());
         if self.discard_on_exit || !(asked || self.close_wait.is_some()) { return; }
-        // Typing the editor still has to write (a command a frame) goes
-        // into the note or document first: the close waits while it goes
-        // down, then is asked again.
+        // Typing the editor still has to write (a command a frame), and
+        // text still being composed with an input method, go into the note
+        // or document first: the close waits while that settles, then is
+        // asked again. Only an editor on screen this pass can settle.
+        let shown = self.st.notes_ui.editor_pass == Some(ctx.cumulative_pass_nr());
         let queued = crate::notes::editor::queued(&self.st.editor);
-        if queued > 0 {
+        if shown && !crate::notes::editor::settled(&self.st.editor) {
             if asked {
                 ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
             }
@@ -641,9 +643,11 @@ impl MagnetiteApp {
             self.close_wait = None;
             #[cfg(target_os = "macos")]
             crate::macos_quit::answer(false);
+            ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
             self.st.confirm = Some(Confirm {
                 title: "What you typed isn\u{2019}t saved yet".into(),
-                message: "Magnetite is still writing what you typed last. Keep the window open to let it finish, or quit and discard it.".into(),
+                message: "Magnetite is still taking in what you typed last, or text you\u{2019}re composing with an input method. Keep the window open to let it finish, or quit and discard all unsaved changes.".into(),
                 confirm_label: "Quit without saving".into(),
                 action: ConfirmAction::QuitWithoutSaving,
             });
@@ -3170,6 +3174,25 @@ mod entry_tests {
         w.close_with(vec![]);
         assert!(!w.gave(&egui::ViewportCommand::CancelClose));
         assert_eq!(std::fs::read_to_string(&doc).unwrap(), "a\nb");
+
+        // Text still being composed with an input method isn't saved as if
+        // typed: the close waits for it, then asks.
+        let preedit = |text: &str| Event::Ime(egui::ImeEvent::Preedit { text: text.into(), active_range_chars: None });
+        w.frame(vec![preedit("に")]);
+        w.close_with(vec![]);
+        assert!(w.gave(&egui::ViewportCommand::CancelClose));
+        let mut shown = false;
+        for _ in 0..40 {
+            w.frame(vec![]);
+            shown |= w.gave(&egui::ViewportCommand::Minimized(false));
+        }
+        assert!(shown, "the window is brought back to ask");
+        assert!(w.app.st.confirm.take().is_some_and(|c| c.message.contains("discard all unsaved changes")));
+        assert_eq!(std::fs::read_to_string(&doc).unwrap(), "a\nb");
+        // Kept open, the composition ends (its text taken out again here).
+        w.frame(vec![preedit("")]);
+        "a\nb".clone_into(&mut w.app.st.outside.as_mut().unwrap().note.text);
+        w.frame(vec![]);
 
         // All notes, clicked as the typing goes in.
         w.app.st.settings.note_sidebar = crate::customize::SidebarLayout { order: vec!["home".into()], hidden: vec![] };

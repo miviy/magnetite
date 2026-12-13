@@ -55,6 +55,29 @@ pub(super) enum Cmd {
     ClearRecent,
 }
 
+/// Copy into notes or Keep both, done in `leave` once what was typed is in
+/// the text they copy.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Keep {
+    Copy,
+    Both,
+}
+
+/// Ask for `keep` for the document open now.
+fn request_keep(st: &mut AppState, keep: Keep) {
+    if let Some(path) = st.outside.as_ref().map(|d| d.path.clone()) {
+        st.notes_ui.request_keep = Some((path, keep));
+    }
+}
+
+/// Carry out what [`request_keep`] asked for.
+pub(super) fn keep(st: &mut AppState, keep: Keep) {
+    match keep {
+        Keep::Copy => copy_into_notes(st),
+        Keep::Both => keep_both(st),
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Opening
 // ---------------------------------------------------------------------------
@@ -188,6 +211,7 @@ fn check_disk(st: &mut AppState, read: bool) {
     let Some(doc) = st.outside.as_mut() else { return };
     let found = doc.check_disk(read);
     let name = doc.label().to_owned();
+    let (stopped, saves_again) = (doc.unfinished, doc.saves_again());
     match found {
         Disk::Same | Disk::Changed(false) | Disk::Missing(false) | Disk::Elsewhere(false) => {}
         Disk::Elsewhere(true) => {
@@ -197,8 +221,14 @@ fn check_disk(st: &mut AppState, read: bool) {
             st.editor.on_note_reloaded();
             st.notes_ui.outline.stale = true;
         }
+        Disk::Changed(true) if stopped => {
+            st.toast_err(format!("\u{201c}{name}\u{201d} changed after a save stopped part way. Choose which version to keep, above the text."));
+        }
         Disk::Changed(true) => {
             st.toast_err(format!("\u{201c}{name}\u{201d} was changed in another app. Choose which version to keep, above the text."));
+        }
+        Disk::Missing(true) if !saves_again => {
+            st.toast_err(format!("\u{201c}{name}\u{201d} was moved or deleted. It had an access list of its own, so it isn\u{2019}t saved again: copy your text into your notes to keep it."));
         }
         Disk::Missing(true) => {
             st.toast(format!("\u{201c}{name}\u{201d} was moved or deleted. Your text is still open; editing it saves it again in its folder."));
@@ -519,6 +549,11 @@ fn notice(ui: &mut egui::Ui, st: &AppState, pal: &Palette, actions: &mut Vec<Act
     let (color, title, text) = if doc.elsewhere {
         let text = "This file, or a folder on its way, was replaced with a link to another place, so Magnetite stopped reading and saving it. Your text is still here: copy it into your notes to keep it.";
         (pal.danger, "Its path leads somewhere else", text.to_owned())
+    } else if doc.unfinished && doc.conflict.is_some() {
+        // What the file holds may be this text, partly written, or
+        // another app's: it isn't called theirs.
+        let text = "Saving stopped part way, and the file changed since (or can\u{2019}t be checked), so it may hold part of your text or another app\u{2019}s. Your text is still here. Nothing is saved until you choose which version to keep.";
+        (pal.danger, "Not saved completely", text.to_owned())
     } else if doc.unfinished {
         // Before another app's version: what the file holds may be this
         // text, partly written, which is never offered as theirs.
@@ -559,7 +594,7 @@ fn notice(ui: &mut egui::Ui, st: &AppState, pal: &Palette, actions: &mut Vec<Act
                     if doc.is_dirty() && ui.button("Close without saving").on_hover_text(tip).clicked() {
                         actions.push(Action::Outside(Cmd::CloseWithoutSaving));
                     }
-                } else if doc.unfinished {
+                } else if doc.unfinished && doc.conflict.is_none() {
                     if ui.button("Copy into notes").clicked() {
                         actions.push(Action::Outside(Cmd::CopyIntoNotes));
                     }
@@ -567,10 +602,22 @@ fn notice(ui: &mut egui::Ui, st: &AppState, pal: &Palette, actions: &mut Vec<Act
                     if ui.button("Keep mine").on_hover_text("Save your version over the file").clicked() {
                         actions.push(Action::Outside(Cmd::KeepMine));
                     }
-                    if ui.button("Use theirs").on_hover_text("Show the file as the other app saved it. Your changes here are dropped.").clicked() {
+                    let (label, theirs, both) = if doc.unfinished {
+                        (
+                            "Use the file as it is",
+                            "Show the file as it is now, which may be incomplete. Your changes here are dropped.",
+                            "Save your version as a new note in your Notes database, then show the file as it is now",
+                        )
+                    } else {
+                        (
+                            "Use theirs",
+                            "Show the file as the other app saved it. Your changes here are dropped.",
+                            "Save your version as a new note in your Notes database, then show the file as the other app saved it",
+                        )
+                    };
+                    if ui.button(label).on_hover_text(theirs).clicked() {
                         actions.push(Action::Outside(Cmd::UseTheirs));
                     }
-                    let both = "Save your version as a new note in your Notes database, then show the file as the other app saved it";
                     if ui.button("Keep both").on_hover_text(both).clicked() {
                         actions.push(Action::Outside(Cmd::KeepBoth));
                     }
@@ -619,8 +666,9 @@ pub(super) fn apply(ui: &egui::Ui, st: &mut AppState, cmd: Cmd) {
             }
         }
         Cmd::UseTheirs => use_theirs(st),
-        Cmd::KeepBoth => keep_both(st),
-        Cmd::CopyIntoNotes => copy_into_notes(st),
+        // Once the page is drawn, with what was typed just before.
+        Cmd::KeepBoth => request_keep(st, Keep::Both),
+        Cmd::CopyIntoNotes => request_keep(st, Keep::Copy),
         Cmd::Reveal => {
             if let Some(path) = st.outside.as_ref().map(|d| d.path.clone()) {
                 if path.exists() {

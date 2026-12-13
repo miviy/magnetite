@@ -770,11 +770,34 @@ fn a_write_that_stops_part_way_records_the_file_it_left() {
     let e = write_into(&file, b"a much longer new text", half).unwrap_err();
     let left = partly_left(&e).expect("seen through the handle");
     assert!(unchanged_since(&Version::of_path(&path).unwrap(), &left).is_ok());
+
+    // Through the handle, not the path: moved aside and replaced by another
+    // file as the write stops, the file it left is the one moved aside.
+    #[cfg(unix)]
+    {
+        let path = dir.join("Moved.txt");
+        let aside = dir.join("Aside.txt");
+        fs::write(&path, "what it held").unwrap();
+        let file = OpenOptions::new().read(true).write(true).open(&path).unwrap();
+        let swapped = |f: &File, bytes: &[u8]| -> io::Result<()> {
+            put(f, &bytes[..bytes.len() / 2])?;
+            if !aside.exists() {
+                fs::rename(&path, &aside)?;
+                fs::write(&path, "another file")?;
+            }
+            Err(io::Error::new(io::ErrorKind::StorageFull, "disk full"))
+        };
+        let e = write_into(&file, b"a much longer new text", swapped).unwrap_err();
+        let left = partly_left(&e).expect("seen through the handle");
+        assert!(unchanged_since(&Version::of_path(&aside).unwrap(), &left).is_ok());
+        assert!(unchanged_since(&Version::of_path(&path).unwrap(), &left).is_err());
+    }
 }
 
 /// When what a stopped save left couldn't be told, nothing is written
 /// over the file on its own: the user chooses, and the text stays unsaved
-/// even if it is what was saved before.
+/// even if it is what was saved before. The file isn't called another
+/// app's version.
 #[test]
 fn a_stopped_save_that_left_nothing_known_waits_for_a_choice() {
     let dir = tmp("unfinished-unknown");
@@ -784,7 +807,9 @@ fn a_stopped_save_that_left_nothing_known_waits_for_a_choice() {
     fs::write(&file, "fir").unwrap();
     doc.unfinished = true;
     assert!(matches!(doc.save(), Err(SaveError::Changed)));
-    assert!(!doc.unfinished && doc.conflict.is_some() && doc.is_dirty());
+    assert!(doc.unfinished && doc.conflict.is_some() && doc.is_dirty());
+    assert!(doc.held().is_some_and(|h| h.contains("stopped part way") && h.contains("changed since")));
+    assert!(matches!(doc.save(), Err(SaveError::Changed)), "still waiting for the choice");
     assert_eq!(fs::read_to_string(&file).unwrap(), "fir");
     // Seen by a look at the disk first, the same.
     let mut doc = open(&file);
@@ -794,7 +819,7 @@ fn a_stopped_save_that_left_nothing_known_waits_for_a_choice() {
     assert_eq!(doc.note.text, "fir");
     // Keep mine writes it.
     assert_eq!(doc.keep_mine().unwrap(), Saved::Written);
-    assert!(!doc.is_dirty());
+    assert!(!doc.unfinished && !doc.is_dirty());
 }
 
 /// The permissions a file had at the last look are the ones it is saved
@@ -856,8 +881,9 @@ fn an_undo_after_a_save_that_stopped_part_way_still_finishes_it() {
     assert_eq!(fs::read_to_string(&file).unwrap(), "first");
 }
 
-/// A save that stopped part way is finished only over what it left: a
-/// file another app wrote since is that app's version, to choose against.
+/// A save that stopped part way is finished only over what it left: a file
+/// that changed since (another app's version, or only its permissions) is
+/// chosen against, and the stopped save stays pending until then.
 #[test]
 fn a_save_that_stopped_part_way_is_not_finished_over_another_apps_version() {
     let dir = tmp("unfinished-theirs");
@@ -870,8 +896,11 @@ fn a_save_that_stopped_part_way_is_not_finished_over_another_apps_version() {
     doc.left = Version::of_path(&file).ok();
     fs::write(&file, "another app's text").unwrap();
     assert!(matches!(doc.save(), Err(SaveError::Changed)));
-    assert!(!doc.unfinished && doc.conflict.is_some() && doc.is_dirty());
+    assert!(doc.unfinished && doc.conflict.is_some() && doc.is_dirty());
     assert_eq!(fs::read_to_string(&file).unwrap(), "another app's text");
+    // An undo doesn't make it saved: the file still isn't this text.
+    doc.note.text.truncate("first".len());
+    assert!(doc.is_dirty() && matches!(doc.save(), Err(SaveError::Changed)));
     // Seen by a look at the disk first, it is the same.
     let mut doc = open(&file);
     edit(&mut doc, "!");
@@ -881,7 +910,25 @@ fn a_save_that_stopped_part_way_is_not_finished_over_another_apps_version() {
     assert_eq!(doc.check_disk(false), Disk::Same);
     fs::write(&file, "a third version").unwrap();
     assert_eq!(doc.check_disk(false), Disk::Changed(true));
-    assert!(!doc.unfinished);
+    assert!(doc.unfinished && doc.conflict.is_some());
+    // Asked once: the next look, with the file as it was, says nothing new.
+    assert_eq!(doc.check_disk(false), Disk::Same);
+
+    // With nothing unsaved in the text (an undo), a look at the disk
+    // still doesn't load the changed file over the stopped save.
+    let mut doc = open(&file);
+    fs::write(&file, "a thir").unwrap();
+    doc.unfinished = true;
+    doc.left = Version::of_path(&file).ok();
+    fs::write(&file, "a fourth version").unwrap();
+    assert!(!doc.note.is_dirty());
+    assert_eq!(doc.check_disk(false), Disk::Changed(true));
+    assert_eq!(doc.note.text, "a third version");
+    assert!(doc.unfinished && doc.is_dirty());
+    // Using the file as it is ends it.
+    doc.use_theirs().unwrap();
+    assert!(!doc.unfinished && !doc.is_dirty());
+    assert_eq!(doc.note.text, "a fourth version");
 }
 
 /// Text with a NUL near its start would no longer open as text: it isn't

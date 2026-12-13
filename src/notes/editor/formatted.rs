@@ -2348,7 +2348,7 @@ impl Formatted {
         if focus == Focus::All {
             let id = cx.base.with("all");
             // Focusable, so egui keeps the focus on it between frames.
-            ui.interact(area, id, Sense::focusable_noninteractive());
+            super::keep_focus(ui.ctx(), !self.deferred.is_empty(), || ui.interact(area, id, Sense::focusable_noninteractive()));
             self.keep_focus(ui, id);
         }
 
@@ -2432,7 +2432,7 @@ impl Formatted {
                 }
                 Deco::Rule => {
                     let id = cx.base.with(("block", i));
-                    let r = ui.interact(rect, id, Sense::click());
+                    let r = super::keep_focus(ui.ctx(), !self.deferred.is_empty(), || ui.interact(rect, id, Sense::click()));
                     if focus == Focus::Block(i) {
                         painter.rect_filled(rect.shrink2(vec2(0.0, 2.0)), 4.0, selection_fill);
                         self.keep_focus(ui, id);
@@ -2445,7 +2445,7 @@ impl Formatted {
                 Deco::Pictures => {
                     // Under the pictures, which keep their own clicks and menus.
                     let id = cx.base.with(("block", i));
-                    let r = ui.interact(rect, id, Sense::click());
+                    let r = super::keep_focus(ui.ctx(), !self.deferred.is_empty(), || ui.interact(rect, id, Sense::click()));
                     if focus == Focus::Block(i) {
                         self.keep_focus(ui, id);
                     }

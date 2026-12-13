@@ -293,6 +293,12 @@ pub struct NotesUi {
     /// Return to all notes (Home, Close), once `leave` has let the editor
     /// finish what was typed in the page it leaves.
     pub request_home: bool,
+    /// Copy into notes or Keep both for that document, once `leave` has
+    /// let the editor finish what was typed in it.
+    request_keep: Option<(PathBuf, outside::Keep)>,
+    /// The pass in which the open note's or document's editor was last
+    /// drawn: only then can what was typed into it settle.
+    pub editor_pass: Option<u64>,
 }
 
 /// A file chooser asking for an image, and what it is for.
@@ -353,6 +359,8 @@ impl Default for NotesUi {
             request_open: None,
             request_note: None,
             request_home: false,
+            request_keep: None,
+            editor_pass: None,
         }
     }
 }
@@ -525,6 +533,9 @@ pub fn central(ui: &mut egui::Ui, st: &mut AppState) {
         home_page(ui, st);
         false
     };
+    if editing {
+        st.notes_ui.editor_pass = Some(ui.ctx().cumulative_pass_nr());
+    }
     leave(ui, st, editing);
 }
 
@@ -546,6 +557,7 @@ fn leave(ui: &egui::Ui, st: &mut AppState, editing: bool) {
         && !nui.request_home
         && nui.request_print.is_none()
         && nui.request_print_outside.is_none()
+        && nui.request_keep.is_none()
     {
         return;
     }
@@ -581,17 +593,23 @@ fn leave(ui: &egui::Ui, st: &mut AppState, editing: bool) {
             nui.request_home = false;
             nui.request_print = None;
             nui.request_print_outside = None;
+            let copying = nui.request_keep.take().is_some();
             st.toast_err(if leaving {
                 "Stayed on this note: what you typed is still being written. Try again."
+            } else if copying {
+                "Didn\u{2019}t copy it: what you typed is still being written. Try again."
             } else {
                 "Didn\u{2019}t print: what you typed is still being written. Try again."
             });
             return;
         }
         // Still composing. Going elsewhere ends the composition, but the
-        // page would be printed without it.
+        // page would be printed or copied without it.
         if nui.request_print.take().is_some() | nui.request_print_outside.take().is_some() {
             st.toast_err("Didn\u{2019}t print: finish what you\u{2019}re typing, then try again.");
+        }
+        if st.notes_ui.request_keep.take().is_some() {
+            st.toast_err("Didn\u{2019}t copy it: finish what you\u{2019}re typing, then try again.");
         }
     }
     st.notes_ui.leave_waits = 0;
@@ -609,6 +627,11 @@ fn leave(ui: &egui::Ui, st: &mut AppState, editing: bool) {
             super::print::print_outside(st);
         } else {
             st.toast_err(format!("Didn\u{2019}t print \u{201c}{}\u{201d}: it is no longer open.", crate::notes::outside::file_name(&target)));
+        }
+    }
+    if let Some((target, keep)) = st.notes_ui.request_keep.take() {
+        if st.outside.as_ref().is_some_and(|d| d.path == target) {
+            outside::keep(st, keep);
         }
     }
     if std::mem::take(&mut st.notes_ui.request_home) {
@@ -4153,7 +4176,12 @@ mod tests {
             // A note an action asks for is made once the page is drawn: on
             // the next pass, as in the app.
             for pass in 0..2 {
-                if pass == 1 && st.notes_ui.request_new.is_none() && st.notes_ui.request_note.is_none() && !st.notes_ui.request_home {
+                if pass == 1
+                    && st.notes_ui.request_new.is_none()
+                    && st.notes_ui.request_note.is_none()
+                    && !st.notes_ui.request_home
+                    && st.notes_ui.request_keep.is_none()
+                {
                     break;
                 }
                 let input = egui::RawInput {
@@ -4465,8 +4493,11 @@ mod tests {
         assert!(st.outside.is_some() && st.open_note.is_none());
         assert_eq!(std::fs::read_to_string(&doc).unwrap(), "Theirs.");
 
-        // Copied into notes, the unsaved version is kept as a note.
+        // Copied into notes, the unsaved version is kept as a note (once
+        // the page is drawn, with what was typed just before).
         run(&mut st, vec![Action::Outside(outside::Cmd::CopyIntoNotes)]);
+        assert!(st.outside.is_some() && st.notes_ui.request_keep.is_some());
+        run(&mut st, vec![]);
         assert!(st.outside.is_none());
         assert!(st.open_note.as_ref().is_some_and(|n| n.text.ends_with("Mine.")));
         assert_eq!(std::fs::read_to_string(&doc).unwrap(), "Theirs.");
@@ -4479,12 +4510,14 @@ mod tests {
         let notes = st.notes.notes().count();
         st.outside.as_mut().unwrap().note.text = "a".repeat(crate::notes::store::MAX_EDIT_BYTES as usize + 1);
         run(&mut st, vec![Action::Outside(outside::Cmd::CopyIntoNotes)]);
+        run(&mut st, vec![]);
         st.notes.scan();
         assert_eq!(st.notes.notes().count(), notes);
         assert!(st.outside.is_some());
         // Nor with a NUL character near the start, which a note couldn't open.
         "a\0b".clone_into(&mut st.outside.as_mut().unwrap().note.text);
         run(&mut st, vec![Action::Outside(outside::Cmd::CopyIntoNotes)]);
+        run(&mut st, vec![]);
         st.notes.scan();
         assert_eq!(st.notes.notes().count(), notes);
         assert!(st.outside.is_some());

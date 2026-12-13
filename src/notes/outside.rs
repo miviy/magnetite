@@ -461,6 +461,8 @@ impl OutsideDoc {
     pub fn held(&self) -> Option<String> {
         if !self.is_dirty() {
             None
+        } else if self.unfinished && self.conflict.is_some() {
+            Some("Saving stopped part way, and the file changed since: choose which version to keep, above the text".to_owned())
         } else if self.unfinished {
             Some("Saving stopped part way, so the file may be incomplete. Magnetite keeps trying to save it.".to_owned())
         } else if self.conflict.is_some() {
@@ -483,7 +485,7 @@ impl OutsideDoc {
     /// Whether its folder is there, on the device it was on: a folder left
     /// where a removed drive was mounted isn't.
     pub fn folder_there(&self) -> bool {
-        fs::metadata(&self.dir).is_ok_and(|m| m.is_dir() && (self.dir_dev.is_none() || dev_of(&m) == self.dir_dev))
+        fs::metadata(&self.dir).is_ok_and(|m| m.is_dir()) && self.dir_dev.is_some() && device(&self.dir) == self.dir_dev
     }
 
     /// Put back the text of a locked document after an edit. Returns
@@ -567,42 +569,38 @@ impl OutsideDoc {
     }
 
     /// Finish a save that stopped part way: over what it left, and only
-    /// while the file is still that. If another app wrote it since, that is
-    /// its version: the user chooses, as for any other.
+    /// while the file is still that. Otherwise the user chooses
+    /// ([`Self::ask_after_stopped_save`]).
     fn finish(&mut self) -> Result<Saved, SaveError> {
         match Version::of_path(&self.path) {
             Err(e) if e.kind() == io::ErrorKind::NotFound => self.write(true, None),
             Err(e) => Err(e.into()),
-            Ok(now) => match self.left.as_ref() {
-                Some(left) if unchanged_since(&now, left).is_ok() => self.write(false, Some(&now)),
-                Some(_) => {
-                    self.take_as_theirs();
-                    Err(SaveError::Changed)
-                }
-                None => {
-                    self.must_choose();
-                    Err(SaveError::Changed)
-                }
-            },
+            Ok(now) if self.left.as_ref().is_some_and(|left| unchanged_since(&now, left).is_ok()) => self.write(false, Some(&now)),
+            Ok(_) => {
+                self.ask_after_stopped_save();
+                Err(SaveError::Changed)
+            }
         }
     }
 
-    /// What the file holds is another app's version from here on: the
-    /// user chooses, as for any other.
-    fn take_as_theirs(&mut self) {
-        self.unfinished = false;
+    /// A save stopped part way, and the file can't be shown to be what it
+    /// left: it changed since (perhaps only its permissions), or couldn't
+    /// be looked at through the handle that wrote it. It may hold part of
+    /// this text or another app's, so it is neither finished over nor
+    /// taken as theirs: nothing is written until the user chooses, and the
+    /// stopped save stays pending (the text unsaved, even after an undo)
+    /// until a save works or the user chooses. Returns whether the file
+    /// differs from when this last asked.
+    fn ask_after_stopped_save(&mut self) -> bool {
         self.left = None;
-        let disk = read_file(&self.path).ok().and_then(|(bytes, _)| bytes);
-        self.conflict = Some(disk.as_deref().map_or(0, text_hash));
-    }
-
-    /// What a stopped save left can't be told from another app's version
-    /// (the file couldn't be looked at through the handle it was written
-    /// with): nothing is written over it until the user chooses, and the
-    /// text counts as unsaved whatever it is, so it is kept until then.
-    fn must_choose(&mut self) {
-        self.note.saved_hash = !hash_str(&self.note.text);
-        self.take_as_theirs();
+        let (disk, seen) = match read_file(&self.path) {
+            Ok((bytes, seen)) => (bytes.as_deref().map_or(0, text_hash), Some(stamp(&seen))),
+            Err(_) => (0, None),
+        };
+        self.stamp = seen;
+        let first = self.conflict != Some(disk);
+        self.conflict = Some(disk);
+        first
     }
 
     /// [`SaveError::Refused`] (and noted) when the text can't be saved as it
@@ -715,6 +713,8 @@ impl OutsideDoc {
         self.failed = None;
         self.stamp = Some(stamp(meta));
         self.permissions = Some(meta.permissions());
+        // This version's, for saving it again if it is deleted.
+        self.own_access = has_access_list(&self.path);
     }
 
     /// Follow a change of the file's permissions: a file made writable can
@@ -764,22 +764,18 @@ impl OutsideDoc {
         self.permissions = Some(meta.permissions());
         self.own_access = has_access_list(&self.path);
         self.refresh_lock(&meta);
-        let mut read = read;
         if self.unfinished {
-            match self.left.as_ref() {
-                // As the save that stopped left it: the next save finishes it.
-                Some(left) if unchanged_since(&meta, left).is_ok() => return Disk::Same,
-                // Another app wrote it since: from here on it is that app's.
-                Some(_) => {
-                    self.unfinished = false;
-                    self.left = None;
-                    read = true;
-                }
-                None => {
-                    self.must_choose();
-                    return Disk::Changed(true);
-                }
+            // As the save that stopped left it: the next save finishes it.
+            if self.left.as_ref().is_some_and(|left| unchanged_since(&meta, left).is_ok()) {
+                return Disk::Same;
             }
+            // Asked already, and the file is as it was then.
+            if self.left.is_none() && self.conflict.is_some() && !read && self.stamp == Some(stamp(&meta)) {
+                return Disk::Same;
+            }
+            // Changed since, perhaps only its permissions, or never known:
+            // it isn't taken for another app's version.
+            return Disk::Changed(self.ask_after_stopped_save());
         }
         if !read && self.stamp == Some(stamp(&meta)) {
             return Disk::Same;
@@ -833,14 +829,14 @@ impl OutsideDoc {
                 } else if partly_written(&e) {
                     // This text, partly written: not another app's version.
                     // Only the file as that write left it (seen through the
-                    // handle it wrote with) is finished later.
-                    match partly_left(&e) {
-                        Some(left) => {
-                            self.unfinished = true;
-                            self.left = Some(left);
-                            self.conflict = None;
-                        }
-                        None => self.must_choose(),
+                    // handle it wrote with) is finished later; when even
+                    // that can't be told, the user chooses.
+                    self.unfinished = true;
+                    self.left = partly_left(&e);
+                    if self.left.is_some() {
+                        self.conflict = None;
+                    } else {
+                        self.ask_after_stopped_save();
                     }
                 }
                 return Err(e.into());
@@ -895,20 +891,21 @@ fn has_access_list(_: &Path) -> bool {
     false
 }
 
-/// The device the folder at `dir` is on (Unix).
+/// The device the folder at `dir` is on: on Windows, its volume serial
+/// number.
 fn device(dir: &Path) -> Option<u64> {
-    fs::metadata(dir).ok().and_then(|m| dev_of(&m))
-}
-
-fn dev_of(meta: &fs::Metadata) -> Option<u64> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
-        Some(meta.dev())
+        fs::metadata(dir).ok().map(|m| m.dev())
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
     {
-        let _ = meta;
+        Version::of_path(dir).ok().and_then(|v| v.id).map(|(volume, _)| u64::from(volume))
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = dir;
         None
     }
 }

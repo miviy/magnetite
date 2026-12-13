@@ -381,9 +381,11 @@ this route, and a `..` or a symlink can't make a note look like an outside file 
   `unfinished` (dirty even after an undo), keeps the `Version` of what was `left`, read from the
   handle it wrote through (never a second look at the path), and clears any conflict. Its text is
   never offered as another app's version, and the next save finishes it, but only while the file
-  is still what the stopped save left: one written since is another app's version (a conflict).
-  When even the handle can't say what it left, nothing is assumed: the doc waits for Keep mine or
-  Use theirs (`must_choose`). The stamp kept after a save is the written file's own metadata, never a
+  is still what the stopped save left. When the file changed since (another app, or only its
+  permissions: the change time moves either way) or the handle couldn't say what it left, nothing
+  is assumed (`ask_after_stopped_save`): `conflict` is set but `unfinished` stays, so the page says
+  the file may hold part of this text, offers Keep mine, Use the file as it is and Keep both, and
+  the text stays unsaved (even after an undo) until a save works or the user chooses. The stamp kept after a save is the written file's own metadata, never a
   second look at the path. Text over `MAX_EDIT_BYTES`, or with a NUL in its first 8 KB, isn't saved
   (`SaveError::Refused`, `refused`): written, the file couldn't be opened again. A failed save is
   kept in `failed` for the indicator until one works. It never makes a folder. `save` passes the
@@ -396,7 +398,8 @@ this route, and a `..` or a symlink can't make a note look like an outside file 
   by another app in the instant between that last check and the rename is still replaced: no
   system offers a rename that replaces only an unchanged file. A file deleted while open is made again only if
   its folder is still there, on the same device (`folder_there`, `dir_dev`: an empty mount point
-  left by a removed drive isn't), with `rename_no_replace` (`MoveFileExW` without replacing on
+  left by a removed drive isn't; on Windows the volume serial number, so a drive letter given to
+  another volume isn't either), with `rename_no_replace` (`MoveFileExW` without replacing on
   Windows) and its old permissions, and the doc says so. One with an access list of its own
   (`own_access`, `has_access_list`: macOS and Linux) isn't made again, since a new file wouldn't
   get that list; the page offers Copy into notes instead (`saves_again`).
@@ -418,7 +421,9 @@ this route, and a `..` or a symlink can't make a note look like an outside file 
   theirs or Keep both (theirs stays in the file, ours becomes a new note in the Notes database).
   Keep both reads theirs first (`theirs`, then `take_theirs`), so a failed read makes no note.
   Autosave in `app.rs` skips a doc in conflict, and the save indicator shows Not saved while edits
-  wait for the user (`OutsideDoc::held`). Copy into notes saves first where it can; where it
+  wait for the user (`OutsideDoc::held`). Copy into notes and Keep both are done in `leave`
+  (`request_keep`), once what was typed is in the text they copy. `load` (Use theirs, a reload)
+  takes the access list state of the version it loads. Copy into notes saves first where it can; where it
   can't, the note keeps the edits. It refuses text a note can't hold (too large, or a NUL in its
   first 8 KB) and keeps the document open, with its edits still waiting to be saved, unless the
   note opened: what the copy set aside (`set_aside`, an `Aside`: saved state, a stopped save, a
@@ -516,9 +521,11 @@ frame, which starts what was asked and takes in results. Nothing touches the net
   step leaves the installed copy alone and removes the staging folder, except when the previous
   version couldn't be put back: that folder loses its marker, is kept, and the message names it
   (if removing the marker fails, the sweep still skips it while its program is missing).
-* **Quitting with typing queued:** `guard_close` cancels the close while `editor::queued` goes
-  down (`close_wait`), then closes; if it stops going down for `CLOSE_WAIT_FRAMES`, it asks
-  before quitting without that typing.
+* **Quitting with typing queued:** while the editor was drawn this pass (`editor_pass`) and isn't
+  `editor::settled` (input queued, or an input method composition, whose text is in the buffer
+  but not yet typed), `guard_close` cancels the close and waits while `editor::queued` goes down
+  (`close_wait`), then closes; if it stops for `CLOSE_WAIT_FRAMES`, it brings the window back
+  and asks before quitting and discarding all unsaved changes.
 * **Restart:** `Event::Installed` sends `ViewportCommand::Close`, so `guard_close` saves as for
   any quit (a failed save keeps the window, and the page offers Restart now). After
   `run_native` returns (the shell's `on_exit` has freed the folder and its lock), `main` calls `restart_if_installed` (via
