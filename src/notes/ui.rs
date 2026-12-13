@@ -201,6 +201,8 @@ struct OutlineCache {
 #[derive(Default)]
 struct HomeCache {
     key: Option<ScanKey>,
+    /// Whether .txt documents were read as Markdown for the snippets.
+    markdown_in_text: bool,
     /// Indices into `entries` of the most recently modified notes.
     recent: Vec<usize>,
     /// The first words of each recent note, read once per scan.
@@ -1692,11 +1694,13 @@ fn home_page(ui: &mut egui::Ui, st: &mut AppState) {
     let pal = theme::palette(ui, &st.settings);
     let mut actions: Vec<Action> = Vec::new();
     let key = scan_key(st);
-    if st.notes_ui.home.key != Some(key) {
+    let markdown_in_text = st.settings.markdown_in_text;
+    if st.notes_ui.home.key != Some(key) || st.notes_ui.home.markdown_in_text != markdown_in_text {
         let recent = recent_notes(&st.notes.entries, RECENT_COUNT);
-        let snippets = recent.iter().map(|&i| st.notes.entries.get(i).map(|e| snippet(&st.notes, e)).unwrap_or_default()).collect();
+        let snippets =
+            recent.iter().map(|&i| st.notes.entries.get(i).map(|e| snippet(&st.notes, e, markdown_in_text)).unwrap_or_default()).collect();
         let (notebooks, notes) = notebook_counts(&st.notes.entries);
-        st.notes_ui.home = HomeCache { key: Some(key), recent, snippets, notebooks, notes };
+        st.notes_ui.home = HomeCache { key: Some(key), markdown_in_text, recent, snippets, notebooks, notes };
     }
     egui::ScrollArea::vertical().id_salt("notes_home").auto_shrink([false, false]).show(ui, |ui| {
         let avail = ui.available_width();
@@ -1730,22 +1734,24 @@ fn notebook_counts(entries: &[NoteEntry]) -> (Vec<(String, usize)>, usize) {
     (notebooks, notes)
 }
 
-/// The first words of a note, for its card: front matter, its title heading
-/// and Markdown marks left out. Reads only the start of the file.
-fn snippet(store: &crate::notes::store::NoteStore, e: &NoteEntry) -> String {
+/// The first words of a note, for its card: in Markdown, front matter, its
+/// title heading and marks left out; other documents as written. Reads only
+/// the start of the file.
+fn snippet(store: &crate::notes::store::NoteStore, e: &NoteEntry, markdown_in_text: bool) -> String {
     use std::io::Read;
     let Ok(path) = store.abs(&e.rel) else { return String::new() };
     let mut bytes = Vec::new();
     if std::fs::File::open(path).and_then(|f| f.take(SNIPPET_BYTES).read_to_end(&mut bytes)).is_err() {
         return String::new();
     }
-    snippet_of(&String::from_utf8_lossy(&bytes), &e.name)
+    let markdown = Format::of(&e.rel).unwrap_or_default().editing(markdown_in_text) == Format::Markdown;
+    snippet_of(&String::from_utf8_lossy(&bytes), &e.name, markdown)
 }
 
-fn snippet_of(text: &str, title: &str) -> String {
+fn snippet_of(text: &str, title: &str, markdown: bool) -> String {
     let mut lines = text.lines().peekable();
     // YAML front matter.
-    if lines.peek().is_some_and(|l| l.trim() == "---") {
+    if markdown && lines.peek().is_some_and(|l| l.trim() == "---") {
         lines.next();
         for line in lines.by_ref() {
             if line.trim() == "---" {
@@ -1755,6 +1761,20 @@ fn snippet_of(text: &str, title: &str) -> String {
     }
     let mut out = String::new();
     for line in lines {
+        if !markdown {
+            // Plain text and code keep every character; only lines join.
+            let plain = line.trim();
+            if !plain.is_empty() {
+                if !out.is_empty() {
+                    out.push(' ');
+                }
+                out.push_str(plain);
+            }
+            if out.chars().count() >= SNIPPET_CHARS {
+                break;
+            }
+            continue;
+        }
         let plain = line
             .trim()
             .trim_start_matches(['#', '>', '-', '*', '+'])
@@ -2420,6 +2440,11 @@ fn apply(ui: &egui::Ui, st: &mut AppState, action: Action) {
             nui.current_folder = Some(rel);
         }
         Action::RevealDir(rel) => {
+            if !st.notes_ui.filter.is_empty() {
+                // It may hide the folder.
+                st.notes_ui.filter.clear();
+                st.notes_ui.filter_dirty = true;
+            }
             reveal_folder(&mut st.notes_ui, &rel);
             st.notes_ui.scroll_to = Some(rel);
         }
@@ -4088,14 +4113,22 @@ mod tests {
     #[test]
     fn note_cards_show_the_first_words_without_markdown() {
         let text = "---\ntags: [a]\n---\n# Meeting notes\n\n## Monday sync\n- [ ] Ship **the** redesign\n> Follow up\n";
-        assert_eq!(snippet_of(text, "Meeting notes"), "Monday sync. Ship the redesign. Follow up");
-        assert_eq!(snippet_of("", "Empty"), "");
-        assert_eq!(snippet_of("# Title only\n", "Title only"), "");
+        assert_eq!(snippet_of(text, "Meeting notes", true), "Monday sync. Ship the redesign. Follow up");
+        assert_eq!(snippet_of("", "Empty", true), "");
+        assert_eq!(snippet_of("# Title only\n", "Title only", true), "");
         let long = "word ".repeat(100);
-        let cut = snippet_of(&long, "x");
-        assert!(cut.ends_with('\u{2026}') && cut.chars().count() <= SNIPPET_CHARS + 1);
-        // Never splits a character.
-        assert!(snippet_of(&"\u{e9}".repeat(300), "x").chars().all(|c| c == '\u{e9}' || c == '\u{2026}'));
+        for markdown in [true, false] {
+            let cut = snippet_of(&long, "x", markdown);
+            assert!(cut.ends_with('\u{2026}') && cut.chars().count() <= SNIPPET_CHARS + 1);
+            // Never splits a character.
+            assert!(snippet_of(&"\u{e9}".repeat(300), "x", markdown).chars().all(|c| c == '\u{e9}' || c == '\u{2026}'));
+        }
+    }
+
+    #[test]
+    fn plain_text_and_code_cards_keep_every_character() {
+        assert_eq!(snippet_of("-42\n\nuser_id = a_b\n", "Numbers.txt", false), "-42 user_id = a_b");
+        assert_eq!(snippet_of("---\n# not a title\n[x] done\n", "Numbers.txt", false), "--- # not a title [x] done");
     }
 
     #[test]
@@ -4642,6 +4675,14 @@ mod tests {
         st.notes_ui.new_folder.as_mut().unwrap().buf = "Hidden tree notebook".into();
         run(&mut st, vec![Action::CommitNewFolder], 700.0);
         assert!(is_dir(&st.notes.entries, "Hidden tree notebook"));
+
+        // Showing a notebook in the sidebar (its card on the home page) clears
+        // a filter that would hide it.
+        st.notes_ui.filter = "recursion".into();
+        st.notes_ui.filter_dirty = true;
+        run(&mut st, vec![Action::RevealDir("Hidden tree notebook".into())], 700.0);
+        assert!(st.notes_ui.filter.is_empty());
+        assert_eq!(st.notes_ui.scroll_to.as_deref(), Some("Hidden tree notebook"));
 
         // The Print button and menu item wait for the editor too, then print.
         crate::notes::print::PRINTED.take();

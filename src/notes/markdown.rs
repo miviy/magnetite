@@ -729,7 +729,9 @@ pub(crate) struct Paint {
     next: usize,
     active: Option<Range<usize>>,
     find: Color32,
-    underline: Color32,
+    /// Body text: underlines the current match, and replaces colours that
+    /// don't read on the Find colour.
+    text: Color32,
 }
 
 impl Paint {
@@ -742,7 +744,7 @@ impl Paint {
             next: 0,
             active: active.and_then(|i| found.get(i)).filter(|r| valid(r)).cloned(),
             find: style.find,
-            underline: style.text,
+            text: style.text,
         }
     }
 
@@ -760,8 +762,13 @@ impl Paint {
             let mut f = format.clone();
             if in_match {
                 f.background = self.find;
+                // Theme colours such as a broken link's can be hard to read
+                // on the fixed Find colour: those turn to the body text's.
+                if crate::widgets::text_contrast(f.color, self.find).abs() < 45.0 {
+                    f.color = crate::widgets::readable_on(self.text, self.find);
+                }
                 if hit == self.active.as_ref() {
-                    f.underline = Stroke::new(2.0, self.underline);
+                    f.underline = Stroke::new(2.0, self.text);
                 }
             }
             job.append(&text[start - base..stop - base], 0.0, f);

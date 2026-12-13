@@ -157,44 +157,55 @@ pub(super) fn page(ui: &mut Ui, s: &mut Settings, keymap: &Keymap, recording: &m
     });
 }
 
-/// Keys that work but can't be changed, as many as match `query`. Returns
-/// how many it showed.
+/// Keys that work but can't be changed, as many as match `query` (by what
+/// they do, their keys or where they work). Returns how many it showed.
 fn fixed_keys(ui: &mut Ui, s: &Settings, query: &str, pal: &theme::Palette) -> usize {
-    let mut keys: Vec<(&str, &str)> = vec![("Close, cancel or deselect", "Esc")];
+    // What the keys do, the keys, and where they work (as the scopes name it).
+    let mut keys: Vec<(&str, &str, &str)> = vec![("Close, cancel or deselect", "Esc", Scope::Anywhere.label())];
     if s.notes_section {
-        keys.push(("Indent or outdent a list item", "Tab, Shift+Tab"));
+        keys.push(("Indent or outdent a list item", "Tab, Shift+Tab", Scope::Editor.label()));
     }
+    let calendar = Scope::Calendar.label();
     if s.calendar_section {
         keys.extend([
-            ("New event on the selected day", "Enter"),
-            ("Day, Week or Month view", "D, W, M"),
-            ("Previous or next period", "PgUp, PgDn"),
-            ("Go to today", "T or Home"),
-            ("Move the selected day", "Arrow keys"),
+            ("New event on the selected day", "Enter", calendar),
+            ("Day, Week or Month view", "D, W, M", calendar),
+            ("Previous or next period", "PgUp, PgDn", calendar),
+            ("Go to today", "T or Home", calendar),
+            ("Move the selected day", "Arrow keys", calendar),
         ]);
     }
     let words: Vec<String> = query.split_whitespace().map(str::to_lowercase).collect();
-    keys.retain(|(label, keys)| {
-        let all = format!("{label} {keys} fixed").to_lowercase();
+    keys.retain(|(label, keys, place)| {
+        let all = format!("{label} {keys} {place} fixed").to_lowercase();
         words.iter().all(|w| all.contains(w.as_str()))
     });
     if keys.is_empty() {
         return 0;
     }
-    group_title(ui, "Fixed keys", Some("These keys always do the same thing and can't be changed."));
+    group_title(ui, "Fixed keys", Some("Built in, so they can't be changed. A shortcut you give the same key wins where both work."));
     rows_card(ui, |ui| {
-        for (label, chord) in &keys {
+        for (label, chord, place) in &keys {
             divider(ui);
             ui.add_space(6.0);
             ui.horizontal(|ui| {
                 ui.set_min_height(26.0);
                 let label_w = (ui.available_width() * 0.42).clamp(120.0, 260.0);
-                ui.add_sized([label_w, 26.0], egui::Label::new(*label).halign(egui::Align::Min));
+                ui.allocate_ui_with_layout(egui::vec2(label_w, 26.0), egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                    ui.set_min_size(egui::vec2(label_w, 26.0));
+                    ui.add(egui::Label::new(*label).truncate());
+                });
                 ui.label(RichText::new(*chord).monospace().color(pal.muted));
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.label(RichText::new(*place).small().color(pal.muted));
+                });
             });
             ui.add_space(6.0);
         }
     });
+    if keys.iter().any(|(_, _, place)| *place == calendar) {
+        super::controls::notice(ui, "Calendar keys work in the Calendar section and in the Tasks calendar view. There, Enter adds a task and D does nothing.");
+    }
     keys.len()
 }
 

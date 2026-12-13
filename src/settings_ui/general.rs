@@ -187,9 +187,9 @@ fn colours(ui: &mut Ui, s: &mut Settings, dark: bool) {
         let help = "The current item, switches, links and main buttons.";
         let (reset, swatch) = wide_row(ui, "Accent colour", Some(help), changed, |ui| accent_swatches(ui, t, now.accent));
         if reset {
-            set_colour(s, t, &base, Token::Accent, t.colors.accent);
+            theme::set_color(s, t, Token::Accent, t.colors.accent);
         } else if let Some(c) = swatch {
-            set_colour(s, t, &base, Token::Accent, c);
+            theme::set_color(s, t, Token::Accent, c);
         }
         let advanced_id = egui::Id::new(ADVANCED_ID);
         let mut advanced = ui.data(|d| d.get_temp::<bool>(advanced_id)).unwrap_or(false);
@@ -209,7 +209,7 @@ fn colours(ui: &mut Ui, s: &mut Settings, dark: bool) {
                 let default = token.get(&base);
                 row(ui, token.name(), Some(token.about()), &mut value, default, |ui, v| colour_edit(ui, (t.id, token), v));
                 if value != token.get(&now) {
-                    set_colour(s, t, &base, token, value);
+                    theme::set_color(s, t, token, value);
                     token.set(&mut now, value);
                 }
             }
@@ -218,13 +218,14 @@ fn colours(ui: &mut Ui, s: &mut Settings, dark: bool) {
                 ui.spacing_mut().item_spacing.x = 6.0;
                 let response = button(ui, "Copy").on_hover_text("Copy this theme\u{2019}s colours as text");
                 copy = response.clicked();
-                import_field(ui, s, t, &base);
+                import_field(ui, s, t);
                 response
             });
             if copy {
                 ui.ctx().copy_text(export(&now));
             }
-            let edited = s.theme_colors.get(t.id).is_some_and(|m| !m.is_empty());
+            // An accent chosen before themes changes every theme too.
+            let edited = s.theme_colors.get(t.id).is_some_and(|m| !m.is_empty()) || s.accent != theme::LEGACY_ACCENT;
             action_row(ui, "Reset colours", Some("Put every colour of this theme back as it comes."), |ui| {
                 let response = ui.add_enabled_ui(edited, |ui| button(ui, "Reset")).inner.on_disabled_hover_text("No colour of this theme is changed");
                 if response.clicked() {
@@ -245,26 +246,6 @@ fn colours(ui: &mut Ui, s: &mut Settings, dark: bool) {
 fn base_colors(s: &Settings, t: &Theme) -> theme::Colors {
     let plain = Settings { theme_colors: Default::default(), ..s.clone() };
     theme::resolve(&plain, t)
-}
-
-/// Save `token` of theme `t` as `value`, or forget the change when it is
-/// the theme's own colour again.
-fn set_colour(s: &mut Settings, t: &Theme, base: &theme::Colors, token: Token, value: Color32) {
-    if token == Token::Accent {
-        // An accent chosen before themes applied to all of them and would
-        // win over this one: from now on each theme keeps its own.
-        s.accent = theme::LEGACY_ACCENT;
-    }
-    let own = if token == Token::Accent { t.colors.accent } else { token.get(base) };
-    let changes = s.theme_colors.entry(t.id.to_owned()).or_default();
-    if value == own {
-        changes.remove(token.id());
-    } else {
-        changes.insert(token.id().to_owned(), theme::to_hex(value));
-    }
-    if changes.is_empty() {
-        s.theme_colors.remove(t.id);
-    }
 }
 
 /// The theme's named accents as swatches, and a picker for any other.
@@ -351,7 +332,7 @@ fn import(text: &str) -> Vec<(Token, Color32)> {
 }
 
 /// A field to paste colours into; they apply as soon as they read as colours.
-fn import_field(ui: &mut Ui, s: &mut Settings, t: &Theme, base: &theme::Colors) {
+fn import_field(ui: &mut Ui, s: &mut Settings, t: &Theme) {
     let id = egui::Id::new(IMPORT_ID);
     let mut text = ui.data(|d| d.get_temp::<String>(id)).unwrap_or_default();
     let field = ui.add(
@@ -368,7 +349,7 @@ fn import_field(ui: &mut Ui, s: &mut Settings, t: &Theme, base: &theme::Colors) 
         }
     } else {
         for (token, value) in colours {
-            set_colour(s, t, base, token, value);
+            theme::set_color(s, t, token, value);
         }
         ui.data_mut(|d| d.remove::<String>(id));
     }
@@ -431,11 +412,10 @@ mod tests {
     fn pasted_colours_replace_an_accent_chosen_before_themes() {
         let t = theme::find(theme::DEFAULT_DARK, true).expect("the default dark theme");
         let mut s = Settings { accent: [200, 40, 40], ..Settings::default() };
-        let base = base_colors(&s, t);
         assert_ne!(theme::resolve(&s, t).accent, t.colors.accent, "the old accent shows first");
         // Colours copied from the theme as it comes, accent included.
         for (token, value) in import(&export(&t.colors)) {
-            set_colour(&mut s, t, &base, token, value);
+            theme::set_color(&mut s, t, token, value);
         }
         assert_eq!(theme::resolve(&s, t), t.colors);
         assert!(s.theme_colors.is_empty(), "nothing differs from the theme");

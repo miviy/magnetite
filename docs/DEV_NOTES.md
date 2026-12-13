@@ -77,9 +77,11 @@ Keep new UI consistent with these shared pieces instead of styling each view by 
   success, warning, danger); `theme::visuals` mixes everything else from them, so never hard-code
   a colour: read `theme::current(ui)` (or `theme::colors(dark)` without a `Ui`), `theme::palette`,
   or the egui visuals (`hyperlink_color` is the accent). Text on an accent or danger fill uses
-  `widgets::contrast_text`. `settings.light_theme` / `dark_theme` are theme ids;
-  `settings.theme_colors[theme id][token id]` holds the colours changed in Advanced colours as
-  `#rrggbb` (a colour equal to the theme's own is removed). `Settings::accent` is only read when it
+  `widgets::contrast_text` (black or white, by APCA lightness contrast), and a theme colour drawn
+  on a fixed or other theme colour goes through `widgets::readable_on`. `settings.light_theme` /
+  `dark_theme` are theme ids; `settings.theme_colors[theme id][token id]` holds the colours changed
+  in Advanced colours as `#rrggbb`, saved with `theme::set_color` (a colour equal to the theme's
+  own is removed). `Settings::accent` is only read when it
   differs from `theme::LEGACY_ACCENT`, a colour chosen before themes, which applies to every theme.
   `theme::radius()` is the corner radius (Settings > Appearance > Corners); use it, plus a little for
   cards, instead of fixed radii. A new palette needs a unique id, readable text (a test checks the

@@ -19,7 +19,7 @@ use eframe::egui::Color32;
 
 use super::{Colors, Theme};
 
-const fn hex(v: u32) -> Color32 {
+pub(super) const fn hex(v: u32) -> Color32 {
     Color32::from_rgb((v >> 16) as u8, (v >> 8) as u8, v as u8)
 }
 

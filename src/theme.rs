@@ -151,6 +151,13 @@ pub struct Theme {
     pub accents: &'static [(&'static str, u32)],
 }
 
+impl Theme {
+    /// The named accent colours the palette offers.
+    pub fn named_accents(&self) -> impl Iterator<Item = (&'static str, Color32)> {
+        self.accents.iter().map(|&(name, v)| (name, palettes::hex(v)))
+    }
+}
+
 /// One of the colours of [`Colors`], as Settings > Appearance offers it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Token {
@@ -320,6 +327,25 @@ pub fn resolve(settings: &Settings, theme: &Theme) -> Colors {
         }
     }
     c
+}
+
+/// Save `token` of theme `t` as `value`, or forget the change when it is the
+/// theme's own colour again.
+pub fn set_color(s: &mut Settings, t: &Theme, token: Token, value: Color32) {
+    if token == Token::Accent {
+        // An accent chosen before themes applied to all of them and would
+        // win over this one: from now on each theme keeps its own.
+        s.accent = LEGACY_ACCENT;
+    }
+    let changes = s.theme_colors.entry(t.id.to_owned()).or_default();
+    if value == token.get(&t.colors) {
+        changes.remove(token.id());
+    } else {
+        changes.insert(token.id().to_owned(), to_hex(value));
+    }
+    if changes.is_empty() {
+        s.theme_colors.remove(t.id);
+    }
 }
 
 /// `a` moved towards `b` by `t` (0 to 1), in sRGB.
