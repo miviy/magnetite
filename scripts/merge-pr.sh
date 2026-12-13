@@ -27,15 +27,21 @@ if [[ ! "$repo" =~ ^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$ ]]; then
   exit 1
 fi
 
-head="$(gh api "repos/$repo/pulls/$pr" --jq .head.sha)"
+info="$(gh api "repos/$repo/pulls/$pr" --jq '.head.sha, .base.ref')"
+head="${info%%$'\n'*}"
+base="${info#*$'\n'}"
 if [[ ! "$head" =~ ^[0-9a-f]{40}$ ]]; then
   echo "couldn't read the head commit of #$pr" >&2
   exit 1
 fi
 commits="$(gh api "repos/$repo/pulls/$pr/commits?per_page=100" --jq '.[].sha')"
-count="$(wc -l <<<"$commits")"
-if [[ -z "$commits" || "$count" -ge 100 ]]; then
+if [[ -z "$commits" || "$(wc -l <<<"$commits")" -ge 100 ]]; then
   echo "couldn't list the commits of #$pr (squash a long branch first)" >&2
+  exit 1
+fi
+# The list must belong to the head that gets merged, not to a later push.
+if ! grep -qxF "$head" <<<"$commits"; then
+  echo "#$pr changed while it was being read; run the script again" >&2
   exit 1
 fi
 
@@ -57,6 +63,13 @@ if [[ -n "$bad" ]]; then
   exit 1
 fi
 
+# What landed is everything after this commit (GitHub drops empty commits).
+base_tip="$(gh api "repos/$repo/branches/$base" --jq .commit.sha)"
+if [[ ! "$base_tip" =~ ^[0-9a-f]{40}$ ]]; then
+  echo "couldn't read the tip of $base" >&2
+  exit 1
+fi
+
 # `sha` makes GitHub refuse the merge if the branch moved since it was read.
 tip="$(gh api -X PUT "repos/$repo/pulls/$pr/merge" \
   -f merge_method=rebase -f sha="$head" --jq .sha)"
@@ -66,7 +79,7 @@ if ! git fetch --quiet "https://github.com/$repo.git" "$tip"; then
   exit 1
 fi
 # shellcheck disable=SC2046 # one SHA per line
-bad="$(not_utc $(git rev-list -n "$count" "$tip"))"
+bad="$(not_utc $(git rev-list "$base_tip..$tip"))"
 if [[ -n "$bad" ]]; then
   echo "warning: #$pr merged up to $tip, but these commits aren't dated in UTC:" >&2
   echo "$bad" >&2
