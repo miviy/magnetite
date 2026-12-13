@@ -188,11 +188,8 @@ fn colours(ui: &mut Ui, s: &mut Settings, dark: bool) {
         let (reset, swatch) = wide_row(ui, "Accent colour", Some(help), changed, |ui| accent_swatches(ui, t, now.accent));
         if reset {
             set_colour(s, t, &base, Token::Accent, t.colors.accent);
-            // A colour chosen before themes applied to all of them.
-            s.accent = theme::LEGACY_ACCENT;
         } else if let Some(c) = swatch {
             set_colour(s, t, &base, Token::Accent, c);
-            s.accent = theme::LEGACY_ACCENT;
         }
         let advanced_id = egui::Id::new(ADVANCED_ID);
         let mut advanced = ui.data(|d| d.get_temp::<bool>(advanced_id)).unwrap_or(false);
@@ -253,6 +250,11 @@ fn base_colors(s: &Settings, t: &Theme) -> theme::Colors {
 /// Save `token` of theme `t` as `value`, or forget the change when it is
 /// the theme's own colour again.
 fn set_colour(s: &mut Settings, t: &Theme, base: &theme::Colors, token: Token, value: Color32) {
+    if token == Token::Accent {
+        // An accent chosen before themes applied to all of them and would
+        // win over this one: from now on each theme keeps its own.
+        s.accent = theme::LEGACY_ACCENT;
+    }
     let own = if token == Token::Accent { t.colors.accent } else { token.get(base) };
     let changes = s.theme_colors.entry(t.id.to_owned()).or_default();
     if value == own {
@@ -419,4 +421,32 @@ fn layout_group<T: LayoutItem>(ui: &mut Ui, title: &str, layout: &mut SidebarLay
         }
         super::controls::target(ui, title, ui.min_rect());
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pasted_colours_replace_an_accent_chosen_before_themes() {
+        let t = theme::find(theme::DEFAULT_DARK, true).expect("the default dark theme");
+        let mut s = Settings { accent: [200, 40, 40], ..Settings::default() };
+        let base = base_colors(&s, t);
+        assert_ne!(theme::resolve(&s, t).accent, t.colors.accent, "the old accent shows first");
+        // Colours copied from the theme as it comes, accent included.
+        for (token, value) in import(&export(&t.colors)) {
+            set_colour(&mut s, t, &base, token, value);
+        }
+        assert_eq!(theme::resolve(&s, t), t.colors);
+        assert!(s.theme_colors.is_empty(), "nothing differs from the theme");
+        assert_eq!(s.accent, theme::LEGACY_ACCENT);
+    }
+
+    #[test]
+    fn pasted_text_only_sets_known_colours() {
+        let found = import(r##"{"accent": "#112233", "text": "red", "nonsense": "#ffffff", "base": 5}"##);
+        assert_eq!(found, vec![(Token::Accent, Color32::from_rgb(0x11, 0x22, 0x33))]);
+        assert!(import("not json").is_empty());
+        assert!(import("[1, 2]").is_empty());
+    }
 }
