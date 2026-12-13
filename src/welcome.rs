@@ -674,7 +674,7 @@ impl Wizard {
                     (true, false) => "Start using Magnetite",
                     (true, true) => "Done",
                 };
-                let button = egui::Button::new(RichText::new(label).strong().color(egui::Color32::WHITE)).fill(theme::accent(&self.settings));
+                let button = egui::Button::new(RichText::new(label).strong().color(egui::Color32::WHITE)).fill(ui.visuals().hyperlink_color);
                 if ui.add_enabled(ready, button).clicked() {
                     self.error = None;
                     if !last {
@@ -1125,7 +1125,7 @@ pub fn show(ctx: &egui::Context, st: &mut AppState) {
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     let ok = dialog.step.status().is_ok();
                     let verb = dialog.step.verb();
-                    let button = egui::Button::new(RichText::new(verb).strong().color(egui::Color32::WHITE)).fill(theme::accent(&st.settings));
+                    let button = egui::Button::new(RichText::new(verb).strong().color(egui::Color32::WHITE)).fill(ui.visuals().hyperlink_color);
                     if ui.add_enabled(ok, button).clicked() {
                         match dialog.confirm(pass) {
                             Ok(request) => {

@@ -3068,7 +3068,7 @@ pub(super) fn show(
         root,
         note: &note_rel,
         look: view::Look::of(settings),
-        accent: crate::theme::accent(settings),
+        accent: ui.visuals().hyperlink_color,
         warn: crate::theme::palette(ui, settings).warn,
         caret_line: None,
         out: Vec::new(),

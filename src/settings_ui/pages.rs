@@ -124,15 +124,31 @@ pub(super) const INDEX: &[Entry] = &[
     e(T::General, "Startup", "Open on launch", "start section first last"),
     e(T::General, "Date and time", "Week starts on", "monday sunday first day"),
     e(T::General, "Date and time", "Clock", "24 hour 12 hour am pm time format"),
-    e(T::General, "Help and motion", "Tool tips", "tooltips hover help explanations"),
-    e(T::General, "Help and motion", "Hover delay", "tooltip wait"),
-    e(T::General, "Help and motion", "Messages stay for", "toasts notices corner seconds"),
-    e(T::General, "Help and motion", "Reduce motion", "animations accessibility smooth scrolling"),
-    e(T::General, "Help and motion", "Keyboard shortcuts", "cheat sheet keys list help"),
-    e(T::Appearance, "Theme", "Theme", "dark light system mode night"),
-    e(T::Appearance, "Theme", "Accent colour", "color highlight tint"),
-    e(T::Appearance, "Size", "Zoom", "scale bigger smaller text size interface"),
-    e(T::Appearance, "Size", "Sidebar width", "panel"),
+    e(T::General, "Behaviour", "Tool tips", "tooltips hover help explanations"),
+    e(T::General, "Behaviour", "Hover delay", "tooltip wait"),
+    e(T::General, "Behaviour", "Messages stay for", "toasts notices corner seconds"),
+    e(T::General, "Behaviour", "Reduce motion", "animations accessibility smooth scrolling"),
+    e(T::Appearance, "Theme", "Mode", "dark light system night theme"),
+    e(T::Appearance, "Theme", "Light theme", "palette catppuccin latte nord gruvbox solarized rose pine dawn colours"),
+    e(T::Appearance, "Theme", "Dark theme", "palette catppuccin mocha macchiato frappe nord dracula gruvbox solarized rose pine tokyo night colours"),
+    e(T::Appearance, "Colours", "Accent colour", "color highlight tint theme"),
+    e(T::Appearance, "Colours", "Advanced colours", "color theme editor custom every"),
+    e(T::Appearance, "Advanced colours", "Background", "color theme window behind"),
+    e(T::Appearance, "Advanced colours", "Sidebar", "color theme top bar"),
+    e(T::Appearance, "Advanced colours", "Cards and menus", "color theme surface popups dialogs"),
+    e(T::Appearance, "Advanced colours", "Text fields", "color theme input search"),
+    e(T::Appearance, "Advanced colours", "Lines", "color theme borders dividers"),
+    e(T::Appearance, "Advanced colours", "Text", "color theme foreground"),
+    e(T::Appearance, "Advanced colours", "Secondary text", "color theme muted hints dates"),
+    e(T::Appearance, "Advanced colours", "Success", "color theme green saved"),
+    e(T::Appearance, "Advanced colours", "Warning", "color theme yellow orange due soon"),
+    e(T::Appearance, "Advanced colours", "Danger", "color theme red overdue errors delete"),
+    e(T::Appearance, "Advanced colours", "Share colours", "color theme copy paste import export"),
+    e(T::Appearance, "Advanced colours", "Reset colours", "color theme default restore"),
+    e(T::Appearance, "Interface", "Density", "compact comfortable roomy spacing padding"),
+    e(T::Appearance, "Interface", "Corners", "radius rounded round square"),
+    e(T::Appearance, "Interface", "Zoom", "scale bigger smaller text size interface"),
+    e(T::Appearance, "Interface", "Sidebar width", "panel"),
     e(T::Appearance, "Window", "Standard title bar", "frame decorations system"),
     e(T::Fonts, "Fonts", "Fonts for", "per area each one font"),
     e(T::Fonts, "Fonts", "Text", "font typeface"),
@@ -145,7 +161,6 @@ pub(super) const INDEX: &[Entry] = &[
     e(T::Layout, "Sections", "Notes", "hide show section turn off"),
     e(T::Layout, "Top bar", "Search", "hide command palette field"),
     e(T::Layout, "Top bar", "Focus timer", "hide pomodoro turn off"),
-    e(T::Layout, "Top bar", "Keyboard shortcuts button", "hide keys"),
     e(T::Layout, "Top bar", "Save status", "hide saving check mark indicator"),
     e(T::Layout, "Tasks sidebar", "Tasks sidebar", "hide reorder smart lists tags"),
     e(T::Layout, "Notes sidebar", "Notes sidebar", "hide reorder notebooks trash graph daily"),
@@ -204,13 +219,15 @@ pub(super) const INDEX: &[Entry] = &[
     e(T::Notifications, "Task reminders", "Snooze for", "later minutes"),
     e(T::Notifications, "Focus timer", "Session and break ends", "pomodoro alert"),
     e(T::Mcp, "AI assistants (MCP)", "Allow assistants", "turn off mcp ai"),
-    e(T::Advanced, "Magnetite folder", "Folder", "data location where path notes database"),
-    e(T::Advanced, "Magnetite folder", "Show or copy its place", "open reveal finder explorer path"),
+    e(T::Advanced, "Magnetite folder", "Folder", "data location where path notes database open show reveal finder explorer copy"),
     e(T::Advanced, "Magnetite folder", "Move or change", "move copy relocate another folder location drive"),
     e(T::Advanced, "Magnetite folder", "Welcome", "setup again first run onboarding look"),
     e(T::Advanced, "Exports and archive", "Export tasks", "markdown backup save"),
     e(T::Advanced, "Exports and archive", "Archived tasks", "completed restore reopen archive"),
-    e(T::Updates, "Automatic check", "Check once a day", "updates daily automatic"),
+    e(T::Updates, "Automatic check", "Check automatically", "updates daily automatic new version"),
+    e(T::Updates, "Automatic check", "How often", "updates daily weekly monthly launch startup schedule"),
+    e(T::Updates, "Automatic check", "Day", "updates weekly weekday schedule"),
+    e(T::Updates, "Automatic check", "Time", "updates hour schedule morning"),
 ];
 
 /// The settings `query` finds (the label first, then the other words), best
@@ -263,6 +280,8 @@ pub(super) fn row_to_mark(entry: &Entry, s: &Settings) -> Option<&'static str> {
         (SettingsTab::Notes, "Shared folder") if s.image_storage != ImageStorage::SharedFolder => "Keep dropped images in",
         (SettingsTab::Fonts, "Interface" | "Note text" | "Headings") if !s.fonts.per_area => "Fonts for",
         (SettingsTab::Fonts, "Text") if s.fonts.per_area => "Fonts for",
+        (SettingsTab::Updates, "Day") if s.update_frequency != "weekly" => "How often",
+        (SettingsTab::Updates, "Time") if s.update_frequency == "launch" => "How often",
         (_, label) => label,
     })
 }
@@ -285,6 +304,11 @@ pub(super) fn reset(tab: SettingsTab, s: &mut Settings, d: &Settings) {
         SettingsTab::Appearance => {
             s.theme = d.theme;
             s.accent = d.accent;
+            s.light_theme.clone_from(&d.light_theme);
+            s.dark_theme.clone_from(&d.dark_theme);
+            s.theme_colors.clone_from(&d.theme_colors);
+            s.corner_radius = d.corner_radius;
+            s.density.clone_from(&d.density);
             s.zoom = d.zoom;
             s.sidebar_width = d.sidebar_width;
             s.standard_title_bar = d.standard_title_bar;
@@ -371,7 +395,12 @@ pub(super) fn reset(tab: SettingsTab, s: &mut Settings, d: &Settings) {
             s.reminder_snooze_min = d.reminder_snooze_min;
             s.pomodoro_notify = d.pomodoro_notify;
         }
-        SettingsTab::Updates => s.check_for_updates = d.check_for_updates,
+        SettingsTab::Updates => {
+            s.check_for_updates = d.check_for_updates;
+            s.update_frequency.clone_from(&d.update_frequency);
+            s.update_weekday = d.update_weekday;
+            s.update_hour = d.update_hour;
+        }
         SettingsTab::Shortcuts | SettingsTab::Mcp | SettingsTab::Advanced => {}
     }
 }

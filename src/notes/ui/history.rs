@@ -335,7 +335,7 @@ fn bar(ui: &mut egui::Ui, st: &AppState, pal: &Palette, act: &mut Option<Act>) {
             if view.selected.is_some() {
                 let label = RichText::new("Restore this version");
                 let restore = if can_restore {
-                    egui::Button::new(label.color(Color32::WHITE)).fill(theme::accent(&st.settings))
+                    egui::Button::new(label.color(Color32::WHITE)).fill(ui.visuals().hyperlink_color)
                 } else {
                     egui::Button::new(label)
                 };

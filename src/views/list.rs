@@ -1437,8 +1437,8 @@ fn paint_drag_ghost(ctx: &egui::Context, st: &AppState, id: Id, hint: Option<&st
     let Some(task) = st.store.task(id) else { return };
     let Some(pointer) = ctx.pointer_interact_pos() else { return };
     let painter = ctx.layer_painter(LayerId::new(Order::Tooltip, egui::Id::new("tempo.list.drag_ghost")));
-    let dark = ctx.global_style().visuals.dark_mode;
-    let (fill, text) = if dark { (Color32::from_rgb(48, 50, 58), Color32::from_gray(235)) } else { (Color32::WHITE, Color32::from_gray(30)) };
+    let c = crate::theme::colors(ctx.global_style().visuals.dark_mode);
+    let (fill, text) = (c.surface, c.text);
     let mut job = LayoutJob::single_section(
         if task.title.trim().is_empty() { "Untitled".to_string() } else { task.title.clone() },
         TextFormat::simple(FontId::proportional(13.0), text),

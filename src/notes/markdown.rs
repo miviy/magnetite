@@ -275,9 +275,9 @@ impl Style {
             size: s.editor_font_size.clamp(9.0, 48.0),
             text: v.text_color(),
             weak: v.weak_text_color(),
-            accent: theme::accent(s),
+            accent: v.hyperlink_color,
             link: v.hyperlink_color,
-            broken: if dark { Color32::from_rgb(240, 98, 88) } else { Color32::from_rgb(200, 40, 30) },
+            broken: v.error_fg_color,
             code_bg: v.code_bg_color,
             highlight: if dark {
                 Color32::from_rgb(100, 81, 18)

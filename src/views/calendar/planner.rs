@@ -303,7 +303,7 @@ fn header(ui: &mut egui::Ui, st: &mut AppState, cs: &mut CalState, monday: bool,
                     cs.show_day_panel = !cs.show_day_panel;
                 }
             }
-            let label = RichText::new(if compact { "New" } else { "New event" }).color(Color32::WHITE);
+            let label = RichText::new(if compact { "New" } else { "New event" }).color(widgets::contrast_text(pal.accent));
             let add = ui.add(egui::Button::new(label).fill(pal.accent));
             let add = add.on_hover_text(format!("Add an event on {} (Enter)", cs.selected.format("%a, %b %-d")));
             if add.clicked() {
@@ -381,7 +381,7 @@ fn mini_month(ui: &mut egui::Ui, st: &mut AppState, cs: &mut CalState, pal: &Pal
             painter.circle_stroke(c, radius, Stroke::new(1.3, pal.accent));
         }
         let color = if is_today {
-            Color32::WHITE
+            widgets::contrast_text(pal.accent)
         } else if d.month() == shown.month() {
             text
         } else {
@@ -791,8 +791,8 @@ fn buttons(ui: &mut egui::Ui, primary: &str, enabled: bool, danger: bool) -> (bo
     let mut ok = false;
     let mut cancel = false;
     ui.horizontal(|ui| {
-        let fill = if danger { Color32::from_rgb(210, 60, 50) } else { ui.visuals().hyperlink_color };
-        let text = RichText::new(primary).color(Color32::WHITE);
+        let fill = if danger { crate::theme::current(ui).danger } else { ui.visuals().hyperlink_color };
+        let text = RichText::new(primary).color(widgets::contrast_text(fill));
         if ui.add_enabled(enabled, egui::Button::new(text).fill(fill)).clicked() {
             ok = true;
         }
@@ -819,7 +819,8 @@ fn scope_dialog(ctx: &egui::Context, st: &mut AppState) {
         ui.label(format!("\u{201c}{}\u{201d} repeats. Apply this to the occurrence on {day} only, or to every occurrence?", widgets::ellipsize(&title, 60)));
         ui.add_space(12.0);
         ui.horizontal(|ui| {
-            if ui.add(egui::Button::new(RichText::new("Only this event").color(Color32::WHITE)).fill(ui.visuals().hyperlink_color)).clicked() {
+            let accent = ui.visuals().hyperlink_color;
+            if ui.add(egui::Button::new(RichText::new("Only this event").color(widgets::contrast_text(accent))).fill(accent)).clicked() {
                 choice = Some(Some(Which::One(p.at)));
             }
             if ui.button("All events").clicked() {

@@ -3,8 +3,9 @@
 //! Settings > Updates (or the command palette) asks GitHub for the newest
 //! release and, when the user chooses, downloads it, checks its signature,
 //! puts it in place of the running copy and restarts. Nothing runs on its
-//! own unless "Check once a day" is on, and then only once per local day
-//! while the window is open. There is no server of our own.
+//! own unless "Check automatically" is on, and then at most once a local
+//! day, as often and from the hour it says (`schedule`), while the window is
+//! open. There is no server of our own.
 //!
 //! Releases come from `.github/workflows/release.yml`: one file per platform
 //! (see [`asset`]) with a minisign signature beside it (`<file>.minisig`).
@@ -34,6 +35,9 @@ use std::time::Duration;
 
 use eframe::egui;
 use minisign_verify::{PublicKey, Signature};
+
+mod schedule;
+pub use schedule::{check_due, Frequency};
 
 mod install;
 

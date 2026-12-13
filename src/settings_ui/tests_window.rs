@@ -133,6 +133,14 @@ impl Window {
     }
 
     fn scroll_to(&mut self, label: &str) {
+        self.scroll_until(label, -80.0);
+    }
+
+    fn scroll_back_to(&mut self, label: &str) {
+        self.scroll_until(label, 80.0);
+    }
+
+    fn scroll_until(&mut self, label: &str, step: f32) {
         for _ in 0..16 {
             if self.labels.iter().any(|(text, _)| text == label) {
                 return;
@@ -141,7 +149,7 @@ impl Window {
                 Event::PointerMoved(Pos2::ZERO + self.size * 0.55),
                 Event::MouseWheel {
                     unit: egui::MouseWheelUnit::Point,
-                    delta: egui::vec2(0.0, -80.0),
+                    delta: egui::vec2(0.0, step),
                     phase: egui::TouchPhase::Move,
                     modifiers: Modifiers::NONE,
                 },
@@ -162,12 +170,22 @@ impl Window {
         self.labels.iter().any(|(text, _)| text == label)
     }
 
+    /// Where the control of the settings row `row` was drawn last frame.
+    fn control_of(&mut self, row: &str) -> Rect {
+        controls::CONTROLS.with(|c| c.borrow_mut().clear());
+        self.settle();
+        controls::CONTROLS
+            .with(|c| c.borrow().iter().rev().find(|(label, _, _)| label == row).map(|(_, rect, _)| *rect))
+            .unwrap_or_else(|| panic!("No row {row:?}. Visible labels: {:?}", self.labels))
+    }
+
+    /// Click the text `control` shows in the control of row `row`.
     fn click_row(&mut self, row: &str, control: &str) {
-        let y = self.position(row).y;
+        let area = self.control_of(row).expand(4.0);
         let at = self
             .labels
             .iter()
-            .find(|(text, rect)| text == control && (y - rect.center().y).abs() < 5.0)
+            .find(|(text, rect)| text == control && area.contains(rect.center()))
             .unwrap_or_else(|| panic!("Missing {control:?} on {row:?}. Visible labels: {:?}", self.labels))
             .1
             .center();
@@ -225,7 +243,7 @@ fn settings_tabs_are_reachable_and_browsing_keeps_preferences_clean() {
             (SettingsTab::Notifications, "Default reminder"),
             (SettingsTab::Shortcuts, "Search and commands"),
             (SettingsTab::Mcp, "Add or remove an assistant"),
-            (SettingsTab::Updates, env!("CARGO_PKG_VERSION")),
+            (SettingsTab::Updates, concat!("Magnetite ", env!("CARGO_PKG_VERSION"))),
             (SettingsTab::Advanced, "Move or change"),
         ] {
             window.open_page(tab);
@@ -266,6 +284,7 @@ fn the_fonts_page_sets_one_font_for_all_text_or_one_per_area() {
     assert!(window.st.settings_dirty);
 
     // Each area starts from the font all text had.
+    window.click_row("Fonts for", "All text");
     window.click_label("Each area");
     let fonts = &window.st.settings.fonts;
     assert!(fonts.per_area);
@@ -297,6 +316,7 @@ fn the_fonts_page_sets_one_font_for_all_text_or_one_per_area() {
     // Unchanged, but it couldn't be read when fonts were last applied.
     window.st.font_failed_files = vec![text.clone()];
     window.settle();
+    window.scroll_to("couldn't be used");
     window.position("couldn't be used");
     window.position("Check again");
     window.st.font_failed_files.clear();
@@ -311,6 +331,8 @@ fn the_fonts_page_sets_one_font_for_all_text_or_one_per_area() {
     assert!(window.st.toasts.iter().any(|t| t.text.contains("Broken.ttf")));
 
     // Back to one font: notes and headings follow it again.
+    window.scroll_back_to("Fonts for");
+    window.click_row("Fonts for", "Each area");
     window.click_label("All text");
     assert_eq!(crate::fonts::Area::Notes.choice(&window.st.settings.fonts), "builtin");
     assert!(window.st.save_all());
@@ -395,12 +417,16 @@ fn the_mcp_page_sets_permissions_and_turns_assistants_off() {
 #[test]
 fn tool_tips_obey_hover_delay_and_saved_switch() {
     let mut window = Window::new("hover-help", egui::vec2(1180.0, 760.0));
-    let tip = "Show available shortcuts (F1).";
+    let tip = "Restore the default for Clock";
     let is_visible = |w: &Window| w.labels.iter().any(|(label, _)| label == tip);
 
     window.st.settings.tooltip_delay_ms = 1200;
+    // A changed setting has a reset arrow beside its name, with a tool tip.
+    window.st.settings.clock_24h = !Settings::default().clock_24h;
     theme::apply_tooltips(&window.ctx, &window.st.settings);
-    let target = window.position("Show the list");
+    window.settle();
+    let clock = window.labels.iter().find(|(label, _)| label == "Clock").expect("the Clock row").1;
+    let target = egui::pos2(clock.right() + 14.0, clock.center().y);
     window.frame(vec![Event::PointerMoved(target)]);
     window.time += 0.8;
     window.settle();
@@ -524,10 +550,13 @@ fn search_finds_every_setting_that_the_pages_show() {
     for tab in SettingsTab::all() {
         let mut drawn = std::collections::BTreeSet::new();
         // Rows that show only for some values: one font for all text or one
-        // per area, and a shared images folder.
+        // per area, a shared images folder, a weekly update check and the
+        // advanced colours.
         for per_area in [false, true] {
             window.st.settings.fonts.per_area = per_area;
             window.st.settings.image_storage = if per_area { ImageStorage::SharedFolder } else { ImageStorage::default() };
+            window.st.settings.update_frequency = if per_area { "weekly" } else { "launch" }.to_owned();
+            window.ctx.data_mut(|d| d.insert_temp(egui::Id::new(general::ADVANCED_ID), per_area));
             window.st.settings_tab = tab;
             window.settle();
             controls::DRAWN.with(|d| d.borrow_mut().clear());
@@ -612,7 +641,7 @@ fn layout_switches_hide_parts_of_the_window() {
     window.click_switch("Save status");
     window.click_switch("Focus timer");
     let s = &window.st.settings;
-    assert!(!s.top_bar.search && !s.top_bar.save_status && !s.focus_timer && s.top_bar.shortcuts);
+    assert!(!s.top_bar.search && !s.top_bar.save_status && !s.focus_timer);
     // At least one section stays on.
     window.click_switch("Tasks");
     window.click_switch("Calendar");
@@ -675,7 +704,9 @@ fn browsing_keeps_choices_this_version_does_not_know() {
     assert!(!window.st.settings_dirty);
     // Until another choice is made.
     window.open_page(SettingsTab::Tasks);
-    window.scroll_to("Priority");
+    window.scroll_to("Columns");
+    let menu = window.control_of("Columns").center();
+    window.click(menu);
     window.click_label("Priority");
     assert_eq!(window.st.settings.board_group, "priority");
 }

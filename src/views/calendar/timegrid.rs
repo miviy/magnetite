@@ -228,7 +228,7 @@ pub(super) fn show(ui: &mut egui::Ui, st: &mut AppState, cs: &CalState, rect: Re
         if is_today {
             painter.circle_filled(c, 13.0, pal.accent);
         }
-        painter.text(c, Align2::CENTER_CENTER, date.format("%-d").to_string(), theme::bold(17.0), if is_today { Color32::WHITE } else { text });
+        painter.text(c, Align2::CENTER_CENTER, date.format("%-d").to_string(), theme::bold(17.0), if is_today { crate::widgets::contrast_text(pal.accent) } else { text });
         let tip = if days > 1 { format!("{}. Double-click to show this day.", date.format("%A, %B %-d, %Y")) } else { date.format("%A, %B %-d, %Y").to_string() };
         let resp = resp.on_hover_text(tip);
         if resp.double_clicked() && days > 1 {

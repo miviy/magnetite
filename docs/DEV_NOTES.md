@@ -69,8 +69,21 @@ Keep new UI consistent with these shared pieces instead of styling each view by 
 * **Navigation rows.** `widgets::nav_row` (28 pt rows, icon column at `NAV_ICON_X`, label at
   `NAV_LABEL_X`, optional muted count) is used by the task sidebar, the notes trash and Settings;
   the notes tree uses the same row height and fills.
-* **Choices and filters.** `widgets::segmented` for mutually exclusive modes (Tasks/Notes, task
-  views, board grouping, calendar Day/Week/Month); `widgets::search_field` for filter fields.
+* **Choices and filters.** `widgets::segmented` for mutually exclusive modes in the window (the
+  section switcher, task views, calendar Day/Week/Month); Settings uses menus instead.
+  `widgets::search_field` for filter fields.
+* **Themes** (`theme.rs`, catalog in `theme/palettes.rs`). A theme is eleven colours
+  (`theme::Colors`: background, sidebar, cards, fields, lines, text, secondary text, accent,
+  success, warning, danger); `theme::visuals` mixes everything else from them, so never hard-code
+  a colour: read `theme::current(ui)` (or `theme::colors(dark)` without a `Ui`), `theme::palette`,
+  or the egui visuals (`hyperlink_color` is the accent). Text on an accent or danger fill uses
+  `widgets::contrast_text`. `settings.light_theme` / `dark_theme` are theme ids;
+  `settings.theme_colors[theme id][token id]` holds the colours changed in Advanced colours as
+  `#rrggbb` (a colour equal to the theme's own is removed). `Settings::accent` is only read when it
+  differs from `theme::LEGACY_ACCENT`, a colour chosen before themes, which applies to every theme.
+  `theme::radius()` is the corner radius (Settings > Appearance > Corners); use it, plus a little for
+  cards, instead of fixed radii. A new palette needs a unique id, readable text (a test checks the
+  contrast) and its credit in `palettes.rs` and the README.
 * **No badges for metadata.** Task rows and cards show list names as a colour dot plus muted text
   and tags as plain `#tag` text. Counts are plain muted numbers. Under a day header the row shows
   only the time, not the date again.
@@ -90,11 +103,14 @@ Keep new UI consistent with these shared pieces instead of styling each view by 
 * **Settings window** (`settings_ui.rs` and `settings_ui/`). Pages are listed in
   `pages::NAV` under Personalize, Apps and System; `SettingsTab::label` names them (the
   `Advanced` variant is "Data & storage", `Mcp` is "AI assistants"). Build every page from
-  `controls`: `group` (a titled card of rows), `row` / `switch_row` (label, "?" help on hover,
-  reset arrow while it differs from the default, one control), `segments` for two or three
-  choices, `choice` for more, `slider` for sizes judged by eye, `number` for counts and
-  durations, and `button` / `primary_button` / `danger_button` for actions. Help text is one or
-  two short sentences. A value that can slow Magnetite or use more memory gets a `row_warning`
+  `controls`: `group` (a title over a card of rows), `row` / `switch_row` (label with its
+  description under it, a reset arrow while it differs from the default, one control in the
+  right-hand column), `wide_row` for a row whose controls sit under its text (theme galleries,
+  lists of switches), `menu` / `choice` for any choice (never a segmented control), `slider` for
+  sizes judged by eye, `number` for counts and durations, and `button` / `primary_button` /
+  `danger_button` for actions. Every menu, number and field is `controls::CONTROL_W` wide (less in
+  a narrow window, `control_w`), so the column lines up; a raw `ComboBox` goes through
+  `controls::combo_box`. The description is one short sentence, always shown: no "?" icons. A value that can slow Magnetite or use more memory gets a `row_warning`
   under its row while it is set that way. Every row's label must be in `pages::INDEX` (with
   other words people might search for); a test draws each page and compares, so search can't
   miss a setting. Each page's settings go back to their defaults in `pages::reset`, behind the
@@ -491,9 +507,11 @@ call runs.
 
 ## Updates (`updates.rs`, `updates/install.rs`)
 
-Settings > Updates, the palette's "Check for updates" and the opt-in daily check
-(`settings.check_for_updates`, once per local `update_checked_on` day while the window is open; a
-failed daily check is silent and keeps a release found earlier) drive `st.updater`
+Settings > Updates, the palette's "Check for updates" and the opt-in automatic check
+(`settings.check_for_updates`, when `updates::check_due` says from `update_frequency` (launch,
+daily, weekly, monthly), `update_weekday` and `update_hour`, at most once per local
+`update_checked_on` day while the window is open; a missed slot runs at the next launch; a failed
+automatic check is silent and keeps a release found earlier) drive `st.updater`
 (`updates::Updater`). Work runs on one helper thread; `MagnetiteApp::updates` calls `tick` every
 frame, which starts what was asked and takes in results. Nothing touches the network until asked.
 

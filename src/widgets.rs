@@ -638,18 +638,14 @@ fn segment_width(ui: &egui::Ui, font: &egui::FontId, label: &str) -> f32 {
     ui.painter().layout_no_wrap(label.to_owned(), font.clone(), Color32::PLACEHOLDER).size().x + 2.0 * PAD
 }
 
-/// The width [`segmented`] takes for `labels` without `fill`.
-pub fn segmented_width(ui: &egui::Ui, labels: impl IntoIterator<Item = impl AsRef<str>>) -> f32 {
-    let font = egui::TextStyle::Button.resolve(ui.style());
-    labels.into_iter().map(|l| segment_width(ui, &font, l.as_ref())).sum::<f32>() + 4.0
-}
-
 pub fn segmented<T: Copy + PartialEq>(ui: &mut egui::Ui, value: &mut T, options: &[(T, &str, String)], fill: bool) -> bool {
     let font = egui::TextStyle::Button.resolve(ui.style());
     let h = 26.0;
     let widths: Vec<f32> = options.iter().map(|(_, label, _)| segment_width(ui, &font, label)).collect();
     let natural: f32 = widths.iter().sum::<f32>() + 4.0;
-    let total = if fill { ui.available_width().max(natural) } else { natural };
+    // Filling the width: never wider than it, or the panel holding it
+    // widens everything under it and its edge is cut off.
+    let total = if fill && ui.available_width().is_finite() { ui.available_width() } else { natural };
     let extra = (total - natural) / options.len().max(1) as f32;
     let (track, _) = ui.allocate_exact_size(egui::vec2(total, h), egui::Sense::hover());
     let vis = ui.visuals().clone();

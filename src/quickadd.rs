@@ -1638,7 +1638,7 @@ pub fn quick_add_bar(ui: &mut egui::Ui, st: &mut AppState) {
     let mut field: Option<egui::Response> = None;
     ui.horizontal(|ui| {
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            let help = crate::icons::text_button(ui, RichText::new("?").strong(), false, "Examples for dates, tags and repeating tasks");
+            let help = crate::icons::button(ui, crate::icons::Icon::Info, false, "Examples for dates, tags and repeating tasks");
             egui::Popup::menu(&help).show(syntax_help);
             let can_add = !st.quick_add_text.trim().is_empty();
             if ui.add_enabled(can_add, egui::Button::new("Add")).on_hover_text("Add task (Enter)").clicked() {

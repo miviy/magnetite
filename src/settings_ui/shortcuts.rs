@@ -6,7 +6,7 @@
 
 use eframe::egui::{self, Event, Key, RichText, Ui};
 
-use super::controls::{label_column, reset_arrow};
+use super::controls::{divider, group_title, reset_arrow, rows_card};
 use super::SettingsTab;
 use crate::icons::{self, Icon};
 use crate::model::Settings;
@@ -134,13 +134,18 @@ pub(super) fn page(ui: &mut Ui, s: &mut Settings, keymap: &Keymap, recording: &m
             continue;
         }
         shown += actions.len();
-        ui.add_space(10.0);
-        ui.label(RichText::new(scope.label()).font(theme::bold(15.0)));
-        ui.label(RichText::new(scope.description()).small().color(pal.muted));
-        ui.add_space(2.0);
-        for action in actions {
-            action_row(ui, s, keymap, recording, action, &pal);
-        }
+        group_title(ui, scope.label(), Some(scope.description()));
+        rows_card(ui, |ui| {
+            for action in actions {
+                divider(ui);
+                ui.add_space(6.0);
+                action_row(ui, s, keymap, recording, action, &pal);
+                ui.add_space(6.0);
+            }
+        });
+    }
+    if !only_conflicts {
+        shown += fixed_keys(ui, s, &query, &pal);
     }
     if shown == 0 {
         ui.add_space(12.0);
@@ -152,15 +157,56 @@ pub(super) fn page(ui: &mut Ui, s: &mut Settings, keymap: &Keymap, recording: &m
     });
 }
 
+/// Keys that work but can't be changed, as many as match `query`. Returns
+/// how many it showed.
+fn fixed_keys(ui: &mut Ui, s: &Settings, query: &str, pal: &theme::Palette) -> usize {
+    let mut keys: Vec<(&str, &str)> = vec![("Close, cancel or deselect", "Esc")];
+    if s.notes_section {
+        keys.push(("Indent or outdent a list item", "Tab, Shift+Tab"));
+    }
+    if s.calendar_section {
+        keys.extend([
+            ("New event on the selected day", "Enter"),
+            ("Day, Week or Month view", "D, W, M"),
+            ("Previous or next period", "PgUp, PgDn"),
+            ("Go to today", "T or Home"),
+            ("Move the selected day", "Arrow keys"),
+        ]);
+    }
+    let words: Vec<String> = query.split_whitespace().map(str::to_lowercase).collect();
+    keys.retain(|(label, keys)| {
+        let all = format!("{label} {keys} fixed").to_lowercase();
+        words.iter().all(|w| all.contains(w.as_str()))
+    });
+    if keys.is_empty() {
+        return 0;
+    }
+    group_title(ui, "Fixed keys", Some("These keys always do the same thing and can't be changed."));
+    rows_card(ui, |ui| {
+        for (label, chord) in &keys {
+            divider(ui);
+            ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                ui.set_min_height(26.0);
+                let label_w = (ui.available_width() * 0.42).clamp(120.0, 260.0);
+                ui.add_sized([label_w, 26.0], egui::Label::new(*label).halign(egui::Align::Min));
+                ui.label(RichText::new(*chord).monospace().color(pal.muted));
+            });
+            ui.add_space(6.0);
+        }
+    });
+    keys.len()
+}
+
 fn action_row(ui: &mut Ui, s: &mut Settings, keymap: &Keymap, recording: &mut Option<Recording>, action: Action, pal: &theme::Palette) {
     let keys = keymap.keys(action);
     let here = recording.as_ref().filter(|r| r.action == action).cloned();
     let muted = pal.muted;
-    let label_w = label_column(ui);
+    let label_w = (ui.available_width() * 0.42).clamp(120.0, 260.0);
     ui.push_id(action.id(), |ui| {
         ui.horizontal_top(|ui| {
-            ui.allocate_ui_with_layout(egui::vec2(label_w, 24.0), egui::Layout::left_to_right(egui::Align::Center), |ui| {
-                ui.set_min_size(egui::vec2(label_w, 24.0));
+            ui.allocate_ui_with_layout(egui::vec2(label_w, 26.0), egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                ui.set_min_size(egui::vec2(label_w, 26.0));
                 ui.add(egui::Label::new(action.label()).truncate());
                 if reset_arrow(ui, action.label(), keys != action.defaults()) {
                     shortcuts::set_keys(&mut s.shortcuts, action, action.defaults());

@@ -302,7 +302,7 @@ pub fn new_event_popup(ctx: &egui::Context, st: &mut AppState, pal: &Palette) {
                         });
                 }
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    let label = RichText::new("Add").color(Color32::WHITE);
+                    let label = RichText::new("Add").color(crate::widgets::contrast_text(pal.accent));
                     if ui.add_enabled(!na.text.trim().is_empty(), egui::Button::new(label).fill(pal.accent)).clicked() {
                         submit = true;
                     }

@@ -1,17 +1,20 @@
 //! What every Settings page is built from, so all pages look and behave the
-//! same way: a header, groups (cards) of rows, and in each row a label (with
-//! help on hover and a reset arrow once it differs from the default) and one
-//! control.
+//! same way: a header, groups (cards) of rows, and in each row a label with
+//! a short description under it (and a reset arrow once it differs from the
+//! default) on the left, and one control on the right.
 //!
 //! Which control a setting gets:
 //! * on or off: [`switch_row`];
-//! * two or three short choices: [`segments`]; more: [`choice`] (a menu);
+//! * one of several choices: a menu, [`choice`] (or [`menu`] when the
+//!   choices need a hint each). Every choice is a menu, however few;
 //! * a size judged by eye (zoom, widths, heights): [`slider`]; a count or a
 //!   duration: [`number`];
 //! * an action: [`button`]; the one main action of a page: [`primary_button`];
 //!   one that removes or resets something: [`danger_button`]. All are as tall.
 //!
-//! Help is one or two short sentences: what the setting does, and what to
+//! Menus, fields, numbers and sliders are all [`CONTROL_W`] wide and end at
+//! the card's right edge, so a page reads as two clean columns. The
+//! description is one short sentence: what the setting does, and what to
 //! know before changing it. A setting that can slow Magnetite or use more
 //! memory says so in a [`row_warning`] under it while it is set that way.
 
@@ -21,14 +24,18 @@ use super::SettingsTab;
 use crate::icons::{self, Icon};
 use crate::theme;
 
-/// Width of menus, text fields and sliders, so controls line up.
-pub(super) const CONTROL_W: f32 = 220.0;
+/// Width of menus, text fields, numbers and sliders, so controls line up.
+pub(super) const CONTROL_W: f32 = 200.0;
 /// The narrowest a control gets in a narrow window.
 const MIN_CONTROL_W: f32 = 100.0;
 /// Space between the label and control columns.
-const GAP: f32 = 12.0;
-/// Height of every row and button.
+const GAP: f32 = 16.0;
+/// Height of every control and button.
 pub(super) const ROW_H: f32 = 28.0;
+/// Space above and below a row's contents.
+const ROW_PAD: f32 = 9.0;
+/// Space between a card's edge and its rows.
+const CARD_PAD: i8 = 16;
 /// The row a search result asked to show, and when (temp memory).
 pub(super) const HIGHLIGHT_ID: &str = "settings.highlight";
 /// The page whose "Restore defaults" is waiting for a yes (temp memory).
@@ -52,24 +59,31 @@ impl Jump {
     }
 }
 
-/// Width of the label column. Every group uses the same width, so controls
-/// line up in one column on every page.
-pub(super) fn label_column(ui: &Ui) -> f32 {
-    (ui.available_width() * 0.48).clamp(120.0, 270.0)
+/// Width for a menu, field or slider: [`CONTROL_W`], or less in a window
+/// too narrow for it beside its label, so nothing is cut off.
+pub(super) fn control_w(ui: &Ui) -> f32 {
+    let room = ui.available_width();
+    if room.is_finite() { room.min(CONTROL_W) } else { CONTROL_W }
 }
 
-/// Width for a menu, field or slider: [`CONTROL_W`], or what's left of the
-/// row in a window too narrow for it, so nothing is cut off.
-pub(super) fn control_w(ui: &Ui) -> f32 {
-    CONTROL_W.min(ui.available_width()).max(MIN_CONTROL_W)
+/// Width of a row's control column: [`CONTROL_W`], or less in a narrow
+/// window, so the label keeps at least half the row.
+fn column_w(row: f32) -> f32 {
+    CONTROL_W.min((row * 0.5).max(MIN_CONTROL_W)).min(row)
+}
+
+/// A drop-down menu that looks like every other one: as wide as the other
+/// controls, with the same arrow.
+pub(super) fn combo_box(ui: &Ui, id: impl egui::AsIdSalt) -> egui::ComboBox {
+    egui::ComboBox::from_id_salt(id).width(control_w(ui)).height(360.0).icon(chevron)
 }
 
 /// The page's name and what it is for.
 pub(super) fn page_header(ui: &mut Ui, title: &str, about: &str) {
+    ui.label(RichText::new(title).font(theme::bold(22.0)).color(ui.visuals().strong_text_color()));
     ui.add_space(2.0);
-    ui.label(RichText::new(title).font(theme::bold(20.0)));
     muted(ui, about);
-    ui.add_space(2.0);
+    ui.add_space(6.0);
 }
 
 /// Wrapped secondary text.
@@ -79,8 +93,11 @@ pub(super) fn muted(ui: &mut Ui, text: &str) {
 
 /// A paragraph under a group, for what concerns the whole group.
 pub(super) fn notice(ui: &mut Ui, text: &str) {
-    ui.add_space(2.0);
-    ui.add(egui::Label::new(RichText::new(text).small().color(ui.visuals().weak_text_color())).wrap());
+    ui.add_space(6.0);
+    ui.horizontal(|ui| {
+        ui.add_space(2.0);
+        ui.add(egui::Label::new(RichText::new(text).small().color(ui.visuals().weak_text_color())).wrap());
+    });
 }
 
 /// A titled group of rows on a card.
@@ -91,39 +108,48 @@ pub(super) fn group(ui: &mut Ui, title: &str, rows: impl FnOnce(&mut Ui)) {
 /// [`group`] with a line under its title saying what the rows have in common.
 pub(super) fn group_about(ui: &mut Ui, title: &str, about: Option<&str>, rows: impl FnOnce(&mut Ui)) {
     group_title(ui, title, about);
-    card(ui, |ui| {
-        egui::Grid::new(("settings.group", title))
-            .num_columns(2)
-            .min_col_width(label_column(ui))
-            .min_row_height(ROW_H)
-            .spacing([GAP, 4.0])
-            .show(ui, rows);
+    rows_card(ui, rows);
+}
+
+/// A card of rows, with a line between each two.
+pub(super) fn rows_card(ui: &mut Ui, rows: impl FnOnce(&mut Ui)) {
+    frame(ui, 0).show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        ui.spacing_mut().item_spacing.y = 0.0;
+        rows(ui);
     });
 }
 
 /// A group's title, for a card that holds something other than rows.
 pub(super) fn group_title(ui: &mut Ui, title: &str, about: Option<&str>) {
-    ui.add_space(12.0);
-    ui.label(RichText::new(title).font(theme::bold(14.0)));
+    ui.add_space(18.0);
+    ui.horizontal(|ui| {
+        ui.add_space(2.0);
+        ui.label(RichText::new(title).font(theme::bold(13.5)).color(ui.visuals().strong_text_color()));
+    });
     if let Some(about) = about {
-        ui.add(egui::Label::new(RichText::new(about).small().color(ui.visuals().weak_text_color())).wrap());
+        ui.horizontal(|ui| {
+            ui.add_space(2.0);
+            ui.add(egui::Label::new(RichText::new(about).small().color(ui.visuals().weak_text_color())).wrap());
+        });
     }
-    ui.add_space(3.0);
+    ui.add_space(6.0);
 }
 
-/// The card every group sits on.
-pub(super) fn card<R>(ui: &mut Ui, body: impl FnOnce(&mut Ui) -> R) -> R {
-    let v = ui.visuals();
-    let (fill, stroke) = if v.dark_mode {
-        (Color32::from_rgb(43, 44, 49), Color32::from_rgb(56, 58, 64))
-    } else {
-        (v.faint_bg_color, Color32::from_rgb(222, 224, 230))
-    };
+/// The frame of a card: its fill, border and corners. `pad_y`: space above
+/// and below what it holds.
+fn frame(ui: &Ui, pad_y: i8) -> egui::Frame {
+    let c = theme::current(ui);
     egui::Frame::new()
-        .fill(fill)
-        .stroke(egui::Stroke::new(1.0, stroke))
-        .corner_radius(8)
-        .inner_margin(egui::Margin { left: 12, right: 12, top: 6, bottom: 6 })
+        .fill(c.surface)
+        .stroke(egui::Stroke::new(1.0, c.border))
+        .corner_radius(theme::radius() + 3.0)
+        .inner_margin(egui::Margin { left: CARD_PAD, right: CARD_PAD, top: pad_y, bottom: pad_y })
+}
+
+/// The card every group sits on, for what isn't rows (lists, previews).
+pub(super) fn card<R>(ui: &mut Ui, body: impl FnOnce(&mut Ui) -> R) -> R {
+    frame(ui, 12)
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
             body(ui)
@@ -131,7 +157,7 @@ pub(super) fn card<R>(ui: &mut Ui, body: impl FnOnce(&mut Ui) -> R) -> R {
         .inner
 }
 
-/// One setting: its label (with `help` on hover and a reset arrow while it
+/// One setting: its label (with `help` under it and a reset arrow while it
 /// differs from `default`) and the control `edit` adds.
 pub(super) fn row<T: PartialEq>(
     ui: &mut Ui,
@@ -141,16 +167,12 @@ pub(super) fn row<T: PartialEq>(
     default: T,
     edit: impl FnOnce(&mut Ui, &mut T) -> Response,
 ) -> Response {
-    let (caption, reset) = label_cell(ui, label, help, *value != default);
+    let changed = *value != default;
+    let (caption, reset, control) = layout_row(ui, label, help, changed, |ui| edit(ui, value));
     if reset {
         *value = default;
     }
-    let control = edit(ui, value).labelled_by(caption.id);
-    #[cfg(test)]
-    CONTROLS.with(|c| c.borrow_mut().push((label.to_owned(), control.rect, ui.clip_rect())));
-    mark_found(ui, label, caption.rect.union(control.rect));
-    ui.end_row();
-    control
+    control.labelled_by(caption.id)
 }
 
 /// A row with a switch.
@@ -163,12 +185,8 @@ pub(super) fn switch_row_if(ui: &mut Ui, label: &str, help: Option<&str>, value:
     row(ui, label, help, value, default, |ui, v| {
         let id = egui::Id::new(("settings.switch", label));
         let response = ui.add_enabled_ui(blocked.is_none(), |ui| switch_with_id(ui, id, v, label)).inner;
-        let response = match blocked {
+        match blocked {
             Some(why) => response.on_disabled_hover_text(why),
-            None => response,
-        };
-        match help {
-            Some(help) => response.on_hover_text(help),
             None => response,
         }
     })
@@ -176,54 +194,115 @@ pub(super) fn switch_row_if(ui: &mut Ui, label: &str, help: Option<&str>, value:
 
 /// A row whose control is an action rather than a value (a button).
 pub(super) fn action_row(ui: &mut Ui, label: &str, help: Option<&str>, add: impl FnOnce(&mut Ui) -> Response) -> Response {
-    let (caption, _) = label_cell(ui, label, help, false);
-    let control = add(ui).labelled_by(caption.id);
-    mark_found(ui, label, caption.rect.union(control.rect));
-    ui.end_row();
-    control
+    let (caption, _, control) = layout_row(ui, label, help, false, add);
+    control.labelled_by(caption.id)
 }
 
-/// The label column of a row: the label, a help mark and the reset arrow.
-/// Returns the label and whether the arrow was clicked.
-fn label_cell(ui: &mut Ui, label: &str, help: Option<&str>, changed: bool) -> (Response, bool) {
+/// A row that holds more than one control (a list of switches, say): its
+/// label and description across the card, and `body` under them.
+pub(super) fn wide_row<R>(ui: &mut Ui, label: &str, help: Option<&str>, changed: bool, body: impl FnOnce(&mut Ui) -> R) -> (bool, R) {
     #[cfg(test)]
     DRAWN.with(|d| d.borrow_mut().push(label.to_owned()));
-    ui.horizontal(|ui| {
-        ui.spacing_mut().item_spacing.x = 4.0;
-        let caption = ui.add(egui::Label::new(label).wrap());
-        let caption = match help.filter(|_| tooltips_on(ui)) {
-            Some(help) => {
-                help_mark(ui, help);
-                caption.on_hover_text(help)
-            }
-            None => caption,
-        };
-        let reset = reset_arrow(ui, label, changed);
-        (caption, reset)
-    })
-    .inner
-}
-
-/// Hover help is on (Settings > General > Tool tips).
-fn tooltips_on(ui: &Ui) -> bool {
-    ui.style().interaction.tooltip_delay.is_finite()
-}
-
-/// A small "?" in a circle that shows `help` on hover.
-fn help_mark(ui: &mut Ui, help: &str) {
-    let (rect, response) = ui.allocate_exact_size(egui::vec2(14.0, 14.0), egui::Sense::hover());
-    if ui.is_rect_visible(rect) {
-        let color = if response.hovered() { ui.visuals().text_color() } else { ui.visuals().weak_text_color() };
-        ui.painter().circle_stroke(rect.center(), 6.0, egui::Stroke::new(1.0, color));
-        ui.painter().text(rect.center() + egui::vec2(0.0, 0.5), egui::Align2::CENTER_CENTER, "?", egui::FontId::proportional(10.0), color);
+    divider(ui);
+    let top = ui.cursor().top();
+    ui.add_space(ROW_PAD);
+    let reset = ui
+        .horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 4.0;
+            ui.add(egui::Label::new(label).wrap());
+            reset_arrow(ui, label, changed)
+        })
+        .inner;
+    if let Some(help) = help {
+        ui.add_space(1.0);
+        description(ui, help);
     }
-    response.on_hover_text(help);
+    ui.add_space(8.0);
+    let inner = body(ui);
+    ui.add_space(ROW_PAD);
+    let rect = egui::Rect::from_x_y_ranges(ui.max_rect().x_range(), top..=ui.cursor().top());
+    mark_found(ui, label, rect);
+    (reset, inner)
 }
+
+/// A line between two rows of a card (none above the first).
+pub(super) fn divider(ui: &mut Ui) {
+    if ui.cursor().top() > ui.min_rect().top() + 0.5 {
+        let y = ui.cursor().top();
+        let x = ui.max_rect().x_range();
+        let color = theme::current(ui).border;
+        ui.painter().hline(x, y, egui::Stroke::new(1.0, color));
+    }
+}
+
+/// A row's description, under its label.
+fn description(ui: &mut Ui, text: &str) {
+    ui.add(egui::Label::new(RichText::new(text).size(DESCRIPTION_SIZE).color(ui.visuals().weak_text_color())).wrap());
+}
+
+/// Lays out one row: the label and description on the left, vertically
+/// centred, and the control on the right. Returns the label, whether its
+/// reset arrow was clicked, and the control.
+fn layout_row(ui: &mut Ui, label: &str, help: Option<&str>, changed: bool, control: impl FnOnce(&mut Ui) -> Response) -> (Response, bool, Response) {
+    #[cfg(test)]
+    DRAWN.with(|d| d.borrow_mut().push(label.to_owned()));
+    divider(ui);
+    // A row needs a bounded width: in a layout without one it takes room
+    // for three controls rather than laying out to infinity.
+    let width = Some(ui.available_width()).filter(|w| w.is_finite()).unwrap_or(3.0 * CONTROL_W);
+    let control_w = column_w(width);
+    let label_w = (width - control_w - GAP).max(60.0);
+    // Laid out first, so the row is as tall as its text and the control can
+    // sit in its middle; then painted where they fit.
+    let v = ui.visuals();
+    let (text_color, weak) = (v.text_color(), v.weak_text_color());
+    let body = egui::TextStyle::Body.resolve(ui.style());
+    let title = ui.painter().layout(label.to_owned(), body, text_color, label_w - RESET_W);
+    let desc = help.map(|h| ui.painter().layout(h.to_owned(), egui::FontId::proportional(DESCRIPTION_SIZE), weak, label_w));
+    let desc_h = desc.as_ref().map_or(0.0, |d| 3.0 + d.size().y);
+    let text_h = title.size().y + desc_h;
+    let height = text_h.max(ROW_H) + 2.0 * ROW_PAD;
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(width, height), egui::Sense::hover());
+    let top = rect.center().y - text_h / 2.0;
+    let title_rect = egui::Rect::from_min_size(egui::pos2(rect.left(), top), title.size());
+    let caption = ui.interact(title_rect, ui.id().with(("settings.label", label)), egui::Sense::hover());
+    caption.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Label, true, label));
+    let arrow = egui::Rect::from_min_size(egui::pos2(title_rect.right() + 4.0, title_rect.center().y - 9.0), egui::vec2(20.0, 18.0));
+    let reset = ui.scope_builder(egui::UiBuilder::new().max_rect(arrow), |ui| reset_arrow(ui, label, changed)).inner;
+    if ui.is_rect_visible(rect) {
+        ui.painter().galley(title_rect.min, title, text_color);
+        if let Some(desc) = desc {
+            ui.painter().galley(egui::pos2(rect.left(), title_rect.bottom() + 3.0), desc, weak);
+        }
+    }
+    let control_rect = egui::Rect::from_min_max(egui::pos2(rect.right() - control_w, rect.top()), rect.right_bottom());
+    let control = ui
+        .scope_builder(egui::UiBuilder::new().max_rect(control_rect).layout(egui::Layout::right_to_left(egui::Align::Center)), |ui| {
+            // Numbers and other sized controls fill the column, and every
+            // control is as tall as the others.
+            ui.spacing_mut().interact_size = egui::vec2(control_w, ROW_H);
+            ui.spacing_mut().combo_width = control_w;
+            control(ui)
+        })
+        .inner;
+    // The scopes above moved the cursor to their own bottoms, which can be
+    // above the row's: put it back under the whole row.
+    ui.advance_cursor_after_rect(rect);
+    #[cfg(test)]
+    CONTROLS.with(|c| c.borrow_mut().push((label.to_owned(), control.rect, ui.clip_rect())));
+    mark_found(ui, label, rect);
+    (caption, reset, control)
+}
+
+/// Room the reset arrow takes beside a label.
+const RESET_W: f32 = 26.0;
+/// Text size of a row's description.
+const DESCRIPTION_SIZE: f32 = 12.5;
 
 /// The arrow that puts a setting back to its default. It holds its place
-/// while hidden, so the controls beside it don't move.
+/// while hidden, so nothing beside it moves.
 pub(super) fn reset_arrow(ui: &mut Ui, label: &str, changed: bool) -> bool {
-    let (_, rect) = ui.allocate_space(egui::vec2(22.0, 22.0));
+    let (_, rect) = ui.allocate_space(egui::vec2(20.0, 18.0));
     if !changed {
         return false;
     }
@@ -235,9 +314,9 @@ pub(super) fn reset_arrow(ui: &mut Ui, label: &str, changed: bool) -> bool {
     if active {
         ui.painter().rect_filled(rect, 4, style.weak_bg_fill);
     }
-    let tint = if active { style.fg_stroke.color } else { ui.visuals().weak_text_color() };
-    let stroke = egui::Stroke::new(1.4, tint);
-    let p = |x, y| rect.center() + egui::vec2(x, y);
+    let tint = if active { style.fg_stroke.color } else { ui.visuals().hyperlink_color };
+    let stroke = egui::Stroke::new(1.3, tint);
+    let p = |x: f32, y: f32| rect.center() + egui::vec2(x * 0.85, y * 0.85);
     let painter = ui.painter();
     painter.line_segment([p(-6.0, -3.0), p(1.0, -3.0)], stroke);
     painter.line_segment([p(-6.0, -3.0), p(-2.0, -7.0)], stroke);
@@ -262,7 +341,7 @@ pub(super) fn switch(ui: &mut Ui, on: &mut bool, label: &str) -> Response {
 }
 
 /// Width of a switch.
-pub(super) const SWITCH_W: f32 = 34.0;
+pub(super) const SWITCH_W: f32 = 36.0;
 
 fn switch_with_id(ui: &mut Ui, id: egui::Id, on: &mut bool, label: &str) -> Response {
     let size = egui::vec2(SWITCH_W, 20.0);
@@ -275,19 +354,19 @@ fn switch_with_id(ui: &mut Ui, id: egui::Id, on: &mut bool, label: &str) -> Resp
     response.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::Checkbox, ui.is_enabled(), *on, label));
     if ui.is_rect_visible(rect) {
         let t = ui.ctx().animate_bool_responsive(id, *on);
-        let v = ui.visuals();
-        // The theme makes link colour the accent colour.
-        let accent = v.hyperlink_color;
-        let off = if v.dark_mode { Color32::from_gray(78) } else { Color32::from_gray(196) };
-        let track = egui::lerp(egui::Rgba::from(off)..=egui::Rgba::from(accent), t);
-        let track = Color32::from(track);
-        let fill = if response.hovered() { track.gamma_multiply(1.1) } else { track };
+        let c = theme::current(ui);
+        let off = theme::mix(c.surface, c.text, 0.22);
+        let track = Color32::from(egui::lerp(egui::Rgba::from(off)..=egui::Rgba::from(c.accent), t));
+        let fill = if response.hovered() { theme::mix(track, c.text, 0.08) } else { track };
+        let fill = if ui.is_enabled() { fill } else { fill.gamma_multiply(0.5) };
         let radius = rect.height() / 2.0;
         ui.painter().rect_filled(rect, radius, fill);
         let x = egui::lerp((rect.left() + radius)..=(rect.right() - radius), t);
-        ui.painter().circle_filled(egui::pos2(x, rect.center().y), radius - 2.5, Color32::WHITE);
+        let knob = egui::pos2(x, rect.center().y);
+        ui.painter().circle_filled(knob + egui::vec2(0.0, 0.6), radius - 2.0, Color32::from_black_alpha(36));
+        ui.painter().circle_filled(knob, radius - 2.5, Color32::WHITE);
         if response.has_focus() {
-            ui.painter().rect_stroke(rect.expand(2.0), radius + 2.0, v.selection.stroke, egui::StrokeKind::Outside);
+            ui.painter().rect_stroke(rect.expand(2.0), radius + 2.0, egui::Stroke::new(1.5, c.accent), egui::StrokeKind::Outside);
         }
     }
     #[cfg(test)]
@@ -295,10 +374,14 @@ fn switch_with_id(ui: &mut Ui, id: egui::Id, on: &mut bool, label: &str) -> Resp
     response
 }
 
+/// The chevron of every menu in Settings.
+fn chevron(ui: &Ui, rect: egui::Rect, visuals: &egui::style::WidgetVisuals, _open: bool) {
+    icons::paint_sized(ui.painter(), rect.center(), Icon::Chevron, visuals.fg_stroke.color, 18.0);
+}
+
 /// A menu of choices, as wide as the other controls.
 pub(super) fn choice<T: Copy + PartialEq>(ui: &mut Ui, value: &mut T, options: &[T], label: impl Fn(T) -> &'static str) -> Response {
-    egui::ComboBox::from_id_salt(ui.next_auto_id())
-        .width(control_w(ui))
+    combo_box(ui, ui.next_auto_id())
         .selected_text(label(*value))
         .show_ui(ui, |ui| {
             for &option in options {
@@ -308,26 +391,21 @@ pub(super) fn choice<T: Copy + PartialEq>(ui: &mut Ui, value: &mut T, options: &
         .response
 }
 
-/// Two to four short choices side by side: `(value, label, tooltip)`. In a
-/// row too narrow for them side by side, the same choices in a menu.
-pub(super) fn segments<T: Copy + PartialEq>(ui: &mut Ui, value: &mut T, options: &[(T, &str, &str)]) -> Response {
-    if crate::widgets::segmented_width(ui, options.iter().map(|o| o.1)) > ui.available_width() {
-        let current = options.iter().find(|o| o.0 == *value).map_or("", |o| o.1);
-        return egui::ComboBox::from_id_salt(ui.next_auto_id())
-            .width(control_w(ui))
-            .selected_text(current)
-            .show_ui(ui, |ui| {
-                for &(option, label, tip) in options {
-                    let response = ui.selectable_value(value, option, label);
-                    if !tip.is_empty() {
-                        response.on_hover_text(tip);
-                    }
+/// A menu of choices with a hint each: `(value, label, hint)`, where an
+/// empty hint shows none.
+pub(super) fn menu<T: Copy + PartialEq>(ui: &mut Ui, value: &mut T, options: &[(T, &str, &str)]) -> Response {
+    let current = options.iter().find(|o| o.0 == *value).map_or("", |o| o.1);
+    combo_box(ui, ui.next_auto_id())
+        .selected_text(current)
+        .show_ui(ui, |ui| {
+            for &(option, label, tip) in options {
+                let response = ui.selectable_value(value, option, label);
+                if !tip.is_empty() {
+                    response.on_hover_text(tip);
                 }
-            })
-            .response;
-    }
-    let options: Vec<(T, &str, String)> = options.iter().map(|(v, l, t)| (*v, *l, (*t).to_owned())).collect();
-    ui.horizontal(|ui| crate::widgets::segmented(ui, value, &options, false)).response
+            }
+        })
+        .response
 }
 
 /// A number typed or dragged, with its unit. Existing values outside
@@ -340,46 +418,50 @@ pub(super) fn number<T: egui::emath::Numeric>(ui: &mut Ui, value: &mut T, range:
 
 /// A slider with its value beside it, as wide as the other controls.
 pub(super) fn slider<T: egui::emath::Numeric>(ui: &mut Ui, value: &mut T, range: std::ops::RangeInclusive<T>, suffix: &str, step: f64) -> Response {
-    ui.spacing_mut().slider_width = (control_w(ui) - 70.0).max(40.0);
+    const VALUE_W: f32 = 64.0;
+    let width = control_w(ui);
+    ui.spacing_mut().interact_size.x = VALUE_W;
+    ui.spacing_mut().slider_width = (width - VALUE_W - ui.spacing().item_spacing.x).max(40.0);
     ui.add(egui::Slider::new(value, range).clamping(egui::SliderClamping::Edits).step_by(step).suffix(suffix))
 }
 
 /// A one-line text field, as wide as the other controls.
 pub(super) fn text_field(ui: &mut Ui, value: &mut String, hint: &str) -> Response {
-    ui.add(egui::TextEdit::singleline(value).desired_width(control_w(ui)).hint_text(hint))
+    ui.add(egui::TextEdit::singleline(value).desired_width(control_w(ui)).margin(egui::Margin::symmetric(8, 5)).hint_text(hint))
 }
 
 /// A button for an action.
 pub(super) fn button(ui: &mut Ui, text: &str) -> Response {
-    ui.add(egui::Button::new(text).min_size(egui::vec2(0.0, 26.0)))
+    ui.add(egui::Button::new(text).min_size(egui::vec2(0.0, ROW_H)))
 }
 
 /// The main action of a page, in the accent colour.
 pub(super) fn primary_button(ui: &mut Ui, text: &str) -> Response {
     let accent = ui.visuals().hyperlink_color;
     let label = RichText::new(text).color(crate::widgets::contrast_text(accent));
-    ui.add(egui::Button::new(label).fill(accent).min_size(egui::vec2(0.0, 26.0)))
+    ui.add(egui::Button::new(label).fill(accent).stroke(egui::Stroke::NONE).min_size(egui::vec2(0.0, ROW_H)))
 }
 
 /// An action that removes something or can't be taken back.
 pub(super) fn danger_button(ui: &mut Ui, text: &str) -> Response {
-    let red = if ui.visuals().dark_mode { Color32::from_rgb(196, 64, 56) } else { Color32::from_rgb(200, 40, 30) };
-    ui.add(egui::Button::new(RichText::new(text).color(Color32::WHITE)).fill(red).min_size(egui::vec2(0.0, 26.0)))
+    let red = theme::current(ui).danger;
+    let label = RichText::new(text).color(crate::widgets::contrast_text(red));
+    ui.add(egui::Button::new(label).fill(red).stroke(egui::Stroke::NONE).min_size(egui::vec2(0.0, ROW_H)))
 }
 
-/// Secondary text under the row above, in the control column.
+/// Secondary text under the row above, part of that row.
 pub(super) fn row_note(ui: &mut Ui, text: &str) {
-    ui.label("");
-    ui.add(egui::Label::new(RichText::new(text).small().color(ui.visuals().weak_text_color())).wrap());
-    ui.end_row();
+    ui.add_space(-ROW_PAD + 2.0);
+    ui.add(egui::Label::new(RichText::new(text).size(DESCRIPTION_SIZE).color(ui.visuals().weak_text_color())).wrap());
+    ui.add_space(ROW_PAD);
 }
 
 /// What the setting in the row above costs while it is set this way: it
 /// can slow Magnetite down or use more memory, disk or power.
 pub(super) fn row_warning(ui: &mut Ui, text: &str) {
-    ui.label("");
+    ui.add_space(-ROW_PAD + 2.0);
     warning(ui, text);
-    ui.end_row();
+    ui.add_space(ROW_PAD);
 }
 
 /// A warning icon and text.
@@ -413,7 +495,7 @@ fn mark_found(ui: &mut Ui, label: &str, rect: egui::Rect) {
         ui.data_mut(|d| d.remove::<(String, f64, bool)>(id));
         return;
     }
-    let rect = egui::Rect::from_x_y_ranges(ui.max_rect().x_range(), rect.y_range()).expand2(egui::vec2(6.0, 2.0));
+    let rect = egui::Rect::from_x_y_ranges(ui.max_rect().x_range(), rect.y_range()).expand2(egui::vec2(8.0, 0.0));
     if !scrolled {
         ui.scroll_to_rect(rect, Some(egui::Align::Center));
         ui.data_mut(|d| d.insert_temp(id, (wanted, since, true)));
@@ -421,8 +503,8 @@ fn mark_found(ui: &mut Ui, label: &str, rect: egui::Rect) {
         ui.ctx().request_repaint_after(std::time::Duration::from_secs_f64(HIGHLIGHT_SECS - age + 0.05));
     }
     let accent = ui.visuals().hyperlink_color;
-    ui.painter().rect_filled(rect, 6, accent.gamma_multiply(0.16));
-    ui.painter().rect_stroke(rect, 6, egui::Stroke::new(1.0, accent.gamma_multiply(0.6)), egui::StrokeKind::Inside);
+    ui.painter().rect_filled(rect, theme::radius(), accent.gamma_multiply(0.14));
+    ui.painter().rect_stroke(rect, theme::radius(), egui::Stroke::new(1.0, accent.gamma_multiply(0.6)), egui::StrokeKind::Inside);
 }
 
 /// Ask for `label` on the page about to show to be marked and scrolled to.
@@ -497,23 +579,27 @@ pub(super) fn order_list<T: crate::customize::LayoutItem>(
         ui.spacing_mut().item_spacing.y = 0.0;
         let width = ui.available_width();
         for (i, (item, shown)) in rows.iter().enumerate() {
-            ui.allocate_ui_with_layout(egui::vec2(width, ROW_H), egui::Layout::left_to_right(egui::Align::Center), |ui| {
-                ui.set_min_size(egui::vec2(width, ROW_H));
-                let mut on = *shown;
+            if i > 0 {
+                let y = ui.cursor().top();
+                ui.painter().hline(ui.max_rect().x_range(), y, egui::Stroke::new(1.0, theme::current(ui).border));
+            }
+            ui.allocate_ui_with_layout(egui::vec2(width, ROW_H + 8.0), egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                ui.set_min_size(egui::vec2(width, ROW_H + 8.0));
                 let name = name_of(*item);
-                let tip = if *shown { format!("{name} is shown") } else { format!("{name} is hidden") };
-                let check = switch(ui, &mut on, name).on_hover_text(tip);
-                ui.add_space(6.0);
                 let (rect, _) = ui.allocate_exact_size(egui::vec2(20.0, 20.0), egui::Sense::hover());
                 let color = if *shown { ui.visuals().text_color() } else { ui.visuals().weak_text_color() };
                 paint(ui, rect.center(), *item, color);
+                ui.add_space(4.0);
                 let label = ui.add(egui::Label::new(RichText::new(name).color(color)).sense(egui::Sense::click()));
-                let check = check.labelled_by(label.id);
-                if check.changed() || label.clicked() {
-                    edit = Some(ListEdit::Toggle(i));
-                }
-                if i < movable {
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let mut on = *shown;
+                    let tip = if *shown { format!("{name} is shown") } else { format!("{name} is hidden") };
+                    let check = switch(ui, &mut on, name).on_hover_text(tip).labelled_by(label.id);
+                    if check.changed() || label.clicked() {
+                        edit = Some(ListEdit::Toggle(i));
+                    }
+                    if i < movable {
+                        ui.add_space(8.0);
                         let muted = ui.visuals().weak_text_color();
                         let down = ui.add_enabled_ui(i + 1 < movable, |ui| icons::small_button(ui, Icon::ArrowDown, muted, &format!("Move {name} down"))).inner;
                         let up = ui.add_enabled_ui(i > 0, |ui| icons::small_button(ui, Icon::ArrowUp, muted, &format!("Move {name} up"))).inner;
@@ -523,8 +609,8 @@ pub(super) fn order_list<T: crate::customize::LayoutItem>(
                         if up.clicked() {
                             edit = Some(ListEdit::Up(i));
                         }
-                    });
-                }
+                    }
+                });
             });
         }
     });
