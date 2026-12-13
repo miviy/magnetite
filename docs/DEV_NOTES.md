@@ -346,7 +346,8 @@ such a document, the recent list and Back/Forward all go through `ui::outside::o
 the chooser's answer and the recent list set `request_open` (`request_open()`), and `leave` opens
 it once the editor has applied what was typed, like Back/Forward. New note, a new document, a
 template, the daily note (`request_new`, a `NewItem`) and a note picked in the sidebar or a list
-(`Action::Open` sets `request_note`) wait there too: the sidebar acts before the editor draws. Everything that makes a note first
+(`Action::Open` sets `request_note`, as does Enter in the sidebar filter) wait there too: the sidebar acts before the editor draws. Returning to all
+notes (`Action::CloseNote`, `Cmd::Close`) sets `request_home` and goes the same way. Everything that makes a note first
 saves what is open (`saved_before_new`), so a document that can't be saved keeps the Notes
 database unchanged, folders included.
 `outside::place` canonicalizes the path first: a file inside `Notes database` opens as a note, a
@@ -358,9 +359,10 @@ this route, and a `..` or a symlink can't make a note look like an outside file 
   the file name, plus `.txt` when the extension has no `Format`, so it is edited as plain text) and
   the folder its picture links resolve against. A link to an attachment (`is_file_link`) opens
   with the system's app only once the resolved file is a regular file whose own name is an
-  attachment kind (`openable_attachment`), so `photo.png` that links to a script isn't run. Opening a note saves it (`flush_outside`) and
+  attachment kind (`openable_attachment`), so `photo.png` that links to a script isn't run. A
+  picture's Open does the same with `attach::looks_like_image`, and opens the resolved file. Opening a note saves it (`flush_outside`) and
   closes it only once the note is open; opening it saves and closes the note. Return to all notes
-  (`Action::CloseNote`) saves and closes either. The editor gets `links: None`, so
+  (`request_home`) saves and closes either. The editor gets `links: None`, so
   it never suggests or rewrites note links, and it never writes: dropped pictures are refused with
   a toast, since copying them would mean writing beside the file.
 * **Writing only the file.** `OutsideDoc::save` writes through `storage::temp_file_in` beside the
@@ -376,22 +378,28 @@ this route, and a `..` or a symlink can't make a note look like an outside file 
   link or file put in its place meanwhile is never written. It reads what the file held first and
   writes it back if the write fails part way;
   only if that fails too is the error `PartlyWritten` (`SaveError::Unfinished`): the doc is
-  `unfinished` (dirty even after an undo), keeps the metadata of what was `left`, and clears any
-  conflict. Its text is never offered as another app's version, and the next save finishes it, but
-  only while the file is still what the stopped save left: one written since is another app's
-  version (a conflict). The stamp kept after a save is the written file's own metadata, never a
+  `unfinished` (dirty even after an undo), keeps the `Version` of what was `left`, read from the
+  handle it wrote through (never a second look at the path), and clears any conflict. Its text is
+  never offered as another app's version, and the next save finishes it, but only while the file
+  is still what the stopped save left: one written since is another app's version (a conflict).
+  When even the handle can't say what it left, nothing is assumed: the doc waits for Keep mine or
+  Use theirs (`must_choose`). The stamp kept after a save is the written file's own metadata, never a
   second look at the path. Text over `MAX_EDIT_BYTES`, or with a NUL in its first 8 KB, isn't saved
   (`SaveError::Refused`, `refused`): written, the file couldn't be opened again. A failed save is
   kept in `failed` for the indicator until one works. It never makes a folder. `save` passes the
-  metadata of what it read, and `write_over` refuses (`ChangedMeanwhile`, which becomes a
+  `Version` of what it read, and `write_over` refuses (`ChangedMeanwhile`, which becomes a
   conflict) when the file changed since (same file, size, modification time and, on Unix, change
   time, which a sync tool that puts the old time back can't keep), checking again just before the
-  rename. A write
+  rename. A `Version` is the metadata plus, on Windows, the volume serial number and file index
+  from the handle (`file_info`), so a file put in its place there with the same size and times
+  isn't taken for it. A write
   by another app in the instant between that last check and the rename is still replaced: no
   system offers a rename that replaces only an unchanged file. A file deleted while open is made again only if
   its folder is still there, on the same device (`folder_there`, `dir_dev`: an empty mount point
   left by a removed drive isn't), with `rename_no_replace` (`MoveFileExW` without replacing on
-  Windows) and its old permissions, and the doc says so.
+  Windows) and its old permissions, and the doc says so. One with an access list of its own
+  (`own_access`, `has_access_list`: macOS and Linux) isn't made again, since a new file wouldn't
+  get that list; the page offers Copy into notes instead (`saves_again`).
 * **Never writing what can't be written.** A read-only file (permissions, macOS locked flags or
   `access(W_OK)`) or one that isn't UTF-8 opens `locked` (`lock_for`; `Encoding` first, since it
   stays when the file is made writable): the editor is read-only, edits are put back with
@@ -413,7 +421,8 @@ this route, and a `..` or a symlink can't make a note look like an outside file 
   wait for the user (`OutsideDoc::held`). Copy into notes saves first where it can; where it
   can't, the note keeps the edits. It refuses text a note can't hold (too large, or a NUL in its
   first 8 KB) and keeps the document open, with its edits still waiting to be saved, unless the
-  note opened.
+  note opened: what the copy set aside (`set_aside`, an `Aside`: saved state, a stopped save, a
+  failed one) is put back with `restore`.
 * **Recent list.** `Settings/recent-files.json` (`Storage::recent_files_path`) keeps up to
   `RECENT_MAX` absolute paths, read the first time the home page shows. Only paths: no text. A
   path that isn't valid Unicode is left out (`listable`), so it never stops the list saving.
@@ -507,6 +516,9 @@ frame, which starts what was asked and takes in results. Nothing touches the net
   step leaves the installed copy alone and removes the staging folder, except when the previous
   version couldn't be put back: that folder loses its marker, is kept, and the message names it
   (if removing the marker fails, the sweep still skips it while its program is missing).
+* **Quitting with typing queued:** `guard_close` cancels the close while `editor::queued` goes
+  down (`close_wait`), then closes; if it stops going down for `CLOSE_WAIT_FRAMES`, it asks
+  before quitting without that typing.
 * **Restart:** `Event::Installed` sends `ViewportCommand::Close`, so `guard_close` saves as for
   any quit (a failed save keeps the window, and the page offers Restart now). After
   `run_native` returns (the shell's `on_exit` has freed the folder and its lock), `main` calls `restart_if_installed` (via
@@ -823,7 +835,9 @@ decoding, textures) and `view` (layout and drawing in the editor and reading vie
   note page is drawn and once `editor::settled`, so text typed just before the key is in the
   note that is saved and left (input queued behind commands is written a command a frame and
   waited for while it goes down; if it stops, Notes stays and says so rather than drop it. An
-  input method composition is waited for a few frames). Going saves the open note
+  input method composition is waited for a few frames). While input is queued, both editors keep
+  the focus through a click on something that takes no typing (`editor::keep_focus`), so a click
+  on a sidebar row doesn't drop it. Going saves the open note
   first (and names it) and stays if it can't be saved; a note that can't be opened is passed over.
 * `Action::GoBack`/`GoForward` are only taken while Notes is showing, so Alt+Left keeps its usual
   meaning elsewhere.

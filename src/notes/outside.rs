@@ -194,10 +194,15 @@ const _: () = assert!(MAX_EDIT_BYTES == 2 * 1024 * 1024, "TOO_LARGE names the li
 /// refuse the file), and what to do.
 pub const HAS_NUL: &str = "it has a NUL character in its first 8 KB, so it wouldn\u{2019}t open as text again. Remove it to save it";
 
+/// Why a deleted file that had an access list of its own isn't saved again.
+const OWN_ACCESS: &str = "it had an access list of its own, which a new file wouldn\u{2019}t get, so it isn\u{2019}t saved again. Copy your text into your notes to keep it";
+
 /// Writing into a file itself failed part way, and what it held couldn't be
-/// written back: it may hold some of each version.
+/// written back: it may hold some of each version. With the file as that
+/// write left it, seen through the handle it wrote with (`None` if even
+/// that couldn't be told).
 #[derive(Debug)]
-struct PartlyWritten(io::Error);
+struct PartlyWritten(io::Error, Option<Version>);
 
 impl std::fmt::Display for PartlyWritten {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -209,6 +214,11 @@ impl std::error::Error for PartlyWritten {}
 
 fn partly_written(e: &io::Error) -> bool {
     e.get_ref().is_some_and(|inner| inner.is::<PartlyWritten>())
+}
+
+/// The file as a write that stopped part way left it ([`PartlyWritten`]).
+fn partly_left(e: &io::Error) -> Option<Version> {
+    e.get_ref()?.downcast_ref::<PartlyWritten>()?.1.clone()
 }
 
 /// Another app wrote the file while it was being saved (between the look
@@ -228,17 +238,83 @@ fn changed_meanwhile(e: &io::Error) -> bool {
     e.get_ref().is_some_and(|inner| inner.is::<ChangedMeanwhile>())
 }
 
+/// A file as one look at it found it: its metadata and, on Windows, its
+/// volume and file IDs, which tell it from another file put in its place
+/// (Windows metadata doesn't carry them; on Unix the device and inode in
+/// the metadata do).
+#[derive(Debug, Clone)]
+pub struct Version {
+    meta: fs::Metadata,
+    #[cfg(windows)]
+    id: Option<(u32, u64)>,
+}
+
+impl std::ops::Deref for Version {
+    type Target = fs::Metadata;
+
+    fn deref(&self) -> &fs::Metadata {
+        &self.meta
+    }
+}
+
+impl Version {
+    /// The file `file` is open on.
+    fn of_file(file: &File) -> io::Result<Version> {
+        Ok(Version {
+            meta: file.metadata()?,
+            #[cfg(windows)]
+            id: file_info(file).map(|i| (i.dwVolumeSerialNumber, u64::from(i.nFileIndexHigh) << 32 | u64::from(i.nFileIndexLow))),
+        })
+    }
+
+    /// The file at `path` now, links followed.
+    fn of_path(path: &Path) -> io::Result<Version> {
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_BACKUP_SEMANTICS;
+            // As `fs::metadata` opens it: no access to what it holds.
+            match OpenOptions::new().access_mode(0).custom_flags(FILE_FLAG_BACKUP_SEMANTICS).open(path) {
+                Ok(file) => Version::of_file(&file),
+                Err(_) => Ok(Version { meta: fs::metadata(path)?, id: None }),
+            }
+        }
+        #[cfg(not(windows))]
+        {
+            Ok(Version { meta: fs::metadata(path)? })
+        }
+    }
+}
+
+/// What Windows says about the file `file` is open on: its IDs and links.
+#[cfg(windows)]
+fn file_info(file: &File) -> Option<windows_sys::Win32::Storage::FileSystem::BY_HANDLE_FILE_INFORMATION> {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::{GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION};
+    // SAFETY: all-zero bytes are a valid value of this plain struct.
+    let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
+    // SAFETY: the handle is open for the duration of the call and `info` is
+    // valid for writes.
+    (unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) } != 0).then_some(info)
+}
+
 /// Fails with [`ChangedMeanwhile`] unless the file `now` describes is the
 /// one `seen` described: the same file, size and time, and on Unix the
 /// same change time (a sync tool can write a file and put its modification
-/// time back; the change time it can't).
-fn unchanged_since(now: &fs::Metadata, seen: &fs::Metadata) -> io::Result<()> {
+/// time back; the change time it can't). On Windows the same file is the
+/// same volume and file ID, where both looks could tell them.
+fn unchanged_since(now: &Version, seen: &Version) -> io::Result<()> {
     #[cfg(unix)]
     let same_file = {
         use std::os::unix::fs::MetadataExt;
         now.dev() == seen.dev() && now.ino() == seen.ino() && (now.ctime(), now.ctime_nsec()) == (seen.ctime(), seen.ctime_nsec())
     };
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    let same_file = match (now.id, seen.id) {
+        (Some(a), Some(b)) => a == b,
+        _ => true,
+    };
+    #[cfg(not(any(unix, windows)))]
     let same_file = true;
     if same_file && stamp(now) == stamp(seen) { Ok(()) } else { Err(io::Error::other(ChangedMeanwhile)) }
 }
@@ -299,7 +375,7 @@ pub struct OutsideDoc {
     pub unfinished: bool,
     /// The file as the stopped save left it: a save finishes it only while
     /// it is still that (another app may have written it since).
-    left: Option<fs::Metadata>,
+    left: Option<Version>,
     /// Why the last save failed (an error from the system), until one
     /// works.
     failed: Option<String>,
@@ -313,6 +389,20 @@ pub struct OutsideDoc {
     /// The file's permissions as last seen, for a file saved again after
     /// it was deleted.
     permissions: Option<fs::Permissions>,
+    /// At the last look the file had an access list of its own (macOS,
+    /// Linux): a new file wouldn't get it, so once deleted it isn't saved
+    /// again on its own.
+    own_access: bool,
+}
+
+/// What [`OutsideDoc::set_aside`] changed, for [`OutsideDoc::restore`]
+/// when the text wasn't kept elsewhere after all.
+pub struct Aside {
+    saved_hash: u64,
+    last_edit: Option<std::time::Instant>,
+    unfinished: bool,
+    left: Option<Version>,
+    failed: Option<String>,
 }
 
 impl OutsideDoc {
@@ -333,6 +423,7 @@ impl OutsideDoc {
         let locked = lock_for(&path, &meta, utf8);
         let dir = path.parent().map(Path::to_path_buf).unwrap_or_default();
         let dir_dev = device(&dir);
+        let own_access = has_access_list(&path);
         let folder = shown_folder(&path, home().as_deref());
         let pristine = locked.is_some().then(|| text.clone());
         Ok(Self {
@@ -353,6 +444,7 @@ impl OutsideDoc {
             dir_dev,
             stamp: Some(stamp(&meta)),
             permissions: Some(meta.permissions()),
+            own_access,
         })
     }
 
@@ -380,6 +472,12 @@ impl OutsideDoc {
         } else {
             self.failed.as_ref().map(|e| format!("Not saved: {e}"))
         }
+    }
+
+    /// Whether a deleted file is saved again: not when it had an access list
+    /// of its own, which a new file wouldn't get.
+    pub fn saves_again(&self) -> bool {
+        !self.own_access
     }
 
     /// Whether its folder is there, on the device it was on: a folder left
@@ -472,18 +570,39 @@ impl OutsideDoc {
     /// while the file is still that. If another app wrote it since, that is
     /// its version: the user chooses, as for any other.
     fn finish(&mut self) -> Result<Saved, SaveError> {
-        match fs::metadata(&self.path) {
+        match Version::of_path(&self.path) {
             Err(e) if e.kind() == io::ErrorKind::NotFound => self.write(true, None),
             Err(e) => Err(e.into()),
-            Ok(now) if self.left.as_ref().is_some_and(|left| unchanged_since(&now, left).is_err()) => {
-                self.unfinished = false;
-                self.left = None;
-                let disk = read_file(&self.path).ok().and_then(|(bytes, _)| bytes);
-                self.conflict = Some(disk.as_deref().map_or(0, text_hash));
-                Err(SaveError::Changed)
-            }
-            Ok(now) => self.write(false, Some(&now)),
+            Ok(now) => match self.left.as_ref() {
+                Some(left) if unchanged_since(&now, left).is_ok() => self.write(false, Some(&now)),
+                Some(_) => {
+                    self.take_as_theirs();
+                    Err(SaveError::Changed)
+                }
+                None => {
+                    self.must_choose();
+                    Err(SaveError::Changed)
+                }
+            },
         }
+    }
+
+    /// What the file holds is another app's version from here on: the
+    /// user chooses, as for any other.
+    fn take_as_theirs(&mut self) {
+        self.unfinished = false;
+        self.left = None;
+        let disk = read_file(&self.path).ok().and_then(|(bytes, _)| bytes);
+        self.conflict = Some(disk.as_deref().map_or(0, text_hash));
+    }
+
+    /// What a stopped save left can't be told from another app's version
+    /// (the file couldn't be looked at through the handle it was written
+    /// with): nothing is written over it until the user chooses, and the
+    /// text counts as unsaved whatever it is, so it is kept until then.
+    fn must_choose(&mut self) {
+        self.note.saved_hash = !hash_str(&self.note.text);
+        self.take_as_theirs();
     }
 
     /// [`SaveError::Refused`] (and noted) when the text can't be saved as it
@@ -511,13 +630,27 @@ impl OutsideDoc {
 
     /// Keep the text open but stop asking to save it here: it was kept
     /// somewhere else (copied into a note), or the user chose to drop it.
-    pub fn set_aside(&mut self) {
+    pub fn set_aside(&mut self) -> Aside {
+        let aside = Aside {
+            saved_hash: self.note.saved_hash,
+            last_edit: self.note.last_edit.take(),
+            // A save that stopped part way is left as it is, by choice.
+            unfinished: std::mem::take(&mut self.unfinished),
+            left: self.left.take(),
+            failed: self.failed.take(),
+        };
         self.note.saved_hash = hash_str(&self.note.text);
-        self.note.last_edit = None;
-        // A save that stopped part way is left as it is, by choice.
-        self.unfinished = false;
-        self.left = None;
-        self.failed = None;
+        aside
+    }
+
+    /// Undo [`Self::set_aside`]: the text is unsaved again, and a stopped
+    /// save is finished (or not) as before.
+    pub fn restore(&mut self, aside: Aside) {
+        self.note.saved_hash = aside.saved_hash;
+        self.note.last_edit = aside.last_edit;
+        self.unfinished = aside.unfinished;
+        self.left = aside.left;
+        self.failed = aside.failed;
     }
 
     /// Save this version over whatever the file holds now.
@@ -616,7 +749,7 @@ impl OutsideDoc {
             return Disk::Elsewhere(first);
         }
         self.elsewhere = false;
-        let meta = match fs::metadata(&self.path) {
+        let meta = match Version::of_path(&self.path) {
             Ok(meta) => meta,
             Err(e) if e.kind() == io::ErrorKind::NotFound => {
                 let first = !self.missing;
@@ -629,17 +762,24 @@ impl OutsideDoc {
         self.missing = false;
         // Kept for saving the file again if it is deleted.
         self.permissions = Some(meta.permissions());
+        self.own_access = has_access_list(&self.path);
         self.refresh_lock(&meta);
         let mut read = read;
         if self.unfinished {
-            if self.left.as_ref().is_none_or(|left| unchanged_since(&meta, left).is_ok()) {
+            match self.left.as_ref() {
                 // As the save that stopped left it: the next save finishes it.
-                return Disk::Same;
+                Some(left) if unchanged_since(&meta, left).is_ok() => return Disk::Same,
+                // Another app wrote it since: from here on it is that app's.
+                Some(_) => {
+                    self.unfinished = false;
+                    self.left = None;
+                    read = true;
+                }
+                None => {
+                    self.must_choose();
+                    return Disk::Changed(true);
+                }
             }
-            // Another app wrote it since: from here on it is that app's.
-            self.unfinished = false;
-            self.left = None;
-            read = true;
         }
         if !read && self.stamp == Some(stamp(&meta)) {
             return Disk::Same;
@@ -670,9 +810,12 @@ impl OutsideDoc {
 
     /// Write the text: over the file, which must still be the one `seen`
     /// describes (when given), or as a new file when it is `gone`.
-    fn write(&mut self, gone: bool, seen: Option<&fs::Metadata>) -> Result<Saved, SaveError> {
+    fn write(&mut self, gone: bool, seen: Option<&Version>) -> Result<Saved, SaveError> {
         if gone && !self.folder_there() {
             return Err(io::Error::new(io::ErrorKind::NotFound, "its folder isn\u{2019}t there").into());
+        }
+        if gone && !self.saves_again() {
+            return Err(io::Error::new(io::ErrorKind::PermissionDenied, OWN_ACCESS).into());
         }
         let written = if gone {
             create_file(&self.path, self.note.text.as_bytes(), self.permissions.as_ref())
@@ -689,9 +832,16 @@ impl OutsideDoc {
                     self.conflict = Some(now.as_deref().map_or(0, text_hash));
                 } else if partly_written(&e) {
                     // This text, partly written: not another app's version.
-                    self.unfinished = true;
-                    self.left = fs::metadata(&self.path).ok();
-                    self.conflict = None;
+                    // Only the file as that write left it (seen through the
+                    // handle it wrote with) is finished later.
+                    match partly_left(&e) {
+                        Some(left) => {
+                            self.unfinished = true;
+                            self.left = Some(left);
+                            self.conflict = None;
+                        }
+                        None => self.must_choose(),
+                    }
                 }
                 return Err(e.into());
             }
@@ -711,11 +861,38 @@ impl OutsideDoc {
 /// The file as another app left it, read by [`OutsideDoc::theirs`].
 pub struct Theirs {
     bytes: Vec<u8>,
-    meta: fs::Metadata,
+    meta: Version,
 }
 
 fn stamp(meta: &fs::Metadata) -> (u64, Option<SystemTime>) {
     (meta.len(), meta.modified().ok())
+}
+
+/// Whether the file at `path` has an access list of its own, beyond its
+/// permissions: one a new file made in its place wouldn't get.
+#[cfg(target_os = "linux")]
+fn has_access_list(path: &Path) -> bool {
+    use std::os::unix::ffi::OsStrExt;
+    let Ok(p) = std::ffi::CString::new(path.as_os_str().as_bytes()) else { return false };
+    // SAFETY: both strings are NUL-terminated and outlive the call; a null
+    // buffer of size 0 asks only for the value's size.
+    unsafe { libc::getxattr(p.as_ptr(), c"system.posix_acl_access".as_ptr(), std::ptr::null_mut(), 0) >= 0 }
+}
+
+#[cfg(target_os = "macos")]
+fn has_access_list(path: &Path) -> bool {
+    use std::os::unix::ffi::OsStrExt;
+    let Ok(p) = std::ffi::CString::new(path.as_os_str().as_bytes()) else { return false };
+    // SAFETY: `p` is NUL-terminated and outlives the call. With
+    // COPYFILE_CHECK nothing is copied: it answers which of the asked-for
+    // parts the file has, so no destination or state is needed.
+    let has = unsafe { libc::copyfile(p.as_ptr(), std::ptr::null(), std::ptr::null_mut(), libc::COPYFILE_CHECK | libc::COPYFILE_ACL) };
+    has > 0 && has as libc::copyfile_flags_t & libc::COPYFILE_ACL != 0
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+fn has_access_list(_: &Path) -> bool {
+    false
 }
 
 /// The device the folder at `dir` is on (Unix).
@@ -768,7 +945,7 @@ fn decode(bytes: Vec<u8>) -> (String, bool) {
 
 /// Read a regular file of at most [`MAX_EDIT_BYTES`]: `None` for a larger
 /// one. A FIFO or device in its place is refused without blocking.
-fn read_file(path: &Path) -> io::Result<(Option<Vec<u8>>, fs::Metadata)> {
+fn read_file(path: &Path) -> io::Result<(Option<Vec<u8>>, Version)> {
     let mut options = OpenOptions::new();
     options.read(true);
     #[cfg(any(target_os = "macos", target_os = "linux"))]
@@ -777,7 +954,7 @@ fn read_file(path: &Path) -> io::Result<(Option<Vec<u8>>, fs::Metadata)> {
         options.custom_flags(libc::O_NONBLOCK);
     }
     let file = options.open(path)?;
-    let meta = file.metadata()?;
+    let meta = Version::of_file(&file)?;
     if !meta.is_file() {
         return Err(io::Error::new(io::ErrorKind::InvalidInput, "it isn\u{2019}t a file"));
     }
@@ -836,16 +1013,8 @@ fn replace_keeps_identity(path: &Path, meta: &fs::Metadata) -> bool {
     }
     #[cfg(windows)]
     {
-        use std::os::windows::io::AsRawHandle;
-        use windows_sys::Win32::Storage::FileSystem::{GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION};
         let _ = meta;
-        let Ok(file) = File::open(path) else { return false };
-        // SAFETY: all-zero bytes are a valid value of this plain struct.
-        let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
-        // SAFETY: the handle is open for the duration of the call and `info`
-        // is valid for writes.
-        let ok = unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) } != 0;
-        ok && info.nNumberOfLinks == 1
+        File::open(path).ok().and_then(|file| file_info(&file)).is_some_and(|info| info.nNumberOfLinks == 1)
     }
     #[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
     {
@@ -870,8 +1039,8 @@ fn replace_keeps_identity(path: &Path, meta: &fs::Metadata) -> bool {
 /// a rename that replaces only an unchanged file, so a write by another
 /// app in the instant between that last check and the rename is still
 /// replaced.
-pub fn write_over(path: &Path, bytes: &[u8], seen: Option<&fs::Metadata>) -> io::Result<fs::Metadata> {
-    let meta = fs::metadata(path)?;
+pub fn write_over(path: &Path, bytes: &[u8], seen: Option<&Version>) -> io::Result<fs::Metadata> {
+    let meta = Version::of_path(path)?;
     if !meta.is_file() {
         return Err(io::Error::new(io::ErrorKind::InvalidInput, "it isn\u{2019}t a file"));
     }
@@ -903,7 +1072,7 @@ pub fn write_over(path: &Path, bytes: &[u8], seen: Option<&fs::Metadata>) -> io:
 /// part way (a full disk, a size limit), that is written back, so the file
 /// is as it was. Only if even that fails is the error [`PartlyWritten`]:
 /// the file may hold some of each version.
-fn write_in_place(path: &Path, bytes: &[u8], meta: &fs::Metadata) -> io::Result<fs::Metadata> {
+fn write_in_place(path: &Path, bytes: &[u8], meta: &Version) -> io::Result<fs::Metadata> {
     let mut options = OpenOptions::new();
     options.read(true).write(true);
     // A link put in the file's place since the check isn't followed.
@@ -914,7 +1083,7 @@ fn write_in_place(path: &Path, bytes: &[u8], meta: &fs::Metadata) -> io::Result<
     }
     let file = options.open(path)?;
     // The file opened is the one checked, not another put in its place.
-    unchanged_since(&file.metadata()?, meta)?;
+    unchanged_since(&Version::of_file(&file)?, meta)?;
     write_into(&file, bytes, put)
 }
 
@@ -926,7 +1095,10 @@ fn write_into(file: &File, bytes: &[u8], put: impl Fn(&File, &[u8]) -> io::Resul
     match put(file, bytes) {
         Ok(()) => file.metadata(),
         Err(e) if kept && put(file, &held).is_ok() => Err(e),
-        Err(e) => Err(io::Error::new(e.kind(), PartlyWritten(e))),
+        Err(e) => {
+            let left = Version::of_file(file).ok();
+            Err(io::Error::new(e.kind(), PartlyWritten(e, left)))
+        }
     }
 }
 
@@ -944,7 +1116,7 @@ fn put(mut file: &File, bytes: &[u8]) -> io::Result<()> {
 /// temporary file at `tmp`, after writing `bytes` to it, and return its
 /// metadata. `Ok(None)` when the file's attributes can't be given to the
 /// new one: nothing changed and the temporary file is gone.
-fn replace(path: &Path, meta: &fs::Metadata, tmp: &Path, mut file: File, bytes: &[u8]) -> io::Result<Option<fs::Metadata>> {
+fn replace(path: &Path, meta: &Version, tmp: &Path, mut file: File, bytes: &[u8]) -> io::Result<Option<fs::Metadata>> {
     let result = (|| {
         file.write_all(bytes)?;
         file.set_permissions(meta.permissions())?;
@@ -967,7 +1139,7 @@ fn replace(path: &Path, meta: &fs::Metadata, tmp: &Path, mut file: File, bytes: 
         file.sync_all()?;
         let written = file.metadata()?;
         drop(file);
-        unchanged_since(&fs::metadata(path)?, meta)?;
+        unchanged_since(&Version::of_path(path)?, meta)?;
         fs::rename(tmp, path)?;
         Ok(Some(written))
     })();

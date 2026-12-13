@@ -6,12 +6,53 @@ use std::path::{Path, PathBuf};
 
 use super::*;
 
-/// A scratch folder in the system's temporary folder, links resolved.
-fn tmp(tag: &str) -> PathBuf {
+/// A scratch folder in the system's temporary folder, links resolved. It is
+/// removed when the test ends, also when the test fails part way.
+fn tmp(tag: &str) -> Scratch {
     let p = std::env::temp_dir().join(format!("magnetite-outside-{tag}-{}", std::process::id()));
     let _ = fs::remove_dir_all(&p);
     fs::create_dir_all(&p).unwrap();
-    fs::canonicalize(&p).unwrap()
+    Scratch(fs::canonicalize(&p).unwrap())
+}
+
+struct Scratch(PathBuf);
+
+impl std::ops::Deref for Scratch {
+    type Target = Path;
+    fn deref(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl AsRef<Path> for Scratch {
+    fn as_ref(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        if fs::remove_dir_all(&self.0).is_ok() {
+            return;
+        }
+        // A folder a test made read-only is opened up again first.
+        #[cfg(unix)]
+        open_up(&self.0);
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+/// Lets the owner change `dir` and every folder in it (links aren't
+/// followed).
+#[cfg(unix)]
+fn open_up(dir: &Path) {
+    use std::os::unix::fs::PermissionsExt;
+    let _ = fs::set_permissions(dir, fs::Permissions::from_mode(0o700));
+    for entry in fs::read_dir(dir).into_iter().flatten().flatten() {
+        if entry.file_type().is_ok_and(|t| t.is_dir()) {
+            open_up(&entry.path());
+        }
+    }
 }
 
 /// The names in `dir`, sorted.
@@ -59,7 +100,6 @@ fn files_in_the_notes_database_open_as_notes_and_magnetite_files_are_refused() {
     assert!(place(&data.join("Tasks/tasks.json"), &data, &notes).unwrap_err().contains("Magnetite\u{2019}s own files"));
     assert_eq!(place(&base.join("Report.md"), &data, &notes), Ok(Place::Outside(base.join("Report.md"))));
     assert!(place(&base.join("Gone.md"), &data, &notes).unwrap_err().contains("isn\u{2019}t there anymore"));
-    fs::remove_dir_all(base).unwrap();
 }
 
 #[cfg(unix)]
@@ -85,7 +125,6 @@ fn a_link_is_followed_to_the_file_it_names() {
     assert_eq!(doc.save().unwrap(), Saved::Written);
     assert_eq!(fs::read_to_string(base.join("Elsewhere.md")).unwrap(), "elsewhere and more");
     assert!(fs::symlink_metadata(base.join("To elsewhere.md")).unwrap().file_type().is_symlink());
-    fs::remove_dir_all(base).unwrap();
 }
 
 #[test]
@@ -108,7 +147,6 @@ fn saving_writes_the_file_and_nothing_beside_it() {
     let before = fs::metadata(dir.join("Report.md")).unwrap().modified().unwrap();
     assert_eq!(doc.save().unwrap(), Saved::Nothing);
     assert_eq!(fs::metadata(dir.join("Report.md")).unwrap().modified().unwrap(), before);
-    fs::remove_dir_all(dir).unwrap();
 }
 
 #[test]
@@ -141,7 +179,6 @@ fn an_edit_from_another_app_is_never_overwritten_without_asking() {
     assert!(!doc.is_dirty());
     assert_eq!(doc.conflict, None);
     assert_eq!(fs::read_to_string(&file).unwrap(), "theirs again");
-    fs::remove_dir_all(dir).unwrap();
 }
 
 #[test]
@@ -169,7 +206,6 @@ fn looking_at_the_disk_reloads_only_text_without_unsaved_edits() {
     assert_eq!(doc.conflict, None);
     assert_eq!(doc.save().unwrap(), Saved::Written);
     assert_eq!(fs::read_to_string(&file).unwrap(), "print(2)\nprint(3)\n");
-    fs::remove_dir_all(dir).unwrap();
 }
 
 #[test]
@@ -206,7 +242,6 @@ fn a_deleted_file_is_saved_again_but_a_missing_folder_is_never_made() {
     fs::create_dir_all(&dir).unwrap();
     assert_eq!(doc.save().unwrap(), Saved::Recreated);
     assert_eq!(fs::read_to_string(&file).unwrap(), "draft 2 3");
-    fs::remove_dir_all(base).unwrap();
 }
 
 #[test]
@@ -223,7 +258,6 @@ fn a_file_saved_again_does_not_replace_one_that_took_its_name() {
     assert!(matches!(doc.save(), Err(SaveError::Changed)));
     assert_eq!(fs::read_to_string(&file).unwrap(), "someone else's");
     assert_eq!(names(&dir), ["Notes.txt"]);
-    fs::remove_dir_all(dir).unwrap();
 }
 
 #[cfg(unix)]
@@ -251,7 +285,6 @@ fn saving_keeps_the_files_permissions() {
     assert_eq!(doc.save().unwrap(), Saved::Recreated);
     assert_eq!(fs::metadata(&file).unwrap().permissions().mode() & 0o777, 0o640);
     assert_eq!(fs::read_to_string(&file).unwrap(), "secret!!!");
-    fs::remove_dir_all(dir).unwrap();
 }
 
 #[cfg(unix)]
@@ -272,7 +305,6 @@ fn a_file_with_another_hard_link_is_written_in_place() {
     doc.save().unwrap();
     assert_eq!(fs::read_to_string(dir.join("b.txt")).unwrap(), "1");
     assert_eq!(names(&dir), ["a.txt", "b.txt"]);
-    fs::remove_dir_all(dir).unwrap();
 }
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
@@ -296,7 +328,6 @@ fn read_only_files_open_but_are_never_written() {
     assert_eq!(write_over(&file, b"x", None).unwrap_err().kind(), io::ErrorKind::PermissionDenied);
     assert_eq!(fs::read_to_string(&file).unwrap(), "fixed");
     fs::set_permissions(&file, fs::Permissions::from_mode(0o644)).unwrap();
-    fs::remove_dir_all(dir).unwrap();
 }
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
@@ -319,7 +350,6 @@ fn a_file_in_a_folder_that_takes_no_new_files_is_written_in_place() {
     assert_eq!(saved.unwrap(), Saved::Written);
     assert_eq!(fs::read_to_string(&file).unwrap(), "before after");
     assert_eq!(names(&dir), ["shared.txt"]);
-    fs::remove_dir_all(dir).unwrap();
 }
 
 #[test]
@@ -333,7 +363,6 @@ fn text_that_isnt_utf8_opens_read_only() {
     edit(&mut doc, "!");
     assert!(matches!(doc.save(), Err(SaveError::Locked(Locked::Encoding))));
     assert_eq!(fs::read(&file).unwrap(), b"caf\xe9");
-    fs::remove_dir_all(dir).unwrap();
 }
 
 #[test]
@@ -347,7 +376,6 @@ fn files_that_cant_be_edited_are_refused_with_a_reason() {
     assert!(OutsideDoc::open(dir.join("huge.txt")).unwrap_err().contains("too large to edit here"));
     assert!(OutsideDoc::open(dir.join("folder.md")).is_err());
     assert!(OutsideDoc::open(dir.join("none.md")).unwrap_err().contains("isn\u{2019}t there anymore"));
-    fs::remove_dir_all(dir).unwrap();
 }
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
@@ -359,7 +387,6 @@ fn a_fifo_is_refused_without_waiting_for_a_writer() {
     // SAFETY: a valid NUL-terminated path.
     assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o600) }, 0);
     assert!(OutsideDoc::open(fifo).is_err());
-    fs::remove_dir_all(dir).unwrap();
 }
 
 #[test]
@@ -374,7 +401,6 @@ fn a_file_without_a_known_extension_is_edited_as_plain_text() {
     let doc = open(&dir.join("notes.cfgx"));
     assert_eq!(doc.format(), Format::Text);
     assert_eq!(doc.label(), "notes.cfgx");
-    fs::remove_dir_all(dir).unwrap();
 }
 
 #[test]
@@ -399,7 +425,6 @@ fn the_recent_list_keeps_the_latest_once_each() {
     fs::write(&list, "not json").unwrap();
     assert!(load_recent(&list).is_empty());
     assert!(load_recent(&dir.join("missing.json")).is_empty());
-    fs::remove_dir_all(dir).unwrap();
 }
 
 #[test]
@@ -453,7 +478,6 @@ fn a_file_made_writable_or_read_only_elsewhere_is_followed() {
     old.check_disk(true);
     assert_eq!(old.locked, Some(Locked::Encoding));
     fs::set_permissions(&file, fs::Permissions::from_mode(0o644)).unwrap();
-    fs::remove_dir_all(dir).unwrap();
 }
 
 /// The file, or a folder on its way, replaced with a link to another place
@@ -505,7 +529,6 @@ fn a_path_that_now_leads_elsewhere_is_neither_read_nor_written() {
     assert!(!doc.elsewhere);
     assert_eq!(doc.save().unwrap(), Saved::Recreated);
     assert_eq!(fs::read_to_string(&file).unwrap(), "plan edited");
-    fs::remove_dir_all(base).unwrap();
 }
 
 #[test]
@@ -527,7 +550,6 @@ fn the_other_version_is_read_before_anything_changes() {
     doc.take_theirs(theirs);
     assert_eq!(doc.note.text, "theirs, back");
     assert!(doc.conflict.is_none() && !doc.is_dirty());
-    fs::remove_dir_all(dir).unwrap();
 }
 
 #[test]
@@ -535,7 +557,7 @@ fn a_file_changed_after_it_was_read_is_not_written_over() {
     let dir = tmp("meanwhile");
     let file = dir.join("Plan.txt");
     fs::write(&file, "first").unwrap();
-    let seen = fs::metadata(&file).unwrap();
+    let seen = Version::of_path(&file).unwrap();
     fs::write(&file, "another app's longer text").unwrap();
     let e = write_over(&file, b"mine", Some(&seen)).unwrap_err();
     assert!(changed_meanwhile(&e));
@@ -543,10 +565,9 @@ fn a_file_changed_after_it_was_read_is_not_written_over() {
     assert_eq!(fs::read_to_string(&file).unwrap(), "another app's longer text");
     assert_eq!(names(&dir), ["Plan.txt"]);
     // Unchanged since it was read: written.
-    let seen = fs::metadata(&file).unwrap();
+    let seen = Version::of_path(&file).unwrap();
     write_over(&file, b"mine", Some(&seen)).unwrap();
     assert_eq!(fs::read_to_string(&file).unwrap(), "mine");
-    fs::remove_dir_all(dir).unwrap();
 }
 
 /// Set the extended attribute `name` of `path`; false where the file
@@ -593,7 +614,6 @@ fn saving_keeps_the_files_access_list_and_attributes() {
     let has_user = set_xattr(&file, "user.magnetite.test", b"tagged");
     if !has_acl && !has_user {
         eprintln!("skipped: this file system keeps no extended attributes");
-        fs::remove_dir_all(dir).unwrap();
         return;
     }
     let acl_before = get_xattr(&file, "system.posix_acl_access");
@@ -608,7 +628,6 @@ fn saving_keeps_the_files_access_list_and_attributes() {
         assert_eq!(get_xattr(&file, "user.magnetite.test").as_deref(), Some(&b"tagged"[..]));
     }
     assert_eq!(names(&dir), ["Shared.txt"]);
-    fs::remove_dir_all(dir).unwrap();
 }
 
 /// A folder whose name isn't valid Unicode: its documents open, but the
@@ -626,7 +645,6 @@ fn a_path_the_recent_list_cant_hold_never_stops_it_saving() {
     let list = dir.join("recent-files.json");
     save_recent(&list, &[odd, plain.clone()]).unwrap();
     assert_eq!(load_recent(&list), [plain]);
-    fs::remove_dir_all(dir).unwrap();
 }
 
 #[test]
@@ -645,7 +663,6 @@ fn text_that_isnt_utf8_says_so_before_read_only() {
     fs::set_permissions(&file, perms).unwrap();
     doc.check_disk(true);
     assert_eq!(doc.locked, Some(Locked::Encoding));
-    fs::remove_dir_all(dir).unwrap();
 }
 
 /// Text that reads the same but whose bytes changed encoding is another
@@ -670,7 +687,6 @@ fn text_that_reads_the_same_in_another_encoding_is_a_change() {
     assert_eq!(doc.check_disk(true), Disk::Changed(true));
     assert!(matches!(doc.save(), Err(SaveError::Changed)));
     assert_eq!(fs::read(&file).unwrap(), b"caf\xe9");
-    fs::remove_dir_all(dir).unwrap();
 }
 
 /// Saved larger than Magnetite edits, the file would no longer open here.
@@ -691,7 +707,6 @@ fn text_too_large_to_edit_is_not_saved() {
     assert_eq!(doc.save().unwrap(), Saved::Written);
     assert!(doc.refused.is_none() && doc.held().is_none());
     assert_eq!(fs::read_to_string(&file).unwrap(), "a".repeat(10));
-    fs::remove_dir_all(dir).unwrap();
 }
 
 /// Writing into the file itself fails part way: what it held is written
@@ -717,7 +732,6 @@ fn a_write_into_the_file_that_stops_part_way_is_undone_or_reported() {
     let e = write_into(&file(), b"a much longer new text", half).unwrap_err();
     assert!(partly_written(&e));
     assert!(matches!(SaveError::from(e), SaveError::Unfinished(_)));
-    fs::remove_dir_all(dir).unwrap();
 }
 
 /// After a save that stopped part way, what the file holds is this text
@@ -733,12 +747,54 @@ fn a_save_that_stopped_part_way_is_finished_not_offered_as_theirs() {
     // As a write that stopped part way leaves it.
     fs::write(&file, "first and").unwrap();
     doc.unfinished = true;
+    doc.left = Version::of_path(&file).ok();
     assert_eq!(doc.check_disk(true), Disk::Same);
     assert!(doc.conflict.is_none() && doc.is_dirty());
     assert_eq!(doc.save().unwrap(), Saved::Written);
     assert!(!doc.unfinished);
     assert_eq!(fs::read_to_string(&file).unwrap(), "first and more");
-    fs::remove_dir_all(dir).unwrap();
+}
+
+/// A stopped write records the file as it left it through the handle it
+/// wrote with, not by looking at the path again afterwards.
+#[test]
+fn a_write_that_stops_part_way_records_the_file_it_left() {
+    let dir = tmp("part-way-left");
+    let path = dir.join("Shared.txt");
+    fs::write(&path, "what it held").unwrap();
+    let file = OpenOptions::new().read(true).write(true).open(&path).unwrap();
+    let half = |f: &File, bytes: &[u8]| -> io::Result<()> {
+        put(f, &bytes[..bytes.len() / 2])?;
+        Err(io::Error::new(io::ErrorKind::StorageFull, "disk full"))
+    };
+    let e = write_into(&file, b"a much longer new text", half).unwrap_err();
+    let left = partly_left(&e).expect("seen through the handle");
+    assert!(unchanged_since(&Version::of_path(&path).unwrap(), &left).is_ok());
+}
+
+/// When what a stopped save left couldn't be told, nothing is written
+/// over the file on its own: the user chooses, and the text stays unsaved
+/// even if it is what was saved before.
+#[test]
+fn a_stopped_save_that_left_nothing_known_waits_for_a_choice() {
+    let dir = tmp("unfinished-unknown");
+    let file = dir.join("Shared.txt");
+    fs::write(&file, "first").unwrap();
+    let mut doc = open(&file);
+    fs::write(&file, "fir").unwrap();
+    doc.unfinished = true;
+    assert!(matches!(doc.save(), Err(SaveError::Changed)));
+    assert!(!doc.unfinished && doc.conflict.is_some() && doc.is_dirty());
+    assert_eq!(fs::read_to_string(&file).unwrap(), "fir");
+    // Seen by a look at the disk first, the same.
+    let mut doc = open(&file);
+    doc.unfinished = true;
+    assert_eq!(doc.check_disk(false), Disk::Changed(true));
+    assert!(doc.conflict.is_some() && doc.is_dirty());
+    assert_eq!(doc.note.text, "fir");
+    // Keep mine writes it.
+    assert_eq!(doc.keep_mine().unwrap(), Saved::Written);
+    assert!(!doc.is_dirty());
 }
 
 /// The permissions a file had at the last look are the ones it is saved
@@ -758,7 +814,6 @@ fn a_deleted_file_is_saved_again_with_its_latest_permissions() {
     edit(&mut doc, " again");
     assert_eq!(doc.save().unwrap(), Saved::Recreated);
     assert_eq!(fs::metadata(&file).unwrap().permissions().mode() & 0o777, 0o600);
-    fs::remove_dir_all(dir).unwrap();
 }
 
 /// A sync tool can write the same number of bytes and put the old
@@ -770,7 +825,7 @@ fn a_file_rewritten_with_its_old_time_put_back_is_not_written_over() {
     let dir = tmp("ctime");
     let file = dir.join("Plan.txt");
     fs::write(&file, "abcd").unwrap();
-    let seen = fs::metadata(&file).unwrap();
+    let seen = Version::of_path(&file).unwrap();
     // Change times are kept to a few milliseconds on some systems.
     std::thread::sleep(std::time::Duration::from_millis(30));
     fs::write(&file, "wxyz").unwrap();
@@ -779,7 +834,6 @@ fn a_file_rewritten_with_its_old_time_put_back_is_not_written_over() {
     let e = write_over(&file, b"mine", Some(&seen)).unwrap_err();
     assert!(changed_meanwhile(&e));
     assert_eq!(fs::read_to_string(&file).unwrap(), "wxyz");
-    fs::remove_dir_all(dir).unwrap();
 }
 
 /// After a save that stopped part way, undoing back to the saved text
@@ -793,14 +847,13 @@ fn an_undo_after_a_save_that_stopped_part_way_still_finishes_it() {
     edit(&mut doc, " and more");
     fs::write(&file, "fir").unwrap();
     doc.unfinished = true;
-    doc.left = fs::metadata(&file).ok();
+    doc.left = Version::of_path(&file).ok();
     // Undone: the text is what was saved before.
     doc.note.text.truncate("first".len());
     assert!(doc.is_dirty() && doc.held().is_some_and(|h| h.contains("stopped part way")));
     assert_eq!(doc.save().unwrap(), Saved::Written);
     assert!(!doc.unfinished && !doc.is_dirty());
     assert_eq!(fs::read_to_string(&file).unwrap(), "first");
-    fs::remove_dir_all(dir).unwrap();
 }
 
 /// A save that stopped part way is finished only over what it left: a
@@ -814,7 +867,7 @@ fn a_save_that_stopped_part_way_is_not_finished_over_another_apps_version() {
     edit(&mut doc, " and more");
     fs::write(&file, "first and").unwrap();
     doc.unfinished = true;
-    doc.left = fs::metadata(&file).ok();
+    doc.left = Version::of_path(&file).ok();
     fs::write(&file, "another app's text").unwrap();
     assert!(matches!(doc.save(), Err(SaveError::Changed)));
     assert!(!doc.unfinished && doc.conflict.is_some() && doc.is_dirty());
@@ -824,12 +877,11 @@ fn a_save_that_stopped_part_way_is_not_finished_over_another_apps_version() {
     edit(&mut doc, "!");
     fs::write(&file, "another app's").unwrap();
     doc.unfinished = true;
-    doc.left = fs::metadata(&file).ok();
+    doc.left = Version::of_path(&file).ok();
     assert_eq!(doc.check_disk(false), Disk::Same);
     fs::write(&file, "a third version").unwrap();
     assert_eq!(doc.check_disk(false), Disk::Changed(true));
     assert!(!doc.unfinished);
-    fs::remove_dir_all(dir).unwrap();
 }
 
 /// Text with a NUL near its start would no longer open as text: it isn't
@@ -849,7 +901,6 @@ fn text_with_a_nul_character_is_not_saved() {
     assert_eq!(doc.save().unwrap(), Saved::Written);
     assert!(doc.refused.is_none());
     assert_eq!(fs::read_to_string(&file).unwrap(), "text ok");
-    fs::remove_dir_all(dir).unwrap();
 }
 
 /// A deleted file is saved again only into the folder it was in: an empty
@@ -871,7 +922,6 @@ fn a_deleted_file_is_not_saved_into_a_folder_on_another_device() {
     assert!(matches!(doc.save(), Err(SaveError::Io(_))));
     assert!(doc.held().is_some_and(|h| h.contains("folder")), "{:?}", doc.held());
     assert!(names(&dir).is_empty());
-    fs::remove_dir_all(dir).unwrap();
 }
 
 /// A folder that gives new files an access list: the saved file keeps the
@@ -894,7 +944,6 @@ fn saving_adds_no_access_list_the_file_did_not_have() {
     }
     if !set_xattr(&dir, "system.posix_acl_default", &acl) {
         eprintln!("skipped: this file system keeps no access lists");
-        fs::remove_dir_all(dir).unwrap();
         return;
     }
     // A new file there does get one.
@@ -909,7 +958,6 @@ fn saving_adds_no_access_list_the_file_did_not_have() {
     assert_eq!(get_xattr(&file, "system.posix_acl_access"), None);
     assert_eq!(fs::metadata(&file).unwrap().permissions().mode() & 0o777, 0o600);
     assert_eq!(names(&dir), ["Private.txt"]);
-    fs::remove_dir_all(dir).unwrap();
 }
 
 /// A link or another file put in the file's place after the last check
@@ -923,7 +971,7 @@ fn an_in_place_write_never_reaches_a_file_put_in_its_place() {
     let other = dir.join("other.txt");
     fs::write(&file, "one").unwrap();
     fs::write(&other, "keep").unwrap();
-    let meta = fs::metadata(&file).unwrap();
+    let meta = Version::of_path(&file).unwrap();
     fs::remove_file(&file).unwrap();
     std::os::unix::fs::symlink(&other, &file).unwrap();
     assert!(write_in_place(&file, b"mine", &meta).is_err());
@@ -933,8 +981,64 @@ fn an_in_place_write_never_reaches_a_file_put_in_its_place() {
     assert!(changed_meanwhile(&write_in_place(&file, b"mine", &meta).unwrap_err()));
     assert_eq!(fs::read_to_string(&file).unwrap(), "a new file");
     // The file that was checked is written.
-    let meta = fs::metadata(&file).unwrap();
+    let meta = Version::of_path(&file).unwrap();
     write_in_place(&file, b"mine", &meta).unwrap();
     assert_eq!(fs::read_to_string(&file).unwrap(), "mine");
-    fs::remove_dir_all(dir).unwrap();
+}
+
+/// A deleted file that had an access list of its own isn't made again
+/// without it: nothing is written, and the reason is shown.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_deleted_file_with_its_own_access_list_is_not_saved_again() {
+    let dir = tmp("own-acl");
+    let file = dir.join("Shared.txt");
+    fs::write(&file, "text").unwrap();
+    // Owner rw, user 12345 r, group r, mask r, others nothing.
+    let mut acl = 2u32.to_le_bytes().to_vec();
+    for (tag, perm, id) in [(0x01u16, 6u16, u32::MAX), (0x02, 4, 12345), (0x04, 4, u32::MAX), (0x10, 4, u32::MAX), (0x20, 0, u32::MAX)] {
+        acl.extend(tag.to_le_bytes());
+        acl.extend(perm.to_le_bytes());
+        acl.extend(id.to_le_bytes());
+    }
+    if !set_xattr(&file, "system.posix_acl_access", &acl) {
+        eprintln!("skipped: this file system keeps no access lists");
+        return;
+    }
+    let mut doc = open(&file);
+    assert!(!doc.saves_again());
+    fs::remove_file(&file).unwrap();
+    edit(&mut doc, " again");
+    assert!(matches!(doc.save(), Err(SaveError::Io(_))));
+    assert!(doc.held().is_some_and(|h| h.contains("access list")), "{:?}", doc.held());
+    assert!(names(&dir).is_empty());
+    // A file without one is saved again.
+    fs::write(&file, "plain").unwrap();
+    let mut doc = open(&file);
+    assert!(doc.saves_again());
+    fs::remove_file(&file).unwrap();
+    edit(&mut doc, " again");
+    assert_eq!(doc.save().unwrap(), Saved::Recreated);
+}
+
+/// Setting the text aside and taking that back leaves the document as it
+/// was: unsaved, with a stopped save still finished against what it left.
+#[test]
+fn text_set_aside_can_be_taken_back() {
+    let dir = tmp("aside");
+    let file = dir.join("Plan.txt");
+    fs::write(&file, "first").unwrap();
+    let mut doc = open(&file);
+    edit(&mut doc, " and more");
+    fs::write(&file, "first and").unwrap();
+    doc.unfinished = true;
+    doc.left = Version::of_path(&file).ok();
+    doc.failed = Some("disk full".into());
+    let aside = doc.set_aside();
+    assert!(!doc.is_dirty() && doc.held().is_none());
+    doc.restore(aside);
+    assert!(doc.is_dirty() && doc.note.last_edit.is_some() && doc.held().is_some());
+    assert_eq!(doc.check_disk(false), Disk::Same);
+    assert_eq!(doc.save().unwrap(), Saved::Written);
+    assert_eq!(fs::read_to_string(&file).unwrap(), "first and more");
 }

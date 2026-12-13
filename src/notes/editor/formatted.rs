@@ -2525,7 +2525,8 @@ impl Formatted {
                     if !look.mono {
                         edit = edit.return_key(None);
                     }
-                    let out = edit.show(&mut child);
+                    let ctx = child.ctx().clone();
+                    let out = super::keep_focus(&ctx, !self.deferred.is_empty(), || edit.show(&mut child));
                     let response = out.response.response.clone();
                     // Cmd+click (Ctrl+click) follows a link here too.
                     let command = ui.input(|i| i.modifiers.command);

@@ -420,6 +420,22 @@ pub(crate) fn settled(ed: &EditorState) -> bool {
     !ed.composing && ed.deferred_input.is_empty() && formatted_idle(ed)
 }
 
+/// Shows a text box that keeps the focus through a click elsewhere while
+/// `hold`, so typing queued behind a command (written a command a frame)
+/// goes in first. A click on something that takes no typing (a sidebar row,
+/// a button) leaves the text focused until it has; another text box still
+/// takes the focus when clicked, and the queue goes with it.
+fn keep_focus<R>(ctx: &egui::Context, hold: bool, show: impl FnOnce() -> R) -> R {
+    if !hold {
+        return show();
+    }
+    let was =
+        ctx.options_mut(|o| std::mem::replace(&mut o.input_options.surrender_focus_on, egui::SurrenderFocusOn::Never));
+    let shown = show();
+    ctx.options_mut(|o| o.input_options.surrender_focus_on = was);
+    shown
+}
+
 /// How many input events wait behind a command (they are written a command
 /// a frame).
 pub(crate) fn queued(ed: &EditorState) -> usize {
@@ -1194,7 +1210,7 @@ pub fn show(
                     crate::theme::note(settings.editor_font_size)
                 };
                 let rules = ruled.map(|page| (page, paper::reserve(ui)));
-                let r = TextEdit::multiline(&mut note.text)
+                let edit = TextEdit::multiline(&mut note.text)
                     .hint_text(format.hint())
                     .id(id)
                     .frame(egui::Frame::NONE)
@@ -1203,8 +1219,9 @@ pub fn show(
                     .min_size(egui::vec2(0.0, height))
                     .desired_width(width)
                     .font(font)
-                    .layouter(&mut layouter)
-                    .show(ui);
+                    .layouter(&mut layouter);
+                let ctx = ui.ctx().clone();
+                let r = keep_focus(&ctx, !ed.deferred_input.is_empty(), || edit.show(ui));
                 if let Some((page, slot)) = rules {
                     paper::under_text(ui, slot, page, r.galley_pos, &r.galley, style.line_height(ui));
                 }

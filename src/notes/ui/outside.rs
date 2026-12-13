@@ -531,7 +531,9 @@ fn notice(ui: &mut egui::Ui, st: &AppState, pal: &Palette, actions: &mut Vec<Act
     } else if let Some(locked) = doc.locked {
         (pal.muted, "Read-only", format!("{} Copy it into your notes to edit a copy.", locked.reason()))
     } else {
-        let text = if doc.folder_there() {
+        let text = if !doc.saves_again() {
+            "It was moved or deleted. It had an access list of its own (who else may open it), which a new file wouldn\u{2019}t get, so it isn\u{2019}t saved again. Copy your text into your notes to keep it.".to_owned()
+        } else if doc.folder_there() {
             "It was moved or deleted. Your text is still open, and editing it saves it again in its folder.".to_owned()
         } else {
             "Its folder isn\u{2019}t there (a drive that was removed?). Your text stays open, and is saved once the folder is back.".to_owned()
@@ -577,7 +579,7 @@ fn notice(ui: &mut egui::Ui, st: &AppState, pal: &Palette, actions: &mut Vec<Act
                     if ui.button("Close without saving").on_hover_text(tip).clicked() {
                         actions.push(Action::Outside(Cmd::CloseWithoutSaving));
                     }
-                } else if doc.locked.is_some() && ui.button("Copy into notes").clicked() {
+                } else if (doc.locked.is_some() || (doc.missing && !doc.saves_again())) && ui.button("Copy into notes").clicked() {
                     actions.push(Action::Outside(Cmd::CopyIntoNotes));
                 }
             });
@@ -599,11 +601,8 @@ pub(super) fn apply(ui: &egui::Ui, st: &mut AppState, cmd: Cmd) {
                 request_open(st, path);
             }
         }
-        Cmd::Close => {
-            if st.leave_outside() {
-                st.notes_ui.graph.shown = false;
-            }
-        }
+        // Closed once the page is drawn, after what was typed just before.
+        Cmd::Close => st.notes_ui.request_home = true,
         Cmd::CloseWithoutSaving => {
             if let Some(doc) = st.outside.as_mut() {
                 doc.set_aside();
@@ -740,21 +739,16 @@ fn copy_into_notes(st: &mut AppState) {
     let edited = doc.is_dirty();
     let saved = !unsavable && st.flush_outside();
     let Some(doc) = st.outside.as_mut() else { return };
-    let (saved_hash, last_edit) = (doc.note.saved_hash, doc.note.last_edit);
     let kept_here = doc.is_dirty();
     let unfinished = doc.unfinished;
-    if !saved {
-        doc.set_aside();
-    }
+    let aside = (!saved).then(|| doc.set_aside());
     let rel = new_file(st, None, NewName::Fixed(&stem), &ext, &text, Caret::Start);
     let opened = rel.as_ref().is_some_and(|rel| st.open_note.as_ref().is_some_and(|n| &n.rel == rel));
-    if !opened && !saved {
-        // Still open, with its edits unsaved and saved as usual.
-        if let Some(doc) = st.outside.as_mut() {
-            doc.note.saved_hash = saved_hash;
-            doc.note.last_edit = last_edit;
-            doc.unfinished = unfinished;
-        }
+    if let (false, Some(aside), Some(doc)) = (opened, aside, st.outside.as_mut()) {
+        // Still open, with its edits unsaved and saved as usual (a stopped
+        // save too, against the version it left), and why the last save
+        // failed still shown.
+        doc.restore(aside);
     }
     match rel {
         Some(rel) if opened && unfinished => {
@@ -815,9 +809,15 @@ pub(super) fn follow_link(ui: &egui::Ui, st: &mut AppState, raw: &str) {
 /// attachment kinds. The link's text alone isn't trusted: `photo.png` can be
 /// a link to a script, which the system opener would run.
 fn openable_attachment(path: &Path) -> Option<PathBuf> {
+    openable(path, |real| real.file_name().and_then(|n| n.to_str()).is_some_and(crate::notes::links::is_file_link))
+}
+
+/// The real path of the file at `path`, once it is an ordinary file that
+/// `kind` accepts by its own name (after any symbolic link): only that is
+/// handed to the system's opener.
+fn openable(path: &Path, kind: impl Fn(&Path) -> bool) -> Option<PathBuf> {
     let real = std::fs::canonicalize(path).ok()?;
-    let name = real.file_name()?.to_str()?;
-    (real.is_file() && crate::notes::links::is_file_link(name)).then_some(real)
+    (real.is_file() && kind(&real)).then_some(real)
 }
 
 /// The file a link in a document in `dir` names, as shown and as a path,
@@ -856,10 +856,13 @@ fn image_request(st: &mut AppState, request: Request) {
         Request::Open(path) => {
             if !attach::looks_like_image(&path) {
                 st.toast_err(format!("\u{201c}{}\u{201d} isn't an image, so it isn't opened from the document", name(&path)));
-            } else if !path.is_file() {
+            } else if !path.exists() {
                 st.toast_err(format!("\u{201c}{}\u{201d} isn't there anymore", name(&path)));
             } else {
-                spawn_helper(st, open_command(&path), "the image");
+                match openable(&path, attach::looks_like_image) {
+                    Some(real) => spawn_helper(st, open_command(&real), "the image"),
+                    None => st.toast_err(format!("\u{201c}{}\u{201d} doesn\u{2019}t lead to an image, so it isn\u{2019}t opened", name(&path))),
+                }
             }
         }
         Request::Reveal(path) => {
@@ -924,6 +927,11 @@ mod tests {
             assert_eq!(openable_attachment(&dir.join("photo.png")), None);
             std::os::unix::fs::symlink(dir.join("slides.pdf"), dir.join("deck.pdf")).unwrap();
             assert_eq!(openable_attachment(&dir.join("deck.pdf")), Some(real_dir.join("slides.pdf")));
+            // Pictures too: one whose name leads to a script isn't opened.
+            std::fs::write(dir.join("real.png"), "png").unwrap();
+            std::os::unix::fs::symlink(dir.join("run.sh"), dir.join("cover.jpg")).unwrap();
+            assert_eq!(openable(&dir.join("cover.jpg"), attach::looks_like_image), None);
+            assert_eq!(openable(&dir.join("real.png"), attach::looks_like_image), Some(real_dir.join("real.png")));
         }
         std::fs::remove_dir_all(dir).unwrap();
     }

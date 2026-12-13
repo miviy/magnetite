@@ -24,6 +24,8 @@ use crate::widgets::{self, NavMark};
 const TASK_SAVE_DEBOUNCE: Duration = Duration::from_millis(600);
 /// How often a font file that couldn't be used is looked at again.
 const FONT_RECHECK: Duration = Duration::from_secs(3);
+/// Frames a close waits for queued typing that stopped going down.
+const CLOSE_WAIT_FRAMES: u16 = 30;
 
 /// Count the whole sidebar together. A tag can occur more than once on an
 /// imported task; count it once while retaining the first spelling for display.
@@ -76,6 +78,9 @@ pub struct MagnetiteApp {
     /// Deadline for the next automatic task/settings save or retry.
     save_due: Option<Instant>,
     discard_on_exit: bool,
+    /// A close waiting for typing the editor still has to write: frames
+    /// waited, and how much was queued at the last look.
+    close_wait: Option<(u16, usize)>,
     was_focused: bool,
     keyboard_focus_last_frame: bool,
     /// Calls from AI assistants (`magnetite mcp`), answered between frames.
@@ -99,6 +104,7 @@ impl MagnetiteApp {
             fonts_pending: false,
             save_due: None,
             discard_on_exit: false,
+            close_wait: None,
             update_notice: None,
             was_focused: true,
             keyboard_focus_last_frame: false,
@@ -611,7 +617,43 @@ impl MagnetiteApp {
     }
 
     fn guard_close(&mut self, ctx: &egui::Context) {
-        if self.discard_on_exit || !ctx.input(|i| i.viewport().close_requested()) { return; }
+        let asked = ctx.input(|i| i.viewport().close_requested());
+        if self.discard_on_exit || !(asked || self.close_wait.is_some()) { return; }
+        // Typing the editor still has to write (a command a frame) goes
+        // into the note or document first: the close waits while it goes
+        // down, then is asked again.
+        let queued = crate::notes::editor::queued(&self.st.editor);
+        if queued > 0 {
+            if asked {
+                ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            }
+            let (waits, last) = self.close_wait.get_or_insert((0, queued));
+            if queued < *last {
+                *waits = 0;
+            }
+            *last = queued;
+            if *waits < CLOSE_WAIT_FRAMES {
+                *waits += 1;
+                ctx.request_repaint();
+                return;
+            }
+            // It stopped going down: ask rather than lose it.
+            self.close_wait = None;
+            #[cfg(target_os = "macos")]
+            crate::macos_quit::answer(false);
+            self.st.confirm = Some(Confirm {
+                title: "What you typed isn\u{2019}t saved yet".into(),
+                message: "Magnetite is still writing what you typed last. Keep the window open to let it finish, or quit and discard it.".into(),
+                confirm_label: "Quit without saving".into(),
+                action: ConfirmAction::QuitWithoutSaving,
+            });
+            return;
+        }
+        if self.close_wait.take().is_some() && !asked {
+            // All written: close as asked, which comes back here to save.
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            return;
+        }
         views::list::finish_pending_rename(ctx, &mut self.st);
         let saved = self.st.save_all();
         // A Dock Quit, logout or shutdown waits for this answer.
@@ -1895,6 +1937,29 @@ mod entry_tests {
             self.last = Some(self.ctx.run_ui(raw, |ui| app.ui(ui, frame)));
         }
 
+        /// A frame in which the window is asked to close (its close button,
+        /// Quit), with `events`.
+        fn close_with(&mut self, events: Vec<Event>) {
+            self.time += 0.05;
+            let mut viewports = egui::ViewportIdMap::default();
+            viewports.insert(egui::ViewportId::ROOT, egui::ViewportInfo { events: vec![egui::ViewportEvent::Close], ..Default::default() });
+            let raw = RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(1180.0, 790.0))),
+                time: Some(self.time),
+                focused: true,
+                events,
+                viewports,
+                ..Default::default()
+            };
+            let (app, frame) = (&mut self.app, &mut self.frame);
+            self.last = Some(self.ctx.run_ui(raw, |ui| app.ui(ui, frame)));
+        }
+
+        /// Whether the window gave `command` last frame.
+        fn gave(&self, command: &egui::ViewportCommand) -> bool {
+            self.last.as_ref().is_some_and(|out| out.viewport_output.values().any(|v| v.commands.contains(command)))
+        }
+
         fn key(&mut self, key: Key, modifiers: Modifiers) {
             for pressed in [true, false] {
                 self.frame(vec![Event::Key { key, physical_key: None, pressed, repeat: false, modifiers }]);
@@ -3070,6 +3135,73 @@ mod entry_tests {
         assert!(w.app.st.outside.is_none() && w.app.st.open_note.is_some());
         assert_eq!(std::fs::read_to_string(&second).unwrap(), "twoc\nd");
         assert_eq!(names_in(&elsewhere), ["First.txt", "Second.txt"]);
+        w.quit();
+        std::fs::remove_dir_all(base).unwrap();
+    }
+
+    /// What was typed just before the window is closed, or All notes is
+    /// clicked, is in the document first: the close waits for it (a line
+    /// break queues the rest of the typing for the next frame).
+    #[test]
+    fn typing_just_before_quitting_or_going_home_is_saved_first() {
+        let base = std::env::temp_dir().join(format!("magnetite-outside-quit-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let (root, elsewhere) = (base.join("Magnetite"), base.join("Elsewhere"));
+        std::fs::create_dir_all(&elsewhere).unwrap();
+        let doc = elsewhere.join("Doc.txt");
+        std::fs::write(&doc, "").unwrap();
+        let mut w = Window::open(&root);
+        w.frame(vec![]);
+        w.drop_files(&[&doc]);
+        w.frame(vec![]);
+        crate::notes::editor::start_writing(&mut w.app.st.editor, 0);
+        w.frame(vec![]);
+        w.close_with(vec![Event::Text("a".into()), press(Key::Enter, Modifiers::NONE), Event::Text("b".into())]);
+        assert!(w.gave(&egui::ViewportCommand::CancelClose));
+        let mut asked_again = false;
+        for _ in 0..10 {
+            w.frame(vec![]);
+            if w.gave(&egui::ViewportCommand::Close) {
+                asked_again = true;
+                break;
+            }
+        }
+        assert!(asked_again, "the window asks to close once the typing is in");
+        w.close_with(vec![]);
+        assert!(!w.gave(&egui::ViewportCommand::CancelClose));
+        assert_eq!(std::fs::read_to_string(&doc).unwrap(), "a\nb");
+
+        // All notes, clicked as the typing goes in.
+        w.app.st.settings.note_sidebar = crate::customize::SidebarLayout { order: vec!["home".into()], hidden: vec![] };
+        crate::notes::editor::start_writing(&mut w.app.st.editor, 3);
+        w.frame(vec![]);
+        w.frame(vec![]);
+        let home = super::layout_tests::label_center(w.last.as_ref().unwrap(), "All notes");
+        w.frame(vec![Event::PointerMoved(home)]);
+        let click = |pressed| Event::PointerButton { pos: home, button: egui::PointerButton::Primary, pressed, modifiers: Modifiers::NONE };
+        w.frame(vec![Event::Text("c".into()), press(Key::Enter, Modifiers::NONE), Event::Text("d".into()), click(true), click(false)]);
+        for _ in 0..4 {
+            w.frame(vec![]);
+        }
+        assert!(w.app.st.outside.is_none());
+        assert_eq!(std::fs::read_to_string(&doc).unwrap(), "a\nbc\nd");
+
+        // The same in a Markdown document's formatted editor.
+        let md = elsewhere.join("Plan.md");
+        std::fs::write(&md, "").unwrap();
+        w.drop_files(&[&md]);
+        w.frame(vec![]);
+        crate::notes::editor::start_writing(&mut w.app.st.editor, 0);
+        w.frame(vec![]);
+        w.frame(vec![]);
+        let home = super::layout_tests::label_center(w.last.as_ref().unwrap(), "All notes");
+        w.frame(vec![Event::PointerMoved(home)]);
+        w.frame(vec![Event::Text("e".into()), press(Key::Enter, Modifiers::NONE), Event::Text("f".into()), click(true), click(false)]);
+        for _ in 0..4 {
+            w.frame(vec![]);
+        }
+        assert!(w.app.st.outside.is_none());
+        assert_eq!(std::fs::read_to_string(&md).unwrap(), "e\nf");
         w.quit();
         std::fs::remove_dir_all(base).unwrap();
     }
