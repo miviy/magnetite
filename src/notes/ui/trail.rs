@@ -1,6 +1,7 @@
 //! Back and forward in Notes, as in a web browser.
 //!
-//! The places are the notes home page, a note and the graph. Whatever
+//! The places are the notes home page, a note, a document from another
+//! folder and the graph. Whatever
 //! changes the place (the sidebar, a link, search, a task, the graph) is
 //! noticed once per frame by [`observe`], so every way of opening a note can
 //! be gone back from without each one saying so. Renames and moves rewrite
@@ -17,6 +18,8 @@ pub(super) enum Place {
     /// The notes home page (no note open).
     Home,
     Note(String),
+    /// A document from outside the Magnetite folder.
+    Outside(PathBuf),
     /// The graph, and what it showed.
     Graph { kind: Kind, focus: Option<String>, notebook: String },
 }
@@ -26,6 +29,7 @@ pub(super) enum Place {
 enum Now<'a> {
     Home,
     Note(&'a str),
+    Outside(&'a Path),
     Graph { kind: Kind, focus: Option<&'a str>, notebook: &'a str },
 }
 
@@ -34,6 +38,7 @@ impl Now<'_> {
         match self {
             Now::Home => Place::Home,
             Now::Note(rel) => Place::Note(rel.to_owned()),
+            Now::Outside(path) => Place::Outside(path.to_owned()),
             Now::Graph { kind, focus, notebook } => {
                 Place::Graph { kind, focus: focus.map(str::to_owned), notebook: notebook.to_owned() }
             }
@@ -46,6 +51,7 @@ impl Place {
         match (self, now) {
             (Place::Home, Now::Home) => true,
             (Place::Note(a), Now::Note(b)) => a == b,
+            (Place::Outside(a), Now::Outside(b)) => a == b,
             (Place::Graph { kind, focus, notebook }, Now::Graph { kind: k, focus: f, notebook: n }) => {
                 *kind == k && focus.as_deref() == f && notebook == n
             }
@@ -61,7 +67,7 @@ impl Place {
     /// The place after the note or folder `old` became `new`.
     fn follow(&mut self, old: &str, new: &str) {
         match self {
-            Place::Home => {}
+            Place::Home | Place::Outside(_) => {}
             Place::Note(rel) => {
                 if let Some(r) = rewrite_rel(old, new, rel) {
                     *rel = r;
@@ -84,6 +90,7 @@ impl Place {
         match self {
             Place::Home => "all notes".to_owned(),
             Place::Note(rel) => format!("\u{201c}{}\u{201d}", shorten(display_name(rel), 40)),
+            Place::Outside(path) => format!("\u{201c}{}\u{201d}", shorten(&crate::notes::outside::file_name(path), 40)),
             Place::Graph { .. } => "the graph".to_owned(),
         }
     }
@@ -142,6 +149,8 @@ fn now(st: &AppState) -> Now<'_> {
     if graph.shown {
         let f = &graph.filter;
         Now::Graph { kind: f.kind, focus: f.focus.as_deref(), notebook: &f.notebook }
+    } else if let Some(doc) = st.outside.as_ref() {
+        Now::Outside(&doc.path)
     } else {
         match st.open_note.as_ref() {
             Some(n) => Now::Note(&n.rel),
@@ -165,6 +174,7 @@ fn place_ref(place: &Place) -> Now<'_> {
     match place {
         Place::Home => Now::Home,
         Place::Note(rel) => Now::Note(rel),
+        Place::Outside(path) => Now::Outside(path),
         Place::Graph { kind, focus, notebook } => Now::Graph { kind: *kind, focus: focus.as_deref(), notebook },
     }
 }
@@ -173,6 +183,7 @@ fn place_ref(place: &Place) -> Now<'_> {
 fn reachable(st: &AppState, place: &Place) -> bool {
     match place {
         Place::Note(rel) => st.notes.entries.iter().any(|e| !e.is_dir && e.rel == *rel),
+        Place::Outside(path) => path.is_file(),
         Place::Home | Place::Graph { .. } => true,
     }
 }
@@ -183,9 +194,14 @@ fn arrive(st: &mut AppState, place: &Place) -> bool {
     match place {
         Place::Home => {
             st.open_note = None;
+            st.outside = None;
             st.notes_ui.graph.shown = false;
             true
         }
+        Place::Outside(path) => super::outside::open_path(st, path) && {
+            st.notes_ui.graph.shown = false;
+            true
+        },
         // Opening a note leaves the graph.
         Place::Note(rel) => open_note(st, rel) && {
             st.notes_ui.graph.shown = false;
@@ -209,7 +225,7 @@ pub(super) fn go(st: &mut AppState, back: bool) {
     // follow a new name. If it can't be saved (that was reported), Notes
     // stays where it is and the place can be gone to once it can.
     commit_title(st);
-    if !st.save_open_note() {
+    if !st.save_open_note() || !st.flush_outside() {
         return;
     }
     loop {
@@ -223,7 +239,7 @@ pub(super) fn go(st: &mut AppState, back: bool) {
             // note saves it again, to finish naming it): stay, and keep the
             // place to go to once it can be. Otherwise the place itself
             // couldn't be opened: pass over it.
-            if st.open_note.as_ref().is_some_and(|n| n.is_dirty()) {
+            if st.open_note.as_ref().is_some_and(|n| n.is_dirty()) || st.outside.as_ref().is_some_and(|d| d.is_dirty()) {
                 let trail = &mut st.notes_ui.trail;
                 if back { trail.back.push(target) } else { trail.forward.push(target) }
                 return;

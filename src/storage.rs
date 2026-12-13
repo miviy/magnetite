@@ -17,6 +17,7 @@
 //!     calendar.json     calendars, events and subscribed calendars
 //!   Settings/
 //!     settings.json     preferences
+//!     recent-files.json documents last opened from other folders
 //!   Exports/            exported tasks (Markdown) and calendars (.ics)
 //!   .magnetite-folder   marks the folder as Magnetite's (`folder::MARKER`)
 //!   .magnetite.lock     one window or assistant writes at a time
@@ -34,6 +35,7 @@ pub const TASKS_FILE: &str = "tasks.json";
 pub const CALENDAR_FILE: &str = "calendar.json";
 pub const ARCHIVE_FILE: &str = "archive.jsonl";
 pub const SETTINGS_FILE: &str = "settings.json";
+pub const RECENT_FILES_FILE: &str = "recent-files.json";
 /// The notes: New note, and everything Notes keeps, goes here.
 pub const NOTES_DIR: &str = "Notes database";
 pub const TASKS_DIR: &str = "Tasks";
@@ -192,6 +194,26 @@ pub fn atomic_create(path: &Path, bytes: &[u8]) -> io::Result<()> {
 /// Rename `src` to `dst`, failing with `AlreadyExists` when `dst` exists. The
 /// check and the rename are one operation where the platform supports it.
 pub fn rename_no_replace(src: &Path, dst: &Path) -> io::Result<()> {
+    // Windows moves without replacing on every local file system (exFAT and
+    // FAT too) when not told to replace.
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStrExt;
+        use windows_sys::Win32::Foundation::{ERROR_INVALID_FUNCTION, ERROR_NOT_SUPPORTED};
+        use windows_sys::Win32::Storage::FileSystem::MoveFileExW;
+        let wide = |p: &Path| p.as_os_str().encode_wide().chain(Some(0)).collect::<Vec<u16>>();
+        let (from, to) = (wide(src), wide(dst));
+        // SAFETY: both arguments are valid NUL-terminated wide paths that
+        // outlive the call.
+        if unsafe { MoveFileExW(from.as_ptr(), to.as_ptr(), 0) } != 0 {
+            return Ok(());
+        }
+        let error = io::Error::last_os_error();
+        // A network share that can't move this way takes the way below.
+        if !matches!(error.raw_os_error(), Some(e) if e == ERROR_INVALID_FUNCTION as i32 || e == ERROR_NOT_SUPPORTED as i32) {
+            return Err(error);
+        }
+    }
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     {
         use std::ffi::CString;
@@ -303,15 +325,15 @@ enum Commit {
     Create,
 }
 
-/// Build the replacement beside its destination. Each writer owns a distinct
-/// temporary file, so interrupted or simultaneous writes cannot share a buffer.
-fn atomic_replace<T>(path: &Path, commit: Commit, write: impl FnOnce(&mut BufWriter<File>) -> io::Result<T>) -> io::Result<T> {
+/// A new, empty temporary file in `dir`, which must exist, readable and
+/// writable by the user alone (Unix) until its owner gives it the
+/// permissions of the file it replaces. Its name (`.magnetite-<pid>-<n>.tmp`)
+/// is never another writer's.
+pub(crate) fn temp_file_in(dir: &Path) -> io::Result<(PathBuf, File)> {
     static NEXT: AtomicU64 = AtomicU64::new(0);
-    let parent = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
-    fs::create_dir_all(parent)?;
-    let (tmp, file) = loop {
+    loop {
         let serial = NEXT.fetch_add(1, Ordering::Relaxed);
-        let tmp = parent.join(format!(".magnetite-{}-{serial}.tmp", std::process::id()));
+        let tmp = dir.join(format!(".magnetite-{}-{serial}.tmp", std::process::id()));
         let mut options = OpenOptions::new();
         options.write(true).create_new(true);
         // Private until the data is complete; the destination's own access
@@ -319,11 +341,19 @@ fn atomic_replace<T>(path: &Path, commit: Commit, write: impl FnOnce(&mut BufWri
         #[cfg(unix)]
         std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
         match options.open(&tmp) {
-            Ok(file) => break (tmp, file),
+            Ok(file) => return Ok((tmp, file)),
             Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
             Err(e) => return Err(e),
         }
-    };
+    }
+}
+
+/// Build the replacement beside its destination. Each writer owns a distinct
+/// temporary file, so interrupted or simultaneous writes cannot share a buffer.
+fn atomic_replace<T>(path: &Path, commit: Commit, write: impl FnOnce(&mut BufWriter<File>) -> io::Result<T>) -> io::Result<T> {
+    let parent = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
+    fs::create_dir_all(parent)?;
+    let (tmp, file) = temp_file_in(parent)?;
     let result = (|| {
         let mut writer = BufWriter::new(file);
         let result = write(&mut writer)?;
@@ -407,6 +437,10 @@ impl Storage {
     }
     pub fn settings_path(&self) -> PathBuf {
         self.root.join(SETTINGS_DIR).join(SETTINGS_FILE)
+    }
+    /// The documents last opened from outside the Magnetite folder.
+    pub fn recent_files_path(&self) -> PathBuf {
+        self.root.join(SETTINGS_DIR).join(RECENT_FILES_FILE)
     }
     pub fn notes_root(&self) -> PathBuf {
         self.root.join(NOTES_DIR)

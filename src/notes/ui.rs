@@ -68,6 +68,8 @@ mod history;
 mod graph;
 pub(crate) use graph::GraphView;
 mod trail;
+mod outside;
+pub(crate) use outside::take_dropped;
 
 /// Height of a tree row (all rows are equal so the tree can be virtualised).
 const ROW_H: f32 = crate::widgets::NAV_ROW_H;
@@ -98,6 +100,18 @@ const NEW_FOLDER_ID: &str = "notes_new_folder";
 /// notes root.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct NoteDrag(pub String);
+
+/// Something to make (or open, for today's daily note) in the Notes
+/// database: asked for by a button or a shortcut, and made once the page is
+/// drawn (see `leave`).
+#[derive(Clone, Debug, PartialEq)]
+pub enum NewItem {
+    /// A note in the default format, in this folder or where new notes go.
+    Note(Option<String>),
+    Document(Option<String>, Format),
+    Template(Template),
+    Daily,
+}
 
 /// Starter content for new notes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -191,8 +205,11 @@ struct HomeCache {
 pub struct NotesUi {
     /// Path of the open note whose automatic filename update failed.
     rename_pending: std::collections::BTreeSet<String>,
-    /// Set by the global Cmd+Shift+N shortcut: create a new note.
-    pub request_new_note: bool,
+    /// Set by New note (its shortcut, the palette, the buttons), a template
+    /// and the daily note: made once the page is drawn.
+    pub request_new: Option<NewItem>,
+    /// Set by the Open file shortcut and the palette: show the file chooser.
+    pub request_open_file: bool,
     /// Set by Cmd+Alt+Shift+H and the palette: show the open note's versions.
     pub request_history: bool,
     /// Set by the graph shortcut and the palette: show the note graph.
@@ -262,6 +279,26 @@ pub struct NotesUi {
     graph: GraphView,
     /// The places visited, for Back and Forward.
     trail: trail::Trail,
+    /// Open file… and the documents opened from other folders.
+    opener: outside::Opener,
+    /// Set by Print while a document from another folder is open: that
+    /// document, to print once what was typed before is in it (`leave`).
+    pub request_print_outside: Option<PathBuf>,
+    /// A document to open (dropped, chosen, or from the recent list), once
+    /// `leave` has let the editor finish what was typed.
+    pub request_open: Option<PathBuf>,
+    /// A note picked in the sidebar or a list, opened once `leave` has let
+    /// the editor finish what was typed in the page it replaces.
+    pub request_note: Option<String>,
+    /// Return to all notes (Home, Close), once `leave` has let the editor
+    /// finish what was typed in the page it leaves.
+    pub request_home: bool,
+    /// Copy into notes or Keep both for that document, once `leave` has
+    /// let the editor finish what was typed in it.
+    request_keep: Option<(PathBuf, outside::Keep)>,
+    /// The pass in which the open note's or document's editor was last
+    /// drawn: only then can what was typed into it settle.
+    pub editor_pass: Option<u64>,
 }
 
 /// A file chooser asking for an image, and what it is for.
@@ -275,7 +312,8 @@ impl Default for NotesUi {
     fn default() -> Self {
         Self {
             rename_pending: std::collections::BTreeSet::new(),
-            request_new_note: false,
+            request_new: None,
+            request_open_file: false,
             request_history: false,
             request_graph: false,
             request_print: None,
@@ -316,6 +354,13 @@ impl Default for NotesUi {
             linked_from: linking::LinkedFrom::default(),
             graph: GraphView::default(),
             trail: trail::Trail::default(),
+            opener: outside::Opener::default(),
+            request_print_outside: None,
+            request_open: None,
+            request_note: None,
+            request_home: false,
+            request_keep: None,
+            editor_pass: None,
         }
     }
 }
@@ -403,6 +448,8 @@ enum Action {
     RevealNote(String),
     /// Back (true) or forward (false).
     Go(bool),
+    /// About documents from other folders.
+    Outside(outside::Cmd),
 }
 
 // ---------------------------------------------------------------------------
@@ -475,6 +522,9 @@ pub fn central(ui: &mut egui::Ui, st: &mut AppState) {
     sync_open_note(st);
     let editing = if graph::page(ui, st) {
         false
+    } else if st.outside.is_some() {
+        outside::page(ui, st);
+        true
     } else if st.open_note.is_some() {
         note_page(ui, st);
         // Not its version history.
@@ -483,6 +533,9 @@ pub fn central(ui: &mut egui::Ui, st: &mut AppState) {
         home_page(ui, st);
         false
     };
+    if editing {
+        st.notes_ui.editor_pass = Some(ui.ctx().cumulative_pass_nr());
+    }
     leave(ui, st, editing);
 }
 
@@ -490,12 +543,22 @@ pub fn central(ui: &mut egui::Ui, st: &mut AppState) {
 /// composition to end, or for queued input that stopped going down.
 const LEAVE_WAIT_FRAMES: u16 = 30;
 
-/// Print, Back, Forward and the graph, once the note page has been drawn:
-/// what was typed before their keys (in the same frame, or waiting behind a
-/// command) is then in the note that is printed, or saved and left.
+/// Print, New note, opening a note or document, Home, Back, Forward and the graph, once
+/// the note page has been drawn: what was typed before their keys (in the
+/// same frame, or waiting behind a command) is then in the note that is
+/// printed, or saved and left.
 fn leave(ui: &egui::Ui, st: &mut AppState, editing: bool) {
     let nui = &st.notes_ui;
-    if nui.request_nav.is_empty() && !nui.request_graph && nui.request_print.is_none() {
+    if nui.request_nav.is_empty()
+        && !nui.request_graph
+        && nui.request_new.is_none()
+        && nui.request_open.is_none()
+        && nui.request_note.is_none()
+        && !nui.request_home
+        && nui.request_print.is_none()
+        && nui.request_print_outside.is_none()
+        && nui.request_keep.is_none()
+    {
         return;
     }
     ui.ctx().request_repaint();
@@ -516,21 +579,37 @@ fn leave(ui: &egui::Ui, st: &mut AppState, editing: bool) {
         nui.leave_queued = None;
         if queued > 0 {
             // It stopped: stay rather than lose what was typed.
-            let leaving = !nui.request_nav.is_empty() || nui.request_graph;
+            let leaving = !nui.request_nav.is_empty()
+                || nui.request_graph
+                || nui.request_new.is_some()
+                || nui.request_open.is_some()
+                || nui.request_note.is_some()
+                || nui.request_home;
             nui.request_nav.clear();
             nui.request_graph = false;
+            nui.request_new = None;
+            nui.request_open = None;
+            nui.request_note = None;
+            nui.request_home = false;
             nui.request_print = None;
+            nui.request_print_outside = None;
+            let copying = nui.request_keep.take().is_some();
             st.toast_err(if leaving {
                 "Stayed on this note: what you typed is still being written. Try again."
+            } else if copying {
+                "Didn\u{2019}t copy it: what you typed is still being written. Try again."
             } else {
                 "Didn\u{2019}t print: what you typed is still being written. Try again."
             });
             return;
         }
         // Still composing. Going elsewhere ends the composition, but the
-        // page would be printed without it.
-        if nui.request_print.take().is_some() {
+        // page would be printed or copied without it.
+        if nui.request_print.take().is_some() | nui.request_print_outside.take().is_some() {
             st.toast_err("Didn\u{2019}t print: finish what you\u{2019}re typing, then try again.");
+        }
+        if st.notes_ui.request_keep.take().is_some() {
+            st.toast_err("Didn\u{2019}t copy it: finish what you\u{2019}re typing, then try again.");
         }
     }
     st.notes_ui.leave_waits = 0;
@@ -542,6 +621,43 @@ fn leave(ui: &egui::Ui, st: &mut AppState, editing: bool) {
         } else {
             st.toast_err(format!("Didn\u{2019}t print \u{201c}{}\u{201d}: it is no longer open.", display_name(&target)));
         }
+    }
+    if let Some(target) = st.notes_ui.request_print_outside.take() {
+        if st.outside.as_ref().is_some_and(|d| d.path == target) {
+            super::print::print_outside(st);
+        } else {
+            st.toast_err(format!("Didn\u{2019}t print \u{201c}{}\u{201d}: it is no longer open.", crate::notes::outside::file_name(&target)));
+        }
+    }
+    if let Some((target, keep)) = st.notes_ui.request_keep.take() {
+        if st.outside.as_ref().is_some_and(|d| d.path == target) {
+            outside::keep(st, keep);
+        }
+    }
+    if std::mem::take(&mut st.notes_ui.request_home) {
+        commit_title(st);
+        if st.save_open_note() && st.leave_outside() {
+            st.open_note = None;
+            st.notes_ui.graph.shown = false;
+        }
+    }
+    match st.notes_ui.request_new.take() {
+        Some(NewItem::Note(folder)) => {
+            let format = st.settings.note_kind().note_format();
+            new_document(st, folder.as_deref(), format);
+        }
+        Some(NewItem::Document(folder, format)) => {
+            new_document(st, folder.as_deref(), format);
+        }
+        Some(NewItem::Template(t)) => new_from_template(st, t),
+        Some(NewItem::Daily) => open_daily(st),
+        None => {}
+    }
+    if let Some(rel) = st.notes_ui.request_note.take() {
+        open_note(st, &rel);
+    }
+    if let Some(path) = st.notes_ui.request_open.take() {
+        outside::open_path(st, &path);
     }
     if std::mem::take(&mut st.notes_ui.request_graph) {
         graph::show(st);
@@ -599,18 +715,25 @@ fn tick(ui: &egui::Ui, st: &mut AppState) {
     // At most this often while visible and focused (Settings > Notes).
     let every = st.settings.notes_rescan();
     let due = last.is_none_or(|t| t.elapsed() >= every);
-    if regained || (focused && due) {
+    let look = regained || (focused && due);
+    if look {
         rescan(st, regained);
     }
+    // A document from another folder is looked at as often; its text is
+    // read again when the window comes back (otherwise only if its size or
+    // time changed).
+    if std::mem::take(&mut st.notes_ui.request_open_file) {
+        outside::choose(ctx, st);
+    }
+    outside::tick(ctx, st, look, regained);
 
     // A print asked for first is of the note open now (`leave` prints once
     // the page is drawn): what would take that note's place waits for it.
-    let printing = st.notes_ui.request_print.is_some();
-    if !printing && std::mem::take(&mut st.notes_ui.request_new_note) {
-        let format = st.settings.note_kind().note_format();
-        new_document(st, None, format);
-    }
-    if !printing && std::mem::take(&mut st.notes_ui.request_history) {
+    // (New note waits in `leave` too.)
+    let printing = st.notes_ui.request_print.is_some() || st.notes_ui.request_print_outside.is_some();
+    if st.outside.is_some() && std::mem::take(&mut st.notes_ui.request_history) {
+        st.toast("Version history is kept for notes in your Notes database. Copy this document into your notes to keep its versions.");
+    } else if !printing && std::mem::take(&mut st.notes_ui.request_history) {
         history::open(st);
         // It shows in place of the graph, if the note could be saved.
         if st.notes_ui.history.is_some() {
@@ -885,6 +1008,7 @@ fn scan_key(st: &AppState) -> ScanKey {
 
 fn sidebar_header(ui: &mut egui::Ui, st: &mut AppState, actions: &mut Vec<Action>) {
     let new_note_keys = st.keymap.hint(Shortcut::NewNote);
+    let open_file_keys = st.keymap.hint(Shortcut::OpenFile);
     let default = st.settings.note_kind().note_format();
     ui.horizontal(|ui| {
         let menu_w = 28.0;
@@ -904,11 +1028,11 @@ fn sidebar_header(ui: &mut egui::Ui, st: &mut AppState, actions: &mut Vec<Action
         }
         r.on_hover_text("Show only notes whose name contains this text (Enter opens the first match, Esc clears)");
         let plus = icons::button(ui, Icon::Plus, false, "New note or document, notebook, section, daily note or template");
-        egui::Popup::menu(&plus).show(|ui| new_menu(ui, &new_note_keys, default, &st.settings.daily_notebook(), actions));
+        egui::Popup::menu(&plus).show(|ui| new_menu(ui, [&new_note_keys, &open_file_keys], default, &st.settings.daily_notebook(), actions));
     });
 }
 
-fn new_menu(ui: &mut egui::Ui, new_note_keys: &str, default: Format, daily: &str, actions: &mut Vec<Action>) {
+fn new_menu(ui: &mut egui::Ui, [new_note_keys, open_file_keys]: [&str; 2], default: Format, daily: &str, actions: &mut Vec<Action>) {
     ui.set_min_width(220.0);
     if ui.add(egui::Button::new("New note").shortcut_text(new_note_keys)).on_hover_text(format!("A new {} note", default.name())).clicked() {
         actions.push(Action::NewNote(None));
@@ -934,6 +1058,11 @@ fn new_menu(ui: &mut egui::Ui, new_note_keys: &str, default: Format, daily: &str
     }
     ui.menu_button("From template", |ui| template_items(ui, actions));
     ui.separator();
+    let open_file = egui::Button::new("Open file\u{2026}").shortcut_text(open_file_keys);
+    if ui.add(open_file).on_hover_text("Read or edit a document from any folder. New notes still go to your Notes database.").clicked() {
+        actions.push(Action::Outside(outside::Cmd::Choose));
+        ui.close();
+    }
     if ui.button("Open notes folder").clicked() {
         actions.push(Action::OpenRoot);
         ui.close();
@@ -1383,7 +1512,8 @@ fn nav_item(ui: &mut egui::Ui, st: &mut AppState, item: NoteNav, pal: &Palette, 
             return;
         }
         NoteNav::Home => {
-            let r = nav_row(ui, st.open_note.is_none() && !st.notes_ui.graph.shown, mark, item.label(), None, 0.0, pal.accent);
+            let home = st.open_note.is_none() && st.outside.is_none() && !st.notes_ui.graph.shown;
+            let r = nav_row(ui, home, mark, item.label(), None, 0.0, pal.accent);
             if r.clicked() {
                 actions.push(Action::CloseNote);
             }
@@ -1548,6 +1678,7 @@ fn drag_ghost(ui: &egui::Ui, st: &AppState, pal: &Palette) {
 // ---------------------------------------------------------------------------
 
 fn home_page(ui: &mut egui::Ui, st: &mut AppState) {
+    outside::load_recent(st);
     let pal = theme::palette(ui, &st.settings);
     let mut actions: Vec<Action> = Vec::new();
     let key = scan_key(st);
@@ -1585,25 +1716,29 @@ fn home_contents(ui: &mut egui::Ui, st: &AppState, pal: &Palette, actions: &mut 
             if icons::labeled_button(ui, Icon::Plus, "New note").clicked() {
                 actions.push(Action::NewNote(None));
             }
+            let tip = st.keymap.tip("Open a document from any folder to read or edit it. New notes still go to your Notes database.", Shortcut::OpenFile);
+            if icons::labeled_button(ui, Icon::Folder, "Open file\u{2026}").on_hover_text(tip).clicked() {
+                actions.push(Action::Outside(outside::Cmd::Choose));
+            }
         });
     });
     if !st.notes_ui.link_problems.is_empty() {
         ui.add_space(12.0);
         linking::problems_banner(ui, st, pal, actions);
     }
-    if st.notes_ui.home.recent.is_empty() {
-        return;
-    }
-    ui.add_space(18.0);
-    section_caption(ui, "Recently edited", pal);
-    let now = SystemTime::now();
-    for &i in &st.notes_ui.home.recent {
-        if let Some(entry) = st.notes.entries.get(i) {
-            if recent_row(ui, entry, now, pal).clicked() {
-                actions.push(Action::Open(entry.rel.clone()));
+    if !st.notes_ui.home.recent.is_empty() {
+        ui.add_space(18.0);
+        section_caption(ui, "Recently edited", pal);
+        let now = SystemTime::now();
+        for &i in &st.notes_ui.home.recent {
+            if let Some(entry) = st.notes.entries.get(i) {
+                if recent_row(ui, entry, now, pal).clicked() {
+                    actions.push(Action::Open(entry.rel.clone()));
+                }
             }
         }
     }
+    outside::recent_section(ui, st, pal, actions);
 }
 
 fn recent_row(ui: &mut egui::Ui, e: &NoteEntry, now: SystemTime, pal: &Palette) -> egui::Response {
@@ -2076,9 +2211,8 @@ fn apply_all(ui: &egui::Ui, st: &mut AppState, actions: Vec<Action>) {
 
 fn apply(ui: &egui::Ui, st: &mut AppState, action: Action) {
     match action {
-        Action::Open(rel) => {
-            open_note(st, &rel);
-        }
+        // Opened once the page is drawn, after what was typed just before.
+        Action::Open(rel) => st.notes_ui.request_note = Some(rel),
         Action::ToggleDir(rel) => {
             let nui = &mut st.notes_ui;
             if !nui.expanded.remove(&rel) {
@@ -2111,13 +2245,9 @@ fn apply(ui: &egui::Ui, st: &mut AppState, action: Action) {
         }
         Action::CommitNewFolder => commit_new_folder(st),
         Action::CancelNewFolder => st.notes_ui.new_folder = None,
-        Action::NewNote(folder) => {
-            let format = st.settings.note_kind().note_format();
-            new_document(st, folder.as_deref(), format);
-        }
-        Action::NewDocument(folder, format) => {
-            new_document(st, folder.as_deref(), format);
-        }
+        // Made once the page is drawn, after what was typed just before.
+        Action::NewNote(folder) => st.notes_ui.request_new = Some(NewItem::Note(folder)),
+        Action::NewDocument(folder, format) => st.notes_ui.request_new = Some(NewItem::Document(folder, format)),
         Action::ChangeFormat(format) => change_format(st, format),
         Action::OpenExternally(rel) => {
             let affects_open = st.open_note.as_ref().is_some_and(|n| n.rel == rel);
@@ -2129,8 +2259,8 @@ fn apply(ui: &egui::Ui, st: &mut AppState, action: Action) {
                 Err(e) => st.toast_err(format!("Could not open it: {e}")),
             }
         }
-        Action::Template(t) => new_from_template(st, t),
-        Action::Daily => open_daily(st),
+        Action::Template(t) => st.notes_ui.request_new = Some(NewItem::Template(t)),
+        Action::Daily => st.notes_ui.request_new = Some(NewItem::Daily),
         Action::MoveTo(rel, dest) => move_item(st, &rel, &dest),
         Action::Reveal(rel) => match st.notes.abs(&rel) {
             Ok(p) => spawn_helper(st, reveal_command(&p), "the file manager"),
@@ -2185,21 +2315,17 @@ fn apply(ui: &egui::Ui, st: &mut AppState, action: Action) {
                 .find(|(e, m)| **m && !e.is_dir)
                 .map(|(e, _)| e.rel.clone());
             if let Some(rel) = first {
-                open_note(st, &rel);
+                st.notes_ui.request_note = Some(rel);
             }
         }
         Action::CommitTitle => commit_title(st),
         Action::FocusTitle => st.notes_ui.title_focus = TitleFocus::SelectAll,
         Action::FocusBody => editor::focus_body(&mut st.editor),
-        Action::CloseNote => {
-            commit_title(st);
-            if st.save_open_note() {
-                st.open_note = None;
-                st.notes_ui.graph.shown = false;
-            }
-        }
+        // The note, or the document from another folder, saved and closed
+        // once the page is drawn, after what was typed just before.
+        Action::CloseNote => st.notes_ui.request_home = true,
         Action::CopyMarkdown => {
-            if let Some(n) = st.open_note.as_ref() {
+            if let Some(n) = st.open_note.as_ref().or(st.outside.as_ref().map(|d| &d.note)) {
                 ui.ctx().copy_text(n.text.clone());
                 st.toast(if n.format() == Format::Markdown { "Copied as Markdown" } else { "Copied" });
             }
@@ -2222,6 +2348,7 @@ fn apply(ui: &egui::Ui, st: &mut AppState, action: Action) {
         Action::CreateLinked(dest) => linking::create_linked(st, &dest),
         Action::RetryLinks => linking::retry(st),
         Action::DismissLinkProblems => st.notes_ui.link_problems.clear(),
+        Action::Link(link) if st.outside.is_some() => outside::follow_link(ui, st, &link),
         Action::Link(link) => handle_link(ui, st, &link),
         Action::History => history::open(st),
         Action::Print => super::print::request(st),
@@ -2244,6 +2371,7 @@ fn apply(ui: &egui::Ui, st: &mut AppState, action: Action) {
             nui.scroll_to = Some(rel);
         }
         Action::Go(back) => trail::go(st, back),
+        Action::Outside(cmd) => outside::apply(ui, st, cmd),
         Action::InsertImage => {
             // The chosen file goes where the caret is now, even if typing moves on.
             let mark = st.open_note.as_ref().map(|n| st.editor.mark_caret(&n.text, 1));
@@ -2335,10 +2463,7 @@ fn new_note(st: &mut AppState, folder: Option<&str>, name: NewName, format: Form
 /// [`new_note`] with the file's extension as given: a link to `config.yml`
 /// makes `config.yml`, which the same link then finds again.
 fn new_file(st: &mut AppState, folder: Option<&str>, name: NewName, ext: &str, content: &str, caret: Caret) -> Option<String> {
-    // Save the open note first: if that fails, the editor stays on it and no
-    // unused file is created.
-    commit_title(st);
-    if !st.save_open_note() {
+    if !saved_before_new(st) {
         return None;
     }
     let folder = match folder {
@@ -2406,7 +2531,18 @@ fn in_format(markdown: String, format: Format) -> String {
     if format == Format::Text { plain_text(&markdown) } else { markdown }
 }
 
+/// Save what is open (a note, or a document from another folder) before
+/// anything is made in the Notes database: if it can't be saved, the
+/// editor stays on it and nothing is made, not even a folder.
+fn saved_before_new(st: &mut AppState) -> bool {
+    commit_title(st);
+    st.save_open_note() && st.flush_outside()
+}
+
 fn new_from_template(st: &mut AppState, t: Template) {
+    if !saved_before_new(st) {
+        return;
+    }
     let Some(folder) = target_folder(st) else { return };
     let today = st.today;
     let format = note_template_format(st);
@@ -2417,6 +2553,9 @@ fn new_from_template(st: &mut AppState, t: Template) {
 }
 
 fn open_daily(st: &mut AppState) {
+    if !saved_before_new(st) {
+        return;
+    }
     // Settings > Notes > Daily notes; a name that can't be a notebook is "Daily".
     let name = st.settings.daily_notebook();
     // Notebooks are listed by their composed (NFC) names.
@@ -4033,21 +4172,33 @@ mod tests {
         let ctx = egui::Context::default();
         ctx.set_fonts(theme::builtin_fonts());
         let run = |st: &mut AppState, actions: Vec<Action>, width: f32| {
-            let input = egui::RawInput {
-                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(width, 800.0))),
-                focused: true,
-                ..Default::default()
-            };
             let mut actions = Some(actions);
-            let _ = ctx.run_ui(input, |ui| {
-                egui::Panel::left("sidebar").show(ui, |ui| sidebar(ui, st));
-                egui::CentralPanel::default().show(ui, |ui| {
-                    central(ui, st);
-                    for a in actions.take().unwrap_or_default() {
-                        apply(ui, st, a);
-                    }
+            // A note an action asks for is made once the page is drawn: on
+            // the next pass, as in the app.
+            for pass in 0..2 {
+                if pass == 1
+                    && st.notes_ui.request_new.is_none()
+                    && st.notes_ui.request_note.is_none()
+                    && !st.notes_ui.request_home
+                    && st.notes_ui.request_keep.is_none()
+                {
+                    break;
+                }
+                let input = egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(width, 800.0))),
+                    focused: true,
+                    ..Default::default()
+                };
+                let _ = ctx.run_ui(input, |ui| {
+                    egui::Panel::left("sidebar").show(ui, |ui| sidebar(ui, st));
+                    egui::CentralPanel::default().show(ui, |ui| {
+                        central(ui, st);
+                        for a in actions.take().unwrap_or_default() {
+                            apply(ui, st, a);
+                        }
+                    });
                 });
-            });
+            }
         };
         let open_rel = |st: &AppState| st.open_note.as_ref().map(|n| n.rel.clone()).unwrap_or_default();
         let errors = |st: &AppState| st.toasts.iter().filter(|t| t.kind == ToastKind::Error).count();
@@ -4055,11 +4206,11 @@ mod tests {
         // Empty state, then Cmd+Shift+N: creates the "Notes" notebook + a note.
         run(&mut st, vec![], 1280.0);
         assert!(st.open_note.is_none());
-        st.notes_ui.request_new_note = true;
+        st.notes_ui.request_new = Some(NewItem::Note(None));
         run(&mut st, vec![], 1280.0);
         run(&mut st, vec![], 1280.0);
         assert_eq!(open_rel(&st), "Notes/Untitled.md");
-        assert!(!st.notes_ui.request_new_note);
+        assert!(st.notes_ui.request_new.is_none());
 
         // Renaming from the title field renames the file (sanitised).
         st.notes_ui.title_buf = "Week 1: Intro".into();
@@ -4282,6 +4433,116 @@ mod tests {
         assert_eq!(find_heading(&items, "missing"), None);
         assert_eq!(find_heading(&items, "!!!"), None);
         assert_eq!(slug(" Hello World "), "hello-world");
+    }
+
+    /// A document from another folder: a link into the Notes database opens
+    /// the note at the heading it names; while the document can't be saved
+    /// (another app's version waits), New note, a template and the daily
+    /// note make nothing, not even a folder.
+    #[test]
+    fn documents_from_other_folders_link_into_notes_and_hold_back_new_ones() {
+        use crate::storage::Storage;
+        let base = std::env::temp_dir().join(format!("magnetite-outside-ui-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let (root, elsewhere) = (base.join("Magnetite"), base.join("Elsewhere"));
+        std::fs::create_dir_all(&elsewhere).unwrap();
+        let mut st = AppState::new(Storage::new(root.clone()));
+        let plan = "# Plan\n\nIntro\n\n## Goals\nLearn\n";
+        st.notes.create_note("", "Plan", Format::Markdown, plan).unwrap();
+        let doc = elsewhere.join("Doc.md");
+        std::fs::write(&doc, "See [goals](../Magnetite/Notes%20database/Plan.md#Goals).\n").unwrap();
+        let ctx = egui::Context::default();
+        ctx.set_fonts(theme::builtin_fonts());
+        let run = |st: &mut AppState, actions: Vec<Action>| {
+            let input = egui::RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(1280.0, 800.0))), focused: true, ..Default::default() };
+            let mut actions = Some(actions);
+            let _ = ctx.run_ui(input, |ui| {
+                egui::CentralPanel::default().show(ui, |ui| {
+                    central(ui, st);
+                    for a in actions.take().unwrap_or_default() {
+                        apply(ui, st, a);
+                    }
+                });
+            });
+        };
+        assert!(outside::open_path(&mut st, &doc));
+        run(&mut st, vec![Action::Link("../Magnetite/Notes%20database/Plan.md#Goals".into())]);
+        assert!(st.outside.is_none());
+        assert_eq!(st.open_note.as_ref().map(|n| n.rel.as_str()), Some("Plan.md"));
+        let (at, _) = editor::selection(&st.editor);
+        assert!(plan.chars().skip(at).collect::<String>().starts_with("## Goals"), "{at}");
+
+        // Another app's version waits for a choice.
+        assert!(outside::open_path(&mut st, &doc));
+        let open = st.outside.as_mut().unwrap();
+        open.note.text.push_str("Mine.");
+        open.note.last_edit = Some(std::time::Instant::now());
+        std::fs::write(&doc, "Theirs.").unwrap();
+        assert!(!st.flush_outside());
+        let names = |dir: &std::path::Path| {
+            let mut names: Vec<String> = std::fs::read_dir(dir).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect();
+            names.sort();
+            names
+        };
+        let before = names(&st.notes.root);
+        st.notes_ui.request_new = Some(NewItem::Note(None));
+        run(&mut st, vec![]);
+        new_from_template(&mut st, Template::Lecture);
+        open_daily(&mut st);
+        assert_eq!(names(&st.notes.root), before);
+        assert!(st.outside.is_some() && st.open_note.is_none());
+        assert_eq!(std::fs::read_to_string(&doc).unwrap(), "Theirs.");
+
+        // Copied into notes, the unsaved version is kept as a note (once
+        // the page is drawn, with what was typed just before).
+        run(&mut st, vec![Action::Outside(outside::Cmd::CopyIntoNotes)]);
+        assert!(st.outside.is_some() && st.notes_ui.request_keep.is_some());
+        run(&mut st, vec![]);
+        assert!(st.outside.is_none());
+        assert!(st.open_note.as_ref().is_some_and(|n| n.text.ends_with("Mine.")));
+        assert_eq!(std::fs::read_to_string(&doc).unwrap(), "Theirs.");
+        // A note that can't be opened leaves the document open.
+        assert!(outside::open_path(&mut st, &doc));
+        assert!(!st.open_note("Missing.md"));
+        assert!(st.outside.is_some());
+        // Too large for a note: nothing is copied.
+        st.notes.scan();
+        let notes = st.notes.notes().count();
+        st.outside.as_mut().unwrap().note.text = "a".repeat(crate::notes::store::MAX_EDIT_BYTES as usize + 1);
+        run(&mut st, vec![Action::Outside(outside::Cmd::CopyIntoNotes)]);
+        run(&mut st, vec![]);
+        st.notes.scan();
+        assert_eq!(st.notes.notes().count(), notes);
+        assert!(st.outside.is_some());
+        // Nor with a NUL character near the start, which a note couldn't open.
+        "a\0b".clone_into(&mut st.outside.as_mut().unwrap().note.text);
+        run(&mut st, vec![Action::Outside(outside::Cmd::CopyIntoNotes)]);
+        run(&mut st, vec![]);
+        st.notes.scan();
+        assert_eq!(st.notes.notes().count(), notes);
+        assert!(st.outside.is_some());
+        // Back to all notes: saved, then closed.
+        "Short.".clone_into(&mut st.outside.as_mut().unwrap().note.text);
+        run(&mut st, vec![Action::CloseNote]);
+        assert!(st.outside.is_some() && st.notes_ui.request_home);
+        run(&mut st, vec![]);
+        assert!(st.outside.is_none() && st.open_note.is_none());
+        assert_eq!(std::fs::read_to_string(&doc).unwrap(), "Short.");
+        // A note picked in the sidebar or a list opens once the page has
+        // been drawn (what was typed is then in the document), and the
+        // document is saved before it goes.
+        assert!(outside::open_path(&mut st, &doc));
+        let open = st.outside.as_mut().unwrap();
+        "Saved first.".clone_into(&mut open.note.text);
+        open.note.last_edit = Some(std::time::Instant::now());
+        run(&mut st, vec![Action::Open("Plan.md".into())]);
+        assert!(st.outside.is_some());
+        assert_eq!(st.notes_ui.request_note.as_deref(), Some("Plan.md"));
+        run(&mut st, vec![]);
+        assert!(st.outside.is_none() && st.notes_ui.request_note.is_none());
+        assert_eq!(st.open_note.as_ref().map(|n| n.rel.as_str()), Some("Plan.md"));
+        assert_eq!(std::fs::read_to_string(&doc).unwrap(), "Saved first.");
+        std::fs::remove_dir_all(base).unwrap();
     }
 
     #[test]

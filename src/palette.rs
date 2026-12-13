@@ -382,6 +382,7 @@ enum Cmd {
     View(ViewMode),
     NewTask,
     NewNote,
+    OpenFile,
     NewList,
     NewFolder,
     ToggleCompleted,
@@ -492,6 +493,9 @@ struct DataKey {
     sort: SortBy,
     focus_mode: bool,
     section: Section,
+    /// The open note or document: the rows that print it or show its
+    /// versions name it, and act on whatever is open.
+    document: (Option<String>, Option<std::path::PathBuf>),
     /// Due labels ("Tomorrow") and overdue colors depend on the clock: the
     /// minute keeps both current without rebuilding on every frame.
     minute: NaiveDateTime,
@@ -514,6 +518,7 @@ impl DataKey {
             sort: st.settings.sort,
             focus_mode: st.focus_mode,
             section: st.section,
+            document: (st.open_note.as_ref().map(|n| n.rel.clone()), st.outside.as_ref().map(|d| d.path.clone())),
             minute: st.now.with_second(0).and_then(|t| t.with_nanosecond(0)).unwrap_or(st.now),
         }
     }
@@ -702,6 +707,7 @@ fn commands(st: &AppState) -> Vec<CmdInfo> {
     let none = String::new;
     push(Cmd::NewTask, "New task".into(), "add create todo item quick", "+", none(), keys(Shortcut::NewTask));
     push(Cmd::NewNote, "New note".into(), "add create markdown write page document", "\u{1f4dd}", none(), keys(Shortcut::NewNote));
+    push(Cmd::OpenFile, "Open file\u{2026}".into(), "document load folder outside edit anywhere txt md tex", "\u{1f4c2}", none(), keys(Shortcut::OpenFile));
     for s in Smart::ALL {
         let kw = match s {
             Smart::Today => "smart list due now overdue",
@@ -783,6 +789,10 @@ fn commands(st: &AppState) -> Vec<CmdInfo> {
     push(Cmd::CheckUpdates, "Check for updates".into(), "update upgrade new version release install download latest", "\u{2b07}", none(), none());
     push(Cmd::SaveNow, "Save now".into(), "write disk sync", "\u{1f4be}", none(), keys(Shortcut::Save));
     push(Cmd::ReloadNotes, "Reload notes from disk".into(), "rescan refresh files sync", "\u{1f504}", none(), none());
+    if let Some(doc) = st.outside.as_ref() {
+        let label = format!("Print {}\u{2026}", quoted(doc.label(), 40));
+        push(Cmd::PrintNote, label.into(), "printer paper pdf save export", "\u{1f5a8}", none(), keys(Shortcut::PrintNote));
+    }
     if let Some(note) = st.open_note.as_ref() {
         let label = format!("Version history of {}", quoted(note.title(), 40));
         push(Cmd::NoteHistory, label.into(), "versions earlier previous restore revisions changes undo", "\u{1f552}", none(), keys(Shortcut::VersionHistory));
@@ -799,7 +809,7 @@ fn cmd_available(st: &AppState, c: Cmd) -> bool {
     let notes = st.settings.notes_section;
     match c {
         Cmd::Go(_) | Cmd::View(_) | Cmd::NewTask | Cmd::NewList | Cmd::NewFolder | Cmd::ToggleCompleted | Cmd::Sort(_) | Cmd::GoTasks => tasks,
-        Cmd::NewNote | Cmd::GoNotes | Cmd::Graph | Cmd::ReloadNotes | Cmd::NoteHistory | Cmd::PrintNote => notes,
+        Cmd::NewNote | Cmd::OpenFile | Cmd::GoNotes | Cmd::Graph | Cmd::ReloadNotes | Cmd::NoteHistory | Cmd::PrintNote => notes,
         Cmd::GoCalendar | Cmd::NewEvent | Cmd::ImportCalendar | Cmd::SubscribeCalendar | Cmd::ExportCalendar => st.settings.calendar_section,
         _ => true,
     }
@@ -1324,7 +1334,11 @@ fn run_command(st: &mut AppState, c: Cmd) {
         }
         Cmd::NewNote => {
             st.section = Section::Notes;
-            st.notes_ui.request_new_note = true;
+            st.notes_ui.request_new = Some(crate::notes::ui::NewItem::Note(None));
+        }
+        Cmd::OpenFile => {
+            st.section = Section::Notes;
+            st.notes_ui.request_open_file = true;
         }
         Cmd::NewList => {
             st.name_dialog = Some((NameDialog::NewList { folder: context_folder(st) }, String::new()));
@@ -2110,7 +2124,7 @@ mod tests {
         assert!(matches!(st.name_dialog, Some((NameDialog::NewList { folder: Some(f) }, _)) if f == folder));
         activate(st, &Target::Cmd(Cmd::NewNote));
         assert_eq!(st.section, Section::Notes);
-        assert!(st.notes_ui.request_new_note);
+        assert_eq!(st.notes_ui.request_new, Some(crate::notes::ui::NewItem::Note(None)));
         // Printing waits for the note page, like the button and the keys.
         let week = st.notes.create_note("", "Week 1", crate::notes::format::Format::Markdown, "Cells").unwrap();
         st.notes.scan();
@@ -2119,6 +2133,14 @@ mod tests {
         activate(st, &Target::Cmd(Cmd::PrintNote));
         assert_eq!(st.section, Section::Notes);
         assert_eq!(st.notes_ui.request_print.as_deref(), Some(week.as_str()));
+        st.notes_ui.request_print = None;
+        // The rows that name the open note are rebuilt when another opens.
+        let week2 = st.notes.create_note("", "Week 2", crate::notes::format::Format::Markdown, "More").unwrap();
+        st.notes.scan();
+        let key = DataKey::of(st);
+        assert!(st.open_note(&week2));
+        assert_ne!(DataKey::of(st), key);
+        assert!(build_items(st, ">print", &[], "").iter().any(|i| i.label.contains("Week 2")));
         activate(st, &Target::Cmd(Cmd::NewTask));
         assert_eq!(st.section, Section::Tasks);
         assert!(st.focus_quick_add);

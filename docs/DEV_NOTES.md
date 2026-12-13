@@ -50,7 +50,8 @@ Key shared APIs:
   priority_color, list_color, pill, ellipsize, date_picker_button, time_picker}`.
 * Notes: `st.notes: NoteStore` (notes/store.rs), `st.open_note: Option<OpenNote>`,
   `st.open_note(rel)`, `st.flush_note()`. `OpenNote.last_edit = Some(Instant::now())` after edits
-  triggers idle auto-save in app.rs.
+  triggers idle auto-save in app.rs. `st.outside` is a document opened from another folder (see
+  "Documents from other folders"); it and `st.open_note` are never both set.
 
 ## Desktop design conventions
 
@@ -338,6 +339,101 @@ nothing here may lose a file, and nothing may leave the folder half-moved.
   The folder dialog does the same (`FolderDialog::drawn`, `confirm`). Its result goes to
   `st.folder_request`, which the shell takes with `take_folder_request`.
 
+## Documents from other folders (`notes/outside.rs`, `notes/ui/outside.rs`)
+
+**Open file…** (home page, + menu, palette, `Shortcut::OpenFile`), a dropped document, a link in
+such a document, the recent list and Back/Forward all go through `ui::outside::open_path`. A drop,
+the chooser's answer and the recent list set `request_open` (`request_open()`), and `leave` opens
+it once the editor has applied what was typed, like Back/Forward. New note, a new document, a
+template, the daily note (`request_new`, a `NewItem`) and a note picked in the sidebar or a list
+(`Action::Open` sets `request_note`, as does Enter in the sidebar filter) wait there too: the sidebar acts before the editor draws. Returning to all
+notes (`Action::CloseNote`, `Cmd::Close`) sets `request_home` and goes the same way. Everything that makes a note first
+saves what is open (`saved_before_new`), so a document that can't be saved keeps the Notes
+database unchanged, folders included.
+`outside::place` canonicalizes the path first: a file inside `Notes database` opens as a note, a
+hidden one there (`.history`, `.trash`, dotfiles) or anything else inside the Magnetite folder is
+refused, and only the rest becomes `Place::Outside`. So nothing reaches Magnetite's own files by
+this route, and a `..` or a symlink can't make a note look like an outside file or the reverse.
+
+* **One open document.** `st.outside: Option<Box<OutsideDoc>>` holds an `OpenNote` (its `rel` is
+  the file name, plus `.txt` when the extension has no `Format`, so it is edited as plain text) and
+  the folder its picture links resolve against. A link to an attachment (`is_file_link`) opens
+  with the system's app only once the resolved file is a regular file whose own name is an
+  attachment kind (`openable_attachment`), so `photo.png` that links to a script isn't run. A
+  picture's Open does the same with `attach::looks_like_image`, and opens the resolved file. Opening a note saves it (`flush_outside`) and
+  closes it only once the note is open; opening it saves and closes the note. Return to all notes
+  (`request_home`) saves and closes either. The editor gets `links: None`, so
+  it never suggests or rewrites note links, and it never writes: dropped pictures are refused with
+  a toast, since copying them would mean writing beside the file.
+* **Writing only the file.** `OutsideDoc::save` writes through `storage::temp_file_in` beside the
+  file and renames it over, after copying the permissions (and group, extended attributes and
+  access list on macOS and Linux; on Linux, attributes the temporary file got from the folder, such
+  as a default access list, are removed, and the mode is set again after). It writes in place
+  instead (`write_in_place`: write, `set_len`, sync) when a rename would change what the file is
+  (`replace_keeps_identity`): a hard link (on Windows too, from `GetFileInformationByHandle`), a
+  file owned by another account, a group that can't be set, a folder that refuses new files, or a
+  file whose extended attributes or access list can't be copied to the new one (`copy_attributes`).
+  An in-place write opens the file without following a link (`O_NOFOLLOW` on macOS and Linux) and
+  checks that what it opened is the file it checked (`unchanged_since` on the open handle), so a
+  link or file put in its place meanwhile is never written. It reads what the file held first and
+  writes it back if the write fails part way;
+  only if that fails too is the error `PartlyWritten` (`SaveError::Unfinished`): the doc is
+  `unfinished` (dirty even after an undo), keeps the `Version` of what was `left`, read from the
+  handle it wrote through (never a second look at the path), and clears any conflict. Its text is
+  never offered as another app's version, and the next save finishes it, but only while the file
+  is still what the stopped save left. When the file changed since (another app, or only its
+  permissions: the change time moves either way) or the handle couldn't say what it left, nothing
+  is assumed (`ask_after_stopped_save`): `conflict` is set but `unfinished` stays, so the page says
+  the file may hold part of this text, offers Keep mine, Use the file as it is and Keep both, and
+  the text stays unsaved (even after an undo) until a save works or the user chooses. The stamp kept after a save is the written file's own metadata, never a
+  second look at the path. Text over `MAX_EDIT_BYTES`, or with a NUL in its first 8 KB, isn't saved
+  (`SaveError::Refused`, `refused`): written, the file couldn't be opened again. A failed save is
+  kept in `failed` for the indicator until one works. It never makes a folder. `save` passes the
+  `Version` of what it read, and `write_over` refuses (`ChangedMeanwhile`, which becomes a
+  conflict) when the file changed since (same file, size, modification time and, on Unix, change
+  time, which a sync tool that puts the old time back can't keep), checking again just before the
+  rename. A `Version` is the metadata plus, on Windows, the volume serial number and file index
+  from the handle (`file_info`), so a file put in its place there with the same size and times
+  isn't taken for it. A write
+  by another app in the instant between that last check and the rename is still replaced: no
+  system offers a rename that replaces only an unchanged file. A file deleted while open is made again only if
+  its folder is still there, on the same device (`folder_there`, `dir_dev`: an empty mount point
+  left by a removed drive isn't; on Windows the volume serial number, so a drive letter given to
+  another volume isn't either), with `rename_no_replace` (`MoveFileExW` without replacing on
+  Windows) and its old permissions, and the doc says so. One with an access list of its own
+  (`own_access`, `has_access_list`: macOS and Linux) isn't made again, since a new file wouldn't
+  get that list; the page offers Copy into notes instead (`saves_again`).
+* **Never writing what can't be written.** A read-only file (permissions, macOS locked flags or
+  `access(W_OK)`) or one that isn't UTF-8 opens `locked` (`lock_for`; `Encoding` first, since it
+  stays when the file is made writable): the editor is read-only, edits are put back with
+  `take_back` and one toast, and saving does nothing. Reads use `O_NONBLOCK`, accept
+  only regular files and stop at `MAX_EDIT_BYTES`, so a FIFO or a huge file can't hang the window.
+  `check_disk` follows permission changes (`refresh_lock`), but never locks unsaved edits, and
+  keeps the latest permissions for a file saved again after it is deleted. Text that reads the
+  same but whose bytes became (or stopped being) UTF-8 counts as changed.
+* **Where the path leads.** `path` and `dir` were resolved when the file opened. Every look and
+  every save resolves them again (`moved_away`): if the file or a folder on its way became a link
+  to another place (perhaps into the Magnetite folder), `elsewhere` is set and nothing is read or
+  written there until it leads back. The page offers Copy into notes and Close without saving.
+* **Other apps.** `check_disk` runs on the Notes rescan cadence (a stamp check, with a full read
+  when the window regains focus). Without unsaved edits the doc takes the new text (`Disk::Reloaded`). With
+  unsaved edits it sets `conflict` and nothing is written until the user picks Keep mine, Use
+  theirs or Keep both (theirs stays in the file, ours becomes a new note in the Notes database).
+  Keep both reads theirs first (`theirs`, then `take_theirs`), so a failed read makes no note.
+  Autosave in `app.rs` skips a doc in conflict, and the save indicator shows Not saved while edits
+  wait for the user (`OutsideDoc::held`). Copy into notes and Keep both are done in `leave`
+  (`request_keep`), once what was typed is in the text they copy. `load` (Use theirs, a reload)
+  takes the access list state of the version it loads. Copy into notes saves first where it can; where it
+  can't, the note keeps the edits. It refuses text a note can't hold (too large, or a NUL in its
+  first 8 KB) and keeps the document open, with its edits still waiting to be saved, unless the
+  note opened: what the copy set aside (`set_aside`, an `Aside`: saved state, a stopped save, a
+  failed one) is put back with `restore`.
+* **Recent list.** `Settings/recent-files.json` (`Storage::recent_files_path`) keeps up to
+  `RECENT_MAX` absolute paths, read the first time the home page shows. Only paths: no text. A
+  path that isn't valid Unicode is left out (`listable`), so it never stops the list saving.
+* No version history, no link index entry and no backlinks for these documents. Print goes
+  through `print::print_outside` with the document's folder as the root for pictures.
+
 ## MCP server (`mcp/`)
 
 `magnetite mcp` serves the Model Context Protocol on stdio for AI assistants. `tools.rs` holds the
@@ -425,6 +521,11 @@ frame, which starts what was asked and takes in results. Nothing touches the net
   step leaves the installed copy alone and removes the staging folder, except when the previous
   version couldn't be put back: that folder loses its marker, is kept, and the message names it
   (if removing the marker fails, the sweep still skips it while its program is missing).
+* **Quitting with typing queued:** while the editor was drawn this pass (`editor_pass`) and isn't
+  `editor::settled` (input queued, or an input method composition, whose text is in the buffer
+  but not yet typed), `guard_close` cancels the close and waits while `editor::queued` goes down
+  (`close_wait`), then closes; if it stops for `CLOSE_WAIT_FRAMES`, it brings the window back
+  and asks before quitting and discarding all unsaved changes.
 * **Restart:** `Event::Installed` sends `ViewportCommand::Close`, so `guard_close` saves as for
   any quit (a failed save keeps the window, and the page offers Restart now). After
   `run_native` returns (the shell's `on_exit` has freed the folder and its lock), `main` calls `restart_if_installed` (via
@@ -741,7 +842,9 @@ decoding, textures) and `view` (layout and drawing in the editor and reading vie
   note page is drawn and once `editor::settled`, so text typed just before the key is in the
   note that is saved and left (input queued behind commands is written a command a frame and
   waited for while it goes down; if it stops, Notes stays and says so rather than drop it. An
-  input method composition is waited for a few frames). Going saves the open note
+  input method composition is waited for a few frames). While input is queued, both editors keep
+  the focus through a click on something that takes no typing (`editor::keep_focus`), so a click
+  on a sidebar row doesn't drop it. Going saves the open note
   first (and names it) and stays if it can't be saved; a note that can't be opened is passed over.
 * `Action::GoBack`/`GoForward` are only taken while Notes is showing, so Alt+Left keeps its usual
   meaning elsewhere.

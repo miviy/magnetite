@@ -232,6 +232,10 @@ pub struct AppState {
     pub welcome: Option<Box<crate::welcome::Wizard>>,
     /// The dialog that moves or changes the folder (Settings > Data & storage).
     pub folder_dialog: Option<Box<crate::welcome::FolderDialog>>,
+    /// A document opened from a folder outside the Magnetite folder, shown
+    /// in Notes instead of a note. At most one of it and `open_note` is
+    /// open: opening either saves and closes the other.
+    pub outside: Option<Box<crate::notes::outside::OutsideDoc>>,
 }
 
 impl AppState {
@@ -334,6 +338,7 @@ impl AppState {
             folder_request: None,
             welcome: None,
             folder_dialog: None,
+            outside: None,
         }
     }
 
@@ -593,17 +598,20 @@ impl AppState {
         self.store.tasks.iter().filter(|t| t.is_overdue(self.now)).count()
     }
 
-    /// Open a note in the editor, saving the current one first.
-    /// Returns false (and toasts) on failure.
+    /// Open a note in the editor, saving the current one (or the document
+    /// from another folder) first. Returns false (and toasts) on failure.
     pub fn open_note(&mut self, rel: &str) -> bool {
         if self.open_note.as_ref().is_some_and(|n| n.rel == rel) {
             self.section = Section::Notes;
             self.notes_ui.note_opened();
             return true;
         }
-        if !self.save_open_note() { return false; }
+        // The document from another folder is saved, and closed only once
+        // the note is open: if the note can't be, it stays.
+        if !self.save_open_note() || !self.flush_outside() { return false; }
         match self.notes.open(rel) {
             Ok(n) => {
+                self.outside = None;
                 self.open_note = Some(n);
                 // It shows instead of the graph.
                 self.notes_ui.note_opened();
@@ -640,6 +648,62 @@ impl AppState {
                 false
             }
         }
+    }
+
+    /// Save the document open from another folder if it has unsaved
+    /// changes. Returns false (and says why) when it couldn't be saved; a
+    /// version another app saved waits for the user's choice, which the
+    /// page above the text asks for.
+    pub fn flush_outside(&mut self) -> bool {
+        use crate::notes::outside::{SaveError, Saved};
+        let Some(doc) = self.outside.as_mut() else { return true };
+        let was_waiting = doc.conflict.is_some();
+        let was_elsewhere = doc.elsewhere;
+        let was_refused = doc.refused;
+        let result = doc.save();
+        let name = doc.label().to_owned();
+        match result {
+            Ok(Saved::Nothing | Saved::Written) => true,
+            Ok(Saved::Recreated) => {
+                self.toast(format!("\u{201c}{name}\u{201d} had been moved or deleted, so it was saved again in its folder"));
+                true
+            }
+            Err(SaveError::Elsewhere) => {
+                if !was_elsewhere {
+                    self.toast_err(format!("\u{201c}{name}\u{201d} now leads to another place, so it wasn\u{2019}t saved. Your text is still open."));
+                }
+                false
+            }
+            Err(SaveError::Changed) => {
+                if !was_waiting {
+                    self.toast_err(format!("\u{201c}{name}\u{201d} was changed in another app. Choose which version to keep, above the text."));
+                }
+                false
+            }
+            Err(SaveError::Refused(why)) => {
+                if was_refused != Some(why) {
+                    self.toast_err(format!("\u{201c}{name}\u{201d} wasn\u{2019}t saved: {why}."));
+                }
+                false
+            }
+            Err(e) => {
+                self.toast_err(format!("Could not save \u{201c}{name}\u{201d}: {e}"));
+                false
+            }
+        }
+    }
+
+    /// Close the document open from another folder, saving it first. It
+    /// stays open (and false is returned) when it couldn't be saved.
+    pub fn leave_outside(&mut self) -> bool {
+        if self.outside.is_none() {
+            return true;
+        }
+        if !self.flush_outside() {
+            return false;
+        }
+        self.outside = None;
+        true
     }
 
     /// Save edits and apply the naming policy. Explicit file operations use
@@ -698,6 +762,9 @@ impl AppState {
     pub fn save_all(&mut self) -> bool {
         // A filename change can also update a task link and its naming record.
         let mut saved = self.save_open_note();
+        if !self.flush_outside() {
+            saved = false;
+        }
         if let Err(e) = self.save_tasks() {
             self.toast_err(format!("Could not save tasks: {e}"));
             saved = false;

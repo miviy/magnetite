@@ -83,24 +83,40 @@ thread_local! {
 /// Print the open document once the editor has taken what was typed before
 /// (on the next pass of the note page, or a few later; see `ui::leave`).
 pub(crate) fn request(st: &mut AppState) {
+    st.notes_ui.request_print_outside = st.outside.as_ref().map(|d| d.path.clone());
     st.notes_ui.request_print = st.open_note.as_ref().map(|n| n.rel.clone());
 }
 
 /// Print the open document, or say why it can't be printed.
-#[cfg_attr(test, allow(unreachable_code))]
 pub(crate) fn print_open_note(st: &mut AppState) {
     let Some(note) = st.open_note.as_ref() else { return };
-    #[cfg(test)]
-    return PRINTED.with_borrow_mut(|printed| printed.push(note.text.clone()));
     let format = note.format().editing(st.settings.markdown_in_text);
-    let title = format::label(&note.rel).to_owned();
-    let root = st.notes.root.clone();
+    let (text, rel, root) = (note.text.clone(), note.rel.clone(), st.notes.root.clone());
+    print_text(st, &text, &rel, format, &root);
+}
+
+/// Print the document open from another folder: its pictures are found
+/// beside it, and it is titled by its file name.
+pub(crate) fn print_outside(st: &mut AppState) {
+    let Some(doc) = st.outside.as_ref() else { return };
+    let format = doc.format().editing(st.settings.markdown_in_text);
+    let (text, name, dir) = (doc.note.text.clone(), doc.name.clone(), doc.dir.clone());
+    print_text(st, &text, &name, format, &dir);
+}
+
+/// Print `text`, a document at `rel` under `root` (which its picture links
+/// are relative to), or say why it can't be printed.
+#[cfg_attr(test, allow(unreachable_code, unused_variables))]
+fn print_text(st: &mut AppState, text: &str, rel: &str, format: Format, root: &Path) {
+    #[cfg(test)]
+    return PRINTED.with_borrow_mut(|printed| printed.push(text.to_owned()));
+    let title = format::label(rel).to_owned();
     let native = cfg!(target_os = "macos")
-        && print_natively(&page(&note.text, &note.rel, format, &root, Medium::TextView), &title).is_ok();
+        && print_natively(&page(text, rel, format, root, Medium::TextView), &title).is_ok();
     if native {
         return;
     }
-    match write_page(&std::env::temp_dir(), &page(&note.text, &note.rel, format, &root, Medium::Browser)) {
+    match write_page(&std::env::temp_dir(), &page(text, rel, format, root, Medium::Browser)) {
         // The opener is watched: if it can't open the page, a message says so.
         Ok(path) => super::ui::spawn_helper(st, super::ui::open_command(&path), "the page to print"),
         Err(e) => st.toast_err(format!("Could not prepare the page to print: {e}")),

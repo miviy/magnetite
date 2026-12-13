@@ -24,6 +24,8 @@ use crate::widgets::{self, NavMark};
 const TASK_SAVE_DEBOUNCE: Duration = Duration::from_millis(600);
 /// How often a font file that couldn't be used is looked at again.
 const FONT_RECHECK: Duration = Duration::from_secs(3);
+/// Frames a close waits for queued typing that stopped going down.
+const CLOSE_WAIT_FRAMES: u16 = 30;
 
 /// Count the whole sidebar together. A tag can occur more than once on an
 /// imported task; count it once while retaining the first spelling for display.
@@ -76,6 +78,9 @@ pub struct MagnetiteApp {
     /// Deadline for the next automatic task/settings save or retry.
     save_due: Option<Instant>,
     discard_on_exit: bool,
+    /// A close waiting for typing the editor still has to write: frames
+    /// waited, and how much was queued at the last look.
+    close_wait: Option<(u16, usize)>,
     was_focused: bool,
     keyboard_focus_last_frame: bool,
     /// Calls from AI assistants (`magnetite mcp`), answered between frames.
@@ -99,6 +104,7 @@ impl MagnetiteApp {
             fonts_pending: false,
             save_due: None,
             discard_on_exit: false,
+            close_wait: None,
             update_notice: None,
             was_focused: true,
             keyboard_focus_last_frame: false,
@@ -309,7 +315,8 @@ impl MagnetiteApp {
             let settings = st.show_settings;
             let tasks = st.section == Section::Tasks && st.settings.tasks_section && !settings;
             let calendar = st.section == Section::Calendar && st.settings.calendar_section && !settings;
-            let note = st.section == Section::Notes && st.settings.notes_section && st.open_note.is_some() && !settings;
+            let open = st.open_note.is_some() || st.outside.is_some();
+            let note = st.section == Section::Notes && st.settings.notes_section && open && !settings;
             let typing = ctx.memory(|m| m.focused().is_some()) || (tasks && st.focus_quick_add);
             let task_actions = tasks && !typing && !st.palette.open && !egui::Popup::is_any_open(ctx);
             st.key_scopes = Active {
@@ -417,7 +424,11 @@ impl MagnetiteApp {
             }
             Action::NewNote => {
                 st.section = Section::Notes;
-                st.notes_ui.request_new_note = true;
+                st.notes_ui.request_new = Some(crate::notes::ui::NewItem::Note(None));
+            }
+            Action::OpenFile => {
+                st.section = Section::Notes;
+                st.notes_ui.request_open_file = true;
             }
             Action::VersionHistory => {
                 if !st.notes_ui.close_history() {
@@ -509,6 +520,19 @@ impl MagnetiteApp {
         }
 
         let idle = Duration::from_secs_f32(self.st.settings.autosave_secs);
+        // A document from another folder saves like a note. While another
+        // app's version waits for the user's choice it isn't tried again.
+        if let Some(edited) = self.st.outside.as_ref().filter(|d| d.conflict.is_none()).and_then(|d| d.note.last_edit) {
+            let remaining = (edited + idle).saturating_duration_since(now);
+            if !remaining.is_zero() || self.st.editor.composing() {
+                want(remaining.max(Duration::from_millis(250)));
+            } else if self.st.flush_outside() {
+                ctx.request_repaint();
+            } else if let Some(doc) = self.st.outside.as_mut().filter(|d| d.conflict.is_none()) {
+                doc.note.last_edit = Some(now + Duration::from_secs(5));
+                want(idle + Duration::from_secs(5));
+            }
+        }
         if let Some(edited) = self.st.open_note.as_ref().and_then(|note| note.last_edit) {
             let remaining = (edited + idle).saturating_duration_since(now);
             if !remaining.is_zero() || self.st.editor.composing() {
@@ -593,7 +617,47 @@ impl MagnetiteApp {
     }
 
     fn guard_close(&mut self, ctx: &egui::Context) {
-        if self.discard_on_exit || !ctx.input(|i| i.viewport().close_requested()) { return; }
+        let asked = ctx.input(|i| i.viewport().close_requested());
+        if self.discard_on_exit || !(asked || self.close_wait.is_some()) { return; }
+        // Typing the editor still has to write (a command a frame), and
+        // text still being composed with an input method, go into the note
+        // or document first: the close waits while that settles, then is
+        // asked again. Only an editor on screen this pass can settle.
+        let shown = self.st.notes_ui.editor_pass == Some(ctx.cumulative_pass_nr());
+        let queued = crate::notes::editor::queued(&self.st.editor);
+        if shown && !crate::notes::editor::settled(&self.st.editor) {
+            if asked {
+                ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            }
+            let (waits, last) = self.close_wait.get_or_insert((0, queued));
+            if queued < *last {
+                *waits = 0;
+            }
+            *last = queued;
+            if *waits < CLOSE_WAIT_FRAMES {
+                *waits += 1;
+                ctx.request_repaint();
+                return;
+            }
+            // It stopped going down: ask rather than lose it.
+            self.close_wait = None;
+            #[cfg(target_os = "macos")]
+            crate::macos_quit::answer(false);
+            ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+            self.st.confirm = Some(Confirm {
+                title: "What you typed isn\u{2019}t saved yet".into(),
+                message: "Magnetite is still taking in what you typed last, or text you\u{2019}re composing with an input method. Keep the window open to let it finish, or quit and discard all unsaved changes.".into(),
+                confirm_label: "Quit without saving".into(),
+                action: ConfirmAction::QuitWithoutSaving,
+            });
+            return;
+        }
+        if self.close_wait.take().is_some() && !asked {
+            // All written: close as asked, which comes back here to save.
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            return;
+        }
         views::list::finish_pending_rename(ctx, &mut self.st);
         let saved = self.st.save_all();
         // A Dock Quit, logout or shutdown waits for this answer.
@@ -1408,6 +1472,8 @@ impl eframe::App for MagnetiteApp {
         self.st.validate_section();
         self.st.remember_section();
         self.st.validate_selection();
+        // Before the note under the pointer would take a dropped document.
+        crate::notes::ui::take_dropped(&ctx, &mut self.st);
 
         let integrated = self.st.integrated_title_bar;
         crate::chrome::resize_edges(&ctx, integrated);
@@ -1497,9 +1563,15 @@ fn search_button(ui: &mut egui::Ui, width: f32, compact: bool, sections: (bool, 
 /// change waits for the next automatic save. Details appear on hover.
 fn save_indicator(ui: &mut egui::Ui, st: &AppState) {
     let note = st.open_note.as_ref().filter(|_| st.section == Section::Notes);
-    let unsaved = st.store.dirty || st.events.dirty || st.settings_dirty || st.open_note.as_ref().is_some_and(|n| n.last_edit.is_some());
+    let outside = st.outside.as_ref().filter(|_| st.section == Section::Notes);
+    let unsaved = st.store.dirty || st.events.dirty || st.settings_dirty || st.open_note.as_ref().is_some_and(|n| n.last_edit.is_some())
+        || st.outside.as_ref().is_some_and(|d| d.is_dirty());
+    // Edits that wait for the user aren't "Saving…".
+    let held = st.outside.as_ref().and_then(|d| d.held());
     let weak = ui.visuals().weak_text_color();
-    let resp = if unsaved {
+    let resp = if held.is_some() {
+        ui.label(RichText::new("Not saved").small().color(theme::palette(ui, &st.settings).warn))
+    } else if unsaved {
         ui.label(RichText::new("Saving\u{2026}").small().color(weak))
     } else {
         let (rect, resp) = ui.allocate_exact_size(egui::vec2(18.0, 24.0), egui::Sense::hover());
@@ -1507,7 +1579,11 @@ fn save_indicator(ui: &mut egui::Ui, st: &AppState) {
         resp
     };
     resp.on_hover_ui(|ui| {
-        ui.label(if unsaved { "Changes are saved automatically" } else { "All changes saved" });
+        ui.label(match held.as_deref() {
+            Some(why) => why,
+            None if unsaved => "Changes are saved automatically",
+            None => "All changes saved",
+        });
         if let Some(note) = note {
             if let Some(m) = note.disk_mtime {
                 ui.label(format!("Note last saved {}", crate::notes::ui::relative_time(m, std::time::SystemTime::now())));
@@ -1515,6 +1591,11 @@ fn save_indicator(ui: &mut egui::Ui, st: &AppState) {
             if let Ok(path) = st.notes.abs(&note.rel) {
                 ui.weak(path.display().to_string());
             }
+        } else if let Some(doc) = outside {
+            if let Some(m) = doc.note.disk_mtime.filter(|_| held.is_none()) {
+                ui.label(format!("File last saved {}", crate::notes::ui::relative_time(m, std::time::SystemTime::now())));
+            }
+            ui.weak(crate::notes::outside::shown(&doc.path));
         } else {
             ui.weak(format!("Data folder: {}", st.storage.root.display()));
         }
@@ -1860,6 +1941,29 @@ mod entry_tests {
             self.last = Some(self.ctx.run_ui(raw, |ui| app.ui(ui, frame)));
         }
 
+        /// A frame in which the window is asked to close (its close button,
+        /// Quit), with `events`.
+        fn close_with(&mut self, events: Vec<Event>) {
+            self.time += 0.05;
+            let mut viewports = egui::ViewportIdMap::default();
+            viewports.insert(egui::ViewportId::ROOT, egui::ViewportInfo { events: vec![egui::ViewportEvent::Close], ..Default::default() });
+            let raw = RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(1180.0, 790.0))),
+                time: Some(self.time),
+                focused: true,
+                events,
+                viewports,
+                ..Default::default()
+            };
+            let (app, frame) = (&mut self.app, &mut self.frame);
+            self.last = Some(self.ctx.run_ui(raw, |ui| app.ui(ui, frame)));
+        }
+
+        /// Whether the window gave `command` last frame.
+        fn gave(&self, command: &egui::ViewportCommand) -> bool {
+            self.last.as_ref().is_some_and(|out| out.viewport_output.values().any(|v| v.commands.contains(command)))
+        }
+
         fn key(&mut self, key: Key, modifiers: Modifiers) {
             for pressed in [true, false] {
                 self.frame(vec![Event::Key { key, physical_key: None, pressed, repeat: false, modifiers }]);
@@ -1966,11 +2070,17 @@ mod entry_tests {
 
         /// Files dropped onto the window from the file manager, in one frame.
         fn drop_files(&mut self, paths: &[&std::path::Path]) {
+            self.drop_files_with(vec![], paths);
+        }
+
+        /// Files dropped in the same frame as `events`.
+        fn drop_files_with(&mut self, events: Vec<Event>, paths: &[&std::path::Path]) {
             self.time += 0.05;
             let raw = RawInput {
                 screen_rect: Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(1180.0, 790.0))),
                 time: Some(self.time),
                 focused: true,
+                events,
                 dropped_files: paths.iter().map(|p| egui::DroppedFile { path: Some(p.to_path_buf()), ..Default::default() }).collect(),
                 ..Default::default()
             };
@@ -2867,6 +2977,256 @@ mod entry_tests {
         assert!(w.shows("Linked from 1") && w.shows("Lecture 1"));
         w.quit();
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    /// The names in a folder, sorted.
+    fn names_in(dir: &std::path::Path) -> Vec<String> {
+        let mut names: Vec<String> = std::fs::read_dir(dir).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect();
+        names.sort();
+        names
+    }
+
+    /// A document from another folder, through the whole window: dropped on
+    /// it, edited and saved in place with nothing written beside it; an edit
+    /// from another app waits for a choice; New note still goes to the Notes
+    /// database; Back returns to the document.
+    #[test]
+    fn a_document_from_another_folder_is_edited_in_place_and_new_notes_stay_in_the_notes_database() {
+        let base = std::env::temp_dir().join(format!("magnetite-outside-window-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let (root, elsewhere) = (base.join("Magnetite"), base.join("Elsewhere"));
+        std::fs::create_dir_all(&elsewhere).unwrap();
+        let report = elsewhere.join("Report.md");
+        std::fs::write(&report, "# Report\n\nFirst.\n").unwrap();
+        std::fs::write(elsewhere.join("Other.txt"), "other").unwrap();
+
+        let mut w = Window::open(&root);
+        w.frame(vec![]);
+        w.drop_files(&[&report]);
+        w.frame(vec![]);
+        let doc = w.app.st.outside.as_ref().expect("the dropped document is open");
+        assert_eq!(doc.path, std::fs::canonicalize(&report).unwrap());
+        assert!(w.app.st.open_note.is_none());
+        assert_eq!(w.app.st.section, Section::Notes);
+        assert!(w.shows("Report.md"));
+
+        crate::notes::editor::start_writing(&mut w.app.st.editor, "# Report\n\nFirst.\n".chars().count());
+        w.frame(vec![]);
+        w.frame(vec![Event::Text("More.".into())]);
+        w.key(Key::S, Modifiers::COMMAND);
+        let text = w.app.st.outside.as_ref().unwrap().note.text.clone();
+        assert!(text.contains("First.") && text.ends_with("More."), "{text:?}");
+        assert_eq!(std::fs::read_to_string(&report).unwrap(), text);
+        // Only the file changed: nothing beside it, and no copy among the notes.
+        assert_eq!(names_in(&elsewhere), ["Other.txt", "Report.md"]);
+        assert!(w.app.st.notes.entries.is_empty());
+
+        // Another app saves its own version while there are unsaved edits.
+        w.frame(vec![Event::Text(" Mine.".into())]);
+        std::fs::write(&report, "Theirs.\n").unwrap();
+        w.key(Key::S, Modifiers::COMMAND);
+        assert_eq!(std::fs::read_to_string(&report).unwrap(), "Theirs.\n");
+        assert!(!w.app.st.save_all(), "closing would keep the window open");
+        w.frame(vec![]);
+        assert!(w.shows("Changed in another app"));
+        // New note waits for the choice too, and makes no empty note.
+        w.key(Key::N, Modifiers::COMMAND | Modifiers::SHIFT);
+        w.frame(vec![]);
+        assert!(w.app.st.outside.is_some() && w.app.st.open_note.is_none());
+        assert!(!root.join("Notes database/Notes").exists());
+        w.click_text("Keep both");
+        assert_eq!(w.app.st.outside.as_ref().unwrap().note.text, "Theirs.\n");
+        assert_eq!(std::fs::read_to_string(&report).unwrap(), "Theirs.\n");
+        let mine = root.join("Notes database/Notes/Report (my version).md");
+        assert_eq!(std::fs::read_to_string(mine).unwrap(), format!("{text} Mine."));
+        assert_eq!(names_in(&elsewhere), ["Other.txt", "Report.md"]);
+        assert!(w.app.st.save_all());
+
+        // New note: in the Notes database, in place of the document.
+        w.key(Key::N, Modifiers::COMMAND | Modifiers::SHIFT);
+        w.frame(vec![Event::Text("Plan".into())]);
+        w.key(Key::S, Modifiers::COMMAND);
+        assert!(w.app.st.outside.is_none());
+        assert_eq!(w.app.st.open_note.as_ref().unwrap().rel, "Notes/Plan.md");
+        assert!(root.join("Notes database/Notes/Plan.md").is_file());
+        assert_eq!(names_in(&elsewhere), ["Other.txt", "Report.md"]);
+
+        // Back to the document, which the recent list also remembers.
+        w.app.st.notes_ui.request_nav.push(true);
+        w.frame(vec![]);
+        w.frame(vec![]);
+        assert_eq!(w.app.st.outside.as_ref().map(|d| d.name.as_str()), Some("Report.md"));
+        assert!(w.app.st.open_note.is_none());
+        let recent = std::fs::read_to_string(root.join("Settings/recent-files.json")).unwrap();
+        assert!(recent.contains("Report.md"));
+        w.quit();
+        std::fs::remove_dir_all(base).unwrap();
+    }
+
+    /// Dropped documents: one in the Notes database opens as a note,
+    /// Magnetite's own files are refused, and a file that isn't UTF-8 opens
+    /// read-only (typing is taken back and nothing is written).
+    #[test]
+    fn dropped_documents_open_where_they_belong_and_locked_ones_stay_untouched() {
+        let base = std::env::temp_dir().join(format!("magnetite-outside-drops-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let root = base.join("Magnetite");
+        std::fs::create_dir_all(root.join("Notes database/Class")).unwrap();
+        std::fs::write(root.join("Notes database/Class/Intro.md"), "# Intro\n").unwrap();
+        let old = base.join("Old/latin1.txt");
+        std::fs::create_dir_all(old.parent().unwrap()).unwrap();
+        std::fs::write(&old, b"caf\xe9\n").unwrap();
+
+        let mut w = Window::open(&root);
+        w.frame(vec![]);
+        w.drop_files(&[&root.join("Notes database/Class/Intro.md")]);
+        assert_eq!(w.app.st.open_note.as_ref().map(|n| n.rel.as_str()), Some("Class/Intro.md"));
+        assert!(w.app.st.outside.is_none());
+
+        std::fs::write(root.join("Exports/Tasks.md"), "- [ ] exported").unwrap();
+        w.drop_files(&[&root.join("Exports/Tasks.md")]);
+        assert!(w.app.st.toasts.iter().any(|t| t.text.contains("one of Magnetite\u{2019}s own files")));
+        assert_eq!(w.app.st.open_note.as_ref().map(|n| n.rel.as_str()), Some("Class/Intro.md"));
+
+        w.drop_files(&[&old]);
+        w.frame(vec![]);
+        assert!(w.app.st.open_note.is_none());
+        assert!(w.shows("Read-only"));
+        crate::notes::editor::start_writing(&mut w.app.st.editor, 0);
+        w.frame(vec![]);
+        w.frame(vec![Event::Text("x".into())]);
+        w.frame(vec![]);
+        assert_eq!(w.app.st.outside.as_ref().unwrap().note.text, "caf\u{fffd}\n");
+        assert!(w.app.st.save_all());
+        assert_eq!(std::fs::read(&old).unwrap(), b"caf\xe9\n");
+        assert_eq!(names_in(old.parent().unwrap()), ["latin1.txt"]);
+        w.quit();
+        std::fs::remove_dir_all(base).unwrap();
+    }
+
+    /// What was typed just before a document is dropped on the window, or
+    /// New note is pressed, is saved in the document it was typed in (a line
+    /// break queues the rest of the typing for the next frame).
+    #[test]
+    fn typing_just_before_a_drop_or_new_note_stays_in_its_document() {
+        let base = std::env::temp_dir().join(format!("magnetite-outside-typing-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let (root, elsewhere) = (base.join("Magnetite"), base.join("Elsewhere"));
+        std::fs::create_dir_all(&elsewhere).unwrap();
+        let (first, second) = (elsewhere.join("First.txt"), elsewhere.join("Second.txt"));
+        std::fs::write(&first, "").unwrap();
+        std::fs::write(&second, "two").unwrap();
+        let mut w = Window::open(&root);
+        w.frame(vec![]);
+        w.drop_files(&[&first]);
+        w.frame(vec![]);
+        crate::notes::editor::start_writing(&mut w.app.st.editor, 0);
+        w.frame(vec![]);
+        w.drop_files_with(vec![Event::Text("a".into()), press(Key::Enter, Modifiers::NONE), Event::Text("b".into())], &[&second]);
+        for _ in 0..4 {
+            w.frame(vec![]);
+        }
+        assert_eq!(w.app.st.outside.as_ref().map(|d| d.name.as_str()), Some("Second.txt"));
+        assert_eq!(std::fs::read_to_string(&first).unwrap(), "a\nb");
+
+        crate::notes::editor::start_writing(&mut w.app.st.editor, 3);
+        w.frame(vec![]);
+        let new_note = press(Key::N, Modifiers::COMMAND | Modifiers::SHIFT);
+        w.frame(vec![Event::Text("c".into()), press(Key::Enter, Modifiers::NONE), Event::Text("d".into()), new_note]);
+        for _ in 0..4 {
+            w.frame(vec![]);
+        }
+        assert!(w.app.st.outside.is_none() && w.app.st.open_note.is_some());
+        assert_eq!(std::fs::read_to_string(&second).unwrap(), "twoc\nd");
+        assert_eq!(names_in(&elsewhere), ["First.txt", "Second.txt"]);
+        w.quit();
+        std::fs::remove_dir_all(base).unwrap();
+    }
+
+    /// What was typed just before the window is closed, or All notes is
+    /// clicked, is in the document first: the close waits for it (a line
+    /// break queues the rest of the typing for the next frame).
+    #[test]
+    fn typing_just_before_quitting_or_going_home_is_saved_first() {
+        let base = std::env::temp_dir().join(format!("magnetite-outside-quit-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let (root, elsewhere) = (base.join("Magnetite"), base.join("Elsewhere"));
+        std::fs::create_dir_all(&elsewhere).unwrap();
+        let doc = elsewhere.join("Doc.txt");
+        std::fs::write(&doc, "").unwrap();
+        let mut w = Window::open(&root);
+        w.frame(vec![]);
+        w.drop_files(&[&doc]);
+        w.frame(vec![]);
+        crate::notes::editor::start_writing(&mut w.app.st.editor, 0);
+        w.frame(vec![]);
+        w.close_with(vec![Event::Text("a".into()), press(Key::Enter, Modifiers::NONE), Event::Text("b".into())]);
+        assert!(w.gave(&egui::ViewportCommand::CancelClose));
+        let mut asked_again = false;
+        for _ in 0..10 {
+            w.frame(vec![]);
+            if w.gave(&egui::ViewportCommand::Close) {
+                asked_again = true;
+                break;
+            }
+        }
+        assert!(asked_again, "the window asks to close once the typing is in");
+        w.close_with(vec![]);
+        assert!(!w.gave(&egui::ViewportCommand::CancelClose));
+        assert_eq!(std::fs::read_to_string(&doc).unwrap(), "a\nb");
+
+        // Text still being composed with an input method isn't saved as if
+        // typed: the close waits for it, then asks.
+        let preedit = |text: &str| Event::Ime(egui::ImeEvent::Preedit { text: text.into(), active_range_chars: None });
+        w.frame(vec![preedit("に")]);
+        w.close_with(vec![]);
+        assert!(w.gave(&egui::ViewportCommand::CancelClose));
+        let mut shown = false;
+        for _ in 0..40 {
+            w.frame(vec![]);
+            shown |= w.gave(&egui::ViewportCommand::Minimized(false));
+        }
+        assert!(shown, "the window is brought back to ask");
+        assert!(w.app.st.confirm.take().is_some_and(|c| c.message.contains("discard all unsaved changes")));
+        assert_eq!(std::fs::read_to_string(&doc).unwrap(), "a\nb");
+        // Kept open, the composition ends (its text taken out again here).
+        w.frame(vec![preedit("")]);
+        "a\nb".clone_into(&mut w.app.st.outside.as_mut().unwrap().note.text);
+        w.frame(vec![]);
+
+        // All notes, clicked as the typing goes in.
+        w.app.st.settings.note_sidebar = crate::customize::SidebarLayout { order: vec!["home".into()], hidden: vec![] };
+        crate::notes::editor::start_writing(&mut w.app.st.editor, 3);
+        w.frame(vec![]);
+        w.frame(vec![]);
+        let home = super::layout_tests::label_center(w.last.as_ref().unwrap(), "All notes");
+        w.frame(vec![Event::PointerMoved(home)]);
+        let click = |pressed| Event::PointerButton { pos: home, button: egui::PointerButton::Primary, pressed, modifiers: Modifiers::NONE };
+        w.frame(vec![Event::Text("c".into()), press(Key::Enter, Modifiers::NONE), Event::Text("d".into()), click(true), click(false)]);
+        for _ in 0..4 {
+            w.frame(vec![]);
+        }
+        assert!(w.app.st.outside.is_none());
+        assert_eq!(std::fs::read_to_string(&doc).unwrap(), "a\nbc\nd");
+
+        // The same in a Markdown document's formatted editor.
+        let md = elsewhere.join("Plan.md");
+        std::fs::write(&md, "").unwrap();
+        w.drop_files(&[&md]);
+        w.frame(vec![]);
+        crate::notes::editor::start_writing(&mut w.app.st.editor, 0);
+        w.frame(vec![]);
+        w.frame(vec![]);
+        let home = super::layout_tests::label_center(w.last.as_ref().unwrap(), "All notes");
+        w.frame(vec![Event::PointerMoved(home)]);
+        w.frame(vec![Event::Text("e".into()), press(Key::Enter, Modifiers::NONE), Event::Text("f".into()), click(true), click(false)]);
+        for _ in 0..4 {
+            w.frame(vec![]);
+        }
+        assert!(w.app.st.outside.is_none());
+        assert_eq!(std::fs::read_to_string(&md).unwrap(), "e\nf");
+        w.quit();
+        std::fs::remove_dir_all(base).unwrap();
     }
 
     #[test]

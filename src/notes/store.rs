@@ -872,7 +872,7 @@ fn first_text_match(file: fs::File, needle: &str, bytes: &mut Vec<u8>) -> Option
 
 /// Why `bytes` can't be edited as text, if they can't: a NUL byte near the
 /// start marks a binary file, a UTF-16 byte order mark another encoding.
-fn not_text(bytes: &[u8]) -> Option<&'static str> {
+pub(crate) fn not_text(bytes: &[u8]) -> Option<&'static str> {
     if bytes.starts_with(&[0xFF, 0xFE]) || bytes.starts_with(&[0xFE, 0xFF]) {
         return Some("uses UTF-16 text encoding, which Magnetite can't edit");
     }
