@@ -659,7 +659,7 @@ impl AppState {
         let Some(doc) = self.outside.as_mut() else { return true };
         let was_waiting = doc.conflict.is_some();
         let was_elsewhere = doc.elsewhere;
-        let was_too_large = doc.too_large;
+        let was_refused = doc.refused;
         let result = doc.save();
         let name = doc.label().to_owned();
         match result {
@@ -680,9 +680,9 @@ impl AppState {
                 }
                 false
             }
-            Err(SaveError::TooLarge) => {
-                if !was_too_large {
-                    self.toast_err(format!("\u{201c}{name}\u{201d} wasn\u{2019}t saved: {}. Shorten it to save it.", crate::notes::outside::TOO_LARGE));
+            Err(SaveError::Refused(why)) => {
+                if was_refused != Some(why) {
+                    self.toast_err(format!("\u{201c}{name}\u{201d} wasn\u{2019}t saved: {why}."));
                 }
                 false
             }

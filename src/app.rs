@@ -1530,7 +1530,7 @@ fn save_indicator(ui: &mut egui::Ui, st: &AppState) {
         resp
     };
     resp.on_hover_ui(|ui| {
-        ui.label(match held {
+        ui.label(match held.as_deref() {
             Some(why) => why,
             None if unsaved => "Changes are saved automatically",
             None => "All changes saved",

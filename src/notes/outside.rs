@@ -148,9 +148,9 @@ pub enum SaveError {
     Locked(Locked),
     /// Its path leads somewhere else now (see [`OutsideDoc::elsewhere`]).
     Elsewhere,
-    /// The text is larger than Magnetite edits: written, the file couldn't
-    /// be opened here again.
-    TooLarge,
+    /// The text can't be saved as it is: written, the file couldn't be
+    /// opened here again ([`TOO_LARGE`], [`HAS_NUL`]).
+    Refused(&'static str),
     /// Writing into the file itself stopped part way, and what it held
     /// couldn't be put back (see [`OutsideDoc::unfinished`]).
     Unfinished(io::Error),
@@ -164,7 +164,7 @@ impl std::fmt::Display for SaveError {
             SaveError::Locked(Locked::ReadOnly) => f.write_str("it is read-only"),
             SaveError::Locked(Locked::Encoding) => f.write_str("it isn\u{2019}t UTF-8 text"),
             SaveError::Elsewhere => f.write_str(ELSEWHERE),
-            SaveError::TooLarge => f.write_str(TOO_LARGE),
+            SaveError::Refused(why) => f.write_str(why),
             SaveError::Unfinished(e) => write!(f, "{e}. The file may be incomplete until it saves; your text is still open"),
             SaveError::Io(e) if e.kind() == io::ErrorKind::NotFound => f.write_str("its folder isn\u{2019}t there anymore"),
             SaveError::Io(e) => e.fmt(f),
@@ -186,9 +186,13 @@ impl From<io::Error> for SaveError {
 
 const ELSEWHERE: &str = "its path now leads to another place";
 
-/// Why text over [`MAX_EDIT_BYTES`] isn't saved.
-pub const TOO_LARGE: &str = "the text is larger than 2 MB, the most Magnetite edits";
+/// Why text over [`MAX_EDIT_BYTES`] isn't saved, and what to do.
+pub const TOO_LARGE: &str = "the text is larger than 2 MB, the most Magnetite edits. Shorten it to save it";
 const _: () = assert!(MAX_EDIT_BYTES == 2 * 1024 * 1024, "TOO_LARGE names the limit");
+
+/// Why text with a NUL near its start isn't saved ([`not_text`] would
+/// refuse the file), and what to do.
+pub const HAS_NUL: &str = "it has a NUL character in its first 8 KB, so it wouldn\u{2019}t open as text again. Remove it to save it";
 
 /// Writing into a file itself failed part way, and what it held couldn't be
 /// written back: it may hold some of each version.
@@ -225,12 +229,14 @@ fn changed_meanwhile(e: &io::Error) -> bool {
 }
 
 /// Fails with [`ChangedMeanwhile`] unless the file `now` describes is the
-/// one `seen` described: the same file, size and time.
+/// one `seen` described: the same file, size and time, and on Unix the
+/// same change time (a sync tool can write a file and put its modification
+/// time back; the change time it can't).
 fn unchanged_since(now: &fs::Metadata, seen: &fs::Metadata) -> io::Result<()> {
     #[cfg(unix)]
     let same_file = {
         use std::os::unix::fs::MetadataExt;
-        now.dev() == seen.dev() && now.ino() == seen.ino()
+        now.dev() == seen.dev() && now.ino() == seen.ino() && (now.ctime(), now.ctime_nsec()) == (seen.ctime(), seen.ctime_nsec())
     };
     #[cfg(not(unix))]
     let same_file = true;
@@ -282,14 +288,25 @@ pub struct OutsideDoc {
     /// link (perhaps into the Magnetite folder). Nothing is read or written
     /// there until it leads back.
     pub elsewhere: bool,
-    /// At the last save, the text was too large to save
-    /// ([`SaveError::TooLarge`]).
-    pub too_large: bool,
+    /// At the last save, the text couldn't be saved as it is, and why
+    /// ([`SaveError::Refused`]).
+    pub refused: Option<&'static str>,
     /// A save into the file itself stopped part way and what the file held
     /// couldn't be put back, so it may hold part of this text. Until a save
     /// finishes, what is there is this text unfinished, not another app's
-    /// version: it is neither offered nor opened as one.
+    /// version: it is neither offered nor opened as one. The text counts as
+    /// unsaved until then, even if it is edited back to what was saved.
     pub unfinished: bool,
+    /// The file as the stopped save left it: a save finishes it only while
+    /// it is still that (another app may have written it since).
+    left: Option<fs::Metadata>,
+    /// Why the last save failed (an error from the system), until one
+    /// works.
+    failed: Option<String>,
+    /// The device its folder was on when it opened (Unix): a file is saved
+    /// again after it is deleted only on that device, never in the empty
+    /// folder a removed drive leaves behind.
+    dir_dev: Option<u64>,
     /// Size and time of the file as last read or written, to notice
     /// changes without reading it.
     stamp: Option<(u64, Option<SystemTime>)>,
@@ -315,6 +332,7 @@ impl OutsideDoc {
         let rel = if Format::of(&name).is_some() { name.clone() } else { format!("{name}.txt") };
         let locked = lock_for(&path, &meta, utf8);
         let dir = path.parent().map(Path::to_path_buf).unwrap_or_default();
+        let dir_dev = device(&dir);
         let folder = shown_folder(&path, home().as_deref());
         let pristine = locked.is_some().then(|| text.clone());
         Ok(Self {
@@ -328,32 +346,46 @@ impl OutsideDoc {
             conflict: None,
             missing: false,
             elsewhere: false,
-            too_large: false,
+            refused: None,
             unfinished: false,
+            left: None,
+            failed: None,
+            dir_dev,
             stamp: Some(stamp(&meta)),
             permissions: Some(meta.permissions()),
         })
     }
 
+    /// Whether there is something to save: edits, or a save that stopped
+    /// part way.
     pub fn is_dirty(&self) -> bool {
-        self.note.is_dirty()
+        self.note.is_dirty() || self.unfinished
     }
 
-    /// Why unsaved edits wait for the user instead of saving on their own:
-    /// another app's version to choose against, a path that leads
-    /// somewhere else, or text too large to save.
-    pub fn held(&self) -> Option<&'static str> {
+    /// Why what is open isn't saved, when that isn't just the wait for the
+    /// next automatic save: a save that stopped part way or failed, another
+    /// app's version to choose against, a path that leads somewhere else,
+    /// or text that can't be saved as it is.
+    pub fn held(&self) -> Option<String> {
         if !self.is_dirty() {
             None
+        } else if self.unfinished {
+            Some("Saving stopped part way, so the file may be incomplete. Magnetite keeps trying to save it.".to_owned())
         } else if self.conflict.is_some() {
-            Some("Another app changed the file: choose which version to keep, above the text")
+            Some("Another app changed the file: choose which version to keep, above the text".to_owned())
         } else if self.elsewhere {
-            Some("Its path now leads to another place: copy your text into your notes to keep it")
-        } else if self.too_large {
-            Some("The text is larger than 2 MB, the most Magnetite edits: shorten it to save it")
+            Some("Its path now leads to another place: copy your text into your notes to keep it".to_owned())
+        } else if let Some(why) = self.refused {
+            Some(format!("Not saved: {why}"))
         } else {
-            None
+            self.failed.as_ref().map(|e| format!("Not saved: {e}"))
         }
+    }
+
+    /// Whether its folder is there, on the device it was on: a folder left
+    /// where a removed drive was mounted isn't.
+    pub fn folder_there(&self) -> bool {
+        fs::metadata(&self.dir).is_ok_and(|m| m.is_dir() && (self.dir_dev.is_none() || dev_of(&m) == self.dir_dev))
     }
 
     /// Put back the text of a locked document after an edit. Returns
@@ -380,6 +412,12 @@ impl OutsideDoc {
     /// since it was read, nothing is written: the choice is the user's
     /// ([`Self::keep_mine`], [`Self::use_theirs`]).
     pub fn save(&mut self) -> Result<Saved, SaveError> {
+        let result = self.try_save();
+        self.note_failure(&result);
+        result
+    }
+
+    fn try_save(&mut self) -> Result<Saved, SaveError> {
         if !self.is_dirty() {
             self.note.last_edit = None;
             return Ok(Saved::Nothing);
@@ -390,12 +428,10 @@ impl OutsideDoc {
         if self.conflict.is_some() {
             return Err(SaveError::Changed);
         }
-        self.check_size()?;
+        self.check_text()?;
         self.check_place()?;
         if self.unfinished {
-            // What the file holds is this text, partly written: finish it.
-            let gone = matches!(fs::symlink_metadata(&self.path), Err(e) if e.kind() == io::ErrorKind::NotFound);
-            return self.write(gone, None);
+            return self.finish();
         }
         match read_file(&self.path) {
             Ok((bytes, seen)) => {
@@ -423,12 +459,47 @@ impl OutsideDoc {
         }
     }
 
-    /// [`SaveError::TooLarge`] (and noted) when the text is larger than
-    /// Magnetite edits: saved, the file would no longer open here, and each
-    /// later save would take it for another app's version.
-    fn check_size(&mut self) -> Result<(), SaveError> {
-        self.too_large = self.note.text.len() as u64 > MAX_EDIT_BYTES;
-        if self.too_large { Err(SaveError::TooLarge) } else { Ok(()) }
+    /// Keep why a save failed for [`Self::held`], until one works. Other
+    /// refusals are shown by their own state.
+    fn note_failure(&mut self, result: &Result<Saved, SaveError>) {
+        self.failed = match result {
+            Err(e @ (SaveError::Io(_) | SaveError::Unfinished(_))) => Some(e.to_string()),
+            _ => None,
+        };
+    }
+
+    /// Finish a save that stopped part way: over what it left, and only
+    /// while the file is still that. If another app wrote it since, that is
+    /// its version: the user chooses, as for any other.
+    fn finish(&mut self) -> Result<Saved, SaveError> {
+        match fs::metadata(&self.path) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => self.write(true, None),
+            Err(e) => Err(e.into()),
+            Ok(now) if self.left.as_ref().is_some_and(|left| unchanged_since(&now, left).is_err()) => {
+                self.unfinished = false;
+                self.left = None;
+                let disk = read_file(&self.path).ok().and_then(|(bytes, _)| bytes);
+                self.conflict = Some(disk.as_deref().map_or(0, text_hash));
+                Err(SaveError::Changed)
+            }
+            Ok(now) => self.write(false, Some(&now)),
+        }
+    }
+
+    /// [`SaveError::Refused`] (and noted) when the text can't be saved as it
+    /// is: larger than Magnetite edits, or with a NUL near the start. Saved,
+    /// the file would no longer open here, and each later save would take
+    /// it for another app's version.
+    fn check_text(&mut self) -> Result<(), SaveError> {
+        let bytes = self.note.text.as_bytes();
+        self.refused = if bytes.len() as u64 > MAX_EDIT_BYTES {
+            Some(TOO_LARGE)
+        } else if not_text(bytes).is_some() {
+            Some(HAS_NUL)
+        } else {
+            None
+        };
+        self.refused.map_or(Ok(()), |why| Err(SaveError::Refused(why)))
     }
 
     /// [`SaveError::Elsewhere`] (and noted) when the path leads to another
@@ -443,14 +514,24 @@ impl OutsideDoc {
     pub fn set_aside(&mut self) {
         self.note.saved_hash = hash_str(&self.note.text);
         self.note.last_edit = None;
+        // A save that stopped part way is left as it is, by choice.
+        self.unfinished = false;
+        self.left = None;
+        self.failed = None;
     }
 
     /// Save this version over whatever the file holds now.
     pub fn keep_mine(&mut self) -> Result<Saved, SaveError> {
+        let result = self.try_keep_mine();
+        self.note_failure(&result);
+        result
+    }
+
+    fn try_keep_mine(&mut self) -> Result<Saved, SaveError> {
         if let Some(locked) = self.locked {
             return Err(SaveError::Locked(locked));
         }
-        self.check_size()?;
+        self.check_text()?;
         self.check_place()?;
         let gone = matches!(fs::symlink_metadata(&self.path), Err(e) if e.kind() == io::ErrorKind::NotFound);
         let saved = self.write(gone, None)?;
@@ -495,8 +576,10 @@ impl OutsideDoc {
         self.note.disk_mtime = meta.modified().ok();
         self.conflict = None;
         self.missing = false;
-        self.too_large = false;
+        self.refused = None;
         self.unfinished = false;
+        self.left = None;
+        self.failed = None;
         self.stamp = Some(stamp(meta));
         self.permissions = Some(meta.permissions());
     }
@@ -547,10 +630,16 @@ impl OutsideDoc {
         // Kept for saving the file again if it is deleted.
         self.permissions = Some(meta.permissions());
         self.refresh_lock(&meta);
+        let mut read = read;
         if self.unfinished {
-            // Partly written by the save that stopped: the next save
-            // finishes it.
-            return Disk::Same;
+            if self.left.as_ref().is_none_or(|left| unchanged_since(&meta, left).is_ok()) {
+                // As the save that stopped left it: the next save finishes it.
+                return Disk::Same;
+            }
+            // Another app wrote it since: from here on it is that app's.
+            self.unfinished = false;
+            self.left = None;
+            read = true;
         }
         if !read && self.stamp == Some(stamp(&meta)) {
             return Disk::Same;
@@ -582,6 +671,9 @@ impl OutsideDoc {
     /// Write the text: over the file, which must still be the one `seen`
     /// describes (when given), or as a new file when it is `gone`.
     fn write(&mut self, gone: bool, seen: Option<&fs::Metadata>) -> Result<Saved, SaveError> {
+        if gone && !self.folder_there() {
+            return Err(io::Error::new(io::ErrorKind::NotFound, "its folder isn\u{2019}t there").into());
+        }
         let written = if gone {
             create_file(&self.path, self.note.text.as_bytes(), self.permissions.as_ref())
         } else {
@@ -596,7 +688,10 @@ impl OutsideDoc {
                     let now = read_file(&self.path).ok().and_then(|(bytes, _)| bytes);
                     self.conflict = Some(now.as_deref().map_or(0, text_hash));
                 } else if partly_written(&e) {
+                    // This text, partly written: not another app's version.
                     self.unfinished = true;
+                    self.left = fs::metadata(&self.path).ok();
+                    self.conflict = None;
                 }
                 return Err(e.into());
             }
@@ -605,6 +700,7 @@ impl OutsideDoc {
         self.note.last_edit = None;
         self.missing = false;
         self.unfinished = false;
+        self.left = None;
         self.note.disk_mtime = meta.modified().ok();
         self.stamp = Some(stamp(&meta));
         self.permissions = Some(meta.permissions());
@@ -620,6 +716,24 @@ pub struct Theirs {
 
 fn stamp(meta: &fs::Metadata) -> (u64, Option<SystemTime>) {
     (meta.len(), meta.modified().ok())
+}
+
+/// The device the folder at `dir` is on (Unix).
+fn device(dir: &Path) -> Option<u64> {
+    fs::metadata(dir).ok().and_then(|m| dev_of(&m))
+}
+
+fn dev_of(meta: &fs::Metadata) -> Option<u64> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        Some(meta.dev())
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = meta;
+        None
+    }
 }
 
 /// Why a file read with `meta` (`utf8`: its bytes were UTF-8) can't be
@@ -707,21 +821,36 @@ fn may_write(_: &Path) -> bool {
     true
 }
 
-/// Whether replacing the file with a new one (the rename of an atomic save)
-/// keeps what it is. A file with other hard links would part from them,
-/// and one owned by someone else would become the user's.
-fn replace_keeps_identity(meta: &fs::Metadata) -> bool {
+/// Whether replacing the file at `path` (described by `meta`) with a new one
+/// (the rename of an atomic save) keeps what it is. A file with other hard
+/// links would part from them, and one owned by someone else would become
+/// the user's. Where that can't be told, it is written in place.
+fn replace_keeps_identity(path: &Path, meta: &fs::Metadata) -> bool {
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     {
         use std::os::unix::fs::MetadataExt;
+        let _ = path;
         // SAFETY: geteuid has no preconditions and can't fail.
         let me = unsafe { libc::geteuid() };
         meta.nlink() == 1 && meta.uid() == me
     }
-    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    #[cfg(windows)]
     {
+        use std::os::windows::io::AsRawHandle;
+        use windows_sys::Win32::Storage::FileSystem::{GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION};
         let _ = meta;
-        true
+        let Ok(file) = File::open(path) else { return false };
+        // SAFETY: all-zero bytes are a valid value of this plain struct.
+        let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
+        // SAFETY: the handle is open for the duration of the call and `info`
+        // is valid for writes.
+        let ok = unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) } != 0;
+        ok && info.nNumberOfLinks == 1
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
+    {
+        let _ = (path, meta);
+        false
     }
 }
 
@@ -752,7 +881,7 @@ pub fn write_over(path: &Path, bytes: &[u8], seen: Option<&fs::Metadata>) -> io:
     if !writable(path, &meta) {
         return Err(io::Error::new(io::ErrorKind::PermissionDenied, "it is read-only"));
     }
-    if replace_keeps_identity(&meta) {
+    if replace_keeps_identity(path, &meta) {
         let dir = path.parent().ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "it has no folder"))?;
         match temp_file_in(dir) {
             Ok((tmp, file)) => {
@@ -813,15 +942,18 @@ fn replace(path: &Path, meta: &fs::Metadata, tmp: &Path, mut file: File, bytes: 
         {
             use std::os::unix::fs::MetadataExt;
             // A new file takes the folder's group on some systems: give it
-            // the file's (allowed when the user is in that group).
-            if file.metadata().is_ok_and(|m| m.gid() != meta.gid()) {
-                let _ = std::os::unix::fs::fchown(&file, None, Some(meta.gid()));
+            // the file's (allowed when the user is in that group). If it
+            // can't be, the file is written in place.
+            if file.metadata()?.gid() != meta.gid() && std::os::unix::fs::fchown(&file, None, Some(meta.gid())).is_err() {
+                return Ok(None);
             }
         }
         #[cfg(any(target_os = "macos", target_os = "linux"))]
         if !copy_attributes(path, &file) {
             return Ok(None);
         }
+        // Again: an access list the new file was given can change its mode.
+        file.set_permissions(meta.permissions())?;
         file.sync_all()?;
         let written = file.metadata()?;
         drop(file);
@@ -847,11 +979,12 @@ fn copy_attributes(from: &Path, to: &File) -> bool {
     unsafe { libc::fcopyfile(source.as_raw_fd(), to.as_raw_fd(), std::ptr::null_mut(), libc::COPYFILE_XATTR | libc::COPYFILE_ACL) == 0 }
 }
 
-/// Give `to` the extended attributes of the file at `from`: its access list
-/// (`system.posix_acl_access`) and the rest. Returns false when one can't
-/// be read or given, so the file is written in place instead. A security
-/// label the system won't let the user set is left to the folder's
-/// default, as for any new file there.
+/// Give `to` the extended attributes of the file at `from`, and only those:
+/// its access list (`system.posix_acl_access`) and the rest, and none that
+/// `to` got from its folder (an inherited access list) that `from` doesn't
+/// have. Returns false when one can't be read, given or taken away, so the
+/// file is written in place instead. A security label the system won't let
+/// the user set is left to the folder's default, as for any new file there.
 #[cfg(target_os = "linux")]
 fn copy_attributes(from: &Path, to: &File) -> bool {
     use std::os::fd::AsRawFd;
@@ -874,13 +1007,24 @@ fn copy_attributes(from: &Path, to: &File) -> bool {
         // A file system without extended attributes has none to keep.
         None => return io::Error::last_os_error().raw_os_error() == Some(libc::ENOTSUP),
     };
-    for name in names.split(|&b| b == 0).filter(|n| !n.is_empty()) {
+    let names: Vec<&[u8]> = names.split(|&b| b == 0).filter(|n| !n.is_empty()).collect();
+    for &name in &names {
         let Ok(c_name) = std::ffi::CString::new(name) else { return false };
         // SAFETY: as above; `c_name` is NUL-terminated and outlives the call.
         let Some(value) = read_all(|buf, len| unsafe { libc::fgetxattr(src, c_name.as_ptr(), buf, len) }) else { return false };
         // SAFETY: `dst` is open; `value` is valid for its length.
         let set = unsafe { libc::fsetxattr(dst, c_name.as_ptr(), value.as_ptr().cast(), value.len(), 0) } == 0;
         if !set && !name.starts_with(b"security.") {
+            return false;
+        }
+    }
+    // SAFETY: `dst` is open and the buffer is valid for `len` bytes.
+    let Some(own) = read_all(|buf, len| unsafe { libc::flistxattr(dst, buf.cast(), len) }) else { return false };
+    for name in own.split(|&b| b == 0).filter(|n| !n.is_empty() && !names.contains(n)) {
+        let Ok(c_name) = std::ffi::CString::new(name) else { return false };
+        // SAFETY: `dst` is open; `c_name` is NUL-terminated and outlives the call.
+        let removed = unsafe { libc::fremovexattr(dst, c_name.as_ptr()) } == 0;
+        if !removed && !name.starts_with(b"security.") {
             return false;
         }
     }

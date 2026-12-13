@@ -171,6 +171,26 @@ pub fn atomic_create(path: &Path, bytes: &[u8]) -> io::Result<()> {
 /// Rename `src` to `dst`, failing with `AlreadyExists` when `dst` exists. The
 /// check and the rename are one operation where the platform supports it.
 pub fn rename_no_replace(src: &Path, dst: &Path) -> io::Result<()> {
+    // Windows moves without replacing on every local file system (exFAT and
+    // FAT too) when not told to replace.
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStrExt;
+        use windows_sys::Win32::Foundation::{ERROR_INVALID_FUNCTION, ERROR_NOT_SUPPORTED};
+        use windows_sys::Win32::Storage::FileSystem::MoveFileExW;
+        let wide = |p: &Path| p.as_os_str().encode_wide().chain(Some(0)).collect::<Vec<u16>>();
+        let (from, to) = (wide(src), wide(dst));
+        // SAFETY: both arguments are valid NUL-terminated wide paths that
+        // outlive the call.
+        if unsafe { MoveFileExW(from.as_ptr(), to.as_ptr(), 0) } != 0 {
+            return Ok(());
+        }
+        let error = io::Error::last_os_error();
+        // A network share that can't move this way takes the way below.
+        if !matches!(error.raw_os_error(), Some(e) if e == ERROR_INVALID_FUNCTION as i32 || e == ERROR_NOT_SUPPORTED as i32) {
+            return Err(error);
+        }
+    }
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     {
         use std::ffi::CString;

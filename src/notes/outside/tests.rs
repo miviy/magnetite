@@ -682,14 +682,14 @@ fn text_too_large_to_edit_is_not_saved() {
     fs::write(&file, &near).unwrap();
     let mut doc = open(&file);
     edit(&mut doc, "b");
-    assert!(matches!(doc.save(), Err(SaveError::TooLarge)));
-    assert!(matches!(doc.keep_mine(), Err(SaveError::TooLarge)));
-    assert!(doc.too_large && doc.is_dirty() && doc.held().is_some());
+    assert!(matches!(doc.save(), Err(SaveError::Refused(TOO_LARGE))));
+    assert!(matches!(doc.keep_mine(), Err(SaveError::Refused(TOO_LARGE))));
+    assert!(doc.refused == Some(TOO_LARGE) && doc.is_dirty() && doc.held().is_some());
     assert_eq!(fs::metadata(&file).unwrap().len(), MAX_EDIT_BYTES);
     // Shortened, it saves.
     doc.note.text.truncate(10);
     assert_eq!(doc.save().unwrap(), Saved::Written);
-    assert!(!doc.too_large && doc.held().is_none());
+    assert!(doc.refused.is_none() && doc.held().is_none());
     assert_eq!(fs::read_to_string(&file).unwrap(), "a".repeat(10));
     fs::remove_dir_all(dir).unwrap();
 }
@@ -758,5 +758,156 @@ fn a_deleted_file_is_saved_again_with_its_latest_permissions() {
     edit(&mut doc, " again");
     assert_eq!(doc.save().unwrap(), Saved::Recreated);
     assert_eq!(fs::metadata(&file).unwrap().permissions().mode() & 0o777, 0o600);
+    fs::remove_dir_all(dir).unwrap();
+}
+
+/// A sync tool can write the same number of bytes and put the old
+/// modification time back; the change time still says the file changed,
+/// so it isn't written over.
+#[cfg(unix)]
+#[test]
+fn a_file_rewritten_with_its_old_time_put_back_is_not_written_over() {
+    let dir = tmp("ctime");
+    let file = dir.join("Plan.txt");
+    fs::write(&file, "abcd").unwrap();
+    let seen = fs::metadata(&file).unwrap();
+    // Change times are kept to a few milliseconds on some systems.
+    std::thread::sleep(std::time::Duration::from_millis(30));
+    fs::write(&file, "wxyz").unwrap();
+    File::options().write(true).open(&file).unwrap().set_modified(seen.modified().unwrap()).unwrap();
+    assert!(stamp(&fs::metadata(&file).unwrap()) == stamp(&seen), "size and time look unchanged");
+    let e = write_over(&file, b"mine", Some(&seen)).unwrap_err();
+    assert!(changed_meanwhile(&e));
+    assert_eq!(fs::read_to_string(&file).unwrap(), "wxyz");
+    fs::remove_dir_all(dir).unwrap();
+}
+
+/// After a save that stopped part way, undoing back to the saved text
+/// still leaves something to save: the file is incomplete until then.
+#[test]
+fn an_undo_after_a_save_that_stopped_part_way_still_finishes_it() {
+    let dir = tmp("unfinished-undo");
+    let file = dir.join("Shared.txt");
+    fs::write(&file, "first").unwrap();
+    let mut doc = open(&file);
+    edit(&mut doc, " and more");
+    fs::write(&file, "fir").unwrap();
+    doc.unfinished = true;
+    doc.left = fs::metadata(&file).ok();
+    // Undone: the text is what was saved before.
+    doc.note.text.truncate("first".len());
+    assert!(doc.is_dirty() && doc.held().is_some_and(|h| h.contains("stopped part way")));
+    assert_eq!(doc.save().unwrap(), Saved::Written);
+    assert!(!doc.unfinished && !doc.is_dirty());
+    assert_eq!(fs::read_to_string(&file).unwrap(), "first");
+    fs::remove_dir_all(dir).unwrap();
+}
+
+/// A save that stopped part way is finished only over what it left: a
+/// file another app wrote since is that app's version, to choose against.
+#[test]
+fn a_save_that_stopped_part_way_is_not_finished_over_another_apps_version() {
+    let dir = tmp("unfinished-theirs");
+    let file = dir.join("Shared.txt");
+    fs::write(&file, "first").unwrap();
+    let mut doc = open(&file);
+    edit(&mut doc, " and more");
+    fs::write(&file, "first and").unwrap();
+    doc.unfinished = true;
+    doc.left = fs::metadata(&file).ok();
+    fs::write(&file, "another app's text").unwrap();
+    assert!(matches!(doc.save(), Err(SaveError::Changed)));
+    assert!(!doc.unfinished && doc.conflict.is_some() && doc.is_dirty());
+    assert_eq!(fs::read_to_string(&file).unwrap(), "another app's text");
+    // Seen by a look at the disk first, it is the same.
+    let mut doc = open(&file);
+    edit(&mut doc, "!");
+    fs::write(&file, "another app's").unwrap();
+    doc.unfinished = true;
+    doc.left = fs::metadata(&file).ok();
+    assert_eq!(doc.check_disk(false), Disk::Same);
+    fs::write(&file, "a third version").unwrap();
+    assert_eq!(doc.check_disk(false), Disk::Changed(true));
+    assert!(!doc.unfinished);
+    fs::remove_dir_all(dir).unwrap();
+}
+
+/// Text with a NUL near its start would no longer open as text: it isn't
+/// saved, and the reason is shown until it is removed.
+#[test]
+fn text_with_a_nul_character_is_not_saved() {
+    let dir = tmp("nul");
+    let file = dir.join("Plan.txt");
+    fs::write(&file, "text").unwrap();
+    let mut doc = open(&file);
+    edit(&mut doc, "\0");
+    assert!(matches!(doc.save(), Err(SaveError::Refused(HAS_NUL))));
+    assert!(doc.refused == Some(HAS_NUL) && doc.held().is_some_and(|h| h.contains("NUL")));
+    assert_eq!(fs::read_to_string(&file).unwrap(), "text");
+    doc.note.text.pop();
+    edit(&mut doc, " ok");
+    assert_eq!(doc.save().unwrap(), Saved::Written);
+    assert!(doc.refused.is_none());
+    assert_eq!(fs::read_to_string(&file).unwrap(), "text ok");
+    fs::remove_dir_all(dir).unwrap();
+}
+
+/// A deleted file is saved again only into the folder it was in: an empty
+/// folder left where a removed drive was mounted is another device, and
+/// nothing is written there.
+#[cfg(unix)]
+#[test]
+fn a_deleted_file_is_not_saved_into_a_folder_on_another_device() {
+    let dir = tmp("other-device");
+    let file = dir.join("Plan.txt");
+    fs::write(&file, "text").unwrap();
+    let mut doc = open(&file);
+    assert!(doc.folder_there());
+    fs::remove_file(&file).unwrap();
+    edit(&mut doc, " again");
+    // As if the folder now were the mount point the drive was on.
+    doc.dir_dev = doc.dir_dev.map(|d| d ^ 1);
+    assert!(!doc.folder_there());
+    assert!(matches!(doc.save(), Err(SaveError::Io(_))));
+    assert!(doc.held().is_some_and(|h| h.contains("folder")), "{:?}", doc.held());
+    assert!(names(&dir).is_empty());
+    fs::remove_dir_all(dir).unwrap();
+}
+
+/// A folder that gives new files an access list: the saved file keeps the
+/// access it had, not the folder's (the temporary file it is written to
+/// starts with the folder's).
+#[cfg(target_os = "linux")]
+#[test]
+fn saving_adds_no_access_list_the_file_did_not_have() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tmp("default-acl");
+    let file = dir.join("Private.txt");
+    fs::write(&file, "before").unwrap();
+    fs::set_permissions(&file, fs::Permissions::from_mode(0o600)).unwrap();
+    // Owner rwx, user 12345 rwx, group r-x, mask rwx, others r-x.
+    let mut acl = 2u32.to_le_bytes().to_vec();
+    for (tag, perm, id) in [(0x01u16, 7u16, u32::MAX), (0x02, 7, 12345), (0x04, 5, u32::MAX), (0x10, 7, u32::MAX), (0x20, 5, u32::MAX)] {
+        acl.extend(tag.to_le_bytes());
+        acl.extend(perm.to_le_bytes());
+        acl.extend(id.to_le_bytes());
+    }
+    if !set_xattr(&dir, "system.posix_acl_default", &acl) {
+        eprintln!("skipped: this file system keeps no access lists");
+        fs::remove_dir_all(dir).unwrap();
+        return;
+    }
+    // A new file there does get one.
+    fs::write(dir.join("probe"), "").unwrap();
+    let inherits = get_xattr(&dir.join("probe"), "system.posix_acl_access").is_some();
+    fs::remove_file(dir.join("probe")).unwrap();
+    let mut doc = open(&file);
+    edit(&mut doc, ", after");
+    assert_eq!(doc.save().unwrap(), Saved::Written);
+    assert_eq!(fs::read_to_string(&file).unwrap(), "before, after");
+    assert!(inherits, "the folder's access list reaches new files");
+    assert_eq!(get_xattr(&file, "system.posix_acl_access"), None);
+    assert_eq!(fs::metadata(&file).unwrap().permissions().mode() & 0o777, 0o600);
+    assert_eq!(names(&dir), ["Private.txt"]);
     fs::remove_dir_all(dir).unwrap();
 }

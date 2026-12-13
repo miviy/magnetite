@@ -287,6 +287,9 @@ pub struct NotesUi {
     /// A document to open (dropped, chosen, or from the recent list), once
     /// `leave` has let the editor finish what was typed.
     pub request_open: Option<PathBuf>,
+    /// A note picked in the sidebar or a list, opened once `leave` has let
+    /// the editor finish what was typed in the page it replaces.
+    pub request_note: Option<String>,
 }
 
 /// A file chooser asking for an image, and what it is for.
@@ -345,6 +348,7 @@ impl Default for NotesUi {
             opener: outside::Opener::default(),
             request_print_outside: None,
             request_open: None,
+            request_note: None,
         }
     }
 }
@@ -524,7 +528,7 @@ pub fn central(ui: &mut egui::Ui, st: &mut AppState) {
 /// composition to end, or for queued input that stopped going down.
 const LEAVE_WAIT_FRAMES: u16 = 30;
 
-/// Print, New note, opening a document, Back, Forward and the graph, once
+/// Print, New note, opening a note or document, Back, Forward and the graph, once
 /// the note page has been drawn: what was typed before their keys (in the
 /// same frame, or waiting behind a command) is then in the note that is
 /// printed, or saved and left.
@@ -534,6 +538,7 @@ fn leave(ui: &egui::Ui, st: &mut AppState, editing: bool) {
         && !nui.request_graph
         && nui.request_new.is_none()
         && nui.request_open.is_none()
+        && nui.request_note.is_none()
         && nui.request_print.is_none()
         && nui.request_print_outside.is_none()
     {
@@ -557,11 +562,16 @@ fn leave(ui: &egui::Ui, st: &mut AppState, editing: bool) {
         nui.leave_queued = None;
         if queued > 0 {
             // It stopped: stay rather than lose what was typed.
-            let leaving = !nui.request_nav.is_empty() || nui.request_graph || nui.request_new.is_some() || nui.request_open.is_some();
+            let leaving = !nui.request_nav.is_empty()
+                || nui.request_graph
+                || nui.request_new.is_some()
+                || nui.request_open.is_some()
+                || nui.request_note.is_some();
             nui.request_nav.clear();
             nui.request_graph = false;
             nui.request_new = None;
             nui.request_open = None;
+            nui.request_note = None;
             nui.request_print = None;
             nui.request_print_outside = None;
             st.toast_err(if leaving {
@@ -605,6 +615,9 @@ fn leave(ui: &egui::Ui, st: &mut AppState, editing: bool) {
         Some(NewItem::Template(t)) => new_from_template(st, t),
         Some(NewItem::Daily) => open_daily(st),
         None => {}
+    }
+    if let Some(rel) = st.notes_ui.request_note.take() {
+        open_note(st, &rel);
     }
     if let Some(path) = st.notes_ui.request_open.take() {
         outside::open_path(st, &path);
@@ -2161,9 +2174,8 @@ fn apply_all(ui: &egui::Ui, st: &mut AppState, actions: Vec<Action>) {
 
 fn apply(ui: &egui::Ui, st: &mut AppState, action: Action) {
     match action {
-        Action::Open(rel) => {
-            open_note(st, &rel);
-        }
+        // Opened once the page is drawn, after what was typed just before.
+        Action::Open(rel) => st.notes_ui.request_note = Some(rel),
         Action::ToggleDir(rel) => {
             let nui = &mut st.notes_ui;
             if !nui.expanded.remove(&rel) {
@@ -4132,7 +4144,7 @@ mod tests {
             // A note an action asks for is made once the page is drawn: on
             // the next pass, as in the app.
             for pass in 0..2 {
-                if pass == 1 && st.notes_ui.request_new.is_none() {
+                if pass == 1 && st.notes_ui.request_new.is_none() && st.notes_ui.request_note.is_none() {
                     break;
                 }
                 let input = egui::RawInput {
@@ -4461,11 +4473,31 @@ mod tests {
         st.notes.scan();
         assert_eq!(st.notes.notes().count(), notes);
         assert!(st.outside.is_some());
+        // Nor with a NUL character near the start, which a note couldn't open.
+        "a\0b".clone_into(&mut st.outside.as_mut().unwrap().note.text);
+        run(&mut st, vec![Action::Outside(outside::Cmd::CopyIntoNotes)]);
+        st.notes.scan();
+        assert_eq!(st.notes.notes().count(), notes);
+        assert!(st.outside.is_some());
         // Back to all notes: saved, then closed.
         "Short.".clone_into(&mut st.outside.as_mut().unwrap().note.text);
         run(&mut st, vec![Action::CloseNote]);
         assert!(st.outside.is_none() && st.open_note.is_none());
         assert_eq!(std::fs::read_to_string(&doc).unwrap(), "Short.");
+        // A note picked in the sidebar or a list opens once the page has
+        // been drawn (what was typed is then in the document), and the
+        // document is saved before it goes.
+        assert!(outside::open_path(&mut st, &doc));
+        let open = st.outside.as_mut().unwrap();
+        "Saved first.".clone_into(&mut open.note.text);
+        open.note.last_edit = Some(std::time::Instant::now());
+        run(&mut st, vec![Action::Open("Plan.md".into())]);
+        assert!(st.outside.is_some());
+        assert_eq!(st.notes_ui.request_note.as_deref(), Some("Plan.md"));
+        run(&mut st, vec![]);
+        assert!(st.outside.is_none() && st.notes_ui.request_note.is_none());
+        assert_eq!(st.open_note.as_ref().map(|n| n.rel.as_str()), Some("Plan.md"));
+        assert_eq!(std::fs::read_to_string(&doc).unwrap(), "Saved first.");
         std::fs::remove_dir_all(base).unwrap();
     }
 

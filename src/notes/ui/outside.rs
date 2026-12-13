@@ -473,7 +473,7 @@ fn location(ui: &mut egui::Ui, st: &AppState, pal: &Palette, actions: &mut Vec<A
 fn more_menu(ui: &mut egui::Ui, doc: &OutsideDoc, source: Option<bool>, print_keys: &str, actions: &mut Vec<Action>) {
     ui.set_min_width(220.0);
     let copy = ui.button("Copy into notes").on_hover_text(
-        "Makes a note of this document in your Notes database and opens it there, with version history and links. This file stays as it is.",
+        "Makes a note of this document in your Notes database and opens it there, with version history and links. Unsaved changes are saved to this file first where they can be; where they can\u{2019}t, the note keeps them.",
     );
     if copy.clicked() {
         actions.push(Action::Outside(Cmd::CopyIntoNotes));
@@ -509,7 +509,7 @@ fn more_menu(ui: &mut egui::Ui, doc: &OutsideDoc, source: Option<bool>, print_ke
 }
 
 fn notice_needed(st: &AppState) -> bool {
-    st.outside.as_ref().is_some_and(|d| d.elsewhere || d.conflict.is_some() || d.unfinished || (d.too_large && d.is_dirty()) || d.locked.is_some() || d.missing)
+    st.outside.as_ref().is_some_and(|d| d.elsewhere || d.conflict.is_some() || d.unfinished || (d.refused.is_some() && d.is_dirty()) || d.locked.is_some() || d.missing)
 }
 
 /// What needs the user: another app's version to choose against, a file
@@ -519,18 +519,19 @@ fn notice(ui: &mut egui::Ui, st: &AppState, pal: &Palette, actions: &mut Vec<Act
     let (color, title, text) = if doc.elsewhere {
         let text = "This file, or a folder on its way, was replaced with a link to another place, so Magnetite stopped reading and saving it. Your text is still here: copy it into your notes to keep it.";
         (pal.danger, "Its path leads somewhere else", text.to_owned())
-    } else if doc.conflict.is_some() {
-        (pal.danger, "Changed in another app", "Another app saved a different version while you were editing here. Nothing is saved until you choose which version to keep.".to_owned())
     } else if doc.unfinished {
+        // Before another app's version: what the file holds may be this
+        // text, partly written, which is never offered as theirs.
         let text = "Saving stopped part way, so the file may be incomplete. Your text is still here, and Magnetite keeps trying to save it. To keep a copy now, copy it into your notes.";
         (pal.danger, "Not saved completely", text.to_owned())
-    } else if doc.too_large && doc.is_dirty() {
-        (pal.warn, "Too large to save", format!("Your changes aren\u{2019}t saved: {}. Shorten it to save it.", file::TOO_LARGE))
+    } else if doc.conflict.is_some() {
+        (pal.danger, "Changed in another app", "Another app saved a different version while you were editing here. Nothing is saved until you choose which version to keep.".to_owned())
+    } else if let Some(why) = doc.refused.filter(|_| doc.is_dirty()) {
+        (pal.warn, "Can\u{2019}t be saved as it is", format!("Your changes aren\u{2019}t saved: {why}."))
     } else if let Some(locked) = doc.locked {
         (pal.muted, "Read-only", format!("{} Copy it into your notes to edit a copy.", locked.reason()))
     } else {
-        let folder_there = doc.dir.is_dir();
-        let text = if folder_there {
+        let text = if doc.folder_there() {
             "It was moved or deleted. Your text is still open, and editing it saves it again in its folder.".to_owned()
         } else {
             "Its folder isn\u{2019}t there (a drive that was removed?). Your text stays open, and is saved once the folder is back.".to_owned()
@@ -556,6 +557,10 @@ fn notice(ui: &mut egui::Ui, st: &AppState, pal: &Palette, actions: &mut Vec<Act
                     if doc.is_dirty() && ui.button("Close without saving").on_hover_text(tip).clicked() {
                         actions.push(Action::Outside(Cmd::CloseWithoutSaving));
                     }
+                } else if doc.unfinished {
+                    if ui.button("Copy into notes").clicked() {
+                        actions.push(Action::Outside(Cmd::CopyIntoNotes));
+                    }
                 } else if doc.conflict.is_some() {
                     if ui.button("Keep mine").on_hover_text("Save your version over the file").clicked() {
                         actions.push(Action::Outside(Cmd::KeepMine));
@@ -567,12 +572,12 @@ fn notice(ui: &mut egui::Ui, st: &AppState, pal: &Palette, actions: &mut Vec<Act
                     if ui.button("Keep both").on_hover_text(both).clicked() {
                         actions.push(Action::Outside(Cmd::KeepBoth));
                     }
-                } else if doc.too_large && doc.is_dirty() && !doc.unfinished {
+                } else if doc.refused.is_some() && doc.is_dirty() {
                     let tip = "Close it. Changes that weren\u{2019}t saved are dropped; the file isn\u{2019}t touched.";
                     if ui.button("Close without saving").on_hover_text(tip).clicked() {
                         actions.push(Action::Outside(Cmd::CloseWithoutSaving));
                     }
-                } else if (doc.unfinished || doc.locked.is_some()) && ui.button("Copy into notes").clicked() {
+                } else if doc.locked.is_some() && ui.button("Copy into notes").clicked() {
                     actions.push(Action::Outside(Cmd::CopyIntoNotes));
                 }
             });
@@ -707,11 +712,15 @@ fn keep_both(st: &mut AppState) {
 /// Whether `text` fits in a note (one the Notes database opens); says why
 /// not.
 fn fits_in_notes(st: &mut AppState, text: &str) -> bool {
-    let fits = text.len() as u64 <= crate::notes::store::MAX_EDIT_BYTES;
-    if !fits {
-        st.toast_err("It is larger than 2 MB, the most a note holds, so it wasn\u{2019}t copied into your notes.");
-    }
-    fits
+    let why = if text.len() as u64 > crate::notes::store::MAX_EDIT_BYTES {
+        "It is larger than 2 MB, the most a note holds"
+    } else if crate::notes::store::not_text(text.as_bytes()).is_some() {
+        "It has a NUL character in its first 8 KB, so a note couldn\u{2019}t open it"
+    } else {
+        return true;
+    };
+    st.toast_err(format!("{why}, so it wasn\u{2019}t copied into your notes."));
+    false
 }
 
 /// A note with the document's text, where new notes go, opened in its
@@ -728,9 +737,10 @@ fn copy_into_notes(st: &mut AppState) {
     let Some(doc) = st.outside.as_ref() else { return };
     // Saving can't work there: the text goes to the note.
     let unsavable = doc.elsewhere || doc.locked.is_some() || doc.conflict.is_some();
+    let edited = doc.is_dirty();
     let saved = !unsavable && st.flush_outside();
     let Some(doc) = st.outside.as_mut() else { return };
-    let saved_hash = doc.note.saved_hash;
+    let (saved_hash, last_edit) = (doc.note.saved_hash, doc.note.last_edit);
     let kept_here = doc.is_dirty();
     let unfinished = doc.unfinished;
     if !saved {
@@ -738,10 +748,12 @@ fn copy_into_notes(st: &mut AppState) {
     }
     let rel = new_file(st, None, NewName::Fixed(&stem), &ext, &text, Caret::Start);
     let opened = rel.as_ref().is_some_and(|rel| st.open_note.as_ref().is_some_and(|n| &n.rel == rel));
-    if !opened {
-        // Still open, with its edits unsaved.
+    if !opened && !saved {
+        // Still open, with its edits unsaved and saved as usual.
         if let Some(doc) = st.outside.as_mut() {
             doc.note.saved_hash = saved_hash;
+            doc.note.last_edit = last_edit;
+            doc.unfinished = unfinished;
         }
     }
     match rel {
@@ -750,6 +762,9 @@ fn copy_into_notes(st: &mut AppState) {
         }
         Some(rel) if opened && kept_here && !saved => {
             st.toast_ok(format!("Copied into your notes as \u{201c}{}\u{201d}, with your changes. The original file wasn\u{2019}t changed.", display_name(&rel)));
+        }
+        Some(rel) if opened && edited && saved => {
+            st.toast_ok(format!("Saved your changes to the original file and copied it into your notes as \u{201c}{}\u{201d}.", display_name(&rel)));
         }
         Some(rel) if opened => st.toast_ok(format!("Copied into your notes as \u{201c}{}\u{201d}. The original file is unchanged.", display_name(&rel))),
         Some(rel) => st.toast_err(format!("Copied into your notes as \u{201c}{}\u{201d}, but it couldn\u{2019}t be opened. This document is still open.", display_name(&rel))),
@@ -783,13 +798,26 @@ pub(super) fn follow_link(ui: &egui::Ui, st: &mut AppState, raw: &str) {
     if !path.is_file() {
         st.toast_err(format!("Couldn\u{2019}t find \u{201c}{name}\u{201d} next to this document"));
     } else if attachment {
-        spawn_helper(st, open_command(&path), "the file");
+        match openable_attachment(&path) {
+            Some(real) => spawn_helper(st, open_command(&real), "the file"),
+            None => st.toast_err(format!("\u{201c}{name}\u{201d} isn\u{2019}t a kind of file Magnetite opens from a link")),
+        }
     } else if open_path(st, &path) {
         if let Some(anchor) = target.anchor.as_deref() {
             // A link into the Notes database opened a note.
             if st.outside.is_some() { jump_to_heading(st, anchor) } else { jump_to_anchor(st, anchor) }
         }
     }
+}
+
+/// The real path of an attachment a link names, once it is known to be an
+/// ordinary file whose own name (after any symbolic link) is one of the
+/// attachment kinds. The link's text alone isn't trusted: `photo.png` can be
+/// a link to a script, which the system opener would run.
+fn openable_attachment(path: &Path) -> Option<PathBuf> {
+    let real = std::fs::canonicalize(path).ok()?;
+    let name = real.file_name()?.to_str()?;
+    (real.is_file() && crate::notes::links::is_file_link(name)).then_some(real)
 }
 
 /// The file a link in a document in `dir` names, as shown and as a path,
@@ -873,6 +901,30 @@ mod tests {
         // A missing name without an extension means a note, as in notes.
         assert_eq!(file("Gone"), ("Gone.md".into(), false));
         assert_eq!(file("slides.pdf"), ("slides.pdf".into(), true));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn attachments_open_only_when_the_real_file_is_one() {
+        let dir = std::env::temp_dir().join(format!("magnetite-outside-attach-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("album.png")).unwrap();
+        std::fs::write(dir.join("slides.pdf"), "pdf").unwrap();
+        std::fs::write(dir.join("run.sh"), "echo hi").unwrap();
+        let real_dir = std::fs::canonicalize(&dir).unwrap();
+        assert_eq!(openable_attachment(&dir.join("slides.pdf")), Some(real_dir.join("slides.pdf")));
+        // A folder named like a picture isn't opened.
+        assert_eq!(openable_attachment(&dir.join("album.png")), None);
+        assert_eq!(openable_attachment(&dir.join("gone.pdf")), None);
+        #[cfg(unix)]
+        {
+            // A picture's name that leads to a script isn't handed to the opener;
+            // one that leads to a real attachment opens that file.
+            std::os::unix::fs::symlink(dir.join("run.sh"), dir.join("photo.png")).unwrap();
+            assert_eq!(openable_attachment(&dir.join("photo.png")), None);
+            std::os::unix::fs::symlink(dir.join("slides.pdf"), dir.join("deck.pdf")).unwrap();
+            assert_eq!(openable_attachment(&dir.join("deck.pdf")), Some(real_dir.join("slides.pdf")));
+        }
         std::fs::remove_dir_all(dir).unwrap();
     }
 
