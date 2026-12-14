@@ -277,9 +277,7 @@ fn draw(ui: &mut egui::Ui, st: &AppState, t: &mut Task, ds: &mut DetailState, en
     ui.add_space(4.0);
     header(ui, t, ds, env, &mut action);
     task_actions(ui, ds, env, &mut action);
-    ui.add_space(2.0);
-    ui.separator();
-    ui.add_space(2.0);
+    section_break(ui);
     properties(ui, st, t, ds, env, &mut action);
     section_break(ui);
     subtasks(ui, t, ds, env);
