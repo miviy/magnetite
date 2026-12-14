@@ -67,10 +67,10 @@ impl SettingsTab {
     /// One line under the page's name.
     pub(super) fn about(self) -> &'static str {
         match self {
-            Self::General => "How Magnetite starts, shows dates and times, and helps as you go.",
-            Self::Appearance => "Theme, colour, size and the window's frame.",
+            Self::General => "Startup, date and time, and interaction preferences.",
+            Self::Appearance => "Manage themes, colours, spacing and window controls.",
             Self::Fonts => "Typefaces for the interface, notes, headings and code.",
-            Self::Layout => "Choose what the window shows: sections, the top bar and the sidebars.",
+            Self::Layout => "Choose which sections and controls appear in your workspace.",
             Self::Tasks => "Task lists, what each task shows, the board and the matrix.",
             Self::Calendar => "The calendar's views, its time grid and new events.",
             Self::Notes => "Writing, documents, daily notes, links and pictures.",
@@ -79,7 +79,7 @@ impl SettingsTab {
             Self::Shortcuts => "Change, add or remove the keys for any action.",
             Self::Mcp => "Let AI assistants such as Claude use your tasks, calendar and notes, and decide what they may do.",
             Self::Advanced => "Your Magnetite folder, exports and archived tasks.",
-            Self::Updates => "Your version of Magnetite, and new ones.",
+            Self::Updates => "Check your version and manage automatic updates.",
         }
     }
 
@@ -218,7 +218,7 @@ pub(super) const INDEX: &[Entry] = &[
     e(T::Notifications, "Task reminders", "Default reminder", "timed tasks before quick add"),
     e(T::Notifications, "Task reminders", "Snooze for", "later minutes"),
     e(T::Notifications, "Focus timer", "Session and break ends", "pomodoro alert"),
-    e(T::Mcp, "AI assistants (MCP)", "Allow assistants", "turn off mcp ai"),
+    e(T::Mcp, "AI assistants (MCP)", "Allow assistants", "turn off mcp ai privacy permissions access security"),
     e(T::Advanced, "Magnetite folder", "Folder", "data location where path notes database open show reveal finder explorer copy"),
     e(T::Advanced, "Magnetite folder", "Move or change", "move copy relocate another folder location drive"),
     e(T::Advanced, "Magnetite folder", "Welcome", "setup again first run onboarding look"),
@@ -241,7 +241,7 @@ pub(super) fn search(query: &str) -> Vec<Entry> {
         tab: SettingsTab::Mcp,
         group: p.area().label(),
         label: p.label(),
-        words: "assistant ai mcp permission allow",
+        words: "assistant ai mcp permission allow privacy",
     });
     let pages = SettingsTab::all().map(|tab| Entry { tab, group: "", label: tab.label(), words: tab.words() });
     let mut found: Vec<(u8, Entry)> = pages

@@ -29,9 +29,8 @@ pub fn configure(builder: egui::ViewportBuilder, integrated: bool) -> egui::View
     }
 }
 
-/// Height of the integrated top bar. On macOS it matches the system title bar
-/// so the traffic lights sit centred in it.
-pub const BAR_H: f32 = 32.0;
+/// Keep the system traffic lights centred on macOS.
+pub const BAR_H: f32 = if cfg!(target_os = "macos") { 32.0 } else { 44.0 };
 
 /// Room kept free at the left of the top bar for the macOS window buttons.
 /// They hide in full screen, where the space is given back.

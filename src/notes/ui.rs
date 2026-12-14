@@ -547,6 +547,8 @@ pub fn central(ui: &mut egui::Ui, st: &mut AppState) {
     };
     if editing {
         st.notes_ui.editor_pass = Some(ui.ctx().cumulative_pass_nr());
+    } else {
+        st.editor.trim_hidden_images(ui.ctx());
     }
     leave(ui, st, editing);
 }
@@ -1140,7 +1142,11 @@ fn refresh_filter(st: &mut AppState) {
 fn tree_area(ui: &mut egui::Ui, st: &mut AppState, pal: &Palette, actions: &mut Vec<Action>) {
     if st.notes.entries.is_empty() {
         if st.notes_ui.new_folder.is_none() {
-            ui.weak("No notebooks yet");
+            ui.add_space(12.0);
+            ui.horizontal(|ui| {
+                ui.add_space(crate::widgets::NAV_ICON_X);
+                ui.label(RichText::new("No notebooks yet").small().weak());
+            });
         }
         return;
     }
@@ -1324,12 +1330,12 @@ fn tree_row(ui: &mut egui::Ui, e: &NoteEntry, rc: &RowCtx, rename: &mut Option<R
         let vis = ui.visuals();
         let painter = ui.painter();
         if drop_hover {
-            painter.rect_filled(rect, 6.0, rc.pal.accent.gamma_multiply(0.25));
-            painter.rect_stroke(rect, 6.0, Stroke::new(1.0, rc.pal.accent), egui::StrokeKind::Inside);
+            painter.rect_filled(rect, theme::radius(), rc.pal.accent.gamma_multiply(0.25));
+            painter.rect_stroke(rect, theme::radius(), Stroke::new(1.0, rc.pal.accent), egui::StrokeKind::Inside);
         } else if is_open || (resp.hovered() && !rc.dragging) {
             crate::widgets::paint_item_bg(ui, rect, is_open, true);
         } else if is_current {
-            painter.rect_filled(rect, 6.0, vis.faint_bg_color);
+            painter.rect_filled(rect, theme::radius(), vis.faint_bg_color);
         }
         let cy = rect.center().y;
         let mut x = rect.left() + indent_x;
@@ -1488,9 +1494,9 @@ fn bottom_area(ui: &mut egui::Ui, st: &mut AppState, pal: &Palette, items: &[Not
             let hover = resp.dnd_hover_payload::<NoteDrag>().is_some();
             let painter = ui.painter();
             if hover {
-                painter.rect_filled(rect, 6.0, pal.accent.gamma_multiply(0.25));
+                painter.rect_filled(rect, theme::radius(), pal.accent.gamma_multiply(0.25));
             }
-            painter.rect_stroke(rect, 6.0, Stroke::new(1.0, if hover { pal.accent } else { pal.border }), egui::StrokeKind::Inside);
+            painter.rect_stroke(rect, theme::radius(), Stroke::new(1.0, if hover { pal.accent } else { pal.border }), egui::StrokeKind::Inside);
             painter.text(
                 rect.center(),
                 Align2::CENTER_CENTER,
@@ -1615,7 +1621,7 @@ fn trash_row(ui: &mut egui::Ui, name: &str, origin: &str, now: NaiveDateTime, pa
         let vis = ui.visuals();
         let painter = ui.painter();
         if resp.hovered() {
-            painter.rect_filled(rect, 6.0, vis.widgets.hovered.weak_bg_fill);
+            painter.rect_filled(rect, theme::radius(), vis.widgets.hovered.weak_bg_fill);
         }
         let doc = Format::of(origin);
         let x = rect.left() + 6.0;
@@ -1679,8 +1685,8 @@ fn drag_ghost(ui: &egui::Ui, st: &AppState, pal: &Palette) {
     let color = ui.visuals().text_color();
     let galley = painter.layout_no_wrap(text, FontId::proportional(13.0), color);
     let rect = Rect::from_min_size(pos + egui::vec2(14.0, 6.0), galley.size() + egui::vec2(36.0, 8.0));
-    painter.rect_filled(rect, 6.0, ui.visuals().window_fill);
-    painter.rect_stroke(rect, 6.0, Stroke::new(1.0, pal.border), egui::StrokeKind::Inside);
+    painter.rect_filled(rect, theme::radius(), ui.visuals().window_fill);
+    painter.rect_stroke(rect, theme::radius(), Stroke::new(1.0, pal.border), egui::StrokeKind::Inside);
     icons::paint_sized(&painter, egui::pos2(rect.left() + 16.0, rect.center().y), icon, pal.muted, 12.0);
     painter.galley(rect.min + egui::vec2(28.0, 4.0), galley, color);
 }
@@ -1817,33 +1823,41 @@ fn home_heading(ui: &mut egui::Ui, text: &str) {
 
 fn home_contents(ui: &mut egui::Ui, st: &AppState, pal: &Palette, actions: &mut Vec<Action>) {
     let home = &st.notes_ui.home;
-    ui.add_space(28.0);
-    ui.horizontal(|ui| {
-        ui.vertical(|ui| {
-            ui.label(RichText::new("Notes").font(theme::bold(24.0)).color(ui.visuals().strong_text_color()));
-            let notebooks = home.notebooks.len();
-            let summary = match (home.notes, notebooks) {
-                (0, _) => "Nothing written yet.".to_owned(),
-                (n, 0) => plural(n, "note"),
-                (n, b) => format!("{} in {}", plural(n, "note"), plural(b, "notebook")),
+    ui.add_space(18.0);
+    let narrow = ui.available_width() < 510.0;
+    let heading = |ui: &mut egui::Ui| {
+        ui.label(RichText::new("Notes").size(20.0).color(ui.visuals().strong_text_color()));
+        let notebooks = home.notebooks.len();
+        if home.notes > 0 || notebooks > 0 {
+            let summary = if notebooks == 0 {
+                plural(home.notes, "note")
+            } else {
+                format!("{} in {}", plural(home.notes, "note"), plural(notebooks, "notebook"))
             };
-            ui.label(RichText::new(summary).color(pal.muted));
+            ui.label(RichText::new(summary).size(13.0).color(pal.muted));
+        }
+    };
+    let mut buttons = |ui: &mut egui::Ui| {
+        if ui.add(crate::widgets::primary(ui, "New note")).on_hover_text(st.keymap.tip("A new note in your Notes database", Shortcut::NewNote)).clicked() {
+            actions.push(Action::NewNote(None));
+        }
+        if icons::labeled_button(ui, Icon::Calendar, "Today").on_hover_text("Open today’s daily note").clicked() {
+            actions.push(Action::Daily);
+        }
+        let tip = st.keymap.tip("Open a document from any folder to read or edit it. New notes still go to your Notes database.", Shortcut::OpenFile);
+        if icons::labeled_button(ui, Icon::Folder, "Open file…").on_hover_text(tip).clicked() {
+            actions.push(Action::Outside(outside::Cmd::Choose));
+        }
+    };
+    if narrow {
+        ui.horizontal_wrapped(heading);
+        ui.horizontal_wrapped(buttons);
+    } else {
+        ui.horizontal(|ui| {
+            ui.vertical(heading);
+            ui.with_layout(Layout::right_to_left(Align::Center), &mut buttons);
         });
-        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            let accent = pal.accent;
-            let new = egui::Button::new(RichText::new("New note").color(crate::widgets::contrast_text(accent))).fill(accent).stroke(egui::Stroke::NONE);
-            if ui.add(new).on_hover_text(st.keymap.tip("A new note in your Notes database", Shortcut::NewNote)).clicked() {
-                actions.push(Action::NewNote(None));
-            }
-            if icons::labeled_button(ui, Icon::Calendar, "Today").on_hover_text("Open today\u{2019}s daily note").clicked() {
-                actions.push(Action::Daily);
-            }
-            let tip = st.keymap.tip("Open a document from any folder to read or edit it. New notes still go to your Notes database.", Shortcut::OpenFile);
-            if icons::labeled_button(ui, Icon::Folder, "Open file\u{2026}").on_hover_text(tip).clicked() {
-                actions.push(Action::Outside(outside::Cmd::Choose));
-            }
-        });
-    });
+    }
     if !st.notes_ui.link_problems.is_empty() {
         ui.add_space(12.0);
         linking::problems_banner(ui, st, pal, actions);
@@ -1857,11 +1871,11 @@ fn home_contents(ui: &mut egui::Ui, st: &AppState, pal: &Palette, actions: &mut 
         .collect();
     if recent.is_empty() {
         ui.add_space(28.0);
-        empty_home(ui, pal, actions);
+        empty_home(ui, pal, &st.keymap.hint(Shortcut::NewNote));
     } else {
         ui.add_space(26.0);
         home_heading(ui, "Recently edited");
-        card_grid(ui, recent.len(), 220.0, 112.0, |ui, n, rect| {
+        card_grid(ui, recent.len(), 220.0, 132.0, |ui, n, rect| {
             let (e, words) = recent[n];
             if note_card(ui, rect, e, words, now, pal).clicked() {
                 actions.push(Action::Open(e.rel.clone()));
@@ -1912,7 +1926,7 @@ fn card_grid(ui: &mut egui::Ui, count: usize, min_w: f32, h: f32, mut card: impl
 fn paint_card(ui: &egui::Ui, rect: egui::Rect, hovered: bool, pal: &Palette) {
     let fill = if hovered { pal.card_hover } else { pal.card };
     let stroke = egui::Stroke::new(1.0, if hovered { theme::mix(pal.border, pal.accent, 0.35) } else { pal.border });
-    ui.painter().rect(rect, theme::radius() + 3.0, fill, stroke, egui::StrokeKind::Inside);
+    ui.painter().rect(rect, theme::card_radius(), fill, stroke, egui::StrokeKind::Inside);
 }
 
 fn note_card(ui: &mut egui::Ui, rect: egui::Rect, e: &NoteEntry, words: &str, now: SystemTime, pal: &Palette) -> egui::Response {
@@ -1925,15 +1939,17 @@ fn note_card(ui: &mut egui::Ui, rect: egui::Rect, e: &NoteEntry, words: &str, no
     let inner = rect.shrink2(egui::vec2(14.0, 12.0));
     let painter = ui.painter_at(rect);
     let text = ui.visuals().strong_text_color();
-    paint_label(&painter, inner.left_top() + egui::vec2(0.0, 8.0), &e.name, e.shown_ext(), FontId::proportional(14.5), text, pal.muted, inner.width());
+    icons::paint(&painter, inner.left_top() + egui::vec2(7.0, 10.0), entry_icon(e), pal.accent);
+    paint_label(&painter, inner.left_top() + egui::vec2(24.0, 10.0), &e.name, e.shown_ext(), theme::bold(14.0), text, pal.muted, inner.width() - 24.0);
     let body = if words.is_empty() { "Empty note" } else { words };
     let mut job = LayoutJob::single_section(body.to_owned(), TextFormat::simple(FontId::proportional(12.5), pal.muted));
     job.wrap = TextWrapping { max_width: inner.width(), max_rows: 2, break_anywhere: false, overflow_character: Some('\u{2026}') };
-    painter.galley(inner.left_top() + egui::vec2(0.0, 24.0), painter.layout_job(job), pal.muted);
+    painter.galley(inner.left_top() + egui::vec2(0.0, 32.0), painter.layout_job(job), pal.muted);
     let parent = parent_rel(&e.rel);
     let place = if parent.is_empty() { "Top level" } else { parent };
     let when = e.modified.map(|t| relative_time(t, now)).unwrap_or_default();
     let footer = if when.is_empty() { place.to_owned() } else { format!("{place}  \u{b7}  {when}") };
+    painter.hline(inner.x_range(), inner.bottom() - 24.0, egui::Stroke::new(1.0, pal.border));
     paint_truncated(&painter, egui::pos2(inner.left(), inner.bottom() - 7.0), &footer, FontId::proportional(11.5), pal.muted, inner.width());
     resp
 }
@@ -1957,32 +1973,21 @@ fn notebook_card(ui: &mut egui::Ui, rect: egui::Rect, rel: &str, count: usize, p
 }
 
 /// What the page shows before there is any note: a way to start.
-fn empty_home(ui: &mut egui::Ui, pal: &Palette, actions: &mut Vec<Action>) {
-    egui::Frame::new()
-        .fill(pal.card)
-        .stroke(egui::Stroke::new(1.0, pal.border))
-        .corner_radius(theme::radius() + 3.0)
-        .inner_margin(egui::Margin::same(24))
-        .show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            ui.vertical_centered(|ui| {
-                ui.label(RichText::new("Start your first note").font(theme::bold(16.0)));
-                ui.add_space(4.0);
-                ui.label(RichText::new("Notes are plain files in your Notes database, so other apps can open them too.").color(pal.muted));
-                ui.add_space(12.0);
-                ui.horizontal(|ui| {
-                    // Centre the two buttons.
-                    let w = 220.0_f32.min(ui.available_width());
-                    ui.add_space(((ui.available_width() - w) / 2.0).max(0.0));
-                    if ui.button("New note").clicked() {
-                        actions.push(Action::NewNote(None));
-                    }
-                    if ui.button("Today\u{2019}s daily note").clicked() {
-                        actions.push(Action::Daily);
-                    }
-                });
-            });
-        });
+fn empty_home(ui: &mut egui::Ui, pal: &Palette, shortcut: &str) {
+    ui.vertical_centered(|ui| {
+        ui.add_space(32.0);
+        crate::widgets::empty_art(ui, Icon::Page);
+        ui.add_space(8.0);
+        ui.label(RichText::new("No notes yet").size(17.0));
+        let hint = if shortcut.is_empty() {
+            "Choose New note or open an existing file.".to_owned()
+        } else {
+            format!("Press {shortcut} to write a note, or open an existing file.")
+        };
+        ui.label(RichText::new(hint).color(pal.muted));
+        ui.label(RichText::new("Notes are saved as local files.").small().color(pal.muted));
+        ui.add_space(32.0);
+    });
 }
 
 // ---------------------------------------------------------------------------
@@ -2374,7 +2379,7 @@ fn outline_panel(ui: &mut egui::Ui, st: &AppState, pal: &Palette, actions: &mut 
         let vis = ui.visuals();
         let painter = ui.painter();
         if resp.hovered() {
-            painter.rect_filled(rect, 5.0, vis.widgets.hovered.weak_bg_fill);
+            painter.rect_filled(rect, theme::radius(), vis.widgets.hovered.weak_bg_fill);
         }
         let depth = level.saturating_sub(min_level) as f32;
         let x = rect.left() + 6.0 + depth * 12.0;

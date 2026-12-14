@@ -378,6 +378,15 @@ pub fn radius() -> f32 {
     RADIUS.with(std::cell::Cell::get)
 }
 
+/// Nested surfaces share one scale. A square theme stays square at every level.
+pub fn card_radius() -> f32 {
+    radius() * 1.5
+}
+
+pub fn window_radius() -> f32 {
+    radius() * 2.0
+}
+
 /// The sidebar and top bar background.
 pub fn sidebar_fill(ui: &egui::Ui) -> Color32 {
     current(ui).sidebar
@@ -409,9 +418,9 @@ pub fn apply(ctx: &egui::Context, settings: &Settings) {
             style.spacing.button_padding = padding;
             style.spacing.interact_size.y = height;
             style.spacing.menu_margin = egui::Margin::same(6);
-            style.spacing.scroll.bar_width = 8.0;
+            style.spacing.scroll.bar_width = 6.0;
             style.spacing.scroll.floating = true;
-            style.text_styles.insert(TextStyle::Heading, FontId::new(20.0, bold_family()));
+            style.text_styles.insert(TextStyle::Heading, FontId::proportional(20.0));
             style.text_styles.insert(TextStyle::Body, FontId::new(14.0, FontFamily::Proportional));
             style.text_styles.insert(TextStyle::Button, FontId::new(14.0, FontFamily::Proportional));
             style.text_styles.insert(TextStyle::Small, FontId::new(12.0, FontFamily::Proportional));
@@ -467,18 +476,18 @@ impl Density {
 
 fn visuals(c: &Colors, dark: bool, corners: f32) -> Visuals {
     let mut v = if dark { Visuals::dark() } else { Visuals::light() };
-    let round = |extra: f32| CornerRadius::same((corners + extra).round().clamp(0.0, 255.0) as u8);
+    let round = |r: f32| CornerRadius::same(r.round() as u8);
     // Shades of the text over the background: how strongly each state shows.
     let tint = |t: f32| mix(c.base, c.text, t);
     let strong = if dark { mix(c.text, Color32::WHITE, 0.5) } else { mix(c.text, Color32::BLACK, 0.5) };
-    v.window_corner_radius = round(4.0);
-    v.menu_corner_radius = round(2.0);
+    v.window_corner_radius = round(window_radius());
+    v.menu_corner_radius = round(card_radius());
     v.panel_fill = c.base;
     v.window_fill = c.surface;
     v.window_stroke = Stroke::new(1.0, c.border);
     v.extreme_bg_color = c.field;
     v.text_edit_bg_color = Some(c.field);
-    v.faint_bg_color = tint(0.035);
+    v.faint_bg_color = tint(if dark { 0.03 } else { 0.035 });
     v.code_bg_color = tint(if dark { 0.08 } else { 0.06 });
     v.hyperlink_color = c.accent;
     v.warn_fg_color = c.warning;
@@ -494,7 +503,7 @@ fn visuals(c: &Colors, dark: bool, corners: f32) -> Visuals {
     w.noninteractive.bg_stroke = Stroke::new(1.0, c.border);
     w.noninteractive.fg_stroke = Stroke::new(1.0, c.text);
     w.inactive.bg_fill = tint(if dark { 0.16 } else { 0.12 });
-    w.inactive.weak_bg_fill = tint(if dark { 0.075 } else { 0.05 });
+    w.inactive.weak_bg_fill = tint(if dark { 0.065 } else { 0.045 });
     w.inactive.bg_stroke = Stroke::new(1.0, c.border);
     w.inactive.fg_stroke = Stroke::new(1.0, c.text);
     w.hovered.bg_fill = tint(if dark { 0.2 } else { 0.16 });
@@ -503,14 +512,14 @@ fn visuals(c: &Colors, dark: bool, corners: f32) -> Visuals {
     w.hovered.fg_stroke = Stroke::new(1.5, strong);
     w.active.bg_fill = tint(if dark { 0.24 } else { 0.2 });
     w.active.weak_bg_fill = tint(if dark { 0.15 } else { 0.11 });
-    w.active.bg_stroke = Stroke::new(1.0, mix(c.border, c.text, 0.35));
+    w.active.bg_stroke = Stroke::new(1.0, c.accent);
     w.active.fg_stroke = Stroke::new(2.0, strong);
     w.open.bg_fill = tint(if dark { 0.14 } else { 0.1 });
     w.open.weak_bg_fill = tint(if dark { 0.1 } else { 0.07 });
     w.open.bg_stroke = Stroke::new(1.0, c.border);
     w.open.fg_stroke = Stroke::new(1.0, c.text);
     for state in [&mut w.noninteractive, &mut w.inactive, &mut w.hovered, &mut w.active, &mut w.open] {
-        state.corner_radius = round(0.0);
+        state.corner_radius = round(corners);
         // Hovering doesn't grow a widget, so nothing beside it moves.
         state.expansion = 0.0;
     }
@@ -522,7 +531,7 @@ fn visuals(c: &Colors, dark: bool, corners: f32) -> Visuals {
 /// Background of the current item in any list: a sidebar row, a task row,
 /// the open note or a settings page.
 pub fn selected_fill(v: &Visuals) -> Color32 {
-    colors(v.dark_mode).accent.gamma_multiply(if v.dark_mode { 0.2 } else { 0.14 })
+    colors(v.dark_mode).accent.gamma_multiply(if v.dark_mode { 0.15 } else { 0.10 })
 }
 
 /// Colours that views share, resolved for the current theme.

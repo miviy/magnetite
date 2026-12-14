@@ -19,6 +19,8 @@ const BOX: f32 = 14.0;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Icon {
+    Board,
+    Grid,
     Bullets,
     Numbers,
     Checklist,
@@ -74,6 +76,7 @@ pub enum Icon {
     Image,
     /// Sort lines: rules getting shorter beside a downward arrow.
     Sort,
+    Filter,
     /// A code or data file in the notes tree.
     CodeFile,
     /// Printing: a printer with a sheet coming out.
@@ -146,6 +149,20 @@ fn shapes(painter: &Painter, center: Pos2, icon: Icon, color: Color32) -> Vec<Sh
     };
     let c = r.center();
     match icon {
+        Icon::Board => {
+            for (x, height) in [(0.5, 12.0), (5.5, 8.0), (10.5, 10.0)] {
+                let bar = Rect::from_min_size(r.min + vec2(x, 1.0), vec2(3.0, height));
+                out.push(Shape::rect_stroke(bar, 1, fine, StrokeKind::Middle));
+            }
+        }
+        Icon::Grid => {
+            for x in [1.0, 8.0] {
+                for y in [1.0, 8.0] {
+                    let cell = Rect::from_min_size(r.min + vec2(x, y), vec2(5.0, 5.0));
+                    out.push(Shape::rect_stroke(cell, 1, stroke, StrokeKind::Middle));
+                }
+            }
+        }
         Icon::Bullets => {
             for y in rows {
                 out.push(Shape::circle_filled(pos2(r.left() + 1.6, y), 1.5, color));
@@ -182,6 +199,11 @@ fn shapes(painter: &Painter, center: Pos2, icon: Icon, color: Color32) -> Vec<Sh
             ));
             for (i, y) in rows.into_iter().enumerate() {
                 rule(&mut out, y, r.left() + 5.0, if i == 2 { r.right() - 4.0 } else { r.right() });
+            }
+        }
+        Icon::Filter => {
+            for (i, width) in [13.0, 9.0, 4.0].into_iter().enumerate() {
+                rule(&mut out, rows[i], center.x - width / 2.0, center.x + width / 2.0);
             }
         }
         Icon::Sort => {
@@ -649,7 +671,7 @@ fn flat_button_paint(ui: &Ui, rect: Rect, response: Response, selected: bool, la
     response.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::Button, ui.is_enabled(), selected, label));
     let (fill, fg) = colors(ui, &response, selected);
     if let Some(fill) = fill.filter(|_| ui.is_rect_visible(rect)) {
-        ui.painter().rect_filled(rect, 5.0, fill);
+        ui.painter().rect_filled(rect, crate::theme::radius(), fill);
     }
     (response, fg)
 }
@@ -718,7 +740,7 @@ pub fn small_button(ui: &mut Ui, icon: Icon, color: Color32, tip: &str) -> Respo
     if ui.is_rect_visible(rect) {
         let active = response.hovered() || response.has_focus();
         if active {
-            ui.painter().rect_filled(rect, 4.0, ui.visuals().widgets.hovered.weak_bg_fill);
+            ui.painter().rect_filled(rect, crate::theme::radius(), ui.visuals().widgets.hovered.weak_bg_fill);
         }
         let tint = if active { ui.visuals().strong_text_color() } else { color };
         paint_sized(ui.painter(), rect.center(), icon, tint, 10.0);

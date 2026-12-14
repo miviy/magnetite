@@ -106,6 +106,11 @@ pub struct EditorState {
 }
 
 impl EditorState {
+    /// An editor outside the active section no longer draws frames.
+    pub fn trim_hidden_images(&mut self, ctx: &egui::Context) {
+        self.images.trim_hidden(ctx);
+    }
+
     /// An input method is composing text. The buffer then holds provisional
     /// text the user has not committed, so it must not be saved or formatted.
     pub fn composing(&self) -> bool {

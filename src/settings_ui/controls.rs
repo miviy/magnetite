@@ -1,5 +1,5 @@
 //! What every Settings page is built from, so all pages look and behave the
-//! same way: a header, groups (cards) of rows, and in each row a label with
+//! same way: a header, groups of rows, and in each row a label with
 //! a short description under it (and a reset arrow once it differs from the
 //! default) on the left, and one control on the right.
 //!
@@ -13,7 +13,7 @@
 //!   one that removes or resets something: [`danger_button`]. All are as tall.
 //!
 //! Menus, fields, numbers and sliders are all [`CONTROL_W`] wide and end at
-//! the card's right edge, so a page reads as two clean columns. The
+//! the group's right edge, so a page reads as two clean columns. The
 //! description is one short sentence: what the setting does, and what to
 //! know before changing it. A setting that can slow Magnetite or use more
 //! memory says so in a [`row_warning`] under it while it is set that way.
@@ -33,7 +33,7 @@ const GAP: f32 = 16.0;
 /// Height of every control and button.
 pub(super) const ROW_H: f32 = 28.0;
 /// Space above and below a row's contents.
-const ROW_PAD: f32 = 9.0;
+const ROW_PAD: f32 = 10.0;
 /// Space between a card's edge and its rows.
 const CARD_PAD: i8 = 16;
 /// The row a search result asked to show, and when (temp memory).
@@ -80,10 +80,7 @@ pub(super) fn combo_box(ui: &Ui, id: impl egui::AsIdSalt) -> egui::ComboBox {
 
 /// The page's name and what it is for.
 pub(super) fn page_header(ui: &mut Ui, title: &str, about: &str) {
-    ui.label(RichText::new(title).font(theme::bold(22.0)).color(ui.visuals().strong_text_color()));
-    ui.add_space(2.0);
-    muted(ui, about);
-    ui.add_space(6.0);
+    ui.label(RichText::new(title).size(20.0).color(ui.visuals().strong_text_color())).on_hover_text(about);
 }
 
 /// Wrapped secondary text.
@@ -100,7 +97,7 @@ pub(super) fn notice(ui: &mut Ui, text: &str) {
     });
 }
 
-/// A titled group of rows on a card.
+/// A titled group of rows.
 pub(super) fn group(ui: &mut Ui, title: &str, rows: impl FnOnce(&mut Ui)) {
     group_about(ui, title, None, rows);
 }
@@ -111,9 +108,9 @@ pub(super) fn group_about(ui: &mut Ui, title: &str, about: Option<&str>, rows: i
     rows_card(ui, rows);
 }
 
-/// A card of rows, with a line between each two.
+/// Use the page background for ordinary controls, with a thin line between rows.
 pub(super) fn rows_card(ui: &mut Ui, rows: impl FnOnce(&mut Ui)) {
-    frame(ui, 0).show(ui, |ui| {
+    ui.scope(|ui| {
         ui.set_width(ui.available_width());
         ui.spacing_mut().item_spacing.y = 0.0;
         rows(ui);
@@ -122,18 +119,15 @@ pub(super) fn rows_card(ui: &mut Ui, rows: impl FnOnce(&mut Ui)) {
 
 /// A group's title, for a card that holds something other than rows.
 pub(super) fn group_title(ui: &mut Ui, title: &str, about: Option<&str>) {
-    ui.add_space(18.0);
-    ui.horizontal(|ui| {
-        ui.add_space(2.0);
-        ui.label(RichText::new(title).font(theme::bold(13.5)).color(ui.visuals().strong_text_color()));
-    });
+    ui.add_space(14.0);
+    ui.label(RichText::new(title).font(theme::bold(13.0)).color(ui.visuals().weak_text_color()));
     if let Some(about) = about {
         ui.horizontal(|ui| {
             ui.add_space(2.0);
             ui.add(egui::Label::new(RichText::new(about).small().color(ui.visuals().weak_text_color())).wrap());
         });
     }
-    ui.add_space(6.0);
+    ui.add_space(2.0);
 }
 
 /// The frame of a card: its fill, border and corners. `pad_y`: space above
@@ -143,7 +137,7 @@ fn frame(ui: &Ui, pad_y: i8) -> egui::Frame {
     egui::Frame::new()
         .fill(c.surface)
         .stroke(egui::Stroke::new(1.0, c.border))
-        .corner_radius(theme::radius() + 3.0)
+        .corner_radius(theme::card_radius())
         .inner_margin(egui::Margin { left: CARD_PAD, right: CARD_PAD, top: pad_y, bottom: pad_y })
 }
 
@@ -297,7 +291,7 @@ fn layout_row(ui: &mut Ui, label: &str, help: Option<&str>, changed: bool, contr
 /// Room the reset arrow takes beside a label.
 const RESET_W: f32 = 26.0;
 /// Text size of a row's description.
-const DESCRIPTION_SIZE: f32 = 12.5;
+const DESCRIPTION_SIZE: f32 = 13.0;
 
 /// The arrow that puts a setting back to its default. It holds its place
 /// while hidden, so nothing beside it moves.
@@ -312,7 +306,7 @@ pub(super) fn reset_arrow(ui: &mut Ui, label: &str, changed: bool) -> bool {
     let active = response.hovered() || response.has_focus();
     let style = ui.style().interact(&response);
     if active {
-        ui.painter().rect_filled(rect, 4, style.weak_bg_fill);
+        ui.painter().rect_filled(rect, theme::radius(), style.weak_bg_fill);
     }
     let tint = if active { style.fg_stroke.color } else { ui.visuals().hyperlink_color };
     let stroke = egui::Stroke::new(1.3, tint);
@@ -355,7 +349,7 @@ fn switch_with_id(ui: &mut Ui, id: egui::Id, on: &mut bool, label: &str) -> Resp
     if ui.is_rect_visible(rect) {
         let t = ui.ctx().animate_bool_responsive(id, *on);
         let c = theme::current(ui);
-        let off = theme::mix(c.surface, c.text, 0.22);
+        let off = theme::mix(c.surface, c.text, 0.32);
         let track = Color32::from(egui::lerp(egui::Rgba::from(off)..=egui::Rgba::from(c.accent), t));
         let fill = if response.hovered() { theme::mix(track, c.text, 0.08) } else { track };
         let fill = if ui.is_enabled() { fill } else { fill.gamma_multiply(0.5) };
@@ -364,7 +358,8 @@ fn switch_with_id(ui: &mut Ui, id: egui::Id, on: &mut bool, label: &str) -> Resp
         let x = egui::lerp((rect.left() + radius)..=(rect.right() - radius), t);
         let knob = egui::pos2(x, rect.center().y);
         ui.painter().circle_filled(knob + egui::vec2(0.0, 0.6), radius - 2.0, Color32::from_black_alpha(36));
-        ui.painter().circle_filled(knob, radius - 2.5, Color32::WHITE);
+        let thumb = if *on { crate::widgets::contrast_text(c.accent) } else { Color32::WHITE };
+        ui.painter().circle_filled(knob, radius - 2.5, thumb);
         if response.has_focus() {
             ui.painter().rect_stroke(rect.expand(2.0), radius + 2.0, egui::Stroke::new(1.5, c.accent), egui::StrokeKind::Outside);
         }
@@ -522,8 +517,8 @@ pub(super) fn restore_footer(ui: &mut Ui, tab: SettingsTab, changed: bool) -> bo
     ui.add_space(16.0);
     let mut confirmed = false;
     if asking && changed {
-        // In the button's place, so the answer is where the question was asked.
-        ui.horizontal_wrapped(|ui| {
+        // Keep the confirmation visible when the original button was at the fold.
+        let answer = ui.horizontal_wrapped(|ui| {
             if danger_button(ui, "Restore defaults").clicked() {
                 confirmed = true;
                 ui.data_mut(|d| d.remove::<SettingsTab>(id));
@@ -533,14 +528,20 @@ pub(super) fn restore_footer(ui: &mut Ui, tab: SettingsTab, changed: bool) -> bo
             }
             ui.label("Put every setting on this page back to its default?");
         });
+        if ui.data_mut(|d| d.remove_temp::<bool>(id.with("reveal"))).is_some() {
+            ui.scroll_to_rect_animation(answer.response.rect, None, egui::style::ScrollAnimation::none());
+        }
     } else {
         let response = ui
             .add_enabled_ui(changed, |ui| button(ui, "Restore defaults\u{2026}"))
             .inner
-            .on_hover_text("Put every setting on this page back to how Magnetite comes. Asks first.")
+            .on_hover_text("Reset only this page after confirmation.")
             .on_disabled_hover_text("Everything on this page has its default");
         if response.clicked() {
-            ui.data_mut(|d| d.insert_temp(id, tab));
+            ui.data_mut(|d| {
+                d.insert_temp(id, tab);
+                d.insert_temp(id.with("reveal"), true);
+            });
         }
     }
     ui.add_space(8.0);

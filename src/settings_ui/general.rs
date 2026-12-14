@@ -14,8 +14,7 @@ use crate::theme::{self, Density, Theme, Token, THEMES};
 
 pub(super) fn general(ui: &mut Ui, s: &mut Settings, d: &Settings) {
     group(ui, "Startup", |ui| {
-        let help = "The section shown when Magnetite opens. Sections that are off are skipped.";
-        row(ui, "Open on launch", Some(help), &mut s.startup_section, d.startup_section.clone(), |ui, v| {
+        row(ui, "Open on launch", None, &mut s.startup_section, d.startup_section.clone(), |ui, v| {
             // An id this version doesn't know stays saved until another is picked.
             let shown = StartSection::from_id(v);
             let mut start = shown;
@@ -27,28 +26,27 @@ pub(super) fn general(ui: &mut Ui, s: &mut Settings, d: &Settings) {
         });
     });
     group(ui, "Date and time", |ui| {
-        let help = "The calendar's first column, the date pickers and the board's \u{201c}this week\u{201d}.";
-        row(ui, "Week starts on", Some(help), &mut s.week_starts_monday, d.week_starts_monday, |ui, v| {
+        row(ui, "Week starts on", None, &mut s.week_starts_monday, d.week_starts_monday, |ui, v| {
             menu(ui, v, &[(true, "Monday", ""), (false, "Sunday", "")])
         });
-        row(ui, "Clock", Some("How times are shown and typed everywhere."), &mut s.clock_24h, d.clock_24h, |ui, v| {
+        row(ui, "Clock", None, &mut s.clock_24h, d.clock_24h, |ui, v| {
             menu(ui, v, &[(false, "12-hour (3:30pm)", ""), (true, "24-hour (15:30)", "")])
         });
     });
     group(ui, "Behaviour", |ui| {
-        let help = "Short explanations when the pointer rests on a button.";
+        let help = "Show hints when you hover over controls.";
         switch_row(ui, "Tool tips", Some(help), &mut s.tool_tips, d.tool_tips);
         let tips = s.tool_tips;
-        row(ui, "Hover delay", Some("How long to wait before a tool tip appears."), &mut s.tooltip_delay_ms, d.tooltip_delay_ms, |ui, v| {
+        row(ui, "Hover delay", None, &mut s.tooltip_delay_ms, d.tooltip_delay_ms, |ui, v| {
             ui.add_enabled_ui(tips, |ui| super::controls::number(ui, v, TOOLTIP_DELAY_MS, " ms", 10.0))
                 .inner
                 .on_disabled_hover_text("Turn on tool tips first")
         });
-        let help = "How long messages such as \u{201c}Task deleted\u{201d} stay. Errors stay twice as long.";
+        let help = "Errors stay visible twice as long.";
         row(ui, "Messages stay for", Some(help), &mut s.toast_secs, d.toast_secs, |ui, v| {
             super::controls::number(ui, v, TOAST_SECS, " s", 0.05)
         });
-        let help = "Menus, panels and scrolling change at once instead of sliding.";
+        let help = "Turn off animations for menus, panels and scrolling.";
         switch_row(ui, "Reduce motion", Some(help), &mut s.reduce_motion, d.reduce_motion);
     });
 }
@@ -63,22 +61,25 @@ pub(super) fn appearance(ui: &mut Ui, s: &mut Settings, d: &Settings, integrated
             menu(ui, v, &[(ThemeChoice::System, "Match system", ""), (ThemeChoice::Light, "Light", ""), (ThemeChoice::Dark, "Dark", "")])
         });
         for dark in [false, true] {
-            let (label, help) = if dark {
-                ("Dark theme", "Used while Magnetite is dark.")
-            } else {
-                ("Light theme", "Used while Magnetite is light.")
-            };
-            let chosen = theme::chosen(s, dark).id;
-            let default = if dark { theme::DEFAULT_DARK } else { theme::DEFAULT_LIGHT };
-            let (reset, picked) = wide_row(ui, label, Some(help), chosen != default, |ui| gallery(ui, s, dark));
-            let pick = if reset { Some(default) } else { picked };
-            if let Some(id) = pick {
-                if dark {
-                    id.clone_into(&mut s.dark_theme);
-                } else {
-                    id.clone_into(&mut s.light_theme);
-                }
-                // Picking a theme of the other kind shows it.
+            let (label, default) = if dark { ("Dark theme", theme::DEFAULT_DARK) } else { ("Light theme", theme::DEFAULT_LIGHT) };
+            let chosen = theme::chosen(s, dark);
+            let mut selected = chosen.id;
+            let mut picked = false;
+            row(ui, label, None, &mut selected, default, |ui, value| {
+                let response = super::controls::combo_box(ui, label).selected_text(chosen.name).show_ui(ui, |ui| {
+                    ui.set_min_width(210.0);
+                    for t in THEMES.iter().filter(|t| t.dark == dark) {
+                        if theme_option(ui, t, &theme::resolve(s, t), t.id == chosen.id).clicked() {
+                            picked = true;
+                            *value = t.id;
+                            ui.close();
+                        }
+                    }
+                });
+                response.response
+            });
+            if picked || selected != chosen.id {
+                selected.clone_into(if dark { &mut s.dark_theme } else { &mut s.light_theme });
                 if s.theme != ThemeChoice::System {
                     s.theme = if dark { ThemeChoice::Dark } else { ThemeChoice::Light };
                 }
@@ -97,7 +98,7 @@ pub(super) fn appearance(ui: &mut Ui, s: &mut Settings, d: &Settings, integrated
             }
             response
         });
-        row(ui, "Corners", Some("How round buttons, cards and lists are."), &mut s.corner_radius, d.corner_radius, |ui, v| {
+        row(ui, "Corners", None, &mut s.corner_radius, d.corner_radius, |ui, v| {
             slider(ui, v, theme::CORNERS, " pt", 1.0)
         });
         let help = "Makes everything bigger or smaller. The zoom keys change it too.";
@@ -115,59 +116,22 @@ pub(super) fn appearance(ui: &mut Ui, s: &mut Settings, d: &Settings, integrated
     });
 }
 
-/// Width of a theme's card in the gallery.
-const THEME_CARD_W: f32 = 132.0;
-
-/// The light or dark themes as cards with a preview. Returns the id of the
-/// one clicked.
-fn gallery(ui: &mut Ui, s: &Settings, dark: bool) -> Option<&'static str> {
-    let chosen = theme::chosen(s, dark).id;
-    let corners = s.corners();
-    let mut picked = None;
-    let themes: Vec<&Theme> = THEMES.iter().filter(|t| t.dark == dark).collect();
-    let gap = 10.0;
-    let per_line = (((ui.available_width() + gap) / (THEME_CARD_W + gap)).floor() as usize).max(1);
-    let width = ((ui.available_width() + gap) / per_line as f32 - gap).max(80.0);
-    for line in themes.chunks(per_line) {
-        ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = gap;
-            for t in line {
-                if theme_card(ui, t, &theme::resolve(s, t), t.id == chosen, width, corners).clicked() {
-                    picked = Some(t.id);
-                }
-            }
-        });
-        ui.add_space(gap - ui.spacing().item_spacing.y);
-    }
-    picked
-}
-
-/// One theme in the gallery: its preview and name, ringed in the accent
-/// colour while chosen.
-fn theme_card(ui: &mut Ui, t: &Theme, colors: &theme::Colors, chosen: bool, width: f32, corners: f32) -> Response {
-    let preview_h = (width * 0.56).round();
-    let (rect, response) = ui.allocate_exact_size(egui::vec2(width, preview_h + 24.0), egui::Sense::click());
+/// Previews are laid out only for an open theme menu. Keep both choices
+/// available regardless of the current system mode.
+fn theme_option(ui: &mut Ui, t: &Theme, colors: &theme::Colors, chosen: bool) -> Response {
+    let (rect, response) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 42.0), egui::Sense::click());
     response.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::RadioButton, ui.is_enabled(), chosen, t.name));
     if ui.is_rect_visible(rect) {
-        let preview = egui::Rect::from_min_size(rect.min, egui::vec2(width, preview_h));
-        theme::paint_preview(ui.painter(), preview, colors, corners.min(8.0));
-        let accent = ui.visuals().hyperlink_color;
+        crate::widgets::paint_item_bg(ui, rect, chosen, response.hovered() || response.has_focus());
+        let preview = egui::Rect::from_center_size(rect.left_center() + egui::vec2(32.0, 0.0), egui::vec2(50.0, 30.0));
+        theme::paint_preview(ui.painter(), preview, colors, theme::radius().min(4.0));
+        let at = rect.left_center() + egui::vec2(66.0, 0.0);
+        ui.painter().text(at, egui::Align2::LEFT_CENTER, t.name, egui::FontId::proportional(13.0), ui.visuals().text_color());
         if chosen {
-            ui.painter().rect_stroke(preview.expand(2.5), corners.min(8.0) + 2.5, egui::Stroke::new(2.0, accent), egui::StrokeKind::Inside);
-        } else if response.hovered() || response.has_focus() {
-            let hover = ui.visuals().widgets.hovered.bg_stroke.color;
-            ui.painter().rect_stroke(preview.expand(2.5), corners.min(8.0) + 2.5, egui::Stroke::new(1.5, hover), egui::StrokeKind::Inside);
+            icons::paint(ui.painter(), rect.right_center() - egui::vec2(14.0, 0.0), Icon::Check, theme::current(ui).accent);
         }
-        let color = if chosen { ui.visuals().strong_text_color() } else { ui.visuals().text_color() };
-        // One line, so every row of cards lines up; the tool tip has the whole name.
-        let mut job = egui::text::LayoutJob::single_section(t.name.to_owned(), egui::TextFormat::simple(egui::FontId::proportional(12.0), color));
-        job.wrap = egui::text::TextWrapping::truncate_at_width(width);
-        let name = ui.painter().layout_job(job);
-        let at = egui::pos2(rect.left() + 1.0, preview.bottom() + 6.0);
-        ui.painter().galley(at, name, color);
     }
-    let tip = if t.credit.is_empty() { t.name.to_owned() } else { format!("{}, from the {} palette", t.name, t.credit) };
-    response.on_hover_text(tip).on_hover_cursor(egui::CursorIcon::PointingHand)
+    if t.credit.is_empty() { response } else { response.on_hover_text(t.credit) }
 }
 
 /// Id of the switch that shows every colour of the theme (temp memory).
@@ -181,11 +145,10 @@ fn colours(ui: &mut Ui, s: &mut Settings, dark: bool) {
     let t = theme::chosen(s, dark);
     let base = base_colors(s, t);
     let mut now = theme::resolve(s, t);
-    group_title(ui, "Colours", Some(&format!("Changes apply to {}, the theme shown now.", t.name)));
+    group_title(ui, "Colours", Some(&format!("Editing {}. Other themes keep their own colours.", t.name)));
     rows_card(ui, |ui| {
         let changed = now.accent != t.colors.accent;
-        let help = "The current item, switches, links and main buttons.";
-        let (reset, swatch) = wide_row(ui, "Accent colour", Some(help), changed, |ui| accent_swatches(ui, t, now.accent));
+        let (reset, swatch) = wide_row(ui, "Accent colour", None, changed, |ui| accent_swatches(ui, t, now.accent));
         if reset {
             theme::set_color(s, t, Token::Accent, t.colors.accent);
         } else if let Some(c) = swatch {
@@ -194,7 +157,7 @@ fn colours(ui: &mut Ui, s: &mut Settings, dark: bool) {
         let advanced_id = egui::Id::new(ADVANCED_ID);
         let mut advanced = ui.data(|d| d.get_temp::<bool>(advanced_id)).unwrap_or(false);
         let label = "Advanced colours";
-        let help = "Every colour of this theme, one by one, and a way to copy or paste them all.";
+        let help = "Edit individual colours or share a palette.";
         action_row(ui, label, Some(help), |ui| {
             let response = button(ui, if advanced { "Hide" } else { "Show" });
             if response.clicked() {

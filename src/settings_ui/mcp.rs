@@ -117,15 +117,13 @@ fn shell(s: &str, windows: bool) -> String {
 
 pub(super) fn page(ui: &mut Ui, s: &mut McpSettings, d: &McpSettings, pal: &Palette, root: &Path) {
     group(ui, "AI assistants (MCP)", |ui| {
-        let help = "Off: Magnetite doesn't listen for assistants, and refuses every call from one.";
+        let help = "Allow connected assistants to use the permissions below.";
         switch_row_if(ui, "Allow assistants", Some(help), &mut s.enabled, d.enabled, None);
     });
     let intro = if s.enabled {
-        "Assistants such as Claude and ChatGPT can use your tasks, calendar and notes as allowed below. Magnetite runs on this computer; \
-         what an assistant reads goes to that assistant's service, like anything you share in a chat."
+        "Connected assistants can send what they read to their own services. Only enable access to data you want to share."
     } else {
-        "Off: no assistant can connect, and any that is set up is refused. To let one in, turn this on and set it up below. \
-         Its setup stays as it is while this is off."
+        "Off: no assistant can connect. Your setup and permissions are kept for next time."
     };
     notice(ui, intro);
 

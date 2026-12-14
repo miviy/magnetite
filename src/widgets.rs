@@ -359,12 +359,12 @@ fn calendar_popup(
                 muted.gamma_multiply(0.7)
             };
             if selected {
-                ui.painter().rect_filled(mark, 6.0, accent);
+                ui.painter().rect_filled(mark, theme::radius(), accent);
             } else if r.hovered() {
-                ui.painter().rect_filled(mark, 6.0, hover_fill);
+                ui.painter().rect_filled(mark, theme::radius(), hover_fill);
             }
             if is_today && !selected {
-                ui.painter().rect_stroke(mark, 6.0, Stroke::new(1.5, accent), StrokeKind::Inside);
+                ui.painter().rect_stroke(mark, theme::radius(), Stroke::new(1.5, accent), StrokeKind::Inside);
             }
             ui.painter().text(cell.center(), Align2::CENTER_CENTER, d.day().to_string(), body.clone(), fg);
             if r.clicked() {
@@ -610,10 +610,10 @@ mod date_picker_tests {
 // ---------------------------------------------------------------------------
 
 /// Height of a sidebar or settings navigation row.
-pub const NAV_ROW_H: f32 = 28.0;
+pub const NAV_ROW_H: f32 = 32.0;
 /// Left edge of a navigation row's icon column, and of its label.
 pub const NAV_ICON_X: f32 = 10.0;
-pub const NAV_LABEL_X: f32 = 32.0;
+pub const NAV_LABEL_X: f32 = 36.0;
 
 /// What a navigation row shows before its label.
 #[derive(Clone, Copy, Debug)]
@@ -636,7 +636,7 @@ pub fn paint_item_bg(ui: &egui::Ui, rect: egui::Rect, selected: bool, hovered: b
         None
     };
     if let Some(fill) = fill {
-        ui.painter().rect_filled(rect, 6.0, fill);
+        ui.painter().rect_filled(rect, theme::radius(), fill);
     }
 }
 
@@ -647,7 +647,7 @@ pub fn paint_mark(ui: &egui::Ui, center: egui::Pos2, mark: NavMark, selected: bo
     match mark {
         NavMark::Icon(icon, color) => {
             let c = color.unwrap_or(if selected { accent } else { muted });
-            crate::icons::paint(painter, center, icon, c);
+            crate::icons::paint_sized(painter, center, icon, c, 15.0);
         }
         NavMark::Dot(c) => {
             painter.circle_filled(center, 4.0, c);
@@ -675,7 +675,7 @@ pub fn nav_row(
         let cy = rect.center().y;
         let left = rect.left() + indent;
         paint_mark(ui, egui::pos2(left + NAV_ICON_X + 7.0, cy), mark, selected, accent);
-        let font = egui::FontId::proportional(14.0);
+        let font = if selected { theme::bold(14.0) } else { egui::FontId::proportional(14.0) };
         let count_text = count.filter(|(n, _)| *n > 0).map(|(n, c)| (n.to_string(), c));
         let count_w = count_text.as_ref().map_or(0.0, |(t, _)| {
             ui.painter().layout_no_wrap(t.clone(), egui::FontId::proportional(12.0), Color32::PLACEHOLDER).size().x + 12.0
@@ -694,6 +694,62 @@ pub fn nav_row(
     resp
 }
 
+/// Section tabs stack their icons above their labels. On short windows
+/// the icons give way to the scrollable sidebar below.
+pub fn section_tab(ui: &egui::Ui, rect: egui::Rect, selected: bool, icon: crate::icons::Icon, label: &str) -> egui::Response {
+    use egui::{pos2, Align2, FontId, Stroke, StrokeKind};
+    let response = ui.interact(rect, ui.id().with(("section", label)), egui::Sense::click());
+    response.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::SelectableLabel, ui.is_enabled(), selected, label));
+    let c = theme::current(ui);
+    let p = ui.painter_at(rect);
+    let rect = rect.shrink2(egui::vec2(2.0, 0.0));
+    if selected {
+        p.rect_filled(rect, theme::radius(), c.surface);
+    } else if response.hovered() {
+        p.rect_filled(rect, theme::radius(), ui.visuals().widgets.hovered.weak_bg_fill);
+    }
+    if response.has_focus() {
+        p.rect_stroke(rect, theme::radius(), Stroke::new(1.0, c.accent), StrokeKind::Inside);
+    }
+    let color = if selected || response.hovered() { c.text } else { c.muted };
+    let mut y = rect.center().y;
+    if rect.height() > 40.0 {
+        crate::icons::paint_sized(&p, pos2(rect.center().x, y - 10.0), icon, if selected { c.accent } else { color }, 17.0);
+        y += 11.0;
+    }
+    let font = FontId::proportional(12.5);
+    let mut job = egui::text::LayoutJob::single_section(label.to_owned(), egui::TextFormat::simple(font, color));
+    job.wrap = egui::text::TextWrapping::truncate_at_width((rect.width() - 2.0).max(1.0));
+    let galley = p.layout_job(job);
+    let pos = Align2::CENTER_CENTER.anchor_size(pos2(rect.center().x, y), galley.size()).min;
+    p.galley(pos, galley, color);
+    response
+}
+
+/// The shared empty-state illustration is just two sheets and a line icon.
+/// Keeping it in vector shapes makes it follow the theme and display scale.
+pub fn empty_art(ui: &mut egui::Ui, icon: crate::icons::Icon) {
+    use egui::{vec2, Rect, Stroke, StrokeKind};
+    let (space, _) = ui.allocate_exact_size(vec2(86.0, 76.0), egui::Sense::hover());
+    let c = theme::current(ui);
+    let p = ui.painter();
+    let back = Rect::from_center_size(space.center() + vec2(-6.0, -5.0), vec2(46.0, 52.0));
+    let top = back.translate(vec2(12.0, 10.0));
+    let radius = theme::card_radius();
+    p.rect(back, radius, theme::mix(c.base, c.accent, 0.15), Stroke::new(1.0, theme::mix(c.border, c.accent, 0.35)), StrokeKind::Inside);
+    p.rect(top, radius, c.surface, Stroke::new(1.0, theme::mix(c.border, c.accent, 0.50)), StrokeKind::Inside);
+    crate::icons::paint_sized(p, top.center(), icon, c.accent, 23.0);
+}
+
+/// The same high-contrast action in Notes, Calendar and quick add.
+pub fn primary(ui: &egui::Ui, label: &'static str) -> egui::Button<'static> {
+    let accent = theme::current(ui).accent;
+    egui::Button::new(RichText::new(label).font(theme::bold(13.0)).color(contrast_text(accent)))
+        .fill(accent)
+        .stroke(egui::Stroke::NONE)
+        .min_size(egui::vec2(48.0, 29.0))
+}
+
 /// A row of mutually exclusive choices on one track: `(value, label, tooltip)`,
 /// where an empty tooltip shows none. Returns true when the value changed.
 /// `fill` stretches the segments over the available width.
@@ -705,7 +761,7 @@ fn segment_width(ui: &egui::Ui, font: &egui::FontId, label: &str) -> f32 {
 
 pub fn segmented<T: Copy + PartialEq>(ui: &mut egui::Ui, value: &mut T, options: &[(T, &str, String)], fill: bool) -> bool {
     let font = egui::TextStyle::Button.resolve(ui.style());
-    let h = 26.0;
+    let h = 30.0;
     let widths: Vec<f32> = options.iter().map(|(_, label, _)| segment_width(ui, &font, label)).collect();
     let natural: f32 = widths.iter().sum::<f32>() + 4.0;
     // Filling the width: never wider than it, or the panel holding it
@@ -713,10 +769,10 @@ pub fn segmented<T: Copy + PartialEq>(ui: &mut egui::Ui, value: &mut T, options:
     let total = if fill && ui.available_width().is_finite() { ui.available_width() } else { natural };
     let extra = (total - natural) / options.len().max(1) as f32;
     let (track, _) = ui.allocate_exact_size(egui::vec2(total, h), egui::Sense::hover());
-    let vis = ui.visuals().clone();
+    let vis = ui.visuals();
+    let c = theme::current(ui);
     if ui.is_rect_visible(track) {
-        ui.painter().rect_filled(track, 7.0, vis.extreme_bg_color);
-        ui.painter().rect_stroke(track, 7.0, egui::Stroke::new(1.0, vis.widgets.noninteractive.bg_stroke.color), egui::StrokeKind::Inside);
+        ui.painter().rect_filled(track, theme::radius() * 1.33, vis.faint_bg_color);
     }
     let mut changed = false;
     let mut x = track.left() + 2.0;
@@ -730,14 +786,14 @@ pub fn segmented<T: Copy + PartialEq>(ui: &mut egui::Ui, value: &mut T, options:
         resp.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::SelectableLabel, ui.is_enabled(), selected, *label));
         if ui.is_rect_visible(rect) {
             if selected {
-                ui.painter().rect_filled(rect, 5.0, vis.widgets.inactive.bg_fill);
+                ui.painter().rect(rect, theme::radius(), c.surface, egui::Stroke::new(1.0, c.border), egui::StrokeKind::Inside);
             } else if resp.hovered() {
-                ui.painter().rect_filled(rect, 5.0, vis.widgets.hovered.weak_bg_fill);
+                ui.painter().rect_filled(rect, theme::radius(), vis.widgets.hovered.weak_bg_fill);
             }
             if resp.has_focus() {
-                ui.painter().rect_stroke(rect, 5.0, vis.selection.stroke, egui::StrokeKind::Inside);
+                ui.painter().rect_stroke(rect, theme::radius(), vis.selection.stroke, egui::StrokeKind::Inside);
             }
-            let color = if selected { vis.strong_text_color() } else { vis.weak_text_color() };
+            let color = if selected || resp.hovered() { vis.strong_text_color() } else { vis.weak_text_color() };
             ui.painter().text(rect.center(), egui::Align2::CENTER_CENTER, *label, font.clone(), color);
         }
         let resp = if tip.is_empty() { resp } else { resp.on_hover_text(tip.as_str()) };
@@ -760,13 +816,13 @@ pub fn search_field_as(ui: &mut egui::Ui, id: Option<egui::Id>, text: &mut Strin
     let mut edit = egui::TextEdit::singleline(text)
         .hint_text(hint)
         .desired_width(width)
-        .margin(egui::Margin { left: 26, right: 6, top: 4, bottom: 4 });
+        .margin(egui::Margin { left: 30, right: 8, top: 5, bottom: 5 });
     if let Some(id) = id {
         edit = edit.id(id);
     }
     let resp = ui.add(edit);
     let color = ui.visuals().weak_text_color();
-    let c = egui::pos2(resp.rect.left() + 14.0, resp.rect.center().y);
-    crate::icons::paint_sized(ui.painter(), c, crate::icons::Icon::Find, color, 12.0);
+    let c = egui::pos2(resp.rect.left() + 15.0, resp.rect.center().y);
+    crate::icons::paint_sized(ui.painter(), c, crate::icons::Icon::Find, color, 13.0);
     resp
 }
