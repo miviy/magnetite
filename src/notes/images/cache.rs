@@ -21,9 +21,9 @@ use image::metadata::Orientation;
 use super::attach::{self, MAX_IMAGE_BYTES};
 
 /// Texture memory kept for images, in bytes (RGBA).
-const TEXTURE_BUDGET: usize = 128 * 1024 * 1024;
+const TEXTURE_BUDGET: usize = 64 * 1024 * 1024;
 /// A texture not drawn for this long is released.
-const TEXTURE_IDLE: Duration = Duration::from_secs(45);
+const TEXTURE_IDLE: Duration = Duration::from_secs(20);
 /// What is known about a file not drawn for this long is forgotten.
 const ENTRY_IDLE: Duration = Duration::from_secs(10 * 60);
 /// How often a file on screen is checked for changes (or for appearing).
@@ -123,6 +123,9 @@ pub struct Found {
 #[derive(Default)]
 pub struct ImageCache {
     entries: HashMap<PathBuf, Entry>,
+    /// Last texture request. A hidden editor needs one wakeup to release
+    /// the textures, even if the user never opens another note.
+    last_draw: Option<Instant>,
     worker: Option<Worker>,
     in_flight: usize,
     /// Set when a job waited because the worker was full: the worker then
@@ -154,6 +157,20 @@ impl ImageCache {
         self.generation
     }
 
+    pub fn trim_hidden(&mut self, ctx: &egui::Context) {
+        let Some(last) = self.last_draw else { return };
+        if let Some(delay) = TEXTURE_IDLE.checked_sub(last.elapsed()) {
+            ctx.request_repaint_after(delay);
+        } else {
+            self.begin_frame();
+            // The worker can still have a decode in flight. It requests a
+            // repaint when ready, so drain that answer before going idle.
+            if self.in_flight == 0 {
+                self.last_draw = None;
+            }
+        }
+    }
+
     /// Take finished work and release what hasn't been drawn lately. Call
     /// once per frame before drawing images.
     pub fn begin_frame(&mut self) {
@@ -170,18 +187,15 @@ impl ImageCache {
         let mut total: usize = self.entries.values().map(Entry::texture_bytes).sum();
         if total > TEXTURE_BUDGET {
             // Least recently drawn first; anything drawn this second stays.
-            let mut order: Vec<(Instant, PathBuf)> =
-                self.entries.iter().filter(|(_, e)| e.texture.is_some()).map(|(p, e)| (e.drawn, p.clone())).collect();
-            order.sort();
-            for (used, path) in order {
-                if total <= TEXTURE_BUDGET || now.duration_since(used) < Duration::from_secs(1) {
+            let mut order: Vec<_> = self.entries.values_mut().filter(|e| e.texture.is_some()).collect();
+            order.sort_unstable_by_key(|e| e.drawn);
+            for e in order {
+                if total <= TEXTURE_BUDGET || now.duration_since(e.drawn) < Duration::from_secs(1) {
                     break;
                 }
-                if let Some(e) = self.entries.get_mut(&path) {
-                    total -= e.texture_bytes();
-                    e.texture = None;
-                    e.fit = [0, 0];
-                }
+                total -= e.texture_bytes();
+                e.texture = None;
+                e.fit = [0, 0];
             }
         }
         if self.found.len() > 256 {
@@ -217,6 +231,7 @@ impl ImageCache {
         entry.used = now;
         entry.drawn = now;
         let Probe::Size(size) = entry.probe else { return None };
+        self.last_draw = Some(now);
         // Decode again only for a clearly larger box the picture can fill.
         let wanted = fitted(size, fit);
         let have = fitted(size, entry.fit);
@@ -686,7 +701,7 @@ fn describe(e: &image::ImageError) -> String {
 /// Decode the picture, turn it upright, scale it to fit `fit` pixels and
 /// upload it.
 fn decode_texture(ctx: &egui::Context, path: &Path, fit: [u32; 2]) -> Result<TextureHandle, String> {
-    let picture = (|| -> image::ImageResult<image::DynamicImage> {
+    let mut picture = (|| -> image::ImageResult<image::DynamicImage> {
         use image::ImageDecoder;
         let mut decoder = reader(path)?.into_decoder()?;
         let orientation = decoder.orientation().unwrap_or(Orientation::NoTransforms);
@@ -703,17 +718,14 @@ fn decode_texture(ctx: &egui::Context, path: &Path, fit: [u32; 2]) -> Result<Tex
     })()
     .map_err(|e| describe(&e))?;
     let [w, h] = fitted([picture.width(), picture.height()], fit);
-    let picture = if [w, h] != [picture.width(), picture.height()] {
-        // Good quality for the large reductions photos need, and quick.
-        picture.resize_exact(w, h, image::imageops::FilterType::Triangle)
-    } else {
-        picture
-    };
+    if [w, h] != [picture.width(), picture.height()] {
+        // Release the full-size photo before allocating the upload buffers.
+        picture = picture.resize_exact(w, h, image::imageops::FilterType::Triangle);
+    }
     let rgba = picture.into_rgba8();
     let size = [rgba.width() as usize, rgba.height() as usize];
     let color = egui::ColorImage::from_rgba_unmultiplied(size, rgba.as_raw());
-    let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-    Ok(ctx.load_texture(format!("note-image:{name}"), color, TextureOptions::LINEAR))
+    Ok(ctx.load_texture("note-image", color, TextureOptions::LINEAR))
 }
 
 /// The name a search for a missing file looks for: composed and lowercase,
@@ -819,6 +831,28 @@ mod tests {
         let mut ihdr = [w.to_be_bytes(), h.to_be_bytes()].concat();
         ihdr.extend([8, 6, 0, 0, 0]);
         [b"\x89PNG\r\n\x1a\n".to_vec(), chunk(b"IHDR", &ihdr), chunk(b"IDAT", &[]), chunk(b"IEND", &[])].concat()
+    }
+
+    #[test]
+    fn a_hidden_editor_releases_textures_but_keeps_their_sizes() {
+        let ctx = egui::Context::default();
+        let now = Instant::now();
+        let mut cache = ImageCache::default();
+        let mut entry = Entry::new(now);
+        entry.probe = Probe::Size([32, 32]);
+        entry.texture = Some(ctx.load_texture("test", egui::ColorImage::filled([32, 32], egui::Color32::WHITE), TextureOptions::LINEAR));
+        let path = PathBuf::from("picture.png");
+        cache.entries.insert(path.clone(), entry);
+        cache.last_draw = Some(now);
+        cache.trim_hidden(&ctx);
+        assert!(cache.entries[&path].texture.is_some());
+        let expired = now - TEXTURE_IDLE - Duration::from_secs(1);
+        cache.last_draw = Some(expired);
+        cache.entries.get_mut(&path).unwrap().drawn = expired;
+        cache.trim_hidden(&ctx);
+        assert!(cache.entries[&path].texture.is_none());
+        assert_eq!(cache.entries[&path].probe, Probe::Size([32, 32]));
+        assert!(cache.last_draw.is_none());
     }
 
     #[test]

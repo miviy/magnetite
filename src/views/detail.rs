@@ -276,6 +276,7 @@ fn draw(ui: &mut egui::Ui, st: &AppState, t: &mut Task, ds: &mut DetailState, en
     let mut action = None;
     ui.add_space(4.0);
     header(ui, t, ds, env, &mut action);
+    task_actions(ui, ds, env, &mut action);
     ui.add_space(2.0);
     ui.separator();
     ui.add_space(2.0);
@@ -285,7 +286,7 @@ fn draw(ui: &mut egui::Ui, st: &AppState, t: &mut Task, ds: &mut DetailState, en
     section_break(ui);
     notes_section(ui, t);
     section_break(ui);
-    footer(ui, t, ds, env, &mut action);
+    footer(ui, t, env);
     if ds.history {
         section_break(ui);
         history_section(ui, st, t, ds, env, &mut action);
@@ -324,7 +325,7 @@ fn history_section(ui: &mut egui::Ui, st: &AppState, t: &Task, ds: &mut DetailSt
     for (i, v) in versions.iter().enumerate() {
         let fields = changed_fields(&v.task, t);
         let expanded = ds.history_expanded == Some(i);
-        egui::Frame::new().fill(env.pal.card).corner_radius(6).inner_margin(Margin::symmetric(8, 6)).show(ui, |ui| {
+        egui::Frame::new().fill(env.pal.card).corner_radius(theme::radius()).inner_margin(Margin::symmetric(8, 6)).show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.horizontal(|ui| {
                 let when = crate::history::when_label(v.at, env.today);
@@ -400,9 +401,9 @@ fn old_value(st: &AppState, v: &Task, field: crate::history::tasks::Field, env: 
 }
 
 fn section_break(ui: &mut egui::Ui) {
-    ui.add_space(6.0);
+    ui.add_space(2.0);
     ui.separator();
-    ui.add_space(4.0);
+    ui.add_space(2.0);
 }
 
 fn section_title(ui: &mut egui::Ui, text: &str) {
@@ -421,7 +422,7 @@ fn header(ui: &mut egui::Ui, t: &mut Task, ds: &mut DetailState, env: &Env, acti
         let title_id = egui::Id::new(TITLE_ID);
         let focused = ui.memory(|m| m.has_focus(title_id));
         let frame = if focused {
-            egui::Frame::new().fill(ui.visuals().extreme_bg_color).corner_radius(4).inner_margin(Margin::symmetric(4, 2))
+            egui::Frame::new().fill(ui.visuals().extreme_bg_color).corner_radius(theme::radius()).inner_margin(Margin::symmetric(4, 2))
         } else {
             egui::Frame::new().inner_margin(Margin::symmetric(4, 2))
         };
@@ -433,7 +434,7 @@ fn header(ui: &mut egui::Ui, t: &mut Task, ds: &mut DetailState, env: &Env, acti
         let resp = ui.add(
             egui::TextEdit::multiline(&mut title)
                 .id(title_id)
-                .font(theme::bold(18.0))
+                .font(FontId::proportional(18.0))
                 .text_color(color)
                 .frame(frame)
                 .desired_rows(1)
@@ -542,7 +543,7 @@ fn list_combo(ui: &mut egui::Ui, store: &TaskStore, t: &mut Task) {
 }
 
 fn status_combo(ui: &mut egui::Ui, t: &Task, action: &mut Option<Action>) {
-    let width = ui.available_width().clamp(110.0, 160.0);
+    let width = ui.available_width().clamp(110.0, 240.0);
     egui::ComboBox::from_id_salt("tempo.detail.status").selected_text(t.status.label()).width(width).show_ui(ui, |ui| {
         for s in Status::ALL {
             if ui.selectable_label(t.status == s, s.label()).clicked() && t.status != s {
@@ -557,13 +558,8 @@ fn priority_buttons(ui: &mut egui::Ui, t: &mut Task, env: &Env) {
         ui.spacing_mut().item_spacing.x = 4.0;
         for p in Priority::ALL {
             let color = widgets::priority_color(p, &env.pal);
-            let (dot, label) = match p {
-                Priority::None => ("○", "None"),
-                Priority::Low => ("●", "Low"),
-                Priority::Medium => ("●", "Med"),
-                Priority::High => ("●", "High"),
-            };
-            let text = RichText::new(format!("{dot} {label}")).color(color);
+            let label = if p == Priority::Medium { "Med" } else { p.label() };
+            let text = RichText::new(label).color(color);
             let tip = if p == Priority::None { "No priority".to_string() } else { format!("{} priority", p.label()) };
             if ui.add(egui::Button::selectable(t.priority == p, text)).on_hover_text(tip).clicked() {
                 t.priority = p;
@@ -590,7 +586,8 @@ fn urgency_buttons(ui: &mut egui::Ui, t: &mut Task, env: &Env) {
     ui.horizontal_wrapped(|ui| {
         ui.spacing_mut().item_spacing.x = 4.0;
         let days = env.auto_urgent_days;
-        let auto_tip = format!("Urgent automatically when due within {days} day(s) or overdue");
+        let status = if t.is_urgent(env.today, days) { "Urgent" } else { "Not urgent" };
+        let auto_tip = format!("Currently {status}. Auto marks tasks urgent when overdue or due within {days} days.");
         for (value, label, tip) in [
             (None, "Auto", auto_tip.as_str()),
             (Some(true), "Urgent", "Always urgent"),
@@ -599,10 +596,6 @@ fn urgency_buttons(ui: &mut egui::Ui, t: &mut Task, env: &Env) {
             if ui.add(egui::Button::selectable(t.urgent == value, label)).on_hover_text(tip).clicked() {
                 t.urgent = value;
             }
-        }
-        if t.urgent.is_none() {
-            let text = if t.is_urgent(env.today, days) { "(auto: currently urgent)" } else { "(auto: not urgent)" };
-            ui.label(RichText::new(text).small().color(env.pal.muted)).on_hover_text(auto_tip.as_str());
         }
     });
 }
@@ -856,7 +849,7 @@ fn tag_chip(ui: &mut egui::Ui, tag: &str, color: Color32) -> bool {
     let mut remove = false;
     egui::Frame::new()
         .fill(color.gamma_multiply(0.15))
-        .corner_radius(10)
+        .corner_radius(theme::card_radius())
         .inner_margin(Margin { left: 7, right: 2, top: 0, bottom: 0 })
         .show(ui, |ui| {
             ui.horizontal(|ui| {
@@ -1144,7 +1137,7 @@ fn notes_section(ui: &mut egui::Ui, t: &mut Task) {
     );
 }
 
-fn footer(ui: &mut egui::Ui, t: &Task, ds: &mut DetailState, env: &Env, action: &mut Option<Action>) {
+fn footer(ui: &mut egui::Ui, t: &Task, env: &Env) {
     let muted = env.pal.muted;
     ui.horizontal_wrapped(|ui| {
         ui.spacing_mut().item_spacing.x = 12.0;
@@ -1163,8 +1156,12 @@ fn footer(ui: &mut egui::Ui, t: &Task, ds: &mut DetailState, env: &Env, action: 
             ui.label(small(format!("{n} focus session{}", if n == 1 { "" } else { "s" })));
         }
     });
-    ui.add_space(4.0);
+}
+
+fn task_actions(ui: &mut egui::Ui, ds: &mut DetailState, env: &Env, action: &mut Option<Action>) {
     ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing.x = 4.0;
+        ui.spacing_mut().button_padding.x = 6.0;
         if env.focus_timer && icons::labeled_button(ui, Icon::Timer, "Focus").on_hover_text("Start a focus (pomodoro) session for this task").clicked() {
             *action = Some(Action::Focus);
         }
@@ -1174,11 +1171,10 @@ fn footer(ui: &mut egui::Ui, t: &Task, ds: &mut DetailState, env: &Env, action: 
             ds.history_expanded = None;
             ds.history_reveal = ds.history;
         }
-        if ui.button("Duplicate").on_hover_text("Create a copy of this task").clicked() {
+        if icons::button(ui, Icon::Stack, false, "Duplicate task").clicked() {
             *action = Some(Action::Duplicate);
         }
-        let delete = egui::Button::new(RichText::new("Delete").color(env.pal.danger));
-        if ui.add(delete).on_hover_text("Delete this task (can be undone)").clicked() {
+        if icons::button(ui, Icon::Trash, false, "Delete this task (can be undone)").clicked() {
             *action = Some(Action::Delete);
         }
     });
@@ -1342,11 +1338,11 @@ fn list_path(store: &TaskStore, list: Id) -> String {
     }
 }
 
-/// "● name" with a coloured dot.
+/// A coloured dot before the name, using a glyph available in the interface font.
 fn dot_job(color: Color32, text: &str, text_color: Color32) -> LayoutJob {
     let font = FontId::proportional(14.0);
     let mut job = LayoutJob::default();
-    job.append("● ", 0.0, TextFormat::simple(font.clone(), color));
+    job.append("• ", 0.0, TextFormat::simple(font.clone(), color));
     job.append(text, 0.0, TextFormat::simple(font, text_color));
     job
 }

@@ -38,7 +38,7 @@ use crate::widgets;
 
 /// Both density settings leave room for the metadata line. Group headers and tasks
 /// always share the same pitch so virtualization and scroll-to-selection stay aligned.
-const COMFORTABLE_ROW_HEIGHT: f32 = 44.0;
+const COMFORTABLE_ROW_HEIGHT: f32 = 52.0;
 const COMPACT_ROW_HEIGHT: f32 = 36.0;
 /// Horizontal layout of a task row (offsets from the row's left edge).
 const HANDLE_X: f32 = 9.0;
@@ -47,8 +47,8 @@ const CHECK_R: f32 = 8.5;
 const TEXT_X: f32 = 45.0;
 /// Width reserved at the right edge for the star toggle.
 const STAR_W: f32 = 32.0;
-const TITLE_SIZE: f32 = 14.0;
-const META_SIZE: f32 = 11.5;
+const TITLE_SIZE: f32 = 14.5;
+const META_SIZE: f32 = 12.0;
 /// A task completed from the list stays visible (struck through) this long
 /// before it disappears, so the click has visible feedback.
 const RECENT_DONE_SECS: f64 = 1.2;
@@ -250,6 +250,11 @@ fn build_rows(store: &TaskStore, grouping: Grouping, today: NaiveDate, ids: &[Id
     // Stable: keeps the query's order inside each group.
     items.sort_by_key(|e| e.0);
 
+    // A single open Today group already has a heading in the toolbar.
+    // Keep the disclosure when collapsed, or when there are other groups.
+    let day = GroupKey::Day(today);
+    let single_day = grouping == Grouping::Today && !collapsed.contains(&day)
+        && items.first().is_some_and(|i| i.1 == day) && items.last().is_some_and(|i| i.1 == day);
     let mut rows: Vec<Row> = Vec::with_capacity(items.len() + 8);
     // (key, index of its header row, collapsed)
     let mut current: Option<(GroupKey, Option<usize>, bool)> = None;
@@ -258,7 +263,7 @@ fn build_rows(store: &TaskStore, grouping: Grouping, today: NaiveDate, ids: &[Id
             Some((k, h, c)) if k == key => (h, c),
             _ => {
                 let c = key != GroupKey::Plain && collapsed.contains(&key);
-                let h = (key != GroupKey::Plain).then(|| {
+                let h = (key != GroupKey::Plain && !single_day).then(|| {
                     rows.push(Row::Header { key, count: 0, collapsed: c });
                     rows.len() - 1
                 });
@@ -281,7 +286,7 @@ fn group_label(key: GroupKey, grouping: Grouping, today: NaiveDate, store: &Task
     match key {
         GroupKey::Overdue => ("Overdue".into(), None),
         GroupKey::Plain => ("Tasks".into(), None),
-        GroupKey::Day(d) if grouping == Grouping::Today => ("Today".into(), Some(d.format("%a, %b %-d").to_string())),
+        GroupKey::Day(_) if grouping == Grouping::Today => ("Today".into(), None),
         GroupKey::Day(d) => day_label(d, today),
         GroupKey::List(l) => match store.list(l) {
             Some(list) => (list.name.clone(), list.folder.and_then(|f| store.folder(f)).map(|f| f.name.clone())),
@@ -758,8 +763,13 @@ fn empty_state(ui: &mut egui::Ui, st: &mut AppState, link: Option<&str>) {
     };
     let muted = ui.visuals().weak_text_color();
     ui.vertical_centered(|ui| {
-        ui.add_space((ui.available_height() * 0.22).clamp(16.0, 160.0));
-        ui.label(RichText::new(title).size(16.0));
+        let height = ui.available_height();
+        if height > 230.0 {
+            ui.add_space(((height - 158.0) * 0.38).max(0.0));
+            widgets::empty_art(ui, if filtered { Icon::Find } else { Icon::Checklist });
+            ui.add_space(8.0);
+        }
+        ui.label(RichText::new(title).size(17.0));
         if !hint.is_empty() {
             ui.add_space(2.0);
             ui.label(RichText::new(hint).color(muted));
@@ -949,7 +959,7 @@ fn draw_rows(
             p.circle_stroke(pos2(x0, y), 3.0, Stroke::new(2.0, v.pal.accent));
         }
         Some(Indicator::Outline(r)) => {
-            ui.painter().rect_stroke(r, 6.0, Stroke::new(1.5, v.pal.accent), StrokeKind::Inside);
+            ui.painter().rect_stroke(r, theme::radius(), Stroke::new(1.5, v.pal.accent), StrokeKind::Inside);
         }
         None => {}
     }
@@ -997,7 +1007,7 @@ fn draw_header(
         let pal = &v.pal;
         let painter = ui.painter();
         let vis = ui.visuals();
-        let cy = rect.bottom() - 15.0;
+        let cy = rect.center().y + 2.0;
         let hovered = resp.hovered();
         let arrow_color = if hovered { vis.text_color() } else { pal.muted };
         icons::disclosure(painter, pos2(rect.left() + 10.0, cy), !collapsed, arrow_color);
@@ -1026,7 +1036,7 @@ fn draw_header(
             let g = painter.layout_job(job);
             painter.galley(pos2(x, cy - g.size().y / 2.0), g, pal.muted);
         }
-        painter.hline(rect.left() + 4.0..=rect.right() - 4.0, rect.bottom() - 3.5, Stroke::new(1.0, pal.border));
+        painter.hline(rect.left()..=rect.right(), rect.bottom() - 0.5, Stroke::new(1.0, pal.border));
     }
     let resp = resp.on_hover_text(if collapsed { "Expand group" } else { "Collapse group" });
 
@@ -1103,12 +1113,12 @@ fn draw_task(
         }
         let bg = rect.shrink2(vec2(2.0, 1.0));
         if selected {
-            painter.rect_filled(bg, 6.0, theme::selected_fill(vis));
+            painter.rect_filled(bg, theme::radius(), theme::selected_fill(vis));
         } else if hovered {
-            painter.rect_filled(bg, 6.0, pal.card_hover);
+            painter.rect_filled(bg, theme::radius(), pal.card_hover);
         } else {
             painter.hline(
-                rect.left() + TEXT_X..=rect.right() - 8.0,
+                rect.left() + TEXT_X..=rect.right(),
                 rect.bottom() - 0.5,
                 Stroke::new(1.0, pal.border.gamma_multiply(0.55)),
             );
@@ -1139,13 +1149,13 @@ fn draw_task(
         job.wrap = TextWrapping::truncate_at_width(max_w);
         job.break_on_newline = false;
         let galley = painter.layout_job(job);
-        let title_top = rect.center().y - if has_meta { 17.0 } else { galley.size().y / 2.0 };
+        let title_top = rect.center().y - if has_meta { 18.0 } else { galley.size().y / 2.0 };
         title_cy = title_top + galley.size().y / 2.0;
         if !renaming {
             painter.galley(pos2(text_x, title_top), galley, title_color);
         }
         if has_meta {
-            let meta = Meta { x0: text_x, cy: rect.center().y + 9.0, max_x: rect.right() - STAR_W, show_list: v.show_list_pill, group_day };
+            let meta = Meta { x0: text_x, cy: rect.center().y + 10.0, max_x: rect.right() - STAR_W, show_list: v.show_list_pill, group_day };
             paint_meta(&painter, st, task, pal, meta);
         }
 
@@ -1509,6 +1519,20 @@ mod tests {
         // No done tasks -> no header at all.
         let rows = build_rows(&s, Grouping::Plain, d(2026, 11, 20), &[ids[0], ids[2]], &[]);
         assert!(rows.iter().all(|r| matches!(r, Row::Task { .. })));
+    }
+
+    #[test]
+    fn only_an_open_today_group_can_share_the_page_heading() {
+        let today = d(2026, 11, 20);
+        let (mut s, _, ids) = store_with(1);
+        s.task_mut(ids[0]).unwrap().due = Some(today);
+        let open = build_rows(&s, Grouping::Today, today, &ids, &[]);
+        assert_eq!(open.len(), 1);
+        assert_eq!(open[0].task_id(), Some(ids[0]));
+        let collapsed = build_rows(&s, Grouping::Today, today, &ids, &[GroupKey::Day(today)]);
+        assert!(matches!(collapsed.as_slice(), [Row::Header { collapsed: true, count: 1, .. }]));
+        let upcoming = build_rows(&s, Grouping::ByDay, today, &ids, &[]);
+        assert_eq!(upcoming.len(), 2);
     }
 
     #[test]

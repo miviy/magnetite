@@ -788,14 +788,14 @@ fn toolbar(ui: &mut egui::Ui, cs: &mut CalState, monday: bool, today: NaiveDate,
             CalMode::Month => ("Previous month (PgUp)", "Next month (PgDn)"),
             CalMode::Week | CalMode::Day => ("Previous week (PgUp)", "Next week (PgDn)"),
         };
-        if ui.button("◀").on_hover_text(prev).clicked() {
+        if crate::icons::button(ui, crate::icons::Icon::Back, false, prev).clicked() {
             cs.go(-1, monday);
         }
         let tip = format!("Jump to today, {} (T)", today.format("%A, %B %-d"));
-        if ui.button("Today").on_hover_text(tip).clicked() {
+        if crate::icons::text_button(ui, "Today", false, &tip).clicked() {
             cs.go_today(today);
         }
-        if ui.button("▶").on_hover_text(next).clicked() {
+        if crate::icons::button(ui, crate::icons::Icon::Forward, false, next).clicked() {
             cs.go(1, monday);
         }
         ui.add_space(6.0);
@@ -804,7 +804,7 @@ fn toolbar(ui: &mut egui::Ui, cs: &mut CalState, monday: bool, today: NaiveDate,
             CalMode::Month => month_title(cs.anchor),
             CalMode::Week | CalMode::Day => week_title(start),
         };
-        ui.add(egui::Label::new(RichText::new(title).font(theme::bold(18.0))).truncate());
+        ui.add(egui::Label::new(RichText::new(title).size(17.0)).truncate());
         if cs.mode == CalMode::Week && !compact {
             ui.label(RichText::new(format!("Week {}", iso_week(start, monday))).small().color(pal.muted));
         }
@@ -1413,7 +1413,7 @@ fn month_grid(
                 let mr = Rect::from_min_size(egui::pos2(r.left() + 3.0, y), egui::vec2(r.width() - 6.0, CHIP_H));
                 let resp = ui.interact(mr, base.with(("more", i)), Sense::click());
                 if resp.hovered() {
-                    painter.rect_filled(mr, 4, hover_fill);
+                    painter.rect_filled(mr, theme::radius(), hover_fill);
                 }
                 let c = if resp.hovered() { text_color } else { pal.muted };
                 painter.text(
@@ -1486,7 +1486,7 @@ fn day_panel(
     let frame = egui::Frame::new()
         .fill(pal.card)
         .stroke(Stroke::new(1.0, pal.border))
-        .corner_radius(8)
+        .corner_radius(theme::card_radius())
         .inner_margin(egui::Margin::same(10));
     frame.show(&mut child, |ui| {
         // Inner margin (2×10) plus the 1px stroke on each side.
@@ -1742,7 +1742,7 @@ fn week_view(
             let ar = Rect::from_min_size(egui::pos2(col.left() + 4.0, y), egui::vec2(col_w - 8.0, ADD_H));
             let add = ui.interact(ar, base.with(("add", i)), Sense::click());
             if add.hovered() {
-                painter.rect_filled(ar, 4, hover_fill);
+                painter.rect_filled(ar, theme::radius(), hover_fill);
             }
             let c = if add.hovered() { text_color } else { pal.muted };
             painter.text(egui::pos2(ar.left() + 8.0, ar.center().y), Align2::LEFT_CENTER, "+ Add", FontId::proportional(12.0), c);
@@ -1763,7 +1763,7 @@ fn week_view(
         painter.vline(rect.left() + c as f32 * col_w, rect.y_range(), stroke);
     }
     painter.hline(rect.x_range(), rect.top() + HDR, stroke);
-    painter.rect_stroke(rect, 6, stroke, StrokeKind::Inside);
+    painter.rect_stroke(rect, theme::radius(), stroke, StrokeKind::Inside);
     if let Some(i) = drop_col {
         let r = Rect::from_min_size(egui::pos2(rect.left() + i as f32 * col_w, rect.top()), egui::vec2(col_w, rect.height()));
         painter.rect_stroke(r.shrink(0.5), 2, Stroke::new(2.0, pal.accent), StrokeKind::Inside);

@@ -606,10 +606,6 @@ impl AppState {
             .count()
     }
 
-    pub fn overdue_count(&self) -> usize {
-        self.store.tasks.iter().filter(|t| t.is_overdue(self.now)).count()
-    }
-
     /// Open a note in the editor, saving the current one (or the document
     /// from another folder) first. Returns false (and toasts) on failure.
     pub fn open_note(&mut self, rel: &str) -> bool {

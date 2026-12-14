@@ -1478,7 +1478,7 @@ fn ui_frame(ctx: &egui::Context, st: &mut AppState, p: &mut Palette) -> bool {
     let id = egui::Id::new("tempo_palette");
     let area = egui::Modal::default_area(id).anchor(Align2::CENTER_TOP, egui::vec2(0.0, top));
     let dark = ctx.global_style().visuals.dark_mode;
-    let frame = egui::Frame::popup(&ctx.global_style()).inner_margin(egui::Margin::same(10)).corner_radius(10);
+    let frame = egui::Frame::popup(&ctx.global_style()).inner_margin(egui::Margin::same(10)).corner_radius(theme::card_radius());
 
     let mut activate_idx: Option<usize> = None;
     let modal = egui::Modal::new(id)
@@ -1673,7 +1673,7 @@ fn result_row(ui: &mut egui::Ui, it: &Item, highlighted: bool, pal: &theme::Pale
     let painter = ui.painter();
     let text_color = ui.visuals().text_color();
     if highlighted {
-        painter.rect_filled(rect, 6, pal.accent.gamma_multiply(if ui.visuals().dark_mode { 0.22 } else { 0.14 }));
+        painter.rect_filled(rect, theme::radius(), pal.accent.gamma_multiply(if ui.visuals().dark_mode { 0.22 } else { 0.14 }));
         painter.rect_filled(
             Rect::from_min_size(rect.min + egui::vec2(0.0, 5.0), egui::vec2(3.0, rect.height() - 10.0)),
             2,

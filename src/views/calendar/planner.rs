@@ -105,6 +105,7 @@ pub struct Import {
 #[derive(Default)]
 pub struct Subscribe {
     url: String,
+    reveal_url: bool,
     name: String,
     refresh_min: u32,
     error: Option<String>,
@@ -256,8 +257,12 @@ fn default_new(st: &AppState, day: NaiveDate, pos: Pos2) -> NewAt {
 }
 
 fn header(ui: &mut egui::Ui, st: &mut AppState, cs: &mut CalState, monday: bool, pal: &Palette) {
-    let compact = ui.available_width() < 640.0;
-    ui.horizontal(|ui| {
+    let compact = ui.available_width() < 700.0;
+    if !compact {
+        ui.add_space(10.0);
+    }
+    let today = st.today;
+    let navigation = |ui: &mut egui::Ui, cs: &mut CalState| {
         ui.spacing_mut().item_spacing.x = 2.0;
         let (prev, next) = match cs.mode {
             CalMode::Day => ("Previous day (PgUp)", "Next day (PgDn)"),
@@ -267,9 +272,9 @@ fn header(ui: &mut egui::Ui, st: &mut AppState, cs: &mut CalState, monday: bool,
         if icons::button(ui, Icon::Back, false, prev).clicked() {
             cs.go(-1, monday);
         }
-        let tip = format!("Jump to today, {} (T)", st.today.format("%A, %B %-d"));
+        let tip = format!("Jump to today, {} (T)", today.format("%A, %B %-d"));
         if icons::text_button(ui, "Today", false, &tip).clicked() {
-            cs.go_today(st.today);
+            cs.go_today(today);
         }
         if icons::button(ui, Icon::Forward, false, next).clicked() {
             cs.go(1, monday);
@@ -281,11 +286,13 @@ fn header(ui: &mut egui::Ui, st: &mut AppState, cs: &mut CalState, monday: bool,
             CalMode::Week => super::week_title_n(start, days),
             CalMode::Day => cs.anchor.format("%A, %B %-d, %Y").to_string(),
         };
-        ui.add(egui::Label::new(RichText::new(title).font(theme::bold(18.0))).truncate());
+        ui.add(egui::Label::new(RichText::new(title).size(if compact { 16.0 } else { 20.0 })).truncate());
         if cs.mode == CalMode::Week && !compact {
             ui.add_space(6.0);
             ui.label(RichText::new(format!("Week {}", iso_week(week_start(start, true), true))).small().color(pal.muted));
         }
+    };
+    let actions = |ui: &mut egui::Ui, cs: &mut CalState, st: &mut AppState| {
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
             ui.spacing_mut().item_spacing.x = 6.0;
             let mut mode = cs.mode;
@@ -303,14 +310,22 @@ fn header(ui: &mut egui::Ui, st: &mut AppState, cs: &mut CalState, monday: bool,
                     cs.show_day_panel = !cs.show_day_panel;
                 }
             }
-            let label = RichText::new(if compact { "New" } else { "New event" }).color(widgets::contrast_text(pal.accent));
-            let add = ui.add(egui::Button::new(label).fill(pal.accent));
+            let add = ui.add(widgets::primary(ui, if compact { "New" } else { "New event" }));
             let add = add.on_hover_text(format!("Add an event on {} (Enter)", cs.selected.format("%a, %b %-d")));
             if add.clicked() {
                 st.cal.new_event = Some(default_new(st, cs.selected, add.rect.left_bottom() + egui::vec2(-160.0, 6.0)));
             }
         });
-    });
+    };
+    if compact {
+        ui.horizontal(|ui| navigation(ui, cs));
+        ui.horizontal(|ui| actions(ui, cs, st));
+    } else {
+        ui.horizontal(|ui| {
+            navigation(ui, cs);
+            actions(ui, cs, st);
+        });
+    }
 }
 
 // ===========================================================================
@@ -1089,6 +1104,12 @@ pub fn open_subscribe(st: &mut AppState) {
     }
 }
 
+// Drop the undo history as well as the form. A new subscription must
+// never be able to undo its way into the previous private address.
+fn forget_subscription_field(ctx: &egui::Context) {
+    ctx.data_mut(|d| d.remove::<egui::text_edit::TextEditState>(EId::new("magnetite.subscribe.url")));
+}
+
 fn subscribe_dialog(ctx: &egui::Context, st: &mut AppState) {
     let Some(mut form) = st.cal.subscribe.take() else { return };
     let mut done = None;
@@ -1102,8 +1123,9 @@ fn subscribe_dialog(ctx: &egui::Context, st: &mut AppState) {
         let id = EId::new("magnetite.subscribe.url");
         let r = ui.add_enabled(
             !form.busy,
-            egui::TextEdit::singleline(&mut form.url).id(id).hint_text("https://\u{2026} or webcal://\u{2026}").desired_width(f32::INFINITY),
+            egui::TextEdit::singleline(&mut form.url).password(!form.reveal_url).id(id).hint_text("https://\u{2026} or webcal://\u{2026}").desired_width(f32::INFINITY),
         );
+        ui.add_enabled(!form.busy, egui::Checkbox::new(&mut form.reveal_url, "Show private address"));
         if form.url.is_empty() && !r.has_focus() && !r.lost_focus() && !form.busy {
             r.request_focus();
         }
@@ -1137,7 +1159,7 @@ fn subscribe_dialog(ctx: &egui::Context, st: &mut AppState) {
             }
         });
         ui.label(
-            RichText::new("Subscribed calendars are read-only here. The address works like a password: it stays on this computer and only its host is shown.")
+            RichText::new("Anyone with this link may be able to read your calendar. Magnetite saves the address locally and uses it to refresh events.")
                 .small()
                 .weak(),
         );
@@ -1181,7 +1203,10 @@ fn subscribe_dialog(ctx: &egui::Context, st: &mut AppState) {
         }
     }
     match done {
-        Some(_) => st.cal.fetches.retain(|f| !matches!(f.target, FetchTarget::New { .. })),
+        Some(_) => {
+            st.cal.fetches.retain(|f| !matches!(f.target, FetchTarget::New { .. }));
+            forget_subscription_field(ctx);
+        }
         None => st.cal.subscribe = Some(form),
     }
 }
@@ -1196,7 +1221,7 @@ pub fn refresh(ctx: &egui::Context, st: &mut AppState, id: Id) {
     st.cal.fetches.push(Fetch { target: FetchTarget::Calendar(id), rx: feeds::start_fetch(url, ctx.clone()) });
 }
 
-fn finish_fetch(st: &mut AppState, target: FetchTarget, result: Option<feeds::Fetched>) {
+fn finish_fetch(ctx: &egui::Context, st: &mut AppState, target: FetchTarget, result: Option<feeds::Fetched>) {
     let result = result.unwrap_or_else(|| Err("The download stopped unexpectedly.".into()));
     // A calendar cut off mid-download would drop the events it no longer has.
     let result = result.and_then(|d| if d.complete { Ok(d) } else { Err("The download was incomplete. The last copy is kept.".into()) });
@@ -1243,6 +1268,7 @@ fn finish_fetch(st: &mut AppState, target: FetchTarget, result: Option<feeds::Fe
                     st.events.replace_feed_events(id, data.events);
                     st.cal.tried.insert(id, Instant::now());
                     st.cal.subscribe = None;
+                    forget_subscription_field(ctx);
                     st.section = crate::state::Section::Calendar;
                     st.toast_ok(format!("Subscribed to \u{201c}{title}\u{201d} ({count} event{})", if count == 1 { "" } else { "s" }));
                 }
@@ -1341,7 +1367,7 @@ pub fn tick(ctx: &egui::Context, st: &mut AppState) -> Option<StdDuration> {
         match feeds::poll(&st.cal.fetches[i].rx) {
             Some(result) => {
                 let f = st.cal.fetches.swap_remove(i);
-                finish_fetch(st, f.target, result);
+                finish_fetch(ctx, st, f.target, result);
             }
             None => i += 1,
         }
@@ -1465,6 +1491,36 @@ pub fn alert_body(st: &AppState, id: Id, start: NaiveDateTime) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn subscription_is_masked_and_forgets_its_undo_history_on_close() {
+        let root = std::env::temp_dir().join(format!("magnetite-private-feed-{}", std::process::id()));
+        let mut st = AppState::new(crate::storage::Storage::new(root.clone()));
+        let ctx = egui::Context::default();
+        let id = EId::new("magnetite.subscribe.url");
+        open_subscribe(&mut st);
+        let address = "https://example.org/private-calendar.ics";
+        st.cal.subscribe.as_mut().unwrap().url = address.to_owned();
+        let frame = |st: &mut AppState, events| {
+            ctx.run_ui(egui::RawInput { events, ..Default::default() }, |_| subscribe_dialog(&ctx, st))
+        };
+        frame(&mut st, vec![]);
+        let visible = |out: egui::FullOutput| out.shapes.iter().any(|s| {
+            matches!(&s.shape, egui::Shape::Text(t) if t.galley.text().contains(address))
+        });
+        assert!(!visible(frame(&mut st, vec![])));
+        st.cal.subscribe.as_mut().unwrap().reveal_url = true;
+        assert!(visible(frame(&mut st, vec![])));
+        assert!(egui::text_edit::TextEditState::load(&ctx, id).is_some());
+        frame(&mut st, vec![egui::Event::Key {
+            key: Key::Escape, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::NONE,
+        }]);
+        assert!(st.cal.subscribe.is_none());
+        assert!(egui::text_edit::TextEditState::load(&ctx, id).is_none());
+        open_subscribe(&mut st);
+        assert!(!st.cal.subscribe.unwrap().reveal_url);
+        std::fs::remove_dir_all(root).unwrap();
+    }
 
     #[test]
     fn manual_feed_waits_for_a_request_even_before_its_first_refresh() {
