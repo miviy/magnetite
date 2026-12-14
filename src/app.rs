@@ -1761,6 +1761,32 @@ mod layout_tests {
     }
 
     #[test]
+    fn first_run_shows_progress_and_can_advance_at_minimum_size() {
+        let ctx = egui::Context::default();
+        let mut wizard = crate::welcome::Wizard::first_run(Vec::new());
+        ctx.set_fonts(theme::builtin_fonts());
+        theme::apply(&ctx, wizard.settings());
+        let screen = Rect::from_min_size(Pos2::ZERO, egui::vec2(560.0, 380.0));
+        let mut frame = |events| {
+            let input = RawInput { screen_rect: Some(screen), events, ..Default::default() };
+            ctx.run_ui(input, |ui| {
+                assert!(crate::welcome::first_run_screen(ui, &mut wizard).is_none());
+            })
+        };
+        frame(vec![]);
+        let hello = frame(vec![]);
+        let start = label_center(&hello, "Get started");
+        assert!(start.y > label_center(&hello, "Step 1 of 6").y);
+        for pressed in [true, false] {
+            frame(vec![Event::PointerMoved(start), Event::PointerButton {
+                pos: start, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE,
+            }]);
+        }
+        let folder = frame(vec![]);
+        assert!(label_center(&folder, "Step 2 of 6").y < label_center(&folder, "Your Magnetite folder").y);
+    }
+
+    #[test]
     fn sidebar_totals_match_navigation_and_skip_hidden_groups() {
         let root = std::env::temp_dir().join(format!("magnetite-sidebar-counts-{}", std::process::id()));
         let mut st = AppState::new(Storage::new(root.clone()));
