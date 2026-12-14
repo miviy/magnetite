@@ -1710,7 +1710,8 @@ fn home_page(ui: &mut egui::Ui, st: &mut AppState) {
     }
     egui::ScrollArea::vertical().id_salt("notes_home").auto_shrink([false, false]).show(ui, |ui| {
         let avail = ui.available_width();
-        let col = (avail - 48.0).clamp(avail.min(280.0), 880.0);
+        let inset = f32::from(theme::page_inset(avail + 32.0)) - 16.0;
+        let col = (avail - 2.0 * inset).min(960.0);
         let pad = ((avail - col) / 2.0).max(0.0);
         ui.horizontal_top(|ui| {
             ui.add_space(pad);
@@ -1823,7 +1824,7 @@ fn home_heading(ui: &mut egui::Ui, text: &str) {
 
 fn home_contents(ui: &mut egui::Ui, st: &AppState, pal: &Palette, actions: &mut Vec<Action>) {
     let home = &st.notes_ui.home;
-    ui.add_space(18.0);
+    ui.add_space(if ui.available_width() < 465.0 { 4.0 } else { 12.0 });
     let narrow = ui.available_width() < 510.0;
     let heading = |ui: &mut egui::Ui| {
         ui.label(RichText::new("Notes").size(20.0).color(ui.visuals().strong_text_color()));

@@ -1295,13 +1295,19 @@ impl MagnetiteApp {
         };
         if wants_detail && !detail_page {
             egui::Panel::right("detail")
+                .frame(egui::Frame::side_top_panel(ui.style()).inner_margin(theme::PANEL_PAD))
                 .resizable(true)
                 .default_size(if event_open { 340.0 } else { 360.0 })
                 .size_range(280.0..=(remaining - 350.0).min(640.0))
                 .show(ui, |ui| detail(ui, &mut self.st));
         }
+        // The note editor has its own reading margins. Size the other panes
+        // from the space left after opening a task or event inspector.
+        let width = ui.available_width();
+        let inset = if self.st.section == Section::Notes { 16 } else { theme::page_inset(width) };
+        let bottom = if ui.available_height() < 480.0 { 8 } else { 16 };
         egui::CentralPanel::default()
-            .frame(egui::Frame::central_panel(ui.style()).inner_margin(egui::Margin::symmetric(if remaining > 740.0 && self.st.section == Section::Tasks { 28 } else { 16 }, 8)))
+            .frame(egui::Frame::central_panel(ui.style()).inner_margin(egui::Margin { left: inset, right: inset, top: 8, bottom }))
             .show(ui, |ui| {
                 if detail_page { detail(ui, &mut self.st); } else { self.central(ui); }
             });
@@ -3864,6 +3870,78 @@ mod entry_tests {
         let y = |w: &Window, text: &str| super::layout_tests::label_center(w.last.as_ref().unwrap(), text).y;
         assert!(y(&w, "Tags") < y(&w, "All tasks"));
         assert!(y(&w, "All tasks") < y(&w, "Lists"));
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn busy_week_keeps_headers_all_day_rows_and_hours_aligned_when_resized() {
+        let root = std::env::temp_dir().join(format!("magnetite-calendar-columns-{}", std::process::id()));
+        let mut w = Window::open(&root);
+        w.app.st.section = Section::Calendar;
+        w.app.st.settings.calendar_view = model::CalendarView::Week;
+        w.app.st.settings.calendar_weekends = true;
+        let today = w.app.st.today;
+        let inbox = w.app.st.store.inbox_id();
+        for _ in 0..12 {
+            let id = w.app.st.store.add_task(inbox, "All day");
+            w.app.st.store.task_mut(id).unwrap().due = Some(today);
+        }
+        for (width, height) in [(1180.0, 760.0), (560.0, 380.0), (820.0, 600.0)] {
+            let screen = Rect::from_min_size(Pos2::ZERO, egui::vec2(width, height));
+            for _ in 0..3 {
+                let raw = RawInput { screen_rect: Some(screen), focused: true, ..Default::default() };
+                let _ = w.ctx.run_ui(raw, |ui| w.app.ui(ui, &mut w.frame));
+            }
+            for day in 0..7usize {
+                let header = w.rect(Id::new(("magnetite.tg.hdr", day)));
+                let strip = w.rect(Id::new(("magnetite.tg.strip", day)));
+                let hours = w.rect(Id::new(("magnetite.tg.col", day)));
+                assert_eq!(header.x_range(), strip.x_range());
+                assert_eq!(header.x_range(), hours.x_range());
+                assert_eq!(header.bottom(), strip.top());
+                assert!(hours.height() >= 79.0 && hours.bottom() < height);
+            }
+        }
+        drop(w);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn long_all_day_lists_scroll_without_moving_the_hours() {
+        let root = std::env::temp_dir().join(format!("magnetite-all-day-{}", std::process::id()));
+        let mut w = Window::open(&root);
+        w.app.st.section = Section::Calendar;
+        w.app.st.settings.calendar_view = model::CalendarView::Day;
+        let today = w.app.st.today;
+        let inbox = w.app.st.store.inbox_id();
+        let mut chips = Vec::new();
+        for i in 0..24 {
+            let id = w.app.st.store.add_task(inbox, &format!("Task {i}"));
+            w.app.st.store.task_mut(id).unwrap().due = Some(today);
+            chips.push(Id::new(("cal_chip", id, false, Some(today))));
+        }
+        for _ in 0..3 {
+            w.frame(vec![]);
+        }
+        let strip = w.rect(Id::new(("magnetite.tg.strip", 0usize)));
+        let hours = Id::new(("magnetite.tg.col", 0usize));
+        let top = w.ctx.read_response(hours).unwrap().rect.top();
+        let visible = |w: &Window| chips.iter().filter(|id| {
+            w.ctx.read_response(**id).is_some_and(|r| r.interact_rect.is_positive() && strip.contains(r.rect.center()))
+        }).copied().collect::<Vec<_>>();
+        let before = visible(&w);
+        assert!(!before.is_empty() && before.len() < chips.len());
+        w.frame(vec![
+            Event::PointerMoved(strip.center()),
+            Event::MouseWheel { unit: egui::MouseWheelUnit::Point, delta: egui::vec2(0.0, -1000.0), phase: egui::TouchPhase::Move, modifiers: Modifiers::NONE },
+        ]);
+        for _ in 0..10 {
+            w.frame(vec![]);
+        }
+        let after = visible(&w);
+        assert!(!after.is_empty() && after.iter().all(|id| !before.contains(id)));
+        assert_eq!(w.ctx.read_response(hours).unwrap().rect.top(), top);
+        drop(w);
         std::fs::remove_dir_all(root).unwrap();
     }
 

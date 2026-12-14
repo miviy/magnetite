@@ -1120,7 +1120,7 @@ fn draw_task(
             painter.hline(
                 rect.left() + TEXT_X..=rect.right(),
                 rect.bottom() - 0.5,
-                Stroke::new(1.0, pal.border.gamma_multiply(0.55)),
+                theme::divider(pal.border),
             );
         }
         if v.reorderable && hovered {
@@ -1462,8 +1462,8 @@ fn paint_drag_ghost(ctx: &egui::Context, st: &AppState, id: Id, hint: Option<&st
     let h = title.size().y + hint_g.as_ref().map_or(0.0, |g| g.size().y + 2.0) + 12.0;
     let rect = Rect::from_min_size(pointer + vec2(14.0, 10.0), vec2(w, h));
     let shadow = egui::Shadow { offset: [0, 3], blur: 10, spread: 0, color: Color32::from_black_alpha(70) };
-    painter.add(shadow.as_shape(rect, 6));
-    painter.rect(rect, 6.0, fill, Stroke::new(1.0, pal.border), StrokeKind::Inside);
+    painter.add(shadow.as_shape(rect, egui::CornerRadius::from(theme::radius())));
+    painter.rect(rect, theme::radius(), fill, Stroke::new(1.0, pal.border), StrokeKind::Inside);
     let ty = rect.top() + 6.0;
     let th = title.size().y;
     painter.galley(pos2(rect.left() + 10.0, ty), title, text);

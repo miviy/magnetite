@@ -48,7 +48,7 @@ const MIN_COL_W: f32 = 210.0;
 /// than this read poorly, so they stop growing here.
 const MAX_COL_W: f32 = 460.0;
 const MIN_COL_H: f32 = 160.0;
-const COL_GAP: f32 = 10.0;
+const COL_GAP: f32 = theme::PANEL_GAP;
 const COL_PAD: f32 = 8.0;
 const HEADER_H: f32 = 34.0;
 /// Room left on the right of cards for the (floating) scroll bar.
@@ -817,7 +817,7 @@ fn column_ui(ui: &mut egui::Ui, v: &View, col: &Column, rect: Rect, bs: &mut Boa
 
     // Background (highlighted while a card hovers it).
     let mut fill = cui.visuals().faint_bg_color;
-    let mut stroke = Stroke::new(1.0, v.pal.border.gamma_multiply(0.6));
+    let mut stroke = theme::divider(v.pal.border);
     if v.drag.is_some() {
         if !accepts_drop {
             fill = fill.gamma_multiply(0.45);
@@ -1774,7 +1774,7 @@ mod tests {
     #[test]
     fn column_widths() {
         // Few columns grow to fill (up to the max).
-        assert_eq!(column_width(1090.0, 4), 265.0);
+        assert_eq!(column_width(4.0 * 265.0 + 3.0 * COL_GAP, 4), 265.0);
         assert_eq!(column_width(3000.0, 2), MAX_COL_W);
         // Many columns keep the minimum and scroll.
         assert_eq!(column_width(800.0, 6), MIN_COL_W);

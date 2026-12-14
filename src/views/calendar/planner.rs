@@ -258,9 +258,7 @@ fn default_new(st: &AppState, day: NaiveDate, pos: Pos2) -> NewAt {
 
 fn header(ui: &mut egui::Ui, st: &mut AppState, cs: &mut CalState, monday: bool, pal: &Palette) {
     let compact = ui.available_width() < 700.0;
-    if !compact {
-        ui.add_space(10.0);
-    }
+    ui.add_space(if compact { 4.0 } else { 12.0 });
     let today = st.today;
     let navigation = |ui: &mut egui::Ui, cs: &mut CalState| {
         ui.spacing_mut().item_spacing.x = 2.0;
@@ -284,6 +282,7 @@ fn header(ui: &mut egui::Ui, st: &mut AppState, cs: &mut CalState, monday: bool,
         let title = match cs.mode {
             CalMode::Month => month_title(cs.anchor),
             CalMode::Week => super::week_title_n(start, days),
+            CalMode::Day if compact => cs.anchor.format("%a, %b %-d, %Y").to_string(),
             CalMode::Day => cs.anchor.format("%A, %B %-d, %Y").to_string(),
         };
         ui.add(egui::Label::new(RichText::new(title).size(if compact { 16.0 } else { 20.0 })).truncate());
@@ -350,9 +349,10 @@ pub fn sidebar(ui: &mut egui::Ui, st: &mut AppState) {
 fn mini_month(ui: &mut egui::Ui, st: &mut AppState, cs: &mut CalState, pal: &Palette) {
     let monday = st.settings.week_starts_monday;
     let shown = cs.mini.unwrap_or_else(|| first_of_month(cs.anchor));
+    let title = if ui.available_width() < 196.0 { shown.format("%b %Y").to_string() } else { month_title(shown) };
     ui.horizontal(|ui| {
         ui.add_space(widgets::NAV_ICON_X);
-        ui.label(RichText::new(month_title(shown)).font(theme::bold(13.5)));
+        ui.label(RichText::new(title).font(theme::bold(13.5)));
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
             ui.spacing_mut().item_spacing.x = 0.0;
             if icons::button(ui, Icon::Forward, false, "Next month").clicked() {
@@ -363,8 +363,9 @@ fn mini_month(ui: &mut egui::Ui, st: &mut AppState, cs: &mut CalState, pal: &Pal
             }
         });
     });
+    ui.add_space(4.0);
     let width = ui.available_width();
-    let cell = ((width - 8.0) / 7.0).clamp(18.0, 30.0);
+    let cell = ((width - 16.0) / 7.0).clamp(18.0, 30.0);
     let grid_w = cell * 7.0;
     let (rect, _) = ui.allocate_exact_size(egui::vec2(width, cell * 7.0), Sense::hover());
     let left = rect.left() + (width - grid_w) / 2.0;
@@ -382,7 +383,7 @@ fn mini_month(ui: &mut egui::Ui, st: &mut AppState, cs: &mut CalState, pal: &Pal
         let r = Rect::from_min_size(egui::pos2(left + col as f32 * cell, rect.top() + (row + 1) as f32 * cell), egui::vec2(cell, cell));
         let resp = ui.interact(r, EId::new(("magnetite.mini", i)), Sense::click());
         if in_range(d, vis_start, vis_days) && cs.mode != CalMode::Month {
-            painter.rect_filled(r.shrink(1.0), 4, pal.accent.gamma_multiply(0.12));
+            painter.rect_filled(r.shrink(1.0), theme::radius(), pal.accent.gamma_multiply(0.12));
         }
         let c = r.center();
         let radius = cell * 0.42;

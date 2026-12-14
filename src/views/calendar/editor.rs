@@ -377,7 +377,7 @@ pub fn panel(ui: &mut egui::Ui, st: &mut AppState) {
     let mut delete = false;
     let mut duplicate = false;
     egui::ScrollArea::vertical().id_salt("magnetite.event.scroll").auto_shrink([false, false]).show(ui, |ui| {
-        ui.add_space(8.0);
+        ui.add_space(4.0);
         // Header: calendar and close.
         ui.horizontal(|ui| {
             if read_only {
@@ -407,7 +407,7 @@ pub fn panel(ui: &mut egui::Ui, st: &mut AppState) {
         let title = ui.add(
             egui::TextEdit::singleline(&mut text)
                 .id(title_id)
-                .font(theme::bold(18.0))
+                .font(egui::FontId::proportional(18.0))
                 .hint_text("Event title")
                 .desired_width(f32::INFINITY),
         );
@@ -695,7 +695,7 @@ fn alert_combo(ui: &mut egui::Ui, e: &mut Event) {
 }
 
 fn read_only_view(ui: &mut egui::Ui, st: &mut AppState, e: &Event, at: Option<NaiveDateTime>, pal: &Palette) {
-    ui.label(RichText::new(&e.title).font(theme::bold(18.0)));
+    ui.label(RichText::new(&e.title).font(egui::FontId::proportional(18.0)));
     let start = at.unwrap_or(e.start);
     let day = start.format("%A, %B %-d, %Y").to_string();
     ui.label(format!("{day}\n{}", events::time_range(start, start + e.duration(), e.all_day)));
