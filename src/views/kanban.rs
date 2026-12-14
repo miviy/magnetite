@@ -27,7 +27,7 @@ use std::sync::Arc;
 
 use chrono::{Datelike, Days, NaiveDate, NaiveDateTime};
 use eframe::egui::{
-    self, pos2, vec2, Align, Align2, Color32, CornerRadius, CursorIcon, FontId, Galley, Id, Layout, Painter, Pos2,
+    self, pos2, vec2, Align, Color32, CornerRadius, CursorIcon, FontId, Galley, Id, Layout, Painter, Pos2,
     Rect, Response, RichText, Sense, Stroke, StrokeKind, TextStyle, UiBuilder, Vec2,
 };
 use egui::text::{LayoutJob, TextFormat, TextWrapping};
@@ -43,22 +43,20 @@ use crate::widgets;
 // Layout constants
 // ---------------------------------------------------------------------------
 
-const MIN_COL_W: f32 = 250.0;
+const MIN_COL_W: f32 = 210.0;
 /// Columns grow to fill the width when there are few of them, but cards wider
 /// than this read poorly, so they stop growing here.
 const MAX_COL_W: f32 = 460.0;
 const MIN_COL_H: f32 = 160.0;
 const COL_GAP: f32 = 10.0;
 const COL_PAD: f32 = 8.0;
-const COL_RADIUS: u8 = 10;
-const HEADER_H: f32 = 28.0;
+const HEADER_H: f32 = 34.0;
 /// Room left on the right of cards for the (floating) scroll bar.
 const SCROLL_GUTTER: f32 = 4.0;
 
-const CARD_GAP: f32 = 6.0;
-const CARD_RADIUS: u8 = 8;
+const CARD_GAP: f32 = 8.0;
 const CARD_PAD_X: f32 = 10.0;
-const CARD_PAD_Y: f32 = 8.0;
+const CARD_PAD_Y: f32 = 11.0;
 /// Horizontal room reserved for the priority stripe.
 const STRIPE_SPACE: f32 = 4.0;
 const CHECK_R: f32 = 7.5;
@@ -832,8 +830,8 @@ fn column_ui(ui: &mut egui::Ui, v: &View, col: &Column, rect: Rect, bs: &mut Boa
             stroke = Stroke::new(1.5, v.pal.accent);
         }
     }
-    cui.painter().rect_filled(rect, COL_RADIUS, fill);
-    cui.painter().rect_stroke(rect, COL_RADIUS, stroke, StrokeKind::Inside);
+    cui.painter().rect_filled(rect, theme::card_radius(), fill);
+    cui.painter().rect_stroke(rect, theme::card_radius(), stroke, StrokeKind::Inside);
 
     let inner = rect.shrink(COL_PAD);
     let header = Rect::from_min_size(inner.min, vec2(inner.width(), HEADER_H));
@@ -1091,15 +1089,17 @@ fn add_field(ui: &mut egui::Ui, v: &View, col: &Column, bs: &mut BoardUi, out: &
 fn placeholder(ui: &mut egui::Ui, v: &View, col: &Column, w: f32, hovering: bool) {
     let (_, r) = ui.allocate_space(vec2(w, 64.0));
     let c = if hovering && col.accepts { v.pal.accent } else { v.pal.muted };
-    let pts = [r.left_top(), r.right_top(), r.right_bottom(), r.left_bottom(), r.left_top()];
-    ui.painter().extend(egui::Shape::dashed_line(&pts, Stroke::new(1.0, c.gamma_multiply(0.6)), 5.0, 4.0));
+    if v.drag.is_some() && col.accepts {
+        ui.painter().rect_stroke(r, theme::radius(), Stroke::new(1.0, c), StrokeKind::Inside);
+    }
     let text = match col.key {
         ColKey::Due(DueBucket::Overdue) => "Nothing overdue",
         _ if !col.accepts => "Nothing left this week",
         ColKey::Status(Status::Done) => "Drop tasks here to complete them",
         _ => "Drop tasks here",
     };
-    ui.painter().text(r.center(), Align2::CENTER_CENTER, text, v.small.clone(), c);
+    let label = ui.painter().layout(text.to_owned(), v.small.clone(), c, r.width() - 12.0);
+    ui.painter().galley(r.center() - label.size() * 0.5, label, c);
 }
 
 // ---------------------------------------------------------------------------
@@ -1315,13 +1315,13 @@ fn paint_card(
         p.multiply_opacity(0.6);
     }
     let fill = if hovered { v.pal.card_hover } else { v.pal.card };
-    p.rect_filled(rect, CARD_RADIUS, fill);
+    p.rect_filled(rect, theme::radius(), fill);
     let stroke = if v.selected == Some(t.id) {
         Stroke::new(1.5, v.pal.accent)
     } else {
         Stroke::new(1.0, v.pal.border)
     };
-    p.rect_stroke(rect, CARD_RADIUS, stroke, StrokeKind::Inside);
+    p.rect_stroke(rect, theme::radius(), stroke, StrokeKind::Inside);
 
     // 3px stripe: priority colour, or list colour when grouped by priority.
     let stripe = if v.group == GroupBy::Priority {
@@ -1332,7 +1332,7 @@ fn paint_card(
         widgets::priority_color(t.priority, &v.pal)
     };
     let sr = Rect::from_min_max(pos2(rect.left() + 2.0, rect.top() + 6.0), pos2(rect.left() + 5.0, rect.bottom() - 6.0));
-    if sr.height() > 0.0 {
+    if sr.height() > 0.0 && (v.group == GroupBy::Priority || t.priority != Priority::None) {
         p.rect_filled(sr, 1.5, stripe);
     }
 
@@ -1425,8 +1425,8 @@ fn meta_tooltip(ui: &mut egui::Ui, v: &View, t: &Task, tip: Tip) {
 
 /// Placeholder painted where the dragged card came from.
 fn paint_slot(painter: &Painter, rect: Rect, pal: &Palette) {
-    painter.rect_filled(rect, CARD_RADIUS, pal.accent.gamma_multiply(0.07));
-    painter.rect_stroke(rect, CARD_RADIUS, Stroke::new(1.0, pal.accent.gamma_multiply(0.45)), StrokeKind::Inside);
+    painter.rect_filled(rect, theme::radius(), pal.accent.gamma_multiply(0.07));
+    painter.rect_stroke(rect, theme::radius(), Stroke::new(1.0, pal.accent.gamma_multiply(0.45)), StrokeKind::Inside);
 }
 
 /// The dragged card follows the pointer on a tooltip layer.
@@ -1439,7 +1439,7 @@ fn paint_ghost(ui: &egui::Ui, v: &View, bs: &BoardUi) {
     let lay = layout_card(&painter, v, t, bs.card_w.max(60.0), &mut meta);
     let grab = vec2(bs.grab.x.clamp(0.0, lay.size.x), bs.grab.y.clamp(0.0, lay.size.y));
     let rect = Rect::from_min_size(p - grab, lay.size);
-    painter.add(ui.visuals().popup_shadow.as_shape(rect, CornerRadius::same(CARD_RADIUS)));
+    painter.add(ui.visuals().popup_shadow.as_shape(rect, CornerRadius::from(theme::radius())));
     paint_card(&painter, rect, v, t, &lay, &meta, true, false);
 }
 

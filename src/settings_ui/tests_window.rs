@@ -41,6 +41,7 @@ impl Window {
             ..Default::default()
         };
         controls::SWITCHES.with(|s| s.borrow_mut().clear());
+        controls::CONTROLS.with(|c| c.borrow_mut().clear());
         // As in the window: a shortcut being typed takes its keys first.
         let output = self.ctx.run_ui(raw, |ui| {
             capture_shortcut(ui.ctx(), &mut self.st);
@@ -142,7 +143,13 @@ impl Window {
 
     fn scroll_until(&mut self, label: &str, step: f32) {
         for _ in 0..16 {
-            if self.labels.iter().any(|(text, _)| text == label) {
+            // A two-line row can show its label before the centre of
+            // the switch beside it has scrolled into the clickable area.
+            let reachable = controls::CONTROLS.with(|controls| {
+                controls.borrow().iter().rev().find(|(name, _, _)| name == label)
+                    .is_none_or(|(_, control, clip)| clip.contains(control.center()))
+            });
+            if reachable && self.visible(label) {
                 return;
             }
             self.frame(vec![
@@ -266,6 +273,22 @@ fn settings_tabs_are_reachable_and_browsing_keeps_preferences_clean() {
         assert_eq!(window.st.settings, before);
         assert!(!window.st.settings_dirty);
     }
+}
+
+#[test]
+fn theme_menus_keep_dark_and_light_choices_separate() {
+    let mut window = Window::new("theme-menu", egui::vec2(1180.0, 760.0));
+    window.open_page(SettingsTab::Appearance);
+    let dark = window.st.settings.dark_theme.clone();
+    let menu = window.control_of("Light theme").center();
+    assert!(window.visible("Accent colour"));
+    assert!(!window.visible("Nord Light"));
+    window.click(menu);
+    window.click_label("Nord Light");
+    assert_eq!(window.st.settings.light_theme, "nord-light");
+    assert_eq!(window.st.settings.dark_theme, dark);
+    assert_eq!(window.st.settings.theme, crate::model::ThemeChoice::Light);
+    assert!(window.st.settings_dirty);
 }
 
 #[test]

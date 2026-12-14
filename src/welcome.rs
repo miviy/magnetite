@@ -425,7 +425,7 @@ fn tree(ui: &mut egui::Ui, root: &str) {
     egui::Frame::new()
         .fill(v.extreme_bg_color)
         .stroke(egui::Stroke::new(1.0, v.widgets.noninteractive.bg_stroke.color))
-        .corner_radius(8)
+        .corner_radius(theme::card_radius())
         .inner_margin(egui::Margin::symmetric(12, 8))
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
@@ -648,8 +648,17 @@ impl Wizard {
     fn content(&mut self, ui: &mut egui::Ui) {
         let weak = ui.visuals().weak_text_color();
         let index = STEPS.iter().position(|s| *s == self.step).unwrap_or(0);
-        ui.label(RichText::new(format!("Step {} of {}", index + 1, STEPS.len())).small().color(weak));
-        ui.add_space(4.0);
+        ui.horizontal(|ui| {
+            ui.label(RichText::new(format!("Step {} of {}", index + 1, STEPS.len())).small().color(weak));
+            ui.add_space(6.0);
+            let c = theme::current(ui);
+            ui.spacing_mut().item_spacing.x = 4.0;
+            for i in 0..STEPS.len() {
+                let (rect, _) = ui.allocate_exact_size(egui::vec2(18.0, 4.0), egui::Sense::hover());
+                ui.painter().rect_filled(rect, 2.0, if i <= index { c.accent } else { c.border });
+            }
+        });
+        ui.add_space(8.0);
         match self.step {
             Step::Hello => self.hello(ui),
             Step::Folder => self.folder_step(ui),
@@ -690,8 +699,7 @@ impl Wizard {
                     (true, false) => "Start using Magnetite",
                     (true, true) => "Done",
                 };
-                let fill = ui.visuals().hyperlink_color;
-                let button = egui::Button::new(RichText::new(label).strong().color(crate::widgets::contrast_text(fill))).fill(fill);
+                let button = crate::widgets::primary(ui, label);
                 if ui.add_enabled(ready, button).clicked() {
                     self.error = None;
                     if !last {
@@ -725,16 +733,16 @@ impl Wizard {
             );
             return;
         }
-        ui.heading("Welcome to Magnetite");
+        ui.label(RichText::new("Welcome to Magnetite").size(22.0));
         ui.add_space(6.0);
-        ui.add(egui::Label::new("Tasks, a calendar and notes in one small, fast app. Everything stays on your computer, in one folder you choose.").wrap());
+        ui.add(egui::Label::new("Keep your tasks, calendar and notes together in a folder you choose.").wrap());
         ui.add_space(10.0);
-        ui.label("This takes a minute:");
+        ui.label(RichText::new("Set up your workspace").font(theme::bold(14.0)));
         for (icon, text) in [
-            (Icon::Folder, "where Magnetite keeps your notes, tasks and settings"),
-            (Icon::Sun, "how it looks"),
-            (Icon::Checklist, "which sections it shows"),
-            (Icon::Keyboard, "how to get around"),
+            (Icon::Folder, "Choose a folder for your data"),
+            (Icon::Sun, "Pick a theme and text size"),
+            (Icon::Checklist, "Choose which sections to show"),
+            (Icon::Keyboard, "Learn the main shortcuts"),
         ] {
             bullet(ui, icon, text);
         }
@@ -1008,7 +1016,7 @@ fn preview(ui: &mut egui::Ui, s: &Settings) {
     egui::Frame::new()
         .fill(v.extreme_bg_color)
         .stroke(egui::Stroke::new(1.0, v.widgets.noninteractive.bg_stroke.color))
-        .corner_radius(8)
+        .corner_radius(theme::card_radius())
         .inner_margin(egui::Margin::same(12))
         .show(ui, |ui| {
             ui.set_width(ui.available_width());

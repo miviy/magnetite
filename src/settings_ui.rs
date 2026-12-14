@@ -163,14 +163,14 @@ pub fn show(ctx: &egui::Context, st: &mut AppState) {
     }
     let style = ctx.global_style();
     let colors = theme::colors(style.visuals.dark_mode);
-    let corners = theme::radius() + 6.0;
+    let corners = theme::window_radius();
     egui::Window::new("Settings")
         .title_bar(false)
         .frame(egui::Frame::window(&style).fill(colors.base).inner_margin(0).corner_radius(corners))
         .fade_in(false)
         .fade_out(false)
         .open(&mut open)
-        .default_size([880.0, 640.0])
+        .default_size([930.0, 680.0])
         .min_size([300.0, 160.0])
         .collapsible(false)
         .pivot(egui::Align2::CENTER_CENTER)
@@ -183,31 +183,29 @@ pub fn show(ctx: &egui::Context, st: &mut AppState) {
             if side_navigation {
                 let round = corners.round() as u8;
                 egui::Panel::left("settings_pages")
-                    .exact_size(212.0)
+                    .exact_size(214.0)
                     .resizable(false)
                     .show_separator_line(false)
                     .frame(
                         egui::Frame::NONE
                             .fill(colors.sidebar)
                             .corner_radius(egui::CornerRadius { nw: round, sw: round, ne: 0, se: 0 })
-                            .inner_margin(egui::Margin { left: 12, right: 12, top: 18, bottom: 10 }),
+                            .inner_margin(egui::Margin { left: 12, right: 12, top: 12, bottom: 8 }),
                     )
                     .show(ui, |ui| {
                         ui.horizontal(|ui| {
-                            ui.add_space(6.0);
-                            ui.label(RichText::new("Settings").font(theme::bold(15.0)).color(ui.visuals().strong_text_color()));
+                            ui.add_space(widgets::NAV_ICON_X);
+                            ui.label(RichText::new("Settings").size(17.0).color(ui.visuals().strong_text_color()));
                         });
-                        ui.add_space(10.0);
+                        ui.add_space(6.0);
                         enter = search_field(ui, &mut query, ui.available_width());
                         egui::ScrollArea::vertical().id_salt("settings_pages_scroll").auto_shrink([false, false]).show(ui, |ui| {
-                            ui.spacing_mut().item_spacing.y = 1.0;
+                            ui.spacing_mut().item_spacing.y = 0.0;
                             for (heading, list) in pages::NAV {
-                                ui.add_space(14.0);
-                                ui.horizontal(|ui| {
-                                    ui.add_space(widgets::NAV_ICON_X);
-                                    ui.label(RichText::new(heading).size(12.0).color(ui.visuals().weak_text_color()));
-                                });
-                                ui.add_space(3.0);
+                                ui.add_space(12.0);
+                                let (caption, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 22.0), egui::Sense::hover());
+                                ui.painter().text(caption.left_center() + egui::vec2(widgets::NAV_ICON_X, 0.0), egui::Align2::LEFT_CENTER,
+                                    heading, theme::bold(11.5), pal.muted);
                                 for &page in list {
                                     let mark = widgets::NavMark::Icon(page.icon(), None);
                                     let selected = tab == page && query.trim().is_empty();
@@ -240,13 +238,13 @@ pub fn show(ctx: &egui::Context, st: &mut AppState) {
             // Close, in the window's top right corner.
             let window = ui.max_rect();
             let close_rect = egui::Rect::from_min_size(egui::pos2(window.right() - 40.0, window.top() + 12.0), egui::vec2(28.0, 26.0));
-            ui.scope_builder(egui::UiBuilder::new().max_rect(close_rect), |ui| {
-                if crate::icons::button(ui, crate::icons::Icon::Close, false, "Close Settings (Esc)").clicked() {
-                    close = true;
-                }
-            });
+            // The close button floats beside the title without consuming a row.
+            let mut close_ui = ui.new_child(egui::UiBuilder::new().max_rect(close_rect));
+            if crate::icons::button(&mut close_ui, crate::icons::Icon::Close, false, "Close Settings (Esc)").clicked() {
+                close = true;
+            }
             let inset = if side_navigation {
-                egui::Margin { left: 32, right: 12, top: 20, bottom: 0 }
+                egui::Margin { left: 30, right: 24, top: 18, bottom: 0 }
             } else {
                 egui::Margin { left: 14, right: 6, top: 6, bottom: 0 }
             };
@@ -364,7 +362,8 @@ fn search_results(ui: &mut egui::Ui, query: &str, enter: bool, s: &Settings, jum
         1 => "1 setting found. Press Enter to open it.".to_owned(),
         n => format!("{n} settings found. Press Enter to open the first."),
     };
-    controls::page_header(ui, "Search", &about);
+    ui.label(RichText::new("Search").size(20.0));
+    controls::muted(ui, &about);
     if found.is_empty() {
         return;
     }
@@ -390,22 +389,28 @@ fn search_results(ui: &mut egui::Ui, query: &str, enter: bool, s: &Settings, jum
 
 /// One search result: the setting's name, and under it where it is.
 fn result_row(ui: &mut egui::Ui, icon: crate::icons::Icon, label: &str, place: &str) -> egui::Response {
-    let (rect, response) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 40.0), egui::Sense::click());
+    let (rect, response) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 48.0), egui::Sense::click());
     response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, format!("{label}, {place}")));
     if ui.is_rect_visible(rect) {
         let v = ui.visuals();
         let painter = ui.painter();
         if response.hovered() || response.has_focus() {
-            painter.rect_filled(rect.expand2(egui::vec2(6.0, 0.0)), 6, v.widgets.hovered.weak_bg_fill);
+            painter.rect_filled(rect.expand2(egui::vec2(6.0, 0.0)), theme::radius(), v.widgets.hovered.weak_bg_fill);
         }
         let weak = v.weak_text_color();
         crate::icons::paint(painter, egui::pos2(rect.left() + 9.0, rect.center().y), icon, weak);
         let x = rect.left() + 28.0;
-        let width = (rect.right() - x).max(10.0);
-        let name = painter.layout(label.to_owned(), egui::TextStyle::Body.resolve(ui.style()), v.text_color(), width);
-        let at = painter.layout(place.to_owned(), egui::TextStyle::Small.resolve(ui.style()), weak, width);
-        painter.galley(egui::pos2(x, rect.top() + 4.0), name, v.text_color());
-        painter.galley(egui::pos2(x, rect.bottom() - 4.0 - at.size().y), at, weak);
+        let width = (rect.right() - x - 24.0).max(10.0);
+        let line = |text: &str, style: egui::TextStyle, color| {
+            let mut job = egui::text::LayoutJob::single_section(text.to_owned(), egui::TextFormat::simple(style.resolve(ui.style()), color));
+            job.wrap = egui::text::TextWrapping::truncate_at_width(width);
+            painter.layout_job(job)
+        };
+        let name = line(label, egui::TextStyle::Body, v.text_color());
+        let at = line(place, egui::TextStyle::Small, weak);
+        painter.galley(egui::pos2(x, rect.top() + 6.0), name, v.text_color());
+        painter.galley(egui::pos2(x, rect.bottom() - 6.0 - at.size().y), at, weak);
+        crate::icons::paint_sized(painter, rect.right_center() - egui::vec2(8.0, 0.0), crate::icons::Icon::Forward, weak, 12.0);
     }
     response.on_hover_cursor(egui::CursorIcon::PointingHand)
 }
@@ -601,7 +606,7 @@ fn archive_list(ui: &mut egui::Ui, st: &AppState, pal: &Palette, view: &ArchiveV
     egui::Frame::new()
         .fill(pal.card)
         .stroke(egui::Stroke::new(1.0, pal.border))
-        .corner_radius(8)
+        .corner_radius(theme::card_radius())
         .inner_margin(egui::Margin::same(8))
         .show(ui, |ui| {
             ui.set_width(ui.available_width());

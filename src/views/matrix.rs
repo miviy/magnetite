@@ -48,11 +48,9 @@ const MIN_Q_H: f32 = 150.0;
 const AXIS_W: f32 = 18.0;
 /// Top strip holding the URGENT / NOT URGENT labels.
 const AXIS_H: f32 = 18.0;
-const Q_RADIUS: u8 = 10;
 const Q_PAD: f32 = 8.0;
 const HEADER_H: f32 = 26.0;
 const ROW_GAP: f32 = 2.0;
-const ROW_RADIUS: u8 = 6;
 const ROW_PAD_X: f32 = 6.0;
 const CHECK_R: f32 = 7.0;
 const META_GAP: f32 = 6.0;
@@ -493,8 +491,8 @@ fn quadrant_ui(
     } else {
         (base.lerp_to_gamma(tint, if dark { 0.07 } else { 0.06 }), Stroke::new(1.0, tint.gamma_multiply(0.35)))
     };
-    qui.painter().rect_filled(rect, Q_RADIUS, fill);
-    qui.painter().rect_stroke(rect, Q_RADIUS, stroke, StrokeKind::Inside);
+    qui.painter().rect_filled(rect, theme::card_radius(), fill);
+    qui.painter().rect_stroke(rect, theme::card_radius(), stroke, StrokeKind::Inside);
 
     let inner = rect.shrink(Q_PAD);
     if inner.width() < 40.0 || inner.height() < HEADER_H + 20.0 {
@@ -723,10 +721,10 @@ fn layout_row(painter: &Painter, v: &View, t: &Task, w: f32) -> RowLayout {
 fn paint_row(painter: &Painter, rect: Rect, v: &View, t: &Task, lay: &RowLayout, hovered: bool, check_hot: bool) {
     let mut p = painter.clone();
     if v.selected == Some(t.id) {
-        p.rect_filled(rect, ROW_RADIUS, v.pal.accent.gamma_multiply(0.2));
-        p.rect_stroke(rect, ROW_RADIUS, Stroke::new(1.0, v.pal.accent.gamma_multiply(0.7)), StrokeKind::Inside);
+        p.rect_filled(rect, theme::radius(), v.pal.accent.gamma_multiply(0.2));
+        p.rect_stroke(rect, theme::radius(), Stroke::new(1.0, v.pal.accent.gamma_multiply(0.7)), StrokeKind::Inside);
     } else if hovered {
-        p.rect_filled(rect, ROW_RADIUS, v.text.gamma_multiply(0.07));
+        p.rect_filled(rect, theme::radius(), v.text.gamma_multiply(0.07));
     }
     if t.is_done() {
         p.multiply_opacity(0.55);
@@ -745,8 +743,8 @@ fn paint_row(painter: &Painter, rect: Rect, v: &View, t: &Task, lay: &RowLayout,
 
 /// Placeholder painted where the dragged row came from.
 fn paint_slot(painter: &Painter, rect: Rect, pal: &Palette) {
-    painter.rect_filled(rect, ROW_RADIUS, pal.accent.gamma_multiply(0.07));
-    painter.rect_stroke(rect, ROW_RADIUS, Stroke::new(1.0, pal.accent.gamma_multiply(0.45)), StrokeKind::Inside);
+    painter.rect_filled(rect, theme::radius(), pal.accent.gamma_multiply(0.07));
+    painter.rect_stroke(rect, theme::radius(), Stroke::new(1.0, pal.accent.gamma_multiply(0.45)), StrokeKind::Inside);
 }
 
 /// The dragged row follows the pointer on a tooltip layer.
@@ -759,9 +757,9 @@ fn paint_ghost(ui: &egui::Ui, v: &View, ms: &MatrixUi) {
     let grab = vec2(ms.grab.x.clamp(0.0, size.x), ms.grab.y.clamp(0.0, size.y));
     let rect = Rect::from_min_size(p - grab, size);
     let painter = ui.ctx().layer_painter(egui::LayerId::new(egui::Order::Tooltip, Id::new("matrix_ghost")));
-    painter.add(ui.visuals().popup_shadow.as_shape(rect, CornerRadius::same(ROW_RADIUS)));
-    painter.rect_filled(rect, ROW_RADIUS, v.pal.card);
-    painter.rect_stroke(rect, ROW_RADIUS, Stroke::new(1.0, v.pal.border), StrokeKind::Inside);
+    painter.add(ui.visuals().popup_shadow.as_shape(rect, CornerRadius::from(theme::radius())));
+    painter.rect_filled(rect, theme::radius(), v.pal.card);
+    painter.rect_stroke(rect, theme::radius(), Stroke::new(1.0, v.pal.border), StrokeKind::Inside);
     let lay = layout_row(&painter, v, t, w);
     paint_row(&painter, rect, v, t, &lay, false, false);
 }

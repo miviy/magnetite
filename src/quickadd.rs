@@ -1636,23 +1636,33 @@ pub fn quick_add_bar(ui: &mut egui::Ui, st: &mut AppState) {
 
     let mut add_clicked = false;
     let mut field: Option<egui::Response> = None;
-    ui.horizontal(|ui| {
-        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            let help = crate::icons::button(ui, crate::icons::Icon::Info, false, "Examples for dates, tags and repeating tasks");
-            egui::Popup::menu(&help).show(syntax_help);
-            let can_add = !st.quick_add_text.trim().is_empty();
-            if ui.add_enabled(can_add, egui::Button::new("Add")).on_hover_text("Add task (Enter)").clicked() {
-                add_clicked = true;
-            }
-            let te = egui::TextEdit::singleline(&mut st.quick_add_text)
-                .id(id)
-                .hint_text(HINT)
-                .char_limit(MAX_INPUT_CHARS)
-                .margin(egui::Margin::symmetric(8, 5))
-                .desired_width(ui.available_width());
-            field = Some(ui.add(te));
+    let c = theme::current(ui);
+    let border = if had_focus { c.accent } else { c.border };
+    egui::Frame::new()
+        .fill(c.field)
+        .stroke(egui::Stroke::new(1.0, border))
+        .corner_radius(theme::card_radius())
+        .inner_margin(4)
+        .show(ui, |ui| {
+            ui.spacing_mut().item_spacing.x = 4.0;
+            ui.allocate_ui_with_layout(egui::vec2(ui.available_width(), 30.0), Layout::right_to_left(Align::Center), |ui| {
+                if !st.quick_add_text.trim().is_empty() {
+                    add_clicked = ui.add(widgets::primary(ui, "Add")).on_hover_text("Add task (Enter)").clicked();
+                }
+                let help = crate::icons::button(ui, crate::icons::Icon::Info, false, "Examples for dates, tags and repeating tasks");
+                egui::Popup::menu(&help).show(syntax_help);
+                let te = egui::TextEdit::singleline(&mut st.quick_add_text)
+                    .id(id)
+                    .hint_text(HINT)
+                    .char_limit(MAX_INPUT_CHARS)
+                    .frame(egui::Frame::NONE.inner_margin(egui::Margin { left: 29, right: 2, top: 5, bottom: 5 }))
+                    .desired_width(ui.available_width());
+                let response = ui.add(te);
+                let center = egui::pos2(response.rect.left() + 13.0, response.rect.center().y);
+                crate::icons::paint(ui.painter(), center, crate::icons::Icon::Plus, c.accent);
+                field = Some(response);
+            });
         });
-    });
     let Some(resp) = field else { return };
 
     if st.focus_quick_add {

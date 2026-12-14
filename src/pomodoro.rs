@@ -509,7 +509,8 @@ fn stats_line(p: &Pomodoro) -> String {
 
 fn idle_menu(ui: &mut egui::Ui, st: &mut AppState, pal: &theme::Palette) {
     let work_min = minutes_of(phase_len(Phase::Work, &st.settings));
-    let resp = ui.menu_button("⏱ Focus", |ui| {
+    let button = egui::Button::new((crate::icons::slot(ui), "Focus")).frame_when_inactive(false);
+    let (resp, _) = egui::containers::menu::MenuButton::from_button(button).ui(ui, |ui| {
         ui.set_min_width(240.0);
         ui.label(RichText::new("Focus timer").strong());
         ui.add_space(2.0);
@@ -557,7 +558,8 @@ fn idle_menu(ui: &mut egui::Ui, st: &mut AppState, pal: &theme::Palette) {
             ui.close();
         }
     });
-    resp.response.on_hover_text(format!("Focus timer (Pomodoro)\n{}", stats_line(&st.pomodoro)));
+    crate::icons::paint_leading(ui, &resp, crate::icons::Icon::Timer, ui.visuals().text_color());
+    resp.on_hover_text(format!("Focus timer (Pomodoro)\n{}", stats_line(&st.pomodoro)));
 }
 
 fn running_widget(ui: &mut egui::Ui, st: &mut AppState, pal: &theme::Palette) {
