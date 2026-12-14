@@ -387,6 +387,20 @@ pub fn window_radius() -> f32 {
     radius() * 2.0
 }
 
+/// Keep the same inset when changing sections or opening a detail pane.
+pub fn page_inset(width: f32) -> i8 {
+    if width >= 740.0 { 24 } else { 16 }
+}
+
+/// Distance between neighbouring panes, and the padding inside a side panel.
+pub const PANEL_GAP: f32 = 12.0;
+pub const PANEL_PAD: i8 = 12;
+
+/// Subordinate separators leave the stronger border for panel edges.
+pub fn divider(border: Color32) -> Stroke {
+    Stroke::new(1.0, border.gamma_multiply(0.65))
+}
+
 /// The sidebar and top bar background.
 pub fn sidebar_fill(ui: &egui::Ui) -> Color32 {
     current(ui).sidebar

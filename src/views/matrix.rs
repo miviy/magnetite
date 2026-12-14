@@ -41,7 +41,7 @@ use crate::widgets;
 // Layout constants
 // ---------------------------------------------------------------------------
 
-const GAP: f32 = 10.0;
+const GAP: f32 = theme::PANEL_GAP;
 const MIN_Q_W: f32 = 210.0;
 const MIN_Q_H: f32 = 150.0;
 /// Left gutter holding the rotated IMPORTANT / NOT IMPORTANT labels.
@@ -1099,7 +1099,7 @@ mod tests {
 
     #[test]
     fn grid_geometry() {
-        let grid = Rect::from_min_size(pos2(10.0, 20.0), vec2(610.0, 410.0));
+        let grid = Rect::from_min_size(pos2(10.0, 20.0), vec2(600.0 + GAP, 400.0 + GAP));
         let r = quadrant_rects(grid);
         for q in &r {
             assert_eq!(q.size(), vec2(300.0, 200.0));

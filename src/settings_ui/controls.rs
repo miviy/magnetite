@@ -225,7 +225,7 @@ pub(super) fn divider(ui: &mut Ui) {
         let y = ui.cursor().top();
         let x = ui.max_rect().x_range();
         let color = theme::current(ui).border;
-        ui.painter().hline(x, y, egui::Stroke::new(1.0, color));
+        ui.painter().hline(x, y, theme::divider(color));
     }
 }
 

@@ -31,6 +31,7 @@ use eframe::egui::{
     RichText, Sense, Stroke, StrokeKind, UiBuilder,
 };
 
+use super::calendar::layout::{self, MonthCell, MONTH_HEADER as HEADER_H, WEEK_HEADER as HDR};
 use super::calendar::{add_days, first_of_month, in_range, iso_week, is_weekend, month_grid_start, month_title, week_start, week_title, weekday_names, MONTH_DAYS};
 use super::list::{paint_check_circle, toggle_done_with_toast};
 use super::DragTask;
@@ -46,9 +47,6 @@ const STATE_ID: &str = "magnetite.plan";
 const ROW_H: f32 = 36.0;
 /// A row in the tray.
 const TRAY_ROW_H: f32 = 30.0;
-/// A one-line task in a month cell.
-const CHIP_H: f32 = 18.0;
-const CHIP_GAP: f32 = 2.0;
 /// Most existing tasks the add field offers.
 const MAX_SUGGESTIONS: usize = 6;
 /// The tray goes beside the days when they keep this much width (a day's
@@ -417,7 +415,7 @@ fn set_span(st: &mut AppState, ps: &mut PlanState, span: Span) {
 /// The days' area and the tray's: beside them when the days keep `min_w`,
 /// else under them, or none when there is no room.
 fn split(avail: Rect, tray: bool, min_w: f32) -> (Rect, Option<Rect>) {
-    const GAP: f32 = 10.0;
+    const GAP: f32 = theme::PANEL_GAP;
     if !tray {
         return (avail, None);
     }
@@ -1043,7 +1041,6 @@ fn week_board(
     pal: &Palette,
     acts: &mut Acts,
 ) -> Option<Rect> {
-    const HDR: f32 = 46.0;
     const ADD_H: f32 = 24.0;
     let monday = st.settings.week_starts_monday;
     let col_w = rect.width() / 7.0;
@@ -1064,15 +1061,7 @@ fn week_board(
         } else if resp.hovered() {
             painter.rect_filled(hr, 0, hover_fill);
         }
-        let is_today = date == st.today;
-        painter.text(pos2(hr.center().x, hr.top() + 11.0), Align2::CENTER_CENTER, name.to_uppercase(), FontId::proportional(10.5), if is_today { pal.accent } else { pal.muted });
-        let num_color = if is_today { widgets::contrast_text(pal.accent) } else { text_color };
-        let num = painter.layout_no_wrap(date.day().to_string(), theme::bold(16.0), num_color);
-        let c = pos2(hr.center().x, hr.top() + 31.0);
-        if is_today {
-            painter.circle_filled(c, 12.5, pal.accent);
-        }
-        painter.galley(c - num.size() * 0.5, num, num_color);
+        layout::weekday(ui, hr, name, date, st.today, pal);
         let resp = resp.on_hover_text(format!("{} (double-click to open the day)", date.format("%A, %B %-d")));
         if resp.double_clicked() {
             acts.open_day = Some(date);
@@ -1149,12 +1138,12 @@ fn week_board(
         drops.day(ui, *whole, *date, rows, *empty_y);
     }
 
-    let stroke = Stroke::new(1.0, pal.border);
+    let stroke = theme::divider(pal.border);
     for c in 1..7 {
         painter.vline(rect.left() + c as f32 * col_w, rect.y_range(), stroke);
     }
     painter.hline(rect.x_range(), rect.top() + HDR, stroke);
-    painter.rect_stroke(rect, theme::radius(), stroke, StrokeKind::Inside);
+    painter.rect_stroke(rect, theme::radius(), Stroke::new(1.0, pal.border), StrokeKind::Inside);
     sel_rect
 }
 
@@ -1185,8 +1174,8 @@ fn card(ui: &mut egui::Ui, st: &mut AppState, r: Rect, id: Id, day: NaiveDate, d
             let painter = ui.painter();
             let fill = if resp.hovered() && !dragging { pal.card_hover } else { pal.card };
             let edge = if st.selected_task == Some(id) { Stroke::new(1.5, pal.accent) } else { Stroke::new(1.0, pal.border) };
-            painter.rect(r, 5, fill.gamma_multiply(alpha), edge, StrokeKind::Inside);
-            painter.rect_filled(Rect::from_min_size(r.min, vec2(3.0, r.height())), egui::CornerRadius { nw: 5, sw: 5, ne: 0, se: 0 }, widgets::list_color(&st.store, t.list).gamma_multiply(alpha));
+            painter.rect(r, theme::radius(), fill.gamma_multiply(alpha), edge, StrokeKind::Inside);
+            layout::accent_stripe(painter, r, widgets::list_color(&st.store, t.list).gamma_multiply(alpha));
             let ring = widgets::priority_color(t.priority, pal).gamma_multiply(alpha);
             paint_check_circle(painter, ring_c, 6.0, ring, done, check.hovered());
             let color = if done { pal.muted } else if overdue_plan { pal.warn } else { ui.visuals().text_color() }.gamma_multiply(alpha);
@@ -1227,11 +1216,9 @@ fn month_grid(
     pal: &Palette,
     acts: &mut Acts,
 ) -> Option<Rect> {
-    const HEADER_H: f32 = 22.0;
     let monday = st.settings.week_starts_monday;
     let cell_w = rect.width() / 7.0;
     let cell_h = ((rect.height() - HEADER_H) / 6.0).max(28.0);
-    let text_color = ui.visuals().text_color();
     let other_month_fill = ui.visuals().extreme_bg_color.gamma_multiply(0.55);
     let hover_fill = ui.visuals().widgets.hovered.weak_bg_fill.gamma_multiply(0.35);
     let base = EId::new("plan_month");
@@ -1257,43 +1244,13 @@ fn month_grid(
         } else if cell.hovered() {
             painter.rect_filled(r, 0, hover_fill);
         }
-        let is_today = date == st.today;
-        let num_color = if is_today { widgets::contrast_text(pal.accent) } else if in_month { text_color } else { pal.muted.gamma_multiply(0.7) };
-        let label = if date.day() == 1 { date.format("%b %-d").to_string() } else { date.day().to_string() };
-        let font = if is_today || date.day() == 1 { theme::bold(12.5) } else { FontId::proportional(12.5) };
-        let num = painter.layout_no_wrap(label, font, num_color);
-        let num_pos = pos2(r.left() + 7.0, r.top() + 4.0);
-        if is_today {
-            painter.rect_filled(Rect::from_min_size(num_pos, num.size()).expand2(vec2(5.0, 1.5)), 9, pal.accent);
-        }
-        let num_w = num.size().x;
-        painter.galley(num_pos, num, num_color);
-
         let entries = day_rows(st, index, date);
-        let n = entries.len();
-        let top = r.top() + 24.0;
-        let slots = ((r.bottom() - 3.0 - top + CHIP_GAP) / (CHIP_H + CHIP_GAP)).floor().max(0.0) as usize;
-        let shown = if n <= slots { n } else { slots.saturating_sub(1) };
-        for (k, &(id, done)) in entries.iter().take(shown).enumerate() {
-            let cr = Rect::from_min_size(pos2(r.left() + 3.0, top + k as f32 * (CHIP_H + CHIP_GAP)), vec2(r.width() - 6.0, CHIP_H));
-            chip(ui, st, cr, id, date, in_month, done, index, pal, acts);
+        let layout = MonthCell::new(ui, r, date, st.today, in_month, entries.len(), base.with(("more", i)), pal);
+        for (k, &(id, done)) in entries.iter().take(layout.shown).enumerate() {
+            chip(ui, st, layout.row(k), id, date, in_month, done, index, pal, acts);
         }
-        if n > shown {
-            let more = n - shown;
-            if slots > 0 {
-                let mr = Rect::from_min_size(pos2(r.left() + 3.0, top + shown as f32 * (CHIP_H + CHIP_GAP)), vec2(r.width() - 6.0, CHIP_H));
-                let resp = ui.interact(mr, base.with(("more", i)), Sense::click());
-                if resp.hovered() {
-                    painter.rect_filled(mr, theme::radius(), hover_fill);
-                }
-                let c = if resp.hovered() { text_color } else { pal.muted };
-                painter.text(pos2(mr.left() + 6.0, mr.center().y), Align2::LEFT_CENTER, format!("+{more} more"), FontId::proportional(11.5), c);
-                if resp.on_hover_text("Show the whole day").clicked() {
-                    acts.open_day = Some(date);
-                }
-            } else {
-                painter.text(pos2(num_pos.x + num_w + 8.0, num_pos.y + 1.0), Align2::LEFT_TOP, format!("+{more}"), FontId::proportional(11.0), pal.muted);
-            }
+        if layout.more_clicked {
+            acts.open_day = Some(date);
         }
         if cell.double_clicked() {
             acts.popup = Some((date, r.left_top() + vec2(4.0, 24.0)));
@@ -1302,17 +1259,7 @@ fn month_grid(
         }
     }
     let grid = Rect::from_min_size(pos2(rect.left(), rect.top() + HEADER_H), vec2(rect.width(), cell_h * 6.0));
-    let stroke = Stroke::new(1.0, pal.border);
-    for c in 1..7 {
-        painter.vline(grid.left() + c as f32 * cell_w, grid.y_range(), stroke);
-    }
-    for r in 1..6 {
-        painter.hline(grid.x_range(), grid.top() + r as f32 * cell_h, stroke);
-    }
-    painter.rect_stroke(grid, 6, stroke, StrokeKind::Inside);
-    if let Some(r) = sel_rect {
-        painter.rect_stroke(r.shrink(0.5), 2, Stroke::new(1.5, pal.accent), StrokeKind::Inside);
-    }
+    layout::month_lines(&painter, grid, sel_rect, pal);
     sel_rect
 }
 
@@ -1321,27 +1268,29 @@ fn month_grid(
 fn chip(ui: &mut egui::Ui, st: &mut AppState, r: Rect, id: Id, day: NaiveDate, in_month: bool, done: bool, index: &HashMap<Id, usize>, pal: &Palette, acts: &mut Acts) {
     let eid = EId::new(("plan_chip", id, day));
     let resp = ui.interact(r, eid, Sense::click_and_drag());
-    let ring_c = pos2(r.left() + 8.0, r.center().y);
+    let ring_c = layout::ring_center(r);
     let check = ui.interact(Rect::from_center_size(ring_c, vec2(16.0, 16.0)), eid.with("check"), Sense::click());
     let dragging = resp.dragged();
     {
         let Some(t) = task(st, index, id) else { return };
         if ui.is_rect_visible(r) {
             let alpha = if dragging { 0.35 } else if in_month { 1.0 } else { 0.6 };
-            let painter = ui.painter();
+            let painter = &ui.painter_at(r);
             if resp.hovered() && !dragging {
                 painter.rect_filled(r, theme::radius(), ui.visuals().widgets.hovered.weak_bg_fill);
             }
             paint_check_circle(painter, ring_c, 4.8, widgets::priority_color(t.priority, pal).gamma_multiply(alpha), done, check.hovered());
-            let color = if done { pal.muted } else if day < st.today { pal.warn } else { ui.visuals().text_color() }.gamma_multiply(alpha);
-            let mut format = TextFormat::simple(FontId::proportional(12.0), color);
-            if done {
-                format.strikethrough = Stroke::new(1.0, color);
+            if r.width() >= layout::TASK_LABEL_WIDTH {
+                let color = if done { pal.muted } else if day < st.today { pal.warn } else { ui.visuals().text_color() }.gamma_multiply(alpha);
+                let mut format = TextFormat::simple(FontId::proportional(12.0), color);
+                if done {
+                    format.strikethrough = Stroke::new(1.0, color);
+                }
+                let mut job = LayoutJob::single_section(t.title.clone(), format);
+                job.wrap = TextWrapping::truncate_at_width((r.width() - 26.0).max(10.0));
+                let g = painter.layout_job(job);
+                painter.galley(pos2(r.left() + 20.0, r.center().y - g.size().y / 2.0), g, color);
             }
-            let mut job = LayoutJob::single_section(t.title.clone(), format);
-            job.wrap = TextWrapping::truncate_at_width((r.width() - 20.0).max(10.0));
-            let g = painter.layout_job(job);
-            painter.galley(pos2(r.left() + 16.0, r.center().y - g.size().y / 2.0), g, color);
         }
         if dragging {
             let g = card_title(ui, t, 240.0, false, ui.visuals().text_color());
@@ -1371,10 +1320,9 @@ fn tray(ui: &mut egui::Ui, st: &mut AppState, ps: &PlanState, rect: Rect, drops:
     let ids: Vec<Id> = st.query_tasks(false).into_iter().filter(|t| !t.is_done() && !open.contains_key(&t.id)).map(|t| t.id).collect();
     let index: HashMap<Id, usize> = st.store.tasks.iter().enumerate().map(|(i, t)| (t.id, i)).collect();
     let mut child = ui.new_child(UiBuilder::new().max_rect(rect).id_salt("plan_tray").layout(Layout::top_down(Align::Min)));
-    let frame = egui::Frame::new().fill(pal.card).stroke(Stroke::new(1.0, pal.border)).corner_radius(theme::card_radius()).inner_margin(egui::Margin::same(10));
+    let frame = egui::Frame::new().fill(pal.card).stroke(Stroke::new(1.0, pal.border)).corner_radius(theme::card_radius()).inner_margin(egui::Margin::same(theme::PANEL_PAD));
     frame.show(&mut child, |ui| {
-        ui.set_min_size(rect.size() - vec2(22.0, 22.0));
-        ui.set_max_width(rect.width() - 22.0);
+        ui.set_min_size(ui.available_size());
         ui.horizontal(|ui| {
             ui.label(RichText::new("To plan").font(theme::bold(14.0)));
             ui.label(RichText::new(ids.len().to_string()).small().color(pal.muted));
