@@ -24,7 +24,7 @@ use std::sync::Arc;
 
 use chrono::{Datelike, Duration, NaiveDate, NaiveTime, Weekday};
 use eframe::egui::{
-    self, text::LayoutJob, text::TextWrapping, Align, Align2, Color32, CornerRadius, CursorIcon, FontId, Galley,
+    self, text::LayoutJob, text::TextWrapping, Align, Align2, Color32, CursorIcon, FontId, Galley,
     Id as EId, Key, LayerId, Layout, Modifiers, Order, Pos2, Rect, RichText, Sense, Stroke, StrokeKind, TextFormat,
     UiBuilder,
 };
@@ -40,6 +40,8 @@ use crate::widgets;
 pub mod editor;
 pub mod planner;
 mod timegrid;
+pub(super) mod layout;
+use layout::{MonthCell, CHIP_H, MONTH_HEADER as HEADER_H, WEEK_HEADER as HDR};
 
 /// Drag-and-drop payload for one occurrence of an event.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -846,7 +848,7 @@ fn toolbar(ui: &mut egui::Ui, cs: &mut CalState, monday: bool, today: NaiveDate,
 
 /// Split the month area into grid + optional day panel (side or below).
 fn split_month_area(avail: Rect, want_panel: bool) -> (Rect, Option<Rect>) {
-    const GAP: f32 = 10.0;
+    const GAP: f32 = theme::PANEL_GAP;
     if !want_panel {
         return (avail, None);
     }
@@ -1009,9 +1011,6 @@ fn add_task_on(st: &mut AppState, day: NaiveDate, text: &str) -> Option<Id> {
 // Drawing helpers
 // ---------------------------------------------------------------------------
 
-const HEADER_H: f32 = 22.0;
-const CHIP_H: f32 = 18.0;
-const CHIP_GAP: f32 = 2.0;
 const CARD_H: f32 = 40.0;
 const CARD_GAP: f32 = 4.0;
 
@@ -1082,13 +1081,9 @@ pub(crate) fn drag_preview(ctx: &egui::Context, galley: Arc<Galley>, bar: Color3
     let size = egui::vec2(galley.size().x + 18.0, CHIP_H + 4.0);
     let r = Rect::from_min_size(p + egui::vec2(-size.x * 0.5, -size.y * 0.5), size);
     let painter = ctx.layer_painter(LayerId::new(Order::Tooltip, EId::new("cal_drag_preview")));
-    painter.rect(r.translate(egui::vec2(0.0, 2.0)), 5, Color32::from_black_alpha(40), Stroke::NONE, StrokeKind::Inside);
-    painter.rect(r, 5, pal.card, Stroke::new(1.0, pal.border), StrokeKind::Inside);
-    painter.rect_filled(
-        Rect::from_min_size(r.min, egui::vec2(3.0, r.height())),
-        CornerRadius { nw: 5, sw: 5, ne: 0, se: 0 },
-        bar,
-    );
+    painter.rect(r.translate(egui::vec2(0.0, 2.0)), theme::radius(), Color32::from_black_alpha(40), Stroke::NONE, StrokeKind::Inside);
+    painter.rect(r, theme::radius(), pal.card, Stroke::new(1.0, pal.border), StrokeKind::Inside);
+    layout::accent_stripe(&painter, r, bar);
     let pos = egui::pos2(r.left() + 10.0, r.center().y - galley.size().y * 0.5);
     painter.galley(pos, galley, pal.muted);
 }
@@ -1146,7 +1141,7 @@ fn chip(
     let eid = EId::new(("cal_chip", id, ghost, day));
     let sense = if ghost { Sense::click() } else { Sense::click_and_drag() };
     let resp = ui.interact(r, eid, sense);
-    let ring_c = egui::pos2(r.left() + 8.0, r.center().y);
+    let ring_c = layout::ring_center(r);
     // A ghost (an upcoming repeat) can't be completed, so it has no ring.
     let ring = (!ghost).then(|| ui.interact(Rect::from_center_size(ring_c, egui::vec2(16.0, 16.0)), eid.with("ring"), Sense::click()));
     let dragging = !ghost && resp.dragged();
@@ -1154,30 +1149,34 @@ fn chip(
         let Some(t) = task_at(st, idx, id) else { return };
         let lk = look(ui, st, t, ghost, pal);
         let alpha = if dragging { 0.35 } else if faded { 0.6 } else { 1.0 };
-        let time = t.due_time.filter(|_| day.is_some()).map(|tm| format!("{} ", widgets::friendly_time(tm)));
-        let small = FontId::proportional(11.0);
-        let galley = line(
-            ui,
-            &[
-                (if ghost { "↻ " } else { "" }, fmt(small.clone(), fade(lk.time, alpha), false, false)),
-                (time.as_deref().unwrap_or(""), fmt(small, fade(lk.time, alpha), false, false)),
-                (&t.title, fmt(FontId::proportional(12.0), fade(lk.text, alpha), lk.strike, ghost)),
-            ],
-            r.width() - 20.0,
-        );
         if ui.is_rect_visible(r) {
-            let p = ui.painter();
+            let p = &ui.painter_at(r);
             if resp.hovered() && !dragging {
-                p.rect_filled(r, 4, ui.visuals().widgets.hovered.weak_bg_fill);
+                p.rect_filled(r, theme::radius(), ui.visuals().widgets.hovered.weak_bg_fill);
             }
             if lk.outline != Stroke::NONE && !ghost {
-                p.rect_stroke(r, 4, Stroke::new(1.0, fade(lk.outline.color, alpha * 0.8)), StrokeKind::Inside);
+                p.rect_stroke(r, theme::radius(), Stroke::new(1.0, fade(lk.outline.color, alpha * 0.8)), StrokeKind::Inside);
             }
             if let Some(ring) = ring.as_ref() {
                 paint_ring(p, ring_c, 4.5, fade(lk.bar, alpha), t.is_done(), ring.hovered(), pal);
             }
-            let pos = egui::pos2(r.left() + 16.0, r.center().y - galley.size().y * 0.5);
-            p.galley(pos, galley, lk.text);
+            if r.width() >= layout::TASK_LABEL_WIDTH {
+                let time = t.due_time.filter(|_| day.is_some() && r.width() >= 100.0).map(|tm| format!("{} ", widgets::friendly_time(tm)));
+                let small = FontId::proportional(11.0);
+                let galley = line(
+                    ui,
+                    &[
+                        (if ghost { "↻ " } else { "" }, fmt(small.clone(), fade(lk.time, alpha), false, false)),
+                        (time.as_deref().unwrap_or(""), fmt(small, fade(lk.time, alpha), false, false)),
+                        (&t.title, fmt(FontId::proportional(12.0), fade(lk.text, alpha), lk.strike, ghost)),
+                    ],
+                    r.width() - 26.0,
+                );
+                let pos = egui::pos2(r.left() + 20.0, r.center().y - galley.size().y * 0.5);
+                p.galley(pos, galley, lk.text);
+            } else if ghost {
+                p.text(r.center(), Align2::CENTER_CENTER, "↻", FontId::proportional(12.0), lk.time);
+            }
         }
         if dragging {
             let g = line(ui, &[(&t.title, fmt(FontId::proportional(12.0), ui.visuals().text_color(), false, false))], 220.0);
@@ -1255,21 +1254,26 @@ fn event_chip(ui: &mut egui::Ui, st: &mut AppState, e: &Entry, r: Rect, day: Nai
         let solid = ev.all_day || e.time.is_none();
         let alpha = if dragging { 0.35 } else if faded { 0.6 } else { 1.0 };
         let lk = event_look(ui, color, solid, alpha);
-        let time = e.time.map(|t| format!("{} ", widgets::friendly_time(t)));
-        let small = FontId::proportional(11.0);
-        let galley = line(
-            ui,
-            &[(time.as_deref().unwrap_or(""), fmt(small, lk.muted, false, false)), (&ev.title, fmt(FontId::proportional(12.0), lk.text, false, false))],
-            r.width() - 10.0,
-        );
         if ui.is_rect_visible(r) {
             let p = ui.painter();
             let fill = if resp.hovered() && !dragging { lk.fill.gamma_multiply(1.25) } else { lk.fill };
-            p.rect_filled(r, 4, fill);
-            if !solid {
-                p.rect_filled(Rect::from_min_size(r.min, egui::vec2(3.0, r.height())), CornerRadius { nw: 4, sw: 4, ne: 0, se: 0 }, lk.edge);
+            p.rect_filled(r, theme::radius(), fill);
+            if r.width() < 40.0 {
+                layout::event_initial(p, r, &ev.title, lk.text);
+            } else {
+                let time = e.time.filter(|_| r.width() >= 100.0).map(|t| format!("{} ", widgets::friendly_time(t)));
+                let pad = if solid { 6.0 } else { 9.0 };
+                let small = FontId::proportional(11.0);
+                let galley = line(
+                    ui,
+                    &[(time.as_deref().unwrap_or(""), fmt(small, lk.muted, false, false)), (&ev.title, fmt(FontId::proportional(12.0), lk.text, false, false))],
+                    r.width() - pad - 6.0,
+                );
+                if !solid {
+                    layout::accent_stripe(p, r, lk.edge);
+                }
+                p.galley(egui::pos2(r.left() + pad, r.center().y - galley.size().y * 0.5), galley, lk.text);
             }
-            p.galley(egui::pos2(r.left() + 6.0, r.center().y - galley.size().y * 0.5), galley, lk.text);
         }
         if dragging {
             let g = line(ui, &[(&ev.title, fmt(FontId::proportional(12.0), ui.visuals().text_color(), false, false))], 220.0);
@@ -1370,71 +1374,20 @@ fn month_grid(
             painter.rect_filled(r, 0, hover_fill);
         }
 
-        // Day number ("Dec 1" on the first of a month, accent pill for today).
-        let label = if date.day() == 1 { date.format("%b %-d").to_string() } else { date.day().to_string() };
-        let is_today = date == st.today;
-        let num_color = if is_today {
-            widgets::contrast_text(pal.accent)
-        } else if in_month {
-            text_color
-        } else {
-            pal.muted.gamma_multiply(0.7)
-        };
-        let font = if is_today || date.day() == 1 { theme::bold(12.5) } else { FontId::proportional(12.5) };
-        let num = painter.layout_no_wrap(label, font, num_color);
-        let num_pos = egui::pos2(r.left() + 7.0, r.top() + 4.0);
-        if is_today {
-            let pill = Rect::from_min_size(num_pos, num.size()).expand2(egui::vec2(5.0, 1.5));
-            painter.rect_filled(pill, 9, pal.accent);
-        }
-        let num_w = num.size().x;
-        painter.galley(num_pos, num, num_color);
-
-        // Chips.
         let day_entries = g.day(i);
-        let n = day_entries.len();
-        let chips_top = r.top() + 24.0;
-        let avail = r.bottom() - 3.0 - chips_top;
-        let slots = ((avail + CHIP_GAP) / (CHIP_H + CHIP_GAP)).floor().max(0.0) as usize;
-        let shown = if n <= slots { n } else { slots.saturating_sub(1) };
-        for (k, e) in day_entries.iter().take(shown).enumerate() {
-            let y = chips_top + k as f32 * (CHIP_H + CHIP_GAP);
-            let cr = Rect::from_min_size(egui::pos2(r.left() + 3.0, y), egui::vec2(r.width() - 6.0, CHIP_H));
+        let layout = MonthCell::new(ui, r, date, st.today, in_month, day_entries.len(), base.with(("more", i)), pal);
+        for (k, e) in day_entries.iter().take(layout.shown).enumerate() {
+            let cr = layout.row(k);
             if e.event.is_some() {
                 event_chip(ui, st, e, cr, date, !in_month, pal, acts);
             } else {
                 chip(ui, st, (e.idx, e.id, e.ghost), cr, Some(date), !in_month, pal, acts);
             }
         }
-        if n > shown {
-            let more = n - shown;
-            if slots > 0 {
-                let y = chips_top + shown as f32 * (CHIP_H + CHIP_GAP);
-                let mr = Rect::from_min_size(egui::pos2(r.left() + 3.0, y), egui::vec2(r.width() - 6.0, CHIP_H));
-                let resp = ui.interact(mr, base.with(("more", i)), Sense::click());
-                if resp.hovered() {
-                    painter.rect_filled(mr, theme::radius(), hover_fill);
-                }
-                let c = if resp.hovered() { text_color } else { pal.muted };
-                painter.text(
-                    egui::pos2(mr.left() + 6.0, mr.center().y),
-                    Align2::LEFT_CENTER,
-                    format!("+{more} more"),
-                    FontId::proportional(11.5),
-                    c,
-                );
-                let tip = if cs.planner { "Show everything on this day" } else { "Show all tasks of this day" };
-                if resp.on_hover_text(tip).clicked() {
-                    acts.select_day = Some(date);
-                    acts.show_panel = true;
-                }
-            } else {
-                // No room for chips: a count badge next to the day number.
-                let pos = egui::pos2(num_pos.x + num_w + 8.0, num_pos.y + 1.0);
-                painter.text(pos, Align2::LEFT_TOP, format!("+{more}"), FontId::proportional(11.0), pal.muted);
-            }
+        if layout.more_clicked {
+            acts.select_day = Some(date);
+            acts.show_panel = true;
         }
-
         if cell.double_clicked() {
             if cs.planner {
                 acts.new_event = Some(editor::NewAt::all_day(date, r.left_top() + egui::vec2(4.0, 24.0)));
@@ -1448,22 +1401,10 @@ fn month_grid(
 
     // Grid lines, then highlights on top.
     let grid = Rect::from_min_size(egui::pos2(rect.left(), rect.top() + HEADER_H), egui::vec2(rect.width(), cell_h * 6.0));
-    let line_stroke = Stroke::new(1.0, pal.border);
-    for c in 1..7 {
-        let x = grid.left() + c as f32 * cell_w;
-        painter.vline(x, grid.y_range(), line_stroke);
-    }
-    for r in 1..6 {
-        let y = grid.top() + r as f32 * cell_h;
-        painter.hline(grid.x_range(), y, line_stroke);
-    }
-    painter.rect_stroke(grid, 6, line_stroke, StrokeKind::Inside);
-    if let Some(r) = sel_rect {
-        painter.rect_stroke(r.shrink(0.5), 2, Stroke::new(1.5, pal.accent), StrokeKind::Inside);
-    }
+    layout::month_lines(&painter, grid, sel_rect, pal);
     if let Some(r) = drop_rect {
         painter.rect_filled(r, 2, pal.accent.gamma_multiply(0.18));
-        painter.rect_stroke(r.shrink(0.5), 2, Stroke::new(2.0, pal.accent), StrokeKind::Inside);
+        painter.rect_stroke(r.shrink(1.0), theme::radius(), Stroke::new(2.0, pal.accent), StrokeKind::Inside);
     }
     sel_rect
 }
@@ -1487,11 +1428,9 @@ fn day_panel(
         .fill(pal.card)
         .stroke(Stroke::new(1.0, pal.border))
         .corner_radius(theme::card_radius())
-        .inner_margin(egui::Margin::same(10));
+        .inner_margin(egui::Margin::same(theme::PANEL_PAD));
     frame.show(&mut child, |ui| {
-        // Inner margin (2×10) plus the 1px stroke on each side.
-        ui.set_min_size(rect.size() - egui::vec2(22.0, 22.0));
-        ui.set_max_width(rect.width() - 22.0);
+        ui.set_min_size(ui.available_size());
         ui.horizontal(|ui| {
             ui.label(RichText::new(day.format("%A").to_string()).font(theme::bold(16.0)));
             let rel = (day - st.today).num_days();
@@ -1664,7 +1603,6 @@ fn week_view(
     pal: &Palette,
     acts: &mut Acts,
 ) -> Option<Rect> {
-    const HDR: f32 = 48.0;
     const ADD_H: f32 = 22.0;
     let monday = st.settings.week_starts_monday;
     let names = weekday_names(monday);
@@ -1691,16 +1629,7 @@ fn week_view(
         } else if resp.hovered() {
             painter.rect_filled(hr, 0, hover_fill);
         }
-        let is_today = date == st.today;
-        let name_color = if is_today { pal.accent } else { pal.muted };
-        painter.text(egui::pos2(hr.center().x, hr.top() + 10.0), Align2::CENTER_CENTER, name.to_uppercase(), FontId::proportional(10.5), name_color);
-        let num_color = if is_today { widgets::contrast_text(pal.accent) } else { text_color };
-        let num = painter.layout_no_wrap(date.day().to_string(), theme::bold(17.0), num_color);
-        let c = egui::pos2(hr.center().x, hr.top() + 31.0);
-        if is_today {
-            painter.circle_filled(c, 13.0, pal.accent);
-        }
-        painter.galley(c - num.size() * 0.5, num, num_color);
+        layout::weekday(ui, hr, name, date, st.today, pal);
         let resp = resp.on_hover_text(date.format("%A, %B %-d, %Y").to_string());
         if resp.double_clicked() {
             acts.quick_add_at = Some((date, egui::pos2(hr.left() + 4.0, hr.bottom())));
@@ -1758,15 +1687,15 @@ fn week_view(
     });
 
     // Column separators across header and body.
-    let stroke = Stroke::new(1.0, pal.border);
+    let stroke = theme::divider(pal.border);
     for c in 1..7 {
         painter.vline(rect.left() + c as f32 * col_w, rect.y_range(), stroke);
     }
     painter.hline(rect.x_range(), rect.top() + HDR, stroke);
-    painter.rect_stroke(rect, theme::radius(), stroke, StrokeKind::Inside);
+    painter.rect_stroke(rect, theme::radius(), Stroke::new(1.0, pal.border), StrokeKind::Inside);
     if let Some(i) = drop_col {
         let r = Rect::from_min_size(egui::pos2(rect.left() + i as f32 * col_w, rect.top()), egui::vec2(col_w, rect.height()));
-        painter.rect_stroke(r.shrink(0.5), 2, Stroke::new(2.0, pal.accent), StrokeKind::Inside);
+        painter.rect_stroke(r.shrink(1.0), theme::radius(), Stroke::new(2.0, pal.accent), StrokeKind::Inside);
     }
     sel_rect
 }
@@ -1808,12 +1737,8 @@ fn card(ui: &mut egui::Ui, st: &mut AppState, e: &Entry, r: Rect, date: NaiveDat
             let hover = resp.hovered() && !dragging;
             let fill = if hover { pal.card_hover } else { pal.card };
             let outline = if lk.outline == Stroke::NONE || e.ghost { Stroke::new(1.0, pal.border) } else { lk.outline };
-            p.rect(r, 6, fade(fill, alpha), Stroke::new(outline.width, fade(outline.color, alpha)), StrokeKind::Inside);
-            p.rect_filled(
-                Rect::from_min_size(r.min, egui::vec2(3.0, r.height())),
-                CornerRadius { nw: 6, sw: 6, ne: 0, se: 0 },
-                fade(lk.bar, alpha),
-            );
+            p.rect(r, theme::radius(), fade(fill, alpha), Stroke::new(outline.width, fade(outline.color, alpha)), StrokeKind::Inside);
+            layout::accent_stripe(p, r, fade(lk.bar, alpha));
             // Completion circle.
             if !e.ghost {
                 let hovered = check.as_ref().is_some_and(|c| c.hovered());
@@ -1910,7 +1835,7 @@ fn unscheduled_tray(ui: &mut egui::Ui, st: &mut AppState, count: usize, scope: S
     });
     let h = out.header_response;
     if h.dnd_hover_payload::<DragTask>().is_some() {
-        ui.painter().rect_stroke(h.rect.expand(1.0), 4, Stroke::new(2.0, pal.accent), StrokeKind::Inside);
+        ui.painter().rect_stroke(h.rect.expand(1.0), theme::radius(), Stroke::new(2.0, pal.accent), StrokeKind::Inside);
     }
     if let Some(p) = released::<DragTask>(&h) {
         acts.drop = Some((p.0, None));

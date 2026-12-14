@@ -1,8 +1,7 @@
 //! Day and Week time grids of the Calendar section.
 //!
 //! Events are tinted blocks from their start to their end; tasks due at a
-//! time are slim rows with a completion ring and a line at the exact due
-//! time; all-day events (solid) and tasks without a time sit in the strip
+//! time are slim outlined rows with a completion ring; all-day events (solid) and tasks without a time sit in the strip
 //! above the hours. Overlapping items share their column side by side.
 //!
 //! * Drag on empty space to create an event for that span; double-click for
@@ -16,11 +15,12 @@
 
 use chrono::{Datelike, Duration, NaiveDate, NaiveDateTime, NaiveTime, Timelike};
 use eframe::egui::{
-    self, text::LayoutJob, text::TextWrapping, Align2, Color32, CornerRadius, CursorIcon, FontId, Id as EId, Rect, Sense,
+    self, text::LayoutJob, text::TextWrapping, Align2, Color32, CursorIcon, FontId, Id as EId, Rect, Sense,
     Stroke, StrokeKind, TextFormat, UiBuilder,
 };
 
 use super::editor::NewAt;
+use super::layout::{self, INSET, WEEK_HEADER as HDR};
 use super::{add_days, event_at, event_look, fade, is_weekend, task_at, weekday_names, Acts, CalState, DragEvent, Entry};
 use crate::events::{self, snap};
 use crate::model::Id;
@@ -29,14 +29,15 @@ use crate::theme::{self, Palette};
 use crate::views::{self, DragTask};
 use crate::widgets;
 
-const GUTTER: f32 = 52.0;
-const HDR: f32 = 46.0;
-const STRIP_ROW: f32 = 20.0;
+const GUTTER: f32 = 56.0;
+const STRIP_ROW: f32 = 22.0;
+const STRIP_GAP: f32 = 2.0;
+const STRIP_PAD: f32 = 6.0;
 const STRIP_MAX_ROWS: usize = 3;
 /// Minutes every move and new event snaps to.
 const SNAP_MIN: u32 = 15;
 /// Shortest drawn block (points), so a five-minute event stays clickable.
-const MIN_BLOCK_H: f32 = 18.0;
+const MIN_BLOCK_H: f32 = 24.0;
 /// Minutes a timed task takes up when laying out overlaps.
 const TASK_SPAN_MIN: i64 = 30;
 const SCROLL_ID: &str = "magnetite.timegrid.scroll";
@@ -76,7 +77,7 @@ struct Layout {
 
 fn gather(st: &AppState, start: NaiveDate, days: usize, hour_h: f32) -> Layout {
     // A short block is drawn at least MIN_BLOCK_H tall: lay it out that tall.
-    let min_len = ((MIN_BLOCK_H + 2.0) / hour_h.max(1.0) * 60.0).ceil() as i64;
+    let min_len = (MIN_BLOCK_H / hour_h.max(1.0) * 60.0).ceil() as i64;
     let mut segs = Vec::new();
     let mut strip: Vec<Vec<StripItem>> = vec![Vec::new(); days];
     let end = add_days(start, days as i64);
@@ -208,7 +209,7 @@ pub(super) fn show(ui: &mut egui::Ui, st: &mut AppState, cs: &CalState, rect: Re
     let col_w = ((rect.width() - GUTTER) / days as f32).max(24.0);
     let left = rect.left() + GUTTER;
     let text = ui.visuals().text_color();
-    let painter = ui.painter().clone();
+    let painter = ui.painter_at(rect);
 
     // ----- header -----
     let names = weekday_names(true);
@@ -216,19 +217,13 @@ pub(super) fn show(ui: &mut egui::Ui, st: &mut AppState, cs: &CalState, rect: Re
         let date = add_days(start, day as i64);
         let hr = Rect::from_min_size(egui::pos2(left + day as f32 * col_w, rect.top()), egui::vec2(col_w, HDR));
         let resp = ui.interact(hr, EId::new(("magnetite.tg.hdr", day)), Sense::click());
-        let is_today = date == st.today;
         if date == cs.selected && days > 1 {
-            painter.rect_filled(hr.shrink(1.0), 6, pal.accent.gamma_multiply(0.10));
+            painter.rect_filled(hr, 0, pal.accent.gamma_multiply(0.08));
         } else if resp.hovered() {
-            painter.rect_filled(hr.shrink(1.0), 6, ui.visuals().widgets.hovered.weak_bg_fill.gamma_multiply(0.5));
+            painter.rect_filled(hr, 0, ui.visuals().widgets.hovered.weak_bg_fill.gamma_multiply(0.5));
         }
         let name = names[date.weekday().num_days_from_monday() as usize];
-        painter.text(egui::pos2(hr.center().x, hr.top() + 10.0), Align2::CENTER_CENTER, name.to_uppercase(), FontId::proportional(10.5), if is_today { pal.accent } else { pal.muted });
-        let c = egui::pos2(hr.center().x, hr.top() + 30.0);
-        if is_today {
-            painter.circle_filled(c, 13.0, pal.accent);
-        }
-        painter.text(c, Align2::CENTER_CENTER, date.format("%-d").to_string(), theme::bold(17.0), if is_today { crate::widgets::contrast_text(pal.accent) } else { text });
+        layout::weekday(ui, hr, name, date, st.today, pal);
         let tip = if days > 1 { format!("{}. Double-click to show this day.", date.format("%A, %B %-d, %Y")) } else { date.format("%A, %B %-d, %Y").to_string() };
         let resp = resp.on_hover_text(tip);
         if resp.double_clicked() && days > 1 {
@@ -239,12 +234,14 @@ pub(super) fn show(ui: &mut egui::Ui, st: &mut AppState, cs: &CalState, rect: Re
     }
 
     // ----- all-day strip -----
-    // The Day view has room for more all-day rows (and nowhere else to go).
-    let max_rows = if days == 1 { 3 * STRIP_MAX_ROWS } else { STRIP_MAX_ROWS };
-    let rows = layout.strip.iter().map(Vec::len).max().unwrap_or(0).min(max_rows + 1);
-    let strip_h = 6.0 + rows.max(1) as f32 * (STRIP_ROW + 2.0);
+    // Week overflow opens the day. In Day view the all-day rows scroll independently.
+    let limit = if days == 1 { 3 * STRIP_MAX_ROWS } else { STRIP_MAX_ROWS };
+    let max_rows = strip_capacity(rect.height()).min(limit + 1);
+    let rows = layout.strip.iter().map(Vec::len).max().unwrap_or(0).clamp(1, max_rows);
+    let strip_h = 2.0 * STRIP_PAD + rows as f32 * (STRIP_ROW + STRIP_GAP) - STRIP_GAP;
     let strip = Rect::from_min_size(egui::pos2(rect.left(), rect.top() + HDR), egui::vec2(rect.width(), strip_h));
-    painter.text(egui::pos2(rect.left() + GUTTER - 8.0, strip.top() + 4.0 + STRIP_ROW / 2.0), Align2::RIGHT_CENTER, "all day", FontId::proportional(10.5), pal.muted);
+    let label = egui::pos2(left - 12.0, strip.top() + STRIP_PAD + STRIP_ROW / 2.0);
+    painter.text(label, Align2::RIGHT_CENTER, "All day", FontId::proportional(11.0), pal.muted);
     let mut strip_drop: Option<usize> = None;
     for (day, items) in layout.strip.iter().enumerate() {
         let date = add_days(start, day as i64);
@@ -258,36 +255,61 @@ pub(super) fn show(ui: &mut egui::Ui, st: &mut AppState, cs: &CalState, rect: Re
         } else if resp.clicked() {
             acts.select_day = Some(date);
         }
-        let shown = if items.len() > max_rows + 1 { max_rows } else { items.len() };
+        if date == cs.selected && days > 1 {
+            painter.rect_filled(cell, 0, pal.accent.gamma_multiply(0.05));
+        }
+        let inner = cell.shrink2(egui::vec2(INSET, STRIP_PAD));
+        let mut draw = |ui: &mut egui::Ui, item: &StripItem, r: Rect| match *item {
+            StripItem::Event(e) => super::event_chip(ui, st, &e, r, date, false, pal, acts),
+            StripItem::Task { idx, id } => super::chip(ui, st, (idx, id, false), r, Some(date), false, pal, acts),
+        };
+        if days == 1 && items.len() > max_rows {
+            let mut child = ui.new_child(UiBuilder::new().max_rect(inner).id_salt("magnetite.tg.all_day"));
+            child.shrink_clip_rect(inner);
+            child.spacing_mut().item_spacing.y = STRIP_GAP;
+            egui::ScrollArea::vertical().id_salt(date).min_scrolled_height(0.0).auto_shrink([false, false])
+                .show_rows(&mut child, STRIP_ROW, items.len(), |ui, range| {
+                    for i in range {
+                        let (r, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), STRIP_ROW), Sense::hover());
+                        draw(ui, &items[i], r);
+                    }
+                });
+            continue;
+        }
+        let shown = if items.len() > max_rows { max_rows - 1 } else { items.len() };
+        let row = |k: usize| {
+            let at = inner.min + egui::vec2(0.0, k as f32 * (STRIP_ROW + STRIP_GAP));
+            Rect::from_min_size(at, egui::vec2(inner.width(), STRIP_ROW))
+        };
         for (k, item) in items.iter().take(shown).enumerate() {
-            let r = Rect::from_min_size(egui::pos2(cell.left() + 2.0, cell.top() + 4.0 + k as f32 * (STRIP_ROW + 2.0)), egui::vec2(col_w - 4.0, STRIP_ROW));
-            match *item {
-                StripItem::Event(e) => super::event_chip(ui, st, &e, r, date, false, pal, acts),
-                StripItem::Task { idx, id } => super::chip(ui, st, (idx, id, false), r, Some(date), false, pal, acts),
-            }
+            draw(ui, item, row(k));
         }
         if items.len() > shown {
-            let r = Rect::from_min_size(egui::pos2(cell.left() + 2.0, cell.top() + 4.0 + shown as f32 * (STRIP_ROW + 2.0)), egui::vec2(col_w - 4.0, STRIP_ROW));
+            let r = row(shown);
             let more = ui.interact(r, EId::new(("magnetite.tg.more", day)), Sense::click());
             let c = if more.hovered() { text } else { pal.muted };
-            painter.text(egui::pos2(r.left() + 6.0, r.center().y), Align2::LEFT_CENTER, format!("+{} more", items.len() - shown), FontId::proportional(11.5), c);
+            layout::more_label(&painter, r, items.len() - shown, c);
             // The hidden items, by name; in a Week view a click shows the day.
-            let hidden: Vec<String> = items[shown..].iter().take(20).filter_map(|i| strip_title(st, i)).collect();
-            let more = more.on_hover_text(hidden.join("\n"));
-            if more.clicked() && days > 1 {
+            let more = more.on_hover_ui(|ui| {
+                for title in items[shown..].iter().take(20).filter_map(|i| strip_title(st, i)) {
+                    ui.label(title);
+                }
+            });
+            if more.clicked() {
                 acts.open_day = Some(date);
             }
         }
     }
 
     // ----- hours -----
-    let body = Rect::from_min_max(egui::pos2(rect.left(), strip.bottom()), rect.max);
-    let content_h = 24.0 * hour_h;
+    let body = Rect::from_min_max(egui::pos2(rect.left(), strip.bottom().min(rect.bottom())), rect.max);
+    let content_h = 24.0 * hour_h + MIN_BLOCK_H;
     let ctx = ui.ctx().clone();
     let scrolled = ctx.data(|d| d.get_temp::<(f32, u8)>(EId::new(SCROLLED_ID)));
     let want = (hour_h, st.settings.calendar_day_start);
     let mut child = ui.new_child(UiBuilder::new().max_rect(body).id_salt("magnetite.tg.body"));
-    let mut area = egui::ScrollArea::vertical().id_salt(SCROLL_ID).auto_shrink([false, false]);
+    child.shrink_clip_rect(body);
+    let mut area = egui::ScrollArea::vertical().id_salt(SCROLL_ID).min_scrolled_height(0.0).auto_shrink([false, false]);
     if scrolled != Some(want) {
         // A little above the hour, so its label shows in full.
         area = area.vertical_scroll_offset((f32::from(want.1) * hour_h - 12.0).max(0.0));
@@ -295,22 +317,29 @@ pub(super) fn show(ui: &mut egui::Ui, st: &mut AppState, cs: &CalState, rect: Re
     }
     area.show(&mut child, |ui| {
         let (content, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), content_h), Sense::hover());
-        let geo = Geo { start, days, left: content.left() + GUTTER, col_w: (content.width() - GUTTER) / days as f32, top: content.top(), hour_h };
+        let geo = Geo { start, days, left, col_w, top: content.top(), hour_h };
         grid(ui, st, cs, &geo, content, &layout, pal, acts);
     });
 
     // Frame and separators over everything.
-    let stroke = Stroke::new(1.0, pal.border);
-    for day in 0..=days {
-        let x = left + day as f32 * col_w;
-        painter.vline(x, (rect.top() + HDR)..=rect.bottom(), stroke);
+    let stroke = theme::divider(pal.border);
+    for day in 0..days {
+        painter.vline(left + day as f32 * col_w, rect.y_range(), stroke);
     }
+    painter.rect_stroke(rect, theme::radius(), Stroke::new(1.0, pal.border), StrokeKind::Inside);
     painter.hline(rect.x_range(), strip.top(), stroke);
     painter.hline(rect.x_range(), strip.bottom(), stroke);
     if let Some(day) = strip_drop {
         let r = Rect::from_min_size(egui::pos2(left + day as f32 * col_w, strip.top()), egui::vec2(col_w, strip_h));
-        painter.rect_stroke(r.shrink(1.0), 3, Stroke::new(2.0, pal.accent), StrokeKind::Inside);
+        painter.rect_stroke(r.shrink(1.0), theme::radius(), Stroke::new(2.0, pal.accent), StrokeKind::Inside);
     }
+}
+
+/// Leave space for scrolling the hours even in a short window. Overflow
+/// shares the last row instead of pushing the time grid off the screen.
+fn strip_capacity(height: f32) -> usize {
+    let room = height - HDR - 80.0 - 2.0 * STRIP_PAD + STRIP_GAP;
+    (room / (STRIP_ROW + STRIP_GAP)).floor().max(1.0) as usize
 }
 
 /// Title of an all-day strip item, for the "+N more" list.
@@ -343,8 +372,8 @@ fn strip_target(resp: &egui::Response, date: NaiveDate, st: &AppState, acts: &mu
 fn grid(ui: &mut egui::Ui, st: &mut AppState, cs: &CalState, geo: &Geo, content: Rect, layout: &Layout, pal: &Palette, acts: &mut Acts) {
     let painter = ui.painter().clone();
     let text = ui.visuals().text_color();
-    let line = Stroke::new(1.0, pal.border);
-    let faint = Stroke::new(1.0, pal.border.gamma_multiply(0.45));
+    let line = theme::divider(pal.border);
+    let faint = Stroke::new(1.0, pal.border.gamma_multiply(0.32));
     let weekend = text.gamma_multiply(0.025);
 
     // Background, hour lines and labels.
@@ -358,11 +387,14 @@ fn grid(ui: &mut egui::Ui, st: &mut AppState, cs: &CalState, geo: &Geo, content:
         }
     }
     for h in 0..24 {
+        if geo.y((h + 1) * 60) < ui.clip_rect().top() || geo.y(h * 60) > ui.clip_rect().bottom() + 8.0 {
+            continue;
+        }
         let y = geo.y(h * 60);
         if h > 0 {
             painter.hline(geo.left..=content.right(), y, line);
             let label = widgets::friendly_time(NaiveTime::from_hms_opt(h as u32, 0, 0).unwrap_or(NaiveTime::MIN));
-            painter.text(egui::pos2(geo.left - 8.0, y), Align2::RIGHT_CENTER, label, FontId::proportional(10.5), pal.muted);
+            painter.text(egui::pos2(geo.left - 12.0, y), Align2::RIGHT_CENTER, label, FontId::proportional(11.0), pal.muted);
         }
         if geo.hour_h >= 40.0 {
             painter.hline(geo.left..=content.right(), geo.y(h * 60 + 30), faint);
@@ -425,7 +457,7 @@ fn grid(ui: &mut egui::Ui, st: &mut AppState, cs: &CalState, geo: &Geo, content:
             let (a, b) = if to >= from { (from, to) } else { (to, from) };
             let b = b.max(a + Duration::minutes(i64::from(SNAP_MIN)));
             let r = span_rect(geo, day, a, b);
-            painter.rect(r.shrink2(egui::vec2(2.0, 0.5)), 5, pal.accent.gamma_multiply(0.30), Stroke::new(1.5, pal.accent), StrokeKind::Inside);
+            painter.rect(r.shrink2(egui::vec2(INSET, 1.0)), theme::radius(), pal.accent.gamma_multiply(0.30), Stroke::new(1.5, pal.accent), StrokeKind::Inside);
             painter.text(r.left_top() + egui::vec2(8.0, 4.0), Align2::LEFT_TOP, events::time_range(a, b, false), FontId::proportional(11.5), text);
             if !still {
                 ui.ctx().data_mut(|d| d.remove::<(usize, NaiveDateTime)>(create_id));
@@ -448,7 +480,7 @@ fn grid(ui: &mut egui::Ui, st: &mut AppState, cs: &CalState, geo: &Geo, content:
     if let Some((day, at, len)) = hover_drop {
         if len > 0 {
             let r = span_rect(geo, day, at, at + Duration::minutes(len));
-            painter.rect(r.shrink2(egui::vec2(2.0, 0.5)), 5, pal.accent.gamma_multiply(0.18), Stroke::new(1.5, pal.accent), StrokeKind::Inside);
+            painter.rect(r.shrink2(egui::vec2(INSET, 1.0)), theme::radius(), pal.accent.gamma_multiply(0.18), Stroke::new(1.5, pal.accent), StrokeKind::Inside);
             painter.text(r.left_top() + egui::vec2(8.0, 3.0), Align2::LEFT_TOP, widgets::friendly_time(at.time()), FontId::proportional(11.0), text);
         } else {
             let y = geo.y(i64::from(at.time().num_seconds_from_midnight() / 60));
@@ -478,11 +510,13 @@ fn span_rect(geo: &Geo, day: usize, a: NaiveDateTime, b: NaiveDateTime) -> Rect 
 
 fn seg_rect(geo: &Geo, seg: &Seg, min_h: f32) -> Rect {
     let col = geo.col_rect(seg.day, 0.0, 0.0);
-    let w = (geo.col_w - 6.0) / seg.cols as f32;
-    let x = col.left() + 2.0 + seg.col as f32 * w;
+    // Equal outer insets and gaps even when many events overlap.
+    let gap = INSET.min(geo.col_w / (seg.cols as f32 * 3.0));
+    let w = (geo.col_w - gap) / seg.cols as f32;
+    let x = col.left() + gap + seg.col as f32 * w;
     let y0 = geo.y(seg.top);
     let y1 = geo.y(seg.bottom).max(y0 + min_h);
-    Rect::from_min_max(egui::pos2(x, y0 + 0.5), egui::pos2(x + w - 1.0, y1 - 0.5))
+    Rect::from_min_max(egui::pos2(x, y0 + 1.0), egui::pos2(x + w - gap, y1 - 1.0))
 }
 
 fn event_block(ui: &mut egui::Ui, st: &mut AppState, geo: &Geo, seg: &Seg, (idx, id, at, read_only): (usize, Id, NaiveDateTime, bool), acts: &mut Acts) {
@@ -502,15 +536,21 @@ fn event_block(ui: &mut egui::Ui, st: &mut AppState, geo: &Geo, seg: &Seg, (idx,
         let lk = event_look(ui, color, false, alpha);
         let p = ui.painter();
         let fill = if resp.hovered() && !resp.dragged() { lk.fill.gamma_multiply(1.3) } else { lk.fill };
-        p.rect_filled(r, 5, fill);
-        p.rect_filled(Rect::from_min_size(r.min, egui::vec2(3.5, r.height())), CornerRadius { nw: 5, sw: 5, ne: 0, se: 0 }, lk.edge);
+        p.rect_filled(r, theme::radius(), fill);
+        if r.width() < 40.0 {
+            if ui.is_rect_visible(r) {
+                layout::event_initial(p, r, &ev.title, lk.text);
+            }
+        } else {
+            layout::accent_stripe(p, r, lk.edge);
+        }
         if selected {
-            p.rect_stroke(r, 5, Stroke::new(1.5, ui.visuals().strong_text_color()), StrokeKind::Inside);
+            p.rect_stroke(r, theme::radius(), Stroke::new(1.5, ui.visuals().strong_text_color()), StrokeKind::Inside);
         }
         // Title, then time and place as far as the block allows.
-        let inner = r.shrink2(egui::vec2(6.0, 3.0));
-        let inner = Rect::from_min_max(egui::pos2(inner.left() + 2.0, inner.top()), inner.max);
-        if inner.width() > 8.0 {
+        let inner = r.shrink2(egui::vec2(6.0, 4.0));
+        let inner = Rect::from_min_max(inner.min + egui::vec2(3.0, 0.0), inner.max);
+        if r.width() >= 40.0 && ui.is_rect_visible(r) {
             block_text(p, inner, r, &ev.title, at, ev.duration(), &ev.location, &lk);
         }
         if let Some(h) = handle.as_ref().filter(|h| h.dragged()) {
@@ -518,7 +558,7 @@ fn event_block(ui: &mut egui::Ui, st: &mut AppState, geo: &Geo, seg: &Seg, (idx,
                 let end = geo.time_at(seg.day, pos.y, 24 * 60).max(at + Duration::minutes(i64::from(SNAP_MIN)));
                 let pr = span_rect(geo, seg.day, at.max(add_days(geo.start, seg.day as i64).and_time(NaiveTime::MIN)), end);
                 let pr = Rect::from_min_max(egui::pos2(r.left(), pr.top()), egui::pos2(r.right(), pr.bottom()));
-                p.rect(pr, 5, color.gamma_multiply(0.25), Stroke::new(1.5, color), StrokeKind::Inside);
+                p.rect(pr, theme::radius(), color.gamma_multiply(0.25), Stroke::new(1.5, color), StrokeKind::Inside);
                 p.text(pr.left_bottom() + egui::vec2(6.0, -3.0), Align2::LEFT_BOTTOM, format!("ends {}", widgets::friendly_time(end.time())), FontId::proportional(11.0), lk.text);
             }
         }
@@ -554,7 +594,7 @@ fn event_block(ui: &mut egui::Ui, st: &mut AppState, geo: &Geo, seg: &Seg, (idx,
 /// that fit (a short block shows its title and start time side by side).
 #[allow(clippy::too_many_arguments)]
 fn block_text(p: &egui::Painter, inner: Rect, clip: Rect, title: &str, at: NaiveDateTime, len: Duration, place: &str, lk: &super::EventLook) {
-    const LINE: f32 = 14.0;
+    const LINE: f32 = 16.0;
     let lines = ((inner.height() + 2.0) / LINE).floor().max(1.0) as usize;
     let line = |text: &str, font: FontId, color: Color32, rows: usize| {
         let mut job = LayoutJob::single_section(text.to_owned(), TextFormat { font_id: font, color, ..Default::default() });
@@ -567,12 +607,13 @@ fn block_text(p: &egui::Painter, inner: Rect, clip: Rect, title: &str, at: Naive
         job.append(title, 0.0, TextFormat { font_id: theme::bold(12.0), color: lk.text, ..Default::default() });
         job.append(&format!("  {}", widgets::friendly_time(at.time())), 0.0, TextFormat { font_id: FontId::proportional(11.0), color: lk.muted, ..Default::default() });
         job.wrap = TextWrapping::truncate_at_width(inner.width());
-        p.galley(inner.min, p.layout_job(job), lk.text);
+        let g = p.layout_job(job);
+        p.galley(egui::pos2(inner.left(), inner.center().y - g.size().y * 0.5), g, lk.text);
         return;
     }
     // A long title may take a second line when the block is tall enough for
     // the time below it as well.
-    let title_rows = if lines >= 4 { 2 } else { 1 };
+    let title_rows = if lines >= 3 && inner.width() >= 60.0 { 2 } else { 1 };
     let g = line(title, theme::bold(12.0), lk.text, title_rows);
     let mut y = inner.top();
     let used = g.rows.len().max(1);
@@ -580,44 +621,59 @@ fn block_text(p: &egui::Painter, inner: Rect, clip: Rect, title: &str, at: Naive
     y += used as f32 * LINE;
     let mut left = lines.saturating_sub(used);
     if left > 0 {
-        let when = events::time_range(at, at + len, false);
-        p.galley(egui::pos2(inner.left(), y), line(&when, FontId::proportional(11.0), lk.muted, 1), lk.muted);
+        // A clipped end time can suggest a different duration. Show just the
+        // start when there isn't room for the complete range.
+        let time = |s: &str| line(s, FontId::proportional(11.0), lk.muted, 1);
+        let mut when = time(&events::time_range(at, at + len, false));
+        if when.elided {
+            when = time(&widgets::friendly_time(at.time()));
+        }
+        if !when.elided {
+            p.galley(egui::pos2(inner.left(), y), when, lk.muted);
+        }
         y += LINE;
         left -= 1;
     }
     if left > 0 && !place.is_empty() {
-        p.galley(egui::pos2(inner.left(), y), line(place, FontId::proportional(11.0), lk.muted, 1), lk.muted);
+        let location = line(place, FontId::proportional(11.0), lk.muted, 1);
+        if !location.elided || inner.width() >= 60.0 {
+            p.galley(egui::pos2(inner.left(), y), location, lk.muted);
+        }
     }
 }
 
 fn task_marker(ui: &mut egui::Ui, st: &mut AppState, geo: &Geo, seg: &Seg, (idx, id, done): (usize, Id, bool), pal: &Palette, acts: &mut Acts) {
-    let full = seg_rect(geo, seg, 20.0);
-    let r = Rect::from_min_size(full.min, egui::vec2(full.width(), 20.0));
+    let full = seg_rect(geo, seg, MIN_BLOCK_H);
+    let r = Rect::from_min_size(full.min, egui::vec2(full.width(), MIN_BLOCK_H - 2.0));
     let eid = EId::new(("magnetite.tg.task", id));
     let resp = ui.interact(r, eid, Sense::click_and_drag());
-    let ring_c = egui::pos2(r.left() + 9.0, r.top() + 10.0);
-    let ring = ui.interact(Rect::from_center_size(ring_c, egui::vec2(16.0, 16.0)), eid.with("ring"), Sense::click());
+    let ring_c = layout::ring_center(r);
+    let ring = ui.interact(Rect::from_center_size(ring_c, egui::vec2(16.0, 16.0)).intersect(r), eid.with("ring"), Sense::click());
     {
         let Some(t) = task_at(st, idx, id) else { return };
         let list = widgets::list_color(&st.store, t.list);
         let overdue = t.is_overdue(st.now);
         let alpha = if resp.dragged() { 0.4 } else { 1.0 };
-        let p = ui.painter();
+        let p = &ui.painter_at(r);
         let bg = ui.visuals().panel_fill;
         // Opaque, so a task in front of an event stays readable.
-        p.rect_filled(r, 4, fade(if resp.hovered() { ui.visuals().widgets.hovered.weak_bg_fill } else { bg }, alpha));
-        p.rect_stroke(r, 4, Stroke::new(1.0, fade(list.gamma_multiply(0.7), alpha)), StrokeKind::Inside);
-        p.hline(r.x_range(), r.top() + 0.5, Stroke::new(2.0, fade(if overdue { pal.danger } else { list }, alpha)));
+        p.rect_filled(r, theme::radius(), fade(if resp.hovered() { ui.visuals().widgets.hovered.weak_bg_fill } else { bg }, alpha));
+        let outline = if overdue { pal.danger } else { list };
+        p.rect_stroke(r, theme::radius(), Stroke::new(1.0, fade(outline.gamma_multiply(0.8), alpha)), StrokeKind::Inside);
         super::paint_ring(p, ring_c, 5.0, fade(list, alpha), done, ring.hovered(), pal);
-        let color = if done { pal.muted } else if overdue { pal.danger } else { ui.visuals().text_color() };
-        let time = t.due_time.map(widgets::friendly_time).unwrap_or_default();
-        let mut job = LayoutJob::default();
-        job.append(&format!("{time} "), 0.0, TextFormat { font_id: FontId::proportional(11.0), color: fade(pal.muted, alpha), ..Default::default() });
-        let strike = if done { Stroke::new(1.0, color) } else { Stroke::NONE };
-        job.append(&t.title, 0.0, TextFormat { font_id: FontId::proportional(12.0), color: fade(color, alpha), strikethrough: strike, ..Default::default() });
-        job.wrap = TextWrapping::truncate_at_width((r.width() - 22.0).max(1.0));
-        let galley = p.layout_job(job);
-        p.galley(egui::pos2(r.left() + 18.0, r.center().y - galley.size().y / 2.0), galley, color);
+        if r.width() >= layout::TASK_LABEL_WIDTH && ui.is_rect_visible(r) {
+            let color = if done { pal.muted } else if overdue { pal.danger } else { ui.visuals().text_color() };
+            let time = t.due_time.filter(|_| r.width() >= 96.0).map(widgets::friendly_time);
+            let mut job = LayoutJob::default();
+            if let Some(time) = time {
+                job.append(&format!("{time}  "), 0.0, TextFormat::simple(FontId::proportional(11.0), fade(pal.muted, alpha)));
+            }
+            let strike = if done { Stroke::new(1.0, color) } else { Stroke::NONE };
+            job.append(&t.title, 0.0, TextFormat { font_id: FontId::proportional(12.0), color: fade(color, alpha), strikethrough: strike, ..Default::default() });
+            job.wrap = TextWrapping::truncate_at_width(r.width() - 26.0);
+            let galley = p.layout_job(job);
+            p.galley(egui::pos2(r.left() + 20.0, r.center().y - galley.size().y / 2.0), galley, color);
+        }
     }
     if ring.on_hover_text(if done { "Mark not done" } else { "Complete" }).clicked() {
         acts.toggle_done = Some(id);
@@ -636,6 +692,30 @@ mod tests {
 
     fn seg(top: i64, bottom: i64) -> Seg {
         Seg { kind: Kind::Task { idx: 0, id: 0, done: false }, day: 0, top, bottom, ends_here: true, col: 0, cols: 1 }
+    }
+
+    #[test]
+    fn timed_blocks_have_matching_gutters_even_when_they_overlap() {
+        let start = NaiveDate::from_ymd_opt(2026, 12, 14).unwrap();
+        for col_w in [37.5, 120.0, 305.0] {
+            let geo = Geo { start, days: 7, left: GUTTER, top: 10.0, hour_h: 48.0, col_w };
+            for cols in [1, 2, 3, 12] {
+                let mut prev = geo.left;
+                let mut gap = 0.0;
+                for col in 0..cols {
+                    let r = seg_rect(&geo, &Seg { cols, col, ..seg(540, 545) }, MIN_BLOCK_H);
+                    assert!(r.is_positive());
+                    assert_eq!(r.height(), MIN_BLOCK_H - 2.0);
+                    if col == 0 {
+                        gap = r.left() - prev;
+                        assert!(gap > 0.0);
+                    }
+                    assert!((r.left() - prev - gap).abs() < 0.001);
+                    prev = r.right();
+                }
+                assert!((geo.left + col_w - prev - gap).abs() < 0.001);
+            }
+        }
     }
 
     #[test]
