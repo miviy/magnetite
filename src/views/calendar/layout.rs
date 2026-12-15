@@ -106,18 +106,22 @@ impl MonthCell {
         let shown = if n <= slots { n } else { slots.saturating_sub(1) };
         let mut cell = Self { rect, top, shown, more_clicked: false };
         if n > shown {
-            if slots == 0 {
-                let count = Rect::from_min_max(pos2(badge.right(), badge.top()), pos2(rect.right() - INSET, badge.bottom()));
-                more_label(&p, count, n - shown, pal.muted);
+            let label = if slots == 0 {
+                let right = rect.right() - INSET;
+                let left = badge.right().min(right - 4.0);
+                Rect::from_min_max(pos2(left, badge.top()), pos2(right, badge.bottom()))
             } else {
-                let row = cell.row(shown);
-                let resp = ui.interact(row, id, Sense::click());
-                if resp.hovered() {
-                    p.rect_filled(row, theme::radius(), ui.visuals().widgets.hovered.weak_bg_fill);
-                }
-                more_label(&p, row, n - shown, if resp.hovered() { text } else { pal.muted });
-                cell.more_clicked = resp.on_hover_text("Show everything on this day").clicked();
+                cell.row(shown)
+            };
+            // Keep the click target usable even when the count shrinks to a dot.
+            let mut hit = label;
+            hit.min.x = hit.left().min(hit.right() - 18.0).max(rect.left());
+            let resp = ui.interact(hit, id, Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand);
+            if resp.hovered() {
+                p.rect_filled(label, theme::radius(), ui.visuals().widgets.hovered.weak_bg_fill);
             }
+            more_label(&p, label, n - shown, if resp.hovered() { text } else { pal.muted });
+            cell.more_clicked = resp.on_hover_text("Show everything on this day").clicked();
         }
         cell
     }
@@ -148,7 +152,7 @@ mod tests {
         ctx.set_fonts(theme::builtin_fonts());
         let _ = ctx.run_ui(egui::RawInput::default(), |ui| {
             let pal = theme::palette(ui, &Default::default());
-            for (height, n, shown) in [(28, 1, 0), (54, 1, 1), (75, 2, 0), (76, 2, 2), (76, 30, 1), (98, 4, 2)] {
+            for (height, n, shown) in [(28, 1, 0), (50, 3, 0), (54, 1, 1), (75, 2, 0), (76, 2, 2), (76, 30, 1), (98, 4, 2)] {
                 let r = Rect::from_min_size(pos2(20.0, 50.0), vec2(90.0, height as f32));
                 let id = egui::Id::new((height, n));
                 let cell = MonthCell::new(ui, r, date, date, true, n, id, &pal);
