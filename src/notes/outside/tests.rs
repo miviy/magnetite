@@ -81,6 +81,76 @@ fn superuser() -> bool {
 }
 
 #[test]
+fn new_documents_start_empty_and_save_only_in_the_chosen_folder() {
+    let base = tmp("new");
+    let data = base.join("Magnetite");
+    let notes = data.join("Notes database");
+    let dir = base.join("Other folder");
+    fs::create_dir_all(&notes).unwrap();
+    fs::create_dir(&dir).unwrap();
+    for name in ["Draft.MD", "Text.txt", "Math.tex", "Code.py", "README"] {
+        let path = dir.join(name);
+        let mut doc = OutsideDoc::create(&path, &data, &notes).unwrap();
+        assert_eq!(doc.path, path);
+        assert_eq!(doc.note.format(), Format::of(name).unwrap_or(Format::Text));
+        assert_eq!(doc.locked, None);
+        assert_eq!(doc.save().unwrap(), Saved::Nothing);
+        assert_eq!(fs::read(&path).unwrap(), b"");
+        edit(&mut doc, "First line\r\nSecond line\r\n");
+        assert_eq!(doc.save().unwrap(), Saved::Written);
+        assert_eq!(open(&path).note.text, doc.note.text);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(fs::metadata(&path).unwrap().permissions().mode() & 0o077, 0);
+        }
+    }
+    assert_eq!(names(&dir), ["Code.py", "Draft.MD", "Math.tex", "README", "Text.txt"]);
+    assert!(names(&notes).is_empty());
+}
+
+#[test]
+fn new_files_never_replace_an_entry_or_create_folders_or_managed_files() {
+    let base = tmp("new-refusals");
+    let data = base.join("Magnetite");
+    let notes = data.join("Notes database");
+    fs::create_dir_all(notes.join(".history")).unwrap();
+    let taken = base.join("Taken.md");
+    fs::write(&taken, "original").unwrap();
+    for path in [taken.clone(), base.join("Missing/New.md"), data.join("New.md"),
+                 notes.join("New.md"), notes.join(".history/New.md"), PathBuf::from("relative.md")] {
+        assert!(OutsideDoc::create(&path, &data, &notes).is_err());
+    }
+    assert_eq!(fs::read_to_string(taken).unwrap(), "original");
+    assert_eq!(names(&base), ["Magnetite", "Taken.md"]);
+    assert_eq!(names(&data), ["Notes database"]);
+    assert_eq!(names(&notes), [".history"]);
+    assert!(names(&notes.join(".history")).is_empty());
+}
+
+#[cfg(unix)]
+#[test]
+fn new_files_refuse_dangling_links_and_aliases_into_managed_folders() {
+    use std::os::unix::fs::symlink;
+    let base = tmp("new-links");
+    let data = base.join("Magnetite");
+    let notes = data.join("Notes database");
+    let real = base.join("Notebook");
+    fs::create_dir(&data).unwrap();
+    fs::create_dir(&real).unwrap();
+    symlink(&real, &notes).unwrap();
+    symlink(&data, base.join("Alias")).unwrap();
+    symlink(base.join("Missing.md"), base.join("Link.md")).unwrap();
+    for name in ["Notebook/New.md", "Alias/New.md", "Link.md"] {
+        assert!(OutsideDoc::create(&base.join(name), &data, &notes).is_err());
+    }
+    assert!(base.join("Link.md").is_symlink());
+    assert!(!base.join("Missing.md").exists());
+    assert!(names(&real).is_empty());
+    assert_eq!(names(&data), ["Notes database"]);
+}
+
+#[test]
 fn files_in_the_notes_database_open_as_notes_and_magnetite_files_are_refused() {
     let base = tmp("place");
     let data = base.join("Magnetite");

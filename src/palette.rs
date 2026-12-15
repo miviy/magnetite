@@ -382,6 +382,7 @@ enum Cmd {
     View(ViewMode),
     NewTask,
     NewNote,
+    NewFile,
     OpenFile,
     NewList,
     NewFolder,
@@ -707,6 +708,7 @@ fn commands(st: &AppState) -> Vec<CmdInfo> {
     let none = String::new;
     push(Cmd::NewTask, "New task".into(), "add create todo item quick", "+", none(), keys(Shortcut::NewTask));
     push(Cmd::NewNote, "New note".into(), "add create markdown write page document", "\u{1f4dd}", none(), keys(Shortcut::NewNote));
+    push(Cmd::NewFile, "New file anywhere…".into(), "create document save folder outside desktop txt md tex", "+", none(), none());
     push(Cmd::OpenFile, "Open file\u{2026}".into(), "document load folder outside edit anywhere txt md tex", "\u{1f4c2}", none(), keys(Shortcut::OpenFile));
     for s in Smart::ALL {
         let kw = match s {
@@ -809,7 +811,7 @@ fn cmd_available(st: &AppState, c: Cmd) -> bool {
     let notes = st.settings.notes_section;
     match c {
         Cmd::Go(_) | Cmd::View(_) | Cmd::NewTask | Cmd::NewList | Cmd::NewFolder | Cmd::ToggleCompleted | Cmd::Sort(_) | Cmd::GoTasks => tasks,
-        Cmd::NewNote | Cmd::OpenFile | Cmd::GoNotes | Cmd::Graph | Cmd::ReloadNotes | Cmd::NoteHistory | Cmd::PrintNote => notes,
+        Cmd::NewNote | Cmd::NewFile | Cmd::OpenFile | Cmd::GoNotes | Cmd::Graph | Cmd::ReloadNotes | Cmd::NoteHistory | Cmd::PrintNote => notes,
         Cmd::GoCalendar | Cmd::NewEvent | Cmd::ImportCalendar | Cmd::SubscribeCalendar | Cmd::ExportCalendar => st.settings.calendar_section,
         _ => true,
     }
@@ -1336,9 +1338,10 @@ fn run_command(st: &mut AppState, c: Cmd) {
             st.section = Section::Notes;
             st.notes_ui.request_new = Some(crate::notes::ui::NewItem::Note(None));
         }
-        Cmd::OpenFile => {
+        Cmd::NewFile | Cmd::OpenFile => {
+            use crate::notes::ui::FileDialog;
             st.section = Section::Notes;
-            st.notes_ui.request_open_file = true;
+            st.notes_ui.request_file = Some(if c == Cmd::NewFile { FileDialog::New } else { FileDialog::Open });
         }
         Cmd::NewList => {
             st.name_dialog = Some((NameDialog::NewList { folder: context_folder(st) }, String::new()));

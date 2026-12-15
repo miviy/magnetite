@@ -1,9 +1,8 @@
 //! Documents opened from folders outside the Magnetite folder ("editor
 //! mode").
 //!
-//! Everything Magnetite makes lives in the Magnetite folder: a new note
-//! always goes to the Notes database. A document from anywhere else can
-//! still be opened and edited, and then Magnetite writes that file and
+//! A new note always goes to the Notes database. A document in another
+//! folder can be created or opened there. Magnetite writes that file and
 //! nothing else: no version history, conflict copy or picture folder beside
 //! it, and never a folder (a folder that is gone, such as a drive that was
 //! removed, stays gone). When another app changes the file while it has
@@ -406,6 +405,58 @@ pub struct Aside {
 }
 
 impl OutsideDoc {
+    /// Create an empty file in an existing folder outside Magnetite. Resolve
+    /// only the folder before creation: even a dangling link owns its name.
+    pub fn create(path: &Path, data_root: &Path, notes_root: &Path) -> Result<Self, String> {
+        let invalid = "Choose a folder and a name for the new file.";
+        let name = path.file_name().ok_or(invalid)?;
+        let parent = path.parent().ok_or(invalid)?;
+        // Reject a trailing separator or "/." instead of losing it in file_name.
+        if !path.is_absolute() || parent.join(name).as_os_str() != path.as_os_str() {
+            return Err(invalid.into());
+        }
+        // A colon in a Windows file name addresses a stream of another file.
+        #[cfg(windows)]
+        if name.to_string_lossy().contains(':') {
+            return Err(invalid.into());
+        }
+        let dir = fs::canonicalize(parent)
+            .map_err(|e| format!("Could not open the folder for the new file: {e}"))?;
+        for root in [data_root, notes_root] {
+            let root = fs::canonicalize(root).map_err(|e| format!("Could not check the Magnetite folder: {e}"))?;
+            if dir.starts_with(root) {
+                return Err("Choose a folder outside Magnetite, or use New note to write in the Notes database.".into());
+            }
+        }
+        let path = dir.join(name);
+        let mut options = OpenOptions::new();
+        options.read(true).write(true).create_new(true);
+        #[cfg(unix)]
+        std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+        let file = options.open(&path).map_err(|e| {
+            let name = file_name(&path);
+            if e.kind() == io::ErrorKind::AlreadyExists {
+                format!("“{name}” already exists. Choose another name or use Open file to edit it.")
+            } else {
+                format!("Could not create “{name}”: {e}")
+            }
+        })?;
+        // Use the handle we created, never read a replacement at this path.
+        // Resolve the spelling on disk (macOS may normalize the name).
+        let changed = "The new file or its folder changed during creation. Check the folder and use Open file.";
+        let meta = Version::of_file(&file).map_err(|_| changed)?;
+        let real = fs::canonicalize(&path).map_err(|_| changed)?;
+        let same_path = real == path;
+        #[cfg(target_os = "macos")]
+        let same_path = same_path || (real.parent() == Some(&dir) && real.file_name().and_then(|n| n.to_str())
+            .zip(name.to_str()).is_some_and(|(a, b)| super::same_spelling(a, b)));
+        if !same_path || !meta.is_file() || meta.len() != 0 {
+            return Err(changed.into());
+        }
+        Version::of_path(&real).and_then(|now| unchanged_since(&now, &meta)).map_err(|_| changed)?;
+        Ok(Self::from_text(real, meta, String::new(), true))
+    }
+
     /// Open the file at `path` (resolved by [`place`]). Files too large to
     /// edit and files that aren't text are refused, with a message.
     pub fn open(path: PathBuf) -> Result<Self, String> {
@@ -419,6 +470,11 @@ impl OutsideDoc {
             return Err(format!("\u{201c}{name}\u{201d} {reason}."));
         }
         let (text, utf8) = decode(bytes);
+        Ok(Self::from_text(path, meta, text, utf8))
+    }
+
+    fn from_text(path: PathBuf, meta: Version, text: String, utf8: bool) -> Self {
+        let name = file_name(&path);
         let rel = if Format::of(&name).is_some() { name.clone() } else { format!("{name}.txt") };
         let locked = lock_for(&path, &meta, utf8);
         let dir = path.parent().map(Path::to_path_buf).unwrap_or_default();
@@ -426,7 +482,7 @@ impl OutsideDoc {
         let own_access = has_access_list(&path);
         let folder = shown_folder(&path, home().as_deref());
         let pristine = locked.is_some().then(|| text.clone());
-        Ok(Self {
+        Self {
             note: OpenNote { rel, saved_hash: hash_str(&text), text, last_edit: None, disk_mtime: meta.modified().ok(), checkpoint: None },
             path,
             dir,
@@ -445,7 +501,7 @@ impl OutsideDoc {
             stamp: Some(stamp(&meta)),
             permissions: Some(meta.permissions()),
             own_access,
-        })
+        }
     }
 
     /// Whether there is something to save: edits, or a save that stopped
