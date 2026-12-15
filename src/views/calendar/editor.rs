@@ -728,11 +728,11 @@ fn read_only_view(ui: &mut egui::Ui, st: &mut AppState, e: &Event, at: Option<Na
 
 /// A time button that opens a list in 15-minute steps (and takes typing).
 /// `from` adds each choice's length from that time ("10:15am  1h 15m").
-pub fn time_select(ui: &mut egui::Ui, salt: &str, value: &mut NaiveTime, from: Option<NaiveTime>) -> bool {
+pub fn time_select(ui: &mut egui::Ui, id_salt: &str, value: &mut NaiveTime, from: Option<NaiveTime>) -> bool {
     let mut changed = false;
-    let id = ui.make_persistent_id(salt);
+    let id = ui.make_persistent_id(id_salt);
     let opened = ui.data(|d| d.get_temp::<bool>(id.with("open")).is_some());
-    let inner = egui::ComboBox::from_id_salt(salt)
+    let inner = egui::ComboBox::from_id_salt(id_salt)
         .selected_text(widgets::friendly_time(*value))
         .width(84.0)
         .height(260.0)

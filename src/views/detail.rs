@@ -1179,9 +1179,9 @@ fn task_actions(ui: &mut egui::Ui, ds: &mut DetailState, env: &Env, action: &mut
 }
 
 /// Two-field HH:MM editor; returns true when changed.
-fn hm_editor(ui: &mut egui::Ui, salt: &str, time: &mut NaiveTime) -> bool {
+fn hm_editor(ui: &mut egui::Ui, id_salt: &str, time: &mut NaiveTime) -> bool {
     let mut changed = false;
-    ui.push_id(salt, |ui| {
+    ui.push_id(id_salt, |ui| {
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 2.0;
             let mut h = time.hour();
