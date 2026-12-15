@@ -569,14 +569,14 @@ pub(super) fn section_off(ui: &mut Ui, name: &str, on: &mut bool) {
 /// themselves. Returns the change made.
 pub(super) fn order_list<T: crate::customize::LayoutItem>(
     ui: &mut Ui,
-    salt: &str,
+    id_salt: &str,
     rows: &[(T, bool)],
     movable: usize,
     name_of: impl Fn(T) -> &'static str,
     paint: impl Fn(&Ui, egui::Pos2, T, Color32),
 ) -> Option<ListEdit> {
     let mut edit = None;
-    ui.push_id(salt, |ui| {
+    ui.push_id(id_salt, |ui| {
         ui.spacing_mut().item_spacing.y = 0.0;
         let width = ui.available_width();
         for (i, (item, shown)) in rows.iter().enumerate() {
