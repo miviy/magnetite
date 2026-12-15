@@ -9,8 +9,10 @@ the user explicitly opts into sharing it.
 - Keep names, locations, IP addresses, personal paths and other identifying
   metadata out of files, commits, logs, screenshots and GitHub posts. Use fictional
   examples. If personal information is necessary, get the user's permission privately first.
-- Use a pseudonym, GitHub noreply email and UTC dates for author and committer.
-  Commit locally. Follow the [Git privacy guide](docs/DEV_NOTES.md#keeping-commit-metadata-anonymous).
+- Commit as a GitHub login with its noreply email (never a real name or personal
+  email) and in UTC. Commit locally. Before pushing, run
+  `scripts/check-commit-privacy.sh origin/main..HEAD`. Follow the
+  [Git privacy guide](docs/DEV_NOTES.md#keeping-commit-metadata-anonymous).
 
 ## Verify changes
 

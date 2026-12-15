@@ -5,8 +5,8 @@
 # merging account's last known time zone, taken from its browser on github.com;
 # a Time-Zone header on the API call didn't change that. A rebase merge keeps
 # each commit's own author date and records GitHub as committer. So this script
-# checks that every commit on the pull request is dated in UTC, rebase-merges,
-# and checks what landed. Squash a branch into one commit first to land one
+# checks that every commit on the pull request is dated in UTC and names only
+# GitHub logins with noreply emails, rebase-merges, and checks what landed. Squash a branch into one commit first to land one
 # commit. See "Keeping commit metadata anonymous" in docs/DEV_NOTES.md.
 #
 # Usage: scripts/merge-pr.sh <pull request number> [reviewed commit SHA]
@@ -60,6 +60,11 @@ not_utc() {
 
 git fetch --quiet "https://github.com/$repo.git" "$head"
 # shellcheck disable=SC2086 # one SHA per line
+if ! scripts/check-commit-privacy.sh --no-walk $commits; then
+  echo "not merging #$pr: a commit names someone (see docs/DEV_NOTES.md)" >&2
+  exit 1
+fi
+# shellcheck disable=SC2086 # one SHA per line
 bad="$(not_utc $commits)"
 if [[ -n "$bad" ]]; then
   echo "not merging #$pr: these commits aren't dated in UTC (see docs/DEV_NOTES.md):" >&2
@@ -84,6 +89,10 @@ if ! git fetch --quiet "https://github.com/$repo.git" "$tip"; then
 fi
 # shellcheck disable=SC2046 # one SHA per line
 bad="$(not_utc $(git rev-list "$base_tip..$tip"))"
+if ! scripts/check-commit-privacy.sh "$base_tip..$tip"; then
+  echo "warning: #$pr merged up to $tip, but a commit on $base names someone" >&2
+  exit 1
+fi
 if [[ -n "$bad" ]]; then
   echo "warning: #$pr merged up to $tip, but these commits aren't dated in UTC:" >&2
   echo "$bad" >&2
