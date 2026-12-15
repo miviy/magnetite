@@ -404,6 +404,50 @@ pub struct Aside {
     failed: Option<String>,
 }
 
+/// A folder on the resolved path could be replaced with a symlink between
+/// the location check and creation. Walk from the root using directory
+/// handles, refusing links at every step. O_PATH needs no directory listing.
+#[cfg(target_os = "linux")]
+fn create_empty(path: &Path) -> io::Result<File> {
+    use std::os::fd::{AsRawFd, FromRawFd};
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::fs::OpenOptionsExt;
+
+    let folder = libc::O_PATH | libc::O_DIRECTORY;
+    let mut dir = OpenOptions::new().read(true).custom_flags(folder).open("/")?;
+    let mut parts = path.strip_prefix("/").map_err(io::Error::other)?.components().peekable();
+    while let Some(part) = parts.next() {
+        let Component::Normal(name) = part else { break };
+        let name = std::ffi::CString::new(name.as_bytes())?;
+        let last = parts.peek().is_none();
+        let flags = if last { libc::O_CREAT | libc::O_EXCL | libc::O_RDWR } else { folder };
+        // SAFETY: dir is live, name is a single NUL-terminated component,
+        // and the mode argument is supplied for O_CREAT.
+        let fd = unsafe { libc::openat(dir.as_raw_fd(), name.as_ptr(), flags | libc::O_CLOEXEC | libc::O_NOFOLLOW, 0o600u32) };
+        if fd < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: openat returned a fresh descriptor owned by this call.
+        let file = unsafe { File::from_raw_fd(fd) };
+        if last {
+            return Ok(file);
+        }
+        dir = file;
+    }
+    Err(io::ErrorKind::InvalidInput.into())
+}
+
+#[cfg(not(target_os = "linux"))]
+fn create_empty(path: &Path) -> io::Result<File> {
+    let mut options = OpenOptions::new();
+    options.read(true).write(true).create_new(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    #[cfg(target_os = "macos")]
+    std::os::unix::fs::OpenOptionsExt::custom_flags(&mut options, libc::O_NOFOLLOW_ANY);
+    options.open(path)
+}
+
 impl OutsideDoc {
     /// Create an empty file in an existing folder outside Magnetite. Resolve
     /// only the folder before creation: even a dangling link owns its name.
@@ -429,11 +473,7 @@ impl OutsideDoc {
             }
         }
         let path = dir.join(name);
-        let mut options = OpenOptions::new();
-        options.read(true).write(true).create_new(true);
-        #[cfg(unix)]
-        std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
-        let file = options.open(&path).map_err(|e| {
+        let file = create_empty(&path).map_err(|e| {
             let name = file_name(&path);
             if e.kind() == io::ErrorKind::AlreadyExists {
                 format!("“{name}” already exists. Choose another name or use Open file to edit it.")

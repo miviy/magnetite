@@ -150,6 +150,21 @@ fn new_files_refuse_dangling_links_and_aliases_into_managed_folders() {
     assert_eq!(names(&data), ["Notes database"]);
 }
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn creation_refuses_a_link_inserted_after_resolving_the_folder() {
+    let base = tmp("new-swapped-folder");
+    let folder = base.join("Chosen");
+    let other = base.join("Other");
+    fs::create_dir_all(folder.join("Sub")).unwrap();
+    fs::create_dir_all(other.join("Sub")).unwrap();
+    let path = fs::canonicalize(folder.join("Sub")).unwrap().join("Draft.md");
+    fs::rename(&folder, base.join("Moved")).unwrap();
+    std::os::unix::fs::symlink(&other, &folder).unwrap();
+    assert!(create_empty(&path).is_err());
+    assert!(names(&other.join("Sub")).is_empty());
+}
+
 #[test]
 fn files_in_the_notes_database_open_as_notes_and_magnetite_files_are_refused() {
     let base = tmp("place");
