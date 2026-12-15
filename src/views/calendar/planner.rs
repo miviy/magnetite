@@ -231,12 +231,7 @@ pub fn central(ui: &mut egui::Ui, st: &mut AppState) {
         CalMode::Day | CalMode::Week => super::timegrid::show(ui, st, &cs, avail, start, days, &pal, &mut acts),
         CalMode::Month => {
             let g = gather(st, start, days, Scope::Planner);
-            let (grid, panel) = super::split_month_area(avail, cs.show_day_panel);
-            super::month_grid(ui, st, &cs, grid, start, &g, &pal, &mut acts);
-            if let Some(panel) = panel {
-                let entries = if in_range(cs.selected, start, days) { g.day((cs.selected - start).num_days() as usize) } else { &[] };
-                super::day_panel(ui, st, &mut cs, panel, entries, &pal, &mut acts);
-            }
+            super::month_grid(ui, st, &mut cs, avail, start, &g, &pal, &mut acts);
         }
     }
     ui.advance_cursor_after_rect(avail);

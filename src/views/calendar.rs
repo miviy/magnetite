@@ -658,7 +658,7 @@ struct Acts {
     set_due: Option<(Id, NaiveDate, Option<NaiveTime>)>,
     /// Start a new event (or task) here.
     new_event: Option<editor::NewAt>,
-    /// Show this day in the Day view.
+    /// Show this date in Day view, or in the scrollable Tasks week.
     open_day: Option<NaiveDate>,
 }
 
@@ -696,16 +696,7 @@ pub fn show(ui: &mut egui::Ui, st: &mut AppState) {
 
     let avail = ui.available_rect_before_wrap();
     let selected_rect = match cs.mode {
-        CalMode::Month => {
-            let (grid, panel) = split_month_area(avail, cs.show_day_panel);
-            let r = month_grid(ui, st, &cs, grid, start, &g, &pal, &mut acts);
-            if let Some(panel) = panel {
-                let entries =
-                    if in_range(cs.selected, start, days) { g.day((cs.selected - start).num_days() as usize) } else { &[] };
-                day_panel(ui, st, &mut cs, panel, entries, &pal, &mut acts);
-            }
-            r
-        }
+        CalMode::Month => month_grid(ui, st, &mut cs, avail, start, &g, &pal, &mut acts),
         CalMode::Week | CalMode::Day => week_view(ui, st, &cs, avail, start, &g, &pal, &mut acts),
     };
     ui.advance_cursor_after_rect(avail);
@@ -909,7 +900,7 @@ fn apply(st: &mut AppState, cs: &mut CalState, acts: Acts, monday: bool) {
     }
     if let Some(day) = acts.open_day {
         cs.select(day, monday);
-        cs.set_mode(CalMode::Day);
+        cs.set_mode(if cs.planner { CalMode::Day } else { CalMode::Week });
         cs.anchor = day;
     }
     if let Some((day, pos)) = acts.quick_add_at {
@@ -1322,14 +1313,15 @@ fn day_target(resp: &egui::Response, day: NaiveDate, acts: &mut Acts) -> bool {
 fn month_grid(
     ui: &mut egui::Ui,
     st: &mut AppState,
-    cs: &CalState,
-    rect: Rect,
+    cs: &mut CalState,
+    avail: Rect,
     start: NaiveDate,
     g: &Gathered,
     pal: &Palette,
     acts: &mut Acts,
 ) -> Option<Rect> {
     let monday = st.settings.week_starts_monday;
+    let (rect, panel) = split_month_area(avail, cs.show_day_panel);
     let cell_w = rect.width() / 7.0;
     let cell_h = ((rect.height() - HEADER_H) / 6.0).max(28.0);
     let text_color = ui.visuals().text_color();
@@ -1386,7 +1378,18 @@ fn month_grid(
         }
         if layout.more_clicked {
             acts.select_day = Some(date);
-            acts.show_panel = true;
+            if split_month_area(avail, true).1.is_some() {
+                acts.show_panel = true;
+            } else if let [entry] = day_entries {
+                // A single hidden entry opens directly, just like its full-size chip.
+                if let Some(at) = entry.event {
+                    acts.select_event = Some((entry.id, at));
+                } else {
+                    acts.select_task = Some(entry.id);
+                }
+            } else {
+                acts.open_day = Some(date);
+            }
         }
         if cell.double_clicked() {
             if cs.planner {
@@ -1405,6 +1408,10 @@ fn month_grid(
     if let Some(r) = drop_rect {
         painter.rect_filled(r, 2, pal.accent.gamma_multiply(0.18));
         painter.rect_stroke(r.shrink(1.0), theme::radius(), Stroke::new(2.0, pal.accent), StrokeKind::Inside);
+    }
+    if let Some(panel) = panel {
+        let entries = if in_range(cs.selected, start, MONTH_DAYS) { g.day((cs.selected - start).num_days() as usize) } else { &[] };
+        day_panel(ui, st, cs, panel, entries, pal, acts);
     }
     sel_rect
 }
@@ -1911,6 +1918,53 @@ mod tests {
         ] {
             let id = add_task_on(&mut h.st, day, entry).unwrap();
             assert_eq!(h.st.store.task(id).unwrap().reminder, expected, "{entry}");
+        }
+    }
+
+    #[test]
+    fn compact_month_overflow_opens_the_hidden_entries_without_an_agenda() {
+        use crate::views::kanban::harness::Harness;
+        for planner in [false, true] {
+            for count in [1, 3] {
+                let mut h = Harness::new("compact_month", if planner {
+                    |ui, st| {
+                        ui.set_max_size(egui::vec2(600.0, 360.0));
+                        planner::central(ui, st);
+                    }
+                } else {
+                    |ui, st| {
+                        ui.set_max_size(egui::vec2(600.0, 360.0));
+                        show(ui, st);
+                    }
+                });
+                h.st.settings.calendar_view = model::CalendarView::Month;
+                let start = month_grid_start(h.st.today, h.st.settings.week_starts_monday);
+                let date = add_days(start, 11);
+                let list = h.st.store.inbox_id();
+                h.st.selection = Selection::List(list);
+                let mut id = 0;
+                for _ in 0..count {
+                    id = h.st.store.add_task(list, "Field notes");
+                    h.st.store.task_mut(id).unwrap().due = Some(date);
+                }
+                h.frames(3);
+                let base = EId::new("cal_month");
+                assert!(h.rect(base.with(11usize)).height() < 54.0);
+                let more = h.rect(base.with(("more", 11usize)));
+                h.click(more.center(), egui::PointerButton::Primary);
+                h.settle();
+                if count == 1 {
+                    assert_eq!(h.st.selected_task, Some(id));
+                } else if planner {
+                    assert_eq!(h.st.settings.calendar_view, model::CalendarView::Day);
+                    assert!(h.has_widget(EId::new(("cal_chip", id, false, Some(date)))));
+                } else {
+                    let cs = h.ctx.data(|d| d.get_temp::<CalState>(EId::new("tempo_calendar_state"))).unwrap();
+                    assert_eq!(cs.mode, CalMode::Week);
+                    assert_eq!(cs.selected, date);
+                    assert!(h.shows("Field notes"));
+                }
+            }
         }
     }
 

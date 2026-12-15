@@ -240,6 +240,27 @@ fn the_span_is_remembered_and_the_keys_switch_it() {
 }
 
 #[test]
+fn compact_month_overflow_opens_the_planned_day() {
+    let mut h = Harness::new("plan_compact_month", |ui, st| {
+        ui.set_max_size(vec2(600.0, 360.0));
+        show(ui, st);
+    });
+    h.st.settings.plan_tray = false;
+    let date = add_days(month_grid_start(h.st.today, h.st.settings.week_starts_monday), 11);
+    for name in ["alpha", "beta", "gamma"] {
+        let id = h.st.store.add_task(h.st.store.inbox_id(), name);
+        plan_on(&mut h, id, date);
+    }
+    set_span(&mut h, Span::Month);
+    let base = EId::new("plan_month");
+    assert!(h.rect(base.with(11usize)).height() < 54.0);
+    h.click(h.rect(base.with(("more", 11usize))).center(), PointerButton::Primary);
+    h.settle();
+    assert_eq!(h.st.settings.plan_span(), Span::Day);
+    assert!(h.shows("alpha") && h.shows("gamma"));
+}
+
+#[test]
 fn the_month_shows_each_days_tasks() {
     let (mut h, [a, b, _]) = setup();
     let today = h.st.today;
