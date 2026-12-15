@@ -361,6 +361,12 @@ nothing here may lose a file, and nothing may leave the folder half-moved.
 
 ## Documents from other folders (`notes/outside.rs`, `notes/ui/outside.rs`)
 
+**New file…** (home page, + → New document, palette) uses the system save dialog to
+choose a path. The chooser never writes. Its answer sets `request_new` to `NewItem::Outside`.
+After pending edits and `saved_before_new`, `OutsideDoc::create` resolves the parent, refuses
+managed folders and exclusively creates the file (mode 0600 on Unix). It checks the new
+handle against the resolved path before switching editors. Only the path goes in the recent list.
+
 **Open file…** (home page, + menu, palette, `Shortcut::OpenFile`), a dropped document, a link in
 such a document, the recent list and Back/Forward all go through `ui::outside::open_path`. A drop,
 the chooser's answer and the recent list set `request_open` (`request_open()`), and `leave` opens

@@ -9,10 +9,10 @@
 use super::*;
 use crate::notes::outside::{self as file, Disk, OutsideDoc, Place};
 
-/// The file chooser for Open file…, and the recent list.
+/// One chooser at a time for Open file and New file, and the recent list.
 #[derive(Default)]
 pub(super) struct Opener {
-    pick: Option<Receiver<crate::feeds::Picked>>,
+    pick: Option<(FileDialog, Receiver<crate::feeds::Picked>)>,
     /// Documents last opened from other folders, newest first, with their
     /// names and folders as shown. Read when first needed.
     recent: Option<Vec<Recent>>,
@@ -36,7 +36,7 @@ impl Recent {
 #[derive(Clone, Debug)]
 pub(super) enum Cmd {
     /// Show the file chooser.
-    Choose,
+    Choose(FileDialog),
     Open(PathBuf),
     Close,
     /// Close, dropping the unsaved edits (when they can't be saved there).
@@ -105,19 +105,12 @@ fn open_outside(st: &mut AppState, path: PathBuf) -> bool {
         return true;
     }
     // What is open now is saved first; if it can't be, it stays open.
-    commit_title(st);
-    if !st.save_open_note() || !st.flush_outside() {
+    if !saved_before_new(st) {
         return false;
     }
     match OutsideDoc::open(path) {
         Ok(doc) => {
-            remember(st, &doc.path);
-            st.open_note = None;
-            st.outside = Some(Box::new(doc));
-            st.notes_ui.opener.locked_said = None;
-            st.notes_ui.outline.stale = true;
-            st.editor.on_note_opened();
-            shown_again(st);
+            show_document(st, doc);
             true
         }
         Err(e) => {
@@ -125,6 +118,31 @@ fn open_outside(st: &mut AppState, path: PathBuf) -> bool {
             false
         }
     }
+}
+
+/// Called from `leave` after queued typing. Never leave an empty file
+/// behind just because the current document could not be saved.
+pub(super) fn create(st: &mut AppState, path: &Path) {
+    if !saved_before_new(st) {
+        return;
+    }
+    match OutsideDoc::create(path, &st.storage.root, &st.notes.root) {
+        Ok(doc) => {
+            show_document(st, doc);
+            editor::start_writing(&mut st.editor, 0);
+        }
+        Err(e) => st.toast_err(e),
+    }
+}
+
+fn show_document(st: &mut AppState, doc: OutsideDoc) {
+    remember(st, &doc.path);
+    st.open_note = None;
+    st.outside = Some(Box::new(doc));
+    st.notes_ui.opener.locked_said = None;
+    st.notes_ui.outline.stale = true;
+    st.editor.on_note_opened();
+    shown_again(st);
 }
 
 /// Bring the open document to the front: Notes, not its graph or a note's
@@ -145,9 +163,14 @@ pub(crate) fn request_open(st: &mut AppState, path: PathBuf) {
 }
 
 /// Ask for a document with the system's file chooser.
-pub(crate) fn choose(ctx: &egui::Context, st: &mut AppState) {
+pub(super) fn choose(ctx: &egui::Context, st: &mut AppState, dialog: FileDialog) {
+    use crate::feeds::PickKind;
     if st.notes_ui.opener.pick.is_none() {
-        st.notes_ui.opener.pick = Some(crate::feeds::start_pick(ctx.clone(), crate::feeds::PickKind::Document));
+        let kind = match dialog {
+            FileDialog::Open => PickKind::Document,
+            FileDialog::New => PickKind::NewDocument(st.settings.note_kind()),
+        };
+        st.notes_ui.opener.pick = Some((dialog, crate::feeds::start_pick(ctx.clone(), kind)));
     }
 }
 
@@ -192,10 +215,14 @@ fn is_document(path: &Path) -> bool {
 /// are rescanned, the open document's file on disk. `read`: compare its
 /// text even if its size and time look unchanged.
 pub(super) fn tick(ctx: &egui::Context, st: &mut AppState, look: bool, read: bool) {
-    if let Some(result) = st.notes_ui.opener.pick.as_ref().and_then(crate::feeds::poll) {
+    let picked = st.notes_ui.opener.pick.as_ref().and_then(|(dialog, rx)| crate::feeds::poll(rx).map(|result| (*dialog, result)));
+    if let Some((dialog, result)) = picked {
         st.notes_ui.opener.pick = None;
         match result {
-            Some(Ok(Some(path))) => request_open(st, path),
+            Some(Ok(Some(path))) => match dialog {
+                FileDialog::Open => request_open(st, path),
+                FileDialog::New => st.notes_ui.request_new = Some(NewItem::Outside(path)),
+            },
             Some(Ok(None)) => {}
             Some(Err(e)) => st.toast_err(e),
             None => st.toast_err("The file chooser closed without an answer"),
@@ -639,7 +666,7 @@ fn notice(ui: &mut egui::Ui, st: &AppState, pal: &Palette, actions: &mut Vec<Act
 
 pub(super) fn apply(ui: &egui::Ui, st: &mut AppState, cmd: Cmd) {
     match cmd {
-        Cmd::Choose => choose(ui.ctx(), st),
+        Cmd::Choose(dialog) => choose(ui.ctx(), st, dialog),
         Cmd::Open(path) => {
             if !path.exists() {
                 st.toast_err(format!("\u{201c}{}\u{201d} isn\u{2019}t there anymore, so it was removed from the list", file::file_name(&path)));

@@ -105,14 +105,13 @@ const NEW_FOLDER_ID: &str = "notes_new_folder";
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct NoteDrag(pub String);
 
-/// Something to make (or open, for today's daily note) in the Notes
-/// database: asked for by a button or a shortcut, and made once the page is
-/// drawn (see `leave`).
+/// Something to make once the page is drawn (see `leave`).
 #[derive(Clone, Debug, PartialEq)]
 pub enum NewItem {
     /// A note in the default format, in this folder or where new notes go.
     Note(Option<String>),
     Document(Option<String>, Format),
+    Outside(PathBuf),
     Template(Template),
     Daily,
 }
@@ -213,6 +212,13 @@ struct HomeCache {
     notes: usize,
 }
 
+/// Which document chooser to show, and how to handle its answer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FileDialog {
+    Open,
+    New,
+}
+
 /// UI state of the notes section (lives in `AppState::notes_ui`).
 pub struct NotesUi {
     /// Path of the open note whose automatic filename update failed.
@@ -221,7 +227,7 @@ pub struct NotesUi {
     /// and the daily note: made once the page is drawn.
     pub request_new: Option<NewItem>,
     /// Set by the Open file shortcut and the palette: show the file chooser.
-    pub request_open_file: bool,
+    pub request_file: Option<FileDialog>,
     /// Set by Cmd+Alt+Shift+H and the palette: show the open note's versions.
     pub request_history: bool,
     /// Set by the graph shortcut and the palette: show the note graph.
@@ -325,7 +331,7 @@ impl Default for NotesUi {
         Self {
             rename_pending: std::collections::BTreeSet::new(),
             request_new: None,
-            request_open_file: false,
+            request_file: None,
             request_history: false,
             request_graph: false,
             request_print: None,
@@ -663,6 +669,7 @@ fn leave(ui: &egui::Ui, st: &mut AppState, editing: bool) {
         Some(NewItem::Document(folder, format)) => {
             new_document(st, folder.as_deref(), format);
         }
+        Some(NewItem::Outside(path)) => outside::create(st, &path),
         Some(NewItem::Template(t)) => new_from_template(st, t),
         Some(NewItem::Daily) => open_daily(st),
         None => {}
@@ -736,8 +743,8 @@ fn tick(ui: &egui::Ui, st: &mut AppState) {
     // A document from another folder is looked at as often; its text is
     // read again when the window comes back (otherwise only if its size or
     // time changed).
-    if std::mem::take(&mut st.notes_ui.request_open_file) {
-        outside::choose(ctx, st);
+    if let Some(dialog) = st.notes_ui.request_file.take() {
+        outside::choose(ctx, st, dialog);
     }
     outside::tick(ctx, st, look, regained);
 
@@ -1046,6 +1053,8 @@ fn sidebar_header(ui: &mut egui::Ui, st: &mut AppState, actions: &mut Vec<Action
     });
 }
 
+const NEW_FILE_TIP: &str = "Choose a name and folder outside Magnetite. The extension sets the format, for example .md, .txt or .tex.";
+
 fn new_menu(ui: &mut egui::Ui, [new_note_keys, open_file_keys]: [&str; 2], default: Format, daily: &str, actions: &mut Vec<Action>) {
     ui.set_min_width(220.0);
     if ui.add(egui::Button::new("New note").shortcut_text(new_note_keys)).on_hover_text(format!("A new {} note", default.name())).clicked() {
@@ -1053,6 +1062,12 @@ fn new_menu(ui: &mut egui::Ui, [new_note_keys, open_file_keys]: [&str; 2], defau
         ui.close();
     }
     ui.menu_button("New document", |ui| {
+        if ui.button("New file anywhere…").on_hover_text(NEW_FILE_TIP).clicked() {
+            actions.push(Action::Outside(outside::Cmd::Choose(FileDialog::New)));
+            ui.close();
+        }
+        ui.separator();
+        ui.weak("In the Notes database");
         if let Some(f) = format_menu(ui, None, Some(default)) {
             actions.push(Action::NewDocument(None, f));
         }
@@ -1074,7 +1089,7 @@ fn new_menu(ui: &mut egui::Ui, [new_note_keys, open_file_keys]: [&str; 2], defau
     ui.separator();
     let open_file = egui::Button::new("Open file\u{2026}").shortcut_text(open_file_keys);
     if ui.add(open_file).on_hover_text("Read or edit a document from any folder. New notes still go to your Notes database.").clicked() {
-        actions.push(Action::Outside(outside::Cmd::Choose));
+        actions.push(Action::Outside(outside::Cmd::Choose(FileDialog::Open)));
         ui.close();
     }
     if ui.button("Open notes folder").clicked() {
@@ -1825,7 +1840,7 @@ fn home_heading(ui: &mut egui::Ui, text: &str) {
 fn home_contents(ui: &mut egui::Ui, st: &AppState, pal: &Palette, actions: &mut Vec<Action>) {
     let home = &st.notes_ui.home;
     ui.add_space(if ui.available_width() < 465.0 { 4.0 } else { 12.0 });
-    let narrow = ui.available_width() < 510.0;
+    let narrow = ui.available_width() < 610.0;
     let heading = |ui: &mut egui::Ui| {
         ui.label(RichText::new("Notes").size(20.0).color(ui.visuals().strong_text_color()));
         let notebooks = home.notebooks.len();
@@ -1845,9 +1860,12 @@ fn home_contents(ui: &mut egui::Ui, st: &AppState, pal: &Palette, actions: &mut 
         if icons::labeled_button(ui, Icon::Calendar, "Today").on_hover_text("Open today’s daily note").clicked() {
             actions.push(Action::Daily);
         }
+        if icons::labeled_button(ui, Icon::Page, "New file…").on_hover_text(NEW_FILE_TIP).clicked() {
+            actions.push(Action::Outside(outside::Cmd::Choose(FileDialog::New)));
+        }
         let tip = st.keymap.tip("Open a document from any folder to read or edit it. New notes still go to your Notes database.", Shortcut::OpenFile);
         if icons::labeled_button(ui, Icon::Folder, "Open file…").on_hover_text(tip).clicked() {
-            actions.push(Action::Outside(outside::Cmd::Choose));
+            actions.push(Action::Outside(outside::Cmd::Choose(FileDialog::Open)));
         }
     };
     if narrow {
@@ -1981,9 +1999,9 @@ fn empty_home(ui: &mut egui::Ui, pal: &Palette, shortcut: &str) {
         ui.add_space(8.0);
         ui.label(RichText::new("No notes yet").size(17.0));
         let hint = if shortcut.is_empty() {
-            "Choose New note or open an existing file.".to_owned()
+            "Choose New note, or create or open a file in another folder.".to_owned()
         } else {
-            format!("Press {shortcut} to write a note, or open an existing file.")
+            format!("Press {shortcut} to write a note, or create or open a file in another folder.")
         };
         ui.label(RichText::new(hint).color(pal.muted));
         ui.label(RichText::new("Notes are saved as local files.").small().color(pal.muted));
@@ -2762,7 +2780,7 @@ fn in_format(markdown: String, format: Format) -> String {
 }
 
 /// Save what is open (a note, or a document from another folder) before
-/// anything is made in the Notes database: if it can't be saved, the
+/// creating a note or switching documents: if it can't be saved, the
 /// editor stays on it and nothing is made, not even a folder.
 fn saved_before_new(st: &mut AppState) -> bool {
     commit_title(st);
@@ -4772,6 +4790,10 @@ mod tests {
         run(&mut st, vec![]);
         new_from_template(&mut st, Template::Lecture);
         open_daily(&mut st);
+        let draft = elsewhere.join("Draft.md");
+        st.notes_ui.request_new = Some(NewItem::Outside(draft.clone()));
+        run(&mut st, vec![]);
+        assert!(!draft.exists());
         assert_eq!(names(&st.notes.root), before);
         assert!(st.outside.is_some() && st.open_note.is_none());
         assert_eq!(std::fs::read_to_string(&doc).unwrap(), "Theirs.");
@@ -4825,6 +4847,17 @@ mod tests {
         assert!(st.outside.is_none() && st.notes_ui.request_note.is_none());
         assert_eq!(st.open_note.as_ref().map(|n| n.rel.as_str()), Some("Plan.md"));
         assert_eq!(std::fs::read_to_string(&doc).unwrap(), "Saved first.");
+
+        // A new file leaves the notebook untouched and opens for editing.
+        let before = names(&st.notes.root);
+        st.notes_ui.request_new = Some(NewItem::Outside(draft.clone()));
+        run(&mut st, vec![]);
+        assert!(st.open_note.is_none());
+        let open = st.outside.as_ref().unwrap();
+        assert_eq!(open.path, draft.canonicalize().unwrap());
+        assert_eq!(open.note.format(), Format::Markdown);
+        assert_eq!(std::fs::read(&draft).unwrap(), b"");
+        assert_eq!(names(&st.notes.root), before);
         std::fs::remove_dir_all(base).unwrap();
     }
 

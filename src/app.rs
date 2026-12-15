@@ -484,7 +484,7 @@ impl MagnetiteApp {
             }
             Action::OpenFile => {
                 st.section = Section::Notes;
-                st.notes_ui.request_open_file = true;
+                st.notes_ui.request_file = Some(crate::notes::ui::FileDialog::Open);
             }
             Action::VersionHistory => {
                 if !st.notes_ui.close_history() {

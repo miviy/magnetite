@@ -269,9 +269,11 @@ pub enum PickKind {
     Folder,
     /// A document to open from any folder.
     Document,
+    /// A name and location only. Creation waits for the editor to finish.
+    NewDocument(crate::notes::format::Kind),
 }
 
-/// Show the system's "open file" dialog on a helper thread.
+/// Show the system's file dialog on a helper thread.
 pub fn start_pick(ctx: egui::Context, kind: PickKind) -> Receiver<Picked> {
     let (tx, rx) = mpsc::channel();
     let spawned = std::thread::Builder::new().name("magnetite-pick".into()).spawn(move || {
@@ -293,6 +295,7 @@ fn no_picker(kind: PickKind) -> &'static str {
         PickKind::Font => "No file chooser is available on this computer.",
         PickKind::Folder => "No folder chooser is available here.",
         PickKind::Document => "No file chooser is available. Drop the document onto the window instead.",
+        PickKind::NewDocument(_) => "No file chooser is available to choose a location for a new file.",
     }
 }
 
@@ -329,6 +332,7 @@ pub(crate) fn pick_file(kind: PickKind) -> Picked {
             "*.md *.markdown *.txt *.text *.tex *.MD *.TXT *.TEX",
         ),
         PickKind::Folder => return pick_folder(),
+        PickKind::NewDocument(default) => return pick_new_document(default),
     };
     let candidates: Vec<Command> = if cfg!(target_os = "macos") {
         let mut c = Command::new("/usr/bin/osascript");
@@ -351,7 +355,7 @@ pub(crate) fn pick_file(kind: PickKind) -> Picked {
             PickKind::Image => "Images",
             PickKind::Font => "Fonts",
             PickKind::Folder => "Folders",
-            PickKind::Document => "Documents",
+            PickKind::Document | PickKind::NewDocument(_) => "Documents",
         };
         let mut z = Command::new("zenity");
         z.args(["--file-selection", &format!("--title={title}"), &format!("--file-filter={label} | {patterns}")]);
@@ -366,6 +370,34 @@ pub(crate) fn pick_file(kind: PickKind) -> Picked {
         vec![z, k]
     };
     run_chooser(candidates, kind)
+}
+
+/// Suggest the default note extension, leaving the whole name editable.
+/// Only built-in extensions go into scripts. The chosen path is data only.
+fn pick_new_document(default: crate::notes::format::Kind) -> Picked {
+    let name = format!("Untitled.{}", default.note_format().ext());
+    let candidates = if cfg!(target_os = "macos") {
+        let mut c = Command::new("/usr/bin/osascript");
+        c.args(["-e", &format!(r#"POSIX path of (choose file name with prompt "Create a new file" default name "{name}")"#)]);
+        vec![c]
+    } else if cfg!(windows) {
+        let mut c = system_tool("", "WindowsPowerShell\\v1.0\\powershell.exe", "powershell.exe");
+        let script = format!(
+            "[Console]::OutputEncoding = [Text.Encoding]::UTF8; Add-Type -AssemblyName System.Windows.Forms; \
+             $d = New-Object System.Windows.Forms.SaveFileDialog; \
+             $d.Title = 'Create a new file'; $d.FileName = '{name}'; $d.AddExtension = $false; $d.OverwritePrompt = $false; \
+             if ($d.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {{ [Console]::Out.Write($d.FileName) }}"
+        );
+        c.args(["-NoProfile", "-NonInteractive", "-STA", "-Command", &script]);
+        vec![c]
+    } else {
+        let mut z = Command::new("zenity");
+        z.args(["--file-selection", "--save", "--title=Create a new file", &format!("--filename={name}")]);
+        let mut k = Command::new("kdialog");
+        k.args(["--getsavefilename", &name, "--title", "Create a new file"]);
+        vec![z, k]
+    };
+    run_chooser(candidates, PickKind::NewDocument(default))
 }
 
 /// The folder chooser of the system.
