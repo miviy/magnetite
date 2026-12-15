@@ -634,7 +634,19 @@ made it. Keep new ones at `+0000`:
   branch up to date by merging `main` locally, not with GitHub's "Update branch" button.
 * **Tags:** release tags are lightweight (`git tag vX.Y.Z`), which carry no date. An annotated tag
   (`-a`) records the tagger's date and offset.
-* Author and committer emails are GitHub noreply addresses.
+* **Names and emails:** commit as a GitHub login with that account's noreply email, never a
+  real name or personal address. Set them in each clone, and in any cloud agent's setup script:
+  `git config user.name <login>` and
+  `git config user.email <id>+<login>@users.noreply.github.com` (the address is listed at
+  github.com/settings/emails). `scripts/check-commit-privacy.sh <revisions>` rejects any other
+  author, committer or `Co-authored-by` line; it allows Claude's `noreply@anthropic.com` and
+  GitHub's own `noreply@github.com` committer. CI runs it on every pull request and push to
+  `main`, and `scripts/merge-pr.sh` runs it before and after merging. Run
+  `git config core.hooksPath .githooks` once per clone to have `git push` refuse such commits
+  too. It prints commit IDs only, since CI logs are public. To fix commits on your own branch,
+  set the identity, then run
+  `git rebase --exec 'git commit --amend --no-edit --reset-author' origin/main` and push with
+  `--force-with-lease`.
 
 ## IMPORTANT: never mark the store dirty every frame
 
