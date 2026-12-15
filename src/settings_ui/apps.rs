@@ -124,7 +124,13 @@ fn details(ui: &mut Ui, v: &mut (TaskDetails, bool)) -> egui::Response {
         .response
 }
 
-pub(super) fn calendar(ui: &mut Ui, s: &mut Settings, d: &Settings, jump: &mut Jump) {
+pub(super) enum CalendarAction {
+    Subscribe,
+    Import,
+    Export,
+}
+
+pub(super) fn calendar(ui: &mut Ui, s: &mut Settings, d: &Settings, jump: &mut Jump) -> Option<CalendarAction> {
     if !s.calendar_section {
         section_off(ui, "Calendar", &mut s.calendar_section);
     }
@@ -187,6 +193,26 @@ pub(super) fn calendar(ui: &mut Ui, s: &mut Settings, d: &Settings, jump: &mut J
         }
     });
     notice(ui, "Subscribed calendars never alert.");
+
+    let mut action = None;
+    group(ui, "Subscriptions and files", |ui| {
+        if !s.calendar_section {
+            ui.disable();
+        }
+        let help = "Keep a read-only calendar up to date using its iCal link.";
+        if action_row(ui, "Subscribe by link", Some(help), |ui| button(ui, "Subscribe\u{2026}")).clicked() {
+            action = Some(CalendarAction::Subscribe);
+        }
+        let help = "Add events from a calendar file or update events you imported before.";
+        if action_row(ui, "Import .ics file", Some(help), |ui| button(ui, "Import\u{2026}")).clicked() {
+            action = Some(CalendarAction::Import);
+        }
+        let help = "Save selected calendars as an .ics file for another calendar app.";
+        if action_row(ui, "Export calendars", Some(help), |ui| button(ui, "Export\u{2026}")).clicked() {
+            action = Some(CalendarAction::Export);
+        }
+    });
+    action
 }
 
 pub(super) fn focus(ui: &mut Ui, s: &mut Settings, d: &Settings, jump: &mut Jump) {

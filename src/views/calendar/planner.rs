@@ -1,8 +1,7 @@
 //! The Calendar section: classes, appointments and task due dates together.
 //!
 //! * The sidebar has a mini month for jumping around, the list of calendars
-//!   (show or hide each one, plus task due dates) and the import, export and
-//!   subscribe actions.
+//!   (show or hide each one, plus task due dates) and a new calendar button.
 //! * The centre shows a Day or Week time grid (`timegrid`) or the Month grid
 //!   shared with the Tasks section, with the selected day's agenda.
 //! * Background work (subscribed calendars, the file picker) and event
@@ -52,7 +51,7 @@ pub struct CalendarUi {
     pub new_event: Option<NewAt>,
     /// Open the new-event popup on the next frame (keyboard, palette).
     pub request_new_event: bool,
-    /// Show the file picker on the next frame (palette).
+    /// Show the file picker on the next frame (palette or Settings).
     pub request_import: bool,
     /// Show this day on the next frame (palette).
     pub jump_to: Option<NaiveDate>,
@@ -408,14 +407,17 @@ fn mini_month(ui: &mut egui::Ui, st: &mut AppState, cs: &mut CalState, pal: &Pal
     }
 }
 
-/// The calendars list: visibility, colours and the add / import / export menu.
+/// The calendars list: visibility, colours and a button to create a calendar.
 fn calendars(ui: &mut egui::Ui, st: &mut AppState, pal: &Palette) {
     ui.horizontal(|ui| {
         ui.add_space(widgets::NAV_ICON_X);
         ui.label(RichText::new("Calendars").small().strong().color(pal.muted));
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            let plus = icons::button(ui, Icon::Plus, false, "Add, import or export calendars");
-            egui::Popup::menu(&plus).show(|ui| add_menu(ui, st));
+            if icons::button(ui, Icon::Plus, false, "New calendar").clicked() {
+                let n = st.events.calendars.len();
+                let color = events::CALENDAR_COLORS[n % events::CALENDAR_COLORS.len()];
+                st.cal.calendar_form = Some(CalendarForm { id: None, name: String::new(), color });
+            }
         });
     });
     let local: Vec<Id> = st.events.calendars_sorted().iter().filter(|c| !c.read_only()).map(|c| c.id).collect();
@@ -440,42 +442,6 @@ fn calendars(ui: &mut egui::Ui, st: &mut AppState, pal: &Palette) {
         for id in subscribed {
             calendar_row(ui, st, id, pal);
         }
-    }
-    ui.add_space(8.0);
-    for (icon, label, tip, action) in [
-        (Icon::Link, "Subscribe by link\u{2026}", "Show a Google, Outlook, iCloud or school calendar here and keep it up to date", 0),
-        (Icon::ArrowDown, "Import .ics file\u{2026}", "Add the events of a calendar file", 1),
-        (Icon::ArrowUp, "Export\u{2026}", "Save your calendars as an .ics file for another calendar app", 2),
-    ] {
-        let r = widgets::nav_row(ui, false, widgets::NavMark::Icon(icon, None), label, None, 0.0, pal.accent).on_hover_text(tip);
-        if r.clicked() {
-            match action {
-                0 => open_subscribe(st),
-                1 => start_import(ui.ctx(), st),
-                _ => open_export(st),
-            }
-        }
-    }
-}
-
-fn add_menu(ui: &mut egui::Ui, st: &mut AppState) {
-    ui.set_min_width(200.0);
-    if ui.button("New calendar\u{2026}").clicked() {
-        let n = st.events.calendars.len();
-        st.cal.calendar_form = Some(CalendarForm { id: None, name: String::new(), color: events::CALENDAR_COLORS[n % events::CALENDAR_COLORS.len()] });
-        ui.close();
-    }
-    if ui.button("Subscribe by link\u{2026}").clicked() {
-        open_subscribe(st);
-        ui.close();
-    }
-    if ui.button("Import .ics file\u{2026}").clicked() {
-        start_import(ui.ctx(), st);
-        ui.close();
-    }
-    if ui.button("Export\u{2026}").clicked() {
-        open_export(st);
-        ui.close();
     }
 }
 
