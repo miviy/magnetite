@@ -25,5 +25,6 @@ the user explicitly opts into sharing it.
 1. Open a PR for each completed feature. Request `@coderabbitai review` unless already running.
    Codex review is also available if requested or needed.
 2. Address findings and request another review after fixes. Never merge an unreviewed PR.
-3. Once the requested reviews are clean on the latest changes and required checks pass,
-   merge via `scripts/merge-pr.sh <number>` without asking again.
+3. Once the requested reviews are clean and required checks pass for the same commit,
+   merge without asking again using `scripts/merge-pr.sh <number> <reviewed-sha>`.
+   Use the full commit SHA from the review. If the branch changes, repeat review and checks.

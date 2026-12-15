@@ -9,13 +9,13 @@
 # and checks what landed. Squash a branch into one commit first to land one
 # commit. See "Keeping commit metadata anonymous" in docs/DEV_NOTES.md.
 #
-# Usage: scripts/merge-pr.sh <pull request number>
+# Usage: scripts/merge-pr.sh <pull request number> [reviewed commit SHA]
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
 pr="${1:-}"
-if [[ ! "$pr" =~ ^[1-9][0-9]*$ ]]; then
-  echo "usage: scripts/merge-pr.sh <pull request number>" >&2
+if [[ ! "$pr" =~ ^[1-9][0-9]*$ || $# -gt 2 || ( $# -eq 2 && ! "${2:-}" =~ ^[0-9a-f]{40}$ ) ]]; then
+  echo "usage: scripts/merge-pr.sh <pull request number> [reviewed commit SHA]" >&2
   exit 2
 fi
 
@@ -29,6 +29,10 @@ fi
 
 info="$(gh api "repos/$repo/pulls/$pr" --jq '.head.sha, .base.ref')"
 head="${info%%$'\n'*}"
+if [[ $# -eq 2 && "$head" != "${2:-}" ]]; then
+  echo "not merging #$pr: the PR head differs from the reviewed commit" >&2
+  exit 1
+fi
 base="${info#*$'\n'}"
 if [[ ! "$head" =~ ^[0-9a-f]{40}$ ]]; then
   echo "couldn't read the head commit of #$pr" >&2
