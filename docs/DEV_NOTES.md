@@ -616,7 +616,8 @@ Use a temporary `--data-dir` for desktop smoke tests.
 The repository is public, and every commit and annotated tag records the UTC offset of whoever
 made it. Keep new ones at `+0000`:
 
-* **Merging:** `scripts/merge-pr.sh <number>` checks that every commit on the pull request is
+* **Merging:** Pass the full reviewed commit ID to `scripts/merge-pr.sh <number> <reviewed-sha>`
+  to reject a changed PR head. The script checks that every commit on the pull request is
   dated `+0000`, rebase-merges it through the API, and checks what landed. A squash or
   merge-commit merge is dated in the merging account's last known time zone, which GitHub takes
   from the browser on github.com (a `Time-Zone: Etc/UTC` header on the API call didn't change
