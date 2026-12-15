@@ -244,6 +244,7 @@ pub(super) fn search(query: &str) -> Vec<Entry> {
         words: "assistant ai mcp permission allow privacy",
     });
     let pages = SettingsTab::all().map(|tab| Entry { tab, group: "", label: tab.label(), words: tab.words() });
+    let whole = words.join(" ");
     let mut found: Vec<(u8, Entry)> = pages
         .chain(INDEX.iter().copied())
         .chain(perms)
@@ -253,7 +254,6 @@ pub(super) fn search(query: &str) -> Vec<Entry> {
             if !words.iter().all(|w| all.contains(w.as_str())) {
                 return None;
             }
-            let whole = words.join(" ");
             let rank = if label.starts_with(&whole) {
                 0
             } else if words.iter().all(|w| label.contains(w.as_str())) {
