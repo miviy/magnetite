@@ -80,7 +80,7 @@ pub(super) fn combo_box(ui: &Ui, id: impl egui::AsIdSalt) -> egui::ComboBox {
 
 /// The page's name and what it is for.
 pub(super) fn page_header(ui: &mut Ui, title: &str, about: &str) {
-    ui.label(RichText::new(title).size(20.0).color(ui.visuals().strong_text_color())).on_hover_text(about);
+    ui.label(RichText::new(title).font(theme::bold(18.0)).color(ui.visuals().strong_text_color())).on_hover_text(about);
 }
 
 /// Wrapped secondary text.

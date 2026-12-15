@@ -102,7 +102,9 @@ Keep new UI consistent with these shared pieces instead of styling each view by 
   `settings.tasks_section` / `settings.notes_section` before offering anything from the other
   section (shortcuts, palette results, cross-links); `AppState::validate_section` keeps the window
   on a section that is on.
-* **Settings window** (`settings_ui.rs` and `settings_ui/`). Pages are listed in
+* **Settings dialog** (`settings_ui.rs` and `settings_ui/`). A centered `egui::Modal` keeps
+  navigation and the close button above the scrolling page. Respect Reduce motion and
+  release the search results and page data when the closing transition ends. Pages are listed in
   `pages::NAV` under Personalize, Apps and System; `SettingsTab::label` names them (the
   `Advanced` variant is "Data & storage", `Mcp` is "AI assistants"). Build every page from
   `controls`: `group` (a title over a card of rows), `row` / `switch_row` (label with its
