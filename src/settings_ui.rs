@@ -1,22 +1,19 @@
-//! Settings window. Pages are grouped in a sidebar (Personalize, Apps,
+//! Settings dialog. Pages are grouped in a sidebar (Personalize, Apps,
 //! System) with a search field above them that finds any setting by its
 //! name or by other words for it, and opens its page with the row marked.
 //!
-//! Every page is built from the same parts (`controls`): groups of rows on
-//! cards, each row a label with help on hover and a reset arrow while it
-//! differs from its default, and one control. Pages that have settings of
-//! their own end with "Restore defaults…" for that page only.
+//! The centered modal owns input while open. Only its sidebar and active
+//! page scroll. Every page uses the same rows and controls from `controls`.
+//! Pages with settings of their own end with "Restore defaults…" for that page.
 //!
-//! The window edits a copy of the settings and writes it back only when
+//! The dialog edits a copy of the settings and writes it back only when
 //! something actually changed, so `settings_dirty` is never set just by
 //! looking. Sliders use `SliderClamping::Edits` and drag values don't clamp
 //! existing values, so merely displaying a widget can never rewrite a value
 //! (egui's defaults would silently clamp/round on display).
 //!
-//! Transient UI state (the search text, the archive listing, the
-//! new-location text, a zoom value being dragged) lives in egui temp memory
-//! and is dropped as soon as the window closes, so nothing stays in RAM
-//! while settings are hidden.
+//! Search results, the archive listing and other temporary state are
+//! dropped once the dialog finishes fading out.
 
 use std::collections::VecDeque;
 use std::fmt::Write as _;
@@ -25,6 +22,7 @@ use std::sync::Arc;
 use chrono::NaiveDateTime;
 use eframe::egui::{self, Align, Layout, RichText};
 
+use crate::icons::{self, Icon};
 use crate::model::{Id, List, Priority, Settings, Status, Task, TaskStore};
 use crate::state::AppState;
 use crate::storage::{self, Storage};
@@ -85,11 +83,11 @@ const REMINDER_CHOICES: [u32; 5] = [5, 10, 15, 30, 60];
 /// Wide enough that, beside the page list, controls keep their full width.
 const SIDE_NAV_MIN_W: f32 = 640.0;
 
+const MODAL_ID: &str = "tempo.settings.modal";
 const OPEN_TAB_ID: &str = "tempo.settings.open";
-/// The close button was clicked (temp memory, for one frame).
 const CLOSE_ID: &str = "tempo.settings.close";
-/// Widest a page's column gets, so rows stay easy to follow.
-const PAGE_MAX_W: f32 = 720.0;
+/// Keep the controls close to their labels even on a large display.
+const MAX_SIZE: egui::Vec2 = egui::vec2(920.0, 660.0);
 const ARCHIVE_ID: &str = "tempo.settings.archive";
 const ZOOM_ID: &str = "tempo.settings.zoom_pending";
 const SEARCH_ID: &str = "tempo.settings.search";
@@ -118,6 +116,13 @@ struct ArchiveView {
     error: Option<String>,
 }
 
+/// Only search the index when the text changes, including during a fade.
+#[derive(Clone, Default)]
+struct Search {
+    query: String,
+    results: Vec<pages::Entry>,
+}
+
 /// Work that needs `&mut AppState`, collected while drawing.
 #[derive(Default)]
 struct Pending {
@@ -140,177 +145,102 @@ struct Pending {
 pub fn show(ctx: &egui::Context, st: &mut AppState) {
     // A font file chosen while the window was open still counts if it closed.
     take_font_pick(st);
-    if !st.show_settings {
-        forget_temp_state(ctx);
+    let previous_tab = ctx.data(|d| d.get_temp::<SettingsTab>(temp_id(OPEN_TAB_ID)));
+    if !st.show_settings && previous_tab.is_none() {
         return;
     }
-    let previous_tab = ctx.data(|d| d.get_temp::<SettingsTab>(temp_id(OPEN_TAB_ID)));
+
+    let id = temp_id(MODAL_ID);
     if previous_tab.is_none() {
         ctx.memory_mut(|m| {
             if let Some(id) = m.focused() { m.surrender_focus(id); }
         });
+        // Start closed even the first time. egui only repaints during the transition.
+        ctx.animate_bool_with_time(id, false, 0.0);
+    }
+    let duration = if st.settings.reduce_motion || st.welcome.is_some() {
+        0.0
+    } else if st.show_settings {
+        0.14
+    } else {
+        0.09
+    };
+    let progress = ctx.animate_bool_with_time(id, st.show_settings, duration);
+    if !st.show_settings && progress == 0.0 {
+        forget_temp_state(ctx);
+        return;
     }
 
     let mut s = st.settings.clone();
     let mut pending = Pending::default();
     let mut jump = controls::Jump::default();
-    let mut open = true;
     let mut tab = st.settings_tab;
     let mut recording = st.recording_shortcut.take();
-    let mut query = ctx.data(|d| d.get_temp::<String>(temp_id(SEARCH_ID))).unwrap_or_default();
+    let mut search = ctx.data_mut(|d| d.remove_temp::<Search>(temp_id(SEARCH_ID))).unwrap_or_default();
     if std::mem::take(&mut st.settings_tab_asked) {
-        query.clear();
+        search.query.clear();
     }
-    let style = ctx.global_style();
-    let colors = theme::colors(style.visuals.dark_mode);
-    let corners = theme::window_radius();
-    egui::Window::new("Settings")
-        .title_bar(false)
-        .frame(egui::Frame::window(&style).fill(colors.base).inner_margin(0).corner_radius(corners))
-        .fade_in(false)
-        .fade_out(false)
-        .open(&mut open)
-        .default_size([930.0, 680.0])
-        .min_size([300.0, 160.0])
-        .collapsible(false)
-        .pivot(egui::Align2::CENTER_CENTER)
-        .default_pos(ctx.content_rect().center())
-        .show(ctx, |ui| {
-            let pal = theme::palette(ui, &s);
-            let side_navigation = ui.available_width() >= SIDE_NAV_MIN_W;
-            let mut enter = false;
-            let mut close = false;
-            if side_navigation {
-                let round = corners.round() as u8;
-                egui::Panel::left("settings_pages")
-                    .exact_size(214.0)
-                    .resizable(false)
-                    .show_separator_line(false)
-                    .frame(
-                        egui::Frame::NONE
-                            .fill(colors.sidebar)
-                            .corner_radius(egui::CornerRadius { nw: round, sw: round, ne: 0, se: 0 })
-                            .inner_margin(egui::Margin { left: 12, right: 12, top: 12, bottom: 8 }),
-                    )
-                    .show(ui, |ui| {
-                        ui.horizontal(|ui| {
-                            ui.add_space(widgets::NAV_ICON_X);
-                            ui.label(RichText::new("Settings").size(17.0).color(ui.visuals().strong_text_color()));
-                        });
-                        ui.add_space(6.0);
-                        enter = search_field(ui, &mut query, ui.available_width());
-                        egui::ScrollArea::vertical().id_salt("settings_pages_scroll").auto_shrink([false, false]).show(ui, |ui| {
-                            ui.spacing_mut().item_spacing.y = 0.0;
-                            for (heading, list) in pages::NAV {
-                                ui.add_space(12.0);
-                                let (caption, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 22.0), egui::Sense::hover());
-                                ui.painter().text(caption.left_center() + egui::vec2(widgets::NAV_ICON_X, 0.0), egui::Align2::LEFT_CENTER,
-                                    heading, theme::bold(11.5), pal.muted);
-                                for &page in list {
-                                    let mark = widgets::NavMark::Icon(page.icon(), None);
-                                    let selected = tab == page && query.trim().is_empty();
-                                    if widgets::nav_row(ui, selected, mark, page.label(), None, 0.0, pal.accent).clicked() {
-                                        tab = page;
-                                        query.clear();
-                                    }
-                                }
-                            }
-                        });
-                    });
-            } else {
-                egui::Frame::NONE.inner_margin(egui::Margin { left: 14, right: 44, top: 14, bottom: 4 }).show(ui, |ui| {
-                    ui.horizontal(|ui| {
-                        controls::combo_box(ui, "settings_page_menu")
-                            .selected_text(tab.label())
-                            .width(150.0)
-                            .show_ui(ui, |ui| {
-                                for page in SettingsTab::all() {
-                                    if ui.selectable_label(tab == page, page.label()).clicked() {
-                                        tab = page;
-                                        query.clear();
-                                    }
-                                }
-                            });
-                        enter = search_field(ui, &mut query, ui.available_width());
-                    });
-                });
-            }
-            // Close, in the window's top right corner.
-            let window = ui.max_rect();
-            let close_rect = egui::Rect::from_min_size(egui::pos2(window.right() - 40.0, window.top() + 12.0), egui::vec2(28.0, 26.0));
-            // The close button floats beside the title without consuming a row.
-            let mut close_ui = ui.new_child(egui::UiBuilder::new().max_rect(close_rect));
-            if crate::icons::button(&mut close_ui, crate::icons::Icon::Close, false, "Close Settings (Esc)").clicked() {
-                close = true;
-            }
-            let inset = if side_navigation {
-                egui::Margin { left: 30, right: 24, top: 18, bottom: 0 }
-            } else {
-                egui::Margin { left: 14, right: 6, top: 6, bottom: 0 }
-            };
-            egui::Frame::NONE.inner_margin(inset).show(ui, |ui| {
-                if !query.trim().is_empty() {
-                    search_results(ui, &query, enter, &s, &mut jump);
+    let open = dialog(ctx, st.show_settings, progress, |ui| {
+        let pal = theme::palette(ui, &s);
+        let wide = ui.available_width() >= SIDE_NAV_MIN_W;
+        let (enter, close) = navigation(ui, &pal, wide, &mut tab, &mut search);
+        let inset = if wide { 28 } else { 16 };
+        let margin = egui::Margin { left: inset, right: inset - 12, top: 0, bottom: 8 };
+        egui::Frame::NONE.inner_margin(margin).show(ui, |ui| {
+            let searching = !search.query.trim().is_empty();
+            let scroll_id = if searching { temp_id(SEARCH_ID) } else { egui::Id::new(tab) };
+            egui::ScrollArea::vertical().id_salt(scroll_id).auto_shrink([false, false]).show(ui, |ui| {
+                ui.set_max_width((ui.available_width() - 12.0).max(0.0));
+                ui.spacing_mut().item_spacing.y = 6.0;
+                if searching {
+                    search_results(ui, &search, enter, &s, &mut jump);
                     return;
                 }
-                egui::ScrollArea::vertical().id_salt(tab).auto_shrink([false, false]).show(ui, |ui| {
-                    // Room for the scroll bar beside the cards, and a column
-                    // that stays readable in a wide window.
-                    let width = (ui.available_width() - 20.0).clamp(0.0, PAGE_MAX_W);
-                    ui.set_max_width(width);
-                    ui.spacing_mut().item_spacing.y = 6.0;
-                    controls::page_header(ui, tab.label(), tab.about());
-                    let defaults = Settings::default();
-                    match tab {
-                        SettingsTab::General => general::general(ui, &mut s, &defaults),
-                        SettingsTab::Appearance => general::appearance(ui, &mut s, &defaults, st.integrated_title_bar),
-                        SettingsTab::Fonts => {
-                            let page = fonts::FontPage { problems: &st.font_problems, failed: &st.font_failed_files, choosing: st.font_pick.is_some() };
-                            pending.font = fonts::page(ui, &mut s, &defaults, page);
-                        }
-                        SettingsTab::Layout => general::layout(ui, &mut s, &defaults, &mut jump),
-                        SettingsTab::Tasks => apps::tasks(ui, &mut s, &defaults),
-                        SettingsTab::Calendar => apps::calendar(ui, &mut s, &defaults, &mut jump),
-                        SettingsTab::Notes => notes::page(ui, &mut s, &defaults),
-                        SettingsTab::Focus => apps::focus(ui, &mut s, &defaults, &mut jump),
-                        SettingsTab::Notifications => pending.test_notification = apps::notifications(ui, &mut s, &defaults, &mut jump),
-                        SettingsTab::Shortcuts => shortcuts::page(ui, &mut s, &st.keymap, &mut recording),
-                        SettingsTab::Mcp => mcp::page(ui, &mut s.mcp, &defaults.mcp, &pal, &st.storage.root),
-                        SettingsTab::Advanced => {
-                            let archive = ctx.data(|d| d.get_temp::<Arc<ArchiveView>>(temp_id(ARCHIVE_ID)));
-                            data_section(ui, st, &pal, archive.as_deref(), &mut pending);
-                        }
-                        SettingsTab::Updates => pending.update = updates::page(ui, &mut s, &defaults, &st.updater, &pal),
+                let defaults = Settings::default();
+                match tab {
+                    SettingsTab::General => general::general(ui, &mut s, &defaults),
+                    SettingsTab::Appearance => general::appearance(ui, &mut s, &defaults, st.integrated_title_bar),
+                    SettingsTab::Fonts => {
+                        let page = fonts::FontPage { problems: &st.font_problems, failed: &st.font_failed_files, choosing: st.font_pick.is_some() };
+                        pending.font = fonts::page(ui, &mut s, &defaults, page);
                     }
-                    if pages::has_restore(tab) && controls::restore_footer(ui, tab, pages::differs(tab, &s, &defaults)) {
-                        pages::reset(tab, &mut s, &defaults);
+                    SettingsTab::Layout => general::layout(ui, &mut s, &defaults, &mut jump),
+                    SettingsTab::Tasks => apps::tasks(ui, &mut s, &defaults),
+                    SettingsTab::Calendar => apps::calendar(ui, &mut s, &defaults, &mut jump),
+                    SettingsTab::Notes => notes::page(ui, &mut s, &defaults),
+                    SettingsTab::Focus => apps::focus(ui, &mut s, &defaults, &mut jump),
+                    SettingsTab::Notifications => pending.test_notification = apps::notifications(ui, &mut s, &defaults, &mut jump),
+                    SettingsTab::Shortcuts => shortcuts::page(ui, &mut s, &st.keymap, &mut recording),
+                    SettingsTab::Mcp => mcp::page(ui, &mut s.mcp, &defaults.mcp, &pal, &st.storage.root),
+                    SettingsTab::Advanced => {
+                        let archive = ctx.data(|d| d.get_temp::<Arc<ArchiveView>>(temp_id(ARCHIVE_ID)));
+                        data_section(ui, st, &pal, archive.as_deref(), &mut pending);
                     }
-                    ui.add_space(20.0);
-                });
+                    SettingsTab::Updates => pending.update = updates::page(ui, &mut s, &defaults, &st.updater, &pal),
+                }
+                if pages::has_restore(tab) && controls::restore_footer(ui, tab, pages::differs(tab, &s, &defaults)) {
+                    pages::reset(tab, &mut s, &defaults);
+                }
+                ui.add_space(20.0);
             });
-            if close {
-                ui.ctx().data_mut(|d| d.insert_temp(egui::Id::new(CLOSE_ID), true));
-            }
         });
-    if ctx.data_mut(|d| d.remove_temp::<bool>(egui::Id::new(CLOSE_ID))).is_some() {
-        open = false;
-    }
+        close
+    });
     if let Some((to, row)) = jump.to {
         tab = to;
-        query.clear();
+        search.query.clear();
         if let Some(row) = row {
             controls::find_row(ctx, row);
         }
     }
-    let saved_query = ctx.data(|d| d.get_temp::<String>(temp_id(SEARCH_ID)));
-    if saved_query.as_deref().unwrap_or_default() != query {
-        ctx.data_mut(|d| {
-            if query.is_empty() {
-                d.remove::<String>(temp_id(SEARCH_ID));
-            } else {
-                d.insert_temp(temp_id(SEARCH_ID), query);
-            }
-        });
+    if !search.query.is_empty() {
+        ctx.data_mut(|d| d.insert_temp(temp_id(SEARCH_ID), search));
+    }
+    if !st.show_settings {
+        return; // A closing dialog can paint, but can't apply edits or run actions.
+    }
+    if !open {
+        ctx.request_repaint();
     }
     if previous_tab != Some(tab) {
         ctx.data_mut(|d| {
@@ -340,50 +270,169 @@ pub fn show(ctx: &egui::Context, st: &mut AppState) {
     run_pending(ctx, st, pending);
 }
 
+/// Draw a non-movable, viewport-sized dialog. Returns whether it should stay open.
+fn dialog(ctx: &egui::Context, open: bool, progress: f32, contents: impl FnOnce(&mut egui::Ui) -> bool) -> bool {
+    let id = temp_id(MODAL_ID);
+    let style = ctx.global_style();
+    let dark = style.visuals.dark_mode;
+    let frame = egui::Frame::window(&style).fill(theme::colors(dark).base).inner_margin(0);
+    let viewport = ctx.content_rect().size();
+    let size = (viewport - egui::Vec2::splat(40.0)).max(egui::Vec2::ZERO).min(MAX_SIZE);
+    let opacity = egui::emath::easing::quadratic_out(progress);
+    // Center using this frame's size. A center anchor uses the previous frame's
+    // dimensions, which makes the dialog jump when resizing or changing zoom.
+    let offset = (viewport - size) * 0.5 + egui::vec2(0.0, 6.0 * (1.0 - opacity));
+    let area = egui::Modal::default_area(id)
+        .default_size(size)
+        .anchor(egui::Align2::LEFT_TOP, offset)
+        .constrain(false)
+        .fade_in(false);
+    let backdrop = egui::Color32::from_black_alpha(if dark { 120 } else { 75 });
+    let modal = egui::Modal::new(id)
+        .area(area)
+        .backdrop_color(backdrop.gamma_multiply(opacity))
+        .frame(frame.multiply_with_opacity(opacity))
+        .show(ctx, |ui| {
+            // Only the viewport determines the bounds, never the page or its scroll position.
+            let inner = (size - frame.total_margin().sum()).max(egui::Vec2::ZERO);
+            let (_, bounds) = ui.allocate_space(inner);
+            let mut body = ui.new_child(egui::UiBuilder::new().max_rect(bounds));
+            body.shrink_clip_rect(bounds);
+            if !open {
+                body.disable();
+            }
+            body.set_opacity(opacity);
+            contents(&mut body)
+        });
+    // The app routes Escape to focused fields, menus and shortcut recording first.
+    !modal.inner && (modal.any_popup_open || !modal.backdrop_response.clicked())
+}
+
+/// Keep the page name and close button above the scroller. On small screens
+/// the same row holds the page menu and search instead of a separate sidebar.
+fn navigation(ui: &mut egui::Ui, pal: &Palette, wide: bool, tab: &mut SettingsTab, search: &mut Search) -> (bool, bool) {
+    let mut enter = wide && sidebar(ui, pal, tab, search);
+    let margin = egui::Margin { left: if wide { 28 } else { 16 }, right: 14, top: 14, bottom: 14 };
+    let header = egui::Frame::NONE.inner_margin(margin).show(ui, |ui| {
+        let size = egui::vec2(ui.available_width(), icons::BUTTON_H);
+        ui.allocate_ui_with_layout(size, Layout::right_to_left(Align::Center), |ui| {
+            // Reserve the close button first, even with wide fonts or a long query.
+            let close = icons::button_with_id(ui, temp_id(CLOSE_ID), Icon::Close, false, "Close Settings (Esc)");
+            ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                if !wide {
+                    controls::combo_box(ui, "settings_page_menu")
+                        .selected_text(tab.label())
+                        .width(150.0)
+                        .show_ui(ui, |ui| {
+                            for page in SettingsTab::all() {
+                                if ui.selectable_label(*tab == page, page.label()).clicked() {
+                                    *tab = page;
+                                    search.query.clear();
+                                }
+                            }
+                        });
+                    enter = search_field(ui, search);
+                } else if search.query.trim().is_empty() {
+                    controls::page_header(ui, tab.label(), tab.about());
+                } else {
+                    controls::page_header(ui, "Search results", "Open a result to find it on its page");
+                }
+            });
+            close.clicked()
+        }).inner
+    });
+    let rect = header.response.rect;
+    ui.painter().hline(rect.x_range(), rect.bottom(), ui.visuals().window_stroke);
+    (enter, header.inner)
+}
+
+fn sidebar(ui: &mut egui::Ui, pal: &Palette, tab: &mut SettingsTab, search: &mut Search) -> bool {
+    let round = theme::window_radius().round() as u8;
+    let frame = egui::Frame::NONE
+        .fill(theme::sidebar_fill(ui))
+        .corner_radius(egui::CornerRadius { nw: round, sw: round, ne: 0, se: 0 })
+        .inner_margin(egui::Margin { left: 12, right: 12, top: 14, bottom: 8 });
+    egui::Panel::left("settings_pages")
+        .exact_size(214.0)
+        .resizable(false)
+        .show_separator_line(true)
+        .frame(frame)
+        .show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.set_min_height(icons::BUTTON_H);
+                ui.add_space(widgets::NAV_ICON_X);
+                ui.label(RichText::new("Settings").font(theme::bold(18.0)).color(ui.visuals().strong_text_color()));
+            });
+            ui.add_space(4.0);
+            let enter = search_field(ui, search);
+            egui::ScrollArea::vertical().id_salt("settings_pages_scroll").auto_shrink([false, false]).show(ui, |ui| {
+                ui.spacing_mut().item_spacing.y = 0.0;
+                let gap = if ui.available_height() < 530.0 { 6.0 } else { 14.0 };
+                for (heading, list) in pages::NAV {
+                    ui.add_space(gap);
+                    let (caption, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 22.0), egui::Sense::hover());
+                    ui.painter().text(caption.left_center() + egui::vec2(widgets::NAV_ICON_X, 0.0), egui::Align2::LEFT_CENTER,
+                        heading, theme::bold(11.5), pal.muted);
+                    for &page in list {
+                        let mark = widgets::NavMark::Icon(page.icon(), None);
+                        let selected = *tab == page && search.query.trim().is_empty();
+                        if widgets::nav_row(ui, selected, mark, page.label(), None, 0.0, pal.accent).clicked() {
+                            *tab = page;
+                            search.query.clear();
+                        }
+                    }
+                }
+            });
+            enter
+        })
+        .inner
+}
+
 /// The search field above the pages. Escape clears it. Returns true when
 /// Enter was pressed in it (open the first result).
-fn search_field(ui: &mut egui::Ui, query: &mut String, width: f32) -> bool {
+fn search_field(ui: &mut egui::Ui, search: &mut Search) -> bool {
     let id = egui::Id::new("settings_search");
-    let response = widgets::search_field_as(ui, Some(id), query, "Search settings", width);
+    let response = widgets::search_field_as(ui, Some(id), &mut search.query, "Search settings", ui.available_width());
+    if response.changed() {
+        search.results = pages::search(&search.query);
+    }
     let response = response.on_hover_text("Find a setting by its name or what it does");
     let enter = response.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
     if response.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Escape)) {
-        query.clear();
+        search.query.clear();
     }
     enter
 }
 
 /// What a search found: each setting with its page and group. Clicking one
 /// (or Enter for the first) opens its page with the row marked.
-fn search_results(ui: &mut egui::Ui, query: &str, enter: bool, s: &Settings, jump: &mut controls::Jump) {
-    let found = pages::search(query);
+fn search_results(ui: &mut egui::Ui, search: &Search, enter: bool, s: &Settings, jump: &mut controls::Jump) {
+    let found = &search.results;
     let about = match found.len() {
-        0 => format!("Nothing matches \u{201c}{}\u{201d}. Try another word, such as \u{201c}dark\u{201d} or \u{201c}reminder\u{201d}.", query.trim()),
+        0 => format!("Nothing matches \u{201c}{}\u{201d}. Try another word, such as \u{201c}dark\u{201d} or \u{201c}reminder\u{201d}.", search.query.trim()),
         1 => "1 setting found. Press Enter to open it.".to_owned(),
         n => format!("{n} settings found. Press Enter to open the first."),
     };
-    ui.label(RichText::new("Search").size(20.0));
+    ui.add_space(12.0);
     controls::muted(ui, &about);
     if found.is_empty() {
         return;
     }
-    egui::ScrollArea::vertical().id_salt("settings_search_results").auto_shrink([false, false]).show(ui, |ui| {
-        controls::card(ui, |ui| {
-            ui.spacing_mut().item_spacing.y = 0.0;
-            for (i, entry) in found.iter().enumerate() {
-                let place = if entry.group.is_empty() || entry.group == entry.label {
-                    entry.tab.label().to_owned()
-                } else {
-                    format!("{} \u{203a} {}", entry.tab.label(), entry.group)
-                };
-                if result_row(ui, entry.tab.icon(), entry.label, &place).clicked() || (i == 0 && enter) {
-                    jump.to = Some((entry.tab, pages::row_to_mark(entry, s)));
-                    if entry.group == "Advanced colours" {
-                        ui.data_mut(|d| d.insert_temp(egui::Id::new(general::ADVANCED_ID), true));
-                    }
+    controls::card(ui, |ui| {
+        ui.spacing_mut().item_spacing.y = 0.0;
+        for (i, entry) in found.iter().enumerate() {
+            let place = if entry.group.is_empty() || entry.group == entry.label {
+                entry.tab.label().to_owned()
+            } else {
+                format!("{} \u{203a} {}", entry.tab.label(), entry.group)
+            };
+            if result_row(ui, entry.tab.icon(), entry.label, &place).clicked() || (i == 0 && enter) {
+                jump.to = Some((entry.tab, pages::row_to_mark(entry, s)));
+                if entry.group == "Advanced colours" {
+                    ui.data_mut(|d| d.insert_temp(egui::Id::new(general::ADVANCED_ID), true));
                 }
             }
-        });
+        }
     });
 }
 
@@ -441,21 +490,19 @@ pub(crate) fn take_font_pick(st: &mut AppState) {
     }
 }
 
-/// Drop everything the window keeps in temp memory (called while closed).
+/// Drop transient data once, at the end of the close transition.
 fn forget_temp_state(ctx: &egui::Context) {
-    if ctx.data(|d| d.get_temp::<SettingsTab>(temp_id(OPEN_TAB_ID)).is_some()) {
-        ctx.data_mut(|d| {
-            d.remove::<SettingsTab>(temp_id(OPEN_TAB_ID));
-            d.remove::<Arc<ArchiveView>>(temp_id(ARCHIVE_ID));
-            d.remove::<f32>(temp_id(ZOOM_ID));
-            d.remove::<String>(temp_id(SEARCH_ID));
-            d.remove::<SettingsTab>(temp_id(controls::RESTORE_ID));
-            d.remove::<(String, f64, bool)>(temp_id(controls::HIGHLIGHT_ID));
-            d.remove::<String>(temp_id(shortcuts::QUERY_ID));
-            d.remove::<bool>(temp_id(shortcuts::ONLY_CONFLICTS_ID));
-            forget_mcp_state(d);
-        });
-    }
+    ctx.data_mut(|d| {
+        d.remove::<SettingsTab>(temp_id(OPEN_TAB_ID));
+        d.remove::<Arc<ArchiveView>>(temp_id(ARCHIVE_ID));
+        d.remove::<f32>(temp_id(ZOOM_ID));
+        d.remove::<Search>(temp_id(SEARCH_ID));
+        d.remove::<SettingsTab>(temp_id(controls::RESTORE_ID));
+        d.remove::<(String, f64, bool)>(temp_id(controls::HIGHLIGHT_ID));
+        d.remove::<String>(temp_id(shortcuts::QUERY_ID));
+        d.remove::<bool>(temp_id(shortcuts::ONLY_CONFLICTS_ID));
+        forget_mcp_state(d);
+    });
 }
 
 fn forget_mcp_state(d: &mut egui::util::IdTypeMap) {

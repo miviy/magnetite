@@ -3499,6 +3499,35 @@ mod entry_tests {
     }
 
     #[test]
+    fn settings_blocks_clicks_on_the_workspace_and_gives_search_escape_first() {
+        let root = std::env::temp_dir().join(format!("magnetite-settings-modal-{}", std::process::id()));
+        let mut w = Window::open(&root);
+        w.frame(vec![]);
+        w.frame(vec![]);
+        let calendar = super::layout_tests::label_center(w.last.as_ref().unwrap(), "Calendar");
+        w.key(Key::Comma, Modifiers::COMMAND);
+        w.click_text("Search settings");
+        w.frame(vec![Event::Text("snooze".into())]);
+        assert!(w.shows("Snooze for"));
+        w.key(Key::Escape, Modifiers::NONE);
+        assert!(w.app.st.show_settings && w.shows("Open on launch"));
+        w.key(Key::Escape, Modifiers::NONE);
+        assert!(!w.app.st.show_settings);
+
+        w.key(Key::Comma, Modifiers::COMMAND);
+        w.frame(vec![Event::PointerMoved(calendar)]);
+        w.press(calendar, true);
+        w.press(calendar, false);
+        assert!(!w.app.st.show_settings);
+        assert_eq!(w.app.st.section, Section::Tasks);
+        for _ in 0..4 { w.frame(vec![]); }
+        w.press(calendar, true);
+        w.press(calendar, false);
+        assert_eq!(w.app.st.section, Section::Calendar);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn settings_keeps_background_tasks_out_of_keyboard_actions() {
         let root = std::env::temp_dir().join(format!("magnetite-settings-keys-{}", std::process::id()));
         let mut window = Window::open(&root);

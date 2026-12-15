@@ -58,6 +58,17 @@ impl Window {
         self.frame(Vec::new());
     }
 
+    /// Six frames at 30 Hz allow both the transition and a final idle frame.
+    fn finish_transition(&mut self) {
+        for _ in 0..6 {
+            self.frame(Vec::new());
+        }
+    }
+
+    fn dialog(&self) -> Rect {
+        self.ctx.memory(|m| m.area_rect(temp_id(MODAL_ID))).expect("Settings has been shown")
+    }
+
     fn position(&self, label: &str) -> Pos2 {
         self.labels
             .iter()
@@ -217,6 +228,85 @@ fn collect_labels(shape: &Shape, clip: Rect, labels: &mut Vec<(String, Rect)>) {
         Shape::Vec(items) => items.iter().for_each(|s| collect_labels(s, clip, labels)),
         _ => {}
     }
+}
+
+#[test]
+fn settings_stays_centered_on_drag_resize_and_scroll() {
+    let mut w = Window::new("fixed", egui::vec2(1180.0, 760.0));
+    w.finish_transition();
+    for size in [w.size, egui::vec2(560.0, 380.0), egui::vec2(1600.0, 960.0)] {
+        w.size = size;
+        w.settle();
+        let rect = w.dialog();
+        assert_eq!(rect.center(), Pos2::ZERO + size * 0.5);
+        assert!(rect.width() < size.x && rect.height() < size.y);
+        let close = w.ctx.read_response(temp_id(CLOSE_ID)).unwrap().rect;
+        assert!(rect.contains_rect(close), "close button {close:?} outside dialog {rect:?} at {size:?}");
+
+        // Try to move the header and resize from the bottom right.
+        for start in [rect.center_top() + egui::vec2(0.0, 5.0), rect.max - egui::Vec2::splat(3.0)] {
+            let end = start - egui::vec2(80.0, 40.0);
+            let button = |pos, pressed| Event::PointerButton { pos, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE };
+            w.frame(vec![Event::PointerMoved(start), button(start, true)]);
+            w.frame(vec![Event::PointerMoved(start.lerp(end, 0.5))]);
+            w.frame(vec![Event::PointerMoved(end)]);
+            w.frame(vec![button(end, false)]);
+            w.settle();
+            assert_eq!(w.dialog(), rect);
+            assert!(w.st.show_settings);
+        }
+
+        w.open_page(SettingsTab::Tasks);
+        w.scroll_to("Restore defaults\u{2026}");
+        assert_eq!(w.ctx.read_response(temp_id(CLOSE_ID)).unwrap().rect, close);
+        assert_eq!(w.dialog(), rect);
+    }
+    w.click(w.ctx.read_response(temp_id(CLOSE_ID)).unwrap().rect.center());
+    assert!(!w.st.show_settings);
+}
+
+#[test]
+fn transition_stops_repainting_and_respects_reduce_motion() {
+    let mut w = Window::new("motion", egui::vec2(1180.0, 760.0));
+    let center = Pos2::ZERO + w.size * 0.5;
+    assert!(w.dialog().center().y > center.y);
+    w.finish_transition();
+    assert_eq!(w.dialog().center(), center);
+    assert!(!w.ctx.has_requested_repaint());
+    w.st.show_settings = false;
+    w.settle();
+    assert!(w.visible("Open on launch"), "the contents fade out with the frame");
+    w.finish_transition();
+    assert!(w.labels.is_empty());
+    assert!(!w.ctx.has_requested_repaint());
+
+    w.st.settings.reduce_motion = true;
+    theme::apply(&w.ctx, &w.st.settings);
+    w.st.show_settings = true;
+    w.frame(vec![]);
+    assert_eq!(w.dialog().center(), center);
+    assert!(w.visible("Open on launch"));
+    w.st.show_settings = false;
+    w.frame(vec![]);
+    assert!(w.labels.is_empty());
+    assert!(!w.st.settings_dirty);
+}
+
+#[test]
+fn outside_click_dismisses_a_menu_before_settings() {
+    let mut w = Window::new("outside", egui::vec2(1180.0, 760.0));
+    let menu = w.control_of("Week starts on");
+    w.click(menu.center());
+    assert!(egui::Popup::is_any_open(&w.ctx));
+    let outside = egui::pos2(40.0, 150.0);
+    w.click(outside);
+    assert!(!egui::Popup::is_any_open(&w.ctx));
+    assert!(w.st.show_settings);
+    w.click(outside);
+    assert!(!w.st.show_settings);
+    w.finish_transition();
+    assert!(w.ctx.memory(|m| m.top_modal_layer().is_none()));
+    assert!(!w.st.settings_dirty);
 }
 
 #[test]
@@ -631,8 +721,8 @@ fn searching_opens_the_page_and_marks_the_setting() {
     window.click_label("Search settings");
     window.type_text("theme");
     window.st.show_settings = false;
-    window.settle();
-    assert!(window.ctx.data(|d| d.get_temp::<String>(temp_id(SEARCH_ID))).is_none());
+    window.finish_transition();
+    assert!(window.ctx.data(|d| d.get_temp::<Search>(temp_id(SEARCH_ID))).is_none());
 }
 
 #[test]
@@ -743,9 +833,7 @@ fn controls_fit_the_window_beside_the_page_list_and_below_the_page_menu() {
             window.open_page(tab);
             controls::CONTROLS.with(|c| c.borrow_mut().clear());
             window.settle();
-            // egui names a window's area after its title.
-            let area = egui::Id::new(Some(std::borrow::Cow::Borrowed("Settings")));
-            let shown = window.ctx.memory(|m| m.area_rect(area)).expect("Settings is open");
+            let shown = window.dialog();
             assert!(shown.left() >= 0.0 && shown.right() <= width, "{tag}: {tab:?} makes Settings wider than the window: {shown:?}");
             let drawn = controls::CONTROLS.with(|c| c.borrow().clone());
             assert!(!drawn.is_empty() || !pages::has_restore(tab), "{tag}: {tab:?} has rows");
