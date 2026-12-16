@@ -653,8 +653,8 @@ made it. Keep new ones at `+0000`:
   * If the branch has merge commits, a rebase would drop changes made in them. Squash it into
     one commit instead: `git merge origin/main`, `git reset --soft origin/main`, `git commit`.
 
-  A failing `Co-authored-by` line needs its message edited (`git rebase -i`, `reword`). Push the
-  fixed branch with `--force-with-lease`.
+  A failing `Co-authored-by` or similar line needs its message edited
+  (`git rebase -i origin/main`, then `reword`). Push the fixed branch with `--force-with-lease`.
 
 ## IMPORTANT: never mark the store dirty every frame
 
