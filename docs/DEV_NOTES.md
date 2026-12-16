@@ -69,6 +69,24 @@ Keep new UI consistent with these shared pieces instead of styling each view by 
 * **Navigation rows.** `widgets::nav_row` (28 pt rows, icon column at `NAV_ICON_X`, label at
   `NAV_LABEL_X`, optional muted count) is used by the task sidebar, the notes trash and Settings;
   the notes tree uses the same row height and fills.
+* **Drag to reorder** (`reorder.rs`). Every sidebar row can be dragged. A row becomes a drag
+  source with `reorder::source(response, || SidebarDrag::…)` (the payload, made only when a drag
+  starts, for lists, folders, tags, calendars and sidebar items; notes keep `NoteDrag` and tasks
+  `DragTask`), and checks drops
+  once it is drawn (`drop_on_task_row`, `drop_on_calendar`, `drop_on_note_nav`; a group or open
+  folder passes its whole block so "after" lands below its rows). The top half of a row means
+  before it, the bottom half after. A note folder's middle half means inside (its top and bottom
+  quarters mean before and after); a list dropped anywhere on a list folder's row goes inside it,
+  while a folder dropped there goes before or after it by halves. `reorder::paint` draws
+  the line or outline on a foreground layer so later rows can't cover it, and `reorder::scrolled`
+  scrolls a sidebar while something is dragged near its edge. Orders are stored where the items
+  live: `order` of lists, folders and calendars (renumbered densely per group by `place_list`,
+  `place_folder`, `place_calendar`, with `model::At` naming the spot), `TaskStore::tag_order`,
+  the sidebar layouts (`SidebarLayout::with_moved`), and for notes `notes::order::NoteOrder` in
+  `Settings/note-order.json`: names per folder, applied by `NoteStore::scan`, followed through
+  renames and moves in `path_changed`. Reordering notes never touches their files; a drop in
+  another folder goes through `move_into`. Each draggable item also has Move up / Move down in
+  its menu, except tags and the sidebar's own items (Settings > Layout orders those).
 * **Choices and filters.** `widgets::segmented` for mutually exclusive modes in the window (the
   section switcher, task views, calendar Day/Week/Month); Settings uses menus instead.
   `widgets::search_field` for filter fields.

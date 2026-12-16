@@ -20,6 +20,7 @@ use crate::views::{self, DragTask};
 use crate::customize::{LayoutItem, TaskNav};
 use crate::shortcuts::{Action, Active, Scope};
 use crate::widgets::{self, NavMark};
+use crate::reorder::{self, SidebarDrag, TaskRow};
 
 const TASK_SAVE_DEBOUNCE: Duration = Duration::from_millis(600);
 /// How often a font file that couldn't be used is looked at again.
@@ -81,6 +82,7 @@ impl SidebarCounts {
             }
         }
         counts.tags = by_tag.into_values().map(|(name, count, _)| (name.clone(), count)).collect();
+        st.store.sort_tags(&mut counts.tags);
         counts
     }
 }
@@ -548,7 +550,7 @@ impl MagnetiteApp {
             self.st.editor.trim_hidden_images(ctx);
         }
         let now = Instant::now();
-        if self.st.store.dirty || self.st.events.dirty || self.st.plan.dirty || self.st.settings_dirty {
+        if self.st.store.dirty || self.st.events.dirty || self.st.plan.dirty || self.st.settings_dirty || self.st.notes.order.dirty {
             let due = *self.save_due.get_or_insert(now + TASK_SAVE_DEBOUNCE);
             if now < due {
                 want(due - now);
@@ -564,6 +566,10 @@ impl MagnetiteApp {
                 }
                 if let Err(e) = self.st.storage.save_plan(&mut self.st.plan) {
                     self.st.toast_err(format!("Could not save the plan: {e}"));
+                    retry = true;
+                }
+                if let Err(e) = self.st.storage.save_note_order(&mut self.st.notes.order) {
+                    self.st.toast_err(format!("Could not save the order of your notes: {e}"));
                     retry = true;
                 }
                 if self.st.settings_dirty {
@@ -780,7 +786,7 @@ impl MagnetiteApp {
         }
         match st.section {
             Section::Tasks => {
-                egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+                reorder::scrolled(ui, "magnetite.tasks_sidebar", |ui| {
                     ui.spacing_mut().item_spacing.y = 2.0;
                     Self::task_sidebar(ui, st);
                 });
@@ -788,6 +794,7 @@ impl MagnetiteApp {
             Section::Calendar => views::calendar::planner::sidebar(ui, st),
             Section::Notes => crate::notes::ui::sidebar(ui, st),
         }
+        reorder::ghost_of_dragged(ui.ctx(), st);
     }
 
     fn smart_icon(s: Smart) -> Icon {
@@ -810,28 +817,41 @@ impl MagnetiteApp {
                     let color = if s == Smart::Today && counts.overdue { pal.danger } else { pal.muted };
                     let mark = NavMark::Icon(Self::smart_icon(s), None);
                     let r = widgets::nav_row(ui, st.selection == sel, mark, s.label(), Some((count, color)), 0.0, pal.accent);
+                    let r = reorder::source(r, || SidebarDrag::TaskNav(item));
                     if r.clicked() {
                         st.selected_task = None;
                         st.selection = sel;
                         st.filter.clear();
                     }
                     Self::hide_menu(&r, st, item);
+                    reorder::drop_on_task_row(ui, st, || TaskRow::Nav(item), r.rect, r.rect, r.rect.left() + widgets::NAV_ICON_X);
                 }
                 TaskNav::Lists => {
                     if i > 0 {
                         ui.add_space(8.0);
                     }
-                    Self::lists_group(ui, st, &counts, &pal);
+                    let head = Self::lists_group(ui, st, &counts, &pal);
+                    Self::group_drop(ui, st, item, head);
                 }
                 TaskNav::Tags => {
                     if i > 0 {
                         ui.add_space(8.0);
                     }
-                    Self::tags_group(ui, st, &counts, &pal);
+                    if let Some(head) = Self::tags_group(ui, st, &counts, &pal) {
+                        Self::group_drop(ui, st, item, head);
+                    }
                 }
             }
         }
         ui.add_space(12.0);
+    }
+
+    /// Drops on a group of the sidebar (Lists or Tags) once it is drawn:
+    /// another sidebar item goes before the group (at the top of its
+    /// caption, `head`) or after all of its rows.
+    fn group_drop(ui: &mut egui::Ui, st: &mut AppState, item: TaskNav, head: egui::Rect) {
+        let block = egui::Rect::from_min_max(head.min, egui::pos2(head.right(), ui.min_rect().bottom().max(head.bottom())));
+        reorder::drop_on_task_row(ui, st, || TaskRow::Nav(item), head, block, head.left() + widgets::NAV_ICON_X);
     }
 
     /// A small caption above a group of sidebar rows; right-click for options.
@@ -870,7 +890,8 @@ impl MagnetiteApp {
         });
     }
 
-    fn lists_group(ui: &mut egui::Ui, st: &mut AppState, counts: &SidebarCounts, pal: &theme::Palette) {
+    /// The lists and folders, under their caption. Returns the caption's row.
+    fn lists_group(ui: &mut egui::Ui, st: &mut AppState, counts: &SidebarCounts, pal: &theme::Palette) -> egui::Rect {
         let caption = ui.horizontal(|ui| {
             ui.add_space(widgets::NAV_ICON_X);
             let label = ui.add(egui::Label::new(RichText::new("Lists").font(theme::bold(12.0)).color(pal.muted)).sense(egui::Sense::click()));
@@ -888,8 +909,11 @@ impl MagnetiteApp {
                 });
             });
             label
-        }).inner;
+        });
+        let head = caption.response.rect;
+        let caption = reorder::source(caption.inner, || SidebarDrag::TaskNav(TaskNav::Lists));
         Self::hide_menu(&caption, st, TaskNav::Lists);
+        reorder::drop_on_task_row(ui, st, || TaskRow::ListsCaption, head, head, head.left() + widgets::NAV_ICON_X);
 
         // Top-level lists.
         let top: Vec<Id> = st.store.lists_in(None).iter().map(|l| l.id).collect();
@@ -899,10 +923,13 @@ impl MagnetiteApp {
         // Folders.
         let folders: Vec<(Id, String, bool)> =
             st.store.folders_sorted().iter().map(|f| (f.id, f.name.clone(), f.collapsed)).collect();
-        for (fid, name, collapsed) in folders {
+        let n_folders = folders.len();
+        for (at, (fid, name, collapsed)) in folders.into_iter().enumerate() {
+            let (first, last) = (at == 0, at + 1 == n_folders);
             let sel = Selection::Folder(fid);
             let count = counts.folders.get(&fid).copied().unwrap_or_default();
             let r = widgets::nav_row(ui, st.selection == sel, NavMark::Disclosure(!collapsed), &name, Some((count, pal.muted)), 0.0, pal.accent);
+            let r = reorder::source(r, || SidebarDrag::Folder(fid));
             // Clicking the arrow area toggles; clicking the name selects the folder.
             if r.clicked() {
                 let on_arrow = r.interact_pointer_pos().is_some_and(|p| p.x < r.rect.left() + widgets::NAV_LABEL_X - 4.0);
@@ -930,6 +957,7 @@ impl MagnetiteApp {
                     st.name_dialog = Some((NameDialog::RenameFolder(fid), name.clone()));
                     ui.close();
                 }
+                Self::move_items(ui, |dir| st.store.move_folder(fid, dir), first, last);
                 if ui.button("Delete folder").clicked() {
                     st.confirm = Some(Confirm {
                         title: "Delete folder?".into(),
@@ -946,25 +974,48 @@ impl MagnetiteApp {
                     Self::list_row(ui, st, lid, 14.0, counts.lists.get(&lid).copied().unwrap_or_default());
                 }
             }
+            // A folder dropped here goes before it or after its lists.
+            let block = egui::Rect::from_min_max(r.rect.min, egui::pos2(r.rect.right(), ui.min_rect().bottom().max(r.rect.bottom())));
+            reorder::drop_on_task_row(ui, st, || TaskRow::Folder(fid), r.rect, block, r.rect.left() + widgets::NAV_ICON_X);
         }
-
+        head
     }
 
-    fn tags_group(ui: &mut egui::Ui, st: &mut AppState, counts: &SidebarCounts, pal: &theme::Palette) {
-        // Tags.
-        if !counts.tags.is_empty() {
-            let caption = Self::caption(ui, "Tags");
-            Self::hide_menu(&caption, st, TaskNav::Tags);
-            for (tag, count) in &counts.tags {
-                let selected = matches!(&st.selection, Selection::Tag(active) if model::tag_eq(active, tag));
-                let r = widgets::nav_row(ui, selected, NavMark::Icon(Icon::Hash, None), tag, Some((*count, pal.muted)), 0.0, pal.accent);
-                if r.clicked() {
-                    st.selected_task = None;
-                    st.selection = Selection::Tag(tag.clone());
-                    st.filter.clear();
-                }
+    /// "Move up" and "Move down" in a sidebar item's menu, for moving it
+    /// without dragging. `first` / `last`: it can't go further that way.
+    fn move_items(ui: &mut egui::Ui, mut move_by: impl FnMut(i32) -> bool, first: bool, last: bool) {
+        if ui.add_enabled(!first, egui::Button::new("Move up")).clicked() {
+            move_by(-1);
+            ui.close();
+        }
+        if ui.add_enabled(!last, egui::Button::new("Move down")).clicked() {
+            move_by(1);
+            ui.close();
+        }
+    }
+
+    /// The tags, under their caption (nothing without tags). Returns the
+    /// caption's row.
+    fn tags_group(ui: &mut egui::Ui, st: &mut AppState, counts: &SidebarCounts, pal: &theme::Palette) -> Option<egui::Rect> {
+        if counts.tags.is_empty() {
+            return None;
+        }
+        let caption = Self::caption(ui, "Tags");
+        let head = egui::Rect::from_x_y_ranges(ui.max_rect().x_range(), caption.rect.y_range());
+        let caption = reorder::source(caption, || SidebarDrag::TaskNav(TaskNav::Tags));
+        Self::hide_menu(&caption, st, TaskNav::Tags);
+        for (tag, count) in &counts.tags {
+            let selected = matches!(&st.selection, Selection::Tag(active) if model::tag_eq(active, tag));
+            let r = widgets::nav_row(ui, selected, NavMark::Icon(Icon::Hash, None), tag, Some((*count, pal.muted)), 0.0, pal.accent);
+            let r = reorder::source(r, || SidebarDrag::Tag(tag.clone()));
+            reorder::drop_on_task_row(ui, st, || TaskRow::Tag(tag.clone()), r.rect, r.rect, r.rect.left() + widgets::NAV_ICON_X);
+            if r.clicked() {
+                st.selected_task = None;
+                st.selection = Selection::Tag(tag.clone());
+                st.filter.clear();
             }
         }
+        Some(head)
     }
 
     fn list_row(ui: &mut egui::Ui, st: &mut AppState, lid: Id, indent: f32, count: usize) {
@@ -976,6 +1027,8 @@ impl MagnetiteApp {
         let muted = ui.visuals().weak_text_color();
         let accent = ui.visuals().hyperlink_color;
         let r = widgets::nav_row(ui, st.selection == sel, NavMark::Dot(color), &name, Some((count, muted)), indent, accent);
+        let r = reorder::source(r, || SidebarDrag::List(lid));
+        reorder::drop_on_task_row(ui, st, || TaskRow::List(lid), r.rect, r.rect, r.rect.left() + indent + widgets::NAV_ICON_X);
         // Drop target: dragging a task here moves it to this list.
         if let Some(p) = r.dnd_hover_payload::<DragTask>() {
             let _ = p;
@@ -1027,14 +1080,9 @@ impl MagnetiteApp {
                     }
                 }
             });
-            if ui.button("Move up").clicked() {
-                st.store.move_list(lid, -1);
-                ui.close();
-            }
-            if ui.button("Move down").clicked() {
-                st.store.move_list(lid, 1);
-                ui.close();
-            }
+            let siblings: Vec<Id> = st.store.lists_in(folder).iter().map(|l| l.id).collect();
+            let (first, last) = (siblings.first() == Some(&lid), siblings.last() == Some(&lid));
+            Self::move_items(ui, |dir| st.store.move_list(lid, dir), first, last);
             ui.separator();
             let can_delete = st.store.lists.len() > 1;
             if ui.add_enabled(can_delete, egui::Button::new("Delete list…")).on_disabled_hover_text("You need at least one list").clicked() {
@@ -1688,7 +1736,7 @@ fn search_button(ui: &mut egui::Ui, width: f32, compact: bool, sections: (bool, 
 fn save_indicator(ui: &mut egui::Ui, st: &AppState) {
     let note = st.open_note.as_ref().filter(|_| st.section == Section::Notes);
     let outside = st.outside.as_ref().filter(|_| st.section == Section::Notes);
-    let unsaved = st.store.dirty || st.events.dirty || st.plan.dirty || st.settings_dirty || st.open_note.as_ref().is_some_and(|n| n.last_edit.is_some())
+    let unsaved = st.store.dirty || st.events.dirty || st.plan.dirty || st.settings_dirty || st.notes.order.dirty || st.open_note.as_ref().is_some_and(|n| n.last_edit.is_some())
         || st.outside.as_ref().is_some_and(|d| d.is_dirty());
     // Edits that wait for the user aren't "Saving…".
     let held = st.outside.as_ref().and_then(|d| d.held());
@@ -1941,6 +1989,82 @@ mod layout_tests {
         for _ in 0..5 { run(&mut app, vec![]); }
         assert!((sidebar().width() - preferred - 46.0).abs() < 1.0);
         assert_eq!(app.st.settings.sidebar_width, sidebar().width().round());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    /// One frame of a 1100 x 700 window.
+    fn step(ctx: &egui::Context, app: &mut MagnetiteApp, frame: &mut eframe::Frame, events: Vec<Event>) -> FullOutput {
+        let raw = RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(1100.0, 700.0))), events, ..Default::default() };
+        ctx.run_ui(raw, |ui| app.ui(ui, frame))
+    }
+
+    /// Drag from `from` to `to` as a hand does: press, move there in steps
+    /// (past the drag threshold), let go. Returns the next frame.
+    fn drag(ctx: &egui::Context, app: &mut MagnetiteApp, frame: &mut eframe::Frame, from: Pos2, to: Pos2) -> FullOutput {
+        let button = |pos, pressed| Event::PointerButton { pos, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE };
+        step(ctx, app, frame, vec![Event::PointerMoved(from), button(from, true)]);
+        for i in 1..=6 {
+            step(ctx, app, frame, vec![Event::PointerMoved(from + (to - from) * (i as f32 / 6.0))]);
+        }
+        step(ctx, app, frame, vec![button(to, false)]);
+        step(ctx, app, frame, vec![]);
+        step(ctx, app, frame, vec![])
+    }
+
+    #[test]
+    fn sidebar_lists_folders_and_calendars_are_reordered_by_dragging() {
+        let root = std::env::temp_dir().join(format!("magnetite-sidebar-drag-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let ctx = egui::Context::default();
+        let mut app = MagnetiteApp::new(&ctx, root.clone(), true, crate::folder::Chosen::Saved);
+        let mut frame = eframe::Frame::_new_kittest();
+        let store = &mut app.st.store;
+        let inbox = store.inbox_id();
+        let alpha = store.add_list("Alpha", None);
+        let beta = store.add_list("Beta", None);
+        let school = store.add_folder("School");
+        let work = store.add_folder("Work");
+        let top = |app: &MagnetiteApp| app.st.store.lists_in(None).iter().map(|l| l.id).collect::<Vec<_>>();
+        step(&ctx, &mut app, &mut frame, vec![]);
+        let out = step(&ctx, &mut app, &mut frame, vec![]);
+        assert_eq!(top(&app), vec![inbox, alpha, beta]);
+
+        // A list dropped on the top half of another goes above it.
+        let to = label_center(&out, "Inbox") - egui::vec2(0.0, 8.0);
+        let out = drag(&ctx, &mut app, &mut frame, label_center(&out, "Beta"), to);
+        assert_eq!(top(&app), vec![beta, inbox, alpha]);
+        // On a folder's row: into the folder.
+        let out = drag(&ctx, &mut app, &mut frame, label_center(&out, "Alpha"), label_center(&out, "School"));
+        assert_eq!(top(&app), vec![beta, inbox]);
+        assert_eq!(app.st.store.list(alpha).unwrap().folder, Some(school));
+        // A folder dropped on the top half of another goes above it.
+        let to = label_center(&out, "School") - egui::vec2(0.0, 8.0);
+        let out = drag(&ctx, &mut app, &mut frame, label_center(&out, "Work"), to);
+        assert_eq!(app.st.store.folders_sorted().iter().map(|f| f.id).collect::<Vec<_>>(), vec![work, school]);
+        // Dropped back where it was: nothing changes.
+        app.st.store.dirty = false;
+        let beta_at = label_center(&out, "Beta");
+        let out = drag(&ctx, &mut app, &mut frame, beta_at, beta_at + egui::vec2(0.0, 10.0));
+        assert!(!app.st.store.dirty);
+        // Rows still select on a click.
+        let at = label_center(&out, "Inbox");
+        let button = |pos, pressed| Event::PointerButton { pos, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE };
+        step(&ctx, &mut app, &mut frame, vec![Event::PointerMoved(at), button(at, true)]);
+        step(&ctx, &mut app, &mut frame, vec![button(at, false)]);
+        assert_eq!(app.st.selection, Selection::List(inbox));
+
+        // Calendars, among your own.
+        app.st.section = Section::Calendar;
+        step(&ctx, &mut app, &mut frame, vec![]);
+        let out = step(&ctx, &mut app, &mut frame, vec![]);
+        let names = |app: &MagnetiteApp| app.st.events.calendars_sorted().iter().map(|c| c.name.clone()).collect::<Vec<_>>();
+        assert_eq!(names(&app), ["Classes", "Personal"]);
+        let to = label_center(&out, "Classes") - egui::vec2(0.0, 8.0);
+        drag(&ctx, &mut app, &mut frame, label_center(&out, "Personal"), to);
+        assert_eq!(names(&app), ["Personal", "Classes"]);
+        assert!(app.st.events.dirty);
+        // Nothing is left being dragged.
+        assert!(!egui::DragAndDrop::has_any_payload(&ctx));
         std::fs::remove_dir_all(root).unwrap();
     }
 

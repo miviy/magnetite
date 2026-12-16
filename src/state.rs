@@ -253,10 +253,13 @@ impl AppState {
         let (mut store, load_err) = storage.load_tasks();
         let (events, events_err) = storage.load_events();
         let (mut plan, plan_err) = storage.load_plan();
+        // Only how the tree lists notes: a file that can't be read is set
+        // aside (and said), and the tree lists them by name.
+        let (note_order, order_err) = storage.load_note_order();
         let mut toasts = Vec::new();
         let settings_dirty = settings_error.is_some() && matches!(storage.settings_path().try_exists(), Ok(false));
         let tasks_read = tasks_file && load_err.is_none();
-        for e in [load_err, events_err, plan_err, settings_error].into_iter().flatten() {
+        for e in [load_err, events_err, plan_err, settings_error, order_err].into_iter().flatten() {
             toasts.push(Toast { text: e, kind: ToastKind::Error, created: Instant::now(), undo_task: None, undo_event: None });
         }
         if crate::updates::just_updated() {
@@ -284,7 +287,7 @@ impl AppState {
         if tasks_read {
             plan.prune(&store);
         }
-        let mut st = Self::from_parts(storage, settings, store, events, task_history);
+        let mut st = Self::from_parts(storage, settings, store, events, task_history, note_order);
         st.plan = plan;
         st.settings_dirty = settings_dirty;
         st.toasts = toasts;
@@ -295,11 +298,19 @@ impl AppState {
     /// The state over stores already loaded, without the window's start-up
     /// housekeeping (archiving, tidying the task history, toasts): for an
     /// assistant's note operation while the window is closed.
-    pub fn from_parts(storage: Storage, settings: Settings, store: TaskStore, events: EventStore, task_history: TaskHistory) -> Self {
+    pub fn from_parts(
+        storage: Storage,
+        settings: Settings,
+        store: TaskStore,
+        events: EventStore,
+        task_history: TaskHistory,
+        note_order: crate::notes::order::NoteOrder,
+    ) -> Self {
         let first_section = Section::at_start(&settings);
         let keymap = crate::shortcuts::Keymap::new(&settings.shortcuts);
         let mut notes = NoteStore::new(storage.notes_root());
         notes.markdown_in_text = settings.markdown_in_text;
+        notes.order = note_order;
         notes.scan();
         Self {
             storage,
@@ -783,6 +794,10 @@ impl AppState {
         }
         if let Err(e) = self.storage.save_plan(&mut self.plan) {
             self.toast_err(format!("Could not save the plan: {e}"));
+            saved = false;
+        }
+        if let Err(e) = self.storage.save_note_order(&mut self.notes.order) {
+            self.toast_err(format!("Could not save the order of your notes: {e}"));
             saved = false;
         }
         if self.settings_dirty {

@@ -77,6 +77,21 @@ impl SidebarLayout {
         }
         Self::from_items(&items)
     }
+
+    /// The same layout with `item` moved just before (or, with `after`,
+    /// just after) `target`; unchanged when either is unknown or they are
+    /// the same item.
+    pub fn with_moved<T: LayoutItem>(&self, item: T, target: T, after: bool) -> Self {
+        let mut items = self.items::<T>();
+        let Some(from) = items.iter().position(|(i, _)| *i == item) else { return self.clone() };
+        if item == target {
+            return self.clone();
+        }
+        let entry = items.remove(from);
+        let Some(at) = items.iter().position(|(i, _)| *i == target) else { return self.clone() };
+        items.insert(if after { at + 1 } else { at }, entry);
+        Self::from_items(&items)
+    }
 }
 
 /// An item of the Tasks sidebar.
@@ -417,6 +432,25 @@ mod tests {
         let hidden = SidebarLayout::default().with_shown(TaskNav::Tags, false);
         assert!(!hidden.shown::<TaskNav>().contains(&TaskNav::Tags));
         assert_eq!(hidden.with_shown(TaskNav::Tags, true), SidebarLayout::default());
+    }
+
+    #[test]
+    fn items_move_before_or_after_another_and_keep_their_visibility() {
+        use crate::model::Smart;
+        let today = TaskNav::Smart(Smart::Today);
+        let all = TaskNav::Smart(Smart::All);
+        let layout = SidebarLayout::default().with_shown(all, false);
+        let moved = layout.with_moved(TaskNav::Tags, today, false);
+        let items = moved.items::<TaskNav>();
+        assert_eq!(items[0], (TaskNav::Tags, true));
+        assert_eq!(items[1], (today, true));
+        assert!(items.contains(&(all, false)), "still hidden");
+        let back = moved.with_moved(TaskNav::Tags, TaskNav::Lists, true);
+        assert_eq!(back, layout, "back where it was");
+        // Onto itself: no change.
+        assert_eq!(layout.with_moved(today, today, true), layout);
+        let notes = SidebarLayout::default().with_moved(NoteNav::Trash, NoteNav::Graph, false);
+        assert_eq!(notes.shown::<NoteNav>(), [NoteNav::Trash, NoteNav::Graph, NoteNav::Notebooks]);
     }
 
     #[test]

@@ -327,6 +327,41 @@ fn first_index(map: &mut HashMap<String, u32>, key: String, i: u32) {
     map.entry(key).or_insert(i);
 }
 
+/// Whether `a` comes before `b` in the tree listed by name (folders first,
+/// caseless), whatever order the sidebar was dragged into: a link that
+/// several notes could answer keeps leading to the same one.
+pub(crate) fn name_order(a: &str, b: &str) -> std::cmp::Ordering {
+    let (mut x, mut y) = (a.split('/').peekable(), b.split('/').peekable());
+    loop {
+        match (x.next(), y.next()) {
+            (Some(p), Some(q)) => {
+                let ord = (x.peek().is_none(), p.to_lowercase()).cmp(&(y.peek().is_none(), q.to_lowercase()));
+                if ord.is_ne() {
+                    return ord;
+                }
+            }
+            (None, None) => return a.cmp(b),
+            (None, Some(_)) => return std::cmp::Ordering::Less,
+            (Some(_), None) => return std::cmp::Ordering::Greater,
+        }
+    }
+}
+
+/// `first_index` for keys that more than one path can share (spellings
+/// that differ in case): the first in name order, not in sidebar order.
+fn first_by_name(map: &mut HashMap<String, u32>, key: String, i: u32, rels: &[String], rel: &str) {
+    match map.entry(key) {
+        std::collections::hash_map::Entry::Vacant(slot) => {
+            slot.insert(i);
+        }
+        std::collections::hash_map::Entry::Occupied(mut slot) => {
+            if name_order(rel, &rels[*slot.get() as usize]).is_lt() {
+                slot.insert(i);
+            }
+        }
+    }
+}
+
 impl Names {
     pub(crate) fn new(entries: &[NoteEntry], aliases: &BTreeMap<String, String>) -> Self {
         let mut n = Names { key: names_key(entries, aliases), aliases: aliases.clone(), ..Default::default() };
@@ -334,15 +369,15 @@ impl Names {
             if e.is_dir {
                 let i = n.dirs.len() as u32;
                 first_index(&mut n.dir_rel, e.rel.clone(), i);
-                first_index(&mut n.dir_fold, fold(&e.rel), i);
+                first_by_name(&mut n.dir_fold, fold(&e.rel), i, &n.dirs, &e.rel);
                 n.dirs.push(e.rel.clone());
                 continue;
             }
             let i = n.notes.len() as u32;
             first_index(&mut n.by_rel, e.rel.clone(), i);
-            first_index(&mut n.by_key, super::path_key(&e.rel).into_owned(), i);
+            first_by_name(&mut n.by_key, super::path_key(&e.rel).into_owned(), i, &n.notes, &e.rel);
             let path_key = fold(&e.rel);
-            first_index(&mut n.by_rel_fold, path_key.clone(), i);
+            first_by_name(&mut n.by_rel_fold, path_key.clone(), i, &n.notes, &e.rel);
             let name_key = fold(&e.name);
             n.by_name.entry(name_key.clone()).or_default().push(i);
             let stem_path = format::ext_of(&e.rel).map_or(e.rel.as_str(), |ext| &e.rel[..e.rel.len() - ext.len() - 1]);
@@ -400,7 +435,10 @@ impl Names {
                 }
                 Self::candidates(t, cur_rel, &t.path).iter().flatten().find_map(|c| {
                     let docs = self.by_stem_path.get(&fold(c))?;
-                    docs.iter().copied().min_by_key(|&i| format_rank(&self.notes[i as usize]))
+                    let rel = |i: u32| self.notes[i as usize].as_str();
+                    docs.iter().copied().min_by(|&a, &b| {
+                        format_rank(rel(a)).cmp(&format_rank(rel(b))).then_with(|| name_order(rel(a), rel(b)))
+                    })
                 })
             });
         found.map(|i| &self.notes[i as usize])
@@ -420,10 +458,11 @@ impl Names {
         let safe = sanitize_component(stem).filter(|s| s != stem).map(|s| fold(&s));
         let safe = safe.as_ref().and_then(|s| self.by_name.get(s)).unwrap_or(&empty);
         let nb = notebook_of(cur_rel);
+        let rank = |rel: &str| (nb.is_empty() || notebook_of(rel) != nb, format_rank(rel));
         merged(plain, safe)
             .map(|i| &self.notes[i as usize])
             .filter(|rel| ext_allows(&t.path, rel))
-            .min_by_key(|rel| (nb.is_empty() || notebook_of(rel) != nb, format_rank(rel)))
+            .min_by(|a, b| rank(a).cmp(&rank(b)).then_with(|| name_order(a, b)))
     }
 
     /// The note an old name leads to, following later renames. With
@@ -1680,6 +1719,20 @@ mod tests {
                 .map(|l| l.dest.into())
                 .collect();
         assert_eq!(indexed, ["photo.png", "Cells"]);
+    }
+
+    #[test]
+    fn a_link_by_name_leads_to_the_same_note_whatever_the_sidebar_order() {
+        let by_name = names(&["CS 101", "CS 101/Intro.md", "Math", "Math/Intro.md", "Index.md"]);
+        // Math dragged above CS 101, and Index above both.
+        let dragged = names(&["Index.md", "Math", "Math/Intro.md", "CS 101", "CS 101/Intro.md"]);
+        for n in [&by_name, &dragged] {
+            assert_eq!(n.resolve(&parse_link("Intro"), "Index.md").as_deref(), Some("CS 101/Intro.md"));
+            assert_eq!(n.resolve(&parse_link("Intro"), "Math/Other.md").as_deref(), Some("Math/Intro.md"));
+        }
+        assert!(name_order("A/Intro.md", "Intro.md").is_lt(), "folders come before the notes beside them");
+        assert!(name_order("A/B/x.md", "A/x.md").is_lt());
+        assert!(name_order("a/x.md", "B/x.md").is_lt(), "caseless");
     }
 
     #[test]
