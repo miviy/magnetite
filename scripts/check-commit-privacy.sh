@@ -1,6 +1,7 @@
 #!/bin/sh
-# Fails if a commit's author, committer or Co-authored-by line could name a
-# person. Allowed identities:
+# Fails if a commit's author or committer, or a Co-authored-by, Signed-off-by
+# or similar line anywhere in its message, could name a person. Allowed
+# identities:
 #   <login> <[id+]login@users.noreply.github.com>   (the name is the login)
 #   Claude... <noreply@anthropic.com>
 #   GitHub <noreply@github.com>                     (GitHub's own committer)
@@ -17,19 +18,16 @@ if [ $# -eq 0 ]; then
   exit 2
 fi
 
-# Read everything first, so a bad revision fails here instead of passing as
-# an empty list. Each commit is exactly four lines: full ID, author, committer,
-# and its Co-authored-by values joined by \037 (unfolded, so one line). The
-# position of a line, not its text, says what it is. The separator is pinned
-# so a local trailer.separators setting can't hide a Co-authored-by line.
-# The trailing "." keeps $(...) from dropping the last commit's empty line.
-identities="$(git -c trailer.separators=: log --no-show-signature \
-  --format='%H%n%an <%ae>%n%cn <%ce>%n%(trailers:key=Co-authored-by,valueonly,unfold,separator=%x1f)' \
-  "$@" && echo .)"
-identities="${identities%.}"
-[ -n "$identities" ] || exit 0
+# Fail on a bad revision here: in the pipe below git's exit status is lost.
+git rev-list "$@" >/dev/null
 
-printf '%s' "$identities" | awk '
+# One line per commit: its full ID, author, committer, then every line of its
+# message, all separated by \037 (-z ends each commit with NUL, which becomes
+# the newline). Every message line is scanned, not only the final trailer
+# block, and a field's position, not its text, says what it is.
+git log -z --no-show-signature --format='%H%x1f%an <%ae>%x1f%cn <%ce>%x1f%B' "$@" |
+tr '\n\000' '\037\n' |
+awk '
   function check(role, line,    i, name, email, login, suffix) {
     i = index(line, " <")
     if (i == 0 || substr(line, length(line)) != ">") return report(role)
@@ -52,22 +50,25 @@ printf '%s' "$identities" | awk '
     bad = 1
     return 1
   }
+  BEGIN { FS = "\037" }
   {
-    field = (NR - 1) % 4
-    if (field == 0) {
-      if ($0 !~ /^[0-9a-f]+$/) { broken = 1; exit }
-      commit = substr($0, 1, 12)
-    } else if (field == 1) {
-      check("author", $0)
-    } else if (field == 2) {
-      check("committer", $0)
-    } else {
-      n = split($0, coauthors, "\037")
-      for (i = 1; i <= n; i++) if (coauthors[i] != "") check("Co-authored-by", coauthors[i])
+    if (NF < 3 || $1 !~ /^[0-9a-f]+$/) { broken = 1; exit }
+    commit = substr($1, 1, 12)
+    check("author", $2)
+    check("committer", $3)
+    for (i = 4; i <= NF; i++) {
+      line = tolower($i)
+      sub(/^[ \t]+/, "", line)
+      if (line ~ /^(co-authored|signed-off|reviewed|acked|tested|reported|suggested|helped)-by[ \t]*[:=]/) {
+        value = $i
+        sub(/^[^:=]*[:=][ \t]*/, "", value)
+        sub(/[ \t\r]+$/, "", value)
+        check("Co-authored-by or similar line", value)
+      }
     }
   }
   END {
-    if (broken || NR % 4 != 0) {
+    if (broken) {
       print "check-commit-privacy: unexpected git log output"
       exit 2
     }
