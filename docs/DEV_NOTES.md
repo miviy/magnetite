@@ -639,8 +639,9 @@ made it. Keep new ones at `+0000`:
   `git config user.name <login>` and
   `git config user.email <id>+<login>@users.noreply.github.com` (the address is listed at
   github.com/settings/emails). `scripts/check-commit-privacy.sh <revisions>` rejects any other
-  author, committer or `Co-authored-by` line; it allows Claude's `noreply@anthropic.com` and
-  GitHub's own `noreply@github.com` committer. CI runs it on every pull request and push to
+  author or committer, and any other identity in a `Co-authored-by`, `Signed-off-by` or similar
+  line anywhere in the message; it allows Claude's `noreply@anthropic.com` and GitHub's own
+  `noreply@github.com` committer. CI runs it on every pull request and push to
   `main`, and `scripts/merge-pr.sh` runs it before and after merging. Run
   `git config core.hooksPath .githooks` once per clone to have `git push` refuse such commits
   too. The hook checks only commits that no remote-tracking branch has yet, so check a commit
