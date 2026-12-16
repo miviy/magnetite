@@ -330,7 +330,7 @@ pub fn sidebar(ui: &mut egui::Ui, st: &mut AppState) {
     let ctx = ui.ctx().clone();
     let mut cs = load_state(&ctx, st);
     let pal = theme::palette(ui, &st.settings);
-    egui::ScrollArea::vertical().id_salt("magnetite.planner.sidebar").auto_shrink([false, false]).show(ui, |ui| {
+    crate::reorder::scrolled(ui, "magnetite.planner.sidebar", |ui| {
         ui.spacing_mut().item_spacing.y = 2.0;
         mini_month(ui, st, &mut cs, &pal);
         ui.add_space(10.0);
@@ -531,6 +531,9 @@ fn calendar_row(ui: &mut egui::Ui, st: &mut AppState, id: Id, pal: &Palette) {
         }
     });
     let r = toggle_row(ui, cal.visible, color, false, &cal.name, status.filter(|(t, _)| !t.is_empty()));
+    // Drag to put it before or after another calendar of its kind.
+    let r = crate::reorder::source(r, || crate::reorder::SidebarDrag::Calendar(id));
+    crate::reorder::drop_on_calendar(ui, st, id, r.rect);
     if r.clicked() {
         if let Some(c) = st.events.calendar_mut(id) {
             c.visible = !c.visible;
@@ -595,6 +598,15 @@ fn calendar_menu(ui: &mut egui::Ui, st: &mut AppState, cal: &Calendar) {
         }
     }
     ui.separator();
+    let kind: Vec<Id> = st.events.calendars_sorted().iter().filter(|c| c.read_only() == cal.read_only()).map(|c| c.id).collect();
+    if ui.add_enabled(kind.first() != Some(&id), egui::Button::new("Move up")).clicked() {
+        st.events.move_calendar(id, -1);
+        ui.close();
+    }
+    if ui.add_enabled(kind.last() != Some(&id), egui::Button::new("Move down")).clicked() {
+        st.events.move_calendar(id, 1);
+        ui.close();
+    }
     if ui.button("Rename or recolour\u{2026}").clicked() {
         st.cal.calendar_form = Some(CalendarForm { id: Some(id), name: cal.name.clone(), color: cal.color });
         ui.close();

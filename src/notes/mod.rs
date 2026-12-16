@@ -8,6 +8,7 @@ pub mod images;
 mod latex;
 mod lines;
 pub mod links;
+pub mod order;
 pub mod outside;
 pub mod markdown;
 mod paper;

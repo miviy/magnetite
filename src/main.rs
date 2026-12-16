@@ -23,6 +23,7 @@ mod palette;
 mod plan;
 mod pomodoro;
 mod quickadd;
+mod reorder;
 mod reminders;
 mod settings_ui;
 mod shell;

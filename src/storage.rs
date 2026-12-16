@@ -19,6 +19,7 @@
 //!   Settings/
 //!     settings.json     preferences
 //!     recent-files.json documents last opened from other folders
+//!     note-order.json   the order of notes and folders in the sidebar (`notes::order`)
 //!   Exports/            exported tasks (Markdown) and calendars (.ics)
 //!   .magnetite-folder   marks the folder as Magnetite's (`folder::MARKER`)
 //!   .magnetite.lock     one window or assistant writes at a time
@@ -31,6 +32,7 @@ use std::path::{Path, PathBuf};
 
 use crate::events::EventStore;
 use crate::model::{Settings, Task, TaskStore};
+use crate::notes::order::NoteOrder;
 use crate::plan::Plan;
 
 pub const TASKS_FILE: &str = "tasks.json";
@@ -39,6 +41,7 @@ pub const ARCHIVE_FILE: &str = "archive.jsonl";
 pub const PLAN_FILE: &str = "plan.json";
 pub const SETTINGS_FILE: &str = "settings.json";
 pub const RECENT_FILES_FILE: &str = "recent-files.json";
+pub const NOTE_ORDER_FILE: &str = "note-order.json";
 /// The notes: New note, and everything Notes keeps, goes here.
 pub const NOTES_DIR: &str = "Notes database";
 pub const TASKS_DIR: &str = "Tasks";
@@ -415,6 +418,7 @@ pub struct Storage {
     settings_file_unreadable: std::cell::Cell<bool>,
     calendar_file_unreadable: std::cell::Cell<bool>,
     plan_file_unreadable: std::cell::Cell<bool>,
+    note_order_unreadable: std::cell::Cell<bool>,
 }
 
 impl Storage {
@@ -425,6 +429,7 @@ impl Storage {
             settings_file_unreadable: false.into(),
             calendar_file_unreadable: false.into(),
             plan_file_unreadable: false.into(),
+            note_order_unreadable: false.into(),
         }
     }
 
@@ -450,6 +455,10 @@ impl Storage {
     /// The documents last opened from outside the Magnetite folder.
     pub fn recent_files_path(&self) -> PathBuf {
         self.root.join(SETTINGS_DIR).join(RECENT_FILES_FILE)
+    }
+    /// The order the user gave notes and folders in the sidebar.
+    pub fn note_order_path(&self) -> PathBuf {
+        self.root.join(SETTINGS_DIR).join(NOTE_ORDER_FILE)
     }
     pub fn notes_root(&self) -> PathBuf {
         self.root.join(NOTES_DIR)
@@ -619,6 +628,55 @@ impl Storage {
         let text = plan.to_json().map_err(io::Error::other)?;
         save_after_load(&self.plan_path(), text.as_bytes(), &self.plan_file_unreadable)?;
         plan.dirty = false;
+        Ok(())
+    }
+
+    /// Load the sidebar's note order. A missing file is no order (folders
+    /// then notes, by name); an unreadable one is moved aside like
+    /// `tasks.json` and never saved over.
+    pub fn load_note_order(&self) -> (NoteOrder, Option<String>) {
+        self.read_note_order(true)
+    }
+
+    /// The note order as the file has it, changing nothing: an unreadable
+    /// file is left where it is (the window sets it aside when it starts)
+    /// and not saved over. For assistants with the window closed.
+    pub fn peek_note_order(&self) -> (NoteOrder, Option<String>) {
+        self.read_note_order(false)
+    }
+
+    fn read_note_order(&self, set_aside: bool) -> (NoteOrder, Option<String>) {
+        let path = self.note_order_path();
+        self.note_order_unreadable.set(false);
+        match fs::read(&path) {
+            Ok(bytes) => match serde_json::from_slice::<NoteOrder>(&bytes) {
+                Ok(order) => (order.bounded(), None),
+                Err(e) => {
+                    self.note_order_unreadable.set(true);
+                    let message = match set_aside.then(|| self.quarantine(&path)) {
+                        Some(Ok(backup)) => format!("Could not read the order of your notes ({e}). The file is kept at {}", backup.display()),
+                        Some(Err(error)) => format!("Could not preserve the unreadable {NOTE_ORDER_FILE}: {error}"),
+                        None => format!("Could not read the order of your notes ({e}). Magnetite will set the file aside when it opens."),
+                    };
+                    (NoteOrder::default(), Some(message))
+                }
+            },
+            Err(e) if e.kind() == io::ErrorKind::NotFound => (NoteOrder::default(), None),
+            Err(e) => {
+                self.note_order_unreadable.set(true);
+                (NoteOrder::default(), Some(format!("Could not open {NOTE_ORDER_FILE}: {e}")))
+            }
+        }
+    }
+
+    /// Save the note order if it changed; clears its dirty flag on success.
+    pub fn save_note_order(&self, order: &mut NoteOrder) -> io::Result<()> {
+        if !order.dirty {
+            return Ok(());
+        }
+        let bytes = serde_json::to_vec(&*order).map_err(io::Error::other)?;
+        save_after_load(&self.note_order_path(), &bytes, &self.note_order_unreadable)?;
+        order.dirty = false;
         Ok(())
     }
 
@@ -1066,6 +1124,41 @@ mod tests {
         fs::remove_file(storage.plan_path()).unwrap();
         storage.save_plan(&mut plan).unwrap();
         assert!(!storage.plan_path().exists());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn the_note_order_saves_only_when_changed_and_an_unreadable_one_is_kept_aside() {
+        use crate::model::At;
+        let dir = tmpdir("note-order");
+        let storage = Storage::new(dir.clone());
+        assert_eq!(storage.note_order_path(), dir.join(SETTINGS_DIR).join(NOTE_ORDER_FILE));
+        let (mut order, error) = storage.load_note_order();
+        assert!(error.is_none());
+        storage.save_note_order(&mut order).unwrap();
+        assert!(!storage.note_order_path().exists(), "nothing changed: nothing written");
+        assert!(order.place("", &["A", "B"], "B", At::Start));
+        storage.save_note_order(&mut order).unwrap();
+        assert!(!order.dirty);
+        let (back, error) = storage.load_note_order();
+        assert!(error.is_none());
+        assert_eq!(back.rank("", "B"), Some(0));
+
+        fs::write(storage.note_order_path(), b"[broken").unwrap();
+        let (mut order, error) = storage.load_note_order();
+        assert!(error.unwrap().contains("order of your notes"));
+        assert_eq!(order.rank("", "B"), None);
+        let kept = fs::read_dir(dir.join(SETTINGS_DIR))
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .find(|e| e.file_name().to_string_lossy().starts_with("note-order.json.corrupt-"))
+            .expect("the original, kept aside");
+        assert_eq!(fs::read(kept.path()).unwrap(), b"[broken");
+        // A file put back meanwhile isn't saved over.
+        fs::write(storage.note_order_path(), b"theirs").unwrap();
+        assert!(order.place("", &["A", "B"], "B", At::Start));
+        assert!(storage.save_note_order(&mut order).is_err());
+        assert_eq!(fs::read(storage.note_order_path()).unwrap(), b"theirs");
         fs::remove_dir_all(dir).unwrap();
     }
 

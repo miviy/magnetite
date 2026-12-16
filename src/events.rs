@@ -433,6 +433,33 @@ impl EventStore {
         v
     }
 
+    /// Put calendar `id` at `at` among the calendars of its kind (your own,
+    /// or subscribed), numbering them in order. An anchor of the other kind
+    /// counts as the end. Returns whether anything changed.
+    pub fn place_calendar(&mut self, id: Id, at: model::At<Id>) -> bool {
+        let Some(kind) = self.calendar(id).map(Calendar::read_only) else { return false };
+        let now: Vec<Id> = self.calendars_sorted().iter().filter(|c| c.read_only() == kind).map(|c| c.id).collect();
+        let mut seq = now.clone();
+        at.insert(&mut seq, id);
+        if seq == now {
+            return false;
+        }
+        for (i, cid) in seq.iter().enumerate() {
+            if let Some(c) = self.calendars.iter_mut().find(|c| c.id == *cid) {
+                c.order = i as i64 + 1;
+            }
+        }
+        self.dirty = true;
+        true
+    }
+
+    /// Move a calendar one place up (`dir` < 0) or down among its kind.
+    pub fn move_calendar(&mut self, id: Id, dir: i32) -> bool {
+        let Some(kind) = self.calendar(id).map(Calendar::read_only) else { return false };
+        let seq: Vec<Id> = self.calendars_sorted().iter().filter(|c| c.read_only() == kind).map(|c| c.id).collect();
+        model::At::step(&seq, &id, dir).is_some_and(|at| self.place_calendar(id, at))
+    }
+
     /// A local calendar for new events: the remembered one, else the first.
     pub fn writable_default(&self) -> Id {
         let ok = |id: Id| self.calendar(id).is_some_and(|c| !c.read_only());
@@ -891,6 +918,36 @@ mod tests {
         assert_eq!(rotate_weekdays(0b1000000, 1), 0b1);
         assert_eq!(rotate_weekdays(0b1, -1), 0b1000000);
         assert_eq!(rotate_weekdays(0b10101, 7), 0b10101);
+    }
+
+    #[test]
+    fn calendars_reorder_among_their_own_kind() {
+        let mut s = EventStore::default();
+        let a = s.add_calendar("A", [0; 3]);
+        let b = s.add_calendar("B", [0; 3]);
+        let c = s.add_calendar("C", [0; 3]);
+        let feed = |s: &mut EventStore, name: &str| {
+            let id = s.add_calendar(name, [0; 3]);
+            s.calendar_mut(id).unwrap().feed = Some(Feed { url: format!("https://example.com/{name}.ics"), refresh_min: 60, fetched: None, error: None });
+            id
+        };
+        let x = feed(&mut s, "X");
+        let y = feed(&mut s, "Y");
+        let order = |s: &EventStore| s.calendars_sorted().iter().map(|c| c.id).collect::<Vec<_>>();
+        s.dirty = false;
+        assert!(s.place_calendar(c, model::At::Before(a)));
+        assert_eq!(order(&s), vec![c, a, b, x, y]);
+        assert!(s.dirty);
+        assert!(s.place_calendar(y, model::At::Before(x)));
+        assert_eq!(order(&s), vec![c, a, b, y, x]);
+        // Subscriptions stay after your own calendars: an anchor of the other kind is the end.
+        assert!(!s.place_calendar(x, model::At::Before(c)));
+        assert_eq!(order(&s), vec![c, a, b, y, x]);
+        assert!(s.move_calendar(a, -1));
+        assert_eq!(order(&s), vec![a, c, b, y, x]);
+        assert!(!s.move_calendar(a, -1));
+        assert!(!s.move_calendar(x, 1));
+        assert!(!s.place_calendar(9999, model::At::Start));
     }
 
     #[test]
