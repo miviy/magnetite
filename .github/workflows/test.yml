@@ -25,10 +25,12 @@ jobs:
         env:
           BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
           HEAD: ${{ github.event.pull_request.head.sha || github.sha }}
+        # A push that creates the branch has no base: check every commit that
+        # isn't already in a release.
         run: |
           case "$BASE" in
             *[!0]*) scripts/check-commit-privacy.sh "$BASE..$HEAD" ;;
-            *) scripts/check-commit-privacy.sh -1 "$HEAD" ;;
+            *) scripts/check-commit-privacy.sh "$HEAD" --not --tags ;;
           esac
 
   test:
