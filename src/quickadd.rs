@@ -1543,11 +1543,7 @@ pub fn apply(st: &mut AppState, parsed: Parsed) -> Id {
     }
     match &st.selection {
         Selection::Smart(Smart::Important) => t.important = true,
-        Selection::Tag(tag) => {
-            if !t.tags.iter().any(|x| tag_eq(x, tag)) {
-                t.tags.push(tag.clone());
-            }
-        }
+        Selection::Tag(tag) if !t.tags.iter().any(|x| tag_eq(x, tag)) => t.tags.push(tag.clone()),
         _ => {}
     }
     if t.recurrence.is_some() && t.due.is_none() {

@@ -1178,7 +1178,8 @@ pub fn show(ctx: &egui::Context, st: &mut AppState) {
                 });
             });
         });
-        if !close && !(modal.should_close() && dialog.step.picking.is_none()) {
+        let dismissed = modal.should_close() && dialog.step.picking.is_none();
+        if !close && !dismissed {
             st.folder_dialog = Some(dialog);
         }
     }

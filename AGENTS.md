@@ -22,6 +22,10 @@ the user explicitly opts into sharing it.
 - For changes to note saving, verify existing files open and retain their format
   and line endings. Report what passed and what you couldn't verify.
 
+## Checks
+
+clippy, cargo-deny, CodeQL, Codecov, Dependabot alerts, secret scanning.
+
 ## Pull requests
 
 1. Open a PR for each completed feature. Request `@coderabbitai review` unless already running.

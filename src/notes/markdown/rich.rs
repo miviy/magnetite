@@ -975,12 +975,10 @@ impl Doc {
                         continue;
                     }
                 }
-                Block::Plain => {
-                    if pictures_line(line) {
-                        blocks.push(Blk { range: lines[i].clone(), kind: Kind::Image });
-                        i += 1;
-                        continue;
-                    }
+                Block::Plain if pictures_line(line) => {
+                    blocks.push(Blk { range: lines[i].clone(), kind: Kind::Image });
+                    i += 1;
+                    continue;
                 }
                 _ => {}
             }
