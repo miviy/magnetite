@@ -18,11 +18,18 @@ if [ $# -eq 0 ]; then
 fi
 
 # Read everything first, so a bad revision fails here instead of passing as
-# an empty list.
-identities="$(git log --no-show-signature \
-  --format='@@ %h%n%an <%ae>%n%cn <%ce>%n%(trailers:key=Co-authored-by,valueonly)' "$@")"
+# an empty list. Each commit is exactly four lines: full ID, author, committer,
+# and its Co-authored-by values joined by \037 (unfolded, so one line). The
+# position of a line, not its text, says what it is. The separator is pinned
+# so a local trailer.separators setting can't hide a Co-authored-by line.
+# The trailing "." keeps $(...) from dropping the last commit's empty line.
+identities="$(git -c trailer.separators=: log --no-show-signature \
+  --format='%H%n%an <%ae>%n%cn <%ce>%n%(trailers:key=Co-authored-by,valueonly,unfold,separator=%x1f)' \
+  "$@" && echo .)"
+identities="${identities%.}"
+[ -n "$identities" ] || exit 0
 
-printf '%s\n' "$identities" | awk '
+printf '%s' "$identities" | awk '
   function check(role, line,    i, name, email, login, suffix) {
     i = index(line, " <")
     if (i == 0 || substr(line, length(line)) != ">") return report(role)
@@ -36,6 +43,8 @@ printf '%s\n' "$identities" | awk '
         substr(email, length(email) - length(suffix) + 1) != suffix) return report(role)
     login = substr(email, 1, length(email) - length(suffix))
     sub(/^[0-9]+\+/, "", login)
+    # A login is letters, digits and hyphens (apps add [bot]), so no spaces.
+    if (login !~ /^[a-z0-9][a-z0-9-]*(\[bot\])?$/) return report(role)
     return name == login ? 0 : report(role)
   }
   function report(role) {
@@ -43,13 +52,25 @@ printf '%s\n' "$identities" | awk '
     bad = 1
     return 1
   }
-  /^@@ / { commit = substr($0, 4); n = 0; next }
-  $0 == "" { next }
   {
-    n++
-    check(n == 1 ? "author" : (n == 2 ? "committer" : "Co-authored-by"), $0)
+    field = (NR - 1) % 4
+    if (field == 0) {
+      if ($0 !~ /^[0-9a-f]+$/) { broken = 1; exit }
+      commit = substr($0, 1, 12)
+    } else if (field == 1) {
+      check("author", $0)
+    } else if (field == 2) {
+      check("committer", $0)
+    } else {
+      n = split($0, coauthors, "\037")
+      for (i = 1; i <= n; i++) if (coauthors[i] != "") check("Co-authored-by", coauthors[i])
+    }
   }
   END {
+    if (broken || NR % 4 != 0) {
+      print "check-commit-privacy: unexpected git log output"
+      exit 2
+    }
     if (bad) {
       print "These commits name someone other than a GitHub login with its noreply"
       print "email. Set git config user.name <login> and user.email"

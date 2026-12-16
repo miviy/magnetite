@@ -643,10 +643,17 @@ made it. Keep new ones at `+0000`:
   GitHub's own `noreply@github.com` committer. CI runs it on every pull request and push to
   `main`, and `scripts/merge-pr.sh` runs it before and after merging. Run
   `git config core.hooksPath .githooks` once per clone to have `git push` refuse such commits
-  too. It prints commit IDs only, since CI logs are public. To fix commits on your own branch,
-  set the identity, then run
-  `git rebase --exec 'git commit --amend --no-edit --reset-author' origin/main` and push with
-  `--force-with-lease`.
+  too. The hook checks only commits that no remote-tracking branch has yet, so check a commit
+  fetched from another remote yourself before pushing it here. The script prints commit IDs
+  only, since CI logs are public. To fix commits on your own branch, set the identity, then:
+  * If `git log --merges origin/main..` lists nothing, run
+    `git rebase --exec 'scripts/check-commit-privacy.sh -1 HEAD 2>/dev/null || git commit --amend --no-edit --reset-author' origin/main`.
+    It amends only the commits that fail, so other authors stay as they are.
+  * If the branch has merge commits, a rebase would drop changes made in them. Squash it into
+    one commit instead: `git merge origin/main`, `git reset --soft origin/main`, `git commit`.
+
+  A failing `Co-authored-by` line needs its message edited (`git rebase -i`, `reword`). Push the
+  fixed branch with `--force-with-lease`.
 
 ## IMPORTANT: never mark the store dirty every frame
 
