@@ -523,6 +523,14 @@ frame, which starts what was asked and takes in results. Nothing touches the net
   (`updates::asset`; a tarred `.app` on macOS, the bare program elsewhere) plus `<file>.minisig`.
   The trusted comment is exactly `magnetite <version> <file> <bytes>`. Only the publish job sees
   the `MINISIGN_SECRET_KEY` secret; it verifies each signature against `packaging/update-key.pub`.
+* **Release privacy.** Before upload, each build remaps Rust paths, checks printable and
+  wide strings with local rules and Gitleaks, and inspects executable metadata with LLVM.
+  The macOS archives use a fixed file list and anonymous headers. If the bundle layout
+  changes, review the new files before updating that list in `scripts/release_privacy.py`.
+  The publish job checks the scanned digests before signing and screens generated notes.
+  Investigate failures locally without posting matching strings. Run
+  `python3 -B scripts/test_release_privacy.py` for the rule tests. Pull requests touching
+  release tooling also build and scan all four targets without publishing.
 * **Check:** `curl` (HTTPS only, `-q`, limits; `feeds::system_tool`) fetches
   `releases/latest/download/<file>.minisig` and reads the version from its comment, for display
   only. No GitHub API, no JSON.
