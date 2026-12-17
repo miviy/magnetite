@@ -33,6 +33,9 @@ jobs:
             *) scripts/check-commit-privacy.sh "$HEAD" --not --tags ;;
           esac
 
+      - name: Test release privacy rules with fictional data
+        run: python3 -B scripts/test_release_privacy.py
+
   test:
     runs-on: ubuntu-24.04
     timeout-minutes: 30
