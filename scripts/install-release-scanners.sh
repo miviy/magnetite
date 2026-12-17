@@ -2,7 +2,12 @@
 # GitHub-hosted runners only. The scanner and its inputs never need a signing key.
 set -euo pipefail
 rustup component add llvm-tools-preview --toolchain stable
-echo "LLVM_READOBJ=$(rustc +stable --print target-libdir)/../bin/llvm-readobj" >> "$GITHUB_ENV"
+readobj="$(rustc +stable --print target-libdir)/../bin/llvm-readobj"
+if [[ "$RUNNER_OS" == Windows ]]; then
+  readobj="$readobj.exe"
+fi
+"$readobj" --version
+echo "LLVM_READOBJ=$readobj" >> "$GITHUB_ENV"
 
 version=8.30.1
 case "$RUNNER_OS-$RUNNER_ARCH" in
@@ -31,8 +36,10 @@ else
   echo "$digest  archive" | sha256sum -c -
 fi
 if [[ "$RUNNER_OS" == Windows ]]; then
-  unzip -q archive gitleaks.exe
+  # The Windows runner has Python but doesn't include unzip in Git Bash.
+  python -m zipfile -e archive .
 else
   tar -xzf archive gitleaks
 fi
+./gitleaks version
 echo "$tools" >> "$GITHUB_PATH"
