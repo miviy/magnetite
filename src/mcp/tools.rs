@@ -1518,16 +1518,19 @@ mod tests {
     #[test]
     fn completing_a_repeating_task_moves_it_to_its_next_date() {
         let mut w = World::new("repeat");
-        w.ok("tasks", json!({"action": "add", "title": "Water plants", "due": "2026-12-09", "repeat": "every week"}));
+        // TaskStore uses the local clock to skip past occurrences, independently of Cx.
+        let due = model::today() + Duration::days(1);
+        let next = due + Duration::weeks(1);
+        w.ok("tasks", json!({"action": "add", "title": "Water plants", "due": due.to_string(), "repeat": "every week"}));
         let id = w.task("Water plants").id;
         let out = w.ok("tasks", json!({"action": "update", "id": id, "status": "done"}));
-        assert!(out.ends_with("(repeats: next due Wed 2026-12-16)"), "{out}");
+        assert!(out.ends_with(&format!("(repeats: next due {})", next.format("%a %Y-%m-%d"))), "{out}");
         let t = w.task("Water plants");
-        assert_eq!((t.status, t.due, t.completions), (Status::Todo, Some(d(2026, 12, 16)), 1));
+        assert_eq!((t.status, t.due, t.completions), (Status::Todo, Some(next), 1));
         // A one-off task is done, and listed with the done ones.
         w.ok("tasks", json!({"action": "add", "title": "Call Tom", "status": "done"}));
-        assert!(w.task("Call Tom").completed.is_some());
-        assert!(w.ok("tasks", json!({"action": "list", "show": "done"})).contains("Call Tom \u{b7} done 2026-"));
+        let completed = w.task("Call Tom").completed.unwrap().date();
+        assert!(w.ok("tasks", json!({"action": "list", "show": "done"})).contains(&format!("Call Tom \u{b7} done {completed}")));
     }
 
     #[test]
