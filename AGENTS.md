@@ -1,8 +1,52 @@
 # Magnetite
 
-Keep Magnetite fast, lightweight, secure and private by default. Avoid unnecessary
-dependencies, background work and network requests. Keep user data local unless
-the user explicitly opts into sharing it.
+Magnetite is a fast, lightweight, private, local-first, all-in-one productivity
+application built in Rust. It brings together the tools, information and
+workflows people use to manage their lives in a cohesive, organized and
+personal workspace.
+
+Magnetite should be equally capable as a standalone application and as a
+central hub for existing tools and services.
+
+## Core principles
+
+- **Speed and efficiency.** Strive for exceptional responsiveness, minimal
+  memory usage and low resource consumption as functionality and data grow.
+  Pursue solutions that maximize both capability and efficiency. Avoid
+  disproportionate costs for marginal gains.
+
+- **Privacy and security.** Protect users and their information by default.
+  Prioritize local operation, transparency and user control over data and
+  external connections.
+
+- **Simplicity and depth.** Deliver powerful, feature-rich functionality
+  through a clean, intuitive and uncluttered experience. Every feature
+  should serve a meaningful purpose.
+
+- **Consistency and cohesion.** Design and implement features within the
+  context of the existing application. Maintain consistency across
+  architecture, data storage, behavior, interactions, visual design and
+  the smallest interface details.
+
+- **Integration.** Notes, tasks, calendars and other productivity tools
+  should be excellent independently and even more valuable together.
+
+- **Personalization.** Combine thoughtful defaults with extensive
+  customization. Magnetite should adapt to individual needs and workflows.
+
+- **Reliability and interoperability.** Preserve data integrity, long-term
+  accessibility and compatibility. Users should retain ownership of their
+  information and the freedom to use it elsewhere.
+
+## Engineering philosophy
+
+Favor elegant, efficient and maintainable solutions. Consider the broader
+application and the long-term consequences of decisions. Every addition
+should justify its complexity.
+
+Exercise independent judgment, challenge assumptions and remain open to
+better approaches. Respect established conventions while recognizing
+opportunities to improve them.
 
 ## Public repository
 
