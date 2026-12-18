@@ -850,6 +850,9 @@ fn give_settings(folder: &Path, look: Option<&Look>, carry: Option<&Settings>) -
     let (mut settings, problem) = storage.load_settings();
     if let Some(carry) = carry {
         settings = carry.clone();
+        // Only a fresh folder inherits preferences. Sharing a different
+        // collection needs its own opt-in, including destructive permissions.
+        settings.mcp = Default::default();
     }
     if let Some(look) = look {
         look.apply(&mut settings);
@@ -1069,6 +1072,19 @@ mod tests {
 
     fn shell(config: Config) -> Shell {
         Shell { stage: Stage::Empty, config: Some(config), integrated: false, cleanup: None, styled: None, quit_when_done: false }
+    }
+
+    #[test]
+    fn a_fresh_folder_does_not_inherit_assistant_access() {
+        let Some(place) = lasting("fresh-mcp") else { return };
+        let folder = place.join("new");
+        folder::init(&folder).unwrap();
+        let old = Settings { mcp: crate::mcp::access::everything(), ..Settings::default() };
+        give_settings(&folder, None, Some(&old)).unwrap();
+        let (saved, problem) = Storage::new(folder).load_settings();
+        assert!(problem.is_none());
+        assert_eq!(saved.mcp, Default::default());
+        std::fs::remove_dir_all(place).unwrap();
     }
 
     #[test]

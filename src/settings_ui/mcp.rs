@@ -25,9 +25,8 @@ pub(super) struct Setup {
     exe: Option<String>,
     /// The path changes with every launch (macOS App Translocation).
     translocated: bool,
-    /// The data folder's full path couldn't be found: the snippets hold a
-    /// placeholder, since a relative folder would mean somewhere else.
-    folder_unknown: bool,
+    /// The full data folder path, or None when the snippets use a placeholder.
+    folder: Option<String>,
     claude_json: String,
     codex_toml: String,
     claude_code: String,
@@ -39,19 +38,19 @@ pub(super) struct Setup {
 /// somewhere else.
 fn server_args(root: &Path) -> Option<Vec<String>> {
     let root = std::path::absolute(root).ok().filter(|p| p.is_absolute())?;
-    Some(vec!["mcp".to_owned(), "--data-dir".to_owned(), root.display().to_string()])
+    Some(vec!["mcp".to_owned(), "--data-dir".to_owned(), root.to_str()?.to_owned()])
 }
 
 const FOLDER_PLACEHOLDER: &str = "/full/path/to/data-folder";
 
 impl Setup {
     pub(super) fn new(root: &Path) -> Self {
-        let exe = std::env::current_exe().ok().map(|p| p.display().to_string());
+        let exe = std::env::current_exe().ok().and_then(|p| p.into_os_string().into_string().ok());
         match server_args(root) {
             Some(args) => Self::with(exe, &args, cfg!(windows)),
             None => {
                 let args = ["mcp", "--data-dir", FOLDER_PLACEHOLDER].map(str::to_owned);
-                Self { folder_unknown: true, ..Self::with(exe, &args, cfg!(windows)) }
+                Self { folder: None, ..Self::with(exe, &args, cfg!(windows)) }
             }
         }
     }
@@ -71,7 +70,7 @@ impl Setup {
         let shell_args: Vec<String> = args.iter().map(|a| shell(a, windows)).collect();
         let claude_code = format!("claude mcp add --scope user magnetite -- {} {}", shell(&program, windows), shell_args.join(" "));
         let translocated = exe.as_deref().is_some_and(|p| p.contains("/AppTranslocation/"));
-        Self { exe, translocated, folder_unknown: false, claude_json, codex_toml, claude_code }
+        Self { exe, translocated, folder: args.get(2).cloned(), claude_json, codex_toml, claude_code }
     }
 }
 
@@ -116,14 +115,22 @@ fn shell(s: &str, windows: bool) -> String {
 }
 
 pub(super) fn page(ui: &mut Ui, s: &mut McpSettings, d: &McpSettings, pal: &Palette, root: &Path) {
+    let setup = ui.data(|data| data.get_temp::<Arc<Setup>>(egui::Id::new(SETUP_ID))).unwrap_or_else(|| {
+        let setup = Arc::new(Setup::new(root));
+        ui.data_mut(|data| data.insert_temp(egui::Id::new(SETUP_ID), setup.clone()));
+        setup
+    });
     group(ui, "AI assistants (MCP)", |ui| {
-        let help = "Allow connected assistants to use the permissions below.";
+        let help = "All assistants connected to this folder share these permissions.";
         switch_row_if(ui, "Allow assistants", Some(help), &mut s.enabled, d.enabled, None);
     });
+    if let Some(folder) = &setup.folder {
+        code(ui, pal, "mcp.folder", folder);
+    }
     let intro = if s.enabled {
         "Connected assistants can send what they read to their own services. Only enable access to data you want to share."
     } else {
-        "Off: no assistant can connect. Your setup and permissions are kept for next time."
+        "Off: no assistant can connect to this folder. Other folders keep their own settings."
     };
     notice(ui, intro);
 
@@ -156,32 +163,28 @@ pub(super) fn page(ui: &mut Ui, s: &mut McpSettings, d: &McpSettings, pal: &Pale
         );
     });
 
-    let setup = ui.data(|data| data.get_temp::<Arc<Setup>>(egui::Id::new(SETUP_ID))).unwrap_or_else(|| {
-        let setup = Arc::new(Setup::new(root));
-        ui.data_mut(|data| data.insert_temp(egui::Id::new(SETUP_ID), setup.clone()));
-        setup
-    });
     connect(ui, pal, &setup);
 }
 
 fn connect(ui: &mut Ui, pal: &Palette, setup: &Setup) {
     group_title(ui, "Add or remove an assistant", None);
+    notice(ui, "Turn on Allow assistants for this folder before connecting. The assistant needs access to the program and data folder on this computer.");
     match &setup.exe {
         Some(exe) => {
-            ui.label("The assistant starts Magnetite itself, from this program:");
+            ui.label("Program to run");
             code(ui, pal, "mcp.exe", exe);
         }
         None => {
             ui.colored_label(pal.warn, "Magnetite couldn't find its own program file. Use its full path in place of /full/path/to/magnetite.");
         }
     }
-    if setup.folder_unknown {
+    if setup.folder.is_none() {
         ui.colored_label(
             pal.warn,
             format!("Magnetite couldn't find the full path of its data folder. Use it in place of {FOLDER_PLACEHOLDER}."),
         );
     }
-    if setup.translocated {
+    if cfg!(target_os = "macos") && setup.translocated {
         ui.colored_label(
             pal.warn,
             "macOS runs this copy from a temporary place that changes at every launch. Move Magnetite to Applications, open it from \
@@ -192,7 +195,7 @@ fn connect(ui: &mut Ui, pal: &Palette, setup: &Setup) {
     let windows = cfg!(windows);
 
     client(ui, "Claude Desktop", |ui| {
-        ui.label("In Claude, open Settings > Developer > Edit Config, add this to the file, save it, and restart Claude:");
+        ui.label("Open Settings > Developer > Edit Config. Use the full JSON only for an empty file. If it already has settings, merge the mcpServers field. Inside an existing mcpServers object, add or update only magnetite.");
         code(ui, pal, "mcp.claude", &setup.claude_json);
         let file = if mac {
             "~/Library/Application Support/Claude/claude_desktop_config.json"
@@ -201,29 +204,39 @@ fn connect(ui: &mut Ui, pal: &Palette, setup: &Setup) {
         } else {
             "~/.config/Claude/claude_desktop_config.json"
         };
-        notice(ui, &format!("If the file already lists servers, add only the \"magnetite\" entry inside \"mcpServers\". The file: {file}"));
+        notice(ui, &format!("Save, fully quit Claude and reopen it. The default file is {file}."));
         ui.label(RichText::new("To remove").strong());
         ui.label("Delete the \"magnetite\" entry from \"mcpServers\", save, and restart Claude.");
     });
 
     client(ui, "ChatGPT desktop and Codex", |ui| {
         let file = if windows { "%USERPROFILE%\\.codex\\config.toml" } else { "~/.codex/config.toml" };
-        ui.label(format!("Both read {file}. Add these lines to it, then restart the app:"));
+        ui.label("In ChatGPT desktop, open Settings > MCP servers > Add server. Name it magnetite and choose STDIO. Use the program above and add these arguments separately, in order.");
+        code(ui, pal, "mcp.arg.server", "mcp");
+        code(ui, pal, "mcp.arg.flag", "--data-dir");
+        code(ui, pal, "mcp.arg.folder", setup.folder.as_deref().unwrap_or(FOLDER_PLACEHOLDER));
+        ui.label("Save and select Restart. ChatGPT on the web cannot launch this program.");
+        ui.label(RichText::new("Or edit the shared configuration").strong());
+        ui.label(format!("The default is {file}. If the client sets CODEX_HOME, use config.toml there. Add the section once or update the existing one. Restart the client."));
         code(ui, pal, "mcp.codex", &setup.codex_toml);
+        ui.label("In Codex, check with codex mcp get magnetite. To pause, set enabled = false inside the section.");
         ui.label(RichText::new("To remove").strong());
-        ui.label("Delete those lines and restart. To pause Magnetite there instead, add enabled = false under them.");
+        ui.label("Remove the server in the app or delete its [mcp_servers.magnetite] section. Keep other sections and restart affected clients. For a Codex user entry, you can also run this command.");
+        code(ui, pal, "mcp.codex_remove", "codex mcp remove magnetite");
     });
 
     client(ui, "Claude Code", |ui| {
-        ui.label(if windows { "Run in PowerShell:" } else { "Run in a terminal:" });
+        ui.label("This adds Magnetite to all your projects. Remove an existing user entry before adding it again. For this project only, use --scope local for both add and remove.");
+        ui.label(if windows { "Run in PowerShell" } else { "Run in a terminal" });
         code(ui, pal, "mcp.claude_code", &setup.claude_code);
+        ui.label("Check with claude mcp get magnetite and /mcp in Claude Code.");
         ui.label(RichText::new("To remove").strong());
-        code(ui, pal, "mcp.claude_code_remove", "claude mcp remove magnetite");
+        code(ui, pal, "mcp.claude_code_remove", "claude mcp remove --scope user magnetite");
     });
     notice(
         ui,
-        "The setup names the data folder this window uses. If you switch folders (Settings > Data & storage), set the assistant up again. \
-         To block every assistant at once, turn off Allow assistants above.",
+        "Test with a task or note you recognize. If you move the program or switch folders, update the assistant’s entry. \
+         To stop sharing the old folder, turn off Allow assistants there before switching. Removing an entry leaves your data intact.",
     );
 }
 
@@ -319,7 +332,7 @@ mod tests {
         // No full path, no guess: a placeholder and a warning.
         assert_eq!(super::server_args(Path::new("")), None);
         let unknown = Setup::new(Path::new(""));
-        assert!(unknown.folder_unknown && unknown.claude_json.contains(FOLDER_PLACEHOLDER), "{}", unknown.claude_json);
+        assert!(unknown.folder.is_none() && unknown.claude_json.contains(FOLDER_PLACEHOLDER), "{}", unknown.claude_json);
         // A folder given relative to where Magnetite started, in full.
         let relative = Setup::new(Path::new("some/data"));
         let whole = std::env::current_dir().unwrap().join("some/data").display().to_string();

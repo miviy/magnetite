@@ -268,7 +268,11 @@ pub fn run_in_app(st: &mut AppState, tool: &str, args: &Value) -> Outcome {
         }
         return Err(refused.message());
     }
-    let writes = tools::writes(tool, args);
+    let writes = tools::check_write(tool, args)?;
+    let manage = manage::handles(tool, args);
+    if manage {
+        st.notes.scan();
+    }
     let mut args = std::borrow::Cow::Borrowed(args);
     // The note the call changes, and its content hash before the change.
     let mut target: Option<(String, u64)> = None;
@@ -278,7 +282,11 @@ pub fn run_in_app(st: &mut AppState, tool: &str, args: &Value) -> Outcome {
             let path = args.get("path").and_then(Value::as_str).filter(|_| action(args) != "create");
             path.and_then(|p| tools::resolve_note(&st.notes, p).ok())
         };
-        let named = existing(&args, st);
+        let named = if manage {
+            Some(manage::resolve_item(st, args.get("path").and_then(Value::as_str).ok_or("path is required")?)?)
+        } else {
+            existing(&args, st)
+        };
         let open_rel = st.open_note.as_ref().map(|n| n.rel.clone());
         if st.open_note.as_ref().is_some_and(|n| n.is_dirty()) {
             if !st.save_open_note() {
@@ -297,13 +305,14 @@ pub fn run_in_app(st: &mut AppState, tool: &str, args: &Value) -> Outcome {
                 }
             }
         }
-        target = existing(&args, st).and_then(|rel| st.notes.open(&rel).ok().map(|n| (rel, n.saved_hash)));
+        if !manage {
+            target = existing(&args, st).and_then(|rel| st.notes.open(&rel).ok().map(|n| (rel, n.saved_hash)));
+        }
     }
     let args = args.as_ref();
     // What a deletion would take away, for its Undo.
     let task_before = (tool == "tasks" && action(args) == "delete").then(|| id(args).and_then(|id| st.store.task(id).cloned())).flatten();
     let event_before = (tool == "calendar" && action(args) == "delete").then(|| id(args).and_then(|id| st.events.event(id).cloned())).flatten();
-    let manage = manage::handles(tool, args);
     let (mut outcome, touched) = if manage {
         // Renaming, moving and trashing go the sidebar's way, on the live state.
         (manage::call(st, args), Vec::new())
@@ -477,29 +486,27 @@ fn run_on_files(root: &Path, tool: &str, args: &Value) -> Outcome {
     let settings = read_settings(&storage)?;
     // Before any file is read for the call. tools::call checks again.
     access::check(&settings.mcp, tool, args).map_err(|r| r.message())?;
+    let writes = tools::check_write(tool, args)?;
     if manage::handles(tool, args) {
         return manage_on_files(storage, settings, args);
     }
     // A link is written by the name it is found by, old names included.
-    let needs_tasks = matches!(tool, "agenda" | "tasks") || (tool == "notes" && action(args) == "link");
-    let needs_events = matches!(tool, "agenda" | "calendar");
+    let needs_tasks = tool == "tasks" || (tool == "agenda" && settings.mcp.tasks_read) || (tool == "notes" && action(args) == "link");
+    let needs_events = tool == "calendar" || (tool == "agenda" && settings.mcp.calendar_read);
     let mut store = if needs_tasks { read_tasks(&storage)? } else { TaskStore::default() };
     let mut events = if needs_events { read_events(&storage)? } else { EventStore::default() };
     let mut notes = NoteStore::new(storage.notes_root());
     notes.image_folder = crate::notes::images::attach::clean_folder(&settings.image_folder)
         .unwrap_or_else(|| crate::model::DEFAULT_IMAGE_FOLDER.to_owned());
     notes.markdown_in_text = settings.markdown_in_text;
-    let loaded_at = fs::metadata(storage.tasks_path())
-        .and_then(|m| m.modified())
-        .map_or_else(|_| crate::model::now(), |t| chrono::DateTime::<chrono::Local>::from(t).naive_local());
-    let mut history = TaskHistory::new(storage.task_history_path(), &store, loaded_at);
+    let mut history = (writes && tool == "tasks").then(|| task_history(&storage, &store));
     let mut cx = Cx { store: &mut store, events: &mut events, notes: &mut notes, settings: &settings, now: crate::model::now(), touched: Vec::new() };
     let mut outcome = tools::call(&mut cx, tool, args);
-    if outcome.is_err() || !tools::writes(tool, args) {
+    if outcome.is_err() || !writes {
         return outcome;
     }
     let mut warning = None;
-    if needs_tasks && store.dirty {
+    if let Some(history) = history.as_mut().filter(|_| store.dirty) {
         if let Err(e) = history.record(&store) {
             warning = Some(format!("(earlier versions of tasks couldn't be kept: {e})"));
         }
@@ -517,21 +524,27 @@ fn run_on_files(root: &Path, tool: &str, args: &Value) -> Outcome {
     outcome
 }
 
+fn task_history(storage: &Storage, store: &TaskStore) -> TaskHistory {
+    let loaded_at = fs::metadata(storage.tasks_path())
+        .and_then(|m| m.modified())
+        .map_or_else(|_| crate::model::now(), |t| chrono::DateTime::<chrono::Local>::from(t).naive_local());
+    TaskHistory::new(storage.task_history_path(), store, loaded_at)
+}
+
 /// Rename, move, trash or list the links of notes with the window closed:
 /// on an app state loaded for the call (without the window's start-up
 /// housekeeping), so links follow as they do in the window.
 fn manage_on_files(storage: Storage, settings: Settings, args: &Value) -> Outcome {
     let store = read_tasks(&storage)?;
-    let loaded_at = fs::metadata(storage.tasks_path())
-        .and_then(|m| m.modified())
-        .map_or_else(|_| crate::model::now(), |t| chrono::DateTime::<chrono::Local>::from(t).naive_local());
-    let history = TaskHistory::new(storage.task_history_path(), &store, loaded_at);
-    let image_folder = crate::notes::images::attach::clean_folder(&settings.image_folder);
+    // Link queries need the aliases, but never a copy of every task.
+    let history = if action(args) == "links" {
+        TaskHistory::new(storage.task_history_path(), &TaskStore::default(), crate::model::now())
+    } else {
+        task_history(&storage, &store)
+    };
     // Read as it is: an unreadable one is left for the window to set aside.
     let (note_order, order_err) = storage.peek_note_order();
     let mut st = AppState::from_parts(storage, settings, store, EventStore::default(), history, note_order);
-    st.notes.image_folder = image_folder.unwrap_or_else(|| crate::model::DEFAULT_IMAGE_FOLDER.to_owned());
-    st.notes.scan();
     let mut said: Vec<String> = order_err.into_iter().collect();
     let mut outcome = manage::call(&mut st, args);
     // Task links to the notes, and naming records, moved with them.
@@ -1132,6 +1145,50 @@ mod tests {
 
     fn save_settings(root: &Path, mcp: crate::model::McpSettings) {
         Storage::new(root.to_path_buf()).save_settings(&Settings { mcp, ..Settings::default() }).unwrap();
+    }
+
+    #[test]
+    fn ambiguous_moves_and_deletes_require_an_explicit_target() {
+        let root = tmpdir("ambiguous-note");
+        save_settings(&root, access::everything());
+        let notes = root.join(storage::NOTES_DIR);
+        fs::create_dir_all(notes.join("Project")).unwrap();
+        fs::write(notes.join("Project/Inside.md"), "inside").unwrap();
+        fs::write(notes.join("Project.md"), "outside").unwrap();
+        for name in ["Project", "project"] {
+            let read = run(&root, "notes", &json!({"action":"read","path":name})).unwrap();
+            assert!(read.contains("outside"));
+            for args in [json!({"action":"delete","path":name}), json!({"action":"move","path":name,"to":"New"})] {
+                assert!(run(&root, "notes", &args).unwrap_err().contains("Ambiguous"));
+            }
+        }
+        assert!(run(&root, "notes", &json!({"action":"delete","path":"Project.md","query":"Other"})).is_err());
+        assert!(run(&root, "notes", &json!({"action":"delete","path":"Project.md/"})).is_err());
+        run(&root, "notes", &json!({"action":"move","path":"Project/","to":"New"})).unwrap();
+        assert!(notes.join("New/Inside.md").exists());
+        run(&root, "notes", &json!({"action":"delete","path":"Project.md"})).unwrap();
+        assert!(!notes.join("Project.md").exists());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn the_agenda_does_not_load_unshared_stores() {
+        let root = tmpdir("partial-agenda");
+        let storage = Storage::new(root.clone());
+        let mut mcp = access::recommended();
+        mcp.calendar_read = false;
+        save_settings(&root, mcp.clone());
+        fs::create_dir_all(root.join(storage::CALENDAR_DIR)).unwrap();
+        fs::write(storage.calendar_path(), "broken").unwrap();
+        run(&root, "tasks", &json!({"action":"add","title":"Sample","due":"today"})).unwrap();
+        assert!(run(&root, "agenda", &json!({})).unwrap().contains("Sample"));
+        fs::remove_file(storage.calendar_path()).unwrap();
+        fs::write(storage.tasks_path(), "broken").unwrap();
+        mcp.calendar_read = true;
+        mcp.tasks_read = false;
+        save_settings(&root, mcp);
+        assert!(run(&root, "agenda", &json!({})).unwrap().contains("Tasks aren't shared"));
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

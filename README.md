@@ -57,32 +57,62 @@ Magnetite can update itself when it can write to the folder it is installed in. 
 
 ## Connect an AI assistant
 
-Magnetite includes an [MCP](https://modelcontextprotocol.io) server, so Claude or ChatGPT can answer "what do I need to do today?", add and finish tasks, put events on your calendar, and read, search and write your notes. It runs on your computer and your assistant starts it: there is nothing to sign up for and nothing to keep running. What the assistant reads (a task list, a note) goes to that assistant's service like anything else you share in the chat.
+Magnetite includes a local [MCP](https://modelcontextprotocol.io) server for tasks, events and notes. Your assistant starts it when needed. What it reads can go to the assistant's service like anything else you share in a chat.
 
-Assistants are off until you let them in: turn on **Allow assistants** in **Settings > AI assistants** first. Magnetite never adds itself to an assistant; you set each one up yourself as below.
+1. Keep Magnetite where you plan to run it. On macOS, move Magnetite.app to Applications and open it there before copying the setup.
+2. Open the folder you want to share. In **Settings → AI assistants**, check the folder, turn on **Allow assistants** and review the permissions. All clients connected to this folder share them.
+3. Use the **Copy** buttons on that page for your system. Choose one setup method per client. The program and data folder must both be accessible where the client runs, including in WSL or a remote session.
+4. After restarting the client, ask it to list a task or note you recognize. If it tried connecting while access was off, restart the connection.
 
-The server is the Magnetite program itself, started as `magnetite mcp`. Give your assistant the program's full path. For the app built by `./scripts/bundle-macos.sh`, that is `…/target/Magnetite.app/Contents/MacOS/magnetite`. **Settings > AI assistants** shows the exact setup for your copy, with the program's path filled in and a Copy button, and how to remove it again.
+The command is the full path to the Magnetite executable. The three separate arguments are `mcp`, `--data-dir` and the full folder path. Keep each path together even if it contains spaces. Without `--data-dir`, the assistant's environment (`MAGNETITE_DIR` or `TEMPO_DIR`) or saved folder can select a different collection. Replace both example paths below or use the generated setup.
 
-- **Claude Desktop**: Settings > Developer > Edit Config, then add Magnetite to `claude_desktop_config.json` and restart Claude:
+### Claude Desktop
 
-  ```json
-  {
-    "mcpServers": {
-      "magnetite": { "command": "/full/path/to/magnetite", "args": ["mcp"] }
+Open **Settings → Developer → Edit Config**. Use the entire example only for an empty file. If the file has preferences, merge the `mcpServers` field into the existing object. If it already lists servers, add or update only `magnetite` inside `mcpServers`. Save, fully quit Claude and reopen it.
+
+```json
+{
+  "mcpServers": {
+    "magnetite": {
+      "command": "/full/path/to/magnetite",
+      "args": ["mcp", "--data-dir", "/full/path/to/data-folder"]
     }
   }
-  ```
+}
+```
 
-- **Claude Code**: `claude mcp add --scope user magnetite -- /full/path/to/magnetite mcp`
-- **ChatGPT desktop app and Codex**: in ChatGPT, Settings > MCP servers > Add server, choose STDIO, and enter the path with the argument `mcp`. Save the server, then select **Restart**. Or add it to `~/.codex/config.toml`, which ChatGPT and Codex share:
+To remove, delete just the `magnetite` entry, check the commas, save and restart. The [default file](https://modelcontextprotocol.io/docs/develop/connect-local-servers) is `~/Library/Application Support/Claude/claude_desktop_config.json` on macOS, `%APPDATA%\Claude\claude_desktop_config.json` on Windows and `~/.config/Claude/claude_desktop_config.json` on Linux.
 
-  ```toml
-  [mcp_servers.magnetite]
-  command = "/full/path/to/magnetite"
-  args = ["mcp"]
-  ```
+### Claude Code
 
-  ChatGPT on the web can't start programs on your computer, so use the desktop app.
+Run the generated command in a terminal (PowerShell on Windows). The default setup applies to all your projects.
+
+```sh
+claude mcp add --scope user magnetite -- '/full/path/to/magnetite' mcp --data-dir '/full/path/to/data-folder'
+claude mcp get magnetite
+```
+
+Check `/mcp` in Claude Code. To remove or replace the user entry, run `claude mcp remove --scope user magnetite` before adding it again. For just the current project, use `--scope local` for both commands.
+
+### ChatGPT desktop and Codex
+
+In **ChatGPT desktop → Settings → MCP servers → Add server**, name the server `magnetite`, choose **STDIO** and enter the program and arguments shown in Magnetite. Save and select **Restart**. ChatGPT on the web cannot launch this local program.
+
+Alternatively, edit the [shared configuration](https://developers.openai.com/codex/mcp/). The default is `~/.codex/config.toml` on macOS and Linux or `%USERPROFILE%\.codex\config.toml` on Windows. If the client sets `CODEX_HOME`, use `config.toml` there. Check for project overrides in trusted projects. Add this section once or update the existing one, then restart the client.
+
+```toml
+[mcp_servers.magnetite]
+command = "/full/path/to/magnetite"
+args = ["mcp", "--data-dir", "/full/path/to/data-folder"]
+```
+
+Check with `codex mcp get magnetite`. To pause, set `enabled = false` within the section. To disconnect, remove the server in the app, run `codex mcp remove magnetite` for the user entry, or delete its entire TOML section including optional settings. Keep neighboring sections intact. Restart affected clients.
+
+### Changing folders or turning off access
+
+**Allow assistants** starts off, including when you start fresh in a new folder. Turning it off stops the listener for this folder, blocks new MCP sessions and refuses data requests in existing sessions. If you switch or copy folders, an existing client entry can still reach the old folder. Turn off access there before switching if you want to stop sharing it. After moving the program or changing folders, update the entry using the new setup. Removing an entry leaves your data intact.
+
+### What assistants can do
 
 The assistant gets four tools, kept small so they take little of its attention: **agenda** (overdue tasks, each day's events and due tasks, tasks in progress), **tasks**, **notes** and **calendar**. Dates can be written as `2026-12-12 17:00` or in words like `fri 5pm`, the same as the quick-add bar. Besides reading and writing notes, an assistant can rename or move a note or folder (into new folders if needed), move it to the trash, add a link to another note, and list what a note links to and what links to it. When a note moves, the links to it in other notes are updated the same way as when you move it yourself.
 
@@ -90,11 +120,9 @@ Magnetite asks the assistant to look at your agenda before it answers anything a
 
 While Magnetite is open, the assistant's changes go through the window: they show up at once and are saved right away, a note at the bottom says what changed, and a task or a whole event the assistant deleted can be brought back with its **Undo**. Deleting one occurrence of a repeating event has no Undo. Unsaved typing in the open note is saved first, so nothing you wrote is overwritten. While Magnetite is closed, the server works on the files directly, one change at a time. Either way, edited notes and tasks keep their earlier versions in their history.
 
-Settings > AI assistants shows each setup with the program and the Magnetite folder in use filled in. Setting it up by hand, add `--data-dir /path/to/folder` after `mcp` to use a folder other than the saved one.
+**What an assistant may do** is up to you, in Settings > AI assistants. Each kind of data has its own switches: see, add, change and delete tasks; see, add, change and delete events; read, create and append to, replace or edit (and link), rename and move, and delete notes. An assistant can only add, change or delete where it may also see, since its answers show what is there. The recommended settings let an assistant see and add everything and change what Magnetite keeps earlier versions of (tasks and notes); deleting anything, changing events, and renaming or moving notes (which rewrites links in other notes) are off until you turn them on. A refused call changes nothing. When the window is open it shows which permission blocked the call. These switches cover Magnetite's own tools; an assistant that can also run commands or edit files on your computer isn't limited by them.
 
-**What an assistant may do** is up to you, in Settings > AI assistants. Each kind of data has its own switches: see, add, change and delete tasks; see, add, change and delete events; read, create and append to, replace or edit (and link), rename and move, and delete notes. An assistant can only add, change or delete where it may also see, since its answers show what is there. The recommended settings let an assistant see and add everything and change what Magnetite keeps earlier versions of (tasks and notes); deleting anything, changing events, and renaming or moving notes (which rewrites links in other notes) are off until you turn them on. A call that isn't allowed changes nothing, and Magnetite shows a note saying what was blocked. **Allow assistants** (off at first) turns it all off at once: Magnetite stops listening, `magnetite mcp` won't start, and a running one refuses every call. These switches cover Magnetite's own tools; an assistant that can also run commands or edit files on your computer isn't limited by them.
-
-To remove Magnetite from an assistant, delete the `magnetite` entry you added (Claude Desktop: from `mcpServers`; ChatGPT and Codex: the `[mcp_servers.magnetite]` lines), or run `claude mcp remove magnetite`, then restart the assistant.
+For repeating events, supply `date` to change or delete one occurrence. An update without a date changes the series. Deleting the whole series requires `series=true`. For notes, use the full filename or a trailing slash for a folder if their names overlap. Text edits need a unique `find` and an explicit `replace` (empty to remove the match). Large agendas and long notes include instructions for reading the next page.
 
 ## Releases
 
