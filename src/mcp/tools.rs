@@ -858,6 +858,18 @@ fn inserted(old: &str, text: &str) -> String {
     if newline(old) == "\r\n" { lf.replace('\n', "\r\n") } else { lf }
 }
 
+/// Comparing the first and last hits catches overlapping matches too,
+/// without collecting every position in a repetitive note.
+fn unique_match(text: &str, find: &str) -> Result<usize, String> {
+    let Some(at) = text.find(find) else {
+        return Err("find wasn't found in the note (it must match exactly, including spaces)".into());
+    };
+    if text.rfind(find) != Some(at) {
+        return Err("find occurs more than once. Include more text around it so it occurs once".into());
+    }
+    Ok(at)
+}
+
 /// Reads expose LF. Map the unique match back to the original byte range,
 /// even when the file has a mixture of LF and CRLF.
 fn edit_text(old: &str, find: &str, replace: &str) -> Result<String, String> {
@@ -865,14 +877,7 @@ fn edit_text(old: &str, find: &str, replace: &str) -> Result<String, String> {
     let view = lf(old);
     let needle = lf(find);
     let find = needle.as_deref().unwrap_or(find);
-    let mut matches = view.as_deref().unwrap_or(old).match_indices(find);
-    let Some((at, _)) = matches.next() else {
-        return Err("find wasn't found in the note (it must match exactly, including spaces)".into());
-    };
-    let count = 1 + matches.count();
-    if count != 1 {
-        return Err(format!("find occurs {count} times; include more text around it so it occurs once"));
-    }
+    let at = unique_match(view.as_deref().unwrap_or(old), find)?;
     let original = |mut offset: usize| {
         if view.is_none() {
             return offset;
@@ -1063,11 +1068,7 @@ fn link_note(cx: &mut Cx, a: &Args) -> Outcome {
                 (new, at, 0)
             }
             Some(find) => {
-                let at = match old.match_indices(find).map(|(i, _)| i).collect::<Vec<_>>()[..] {
-                    [at] => at,
-                    [] => return Err("find wasn't found in the note (it must match exactly, including spaces)".into()),
-                    ref many => return Err(format!("find occurs {} times; include more text around it so it occurs once", many.len())),
-                };
+                let at = unique_match(old, find)?;
                 // The text that shows as a link, found in one pass.
                 if markdown::link_text_ranges(old).iter().any(|r| r.start < at + find.len() && at < r.end) {
                     return Err("find is already part of a link".into());
@@ -1839,7 +1840,7 @@ mod tests {
         assert!(w.root.join("Notes database/School/.history").is_dir(), "replaced text is kept as a version");
 
         let e = w.call("notes", json!({"action": "edit", "path": "School/Plan.md", "find": "- ", "replace": "* "})).unwrap_err();
-        assert!(e.starts_with("find occurs 2 times"), "{e}");
+        assert!(e.starts_with("find occurs more than once"), "{e}");
         assert!(w.call("notes", json!({"action": "edit", "path": "Plan", "find": "absent", "replace": ""})).is_err());
         assert!(w.call("notes", json!({"action": "read", "path": "Missing"})).unwrap_err().starts_with("No note"));
         assert_eq!(std::fs::read_to_string(w.root.join("Notes database/School/Plan.md")).unwrap(), text, "failed edits leave the note");
@@ -1858,6 +1859,22 @@ mod tests {
         assert!(w.call("notes", json!({"action": "create", "path": "../escape", "text": "x"})).is_err());
         assert!(w.call("notes", json!({"action": "create", "path": "Pics.assets/x", "text": "x"})).is_err());
         assert!(!w.root.join("escape.md").exists());
+    }
+
+    #[test]
+    fn overlapping_matches_never_edit_or_link_the_first_hit() {
+        let mut w = World::new("overlap");
+        let text = "One\r\néaéaé";
+        w.ok("notes", json!({"action": "create", "path": "Draft", "text": text}));
+        w.ok("notes", json!({"action": "create", "path": "Plan", "text": ""}));
+        for args in [
+            json!({"action": "edit", "path": "Draft", "find": "éaé", "replace": "X"}),
+            json!({"action": "link", "path": "Draft", "find": "éaé", "to": "Plan"}),
+        ] {
+            let error = w.call("notes", args).unwrap_err();
+            assert!(error.starts_with("find occurs more than once"), "{error}");
+            assert_eq!(std::fs::read_to_string(w.root.join("Notes database/Draft.md")).unwrap(), text);
+        }
     }
 
     #[test]
