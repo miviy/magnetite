@@ -61,6 +61,13 @@ fn yes() -> bool {
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Calendar {
+    /// Older files have no creation date. An event's start is not its creation day.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub created: Option<NaiveDateTime>,
+    /// Older parents without a creation timestamp get an identity when
+    /// archiving. Their creation day remains unknown for date filters.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub archive_identity: Option<i64>,
     pub id: Id,
     pub name: String,
     #[serde(default = "model::default_list_color")]
@@ -82,6 +89,9 @@ impl Calendar {
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Event {
+    /// Older files have no creation date. An event's start is not its creation day.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub created: Option<NaiveDateTime>,
     pub id: Id,
     pub calendar: Id,
     pub title: String,
@@ -122,6 +132,7 @@ impl Event {
     pub fn new(calendar: Id, title: impl Into<String>, start: NaiveDateTime, end: NaiveDateTime) -> Self {
         Self {
             id: 0,
+            created: None,
             calendar,
             title: title.into(),
             start,
@@ -315,6 +326,12 @@ pub struct EventStore {
     pub next_id: Id,
     #[serde(default)]
     pub calendars: Vec<Calendar>,
+    /// Empty local calendar supplied while all local calendars are archived.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub archive_placeholder: Option<Calendar>,
+    /// Saved with a restore so a cleanup retry never overwrites later edits.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeSet::is_empty")]
+    pub pending_archive_cleanup: std::collections::BTreeSet<u64>,
     #[serde(default)]
     pub events: Vec<Event>,
     /// Show task due dates alongside events.
@@ -334,7 +351,7 @@ fn one() -> Id {
 
 impl Default for EventStore {
     fn default() -> Self {
-        Self { next_id: 1, calendars: Vec::new(), events: Vec::new(), show_tasks: true, default_calendar: 0, dirty: false }
+        Self { next_id: 1, archive_placeholder: None, pending_archive_cleanup: Default::default(), calendars: Vec::new(), events: Vec::new(), show_tasks: true, default_calendar: 0, dirty: false }
     }
 }
 
@@ -411,7 +428,7 @@ impl EventStore {
     pub fn add_calendar(&mut self, name: &str, color: [u8; 3]) -> Id {
         let id = self.alloc_id();
         let order = self.calendars.iter().map(|c| c.order).max().unwrap_or(0).saturating_add(1);
-        self.calendars.push(Calendar { id, name: model::clean_name(name, "Calendar"), color, visible: true, order, feed: None });
+        self.calendars.push(Calendar { archive_identity: None, created: Some(chrono::Local::now().naive_local()), id, name: model::clean_name(name, "Calendar"), color, visible: true, order, feed: None });
         self.dirty = true;
         id
     }
@@ -540,6 +557,13 @@ impl EventStore {
 
     /// Add an event (its id is assigned here); returns the new id.
     pub fn insert(&mut self, mut e: Event) -> Id {
+        e.created = Some(model::now());
+        self.reinsert(e)
+    }
+
+    /// Undo may need a fresh ID or a different writable calendar, but the
+    /// original creation date (including unknown) still belongs to the event.
+    pub fn reinsert(&mut self, mut e: Event) -> Id {
         e.id = self.alloc_id();
         if self.calendar(e.calendar).is_none_or(Calendar::read_only) {
             e.calendar = self.writable_default();
@@ -567,6 +591,7 @@ impl EventStore {
             match existing {
                 Some(pos) => {
                     e.id = self.events[pos].id;
+                    e.created = self.events[pos].created;
                     e.normalize();
                     self.events[pos] = e;
                     updated += 1;
@@ -903,7 +928,7 @@ mod tests {
         assert!(!long.occurs_at(dt(2027, 1, 20, 10, 0)));
         let last = NaiveDate::MAX.and_time(NaiveTime::MIN);
         let mut s = EventStore::default();
-        s.calendars.push(Calendar { id: 1, name: "A".into(), color: [0; 3], visible: true, order: 0, feed: None });
+        s.calendars.push(Calendar { archive_identity: None, created: None, id: 1, name: "A".into(), color: [0; 3], visible: true, order: 0, feed: None });
         let mut edge = Event::new(1, "Edge", last, last);
         edge.all_day = true;
         edge.id = 2;
@@ -953,7 +978,7 @@ mod tests {
     #[test]
     fn normalize_repairs_hand_edits_and_keeps_a_local_calendar() {
         let mut s = EventStore::default();
-        let mut feed_only = Calendar { id: 3, name: "Feed".into(), color: [0; 3], visible: true, order: 0, feed: None };
+        let mut feed_only = Calendar { archive_identity: None, created: None, id: 3, name: "Feed".into(), color: [0; 3], visible: true, order: 0, feed: None };
         feed_only.feed = Some(Feed { url: "https://example.com/a.ics".into(), refresh_min: 60, fetched: None, error: None });
         s.calendars.push(feed_only);
         let mut bad = Event::new(99, "  ", dt(2026, 11, 2, 10, 0), dt(2026, 11, 2, 9, 0));

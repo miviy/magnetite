@@ -75,6 +75,10 @@ pub struct Entry {
     /// then stays this day's record even if it stops repeating.
     #[serde(default, skip_serializing_if = "is_false")]
     pub repeats: bool,
+    /// Original ordinal while earlier tasks are archived. Only gaps need
+    /// storage. This keeps separate archive operations in the same order.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    slot: Option<usize>,
 }
 
 fn is_zero(n: &u32) -> bool {
@@ -87,7 +91,11 @@ fn is_false(b: &bool) -> bool {
 
 impl Entry {
     fn new(t: &Task) -> Self {
-        Self { task: t.id, seen: t.completions, repeats: t.recurrence.is_some() }
+        Self { task: t.id, seen: t.completions, repeats: t.recurrence.is_some(), slot: None }
+    }
+
+    pub(crate) fn archive_position(mut self, index: usize) -> (usize, Self) {
+        (self.slot.take().unwrap_or(index), self)
     }
 }
 
@@ -118,8 +126,43 @@ impl Plan {
         self.days.get(&day).map_or(&[], Vec::as_slice)
     }
 
+    /// Restore in ascending position order. A retry after saving the plan
+    /// but before removing the archive record must not duplicate entries.
+    pub fn restore_positions(&mut self, store: &TaskStore, positions: &mut [(NaiveDate, usize, Entry)]) {
+        if positions.is_empty() { return; }
+        let tasks = index(store);
+        // Someone may have replanned the restored task before retrying cleanup.
+        let mut open: std::collections::HashSet<_> = self.days.values().flatten()
+            .filter(|e| tasks.get(&e.task).is_some_and(|t| !is_record(e, t))).map(|e| e.task).collect();
+        positions.sort_by_key(|(day, index, _)| (*day, *index));
+        for group in positions.chunk_by(|a, b| a.0 == b.0) {
+            let entries = self.days.entry(group[0].0).or_default();
+            let mut ids: std::collections::HashSet<_> = entries.iter().map(|e| e.task).collect();
+            let mut merged = Vec::with_capacity(entries.len() + group.len());
+            let mut existing = entries.drain(..).enumerate().map(|(i,e)| e.archive_position(i)).peekable();
+            // Each saved position already includes gaps from earlier batches.
+            // A task left in both stores after a crash still occupies one slot.
+            let mut push = |index: usize, mut e: Entry| {
+                e.slot = (index > merged.len()).then_some(index);
+                merged.push(e);
+            };
+            for &(_, index, entry) in group {
+                let Some(task) = tasks.get(&entry.task) else { continue };
+                if ids.insert(entry.task) && (is_record(&entry, task) || open.insert(entry.task)) {
+                    while let Some((i, e)) = existing.next_if(|(i,_)| *i < index) {
+                        push(i, e);
+                    }
+                    push(index, entry);
+                    self.dirty = true;
+                }
+            }
+            for (i, e) in existing { push(i, e); }
+            *entries = merged;
+            if entries.is_empty() { self.days.remove(&group[0].0); }
+        }
+    }
+
     /// Every planned day, in date order.
-    #[cfg(test)]
     pub fn days(&self) -> impl Iterator<Item = (NaiveDate, &[Entry])> {
         self.days.iter().map(|(d, v)| (*d, v.as_slice()))
     }
@@ -154,7 +197,7 @@ impl Plan {
     /// Returns false when nothing changed, or when `t` was done on `day`.
     pub fn plan(&mut self, t: &Task, day: NaiveDate, before: Option<Id>) -> bool {
         let entry = Entry::new(t);
-        if (self.day(day).contains(&entry) && before.is_none()) || self.done_on(t, day) {
+        if (self.day(day).iter().any(|e| Entry { slot: None, ..*e } == entry) && before.is_none()) || self.done_on(t, day) {
             return false;
         }
         self.remove_where(|d, e| e.task == t.id && (d == day || !is_record(e, t)));
@@ -180,6 +223,8 @@ impl Plan {
             if next == *v {
                 return false;
             }
+            // The gaps belong to the day, not the moved task.
+            for (e, previous) in next.iter_mut().zip(v.iter()) { e.slot = previous.slot; }
             *v = next;
             self.dirty = true;
             return true;
@@ -265,12 +310,17 @@ impl Plan {
         }
         let before = self.days.values().map(Vec::len).sum::<usize>();
         for (day, entries) in &mut self.days {
-            let mut seen_here: Vec<Id> = Vec::new();
-            entries.retain(|e| {
+            let mut seen_here = std::collections::HashSet::new();
+            let mut index = 0;
+            entries.retain_mut(|e| {
+                let slot = e.slot.unwrap_or(index);
+                index += 1;
                 let Some(t) = tasks.get(&e.task) else { return false };
-                let keep = !seen_here.contains(&e.task) && (is_record(e, t) || latest.get(&e.task) == Some(day));
-                seen_here.push(e.task);
-                keep
+                if !is_record(e, t) && latest.get(&e.task) != Some(day) { return false; }
+                // Preserve the slots to the right of an archived item, even
+                // if the next archive happens after restarting Magnetite.
+                if slot > seen_here.len() { e.slot = Some(slot); }
+                seen_here.insert(e.task)
             });
         }
         self.days.retain(|_, v| !v.is_empty());
@@ -295,7 +345,13 @@ impl Plan {
     fn insert(&mut self, day: NaiveDate, entry: Entry, before: Option<Id>) {
         let v = self.days.entry(day).or_default();
         let at = before.and_then(|b| v.iter().position(|e| e.task == b)).unwrap_or(v.len());
-        v.insert(at, entry);
+        // Keep the preceding gaps when adding or moving a task to this day.
+        let slot = v.get(at).and_then(|e| e.slot)
+            .or_else(|| at.checked_sub(1).and_then(|i| v[i].slot).map(|i| i.saturating_add(1)));
+        for e in &mut v[at..] {
+            if let Some(i) = &mut e.slot { *i = i.saturating_add(1); }
+        }
+        v.insert(at, Entry { slot, ..entry });
         self.dirty = true;
     }
 

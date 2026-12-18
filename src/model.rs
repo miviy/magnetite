@@ -259,6 +259,9 @@ pub struct Task {
     /// an interrupted restore finish its archive cleanup after later edits.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub restored_from: Option<u64>,
+    /// A deliberate restore overrides automatic archiving for this completion.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub keep_completed: Option<NaiveDateTime>,
 }
 
 impl Task {
@@ -289,6 +292,7 @@ impl Task {
             completed: None,
             completions: 0,
             restored_from: None,
+            keep_completed: None,
         }
     }
 
@@ -410,6 +414,12 @@ pub struct Folder {
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct List {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub created: Option<NaiveDateTime>,
+    /// Older parents without a creation timestamp get an identity when
+    /// archiving. Their creation day remains unknown for date filters.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub archive_identity: Option<i64>,
     pub id: Id,
     /// `None` = top level (not in a folder).
     #[serde(default)]
@@ -1264,8 +1274,17 @@ pub struct TaskStore {
     pub folders: Vec<Folder>,
     #[serde(default)]
     pub lists: Vec<List>,
+    /// Empty inbox supplied while all lists are archived.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub archive_placeholder: Option<List>,
+    /// Saved with a restore so a cleanup retry never overwrites later edits.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeSet::is_empty")]
+    pub pending_archive_cleanup: std::collections::BTreeSet<u64>,
     #[serde(default)]
     pub tasks: Vec<Task>,
+    /// Original creation days saved before an atomic edit replaces a note.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub note_created: std::collections::BTreeMap<String, NaiveDate>,
     /// First-line names assigned by the editor, keyed by note path. A missing
     /// entry means the filename belongs to the user (including older notes).
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
@@ -1453,7 +1472,7 @@ impl TaskStore {
         let id = self.alloc_id();
         let order = self.lists.iter().map(|l| l.order).max().unwrap_or(0).saturating_add(1);
         let color = LIST_COLORS[(self.lists.len()) % LIST_COLORS.len()];
-        self.lists.push(List { id, folder, name: clean_name(name, "List"), color, order });
+        self.lists.push(List { archive_identity: None, created: Some(Local::now().naive_local()), id, folder, name: clean_name(name, "List"), color, order });
         self.dirty = true;
         id
     }
@@ -1641,6 +1660,7 @@ impl TaskStore {
         let mut t = self.task(id)?.clone();
         t.title.push_str(" (copy)");
         t.restored_from = None;
+        t.keep_completed = None;
         t.created = now();
         t.completed = None;
         t.status = if t.status == Status::Done { Status::Todo } else { t.status };
@@ -1655,6 +1675,7 @@ impl TaskStore {
     /// instead of marking it done. Returns `true` if it was rolled forward.
     pub fn set_status(&mut self, id: Id, status: Status) -> bool {
         let Some(t) = self.task_mut(id) else { return false };
+        if status != t.status { t.keep_completed = None; }
         if status == Status::Done && t.status != Status::Done {
             t.snoozed_until = None;
             if let Some(next) = t.recurrence.and_then(|rule| rule.next_on_completion(t.due, today())) {
@@ -1716,18 +1737,24 @@ impl TaskStore {
         v
     }
 
+    pub fn archivable(days: u32, now: NaiveDateTime) -> impl Fn(&Task) -> bool {
+        let cutoff = now.checked_sub_signed(Duration::days(i64::from(days)));
+        move |t| days > 0 && t.is_done() && t.keep_completed != t.completed
+            && t.completed.zip(cutoff).is_some_and(|(c, cutoff)| c < cutoff)
+    }
+
     /// Remove completed tasks finished more than `days` ago.
     /// Returns them so the caller can append them to the archive file.
     pub fn take_archivable(&mut self, days: u32, now: NaiveDateTime) -> Vec<Task> {
         if days == 0 {
             return Vec::new();
         }
-        let Some(cutoff) = now.checked_sub_signed(Duration::days(i64::from(days))) else { return Vec::new() };
+        let eligible = Self::archivable(days, now);
         let mut out = Vec::new();
         let mut i = 0;
         while i < self.tasks.len() {
             let t = &self.tasks[i];
-            if t.is_done() && t.completed.is_some_and(|c| c < cutoff) {
+            if eligible(t) {
                 out.push(self.tasks.swap_remove(i));
             } else {
                 i += 1;

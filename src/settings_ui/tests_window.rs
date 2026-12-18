@@ -350,10 +350,10 @@ fn settings_tabs_are_reachable_and_browsing_keeps_preferences_clean() {
         // exists only after an explicit click, and is released on tab change.
         let archive_is_loaded = |w: &Window| {
             w.ctx
-                .data(|d| d.get_temp::<Arc<ArchiveView>>(temp_id(ARCHIVE_ID)).is_some())
+                .data(|d| d.get_temp::<archive_ui::View>(temp_id(ARCHIVE_ID)).is_some())
         };
         assert!(!archive_is_loaded(&window));
-        let archive = "Archived tasks…";
+        let archive = "Open archive";
         window.scroll_to(archive);
         window.click_label(archive);
         assert!(archive_is_loaded(&window));
@@ -863,4 +863,31 @@ fn a_page_asked_for_while_searching_shows_that_page() {
     open_tab(&mut window.st, SettingsTab::Shortcuts);
     window.settle();
     window.position("Search and commands");
+}
+
+#[test]
+fn archive_bulk_actions_require_confirmation_and_restore_the_selection() {
+    let mut window = Window::new("archive", egui::vec2(1180.0, 760.0));
+    let list = window.st.store.inbox_id();
+    let id = window.st.store.add_task(list, "Draft outline");
+    window.st.store.add_task(list, "Unrelated");
+    window.open_page(SettingsTab::Archive);
+    window.click_label("Active");
+    window.click_label("Search names and paths");
+    window.type_text("outline");
+    assert!(window.visible("Draft outline") && !window.visible("Unrelated"));
+    window.click_label("Archive matching");
+    window.click_label("Cancel");
+    assert!(window.st.store.task(id).is_some());
+    window.click_label("Archive matching");
+    window.click_label("Confirm archive");
+    assert_eq!(window.st.store.tasks.len(), 1);
+    assert!(window.st.store.task(id).is_none());
+    window.click_label("Archived");
+    window.click_label("Clear filters");
+    window.click_label("Restore all");
+    window.click_label("Confirm restore");
+    assert_eq!(window.st.store.tasks.len(), 2);
+    assert_eq!(window.st.store.task(id).unwrap().title, "Draft outline");
+    assert!(crate::archive::browse(&window.st, true).0.is_empty());
 }

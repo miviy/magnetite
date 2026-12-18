@@ -18,7 +18,7 @@ pub(super) const NAV: [(&str, &[SettingsTab]); 3] = [
     ("Apps", &[SettingsTab::Tasks, SettingsTab::Calendar, SettingsTab::Notes, SettingsTab::Focus]),
     (
         "System",
-        &[SettingsTab::Notifications, SettingsTab::Shortcuts, SettingsTab::Mcp, SettingsTab::Advanced, SettingsTab::Updates],
+        &[SettingsTab::Notifications, SettingsTab::Shortcuts, SettingsTab::Mcp, SettingsTab::Advanced, SettingsTab::Archive, SettingsTab::Updates],
     ),
 ];
 
@@ -42,6 +42,7 @@ impl SettingsTab {
             Self::Shortcuts => "Shortcuts",
             Self::Mcp => "AI assistants",
             Self::Advanced => "Data & storage",
+            Self::Archive => "Archive",
             Self::Updates => "Updates",
         }
     }
@@ -60,6 +61,7 @@ impl SettingsTab {
             Self::Shortcuts => Icon::Keyboard,
             Self::Mcp => Icon::Plug,
             Self::Advanced => Icon::Folder,
+            Self::Archive => Icon::Archive,
             Self::Updates => Icon::ArrowDown,
         }
     }
@@ -78,7 +80,8 @@ impl SettingsTab {
             Self::Notifications => "Desktop alerts for reminders and the focus timer.",
             Self::Shortcuts => "Change, add or remove the keys for any action.",
             Self::Mcp => "Let AI assistants such as Claude use your tasks, calendar and notes, and decide what they may do.",
-            Self::Advanced => "Your Magnetite folder, exports and archived tasks.",
+            Self::Advanced => "Your Magnetite folder, exports and the archive.",
+            Self::Archive => "Move items out of your workspace or restore them to their original locations.",
             Self::Updates => "Check your version and manage automatic updates.",
         }
     }
@@ -97,6 +100,7 @@ impl SettingsTab {
             Self::Notifications => "alerts reminders",
             Self::Shortcuts => "keys hotkeys keyboard",
             Self::Mcp => "mcp ai claude chatgpt codex assistant",
+            Self::Archive => "unarchive restore reopen notes documents tasks lists events calendars bulk created date range",
             Self::Advanced => "magnetite data folder location move copy welcome setup backup export archive storage",
             Self::Updates => "version upgrade release about",
         }
@@ -223,7 +227,7 @@ pub(super) const INDEX: &[Entry] = &[
     e(T::Advanced, "Magnetite folder", "Move or change", "move copy relocate another folder location drive"),
     e(T::Advanced, "Magnetite folder", "Welcome", "setup again first run onboarding look"),
     e(T::Advanced, "Exports and archive", "Export tasks", "markdown backup save"),
-    e(T::Advanced, "Exports and archive", "Archived tasks", "completed restore reopen archive"),
+    e(T::Advanced, "Exports and archive", "Manage archived items", "completed restore reopen archive"),
     e(T::Updates, "Automatic check", "Check automatically", "updates daily automatic new version"),
     e(T::Updates, "Automatic check", "How often", "updates daily weekly monthly launch startup schedule"),
     e(T::Updates, "Automatic check", "Day", "updates weekly weekday schedule"),
@@ -401,7 +405,7 @@ pub(super) fn reset(tab: SettingsTab, s: &mut Settings, d: &Settings) {
             s.update_weekday = d.update_weekday;
             s.update_hour = d.update_hour;
         }
-        SettingsTab::Shortcuts | SettingsTab::Mcp | SettingsTab::Advanced => {}
+        SettingsTab::Shortcuts | SettingsTab::Mcp | SettingsTab::Advanced | SettingsTab::Archive => {}
     }
 }
 
@@ -414,7 +418,7 @@ pub(super) fn differs(tab: SettingsTab, s: &Settings, d: &Settings) -> bool {
 
 /// Pages that end with "Restore defaults".
 pub(super) fn has_restore(tab: SettingsTab) -> bool {
-    !matches!(tab, SettingsTab::Shortcuts | SettingsTab::Mcp | SettingsTab::Advanced)
+    !matches!(tab, SettingsTab::Shortcuts | SettingsTab::Mcp | SettingsTab::Advanced | SettingsTab::Archive)
 }
 
 #[cfg(test)]
@@ -428,7 +432,7 @@ mod tests {
             assert_eq!(pages.iter().filter(|p| *p == page).count(), 1, "{page:?}");
             assert!(!page.label().is_empty() && !page.about().is_empty());
         }
-        assert_eq!(pages.len(), 13);
+        assert_eq!(pages.len(), 14);
     }
 
     #[test]

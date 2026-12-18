@@ -15,21 +15,22 @@
 //! Search results, the archive listing and other temporary state are
 //! dropped once the dialog finishes fading out.
 
-use std::collections::VecDeque;
 use std::fmt::Write as _;
 use std::sync::Arc;
 
-use chrono::NaiveDateTime;
 use eframe::egui::{self, Align, Layout, RichText};
 
 use crate::icons::{self, Icon};
-use crate::model::{Id, List, Priority, Settings, Status, Task, TaskStore};
+use crate::model::{List, Priority, Settings, Status, Task, TaskStore};
 use crate::state::AppState;
-use crate::storage::{self, Storage};
+use crate::storage;
+#[cfg(test)]
+use crate::storage::Storage;
 use crate::theme::{self, Palette};
 use crate::widgets;
 
 mod apps;
+mod archive_ui;
 mod controls;
 mod fonts;
 mod general;
@@ -59,8 +60,9 @@ pub enum SettingsTab {
     Notifications,
     Shortcuts,
     Mcp,
-    /// "Data & storage": the data folder, exports and archived tasks.
+    /// "Data & storage": the data folder, exports and the archive.
     Advanced,
+    Archive,
     Updates,
 }
 
@@ -75,8 +77,6 @@ pub fn open_tab(st: &mut AppState, tab: SettingsTab) {
     st.show_settings = true;
 }
 
-/// Most recent archived tasks listed in the archive viewer.
-const ARCHIVE_SHOWN: usize = 200;
 /// Choices offered for the default reminder (minutes before a timed due date).
 const REMINDER_CHOICES: [u32; 5] = [5, 10, 15, 30, 60];
 /// Windows narrower than this list the pages in a menu above the page.
@@ -94,26 +94,6 @@ const SEARCH_ID: &str = "tempo.settings.search";
 
 fn temp_id(key: &str) -> egui::Id {
     egui::Id::new(key)
-}
-
-/// One archived task as listed in the viewer (only what is displayed).
-#[derive(Clone, Debug, PartialEq)]
-struct ArchivedRow {
-    record_index: usize,
-    id: Id,
-    title: String,
-    list: Id,
-    completed: Option<NaiveDateTime>,
-}
-
-/// The archive listing, loaded once when opened.
-#[derive(Clone, Debug, Default)]
-struct ArchiveView {
-    /// Newest first, at most [`ARCHIVE_SHOWN`].
-    rows: Vec<ArchivedRow>,
-    /// Number of tasks in the archive file.
-    total: usize,
-    error: Option<String>,
 }
 
 /// Only search the index when the text changes, including during a fade.
@@ -134,9 +114,7 @@ struct Pending {
     welcome: bool,
     export: bool,
     test_notification: bool,
-    toggle_archive: bool,
-    /// (archived id, reopen as not done)
-    restore: Option<(ArchivedRow, bool)>,
+    open_archive: bool,
     /// Add a font file, or check one again.
     font: Option<fonts::FontRequest>,
     update: Option<updates::Request>,
@@ -212,10 +190,8 @@ pub fn show(ctx: &egui::Context, st: &mut AppState) {
                     SettingsTab::Notifications => pending.test_notification = apps::notifications(ui, &mut s, &defaults, &mut jump),
                     SettingsTab::Shortcuts => shortcuts::page(ui, &mut s, &st.keymap, &mut recording),
                     SettingsTab::Mcp => mcp::page(ui, &mut s.mcp, &defaults.mcp, &pal, &st.storage.root),
-                    SettingsTab::Advanced => {
-                        let archive = ctx.data(|d| d.get_temp::<Arc<ArchiveView>>(temp_id(ARCHIVE_ID)));
-                        data_section(ui, st, &pal, archive.as_deref(), &mut pending);
-                    }
+                    SettingsTab::Advanced => data_section(ui, st, &mut pending),
+                    SettingsTab::Archive => archive_ui::page(ui, st),
                     SettingsTab::Updates => pending.update = updates::page(ui, &mut s, &defaults, &st.updater, &pal),
                 }
                 if pages::has_restore(tab) && controls::restore_footer(ui, tab, pages::differs(tab, &s, &defaults)) {
@@ -244,8 +220,8 @@ pub fn show(ctx: &egui::Context, st: &mut AppState) {
     }
     if previous_tab != Some(tab) {
         ctx.data_mut(|d| {
-            if previous_tab == Some(SettingsTab::Advanced) {
-                d.remove::<Arc<ArchiveView>>(temp_id(ARCHIVE_ID));
+            if previous_tab == Some(SettingsTab::Archive) {
+                d.remove::<archive_ui::View>(temp_id(ARCHIVE_ID));
             }
             if previous_tab == Some(SettingsTab::Mcp) {
                 forget_mcp_state(d);
@@ -367,10 +343,11 @@ fn sidebar(ui: &mut egui::Ui, pal: &Palette, tab: &mut SettingsTab, search: &mut
             let enter = search_field(ui, search);
             egui::ScrollArea::vertical().id_salt("settings_pages_scroll").auto_shrink([false, false]).show(ui, |ui| {
                 ui.spacing_mut().item_spacing.y = 0.0;
-                let gap = if ui.available_height() < 530.0 { 6.0 } else { 14.0 };
+                let compact = ui.available_height() < 560.0;
+                let gap = if compact { 2.0 } else { 12.0 };
                 for (heading, list) in pages::NAV {
                     ui.add_space(gap);
-                    let (caption, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 22.0), egui::Sense::hover());
+                    let (caption, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), if compact { 17.0 } else { 22.0 }), egui::Sense::hover());
                     ui.painter().text(caption.left_center() + egui::vec2(widgets::NAV_ICON_X, 0.0), egui::Align2::LEFT_CENTER,
                         heading, theme::bold(11.5), pal.muted);
                     for &page in list {
@@ -494,7 +471,7 @@ pub(crate) fn take_font_pick(st: &mut AppState) {
 fn forget_temp_state(ctx: &egui::Context) {
     ctx.data_mut(|d| {
         d.remove::<SettingsTab>(temp_id(OPEN_TAB_ID));
-        d.remove::<Arc<ArchiveView>>(temp_id(ARCHIVE_ID));
+        d.remove::<archive_ui::View>(temp_id(ARCHIVE_ID));
         d.remove::<f32>(temp_id(ZOOM_ID));
         d.remove::<Search>(temp_id(SEARCH_ID));
         d.remove::<SettingsTab>(temp_id(controls::RESTORE_ID));
@@ -566,10 +543,10 @@ fn reminder_label(m: Option<u32>) -> String {
     }
 }
 
-/// Settings > Data & storage: the Magnetite folder, exports and archived tasks.
-fn data_section(ui: &mut egui::Ui, st: &AppState, pal: &Palette, archive: Option<&ArchiveView>, pending: &mut Pending) {
+/// Settings > Data & storage: the Magnetite folder, exports and the archive.
+fn data_section(ui: &mut egui::Ui, st: &AppState, pending: &mut Pending) {
     let about = format!(
-        "Everything Magnetite keeps is in one folder: notes in {}, and {}, {}, {} and {} beside them.",
+        "Everything Magnetite keeps is in one folder: notes in {}, with {}, {}, {}, {} and Archive beside them.",
         storage::NOTES_DIR,
         storage::TASKS_DIR,
         storage::CALENDAR_DIR,
@@ -634,84 +611,10 @@ fn data_section(ui: &mut egui::Ui, st: &AppState, pal: &Palette, archive: Option
             }
             export
         });
-        controls::action_row(ui, "Archived tasks", Some("Completed tasks archived from your lists, to reopen or restore"), |ui| {
-            let label = if archive.is_some() { "Hide archived tasks" } else { "Archived tasks\u{2026}" };
-            let toggle = ui.add(egui::Button::selectable(archive.is_some(), label).min_size(egui::vec2(0.0, controls::ROW_H)));
-            if toggle.clicked() {
-                pending.toggle_archive = true;
-            }
-            toggle
-        });
-    });
-    if let Some(view) = archive {
-        ui.add_space(6.0);
-        archive_list(ui, st, pal, view, pending);
-    }
-}
-
-fn archive_list(ui: &mut egui::Ui, st: &AppState, pal: &Palette, view: &ArchiveView, pending: &mut Pending) {
-    egui::Frame::new()
-        .fill(pal.card)
-        .stroke(egui::Stroke::new(1.0, pal.border))
-        .corner_radius(theme::card_radius())
-        .inner_margin(egui::Margin::same(8))
-        .show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            if let Some(e) = &view.error {
-                ui.label(RichText::new(format!("Could not read the archive: {e}")).color(pal.danger));
-                return;
-            }
-            if view.rows.is_empty() {
-                ui.label(RichText::new("No archived tasks yet.").color(pal.muted));
-                return;
-            }
-            let caption = if view.total > view.rows.len() {
-                format!("The {} most recent of {} archived tasks", view.rows.len(), view.total)
-            } else if view.total == 1 {
-                "1 archived task".to_string()
-            } else {
-                format!("{} archived tasks", view.total)
-            };
-            ui.label(RichText::new(caption).small().color(pal.muted));
-            let row_h = ui.spacing().interact_size.y + 2.0;
-            egui::ScrollArea::vertical()
-                .id_salt("tempo.settings.archive_rows")
-                .max_height(240.0)
-                .auto_shrink([false, true])
-                .show_rows(ui, row_h, view.rows.len(), |ui, range| {
-                    for row in view.rows.get(range).unwrap_or_default() {
-                        archive_row(ui, st, pal, row, row_h, pending);
-                    }
-                });
-        });
-}
-
-fn archive_row(ui: &mut egui::Ui, st: &AppState, pal: &Palette, row: &ArchivedRow, row_h: f32, pending: &mut Pending) {
-    let size = egui::vec2(ui.available_width(), row_h);
-    ui.allocate_ui_with_layout(size, Layout::right_to_left(Align::Center), |ui| {
-        let reopen = ui.add(egui::Button::new(RichText::new("\u{21ba} Reopen").small())).on_hover_text(
-            "Put it back in its list as a task to do",
-        );
-        if reopen.clicked() {
-            pending.restore = Some((row.clone(), true));
-        }
-        let restore = ui.add(egui::Button::new(RichText::new("Restore").small())).on_hover_text(
-            "Put it back as a completed task. It is archived again at the next start if it is older \
-             than the auto-archive setting.",
-        );
-        if restore.clicked() {
-            pending.restore = Some((row.clone(), false));
-        }
-        if let Some(c) = row.completed {
-            ui.label(RichText::new(widgets::friendly_date(c.date(), st.today)).small().color(pal.muted));
-        }
-        ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
-            let list = st.store.list(row.list).map_or("(deleted list)", |l| l.name.as_str());
-            let tip = match row.completed {
-                Some(c) => format!("{}\nList: {list}\nCompleted {}", row.title, c.format("%Y-%m-%d %H:%M")),
-                None => format!("{}\nList: {list}", row.title),
-            };
-            ui.add(egui::Label::new(&row.title).truncate()).on_hover_text(tip);
+        controls::action_row(ui, "Manage archived items", Some("Browse archived items or move items by creation date"), |ui| {
+            let open = controls::button(ui, "Open archive");
+            pending.open_archive = open.clicked();
+            open
         });
     });
 }
@@ -751,20 +654,7 @@ fn run_pending(ctx: &egui::Context, st: &mut AppState, p: Pending) {
         crate::reminders::notify("\u{23f0} Test notification", "Reminders from Magnetite will look like this.");
         st.toast("Test notification sent");
     }
-    if p.toggle_archive {
-        let id = temp_id(ARCHIVE_ID);
-        if ctx.data(|d| d.get_temp::<Arc<ArchiveView>>(id).is_some()) {
-            ctx.data_mut(|d| d.remove::<Arc<ArchiveView>>(id));
-        } else {
-            let view = Arc::new(load_archive(&st.storage));
-            ctx.data_mut(|d| d.insert_temp(id, view));
-        }
-    }
-    if let Some((row, reopen)) = p.restore {
-        restore_archived(st, &row, reopen);
-        let view = Arc::new(load_archive(&st.storage));
-        ctx.data_mut(|d| d.insert_temp(temp_id(ARCHIVE_ID), view));
-    }
+    if p.open_archive { open_tab(st, SettingsTab::Archive); }
     match p.update {
         Some(updates::Request::Check) => st.updater.check(false),
         Some(updates::Request::Install) => st.updater.install(),
@@ -791,145 +681,6 @@ fn export_tasks(st: &mut AppState) {
             st.toast_ok(format!("Exported {tasks} to {}", path.display()));
         }
         Err(e) => st.toast_err(format!("Export failed: {e}")),
-    }
-}
-
-/// Stream the archive keeping only the newest [`ARCHIVE_SHOWN`] rows.
-fn load_archive(storage: &Storage) -> ArchiveView {
-    let mut ring: VecDeque<ArchivedRow> = VecDeque::with_capacity(ARCHIVE_SHOWN.min(64));
-    let mut total = 0usize;
-    let res = storage.for_each_archived(|t| {
-        total += 1;
-        push_recent(&mut ring, ArchivedRow { record_index: total - 1, id: t.id, title: t.title, list: t.list, completed: t.completed }, ARCHIVE_SHOWN);
-    });
-    ArchiveView { rows: ring.into_iter().rev().collect(), total, error: res.err().map(|e| e.to_string()) }
-}
-
-/// Push onto a ring that keeps at most `cap` newest items.
-fn push_recent<T>(ring: &mut VecDeque<T>, item: T, cap: usize) {
-    if cap == 0 {
-        return;
-    }
-    if ring.len() == cap {
-        ring.pop_front();
-    }
-    ring.push_back(item);
-}
-
-/// Move an archived task back into the store. The store is saved *before*
-/// the record is removed from the archive. The restored task remembers the
-/// record's fingerprint, so a retry after an interrupted cleanup finishes the
-/// removal without inserting a second task, even if the task was edited.
-fn restore_archived(st: &mut AppState, row: &ArchivedRow, reopen: bool) {
-    let mut found = None;
-    let mut index = 0;
-    // A restored copy may itself have been archived again at a later start.
-    let mut archived_copies = std::collections::HashMap::new();
-    if let Err(e) = st.storage.for_each_archived_record(|task, record| {
-        if let Some(from) = task.restored_from {
-            archived_copies.insert(from, (task.clone(), record.to_vec()));
-        }
-        if index == row.record_index && task.id == row.id && task.title == row.title
-            && task.completed == row.completed && task.list == row.list
-        {
-            found = Some((task, record.to_vec()));
-        }
-        index += 1;
-    }) {
-        st.toast_err(format!("Could not read the archive: {e}"));
-        return;
-    }
-    let Some((original, record)) = found else {
-        st.toast_err("That archive entry is no longer in this position. The list has been refreshed.");
-        return;
-    };
-    let key = storage::record_fingerprint(&record);
-    let now = st.now;
-    let reopen_task = |task: &mut Task| {
-        task.snoozed_until = None;
-        task.status = Status::Todo;
-        task.completed = None;
-        if task.reminder.is_some_and(|at| at <= now) {
-            task.reminder_fired = true;
-        }
-    };
-    let title = widgets::ellipsize(&original.title, 40);
-    let already_saved = st.store.tasks.iter().position(|t| t.restored_from == Some(key));
-    if let Some((copy, copy_record)) = archived_copies.remove(&key).filter(|_| already_saved.is_none()) {
-        // Restored before, then archived again with any edits.
-        if reopen {
-            // Bring back the edited copy, reopened, then drop both records.
-            let mut task = copy;
-            if st.store.list(task.list).is_none() {
-                task.list = st.store.inbox_id();
-            }
-            reopen_task(&mut task);
-            if st.store.task(task.id).is_some() || st.store.list(task.id).is_some() || st.store.folder(task.id).is_some() {
-                task.id = st.store.alloc_id();
-            }
-            let id = task.id;
-            st.store.next_id = st.store.next_id.max(id.saturating_add(1));
-            st.store.tasks.push(task);
-            st.store.dirty = true;
-            if let Err(e) = st.save_tasks() {
-                st.store.delete_task(id);
-                st.toast_err(format!("Could not restore: {e}"));
-                return;
-            }
-            let cleaned = st.storage.remove_from_archive(&copy_record).and_then(|_| st.storage.remove_from_archive(&record));
-            match cleaned {
-                Ok(_) => st.toast_ok(format!("Restored \u{201c}{title}\u{201d} with your changes")),
-                Err(e) => st.toast_err(format!("Restored \u{201c}{title}\u{201d}, but it is still listed in the archive: {e}")),
-            }
-            return;
-        }
-        // Otherwise only the original record is left to clean up.
-        match st.storage.remove_from_archive(&record) {
-            Ok(_) => st.toast_ok(format!("\u{201c}{title}\u{201d} was already restored; it is archived again with your changes")),
-            Err(e) => st.toast_err(format!("Could not update the archive: {e}")),
-        }
-        return;
-    }
-    let inserted_id = if let Some(pos) = already_saved {
-        if reopen {
-            reopen_task(&mut st.store.tasks[pos]);
-            st.store.dirty = true;
-        }
-        None
-    } else {
-        let mut task = original;
-        if st.store.list(task.list).is_none() {
-            task.list = st.store.inbox_id();
-        }
-        if reopen {
-            reopen_task(&mut task);
-        }
-        task.restored_from = Some(key);
-        let id = task.id;
-        // Old workspaces can contain different tasks under one ID.
-        let occupied = id == 0 || id == Id::MAX || st.store.task(id).is_some()
-            || st.store.list(id).is_some() || st.store.folder(id).is_some();
-        task.id = if occupied { st.store.alloc_id() } else { id };
-        let new_id = task.id;
-        st.store.next_id = st.store.next_id.max(new_id.saturating_add(1));
-        st.store.tasks.push(task);
-        st.store.dirty = true;
-        Some(new_id)
-    };
-    if let Err(e) = st.save_tasks() {
-        if let Some(id) = inserted_id { st.store.delete_task(id); }
-        st.toast_err(format!("Could not restore: {e}"));
-        return;
-    }
-    // A retry after a failed cleanup may also find the task's archived copy:
-    // it is already active, so the copy goes too.
-    let leftover = archived_copies.remove(&key).map(|(_, copy_record)| copy_record);
-    let cleaned = leftover
-        .map_or(Ok(()), |copy_record| st.storage.remove_from_archive(&copy_record))
-        .and_then(|_| st.storage.remove_from_archive(&record));
-    match cleaned {
-        Ok(_) => st.toast_ok(format!("Restored \u{201c}{title}\u{201d}")),
-        Err(e) => st.toast_err(format!("Restored \u{201c}{title}\u{201d}, but it is still listed in the archive: {e}")),
     }
 }
 
@@ -1137,18 +888,6 @@ mod tests {
         assert_eq!(one_line("  a\nb  "), "a b");
     }
 
-    #[test]
-    fn ring_keeps_newest() {
-        let mut ring = VecDeque::new();
-        for i in 0..10 {
-            push_recent(&mut ring, i, 3);
-        }
-        assert_eq!(ring.iter().copied().collect::<Vec<_>>(), vec![7, 8, 9]);
-        let mut none = VecDeque::new();
-        push_recent(&mut none, 1, 0);
-        assert!(none.is_empty());
-    }
-
     fn tmp_storage(tag: &str) -> (Storage, std::path::PathBuf) {
         let dir = std::env::temp_dir().join(format!("tempo-settings-{tag}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
@@ -1156,18 +895,26 @@ mod tests {
         (Storage::new(dir.clone()), dir)
     }
 
+    fn load_archive(st: &AppState) -> Vec<crate::archive::Row> {
+        crate::archive::browse(st, true).0
+    }
+
+    fn restore_archived(st: &mut AppState, row: &crate::archive::Row, reopen: bool) {
+        let result = crate::archive::run(st, std::slice::from_ref(&row.key), true, reopen);
+        for message in result.warnings { st.toast_err(message); }
+    }
+
     #[test]
-    fn archive_listing_keeps_most_recent() {
+    fn archive_listing_includes_older_items_too() {
         let (storage, dir) = tmp_storage("archive");
-        let empty = load_archive(&storage);
-        assert!(empty.rows.is_empty() && empty.total == 0 && empty.error.is_none());
-        let tasks: Vec<Task> = (1..=(ARCHIVE_SHOWN as u64 + 5)).map(|i| Task::new(i, 1, format!("t{i}"))).collect();
-        storage.append_archive(&tasks).unwrap();
-        let view = load_archive(&storage);
-        assert_eq!(view.total, ARCHIVE_SHOWN + 5);
-        assert_eq!(view.rows.len(), ARCHIVE_SHOWN);
-        assert_eq!(view.rows[0].id, ARCHIVE_SHOWN as u64 + 5, "newest first");
-        assert_eq!(view.rows.last().map(|r| r.id), Some(6));
+        let st = AppState::new(storage);
+        assert!(load_archive(&st).is_empty());
+        let tasks: Vec<Task> = (1..=205).map(|i| Task::new(i, 1, format!("t{i}"))).collect();
+        st.storage.append_archive(&tasks).unwrap();
+        let view = load_archive(&st);
+        assert_eq!(view.len(), 205);
+        assert_eq!(view[0].title, "t205", "newest first");
+        assert_eq!(view.last().unwrap().title, "t1");
         let _ = std::fs::remove_dir_all(dir);
     }
 
@@ -1179,13 +926,13 @@ mod tests {
         let first = Task::new(90, inbox, "Old homework");
         let second = Task::new(90, inbox, "New homework");
         st.storage.append_archive(&[first, second]).unwrap();
-        let newest = load_archive(&st.storage).rows.remove(0);
+        let newest = load_archive(&st).remove(0);
         restore_archived(&mut st, &newest, false);
         assert_eq!(st.store.task(90).unwrap().title, "New homework");
-        let older = load_archive(&st.storage).rows.remove(0);
+        let older = load_archive(&st).remove(0);
         restore_archived(&mut st, &older, false);
         assert!(st.store.tasks.iter().any(|t| t.id != 90 && t.title == "Old homework"));
-        assert_eq!(load_archive(&st.storage).total, 0);
+        assert_eq!(load_archive(&st).len(), 0);
         std::fs::remove_dir_all(dir).unwrap();
     }
 
@@ -1201,26 +948,26 @@ mod tests {
         let other = Task::new(501, st.store.inbox_id(), "Other");
         st.storage.append_archive(&[done.clone(), other]).unwrap();
 
-        let row = load_archive(&st.storage).rows.into_iter().find(|row| row.id == 500).unwrap();
+        let row = load_archive(&st).into_iter().find(|row| row.title == "Old essay").unwrap();
         restore_archived(&mut st, &row, true);
         let t = st.store.tasks.iter().find(|t| t.title == "Old essay").expect("restored");
         assert_eq!((t.status, t.completed), (Status::Todo, None));
         assert!(!st.store.dirty, "saved before the archive is rewritten");
-        let left = load_archive(&st.storage);
-        assert_eq!(left.rows.iter().map(|r| r.id).collect::<Vec<_>>(), vec![501]);
+        let left = load_archive(&st);
+        assert_eq!(left.iter().map(|r| r.title.as_str()).collect::<Vec<_>>(), vec!["Other"]);
 
         // Simulate interruption after tasks.json was committed but before
         // archive.jsonl was cleaned up. A second restore must keep one task.
         st.storage.append_archive(std::slice::from_ref(&done)).unwrap();
-        let row = load_archive(&st.storage).rows.into_iter().find(|row| row.id == 500).unwrap();
+        let row = load_archive(&st).into_iter().find(|row| row.title == "Old essay").unwrap();
         restore_archived(&mut st, &row, true);
         assert_eq!(st.store.tasks.iter().filter(|task| task.id == 500).count(), 1);
         assert!(st.store.next_id > 500);
 
-        let row = load_archive(&st.storage).rows.into_iter().find(|row| row.id == 501).unwrap();
+        let row = load_archive(&st).into_iter().find(|row| row.title == "Other").unwrap();
         restore_archived(&mut st, &row, false);
         assert!(st.store.tasks.iter().any(|t| t.title == "Other"));
-        assert_eq!(load_archive(&st.storage).total, 0);
+        assert_eq!(load_archive(&st).len(), 0);
 
         restore_archived(&mut st, &row, false);
         assert!(st.toasts.last().is_some_and(|t| t.text.contains("no longer")));
@@ -1235,24 +982,24 @@ mod tests {
         done.status = Status::Done;
         done.completed = d(2025, 2, 1).and_hms_opt(9, 0, 0);
         st.storage.append_archive(std::slice::from_ref(&done)).unwrap();
-        let row = load_archive(&st.storage).rows.remove(0);
+        let row = load_archive(&st).remove(0);
         restore_archived(&mut st, &row, false);
         // The cleanup is interrupted: the record is still archived.
         st.storage.append_archive(std::slice::from_ref(&done)).unwrap();
         st.store.task_mut(700).unwrap().title = "Lab report (edited)".into();
         st.storage.save_tasks(&mut st.store).unwrap();
-        let row = load_archive(&st.storage).rows.remove(0);
+        let row = load_archive(&st).remove(0);
         restore_archived(&mut st, &row, true);
         let restored: Vec<&Task> = st.store.tasks.iter().filter(|t| t.title.starts_with("Lab report")).collect();
         assert_eq!(restored.len(), 1, "no second copy");
         assert_eq!(restored[0].status, Status::Todo, "Reopen applies to the saved copy");
-        assert_eq!(load_archive(&st.storage).total, 0);
+        assert_eq!(load_archive(&st).len(), 0);
         // An unrelated task with identical fields does not block a restore.
         let mut twin = Task::new(701, st.store.inbox_id(), "Quiz");
         twin.status = Status::Done;
         st.store.tasks.push(twin.clone());
         st.storage.append_archive(std::slice::from_ref(&twin)).unwrap();
-        let row = load_archive(&st.storage).rows.remove(0);
+        let row = load_archive(&st).remove(0);
         restore_archived(&mut st, &row, false);
         assert_eq!(st.store.tasks.iter().filter(|t| t.title == "Quiz").count(), 2);
         std::fs::remove_dir_all(dir).unwrap();
@@ -1265,7 +1012,7 @@ mod tests {
         let mut done = Task::new(800, st.store.inbox_id(), "Essay");
         done.status = Status::Done;
         st.storage.append_archive(std::slice::from_ref(&done)).unwrap();
-        let row = load_archive(&st.storage).rows.remove(0);
+        let row = load_archive(&st).remove(0);
         restore_archived(&mut st, &row, false);
         // Cleanup was interrupted, then a later start archived the edited copy.
         st.storage.append_archive(std::slice::from_ref(&done)).unwrap();
@@ -1273,19 +1020,19 @@ mod tests {
         copy.title = "Essay (edited)".into();
         st.storage.append_archive(std::slice::from_ref(&copy)).unwrap();
         st.storage.save_tasks(&mut st.store).unwrap();
-        let row = load_archive(&st.storage).rows.into_iter().find(|r| r.title == "Essay").unwrap();
+        let row = load_archive(&st).into_iter().find(|r| r.title == "Essay").unwrap();
         restore_archived(&mut st, &row, false);
         assert!(st.store.tasks.iter().all(|t| !t.title.starts_with("Essay")));
-        let left = load_archive(&st.storage);
-        assert_eq!(left.rows.iter().map(|r| r.title.as_str()).collect::<Vec<_>>(), ["Essay (edited)"]);
+        let left = load_archive(&st);
+        assert_eq!(left.iter().map(|r| r.title.as_str()).collect::<Vec<_>>(), ["Essay (edited)"]);
         // With Reopen instead, the edited copy comes back as a Todo.
         st.storage.append_archive(std::slice::from_ref(&done)).unwrap();
-        let row = load_archive(&st.storage).rows.into_iter().find(|r| r.title == "Essay").unwrap();
+        let row = load_archive(&st).into_iter().find(|r| r.title == "Essay").unwrap();
         restore_archived(&mut st, &row, true);
         let back: Vec<&Task> = st.store.tasks.iter().filter(|t| t.title.starts_with("Essay")).collect();
         assert_eq!(back.len(), 1);
         assert_eq!((back[0].title.as_str(), back[0].status), ("Essay (edited)", Status::Todo));
-        assert_eq!(load_archive(&st.storage).total, 0);
+        assert_eq!(load_archive(&st).len(), 0);
         std::fs::remove_dir_all(dir).unwrap();
     }
 

@@ -124,7 +124,7 @@ pub(crate) struct NoteLinks {
     /// Notes that link to it.
     pub from: Vec<String>,
     /// Its links that lead nowhere: (as written, to a note in the trash).
-    pub broken: Vec<(String, bool)>,
+    pub broken: Vec<(String, Option<&'static str>)>,
 }
 
 pub(crate) fn note_links(st: &mut AppState, rel: &str, limit: usize) -> NoteLinks {

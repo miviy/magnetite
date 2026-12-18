@@ -102,6 +102,7 @@ enum Action {
     CreateNote,
     Focus,
     Duplicate,
+    Archive,
     Delete,
     /// Plan the task on this day, or take it off the plan (`None`).
     Plan(Option<NaiveDate>),
@@ -237,6 +238,7 @@ fn apply_action(st: &mut AppState, id: Id, action: Action) {
                 st.toast("Task duplicated");
             }
         }
+        Action::Archive => crate::archive::quick(st, &[crate::archive::Key::Active(crate::archive::Kind::Tasks, id)]),
         Action::Delete => st.delete_task_with_undo(id),
         Action::Plan(day) => {
             let Some(task) = st.store.task(id).cloned() else { return };
@@ -1171,6 +1173,9 @@ fn task_actions(ui: &mut egui::Ui, ds: &mut DetailState, env: &Env, action: &mut
         }
         if icons::button(ui, Icon::Stack, false, "Duplicate task").clicked() {
             *action = Some(Action::Duplicate);
+        }
+        if icons::button(ui, Icon::Archive, false, "Archive task").clicked() {
+            *action = Some(Action::Archive);
         }
         if icons::button(ui, Icon::Trash, false, "Delete this task (can be undone)").clicked() {
             *action = Some(Action::Delete);

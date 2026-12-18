@@ -423,6 +423,7 @@ enum Action {
     Reveal(String),
     CopyPath(String),
     CreateTask(String),
+    Archive(String),
     Delete(String),
     Restore(String),
     EmptyTrash,
@@ -1463,6 +1464,10 @@ fn item_menu(ui: &mut egui::Ui, e: &NoteEntry, rc: &RowCtx, actions: &mut Vec<Ac
         ui.close();
     }
     ui.separator();
+    if ui.button(if e.is_dir { "Archive notes in folder…" } else { "Archive" }).clicked() {
+        actions.push(Action::Archive(e.rel.clone()));
+        ui.close();
+    }
     if ui.button(RichText::new("Delete…").color(pal.danger)).clicked() {
         actions.push(Action::Delete(e.rel.clone()));
         ui.close();
@@ -2357,6 +2362,9 @@ fn more_menu(
         actions.push(Action::CreateTask(rel.to_string()));
     }
     ui.separator();
+    if ui.button("Archive").clicked() {
+        actions.push(Action::Archive(rel.to_string()));
+    }
     if ui.button(RichText::new("Move to trash").color(pal.danger)).clicked() {
         actions.push(Action::Delete(rel.to_string()));
     }
@@ -2524,6 +2532,24 @@ fn apply(ui: &egui::Ui, st: &mut AppState, action: Action) {
             Err(e) => st.toast_err(format!("Could not copy path: {e}")),
         },
         Action::CreateTask(rel) => create_task_from_note(st, &rel),
+        Action::Archive(rel) => {
+            if is_dir(&st.notes.entries, &rel) {
+                let keys: std::io::Result<Vec<_>> = st.notes.notes().filter(|e| is_within(&e.rel, &rel))
+                    .map(|e| crate::archive::Key::note(&st.notes, &e.rel)).collect();
+                match keys {
+                    Ok(keys) => {
+                        let message = format!("Archive {} documents in “{rel}” and its subfolders? Empty folders stay in place.", keys.len());
+                        crate::archive::ask(st, keys, message);
+                    }
+                    Err(e) => st.toast_err(format!("Could not check the folder before archiving: {e}")),
+                }
+            } else {
+                match crate::archive::Key::note(&st.notes, &rel) {
+                    Ok(key) => crate::archive::quick(st, &[key]),
+                    Err(e) => st.toast_err(format!("Could not check the document before archiving: {e}")),
+                }
+            }
+        }
         Action::Delete(rel) => ask_delete(st, rel),
         Action::Restore(name) => restore(st, &name),
         Action::EmptyTrash => {
@@ -2983,6 +3009,45 @@ fn sync_open_heading(st: &mut AppState, old_title: &str) -> Option<(String, Stri
     heading(old_title).zip(heading(&new_title))
 }
 
+/// Reserve name ownership while a document is out of the notes tree.
+/// Move exact paths together so a bulk action visits each alias only once.
+pub(crate) fn archive_names(st: &mut AppState, paths: HashSet<String>, restore: bool) {
+    let mut moves = std::collections::HashMap::new();
+    for rel in paths {
+        let rel = super::path_key(&rel).into_owned();
+        let reserved = format!(".archive/{rel}");
+        // Reserve the current name as well as any older names. Otherwise
+        // following a plain wiki link could create a blank replacement.
+        // Don't take ownership of an alias belonging to a different note.
+        if restore {
+            if st.store.note_aliases.get(&rel) == Some(&reserved) {
+                st.store.note_aliases.remove(&rel);
+                st.store.dirty = true;
+            }
+        } else if let std::collections::btree_map::Entry::Vacant(entry) = st.store.note_aliases.entry(rel.clone()) {
+            entry.insert(reserved.clone());
+            st.store.dirty = true;
+        }
+        let (old, new) = if restore { (reserved, rel) } else { (rel, reserved) };
+        if let Some(day) = st.store.note_created.remove(&old) {
+            st.store.note_created.insert(new.clone(), day);
+            st.store.dirty = true;
+        }
+        if let Some(value) = st.store.auto_note_names.remove(&old) {
+            st.store.auto_note_names.insert(new.clone(), value);
+            st.store.dirty = true;
+        }
+        moves.insert(old, new);
+    }
+    for path in st.store.note_aliases.values_mut() {
+        if let Some(new) = moves.get(super::path_key(path).as_ref()) {
+            path.clone_from(new);
+            st.store.dirty = true;
+        }
+    }
+    st.notes_ui.rename_pending.retain(|p| !moves.contains_key(super::path_key(p).as_ref()));
+}
+
 /// Keep ownership of automatic names, and the targets of links to their old
 /// names, through moves, including folder moves and trash/restore. A
 /// permanently deleted path loses its entries.
@@ -3023,6 +3088,16 @@ pub(crate) fn relocate_auto_names(st: &mut AppState, old: &str, new: Option<&str
     }
     let old = super::path_key(old);
     let new = new.map(super::path_key);
+    let mut dates = Vec::new();
+    st.store.note_created.retain(|path, day| {
+        if path != old.as_ref() && !is_within(path, &old) { return true; }
+        if let Some(new) = &new {
+            dates.push((format!("{new}{}", &path[old.len()..]), *day));
+        }
+        st.store.dirty = true;
+        false
+    });
+    st.store.note_created.extend(dates);
     let mut moved = Vec::new();
     st.store.auto_note_names.retain(|path, base| {
         if path != old.as_ref() && !is_within(path, &old) {
@@ -3285,7 +3360,9 @@ fn handle_link(ui: &egui::Ui, st: &mut AppState, raw: &str) {
     }
 
     if let Some(rel) = resolve_link_note(st, &target, &cur_rel) {
-        if is_within(&rel, super::store::TRASH_DIR) {
+        if is_within(&rel, ".archive") {
+            st.toast(format!("“{}” is archived. Restore it in Settings → Archive to follow this link.", link_stem(&target.path)));
+        } else if is_within(&rel, super::store::TRASH_DIR) {
             // Not a missing note: don't create a blank one in its place.
             st.toast(format!("\u{201c}{}\u{201d} is in the trash. Restore it to follow this link.", link_stem(&target.path)));
         } else if open_note(st, &rel) {
@@ -5282,6 +5359,27 @@ mod tests {
         let meeting = st.open_note.as_ref().unwrap();
         assert!(meeting.rel.ends_with("Meeting.txt"), "{}", meeting.rel);
         assert!(meeting.text.contains("\nDate: ") && !meeting.text.contains("**"));
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn following_an_archived_note_link_never_creates_a_replacement() {
+        let root = std::env::temp_dir().join(format!("magnetite-archive-links-{}", std::process::id()));
+        let mut st = AppState::new(crate::storage::Storage::new(root.clone()));
+        let folder = st.notes.create_dir("", "Course").unwrap();
+        let index = st.notes.create_note(&folder, "Index", Format::Markdown, "[[Topic]]").unwrap();
+        let topic = st.notes.create_note(&folder, "Topic", Format::Markdown, "Original").unwrap();
+        let key = crate::archive::Key::note(&st.notes, &topic).unwrap();
+        assert_eq!(crate::archive::run(&mut st, &[key], false, false).moved, 1);
+        assert!(st.open_note(&index));
+        let ctx = egui::Context::default();
+        let _ = ctx.run_ui(Default::default(), |ui| handle_link(ui, &mut st, "[[Topic]]"));
+        assert!(!st.notes.exists(&topic));
+        assert_eq!(st.open_note.as_ref().unwrap().rel, index);
+        let row = crate::archive::browse(&st, true).0.pop().unwrap();
+        assert_eq!(crate::archive::run(&mut st, &[row.key], true, false).moved, 1);
+        let _ = ctx.run_ui(Default::default(), |ui| handle_link(ui, &mut st, "[[Topic]]"));
+        assert_eq!(st.open_note.unwrap().text, "Original");
         std::fs::remove_dir_all(root).unwrap();
     }
 

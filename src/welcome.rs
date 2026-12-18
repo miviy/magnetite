@@ -442,7 +442,8 @@ fn tree(ui: &mut egui::Ui, root: &str) {
             };
             row(ui, 0.0, root, "");
             row(ui, 20.0, storage::NOTES_DIR, "your notes: New note saves here");
-            row(ui, 20.0, storage::TASKS_DIR, "tasks, archive and history");
+            row(ui, 20.0, storage::TASKS_DIR, "tasks and history");
+            row(ui, 20.0, storage::ARCHIVE_DIR, "archived items by type");
             row(ui, 20.0, storage::CALENDAR_DIR, "events and calendars");
             row(ui, 20.0, storage::SETTINGS_DIR, "your settings");
             row(ui, 20.0, storage::EXPORTS_DIR, "Markdown exports");

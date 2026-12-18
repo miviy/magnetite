@@ -7,6 +7,7 @@
 #![cfg_attr(all(not(debug_assertions), windows), windows_subsystem = "windows")]
 
 mod app;
+mod archive;
 mod chrome;
 mod customize;
 mod events;

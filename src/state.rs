@@ -113,6 +113,7 @@ pub enum ToastKind {
 /// Actions that need a yes/no confirmation dialog.
 #[derive(Clone, Debug)]
 pub enum ConfirmAction {
+    Archive(Vec<crate::archive::Key>),
     DeleteList(Id),
     DeleteFolder(Id),
     /// Delete a note or notes folder (moves it to the trash).
@@ -266,12 +267,12 @@ impl AppState {
             let text = format!("Updated to Magnetite {}", env!("CARGO_PKG_VERSION"));
             toasts.push(Toast { text, kind: ToastKind::Success, created: Instant::now(), undo_task: None, undo_event: None });
         }
+        if let Err(e) = crate::archive::prepare(&storage) {
+            toasts.push(Toast { text: format!("Could not prepare the archive: {e}"), kind: ToastKind::Error, created: Instant::now(), undo_task: None, undo_event: None });
+        }
         // Move old completed tasks out of memory into the archive file.
-        let archived = store.take_archivable(settings.auto_archive_days, model::now());
-        if !archived.is_empty() && storage.append_archive(&archived).is_err() {
-            // Archive write failed: keep them in memory rather than lose them.
-            store.tasks.extend(archived);
-            store.tasks.sort_by_key(|t| t.id);
+        if let Err(e) = crate::archive::automatic(&storage, &mut store, &plan, settings.auto_archive_days) {
+            toasts.push(Toast { text: format!("Tasks stayed active. Archive error: {e}"), kind: ToastKind::Error, created: Instant::now(), undo_task: None, undo_event: None });
         }
         let loaded_at = std::fs::metadata(storage.tasks_path())
             .and_then(|m| m.modified())
@@ -421,7 +422,7 @@ impl AppState {
             self.events.events.push(event);
             self.events.dirty = true;
         } else {
-            self.events.insert(event);
+            self.events.reinsert(event);
         }
     }
 
@@ -649,6 +650,15 @@ impl AppState {
     /// Save the open note if it has unsaved changes.
     pub fn flush_note(&mut self) -> bool {
         let Some(note) = self.open_note.as_mut() else { return true };
+        // Atomic replacement can reset a file's birth time. Remember it
+        // before the first editor write, without changing the note format.
+        let key = crate::notes::path_key(&note.rel);
+        if !self.store.note_created.contains_key(key.as_ref()) && note.is_dirty() {
+            if let Ok(time) = self.notes.abs(&note.rel).and_then(std::fs::metadata).and_then(|m| m.created()) {
+                self.store.note_created.insert(key.into_owned(), chrono::DateTime::<chrono::Local>::from(time).date_naive());
+                self.store.dirty = true;
+            }
+        }
         let result = self.notes.save(note);
         self.report_history_warning();
         match result {

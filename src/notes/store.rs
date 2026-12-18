@@ -901,7 +901,7 @@ pub(crate) fn not_text(bytes: &[u8]) -> Option<&'static str> {
 
 /// Distinguishes a file from a later one at the same path: the inode on
 /// Unix, the modification time and size elsewhere.
-pub(super) fn file_identity(meta: &fs::Metadata) -> u64 {
+pub(crate) fn file_identity(meta: &fs::Metadata) -> u64 {
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;

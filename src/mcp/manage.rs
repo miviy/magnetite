@@ -254,7 +254,7 @@ fn links(st: &mut AppState, a: &Args) -> Outcome {
     list(&mut out, "Links to", found.to, true);
     list(&mut out, "Linked from", found.from, true);
     if !found.broken.is_empty() {
-        let broken = found.broken.into_iter().map(|(dest, trashed)| if trashed { format!("{dest} (in the trash)") } else { dest }).collect();
+        let broken = found.broken.into_iter().map(|(dest, location)| if let Some(place) = location { format!("{dest} ({place})") } else { dest }).collect();
         list(&mut out, "Leading nowhere", broken, false);
     }
     out.push('\n');
