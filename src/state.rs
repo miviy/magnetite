@@ -310,6 +310,9 @@ impl AppState {
         let keymap = crate::shortcuts::Keymap::new(&settings.shortcuts);
         let mut notes = NoteStore::new(storage.notes_root());
         notes.markdown_in_text = settings.markdown_in_text;
+        if let Some(folder) = crate::notes::images::attach::clean_folder(&settings.image_folder) {
+            notes.image_folder = folder;
+        }
         notes.order = note_order;
         notes.scan();
         Self {

@@ -19,7 +19,6 @@ pub fn run(root: &Path) -> std::io::Result<()> {
     // Off in Settings > MCP: don't connect at all. Each call checks again,
     // so turning it off later refuses calls without a restart.
     bridge::may_serve(root).map_err(std::io::Error::other)?;
-    eprintln!("magnetite mcp: serving {}", root.display());
     let stdin = std::io::BufReader::new(std::io::stdin());
     let stdout = std::io::stdout();
     server::serve(stdin, stdout.lock(), &mut |tool, args| bridge::run(root, tool, args))

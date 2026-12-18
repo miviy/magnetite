@@ -508,8 +508,12 @@ call runs.
   That covers memory only: a note call can leave a folder it made, and a later save can still
   fail. Note changes go through `NoteStore::rewrite` / `create_file`, which keep versions; a task
   or whole event deleted in the window gets an Undo toast.
-* Unknown fields and actions are errors that list the valid ones: the assistant fixes its call
-  instead of silently doing nothing.
+* Unknown fields and actions are errors. Keep `tools::write_fields` aligned with write actions.
+  Disallow misplaced filters before saving the open note. A recurring deletion needs a date or
+  explicit `series=true`. Resolve a folder with a trailing slash if a note matches too.
+* Agenda pages count scheduled rows, keeping dates on continuation pages. Note reads use 1-based
+  lines and Unicode scalar columns. Edits match the LF read view and keep original bytes outside
+  the match. The first newline sets the style for inserted text in mixed files.
 * `server::serve` runs calls one at a time while a thread reads stdin, so a
   `notifications/cancelled` drops a call still in the queue and keeps back the answer of the one
   running. A call that has started always finishes; a change is never stopped halfway.

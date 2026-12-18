@@ -505,7 +505,7 @@ fn the_mcp_page_sets_permissions_and_turns_assistants_off() {
 
     window.scroll_to("Claude Code");
     window.click_label("Claude Code");
-    window.scroll_to("claude mcp remove magnetite");
+    window.scroll_to("claude mcp remove --scope user magnetite");
     let setup = |w: &Window| w.ctx.data(|d| d.get_temp::<Arc<mcp::Setup>>(temp_id(mcp::SETUP_ID)));
     assert!(setup(&window).is_some(), "worked out once while the page is open");
 
