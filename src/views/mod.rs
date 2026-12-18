@@ -131,6 +131,10 @@ pub fn task_context_menu(ui: &mut egui::Ui, st: &mut AppState, id: Id) {
         }
         ui.close();
     }
+    if ui.button("Archive").clicked() {
+        crate::archive::quick(st, &[crate::archive::Key::Active(crate::archive::Kind::Tasks, id)]);
+        ui.close();
+    }
     if ui.button("Delete").clicked() {
         st.delete_task_with_undo(id);
         ui.close();

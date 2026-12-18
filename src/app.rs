@@ -958,6 +958,11 @@ impl MagnetiteApp {
                     ui.close();
                 }
                 Self::move_items(ui, |dir| st.store.move_folder(fid, dir), first, last);
+                if ui.button("Archive lists in folder…").clicked() {
+                    let keys = st.store.lists_in(Some(fid)).iter().map(|l| crate::archive::Key::Active(crate::archive::Kind::Lists, l.id)).collect();
+                    crate::archive::ask(st, keys, format!("Archive all lists and tasks in “{name}”? The folder will stay in place."));
+                    ui.close();
+                }
                 if ui.button("Delete folder").clicked() {
                     st.confirm = Some(Confirm {
                         title: "Delete folder?".into(),
@@ -1084,6 +1089,11 @@ impl MagnetiteApp {
             let (first, last) = (siblings.first() == Some(&lid), siblings.last() == Some(&lid));
             Self::move_items(ui, |dir| st.store.move_list(lid, dir), first, last);
             ui.separator();
+            if ui.button("Archive list…").clicked() {
+                crate::archive::ask(st, vec![crate::archive::Key::Active(crate::archive::Kind::Lists, lid)],
+                    format!("Archive “{name}” with all its tasks?"));
+                ui.close();
+            }
             let can_delete = st.store.lists.len() > 1;
             if ui.add_enabled(can_delete, egui::Button::new("Delete list…")).on_disabled_hover_text("You need at least one list").clicked() {
                 let n = st.store.tasks.iter().filter(|t| t.list == lid).count();
@@ -1479,6 +1489,7 @@ impl MagnetiteApp {
     fn run_confirm(st: &mut AppState, action: ConfirmAction) {
         match action {
             ConfirmAction::QuitWithoutSaving => {} // Handled by the window.
+            ConfirmAction::Archive(keys) => crate::archive::quick(st, &keys),
             ConfirmAction::DeleteList(id) => {
                 let n = st.store.delete_list(id);
                 st.validate_selection();

@@ -202,7 +202,7 @@ fn folders_are_told_apart_by_what_is_in_them() {
     let ours = root.join("ours");
     init(&ours).unwrap();
     assert_eq!(kind(&ours).unwrap(), Kind::Magnetite);
-    assert_eq!(names(&ours), [MARKER, "Calendar", "Exports", "Notes database", "Settings", "Tasks"]);
+    assert_eq!(names(&ours), [MARKER, "Archive", "Calendar", "Exports", "Notes database", "Settings", "Tasks"]);
     fs::write(ours.join(MARKER), "{ damaged").unwrap();
     assert_eq!(kind(&ours).unwrap(), Kind::Magnetite, "a damaged marker still marks it");
     fs::write(ours.join(MARKER), r#"{"layout": 2}"#).unwrap();
@@ -821,7 +821,7 @@ fn a_new_folder_appears_whole_or_not_at_all() {
     let root = tmp("make-new");
     let new = root.join("Magnetite");
     transfer::make_new(&new).unwrap();
-    assert_eq!(names(&new), [MARKER, "Calendar", "Exports", "Notes database", "Settings", "Tasks"]);
+    assert_eq!(names(&new), [MARKER, "Archive", "Calendar", "Exports", "Notes database", "Settings", "Tasks"]);
     assert!(transfer::make_new(&new).unwrap_err().message().contains("already"));
     assert!(transfer::make_new(&root.join("missing/Magnetite")).is_err());
     assert_eq!(names(&root), ["Magnetite"], "nothing unfinished is left beside it");

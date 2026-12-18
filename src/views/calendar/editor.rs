@@ -375,6 +375,7 @@ pub fn panel(ui: &mut egui::Ui, st: &mut AppState) {
     let mut e = orig.clone();
     let mut close = false;
     let mut delete = false;
+    let mut archive = false;
     let mut duplicate = false;
     egui::ScrollArea::vertical().id_salt("magnetite.event.scroll").auto_shrink([false, false]).show(ui, |ui| {
         ui.add_space(4.0);
@@ -451,6 +452,9 @@ pub fn panel(ui: &mut egui::Ui, st: &mut AppState) {
         ui.add_space(10.0);
         ui.separator();
         ui.horizontal(|ui| {
+            if icons::button(ui, Icon::Archive, false, if e.repeat.is_some() { "Archive entire series" } else { "Archive event" }).clicked() {
+                archive = true;
+            }
             if ui.button("Duplicate").on_hover_text("A copy of this event, one week later").clicked() {
                 duplicate = true;
             }
@@ -484,6 +488,9 @@ pub fn panel(ui: &mut egui::Ui, st: &mut AppState) {
             let id = st.events.insert(copy);
             st.select_event(id, None);
         }
+    }
+    if archive {
+        crate::archive::quick(st, &[crate::archive::Key::Active(crate::archive::Kind::Events, sel.id)]);
     }
     if delete {
         planner::change_event(st, sel.id, sel.at.unwrap_or(orig.start), planner::Change::Delete);

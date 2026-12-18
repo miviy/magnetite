@@ -25,7 +25,7 @@ pub(super) struct LinkedFrom {
     pub rows: Vec<Backlink>,
     /// The total, when more notes link here than `rows` lists.
     pub total: usize,
-    pub broken: Vec<(String, bool)>,
+    pub broken: Vec<(String, Option<&'static str>)>,
 }
 
 pub(super) struct Backlink {
@@ -570,7 +570,7 @@ fn linked_rows(ui: &mut egui::Ui, lf: &LinkedFrom, pal: &Palette, actions: &mut 
 }
 
 fn broken_rows(ui: &mut egui::Ui, lf: &LinkedFrom, pal: &Palette, actions: &mut Vec<Action>) {
-    for (dest, trashed) in &lf.broken {
+    for (dest, location) in &lf.broken {
         let (rect, resp) = ui.allocate_exact_size(egui::vec2(ui.available_width(), BROKEN_ROW_H), Sense::click());
         if ui.is_rect_visible(rect) {
             let painter = ui.painter();
@@ -581,10 +581,9 @@ fn broken_rows(ui: &mut egui::Ui, lf: &LinkedFrom, pal: &Palette, actions: &mut 
             let shown = dest.trim();
             paint_truncated(painter, egui::pos2(x, rect.center().y), shown, FontId::proportional(13.0), pal.danger, rect.right() - 6.0 - x);
         }
-        let tip = if *trashed {
-            "This note is in the trash. Restore it to make the link work."
-        } else {
-            "Nothing has this name. Click to create the note."
+        let tip = match location {
+            Some(where_) => format!("This note is {where_}. Restore it to make the link work."),
+            None => "Nothing has this name. Click to create the note.".to_owned(),
         };
         if resp.on_hover_text(tip).clicked() {
             actions.push(Action::Link(dest.clone()));

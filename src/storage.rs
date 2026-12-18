@@ -12,7 +12,6 @@
 //!   Tasks/
 //!     tasks.json        all folders, lists and active tasks
 //!     task-history.jsonl earlier versions of tasks (see `history`)
-//!     archive.jsonl     old completed tasks, one JSON object per line
 //!     plan.json         which tasks are planned on which day (`plan`)
 //!   Calendar/
 //!     calendar.json     calendars, events and subscribed calendars
@@ -20,6 +19,7 @@
 //!     settings.json     preferences
 //!     recent-files.json documents last opened from other folders
 //!     note-order.json   the order of notes and folders in the sidebar (`notes::order`)
+//!   Archive/            Tasks, Lists, Calendars, Events and Notes
 //!   Exports/            exported tasks (Markdown) and calendars (.ics)
 //!   .magnetite-folder   marks the folder as Magnetite's (`folder::MARKER`)
 //!   .magnetite.lock     one window or assistant writes at a time
@@ -48,8 +48,9 @@ pub const TASKS_DIR: &str = "Tasks";
 pub const CALENDAR_DIR: &str = "Calendar";
 pub const SETTINGS_DIR: &str = "Settings";
 pub const EXPORTS_DIR: &str = "Exports";
-/// Every folder the Magnetite folder holds, in the order they are shown.
-pub const SUBFOLDERS: [&str; 5] = [NOTES_DIR, TASKS_DIR, CALENDAR_DIR, SETTINGS_DIR, EXPORTS_DIR];
+pub const ARCHIVE_DIR: &str = "Archive";
+/// Every folder the Magnetite folder holds.
+pub const SUBFOLDERS: [&str; 6] = [NOTES_DIR, TASKS_DIR, CALENDAR_DIR, SETTINGS_DIR, EXPORTS_DIR, ARCHIVE_DIR];
 /// Held by the window, or an assistant's call, that writes the folder.
 pub const LOCK_FILE: &str = ".magnetite.lock";
 
@@ -436,9 +437,6 @@ impl Storage {
     pub fn tasks_path(&self) -> PathBuf {
         self.root.join(TASKS_DIR).join(TASKS_FILE)
     }
-    pub fn archive_path(&self) -> PathBuf {
-        self.root.join(TASKS_DIR).join(ARCHIVE_FILE)
-    }
     pub fn task_history_path(&self) -> PathBuf {
         self.root.join(TASKS_DIR).join(crate::history::tasks::FILE)
     }
@@ -745,36 +743,101 @@ impl Storage {
         save_after_load(&self.settings_path(), &bytes, &self.settings_file_unreadable)
     }
 
-    /// Atomically archive a batch. Retrying after a crash between saving the
-    /// archive and saving tasks.json deduplicates identical tasks while preserving older tasks that reused an ID.
+    /// Never follow a link planted inside the archive, including its root.
+    pub fn archive_dir(&self, kind: &str, create: bool) -> io::Result<PathBuf> {
+        if !crate::archive::Kind::ALL.iter().any(|k| k.label() == kind) {
+            return Err(io::Error::other("Unknown archive folder"));
+        }
+        let mut path = self.root.clone();
+        for name in [ARCHIVE_DIR, kind] {
+            path.push(name);
+            match fs::symlink_metadata(&path) {
+                Ok(meta) if !meta.is_dir() => return Err(io::Error::other(format!("Archive/{kind} needs ordinary folders"))),
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                    if create { fs::create_dir(&path)?; }
+                }
+                Err(e) => return Err(e),
+                _ => {}
+            }
+        }
+        Ok(path)
+    }
+
+    pub fn archive_log(&self, kind: &str, create: bool) -> io::Result<PathBuf> {
+        let path = self.archive_dir(kind, create)?.join(ARCHIVE_FILE);
+        check_file(&path)?;
+        if kind == TASKS_DIR {
+            let old = self.root.join(TASKS_DIR).join(ARCHIVE_FILE);
+            check_file(&old)?;
+            if old.try_exists()? {
+                if !create && !path.try_exists()? { return Ok(old); }
+                if path.try_exists()? {
+                    return Err(io::Error::other("Two task archives found. Keep both files and combine their lines in Archive/Tasks/archive.jsonl."));
+                }
+                rename_no_replace(&old, &path)?;
+            }
+        }
+        Ok(path)
+    }
+
+    #[cfg(test)]
+    pub fn archive_path(&self) -> PathBuf {
+        self.archive_log(TASKS_DIR, true).unwrap()
+    }
+
+    #[cfg(test)]
     pub fn append_archive(&self, tasks: &[Task]) -> io::Result<()> {
-        if tasks.is_empty() { return Ok(()); }
-        // One flag per incoming record: each archived copy settles at most one of them.
-        let mut stored = vec![false; tasks.len()];
-        let path = self.archive_path();
+        let records = tasks.iter().map(serde_json::to_vec).collect::<Result<Vec<_>, _>>()?;
+        self.append_records(TASKS_DIR, &records)
+    }
+
+    /// Write one batch with a single replacement, retaining unrecognized
+    /// records byte for byte. Exact retries after a crash are idempotent.
+    pub fn append_records(&self, kind: &str, records: &[Vec<u8>]) -> io::Result<()> {
+        if records.is_empty() { return Ok(()); }
+        let path = self.archive_log(kind, true)?;
+        #[cfg(unix)]
+        let dir = File::open(path.parent().unwrap())?;
+        let mut incoming = std::collections::HashMap::<&[u8], Vec<usize>>::new();
+        for (i, bytes) in records.iter().enumerate() {
+            incoming.entry(bytes).or_default().push(i);
+        }
+        let mut stored = vec![false; records.len()];
         atomic_replace(&path, Commit::Replace, |out| {
-            self.archive_lines(|line| {
-                if let Ok(task) = serde_json::from_slice::<Task>(line) {
-                    if let Some(i) = (0..tasks.len()).find(|&i| !stored[i] && tasks[i] == task) {
-                        stored[i] = true;
+            self.archive_lines(kind, |line| {
+                let bytes = record_bytes(line);
+                if let Some(i) = incoming.get_mut(bytes).and_then(Vec::pop) {
+                    stored[i] = true;
+                } else if kind == TASKS_DIR && std::str::from_utf8(bytes).is_ok_and(|line| line.contains("\"positions\":")) {
+                    // Startup can save the pruned plan but fail to save tasks.
+                    // Keep the richer record on retry. All task and parent
+                    // fields must still match, not just a possibly reused ID.
+                    if let Ok(mut saved) = serde_json::from_slice::<crate::archive::SavedTask>(bytes) {
+                        saved.clear_plan();
+                        if let Some(i) = incoming.get_mut(serde_json::to_vec(&saved)?.as_slice()).and_then(Vec::pop) {
+                            stored[i] = true;
+                        }
                     }
                 }
                 out.write_all(line)?;
                 if !line.ends_with(b"\n") { out.write_all(b"\n")?; }
                 Ok(())
             })?;
-            for task in tasks.iter().zip(&stored).filter(|(_, stored)| !**stored).map(|(task, _)| task) {
-                serde_json::to_writer(&mut *out, task)?;
-                out.write_all(b"\n")?;
+            for (bytes, saved) in records.iter().zip(stored) {
+                if !saved {
+                    out.write_all(bytes)?;
+                    out.write_all(b"\n")?;
+                }
             }
             Ok(())
-        })
+        })?;
+        #[cfg(unix)]
+        dir.sync_all().map_err(|e| io::Error::other(format!("Archive published but not confirmed on disk. Both copies were kept. Retry after fixing the drive error ({e}).")))?;
+        Ok(())
     }
 
-    /// Pass through exact record bytes. Other versions may have written fields
-    /// that this version doesn't understand.
-    fn archive_lines(&self, mut visit: impl FnMut(&[u8]) -> io::Result<()>) -> io::Result<()> {
-        let file = match File::open(self.archive_path()) {
+    pub fn archive_lines(&self, kind: &str, mut visit: impl FnMut(&[u8]) -> io::Result<()>) -> io::Result<()> {
+        let file = match File::open(self.archive_log(kind, false)?) {
             Ok(file) => file,
             Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
             Err(e) => return Err(e),
@@ -788,45 +851,60 @@ impl Storage {
         }
     }
 
-    /// Stream the archive, calling `f` for every task (newest last).
-    /// Streaming keeps memory flat however large the archive grows.
     pub fn for_each_archived(&self, mut f: impl FnMut(Task)) -> io::Result<()> {
-        self.for_each_archived_record(|task, _| f(task))
+        self.for_each_archived_record(|task, _| f(task))?;
+        self.archive_lines("Lists", |line| {
+            let list = serde_json::from_slice::<crate::archive::SavedList>(line)?;
+            for item in list.tasks { f(item.task); }
+            Ok(())
+        })
     }
 
-    /// Like [`Self::for_each_archived`], also passing each task's exact record
-    /// bytes so a caller can later remove that one record.
     pub fn for_each_archived_record(&self, mut f: impl FnMut(Task, &[u8])) -> io::Result<()> {
-        self.archive_lines(|line| {
+        self.archive_lines(TASKS_DIR, |line| {
             if let Ok(task) = serde_json::from_slice::<Task>(line) { f(task, record_bytes(line)); }
             Ok(())
         })
     }
 
-    /// Remove the first archive record whose bytes equal `record`, keeping
-    /// every other record byte for byte, including exact duplicates.
+    #[cfg(test)]
     pub fn remove_from_archive(&self, record: &[u8]) -> io::Result<()> {
-        let path = self.archive_path();
-        if !path.try_exists()? { return Ok(()); }
-        let record = record_bytes(record);
-        let mut removed = false;
+        self.remove_records(TASKS_DIR, &[record_bytes(record).to_vec()])
+    }
+
+    /// Only remove exact records after the corresponding store was saved.
+    pub fn remove_records(&self, kind: &str, records: &[Vec<u8>]) -> io::Result<()> {
+        if records.is_empty() { return Ok(()); }
+        let path = self.archive_log(kind, true)?;
+        let mut remove = std::collections::HashMap::<&[u8], usize>::new();
+        for record in records { *remove.entry(record).or_default() += 1; }
         atomic_replace(&path, Commit::Replace, |out| {
-            self.archive_lines(|line| {
-                if !removed && record_bytes(line) == record {
-                    removed = true;
-                } else {
-                    out.write_all(line)?;
+            self.archive_lines(kind, |line| {
+                match remove.get_mut(record_bytes(line)) {
+                    Some(n) if *n > 0 => *n -= 1,
+                    _ => out.write_all(line)?,
                 }
                 Ok(())
             })?;
+            if remove.values().any(|&n| n != 0) {
+                return Err(io::Error::other("The archive changed. Refresh and retry."));
+            }
             Ok(())
         })
     }
+}
 
+fn check_file(path: &Path) -> io::Result<()> {
+    match fs::symlink_metadata(path) {
+        Ok(m) if m.is_file() => Ok(()),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e),
+        _ => Err(io::Error::other("Archive records must be ordinary files")),
+    }
 }
 
 /// A record without its line ending.
-fn record_bytes(line: &[u8]) -> &[u8] {
+pub fn record_bytes(line: &[u8]) -> &[u8] {
     let line = line.strip_suffix(b"\n").unwrap_or(line);
     line.strip_suffix(b"\r").unwrap_or(line)
 }

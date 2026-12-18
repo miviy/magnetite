@@ -622,6 +622,11 @@ fn calendar_menu(ui: &mut egui::Ui, st: &mut AppState, cal: &Calendar) {
         ui.close();
     }
     ui.separator();
+    if ui.button("Archive calendar…").clicked() {
+        crate::archive::ask(st, vec![crate::archive::Key::Active(crate::archive::Kind::Calendars, id)],
+            format!("Archive “{}” with all its events? Subscriptions pause until restored.", cal.name));
+        ui.close();
+    }
     let last_local = !cal.read_only() && st.events.calendars.iter().filter(|c| !c.read_only()).count() <= 1;
     let label = if cal.read_only() { "Unsubscribe\u{2026}" } else { "Delete calendar\u{2026}" };
     if ui.add_enabled(!last_local, egui::Button::new(label)).on_disabled_hover_text("Keep at least one calendar of your own").clicked() {
@@ -732,6 +737,10 @@ pub fn event_menu(ui: &mut egui::Ui, st: &mut AppState, id: Id, at: NaiveDateTim
             });
         }
         ui.separator();
+        if ui.button(if e.repeat.is_some() { "Archive series" } else { "Archive" }).clicked() {
+            crate::archive::quick(st, &[crate::archive::Key::Active(crate::archive::Kind::Events, id)]);
+            ui.close();
+        }
         if ui.button("Delete").clicked() {
             change_event(st, id, at, Change::Delete);
             ui.close();

@@ -272,6 +272,7 @@ pub(crate) enum Target {
     Note(String),
     /// A note in the trash (reached through one of its old names).
     Trashed(String),
+    Archived,
     Folder(String),
     /// An attachment beside the notes.
     File,
@@ -467,8 +468,8 @@ impl Names {
 
     /// The note an old name leads to, following later renames. With
     /// `by_name` the old name may match anywhere (preferring the current
-    /// notebook); otherwise only the link's own path matches. A note in the
-    /// trash is returned with its trash path.
+    /// notebook); otherwise only the link's own path matches. Archived and
+    /// trashed notes keep their reserved paths.
     pub(crate) fn alias(&self, t: &LinkTarget, cur_rel: &str, by_name: bool) -> Option<String> {
         if self.aliases.is_empty() || t.path.is_empty() {
             return None;
@@ -505,7 +506,7 @@ impl Names {
             if let Some(&i) = self.by_key.get(key.as_ref()) {
                 return Some(self.notes[i as usize].clone());
             }
-            if is_within(rel, TRASH_DIR) {
+            if is_within(rel, TRASH_DIR) || is_within(rel, ".archive") {
                 return Some(rel.clone());
             }
             rel = self.aliases.get(key.as_ref())?;
@@ -514,8 +515,8 @@ impl Names {
     }
 
     /// The note a link opens: live notes and old names of renamed notes,
-    /// exact paths before names. A note in the trash is returned with its
-    /// trash path.
+    /// exact paths before names. Archived and trashed notes keep
+    /// their reserved paths.
     pub(crate) fn resolve(&self, t: &LinkTarget, cur_rel: &str) -> Option<String> {
         self.by_path(t, cur_rel)
             .cloned()
@@ -556,6 +557,7 @@ impl Names {
         }
         match self.resolve(&t, cur_rel) {
             Some(rel) if is_within(&rel, TRASH_DIR) => Target::Trashed(rel),
+            Some(rel) if is_within(&rel, ".archive") => Target::Archived,
             Some(rel) => Target::Note(rel),
             None => match self.folder(&t, cur_rel) {
                 Some(dir) => Target::Folder(dir.clone()),
@@ -1203,17 +1205,20 @@ impl LinkIndex {
     }
 
     /// The links in the note at `rel` (as last indexed) that lead nowhere,
-    /// at most `limit`: (destination as written, whether it is a note in
-    /// the trash).
-    pub(crate) fn broken_links(&self, rel: &str, limit: usize) -> Vec<(String, bool)> {
-        let mut out: Vec<(String, bool)> = Vec::new();
+    /// at most `limit`: the destination and where to restore it, if known.
+    pub(crate) fn broken_links(&self, rel: &str, limit: usize) -> Vec<(String, Option<&'static str>)> {
+        let mut out: Vec<(String, Option<&'static str>)> = Vec::new();
         for l in self.links_of(rel) {
             if out.len() >= limit {
                 break;
             }
             if self.broken(&l.dest, rel) && !out.iter().any(|(d, _)| **d == *l.dest) {
-                let trashed = matches!(self.names.target(&l.dest, rel), Target::Trashed(_));
-                out.push((l.dest.to_string(), trashed));
+                let location = match self.names.target(&l.dest, rel) {
+                    Target::Trashed(_) => Some("in the trash"),
+                    Target::Archived => Some("archived"),
+                    _ => None,
+                };
+                out.push((l.dest.to_string(), location));
             }
         }
         out
@@ -1240,7 +1245,7 @@ impl LinkIndex {
     /// A heading in a note too large to index isn't checked.
     pub(crate) fn broken(&self, dest: &str, cur_rel: &str) -> bool {
         match self.names.target(dest, cur_rel) {
-            Target::Missing | Target::Trashed(_) => true,
+            Target::Missing | Target::Trashed(_) | Target::Archived => true,
             Target::Note(rel) => match (parse_link(dest).anchor, self.indexed_headings(&rel)) {
                 (Some(anchor), Some(headings)) => !headings.iter().any(|(_, title)| heading_matches(title, &anchor)),
                 _ => false,
@@ -1502,7 +1507,7 @@ impl LinkIndex {
             (headings_of(open_text), String::new())
         } else {
             match self.names.resolve(&parse_link(note), cur_rel) {
-                Some(rel) if !is_within(&rel, TRASH_DIR) => {
+                Some(rel) if !is_within(&rel, TRASH_DIR) && !is_within(&rel, ".archive") => {
                     let list = if rel == cur_rel {
                         headings_of(open_text)
                     } else if let Some(h) = self.indexed_headings(&rel) {

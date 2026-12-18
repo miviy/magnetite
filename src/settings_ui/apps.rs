@@ -63,7 +63,7 @@ pub(super) fn tasks(ui: &mut Ui, s: &mut Settings, d: &Settings) {
     });
     group(ui, "Completed tasks", |ui| {
         let help = "At startup, tasks completed longer ago than this move to the archive file, out of memory. \
-                    Restore them on the Data & storage page.";
+                    Restore them on the Archive page. Restored tasks stay active.";
         row(ui, "Archive completed after", Some(help), &mut s.auto_archive_days, d.auto_archive_days, |ui, v| {
             ui.add(
                 egui::DragValue::new(v)
