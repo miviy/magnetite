@@ -54,6 +54,7 @@ use crate::notes::{
     store::OpenNote,
 };
 use crate::shortcuts::{Action as Shortcut, Active, Chord, Keymap, Scope};
+use crate::spell;
 
 /// Narrowest a field is ever laid out.
 const MIN_WRAP: f32 = 24.0;
@@ -151,6 +152,9 @@ pub(crate) struct Formatted {
     active: bool,
     /// The focused field's layout and screen position this frame.
     galley: Option<(FieldKey, Arc<Galley>, Pos2)>,
+    /// The misspelled word right-clicked in a table cell, whose menu
+    /// starts with its suggestions.
+    cell_spell: Option<(FieldKey, spell::Hit)>,
     reported: Option<(u64, Sel)>,
     /// The column's top-left on screen this frame.
     origin: Pos2,
@@ -341,6 +345,9 @@ impl History {
 // Layout
 // ---------------------------------------------------------------------------
 
+/// A field's misspelled words, as ranges of its visible characters.
+type Misspelled = Rc<[Range<usize>]>;
+
 /// Laid-out fields, kept while they are used so unchanged blocks are never
 /// parsed or laid out again.
 #[derive(Default)]
@@ -348,6 +355,9 @@ struct Layouts {
     /// The style, pixels per point and `theme::font_generation` laid out for.
     sig: Option<(Style, u32, u64)>,
     map: HashMap<u64, (Arc<Galley>, u32)>,
+    /// Misspelled words (visible characters) of fields drawn without a
+    /// caret, kept like their layouts.
+    spelling: HashMap<u64, (Misspelled, u32)>,
     frame: u32,
     used: usize,
 }
@@ -374,10 +384,23 @@ impl Layouts {
     }
 
     fn end(&mut self) {
+        let frame = self.frame;
         if self.map.len() > self.used * 2 + 64 {
-            let frame = self.frame;
             self.map.retain(|_, (_, used)| frame.wrapping_sub(*used) < 2);
         }
+        if self.spelling.len() > self.used * 2 + 64 {
+            self.spelling.retain(|_, (_, used)| frame.wrapping_sub(*used) < 2);
+        }
+    }
+
+    fn misspelled(&mut self, key: u64, find: impl FnOnce() -> Vec<Range<usize>>) -> Misspelled {
+        if let Some((wrong, used)) = self.spelling.get_mut(&key) {
+            *used = self.frame;
+            return Rc::clone(wrong);
+        }
+        let wrong: Misspelled = find().into();
+        self.spelling.insert(key, (Rc::clone(&wrong), self.frame));
+        wrong
     }
 }
 
@@ -586,6 +609,24 @@ fn field_job(
     job
 }
 
+/// Byte ranges of a field's text that spell checking reads: not code, a
+/// picture's description, or a link that shows its own address or note name.
+fn prose_of(text: &str, attrs: &[Attr]) -> Vec<Range<usize>> {
+    let mut out: Vec<Range<usize>> = Vec::new();
+    for (i, (b, c)) in text.char_indices().enumerate() {
+        let prose = attrs.get(i).is_none_or(|a| {
+            !a.has(rich::CODE) && matches!(a.link.as_deref(), None | Some(Link::Url(_) | Link::Wiki(Some(_))))
+        });
+        if prose {
+            match out.last_mut() {
+                Some(last) if last.end == b => last.end = b + c.len_utf8(),
+                _ => out.push(b..b + c.len_utf8()),
+            }
+        }
+    }
+    out
+}
+
 /// Styles for a buffer the `TextEdit` changed but that isn't written yet
 /// (typing this frame, or an input method's provisional text).
 fn provisional(content: &Content, text: &str, pending: Option<&Attr>) -> Vec<Attr> {
@@ -730,6 +771,19 @@ impl Formatted {
         self.layouts.get(ui, id, || {
             let rich = doc.rich(key);
             field_job(&rich.content.text, &rich.content.attr, look, style, wrap, hits, marks.broken)
+        })
+    }
+
+    /// The misspelled words of a field drawn without a caret.
+    fn field_spelling(&mut self, key: FieldKey) -> Misspelled {
+        // Decoded (a cell's escaped pipes), so equal source in a cell and a
+        // heading can't share positions; the kind too, for its other rules.
+        let is_cell = self.doc.field_kind(key) == Some(FieldKind::Cell);
+        let id = hash_of(("spelling", is_cell, &*self.doc.field_source(key), spell::generation()));
+        let doc = &self.doc;
+        self.layouts.misspelled(id, || {
+            let content = doc.rich(key).content;
+            spell::misspelled(&content.text, &prose_of(&content.text, &content.attr), None)
         })
     }
 
@@ -2251,6 +2305,8 @@ enum Do {
     Change(view::Change),
     /// A picture was clicked: the caret goes after it (source characters).
     Caret(usize),
+    /// Put a suggestion in place of a misspelled word.
+    Spell(FieldKey, spell::Hit, String),
 }
 
 /// The character under point `p` (relative to the galley), if any.
@@ -2343,6 +2399,8 @@ impl Formatted {
         let grid = visuals.widgets.noninteractive.bg_stroke.color;
         let selection_fill = visuals.selection.bg_fill.gamma_multiply(0.45);
         let mut before = None;
+        let spelling = spell::active();
+        let spell_color = spell::color(ui);
 
         // Holds keyboard focus while the whole note is selected.
         if focus == Focus::All {
@@ -2476,7 +2534,10 @@ impl Formatted {
                 let hit = f.hit.translate(origin.to_vec2() + vec2(0.0, g.top));
                 let id = cx.base.with(f.key);
                 let is_cell = self.doc.field_kind(f.key) == Some(FieldKind::Cell);
-                let response = if focus == Focus::Field(f.key) && editing {
+                // The field's layout, where it is drawn and its misspelled words.
+                let mut spelled: Option<(Arc<Galley>, Pos2, Misspelled)> = None;
+                let live = focus == Focus::Field(f.key) && editing;
+                let response = if live {
                     // Clicks in the field's padding place the caret too.
                     let pad = ui.interact(hit, id.with("pad"), Sense::click_and_drag());
                     if pad.is_pointer_button_down_on() && ui.input(|i| i.pointer.primary_pressed()) {
@@ -2571,10 +2632,31 @@ impl Formatted {
                     if self.buf != self.content.text {
                         before.get_or_insert(self.sel.range.clone());
                     }
+                    if spelling && !look.mono {
+                        let attrs = if self.buf == self.content.text { Cow::Borrowed(&self.content.attr) } else { Cow::Owned(provisional(&self.content, &self.buf, self.pending.as_ref())) };
+                        let caret = response.has_focus().then_some(self.sel.range.end);
+                        // The words on screen: a long paragraph is checked as it scrolls.
+                        let shown = spell::words_around(&self.buf, spell::visible_chars(&out.galley, out.galley_pos, child.clip_rect()));
+                        let mut wrong = spell::misspelled(&self.buf, &spell::within(&prose_of(&self.buf, &attrs), &shown), caret);
+                        if cx.composing {
+                            // An input method's text isn't written yet: no
+                            // marks in it (or touching it) until it is.
+                            let (range, insert) = diff(&self.content.text, &self.buf, caret);
+                            let typing = range.start..range.start + insert.chars().count();
+                            wrong.retain(|w| w.end < typing.start || w.start > typing.end);
+                        }
+                        spell::underline(child.painter(), &out.galley, out.galley_pos, &wrong, spell_color);
+                        spelled = Some((Arc::clone(&out.galley), out.galley_pos, wrong.into()));
+                    }
                     response
                 } else {
                     let painter = if is_cell { painter.with_clip_rect(hit) } else { painter.clone() };
                     painter.galley(pos, Arc::clone(&f.galley), style.text);
+                    if spelling && !f.look.mono {
+                        let wrong = self.field_spelling(f.key);
+                        spell::underline(&painter, &f.galley, pos, &wrong, spell_color);
+                        spelled = Some((Arc::clone(&f.galley), pos, wrong));
+                    }
                     if let Some(lines) = self.rules.as_mut().filter(|_| line_block) {
                         for row in &f.galley.rows {
                             lines.add(pos.y + row.max_y());
@@ -2612,9 +2694,28 @@ impl Formatted {
                     }
                     r
                 };
+                if let Some((galley, at, wrong)) = spelled {
+                    let text = || if live { self.buf.clone() } else { self.doc.rich(f.key).content.text };
+                    if is_cell {
+                        if response.secondary_clicked() {
+                            let hit = response.interact_pointer_pos().and_then(|p| spell::hit_at(&galley, at, p, &text(), &wrong));
+                            self.cell_spell = hit.map(|h| (f.key, h));
+                        }
+                    } else if let Some((hit, word)) = spell::popup(&response, |p| spell::hit_at(&galley, at, p, &text(), &wrong)) {
+                        actions.push(Do::Spell(f.key, hit, word));
+                    }
+                }
                 if is_cell {
                     let key = f.key;
+                    // Not once Check spelling is off, even for a word found before.
+                    let spell_hit = self.cell_spell.as_ref().filter(|(k, _)| spelling && *k == key).map(|(_, h)| h.clone());
                     response.context_menu(|ui| {
+                        if let Some(hit) = &spell_hit {
+                            if let Some(word) = spell::menu(ui, hit) {
+                                actions.push(Do::Spell(key, hit.clone(), word));
+                            }
+                            ui.separator();
+                        }
                         let mut op = None;
                         if ui.button("Insert row above").clicked() {
                             op = Some(TableOp::InsertRow(key.row.max(1)));
@@ -2780,6 +2881,23 @@ impl Formatted {
                 self.select_chars(&cx.note.text, at..at);
                 self.scroll = Scroll::None;
                 self.want_focus = true;
+            }
+            // Not while an input method is composing: its text isn't in
+            // the note yet, so the word's place may be off.
+            Do::Spell(..) if cx.composing => {}
+            Do::Spell(key, hit, word) => {
+                self.link = None;
+                self.set_sel(Sel::field(key, hit.chars.clone()));
+                self.scroll = Scroll::None;
+                self.want_focus = true;
+                // Only if the field still reads as it did when the menu opened.
+                if self.sel == Sel::field(key, hit.chars.clone()) && spell::still_reads(&self.content.text, &hit.chars, &hit.word) {
+                    // Only the letters that change, each keeping the styles
+                    // at its place (re**ci**eve), with the caret after the
+                    // word in the same undo step.
+                    let c = rich::respell(&self.doc, key, hit.chars.clone(), &word);
+                    self.apply(cx, c.text, c.caret, EditKind::Other);
+                }
             }
             Do::Table(block, op) => {
                 if let Some(c) = rich::table_op(&self.doc, block, op) {

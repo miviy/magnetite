@@ -851,6 +851,57 @@ pub(crate) fn highlight_with(
     job
 }
 
+/// Byte ranges of the prose on the lines of `text` that touch byte range
+/// `bytes`: the words a reader sees, without markup, code, link addresses,
+/// links that show their own address or note name, or image descriptions.
+/// Spell checking reads only these. Ranges side by side are joined, so a
+/// word split by an unpaired `*` stays one.
+pub(crate) fn prose(text: &str, bytes: Range<usize>) -> Vec<Range<usize>> {
+    let mut out: Vec<Range<usize>> = Vec::new();
+    let mut fence = None;
+    let mut end = 0;
+    for line in text.split_inclusive('\n') {
+        let start = end;
+        end += line.len();
+        // Every line before the shown ones still opens or closes code.
+        let code = fenced_line(line, &mut fence);
+        if start > bytes.end {
+            break;
+        }
+        if end < bytes.start || code {
+            continue;
+        }
+        let para = paragraph_style(line);
+        let prefix = if matches!(para.kind, Block::Heading(_)) {
+            para.indent + para.prefix
+        } else {
+            let b = classify(line.trim_end_matches(['\r', '\n']));
+            b.indent + b.prefix
+        };
+        let mut add = |part: &str| {
+            if !part.is_empty() {
+                let at = part.as_ptr() as usize - text.as_ptr() as usize;
+                match out.last_mut() {
+                    Some(last) if last.end == at => last.end = at + part.len(),
+                    _ => out.push(at..at + part.len()),
+                }
+            }
+        };
+        inline(&line[prefix..], |span| match span.ink {
+            Ink::Body => add(span.text),
+            // A link's own label (minus any code in it), not its address
+            // or note name.
+            Ink::Link(dest) if !std::ptr::eq(span.text, dest) => inline(span.text, |part| {
+                if matches!(part.ink, Ink::Body) {
+                    add(part.text);
+                }
+            }),
+            _ => {}
+        });
+    }
+    out
+}
+
 /// An image embed, `![alt](destination)`, outside code.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct ImageRef {
@@ -1025,6 +1076,38 @@ pub(crate) fn link_at(text: &str, cursor: usize) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The prose spell checking reads, piece by piece.
+    fn prose_of(text: &str) -> Vec<&str> {
+        prose(text, 0..text.len()).into_iter().map(|r| &text[r]).collect()
+    }
+
+    #[test]
+    fn prose_leaves_out_markup_code_and_addresses() {
+        assert_eq!(prose_of("# Title here\n"), ["Title here\n"]);
+        assert_eq!(prose_of("- item **bold** `code` end"), ["item ", "bold", " ", " end"]);
+        // A link's label is prose; its address, a bare address and a link
+        // that shows its note's name are not.
+        assert_eq!(prose_of("see [the docs](https://x.org) or https://y.org"), ["see ", "the docs", " or "]);
+        assert_eq!(prose_of("[[Meeting notes]] and [[Plan|the plan]]"), [" and ", "the plan"]);
+        assert_eq!(prose_of("![a picture](p.png) after"), [" after"]);
+        // Code inside a link's label isn't.
+        assert_eq!(prose_of("[see `some wrd code` here](https://x.org)"), ["see ", " here"]);
+        // Fenced code is never prose.
+        assert_eq!(prose_of("before\n```\nlet x\n```\nafter"), ["before\n", "after"]);
+        // A word split by an unpaired mark stays one piece.
+        assert_eq!(prose_of("snake*case"), ["snake*case"]);
+    }
+
+    #[test]
+    fn prose_reads_only_the_lines_asked_for_but_follows_fences_from_the_top() {
+        let text = "one\n```\ncode\n```\nfive\nsix\n";
+        // "code" sits in a fence that opened above the lines asked for.
+        let code = text.find("code").unwrap();
+        assert!(prose(text, code..code + 2).is_empty());
+        let five = text.find("five").unwrap();
+        assert_eq!(prose(text, five..five + 1).iter().map(|r| &text[r.clone()]).collect::<Vec<_>>(), ["five\n"]);
+    }
 
     fn text_style() -> Style {
         Style {

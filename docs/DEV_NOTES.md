@@ -13,9 +13,11 @@ Magnetite is a memory-frugal productivity app in Rust built on **eframe/egui 0.3
   `eframe` (glow, default_fonts, wayland, x11), `serde`, `serde_json`, and `chrono`. The editor uses
   `icu_normalizer` and `unicode-segmentation` for Unicode text, and `image` (PNG, JPEG, GIF, WebP
   and BMP decoders only; eframe already builds it for the clipboard) for pictures in notes. On macOS, `objc2`
-  and `objc2-app-kit` connect the Quit menu item to the window’s save-on-close handling and show the print
-  panel; `objc2-foundation` (already built as part of `objc2-app-kit`) is named for its types. On
-  Windows, `windows-sys` (already built for eframe) makes the print folders private to the user.
+  and `objc2-app-kit` connect the Quit menu item to the window’s save-on-close handling, show the print
+  panel and reach the system spell checker; `objc2-foundation` (already built as part of
+  `objc2-app-kit`) is named for its types. On Windows, `windows-sys` (already built for eframe) makes
+  the print folders private to the user and reaches the spell checking API. On Linux, spell checking
+  loads Enchant at run time with `dlopen` (through `libc`), so it's not a build or package dependency.
   `minisign-verify` (no dependencies of its own) checks update signatures.
 * **Correctness first.** No panics on user data: no `unwrap()` on anything derived from user input
   or files, careful char vs byte indexing (text is UTF-8; egui cursors are *char* indices).
@@ -257,6 +259,47 @@ still open. A new note or version history asked for meanwhile waits for it.
   opens in the default browser, whose `window.print()` shows its dialog; the Notes opener reports
   an opener that fails. The next print removes page folders over an hour old. Snap-packaged
   browsers (Firefox on Ubuntu) can't read the temp directory.
+
+## Spell checking (`spell.rs`, `spell/{macos,windows,linux}.rs`)
+
+Settings > General > Check spelling (on by default) underlines misspelled words with a wavy line in
+the note editor (both modes), task titles, subtasks and notes, and event titles and notes.
+Right-click a marked word for suggestions, Add to dictionary and Ignore (until Magnetite quits).
+Everything is offline: words go to the computer's own checker and nowhere else.
+
+* **Checkers.** macOS: `NSSpellChecker` with its own spell document tag (languages from System
+  Settings). Windows: `ISpellCheckerFactory` through raw COM function tables (`windows-sys` has
+  only the names), for the user's locale, its language, then `en-US`; each `CoInitializeEx` that
+  succeeds is balanced when the checker is dropped. Linux: Enchant 2
+  (`libenchant-2.so.2`) opened with `dlopen` for `LC_ALL`/`LC_MESSAGES`/`LANG`, the language, then
+  English; with no Enchant or dictionary nothing is marked and Settings says what to install.
+  "Add to dictionary" writes to that checker's user dictionary, shared with other apps; if the
+  checker can't take the word, it is ignored for the session instead.
+* **Cost.** The state is thread-local (UI thread only). The checker loads the first time a field
+  needs it and turning the setting off unloads it. Each word goes to the system once; verdicts are
+  cached (capped at 50,000, then cleared). Only the words on screen are looked at, even in a long
+  paragraph, and the word at the caret isn't judged until the caret leaves it. `spell::generation()` changes whenever a
+  verdict may have (setting toggled, word learned or ignored); caches keyed on it refresh.
+* **What counts as a word.** UAX #29 words inside whitespace runs. Skipped: anything with digits,
+  `_`, `.` or `:`, all caps, one letter, and runs that look like addresses, paths, emails, tags,
+  mentions or markup (`spell::prose_run`), and pieces of a word cut by markup or inline code
+  (`he**ll**o`). Curly apostrophes are looked up (and cached, learned, ignored) as `'`;
+  suggestions keep the user's style.
+* **Which text.** Markdown source: `markdown::prose` keeps body text and link labels (not code,
+  URLs, wiki targets or markup). LaTeX source: `latex::prose` skips commands, math, comments,
+  verbatim, `\verb`, `\texttt`, definitions (`\newcommand*`, `\def\foo#1`) and the arguments of naming commands (`\label`, `\ref`, `\cite`, `\begin`, …), following
+  each across lines from the top of the file, a definition's body or the environment name of
+  `\begin`/`\end` too when it starts on the next line (whatever is left open stops at a blank line). Formatted
+  mode: each field's visible text minus code and bare/auto links. Code documents aren't checked.
+* **Replacing.** The source editor sends a `Change` (undoable, checked against the word still being
+  there); the formatted editor uses `rich::respell`: only the letters that change, each taking
+  the styles of the letter at its place (a letter added at an end takes its neighbour's), so
+  `re**ci**eve` becomes `re**ce**ive` and a link keeps its whole word, in one undo step;
+  plain fields use `spell::field` (`spell::markdown_field` for task notes, which are Markdown), which
+  saves an undo point, replaces the word and moves the caret after it. The note editors don't
+  replace (nor do plain fields) while an input method is composing, and neither marks its
+  text. The task view closes a field's spelling menu (`spell::forget`) when it switches tasks. Table
+  cells add the spelling items to the top of their own right-click menu.
 
 ## The Magnetite folder (`folder.rs`, `folder/transfer.rs`, `shell.rs`, `welcome.rs`)
 

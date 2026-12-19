@@ -161,6 +161,369 @@ fn opens_verbatim(line: &str) -> Option<&'static str> {
     VERBATIM.into_iter().find(|env| code.contains(&format!("\\begin{{{env}}}")))
 }
 
+/// Environments of display math, which hold no prose.
+const MATH: [&str; 11] = [
+    "equation", "equation*", "align", "align*", "gather", "gather*", "multline", "multline*", "displaymath", "eqnarray",
+    "eqnarray*",
+];
+
+/// Commands whose arguments name things (labels, references, packages,
+/// files, sizes, colours) or hold code (`\texttt`, which the Code tool
+/// writes) instead of prose. `begin` loses every argument that follows it,
+/// the definitions their name and body; the rest their first.
+const NAMING: [&str; 41] = [
+    "begin", "end", "label", "ref", "eqref", "pageref", "autoref", "cref", "Cref", "nameref", "cite", "citep", "citet",
+    "citeauthor", "citeyear", "nocite", "usepackage", "RequirePackage", "documentclass", "input", "include",
+    "includegraphics", "bibliography", "bibliographystyle", "addbibresource", "url", "href", "newcommand",
+    "renewcommand", "providecommand", "newenvironment", "renewenvironment", "def", "setlength", "addtolength",
+    "setcounter", "vspace", "hspace", "textcolor", "color", "texttt",
+];
+
+/// What a line of source leaves open for the next one, for [`prose`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Open {
+    /// Math that this delimiter closes (`$`, `$$`, `\)` or `\]`).
+    Math(&'static str),
+    /// A math or verbatim environment, by name; whether it is verbatim
+    /// (where `%` starts no comment); and whether the line ended with a
+    /// bare `\end`, whose `{name}` may start the next line.
+    Env { env: &'static str, verbatim: bool, ended: bool },
+    /// The argument of a [`NAMING`] command: its brackets, how deep in them
+    /// the line ended, and what comes after it (as for `Next`).
+    Arg(u8, u8, usize, Args),
+    /// A [`NAMING`] command whose arguments may go on at the next line.
+    Next(Args),
+    /// A `\begin` whose environment name is on a later line.
+    Begin,
+}
+
+/// The arguments a [`NAMING`] command still takes, for [`skip_args`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Args {
+    /// Every bracketed argument that follows on the same line is the
+    /// command's (`\begin`).
+    every: bool,
+    /// Required (`{…}`) arguments still to come, which may start on a
+    /// later line: a definition's body after its name.
+    required: u8,
+}
+
+/// Byte ranges of the prose on the lines of `text` that touch byte range
+/// `bytes`: text outside commands, braces, math, comments and verbatim or
+/// math environments, and outside the arguments of [`NAMING`] commands.
+/// Spell checking reads only these. Lines above `bytes` are read too, for
+/// the math, environments and arguments they leave open.
+pub(crate) fn prose(text: &str, bytes: Range<usize>) -> Vec<Range<usize>> {
+    let mut out = Vec::new();
+    let mut open = None;
+    let mut end = 0;
+    for line in text.split_inclusive('\n') {
+        let start = end;
+        end += line.len();
+        if start > bytes.end {
+            break;
+        }
+        // Math and arguments never run past a paragraph: unclosed ones stop
+        // here instead of hiding the rest of the document.
+        if line.trim().is_empty() && matches!(open, Some(Open::Math(_) | Open::Arg(..) | Open::Next(_) | Open::Begin)) {
+            open = None;
+            continue;
+        }
+        open = prose_line(line, start, open, end > bytes.start, &mut out);
+    }
+    out
+}
+
+/// Where unescaped `mark` (a math delimiter) first appears in `line[from..to]`.
+fn find_mark(line: &str, from: usize, to: usize, mark: &str) -> Option<usize> {
+    line[from..to].match_indices(mark).map(|(n, _)| from + n).find(|&n| !escaped(line, n))
+}
+
+/// The math or verbatim environment that `\begin` names with the group at
+/// byte `at` of `line[..end]`, and whether it is verbatim.
+fn skipped_env(line: &str, at: usize, end: usize) -> Option<(&'static str, bool)> {
+    let env = line.get(at..end)?.strip_prefix('{')?.split_once('}')?.0;
+    MATH.into_iter().map(|m| (m, false)).chain(VERBATIM.into_iter().map(|v| (v, true))).find(|(e, _)| *e == env)
+}
+
+/// Skip a math or verbatim environment that `\begin` names at byte `at`
+/// of `line[..end]`: `Some(Ok)` just past its end, `Some(Err)` when it runs
+/// on past this line, `None` for any other environment.
+fn skip_env(line: &str, at: usize, end: usize) -> Option<Result<usize, Open>> {
+    let (env, verbatim) = skipped_env(line, at, end)?;
+    Some(find_end(line, at, if verbatim { line.len() } else { end }, env, verbatim).map_err(|ended| Open::Env { env, verbatim, ended }))
+}
+
+/// Just past `{env}` when it starts at byte `at` of `line[..to]`.
+fn names_env(line: &str, at: usize, to: usize, env: &str) -> Option<usize> {
+    line[at..to].strip_prefix('{')?.strip_prefix(env)?.starts_with('}').then_some(at + env.len() + 2)
+}
+
+/// Just past the first `\end{env}` in `line[from..to]`. In math TeX allows
+/// spaces before the name, and a line break: `Err(true)` when a bare `\end`
+/// ends the line, so its name may start the next one; `Err(false)` when
+/// nothing closes here. Verbatim only ends at `\end{env}` written exactly.
+fn find_end(line: &str, from: usize, to: usize, env: &str, verbatim: bool) -> Result<usize, bool> {
+    let b = line.as_bytes();
+    let mut at = from;
+    while let Some(n) = line[at..to].find("\\end") {
+        let cmd = at + n;
+        at = cmd + 4;
+        if escaped(line, cmd) {
+            continue;
+        }
+        let name = if verbatim { at } else { at + b[at..to].iter().take_while(|c| matches!(c, b' ' | b'\t')).count() };
+        if !verbatim && b[name..to].iter().all(u8::is_ascii_whitespace) {
+            return Err(true);
+        }
+        if let Some(after) = names_env(line, name, to, env) {
+            return Ok(after);
+        }
+    }
+    Err(false)
+}
+
+/// Just past the bracket that brings the nesting of `open`/`close` back to
+/// zero, scanning `line[from..to]` from `depth`; or the depth at `to`.
+fn close_group(line: &str, from: usize, to: usize, (open, close): (u8, u8), mut depth: usize) -> Result<usize, usize> {
+    for (i, &c) in line.as_bytes().iter().enumerate().take(to).skip(from) {
+        if c == open && !escaped(line, i) {
+            depth += 1;
+        } else if c == close && !escaped(line, i) {
+            depth = depth.saturating_sub(1);
+            if depth == 0 {
+                return Ok(i + 1);
+            }
+        }
+    }
+    Err(depth)
+}
+
+/// Skip the bracketed arguments of a [`NAMING`] command from byte `i` of
+/// `line[..end]`: optional ones (`[…]`), the required ones `args` still
+/// takes, and with `every` all that follow. `Ok`: where prose goes on.
+/// `Err`: what the line leaves open.
+fn skip_args(line: &str, mut i: usize, end: usize, mut args: Args) -> Result<usize, Open> {
+    let b = line.as_bytes();
+    loop {
+        // TeX skips spaces before an argument it still waits for.
+        if args.required > 0 {
+            i += b[i..end].iter().take_while(|c| matches!(c, b' ' | b'\t' | b'\r' | b'\n')).count();
+            if i >= end {
+                return Err(Open::Next(args));
+            }
+        }
+        if i >= end || !matches!(b[i], b'[' | b'{') || (args.required == 0 && !args.every) {
+            return Ok(i);
+        }
+        let pair = if b[i] == b'{' { (b'{', b'}') } else { (b'[', b']') };
+        if b[i] == b'{' {
+            args.required = args.required.saturating_sub(1);
+        }
+        match close_group(line, i, end, pair, 0) {
+            Ok(after) => i = after,
+            Err(depth) => return Err(Open::Arg(pair.0, pair.1, depth, args)),
+        }
+    }
+}
+
+/// What `\begin` takes: its environment's name, and every bracketed
+/// argument after it (a table's columns, a theorem's title).
+const BEGIN: Args = Args { every: true, required: 1 };
+
+/// The [`NAMING`] commands that define commands and environments.
+const DEFINES: [&str; 6] = ["newcommand", "renewcommand", "providecommand", "newenvironment", "renewenvironment", "def"];
+
+/// Skip what may come between a definition command and its bracketed
+/// arguments, from byte `i` of `line[..end]`: the star of `\newcommand*`,
+/// and a name written as a bare command (`\newcommand\foo`, `\def\foo`),
+/// which counts as one of the `required` arguments. `\def`'s parameter
+/// text (`#1#2`) goes too, up to its body. Returns where the rest begins.
+fn defined_name(line: &str, mut i: usize, end: usize, def: bool, required: &mut u8) -> usize {
+    let b = line.as_bytes();
+    let spaces = |at: usize| at + b[at..end].iter().take_while(|c| matches!(c, b' ' | b'\t')).count();
+    i = spaces(i);
+    if i < end && b[i] == b'*' {
+        i = spaces(i + 1);
+    }
+    if i < end && b[i] == b'\\' {
+        let letters = b[i + 1..end].iter().take_while(|c| c.is_ascii_alphabetic()).count();
+        let n = if letters > 0 { letters } else { line[i + 1..end].chars().next().map_or(0, char::len_utf8) };
+        i += 1 + n;
+        *required = required.saturating_sub(1);
+        if def {
+            i += line[i..end].find('{').unwrap_or(end - i);
+        }
+    }
+    i
+}
+
+/// How many required arguments [`NAMING`] command `name` takes: a
+/// definition's name and body (and an environment's end code), else the
+/// first one.
+fn required_args(name: &str) -> u8 {
+    match name {
+        "newcommand" | "renewcommand" | "providecommand" | "def" => 2,
+        "newenvironment" | "renewenvironment" => 3,
+        _ => 1,
+    }
+}
+
+/// Just past the literal text of a `\verb` (or `\verb*`) whose name ends
+/// at byte `at`: up to its delimiter's next appearance, else the line's end.
+fn verb_end(line: &str, at: usize) -> usize {
+    let at = at + usize::from(line.as_bytes().get(at) == Some(&b'*'));
+    let Some(d) = line[at..].chars().next().filter(|c| !c.is_whitespace()) else { return at };
+    let from = at + d.len_utf8();
+    line[from..].find(d).map_or(line.len(), |n| from + n + d.len_utf8())
+}
+
+/// The first unescaped `%` at or after `from`, or the line's end.
+fn comment_from(line: &str, from: usize) -> usize {
+    line[from..].match_indices('%').map(|(n, _)| from + n).find(|&n| !escaped(line, n)).unwrap_or(line.len())
+}
+
+/// The prose of one line (that starts at byte `offset` of the text), added
+/// to `out` when `keep`. `open`: what an earlier line left open. Returns
+/// what this line leaves open.
+fn prose_line(line: &str, offset: usize, open: Option<Open>, keep: bool, out: &mut Vec<Range<usize>>) -> Option<Open> {
+    let b = line.as_bytes();
+    let mut push = |from: usize, to: usize| {
+        if keep && from < to {
+            out.push(offset + from..offset + to);
+        }
+    };
+    let code = comment_from(line, 0);
+    let mut i = match open {
+        None => 0,
+        Some(Open::Math(close)) => match find_mark(line, 0, code, close) {
+            Some(at) => at + close.len(),
+            None => return open,
+        },
+        Some(Open::Env { env, verbatim, ended }) => {
+            let to = if verbatim { line.len() } else { code };
+            // The name of a bare `\end` that ended the line before.
+            let from = if ended { b[..to].iter().take_while(|c| c.is_ascii_whitespace()).count() } else { 0 };
+            if from >= to && ended {
+                return open;
+            }
+            let found = match ended.then(|| names_env(line, from, to, env)).flatten() {
+                Some(after) => Ok(after),
+                None => find_end(line, from, to, env, verbatim),
+            };
+            match found {
+                Ok(after) => after,
+                Err(ended) => return Some(Open::Env { env, verbatim, ended }),
+            }
+        }
+        Some(Open::Arg(o, c, depth, args)) => match close_group(line, 0, code, (o, c), depth) {
+            Ok(after) => match skip_args(line, after, code, args) {
+                Ok(after) => after,
+                Err(open) => return Some(open),
+            },
+            Err(depth) => return Some(Open::Arg(o, c, depth, args)),
+        },
+        Some(Open::Next(args)) => match skip_args(line, 0, code, args) {
+            Ok(after) => after,
+            Err(open) => return Some(open),
+        },
+        Some(Open::Begin) => {
+            let at = b[..code].iter().take_while(|c| c.is_ascii_whitespace()).count();
+            if at >= code {
+                return open;
+            }
+            match skip_env(line, at, code).unwrap_or_else(|| skip_args(line, at, code, BEGIN)) {
+                Ok(after) => after,
+                Err(open) => return Some(open),
+            }
+        }
+    };
+    // A comment can start after the end of a verbatim environment.
+    let mut end = comment_from(line, i);
+    let mut plain = i;
+    while i < end {
+        match b[i] {
+            b'\\' => {
+                push(plain, i);
+                let letters = b[i + 1..end].iter().take_while(|c| c.is_ascii_alphabetic()).count();
+                if letters == 0 {
+                    let closing = match b.get(i + 1) {
+                        Some(b'(') => Some("\\)"),
+                        Some(b'[') => Some("\\]"),
+                        _ => None,
+                    };
+                    i = match closing {
+                        // \( math \) and \[ math \], maybe ending on a later line.
+                        Some(close) => match line[i + 2..end].find(close) {
+                            Some(n) => i + 2 + n + 2,
+                            None => return Some(Open::Math(close)),
+                        },
+                        // A control symbol such as \% or \\.
+                        None => (i + 1 + line[i + 1..end].chars().next().map_or(0, char::len_utf8)).min(end),
+                    };
+                } else {
+                    let name = &line[i + 1..i + 1 + letters];
+                    i += 1 + letters;
+                    if name == "verb" {
+                        // Literal text, where `%` starts no comment either.
+                        i = verb_end(line, i);
+                        if i > end {
+                            end = comment_from(line, i);
+                        }
+                        plain = i;
+                        continue;
+                    }
+                    // TeX ignores spaces after a command's name.
+                    let arg = i + b[i..end].iter().take_while(|c| matches!(c, b' ' | b'\t')).count();
+                    // The environment's name may be on the next line.
+                    if name == "begin" && b[arg..end].iter().all(u8::is_ascii_whitespace) {
+                        return Some(Open::Begin);
+                    }
+                    // Math and verbatim environments hold no prose, up to their end.
+                    if let Some(skipped) = (name == "begin").then(|| skip_env(line, arg, end)).flatten() {
+                        match skipped {
+                            Ok(after) => i = after,
+                            Err(open) => return Some(open),
+                        }
+                        // A `%` inside verbatim started no comment.
+                        if i > end {
+                            end = comment_from(line, i);
+                        }
+                    } else if NAMING.contains(&name) {
+                        let every = name == "begin";
+                        let mut required = required_args(name);
+                        if DEFINES.contains(&name) {
+                            i = defined_name(line, i, end, name == "def", &mut required);
+                        }
+                        match skip_args(line, i, end, Args { every, required }) {
+                            Ok(after) => i = after,
+                            Err(open) => return Some(open),
+                        }
+                    }
+                }
+                plain = i;
+            }
+            b'$' if !escaped(line, i) => {
+                push(plain, i);
+                let mark = if line[i..end].starts_with("$$") { "$$" } else { "$" };
+                match find_mark(line, i + mark.len(), end, mark) {
+                    Some(close) => i = close + mark.len(),
+                    None => return Some(Open::Math(mark)),
+                }
+                plain = i;
+            }
+            b'{' | b'}' | b'&' | b'~' => {
+                push(plain, i);
+                i += 1;
+                plain = i;
+            }
+            _ => i += line[i..].chars().next().map_or(1, char::len_utf8),
+        }
+    }
+    push(plain, end);
+    None
+}
+
 /// Headings: (rank, title, char index of the line).
 pub(crate) fn outline(text: &str) -> Vec<(u8, String, usize)> {
     let mut out = Vec::new();
@@ -733,6 +1096,108 @@ fn leave_list(text: &mut String, start: usize, before_edit: impl FnOnce(&str)) -
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn prose_of(text: &str) -> Vec<&str> {
+        prose(text, 0..text.len()).into_iter().map(|r| &text[r]).collect()
+    }
+
+    #[test]
+    fn prose_leaves_out_commands_math_and_names() {
+        assert_eq!(prose_of("Some \\textbf{bold} text."), ["Some ", "bold", " text."]);
+        assert_eq!(prose_of("See \\ref{fig:one} and \\cite[p.~2]{knuth}."), ["See ", " and ", "."]);
+        assert_eq!(prose_of("Area $a = \\pi r^2$ here \\(x\\) and \\[y\\] done"), ["Area ", " here ", " and ", " done"]);
+        assert_eq!(prose_of("\\begin{tabular}{lll} cell & cell"), [" cell ", " cell"]);
+        assert_eq!(prose_of("text % a comment"), ["text "]);
+        assert_eq!(prose_of("100\\% sure"), ["100", " sure"]);
+        assert_eq!(prose_of("\\usepackage[utf8]{inputenc}"), Vec::<&str>::new());
+    }
+
+    #[test]
+    fn prose_skips_verbatim_and_display_math() {
+        let text = "a\n\\begin{verbatim}\nraw wrds\n\\end{verbatim}\nb\n\\begin{align}\nx &= y\n\\end{align}\nc";
+        assert_eq!(prose_of(text).concat().split_whitespace().collect::<Vec<_>>(), ["a", "b", "c"]);
+    }
+
+    #[test]
+    fn prose_resumes_after_environments_and_arguments() {
+        let words = |text: &str| prose_of(text).concat().split_whitespace().map(str::to_owned).collect::<Vec<_>>();
+        // Prose after a closing \end on the same line.
+        assert_eq!(words("\\begin{equation}\nx\n\\end{equation} after"), ["after"]);
+        // A closer in a comment doesn't close math, but one in verbatim does.
+        assert_eq!(words("\\begin{align}\n% \\end{align}\nwrd &= x\n\\end{align}\nok"), ["ok"]);
+        assert_eq!(words("\\begin{verbatim}\n50% \\end{verbatim} after % note"), ["after"]);
+        // An environment opened and closed on one line.
+        assert_eq!(words("a \\begin{equation}wrd\\end{equation} b"), ["a", "b"]);
+        // A definition's body over several lines.
+        assert_eq!(words("\\newcommand{\\foo}{\nwrd\n} ok"), ["ok"]);
+        // Spaces before a naming command's argument.
+        assert_eq!(words("\\ref {wrd} and \\cite [p. 2] {key} ok"), ["and", "ok"]);
+        // A definition's body starting on the next line, or its name split.
+        assert_eq!(words("\\newcommand{\\foo}\n{wrd} ok"), ["ok"]);
+        assert_eq!(words("\\newcommand{\\foo}[1]\n  {wrd #1}\nok"), ["ok"]);
+        assert_eq!(words("\\newcommand{\\foo\n}{wrd} ok"), ["ok"]);
+        // A finished definition takes no more: a group on the next line is prose.
+        assert_eq!(words("\\newcommand{\\foo}{x}\n{ok}"), ["ok"]);
+        // A blank line ends the wait.
+        assert_eq!(words("\\newcommand{\\foo}\n\n{ok}"), ["ok"]);
+        // Starred definitions, and names written as bare commands.
+        assert_eq!(words("\\newcommand*{\\foo}{wrd} ok"), ["ok"]);
+        assert_eq!(words("\\renewcommand *{\\foo}{wrd} ok"), ["ok"]);
+        assert_eq!(words("\\newcommand\\foo[1]{wrd #1} ok"), ["ok"]);
+        assert_eq!(words("\\def\\foo#1#2{wrd} ok"), ["ok"]);
+        assert_eq!(words("\\def\\foo\n{wrd}\nok"), ["ok"]);
+        assert_eq!(words("\\newenvironment{box}{wrd}{wrd} ok"), ["ok"]);
+        // A definition ends with its body: a group after it is prose.
+        assert_eq!(words("\\newcommand{\\foo}[1][x]{wrd} {ok}"), ["ok"]);
+        assert_eq!(words("\\newenvironment{box}[1]{wrd}{wrd}{ok}"), ["ok"]);
+        assert_eq!(words("\\begin{tabular}{ll}{wrd} ok"), ["ok"]);
+        // An environment's name on the line after \begin.
+        assert_eq!(words("a \\begin\n{equation}\nwrd\n\\end{equation} b"), ["a", "b"]);
+        assert_eq!(words("\\begin % note\n  {verbatim}50% wrd\n\\end{verbatim} ok"), ["ok"]);
+        assert_eq!(words("\\begin\n{equation}wrd\\end{equation} ok"), ["ok"]);
+        assert_eq!(words("\\begin\n{itemize}[wrd] ok"), ["ok"]);
+        assert_eq!(words("\\begin\n\n{ok}"), ["ok"]);
+        // Spaces or a line break between \end and the environment's name.
+        assert_eq!(words("\\begin{equation}\nwrd\n\\end {equation} ok"), ["ok"]);
+        assert_eq!(words("\\begin{align}\nwrd\n\\end % note\n  {align}\nok"), ["ok"]);
+        assert_eq!(words("\\begin{equation} wrd \\end\n{equation} ok"), ["ok"]);
+        // Another command that starts with \end doesn't close; a different
+        // name after a bare \end doesn't either.
+        assert_eq!(words("\\begin{equation}\n\\endgroup wrd\n\\end\n{align} wrd\n\\end{equation} ok"), ["ok"]);
+        // Verbatim ends only at its closer written exactly.
+        assert_eq!(words("\\begin{verbatim}\n\\end {verbatim} wrd\n\\end{verbatim} ok"), ["ok"]);
+    }
+
+    #[test]
+    fn prose_skips_verb_text() {
+        let words = |text: &str| prose_of(text).concat().split_whitespace().map(str::to_owned).collect::<Vec<_>>();
+        // A `%` inside \verb is literal; one after it starts a comment.
+        assert_eq!(words("\\verb|50% wrd| ok % note"), ["ok"]);
+        assert_eq!(words("a \\verb*+x y+ b"), ["a", "b"]);
+        // An unclosed \verb runs to the line's end.
+        assert_eq!(words("a \\verb|wrd\nb"), ["a", "b"]);
+        // Many on one line, with a comment after them.
+        assert_eq!(words("\\verb|x| a \\verb|%| b \\verb+y+ c % wrd"), ["a", "b", "c"]);
+        // Code written with \texttt, as the Code tool does, even over lines.
+        assert_eq!(words("Run \\texttt{git wrd} now \\emph{ok}"), ["Run", "now", "ok"]);
+        assert_eq!(words("\\texttt{wrd\nwrd} ok"), ["ok"]);
+    }
+
+    #[test]
+    fn prose_follows_math_across_lines() {
+        let words = |text: &str| prose_of(text).concat().split_whitespace().map(str::to_owned).collect::<Vec<_>>();
+        assert_eq!(words("a \\[ x +\ny = z \\] b\nc"), ["a", "b", "c"]);
+        assert_eq!(words("a $$ x\ny $$ b"), ["a", "b"]);
+        // The closing $ isn't read as an opener.
+        assert_eq!(words("a $x\n+ y$ b $z$ c"), ["a", "b", "c"]);
+        // Unclosed math ends with its paragraph.
+        assert_eq!(words("a $x\n\nb"), ["a", "b"]);
+        // Math opened above the lines asked for is followed from the top.
+        let text = "a \\( x\ny \\) b";
+        let second = text.find('y').unwrap();
+        let shown: Vec<&str> = prose(text, second..text.len()).into_iter().map(|r| &text[r]).collect();
+        assert_eq!(shown.concat().split_whitespace().collect::<Vec<_>>(), ["b"]);
+    }
 
     fn style() -> Style {
         Style {

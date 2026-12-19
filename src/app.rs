@@ -1630,6 +1630,7 @@ impl eframe::App for MagnetiteApp {
         }
         self.sync_style(&ctx);
         self.st.sync_keymap();
+        crate::spell::set_enabled(self.st.settings.spell_check);
         crate::settings_ui::capture_shortcut(&ctx, &mut self.st);
         self.handle_shortcuts(&ctx, ui.available_width());
         self.st.validate_section();

@@ -185,17 +185,15 @@ pub fn show(ui: &mut egui::Ui, st: &mut AppState) {
     ctx.data_mut(|d| d.insert_temp(state_id, ds));
 }
 
-/// Drop the text editor states (cursor, undo history) of the previous task.
+/// Drop the text editor states (cursor, undo history, spelling menu) of
+/// the previous task.
 fn forget_editor_state(ctx: &egui::Context, subtasks: usize) {
     use egui::text_edit::TextEditState;
-    ctx.data_mut(|d| {
-        for key in [TITLE_ID, NOTES_ID, TAG_INPUT_ID, SUB_ADD_ID, NOTE_FILTER_ID] {
-            d.remove::<TextEditState>(egui::Id::new(key));
-        }
-        for i in 0..subtasks {
-            d.remove::<TextEditState>(sub_id(i));
-        }
-    });
+    let fields = [TITLE_ID, NOTES_ID, TAG_INPUT_ID, SUB_ADD_ID, NOTE_FILTER_ID].map(egui::Id::new).into_iter().chain((0..subtasks).map(sub_id));
+    for id in fields {
+        ctx.data_mut(|d| d.remove::<TextEditState>(id));
+        crate::spell::forget(ctx, id);
+    }
 }
 
 /// Keep derived fields consistent after editing.
@@ -429,22 +427,23 @@ fn header(ui: &mut egui::Ui, t: &mut Task, ds: &mut DetailState, env: &Env, acti
         let close_w = icons::ICON_W + ui.spacing().item_spacing.x;
         let width = (ui.available_width() - close_w).max(40.0);
         let mut title = ds.title_draft.take().unwrap_or_else(|| t.title.clone());
-        let resp = ui.add(
-            egui::TextEdit::multiline(&mut title)
-                .id(title_id)
-                .font(FontId::proportional(18.0))
-                .text_color(color)
-                .frame(frame)
-                .desired_rows(1)
-                .desired_width(width)
-                // Titles are single paragraphs: Enter finishes editing.
-                .return_key(None)
-                .hint_text("Task title"),
-        );
+        let out = egui::TextEdit::multiline(&mut title)
+            .id(title_id)
+            .font(FontId::proportional(18.0))
+            .text_color(color)
+            .frame(frame)
+            .desired_rows(1)
+            .desired_width(width)
+            // Titles are single paragraphs: Enter finishes editing.
+            .return_key(None)
+            .hint_text("Task title")
+            .show(ui);
+        let respelled = crate::spell::field(ui, &out, &mut title);
+        let resp = out.response.response;
         if (focused || resp.has_focus()) && ds.title_backup.is_none() {
             ds.title_backup = Some(t.title.clone());
         }
-        if resp.changed() {
+        if resp.changed() || respelled {
             // Pasted line breaks become spaces (same char count keeps the cursor valid).
             if title.chars().any(char::is_control) {
                 title = title.chars().map(|c| if c.is_control() { ' ' } else { c }).collect();
@@ -1017,7 +1016,11 @@ fn subtasks(ui: &mut egui::Ui, t: &mut Task, ds: &mut DetailState, env: &Env) {
             if is_done {
                 edit = edit.layouter(&mut strike);
             }
-            let r = ui.add(edit);
+            let out = edit.show(ui);
+            if !is_done {
+                crate::spell::field(ui, &out, &mut s.title);
+            }
+            let r = out.response.response;
             if r.lost_focus() {
                 if ui.input(|inp| inp.key_pressed(Key::Enter)) {
                     focus_add = true;
@@ -1126,13 +1129,13 @@ fn apply_sub_op(subs: &mut Vec<Subtask>, op: SubOp) -> Option<usize> {
 
 fn notes_section(ui: &mut egui::Ui, t: &mut Task) {
     section_title(ui, "Notes");
-    ui.add(
-        egui::TextEdit::multiline(&mut t.notes)
-            .id(egui::Id::new(NOTES_ID))
-            .desired_rows(5)
-            .desired_width(f32::INFINITY)
-            .hint_text("Notes… (Markdown)"),
-    );
+    let out = egui::TextEdit::multiline(&mut t.notes)
+        .id(egui::Id::new(NOTES_ID))
+        .desired_rows(5)
+        .desired_width(f32::INFINITY)
+        .hint_text("Notes… (Markdown)")
+        .show(ui);
+    crate::spell::markdown_field(ui, &out, &mut t.notes);
 }
 
 fn footer(ui: &mut egui::Ui, t: &Task, env: &Env) {

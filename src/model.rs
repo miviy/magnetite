@@ -916,6 +916,9 @@ pub struct Settings {
     pub editor_show_backlinks: bool,
     /// Rule the note page like notebook paper. Only drawn, never saved in a note.
     pub editor_notebook_paper: bool,
+    /// Underline misspelled words in notes and task text, with the
+    /// computer's own spell checker (`spell`).
+    pub spell_check: bool,
     /// Seconds of idle typing before a note auto-saves.
     pub autosave_secs: f32,
     /// Typefaces of the interface, note text, headings and code (`fonts`).
@@ -1152,6 +1155,7 @@ impl Default for Settings {
             link_auto_update: true,
             editor_show_backlinks: true,
             editor_notebook_paper: false,
+            spell_check: true,
             autosave_secs: 1.0,
             fonts: FontSettings::default(),
             legacy_system_fonts: None,
