@@ -262,7 +262,8 @@ impl NoteStore {
         self.check_folder_name(parent, &name)?;
         self.create_unique(parent, &name, None, |path| {
             fs::create_dir(path)?;
-            crate::storage::confirm_new_dir(path)
+            crate::storage::confirmed(path, crate::storage::confirm_new_dir(path));
+            Ok(())
         })
     }
 

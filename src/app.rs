@@ -148,6 +148,7 @@ pub struct MagnetiteApp {
     update_notice: Option<crate::updates::Release>,
     /// Whether the automatic update check ran since Magnetite opened.
     checked_this_launch: bool,
+    save_warnings: Vec<String>,
 }
 
 impl MagnetiteApp {
@@ -167,6 +168,7 @@ impl MagnetiteApp {
             close_wait: None,
             update_notice: None,
             checked_this_launch: false,
+            save_warnings: Vec::new(),
             was_focused: true,
             keyboard_focus_last_frame: false,
             assistants: None,
@@ -735,13 +737,16 @@ impl MagnetiteApp {
         }
         views::list::finish_pending_rename(ctx, &mut self.st);
         let saved = self.st.save_all();
+        self.collect_save_warnings();
+        let warned = !self.save_warnings.is_empty();
         // A Dock Quit, logout or shutdown waits for this answer.
         #[cfg(target_os = "macos")]
-        crate::macos_quit::answer(saved);
-        if !saved {
+        crate::macos_quit::answer(saved && !warned);
+        if !saved || warned {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
             ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
             ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+            if saved { return; }
             self.st.confirm = Some(Confirm {
                 title: "Changes could not be saved".into(),
                 message: "Keep the window open to retry, or quit and discard the unsaved changes.".into(),
@@ -1548,6 +1553,27 @@ impl MagnetiteApp {
         }
     }
 
+    // Unlike transient toasts, a batch of drive warnings must all be
+    // readable, including on a close request or after a minimized save.
+    fn collect_save_warnings(&mut self) {
+        for warning in crate::storage::take_warnings() {
+            if !self.save_warnings.contains(&warning) { self.save_warnings.push(warning); }
+        }
+    }
+
+    fn show_save_warnings(&mut self, ctx: &egui::Context) {
+        self.collect_save_warnings();
+        if self.save_warnings.is_empty() { return; }
+        egui::Modal::new(egui::Id::new("save warnings")).show(ctx, |ui| {
+            ui.set_width(360.0);
+            ui.heading("Check your saved files");
+            egui::ScrollArea::vertical().max_height(280.0).show(ui, |ui| {
+                for warning in &self.save_warnings { ui.label(warning); }
+            });
+            if ui.button("OK").clicked() { self.save_warnings.clear(); }
+        });
+    }
+
     fn toasts(&mut self, ctx: &egui::Context) {
         if self.st.toasts.is_empty() {
             return;
@@ -1669,13 +1695,13 @@ impl eframe::App for MagnetiteApp {
         crate::welcome::show(&ctx, &mut self.st);
         crate::palette::show(&ctx, &mut self.st);
         crate::reminders::show(&ctx, &mut self.st);
+        self.toasts(&ctx);
         self.st.remember_section();
         self.keyboard_focus_last_frame = ctx.memory(|m| m.focused().is_some());
         if let Some(d) = self.housekeeping(&ctx) {
             ctx.request_repaint_after(d);
         }
-        for message in crate::storage::take_warnings() { self.st.toast_err(message); }
-        self.toasts(&ctx);
+        self.show_save_warnings(&ctx);
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
@@ -2376,6 +2402,20 @@ mod entry_tests {
     /// A toolbar click takes keyboard focus from the text in the frame it
     /// lands; the editor takes it back, so typing and undo carry on after a
     /// menu command or a button, in the formatted and the source editor.
+    #[test]
+    fn close_waits_for_every_drive_warning() {
+        let root = std::env::temp_dir().join(format!("magnetite-drive-warnings-{}", std::process::id()));
+        let mut window = Window::open(&root);
+        for i in 0..6 { crate::storage::warn(format!("Save {i}")); }
+        window.close_with(Vec::new());
+        assert!(window.gave(&egui::ViewportCommand::CancelClose));
+        assert_eq!(window.app.save_warnings.len(), 6);
+        window.app.save_warnings.clear();
+        window.close_with(Vec::new());
+        assert!(!window.gave(&egui::ViewportCommand::CancelClose));
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
     #[test]
     fn toolbar_commands_leave_the_caret_in_the_text() {
         for source in [false, true] {

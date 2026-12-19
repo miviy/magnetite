@@ -288,8 +288,10 @@ impl AppState {
             toasts.push(Toast { text: format!("Could not prepare the archive: {e}"), kind: ToastKind::Error, created: Instant::now(), undo_task: None, undo_event: None });
         }
         // Move old completed tasks out of memory into the archive file.
-        if let Err(e) = crate::archive::automatic(&storage, &mut store, &plan, settings.auto_archive_days) {
-            toasts.push(Toast { text: format!("Tasks stayed active. Archive error: {e}"), kind: ToastKind::Error, created: Instant::now(), undo_task: None, undo_event: None });
+        if tasks_read {
+            if let Err(e) = crate::archive::automatic(&storage, &mut store, &plan, settings.auto_archive_days) {
+                toasts.push(Toast { text: format!("Tasks stayed active. Archive error: {e}"), kind: ToastKind::Error, created: Instant::now(), undo_task: None, undo_event: None });
+            }
         }
         let loaded_at = std::fs::metadata(storage.tasks_path())
             .and_then(|m| m.modified())

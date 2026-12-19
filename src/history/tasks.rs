@@ -292,7 +292,11 @@ impl TaskHistory {
         // On disk before tasks.json replaces the state it describes.
         file.sync_all()?;
         // An earlier append could have published the name but failed its flush.
-        if let Some(dir) = self.path.parent() { crate::storage::sync_dir(dir)?; }
+        if let Some(dir) = self.path.parent() {
+            // The rows are complete. Advance the baseline even if only
+            // the directory flush fails, so a retry never appends them twice.
+            crate::storage::confirmed(&self.path, crate::storage::sync_dir(dir));
+        }
         Ok(())
     }
 

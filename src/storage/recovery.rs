@@ -29,7 +29,7 @@ pub(super) fn fingerprint(bytes: &[u8]) -> u64 {
     extend(INITIAL, bytes)
 }
 
-pub(super) fn existing(path: &Path) -> io::Result<Option<u64>> {
+pub(crate) fn existing(path: &Path) -> io::Result<Option<u64>> {
     match fs::symlink_metadata(path) {
         Ok(meta) if meta.is_file() => {}
         Ok(_) => return Err(io::Error::other("Expected an ordinary file")),
@@ -49,15 +49,15 @@ pub(super) fn existing(path: &Path) -> io::Result<Option<u64>> {
 
 /// Keep the file actually displaced by publication. A final read alone
 /// cannot protect a revision another editor installs during the rename.
-pub(super) fn publish_checked(tmp: &Path, path: &Path, before: u64) -> io::Result<io::Result<()>> {
+pub(super) fn publish_checked(tmp: &Path, path: &Path, before: u64, stage: &Path) -> io::Result<io::Result<()>> {
     if existing(path)? != Some(before) {
         return Err(io::Error::other("The file changed during the save. Try again."));
     }
-    publish_revision(tmp, path, before)
+    publish_revision(tmp, path, before, stage)
 }
 
-fn publish_revision(tmp: &Path, path: &Path, before: u64) -> io::Result<io::Result<()>> {
-    let displaced = exchange(tmp, path)?;
+fn publish_revision(tmp: &Path, path: &Path, before: u64, stage: &Path) -> io::Result<io::Result<()>> {
+    let displaced = exchange(tmp, path, stage)?;
     let confirmed = sync_dir(parent_dir(path));
     if matches!(existing(&displaced), Ok(Some(hash)) if hash == before) {
         let _ = fs::remove_file(&displaced);
@@ -67,7 +67,18 @@ fn publish_revision(tmp: &Path, path: &Path, before: u64) -> io::Result<io::Resu
     Ok(confirmed)
 }
 
-fn exchange(tmp: &Path, path: &Path) -> io::Result<PathBuf> {
+#[cfg(test)]
+thread_local! {
+    static STOP_BETWEEN_NAMES: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+fn exchange(tmp: &Path, path: &Path, stage: &Path) -> io::Result<PathBuf> {
+    let previous = stage.with_extension("previous");
+    #[cfg(test)]
+    if STOP_BETWEEN_NAMES.replace(false) {
+        rename_exclusive(path, &previous)?;
+        return Err(io::Error::other("interrupted fallback"));
+    }
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     {
         use std::ffi::CString;
@@ -84,7 +95,6 @@ fn exchange(tmp: &Path, path: &Path) -> io::Result<PathBuf> {
         let e = io::Error::last_os_error();
         if !matches!(e.raw_os_error(), Some(libc::EINVAL | libc::ENOTSUP | libc::ENOSYS)) { return Err(e); }
     }
-    let previous = tmp.with_extension("previous");
     #[cfg(windows)]
     {
         use std::os::windows::ffi::OsStrExt;
@@ -119,10 +129,9 @@ fn exchange(tmp: &Path, path: &Path) -> io::Result<PathBuf> {
     Ok(previous)
 }
 
-pub(crate) fn store(path: &Path, bytes: &[u8], create: bool) -> io::Result<io::Result<()>> {
+pub(crate) fn store(path: &Path, bytes: &[u8], before: Option<u64>) -> io::Result<bool> {
     let dir = parent_dir(path);
     let name = path.file_name().and_then(|s| s.to_str()).ok_or(io::ErrorKind::InvalidInput)?;
-    let before = if create { None } else { existing(path)? };
     stage(dir, name, path, bytes, before)?.publish()
 }
 
@@ -148,16 +157,19 @@ pub(crate) struct Pending<'a> {
 
 impl Pending<'_> {
     pub(crate) fn commit(self) -> io::Result<()> {
-        let path = self.path;
-        confirmed(path, self.publish()?);
-        Ok(())
+        self.publish().map(|_| ())
     }
 
-    fn publish(mut self) -> io::Result<io::Result<()>> {
-        let commit = self.before.map_or(Commit::Create, Commit::Checked);
+    fn publish(mut self) -> io::Result<bool> {
+        let commit = self.before.map_or(Commit::Create, |before| Commit::Checked(before, &self.tmp));
         let confirmation = publish_file(&self.tmp, self.path, commit)?;
         self.published = true;
-        Ok(confirmation)
+        let durable = confirmed(self.path, confirmation);
+        if !durable {
+            // Keep the mapping on disk for a retry here or on next launch.
+            self.receipt = None;
+        }
+        Ok(durable)
     }
 }
 
@@ -180,6 +192,7 @@ fn stage<'a>(dir: &Path, rel: &str, path: &'a Path, bytes: &[u8], before: Option
     }
     if parent != dir { ensure_dir(parent)?; }
     let receipt = dir.join(RECEIPT);
+    if !linked { retry_confirmation(dir)?; }
     let (tmp, mut file) = new_temp(parent, "pending")?;
     let mut pending = Pending { path, tmp, receipt: None, before, published: false };
     if !linked {
@@ -237,7 +250,7 @@ pub(crate) fn recover(root: &Path) -> Vec<Notice> {
         let dir = root.join(folder);
         if folder == NOTES_DIR && dir.is_symlink() { continue; }
         let receipt = dir.join(RECEIPT);
-        match recover_one(&dir, folder, &receipt) {
+        match recover_one(&dir, folder, &receipt, true) {
             Ok(Some(message)) => messages.push(message),
             Ok(None) => {}
             Err(e) => {
@@ -249,7 +262,18 @@ pub(crate) fn recover(root: &Path) -> Vec<Notice> {
     messages
 }
 
-fn recover_one(dir: &Path, folder: &str, receipt: &Path) -> io::Result<Option<Notice>> {
+/// A failed flush leaves a receipt but no active stage. Confirm its
+/// destination before reusing the slot. Only startup may replay bytes.
+pub(super) fn retry_confirmation(dir: &Path) -> io::Result<()> {
+    let receipt = dir.join(RECEIPT);
+    let folder = dir.file_name().and_then(|s| s.to_str()).unwrap_or_default();
+    if let Some(notice) = recover_one(dir, folder, &receipt, false)? {
+        warn(notice.text);
+    }
+    Ok(())
+}
+
+fn recover_one(dir: &Path, folder: &str, receipt: &Path, replay: bool) -> io::Result<Option<Notice>> {
     match fs::symlink_metadata(receipt) {
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(e),
@@ -280,6 +304,9 @@ fn recover_one(dir: &Path, folder: &str, receipt: &Path) -> io::Result<Option<No
     let tmp = path.with_file_name(&save.staged);
     let mut message = None;
     if let Some(staged) = existing(&tmp)? {
+        if !replay {
+            return Err(io::Error::other("An interrupted save needs recovery. Reopen the workspace."));
+        }
         let current = existing(&path)?;
         let between_names = current.is_none() && save.before.is_some()
             && existing(&tmp.with_extension("previous"))? == save.before;
@@ -290,7 +317,7 @@ fn recover_one(dir: &Path, folder: &str, receipt: &Path) -> io::Result<Option<No
             if fingerprint(&bytes) != staged || existing(&path)? != current {
                 return Err(io::Error::other("The files changed during recovery"));
             }
-            let commit = current.map_or(Commit::Create, Commit::Checked);
+            let commit = current.map_or(Commit::Create, |before| Commit::Checked(before, &tmp));
             atomic_replace(&path, commit, |out| out.write_all(&bytes))?;
             fs::remove_file(&tmp)?;
             message = Some(Notice { saved: true, text: format!("Finished saving {folder}/{name} after an interruption.") });
@@ -313,6 +340,14 @@ fn recover_one(dir: &Path, folder: &str, receipt: &Path) -> io::Result<Option<No
                 text: format!("Kept {folder}/{name} unchanged. Check the interrupted copy beside it in {} and the record in {folder}/{mapping}.", save.staged),
             }));
         }
+    } else {
+        // Publication consumed the stage. A subsequent rename or edit
+        // still wins. Never rewrite the destination during confirmation.
+        let current = existing(&path)?;
+        if current != Some(save.after) {
+            message = Some(Notice { saved: false, text: format!("The interrupted save of {folder}/{name} no longer matches the file. Check it before editing.") });
+        }
+        if current.is_some() { sync_dir(parent_dir(&path))?; }
     }
     fs::remove_file(receipt)?;
     sync_dir(dir)?;
@@ -340,7 +375,7 @@ mod tests {
         let before = existing(&path).unwrap().unwrap();
         // Install another version after the check and before the exchange.
         atomic_write(&path, b"late edit").unwrap();
-        publish_revision(&save.tmp, &path, before).unwrap().unwrap();
+        publish_revision(&save.tmp, &path, before, &save.tmp).unwrap().unwrap();
         assert_eq!(fs::read(&path).unwrap(), b"mine");
         let displaced = if save.tmp.exists() { save.tmp.clone() } else { save.tmp.with_extension("previous") };
         assert_eq!(fs::read(&displaced).unwrap(), b"late edit");
@@ -355,7 +390,10 @@ mod tests {
         let path = notes.join("Draft.md");
         fs::write(&path, "first").unwrap();
         let save = stage_note(&notes, &path, b"second", Some(b"first")).unwrap();
-        fs::rename(&path, save.tmp.with_extension("previous")).unwrap();
+        STOP_BETWEEN_NAMES.set(true);
+        assert!(recover(&st.root).iter().any(|n| !n.saved));
+        assert!(!path.exists());
+        assert_eq!(fs::read(save.tmp.with_extension("previous")).unwrap(), b"first");
         fs::write(st.root.join(TASKS_DIR).join(RECEIPT), b"{").unwrap();
         fs::write(st.root.join(CALENDAR_DIR).join(RECEIPT), b"").unwrap();
         let notices = recover(&st.root);

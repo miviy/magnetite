@@ -427,8 +427,9 @@ fn remove_own(path: &Path, made: (u64, u64), dir: bool) {
 }
 
 #[derive(Clone, Copy)]
-enum Commit {
-    Checked(u64),
+enum Commit<'a> {
+    // Use the original staging name even when replay publishes a fresh copy.
+    Checked(u64, &'a Path),
     Replace,
     Create,
 }
@@ -462,7 +463,7 @@ fn new_temp(dir: &Path, extension: &str) -> io::Result<(PathBuf, File)> {
 
 /// Build the replacement beside its destination. Each writer owns a distinct
 /// temporary file, so interrupted or simultaneous writes cannot share a buffer.
-fn atomic_replace(path: &Path, commit: Commit, write: impl FnOnce(&mut BufWriter<File>) -> io::Result<()>) -> io::Result<()> {
+fn atomic_replace(path: &Path, commit: Commit<'_>, write: impl FnOnce(&mut BufWriter<File>) -> io::Result<()>) -> io::Result<()> {
     stage_and_publish(path, commit, write)?
 }
 
@@ -472,7 +473,7 @@ pub(crate) fn publish_pointer(path: &Path, bytes: &[u8]) -> io::Result<io::Resul
     stage_and_publish(path, Commit::Replace, |writer| writer.write_all(bytes))
 }
 
-fn stage_and_publish(path: &Path, commit: Commit, write: impl FnOnce(&mut BufWriter<File>) -> io::Result<()>) -> io::Result<io::Result<()>> {
+fn stage_and_publish(path: &Path, commit: Commit<'_>, write: impl FnOnce(&mut BufWriter<File>) -> io::Result<()>) -> io::Result<io::Result<()>> {
     let parent = parent_dir(path);
     ensure_dir(parent)?;
     let (tmp, file) = temp_file_in(parent)?;
@@ -512,9 +513,9 @@ pub(crate) fn replace_file(tmp: &Path, path: &Path) -> io::Result<()> {
     fs::rename(tmp, path)
 }
 
-fn publish_file(tmp: &Path, path: &Path, commit: Commit) -> io::Result<io::Result<()>> {
+fn publish_file(tmp: &Path, path: &Path, commit: Commit<'_>) -> io::Result<io::Result<()>> {
     match commit {
-        Commit::Checked(before) => return recovery::publish_checked(tmp, path, before),
+        Commit::Checked(before, stage) => return recovery::publish_checked(tmp, path, before, stage),
         Commit::Replace => replace_file(tmp, path)?,
         #[cfg(windows)]
         Commit::Create => rename_exclusive(tmp, path)?,
@@ -530,13 +531,13 @@ fn publish_file(tmp: &Path, path: &Path, commit: Commit) -> io::Result<io::Resul
 }
 
 /// Rename just the old opt-in, preserving unrelated and unknown settings.
-/// A server that predates the safer deletion and read rules defaults to
+/// A server that predates recovery or the safer deletion rules defaults to
 /// disabled without the original key. Only the window migrates the file.
 fn upgrade_assistant_access(path: &Path, bytes: &[u8]) -> io::Result<()> {
     let mut settings: serde_json::Value = serde_json::from_slice(bytes)?;
     if let Some(mcp) = settings.get_mut("mcp").and_then(serde_json::Value::as_object_mut) {
-        if let Some(enabled) = mcp.remove("enabled") {
-            mcp.insert("enabled_v2".into(), enabled);
+        if let Some(enabled) = mcp.remove("enabled_v2").or_else(|| mcp.remove("enabled")) {
+            mcp.insert("enabled_v3".into(), enabled);
             atomic_write(path, &serde_json::to_vec_pretty(&settings)?)?;
         }
     }
@@ -561,19 +562,31 @@ impl LoadGuard {
 fn save_after_load(path: &Path, bytes: &[u8], guard: &LoadGuard) -> io::Result<()> {
     let exists_error = || io::Error::new(io::ErrorKind::AlreadyExists,
         format!("Move the unreadable {} to a backup before saving.", path.display()));
-    if let Some(previous) = guard.unconfirmed.get() {
-        // A restored file must never become the target of a retry.
-        if recovery::existing(path)? != Some(previous) { return Err(exists_error()); }
-        sync_dir(parent_dir(path))?;
-        guard.set(false);
-        if previous == recovery::fingerprint(bytes) { return Ok(()); }
-    }
-    let create = guard.unreadable.get();
-    if create && path.try_exists()? { return Err(exists_error()); }
-    let result = recovery::store(path, bytes, create).map_err(|error| {
-        if create && error.kind() == io::ErrorKind::AlreadyExists { exists_error() } else { error }
+    let before = if let Some(previous) = guard.unconfirmed.get() {
+        match recovery::existing(path)? {
+            Some(current) if current != previous => return Err(exists_error()),
+            Some(_) => {
+                recovery::retry_confirmation(parent_dir(path))?;
+                if previous == recovery::fingerprint(bytes) {
+                    sync_dir(parent_dir(path))?;
+                    guard.set(false);
+                    return Ok(());
+                }
+                // Never re-read the baseline between verification and staging.
+                Some(previous)
+            }
+            None => None, // Moved aside. Recreate only if the name stays free.
+        }
+    } else if guard.unreadable.get() {
+        if path.try_exists()? { return Err(exists_error()); }
+        None
+    } else {
+        recovery::existing(path)?
+    };
+    let durable = recovery::store(path, bytes, before).map_err(|error| {
+        if guard.unreadable.get() && error.kind() == io::ErrorKind::AlreadyExists { exists_error() } else { error }
     })?;
-    if confirmed(path, result) {
+    if durable {
         guard.set(false);
     } else {
         guard.unconfirmed.set(Some(recovery::fingerprint(bytes)));
@@ -1660,6 +1673,9 @@ mod tests {
         storage.save_tasks(&mut store).unwrap();
         assert!(!store.dirty);
         assert_eq!(take_warnings().len(), 1);
+        assert!(recovery::blocked(&dir, TASKS_DIR));
+        assert!(recovery::recover(&dir).iter().any(|notice| !notice.saved));
+        assert!(recovery::blocked(&dir, TASKS_DIR));
         let published = fs::read(&path).unwrap();
         assert_eq!(serde_json::from_slice::<TaskStore>(&published).unwrap().task(id).unwrap().title, "Once");
         FAIL_AFTER.set(None);
@@ -1671,6 +1687,13 @@ mod tests {
         storage.save_tasks(&mut store).unwrap();
         assert!(!storage.task_file_unreadable.unreadable.get());
         assert!(storage.task_file_unreadable.unconfirmed.get().is_none());
+
+        assert!(!recovery::blocked(&dir, TASKS_DIR));
+        storage.task_file_unreadable.unconfirmed.set(Some(recovery::fingerprint(&fs::read(&path).unwrap())));
+        fs::rename(&path, dir.join("Aside")).unwrap();
+        store.dirty = true;
+        storage.save_tasks(&mut store).unwrap();
+        assert!(path.exists());
 
         let notebook = storage.notes_root().join("Later");
         FAIL_AFTER.set(Some(notebook.clone()));
