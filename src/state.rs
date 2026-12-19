@@ -110,7 +110,7 @@ pub enum ToastKind {
     Error,
 }
 
-/// Actions that need a yes/no confirmation dialog.
+/// Actions that need a confirmation dialog.
 #[derive(Clone, Debug)]
 pub enum ConfirmAction {
     Archive(Vec<crate::archive::Key>),
@@ -118,6 +118,7 @@ pub enum ConfirmAction {
     DeleteFolder(Id),
     /// Delete a note or notes folder (moves it to the trash).
     TrashNote(String),
+    MoveNote { rel: String, dest: String, at: Option<crate::model::At<String>>, copy_images: bool },
     /// Permanently delete the earlier versions of a note.
     ClearNoteHistory(String),
     /// Permanently delete the earlier versions of a task.

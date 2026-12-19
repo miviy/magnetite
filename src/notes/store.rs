@@ -615,6 +615,14 @@ impl NoteStore {
 
     /// Move a note or folder into another folder ("" = root). Returns new rel.
     pub fn move_to(&mut self, rel: &str, dest_dir: &str) -> io::Result<String> {
+        self.move_item(rel, dest_dir, false)
+    }
+
+    pub(crate) fn move_copying_images(&mut self, rel: &str, dest_dir: &str) -> io::Result<String> {
+        self.move_item(rel, dest_dir, true)
+    }
+
+    fn move_item(&mut self, rel: &str, dest_dir: &str, copy_images: bool) -> io::Result<String> {
         if dest_dir == rel || dest_dir.starts_with(&format!("{rel}/")) {
             return Err(io::Error::other("Cannot move a folder into itself"));
         }
@@ -631,7 +639,13 @@ impl NoteStore {
             // note's image folder.
             self.check_folder_name(dest_dir, file)?;
         }
-        rename_no_replace(&src, &dst).map_err(|e| {
+        let rename = || rename_no_replace(&src, &dst);
+        let copies = if copy_images {
+            self.copy_images_and_move(rel, &new_rel, rename).map(Some)
+        } else {
+            rename().map(|_| None)
+        };
+        let copies = copies.map_err(|e| {
             if e.kind() == io::ErrorKind::AlreadyExists {
                 io::Error::new(io::ErrorKind::AlreadyExists, "An item with that name already exists there")
             } else {
@@ -643,7 +657,13 @@ impl NoteStore {
         } else {
             // Images first: their links are rewritten in the versions
             // still kept under the old name too.
-            self.follow_images(rel, &new_rel, Some(rel));
+            if let Some(map) = copies {
+                self.link_rewrites.clear();
+                self.image_moves.clear();
+                self.update_image_links(rel, &new_rel, rel, &map);
+            } else {
+                self.follow_images(rel, &new_rel, Some(rel));
+            }
             self.follow_history(rel, &new_rel);
         }
         // Out of its old folder's order; a folder's own orders go with it.

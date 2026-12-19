@@ -2543,8 +2543,8 @@ fn apply(ui: &egui::Ui, st: &mut AppState, action: Action) {
         }
         Action::Template(t) => st.notes_ui.request_new = Some(NewItem::Template(t)),
         Action::Daily => st.notes_ui.request_new = Some(NewItem::Daily),
-        Action::MoveTo(rel, dest) => move_item(st, &rel, &dest),
-        Action::Place(rel, dir, at) => place_item(st, &rel, &dir, at),
+        Action::MoveTo(rel, dest) => request_move(st, rel, dest, None),
+        Action::Place(rel, dir, at) => request_move(st, rel, dir, Some(at)),
         Action::Reveal(rel) => match st.notes.abs(&rel) {
             Ok(p) => spawn_helper(st, reveal_command(&p), "the file manager"),
             Err(e) => st.toast_err(format!("Could not reveal: {e}")),
@@ -3264,42 +3264,45 @@ fn path_changed(st: &mut AppState, old: &str, new: &str) {
     }
 }
 
-fn move_item(st: &mut AppState, rel: &str, dest: &str) {
-    if !can_move(&st.notes.entries, rel, dest) {
+fn request_move(st: &mut AppState, rel: String, dest: String, at: Option<At<String>>) {
+    if parent_rel(&rel) == dest || is_dir(&st.notes.entries, &rel) {
+        finish_move(st, &rel, &dest, at, false);
         return;
     }
-    match move_into(st, rel, dest) {
-        Ok(new_rel) => {
-            reveal_folder(&mut st.notes_ui, dest);
-            st.notes_ui.scroll_to = Some(new_rel);
-        }
-        Err(OpError::Failed(e)) => st.toast_err(format!("Could not move \u{201c}{}\u{201d}: {e}", display_name(rel))),
-        Err(OpError::Unsaved) => {}
+    if !can_move(&st.notes.entries, &rel, &dest) {
+        return;
     }
+    let folder = if dest.is_empty() { "the top level" } else { &dest };
+    let mut message = format!("Moving “{rel}” to {folder} may break relative links to images and other files.");
+    if links::assets_rel(&rel).is_some() {
+        message.push_str("\n\nCopy linked images from this notes database to a folder beside the note and keep the originals. Moving anyway takes the note’s own image folder with it.");
+    }
+    st.confirm = Some(Confirm {
+        title: "Move file?".into(), message, confirm_label: "Move anyway".into(),
+        action: ConfirmAction::MoveNote { rel, dest, at, copy_images: false },
+    });
 }
 
-/// Put the note or folder at `rel` at `at` among the items of folder `dir`
-/// ("" = the top level): moved there first if it is elsewhere (as Move to
-/// does), then given its place, which is kept (`notes::order`). Reordering
-/// within a folder changes no file.
-fn place_item(st: &mut AppState, rel: &str, dir: &str, at: At<String>) {
+pub(crate) fn finish_move(st: &mut AppState, rel: &str, dir: &str, at: Option<At<String>>, copy_images: bool) {
     let rel = if parent_rel(rel) == dir {
         if !st.notes.entries.iter().any(|e| e.rel == rel) {
             return;
         }
         rel.to_owned()
     } else {
-        if !can_move(&st.notes.entries, rel, dir) {
-            return;
-        }
-        match move_into(st, rel, dir) {
+        match manage::move_with_images(st, rel, dir, copy_images) {
             Ok(new_rel) => new_rel,
             Err(OpError::Failed(e)) => {
-                st.toast_err(format!("Could not move \u{201c}{}\u{201d}: {e}", display_name(rel)));
+                st.toast_err(format!("Could not move “{}”: {e}", display_name(rel)));
                 return;
             }
             Err(OpError::Unsaved) => return,
         }
+    };
+    let Some(at) = at else {
+        reveal_folder(&mut st.notes_ui, dir);
+        st.notes_ui.scroll_to = Some(rel);
+        return;
     };
     st.notes.forget_gone_orders();
     let entries = &st.notes.entries;
@@ -4813,6 +4816,9 @@ mod tests {
         let linked = st.store.tasks.iter().find(|t| t.note.as_deref() == Some(week.as_str())).map(|t| t.id);
         assert!(linked.is_some());
         run(&mut st, vec![Action::MoveTo(week.clone(), "CS 101/Lectures".into())], 1280.0);
+        let ConfirmAction::MoveNote { rel, dest, at, .. } = st.confirm.take().unwrap().action else { panic!() };
+        assert!(st.notes.exists(&rel));
+        finish_move(&mut st, &rel, &dest, at, false);
         let moved = "CS 101/Lectures/Week 1- Intro.md";
         assert!(st.notes.exists(moved) && !st.notes.exists(&week));
         run(&mut st, vec![Action::Open(moved.into())], 1280.0);
@@ -5206,7 +5212,7 @@ mod tests {
         // A dirty note moved to another folder gets its automatic name there.
         let dest = st.notes.create_dir("", "Archive").unwrap();
         st.open_note.as_mut().unwrap().text = "Summary".into();
-        move_item(&mut st, final_rel, &dest);
+        finish_move(&mut st, final_rel, &dest, None, false);
         assert_eq!(st.open_note.as_ref().unwrap().rel, "Archive/Summary.md");
         assert_eq!(alias_lookup(&st, "Draft", "Bio/Index.md").as_deref(), Some("Archive/Summary.md"));
 
@@ -5583,7 +5589,7 @@ mod tests {
         let key = |rel: &str| super::super::path_key(rel).into_owned();
         let named = crate::model::AutoName::new("Cells", Some(crate::notes::store::hash_str(text)));
         st.store.auto_note_names.insert(key("Bio/Cells.md"), named);
-        move_item(&mut st, &bio, "Archive");
+        finish_move(&mut st, &bio, "Archive", None, false);
         let moved = st.notes.read("Archive/Bio/Cells.md").unwrap();
         assert_eq!(moved, "Cells\n![a](../../Attachments/a.png)\n");
         let record = st.store.auto_note_names.get(&key("Archive/Bio/Cells.md")).and_then(|r| r.hash);
@@ -5657,7 +5663,7 @@ mod tests {
         assert!(st.open_note("Bio/Cells.md"));
         std::fs::write(notes.join("Bio/Cells.md"), "Cells\n![x](../Attachments/x.png)\n").unwrap();
         let lab = st.notes.create_dir(&bio, "Lab").unwrap();
-        move_item(&mut st, "Bio/Cells.md", &lab);
+        finish_move(&mut st, "Bio/Cells.md", &lab, None, false);
         let n = st.open_note.as_ref().unwrap();
         assert_eq!((n.rel.as_str(), n.text.as_str()), ("Bio/Lab/Cells.md", "Cells\n![x](../../Attachments/x.png)\n"));
         assert!(!n.is_dirty());
@@ -5692,7 +5698,7 @@ mod tests {
         // Moved deeper: the shared folder is one more level up, its own
         // folder goes with it, the outside file stays as it is.
         let lab = st.notes.create_dir(&bio, "Lab").unwrap();
-        move_item(&mut st, "Bio/Cells.md", &lab);
+        finish_move(&mut st, "Bio/Cells.md", &lab, None, false);
         let moved = text.replace("../Attachments/", "../../Attachments/");
         let n = st.open_note.as_ref().unwrap();
         assert_eq!((n.rel.as_str(), n.text.as_str()), ("Bio/Lab/Cells.md", moved.as_str()));
@@ -5908,6 +5914,9 @@ mod tests {
         assert_eq!(rels(&st), "CS, CS/Beta.md, CS/Alpha.md, Art, Loose.md");
         // From the top level to between two notes of CS: moved, with its text.
         apply_one(&mut st, Action::Place("Loose.md".into(), "CS".into(), At::After("Beta.md".into())));
+        let ConfirmAction::MoveNote { rel, dest, at, .. } = st.confirm.take().unwrap().action else { panic!() };
+        assert!(st.notes.exists(&rel));
+        finish_move(&mut st, &rel, &dest, at, false);
         assert_eq!(rels(&st), "CS, CS/Beta.md, CS/Loose.md, CS/Alpha.md, Art");
         assert_eq!(st.notes.read("CS/Loose.md").unwrap(), "text of Loose");
         assert!(!root.join(crate::storage::NOTES_DIR).join("Loose.md").exists());
