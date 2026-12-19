@@ -96,7 +96,7 @@ fn open_at_start(root: &Path, chosen: Chosen, want: Option<&Want>) -> Result<(Fi
         return Err(cant(changed(root)));
     }
     match folder::prepare_locked(root, chosen != Chosen::Saved, made) {
-        Ok(prepared) => Ok((lock, prepared == folder::Prepared::Converted, storage::recovery::recover(root).map_err(cant)?)),
+        Ok(prepared) => Ok((lock, prepared == folder::Prepared::Converted, storage::recovery::recover(root))),
         Err(e) => {
             let_go(lock, root, made);
             Err(cant(e))
@@ -809,7 +809,7 @@ impl Shell {
             return Err(changed(folder));
         }
         folder::prepare(folder, false)?;
-        let recovery = storage::recovery::recover(folder)?;
+        let recovery = storage::recovery::recover(folder);
         let unread = give_settings(folder, look, carry)?;
         // Saved even if the drive doesn't confirm it (`Ok(false)`): what
         // opens next is this folder, so this window opens it too.

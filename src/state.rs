@@ -271,7 +271,7 @@ impl AppState {
         let (note_order, order_err) = storage.load_note_order();
         let mut toasts = Vec::new();
         let settings_dirty = settings_error.is_some() && matches!(storage.settings_path().try_exists(), Ok(false));
-        let tasks_read = tasks_file && load_err.is_none();
+        let tasks_read = tasks_file && load_err.is_none() && !crate::storage::recovery::blocked(&storage.root, crate::storage::TASKS_DIR);
         if !tasks_read && (load_err.is_some() || storage.task_history_path().exists() || storage.plan_path().exists()) {
             // Do not turn recovery defaults into a successful, empty load
             // on the next restart. Persist them only after an actual edit.

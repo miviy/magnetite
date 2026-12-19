@@ -1005,7 +1005,7 @@ pub struct Settings {
     /// [`StartSection::Last`] (a [`StartSection::id`] other than "last").
     pub last_section: String,
     /// Folder-relative navigation for "Where I left off".
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "read_resume")]
     pub resume: Option<crate::state::Resume>,
     /// Show times as 15:30 instead of 3:30pm.
     pub clock_24h: bool,
@@ -1131,6 +1131,12 @@ impl Settings {
     pub fn daily_notebook(&self) -> String {
         clean_notebook_name(&self.daily_notebook).unwrap_or_else(|| DEFAULT_DAILY_NOTEBOOK.to_owned())
     }
+}
+
+// Navigation is optional. A newer choice must not reset unrelated settings.
+fn read_resume<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<crate::state::Resume>, D::Error> {
+    let value = serde_json::Value::deserialize(d)?;
+    Ok(serde_json::from_value(value).ok())
 }
 
 impl Default for Settings {

@@ -431,7 +431,12 @@ pub fn run(root: &Path, tool: &str, args: &Value) -> Outcome {
     loop {
         match storage::lock_data_dir(root) {
             Ok(lock) => {
-                let outcome = run_on_files(root, tool, args);
+                let mut outcome = run_on_files(root, tool, args);
+                for warning in storage::take_warnings() {
+                    let text = match &mut outcome { Ok(text) | Err(text) => text };
+                    text.push('\n');
+                    text.push_str(&warning);
+                }
                 drop(lock);
                 return outcome;
             }
@@ -494,7 +499,7 @@ fn ask_window(endpoint: &Endpoint, tool: &str, args: &Value) -> Result<Outcome, 
 /// can't be read is reported and left exactly as it is (the window moves
 /// such a file aside when it opens; a call shouldn't).
 fn run_on_files(root: &Path, tool: &str, args: &Value) -> Outcome {
-    if storage::recovery::pending(root).map_err(|e| e.to_string())? {
+    if storage::recovery::pending(root, tool) {
         return Err("Open Magnetite to finish an interrupted save before using assistants.".into());
     }
     let storage = Storage::new(root.to_path_buf());
