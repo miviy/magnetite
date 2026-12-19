@@ -69,6 +69,10 @@ pub(crate) fn make_folder(st: &mut AppState, parent: &str, name: &str) -> Result
 /// level), which must exist. Links follow. Returns the new path (with any
 /// automatic name the open note took on the way).
 pub(crate) fn move_into(st: &mut AppState, rel: &str, dest: &str) -> Result<String, OpError> {
+    move_with_images(st, rel, dest, false)
+}
+
+pub(super) fn move_with_images(st: &mut AppState, rel: &str, dest: &str, copy_images: bool) -> Result<String, OpError> {
     if !can_move(&st.notes.entries, rel, dest) {
         return Err(OpError::Failed("It can't go there (into itself, or nested too deeply)".into()));
     }
@@ -80,7 +84,11 @@ pub(crate) fn move_into(st: &mut AppState, rel: &str, dest: &str) -> Result<Stri
     }
     let saved_changes = st.open_note.as_ref().map(|n| n.saved_hash) != before;
     links_before(st);
-    let moved = st.notes.move_to(rel, dest);
+    let moved = if copy_images {
+        st.notes.move_copying_images(rel, dest)
+    } else {
+        st.notes.move_to(rel, dest)
+    };
     if let Ok(new_rel) = &moved {
         path_changed(st, rel, new_rel);
         links_after(st, &[(rel.to_owned(), new_rel.clone())], &[]);

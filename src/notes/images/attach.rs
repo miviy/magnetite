@@ -371,13 +371,17 @@ impl NoteStore {
     /// is now empty: only while it is still the file `identity` names.
     /// `Imports::discard` decides that nothing links it.
     pub(crate) fn discard_copy(&self, rel: &str, identity: u64) -> io::Result<()> {
+        self.remove_copy(rel, identity, true)
+    }
+
+    fn remove_copy(&self, rel: &str, identity: u64, remove_folder: bool) -> io::Result<()> {
         // Replaced or moved meanwhile: it isn't the copy any more.
         if self.identity_of(rel) != Some(identity) {
             return Ok(());
         }
         let path = self.abs(rel)?;
         fs::remove_file(&path)?;
-        if let Some(dir) = path.parent().filter(|d| *d != self.root) {
+        if let Some(dir) = path.parent().filter(|d| remove_folder && *d != self.root) {
             let _ = fs::remove_dir(dir);
         }
         Ok(())
@@ -579,13 +583,65 @@ impl NoteStore {
                 map.push((written, now));
             }
         }
-        if let Err(e) = self.rewrite_note(links_from, to, &map) {
+        self.update_image_links(from, to, links_from, &map);
+    }
+
+    pub(crate) fn update_image_links(&mut self, from: &str, to: &str, links_from: &str, map: &[(String, String)]) {
+        if let Err(e) = self.rewrite_note(links_from, to, map) {
             self.warn_images(format!("Could not update the image links in \u{201c}{}\u{201d}: {e}", note_name(to)));
         }
         // Its versions are still kept under its old name (the history
         // folder moves after this).
-        let failed = self.rewrite_version_links(from, &links::Move { from: links_from, to, moved: &map });
+        let failed = self.rewrite_version_links(from, &links::Move { from: links_from, to, moved: map });
         self.warn_versions(failed, to);
+    }
+
+    /// Copy only images referenced by this note, leaving other notes and
+    /// their links alone. Publish the note last, rolling back new copies
+    /// (never reused files) if copying or the no-replace rename fails.
+    pub(crate) fn copy_images_and_move(&self, from: &str, to: &str, rename: impl FnOnce() -> io::Result<()>) -> io::Result<Vec<(String, String)>> {
+        let folder = assets_rel(to).ok_or_else(|| refuse("Only .md notes have an image folder"))?;
+        let dir = self.abs(&folder)?;
+        let existing = dir.try_exists()?;
+        if existing && files_only(&dir).is_none() {
+            return Err(refuse("The destination image folder contains notes or folders"));
+        }
+        let text = fs::read_to_string(self.abs(from)?)?;
+        let mut map = vec![(from.to_owned(), to.to_owned())];
+        let mut created = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        let result = (|| {
+            for image in crate::notes::markdown::images(&text) {
+                let Some(dest) = links::parse_destination(&text[image.dest]) else { continue };
+                let links::Target::Relative(path) = dest.target else { continue };
+                let Some(rel) = links::resolve(from, &path).rel() else { continue };
+                if rel.split('/').any(|part| part.starts_with('.')) || !seen.insert(rel.clone()) {
+                    continue;
+                }
+                let source = self.abs(&rel)?;
+                let added = self.add_image(to, &source, ImageStorage::NoteFolder, "")
+                    .map_err(|e| refuse(format!("Could not copy “{rel}”: {e}")))?;
+                if let Some(part) = added.staged {
+                    let _ = fs::remove_file(part);
+                    return Err(refuse("The destination folder disappeared"));
+                }
+                let copy = added.file.ok_or_else(|| refuse("Could not name the image copy"))?;
+                if !added.reused {
+                    if let Some(id) = self.identity_of(&copy) {
+                        created.push((copy.clone(), id));
+                    }
+                }
+                map.push((rel, copy));
+            }
+            rename()
+        })();
+        if let Err(e) = result {
+            for (path, id) in created {
+                let _ = self.remove_copy(&path, id, !existing);
+            }
+            return Err(e);
+        }
+        Ok(map)
     }
 
     /// Report earlier versions whose image links couldn't follow a move.
@@ -860,6 +916,31 @@ mod tests {
         let _ = fs::remove_dir_all(&p);
         fs::create_dir_all(&p).unwrap();
         p
+    }
+
+    #[test]
+    fn copying_images_out_of_a_folder_preserves_originals_and_rolls_back_on_failure() {
+        let root = tmp("move-copy");
+        let mut store = NoteStore::new(root.clone());
+        fs::create_dir_all(root.join("Lab/Cells.assets")).unwrap();
+        fs::create_dir_all(root.join("Cells.assets")).unwrap();
+        fs::write(root.join("Cells.assets/a.png"), png(2)).unwrap();
+        fs::write(root.join("Lab/Cells.assets/a.png"), png(1)).unwrap();
+        let note = "Lab/Cells.md";
+        let text = "![a](Cells.assets/a.png) ![b](b.png) ![remote](https://example.org/image.png)";
+        fs::write(root.join(note), text).unwrap();
+        assert!(store.move_copying_images(note, "").is_err());
+        assert_eq!(fs::read_dir(root.join("Cells.assets")).unwrap().count(), 1);
+        assert_eq!(store.read(note).unwrap(), text);
+        fs::write(root.join("Lab/b.png"), png(3)).unwrap();
+        store.move_copying_images(note, "").unwrap();
+        assert_eq!(fs::read(root.join("Lab/Cells.assets/a.png")).unwrap(), png(1));
+        assert_eq!(fs::read(root.join("Cells.assets/a.png")).unwrap(), png(2));
+        assert_eq!(fs::read(root.join("Cells.assets/b.png")).unwrap(), png(3));
+        let moved = store.read("Cells.md").unwrap();
+        assert!(!moved.contains("(Cells.assets/a.png)"));
+        assert!(moved.contains("(Cells.assets/b.png)") && moved.contains("https://example.org/image.png"));
+        let _ = fs::remove_dir_all(root);
     }
 
     #[test]

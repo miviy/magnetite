@@ -791,7 +791,7 @@ mod tests {
         // With Lecture 1 open (its link is in the editor), move Vectors to
         // Physics and rename it.
         assert!(st.open_note("Physics/Lecture 1.md"));
-        move_item(&mut st, "Math/Vectors.md", "Physics");
+        finish_move(&mut st, "Math/Vectors.md", "Physics", None, false);
         st.notes_ui.rename = Some(Rename {
             rel: "Physics/Vectors.md".into(), orig: "Vectors".into(), buf: "Vector algebra".into(), focus: false,
         });
@@ -954,7 +954,7 @@ mod tests {
         st.notes.create_note("Class", "Index", crate::notes::format::Format::Markdown, "See [[Topics]], [[Topics/]] and [all](Topics/).").unwrap();
         st.notes.create_note("Lab", "Index", crate::notes::format::Format::Markdown, "See [[Topics]].").unwrap();
 
-        move_item(&mut st, "Other/Topics", "Class");
+        finish_move(&mut st, "Other/Topics", "Class", None, false);
         assert!(st.notes.exists("Class/Topics"));
         // Links ending in `/` are rewritten too, and keep their slash.
         assert_eq!(st.notes.read("Class/Index.md").unwrap(), "See [[/Topics]], [[/Topics/]] and [all](../Topics/).");
