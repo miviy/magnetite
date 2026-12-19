@@ -490,6 +490,10 @@ call runs.
   save is named in the answer (it stays queued, like any edit). With no window the server takes the lock
   for one call and works on the files (`run_on_files`), never moving an unreadable file aside.
   `shell::lock_waiting` retries a busy lock for 3 s for that reason.
+* Window and server must agree on `BRIDGE_VERSION` before dispatch. Bump it for incompatible
+  changes to permissions or tool behavior. When the app opens a shared folder, it migrates
+  `mcp.enabled` to `mcp.enabled_v2` so legacy servers see their default of no access even
+  after the window releases the lock. Keep old permission choices during migration.
 * Tools work on plain stores (`tools::Cx`), never on `AppState`, with one exception:
   **`manage.rs`** runs notes `move`, `delete` and `links` on an `AppState`, through the sidebar's
   own operations in `notes/ui/manage.rs` (`rename_item`, `move_into`, `send_to_trash`,
@@ -511,7 +515,8 @@ call runs.
 * Unknown fields and actions are errors. Keep `tools::write_fields` aligned with write actions.
   Disallow misplaced filters before saving the open note. A recurring deletion needs a date or
   explicit `series=true`. Resolve a folder with a trailing slash if a note matches too.
-* Agenda pages count scheduled rows, keeping dates on continuation pages. Note reads use 1-based
+* Agenda pages keep dates on continuation pages. Each nonzero offset requires the same `view`
+  fingerprint of the visible schedule. Both prompts must flag partial results. Note reads use 1-based
   lines and Unicode scalar columns. Edits match the LF read view and keep original bytes outside
   the match. The first newline sets the style for inserted text in mixed files.
 * `server::serve` runs calls one at a time while a thread reads stdin, so a

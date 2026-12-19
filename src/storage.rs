@@ -391,6 +391,20 @@ fn atomic_replace<T>(path: &Path, commit: Commit, write: impl FnOnce(&mut BufWri
     result
 }
 
+/// Rename just the old opt-in, preserving unrelated and unknown settings.
+/// A server that predates the safer deletion and read rules defaults to
+/// disabled without the original key. Only the window migrates the file.
+fn upgrade_assistant_access(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    let mut settings: serde_json::Value = serde_json::from_slice(bytes)?;
+    if let Some(mcp) = settings.get_mut("mcp").and_then(serde_json::Value::as_object_mut) {
+        if let Some(enabled) = mcp.remove("enabled") {
+            mcp.insert("enabled_v2".into(), enabled);
+            atomic_write(path, &serde_json::to_vec_pretty(&settings)?)?;
+        }
+    }
+    Ok(())
+}
+
 /// When a previous file could not be read, only publish new data after its
 /// owner moves it aside. A concurrent restore keeps its contents.
 fn save_after_load(path: &Path, bytes: &[u8], unreadable: &std::cell::Cell<bool>) -> io::Result<()> {
@@ -685,7 +699,18 @@ impl Storage {
         self.settings_file_unreadable.set(false);
         let error = match fs::read(&path) {
             Ok(bytes) => match serde_json::from_slice::<Settings>(&bytes) {
-                Ok(settings) => return (sanitize_settings(settings), None),
+                Ok(settings) => {
+                    // Once the window closes, a still-running older MCP server
+                    // can take the folder lock again. Retire its opt-in first.
+                    let warning = if settings.mcp.enabled {
+                        upgrade_assistant_access(&path, &bytes).err().map(|e| {
+                            format!("Could not update assistant settings ({e}). Quit older assistants before closing Magnetite.")
+                        })
+                    } else {
+                        None
+                    };
+                    return (sanitize_settings(settings), warning);
+                }
                 Err(error) => match self.quarantine(&path) {
                     Ok(backup) => {
                         // The recovery defaults must not replace a settings file restored meanwhile.

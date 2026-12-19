@@ -30,7 +30,8 @@ const MAX_LINE: u64 = 32 * 1024 * 1024;
 /// Shown to the assistant once per conversation, so it stays short. It
 /// asks the assistant to look before it answers, without being asked to.
 const INSTRUCTIONS: &str = "Magnetite holds the user's tasks, calendar and notes. When a question touches their plans, schedule, \
-deadlines or free time, call agenda first without asking; for what they wrote about something, search notes. Ids from a tool's output \
+deadlines or free time, call agenda first. Follow every partial agenda continuation before answering. If the view changes, restart. \
+If you cannot finish, state that the schedule is incomplete. For what they wrote about something, search notes. Ids from a tool's output \
 work in that tool.";
 
 /// Prompts: the agenda for (days ahead), and how a client lists it. The
@@ -264,7 +265,12 @@ fn respond(msg: Map<String, Value>, call: &mut dyn FnMut(&str, &Value) -> Outcom
                 Err(why) => return Some(error(id, -32603, &why)),
             };
             let when = if *days == 1 { "today" } else { "the next 7 days" };
-            let mut text = format!("My agenda in Magnetite for {when}:\n\n{}", agenda.trim_end());
+            let mut text = if agenda.starts_with(tools::PARTIAL_AGENDA) {
+                format!("This is only part of my agenda for {when}. Fetch all remaining pages with the agenda tool before answering. \
+                    Restart if the view changes. If you can't finish, say the schedule is incomplete.\n\n{}", agenda.trim_end())
+            } else {
+                format!("My agenda in Magnetite for {when}:\n\n{}", agenda.trim_end())
+            };
             if !question.is_empty() {
                 text = format!("{question}\n\n{text}");
             }
@@ -460,6 +466,17 @@ mod tests {
         }
         let legacy = ask(json!({"jsonrpc":"2.0","id":2,"method":"ping","params":{"_meta":{"progressToken":5}}})).unwrap();
         assert_eq!(legacy["result"], json!({}));
+    }
+
+    #[test]
+    fn both_prompts_flag_partial_agendas_before_the_first_row() {
+        for name in ["today", "week"] {
+            let request = json!({"jsonrpc":"2.0", "id":1, "method":"prompts/get", "params":{"name":name}});
+            let result = handle(&request.to_string(), &mut |_, _| Ok("Partial agenda, rows remaining 1. Continue with agenda days=1 offset=200 view=abc\n".into())).unwrap();
+            let text = result["result"]["messages"][0]["content"]["text"].as_str().unwrap();
+            assert!(text.starts_with("This is only part") && text.contains("Fetch all remaining pages"));
+            assert!(text.contains("offset=200 view=abc"));
+        }
     }
 
     #[test]
