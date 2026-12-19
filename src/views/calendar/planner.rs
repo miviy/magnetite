@@ -10,7 +10,7 @@
 //!   timers; it reports when it next needs to run instead of polling.
 //!
 //! View state (period, selected day, mode) lives in egui temp memory like the
-//! Tasks calendar's; only the chosen layout is saved, in Settings.
+//! Tasks calendar's. Settings remembers the layout and optionally the selected day.
 
 use std::collections::HashMap;
 use std::path::Path;
@@ -56,6 +56,8 @@ pub struct CalendarUi {
     pub request_import: bool,
     /// Show this day on the next frame (palette).
     pub jump_to: Option<NaiveDate>,
+    /// Last day shown, for “Where I left off”.
+    pub selected_day: Option<NaiveDate>,
     pub import: Option<Import>,
     pub subscribe: Option<Subscribe>,
     pub export: Option<Export>,
@@ -161,6 +163,7 @@ struct Fetch {
 fn load_state(ctx: &egui::Context, st: &AppState) -> CalState {
     let mut cs = ctx.data(|d| d.get_temp::<CalState>(EId::new(STATE_ID))).unwrap_or_else(|| {
         let mut cs = CalState::new(st.today);
+        if let Some(day) = st.cal.selected_day { cs.go_today(day); }
         cs.mode = match st.settings.calendar_view {
             CalendarView::Day => CalMode::Day,
             CalendarView::Week => CalMode::Week,
@@ -191,6 +194,7 @@ fn store_state(ctx: &egui::Context, st: &mut AppState, cs: CalState) {
         st.settings.calendar_view = view;
         st.settings_dirty = true;
     }
+    st.cal.selected_day = Some(cs.selected);
     ctx.data_mut(|d| d.insert_temp(EId::new(STATE_ID), cs));
 }
 

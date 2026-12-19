@@ -1645,7 +1645,6 @@ impl eframe::App for MagnetiteApp {
         crate::settings_ui::capture_shortcut(&ctx, &mut self.st);
         self.handle_shortcuts(&ctx, ui.available_width());
         self.st.validate_section();
-        self.st.remember_section();
         self.st.validate_selection();
         // Before the note under the pointer would take a dropped document.
         crate::notes::ui::take_dropped(&ctx, &mut self.st);
@@ -1672,6 +1671,7 @@ impl eframe::App for MagnetiteApp {
         crate::reminders::show(&ctx, &mut self.st);
         self.toasts(&ctx);
 
+        self.st.remember_section();
         self.keyboard_focus_last_frame = ctx.memory(|m| m.focused().is_some());
         if let Some(d) = self.housekeeping(&ctx) {
             ctx.request_repaint_after(d);

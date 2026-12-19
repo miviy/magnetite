@@ -13,7 +13,7 @@ use super::links::{self, assets_rel, format_destination, markup, Resolved};
 use crate::model::ImageStorage;
 use crate::notes::format::Format;
 use crate::notes::store::{file_identity, files_only, hash_str, parent_rel, sanitize_component, NoteStore, MAX_DEPTH};
-use crate::storage::{atomic_write, rename_no_replace};
+use crate::storage::{ensure_dir, rename_no_replace};
 
 /// Largest image file Magnetite copies into a note (and shows).
 pub const MAX_IMAGE_BYTES: u64 = 100 * 1024 * 1024;
@@ -388,11 +388,13 @@ impl NoteStore {
     fn image_dir(&self, folder: &str, make_parents: bool) -> io::Result<PathBuf> {
         let path = self.abs(folder)?;
         if make_parents {
-            fs::create_dir_all(&path)?;
+            ensure_dir(&path)?;
         } else if let Err(e) = fs::create_dir(&path) {
             if e.kind() != io::ErrorKind::AlreadyExists {
                 return Err(e);
             }
+        } else {
+            crate::storage::sync_dir(path.parent().unwrap())?;
         }
         // Checked again now that it exists: never write through a link.
         let dir = self.abs(folder)?;
@@ -407,7 +409,7 @@ impl NoteStore {
     fn incoming(&self) -> io::Result<PathBuf> {
         static SWEPT: AtomicBool = AtomicBool::new(false);
         let dir = self.root.join(INCOMING_DIR);
-        fs::create_dir_all(&dir)?;
+        ensure_dir(&dir)?;
         if !fs::symlink_metadata(&dir)?.is_dir() {
             return Err(refuse("The folder for incoming images isn't a folder"));
         }
@@ -652,7 +654,7 @@ impl NoteStore {
             return Ok(());
         }
         let new = links::apply(&text, &edits);
-        atomic_write(&path, new.as_bytes())?;
+        crate::storage::recovery::note(&self.root, &path, new.as_bytes(), Some(text.as_bytes()))?;
         self.link_rewrites.push(LinkRewrite { rel: to.to_owned(), before: hash_str(&text), after: hash_str(&new), edits });
         Ok(())
     }
@@ -679,6 +681,7 @@ impl NoteStore {
             && fs::symlink_metadata(&dst).is_ok_and(|meta| file_identity(&meta) == file_identity(&src_meta))
         {
             fs::rename(&src, &dst)?;
+            crate::storage::sync_move(&src, &dst);
             return Ok(FolderMove::Moved);
         }
         match rename_no_replace(&src, &dst) {

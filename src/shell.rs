@@ -28,10 +28,10 @@ use crate::welcome::{self, shown, FolderChange, Look, Wizard};
 pub fn run(start: Startup, config: Option<Config>, desktop_launch: bool, options: impl FnOnce(bool) -> eframe::NativeOptions) -> eframe::Result {
     let (stage, integrated, note) = match start {
         Startup::Open(root, chosen) => match open_at_start(&root, chosen, None) {
-            Ok((lock, converted)) => {
+            Ok((lock, converted, recovery)) => {
                 let integrated = !storage::peek_standard_title_bar(&root);
                 let note = converted.then(|| format!("Magnetite sorted {} into its folders.", shown(&root)));
-                (First::Open(root, chosen, lock), integrated, note)
+                (First::Open(root, chosen, lock, recovery), integrated, note)
             }
             // A launch from a terminal, or with --data-dir, says why there.
             Err(e) if !desktop_launch => return Err(eframe::Error::AppCreation(e.message.into())),
@@ -49,8 +49,9 @@ pub fn run(start: Startup, config: Option<Config>, desktop_launch: bool, options
         cc.egui_ctx.options_mut(|o| o.zoom_with_keyboard = false);
         let mut shell = Shell { stage: Stage::Empty, config, integrated, cleanup: None, styled: None, quit_when_done: false };
         shell.stage = match stage {
-            First::Open(root, chosen, lock) => {
+            First::Open(root, chosen, lock, recovery) => {
                 let mut app = MagnetiteApp::new(&cc.egui_ctx, root.clone(), integrated, chosen);
+                for notice in recovery { app.toast(notice.saved, notice.text); }
                 app.sync_assistants(&cc.egui_ctx);
                 if let Some(note) = note {
                     app.toast(true, note);
@@ -65,7 +66,7 @@ pub fn run(start: Startup, config: Option<Config>, desktop_launch: bool, options
 }
 
 enum First {
-    Open(PathBuf, Chosen, File),
+    Open(PathBuf, Chosen, File, Vec<storage::recovery::Notice>),
     Problem(Problem),
     Welcome,
 }
@@ -78,11 +79,11 @@ struct OpenError {
 
 /// Lock and prepare the folder chosen at startup. `want`: what must still
 /// be there (a folder chosen with Find it, or one a move put there).
-fn open_at_start(root: &Path, chosen: Chosen, want: Option<&Want>) -> Result<(File, bool), OpenError> {
+fn open_at_start(root: &Path, chosen: Chosen, want: Option<&Want>) -> Result<(File, bool, Vec<storage::recovery::Notice>), OpenError> {
     let cant = |message: String| OpenError { title: "Magnetite can't open its folder", message };
     if chosen != Chosen::Saved {
         // --data-dir and the environment may name a folder to make.
-        std::fs::create_dir_all(root).map_err(|e| cant(format!("Couldn't make {}: {e}", root.display())))?;
+        storage::ensure_dir(root).map_err(|e| cant(format!("Couldn't make {}: {e}", root.display())))?;
     }
     let (lock, made) = lock_waiting(root).map_err(|e| cant(lock_message(root, &e)))?;
     let there = match want {
@@ -95,7 +96,7 @@ fn open_at_start(root: &Path, chosen: Chosen, want: Option<&Want>) -> Result<(Fi
         return Err(cant(changed(root)));
     }
     match folder::prepare_locked(root, chosen != Chosen::Saved, made) {
-        Ok(prepared) => Ok((lock, prepared == folder::Prepared::Converted)),
+        Ok(prepared) => Ok((lock, prepared == folder::Prepared::Converted, storage::recovery::recover(root).map_err(cant)?)),
         Err(e) => {
             let_go(lock, root, made);
             Err(cant(e))
@@ -445,7 +446,7 @@ impl Shell {
     /// still owed, if any. `want`: what must still be there.
     fn open(&mut self, ctx: &egui::Context, root: PathBuf, chosen: Chosen, look: Option<Look>, want: Option<Want>) {
         match open_at_start(&root, chosen, want.as_ref()) {
-                Ok((lock, converted)) => {
+                Ok((lock, converted, recovery)) => {
                     let unread = match give_settings(&root, look.as_ref(), None) {
                         Ok(unread) => unread,
                         Err(e) => {
@@ -462,6 +463,7 @@ impl Shell {
                     }
                     ctx.data_mut(|d| d.clear());
                     let mut app = MagnetiteApp::new(ctx, root.clone(), self.integrated, chosen);
+                    for notice in recovery { app.toast(notice.saved, notice.text); }
                     app.sync_assistants(ctx);
                     if converted {
                         app.toast(true, format!("Magnetite sorted {} into its folders.", shown(&root)));
@@ -807,12 +809,14 @@ impl Shell {
             return Err(changed(folder));
         }
         folder::prepare(folder, false)?;
+        let recovery = storage::recovery::recover(folder)?;
         let unread = give_settings(folder, look, carry)?;
         // Saved even if the drive doesn't confirm it (`Ok(false)`): what
         // opens next is this folder, so this window opens it too.
         let saved = config.save(folder).map_err(|e| format!("Couldn't save where the folder is: {e}"))?;
         ctx.data_mut(|d| d.clear());
         let mut app = MagnetiteApp::new(ctx, folder.to_path_buf(), self.integrated, Chosen::Saved);
+        for notice in recovery { app.toast(notice.saved, notice.text); }
         app.sync_assistants(ctx);
         if let Some(note) = unread {
             app.toast(false, note);
@@ -853,6 +857,7 @@ fn give_settings(folder: &Path, look: Option<&Look>, carry: Option<&Settings>) -
         // Only a fresh folder inherits preferences. Sharing a different
         // collection needs its own opt-in, including destructive permissions.
         settings.mcp = Default::default();
+        settings.resume = None;
     }
     if let Some(look) = look {
         look.apply(&mut settings);
@@ -1072,6 +1077,40 @@ mod tests {
 
     fn shell(config: Config) -> Shell {
         Shell { stage: Stage::Empty, config: Some(config), integrated: false, cleanup: None, styled: None, quit_when_done: false }
+    }
+
+    #[test]
+    fn launch_recovers_after_writer_exits_between_sync_and_rename() {
+        use std::{env, fs, process};
+        const CHILD: &str = "MAGNETITE_TEST_INTERRUPTED_SAVE";
+        let old = b"first\r\n";
+        let new = b"first\r\nsecond\r\n";
+        if let Some(root) = env::var_os(CHILD) {
+            let root = PathBuf::from(root);
+            let _lock = storage::lock_data_dir(&root).unwrap();
+            let notes = Storage::new(root).notes_root();
+            let path = notes.join("Draft.TXT");
+            let _save = storage::recovery::stage_note(&notes, &path, new, Some(old)).unwrap();
+            // Bypass all destructors, including the lock and pending save.
+            process::exit(42);
+        }
+        let root = env::temp_dir().join(format!("magnetite-test-exit-{}", process::id()));
+        let _ = fs::remove_dir_all(&root);
+        folder::init(&root).unwrap();
+        let path = Storage::new(root.clone()).notes_root().join("Draft.TXT");
+        fs::write(&path, old).unwrap();
+        let status = process::Command::new(env::current_exe().unwrap())
+            .arg("launch_recovers_after_writer_exits_between_sync_and_rename")
+            .env(CHILD, &root).status().unwrap();
+        assert_eq!(status.code(), Some(42));
+        assert_eq!(fs::read(&path).unwrap(), old);
+        for count in [1, 0] {
+            let (_lock, _, notices) = open_at_start(&root, Chosen::Saved, None).unwrap_or_else(|e| panic!("{}", e.message));
+            assert_eq!(notices.len(), count);
+            assert!(notices.iter().all(|n| n.saved));
+            assert_eq!(fs::read(&path).unwrap(), new);
+        }
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
