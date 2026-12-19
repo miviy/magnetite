@@ -358,6 +358,46 @@ pub fn contains_ci(hay: &str, needle_lower: &str) -> bool {
     hay.to_lowercase().contains(needle_lower)
 }
 
+/// Where an item that is moved goes among its new siblings (sidebar drag
+/// and drop, Move up / Move down).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum At<T> {
+    Start,
+    End,
+    Before(T),
+    After(T),
+}
+
+impl<T: PartialEq> At<T> {
+    /// Put `item` in this place in `seq`, taking it out of where it was
+    /// first. An anchor that isn't in `seq` (or is the item itself) counts
+    /// as the end.
+    pub fn insert(&self, seq: &mut Vec<T>, item: T) {
+        seq.retain(|x| *x != item);
+        let i = match self {
+            At::Start => 0,
+            At::End => seq.len(),
+            At::Before(a) => seq.iter().position(|x| x == a).unwrap_or(seq.len()),
+            At::After(a) => seq.iter().position(|x| x == a).map_or(seq.len(), |i| i + 1),
+        };
+        seq.insert(i, item);
+    }
+
+    /// The place one step up (`dir` < 0) or down from `item` in `seq`, if
+    /// it isn't already first or last.
+    pub fn step(seq: &[T], item: &T, dir: i32) -> Option<At<T>>
+    where
+        T: Clone,
+    {
+        let pos = seq.iter().position(|x| x == item)?;
+        if dir < 0 {
+            pos.checked_sub(1).map(|i| At::Before(seq[i].clone()))
+        } else {
+            seq.get(pos + 1).map(|next| At::After(next.clone()))
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Folder {
     pub id: Id,
@@ -876,6 +916,9 @@ pub struct Settings {
     pub editor_show_backlinks: bool,
     /// Rule the note page like notebook paper. Only drawn, never saved in a note.
     pub editor_notebook_paper: bool,
+    /// Underline misspelled words in notes and task text, with the
+    /// computer's own spell checker (`spell`).
+    pub spell_check: bool,
     /// Seconds of idle typing before a note auto-saves.
     pub autosave_secs: f32,
     /// Typefaces of the interface, note text, headings and code (`fonts`).
@@ -1112,6 +1155,7 @@ impl Default for Settings {
             link_auto_update: true,
             editor_show_backlinks: true,
             editor_notebook_paper: false,
+            spell_check: true,
             autosave_secs: 1.0,
             fonts: FontSettings::default(),
             legacy_system_fonts: None,
@@ -1234,6 +1278,10 @@ pub struct TaskStore {
     /// path, so `[[Old name]]` links keep opening the note.
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub note_aliases: std::collections::BTreeMap<String, String>,
+    /// The order of tags in the sidebar, lowercase, where the user dragged
+    /// them; other tags follow by name.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tag_order: Vec<String>,
     /// Set by every mutation; cleared by the storage layer after a save.
     #[serde(skip)]
     pub dirty: bool,
@@ -1376,6 +1424,33 @@ impl TaskStore {
         v
     }
 
+    /// Put folder `id` at `at` among the folders, numbering them in order.
+    /// Returns whether anything changed.
+    pub fn place_folder(&mut self, id: Id, at: At<Id>) -> bool {
+        if self.folder(id).is_none() {
+            return false;
+        }
+        let now: Vec<Id> = self.folders_sorted().iter().map(|f| f.id).collect();
+        let mut seq = now.clone();
+        at.insert(&mut seq, id);
+        if seq == now {
+            return false;
+        }
+        for (i, fid) in seq.iter().enumerate() {
+            if let Some(f) = self.folders.iter_mut().find(|f| f.id == *fid) {
+                f.order = i as i64 + 1;
+            }
+        }
+        self.dirty = true;
+        true
+    }
+
+    /// Move a folder one place up (`dir` < 0) or down.
+    pub fn move_folder(&mut self, id: Id, dir: i32) -> bool {
+        let seq: Vec<Id> = self.folders_sorted().iter().map(|f| f.id).collect();
+        At::step(&seq, &id, dir).is_some_and(|at| self.place_folder(id, at))
+    }
+
     // ----- lists -------------------------------------------------------
 
     pub fn add_list(&mut self, name: &str, folder: Option<Id>) -> Id {
@@ -1415,28 +1490,77 @@ impl TaskStore {
         before - self.tasks.len()
     }
 
-    /// Swap ordering of a list with its neighbour (`dir` = -1 up, +1 down)
-    /// among siblings in the same folder.
-    pub fn move_list(&mut self, id: Id, dir: i32) {
-        let Some(folder) = self.list(id).map(|l| l.folder) else { return };
-        let ids: Vec<Id> = self.lists_in(folder).iter().map(|l| l.id).collect();
-        let Some(pos) = ids.iter().position(|&x| x == id) else { return };
-        let other = pos as i64 + dir as i64;
-        if other < 0 || other as usize >= ids.len() {
-            return;
+    /// Put list `id` in `folder` (`None` = the top level) at `at` among the
+    /// lists there, numbering them in order. Returns whether anything
+    /// changed; a folder that doesn't exist changes nothing.
+    pub fn place_list(&mut self, id: Id, folder: Option<Id>, at: At<Id>) -> bool {
+        let Some(was_in) = self.list(id).map(|l| l.folder) else { return false };
+        if folder.is_some_and(|f| self.folder(f).is_none()) {
+            return false;
         }
-        // Re-number siblings densely, then swap.
-        for (i, lid) in ids.iter().enumerate() {
+        let now: Vec<Id> = self.lists_in(folder).iter().map(|l| l.id).collect();
+        let mut seq = now.clone();
+        at.insert(&mut seq, id);
+        if was_in == folder && seq == now {
+            return false;
+        }
+        for (i, lid) in seq.iter().enumerate() {
             if let Some(l) = self.lists.iter_mut().find(|l| l.id == *lid) {
-                l.order = i as i64;
+                l.folder = folder;
+                l.order = i as i64 + 1;
             }
         }
-        let a = ids[pos];
-        let b = ids[other as usize];
-        let oa = self.list(a).unwrap().order;
-        let ob = self.list(b).unwrap().order;
-        self.list_mut(a).unwrap().order = ob;
-        self.list_mut(b).unwrap().order = oa;
+        self.dirty = true;
+        true
+    }
+
+    /// Move a list one place up (`dir` < 0) or down among the lists of its
+    /// folder.
+    pub fn move_list(&mut self, id: Id, dir: i32) -> bool {
+        let Some(folder) = self.list(id).map(|l| l.folder) else { return false };
+        let seq: Vec<Id> = self.lists_in(folder).iter().map(|l| l.id).collect();
+        At::step(&seq, &id, dir).is_some_and(|at| self.place_list(id, folder, at))
+    }
+
+    // ----- tags --------------------------------------------------------
+
+    /// Sort the sidebar's tags (listed by name) in the order the user
+    /// dragged them into; tags they never placed follow, by name.
+    pub fn sort_tags<T>(&self, tags: &mut [(String, T)]) {
+        if self.tag_order.is_empty() {
+            return;
+        }
+        tags.sort_by_cached_key(|(name, _)| {
+            let key = name.to_lowercase();
+            self.tag_order.iter().position(|t| *t == key).unwrap_or(usize::MAX)
+        });
+    }
+
+    /// Put `tag` at `at` among the sidebar's tags and keep that order.
+    /// Tags no task has any more are forgotten. Returns whether anything
+    /// changed.
+    pub fn place_tag(&mut self, tag: &str, at: At<String>) -> bool {
+        let mut shown: Vec<(String, ())> = self.all_tags().into_iter().map(|t| (t, ())).collect();
+        self.sort_tags(&mut shown);
+        let lower = |t: &str| t.to_lowercase();
+        let tag = lower(tag);
+        if !shown.iter().any(|(t, _)| lower(t) == tag) {
+            return false;
+        }
+        let mut seq: Vec<String> = shown.iter().map(|(t, _)| lower(t)).collect();
+        let at = match at {
+            At::Before(t) => At::Before(lower(&t)),
+            At::After(t) => At::After(lower(&t)),
+            other => other,
+        };
+        let now = seq.clone();
+        at.insert(&mut seq, tag);
+        if seq == now {
+            return false;
+        }
+        self.tag_order = seq;
+        self.dirty = true;
+        true
     }
 
     // ----- tasks -------------------------------------------------------
@@ -1766,6 +1890,134 @@ mod tests {
         let arch = s.take_archivable(30, now());
         assert_eq!(arch.len(), 1);
         assert!(s.task(a).is_none());
+    }
+
+    fn list_order(s: &TaskStore, folder: Option<Id>) -> Vec<Id> {
+        s.lists_in(folder).iter().map(|l| l.id).collect()
+    }
+
+    #[test]
+    fn lists_are_placed_among_their_folder_and_moved_between_folders() {
+        let mut s = TaskStore::with_defaults();
+        let inbox = s.inbox_id();
+        let a = s.add_list("A", None);
+        let b = s.add_list("B", None);
+        let f = s.add_folder("School");
+        let g = s.add_folder("Work");
+        let c = s.add_list("C", Some(f));
+        s.dirty = false;
+        // Above another top-level list.
+        assert!(s.place_list(b, None, At::Before(inbox)));
+        assert_eq!(list_order(&s, None), vec![b, inbox, a]);
+        assert!(s.dirty);
+        // After a list in a folder: it moves into that folder.
+        assert!(s.place_list(a, Some(f), At::After(c)));
+        assert_eq!(list_order(&s, None), vec![b, inbox]);
+        assert_eq!(list_order(&s, Some(f)), vec![c, a]);
+        // Into a folder at its end, and back to the top level at the start.
+        assert!(s.place_list(c, Some(g), At::End));
+        assert_eq!(list_order(&s, Some(g)), vec![c]);
+        assert!(s.place_list(c, None, At::Start));
+        assert_eq!(list_order(&s, None), vec![c, b, inbox]);
+        // Where it already is: nothing changes.
+        s.dirty = false;
+        assert!(!s.place_list(c, None, At::Before(b)));
+        assert!(!s.dirty);
+        // Unknown list or folder: nothing changes.
+        assert!(!s.place_list(9999, None, At::Start));
+        assert!(!s.place_list(c, Some(9999), At::Start));
+        assert_eq!(s.list(c).unwrap().folder, None);
+        // The inbox stays the default list wherever it is.
+        assert_eq!(s.inbox_id(), inbox);
+    }
+
+    #[test]
+    fn move_list_steps_within_its_folder_only() {
+        let mut s = TaskStore::with_defaults();
+        let inbox = s.inbox_id();
+        let a = s.add_list("A", None);
+        let f = s.add_folder("F");
+        let c = s.add_list("C", Some(f));
+        assert!(s.move_list(a, -1));
+        assert_eq!(list_order(&s, None), vec![a, inbox]);
+        assert!(!s.move_list(a, -1), "already first");
+        assert!(s.move_list(a, 1));
+        assert!(!s.move_list(a, 1), "already last");
+        assert!(!s.move_list(c, -1) && !s.move_list(c, 1), "alone in its folder");
+        assert_eq!(s.list(c).unwrap().folder, Some(f));
+    }
+
+    #[test]
+    fn folders_are_placed_and_moved() {
+        let mut s = TaskStore::with_defaults();
+        let f = s.add_folder("F");
+        let g = s.add_folder("G");
+        let h = s.add_folder("H");
+        let order = |s: &TaskStore| s.folders_sorted().iter().map(|f| f.id).collect::<Vec<_>>();
+        assert!(s.place_folder(h, At::Before(f)));
+        assert_eq!(order(&s), vec![h, f, g]);
+        assert!(s.place_folder(h, At::After(g)));
+        assert_eq!(order(&s), vec![f, g, h]);
+        assert!(!s.place_folder(h, At::End));
+        assert!(s.move_folder(f, 1));
+        assert_eq!(order(&s), vec![g, f, h]);
+        assert!(!s.move_folder(g, -1));
+        assert!(!s.place_folder(9999, At::Start));
+        // Saved and read back in the new order.
+        let back: TaskStore = serde_json::from_str(&serde_json::to_string(&s).unwrap()).unwrap();
+        assert_eq!(order(&back), vec![g, f, h]);
+    }
+
+    #[test]
+    fn tags_keep_the_order_they_were_dragged_into() {
+        let mut s = TaskStore::with_defaults();
+        let l = s.inbox_id();
+        for (title, tag) in [("a", "home"), ("b", "Work"), ("c", "errands")] {
+            let id = s.add_task(l, title);
+            s.task_mut(id).unwrap().tags = vec![tag.to_owned()];
+        }
+        let shown = |s: &TaskStore| {
+            let mut tags: Vec<(String, ())> = s.all_tags().into_iter().map(|t| (t, ())).collect();
+            s.sort_tags(&mut tags);
+            tags.into_iter().map(|(t, _)| t).collect::<Vec<_>>()
+        };
+        assert_eq!(shown(&s), ["errands", "home", "Work"]);
+        // Dropped where it already is: nothing is saved.
+        assert!(!s.place_tag("home", At::After("errands".into())));
+        assert!(s.tag_order.is_empty());
+        assert!(s.place_tag("WORK", At::Before("errands".into())));
+        assert_eq!(shown(&s), ["Work", "errands", "home"]);
+        assert_eq!(s.tag_order, ["work", "errands", "home"]);
+        // A new tag goes after the placed ones; a tag nobody uses can't be placed.
+        let id = s.add_task(l, "d");
+        s.task_mut(id).unwrap().tags = vec!["art".to_owned()];
+        assert_eq!(shown(&s), ["Work", "errands", "home", "art"]);
+        assert!(!s.place_tag("nope", At::Start));
+        // Older files without an order still load, and an empty one isn't written.
+        let back: TaskStore = serde_json::from_str(r#"{"lists":[{"id":1,"name":"Inbox"}]}"#).unwrap();
+        assert!(back.tag_order.is_empty());
+        assert!(!serde_json::to_string(&back).unwrap().contains("tag_order"));
+    }
+
+    #[test]
+    fn at_inserts_and_steps() {
+        let mut v = vec![1, 2, 3];
+        At::Before(1).insert(&mut v, 3);
+        assert_eq!(v, [3, 1, 2]);
+        At::After(2).insert(&mut v, 3);
+        assert_eq!(v, [1, 2, 3]);
+        // Anchored on itself or on something missing: the end.
+        At::Before(2).insert(&mut v, 2);
+        assert_eq!(v, [1, 3, 2]);
+        At::After(9).insert(&mut v, 1);
+        assert_eq!(v, [3, 2, 1]);
+        At::Start.insert(&mut v, 4);
+        assert_eq!(v, [4, 3, 2, 1]);
+        assert_eq!(At::step(&v, &3, -1), Some(At::Before(4)));
+        assert_eq!(At::step(&v, &3, 1), Some(At::After(2)));
+        assert_eq!(At::step(&v, &4, -1), None);
+        assert_eq!(At::step(&v, &1, 1), None);
+        assert_eq!(At::step(&v, &9, 1), None);
     }
 
     #[test]

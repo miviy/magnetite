@@ -13,9 +13,11 @@ Magnetite is a memory-frugal productivity app in Rust built on **eframe/egui 0.3
   `eframe` (glow, default_fonts, wayland, x11), `serde`, `serde_json`, and `chrono`. The editor uses
   `icu_normalizer` and `unicode-segmentation` for Unicode text, and `image` (PNG, JPEG, GIF, WebP
   and BMP decoders only; eframe already builds it for the clipboard) for pictures in notes. On macOS, `objc2`
-  and `objc2-app-kit` connect the Quit menu item to the window’s save-on-close handling and show the print
-  panel; `objc2-foundation` (already built as part of `objc2-app-kit`) is named for its types. On
-  Windows, `windows-sys` (already built for eframe) makes the print folders private to the user.
+  and `objc2-app-kit` connect the Quit menu item to the window’s save-on-close handling, show the print
+  panel and reach the system spell checker; `objc2-foundation` (already built as part of
+  `objc2-app-kit`) is named for its types. On Windows, `windows-sys` (already built for eframe) makes
+  the print folders private to the user and reaches the spell checking API. On Linux, spell checking
+  loads Enchant at run time with `dlopen` (through `libc`), so it's not a build or package dependency.
   `minisign-verify` (no dependencies of its own) checks update signatures.
 * **Correctness first.** No panics on user data: no `unwrap()` on anything derived from user input
   or files, careful char vs byte indexing (text is UTF-8; egui cursors are *char* indices).
@@ -69,6 +71,24 @@ Keep new UI consistent with these shared pieces instead of styling each view by 
 * **Navigation rows.** `widgets::nav_row` (28 pt rows, icon column at `NAV_ICON_X`, label at
   `NAV_LABEL_X`, optional muted count) is used by the task sidebar, the notes trash and Settings;
   the notes tree uses the same row height and fills.
+* **Drag to reorder** (`reorder.rs`). Every sidebar row can be dragged. A row becomes a drag
+  source with `reorder::source(response, || SidebarDrag::…)` (the payload, made only when a drag
+  starts, for lists, folders, tags, calendars and sidebar items; notes keep `NoteDrag` and tasks
+  `DragTask`), and checks drops
+  once it is drawn (`drop_on_task_row`, `drop_on_calendar`, `drop_on_note_nav`; a group or open
+  folder passes its whole block so "after" lands below its rows). The top half of a row means
+  before it, the bottom half after. A note folder's middle half means inside (its top and bottom
+  quarters mean before and after); a list dropped anywhere on a list folder's row goes inside it,
+  while a folder dropped there goes before or after it by halves. `reorder::paint` draws
+  the line or outline on a foreground layer so later rows can't cover it, and `reorder::scrolled`
+  scrolls a sidebar while something is dragged near its edge. Orders are stored where the items
+  live: `order` of lists, folders and calendars (renumbered densely per group by `place_list`,
+  `place_folder`, `place_calendar`, with `model::At` naming the spot), `TaskStore::tag_order`,
+  the sidebar layouts (`SidebarLayout::with_moved`), and for notes `notes::order::NoteOrder` in
+  `Settings/note-order.json`: names per folder, applied by `NoteStore::scan`, followed through
+  renames and moves in `path_changed`. Reordering notes never touches their files; a drop in
+  another folder goes through `move_into`. Each draggable item also has Move up / Move down in
+  its menu, except tags and the sidebar's own items (Settings > Layout orders those).
 * **Choices and filters.** `widgets::segmented` for mutually exclusive modes in the window (the
   section switcher, task views, calendar Day/Week/Month); Settings uses menus instead.
   `widgets::search_field` for filter fields.
@@ -239,6 +259,47 @@ still open. A new note or version history asked for meanwhile waits for it.
   opens in the default browser, whose `window.print()` shows its dialog; the Notes opener reports
   an opener that fails. The next print removes page folders over an hour old. Snap-packaged
   browsers (Firefox on Ubuntu) can't read the temp directory.
+
+## Spell checking (`spell.rs`, `spell/{macos,windows,linux}.rs`)
+
+Settings > General > Check spelling (on by default) underlines misspelled words with a wavy line in
+the note editor (both modes), task titles, subtasks and notes, and event titles and notes.
+Right-click a marked word for suggestions, Add to dictionary and Ignore (until Magnetite quits).
+Everything is offline: words go to the computer's own checker and nowhere else.
+
+* **Checkers.** macOS: `NSSpellChecker` with its own spell document tag (languages from System
+  Settings). Windows: `ISpellCheckerFactory` through raw COM function tables (`windows-sys` has
+  only the names), for the user's locale, its language, then `en-US`; each `CoInitializeEx` that
+  succeeds is balanced when the checker is dropped. Linux: Enchant 2
+  (`libenchant-2.so.2`) opened with `dlopen` for `LC_ALL`/`LC_MESSAGES`/`LANG`, the language, then
+  English; with no Enchant or dictionary nothing is marked and Settings says what to install.
+  "Add to dictionary" writes to that checker's user dictionary, shared with other apps; if the
+  checker can't take the word, it is ignored for the session instead.
+* **Cost.** The state is thread-local (UI thread only). The checker loads the first time a field
+  needs it and turning the setting off unloads it. Each word goes to the system once; verdicts are
+  cached (capped at 50,000, then cleared). Only the words on screen are looked at, even in a long
+  paragraph, and the word at the caret isn't judged until the caret leaves it. `spell::generation()` changes whenever a
+  verdict may have (setting toggled, word learned or ignored); caches keyed on it refresh.
+* **What counts as a word.** UAX #29 words inside whitespace runs. Skipped: anything with digits,
+  `_`, `.` or `:`, all caps, one letter, and runs that look like addresses, paths, emails, tags,
+  mentions or markup (`spell::prose_run`), and pieces of a word cut by markup or inline code
+  (`he**ll**o`). Curly apostrophes are looked up (and cached, learned, ignored) as `'`;
+  suggestions keep the user's style.
+* **Which text.** Markdown source: `markdown::prose` keeps body text and link labels (not code,
+  URLs, wiki targets or markup). LaTeX source: `latex::prose` skips commands, math, comments,
+  verbatim, `\verb`, `\texttt`, definitions (`\newcommand*`, `\def\foo#1`) and the arguments of naming commands (`\label`, `\ref`, `\cite`, `\begin`, …), following
+  each across lines from the top of the file, a definition's body or the environment name of
+  `\begin`/`\end` too when it starts on the next line (whatever is left open stops at a blank line). Formatted
+  mode: each field's visible text minus code and bare/auto links. Code documents aren't checked.
+* **Replacing.** The source editor sends a `Change` (undoable, checked against the word still being
+  there); the formatted editor uses `rich::respell`: only the letters that change, each taking
+  the styles of the letter at its place (a letter added at an end takes its neighbour's), so
+  `re**ci**eve` becomes `re**ce**ive` and a link keeps its whole word, in one undo step;
+  plain fields use `spell::field` (`spell::markdown_field` for task notes, which are Markdown), which
+  saves an undo point, replaces the word and moves the caret after it. The note editors don't
+  replace (nor do plain fields) while an input method is composing, and neither marks its
+  text. The task view closes a field's spelling menu (`spell::forget`) when it switches tasks. Table
+  cells add the spelling items to the top of their own right-click menu.
 
 ## The Magnetite folder (`folder.rs`, `folder/transfer.rs`, `shell.rs`, `welcome.rs`)
 
@@ -529,6 +590,14 @@ frame, which starts what was asked and takes in results. Nothing touches the net
   (`updates::asset`; a tarred `.app` on macOS, the bare program elsewhere) plus `<file>.minisig`.
   The trusted comment is exactly `magnetite <version> <file> <bytes>`. Only the publish job sees
   the `MINISIGN_SECRET_KEY` secret; it verifies each signature against `packaging/update-key.pub`.
+* **Release privacy.** Before upload, each build remaps Rust paths, checks printable and
+  wide strings with local rules and Gitleaks, and inspects executable metadata with LLVM.
+  The macOS archives use a fixed file list and anonymous headers. If the bundle layout
+  changes, review the new files before updating that list in `scripts/release_privacy.py`.
+  The publish job checks the scanned digests before signing and screens generated notes.
+  Investigate failures locally without posting matching strings. Run
+  `python3 -B scripts/test_release_privacy.py` for the rule tests. Pull requests touching
+  release tooling also build and scan all four targets without publishing.
 * **Check:** `curl` (HTTPS only, `-q`, limits; `feeds::system_tool`) fetches
   `releases/latest/download/<file>.minisig` and reads the version from its comment, for display
   only. No GitHub API, no JSON.
@@ -640,7 +709,27 @@ made it. Keep new ones at `+0000`:
   branch up to date by merging `main` locally, not with GitHub's "Update branch" button.
 * **Tags:** release tags are lightweight (`git tag vX.Y.Z`), which carry no date. An annotated tag
   (`-a`) records the tagger's date and offset.
-* Author and committer emails are GitHub noreply addresses.
+* **Names and emails:** commit as a GitHub login with that account's noreply email, never a
+  real name or personal address. Set them in each clone, and in any cloud agent's setup script:
+  `git config user.name <login>` and
+  `git config user.email <id>+<login>@users.noreply.github.com` (the address is listed at
+  github.com/settings/emails). `scripts/check-commit-privacy.sh <revisions>` rejects any other
+  author or committer, and any other identity in a `Co-authored-by`, `Signed-off-by` or similar
+  line anywhere in the message; it allows Claude's `noreply@anthropic.com` and GitHub's own
+  `noreply@github.com` committer. CI runs it on every pull request and push to
+  `main`, and `scripts/merge-pr.sh` runs it before and after merging. Run
+  `git config core.hooksPath .githooks` once per clone to have `git push` refuse such commits
+  too. The hook checks only commits that no remote-tracking branch has yet, so check a commit
+  fetched from another remote yourself before pushing it here. The script prints commit IDs
+  only, since CI logs are public. To fix commits on your own branch, set the identity, then:
+  * If `git log --merges origin/main..` lists nothing, run
+    `git rebase --exec 'scripts/check-commit-privacy.sh -1 HEAD 2>/dev/null || git commit --amend --no-edit --reset-author' origin/main`.
+    It amends only the commits that fail, so other authors stay as they are.
+  * If the branch has merge commits, a rebase would drop changes made in them. Squash it into
+    one commit instead: `git merge origin/main`, `git reset --soft origin/main`, `git commit`.
+
+  A failing `Co-authored-by` or similar line needs its message edited
+  (`git rebase -i origin/main`, then `reword`). Push the fixed branch with `--force-with-lease`.
 
 ## IMPORTANT: never mark the store dirty every frame
 

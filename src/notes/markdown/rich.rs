@@ -975,12 +975,10 @@ impl Doc {
                         continue;
                     }
                 }
-                Block::Plain => {
-                    if pictures_line(line) {
-                        blocks.push(Blk { range: lines[i].clone(), kind: Kind::Image });
-                        i += 1;
-                        continue;
-                    }
+                Block::Plain if pictures_line(line) => {
+                    blocks.push(Blk { range: lines[i].clone(), kind: Kind::Image });
+                    i += 1;
+                    continue;
                 }
                 _ => {}
             }
@@ -1504,6 +1502,62 @@ pub(crate) fn edit(doc: &Doc, key: FieldKey, range: Range<usize>, insert: &str, 
     let src = doc.field_source(key);
     let cands = splices(&rich, &src, &range, insert);
     let loose = typed_plain(&want, range.start..range.start + insert.chars().count());
+    Change { text: write_field(doc, key, &want, rich.empty_links, cands, Unwritable::As(&loose)), caret }
+}
+
+/// Field `key`'s word at visible characters `range` respelled as `word`,
+/// with the caret after it. Only the letters that differ change, each new
+/// letter taking the styles of the letter at its place in the old word (a
+/// letter added at either end takes its neighbour's), so bold inside the
+/// word and a link around it stay: `re**ci**eve` becomes `re**ce**ive`, and
+/// `[worl](…)` becomes `[world](…)`.
+pub(crate) fn respell(doc: &Doc, key: FieldKey, range: Range<usize>, word: &str) -> Change {
+    let rich = doc.rich(key);
+    let range = range.start.min(rich.len())..range.end.min(rich.len());
+    let old: String = rich.content.text.chars().skip(range.start).take(range.len()).collect();
+    if range.is_empty() || doc.field_kind(key) == Some(FieldKind::Literal) {
+        let attr = typing_attr(&rich.content, &range);
+        return edit(doc, key, range, word, &attr);
+    }
+    let (part, with) = crate::spell::changed_part(&old, word);
+    let with: Vec<char> = with.chars().collect();
+    let (p, k) = (range.start + part.start, part.len().min(with.len()));
+    // The old letter whose styles new letter `j` of the changed part takes.
+    let from = |j: usize| match part.len() {
+        0 if part.start > 0 => p - 1,
+        0 => p,
+        n => p + j.min(n - 1),
+    };
+    let mut want = rich.content.clone();
+    let attrs: Vec<Attr> = (0..with.len()).map(|j| want.attr[from(j)].clone()).collect();
+    let bytes = want.byte(p)..want.byte(p + part.len());
+    want.text.replace_range(bytes, &with.iter().collect::<String>());
+    want.attr.splice(p..p + part.len(), attrs);
+    let want = want.normalized();
+    // First try: each letter replaced where it is written, so the markup
+    // between them stays put; extra letters go after the last one replaced
+    // (or beside the word's neighbouring letter), missing ones are cut.
+    let src = doc.field_source(key);
+    let mut edits: Vec<(Range<usize>, String)> = (0..k).map(|j| (rich.src[p + j].clone(), with[j].to_string())).collect();
+    if with.len() > k {
+        let at = match k {
+            0 if part.start > 0 => rich.src[p - 1].end,
+            0 => rich.src[p].start,
+            _ => rich.src[p + k - 1].end,
+        };
+        edits.push((at..at, with[k..].iter().collect()));
+    }
+    edits.extend((p + k..p + part.len()).map(|i| (rich.src[i].clone(), String::new())));
+    edits.sort_by_key(|(r, _)| std::cmp::Reverse(r.start));
+    let mut letters = src.to_string();
+    for (r, text) in edits {
+        letters.replace_range(r, &text);
+    }
+    let mut cands = vec![letters];
+    let new_part = p..p + with.len();
+    cands.extend(splices(&rich, &src, &(p..p + part.len()), &with.iter().collect::<String>()));
+    let loose = typed_plain(&want, new_part);
+    let caret = Caret::Field(key, range.start + word.chars().count());
     Change { text: write_field(doc, key, &want, rich.empty_links, cands, Unwritable::As(&loose)), caret }
 }
 
@@ -2782,6 +2836,29 @@ mod tests {
         let doc = Doc::parse("");
         let c = edit(&doc, key, 0..0, "# not a heading", &Attr::default());
         assert_eq!(text_of(&c), "\\# not a heading");
+    }
+
+    #[test]
+    fn a_spelling_fix_keeps_the_styles_inside_and_around_the_word() {
+        let fixed = |src: &str, key: FieldKey, range: Range<usize>, word: &str| {
+            let c = respell(&Doc::parse(src), key, range.clone(), word);
+            let end = range.start + word.chars().count();
+            assert!(matches!(c.caret, Caret::Field(k, at) if k == key && at == end), "{src}: the caret goes after the word");
+            c.text
+        };
+        let line = FieldKey::body(0);
+        // Each new letter takes the styles of the letter at its place.
+        assert_eq!(fixed("A re**ci**eve here", line, 2..9, "receive"), "A re**ce**ive here");
+        // Letters added at either end of a link stay in it.
+        assert_eq!(fixed("[worl](https://x.org) is", line, 0..4, "world"), "[world](https://x.org) is");
+        assert_eq!(fixed("[orld](https://x.org) is", line, 0..4, "world"), "[world](https://x.org) is");
+        // Plain, emphasised, shortened and swapped words.
+        assert_eq!(fixed("Say helo", line, 4..8, "hello"), "Say hello");
+        assert_eq!(fixed("*teh* end", line, 0..3, "the"), "*the* end");
+        assert_eq!(fixed("a helllo b", line, 2..8, "hello"), "a hello b");
+        // A table cell stays one cell.
+        let table = "| Wrod | b |\n| --- | --- |\n| x | y |\n";
+        assert_eq!(fixed(table, FieldKey { block: 0, row: 0, col: 0 }, 0..4, "Word"), "| Word | b |\n| --- | --- |\n| x | y |\n");
     }
 
     #[test]

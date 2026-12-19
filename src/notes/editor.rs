@@ -1237,6 +1237,10 @@ pub fn show(
                     let range = cursor.as_sorted_char_range();
                     ed.selection = range.start.0..range.end.0;
                 }
+                if format.spell_checked() && crate::spell::active() {
+                    let caret = (ed.focused && !ed.composing).then_some(ed.selection.end);
+                    spelling(ui, &r, &note.text, ed.composing, caret, format, &mut requests);
+                }
                 // Note links are Markdown's: other formats get no suggestions.
                 match links.filter(|_| settings.link_suggestions && !ed.composing && markdown) {
                     Some(links) if ed.focused => {
@@ -1348,6 +1352,40 @@ pub fn show(
     }
     finish(ui, note, ed, &mut output);
     output
+}
+
+/// Mark the misspelled words the source editor shows, and offer
+/// suggestions on right-click. A suggestion picked replaces the word as a
+/// change of the note, undone like typing.
+/// `caret`: where the user types (that word isn't judged yet); `composing`:
+/// an input method's provisional text is in `text`.
+fn spelling(
+    ui: &egui::Ui,
+    r: &egui::text_edit::TextEditOutput,
+    text: &str,
+    composing: bool,
+    caret: Option<usize>,
+    format: Format,
+    requests: &mut Vec<Request>,
+) {
+    use crate::spell;
+    let clip = r.text_clip_rect.intersect(ui.clip_rect());
+    let visible = spell::visible_chars(&r.galley, r.galley_pos, clip);
+    let lines = spell::lines_around(text, visible.clone());
+    let prose = match format {
+        Format::Markdown => markdown::prose(text, lines),
+        Format::Latex => latex::prose(text, lines),
+        _ => vec![lines],
+    };
+    // Only the words on screen, even of a long paragraph.
+    let prose = spell::within(&prose, &spell::words_around(text, visible));
+    let wrong = if composing { Vec::new() } else { spell::misspelled(text, &prose, caret) };
+    spell::underline(&ui.painter().with_clip_rect(clip), &r.galley, r.galley_pos, &wrong, spell::color(ui));
+    let picked = spell::popup(&r.response.response, |p| spell::hit_at(&r.galley, r.galley_pos, p, text, &wrong));
+    if let Some((hit, word)) = picked {
+        let range = commands::byte_range(text, hit.chars.clone());
+        requests.push(Request::Change(view::Change { range, expect: hit.word, text: word }));
+    }
 }
 
 /// What every frame of the editor ends with, in either writing mode.

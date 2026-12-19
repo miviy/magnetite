@@ -78,6 +78,31 @@ fn resolve_item(st: &AppState, path: &str) -> Result<String, String> {
     })
 }
 
+/// The folder in `dest` that `name` names: the one spelled that way on disk,
+/// else the one shown that way (another Unicode form), else the only one in
+/// another case. Never decided by the sidebar's order, which the user can
+/// change: two that match equally well are refused.
+fn existing_folder<'a>(st: &'a AppState, dest: &str, name: &str) -> Result<Option<&'a crate::notes::store::NoteEntry>, String> {
+    type Entry = crate::notes::store::NoteEntry;
+    let lower = name.to_lowercase();
+    let on_disk = |e: &Entry| e.rel.rsplit('/').next() == Some(name);
+    let here: Vec<&Entry> = st.notes.entries.iter().filter(|e| e.is_dir && parent_rel(&e.rel) == dest && (on_disk(e) || e.name.to_lowercase() == lower)).collect();
+    let shown = |e: &Entry| e.name == name;
+    let any = |_: &Entry| true;
+    for matches in [&on_disk as &dyn Fn(&Entry) -> bool, &shown, &any] {
+        let found: Vec<&Entry> = here.iter().copied().filter(|e| matches(e)).collect();
+        match found[..] {
+            [] => {}
+            [one] => return Ok(Some(one)),
+            _ => {
+                let path = if dest.is_empty() { name.to_owned() } else { format!("{dest}/{name}") };
+                return Err(format!("More than one folder matches {path} in another case; type its name exactly as it is spelled"));
+            }
+        }
+    }
+    Ok(None)
+}
+
 fn kind(st: &AppState, rel: &str) -> &'static str {
     if is_folder(st, rel) { "folder " } else { "" }
 }
@@ -113,8 +138,7 @@ fn move_item(st: &mut AppState, a: &Args) -> Outcome {
         if clean.ends_with(crate::notes::images::ASSETS_SUFFIX) {
             return Err(format!("\u{201c}{clean}\u{201d} is the name of a note's image folder"));
         }
-        let within = |e: &&crate::notes::store::NoteEntry| e.is_dir && parent_rel(&e.rel) == dest && e.name.to_lowercase() == clean.to_lowercase();
-        let existing = if missing.is_empty() { st.notes.entries.iter().find(within) } else { None };
+        let existing = if missing.is_empty() { existing_folder(st, &dest, &clean)? } else { None };
         let part = match existing {
             Some(e) => e.rel.rsplit('/').next().unwrap_or(&e.rel).to_owned(),
             None => clean,

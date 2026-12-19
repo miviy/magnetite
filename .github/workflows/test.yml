@@ -10,6 +10,32 @@ permissions:
   contents: read
 
 jobs:
+  privacy:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+
+      # Names and emails in commits are public. See "Keeping commit metadata
+      # anonymous" in docs/DEV_NOTES.md.
+      - name: Check commit names and emails
+        env:
+          BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
+          HEAD: ${{ github.event.pull_request.head.sha || github.sha }}
+        # A push that creates the branch has no base: check every commit that
+        # isn't already in a release.
+        run: |
+          case "$BASE" in
+            *[!0]*) scripts/check-commit-privacy.sh "$BASE..$HEAD" ;;
+            *) scripts/check-commit-privacy.sh "$HEAD" --not --tags ;;
+          esac
+
+      - name: Test release privacy rules with fictional data
+        run: python3 -B scripts/test_release_privacy.py
+
   test:
     runs-on: ubuntu-24.04
     timeout-minutes: 30
@@ -23,8 +49,59 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y libwayland-dev libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev libxkbcommon-dev
 
+      # Not needed to build: lets the spell checker's Enchant test run.
+      - name: Install a spell checker
+        run: sudo apt-get install -y libenchant-2-2 hunspell-en-us
+
       - name: Run tests
         run: cargo +stable test --locked
+
+  # Lints change between Rust releases, so clippy runs on the toolchain in
+  # docs/DEV_NOTES.md instead of stable. It also checks the Windows and macOS
+  # code, which the tests (Linux only) never build.
+  clippy:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install Rust 1.94 with clippy
+        run: rustup toolchain install 1.94.0 --profile minimal --component clippy --target x86_64-pc-windows-msvc,aarch64-apple-darwin
+
+      - name: Clippy (Linux)
+        run: cargo +1.94.0 clippy --all-targets --locked -- -D warnings
+
+      - name: Clippy (Windows)
+        run: cargo +1.94.0 clippy --all-targets --locked --target x86_64-pc-windows-msvc -- -D warnings
+
+      - name: Clippy (macOS)
+        run: cargo +1.94.0 clippy --all-targets --locked --target aarch64-apple-darwin -- -D warnings
+
+  # Settings are in deny.toml.
+  deny:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # CI-only tool; it is not a dependency of the app.
+      - name: Install cargo-deny
+        uses: taiki-e/install-action@9f78f439ff4ba5688fff80825994fe9316579347 # v2
+        with:
+          tool: cargo-deny@0.22.3
+
+      - name: Check licenses, banned crates and sources
+        run: cargo deny --locked check bans licenses sources
+
+      # New advisories come out all the time, so this can fail on a pull
+      # request that changed no dependencies. Update the crate, or add a
+      # reasoned ignore to deny.toml.
+      - name: Check security advisories
+        run: cargo deny --locked check advisories
 
   coverage:
     runs-on: ubuntu-24.04
@@ -38,6 +115,10 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y libwayland-dev libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev libxkbcommon-dev
+
+      # Not needed to build: lets the spell checker's Enchant test run.
+      - name: Install a spell checker
+        run: sudo apt-get install -y libenchant-2-2 hunspell-en-us
 
       - name: Install llvm-tools
         run: rustup component add llvm-tools-preview --toolchain stable

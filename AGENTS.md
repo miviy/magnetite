@@ -1,16 +1,62 @@
 # Magnetite
 
-Keep Magnetite fast, lightweight, secure and private by default. Avoid unnecessary
-dependencies, background work and network requests. Keep user data local unless
-the user explicitly opts into sharing it.
+Magnetite is a fast, lightweight, private, local-first, all-in-one productivity
+application built in Rust. It brings together the tools, information and
+workflows people use to manage their lives in a cohesive, organized and
+personal workspace.
+
+Magnetite should be equally capable as a standalone application and as a
+central hub for existing tools and services.
+
+## Core principles
+
+- **Speed and efficiency.** Strive for exceptional responsiveness, minimal
+  memory usage and low resource consumption as functionality and data grow.
+  Pursue solutions that maximize both capability and efficiency. Avoid
+  disproportionate costs for marginal gains.
+
+- **Privacy and security.** Protect users and their information by default.
+  Prioritize local operation, transparency and user control over data and
+  external connections.
+
+- **Simplicity and depth.** Deliver powerful, feature-rich functionality
+  through a clean, intuitive and uncluttered experience. Every feature
+  should serve a meaningful purpose.
+
+- **Consistency and cohesion.** Design and implement features within the
+  context of the existing application. Maintain consistency across
+  architecture, data storage, behavior, interactions, visual design and
+  the smallest interface details.
+
+- **Integration.** Notes, tasks, calendars and other productivity tools
+  should be excellent independently and even more valuable together.
+
+- **Personalization.** Combine thoughtful defaults with extensive
+  customization. Magnetite should adapt to individual needs and workflows.
+
+- **Reliability and interoperability.** Preserve data integrity, long-term
+  accessibility and compatibility. Users should retain ownership of their
+  information and the freedom to use it elsewhere.
+
+## Engineering philosophy
+
+Favor elegant, efficient and maintainable solutions. Consider the broader
+application and the long-term consequences of decisions. Every addition
+should justify its complexity.
+
+Exercise independent judgment, challenge assumptions and remain open to
+better approaches. Respect established conventions while recognizing
+opportunities to improve them.
 
 ## Public repository
 
 - Keep names, locations, IP addresses, personal paths and other identifying
   metadata out of files, commits, logs, screenshots and GitHub posts. Use fictional
   examples. If personal information is necessary, get the user's permission privately first.
-- Use a pseudonym, GitHub noreply email and UTC dates for author and committer.
-  Commit locally. Follow the [Git privacy guide](docs/DEV_NOTES.md#keeping-commit-metadata-anonymous).
+- Commit as a GitHub login with its noreply email (never a real name or personal
+  email) and in UTC. Commit locally. Before pushing, run
+  `scripts/check-commit-privacy.sh origin/main..HEAD`. Follow the
+  [Git privacy guide](docs/DEV_NOTES.md#keeping-commit-metadata-anonymous).
 
 ## Verify changes
 
@@ -19,6 +65,10 @@ the user explicitly opts into sharing it.
   with `--data-dir`. See the [headless Linux guide](.claude/skills/verify/SKILL.md).
 - For changes to note saving, verify existing files open and retain their format
   and line endings. Report what passed and what you couldn't verify.
+
+## Checks
+
+clippy, cargo-deny, CodeQL, Codecov, Dependabot alerts, secret scanning.
 
 ## Pull requests
 

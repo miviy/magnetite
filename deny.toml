@@ -1,0 +1,57 @@
+# cargo-deny: checks dependencies for security advisories, licenses,
+# banned crates and where they come from. CI runs `cargo deny --locked check`.
+
+[graph]
+# The platforms Magnetite is released for.
+targets = [
+    "x86_64-unknown-linux-gnu",
+    "aarch64-apple-darwin",
+    "x86_64-apple-darwin",
+    "x86_64-pc-windows-msvc",
+]
+
+[advisories]
+# Vulnerabilities always fail. So do unsound or yanked crates anywhere in the
+# tree, and unmaintained crates that Magnetite uses directly.
+unsound = "all"
+unmaintained = "workspace"
+yanked = "deny"
+ignore = [
+    # Dates run through most of the app, so moving off chrono is its own change.
+    { id = "RUSTSEC-2026-0543", reason = "chrono is unmaintained; no known vulnerability" },
+]
+
+[licenses]
+# Permissive licenses only. Everything in Cargo.lock matches one of these.
+allow = [
+    "Apache-2.0",
+    "BSL-1.0",
+    "ISC",
+    "MIT",
+    "OFL-1.1",
+    "Ubuntu-font-1.0",
+    "Unicode-3.0",
+    "Zlib",
+]
+confidence-threshold = 0.93
+
+[bans]
+# egui's platform crates pull in a few duplicate versions; that's expected.
+multiple-versions = "allow"
+wildcards = "deny"
+# Updates and linked calendars use the system's curl, so the app needs no
+# HTTP or TLS crates.
+deny = [
+    { crate = "hyper", reason = "no HTTP stack in the app" },
+    { crate = "native-tls", reason = "no TLS stack in the app" },
+    { crate = "openssl", reason = "no TLS stack in the app" },
+    { crate = "openssl-sys", reason = "no TLS stack in the app" },
+    { crate = "reqwest", reason = "no HTTP stack in the app" },
+    { crate = "rustls", reason = "no TLS stack in the app" },
+    { crate = "ureq", reason = "no HTTP stack in the app" },
+]
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]

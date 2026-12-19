@@ -128,6 +128,7 @@ pub(super) const INDEX: &[Entry] = &[
     e(T::General, "Behaviour", "Hover delay", "tooltip wait"),
     e(T::General, "Behaviour", "Messages stay for", "toasts notices corner seconds"),
     e(T::General, "Behaviour", "Reduce motion", "animations accessibility smooth scrolling"),
+    e(T::General, "Behaviour", "Check spelling", "spellcheck spelling typos misspelled dictionary words underline"),
     e(T::Appearance, "Theme", "Mode", "dark light system night theme"),
     e(T::Appearance, "Theme", "Light theme", "palette catppuccin latte nord gruvbox solarized rose pine dawn colours"),
     e(T::Appearance, "Theme", "Dark theme", "palette catppuccin mocha macchiato frappe nord dracula gruvbox solarized rose pine tokyo night colours"),
@@ -300,6 +301,7 @@ pub(super) fn reset(tab: SettingsTab, s: &mut Settings, d: &Settings) {
             s.tooltip_delay_ms = d.tooltip_delay_ms;
             s.toast_secs = d.toast_secs;
             s.reduce_motion = d.reduce_motion;
+            s.spell_check = d.spell_check;
         }
         SettingsTab::Appearance => {
             s.theme = d.theme;
@@ -478,6 +480,7 @@ mod tests {
         let d = Settings::default();
         let mut changed = d.clone();
         changed.clock_24h = true;
+        changed.spell_check = false;
         changed.zoom = 1.5;
         changed.compact_task_rows = true;
         changed.calendar_weekends = false;
@@ -494,6 +497,7 @@ mod tests {
             reset(tab, &mut s, &d);
             let moved = |f: fn(&Settings) -> bool| f(&s) != f(&changed);
             assert_eq!(moved(|s| s.clock_24h), tab == SettingsTab::General, "{tab:?}");
+            assert_eq!(moved(|s| s.spell_check), tab == SettingsTab::General, "{tab:?}");
             assert_eq!(moved(|s| s.zoom == 1.5), tab == SettingsTab::Appearance, "{tab:?}");
             assert_eq!(moved(|s| s.compact_task_rows), tab == SettingsTab::Tasks, "{tab:?}");
             assert_eq!(moved(|s| s.calendar_weekends), tab == SettingsTab::Calendar, "{tab:?}");

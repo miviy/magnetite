@@ -1032,7 +1032,7 @@ fn build_items(st: &AppState, query: &str, hits: &[(String, usize, String)], hit
                 _ => {}
             }
         }
-        found.sort_by(|a, b| b.0.cmp(&a.0));
+        found.sort_by_key(|f| std::cmp::Reverse(f.0));
         found.truncate(cap(scope, Group::Events, empty));
         for (score, i) in found {
             let Some(e) = st.events.events.get(i) else { continue };
@@ -1054,7 +1054,7 @@ fn build_items(st: &AppState, query: &str, hits: &[(String, usize, String)], hit
         if empty {
             let mut recent: Vec<(&str, std::borrow::Cow<str>, Option<std::time::SystemTime>)> =
                 st.notes.notes().map(|e| (e.rel.as_str(), e.label(), e.modified)).collect();
-            recent.sort_by(|a, b| b.2.cmp(&a.2));
+            recent.sort_by_key(|r| std::cmp::Reverse(r.2));
             for (rel, name, _) in recent.into_iter().take(limit) {
                 v.push(note_item(rel, &name));
             }
@@ -1915,10 +1915,10 @@ mod tests {
     fn sorting_commands_by_score() {
         let labels = ["Go to Today", "Settings", "Save now", "Show completed tasks", "Start focus timer"];
         let mut v: Vec<(i32, &str)> = labels.iter().filter_map(|l| fuzzy_score("set", l).map(|s| (s, *l))).collect();
-        v.sort_by(|a, b| b.0.cmp(&a.0));
+        v.sort_by_key(|e| std::cmp::Reverse(e.0));
         assert_eq!(v[0].1, "Settings");
         let mut v: Vec<(i32, &str)> = labels.iter().filter_map(|l| fuzzy_score("sf", l).map(|s| (s, *l))).collect();
-        v.sort_by(|a, b| b.0.cmp(&a.0));
+        v.sort_by_key(|e| std::cmp::Reverse(e.0));
         assert_eq!(v[0].1, "Start focus timer");
     }
 

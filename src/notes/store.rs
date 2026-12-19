@@ -71,8 +71,9 @@ pub fn parent_rel(rel: &str) -> &str {
     rel.rfind('/').map(|i| &rel[..i]).unwrap_or("")
 }
 
-/// The notes tree, flattened in display order (dirs first, then notes,
-/// each alphabetical, depth-first).
+/// The notes tree, flattened in display order, depth-first: in each folder
+/// the order the user gave it (`notes::order`), else folders then notes,
+/// each alphabetical.
 #[derive(Debug, Default)]
 pub struct NoteStore {
     pub root: PathBuf,
@@ -95,6 +96,8 @@ pub struct NoteStore {
     /// Image files and folders the last note move took along: (old, new),
     /// files before folders. A file in a merged folder can get a number.
     pub image_moves: Vec<(String, String)>,
+    /// The order the user gave items in the tree (`scan` applies it).
+    pub order: super::order::NoteOrder,
 }
 
 /// A note currently open in the editor.
@@ -186,6 +189,7 @@ impl NoteStore {
             markdown_in_text: false,
             link_rewrites: Vec::new(),
             image_moves: Vec::new(),
+            order: Default::default(),
         }
     }
 
@@ -216,11 +220,23 @@ impl NoteStore {
         Ok(p)
     }
 
+    /// Forget the saved orders of folders that are gone. One that can't be
+    /// looked at now (no permission) keeps its order: the tree may only be
+    /// missing it for a while.
+    pub fn forget_gone_orders(&mut self) {
+        let mut order = std::mem::take(&mut self.order);
+        order.forget(|dir| match self.abs(dir).and_then(fs::symlink_metadata) {
+            Ok(meta) => !meta.is_dir(),
+            Err(e) => matches!(e.kind(), io::ErrorKind::NotFound | io::ErrorKind::InvalidInput),
+        });
+        self.order = order;
+    }
+
     /// Rescan the whole tree (names + mtimes only).
     pub fn scan(&mut self) {
         let mut out = Vec::new();
         let _ = fs::create_dir_all(&self.root);
-        scan_dir(&self.root, "", 0, &self.image_folder, &mut out);
+        scan_dir(&self.root, "", 0, &self.image_folder, &self.order, &mut out);
         self.entries = out;
         self.last_scan = Some(Instant::now());
     }
@@ -556,6 +572,8 @@ impl NoteStore {
             self.follow_images(rel, new_rel, Some(rel));
             self.follow_history(rel, new_rel);
         }
+        // It keeps its place in the tree, by its new name.
+        self.order.follow(rel, new_rel);
         self.scan();
         Ok(new_rel.to_owned())
     }
@@ -628,6 +646,8 @@ impl NoteStore {
             self.follow_images(rel, &new_rel, Some(rel));
             self.follow_history(rel, &new_rel);
         }
+        // Out of its old folder's order; a folder's own orders go with it.
+        self.order.follow(rel, &new_rel);
         self.scan();
         Ok(new_rel)
     }
@@ -969,7 +989,21 @@ fn pictures_only(dir: &Path) -> bool {
     any
 }
 
-fn scan_dir(dir: &Path, rel_prefix: &str, depth: usize, image_folder: &str, out: &mut Vec<NoteEntry>) {
+/// An item of a folder, as `scan_dir` lists it.
+enum Child {
+    Dir(String, Option<SystemTime>),
+    Doc(String, Option<SystemTime>, Format, u64),
+}
+
+impl Child {
+    fn name(&self) -> &str {
+        match self {
+            Child::Dir(name, _) | Child::Doc(name, ..) => name,
+        }
+    }
+}
+
+fn scan_dir(dir: &Path, rel_prefix: &str, depth: usize, image_folder: &str, order: &super::order::NoteOrder, out: &mut Vec<NoteEntry>) {
     if depth > MAX_DEPTH {
         return;
     }
@@ -994,35 +1028,49 @@ fn scan_dir(dir: &Path, rel_prefix: &str, depth: usize, image_folder: &str, out:
     dirs.sort_by_key(|d| key(&d.0));
     notes.sort_by_key(|n| key(&n.0));
     let stems: HashSet<&str> = notes.iter().filter_map(|n| assets_owner(&n.0)).collect();
-    for (name, mtime) in dirs {
-        let rel = if rel_prefix.is_empty() { name.clone() } else { format!("{rel_prefix}/{name}") };
+    let mut children: Vec<Child> = Vec::with_capacity(dirs.len() + notes.len());
+    for (name, mtime) in &dirs {
         // Image folders stay out of the tree while they hold only files: a
         // note's own folder, and the shared one once it has images (an
         // empty notebook of that name stays visible). Only folders named
         // like one are opened to look.
-        let hidden = if is_assets_of(&name, &stems) {
-            files_only(&dir.join(&name)).is_some()
-        } else {
-            rel == image_folder && pictures_only(&dir.join(&name))
-        };
-        if hidden {
-            continue;
-        }
-        out.push(NoteEntry {
-            rel: rel.clone(),
-            name: display_name(&name).into_owned(),
-            is_dir: true,
-            depth,
-            modified: mtime,
-            format: None,
-            len: 0,
-        });
-        scan_dir(&dir.join(&name), &rel, depth + 1, image_folder, out);
-    }
-    for (name, mtime, format, len) in notes {
         let rel = if rel_prefix.is_empty() { name.clone() } else { format!("{rel_prefix}/{name}") };
-        let stem = display_name(format::stem(&name)).into_owned();
-        out.push(NoteEntry { rel, name: stem, is_dir: false, depth, modified: mtime, format: Some(format), len });
+        let hidden = if is_assets_of(name, &stems) {
+            files_only(&dir.join(name)).is_some()
+        } else {
+            rel == image_folder && pictures_only(&dir.join(name))
+        };
+        if !hidden {
+            children.push(Child::Dir(name.clone(), *mtime));
+        }
+    }
+    children.extend(notes.iter().map(|(name, mtime, format, len)| Child::Doc(name.clone(), *mtime, *format, *len)));
+    // Folders then documents, each by name, unless the user put this
+    // folder's items in an order: those come first, in it.
+    if order.has(rel_prefix) {
+        children.sort_by_cached_key(|c| order.rank(rel_prefix, c.name()).unwrap_or(usize::MAX));
+    }
+    for child in children {
+        match child {
+            Child::Dir(name, mtime) => {
+                let rel = if rel_prefix.is_empty() { name.clone() } else { format!("{rel_prefix}/{name}") };
+                out.push(NoteEntry {
+                    rel: rel.clone(),
+                    name: display_name(&name).into_owned(),
+                    is_dir: true,
+                    depth,
+                    modified: mtime,
+                    format: None,
+                    len: 0,
+                });
+                scan_dir(&dir.join(&name), &rel, depth + 1, image_folder, order, out);
+            }
+            Child::Doc(name, mtime, format, len) => {
+                let rel = if rel_prefix.is_empty() { name.clone() } else { format!("{rel_prefix}/{name}") };
+                let stem = display_name(format::stem(&name)).into_owned();
+                out.push(NoteEntry { rel, name: stem, is_dir: false, depth, modified: mtime, format: Some(format), len });
+            }
+        }
     }
 }
 
@@ -1054,6 +1102,55 @@ mod tests {
         fs::write(root.join("Attachments/Plan.md"), "").unwrap();
         store.scan();
         assert!(store.entries.iter().any(|e| e.rel == "Attachments"), "with notes it is a notebook");
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn the_tree_follows_a_saved_order_and_lists_the_rest_as_before() {
+        use crate::model::At;
+        let root = tmp("order");
+        for dir in ["CS", "CS/Lectures", "Math"] {
+            fs::create_dir_all(root.join(dir)).unwrap();
+        }
+        for file in ["CS/b.md", "CS/a.md", "CS/Lectures/one.md", "Math/x.md", "Top.md"] {
+            fs::write(root.join(file), "").unwrap();
+        }
+        let mut store = NoteStore::new(root.clone());
+        store.scan();
+        let rels = |s: &NoteStore| s.entries.iter().map(|e| e.rel.as_str()).collect::<Vec<_>>().join(", ");
+        assert_eq!(rels(&store), "CS, CS/Lectures, CS/Lectures/one.md, CS/a.md, CS/b.md, Math, Math/x.md, Top.md");
+        // A note above a folder, and the notebooks swapped.
+        assert!(store.order.place("CS", &["Lectures", "a.md", "b.md"], "b.md", At::Start));
+        assert!(store.order.place("", &["CS", "Math", "Top.md"], "Math", At::Start));
+        store.scan();
+        assert_eq!(rels(&store), "Math, Math/x.md, CS, CS/b.md, CS/Lectures, CS/Lectures/one.md, CS/a.md, Top.md");
+        // Something new in an ordered folder comes after what the order names.
+        fs::create_dir(root.join("CS/Archive")).unwrap();
+        fs::write(root.join("CS/0 first.md"), "").unwrap();
+        store.scan();
+        assert_eq!(
+            rels(&store),
+            "Math, Math/x.md, CS, CS/b.md, CS/Lectures, CS/Lectures/one.md, CS/a.md, CS/Archive, CS/0 first.md, Top.md"
+        );
+        // Depths are unchanged by the order.
+        assert!(store.entries.iter().all(|e| e.depth == e.rel.matches('/').count()));
+        // A renamed note keeps its place at once; a moved one leaves it.
+        store.rename("CS/b.md", "z").unwrap();
+        assert_eq!(rels(&store), "Math, Math/x.md, CS, CS/z.md, CS/Lectures, CS/Lectures/one.md, CS/a.md, CS/Archive, CS/0 first.md, Top.md");
+        store.move_to("CS/z.md", "").unwrap();
+        assert_eq!(store.order.rank("CS", "z.md"), None);
+        // A renamed folder takes its order along.
+        store.rename("CS", "Courses").unwrap();
+        assert_eq!(store.order.rank("Courses", "Lectures"), Some(0));
+        assert!(!store.order.has("CS"));
+        // Orders of folders that are gone (or never could be) are let go;
+        // a folder that is there keeps its order even when unlisted.
+        store.order.place("Gone", &["a.md"], "b.md", At::Start);
+        store.order.place("../Out", &["a.md"], "b.md", At::Start);
+        store.order.place("Courses/Lectures", &["one.md"], "two.md", At::Start);
+        store.forget_gone_orders();
+        assert!(!store.order.has("Gone") && !store.order.has("../Out"));
+        assert!(store.order.has("Courses") && store.order.has("Courses/Lectures") && store.order.has(""));
         fs::remove_dir_all(root).unwrap();
     }
 

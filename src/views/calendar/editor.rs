@@ -404,13 +404,14 @@ pub fn panel(ui: &mut egui::Ui, st: &mut AppState) {
         let draft_id = title_id.with(("draft", sel.id));
         let focused = ui.memory(|m| m.has_focus(title_id));
         let mut text = if focused { ui.data(|d| d.get_temp::<String>(draft_id)) } else { None }.unwrap_or_else(|| e.title.clone());
-        let title = ui.add(
-            egui::TextEdit::singleline(&mut text)
-                .id(title_id)
-                .font(egui::FontId::proportional(18.0))
-                .hint_text("Event title")
-                .desired_width(f32::INFINITY),
-        );
+        let out = egui::TextEdit::singleline(&mut text)
+            .id(title_id)
+            .font(egui::FontId::proportional(18.0))
+            .hint_text("Event title")
+            .desired_width(f32::INFINITY)
+            .show(ui);
+        crate::spell::field(ui, &out, &mut text);
+        let title = out.response.response;
         if !text.trim().is_empty() {
             e.title.clone_from(&text);
         }
@@ -444,7 +445,8 @@ pub fn panel(ui: &mut egui::Ui, st: &mut AppState) {
             });
         });
         row(ui, Icon::Text, "Notes", &pal, |ui| {
-            ui.add(egui::TextEdit::multiline(&mut e.notes).hint_text("Notes").desired_rows(4).desired_width(f32::INFINITY));
+            let out = egui::TextEdit::multiline(&mut e.notes).hint_text("Notes").desired_rows(4).desired_width(f32::INFINITY).show(ui);
+            crate::spell::field(ui, &out, &mut e.notes);
         });
         ui.add_space(10.0);
         ui.separator();
@@ -728,11 +730,11 @@ fn read_only_view(ui: &mut egui::Ui, st: &mut AppState, e: &Event, at: Option<Na
 
 /// A time button that opens a list in 15-minute steps (and takes typing).
 /// `from` adds each choice's length from that time ("10:15am  1h 15m").
-pub fn time_select(ui: &mut egui::Ui, salt: &str, value: &mut NaiveTime, from: Option<NaiveTime>) -> bool {
+pub fn time_select(ui: &mut egui::Ui, id_salt: &str, value: &mut NaiveTime, from: Option<NaiveTime>) -> bool {
     let mut changed = false;
-    let id = ui.make_persistent_id(salt);
+    let id = ui.make_persistent_id(id_salt);
     let opened = ui.data(|d| d.get_temp::<bool>(id.with("open")).is_some());
-    let inner = egui::ComboBox::from_id_salt(salt)
+    let inner = egui::ComboBox::from_id_salt(id_salt)
         .selected_text(widgets::friendly_time(*value))
         .width(84.0)
         .height(260.0)

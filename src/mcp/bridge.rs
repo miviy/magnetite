@@ -527,25 +527,32 @@ fn manage_on_files(storage: Storage, settings: Settings, args: &Value) -> Outcom
         .map_or_else(|_| crate::model::now(), |t| chrono::DateTime::<chrono::Local>::from(t).naive_local());
     let history = TaskHistory::new(storage.task_history_path(), &store, loaded_at);
     let image_folder = crate::notes::images::attach::clean_folder(&settings.image_folder);
-    let mut st = AppState::from_parts(storage, settings, store, EventStore::default(), history);
+    // Read as it is: an unreadable one is left for the window to set aside.
+    let (note_order, order_err) = storage.peek_note_order();
+    let mut st = AppState::from_parts(storage, settings, store, EventStore::default(), history, note_order);
     st.notes.image_folder = image_folder.unwrap_or_else(|| crate::model::DEFAULT_IMAGE_FOLDER.to_owned());
     st.notes.scan();
+    let mut said: Vec<String> = order_err.into_iter().collect();
     let mut outcome = manage::call(&mut st, args);
     // Task links to the notes, and naming records, moved with them.
     if st.store.dirty {
         st.toast_log = Some(Vec::new());
         let saved = st.save_tasks();
-        let mut said = st.toast_log.take().unwrap_or_default();
+        said.extend(st.toast_log.take().unwrap_or_default());
         if let Err(e) = saved {
             said.push(format!("The notes moved, but Magnetite couldn't save its records of them ({e}): tasks linked to them may lead to their old paths."));
         }
-        let text = match outcome.as_mut() {
-            Ok(text) | Err(text) => text,
-        };
-        for line in said {
-            text.push('\n');
-            text.push_str(&line);
-        }
+    }
+    // So did their places in the sidebar.
+    if let Err(e) = st.storage.save_note_order(&mut st.notes.order) {
+        said.push(format!("The notes moved, but Magnetite couldn't save their order in the sidebar ({e})."));
+    }
+    let text = match outcome.as_mut() {
+        Ok(text) | Err(text) => text,
+    };
+    for line in said {
+        text.push('\n');
+        text.push_str(&line);
     }
     outcome
 }
@@ -865,6 +872,47 @@ mod tests {
     }
 
     #[test]
+    fn a_move_goes_to_the_folder_spelled_that_way_whatever_the_sidebar_order() {
+        let root = tmpdir("window-case");
+        let mut st = AppState::new(Storage::new(root.clone()));
+        st.settings.mcp = access::everything();
+        st.notes.create_file("", "One", "md", "x").unwrap();
+        st.notes.create_file("", "Two", "md", "x").unwrap();
+        // Two folders whose names differ only in case, as a case-sensitive disk allows
+        // (most Mac and Windows disks hold only one of them).
+        fs::create_dir(root.join("Notes database/Work")).unwrap();
+        if fs::create_dir(root.join("Notes database/work")).is_err() {
+            fs::remove_dir_all(root).unwrap();
+            return;
+        }
+        let call = |st: &mut AppState, args: Value| run_in_app(st, "notes", &args);
+        for first in ["work", "Work"] {
+            st.notes.order.place("", &["Work", "work"], first, crate::model::At::Start);
+            st.notes.scan();
+            assert_eq!(st.notes.entries.iter().find(|e| e.is_dir).map(|e| e.rel.as_str()), Some(first));
+            call(&mut st, json!({"action": "move", "path": "One", "to": "Work/"})).unwrap();
+            assert!(root.join("Notes database/Work/One.md").is_file());
+            call(&mut st, json!({"action": "move", "path": "Work/One", "to": "work/"})).unwrap();
+            assert!(root.join("Notes database/work/One.md").is_file());
+            call(&mut st, json!({"action": "move", "path": "work/One", "to": "One"})).unwrap();
+            // Neither spelled that way: which one is meant can't be told.
+            let e = call(&mut st, json!({"action": "move", "path": "Two", "to": "WORK/"})).unwrap_err();
+            assert!(e.contains("More than one folder matches WORK"), "{e}");
+            assert!(root.join("Notes database/Two.md").is_file() && !root.join("Notes database/WORK").exists());
+        }
+        // Two folders shown alike, spelled in two Unicode forms: each spelling finds its own.
+        fs::create_dir(root.join("Notes database/Caf\u{e9}")).unwrap();
+        if fs::create_dir(root.join("Notes database/Cafe\u{301}")).is_ok() {
+            st.notes.scan();
+            call(&mut st, json!({"action": "move", "path": "One", "to": "Caf\u{e9}/"})).unwrap();
+            assert!(root.join("Notes database/Caf\u{e9}/One.md").is_file());
+            call(&mut st, json!({"action": "move", "path": "Two", "to": "Cafe\u{301}/"})).unwrap();
+            assert!(root.join("Notes database/Cafe\u{301}/Two.md").is_file());
+        }
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn a_move_goes_by_what_is_on_disk() {
         let root = tmpdir("window-disk");
         let mut st = AppState::new(Storage::new(root.clone()));
@@ -1041,9 +1089,13 @@ mod tests {
         let mut tasks: Value = serde_json::from_str(&fs::read_to_string(&tasks_file).unwrap()).unwrap();
         tasks["tasks"][0]["note"] = json!("School/Essay.md");
         fs::write(&tasks_file, tasks.to_string()).unwrap();
+        // Where it was dragged to in the sidebar.
+        let order_file = Storage::new(root.clone()).note_order_path();
+        fs::write(&order_file, r#"{"folders":{"School":["Notes.md","Essay.md","Draft.md"]}}"#).unwrap();
 
         let moved = run(&root, "notes", &json!({"action": "move", "path": "School/Essay", "to": "School/Thesis"})).unwrap();
         assert!(moved.starts_with("Moved School/Essay.md to School/Thesis.md") && moved.contains("Updated 1 link in 1 note"), "{moved}");
+        assert!(fs::read_to_string(&order_file).unwrap().contains(r#"["Notes.md","Thesis.md","Draft.md"]"#), "it keeps its place");
         assert_eq!(fs::read_to_string(root.join("Notes database/Index.md")).unwrap(), "See [[Thesis]].\n");
         assert!(fs::read_to_string(&tasks_file).unwrap().contains("\"School/Thesis.md\""), "the task's link follows");
         let links = run(&root, "notes", &json!({"action": "links", "path": "Thesis"})).unwrap();
@@ -1058,6 +1110,23 @@ mod tests {
         save_settings(&root, access::recommended());
         assert!(run(&root, "notes", &json!({"action": "move", "path": "Index", "to": "Moved"})).unwrap_err().contains("renaming and moving notes"));
         assert!(root.join("Notes database/Index.md").is_file());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn with_the_window_closed_an_unreadable_note_order_is_reported() {
+        let root = tmpdir("files-order");
+        save_settings(&root, crate::model::McpSettings { notes_move: true, ..access::recommended() });
+        run(&root, "notes", &json!({"action": "create", "path": "Essay", "text": "# Essay\n"})).unwrap();
+        let order_file = Storage::new(root.clone()).note_order_path();
+        fs::write(&order_file, "{not json").unwrap();
+        let links = run(&root, "notes", &json!({"action": "links", "path": "Essay"})).unwrap();
+        assert!(links.contains("Could not read the order of your notes"), "{links}");
+        // Left as it is for the window, even by a move.
+        run(&root, "notes", &json!({"action": "move", "path": "Essay", "to": "Thesis"})).unwrap();
+        assert_eq!(fs::read_to_string(&order_file).unwrap(), "{not json");
+        let set_aside = fs::read_dir(order_file.parent().unwrap()).unwrap().filter_map(Result::ok).any(|e| e.file_name().to_string_lossy().starts_with("note-order.json.corrupt"));
+        assert!(!set_aside);
         fs::remove_dir_all(root).unwrap();
     }
 

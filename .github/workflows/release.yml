@@ -11,6 +11,13 @@ name: Release
 on:
   push:
     tags: ['v[0-9]+.[0-9]+.[0-9]+']
+  # Exercise packaging changes on native runners without uploading or signing.
+  pull_request:
+    paths:
+      - '.github/workflows/release.yml'
+      - 'scripts/bundle-macos.sh'
+      - 'scripts/install-release-scanners.sh'
+      - 'scripts/release_privacy.py'
 
 permissions:
   contents: read
@@ -22,7 +29,7 @@ concurrency:
 jobs:
   build:
     strategy:
-      fail-fast: true
+      fail-fast: false
       matrix:
         include:
           - os: macos-15
@@ -54,11 +61,12 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Check the tag matches Cargo.toml
+      - name: Read version and check release tags
         shell: bash
         run: |
           version=$(grep -m1 '^version' Cargo.toml | cut -d '"' -f2)
-          if [ "v$version" != "$GITHUB_REF_NAME" ]; then
+          echo "VERSION=$version" >> "$GITHUB_ENV"
+          if [[ "$GITHUB_REF_TYPE" == tag && "v$version" != "$GITHUB_REF_NAME" ]]; then
             echo "::error::Tag $GITHUB_REF_NAME doesn't match version $version in Cargo.toml"
             exit 1
           fi
@@ -73,20 +81,34 @@ jobs:
         shell: bash
         run: rustup target add "$TARGET" --toolchain stable
 
+      - name: Install release inspection tools
+        shell: bash
+        run: bash scripts/install-release-scanners.sh
+
+      - name: Remap build paths embedded by Rust
+        shell: bash
+        run: |
+          # Use native paths on Windows and keep its statically linked C runtime.
+          home="$HOME"
+          flags=()
+          if [[ "$RUNNER_OS" == Windows ]]; then
+            home="$USERPROFILE"
+            flags+=("-Ctarget-feature=+crt-static")
+          fi
+          flags+=("--remap-path-prefix=$home=/build")
+          flags+=("--remap-path-prefix=$GITHUB_WORKSPACE=/src/magnetite")
+          (IFS=$'\x1f'; echo "CARGO_ENCODED_RUSTFLAGS=${flags[*]}") >> "$GITHUB_ENV"
+
       - name: Build the macOS app
         if: runner.os == 'macOS'
         run: |
           ./scripts/bundle-macos.sh "$TARGET"
           mkdir dist
-          COPYFILE_DISABLE=1 tar -czf "dist/$ASSET" -C "target/$TARGET" Magnetite.app
           echo "PROGRAM=target/$TARGET/Magnetite.app/Contents/MacOS/magnetite" >> "$GITHUB_ENV"
 
       - name: Build the program
         if: runner.os != 'macOS'
         shell: bash
-        env:
-          # Windows: build the C runtime in, so no Visual C++ package is needed.
-          RUSTFLAGS: ${{ runner.os == 'Windows' && '-C target-feature=+crt-static' || '' }}
         run: |
           cargo +stable build --release --locked --target "$TARGET"
           mkdir dist
@@ -101,20 +123,38 @@ jobs:
         shell: bash
         run: |
           answer=$("$PROGRAM" --version)
-          if [ "$answer" != "magnetite ${GITHUB_REF_NAME#v}" ]; then
-            echo "::error::$PROGRAM --version said: $answer"
+          if [ "$answer" != "magnetite $VERSION" ]; then
+            echo "::error::Unexpected version output (withheld)."
             exit 1
           fi
 
+      - name: Check release privacy before uploading
+        shell: bash
+        run: |
+          if [[ "$RUNNER_OS" == macOS ]]; then
+            python3 scripts/release_privacy.py "dist/$ASSET" --bundle "target/$TARGET/Magnetite.app"
+            mkdir "$RUNNER_TEMP/verify-bundle"
+            tar -xzf "dist/$ASSET" -C "$RUNNER_TEMP/verify-bundle"
+            codesign --verify --strict "$RUNNER_TEMP/verify-bundle/Magnetite.app"
+          elif [[ "$RUNNER_OS" == Windows ]]; then
+            python scripts/release_privacy.py "dist/$ASSET"
+          else
+            python3 scripts/release_privacy.py "dist/$ASSET"
+          fi
+
       - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
+        if: github.event_name == 'push' && github.ref_type == 'tag'
         with:
           name: ${{ matrix.asset }}
-          path: dist/${{ matrix.asset }}
+          path: |
+            dist/${{ matrix.asset }}
+            dist/${{ matrix.asset }}.sha256
           if-no-files-found: error
           retention-days: 1
 
   publish:
     needs: build
+    if: github.event_name == 'push' && github.ref_type == 'tag'
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     permissions:
@@ -127,7 +167,18 @@ jobs:
       - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7.0.0
         with:
           path: dist
+          pattern: magnetite-*
           merge-multiple: true
+
+      - name: Verify scanned files and prepare publication directory
+        run: |
+          set -euo pipefail
+          mkdir publish
+          cd dist
+          for file in magnetite-macos-arm64.tar.gz magnetite-macos-x86_64.tar.gz magnetite-windows-x86_64.exe magnetite-linux-x86_64; do
+            sha256sum "$file" | cmp -s - "$file.sha256"
+            mv "$file" ../publish/
+          done
 
       - name: Install minisign
         run: |
@@ -147,7 +198,7 @@ jobs:
           key="$RUNNER_TEMP/release.key"
           trap 'rm -f "$key"' EXIT
           (umask 077 && printf '%s\n' "$MINISIGN_SECRET_KEY" > "$key")
-          cd dist
+          cd publish
           for file in magnetite-macos-arm64.tar.gz magnetite-macos-x86_64.tar.gz magnetite-windows-x86_64.exe magnetite-linux-x86_64; do
             size=$(stat -c %s "$file")
             # The updater reads this exact comment: version, file name, size.
@@ -171,6 +222,13 @@ jobs:
             | tr -d '\r' \
             | sed -E -e 's/ by @[^ ]+ in (https:[^ ]+)$/ in \1/' -e '/^## New Contributors/,/^$/d' \
             > "$notes"
-          gh release create "$GITHUB_REF_NAME" dist/* \
+          # Avoid printing matched lines in public logs. Treat grep errors as failures.
+          status=0
+          grep -Eiq '[/\\](users|home|root)[/\\]|[[:alnum:]_.+-]@[[:alnum:].-]+\.[a-z]{2,}|BEGIN .*PRIVATE KEY|gh[pousr]_[[:alnum:]]{36}|github_pat_[[:alnum:]_]{82}' "$notes" || status=$?
+          if [ "$status" != 1 ]; then
+            echo "::error::Release notes did not pass the privacy check (content withheld)."
+            exit 1
+          fi
+          gh release create "$GITHUB_REF_NAME" publish/* \
             --repo "$GITHUB_REPOSITORY" --verify-tag \
             --title "Magnetite ${GITHUB_REF_NAME#v}" --notes-file "$notes"

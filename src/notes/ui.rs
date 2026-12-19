@@ -37,7 +37,7 @@ use eframe::egui::{
 
 use crate::customize::{LayoutItem, NoteNav};
 use crate::icons::{self, Icon};
-use crate::model::contains_ci;
+use crate::model::{contains_ci, At};
 use crate::model::ImageStorage;
 use crate::notes::editor;
 use crate::notes::images::{
@@ -49,8 +49,8 @@ use crate::notes::images::{
 use crate::notes::format::{self, Format, Kind, Lang};
 use crate::shortcuts::Action as Shortcut;
 use crate::notes::links::{
-    external_url, heading_matches, is_file_link, join_rel, link_stem, other_url_scheme, parse_link, LinkIndex,
-    LinkTarget, Names, Retitle,
+    external_url, heading_matches, is_file_link, join_rel, link_stem, name_order, other_url_scheme, parse_link,
+    LinkIndex, LinkTarget, Names, Retitle,
 };
 #[cfg(test)]
 use crate::notes::links::{percent_decode, slug};
@@ -423,6 +423,9 @@ enum Action {
     Template(Template),
     Daily,
     MoveTo(String, String),
+    /// Put the item at `.0` in folder `.1` ("" = the top level) at `.2`
+    /// among its items (drag and drop, Move up / Move down).
+    Place(String, String, At<String>),
     Reveal(String),
     CopyPath(String),
     CreateTask(String),
@@ -1222,7 +1225,7 @@ fn tree_area(ui: &mut egui::Ui, st: &mut AppState, pal: &Palette, actions: &mut 
             }
         }
         if rc.dragging {
-            drag_autoscroll(ui, off, view, content_h);
+            crate::reorder::autoscroll(ui, off, view, content_h);
         }
     });
     nui.tree_scroll = (out.state.offset.y, out.inner_rect.height());
@@ -1322,21 +1325,40 @@ fn tree_row(ui: &mut egui::Ui, e: &NoteEntry, rc: &RowCtx, rename: &mut Option<R
     let is_open = !e.is_dir && rc.open_rel == Some(e.rel.as_str());
     let is_current = e.is_dir && rc.current == Some(e.rel.as_str());
 
-    // Drag source: sections and notes (notebooks stay put).
-    if !is_notebook && resp.drag_started() {
+    // Drag source: every item, notebooks too.
+    if resp.drag_started() {
         resp.dnd_set_drag_payload(NoteDrag(e.rel.clone()));
     }
 
-    // Drop target: a folder, or a note's folder.
+    // Drop target: before or after this item (in its folder), or into a
+    // folder. While the tree is filtered, only into a folder (or a note's
+    // folder): the items between can't be seen.
     let mut drop_hover = false;
     if rc.dragging {
-        let dest: &str = if e.is_dir { &e.rel } else { parent_rel(&e.rel) };
-        if let Some(p) = resp.dnd_hover_payload::<NoteDrag>() {
-            drop_hover = can_move(rc.entries, &p.0, dest);
-        }
-        if let Some(p) = resp.dnd_release_payload::<NoteDrag>() {
-            if can_move(rc.entries, &p.0, dest) {
-                actions.push(Action::MoveTo(p.0.clone(), dest.to_string()));
+        let payload = egui::DragAndDrop::payload::<NoteDrag>(ui.ctx()).filter(|_| crate::reorder::over(ui, rect));
+        // Where it is let go: a touch that lifts keeps only this position.
+        let y = ui.ctx().pointer_interact_pos().map_or(rect.center().y, |p| p.y);
+        if let Some(drop) = payload.and_then(|p| note_drop(rc.entries, &p.0, e, rect, y, expanded, rc.filtering)) {
+            let released = ui.input(|i| i.pointer.any_released());
+            match drop {
+                NoteDrop::Into(_) => drop_hover = true,
+                NoteDrop::Place(_, ref at) => {
+                    // Into an open folder at its start: the line is at its children's indent.
+                    let (after, x) = match at {
+                        At::Before(_) => (false, indent_x),
+                        At::Start => (true, indent_x + INDENT),
+                        _ => (true, indent_x),
+                    };
+                    crate::reorder::paint(ui, crate::reorder::line(rect, after, rect.left() + x + 14.0), rc.pal.accent);
+                }
+            }
+            if released {
+                if let Some(p) = egui::DragAndDrop::take_payload::<NoteDrag>(ui.ctx()) {
+                    actions.push(match drop {
+                        NoteDrop::Into(dest) => Action::MoveTo(p.0.clone(), dest),
+                        NoteDrop::Place(dir, at) => Action::Place(p.0.clone(), dir, at),
+                    });
+                }
             }
         }
     }
@@ -1391,11 +1413,7 @@ fn row_tooltip(ui: &mut egui::Ui, e: &NoteEntry, rc: &RowCtx) {
         };
     }
     ui.label(RichText::new(rc.root.join(&e.rel).display().to_string()).small().color(rc.pal.muted));
-    let hint = if e.is_dir && e.depth == 0 {
-        "Double-click to rename. Right-click for actions."
-    } else {
-        "Drag to move. Double-click to rename. Right-click for actions."
-    };
+    let hint = "Drag to move or reorder. Double-click to rename. Right-click for actions.";
     ui.label(RichText::new(hint).small().color(rc.pal.muted));
 }
 
@@ -1426,6 +1444,23 @@ fn item_menu(ui: &mut egui::Ui, e: &NoteEntry, rc: &RowCtx, actions: &mut Vec<Ac
         ui.close();
     }
     ui.menu_button("Move to", |ui| move_menu(ui, e, entries, actions));
+    let dir = parent_rel(&e.rel);
+    let siblings: Vec<&str> = entries.iter().filter(|x| x.depth == e.depth && parent_rel(&x.rel) == dir).map(|x| x.rel.as_str()).collect();
+    for (label, step) in [("Move up", -1), ("Move down", 1)] {
+        let to = At::step(&siblings, &e.rel.as_str(), step);
+        if ui.add_enabled(to.is_some(), egui::Button::new(label)).clicked() {
+            if let Some(to) = to {
+                let to = match to {
+                    At::Before(x) => At::Before(name_in_folder(x).to_owned()),
+                    At::After(x) => At::After(name_in_folder(x).to_owned()),
+                    At::Start => At::Start,
+                    At::End => At::End,
+                };
+                actions.push(Action::Place(e.rel.clone(), dir.to_owned(), to));
+            }
+            ui.close();
+        }
+    }
     if ui.button("Reveal in file manager").clicked() {
         actions.push(Action::Reveal(e.rel.clone()));
         ui.close();
@@ -1576,6 +1611,8 @@ fn nav_item(ui: &mut egui::Ui, st: &mut AppState, item: NoteNav, pal: &Palette, 
             r.on_hover_text(st.keymap.tip(tip, Shortcut::Graph))
         }
     };
+    let response = crate::reorder::source(response, || crate::reorder::SidebarDrag::NoteNav(item));
+    crate::reorder::drop_on_note_nav(ui, st, item, response.rect);
     hide_menu(&response, st, item);
 }
 
@@ -1603,6 +1640,7 @@ fn trash_item(ui: &mut egui::Ui, st: &mut AppState, pal: &Palette, actions: &mut
     let mark = crate::widgets::NavMark::Icon(Icon::Trash, None);
     let b = crate::widgets::nav_row(ui, nui.show_trash, mark, "Trash", Some((n, muted)), 0.0, pal.accent);
     let b = b.on_hover_text("Deleted notes stay here until you empty the trash");
+    let b = crate::reorder::source(b, || crate::reorder::SidebarDrag::NoteNav(NoteNav::Trash));
     if b.clicked() {
         actions.push(Action::ToggleTrash);
     }
@@ -1624,6 +1662,7 @@ fn trash_item(ui: &mut egui::Ui, st: &mut AppState, pal: &Palette, actions: &mut
             }
         }
     }
+    crate::reorder::drop_on_note_nav(ui, st, NoteNav::Trash, b.rect);
     hide_menu(&b, st, NoteNav::Trash);
 }
 
@@ -1661,30 +1700,6 @@ fn trash_row(ui: &mut egui::Ui, name: &str, origin: &str, now: NaiveDateTime, pa
     {
         actions.push(Action::Restore(name.to_string()));
     }
-}
-
-/// While dragging an item near the top / bottom edge of the tree, scroll
-/// the tree so off-screen folders can be reached. `off`, `view` and
-/// `content_h` describe the scroll area (last frame); scrolling stops at the
-/// ends so no repaints are requested once there is nothing left to scroll.
-fn drag_autoscroll(ui: &egui::Ui, off: f32, view: f32, content_h: f32) {
-    const EDGE: f32 = 28.0;
-    let Some(p) = ui.ctx().pointer_hover_pos() else { return };
-    let clip = ui.clip_rect();
-    if !clip.contains(p) || view <= 0.0 {
-        return;
-    }
-    let speed = |dist: f32| 3.0 + 12.0 * ((EDGE - dist) / EDGE).clamp(0.0, 1.0);
-    let delta = if p.y < clip.top() + EDGE && off > 0.0 {
-        speed(p.y - clip.top()) // content moves down: reveals rows above
-    } else if p.y > clip.bottom() - EDGE && off + view < content_h - 0.5 {
-        -speed(clip.bottom() - p.y)
-    } else {
-        return;
-    };
-    ui.scroll_with_delta_animation(egui::vec2(0.0, delta), egui::style::ScrollAnimation::none());
-    // Keep scrolling while the pointer rests at the edge.
-    ui.ctx().request_repaint();
 }
 
 /// Floating label that follows the pointer while dragging a note/folder.
@@ -2510,6 +2525,7 @@ fn apply(ui: &egui::Ui, st: &mut AppState, action: Action) {
         Action::Template(t) => st.notes_ui.request_new = Some(NewItem::Template(t)),
         Action::Daily => st.notes_ui.request_new = Some(NewItem::Daily),
         Action::MoveTo(rel, dest) => move_item(st, &rel, &dest),
+        Action::Place(rel, dir, at) => place_item(st, &rel, &dir, at),
         Action::Reveal(rel) => match st.notes.abs(&rel) {
             Ok(p) => spawn_helper(st, reveal_command(&p), "the file manager"),
             Err(e) => st.toast_err(format!("Could not reveal: {e}")),
@@ -3176,6 +3192,47 @@ fn move_item(st: &mut AppState, rel: &str, dest: &str) {
     }
 }
 
+/// Put the note or folder at `rel` at `at` among the items of folder `dir`
+/// ("" = the top level): moved there first if it is elsewhere (as Move to
+/// does), then given its place, which is kept (`notes::order`). Reordering
+/// within a folder changes no file.
+fn place_item(st: &mut AppState, rel: &str, dir: &str, at: At<String>) {
+    let rel = if parent_rel(rel) == dir {
+        if !st.notes.entries.iter().any(|e| e.rel == rel) {
+            return;
+        }
+        rel.to_owned()
+    } else {
+        if !can_move(&st.notes.entries, rel, dir) {
+            return;
+        }
+        match move_into(st, rel, dir) {
+            Ok(new_rel) => new_rel,
+            Err(OpError::Failed(e)) => {
+                st.toast_err(format!("Could not move \u{201c}{}\u{201d}: {e}", display_name(rel)));
+                return;
+            }
+            Err(OpError::Unsaved) => return,
+        }
+    };
+    st.notes.forget_gone_orders();
+    let entries = &st.notes.entries;
+    let shown: Vec<&str> = entries.iter().filter(|e| parent_rel(&e.rel) == dir).map(|e| name_in_folder(&e.rel)).collect();
+    let at = match &at {
+        At::Before(x) => At::Before(x.as_str()),
+        At::After(x) => At::After(x.as_str()),
+        At::Start => At::Start,
+        At::End => At::End,
+    };
+    if st.notes.order.place(dir, &shown, name_in_folder(&rel), at) {
+        st.notes.scan();
+    }
+    if !dir.is_empty() {
+        reveal_folder(&mut st.notes_ui, dir);
+    }
+    st.notes_ui.scroll_to = Some(rel);
+}
+
 fn ask_delete(st: &mut AppState, rel: String) {
     let name = display_name(&rel).to_string();
     let (title, message) = if is_dir(&st.notes.entries, &rel) {
@@ -3483,6 +3540,47 @@ pub fn can_move(entries: &[NoteEntry], rel: &str, dest: &str) -> bool {
         .unwrap_or(0);
     let new_depth = if dest.is_empty() { 0 } else { depth_of(dest) + 1 };
     new_depth + height < MAX_DEPTH
+}
+
+/// The last part of a path: an item's name in its folder (`Intro.md`).
+fn name_in_folder(rel: &str) -> &str {
+    rel.rsplit('/').next().unwrap_or(rel)
+}
+
+/// What dropping a dragged note or folder does.
+#[derive(Clone, Debug, PartialEq)]
+enum NoteDrop {
+    /// Move it into this folder ("" = the top level), as Move to does.
+    Into(String),
+    /// Put it in this folder at this place among its items.
+    Place(String, At<String>),
+}
+
+/// The drop of the item at `src` onto row `e` (of `rect`) with the pointer
+/// at height `y`, if it can go there. A row's top half puts it before,
+/// the bottom half after; a folder's middle half puts it inside, and the
+/// bottom of an open folder at the start of its items. `filtering`: only
+/// into a folder, or a note's folder, as hidden items lie between.
+fn note_drop(entries: &[NoteEntry], src: &str, e: &NoteEntry, rect: Rect, y: f32, expanded: bool, filtering: bool) -> Option<NoteDrop> {
+    use crate::reorder::Spot;
+    if src == e.rel {
+        return None;
+    }
+    if filtering {
+        let dest = if e.is_dir { e.rel.as_str() } else { parent_rel(&e.rel) };
+        return can_move(entries, src, dest).then(|| NoteDrop::Into(dest.to_owned()));
+    }
+    let name = name_in_folder(&e.rel).to_owned();
+    let (dir, at) = match crate::reorder::spot_at(rect, y, e.is_dir) {
+        Spot::Into => return can_move(entries, src, &e.rel).then(|| NoteDrop::Into(e.rel.clone())),
+        Spot::Before => (parent_rel(&e.rel), At::Before(name)),
+        Spot::After if e.is_dir && expanded && entries.iter().any(|x| parent_rel(&x.rel) == e.rel) => (e.rel.as_str(), At::Start),
+        Spot::After => (parent_rel(&e.rel), At::After(name)),
+    };
+    // Within its own folder only its place changes; anywhere else it
+    // must be able to move there.
+    let ok = if parent_rel(src) == dir { entries.iter().any(|x| x.rel == src) } else { can_move(entries, src, dir) };
+    ok.then(|| NoteDrop::Place(dir.to_owned(), at))
 }
 
 /// Entry indices of visible tree rows: everything not inside a collapsed
@@ -3903,7 +4001,9 @@ pub fn resolve_folder_link(t: &LinkTarget, entries: &[NoteEntry], cur_rel: &str)
             return Some(e.rel.clone());
         }
     }
-    cands.iter().flatten().find_map(|c| dirs().find(|e| eq_ci(&e.rel, c)).map(|e| e.rel.clone()))
+    // Caseless, the first by name (as `Names::folder` finds it), never the
+    // first in the sidebar, which the user can reorder.
+    cands.iter().flatten().find_map(|c| dirs().filter(|e| eq_ci(&e.rel, c)).min_by(|a, b| name_order(&a.rel, &b.rel)).map(|e| e.rel.clone()))
 }
 
 /// Where a note created from a link to a missing note goes, and its name:
@@ -4417,6 +4517,18 @@ mod tests {
         assert_eq!(r("Nope", "Inbox.md"), None);
         assert_eq!(r("", "Inbox.md"), None);
         assert_eq!(r("../../..", "CS 101/Syllabus.md"), None);
+        // Two folders differing only in case (a case-sensitive disk): an exact
+        // spelling finds its own, and another spelling the first by name,
+        // whichever the sidebar lists first, as the link index does too.
+        for t in [vec![dir("work"), dir("Work")], vec![dir("Work"), dir("work")]] {
+            let names = Names::new(&t, &Default::default());
+            let r = |raw: &str| resolve_folder_link(&parse_link(raw), &t, "Inbox.md");
+            assert_eq!(r("work/").as_deref(), Some("work"));
+            assert_eq!(r("Work/").as_deref(), Some("Work"));
+            assert_eq!(r("WORK/").as_deref(), Some("Work"));
+            assert_eq!(names.folder(&parse_link("WORK/"), "Inbox.md").map(String::as_str), Some("Work"));
+            assert_eq!(new_note_target(&parse_link("WORK/New"), &t, "Inbox.md").0.as_deref(), Some("Work"));
+        }
     }
 
     #[test]
@@ -5604,6 +5716,98 @@ mod tests {
         st.open_note = None;
         st.notes.trash("Biology.md").unwrap();
         assert_eq!(st.notes.read("Review.md").unwrap(), before);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn note_drops_go_before_after_or_into() {
+        let t = tree();
+        let row = |rel: &str| t.iter().find(|e| e.rel == rel).unwrap().clone();
+        let r = Rect::from_min_size(Pos2::new(0.0, 100.0), egui::vec2(200.0, 28.0));
+        let place = |dir: &str, at: At<&str>| {
+            let at = match at {
+                At::Before(x) => At::Before(x.to_owned()),
+                At::After(x) => At::After(x.to_owned()),
+                At::Start => At::Start,
+                At::End => At::End,
+            };
+            Some(NoteDrop::Place(dir.to_owned(), at))
+        };
+        // The top half of a note: before it, in its folder (moved there).
+        assert_eq!(note_drop(&t, "CS 101/Syllabus.md", &row("CS 101/Lectures/Intro.md"), r, 105.0, false, false), place("CS 101/Lectures", At::Before("Intro.md")));
+        assert_eq!(note_drop(&t, "Inbox.md", &row("Math/Limits.md"), r, 120.0, false, false), place("Math", At::After("Limits.md")));
+        // A folder: its top quarter before it, the middle into it, the
+        // bottom after it, or first inside it while it is open.
+        assert_eq!(note_drop(&t, "Inbox.md", &row("Math"), r, 102.0, false, false), place("", At::Before("Math")));
+        assert_eq!(note_drop(&t, "Inbox.md", &row("Math"), r, 114.0, false, false), Some(NoteDrop::Into("Math".into())));
+        assert_eq!(note_drop(&t, "Inbox.md", &row("Math"), r, 126.0, false, false), place("", At::After("Math")));
+        assert_eq!(note_drop(&t, "Inbox.md", &row("Math"), r, 126.0, true, false), place("Math", At::Start));
+        // Notebooks reorder among themselves without moving.
+        assert_eq!(note_drop(&t, "Math", &row("CS 101"), r, 102.0, true, false), place("", At::Before("CS 101")));
+        // Never onto itself, into itself or among its own items.
+        assert_eq!(note_drop(&t, "CS 101", &row("CS 101"), r, 102.0, true, false), None);
+        assert_eq!(note_drop(&t, "CS 101", &row("CS 101/Syllabus.md"), r, 102.0, false, false), None);
+        assert_eq!(note_drop(&t, "CS 101", &row("CS 101/Lectures"), r, 114.0, false, false), None);
+        // Already in the folder: into it again does nothing.
+        assert_eq!(note_drop(&t, "Math/Limits.md", &row("Math"), r, 114.0, false, false), None);
+        // An item that is gone can't be placed.
+        assert_eq!(note_drop(&t, "Math/Gone.md", &row("Math/Limits.md"), r, 102.0, false, false), None);
+        // While filtering: only into the row's folder, as before.
+        assert_eq!(note_drop(&t, "Inbox.md", &row("Math/Limits.md"), r, 102.0, false, true), Some(NoteDrop::Into("Math".into())));
+        assert_eq!(note_drop(&t, "Inbox.md", &row("Math"), r, 126.0, true, true), Some(NoteDrop::Into("Math".into())));
+    }
+
+    /// Reordering changes no file, a drop in another folder moves the note
+    /// there with its text, and the order survives a rename and a restart.
+    #[test]
+    fn placing_notes_keeps_their_text_and_the_order_lasts() {
+        use crate::storage::Storage;
+        let root = std::env::temp_dir().join(format!("magnetite-notes-place-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let mut st = AppState::new(Storage::new(root.clone()));
+        st.notes.create_dir("", "CS").unwrap();
+        st.notes.create_dir("", "Art").unwrap();
+        for (dir, name) in [("CS", "Alpha"), ("CS", "Beta"), ("", "Loose")] {
+            st.notes.create_note(dir, name, Format::Markdown, &format!("text of {name}")).unwrap();
+        }
+        st.notes.scan();
+        let ctx = egui::Context::default();
+        let apply_one = |st: &mut AppState, action: Action| {
+            let mut action = Some(action);
+            let _ = ctx.run_ui(egui::RawInput::default(), |ui| {
+                if let Some(a) = action.take() {
+                    apply(ui, st, a);
+                }
+            });
+        };
+        let rels = |st: &AppState| st.notes.entries.iter().map(|e| e.rel.clone()).collect::<Vec<_>>().join(", ");
+        assert_eq!(rels(&st), "Art, CS, CS/Alpha.md, CS/Beta.md, Loose.md");
+        let stamp = |st: &AppState, rel: &str| std::fs::metadata(st.notes.abs(rel).unwrap()).unwrap().modified().unwrap();
+        let alpha_time = stamp(&st, "CS/Alpha.md");
+
+        // Within a folder: only the order.
+        apply_one(&mut st, Action::Place("CS/Beta.md".into(), "CS".into(), At::Before("Alpha.md".into())));
+        assert_eq!(rels(&st), "Art, CS, CS/Beta.md, CS/Alpha.md, Loose.md");
+        assert_eq!(stamp(&st, "CS/Alpha.md"), alpha_time);
+        // Notebooks too.
+        apply_one(&mut st, Action::Place("CS".into(), "".into(), At::Before("Art".into())));
+        assert_eq!(rels(&st), "CS, CS/Beta.md, CS/Alpha.md, Art, Loose.md");
+        // From the top level to between two notes of CS: moved, with its text.
+        apply_one(&mut st, Action::Place("Loose.md".into(), "CS".into(), At::After("Beta.md".into())));
+        assert_eq!(rels(&st), "CS, CS/Beta.md, CS/Loose.md, CS/Alpha.md, Art");
+        assert_eq!(st.notes.read("CS/Loose.md").unwrap(), "text of Loose");
+        assert!(!root.join(crate::storage::NOTES_DIR).join("Loose.md").exists());
+        // Renamed: it keeps its place.
+        let renamed = rename_item(&mut st, "CS/Beta.md", "Bravo").unwrap();
+        assert_eq!(renamed, "CS/Bravo.md");
+        st.notes.scan();
+        assert_eq!(rels(&st), "CS, CS/Bravo.md, CS/Loose.md, CS/Alpha.md, Art");
+        // Saved, and read back by the next launch.
+        assert!(st.notes.order.dirty);
+        assert!(st.save_all());
+        assert!(root.join(crate::storage::SETTINGS_DIR).join(crate::storage::NOTE_ORDER_FILE).is_file());
+        let again = AppState::new(Storage::new(root.clone()));
+        assert_eq!(rels(&again), "CS, CS/Bravo.md, CS/Loose.md, CS/Alpha.md, Art");
         std::fs::remove_dir_all(root).unwrap();
     }
 }
