@@ -25,6 +25,8 @@
 //!   .magnetite.lock     one window or assistant writes at a time
 //! ```
 
+pub(crate) mod recovery;
+
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufRead, BufReader, BufWriter, Write};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -145,7 +147,7 @@ pub(crate) fn same_file(a: &fs::Metadata, b: &fs::Metadata) -> bool {
 }
 
 /// Make the names in folder `dir` (a file just put there, say) last through
-/// a power cut. Unix only: elsewhere the file system keeps them already. A
+/// a power cut where the operating system supports directory sync. A
 /// drive that can't flush a folder says so, and has nothing more to do.
 pub fn sync_dir(dir: &Path) -> io::Result<()> {
     #[cfg(unix)]
@@ -185,6 +187,27 @@ pub fn flush_dir(dir: &Path) -> io::Result<()> {
     }
 }
 
+fn parent_dir(path: &Path) -> &Path {
+    path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."))
+}
+
+/// Sync each new directory entry, including intermediate notebooks. A file
+/// sync inside a new directory alone doesn't preserve the directory's name.
+pub(crate) fn ensure_dir(dir: &Path) -> io::Result<()> {
+    ensure_dir_with(dir, &fs::DirBuilder::new())
+}
+
+pub(crate) fn ensure_dir_with(dir: &Path, builder: &fs::DirBuilder) -> io::Result<()> {
+    if dir.as_os_str().is_empty() || dir.is_dir() { return Ok(()); }
+    let parent = parent_dir(dir);
+    if parent != dir { ensure_dir_with(parent, builder)?; }
+    match builder.create(dir) {
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists && dir.is_dir() => Ok(()),
+        result => result,
+    }?;
+    sync_dir(parent)
+}
+
 /// Write `bytes` to `path` atomically: write a sibling temp file, fsync it,
 /// then rename over the target. A crash mid-write never leaves a truncated
 /// file behind. Parent directories are created as needed.
@@ -201,23 +224,46 @@ pub fn atomic_create(path: &Path, bytes: &[u8]) -> io::Result<()> {
 /// Rename `src` to `dst`, failing with `AlreadyExists` when `dst` exists. The
 /// check and the rename are one operation where the platform supports it.
 pub fn rename_no_replace(src: &Path, dst: &Path) -> io::Result<()> {
-    // Windows moves without replacing on every local file system (exFAT and
-    // FAT too) when not told to replace.
+    rename_exclusive(src, dst)?;
+    sync_move(src, dst);
+    Ok(())
+}
+
+/// A successful move must never look like a collision or fail halfway
+/// through updating links. Flush the destination first, then the source.
+pub(crate) fn sync_move(src: &Path, dst: &Path) {
+    let _ = sync_dir(parent_dir(dst));
+    if parent_dir(src) != parent_dir(dst) {
+        let _ = sync_dir(parent_dir(src));
+    }
+}
+
+#[cfg(windows)]
+fn windows_move(src: &Path, dst: &Path, replace: bool) -> io::Result<()> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Storage::FileSystem::{MoveFileExW, MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH};
+    let wide = |p: &Path| p.as_os_str().encode_wide().chain(Some(0)).collect::<Vec<u16>>();
+    let (from, to) = (wide(src), wide(dst));
+    if from[..from.len() - 1].contains(&0) || to[..to.len() - 1].contains(&0) {
+        return Err(io::ErrorKind::InvalidInput.into());
+    }
+    let flags = MOVEFILE_WRITE_THROUGH | if replace { MOVEFILE_REPLACE_EXISTING } else { 0 };
+    // SAFETY: both arguments are valid NUL-terminated wide paths that outlive the call.
+    if unsafe { MoveFileExW(from.as_ptr(), to.as_ptr(), flags) } != 0 {
+        Ok(())
+    } else {
+        Err(io::Error::last_os_error())
+    }
+}
+
+fn rename_exclusive(src: &Path, dst: &Path) -> io::Result<()> {
     #[cfg(windows)]
     {
-        use std::os::windows::ffi::OsStrExt;
-        use windows_sys::Win32::Foundation::{ERROR_INVALID_FUNCTION, ERROR_NOT_SUPPORTED};
-        use windows_sys::Win32::Storage::FileSystem::MoveFileExW;
-        let wide = |p: &Path| p.as_os_str().encode_wide().chain(Some(0)).collect::<Vec<u16>>();
-        let (from, to) = (wide(src), wide(dst));
-        // SAFETY: both arguments are valid NUL-terminated wide paths that
-        // outlive the call.
-        if unsafe { MoveFileExW(from.as_ptr(), to.as_ptr(), 0) } != 0 {
-            return Ok(());
-        }
-        let error = io::Error::last_os_error();
+        use windows_sys::Win32::Foundation::{ERROR_FILENAME_EXCED_RANGE, ERROR_INVALID_FUNCTION, ERROR_NOT_SUPPORTED};
+        let Err(error) = windows_move(src, dst, false) else { return Ok(()) };
         // A network share that can't move this way takes the way below.
-        if !matches!(error.raw_os_error(), Some(e) if e == ERROR_INVALID_FUNCTION as i32 || e == ERROR_NOT_SUPPORTED as i32) {
+        if !matches!(error.raw_os_error(), Some(e) if e == ERROR_FILENAME_EXCED_RANGE as i32
+            || e == ERROR_INVALID_FUNCTION as i32 || e == ERROR_NOT_SUPPORTED as i32) {
             return Err(error);
         }
     }
@@ -337,10 +383,14 @@ enum Commit {
 /// permissions of the file it replaces. Its name (`.magnetite-<pid>-<n>.tmp`)
 /// is never another writer's.
 pub(crate) fn temp_file_in(dir: &Path) -> io::Result<(PathBuf, File)> {
+    new_temp(dir, "tmp")
+}
+
+fn new_temp(dir: &Path, extension: &str) -> io::Result<(PathBuf, File)> {
     static NEXT: AtomicU64 = AtomicU64::new(0);
     loop {
         let serial = NEXT.fetch_add(1, Ordering::Relaxed);
-        let tmp = dir.join(format!(".magnetite-{}-{serial}.tmp", std::process::id()));
+        let tmp = dir.join(format!(".magnetite-{}-{serial}.{extension}", std::process::id()));
         let mut options = OpenOptions::new();
         options.write(true).create_new(true);
         // Private until the data is complete; the destination's own access
@@ -357,39 +407,70 @@ pub(crate) fn temp_file_in(dir: &Path) -> io::Result<(PathBuf, File)> {
 
 /// Build the replacement beside its destination. Each writer owns a distinct
 /// temporary file, so interrupted or simultaneous writes cannot share a buffer.
-fn atomic_replace<T>(path: &Path, commit: Commit, write: impl FnOnce(&mut BufWriter<File>) -> io::Result<T>) -> io::Result<T> {
-    let parent = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
-    fs::create_dir_all(parent)?;
+fn atomic_replace(path: &Path, commit: Commit, write: impl FnOnce(&mut BufWriter<File>) -> io::Result<()>) -> io::Result<()> {
+    stage_and_publish(path, commit, write)?
+}
+
+/// The location pointer needs to distinguish a failed rename from a
+/// published change whose directory flush failed.
+pub(crate) fn publish_pointer(path: &Path, bytes: &[u8]) -> io::Result<io::Result<()>> {
+    stage_and_publish(path, Commit::Replace, |writer| writer.write_all(bytes))
+}
+
+fn stage_and_publish(path: &Path, commit: Commit, write: impl FnOnce(&mut BufWriter<File>) -> io::Result<()>) -> io::Result<io::Result<()>> {
+    let parent = parent_dir(path);
+    ensure_dir(parent)?;
     let (tmp, file) = temp_file_in(parent)?;
     let result = (|| {
         let mut writer = BufWriter::new(file);
-        let result = write(&mut writer)?;
+        write(&mut writer)?;
         writer.flush()?;
-        if let Ok(meta) = fs::metadata(path) {
-            writer.get_ref().set_permissions(meta.permissions())?;
+        if matches!(commit, Commit::Replace) {
+            match fs::symlink_metadata(path) {
+                Ok(meta) if meta.is_file() => writer.get_ref().set_permissions(meta.permissions())?,
+                Ok(_) => return Err(io::Error::other("Expected an ordinary file")),
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                Err(e) => return Err(e),
+            }
         }
         writer.get_ref().sync_all()?;
         drop(writer);
-        match commit {
-            Commit::Replace => fs::rename(&tmp, path)?,
-            // A hard link publishes the complete file only if the name is free.
-            // Volumes without hard links (exFAT, some network shares) use the
-            // exclusive rename instead, which moves the temporary file.
-            Commit::Create => match fs::hard_link(&tmp, path) {
-                Ok(()) => {
-                    // The destination is already published. Cleanup is best effort.
-                    let _ = fs::remove_file(&tmp);
-                }
-                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => return Err(e),
-                Err(_) => rename_no_replace(&tmp, path)?,
-            },
-        }
-        Ok(result)
+        publish_file(&tmp, path, commit)
     })();
     if result.is_err() {
         let _ = fs::remove_file(&tmp);
     }
     result
+}
+
+pub(crate) fn replace_file(tmp: &Path, path: &Path) -> io::Result<()> {
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::Foundation::{ERROR_FILENAME_EXCED_RANGE, ERROR_INVALID_FUNCTION, ERROR_NOT_SUPPORTED};
+        // std also handles long paths that require the extended Windows spelling.
+        match windows_move(tmp, path, true) {
+            Err(e) if matches!(e.raw_os_error(), Some(n) if n == ERROR_FILENAME_EXCED_RANGE as i32
+                || n == ERROR_INVALID_FUNCTION as i32 || n == ERROR_NOT_SUPPORTED as i32) => {}
+            result => return result,
+        }
+    }
+    fs::rename(tmp, path)
+}
+
+fn publish_file(tmp: &Path, path: &Path, commit: Commit) -> io::Result<io::Result<()>> {
+    match commit {
+        Commit::Replace => replace_file(tmp, path)?,
+        #[cfg(windows)]
+        Commit::Create => rename_exclusive(tmp, path)?,
+        // On volumes without hard links use an exclusive rename.
+        #[cfg(not(windows))]
+        Commit::Create => match fs::hard_link(tmp, path) {
+            Ok(()) => { let _ = fs::remove_file(tmp); }
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => return Err(e),
+            Err(_) => rename_exclusive(tmp, path)?,
+        },
+    }
+    Ok(sync_dir(parent_dir(path)))
 }
 
 /// Rename just the old opt-in, preserving unrelated and unknown settings.
@@ -410,14 +491,14 @@ fn upgrade_assistant_access(path: &Path, bytes: &[u8]) -> io::Result<()> {
 /// owner moves it aside. A concurrent restore keeps its contents.
 fn save_after_load(path: &Path, bytes: &[u8], unreadable: &std::cell::Cell<bool>) -> io::Result<()> {
     if !unreadable.get() {
-        return atomic_write(path, bytes);
+        return recovery::store(path, bytes, false);
     }
     let exists_error = || io::Error::new(io::ErrorKind::AlreadyExists,
         format!("Move the unreadable {} to a backup before saving.", path.display()));
     if path.try_exists()? {
         return Err(exists_error());
     }
-    atomic_replace(path, Commit::Create, |out| out.write_all(bytes)).map_err(|error| {
+    recovery::store(path, bytes, true).map_err(|error| {
         if error.kind() == io::ErrorKind::AlreadyExists { exists_error() } else { error }
     })?;
     unreadable.set(false);
@@ -484,7 +565,7 @@ impl Storage {
     pub fn ensure_dirs(&self) -> io::Result<()> {
         let mut result = Ok(());
         for dir in SUBFOLDERS {
-            if let Err(e) = fs::create_dir_all(self.root.join(dir)) {
+            if let Err(e) = ensure_dir(&self.root.join(dir)) {
                 result = result.and(Err(e));
             }
         }
@@ -542,8 +623,8 @@ impl Storage {
     fn quarantine(&self, path: &Path) -> io::Result<PathBuf> {
         let stamp = chrono::Local::now().format("%Y%m%d-%H%M%S-%f");
         let backup = path.with_extension(format!("json.corrupt-{stamp}"));
-        if backup.try_exists()? { return Err(io::Error::other("Backup already exists")); }
-        fs::rename(path, &backup)?;
+        rename_exclusive(path, &backup)?;
+        sync_dir(parent_dir(path))?;
         Ok(backup)
     }
 
@@ -779,7 +860,10 @@ impl Storage {
             match fs::symlink_metadata(&path) {
                 Ok(meta) if !meta.is_dir() => return Err(io::Error::other(format!("Archive/{kind} needs ordinary folders"))),
                 Err(e) if e.kind() == io::ErrorKind::NotFound => {
-                    if create { fs::create_dir(&path)?; }
+                    if create {
+                        fs::create_dir(&path)?;
+                        sync_dir(parent_dir(&path))?;
+                    }
                 }
                 Err(e) => return Err(e),
                 _ => {}
@@ -936,12 +1020,7 @@ pub fn record_bytes(line: &[u8]) -> &[u8] {
 
 /// Stable fingerprint of one archive record (FNV-1a over its bytes).
 pub fn record_fingerprint(record: &[u8]) -> u64 {
-    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
-    for b in record_bytes(record) {
-        h ^= *b as u64;
-        h = h.wrapping_mul(0x0100_0000_01b3);
-    }
-    h
+    recovery::fingerprint(record_bytes(record))
 }
 
 /// The title bar preference alone, read before the window exists. Unlike

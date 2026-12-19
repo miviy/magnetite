@@ -14,7 +14,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::fs::{File, OpenOptions};
-use std::io::{self, BufRead, BufReader, Write};
+use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
@@ -272,13 +272,29 @@ impl TaskHistory {
     fn append(&mut self, lines: &[u8]) -> io::Result<()> {
         self.view = None;
         let mut options = OpenOptions::new();
-        options.create(true).append(true);
+        options.create(true).read(true).append(true);
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        std::os::unix::fs::OpenOptionsExt::custom_flags(&mut options, libc::O_NOFOLLOW | libc::O_NONBLOCK);
         #[cfg(unix)]
         std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
         let mut file = options.open(&self.path)?;
+        // A crash can leave a partial final line. Keep even unknown bytes
+        // intact but never glue the next version onto that fragment.
+        let meta = file.metadata()?;
+        if !meta.is_file() { return Err(io::Error::other("Expected a task history file")); }
+        if meta.len() > 0 {
+            file.seek(SeekFrom::End(-1))?;
+            let mut last = [0];
+            file.read_exact(&mut last)?;
+            if last != *b"\n" { file.write_all(b"\n")?; }
+        }
         file.write_all(lines)?;
         // On disk before tasks.json replaces the state it describes.
-        file.sync_data()
+        file.sync_all()?;
+        if meta.len() == 0 {
+            if let Some(dir) = self.path.parent() { crate::storage::sync_dir(dir)?; }
+        }
+        Ok(())
     }
 
     /// Earlier versions of `task`, newest first.

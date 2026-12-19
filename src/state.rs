@@ -69,14 +69,14 @@ impl Section {
 
 /// An event picked in the calendar: the event and, for a repeating one, the
 /// occurrence that was clicked.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct EventRef {
     pub id: Id,
     pub at: Option<NaiveDateTime>,
 }
 
 /// What the task area is showing.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum Selection {
     Smart(Smart),
     List(Id),
@@ -89,6 +89,18 @@ impl Default for Selection {
     fn default() -> Self {
         Selection::Smart(Smart::Today)
     }
+}
+
+/// Only references into this workspace. Never reopen an outside path
+/// supplied by a copied settings file.
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+pub struct Resume {
+    selection: Selection,
+    task: Option<Id>,
+    event: Option<EventRef>,
+    day: Option<NaiveDate>,
+    note: Option<String>,
 }
 
 /// Transient notification shown in the bottom-right corner.
@@ -260,6 +272,11 @@ impl AppState {
         let mut toasts = Vec::new();
         let settings_dirty = settings_error.is_some() && matches!(storage.settings_path().try_exists(), Ok(false));
         let tasks_read = tasks_file && load_err.is_none();
+        if !tasks_read && (load_err.is_some() || storage.task_history_path().exists() || storage.plan_path().exists()) {
+            // Do not turn recovery defaults into a successful, empty load
+            // on the next restart. Persist them only after an actual edit.
+            store.dirty = false;
+        }
         for e in [load_err, events_err, plan_err, settings_error, order_err].into_iter().flatten() {
             toasts.push(Toast { text: e, kind: ToastKind::Error, created: Instant::now(), undo_task: None, undo_event: None });
         }
@@ -278,14 +295,12 @@ impl AppState {
             .and_then(|m| m.modified())
             .map_or_else(|_| model::now(), |t| chrono::DateTime::<chrono::Local>::from(t).naive_local());
         let task_history = TaskHistory::new(storage.task_history_path(), &store, loaded_at);
-        // Thin old versions and forget deleted tasks' (archived tasks keep theirs).
-        if let Err(e) = task_history.compact(&store, |visit| storage.for_each_archived(|t| visit(&t))) {
-            toasts.push(Toast { text: format!("Could not tidy the task history: {e}"), kind: ToastKind::Error, created: Instant::now(), undo_task: None, undo_event: None });
-        }
-        // Deleted and archived tasks leave the plan, but only against a task
-        // store that was read: a fresh one (tasks.json missing or unreadable)
-        // would empty it.
+        // A missing or damaged task file is no evidence that the user
+        // deleted every task. Keep both history and plan intact.
         if tasks_read {
+            if let Err(e) = task_history.compact(&store, |visit| storage.for_each_archived(|t| visit(&t))) {
+                toasts.push(Toast { text: format!("Could not tidy the task history: {e}"), kind: ToastKind::Error, created: Instant::now(), undo_task: None, undo_event: None });
+            }
             plan.prune(&store);
         }
         let mut st = Self::from_parts(storage, settings, store, events, task_history, note_order);
@@ -293,6 +308,24 @@ impl AppState {
         st.settings_dirty = settings_dirty;
         st.toasts = toasts;
         st.integrated_title_bar = integrated_title_bar;
+        if st.settings.start_section() == StartSection::Last {
+            if let Some(last) = st.settings.resume.clone() {
+                st.selection = last.selection;
+                st.selected_task = last.task;
+                st.selected_event = last.event;
+                st.cal.selected_day = last.day.filter(|day| {
+                    day.signed_duration_since(NaiveDate::MIN).num_days() > 366
+                        && NaiveDate::MAX.signed_duration_since(*day).num_days() > 366
+                });
+                st.validate_section();
+                st.validate_selection();
+                if let Some(rel) = last.note.filter(|rel| st.settings.notes_section && st.notes.notes().any(|n| n.rel == *rel)) {
+                    let section = st.section;
+                    st.open_note(&rel);
+                    st.section = section;
+                }
+            }
+        }
         st
     }
 
@@ -510,13 +543,29 @@ impl AppState {
         }
     }
 
-    /// Keep the open section in settings while "Open on launch" is "Where
-    /// I left off", so the next launch opens it.
+    /// Remember only saved objects, and only when asked to resume.
     pub fn remember_section(&mut self) {
-        if self.settings.start_section() == StartSection::Last && self.settings.last_section != self.section.id() {
-            self.section.id().clone_into(&mut self.settings.last_section);
-            self.settings_dirty = true;
+        if self.settings.start_section() != StartSection::Last {
+            // Changing the startup preference already schedules its save.
+            self.settings.resume = None;
+            return;
         }
+        let note = self.open_note.as_ref().map(|n| n.rel.as_str());
+        if self.settings.last_section == self.section.id() && self.settings.resume.as_ref().is_some_and(|r| {
+            r.selection == self.selection && r.task == self.selected_task && r.event == self.selected_event
+                && r.day == self.cal.selected_day && r.note.as_deref() == note
+        }) {
+            return;
+        }
+        self.section.id().clone_into(&mut self.settings.last_section);
+        self.settings.resume = Some(Resume {
+            selection: self.selection.clone(),
+            task: self.selected_task,
+            event: self.selected_event,
+            day: self.cal.selected_day,
+            note: note.map(str::to_owned),
+        });
+        self.settings_dirty = true;
     }
 
     /// How many sections are turned on.
@@ -794,6 +843,7 @@ impl AppState {
     pub fn save_all(&mut self) -> bool {
         // A filename change can also update a task link and its naming record.
         let mut saved = self.save_open_note();
+        self.remember_section();
         if !self.flush_outside() {
             saved = false;
         }

@@ -93,7 +93,7 @@ fn transfer(from: &NoteStore, to: &NoteStore, rel: &str) -> io::Result<()> {
         if path.try_exists()? {
             return Err(io::Error::other("The destination is occupied. Rename the conflicting file or folder and retry."));
         }
-        fs::create_dir_all(path.parent().unwrap())?;
+        crate::storage::ensure_dir(path.parent().unwrap())?;
     }
     for (i, (src, dst)) in moves.iter().enumerate() {
         if let Err(e) = rename_no_replace(src, dst) {

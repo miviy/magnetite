@@ -494,6 +494,9 @@ fn ask_window(endpoint: &Endpoint, tool: &str, args: &Value) -> Result<Outcome, 
 /// can't be read is reported and left exactly as it is (the window moves
 /// such a file aside when it opens; a call shouldn't).
 fn run_on_files(root: &Path, tool: &str, args: &Value) -> Outcome {
+    if storage::recovery::pending(root).map_err(|e| e.to_string())? {
+        return Err("Open Magnetite to finish an interrupted save before using assistants.".into());
+    }
     let storage = Storage::new(root.to_path_buf());
     let settings = read_settings(&storage)?;
     // Before any file is read for the call. tools::call checks again.

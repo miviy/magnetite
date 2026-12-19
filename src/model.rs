@@ -1004,6 +1004,9 @@ pub struct Settings {
     /// The section open when the window last changed sections, for
     /// [`StartSection::Last`] (a [`StartSection::id`] other than "last").
     pub last_section: String,
+    /// Folder-relative navigation for "Where I left off".
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub resume: Option<crate::state::Resume>,
     /// Show times as 15:30 instead of 3:30pm.
     pub clock_24h: bool,
     /// No animations: menus, panels and scrolling change at once.
@@ -1200,6 +1203,7 @@ impl Default for Settings {
             update_checked_on: None,
             startup_section: StartSection::Tasks.id().to_owned(),
             last_section: StartSection::Tasks.id().to_owned(),
+            resume: None,
             clock_24h: false,
             reduce_motion: false,
             toast_secs: 4.5,

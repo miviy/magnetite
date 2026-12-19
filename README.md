@@ -199,6 +199,14 @@ Magnetite/
   .magnetite-mcp              while Magnetite is open: how its MCP server reaches the window
 ```
 
+**To back up or transfer a workspace**, quit Magnetite, then copy the entire folder, including hidden files and folders. Choose the copy in the welcome or in **Settings > Data & storage > Move or change folder…**. The copy includes notes, stored attachments, tasks, plans, calendars, preferences, versions, trash and archives. Choose **Settings > General > Open on launch > Where I left off** to resume the open note, task list, selected task or event and calendar day. Other launch choices still open the section you picked.
+
+Notes keep their own format and line endings. Settings, tasks and calendar data are readable JSON, and each task history or archive record is one line of JSON. Images keep their original bytes. Keep backups private, especially if calendars contain subscription links. Files you explicitly linked in place, outside documents, custom font files and system dictionaries depend on the other computer having them too.
+
+**After an interruption**, open the folder normally. Magnetite saves replacements beside the original, flushes the new file and publishes it in one step. For notes and workspace JSON files, a small hidden `.magnetite-save.json` records the intended change during the save. On launch, Magnetite checks the contents of both files before finishing a complete save. If a copy is incomplete or the original has changed, Magnetite leaves the original alone and tells you where to find the `.pending` file. The matching `.pending.json` in the top-level data subfolder records the intended filename. Unrelated temporary files are never used for recovery.
+
+A save protects one file at a time. Text still waiting for autosave or only partly written may be missing after a crash. Durability also depends on the drive honoring flushes. Keep a separate backup for disk failure or accidental deletion.
+
 To move the folder or give it another name, use **Move or change folder…** in Settings > Data & storage and choose what happens to what is in it now:
 
 - **Move** copies everything to the new place, checks every file against the original, opens the copy, and only then deletes the old folder. A file that changed while it was moving keeps the old folder in place, so nothing is lost. On the same drive this is a quick rename.

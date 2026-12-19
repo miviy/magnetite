@@ -1226,3 +1226,62 @@ fn a_new_folder_opens_only_while_it_is_the_one_made() {
     assert!(!made.is_at(&to));
     fs::remove_dir_all(root).unwrap();
 }
+
+#[test]
+fn a_copied_workspace_resumes_without_the_original_folder() {
+    use crate::model::{At, StartSection};
+    use crate::state::{AppState, Section, Selection};
+    use crate::storage::Storage;
+    let base = tmp("portable");
+    let (from, to) = (base.join("Original"), base.join("Copy"));
+    init(&from).unwrap();
+    let mut app = AppState::new(Storage::new(from.clone()));
+    app.settings.startup_section = StartSection::Last.id().into();
+    app.settings.zoom = 1.25;
+    let list = app.store.add_list("Study", None);
+    let id = app.store.add_task(list, "Prepare");
+    app.selection = Selection::List(list);
+    app.select_task(id);
+    app.cal.selected_day = Some(app.today);
+    let calendar = app.events.add_calendar("Lectures", [80, 120, 130]);
+    let event = app.events.insert(crate::events::Event::new(calendar, "Review", app.now, app.now + chrono::Duration::hours(1)));
+    let note = app.notes.create_file("Study", "Lab", "TXT", "First\r\n").unwrap();
+    app.notes.create_file("Study", "Chart", "md", "![plot](Chart.assets/plot.png)\n").unwrap();
+    let image = crate::notes::images::test_png(1);
+    let assets = app.notes.root.join("Study/Chart.assets");
+    fs::create_dir(&assets).unwrap();
+    fs::write(assets.join("plot.png"), &image).unwrap();
+    app.notes.create_file("Study", "Discard", "txt", "kept in trash").unwrap();
+    app.notes.trash("Study/Discard.txt").unwrap();
+    app.notes.order.place("Study", &["Chart.md", "Lab.TXT"], "Lab.TXT", At::Start);
+    app.store.task_mut(id).unwrap().note = Some(note.clone());
+    app.plan.plan(app.store.task(id).unwrap(), app.today, None);
+    assert!(app.open_note(&note));
+    assert!(app.save_all());
+    app.notes.rewrite(&note, |_| Some("First\r\nSecond\r\n".into())).unwrap();
+    let day = app.today;
+    drop(app);
+
+    transfer::copy(&Plan { source: Source::Folder(from.clone()), to: to.clone(), mode: Mode::Copy, moving: None }, &Progress::default()).unwrap();
+    fs::rename(&from, base.join("Offline")).unwrap();
+    let mut copy = AppState::new(Storage::new(to.clone()));
+    assert_eq!(copy.section, Section::Notes);
+    assert_eq!(copy.open_note.as_ref().unwrap().text, "First\r\nSecond\r\n");
+    assert_eq!(copy.open_note.as_ref().unwrap().rel, note);
+    assert_eq!(copy.settings.zoom, 1.25);
+    assert_eq!(copy.selection, Selection::List(list));
+    assert_eq!(copy.selected_task, Some(id));
+    assert_eq!(copy.store.task(id).unwrap().note.as_ref(), Some(&note));
+    assert_eq!(copy.plan.day(day)[0].task, id);
+    assert_eq!(copy.events.event(event).unwrap().title, "Review");
+    assert_eq!(copy.cal.selected_day, Some(day));
+    assert_eq!(copy.notes.order.rank("Study", "Lab.TXT"), Some(0));
+    let versions = copy.notes.versions(&note).unwrap();
+    assert_eq!(copy.notes.read_version(&note, &versions[0]).unwrap(), b"First\r\n");
+    assert_eq!(fs::read(copy.notes.root.join("Study/Chart.assets/plot.png")).unwrap(), image);
+    assert_eq!(copy.notes.restore(&copy.notes.trash_items()[0].0).unwrap(), "Study/Discard.txt");
+    drop(copy);
+    fs::remove_file(to.join(NOTES_DIR).join(&note)).unwrap();
+    assert!(AppState::new(Storage::new(to)).open_note.is_none());
+    fs::remove_dir_all(base).unwrap();
+}
