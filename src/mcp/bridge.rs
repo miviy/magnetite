@@ -546,7 +546,8 @@ fn run_on_files(root: &Path, tool: &str, args: &Value) -> Outcome {
     let mut warning = None;
     if let Some(history) = history.as_mut().filter(|_| store.dirty) {
         if let Err(e) = history.record(&store) {
-            warning = Some(format!("(earlier versions of tasks couldn't be kept: {e})"));
+            history.flush_pending().map_err(|e| format!("Couldn't confirm task history. Tasks were not saved: {e}"))?;
+            warning = Some(format!("(task history reported a problem: {e})"));
         }
         storage.save_tasks(&mut store).map_err(|e| format!("Couldn't save tasks: {e}"))?;
     }

@@ -370,7 +370,7 @@ impl MagnetiteApp {
     fn handle_shortcuts(&mut self, ctx: &egui::Context, width: f32) {
         let st = &mut self.st;
         st.key_scopes = Active::default();
-        if st.confirm.is_some() || st.name_dialog.is_some() || st.recording_shortcut.is_some() || st.welcome.is_some() || st.folder_dialog.is_some() {
+        if !self.save_warnings.is_empty() || st.confirm.is_some() || st.name_dialog.is_some() || st.recording_shortcut.is_some() || st.welcome.is_some() || st.folder_dialog.is_some() {
             // The modal owns Enter, Escape and text editing shortcuts, and a
             // shortcut being typed in Settings gets every key press.
             return;
@@ -1669,6 +1669,7 @@ impl eframe::App for MagnetiteApp {
         self.st.sync_keymap();
         crate::spell::set_enabled(self.st.settings.spell_check);
         crate::settings_ui::capture_shortcut(&ctx, &mut self.st);
+        self.collect_save_warnings();
         self.handle_shortcuts(&ctx, ui.available_width());
         self.st.validate_section();
         self.st.validate_selection();

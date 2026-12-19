@@ -819,11 +819,14 @@ impl AppState {
     }
 
     /// Save the task store if it changed, keeping earlier versions of edited
-    /// tasks first. A history problem is reported but never blocks the save.
+    /// tasks first. An unavailable history warns. If a batch was written
+    /// but the drive cannot flush it, retry before replacing tasks.json.
     pub fn save_tasks(&mut self) -> std::io::Result<()> {
+        self.task_history.flush_pending()?;
         if self.store.dirty {
             if let Err(e) = self.task_history.record(&self.store) {
-                self.toast_err(format!("Saved, but could not keep earlier versions of tasks: {e}"));
+                self.task_history.flush_pending()?;
+                self.toast_err(format!("Task history reported a problem: {e}"));
             }
         }
         self.storage.save_tasks(&mut self.store)
