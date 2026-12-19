@@ -46,15 +46,23 @@ const MAX_MESSAGE: u64 = 32 * 1024 * 1024;
 const PICK_UP: Duration = Duration::from_secs(20);
 /// How long a caller keeps trying to reach the window or take the lock.
 const REACH: Duration = Duration::from_secs(5);
+/// Bump when an older executor could interpret an operation differently.
+/// Older endpoints and requests without this field deserialize as zero.
+const BRIDGE_VERSION: u32 = 2;
+const INCOMPATIBLE: &str = "Magnetite and its MCP server use different versions. Update Magnetite and restart both the app and the assistant. Nothing was changed.";
 
 #[derive(Serialize, Deserialize)]
 struct Endpoint {
+    #[serde(default)]
+    version: u32,
     port: u16,
     token: String,
 }
 
 #[derive(Serialize, Deserialize)]
 struct Request {
+    #[serde(default)]
+    version: u32,
     token: String,
     tool: String,
     args: Value,
@@ -127,7 +135,7 @@ pub fn listen(root: &Path, wake: impl Fn() + Send + 'static) -> io::Result<Liste
     let token = new_token();
     let path = root.join(ENDPOINT_FILE);
     let port = socket.local_addr()?.port();
-    let endpoint = Endpoint { port, token: token.clone() };
+    let endpoint = Endpoint { version: BRIDGE_VERSION, port, token: token.clone() };
     // A file left behind may be readable by others; atomic_write would copy
     // its permissions. Without one, the new file stays readable only by the user.
     match fs::remove_file(&path) {
@@ -177,6 +185,7 @@ struct Closed;
 fn serve_one(stream: TcpStream, request: Option<Request>, token: &str, tx: &mpsc::Sender<Job>, wake: &dyn Fn()) -> Result<(), Closed> {
     let mut closed = false;
     let outcome = match request {
+        Some(r) if r.version != BRIDGE_VERSION => Err(INCOMPATIBLE.into()),
         Some(r) if same(&r.token, token) => {
             let state = Arc::new(AtomicU8::new(PENDING));
             let (reply, answer) = mpsc::channel();
@@ -462,13 +471,16 @@ enum Reach {
 }
 
 fn ask_window(endpoint: &Endpoint, tool: &str, args: &Value) -> Result<Outcome, Reach> {
+    if endpoint.version != BRIDGE_VERSION {
+        return Ok(Err(INCOMPATIBLE.into()));
+    }
     let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, endpoint.port));
     let stream = TcpStream::connect_timeout(&addr, Duration::from_secs(1)).map_err(|_| Reach::NotThere)?;
     let lost = Reach::Lost;
     stream.set_write_timeout(Some(Duration::from_secs(5))).map_err(lost)?;
     // The window gets PICK_UP to start, then up to a minute to finish.
     stream.set_read_timeout(Some(PICK_UP + Duration::from_secs(70))).map_err(lost)?;
-    let request = Request { token: endpoint.token.clone(), tool: tool.to_owned(), args: args.clone() };
+    let request = Request { version: BRIDGE_VERSION, token: endpoint.token.clone(), tool: tool.to_owned(), args: args.clone() };
     let mut bytes = serde_json::to_vec(&request).map_err(|e| lost(io::Error::other(e)))?;
     bytes.push(b'\n');
     (&stream).write_all(&bytes).map_err(lost)?;
@@ -716,6 +728,51 @@ mod tests {
         assert!(fs::read_to_string(root.join(storage::TASKS_DIR).join(storage::TASKS_FILE)).unwrap().contains("From the assistant"));
         assert!(!root.join(ENDPOINT_FILE).exists(), "the endpoint goes with the window");
         drop(lock);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn old_windows_and_servers_cannot_run_calls_with_different_rules() {
+        let root = tmpdir("versions");
+        let lock = storage::lock_data_dir(&root).unwrap();
+        let listener = listen(&root, || {}).unwrap();
+        let endpoint = read_endpoint(&root).unwrap();
+        let old = json!({"port":endpoint.port,"token":endpoint.token});
+        storage::atomic_write(&root.join(ENDPOINT_FILE), &serde_json::to_vec(&old).unwrap()).unwrap();
+        let delete = json!({"action":"delete","id":1});
+        assert_eq!(run(&root, "calendar", &delete).unwrap_err(), INCOMPATIBLE);
+        assert_eq!(run(&root, "tasks", &json!({"action":"get","id":1})).unwrap_err(), INCOMPATIBLE);
+
+        // An already-running older server knows the token but sends no version.
+        let mut socket = TcpStream::connect((Ipv4Addr::LOCALHOST, endpoint.port)).unwrap();
+        writeln!(socket, "{}", json!({"token":endpoint.token,"tool":"calendar","args":delete})).unwrap();
+        let reply: Reply = serde_json::from_reader(socket).unwrap();
+        assert!(!reply.ok && reply.text == INCOMPATIBLE);
+        assert!(listener.jobs.try_recv().is_err());
+        drop(listener);
+        drop(lock);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn opening_an_enabled_folder_retires_the_legacy_servers_opt_in() {
+        let root = tmpdir("upgrade");
+        let storage = Storage::new(root.clone());
+        storage.ensure_dirs().unwrap();
+        let path = storage.settings_path();
+        let legacy = json!({"extra":42,"mcp":{"enabled":true,"calendar_delete":true,"notes_read":false}});
+        fs::write(&path, legacy.to_string()).unwrap();
+        let (settings, warning) = storage.load_settings();
+        assert!(warning.is_none());
+        assert!(settings.mcp.enabled && settings.mcp.calendar_delete && !settings.mcp.notes_read);
+        let disk: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        assert_eq!(disk["extra"], 42);
+        assert!(disk["mcp"].get("enabled").is_none());
+        assert_eq!(read_settings(&storage).unwrap().mcp, settings.mcp);
+        storage.save_settings(&settings).unwrap();
+        let disk: Value = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
+        assert!(disk["mcp"].get("enabled").is_none());
+        assert_eq!(read_settings(&storage).unwrap().mcp, settings.mcp);
         fs::remove_dir_all(root).unwrap();
     }
 
@@ -1145,6 +1202,22 @@ mod tests {
 
     fn save_settings(root: &Path, mcp: crate::model::McpSettings) {
         Storage::new(root.to_path_buf()).save_settings(&Settings { mcp, ..Settings::default() }).unwrap();
+    }
+
+    #[test]
+    fn exact_note_filenames_win_over_folders_with_other_capitalization() {
+        let root = tmpdir("exact-note");
+        save_settings(&root, access::everything());
+        let notes = root.join(storage::NOTES_DIR);
+        fs::create_dir_all(notes.join("report.md")).unwrap();
+        if !notes.join("Report.md").exists() {
+            fs::write(notes.join("Report.md"), "outside").unwrap();
+            fs::create_dir_all(notes.join("REPORT.MD")).unwrap();
+            run(&root, "notes", &json!({"action":"delete","path":"Report.md"})).unwrap();
+            assert!(!notes.join("Report.md").exists());
+            assert!(notes.join("report.md").is_dir() && notes.join("REPORT.MD").is_dir());
+        }
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

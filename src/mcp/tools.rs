@@ -9,6 +9,8 @@
 //! Everything here works on plain stores ([`Cx`]), never on the window, so the
 //! same code runs inside the app and in the stand-alone server.
 
+use std::hash::{DefaultHasher, Hash, Hasher};
+
 use chrono::{Datelike, Duration, NaiveDate, NaiveDateTime, NaiveTime};
 use serde_json::{json, Map, Value};
 
@@ -47,12 +49,13 @@ pub fn list() -> Value {
         {
             "name": "agenda",
             "title": "Agenda",
-            "description": "Plans and free time: overdue tasks, daily events and deadlines, work in progress. Follow offset for more.",
+            "description": "Plans and free time: overdue tasks, daily events and deadlines, work in progress. Read all pages with the supplied offset and view. Restart if the view changes.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "days": {"type": "integer", "minimum": 1, "maximum": 14, "description": "Days from today (default 1)"},
-                    "offset": {"type": "integer", "minimum": 0}
+                    "offset": {"type": "integer", "minimum": 0},
+                    "view": {"type": "string"}
                 },
                 "additionalProperties": false
             },
@@ -196,7 +199,7 @@ pub fn call(cx: &mut Cx, tool: &str, args: &Value) -> Outcome {
     let tasks_before = (writes && tool == "tasks").then(|| cx.store.clone());
     let events_before = (writes && tool == "calendar").then(|| cx.events.clone());
     let outcome = match tool {
-        "agenda" => Args::new(map, &["days", "offset"]).and_then(|a| agenda(cx, &a)),
+        "agenda" => Args::new(map, &["days", "offset", "view"]).and_then(|a| agenda(cx, &a)),
         "tasks" => Args::new(map, TASK_FIELDS).and_then(|a| tasks(cx, &a)),
         "notes" => Args::new(map, NOTE_FIELDS).and_then(|a| notes(cx, &a)),
         "calendar" => Args::new(map, EVENT_FIELDS).and_then(|a| calendar(cx, &a)),
@@ -390,29 +393,36 @@ fn clears(text: &str) -> bool {
 // Agenda
 // ---------------------------------------------------------------------------
 
-/// Count every scheduled row, formatting only the requested page. The
-/// date/section header stays with its rows on continuation pages.
+/// Fingerprint exactly the visible schedule, including section boundaries
+/// but excluding the ticking clock. No snapshot to keep between processes.
 struct AgendaPage {
     offset: usize,
     total: usize,
+    view: DefaultHasher,
 }
 
 impl AgendaPage {
-    fn section(&mut self, out: &mut String, heading: &str, rows: impl Iterator<Item = String>, count: usize) {
-        let start = self.total;
-        self.total += count;
-        let skip = self.offset.saturating_sub(start);
-        let take = (self.offset + MAX_ROWS).saturating_sub(start + skip);
-        if skip < count && take > 0 {
-            out.push_str(heading);
-            out.push_str(":\n");
-            for row in rows.skip(skip).take(take) {
+    fn section(&mut self, out: &mut String, heading: &str, rows: impl Iterator<Item = String>) {
+        heading.hash(&mut self.view);
+        let mut shown = false;
+        for row in rows {
+            row.hash(&mut self.view);
+            if (self.offset..self.offset + MAX_ROWS).contains(&self.total) {
+                if !shown {
+                    out.push_str(heading);
+                    out.push_str(":\n");
+                    shown = true;
+                }
                 out.push_str(&row);
                 out.push('\n');
             }
+            self.total += 1;
         }
+        self.total.hash(&mut self.view);
     }
 }
+
+pub(super) const PARTIAL_AGENDA: &str = "Partial agenda";
 
 fn agenda(cx: &mut Cx, a: &Args) -> Outcome {
     let days = a.count("days", 1, 14)?.max(1);
@@ -438,8 +448,9 @@ fn agenda(cx: &mut Cx, a: &Args) -> Outcome {
     let mut overdue: Vec<&Task> = open.iter().copied().filter(|t| t.is_overdue(cx.now)).collect();
     sort_open(&mut overdue);
     let offset = a.count("offset", 0, usize::MAX >> 1)?;
-    let mut page = AgendaPage { offset, total: 0 };
-    page.section(&mut out, "Overdue", overdue.iter().map(|t| format!("- task {}", task_line(cx, t, true))), overdue.len());
+    let mut page = AgendaPage { offset, total: 0, view: DefaultHasher::new() };
+    (today, days, see_tasks, see_events).hash(&mut page.view);
+    page.section(&mut out, "Overdue", overdue.iter().map(|t| format!("- task {}", task_line(cx, t, true))));
 
     let occurrences = if see_events { occurrences(cx.events, today, days, None) } else { Vec::new() };
     for i in 0..days {
@@ -456,21 +467,27 @@ fn agenda(cx: &mut Cx, a: &Args) -> Outcome {
         }
         let rows = events.into_iter().map(|(e, start)| format!("- event {}", event_line(cx.events, e, *start, start.date() < d)))
             .chain(due.into_iter().map(|t| format!("- task {}", task_line(cx, t, false))));
-        page.section(&mut out, &day(d), rows, count);
+        page.section(&mut out, &day(d), rows);
     }
 
     // Earlier deadlines were already covered by the overdue and daily sections.
     let mut doing: Vec<&Task> =
         open.iter().copied().filter(|t| t.status == Status::Doing && t.due.is_none_or(|d| d > last)).collect();
     sort_open(&mut doing);
-    page.section(&mut out, "In progress", doing.iter().map(|t| format!("- task {}", task_line(cx, t, true))), doing.len());
+    page.section(&mut out, "In progress", doing.iter().map(|t| format!("- task {}", task_line(cx, t, true))));
+    let undated = open.iter().filter(|t| t.due.is_none()).count();
+    undated.hash(&mut page.view);
+    let view = format!("{:016x}", page.view.finish());
+    if offset > 0 && a.str("view")? != Some(view.as_str()) {
+        return Err(format!("Agenda changed or view is missing. Restart with agenda days={days} without offset or view."));
+    }
     let next = offset + MAX_ROWS;
     if page.total > next {
-        out.push_str(&format!("(Partial agenda, rows remaining {}. Continue with agenda days={days} offset={next})\n", page.total - next));
+        let left = page.total - next;
+        out.insert_str(0, &format!("{PARTIAL_AGENDA}, rows remaining {left}. Continue with agenda days={days} offset={next} view={view}\n"));
     } else if offset > 0 && offset >= page.total {
         out.push_str("(End of agenda)\n");
     }
-    let undated = open.iter().filter(|t| t.due.is_none()).count();
     if undated > 0 {
         out.push_str(&format!("({undated} open tasks have no date: tasks list)\n"));
     }
@@ -2160,13 +2177,21 @@ mod tests {
             w.store.insert_task(t);
         }
         let first = w.ok("agenda", json!({"days":2}));
-        let rest = w.ok("agenda", json!({"days":2,"offset":MAX_ROWS}));
+        let view = first.lines().next().unwrap().split_once("view=").unwrap().1;
+        let next = json!({"days":2,"offset":MAX_ROWS,"view":view});
+        let rest = w.ok("agenda", next.clone());
         assert!(first.contains("rows remaining 1. Continue with agenda days=2 offset=200"));
         assert_eq!(first.matches("- task ").count(), MAX_ROWS);
         assert_eq!(rest.matches("- task ").count(), 1);
         assert!(rest.contains("Wed 2026-12-09:\n- task ") && !rest.contains("Partial agenda"));
         let unique: std::collections::HashSet<_> = first.lines().chain(rest.lines()).filter(|l| l.starts_with("- task ")).collect();
         assert_eq!(unique.len(), MAX_ROWS + 1);
+        assert!(w.call("agenda", json!({"days":2,"offset":MAX_ROWS})).is_err());
+        assert!(w.call("agenda", json!({"days":1,"offset":MAX_ROWS,"view":view})).is_err());
+        w.store.tasks[0].title.push('!');
+        assert!(w.call("agenda", next.clone()).unwrap_err().contains("Restart"));
+        w.store.tasks.remove(0);
+        assert!(w.call("agenda", next).unwrap_err().contains("Restart"));
     }
 
     #[test]

@@ -110,6 +110,8 @@ Check with `codex mcp get magnetite`. To pause, set `enabled = false` within the
 
 ### Changing folders or turning off access
 
+After updating Magnetite, reopen each shared folder in the updated app and restart the assistant's MCP connection. Older app and server versions can apply different permission and deletion rules. If Magnetite reports a version mismatch, make sure the client points to the updated executable.
+
 **Allow assistants** starts off, including when you start fresh in a new folder. Turning it off stops the listener for this folder, blocks new MCP sessions and refuses data requests in existing sessions. If you switch or copy folders, an existing client entry can still reach the old folder. Turn off access there before switching if you want to stop sharing it. After moving the program or changing folders, update the entry using the new setup. Removing an entry leaves your data intact.
 
 ### What assistants can do
@@ -122,7 +124,7 @@ While Magnetite is open, the assistant's changes go through the window: they sho
 
 **What an assistant may do** is up to you, in Settings > AI assistants. Each kind of data has its own switches: see, add, change and delete tasks; see, add, change and delete events; read, create and append to, replace or edit (and link), rename and move, and delete notes. An assistant can only add, change or delete where it may also see, since its answers show what is there. The recommended settings let an assistant see and add everything and change what Magnetite keeps earlier versions of (tasks and notes); deleting anything, changing events, and renaming or moving notes (which rewrites links in other notes) are off until you turn them on. A refused call changes nothing. When the window is open it shows which permission blocked the call. These switches cover Magnetite's own tools; an assistant that can also run commands or edit files on your computer isn't limited by them.
 
-For repeating events, supply `date` to change or delete one occurrence. An update without a date changes the series. Deleting the whole series requires `series=true`. For notes, use the full filename or a trailing slash for a folder if their names overlap. Text edits need a unique `find` and an explicit `replace` (empty to remove the match). Large agendas and long notes include instructions for reading the next page.
+For repeating events, supply `date` to change or delete one occurrence. An update without a date changes the series. Deleting the whole series requires `series=true`. For notes, use the full filename or a trailing slash for a folder if their names overlap. Text edits need a unique `find` and an explicit `replace` (empty to remove the match). Large agendas and long notes include instructions for reading the next page. Agenda continuations use the supplied `days`, `offset` and `view`. If the schedule changes, start again from the first page.
 
 ## Releases
 

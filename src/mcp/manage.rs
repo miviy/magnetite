@@ -68,6 +68,11 @@ pub(super) fn resolve_item(st: &AppState, path: &str) -> Result<String, String> 
     if want.is_empty() {
         return Err("path is required".into());
     }
+    // A full, exact filename is definitive even on a filesystem that
+    // also holds one or more folders differing only in case.
+    if !path.ends_with('/') && st.notes.notes().any(|e| e.rel == want) {
+        return Ok(want.to_owned());
+    }
     let lower = want.to_lowercase();
     let mut folders = st.notes.entries.iter().filter(|e| e.is_dir && e.rel.to_lowercase() == lower);
     let folder = if is_folder(st, want) {
