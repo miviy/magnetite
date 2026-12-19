@@ -366,6 +366,25 @@ fn settings_tabs_are_reachable_and_browsing_keeps_preferences_clean() {
 }
 
 #[test]
+fn calendar_actions_open_from_settings() {
+    for (row, button) in [
+        ("Subscribe by link", "Subscribe…"),
+        ("Import .ics file", "Import…"),
+        ("Export calendars", "Export…"),
+    ] {
+        let mut window = Window::new("calendar-actions", egui::vec2(1180.0, 760.0));
+        window.open_page(SettingsTab::Calendar);
+        window.scroll_to(row);
+        window.click_row(row, button);
+        assert!(!window.st.show_settings);
+        assert_eq!(window.st.section, crate::state::Section::Calendar);
+        assert_eq!(window.st.cal.subscribe.is_some(), button == "Subscribe…");
+        assert_eq!(window.st.cal.request_import, button == "Import…");
+        assert_eq!(window.st.cal.export.is_some(), button == "Export…");
+    }
+}
+
+#[test]
 fn theme_menus_keep_dark_and_light_choices_separate() {
     let mut window = Window::new("theme-menu", egui::vec2(1180.0, 760.0));
     window.open_page(SettingsTab::Appearance);
