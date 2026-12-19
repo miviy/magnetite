@@ -657,6 +657,17 @@ fn leave(ui: &egui::Ui, st: &mut AppState, editing: bool) {
             outside::keep(st, keep);
         }
     }
+    // A confirmed file name owns this transition. A simultaneous drop,
+    // sidebar click or navigation key must not hide the file we just made
+    // or take the user away from their current text if creation fails.
+    if matches!(st.notes_ui.request_new, Some(NewItem::Outside(_))) {
+        let nui = &mut st.notes_ui;
+        nui.request_home = false;
+        nui.request_note = None;
+        nui.request_open = None;
+        nui.request_graph = false;
+        nui.request_nav.clear();
+    }
     if std::mem::take(&mut st.notes_ui.request_home) {
         commit_title(st);
         if st.save_open_note() && st.leave_outside() {
@@ -4960,14 +4971,19 @@ mod tests {
         assert_eq!(st.open_note.as_ref().map(|n| n.rel.as_str()), Some("Plan.md"));
         assert_eq!(std::fs::read_to_string(&doc).unwrap(), "Saved first.");
 
-        // A new file leaves the notebook untouched and opens for editing.
+        // A simultaneous drop cannot hide the file just created, nor
+        // take the editor away when a second creation hits a collision.
         let before = names(&st.notes.root);
-        st.notes_ui.request_new = Some(NewItem::Outside(draft.clone()));
-        run(&mut st, vec![]);
-        assert!(st.open_note.is_none());
-        let open = st.outside.as_ref().unwrap();
-        assert_eq!(open.path, draft.canonicalize().unwrap());
-        assert_eq!(open.note.format(), Format::Markdown);
+        for _ in 0..2 {
+            outside::request_open(&mut st, doc.clone());
+            st.notes_ui.request_new = Some(NewItem::Outside(draft.clone()));
+            run(&mut st, vec![]);
+            assert!(st.notes_ui.request_open.is_none());
+            assert!(st.open_note.is_none());
+            let open = st.outside.as_ref().unwrap();
+            assert_eq!(open.path, draft.canonicalize().unwrap());
+            assert_eq!(open.note.format(), Format::Markdown);
+        }
         assert_eq!(std::fs::read(&draft).unwrap(), b"");
         assert_eq!(names(&st.notes.root), before);
         std::fs::remove_dir_all(base).unwrap();

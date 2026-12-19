@@ -425,8 +425,12 @@ nothing here may lose a file, and nothing may leave the folder half-moved.
 **New file…** (home page, + → New document, palette) uses the system save dialog to
 choose a path. The chooser never writes. Its answer sets `request_new` to `NewItem::Outside`.
 After pending edits and `saved_before_new`, `OutsideDoc::create` resolves the parent, refuses
-managed folders and exclusively creates the file (mode 0600 on Unix). It checks the new
-handle against the resolved path before switching editors. Only the path goes in the recent list.
+managed folders and exclusively creates the file (mode 0600 on Unix). Linux and Windows
+walk from the root using directory handles, and macOS refuses links with `O_NOFOLLOW_ANY`.
+The editor takes the file only after verifying the handle against the resolved path. If
+verification fails, leave the path alone since it may already belong to another file.
+A confirmed New file takes precedence over simultaneous navigation or drops. Only the path
+goes in the recent list.
 
 **Open file…** (home page, + menu, palette, `Shortcut::OpenFile`), a dropped document, a link in
 such a document, the recent list and Back/Forward all go through `ui::outside::open_path`. A drop,
