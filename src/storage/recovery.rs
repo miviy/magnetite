@@ -29,6 +29,20 @@ struct Save {
     staged: String,
     before: Option<u64>,
     after: u64,
+    #[serde(default)]
+    reserving: bool,
+}
+
+fn read_receipt(path: &Path) -> io::Result<Save> {
+    if !fs::symlink_metadata(path)?.is_file() { return Err(io::ErrorKind::InvalidData.into()); }
+    Ok(serde_json::from_reader(BufReader::new(File::open(path)?.take(64 * 1024)))?)
+}
+
+pub(super) fn mark_reservation(receipt: &Path) -> io::Result<()> {
+    let mut save = read_receipt(receipt)?;
+    if save.reserving { return Ok(()); }
+    save.reserving = true;
+    atomic_write(receipt, &serde_json::to_vec_pretty(&save)?)
 }
 
 // Change detection only. Include every byte, including trailing CR and LF.
@@ -174,7 +188,7 @@ impl Pending<'_> {
     }
 
     fn publish(mut self) -> io::Result<bool> {
-        let commit = self.before.map_or(Commit::Create, |before| Commit::Checked(before, &self.tmp));
+        let commit = self.before.map_or(Commit::Create(self.receipt.as_deref()), |before| Commit::Checked(before, &self.tmp));
         let confirmation = publish_file(&self.tmp, self.path, commit)?;
         self.published = true;
         let durable = confirmed(self.path, confirmation);
@@ -215,10 +229,11 @@ fn stage<'a>(dir: &Path, rel: &str, path: &'a Path, bytes: &[u8], before: Option
             staged: pending.tmp.file_name().unwrap().to_string_lossy().into_owned(),
             before,
             after: fingerprint(bytes),
+            reserving: false,
         };
         // Record the intended bytes first. An interrupted write may leave
         // a prefix, never a trusted replacement.
-        let confirmed = stage_and_publish(&receipt, Commit::Create, |out| {
+        let confirmed = stage_and_publish(&receipt, Commit::Create(None), |out| {
             serde_json::to_writer_pretty(out, &save).map_err(io::Error::other)
         }).map_err(|e| io::Error::other(format!("Could not record the pending save. Check {slot}: {e}")))?;
         pending.receipt = Some(receipt);
@@ -316,7 +331,7 @@ fn recover_one(dir: &Path, folder: &str, receipt: &Path, replay: bool) -> io::Re
         }
         _ => {}
     }
-    let save: Save = serde_json::from_reader(BufReader::new(File::open(receipt)?.take(64 * 1024)))?;
+    let save = read_receipt(receipt)?;
     let name = save.target.as_str();
     let path = match (folder, name) {
         (TASKS_DIR, TASKS_FILE | PLAN_FILE) | (CALENDAR_DIR, CALENDAR_FILE)
@@ -346,10 +361,14 @@ fn recover_one(dir: &Path, folder: &str, receipt: &Path, replay: bool) -> io::Re
         let previous = tmp.with_extension("previous");
         // On volumes without either exclusive rename or hard links, a
         // crash can leave the empty reservation at the destination. Require
-        // both complete versions and retain even this possible external edit.
+        // a complete edit plus evidence of the fallback, and retain even
+        // the possible external empty file under a separate name.
         let mut reservation = None;
-        if !published && current == Some(INITIAL) && staged == save.after && save.before.is_some()
-            && save.before != current && existing(&previous)? == save.before {
+        if !published && current == Some(INITIAL) && staged == save.after && save.before != current
+            && match save.before {
+                Some(old) => existing(&previous)? == Some(old),
+                None => save.reserving,
+            } {
             let name = set_aside(&path, parent_dir(&path), &save.staged, ".reservation")?;
             reservation = Some(name);
             current = None;
@@ -371,7 +390,7 @@ fn recover_one(dir: &Path, folder: &str, receipt: &Path, replay: bool) -> io::Re
             if fingerprint(&bytes) != staged || existing(&path)? != current {
                 return Err(io::Error::other("The files changed during recovery"));
             }
-            let commit = current.map_or(Commit::Create, |before| Commit::Checked(before, &tmp));
+            let commit = current.map_or(Commit::Create(Some(receipt)), |before| Commit::Checked(before, &tmp));
             atomic_replace(&path, commit, |out| out.write_all(&bytes))?;
             fs::remove_file(&tmp)?;
             let mut text = format!("Finished saving {folder}/{name} after an interruption.");
@@ -430,6 +449,30 @@ mod tests {
     }
 
     #[test]
+    fn a_first_save_only_recovers_over_a_recorded_reservation() {
+        let st = workspace("first-reservation");
+        let notes = st.notes_root();
+        let path = notes.join("First.md");
+        for reserved in [false, true] {
+            let save = stage_note(&notes, &path, b"draft", None).unwrap();
+            if reserved { mark_reservation(&notes.join(RECEIPT)).unwrap(); }
+            fs::write(&path, b"").unwrap();
+            let notices = recover(&st.root);
+            assert_eq!(notices.len(), 1);
+            assert_eq!(notices[0].saved, reserved);
+            if reserved {
+                assert_eq!(fs::read(&path).unwrap(), b"draft");
+                assert!(save.tmp.with_extension("pending.reservation").exists());
+            } else {
+                assert_eq!(fs::read(&path).unwrap(), b"");
+                assert_eq!(fs::read(&save.tmp).unwrap(), b"draft");
+            }
+            fs::remove_file(&path).unwrap();
+        }
+        fs::remove_dir_all(st.root).unwrap();
+    }
+
+    #[test]
     fn empty_reservation_needs_a_verified_backup_and_a_complete_edit() {
         let st = workspace("reservation");
         let notes = st.notes_root();
@@ -460,7 +503,7 @@ mod tests {
         st.save_settings(&Settings { mcp: crate::mcp::access::recommended(), ..Default::default() }).unwrap();
         assert!(st.load_settings().0.mcp.enabled);
         assert!(recover(&st.root).iter().any(|n| !n.saved));
-        let invalid = Save { target: SETTINGS_FILE.into(), staged: ".magnetite-1-1.pending".into(), before: None, after: INITIAL };
+        let invalid = Save { reserving: false, target: SETTINGS_FILE.into(), staged: ".magnetite-1-1.pending".into(), before: None, after: INITIAL };
         fs::write(dir.join(PREFERENCES), serde_json::to_vec(&invalid).unwrap()).unwrap();
         assert!(recover(&st.root).iter().any(|n| !n.saved));
         assert!(st.load_settings().0.mcp.enabled);
@@ -640,7 +683,7 @@ mod tests {
         let staged = ".magnetite-1-1.pending";
         fs::write(st.root.join(staged), b"replacement").unwrap();
         let try_save = |target: &str, staged: &str| {
-            let save = Save { target: target.into(), staged: staged.into(), before: Some(fingerprint(b"original")), after: fingerprint(b"replacement") };
+            let save = Save { reserving: false, target: target.into(), staged: staged.into(), before: Some(fingerprint(b"original")), after: fingerprint(b"replacement") };
             fs::write(dir.join(RECEIPT), serde_json::to_vec(&save).unwrap()).unwrap();
             assert!(recover(&st.root).iter().any(|notice| !notice.saved));
             assert_eq!(fs::read(&outside).unwrap(), b"original");

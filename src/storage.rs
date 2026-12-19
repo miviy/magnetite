@@ -272,7 +272,7 @@ pub fn atomic_write(path: &Path, bytes: &[u8]) -> io::Result<()> {
 /// Like [`atomic_write`], but fails with `AlreadyExists` instead of replacing
 /// a file that already exists at `path`, even one created during the write.
 pub fn atomic_create(path: &Path, bytes: &[u8]) -> io::Result<()> {
-    atomic_replace(path, Commit::Create, |writer| writer.write_all(bytes))
+    atomic_replace(path, Commit::Create(None), |writer| writer.write_all(bytes))
 }
 
 /// Rename `src` to `dst`, failing with `AlreadyExists` when `dst` exists. The
@@ -314,6 +314,10 @@ fn windows_move(src: &Path, dst: &Path, replace: bool) -> io::Result<()> {
 }
 
 fn rename_exclusive(src: &Path, dst: &Path) -> io::Result<()> {
+    rename_recording(src, dst, None)
+}
+
+fn rename_recording(src: &Path, dst: &Path, receipt: Option<&Path>) -> io::Result<()> {
     #[cfg(windows)]
     {
         use windows_sys::Win32::Foundation::{ERROR_FILENAME_EXCED_RANGE, ERROR_INVALID_FUNCTION, ERROR_NOT_SUPPORTED};
@@ -344,6 +348,11 @@ fn rename_exclusive(src: &Path, dst: &Path) -> io::Result<()> {
         if !matches!(error.raw_os_error(), Some(libc::EINVAL | libc::ENOTSUP | libc::ENOSYS)) {
             return Err(error);
         }
+    }
+    if let Some(receipt) = receipt {
+        // Only this fallback can leave an empty reservation in place of
+        // a new document. Record that possibility before claiming its name.
+        recovery::mark_reservation(receipt)?;
     }
     rename_claiming(src, dst)
 }
@@ -434,7 +443,7 @@ enum Commit<'a> {
     // Use the original staging name even when replay publishes a fresh copy.
     Checked(u64, &'a Path),
     Replace,
-    Create,
+    Create(Option<&'a Path>),
 }
 
 /// A new, empty temporary file in `dir`, which must exist, readable and
@@ -484,7 +493,7 @@ fn stage_and_publish(path: &Path, commit: Commit<'_>, write: impl FnOnce(&mut Bu
         let mut writer = BufWriter::new(file);
         write(&mut writer)?;
         writer.flush()?;
-        if !matches!(commit, Commit::Create) {
+        if !matches!(commit, Commit::Create(_)) {
             match fs::symlink_metadata(path) {
                 Ok(meta) if meta.is_file() => writer.get_ref().set_permissions(meta.permissions())?,
                 Ok(_) => return Err(io::Error::other("Expected an ordinary file")),
@@ -521,13 +530,13 @@ fn publish_file(tmp: &Path, path: &Path, commit: Commit<'_>) -> io::Result<io::R
         Commit::Checked(before, stage) => return recovery::publish_checked(tmp, path, before, stage),
         Commit::Replace => replace_file(tmp, path)?,
         #[cfg(windows)]
-        Commit::Create => rename_exclusive(tmp, path)?,
+        Commit::Create(receipt) => rename_recording(tmp, path, receipt)?,
         // On volumes without hard links use an exclusive rename.
         #[cfg(not(windows))]
-        Commit::Create => match fs::hard_link(tmp, path) {
+        Commit::Create(receipt) => match fs::hard_link(tmp, path) {
             Ok(()) => { let _ = fs::remove_file(tmp); }
             Err(e) if e.kind() == io::ErrorKind::AlreadyExists => return Err(e),
-            Err(_) => rename_exclusive(tmp, path)?,
+            Err(_) => rename_recording(tmp, path, receipt)?,
         },
     }
     Ok(sync_dir(parent_dir(path)))
@@ -1817,7 +1826,7 @@ mod tests {
         let dir = plain_dir("cleanup-failure");
         let path = dir.join("Created.md");
         let mut temporary = PathBuf::new();
-        let result = atomic_replace(&path, Commit::Create, |out| {
+        let result = atomic_replace(&path, Commit::Create(None), |out| {
             out.write_all(b"complete note")?;
             temporary = fs::read_dir(&dir)?.next().unwrap()?.path();
             deny_delete(&temporary, true)
@@ -1834,7 +1843,7 @@ mod tests {
     fn create_commit_preserves_a_destination_restored_during_the_write() {
         let dir = plain_dir("settings-commit");
         let path = dir.join(SETTINGS_FILE);
-        let error = atomic_replace(&path, Commit::Create, |out| {
+        let error = atomic_replace(&path, Commit::Create(None), |out| {
             out.write_all(b"recovered settings")?;
             fs::write(&path, b"restored original")
         }).unwrap_err();
