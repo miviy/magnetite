@@ -1669,13 +1669,13 @@ impl eframe::App for MagnetiteApp {
         crate::welcome::show(&ctx, &mut self.st);
         crate::palette::show(&ctx, &mut self.st);
         crate::reminders::show(&ctx, &mut self.st);
-        self.toasts(&ctx);
-
         self.st.remember_section();
         self.keyboard_focus_last_frame = ctx.memory(|m| m.focused().is_some());
         if let Some(d) = self.housekeeping(&ctx) {
             ctx.request_repaint_after(d);
         }
+        for message in crate::storage::take_warnings() { self.st.toast_err(message); }
+        self.toasts(&ctx);
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {

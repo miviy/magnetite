@@ -394,8 +394,9 @@ impl NoteStore {
                 return Err(e);
             }
         } else {
-            crate::storage::sync_dir(path.parent().unwrap())?;
+            crate::storage::confirm_new_dir(&path)?;
         }
+        crate::storage::retry_creation(&path)?;
         // Checked again now that it exists: never write through a link.
         let dir = self.abs(folder)?;
         if !fs::symlink_metadata(&dir)?.is_dir() {

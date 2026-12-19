@@ -291,9 +291,8 @@ impl TaskHistory {
         file.write_all(lines)?;
         // On disk before tasks.json replaces the state it describes.
         file.sync_all()?;
-        if meta.len() == 0 {
-            if let Some(dir) = self.path.parent() { crate::storage::sync_dir(dir)?; }
-        }
+        // An earlier append could have published the name but failed its flush.
+        if let Some(dir) = self.path.parent() { crate::storage::sync_dir(dir)?; }
         Ok(())
     }
 
