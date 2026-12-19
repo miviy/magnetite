@@ -115,6 +115,8 @@ After updating Magnetite, reopen each shared folder in the updated app and resta
 
 **Allow assistants** starts off, including when you start fresh in a new folder. Turning it off stops the listener for this folder, blocks new MCP sessions and refuses data requests in existing sessions. If you switch or copy folders, an existing client entry can still reach the old folder. Turn off access there before switching if you want to stop sharing it. After moving the program or changing folders, update the entry using the new setup. Removing an entry leaves your data intact.
 
+When upgrading, restart any running Magnetite MCP servers. Older servers can still use the last saved permissions after a crash. Open the workspace in the updated app to finish recovery before reconnecting assistants.
+
 ### What assistants can do
 
 The assistant gets four tools, kept small so they take little of its attention: **agenda** (overdue tasks, each day's events and due tasks, tasks in progress), **tasks**, **notes** and **calendar**. Dates can be written as `2026-12-12 17:00` or in words like `fri 5pm`, the same as the quick-add bar. Besides reading and writing notes, an assistant can rename or move a note or folder (into new folders if needed), move it to the trash, add a link to another note, and list what a note links to and what links to it. When a note moves, the links to it in other notes are updated the same way as when you move it yourself.

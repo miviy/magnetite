@@ -1421,7 +1421,8 @@ pub fn load_recent(path: &Path) -> Vec<PathBuf> {
 pub fn save_recent(path: &Path, files: &[PathBuf]) -> io::Result<()> {
     let files = files.iter().filter(|p| listable(p)).cloned().collect();
     let bytes = serde_json::to_vec_pretty(&RecentFile { files }).map_err(io::Error::other)?;
-    crate::storage::confirmed(path, crate::storage::recovery::store(path, &bytes, false)?);
+    let before = crate::storage::recovery::existing(path)?;
+    crate::storage::recovery::store(path, &bytes, before)?;
     Ok(())
 }
 

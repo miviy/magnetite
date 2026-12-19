@@ -545,7 +545,7 @@ call runs.
   `shell::lock_waiting` retries a busy lock for 3 s for that reason.
 * Window and server must agree on `BRIDGE_VERSION` before dispatch. Bump it for incompatible
   changes to permissions or tool behavior. When the app opens a shared folder, it migrates
-  `mcp.enabled` to `mcp.enabled_v2` so legacy servers see their default of no access even
+  `mcp.enabled` or `mcp.enabled_v2` to `mcp.enabled_v3` so servers that predate recovery have no access even
   after the window releases the lock. Keep old permission choices during migration.
 * Tools work on plain stores (`tools::Cx`), never on `AppState`, with one exception:
   **`manage.rs`** runs notes `move`, `delete` and `links` on an `AppState`, through the sidebar's

@@ -48,7 +48,7 @@ const PICK_UP: Duration = Duration::from_secs(20);
 const REACH: Duration = Duration::from_secs(5);
 /// Bump when an older executor could interpret an operation differently.
 /// Older endpoints and requests without this field deserialize as zero.
-const BRIDGE_VERSION: u32 = 2;
+const BRIDGE_VERSION: u32 = 3;
 const INCOMPATIBLE: &str = "Magnetite and its MCP server use different versions. Update Magnetite and restart both the app and the assistant. Nothing was changed.";
 
 #[derive(Serialize, Deserialize)]
@@ -269,6 +269,28 @@ fn read_line(reader: &mut impl BufRead) -> io::Result<Option<Vec<u8>>> {
 
 /// Run a call in the window, on the data it shows.
 pub fn run_in_app(st: &mut AppState, tool: &str, args: &Value) -> Outcome {
+    if storage::recovery::pending(&st.storage.root, tool) {
+        return Err("An interrupted save needs attention. Check the recovery message in Magnetite.".into());
+    }
+    // Only warnings from this call belong in its response. The window
+    // must still present those and all earlier warnings.
+    let earlier = storage::take_warnings();
+    let mut outcome = dispatch(st, tool, args);
+    let warnings = storage::take_warnings();
+    add_warnings(&mut outcome, &warnings);
+    for warning in earlier.into_iter().chain(warnings) { storage::warn(warning); }
+    outcome
+}
+
+fn add_warnings(outcome: &mut Outcome, warnings: &[String]) {
+    let text = match outcome { Ok(text) | Err(text) => text };
+    for warning in warnings {
+        text.push('\n');
+        text.push_str(warning);
+    }
+}
+
+fn dispatch(st: &mut AppState, tool: &str, args: &Value) -> Outcome {
     // Before anything else, saving the open note included. tools::call
     // checks again; this one also tells the user.
     if let Err(refused) = access::check(&st.settings.mcp, tool, args) {
@@ -432,11 +454,7 @@ pub fn run(root: &Path, tool: &str, args: &Value) -> Outcome {
         match storage::lock_data_dir(root) {
             Ok(lock) => {
                 let mut outcome = run_on_files(root, tool, args);
-                for warning in storage::take_warnings() {
-                    let text = match &mut outcome { Ok(text) | Err(text) => text };
-                    text.push('\n');
-                    text.push_str(&warning);
-                }
+                add_warnings(&mut outcome, &storage::take_warnings());
                 drop(lock);
                 return outcome;
             }
@@ -783,6 +801,25 @@ mod tests {
         let disk: Value = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
         assert!(disk["mcp"].get("enabled").is_none());
         assert_eq!(read_settings(&storage).unwrap().mcp, settings.mcp);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn pre_recovery_servers_lose_access_and_a_pending_save_blocks_both_routes() {
+        let root = tmpdir("recovery");
+        let storage = Storage::new(root.clone());
+        storage.ensure_dirs().unwrap();
+        let path = storage.settings_path();
+        fs::write(&path, br#"{"mcp":{"enabled_v2":true,"notes_delete":false}}"#).unwrap();
+        let mut st = AppState::new(storage);
+        let disk: Value = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
+        assert_eq!(disk["mcp"]["enabled_v3"], true);
+        assert!(disk["mcp"].get("enabled_v2").is_none());
+        assert!(st.settings.mcp.enabled && !st.settings.mcp.notes_delete);
+        fs::write(st.notes.root.join(".magnetite-save.json"), "{").unwrap();
+        let args = json!({"action":"read","path":"Journal"});
+        assert!(run_in_app(&mut st, "notes", &args).unwrap_err().contains("interrupted save"));
+        assert!(run_on_files(&root, "notes", &args).unwrap_err().contains("interrupted save"));
         fs::remove_dir_all(root).unwrap();
     }
 
