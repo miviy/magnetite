@@ -745,9 +745,11 @@ mod tests {
 
         // An already-running older server knows the token but sends no version.
         let mut socket = TcpStream::connect((Ipv4Addr::LOCALHOST, endpoint.port)).unwrap();
+        socket.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
         writeln!(socket, "{}", json!({"token":endpoint.token,"tool":"calendar","args":delete})).unwrap();
-        let reply: Reply = serde_json::from_reader(socket).unwrap();
-        assert!(!reply.ok && reply.text == INCOMPATIBLE);
+        let mut expected = serde_json::to_vec(&Reply { ok: false, text: INCOMPATIBLE.into() }).unwrap();
+        expected.push(b'\n');
+        assert_eq!(read_line(&mut BufReader::new(socket)).unwrap().unwrap(), expected);
         assert!(listener.jobs.try_recv().is_err());
         drop(listener);
         drop(lock);
