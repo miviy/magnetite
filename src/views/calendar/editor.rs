@@ -404,13 +404,14 @@ pub fn panel(ui: &mut egui::Ui, st: &mut AppState) {
         let draft_id = title_id.with(("draft", sel.id));
         let focused = ui.memory(|m| m.has_focus(title_id));
         let mut text = if focused { ui.data(|d| d.get_temp::<String>(draft_id)) } else { None }.unwrap_or_else(|| e.title.clone());
-        let title = ui.add(
-            egui::TextEdit::singleline(&mut text)
-                .id(title_id)
-                .font(egui::FontId::proportional(18.0))
-                .hint_text("Event title")
-                .desired_width(f32::INFINITY),
-        );
+        let out = egui::TextEdit::singleline(&mut text)
+            .id(title_id)
+            .font(egui::FontId::proportional(18.0))
+            .hint_text("Event title")
+            .desired_width(f32::INFINITY)
+            .show(ui);
+        crate::spell::field(ui, &out, &mut text);
+        let title = out.response.response;
         if !text.trim().is_empty() {
             e.title.clone_from(&text);
         }
@@ -444,7 +445,8 @@ pub fn panel(ui: &mut egui::Ui, st: &mut AppState) {
             });
         });
         row(ui, Icon::Text, "Notes", &pal, |ui| {
-            ui.add(egui::TextEdit::multiline(&mut e.notes).hint_text("Notes").desired_rows(4).desired_width(f32::INFINITY));
+            let out = egui::TextEdit::multiline(&mut e.notes).hint_text("Notes").desired_rows(4).desired_width(f32::INFINITY).show(ui);
+            crate::spell::field(ui, &out, &mut e.notes);
         });
         ui.add_space(10.0);
         ui.separator();

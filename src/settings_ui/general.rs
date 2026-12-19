@@ -3,8 +3,8 @@
 use eframe::egui::{self, Color32, Response, Ui};
 
 use super::controls::{
-    action_row, apply_edit, button, card, choice, group, group_title, menu, notice, order_list, row, row_note, rows_card, slider,
-    switch_row, switch_row_if, wide_row, Jump,
+    action_row, apply_edit, button, card, choice, group, group_title, menu, notice, order_list, row, row_note, row_warning, rows_card,
+    slider, switch_row, switch_row_if, wide_row, Jump,
 };
 use super::SettingsTab;
 use crate::customize::{LayoutItem, NoteNav, SidebarLayout, TaskNav};
@@ -48,6 +48,17 @@ pub(super) fn general(ui: &mut Ui, s: &mut Settings, d: &Settings) {
         });
         let help = "Turn off animations for menus, panels and scrolling.";
         switch_row(ui, "Reduce motion", Some(help), &mut s.reduce_motion, d.reduce_motion);
+        let help = "Underline misspelled words in notes, tasks and events; right-click one for \
+                    suggestions. Uses your computer's own dictionaries.";
+        switch_row(ui, "Check spelling", Some(help), &mut s.spell_check, d.spell_check);
+        if s.spell_check && crate::spell::missing() {
+            let why = if cfg!(target_os = "linux") {
+                "No spell checker found. Install Enchant (libenchant-2) and a Hunspell dictionary, then turn this off and on."
+            } else {
+                "Your computer's spell checker couldn't be started."
+            };
+            row_warning(ui, why);
+        }
     });
 }
 

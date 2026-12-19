@@ -49,6 +49,10 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y libwayland-dev libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev libxkbcommon-dev
 
+      # Not needed to build: lets the spell checker's Enchant test run.
+      - name: Install a spell checker
+        run: sudo apt-get install -y libenchant-2-2 hunspell-en-us
+
       - name: Run tests
         run: cargo +stable test --locked
 
@@ -111,6 +115,10 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y libwayland-dev libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev libxkbcommon-dev
+
+      # Not needed to build: lets the spell checker's Enchant test run.
+      - name: Install a spell checker
+        run: sudo apt-get install -y libenchant-2-2 hunspell-en-us
 
       - name: Install llvm-tools
         run: rustup component add llvm-tools-preview --toolchain stable

@@ -292,6 +292,11 @@ impl Format {
         }
     }
 
+    /// Whether its words are prose to spell check (code and data aren't).
+    pub fn spell_checked(self) -> bool {
+        !matches!(self, Format::Code(_))
+    }
+
     /// A reading view shows the document set like a page (LaTeX's is drawn
     /// by the Markdown reader from a sketch of the page).
     pub fn reading_view(self) -> bool {

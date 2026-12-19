@@ -28,6 +28,7 @@ mod reminders;
 mod settings_ui;
 mod shell;
 mod shortcuts;
+mod spell;
 mod state;
 mod storage;
 mod theme;
