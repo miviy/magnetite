@@ -8,6 +8,19 @@ use serde::{Deserialize, Serialize};
 use std::io::Read;
 
 const RECEIPT: &str = ".magnetite-save.json";
+// A stuck recent-file or sidebar save must not disable assistants or
+// prevent the owner from changing their permissions.
+const PREFERENCES: &str = ".magnetite-preferences-save.json";
+
+fn receipt_for(dir: &Path, path: &Path) -> &'static str {
+    if dir.file_name().is_some_and(|d| d == SETTINGS_DIR)
+        && matches!(path.file_name().and_then(|n| n.to_str()), Some(NOTE_ORDER_FILE | RECENT_FILES_FILE)) {
+        PREFERENCES
+    } else {
+        RECEIPT
+    }
+}
+
 const FOLDERS: [&str; 4] = [TASKS_DIR, CALENDAR_DIR, SETTINGS_DIR, NOTES_DIR];
 
 #[derive(Serialize, Deserialize)]
@@ -191,8 +204,9 @@ fn stage<'a>(dir: &Path, rel: &str, path: &'a Path, bytes: &[u8], before: Option
         return Err(io::Error::other("Expected an ordinary workspace folder"));
     }
     if parent != dir { ensure_dir(parent)?; }
-    let receipt = dir.join(RECEIPT);
-    if !linked { retry_confirmation(dir)?; }
+    let slot = receipt_for(dir, path);
+    let receipt = dir.join(slot);
+    if !linked { retry_confirmation(dir, path)?; }
     let (tmp, mut file) = new_temp(parent, "pending")?;
     let mut pending = Pending { path, tmp, receipt: None, before, published: false };
     if !linked {
@@ -206,7 +220,7 @@ fn stage<'a>(dir: &Path, rel: &str, path: &'a Path, bytes: &[u8], before: Option
         // a prefix, never a trusted replacement.
         let confirmed = stage_and_publish(&receipt, Commit::Create, |out| {
             serde_json::to_writer_pretty(out, &save).map_err(io::Error::other)
-        }).map_err(|e| io::Error::other(format!("Could not record the pending save. Check {RECEIPT}: {e}")))?;
+        }).map_err(|e| io::Error::other(format!("Could not record the pending save. Check {slot}: {e}")))?;
         pending.receipt = Some(receipt);
         confirmed?;
         if parent != dir { sync_dir(parent)?; }
@@ -246,15 +260,16 @@ pub(crate) struct Notice {
 /// of a copied workspace. A disputed copy stays beside its destination.
 pub(crate) fn recover(root: &Path) -> Vec<Notice> {
     let mut messages = Vec::new();
-    for folder in FOLDERS {
+    let slots = FOLDERS.into_iter().map(|folder| (folder, RECEIPT)).chain([(SETTINGS_DIR, PREFERENCES)]);
+    for (folder, slot) in slots {
         let dir = root.join(folder);
         if folder == NOTES_DIR && dir.is_symlink() { continue; }
-        let receipt = dir.join(RECEIPT);
+        let receipt = dir.join(slot);
         match recover_one(&dir, folder, &receipt, true) {
             Ok(Some(message)) => messages.push(message),
             Ok(None) => {}
             Err(e) => {
-                let text = format!("Could not finish a save in {folder} ({e}). Check {RECEIPT} and the pending file before saving there.");
+                let text = format!("Could not finish a save in {folder} ({e}). Check {slot} and the pending file before saving there.");
                 messages.push(Notice { saved: false, text });
             }
         }
@@ -264,13 +279,27 @@ pub(crate) fn recover(root: &Path) -> Vec<Notice> {
 
 /// A failed flush leaves a receipt but no active stage. Confirm its
 /// destination before reusing the slot. Only startup may replay bytes.
-pub(super) fn retry_confirmation(dir: &Path) -> io::Result<()> {
-    let receipt = dir.join(RECEIPT);
+pub(super) fn retry_confirmation(dir: &Path, path: &Path) -> io::Result<()> {
+    let receipt = dir.join(receipt_for(dir, path));
     let folder = dir.file_name().and_then(|s| s.to_str()).unwrap_or_default();
     if let Some(notice) = recover_one(dir, folder, &receipt, false)? {
         warn(notice.text);
     }
     Ok(())
+}
+
+/// Retain a disputed file under an unused name. Even the new name may
+/// have been left by an earlier crash, or a process ID may be reused.
+fn set_aside(path: &Path, dir: &Path, stem: &str, suffix: &str) -> io::Result<String> {
+    let mut name = format!("{stem}{suffix}");
+    for i in 1u64.. {
+        match rename_no_replace(path, &dir.join(&name)) {
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => name = format!("{stem}-{i}{suffix}"),
+            result => { result?; break; }
+        }
+    }
+    sync_dir(dir)?;
+    Ok(name)
 }
 
 fn recover_one(dir: &Path, folder: &str, receipt: &Path, replay: bool) -> io::Result<Option<Notice>> {
@@ -296,6 +325,7 @@ fn recover_one(dir: &Path, folder: &str, receipt: &Path, replay: bool) -> io::Re
             && name.split('/').all(|p| !p.is_empty() && !p.starts_with('.')) => NoteStore::new(dir.to_owned()).abs(name)?,
         _ => return Err(io::ErrorKind::InvalidData.into()),
     };
+    if receipt != dir.join(receipt_for(dir, &path)) { return Err(io::ErrorKind::InvalidData.into()); }
     let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
     if !save.staged.strip_prefix(".magnetite-").and_then(|s| s.strip_suffix(".pending"))
         .and_then(|s| s.split_once('-')).is_some_and(|(a, b)| digits(a) && digits(b)) {
@@ -304,13 +334,37 @@ fn recover_one(dir: &Path, folder: &str, receipt: &Path, replay: bool) -> io::Re
     let tmp = path.with_file_name(&save.staged);
     let mut message = None;
     if let Some(staged) = existing(&tmp)? {
-        if !replay {
+        let mut current = existing(&path)?;
+        let published = current == Some(save.after);
+        if published {
+            // The stage may be the actual revision displaced by an
+            // exchange. Confirm the destination before retiring anything.
+            sync_dir(parent_dir(&path))?;
+        } else if !replay {
             return Err(io::Error::other("An interrupted save needs recovery. Reopen the workspace."));
         }
-        let current = existing(&path)?;
+        let previous = tmp.with_extension("previous");
+        // On volumes without either exclusive rename or hard links, a
+        // crash can leave the empty reservation at the destination. Require
+        // both complete versions and retain even this possible external edit.
+        let mut reservation = None;
+        if !published && current == Some(INITIAL) && staged == save.after && save.before.is_some()
+            && save.before != current && existing(&previous)? == save.before {
+            let name = set_aside(&path, parent_dir(&path), &save.staged, ".reservation")?;
+            reservation = Some(name);
+            current = None;
+        }
         let between_names = current.is_none() && save.before.is_some()
-            && existing(&tmp.with_extension("previous"))? == save.before;
-        if staged == save.after && (current == save.before || between_names) {
+            && existing(&previous)? == save.before;
+        if published && (staged == save.after || Some(staged) == save.before) {
+            fs::remove_file(&tmp)?;
+        } else if !published && staged == save.after && (current == save.before || between_names) {
+            // With no exclusive rename, a crash after linking the
+            // original but before unlinking it leaves both names. A copy
+            // may have split that hard link into two ordinary files.
+            if current.is_some() && existing(&previous)?.is_some_and(|old| Some(old) == current || old == INITIAL) {
+                set_aside(&previous, parent_dir(&path), &save.staged, ".interrupted")?;
+            }
             // Copy verified bytes into a fresh file. A copied workspace
             // may contain hard links or permissions from another machine.
             let bytes = fs::read(&tmp)?;
@@ -320,21 +374,13 @@ fn recover_one(dir: &Path, folder: &str, receipt: &Path, replay: bool) -> io::Re
             let commit = current.map_or(Commit::Create, |before| Commit::Checked(before, &tmp));
             atomic_replace(&path, commit, |out| out.write_all(&bytes))?;
             fs::remove_file(&tmp)?;
-            message = Some(Notice { saved: true, text: format!("Finished saving {folder}/{name} after an interruption.") });
-        } else if current == Some(save.after) && (staged == save.after || Some(staged) == save.before) {
-            // Already published by exclusive creation or atomic exchange.
-            sync_dir(parent_dir(&path))?;
-            fs::remove_file(&tmp)?;
-        } else {
-            // Keep the mapping too, even after the notification expires.
-            let mut mapping = format!("{}.json", save.staged);
-            for i in 1u64.. {
-                match rename_no_replace(receipt, &dir.join(&mapping)) {
-                    Err(e) if e.kind() == io::ErrorKind::AlreadyExists => mapping = format!("{}-{i}.json", save.staged),
-                    result => { result?; break; }
-                }
+            let mut text = format!("Finished saving {folder}/{name} after an interruption.");
+            if let Some(kept) = reservation {
+                text.push_str(&format!(" Kept the intervening file beside it as {kept}."));
             }
-            sync_dir(dir)?;
+            message = Some(Notice { saved: true, text });
+        } else {
+            let mapping = set_aside(receipt, dir, &save.staged, ".json")?;
             return Ok(Some(Notice {
                 saved: false,
                 text: format!("Kept {folder}/{name} unchanged. Check the interrupted copy beside it in {} and the record in {folder}/{mapping}.", save.staged),
@@ -380,6 +426,83 @@ mod tests {
         let displaced = if save.tmp.exists() { save.tmp.clone() } else { save.tmp.with_extension("previous") };
         assert_eq!(fs::read(&displaced).unwrap(), b"late edit");
         assert!(take_warnings().iter().any(|w| w.contains(&displaced.display().to_string())));
+        fs::remove_dir_all(st.root).unwrap();
+    }
+
+    #[test]
+    fn empty_reservation_needs_a_verified_backup_and_a_complete_edit() {
+        let st = workspace("reservation");
+        let notes = st.notes_root();
+        let path = notes.join("Draft.md");
+        fs::write(&path, "first").unwrap();
+        let save = stage_note(&notes, &path, b"second", Some(b"first")).unwrap();
+        let previous = save.tmp.with_extension("previous");
+        fs::rename(&path, &previous).unwrap();
+        fs::write(&path, "").unwrap();
+        assert!(recover(&st.root).iter().any(|n| n.saved && n.text.contains("reservation")));
+        assert_eq!(fs::read(&path).unwrap(), b"second");
+        assert_eq!(fs::read(previous).unwrap(), b"first");
+        assert!(save.tmp.with_extension("pending.reservation").exists());
+        drop(save);
+        let _save = stage_note(&notes, &path, b"third", Some(b"second")).unwrap();
+        fs::write(&path, "").unwrap();
+        assert!(recover(&st.root).iter().any(|n| !n.saved));
+        assert_eq!(fs::read(&path).unwrap(), b"");
+        fs::remove_dir_all(st.root).unwrap();
+    }
+
+    #[test]
+    fn broken_preference_receipt_is_independent_of_access_settings() {
+        let st = workspace("preferences");
+        let dir = st.root.join(SETTINGS_DIR);
+        fs::write(dir.join(PREFERENCES), "{").unwrap();
+        assert!(!pending(&st.root, "calendar"));
+        st.save_settings(&Settings { mcp: crate::mcp::access::recommended(), ..Default::default() }).unwrap();
+        assert!(st.load_settings().0.mcp.enabled);
+        assert!(recover(&st.root).iter().any(|n| !n.saved));
+        let invalid = Save { target: SETTINGS_FILE.into(), staged: ".magnetite-1-1.pending".into(), before: None, after: INITIAL };
+        fs::write(dir.join(PREFERENCES), serde_json::to_vec(&invalid).unwrap()).unwrap();
+        assert!(recover(&st.root).iter().any(|n| !n.saved));
+        assert!(st.load_settings().0.mcp.enabled);
+        fs::remove_dir_all(st.root).unwrap();
+    }
+
+    #[test]
+    fn replay_can_reuse_the_backup_name_after_an_interrupted_hard_link() {
+        let st = workspace("linked-backup");
+        let notes = st.notes_root();
+        let path = notes.join("Draft.md");
+        fs::write(&path, "first").unwrap();
+        let save = stage_note(&notes, &path, b"second", Some(b"first")).unwrap();
+        let previous = save.tmp.with_extension("previous");
+        fs::hard_link(&path, &previous).unwrap();
+        STOP_BETWEEN_NAMES.set(true);
+        assert!(recover(&st.root).iter().any(|n| !n.saved));
+        assert!(!path.exists());
+        assert_eq!(fs::read(&previous).unwrap(), b"first");
+        assert!(recover(&st.root).iter().any(|n| n.saved));
+        assert_eq!(fs::read(&path).unwrap(), b"second");
+        assert!(recover(&st.root).is_empty());
+        fs::remove_dir_all(st.root).unwrap();
+    }
+
+    #[test]
+    fn confirmation_alone_keeps_the_displaced_edit_and_mapping() {
+        let st = workspace("late-confirmation");
+        let notes = st.notes_root();
+        let path = notes.join("One.md");
+        fs::write(&path, "old").unwrap();
+        let save = stage_note(&notes, &path, b"mine", Some(b"old")).unwrap();
+        assert!(retry_confirmation(&notes, &path).is_err());
+        assert_eq!(fs::read(&path).unwrap(), b"old");
+        fs::write(&save.tmp, "late edit").unwrap();
+        fs::write(&path, "mine").unwrap();
+        retry_confirmation(&notes, &path).unwrap();
+        assert!(!blocked(&st.root, NOTES_DIR));
+        assert_eq!(fs::read(&save.tmp).unwrap(), b"late edit");
+        assert!(save.tmp.with_extension("pending.json").exists());
+        assert_eq!(fs::read(&path).unwrap(), b"mine");
+        assert_eq!(take_warnings().len(), 1);
         fs::remove_dir_all(st.root).unwrap();
     }
 

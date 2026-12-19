@@ -180,6 +180,11 @@ struct Saved {
 }
 
 pub struct TaskHistory {
+    // After write_all, retry only the flush on this same file. Reopening
+    // by path could confirm an unrelated file that replaced it.
+    pending: Option<File>,
+    #[cfg(test)]
+    fail_flush: bool,
     path: PathBuf,
     /// When the loaded tasks were last saved: the time of their content.
     loaded_at: NaiveDateTime,
@@ -196,7 +201,12 @@ impl TaskHistory {
     /// `loaded_at`: when the store's file was last written.
     pub fn new(path: PathBuf, store: &TaskStore, loaded_at: NaiveDateTime) -> Self {
         let saved = store.tasks.iter().map(|t| (t.id, Saved { task: t.clone(), since: None })).collect();
-        Self { path, loaded_at, saved, checkpoints: HashMap::new(), view: None }
+        Self {
+            pending: None,
+            #[cfg(test)]
+            fail_flush: false,
+            path, loaded_at, saved, checkpoints: HashMap::new(), view: None,
+        }
     }
 
     /// Read `task`'s versions for display, unless they are already loaded.
@@ -218,9 +228,10 @@ impl TaskHistory {
     }
 
     /// Before saving the store: keep the replaced state of every task whose
-    /// content changed at a meaningful moment. On failure nothing is marked
-    /// as recorded, so the next save tries again.
+    /// content changed at a meaningful moment. Retry incomplete writes,
+    /// but never append a complete batch twice if only the flush failed.
     pub fn record(&mut self, store: &TaskStore) -> io::Result<()> {
+        self.flush_pending()?;
         let (instant, now) = (Instant::now(), crate::model::now());
         let mut lines = Vec::new();
         let mut kept = Vec::new();
@@ -266,7 +277,7 @@ impl TaskHistory {
             }
         }
         self.saved.retain(|id, _| present.contains(id));
-        Ok(())
+        self.flush_pending()
     }
 
     fn append(&mut self, lines: &[u8]) -> io::Result<()> {
@@ -289,8 +300,16 @@ impl TaskHistory {
             if last != *b"\n" { file.write_all(b"\n")?; }
         }
         file.write_all(lines)?;
-        // On disk before tasks.json replaces the state it describes.
+        self.pending = Some(file);
+        Ok(())
+    }
+
+    pub(crate) fn flush_pending(&mut self) -> io::Result<()> {
+        let Some(file) = &self.pending else { return Ok(()) };
+        #[cfg(test)]
+        if self.fail_flush { return Err(io::Error::other("simulated history flush failure")); }
         file.sync_all()?;
+        self.pending = None;
         // An earlier append could have published the name but failed its flush.
         if let Some(dir) = self.path.parent() {
             // The rows are complete. Advance the baseline even if only
@@ -325,6 +344,7 @@ impl TaskHistory {
     /// Restore the content of `version` to the task, first keeping the
     /// current state as a version so the restore can be undone.
     pub fn restore(&mut self, store: &mut TaskStore, id: Id, version: &Task) -> io::Result<()> {
+        self.flush_pending()?;
         let Some(current) = store.task(id).cloned() else {
             return Err(io::Error::new(io::ErrorKind::NotFound, "The task no longer exists"));
         };
@@ -338,6 +358,7 @@ impl TaskHistory {
             let mut line = serde_json::to_vec(&Record { at, task: current.clone() })?;
             line.push(b'\n');
             self.append(&line)?;
+            self.flush_pending()?;
         }
         let mut restored = current;
         apply_content(&mut restored, version, store);
@@ -353,6 +374,7 @@ impl TaskHistory {
 
     /// Delete every earlier version of `task`. Returns how many were removed.
     pub fn clear(&mut self, task: &Task) -> io::Result<usize> {
+        self.flush_pending()?;
         let key = Key::of(task);
         let mut removed = 0;
         self.view = None;
@@ -477,6 +499,26 @@ mod tests {
 
     fn day(d: u32) -> NaiveDate {
         NaiveDate::from_ymd_opt(2026, 12, d).unwrap()
+    }
+
+    #[test]
+    fn retrying_a_file_flush_never_appends_the_same_batch_twice() {
+        let dir = tmp("flush");
+        let mut store = TaskStore::with_defaults();
+        let id = store.add_task(store.inbox_id(), "Original");
+        let mut history = TaskHistory::new(dir.join(FILE), &store, crate::model::now());
+        store.task_mut(id).unwrap().title = "Updated".into();
+        history.fail_flush = true;
+        assert!(history.record(&store).is_err());
+        assert!(history.record(&store).is_err());
+        assert!(history.pending.is_some());
+        history.fail_flush = false;
+        history.record(&store).unwrap();
+        assert!(history.pending.is_none());
+        let versions = history.versions(store.task(id).unwrap()).unwrap();
+        assert_eq!(versions.len(), 1);
+        assert_eq!(versions[0].task.title, "Original");
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

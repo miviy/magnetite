@@ -286,9 +286,12 @@ pub fn rename_no_replace(src: &Path, dst: &Path) -> io::Result<()> {
 /// A successful move must never look like a collision or fail halfway
 /// through updating links. Flush the destination first, then the source.
 pub(crate) fn sync_move(src: &Path, dst: &Path) {
-    let _ = sync_dir(parent_dir(dst));
-    if parent_dir(src) != parent_dir(dst) {
-        let _ = sync_dir(parent_dir(src));
+    let destination = parent_dir(dst);
+    let source = parent_dir(src);
+    for dir in std::iter::once(destination).chain((source != destination).then_some(source)) {
+        if let Err(e) = sync_dir(dir).or_else(|_| sync_dir(dir)) {
+            warn(format!("Moved {} to {}, but the drive couldn't confirm the change in {} ({e}).", src.display(), dst.display(), dir.display()));
+        }
     }
 }
 
@@ -566,7 +569,7 @@ fn save_after_load(path: &Path, bytes: &[u8], guard: &LoadGuard) -> io::Result<(
         match recovery::existing(path)? {
             Some(current) if current != previous => return Err(exists_error()),
             Some(_) => {
-                recovery::retry_confirmation(parent_dir(path))?;
+                recovery::retry_confirmation(parent_dir(path), path)?;
                 if previous == recovery::fingerprint(bytes) {
                     sync_dir(parent_dir(path))?;
                     guard.set(false);
@@ -601,6 +604,7 @@ pub struct Storage {
     // A failed load must never turn into an autosave over the only copy.
     task_file_unreadable: LoadGuard,
     settings_file_unreadable: LoadGuard,
+    legacy_grants: std::cell::Cell<bool>,
     calendar_file_unreadable: LoadGuard,
     plan_file_unreadable: LoadGuard,
     note_order_unreadable: LoadGuard,
@@ -612,6 +616,7 @@ impl Storage {
             root,
             task_file_unreadable: LoadGuard::default(),
             settings_file_unreadable: LoadGuard::default(),
+            legacy_grants: false.into(),
             calendar_file_unreadable: LoadGuard::default(),
             plan_file_unreadable: LoadGuard::default(),
             note_order_unreadable: LoadGuard::default(),
@@ -866,6 +871,7 @@ impl Storage {
 
     pub fn load_settings(&self) -> (Settings, Option<String>) {
         let path = self.settings_path();
+        self.legacy_grants.set(false);
         if recovery::blocked(&self.root, SETTINGS_DIR) {
             // Never apply stale assistant permissions or archive policy.
             self.settings_file_unreadable.set(true);
@@ -882,6 +888,7 @@ impl Storage {
                     // can take the folder lock again. Retire its opt-in first.
                     let warning = if settings.mcp.enabled {
                         upgrade_assistant_access(&path, &bytes).err().map(|e| {
+                            self.legacy_grants.set(true);
                             format!("Could not update assistant settings ({e}). Quit older assistants before closing Magnetite.")
                         })
                     } else {
@@ -944,8 +951,20 @@ impl Storage {
     }
 
     pub fn save_settings(&self, s: &Settings) -> io::Result<()> {
+        let path = self.settings_path();
+        if self.legacy_grants.get() {
+            // An older server ignores pending saves. Retire its opt-in
+            // before even staging a new policy if migration failed on load.
+            match fs::read(&path) {
+                Ok(current) => upgrade_assistant_access(&path, &current)?,
+                Err(e) if e.kind() == io::ErrorKind::NotFound => self.settings_file_unreadable.set(true),
+                Err(e) => return Err(e),
+            }
+            sync_dir(parent_dir(&path))?;
+            self.legacy_grants.set(false);
+        }
         let bytes = serde_json::to_vec_pretty(&*s.for_disk()).map_err(io::Error::other)?;
-        save_after_load(&self.settings_path(), &bytes, &self.settings_file_unreadable)
+        save_after_load(&path, &bytes, &self.settings_file_unreadable)
     }
 
     /// Never follow a link planted inside the archive, including its root.
@@ -1658,6 +1677,43 @@ mod tests {
         assert_eq!(s.auto_archive_days, 0);
         storage.save_settings(&s).unwrap();
         assert_eq!(storage.load_settings(), (s, None));
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn an_unconfirmed_permission_migration_is_retried_before_a_policy_change() {
+        let dir = tmpdir("permission-migration");
+        let storage = Storage::new(dir.clone());
+        let path = storage.settings_path();
+        let legacy = br#"{"mcp":{"enabled_v2":true}}"#;
+        fs::write(&path, legacy).unwrap();
+        FAIL_AFTER.set(Some(path.clone()));
+        let (mut settings, warning) = storage.load_settings();
+        assert!(warning.is_some() && storage.legacy_grants.get());
+        fs::write(&path, legacy).unwrap();
+        settings.mcp.enabled = false;
+        assert!(storage.save_settings(&settings).is_err());
+        assert!(!recovery::blocked(&dir, SETTINGS_DIR));
+        let disk: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        assert!(disk["mcp"].get("enabled_v2").is_none());
+        FAIL_AFTER.set(None);
+        storage.save_settings(&settings).unwrap();
+        assert!(!storage.load_settings().0.mcp.enabled);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_move_reports_an_unconfirmed_destination_without_repeating_the_move() {
+        let dir = tmpdir("move-confirmation");
+        let from = dir.join("A");
+        let to = dir.join(NOTES_DIR).join("B");
+        fs::write(&from, b"text").unwrap();
+        FAIL_AFTER.set(Some(to.clone()));
+        rename_no_replace(&from, &to).unwrap();
+        FAIL_AFTER.set(None);
+        assert!(!from.exists());
+        assert_eq!(fs::read(to).unwrap(), b"text");
+        assert!(take_warnings().iter().any(|m| m.contains(NOTES_DIR)));
         fs::remove_dir_all(dir).unwrap();
     }
 
