@@ -437,7 +437,75 @@ fn create_empty(path: &Path) -> io::Result<File> {
     Err(io::ErrorKind::InvalidInput.into())
 }
 
-#[cfg(not(target_os = "linux"))]
+/// Open each component relative to the preceding handle. A junction put
+/// in the resolved path cannot redirect creation, even if it is swapped
+/// back before the post-create check. Win32 CreateFileW takes no parent
+/// handle, so use the underlying NT operation for these relative opens.
+#[cfg(windows)]
+fn create_empty(path: &Path) -> io::Result<File> {
+    use std::os::windows::ffi::OsStrExt;
+    use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
+    use std::os::windows::io::{AsRawHandle, FromRawHandle};
+    use std::ptr::{null, null_mut};
+    use windows_sys::Wdk::Foundation::OBJECT_ATTRIBUTES;
+    use windows_sys::Wdk::Storage::FileSystem::{
+        NtCreateFile, FILE_CREATE, FILE_DIRECTORY_FILE, FILE_NON_DIRECTORY_FILE, FILE_OPEN,
+        FILE_OPEN_REPARSE_POINT, FILE_SYNCHRONOUS_IO_NONALERT,
+    };
+    use windows_sys::Win32::Foundation::{RtlNtStatusToDosError, OBJ_CASE_INSENSITIVE, OBJ_DONT_REPARSE, UNICODE_STRING};
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS, FILE_GENERIC_READ, FILE_GENERIC_WRITE,
+        FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_TRAVERSE, SYNCHRONIZE,
+    };
+
+    let root = path.ancestors().last().ok_or(io::ErrorKind::InvalidInput)?;
+    let access = FILE_TRAVERSE | FILE_READ_ATTRIBUTES | SYNCHRONIZE;
+    let mut dir = OpenOptions::new().access_mode(access).custom_flags(FILE_FLAG_BACKUP_SEMANTICS).open(root)?;
+    let mut parts = path.strip_prefix(root).map_err(io::Error::other)?.components().peekable();
+    while let Some(part) = parts.next() {
+        let Component::Normal(name) = part else { break };
+        let mut wide: Vec<u16> = name.encode_wide().collect();
+        let bytes = u16::try_from(wide.len() * 2).map_err(|_| io::ErrorKind::InvalidInput)?;
+        let name = UNICODE_STRING { Length: bytes, MaximumLength: bytes, Buffer: wide.as_mut_ptr() };
+        let attrs = OBJECT_ATTRIBUTES {
+            Length: size_of::<OBJECT_ATTRIBUTES>() as u32,
+            RootDirectory: dir.as_raw_handle(),
+            ObjectName: &name,
+            Attributes: OBJ_CASE_INSENSITIVE | OBJ_DONT_REPARSE,
+            ..Default::default()
+        };
+        let last = parts.peek().is_none();
+        let (rights, disposition, kind) = if last {
+            (FILE_GENERIC_READ | FILE_GENERIC_WRITE, FILE_CREATE, FILE_NON_DIRECTORY_FILE)
+        } else {
+            (access, FILE_OPEN, FILE_DIRECTORY_FILE)
+        };
+        let mut handle = null_mut();
+        // SAFETY: dir, attrs and its counted UTF-16 component remain live
+        // for the synchronous call. Both output pointers are writable.
+        let status = unsafe {
+            NtCreateFile(&mut handle, rights, &attrs, &mut Default::default(), null(), 0,
+                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, disposition,
+                kind | FILE_OPEN_REPARSE_POINT | FILE_SYNCHRONOUS_IO_NONALERT, null(), 0)
+        };
+        if status < 0 {
+            // SAFETY: any NTSTATUS can be translated to a Win32 error.
+            return Err(io::Error::from_raw_os_error(unsafe { RtlNtStatusToDosError(status) } as i32));
+        }
+        // SAFETY: NtCreateFile succeeded and transferred a fresh handle.
+        let file = unsafe { File::from_raw_handle(handle) };
+        if last {
+            return Ok(file);
+        }
+        if file.metadata()?.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            return Err(io::Error::other("a folder on the path became a link"));
+        }
+        dir = file;
+    }
+    Err(io::ErrorKind::InvalidInput.into())
+}
+
+#[cfg(not(any(target_os = "linux", windows)))]
 fn create_empty(path: &Path) -> io::Result<File> {
     let mut options = OpenOptions::new();
     options.read(true).write(true).create_new(true);
@@ -483,7 +551,7 @@ impl OutsideDoc {
         })?;
         // Use the handle we created, never read a replacement at this path.
         // Resolve the spelling on disk (macOS may normalize the name).
-        let changed = "The new file or its folder changed during creation. Check the folder and use Open file.";
+        let changed = "The file was created, but Magnetite couldn’t open it safely. Check the folder and use Open file.";
         let meta = Version::of_file(&file).map_err(|_| changed)?;
         let real = fs::canonicalize(&path).map_err(|_| changed)?;
         let same_path = real == path;

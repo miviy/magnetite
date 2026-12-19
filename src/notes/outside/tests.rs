@@ -150,7 +150,7 @@ fn new_files_refuse_dangling_links_and_aliases_into_managed_folders() {
     assert_eq!(names(&data), ["Notes database"]);
 }
 
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
 #[test]
 fn creation_refuses_a_link_inserted_after_resolving_the_folder() {
     let base = tmp("new-swapped-folder");
@@ -160,7 +160,14 @@ fn creation_refuses_a_link_inserted_after_resolving_the_folder() {
     fs::create_dir_all(other.join("Sub")).unwrap();
     let path = fs::canonicalize(folder.join("Sub")).unwrap().join("Draft.md");
     fs::rename(&folder, base.join("Moved")).unwrap();
+    #[cfg(unix)]
     std::os::unix::fs::symlink(&other, &folder).unwrap();
+    #[cfg(windows)]
+    if let Err(e) = std::os::windows::fs::symlink_dir(&other, &folder) {
+        // Windows can require a special privilege to create a symlink.
+        assert_eq!(e.raw_os_error(), Some(1314));
+        return;
+    }
     assert!(create_empty(&path).is_err());
     assert!(names(&other.join("Sub")).is_empty());
 }
