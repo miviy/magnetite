@@ -172,14 +172,14 @@ pub(crate) fn stage_note<'a>(root: &Path, path: &'a Path, bytes: &[u8], old: Opt
     stage(root, &rel, path, bytes, old.map(fingerprint))
 }
 
-/// An ordinary error abandons our own staging files. An abrupt exit
-/// bypasses Drop, leaving them for the next window.
+/// An ordinary error abandons our own staging files. An abrupt exit or
+/// a failed rollback leaves them for the next window.
 pub(crate) struct Pending<'a> {
     path: &'a Path,
     tmp: PathBuf,
     receipt: Option<PathBuf>,
     before: Option<u64>,
-    published: bool,
+    remove_tmp: bool,
 }
 
 impl Pending<'_> {
@@ -187,10 +187,29 @@ impl Pending<'_> {
         self.publish().map(|_| ())
     }
 
+    // A failed replacement can strand the original under its backup
+    // name. An occupied backup alone is harmless if the original is intact.
+    fn rollback_incomplete(&self) -> bool {
+        self.before.is_some()
+            && !matches!(fs::symlink_metadata(self.tmp.with_extension("previous")), Err(e) if e.kind() == io::ErrorKind::NotFound)
+            && !matches!(existing(self.path), Ok(current) if current == self.before)
+    }
+
     fn publish(mut self) -> io::Result<bool> {
         let commit = self.before.map_or(Commit::Create(self.receipt.as_deref()), |before| Commit::Checked(before, &self.tmp));
-        let confirmation = publish_file(&self.tmp, self.path, commit)?;
-        self.published = true;
+        let confirmation = match publish_file(&self.tmp, self.path, commit) {
+            Ok(confirmation) => confirmation,
+            Err(e) if self.rollback_incomplete() => {
+                self.remove_tmp = false;
+                // Linked notebooks have no receipt and need manual recovery.
+                if self.receipt.take().is_none() {
+                    return Err(io::Error::other(format!("Save failed ({e}). The pending edit is at {}.", self.tmp.display())));
+                }
+                return Err(io::Error::other(format!("Could not finish replacing {} ({e}). Reopen the workspace to recover the save.", self.path.display())));
+            }
+            Err(e) => return Err(e),
+        };
+        self.remove_tmp = false;
         let durable = confirmed(self.path, confirmation);
         if !durable {
             // Keep the mapping on disk for a retry here or on next launch.
@@ -202,7 +221,7 @@ impl Pending<'_> {
 
 impl Drop for Pending<'_> {
     fn drop(&mut self) {
-        if !self.published { let _ = fs::remove_file(&self.tmp); }
+        if self.remove_tmp { let _ = fs::remove_file(&self.tmp); }
         if let Some(receipt) = &self.receipt { let _ = fs::remove_file(receipt); }
     }
 }
@@ -222,7 +241,7 @@ fn stage<'a>(dir: &Path, rel: &str, path: &'a Path, bytes: &[u8], before: Option
     let receipt = dir.join(slot);
     if !linked { retry_confirmation(dir, path)?; }
     let (tmp, mut file) = new_temp(parent, "pending")?;
-    let mut pending = Pending { path, tmp, receipt: None, before, published: false };
+    let mut pending = Pending { path, tmp, receipt: None, before, remove_tmp: true };
     if !linked {
         let save = Save {
             target: rel.into(),
@@ -546,6 +565,44 @@ mod tests {
         assert!(save.tmp.with_extension("pending.json").exists());
         assert_eq!(fs::read(&path).unwrap(), b"mine");
         assert_eq!(take_warnings().len(), 1);
+        fs::remove_dir_all(st.root).unwrap();
+    }
+
+    #[test]
+    fn an_occupied_backup_does_not_schedule_a_failed_save_for_replay() {
+        let st = workspace("occupied-backup");
+        let notes = st.notes_root();
+        let path = notes.join("Draft.md");
+        fs::write(&path, "first").unwrap();
+        let save = stage_note(&notes, &path, b"second", Some(b"first")).unwrap();
+        let previous = save.tmp.with_extension("previous");
+        fs::write(&previous, "unrelated").unwrap();
+        STOP_BETWEEN_NAMES.set(true);
+        assert!(save.commit().is_err());
+        assert!(!blocked(&st.root, NOTES_DIR));
+        assert!(recover(&st.root).is_empty());
+        assert_eq!(fs::read(previous).unwrap(), b"unrelated");
+        assert_eq!(fs::read(&path).unwrap(), b"first");
+        fs::remove_dir_all(st.root).unwrap();
+    }
+
+    #[test]
+    fn a_failed_rollback_during_a_live_save_is_recoverable() {
+        let st = workspace("rollback");
+        let notes = st.notes_root();
+        let path = notes.join("Draft.md");
+        fs::write(&path, "first").unwrap();
+        let save = stage_note(&notes, &path, b"second", Some(b"first")).unwrap();
+        let previous = save.tmp.with_extension("previous");
+        STOP_BETWEEN_NAMES.set(true);
+        assert!(save.commit().is_err());
+        assert!(!path.exists());
+        assert!(blocked(&st.root, NOTES_DIR));
+        assert!(retry_confirmation(&notes, &path).is_err());
+        assert_eq!(fs::read(&previous).unwrap(), b"first");
+        assert!(recover(&st.root).iter().any(|n| n.saved));
+        assert_eq!(fs::read(&path).unwrap(), b"second");
+        assert!(recover(&st.root).is_empty());
         fs::remove_dir_all(st.root).unwrap();
     }
 
