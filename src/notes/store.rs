@@ -613,6 +613,11 @@ impl NoteStore {
         Err(io::Error::other("Could not find a free filename"))
     }
 
+    pub(crate) fn folder_identity(&self, rel: &str) -> Option<u64> {
+        let meta = fs::symlink_metadata(self.abs(rel).ok()?).ok()?;
+        meta.is_dir().then(|| file_identity(&meta))
+    }
+
     /// Move a note or folder into another folder ("" = root). Returns new rel.
     pub fn move_to(&mut self, rel: &str, dest_dir: &str) -> io::Result<String> {
         self.move_item(rel, dest_dir, false)
@@ -658,9 +663,7 @@ impl NoteStore {
             // Images first: their links are rewritten in the versions
             // still kept under the old name too.
             if let Some(map) = copies {
-                self.link_rewrites.clear();
-                self.image_moves.clear();
-                self.update_image_links(rel, &new_rel, rel, &map);
+                self.update_version_images(rel, &new_rel, rel, &map);
             } else {
                 self.follow_images(rel, &new_rel, Some(rel));
             }

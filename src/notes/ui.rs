@@ -3143,6 +3143,17 @@ pub(crate) fn relocate_auto_names(st: &mut AppState, old: &str, new: Option<&str
 
 /// Update every reference to a renamed / moved item.
 fn path_changed(st: &mut AppState, old: &str, new: &str) {
+    // Autosave can give the selected note a new filename while the
+    // confirmation is visible. Keep the question and its target together.
+    if let Some(Confirm { message, action: ConfirmAction::MoveNote { rel, dest, source, .. }, .. }) = &mut st.confirm {
+        if rel == old && parent_rel(old) == parent_rel(new) {
+            if let Some(id) = st.notes.identity_of(new) {
+                *rel = new.to_owned();
+                *source = id;
+                *message = move_message(rel, dest);
+            }
+        }
+    }
     relocate_auto_names(st, old, Some(new));
     // Image files that went along: files first, then the note or folder.
     let mut moved = std::mem::take(&mut st.notes.image_moves);
@@ -3272,15 +3283,23 @@ fn request_move(st: &mut AppState, rel: String, dest: String, at: Option<At<Stri
     if !can_move(&st.notes.entries, &rel, &dest) {
         return;
     }
-    let folder = if dest.is_empty() { "the top level" } else { &dest };
+    let (Some(source), Some(folder)) = (st.notes.identity_of(&rel), st.notes.folder_identity(&dest)) else {
+        st.toast_err("The file or destination is unavailable.");
+        return;
+    };
+    st.confirm = Some(Confirm {
+        title: "Move file?".into(), message: move_message(&rel, &dest), confirm_label: "Move anyway".into(),
+        action: ConfirmAction::MoveNote { rel, dest, at, source, folder, copy_images: false },
+    });
+}
+
+fn move_message(rel: &str, dest: &str) -> String {
+    let folder = if dest.is_empty() { "the top level" } else { dest };
     let mut message = format!("Moving “{rel}” to {folder} may break relative links to images and other files.");
-    if links::assets_rel(&rel).is_some() {
+    if links::assets_rel(rel).is_some() {
         message.push_str("\n\nCopy linked images from this notes database to a folder beside the note and keep the originals. Moving anyway takes the note’s own image folder with it.");
     }
-    st.confirm = Some(Confirm {
-        title: "Move file?".into(), message, confirm_label: "Move anyway".into(),
-        action: ConfirmAction::MoveNote { rel, dest, at, copy_images: false },
-    });
+    message
 }
 
 pub(crate) fn finish_move(st: &mut AppState, rel: &str, dir: &str, at: Option<At<String>>, copy_images: bool) {
@@ -5201,8 +5220,14 @@ mod tests {
         assert!(st.save_open_note());
         assert_eq!(st.open_note.as_ref().unwrap().rel, "Bio/Draft.md");
         st.open_note.as_mut().unwrap().text = "Final".into();
+        request_move(&mut st, "Bio/Draft.md".into(), String::new(), None);
         assert!(st.save_open_note());
         let final_rel = "Bio/Final.md";
+        let confirm = st.confirm.take().unwrap();
+        let ConfirmAction::MoveNote { rel, source, .. } = confirm.action else { panic!() };
+        assert_eq!(rel, final_rel);
+        assert_eq!(Some(source), st.notes.identity_of(final_rel));
+        assert!(confirm.message.contains(final_rel));
         assert_eq!(st.open_note.as_ref().unwrap().rel, final_rel);
 
         // [[Draft]] and [[Untitled]] still open the renamed note.

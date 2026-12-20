@@ -118,7 +118,7 @@ pub enum ConfirmAction {
     DeleteFolder(Id),
     /// Delete a note or notes folder (moves it to the trash).
     TrashNote(String),
-    MoveNote { rel: String, dest: String, at: Option<crate::model::At<String>>, copy_images: bool },
+    MoveNote { rel: String, dest: String, at: Option<crate::model::At<String>>, source: u64, folder: u64, copy_images: bool },
     /// Permanently delete the earlier versions of a note.
     ClearNoteHistory(String),
     /// Permanently delete the earlier versions of a task.
@@ -660,7 +660,18 @@ impl AppState {
                 self.store.dirty = true;
             }
         }
+        let writing = note.is_dirty();
         let result = self.notes.save(note);
+        if writing && result.is_ok() {
+            if let Some(Confirm { action: ConfirmAction::MoveNote { rel, source, .. }, .. }) = &mut self.confirm {
+                if *rel == note.rel {
+                    // Our atomic save replaced the file the user selected.
+                    if let Some(id) = self.notes.identity_of(rel) {
+                        *source = id;
+                    }
+                }
+            }
+        }
         self.report_history_warning();
         match result {
             Ok(Some(backup)) => {

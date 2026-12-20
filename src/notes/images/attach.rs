@@ -590,6 +590,10 @@ impl NoteStore {
         if let Err(e) = self.rewrite_note(links_from, to, map) {
             self.warn_images(format!("Could not update the image links in \u{201c}{}\u{201d}: {e}", note_name(to)));
         }
+        self.update_version_images(from, to, links_from, map);
+    }
+
+    pub(crate) fn update_version_images(&mut self, from: &str, to: &str, links_from: &str, map: &[(String, String)]) {
         // Its versions are still kept under its old name (the history
         // folder moves after this).
         let failed = self.rewrite_version_links(from, &links::Move { from: links_from, to, moved: map });
@@ -599,14 +603,22 @@ impl NoteStore {
     /// Copy only images referenced by this note, leaving other notes and
     /// their links alone. Publish the note last, rolling back new copies
     /// (never reused files) if copying or the no-replace rename fails.
-    pub(crate) fn copy_images_and_move(&self, from: &str, to: &str, rename: impl FnOnce() -> io::Result<()>) -> io::Result<Vec<(String, String)>> {
+    pub(crate) fn copy_images_and_move(&mut self, from: &str, to: &str, rename: impl FnOnce() -> io::Result<()>) -> io::Result<Vec<(String, String)>> {
         let folder = assets_rel(to).ok_or_else(|| refuse("Only .md notes have an image folder"))?;
         let dir = self.abs(&folder)?;
         let existing = dir.try_exists()?;
         if existing && files_only(&dir).is_none() {
             return Err(refuse("The destination image folder contains notes or folders"));
         }
-        let text = fs::read_to_string(self.abs(from)?)?;
+        let src = self.abs(from)?;
+        let dst = self.abs(to)?;
+        if dst.try_exists()? {
+            return Err(io::ErrorKind::AlreadyExists.into());
+        }
+        let id = self.identity_of(from).ok_or_else(|| refuse("The note is unavailable"))?;
+        let text = fs::read_to_string(&src)?;
+        let mut made_folder = false;
+        let mut incomplete = false;
         let mut map = vec![(from.to_owned(), to.to_owned())];
         let mut created = Vec::new();
         let mut seen = std::collections::HashSet::new();
@@ -619,6 +631,10 @@ impl NoteStore {
                     continue;
                 }
                 let source = self.abs(&rel)?;
+                if !existing && !made_folder {
+                    fs::create_dir(&dir)?;
+                    made_folder = true;
+                }
                 let added = self.add_image(to, &source, ImageStorage::NoteFolder, "")
                     .map_err(|e| refuse(format!("Could not copy “{rel}”: {e}")))?;
                 if let Some(part) = added.staged {
@@ -629,15 +645,41 @@ impl NoteStore {
                 if !added.reused {
                     if let Some(id) = self.identity_of(&copy) {
                         created.push((copy.clone(), id));
+                    } else {
+                        incomplete = true;
                     }
                 }
                 map.push((rel, copy));
             }
-            rename()
+            if self.identity_of(from) != Some(id) || fs::read(&src)? != text.as_bytes() {
+                return Err(refuse("The note changed while copying images. Try again."));
+            }
+            rename()?;
+            self.link_rewrites.clear();
+            self.image_moves.clear();
+            // Only rewrite the exact text used to build the copy map.
+            let rewrite = self.rewrite_checked(from, to, &map, Some(&text));
+            if let Err(e) = rewrite {
+                if self.identity_of(to) == Some(id) && rename_no_replace(&dst, &src).is_ok() {
+                    return Err(e);
+                }
+                // The source name was reclaimed or the moved file changed.
+                // Keep the copies and let the sidebar follow the actual move.
+                self.warn_images(format!("The note moved, but its image links may be incomplete: {e}"));
+            }
+            Ok(())
         })();
         if let Err(e) = result {
             for (path, id) in created {
-                let _ = self.remove_copy(&path, id, !existing);
+                incomplete |= self.remove_copy(&path, id, false).is_err();
+            }
+            if made_folder {
+                if let Err(err) = fs::remove_dir(&dir) {
+                    incomplete |= err.kind() != io::ErrorKind::NotFound;
+                }
+            }
+            if incomplete {
+                return Err(refuse(format!("{e}. Some copies may remain in {folder}")));
             }
             return Err(e);
         }
@@ -693,13 +735,20 @@ impl NoteStore {
 
     /// Rewrite the image links of the note now at `to`, written for `from`.
     fn rewrite_note(&mut self, from: &str, to: &str, map: &[(String, String)]) -> io::Result<()> {
+        self.rewrite_checked(from, to, map, None)
+    }
+
+    fn rewrite_checked(&mut self, from: &str, to: &str, map: &[(String, String)], expected: Option<&str>) -> io::Result<()> {
         let path = self.abs(to)?;
         let text = match fs::read_to_string(&path) {
             Ok(text) => text,
             // Not UTF-8: never rewrite bytes that can't be read back exactly.
-            Err(e) if e.kind() == io::ErrorKind::InvalidData => return Ok(()),
+            Err(e) if expected.is_none() && e.kind() == io::ErrorKind::InvalidData => return Ok(()),
             Err(e) => return Err(e),
         };
+        if expected.is_some_and(|before| before != text) {
+            return Err(refuse("The note changed while copying images. Try again."));
+        }
         if !text.contains("![") {
             return Ok(());
         }
@@ -923,6 +972,9 @@ mod tests {
         let root = tmp("move-copy");
         let mut store = NoteStore::new(root.clone());
         fs::create_dir_all(root.join("Lab/Cells.assets")).unwrap();
+        fs::write(root.join("Lab/Fail.md"), "![missing](missing.png)").unwrap();
+        assert!(store.move_copying_images("Lab/Fail.md", "").is_err());
+        assert!(!root.join("Fail.assets").exists());
         fs::create_dir_all(root.join("Cells.assets")).unwrap();
         fs::write(root.join("Cells.assets/a.png"), png(2)).unwrap();
         fs::write(root.join("Lab/Cells.assets/a.png"), png(1)).unwrap();

@@ -1512,7 +1512,11 @@ impl MagnetiteApp {
                 st.validate_selection();
                 st.toast("Folder deleted; its lists were kept");
             }
-            ConfirmAction::MoveNote { rel, dest, at, copy_images } => {
+            ConfirmAction::MoveNote { rel, dest, at, source, folder, copy_images } => {
+                if st.notes.identity_of(&rel) != Some(source) || st.notes.folder_identity(&dest) != Some(folder) {
+                    st.toast_err("The file or destination changed. Please choose the move again.");
+                    return;
+                }
                 crate::notes::ui::finish_move(st, &rel, &dest, at, copy_images);
             }
             ConfirmAction::TrashNote(rel) => {
