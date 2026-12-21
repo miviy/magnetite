@@ -201,7 +201,9 @@ Magnetite/
   .magnetite-mcp              while Magnetite is open: how its MCP server reaches the window
 ```
 
-**To back up or transfer a workspace**, first choose **Settings > General > Open on launch > Where I left off** in the original workspace if you want to resume the open note, task list, selected task or event and calendar day. Quit Magnetite, then copy the entire folder, including hidden files and folders. Choose the copy in the welcome or in **Settings > Data & storage > Move or change folder…**. The copy includes notes, stored attachments, tasks, plans, calendars, preferences, versions, trash and archives. Other launch choices still open the section you picked.
+**To back up or transfer a workspace**, first choose **Settings > General > Open on launch > Where I left off** in the original workspace if you want to resume the open note, task list, selected task or event and calendar day. Stop Magnetite MCP servers and pause any editors or sync tools that can change the folder. Assistants can still write when the window is closed. Quit Magnetite and keep all writers stopped until you finish copying the entire folder, including hidden files and folders.
+
+Choose the copy in the welcome or in **Settings > Data & storage > Move or change folder…**. The copy includes notes, stored attachments, tasks, plans, calendars, preferences, versions, trash and archives. Other launch choices still open the section you picked.
 
 Notes keep their own format and line endings. Settings, tasks and calendar data are readable JSON, and each task history or archive record is one line of JSON. Images keep their original bytes. Keep backups private, especially if calendars contain subscription links. Files you explicitly linked in place, outside documents, custom font files and system dictionaries depend on the other computer having them too. If an older workspace links its entire Notes database to another folder, back up that folder separately. Magnetite allows edits there but skips automatic recovery through the link.
 

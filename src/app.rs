@@ -234,8 +234,13 @@ impl MagnetiteApp {
             return Err("Magnetite is checking for or downloading an update. Try again once it's done.".into());
         }
         views::list::finish_pending_rename(ctx, &mut self.st);
-        if !self.st.save_all() {
+        let saved = self.st.save_all();
+        self.collect_save_warnings();
+        if !saved {
             return Err("Magnetite couldn't save everything, so the folder wasn't changed.".into());
+        }
+        if !self.save_warnings.is_empty() {
+            return Err("Check the save warnings before changing folders.".into());
         }
         // Dropping the listener withdraws its endpoint from the folder.
         self.assistants = None;
@@ -1964,6 +1969,20 @@ mod layout_tests {
         run(&mut app, vec![press(empty + egui::vec2(24.0, 0.0), false)]);
         assert!(dragged, "dragging the bar's empty space should move the window");
         assert!(!app.st.palette.open);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn changing_folders_waits_for_the_drive_warning_to_be_acknowledged() {
+        let root = std::env::temp_dir().join(format!("magnetite-leave-warning-{}", std::process::id()));
+        let ctx = egui::Context::default();
+        let mut app = MagnetiteApp::new(&ctx, root.clone(), true, crate::folder::Chosen::Saved);
+        crate::storage::warn("Check the file".into());
+        assert!(app.leave(&ctx).is_err());
+        assert_eq!(app.save_warnings, ["Check the file"]);
+        assert!(app.leave(&ctx).is_err());
+        app.save_warnings.clear();
+        app.leave(&ctx).unwrap();
         std::fs::remove_dir_all(root).unwrap();
     }
 

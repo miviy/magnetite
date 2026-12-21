@@ -179,12 +179,42 @@ struct Saved {
     since: Option<(Instant, NaiveDateTime)>,
 }
 
+struct Pending {
+    file: File,
+    lines: Vec<u8>,
+    written: usize,
+}
+
+// A new assistant call can retry a save after the previous process wrote
+// rows but failed to sync them or publish tasks.json. Match the exact
+// serialized versions (including the original task file's timestamp).
+// Read at most one batch plus a byte to verify the first line boundary.
+fn written_prefix(file: &mut File, len: u64, lines: &[u8]) -> io::Result<usize> {
+    if len == 0 { return Ok(0); }
+    let start = len.saturating_sub(lines.len() as u64 + 1);
+    let mut tail = vec![0; (len - start) as usize];
+    file.seek(SeekFrom::Start(start))?;
+    file.read_exact(&mut tail)?;
+    let first = lines.split(|&b| b == b'\n').next().unwrap();
+    let mut offset = 0;
+    for row in tail.split(|&b| b == b'\n') {
+        if (offset > 0 || start == 0) && row == first && lines.starts_with(&tail[offset..]) {
+            return Ok(tail.len() - offset);
+        }
+        offset += row.len() + 1;
+    }
+    // Leave an unrecognized partial line intact, separate from the next row.
+    if tail.last() != Some(&b'\n') { file.write_all(b"\n")?; }
+    Ok(0)
+}
+
 pub struct TaskHistory {
-    // After write_all, retry only the flush on this same file. Reopening
-    // by path could confirm an unrelated file that replaced it.
-    pending: Option<File>,
+    // Retry on the same handle even if the file at its path changes.
+    pending: Option<Pending>,
     #[cfg(test)]
     fail_flush: bool,
+    #[cfg(test)]
+    fail_after_row: bool,
     path: PathBuf,
     /// When the loaded tasks were last saved: the time of their content.
     loaded_at: NaiveDateTime,
@@ -205,6 +235,8 @@ impl TaskHistory {
             pending: None,
             #[cfg(test)]
             fail_flush: false,
+            #[cfg(test)]
+            fail_after_row: false,
             path, loaded_at, saved, checkpoints: HashMap::new(), view: None,
         }
     }
@@ -244,14 +276,17 @@ impl TaskHistory {
             let rested = saved.since.is_none_or(|(at, _)| at.elapsed() >= super::PAUSE);
             let since = self.checkpoints.get(&key).map(Instant::elapsed);
             if super::worth_keeping(words(&saved.task).as_bytes(), words(task).as_bytes(), rested, since) {
-                let at = saved.since.map_or(self.loaded_at, |(_, at)| at).min(now);
+                // Keep the exact file timestamp across retries. Capping a
+                // subsecond mtime at the current whole second changes the
+                // serialized row when a second process retries it later.
+                let at = saved.since.map_or(self.loaded_at, |(_, at)| at.min(now));
                 serde_json::to_writer(&mut lines, &Record { at, task: saved.task.clone() })?;
                 lines.push(b'\n');
                 kept.push(key);
             }
         }
         if !lines.is_empty() {
-            self.append(&lines)?;
+            self.append(lines)?;
         }
         for key in kept {
             self.checkpoints.insert(key, instant);
@@ -280,7 +315,7 @@ impl TaskHistory {
         self.flush_pending()
     }
 
-    fn append(&mut self, lines: &[u8]) -> io::Result<()> {
+    fn append(&mut self, lines: Vec<u8>) -> io::Result<()> {
         self.view = None;
         let mut options = OpenOptions::new();
         options.create(true).read(true).append(true);
@@ -289,23 +324,31 @@ impl TaskHistory {
         #[cfg(unix)]
         std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
         let mut file = options.open(&self.path)?;
-        // A crash can leave a partial final line. Keep even unknown bytes
-        // intact but never glue the next version onto that fragment.
         let meta = file.metadata()?;
         if !meta.is_file() { return Err(io::Error::other("Expected a task history file")); }
-        if meta.len() > 0 {
-            file.seek(SeekFrom::End(-1))?;
-            let mut last = [0];
-            file.read_exact(&mut last)?;
-            if last != *b"\n" { file.write_all(b"\n")?; }
-        }
-        file.write_all(lines)?;
-        self.pending = Some(file);
+        let written = written_prefix(&mut file, meta.len(), &lines)?;
+        self.pending = Some(Pending { file, lines, written });
         Ok(())
     }
 
     pub(crate) fn flush_pending(&mut self) -> io::Result<()> {
-        let Some(file) = &self.pending else { return Ok(()) };
+        let Some(Pending { file, lines, written }) = &mut self.pending else { return Ok(()) };
+        while *written < lines.len() {
+            self.view = None;
+            #[cfg(test)]
+            if self.fail_after_row {
+                let n = lines.iter().position(|&b| b == b'\n').unwrap() + 4;
+                file.write_all(&lines[*written..n])?;
+                *written = n;
+                return Err(io::Error::other("simulated partial batch"));
+            }
+            match file.write(&lines[*written..]) {
+                Ok(0) => return Err(io::ErrorKind::WriteZero.into()),
+                Ok(n) => *written += n,
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(e) => return Err(e),
+            }
+        }
         #[cfg(test)]
         if self.fail_flush { return Err(io::Error::other("simulated history flush failure")); }
         file.sync_all()?;
@@ -357,7 +400,7 @@ impl TaskHistory {
             };
             let mut line = serde_json::to_vec(&Record { at, task: current.clone() })?;
             line.push(b'\n');
-            self.append(&line)?;
+            self.append(line)?;
             self.flush_pending()?;
         }
         let mut restored = current;
@@ -499,6 +542,43 @@ mod tests {
 
     fn day(d: u32) -> NaiveDate {
         NaiveDate::from_ymd_opt(2026, 12, d).unwrap()
+    }
+
+    #[test]
+    fn partial_and_unconfirmed_batches_resume_once_even_after_reopening() {
+        let dir = tmp("batch");
+        let mut original = TaskStore::with_defaults();
+        let a = original.add_task(original.inbox_id(), "First");
+        let b = original.add_task(original.inbox_id(), "Second");
+        let mut edited = original.clone();
+        edited.task_mut(a).unwrap().title = "Changed first".into();
+        edited.task_mut(b).unwrap().title = "Changed second".into();
+        let loaded = crate::model::now() + chrono::Duration::milliseconds(1500);
+        for reopen in [false, true] {
+            let path = dir.join(format!("{reopen}.jsonl"));
+            fs::write(&path, b"unknown\n").unwrap();
+            let new_history = || TaskHistory::new(path.clone(), &original, loaded);
+            let mut history = new_history();
+            history.fail_after_row = true;
+            assert!(history.record(&edited).is_err());
+            if reopen { history = new_history(); }
+            history.fail_after_row = false;
+            history.fail_flush = true;
+            assert!(history.record(&edited).is_err());
+            drop(history);
+            let complete = fs::read(&path).unwrap();
+            let mut retry = new_history();
+            retry.record(&edited).unwrap();
+            assert_eq!(fs::read(&path).unwrap(), complete);
+            assert_eq!(complete.iter().filter(|&&b| b == b'\n').count(), 3);
+            for task in &original.tasks {
+                let versions = retry.versions(task).unwrap();
+                assert_eq!(versions.len(), 1);
+                assert_eq!(versions[0].at, loaded);
+                assert_eq!(versions[0].task, *task);
+            }
+        }
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
