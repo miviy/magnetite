@@ -188,23 +188,44 @@ struct Pending {
 // A new assistant call can retry a save after the previous process wrote
 // rows but failed to sync them or publish tasks.json. Match the exact
 // serialized versions (including the original task file's timestamp).
-// Read at most one batch plus a byte to verify the first line boundary.
-fn written_prefix(file: &mut File, len: u64, lines: &[u8]) -> io::Result<usize> {
+// Read the last 16 KiB or one batch, whichever is larger. This covers
+// interleaved retries without scanning the full history on every save.
+fn resume_batch(file: &mut File, len: u64, lines: &mut Vec<u8>) -> io::Result<usize> {
     if len == 0 { return Ok(0); }
-    let start = len.saturating_sub(lines.len() as u64 + 1);
+    let start = len.saturating_sub(lines.len().max(16 * 1024) as u64 + 1);
     let mut tail = vec![0; (len - start) as usize];
     file.seek(SeekFrom::Start(start))?;
     file.read_exact(&mut tail)?;
+    let mut recent = HashSet::new();
     let first = lines.split(|&b| b == b'\n').next().unwrap();
     let mut offset = 0;
     for row in tail.split(|&b| b == b'\n') {
-        if (offset > 0 || start == 0) && row == first && lines.starts_with(&tail[offset..]) {
-            return Ok(tail.len() - offset);
+        if offset > 0 || start == 0 {
+            if row == first && lines.starts_with(&tail[offset..]) {
+                let written = tail.len() - offset;
+                if written == lines.len() || tail.last() != Some(&b'\n') {
+                    return Ok(written);
+                }
+            }
+            recent.insert(row);
         }
         offset += row.len() + 1;
     }
     // Leave an unrecognized partial line intact, separate from the next row.
     if tail.last() != Some(&b'\n') { file.write_all(b"\n")?; }
+    // An assistant can retry a subset of the tasks in an earlier batch.
+    // Compare full records, including the version time, not just task IDs.
+    let mut keep = 0;
+    let mut from = 0;
+    for end in 0..lines.len() {
+        if lines[end] != b'\n' { continue; }
+        if !recent.contains(&lines[from..end]) {
+            lines.copy_within(from..=end, keep);
+            keep += end + 1 - from;
+        }
+        from = end + 1;
+    }
+    lines.truncate(keep);
     Ok(0)
 }
 
@@ -212,7 +233,7 @@ pub struct TaskHistory {
     // Retry on the same handle even if the file at its path changes.
     pending: Option<Pending>,
     #[cfg(test)]
-    fail_flush: bool,
+    pub(crate) fail_flush: bool,
     #[cfg(test)]
     fail_after_row: bool,
     path: PathBuf,
@@ -315,7 +336,7 @@ impl TaskHistory {
         self.flush_pending()
     }
 
-    fn append(&mut self, lines: Vec<u8>) -> io::Result<()> {
+    fn append(&mut self, mut lines: Vec<u8>) -> io::Result<()> {
         self.view = None;
         let mut options = OpenOptions::new();
         options.create(true).read(true).append(true);
@@ -326,7 +347,7 @@ impl TaskHistory {
         let mut file = options.open(&self.path)?;
         let meta = file.metadata()?;
         if !meta.is_file() { return Err(io::Error::other("Expected a task history file")); }
-        let written = written_prefix(&mut file, meta.len(), &lines)?;
+        let written = resume_batch(&mut file, meta.len(), &mut lines)?;
         self.pending = Some(Pending { file, lines, written });
         Ok(())
     }
@@ -542,6 +563,27 @@ mod tests {
 
     fn day(d: u32) -> NaiveDate {
         NaiveDate::from_ymd_opt(2026, 12, d).unwrap()
+    }
+
+    #[test]
+    fn a_subset_retried_after_another_batch_keeps_only_new_versions() {
+        let dir = tmp("subset");
+        let mut original = TaskStore::with_defaults();
+        for title in ["First", "Second", "Third", "Fourth"] {
+            original.add_task(original.inbox_id(), title);
+        }
+        let loaded = crate::model::now();
+        let new_history = || TaskHistory::new(dir.join(FILE), &original, loaded);
+        for indices in [vec![0, 1], vec![2], vec![0, 3], vec![1]] {
+            let mut edited = original.clone();
+            for index in indices { edited.tasks[index].title.push('!'); }
+            new_history().record(&edited).unwrap();
+        }
+        for task in &original.tasks {
+            assert_eq!(new_history().versions(task).unwrap().len(), 1);
+        }
+        assert_eq!(fs::read_to_string(dir.join(FILE)).unwrap().lines().count(), 4);
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

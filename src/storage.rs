@@ -272,7 +272,7 @@ pub fn atomic_write(path: &Path, bytes: &[u8]) -> io::Result<()> {
 /// Like [`atomic_write`], but fails with `AlreadyExists` instead of replacing
 /// a file that already exists at `path`, even one created during the write.
 pub fn atomic_create(path: &Path, bytes: &[u8]) -> io::Result<()> {
-    atomic_replace(path, Commit::Create(None), |writer| writer.write_all(bytes))
+    atomic_replace(path, Commit::Create, |writer| writer.write_all(bytes))
 }
 
 /// Rename `src` to `dst`, failing with `AlreadyExists` when `dst` exists. The
@@ -314,10 +314,10 @@ fn windows_move(src: &Path, dst: &Path, replace: bool) -> io::Result<()> {
 }
 
 fn rename_exclusive(src: &Path, dst: &Path) -> io::Result<()> {
-    rename_recording(src, dst, None)
+    rename_exclusive_with(src, dst, rename_claiming)
 }
 
-fn rename_recording(src: &Path, dst: &Path, receipt: Option<&Path>) -> io::Result<()> {
+fn rename_exclusive_with(src: &Path, dst: &Path, fallback: fn(&Path, &Path) -> io::Result<()>) -> io::Result<()> {
     #[cfg(windows)]
     {
         use windows_sys::Win32::Foundation::{ERROR_FILENAME_EXCED_RANGE, ERROR_INVALID_FUNCTION, ERROR_NOT_SUPPORTED};
@@ -349,12 +349,56 @@ fn rename_recording(src: &Path, dst: &Path, receipt: Option<&Path>) -> io::Resul
             return Err(error);
         }
     }
-    if let Some(receipt) = receipt {
-        // Only this fallback can leave an empty reservation in place of
-        // a new document. Record that possibility before claiming its name.
-        recovery::mark_reservation(receipt)?;
+    fallback(src, dst)
+}
+
+/// Publish a staged edit without replacing a file created in the meantime.
+fn publish_new(src: &Path, dst: &Path) -> io::Result<()> {
+    #[cfg(not(windows))]
+    match fs::hard_link(src, dst) {
+        Ok(()) => { let _ = fs::remove_file(src); return Ok(()); }
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => return Err(e),
+        Err(_) => {}
     }
-    rename_claiming(src, dst)
+    rename_exclusive_with(src, dst, copy_exclusive)
+}
+
+// Without exclusive rename or hard links, a replacing rename over an
+// empty reservation could destroy a different editor's file. Only write
+// through the handle we created and keep the stage until the copy is durable.
+fn copy_exclusive(src: &Path, dst: &Path) -> io::Result<()> {
+    if !fs::symlink_metadata(src)?.is_file() { return Err(io::ErrorKind::InvalidInput.into()); }
+    let mut input = File::open(src)?;
+    let meta = input.metadata()?;
+    if !meta.is_file() { return Err(io::ErrorKind::InvalidInput.into()); }
+    let mut options = OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    let mut output = options.open(dst)?;
+    #[cfg(test)]
+    if REPLACE_CLAIM.replace(false) {
+        fs::rename(dst, dst.with_extension("claimed"))?;
+        fs::write(dst, "successor")?;
+    }
+    if io::copy(&mut input, &mut output)? != meta.len() {
+        return Err(io::Error::other("The staged file changed while copying"));
+    }
+    output.set_permissions(meta.permissions())?;
+    output.sync_all()?;
+    sync_dir(parent_dir(dst))?;
+    let named = fs::symlink_metadata(dst)?;
+    if !named.is_file() || !same_file(&output.metadata()?, &named) || recovery::existing(src)? != recovery::existing(dst)? {
+        return Err(io::Error::other("A different file appeared during the save"));
+    }
+    drop(input);
+    let _ = fs::remove_file(src);
+    Ok(())
+}
+
+#[cfg(test)]
+thread_local! {
+    static REPLACE_CLAIM: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 /// `rename_no_replace` without an exclusive rename. A file is hard-linked
@@ -443,7 +487,8 @@ enum Commit<'a> {
     // Use the original staging name even when replay publishes a fresh copy.
     Checked(u64, &'a Path, Option<&'a Path>),
     Replace,
-    Create(Option<&'a Path>),
+    Create,
+    PublishNew,
 }
 
 /// A new, empty temporary file in `dir`, which must exist, readable and
@@ -493,7 +538,7 @@ fn stage_and_publish(path: &Path, commit: Commit<'_>, write: impl FnOnce(&mut Bu
         let mut writer = BufWriter::new(file);
         write(&mut writer)?;
         writer.flush()?;
-        if !matches!(commit, Commit::Create(_)) {
+        if !matches!(commit, Commit::Create | Commit::PublishNew) {
             match fs::symlink_metadata(path) {
                 Ok(meta) if meta.is_file() => writer.get_ref().set_permissions(meta.permissions())?,
                 Ok(_) => return Err(io::Error::other("Expected an ordinary file")),
@@ -529,14 +574,15 @@ fn publish_file(tmp: &Path, path: &Path, commit: Commit<'_>) -> io::Result<io::R
     match commit {
         Commit::Checked(before, stage, receipt) => return recovery::publish_checked(tmp, path, before, stage, receipt),
         Commit::Replace => replace_file(tmp, path)?,
+        Commit::PublishNew => publish_new(tmp, path)?,
         #[cfg(windows)]
-        Commit::Create(receipt) => rename_recording(tmp, path, receipt)?,
+        Commit::Create => rename_exclusive(tmp, path)?,
         // On volumes without hard links use an exclusive rename.
         #[cfg(not(windows))]
-        Commit::Create(receipt) => match fs::hard_link(tmp, path) {
+        Commit::Create => match fs::hard_link(tmp, path) {
             Ok(()) => { let _ = fs::remove_file(tmp); }
             Err(e) if e.kind() == io::ErrorKind::AlreadyExists => return Err(e),
-            Err(_) => rename_recording(tmp, path, receipt)?,
+            Err(_) => rename_exclusive(tmp, path)?,
         },
     }
     Ok(sync_dir(parent_dir(path)))
@@ -1293,6 +1339,20 @@ mod tests {
     }
 
     #[test]
+    fn an_exclusive_copy_never_renames_over_another_editors_file() {
+        let dir = plain_dir("exclusive-copy");
+        let draft = dir.join("draft");
+        let path = dir.join("note");
+        fs::write(&draft, "mine").unwrap();
+        REPLACE_CLAIM.set(true);
+        assert!(copy_exclusive(&draft, &path).is_err());
+        assert_eq!(fs::read(&path).unwrap(), b"successor");
+        assert_eq!(fs::read(&draft).unwrap(), b"mine");
+        assert_eq!(fs::read(path.with_extension("claimed")).unwrap(), b"mine");
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn a_rename_without_an_exclusive_rename_never_replaces_a_name_taken() {
         let dir = plain_dir("rename-claiming");
         fs::write(dir.join("a"), "a").unwrap();
@@ -1826,7 +1886,7 @@ mod tests {
         let dir = plain_dir("cleanup-failure");
         let path = dir.join("Created.md");
         let mut temporary = PathBuf::new();
-        let result = atomic_replace(&path, Commit::Create(None), |out| {
+        let result = atomic_replace(&path, Commit::Create, |out| {
             out.write_all(b"complete note")?;
             temporary = fs::read_dir(&dir)?.next().unwrap()?.path();
             deny_delete(&temporary, true)
@@ -1843,7 +1903,7 @@ mod tests {
     fn create_commit_preserves_a_destination_restored_during_the_write() {
         let dir = plain_dir("settings-commit");
         let path = dir.join(SETTINGS_FILE);
-        let error = atomic_replace(&path, Commit::Create(None), |out| {
+        let error = atomic_replace(&path, Commit::Create, |out| {
             out.write_all(b"recovered settings")?;
             fs::write(&path, b"restored original")
         }).unwrap_err();

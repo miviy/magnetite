@@ -30,21 +30,12 @@ struct Save {
     before: Option<u64>,
     after: u64,
     #[serde(default)]
-    reserving: bool,
-    #[serde(default)]
     displacing: bool,
 }
 
 fn read_receipt(path: &Path) -> io::Result<Save> {
     if !fs::symlink_metadata(path)?.is_file() { return Err(io::ErrorKind::InvalidData.into()); }
     Ok(serde_json::from_reader(BufReader::new(File::open(path)?.take(64 * 1024)))?)
-}
-
-pub(super) fn mark_reservation(receipt: &Path) -> io::Result<()> {
-    let mut save = read_receipt(receipt)?;
-    if save.reserving { return Ok(()); }
-    save.reserving = true;
-    atomic_write(receipt, &serde_json::to_vec_pretty(&save)?)
 }
 
 // Change detection only. Include every byte, including trailing CR and LF.
@@ -161,8 +152,8 @@ fn exchange(tmp: &Path, path: &Path, stage: &Path, receipt: Option<&Path>) -> io
     // A volume without atomic exchange: keep both complete files under
     // exclusive names. Never replace an intervening edit, even on rollback.
     rename_exclusive(path, &previous)?;
-    if let Err(e) = rename_recording(tmp, path, receipt) {
-        if rename_exclusive(&previous, path).is_err() {
+    if let Err(e) = publish_new(tmp, path) {
+        if publish_new(&previous, path).is_err() {
             return Err(io::Error::other(format!("Save failed ({e}). The previous file is at {}", previous.display())));
         }
         return Err(e);
@@ -203,17 +194,22 @@ impl Pending<'_> {
 
     // A failed replacement can strand the original under its backup
     // name. An occupied backup alone is harmless if the original is intact.
-    fn rollback_incomplete(&self) -> bool {
-        self.before.is_some()
-            && !matches!(fs::symlink_metadata(self.tmp.with_extension("previous")), Err(e) if e.kind() == io::ErrorKind::NotFound)
+    fn needs_recovery(&self, error: &io::Error) -> bool {
+        if self.before.is_none() {
+            // The exclusive copy fallback may have created a new file
+            // before the drive rejected a write or flush.
+            return error.kind() != io::ErrorKind::AlreadyExists
+                && !matches!(fs::symlink_metadata(self.path), Err(e) if e.kind() == io::ErrorKind::NotFound);
+        }
+        !matches!(fs::symlink_metadata(self.tmp.with_extension("previous")), Err(e) if e.kind() == io::ErrorKind::NotFound)
             && !matches!(existing(self.path), Ok(current) if current == self.before)
     }
 
     fn publish(mut self) -> io::Result<bool> {
-        let commit = self.before.map_or(Commit::Create(self.receipt.as_deref()), |before| Commit::Checked(before, &self.tmp, self.receipt.as_deref()));
+        let commit = self.before.map_or(Commit::PublishNew, |before| Commit::Checked(before, &self.tmp, self.receipt.as_deref()));
         let confirmation = match publish_file(&self.tmp, self.path, commit) {
             Ok(confirmation) => confirmation,
-            Err(e) if self.rollback_incomplete() => {
+            Err(e) if self.needs_recovery(&e) => {
                 self.remove_tmp = false;
                 // Linked notebooks have no receipt and need manual recovery.
                 if self.receipt.take().is_none() {
@@ -262,12 +258,11 @@ fn stage<'a>(dir: &Path, rel: &str, path: &'a Path, bytes: &[u8], before: Option
             staged: pending.tmp.file_name().unwrap().to_string_lossy().into_owned(),
             before,
             after: fingerprint(bytes),
-            reserving: false,
             displacing: false,
         };
         // Record the intended bytes first. An interrupted write may leave
         // a prefix, never a trusted replacement.
-        let confirmed = stage_and_publish(&receipt, Commit::Create(None), |out| {
+        let confirmed = stage_and_publish(&receipt, Commit::Create, |out| {
             serde_json::to_writer_pretty(out, &save).map_err(io::Error::other)
         }).map_err(|e| io::Error::other(format!("Could not record the pending save. Check {slot}: {e}")))?;
         pending.receipt = Some(receipt);
@@ -383,31 +378,21 @@ fn recover_one(dir: &Path, folder: &str, receipt: &Path, replay: bool) -> io::Re
     let tmp = path.with_file_name(&save.staged);
     let mut message = None;
     if let Some(staged) = existing(&tmp)? {
-        let mut current = existing(&path)?;
+        let current = existing(&path)?;
         let published = current == Some(save.after);
         if published {
             // The stage may be the actual revision displaced by an
             // exchange. Confirm the destination before retiring anything.
+            if staged == save.after {
+                // An exclusive copy can be complete but still need its
+                // own flush after an interruption.
+                OpenOptions::new().read(true).write(cfg!(windows)).open(&path)?.sync_all()?;
+            }
             sync_dir(parent_dir(&path))?;
         } else if !replay {
             return Err(io::Error::other("An interrupted save needs recovery. Reopen the workspace."));
         }
         let previous = tmp.with_extension("previous");
-        // On volumes without either exclusive rename or hard links, a
-        // crash can leave the empty reservation at the destination. Require
-        // a complete edit plus evidence of the fallback, and retain even
-        // the possible external empty file under a separate name.
-        let mut reservation = None;
-        if !published && current == Some(INITIAL) && staged == save.after && save.before != current
-            && match save.before {
-                Some(old) => existing(&previous)?.is_some_and(|hash| hash == old
-                    || (folder == NOTES_DIR && save.displacing && save.reserving && hash != INITIAL)),
-                None => save.reserving,
-            } {
-            let name = set_aside(&path, parent_dir(&path), &save.staged, ".reservation")?;
-            reservation = Some(name);
-            current = None;
-        }
         let backup = if current.is_none() && save.before.is_some() { existing(&previous)? } else { None };
         let between_names = backup.is_some() && backup == save.before;
         if published && (staged == save.after || Some(staged) == save.before) {
@@ -425,13 +410,10 @@ fn recover_one(dir: &Path, folder: &str, receipt: &Path, replay: bool) -> io::Re
             if fingerprint(&bytes) != staged || existing(&path)? != current {
                 return Err(io::Error::other("The files changed during recovery"));
             }
-            let commit = current.map_or(Commit::Create(Some(receipt)), |before| Commit::Checked(before, &tmp, Some(receipt)));
+            let commit = current.map_or(Commit::PublishNew, |before| Commit::Checked(before, &tmp, Some(receipt)));
             atomic_replace(&path, commit, |out| out.write_all(&bytes))?;
             fs::remove_file(&tmp)?;
-            let mut text = format!("Finished saving {folder}/{name} after an interruption.");
-            if let Some(kept) = reservation {
-                text.push_str(&format!(" Kept the intervening file beside it as {kept}."));
-            }
+            let text = format!("Finished saving {folder}/{name} after an interruption.");
             message = Some(Notice { saved: true, text });
         } else {
             // The original was exchanged for an external revision just
@@ -444,11 +426,8 @@ fn recover_one(dir: &Path, folder: &str, receipt: &Path, replay: bool) -> io::Re
                 if Some(fingerprint(&bytes)) != backup {
                     return Err(io::Error::other("The displaced note changed during recovery"));
                 }
-                atomic_replace(&path, Commit::Create(Some(receipt)), |out| out.write_all(&bytes))?;
+                atomic_replace(&path, Commit::PublishNew, |out| out.write_all(&bytes))?;
                 action = format!("Restored the other editor's version of {folder}/{name}.");
-                if let Some(kept) = reservation {
-                    action.push_str(&format!(" Kept the intervening file beside it as {kept}."));
-                }
             }
             let mapping = set_aside(receipt, dir, &save.staged, ".json")?;
             return Ok(Some(Notice {
@@ -527,48 +506,25 @@ mod tests {
     }
 
     #[test]
-    fn a_first_save_only_recovers_over_a_recorded_reservation() {
-        let st = workspace("first-reservation");
+    fn an_empty_successor_is_never_treated_as_a_reservation() {
+        let st = workspace("empty-successor");
         let notes = st.notes_root();
         let path = notes.join("First.md");
-        for reserved in [false, true] {
-            let save = stage_note(&notes, &path, b"draft", None).unwrap();
-            if reserved { mark_reservation(&notes.join(RECEIPT)).unwrap(); }
-            fs::write(&path, b"").unwrap();
-            let notices = recover(&st.root);
-            assert_eq!(notices.len(), 1);
-            assert_eq!(notices[0].saved, reserved);
-            if reserved {
-                assert_eq!(fs::read(&path).unwrap(), b"draft");
-                assert!(save.tmp.with_extension("pending.reservation").exists());
-            } else {
-                assert_eq!(fs::read(&path).unwrap(), b"");
-                assert_eq!(fs::read(&save.tmp).unwrap(), b"draft");
-            }
-            fs::remove_file(&path).unwrap();
+        for old in [None, Some("original")] {
+            if let Some(old) = old { fs::write(&path, old).unwrap(); }
+            let save = stage_note(&notes, &path, b"draft", old.map(str::as_bytes)).unwrap();
+            if old.is_some() { fs::rename(&path, save.tmp.with_extension("previous")).unwrap(); }
+            fs::write(&path, "").unwrap();
+            // Even a receipt left by the old placeholder fallback cannot
+            // prove ownership of the empty file.
+            let receipt = notes.join(RECEIPT);
+            let mut record = serde_json::to_value(read_receipt(&receipt).unwrap()).unwrap();
+            record["reserving"] = true.into();
+            fs::write(receipt, record.to_string()).unwrap();
+            assert!(recover(&st.root).iter().any(|n| !n.saved));
+            assert_eq!(fs::read(&path).unwrap(), b"");
+            assert_eq!(fs::read(&save.tmp).unwrap(), b"draft");
         }
-        fs::remove_dir_all(st.root).unwrap();
-    }
-
-    #[test]
-    fn empty_reservation_needs_a_verified_backup_and_a_complete_edit() {
-        let st = workspace("reservation");
-        let notes = st.notes_root();
-        let path = notes.join("Draft.md");
-        fs::write(&path, "first").unwrap();
-        let save = stage_note(&notes, &path, b"second", Some(b"first")).unwrap();
-        let previous = save.tmp.with_extension("previous");
-        fs::rename(&path, &previous).unwrap();
-        fs::write(&path, "").unwrap();
-        assert!(recover(&st.root).iter().any(|n| n.saved && n.text.contains("reservation")));
-        assert_eq!(fs::read(&path).unwrap(), b"second");
-        assert_eq!(fs::read(previous).unwrap(), b"first");
-        assert!(save.tmp.with_extension("pending.reservation").exists());
-        drop(save);
-        let _save = stage_note(&notes, &path, b"third", Some(b"second")).unwrap();
-        fs::write(&path, "").unwrap();
-        assert!(recover(&st.root).iter().any(|n| !n.saved));
-        assert_eq!(fs::read(&path).unwrap(), b"");
         fs::remove_dir_all(st.root).unwrap();
     }
 
@@ -581,7 +537,7 @@ mod tests {
         st.save_settings(&Settings { mcp: crate::mcp::access::recommended(), ..Default::default() }).unwrap();
         assert!(st.load_settings().0.mcp.enabled);
         assert!(recover(&st.root).iter().any(|n| !n.saved));
-        let invalid = Save { reserving: false, displacing: false, target: SETTINGS_FILE.into(), staged: ".magnetite-1-1.pending".into(), before: None, after: INITIAL };
+        let invalid = Save { displacing: false, target: SETTINGS_FILE.into(), staged: ".magnetite-1-1.pending".into(), before: None, after: INITIAL };
         fs::write(dir.join(PREFERENCES), serde_json::to_vec(&invalid).unwrap()).unwrap();
         assert!(recover(&st.root).iter().any(|n| !n.saved));
         assert!(st.load_settings().0.mcp.enabled);
@@ -799,7 +755,7 @@ mod tests {
         let staged = ".magnetite-1-1.pending";
         fs::write(st.root.join(staged), b"replacement").unwrap();
         let try_save = |target: &str, staged: &str| {
-            let save = Save { reserving: false, displacing: false, target: target.into(), staged: staged.into(), before: Some(fingerprint(b"original")), after: fingerprint(b"replacement") };
+            let save = Save { displacing: false, target: target.into(), staged: staged.into(), before: Some(fingerprint(b"original")), after: fingerprint(b"replacement") };
             fs::write(dir.join(RECEIPT), serde_json::to_vec(&save).unwrap()).unwrap();
             assert!(recover(&st.root).iter().any(|notice| !notice.saved));
             assert_eq!(fs::read(&outside).unwrap(), b"original");
