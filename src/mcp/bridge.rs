@@ -302,6 +302,11 @@ fn dispatch(st: &mut AppState, tool: &str, args: &Value) -> Outcome {
     let writes = tools::check_write(tool, args)?;
     let manage = manage::handles(tool, args);
     if manage {
+        if writes {
+            // Moving a note changes task paths. Drain earlier edits before
+            // touching the tree so a history failure can't strand a link.
+            st.save_tasks().map_err(|e| format!("Couldn't save pending task changes ({e}). No notes were moved."))?;
+        }
         st.notes.scan();
     }
     let mut args = std::borrow::Cow::Borrowed(args);
@@ -1065,6 +1070,31 @@ mod tests {
         st.notes.create_file("", "Many", "md", &many).unwrap();
         let links = call(&mut st, json!({"action": "links", "path": "Many"})).unwrap();
         assert!(links.contains("Leading nowhere (over 100): Missing 0,") && links.trim_end().ends_with(", and more"), "{links}");
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_live_move_waits_for_pending_task_history() {
+        let root = tmpdir("move-history");
+        let mut st = AppState::new(Storage::new(root.clone()));
+        st.settings.mcp = access::everything();
+        let old = st.notes.create_note("", "Old", crate::notes::format::Format::Markdown, "body").unwrap();
+        let id = st.store.add_task(st.store.inbox_id(), "Original");
+        st.store.task_mut(id).unwrap().note = Some(old.clone());
+        st.save_tasks().unwrap();
+        // Start a new editing session so the first change keeps a version.
+        st.task_history = task_history(&st.storage, &st.store);
+        st.store.task_mut(id).unwrap().title = "Edited".into();
+        st.store.dirty = true;
+        st.task_history.fail_flush = true;
+        assert!(st.save_tasks().is_err());
+        let args = json!({"action":"move","path":"Old","to":"New"});
+        assert!(run_in_app(&mut st, "notes", &args).is_err());
+        assert!(st.notes.abs(&old).unwrap().is_file());
+        st.task_history.fail_flush = false;
+        run_in_app(&mut st, "notes", &args).unwrap();
+        let saved = read_tasks(&st.storage).unwrap();
+        assert_eq!(saved.task(id).unwrap().note.as_deref(), Some("New.md"));
         fs::remove_dir_all(root).unwrap();
     }
 
