@@ -575,12 +575,9 @@ fn task_history(storage: &Storage, store: &TaskStore) -> TaskHistory {
 /// housekeeping), so links follow as they do in the window.
 fn manage_on_files(storage: Storage, settings: Settings, args: &Value) -> Outcome {
     let store = read_tasks(&storage)?;
-    // Link queries need the aliases, but never a copy of every task.
-    let history = if action(args) == "links" {
-        TaskHistory::new(storage.task_history_path(), &TaskStore::default(), crate::model::now())
-    } else {
-        task_history(&storage, &store)
-    };
+    // These actions update only paths, aliases and naming records. None
+    // of those are versioned task content. Avoid cloning the entire store.
+    let history = TaskHistory::new(storage.task_history_path(), &TaskStore::default(), crate::model::now());
     // Read as it is: an unreadable one is left for the window to set aside.
     let (note_order, order_err) = storage.peek_note_order();
     let mut st = AppState::from_parts(storage, settings, store, EventStore::default(), history, note_order);
@@ -588,10 +585,7 @@ fn manage_on_files(storage: Storage, settings: Settings, args: &Value) -> Outcom
     let mut outcome = manage::call(&mut st, args);
     // Task links to the notes, and naming records, moved with them.
     if st.store.dirty {
-        st.toast_log = Some(Vec::new());
-        let saved = st.save_tasks();
-        said.extend(st.toast_log.take().unwrap_or_default());
-        if let Err(e) = saved {
+        if let Err(e) = st.storage.save_tasks(&mut st.store) {
             said.push(format!("The notes moved, but Magnetite couldn't save its records of them ({e}): tasks linked to them may lead to their old paths."));
         }
     }
@@ -1216,6 +1210,7 @@ mod tests {
         assert!(fs::read_to_string(&order_file).unwrap().contains(r#"["Notes.md","Thesis.md","Draft.md"]"#), "it keeps its place");
         assert_eq!(fs::read_to_string(root.join("Notes database/Index.md")).unwrap(), "See [[Thesis]].\n");
         assert!(fs::read_to_string(&tasks_file).unwrap().contains("\"School/Thesis.md\""), "the task's link follows");
+        assert!(!Storage::new(root.clone()).task_history_path().exists(), "moving a note only changes task metadata");
         let links = run(&root, "notes", &json!({"action": "links", "path": "Thesis"})).unwrap();
         assert!(links.contains("Linked from (1): Index.md"), "{links}");
         let gone = run(&root, "notes", &json!({"action": "delete", "path": "Thesis"})).unwrap();

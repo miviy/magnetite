@@ -441,7 +441,7 @@ fn remove_own(path: &Path, made: (u64, u64), dir: bool) {
 #[derive(Clone, Copy)]
 enum Commit<'a> {
     // Use the original staging name even when replay publishes a fresh copy.
-    Checked(u64, &'a Path),
+    Checked(u64, &'a Path, Option<&'a Path>),
     Replace,
     Create(Option<&'a Path>),
 }
@@ -527,7 +527,7 @@ pub(crate) fn replace_file(tmp: &Path, path: &Path) -> io::Result<()> {
 
 fn publish_file(tmp: &Path, path: &Path, commit: Commit<'_>) -> io::Result<io::Result<()>> {
     match commit {
-        Commit::Checked(before, stage) => return recovery::publish_checked(tmp, path, before, stage),
+        Commit::Checked(before, stage, receipt) => return recovery::publish_checked(tmp, path, before, stage, receipt),
         Commit::Replace => replace_file(tmp, path)?,
         #[cfg(windows)]
         Commit::Create(receipt) => rename_recording(tmp, path, receipt)?,
