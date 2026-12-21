@@ -287,7 +287,7 @@ impl Version {
 
 /// What Windows says about the file `file` is open on: its IDs and links.
 #[cfg(windows)]
-fn file_info(file: &File) -> Option<windows_sys::Win32::Storage::FileSystem::BY_HANDLE_FILE_INFORMATION> {
+pub(super) fn file_info(file: &File) -> Option<windows_sys::Win32::Storage::FileSystem::BY_HANDLE_FILE_INFORMATION> {
     use std::os::windows::io::AsRawHandle;
     use windows_sys::Win32::Storage::FileSystem::{GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION};
     // SAFETY: all-zero bytes are a valid value of this plain struct.
@@ -404,11 +404,20 @@ pub struct Aside {
     failed: Option<String>,
 }
 
+fn create_empty(path: &Path) -> io::Result<File> {
+    open_checked(path, true)
+}
+
+/// Use the same no-link walk for images selected by Markdown.
+pub(super) fn read_checked(path: &Path) -> io::Result<File> {
+    open_checked(path, false)
+}
+
 /// A folder on the resolved path could be replaced with a symlink between
 /// the location check and creation. Walk from the root using directory
 /// handles, refusing links at every step. O_PATH needs no directory listing.
 #[cfg(target_os = "linux")]
-fn create_empty(path: &Path) -> io::Result<File> {
+fn open_checked(path: &Path, create: bool) -> io::Result<File> {
     use std::os::fd::{AsRawFd, FromRawFd};
     use std::os::unix::ffi::OsStrExt;
     use std::os::unix::fs::OpenOptionsExt;
@@ -420,7 +429,11 @@ fn create_empty(path: &Path) -> io::Result<File> {
         let Component::Normal(name) = part else { break };
         let name = std::ffi::CString::new(name.as_bytes())?;
         let last = parts.peek().is_none();
-        let flags = if last { libc::O_CREAT | libc::O_EXCL | libc::O_RDWR } else { folder };
+        let flags = match (last, create) {
+            (false, _) => folder,
+            (true, true) => libc::O_CREAT | libc::O_EXCL | libc::O_RDWR,
+            (true, false) => libc::O_RDONLY | libc::O_NONBLOCK,
+        };
         // SAFETY: dir is live, name is a single NUL-terminated component,
         // and the mode argument is supplied for O_CREAT.
         let fd = unsafe { libc::openat(dir.as_raw_fd(), name.as_ptr(), flags | libc::O_CLOEXEC | libc::O_NOFOLLOW, 0o600u32) };
@@ -442,7 +455,7 @@ fn create_empty(path: &Path) -> io::Result<File> {
 /// back before the post-create check. Win32 CreateFileW takes no parent
 /// handle, so use the underlying NT operation for these relative opens.
 #[cfg(windows)]
-fn create_empty(path: &Path) -> io::Result<File> {
+fn open_checked(path: &Path, create: bool) -> io::Result<File> {
     use std::os::windows::ffi::OsStrExt;
     use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
     use std::os::windows::io::{AsRawHandle, FromRawHandle};
@@ -475,7 +488,9 @@ fn create_empty(path: &Path) -> io::Result<File> {
             ..Default::default()
         };
         let last = parts.peek().is_none();
-        let (rights, disposition, kind) = if last {
+        let (rights, disposition, kind) = if last && !create {
+            (FILE_GENERIC_READ, FILE_OPEN, FILE_NON_DIRECTORY_FILE)
+        } else if last {
             (FILE_GENERIC_READ | FILE_GENERIC_WRITE, FILE_CREATE, FILE_NON_DIRECTORY_FILE)
         } else {
             (access, FILE_OPEN, FILE_DIRECTORY_FILE)
@@ -494,11 +509,11 @@ fn create_empty(path: &Path) -> io::Result<File> {
         }
         // SAFETY: NtCreateFile succeeded and transferred a fresh handle.
         let file = unsafe { File::from_raw_handle(handle) };
+        if file.metadata()?.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            return Err(io::Error::other("a path component became a link"));
+        }
         if last {
             return Ok(file);
-        }
-        if file.metadata()?.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
-            return Err(io::Error::other("a folder on the path became a link"));
         }
         dir = file;
     }
@@ -506,13 +521,13 @@ fn create_empty(path: &Path) -> io::Result<File> {
 }
 
 #[cfg(not(any(target_os = "linux", windows)))]
-fn create_empty(path: &Path) -> io::Result<File> {
+fn open_checked(path: &Path, create: bool) -> io::Result<File> {
     let mut options = OpenOptions::new();
-    options.read(true).write(true).create_new(true);
+    options.read(true).write(create).create_new(create);
     #[cfg(unix)]
     std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
     #[cfg(target_os = "macos")]
-    std::os::unix::fs::OpenOptionsExt::custom_flags(&mut options, libc::O_NOFOLLOW_ANY);
+    std::os::unix::fs::OpenOptionsExt::custom_flags(&mut options, libc::O_NOFOLLOW_ANY | libc::O_NONBLOCK);
     options.open(path)
 }
 

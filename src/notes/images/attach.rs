@@ -123,6 +123,10 @@ pub(crate) fn open_image(path: &Path) -> io::Result<fs::File> {
         options.custom_flags(libc::O_NONBLOCK);
     }
     let file = options.open(path)?;
+    check_image_file(file)
+}
+
+fn check_image_file(file: fs::File) -> io::Result<fs::File> {
     let meta = file.metadata()?;
     if !meta.is_file() {
         return Err(io::Error::other("It isn't a file"));
@@ -243,6 +247,10 @@ impl NoteStore {
         // Everything below reads this one file, even if the path is given
         // to another file meanwhile (a sync app replacing it, say).
         let file = open_image(source).map_err(|e| if e.kind() == io::ErrorKind::Other { refuse(e.to_string()) } else { e })?;
+        self.add_open_image(note_rel, source, file, storage, shared_folder)
+    }
+
+    fn add_open_image(&self, note_rel: &str, source: &Path, file: fs::File, storage: ImageStorage, shared_folder: &str) -> io::Result<Added> {
         let len = file.metadata()?.len();
         let kind = sniff_file(&file, source)?.ok_or_else(|| refuse(format!("It isn't an image ({SHOWN_FORMATS})")))?;
         let original = source.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
@@ -362,8 +370,7 @@ impl NoteStore {
     /// The identity of the file (not a link or folder) at `rel`, to know
     /// it again later.
     pub(crate) fn identity_of(&self, rel: &str) -> Option<u64> {
-        let meta = fs::symlink_metadata(self.abs(rel).ok()?).ok()?;
-        meta.is_file().then(|| file_identity(&meta))
+        self.item_identity(rel, false)
     }
 
     /// Remove the copy at `rel` (relative to the notes root), made for a
@@ -621,21 +628,40 @@ impl NoteStore {
         let mut incomplete = false;
         let mut map = vec![(from.to_owned(), to.to_owned())];
         let mut created = Vec::new();
-        let mut seen = std::collections::HashSet::new();
-        let result = (|| {
-            for image in crate::notes::markdown::images(&text) {
-                let Some(dest) = links::parse_destination(&text[image.dest]) else { continue };
+        let mut images = std::collections::BTreeSet::new();
+        let owned = format!("{}/", assets_rel(from).ok_or_else(|| refuse("No image folder"))?);
+        let mut collect = |body: &str, historical: bool| {
+            for image in crate::notes::markdown::images(body) {
+                let Some(dest) = links::parse_destination(&body[image.dest]) else { continue };
                 let links::Target::Relative(path) = dest.target else { continue };
                 let Some(rel) = links::resolve(from, &path).rel() else { continue };
-                if rel.split('/').any(|part| part.starts_with('.')) || !seen.insert(rel.clone()) {
+                if rel.split('/').any(|part| part.starts_with('.')) {
                     continue;
                 }
-                let source = self.abs(&rel)?;
+                // A future note with the old name may take the old assets
+                // folder to the trash. Keep existing version-only images too.
+                if historical && (!rel.starts_with(&owned) || self.identity_of(&rel).is_none()) {
+                    continue;
+                }
+                images.insert(rel);
+            }
+        };
+        collect(&text, false);
+        for version in self.versions(from)? {
+            collect(&self.version_text(from, &version)?, true);
+        }
+        let root = self.root.canonicalize()?;
+        let result = (|| {
+            for rel in images {
+                self.abs(&rel)?;
+                let source = root.join(&rel);
                 if !existing && !made_folder {
                     fs::create_dir(&dir)?;
                     made_folder = true;
                 }
-                let added = self.add_image(to, &source, ImageStorage::NoteFolder, "")
+                let added = crate::notes::outside::read_checked(&source)
+                    .and_then(check_image_file)
+                    .and_then(|file| self.add_open_image(to, &source, file, ImageStorage::NoteFolder, ""))
                     .map_err(|e| refuse(format!("Could not copy “{rel}”: {e}")))?;
                 if let Some(part) = added.staged {
                     let _ = fs::remove_file(part);
@@ -985,7 +1011,10 @@ mod tests {
         assert_eq!(fs::read_dir(root.join("Cells.assets")).unwrap().count(), 1);
         assert_eq!(store.read(note).unwrap(), text);
         fs::write(root.join("Lab/b.png"), png(3)).unwrap();
+        fs::write(root.join("Lab/Cells.assets/old.png"), png(4)).unwrap();
+        store.keep_version(note, b"![old](Cells.assets/old.png)", None, None).unwrap();
         store.move_copying_images(note, "").unwrap();
+        assert_eq!(fs::read(root.join("Cells.assets/old.png")).unwrap(), png(4));
         assert_eq!(fs::read(root.join("Lab/Cells.assets/a.png")).unwrap(), png(1));
         assert_eq!(fs::read(root.join("Cells.assets/a.png")).unwrap(), png(2));
         assert_eq!(fs::read(root.join("Cells.assets/b.png")).unwrap(), png(3));

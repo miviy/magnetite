@@ -5803,8 +5803,11 @@ mod tests {
         editor::jump_to(&mut st.editor, end);
 
         // The note with the pictures gets a new name.
+        request_move(&mut st, "Review.md".into(), "Photos".into(), None);
         st.notes_ui.rename = Some(Rename { rel: "Cells.md".into(), buf: "Biology".into(), orig: "Cells".into(), focus: false });
         commit_rename(&mut st);
+        let ConfirmAction::MoveNote { source, .. } = st.confirm.take().unwrap().action else { panic!() };
+        assert_eq!(Some(source), st.notes.identity_of("Review.md"));
         assert!(notes.join("Biology.assets/own.png").is_file());
         let review = review.replacen("./Cells.assets/", "Biology.assets/", 1);
         assert_eq!(st.notes.read("Review.md").unwrap(), review);

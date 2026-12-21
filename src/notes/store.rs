@@ -614,8 +614,27 @@ impl NoteStore {
     }
 
     pub(crate) fn folder_identity(&self, rel: &str) -> Option<u64> {
-        let meta = fs::symlink_metadata(self.abs(rel).ok()?).ok()?;
-        meta.is_dir().then(|| file_identity(&meta))
+        self.item_identity(rel, true)
+    }
+
+    pub(super) fn item_identity(&self, rel: &str, folder: bool) -> Option<u64> {
+        let path = self.abs(rel).ok()?;
+        let meta = fs::symlink_metadata(&path).ok()?;
+        if !(if folder { meta.is_dir() } else { meta.is_file() }) {
+            return None;
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            use windows_sys::Win32::Storage::FileSystem::{FILE_FLAG_BACKUP_SEMANTICS, FILE_READ_ATTRIBUTES};
+            let file = fs::OpenOptions::new().access_mode(FILE_READ_ATTRIBUTES)
+                .custom_flags(FILE_FLAG_BACKUP_SEMANTICS).open(path).ok()?;
+            let info = super::outside::file_info(&file)?;
+            let index = (u64::from(info.nFileIndexHigh) << 32) | u64::from(info.nFileIndexLow);
+            Some(index ^ u64::from(info.dwVolumeSerialNumber).rotate_left(32))
+        }
+        #[cfg(not(windows))]
+        Some(file_identity(&meta))
     }
 
     /// Move a note or folder into another folder ("" = root). Returns new rel.

@@ -240,10 +240,17 @@ fn rewrite_on_disk(st: &mut AppState, rel: &str, versioned: bool, edit: impl FnO
         hashes = Some((hash_str(text), hash_str(&new)));
         Some(new)
     };
+    let pending = st.confirm.as_mut().and_then(|confirm| match &mut confirm.action {
+        ConfirmAction::MoveNote { rel: selected, source, .. } if selected == rel => Some(source),
+        _ => None,
+    }).filter(|id| st.notes.identity_of(rel) == Some(**id));
     let wrote = if versioned { st.notes.rewrite(rel, edit) } else { st.notes.rewrite_unversioned(rel, edit) }?;
     // A note named from its first line is recognized by its content: the
     // naming record follows the rewrite, if it described the old content.
     if let (true, Some((old, new))) = (wrote, hashes) {
+        if let (Some(source), Some(id)) = (pending, st.notes.identity_of(rel)) {
+            *source = id;
+        }
         if let Some(record) = st.store.auto_note_names.get_mut(crate::notes::path_key(rel).as_ref()) {
             if record.hash == Some(old) {
                 record.hash = Some(new);
