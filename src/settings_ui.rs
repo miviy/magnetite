@@ -113,6 +113,7 @@ struct Pending {
     /// Run the welcome again.
     welcome: bool,
     export: bool,
+    calendar: Option<apps::CalendarAction>,
     test_notification: bool,
     open_archive: bool,
     /// Add a font file, or check one again.
@@ -184,7 +185,7 @@ pub fn show(ctx: &egui::Context, st: &mut AppState) {
                     }
                     SettingsTab::Layout => general::layout(ui, &mut s, &defaults, &mut jump),
                     SettingsTab::Tasks => apps::tasks(ui, &mut s, &defaults),
-                    SettingsTab::Calendar => apps::calendar(ui, &mut s, &defaults, &mut jump),
+                    SettingsTab::Calendar => pending.calendar = apps::calendar(ui, &mut s, &defaults, &mut jump),
                     SettingsTab::Notes => notes::page(ui, &mut s, &defaults),
                     SettingsTab::Focus => apps::focus(ui, &mut s, &defaults, &mut jump),
                     SettingsTab::Notifications => pending.test_notification = apps::notifications(ui, &mut s, &defaults, &mut jump),
@@ -649,6 +650,16 @@ fn run_pending(ctx: &egui::Context, st: &mut AppState, p: Pending) {
     }
     if p.export {
         export_tasks(st);
+    }
+    if let Some(action) = p.calendar {
+        use crate::views::calendar::planner;
+        st.show_settings = false;
+        st.section = crate::state::Section::Calendar;
+        match action {
+            apps::CalendarAction::Subscribe => planner::open_subscribe(st),
+            apps::CalendarAction::Import => st.cal.request_import = true,
+            apps::CalendarAction::Export => planner::open_export(st),
+        }
     }
     if p.test_notification {
         crate::reminders::notify("\u{23f0} Test notification", "Reminders from Magnetite will look like this.");
