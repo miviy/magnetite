@@ -823,7 +823,8 @@ numbers in place.
   customizable tools, and take the same steps as the keys. In source editing the history is the
   `TextEdit`'s own: `step_history` passes over its points where only the caret moved, and
   `SourceHistory` remembers whether there is more to undo or redo, because reading the
-  `TextEdit`'s history copies every text in it (done for a step, never for a frame).
+  `TextEdit`'s history copies every text in it. That is done for a step, an editor command
+  (`checkpoint`) or links rewritten from outside, never for a frame or plain typing.
 * Pictures come from `notes/images`, as in the source editor and reading view (see "Images in
   notes" below). A plain line of nothing but images (`rich::pictures_line`) is a block of
   pictures; images in a line or table are drawn under it (`Formatted::place_pictures`), lined up
