@@ -1545,8 +1545,8 @@ impl MagnetiteApp {
             ConfirmAction::EmptyNoteTrash(names) => {
                 let result = crate::notes::ui::trash::delete(st, &names);
                 match result {
-                    Ok(n) => st.toast(format!("Trash emptied ({n} item(s))")),
-                    Err(e) => st.toast_err(format!("Could not empty trash: {e}")),
+                    Ok(n) => st.toast(format!("Permanently deleted {n} item{}", if n == 1 { "" } else { "s" })),
+                    Err(e) => st.toast_err(format!("Could not permanently delete everything: {e}")),
                 }
             }
         }
@@ -3794,6 +3794,8 @@ mod entry_tests {
         let folder = notes.create_dir("", "Journal").unwrap();
         let rel = notes.create_note(&folder, "Walk", crate::notes::format::Format::Markdown, "Trees").unwrap();
         notes.trash(&rel).unwrap();
+        let other = notes.create_note("", "Old list", crate::notes::format::Format::Markdown, "Milk").unwrap();
+        notes.trash(&other).unwrap();
         w.frame(vec![]);
         w.frame(vec![]);
         w.click_text("Trash");
@@ -3804,6 +3806,18 @@ mod entry_tests {
         assert!(w.shows("Empty trash?"));
         w.click_text("Cancel");
         w.frame(vec![]);
+        assert_eq!(w.app.st.notes.trash_items().len(), 2);
+        // Just one of them, from the icon at the end of its row.
+        let row = super::layout_tests::label_center(w.last.as_ref().unwrap(), "Old list");
+        let restore = super::layout_tests::label_center(w.last.as_ref().unwrap(), "Restore");
+        let erase = egui::pos2(restore.x + 56.0, row.y + 9.0);
+        w.press(erase, true);
+        w.press(erase, false);
+        w.frame(vec![]);
+        assert!(w.shows("Delete permanently?") && w.shows("“Old list” will be permanently deleted. This can't be undone."));
+        w.click_text("Delete permanently");
+        w.frame(vec![]);
+        assert!(w.app.st.notes_ui.show_trash && !w.shows("Old list") && w.shows("Walk"));
         assert_eq!(w.app.st.notes.trash_items().len(), 1);
         w.click_text("Restore");
         assert_eq!(w.note_text(), "Trees");

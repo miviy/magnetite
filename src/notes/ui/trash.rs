@@ -1,13 +1,47 @@
 //! Trash stays separate from the notebook tree and the open editor.
 
-use super::{ago_naive, apply, display_name, document_icon, paint_truncated, relocate_auto_names, Action};
+use super::{ago_naive, apply, display_name, document_icon, paint_truncated, plural, relocate_auto_names, Action};
 use crate::icons::{self, Icon};
 use crate::notes::format::Format;
 use crate::notes::store::{parent_rel, trash_deleted_at, TRASH_DIR};
-use crate::state::AppState;
+use crate::state::{AppState, Confirm, ConfirmAction};
 use crate::theme::{self, Palette};
 use chrono::NaiveDateTime;
 use eframe::egui::{self, pos2, vec2, Align, FontId, Layout, Rect, RichText, Sense};
+
+pub(crate) fn open(st: &mut AppState) {
+    st.notes_ui.trash = None; // read it again
+    st.notes_ui.show_trash = true;
+}
+
+/// Ask before permanently deleting one item, or everything in the list the
+/// user is looking at.
+pub(super) fn ask_delete(st: &mut AppState, only: Option<&str>) {
+    let items = st.notes_ui.trash.get_or_insert_with(|| st.notes.trash_items());
+    // Each item is confirmed together with its identity, so a different
+    // item that later takes the same name is not deleted.
+    let found: Vec<(&str, (String, u64))> = items
+        .iter()
+        .filter(|(name, _)| only.is_none_or(|only| only == name))
+        .filter_map(|(name, origin)| Some((origin.as_str(), (name.clone(), st.notes.trash_identity(name)?))))
+        .collect();
+    let (title, what, label) = match (only, found.first()) {
+        (_, None) => {
+            // Restored or deleted by another program since it was listed.
+            st.notes_ui.trash = None;
+            return;
+        }
+        (Some(_), Some((origin, _))) => ("Delete permanently?", format!("\u{201c}{}\u{201d}", display_name(origin)), "Delete permanently"),
+        (None, _) => ("Empty trash?", plural(found.len(), "item"), "Empty trash"),
+    };
+    let confirm = Confirm {
+        title: title.into(),
+        message: format!("{what} will be permanently deleted. This can't be undone."),
+        confirm_label: label.into(),
+        action: ConfirmAction::EmptyNoteTrash(found.into_iter().map(|(_, item)| item).collect()),
+    };
+    st.confirm = Some(confirm);
+}
 
 /// Manual and automatic removal both forget only names that actually went
 /// away, including when an error stopped deletion part way through.
@@ -22,15 +56,24 @@ pub(crate) fn delete(st: &mut AppState, items: &[(String, u64)]) -> std::io::Res
     result
 }
 
-/// Use the existing housekeeping pass, without an extra wake-up. Never
-/// act on a value being dragged in Settings or interrupt a restore.
+/// Delete what has been in the trash longer than Settings allows, at most
+/// once an hour (see [`crate::notes::store::NoteStore::expired_trash`] for
+/// what that takes). Uses the existing housekeeping pass, without an extra
+/// wake-up.
 pub(crate) fn expire(st: &mut AppState) {
     let days = st.settings.trash_retention_days;
     if days == 0 {
-        st.notes_ui.trash_check = None;
+        if st.notes_ui.trash_check.take().is_some() {
+            st.notes.forget_trash_check();
+        }
         return;
     }
-    if st.show_settings || st.settings_dirty || st.notes_ui.show_trash || st.confirm.is_some() {
+    // Never act on a limit still being set, while the user is looking at the
+    // trash or about to change folders, or for a section that is turned off
+    // (it keeps its data).
+    let busy = st.show_settings || st.settings_dirty || st.notes_ui.show_trash || st.confirm.is_some()
+        || st.welcome.is_some() || st.folder_dialog.is_some() || st.folder_request.is_some();
+    if busy || !st.settings.notes_section {
         return;
     }
     if let Some((last, previous)) = st.notes_ui.trash_check {
@@ -38,13 +81,16 @@ pub(crate) fn expire(st: &mut AppState) {
             return;
         }
     }
+    // An hour that comes twice (summer time ends) is taken as the first.
+    let Some(now) = st.now.and_local_timezone(chrono::Local).earliest() else { return };
     st.notes_ui.trash_check = Some((st.now, days));
-    let Some(cutoff) = st.now.checked_sub_days(chrono::Days::new(days.into())) else { return };
-    let result = st.notes.expired_trash(cutoff).and_then(|items| {
+    let result = st.notes.expired_trash(days, now).and_then(|items| {
         if items.is_empty() { Ok(0) } else { delete(st, &items) }
     });
     if let Err(e) = result {
-        st.toast_err(format!("Could not automatically delete expired items from Trash: {e}"));
+        if !std::mem::replace(&mut st.notes_ui.trash_failed, true) {
+            st.toast_err(format!("Could not automatically delete old items from the trash: {e}"));
+        }
     }
 }
 
@@ -61,7 +107,9 @@ pub(crate) fn show(ctx: &egui::Context, st: &mut AppState) {
         let n = items.len();
         ui.horizontal(|ui| {
             ui.heading("Trash");
-            ui.label(RichText::new(if n == 1 { "1 item".into() } else { format!("{n} items") }).color(pal.muted));
+            if n > 0 {
+                ui.label(RichText::new(plural(n, "item")).color(pal.muted));
+            }
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 if icons::button(ui, Icon::Close, false, "Close Trash (Esc)").clicked() {
                     ui.close();
@@ -87,9 +135,7 @@ pub(crate) fn show(ctx: &egui::Context, st: &mut AppState) {
                     .show_rows(ui, 52.0, n, |ui, range| {
                         for i in range {
                             let (name, origin) = &items[i];
-                            if row(ui, name, origin, st.now, &pal) {
-                                action = Some(Action::Restore(name.clone()));
-                            }
+                            action = row(ui, name, origin, st.now, st.settings.trash_retention_days, &pal).or(action.take());
                         }
                     });
             });
@@ -109,7 +155,7 @@ pub(crate) fn show(ctx: &egui::Context, st: &mut AppState) {
             if n > 0 {
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     if ui.button(RichText::new("Empty trash…").color(pal.danger)).clicked() {
-                        action = Some(Action::EmptyTrash);
+                        action = Some(Action::EmptyTrash(None));
                     }
                 });
             }
@@ -124,16 +170,17 @@ pub(crate) fn show(ctx: &egui::Context, st: &mut AppState) {
     }
 }
 
-fn row(ui: &mut egui::Ui, name: &str, origin: &str, now: NaiveDateTime, pal: &Palette) -> bool {
+fn row(ui: &mut egui::Ui, name: &str, origin: &str, now: NaiveDateTime, days: u32, pal: &Palette) -> Option<Action> {
     let (rect, response) = ui.allocate_exact_size(vec2(ui.available_width(), 52.0), Sense::hover());
     let p = ui.painter();
-    if response.hovered() {
+    if response.contains_pointer() {
         p.rect_filled(rect, theme::radius(), pal.card_hover);
     }
     let y = rect.center().y;
     let icon = Format::of(origin).map_or(Icon::Folder, |doc| document_icon(Some(doc)));
     icons::paint(p, pos2(rect.left() + 16.0, y), icon, pal.muted);
-    let button = Rect::from_center_size(pos2(rect.right() - 48.0, y), vec2(72.0, 26.0));
+    let erase = Rect::from_center_size(pos2(rect.right() - 20.0, y), vec2(28.0, 26.0));
+    let button = Rect::from_center_size(pos2(erase.left() - 42.0, y), vec2(72.0, 26.0));
     let x = rect.left() + 34.0;
     let width = button.left() - 12.0 - x;
     let parent = parent_rel(origin);
@@ -153,9 +200,17 @@ fn row(ui: &mut egui::Ui, name: &str, origin: &str, now: NaiveDateTime, pal: &Pa
         ui.label(origin);
         if let Some(t) = deleted {
             ui.label(format!("Deleted {}", t.format("%b %-d, %Y at %H:%M")));
+            // "At least": the limit runs from any later change to the item.
+            if let Some(end) = t.checked_add_days(chrono::Days::new(days.into())).filter(|end| days > 0 && *end > now) {
+                ui.label(format!("Kept until at least {}", end.format("%b %-d, %Y")));
+            }
         }
     });
-    ui.place(button, egui::Button::new("Restore")).on_hover_text(format!("Restore to {origin}")).clicked()
+    if ui.place(button, egui::Button::new("Restore")).on_hover_text(format!("Restore to {origin}")).clicked() {
+        return Some(Action::Restore(name.to_owned()));
+    }
+    let erase = ui.place(erase, |ui: &mut egui::Ui| icons::button(ui, Icon::Trash, false, "Delete permanently\u{2026}"));
+    erase.clicked().then(|| Action::EmptyTrash(Some(name.to_owned())))
 }
 
 #[cfg(test)]
@@ -165,63 +220,69 @@ mod tests {
     use std::fs;
 
     #[test]
-    fn expiry_uses_time_in_trash_and_only_removes_recognised_items() {
+    fn automatic_deletion_waits_for_the_user_and_forgets_names() {
         let root = std::env::temp_dir().join(format!("magnetite-trash-expiry-{}", std::process::id()));
         let _ = fs::remove_dir_all(&root);
         let mut st = AppState::new(Storage::new(root.clone()));
-        let trash = st.notes.root.join(TRASH_DIR);
-        fs::create_dir_all(&trash).unwrap();
-        let old = "20260101-090000-2 Draft.md";
-        let folder = "20251230-100000 Notebook";
-        let recent = "20260101-090001 New.txt";
-        let unknown = "20240101-010101bad Unrecognised.md";
-        let orphan = "20240101-010101 Orphan.assets";
-        for name in [old, folder, recent, unknown] {
-            fs::write(trash.join(format!(".{name}.origin")), "Draft.md").unwrap();
-        }
-        for name in [old, recent, unknown] {
-            fs::write(trash.join(name), "contents").unwrap();
-        }
-        for name in [orphan, folder] {
-            fs::create_dir(trash.join(name)).unwrap();
-            fs::write(trash.join(name).join("Child.md"), "contents").unwrap();
-        }
-        let key = format!("{TRASH_DIR}/{old}");
-        st.store.auto_note_names.insert(key.clone(), crate::model::AutoName::new("Draft", None));
-        st.store.note_aliases.insert("First".into(), format!("{TRASH_DIR}/{folder}/Child.md"));
-        st.notes_ui.trash = Some(st.notes.trash_items());
-        st.now = trash_deleted_at(old).unwrap() + chrono::Duration::days(7);
-        expire(&mut st);
-        assert!(st.notes_ui.trash_check.is_none());
-        assert!(trash.join(old).exists());
+        let draft = st.notes.create_note("", "Draft", Format::Markdown, "x").unwrap();
+        let folder = st.notes.create_dir("", "Notebook").unwrap();
+        st.notes.create_note(&folder, "Child", Format::Markdown, "x").unwrap();
+        let draft = st.notes.trash(&draft).unwrap();
+        let folder = st.notes.trash(&folder).unwrap();
+        st.store.auto_note_names.insert(draft.clone(), crate::model::AutoName::new("Draft", None));
+        st.store.note_aliases.insert("First".into(), format!("{folder}/Child.md"));
+        let (hour, start) = (chrono::Duration::hours(1), crate::model::now() + chrono::Duration::days(8));
+        let left = |st: &AppState| st.notes.trash_items().len();
 
+        // Never, by default.
+        for n in 0..3 {
+            st.now = start + hour * n;
+            expire(&mut st);
+        }
+        assert!(st.notes_ui.trash_check.is_none() && left(&st) == 2);
+
+        // Not while anything about it is being decided, nor for a section
+        // that is off.
         st.settings.trash_retention_days = 7;
-        st.show_settings = true;
-        expire(&mut st);
-        st.show_settings = false;
+        let busy: [fn(&mut AppState, bool); 5] = [
+            |st, on| st.show_settings = on,
+            |st, on| st.settings_dirty = on,
+            |st, on| st.notes_ui.show_trash = on,
+            |st, on| st.settings.notes_section = !on,
+            |st, on| if on { ask_delete(st, None) } else { st.confirm = None },
+        ];
+        for (i, set) in busy.iter().enumerate() {
+            set(&mut st, true);
+            expire(&mut st);
+            assert!(st.notes_ui.trash_check.is_none(), "{i}");
+            set(&mut st, false);
+        }
+
+        st.now = start;
         st.settings_dirty = true;
-        expire(&mut st);
-        assert!(trash.join(old).exists());
         assert!(st.save_all());
         assert_eq!(st.storage.load_settings().0.trash_retention_days, 7);
         expire(&mut st);
-        assert!(st.notes_ui.trash.is_none());
-        assert!(!st.store.auto_note_names.contains_key(&key));
-        assert!(st.store.note_aliases.is_empty());
-        for name in [old, folder] {
-            assert!(!trash.join(name).exists());
-            assert!(!trash.join(format!(".{name}.origin")).exists());
-        }
-        for name in [recent, unknown, orphan] {
-            assert!(trash.join(name).exists());
-        }
-
-        st.now += chrono::Duration::minutes(1);
+        assert_eq!(left(&st), 2, "the first look only takes note of them");
+        // Turned off and on again, it starts over.
+        st.settings.trash_retention_days = 0;
         expire(&mut st);
-        assert!(trash.join(recent).exists(), "checks are throttled");
-        st.now += chrono::Duration::hours(1);
+        st.settings.trash_retention_days = 7;
+        st.now += hour;
         expire(&mut st);
-        assert!(!trash.join(recent).exists());
+        assert_eq!(left(&st), 2);
+        st.now += hour / 2;
+        expire(&mut st);
+        assert_eq!(left(&st), 2, "looks are an hour apart");
+        // The second look can be in another run of the app.
+        st.notes_ui.trash_check = None;
+        st.now += hour / 2;
+        st.notes_ui.trash = Some(st.notes.trash_items());
+        expire(&mut st);
+        assert_eq!(left(&st), 0);
+        assert!(st.notes_ui.trash.is_none() && st.toasts.is_empty());
+        assert!(st.store.auto_note_names.is_empty() && st.store.note_aliases.is_empty());
+        assert_eq!(fs::read_dir(st.notes.root.join(TRASH_DIR)).unwrap().count(), 1, "only the check's own note is left");
         fs::remove_dir_all(root).unwrap();
     }
 }
