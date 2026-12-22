@@ -99,7 +99,7 @@ pub(super) fn move_with(st: &mut AppState, rel: &str, dest: &str, agreed: Option
         links_after(st, &[(rel.to_owned(), new_rel.clone())], &[]);
     }
     // The saved text may give the note a new automatic name (at its new path).
-    if saved_changes {
+    if saved_changes || super::rename_pending(st) {
         follow_first_line(st);
     }
     let moved = moved.map_err(|e| OpError::Failed(e.to_string()))?;

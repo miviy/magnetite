@@ -221,7 +221,8 @@ pub enum FileDialog {
 
 /// UI state of the notes section (lives in `AppState::notes_ui`).
 pub struct NotesUi {
-    /// Path of the open note whose automatic filename update failed.
+    /// Path of the open note whose automatic filename update failed, or
+    /// waits for a move.
     rename_pending: std::collections::BTreeSet<String>,
     /// Set by New note (its shortcut, the palette, the buttons), a template
     /// and the daily note: made once the page is drawn.
@@ -3311,8 +3312,15 @@ fn follow_question(st: &mut AppState, old: &str, new: &str) {
 pub(crate) fn confirm_move(st: &mut AppState, copy_images: bool) {
     let Some(ConfirmAction::MoveNote { rel, .. }) = st.confirm.as_ref().map(|c| &c.action) else { return };
     // While the question is still there to follow the save.
-    if st.open_note.as_ref().is_some_and(|n| n.rel == *rel) && !st.flush_note() {
-        return;
+    if let Some(before) = st.open_note.as_ref().filter(|n| n.rel == *rel).map(|n| n.saved_hash) {
+        if !st.flush_note() {
+            return;
+        }
+        // The saved text may give the note a new automatic name, which waits
+        // for the move so that it still finds its source.
+        if let Some(note) = st.open_note.as_ref().filter(|n| n.saved_hash != before) {
+            st.notes_ui.rename_pending.insert(note.rel.clone());
+        }
     }
     if let Some(Confirm { action: ConfirmAction::MoveNote { rel, dest, at, chosen, .. }, .. }) = st.confirm.take() {
         finish_move(st, &rel, &dest, at, Some((chosen, copy_images)));
@@ -5698,6 +5706,27 @@ mod tests {
         confirm_move(&mut st, false);
         assert_eq!(std::fs::read_to_string(notes.join("Lab/A.md")).unwrap(), "edited again");
         let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// An edit saved by agreeing to a move still names the note.
+    #[test]
+    fn a_confirmed_move_applies_the_automatic_name() {
+        let root = std::env::temp_dir().join(format!("magnetite-move-auto-name-{}", std::process::id()));
+        for copy_images in [false, true] {
+            let _ = std::fs::remove_dir_all(&root);
+            let mut st = AppState::new(crate::storage::Storage::new(root.clone()));
+            st.notes.create_dir("", "Lab").unwrap();
+            let chem = st.notes.create_dir("", "Chem").unwrap();
+            new_note(&mut st, Some(&chem), NewName::FirstLine(UNTITLED), Format::Markdown, "", Caret::Start).unwrap();
+            let rel = st.open_note.as_ref().unwrap().rel.clone();
+            request_move(&mut st, rel, "Lab".into(), None);
+            st.open_note.as_mut().unwrap().text = "Titration".into();
+            confirm_move(&mut st, copy_images);
+            assert_eq!(st.open_note.as_ref().unwrap().rel, "Lab/Titration.md");
+            assert_eq!(st.notes.read("Lab/Titration.md").unwrap(), "Titration");
+            assert!(!rename_pending(&st));
+        }
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     /// An import may still take back the file it made, so a note never
