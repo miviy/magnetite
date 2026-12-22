@@ -40,7 +40,7 @@ use crate::model::{ImageDisplay, Settings};
 use crate::shortcuts::{Action as Shortcut, Active, Chord, Keymap, Scope};
 use find::FindBar;
 pub(crate) use suggest::Links;
-use toolbar::Action;
+use toolbar::{Action, HistoryAction, HistoryButtons};
 
 #[cfg(test)]
 pub(super) use super::markdown::outline;
@@ -69,6 +69,8 @@ pub struct EditorState {
     rename_after_input: bool,
     /// A toolbar command picked in the note bar, applied by `show`.
     pending: Option<Action>,
+    history_action: Option<HistoryAction>,
+    source_history: HistoryButtons,
     /// A LaTeX document's reading view, rebuilt when its text changes.
     latex_view: Option<(TextKey, latex::Reading)>,
     /// The selection was moved from outside (the text was rewritten): hand
@@ -333,6 +335,20 @@ struct ParagraphAtCaret {
 /// work in the document's format, as many as fit in `budget` points. The
 /// picked command is applied to the text by the next [`show`].
 pub(super) fn toolbar(ui: &mut egui::Ui, note: &OpenNote, ed: &mut EditorState, tools: &[Tool], budget: f32, keymap: &Keymap) {
+    let start = ui.cursor().left();
+    let buttons = if ed.reset_widget || !settled(ed) {
+        HistoryButtons::default()
+    } else if ed.formatted_mode == Some(true) {
+        ed.rich.history_buttons()
+    } else {
+        ed.source_history
+    };
+    ed.history_action = toolbar::history(ui, buttons);
+    if tools.is_empty() {
+        return;
+    }
+    crate::icons::separator(ui);
+    let budget = budget - (ui.cursor().left() - start);
     let level = caret_level(note, ed);
     if let Some(action) = toolbar::show(ui, ed.format, level, tools, budget, keymap) {
         ed.pending = Some(action);
@@ -834,6 +850,7 @@ pub fn show(
         // Input the formatted editor hasn't written (an unfinished input
         // method composition) is dropped, never written in a later frame.
         ed.rich.reset_history();
+        ed.history_action = None;
         if ed.formatted_mode.is_some() && !ed.composing {
             // Switching modes keeps the text and the caret's place in it; the
             // two undo histories start over, since neither knows the other's
@@ -850,11 +867,13 @@ pub fn show(
         // A single slot also releases the previous note's undo data. An undo
         // after switching or externally reloading can never restore another note.
         egui::text_edit::TextEditState::default().store(ui.ctx(), id);
+        ed.source_history = HistoryButtons::default();
         ed.reset_widget = false;
     }
     ed.images.begin_frame();
     // Last frame's typing: the caret it left says where it went.
     ed.marks.follow_near(&note.text, commands::byte_at(&note.text, ed.selection.end));
+    let mut used_history = false;
     let area = ui.available_rect_before_wrap();
     let body_focused = if formatted { ed.focused && !is_reading(ed) } else { ui.memory(|m| m.has_focus(id)) };
     if formatted && body_focused {
@@ -972,6 +991,7 @@ pub fn show(
         finish(ui, note, ed, &mut output);
         return output;
     }
+    let history_action = ed.history_action.take().filter(|_| !ed.composing && !is_reading(ed));
     ed.find.visible_only = false;
     let style = Style::from_ui(ui, settings);
     if !is_reading(ed) {
@@ -1096,6 +1116,9 @@ pub fn show(
         }
         if std::mem::take(&mut ed.reselect) || scroll_to.is_some() {
             select(ui.ctx(), id, &ed.selection);
+        }
+        if history_action.is_some() {
+            ed.focus_body = true;
         }
         if std::mem::take(&mut ed.focus_body) {
             ui.memory_mut(|m| m.request_focus(id));
@@ -1226,7 +1249,21 @@ pub fn show(
                     .font(font)
                     .layouter(&mut layouter);
                 let ctx = ui.ctx().clone();
-                let r = keep_focus(&ctx, !ed.deferred_input.is_empty(), || edit.show(ui));
+                // Give just this TextEdit the same command as a keyboard press.
+                // It restores the cursor too, without adding a checkpoint.
+                if let Some(action) = history_action {
+                    ui.input_mut(|i| i.events.push(egui::Event::Key {
+                        key: Key::Z, physical_key: None, pressed: true, repeat: false, modifiers: action.modifiers(),
+                    }));
+                }
+                let history_key = ui.input(|i| i.events.iter().any(|event| matches!(event,
+                    egui::Event::Key { key: Key::Z | Key::Y, pressed: true, modifiers, .. } if modifiers.command
+                )));
+                let hold = history_action.is_some() || !ed.deferred_input.is_empty();
+                let r = keep_focus(&ctx, hold, || edit.show(ui));
+                if history_action.is_some() {
+                    ui.input_mut(|i| i.events.pop());
+                }
                 if let Some((page, slot)) = rules {
                     paper::under_text(ui, slot, page, r.galley_pos, &r.galley, style.line_height(ui));
                 }
@@ -1235,7 +1272,22 @@ pub fn show(
                 output.changed |= response.changed();
                 if let Some(cursor) = r.cursor_range {
                     let range = cursor.as_sorted_char_range();
-                    ed.selection = range.start.0..range.end.0;
+                    let selection = range.start.0..range.end.0;
+                    if history_key {
+                        used_history = true;
+                        // undoer() clones the whole history. Inspect it only on
+                        // undo/redo, never on every frame or every keystroke.
+                        let history = r.state.undoer();
+                        let current = (cursor, note.text.clone());
+                        ed.source_history = HistoryButtons {
+                            undo: history.has_undo(&current),
+                            redo: history.has_redo(&current),
+                        };
+                    } else if ed.selection != selection {
+                        // TextEdit includes the cursor in its undo points.
+                        ed.source_history.redo = false;
+                    }
+                    ed.selection = selection;
                 }
                 if format.spell_checked() && crate::spell::active() {
                     let caret = (ed.focused && !ed.composing).then_some(ed.selection.end);
@@ -1349,6 +1401,9 @@ pub fn show(
             // A found file goes to this image even if the text moves meanwhile.
             other => output.images.push(mark_image_request(ed, note, other)),
         }
+    }
+    if output.changed && !formatted && !used_history {
+        ed.source_history = HistoryButtons { undo: true, redo: false };
     }
     finish(ui, note, ed, &mut output);
     output
@@ -1524,6 +1579,8 @@ mod tests {
         shapes: Vec<egui::epaint::ClippedShape>,
         /// Width of a panel beside the editor, like the heading outline.
         side_panel: Option<f32>,
+        with_toolbar: bool,
+        buttons: Option<[egui::Response; 2]>,
     }
 
     impl Harness {
@@ -1556,6 +1613,8 @@ mod tests {
                 created: None,
                 shapes: Vec::new(),
                 side_panel: None,
+                with_toolbar: false,
+                buttons: None,
             };
             jump_to(&mut h.editor, text.chars().count());
             h.frame(Vec::new(), Modifiers::NONE);
@@ -1585,6 +1644,13 @@ mod tests {
                     if let Some(width) = self.side_panel {
                         // As the note page does with its heading outline.
                         egui::Panel::right("side").resizable(false).exact_size(width).show(ui, |_| {});
+                    }
+                    if self.with_toolbar {
+                        ui.horizontal(|ui| toolbar(ui, &self.note, &mut self.editor, &[Tool::Bold], 120.0, &self.keymap));
+                        // Read responses while this pass is still current.
+                        self.buttons = Some([HistoryAction::Undo, HistoryAction::Redo].map(|action| {
+                            ui.ctx().read_response(action.id()).expect("history button")
+                        }));
                     }
                     let active = Active { window: true, note: true, ..Default::default() };
                     let links = self.links.as_ref().map(|(index, notes)| Links { index, notes });
@@ -1654,6 +1720,24 @@ mod tests {
             on_text
         }
 
+        fn history_button(&self, action: HistoryAction) -> &egui::Response {
+            &self.buttons.as_ref().unwrap()[usize::from(action == HistoryAction::Redo)]
+        }
+
+        fn click_history(&mut self, action: HistoryAction) {
+            let button = self.history_button(action);
+            assert!(button.enabled(), "{action:?} disabled in source mode = {}", self.settings.editor_markdown);
+            let pos = button.rect.center();
+            for pressed in [true, false] {
+                self.frame(vec![
+                    Event::PointerMoved(pos),
+                    Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Modifiers::NONE },
+                ], Modifiers::NONE);
+            }
+            self.frame(Vec::new(), Modifiers::NONE);
+            assert!(self.editor.focused);
+        }
+
         fn key(&mut self, modifiers: Modifiers, key: Key) {
             for pressed in [true, false] {
                 self.frame(
@@ -1667,6 +1751,44 @@ mod tests {
                     modifiers,
                 );
             }
+        }
+    }
+
+    #[test]
+    fn history_buttons_share_the_keyboard_history_in_both_editors() {
+        use HistoryAction::{Redo, Undo};
+        for source in [true, false] {
+            let mut h = Harness::new("café");
+            h.settings.editor_markdown = source;
+            h.with_toolbar = true;
+            h.frame(Vec::new(), Modifiers::NONE);
+            assert!(!h.history_button(Undo).enabled());
+            assert!(!h.history_button(Redo).enabled());
+
+            h.frame(vec![Event::Text("!".into())], Modifiers::NONE);
+            h.frame(Vec::new(), Modifiers::NONE);
+            assert_eq!(h.note.text, "café!");
+            h.click_history(Undo);
+            assert_eq!(h.note.text, "café");
+            assert!(!h.history_button(Undo).enabled());
+            h.click_history(Redo);
+            assert_eq!(h.note.text, "café!");
+            assert!(!h.history_button(Redo).enabled());
+
+            h.key(Modifiers::COMMAND, Key::Z);
+            assert_eq!(h.note.text, "café");
+            h.click_history(Redo);
+            assert_eq!(h.note.text, "café!");
+            h.click_history(Undo);
+            h.frame(vec![Event::Text("?".into())], Modifiers::NONE);
+            h.frame(Vec::new(), Modifiers::NONE);
+            assert_eq!(h.note.text, "café?");
+            assert!(!h.history_button(Redo).enabled());
+
+            h.editor.on_note_opened();
+            h.frame(Vec::new(), Modifiers::NONE);
+            assert!(!h.history_button(Undo).enabled());
+            assert!(!h.history_button(Redo).enabled());
         }
     }
 

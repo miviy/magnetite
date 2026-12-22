@@ -2384,7 +2384,8 @@ mod entry_tests {
             std::fs::create_dir_all(root.join("Notes database/QA")).unwrap();
             std::fs::write(root.join("Notes database/QA/T.md"), "say hello there\n").unwrap();
             let mut w = Window::open(&root);
-            w.app.st.settings.note_toolbar.push("case".into());
+            // Keep the menu in view even when the last tools overflow.
+            w.app.st.settings.note_toolbar.insert(0, "case".into());
             w.app.st.settings.editor_markdown = source;
             w.frame(vec![]);
             assert!(w.app.st.open_note("QA/T.md"));

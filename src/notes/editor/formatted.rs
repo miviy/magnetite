@@ -1005,6 +1005,10 @@ impl Formatted {
 // ---------------------------------------------------------------------------
 
 impl Formatted {
+    pub(super) fn history_buttons(&self) -> toolbar::HistoryButtons {
+        toolbar::HistoryButtons { undo: !self.history.undo.is_empty(), redo: !self.history.redo.is_empty() }
+    }
+
     /// Start over after the mode switches: the source editor's history and
     /// this one can't both be right about the same text.
     pub(super) fn reset_history(&mut self) {
@@ -3147,7 +3151,10 @@ pub(super) fn show(
             }
         }
     }
-    if let Some(action) = action {
+    if let Some(step) = ed.history_action.take().filter(|_| !ed.composing && !ime_event) {
+        f.undo(&mut cx, step == toolbar::HistoryAction::Redo);
+        f.want_focus = true;
+    } else if let Some(action) = action {
         f.format(&mut cx, action);
     }
 
