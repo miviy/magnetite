@@ -921,7 +921,8 @@ decoding, textures) and `view` (layout and drawing in the editor and reading vie
   and link rewrites carry it along, but only from the file it named, and `NoteStore::move_chosen`
   checks both again around the move, so an item put in their place meanwhile never moves.
 * **Copy images and move** (`copy_images_and_move`) copies what the note's text links to in the notes
-  folder, never through a link, and what its versions show from its own image folder. A note whose
+  folder, never through a link, and what its versions show from its own image folder. An image that
+  is already missing is reported and passed over; one that can't be read stops the move. A note whose
   links change is written complete under its new name before the original is removed. If it can't
   move, new copies go again. A crash in between can leave spare copies, which a second try reuses.
   Versions are copied for again while their links are rewritten, as a sync app may bring one

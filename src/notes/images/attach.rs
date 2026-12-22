@@ -229,6 +229,8 @@ pub(crate) struct ImageCopies {
     folder: String,
     /// Where the note, and each image copied, was and is (old, new).
     moved: Vec<(String, String)>,
+    /// Images the note's text links to that weren't there to copy.
+    missing: Vec<String>,
     /// The new files among the copies, to take back if the note stays, and
     /// whether their folder is new too.
     made: Vec<(String, Option<u64>)>,
@@ -241,7 +243,7 @@ impl ImageCopies {
     fn new(from: &str, to: &str) -> Option<Self> {
         let (own, folder) = (assets_rel(from)?, assets_rel(to)?);
         let moved = vec![(from.to_owned(), to.to_owned())];
-        Some(Self { from: from.into(), to: to.into(), own, folder, moved, made: Vec::new(), made_folder: false, checked: false })
+        Some(Self { from: from.into(), to: to.into(), own, folder, moved, missing: Vec::new(), made: Vec::new(), made_folder: false, checked: false })
     }
 }
 
@@ -660,8 +662,10 @@ impl NoteStore {
     /// of it) links to and that have no copy yet into the note's new image
     /// folder. Of the images only versions show, those in the note's own
     /// image folder are copied: a later note of the same name may take that
-    /// folder to the trash. The first image of the note's own text that
-    /// can't be copied ends it; a version's others are still copied.
+    /// folder to the trash. An image that isn't there is passed over: its
+    /// link led nowhere already, and still names its old place. The first
+    /// one of the note's own text that can't be copied ends it; a version's
+    /// others are still copied.
     fn copy_linked(&self, text: &str, version: bool, copies: &mut ImageCopies) -> io::Result<()> {
         let mut result = Ok(());
         for image in crate::notes::markdown::images(text) {
@@ -676,7 +680,10 @@ impl NoteStore {
             if !own && (version || rel.split('/').any(|part| part.starts_with('.'))) {
                 continue;
             }
-            if version && self.identity_of(&rel).is_none() {
+            if self.is_missing(&rel) {
+                if !version && !copies.missing.contains(&rel) {
+                    copies.missing.push(rel);
+                }
                 continue;
             }
             if let Err(e) = self.copy_image(&rel, copies) {
@@ -687,6 +694,13 @@ impl NoteStore {
             }
         }
         result
+    }
+
+    /// Whether nothing is at `rel` (and not merely that it can't be read).
+    fn is_missing(&self, rel: &str) -> bool {
+        self.abs(rel).is_ok_and(|path| {
+            fs::symlink_metadata(path).is_err_and(|e| matches!(e.kind(), io::ErrorKind::NotFound | io::ErrorKind::NotADirectory))
+        })
     }
 
     /// Whether `rel` is inside `folder`, which a link may name in another
@@ -789,6 +803,14 @@ impl NoteStore {
     /// that arrived (from a sync app) since they were made has its own
     /// images copied now.
     pub(crate) fn follow_copies_in_versions(&mut self, mut copies: ImageCopies) {
+        match copies.missing.as_slice() {
+            [] => {}
+            [one] => self.warn_images(format!("The picture \u{201c}{one}\u{201d} was already missing, so it wasn\u{2019}t copied")),
+            [first, rest @ ..] => {
+                let others = if rest.len() == 1 { "another".to_owned() } else { format!("{} others", rest.len()) };
+                self.warn_images(format!("The picture \u{201c}{first}\u{201d} and {others} were already missing, so they weren\u{2019}t copied"));
+            }
+        }
         let mut uncopied = 0;
         let (from, to) = (copies.from.clone(), copies.to.clone());
         let failed = self.rewrite_versions(&from, |text| {
@@ -1091,7 +1113,8 @@ mod tests {
         let root = tmp("move-copy");
         let mut store = NoteStore::new(root.clone());
         fs::create_dir_all(root.join("Lab/Cells.assets")).unwrap();
-        fs::write(root.join("Lab/Fail.md"), "![missing](missing.png)").unwrap();
+        fs::write(root.join("Lab/Fail.md"), "![bad](bad.png)").unwrap();
+        fs::write(root.join("Lab/bad.png"), "not a picture").unwrap();
         assert!(copy_move(&mut store, "Lab/Fail.md", "").is_err());
         assert!(!root.join("Fail.assets").exists());
         fs::create_dir_all(root.join("Cells.assets")).unwrap();
@@ -1100,6 +1123,7 @@ mod tests {
         let note = "Lab/Cells.md";
         let text = "![a](Cells.assets/a.png) ![b](b.png) ![remote](https://example.org/image.png)";
         fs::write(root.join(note), text).unwrap();
+        fs::write(root.join("Lab/b.png"), "not a picture").unwrap();
         assert!(copy_move(&mut store, note, "").is_err());
         assert_eq!(fs::read_dir(root.join("Cells.assets")).unwrap().count(), 1);
         assert_eq!(store.read(note).unwrap(), text);
@@ -1114,6 +1138,30 @@ mod tests {
         let moved = store.read("Cells.md").unwrap();
         assert!(!moved.contains("(Cells.assets/a.png)"));
         assert!(moved.contains("(Cells.assets/b.png)") && moved.contains("https://example.org/image.png"));
+        let _ = fs::remove_dir_all(root);
+    }
+
+    /// A picture already gone never stops the move: the others are copied,
+    /// and its link names the place it was, should it come back.
+    #[test]
+    fn a_copy_move_passes_over_missing_images() {
+        let root = tmp("move-copy-missing");
+        let mut store = NoteStore::new(root.clone());
+        fs::create_dir_all(root.join("Lab/Cells.assets")).unwrap();
+        fs::create_dir_all(root.join("Old")).unwrap();
+        fs::write(root.join("Lab/Cells.assets/a.png"), png(1)).unwrap();
+        fs::write(root.join("Lab/Cells.md"), "![a](Cells.assets/a.png) ![b](Cells.assets/b.png) ![b](Cells.assets/b.png)").unwrap();
+        copy_move(&mut store, "Lab/Cells.md", "Old").unwrap();
+        let moved = "![a](Cells.assets/a.png) ![b](../Lab/Cells.assets/b.png) ![b](../Lab/Cells.assets/b.png)";
+        assert_eq!(store.read("Old/Cells.md").unwrap(), moved);
+        assert_eq!(fs::read(root.join("Old/Cells.assets/a.png")).unwrap(), png(1));
+        assert!(store.image_warning.take().unwrap().contains("\u{201c}Lab/Cells.assets/b.png\u{201d} was already missing"));
+
+        // With every picture gone, the note still moves and no folder is made.
+        fs::write(root.join("Lab/Gone.md"), "![x](x.png) ![y](none/y.png) ![z](z.png)").unwrap();
+        copy_move(&mut store, "Lab/Gone.md", "Old").unwrap();
+        assert!(root.join("Old/Gone.md").is_file() && !root.join("Old/Gone.assets").exists());
+        assert!(store.image_warning.take().unwrap().contains("and 2 others were already missing"));
         let _ = fs::remove_dir_all(root);
     }
 
