@@ -31,7 +31,7 @@ use eframe::egui::{
 };
 
 use super::{
-    mark_image_request, may_change_text_or_selection, select,
+    line_endings, mark_image_request, may_change_text_or_selection, select,
     suggest::{self, Links},
     toolbar::{self, Action},
     EditorOutput, EditorState,
@@ -1182,7 +1182,7 @@ impl Formatted {
         if let Focus::Field(key) = self.sel.focus {
             self.content = self.doc.rich(key).content;
             let n = self.content.len();
-            self.sel.range = self.sel.range.start.min(n)..self.sel.range.end.min(n);
+            self.sel.range = line_endings::range_outside(&self.content.text, &(self.sel.range.start.min(n)..self.sel.range.end.min(n)));
             self.buf.clone_from(&self.content.text);
         } else {
             self.content = Content::default();
@@ -1543,6 +1543,7 @@ impl Formatted {
         suggestions: &suggest::LinkPopup,
     ) -> Option<(usize, Event, Option<Shortcut>)> {
         let field = matches!(self.sel.focus, Focus::Field(_));
+        let (os, windows) = (ui.ctx().os(), self.buf.contains('\r'));
         let deferred = &mut self.deferred;
         let is_command =
             |e: &Event| special(e, field) || suggestions.takes(e) || editor_shortcut(keymap, e, active).is_some();
@@ -1550,13 +1551,20 @@ impl Formatted {
             if !deferred.is_empty() {
                 input.events.splice(0..0, deferred.drain(..));
             }
-            let k = input.events.iter().position(is_command)?;
+            // The first event that has to come first in its frame.
+            let next = |events: &[Event], edited: bool| {
+                let command = events.iter().position(is_command);
+                let stranded = windows.then(|| line_endings::stranded(events, edited, os)).flatten();
+                command.into_iter().chain(stranded).min()
+            };
+            let k = next(&input.events, false)?;
             if input.events[..k].iter().any(may_change_text_or_selection) {
                 *deferred = input.events.split_off(k);
                 return None;
             }
             let event = input.events.remove(k);
-            if let Some(next) = input.events[k..].iter().position(is_command) {
+            let edited = line_endings::char_move(&event, os).is_none();
+            if let Some(next) = next(&input.events[k..], edited) {
                 *deferred = input.events.split_off(k + next);
             }
             let shortcut = editor_shortcut(keymap, &event, active);
@@ -2578,7 +2586,10 @@ impl Formatted {
                         // A letter wider than its column stays in its cell.
                         child.shrink_clip_rect(hit);
                     }
-                    let mut edit = TextEdit::multiline(&mut self.buf)
+                    // Code keeps its Windows line endings in the field.
+                    super::cross_line_endings(ui, id, &self.buf, false);
+                    let mut buf = line_endings::Paired(&mut self.buf);
+                    let mut edit = TextEdit::multiline(&mut buf)
                         .id(id)
                         .frame(egui::Frame::NONE)
                         .margin(egui::Margin::ZERO)
@@ -2620,9 +2631,9 @@ impl Formatted {
                         }
                     }
                     if response.has_focus() {
+                        super::leave_line_ending(ui.ctx(), id, &self.buf, &out.state);
                         if let Some(c) = out.cursor_range {
-                            let r = c.as_sorted_char_range();
-                            let range = r.start.0..r.end.0;
+                            let range = super::char_range(&line_endings::cursors_outside(&self.buf, c));
                             if range != self.sel.range {
                                 before.get_or_insert(self.sel.range.clone());
                                 if self.buf == self.content.text {
@@ -3803,6 +3814,57 @@ mod tests {
             h.key(Modifiers::SHIFT, Key::Enter);
             assert_eq!(h.sel().focus, Focus::Field(FieldKey::body(1)), "{nl:?}");
         }
+    }
+
+    #[test]
+    fn windows_line_endings_in_code_stay_whole() {
+        let note = |code: &str| format!("```\r\n{code}\r\n```\r\nend");
+        let open = |at: usize| {
+            let mut h = H::new(&note("ab\r\ncd"));
+            h.ed.rich.set_sel(Sel::caret(FieldKey::body(0), at));
+            h.frame(Vec::new());
+            h
+        };
+        // End, then typing, in one frame and in two.
+        let mut h = open(0);
+        h.frame(vec![press(Key::End, Modifiers::NONE), Event::Text("x".into())]);
+        h.frame(Vec::new());
+        assert_eq!(h.note.text, note("abx\r\ncd"));
+        h.key(Modifiers::NONE, Key::End);
+        assert_eq!(h.sel().range, 3..3);
+        h.typed("y");
+        assert_eq!(h.note.text, note("abxy\r\ncd"));
+        // A click past the line's end, then Enter.
+        let mut h = open(0);
+        h.click_at(h.field_pos(FieldKey::body(0), vec2(200.0, 5.0)));
+        h.key(Modifiers::NONE, Key::Enter);
+        assert_eq!(h.note.text, note("ab\r\n\r\ncd"));
+        // The same click while the caret is elsewhere in the note.
+        let mut h = open(0);
+        h.ed.rich.set_sel(Sel::caret(FieldKey::body(1), 0));
+        h.frame(Vec::new());
+        h.click_at(h.field_pos(FieldKey::body(0), vec2(200.0, 5.0)));
+        assert_eq!(h.sel(), Sel::caret(FieldKey::body(0), 2));
+        // Arrows cross the line ending in one press, and Backspace and
+        // Delete take all of it.
+        h.key(Modifiers::NONE, Key::ArrowRight);
+        assert_eq!(h.sel().range, 4..4);
+        h.key(Modifiers::NONE, Key::ArrowLeft);
+        assert_eq!(h.sel().range, 2..2);
+        h.key(Modifiers::NONE, Key::Delete);
+        assert_eq!(h.note.text, note("abcd"));
+        let mut h = open(4);
+        h.key(Modifiers::NONE, Key::Backspace);
+        assert_eq!(h.note.text, note("abcd"));
+        // Typing, a move the text field makes itself and more typing in one
+        // frame; and a held arrow, which doesn't queue up.
+        let mut h = open(2);
+        h.frame_with(vec![Event::Text("x".into()), press(Key::ArrowRight, Modifiers::SHIFT)], Modifiers::SHIFT);
+        h.frame(Vec::new());
+        assert_eq!((h.note.text.clone(), h.sel().range), (note("abx\r\ncd"), 3..5));
+        let mut h = open(1);
+        h.frame_with(vec![press(Key::ArrowRight, Modifiers::SHIFT); 3], Modifiers::SHIFT);
+        assert_eq!((h.sel().range, h.f().queued()), (1..5, false));
     }
 
     #[test]

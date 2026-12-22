@@ -5,6 +5,7 @@
 //! source in one text field, like every other format.
 mod find;
 mod formatted;
+mod line_endings;
 mod suggest;
 mod toolbar;
 
@@ -532,9 +533,36 @@ fn char_range(cursors: &CCursorRange) -> Range<usize> {
 }
 
 fn select(ctx: &egui::Context, id: Id, selection: &Range<usize>) {
+    put_cursors(ctx, id, cursors(selection));
+}
+
+fn put_cursors(ctx: &egui::Context, id: Id, cursors: CCursorRange) {
     let mut state = TextEdit::load_state(ctx, id).unwrap_or_default();
-    state.cursor.set_char_range(Some(cursors(selection)));
+    state.cursor.set_char_range(Some(cursors));
     state.store(ctx, id);
+}
+
+/// Let this frame's arrow keys step over a Windows line ending in field `id`
+/// as over one character. `redo`: the field has something to redo.
+fn cross_line_endings(ui: &egui::Ui, id: Id, text: &str, redo: bool) {
+    if !text.contains('\r') || !ui.memory(|m| m.has_focus(id)) {
+        return;
+    }
+    if let Some(cursors) = TextEdit::load_state(ui.ctx(), id).and_then(|s| s.cursor.char_range()) {
+        let os = ui.ctx().os();
+        ui.input_mut(|i| line_endings::cross(&mut i.events, text, cursors, redo, os));
+    }
+}
+
+/// Move the caret field `id` was left with (by a key or the pointer) out of a
+/// Windows line ending.
+fn leave_line_ending(ctx: &egui::Context, id: Id, text: &str, state: &egui::text_edit::TextEditState) {
+    if let Some(left) = state.cursor.char_range() {
+        let outside = line_endings::cursors_outside(text, left);
+        if outside != left {
+            put_cursors(ctx, id, outside);
+        }
+    }
 }
 
 // Native typing, toolbar commands, and reading-mode checkbox clicks use the
@@ -589,13 +617,20 @@ fn step_history(ctx: &egui::Context, id: Id, note: &mut OpenNote, ed: &mut Edito
     let now = (state.cursor.char_range().unwrap_or_else(|| cursors(&ed.selection)), note.text.clone());
     // Typing the text field has made no point of yet counts too.
     history.feed_state(ctx.input(|i| i.time), &now);
-    let Some(point) = next_text(&mut history, &now, action) else {
+    let Some(mut point) = next_text(&mut history, &now, action) else {
         match action {
             HistoryAction::Undo => ed.source_history.undo = false,
             HistoryAction::Redo => ed.source_history.redo = None,
         }
         return false;
     };
+    // The field keeps carets as its keys and clicks left them. The history
+    // goes on from the caret the note gets, or it couldn't be redone.
+    let outside = line_endings::cursors_outside(&point.1, point.0);
+    if outside != point.0 {
+        point.0 = outside;
+        history.add_undo(&point);
+    }
     let more = next_text(&mut history.clone(), &point, action).is_some();
     let (caret, text) = point;
     ed.source_history = match action {
@@ -745,18 +780,22 @@ fn may_change_text_or_selection(event: &egui::Event) -> bool {
 
 /// TextEdit owns the caret. If a cursor move or edit and an editor command arrive
 /// together, let TextEdit apply the earlier events before running the command.
-fn order_editor_input(ui: &egui::Ui, deferred: &mut Vec<egui::Event>, keymap: &Keymap) {
+/// Around Windows line endings, a one-character move after an edit waits too.
+fn order_editor_input(ui: &egui::Ui, deferred: &mut Vec<egui::Event>, keymap: &Keymap, text: &str) {
     use egui::Event;
+    let os = ui.ctx().os();
     ui.input_mut(|input| {
         if !deferred.is_empty() {
             input.events.splice(0..0, deferred.drain(..));
         }
+        let stranded = text.contains('\r').then(|| line_endings::stranded(&input.events, false, os)).flatten();
         let mut earlier_edit = false;
         for (index, event) in input.events.iter().enumerate() {
             let command = matches!(event, Event::Key { pressed: true, key, modifiers, .. }
                 if modifiers.command || (matches!(key, Key::Enter | Key::Tab)
                     && (*modifiers == Modifiers::NONE || *modifiers == Modifiers::SHIFT))
-                    || Chord::from_event(*key, *modifiers).is_some_and(|c| keymap.binds(c, &[Scope::Note, Scope::Editor])));
+                    || Chord::from_event(*key, *modifiers).is_some_and(|c| keymap.binds(c, &[Scope::Note, Scope::Editor])))
+                || stranded == Some(index);
             if earlier_edit && command {
                 *deferred = input.events.split_off(index);
                 break;
@@ -1057,7 +1096,7 @@ pub fn show(
         ed.focus_body = true;
     }
     if body_focused && !is_reading(ed) && !formatted {
-        order_editor_input(ui, &mut ed.deferred_input, keymap);
+        order_editor_input(ui, &mut ed.deferred_input, keymap, &note.text);
     }
     // A rename queued behind an edit is replayed through order_editor_input
     // before the title can take focus away from the body.
@@ -1330,7 +1369,9 @@ pub fn show(
                     crate::theme::note(settings.editor_font_size)
                 };
                 let rules = ruled.map(|page| (page, paper::reserve(ui)));
-                let edit = TextEdit::multiline(&mut note.text)
+                cross_line_endings(ui, id, &note.text, ed.source_history.redo.is_some());
+                let mut text = line_endings::Paired(&mut note.text);
+                let edit = TextEdit::multiline(&mut text)
                     .hint_text(format.hint())
                     .id(id)
                     .frame(egui::Frame::NONE)
@@ -1349,11 +1390,13 @@ pub fn show(
                 ed.focused = response.has_focus();
                 output.changed |= response.changed();
                 stepped &= !response.changed();
+                // Also in the frame a click gives focus, which has no range yet.
+                leave_line_ending(ui.ctx(), id, &note.text, &r.state);
                 if let Some(cursor) = r.cursor_range {
-                    ed.selection = char_range(&cursor);
                     if ed.source_history.redo.is_some_and(|caret| caret != cursor) {
                         ed.source_history.redo = None;
                     }
+                    ed.selection = char_range(&line_endings::cursors_outside(&note.text, cursor));
                 }
                 if format.spell_checked() && crate::spell::active() {
                     let caret = (ed.focused && !ed.composing).then_some(ed.selection.end);
@@ -1640,6 +1683,8 @@ mod tests {
         out: EditorOutput,
         /// Dropped files the editor left for others this frame.
         left: Vec<egui::DroppedFile>,
+        /// What the last frame asked of the system, such as copying text.
+        commands: Vec<egui::OutputCommand>,
         links: Option<(crate::notes::links::LinkIndex, crate::notes::store::NoteStore)>,
         /// The last note the editor asked to create.
         created: Option<String>,
@@ -1677,6 +1722,7 @@ mod tests {
                 keymap: Keymap::default(),
                 out: EditorOutput::default(),
                 left: Vec::new(),
+                commands: Vec::new(),
                 links: None,
                 created: None,
                 shapes: Vec::new(),
@@ -1730,6 +1776,7 @@ mod tests {
                 left = ui.input(|i| i.raw.dropped_files.clone());
             });
             self.shapes = output.shapes;
+            self.commands = output.platform_output.commands;
             (self.out, self.left) = (out, left);
         }
 
@@ -1988,6 +2035,256 @@ mod tests {
         assert!(!is_reading(&h.editor));
         h.frame(vec![], Modifiers::NONE);
         assert_eq!(h.editor.layout.as_ref().expect("layout").galley.job.sections.len(), 1);
+    }
+
+    /// Every source format edits Windows files in the same text field.
+    const WINDOWS: [&str; 4] = ["Math/log.txt", "Math/Calculus.md", "Math/proof.tex", "Math/run.py"];
+
+    /// `text` open with the caret at `at`.
+    fn windows(rel: &str, text: &str, at: usize) -> Harness {
+        let mut h = Harness::document(rel, text);
+        jump_to(&mut h.editor, at);
+        h.frame(Vec::new(), Modifiers::NONE);
+        h
+    }
+
+    #[test]
+    fn typing_at_the_end_of_a_windows_line_keeps_its_ending() {
+        for rel in WINDOWS {
+            // End, then typing, in later frames.
+            let mut h = windows(rel, "ab\r\ncd\r\n", 0);
+            h.key(Modifiers::NONE, Key::End);
+            assert_eq!(h.editor.selection, 2..2, "{rel}");
+            h.frame(vec![Event::Text("x".into())], Modifiers::NONE);
+            h.frame(vec![Event::Text("y".into())], Modifiers::NONE);
+            assert_eq!(h.note.text, "abxy\r\ncd\r\n", "{rel}");
+            assert_eq!(h.editor.selection, 4..4, "{rel}");
+            // All in one frame.
+            let mut h = windows(rel, "ab\r\ncd\r\n", 0);
+            h.frame(vec![press(Key::End, Modifiers::NONE), Event::Text("x".into())], Modifiers::NONE);
+            assert_eq!(h.note.text, "abx\r\ncd\r\n", "{rel}");
+            // A click past the end of the line, then a paste.
+            let mut h = windows(rel, "ab\r\ncd\r\n", 0);
+            let (pos, galley) = h.text("ab");
+            let pos = pos + egui::vec2(300.0, galley.rows[0].rect().center().y);
+            for pressed in [true, false] {
+                let click = Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Modifiers::NONE };
+                h.frame(vec![Event::PointerMoved(pos), click], Modifiers::NONE);
+            }
+            assert_eq!(h.editor.selection, 2..2, "{rel}");
+            h.frame(vec![Event::Paste("x".into())], Modifiers::NONE);
+            assert_eq!(h.note.text, "abx\r\ncd\r\n", "{rel}");
+            // Enter and a tool.
+            let mut h = windows(rel, "ab\r\ncd\r\n", 0);
+            h.key(Modifiers::NONE, Key::End);
+            h.key(Modifiers::NONE, Key::Enter);
+            assert_eq!(h.note.text, "ab\r\n\r\ncd\r\n", "{rel}");
+            h.key(Modifiers::NONE, Key::Tab);
+            assert!(h.note.text.starts_with("ab\r\n") && h.note.text.ends_with("\r\ncd\r\n"), "{rel}: {:?}", h.note.text);
+            assert!(!h.note.text.replace("\r\n", "").contains(['\r', '\n']), "{rel}: {:?}", h.note.text);
+        }
+    }
+
+    #[test]
+    fn composing_at_the_end_of_a_windows_line_keeps_its_ending() {
+        let mut h = windows("Math/log.txt", "ab\r\ncd", 0);
+        h.key(Modifiers::NONE, Key::End);
+        for text in ["か", "かん"] {
+            h.frame(vec![Event::Ime(egui::ImeEvent::Preedit { text: text.into(), active_range_chars: None })], Modifiers::NONE);
+        }
+        h.frame(vec![Event::Ime(egui::ImeEvent::Commit("漢".into()))], Modifiers::NONE);
+        assert_eq!(h.note.text, "ab漢\r\ncd");
+    }
+
+    #[test]
+    fn deleting_takes_a_windows_line_ending_whole() {
+        let mac = Modifiers { mac_cmd: true, command: true, ..Modifiers::NONE };
+        // Where the caret starts, the key, what is left and the caret there.
+        for (at, modifiers, key, left, caret) in [
+            (2, Modifiers::NONE, Key::Delete, "abcd", 2),
+            (4, Modifiers::NONE, Key::Backspace, "abcd", 2),
+            (2, Modifiers::CTRL, Key::K, "abcd", 2),
+            (0, Modifiers::CTRL, Key::K, "\r\ncd", 0),
+            (2, mac, Key::Delete, "abcd", 2),
+            (4, mac, Key::Backspace, "abcd", 2),
+            (5, mac, Key::Backspace, "ab\r\nd", 4),
+            (2, Modifiers::NONE, Key::Backspace, "a\r\ncd", 1),
+            (6, Modifiers::NONE, Key::Delete, "ab\r\ncd", 6),
+            (0, Modifiers::NONE, Key::Backspace, "ab\r\ncd", 0),
+            (4, Modifiers::ALT, Key::Backspace, "cd", 0),
+            (2, Modifiers::ALT, Key::Delete, "ab", 2),
+        ] {
+            let mut h = windows("Math/log.txt", "ab\r\ncd", at);
+            h.frame(vec![press(key, modifiers)], modifiers);
+            assert_eq!((h.note.text.as_str(), h.editor.selection.clone()), (left, caret..caret), "{key:?} {modifiers:?} at {at}");
+        }
+        // Selected to the end of the line, the ending isn't part of it: not
+        // when typed over in the same frame, cut or copied.
+        let end = press(Key::End, Modifiers::SHIFT);
+        let mut h = windows("Math/log.txt", "ab\r\ncd", 1);
+        h.frame(vec![end.clone(), Event::Text("x".into())], Modifiers::NONE);
+        assert_eq!(h.note.text, "ax\r\ncd");
+        // With nothing before it on the line, Delete takes the ending and
+        // Copy takes nothing, in one frame too.
+        for (then, left) in [(press(Key::Delete, Modifiers::NONE), "abcd"), (Event::Copy, "ab\r\ncd")] {
+            let mut h = windows("Math/log.txt", "ab\r\ncd", 2);
+            h.frame(vec![end.clone(), then], Modifiers::NONE);
+            h.frame(Vec::new(), Modifiers::NONE);
+            assert_eq!((h.note.text.as_str(), h.commands.len()), (left, 0));
+        }
+        let mut h = windows("Math/log.txt", "ab\r\ncd", 1);
+        h.frame(vec![end], Modifiers::SHIFT);
+        assert_eq!(h.editor.selection, 1..2);
+        h.frame(vec![Event::Cut], Modifiers::NONE);
+        assert_eq!(h.note.text, "a\r\ncd");
+        assert!(matches!(&h.commands[..], [egui::OutputCommand::CopyText(t)] if t == "b"));
+    }
+
+    #[test]
+    fn arrows_cross_a_windows_line_ending_in_one_press() {
+        use Key::{ArrowLeft as Left, ArrowRight as Right};
+        let mut h = windows("Math/log.txt", "ab\r\n\r\ncd", 1);
+        for (key, at) in [(Right, 2), (Right, 4), (Right, 6), (Right, 7), (Left, 6), (Left, 4), (Left, 2), (Left, 1)] {
+            h.key(Modifiers::NONE, key);
+            assert_eq!(h.editor.selection, at..at, "{key:?}");
+        }
+        for (key, selection) in [(Right, 1..2), (Right, 1..4), (Right, 1..6), (Left, 1..4), (Left, 1..2)] {
+            h.key(Modifiers::SHIFT, key);
+            assert_eq!(h.editor.selection, selection, "Shift+{key:?}");
+        }
+        // Without Shift, an arrow only drops the selection.
+        h.key(Modifiers::NONE, Right);
+        assert_eq!(h.editor.selection, 2..2);
+        // Pressed with typing on both sides, in one frame.
+        let mut h = windows("Math/log.txt", "ab\r\ncd", 2);
+        h.frame(vec![Event::Text("x".into()), press(Right, Modifiers::NONE), Event::Text("y".into())], Modifiers::NONE);
+        h.frame(Vec::new(), Modifiers::NONE);
+        assert_eq!(h.note.text, "abx\r\nycd");
+        // Words, rows and unix files move as before.
+        h.key(Modifiers::ALT, Left);
+        assert_eq!(h.editor.selection, 5..5);
+        h.key(Modifiers::NONE, Key::ArrowUp);
+        assert_eq!(h.editor.selection, 0..0);
+        let mut h = windows("Math/log.txt", "ab\ncd", 2);
+        h.key(Modifiers::NONE, Right);
+        assert_eq!(h.editor.selection, 3..3);
+    }
+
+    #[test]
+    fn dragging_selects_in_windows_files_as_in_others() {
+        let button = |pos, pressed| Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Modifiers::NONE };
+        let mut selected = Vec::new();
+        for nl in ["\r\n", "\n"] {
+            let open = || windows("Math/log.txt", &format!("one two{nl}three"), 0);
+            let place = |h: &Harness, row: usize, x: f32| {
+                let (pos, galley) = h.text("one");
+                pos + egui::vec2(x, galley.rows[row].rect().center().y)
+            };
+            // Drag from past the end of the first line to the second line and
+            // let go at once.
+            let mut h = open();
+            let (end, below) = (place(&h, 0, 300.0), place(&h, 1, 300.0));
+            h.frame(vec![Event::PointerMoved(end), button(end, true)], Modifiers::NONE);
+            h.frame(vec![Event::PointerMoved(below)], Modifiers::NONE);
+            h.frame(vec![button(below, false)], Modifiers::NONE);
+            h.frame(Vec::new(), Modifiers::NONE);
+            let r = commands::byte_range(&h.note.text, h.editor.selection.clone());
+            selected.push(h.note.text[r].replace("\r\n", "\n"));
+        }
+        assert_eq!(selected, ["\nthree", "\nthree"]);
+    }
+
+    #[test]
+    fn a_held_arrow_key_moves_as_often_as_it_repeats_in_windows_files() {
+        let mut h = windows("Math/log.txt", "ab\r\n\r\ncd", 0);
+        let run = |key| vec![press(key, Modifiers::NONE); 5];
+        h.frame(run(Key::ArrowRight), Modifiers::NONE);
+        assert_eq!((h.editor.selection.clone(), h.editor.deferred_input.len()), (7..7, 0));
+        h.frame(run(Key::ArrowLeft), Modifiers::NONE);
+        assert_eq!((h.editor.selection.clone(), h.editor.deferred_input.len()), (0..0, 0));
+    }
+
+    #[test]
+    fn a_caret_left_by_undo_at_the_end_of_a_windows_line_moves_and_redoes() {
+        // The field can keep an undo point as a click left the caret,
+        // inside the line ending.
+        let undone = || {
+            let mut h = windows("Math/log.txt", "ab!\r\ncd", 3);
+            let id = h.ctx.memory(|m| m.focused()).expect("the text field");
+            checkpoint(&h.ctx, id, &h.note.text, &(4..4));
+            h.frame(vec![Event::Text("x".into())], Modifiers::NONE);
+            assert_eq!(h.note.text, "ab!x\r\ncd");
+            h.key(Modifiers::COMMAND, Key::Z);
+            assert_eq!((h.note.text.as_str(), h.editor.selection.clone()), ("ab!\r\ncd", 3..3));
+            h
+        };
+        let mut h = undone();
+        h.key(Modifiers::NONE, Key::ArrowLeft);
+        assert_eq!(h.editor.selection, 2..2);
+        let mut h = undone();
+        h.key(Modifiers::SHIFT, Key::ArrowLeft);
+        assert_eq!(h.editor.selection, 2..3);
+        let mut h = undone();
+        h.key(Modifiers::ALT, Key::Backspace);
+        assert_eq!(h.note.text, "\r\ncd");
+        // End, or a click where the caret is, leaves the redo.
+        let redo = Modifiers { shift: true, ..Modifiers::COMMAND };
+        let mut h = undone();
+        h.key(Modifiers::NONE, Key::End);
+        h.key(redo, Key::Z);
+        assert_eq!(h.note.text, "ab!x\r\ncd");
+        h.key(Modifiers::COMMAND, Key::Z);
+        let (pos, galley) = h.text("ab");
+        let pos = pos + egui::vec2(300.0, galley.rows[0].rect().center().y);
+        for pressed in [true, false] {
+            let click = Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Modifiers::NONE };
+            h.frame(vec![Event::PointerMoved(pos), click], Modifiers::NONE);
+        }
+        h.key(redo, Key::Z);
+        assert_eq!(h.note.text, "ab!x\r\ncd");
+        // The same click also gives back the focus.
+        h.key(Modifiers::COMMAND, Key::Z);
+        let id = h.ctx.memory(|m| m.focused()).expect("the text field");
+        h.ctx.memory_mut(|m| m.surrender_focus(id));
+        h.frame(Vec::new(), Modifiers::NONE);
+        assert!(!h.editor.focused);
+        // Not a double-click with the one before.
+        h.rest();
+        for pressed in [true, false] {
+            let click = Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Modifiers::NONE };
+            h.frame(vec![Event::PointerMoved(pos), click], Modifiers::NONE);
+        }
+        h.key(redo, Key::Z);
+        assert_eq!(h.note.text, "ab!x\r\ncd");
+        // Undo and redo go on from there, more than once.
+        for _ in 0..3 {
+            h.key(Modifiers::COMMAND, Key::Z);
+            assert_eq!((h.note.text.as_str(), h.editor.selection.clone()), ("ab!\r\ncd", 3..3));
+            h.key(redo, Key::Z);
+            assert_eq!((h.note.text.as_str(), h.editor.selection.clone()), ("ab!x\r\ncd", 4..4));
+        }
+    }
+
+    #[test]
+    fn undo_and_redo_keep_windows_line_endings() {
+        use HistoryAction::{Redo, Undo};
+        let mut h = windows("Math/log.txt", "ab\r\ncd", 0);
+        h.with_toolbar = true;
+        h.rest();
+        h.key(Modifiers::NONE, Key::End);
+        h.rest();
+        h.frame(vec![Event::Text("x".into())], Modifiers::NONE);
+        h.rest();
+        for _ in 0..2 {
+            h.click_history(Undo);
+            assert_eq!(h.note.text, "ab\r\ncd");
+            h.rest();
+            h.click_history(Redo);
+            assert_eq!(h.note.text, "abx\r\ncd");
+        }
+        h.click_history(Undo);
+        h.frame(vec![Event::Text("y".into())], Modifiers::NONE);
+        assert_eq!(h.note.text, "aby\r\ncd");
     }
 
     #[test]
