@@ -1027,6 +1027,8 @@ pub struct Settings {
     pub daily_note_tasks: bool,
     /// Seconds between looks at the notes folder for changes made in other apps.
     pub notes_rescan_secs: u32,
+    /// Full days in Notes trash before permanent removal. Zero keeps items indefinitely.
+    pub trash_retention_days: u32,
     /// The running timer counts seconds; off, it shows minutes and the top
     /// bar redraws once a minute instead of every second.
     pub pomodoro_show_seconds: bool,
@@ -1220,6 +1222,7 @@ impl Default for Settings {
             daily_notebook: DEFAULT_DAILY_NOTEBOOK.to_owned(),
             daily_note_tasks: true,
             notes_rescan_secs: NOTES_RESCAN_QUICK,
+            trash_retention_days: 0,
             pomodoro_show_seconds: true,
             pomodoro_show_task: true,
             pomodoro_count_sessions: true,
@@ -2090,6 +2093,7 @@ mod tests {
         assert_eq!(old.task_details, TaskDetails::default());
         assert_eq!(old.board_group, "status");
         assert_eq!(old.daily_notebook(), "Daily");
+        assert_eq!(old.trash_retention_days, 0);
         assert!(old.daily_note_tasks && old.pomodoro_show_seconds && old.pomodoro_show_task);
         assert!(old.pomodoro_count_sessions && old.pomodoro_notify);
         // Parts of a group that a file doesn't name are on.

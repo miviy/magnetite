@@ -66,6 +66,11 @@ pub enum SettingsTab {
     Updates,
 }
 
+pub fn open_trash_settings(ctx: &egui::Context, st: &mut AppState) {
+    open_tab(st, SettingsTab::Notes);
+    controls::find_row(ctx, "Auto-delete after");
+}
+
 pub fn open_focus(st: &mut AppState) {
     open_tab(st, SettingsTab::Focus);
 }

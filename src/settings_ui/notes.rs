@@ -99,6 +99,19 @@ pub(super) fn page(ui: &mut Ui, s: &mut Settings, d: &Settings) {
             row_warning(ui, "Reads the whole notes folder this often. With many notes this uses noticeable CPU and disk.");
         }
     });
+    group(ui, "Trash", |ui| {
+        let help = "Permanently delete notes and folders after this many days in Trash. Applies to items already there when you close Settings. Enter 0 for Never.";
+        row(ui, "Auto-delete after", Some(help), &mut s.trash_retention_days, d.trash_retention_days, |ui, v| {
+            ui.add(
+                egui::DragValue::new(v)
+                    .range(0..=3650)
+                    .clamp_existing_to_range(false)
+                    .speed(0.25)
+                    .custom_formatter(|n, _| if n < 0.5 { "Never".into() } else { super::plural_days(n) })
+                    .custom_parser(super::parse_days),
+            )
+        });
+    });
     toolbar_tools(ui, s, d);
 }
 
