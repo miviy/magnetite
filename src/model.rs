@@ -725,7 +725,7 @@ pub struct McpSettings {
     /// Off (the default): the window doesn't listen for assistants and
     /// `magnetite mcp` refuses every call. Old servers must see their
     /// default (off) after the window upgrades the folder's permissions.
-    #[serde(rename = "enabled_v3", alias = "enabled_v2", alias = "enabled")]
+    #[serde(rename = "enabled_v2", alias = "enabled")]
     pub enabled: bool,
     pub tasks_read: bool,
     pub tasks_add: bool,

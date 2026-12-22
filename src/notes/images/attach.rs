@@ -394,9 +394,8 @@ impl NoteStore {
                 return Err(e);
             }
         } else {
-            crate::storage::confirm_new_dir(&path)?;
+            crate::storage::confirm(&path);
         }
-        crate::storage::retry_creation(&path)?;
         // Checked again now that it exists: never write through a link.
         let dir = self.abs(folder)?;
         if !fs::symlink_metadata(&dir)?.is_dir() {
@@ -807,7 +806,7 @@ fn copy_limited(mut source: &fs::File, out: &mut fs::File) -> io::Result<()> {
         return Err(refuse(format!("It is larger than {} MB", MAX_IMAGE_BYTES / (1024 * 1024))));
     }
     out.flush()?;
-    out.sync_all()
+    crate::storage::flush(out)
 }
 
 fn read_full(r: &mut impl Read, buf: &mut [u8]) -> io::Result<usize> {

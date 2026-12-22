@@ -562,8 +562,7 @@ impl OutsideDoc {
             return Err(changed.into());
         }
         Version::of_path(&real).and_then(|now| unchanged_since(&now, &meta)).map_err(|_| changed)?;
-        file.sync_all().and_then(|()| crate::storage::sync_dir(&dir))
-            .map_err(|e| format!("Created the file, but the drive couldn’t confirm it was saved ({e}). Use Open File to continue with {}.", real.display()))?;
+        crate::storage::confirm(&real);
         Ok(Self::from_text(real, meta, String::new(), true))
     }
 
@@ -1272,7 +1271,7 @@ fn put(mut file: &File, bytes: &[u8]) -> io::Result<()> {
     // Cut what is left of a longer text only after the new one is written:
     // the file is never empty on the way.
     file.set_len(bytes.len() as u64)?;
-    file.sync_all()
+    crate::storage::flush(file)
 }
 
 /// Replace the file at `path` (described by `meta`) with `file`, the new
@@ -1299,12 +1298,12 @@ fn replace(path: &Path, meta: &Version, tmp: &Path, mut file: File, bytes: &[u8]
         }
         // Again: an access list the new file was given can change its mode.
         file.set_permissions(meta.permissions())?;
-        file.sync_all()?;
+        crate::storage::flush(&file)?;
         let written = file.metadata()?;
         drop(file);
         unchanged_since(&Version::of_path(path)?, meta)?;
         crate::storage::replace_file(tmp, path)?;
-        crate::storage::confirmed(path, crate::storage::sync_dir(path.parent().unwrap()));
+        crate::storage::confirm(path);
         Ok(Some(written))
     })();
     if !matches!(result, Ok(Some(_))) {
@@ -1388,11 +1387,10 @@ fn create_file(path: &Path, bytes: &[u8], permissions: Option<&fs::Permissions>)
         if let Some(p) = permissions {
             file.set_permissions(p.clone())?;
         }
-        file.sync_all()?;
+        crate::storage::flush(&file)?;
         let written = file.metadata()?;
         drop(file);
         rename_no_replace(&tmp, path)?;
-        crate::storage::confirmed(path, crate::storage::sync_dir(dir));
         Ok(written)
     })();
     if result.is_err() {
@@ -1421,9 +1419,7 @@ pub fn load_recent(path: &Path) -> Vec<PathBuf> {
 pub fn save_recent(path: &Path, files: &[PathBuf]) -> io::Result<()> {
     let files = files.iter().filter(|p| listable(p)).cloned().collect();
     let bytes = serde_json::to_vec_pretty(&RecentFile { files }).map_err(io::Error::other)?;
-    let before = crate::storage::recovery::existing(path)?;
-    crate::storage::recovery::store(path, &bytes, before)?;
-    Ok(())
+    crate::storage::atomic_write(path, &bytes)
 }
 
 /// Whether the recent list (JSON text) can hold `path`: a path whose name

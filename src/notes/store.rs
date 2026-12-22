@@ -262,7 +262,7 @@ impl NoteStore {
         self.check_folder_name(parent, &name)?;
         self.create_unique(parent, &name, None, |path| {
             fs::create_dir(path)?;
-            crate::storage::confirmed(path, crate::storage::confirm_new_dir(path));
+            crate::storage::confirm(path);
             Ok(())
         })
     }
@@ -926,7 +926,7 @@ pub(crate) fn file_identity(meta: &fs::Metadata) -> u64 {
 }
 
 /// The longest prefix of `s` that fits in `max` bytes, cut at a character boundary.
-fn truncate_bytes(s: &str, max: usize) -> &str {
+pub(crate) fn truncate_bytes(s: &str, max: usize) -> &str {
     if s.len() <= max {
         return s;
     }

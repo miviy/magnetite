@@ -2419,9 +2419,6 @@ mod entry_tests {
         }
     }
 
-    /// A toolbar click takes keyboard focus from the text in the frame it
-    /// lands; the editor takes it back, so typing and undo carry on after a
-    /// menu command or a button, in the formatted and the source editor.
     #[test]
     fn close_waits_for_every_drive_warning() {
         let root = std::env::temp_dir().join(format!("magnetite-drive-warnings-{}", std::process::id()));
@@ -2436,6 +2433,9 @@ mod entry_tests {
         std::fs::remove_dir_all(root).unwrap();
     }
 
+    /// A toolbar click takes keyboard focus from the text in the frame it
+    /// lands; the editor takes it back, so typing and undo carry on after a
+    /// menu command or a button, in the formatted and the source editor.
     #[test]
     fn toolbar_commands_leave_the_caret_in_the_text() {
         for source in [false, true] {

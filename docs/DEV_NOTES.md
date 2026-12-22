@@ -420,6 +420,31 @@ nothing here may lose a file, and nothing may leave the folder half-moved.
   The folder dialog does the same (`FolderDialog::drawn`, `confirm`). Its result goes to
   `st.folder_request`, which the shell takes with `take_folder_request`.
 
+## Saving files (`storage.rs`, `storage/recovery.rs`)
+
+* **One step.** A save writes a new file beside its destination, flushes it, gives it the name in
+  one rename or swap, and flushes the folder. At every moment the name holds a complete file. Never
+  move the original out of the way first, on any platform or drive: a crash in between leaves none.
+* **Which function.** Workspace JSON goes through `Storage::save_*` (`recovery::store`) and notes in
+  the database through `recovery::note`. `atomic_write` is the same step without a
+  record, for exports, marks and the recent files; `atomic_create` never replaces.
+* **Once the name is given, the save has succeeded.** A folder the drive can't flush is a warning
+  (`storage::confirm`, shown in "Check your saved files" or in an assistant's answer), never an error:
+  the caller would repeat the save, or refuse its own file as someone else's edit. Don't flush again
+  after a failure; a second flush can report success for data the drive has dropped.
+* **The record** (`.magnetite-save.json` in the top-level folder of the file saved) names the staged
+  `.pending` file, its destination and fingerprints of the content before and after. `recover` runs
+  with the folder lock before anything is loaded, and only finishes a complete staged file whose
+  destination is unchanged. Everything else gets a visible name beside the file. Treat a record as
+  untrusted input, since the folder may have come from elsewhere.
+* The record is best effort: a leftover, damaged or unwritable one must never stop a save, and it
+  isn't flushed, since losing it costs only the edit being saved.
+* **History comes second.** A version that can't be recorded is a warning; the tasks are saved
+  anyway. `versions()` skips a row recorded twice.
+* Flush user files with `storage::flush`, not `sync_all`: macOS network shares refuse the latter.
+* To check a change here, stop the program at each file call of a save (`strace -e inject`, also with
+  `renameat2` and `link` failing as on exFAT) and look at what is on disk before and after recovery.
+
 ## Documents from other folders (`notes/outside.rs`, `notes/ui/outside.rs`)
 
 **New file…** (home page, + → New document, palette) uses the system save dialog to
@@ -545,7 +570,7 @@ call runs.
   `shell::lock_waiting` retries a busy lock for 3 s for that reason.
 * Window and server must agree on `BRIDGE_VERSION` before dispatch. Bump it for incompatible
   changes to permissions or tool behavior. When the app opens a shared folder, it migrates
-  `mcp.enabled` or `mcp.enabled_v2` to `mcp.enabled_v3` so servers that predate recovery have no access even
+  `mcp.enabled` to `mcp.enabled_v2` so legacy servers see their default of no access even
   after the window releases the lock. Keep old permission choices during migration.
 * Tools work on plain stores (`tools::Cx`), never on `AppState`, with one exception:
   **`manage.rs`** runs notes `move`, `delete` and `links` on an `AppState`, through the sidebar's
