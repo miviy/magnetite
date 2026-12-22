@@ -441,7 +441,7 @@ fn bar(ui: &mut egui::Ui, st: &mut AppState, pal: &Palette, wide: bool, actions:
     let format = st.editor.format();
     let tools: Vec<crate::customize::Tool> =
         crate::customize::toolbar(&st.settings, format.kind()).into_iter().filter(|t| format.allows(*t)).collect();
-    let formatting = !locked && !editor::is_reading(&st.editor) && st.settings.editor_show_toolbar && !tools.is_empty();
+    let formatting = !locked && !editor::is_reading(&st.editor) && st.settings.editor_show_toolbar;
     let row = ui.available_width();
     let own_row = formatting && row < SHARED_BAR_MIN;
     ui.horizontal(|ui| {
