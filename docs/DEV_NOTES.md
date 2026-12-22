@@ -819,6 +819,11 @@ numbers in place.
   the editor's own history of text splices (500 steps / 8 MB); switching modes or a change from
   outside starts it over, except changes it records (`changed_outside`: picture drops and menus,
   a box ticked in reading view).
+* The Undo and Redo buttons (`toolbar::history`) stay at the left of the note bar, outside the
+  customizable tools, and take the same steps as the keys. In source editing the history is the
+  `TextEdit`'s own: `step_history` passes over its points where only the caret moved, and
+  `SourceHistory` remembers whether there is more to undo or redo, because reading the
+  `TextEdit`'s history copies every text in it (done for a step, never for a frame).
 * Pictures come from `notes/images`, as in the source editor and reading view (see "Images in
   notes" below). A plain line of nothing but images (`rich::pictures_line`) is a block of
   pictures; images in a line or table are drawn under it (`Formatted::place_pictures`), lined up
