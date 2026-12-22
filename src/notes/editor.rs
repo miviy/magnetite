@@ -337,7 +337,8 @@ struct ParagraphAtCaret {
 /// picked command is applied to the text by the next [`show`].
 pub(super) fn toolbar(ui: &mut egui::Ui, note: &OpenNote, ed: &mut EditorState, tools: &[Tool], budget: f32, keymap: &Keymap) {
     let start = ui.cursor().left();
-    let buttons = if ed.reset_widget || !settled(ed) {
+    // Text rewritten from outside (`reselect`) is taken in by the next `show`.
+    let buttons = if ed.reset_widget || ed.reselect || !settled(ed) {
         HistoryButtons::default()
     } else if ed.formatted_mode == Some(true) {
         ed.rich.history_buttons()
@@ -1890,7 +1891,8 @@ mod tests {
         // The keyboard takes the same steps.
         h.key(Modifiers::COMMAND, Key::Z);
         assert_eq!(h.note.text, "one two");
-        h.key(Modifiers::COMMAND, Key::Z);
+        let press = Event::Key { key: Key::Z, modifiers: Modifiers::COMMAND, physical_key: None, pressed: true, repeat: false };
+        h.frame(vec![press], Modifiers::COMMAND);
         assert_eq!(h.note.text, "one two");
         assert!(!h.out.changed, "nothing to undo is not an edit");
         h.key(Modifiers::COMMAND, Key::Y);
@@ -1939,6 +1941,26 @@ mod tests {
         assert!(h.history_button(Undo).enabled() && !h.history_button(Redo).enabled());
         h.click_history(Undo);
         assert_eq!(h.note.text, "[[Old]] a");
+    }
+
+    /// Formatted editing's history ends when links are rewritten from
+    /// outside: its buttons are off from the first frame after that.
+    #[test]
+    fn formatted_history_buttons_turn_off_after_a_rewrite_from_outside() {
+        use HistoryAction::{Redo, Undo};
+        let mut h = Harness::new("[[Old]] a");
+        h.settings.editor_markdown = false;
+        h.with_toolbar = true;
+        h.frame(Vec::new(), Modifiers::NONE);
+        h.frame(vec![Event::Text("x".into())], Modifiers::NONE);
+        h.frame(Vec::new(), Modifiers::NONE);
+        assert!(h.history_button(Undo).enabled());
+        h.note.text = "[[New name]] ax".into();
+        set_selection(&mut h.editor, 15..15);
+        for _ in 0..2 {
+            h.frame(Vec::new(), Modifiers::NONE);
+            assert!(!h.history_button(Undo).enabled() && !h.history_button(Redo).enabled());
+        }
     }
 
     #[test]
