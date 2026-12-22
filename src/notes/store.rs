@@ -24,6 +24,8 @@ use std::io::{self, BufRead, BufReader, Read};
 use std::path::{Component, Path, PathBuf};
 use std::time::{Instant, SystemTime};
 
+use chrono::{DateTime, Datelike, Local};
+
 use super::format::{self, split_ext, Format};
 use super::images::links::assets_owner;
 use crate::storage::{atomic_create, ensure_dir, recovery, rename_no_replace};
@@ -35,6 +37,13 @@ pub const MAX_DEPTH: usize = 6;
 /// Documents larger than this open elsewhere: laying out so much text would
 /// make typing slow and take a lot of memory. Search skips them too.
 pub const MAX_EDIT_BYTES: u64 = 2 * 1024 * 1024;
+
+/// What an item in the trash is called while it is being deleted for good:
+/// `.<name>.delete`, beside its `.<name>.origin`.
+const DELETING: &str = ".delete";
+/// In the trash: when a check first found items kept past the limit, and the
+/// limit then (`<Unix time> <days>`). See [`NoteStore::expired_trash`].
+const TRASH_CHECK: &str = ".auto-delete";
 
 /// Local time from the exact timestamp (and optional collision number)
 /// written by `trash`. An unrecognised name must never trigger expiry.
@@ -52,6 +61,32 @@ pub(super) fn trash_deleted_at(name: &str) -> Option<chrono::NaiveDateTime> {
         }
     }
     chrono::NaiveDateTime::parse_from_str(stamp, "%Y%m%d-%H%M%S").ok()
+}
+
+/// Where an item in the trash goes back to when its origin file is missing:
+/// its name, without the time `trash` put before it.
+fn trash_origin(name: &str) -> &str {
+    if trash_deleted_at(name).is_some() { name.split_once(' ').map_or(name, |(_, file)| file) } else { name }
+}
+
+/// When the file, or anything in the folder, at `path` last changed.
+fn last_change(path: PathBuf, meta: &fs::Metadata) -> io::Result<SystemTime> {
+    let mut newest = meta.modified()?;
+    let mut dirs = Vec::new();
+    if meta.is_dir() {
+        dirs.push(path);
+    }
+    while let Some(dir) = dirs.pop() {
+        for entry in fs::read_dir(dir)? {
+            let entry = entry?;
+            let meta = entry.metadata()?; // of a link, not of what it leads to
+            newest = newest.max(meta.modified()?);
+            if meta.is_dir() {
+                dirs.push(entry.path());
+            }
+        }
+    }
+    Ok(newest)
 }
 
 /// One entry of the flattened notes tree (directory or note).
@@ -753,8 +788,7 @@ impl NoteStore {
     /// Items currently in the trash: (trash file name, original rel path).
     pub fn trash_items(&self) -> Vec<(String, String)> {
         let Ok(trash_root) = self.abs(TRASH_DIR) else { return Vec::new() };
-        let Ok(rd) = fs::read_dir(&trash_root) else { return Vec::new() };
-        let names: Vec<String> = rd.filter_map(|e| e.ok()).map(|e| e.file_name().to_string_lossy().into_owned()).collect();
+        let Ok(names) = trash_names(&trash_root) else { return Vec::new() };
         let stems: HashSet<&str> = names.iter().filter_map(|n| assets_owner(n)).collect();
         let mut v: Vec<(String, String)> = names
             .iter()
@@ -766,39 +800,74 @@ impl NoteStore {
                     return None;
                 }
                 let origin = fs::read_to_string(trash_root.join(format!(".{name}.origin")))
-                    .unwrap_or_else(|_| name.split_once(' ').map_or(name.as_str(), |(_, file)| file).to_owned());
+                    .unwrap_or_else(|_| trash_origin(&name).to_owned());
                 Some((name, origin))
             })
             .collect();
-        v.sort_by(|a, b| b.0.cmp(&a.0));
+        // Newest first; those without a time, last.
+        v.sort_by_cached_key(|(name, _)| std::cmp::Reverse((trash_deleted_at(name), name.clone())));
         v
     }
 
-    /// Only Magnetite trash entries have their own origin file. Leave
-    /// unfamiliar files and orphaned image folders for manual review.
-    pub fn expired_trash(&self, cutoff: chrono::NaiveDateTime) -> io::Result<Vec<(String, u64)>> {
+    /// The items to delete because they have been in the trash for `days`
+    /// full days (Settings > Notes > Auto-delete after). Nobody is asked, so
+    /// whatever is unclear stays until the user empties the trash:
+    ///
+    /// * Only what `trash` put there counts: a time in the name, an origin
+    ///   file, no link. A time before Magnetite existed is a wrong clock's.
+    /// * The days count from the last sign of use: that time, or a later
+    ///   change to the origin file or to anything in the item.
+    /// * An item must be past the limit at two checks, an hour or more
+    ///   apart. The first is kept in a file, so they can be in two runs of
+    ///   the app. This leaves time to notice a wrong clock or a mistyped
+    ///   limit; another limit, or a clock set back, starts over.
+    pub fn expired_trash(&self, days: u32, now: DateTime<Local>) -> io::Result<Vec<(String, u64)>> {
+        // A century is as good as Never, and keeps dates in every system's range.
+        let limit = |at: DateTime<Local>| at.checked_sub_days(chrono::Days::new(days.min(36_500).into()));
+        let Some(cutoff) = limit(now).filter(|_| days > 0) else { return Ok(Vec::new()) };
         let root = self.abs(TRASH_DIR)?;
-        let entries = match fs::read_dir(&root) {
+        let names = match trash_names(&root) {
             Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
             other => other?,
         };
-        let mut expired = Vec::new();
-        for entry in entries {
-            let entry = entry?;
-            let Ok(name) = entry.file_name().into_string() else { continue };
-            if trash_deleted_at(&name).is_none_or(|t| t > cutoff) {
-                continue;
-            }
-            let origin = root.join(format!(".{name}.origin"));
-            if !origin.symlink_metadata().is_ok_and(|m| m.is_file()) {
-                continue;
-            }
-            let meta = entry.metadata()?;
-            if meta.is_file() || meta.is_dir() {
-                expired.push((name, file_identity(&meta)));
-            }
+        let past: Vec<(String, u64, SystemTime)> = names.into_iter().filter_map(|name| {
+            trash_deleted_at(&name).filter(|t| t.year() >= 2026 && *t <= cutoff.naive_local())?;
+            let origin = fs::symlink_metadata(root.join(format!(".{name}.origin"))).ok().filter(|m| m.is_file())?;
+            let path = root.join(&name);
+            let meta = fs::symlink_metadata(&path).ok().filter(|m| m.is_file() || m.is_dir())?;
+            let used = origin.modified().ok()?.max(last_change(path, &meta).ok()?);
+            (used <= cutoff.into()).then(|| (name, file_identity(&meta), used))
+        }).collect();
+        if past.is_empty() {
+            return Ok(Vec::new());
         }
-        Ok(expired)
+        let check = root.join(TRASH_CHECK);
+        let first = fs::read_to_string(&check).ok()
+            .and_then(|text| {
+                let (at, limit) = text.trim().split_once(' ')?;
+                (limit.parse() == Ok(days)).then_some(at.parse().ok()?)
+            })
+            .and_then(|at| DateTime::from_timestamp(at, 0))
+            .map(|at| at.with_timezone(&Local))
+            .filter(|at| *at <= now);
+        if first.is_some_and(|at| now - at < chrono::Duration::hours(1)) {
+            return Ok(Vec::new());
+        }
+        let then = first.and_then(limit).map(SystemTime::from);
+        let count = past.len();
+        let up: Vec<(String, u64)> =
+            past.into_iter().filter(|(_, _, used)| then.is_some_and(|then| *used <= then)).map(|(name, id, _)| (name, id)).collect();
+        if up.len() < count {
+            crate::storage::atomic_write(&check, format!("{} {days}\n", now.timestamp()).as_bytes())?;
+        }
+        Ok(up)
+    }
+
+    /// Auto-delete was turned off: turned on again, it starts over.
+    pub fn forget_trash_check(&self) {
+        if let Ok(root) = self.abs(TRASH_DIR) {
+            let _ = fs::remove_file(root.join(TRASH_CHECK));
+        }
     }
 
     /// Restore a trashed item to its original location (or a free name next
@@ -811,7 +880,7 @@ impl NoteStore {
         }
         let origin_file = trash_root.join(format!(".{trash_name}.origin"));
         let origin = fs::read_to_string(&origin_file)
-            .unwrap_or_else(|_| trash_name.split_once(' ').map_or(trash_name, |(_, file)| file).to_owned());
+            .unwrap_or_else(|_| trash_origin(trash_name).to_owned());
         let parent = parent_rel(&origin);
         let file = origin.rsplit('/').next().unwrap_or(&origin);
         let is_dir = src.is_dir();
@@ -841,54 +910,69 @@ impl NoteStore {
 
     /// Permanently delete the given trash items (names from [`Self::trash_items`])
     /// and their sidecars. Items added after the list was taken are kept.
-    /// Returns the number of items removed.
+    /// Returns the number of items removed. One that can't be deleted doesn't
+    /// keep the others: the first problem is returned after the last item.
     pub fn empty_trash(&mut self, items: &[(String, u64)]) -> io::Result<usize> {
         let trash_root = self.abs(TRASH_DIR)?;
         let mut n = 0;
-        for (i, (name, identity)) in items.iter().enumerate() {
-            if name.starts_with('.') || Path::new(name).file_name().and_then(|f| f.to_str()) != Some(name.as_str()) {
-                continue;
+        let mut failed = None;
+        for (name, identity) in items {
+            match self.delete_trashed(&trash_root, name, *identity) {
+                Ok(deleted) => n += usize::from(deleted),
+                Err(e) => { failed.get_or_insert(e); }
             }
-            let p = trash_root.join(name);
-            match fs::symlink_metadata(&p) {
-                // Another item took this name since the user confirmed: keep it.
-                Ok(meta) if file_identity(&meta) != *identity => continue,
-                Ok(_) => {}
-                Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
-                Err(e) => return Err(e),
-            }
-            // Move the item to a private name first and check it there, so
-            // the deletion only ever applies to the confirmed item.
-            let slot = trash_root.join(format!(".deleting-{}-{i}", std::process::id()));
-            match rename_no_replace(&p, &slot) {
-                Ok(()) => {}
-                Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
-                Err(e) => return Err(e),
-            }
-            let meta = fs::symlink_metadata(&slot)?;
-            if file_identity(&meta) != *identity {
-                let _ = rename_no_replace(&slot, &p); // a replacement: put it back
-                continue;
-            }
-            let deleted = if meta.is_dir() { fs::remove_dir_all(&slot) } else { fs::remove_file(&slot) };
-            if let Err(e) = deleted {
-                // Whatever is left stays visible in the trash, to restore or retry.
-                let _ = rename_no_replace(&slot, &p);
-                return Err(e);
-            }
-            let _ = fs::remove_file(trash_root.join(format!(".{name}.origin")));
-            // A deleted note's versions go with it (a folder's went inside it).
-            if !meta.is_dir() {
-                if let Err(e) = self.clear_history(&format!("{TRASH_DIR}/{name}")) {
-                    self.history_warning = Some(format!("Could not delete the version history of a deleted note: {e}"));
-                }
-                if let Err(e) = self.delete_assets(&format!("{TRASH_DIR}/{name}")) {
-                    self.warn_images(format!("Could not delete the images of a deleted note: {e}"));
-                }
-            }
-            n += 1;
         }
-        Ok(n)
+        failed.map_or(Ok(n), Err)
+    }
+
+    /// Whether the item was there, was the one meant, and is now deleted.
+    fn delete_trashed(&mut self, trash_root: &Path, name: &str, identity: u64) -> io::Result<bool> {
+        if name.starts_with('.') || Path::new(name).file_name().and_then(|f| f.to_str()) != Some(name) {
+            return Ok(false);
+        }
+        let p = trash_root.join(name);
+        match fs::symlink_metadata(&p) {
+            // Another item took this name since the user confirmed: keep it.
+            Ok(meta) if file_identity(&meta) != identity => return Ok(false),
+            Ok(_) => {}
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(false),
+            Err(e) => return Err(e),
+        }
+        // Move the item to a private name first and check it there, so
+        // the deletion only ever applies to the confirmed item. If the app
+        // stops before it is gone, `trash_names` gives it its name back.
+        let slot = trash_root.join(match name.len() {
+            ..=247 => format!(".{name}{DELETING}"),
+            // Too long for that, so not a name `trash` gave.
+            _ => format!(".deleting-{}", std::process::id()),
+        });
+        match rename_no_replace(&p, &slot) {
+            Ok(()) => {}
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(false),
+            Err(e) => return Err(e),
+        }
+        let meta = fs::symlink_metadata(&slot)?;
+        if file_identity(&meta) != identity {
+            let _ = rename_no_replace(&slot, &p); // a replacement: put it back
+            return Ok(false);
+        }
+        let deleted = if meta.is_dir() { fs::remove_dir_all(&slot) } else { fs::remove_file(&slot) };
+        if let Err(e) = deleted {
+            // Whatever is left stays visible in the trash, to restore or retry.
+            let _ = rename_no_replace(&slot, &p);
+            return Err(e);
+        }
+        let _ = fs::remove_file(trash_root.join(format!(".{name}.origin")));
+        // A deleted note's versions go with it (a folder's went inside it).
+        if !meta.is_dir() {
+            if let Err(e) = self.clear_history(&format!("{TRASH_DIR}/{name}")) {
+                self.history_warning = Some(format!("Could not delete the version history of a deleted note: {e}"));
+            }
+            if let Err(e) = self.delete_assets(&format!("{TRASH_DIR}/{name}")) {
+                self.warn_images(format!("Could not delete the images of a deleted note: {e}"));
+            }
+        }
+        Ok(true)
     }
 
     /// Return the first matching line of each searchable text document.
@@ -920,6 +1004,20 @@ impl NoteStore {
         }
         out
     }
+}
+
+/// The names in the trash folder. An item whose deletion was cut short (the
+/// app was closed, say) gets its name back first, so it is never left out of
+/// sight: it can be restored, or deleted again.
+fn trash_names(root: &Path) -> io::Result<Vec<String>> {
+    let mut names: Vec<String> = fs::read_dir(root)?.filter_map(|e| e.ok()).map(|e| e.file_name().to_string_lossy().into_owned()).collect();
+    for name in &mut names {
+        let Some(item) = name.strip_prefix('.').and_then(|n| n.strip_suffix(DELETING)).filter(|n| !n.is_empty() && !n.starts_with('.')) else { continue };
+        if rename_no_replace(&root.join(&*name), &root.join(item)).is_ok() {
+            *name = item.to_owned();
+        }
+    }
+    Ok(names)
 }
 
 fn first_text_match(file: fs::File, needle: &str, bytes: &mut Vec<u8>) -> Option<(usize, String)> {
@@ -1414,6 +1512,127 @@ mod tests {
         let items = s.trash_items();
         assert_eq!(items[0].1, format!("{name}.md"));
         assert_eq!(s.restore(&items[0].0).unwrap(), format!("{name}.md"));
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    /// The names `expired_trash` gives, without their times.
+    fn expired(s: &NoteStore, days: u32, now: DateTime<Local>) -> Vec<String> {
+        let mut names: Vec<String> = s.expired_trash(days, now).unwrap().into_iter().map(|(n, _)| trash_origin(&n).to_owned()).collect();
+        names.sort();
+        names
+    }
+
+    #[test]
+    fn automatic_deletion_needs_two_looks_past_the_limit() {
+        use chrono::Duration;
+        let root = tmp("trash-expiry");
+        let mut s = NoteStore::new(root.clone());
+        let essay = s.create_note("", "Essay", Format::Markdown, "x").unwrap();
+        let old = s.create_dir("", "Old").unwrap();
+        s.create_note(&old, "Plan", Format::Markdown, "x").unwrap();
+        s.trash(&essay).unwrap();
+        s.trash(&old).unwrap();
+        let check = root.join(TRASH_DIR).join(TRASH_CHECK);
+        let day = |n| Local::now() + Duration::days(n);
+        let (hour, both) = (Duration::hours(1), ["Essay.md", "Old"]);
+
+        assert!(expired(&s, 7, day(6)).is_empty() && !check.exists());
+        for (days, now) in [(0, day(400)), (u32::MAX, day(400)), (36_500, day(400))] {
+            assert!(expired(&s, days, now).is_empty() && !check.exists(), "{days}");
+        }
+        assert!(expired(&s, 7, day(8)).is_empty(), "the first look only takes note of them");
+        assert!(expired(&s, 7, day(8) + hour / 2).is_empty());
+        assert_eq!(expired(&s, 7, day(8) + hour * 2), both);
+        // What a later look finds was not past the limit at the first one.
+        let late = s.create_note("", "Late", Format::Markdown, "x").unwrap();
+        let late = s.trash(&late).unwrap();
+        fs::File::options().append(true).open(root.join(late)).unwrap().set_modified((day(2)).into()).unwrap();
+        assert_eq!(expired(&s, 7, day(20)), both);
+        assert_eq!(expired(&s, 7, day(20) + hour * 2), ["Essay.md", "Late.md", "Old"]);
+        // Another limit, a clock set back and an unreadable note start over.
+        assert!(expired(&s, 8, day(20) + hour * 4).is_empty());
+        assert!(expired(&s, 8, day(15)).is_empty());
+        assert_eq!(expired(&s, 8, day(15) + hour * 2).len(), 3);
+        fs::write(&check, "soon").unwrap();
+        assert!(expired(&s, 8, day(15) + hour * 4).is_empty());
+        s.forget_trash_check();
+        assert!(!check.exists());
+        assert_eq!(s.trash_items().len(), 3, "looking deletes nothing");
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn automatic_deletion_leaves_what_is_unclear() {
+        use chrono::Duration;
+        let root = tmp("trash-unclear");
+        let mut s = NoteStore::new(root.clone());
+        let trash = root.join(TRASH_DIR);
+        fs::create_dir_all(&trash).unwrap();
+        let put = |name: &str, origin: bool| {
+            fs::write(trash.join(name), "x").unwrap();
+            if origin {
+                fs::write(trash.join(format!(".{name}.origin")), "Essay.md").unwrap();
+            }
+        };
+        put("20260101-090000 Clear.md", true);
+        put("20260101-090000 No origin.md", false);
+        put("20260101-090000x No time.md", true);
+        put("20010101-000000 Wrong clock.md", true);
+        put("Loose file.md", true);
+        fs::create_dir(trash.join("20260101-090000 Orphan.assets")).unwrap();
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&trash, trash.join("20260101-090000 Link")).unwrap();
+            fs::write(trash.join(".20260101-090000 Link.origin"), "Link").unwrap();
+        }
+        // Edited since, deep in a folder that is itself unchanged (by a sync
+        // app, or it was trashed while the clock was behind).
+        let used = trash.join("20260101-090000 Used");
+        fs::create_dir_all(used.join("Lectures")).unwrap();
+        fs::write(trash.join(".20260101-090000 Used.origin"), "Used").unwrap();
+        fs::write(used.join("Lectures/Week 1.md"), "x").unwrap();
+        fs::File::options().append(true).open(used.join("Lectures/Week 1.md")).unwrap()
+            .set_modified((Local::now() + Duration::days(20)).into()).unwrap();
+        let now = Local::now() + Duration::days(25);
+        assert!(expired(&s, 10, now).is_empty());
+        assert_eq!(expired(&s, 10, now + Duration::hours(1)), ["Clear.md"]);
+        // The user can still delete all of it (a link, not what it leads to).
+        let all: Vec<_> = s.trash_items().into_iter().map(|(n, _)| { let id = s.trash_identity(&n).unwrap(); (n, id) }).collect();
+        assert_eq!(s.empty_trash(&all).unwrap(), all.len());
+        assert!(trash.is_dir() && s.trash_items().is_empty());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_deletion_that_stops_or_fails_leaves_the_item_in_the_trash() {
+        let root = tmp("trash-interrupted");
+        let mut s = NoteStore::new(root.clone());
+        let trash = root.join(TRASH_DIR);
+        for name in ["A", "B"] {
+            let rel = s.create_note("", name, Format::Markdown, name).unwrap();
+            s.trash(&rel).unwrap();
+        }
+        let items: Vec<(String, u64)> =
+            s.trash_items().into_iter().map(|(n, _)| { let id = s.trash_identity(&n).unwrap(); (n, id) }).collect();
+        let a = items.iter().find(|(n, _)| n.ends_with(" A.md")).unwrap().0.clone();
+        // A can't go now (its place while deleting is taken): B still does.
+        let slot = trash.join(format!(".{a}{DELETING}"));
+        fs::write(&slot, "in the way").unwrap();
+        assert!(s.empty_trash(&items).is_err());
+        assert!(trash.join(&a).exists());
+        fs::remove_file(&slot).unwrap();
+        assert_eq!(s.trash_items().len(), 1);
+        // The app stopped before A was gone.
+        fs::rename(trash.join(&a), &slot).unwrap();
+        assert_eq!(s.trash_items(), [(a.clone(), "A.md".to_owned())]);
+        assert_eq!(s.restore(&a).unwrap(), "A.md");
+        assert_eq!(s.read("A.md").unwrap(), "A");
+        // Without a time or an origin file, the whole name is the note's.
+        fs::write(trash.join("Reading list.md"), "x").unwrap();
+        s.trash("A.md").unwrap();
+        let origins: Vec<String> = s.trash_items().into_iter().map(|(_, origin)| origin).collect();
+        assert_eq!(origins, ["A.md", "Reading list.md"], "the ones without a time come last");
+        assert_eq!(s.restore("Reading list.md").unwrap(), "Reading list.md");
         fs::remove_dir_all(root).unwrap();
     }
 

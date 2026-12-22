@@ -804,6 +804,24 @@ so the newest state is the note or task itself.
 * The UI lives in `notes/ui/history.rs` (replaces the editor while open) and the History section
   of `views/detail.rs`.
 
+## Notes trash
+
+`NoteStore::trash` moves an item to `.trash/<YYYYmmdd-HHMMSS> <name>` and writes where it came
+from to `.<that name>.origin`. `notes/ui/trash.rs` draws the dialog and runs automatic deletion.
+
+* Everything that deletes for good goes through `trash::delete` with (name, identity) pairs, so a
+  different item that took a name is never deleted. The item is renamed to `.<name>.delete`, checked
+  again and then deleted; `trash_names` gives one left like that its name back, so nothing stays
+  on disk out of sight.
+* Automatic deletion (`Settings::trash_retention_days`, 0 = Never) asks nobody, so
+  `expired_trash` leaves whatever it isn't sure of: no origin file, no time in the name, a link, a
+  time before 2026, or anything in the item changed since. An item must be past the limit at two
+  checks an hour or more apart (`.trash/.auto-delete` keeps the first across runs). Keep it this
+  way round: an item deleted late is harmless.
+* `trash::expire` runs in the housekeeping pass and never wakes the app for it. It waits while
+  Settings, the trash, a confirmation or a folder change is open, until a changed limit is saved,
+  and while Notes is turned off.
+
 ## Formatted note editing
 
 `settings.editor_markdown == false` (the default) edits notes formatted; `true` is the Markdown

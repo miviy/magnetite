@@ -258,6 +258,8 @@ pub struct NotesUi {
     pub(crate) show_trash: bool,
     /// Last automatic check and the retention period used.
     trash_check: Option<(NaiveDateTime, u32)>,
+    /// A failed automatic deletion was reported (once is enough).
+    trash_failed: bool,
     /// Cached `NoteStore::trash_items()` (reads the disk, so not every frame).
     trash: Option<Vec<(String, String)>>,
     outline: OutlineCache,
@@ -352,6 +354,7 @@ impl Default for NotesUi {
             rows: Vec::new(),
             show_trash: false,
             trash_check: None,
+            trash_failed: false,
             trash: None,
             outline: OutlineCache::default(),
             title_buf: String::new(),
@@ -436,8 +439,9 @@ enum Action {
     Archive(String),
     Delete(String),
     Restore(String),
-    EmptyTrash,
-    ToggleTrash,
+    /// Permanently delete this trash item, or all of them.
+    EmptyTrash(Option<String>),
+    OpenTrash,
     OpenFirstMatch,
     OpenRoot,
     CommitTitle,
@@ -1662,7 +1666,7 @@ fn trash_item(ui: &mut egui::Ui, st: &mut AppState, pal: &Palette, actions: &mut
     let b = b.on_hover_text("View and restore deleted notes and folders");
     let b = crate::reorder::source(b, || crate::reorder::SidebarDrag::NoteNav(NoteNav::Trash));
     if b.clicked() {
-        actions.push(Action::ToggleTrash);
+        actions.push(Action::OpenTrash);
     }
     crate::reorder::drop_on_note_nav(ui, st, NoteNav::Trash, b.rect);
     hide_menu(&b, st, NoteNav::Trash);
@@ -2531,32 +2535,8 @@ fn apply(ui: &egui::Ui, st: &mut AppState, action: Action) {
         }
         Action::Delete(rel) => ask_delete(st, rel),
         Action::Restore(name) => restore(st, &name),
-        Action::EmptyTrash => {
-            let items = st.notes_ui.trash.clone().unwrap_or_else(|| st.notes.trash_items());
-            // Each item is confirmed together with its identity, so a different
-            // item that later takes the same name is not deleted.
-            let names: Vec<(String, u64)> = items
-                .into_iter()
-                .filter_map(|(name, _)| st.notes.trash_identity(&name).map(|id| (name, id)))
-                .collect();
-            let n = names.len();
-            st.confirm = Some(Confirm {
-                title: "Empty trash?".into(),
-                message: format!(
-                    "{n} item{} will be permanently deleted. This can't be undone.",
-                    if n == 1 { "" } else { "s" }
-                ),
-                confirm_label: "Empty trash".into(),
-                action: ConfirmAction::EmptyNoteTrash(names),
-            });
-        }
-        Action::ToggleTrash => {
-            let nui = &mut st.notes_ui;
-            nui.show_trash = !nui.show_trash;
-            if nui.show_trash {
-                nui.trash = None; // refresh when opened
-            }
-        }
+        Action::EmptyTrash(only) => trash::ask_delete(st, only.as_deref()),
+        Action::OpenTrash => trash::open(st),
         Action::OpenFirstMatch => {
             let first = st
                 .notes
@@ -4793,7 +4773,7 @@ mod tests {
         // Trash and restore (what app.rs does on "Move to trash").
         st.open_note = None;
         st.notes.trash("CS 102/Graphs.md").expect("trash");
-        run(&mut st, vec![Action::ToggleTrash], 1280.0);
+        run(&mut st, vec![Action::OpenTrash], 1280.0);
         run(&mut st, vec![], 1280.0);
         let items = st.notes_ui.trash.clone().unwrap_or_default();
         assert_eq!(items.len(), 1);
