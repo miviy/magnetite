@@ -37,7 +37,7 @@ pub(super) fn page(ui: &mut Ui, s: &mut Settings, d: &Settings) {
         switch_row(ui, "Continue lists on Enter", Some(help), &mut s.editor_continue_lists, d.editor_continue_lists);
     });
     group(ui, "Note page", |ui| {
-        switch_row(ui, "Formatting toolbar", Some("The bar of formatting tools above the note."), &mut s.editor_show_toolbar, d.editor_show_toolbar);
+        switch_row(ui, "Formatting toolbar", Some("Undo, Redo and the formatting tools above the note."), &mut s.editor_show_toolbar, d.editor_show_toolbar);
         let help = "The note's headings beside it, for jumping around. Shown when the window is wide enough.";
         switch_row(ui, "Heading outline", Some(help), &mut s.editor_show_outline, d.editor_show_outline);
         switch_row(ui, "Word count", Some("Words and characters under the note."), &mut s.editor_show_word_count, d.editor_show_word_count);

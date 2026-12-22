@@ -69,8 +69,9 @@ pub struct EditorState {
     rename_after_input: bool,
     /// A toolbar command picked in the note bar, applied by `show`.
     pending: Option<Action>,
+    /// Undo or Redo clicked in the note bar, applied by `show`.
     history_action: Option<HistoryAction>,
-    source_history: HistoryButtons,
+    source_history: SourceHistory,
     /// A LaTeX document's reading view, rebuilt when its text changes.
     latex_view: Option<(TextKey, latex::Reading)>,
     /// The selection was moved from outside (the text was rewritten): hand
@@ -341,7 +342,7 @@ pub(super) fn toolbar(ui: &mut egui::Ui, note: &OpenNote, ed: &mut EditorState, 
     } else if ed.formatted_mode == Some(true) {
         ed.rich.history_buttons()
     } else {
-        ed.source_history
+        ed.source_history.buttons(&ed.selection)
     };
     ed.history_action = toolbar::history(ui, buttons);
     if tools.is_empty() {
@@ -524,6 +525,11 @@ fn cursors(selection: &Range<usize>) -> CCursorRange {
     CCursorRange::two(CCursor::new(selection.start), CCursor::new(selection.end))
 }
 
+fn char_range(cursors: &CCursorRange) -> Range<usize> {
+    let range = cursors.as_sorted_char_range();
+    range.start.0..range.end.0
+}
+
 fn select(ctx: &egui::Context, id: Id, selection: &Range<usize>) {
     let mut state = TextEdit::load_state(ctx, id).unwrap_or_default();
     state.cursor.set_char_range(Some(cursors(selection)));
@@ -538,6 +544,81 @@ fn checkpoint(ctx: &egui::Context, id: Id, text: &str, selection: &Range<usize>)
     undo.add_undo(&(cursors(selection), text.to_owned()));
     state.set_undoer(undo);
     state.store(ctx, id);
+}
+
+/// What the source editor's text field can undo and redo. The field only
+/// shows its history as a copy of every text in it, so this is worked out when
+/// a step is taken and kept up to date by the edits after it.
+#[derive(Clone, Copy, Default)]
+struct SourceHistory {
+    undo: bool,
+    /// The caret the next redo starts from: moving it ends what can be redone.
+    redo: Option<CCursorRange>,
+}
+
+impl SourceHistory {
+    fn buttons(&self, selection: &Range<usize>) -> HistoryButtons {
+        HistoryButtons { undo: self.undo, redo: self.redo.is_some_and(|caret| char_range(&caret) == *selection) }
+    }
+}
+
+/// A caret and text the source editor's history can go back to.
+type HistoryPoint = (CCursorRange, String);
+
+/// Follow `history` from `now` to the next point where the text differs. The
+/// text field also keeps points where only the caret moved.
+fn next_text(history: &mut egui::util::undoer::Undoer<HistoryPoint>, now: &HistoryPoint, action: HistoryAction) -> Option<HistoryPoint> {
+    let mut at = now.clone();
+    loop {
+        at = match action {
+            HistoryAction::Undo => history.undo(&at),
+            HistoryAction::Redo => history.redo(&at),
+        }?
+        .clone();
+        if at.1 != now.1 {
+            return Some(at);
+        }
+    }
+}
+
+/// Undo or redo one change in source editing. Returns whether there was one.
+fn step_history(ctx: &egui::Context, id: Id, note: &mut OpenNote, ed: &mut EditorState, action: HistoryAction) -> bool {
+    let mut state = TextEdit::load_state(ctx, id).unwrap_or_default();
+    let mut history = state.undoer();
+    let now = (state.cursor.char_range().unwrap_or_else(|| cursors(&ed.selection)), note.text.clone());
+    // Typing the text field has made no point of yet counts too.
+    history.feed_state(ctx.input(|i| i.time), &now);
+    let Some(point) = next_text(&mut history, &now, action) else {
+        match action {
+            HistoryAction::Undo => ed.source_history.undo = false,
+            HistoryAction::Redo => ed.source_history.redo = None,
+        }
+        return false;
+    };
+    let more = next_text(&mut history.clone(), &point, action).is_some();
+    let (caret, text) = point;
+    ed.source_history = match action {
+        HistoryAction::Undo => SourceHistory { undo: more, redo: Some(caret) },
+        HistoryAction::Redo => SourceHistory { undo: true, redo: more.then_some(caret) },
+    };
+    ed.selection = char_range(&caret);
+    note.text = text;
+    state.cursor.set_char_range(Some(caret));
+    state.set_undoer(history);
+    state.store(ctx, id);
+    true
+}
+
+/// The undo or redo keys the text field knows, taken from this frame's input.
+fn take_history_key(ui: &egui::Ui) -> Option<HistoryAction> {
+    ui.input_mut(|i| {
+        let (at, action) = i.events.iter().enumerate().find_map(|(at, event)| match event {
+            egui::Event::Key { key, pressed: true, modifiers, .. } => Some((at, HistoryAction::from_key(*key, *modifiers)?)),
+            _ => None,
+        })?;
+        i.events.remove(at);
+        Some(action)
+    })
 }
 
 /// The link index generation, and whether a link destination leads nowhere.
@@ -867,13 +948,12 @@ pub fn show(
         // A single slot also releases the previous note's undo data. An undo
         // after switching or externally reloading can never restore another note.
         egui::text_edit::TextEditState::default().store(ui.ctx(), id);
-        ed.source_history = HistoryButtons::default();
+        ed.source_history = SourceHistory::default();
         ed.reset_widget = false;
     }
     ed.images.begin_frame();
     // Last frame's typing: the caret it left says where it went.
     ed.marks.follow_near(&note.text, commands::byte_at(&note.text, ed.selection.end));
-    let mut used_history = false;
     let area = ui.available_rect_before_wrap();
     let body_focused = if formatted { ed.focused && !is_reading(ed) } else { ui.memory(|m| m.has_focus(id)) };
     if formatted && body_focused {
@@ -991,7 +1071,9 @@ pub fn show(
         finish(ui, note, ed, &mut output);
         return output;
     }
-    let history_action = ed.history_action.take().filter(|_| !ed.composing && !is_reading(ed));
+    let mut history_action = ed.history_action.take().filter(|_| !ed.composing && !is_reading(ed));
+    // The text is as an undo or redo in this frame left it.
+    let mut stepped = false;
     ed.find.visible_only = false;
     let style = Style::from_ui(ui, settings);
     if !is_reading(ed) {
@@ -1012,6 +1094,7 @@ pub fn show(
                     let shortcut = ui.input_mut(|i| keymap.take(i, active, |a| a.scope() == Scope::Editor))?;
                     toolbar::for_shortcut(shortcut)
                 });
+                history_action = history_action.or_else(|| take_history_key(ui));
             }
             if !ime_event && !ed.composing {
                 // The open suggestions take Up, Down, Enter, Tab and Escape.
@@ -1089,7 +1172,11 @@ pub fn show(
             ed.focus_body = true;
         }
 
-        if let Some(action) = action {
+        if let Some(step) = history_action {
+            stepped = step_history(ui.ctx(), id, note, ed, step);
+            output.changed |= stepped;
+            ed.focus_body = true;
+        } else if let Some(action) = action {
             checkpoint(ui.ctx(), id, &note.text, &ed.selection);
             let before = hash_str(&note.text);
             ed.selection = format_action(format, action, &mut note.text, ed.selection.clone());
@@ -1114,11 +1201,15 @@ pub fn show(
                 ed.focus_body = true;
             }
         }
-        if std::mem::take(&mut ed.reselect) || scroll_to.is_some() {
-            select(ui.ctx(), id, &ed.selection);
+        let rewritten = std::mem::take(&mut ed.reselect);
+        if rewritten {
+            // The text field undoes this change from its last point.
+            let now = (cursors(&ed.selection), note.text.clone());
+            let undo = TextEdit::load_state(ui.ctx(), id).is_some_and(|s| s.undoer().has_undo(&now));
+            ed.source_history = SourceHistory { undo, redo: None };
         }
-        if history_action.is_some() {
-            ed.focus_body = true;
+        if rewritten || scroll_to.is_some() {
+            select(ui.ctx(), id, &ed.selection);
         }
         if std::mem::take(&mut ed.focus_body) {
             ui.memory_mut(|m| m.request_focus(id));
@@ -1249,45 +1340,19 @@ pub fn show(
                     .font(font)
                     .layouter(&mut layouter);
                 let ctx = ui.ctx().clone();
-                // Give just this TextEdit the same command as a keyboard press.
-                // It restores the cursor too, without adding a checkpoint.
-                if let Some(action) = history_action {
-                    ui.input_mut(|i| i.events.push(egui::Event::Key {
-                        key: Key::Z, physical_key: None, pressed: true, repeat: false, modifiers: action.modifiers(),
-                    }));
-                }
-                let history_key = ui.input(|i| i.events.iter().any(|event| matches!(event,
-                    egui::Event::Key { key: Key::Z | Key::Y, pressed: true, modifiers, .. } if modifiers.command
-                )));
-                let hold = history_action.is_some() || !ed.deferred_input.is_empty();
-                let r = keep_focus(&ctx, hold, || edit.show(ui));
-                if history_action.is_some() {
-                    ui.input_mut(|i| i.events.pop());
-                }
+                let r = keep_focus(&ctx, !ed.deferred_input.is_empty(), || edit.show(ui));
                 if let Some((page, slot)) = rules {
                     paper::under_text(ui, slot, page, r.galley_pos, &r.galley, style.line_height(ui));
                 }
                 let response = &r.response.response;
                 ed.focused = response.has_focus();
                 output.changed |= response.changed();
+                stepped &= !response.changed();
                 if let Some(cursor) = r.cursor_range {
-                    let range = cursor.as_sorted_char_range();
-                    let selection = range.start.0..range.end.0;
-                    if history_key {
-                        used_history = true;
-                        // undoer() clones the whole history. Inspect it only on
-                        // undo/redo, never on every frame or every keystroke.
-                        let history = r.state.undoer();
-                        let current = (cursor, note.text.clone());
-                        ed.source_history = HistoryButtons {
-                            undo: history.has_undo(&current),
-                            redo: history.has_redo(&current),
-                        };
-                    } else if ed.selection != selection {
-                        // TextEdit includes the cursor in its undo points.
-                        ed.source_history.redo = false;
+                    ed.selection = char_range(&cursor);
+                    if ed.source_history.redo.is_some_and(|caret| caret != cursor) {
+                        ed.source_history.redo = None;
                     }
-                    ed.selection = selection;
                 }
                 if format.spell_checked() && crate::spell::active() {
                     let caret = (ed.focused && !ed.composing).then_some(ed.selection.end);
@@ -1319,12 +1384,14 @@ pub fn show(
                         )
                     });
                 }
-                if let Some(target) = scroll_to.or(rescroll) {
+                let jump = scroll_to.or(rescroll);
+                if let Some(target) = jump.or(stepped.then_some(ed.selection.end)) {
                     let rect = r
                         .galley
                         .pos_from_cursor(CCursor::new(target))
                         .translate(r.galley_pos.to_vec2());
-                    ui.scroll_to_rect(rect, Some(Align::Center));
+                    // An undo scrolls only as far as it takes to show it.
+                    ui.scroll_to_rect(rect, jump.map(|_| Align::Center));
                 }
                 if dragging_files {
                     let caret = r.galley.pos_from_cursor(CCursor::new(ed.selection.end));
@@ -1402,8 +1469,8 @@ pub fn show(
             other => output.images.push(mark_image_request(ed, note, other)),
         }
     }
-    if output.changed && !formatted && !used_history {
-        ed.source_history = HistoryButtons { undo: true, redo: false };
+    if output.changed && !formatted && !stepped {
+        ed.source_history = SourceHistory { undo: true, redo: None };
     }
     finish(ui, note, ed, &mut output);
     output
@@ -1738,6 +1805,14 @@ mod tests {
             assert!(self.editor.focused);
         }
 
+        /// Long enough without input for the text field to make an undo
+        /// point (a second, at 60 frames a second).
+        fn rest(&mut self) {
+            for _ in 0..70 {
+                self.frame(Vec::new(), Modifiers::NONE);
+            }
+        }
+
         fn key(&mut self, modifiers: Modifiers, key: Key) {
             for pressed in [true, false] {
                 self.frame(
@@ -1790,6 +1865,80 @@ mod tests {
             assert!(!h.history_button(Undo).enabled());
             assert!(!h.history_button(Redo).enabled());
         }
+    }
+
+    /// In source editing a step always changes the text: the points where
+    /// only the caret moved are passed over, and never light the buttons.
+    #[test]
+    fn source_history_steps_skip_caret_moves() {
+        use HistoryAction::{Redo, Undo};
+        let mut h = Harness::document("Math/Notes.txt", "one two");
+        h.with_toolbar = true;
+        h.key(Modifiers::NONE, Key::Home);
+        h.rest();
+        assert!(!h.history_button(Undo).enabled(), "the caret moved, the text didn't change");
+        h.frame(vec![Event::Text("x".into())], Modifiers::NONE);
+        h.rest();
+        h.key(Modifiers::NONE, Key::End);
+        h.rest();
+        h.click_history(Undo);
+        assert_eq!(h.note.text, "one two", "one click takes back the typing");
+        assert!(!h.history_button(Undo).enabled(), "nothing is left to undo");
+        h.click_history(Redo);
+        assert_eq!(h.note.text, "xone two");
+        assert!(!h.history_button(Redo).enabled(), "nothing is left to redo");
+        // The keyboard takes the same steps.
+        h.key(Modifiers::COMMAND, Key::Z);
+        assert_eq!(h.note.text, "one two");
+        h.key(Modifiers::COMMAND, Key::Z);
+        assert_eq!(h.note.text, "one two");
+        assert!(!h.out.changed, "nothing to undo is not an edit");
+        h.key(Modifiers::COMMAND, Key::Y);
+        assert_eq!(h.note.text, "xone two");
+    }
+
+    /// The source editor's redo is gone once the caret leaves the undone
+    /// edit, also when something else moves it (Find, the outline).
+    #[test]
+    fn source_redo_ends_when_the_caret_is_moved() {
+        use HistoryAction::{Redo, Undo};
+        let mut h = Harness::document("Math/Notes.txt", "one two");
+        h.with_toolbar = true;
+        for jump in [false, true] {
+            h.frame(vec![Event::Text("x".into())], Modifiers::NONE);
+            h.frame(Vec::new(), Modifiers::NONE);
+            h.click_history(Undo);
+            assert!(h.history_button(Redo).enabled());
+            if jump {
+                jump_to(&mut h.editor, 0);
+                h.frame(Vec::new(), Modifiers::NONE);
+            } else {
+                h.key(Modifiers::NONE, Key::Home);
+            }
+            h.frame(Vec::new(), Modifiers::NONE);
+            assert!(!h.history_button(Redo).enabled(), "jump: {jump}");
+            h.key(Modifiers::NONE, Key::End);
+        }
+    }
+
+    /// Links rewritten in the open document (a note was renamed) can be
+    /// undone in source editing, and end what could be redone.
+    #[test]
+    fn source_history_buttons_follow_a_rewrite_from_outside() {
+        use HistoryAction::{Redo, Undo};
+        let mut h = Harness::new("[[Old]] a");
+        h.with_toolbar = true;
+        h.frame(vec![Event::Text("x".into())], Modifiers::NONE);
+        h.frame(Vec::new(), Modifiers::NONE);
+        h.click_history(Undo);
+        assert!(!h.history_button(Undo).enabled() && h.history_button(Redo).enabled());
+        h.note.text = "[[New name]] a".into();
+        set_selection(&mut h.editor, 14..14);
+        h.frame(Vec::new(), Modifiers::NONE);
+        h.frame(Vec::new(), Modifiers::NONE);
+        assert!(h.history_button(Undo).enabled() && !h.history_button(Redo).enabled());
+        h.click_history(Undo);
+        assert_eq!(h.note.text, "[[Old]] a");
     }
 
     #[test]
