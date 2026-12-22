@@ -916,6 +916,17 @@ decoding, textures) and `view` (layout and drawing in the editor and reading vie
   the links point to where the images stayed.
 * A move rewrites image links in the note's earlier versions too (`rewrite_version_links`), so a
   restored version finds its pictures. `follow_images` therefore runs before `follow_history`.
+* Moving a file to another folder in the sidebar asks first (`ConfirmAction::MoveNote`). The question
+  holds the identity of the note and the folder (`store::Chosen`). Magnetite's own saves, renames
+  and link rewrites carry it along, but only from the file it named, and `NoteStore::move_chosen`
+  checks both again around the move, so an item put in their place meanwhile never moves.
+* **Copy images and move** (`copy_images_and_move`) copies what the note's text links to in the notes
+  folder, never through a link, and what its versions show from its own image folder. A note whose
+  links change is written complete under its new name before the original is removed. If it can't
+  move, new copies go again. A crash in between can leave spare copies, which a second try reuses.
+  Versions are copied for again while their links are rewritten, as a sync app may bring one
+  meanwhile; a picture that can't be copied then is a warning. It is refused while `Imports` run: an
+  import may take its file back, so nothing else may start to share it.
 * In the editor, pictures are room opened under their line by shifting galley rows (`open_gaps`),
   so the TextEdit's caret, selection and undo keep working on the plain text. The gapped galley is
   cached by base galley, cache generation and look; never rebuild it every frame. The generation

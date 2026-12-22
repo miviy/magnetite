@@ -67,6 +67,19 @@ impl NoteEntry {
 }
 
 
+/// The note and folder a person was asked about moving, so the move they
+/// agree to never takes an item put in their place meanwhile.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Chosen {
+    pub file: u64,
+    pub folder: u64,
+}
+
+/// Why a move the person agreed to didn't happen.
+pub(crate) fn moved_meanwhile() -> io::Error {
+    io::Error::other("the file or folder changed. Choose the move again")
+}
+
 pub fn parent_rel(rel: &str) -> &str {
     rel.rfind('/').map(|i| &rel[..i]).unwrap_or("")
 }
@@ -613,40 +626,73 @@ impl NoteStore {
         Err(io::Error::other("Could not find a free filename"))
     }
 
+    /// The identity of the folder (not a link) at `rel`, "" being the root.
     pub(crate) fn folder_identity(&self, rel: &str) -> Option<u64> {
         self.item_identity(rel, true)
     }
 
     pub(super) fn item_identity(&self, rel: &str, folder: bool) -> Option<u64> {
         let path = self.abs(rel).ok()?;
-        let meta = fs::symlink_metadata(&path).ok()?;
+        // The notes folder itself may be a link; nothing in it is followed.
+        let meta = if rel.is_empty() { fs::metadata(&path) } else { fs::symlink_metadata(&path) }.ok()?;
         if !(if folder { meta.is_dir() } else { meta.is_file() }) {
             return None;
         }
         #[cfg(windows)]
-        {
+        let id = {
             use std::os::windows::fs::OpenOptionsExt;
             use windows_sys::Win32::Storage::FileSystem::{FILE_FLAG_BACKUP_SEMANTICS, FILE_READ_ATTRIBUTES};
             let file = fs::OpenOptions::new().access_mode(FILE_READ_ATTRIBUTES)
                 .custom_flags(FILE_FLAG_BACKUP_SEMANTICS).open(path).ok()?;
             let info = super::outside::file_info(&file)?;
             let index = (u64::from(info.nFileIndexHigh) << 32) | u64::from(info.nFileIndexLow);
-            Some(index ^ u64::from(info.dwVolumeSerialNumber).rotate_left(32))
-        }
+            index ^ u64::from(info.dwVolumeSerialNumber).rotate_left(32)
+        };
         #[cfg(not(windows))]
-        Some(file_identity(&meta))
+        let id = file_identity(&meta);
+        // A volume can give a new file the number of one just deleted: when
+        // it was created tells the two apart.
+        let created = meta.created().ok().and_then(|t| t.duration_since(SystemTime::UNIX_EPOCH).ok()).map_or(0, |d| d.as_nanos() as u64);
+        Some(id ^ created.rotate_left(17))
+    }
+
+    /// The note at `rel` and folder `dest`, to know them again once the
+    /// person has agreed to the move.
+    pub(crate) fn chosen(&self, rel: &str, dest: &str) -> Option<Chosen> {
+        Some(Chosen { file: self.identity_of(rel)?, folder: self.folder_identity(dest)? })
     }
 
     /// Move a note or folder into another folder ("" = root). Returns new rel.
     pub fn move_to(&mut self, rel: &str, dest_dir: &str) -> io::Result<String> {
-        self.move_item(rel, dest_dir, false)
+        self.move_item(rel, dest_dir, None, false)
     }
 
-    pub(crate) fn move_copying_images(&mut self, rel: &str, dest_dir: &str) -> io::Result<String> {
-        self.move_item(rel, dest_dir, true)
+    /// Move the note the person chose, only while it and the folder are the
+    /// ones they were asked about; with `copy_images`, taking copies of the
+    /// images it links to and leaving the originals.
+    pub(crate) fn move_chosen(&mut self, rel: &str, dest_dir: &str, chosen: Chosen, copy_images: bool) -> io::Result<String> {
+        self.move_item(rel, dest_dir, Some(chosen), copy_images)
     }
 
-    fn move_item(&mut self, rel: &str, dest_dir: &str, copy_images: bool) -> io::Result<String> {
+    /// Give the item at `rel` the free name `new_rel` while `may_move`
+    /// allows it there. A rename goes by name, so what arrived is looked at
+    /// again, and goes back if something else was put at `rel` meanwhile.
+    pub(super) fn rename_chosen(&self, rel: &str, new_rel: &str, may_move: impl Fn(&Self, &str) -> bool) -> io::Result<()> {
+        if !may_move(self, rel) {
+            return Err(moved_meanwhile());
+        }
+        let (src, dst) = (self.abs(rel)?, self.abs(new_rel)?);
+        rename_no_replace(&src, &dst)?;
+        if may_move(self, new_rel) {
+            return Ok(());
+        }
+        Err(match rename_no_replace(&dst, &src) {
+            Ok(()) => moved_meanwhile(),
+            Err(e) => io::Error::other(format!("another file took its place and was moved to \u{201c}{new_rel}\u{201d} ({e})")),
+        })
+    }
+
+    fn move_item(&mut self, rel: &str, dest_dir: &str, chosen: Option<Chosen>, copy_images: bool) -> io::Result<String> {
         if dest_dir == rel || dest_dir.starts_with(&format!("{rel}/")) {
             return Err(io::Error::other("Cannot move a folder into itself"));
         }
@@ -655,19 +701,19 @@ impl NoteStore {
         if new_rel == rel {
             return Ok(new_rel);
         }
-        let dst = self.abs(&new_rel)?;
-        let src = self.abs(rel)?;
-        let is_dir = src.is_dir();
+        let is_dir = self.abs(rel)?.is_dir();
         if is_dir {
             // Beside a note it is named for, it would be taken for that
             // note's image folder.
             self.check_folder_name(dest_dir, file)?;
         }
-        let rename = || rename_no_replace(&src, &dst);
+        let may_move = |store: &Self, at: &str| {
+            chosen.is_none_or(|c| store.identity_of(at) == Some(c.file) && store.folder_identity(dest_dir) == Some(c.folder))
+        };
         let copies = if copy_images {
-            self.copy_images_and_move(rel, &new_rel, rename).map(Some)
+            self.copy_images_and_move(rel, &new_rel, may_move).map(Some)
         } else {
-            rename().map(|_| None)
+            self.rename_chosen(rel, &new_rel, may_move).map(|()| None)
         };
         let copies = copies.map_err(|e| {
             if e.kind() == io::ErrorKind::AlreadyExists {
@@ -681,10 +727,9 @@ impl NoteStore {
         } else {
             // Images first: their links are rewritten in the versions
             // still kept under the old name too.
-            if let Some(map) = copies {
-                self.update_version_images(rel, &new_rel, rel, &map);
-            } else {
-                self.follow_images(rel, &new_rel, Some(rel));
+            match copies {
+                Some(copies) => self.follow_copies_in_versions(copies),
+                None => self.follow_images(rel, &new_rel, Some(rel)),
             }
             self.follow_history(rel, &new_rel);
         }

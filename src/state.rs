@@ -118,7 +118,9 @@ pub enum ConfirmAction {
     DeleteFolder(Id),
     /// Delete a note or notes folder (moves it to the trash).
     TrashNote(String),
-    MoveNote { rel: String, dest: String, at: Option<crate::model::At<String>>, source: u64, folder: u64, copy_images: bool },
+    /// Move a note into another folder, only while both are the `chosen`
+    /// ones: `at` a place among its items, or wherever it sorts.
+    MoveNote { rel: String, dest: String, at: Option<crate::model::At<String>>, chosen: crate::notes::store::Chosen, copy_images: bool },
     /// Permanently delete the earlier versions of a note.
     ClearNoteHistory(String),
     /// Permanently delete the earlier versions of a task.
@@ -660,17 +662,17 @@ impl AppState {
                 self.store.dirty = true;
             }
         }
-        let writing = note.is_dirty();
+        // Saving puts a new file in the note's place. A question about moving
+        // the note is about that file now, if it was about the one replaced
+        // (and not one another program put there, which was set aside).
+        let asked = match self.confirm.as_mut().map(|c| &mut c.action) {
+            Some(ConfirmAction::MoveNote { rel, chosen, .. }) if *rel == note.rel => Some(chosen),
+            _ => None,
+        };
+        let asked = asked.filter(|c| self.notes.identity_of(&note.rel) == Some(c.file));
         let result = self.notes.save(note);
-        if writing && result.is_ok() {
-            if let Some(Confirm { action: ConfirmAction::MoveNote { rel, source, .. }, .. }) = &mut self.confirm {
-                if *rel == note.rel {
-                    // Our atomic save replaced the file the user selected.
-                    if let Some(id) = self.notes.identity_of(rel) {
-                        *source = id;
-                    }
-                }
-            }
+        if let (Some(chosen), Ok(None), Some(id)) = (asked, &result, self.notes.identity_of(&note.rel)) {
+            chosen.file = id;
         }
         self.report_history_warning();
         match result {

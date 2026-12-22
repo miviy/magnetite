@@ -241,15 +241,15 @@ fn rewrite_on_disk(st: &mut AppState, rel: &str, versioned: bool, edit: impl FnO
         Some(new)
     };
     let pending = st.confirm.as_mut().and_then(|confirm| match &mut confirm.action {
-        ConfirmAction::MoveNote { rel: selected, source, .. } if selected == rel => Some(source),
+        ConfirmAction::MoveNote { rel: selected, chosen, .. } if selected == rel => Some(&mut chosen.file),
         _ => None,
     }).filter(|id| st.notes.identity_of(rel) == Some(**id));
     let wrote = if versioned { st.notes.rewrite(rel, edit) } else { st.notes.rewrite_unversioned(rel, edit) }?;
     // A note named from its first line is recognized by its content: the
     // naming record follows the rewrite, if it described the old content.
     if let (true, Some((old, new))) = (wrote, hashes) {
-        if let (Some(source), Some(id)) = (pending, st.notes.identity_of(rel)) {
-            *source = id;
+        if let (Some(file), Some(id)) = (pending, st.notes.identity_of(rel)) {
+            *file = id;
         }
         if let Some(record) = st.store.auto_note_names.get_mut(crate::notes::path_key(rel).as_ref()) {
             if record.hash == Some(old) {
@@ -798,7 +798,7 @@ mod tests {
         // With Lecture 1 open (its link is in the editor), move Vectors to
         // Physics and rename it.
         assert!(st.open_note("Physics/Lecture 1.md"));
-        finish_move(&mut st, "Math/Vectors.md", "Physics", None, false);
+        finish_move(&mut st, "Math/Vectors.md", "Physics", None, None);
         st.notes_ui.rename = Some(Rename {
             rel: "Physics/Vectors.md".into(), orig: "Vectors".into(), buf: "Vector algebra".into(), focus: false,
         });
@@ -961,7 +961,7 @@ mod tests {
         st.notes.create_note("Class", "Index", crate::notes::format::Format::Markdown, "See [[Topics]], [[Topics/]] and [all](Topics/).").unwrap();
         st.notes.create_note("Lab", "Index", crate::notes::format::Format::Markdown, "See [[Topics]].").unwrap();
 
-        finish_move(&mut st, "Other/Topics", "Class", None, false);
+        finish_move(&mut st, "Other/Topics", "Class", None, None);
         assert!(st.notes.exists("Class/Topics"));
         // Links ending in `/` are rewritten too, and keep their slash.
         assert_eq!(st.notes.read("Class/Index.md").unwrap(), "See [[/Topics]], [[/Topics/]] and [all](../Topics/).");

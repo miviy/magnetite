@@ -1385,6 +1385,7 @@ impl MagnetiteApp {
         if let Some(mut c) = st.confirm.clone() {
             let mut close = false;
             let mut confirmed = false;
+            let adding_images = st.notes_ui.adding_images();
             let modal = egui::Modal::new(egui::Id::new("confirm")).show(ctx, |ui| {
                 let moving = matches!(c.action, ConfirmAction::MoveNote { .. });
                 ui.set_width(if moving { 420.0 } else { 340.0 });
@@ -1395,9 +1396,12 @@ impl MagnetiteApp {
                 if let ConfirmAction::MoveNote { rel, copy_images, .. } = &mut c.action {
                     ui.horizontal_wrapped(|ui| {
                         close = ui.button("Cancel").clicked();
-                        if crate::notes::images::links::assets_rel(rel).is_some() && ui.button("Copy images and move").clicked() {
-                            *copy_images = true;
-                            confirmed = true;
+                        if crate::notes::images::links::assets_rel(rel).is_some() {
+                            let copy = ui.add_enabled(!adding_images, egui::Button::new("Copy images and move"));
+                            if copy.on_disabled_hover_text("Magnetite is still adding images to a note").clicked() {
+                                *copy_images = true;
+                                confirmed = true;
+                            }
                         }
                         confirmed |= ui.button(&c.confirm_label).clicked();
                     });
@@ -1512,13 +1516,7 @@ impl MagnetiteApp {
                 st.validate_selection();
                 st.toast("Folder deleted; its lists were kept");
             }
-            ConfirmAction::MoveNote { rel, dest, at, source, folder, copy_images } => {
-                if st.notes.identity_of(&rel) != Some(source) || st.notes.folder_identity(&dest) != Some(folder) {
-                    st.toast_err("The file or destination changed. Please choose the move again.");
-                    return;
-                }
-                crate::notes::ui::finish_move(st, &rel, &dest, at, copy_images);
-            }
+            ConfirmAction::MoveNote { copy_images, .. } => crate::notes::ui::confirm_move(st, copy_images),
             ConfirmAction::TrashNote(rel) => {
                 match crate::notes::ui::send_to_trash(st, &rel) {
                     Ok(linked) => {

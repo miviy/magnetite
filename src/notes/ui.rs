@@ -54,7 +54,7 @@ use crate::notes::links::{
 };
 #[cfg(test)]
 use crate::notes::links::{percent_decode, slug};
-use crate::notes::store::{parent_rel, sanitize_component, NoteEntry, OpenNote, MAX_DEPTH};
+use crate::notes::store::{parent_rel, sanitize_component, Chosen, NoteEntry, OpenNote, MAX_DEPTH};
 use crate::state::{AppState, Confirm, ConfirmAction};
 
 mod linking;
@@ -3143,17 +3143,7 @@ pub(crate) fn relocate_auto_names(st: &mut AppState, old: &str, new: Option<&str
 
 /// Update every reference to a renamed / moved item.
 fn path_changed(st: &mut AppState, old: &str, new: &str) {
-    // Autosave can give the selected note a new filename while the
-    // confirmation is visible. Keep the question and its target together.
-    if let Some(Confirm { message, action: ConfirmAction::MoveNote { rel, dest, source, .. }, .. }) = &mut st.confirm {
-        if rel == old && parent_rel(old) == parent_rel(new) {
-            if let Some(id) = st.notes.identity_of(new) {
-                *rel = new.to_owned();
-                *source = id;
-                *message = move_message(rel, dest);
-            }
-        }
-    }
+    follow_question(st, old, new);
     relocate_auto_names(st, old, Some(new));
     // Image files that went along: files first, then the note or folder.
     let mut moved = std::mem::take(&mut st.notes.image_moves);
@@ -3277,20 +3267,56 @@ fn path_changed(st: &mut AppState, old: &str, new: &str) {
 
 fn request_move(st: &mut AppState, rel: String, dest: String, at: Option<At<String>>) {
     if parent_rel(&rel) == dest || is_dir(&st.notes.entries, &rel) {
-        finish_move(st, &rel, &dest, at, false);
+        finish_move(st, &rel, &dest, at, None);
         return;
     }
     if !can_move(&st.notes.entries, &rel, &dest) {
         return;
     }
-    let (Some(source), Some(folder)) = (st.notes.identity_of(&rel), st.notes.folder_identity(&dest)) else {
+    let Some(chosen) = st.notes.chosen(&rel, &dest) else {
         st.toast_err("The file or destination is unavailable.");
         return;
     };
     st.confirm = Some(Confirm {
         title: "Move file?".into(), message: move_message(&rel, &dest), confirm_label: "Move anyway".into(),
-        action: ConfirmAction::MoveNote { rel, dest, at, source, folder, copy_images: false },
+        action: ConfirmAction::MoveNote { rel, dest, at, chosen, copy_images: false },
     });
+}
+
+/// A note asked about got a new name in its folder (autosave names notes
+/// from their first line): the question is about it under that name. If the
+/// file renamed was another one, put in its place meanwhile, drop the question.
+fn follow_question(st: &mut AppState, old: &str, new: &str) {
+    let Some(Confirm { message, action: ConfirmAction::MoveNote { rel, dest, chosen, .. }, .. }) = &mut st.confirm else { return };
+    if rel != old || parent_rel(old) != parent_rel(new) {
+        return;
+    }
+    let now = st.notes.identity_of(new);
+    // Rewriting the note's image links for the new name replaced its file.
+    let renamed = st.notes.link_rewrites.iter().find(|r| r.rel == new).map_or(now, |r| r.replaced);
+    match now.filter(|_| renamed == Some(chosen.file)) {
+        Some(id) => {
+            chosen.file = id;
+            *rel = new.to_owned();
+            *message = move_message(rel, dest);
+        }
+        None => {
+            st.confirm = None;
+            st.toast_err("The file to move changed. Choose the move again.");
+        }
+    }
+}
+
+/// The person agreed to the move `st.confirm` asks about.
+pub(crate) fn confirm_move(st: &mut AppState, copy_images: bool) {
+    let Some(ConfirmAction::MoveNote { rel, .. }) = st.confirm.as_ref().map(|c| &c.action) else { return };
+    // While the question is still there to follow the save.
+    if st.open_note.as_ref().is_some_and(|n| n.rel == *rel) && !st.flush_note() {
+        return;
+    }
+    if let Some(Confirm { action: ConfirmAction::MoveNote { rel, dest, at, chosen, .. }, .. }) = st.confirm.take() {
+        finish_move(st, &rel, &dest, at, Some((chosen, copy_images)));
+    }
 }
 
 fn move_message(rel: &str, dest: &str) -> String {
@@ -3302,14 +3328,18 @@ fn move_message(rel: &str, dest: &str) -> String {
     message
 }
 
-pub(crate) fn finish_move(st: &mut AppState, rel: &str, dir: &str, at: Option<At<String>>, copy_images: bool) {
+/// Move the note or folder at `rel` into the folder `dir` ("" = the top
+/// level), to the place `at` among its items if given, which is kept
+/// (`notes::order`). Within its own folder only its place changes. `agreed`:
+/// what the person was asked about, and whether to copy the note's images.
+fn finish_move(st: &mut AppState, rel: &str, dir: &str, at: Option<At<String>>, agreed: Option<(Chosen, bool)>) {
     let rel = if parent_rel(rel) == dir {
         if !st.notes.entries.iter().any(|e| e.rel == rel) {
             return;
         }
         rel.to_owned()
     } else {
-        match manage::move_with_images(st, rel, dir, copy_images) {
+        match manage::move_with(st, rel, dir, agreed) {
             Ok(new_rel) => new_rel,
             Err(OpError::Failed(e)) => {
                 st.toast_err(format!("Could not move “{}”: {e}", display_name(rel)));
@@ -4835,9 +4865,8 @@ mod tests {
         let linked = st.store.tasks.iter().find(|t| t.note.as_deref() == Some(week.as_str())).map(|t| t.id);
         assert!(linked.is_some());
         run(&mut st, vec![Action::MoveTo(week.clone(), "CS 101/Lectures".into())], 1280.0);
-        let ConfirmAction::MoveNote { rel, dest, at, .. } = st.confirm.take().unwrap().action else { panic!() };
-        assert!(st.notes.exists(&rel));
-        finish_move(&mut st, &rel, &dest, at, false);
+        assert!(st.notes.exists(&week));
+        confirm_move(&mut st, false);
         let moved = "CS 101/Lectures/Week 1- Intro.md";
         assert!(st.notes.exists(moved) && !st.notes.exists(&week));
         run(&mut st, vec![Action::Open(moved.into())], 1280.0);
@@ -5224,9 +5253,9 @@ mod tests {
         assert!(st.save_open_note());
         let final_rel = "Bio/Final.md";
         let confirm = st.confirm.take().unwrap();
-        let ConfirmAction::MoveNote { rel, source, .. } = confirm.action else { panic!() };
+        let ConfirmAction::MoveNote { rel, chosen, .. } = confirm.action else { panic!() };
         assert_eq!(rel, final_rel);
-        assert_eq!(Some(source), st.notes.identity_of(final_rel));
+        assert_eq!(Some(chosen), st.notes.chosen(final_rel, ""));
         assert!(confirm.message.contains(final_rel));
         assert_eq!(st.open_note.as_ref().unwrap().rel, final_rel);
 
@@ -5237,7 +5266,7 @@ mod tests {
         // A dirty note moved to another folder gets its automatic name there.
         let dest = st.notes.create_dir("", "Archive").unwrap();
         st.open_note.as_mut().unwrap().text = "Summary".into();
-        finish_move(&mut st, final_rel, &dest, None, false);
+        finish_move(&mut st, final_rel, &dest, None, None);
         assert_eq!(st.open_note.as_ref().unwrap().rel, "Archive/Summary.md");
         assert_eq!(alias_lookup(&st, "Draft", "Bio/Index.md").as_deref(), Some("Archive/Summary.md"));
 
@@ -5614,7 +5643,7 @@ mod tests {
         let key = |rel: &str| super::super::path_key(rel).into_owned();
         let named = crate::model::AutoName::new("Cells", Some(crate::notes::store::hash_str(text)));
         st.store.auto_note_names.insert(key("Bio/Cells.md"), named);
-        finish_move(&mut st, &bio, "Archive", None, false);
+        finish_move(&mut st, &bio, "Archive", None, None);
         let moved = st.notes.read("Archive/Bio/Cells.md").unwrap();
         assert_eq!(moved, "Cells\n![a](../../Attachments/a.png)\n");
         let record = st.store.auto_note_names.get(&key("Archive/Bio/Cells.md")).and_then(|r| r.hash);
@@ -5628,6 +5657,78 @@ mod tests {
     /// A plain text note edited as Markdown takes pictures with the default
     /// setting too: it has no folder of its own beside it, so they go in
     /// the shared folder.
+    /// While the question about a move is up, only what was asked about can
+    /// move: not a file another program put in its place, whether Magnetite
+    /// then saves over it or an assistant renames it.
+    #[test]
+    fn a_question_about_a_move_never_passes_to_another_file() {
+        let root = std::env::temp_dir().join(format!("magnetite-move-question-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let mut st = AppState::new(crate::storage::Storage::new(root.clone()));
+        let notes = root.join(crate::storage::NOTES_DIR);
+        std::fs::create_dir_all(notes.join("Lab")).unwrap();
+        std::fs::write(notes.join("A.md"), "chosen").unwrap();
+        st.notes.scan();
+        // Another file under the same name, as a sync app puts it there.
+        let replace = |text: &str| {
+            std::fs::write(notes.join("new.tmp"), text).unwrap();
+            std::fs::rename(notes.join("new.tmp"), notes.join("A.md")).unwrap();
+        };
+
+        request_move(&mut st, "A.md".into(), "Lab".into(), None);
+        replace("another");
+        rename_item(&mut st, "A.md", "B").unwrap();
+        assert!(st.confirm.is_none(), "the question was about the file replaced");
+        assert_eq!(st.notes.read("B.md").unwrap(), "another");
+
+        std::fs::rename(notes.join("B.md"), notes.join("A.md")).unwrap();
+        st.notes.scan();
+        assert!(st.open_note("A.md"));
+        request_move(&mut st, "A.md".into(), "Lab".into(), None);
+        st.open_note.as_mut().unwrap().text = "edited here".into();
+        replace("edited elsewhere");
+        confirm_move(&mut st, false);
+        assert!(st.confirm.is_none());
+        assert_eq!(st.notes.read("A.md").unwrap(), "edited here");
+        assert!(!st.notes.exists("Lab/A.md") && !notes.join("Lab/A.md").exists());
+
+        // Its own edits, saved on the way, go along.
+        st.open_note.as_mut().unwrap().text = "edited again".into();
+        request_move(&mut st, "A.md".into(), "Lab".into(), None);
+        confirm_move(&mut st, false);
+        assert_eq!(std::fs::read_to_string(notes.join("Lab/A.md")).unwrap(), "edited again");
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// An import may still take back the file it made, so a note never
+    /// shares one while imports run.
+    #[test]
+    fn copying_images_waits_for_imports_to_finish() {
+        let root = std::env::temp_dir().join(format!("magnetite-move-import-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let mut st = AppState::new(crate::storage::Storage::new(root.clone()));
+        let notes = root.join(crate::storage::NOTES_DIR);
+        std::fs::create_dir_all(notes.join("Lab")).unwrap();
+        std::fs::write(notes.join("A.md"), "![a](a.png)").unwrap();
+        std::fs::write(notes.join("a.png"), crate::notes::images::test_png(1)).unwrap();
+        st.notes.scan();
+        let ctx = egui::Context::default();
+        add_images(&ctx, &mut st, "Lab/A.md".into(), vec![notes.join("a.png")], Purpose::Insert(None), ImageStorage::NoteFolder);
+        request_move(&mut st, "A.md".into(), "Lab".into(), None);
+        confirm_move(&mut st, true);
+        assert!(notes.join("A.md").is_file() && !notes.join("Lab/A.md").exists());
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while st.notes_ui.imports.busy() && Instant::now() < deadline {
+            images_tick(&ctx, &mut st);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        request_move(&mut st, "A.md".into(), "Lab".into(), None);
+        confirm_move(&mut st, true);
+        assert_eq!(st.notes.read("Lab/A.md").unwrap(), "![a](A.assets/a.png)");
+        assert!(notes.join("Lab/A.assets/a.png").is_file());
+        let _ = std::fs::remove_dir_all(root);
+    }
+
     #[test]
     fn pictures_for_a_note_without_its_own_folder_go_in_the_shared_folder() {
         let root = std::env::temp_dir().join(format!("magnetite-image-txt-{}", std::process::id()));
@@ -5688,7 +5789,7 @@ mod tests {
         assert!(st.open_note("Bio/Cells.md"));
         std::fs::write(notes.join("Bio/Cells.md"), "Cells\n![x](../Attachments/x.png)\n").unwrap();
         let lab = st.notes.create_dir(&bio, "Lab").unwrap();
-        finish_move(&mut st, "Bio/Cells.md", &lab, None, false);
+        finish_move(&mut st, "Bio/Cells.md", &lab, None, None);
         let n = st.open_note.as_ref().unwrap();
         assert_eq!((n.rel.as_str(), n.text.as_str()), ("Bio/Lab/Cells.md", "Cells\n![x](../../Attachments/x.png)\n"));
         assert!(!n.is_dirty());
@@ -5723,7 +5824,7 @@ mod tests {
         // Moved deeper: the shared folder is one more level up, its own
         // folder goes with it, the outside file stays as it is.
         let lab = st.notes.create_dir(&bio, "Lab").unwrap();
-        finish_move(&mut st, "Bio/Cells.md", &lab, None, false);
+        finish_move(&mut st, "Bio/Cells.md", &lab, None, None);
         let moved = text.replace("../Attachments/", "../../Attachments/");
         let n = st.open_note.as_ref().unwrap();
         assert_eq!((n.rel.as_str(), n.text.as_str()), ("Bio/Lab/Cells.md", moved.as_str()));
@@ -5806,8 +5907,8 @@ mod tests {
         request_move(&mut st, "Review.md".into(), "Photos".into(), None);
         st.notes_ui.rename = Some(Rename { rel: "Cells.md".into(), buf: "Biology".into(), orig: "Cells".into(), focus: false });
         commit_rename(&mut st);
-        let ConfirmAction::MoveNote { source, .. } = st.confirm.take().unwrap().action else { panic!() };
-        assert_eq!(Some(source), st.notes.identity_of("Review.md"));
+        let ConfirmAction::MoveNote { chosen, .. } = st.confirm.take().unwrap().action else { panic!() };
+        assert_eq!(Some(chosen), st.notes.chosen("Review.md", "Photos"));
         assert!(notes.join("Biology.assets/own.png").is_file());
         let review = review.replacen("./Cells.assets/", "Biology.assets/", 1);
         assert_eq!(st.notes.read("Review.md").unwrap(), review);
@@ -5942,9 +6043,8 @@ mod tests {
         assert_eq!(rels(&st), "CS, CS/Beta.md, CS/Alpha.md, Art, Loose.md");
         // From the top level to between two notes of CS: moved, with its text.
         apply_one(&mut st, Action::Place("Loose.md".into(), "CS".into(), At::After("Beta.md".into())));
-        let ConfirmAction::MoveNote { rel, dest, at, .. } = st.confirm.take().unwrap().action else { panic!() };
-        assert!(st.notes.exists(&rel));
-        finish_move(&mut st, &rel, &dest, at, false);
+        assert!(st.notes.exists("Loose.md"));
+        confirm_move(&mut st, false);
         assert_eq!(rels(&st), "CS, CS/Beta.md, CS/Loose.md, CS/Alpha.md, Art");
         assert_eq!(st.notes.read("CS/Loose.md").unwrap(), "text of Loose");
         assert!(!root.join(crate::storage::NOTES_DIR).join("Loose.md").exists());

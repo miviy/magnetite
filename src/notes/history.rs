@@ -310,7 +310,7 @@ impl NoteStore {
     /// Apply `edits`' image-link edits to every earlier version kept for the
     /// note at `rel`, leaving any that isn't UTF-8 as it is. Returns how
     /// many versions could not be rewritten.
-    fn rewrite_versions(&self, rel: &str, edits: impl Fn(&str) -> Vec<links::Edit>) -> usize {
+    pub(super) fn rewrite_versions(&self, rel: &str, mut edits: impl FnMut(&str) -> Vec<links::Edit>) -> usize {
         let Ok(versions) = self.versions(rel) else { return 1 };
         let mut failed = 0;
         for v in versions {

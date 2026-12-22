@@ -69,12 +69,18 @@ pub(crate) fn make_folder(st: &mut AppState, parent: &str, name: &str) -> Result
 /// level), which must exist. Links follow. Returns the new path (with any
 /// automatic name the open note took on the way).
 pub(crate) fn move_into(st: &mut AppState, rel: &str, dest: &str) -> Result<String, OpError> {
-    move_with_images(st, rel, dest, false)
+    move_with(st, rel, dest, None)
 }
 
-pub(super) fn move_with_images(st: &mut AppState, rel: &str, dest: &str, copy_images: bool) -> Result<String, OpError> {
+/// [`move_into`], or with `agreed` only the note and folder the person was
+/// asked about, and whether to take copies of its images.
+pub(super) fn move_with(st: &mut AppState, rel: &str, dest: &str, agreed: Option<(Chosen, bool)>) -> Result<String, OpError> {
     if !can_move(&st.notes.entries, rel, dest) {
         return Err(OpError::Failed("It can't go there (into itself, or nested too deeply)".into()));
+    }
+    // A copy an import made, and may still take back, is never one to share.
+    if agreed.is_some_and(|(_, copy_images)| copy_images) && st.notes_ui.adding_images() {
+        return Err(OpError::Failed("Magnetite is still adding images to a note. Try again once they're in".into()));
     }
     // Save without renaming first, so the move still finds its source.
     let was_open = st.open_note.as_ref().is_some_and(|n| n.rel == rel);
@@ -84,10 +90,9 @@ pub(super) fn move_with_images(st: &mut AppState, rel: &str, dest: &str, copy_im
     }
     let saved_changes = st.open_note.as_ref().map(|n| n.saved_hash) != before;
     links_before(st);
-    let moved = if copy_images {
-        st.notes.move_copying_images(rel, dest)
-    } else {
-        st.notes.move_to(rel, dest)
+    let moved = match agreed {
+        Some((chosen, copy_images)) => st.notes.move_chosen(rel, dest, chosen, copy_images),
+        None => st.notes.move_to(rel, dest),
     };
     if let Ok(new_rel) = &moved {
         path_changed(st, rel, new_rel);
