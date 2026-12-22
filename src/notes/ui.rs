@@ -64,6 +64,7 @@ pub(crate) use manage::{make_folder, move_into, name_of, note_links, rename_item
 use crate::theme::{self, Palette};
 
 mod history;
+pub(crate) mod trash;
 
 mod graph;
 pub(crate) use graph::GraphView;
@@ -254,7 +255,9 @@ pub struct NotesUi {
     filter_mask: Vec<bool>,
     /// Reused buffer: entry indices of the visible tree rows.
     rows: Vec<usize>,
-    show_trash: bool,
+    pub(crate) show_trash: bool,
+    /// Last automatic check and the retention period used.
+    trash_check: Option<(NaiveDateTime, u32)>,
     /// Cached `NoteStore::trash_items()` (reads the disk, so not every frame).
     trash: Option<Vec<(String, String)>>,
     outline: OutlineCache,
@@ -348,6 +351,7 @@ impl Default for NotesUi {
             filter_mask: Vec::new(),
             rows: Vec::new(),
             show_trash: false,
+            trash_check: None,
             trash: None,
             outline: OutlineCache::default(),
             title_buf: String::new(),
@@ -785,7 +789,7 @@ fn tick(ui: &egui::Ui, st: &mut AppState) {
     }
     // A mouse's back and forward buttons work like the shortcuts (and are
     // gone to after the page is drawn, in `leave`).
-    if st.confirm.is_none() && !st.palette.open {
+    if !st.notes_ui.show_trash && st.confirm.is_none() && !st.palette.open {
         let (back, forward) = ctx.input(|i| {
             (i.pointer.button_pressed(egui::PointerButton::Extra1), i.pointer.button_pressed(egui::PointerButton::Extra2))
         });
@@ -1655,67 +1659,13 @@ fn trash_item(ui: &mut egui::Ui, st: &mut AppState, pal: &Palette, actions: &mut
     let muted = pal.muted;
     let mark = crate::widgets::NavMark::Icon(Icon::Trash, None);
     let b = crate::widgets::nav_row(ui, nui.show_trash, mark, "Trash", Some((n, muted)), 0.0, pal.accent);
-    let b = b.on_hover_text("Deleted notes stay here until you empty the trash");
+    let b = b.on_hover_text("View and restore deleted notes and folders");
     let b = crate::reorder::source(b, || crate::reorder::SidebarDrag::NoteNav(NoteNav::Trash));
     if b.clicked() {
         actions.push(Action::ToggleTrash);
     }
-    if nui.show_trash {
-        if items.is_empty() {
-            ui.label(RichText::new("The trash is empty").small().color(pal.muted));
-        } else {
-            let now = st.now;
-            egui::ScrollArea::vertical().id_salt("notes_trash").max_height(180.0).auto_shrink([false, true]).show(
-                ui,
-                |ui| {
-                    for (name, origin) in items.iter() {
-                        trash_row(ui, name, origin, now, pal, actions);
-                    }
-                },
-            );
-            if ui.button("Empty trash…").on_hover_text("Permanently delete everything in the trash").clicked() {
-                actions.push(Action::EmptyTrash);
-            }
-        }
-    }
     crate::reorder::drop_on_note_nav(ui, st, NoteNav::Trash, b.rect);
     hide_menu(&b, st, NoteNav::Trash);
-}
-
-fn trash_row(ui: &mut egui::Ui, name: &str, origin: &str, now: NaiveDateTime, pal: &Palette, actions: &mut Vec<Action>) {
-    let w = ui.available_width();
-    let (rect, resp) = ui.allocate_exact_size(egui::vec2(w, 34.0), Sense::hover());
-    let btn_w = 62.0;
-    let btn_rect = Rect::from_min_size(egui::pos2(rect.right() - btn_w - 2.0, rect.center().y - 10.0), egui::vec2(btn_w, 20.0));
-    if ui.is_rect_visible(rect) {
-        let vis = ui.visuals();
-        let painter = ui.painter();
-        if resp.hovered() {
-            painter.rect_filled(rect, theme::radius(), vis.widgets.hovered.weak_bg_fill);
-        }
-        let doc = Format::of(origin);
-        let x = rect.left() + 6.0;
-        let max_w = btn_rect.left() - 6.0 - (x + 20.0);
-        let icon = if doc.is_some() { document_icon(doc) } else { Icon::Folder };
-        icons::paint_sized(painter, egui::pos2(x + 8.0, rect.top() + 11.0), icon, pal.muted, 12.0);
-        paint_truncated(painter, egui::pos2(x + 20.0, rect.top() + 11.0), display_name(origin), FontId::proportional(13.5), vis.text_color(), max_w);
-        let parent = parent_rel(origin);
-        let place = if parent.is_empty() { "Top level" } else { parent };
-        let when = trash_deleted_at(name).map(|t| ago_naive(t, now));
-        let sub = match when {
-            Some(w) => format!("{place} ({w})"),
-            None => place.to_string(),
-        };
-        paint_truncated(painter, egui::pos2(x + 20.0, rect.top() + 25.0), &sub, FontId::proportional(11.0), pal.muted, max_w);
-    }
-    let r = ui.place(btn_rect, egui::Button::new(RichText::new("↩ Restore").small()));
-    if r.on_hover_ui(|ui| {
-        ui.label(format!("Restore to {origin}"));
-    })
-    .clicked()
-    {
-        actions.push(Action::Restore(name.to_string()));
-    }
 }
 
 /// Floating label that follows the pointer while dragging a note/folder.
@@ -3342,6 +3292,7 @@ fn restore(st: &mut AppState, trash_name: &str) {
     links_before(st);
     match st.notes.restore(trash_name) {
         Ok(rel) => {
+            st.notes_ui.show_trash = false;
             let trashed = format!("{}/{trash_name}", super::store::TRASH_DIR);
             relocate_auto_names(st, &trashed, Some(&rel));
             links_after(st, &[(trashed, rel.clone())], std::slice::from_ref(&rel));
@@ -3760,11 +3711,6 @@ pub fn relative_time(t: SystemTime, now: SystemTime) -> String {
 fn ago_naive(t: NaiveDateTime, now: NaiveDateTime) -> String {
     let secs = (now - t).num_seconds().max(0) as u64;
     ago(secs).unwrap_or_else(|| t.format("%b %-d, %Y").to_string())
-}
-
-/// When a trash item was deleted, from its `YYYYmmdd-HHMMSS name` prefix.
-fn trash_deleted_at(name: &str) -> Option<NaiveDateTime> {
-    NaiveDateTime::parse_from_str(name.get(..15)?, "%Y%m%d-%H%M%S").ok()
 }
 
 /// Called after saving changed text, and on Save while an earlier filename
@@ -4389,6 +4335,7 @@ mod tests {
 
     #[test]
     fn trash_timestamps() {
+        use crate::notes::store::trash_deleted_at;
         let t = trash_deleted_at("20261120-101530 Intro.md").unwrap();
         assert_eq!(t.format("%Y-%m-%d %H:%M:%S").to_string(), "2026-11-20 10:15:30");
         assert!(trash_deleted_at("20261120-101530-2 Intro.md").is_some());

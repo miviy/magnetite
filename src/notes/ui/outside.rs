@@ -179,7 +179,7 @@ pub(super) fn choose(ctx: &egui::Context, st: &mut AppState, dialog: FileDialog)
 /// left for the calendar and the note under the pointer. Runs before
 /// anything is drawn.
 pub(crate) fn take_dropped(ctx: &egui::Context, st: &mut AppState) {
-    if !st.settings.notes_section || st.welcome.is_some() || st.folder_dialog.is_some() || st.confirm.is_some() {
+    if !st.settings.notes_section || st.notes_ui.show_trash || st.welcome.is_some() || st.folder_dialog.is_some() || st.confirm.is_some() {
         return;
     }
     let documents: Vec<PathBuf> = ctx.input_mut(|i| {

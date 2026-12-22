@@ -36,6 +36,24 @@ pub const MAX_DEPTH: usize = 6;
 /// make typing slow and take a lot of memory. Search skips them too.
 pub const MAX_EDIT_BYTES: u64 = 2 * 1024 * 1024;
 
+/// Local time from the exact timestamp (and optional collision number)
+/// written by `trash`. An unrecognised name must never trigger expiry.
+pub(super) fn trash_deleted_at(name: &str) -> Option<chrono::NaiveDateTime> {
+    let (prefix, file) = name.split_once(' ')?;
+    let stamp = prefix.get(..15)?;
+    let (date, time) = stamp.split_once('-')?;
+    if file.is_empty() || date.len() != 8 || !date.bytes().chain(time.bytes()).all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    if prefix.len() > stamp.len() {
+        let n = prefix[15..].strip_prefix('-')?;
+        if !n.bytes().all(|b| b.is_ascii_digit()) || !matches!(n.parse::<u32>(), Ok(2..=10_000)) {
+            return None;
+        }
+    }
+    chrono::NaiveDateTime::parse_from_str(stamp, "%Y%m%d-%H%M%S").ok()
+}
+
 /// One entry of the flattened notes tree (directory or note).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct NoteEntry {
@@ -754,6 +772,33 @@ impl NoteStore {
             .collect();
         v.sort_by(|a, b| b.0.cmp(&a.0));
         v
+    }
+
+    /// Only Magnetite trash entries have their own origin file. Leave
+    /// unfamiliar files and orphaned image folders for manual review.
+    pub fn expired_trash(&self, cutoff: chrono::NaiveDateTime) -> io::Result<Vec<(String, u64)>> {
+        let root = self.abs(TRASH_DIR)?;
+        let entries = match fs::read_dir(&root) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+            other => other?,
+        };
+        let mut expired = Vec::new();
+        for entry in entries {
+            let entry = entry?;
+            let Ok(name) = entry.file_name().into_string() else { continue };
+            if trash_deleted_at(&name).is_none_or(|t| t > cutoff) {
+                continue;
+            }
+            let origin = root.join(format!(".{name}.origin"));
+            if !origin.symlink_metadata().is_ok_and(|m| m.is_file()) {
+                continue;
+            }
+            let meta = entry.metadata()?;
+            if meta.is_file() || meta.is_dir() {
+                expired.push((name, file_identity(&meta)));
+            }
+        }
+        Ok(expired)
     }
 
     /// Restore a trashed item to its original location (or a free name next
