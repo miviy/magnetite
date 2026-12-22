@@ -365,7 +365,9 @@ fn publish_paths(file: &Path, paths: &[&Path]) -> io::Result<io::Result<()>> {
         bytes.extend(encode(path)?);
         bytes.push(b'\n');
     }
-    storage::publish_pointer(file, &bytes)
+    storage::write_unconfirmed(file, &bytes)?;
+    // Its name too, before anything that relies on it (a move) goes on.
+    Ok(file.parent().map_or(Ok(()), storage::sync_dir))
 }
 
 /// How this launch's folder was chosen.

@@ -162,7 +162,7 @@ pub fn sync_dir(dir: &Path) -> io::Result<()> {
     }
     #[cfg(unix)]
     {
-        match File::open(dir)?.sync_all() {
+        match flush(&File::open(dir)?) {
             Err(e) if matches!(e.kind(), io::ErrorKind::InvalidInput | io::ErrorKind::Unsupported) => Ok(()),
             other => other,
         }
@@ -172,6 +172,20 @@ pub fn sync_dir(dir: &Path) -> io::Result<()> {
         let _ = dir;
         Ok(())
     }
+}
+
+/// Flush what `file` holds to the drive. On macOS that asks the drive itself
+/// to finish, which network shares and some other volumes don't take: there
+/// it is an ordinary flush, rather than a save that never works.
+pub(crate) fn flush(file: &File) -> io::Result<()> {
+    let result = file.sync_all();
+    #[cfg(target_os = "macos")]
+    if matches!(&result, Err(e) if matches!(e.raw_os_error(), Some(libc::ENOTSUP | libc::ENOTTY | libc::EINVAL))) {
+        use std::os::fd::AsRawFd;
+        // SAFETY: the descriptor stays open for the call.
+        return if unsafe { libc::fsync(file.as_raw_fd()) } == 0 { Ok(()) } else { Err(io::Error::last_os_error()) };
+    }
+    result
 }
 
 /// Flush the names in folder `dir` to the drive, and say so only if the
@@ -197,9 +211,8 @@ pub fn flush_dir(dir: &Path) -> io::Result<()> {
     }
 }
 
-// A published edit is visible even if the final directory flush fails.
-// Its caller must update the editor or return the new object's identity.
-// The window and the offline assistant drain warnings on their own thread.
+// Problems that don't undo a change already on disk, for the user to read.
+// The window and the offline assistant collect them on their own thread.
 thread_local! {
     static WARNINGS: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
 }
@@ -212,67 +225,58 @@ pub(crate) fn take_warnings() -> Vec<String> {
     WARNINGS.with_borrow_mut(std::mem::take)
 }
 
-pub(crate) fn confirmed(path: &Path, result: io::Result<()>) -> bool {
-    if let Err(error) = result.or_else(|_| sync_dir(parent_dir(path))) {
-        warn(format!("{} was saved, but the drive couldn't confirm the change. Check the file before shutting down ({error}).", path.display()));
-        return false;
+/// Make the name just given to `path` last. The change is already visible,
+/// so a drive that can't confirm it is a warning, never a failed save that
+/// would be repeated.
+pub(crate) fn confirm(path: &Path) {
+    if let Err(e) = sync_dir(parent_dir(path)) {
+        warn(format!("{} was saved, but the drive couldn't confirm it. Check it before shutting down ({e}).", path.display()));
     }
-    true
 }
 
 fn parent_dir(path: &Path) -> &Path {
     path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."))
 }
 
-// Only failed mkdir confirmations need retrying. A later ensure_dir may
-// see an existing descendant and otherwise skip the failed ancestor.
-static UNCONFIRMED_DIRS: std::sync::Mutex<Vec<PathBuf>> = std::sync::Mutex::new(Vec::new());
-
-pub(crate) fn confirm_new_dir(dir: &Path) -> io::Result<()> {
-    sync_dir(parent_dir(dir)).inspect_err(|_| {
-        let mut dirs = UNCONFIRMED_DIRS.lock().unwrap();
-        if !dirs.iter().any(|d| d == dir) { dirs.push(dir.to_owned()); }
-    })
-}
-
-pub(crate) fn retry_creation(dir: &Path) -> io::Result<()> {
-    let mut dirs = UNCONFIRMED_DIRS.lock().unwrap();
-    while let Some(i) = dirs.iter().position(|d| dir.starts_with(d)) {
-        sync_dir(parent_dir(&dirs[i]))?;
-        dirs.swap_remove(i);
-    }
-    Ok(())
-}
-
-/// Sync each new directory entry, including intermediate notebooks. A file
-/// sync inside a new directory alone doesn't preserve the directory's name.
+/// `create_dir_all`, making each new folder's name last: flushing a file in
+/// a new folder doesn't preserve the folder's own name.
 pub(crate) fn ensure_dir(dir: &Path) -> io::Result<()> {
     ensure_dir_with(dir, &fs::DirBuilder::new())
 }
 
 pub(crate) fn ensure_dir_with(dir: &Path, builder: &fs::DirBuilder) -> io::Result<()> {
-    if dir.as_os_str().is_empty() { return Ok(()); }
-    if dir.is_dir() { return retry_creation(dir); }
+    if dir.as_os_str().is_empty() || dir.is_dir() { return Ok(()); }
     let parent = parent_dir(dir);
     if parent != dir { ensure_dir_with(parent, builder)?; }
     match builder.create(dir) {
-        Err(e) if e.kind() == io::ErrorKind::AlreadyExists && dir.is_dir() => Ok(()),
-        result => result,
-    }?;
-    confirm_new_dir(dir)
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists && dir.is_dir() => return Ok(()),
+        result => result?,
+    }
+    confirm(dir);
+    Ok(())
 }
 
-/// Write `bytes` to `path` atomically: write a sibling temp file, fsync it,
+/// Write `bytes` to `path` atomically: write a sibling temp file, flush it,
 /// then rename over the target. A crash mid-write never leaves a truncated
 /// file behind. Parent directories are created as needed.
 pub fn atomic_write(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    write_unconfirmed(path, bytes)?;
+    confirm(path);
+    Ok(())
+}
+
+/// [`atomic_write`] for a caller that flushes the folder itself, to tell a
+/// failed write from one the drive didn't confirm.
+pub(crate) fn write_unconfirmed(path: &Path, bytes: &[u8]) -> io::Result<()> {
     atomic_replace(path, Commit::Replace, |writer| writer.write_all(bytes))
 }
 
 /// Like [`atomic_write`], but fails with `AlreadyExists` instead of replacing
 /// a file that already exists at `path`, even one created during the write.
 pub fn atomic_create(path: &Path, bytes: &[u8]) -> io::Result<()> {
-    atomic_replace(path, Commit::Create, |writer| writer.write_all(bytes))
+    atomic_replace(path, Commit::Create, |writer| writer.write_all(bytes))?;
+    confirm(path);
+    Ok(())
 }
 
 /// Rename `src` to `dst`, failing with `AlreadyExists` when `dst` exists. The
@@ -289,7 +293,7 @@ pub(crate) fn sync_move(src: &Path, dst: &Path) {
     let destination = parent_dir(dst);
     let source = parent_dir(src);
     for dir in std::iter::once(destination).chain((source != destination).then_some(source)) {
-        if let Err(e) = sync_dir(dir).or_else(|_| sync_dir(dir)) {
+        if let Err(e) = sync_dir(dir) {
             warn(format!("Moved {} to {}, but the drive couldn't confirm the change in {} ({e}).", src.display(), dst.display(), dir.display()));
         }
     }
@@ -313,11 +317,8 @@ fn windows_move(src: &Path, dst: &Path, replace: bool) -> io::Result<()> {
     }
 }
 
+/// [`rename_no_replace`] without flushing the folders.
 fn rename_exclusive(src: &Path, dst: &Path) -> io::Result<()> {
-    rename_exclusive_with(src, dst, rename_claiming)
-}
-
-fn rename_exclusive_with(src: &Path, dst: &Path, fallback: fn(&Path, &Path) -> io::Result<()>) -> io::Result<()> {
     #[cfg(windows)]
     {
         use windows_sys::Win32::Foundation::{ERROR_FILENAME_EXCED_RANGE, ERROR_INVALID_FUNCTION, ERROR_NOT_SUPPORTED};
@@ -349,56 +350,7 @@ fn rename_exclusive_with(src: &Path, dst: &Path, fallback: fn(&Path, &Path) -> i
             return Err(error);
         }
     }
-    fallback(src, dst)
-}
-
-/// Publish a staged edit without replacing a file created in the meantime.
-fn publish_new(src: &Path, dst: &Path) -> io::Result<()> {
-    #[cfg(not(windows))]
-    match fs::hard_link(src, dst) {
-        Ok(()) => { let _ = fs::remove_file(src); return Ok(()); }
-        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => return Err(e),
-        Err(_) => {}
-    }
-    rename_exclusive_with(src, dst, copy_exclusive)
-}
-
-// Without exclusive rename or hard links, a replacing rename over an
-// empty reservation could destroy a different editor's file. Only write
-// through the handle we created and keep the stage until the copy is durable.
-fn copy_exclusive(src: &Path, dst: &Path) -> io::Result<()> {
-    if !fs::symlink_metadata(src)?.is_file() { return Err(io::ErrorKind::InvalidInput.into()); }
-    let mut input = File::open(src)?;
-    let meta = input.metadata()?;
-    if !meta.is_file() { return Err(io::ErrorKind::InvalidInput.into()); }
-    let mut options = OpenOptions::new();
-    options.write(true).create_new(true);
-    #[cfg(unix)]
-    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
-    let mut output = options.open(dst)?;
-    #[cfg(test)]
-    if REPLACE_CLAIM.replace(false) {
-        fs::rename(dst, dst.with_extension("claimed"))?;
-        fs::write(dst, "successor")?;
-    }
-    if io::copy(&mut input, &mut output)? != meta.len() {
-        return Err(io::Error::other("The staged file changed while copying"));
-    }
-    output.set_permissions(meta.permissions())?;
-    output.sync_all()?;
-    sync_dir(parent_dir(dst))?;
-    let named = fs::symlink_metadata(dst)?;
-    if !named.is_file() || !same_file(&output.metadata()?, &named) || recovery::existing(src)? != recovery::existing(dst)? {
-        return Err(io::Error::other("A different file appeared during the save"));
-    }
-    drop(input);
-    let _ = fs::remove_file(src);
-    Ok(())
-}
-
-#[cfg(test)]
-thread_local! {
-    static REPLACE_CLAIM: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    rename_claiming(src, dst)
 }
 
 /// `rename_no_replace` without an exclusive rename. A file is hard-linked
@@ -483,12 +435,9 @@ fn remove_own(path: &Path, made: (u64, u64), dir: bool) {
 }
 
 #[derive(Clone, Copy)]
-enum Commit<'a> {
-    // Use the original staging name even when replay publishes a fresh copy.
-    Checked(u64, &'a Path, Option<&'a Path>),
+enum Commit {
     Replace,
     Create,
-    PublishNew,
 }
 
 /// A new, empty temporary file in `dir`, which must exist, readable and
@@ -520,17 +469,8 @@ fn new_temp(dir: &Path, extension: &str) -> io::Result<(PathBuf, File)> {
 
 /// Build the replacement beside its destination. Each writer owns a distinct
 /// temporary file, so interrupted or simultaneous writes cannot share a buffer.
-fn atomic_replace(path: &Path, commit: Commit<'_>, write: impl FnOnce(&mut BufWriter<File>) -> io::Result<()>) -> io::Result<()> {
-    stage_and_publish(path, commit, write)?
-}
-
-/// The location pointer needs to distinguish a failed rename from a
-/// published change whose directory flush failed.
-pub(crate) fn publish_pointer(path: &Path, bytes: &[u8]) -> io::Result<io::Result<()>> {
-    stage_and_publish(path, Commit::Replace, |writer| writer.write_all(bytes))
-}
-
-fn stage_and_publish(path: &Path, commit: Commit<'_>, write: impl FnOnce(&mut BufWriter<File>) -> io::Result<()>) -> io::Result<io::Result<()>> {
+/// The caller flushes the folder.
+fn atomic_replace(path: &Path, commit: Commit, write: impl FnOnce(&mut BufWriter<File>) -> io::Result<()>) -> io::Result<()> {
     let parent = parent_dir(path);
     ensure_dir(parent)?;
     let (tmp, file) = temp_file_in(parent)?;
@@ -538,17 +478,15 @@ fn stage_and_publish(path: &Path, commit: Commit<'_>, write: impl FnOnce(&mut Bu
         let mut writer = BufWriter::new(file);
         write(&mut writer)?;
         writer.flush()?;
-        if !matches!(commit, Commit::Create | Commit::PublishNew) {
-            match fs::symlink_metadata(path) {
-                Ok(meta) if meta.is_file() => writer.get_ref().set_permissions(meta.permissions())?,
-                Ok(_) => return Err(io::Error::other("Expected an ordinary file")),
-                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-                Err(e) => return Err(e),
-            }
+        if let Ok(meta) = fs::metadata(path) {
+            writer.get_ref().set_permissions(meta.permissions())?;
         }
-        writer.get_ref().sync_all()?;
+        flush(writer.get_ref())?;
         drop(writer);
-        publish_file(&tmp, path, commit)
+        match commit {
+            Commit::Replace => replace_file(&tmp, path),
+            Commit::Create => rename_exclusive(&tmp, path),
+        }
     })();
     if result.is_err() {
         let _ = fs::remove_file(&tmp);
@@ -556,6 +494,7 @@ fn stage_and_publish(path: &Path, commit: Commit<'_>, write: impl FnOnce(&mut Bu
     result
 }
 
+/// Rename `tmp` over `path` in one step.
 pub(crate) fn replace_file(tmp: &Path, path: &Path) -> io::Result<()> {
     #[cfg(windows)]
     {
@@ -570,32 +509,14 @@ pub(crate) fn replace_file(tmp: &Path, path: &Path) -> io::Result<()> {
     fs::rename(tmp, path)
 }
 
-fn publish_file(tmp: &Path, path: &Path, commit: Commit<'_>) -> io::Result<io::Result<()>> {
-    match commit {
-        Commit::Checked(before, stage, receipt) => return recovery::publish_checked(tmp, path, before, stage, receipt),
-        Commit::Replace => replace_file(tmp, path)?,
-        Commit::PublishNew => publish_new(tmp, path)?,
-        #[cfg(windows)]
-        Commit::Create => rename_exclusive(tmp, path)?,
-        // On volumes without hard links use an exclusive rename.
-        #[cfg(not(windows))]
-        Commit::Create => match fs::hard_link(tmp, path) {
-            Ok(()) => { let _ = fs::remove_file(tmp); }
-            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => return Err(e),
-            Err(_) => rename_exclusive(tmp, path)?,
-        },
-    }
-    Ok(sync_dir(parent_dir(path)))
-}
-
 /// Rename just the old opt-in, preserving unrelated and unknown settings.
-/// A server that predates recovery or the safer deletion rules defaults to
+/// A server that predates the safer deletion and read rules defaults to
 /// disabled without the original key. Only the window migrates the file.
 fn upgrade_assistant_access(path: &Path, bytes: &[u8]) -> io::Result<()> {
     let mut settings: serde_json::Value = serde_json::from_slice(bytes)?;
     if let Some(mcp) = settings.get_mut("mcp").and_then(serde_json::Value::as_object_mut) {
-        if let Some(enabled) = mcp.remove("enabled_v2").or_else(|| mcp.remove("enabled")) {
-            mcp.insert("enabled_v3".into(), enabled);
+        if let Some(enabled) = mcp.remove("enabled") {
+            mcp.insert("enabled_v2".into(), enabled);
             atomic_write(path, &serde_json::to_vec_pretty(&settings)?)?;
         }
     }
@@ -604,51 +525,19 @@ fn upgrade_assistant_access(path: &Path, bytes: &[u8]) -> io::Result<()> {
 
 /// When a previous file could not be read, only publish new data after its
 /// owner moves it aside. A concurrent restore keeps its contents.
-#[derive(Clone, Debug, Default)]
-struct LoadGuard {
-    unreadable: std::cell::Cell<bool>,
-    unconfirmed: std::cell::Cell<Option<u64>>,
-}
-
-impl LoadGuard {
-    fn set(&self, unreadable: bool) {
-        self.unreadable.set(unreadable);
-        self.unconfirmed.set(None);
+fn save_after_load(path: &Path, bytes: &[u8], unreadable: &std::cell::Cell<bool>) -> io::Result<()> {
+    if !unreadable.get() {
+        return recovery::store(path, bytes, false);
     }
-}
-
-fn save_after_load(path: &Path, bytes: &[u8], guard: &LoadGuard) -> io::Result<()> {
     let exists_error = || io::Error::new(io::ErrorKind::AlreadyExists,
         format!("Move the unreadable {} to a backup before saving.", path.display()));
-    let before = if let Some(previous) = guard.unconfirmed.get() {
-        match recovery::existing(path)? {
-            Some(current) if current != previous => return Err(exists_error()),
-            Some(_) => {
-                recovery::retry_confirmation(parent_dir(path), path)?;
-                if previous == recovery::fingerprint(bytes) {
-                    sync_dir(parent_dir(path))?;
-                    guard.set(false);
-                    return Ok(());
-                }
-                // Never re-read the baseline between verification and staging.
-                Some(previous)
-            }
-            None => None, // Moved aside. Recreate only if the name stays free.
-        }
-    } else if guard.unreadable.get() {
-        if path.try_exists()? { return Err(exists_error()); }
-        None
-    } else {
-        recovery::existing(path)?
-    };
-    let durable = recovery::store(path, bytes, before).map_err(|error| {
-        if guard.unreadable.get() && error.kind() == io::ErrorKind::AlreadyExists { exists_error() } else { error }
-    })?;
-    if durable {
-        guard.set(false);
-    } else {
-        guard.unconfirmed.set(Some(recovery::fingerprint(bytes)));
+    if path.try_exists()? {
+        return Err(exists_error());
     }
+    recovery::store(path, bytes, true).map_err(|error| {
+        if error.kind() == io::ErrorKind::AlreadyExists { exists_error() } else { error }
+    })?;
+    unreadable.set(false);
     Ok(())
 }
 
@@ -657,24 +546,22 @@ fn save_after_load(path: &Path, bytes: &[u8], guard: &LoadGuard) -> io::Result<(
 pub struct Storage {
     pub root: PathBuf,
     // A failed load must never turn into an autosave over the only copy.
-    task_file_unreadable: LoadGuard,
-    settings_file_unreadable: LoadGuard,
-    legacy_grants: std::cell::Cell<bool>,
-    calendar_file_unreadable: LoadGuard,
-    plan_file_unreadable: LoadGuard,
-    note_order_unreadable: LoadGuard,
+    task_file_unreadable: std::cell::Cell<bool>,
+    settings_file_unreadable: std::cell::Cell<bool>,
+    calendar_file_unreadable: std::cell::Cell<bool>,
+    plan_file_unreadable: std::cell::Cell<bool>,
+    note_order_unreadable: std::cell::Cell<bool>,
 }
 
 impl Storage {
     pub fn new(root: PathBuf) -> Self {
         Self {
             root,
-            task_file_unreadable: LoadGuard::default(),
-            settings_file_unreadable: LoadGuard::default(),
-            legacy_grants: false.into(),
-            calendar_file_unreadable: LoadGuard::default(),
-            plan_file_unreadable: LoadGuard::default(),
-            note_order_unreadable: LoadGuard::default(),
+            task_file_unreadable: false.into(),
+            settings_file_unreadable: false.into(),
+            calendar_file_unreadable: false.into(),
+            plan_file_unreadable: false.into(),
+            note_order_unreadable: false.into(),
         }
     }
 
@@ -739,7 +626,7 @@ impl Storage {
                         Ok(backup) => {
                             // The fresh store must not replace a tasks.json restored meanwhile.
                             self.task_file_unreadable.set(true);
-                            format!("Could not read tasks.json ({e}). The original is at {backup}")
+                            format!("Could not read tasks.json ({e}). The original is at {}", backup.display())
                         }
                         Err(error) => {
                             self.task_file_unreadable.set(true);
@@ -769,14 +656,11 @@ impl Storage {
         (store, warning)
     }
 
-    fn quarantine(&self, path: &Path) -> io::Result<String> {
+    fn quarantine(&self, path: &Path) -> io::Result<PathBuf> {
         let stamp = chrono::Local::now().format("%Y%m%d-%H%M%S-%f");
         let backup = path.with_extension(format!("json.corrupt-{stamp}"));
-        rename_exclusive(path, &backup)?;
-        Ok(match sync_dir(parent_dir(path)) {
-            Ok(()) => backup.display().to_string(),
-            Err(e) => format!("{} (the drive could not confirm the backup: {e})", backup.display()),
-        })
+        rename_no_replace(path, &backup)?;
+        Ok(backup)
     }
 
     /// Save the store if dirty. Compact JSON keeps the file and the write
@@ -806,7 +690,7 @@ impl Storage {
                 Err(e) => {
                     self.calendar_file_unreadable.set(true);
                     let message = match self.quarantine(&path) {
-                        Ok(backup) => format!("Could not read calendar.json ({e}). The original is at {backup}"),
+                        Ok(backup) => format!("Could not read calendar.json ({e}). The original is at {}", backup.display()),
                         Err(error) => format!("Could not preserve the unreadable calendar.json: {error}"),
                     };
                     (EventStore::with_defaults(), Some(message))
@@ -850,7 +734,7 @@ impl Storage {
                 Err(e) => {
                     self.plan_file_unreadable.set(true);
                     let message = match self.quarantine(&path) {
-                        Ok(backup) => format!("Could not read plan.json ({e}). The original is at {backup}"),
+                        Ok(backup) => format!("Could not read plan.json ({e}). The original is at {}", backup.display()),
                         Err(error) => format!("Could not preserve the unreadable plan.json: {error}"),
                     };
                     (Plan::default(), Some(message))
@@ -898,7 +782,7 @@ impl Storage {
                 Err(e) => {
                     self.note_order_unreadable.set(true);
                     let message = match set_aside.then(|| self.quarantine(&path)) {
-                        Some(Ok(backup)) => format!("Could not read the order of your notes ({e}). The file is kept at {backup}"),
+                        Some(Ok(backup)) => format!("Could not read the order of your notes ({e}). The file is kept at {}", backup.display()),
                         Some(Err(error)) => format!("Could not preserve the unreadable {NOTE_ORDER_FILE}: {error}"),
                         None => format!("Could not read the order of your notes ({e}). Magnetite will set the file aside when it opens."),
                     };
@@ -926,15 +810,6 @@ impl Storage {
 
     pub fn load_settings(&self) -> (Settings, Option<String>) {
         let path = self.settings_path();
-        self.legacy_grants.set(false);
-        if recovery::blocked(&self.root, SETTINGS_DIR) {
-            // Never apply stale assistant permissions or archive policy.
-            self.settings_file_unreadable.set(true);
-            let mut settings = fs::read(&path).ok().and_then(|bytes| serde_json::from_slice::<Settings>(&bytes).ok()).unwrap_or_default();
-            settings.mcp = Default::default();
-            settings.auto_archive_days = 0;
-            return (sanitize_settings(settings), Some("An interrupted settings save needs attention. Assistants and automatic archiving are paused.".into()));
-        }
         self.settings_file_unreadable.set(false);
         let error = match fs::read(&path) {
             Ok(bytes) => match serde_json::from_slice::<Settings>(&bytes) {
@@ -943,7 +818,6 @@ impl Storage {
                     // can take the folder lock again. Retire its opt-in first.
                     let warning = if settings.mcp.enabled {
                         upgrade_assistant_access(&path, &bytes).err().map(|e| {
-                            self.legacy_grants.set(true);
                             format!("Could not update assistant settings ({e}). Quit older assistants before closing Magnetite.")
                         })
                     } else {
@@ -955,7 +829,7 @@ impl Storage {
                     Ok(backup) => {
                         // The recovery defaults must not replace a settings file restored meanwhile.
                         self.settings_file_unreadable.set(true);
-                        format!("Could not read settings.json ({error}). Original saved at {backup}")
+                        format!("Could not read settings.json ({error}). Original saved at {}", backup.display())
                     }
                     Err(error) => {
                         self.settings_file_unreadable.set(true);
@@ -1006,20 +880,8 @@ impl Storage {
     }
 
     pub fn save_settings(&self, s: &Settings) -> io::Result<()> {
-        let path = self.settings_path();
-        if self.legacy_grants.get() {
-            // An older server ignores pending saves. Retire its opt-in
-            // before even staging a new policy if migration failed on load.
-            match fs::read(&path) {
-                Ok(current) => upgrade_assistant_access(&path, &current)?,
-                Err(e) if e.kind() == io::ErrorKind::NotFound => self.settings_file_unreadable.set(true),
-                Err(e) => return Err(e),
-            }
-            sync_dir(parent_dir(&path))?;
-            self.legacy_grants.set(false);
-        }
         let bytes = serde_json::to_vec_pretty(&*s.for_disk()).map_err(io::Error::other)?;
-        save_after_load(&path, &bytes, &self.settings_file_unreadable)
+        save_after_load(&self.settings_path(), &bytes, &self.settings_file_unreadable)
     }
 
     /// Never follow a link planted inside the archive, including its root.
@@ -1035,14 +897,13 @@ impl Storage {
                 Err(e) if e.kind() == io::ErrorKind::NotFound => {
                     if create {
                         fs::create_dir(&path)?;
-                        confirm_new_dir(&path)?;
+                        confirm(&path);
                     }
                 }
                 Err(e) => return Err(e),
                 _ => {}
             }
         }
-        if create { retry_creation(&path)?; }
         Ok(path)
     }
 
@@ -1115,7 +976,7 @@ impl Storage {
             Ok(())
         })?;
         #[cfg(unix)]
-        dir.sync_all().map_err(|e| io::Error::other(format!("Archive published but not confirmed on disk. Both copies were kept. Retry after fixing the drive error ({e}).")))?;
+        flush(&dir).map_err(|e| io::Error::other(format!("Archive published but not confirmed on disk. Both copies were kept. Retry after fixing the drive error ({e}).")))?;
         Ok(())
     }
 
@@ -1336,20 +1197,6 @@ mod tests {
         drop(holder);
         assert_eq!(lock_opened(paused, &path, &dir).unwrap_err().kind(), io::ErrorKind::NotFound);
         assert!(!dir.exists());
-    }
-
-    #[test]
-    fn an_exclusive_copy_never_renames_over_another_editors_file() {
-        let dir = plain_dir("exclusive-copy");
-        let draft = dir.join("draft");
-        let path = dir.join("note");
-        fs::write(&draft, "mine").unwrap();
-        REPLACE_CLAIM.set(true);
-        assert!(copy_exclusive(&draft, &path).is_err());
-        assert_eq!(fs::read(&path).unwrap(), b"successor");
-        assert_eq!(fs::read(&draft).unwrap(), b"mine");
-        assert_eq!(fs::read(path.with_extension("claimed")).unwrap(), b"mine");
-        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
@@ -1693,7 +1540,7 @@ mod tests {
         let blocked = Storage { root: dir.join("missing-parent-file").join("x"), ..storage.clone() };
         fs::write(dir.join("missing-parent-file"), b"not a folder").unwrap();
         assert!(blocked.save_tasks(&mut store).is_err());
-        assert!(blocked.task_file_unreadable.unreadable.get());
+        assert!(blocked.task_file_unreadable.get());
         // The original returns before the next autosave: it is not replaced.
         fs::write(storage.tasks_path(), b"original").unwrap();
         assert!(storage.save_tasks(&mut store).is_err());
@@ -1750,28 +1597,6 @@ mod tests {
     }
 
     #[test]
-    fn an_unconfirmed_permission_migration_is_retried_before_a_policy_change() {
-        let dir = tmpdir("permission-migration");
-        let storage = Storage::new(dir.clone());
-        let path = storage.settings_path();
-        let legacy = br#"{"mcp":{"enabled_v2":true}}"#;
-        fs::write(&path, legacy).unwrap();
-        FAIL_AFTER.set(Some(path.clone()));
-        let (mut settings, warning) = storage.load_settings();
-        assert!(warning.is_some() && storage.legacy_grants.get());
-        fs::write(&path, legacy).unwrap();
-        settings.mcp.enabled = false;
-        assert!(storage.save_settings(&settings).is_err());
-        assert!(!recovery::blocked(&dir, SETTINGS_DIR));
-        let disk: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
-        assert!(disk["mcp"].get("enabled_v2").is_none());
-        FAIL_AFTER.set(None);
-        storage.save_settings(&settings).unwrap();
-        assert!(!storage.load_settings().0.mcp.enabled);
-        fs::remove_dir_all(dir).unwrap();
-    }
-
-    #[test]
     fn a_move_reports_an_unconfirmed_destination_without_repeating_the_move() {
         let dir = tmpdir("move-confirmation");
         let from = dir.join("A");
@@ -1787,7 +1612,7 @@ mod tests {
     }
 
     #[test]
-    fn failed_confirmation_never_repeats_a_published_edit() {
+    fn a_drive_that_cannot_confirm_a_save_warns_and_the_save_stands() {
         let dir = tmpdir("confirmation");
         let storage = Storage::new(dir.clone());
         let path = storage.tasks_path();
@@ -1796,37 +1621,44 @@ mod tests {
         storage.task_file_unreadable.set(true);
         FAIL_AFTER.set(Some(path.clone()));
         storage.save_tasks(&mut store).unwrap();
-        assert!(!store.dirty);
-        assert_eq!(take_warnings().len(), 1);
-        assert!(recovery::blocked(&dir, TASKS_DIR));
-        assert!(recovery::recover(&dir).iter().any(|notice| !notice.saved));
-        assert!(recovery::blocked(&dir, TASKS_DIR));
-        let published = fs::read(&path).unwrap();
-        assert_eq!(serde_json::from_slice::<TaskStore>(&published).unwrap().task(id).unwrap().title, "Once");
         FAIL_AFTER.set(None);
-        fs::write(&path, "restored").unwrap();
-        store.dirty = true;
-        assert!(storage.save_tasks(&mut store).is_err());
-        assert_eq!(fs::read(&path).unwrap(), b"restored");
-        fs::write(&path, published).unwrap();
+        assert_eq!(take_warnings().len(), 1);
+        assert!(!store.dirty && !storage.task_file_unreadable.get(), "it is this session's file now");
+        assert_eq!(storage.load_tasks().0.task(id).unwrap().title, "Once");
+        assert!(recovery::recover(&dir).is_empty());
+        store.task_mut(id).unwrap().title = "Twice".into();
         storage.save_tasks(&mut store).unwrap();
-        assert!(!storage.task_file_unreadable.unreadable.get());
-        assert!(storage.task_file_unreadable.unconfirmed.get().is_none());
-
-        assert!(!recovery::blocked(&dir, TASKS_DIR));
-        storage.task_file_unreadable.unconfirmed.set(Some(recovery::fingerprint(&fs::read(&path).unwrap())));
-        fs::rename(&path, dir.join("Aside")).unwrap();
-        store.dirty = true;
-        storage.save_tasks(&mut store).unwrap();
-        assert!(path.exists());
+        assert_eq!(storage.load_tasks().0.task(id).unwrap().title, "Twice");
 
         let notebook = storage.notes_root().join("Later");
         FAIL_AFTER.set(Some(notebook.clone()));
-        assert!(ensure_dir(&notebook).is_err());
-        assert!(ensure_dir(&notebook.join("Nested")).is_err());
-        FAIL_AFTER.set(None);
         ensure_dir(&notebook.join("Nested")).unwrap();
+        FAIL_AFTER.set(None);
+        assert!(notebook.join("Nested").is_dir());
+        assert_eq!(take_warnings().len(), 1);
         fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_linked_file_or_folder_can_still_be_saved() {
+        let dir = tmpdir("linked-json");
+        let storage = Storage::new(dir.clone());
+        let elsewhere = plain_dir("linked-json-target");
+        fs::write(elsewhere.join("settings.json"), "{}").unwrap();
+        std::os::unix::fs::symlink(elsewhere.join("settings.json"), storage.settings_path()).unwrap();
+        storage.save_settings(&Settings { zoom: 1.25, ..Default::default() }).unwrap();
+        assert_eq!(storage.load_settings().0.zoom, 1.25);
+        fs::remove_dir(dir.join(TASKS_DIR)).unwrap();
+        std::os::unix::fs::symlink(&elsewhere, dir.join(TASKS_DIR)).unwrap();
+        let (mut store, _) = storage.load_tasks();
+        for title in ["First", "Second"] {
+            store.add_task(store.inbox_id(), title);
+            storage.save_tasks(&mut store).unwrap();
+        }
+        assert_eq!(storage.load_tasks().0.tasks.len(), 2);
+        assert!(take_warnings().is_empty());
+        for d in [dir, elsewhere] { fs::remove_dir_all(d).unwrap(); }
     }
 
     #[test]

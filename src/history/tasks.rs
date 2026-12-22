@@ -179,63 +179,9 @@ struct Saved {
     since: Option<(Instant, NaiveDateTime)>,
 }
 
-struct Pending {
-    file: File,
-    lines: Vec<u8>,
-    written: usize,
-}
-
-// A new assistant call can retry a save after the previous process wrote
-// rows but failed to sync them or publish tasks.json. Match the exact
-// serialized versions (including the original task file's timestamp).
-// Read the last 16 KiB or one batch, whichever is larger. This covers
-// interleaved retries without scanning the full history on every save.
-fn resume_batch(file: &mut File, len: u64, lines: &mut Vec<u8>) -> io::Result<usize> {
-    if len == 0 { return Ok(0); }
-    let start = len.saturating_sub(lines.len().max(16 * 1024) as u64 + 1);
-    let mut tail = vec![0; (len - start) as usize];
-    file.seek(SeekFrom::Start(start))?;
-    file.read_exact(&mut tail)?;
-    let mut recent = HashSet::new();
-    let first = lines.split(|&b| b == b'\n').next().unwrap();
-    let mut offset = 0;
-    for row in tail.split(|&b| b == b'\n') {
-        if offset > 0 || start == 0 {
-            if row == first && lines.starts_with(&tail[offset..]) {
-                let written = tail.len() - offset;
-                if written == lines.len() || tail.last() != Some(&b'\n') {
-                    return Ok(written);
-                }
-            }
-            recent.insert(row);
-        }
-        offset += row.len() + 1;
-    }
-    // Leave an unrecognized partial line intact, separate from the next row.
-    if tail.last() != Some(&b'\n') { file.write_all(b"\n")?; }
-    // An assistant can retry a subset of the tasks in an earlier batch.
-    // Compare full records, including the version time, not just task IDs.
-    let mut keep = 0;
-    let mut from = 0;
-    for end in 0..lines.len() {
-        if lines[end] != b'\n' { continue; }
-        if !recent.contains(&lines[from..end]) {
-            lines.copy_within(from..=end, keep);
-            keep += end + 1 - from;
-        }
-        from = end + 1;
-    }
-    lines.truncate(keep);
-    Ok(0)
-}
-
 pub struct TaskHistory {
-    // Retry on the same handle even if the file at its path changes.
-    pending: Option<Pending>,
     #[cfg(test)]
     pub(crate) fail_flush: bool,
-    #[cfg(test)]
-    fail_after_row: bool,
     path: PathBuf,
     /// When the loaded tasks were last saved: the time of their content.
     loaded_at: NaiveDateTime,
@@ -253,11 +199,8 @@ impl TaskHistory {
     pub fn new(path: PathBuf, store: &TaskStore, loaded_at: NaiveDateTime) -> Self {
         let saved = store.tasks.iter().map(|t| (t.id, Saved { task: t.clone(), since: None })).collect();
         Self {
-            pending: None,
             #[cfg(test)]
             fail_flush: false,
-            #[cfg(test)]
-            fail_after_row: false,
             path, loaded_at, saved, checkpoints: HashMap::new(), view: None,
         }
     }
@@ -281,10 +224,9 @@ impl TaskHistory {
     }
 
     /// Before saving the store: keep the replaced state of every task whose
-    /// content changed at a meaningful moment. Retry incomplete writes,
-    /// but never append a complete batch twice if only the flush failed.
+    /// content changed at a meaningful moment. On failure nothing is marked
+    /// as recorded, so the next save tries again.
     pub fn record(&mut self, store: &TaskStore) -> io::Result<()> {
-        self.flush_pending()?;
         let (instant, now) = (Instant::now(), crate::model::now());
         let mut lines = Vec::new();
         let mut kept = Vec::new();
@@ -297,9 +239,8 @@ impl TaskHistory {
             let rested = saved.since.is_none_or(|(at, _)| at.elapsed() >= super::PAUSE);
             let since = self.checkpoints.get(&key).map(Instant::elapsed);
             if super::worth_keeping(words(&saved.task).as_bytes(), words(task).as_bytes(), rested, since) {
-                // Keep the exact file timestamp across retries. Capping a
-                // subsecond mtime at the current whole second changes the
-                // serialized row when a second process retries it later.
+                // The file's exact time, so that a version recorded again
+                // after a failed save is the same row (see `versions`).
                 let at = saved.since.map_or(self.loaded_at, |(_, at)| at.min(now));
                 serde_json::to_writer(&mut lines, &Record { at, task: saved.task.clone() })?;
                 lines.push(b'\n');
@@ -307,7 +248,7 @@ impl TaskHistory {
             }
         }
         if !lines.is_empty() {
-            self.append(lines)?;
+            self.append(&lines)?;
         }
         for key in kept {
             self.checkpoints.insert(key, instant);
@@ -333,57 +274,46 @@ impl TaskHistory {
             }
         }
         self.saved.retain(|id, _| present.contains(id));
-        self.flush_pending()
+        Ok(())
     }
 
-    fn append(&mut self, mut lines: Vec<u8>) -> io::Result<()> {
+    /// Add complete rows, flushed before tasks.json replaces what they hold.
+    fn append(&mut self, lines: &[u8]) -> io::Result<()> {
         self.view = None;
         let mut options = OpenOptions::new();
         options.create(true).read(true).append(true);
-        #[cfg(any(target_os = "linux", target_os = "macos"))]
-        std::os::unix::fs::OpenOptionsExt::custom_flags(&mut options, libc::O_NOFOLLOW | libc::O_NONBLOCK);
         #[cfg(unix)]
         std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
         let mut file = options.open(&self.path)?;
-        let meta = file.metadata()?;
-        if !meta.is_file() { return Err(io::Error::other("Expected a task history file")); }
-        let written = resume_batch(&mut file, meta.len(), &mut lines)?;
-        self.pending = Some(Pending { file, lines, written });
-        Ok(())
-    }
-
-    pub(crate) fn flush_pending(&mut self) -> io::Result<()> {
-        let Some(Pending { file, lines, written }) = &mut self.pending else { return Ok(()) };
-        while *written < lines.len() {
-            self.view = None;
+        let len = file.metadata()?.len();
+        let mut last = *b"\n";
+        if len > 0 {
+            file.seek(SeekFrom::End(-1))?;
+            file.read_exact(&mut last)?;
+        }
+        let written = (|| {
+            // A crash may have left part of a row: keep it apart.
+            if last != *b"\n" {
+                file.write_all(b"\n")?;
+            }
+            file.write_all(lines)?;
             #[cfg(test)]
-            if self.fail_after_row {
-                let n = lines.iter().position(|&b| b == b'\n').unwrap() + 4;
-                file.write_all(&lines[*written..n])?;
-                *written = n;
-                return Err(io::Error::other("simulated partial batch"));
+            if self.fail_flush {
+                return Err(io::Error::other("simulated history flush failure"));
             }
-            match file.write(&lines[*written..]) {
-                Ok(0) => return Err(io::ErrorKind::WriteZero.into()),
-                Ok(n) => *written += n,
-                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-                Err(e) => return Err(e),
-            }
+            crate::storage::flush(&file)
+        })();
+        if written.is_err() {
+            // The next save records these again.
+            let _ = file.set_len(len);
+        } else if len == 0 {
+            crate::storage::confirm(&self.path);
         }
-        #[cfg(test)]
-        if self.fail_flush { return Err(io::Error::other("simulated history flush failure")); }
-        file.sync_all()?;
-        self.pending = None;
-        // An earlier append could have published the name but failed its flush.
-        if let Some(dir) = self.path.parent() {
-            // The rows are complete. Advance the baseline even if only
-            // the directory flush fails, so a retry never appends them twice.
-            crate::storage::confirmed(&self.path, crate::storage::sync_dir(dir));
-        }
-        Ok(())
+        written
     }
 
-    /// Earlier versions of `task`, newest first.
+    /// Earlier versions of `task`, newest first. One recorded again because
+    /// the save after it failed or never happened is listed once.
     pub fn versions(&self, task: &Task) -> io::Result<Vec<TaskVersion>> {
         let key = Key::of(task);
         // Cheap prefilter before decoding: records are written as {"at":…,"task":{"id":N,…
@@ -392,8 +322,9 @@ impl TaskHistory {
         for_each_line(&self.path, |line| {
             if contains(line, needle.as_bytes()) {
                 if let Ok(r) = serde_json::from_slice::<Record>(line) {
-                    if Key::of(&r.task) == key {
-                        out.push(TaskVersion { at: r.at, task: r.task });
+                    let version = TaskVersion { at: r.at, task: r.task };
+                    if Key::of(&version.task) == key && !out.contains(&version) {
+                        out.push(version);
                     }
                 }
             }
@@ -408,7 +339,6 @@ impl TaskHistory {
     /// Restore the content of `version` to the task, first keeping the
     /// current state as a version so the restore can be undone.
     pub fn restore(&mut self, store: &mut TaskStore, id: Id, version: &Task) -> io::Result<()> {
-        self.flush_pending()?;
         let Some(current) = store.task(id).cloned() else {
             return Err(io::Error::new(io::ErrorKind::NotFound, "The task no longer exists"));
         };
@@ -421,8 +351,7 @@ impl TaskHistory {
             };
             let mut line = serde_json::to_vec(&Record { at, task: current.clone() })?;
             line.push(b'\n');
-            self.append(line)?;
-            self.flush_pending()?;
+            self.append(&line)?;
         }
         let mut restored = current;
         apply_content(&mut restored, version, store);
@@ -438,7 +367,6 @@ impl TaskHistory {
 
     /// Delete every earlier version of `task`. Returns how many were removed.
     pub fn clear(&mut self, task: &Task) -> io::Result<usize> {
-        self.flush_pending()?;
         let key = Key::of(task);
         let mut removed = 0;
         self.view = None;
@@ -566,80 +494,50 @@ mod tests {
     }
 
     #[test]
-    fn a_subset_retried_after_another_batch_keeps_only_new_versions() {
-        let dir = tmp("subset");
+    fn a_version_recorded_again_after_an_interruption_is_listed_once() {
+        let dir = tmp("again");
+        let path = dir.join(FILE);
         let mut original = TaskStore::with_defaults();
-        for title in ["First", "Second", "Third", "Fourth"] {
+        for title in ["First", "Second", "Third"] {
             original.add_task(original.inbox_id(), title);
         }
-        let loaded = crate::model::now();
-        let new_history = || TaskHistory::new(dir.join(FILE), &original, loaded);
-        for indices in [vec![0, 1], vec![2], vec![0, 3], vec![1]] {
-            let mut edited = original.clone();
-            for index in indices { edited.tasks[index].title.push('!'); }
-            new_history().record(&edited).unwrap();
-        }
-        for task in &original.tasks {
-            assert_eq!(new_history().versions(task).unwrap().len(), 1);
-        }
-        assert_eq!(fs::read_to_string(dir.join(FILE)).unwrap().lines().count(), 4);
-        fs::remove_dir_all(dir).unwrap();
-    }
-
-    #[test]
-    fn partial_and_unconfirmed_batches_resume_once_even_after_reopening() {
-        let dir = tmp("batch");
-        let mut original = TaskStore::with_defaults();
-        let a = original.add_task(original.inbox_id(), "First");
-        let b = original.add_task(original.inbox_id(), "Second");
-        let mut edited = original.clone();
-        edited.task_mut(a).unwrap().title = "Changed first".into();
-        edited.task_mut(b).unwrap().title = "Changed second".into();
+        // Finer than the whole seconds of `now`, as a file's time is.
         let loaded = crate::model::now() + chrono::Duration::milliseconds(1500);
-        for reopen in [false, true] {
-            let path = dir.join(format!("{reopen}.jsonl"));
-            fs::write(&path, b"unknown\n").unwrap();
-            let new_history = || TaskHistory::new(path.clone(), &original, loaded);
-            let mut history = new_history();
-            history.fail_after_row = true;
-            assert!(history.record(&edited).is_err());
-            if reopen { history = new_history(); }
-            history.fail_after_row = false;
-            history.fail_flush = true;
-            assert!(history.record(&edited).is_err());
-            drop(history);
-            let complete = fs::read(&path).unwrap();
-            let mut retry = new_history();
-            retry.record(&edited).unwrap();
-            assert_eq!(fs::read(&path).unwrap(), complete);
-            assert_eq!(complete.iter().filter(|&&b| b == b'\n').count(), 3);
-            for task in &original.tasks {
-                let versions = retry.versions(task).unwrap();
-                assert_eq!(versions.len(), 1);
-                assert_eq!(versions[0].at, loaded);
-                assert_eq!(versions[0].task, *task);
-            }
+        let edited = |indices: &[usize]| {
+            let mut store = original.clone();
+            for &i in indices { store.tasks[i].title.push('!'); }
+            store
+        };
+        // The row's end, written by a session that then stopped.
+        fs::write(&path, b"{\"partial\":").unwrap();
+        for indices in [&[0, 1][..], &[2], &[0, 2], &[1]] {
+            // Each session starts from the same tasks.json: the last never saved it.
+            TaskHistory::new(path.clone(), &original, loaded).record(&edited(indices)).unwrap();
+        }
+        let history = TaskHistory::new(path, &original, loaded);
+        for task in &original.tasks {
+            assert_eq!(history.versions(task).unwrap(), [TaskVersion { at: loaded, task: task.clone() }]);
         }
         fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
-    fn retrying_a_file_flush_never_appends_the_same_batch_twice() {
+    fn a_failed_flush_is_taken_back_and_recorded_by_the_next_save() {
         let dir = tmp("flush");
+        let path = dir.join(FILE);
         let mut store = TaskStore::with_defaults();
         let id = store.add_task(store.inbox_id(), "Original");
-        let mut history = TaskHistory::new(dir.join(FILE), &store, crate::model::now());
+        fs::write(&path, b"earlier\n").unwrap();
+        let mut history = TaskHistory::new(path.clone(), &store, crate::model::now());
         store.task_mut(id).unwrap().title = "Updated".into();
         history.fail_flush = true;
         assert!(history.record(&store).is_err());
-        assert!(history.record(&store).is_err());
-        assert!(history.pending.is_some());
+        assert_eq!(fs::read(&path).unwrap(), b"earlier\n");
         history.fail_flush = false;
         history.record(&store).unwrap();
-        assert!(history.pending.is_none());
+        history.record(&store).unwrap();
         let versions = history.versions(store.task(id).unwrap()).unwrap();
-        assert_eq!(versions.len(), 1);
-        assert_eq!(versions[0].task.title, "Original");
+        assert_eq!(versions.iter().map(|v| v.task.title.as_str()).collect::<Vec<_>>(), ["Original"]);
         fs::remove_dir_all(dir).unwrap();
     }
 

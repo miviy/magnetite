@@ -48,7 +48,7 @@ const PICK_UP: Duration = Duration::from_secs(20);
 const REACH: Duration = Duration::from_secs(5);
 /// Bump when an older executor could interpret an operation differently.
 /// Older endpoints and requests without this field deserialize as zero.
-const BRIDGE_VERSION: u32 = 3;
+const BRIDGE_VERSION: u32 = 2;
 const INCOMPATIBLE: &str = "Magnetite and its MCP server use different versions. Update Magnetite and restart both the app and the assistant. Nothing was changed.";
 
 #[derive(Serialize, Deserialize)]
@@ -269,9 +269,6 @@ fn read_line(reader: &mut impl BufRead) -> io::Result<Option<Vec<u8>>> {
 
 /// Run a call in the window, on the data it shows.
 pub fn run_in_app(st: &mut AppState, tool: &str, args: &Value) -> Outcome {
-    if storage::recovery::pending(&st.storage.root, tool) {
-        return Err("An interrupted save needs attention. Check the recovery message in Magnetite.".into());
-    }
     // Only warnings from this call belong in its response. The window
     // must still present those and all earlier warnings.
     let earlier = storage::take_warnings();
@@ -302,11 +299,6 @@ fn dispatch(st: &mut AppState, tool: &str, args: &Value) -> Outcome {
     let writes = tools::check_write(tool, args)?;
     let manage = manage::handles(tool, args);
     if manage {
-        if writes {
-            // Moving a note changes task paths. Drain earlier edits before
-            // touching the tree so a history failure can't strand a link.
-            st.save_tasks().map_err(|e| format!("Couldn't save pending task changes ({e}). No notes were moved."))?;
-        }
         st.notes.scan();
     }
     let mut args = std::borrow::Cow::Borrowed(args);
@@ -551,8 +543,7 @@ fn run_on_files(root: &Path, tool: &str, args: &Value) -> Outcome {
     let mut warning = None;
     if let Some(history) = history.as_mut().filter(|_| store.dirty) {
         if let Err(e) = history.record(&store) {
-            history.flush_pending().map_err(|e| format!("Couldn't confirm task history. Tasks were not saved: {e}"))?;
-            warning = Some(format!("(task history reported a problem: {e})"));
+            warning = Some(format!("(earlier versions of tasks couldn't be kept: {e})"));
         }
         storage.save_tasks(&mut store).map_err(|e| format!("Couldn't save tasks: {e}"))?;
     }
@@ -805,21 +796,18 @@ mod tests {
     }
 
     #[test]
-    fn pre_recovery_servers_lose_access_and_a_pending_save_blocks_both_routes() {
+    fn an_interrupted_save_keeps_a_server_without_the_window_out() {
         let root = tmpdir("recovery");
         let storage = Storage::new(root.clone());
+        storage.save_settings(&Settings { mcp: access::everything(), ..Default::default() }).unwrap();
+        let record = storage.notes_root().join(".magnetite-save.json");
         storage.ensure_dirs().unwrap();
-        let path = storage.settings_path();
-        fs::write(&path, br#"{"mcp":{"enabled_v2":true,"notes_delete":false}}"#).unwrap();
-        let mut st = AppState::new(storage);
-        let disk: Value = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
-        assert_eq!(disk["mcp"]["enabled_v3"], true);
-        assert!(disk["mcp"].get("enabled_v2").is_none());
-        assert!(st.settings.mcp.enabled && !st.settings.mcp.notes_delete);
-        fs::write(st.notes.root.join(".magnetite-save.json"), "{").unwrap();
-        let args = json!({"action":"read","path":"Journal"});
-        assert!(run_in_app(&mut st, "notes", &args).unwrap_err().contains("interrupted save"));
+        fs::write(&record, "").unwrap();
+        let args = json!({"action":"list"});
         assert!(run_on_files(&root, "notes", &args).unwrap_err().contains("interrupted save"));
+        assert!(run_on_files(&root, "calendar", &args).is_ok(), "another folder's save doesn't matter");
+        storage::recovery::recover(&root);
+        assert!(run_on_files(&root, "notes", &args).is_ok());
         fs::remove_dir_all(root).unwrap();
     }
 
@@ -1070,31 +1058,6 @@ mod tests {
         st.notes.create_file("", "Many", "md", &many).unwrap();
         let links = call(&mut st, json!({"action": "links", "path": "Many"})).unwrap();
         assert!(links.contains("Leading nowhere (over 100): Missing 0,") && links.trim_end().ends_with(", and more"), "{links}");
-        fs::remove_dir_all(root).unwrap();
-    }
-
-    #[test]
-    fn a_live_move_waits_for_pending_task_history() {
-        let root = tmpdir("move-history");
-        let mut st = AppState::new(Storage::new(root.clone()));
-        st.settings.mcp = access::everything();
-        let old = st.notes.create_note("", "Old", crate::notes::format::Format::Markdown, "body").unwrap();
-        let id = st.store.add_task(st.store.inbox_id(), "Original");
-        st.store.task_mut(id).unwrap().note = Some(old.clone());
-        st.save_tasks().unwrap();
-        // Start a new editing session so the first change keeps a version.
-        st.task_history = task_history(&st.storage, &st.store);
-        st.store.task_mut(id).unwrap().title = "Edited".into();
-        st.store.dirty = true;
-        st.task_history.fail_flush = true;
-        assert!(st.save_tasks().is_err());
-        let args = json!({"action":"move","path":"Old","to":"New"});
-        assert!(run_in_app(&mut st, "notes", &args).is_err());
-        assert!(st.notes.abs(&old).unwrap().is_file());
-        st.task_history.fail_flush = false;
-        run_in_app(&mut st, "notes", &args).unwrap();
-        let saved = read_tasks(&st.storage).unwrap();
-        assert_eq!(saved.task(id).unwrap().note.as_deref(), Some("New.md"));
         fs::remove_dir_all(root).unwrap();
     }
 

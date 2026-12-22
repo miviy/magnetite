@@ -51,7 +51,7 @@ pub fn run(start: Startup, config: Option<Config>, desktop_launch: bool, options
         shell.stage = match stage {
             First::Open(root, chosen, lock, recovery) => {
                 let mut app = MagnetiteApp::new(&cc.egui_ctx, root.clone(), integrated, chosen);
-                for notice in recovery { app.toast(notice.saved, notice.text); }
+                for done in recovery { app.toast(true, done); }
                 app.sync_assistants(&cc.egui_ctx);
                 if let Some(note) = note {
                     app.toast(true, note);
@@ -66,7 +66,7 @@ pub fn run(start: Startup, config: Option<Config>, desktop_launch: bool, options
 }
 
 enum First {
-    Open(PathBuf, Chosen, File, Vec<storage::recovery::Notice>),
+    Open(PathBuf, Chosen, File, Vec<String>),
     Problem(Problem),
     Welcome,
 }
@@ -79,7 +79,7 @@ struct OpenError {
 
 /// Lock and prepare the folder chosen at startup. `want`: what must still
 /// be there (a folder chosen with Find it, or one a move put there).
-fn open_at_start(root: &Path, chosen: Chosen, want: Option<&Want>) -> Result<(File, bool, Vec<storage::recovery::Notice>), OpenError> {
+fn open_at_start(root: &Path, chosen: Chosen, want: Option<&Want>) -> Result<(File, bool, Vec<String>), OpenError> {
     let cant = |message: String| OpenError { title: "Magnetite can't open its folder", message };
     if chosen != Chosen::Saved {
         // --data-dir and the environment may name a folder to make.
@@ -463,7 +463,7 @@ impl Shell {
                     }
                     ctx.data_mut(|d| d.clear());
                     let mut app = MagnetiteApp::new(ctx, root.clone(), self.integrated, chosen);
-                    for notice in recovery { app.toast(notice.saved, notice.text); }
+                    for done in recovery { app.toast(true, done); }
                     app.sync_assistants(ctx);
                     if converted {
                         app.toast(true, format!("Magnetite sorted {} into its folders.", shown(&root)));
@@ -816,7 +816,7 @@ impl Shell {
         let saved = config.save(folder).map_err(|e| format!("Couldn't save where the folder is: {e}"))?;
         ctx.data_mut(|d| d.clear());
         let mut app = MagnetiteApp::new(ctx, folder.to_path_buf(), self.integrated, Chosen::Saved);
-        for notice in recovery { app.toast(notice.saved, notice.text); }
+        for done in recovery { app.toast(true, done); }
         app.sync_assistants(ctx);
         if let Some(note) = unread {
             app.toast(false, note);
@@ -1107,7 +1107,7 @@ mod tests {
         for count in [1, 0] {
             let (_lock, _, notices) = open_at_start(&root, Chosen::Saved, None).unwrap_or_else(|e| panic!("{}", e.message));
             assert_eq!(notices.len(), count);
-            assert!(notices.iter().all(|n| n.saved));
+            assert!(storage::take_warnings().is_empty());
             assert_eq!(fs::read(&path).unwrap(), new);
         }
         fs::remove_dir_all(root).unwrap();
