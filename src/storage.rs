@@ -353,6 +353,23 @@ fn rename_exclusive(src: &Path, dst: &Path) -> io::Result<()> {
     rename_claiming(src, dst)
 }
 
+/// Give a finished temporary file its name if that is free. Where the folder
+/// lets files be made but not renamed, a second name does it, and the
+/// temporary one is left behind.
+fn publish_new(tmp: &Path, path: &Path) -> io::Result<()> {
+    match rename_exclusive(tmp, path) {
+        Err(e) if e.kind() == io::ErrorKind::PermissionDenied => match fs::hard_link(tmp, path) {
+            Ok(()) => {
+                let _ = fs::remove_file(tmp);
+                Ok(())
+            }
+            Err(link) if link.kind() == io::ErrorKind::AlreadyExists => Err(link),
+            Err(_) => Err(e),
+        },
+        result => result,
+    }
+}
+
 /// `rename_no_replace` without an exclusive rename. A file is hard-linked
 /// to its new name, which publishes it only if the name is free, and the
 /// old name is removed. Without hard links (and for folders) the new name
@@ -485,7 +502,7 @@ fn atomic_replace(path: &Path, commit: Commit, write: impl FnOnce(&mut BufWriter
         drop(writer);
         match commit {
             Commit::Replace => replace_file(&tmp, path),
-            Commit::Create => rename_exclusive(&tmp, path),
+            Commit::Create => publish_new(&tmp, path),
         }
     })();
     if result.is_err() {
@@ -1741,7 +1758,7 @@ mod tests {
         }).unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::AlreadyExists);
         assert_eq!(fs::read(&path).unwrap(), b"restored original");
-        assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
+        assert!(fs::read_dir(&dir).unwrap().all(|e| e.unwrap().path().extension() != Some("tmp".as_ref())));
         fs::remove_dir_all(dir).unwrap();
     }
 

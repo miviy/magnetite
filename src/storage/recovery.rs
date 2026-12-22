@@ -86,7 +86,7 @@ fn exchange(a: &Path, b: &Path) -> io::Result<bool> {
 /// either the earlier file or the new one there, on any volume.
 fn publish(tmp: &Path, path: &Path, before: Option<u64>) -> io::Result<()> {
     let Some(before) = before else {
-        rename_exclusive(tmp, path)?;
+        publish_new(tmp, path)?;
         confirm(path);
         return Ok(());
     };
@@ -311,8 +311,10 @@ mod tests {
         Storage::new(root)
     }
 
+    /// What is in `dir`, without the `._` files macOS adds on exFAT.
     fn names(dir: &Path) -> Vec<String> {
         let mut names: Vec<_> = fs::read_dir(dir).unwrap().map(|e| e.unwrap().file_name().into_string().unwrap()).collect();
+        names.retain(|n| !n.starts_with("._"));
         names.sort();
         names
     }
@@ -336,7 +338,8 @@ mod tests {
                 assert!(take_warnings()[0].contains("One (external edit).md"));
                 fs::remove_file(notes.join("One (external edit).md")).unwrap();
             } else {
-                assert!(!swap || cfg!(windows));
+                // Only some volumes can swap; the ones Linux tests run on do.
+                assert!(!swap || cfg!(not(target_os = "linux")));
                 assert_eq!(fs::read(&path).unwrap(), b"late edit");
                 assert_eq!(names(&notes), ["One.md"]);
             }
