@@ -234,7 +234,7 @@ pub(crate) fn recover(root: &Path) -> Vec<String> {
         let result = match recover_one(&dir, folder, &record) {
             // Damaged, or not Magnetite's. Keep it out of the way.
             Err(e) if matches!(e.kind(), io::ErrorKind::InvalidData | io::ErrorKind::InvalidInput | io::ErrorKind::NotADirectory) => {
-                warn(format!("Magnetite couldn't read the record of an interrupted save in {folder}. Your files there weren't changed."));
+                warn(format!("A save in {folder} was interrupted, and Magnetite couldn't read which file it was for. Your files there weren't changed. If your latest edit is missing, look in {folder} and the folders in it for a hidden file named like \u{201c}.magnetite-123-4.pending\u{201d}, and open it in a text editor."));
                 fs::rename(&record, record.with_extension("json.unreadable"))
             }
             Err(e) => Err(e),
@@ -366,7 +366,9 @@ mod tests {
             assert!(recover(&st.root).is_empty());
             // An empty one is a power cut's and says nothing was lost.
             let aside = record.with_extension("json.unreadable");
-            assert_eq!(take_warnings().len(), usize::from(left.starts_with(b"{")));
+            let warnings = take_warnings();
+            assert_eq!(warnings.len(), usize::from(left.starts_with(b"{")));
+            assert!(warnings.iter().all(|w| w.contains(".pending")), "says where an unsaved edit can be");
             assert_eq!(fs::read(&aside).ok().as_deref(), left.starts_with(b"{").then_some(left));
             let _ = fs::remove_file(aside);
             assert_eq!(names(&notes), ["One.md"]);
