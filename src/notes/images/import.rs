@@ -50,6 +50,8 @@ struct Sent {
     source: PathBuf,
     purpose: Purpose,
     result: io::Result<Added>,
+    /// What the drive couldn't confirm, for the window to show.
+    warnings: Vec<String>,
     /// Kept in the note's own image folder.
     with_note: bool,
     /// How many of `Imports::moves` had happened when the batch started.
@@ -102,7 +104,7 @@ impl Imports {
         self.pending += files.len();
         let ctx = ctx.clone();
         let (with_note, moves_before) = (storage == ImageStorage::NoteFolder, self.moves.len());
-        let sent = move |note: &str, source, purpose: &Purpose, result| Sent { note: note.to_owned(), source, purpose: purpose.clone(), result, with_note, moves_before };
+        let sent = move |note: &str, source, purpose: &Purpose, result| Sent { note: note.to_owned(), source, purpose: purpose.clone(), result, warnings: crate::storage::take_warnings(), with_note, moves_before };
         let (note2, files2, purpose2) = (note.clone(), files.clone(), purpose.clone());
         let job = move || {
             let store = NoteStore::new(root);
@@ -157,6 +159,7 @@ impl Imports {
         let mut out = Vec::new();
         while let Ok(sent) = rx.try_recv() {
             self.pending = self.pending.saturating_sub(1);
+            sent.warnings.into_iter().for_each(crate::storage::warn);
             let moves = self.moves.get(sent.moves_before..).unwrap_or_default();
             let mut note = sent.note.clone();
             for (old, new) in moves {
@@ -326,9 +329,10 @@ mod tests {
             let dest = "Class/Media/p.png".to_owned();
             Ok(Added { markup: format!("![p]({dest})"), file: Some(dest.clone()), dest, alt: "p".into(), reused, staged: None })
         };
-        let sent = |note: &str, reused| Sent { note: note.into(), source: base.join("p.png"), purpose: Purpose::Insert(None), result: result(reused), with_note: false, moves_before: 0 };
+        let sent = |note: &str, reused| Sent { note: note.into(), source: base.join("p.png"), purpose: Purpose::Insert(None), result: result(reused), warnings: vec!["Check it".into()], with_note: false, moves_before: 0 };
         tx.send(sent("B.md", true)).unwrap();
         assert_eq!(imports.take(&store).len(), 1);
+        assert_eq!(crate::storage::take_warnings(), ["Check it"]);
         store.rename("Class", "Archive").unwrap();
         imports.follow("Class", "Archive");
         tx.send(sent("A.md", false)).unwrap();

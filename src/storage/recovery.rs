@@ -210,6 +210,13 @@ fn write_record(dir: &Path, save: &Save) -> Option<PathBuf> {
     Some(path)
 }
 
+/// Whether the task file has an interrupted save that isn't finished yet, so
+/// it may lack tasks that other files mention.
+pub(crate) fn tasks_waiting(root: &Path) -> bool {
+    let dir = root.join(TASKS_DIR);
+    !dir.is_symlink() && fs::symlink_metadata(dir.join(RECORD)).is_ok()
+}
+
 /// Whether an interrupted save concerns `tool`. An assistant working without
 /// the window must not change a file that the next launch will finish.
 pub(crate) fn pending(root: &Path, tool: &str) -> bool {
@@ -270,17 +277,22 @@ fn recover_one(dir: &Path, folder: &str, record: &Path) -> io::Result<Option<Str
         return Err(io::ErrorKind::InvalidData.into());
     }
     let tmp = path.with_file_name(&save.staged);
-    // Without a staged file the save was published, or given up.
-    let Some(staged) = existing(&tmp)? else { return Ok(None) };
     let current = existing(&path)?;
     let published = current == Some(save.after);
+    // The save may have stopped before its new name was flushed.
+    if published { confirm(&path); }
+    // Without a staged file the save was published, or given up.
+    let Some(staged) = existing(&tmp)? else { return Ok(None) };
     // A new note's name may be held by an empty file: the placeholder of a
-    // volume that can't rename without replacing.
+    // volume that can't rename without replacing. If it is someone else's,
+    // it holds nothing to lose, and the note belongs under its own name.
     let vacant = save.before.is_none() && current.is_none_or(|hash| hash == EMPTY);
     if published && (staged == save.after || Some(staged) == save.before) {
         // What is left is the version it replaced.
         fs::remove_file(&tmp)?;
     } else if staged == save.after && (current == save.before || vacant) {
+        // As the file is now: access may have changed, or not been copied yet.
+        if current.is_some() { fs::set_permissions(&tmp, fs::metadata(&path)?.permissions())?; }
         // Windows flushes only through a handle that may write.
         flush(&OpenOptions::new().read(true).write(cfg!(windows)).open(&tmp)?)?;
         publish(&tmp, &path, current)?;
@@ -501,6 +513,45 @@ mod tests {
             assert_eq!(names(&notes).len(), take_warnings().len() + 1);
         }
         assert_eq!(fs::read_to_string(&backup).unwrap(), "another program's");
+        fs::remove_dir_all(st.root).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_finished_save_keeps_the_access_the_file_has_now() {
+        use std::os::unix::fs::PermissionsExt;
+        let st = workspace("access");
+        let notes = st.notes_root();
+        let path = notes.join("One.md");
+        fs::write(&path, "old").unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+        let save = stage_note(&notes, &path, b"new", Some(b"old")).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+        let set = fs::metadata(&path).unwrap().permissions().mode();
+        std::mem::forget(save);
+        assert_eq!(recover(&st.root).len(), 1);
+        assert_eq!(fs::read(&path).unwrap(), b"new");
+        assert_eq!(fs::metadata(&path).unwrap().permissions().mode(), set);
+        fs::remove_dir_all(st.root).unwrap();
+    }
+
+    #[test]
+    fn tasks_waiting_to_be_recovered_keep_their_plan() {
+        let st = workspace("waiting");
+        let mut app = AppState::new(st.clone());
+        app.store.add_task(app.store.inbox_id(), "First");
+        assert!(app.save_all());
+        let before = fs::read(st.tasks_path()).unwrap();
+        let id = app.store.add_task(app.store.inbox_id(), "Second");
+        app.plan.plan(app.store.task(id).unwrap(), app.today, None);
+        assert!(app.save_all());
+        // The second task is only in the file that recovery couldn't finish.
+        fs::write(st.tasks_path(), before).unwrap();
+        fs::write(st.root.join(TASKS_DIR).join(RECORD), "{").unwrap();
+        let plan = fs::read(st.plan_path()).unwrap();
+        let mut app = AppState::new(st.clone());
+        assert!(app.save_all());
+        assert_eq!(fs::read(st.plan_path()).unwrap(), plan);
         fs::remove_dir_all(st.root).unwrap();
     }
 
