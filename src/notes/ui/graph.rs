@@ -357,7 +357,7 @@ fn header(ui: &mut egui::Ui, st: &mut AppState, pal: &Palette, actions: &mut Vec
         }
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
             ui.spacing_mut().item_spacing.x = 4.0;
-            let tip = if st.open_note.is_some() { "Back to the note  Esc" } else { "Back to all notes  Esc" };
+            let tip = if st.open_note.is_some() { "Back to the note  Esc" } else { "Back to your notes  Esc" };
             if icons::button(ui, Icon::Close, false, tip).clicked() {
                 actions.push(Action::CloseGraph);
             }

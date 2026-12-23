@@ -1,7 +1,7 @@
 //! Back and forward in Notes, as in a web browser.
 //!
-//! The places are the notes home page, a note, a document from another
-//! folder and the graph. Whatever
+//! The places are the notes home page, the page of a notebook or folder, a
+//! note, a document from another folder and the graph. Whatever
 //! changes the place (the sidebar, a link, search, a task, the graph) is
 //! noticed once per frame by [`observe`], so every way of opening a note can
 //! be gone back from without each one saying so. Renames and moves rewrite
@@ -15,8 +15,8 @@ const MAX_PLACES: usize = 100;
 /// Somewhere in Notes.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) enum Place {
-    /// The notes home page (no note open).
-    Home,
+    /// The home page, or (named) the page of a folder: no note open.
+    Home(String),
     Note(String),
     /// A document from outside the Magnetite folder.
     Outside(PathBuf),
@@ -27,7 +27,7 @@ pub(super) enum Place {
 /// [`Place`] without owning its strings, to compare with every frame.
 #[derive(Clone, Copy, Debug)]
 enum Now<'a> {
-    Home,
+    Home(&'a str),
     Note(&'a str),
     Outside(&'a Path),
     Graph { kind: Kind, focus: Option<&'a str>, notebook: &'a str },
@@ -36,7 +36,7 @@ enum Now<'a> {
 impl Now<'_> {
     fn to_place(self) -> Place {
         match self {
-            Now::Home => Place::Home,
+            Now::Home(folder) => Place::Home(folder.to_owned()),
             Now::Note(rel) => Place::Note(rel.to_owned()),
             Now::Outside(path) => Place::Outside(path.to_owned()),
             Now::Graph { kind, focus, notebook } => {
@@ -49,7 +49,7 @@ impl Now<'_> {
 impl Place {
     fn is(&self, now: Now) -> bool {
         match (self, now) {
-            (Place::Home, Now::Home) => true,
+            (Place::Home(a), Now::Home(b)) => a == b,
             (Place::Note(a), Now::Note(b)) => a == b,
             (Place::Outside(a), Now::Outside(b)) => a == b,
             (Place::Graph { kind, focus, notebook }, Now::Graph { kind: k, focus: f, notebook: n }) => {
@@ -67,8 +67,8 @@ impl Place {
     /// The place after the note or folder `old` became `new`.
     fn follow(&mut self, old: &str, new: &str) {
         match self {
-            Place::Home | Place::Outside(_) => {}
-            Place::Note(rel) => {
+            Place::Outside(_) => {}
+            Place::Home(rel) | Place::Note(rel) => {
                 if let Some(r) = rewrite_rel(old, new, rel) {
                     *rel = r;
                 }
@@ -87,8 +87,8 @@ impl Place {
     /// "Back to …": the place in words.
     fn describe(&self) -> String {
         match self {
-            Place::Home => "all notes".to_owned(),
-            Place::Note(rel) => format!("\u{201c}{}\u{201d}", shorten(display_name(rel), 40)),
+            Place::Home(folder) if folder.is_empty() => "Notes home".to_owned(),
+            Place::Home(rel) | Place::Note(rel) => format!("\u{201c}{}\u{201d}", shorten(display_name(rel), 40)),
             Place::Outside(path) => format!("\u{201c}{}\u{201d}", shorten(&crate::notes::outside::file_name(path), 40)),
             Place::Graph { .. } => "the graph".to_owned(),
         }
@@ -153,7 +153,7 @@ fn now(st: &AppState) -> Now<'_> {
     } else {
         match st.open_note.as_ref() {
             Some(n) => Now::Note(&n.rel),
-            None => Now::Home,
+            None => Now::Home(&st.notes_ui.home.folder),
         }
     }
 }
@@ -171,7 +171,7 @@ pub(super) fn observe(st: &mut AppState) {
 
 fn place_ref(place: &Place) -> Now<'_> {
     match place {
-        Place::Home => Now::Home,
+        Place::Home(folder) => Now::Home(folder),
         Place::Note(rel) => Now::Note(rel),
         Place::Outside(path) => Now::Outside(path),
         Place::Graph { kind, focus, notebook } => Now::Graph { kind: *kind, focus: focus.as_deref(), notebook },
@@ -183,7 +183,8 @@ fn reachable(st: &AppState, place: &Place) -> bool {
     match place {
         Place::Note(rel) => st.notes.entries.iter().any(|e| !e.is_dir && e.rel == *rel),
         Place::Outside(path) => path.is_file(),
-        Place::Home | Place::Graph { .. } => true,
+        Place::Home(folder) => folder.is_empty() || is_dir(&st.notes.entries, folder),
+        Place::Graph { .. } => true,
     }
 }
 
@@ -191,10 +192,8 @@ fn reachable(st: &AppState, place: &Place) -> bool {
 /// couldn't get there (that was reported).
 fn arrive(st: &mut AppState, place: &Place) -> bool {
     match place {
-        Place::Home => {
-            st.open_note = None;
-            st.outside = None;
-            st.notes_ui.graph.shown = false;
+        Place::Home(folder) => {
+            super::home::show(st, folder);
             true
         }
         Place::Outside(path) => super::outside::open_path(st, path) && {
@@ -307,7 +306,7 @@ mod tests {
         assert_eq!(t.next(true).map(Place::describe).as_deref(), Some("the graph"));
 
         t.forward.push(note("C.md"));
-        t.observe(Now::Home);
+        t.observe(Now::Home(""));
         assert!(t.forward.is_empty(), "a new place forgets the way forward");
         assert_eq!(t.next(true), Some(&note("B.md")));
     }

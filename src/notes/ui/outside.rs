@@ -296,25 +296,29 @@ fn set_recent(st: &mut AppState, paths: Vec<PathBuf>) {
     st.notes_ui.opener.recent = Some(paths.into_iter().map(|p| Recent::new(p, home.as_deref())).collect());
 }
 
-/// The home page's list of documents from other folders, with Open file….
+/// Whether the home page has documents from other folders to list.
+pub(super) fn any_recent(st: &AppState) -> bool {
+    st.notes_ui.opener.recent.as_ref().is_some_and(|r| !r.is_empty())
+}
+
+/// The home page's list of documents from other folders.
 pub(super) fn recent_section(ui: &mut egui::Ui, st: &AppState, pal: &Palette, actions: &mut Vec<Action>) {
     let recent = st.notes_ui.opener.recent.as_deref().unwrap_or_default();
     if recent.is_empty() {
         return;
     }
-    ui.add_space(26.0);
     ui.horizontal(|ui| {
-        super::home_heading(ui, "From other folders");
-        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+        ui.spacing_mut().interact_size.y = 0.0;
+        ui.with_layout(Layout::right_to_left(Align::Min), |ui| {
             let clear = egui::Button::new(RichText::new("Clear").small().color(pal.muted)).frame(false);
             if ui.add(clear).on_hover_text("Forget these documents. The files stay where they are.").clicked() {
                 actions.push(Action::Outside(Cmd::ClearRecent));
             }
+            ui.with_layout(Layout::top_down(Align::Min), |ui| super::home::caption(ui, "From other folders", pal));
         });
     });
-    let open = st.outside.as_ref().map(|d| d.path.as_path());
     for r in recent {
-        let resp = recent_row(ui, r, open == Some(r.path.as_path()), pal);
+        let resp = recent_row(ui, r, pal);
         if resp.clicked() {
             actions.push(Action::Outside(Cmd::Open(r.path.clone())));
         }
@@ -327,19 +331,13 @@ pub(super) fn recent_section(ui: &mut egui::Ui, st: &AppState, pal: &Palette, ac
     }
 }
 
-fn recent_row(ui: &mut egui::Ui, r: &Recent, open: bool, pal: &Palette) -> egui::Response {
+fn recent_row(ui: &mut egui::Ui, r: &Recent, pal: &Palette) -> egui::Response {
     let (rect, resp) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 38.0), Sense::click());
     if ui.is_rect_visible(rect) {
-        let vis = ui.visuals();
+        super::home::paint_hover(ui, rect, &resp, pal);
         let painter = ui.painter();
-        if open {
-            painter.rect_filled(rect, 6.0, theme::selected_fill(vis));
-        } else if resp.hovered() {
-            painter.rect_filled(rect, 6.0, pal.card_hover);
-        }
-        let x = rect.left() + 4.0;
-        let max_w = rect.right() - x - 4.0;
-        paint_truncated(painter, egui::pos2(x, rect.top() + 13.0), &r.name, FontId::proportional(14.0), vis.text_color(), max_w);
+        let (x, max_w) = (rect.left(), rect.width());
+        paint_truncated(painter, egui::pos2(x, rect.top() + 13.0), &r.name, FontId::proportional(14.0), ui.visuals().text_color(), max_w);
         paint_truncated(painter, egui::pos2(x, rect.top() + 28.0), &r.folder, FontId::proportional(11.5), pal.muted, max_w);
     }
     resp.on_hover_text(file::shown(&r.path))
@@ -519,7 +517,7 @@ fn location(ui: &mut egui::Ui, st: &AppState, pal: &Palette, actions: &mut Vec<A
             actions.push(Action::Outside(Cmd::Reveal));
         }
     }
-    if ui.available_width() >= 40.0 && icons::button(ui, Icon::Home, false, "Close and return to all notes").clicked() {
+    if ui.available_width() >= 40.0 && icons::button(ui, Icon::Home, false, "Close and go to Notes home").clicked() {
         actions.push(Action::Outside(Cmd::Close));
     }
     if ui.available_width() >= 64.0 && trail::any(st) {
@@ -560,7 +558,7 @@ fn more_menu(ui: &mut egui::Ui, doc: &OutsideDoc, source: Option<bool>, print_ke
         actions.push(Action::Outside(Cmd::OpenExternally));
     }
     ui.separator();
-    if ui.button("Close").on_hover_text("Saves it and returns to all notes").clicked() {
+    if ui.button("Close").on_hover_text("Saves it and goes to Notes home").clicked() {
         actions.push(Action::Outside(Cmd::Close));
     }
 }
@@ -676,7 +674,7 @@ pub(super) fn apply(ui: &egui::Ui, st: &mut AppState, cmd: Cmd) {
             }
         }
         // Closed once the page is drawn, after what was typed just before.
-        Cmd::Close => st.notes_ui.request_home = true,
+        Cmd::Close => st.notes_ui.request_home = Some(String::new()),
         Cmd::CloseWithoutSaving => {
             if let Some(doc) = st.outside.as_mut() {
                 doc.set_aside();
