@@ -19,7 +19,7 @@ use eframe::egui::{vec2, Pos2, Rect, Vec2};
 
 use super::format;
 use super::store::{display_name as nfc, parent_rel};
-use super::ui::notebook_of;
+use super::ui::is_within;
 
 /// Which notes the graph shows.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
@@ -27,7 +27,7 @@ pub(crate) enum Kind {
     /// One note and the notes within a few links of it.
     #[default]
     Nearby,
-    /// Every note of one notebook.
+    /// Every note in one notebook or folder.
     Notebook,
     /// Every note.
     All,
@@ -44,8 +44,8 @@ pub(crate) struct Filter {
     pub focus: Option<String>,
     /// 1 to [`MAX_DEPTH`]: how many links away "Nearby" reaches.
     pub depth: u8,
-    /// The notebook (top-level folder) "Notebook" shows; "" holds the
-    /// notes outside any notebook.
+    /// The notebook or folder "Notebook" shows, with everything in it; ""
+    /// holds the notes outside any notebook.
     pub notebook: String,
     /// Keep notes that link to nothing shown and nothing links to.
     pub unlinked: bool,
@@ -65,6 +65,8 @@ pub(crate) struct Doc<'a> {
     pub rel: &'a str,
     /// A Markdown note (other documents can be linked to but hold no links).
     pub note: bool,
+    /// It is in a notebook, not only in folders or at the top level.
+    pub in_notebook: bool,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -162,7 +164,8 @@ impl Graph {
             }
             Kind::Notebook => {
                 for (i, d) in docs.iter().enumerate() {
-                    shown[i] = allowed[i] && notebook_of(d.rel) == filter.notebook;
+                    let here = if filter.notebook.is_empty() { !d.in_notebook } else { is_within(d.rel, &filter.notebook) };
+                    shown[i] = allowed[i] && here;
                 }
             }
             Kind::All => shown.copy_from_slice(&allowed),
@@ -599,7 +602,7 @@ mod tests {
     use super::*;
 
     fn docs<'a>(rels: &[&'a str]) -> Vec<Doc<'a>> {
-        rels.iter().map(|rel| Doc { rel, note: rel.ends_with(".md") }).collect()
+        rels.iter().map(|rel| Doc { rel, note: rel.ends_with(".md"), in_notebook: rel.contains('/') }).collect()
     }
 
     fn rels(g: &Graph) -> Vec<&str> {
@@ -677,6 +680,11 @@ mod tests {
 
         let top = Filter { kind: Kind::Notebook, notebook: String::new(), ..Filter::default() };
         assert_eq!(rels(&Graph::build(d.iter().copied(), l.iter().copied(), &top)), ["Inbox.md"]);
+        // A folder shows the notebooks in it, and a loose note in it is outside notebooks.
+        let d = docs(&["Folder/CS/Lab.md", "Folder/CS/Unit/Sets.md", "Inbox.md"]);
+        let d: Vec<Doc> = d.into_iter().chain([Doc { rel: "Folder/Plan.md", note: true, in_notebook: false }]).map(|x| Doc { in_notebook: x.rel.contains("/CS/"), ..x }).collect();
+        let of = |nb: &str| Graph::build(d.iter().copied(), [], &Filter { notebook: nb.into(), ..top.clone() }).nodes.len();
+        assert_eq!((of("Folder"), of("Folder/CS"), of("Folder/CS/Unit"), of("")), (3, 2, 1, 2));
     }
 
     #[test]
@@ -791,7 +799,7 @@ mod tests {
     fn many_notes_and_notes_at_one_spot_settle_without_trouble() {
         // Notes all starting at the same point must part, not loop forever.
         let names: Vec<String> = (0..60).map(|i| format!("N/{i}.md")).collect();
-        let d: Vec<Doc> = names.iter().map(|r| Doc { rel: r, note: true }).collect();
+        let d: Vec<Doc> = names.iter().map(|r| Doc { rel: r, note: true, in_notebook: r.contains('/') }).collect();
         let l: Vec<(&str, &str)> = (1..60).map(|i| (names[i].as_str(), names[(i * 7) % i].as_str())).collect();
         let g = Graph::build(d.iter().copied(), l.iter().copied(), &Filter { kind: Kind::All, ..Filter::default() });
         let known: HashMap<String, Pos2> = names.iter().map(|n| (n.clone(), Pos2::new(5.0, 5.0))).collect();
@@ -802,7 +810,7 @@ mod tests {
 
         // A larger notebook: a few thousand notes in clusters.
         let names: Vec<String> = (0..2000).map(|i| format!("Big/{i}.md")).collect();
-        let d: Vec<Doc> = names.iter().map(|r| Doc { rel: r, note: true }).collect();
+        let d: Vec<Doc> = names.iter().map(|r| Doc { rel: r, note: true, in_notebook: r.contains('/') }).collect();
         let l: Vec<(&str, &str)> = (1..2000).map(|i| (names[i].as_str(), names[i - 1 - (i % 9).min(i - 1)].as_str())).collect();
         let g = Graph::build(d.iter().copied(), l.iter().copied(), &Filter { kind: Kind::All, ..Filter::default() });
         let mut layout = Layout::new(&g, &HashMap::new());

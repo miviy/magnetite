@@ -3591,11 +3591,11 @@ mod entry_tests {
         w.key(Key::N, Modifiers::COMMAND | Modifiers::SHIFT);
         w.frame(vec![]);
         assert!(w.app.st.outside.is_some() && w.app.st.open_note.is_none());
-        assert!(!root.join("Notes database/Notes").exists());
+        assert!(!root.join("Notes database/Untitled.md").exists());
         w.click_text("Keep both");
         assert_eq!(w.app.st.outside.as_ref().unwrap().note.text, "Theirs.\n");
         assert_eq!(std::fs::read_to_string(&report).unwrap(), "Theirs.\n");
-        let mine = root.join("Notes database/Notes/Report (my version).md");
+        let mine = root.join("Notes database/Report (my version).md");
         assert_eq!(std::fs::read_to_string(mine).unwrap(), format!("{text} Mine."));
         assert_eq!(names_in(&elsewhere), ["Other.txt", "Report.md"]);
         assert!(w.app.st.save_all());
@@ -3605,8 +3605,8 @@ mod entry_tests {
         w.frame(vec![Event::Text("Plan".into())]);
         w.key(Key::S, Modifiers::COMMAND);
         assert!(w.app.st.outside.is_none());
-        assert_eq!(w.app.st.open_note.as_ref().unwrap().rel, "Notes/Plan.md");
-        assert!(root.join("Notes database/Notes/Plan.md").is_file());
+        assert_eq!(w.app.st.open_note.as_ref().unwrap().rel, "Plan.md");
+        assert!(root.join("Notes database/Plan.md").is_file());
         assert_eq!(names_in(&elsewhere), ["Other.txt", "Report.md"]);
 
         // Back to the document, which the recent list also remembers.
@@ -3799,12 +3799,12 @@ mod entry_tests {
         w.key(Key::S, Modifiers::COMMAND);
         let note = w.app.st.open_note.as_ref().unwrap();
         assert_eq!(note.text, "Cell division\nMitosis");
-        assert_eq!(note.rel, "Notes/Cell division.md");
+        assert_eq!(note.rel, "Cell division.md");
         w.frame(vec![]);
         w.frame(vec![Event::Text(" review".into())]);
         w.key(Key::S, Modifiers::COMMAND);
         assert_eq!(
-            std::fs::read_to_string(root.join("Notes database/Notes/Cell division.md")).unwrap(),
+            std::fs::read_to_string(root.join("Notes database/Cell division.md")).unwrap(),
             "Cell division\nMitosis review"
         );
         std::fs::remove_dir_all(root).unwrap();
@@ -4095,7 +4095,7 @@ mod entry_tests {
         }
         assert_eq!(w.app.st.section, Section::Notes);
         assert!(!visible(&w, "Tasks"), "no section switch with one section");
-        assert!(visible(&w, "Notebooks") || visible(&w, "No notebooks yet") || visible(&w, "Trash"));
+        assert!(visible(&w, "Notebooks") || visible(&w, "No notes yet") || visible(&w, "Trash"));
 
         // Task shortcuts do nothing, and reminders wait.
         w.key(Key::N, Modifiers::COMMAND);

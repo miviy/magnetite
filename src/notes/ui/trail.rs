@@ -77,9 +77,8 @@ impl Place {
                 if let Some(r) = focus.as_deref().and_then(|f| rewrite_rel(old, new, f)) {
                     *focus = Some(r);
                 }
-                if *notebook == old {
-                    // Renamed, or moved into another notebook.
-                    notebook_of_folder(new).clone_into(notebook);
+                if let Some(r) = rewrite_rel(old, new, notebook) {
+                    *notebook = r;
                 }
             }
         }
@@ -325,11 +324,11 @@ mod tests {
         let mut nb = Place::Graph { kind: Kind::Notebook, focus: None, notebook: "Bio".into() };
         nb.follow("Bio", "Biology");
         assert_eq!(nb, Place::Graph { kind: Kind::Notebook, focus: None, notebook: "Biology".into() });
-        // Moved into another notebook, it is part of that one.
+        // Moved into another notebook, it is still a notebook of its own.
         nb.follow("Biology", "Archive/Biology");
-        assert_eq!(nb, Place::Graph { kind: Kind::Notebook, focus: None, notebook: "Archive".into() });
+        assert_eq!(nb, Place::Graph { kind: Kind::Notebook, focus: None, notebook: "Archive/Biology".into() });
         nb.follow("Bio", "Elsewhere");
-        assert_eq!(nb, Place::Graph { kind: Kind::Notebook, focus: None, notebook: "Archive".into() }, "another notebook");
+        assert_eq!(nb, Place::Graph { kind: Kind::Notebook, focus: None, notebook: "Archive/Biology".into() }, "another notebook");
     }
 
     #[test]

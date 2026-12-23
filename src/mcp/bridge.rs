@@ -599,9 +599,15 @@ fn manage_on_files(storage: Storage, settings: Settings, args: &Value) -> Outcom
             said.push(format!("The notes moved, but Magnetite couldn't save its records of them ({e}): tasks linked to them may lead to their old paths."));
         }
     }
-    // So did their places in the sidebar.
+    // The daily notes notebook is a setting.
+    if st.settings_dirty {
+        if let Err(e) = st.storage.save_settings(&st.settings) {
+            said.push(format!("The notes moved, but Magnetite couldn't save where the daily notes notebook is now ({e})."));
+        }
+    }
+    // So are their places in the sidebar kept, and which are notebooks.
     if let Err(e) = st.storage.save_note_order(&mut st.notes.order) {
-        said.push(format!("The notes moved, but Magnetite couldn't save their order in the sidebar ({e})."));
+        said.push(format!("The notes moved, but Magnetite couldn't save their places in the sidebar ({e})."));
     }
     let text = match outcome.as_mut() {
         Ok(text) | Err(text) => text,
@@ -1239,6 +1245,21 @@ mod tests {
         save_settings(&root, access::recommended());
         assert!(run(&root, "notes", &json!({"action": "move", "path": "Index", "to": "Moved"})).unwrap_err().contains("renaming and moving notes"));
         assert!(root.join("Notes database/Index.md").is_file());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn with_the_window_closed_a_moved_notebook_stays_one_and_keeps_the_daily_notes() {
+        let root = tmpdir("files-notebooks");
+        save_settings(&root, crate::model::McpSettings { notes_move: true, ..access::recommended() });
+        run(&root, "notes", &json!({"action": "create", "path": "School/Plan", "text": "Plan\n"})).unwrap();
+        run(&root, "notes", &json!({"action": "create", "path": "Daily/2026-01-05", "text": "Log\n"})).unwrap();
+        run(&root, "notes", &json!({"action": "move", "path": "Daily/", "to": "School/"})).unwrap();
+        assert!(root.join("Notes database/School/Daily/2026-01-05.md").is_file());
+        let st = AppState::new(Storage::new(root.clone()));
+        assert_eq!(st.notes.notebooks().map(|e| e.rel.as_str()).collect::<Vec<_>>(), ["School", "School/Daily"]);
+        assert_eq!(st.settings.daily_notebook(), "School/Daily");
+        assert!(st.settings.mcp.notes_move, "the other settings stay");
         fs::remove_dir_all(root).unwrap();
     }
 

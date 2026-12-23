@@ -435,10 +435,7 @@ pub(super) fn create_linked(st: &mut AppState, dest: &str) {
     }
     let (folder, name) = new_note_target(&target, &st.notes.entries, &cur_rel);
     let Some(name) = name else { return };
-    let folder = match folder.or_else(|| target_folder(st)) {
-        Some(f) => f,
-        None => return,
-    };
+    let folder = folder.unwrap_or_else(|| target_folder(st));
     let ext = new_link_ext(st, &target);
     links_before(st);
     match st.notes.create_file(&folder, &name, &ext, "") {
@@ -966,7 +963,7 @@ mod tests {
         // Links ending in `/` are rewritten too, and keep their slash.
         assert_eq!(st.notes.read("Class/Index.md").unwrap(), "See [[/Topics]], [[/Topics/]] and [all](../Topics/).");
 
-        st.notes_ui.new_folder = Some(NewFolder { parent: "Lab".into(), buf: "Topics".into(), focus: false });
+        st.notes_ui.new_folder = Some(NewFolder { parent: "Lab".into(), kind: FolderKind::Folder, buf: "Topics".into(), focus: false });
         commit_new_folder(&mut st);
         assert!(st.notes.exists("Lab/Topics"));
         assert_eq!(st.notes.read("Lab/Index.md").unwrap(), "See [[/Topics]].");

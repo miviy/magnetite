@@ -5,14 +5,19 @@
 //!
 //! ```text
 //! notes/
-//!   CS 101/                  <- notebook (e.g. a class)
-//!     Lectures/              <- optional section (any depth up to MAX_DEPTH)
-//!       2026-11-20 Recursion.md
-//!       fib.py
-//!     Syllabus.md
-//!     Reading list.txt
+//!   Shopping.md              <- a note outside notebooks
+//!   School/                  <- folder of notebooks
+//!     CS 101/                <- notebook (e.g. a class)
+//!       Lectures/            <- folder in it (any depth up to MAX_DEPTH)
+//!         2026-11-20 Recursion.md
+//!         fib.py
+//!       Syllabus.md
+//!       Reading list.txt
 //!   .trash/                  <- deleted notes, restorable
 //! ```
+//!
+//! Notebooks and folders are the same on disk and nest freely; which one a
+//! folder is shown as is kept in [`NoteOrder`](super::order::NoteOrder).
 //!
 //! Only names and metadata are kept in memory; a note's text is loaded when
 //! it is opened and dropped when another note is opened. A document keeps
@@ -28,12 +33,19 @@ use chrono::{DateTime, Datelike, Local};
 
 use super::format::{self, split_ext, Format};
 use super::images::links::assets_owner;
+use super::order::FolderKind;
 use crate::storage::{atomic_create, ensure_dir, recovery, rename_no_replace};
 #[cfg(test)]
 use crate::storage::atomic_write;
 
 pub const TRASH_DIR: &str = ".trash";
-pub const MAX_DEPTH: usize = 6;
+pub const MAX_DEPTH: usize = 10;
+/// Longest path in bytes the system opens a file by. Moving a folder never
+/// makes the paths in it longer: they would exist and not open.
+const MAX_PATH: usize = if cfg!(target_os = "macos") { 1024 } else if cfg!(windows) { 32_000 } else { 4096 };
+/// Left below [`MAX_PATH`] for what is kept beside a note (its versions, its
+/// image folder, a file being written).
+const PATH_ROOM: usize = 200;
 /// Documents larger than this open elsewhere: laying out so much text would
 /// make typing slow and take a lot of memory. Search skips them too.
 pub const MAX_EDIT_BYTES: u64 = 2 * 1024 * 1024;
@@ -97,8 +109,11 @@ pub struct NoteEntry {
     /// Display name (file name without its extension for notes, folder name for directories).
     pub name: String,
     pub is_dir: bool,
-    /// 0 = notebook (top-level folder) or top-level note.
+    /// 0 = at the top level.
     pub depth: usize,
+    /// Bytes of `rel` that are the path of the notebook it is in, the
+    /// nearest one; all of them for a notebook, 0 outside notebooks.
+    pub notebook_len: usize,
     pub modified: Option<SystemTime>,
     /// `None` for folders.
     pub format: Option<Format>,
@@ -107,6 +122,17 @@ pub struct NoteEntry {
 }
 
 impl NoteEntry {
+    /// A notebook, not a plain folder (or a document).
+    pub fn is_notebook(&self) -> bool {
+        self.is_dir && self.notebook_len == self.rel.len()
+    }
+
+    /// The path of the nearest notebook it is in (its own, for a notebook),
+    /// "" outside notebooks.
+    pub fn notebook(&self) -> &str {
+        &self.rel[..self.notebook_len]
+    }
+
     /// The extension shown after the name: every document's but a Markdown note's.
     pub fn shown_ext(&self) -> Option<&str> {
         self.format.filter(|f| *f != Format::Markdown).and_then(|_| format::ext_of(&self.rel))
@@ -121,6 +147,24 @@ impl NoteEntry {
     }
 }
 
+#[cfg(test)]
+impl NoteEntry {
+    /// The entry of a path in a tree where the user chose no kinds.
+    pub fn test(rel: &str, is_dir: bool) -> Self {
+        let file = rel.rsplit('/').next().unwrap_or(rel);
+        let in_notebook = is_dir || rel.contains('/');
+        Self {
+            rel: rel.into(),
+            name: display_name(if is_dir { file } else { format::stem(file) }).into_owned(),
+            is_dir,
+            depth: rel.matches('/').count(),
+            notebook_len: if in_notebook { rel.find('/').unwrap_or(rel.len()) } else { 0 },
+            modified: None,
+            format: if is_dir { None } else { Format::of(rel) },
+            len: 0,
+        }
+    }
+}
 
 /// The note and folder a person was asked about moving, so the move they
 /// agree to never takes an item put in their place meanwhile.
@@ -304,14 +348,14 @@ impl NoteStore {
     pub fn scan(&mut self) {
         let mut out = Vec::new();
         let _ = ensure_dir(&self.root);
-        scan_dir(&self.root, "", 0, &self.image_folder, &self.order, &mut out);
+        scan_dir(&self.root, "", 0, 0, &Look { image_folder: &self.image_folder, order: &self.order }, &mut out);
         self.entries = out;
         self.last_scan = Some(Instant::now());
     }
 
-    /// Top-level folders (notebooks).
+    /// The notebooks, wherever they are, in tree order.
     pub fn notebooks(&self) -> impl Iterator<Item = &NoteEntry> {
-        self.entries.iter().filter(|e| e.is_dir && e.depth == 0)
+        self.entries.iter().filter(|e| e.is_notebook())
     }
 
     pub fn notes(&self) -> impl Iterator<Item = &NoteEntry> {
@@ -322,15 +366,70 @@ impl NoteStore {
         self.abs(rel).map(|p| p.exists()).unwrap_or(false)
     }
 
-    /// Create a folder (notebook when `parent` is empty). Returns its rel path.
+    /// Create a folder: a notebook unless it is inside one. Returns its rel path.
     pub fn create_dir(&mut self, parent: &str, name: &str) -> io::Result<String> {
+        self.create_folder(parent, name, None)
+    }
+
+    /// Create a notebook or a plain folder, as the user chose (`None`: a
+    /// notebook unless it is inside one). Returns its rel path.
+    pub fn create_folder(&mut self, parent: &str, name: &str, kind: Option<FolderKind>) -> io::Result<String> {
         let name = sanitize_component(name).ok_or_else(|| io::Error::other("Please enter a name"))?;
         self.check_folder_name(parent, &name)?;
-        self.create_unique(parent, &name, None, |path| {
+        if parent_depth(parent) >= MAX_DEPTH {
+            return Err(io::Error::other("Folders are nested too deeply"));
+        }
+        let rel = self.place_unique(parent, &name, None, |path| {
             fs::create_dir(path)?;
             crate::storage::confirm(path);
             Ok(())
-        })
+        })?;
+        self.order.clear_kinds(&rel);
+        if let Some(kind) = kind {
+            self.order.set_kind(&rel, kind);
+        }
+        self.scan();
+        Ok(rel)
+    }
+
+    /// Show the folder at `rel` as `kind`. Folders in it that the user chose
+    /// nothing for are then notebooks outside one, and folders inside.
+    pub fn set_kind(&mut self, rel: &str, kind: FolderKind) {
+        self.order.set_kind(rel, kind);
+        self.scan();
+    }
+
+    /// The folder at `rel`, and those in it, with their kinds: moving them
+    /// into or out of a notebook never changes what they are.
+    fn kinds_in(&self, rel: &str) -> Vec<(String, FolderKind)> {
+        let kind = |e: &NoteEntry| if e.is_notebook() { FolderKind::Notebook } else { FolderKind::Folder };
+        let inside = |e: &&NoteEntry| e.is_dir && e.rel.strip_prefix(rel).is_some_and(|rest| rest.is_empty() || rest.starts_with('/'));
+        self.entries.iter().filter(inside).map(|e| (e.rel[rel.len()..].to_owned(), kind(e))).collect()
+    }
+
+    /// After those folders moved to `new_rel`: save the kinds that being
+    /// there would change. A folder is listed before the ones in it.
+    fn keep_kinds(&mut self, new_rel: &str, kinds: &[(String, FolderKind)]) {
+        for (rest, kind) in kinds {
+            let rel = format!("{new_rel}{rest}");
+            if self.order.kind(&rel) != *kind {
+                self.order.set_kind(&rel, *kind);
+            }
+        }
+    }
+
+    /// Refuse to give the folder at `rel` a path that would make those of
+    /// the notes in it too long for the system to open.
+    fn check_length(&self, rel: &str, new_rel: &str) -> io::Result<()> {
+        if new_rel.len() <= rel.len() {
+            return Ok(());
+        }
+        let inside = |e: &&NoteEntry| e.rel.strip_prefix(rel).is_some_and(|rest| rest.starts_with('/'));
+        let longest = self.entries.iter().filter(inside).map(|e| e.rel.len()).max().unwrap_or(rel.len());
+        if self.root.as_os_str().len() + 1 + longest + (new_rel.len() - rel.len()) + PATH_ROOM > MAX_PATH {
+            return Err(io::Error::other("The names of the folders on the way there are too long together. Shorten some first"));
+        }
+        Ok(())
     }
 
     /// Create a document with initial content. Returns its rel path. The
@@ -619,6 +718,9 @@ impl NoteStore {
         let is_dir = src.is_dir();
         let parent = parent_rel(rel);
         let dst = self.abs(new_rel)?;
+        if is_dir {
+            self.check_length(rel, new_rel)?;
+        }
         let taken = || io::Error::new(io::ErrorKind::AlreadyExists, "An item with that name already exists");
         if super::equivalent_name(new_rel, rel) {
             // Allow case-only renames on case-insensitive filesystems, where the
@@ -768,7 +870,9 @@ impl NoteStore {
             // Beside a note it is named for, it would be taken for that
             // note's image folder.
             self.check_folder_name(dest_dir, file)?;
+            self.check_length(rel, &new_rel)?;
         }
+        let kinds = if is_dir { self.kinds_in(rel) } else { Vec::new() };
         let may_move = |store: &Self, at: &str| {
             chosen.is_none_or(|c| store.identity_of(at) == Some(c.file) && store.folder_identity(dest_dir) == Some(c.folder))
         };
@@ -797,6 +901,7 @@ impl NoteStore {
         }
         // Out of its old folder's order; a folder's own orders go with it.
         self.order.follow(rel, &new_rel);
+        self.keep_kinds(&new_rel, &kinds);
         self.scan();
         Ok(new_rel)
     }
@@ -839,6 +944,8 @@ impl NoteStore {
                         self.follow_history(rel, &trashed);
                         // Its links keep the paths they had; restoring puts it back there.
                         self.follow_images(rel, &trashed, None);
+                    } else {
+                        self.order.move_kinds(rel, &trashed);
                     }
                     self.scan();
                     return Ok(trashed);
@@ -981,6 +1088,7 @@ impl NoteStore {
         let rel = self.place_unique(parent, stem, ext, |path| rename_no_replace(&src, path))?;
         let _ = fs::remove_file(origin_file);
         if is_dir {
+            self.order.move_kinds(&format!("{TRASH_DIR}/{trash_name}"), &rel);
             // Its notes' links were written for where it was; a folder back
             // under another name takes them along, as a rename does.
             if rel != origin {
@@ -1242,7 +1350,17 @@ impl Child {
     }
 }
 
-fn scan_dir(dir: &Path, rel_prefix: &str, depth: usize, image_folder: &str, order: &super::order::NoteOrder, out: &mut Vec<NoteEntry>) {
+/// What decides how the tree lists the files: the shared image folder, and
+/// the order and kinds the user chose.
+struct Look<'a> {
+    image_folder: &'a str,
+    order: &'a super::order::NoteOrder,
+}
+
+/// `notebook`: bytes of `rel_prefix` that are the path of the notebook the
+/// folder is in (or is), 0 outside notebooks.
+fn scan_dir(dir: &Path, rel_prefix: &str, depth: usize, notebook: usize, look: &Look, out: &mut Vec<NoteEntry>) {
+    let order = look.order;
     if depth > MAX_DEPTH {
         return;
     }
@@ -1277,7 +1395,7 @@ fn scan_dir(dir: &Path, rel_prefix: &str, depth: usize, image_folder: &str, orde
         let hidden = if is_assets_of(name, &stems) {
             files_only(&dir.join(name)).is_some()
         } else {
-            rel == image_folder && pictures_only(&dir.join(name))
+            rel == look.image_folder && pictures_only(&dir.join(name))
         };
         if !hidden {
             children.push(Child::Dir(name.clone(), *mtime));
@@ -1293,21 +1411,25 @@ fn scan_dir(dir: &Path, rel_prefix: &str, depth: usize, image_folder: &str, orde
         match child {
             Child::Dir(name, mtime) => {
                 let rel = if rel_prefix.is_empty() { name.clone() } else { format!("{rel_prefix}/{name}") };
+                // As the user chose, else a notebook unless inside one (`NoteOrder::kind`).
+                let is_notebook = order.saved_kind(&rel).map_or(notebook == 0, |k| k == FolderKind::Notebook);
+                let notebook = if is_notebook { rel.len() } else { notebook };
                 out.push(NoteEntry {
                     rel: rel.clone(),
                     name: display_name(&name).into_owned(),
                     is_dir: true,
                     depth,
+                    notebook_len: notebook,
                     modified: mtime,
                     format: None,
                     len: 0,
                 });
-                scan_dir(&dir.join(&name), &rel, depth + 1, image_folder, order, out);
+                scan_dir(&dir.join(&name), &rel, depth + 1, notebook, look, out);
             }
             Child::Doc(name, mtime, format, len) => {
                 let rel = if rel_prefix.is_empty() { name.clone() } else { format!("{rel_prefix}/{name}") };
                 let stem = display_name(format::stem(&name)).into_owned();
-                out.push(NoteEntry { rel, name: stem, is_dir: false, depth, modified: mtime, format: Some(format), len });
+                out.push(NoteEntry { rel, name: stem, is_dir: false, depth, notebook_len: notebook, modified: mtime, format: Some(format), len });
             }
         }
     }

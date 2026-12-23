@@ -1,7 +1,7 @@
 //! Notes sidebar tree and note page.
 //!
-//! * [`sidebar`]: filter box, the "new" menu, the notebook / section / note
-//!   tree (virtualised rows, inline rename, context menus, drag & drop moves)
+//! * [`sidebar`]: filter box, the "new" menu, the tree of notebooks,
+//!   folders and notes (virtualised rows, inline rename, context menus, drag & drop moves)
 //!   and the trash.
 //! * [`central`]: the notes home page when no note is open, otherwise the note
 //!   page: a bar with the formatting controls, the note's location and name
@@ -54,6 +54,7 @@ use crate::notes::links::{
 };
 #[cfg(test)]
 use crate::notes::links::{percent_decode, slug};
+use crate::notes::order::FolderKind;
 use crate::notes::store::{parent_rel, sanitize_component, Chosen, NoteEntry, OpenNote, MAX_DEPTH};
 use crate::state::{AppState, Confirm, ConfirmAction};
 
@@ -89,7 +90,6 @@ const SHARED_BAR_MIN: f32 = 650.0;
 /// Room the formatting controls leave for the view controls and the note's name.
 const BAR_RIGHT_RESERVE: f32 = 280.0;
 const UNTITLED: &str = "Untitled";
-const DEFAULT_NOTEBOOK: &str = "Notes";
 /// Longest name a file may get (matches `store::sanitize_component`).
 const NAME_LIMIT: usize = 120;
 /// Notes named after their first line use at most this many characters of it.
@@ -176,10 +176,11 @@ struct Rename {
     focus: bool,
 }
 
-/// Inline "new notebook / section" name prompt.
+/// Inline "new notebook" / "new folder" name prompt.
 struct NewFolder {
-    /// Parent folder ("" = top level, i.e. a new notebook).
+    /// Parent folder ("" = top level).
     parent: String,
+    kind: FolderKind,
     buf: String,
     focus: bool,
 }
@@ -207,7 +208,7 @@ struct HomeCache {
     recent: Vec<usize>,
     /// The first words of each recent note, read once per scan.
     snippets: Vec<String>,
-    /// Notebooks (top-level folders) and how many notes each holds.
+    /// Notebooks that aren't in another one, and how many notes each holds.
     notebooks: Vec<(String, usize)>,
     /// How many notes there are in all.
     notes: usize,
@@ -246,7 +247,8 @@ pub struct NotesUi {
     leave_queued: Option<usize>,
     /// Expanded folders (rel paths).
     expanded: HashSet<String>,
-    /// Folder new notes go into (last opened note's folder or clicked folder).
+    /// Folder new notes go into (last opened note's folder or clicked
+    /// folder), "" being the top level.
     current_folder: Option<String>,
     rename: Option<Rename>,
     new_folder: Option<NewFolder>,
@@ -418,8 +420,12 @@ enum Action {
     StartRename(String, String),
     CommitRename,
     CancelRename,
-    PromptNotebook,
-    PromptSection(Option<String>),
+    /// Ask the name of a new notebook or folder in this folder.
+    PromptFolder(String, FolderKind),
+    /// Show this folder as a notebook, or as a plain folder.
+    SetKind(String, FolderKind),
+    /// New notes go to the top level.
+    SelectTopLevel,
     CommitNewFolder,
     CancelNewFolder,
     /// In a folder (or the current one), in the default format.
@@ -960,7 +966,7 @@ fn rescan(st: &mut AppState, refresh_trash: bool) {
     if nui.new_folder.as_ref().is_some_and(|f| !f.parent.is_empty() && !is_dir(entries, &f.parent)) {
         nui.new_folder = None;
     }
-    if nui.current_folder.as_deref().is_some_and(|f| !is_dir(entries, f)) {
+    if nui.current_folder.as_deref().is_some_and(|f| !f.is_empty() && !is_dir(entries, f)) {
         nui.current_folder = None;
     }
     check_external_change(st);
@@ -1029,10 +1035,7 @@ fn sync_open_note(st: &mut AppState) {
                 nui.expanded.insert(a.to_string());
             }
         }
-        let parent = parent_rel(&note.rel);
-        if !parent.is_empty() {
-            nui.current_folder = Some(parent.to_string());
-        }
+        nui.current_folder = Some(parent_rel(&note.rel).to_owned());
         nui.scroll_to = Some(note.rel.clone());
         nui.revealed_for = Some(note.rel.clone());
     }
@@ -1055,6 +1058,7 @@ fn sidebar_header(ui: &mut egui::Ui, st: &mut AppState, actions: &mut Vec<Action
     let new_note_keys = st.keymap.hint(Shortcut::NewNote);
     let open_file_keys = st.keymap.hint(Shortcut::OpenFile);
     let default = st.settings.note_kind().note_format();
+    let target = target_folder(st);
     ui.horizontal(|ui| {
         let menu_w = 28.0;
         let w = (ui.available_width() - menu_w - ui.spacing().item_spacing.x).max(40.0);
@@ -1072,17 +1076,22 @@ fn sidebar_header(ui: &mut egui::Ui, st: &mut AppState, actions: &mut Vec<Action
             }
         }
         r.on_hover_text("Show only notes whose name contains this text (Enter opens the first match, Esc clears)");
-        let plus = icons::button(ui, Icon::Plus, false, "New note or document, notebook, section, daily note or template");
-        egui::Popup::menu(&plus).show(|ui| new_menu(ui, [&new_note_keys, &open_file_keys], default, &st.settings.daily_notebook(), actions));
+        let plus = icons::button(ui, Icon::Plus, false, "New note or document, notebook, folder, daily note or template");
+        egui::Popup::menu(&plus).show(|ui| new_menu(ui, [&new_note_keys, &open_file_keys], default, &target, &st.settings.daily_notebook(), actions));
     });
 }
 
 const NEW_FILE_TIP: &str = "Choose a name and folder outside Magnetite. The extension sets the format, for example .md, .txt or .tex.";
 
-fn new_menu(ui: &mut egui::Ui, [new_note_keys, open_file_keys]: [&str; 2], default: Format, daily: &str, actions: &mut Vec<Action>) {
+fn new_menu(ui: &mut egui::Ui, [new_note_keys, open_file_keys]: [&str; 2], default: Format, target: &str, daily: &str, actions: &mut Vec<Action>) {
     ui.set_min_width(220.0);
-    if ui.add(egui::Button::new("New note").shortcut_text(new_note_keys)).on_hover_text(format!("A new {} note", default.name())).clicked() {
+    let place = if target.is_empty() { "at the top level".to_owned() } else { format!("in \u{201c}{target}\u{201d}") };
+    if ui.add(egui::Button::new("New note").shortcut_text(new_note_keys)).on_hover_text(format!("A new {} note {place}", default.name())).clicked() {
         actions.push(Action::NewNote(None));
+        ui.close();
+    }
+    if !target.is_empty() && ui.button("New note at the top level").on_hover_text("Outside your notebooks").clicked() {
+        actions.push(Action::NewNote(Some(String::new())));
         ui.close();
     }
     ui.menu_button("New document", |ui| {
@@ -1096,13 +1105,11 @@ fn new_menu(ui: &mut egui::Ui, [new_note_keys, open_file_keys]: [&str; 2], defau
             actions.push(Action::NewDocument(None, f));
         }
     });
-    if ui.button("New notebook…").on_hover_text("A top-level folder, e.g. one per class").clicked() {
-        actions.push(Action::PromptNotebook);
-        ui.close();
-    }
-    if ui.button("New section…").on_hover_text("A folder inside the current notebook").clicked() {
-        actions.push(Action::PromptSection(None));
-        ui.close();
+    new_folder_items(ui, "", ["New notebook…", "New folder…"], actions);
+    if !target.is_empty() {
+        ui.menu_button(format!("New in \u{201c}{}\u{201d}", last_component(target)), |ui| {
+            new_folder_items(ui, target, ["Notebook…", "Folder…"], actions);
+        });
     }
     ui.separator();
     if ui.button("Today's daily note").on_hover_text(format!("Opens (or creates) today's note in \u{201c}{daily}\u{201d}")).clicked() {
@@ -1119,6 +1126,23 @@ fn new_menu(ui: &mut egui::Ui, [new_note_keys, open_file_keys]: [&str; 2], defau
     if ui.button("Open notes folder").clicked() {
         actions.push(Action::OpenRoot);
         ui.close();
+    }
+}
+
+/// The menu items that make a notebook and a plain folder in `parent`.
+fn new_folder_items(ui: &mut egui::Ui, parent: &str, labels: [&str; 2], actions: &mut Vec<Action>) {
+    // Items may be created at most MAX_DEPTH - 1 levels deep (store rule).
+    let can_nest = parent.is_empty() || depth_of(parent) + 2 <= MAX_DEPTH;
+    let kinds = [
+        (FolderKind::Notebook, "Holds notes, for example one notebook per class. It can hold folders and other notebooks too."),
+        (FolderKind::Folder, "Groups notebooks or notes, for example School with a notebook per class"),
+    ];
+    for ((kind, tip), label) in kinds.into_iter().zip(labels) {
+        let r = ui.add_enabled(can_nest, egui::Button::new(label)).on_hover_text(tip);
+        if r.on_disabled_hover_text("Folders can't be nested any deeper").clicked() {
+            actions.push(Action::PromptFolder(parent.to_owned(), kind));
+            ui.close();
+        }
     }
 }
 
@@ -1184,7 +1208,7 @@ fn tree_area(ui: &mut egui::Ui, st: &mut AppState, pal: &Palette, actions: &mut 
             ui.add_space(12.0);
             ui.horizontal(|ui| {
                 ui.add_space(crate::widgets::NAV_ICON_X);
-                ui.label(RichText::new("No notebooks yet").small().weak());
+                ui.label(RichText::new("No notes yet").small().weak());
             });
         }
         return;
@@ -1251,6 +1275,23 @@ fn tree_area(ui: &mut egui::Ui, st: &mut AppState, pal: &Palette, actions: &mut 
     });
     nui.tree_scroll = (out.state.offset.y, out.inner_rect.height());
     nui.rows = rows;
+
+    // The space below the items is the top level.
+    let below = Rect::from_min_max(egui::pos2(out.inner_rect.left(), out.inner_rect.top() + content_h - out.state.offset.y), out.inner_rect.max);
+    if below.height() > 0.0 {
+        let r = ui.interact(below, ui.id().with("notes_tree_empty"), Sense::click());
+        if r.clicked() {
+            actions.push(Action::SelectTopLevel);
+        }
+        r.context_menu(|ui| {
+            ui.set_min_width(200.0);
+            if ui.button("New note").clicked() {
+                actions.push(Action::NewNote(Some(String::new())));
+                ui.close();
+            }
+            new_folder_items(ui, "", ["New notebook…", "New folder…"], actions);
+        });
+    }
 }
 
 /// Shared, read-only data for drawing tree rows.
@@ -1272,10 +1313,10 @@ struct RowCtx<'a> {
 }
 
 fn entry_icon(e: &NoteEntry) -> Icon {
-    match (e.is_dir, e.depth == 0) {
-        (true, true) => Icon::Notebook,
+    match (e.is_dir, e.is_notebook()) {
+        (_, true) => Icon::Notebook,
         (true, false) => Icon::Folder,
-        (false, _) => document_icon(e.format),
+        (false, false) => document_icon(e.format),
     }
 }
 
@@ -1307,7 +1348,7 @@ fn paint_label(painter: &egui::Painter, pos: Pos2, name: &str, ext: Option<&str>
 fn tree_row(ui: &mut egui::Ui, e: &NoteEntry, rc: &RowCtx, rename: &mut Option<Rename>, actions: &mut Vec<Action>) {
     let width = ui.available_width();
     let indent_x = 6.0 + e.depth as f32 * INDENT;
-    let is_notebook = e.is_dir && e.depth == 0;
+    let is_notebook = e.is_notebook();
     let expanded = e.is_dir && (rc.filtering || rc.expanded.contains(&e.rel));
 
     // Inline rename: a text field in place of the label.
@@ -1425,7 +1466,7 @@ fn row_tooltip(ui: &mut egui::Ui, e: &NoteEntry, rc: &RowCtx) {
     ui.label(RichText::new(e.label()).strong());
     if e.is_dir {
         let n = rc.entries.iter().filter(|x| !x.is_dir && is_within(&x.rel, &e.rel)).count();
-        ui.label(format!("{n} note{}", if n == 1 { "" } else { "s" }));
+        ui.label(format!("{} \u{b7} {}", if e.is_notebook() { "Notebook" } else { "Folder" }, plural(n, "note")));
     } else {
         let kind = e.format.map_or("", Format::name);
         match e.modified {
@@ -1451,18 +1492,19 @@ fn item_menu(ui: &mut egui::Ui, e: &NoteEntry, rc: &RowCtx, actions: &mut Vec<Ac
                 actions.push(Action::NewDocument(Some(e.rel.clone()), f));
             }
         });
-        // Items may be created at most MAX_DEPTH - 1 levels deep (store rule).
-        let can_nest = depth_of(&e.rel) + 2 <= MAX_DEPTH;
-        let r = ui.add_enabled(can_nest, egui::Button::new("New section here"));
-        if r.on_disabled_hover_text("Folders can't be nested any deeper").clicked() {
-            actions.push(Action::PromptSection(Some(e.rel.clone())));
-            ui.close();
-        }
+        new_folder_items(ui, &e.rel, ["New notebook here", "New folder here"], actions);
         ui.separator();
     }
     if ui.button("Rename").clicked() {
         actions.push(Action::StartRename(e.rel.clone(), e.name.clone()));
         ui.close();
+    }
+    if e.is_dir {
+        let (label, kind) = if e.is_notebook() { ("Turn into a folder", FolderKind::Folder) } else { ("Turn into a notebook", FolderKind::Notebook) };
+        if ui.button(label).on_hover_text("Changes how it is shown and grouped. Its files stay where they are.").clicked() {
+            actions.push(Action::SetKind(e.rel.clone(), kind));
+            ui.close();
+        }
     }
     ui.menu_button("Move to", |ui| move_menu(ui, e, entries, actions));
     let dir = parent_rel(&e.rel);
@@ -1517,8 +1559,7 @@ fn move_menu(ui: &mut egui::Ui, e: &NoteEntry, entries: &[NoteEntry], actions: &
             ui.close();
         }
         for d in entries.iter().filter(|d| d.is_dir) {
-            let label = format!("{}{}", "    ".repeat(d.depth), d.name);
-            if ui.add_enabled(can_move(entries, &e.rel, &d.rel), egui::Button::new(label)).clicked() {
+            if ui.add_enabled(can_move(entries, &e.rel, &d.rel), egui::Button::new(indented(d))).clicked() {
                 actions.push(Action::MoveTo(e.rel.clone(), d.rel.clone()));
                 ui.close();
             }
@@ -1526,20 +1567,25 @@ fn move_menu(ui: &mut egui::Ui, e: &NoteEntry, entries: &[NoteEntry], actions: &
     });
 }
 
+/// A folder's name in a menu that lists the tree.
+fn indented(d: &NoteEntry) -> String {
+    format!("{}{}", "    ".repeat(d.depth), d.name)
+}
+
 fn new_folder_prompt(ui: &mut egui::Ui, st: &mut AppState, pal: &Palette, actions: &mut Vec<Action>) {
     let Some(nf) = st.notes_ui.new_folder.as_mut() else { return };
-    let caption = if nf.parent.is_empty() {
-        "New notebook".to_string()
-    } else {
-        format!("New section in \u{201c}{}\u{201d}", last_component(&nf.parent))
+    let (what, hint) = match nf.kind {
+        FolderKind::Notebook => ("New notebook", "e.g. CS 101"),
+        FolderKind::Folder if nf.parent.is_empty() => ("New folder", "e.g. School"),
+        FolderKind::Folder => ("New folder", "e.g. Lectures"),
     };
+    let caption = if nf.parent.is_empty() { what.to_owned() } else { format!("{what} in \u{201c}{}\u{201d}", last_component(&nf.parent)) };
     ui.label(RichText::new(caption).small().color(pal.muted));
     let id = egui::Id::new(NEW_FOLDER_ID);
     if nf.focus {
         focus_text_edit(ui.ctx(), id, &nf.buf, true);
         nf.focus = false;
     }
-    let hint = if nf.parent.is_empty() { "e.g. CS 101" } else { "e.g. Lectures" };
     let r = ui.add(
         egui::TextEdit::singleline(&mut nf.buf)
             .id(id)
@@ -1679,9 +1725,8 @@ fn drag_ghost(ui: &egui::Ui, st: &AppState, pal: &Palette) {
     let Some(p) = egui::DragAndDrop::payload::<NoteDrag>(ctx) else { return };
     let Some(pos) = ctx.pointer_interact_pos() else { return };
     ctx.set_cursor_icon(egui::CursorIcon::Grabbing);
-    let is_dir = st.notes.entries.iter().any(|e| e.is_dir && e.rel == p.0);
     let text = display_name(&p.0).to_owned();
-    let icon = if is_dir { Icon::Folder } else { document_icon(Format::of(&p.0)) };
+    let icon = st.notes.entries.iter().find(|e| e.rel == p.0).map_or(Icon::Page, entry_icon);
     let painter = ctx.layer_painter(egui::LayerId::new(egui::Order::Tooltip, egui::Id::new("notes_drag_ghost")));
     let color = ui.visuals().text_color();
     let galley = painter.layout_no_wrap(text, FontId::proportional(13.0), color);
@@ -1726,17 +1771,21 @@ fn home_page(ui: &mut egui::Ui, st: &mut AppState) {
     apply_all(ui, st, actions);
 }
 
-/// Notebooks with how many notes each holds (in any of its sections), and
-/// how many notes there are in all.
+/// The notebooks that aren't in another one, with how many notes each holds
+/// (in its folders and notebooks too), and how many notes there are in all.
 fn notebook_counts(entries: &[NoteEntry]) -> (Vec<(String, usize)>, usize) {
-    let mut notebooks: Vec<(String, usize)> = entries.iter().filter(|e| e.is_dir && e.depth == 0).map(|e| (e.rel.clone(), 0)).collect();
+    let mut notebooks: Vec<(String, usize)> = Vec::new();
     let mut notes = 0;
-    for e in entries.iter().filter(|e| !e.is_dir) {
-        notes += 1;
-        if let Some((top, _)) = e.rel.split_once('/') {
-            if let Some(nb) = notebooks.iter_mut().find(|(rel, _)| rel == top) {
-                nb.1 += 1;
+    // A folder is listed right before everything in it.
+    for e in entries {
+        let current = notebooks.last_mut().filter(|(rel, _)| is_within(&e.rel, rel));
+        if !e.is_dir {
+            notes += 1;
+            if let Some((_, n)) = current {
+                *n += 1;
             }
+        } else if current.is_none() && e.is_notebook() {
+            notebooks.push((e.rel.clone(), 0));
         }
     }
     (notebooks, notes)
@@ -1834,7 +1883,7 @@ fn home_contents(ui: &mut egui::Ui, st: &AppState, pal: &Palette, actions: &mut 
             let summary = if notebooks == 0 {
                 plural(home.notes, "note")
             } else {
-                format!("{} in {}", plural(home.notes, "note"), plural(notebooks, "notebook"))
+                format!("{} \u{b7} {}", plural(home.notes, "note"), plural(notebooks, "notebook"))
             };
             ui.label(RichText::new(summary).size(13.0).color(pal.muted));
         }
@@ -1972,8 +2021,10 @@ fn notebook_card(ui: &mut egui::Ui, rect: egui::Rect, rel: &str, count: usize, p
     icons::paint(&painter, icon_at, Icon::Notebook, pal.accent);
     let x = rect.left() + 48.0;
     let w = rect.right() - x - 12.0;
-    paint_truncated(&painter, egui::pos2(x, rect.center().y - 9.0), rel, FontId::proportional(14.0), ui.visuals().strong_text_color(), w);
-    paint_truncated(&painter, egui::pos2(x, rect.center().y + 9.0), &plural(count, "note"), FontId::proportional(11.5), pal.muted, w);
+    paint_truncated(&painter, egui::pos2(x, rect.center().y - 9.0), last_component(rel), FontId::proportional(14.0), ui.visuals().strong_text_color(), w);
+    let parent = parent_rel(rel);
+    let about = if parent.is_empty() { plural(count, "note") } else { format!("{}  \u{b7}  {parent}", plural(count, "note")) };
+    paint_truncated(&painter, egui::pos2(x, rect.center().y + 9.0), &about, FontId::proportional(11.5), pal.muted, w);
     resp
 }
 
@@ -2466,20 +2517,12 @@ fn apply(ui: &egui::Ui, st: &mut AppState, action: Action) {
         }
         Action::CommitRename => commit_rename(st),
         Action::CancelRename => st.notes_ui.rename = None,
-        Action::PromptNotebook => {
-            st.notes_ui.new_folder = Some(NewFolder { parent: String::new(), buf: String::new(), focus: true });
-        }
-        Action::PromptSection(parent) => {
-            let parent = match parent {
-                Some(p) => p,
-                None => match target_folder(st) {
-                    Some(f) => notebook_of_folder(&f).to_string(),
-                    None => return,
-                },
-            };
+        Action::PromptFolder(parent, kind) => {
             reveal_folder(&mut st.notes_ui, &parent);
-            st.notes_ui.new_folder = Some(NewFolder { parent, buf: String::new(), focus: true });
+            st.notes_ui.new_folder = Some(NewFolder { parent, kind, buf: String::new(), focus: true });
         }
+        Action::SetKind(rel, kind) => manage::set_kind(st, &rel, kind),
+        Action::SelectTopLevel => st.notes_ui.current_folder = Some(String::new()),
         Action::CommitNewFolder => commit_new_folder(st),
         Action::CancelNewFolder => st.notes_ui.new_folder = None,
         // Made once the page is drawn, after what was typed just before.
@@ -2640,34 +2683,11 @@ fn is_dir(entries: &[NoteEntry], rel: &str) -> bool {
 }
 
 /// Folder new notes go into: the current folder, else the open note's
-/// folder, else the first notebook; creates a "Notes" notebook if there is
-/// none. Errors are toasted.
-fn target_folder(st: &mut AppState) -> Option<String> {
-    let entries = &st.notes.entries;
-    if let Some(f) = st.notes_ui.current_folder.as_deref() {
-        if is_dir(entries, f) {
-            return Some(f.to_string());
-        }
-    }
-    if let Some(n) = st.open_note.as_ref() {
-        let p = parent_rel(&n.rel);
-        if !p.is_empty() && is_dir(entries, p) {
-            return Some(p.to_string());
-        }
-    }
-    if let Some(nb) = st.notes.notebooks().next() {
-        return Some(nb.rel.clone());
-    }
-    match st.notes.create_dir("", DEFAULT_NOTEBOOK) {
-        Ok(rel) => {
-            reveal_folder(&mut st.notes_ui, &rel);
-            Some(rel)
-        }
-        Err(e) => {
-            st.toast_err(format!("Could not create a notebook: {e}"));
-            None
-        }
-    }
+/// folder, else the top level ("").
+fn target_folder(st: &AppState) -> String {
+    let open = || st.open_note.as_ref().map(|n| parent_rel(&n.rel));
+    let current = st.notes_ui.current_folder.as_deref().filter(|f| f.is_empty() || is_dir(&st.notes.entries, f));
+    current.or_else(|| open().filter(|f| is_dir(&st.notes.entries, f))).unwrap_or_default().to_owned()
 }
 
 enum NewName<'a> {
@@ -2698,10 +2718,7 @@ fn new_file(st: &mut AppState, folder: Option<&str>, name: NewName, ext: &str, c
     if !saved_before_new(st) {
         return None;
     }
-    let folder = match folder {
-        Some(f) => f.to_string(),
-        None => target_folder(st)?,
-    };
+    let folder = folder.map_or_else(|| target_folder(st), str::to_owned);
     let (title, follow) = match name {
         NewName::FirstLine(title) => (title, true),
         NewName::Fixed(title) => (title, false),
@@ -2775,11 +2792,11 @@ fn new_from_template(st: &mut AppState, t: Template) {
     if !saved_before_new(st) {
         return;
     }
-    let Some(folder) = target_folder(st) else { return };
+    let folder = target_folder(st);
     let today = st.today;
     let format = note_template_format(st);
     let title = free_title(st, &folder, &template_title(t, today), format.ext());
-    let content = in_format(template_content(t, &title, notebook_of_folder(&folder), today, st.settings.week_starts_monday), format);
+    let content = in_format(template_content(t, &title, last_component(home_folder(&st.notes.entries, &folder)), today, st.settings.week_starts_monday), format);
     let caret = if t == Template::Blank { Caret::Start } else { Caret::FirstLineEnd };
     new_note(st, Some(&folder), NewName::FirstLine(&title), format, &content, caret);
 }
@@ -2790,27 +2807,12 @@ fn open_daily(st: &mut AppState) {
     }
     // Settings > Notes > Daily notes; a name that can't be a notebook is "Daily".
     let name = st.settings.daily_notebook();
-    // Notebooks are listed by their composed (NFC) names.
-    let wanted = crate::notes::store::display_name(&name);
-    let existing = st.notes.notebooks().find(|e| e.name.eq_ignore_ascii_case(&wanted)).map(|e| e.rel.clone());
-    let notebook = match existing {
-        Some(nb) => nb,
-        // A folder the notebook list leaves out (one holding only pictures) is used as it is,
-        // rather than a new "Name 2" each time.
-        None if st.notes.abs(&name).is_ok_and(|p| p.is_dir()) => name,
-        // A file by that name: creating "Name 2" would leave the next Daily looking
-        // for "Name" again, so say why instead.
-        None if st.notes.abs(&name).is_ok_and(|p| p.exists()) => {
-            st.toast_err(format!("A file named {name} is in the way of the daily notes notebook. Rename it, or choose another notebook in Settings > Notes."));
+    let notebook = match daily_folder(st, &name) {
+        Ok(rel) => rel,
+        Err(e) => {
+            st.toast_err(e);
             return;
         }
-        None => match st.notes.create_dir("", &name) {
-            Ok(nb) => nb,
-            Err(e) => {
-                st.toast_err(format!("Could not create the {name} notebook: {e}"));
-                return;
-            }
-        },
     };
     let stem = st.today.format("%Y-%m-%d").to_string();
     // Today's note may be in either note format.
@@ -2838,13 +2840,57 @@ fn open_daily(st: &mut AppState) {
     new_note(st, Some(&notebook), NewName::Fixed(&stem), format, &content, Caret::End);
 }
 
+/// The daily notes notebook `name` (a path when it is in another folder),
+/// made with the folders on the way when there is none.
+fn daily_folder(st: &mut AppState, name: &str) -> Result<String, String> {
+    use crate::notes::store::display_name;
+    let mut at = String::new();
+    for part in name.split('/') {
+        // Folders are listed by their composed (NFC) names.
+        let wanted = display_name(part);
+        let existing = st.notes.entries.iter().find(|e| e.is_dir && parent_rel(&e.rel) == at && e.name.eq_ignore_ascii_case(&wanted));
+        let path = if at.is_empty() { part.to_owned() } else { format!("{at}/{part}") };
+        at = match existing {
+            Some(e) => e.rel.clone(),
+            // A folder the list leaves out (one holding only pictures) is used as it is,
+            // rather than a new "Name 2" each time.
+            None if st.notes.abs(&path).is_ok_and(|p| p.is_dir()) => path,
+            // A file by that name: creating "Name 2" would leave the next Daily looking
+            // for "Name" again, so say why instead.
+            None if st.notes.abs(&path).is_ok_and(|p| p.exists()) => {
+                return Err(format!("A file named {path} is in the way of the daily notes notebook. Rename it, or choose another notebook in Settings > Notes."));
+            }
+            None => st.notes.create_folder(&at, part, Some(FolderKind::Notebook)).map_err(|e| format!("Could not create the {path} notebook: {e}"))?,
+        };
+    }
+    Ok(at)
+}
+
+/// The daily notes notebook moved, or a folder it is in did: daily notes
+/// keep going there. Giving it another name itself is left alone: that can
+/// also put the old notes aside to start again.
+fn follow_daily(st: &mut AppState, old: &str, new: &str) {
+    use crate::notes::store::display_name;
+    let daily = st.settings.daily_notebook();
+    let (shown, old) = (display_name(&daily), display_name(old));
+    let Some((head, rest)) = shown.split_at_checked(old.len()) else { return };
+    let named = rest.is_empty() && !last_component(&old).eq_ignore_ascii_case(&display_name(last_component(new)));
+    if !head.eq_ignore_ascii_case(&old) || !(rest.is_empty() || rest.starts_with('/')) || named {
+        return;
+    }
+    if let Some(path) = crate::model::clean_notebook_name(&format!("{new}{rest}")) {
+        st.settings.daily_notebook = path;
+        st.settings_dirty = true;
+    }
+}
+
 fn commit_new_folder(st: &mut AppState) {
     let Some(nf) = st.notes_ui.new_folder.take() else { return };
     let name = nf.buf.trim();
     if name.is_empty() {
         return;
     }
-    match make_folder(st, &nf.parent, name) {
+    match make_folder(st, &nf.parent, name, Some(nf.kind)) {
         Ok(rel) => {
             reveal_folder(&mut st.notes_ui, &rel);
             st.notes_ui.scroll_to = Some(rel);
@@ -3075,6 +3121,7 @@ pub(crate) fn relocate_auto_names(st: &mut AppState, old: &str, new: Option<&str
 /// Update every reference to a renamed / moved item.
 fn path_changed(st: &mut AppState, old: &str, new: &str) {
     follow_question(st, old, new);
+    follow_daily(st, old, new);
     relocate_auto_names(st, old, Some(new));
     // Image files that went along: files first, then the note or folder.
     let mut moved = std::mem::take(&mut st.notes.image_moves);
@@ -3311,9 +3358,9 @@ fn finish_move(st: &mut AppState, rel: &str, dir: &str, at: Option<At<String>>, 
 
 fn ask_delete(st: &mut AppState, rel: String) {
     let name = display_name(&rel).to_string();
-    let (title, message) = if is_dir(&st.notes.entries, &rel) {
+    let (title, message) = if let Some(e) = st.notes.entries.iter().find(|e| e.is_dir && e.rel == rel) {
         (
-            "Delete folder?",
+            if e.is_notebook() { "Delete notebook?" } else { "Delete folder?" },
             format!("\u{201c}{name}\u{201d} and everything in it will be moved to the trash. You can restore it."),
         )
     } else {
@@ -3394,7 +3441,7 @@ fn handle_link(ui: &egui::Ui, st: &mut AppState, raw: &str) {
     }
 
     if let Some(dir) = resolve_folder_link(&target, &st.notes.entries, &cur_rel) {
-        // A link to a notebook / section: show it in the sidebar.
+        // A link to a notebook or folder: show it in the sidebar.
         reveal_folder(&mut st.notes_ui, &dir);
         st.notes_ui.scroll_to = Some(dir);
         return;
@@ -3573,17 +3620,13 @@ pub fn display_name(rel: &str) -> &str {
     format::label(rel)
 }
 
-/// Notebook (first path component) a note belongs to; "" for top-level notes.
-pub fn notebook_of(rel: &str) -> &str {
-    match rel.find('/') {
-        Some(i) => &rel[..i],
-        None => "",
+/// The nearest notebook of the folder `dir` (itself, when it is one), else
+/// the folder: what a note in it belongs to. "" is the top level.
+fn home_folder<'a>(entries: &[NoteEntry], dir: &'a str) -> &'a str {
+    match entries.iter().find(|e| e.is_dir && e.rel == dir) {
+        Some(e) if e.notebook_len > 0 => &dir[..e.notebook_len],
+        _ => dir,
     }
-}
-
-/// Notebook of a folder path (the folder itself when it is a notebook).
-fn notebook_of_folder(folder: &str) -> &str {
-    folder.split('/').next().unwrap_or(folder)
 }
 
 /// Path of `path` after `old` was renamed/moved to `new`, if affected.
@@ -4082,8 +4125,8 @@ pub fn resolve_folder_link(t: &LinkTarget, entries: &[NoteEntry], cur_rel: &str)
 
 /// Where a note created from a link to a missing note goes, and its name:
 /// the folder part of the link when that folder exists (relative to the
-/// current note, then from the root), otherwise the current note's notebook
-/// (`None` = the default folder). The name is `None` when the link has none.
+/// current note, then from the root), otherwise the current note's notebook,
+/// or its own folder outside notebooks (`None` = where new notes go). The name is `None` when the link has none.
 pub fn new_note_target(t: &LinkTarget, entries: &[NoteEntry], cur_rel: &str) -> (Option<String>, Option<String>) {
     let name = link_stem(&t.path);
     let name = (!name.is_empty()).then(|| name.to_string());
@@ -4094,8 +4137,8 @@ pub fn new_note_target(t: &LinkTarget, entries: &[NoteEntry], cur_rel: &str) -> 
             return (Some(d), name);
         }
     }
-    let nb = notebook_of(cur_rel);
-    let folder = (!nb.is_empty() && is_dir(entries, nb)).then(|| nb.to_string());
+    let home = home_folder(entries, parent_rel(cur_rel));
+    let folder = (!cur_rel.is_empty() && (home.is_empty() || is_dir(entries, home))).then(|| home.to_owned());
     (folder, name)
 }
 
@@ -4136,27 +4179,11 @@ mod tests {
     }
 
     fn dir(rel: &str) -> NoteEntry {
-        NoteEntry {
-            rel: rel.into(),
-            name: last_component(rel).into(),
-            is_dir: true,
-            depth: depth_of(rel),
-            modified: None,
-            format: None,
-            len: 0,
-        }
+        NoteEntry::test(rel, true)
     }
 
     fn note(rel: &str) -> NoteEntry {
-        NoteEntry {
-            rel: rel.into(),
-            name: format::stem(rel).into(),
-            is_dir: false,
-            depth: depth_of(rel),
-            modified: None,
-            format: Format::of(rel),
-            len: 0,
-        }
+        NoteEntry::test(rel, false)
     }
 
     /// Display order as produced by `NoteStore::scan`.
@@ -4195,10 +4222,9 @@ mod tests {
         assert_eq!(display_name("Notes.MD"), "Notes");
         assert_eq!(display_name(".md"), ".md");
         assert_eq!(display_name("Café ☕.md"), "Café ☕");
-        assert_eq!(notebook_of("CS 101/Lectures/Intro.md"), "CS 101");
-        assert_eq!(notebook_of("Inbox.md"), "");
-        assert_eq!(notebook_of_folder("CS 101/Lectures"), "CS 101");
-        assert_eq!(notebook_of_folder("Math"), "Math");
+        assert_eq!(home_folder(&tree(), "CS 101/Lectures"), "CS 101");
+        assert_eq!(home_folder(&tree(), "Math"), "Math");
+        assert_eq!(home_folder(&tree(), ""), "");
         assert_eq!(depth_of("a/b/c"), 2);
     }
 
@@ -4330,16 +4356,8 @@ mod tests {
     }
 
     #[test]
-    fn notebooks_count_the_notes_in_all_their_sections() {
-        let e = |rel: &str, is_dir: bool| NoteEntry {
-            rel: rel.into(),
-            name: rel.rsplit('/').next().unwrap_or(rel).into(),
-            is_dir,
-            depth: rel.matches('/').count(),
-            modified: None,
-            format: (!is_dir).then_some(Format::Markdown),
-            len: 0,
-        };
+    fn notebooks_count_the_notes_in_all_their_folders() {
+        let e = NoteEntry::test;
         let entries = vec![
             e("School", true),
             e("School/Biology", true),
@@ -4612,8 +4630,9 @@ mod tests {
         let tgt = |raw: &str, cur: &str| new_note_target(&parse_link(raw), &t, cur);
         // Plain name: the current note's notebook.
         assert_eq!(tgt("[[Graphs]]", "CS 101/Lectures/Intro.md"), (Some("CS 101".into()), Some("Graphs".into())));
-        // Top-level current note: default folder.
-        assert_eq!(tgt("[[Graphs]]", "Inbox.md"), (None, Some("Graphs".into())));
+        // A note outside notebooks: beside it. No current note: where new notes go.
+        assert_eq!(tgt("[[Graphs]]", "Inbox.md"), (Some("".into()), Some("Graphs".into())));
+        assert_eq!(tgt("[[Graphs]]", ""), (None, Some("Graphs".into())));
         // Existing folder in the link (relative, then from the root).
         assert_eq!(tgt("Lectures/Graphs", "CS 101/Syllabus.md"), (Some("CS 101/Lectures".into()), Some("Graphs".into())));
         assert_eq!(tgt("Math/Series.md", "CS 101/Syllabus.md"), (Some("Math".into()), Some("Series".into())));
@@ -4683,14 +4702,23 @@ mod tests {
         let open_rel = |st: &AppState| st.open_note.as_ref().map(|n| n.rel.clone()).unwrap_or_default();
         let errors = |st: &AppState| st.toasts.iter().filter(|t| t.kind == ToastKind::Error).count();
 
-        // Empty state, then Cmd+Shift+N: creates the "Notes" notebook + a note.
+        // Empty state, then Cmd+Shift+N: a note outside notebooks, and none is made for it.
         run(&mut st, vec![], 1280.0);
         assert!(st.open_note.is_none());
         st.notes_ui.request_new = Some(NewItem::Note(None));
         run(&mut st, vec![], 1280.0);
         run(&mut st, vec![], 1280.0);
-        assert_eq!(open_rel(&st), "Notes/Untitled.md");
+        assert_eq!(open_rel(&st), "Untitled.md");
         assert!(st.notes_ui.request_new.is_none());
+        assert!(st.notes.notebooks().next().is_none());
+        // In a notebook once one is picked; at the top level again when asked for.
+        run(&mut st, vec![Action::PromptFolder(String::new(), FolderKind::Notebook)], 1280.0);
+        st.notes_ui.new_folder.as_mut().unwrap().buf = "Notes".into();
+        run(&mut st, vec![Action::CommitNewFolder, Action::SelectTopLevel, Action::NewNote(None)], 1280.0);
+        assert_eq!(open_rel(&st), "Untitled 2.md");
+        run(&mut st, vec![Action::RevealDir("Notes".into()), Action::NewNote(None)], 1280.0);
+        assert_eq!(open_rel(&st), "Notes/Untitled.md");
+        run(&mut st, vec![], 1280.0);
 
         // Renaming from the title field renames the file (sanitised).
         st.notes_ui.title_buf = "Week 1: Intro".into();
@@ -4780,14 +4808,14 @@ mod tests {
         st.settings.daily_notebook = crate::model::DEFAULT_DAILY_NOTEBOOK.to_owned();
         st.settings.daily_note_tasks = true;
 
-        // New notebook and section through the inline prompt.
-        run(&mut st, vec![Action::PromptNotebook], 1280.0);
+        // New notebook and folder through the inline prompt.
+        run(&mut st, vec![Action::PromptFolder(String::new(), FolderKind::Notebook)], 1280.0);
         if let Some(nf) = st.notes_ui.new_folder.as_mut() {
             nf.buf = "CS 101".into();
         }
         run(&mut st, vec![Action::CommitNewFolder], 1280.0);
         assert!(is_dir(&st.notes.entries, "CS 101"));
-        run(&mut st, vec![Action::PromptSection(Some("CS 101".into()))], 1280.0);
+        run(&mut st, vec![Action::PromptFolder("CS 101".into(), FolderKind::Folder)], 1280.0);
         if let Some(nf) = st.notes_ui.new_folder.as_mut() {
             nf.buf = "Lectures".into();
         }
@@ -4882,7 +4910,7 @@ mod tests {
         st.notes_ui.filter_dirty = true;
         run(&mut st, vec![Action::OpenFirstMatch], 700.0);
         assert_eq!(open_rel(&st), "Notes/Recursion.md");
-        run(&mut st, vec![Action::PromptNotebook], 700.0);
+        run(&mut st, vec![Action::PromptFolder(String::new(), FolderKind::Notebook)], 700.0);
         run(&mut st, vec![], 700.0);
         assert!(ctx.memory(|m| m.has_focus(egui::Id::new(NEW_FOLDER_ID))));
         st.notes_ui.new_folder.as_mut().unwrap().buf = "Hidden tree notebook".into();
@@ -5089,7 +5117,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
         let state = || AppState::new(crate::storage::Storage::new(root.clone()));
         let mut st = state();
-        let initial = new_note(&mut st, None, NewName::FirstLine(UNTITLED), Format::Markdown, "", Caret::Start).unwrap();
+        let initial = new_note(&mut st, Some("Notes"), NewName::FirstLine(UNTITLED), Format::Markdown, "", Caret::Start).unwrap();
         assert_eq!(st.open_note.as_ref().unwrap().text, "");
         assert!(!editor::is_reading(&st.editor));
         let edit = |st: &mut AppState, text: &str| {
@@ -5339,7 +5367,7 @@ mod tests {
 
         // A new note in the default format, named from its first line as written.
         let format = st.settings.note_kind().note_format();
-        let rel = new_document(&mut st, None, format).unwrap();
+        let rel = new_document(&mut st, Some("Notes"), format).unwrap();
         assert_eq!(rel, "Notes/Untitled.txt");
         let text = "# Groceries: *today*\r\n- [ ] milk\r\n1. eggs\r\n[[Lecture]] `x`\r\n";
         edit(&mut st, text);
@@ -5546,7 +5574,7 @@ mod tests {
         let root = std::env::temp_dir().join(format!("magnetite-auto-name-images-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         let mut st = AppState::new(crate::storage::Storage::new(root.clone()));
-        let rel = new_note(&mut st, None, NewName::FirstLine(UNTITLED), Format::Markdown, "", Caret::Start).unwrap();
+        let rel = new_note(&mut st, Some("Notes"), NewName::FirstLine(UNTITLED), Format::Markdown, "", Caret::Start).unwrap();
         let assets = links::assets_rel(&rel).unwrap();
         std::fs::create_dir_all(st.notes.abs(&assets).unwrap()).unwrap();
         std::fs::write(st.notes.abs(&format!("{assets}/a.png")).unwrap(), crate::notes::images::test_png(1)).unwrap();
@@ -6019,5 +6047,117 @@ mod tests {
         let again = AppState::new(Storage::new(root.clone()));
         assert_eq!(rels(&again), "CS, CS/Bravo.md, CS/Loose.md, CS/Alpha.md, Art");
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    fn fresh(tag: &str) -> AppState {
+        let root = std::env::temp_dir().join(format!("magnetite-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        AppState::new(crate::storage::Storage::new(root))
+    }
+
+    /// A school folder with a notebook per class, made from notebooks that
+    /// were at the top: links, tasks and the daily notes notebook follow,
+    /// and nothing changes what it is.
+    #[test]
+    fn notebooks_go_into_a_folder_and_stay_notebooks() {
+        let mut st = fresh("nested-notebooks");
+        for (dir, name) in [("", "Math"), ("Math", "Unit 1"), ("", "CS"), ("", "Daily")] {
+            st.notes.create_dir(dir, name).unwrap();
+        }
+        for rel in ["CS/Syllabus.md", "Math/Syllabus.md", "Math/Unit 1/Limits.md", "Daily/2026-01-05.md"] {
+            st.notes.write(rel, "text\n").unwrap();
+        }
+        st.notes.write("Math/Unit 1/Sets.md", "[[Syllabus]] [[Limits]]\n").unwrap();
+        st.notes.write("Inbox.md", "[[Math/Syllabus]] and [[Sets]]\n").unwrap();
+        st.notes.scan();
+        let id = st.store.add_task(st.store.inbox_id(), "Read");
+        st.store.task_mut(id).unwrap().note = Some("Math/Unit 1/Sets.md".into());
+
+        let school = make_folder(&mut st, "", "School", Some(FolderKind::Folder)).unwrap();
+        for nb in ["Math", "CS", "Daily"] {
+            move_into(&mut st, nb, &school).unwrap();
+        }
+        let kinds: Vec<(&str, bool)> = st.notes.entries.iter().filter(|e| e.is_dir).map(|e| (e.rel.as_str(), e.is_notebook())).collect();
+        assert_eq!(kinds, [("School", false), ("School/CS", true), ("School/Daily", true), ("School/Math", true), ("School/Math/Unit 1", false)]);
+        assert_eq!(st.notes.read("School/Math/Syllabus.md").unwrap(), "text\n");
+        assert_eq!(st.store.task(id).unwrap().note.as_deref(), Some("School/Math/Unit 1/Sets.md"));
+        assert_eq!(st.settings.daily_notebook(), "School/Daily");
+        assert!(st.settings_dirty);
+        let names = Names::new(&st.notes.entries, &st.store.note_aliases);
+        let leads = |cur: &str| -> Vec<String> {
+            crate::notes::links::note_links(&st.notes.read(cur).unwrap()).iter().map(|l| names.resolve(&parse_link(&l.dest), cur).unwrap()).collect()
+        };
+        assert_eq!(leads("Inbox.md"), ["School/Math/Syllabus.md", "School/Math/Unit 1/Sets.md"]);
+        assert_eq!(leads("School/Math/Unit 1/Sets.md"), ["School/Math/Syllabus.md", "School/Math/Unit 1/Limits.md"]);
+
+        // A folder taken out of its notebook is still a folder, and a
+        // notebook put in another one a notebook.
+        move_into(&mut st, "School/Math/Unit 1", "").unwrap();
+        move_into(&mut st, "School/CS", "School/Math").unwrap();
+        let kind = |st: &AppState, rel: &str| st.notes.entries.iter().find(|e| e.rel == rel).map(|e| e.is_notebook());
+        assert_eq!((kind(&st, "Unit 1"), kind(&st, "School/Math/CS")), (Some(false), Some(true)));
+        // Also through the trash and back.
+        send_to_trash(&mut st, "School").unwrap();
+        assert_eq!(kind(&st, "School"), None);
+        let (name, _) = st.notes.trash_items().remove(0);
+        restore(&mut st, &name);
+        assert_eq!((kind(&st, "School"), kind(&st, "School/Math/CS")), (Some(false), Some(true)));
+        // It all lasts.
+        st.storage.save_note_order(&mut st.notes.order).unwrap();
+        let again = AppState::new(crate::storage::Storage::new(st.storage.root.clone()));
+        assert_eq!((kind(&again, "School"), kind(&again, "Unit 1"), kind(&again, "School/Math/CS")), (Some(false), Some(false), Some(true)));
+        std::fs::remove_dir_all(&st.storage.root).unwrap();
+    }
+
+    /// Folders made before (or in another app) that hold a class each turn
+    /// into notebooks with the folder around them, their links unchanged.
+    #[test]
+    fn turning_a_notebook_into_a_folder_keeps_links_leading_where_they_did() {
+        let mut st = fresh("turn-kind");
+        for rel in ["School/CS/Syllabus.md", "School/Math/Syllabus.md"] {
+            std::fs::create_dir_all(st.notes.abs(parent_rel(rel)).unwrap()).unwrap();
+            st.notes.write(rel, "text\n").unwrap();
+        }
+        std::fs::create_dir_all(st.notes.abs("School/Math/Unit 1").unwrap()).unwrap();
+        // By name: the first in the notebook, which is the other class's.
+        st.notes.write("School/Math/Unit 1/Sets.md", "[[Syllabus]]\n").unwrap();
+        st.notes.scan();
+        manage::set_kind(&mut st, "School", FolderKind::Folder);
+        let notebooks: Vec<&str> = st.notes.notebooks().map(|e| e.rel.as_str()).collect();
+        assert_eq!(notebooks, ["School/CS", "School/Math"]);
+        let text = st.notes.read("School/Math/Unit 1/Sets.md").unwrap();
+        let to = |st: &AppState, text: &str| {
+            let link = crate::notes::links::note_links(text).remove(0);
+            resolve_link_note(st, &parse_link(&link.dest), "School/Math/Unit 1/Sets.md").unwrap()
+        };
+        assert_eq!(to(&st, &text), "School/CS/Syllabus.md", "{text}");
+        // A link typed now prefers its own class.
+        assert_eq!(to(&st, "[[Syllabus]]"), "School/Math/Syllabus.md");
+        manage::set_kind(&mut st, "School", FolderKind::Notebook);
+        assert_eq!(st.notes.notebooks().count(), 1);
+        std::fs::remove_dir_all(&st.storage.root).unwrap();
+    }
+
+    #[test]
+    fn the_daily_notebook_follows_moves_but_not_a_new_name() {
+        let mut st = fresh("daily-follow");
+        st.settings.daily_notebook = "Daily".into();
+        for (old, new, want) in [
+            ("daily", "Journal", "Daily"),        // renamed itself
+            ("Daily 2", "Old/Daily 2", "Daily"),  // another folder
+            ("Daily", "Personal/Daily", "Personal/Daily"),
+            ("Personal", "Home/Life", "Home/Life/Daily"),
+            ("Home/Life/Daily/x.md", "x.md", "Home/Life/Daily"),
+            ("Home/Life/Daily", "Daily", "Daily"),
+        ] {
+            follow_daily(&mut st, old, new);
+            assert_eq!(st.settings.daily_notebook(), want, "{old} to {new}");
+        }
+        // Made with the folders on the way, and found again.
+        let rel = daily_folder(&mut st, "Personal/Daily").unwrap();
+        assert_eq!(rel, "Personal/Daily");
+        assert_eq!(daily_folder(&mut st, "personal/daily").unwrap(), rel);
+        assert!(st.notes.entries.iter().filter(|e| e.is_dir).all(|e| e.is_notebook()) && st.notes.entries.len() == 2);
+        std::fs::remove_dir_all(&st.storage.root).unwrap();
     }
 }
