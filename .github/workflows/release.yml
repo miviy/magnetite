@@ -32,14 +32,17 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - os: macos-15
+          # Both on Intel: GitHub's Apple silicon runners can be too busy to take
+          # a job for hours. The Apple silicon build can't start here, but its
+          # format is checked below, and the updater starts it before installing.
+          - os: macos-15-intel
             target: aarch64-apple-darwin
             asset: magnetite-macos-arm64.tar.gz
-            runs_here: true
-          - os: macos-15
+            runs_here: false
+          - os: macos-15-intel
             target: x86_64-apple-darwin
             asset: magnetite-macos-x86_64.tar.gz
-            runs_here: false
+            runs_here: true
           - os: windows-2025
             target: x86_64-pc-windows-msvc
             asset: magnetite-windows-x86_64.exe
