@@ -19,6 +19,7 @@ use crate::icons::{self, Icon};
 use crate::model::{contains_ci, Id, Priority, RecurUnit, Recurrence, Status, Subtask, Task, TaskStore};
 use crate::state::AppState;
 use crate::theme::{self, Palette};
+use crate::views::calendar::editor::time_select;
 use crate::views::list::{clean_title, format_minutes, round_checkbox, toast_next_occurrence, toggle_done_with_toast};
 use crate::widgets;
 
@@ -529,7 +530,18 @@ fn due_editor(ui: &mut egui::Ui, st: &AppState, t: &mut Task, env: &Env) {
             }
         }
         if let Some(day) = t.due {
-            widgets::time_picker(ui, "due_time", &mut t.due_time, st.settings.default_due_time(day, env.now));
+            let mut timed = t.due_time.is_some();
+            if ui.checkbox(&mut timed, "").on_hover_text("Due at a time of day").changed() {
+                t.due_time = timed.then(|| st.settings.default_due_time(day, env.now));
+            }
+            match t.due_time.as_mut() {
+                Some(time) => {
+                    time_select(ui, "tempo.detail.due_time", time, None);
+                }
+                None => {
+                    ui.weak("No time");
+                }
+            }
         }
         if t.is_overdue(env.now) {
             ui.label(RichText::new("Overdue").small().color(env.pal.danger));
@@ -577,7 +589,7 @@ fn reminder_editor(ui: &mut egui::Ui, st: &AppState, t: &mut Task, env: &Env) {
         }
         if let Some(rem) = t.reminder {
             let mut time = rem.time();
-            if hm_editor(ui, "reminder_time", &mut time) {
+            if time_select(ui, "tempo.detail.reminder_time", &mut time, None) {
                 t.reminder = Some(rem.date().and_time(time));
             }
         }
@@ -1101,29 +1113,6 @@ fn task_actions(ui: &mut egui::Ui, ds: &mut DetailState, env: &Env, action: &mut
     });
 }
 
-/// Two-field HH:MM editor; returns true when changed.
-fn hm_editor(ui: &mut egui::Ui, id_salt: &str, time: &mut NaiveTime) -> bool {
-    let mut changed = false;
-    ui.push_id(id_salt, |ui| {
-        ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = 2.0;
-            let mut h = time.hour();
-            let mut m = time.minute();
-            let two = |v: f64, _: std::ops::RangeInclusive<usize>| format!("{:02}", v.max(0.0).round() as u32);
-            let rh = ui.add(egui::DragValue::new(&mut h).range(0..=23).custom_formatter(two));
-            ui.label(":");
-            let rm = ui.add(egui::DragValue::new(&mut m).range(0..=59).speed(0.5).custom_formatter(two));
-            if rh.changed() || rm.changed() {
-                if let Some(nt) = NaiveTime::from_hms_opt(h, m, 0) {
-                    *time = nt;
-                    changed = true;
-                }
-            }
-        });
-    });
-    changed
-}
-
 // ---------------------------------------------------------------------------
 // Notes
 // ---------------------------------------------------------------------------
@@ -1520,14 +1509,14 @@ impl ReminderPreset {
         ReminderPreset::TomorrowMorning,
     ];
 
-    fn label(self) -> &'static str {
+    fn label(self) -> std::borrow::Cow<'static, str> {
         match self {
-            ReminderPreset::AtDue => "At due time",
-            ReminderPreset::TenMinutesBefore => "10 minutes before",
-            ReminderPreset::HourBefore => "1 hour before",
-            ReminderPreset::DayBefore => "1 day before",
-            ReminderPreset::InOneHour => "In 1 hour",
-            ReminderPreset::TomorrowMorning => "Tomorrow 9:00",
+            ReminderPreset::AtDue => "At due time".into(),
+            ReminderPreset::TenMinutesBefore => "10 minutes before".into(),
+            ReminderPreset::HourBefore => "1 hour before".into(),
+            ReminderPreset::DayBefore => "1 day before".into(),
+            ReminderPreset::InOneHour => "In 1 hour".into(),
+            ReminderPreset::TomorrowMorning => format!("Tomorrow {}", widgets::friendly_time(nine_am())).into(),
         }
     }
 }

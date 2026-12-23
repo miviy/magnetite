@@ -193,40 +193,6 @@ fn date_picker_with(
     changed
 }
 
-/// Compact time editor (hour:minute) with a "no time" state.
-/// Returns `true` when changed.
-pub fn time_picker(ui: &mut egui::Ui, id_salt: impl std::hash::Hash + std::fmt::Debug, value: &mut Option<NaiveTime>, start: NaiveTime) -> bool {
-    use chrono::Timelike;
-    let mut changed = false;
-    ui.push_id(id_salt, |ui| {
-        ui.horizontal(|ui| {
-            let mut has = value.is_some();
-            if ui.checkbox(&mut has, "").changed() {
-                *value = has.then_some(start);
-                changed = true;
-            }
-            if let Some(t) = value.as_mut() {
-                let mut h = t.hour();
-                let mut m = t.minute();
-                let rh = ui.add(egui::DragValue::new(&mut h).range(0..=23).custom_formatter(|v, _| format!("{v:02}")));
-                ui.label(":");
-                let rm = ui.add(
-                    egui::DragValue::new(&mut m).range(0..=59).speed(0.5).custom_formatter(|v, _| format!("{v:02}")),
-                );
-                if rh.changed() || rm.changed() {
-                    if let Some(nt) = NaiveTime::from_hms_opt(h, m, 0) {
-                        *t = nt;
-                        changed = true;
-                    }
-                }
-            } else {
-                ui.weak("No time");
-            }
-        });
-    });
-    changed
-}
-
 /// Truncate to `max` chars with an ellipsis.
 pub fn ellipsize(s: &str, max: usize) -> String {
     if s.chars().count() <= max {

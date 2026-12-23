@@ -232,7 +232,7 @@ impl Snooze {
             Self::Minutes(10) => "10 minutes".into(),
             Self::Minutes(60) => "1 hour".into(),
             Self::Minutes(m) => format!("{m} minutes").into(),
-            Self::TomorrowMorning => "Tomorrow 9:00".into(),
+            Self::TomorrowMorning => format!("Tomorrow {}", widgets::friendly_time(NaiveTime::from_hms_opt(9, 0, 0).unwrap_or_default())).into(),
         }
     }
 
