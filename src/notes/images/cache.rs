@@ -19,6 +19,7 @@ use eframe::egui::{self, TextureHandle, TextureOptions};
 use image::metadata::Orientation;
 
 use super::attach::{self, MAX_IMAGE_BYTES};
+use super::network;
 
 /// Texture memory kept for images, in bytes (RGBA).
 const TEXTURE_BUDGET: usize = 64 * 1024 * 1024;
@@ -86,8 +87,9 @@ impl Entry {
 }
 
 enum Job {
-    /// Read the header, unless the file is still `known`.
-    Probe { path: PathBuf, known: Option<Stamp> },
+    /// Read the header, unless the file is still `known`. The notes are at
+    /// `root` (see `network`).
+    Probe { path: PathBuf, root: PathBuf, known: Option<Stamp> },
     /// Decode the picture to fit inside `fit` pixels.
     Decode { path: PathBuf, fit: [u32; 2] },
 }
@@ -205,7 +207,7 @@ impl ImageCache {
 
     /// What is known about `path`. Asks the worker to look when it hasn't, or
     /// when it last did a while ago (files change and reappear).
-    pub fn probe(&mut self, ctx: &egui::Context, path: &Path) -> Probe {
+    pub fn probe(&mut self, ctx: &egui::Context, path: &Path, root: &Path) -> Probe {
         let now = Instant::now();
         let entry = self.entries.entry(path.to_path_buf()).or_insert_with(|| Entry::new(now));
         entry.used = now;
@@ -214,7 +216,7 @@ impl ImageCache {
             if let Some(entry) = self.entries.get_mut(path) {
                 entry.probing = true;
                 entry.checked = Some(now);
-                let job = Job::Probe { path: path.to_path_buf(), known: entry.stamp };
+                let job = Job::Probe { path: path.to_path_buf(), root: root.to_path_buf(), known: entry.stamp };
                 self.send(ctx, job);
             }
         }
@@ -514,7 +516,11 @@ fn worker(jobs: Receiver<Job>, done: Sender<Done>, ctx: egui::Context, starved: 
             Err(RecvTimeoutError::Disconnected) => return,
         };
         let answer = match job {
-            Job::Probe { path, known } => {
+            // Not even looked at: that alone would contact the other computer.
+            Job::Probe { path, root, .. } if network::elsewhere(&path, &root) => {
+                Done::Probed { path, stamp: None, probe: Probe::Broken(network::REFUSED.into()) }
+            }
+            Job::Probe { path, known, .. } => {
                 // Only the file's size and time are read for a file seen before.
                 let same = known.is_some() && fs::metadata(&path).is_ok_and(|m| m.is_file() && Some(stamp_of(&m)) == known);
                 if same {
@@ -972,11 +978,11 @@ mod tests {
         // An answer that asked for no frame came after this frame took the
         // answers: the next image still goes out now, not at the next frame.
         answers.send(Done::Unchanged { path: PathBuf::from("/x/a.png") }).unwrap();
-        cache.probe(&ctx, Path::new("/x/b.png"));
+        cache.probe(&ctx, Path::new("/x/b.png"), Path::new("/x"));
         assert!(cache.entries[Path::new("/x/b.png")].probing);
         assert_eq!(cache.in_flight, MAX_IN_FLIGHT);
         // Still full: it waits, and the worker is asked to wake the UI.
-        cache.probe(&ctx, Path::new("/x/c.png"));
+        cache.probe(&ctx, Path::new("/x/c.png"), Path::new("/x"));
         assert!(!cache.entries[Path::new("/x/c.png")].probing && cache.starved.load(Ordering::Acquire));
     }
 
@@ -992,9 +998,9 @@ mod tests {
         cache.worker = Some(Worker { jobs, done });
         let path = PathBuf::from("/x/damaged.png");
         answers.send(Done::Probed { path: path.clone(), stamp: None, probe: Probe::Size([40, 30]) }).unwrap();
-        cache.probe(&ctx, &path);
+        cache.probe(&ctx, &path, Path::new("/x"));
         cache.begin_frame();
-        assert_eq!(cache.probe(&ctx, &path), Probe::Size([40, 30]));
+        assert_eq!(cache.probe(&ctx, &path, Path::new("/x")), Probe::Size([40, 30]));
         assert!(cache.texture(&ctx, &path, [40, 30]).is_none());
         let before = cache.generation();
         let damaged = || Done::Decoded { path: path.clone(), fit: [64, 64], texture: Err("The image file is damaged".into()) };

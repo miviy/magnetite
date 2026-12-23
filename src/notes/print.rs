@@ -17,7 +17,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
 use super::format::{self, Format};
-use super::images::view;
+use super::images::{network, view};
 use super::markdown::{self, html, Block};
 use crate::state::AppState;
 
@@ -190,13 +190,16 @@ fn starts_with_heading(text: &str) -> bool {
 
 /// The `<img>` for an image embed of the note: its file inside the page as a
 /// data URL, sized to fit the page. `None` (its alt text is shown instead)
-/// for web images, missing or unreadable files, kinds of file a page can't
+/// for web images, ones on another computer (see `network`), missing or unreadable files, kinds of file a page can't
 /// show, files too large to embed and, for AppKit, pictures whose size can't
 /// be read.
 fn picture(source: &str, alt: &str, dest: &str, root: &Path, rel: &str, medium: Medium, budget: &mut usize) -> Option<String> {
     let embed = view::embed_in(source, alt, dest, root, rel)?;
     let file = embed.file.as_deref()?;
     let mime = image_type(file)?;
+    if network::elsewhere(file, root) {
+        return None;
+    }
     let meta = fs::metadata(file).ok()?;
     // A special file (a pipe or a device) could block or never end.
     if !meta.is_file() {
