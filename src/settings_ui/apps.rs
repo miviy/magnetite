@@ -28,6 +28,8 @@ pub(super) fn tasks(ui: &mut Ui, s: &mut Settings, d: &Settings) {
         row(ui, "Task view", Some(help), &mut s.view, d.view, |ui, v| choice(ui, v, &ViewMode::ALL, ViewMode::label));
         let help = "Manual keeps the order you drag tasks into.";
         row(ui, "Sort by", Some(help), &mut s.sort, d.sort, |ui, v| choice(ui, v, &SortBy::ALL, SortBy::label));
+        let help = "Lists the folders inside a list below it. The list's own page always shows them.";
+        switch_row(ui, "Show folders in the sidebar", Some(help), &mut s.sidebar_list_folders, d.sidebar_list_folders);
     });
     group(ui, "New tasks", |ui| {
         let help = "The time a task starts with when you give it one in its details. You can change it there.";

@@ -33,7 +33,7 @@ use eframe::egui::{
 use egui::text::{LayoutJob, TextFormat, TextWrapping};
 
 use crate::icons::{self, Icon};
-use crate::model::{Id as TaskId, List, Priority, SortBy, Status, Task, TaskDetails, TaskStore};
+use crate::model::{Id as TaskId, List, Priority, SortBy, Status, Task, TaskDetails, TaskPlace, TaskStore};
 use crate::state::{priority_rank, AppState, Selection, Smart};
 use crate::theme::{self, Palette};
 use crate::views::{self, DragTask};
@@ -125,7 +125,7 @@ impl GroupBy {
         match self {
             GroupBy::Status => "Group by task status",
             GroupBy::Priority => "Group by priority level",
-            GroupBy::List => "One column per list, ordered like the sidebar",
+            GroupBy::List => "One column per list, ordered like the sidebar, or per folder inside the one list shown",
             GroupBy::Due => "Group by due date",
         }
     }
@@ -246,6 +246,8 @@ enum ColKey {
     Status(Status),
     Priority(Priority),
     List(TaskId),
+    /// Of the one list shown: a folder in it, or its loose tasks.
+    Folder(TaskPlace),
     Due(DueBucket),
 }
 
@@ -256,7 +258,7 @@ const PRIORITY_COLUMNS: [Priority; 4] = [Priority::High, Priority::Medium, Prior
 /// every list; lists with a dangling folder are appended so no task is lost.
 fn board_lists<'a>(store: &'a TaskStore, sel: &Selection) -> Vec<&'a List> {
     match sel {
-        Selection::List(id) => store.list(*id).into_iter().collect(),
+        Selection::List(id) | Selection::TaskFolder { list: id, .. } => store.list(*id).into_iter().collect(),
         Selection::Folder(f) => store.lists_in(Some(*f)),
         Selection::Smart(_) | Selection::Tag(_) => {
             let mut v = store.lists_in(None);
@@ -271,6 +273,14 @@ fn board_lists<'a>(store: &'a TaskStore, sel: &Selection) -> Vec<&'a List> {
             }
             v
         }
+    }
+}
+
+/// The list whose folders are the columns: "List" with one list shown that has some.
+fn folder_columns<'a>(v: &View<'a>, sel: &Selection) -> Option<&'a List> {
+    match sel {
+        Selection::List(id) if v.group == GroupBy::List => v.store.list(*id).filter(|l| !l.folders.is_empty()),
+        _ => None,
     }
 }
 
@@ -465,6 +475,8 @@ struct View<'a> {
     selected: Option<TaskId>,
     /// Show a list pill on cards (several lists visible, not grouped by list).
     list_pills: bool,
+    /// Show the folder a card's task is in (within one list, not grouped by folder).
+    folder_pills: bool,
     /// Manual sort is in effect, so dragging inside a column reorders.
     manual: bool,
     /// Task currently being dragged (a `DragTask` payload exists).
@@ -609,7 +621,12 @@ fn board(ui: &mut egui::Ui, st: &mut AppState, bs: &mut BoardUi) {
             details: st.settings.shown_task_details(),
             tags: st.settings.show_task_tags,
             selected: st.selected_task,
-            list_pills: group != GroupBy::List && !matches!(st.selection, Selection::List(_)),
+            list_pills: group != GroupBy::List && st.selection.within_list().is_none(),
+            folder_pills: match st.selection {
+                Selection::List(_) => group != GroupBy::List,
+                Selection::TaskFolder { .. } => false,
+                _ => group == GroupBy::List,
+            },
             manual,
             drag,
             drag_info: drag.and_then(|id| store.task(id)).map(|t| (t.list, t.is_done())),
@@ -689,7 +706,13 @@ fn build_columns<'a>(
         accepts: true,
         reorder: true,
     };
+    let folders = folder_columns(v, sel);
     let mut cols: Vec<Column<'a>> = match v.group {
+        GroupBy::List if folders.is_some() => folders
+            .into_iter()
+            .flat_map(|l| std::iter::once((None, l.name.as_str())).chain(l.folders.iter().map(|f| (Some(f.id), f.name.as_str()))).map(move |(folder, name)| (l, folder, name)))
+            .map(|(l, folder, name)| col(ColKey::Folder(TaskPlace { list: l.id, folder }), Cow::Borrowed(name), theme::rgb(l.color)))
+            .collect(),
         GroupBy::Status => Status::ALL
             .iter()
             .map(|&s| {
@@ -732,7 +755,7 @@ fn build_columns<'a>(
         let idx = match v.group {
             GroupBy::Status => Status::ALL.iter().position(|&s| s == t.status),
             GroupBy::Priority => Some(priority_rank(t.priority) as usize),
-            GroupBy::List => cols.iter().position(|c| c.key == ColKey::List(t.list)),
+            GroupBy::List => cols.iter().position(|c| c.key == ColKey::List(t.list) || c.key == ColKey::Folder(t.place())),
             GroupBy::Due => Some(DueBucket::of(t.due, v.today, v.wsm).index()),
         };
         if let Some(c) = idx.and_then(|i| cols.get_mut(i)) {
@@ -1202,6 +1225,10 @@ fn card_sig(v: &View, t: &Task, w: f32) -> u64 {
     if v.list_pills {
         v.store.list(t.list).map(|l| l.name.as_str()).hash(&mut h);
     }
+    v.folder_pills.hash(&mut h);
+    if v.list_pills || v.folder_pills {
+        t.folder.and_then(|f| v.store.task_folder(t.list, f)).map(|f| f.name.as_str()).hash(&mut h);
+    }
     t.important.hash(&mut h);
     h.finish()
 }
@@ -1272,6 +1299,11 @@ fn layout_meta(painter: &Painter, v: &View, t: &Task, max_w: f32, out: &mut Vec<
     if d.list && v.list_pills {
         if let Some(l) = v.store.list(t.list) {
             push(widgets::ellipsize(&l.name, 20), pal.muted, Lead::Dot(theme::rgb(l.color)), Tip::List);
+        }
+    }
+    if d.list && (v.list_pills || v.folder_pills) {
+        if let Some(f) = t.folder.and_then(|f| v.store.task_folder(t.list, f)) {
+            push(widgets::ellipsize(&f.name, 20), pal.muted, Lead::Icon(Icon::Folder, pal.muted), Tip::List);
         }
     }
     if t.important {
@@ -1410,12 +1442,7 @@ fn meta_tooltip(ui: &mut egui::Ui, v: &View, t: &Task, tip: Tip) {
             ui.label(all.join("  "));
         }
         Tip::List => {
-            if let Some(l) = v.store.list(t.list) {
-                match l.folder.and_then(|f| v.store.folder(f)) {
-                    Some(f) => ui.label(format!("List: {} / {}", f.name, l.name)),
-                    None => ui.label(format!("List: {}", l.name)),
-                };
-            }
+            ui.label(format!("List: {}", v.store.place_path(t.place())));
         }
         Tip::Important => {
             ui.label("Marked important");
@@ -1490,6 +1517,7 @@ fn drop_task(st: &mut AppState, id: TaskId, key: ColKey, place: Option<Place>, h
             }
         }
         ColKey::List(l) => changed = st.store.move_to_list(id, l),
+        ColKey::Folder(to) => changed = st.store.move_task(id, to),
         ColKey::Due(b) => {
             if DueBucket::of(before.due, st.today, st.settings.week_starts_monday) != b {
                 if let Some(new_due) = b.drop_due(st.today, st.settings.week_starts_monday) {
@@ -1521,11 +1549,13 @@ fn create_in_column(st: &mut AppState, key: ColKey, title: &str, place: Option<P
     if title.is_empty() {
         return None;
     }
-    let list = match key {
-        ColKey::List(l) if st.store.list(l).is_some() => l,
-        _ => st.default_list_for_selection(),
+    let to = match key {
+        // With one folder shown, its list is the only column.
+        ColKey::List(l) if st.store.list(l).is_some() => Some(st.default_place_for_selection()).filter(|p| p.list == l).unwrap_or(TaskPlace::list(l)),
+        ColKey::Folder(to) if st.store.list(to.list).is_some() => to,
+        _ => st.default_place_for_selection(),
     };
-    let id = add_task_for_view(st, list, title);
+    let id = add_task_for_view(st, to, title);
     match key {
         ColKey::Status(s) => {
             if s != Status::Todo {
@@ -1537,7 +1567,7 @@ fn create_in_column(st: &mut AppState, key: ColKey, title: &str, place: Option<P
                 t.priority = p;
             }
         }
-        ColKey::List(_) => {}
+        ColKey::List(_) | ColKey::Folder(_) => {}
         ColKey::Due(b) => {
             if let Some(d) = b.drop_due(st.today, st.settings.week_starts_monday) {
                 if let Some(t) = st.store.task_mut(id) {
@@ -1557,10 +1587,10 @@ fn create_in_column(st: &mut AppState, key: ColKey, title: &str, place: Option<P
 // Helpers shared with the Matrix view
 // ---------------------------------------------------------------------------
 
-/// Create a task for the current view: in `list`, plus whatever makes it
+/// Create a task for the current view: in `to`, plus whatever makes it
 /// appear in the current smart list or tag (Today/Next 7 days → due today,
 /// Important → important, #tag → tagged).
-pub(crate) fn add_task_for_view(st: &mut AppState, list: TaskId, title: &str) -> TaskId {
+pub(crate) fn add_task_for_view(st: &mut AppState, to: TaskPlace, title: &str) -> TaskId {
     enum Extra {
         DueToday,
         Important,
@@ -1574,7 +1604,7 @@ pub(crate) fn add_task_for_view(st: &mut AppState, list: TaskId, title: &str) ->
         _ => Extra::Nothing,
     };
     let today = st.today;
-    let id = st.store.add_task(list, title);
+    let id = st.store.add_task_in(to, title);
     if let Some(t) = st.store.task_mut(id) {
         match extra {
             Extra::DueToday => t.due = Some(today),
@@ -2382,6 +2412,32 @@ mod ui_tests {
         h.st.settings.show_completed = true;
         h.frames(2);
         assert!(h.shows("alpha"));
+    }
+
+    #[test]
+    fn one_list_with_folders_has_a_column_for_each() {
+        let (mut h, l, [a, _, _]) = setup();
+        set_group(&mut h, GroupBy::List);
+        assert!(h.has_widget(zone_id(ColKey::List(l))));
+        let tests = h.st.store.add_task_folder(l, "Tests").unwrap();
+        let to = TaskPlace { list: l, folder: Some(tests) };
+        h.st.store.move_task(a, to);
+        h.frames(2);
+        assert!(h.has_widget(zone_id(ColKey::Folder(TaskPlace::list(l)))) && h.has_widget(zone_id(ColKey::Folder(to))));
+        assert!(h.shows("Tests"));
+        assert!(h.has_widget(card_id(a)));
+    }
+
+    #[test]
+    fn a_card_added_with_a_folder_shown_stays_in_it() {
+        let (mut h, _, _) = setup();
+        let l = h.st.store.add_list("AP Calc", None);
+        let to = TaskPlace { list: l, folder: h.st.store.add_task_folder(l, "Tests") };
+        for (sel, place) in [(Selection::TaskFolder { list: l, folder: to.folder.unwrap() }, to), (Selection::List(l), TaskPlace::list(l))] {
+            h.st.selection = sel;
+            let id = create_in_column(&mut h.st, ColKey::List(l), "Unit 3", None).unwrap();
+            assert_eq!(h.st.store.task(id).unwrap().place(), place);
+        }
     }
 
     #[test]

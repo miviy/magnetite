@@ -592,8 +592,8 @@ pub enum NavMark {
     Icon(crate::icons::Icon, Option<Color32>),
     /// A list's colour.
     Dot(Color32),
-    /// A collapsible group (open or closed).
-    Disclosure(bool),
+    /// A collapsible group (open or closed), in a colour of its own if it has one.
+    Disclosure(bool, Option<Color32>),
 }
 
 /// Background of a navigation row or list item: the selection tint, the hover
@@ -623,7 +623,7 @@ pub fn paint_mark(ui: &egui::Ui, center: egui::Pos2, mark: NavMark, selected: bo
         NavMark::Dot(c) => {
             painter.circle_filled(center, 4.0, c);
         }
-        NavMark::Disclosure(open) => crate::icons::disclosure(painter, center, open, muted),
+        NavMark::Disclosure(open, color) => crate::icons::disclosure(painter, center, open, color.unwrap_or(muted)),
     }
 }
 

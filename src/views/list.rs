@@ -4,7 +4,8 @@
 //!   Today / Completed today for *Today*, one group per day for *Next 7 days*,
 //!   one group per list (sidebar order) for multi-list selections, per
 //!   completion day for *Completed*, and just a "Completed" divider inside a
-//!   single list. Group headers can be clicked to collapse them.
+//!   single list. A list with folders shows its loose tasks, then one group
+//!   per folder, empty ones too. Group headers can be clicked to collapse them.
 //! * **Virtualized**: tasks and headers share one row height, so only the
 //!   rows inside the viewport are laid out and painted. Thousands of tasks
 //!   cost almost nothing per frame and no per-task strings are built for
@@ -29,7 +30,7 @@ use eframe::egui::{
 };
 
 use crate::icons::{self, Icon};
-use crate::model::{Id, SortBy, Task, TaskDetails, TaskStore};
+use crate::model::{Id, SortBy, Task, TaskDetails, TaskPlace, TaskStore};
 use crate::shortcuts::Action as Shortcut;
 use crate::state::{AppState, Selection, Smart};
 use crate::theme::{self, Palette};
@@ -64,8 +65,10 @@ const AUTOSCROLL_EDGE: f32 = 28.0;
 /// How the current selection is grouped.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Grouping {
-    /// Single list: no headers except a "Completed" divider.
+    /// Single list, or one folder of it: no headers except a "Completed" divider.
     Plain,
+    /// Single list with folders: its loose tasks, then one group per folder.
+    ByFolder(Id),
     /// Smart "Today": Overdue / Today / Completed today.
     Today,
     /// Smart "Next 7 days": one group per due day (Overdue first).
@@ -76,12 +79,13 @@ enum Grouping {
     ByCompletion,
 }
 
-fn grouping_for(sel: &Selection) -> Grouping {
+fn grouping_for(sel: &Selection, store: &TaskStore) -> Grouping {
     match sel {
+        Selection::List(id) if store.list(*id).is_some_and(|l| !l.folders.is_empty()) => Grouping::ByFolder(*id),
         Selection::Smart(Smart::Today) => Grouping::Today,
         Selection::Smart(Smart::Upcoming) => Grouping::ByDay,
         Selection::Smart(Smart::Completed) => Grouping::ByCompletion,
-        Selection::List(_) => Grouping::Plain,
+        Selection::List(_) | Selection::TaskFolder { .. } => Grouping::Plain,
         Selection::Smart(Smart::All | Smart::Important | Smart::Someday) | Selection::Folder(_) | Selection::Tag(_) => {
             Grouping::ByList
         }
@@ -95,6 +99,8 @@ enum GroupKey {
     Overdue,
     Day(NaiveDate),
     List(Id),
+    /// A folder inside a list: the list and the folder.
+    Folder(Id, Id),
     Completed,
     CompletedOn(Option<NaiveDate>),
 }
@@ -178,6 +184,11 @@ fn group_key(grouping: Grouping, t: &Task, today: NaiveDate) -> Option<GroupKey>
                 Plain
             }
         }
+        Grouping::ByFolder(list) => match t.folder {
+            _ if t.is_done() => Completed,
+            Some(f) => Folder(list, f),
+            None => Plain,
+        },
         Grouping::Today => {
             if t.is_done() {
                 // Only what was finished today belongs to "Today".
@@ -214,15 +225,18 @@ fn group_key(grouping: Grouping, t: &Task, today: NaiveDate) -> Option<GroupKey>
     })
 }
 
-/// Sort key of a group. The third component breaks ties between lists that
+/// Sort key of a group; `ranks` has the positions of the lists, or of the
+/// folders. The third component breaks ties between lists that
 /// (unexpectedly) have no sidebar position so they never interleave.
 fn group_rank(key: GroupKey, ranks: &[(Id, u32)]) -> (u8, i64, u64) {
     match key {
         GroupKey::Overdue => (0, 0, 0),
         GroupKey::Plain => (1, 0, 0),
         GroupKey::Day(d) => (1, d.num_days_from_ce() as i64, 0),
-        GroupKey::List(l) => {
-            let r = ranks.binary_search_by_key(&l, |e| e.0).map(|i| ranks[i].1 as i64).unwrap_or(i64::MAX);
+        GroupKey::List(l) | GroupKey::Folder(_, l) => {
+            // Loose tasks (`Plain`) come before the first folder.
+            let first = i64::from(matches!(key, GroupKey::Folder(..)));
+            let r = ranks.binary_search_by_key(&l, |e| e.0).map(|i| ranks[i].1 as i64 + first).unwrap_or(i64::MAX);
             (1, r, l)
         }
         GroupKey::CompletedOn(Some(d)) => (1, -(d.num_days_from_ce() as i64), 0),
@@ -234,18 +248,29 @@ fn group_rank(key: GroupKey, ranks: &[(Id, u32)]) -> (u8, i64, u64) {
 /// Flatten the (already filtered and sorted) ids into header + task rows.
 /// Groups are ordered by [`group_rank`]; inside a group the relative order of
 /// `ids` (the user's chosen sort) is kept. Collapsed groups keep their header
-/// (with the full count) but contribute no task rows.
+/// (with the full count) but contribute no task rows. A list's folders have a
+/// header even when they are empty.
 fn build_rows(store: &TaskStore, grouping: Grouping, today: NaiveDate, ids: &[Id], collapsed: &[GroupKey]) -> Vec<Row> {
     let lookup = TaskLookup::new(&store.tasks);
-    let ranks = if grouping == Grouping::ByList { list_ranks(store) } else { Vec::new() };
-    // (group rank, group, task id, index hint)
-    type Item = ((u8, i64, u64), GroupKey, Id, u32);
+    // (group rank, group, task id and index hint; none only makes the header)
+    type Item = ((u8, i64, u64), GroupKey, Option<(Id, u32)>);
     let mut items: Vec<Item> = Vec::with_capacity(ids.len());
+    let ranks = match grouping {
+        Grouping::ByList => list_ranks(store),
+        Grouping::ByFolder(list) => {
+            let folders = store.list(list).map_or(&[][..], |l| &l.folders);
+            let mut ranks: Vec<(Id, u32)> = folders.iter().zip(0..).map(|(f, i)| (f.id, i)).collect();
+            ranks.sort_unstable_by_key(|e| e.0);
+            items.extend(folders.iter().map(|f| GroupKey::Folder(list, f.id)).map(|key| (group_rank(key, &ranks), key, None)));
+            ranks
+        }
+        _ => Vec::new(),
+    };
     for &id in ids {
         let Some(i) = lookup.index_of(id) else { continue };
         let Some(t) = store.tasks.get(i) else { continue };
         let Some(key) = group_key(grouping, t, today) else { continue };
-        items.push((group_rank(key, &ranks), key, id, i as u32));
+        items.push((group_rank(key, &ranks), key, Some((id, i as u32))));
     }
     // Stable: keeps the query's order inside each group.
     items.sort_by_key(|e| e.0);
@@ -258,7 +283,7 @@ fn build_rows(store: &TaskStore, grouping: Grouping, today: NaiveDate, ids: &[Id
     let mut rows: Vec<Row> = Vec::with_capacity(items.len() + 8);
     // (key, index of its header row, collapsed)
     let mut current: Option<(GroupKey, Option<usize>, bool)> = None;
-    for (_, key, id, idx) in items {
+    for (_, key, task) in items {
         let (header, is_collapsed) = match current {
             Some((k, h, c)) if k == key => (h, c),
             _ => {
@@ -271,6 +296,7 @@ fn build_rows(store: &TaskStore, grouping: Grouping, today: NaiveDate, ids: &[Id
                 (h, c)
             }
         };
+        let Some((id, idx)) = task else { continue };
         if let Some(Row::Header { count, .. }) = header.and_then(|h| rows.get_mut(h)) {
             *count += 1;
         }
@@ -292,6 +318,7 @@ fn group_label(key: GroupKey, grouping: Grouping, today: NaiveDate, store: &Task
             Some(list) => (list.name.clone(), list.folder.and_then(|f| store.folder(f)).map(|f| f.name.clone())),
             None => ("List".into(), None),
         },
+        GroupKey::Folder(l, f) => (store.task_folder(l, f).map_or_else(|| "Folder".into(), |f| f.name.clone()), None),
         GroupKey::Completed if grouping == Grouping::Today => ("Completed today".into(), None),
         GroupKey::Completed => ("Completed".into(), None),
         GroupKey::CompletedOn(Some(d)) => (completed_day_label(d, today), None),
@@ -379,10 +406,10 @@ fn reorder_anchor(store: &TaskStore, src: Id, target: Id, after: bool) -> Option
 /// What dropping a dragged task onto a row or header would do.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum DropAction {
-    /// Put `src` before/after `target` (moving it into `list` if needed).
-    Place { list: Id, target: Id, after: bool },
-    /// Move to another list (appended at its end).
-    MoveToList(Id),
+    /// Put `src` before/after `target` (moving it to `to` if needed).
+    Place { to: TaskPlace, target: Id, after: bool },
+    /// Move to another list or folder (appended at its end).
+    Move(TaskPlace),
     /// Change the due date.
     Reschedule(NaiveDate),
 }
@@ -400,11 +427,22 @@ fn drop_on_task(
     if src.id == target.id || src.is_done() != target.is_done() {
         return None;
     }
+    // Beside a task of its own list it keeps its folder, unless the rows are
+    // in folders and it goes among those of another one.
+    let kept = if src.list == target.list { src.place() } else { TaskPlace::list(target.list) };
     match grouping {
-        Grouping::Plain => manual.then_some(DropAction::Place { list: target.list, target: target.id, after }),
+        Grouping::Plain => manual.then_some(DropAction::Place { to: kept, target: target.id, after }),
+        Grouping::ByFolder(_) => {
+            let to = if key == GroupKey::Completed { kept } else { target.place() };
+            if manual {
+                Some(DropAction::Place { to, target: target.id, after })
+            } else {
+                (to != src.place()).then_some(DropAction::Move(to))
+            }
+        }
         Grouping::ByList => match key {
-            GroupKey::List(_) if manual => Some(DropAction::Place { list: target.list, target: target.id, after }),
-            GroupKey::List(l) if src.list != l => Some(DropAction::MoveToList(l)),
+            GroupKey::List(_) if manual => Some(DropAction::Place { to: kept, target: target.id, after }),
+            GroupKey::List(l) if src.list != l => Some(DropAction::Move(TaskPlace::list(l))),
             _ => None,
         },
         Grouping::Today | Grouping::ByDay => match key {
@@ -422,7 +460,11 @@ fn drop_on_header(grouping: Grouping, src: &Task, key: GroupKey) -> Option<DropA
     }
     match (grouping, key) {
         (Grouping::Today | Grouping::ByDay, GroupKey::Day(d)) if src.due != Some(d) => Some(DropAction::Reschedule(d)),
-        (Grouping::ByList, GroupKey::List(l)) if src.list != l => Some(DropAction::MoveToList(l)),
+        (Grouping::ByList, GroupKey::List(l)) if src.list != l => Some(DropAction::Move(TaskPlace::list(l))),
+        (Grouping::ByFolder(_), GroupKey::Folder(list, f)) => {
+            let to = TaskPlace { list, folder: Some(f) };
+            (src.place() != to).then_some(DropAction::Move(to))
+        }
         _ => None,
     }
 }
@@ -471,6 +513,7 @@ fn empty_message(sel: &Selection, new_task_keys: &str) -> (String, String) {
         Selection::Smart(Smart::Someday) => ("No tasks without a due date".into(), add),
         Selection::Smart(Smart::Completed) => ("Nothing completed yet".into(), String::new()),
         Selection::List(_) => ("This list is empty".into(), add),
+        Selection::TaskFolder { .. } => ("No tasks in this folder yet".into(), add),
         Selection::Folder(_) => ("No tasks in this folder yet".into(), add),
         Selection::Tag(t) => (format!("No open tasks tagged #{t}"), "Right-click a task to tag it, or type #name when adding one".into()),
     }
@@ -635,12 +678,16 @@ pub fn show(ui: &mut egui::Ui, st: &mut AppState) {
         }
     }
 
-    let grouping = grouping_for(&st.selection);
+    let grouping = grouping_for(&st.selection, &st.store);
     let manual = st.settings.sort == SortBy::Manual;
     ls.sync_completed(st.settings.completed_open);
     let ids = st.query(false);
     let mut rows = build_rows(&st.store, grouping, st.today, &ids, &ls.collapsed);
     drop(ids);
+    if st.filter.is_active() {
+        // Only folders with something that matches.
+        rows.retain(|r| !matches!(r, Row::Header { count: 0, .. }));
+    }
 
     // Keep a just-completed task visible (struck through) for a moment.
     if let Some(rd) = ls.recent_done {
@@ -670,7 +717,7 @@ pub fn show(ui: &mut egui::Ui, st: &mut AppState) {
         row_height: if st.settings.compact_task_rows { COMPACT_ROW_HEIGHT } else { COMFORTABLE_ROW_HEIGHT },
         grouping,
         manual,
-        reorderable: grouping == Grouping::Plain && manual,
+        reorderable: matches!(grouping, Grouping::Plain | Grouping::ByFolder(_)) && manual,
         show_list_pill: matches!(grouping, Grouping::Today | Grouping::ByDay | Grouping::ByCompletion),
         pal,
         dragging: egui::DragAndDrop::payload::<DragTask>(&ctx).map(|p| p.0),
@@ -741,6 +788,7 @@ fn scroll_salt(sel: &Selection) -> egui::Id {
         Selection::Smart(s) => base.with(("smart", *s)),
         Selection::List(id) => base.with(("list", *id)),
         Selection::Folder(id) => base.with(("folder", *id)),
+        Selection::TaskFolder { list, folder } => base.with(("task folder", *list, *folder)),
         Selection::Tag(t) => base.with(("tag", t.as_str())),
     }
 }
@@ -817,11 +865,11 @@ fn handle_keys(ctx: &egui::Context, st: &mut AppState, ls: &mut ListState, rows:
         return;
     }
     let selected = st.selected_task.filter(|s| rows.iter().any(|r| r.task_id() == Some(*s)));
-    let can_move = selected.is_some() && manual && matches!(grouping, Grouping::Plain | Grouping::ByList);
+    let can_move = selected.is_some() && manual && matches!(grouping, Grouping::Plain | Grouping::ByFolder(_) | Grouping::ByList);
     let wants = |a: Shortcut| match a {
         Shortcut::SelectPrevious | Shortcut::SelectNext | Shortcut::SelectFirst | Shortcut::SelectLast => true,
         Shortcut::RenameTask | Shortcut::DuplicateTask => selected.is_some(),
-        // Moving keeps the manual order (only shown in plain or by-list grouping).
+        // Moving keeps the manual order (not shown when grouped by date).
         Shortcut::MoveTaskUp | Shortcut::MoveTaskDown => can_move,
         _ => false,
     };
@@ -1014,7 +1062,11 @@ fn draw_header(
     v: &View,
     out: &mut FrameOut,
 ) {
-    let resp = ui.interact(rect, egui::Id::new(("tempo.list.header", key)), Sense::click());
+    let id = egui::Id::new(("tempo.list.header", key));
+    let resp = ui.interact(rect, id, Sense::click());
+    // The + of a folder, on top of its header.
+    let plus_rect = Rect::from_center_size(pos2(rect.right() - STAR_W / 2.0, rect.center().y + 2.0), vec2(STAR_W - 4.0, 26.0));
+    let plus = matches!(key, GroupKey::Folder(..)).then(|| ui.interact(plus_rect, id.with("add"), Sense::click()));
     if ui.is_rect_visible(rect) {
         let pal = &v.pal;
         let painter = ui.painter();
@@ -1028,9 +1080,16 @@ fn draw_header(
             painter.circle_filled(pos2(x + 4.0, cy), 4.0, widgets::list_color(&st.store, l));
             x += 14.0;
         }
+        if let Some(plus) = &plus {
+            icons::paint_sized(painter, pos2(x + 6.0, cy), Icon::Folder, pal.muted, 13.0);
+            x += 19.0;
+            if v.dragging.is_none() && ui.rect_contains_pointer(rect) {
+                icons::paint(painter, plus_rect.center(), Icon::Plus, if plus.hovered() { vis.text_color() } else { pal.muted });
+            }
+        }
         let (label, detail) = group_label(key, v.grouping, st.today, &st.store);
         let label_color = if key == GroupKey::Overdue { pal.danger } else { vis.text_color() };
-        let max_x = rect.right() - 8.0;
+        let max_x = rect.right() - if plus.is_some() { STAR_W } else { 8.0 };
         let mut job = LayoutJob::single_section(label, TextFormat::simple(theme::bold(13.0), label_color));
         job.wrap = TextWrapping::truncate_at_width((max_x - x).max(10.0));
         let g = painter.layout_job(job);
@@ -1051,8 +1110,14 @@ fn draw_header(
         painter.hline(rect.left()..=rect.right(), rect.bottom() - 0.5, Stroke::new(1.0, pal.border));
     }
     let resp = resp.on_hover_text(if collapsed { "Expand group" } else { "Collapse group" });
+    if let GroupKey::Folder(list, folder) = key {
+        if plus.is_some_and(|p| p.on_hover_text("Add a task to this folder").clicked()) {
+            crate::views::add_to_folder(st, list, folder);
+        }
+        resp.context_menu(|ui| crate::views::task_folder_menu(ui, st, list, folder));
+    }
 
-    // Dropping a task onto a day / list header reschedules / moves it.
+    // Dropping a task onto a day / list / folder header reschedules / moves it.
     if let Some(src) = v.dragging {
         if resp.contains_pointer() {
             let action = st.store.task(src).and_then(|t| drop_on_header(v.grouping, t, key));
@@ -1118,7 +1183,10 @@ fn draw_task(
         GroupKey::Day(d) if task.due == Some(d) => Some(d),
         _ => None,
     };
-    let has_meta = has_meta(task, st.settings.shown_task_details(), v.show_list_pill, st.settings.show_task_tags, group_day.is_some());
+    // Its folder, unless a header or the page's title says it.
+    let show_folder = task.folder.is_some() && !matches!(key, GroupKey::Folder(..)) && !matches!(st.selection, Selection::TaskFolder { .. });
+    let show_list = v.show_list_pill || show_folder;
+    let has_meta = has_meta(task, st.settings.shown_task_details(), show_list, st.settings.show_task_tags, group_day.is_some());
     let mut title_cy = rect.center().y;
     if ui.is_rect_visible(rect) {
         let pal = &v.pal;
@@ -1171,7 +1239,7 @@ fn draw_task(
             painter.galley(pos2(text_x, title_top), galley, title_color);
         }
         if has_meta {
-            let meta = Meta { x0: text_x, cy: rect.center().y + 10.0, max_x: rect.right() - STAR_W, show_list: v.show_list_pill, group_day };
+            let meta = Meta { x0: text_x, cy: rect.center().y + 10.0, max_x: rect.right() - STAR_W, show_list: v.show_list_pill, show_folder, group_day };
             paint_meta(&painter, st, task, pal, meta);
         }
 
@@ -1241,7 +1309,7 @@ fn draw_task(
                     },
                     _ => Indicator::Outline(rect.shrink2(vec2(2.0, 1.0))),
                 });
-                if !matches!(action, DropAction::Place { list, .. } if st.store.task(src).is_some_and(|t| t.list == list)) {
+                if !matches!(action, DropAction::Place { to, .. } if st.store.task(src).is_some_and(|t| t.place() == to)) {
                     out.drop_hint = Some(drop_hint(st, action));
                 }
                 if resp.dnd_release_payload::<DragTask>().is_some() {
@@ -1306,6 +1374,8 @@ struct Meta {
     cy: f32,
     max_x: f32,
     show_list: bool,
+    /// The task is in a folder that the view doesn't say.
+    show_folder: bool,
     /// The due date named by the group header, if the task is due that day.
     group_day: Option<NaiveDate>,
 }
@@ -1425,7 +1495,13 @@ fn paint_meta(painter: &egui::Painter, st: &AppState, t: &Task, pal: &Palette, m
     }
     if d.list && m.show_list {
         if let Some(l) = st.store.list(t.list) {
-            if !put(MetaItem::List(theme::rgb(l.color), l.name.clone())) {
+            if !put(MetaItem::List(theme::rgb(l.color), st.store.place_name(t.place()))) {
+                return;
+            }
+        }
+    } else if d.list && m.show_folder {
+        if let Some(f) = t.folder.and_then(|f| st.store.task_folder(t.list, f)) {
+            if !put(MetaItem::Icon(Icon::Folder, Some(f.name.clone()), pal.muted)) {
                 return;
             }
         }
@@ -1446,18 +1522,15 @@ fn paint_meta(painter: &egui::Painter, st: &AppState, t: &Task, pal: &Palette, m
 
 fn drop_hint(st: &AppState, action: DropAction) -> String {
     match action {
-        DropAction::Place { list, .. } | DropAction::MoveToList(list) => {
-            let name = st.store.list(list).map(|l| l.name.as_str()).unwrap_or("list");
-            format!("Move to {name}")
-        }
+        DropAction::Place { to, .. } | DropAction::Move(to) => format!("Move to {}", st.store.place_name(to)),
         DropAction::Reschedule(d) => format!("Reschedule to {}", widgets::friendly_date(d, st.today)),
     }
 }
 
 fn apply_drop(st: &mut AppState, src: Id, action: DropAction) {
     match action {
-        DropAction::Place { list, target, after } => {
-            let moved = st.store.move_to_list(src, list);
+        DropAction::Place { to, target, after } => {
+            let moved = st.store.move_task(src, to);
             let before = reorder_anchor(&st.store, src, target, after);
             st.store.reorder(src, before);
             if moved {
@@ -1465,8 +1538,8 @@ fn apply_drop(st: &mut AppState, src: Id, action: DropAction) {
                 st.toast(hint.replace("Move to", "Moved to"));
             }
         }
-        DropAction::MoveToList(list) => {
-            st.store.move_to_list(src, list);
+        DropAction::Move(to) => {
+            st.store.move_task(src, to);
             let hint = drop_hint(st, action);
             st.toast(hint.replace("Move to", "Moved to"));
         }
@@ -1650,6 +1723,47 @@ mod tests {
         );
     }
 
+    /// A list with a loose task, one in Tests, and an empty Homework.
+    fn with_folders() -> (TaskStore, Id, [Id; 2], [Id; 2]) {
+        let (mut s, l, _) = store_with(0);
+        let folders = ["Tests", "Homework"].map(|n| s.add_task_folder(l, n).unwrap());
+        let tasks = [s.add_task_in(TaskPlace { list: l, folder: Some(folders[0]) }, "a"), s.add_task(l, "b")];
+        (s, l, folders, tasks)
+    }
+
+    #[test]
+    fn a_list_shows_loose_tasks_then_every_folder() {
+        let (mut s, l, [tests, homework], [a, b]) = with_folders();
+        let today = d(2026, 11, 20);
+        let grouping = grouping_for(&Selection::List(l), &s);
+        assert_eq!(grouping, Grouping::ByFolder(l));
+        assert_eq!(grouping_for(&Selection::TaskFolder { list: l, folder: tests }, &s), Grouping::Plain);
+        let header = |f: Id, n: &str| format!("HFolder({l}, {f}):{n}");
+        let rows = build_rows(&s, grouping, today, &[a, b], &[]);
+        assert_eq!(keys(&rows), [format!("T{b}"), header(tests, "1"), format!("T{a}"), header(homework, "0")]);
+        // In their new order, folded away, and with done tasks at the end.
+        s.move_task_folder(l, homework, -1);
+        let c = s.add_task_in(TaskPlace { list: l, folder: Some(homework) }, "c");
+        s.set_status(c, Status::Done);
+        let rows = build_rows(&s, grouping, today, &[a, b, c], &[GroupKey::Folder(l, tests)]);
+        assert_eq!(keys(&rows), [format!("T{b}"), header(homework, "0"), header(tests, "1c"), "HCompleted:1".into(), format!("T{c}")]);
+    }
+
+    #[test]
+    fn dropping_moves_between_folders_and_out_of_them() {
+        let (s, l, [tests, homework], [a, b]) = with_folders();
+        let (ta, tb) = (s.task(a).unwrap(), s.task(b).unwrap());
+        let by = Grouping::ByFolder(l);
+        let place = |f| TaskPlace { list: l, folder: f };
+        assert_eq!(drop_on_header(by, ta, GroupKey::Folder(l, homework)), Some(DropAction::Move(place(Some(homework)))));
+        assert_eq!(drop_on_header(by, ta, GroupKey::Folder(l, tests)), None);
+        let on = |src, key, target, manual| drop_on_task(by, manual, src, target, key, true);
+        assert_eq!(on(ta, GroupKey::Plain, tb, true), Some(DropAction::Place { to: place(None), target: b, after: true }));
+        assert_eq!(on(tb, GroupKey::Folder(l, tests), ta, true), Some(DropAction::Place { to: place(Some(tests)), target: a, after: true }));
+        // Sorted by something else, the place among the rows means nothing.
+        assert_eq!(on(tb, GroupKey::Folder(l, tests), ta, false), Some(DropAction::Move(place(Some(tests)))));
+    }
+
     #[test]
     fn collapsed_groups_keep_header_and_count() {
         let (mut s, _, ids) = store_with(3);
@@ -1794,7 +1908,7 @@ mod tests {
         // Single list: reorder only in manual sort.
         assert_eq!(
             drop_on_task(Grouping::Plain, true, &ta, &tb, GroupKey::Plain, false),
-            Some(DropAction::Place { list: work, target: b, after: false })
+            Some(DropAction::Place { to: TaskPlace::list(work), target: b, after: false })
         );
         assert_eq!(drop_on_task(Grouping::Plain, false, &ta, &tb, GroupKey::Plain, false), None);
         // Never onto itself, never across done/open.
@@ -1803,11 +1917,11 @@ mod tests {
         // Grouped by list.
         assert_eq!(
             drop_on_task(Grouping::ByList, false, &ta, &tb, GroupKey::List(work), true),
-            Some(DropAction::MoveToList(work))
+            Some(DropAction::Move(TaskPlace::list(work)))
         );
         assert_eq!(
             drop_on_task(Grouping::ByList, true, &ta, &tb, GroupKey::List(work), true),
-            Some(DropAction::Place { list: work, target: b, after: true })
+            Some(DropAction::Place { to: TaskPlace::list(work), target: b, after: true })
         );
         let mut ta2 = ta.clone();
         ta2.list = work;
@@ -1826,7 +1940,7 @@ mod tests {
         assert_eq!(drop_on_task(Grouping::ByDay, false, &ta, &tb_day, GroupKey::Overdue, false), None);
         assert_eq!(drop_on_task(Grouping::ByCompletion, true, &tc, &tc.clone(), GroupKey::Completed, false), None);
         // Headers.
-        assert_eq!(drop_on_header(Grouping::ByList, &ta, GroupKey::List(work)), Some(DropAction::MoveToList(work)));
+        assert_eq!(drop_on_header(Grouping::ByList, &ta, GroupKey::List(work)), Some(DropAction::Move(TaskPlace::list(work))));
         assert_eq!(drop_on_header(Grouping::ByList, &ta, GroupKey::List(inbox)), None);
         assert_eq!(drop_on_header(Grouping::Today, &ta, GroupKey::Day(today)), Some(DropAction::Reschedule(today)));
         assert_eq!(drop_on_header(Grouping::Today, &tc, GroupKey::Day(today)), None);
@@ -1894,10 +2008,10 @@ mod tests {
 
     #[test]
     fn grouping_per_selection() {
-        assert_eq!(grouping_for(&Selection::Smart(Smart::Today)), Grouping::Today);
-        assert_eq!(grouping_for(&Selection::Smart(Smart::Upcoming)), Grouping::ByDay);
-        assert_eq!(grouping_for(&Selection::Smart(Smart::Completed)), Grouping::ByCompletion);
-        assert_eq!(grouping_for(&Selection::List(1)), Grouping::Plain);
+        assert_eq!(grouping_for(&Selection::Smart(Smart::Today), &TaskStore::default()), Grouping::Today);
+        assert_eq!(grouping_for(&Selection::Smart(Smart::Upcoming), &TaskStore::default()), Grouping::ByDay);
+        assert_eq!(grouping_for(&Selection::Smart(Smart::Completed), &TaskStore::default()), Grouping::ByCompletion);
+        assert_eq!(grouping_for(&Selection::List(1), &TaskStore::default()), Grouping::Plain);
         for sel in [
             Selection::Smart(Smart::All),
             Selection::Smart(Smart::Important),
@@ -1905,7 +2019,7 @@ mod tests {
             Selection::Folder(1),
             Selection::Tag("x".into()),
         ] {
-            assert_eq!(grouping_for(&sel), Grouping::ByList);
+            assert_eq!(grouping_for(&sel, &TaskStore::default()), Grouping::ByList);
         }
     }
 
@@ -2208,6 +2322,33 @@ mod ui_tests {
         h.idle(2);
         assert!(!h.st.store.dirty);
         assert!(!h.st.settings_dirty);
+    }
+
+    #[test]
+    fn folders_are_shown_in_the_list_and_only_matching_ones_while_filtering() {
+        let painted = |output: &egui::FullOutput, text: &str| {
+            output.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Text(t) if t.galley.text() == text))
+        };
+        let mut h = Harness::new();
+        let inbox = h.st.store.inbox_id();
+        h.st.selection = Selection::List(inbox);
+        let tests = h.st.store.add_task_folder(inbox, "Tests").unwrap();
+        h.st.store.add_task_folder(inbox, "Homework").unwrap();
+        // The setting is about the sidebar only.
+        h.st.settings.sidebar_list_folders = false;
+        h.idle(2);
+        let out = h.frame_dt(0.1, vec![]);
+        assert!(painted(&out, "Tests") && painted(&out, "Homework"), "a list with folders and no tasks");
+        h.st.store.add_task_in(TaskPlace { list: inbox, folder: Some(tests) }, "Unit 1");
+        h.st.filter.text = "unit".into();
+        h.idle(2);
+        let out = h.frame_dt(0.1, vec![]);
+        assert!(painted(&out, "Unit 1") && painted(&out, "Tests") && !painted(&out, "Homework"));
+        // A folder deleted while it is shown leaves its list.
+        h.st.selection = Selection::TaskFolder { list: inbox, folder: tests };
+        h.st.store.delete_task_folder(inbox, tests);
+        h.idle(1);
+        assert_eq!(h.st.selection, Selection::List(inbox));
     }
 
     #[test]

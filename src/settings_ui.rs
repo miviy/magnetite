@@ -765,7 +765,8 @@ fn lowercase_first(s: &str) -> String {
 }
 
 /// All tasks as Markdown: top-level lists first (`##`), then each folder
-/// (`##`) with its lists (`###`), in sidebar order. Each task is a checkbox
+/// (`##`) with its lists (`###`), in sidebar order. The folders inside a list
+/// are one heading level below it. Each task is a checkbox
 /// line with its metadata, followed by indented subtasks and notes.
 pub fn export_markdown(store: &TaskStore) -> String {
     let mut out = String::with_capacity(64 + store.tasks.len() * 80);
@@ -794,8 +795,16 @@ fn write_list(out: &mut String, store: &TaskStore, list: &List, heading: &str) {
         return;
     }
     tasks.sort_by_key(|t| (t.is_done(), t.order, t.id));
-    for t in tasks {
+    // Loose tasks, then each folder's under its own heading.
+    for t in tasks.iter().filter(|t| t.folder.is_none()) {
         write_task(out, t);
+    }
+    for f in &list.folders {
+        let mut tasks = tasks.iter().filter(|t| t.folder == Some(f.id)).peekable();
+        if tasks.peek().is_some() {
+            let _ = write!(out, "\n{heading}# {}\n\n", one_line(&f.name));
+            tasks.for_each(|t| write_task(out, t));
+        }
     }
 }
 
@@ -919,6 +928,17 @@ mod tests {
             \n## Empty folder\n\
             \n_No lists_\n";
         assert_eq!(md, expected);
+    }
+
+    #[test]
+    fn export_puts_folders_inside_a_list_under_it() {
+        let mut s = TaskStore::with_defaults();
+        let inbox = s.inbox_id();
+        let tests = s.add_task_folder(inbox, "Tests").unwrap();
+        s.add_task_folder(inbox, "Empty").unwrap();
+        s.add_task_in(crate::model::TaskPlace { list: inbox, folder: Some(tests) }, "Unit 1");
+        s.add_task(inbox, "Loose");
+        assert_eq!(export_markdown(&s), "# Magnetite tasks\n\n## Inbox\n\n- [ ] Loose\n\n### Tests\n\n- [ ] Unit 1\n");
     }
 
     #[test]

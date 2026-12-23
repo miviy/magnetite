@@ -1092,6 +1092,27 @@ decoding, textures) and `view` (layout and drawing in the editor and reading vie
   folders, and the search waits on that question. One search runs at a time; paths asked for
   meanwhile wait in `ImageCache::found` and are searched for together next (`next_search`).
 
+## Folders inside lists
+
+* `model::Folder` holds lists. `model::TaskFolder` is a folder inside one list, kept in
+  `List::folders` in the order shown. The UI calls both "folder"; code must not mix their ids.
+* `Task::folder` is a folder of the task's own list, `None` when it is loose. Change the two
+  together with `TaskStore::move_task(id, TaskPlace)`; code that sets `list` itself must clear
+  `folder`. `normalize` makes a task loose if its list lacks the folder, and `valid_place` does
+  the same for a place that may be out of date (a version, an undo, the archive).
+* Folder ids mean something only within their list but come from `alloc_id`, so the id of a
+  deleted folder never leads into another one.
+* Nothing is written for lists and tasks without folders, so older files load and save as before.
+  0.12.0 and earlier ignore the fields and drop them when they save: the tasks stay, loose.
+* The list's own window always shows every folder, empty ones too, except while filtering.
+  `Settings::sidebar_list_folders` only decides about the sidebar, in `MagnetiteApp::list_row`;
+  `List::folders_collapsed` folds one list's away there.
+* An archived task whose folder is gone goes into the list's folder of that name, or gets it back
+  from the list saved with it. One that lands in a folder of another name says so: after an older
+  tasks file is put back, the id may be another folder's.
+* egui's `dnd_release_payload::<T>` takes away a payload of any type. Ask `dnd_hover_payload::<T>`
+  first where a row also takes other drops.
+
 ## Notebooks and folders
 
 * Both are ordinary directories of the notes folder, nested up to `store::MAX_DEPTH`, and either

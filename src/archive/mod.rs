@@ -8,7 +8,7 @@ use chrono::NaiveDate;
 use serde::{Deserialize, Serialize};
 
 use crate::events::{Calendar, Event};
-use crate::model::{Folder, Id, List, Status, Task, TaskStore};
+use crate::model::{Folder, Id, List, Status, Task, TaskFolder, TaskStore};
 use crate::plan::{Entry, Plan};
 use crate::state::AppState;
 use crate::storage::{record_bytes, record_fingerprint, Storage};
@@ -481,12 +481,20 @@ fn restore_records(st: &mut AppState, kind: Kind, keys: &[&Key], reopen: bool, r
         let restored: HashMap<_, _> = next.tasks.iter().enumerate().filter_map(|(i,t)| t.restored_from.map(|k| (k,i))).collect();
         for (hash, record, bytes) in selected {
             let committed = kind == Kind::Lists && next.pending_archive_cleanup.contains(&hash);
+            let mut archived_list = None;
             let mut tasks = match record {
                 Record::List(s) if committed => s.tasks,
                 Record::List(s) => {
-                    if next.list(s.list.id).is_some_and(|l| l != &s.list) || (ids.contains(&s.list.id) && next.list(s.list.id).is_none()) {
+                    // Its folders may differ: restoring one of its tasks alone
+                    // brings the list back as it was for that task.
+                    let same = |l: &List| *l == List { folders: l.folders.clone(), folders_collapsed: l.folders_collapsed, ..s.list.clone() };
+                    if next.list(s.list.id).is_some_and(|l| !same(l)) || (ids.contains(&s.list.id) && next.list(s.list.id).is_none()) {
                         report.warn(format!("{} is still archived. Its list ID is already used.", s.list.name));
                         continue;
+                    }
+                    archived_list = Some(s.list.clone());
+                    if next.list(s.list.id).is_some() {
+                        for f in &s.list.folders { add_folder(&mut next, &mut ids, s.list.id, f); }
                     }
                     restore_list(&mut next, &mut ids, s.list, s.folder, report);
                     next.pending_archive_cleanup.insert(hash);
@@ -515,13 +523,17 @@ fn restore_records(st: &mut AppState, kind: Kind, keys: &[&Key], reopen: bool, r
             };
             for saved in tasks.drain(..) {
                 let mut t = saved.task;
+                let original = saved.original_list.as_ref().or(archived_list.as_ref()).filter(|_| t.folder.is_some()).cloned();
                 let key = if kind == Kind::Lists { record_fingerprint(&serde_json::to_vec(&t)?) } else { hash };
                 if committed && !restored.contains_key(&key) { continue; }
                 // A crash after publishing a new archive but before saving
                 // the active store can leave the original in both places.
                 // Legacy records may legitimately reuse even identical IDs.
+                // Deleting its folder since then only made that one loose.
                 let duplicate = active.get(&t.id).filter(|&&i| {
-                    (kind == Kind::Lists || saved.original_list.is_some()) && next.tasks[i] == t
+                    let now = &next.tasks[i];
+                    (kind == Kind::Lists || saved.original_list.is_some())
+                        && (*now == t || now.folder.is_none() && *now == Task { folder: None, ..t.clone() })
                 });
                 let id = if let Some(&index) = restored.get(&key).or(duplicate) {
                     let existing = &mut next.tasks[index];
@@ -541,6 +553,7 @@ fn restore_records(st: &mut AppState, kind: Kind, keys: &[&Key], reopen: bool, r
                             report.warn(format!("“{}” was restored to the inbox because its list is missing.", t.title));
                         }
                     }
+                    restore_folder(&mut next, &mut ids, &mut t, original.as_ref(), report);
                     if t.id == 0 || t.id == Id::MAX || !ids.insert(t.id) {
                         t.id = next.alloc_id();
                         ids.insert(t.id);
@@ -659,8 +672,44 @@ fn restore_list(next: &mut TaskStore, ids: &mut HashSet<Id>, mut list: List, fol
             report.warn(format!("Restored “{}” at the top level because its folder is missing.", list.name));
         }
     }
-    next.next_id = next.next_id.max(list.id.saturating_add(1));
+    let last = list.folders.iter().map(|f| f.id).fold(list.id, Id::max);
+    next.next_id = next.next_id.max(last.saturating_add(1));
     next.lists.push(list);
+}
+
+/// The folder of `list` that stands for the archived `f`: the one with its id,
+/// else one of its name, else `f` made again.
+fn add_folder(next: &mut TaskStore, ids: &mut HashSet<Id>, list: Id, f: &TaskFolder) -> Option<(Id, bool)> {
+    let folders = &next.list(list)?.folders;
+    if let Some(known) = folders.iter().find(|x| x.id == f.id).or_else(|| folders.iter().find(|x| x.name == f.name)) {
+        return Some((known.id, false));
+    }
+    let id = if f.id != 0 && f.id != Id::MAX && ids.insert(f.id) { f.id } else { next.alloc_id() };
+    ids.insert(id);
+    next.next_id = next.next_id.max(id.saturating_add(1));
+    next.list_mut(list)?.folders.push(TaskFolder { id, name: f.name.clone() });
+    Some((id, true))
+}
+
+/// A restored task goes back to its folder of the list, found in the list as
+/// it was archived (`original`), or is loose in the list if that is unknown.
+fn restore_folder(next: &mut TaskStore, ids: &mut HashSet<Id>, t: &mut Task, original: Option<&List>, report: &mut Report) {
+    let Some(id) = t.folder else { return };
+    next.next_id = next.next_id.max(id.saturating_add(1));
+    let Some(was) = original.filter(|l| l.id == t.list).and_then(|l| l.task_folder(id)) else {
+        t.folder = Some(id).filter(|&id| next.task_folder(t.list, id).is_some());
+        return;
+    };
+    let Some((id, new)) = add_folder(next, ids, t.list, was) else { return };
+    t.folder = Some(id);
+    let (Some(l), Some(now)) = (next.list(t.list), next.task_folder(t.list, id)) else { return };
+    if new {
+        report.warn(format!("Recreated the missing folder “{}” in “{}”.", now.name, l.name));
+    } else if now.name != was.name {
+        // Renamed, or another folder that got its id after an older
+        // tasks file was put back. Those can't be told apart, so say it.
+        report.warn(format!("Put “{}” in the folder “{}”, which was “{}” when it was archived.", t.title, now.name, was.name));
+    }
 }
 
 fn reopen_task(t: &mut Task, st: &AppState) {

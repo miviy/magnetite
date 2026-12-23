@@ -12,7 +12,7 @@ pub use crate::model::Smart;
 use crate::events::EventStore;
 use crate::history::events::EventHistory;
 use crate::history::tasks::TaskHistory;
-use crate::model::{self, Id, Priority, Settings, SortBy, StartSection, Task, TaskStore};
+use crate::model::{self, Id, Priority, Settings, SortBy, StartSection, Task, TaskPlace, TaskStore};
 use crate::notes::editor::EditorState;
 use crate::notes::store::{NoteStore, OpenNote};
 use crate::notes::ui::NotesUi;
@@ -83,7 +83,19 @@ pub enum Selection {
     List(Id),
     /// All lists inside a folder.
     Folder(Id),
+    /// One folder inside a list.
+    TaskFolder { list: Id, folder: Id },
     Tag(String),
+}
+
+impl Selection {
+    /// The one list everything shown is in, if it is one.
+    pub fn within_list(&self) -> Option<Id> {
+        match self {
+            Selection::List(list) | Selection::TaskFolder { list, .. } => Some(*list),
+            _ => None,
+        }
+    }
 }
 
 impl Default for Selection {
@@ -173,6 +185,8 @@ pub enum ConfirmAction {
     Archive(Vec<crate::archive::Key>),
     DeleteList(Id),
     DeleteFolder(Id),
+    /// A folder inside a list.
+    DeleteTaskFolder { list: Id, folder: Id },
     /// Take a tag off every task.
     DeleteTag(String),
     /// Delete a note or notes folder (moves it to the trash).
@@ -204,8 +218,11 @@ pub struct Confirm {
 pub enum NameDialog {
     NewList { folder: Option<Id> },
     NewFolder,
+    /// A folder inside a list, and the task to put in it, if one asked for it.
+    NewTaskFolder { list: Id, task: Option<Id> },
     RenameList(Id),
     RenameFolder(Id),
+    RenameTaskFolder { list: Id, folder: Id },
     /// Tags for a task (more than one separated by commas).
     NewTag(Id),
     /// Rename a tag on every task.
@@ -261,6 +278,9 @@ pub struct AppState {
     /// Request keyboard focus on the quick-add field next frame.
     pub focus_quick_add: bool,
     pub quick_add_text: String,
+    /// The folder the quick-add field was opened for (the + of a folder in
+    /// the list's window). Counts only while that list is shown.
+    pub quick_add_folder: Option<Id>,
 
     pub palette: Palette,
     pub pomodoro: Pomodoro,
@@ -456,6 +476,7 @@ impl AppState {
             focus_mode: false,
             focus_quick_add: false,
             quick_add_text: String::new(),
+            quick_add_folder: None,
             palette: Palette::default(),
             pomodoro: Pomodoro::default(),
             reminder_alerts: Vec::new(),
@@ -570,6 +591,7 @@ impl AppState {
             if self.store.list(t.list).is_none() {
                 t.list = self.store.inbox_id();
             }
+            t.folder = self.store.valid_place(t.place()).folder;
             self.store.tasks.push(t);
             self.store.dirty = true;
         } else {
@@ -587,7 +609,7 @@ impl AppState {
     /// List new tasks go into for the current selection.
     pub fn default_list_for_selection(&self) -> Id {
         match &self.selection {
-            Selection::List(id) if self.store.list(*id).is_some() => *id,
+            Selection::List(id) | Selection::TaskFolder { list: id, .. } if self.store.list(*id).is_some() => *id,
             Selection::Folder(f) => self
                 .store
                 .lists_in(Some(*f))
@@ -598,8 +620,20 @@ impl AppState {
         }
     }
 
+    /// Where new tasks go for the current selection: its list and, when a
+    /// folder of the list is selected, that folder.
+    pub fn default_place_for_selection(&self) -> TaskPlace {
+        let list = self.default_list_for_selection();
+        let folder = match self.selection {
+            Selection::TaskFolder { folder, .. } => Some(folder),
+            _ => None,
+        };
+        self.store.valid_place(TaskPlace { list, folder })
+    }
+
     pub fn selection_title(&self) -> String {
         match &self.selection {
+            Selection::TaskFolder { list, folder } => self.store.place_name(TaskPlace { list: *list, folder: Some(*folder) }),
             Selection::Smart(s) => s.label().to_string(),
             Selection::List(id) => self.store.list(*id).map(|l| l.name.clone()).unwrap_or_else(|| "List".into()),
             Selection::Folder(id) => {
@@ -654,6 +688,12 @@ impl AppState {
     }
 
     pub fn validate_selection(&mut self) {
+        // A folder that is gone leaves its list.
+        if let Selection::TaskFolder { list, folder } = self.selection {
+            if self.store.task_folder(list, folder).is_none() {
+                self.selection = Selection::List(list);
+            }
+        }
         let ok = match &self.selection {
             Selection::List(id) => self.store.list(*id).is_some(),
             Selection::Folder(id) => self.store.folder(*id).is_some(),
@@ -696,6 +736,7 @@ impl AppState {
             Selection::Smart(Smart::Someday) => t.due.is_none(),
             Selection::Smart(Smart::Completed) => t.is_done(),
             Selection::List(id) => t.list == *id,
+            Selection::TaskFolder { list, folder } => t.list == *list && t.folder == Some(*folder),
             Selection::Folder(f) => self.store.list(t.list).is_some_and(|l| l.folder == Some(*f)),
             Selection::Tag(tag) => t.has_tag(tag),
         }
@@ -748,6 +789,7 @@ impl AppState {
                 Selection::Smart(Smart::Someday) => t.due.is_none(),
                 Selection::Smart(Smart::Completed) => false,
                 Selection::List(id) => t.list == *id,
+                Selection::TaskFolder { list, folder } => t.list == *list && t.folder == Some(*folder),
                 Selection::Folder(f) => self.store.list(t.list).is_some_and(|l| l.folder == Some(*f)),
                 Selection::Tag(tag) => t.has_tag(tag),
             })

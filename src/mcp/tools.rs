@@ -15,7 +15,7 @@ use chrono::{Datelike, Duration, NaiveDate, NaiveDateTime, NaiveTime};
 use serde_json::{json, Map, Value};
 
 use crate::events::{Event, EventStore, Scope};
-use crate::model::{self, Id, Priority, ReminderChoice, Settings, Status, Subtask, Task, TaskStore};
+use crate::model::{self, Id, Priority, ReminderChoice, Settings, Status, Subtask, Task, TaskPlace, TaskStore};
 use crate::notes::format::{self, Format};
 use crate::notes::store::{sanitize_component, NoteStore, MAX_DEPTH, MAX_EDIT_BYTES};
 
@@ -74,7 +74,8 @@ pub fn list() -> Value {
                     "due": {"type": "string", "description": "YYYY-MM-DD, YYYY-MM-DD HH:MM or words (fri 5pm); \"\" clears"},
                     "status": {"enum": ["todo", "doing", "waiting", "done"]},
                     "priority": {"enum": ["none", "low", "medium", "high"]},
-                    "list": {"type": "string", "description": "List name"},
+                    "list": {"type": "string", "description": "List or List/Folder"},
+                    "folder": {"type": "string", "description": "\"\" = none"},
                     "tags": {"type": "array", "items": {"type": "string"}, "description": "Replaces tags; list: has all"},
                     "notes": {"type": "string", "description": "Replaces notes"},
                     "subtasks": {"type": "array", "items": {"type": "string"}, "description": "Replaces subtasks; \"[x] \" prefix = done"},
@@ -147,8 +148,8 @@ pub fn list() -> Value {
 /// must never silently broaden it (e.g. calendar "from" instead of "date").
 fn write_fields(tool: &str, action: &str) -> Option<&'static [&'static str]> {
     Some(match (tool, action) {
-        ("tasks", "add") => &["title", "due", "status", "priority", "list", "tags", "notes", "subtasks", "repeat", "remind"],
-        ("tasks", "update") => &["id", "title", "due", "status", "priority", "list", "tags", "notes", "subtasks", "repeat", "remind"],
+        ("tasks", "add") => &["title", "due", "status", "priority", "list", "folder", "tags", "notes", "subtasks", "repeat", "remind"],
+        ("tasks", "update") => &["id", "title", "due", "status", "priority", "list", "folder", "tags", "notes", "subtasks", "repeat", "remind"],
         ("tasks", "delete") => &["id"],
         ("calendar", "add") => &["title", "start", "end", "calendar", "location", "notes", "repeat"],
         ("calendar", "update") => &["id", "date", "title", "start", "end", "calendar", "location", "notes", "repeat"],
@@ -217,7 +218,7 @@ pub fn call(cx: &mut Cx, tool: &str, args: &Value) -> Outcome {
 }
 
 const TASK_FIELDS: &[&str] = &[
-    "action", "id", "title", "due", "status", "priority", "list", "tags", "notes", "subtasks", "repeat", "remind", "query", "show",
+    "action", "id", "title", "due", "status", "priority", "list", "folder", "tags", "notes", "subtasks", "repeat", "remind", "query", "show",
     "limit", "offset",
 ];
 pub(super) const NOTE_FIELDS: &[&str] = &["action", "path", "to", "text", "find", "replace", "query", "offset", "limit", "column"];
@@ -508,11 +509,9 @@ fn tasks(cx: &mut Cx, a: &Args) -> Outcome {
             if title.is_empty() {
                 return Err("title is required".into());
             }
-            let list = match a.str("list")? {
-                Some(name) => find_list(cx.store, name)?,
-                None => cx.store.inbox_id(),
-            };
-            let mut t = Task::new(0, list, title);
+            let to = find_place(cx.store, a, None)?.unwrap_or_else(|| TaskPlace::list(cx.store.inbox_id()));
+            let mut t = Task::new(0, to.list, title);
+            t.folder = to.folder;
             apply_task_fields(cx, &mut t, a)?;
             // Completion goes through the store, for its bookkeeping.
             let done = t.status == Status::Done;
@@ -536,7 +535,7 @@ fn tasks(cx: &mut Cx, a: &Args) -> Outcome {
                     return Err("title can't be empty".into());
                 }
             }
-            let list = a.str("list")?.map(|name| find_list(cx.store, name)).transpose()?;
+            let to = find_place(cx.store, a, Some(orig.place()))?;
             apply_task_fields(cx, &mut t, a)?;
             let status = t.status;
             t.status = orig.status;
@@ -545,8 +544,8 @@ fn tasks(cx: &mut Cx, a: &Args) -> Outcome {
                     *dst = t;
                 }
             }
-            if let Some(list) = list {
-                cx.store.move_to_list(id, list);
+            if let Some(to) = to {
+                cx.store.move_task(id, to);
             }
             let mut note = String::new();
             if status != orig.status && cx.store.set_status(id, status) {
@@ -565,13 +564,20 @@ fn tasks(cx: &mut Cx, a: &Args) -> Outcome {
             let mut out = String::new();
             let mut counts = std::collections::HashMap::new();
             for t in cx.store.tasks.iter().filter(|t| !t.is_done()) {
-                *counts.entry(t.list).or_insert(0usize) += 1;
+                *counts.entry(TaskPlace::list(t.list)).or_insert(0usize) += 1;
+                if t.folder.is_some() {
+                    *counts.entry(t.place()).or_insert(0) += 1;
+                }
             }
             let mut push = |l: &model::List, folder: Option<&str>| {
-                let n = counts.get(&l.id).copied().unwrap_or(0);
+                let open = |folder| counts.get(&TaskPlace { list: l.id, folder }).copied().unwrap_or(0);
+                let n = open(None);
                 match folder {
                     Some(f) => out.push_str(&format!("{f}/{}: {n} open\n", l.name)),
                     None => out.push_str(&format!("{}: {n} open\n", l.name)),
+                }
+                for f in &l.folders {
+                    out.push_str(&format!("- folder {}: {} open\n", f.name, open(Some(f.id))));
                 }
             };
             for l in cx.store.lists_in(None) {
@@ -601,6 +607,35 @@ fn find_list(store: &TaskStore, name: &str) -> Result<Id, String> {
     crate::quickadd::match_list(store, name).ok_or_else(|| {
         let names: Vec<&str> = store.lists.iter().map(|l| l.name.as_str()).collect();
         format!("No list \u{201c}{}\u{201d}. Lists: {}", name.trim(), names.join(", "))
+    })
+}
+
+/// Where `list` and `folder` put a task, if either is given: a list (or
+/// "List/Folder"), and a folder of that list or of the one the task is in
+/// (`now`). Naming only the list a task is in already leaves its folder.
+fn find_place(store: &TaskStore, a: &Args, now: Option<TaskPlace>) -> Result<Option<TaskPlace>, String> {
+    let mut to = match a.str("list")? {
+        Some(name) => match crate::quickadd::match_place(store, name) {
+            Some(to) => Some(now.filter(|n| to.folder.is_none() && n.list == to.list).unwrap_or(to)),
+            None => Some(TaskPlace::list(find_list(store, name)?)),
+        },
+        None => None,
+    };
+    if let Some(name) = a.str("folder")? {
+        let list = to.or(now).ok_or("folder needs a list")?.list;
+        // "none" could be a folder's name.
+        let folder = if name.trim().is_empty() { None } else { Some(find_folder(store, list, name)?) };
+        to = Some(TaskPlace { list, folder });
+    }
+    Ok(to)
+}
+
+fn find_folder(store: &TaskStore, list: Id, name: &str) -> Result<Id, String> {
+    let l = store.list(list).ok_or("No such list")?;
+    crate::quickadd::match_task_folder(l, name).ok_or_else(|| {
+        let names: Vec<&str> = l.folders.iter().map(|f| f.name.as_str()).collect();
+        let names = if names.is_empty() { "none".to_owned() } else { names.join(", ") };
+        format!("No folder \u{201c}{}\u{201d} in {}. Folders: {names}", name.trim(), l.name)
     })
 }
 
@@ -718,7 +753,9 @@ fn list_tasks(cx: &mut Cx, a: &Args) -> Outcome {
     if !matches!(show, "open" | "done" | "all") {
         return Err(format!("Unknown show {show}: open, done or all"));
     }
-    let list = a.str("list")?.map(|name| find_list(cx.store, name)).transpose()?;
+    let place = find_place(cx.store, a, None)?;
+    // Without `folder`, a list is all of it; with an empty one, its loose tasks.
+    let whole = a.str("folder")?.is_none() && place.is_some_and(|p| p.folder.is_none());
     // Each as given and as it would be saved, so a tag is found by the name it
     // was added with, and older tags by the name they have.
     let tags: Vec<(String, Option<String>)> = a
@@ -738,7 +775,7 @@ fn list_tasks(cx: &mut Cx, a: &Args) -> Outcome {
             "done" => t.is_done(),
             _ => true,
         })
-        .filter(|t| list.is_none_or(|l| t.list == l))
+        .filter(|t| place.is_none_or(|p| t.list == p.list && (whole || t.folder == p.folder)))
         .filter(|t| tags.iter().all(|(raw, saved)| t.has_tag(raw) || saved.as_deref().is_some_and(|s| t.has_tag(s))))
         .filter(|t| query.as_deref().is_none_or(|q| t.matches(q)))
         .collect();
@@ -801,7 +838,11 @@ fn task_line(cx: &Cx, t: &Task, with_date: bool) -> String {
         _ => {}
     }
     if let Some(list) = cx.store.list(t.list) {
-        part(list.name.clone());
+        part(match t.folder.and_then(|f| list.task_folder(f)) {
+            // As the two fields: "List/Folder" can also name a list in a sidebar folder.
+            Some(f) => format!("{} (folder {})", list.name, f.name),
+            None => list.name.clone(),
+        });
     }
     if t.priority != Priority::None {
         part(t.priority.label().to_lowercase());
@@ -1990,6 +2031,43 @@ mod tests {
         assert!(w.call("calendar", json!({"action": "update", "id": id, "title": "x"})).unwrap_err().contains("read-only"));
         assert!(w.call("calendar", json!({"action": "delete", "id": id})).unwrap_err().contains("read-only"));
         assert!(w.ok("calendar", json!({"action": "list", "days": 2})).contains("Exam \u{b7} School portal"));
+    }
+
+    #[test]
+    fn tasks_go_in_and_out_of_folders_inside_lists() {
+        let mut w = World::new("folders");
+        let calc = w.store.add_list("AP Calc", None);
+        let tests = w.store.add_task_folder(calc, "Tests").unwrap();
+        w.store.add_task_folder(calc, "Homework").unwrap();
+        w.ok("tasks", json!({"action": "add", "title": "Unit 1", "list": "AP Calc/Tests"}));
+        w.ok("tasks", json!({"action": "add", "title": "Sheet 4", "list": "AP Calc", "folder": "homework"}));
+        w.ok("tasks", json!({"action": "add", "title": "Calculator", "list": "AP Calc"}));
+        assert_eq!(w.task("Unit 1").folder, Some(tests));
+        let lists = w.ok("tasks", json!({"action": "lists"}));
+        assert!(lists.contains("AP Calc: 3 open\n- folder Tests: 1 open\n- folder Homework: 1 open"), "{lists}");
+        // A whole list, one folder, and only what is loose.
+        let titles = |out: &str| ["Unit 1", "Sheet 4", "Calculator"].map(|t| out.contains(t));
+        assert_eq!(titles(&w.ok("tasks", json!({"action": "list", "list": "AP Calc"}))), [true, true, true]);
+        let one = w.ok("tasks", json!({"action": "list", "list": "AP Calc/Tests"}));
+        assert_eq!(titles(&one), [true, false, false]);
+        assert!(one.contains("AP Calc (folder Tests)"), "{one}");
+        assert_eq!(titles(&w.ok("tasks", json!({"action": "list", "list": "AP Calc", "folder": ""}))), [false, false, true]);
+        // An update that doesn't move the task leaves it in its folder.
+        let id = w.task("Unit 1").id;
+        w.ok("tasks", json!({"action": "update", "id": id, "list": "AP Calc", "priority": "high"}));
+        assert_eq!(w.task("Unit 1").folder, Some(tests));
+        w.ok("tasks", json!({"action": "update", "id": id, "folder": "Homework"}));
+        assert_ne!(w.task("Unit 1").folder, Some(tests));
+        w.ok("tasks", json!({"action": "update", "id": id, "folder": ""}));
+        assert_eq!(w.task("Unit 1").place(), TaskPlace::list(calc));
+        let none = w.store.add_task_folder(calc, "None").unwrap();
+        w.ok("tasks", json!({"action": "update", "id": id, "folder": "None"}));
+        assert_eq!(w.task("Unit 1").folder, Some(none));
+        w.ok("tasks", json!({"action": "update", "id": id, "folder": ""}));
+        let err = w.call("tasks", json!({"action": "update", "id": id, "folder": "Labs", "title": "Changed"})).unwrap_err();
+        assert!(err.contains("No folder") && err.contains("Tests, Homework"), "{err}");
+        assert!(w.store.task(id).unwrap().title == "Unit 1", "a refused change changes nothing");
+        assert!(w.call("tasks", json!({"action": "add", "title": "x", "folder": "Tests"})).is_err());
     }
 
     #[test]

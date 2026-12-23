@@ -50,6 +50,8 @@ pub enum Icon {
     Check,
     Hash,
     Folder,
+    /// A folder with a plus.
+    NewFolder,
     Notebook,
     Page,
     Trash,
@@ -485,6 +487,16 @@ fn shapes(painter: &Painter, center: Pos2, icon: Icon, color: Color32) -> Vec<Sh
                 fine,
             ));
             out.push(Shape::line_segment([pos2(l, t + 3.8), pos2(rt, t + 3.8)], fine));
+        }
+        Icon::NewFolder => {
+            let (l, t, rt, b) = (r.left() + 0.6, r.top() + 1.4, r.right() - 0.6, r.bottom() - 1.4);
+            out.push(Shape::closed_line(
+                vec![pos2(l, t), pos2(l + 4.6, t), pos2(l + 6.2, t + 1.8), pos2(rt, t + 1.8), pos2(rt, b), pos2(l, b)],
+                fine,
+            ));
+            let p = pos2(c.x, (t + 1.8 + b) / 2.0);
+            out.push(Shape::line_segment([p - vec2(2.4, 0.0), p + vec2(2.4, 0.0)], fine));
+            out.push(Shape::line_segment([p - vec2(0.0, 2.4), p + vec2(0.0, 2.4)], fine));
         }
         Icon::Notebook => {
             let cover = Rect::from_min_max(pos2(r.left() + 1.5, r.top() + 0.8), pos2(r.right() - 1.5, r.bottom() - 0.8));
