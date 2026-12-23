@@ -278,6 +278,8 @@ pub struct AppState {
     /// When reminders paused because Tasks was turned off. Reminders that came
     /// due since then alert normally when Tasks returns, however long ago.
     pub reminders_paused_since: Option<NaiveDateTime>,
+    /// When task reminders were last looked at in this run (`reminders::tick`).
+    pub reminders_checked: Option<NaiveDateTime>,
     /// The keyboard shortcuts in effect, built from `settings.shortcuts`.
     pub keymap: crate::shortcuts::Keymap,
     /// Where shortcuts work this frame (set by the window before drawing).
@@ -462,6 +464,7 @@ impl AppState {
             last_save: Instant::now(),
             integrated_title_bar: true,
             reminders_paused_since: None,
+            reminders_checked: None,
             keymap,
             key_scopes: Default::default(),
             recording_shortcut: None,

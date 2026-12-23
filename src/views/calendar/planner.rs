@@ -69,6 +69,8 @@ pub struct CalendarUi {
     pick: Option<Receiver<feeds::Picked>>,
     /// Last automatic attempt per subscription, for backing off after errors.
     tried: HashMap<Id, Instant>,
+    /// When event alerts were last looked at in this run.
+    alerts_checked: Option<NaiveDateTime>,
 }
 
 impl CalendarUi {
@@ -1441,6 +1443,7 @@ pub fn tick(ctx: &egui::Context, st: &mut AppState) -> Option<StdDuration> {
 /// Fire alerts that came due. Returns the time until the next one.
 fn event_alerts(st: &mut AppState) -> Option<StdDuration> {
     let now = st.now;
+    let checked = st.cal.alerts_checked.replace(now);
     let from = now - Duration::hours(ALERT_GRACE_HOURS);
     let until = now + Duration::days(8);
     let mut next: Option<NaiveDateTime> = None;
@@ -1457,7 +1460,15 @@ fn event_alerts(st: &mut AppState) -> Option<StdDuration> {
             if e.alerted.is_some_and(|a| a >= s) {
                 continue;
             }
-            let at = s - lead;
+            let mut at = s - lead;
+            // Made or moved too late for that: alert as it starts instead,
+            // never the moment it is saved.
+            if let Some(checked) = checked.filter(|c| at <= *c) {
+                if s <= checked {
+                    continue;
+                }
+                at = s;
+            }
             if at <= now {
                 // Not for something that is already over.
                 if s + e.duration().max(Duration::minutes(1)) > now {
@@ -1556,6 +1567,35 @@ mod tests {
         assert!(!st.cal.refreshing(id));
         refresh(&ctx, &mut st, id);
         assert!(st.cal.refreshing(id));
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn an_event_made_too_late_alerts_as_it_starts() {
+        let root = std::env::temp_dir().join(format!("magnetite-late-alert-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let mut st = AppState::new(crate::storage::Storage::new(root.clone()));
+        st.settings.notifications = false;
+        let now = NaiveDate::from_ymd_opt(2026, 11, 20).unwrap().and_hms_opt(10, 0, 0).unwrap();
+        st.now = now;
+        assert_eq!(event_alerts(&mut st), None);
+        let mut add = |start: NaiveDateTime| {
+            let mut e = Event::new(st.events.writable_default(), "Class", start, start + Duration::hours(1));
+            e.alert_min = Some(10);
+            st.events.insert(e)
+        };
+        let soon = add(now + Duration::minutes(5));
+        let later = add(now + Duration::minutes(30));
+        add(now - Duration::minutes(5)); // already under way
+        st.now = now + Duration::seconds(1);
+        assert_eq!(event_alerts(&mut st), Some(StdDuration::from_secs(299)));
+        assert!(st.event_alerts.is_empty());
+        st.now = now + Duration::minutes(5);
+        event_alerts(&mut st);
+        assert_eq!(st.event_alerts, vec![(soon, now + Duration::minutes(5))]);
+        st.now = now + Duration::minutes(21); // the computer slept past 10:20
+        event_alerts(&mut st);
+        assert_eq!(st.event_alerts.last(), Some(&(later, now + Duration::minutes(30))));
         std::fs::remove_dir_all(root).unwrap();
     }
 

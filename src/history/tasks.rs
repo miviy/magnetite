@@ -62,7 +62,7 @@ pub fn changed_fields(a: &Task, b: &Task) -> Vec<Field> {
         (Field::List, a.list != b.list),
         (Field::Due, a.due != b.due || a.due_time != b.due_time),
         (Field::Start, a.start != b.start),
-        (Field::Reminder, a.reminder != b.reminder),
+        (Field::Reminder, a.reminder_choice() != b.reminder_choice()),
         (Field::Repeat, a.recurrence != b.recurrence),
         (Field::Priority, a.priority != b.priority),
         (Field::Important, a.important != b.important),
@@ -113,11 +113,10 @@ fn apply_content(dst: &mut Task, src: &Task, store: &TaskStore) {
     dst.due = src.due;
     dst.due_time = src.due_time;
     dst.start = src.start;
-    if dst.reminder != src.reminder {
-        dst.reminder = src.reminder;
-        dst.snoozed_until = None;
+    if dst.reminder_choice() != src.reminder_choice() {
+        dst.set_reminder(src.reminder_choice());
         // A reminder time that has already passed is not shown again.
-        dst.reminder_fired = src.reminder.is_some_and(|at| at <= crate::model::now());
+        dst.reminder_fired = dst.reminder.is_some_and(|at| at <= crate::model::now());
     }
     dst.recurrence = src.recurrence;
     dst.priority = src.priority;

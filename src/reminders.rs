@@ -6,6 +6,10 @@
 //!   vectors) on the rare frame where something fires. It returns how long
 //!   until the next reminder, so the app schedules one delayed repaint
 //!   instead of polling.
+//!   It also gives every open task with a due date its automatic reminder
+//!   ([`plan_automatic`]), as Settings > Notifications asks.
+//! * A reminder never alerts when its time had already passed as it was set:
+//!   that is the difference between "you asked too late" and "you are due".
 //! * [`show`] draws the queued alerts (`st.reminder_alerts`) bottom-right,
 //!   above the toasts, with Done / Snooze / Open / dismiss actions.
 //! * [`notify`] spawns the platform notifier directly (no shell involved,
@@ -18,7 +22,7 @@ use std::time::Duration;
 use chrono::{NaiveDate, NaiveDateTime, NaiveTime, TimeDelta};
 use eframe::egui::{self, Align, Align2, Layout, RichText};
 
-use crate::model::{Id, Status, Task};
+use crate::model::{Id, Settings, Status, Task};
 use crate::state::{AppState, Section, Selection};
 use crate::theme::{self, Palette};
 use crate::widgets;
@@ -54,6 +58,54 @@ fn pending_reminder(t: &Task) -> Option<NaiveDateTime> {
     }
 }
 
+/// Whether the settings ask for another automatic reminder than the one
+/// worked out for `t`: the task is new or its due date or the settings
+/// changed. Tasks with their own reminder, or none, are left alone.
+fn automatic_outdated(t: &Task, s: &Settings) -> bool {
+    if t.is_done() || t.no_reminder || (t.reminder.is_some() && t.auto_reminder.is_none()) {
+        return false;
+    }
+    s.automatic_reminder(t.due, t.due_time).map(|(early, _)| early) != t.auto_reminder
+}
+
+/// What the automatic reminders are called, for tasks with a due time and
+/// for those with only a date: "10 minutes before", "on the day at 9am".
+/// `None` where Settings asks for none.
+pub fn automatic_labels(s: &Settings) -> [Option<String>; 2] {
+    let hour = NaiveTime::from_hms_opt(s.day_reminder_hour.min(23).into(), 0, 0).unwrap_or_default();
+    [
+        s.task_reminder_min.map(|m| lead_label(Some(m)).to_lowercase()),
+        s.day_reminder_days.map(|n| format!("{} at {}", day_lead_label(Some(n)).to_lowercase(), widgets::friendly_time(hour))),
+    ]
+}
+
+/// "10 minutes before", "When it's due".
+pub fn lead_label(min: Option<u32>) -> String {
+    if min == Some(0) { "When it's due".into() } else { crate::events::alert_label(min) }
+}
+
+/// "On the day", "1 day before".
+pub fn day_lead_label(days: Option<u32>) -> String {
+    match days {
+        Some(0) => "On the day".into(),
+        days => crate::events::alert_label(days.map(|n| n.saturating_mul(24 * 60))),
+    }
+}
+
+/// Work out `t`'s automatic reminder. When the early moment has passed (a
+/// task made ten minutes before it is due), it reminds as the task falls
+/// due instead; when that has passed too, not at all.
+fn plan_automatic(t: &mut Task, s: &Settings, now: NaiveDateTime) {
+    let moments = s.automatic_reminder(t.due, t.due_time);
+    t.auto_reminder = moments.map(|(early, _)| early);
+    t.reminder = moments.and_then(|(early, due)| [early, due].into_iter().find(|at| *at > now));
+    // With nothing left to remind of, a snooze still running keeps its time.
+    if t.reminder.is_some() || moments.is_none() {
+        t.snoozed_until = None;
+        t.reminder_fired = false;
+    }
+}
+
 /// Fire due reminders; return how long until the next one (for repaint
 /// scheduling). Returns `Duration::ZERO` on a frame where something fired so
 /// the new alert appears immediately (the next frame finds nothing to fire,
@@ -67,6 +119,15 @@ pub fn tick(st: &mut AppState) -> Option<Duration> {
     }
     let paused_since = st.reminders_paused_since.take();
     let now = st.now;
+    let checked = st.reminders_checked.replace(now);
+    if st.store.tasks.iter().any(|t| automatic_outdated(t, &st.settings)) {
+        for t in &mut st.store.tasks {
+            if automatic_outdated(t, &st.settings) {
+                plan_automatic(t, &st.settings, now);
+            }
+        }
+        st.store.dirty = true;
+    }
     let mut next: Option<NaiveDateTime> = None;
     let mut due_now = false;
     for t in &st.store.tasks {
@@ -78,7 +139,7 @@ pub fn tick(st: &mut AppState) -> Option<Duration> {
         }
     }
     if due_now {
-        fire_due(st, now, paused_since);
+        fire_due(st, now, paused_since, checked);
         return Some(Duration::ZERO);
     }
     next.map(|r| until(now, r))
@@ -91,7 +152,9 @@ fn until(now: NaiveDateTime, at: NaiveDateTime) -> Duration {
 
 /// `paused_since`: Tasks was turned off then and has just come back. Reminders
 /// that came due during the pause are not "missed": they alert like new ones.
-fn fire_due(st: &mut AppState, now: NaiveDateTime, paused_since: Option<NaiveDateTime>) {
+/// `checked`: the previous tick. A reminder from before it that hadn't fired
+/// was set since, for a time already past, so it stays quiet.
+fn fire_due(st: &mut AppState, now: NaiveDateTime, paused_since: Option<NaiveDateTime>, checked: Option<NaiveDateTime>) {
     let mut fresh = Vec::new();
     let mut stale = Vec::new();
     let mut fresh_count = 0;
@@ -105,6 +168,8 @@ fn fire_due(st: &mut AppState, now: NaiveDateTime, paused_since: Option<NaiveDat
             paused_count += 1;
             fresh_count += 1;
             keep_latest(&mut fresh, (at, task.id), MAX_QUEUED_ALERTS);
+        } else if checked.is_some_and(|c| at <= c) {
+            continue;
         } else if now - at > TimeDelta::hours(STALE_AFTER_HOURS) {
             stale_count += 1;
             keep_latest(&mut stale, (at, task.id), MAX_STALE_ALERTS);
@@ -880,6 +945,116 @@ mod tests {
         st.store.task_mut(later).unwrap().reminder = Some(st.now + TimeDelta::milliseconds(300));
         assert_eq!(tick(&mut st), Some(Duration::from_secs(1)));
         assert!(!st.store.task(done).unwrap().reminder_fired);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    fn timed(st: &mut AppState, title: &str, day: NaiveDate, time: Option<NaiveTime>) -> Id {
+        let id = add(st, title, None);
+        let task = st.store.task_mut(id).unwrap();
+        task.due = Some(day);
+        task.due_time = time;
+        id
+    }
+
+    #[test]
+    fn tasks_remind_before_they_are_due() {
+        let (mut st, dir) = app_state("automatic");
+        let today = now().date();
+        st.settings.task_reminder_min = Some(30);
+        let lab = timed(&mut st, "Lab", today, Some(t(14, 0)));
+        let essay = timed(&mut st, "Essay", d(2026, 11, 23), None);
+        let soon = timed(&mut st, "Made late", today, Some(t(10, 20)));
+        let over = timed(&mut st, "Overdue", today, Some(t(9, 0)));
+        let this_day = timed(&mut st, "Some time today", today, None);
+        let undated = add(&mut st, "Someday", None);
+        let reminder = |st: &AppState, id| st.store.task(id).unwrap().reminder;
+        // Nothing alerts as tasks are made (or found, after an update).
+        assert_eq!(tick(&mut st), Some(Duration::from_secs(20 * 60)));
+        assert!(st.reminder_alerts.is_empty() && st.toasts.is_empty() && st.store.dirty);
+        assert_eq!(reminder(&st, lab), Some(today.and_time(t(13, 30))));
+        assert_eq!(reminder(&st, essay), Some(d(2026, 11, 23).and_time(t(9, 0))));
+        assert_eq!(reminder(&st, soon), Some(today.and_time(t(10, 20))), "too late for early: when it is due");
+        assert!([over, this_day, undated].iter().all(|id| reminder(&st, *id).is_none()));
+        st.store.dirty = false;
+        tick(&mut st);
+        assert!(!st.store.dirty, "a task is worked out once");
+
+        // It alerts once, and not again when it is due.
+        st.now = today.and_time(t(13, 30));
+        assert_eq!(tick(&mut st), Some(Duration::ZERO));
+        assert_eq!(st.reminder_alerts, vec![soon, lab]);
+        st.reminder_alerts.clear();
+        st.now = today.and_time(t(14, 0));
+        tick(&mut st);
+        assert!(st.reminder_alerts.is_empty());
+
+        // The due date and the settings lead; a finished or undated task stops.
+        st.store.task_mut(lab).unwrap().due_time = Some(t(18, 0));
+        st.settings.day_reminder_days = Some(1);
+        st.settings.day_reminder_hour = 20;
+        tick(&mut st);
+        assert_eq!(pending_reminder(st.store.task(lab).unwrap()), Some(today.and_time(t(17, 30))));
+        assert_eq!(reminder(&st, essay), Some(d(2026, 11, 22).and_time(t(20, 0))));
+        st.settings.day_reminder_days = None;
+        st.store.task_mut(lab).unwrap().due = None;
+        assert_eq!(tick(&mut st), None);
+        assert!(reminder(&st, essay).is_none() && reminder(&st, lab).is_none());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_task_can_have_its_own_reminder_or_none() {
+        use crate::model::ReminderChoice;
+        let (mut st, dir) = app_state("own");
+        let today = now().date();
+        let own = timed(&mut st, "Own", today, Some(t(14, 0)));
+        let off = timed(&mut st, "Off", today, Some(t(14, 0)));
+        tick(&mut st);
+        let at = today.and_time(t(12, 0));
+        st.store.task_mut(own).unwrap().set_reminder(ReminderChoice::At(at));
+        st.store.task_mut(off).unwrap().set_reminder(ReminderChoice::Never);
+        for id in [own, off] {
+            st.store.task_mut(id).unwrap().due_time = Some(t(15, 0));
+        }
+        assert_eq!(tick(&mut st), Some(Duration::from_secs(2 * 3600)));
+        assert!(st.save_all());
+        let mut reopened = AppState::new(crate::storage::Storage::new(dir.clone()));
+        reopened.now = now();
+        reopened.settings.notifications = false;
+        tick(&mut reopened);
+        assert_eq!(reopened.store.task(own).unwrap().reminder_choice(), ReminderChoice::At(at));
+        assert_eq!(reopened.store.task(off).unwrap().reminder_choice(), ReminderChoice::Never);
+        reopened.store.task_mut(off).unwrap().set_reminder(ReminderChoice::Automatic);
+        tick(&mut reopened);
+        assert_eq!(reopened.store.task(off).unwrap().reminder, Some(today.and_time(t(14, 50))));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_reminder_set_for_a_time_already_past_stays_quiet() {
+        let (mut st, dir) = app_state("late");
+        assert_eq!(tick(&mut st), None);
+        st.now += TimeDelta::seconds(1);
+        let late = add(&mut st, "late", Some(now() - TimeDelta::hours(1)));
+        let now_set = Some(st.now);
+        let just = add(&mut st, "just now", now_set);
+        tick(&mut st);
+        assert_eq!(st.reminder_alerts, vec![just]);
+        assert!(st.store.task(late).unwrap().reminder_fired);
+        assert!(st.toasts.is_empty(), "it was not missed");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_snooze_outlives_the_last_moment_to_remind() {
+        let (mut st, dir) = app_state("snooze-kept");
+        let id = timed(&mut st, "Call", now().date(), Some(t(10, 10)));
+        tick(&mut st);
+        st.now += TimeDelta::minutes(10);
+        tick(&mut st);
+        apply_alert_action(&mut st, id, AlertAction::Snooze(Snooze::Minutes(10)));
+        st.settings.task_reminder_min = Some(60);
+        assert_eq!(tick(&mut st), Some(Duration::from_secs(600)));
         let _ = std::fs::remove_dir_all(dir);
     }
 

@@ -329,17 +329,9 @@ pub fn new_event_popup(ctx: &egui::Context, st: &mut AppState, pal: &Palette) {
         let text = if na.text.trim().is_empty() { "New event".to_string() } else { na.text.clone() };
         if na.as_task {
             if let Some(id) = super::add_task_on(st, na.start.date(), &text) {
-                // A grid slot gives the task its time unless the text named one,
-                // with the default reminder a typed time would have had.
+                // A grid slot gives the task its time unless the text named one.
                 if !na.all_day && st.store.task(id).is_some_and(|t| t.due_time.is_none()) {
                     super::set_due(st, id, na.start.date(), Some(na.start.time()));
-                    if let Some(min) = st.settings.default_reminder_min {
-                        let at = na.start.checked_sub_signed(Duration::minutes(i64::from(min))).filter(|at| *at > st.now);
-                        if let (Some(at), Some(t)) = (at, st.store.task_mut(id)) {
-                            t.reminder = Some(at);
-                            t.reminder_fired = false;
-                        }
-                    }
                 }
                 keep = false;
             }

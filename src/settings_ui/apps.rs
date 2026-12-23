@@ -7,7 +7,7 @@ use super::controls::{
     action_row, button, choice, group, group_about, notice, number, row, row_note, row_warning, section_off, menu, slider, switch,
     switch_row, switch_row_if, wide_row, Jump,
 };
-use super::{parse_days, plural_days, reminder_label, SettingsTab, REMINDER_CHOICES};
+use super::{parse_days, plural_days, SettingsTab, DAY_REMINDER_CHOICES, REMINDER_CHOICES};
 use crate::model::{
     minute_of_day, CalendarView, DueStart, Settings, Smart, SortBy, TaskDetails, ViewMode, CALENDAR_HOUR_HEIGHT, MAX_REMINDER_SNOOZE_MIN,
 };
@@ -178,6 +178,13 @@ fn details(ui: &mut Ui, v: &mut (TaskDetails, bool)) -> egui::Response {
         .response
 }
 
+/// A whole hour of the day, shown as a time.
+fn hour_field(hour: &mut u8) -> egui::DragValue<'_> {
+    egui::DragValue::new(hour).range(0..=23).speed(0.1).clamp_existing_to_range(false).custom_formatter(|h, _| {
+        crate::widgets::friendly_time(chrono::NaiveTime::from_hms_opt(h as u32 % 24, 0, 0).unwrap_or_default())
+    })
+}
+
 pub(super) fn calendar(ui: &mut Ui, s: &mut Settings, d: &Settings, jump: &mut Jump) {
     if !s.calendar_section {
         section_off(ui, "Calendar", &mut s.calendar_section);
@@ -198,11 +205,7 @@ pub(super) fn calendar(ui: &mut Ui, s: &mut Settings, d: &Settings, jump: &mut J
     });
     group(ui, "Day and Week grid", |ui| {
         row(ui, "Scroll to", Some("The hour the Day and Week views show first."), &mut s.calendar_day_start, d.calendar_day_start, |ui, v| {
-            ui.add(
-                egui::DragValue::new(v).range(0..=23).speed(0.1).clamp_existing_to_range(false).custom_formatter(|h, _| {
-                    crate::widgets::friendly_time(chrono::NaiveTime::from_hms_opt(h as u32 % 24, 0, 0).unwrap_or_default())
-                }),
-            )
+            ui.add(hour_field(v))
         });
         let help = "Taller hours fit more text; shorter hours fit more of the day.";
         row(ui, "Hour height", Some(help), &mut s.calendar_hour_height, d.calendar_hour_height, |ui, v| {
@@ -301,24 +304,35 @@ pub(super) fn notifications(ui: &mut Ui, s: &mut Settings, d: &Settings, jump: &
         });
     });
     let off = (!s.notifications).then_some("Turn on desktop notifications first");
-    group(ui, "Task reminders", |ui| {
-        let help = "The reminder a new task with a due time gets when made with quick add.";
-        row(ui, "Default reminder", Some(help), &mut s.default_reminder_min, d.default_reminder_min, |ui, v| {
-            super::controls::combo_box(ui, "default_reminder")
-                .selected_text(reminder_label(*v))
-                .show_ui(ui, |ui| {
-                    ui.selectable_value(v, None, "None");
-                    for m in REMINDER_CHOICES {
-                        ui.selectable_value(v, Some(m), reminder_label(Some(m)));
-                    }
-                })
-                .response
+    let early = |ui: &mut Ui, id: &str, v: &mut Option<u32>, choices: &[u32], label: fn(Option<u32>) -> String| {
+        super::controls::combo_box(ui, id)
+            .selected_text(label(*v))
+            .show_ui(ui, |ui| {
+                for c in std::iter::once(None).chain(choices.iter().copied().map(Some)) {
+                    ui.selectable_value(v, c, label(c));
+                }
+            })
+            .response
+    };
+    group_about(ui, "Task reminders", Some("Every task with a due date reminds you, unless you change its reminder in its details."), |ui| {
+        let help = "How early a task due at a set time reminds you. One made later than that reminds you when it's due.";
+        row(ui, "Tasks with a due time", Some(help), &mut s.task_reminder_min, d.task_reminder_min, |ui, v| {
+            early(ui, "task_reminder", v, &REMINDER_CHOICES, crate::reminders::lead_label)
+        });
+        let help = "The day a task due on a date, with no time, reminds you.";
+        row(ui, "Tasks with only a date", Some(help), &mut s.day_reminder_days, d.day_reminder_days, |ui, v| {
+            early(ui, "day_reminder", v, &DAY_REMINDER_CHOICES, crate::reminders::day_lead_label)
+        });
+        let on = s.day_reminder_days.is_some();
+        row(ui, "Remind at", Some("The time of day for tasks with only a date."), &mut s.day_reminder_hour, d.day_reminder_hour, |ui, v| {
+            ui.add_enabled(on, hour_field(v)).on_disabled_hover_text("Choose a day for tasks with only a date first")
         });
         let help = "The first Snooze choice on a reminder.";
         row(ui, "Snooze for", Some(help), &mut s.reminder_snooze_min, d.reminder_snooze_min, |ui, v| {
             number(ui, v, 1..=MAX_REMINDER_SNOOZE_MIN, " min", 0.25)
         });
     });
+    notice(ui, "Reminders come while Magnetite is open, also when it is minimized. Those missed while it was closed show when you open it.");
     group(ui, "Focus timer", |ui| {
         let help = "A desktop notification when a focus session or a break ends. A message shows in Magnetite either way.";
         let blocked = off.or((!s.focus_timer).then_some("The focus timer is off"));

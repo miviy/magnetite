@@ -1480,7 +1480,8 @@ fn auto_due_today(st: &AppState, p: &Parsed) -> bool {
         && p.start.is_none_or(|s| s <= st.today)
 }
 
-/// The reminder [`apply`] will set for a task with these fields.
+/// The reminder asked for in the text, which [`apply`] sets. Without one the
+/// task gets the automatic reminder (`reminders::tick`).
 fn resolve_reminder(
     st: &AppState,
     p: &Parsed,
@@ -1490,25 +1491,21 @@ fn resolve_reminder(
     if let Some(r) = p.reminder {
         return Some(r);
     }
-    let (m, explicit) = match (p.reminder_offset_min, st.settings.default_reminder_min) {
-        (Some(m), _) => (m, true),
-        (None, Some(m)) if due_time.is_some() => (m, false),
-        _ => return None,
-    };
-    let delta = TimeDelta::try_minutes(i64::from(m))?;
+    let delta = TimeDelta::try_minutes(i64::from(p.reminder_offset_min?))?;
     match due {
         // "remind 10m" without a typed date counts from now, even when the
         // current view gave the task a default due date.
-        _ if explicit && p.due.is_none() => st.now.checked_add_signed(delta),
+        _ if p.due.is_none() => st.now.checked_add_signed(delta),
         Some(d) => {
             let due_dt = d.and_time(due_time.unwrap_or_else(|| hm(9, 0)));
-            let at = due_dt.checked_sub_signed(delta)?;
-            if explicit && due_time.is_none() && d >= st.today {
+            let early = due_dt.checked_sub_signed(delta)?;
+            Some(match due_time {
                 // 9:00 was not typed, so having passed it must not set the reminder off at once.
-                return Some(st.settings.upcoming_reminder(at, st.now));
-            }
-            // A default offset may already have elapsed even for a future due time.
-            Some(at).filter(|at| explicit || *at > st.now)
+                None if d >= st.today => st.settings.upcoming_reminder(early, st.now),
+                // Asked too late to come that early: remind when it is due.
+                Some(_) if early <= st.now && due_dt > st.now => due_dt,
+                _ => early,
+            })
         }
         None => None,
     }
@@ -1772,12 +1769,9 @@ fn preview_row(ui: &mut egui::Ui, st: &AppState, p: &Parsed) {
         }
         let reminder = resolve_reminder(st, p, due, due.and(p.due_time));
         if let Some(r) = reminder {
+            let at_due = due.map(|d| d.and_time(p.due_time.unwrap_or_else(|| hm(9, 0))));
             let label = match (p.reminder, p.reminder_offset_min) {
-                (None, Some(m)) if p.due.is_some() => format!("\u{23f0} {} before", format_minutes(m)),
-                (None, None) => format!(
-                    "\u{23f0} {} before (default)",
-                    format_minutes(st.settings.default_reminder_min.unwrap_or(0))
-                ),
+                (None, Some(m)) if p.due.is_some() && at_due != Some(r) => format!("\u{23f0} {} before", format_minutes(m)),
                 _ => format!("\u{23f0} {} {}", widgets::friendly_date(r.date(), today), widgets::friendly_time(r.time())),
             };
             widgets::pill(ui, &label, pal.warn)
@@ -2602,16 +2596,14 @@ mod tests {
         // Absolute reminder.
         let id = apply(&mut st, p("x remind tomorrow 9am"));
         assert_eq!(st.store.task(id).unwrap().reminder, Some(d(2026, 11, 21).and_time(t_(9, 0))));
-        // Default reminder from settings applies to timed tasks only.
-        st.settings.default_reminder_min = Some(15);
+        // Too late for an hour before: when it is due.
+        let id = apply(&mut st, p("x today 10:05am remind 1h"));
+        assert_eq!(st.store.task(id).unwrap().reminder, Some(d(2026, 11, 20).and_time(t_(10, 5))));
+        // Without one, the automatic reminder is worked out by the reminders tick.
         let id = apply(&mut st, p("x 5pm"));
-        assert_eq!(st.store.task(id).unwrap().reminder, Some(d(2026, 11, 20).and_time(t_(16, 45))));
-        let id = apply(&mut st, p("x mon"));
         assert_eq!(st.store.task(id).unwrap().reminder, None);
-        let id = apply(&mut st, p("x today 8am"));
-        assert_eq!(st.store.task(id).unwrap().reminder, None, "no implicit reminder for overdue tasks");
-        let id = apply(&mut st, p("x today 10:05am"));
-        assert_eq!(st.store.task(id).unwrap().reminder, None, "the default 09:50 reminder has passed");
+        crate::reminders::tick(&mut st);
+        assert_eq!(st.store.task(id).unwrap().reminder, Some(d(2026, 11, 20).and_time(t_(16, 50))));
         let _ = std::fs::remove_dir_all(dir);
     }
 

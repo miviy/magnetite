@@ -223,7 +223,9 @@ pub(super) const INDEX: &[Entry] = &[
     e(T::Focus, "While it runs", "Show the task", "pomodoro name"),
     e(T::Notifications, "Desktop notifications", "Desktop notifications", "alerts system banners"),
     e(T::Notifications, "Desktop notifications", "Test notification", "try sample"),
-    e(T::Notifications, "Task reminders", "Default reminder", "timed tasks before quick add"),
+    e(T::Notifications, "Task reminders", "Tasks with a due time", "default reminder early before minutes hours notify"),
+    e(T::Notifications, "Task reminders", "Tasks with only a date", "default reminder all day before early notify"),
+    e(T::Notifications, "Task reminders", "Remind at", "reminder hour morning time of day"),
     e(T::Notifications, "Task reminders", "Snooze for", "later minutes"),
     e(T::Notifications, "Focus timer", "Session and break ends", "pomodoro alert"),
     e(T::Mcp, "AI assistants (MCP)", "Allow assistants", "turn off mcp ai privacy permissions access security"),
@@ -411,7 +413,9 @@ pub(super) fn reset(tab: SettingsTab, s: &mut Settings, d: &Settings) {
         }
         SettingsTab::Notifications => {
             s.notifications = d.notifications;
-            s.default_reminder_min = d.default_reminder_min;
+            s.task_reminder_min = d.task_reminder_min;
+            s.day_reminder_days = d.day_reminder_days;
+            s.day_reminder_hour = d.day_reminder_hour;
             s.reminder_snooze_min = d.reminder_snooze_min;
             s.pomodoro_notify = d.pomodoro_notify;
         }

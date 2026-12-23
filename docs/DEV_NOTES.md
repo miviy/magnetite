@@ -845,7 +845,23 @@ if t != orig { if let Some(dst) = st.store.task_mut(id) { *dst = t; } }
 ```
 
 Use `st.store.set_status` / `toggle_done` for completion (handles recurrence + bookkeeping).
-When a task's `reminder` changes, reset `reminder_fired = false`.
+Change a task's reminder with `Task::set_reminder` (automatic, never, or its own moment).
+
+## Reminders
+
+* **Automatic reminders.** `Settings::automatic_reminder` says when a task with a due date reminds
+  (`task_reminder_min` before a due time, or `day_reminder_days` and `day_reminder_hour` for a date
+  alone). `reminders::tick` writes it into `Task::reminder` and remembers the moment asked for in
+  `Task::auto_reminder`; only when that no longer matches (new task, other due date, other settings)
+  is it worked out again. So code that makes or moves tasks does nothing about it.
+* A task with its own reminder has `auto_reminder: None`; one that wants none has `no_reminder`.
+  Rows and cards show a task's own reminder only (`views::list::own_reminder`).
+* **Nothing alerts the moment it is set.** An automatic reminder whose early moment has passed falls
+  back to the due time. Any other reminder from before the previous tick (`st.reminders_checked`)
+  that hadn't fired was set for a past time and is marked shown silently. An event alert set too
+  late comes as the event starts (`event_alerts`).
+* Reminders need Magnetite running (minimized is fine). `tick` returns the wait until the next one,
+  so an idle window sleeps instead of polling. Those due while it was closed show at launch.
 
 ## Version history
 

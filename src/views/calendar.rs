@@ -972,7 +972,6 @@ fn add_task_on(st: &mut AppState, day: NaiveDate, text: &str) -> Option<Id> {
         _ => None,
     };
     let important = st.selection == Selection::Smart(Smart::Important);
-    let remind = st.settings.default_reminder_min;
     if let Some(t) = st.store.task_mut(id) {
         t.due = Some(day);
         t.due_time = time;
@@ -981,11 +980,6 @@ fn add_task_on(st: &mut AppState, day: NaiveDate, text: &str) -> Option<Id> {
             t.tags.push(tag);
         }
         t.important |= important;
-        if let (Some(time), Some(min)) = (time, remind) {
-            let due = day.and_time(time);
-            t.reminder = due.checked_sub_signed(Duration::minutes(i64::from(min)))
-                .filter(|at| *at > st.now);
-        }
     }
     let when = match time {
         Some(tm) => format!("{} {}", widgets::friendly_date(day, st.today), widgets::friendly_time(tm)),
@@ -1902,22 +1896,6 @@ fn quick_add_popup(ctx: &egui::Context, st: &mut AppState, cs: &mut CalState, pa
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn calendar_add_schedules_only_future_default_reminders() {
-        let mut h = crate::views::kanban::harness::Harness::new("calendar_default_reminder", show);
-        let day = d(2026, 11, 25);
-        h.st.now = day.and_hms_opt(9, 50, 0).unwrap();
-        h.st.settings.default_reminder_min = Some(15);
-        for (entry, expected) in [
-            ("Early seminar 9am", None),
-            ("Lab 10am", None),
-            ("Class 11am", day.and_hms_opt(10, 45, 0)),
-        ] {
-            let id = add_task_on(&mut h.st, day, entry).unwrap();
-            assert_eq!(h.st.store.task(id).unwrap().reminder, expected, "{entry}");
-        }
-    }
 
     #[test]
     fn compact_month_overflow_opens_the_hidden_entries_without_an_agenda() {

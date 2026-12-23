@@ -15,7 +15,7 @@ use chrono::{Datelike, Duration, NaiveDate, NaiveDateTime, NaiveTime};
 use serde_json::{json, Map, Value};
 
 use crate::events::{Event, EventStore, Scope};
-use crate::model::{self, Id, Priority, Settings, Status, Subtask, Task, TaskStore};
+use crate::model::{self, Id, Priority, ReminderChoice, Settings, Status, Subtask, Task, TaskStore};
 use crate::notes::format::{self, Format};
 use crate::notes::store::{sanitize_component, NoteStore, MAX_DEPTH, MAX_EDIT_BYTES};
 
@@ -79,7 +79,7 @@ pub fn list() -> Value {
                     "notes": {"type": "string", "description": "Replaces notes"},
                     "subtasks": {"type": "array", "items": {"type": "string"}, "description": "Replaces subtasks; \"[x] \" prefix = done"},
                     "repeat": {"type": "string", "description": "every week, every 2 days, weekdays…; \"\" stops"},
-                    "remind": {"type": "string", "description": "30m (before due), at 4pm, YYYY-MM-DD HH:MM; \"\" clears"},
+                    "remind": {"type": "string", "description": "30m (before due), at 4pm, YYYY-MM-DD HH:MM, auto (as Settings says, the default); \"\" for none"},
                     "query": {"type": "string", "description": "list: text to find"},
                     "show": {"enum": ["open", "done", "all"], "description": "list: default open"},
                     "limit": {"type": "integer"},
@@ -240,9 +240,6 @@ impl<'a> Args<'a> {
         Ok(Self(map))
     }
 
-    fn has(&self, key: &str) -> bool {
-        self.0.get(key).is_some_and(|v| !v.is_null())
-    }
 
     pub(super) fn str(&self, key: &str) -> Result<Option<&'a str>, String> {
         match self.0.get(key) {
@@ -517,12 +514,6 @@ fn tasks(cx: &mut Cx, a: &Args) -> Outcome {
             };
             let mut t = Task::new(0, list, title);
             apply_task_fields(cx, &mut t, a)?;
-            if !a.has("remind") {
-                // As the quick-add bar does: the default reminder for a timed task.
-                if let (Some(d), Some(time), Some(m)) = (t.due, t.due_time, cx.settings.default_reminder_min) {
-                    t.reminder = d.and_time(time).checked_sub_signed(Duration::minutes(i64::from(m))).filter(|at| *at > cx.now);
-                }
-            }
             // Completion goes through the store, for its bookkeeping.
             let done = t.status == Status::Done;
             if done {
@@ -687,9 +678,13 @@ fn apply_task_fields(cx: &Cx, t: &mut Task, a: &Args) -> Result<(), String> {
         }
     }
     if let Some(remind) = a.str("remind")? {
-        t.reminder = if clears(remind) { None } else { Some(reminder(remind, t, cx)?) };
-        t.snoozed_until = None;
-        t.reminder_fired = false;
+        t.set_reminder(if clears(remind) {
+            ReminderChoice::Never
+        } else if remind.trim().eq_ignore_ascii_case("auto") {
+            ReminderChoice::Automatic
+        } else {
+            ReminderChoice::At(reminder(remind, t, cx)?)
+        });
     }
     Ok(())
 }
@@ -708,9 +703,14 @@ fn reminder(text: &str, t: &Task, cx: &Cx) -> Result<NaiveDateTime, String> {
     let m = p.reminder_offset_min.ok_or_else(|| format!("Couldn't read the reminder \u{201c}{s}\u{201d}"))?;
     let due = t.due.ok_or("A reminder before the due time needs a due date")?;
     let at = due.and_time(t.due_time.unwrap_or_else(|| NaiveTime::from_hms_opt(9, 0, 0).unwrap_or(NaiveTime::MIN)));
-    let at = at.checked_sub_signed(Duration::minutes(i64::from(m))).ok_or("That reminder is out of range")?;
-    // As quick add: 9:00 wasn't asked for, so a passed one doesn't remind at once.
-    Ok(if t.due_time.is_none() && due >= cx.now.date() { cx.settings.upcoming_reminder(at, cx.now) } else { at })
+    let early = at.checked_sub_signed(Duration::minutes(i64::from(m))).ok_or("That reminder is out of range")?;
+    Ok(match t.due_time {
+        // As quick add: 9:00 wasn't asked for, so a passed one doesn't remind at once.
+        None if due >= cx.now.date() => cx.settings.upcoming_reminder(early, cx.now),
+        // Asked too late to come that early: remind when it is due.
+        Some(_) if early <= cx.now && at > cx.now => at,
+        _ => early,
+    })
 }
 
 fn list_tasks(cx: &mut Cx, a: &Args) -> Outcome {
@@ -826,7 +826,8 @@ fn task_detail(cx: &Cx, t: &Task) -> String {
     let mut s = task_line(cx, t, true);
     s.push('\n');
     if let Some(at) = t.reminder {
-        s.push_str(&format!("remind: {} {}\n", day(at.date()), hm(at.time())));
+        let auto = if t.auto_reminder.is_some() { " (automatic)" } else { "" };
+        s.push_str(&format!("remind: {} {}{auto}\n", day(at.date()), hm(at.time())));
     }
     if let Some(start) = t.start {
         s.push_str(&format!("hidden until: {}\n", day(start)));
