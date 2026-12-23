@@ -754,7 +754,8 @@ impl Default for McpSettings {
             tasks_delete: false,
             calendar_read: true,
             calendar_add: true,
-            // Events keep no earlier versions.
+            // Events keep earlier versions too, but a permission people
+            // already have as off isn't widened for them.
             calendar_change: false,
             calendar_delete: false,
             notes_read: true,
@@ -931,7 +932,8 @@ pub struct Settings {
     /// Underline misspelled words in notes and task text, with the
     /// computer's own spell checker (`spell`).
     pub spell_check: bool,
-    /// Seconds of idle typing before a note auto-saves.
+    /// Autosave interval: seconds after a change that tasks and the calendar
+    /// are saved, and after a pause in typing that a note is.
     pub autosave_secs: f32,
     /// Typefaces of the interface, note text, headings and code (`fonts`).
     pub fonts: FontSettings,

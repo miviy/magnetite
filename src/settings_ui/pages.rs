@@ -80,7 +80,7 @@ impl SettingsTab {
             Self::Notifications => "Desktop alerts for reminders and the focus timer.",
             Self::Shortcuts => "Change, add or remove the keys for any action.",
             Self::Mcp => "Let AI assistants such as Claude use your tasks, calendar and notes, and decide what they may do.",
-            Self::Advanced => "Your Magnetite folder, exports and the archive.",
+            Self::Advanced => "Autosave, your Magnetite folder, exports and the archive.",
             Self::Archive => "Move items out of your workspace or restore them to their original locations.",
             Self::Updates => "Check your version and manage automatic updates.",
         }
@@ -101,7 +101,7 @@ impl SettingsTab {
             Self::Shortcuts => "keys hotkeys keyboard",
             Self::Mcp => "mcp ai claude chatgpt codex assistant",
             Self::Archive => "unarchive restore reopen notes documents tasks lists events calendars bulk created date range",
-            Self::Advanced => "magnetite data folder location move copy welcome setup backup export archive storage",
+            Self::Advanced => "magnetite data folder location move copy welcome setup backup export archive storage autosave save",
             Self::Updates => "version upgrade release about",
         }
     }
@@ -205,8 +205,7 @@ pub(super) const INDEX: &[Entry] = &[
     e(T::Notes, "Images", "Show images", "pictures inline hover links"),
     e(T::Notes, "Images", "Widest image", "pictures size"),
     e(T::Notes, "Images", "Tallest image", "pictures size"),
-    e(T::Notes, "Saving and files", "Autosave delay", "save typing seconds"),
-    e(T::Notes, "Saving and files", "Look for outside changes", "rescan refresh sync other apps files"),
+    e(T::Notes, "Files", "Look for outside changes", "rescan refresh sync other apps files"),
     e(T::Notes, "Trash", "Auto-delete after", "trash retention days empty permanently deleted notes folders never"),
     e(T::Notes, "Toolbar tools", "Toolbar tools", "formatting buttons reorder hide"),
     e(T::Focus, "Focus timer", "Focus timer", "pomodoro turn off hide"),
@@ -228,6 +227,10 @@ pub(super) const INDEX: &[Entry] = &[
     e(T::Advanced, "Magnetite folder", "Folder", "data location where path notes database open show reveal finder explorer copy"),
     e(T::Advanced, "Magnetite folder", "Move or change", "move copy relocate another folder location drive"),
     e(T::Advanced, "Magnetite folder", "Welcome", "setup again first run onboarding look"),
+    e(T::Advanced, "Autosave", "Autosave interval", "auto save automatic delay frequency seconds typing how often"),
+    e(T::Advanced, "Saved files", "Notes", "where location saved folder autosave version history show reveal finder explorer"),
+    e(T::Advanced, "Saved files", "Tasks", "where location saved folder tasks.json autosave version history show reveal finder explorer"),
+    e(T::Advanced, "Saved files", "Calendar", "where location saved folder calendar.json events autosave version history show reveal finder explorer"),
     e(T::Advanced, "Exports and archive", "Export tasks", "markdown backup save"),
     e(T::Advanced, "Exports and archive", "Manage archived items", "completed restore reopen archive"),
     e(T::Updates, "Automatic check", "Check automatically", "updates daily automatic new version"),
@@ -379,7 +382,6 @@ pub(super) fn reset(tab: SettingsTab, s: &mut Settings, d: &Settings) {
             s.image_display = d.image_display;
             s.image_width = d.image_width;
             s.image_max_height = d.image_max_height;
-            s.autosave_secs = d.autosave_secs;
             s.notes_rescan_secs = d.notes_rescan_secs;
             s.trash_retention_days = d.trash_retention_days;
             s.note_toolbar.clone_from(&d.note_toolbar);

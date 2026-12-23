@@ -15,6 +15,7 @@
 //!     plan.json         which tasks are planned on which day (`plan`)
 //!   Calendar/
 //!     calendar.json     calendars, events and subscribed calendars
+//!     event-history.jsonl earlier versions of events
 //!   Settings/
 //!     settings.json     preferences
 //!     recent-files.json documents last opened from other folders
@@ -588,6 +589,9 @@ impl Storage {
     pub fn task_history_path(&self) -> PathBuf {
         self.root.join(TASKS_DIR).join(crate::history::tasks::FILE)
     }
+    pub fn event_history_path(&self) -> PathBuf {
+        self.root.join(CALENDAR_DIR).join(crate::history::events::FILE)
+    }
     /// The Plan view's days (`plan`).
     pub fn plan_path(&self) -> PathBuf {
         self.root.join(TASKS_DIR).join(PLAN_FILE)
@@ -1017,6 +1021,19 @@ impl Storage {
         self.archive_lines("Lists", |line| {
             let list = serde_json::from_slice::<crate::archive::SavedList>(line)?;
             for item in list.tasks { f(item.task); }
+            Ok(())
+        })
+    }
+
+    /// The events in the archive: archived on their own or with their calendar.
+    pub fn for_each_archived_event(&self, mut f: impl FnMut(crate::events::Event)) -> io::Result<()> {
+        use crate::archive::{Kind, SavedCalendar, SavedEvent};
+        self.archive_lines(Kind::Events.label(), |line| {
+            f(serde_json::from_slice::<SavedEvent>(line)?.event);
+            Ok(())
+        })?;
+        self.archive_lines(Kind::Calendars.label(), |line| {
+            serde_json::from_slice::<SavedCalendar>(line)?.events.into_iter().for_each(&mut f);
             Ok(())
         })
     }

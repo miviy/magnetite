@@ -1,12 +1,16 @@
-//! Local version history for notes and tasks.
+//! Local version history for notes, tasks and calendar events.
 //!
 //! Earlier versions live on disk next to the data they belong to:
 //!
 //! ```text
-//! Tempo/
-//!   tasks.json
-//!   task-history.jsonl             earlier versions of tasks, one per line
-//!   notes/
+//! Magnetite/
+//!   Tasks/
+//!     tasks.json
+//!     task-history.jsonl           earlier versions of tasks, one per line
+//!   Calendar/
+//!     calendar.json
+//!     event-history.jsonl          earlier versions of events, one per line
+//!   Notes database/
 //!     CS 101/
 //!       Syllabus.md
 //!       .history/
@@ -16,11 +20,13 @@
 //! ```
 //!
 //! A version is always content that an edit replaced, so the newest state is
-//! the note or task itself. Notes save about once a second while you type,
+//! the note, task or event itself. Notes save about once a second while you type,
 //! so most saves keep nothing: [`worth_keeping`] picks the meaningful moments,
 //! and [`retained`] thins old versions out as they age.
 
 pub mod diff;
+pub mod events;
+pub mod log;
 pub mod tasks;
 
 use std::time::Duration;
@@ -32,10 +38,14 @@ pub const CHECKPOINT_EVERY: Duration = Duration::from_secs(10 * 60);
 /// Content left unchanged this long is a resting point worth keeping when an
 /// edit replaces it: the state you came back to after a break.
 pub const PAUSE: Duration = Duration::from_secs(5 * 60);
+/// The same for something picked rather than typed, like a date: each choice
+/// is complete once made, so one that stood for a minute was meant.
+pub const SETTLED: Duration = Duration::from_secs(60);
 
 /// Should the content an edit replaces become a version?
 ///
-/// * `rested`: it had been left unchanged for at least [`PAUSE`].
+/// * `rested`: it had been left unchanged for at least [`PAUSE`] ([`SETTLED`]
+///   for something picked).
 /// * `since_checkpoint`: time since this editing session last kept a version
 ///   (or started saving), for the periodic checkpoint while you write.
 ///
@@ -63,7 +73,7 @@ pub fn removes_much(old: &[u8], new: &[u8]) -> bool {
 /// Which versions to keep as they age, given their times oldest first:
 /// everything from the last two days, then the newest version of each hour
 /// for a month, of each day for a year, and of each week before that. The
-/// oldest version is always kept, as the note's or task's original.
+/// oldest version is always kept, as the item's original.
 pub fn retained(times: &[NaiveDateTime], now: NaiveDateTime) -> Vec<bool> {
     #[derive(PartialEq)]
     enum Bucket {

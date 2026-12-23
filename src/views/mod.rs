@@ -2,6 +2,7 @@
 
 pub mod calendar;
 pub mod detail;
+pub mod history;
 pub mod kanban;
 pub mod list;
 pub mod matrix;

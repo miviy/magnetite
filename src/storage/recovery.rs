@@ -210,10 +210,10 @@ fn write_record(dir: &Path, save: &Save) -> Option<PathBuf> {
     Some(path)
 }
 
-/// Whether the task file has an interrupted save that isn't finished yet, so
-/// it may lack tasks that other files mention.
-pub(crate) fn tasks_waiting(root: &Path) -> bool {
-    let dir = root.join(TASKS_DIR);
+/// Whether the file of tasks or events in `folder` has an interrupted save
+/// that isn't finished yet, so it may lack items that other files mention.
+pub(crate) fn waiting(root: &Path, folder: &str) -> bool {
+    let dir = root.join(folder);
     !dir.is_symlink() && fs::symlink_metadata(dir.join(RECORD)).is_ok()
 }
 
@@ -556,6 +556,36 @@ mod tests {
     }
 
     #[test]
+    fn events_waiting_to_be_recovered_keep_their_history() {
+        let st = workspace("events-waiting");
+        let mut app = AppState::new(st.clone());
+        let new = |app: &AppState, title: &str| crate::events::Event::new(app.events.writable_default(), title, app.now, app.now);
+        let first = new(&app, "First");
+        app.events.insert(first);
+        assert!(app.save_all());
+        let before = fs::read(st.calendar_path()).unwrap();
+        let second = new(&app, "Second");
+        let id = app.events.insert(second);
+        assert!(app.save_all());
+        let mut app = AppState::new(st.clone());
+        app.events.event_mut(id).unwrap().title = "Changed".into();
+        assert!(app.save_all());
+        let history = fs::read(st.event_history_path()).unwrap();
+        assert!(!history.is_empty());
+        // The second event is only in the file that recovery couldn't finish.
+        fs::write(st.calendar_path(), before).unwrap();
+        let record = st.root.join(crate::storage::CALENDAR_DIR).join(RECORD);
+        fs::write(&record, "{").unwrap();
+        drop(AppState::new(st.clone()));
+        assert_eq!(fs::read(st.event_history_path()).unwrap(), history);
+        // Without one it was deleted, and its versions go.
+        fs::remove_file(record).unwrap();
+        drop(AppState::new(st.clone()));
+        assert!(fs::read(st.event_history_path()).unwrap().is_empty());
+        fs::remove_dir_all(st.root).unwrap();
+    }
+
+    #[test]
     fn recovery_refuses_untrusted_names_and_links() {
         let st = workspace("paths");
         let dir = st.notes_root();
@@ -596,7 +626,7 @@ mod tests {
         fs::write(st.task_history_path(), b"{\"partial\":").unwrap();
         app.store.task_mut(id).unwrap().title = "Second".into();
         assert!(app.save_all());
-        assert_eq!(app.task_history.versions(app.store.task(id).unwrap()).unwrap()[0].task.title, "First");
+        assert_eq!(app.task_history.versions(app.store.task(id).unwrap()).unwrap()[0].item.title, "First");
         let history = fs::read(st.task_history_path()).unwrap();
         let plan = fs::read(st.plan_path()).unwrap();
         fs::write(st.tasks_path(), b"{").unwrap();
@@ -606,6 +636,28 @@ mod tests {
             assert_eq!(fs::read(st.task_history_path()).unwrap(), history);
             assert_eq!(fs::read(st.plan_path()).unwrap(), plan);
             assert!(!st.tasks_path().exists());
+        }
+        fs::remove_dir_all(st.root).unwrap();
+    }
+
+    #[test]
+    fn failed_calendar_load_preserves_event_history_across_restarts() {
+        let st = workspace("event-history");
+        let mut app = AppState::new(st.clone());
+        let event = crate::events::Event::new(app.events.writable_default(), "First", app.now, app.now);
+        let id = app.events.insert(event);
+        assert!(app.save_all());
+        let mut app = AppState::new(st.clone());
+        app.events.event_mut(id).unwrap().title = "Second".into();
+        assert!(app.save_all());
+        assert_eq!(app.event_history.versions(app.events.event(id).unwrap()).unwrap()[0].item.title, "First");
+        let history = fs::read(st.event_history_path()).unwrap();
+        fs::write(st.calendar_path(), b"{").unwrap();
+        for _ in 0..2 {
+            let mut app = AppState::new(st.clone());
+            assert!(app.save_all());
+            assert_eq!(fs::read(st.event_history_path()).unwrap(), history);
+            assert!(!st.calendar_path().exists());
         }
         fs::remove_dir_all(st.root).unwrap();
     }

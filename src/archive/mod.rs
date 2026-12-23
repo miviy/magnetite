@@ -119,15 +119,15 @@ pub(crate) struct SavedList {
 }
 
 #[derive(Serialize, Deserialize)]
-struct SavedCalendar {
+pub(crate) struct SavedCalendar {
     calendar: Calendar,
     default: bool,
-    events: Vec<Event>,
+    pub events: Vec<Event>,
 }
 
 #[derive(Serialize, Deserialize)]
-struct SavedEvent {
-    event: Event,
+pub(crate) struct SavedEvent {
+    pub event: Event,
     original_calendar: Calendar,
 }
 
@@ -398,7 +398,7 @@ fn archive_records(st: &mut AppState, kind: Kind, ids: &HashSet<Id>, report: &mu
                 st.events.dirty = true;
             }
         }
-        st.storage.save_events(&mut st.events)?;
+        st.save_events()?;
         let mut next = st.events.clone();
         if kind == Kind::Calendars {
             let mut events = HashMap::<Id, Vec<Event>>::new();
@@ -432,6 +432,9 @@ fn archive_records(st: &mut AppState, kind: Kind, ids: &HashSet<Id>, report: &mu
         next.dirty = true;
         st.storage.save_events(&mut next).map_err(kept_both)?;
         st.events = next;
+        if let Err(e) = st.event_history.record(&st.events) {
+            report.warn(format!("Calendar saved, but could not update its history: {e}"));
+        }
     }
     Ok(ids.len())
 }
@@ -575,6 +578,7 @@ fn restore_records(st: &mut AppState, kind: Kind, keys: &[&Key], reopen: bool, r
         st.storage.save_plan(&mut st.plan).map_err(kept_both)?;
         crate::storage::sync_dir(st.storage.tasks_path().parent().unwrap()).map_err(kept_both)?;
     } else {
+        st.save_events()?;
         let mut next = st.events.clone();
         let mut taken: HashSet<_> = next.calendars.iter().map(|c| c.id).chain(next.events.iter().map(|e| e.id)).collect();
         for (hash, record, bytes) in selected {
@@ -625,6 +629,9 @@ fn restore_records(st: &mut AppState, kind: Kind, keys: &[&Key], reopen: bool, r
         next.dirty = true;
         st.storage.save_events(&mut next)?;
         st.events = next;
+        if let Err(e) = st.event_history.record(&st.events) {
+            report.warn(format!("Calendar saved, but could not update its history: {e}"));
+        }
         crate::storage::sync_dir(st.storage.calendar_path().parent().unwrap()).map_err(kept_both)?;
     }
     st.storage.remove_records(kind.label(), &remove).map_err(kept_both)?;

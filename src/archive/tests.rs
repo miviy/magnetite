@@ -456,3 +456,32 @@ fn plan_slots_survive_separate_archives_restarts_and_interrupted_cleanup() {
     restore_one(&mut st, "A");
     assert_eq!(st.plan.day(st.today), original);
 }
+
+#[test]
+fn archived_events_keep_their_versions_until_they_return() {
+    let root = TestRoot::new("event-history");
+    let mut st = root.open();
+    let cal = st.events.add_calendar("Work", [90, 180, 220]);
+    let add = |st: &mut AppState, title: &str| st.events.insert(Event::new(cal, title, st.now, st.now + chrono::Duration::hours(1)));
+    let ids = [add(&mut st, "Alone"), add(&mut st, "With its calendar")];
+    assert!(st.save_all());
+    let mut st = root.open();
+    for id in ids { st.events.event_mut(id).unwrap().location = "Moved".into(); }
+    assert!(st.save_all());
+    apply(&mut st, &[Key::Active(Kind::Events, ids[0])], false);
+    apply(&mut st, &[Key::Active(Kind::Calendars, cal)], false);
+    drop(st);
+    // Tidying at launch looks for the events in the archive.
+    let mut st = root.open();
+    assert!(ids.iter().all(|&id| st.events.event(id).is_none()));
+    let selection: Vec<_> = keys(&st, true).into_iter().filter(|k| matches!(k.kind(), Kind::Events | Kind::Calendars)).collect();
+    apply(&mut st, &selection, true);
+    assert!(st.save_all());
+    let st = root.open();
+    for id in ids {
+        let e = st.events.event(id).unwrap();
+        let versions = st.event_history.versions(e).unwrap();
+        assert_eq!(versions.len(), 1, "{}", e.title);
+        assert_eq!(versions[0].item.location, "");
+    }
+}
