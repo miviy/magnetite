@@ -907,6 +907,14 @@ fn a_move_never_replaces_the_note_of_another_window_s_move() {
     let a2 = place.join("A2");
     config.begin_move(&a, &a2).unwrap();
     assert_eq!(config.begin_move(&b, &place.join("B2")).unwrap_err().kind(), io::ErrorKind::WouldBlock);
+    if cfg!(windows) {
+        // A folder with an open file in it isn't renamed there: the move
+        // copies it instead.
+        assert!(fs::rename(&a, &a2).is_err());
+        drop(held);
+        fs::remove_dir_all(place).unwrap();
+        return;
+    }
     fs::rename(&a, &a2).unwrap();
     assert_eq!(config.begin_move(&b, &place.join("B2")).unwrap_err().kind(), io::ErrorKind::WouldBlock);
     config.recover_move();

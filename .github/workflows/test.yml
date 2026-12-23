@@ -56,10 +56,13 @@ jobs:
       - name: Run tests
         run: cargo +stable test --locked
 
-  # macOS has code of its own, a drive that ignores letter case, and a
-  # temporary folder reached through a link.
-  test-macos:
-    runs-on: macos-15
+  # Both have code of their own and drives that ignore letter case.
+  test-platforms:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-15, windows-2025]
+    runs-on: ${{ matrix.os }}
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -70,8 +73,8 @@ jobs:
         run: cargo +stable test --locked
 
   # Lints change between Rust releases, so clippy runs on the toolchain in
-  # docs/DEV_NOTES.md instead of stable. It also checks the Windows code,
-  # which the tests (Linux and macOS) never build.
+  # docs/DEV_NOTES.md instead of stable. It checks the Windows and macOS code
+  # from here too.
   clippy:
     runs-on: ubuntu-24.04
     timeout-minutes: 30

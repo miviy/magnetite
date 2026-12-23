@@ -300,21 +300,54 @@ pub(crate) fn sync_move(src: &Path, dst: &Path) {
     }
 }
 
+/// `path` as Windows' own functions take it, ending in NUL. They refuse one
+/// of 260 characters or more unless it is spelled in full after `\\?\`,
+/// which std does only for its own calls.
 #[cfg(windows)]
-fn windows_move(src: &Path, dst: &Path, replace: bool) -> io::Result<()> {
+fn wide_path(path: &Path) -> io::Result<Vec<u16>> {
     use std::os::windows::ffi::OsStrExt;
-    use windows_sys::Win32::Storage::FileSystem::{MoveFileExW, MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH};
-    let wide = |p: &Path| p.as_os_str().encode_wide().chain(Some(0)).collect::<Vec<u16>>();
-    let (from, to) = (wide(src), wide(dst));
-    if from[..from.len() - 1].contains(&0) || to[..to.len() - 1].contains(&0) {
-        return Err(io::ErrorKind::InvalidInput.into());
+    use std::path::{Component, Prefix};
+    // Also refuses a NUL inside the path.
+    let whole = std::path::absolute(path)?;
+    let mut wide: Vec<u16> = whole.as_os_str().encode_wide().collect();
+    // Folders have the lower limit of 248.
+    if wide.len() >= 248 {
+        let (cut, start) = match whole.components().next() {
+            Some(Component::Prefix(p)) => match p.kind() {
+                Prefix::Disk(_) => (0, r"\\?\"),
+                Prefix::UNC(..) => (2, r"\\?\UNC\"),
+                _ => (0, ""),
+            },
+            _ => (0, ""),
+        };
+        wide.splice(..cut, start.encode_utf16());
     }
-    let flags = MOVEFILE_WRITE_THROUGH | if replace { MOVEFILE_REPLACE_EXISTING } else { 0 };
-    // SAFETY: both arguments are valid NUL-terminated wide paths that outlive the call.
-    if unsafe { MoveFileExW(from.as_ptr(), to.as_ptr(), flags) } != 0 {
-        Ok(())
-    } else {
-        Err(io::Error::last_os_error())
+    wide.push(0);
+    Ok(wide)
+}
+
+#[cfg(windows)]
+fn windows_move(src: &Path, dst: &Path, flags: windows_sys::Win32::Storage::FileSystem::MOVE_FILE_FLAGS) -> io::Result<()> {
+    use windows_sys::Win32::Foundation::{ERROR_ACCESS_DENIED, ERROR_SHARING_VIOLATION};
+    use windows_sys::Win32::Storage::FileSystem::{MoveFileExW, MOVEFILE_REPLACE_EXISTING};
+    let (from, to) = (wide_path(src)?, wide_path(dst)?);
+    // A file open for a moment, by a virus scanner or another thread, keeps
+    // it or its folder from moving: tried again for up to 0.15 seconds. Not
+    // a move that replaces a file: what is there was looked at just before,
+    // and whoever has it open may be changing it.
+    let waits: &[u64] = if flags & MOVEFILE_REPLACE_EXISTING == 0 { &[10, 20, 40, 80] } else { &[] };
+    let mut waits = waits.iter();
+    loop {
+        // SAFETY: both arguments are valid NUL-terminated wide paths that outlive the call.
+        if unsafe { MoveFileExW(from.as_ptr(), to.as_ptr(), flags) } != 0 {
+            return Ok(());
+        }
+        let error = io::Error::last_os_error();
+        let in_use = matches!(error.raw_os_error(), Some(e) if e == ERROR_ACCESS_DENIED as i32 || e == ERROR_SHARING_VIOLATION as i32);
+        match waits.next().filter(|_| in_use) {
+            Some(wait) => std::thread::sleep(std::time::Duration::from_millis(*wait)),
+            None => return Err(error),
+        }
     }
 }
 
@@ -323,7 +356,8 @@ fn rename_exclusive(src: &Path, dst: &Path) -> io::Result<()> {
     #[cfg(windows)]
     {
         use windows_sys::Win32::Foundation::{ERROR_FILENAME_EXCED_RANGE, ERROR_INVALID_FUNCTION, ERROR_NOT_SUPPORTED};
-        let Err(error) = windows_move(src, dst, false) else { return Ok(()) };
+        use windows_sys::Win32::Storage::FileSystem::MOVEFILE_WRITE_THROUGH;
+        let Err(error) = windows_move(src, dst, MOVEFILE_WRITE_THROUGH) else { return Ok(()) };
         // A network share that can't move this way takes the way below.
         if !matches!(error.raw_os_error(), Some(e) if e == ERROR_FILENAME_EXCED_RANGE as i32
             || e == ERROR_INVALID_FUNCTION as i32 || e == ERROR_NOT_SUPPORTED as i32) {
@@ -402,8 +436,8 @@ fn rename_claiming(src: &Path, dst: &Path) -> io::Result<()> {
         let placeholder = fs::OpenOptions::new().write(true).create_new(true).open(dst)?.metadata()?;
         return fs::rename(src, dst).inspect_err(|_| remove_own(dst, entry_identity(&placeholder), false));
     }
-    // A rename may replace an empty folder on Unix; Windows never lets a
-    // rename replace a folder, so there the rename itself refuses.
+    // A rename may replace an empty folder, std's on Windows too. There one
+    // that replaces nothing takes no placeholder.
     #[cfg(unix)]
     {
         fs::create_dir(dst)?;
@@ -414,18 +448,13 @@ fn rename_claiming(src: &Path, dst: &Path) -> io::Result<()> {
             }
         })
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
     {
-        fs::rename(src, dst).map_err(|e| {
-            // Windows refuses a taken name with "access denied": report it
-            // as taken, as the other platforms do. Looking after the refusal
-            // decides nothing, so it opens no race.
-            if e.kind() == io::ErrorKind::PermissionDenied && fs::symlink_metadata(dst).is_ok() {
-                io::Error::new(io::ErrorKind::AlreadyExists, e)
-            } else {
-                e
-            }
-        })
+        windows_move(src, dst, 0)
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        fs::rename(src, dst)
     }
 }
 
@@ -517,8 +546,8 @@ pub(crate) fn replace_file(tmp: &Path, path: &Path) -> io::Result<()> {
     #[cfg(windows)]
     {
         use windows_sys::Win32::Foundation::{ERROR_FILENAME_EXCED_RANGE, ERROR_INVALID_FUNCTION, ERROR_NOT_SUPPORTED};
-        // std also handles long paths that require the extended Windows spelling.
-        match windows_move(tmp, path, true) {
+        use windows_sys::Win32::Storage::FileSystem::{MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH};
+        match windows_move(tmp, path, MOVEFILE_WRITE_THROUGH | MOVEFILE_REPLACE_EXISTING) {
             Err(e) if matches!(e.raw_os_error(), Some(n) if n == ERROR_FILENAME_EXCED_RANGE as i32
                 || n == ERROR_INVALID_FUNCTION as i32 || n == ERROR_NOT_SUPPORTED as i32) => {}
             result => return result,
@@ -1231,6 +1260,25 @@ mod tests {
         drop(holder);
         assert_eq!(lock_opened(paused, &path, &dir).unwrap_err().kind(), io::ErrorKind::NotFound);
         assert!(!dir.exists());
+    }
+
+    #[test]
+    fn files_deep_in_folders_are_saved_and_moved() {
+        // Longer than the 260 characters Windows takes without `\\?\`.
+        let top = plain_dir("deep");
+        let dir = (0..5).fold(top.clone(), |dir, _| dir.join("d".repeat(60)));
+        fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("Note.md");
+        for text in ["first", "second"] {
+            atomic_write(&file, text.as_bytes()).unwrap();
+            assert_eq!(fs::read_to_string(&file).unwrap(), text);
+        }
+        atomic_create(&dir.join("New.md"), b"new").unwrap();
+        assert_eq!(atomic_create(&file, b"other").unwrap_err().kind(), io::ErrorKind::AlreadyExists);
+        rename_no_replace(&file, &dir.join("Moved.md")).unwrap();
+        assert_eq!(rename_no_replace(&dir.join("Moved.md"), &dir.join("New.md")).unwrap_err().kind(), io::ErrorKind::AlreadyExists);
+        assert_eq!(fs::read_to_string(dir.join("Moved.md")).unwrap(), "second");
+        fs::remove_dir_all(top).unwrap();
     }
 
     #[test]

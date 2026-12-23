@@ -249,7 +249,11 @@ mod tests {
         // The note's folder moves deeper while the files are added, before
         // or after each copy lands.
         fs::create_dir_all(root.join("Courses")).unwrap();
-        store.move_to("CS", "Courses").unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while let Err(e) = store.move_to("CS", "Courses") {
+            // Windows refuses while a copy in the folder is being written.
+            assert!(cfg!(windows) && e.kind() == io::ErrorKind::PermissionDenied && Instant::now() < deadline, "{e}");
+        }
         imports.follow("CS", "Courses/CS");
         let done = wait(&mut imports, &store, 3);
         assert!(!imports.busy());

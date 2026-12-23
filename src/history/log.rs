@@ -240,7 +240,8 @@ impl<T: Versioned> History<T> {
         })();
         if written.is_err() {
             // The next save records these again.
-            let _ = file.set_len(len);
+            // Windows doesn't cut a file through a handle that only appends.
+            let _ = file.set_len(len).or_else(|_| OpenOptions::new().write(true).open(&self.path)?.set_len(len));
         } else if len == 0 {
             crate::storage::confirm(&self.path);
         }

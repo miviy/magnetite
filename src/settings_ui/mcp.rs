@@ -335,7 +335,7 @@ mod tests {
         assert!(unknown.folder.is_none() && unknown.claude_json.contains(FOLDER_PLACEHOLDER), "{}", unknown.claude_json);
         // A folder given relative to where Magnetite started, in full.
         let relative = Setup::new(Path::new("some/data"));
-        let whole = std::env::current_dir().unwrap().join("some/data").display().to_string();
+        let whole = std::env::current_dir().unwrap().join("some").join("data").display().to_string();
         assert!(relative.claude_json.contains(&serde_json::Value::from(whole).to_string()), "{}", relative.claude_json);
     }
 }
