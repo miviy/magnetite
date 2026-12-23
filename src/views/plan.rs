@@ -1336,7 +1336,7 @@ fn tray(ui: &mut egui::Ui, st: &mut AppState, ps: &PlanState, rect: Rect, drops:
             let width = ui.available_width();
             if ids.is_empty() {
                 ui.add_space(6.0);
-                let text = if st.filter.trim().is_empty() {
+                let text = if !st.filter.is_active() {
                     format!("Nothing left to plan in {sel}.")
                 } else {
                     "No open tasks match the filter.".to_owned()

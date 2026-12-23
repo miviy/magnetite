@@ -33,7 +33,7 @@ use crate::model::{Id, SortBy, Task, TaskDetails, TaskStore};
 use crate::shortcuts::Action as Shortcut;
 use crate::state::{AppState, Selection, Smart};
 use crate::theme::{self, Palette};
-use crate::views::DragTask;
+use crate::views::{tags, DragTask};
 use crate::widgets;
 
 /// Both density settings leave room for the metadata line. Group headers and tasks
@@ -472,7 +472,7 @@ fn empty_message(sel: &Selection, new_task_keys: &str) -> (String, String) {
         Selection::Smart(Smart::Completed) => ("Nothing completed yet".into(), String::new()),
         Selection::List(_) => ("This list is empty".into(), add),
         Selection::Folder(_) => ("No tasks in this folder yet".into(), add),
-        Selection::Tag(t) => (format!("No open tasks tagged #{t}"), "Add tags in the task details".into()),
+        Selection::Tag(t) => (format!("No open tasks tagged #{t}"), "Right-click a task to tag it, or type #name when adding one".into()),
     }
 }
 
@@ -723,14 +723,14 @@ pub fn show(ui: &mut egui::Ui, st: &mut AppState) {
 
 /// Number of completed tasks the current selection hides.
 fn hidden_completed_count(st: &AppState) -> usize {
-    let needle = st.filter.trim().to_lowercase();
+    let matches = st.filter.matcher();
     let today_only = st.selection == Selection::Smart(Smart::Today);
     st.store
         .tasks
         .iter()
         .filter(|t| t.is_done())
         .filter(|t| !today_only || t.completed.is_some_and(|c| c.date() == st.today))
-        .filter(|t| st.in_selection(t) && t.matches(&needle))
+        .filter(|t| st.in_selection(t) && matches(t))
         .count()
 }
 
@@ -766,7 +766,7 @@ fn show_completed(st: &mut AppState) {
 }
 
 fn empty_state(ui: &mut egui::Ui, st: &mut AppState, link: Option<&str>) {
-    let filtered = !st.filter.trim().is_empty();
+    let filtered = st.filter.is_active();
     let (title, hint) = if filtered {
         ("No matching tasks".into(), String::new())
     } else if link.is_some() {
@@ -1316,6 +1316,8 @@ enum MetaItem {
     Icon(Icon, Option<String>, Color32),
     /// A list: its colour and name.
     List(Color32, String),
+    /// A tag: its label's fill, text colour and text.
+    Tag(Color32, Color32, String),
 }
 
 /// The small second line: due, repeat, reminder, subtasks, notes, link,
@@ -1323,6 +1325,7 @@ enum MetaItem {
 fn paint_meta(painter: &egui::Painter, st: &AppState, t: &Task, pal: &Palette, m: Meta) {
     const ICON: f32 = 12.0;
     const GAP: f32 = 10.0;
+    const TAG_GAP: f32 = 5.0;
     let font = FontId::proportional(META_SIZE);
     let d = st.settings.shown_task_details();
     let mut x = m.x0;
@@ -1334,9 +1337,11 @@ fn paint_meta(painter: &egui::Painter, st: &AppState, t: &Task, pal: &Palette, m
             MetaItem::Text(text, color) => (0.0, Some(text.as_str()), *color),
             MetaItem::Icon(_, text, color) => (ICON + if text.is_some() { 3.0 } else { 0.0 }, text.as_deref(), *color),
             MetaItem::List(_, name) => (12.0, Some(name.as_str()), pal.muted),
+            MetaItem::Tag(_, color, text) => (tags::PAD_X, Some(text.as_str()), *color),
         };
         let galley = text.map(|s| painter.layout_no_wrap(s.to_owned(), font.clone(), color));
-        let w = lead + galley.as_ref().map_or(0.0, |g| g.size().x);
+        let tag = matches!(item, MetaItem::Tag(..));
+        let w = lead + galley.as_ref().map_or(0.0, |g| g.size().x) + if tag { tags::PAD_X } else { 0.0 };
         if x + w > m.max_x {
             painter.text(pos2(x, m.cy), Align2::LEFT_CENTER, "\u{2026}", font.clone(), pal.muted);
             x = m.max_x;
@@ -1347,13 +1352,18 @@ fn paint_meta(painter: &egui::Painter, st: &AppState, t: &Task, pal: &Palette, m
             MetaItem::List(dot, _) => {
                 painter.circle_filled(pos2(x + 3.5, m.cy), 3.5, dot);
             }
+            MetaItem::Tag(fill, ..) => {
+                if let Some(g) = &galley {
+                    tags::paint_fill(painter, x + lead, m.cy, g, fill);
+                }
+            }
             MetaItem::Text(..) => {}
         }
         if let Some(g) = galley {
             let h = g.size().y;
             painter.galley(pos2(x + lead, m.cy - h / 2.0), g, color);
         }
-        x += w + GAP;
+        x += w + if tag { TAG_GAP } else { GAP };
         true
     };
 
@@ -1416,7 +1426,8 @@ fn paint_meta(painter: &egui::Painter, st: &AppState, t: &Task, pal: &Palette, m
     }
     if st.settings.show_task_tags {
         for tag in &t.tags {
-            if !put(MetaItem::Text(format!("#{tag}"), pal.muted)) {
+            let (color, fill) = tags::colors(&st.store, tag, pal.card);
+            if !put(MetaItem::Tag(fill, color, format!("#{tag}"))) {
                 break;
             }
         }
@@ -2187,7 +2198,7 @@ mod ui_tests {
             }
         }
         // A filter with no match shows the empty state without trouble.
-        h.st.filter = "zzz-no-match".into();
+        h.st.filter.text = "zzz-no-match".into();
         h.idle(2);
         assert!(!h.st.store.dirty);
         assert!(!h.st.settings_dirty);

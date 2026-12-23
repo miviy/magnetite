@@ -15,7 +15,7 @@ use chrono::{Datelike, Duration, NaiveDate, NaiveDateTime, NaiveTime};
 use serde_json::{json, Map, Value};
 
 use crate::events::{Event, EventStore, Scope};
-use crate::model::{self, tag_eq, Id, Priority, Settings, Status, Subtask, Task, TaskStore};
+use crate::model::{self, Id, Priority, Settings, Status, Subtask, Task, TaskStore};
 use crate::notes::format::{self, Format};
 use crate::notes::store::{sanitize_component, NoteStore, MAX_DEPTH, MAX_EDIT_BYTES};
 
@@ -658,9 +658,8 @@ fn apply_task_fields(cx: &Cx, t: &mut Task, a: &Args) -> Result<(), String> {
         // Lowercase is what tag_eq compares, so the first spelling wins.
         let mut seen = std::collections::HashSet::new();
         for tag in tags {
-            let tag = tag.trim().trim_start_matches('#').trim();
-            if !tag.is_empty() && seen.insert(tag.to_lowercase()) {
-                t.tags.push(tag.to_owned());
+            if let Some(tag) = model::clean_tag(tag.as_ref()).filter(|t| seen.insert(t.to_lowercase())) {
+                t.tags.push(tag);
             }
         }
     }
@@ -718,7 +717,14 @@ fn list_tasks(cx: &mut Cx, a: &Args) -> Outcome {
         return Err(format!("Unknown show {show}: open, done or all"));
     }
     let list = a.str("list")?.map(|name| find_list(cx.store, name)).transpose()?;
-    let tags = a.strs("tags")?.unwrap_or_default();
+    // Each as given and as it would be saved, so a tag is found by the name it
+    // was added with, and older tags by the name they have.
+    let tags: Vec<(String, Option<String>)> = a
+        .strs("tags")?
+        .unwrap_or_default()
+        .iter()
+        .map(|t| (t.trim().trim_start_matches('#').to_owned(), model::clean_tag(t.as_ref())))
+        .collect();
     let query = a.str("query")?.map(|q| q.trim().to_lowercase()).filter(|q| !q.is_empty());
     let (limit, offset) = (a.limit(DEFAULT_ROWS, MAX_ROWS)?, a.count("offset", 0, usize::MAX >> 1)?);
     let mut found: Vec<&Task> = cx
@@ -731,7 +737,7 @@ fn list_tasks(cx: &mut Cx, a: &Args) -> Outcome {
             _ => true,
         })
         .filter(|t| list.is_none_or(|l| t.list == l))
-        .filter(|t| tags.iter().all(|tag| t.tags.iter().any(|x| tag_eq(x, tag.trim().trim_start_matches('#')))))
+        .filter(|t| tags.iter().all(|(raw, saved)| t.has_tag(raw) || saved.as_deref().is_some_and(|s| t.has_tag(s))))
         .filter(|t| query.as_deref().is_none_or(|q| t.matches(q)))
         .collect();
     if show == "done" {
@@ -2053,8 +2059,12 @@ mod tests {
     #[test]
     fn task_fields_are_tidied_and_pages_always_move_on() {
         let mut w = World::new("tidy");
-        w.ok("tasks", json!({"action": "add", "title": "One", "tags": ["Home", "#HOME", "home", "work"]}));
-        assert_eq!(w.task("One").tags, ["Home", "work"], "the first spelling wins");
+        w.ok("tasks", json!({"action": "add", "title": "One", "tags": ["Home", "#HOME", "home", "work", "deep   work"]}));
+        for name in ["deep   work", "#Deep work"] {
+            let listed = w.ok("tasks", json!({"action": "list", "tags": [name]}));
+            assert!(listed.contains("One"), "{name}: {listed}");
+        }
+        assert_eq!(w.task("One").tags, ["Home", "work", "deep work"], "the first spelling wins");
         w.ok("tasks", json!({"action": "add", "title": "Two"}));
         let page = w.ok("tasks", json!({"action": "list", "limit": 0}));
         assert!(page.starts_with("tasks 1-1 of 2:\n") && page.ends_with("(more: offset=1)\n"), "{page}");

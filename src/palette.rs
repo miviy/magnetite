@@ -2125,7 +2125,7 @@ mod tests {
 
         // Activating a task outside the current selection switches to its list.
         st.selection = Selection::Smart(Smart::Today);
-        st.filter = "zzz".into();
+        st.filter.text = "zzz".into();
         st.focus_mode = true;
         activate(st, &Target::Task(hw));
         assert_eq!(st.selection, Selection::List(math));

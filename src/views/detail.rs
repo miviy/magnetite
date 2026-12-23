@@ -16,7 +16,7 @@ use eframe::egui::text::{LayoutJob, TextFormat};
 use eframe::egui::{self, vec2, Align2, Color32, FontId, Key, Margin, RichText, Sense, Stroke};
 
 use crate::icons::{self, Icon};
-use crate::model::{contains_ci, Id, Priority, RecurUnit, Recurrence, Status, Subtask, Task, TaskStore};
+use crate::model::{clean_tag, contains_ci, tag_eq, Id, Priority, RecurUnit, Recurrence, Status, Subtask, Task, TaskStore};
 use crate::state::AppState;
 use crate::theme::{self, Palette};
 use crate::views::list::{clean_title, format_minutes, round_checkbox, toast_next_occurrence, toggle_done_with_toast};
@@ -29,7 +29,6 @@ const PROP_H: f32 = 24.0;
 const SUB_ROW_H: f32 = 26.0;
 /// Width reserved for a subtask row's ↑ ↓ ✕ buttons.
 const SUB_BUTTONS_W: f32 = 70.0;
-const MAX_TAG_CHARS: usize = 40;
 const MAX_ESTIMATE_MIN: u32 = 100 * 60;
 const MAX_REPEAT_EVERY: u16 = 999;
 const NOTE_MATCHES: usize = 30;
@@ -103,6 +102,8 @@ enum Action {
     /// Plan the task on this day, or take it off the plan (`None`).
     Plan(Option<NaiveDate>),
     History(super::history::Ask),
+    /// Change a tag on every task.
+    Tag(String, super::tags::Ask),
 }
 
 /// Per-frame constants.
@@ -247,6 +248,7 @@ fn apply_action(st: &mut AppState, id: Id, action: Action) {
                 Err(e) => st.toast_err(format!("Could not restore this version: {e}")),
             }
         }
+        Action::Tag(tag, ask) => super::tags::apply(st, &tag, ask),
         Action::History(super::history::Ask::Clear) => {
             st.confirm = Some(super::history::confirm_clear("task", crate::state::ConfirmAction::ClearTaskHistory(id)));
         }
@@ -427,7 +429,7 @@ fn properties(ui: &mut egui::Ui, st: &AppState, t: &mut Task, ds: &mut DetailSta
         repeat_editor(ui, t, ds, env)
     });
     prop_row(ui, "Estimate", "Estimated effort", m, |ui| estimate_editor(ui, t));
-    prop_row(ui, "Tags", "Tags group tasks across lists (see the sidebar)", m, |ui| tags_editor(ui, &st.store, t, ds, env));
+    prop_row(ui, "Tags", "Tags group tasks across lists (see the sidebar). Click one to rename or recolour it.", m, |ui| tags_editor(ui, &st.store, t, ds, env, action));
     // With Notes turned off the link is kept but not offered.
     if st.settings.notes_section {
         prop_row(ui, "Linked note", "A Markdown note that belongs to this task", m, |ui| {
@@ -708,16 +710,20 @@ fn estimate_editor(ui: &mut egui::Ui, t: &mut Task) {
     });
 }
 
-fn tags_editor(ui: &mut egui::Ui, store: &TaskStore, t: &mut Task, ds: &mut DetailState, env: &Env) {
-    let accent = env.pal.accent;
+fn tags_editor(ui: &mut egui::Ui, store: &TaskStore, t: &mut Task, ds: &mut DetailState, env: &Env, action: &mut Option<Action>) {
+    let bg = theme::current(ui).base;
     let input_id = egui::Id::new(TAG_INPUT_ID);
     let mut field_active = false;
     ui.horizontal_wrapped(|ui| {
         ui.spacing_mut().item_spacing.x = 4.0;
         let mut remove = None;
         for (i, tag) in t.tags.iter().enumerate() {
-            if tag_chip(ui, tag, accent) {
+            let (removed, ask) = tag_chip(ui, store, tag, bg);
+            if removed {
                 remove = Some(i);
+            }
+            if let Some(ask) = ask {
+                *action = Some(Action::Tag(tag.clone(), ask));
             }
         }
         if let Some(i) = remove {
@@ -747,7 +753,7 @@ fn tags_editor(ui: &mut egui::Ui, store: &TaskStore, t: &mut Task, ds: &mut Deta
                 ui.spacing_mut().item_spacing.x = 4.0;
                 ui.label(RichText::new("Suggestions:").small().color(env.pal.muted));
                 for s in suggestions {
-                    let b = egui::Button::new(RichText::new(format!("#{s}")).small().color(accent)).frame(false);
+                    let b = egui::Button::new(RichText::new(format!("#{s}")).small().color(super::tags::colors(store, &s, bg).0)).frame(false);
                     if ui.add(b).on_hover_text("Add this tag").clicked() {
                         add_tag(&mut t.tags, &s);
                         ds.tag_input.clear();
@@ -759,23 +765,38 @@ fn tags_editor(ui: &mut egui::Ui, store: &TaskStore, t: &mut Task, ds: &mut Deta
     }
 }
 
-/// A "#tag ✕" chip; returns true when its ✕ was clicked.
-fn tag_chip(ui: &mut egui::Ui, tag: &str, color: Color32) -> bool {
+/// A "#tag ✕" chip. Returns whether its ✕ was clicked, and what was picked
+/// from the menu that a click on its name opens.
+fn tag_chip(ui: &mut egui::Ui, store: &TaskStore, tag: &str, bg: Color32) -> (bool, Option<super::tags::Ask>) {
     let mut remove = false;
+    let mut ask = None;
+    let (color, fill) = super::tags::colors(store, tag, bg);
+    let label = format!("#{}", widgets::ellipsize(tag, 28));
+    // A frame doesn't know its width before it is drawn, so it can't wrap by itself.
+    let font = egui::TextStyle::Small.resolve(ui.style());
+    let width = ui.painter().layout_no_wrap(label.clone(), font, color).size().x + 7.0 + 18.0 + 2.0;
+    if width > ui.available_size_before_wrap().x {
+        ui.end_row();
+    }
     egui::Frame::new()
-        .fill(color.gamma_multiply(0.15))
+        .fill(fill)
         .corner_radius(theme::card_radius())
         .inner_margin(Margin { left: 7, right: 2, top: 0, bottom: 0 })
         .show(ui, |ui| {
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 0.0;
-                ui.label(RichText::new(format!("#{tag}")).small().color(color));
+                let name = egui::Label::new(RichText::new(label).small().color(color)).selectable(false).sense(Sense::click());
+                let name = ui.add(name).on_hover_cursor(egui::CursorIcon::PointingHand);
+                ask = egui::Popup::menu(&name).show(|ui| {
+                    let show = ui.button("Show tasks").clicked().then_some(super::tags::Ask::Show);
+                    show.or(super::tags::menu(ui, store, tag))
+                }).and_then(|r| r.inner);
                 if icons::small_button(ui, Icon::Close, color, &format!("Remove #{tag}")).clicked() {
                     remove = true;
                 }
             });
         });
-    remove
+    (remove, ask)
 }
 
 fn note_link(ui: &mut egui::Ui, st: &AppState, t: &mut Task, ds: &mut DetailState, env: &Env, action: &mut Option<Action>) {
@@ -1266,48 +1287,12 @@ fn dot_job(color: Color32, text: &str, text_color: Color32) -> LayoutJob {
     job
 }
 
-/// Normalise a typed tag: trim, strip leading '#', drop control characters,
-/// collapse inner whitespace and cap the length. `None` when nothing is left.
-fn normalize_tag(s: &str) -> Option<String> {
-    let s = s.trim().trim_start_matches('#').trim();
-    let mut out = String::with_capacity(s.len());
-    let mut chars = 0usize;
-    let mut pending_space = false;
-    for c in s.chars() {
-        if c.is_whitespace() || c.is_control() {
-            pending_space = chars > 0;
-            continue;
-        }
-        if chars >= MAX_TAG_CHARS {
-            break;
-        }
-        if pending_space {
-            out.push(' ');
-            chars += 1;
-            pending_space = false;
-        }
-        out.push(c);
-        chars += 1;
-    }
-    let out = out.trim_end().to_string();
-    (!out.is_empty()).then_some(out)
-}
-
-/// Case-insensitive tag equality (full Unicode, ASCII fast path).
-fn tag_eq(a: &str, b: &str) -> bool {
-    if a.is_ascii() && b.is_ascii() {
-        a.eq_ignore_ascii_case(b)
-    } else {
-        a.to_lowercase() == b.to_lowercase()
-    }
-}
-
 /// Add every tag in `input` ("a, b" and "#a #b" both add two tags), skipping
 /// duplicates. Returns how many were added.
-fn add_tags(tags: &mut Vec<String>, input: &str) -> usize {
+pub(crate) fn add_tags(tags: &mut Vec<String>, input: &str) -> usize {
     let mut added = 0;
     for part in input.split(',').flat_map(|p| p.split(" #")) {
-        if let Some(tag) = normalize_tag(part) {
+        if let Some(tag) = clean_tag(part) {
             if !tags.iter().any(|t| tag_eq(t, &tag)) {
                 tags.push(tag);
                 added += 1;
@@ -1320,7 +1305,7 @@ fn add_tags(tags: &mut Vec<String>, input: &str) -> usize {
 /// Add one tag exactly as given (a suggestion such as "client #urgent" stays
 /// a single tag), skipping duplicates. Returns whether it was added.
 fn add_tag(tags: &mut Vec<String>, tag: &str) -> bool {
-    match normalize_tag(tag) {
+    match clean_tag(tag) {
         Some(tag) if !tags.iter().any(|t| tag_eq(t, &tag)) => {
             tags.push(tag);
             true
@@ -1333,7 +1318,7 @@ fn add_tag(tags: &mut Vec<String>, tag: &str) -> bool {
 /// first, then substring matches), excluding tags the task already has.
 fn tag_suggestions(all: &[String], existing: &[String], input: &str, limit: usize) -> Vec<String> {
     let last = input.rsplit(',').next().unwrap_or("");
-    let needle = normalize_tag(last).map(|s| s.to_lowercase()).unwrap_or_default();
+    let needle = clean_tag(last).map(|s| s.to_lowercase()).unwrap_or_default();
     let mut prefix: Vec<String> = Vec::new();
     let mut inner: Vec<String> = Vec::new();
     for tag in all {
@@ -1557,6 +1542,7 @@ fn reminder_preset(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::model::MAX_TAG_CHARS;
 
     fn d(y: i32, m: u32, day: u32) -> NaiveDate {
         NaiveDate::from_ymd_opt(y, m, day).unwrap()
@@ -1568,18 +1554,21 @@ mod tests {
 
     #[test]
     fn tag_normalisation() {
-        assert_eq!(normalize_tag("  #Work "), Some("Work".into()));
-        assert_eq!(normalize_tag("##a"), Some("a".into()));
-        assert_eq!(normalize_tag("# deep   work\t"), Some("deep work".into()));
-        assert_eq!(normalize_tag("line\nbreak"), Some("line break".into()));
-        assert_eq!(normalize_tag("   "), None);
-        assert_eq!(normalize_tag("#"), None);
-        assert_eq!(normalize_tag("Ünïcödé"), Some("Ünïcödé".into()));
+        assert_eq!(clean_tag("  #Work "), Some("Work".into()));
+        assert_eq!(clean_tag("##a"), Some("a".into()));
+        assert_eq!(clean_tag("# deep   work\t"), Some("deep work".into()));
+        assert_eq!(clean_tag("line\nbreak"), Some("line break".into()));
+        assert_eq!(clean_tag("   "), None);
+        assert_eq!(clean_tag("#"), None);
+        assert_eq!(clean_tag("Ünïcödé"), Some("Ünïcödé".into()));
         let long = "é".repeat(100);
-        assert_eq!(normalize_tag(&long).unwrap().chars().count(), MAX_TAG_CHARS);
+        assert_eq!(clean_tag(&long).unwrap().chars().count(), MAX_TAG_CHARS);
         // Truncation never leaves a trailing space.
         let spaced = format!("{} b", "a".repeat(MAX_TAG_CHARS - 1));
-        assert!(!normalize_tag(&spaced).unwrap().ends_with(' '));
+        assert!(!clean_tag(&spaced).unwrap().ends_with(' '));
+        // A space at the limit doesn't let one more letter in.
+        assert_eq!(clean_tag(&format!("{} b", "a".repeat(39))), Some("a".repeat(39)));
+        assert_eq!(clean_tag(&format!("{} b", "a".repeat(38))).unwrap().chars().count(), MAX_TAG_CHARS);
     }
 
     #[test]

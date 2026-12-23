@@ -42,7 +42,7 @@ use std::sync::Arc;
 use chrono::{Datelike, Days, Months, NaiveDate, NaiveDateTime, NaiveTime, TimeDelta, Timelike, Weekday};
 use eframe::egui::{self, Align, Key, Layout, RichText};
 
-use crate::model::{tag_eq, Id, Priority, RecurUnit, Recurrence, Task, TaskStore};
+use crate::model::{clean_tag, tag_eq, Id, Priority, RecurUnit, Recurrence, Task, TaskStore};
 use crate::state::{AppState, Selection, Smart};
 use crate::theme;
 use crate::widgets;
@@ -728,6 +728,7 @@ impl Parser<'_> {
         if let Some(sym) = self.symbol_at(i) {
             return match sym {
                 Sym::Tag(t) => {
+                    let t = clean_tag(&t).unwrap_or(t);
                     if !self.out.tags.iter().any(|x| tag_eq(x, &t)) {
                         self.out.tags.push(t);
                     }
@@ -1748,12 +1749,17 @@ fn preview_row(ui: &mut egui::Ui, st: &AppState, p: &Parsed) {
         if p.important || matches!(st.selection, Selection::Smart(Smart::Important)) {
             widgets::pill(ui, "\u{2605} Important", pal.warn);
         }
+        let bg = theme::current(ui).base;
+        let tag_pill = |ui: &mut egui::Ui, tag: &str| {
+            let (text, fill) = crate::views::tags::colors(&st.store, tag, bg);
+            widgets::pill_filled(ui, &format!("#{tag}"), text, fill)
+        };
         for tag in &p.tags {
-            widgets::pill(ui, &format!("#{tag}"), pal.accent);
+            tag_pill(ui, tag);
         }
         if let Selection::Tag(tag) = &st.selection {
             if !p.tags.iter().any(|x| tag_eq(x, tag)) {
-                widgets::pill(ui, &format!("#{tag}"), pal.accent).on_hover_text("Added from the current tag view");
+                tag_pill(ui, tag).on_hover_text("Added from the current tag view");
             }
         }
         if let Some(r) = p.recurrence {
@@ -2115,6 +2121,7 @@ mod tests {
         assert_eq!(p("x #über").tags, vec!["über"]);
         assert_eq!(p("x #a #A").tags, vec!["a"], "deduplicated case-insensitively");
         assert_eq!(p("x #english,").tags, vec!["english"]);
+        assert_eq!(p(&format!("x #{}", "a".repeat(60))).tags, vec!["a".repeat(crate::model::MAX_TAG_CHARS)]);
         let r = p("Fix bug #123");
         assert!(r.tags.is_empty());
         assert_eq!(r.title, "Fix bug #123");

@@ -89,7 +89,7 @@ Keep new UI consistent with these shared pieces instead of styling each view by 
   `Settings/note-order.json`: names per folder (and which folders are notebooks), applied by
   `NoteStore::scan`, followed through renames and moves in `path_changed`. Reordering notes never touches their files; a drop in
   another folder goes through `move_into`. Each draggable item also has Move up / Move down in
-  its menu, except tags and the sidebar's own items (Settings > Layout orders those).
+  its menu, except the sidebar's own items (Settings > Layout orders those).
 * **Pinned and starred notes** (`notes/marks.rs`, `Settings/note-marks.json`). `NoteMarks` holds
   paths only; nothing is written into a note. It is apart from the sidebar, so any view can ask
   `store.marks.is_pinned(rel)` / `is_starred(rel)` or list `store.starred()` (in the user's order,
@@ -118,9 +118,17 @@ Keep new UI consistent with these shared pieces instead of styling each view by 
   `theme::radius()` is the corner radius (Settings > Appearance > Corners); use it, plus a little for
   cards, instead of fixed radii. A new palette needs a unique id, readable text (a test checks the
   contrast) and its credit in `palettes.rs` and the README.
-* **No badges for metadata.** Task rows and cards show list names as a colour dot plus muted text
-  and tags as plain `#tag` text. Counts are plain muted numbers. Under a day header the row shows
-  only the time, not the date again.
+* **Tags** (`views/tags.rs`). A tag is only its name in `Task::tags`, compared with `tag_eq`;
+  clean typed ones with `model::clean_tag`. `TaskStore::tag_colors` holds only colours the user
+  picked (by lowercase name, left out of the file when empty); `tag_color` gives any other tag one
+  from its name. Draw a tag with `tags::colors` (readable text and a tint for the surface under
+  it). Change one everywhere through `tags::rename`, `tags::delete` or `tags::apply`, which also
+  update the selection and filter. Archived tasks and earlier versions keep the tags they had.
+  `AppState::filter` is a `TaskFilter` (text and picked tags): views test tasks with
+  `filter.matcher()`, never the text alone.
+* **No badges for metadata.** Task rows and cards show list names as a colour dot plus muted text.
+  Tags are the exception: small tinted labels, since telling them apart is their purpose. Counts
+  are plain muted numbers. Under a day header the row shows only the time, not the date again.
 * **Window chrome** (`chrome.rs`): by default the top bar is the title bar. On macOS the window
   uses a full-size content view with a transparent title bar, so the system traffic lights sit in
   the bar (`chrome::leading_inset` keeps 72 pt free, none in full screen). On Windows and Linux the

@@ -111,9 +111,14 @@ pub fn due_label(t: &Task, now: NaiveDateTime, pal: &Palette) -> Option<(String,
 
 /// Small rounded "pill" label (tags, list names).
 pub fn pill(ui: &mut egui::Ui, text: &str, color: Color32) -> egui::Response {
+    pill_filled(ui, text, color, color.gamma_multiply(0.15))
+}
+
+/// A pill whose background isn't a tint of its text colour.
+pub fn pill_filled(ui: &mut egui::Ui, text: &str, color: Color32, fill: Color32) -> egui::Response {
     let rt = RichText::new(text).small().color(color);
     egui::Frame::new()
-        .fill(color.gamma_multiply(0.15))
+        .fill(fill)
         .corner_radius(egui::CornerRadius::same(8))
         .inner_margin(egui::Margin::symmetric(6, 1))
         .show(ui, |ui| ui.label(rt))
