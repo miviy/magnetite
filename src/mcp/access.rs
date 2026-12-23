@@ -114,7 +114,7 @@ impl Perm {
             TasksDelete => "Delete tasks. While Magnetite is open, a deleted task can be brought back with Undo.",
             CalendarRead => "List and search events, and see them in the agenda.",
             CalendarAdd => "Add new events.",
-            CalendarChange => "Edit and move events. Events keep no earlier versions.",
+            CalendarChange => "Edit and move events. Earlier versions are kept in the event history.",
             CalendarDelete => "Delete events, or one day of a repeating event.",
             NotesRead => "List, search and read notes, and see what links to them.",
             NotesAdd => "Create notes, and add text at the end of a note.",

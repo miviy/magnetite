@@ -11,7 +11,7 @@
 //! * Layout: header (checkbox, title, close), a two-column property grid,
 //!   subtasks, notes and a footer with metadata and actions.
 
-use chrono::{Datelike, Duration, NaiveDate, NaiveDateTime, NaiveTime, Timelike};
+use chrono::{Duration, NaiveDate, NaiveDateTime, NaiveTime, Timelike};
 use eframe::egui::text::{LayoutJob, TextFormat};
 use eframe::egui::{self, vec2, Align2, Color32, FontId, Key, Margin, RichText, Sense, Stroke};
 
@@ -78,11 +78,7 @@ struct DetailState {
     focus: Option<FocusReq>,
     /// Highest subtask count shown for this task (editor states to forget).
     max_subtasks: usize,
-    /// The History section is open, and which version in it is expanded.
-    history: bool,
-    history_expanded: Option<usize>,
-    /// The History section was just opened: scroll it into view.
-    history_reveal: bool,
+    history: super::history::Section,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -106,9 +102,7 @@ enum Action {
     Delete,
     /// Plan the task on this day, or take it off the plan (`None`).
     Plan(Option<NaiveDate>),
-    /// Restore the version at this index of the loaded history.
-    Restore(usize),
-    ClearHistory,
+    History(super::history::Ask),
 }
 
 /// Per-frame constants.
@@ -149,7 +143,7 @@ pub fn show(ui: &mut egui::Ui, st: &mut AppState) {
         focus_timer: st.settings.focus_timer,
     };
 
-    if ds.history {
+    if ds.history.open {
         st.task_history.load_view(orig);
     }
     let mut t = orig.clone();
@@ -172,14 +166,13 @@ pub fn show(ui: &mut egui::Ui, st: &mut AppState) {
         }
     }
     if let Some(a) = action {
-        if matches!(a, Action::Restore(_)) {
+        if matches!(a, Action::History(super::history::Ask::Restore(_))) {
             // The text fields' cursors and undo belong to the replaced text.
             forget_editor_state(&ctx, ds.max_subtasks);
             // Back to the task, as after restoring a note: the version the
             // restore keeps would otherwise appear under the pointer, with its
             // own Restore button where this one was.
-            ds.history = false;
-            ds.history_expanded = None;
+            ds.history = Default::default();
         }
         apply_action(st, id, a);
     }
@@ -245,25 +238,17 @@ fn apply_action(st: &mut AppState, id: Id, action: Action) {
                 None => st.plan.unplan_task(&task),
             };
         }
-        Action::Restore(i) => {
+        Action::History(super::history::Ask::Restore(i)) => {
             let Some(task) = st.store.task(id) else { return };
             let Some(Ok(versions)) = st.task_history.view(task) else { return };
             let Some(version) = versions.get(i).cloned() else { return };
-            match st.task_history.restore(&mut st.store, id, &version.task) {
-                Ok(()) => st.toast_ok(format!(
-                    "Restored the version from {}. The details it replaced are in the history.",
-                    crate::history::when_label(version.at, st.today)
-                )),
+            match st.task_history.restore(&mut st.store, id, &version.item) {
+                Ok(()) => st.toast_ok(super::history::restored_text(version.at, st.today)),
                 Err(e) => st.toast_err(format!("Could not restore this version: {e}")),
             }
         }
-        Action::ClearHistory => {
-            st.confirm = Some(crate::state::Confirm {
-                title: "Delete earlier versions?".into(),
-                message: "This task's earlier versions will be permanently deleted. The task itself stays as it is. This can't be undone.".into(),
-                confirm_label: "Delete versions".into(),
-                action: crate::state::ConfirmAction::ClearTaskHistory(id),
-            });
+        Action::History(super::history::Ask::Clear) => {
+            st.confirm = Some(super::history::confirm_clear("task", crate::state::ConfirmAction::ClearTaskHistory(id)));
         }
     }
 }
@@ -285,90 +270,21 @@ fn draw(ui: &mut egui::Ui, st: &AppState, t: &mut Task, ds: &mut DetailState, en
     notes_section(ui, t);
     section_break(ui);
     footer(ui, t, env);
-    if ds.history {
+    if ds.history.open {
+        use crate::history::tasks::{changed_fields, Field};
         section_break(ui);
-        history_section(ui, st, t, ds, env, &mut action);
+        let ask = ds.history.show(ui, &env.pal, env.today, st.task_history.view(t), t, changed_fields, Field::label, |v, f| old_value(st, v, f, env));
+        action = ask.map(Action::History).or(action);
     }
     ui.add_space(8.0);
     action
-}
-
-/// Earlier versions of the task: when each was kept, what it would change
-/// back (expand it to see the old values), and Restore.
-fn history_section(ui: &mut egui::Ui, st: &AppState, t: &Task, ds: &mut DetailState, env: &Env, action: &mut Option<Action>) {
-    use crate::history::tasks::changed_fields;
-    let header = ui.horizontal(|ui| {
-        section_title(ui, "History");
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            if icons::small_button(ui, Icon::Close, env.pal.muted, "Hide history").clicked() {
-                ds.history = false;
-            }
-        });
-    });
-    if std::mem::take(&mut ds.history_reveal) {
-        header.response.scroll_to_me(Some(egui::Align::Min));
-    }
-    let versions = match st.task_history.view(t) {
-        Some(Ok(v)) => v,
-        Some(Err(e)) => {
-            ui.colored_label(env.pal.danger, format!("Could not read the history: {e}"));
-            return;
-        }
-        None => return,
-    };
-    if versions.is_empty() {
-        ui.label(RichText::new("No earlier versions yet. A version is kept when you change this task's details, at most every 10 minutes while you keep editing.").small().color(env.pal.muted));
-        return;
-    }
-    for (i, v) in versions.iter().enumerate() {
-        let fields = changed_fields(&v.task, t);
-        let expanded = ds.history_expanded == Some(i);
-        egui::Frame::new().fill(env.pal.card).corner_radius(theme::radius()).inner_margin(Margin::symmetric(8, 6)).show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            ui.horizontal(|ui| {
-                let when = crate::history::when_label(v.at, env.today);
-                let header = ui.add(egui::Label::new(RichText::new(when).strong()).sense(Sense::click()));
-                if header.on_hover_text("Show what this version had").clicked() {
-                    ds.history_expanded = if expanded { None } else { Some(i) };
-                }
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    let restore = ui.add_enabled(!fields.is_empty(), egui::Button::new("Restore").small());
-                    if restore.on_hover_text("Bring back these details. The current ones are kept as a version.").clicked() {
-                        *action = Some(Action::Restore(i));
-                    }
-                });
-            });
-            let summary = if fields.is_empty() {
-                "Same as now".to_string()
-            } else {
-                fields.iter().map(|f| f.label()).collect::<Vec<_>>().join(" \u{b7} ")
-            };
-            ui.label(RichText::new(summary).small().color(env.pal.muted));
-            if expanded {
-                for f in &fields {
-                    let value = old_value(st, &v.task, *f, env);
-                    prop_row(ui, f.label(), "Its value in this version", env.pal.muted, |ui| {
-                        ui.add(egui::Label::new(value).wrap().selectable(true));
-                    });
-                }
-            }
-        });
-        ui.add_space(4.0);
-    }
-    let delete = egui::Button::new(RichText::new("Delete versions\u{2026}").color(env.pal.danger));
-    if ui.add(delete).on_hover_text("Permanently delete this task's earlier versions").clicked() {
-        *action = Some(Action::ClearHistory);
-    }
 }
 
 /// How a field read in an earlier version.
 fn old_value(st: &AppState, v: &Task, field: crate::history::tasks::Field, env: &Env) -> String {
     use crate::history::tasks::Field;
     let none = || "None".to_string();
-    // Out of context a weekday alone ("Fri") is ambiguous: always the full date.
-    let day = |d: NaiveDate| {
-        if d.year() == env.today.year() { d.format("%a, %b %-d").to_string() } else { d.format("%a, %b %-d, %Y").to_string() }
-    };
+    let day = |d: NaiveDate| super::history::date_label(d, env.today);
     let date = |d: Option<NaiveDate>| d.map_or_else(none, day);
     match field {
         Field::Title => v.title.clone(),
@@ -474,7 +390,7 @@ fn header(ui: &mut egui::Ui, t: &mut Task, ds: &mut DetailState, env: &Env, acti
 }
 
 /// One property row: a muted label column and a value column.
-fn prop_row<R>(ui: &mut egui::Ui, label: &str, tip: &str, muted: Color32, add: impl FnOnce(&mut egui::Ui) -> R) -> R {
+pub(super) fn prop_row<R>(ui: &mut egui::Ui, label: &str, tip: &str, muted: Color32, add: impl FnOnce(&mut egui::Ui) -> R) -> R {
     ui.horizontal_top(|ui| {
         let (rect, resp) = ui.allocate_exact_size(vec2(LABEL_W, PROP_H), Sense::hover());
         if ui.is_rect_visible(rect) {
@@ -1168,12 +1084,7 @@ fn task_actions(ui: &mut egui::Ui, ds: &mut DetailState, env: &Env, action: &mut
         if env.focus_timer && icons::labeled_button(ui, Icon::Timer, "Focus").on_hover_text("Start a focus (pomodoro) session for this task").clicked() {
             *action = Some(Action::Focus);
         }
-        let history = icons::labeled_button(ui, Icon::History, "History");
-        if history.on_hover_text("See and restore earlier versions of this task").clicked() {
-            ds.history = !ds.history;
-            ds.history_expanded = None;
-            ds.history_reveal = ds.history;
-        }
+        ds.history.button(ui, "task");
         if icons::button(ui, Icon::Stack, false, "Duplicate task").clicked() {
             *action = Some(Action::Duplicate);
         }

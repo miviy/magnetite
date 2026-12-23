@@ -31,6 +31,8 @@ use super::access::{self, Refused};
 use super::manage;
 use super::tools::{self, Cx, Outcome};
 use crate::events::EventStore;
+use crate::history::events::EventHistory;
+use crate::history::log::{History, Versioned};
 use crate::history::tasks::TaskHistory;
 use crate::model::{Settings, TaskStore};
 use crate::notes::store::NoteStore;
@@ -388,7 +390,7 @@ fn dispatch(st: &mut AppState, tool: &str, args: &Value) -> Outcome {
     if outcome.is_ok() && writes && (matches!(tool, "tasks" | "calendar") || st.store.dirty) {
         // On disk before the assistant hears it worked. A failed save stays
         // queued, and the window keeps retrying it.
-        let saved = if tool == "calendar" { st.storage.save_events(&mut st.events) } else { st.save_tasks() };
+        let saved = if tool == "calendar" { st.save_events() } else { st.save_tasks() };
         if let (Err(e), Ok(text)) = (saved, outcome.as_mut()) {
             text.push_str(&format!("\nChanged in Magnetite but not saved to disk yet ({e}); Magnetite keeps trying. Don't repeat the change.\n"));
         }
@@ -534,20 +536,20 @@ fn run_on_files(root: &Path, tool: &str, args: &Value) -> Outcome {
     notes.image_folder = crate::notes::images::attach::clean_folder(&settings.image_folder)
         .unwrap_or_else(|| crate::model::DEFAULT_IMAGE_FOLDER.to_owned());
     notes.markdown_in_text = settings.markdown_in_text;
-    let mut history = (writes && tool == "tasks").then(|| task_history(&storage, &store));
+    let mut task_log = (writes && tool == "tasks").then(|| TaskHistory::open(storage.task_history_path(), &store, &storage.tasks_path()));
+    let mut event_log = (writes && tool == "calendar").then(|| EventHistory::open(storage.event_history_path(), &events, &storage.calendar_path()));
     let mut cx = Cx { store: &mut store, events: &mut events, notes: &mut notes, settings: &settings, now: crate::model::now(), touched: Vec::new() };
     let mut outcome = tools::call(&mut cx, tool, args);
     if outcome.is_err() || !writes {
         return outcome;
     }
     let mut warning = None;
-    if let Some(history) = history.as_mut().filter(|_| store.dirty) {
-        if let Err(e) = history.record(&store) {
-            warning = Some(format!("(earlier versions of tasks couldn't be kept: {e})"));
-        }
+    if let Some(log) = task_log.as_mut().filter(|_| store.dirty) {
+        warning = keep_versions(log, &store);
         storage.save_tasks(&mut store).map_err(|e| format!("Couldn't save tasks: {e}"))?;
     }
-    if needs_events && events.dirty {
+    if let Some(log) = event_log.as_mut().filter(|_| events.dirty) {
+        warning = keep_versions(log, &events);
         storage.save_events(&mut events).map_err(|e| format!("Couldn't save the calendar: {e}"))?;
     }
     if let Some(w) = notes.history_warning.take().or(warning) {
@@ -559,11 +561,10 @@ fn run_on_files(root: &Path, tool: &str, args: &Value) -> Outcome {
     outcome
 }
 
-fn task_history(storage: &Storage, store: &TaskStore) -> TaskHistory {
-    let loaded_at = fs::metadata(storage.tasks_path())
-        .and_then(|m| m.modified())
-        .map_or_else(|_| crate::model::now(), |t| chrono::DateTime::<chrono::Local>::from(t).naive_local());
-    TaskHistory::new(storage.task_history_path(), store, loaded_at)
+/// Keep the versions a call replaces, before its store is saved. A problem is
+/// worth telling, but never keeps the change from being saved.
+fn keep_versions<T: Versioned>(log: &mut History<T>, store: &T::Store) -> Option<String> {
+    log.record(store).err().map(|e| format!("(earlier versions of {}s couldn't be kept: {e})", T::NAME))
 }
 
 /// Rename, move, trash or list the links of notes with the window closed:
@@ -686,6 +687,15 @@ mod tests {
         assert!(fs::read_to_string(root.join(storage::TASKS_DIR).join(crate::history::tasks::FILE)).unwrap().contains("Buy milk"), "the old title is a version");
         run(&root, "calendar", &json!({"action": "add", "title": "Dentist", "start": "2030-01-02 15:00"})).unwrap();
         assert!(fs::read_to_string(root.join(storage::CALENDAR_DIR).join(storage::CALENDAR_FILE)).unwrap().contains("Dentist"));
+        let path = root.join(storage::CALENDAR_DIR).join(crate::history::events::FILE);
+        assert!(!path.exists(), "a new event has no earlier version");
+        let mut allowed = access::recommended();
+        allowed.calendar_change = true;
+        save_settings(&root, allowed);
+        let event = read_events(&Storage::new(root.clone())).unwrap().events[0].id;
+        run(&root, "calendar", &json!({"action": "update", "id": event, "location": "Room 4"})).unwrap();
+        assert_eq!(fs::read_to_string(&path).unwrap().lines().count(), 1, "the event before the change is a version");
+        save_settings(&root, access::recommended());
         // The next call reads the saved calendar back.
         let listed = run(&root, "calendar", &json!({"action": "list", "from": "2030-01-02"})).unwrap();
         assert!(listed.contains("15:00-") && listed.contains("Dentist"), "{listed}");

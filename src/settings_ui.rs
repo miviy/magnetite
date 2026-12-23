@@ -111,7 +111,7 @@ struct Search {
 /// Work that needs `&mut AppState`, collected while drawing.
 #[derive(Default)]
 struct Pending {
-    open_folder: bool,
+    open_folder: Option<std::path::PathBuf>,
     copy_path: bool,
     /// Move or change the Magnetite folder (a dialog).
     change_folder: bool,
@@ -195,7 +195,7 @@ pub fn show(ctx: &egui::Context, st: &mut AppState) {
                     SettingsTab::Notifications => pending.test_notification = apps::notifications(ui, &mut s, &defaults, &mut jump),
                     SettingsTab::Shortcuts => shortcuts::page(ui, &mut s, &st.keymap, &mut recording),
                     SettingsTab::Mcp => mcp::page(ui, &mut s.mcp, &defaults.mcp, &pal, &st.storage.root),
-                    SettingsTab::Advanced => data_section(ui, st, &mut pending),
+                    SettingsTab::Advanced => data_section(ui, st, &mut s, &defaults, &mut pending),
                     SettingsTab::Archive => archive_ui::page(ui, st),
                     SettingsTab::Updates => pending.update = updates::page(ui, &mut s, &defaults, &st.updater, &pal),
                 }
@@ -548,8 +548,20 @@ fn reminder_label(m: Option<u32>) -> String {
     }
 }
 
-/// Settings > Data & storage: the Magnetite folder, exports and the archive.
-fn data_section(ui: &mut egui::Ui, st: &AppState, pending: &mut Pending) {
+/// Settings > Data & storage: autosave, the Magnetite folder and what is
+/// saved where in it, exports and the archive.
+fn data_section(ui: &mut egui::Ui, st: &AppState, s: &mut Settings, d: &Settings, pending: &mut Pending) {
+    controls::group(ui, "Autosave", |ui| {
+        let help = "Changes are saved this long after you make them; notes wait for a pause in typing. Everything also saves when you switch apps or quit.";
+        controls::row(ui, "Autosave interval", Some(help), &mut s.autosave_secs, d.autosave_secs, |ui, v| {
+            controls::number(ui, v, 0.2..=60.0, " s", 0.1)
+        });
+        if s.autosave_secs < 0.5 {
+            controls::row_warning(ui, "Saves while you are still typing: many more writes to disk, which long notes feel.");
+        } else if s.autosave_secs > 10.0 {
+            controls::row_warning(ui, "If Magnetite or the computer stops suddenly, changes newer than this can be lost.");
+        }
+    });
     let about = format!(
         "Everything Magnetite keeps is in one folder: notes in {}, with {}, {}, {}, {} and Archive beside them.",
         storage::NOTES_DIR,
@@ -575,7 +587,7 @@ fn data_section(ui: &mut egui::Ui, st: &AppState, pending: &mut Pending) {
             ui.add_space(8.0);
             ui.horizontal_wrapped(|ui| {
                 if controls::button(ui, "Show folder").on_hover_text("Show it in your file manager").clicked() {
-                    pending.open_folder = true;
+                    pending.open_folder = Some(st.storage.root.clone());
                 }
                 if controls::button(ui, "Copy path").clicked() {
                     pending.copy_path = true;
@@ -607,6 +619,36 @@ fn data_section(ui: &mut egui::Ui, st: &AppState, pending: &mut Pending) {
         controls::warning(ui, why);
     }
 
+    controls::group(ui, "Saved files", |ui| {
+        let storage = &st.storage;
+        let saved = |file: std::path::PathBuf, history: &str| {
+            let name = file.file_name().unwrap_or_default().to_string_lossy().into_owned();
+            let when = match std::fs::metadata(&file).and_then(|m| m.modified()) {
+                Ok(at) => {
+                    let at = chrono::DateTime::<chrono::Local>::from(at).naive_local();
+                    format!("Last saved {} in {name}.", crate::history::when_label(at, st.today).replacen("Today", "today", 1).replacen("Yesterday", "yesterday", 1))
+                }
+                Err(_) => format!("Nothing saved yet. It will be in {name}."),
+            };
+            format!("{when} Earlier versions are in {history}.")
+        };
+        let notes = format!("Each note is a file in {}. Earlier versions are in a hidden .history folder beside it.", storage::NOTES_DIR);
+        let rows = [
+            ("Notes", storage.notes_root(), notes),
+            ("Tasks", storage.root.join(storage::TASKS_DIR), saved(storage.tasks_path(), crate::history::tasks::FILE)),
+            ("Calendar", storage.root.join(storage::CALENDAR_DIR), saved(storage.calendar_path(), crate::history::events::FILE)),
+        ];
+        for (label, folder, help) in rows {
+            controls::action_row(ui, label, Some(&help), |ui| {
+                let show = controls::button(ui, "Show folder").on_hover_text(folder.display().to_string());
+                if show.clicked() {
+                    pending.open_folder = Some(folder);
+                }
+                show
+            });
+        }
+    });
+
     controls::group(ui, "Exports and archive", |ui| {
         let help = "Writes export-YYYY-MM-DD.md into the Exports folder, grouped by folder and list";
         controls::action_row(ui, "Export tasks", Some(help), |ui| {
@@ -635,8 +677,8 @@ fn run_pending(ctx: &egui::Context, st: &mut AppState, p: Pending) {
             fonts::FontRequest::Check(path) => crate::fonts::start_check(ctx.clone(), path.into()),
         });
     }
-    if p.open_folder {
-        if let Err(e) = crate::reminders::open_in_file_manager(&st.storage.root) {
+    if let Some(folder) = p.open_folder {
+        if let Err(e) = crate::reminders::open_in_file_manager(&folder) {
             st.toast_err(format!("Could not open the folder: {e}"));
         }
     }

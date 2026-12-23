@@ -34,7 +34,8 @@ Key shared APIs:
 * `st.store: TaskStore` (model.rs): `add_task`, `insert_task`, `task`, `task_mut` (marks dirty),
   `delete_task`, `set_status` (handles completion + recurrence roll-forward, returns true if rolled),
   `toggle_done`, `reorder(id, before)`, `duplicate_task`, `lists_in(folder)`, `folders_sorted()`,
-  `inbox_id()`, `all_tags()`. Mutating through `task_mut` sets `store.dirty`; app.rs saves debounced.
+  `inbox_id()`, `all_tags()`. Mutating through `task_mut` sets `store.dirty`; app.rs saves after
+  `settings.autosave_secs`.
   If you mutate `store.tasks` directly, set `store.dirty = true`.
 * `st.query(include_done) -> Vec<Id>`: tasks of the current selection, filtered by `st.filter`
   and sorted by `st.settings.sort`.
@@ -798,11 +799,26 @@ so the newest state is the note or task itself.
   History problems never fail the main operation: they land in `NoteStore::history_warning`, which
   app.rs turns into a toast. Read and delete only through `version_path` (it refuses links and
   anything not named like a version).
-* Tasks (`history/tasks.rs`): versions are recorded in one place, `AppState::save_tasks`, by
-  comparing each task with how it was last saved. Always save the store through
-  `st.save_tasks()`, never `st.storage.save_tasks` directly, or edits skip the history.
-* The UI lives in `notes/ui/history.rs` (replaces the editor while open) and the History section
-  of `views/detail.rs`.
+* Tasks and events share `history/log.rs`: `History<T>` keeps the versions of any `Versioned` item
+  in one JSON-lines file, and `history/tasks.rs` and `history/events.rs` only say what counts as a
+  change. Versions are recorded in one place each, `AppState::save_tasks` and
+  `AppState::save_events`, by comparing every item with how it was last saved. Always save through
+  those, never `st.storage` directly, or edits skip the history. The MCP bridge does the same
+  itself when no window is open.
+* A changed typed field (title, notes) keeps a version after `PAUSE`; a picked one (date, priority)
+  after `SETTLED`. Events of subscribed calendars are never recorded.
+* A store that couldn't be read, or has an unfinished save, must not prune its history (`tasks_read`, `events_read`): to the
+  history an empty store looks like everything was deleted.
+* The UI lives in `notes/ui/history.rs` (replaces the editor while open) and, for the History
+  section in the details panels, `views/history.rs`.
+
+## Autosave
+
+`settings.autosave_secs` (0.2 to 60) sets when notes, tasks, the calendar and the plan are written.
+Tasks, calendar and plan save that long after the first unsaved change, so steady editing can't put
+a save off. Notes wait for that long a pause in typing, up to the longer of `LONGEST_TYPING` and the
+interval. Settings save after `SETTINGS_SAVE` whatever the interval, and a failed save is tried
+again after `SAVE_RETRY`. Losing focus and closing the window save at once.
 
 ## Notes trash
 

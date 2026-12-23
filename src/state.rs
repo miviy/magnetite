@@ -10,6 +10,7 @@ use chrono::{Duration, NaiveDate, NaiveDateTime};
 
 pub use crate::model::Smart;
 use crate::events::EventStore;
+use crate::history::events::EventHistory;
 use crate::history::tasks::TaskHistory;
 use crate::model::{self, Id, Priority, Settings, SortBy, StartSection, Task, TaskStore};
 use crate::notes::editor::EditorState;
@@ -137,6 +138,8 @@ pub enum ConfirmAction {
     ClearNoteHistory(String),
     /// Permanently delete the earlier versions of a task.
     ClearTaskHistory(Id),
+    /// Permanently delete the earlier versions of an event.
+    ClearEventHistory(Id),
     /// Permanently delete exactly these trash items (the ones the user saw).
     EmptyNoteTrash(Vec<(String, u64)>),
     QuitWithoutSaving,
@@ -171,6 +174,8 @@ pub struct AppState {
 
     /// Calendars and events (`calendar.json`).
     pub events: EventStore,
+    /// Earlier versions of events (recorded whenever the calendar is saved).
+    pub event_history: EventHistory,
     /// Event shown in the event editor.
     pub selected_event: Option<EventRef>,
     /// Calendar dialogs and background work (subscriptions, file picker).
@@ -267,14 +272,21 @@ impl AppState {
         // A missing tasks.json loads as a fresh store: not a reason to prune.
         let tasks_file = matches!(storage.tasks_path().try_exists(), Ok(true));
         let (mut store, load_err) = storage.load_tasks();
-        let (events, events_err) = storage.load_events();
+        let calendar_file = matches!(storage.calendar_path().try_exists(), Ok(true));
+        let (mut events, events_err) = storage.load_events();
+        // As with tasks: a calendar that can't be read, or whose interrupted
+        // save isn't finished, is no reason to drop its history.
+        let events_read = calendar_file && events_err.is_none() && !crate::storage::recovery::waiting(&storage.root, crate::storage::CALENDAR_DIR);
+        if !events_read {
+            events.dirty = false;
+        }
         let (mut plan, plan_err) = storage.load_plan();
         // Only how the tree lists notes: a file that can't be read is set
         // aside (and said), and the tree lists them by name.
         let (note_order, order_err) = storage.load_note_order();
         let mut toasts = Vec::new();
         let settings_dirty = settings_error.is_some() && matches!(storage.settings_path().try_exists(), Ok(false));
-        let tasks_read = tasks_file && load_err.is_none() && !crate::storage::recovery::tasks_waiting(&storage.root);
+        let tasks_read = tasks_file && load_err.is_none() && !crate::storage::recovery::waiting(&storage.root, crate::storage::TASKS_DIR);
         if !tasks_read && (load_err.is_some() || storage.task_history_path().exists() || storage.plan_path().exists()) {
             // Do not turn recovery defaults into a successful, empty load
             // on the next restart. Persist them only after an actual edit.
@@ -296,10 +308,7 @@ impl AppState {
                 toasts.push(Toast { text: format!("Tasks stayed active. Archive error: {e}"), kind: ToastKind::Error, created: Instant::now(), undo_task: None, undo_event: None });
             }
         }
-        let loaded_at = std::fs::metadata(storage.tasks_path())
-            .and_then(|m| m.modified())
-            .map_or_else(|_| model::now(), |t| chrono::DateTime::<chrono::Local>::from(t).naive_local());
-        let task_history = TaskHistory::new(storage.task_history_path(), &store, loaded_at);
+        let task_history = TaskHistory::open(storage.task_history_path(), &store, &storage.tasks_path());
         // A missing or damaged task file is no evidence that the user
         // deleted every task. Keep both history and plan intact.
         if tasks_read {
@@ -309,6 +318,11 @@ impl AppState {
             plan.prune(&store);
         }
         let mut st = Self::from_parts(storage, settings, store, events, task_history, note_order);
+        if events_read {
+            if let Err(e) = st.event_history.compact(&st.events, |visit| st.storage.for_each_archived_event(|e| visit(&e))) {
+                toasts.push(Toast { text: format!("Could not tidy the event history: {e}"), kind: ToastKind::Error, created: Instant::now(), undo_task: None, undo_event: None });
+            }
+        }
         st.plan = plan;
         st.settings_dirty = settings_dirty;
         st.toasts = toasts;
@@ -354,6 +368,7 @@ impl AppState {
         }
         notes.order = note_order;
         notes.scan();
+        let event_history = EventHistory::open(storage.event_history_path(), &events, &storage.calendar_path());
         Self {
             storage,
             store,
@@ -363,6 +378,7 @@ impl AppState {
             settings,
             settings_dirty: false,
             events,
+            event_history,
             selected_event: None,
             cal: Default::default(),
             event_alerts: Vec::new(),
@@ -849,6 +865,17 @@ impl AppState {
         self.storage.save_tasks(&mut self.store)
     }
 
+    /// Save the calendar if it changed, keeping earlier versions of edited
+    /// events first, the way [`Self::save_tasks`] does for tasks.
+    pub fn save_events(&mut self) -> std::io::Result<()> {
+        if self.events.dirty {
+            if let Err(e) = self.event_history.record(&self.events) {
+                self.toast_err(format!("Saved, but could not keep earlier versions of events: {e}"));
+            }
+        }
+        self.storage.save_events(&mut self.events)
+    }
+
     /// The settings as they are to be saved: while the welcome runs again,
     /// with the look from before it, which stays until Done.
     pub fn committed_settings(&self) -> std::borrow::Cow<'_, Settings> {
@@ -873,7 +900,7 @@ impl AppState {
             self.toast_err(format!("Could not save tasks: {e}"));
             saved = false;
         }
-        if let Err(e) = self.storage.save_events(&mut self.events) {
+        if let Err(e) = self.save_events() {
             self.toast_err(format!("Could not save the calendar: {e}"));
             saved = false;
         }

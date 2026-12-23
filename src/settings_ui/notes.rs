@@ -84,12 +84,7 @@ pub(super) fn page(ui: &mut Ui, s: &mut Settings, d: &Settings) {
         switch_row(ui, "Update links when notes move", Some(help), &mut s.link_auto_update, d.link_auto_update);
     });
     images(ui, s, d);
-    group(ui, "Saving and files", |ui| {
-        let help = "The open note saves after you stop typing for this long. It also saves when you leave it or switch apps.";
-        row(ui, "Autosave delay", Some(help), &mut s.autosave_secs, d.autosave_secs, |ui, v| number(ui, v, 0.2..=60.0, " s", 0.1));
-        if s.autosave_secs < 0.5 {
-            row_warning(ui, "Saves while you are still typing: many more writes to disk, which long notes feel.");
-        }
+    group(ui, "Files", |ui| {
         let help = "While you use Notes, how often it looks in your notes folder for notes changed in other apps. \
                     It always looks when you come back to Magnetite, and never wakes Magnetite just to look.";
         row(ui, "Look for outside changes", Some(help), &mut s.notes_rescan_secs, d.notes_rescan_secs, |ui, v| {

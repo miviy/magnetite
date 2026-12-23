@@ -22,7 +22,14 @@ use crate::shortcuts::{Action, Active, Scope};
 use crate::widgets::{self, NavMark};
 use crate::reorder::{self, SidebarDrag, TaskRow};
 
-const TASK_SAVE_DEBOUNCE: Duration = Duration::from_millis(600);
+/// Settings never wait longer than this, whatever the autosave interval:
+/// something turned off has to stay off.
+const SETTINGS_SAVE: Duration = Duration::from_millis(600);
+/// Typing without a pause is saved at least this often (or at the autosave
+/// interval, when that is longer).
+const LONGEST_TYPING: Duration = Duration::from_secs(30);
+/// How long after a failed save the next try comes.
+const SAVE_RETRY: Duration = Duration::from_secs(5);
 /// How often a font file that couldn't be used is looked at again.
 const FONT_RECHECK: Duration = Duration::from_secs(3);
 /// Frames a close waits for queued typing that stopped going down.
@@ -132,8 +139,12 @@ pub struct MagnetiteApp {
     applied_files: (Vec<bool>, Instant),
     /// New fonts were given to egui last frame; they apply as this one begins.
     fonts_pending: bool,
-    /// Deadline for the next automatic task/settings save or retry.
-    save_due: Option<Instant>,
+    /// Since when tasks, the calendar, the plan or settings have changes to save.
+    unsaved_since: Option<Instant>,
+    /// Since when the open note or document has.
+    typing_since: Option<Instant>,
+    /// The last save failed: when to try again.
+    save_retry: Option<Instant>,
     discard_on_exit: bool,
     /// A close waiting for typing the editor still has to write: frames
     /// waited, and how much was queued at the last look.
@@ -163,7 +174,9 @@ impl MagnetiteApp {
             applied_fonts: None,
             applied_files: (Vec::new(), Instant::now()),
             fonts_pending: false,
-            save_due: None,
+            unsaved_since: None,
+            typing_since: None,
+            save_retry: None,
             discard_on_exit: false,
             close_wait: None,
             update_notice: None,
@@ -557,8 +570,11 @@ impl MagnetiteApp {
             self.st.editor.trim_hidden_images(ctx);
         }
         let now = Instant::now();
+        let interval = Duration::from_secs_f32(self.st.settings.autosave_secs);
         if self.st.store.dirty || self.st.events.dirty || self.st.plan.dirty || self.st.settings_dirty || self.st.notes.order.dirty {
-            let due = *self.save_due.get_or_insert(now + TASK_SAVE_DEBOUNCE);
+            let wait = if self.st.settings_dirty { interval.min(SETTINGS_SAVE) } else { interval };
+            let since = *self.unsaved_since.get_or_insert(now);
+            let due = self.save_retry.unwrap_or(since + wait);
             if now < due {
                 want(due - now);
             } else {
@@ -567,7 +583,7 @@ impl MagnetiteApp {
                     self.st.toast_err(format!("Could not save tasks: {e}"));
                     retry = true;
                 }
-                if let Err(e) = self.st.storage.save_events(&mut self.st.events) {
+                if let Err(e) = self.st.save_events() {
                     self.st.toast_err(format!("Could not save the calendar: {e}"));
                     retry = true;
                 }
@@ -588,38 +604,49 @@ impl MagnetiteApp {
                         }
                     }
                 }
-                self.save_due = retry.then(|| now + Duration::from_secs(5));
-                if retry { want(Duration::from_secs(5)); }
+                self.unsaved_since = None;
+                self.save_retry = retry.then(|| now + SAVE_RETRY);
+                // The title bar was drawn before the save: show the check mark.
+                if retry { want(SAVE_RETRY); } else { ctx.request_repaint(); }
             }
         } else {
-            self.save_due = None;
+            self.unsaved_since = None;
+            self.save_retry = None;
         }
 
-        let idle = Duration::from_secs_f32(self.st.settings.autosave_secs);
+        // The open note, or a document from another folder: at most one is open.
+        let typing = self.st.outside.as_ref().is_some_and(|d| d.conflict.is_none() && d.note.last_edit.is_some())
+            || self.st.open_note.as_ref().is_some_and(|n| n.last_edit.is_some());
+        self.typing_since = if typing { Some(self.typing_since.unwrap_or(now)) } else { None };
+        // After a pause in the typing, and now and then without one.
+        let latest = self.typing_since.map(|since| since + interval.max(LONGEST_TYPING));
+        let due = |edited: Instant| latest.map_or(edited + interval, |latest| latest.min(edited + interval));
         // A document from another folder saves like a note. While another
         // app's version waits for the user's choice it isn't tried again.
         if let Some(edited) = self.st.outside.as_ref().filter(|d| d.conflict.is_none()).and_then(|d| d.note.last_edit) {
-            let remaining = (edited + idle).saturating_duration_since(now);
+            let remaining = due(edited).saturating_duration_since(now);
             if !remaining.is_zero() || self.st.editor.composing() {
                 want(remaining.max(Duration::from_millis(250)));
             } else if self.st.flush_outside() {
                 ctx.request_repaint();
             } else if let Some(doc) = self.st.outside.as_mut().filter(|d| d.conflict.is_none()) {
-                doc.note.last_edit = Some(now + Duration::from_secs(5));
-                want(idle + Duration::from_secs(5));
+                doc.note.last_edit = Some(now + SAVE_RETRY);
+                self.typing_since = None;
+                want(interval + SAVE_RETRY);
             }
         }
         if let Some(edited) = self.st.open_note.as_ref().and_then(|note| note.last_edit) {
-            let remaining = (edited + idle).saturating_duration_since(now);
+            let remaining = due(edited).saturating_duration_since(now);
             if !remaining.is_zero() || self.st.editor.composing() {
                 want(remaining.max(Duration::from_millis(250)));
             } else if self.st.save_open_note() {
                 ctx.request_repaint();
             } else {
                 if let Some(note) = self.st.open_note.as_mut() {
-                    note.last_edit = Some(now + Duration::from_secs(5));
+                    note.last_edit = Some(now + SAVE_RETRY);
                 }
-                want(idle + Duration::from_secs(5));
+                self.typing_since = None;
+                want(interval + SAVE_RETRY);
             }
         }
 
@@ -630,6 +657,7 @@ impl MagnetiteApp {
         let focused = ctx.input(|i| i.focused);
         if self.was_focused && !focused {
             self.st.save_all();
+            ctx.request_repaint();
         }
         self.was_focused = focused;
 
@@ -1559,6 +1587,13 @@ impl MagnetiteApp {
                     Err(e) => st.toast_err(format!("Could not delete the task history: {e}")),
                 }
             }
+            ConfirmAction::ClearEventHistory(id) => {
+                let Some(event) = st.events.event(id).cloned() else { return };
+                match st.event_history.clear(&event) {
+                    Ok(n) => st.toast(format!("Deleted {n} earlier version{}", if n == 1 { "" } else { "s" })),
+                    Err(e) => st.toast_err(format!("Could not delete the event history: {e}")),
+                }
+            }
             ConfirmAction::EmptyNoteTrash(names) => {
                 let result = crate::notes::ui::trash::delete(st, &names);
                 match result {
@@ -2260,6 +2295,11 @@ mod entry_tests {
             self.last = Some(self.ctx.run_ui(raw, |ui| app.ui(ui, frame)));
         }
 
+        /// Whether the last frame asked for the next one right away.
+        fn repaints(&self) -> bool {
+            self.last.as_ref().unwrap().viewport_output[&egui::ViewportId::ROOT].repaint_delay.is_zero()
+        }
+
         /// A frame in which the window is asked to close (its close button,
         /// Quit), with `events`.
         fn close_with(&mut self, events: Vec<Event>) {
@@ -2785,9 +2825,149 @@ mod entry_tests {
         let task = st.store.task(task).unwrap();
         assert_eq!((task.notes.as_str(), task.due), ("Questions 1-6. Show all work and cite the lecture.", Some(due)));
         let earlier = st.task_history.versions(task).unwrap();
-        assert!(earlier.iter().any(|v| v.task.notes.is_empty() && v.task.due == Some(due + chrono::Duration::days(5))), "the replaced details are kept");
-        assert!(earlier.iter().any(|v| v.task.notes.starts_with("Questions 1-6") && v.task.due == Some(due)));
+        assert!(earlier.iter().any(|v| v.item.notes.is_empty() && v.item.due == Some(due + chrono::Duration::days(5))), "the replaced details are kept");
+        assert!(earlier.iter().any(|v| v.item.notes.starts_with("Questions 1-6") && v.item.due == Some(due)));
         w.quit();
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    /// An event's trip through the window: autosaved without quitting, its
+    /// earlier version previewed and restored after a restart, and everything
+    /// still there after another.
+    #[test]
+    fn an_event_is_restored_from_its_history_after_restarts() {
+        let root = std::env::temp_dir().join(format!("magnetite-event-history-window-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let mut w = Window::open(&root);
+        let start = (model::today() + chrono::Duration::days(1)).and_hms_opt(9, 0, 0).unwrap();
+        let calendar = w.app.st.events.writable_default();
+        let mut event = crate::events::Event::new(calendar, "Chemistry lab", start, start + chrono::Duration::hours(2));
+        event.notes = "Bring goggles and the signed safety form".into();
+        event.location = "Room 12".into();
+        let id = w.app.st.events.insert(event);
+        w.quit();
+
+        // Session 1: changed, autosaved, and then the app is killed.
+        let mut w = Window::open(&root);
+        w.app.st.settings.autosave_secs = 0.2;
+        w.app.st.section = Section::Calendar;
+        let e = w.app.st.events.event_mut(id).unwrap();
+        e.notes.clear();
+        e.shift(chrono::Duration::days(1));
+        w.frame(vec![]);
+        assert!(w.app.st.events.dirty);
+        std::thread::sleep(Duration::from_millis(300));
+        w.frame(vec![]);
+        assert!(!w.app.st.events.dirty);
+        drop(w);
+        assert!(root.join("Calendar/calendar.json").is_file() && root.join("Calendar/event-history.jsonl").is_file());
+
+        // Session 2: preview the earlier version and restore it.
+        let mut w = Window::open(&root);
+        assert_eq!(w.app.st.events.event(id).unwrap().notes, "");
+        w.app.st.section = Section::Calendar;
+        w.app.st.select_event(id, None);
+        w.frame(vec![]);
+        w.frame(vec![]);
+        w.click("History");
+        for _ in 0..12 {
+            w.frame(vec![]);
+        }
+        assert!(w.shows("Time \u{b7} Notes"), "the version lists what it changes back");
+        w.click("Preview");
+        assert!(w.shows("Bring goggles and the signed safety form"));
+        w.click("Restore");
+        assert!(!w.shows("Delete versions\u{2026}"), "back to the event");
+        let e = w.app.st.events.event(id).unwrap();
+        assert_eq!((e.notes.as_str(), e.start, e.location.as_str()), ("Bring goggles and the signed safety form", start, "Room 12"));
+        w.quit();
+
+        // Session 3: the restore and what it replaced are on disk; then the versions go.
+        let mut w = Window::open(&root);
+        let e = w.app.st.events.event(id).unwrap().clone();
+        assert_eq!((e.notes.as_str(), e.start), ("Bring goggles and the signed safety form", start));
+        let earlier = w.app.st.event_history.versions(&e).unwrap();
+        assert!(earlier.iter().any(|v| v.item.notes.is_empty() && v.item.start == start + chrono::Duration::days(1)), "the replaced state is kept");
+        // Deleted, saved and brought back with Undo: still the same event.
+        w.app.st.delete_event_with_undo(id);
+        w.app.st.save_all();
+        undo_last_delete(&mut w.app.st);
+        w.quit();
+        let mut w = Window::open(&root);
+        assert_eq!(w.app.st.event_history.versions(&e).unwrap(), earlier);
+        MagnetiteApp::run_confirm(&mut w.app.st, ConfirmAction::ClearEventHistory(id));
+        assert!(w.app.st.event_history.versions(&e).unwrap().is_empty());
+        assert_eq!(w.app.st.events.event(id), Some(&e), "the event itself stays");
+        drop(w);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    /// One interval for notes, tasks and the calendar; typing that never
+    /// pauses is saved too, and settings don't wait for a long interval.
+    #[test]
+    fn the_autosave_interval_decides_when_changes_reach_their_files() {
+        let root = std::env::temp_dir().join(format!("magnetite-autosave-interval-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let mut w = Window::open(&root);
+        let rel = w.app.st.notes.create_note("", "Draft", Default::default(), "# Draft\n").unwrap();
+        let read = |path: &str| std::fs::read_to_string(root.join(path)).unwrap_or_default();
+        w.app.st.save_all();
+        w.app.st.settings.autosave_secs = 60.0;
+        w.app.st.settings_dirty = true;
+        let since = Instant::now();
+        while w.app.st.settings_dirty && since.elapsed() < Duration::from_secs(10) {
+            w.frame(vec![]);
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        let saved: model::Settings = serde_json::from_str(&read("Settings/settings.json")).unwrap();
+        assert_eq!(saved.autosave_secs, 60.0, "settings don't wait a minute");
+
+        // Nothing is written before the interval, and all of it after.
+        let inbox = w.app.st.store.inbox_id();
+        w.app.st.store.add_task(inbox, "Interval task");
+        let at = w.app.st.now;
+        let calendar = w.app.st.events.writable_default();
+        w.app.st.events.insert(crate::events::Event::new(calendar, "Interval event", at, at + chrono::Duration::hours(1)));
+        assert!(w.app.st.open_note(&rel));
+        let type_more = |w: &mut Window, text: &str| {
+            let note = w.app.st.open_note.as_mut().unwrap();
+            note.text.push_str(text);
+            note.last_edit = Some(Instant::now());
+            w.frame(vec![]);
+        };
+        type_more(&mut w, "First line\n");
+        assert!(!read("Tasks/tasks.json").contains("Interval task") && !read("Calendar/calendar.json").contains("Interval event"));
+        assert!(!read("Notes database/Draft.md").contains("First line"));
+        w.app.st.settings.autosave_secs = 0.2;
+        std::thread::sleep(Duration::from_millis(300));
+        w.frame(vec![]);
+        assert!(read("Tasks/tasks.json").contains("Interval task") && read("Calendar/calendar.json").contains("Interval event"));
+        assert!(read("Notes database/Draft.md").contains("First line"));
+
+        // The save comes after the title bar was drawn: another frame turns
+        // "Saving…" into the check mark without waiting for the mouse.
+        for _ in 0..20 {
+            w.frame(vec![]);
+        }
+        assert!(!w.repaints(), "at rest");
+        w.app.st.store.add_task(inbox, "Second task");
+        w.frame(vec![]);
+        assert!(w.shows("Saving\u{2026}") && !w.repaints());
+        std::thread::sleep(Duration::from_millis(300));
+        w.frame(vec![]);
+        assert!(read("Tasks/tasks.json").contains("Second task"));
+        assert!(w.repaints(), "the saved state is drawn");
+        w.frame(vec![]);
+        assert!(!w.shows("Saving\u{2026}"));
+
+        // Still typing: no pause as long as the interval, yet it is saved.
+        w.app.st.settings.autosave_secs = 10.0;
+        type_more(&mut w, "Second line\n");
+        assert!(!read("Notes database/Draft.md").contains("Second line"));
+        w.app.typing_since = w.app.typing_since.and_then(|at| at.checked_sub(LONGEST_TYPING));
+        type_more(&mut w, "Third line\n");
+        assert!(read("Notes database/Draft.md").contains("Third line"));
+        drop(w);
         std::fs::remove_dir_all(root).unwrap();
     }
 
@@ -3815,7 +3995,7 @@ mod entry_tests {
         app.st.settings.notifications = false;
         let id = app.st.store.add_task(app.st.store.inbox_id(), "Review notes");
         app.st.store.task_mut(id).unwrap().reminder = Some(model::now());
-        app.save_due = Some(Instant::now());
+        app.save_retry = Some(Instant::now());
         for _ in 0..2 {
             let mut raw = RawInput::default();
             raw.viewports.get_mut(&egui::ViewportId::ROOT).unwrap().minimized = Some(true);
@@ -4080,7 +4260,7 @@ mod entry_tests {
         assert!(w.ctx.memory(|m| m.has_focus(quick_add)));
 
         // Saved, and still in effect after reopening.
-        std::thread::sleep(TASK_SAVE_DEBOUNCE + Duration::from_millis(150));
+        std::thread::sleep(SETTINGS_SAVE + Duration::from_millis(150));
         w.frame(vec![]);
         let saved = std::fs::read_to_string(root.join("Settings/settings.json")).unwrap();
         assert!(saved.contains("\"new_task\"") && saved.contains("Cmd+Alt+T"), "{saved}");
@@ -4351,8 +4531,8 @@ mod entry_tests {
         assert!(window.ctx.memory(|m| m.has_focus(Id::new("tempo.quick_add"))));
         assert!(window.app.st.quick_add_text.is_empty());
 
-        // Saves are debounced; the next frame after the deadline writes the file.
-        std::thread::sleep(TASK_SAVE_DEBOUNCE + Duration::from_millis(150));
+        // The next frame after the autosave interval writes the file.
+        std::thread::sleep(Duration::from_secs_f32(window.app.st.settings.autosave_secs) + Duration::from_millis(150));
         window.frame(vec![]);
         assert!(!window.app.st.store.dirty);
         let on_disk = std::fs::read_to_string(root.join("Tasks/tasks.json")).unwrap();

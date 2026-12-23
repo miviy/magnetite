@@ -15,15 +15,21 @@ use eframe::egui::{self, Align, Color32, Id as EId, Key, Layout, Order, Pos2, Ri
 
 use super::{parse_time_token, planner};
 use crate::events::{self, Event};
+use crate::history::events::{changed_fields, Field};
 use crate::icons::{self, Icon};
 use crate::model::{Id, RecurUnit, Recurrence};
-use crate::state::AppState;
+use crate::state::{AppState, ConfirmAction, EventRef};
 use crate::theme::{self, Palette};
+use crate::views::history;
 use crate::widgets;
 
 /// The editor panel's close button.
 pub const CLOSE_ID: &str = "magnetite.event.close";
 const TITLE_ID: &str = "magnetite.event.title";
+const PLACE_ID: &str = "magnetite.event.place";
+const LINK_ID: &str = "magnetite.event.link";
+const NOTES_ID: &str = "magnetite.event.notes";
+const HISTORY_ID: &str = "magnetite.event.history";
 const POPUP_ID: &str = "magnetite.new_event";
 const POPUP_TEXT_ID: &str = "magnetite.new_event.text";
 const WEEKDAY_LETTERS: [&str; 7] = ["M", "T", "W", "T", "F", "S", "S"];
@@ -377,6 +383,16 @@ pub fn panel(ui: &mut egui::Ui, st: &mut AppState) {
     let mut delete = false;
     let mut archive = false;
     let mut duplicate = false;
+    let mut ask = None;
+    // The History section belongs to the event it was opened on.
+    let history_id = EId::new(HISTORY_ID);
+    let (_, mut history) = ui
+        .data(|d| d.get_temp::<(Id, history::Section)>(history_id))
+        .filter(|(id, _)| *id == sel.id && !read_only)
+        .unwrap_or((sel.id, Default::default()));
+    if history.open {
+        st.event_history.load_view(&orig);
+    }
     egui::ScrollArea::vertical().id_salt("magnetite.event.scroll").auto_shrink([false, false]).show(ui, |ui| {
         ui.add_space(4.0);
         // Header: calendar and close.
@@ -429,13 +445,13 @@ pub fn panel(ui: &mut egui::Ui, st: &mut AppState) {
         row(ui, Icon::Bell, "Alert", &pal, |ui| alert_combo(ui, &mut e));
         ui.add_space(8.0);
         row(ui, Icon::Pin, "Place", &pal, |ui| {
-            ui.add(egui::TextEdit::singleline(&mut e.location).hint_text("Room, building or address").desired_width(f32::INFINITY));
+            ui.add(egui::TextEdit::singleline(&mut e.location).id(EId::new(PLACE_ID)).hint_text("Room, building or address").desired_width(f32::INFINITY));
         });
         row(ui, Icon::Link, "Link", &pal, |ui| {
             ui.horizontal(|ui| {
                 let open = crate::ics::safe_link(&e.url);
                 let w = ui.available_width() - if open.is_some() { 56.0 } else { 0.0 };
-                ui.add(egui::TextEdit::singleline(&mut e.url).hint_text("Meeting or course page").desired_width(w.max(60.0)));
+                ui.add(egui::TextEdit::singleline(&mut e.url).id(EId::new(LINK_ID)).hint_text("Meeting or course page").desired_width(w.max(60.0)));
                 if let Some(url) = open {
                     if ui.button("Open").on_hover_text(&url).clicked() {
                         if let Err(err) = crate::feeds::open_link(&url) {
@@ -446,7 +462,7 @@ pub fn panel(ui: &mut egui::Ui, st: &mut AppState) {
             });
         });
         row(ui, Icon::Text, "Notes", &pal, |ui| {
-            let out = egui::TextEdit::multiline(&mut e.notes).hint_text("Notes").desired_rows(4).desired_width(f32::INFINITY).show(ui);
+            let out = egui::TextEdit::multiline(&mut e.notes).id(EId::new(NOTES_ID)).hint_text("Notes").desired_rows(4).desired_width(f32::INFINITY).show(ui);
             crate::spell::field(ui, &out, &mut e.notes);
         });
         ui.add_space(10.0);
@@ -455,7 +471,8 @@ pub fn panel(ui: &mut egui::Ui, st: &mut AppState) {
             if icons::button(ui, Icon::Archive, false, if e.repeat.is_some() { "Archive entire series" } else { "Archive event" }).clicked() {
                 archive = true;
             }
-            if ui.button("Duplicate").on_hover_text("A copy of this event, one week later").clicked() {
+            history.button(ui, "event");
+            if icons::button(ui, Icon::Stack, false, "Duplicate").on_hover_text("A copy of this event, one week later").clicked() {
                 duplicate = true;
             }
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -465,6 +482,10 @@ pub fn panel(ui: &mut egui::Ui, st: &mut AppState) {
                 }
             });
         });
+        if history.open {
+            ui.separator();
+            ask = history.show(ui, &pal, st.today, st.event_history.view(&orig), &e, changed_fields, Field::label, |v, f| old_value(st, v, f));
+        }
     });
     if !read_only && e != orig {
         // Only real edits reach the store (and the disk).
@@ -480,6 +501,16 @@ pub fn panel(ui: &mut egui::Ui, st: &mut AppState) {
             *dst = e;
         }
     }
+    match ask {
+        // Restored on top of this frame's edits, which it keeps as a version.
+        Some(history::Ask::Restore(i)) => {
+            history = Default::default();
+            restore(ui.ctx(), st, &orig, sel, i);
+        }
+        Some(history::Ask::Clear) => st.confirm = Some(history::confirm_clear("event", ConfirmAction::ClearEventHistory(sel.id))),
+        None => {}
+    }
+    ui.data_mut(|d| d.insert_temp(history_id, (sel.id, history)));
     if duplicate {
         if let Some(mut copy) = st.events.event(sel.id).cloned() {
             copy.shift(Duration::weeks(1));
@@ -497,6 +528,61 @@ pub fn panel(ui: &mut egui::Ui, st: &mut AppState) {
     }
     if close {
         st.selected_event = None;
+    }
+}
+
+/// Bring back version `i` of the event's loaded history.
+fn restore(ctx: &egui::Context, st: &mut AppState, event: &Event, sel: EventRef, i: usize) {
+    let Some(Ok(versions)) = st.event_history.view(event) else { return };
+    let Some(version) = versions.get(i).cloned() else { return };
+    match st.event_history.restore(&mut st.events, sel.id, &version.item) {
+        Ok(()) => {
+            // The fields' cursors and undo belong to the replaced text, and
+            // the occurrence picked may not exist anymore.
+            forget_fields(ctx);
+            let at = sel.at.filter(|at| st.events.event(sel.id).is_some_and(|e| e.occurs_at(*at)));
+            st.selected_event = Some(EventRef { at: at.or_else(|| st.events.event(sel.id).map(|e| e.start)), ..sel });
+            st.toast_ok(history::restored_text(version.at, st.today));
+        }
+        Err(e) => st.toast_err(format!("Could not restore this version: {e}")),
+    }
+}
+
+/// How a field read in an earlier version.
+fn old_value(st: &AppState, v: &Event, field: Field) -> String {
+    let or_none = |s: &str| if s.is_empty() { "None".to_owned() } else { s.to_owned() };
+    let day = |d: NaiveDate| history::date_label(d, st.today);
+    match field {
+        Field::Title => v.title.clone(),
+        Field::Calendar => st.events.calendar(v.calendar).map_or_else(|| "A calendar that was deleted (stays in this one)".into(), |c| c.name.clone()),
+        Field::When => old_time(v, st.today),
+        Field::Repeat => {
+            let until = v.repeat_until.map(|u| format!(" until {}", day(u))).unwrap_or_default();
+            v.repeat.map_or_else(|| "Doesn\u{2019}t repeat".into(), |r| format!("{}{until}", r.describe()))
+        }
+        Field::Skipped if v.skip.is_empty() => "None".into(),
+        Field::Skipped => v.skip.iter().map(|d| day(*d)).collect::<Vec<_>>().join("\n"),
+        Field::Alert => events::alert_label(v.alert_min),
+        Field::Place => or_none(&v.location),
+        Field::Link => or_none(&v.url),
+        Field::Notes => or_none(&v.notes),
+    }
+}
+
+/// The date once: the times of an event over several days name it themselves.
+fn old_time(v: &Event, today: NaiveDate) -> String {
+    let range = events::time_range(v.start, v.end, v.all_day);
+    if v.start.year() == today.year() && range.starts_with(&v.start.format("%b %-d").to_string()) {
+        return range;
+    }
+    format!("{}, {range}", history::date_label(v.start.date(), today))
+}
+
+/// Drop the text fields' cursors, undo and spelling menus.
+fn forget_fields(ctx: &egui::Context) {
+    for id in [TITLE_ID, PLACE_ID, LINK_ID, NOTES_ID].map(EId::new) {
+        ctx.data_mut(|d| d.remove::<egui::text_edit::TextEditState>(id));
+        crate::spell::forget(ctx, id);
     }
 }
 
@@ -811,6 +897,22 @@ mod tests {
     }
     fn parse(text: &str, at: &NewAt) -> Draft {
         parse_event(text, at, true, 60).unwrap_or_else(|| panic!("{text}"))
+    }
+
+    #[test]
+    fn an_earlier_time_names_its_date_once() {
+        let today = d(2026, 12, 1);
+        let time = |start, end, all_day| {
+            let mut e = Event::new(1, "Trip", start, end);
+            e.all_day = all_day;
+            old_time(&e, today)
+        };
+        let (start, midnight) = (dt(2026, 12, 2, 9, 0), dt(2026, 12, 2, 0, 0));
+        assert!(time(start, dt(2026, 12, 2, 10, 0), false).starts_with("Wed, Dec 2, 9"));
+        assert!(time(start, dt(2026, 12, 4, 17, 0), false).starts_with("Dec 2, 9am \u{2013} Dec 4"));
+        assert_eq!(time(midnight, dt(2026, 12, 3, 0, 0), true), "Wed, Dec 2, All day");
+        assert_eq!(time(midnight, dt(2026, 12, 5, 0, 0), true), "Dec 2 \u{2013} Dec 4");
+        assert!(time(dt(2027, 1, 4, 9, 0), dt(2027, 1, 6, 9, 0), false).starts_with("Mon, Jan 4, 2027, "));
     }
 
     #[test]
