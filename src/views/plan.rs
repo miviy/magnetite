@@ -1469,6 +1469,7 @@ fn add_task(st: &mut AppState, day: NaiveDate, text: &str) {
     plan_task(st, id, day);
     let list = st.store.place_name(to);
     st.toast_ok(format!("Added \u{201c}{}\u{201d} to {list}", widgets::ellipsize(title, 40)));
+    st.show_new_task(id);
 }
 
 /// A drop: onto a day plans or moves the task there, onto the tray takes it

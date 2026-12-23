@@ -252,6 +252,7 @@ impl MagnetiteApp {
             return Err("Magnetite is checking for or downloading an update. Try again once it's done.".into());
         }
         views::list::finish_pending_rename(ctx, &mut self.st);
+        crate::quickadd::draft::keep(&mut self.st);
         let saved = self.st.save_all();
         self.collect_save_warnings();
         if !saved {
@@ -474,6 +475,11 @@ impl MagnetiteApp {
             } else if st.focus_mode {
                 st.focus_mode = false;
             } else {
+                if crate::quickadd::draft::shown(st) {
+                    if let Some(new) = st.new_task.as_mut() {
+                        new.closed = true;
+                    }
+                }
                 st.selected_task = None;
                 st.selected_event = None;
             }
@@ -791,6 +797,7 @@ impl MagnetiteApp {
             return;
         }
         views::list::finish_pending_rename(ctx, &mut self.st);
+        crate::quickadd::draft::keep(&mut self.st);
         let saved = self.st.save_all();
         self.collect_save_warnings();
         let warned = !self.save_warnings.is_empty();
@@ -1497,14 +1504,19 @@ impl MagnetiteApp {
         }
         let remaining = ui.available_width();
         let detail_page = detail_replaces_sidebar || (wants_detail && remaining < 660.0);
+        self.st.details_fit = !self.st.focus_mode && width >= 700.0 && remaining >= 660.0;
+        // The task being typed in the add-task box. It never covers the box.
+        let new_task = !wants_detail && crate::quickadd::draft::shown(&self.st);
         let detail = |ui: &mut egui::Ui, st: &mut AppState| {
             if event_open {
                 views::calendar::editor::panel(ui, st);
+            } else if new_task {
+                views::detail::show_new(ui, st);
             } else {
                 views::detail::show(ui, st);
             }
         };
-        if wants_detail && !detail_page {
+        if new_task || (wants_detail && !detail_page) {
             egui::Panel::right("detail")
                 .frame(egui::Frame::side_top_panel(ui.style()).inner_margin(theme::PANEL_PAD))
                 .resizable(true)
@@ -2474,6 +2486,7 @@ mod entry_tests {
         app: MagnetiteApp,
         frame: eframe::Frame,
         time: f64,
+        size: egui::Vec2,
         last: Option<egui::FullOutput>,
     }
 
@@ -2481,13 +2494,13 @@ mod entry_tests {
         fn open(root: &std::path::Path) -> Self {
             let ctx = egui::Context::default();
             let app = MagnetiteApp::new(&ctx, root.to_path_buf(), true, crate::folder::Chosen::Saved);
-            Self { ctx, app, frame: eframe::Frame::_new_kittest(), time: 0.0, last: None }
+            Self { ctx, app, frame: eframe::Frame::_new_kittest(), time: 0.0, size: egui::vec2(1180.0, 790.0), last: None }
         }
 
         fn frame(&mut self, events: Vec<Event>) {
             self.time += 0.05;
             let raw = RawInput {
-                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(1180.0, 790.0))),
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, self.size)),
                 time: Some(self.time),
                 focused: true,
                 events,
@@ -2509,7 +2522,7 @@ mod entry_tests {
             let mut viewports = egui::ViewportIdMap::default();
             viewports.insert(egui::ViewportId::ROOT, egui::ViewportInfo { events: vec![egui::ViewportEvent::Close], ..Default::default() });
             let raw = RawInput {
-                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(1180.0, 790.0))),
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, self.size)),
                 time: Some(self.time),
                 focused: true,
                 events,
@@ -4825,6 +4838,147 @@ mod entry_tests {
         let task_back = reopened.app.st.store.tasks.iter().find(|t| t.title == "Lab report").expect("the task was saved");
         assert_eq!((task_back.due, task_back.due_time), (first.succ_opt(), NaiveTime::from_hms_opt(15, 0, 0)));
         drop(reopened);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn details_stay_open_while_tasks_are_created() {
+        let root = std::env::temp_dir().join(format!("magnetite-new-details-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let mut w = Window::open(&root);
+        let quick_add = Id::new("tempo.quick_add");
+        let close = Id::new(views::detail::CLOSE_ID);
+        let old = w.app.st.store.add_task(w.app.st.store.inbox_id(), "Older task");
+        w.app.st.selection = Selection::Smart(Smart::All);
+        w.frame(vec![]);
+        w.key(Key::N, Modifiers::COMMAND);
+        assert!(w.ctx.read_response(close).is_none(), "nothing to show before typing");
+
+        // Typing opens the details; a click there and Enter need no way back to the box.
+        w.frame(vec![Event::Text("Essay fri".into())]);
+        assert!(w.repaints());
+        w.frame(vec![]);
+        w.frame(vec![]);
+        assert!(w.ctx.memory(|m| m.has_focus(quick_add)));
+        // An autosave finishing just now asks for a frame of its own.
+        let rests = (0..20).any(|_| {
+            w.frame(vec![]);
+            !w.repaints()
+        });
+        assert!(rests, "the open draft costs nothing while nobody types");
+        let draft = &w.app.st.new_task.as_ref().unwrap().task;
+        assert_eq!((draft.reminder, draft.auto_reminder), (None, None), "the automatic reminder is only shown");
+        w.click_text("Urgent");
+        w.click_text("High");
+        assert_eq!(w.app.st.store.tasks.len(), 1, "not added yet");
+        w.key(Key::Enter, Modifiers::NONE);
+        let essay = w.app.st.selected_task.expect("details stay open on the new task");
+        let t = w.app.st.store.task(essay).unwrap();
+        assert_eq!((t.title.as_str(), t.priority, t.urgent), ("Essay", model::Priority::High, Some(true)));
+        assert!(t.due.is_some());
+        assert!(w.app.st.quick_add_text.is_empty());
+
+        // Straight on to the next one, by keyboard alone.
+        w.type_task("Buy milk");
+        w.frame(vec![]);
+        assert!(w.ctx.memory(|m| m.has_focus(quick_add)));
+        assert_eq!(w.app.st.store.task(w.app.st.selected_task.unwrap()).unwrap().title, "Buy milk");
+
+        // While typing, no other task is selected, so its shortcuts can't reach one that isn't shown.
+        w.frame(vec![Event::Text("Third".into())]);
+        w.frame(vec![]);
+        assert_eq!(w.app.st.selected_task, None);
+        // A task opened from the list takes over the panel, and the box brings the new one back.
+        w.click_text("Older task");
+        assert_eq!(w.app.st.selected_task, Some(old));
+        w.click_text("Third");
+        w.key(Key::End, Modifiers::NONE);
+        w.frame(vec![Event::Text(" one".into())]);
+        w.frame(vec![]);
+        assert_eq!(w.app.st.selected_task, None);
+        assert!(crate::quickadd::draft::shown(&w.app.st));
+        // Closing the panel keeps the text, and Enter adds it without opening it again.
+        let x = w.rect(close).center();
+        w.press(x, true);
+        w.press(x, false);
+        w.frame(vec![]);
+        w.frame(vec![]);
+        assert!(w.ctx.read_response(close).is_none());
+        assert_eq!(w.app.st.quick_add_text, "Third one");
+        w.app.st.focus_quick_add = true;
+        w.frame(vec![]);
+        w.key(Key::Enter, Modifiers::NONE);
+        assert_eq!((w.app.st.store.tasks.len(), w.app.st.selected_task), (4, None));
+
+        // Escape in the box drops the text and the panel with it.
+        w.frame(vec![Event::Text("Never mind".into())]);
+        w.frame(vec![]);
+        assert!(crate::quickadd::draft::shown(&w.app.st));
+        w.key(Key::Escape, Modifiers::NONE);
+        w.frame(vec![]);
+        assert!(w.app.st.new_task.is_none() && w.ctx.read_response(close).is_none());
+        assert_eq!(w.app.st.store.tasks.len(), 4);
+
+        // In the calendar the details move the day panel; its field keeps the cursor.
+        w.app.st.settings.view = ViewMode::Calendar;
+        w.app.st.toasts.clear(); // they cover the field
+        w.frame(vec![]);
+        w.frame(vec![]);
+        let field = Id::new(views::calendar::DAY_FIELD_ID);
+        let before = w.rect(field);
+        w.press(before.center(), true);
+        w.press(before.center(), false);
+        w.type_task("Lab report");
+        w.frame(vec![]);
+        w.frame(vec![]);
+        assert_ne!(w.rect(field), before);
+        w.type_task("Field notes");
+        w.frame(vec![]);
+        assert_eq!(w.app.st.store.task(w.app.st.selected_task.unwrap()).unwrap().title, "Field notes");
+        assert_eq!(w.app.st.store.tasks.len(), 6);
+
+        // Not when the details would leave no room for the panel being typed in.
+        w.app.st.selected_task = None;
+        w.app.st.toasts.clear();
+        w.size.y = 560.0;
+        w.frame(vec![]);
+        w.frame(vec![]);
+        let before = w.rect(field);
+        w.press(before.center(), true);
+        w.press(before.center(), false);
+        w.type_task("Slides");
+        w.frame(vec![]);
+        w.frame(vec![]);
+        assert_eq!((w.app.st.store.tasks.len(), w.app.st.selected_task), (7, None));
+        assert_eq!(w.rect(field), before);
+        w.size.y = 790.0;
+
+        // Emptying the box by hand keeps details set in the panel; Escape drops them too.
+        w.app.st.settings.view = ViewMode::List;
+        w.app.st.focus_quick_add = true;
+        w.frame(vec![]);
+        w.frame(vec![Event::Text("X".into())]);
+        w.frame(vec![]);
+        w.click_text("Urgent");
+        w.app.st.focus_quick_add = true;
+        w.frame(vec![]);
+        w.key(Key::Backspace, Modifiers::NONE);
+        w.frame(vec![]);
+        assert!(w.app.st.quick_add_text.is_empty() && w.ctx.read_response(close).is_some());
+        assert_eq!(w.app.st.new_task.as_ref().unwrap().task.urgent, Some(true));
+        w.key(Key::Escape, Modifiers::NONE);
+        w.frame(vec![]);
+        assert!(w.app.st.new_task.is_none() && w.ctx.read_response(close).is_none());
+
+        // Closing the window adds what was set by hand rather than losing it.
+        w.app.st.focus_quick_add = true;
+        w.frame(vec![]);
+        w.frame(vec![Event::Text("Lab".into())]);
+        w.frame(vec![]);
+        w.click_text("Urgent");
+        w.close_with(vec![]);
+        assert_eq!((w.app.st.store.tasks.len(), w.app.st.store.tasks[7].urgent), (8, Some(true)));
+        drop(w);
         std::fs::remove_dir_all(root).unwrap();
     }
 

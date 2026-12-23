@@ -106,6 +106,14 @@ fn plan_automatic(t: &mut Task, s: &Settings, now: NaiveDateTime) {
     }
 }
 
+/// Show on a task that isn't in the store yet the automatic reminder it will
+/// get. [`tick`] works out the real one once it is added.
+pub fn preview_automatic(t: &mut Task, s: &Settings, now: NaiveDateTime) {
+    if automatic_outdated(t, s) {
+        plan_automatic(t, s, now);
+    }
+}
+
 /// Fire due reminders; return how long until the next one (for repaint
 /// scheduling). Returns `Duration::ZERO` on a frame where something fired so
 /// the new alert appears immediately (the next frame finds nothing to fire,

@@ -992,6 +992,8 @@ fn add_task_on(st: &mut AppState, day: NaiveDate, text: &str) -> Option<Id> {
 // Drawing helpers
 // ---------------------------------------------------------------------------
 
+/// The day panel's "Add a task" field.
+pub const DAY_FIELD_ID: &str = "cal_day_field";
 const CARD_H: f32 = 40.0;
 const CARD_GAP: f32 = 4.0;
 
@@ -1401,7 +1403,15 @@ fn month_grid(
     }
     if let Some(panel) = panel {
         let entries = if in_range(cs.selected, start, MONTH_DAYS) { g.day((cs.selected - start).num_days() as usize) } else { &[] };
-        day_panel(ui, st, cs, panel, entries, pal, acts);
+        if let Some(id) = day_panel(ui, st, cs, panel, entries, pal, acts) {
+            // Details take their width from this view. Leave them closed if
+            // that would push out the panel the next task is typed in.
+            let details = egui::containers::panel::PanelState::load(ui.ctx(), EId::new("detail")).map_or(360.0, |s| s.outer_rect.width());
+            let left = Rect::from_min_max(avail.min, egui::pos2(avail.right() - details, avail.bottom()));
+            if st.selected_task.is_some() || split_month_area(left, true).1.is_some() {
+                st.show_new_task(id);
+            }
+        }
     }
     sel_rect
 }
@@ -1410,6 +1420,7 @@ fn month_grid(
 // Day panel (agenda of the selected day)
 // ---------------------------------------------------------------------------
 
+/// Returns the task added in its field.
 fn day_panel(
     ui: &mut egui::Ui,
     st: &mut AppState,
@@ -1418,7 +1429,8 @@ fn day_panel(
     entries: &[Entry],
     pal: &Palette,
     acts: &mut Acts,
-) {
+) -> Option<Id> {
+    let mut new_task = None;
     let day = cs.selected;
     let mut child = ui.new_child(UiBuilder::new().max_rect(rect).id_salt("cal_day_panel").layout(Layout::top_down(Align::Min)));
     let frame = egui::Frame::new()
@@ -1479,7 +1491,10 @@ fn day_panel(
         if target != day {
             ui.label(RichText::new(format!("Draft for {}", target.format("%a, %b %-d"))).small().color(pal.muted));
         }
-        let te = ui.add(egui::TextEdit::singleline(&mut cs.panel_text).hint_text(hint).desired_width(f32::INFINITY));
+        // A fixed id: adding a task can open its details, which moves this panel
+        // under the grid, and the field has to keep the cursor for the next one.
+        let field = egui::TextEdit::singleline(&mut cs.panel_text).id(EId::new(DAY_FIELD_ID));
+        let te = ui.add(field.hint_text(hint).desired_width(f32::INFINITY));
         let tip = if cs.planner {
             "Press Enter to add. A time like \u{201c}2pm\u{201d} or \u{201c}9\u{2013}10:15am\u{201d} sets when it happens; without one it lasts all day."
         } else {
@@ -1493,13 +1508,15 @@ fn day_panel(
             let added = if cs.planner {
                 editor::add_from_text(st, editor::NewAt::all_day(target, Pos2::ZERO), &text, None).is_some()
             } else {
-                add_task_on(st, target, &text).is_some()
+                new_task = add_task_on(st, target, &text);
+                new_task.is_some()
             };
             if added {
                 te.request_focus(); // keep typing the next one
             }
         }
     });
+    new_task
 }
 
 fn day_row(ui: &mut egui::Ui, st: &mut AppState, e: &Entry, day: NaiveDate, pal: &Palette, acts: &mut Acts) {
@@ -1879,8 +1896,11 @@ fn quick_add_popup(ctx: &egui::Context, st: &mut AppState, cs: &mut CalState, pa
     if !qa.fresh && area.response.clicked_elsewhere() {
         keep = false;
     }
-    if submit && add_task_on(st, qa.day, &qa.text).is_some() {
-        keep = false;
+    if submit {
+        if let Some(id) = add_task_on(st, qa.day, &qa.text) {
+            st.show_new_task(id);
+            keep = false;
+        }
     }
     if keep {
         qa.fresh = false;

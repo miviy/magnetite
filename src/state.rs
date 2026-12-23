@@ -281,6 +281,10 @@ pub struct AppState {
     /// The folder the quick-add field was opened for (the + of a folder in
     /// the list's window). Counts only while that list is shown.
     pub quick_add_folder: Option<Id>,
+    /// The task typed there, as the details panel shows and edits it.
+    pub new_task: Option<Box<crate::quickadd::draft::NewTask>>,
+    /// The details panel has room beside the tasks (set by the window before drawing).
+    pub details_fit: bool,
 
     pub palette: Palette,
     pub pomodoro: Pomodoro,
@@ -477,6 +481,8 @@ impl AppState {
             focus_quick_add: false,
             quick_add_text: String::new(),
             quick_add_folder: None,
+            new_task: None,
+            details_fit: false,
             palette: Palette::default(),
             pomodoro: Pomodoro::default(),
             reminder_alerts: Vec::new(),
@@ -604,6 +610,14 @@ impl AppState {
     pub fn select_task(&mut self, id: Id) {
         self.selected_event = None;
         self.selected_task = Some(id);
+    }
+
+    /// Open the details of a task that was just created (Settings > Tasks).
+    /// On a narrow window they would cover the tasks, so nothing opens there.
+    pub fn show_new_task(&mut self, id: Id) {
+        if self.settings.new_task_details && self.details_fit {
+            self.select_task(id);
+        }
     }
 
     /// List new tasks go into for the current selection.

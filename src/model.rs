@@ -1262,6 +1262,10 @@ pub struct Settings {
     pub day_reminder_days: Option<u32>,
     /// The hour of day it does.
     pub day_reminder_hour: u8,
+
+    /// Creating a task shows its details beside the tasks: while it is typed
+    /// in the add-task box, and after it is added anywhere.
+    pub new_task_details: bool,
 }
 
 /// Longest lead of an automatic reminder, in days.
@@ -1486,6 +1490,7 @@ impl Default for Settings {
             task_reminder_min: Some(10),
             day_reminder_days: Some(0),
             day_reminder_hour: 9,
+            new_task_details: true,
         }
     }
 }

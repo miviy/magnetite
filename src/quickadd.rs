@@ -54,10 +54,13 @@ use std::sync::Arc;
 use chrono::{Datelike, Days, Months, NaiveDate, NaiveDateTime, NaiveTime, TimeDelta, Timelike, Weekday};
 use eframe::egui::{self, Align, Key, Layout, RichText};
 
-use crate::model::{clean_tag, tag_eq, Id, Priority, RecurUnit, Recurrence, Task, TaskPlace, TaskStore};
+use crate::model::{clean_tag, tag_eq, Id, Priority, RecurUnit, Recurrence, Status, Task, TaskPlace, TaskStore};
 use crate::state::{AppState, Selection, Smart};
 use crate::theme;
 use crate::widgets;
+use draft::Chips;
+
+pub mod draft;
 
 /// Result of parsing one quick-add line.
 #[derive(Debug, Default, Clone, PartialEq)]
@@ -2660,24 +2663,21 @@ fn resolve_reminder(
     }
 }
 
-/// Build a task from `parsed`, insert it and toast where it went.
-/// Returns the new task id.
-pub fn apply(st: &mut AppState, parsed: Parsed) -> Id {
-    let today = st.today;
-    let mut missing_list: Option<String> = None;
-    let to = match parsed.list.as_deref() {
-        Some(name) => match match_place(&st.store, name) {
-            Some(to) => to,
-            None => {
-                missing_list = Some(name.to_string());
-                quick_add_place(st)
-            }
-        },
-        None => quick_add_place(st),
-    };
+/// Where a task with this text goes. `Err` holds the fallback when the text
+/// names a list that doesn't exist.
+fn target_place(st: &AppState, parsed: &Parsed) -> Result<TaskPlace, TaskPlace> {
+    match parsed.list.as_deref() {
+        Some(name) => match_place(&st.store, name).ok_or_else(|| quick_add_place(st)),
+        None => Ok(quick_add_place(st)),
+    }
+}
 
+/// The task `parsed` describes in the current view, not yet in the store.
+fn build(st: &AppState, parsed: &Parsed) -> Task {
+    let today = st.today;
+    let to = target_place(st, parsed).unwrap_or_else(|fallback| fallback);
     let title = if parsed.title.trim().is_empty() { "Untitled task" } else { parsed.title.trim() };
-    let mut t = Task::new(0, to.list, title);
+    let mut t = Task::new(draft::DRAFT_ID, to.list, title);
     t.folder = to.folder;
     t.due = parsed.due;
     t.due_time = parsed.due.and(parsed.due_time);
@@ -2691,7 +2691,7 @@ pub fn apply(st: &mut AppState, parsed: Parsed) -> Id {
             t.tags.push(tag.clone());
         }
     }
-    if auto_due_today(st, &parsed) {
+    if auto_due_today(st, parsed) {
         t.due = Some(today);
     }
     match &st.selection {
@@ -2702,12 +2702,25 @@ pub fn apply(st: &mut AppState, parsed: Parsed) -> Id {
     if t.recurrence.is_some() && t.due.is_none() {
         t.due = Some(today);
     }
-    t.reminder = resolve_reminder(st, &parsed, t.due, t.due_time);
-    t.reminder_fired = false;
+    t.reminder = resolve_reminder(st, parsed, t.due, t.due_time);
+    t
+}
 
+/// Put `t` in the store and toast where it went. Returns its id.
+fn insert(st: &mut AppState, mut t: Task, parsed: &Parsed) -> Id {
+    let today = st.today;
+    let missing_list = target_place(st, parsed).is_err().then(|| parsed.list.clone()).flatten();
     let (due, due_time, repeats) = (t.due, t.due_time, t.recurrence.is_some());
+    // The store gives it a place in its list and does the bookkeeping of a
+    // task that starts out completed.
+    t.order = 0;
+    let status = std::mem::take(&mut t.status);
     let id = st.store.insert_task(t);
+    if status != Status::Todo {
+        st.store.set_status(id, status);
+    }
 
+    let to = st.store.task(id).map(Task::place).unwrap_or(quick_add_place(st));
     let mut msg = format!("Added to {}", st.store.place_name(to));
     if let Some(d) = due {
         msg.push_str(", due ");
@@ -2725,6 +2738,13 @@ pub fn apply(st: &mut AppState, parsed: Parsed) -> Id {
         None => st.toast_ok(msg),
     }
     id
+}
+
+/// Build a task from `parsed`, insert it and toast where it went.
+/// Returns the new task id.
+pub fn apply(st: &mut AppState, parsed: Parsed) -> Id {
+    let t = build(st, &parsed);
+    insert(st, t, &parsed)
 }
 
 // ===========================================================================
@@ -2834,28 +2854,37 @@ pub fn quick_add_bar(ui: &mut egui::Ui, st: &mut AppState) {
     let has_focus = resp.has_focus();
     if escape && owned_focus && !has_focus {
         st.quick_add_text.clear();
+        st.new_task = None;
+        ctx.request_repaint(); // the panel was drawn already
     }
     ctx.data_mut(|d| d.insert_temp(owned_id, has_focus));
-    if enter || add_clicked {
+    let add_in_panel = st.new_task.as_mut().is_some_and(|new| std::mem::take(&mut new.add));
+    if enter || add_clicked || add_in_panel {
         let text = st.quick_add_text.trim();
         if !text.is_empty() {
             let parsed = parse(text, st.now, st.settings.week_starts_monday);
-            apply(st, parsed);
+            draft::add(&ctx, st, &parsed);
             st.quick_add_text.clear();
         }
         // Keep the cursor in the bar for rapid entry.
         resp.request_focus();
     }
-    if st.quick_add_folder.is_some() && st.quick_add_text.is_empty() && !resp.has_focus() {
+    if st.quick_add_folder.is_some() && st.quick_add_text.is_empty() && st.new_task.is_none() && !resp.has_focus() {
         st.quick_add_folder = None;
     }
 
     if st.quick_add_text.trim().is_empty() {
         ctx.data_mut(|d| d.remove::<Arc<PreviewCache>>(cache_id));
+        draft::sync(&ctx, st, None);
+        back_to_draft(st, &resp);
     } else {
         let cache = cached_parse(&ctx, cache_id, &st.quick_add_text, st.now, st.settings.week_starts_monday);
-        if let Some(detail) = preview_row(ui, st, &cache.parsed) {
-            st.quick_add_text = keep_words(&st.quick_add_text, &cache.parsed.words_for(detail));
+        draft::sync(&ctx, st, Some(&cache.parsed));
+        back_to_draft(st, &resp);
+        let (chips, of) = draft::chips(st, &cache.parsed);
+        let shown = of.as_ref().unwrap_or(&cache.parsed);
+        if let Some(detail) = preview_row(ui, st, shown, chips) {
+            st.quick_add_text = keep_words(&st.quick_add_text, &shown.words_for(detail));
             // Carry on typing at the end.
             let mut state = egui::text_edit::TextEditState::load(&ctx, id).unwrap_or_default();
             let end = egui::text::CCursor::new(st.quick_add_text.chars().count());
@@ -2863,6 +2892,14 @@ pub fn quick_add_bar(ui: &mut egui::Ui, st: &mut AppState) {
             state.store(&ctx, id);
             resp.request_focus();
         }
+    }
+}
+
+/// Going back to the box brings back the task being typed, in place of one
+/// that was opened from the list.
+fn back_to_draft(st: &mut AppState, resp: &egui::Response) {
+    if st.details_fit && (resp.changed() || resp.gained_focus()) && st.new_task.as_ref().is_some_and(|new| !new.closed) {
+        st.selected_task = None;
     }
 }
 
@@ -2928,18 +2965,28 @@ fn chip_filled(
     response.clicked()
 }
 
-/// Live chips showing what the parser understood. Returns the detail whose
-/// words should go back to the title, when its chip was clicked.
-fn preview_row(ui: &mut egui::Ui, st: &AppState, p: &Parsed) -> Option<Detail> {
+/// Live chips showing what the parser understood, or the task it became.
+/// Returns the detail whose words should go back to the title, when its chip
+/// was clicked.
+fn preview_row(ui: &mut egui::Ui, st: &AppState, p: &Parsed, chips: Chips) -> Option<Detail> {
     let mut undo = None;
+    // The panel shows the title, so the chips leave it out.
+    let panel = chips == Chips::Words;
+    // What the view adds; the other two have it already.
+    let defaults = chips == Chips::Text;
     let pal = theme::palette(ui, &st.settings);
     let today = st.today;
+    if panel && p.sources.is_empty() {
+        return None;
+    }
     ui.add_space(2.0);
     ui.horizontal_wrapped(|ui| {
         ui.spacing_mut().item_spacing = egui::vec2(4.0, 4.0);
         ui.label(RichText::new("\u{203a}").color(pal.muted));
-        ui.label(RichText::new(widgets::ellipsize(&p.title, 80)).color(pal.muted).italics())
-            .on_hover_text("Title");
+        if !panel {
+            ui.label(RichText::new(widgets::ellipsize(&p.title, 80)).color(pal.muted).italics())
+                .on_hover_text("Title");
+        }
 
         // Destination list.
         match p.list.as_deref() {
@@ -2958,12 +3005,14 @@ fn preview_row(ui: &mut egui::Ui, st: &AppState, p: &Parsed) -> Option<Detail> {
                     }
                 }
             },
+            None if panel => {}
             None => {
-                widgets::pill(ui, &st.store.place_name(quick_add_place(st)), pal.muted).on_hover_text("List (type @name to choose)");
+                let to = if let Chips::Task(to) = chips { to } else { quick_add_place(st) };
+                widgets::pill(ui, &st.store.place_name(to), pal.muted).on_hover_text("List (type @name to choose)");
             }
         }
 
-        let due = p.due.or(auto_due_today(st, p).then_some(today));
+        let due = p.due.or((defaults && auto_due_today(st, p)).then_some(today));
         if let Some(d) = due {
             let s = format!("\u{1f4c5} {}", widgets::friendly_date(d, today));
             let days = (d - today).num_days();
@@ -2996,7 +3045,7 @@ fn preview_row(ui: &mut egui::Ui, st: &AppState, p: &Parsed) -> Option<Detail> {
                 undo = Some(Detail::Priority);
             }
         }
-        let important = p.important || matches!(st.selection, Selection::Smart(Smart::Important));
+        let important = p.important || (defaults && matches!(st.selection, Selection::Smart(Smart::Important)));
         if important && chip(ui, p, Detail::Important, "\u{2605} Important", pal.warn, "Important") {
             undo = Some(Detail::Important);
         }
@@ -3008,7 +3057,7 @@ fn preview_row(ui: &mut egui::Ui, st: &AppState, p: &Parsed) -> Option<Detail> {
             }
         }
         if let Selection::Tag(tag) = &st.selection {
-            if !p.tags.iter().any(|x| tag_eq(x, tag)) {
+            if defaults && !p.tags.iter().any(|x| tag_eq(x, tag)) {
                 let (text, fill) = crate::views::tags::colors(&st.store, tag, bg);
                 widgets::pill_filled(ui, &format!("#{tag}"), text, fill).on_hover_text("Added from the current tag view");
             }
