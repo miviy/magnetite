@@ -648,15 +648,19 @@ impl AppState {
         }
     }
 
+    /// Does the current selection show its completed tasks (Settings > Tasks
+    /// > Show completed tasks)? The Completed list always does.
+    pub fn shows_completed(&self) -> bool {
+        self.settings.show_completed || self.selection == Selection::Smart(Smart::Completed)
+    }
+
     /// Tasks for the current selection, filtered and sorted.
     ///
     /// * `include_done`: include completed tasks regardless of the
     ///   "show completed" setting (Board/Matrix/Calendar decide themselves).
     pub fn query_tasks(&self, include_done: bool) -> Vec<&Task> {
         let needle = self.filter.trim().to_lowercase();
-        let show_done = include_done
-            || self.settings.show_completed
-            || self.selection == Selection::Smart(Smart::Completed);
+        let show_done = include_done || self.shows_completed();
         let mut v: Vec<&Task> = self
             .store
             .tasks

@@ -474,10 +474,6 @@ impl Gathered {
     }
 }
 
-fn show_done(st: &AppState) -> bool {
-    st.settings.show_completed || st.selection == Selection::Smart(Smart::Completed)
-}
-
 /// Does the Calendar section show this task? Every dated task when task due
 /// dates are on (Tasks itself must be on too).
 fn planner_shows_tasks(st: &AppState) -> bool {
@@ -488,7 +484,7 @@ fn gather(st: &AppState, start: NaiveDate, days: usize, scope: Scope) -> Gathere
     let days = days.min(MONTH_DAYS);
     let planner = scope == Scope::Planner;
     let needle = if planner { String::new() } else { st.filter.trim().to_lowercase() };
-    let show_done = if planner { true } else { show_done(st) };
+    let show_done = if planner { true } else { st.shows_completed() };
     let tasks_on = !planner || planner_shows_tasks(st);
     let in_scope = |t: &Task| planner || st.in_selection(t);
     let end = add_days(start, days as i64);
@@ -1803,7 +1799,7 @@ fn unscheduled_tray(ui: &mut egui::Ui, st: &mut AppState, count: usize, scope: S
         }
         // Collected only while open.
         let needle = st.filter.trim().to_lowercase();
-        let show_done = show_done(st);
+        let show_done = st.shows_completed();
         let mut items: Vec<(bool, u8, i64, usize, Id)> = st
             .store
             .tasks

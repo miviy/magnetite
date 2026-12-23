@@ -1244,6 +1244,7 @@ mod ui_tests {
     #[test]
     fn click_selects_and_checkbox_toggles() {
         let (mut h, [do_first, schedule, ..]) = setup();
+        h.st.settings.show_completed = false;
         let r = h.rect(row_id(do_first));
         h.click(r.center(), PointerButton::Primary);
         assert_eq!(h.st.selected_task, Some(do_first));

@@ -1245,7 +1245,7 @@ impl MagnetiteApp {
         ui.add_space(if compact { 4.0 } else { 12.0 });
         ui.horizontal(|ui| {
             let title = st.selection_title();
-            let room = width - if compact { 192.0 } else { 290.0 };
+            let room = width - if compact { 162.0 } else { 260.0 };
             let font = egui::FontId::proportional(20.0);
             let title_text = fit_text(ui, &title, room.max(42.0), font.clone());
             ui.add(egui::Label::new(RichText::new(title_text).font(font)).truncate()).on_hover_text(title);
@@ -1255,11 +1255,6 @@ impl MagnetiteApp {
             }
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 ui.spacing_mut().item_spacing.x = 3.0;
-                let tip = if st.settings.show_completed { "Hide completed tasks" } else { "Show completed tasks" };
-                if icons::button(ui, Icon::Check, st.settings.show_completed, tip).clicked() {
-                    st.settings.show_completed = !st.settings.show_completed;
-                    st.settings_dirty = true;
-                }
                 let sort_tip = format!("Sort tasks by {}", st.settings.sort.label().to_lowercase());
                 let sort = icons::button(ui, Icon::Sort, st.settings.sort != SortBy::Manual, &sort_tip);
                 egui::Popup::menu(&sort).show(|ui| {
@@ -2240,8 +2235,10 @@ mod layout_tests {
         click(&mut app, 560.0, "Clear filter");
         assert!(app.st.filter.is_empty());
         app.st.store.set_status(task, model::Status::Done);
+        // Hidden in Settings: the link brings them back, with their group open.
+        app.st.settings.show_completed = false;
         click(&mut app, 560.0, "Show 1 completed");
-        assert!(app.st.settings.show_completed);
+        assert!(app.st.settings.show_completed && app.st.settings.completed_open);
         app.st.store.set_status(task, model::Status::Todo);
         click(&mut app, 560.0, "Notes");
         assert_eq!(app.st.section, Section::Notes);

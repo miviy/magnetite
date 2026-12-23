@@ -561,6 +561,16 @@ struct ListState {
     recent_done: Option<RecentDone>,
 }
 
+impl ListState {
+    /// The Completed group follows `settings.completed_open`.
+    fn sync_completed(&mut self, open: bool) {
+        self.collapsed.retain(|k| *k != GroupKey::Completed);
+        if !open {
+            self.collapsed.push(GroupKey::Completed);
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 struct Rename {
     id: Id,
@@ -627,6 +637,7 @@ pub fn show(ui: &mut egui::Ui, st: &mut AppState) {
 
     let grouping = grouping_for(&st.selection);
     let manual = st.settings.sort == SortBy::Manual;
+    ls.sync_completed(st.settings.completed_open);
     let ids = st.query(false);
     let mut rows = build_rows(&st.store, grouping, st.today, &ids, &ls.collapsed);
     drop(ids);
@@ -666,17 +677,13 @@ pub fn show(ui: &mut egui::Ui, st: &mut AppState) {
         time,
     };
 
-    // "Show N completed" / "Hide completed" link under the list.
-    let completed_view = st.selection == Selection::Smart(Smart::Completed);
-    let link = if completed_view {
+    // Completed tasks turned off in Settings: a "Show N completed" link under
+    // the list is the way back. Otherwise the Completed group is there.
+    let link = if st.shows_completed() {
         None
-    } else if !st.settings.show_completed {
+    } else {
         let n = hidden_completed_count(st);
         (n > 0).then(|| format!("Show {n} completed"))
-    } else if rows.iter().any(|r| matches!(r, Row::Header { key: GroupKey::Completed, .. })) {
-        Some("Hide completed".to_string())
-    } else {
-        None
     };
 
     let mut out = FrameOut::default();
@@ -744,12 +751,18 @@ fn completed_link(ui: &mut egui::Ui, st: &mut AppState, text: &str) {
         ui.add_space(TEXT_X - 8.0);
         let r = ui
             .add(egui::Button::new(RichText::new(text).small().color(muted)).frame(false))
-            .on_hover_text("Show or hide completed tasks (also the check button in the header)");
+            .on_hover_text("Keep completed tasks in your lists. Settings > Tasks hides them again.");
         if r.clicked() {
-            st.settings.show_completed = !st.settings.show_completed;
-            st.settings_dirty = true;
+            show_completed(st);
         }
     });
+}
+
+/// Turn completed tasks back on, with their group open.
+fn show_completed(st: &mut AppState) {
+    st.settings.show_completed = true;
+    st.settings.completed_open = true;
+    st.settings_dirty = true;
 }
 
 fn empty_state(ui: &mut egui::Ui, st: &mut AppState, link: Option<&str>) {
@@ -783,8 +796,7 @@ fn empty_state(ui: &mut egui::Ui, st: &mut AppState, link: Option<&str>) {
         if let Some(text) = link {
             ui.add_space(8.0);
             if ui.add(egui::Button::new(RichText::new(text).small().color(muted)).frame(false)).clicked() {
-                st.settings.show_completed = !st.settings.show_completed;
-                st.settings_dirty = true;
+                show_completed(st);
             }
         }
     });
@@ -1055,7 +1067,11 @@ fn draw_header(
     }
 
     if resp.clicked() {
-        if let Some(pos) = ls.collapsed.iter().position(|k| *k == key) {
+        if key == GroupKey::Completed {
+            // Remembered between runs, unlike the other groups.
+            st.settings.completed_open = collapsed;
+            st.settings_dirty = true;
+        } else if let Some(pos) = ls.collapsed.iter().position(|k| *k == key) {
             ls.collapsed.remove(pos);
         } else {
             if ls.collapsed.len() >= MAX_COLLAPSED {
@@ -1180,7 +1196,9 @@ fn draw_task(
 
     if check.clicked() {
         let now_done = toggle_done_with_toast(st, id);
-        if now_done && !st.settings.show_completed && st.selection != Selection::Smart(Smart::Completed) {
+        // It leaves the open tasks for a group that is hidden or collapsed.
+        let vanishes = !st.shows_completed() || v.grouping != Grouping::ByCompletion && !st.settings.completed_open;
+        if now_done && vanishes {
             ls.recent_done = Some(RecentDone { id, index: row_index, until: v.time + RECENT_DONE_SECS });
             ctx.request_repaint_after(Duration::from_secs_f64(RECENT_DONE_SECS));
         }
@@ -1975,6 +1993,10 @@ mod ui_tests {
             self.ctx.read_response(egui::Id::new(("tempo.list.task", id))).map(|r| r.rect)
         }
 
+        fn row_drawn(&self, id: Id) -> bool {
+            self.row_rect(id).is_some()
+        }
+
         fn move_to(&mut self, p: Pos2) {
             self.pointer = p;
             self.frame(vec![Event::PointerMoved(p)]);
@@ -2225,10 +2247,12 @@ mod ui_tests {
         // Checkbox completes without selecting.
         h.click(pos2(r.left() + CHECK_X, r.center().y));
         assert!(h.st.store.task(ids[2]).unwrap().is_done());
-        // The just-completed row lingers briefly, then disappears.
+        // The just-completed row lingers briefly, then disappears into the
+        // closed Completed group.
+        assert!(h.row_drawn(ids[2]));
         h.frame_dt(2.0, Vec::new());
         h.idle(1);
-        assert!(h.row_rect(ids[2]).is_none_or(|rr| !h.ctx.content_rect().intersects(rr)) || h.st.settings.show_completed);
+        assert!(!h.row_drawn(ids[2]));
 
         // Star toggles important.
         let r = h.row_rect(ids[5]).unwrap();
@@ -2248,6 +2272,58 @@ mod ui_tests {
         h.idle(2);
         let ls: ListState = h.ctx.data(|d| d.get_temp(egui::Id::new(STATE_ID))).unwrap_or_default();
         assert_eq!(ls.rename.map(|r| r.id), Some(ids[5]));
+    }
+
+    #[test]
+    fn completed_group_starts_closed_and_hiding_is_a_setting() {
+        let mut h = Harness::new();
+        let (inbox, _, ids) = populate(&mut h.st, 0);
+        h.st.selection = Selection::List(inbox);
+        h.idle(3);
+        let texts = |h: &mut Harness| -> Vec<String> {
+            let output = h.frame_dt(0.1, vec![]);
+            output.shapes.iter().filter_map(|s| match &s.shape {
+                egui::Shape::Text(t) => Some(t.galley.text().to_owned()),
+                _ => None,
+            }).collect()
+        };
+        let has = |v: &[String], s: &str| v.iter().any(|t| t == s);
+
+        // Closed by default, with no second button under it.
+        let shown = texts(&mut h);
+        assert!(has(&shown, "Completed") && !has(&shown, "Hide completed"), "{shown:?}");
+        assert!(!h.row_drawn(ids[3]));
+
+        // Opening it is saved.
+        h.st.settings_dirty = false;
+        let header = h.ctx.read_response(egui::Id::new(("tempo.list.header", GroupKey::Completed))).expect("no header").rect;
+        h.click(header.center());
+        h.idle(1);
+        assert!(h.row_drawn(ids[3]) && h.st.settings.completed_open && h.st.settings_dirty);
+        h.click(header.center());
+        h.idle(1);
+        assert!(!h.row_drawn(ids[3]) && !h.st.settings.completed_open);
+
+        // Hidden in Settings: no group, only the way back.
+        h.st.settings.show_completed = false;
+        h.idle(1);
+        let hidden = texts(&mut h);
+        assert!(!has(&hidden, "Completed") && has(&hidden, "Show 1 completed"), "{hidden:?}");
+        // The Completed list shows them all the same.
+        h.st.selection = Selection::Smart(Smart::Completed);
+        h.idle(2);
+        assert!(h.row_drawn(ids[3]));
+        assert!(!has(&texts(&mut h), "Show 1 completed"));
+    }
+
+    #[test]
+    fn hidden_completed_tasks_stay_hidden_after_updating() {
+        let h = Harness::new();
+        // As saved by a version without the Completed group setting.
+        std::fs::write(h.st.storage.settings_path(), r#"{"show_completed":false}"#).unwrap();
+        let reopened = AppState::new(Storage::new(h.dir.clone()));
+        assert!(!reopened.settings.show_completed && !reopened.settings.completed_open);
+        assert!(!reopened.shows_completed());
     }
 
     #[test]

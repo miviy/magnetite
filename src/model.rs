@@ -919,6 +919,8 @@ pub struct Settings {
     pub startup_list: Smart,
     pub compact_task_rows: bool,
     pub show_task_tags: bool,
+    /// Lists keep their completed tasks, in a group at the bottom. Off hides
+    /// them in lists, the matrix and the task calendar (`AppState::shows_completed`).
     pub show_completed: bool,
     pub week_starts_monday: bool,
     /// A task with no explicit urgency counts as urgent when due within N days.
@@ -1108,6 +1110,9 @@ pub struct Settings {
     pub plan_span: String,
     /// The Plan view lists the tasks still to plan beside the days.
     pub plan_tray: bool,
+
+    /// The Completed group in task lists is open rather than closed.
+    pub completed_open: bool,
 }
 
 impl Settings {
@@ -1189,7 +1194,7 @@ impl Default for Settings {
             startup_list: Smart::Today,
             compact_task_rows: false,
             show_task_tags: true,
-            show_completed: false,
+            show_completed: true,
             week_starts_monday: true,
             auto_urgent_days: 2,
             auto_archive_days: 30,
@@ -1276,6 +1281,7 @@ impl Default for Settings {
             task_view: ViewMode::List.id().to_owned(),
             plan_span: crate::plan::Span::Day.id().to_owned(),
             plan_tray: true,
+            completed_open: false,
         }
     }
 }
