@@ -174,7 +174,7 @@ fn an_updater_does_nothing_until_asked() {
     assert_eq!(u.state(), &State::Idle);
     assert!(!u.busy());
     // Nothing to install before a check found something.
-    u.install();
+    u.install(None);
     assert!(!u.busy());
     u.check(true);
     assert!(u.busy());
@@ -195,7 +195,7 @@ fn finish(updater: &mut Updater, outcome: Outcome) -> Option<Event> {
 #[test]
 fn a_daily_check_that_fails_keeps_what_was_found() {
     let release = Release { version: Version::parse("9.0.0").unwrap(), size: 1 };
-    let mut u = Updater { state: State::Available(release), ..Updater::default() };
+    let mut u = Updater::with_release("9.0.0");
     u.check(true);
     u.wanted = None; // as if started
     u.quiet = true;
@@ -223,8 +223,9 @@ fn checking_by_hand_during_the_daily_check_answers_out_loud() {
 
     // It is running: its answer shows, even "up to date".
     let (_tx, rx) = mpsc::channel();
-    let job = Some(Job { rx, got: Arc::default(), stop: Stop::default() });
-    let mut u = Updater { quiet: true, job, ..Updater::default() };
+    let mut u = Updater::default();
+    u.quiet = true;
+    u.job = Some(Job { rx, got: Arc::default(), stop: Stop::default() });
     u.check(false);
     assert_eq!(u.state(), &State::Checking);
     assert_eq!(u.wanted, None, "no second check");
@@ -237,4 +238,56 @@ fn checking_by_hand_during_the_daily_check_answers_out_loud() {
     u.wanted = None;
     assert_eq!(finish(&mut u, Outcome::Checked(Ok(Some(release)))), None);
     assert_eq!(u.state(), &State::Available(release));
+}
+
+/// An updater whose helper waits for everything to be saved before a backup.
+fn about_to_back_up() -> (Updater, mpsc::Sender<Outcome>, Receiver<bool>, Arc<Progress>) {
+    let version = Version::parse("9.0.0").unwrap();
+    let ((tx, rx), (answer, answered)) = (mpsc::channel(), mpsc::channel());
+    let mut u = Updater::with_release("9.0.0");
+    u.offer = Some(Release { version, size: 1 });
+    let stop = Stop::default();
+    let copy = stop.copy.clone();
+    u.job = Some(Job { rx, got: Arc::default(), stop });
+    tx.send(Outcome::Save(version, answer)).unwrap();
+    assert_eq!(u.tick(&egui::Context::default()).0, Some(Event::Save));
+    assert_eq!(u.state(), &State::BackingUp(version));
+    (u, tx, answered, copy)
+}
+
+#[test]
+fn a_backup_waits_until_everything_is_saved() {
+    let ctx = egui::Context::default();
+    let (mut u, tx, answered, copy) = about_to_back_up();
+    assert!(answered.try_recv().is_err(), "not before the window has saved");
+    u.saved(true);
+    assert_eq!(answered.try_recv(), Ok(true));
+    // Cancelled during the backup: the update is still there to install.
+    u.cancel();
+    assert!(copy.stopping());
+    tx.send(Outcome::Installed(Err("Cancelled.".into()))).unwrap();
+    assert_eq!(u.tick(&ctx).0, None);
+    assert!(matches!(u.state(), State::Available(_)) && !u.busy());
+
+    // What couldn't be saved isn't backed up.
+    let (mut u, tx, answered, _) = about_to_back_up();
+    u.saved(false);
+    assert_eq!(answered.try_recv(), Ok(false));
+    tx.send(Outcome::Installed(Err("not saved".into()))).unwrap();
+    assert_eq!(u.tick(&ctx).0, None);
+    assert_eq!(u.state(), &State::Failed("not saved".into()));
+}
+
+#[test]
+fn closing_during_a_backup_stops_it_and_waits_for_it_to_clean_up() {
+    let (u, tx, answered, copy) = about_to_back_up();
+    let helper = std::thread::spawn(move || {
+        // The window is closing instead of answering.
+        assert!(answered.recv().is_err());
+        std::thread::sleep(Duration::from_millis(50));
+        tx.send(Outcome::Installed(Err("Cancelled.".into())))
+    });
+    drop(u);
+    assert!(copy.stopping());
+    helper.join().unwrap().expect("the updater waited");
 }

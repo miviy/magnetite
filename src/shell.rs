@@ -494,7 +494,7 @@ impl Shell {
             return Err(format!("Magnetite is still removing the old copy in {}. Try again once it's done.", shown(&cleanup.old)));
         }
         if let Action::Bring(Source::Folder(from), _) = &request.action {
-            if from != &running.folder {
+            if from != &running.folder && !crate::updates::backup::is_data(from) {
                 return Err("That isn't the folder Magnetite has open.".into());
             }
         }
@@ -733,6 +733,9 @@ impl Shell {
                     ),
                     (Some((source, Mode::Move)), _) => {
                         running.app.toast(true, format!("Moved everything from {} to {}.", shown(source.path()), shown(&to)));
+                    }
+                    (Some((Source::Folder(data), Mode::Copy)), _) if crate::updates::backup::is_data(&data) => {
+                        running.app.toast(true, format!("Restored. Magnetite now uses {}.", shown(&to)));
                     }
                     (Some((source, Mode::Copy)), _) => running.app.toast(
                         true,

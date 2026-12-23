@@ -39,6 +39,7 @@ mod notes;
 mod pages;
 mod shortcuts;
 mod updates;
+pub use updates::ask as ask_about_backups;
 #[cfg(test)]
 mod tests_window;
 
@@ -197,7 +198,10 @@ pub fn show(ctx: &egui::Context, st: &mut AppState) {
                     SettingsTab::Mcp => mcp::page(ui, &mut s.mcp, &defaults.mcp, &pal, &st.storage.root),
                     SettingsTab::Advanced => data_section(ui, st, &mut s, &defaults, &mut pending),
                     SettingsTab::Archive => archive_ui::page(ui, st),
-                    SettingsTab::Updates => pending.update = updates::page(ui, &mut s, &defaults, &st.updater, &pal),
+                    SettingsTab::Updates => {
+                        let data = updates::Data { folder: &st.storage.root, locked: st.folder_chosen.locked_reason() };
+                        pending.update = updates::page(ui, &mut s, &defaults, &st.updater, &mut st.backups, data, &pal);
+                    }
                 }
                 if pages::has_restore(tab) && controls::restore_footer(ui, tab, pages::differs(tab, &s, &defaults)) {
                     pages::reset(tab, &mut s, &defaults);
@@ -224,6 +228,9 @@ pub fn show(ctx: &egui::Context, st: &mut AppState) {
         ctx.request_repaint();
     }
     if previous_tab != Some(tab) {
+        if tab == SettingsTab::Updates {
+            st.backups.refresh();
+        }
         ctx.data_mut(|d| {
             if previous_tab == Some(SettingsTab::Archive) {
                 d.remove::<archive_ui::View>(temp_id(ARCHIVE_ID));
@@ -704,7 +711,23 @@ fn run_pending(ctx: &egui::Context, st: &mut AppState, p: Pending) {
     if p.open_archive { open_tab(st, SettingsTab::Archive); }
     match p.update {
         Some(updates::Request::Check) => st.updater.check(false),
-        Some(updates::Request::Install) => st.updater.install(),
+        // One question before each update, unless backups are off.
+        Some(updates::Request::Install) => match st.updater.state() {
+            crate::updates::State::Available(r) if st.settings.backup_before_update => st.backups.ask = Some(crate::updates::backup::Ask::Install(*r)),
+            _ => st.updater.install(None),
+        },
+        Some(updates::Request::GoBack(saved)) => st.backups.ask = Some(crate::updates::backup::Ask::GoBack(saved)),
+        Some(updates::Request::Restore(saved)) => {
+            if let Err(e) = st.backups.ask_restore(saved, &st.storage.root) { st.toast_err(e); }
+        }
+        Some(updates::Request::ShowBackup(folder)) => {
+            if let Err(e) = crate::reminders::open_in_file_manager(&folder) { st.toast_err(format!("Could not open the folder: {e}")); }
+        }
+        Some(updates::Request::ChooseBackupFolder) => {
+            if st.backups.pick.is_none() {
+                st.backups.pick = Some(crate::feeds::start_pick(ctx.clone(), crate::feeds::PickKind::Folder));
+            }
+        }
         Some(updates::Request::Cancel) => st.updater.cancel(),
         // Closing saves everything first; the new version opens after it.
         Some(updates::Request::Restart) => ctx.send_viewport_cmd(egui::ViewportCommand::Close),

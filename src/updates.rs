@@ -24,22 +24,30 @@
 //!   answer `--version` with the signed version, and one rename then puts
 //!   it in place (an atomic swap on macOS). If any step fails, the app on
 //!   disk stays as it was (`install`).
+//!
+//! Just before that rename a backup is made, when the user wants one
+//! (`backup`): the Magnetite folder and the version being replaced. Going
+//! back to that version is the same swap with the kept copy.
 
 use std::fmt;
 use std::io::{Read, Write};
+use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::mpsc::{self, Receiver};
+use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use eframe::egui;
 use minisign_verify::{PublicKey, Signature};
 
+use crate::folder::transfer::{Failure, Progress};
+
 mod schedule;
 pub use schedule::{check_due, Frequency};
 
 mod install;
+pub mod backup;
 
 pub use install::{finish as finish_update, just_updated};
 
@@ -171,8 +179,12 @@ pub enum State {
     UpToDate,
     Available(Release),
     Downloading(Release),
+    /// Making the backup before this version goes in.
+    BackingUp(Version),
+    /// Putting back the version kept in a backup.
+    GoingBack(Version),
     /// Installed; Magnetite restarts into it once everything is saved.
-    Installed(Release),
+    Installed(Version),
     Failed(String),
 }
 
@@ -181,8 +193,11 @@ pub enum State {
 pub enum Event {
     /// A daily check found a new version.
     Found(Release),
-    /// A new version is in place: save and restart.
-    Installed(Release),
+    /// The backup is about to be made: save everything, then say whether it
+    /// was saved (`Updater::saved`).
+    Save,
+    /// Another version is in place: save and restart.
+    Installed(Version),
 }
 
 /// Runs checks and installs on a helper thread, one at a time.
@@ -192,14 +207,20 @@ pub struct Updater {
     job: Option<Job>,
     /// Asked for since the last `tick`.
     wanted: Option<Want>,
+    /// The helper waits to hear that everything is saved.
+    saving: Option<Sender<bool>>,
+    /// The release being installed: offered again if that is cancelled.
+    offer: Option<Release>,
     /// What the current check is for.
     quiet: bool,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 enum Want {
     Check { quiet: bool },
-    Install,
+    Install { release: Release, backup: Option<backup::Plan> },
+    /// The program kept in a backup, and its version.
+    GoBack { app: PathBuf, version: Version, backup: Option<backup::Plan> },
 }
 
 struct Job {
@@ -211,14 +232,20 @@ struct Job {
 
 enum Outcome {
     Checked(Result<Option<Release>, String>),
-    Installed(Result<Release, String>),
+    /// The backup before this version waits for everything to be saved. The
+    /// job goes on after the answer.
+    Save(Version, Sender<bool>),
+    Installed(Result<Version, String>),
 }
 
-/// Lets the window stop a download: the running `curl` is killed.
+/// Lets the window stop a download or a backup: the running `curl` is
+/// killed, and the copy stops at the next file.
 #[derive(Clone, Default)]
 struct Stop {
     asked: Arc<AtomicBool>,
     child: Arc<Mutex<Option<Child>>>,
+    /// The backup under way.
+    copy: Arc<Progress>,
 }
 
 impl Stop {
@@ -229,6 +256,7 @@ impl Stop {
                 let _ = child.kill();
             }
         }
+        self.copy.stop();
     }
 
     fn asked(&self) -> bool {
@@ -249,6 +277,28 @@ impl Updater {
         }
     }
 
+    /// Files and bytes backed up so far, and in all, during a backup.
+    pub fn backup_progress(&self) -> Option<(u64, u64, u64, u64)> {
+        match (&self.state, &self.job) {
+            (State::BackingUp(_), Some(job)) => Some(job.stop.copy.counts()),
+            _ => None,
+        }
+    }
+
+    /// As after a check that found `version`.
+    #[cfg(test)]
+    pub fn with_release(version: &str) -> Self {
+        let mut updater = Self::default();
+        updater.state = State::Available(Release { version: Version::parse(version).unwrap(), size: 1 });
+        updater
+    }
+
+    /// Whether what was asked for starts with a backup.
+    #[cfg(test)]
+    pub fn backs_up(&self) -> bool {
+        matches!(&self.wanted, Some(Want::Install { backup: Some(_), .. } | Want::GoBack { backup: Some(_), .. }))
+    }
+
     pub fn busy(&self) -> bool {
         self.job.is_some() || self.wanted.is_some()
     }
@@ -257,7 +307,7 @@ impl Updater {
     /// only speaks up when there is something new. Asked while the daily
     /// check runs, that check answers out loud instead of starting another.
     pub fn check(&mut self, quiet: bool) {
-        if matches!(self.state, State::Downloading(_) | State::Installed(_)) {
+        if matches!(self.state, State::Downloading(_) | State::BackingUp(_) | State::GoingBack(_) | State::Installed(_)) {
             return;
         }
         if !self.busy() {
@@ -275,17 +325,36 @@ impl Updater {
         }
     }
 
-    /// Download and install the release found by the last check.
-    pub fn install(&mut self) {
-        if let State::Available(r) = self.state {
+    /// Download and install the release found by the last check, with a
+    /// backup first if there is a plan for one.
+    pub fn install(&mut self, backup: Option<backup::Plan>) {
+        if let State::Available(release) = self.state {
             if !self.busy() {
-                self.wanted = Some(Want::Install);
-                self.state = State::Downloading(r);
+                self.wanted = Some(Want::Install { release, backup });
+                self.state = State::Downloading(release);
             }
         }
     }
 
-    /// Stop a download. A file already being put in place finishes.
+    /// Put the version kept in `saved` in place of this one.
+    pub fn go_back(&mut self, saved: &backup::Saved, backup: Option<backup::Plan>) {
+        if self.busy() || matches!(self.state, State::Installed(_)) {
+            return;
+        }
+        if let Some(app) = saved.app.clone() {
+            self.wanted = Some(Want::GoBack { app, version: saved.version, backup });
+            self.state = State::GoingBack(saved.version);
+        }
+    }
+
+    /// The answer to `Event::Save`.
+    pub fn saved(&mut self, saved: bool) {
+        if let Some(waiting) = self.saving.take() {
+            let _ = waiting.send(saved);
+        }
+    }
+
+    /// Stop a download or a backup. A file already being put in place finishes.
     pub fn cancel(&mut self) {
         if let Some(job) = &self.job {
             job.stop.stop();
@@ -305,11 +374,17 @@ impl Updater {
             Err(mpsc::TryRecvError::Disconnected) => Some(Outcome::Checked(Err("The update stopped unexpectedly.".into()))),
         };
         let Some(outcome) = outcome else {
-            let poll = matches!(self.state, State::Downloading(_)).then_some(Duration::from_millis(200));
+            let poll = matches!(self.state, State::Downloading(_) | State::BackingUp(_)).then_some(Duration::from_millis(200));
             return (None, poll);
         };
+        if let Outcome::Save(version, answer) = outcome {
+            self.state = State::BackingUp(version);
+            self.saving = Some(answer);
+            return (Some(Event::Save), Some(Duration::from_millis(200)));
+        }
         let stopped = job.stop.asked();
         self.job = None;
+        self.saving = None;
         let quiet = std::mem::take(&mut self.quiet);
         match outcome {
             Outcome::Checked(Ok(Some(release))) => {
@@ -322,24 +397,20 @@ impl Updater {
             Outcome::Checked(Err(_)) if quiet => {}
             Outcome::Checked(Err(e)) => self.state = State::Failed(e),
             // The restart itself was recorded with the swap (`install`).
-            Outcome::Installed(Ok(release)) => {
-                self.state = State::Installed(release);
-                return (Some(Event::Installed(release)), None);
+            Outcome::Installed(Ok(version)) => {
+                self.state = State::Installed(version);
+                return (Some(Event::Installed(version)), None);
             }
-            Outcome::Installed(Err(_)) if stopped => {
-                self.state = match self.state {
-                    State::Downloading(r) => State::Available(r),
-                    _ => State::Idle,
-                }
-            }
+            Outcome::Installed(Err(_)) if stopped => self.state = self.offer.take().map_or(State::Idle, State::Available),
             Outcome::Installed(Err(e)) => self.state = State::Failed(e),
+            Outcome::Save(..) => {}
         }
         (None, None)
     }
 
     fn start(&mut self, ctx: &egui::Context, want: Want) {
         let (Some(asset), Some(key)) = (asset(), release_key()) else {
-            if want != (Want::Check { quiet: true }) {
+            if !matches!(want, Want::Check { quiet: true }) {
                 self.state = State::Failed(unavailable().unwrap_or_default().to_owned());
             }
             return;
@@ -348,17 +419,41 @@ impl Updater {
         let got = Arc::new(AtomicU64::new(0));
         let stop = Stop::default();
         let (job_got, job_stop, ctx) = (got.clone(), stop.clone(), ctx.clone());
-        let release = match self.state {
-            State::Downloading(r) => Some(r),
+        self.offer = match want {
+            Want::Install { release, .. } => Some(release),
             _ => None,
         };
         self.quiet = matches!(want, Want::Check { quiet: true });
         let spawned = std::thread::Builder::new().name("magnetite-update".into()).spawn(move || {
             let source = Source { releases: RELEASES, asset, key };
-            let outcome = match (want, release) {
-                (Want::Install, Some(release)) => Outcome::Installed(source.install(release, &job_got, &job_stop)),
-                (Want::Install, None) => Outcome::Installed(Err("Check for updates first.".into())),
-                (Want::Check { .. }, _) => Outcome::Checked(source.check(Version::current())),
+            // Ask the window to save, wait for its answer, then back up.
+            let back_up = |plan: Option<backup::Plan>, target: &install::Target, version| {
+                let Some(plan) = plan else { return Ok(()) };
+                target.is_version(Version::current())?;
+                let (answer, saved) = mpsc::channel();
+                let _ = tx.send(Outcome::Save(version, answer));
+                ctx.request_repaint();
+                match saved.recv() {
+                    Ok(true) => {}
+                    Ok(false) => return Err("Some changes couldn't be saved, so no backup was made and nothing was installed. Try again once they're saved.".into()),
+                    Err(_) => return Err("Magnetite closed before the backup was made. Nothing was changed.".into()),
+                }
+                match backup::make(&plan, target.path(), &job_stop.copy) {
+                    Ok(_) => Ok(()),
+                    Err(Failure::Stopped) => Err("Cancelled.".to_owned()),
+                    Err(Failure::Failed(why)) => Err(format!("The backup couldn't be made, so nothing was installed. {why}")),
+                }
+            };
+            let outcome = match want {
+                Want::Install { release, backup } => {
+                    let ready = |target: &install::Target| back_up(backup, target, release.version);
+                    Outcome::Installed(source.install(release, &job_got, &job_stop, ready).map(|r| r.version))
+                }
+                Want::GoBack { app, version, backup } => Outcome::Installed(install::Target::current().and_then(|target| {
+                    target.put_back(&app, version, || back_up(backup, &target, version), || job_stop.asked())?;
+                    Ok(version)
+                })),
+                Want::Check { .. } => Outcome::Checked(source.check(Version::current())),
             };
             let _ = tx.send(outcome);
             ctx.request_repaint();
@@ -366,6 +461,19 @@ impl Updater {
         match spawned {
             Ok(_) => self.job = Some(Job { rx, got, stop }),
             Err(e) => self.state = State::Failed(format!("Could not start the update: {e}")),
+        }
+    }
+}
+
+/// Closing during a backup stops it and gives it a moment to delete the
+/// unfinished copy (a later backup sweeps up what is left).
+impl Drop for Updater {
+    fn drop(&mut self) {
+        let Some(job) = &self.job else { return };
+        job.stop.stop();
+        if matches!(self.state, State::BackingUp(_)) {
+            self.saving = None;
+            let _ = job.rx.recv_timeout(Duration::from_secs(3));
         }
     }
 }
@@ -403,8 +511,15 @@ impl Source {
         Ok((release.version > current).then_some(release))
     }
 
-    /// Download `release`, check it and put it in place of this copy.
-    fn install(&self, release: Release, got: &AtomicU64, stop: &Stop) -> Result<Release, String> {
+    /// Download `release`, check it and put it in place of this copy. `ready`
+    /// runs just before that, with nothing changed yet.
+    fn install(
+        &self,
+        release: Release,
+        got: &AtomicU64,
+        stop: &Stop,
+        ready: impl FnOnce(&install::Target) -> Result<(), String>,
+    ) -> Result<Release, String> {
         if release.version <= Version::current() {
             return Err("That version is already installed.".into());
         }
@@ -457,7 +572,7 @@ impl Source {
         file.sync_all().map_err(|e| format!("Could not save the update: {e}"))?;
         drop(file);
         // Cancel still counts until the first rename.
-        target.put_in_place(stage, release.version, || stop.asked())?;
+        target.put_in_place(stage, release.version, || ready(&target), || stop.asked())?;
         Ok(release)
     }
 }

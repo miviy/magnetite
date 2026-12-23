@@ -208,6 +208,14 @@ pub struct Copied {
     pub unconfirmed: bool,
 }
 
+impl Copied {
+    /// How much of what was in the folder isn't in the copy: links that lead
+    /// out of it (copied as links, not what they lead to) and special files.
+    pub fn left_out(&self) -> usize {
+        self.skipped.len() + self.originals.iter().filter(|o| o.leads.as_ref().is_some_and(|l| l.is_absolute())).count()
+    }
+}
+
 /// Names in a Magnetite folder that belong to the running window or to
 /// unfinished work, never copied: its lock, the assistants' endpoint, a
 /// move's or a copy's marks, unfinished saves and copies.
@@ -443,10 +451,16 @@ struct Entry {
 
 /// Add `from` and everything inside it, without following links.
 fn list(from: &Path, to: &Path, out: &mut Vec<Entry>, skipped: &mut Vec<PathBuf>, progress: &Progress) -> io::Result<()> {
+    #[cfg(target_os = "macos")]
+    let foreign = !keeps_attributes(from);
     let mut stack = vec![(from.to_path_buf(), to.to_path_buf())];
     while let Some((from, to)) = stack.pop() {
         if progress.stopping() {
             return Ok(());
+        }
+        #[cfg(target_os = "macos")]
+        if foreign && holds_attributes(&from) {
+            continue;
         }
         let meta = fs::symlink_metadata(&from)?;
         let kind = meta.file_type();
@@ -472,6 +486,39 @@ fn list(from: &Path, to: &Path, out: &mut Vec<Entry>, skipped: &mut Vec<PathBuf>
         }
     }
     Ok(())
+}
+
+/// Whether the drive `path` is on keeps a file's attributes with the file.
+/// On others (exFAT, say) macOS puts them in a hidden `._name` beside it.
+#[cfg(target_os = "macos")]
+fn keeps_attributes(path: &Path) -> bool {
+    use std::os::unix::ffi::OsStrExt;
+    let Ok(path) = std::ffi::CString::new(path.as_os_str().as_bytes()) else { return true };
+    // SAFETY: a NUL-terminated path and a zeroed struct statfs fills in,
+    // whose name of the file system is NUL-terminated.
+    let name = unsafe {
+        let mut stat: libc::statfs = std::mem::zeroed();
+        if libc::statfs(path.as_ptr(), &mut stat) != 0 {
+            return true;
+        }
+        std::ffi::CStr::from_ptr(stat.f_fstypename.as_ptr()).to_bytes().to_vec()
+    };
+    matches!(name.as_slice(), b"apfs" | b"hfs")
+}
+
+/// Whether `path` is such a `._name`: copying the file it belongs to brings
+/// the attributes along, so it isn't copied as a file of its own.
+#[cfg(target_os = "macos")]
+fn holds_attributes(path: &Path) -> bool {
+    use std::io::Read;
+    use std::os::unix::ffi::OsStrExt;
+    let Some(owner) = path.file_name().and_then(|n| n.as_bytes().strip_prefix(b"._")) else { return false };
+    let mut magic = [0; 4];
+    !owner.is_empty()
+        && fs::symlink_metadata(path).is_ok_and(|m| m.is_file())
+        && fs::symlink_metadata(path.with_file_name(std::ffi::OsStr::from_bytes(owner))).is_ok()
+        && File::open(path).and_then(|mut f| f.read_exact(&mut magic)).is_ok()
+        && magic == [0, 5, 0x16, 7]
 }
 
 /// Where the items copied come from, and go: for links between them.
@@ -945,6 +992,61 @@ pub fn make_new(to: &Path) -> Result<Made, Failure> {
             })
         }
     }
+}
+
+/// Copy the file or folder at `from` to `to` (nothing there yet, in a folder
+/// that is), read back and compared like everything `copy` copies. A folder
+/// comes with everything in it, links kept as links.
+pub fn copy_item(from: &Path, to: &Path) -> Result<(), Failure> {
+    let failed = |e: io::Error| Failure::Failed(format!("Couldn't copy {}: {e}", from.display()));
+    let (Some(folder), Some(name)) = (to.parent(), to.file_name()) else {
+        return Err(Failure::Failed(format!("{} isn't a full path.", to.display())));
+    };
+    let progress = Progress::default();
+    let (mut entries, mut skipped) = (Vec::new(), Vec::new());
+    list(from, Path::new(name), &mut entries, &mut skipped, &progress).map_err(failed)?;
+    if !skipped.is_empty() || matches!(entries.first(), None | Some(Entry { what: What::Link { .. }, .. })) {
+        return Err(failed(io::Error::other("it isn't a plain file or folder")));
+    }
+    let real = fs::canonicalize(from).map_err(failed)?;
+    let places = Places::new(from, &real, &[(from.to_path_buf(), PathBuf::from(name))]);
+    for entry in &entries {
+        copy_entry(entry, folder, &places, &progress)?;
+    }
+    if fs::symlink_metadata(to).map_err(failed)?.is_dir() {
+        sync_tree(to).map_err(failed)?;
+    }
+    Ok(())
+}
+
+/// Make the folder `to` (nothing there yet) in one step: `fill` writes what
+/// goes in it into a hidden folder beside it, which then takes its name. If
+/// anything fails, nothing is left. `kind` names the hidden folder, so one a
+/// crash left is swept by a later call with the same `kind`.
+pub fn make_whole(to: &Path, kind: &str, fill: impl FnOnce(&Path) -> Result<(), Failure>) -> Result<(), Failure> {
+    let failed = |e: io::Error| Failure::Failed(format!("Couldn't make {}: {e}", to.display()));
+    let Some(parent) = to.parent().filter(|p| !p.as_os_str().is_empty()) else {
+        return Err(Failure::Failed(format!("{} isn't a full path.", to.display())));
+    };
+    sweep_stale_copies(parent, kind);
+    let staging = staging_folder(parent, kind).map_err(failed)?;
+    let result = (|| {
+        let marked = mark_staging(&staging, kind).map_err(failed)?;
+        fill(&staging)?;
+        sync_tree(&staging).map_err(failed)?;
+        // Let go of before the rename (see `make_new`).
+        drop(marked);
+        storage::rename_no_replace(&staging, to).map_err(failed)
+    })();
+    if let Err(failure) = result {
+        if fs::remove_dir_all(&staging).is_err() && staging.exists() {
+            return Err(Failure::Failed(format!("{} A partial copy was left at {}; you can delete it.", failure.message(), staging.display())));
+        }
+        return Err(failure);
+    }
+    let _ = fs::remove_file(to.join(STAGING_MARK));
+    let _ = storage::sync_dir(parent);
+    Ok(())
 }
 
 /// A new hidden folder beside the destination for the copy.

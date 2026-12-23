@@ -46,6 +46,7 @@ impl Window {
         let output = self.ctx.run_ui(raw, |ui| {
             capture_shortcut(ui.ctx(), &mut self.st);
             show(ui.ctx(), &mut self.st);
+            ask_about_backups(ui.ctx(), &mut self.st);
         });
         self.labels.clear();
         for painted in &output.shapes {
@@ -744,6 +745,43 @@ fn restore_defaults_asks_first_and_restores_only_its_page() {
     assert!(!s.compact_task_rows && s.task_details.due);
     assert_eq!(s.zoom, 1.25, "other pages keep their settings");
     assert!(window.st.settings_dirty);
+}
+
+#[test]
+fn an_update_asks_once_whether_to_back_up() {
+    use crate::updates::{State, Updater};
+    let mut window = Window::new("backup-ask", egui::vec2(1180.0, 760.0));
+    window.open_page(SettingsTab::Updates);
+    window.st.updater = Updater::with_release("9.0.0");
+    window.settle();
+    let question = "Back up before updating to 9.0.0?";
+    for (answer, backup) in [("Back up and install", true), ("Install without a backup", false)] {
+        window.click_label("Install and restart");
+        assert!(window.visible(question));
+        assert!(matches!(window.st.updater.state(), State::Available(_)), "nothing starts before the answer");
+        window.click_label("Cancel");
+        assert!(!window.visible(question) && !window.st.updater.busy());
+        // A quick tap: pressed and released in one frame, once Settings was
+        // the window clicked last.
+        window.click_label("Backups");
+        let at = window.position("Install and restart");
+        window.frame(vec![Event::PointerMoved(at)]);
+        let tap = |pressed| Event::PointerButton { pos: at, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE };
+        window.frame(vec![tap(true), tap(false)]);
+        window.settle();
+        window.click_label(answer);
+        assert!(!window.visible(question));
+        assert!(matches!(window.st.updater.state(), State::Downloading(_)));
+        assert_eq!(window.st.updater.backs_up(), backup);
+        window.st.updater = Updater::with_release("9.0.0");
+        window.settle();
+    }
+    // Turned off: no question and no backup.
+    window.click_switch("Back up before updating");
+    assert!(!window.st.settings.backup_before_update && window.st.settings_dirty);
+    window.scroll_back_to("Install and restart");
+    window.click_label("Install and restart");
+    assert!(!window.visible(question) && window.st.updater.busy() && !window.st.updater.backs_up());
 }
 
 #[test]

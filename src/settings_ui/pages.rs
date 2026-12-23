@@ -82,7 +82,7 @@ impl SettingsTab {
             Self::Mcp => "Let AI assistants such as Claude use your tasks, calendar and notes, and decide what they may do.",
             Self::Advanced => "Autosave, your Magnetite folder, exports and the archive.",
             Self::Archive => "Move items out of your workspace or restore them to their original locations.",
-            Self::Updates => "Check your version and manage automatic updates.",
+            Self::Updates => "Check your version, and manage updates and backups.",
         }
     }
 
@@ -237,6 +237,8 @@ pub(super) const INDEX: &[Entry] = &[
     e(T::Updates, "Automatic check", "How often", "updates daily weekly monthly launch startup schedule"),
     e(T::Updates, "Automatic check", "Day", "updates weekly weekday schedule"),
     e(T::Updates, "Automatic check", "Time", "updates hour schedule morning"),
+    e(T::Updates, "Backups", "Back up before updating", "backup copy safety roll back restore previous version"),
+    e(T::Updates, "Backups", "Backups folder", "backup location where drive restore roll back previous version"),
 ];
 
 /// The settings `query` finds (the label first, then the other words), best
@@ -410,6 +412,8 @@ pub(super) fn reset(tab: SettingsTab, s: &mut Settings, d: &Settings) {
             s.update_frequency.clone_from(&d.update_frequency);
             s.update_weekday = d.update_weekday;
             s.update_hour = d.update_hour;
+            s.backup_before_update = d.backup_before_update;
+            s.backup_folder.clone_from(&d.backup_folder);
         }
         SettingsTab::Shortcuts | SettingsTab::Mcp | SettingsTab::Advanced | SettingsTab::Archive => {}
     }
