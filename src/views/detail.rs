@@ -16,7 +16,7 @@ use eframe::egui::text::{LayoutJob, TextFormat};
 use eframe::egui::{self, vec2, Align2, Color32, FontId, Key, Margin, RichText, Sense, Stroke};
 
 use crate::icons::{self, Icon};
-use crate::model::{clean_tag, contains_ci, tag_eq, Id, Priority, RecurUnit, Recurrence, ReminderChoice, Status, Subtask, Task, TaskStore};
+use crate::model::{clean_tag, contains_ci, tag_eq, Id, Priority, RecurUnit, Recurrence, ReminderChoice, Status, Subtask, Task, TaskPlace, TaskStore};
 use crate::state::AppState;
 use crate::theme::{self, Palette};
 use crate::views::calendar::editor::time_select;
@@ -304,6 +304,7 @@ fn old_value(st: &AppState, v: &Task, field: crate::history::tasks::Field, env: 
         Field::Notes if v.notes.is_empty() => none(),
         Field::Notes => v.notes.clone(),
         Field::List => list_path(&st.store, v.list),
+        Field::Folder => v.folder.map_or_else(none, |f| st.store.task_folder(v.list, f).map_or_else(|| "A deleted folder".into(), |f| f.name.clone())),
         Field::Due => match (v.due, v.due_time) {
             (Some(d), Some(t)) => format!("{} {}", day(d), widgets::friendly_time(t)),
             (d, _) => date(d),
@@ -422,6 +423,9 @@ pub(super) fn prop_row<R>(ui: &mut egui::Ui, label: &str, tip: &str, muted: Colo
 fn properties(ui: &mut egui::Ui, st: &AppState, t: &mut Task, ds: &mut DetailState, env: &Env, action: &mut Option<Action>) {
     let m = env.pal.muted;
     prop_row(ui, "List", "The list this task belongs to", m, |ui| list_combo(ui, &st.store, t));
+    if st.store.list(t.list).is_some_and(|l| !l.folders.is_empty()) {
+        prop_row(ui, "Folder", "The folder of the list this task is in", m, |ui| folder_combo(ui, &st.store, t));
+    }
     prop_row(ui, "Status", "Workflow state (the columns of the Board view)", m, |ui| status_combo(ui, t, action));
     prop_row(ui, "Priority", "Priority also colours the task's checkbox", m, |ui| priority_buttons(ui, t, env));
     prop_row(ui, "Important", "Important tasks fill the top row of the Eisenhower matrix", m, |ui| {
@@ -468,10 +472,26 @@ fn list_combo(ui: &mut egui::Ui, store: &TaskStore, t: &mut Task) {
                 let selected = lid == t.list;
                 if ui.add(egui::Button::selectable(selected, dot_job(color, &name, text_color))).clicked() && !selected {
                     t.list = lid;
+                    t.folder = None;
                     t.order = store.next_task_order(lid);
                 }
             }
         });
+}
+
+/// The folders of the task's list.
+fn folder_combo(ui: &mut egui::Ui, store: &TaskStore, t: &mut Task) {
+    let Some(list) = store.list(t.list) else { return };
+    let current = t.folder.and_then(|f| list.task_folder(f)).map_or("None", |f| f.name.as_str());
+    let width = ui.available_width().clamp(110.0, 240.0);
+    egui::ComboBox::from_id_salt("tempo.detail.folder").selected_text(current).width(width).truncate().show_ui(ui, |ui| {
+        for (id, name) in std::iter::once((None, "None")).chain(list.folders.iter().map(|f| (Some(f.id), f.name.as_str()))) {
+            if ui.selectable_label(t.folder == id, name).clicked() && t.folder != id {
+                t.folder = id;
+                t.order = store.next_task_order(t.list);
+            }
+        }
+    });
 }
 
 fn status_combo(ui: &mut egui::Ui, t: &Task, action: &mut Option<Action>) {
@@ -1294,13 +1314,10 @@ fn list_entries(store: &TaskStore) -> Vec<(Id, String, Color32)> {
 
 /// "Folder / List" (or just "List" at the top level).
 fn list_path(store: &TaskStore, list: Id) -> String {
-    match store.list(list) {
-        Some(l) => match l.folder.and_then(|f| store.folder(f)) {
-            Some(f) => format!("{} / {}", f.name, l.name),
-            None => l.name.clone(),
-        },
-        None => "No list".to_string(),
+    if store.list(list).is_none() {
+        return "No list".to_string();
     }
+    store.place_path(TaskPlace::list(list))
 }
 
 /// A coloured dot before the name, using a glyph available in the interface font.

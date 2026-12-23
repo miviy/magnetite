@@ -12,14 +12,61 @@ pub mod tags;
 use chrono::Duration;
 use eframe::egui;
 
-use crate::model::{Id, Priority, Status};
-use crate::state::AppState;
+use crate::model::{Id, Priority, Status, TaskPlace};
+use crate::state::{AppState, Confirm, ConfirmAction, NameDialog, Selection};
 
 /// Drag-and-drop payload for a task. Every view uses this type, so a task can
 /// be dragged from any view onto a list in the sidebar (moves it there),
 /// between Board columns, Matrix quadrants or Calendar days.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct DragTask(pub Id);
+
+/// Start adding a task to a folder inside `list`: in the list's own window
+/// it stays there, from anywhere else the folder is shown.
+pub fn add_to_folder(st: &mut AppState, list: Id, folder: Id) {
+    let sel = Selection::TaskFolder { list, folder };
+    if st.selection == Selection::List(list) {
+        st.quick_add_folder = Some(folder);
+    } else if st.selection != sel {
+        st.selected_task = None;
+        st.selection = sel;
+        st.filter.clear();
+    }
+    st.focus_quick_add = true;
+}
+
+/// Shared right-click menu for a folder inside a list: its row in the
+/// sidebar and its header in the list.
+pub fn task_folder_menu(ui: &mut egui::Ui, st: &mut AppState, list: Id, folder: Id) {
+    let Some(l) = st.store.list(list) else { return ui.close() };
+    let Some(at) = l.folders.iter().position(|f| f.id == folder) else { return ui.close() };
+    let (name, last) = (l.folders[at].name.clone(), at + 1 == l.folders.len());
+    if ui.button("Add task").clicked() {
+        add_to_folder(st, list, folder);
+        ui.close();
+    }
+    if ui.button("Rename").clicked() {
+        st.name_dialog = Some((NameDialog::RenameTaskFolder { list, folder }, name.clone()));
+        ui.close();
+    }
+    for (label, dir, enabled) in [("Move up", -1, at > 0), ("Move down", 1, !last)] {
+        if ui.add_enabled(enabled, egui::Button::new(label)).clicked() {
+            st.store.move_task_folder(list, folder, dir);
+            ui.close();
+        }
+    }
+    ui.separator();
+    if ui.button("Delete folder\u{2026}").clicked() {
+        let list_name = st.store.place_name(TaskPlace::list(list));
+        st.confirm = Some(Confirm {
+            title: "Delete folder?".into(),
+            message: format!("\u{201c}{name}\u{201d} will be removed. Its tasks are kept in {list_name}."),
+            confirm_label: "Delete folder".into(),
+            action: ConfirmAction::DeleteTaskFolder { list, folder },
+        });
+        ui.close();
+    }
+}
 
 /// Shared right-click menu for a task, used by every view for consistency.
 pub fn task_context_menu(ui: &mut egui::Ui, st: &mut AppState, id: Id) {
@@ -29,7 +76,7 @@ pub fn task_context_menu(ui: &mut egui::Ui, st: &mut AppState, id: Id) {
     };
     let done = task.is_done();
     let important = task.important;
-    let cur_list = task.list;
+    let (cur_list, cur_folder) = (task.list, task.folder);
     let today = st.today;
 
     if ui.button(if done { "Mark not done" } else { "Complete" }).clicked() {
@@ -122,6 +169,25 @@ pub fn task_context_menu(ui: &mut egui::Ui, st: &mut AppState, id: Id) {
                 }
             }
         });
+    });
+    ui.menu_button("Move to folder", |ui| {
+        let folders = st.store.list(cur_list).map(|l| l.folders.clone()).unwrap_or_default();
+        egui::ScrollArea::vertical().max_height(300.0).show(ui, |ui| {
+            if !folders.is_empty() && ui.add_enabled(cur_folder.is_some(), egui::Button::new("(No folder)")).clicked() {
+                st.store.move_task(id, TaskPlace::list(cur_list));
+                ui.close();
+            }
+            for f in folders {
+                if ui.add_enabled(cur_folder != Some(f.id), egui::Button::new(f.name)).clicked() {
+                    st.store.move_task(id, TaskPlace { list: cur_list, folder: Some(f.id) });
+                    ui.close();
+                }
+            }
+        });
+        if ui.button("New folder\u{2026}").clicked() {
+            st.name_dialog = Some((NameDialog::NewTaskFolder { list: cur_list, task: Some(id) }, String::new()));
+            ui.close();
+        }
     });
     ui.separator();
     if st.settings.focus_timer && ui.button("Start focus session").clicked() {

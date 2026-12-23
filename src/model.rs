@@ -213,6 +213,10 @@ pub struct Subtask {
 pub struct Task {
     pub id: Id,
     pub list: Id,
+    /// The folder of its list the task is in ([`List::folders`]); `None` is
+    /// loose in the list. Set it with the list: see [`TaskStore::move_task`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub folder: Option<Id>,
     pub title: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub notes: String,
@@ -287,6 +291,7 @@ impl Task {
         Self {
             id,
             list,
+            folder: None,
             title: title.into(),
             notes: String::new(),
             status: Status::Todo,
@@ -314,6 +319,11 @@ impl Task {
             restored_from: None,
             keep_completed: None,
         }
+    }
+
+    /// Where the task is kept.
+    pub fn place(&self) -> TaskPlace {
+        TaskPlace { list: self.list, folder: self.folder }
     }
 
     #[inline]
@@ -485,6 +495,31 @@ pub struct Folder {
     pub order: i64,
 }
 
+/// A folder inside a list, such as Tests or Homework in a class's list. (A
+/// [`Folder`] is the other way round: it holds lists.) Its id means something
+/// only within its list, so a list archived and restored keeps its folders
+/// whatever ids were given out since.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct TaskFolder {
+    pub id: Id,
+    pub name: String,
+}
+
+/// Where a task is kept: a list and, unless it is loose in it, one of that
+/// list's folders.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct TaskPlace {
+    pub list: Id,
+    pub folder: Option<Id>,
+}
+
+impl TaskPlace {
+    /// Loose in `list`.
+    pub fn list(list: Id) -> Self {
+        Self { list, folder: None }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct List {
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -503,6 +538,18 @@ pub struct List {
     pub color: [u8; 3],
     #[serde(default)]
     pub order: i64,
+    /// Folders its tasks can be sorted into, in the order they are shown.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub folders: Vec<TaskFolder>,
+    /// Its folders are folded away in the sidebar.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub folders_collapsed: bool,
+}
+
+impl List {
+    pub fn task_folder(&self, id: Id) -> Option<&TaskFolder> {
+        self.folders.iter().find(|f| f.id == id)
+    }
 }
 
 pub fn default_list_color() -> [u8; 3] {
@@ -1000,6 +1047,8 @@ pub struct Settings {
     pub sort: SortBy,
     /// Smart list selected when the app starts.
     pub startup_list: Smart,
+    /// The sidebar shows the folders inside each list under it.
+    pub sidebar_list_folders: bool,
     pub compact_task_rows: bool,
     pub show_task_tags: bool,
     /// Lists keep their completed tasks, in a group at the bottom. Off hides
@@ -1340,6 +1389,7 @@ impl Default for Settings {
             view: ViewMode::List,
             sort: SortBy::Manual,
             startup_list: Smart::Today,
+            sidebar_list_folders: true,
             compact_task_rows: false,
             show_task_tags: true,
             show_completed: true,
@@ -1581,6 +1631,10 @@ impl TaskStore {
             .iter()
             .map(|f| f.id)
             .chain(self.lists.iter().map(|l| l.id))
+            // Folder ids too: a deleted folder's id is never given to another,
+            // so an earlier version of a task can't lead into the wrong one.
+            .chain(self.lists.iter().flat_map(|l| l.folders.iter().map(|f| f.id)))
+            .chain(self.tasks.iter().filter_map(|t| t.folder))
             .chain(self.tasks.iter().map(|t| t.id))
             .max()
             .unwrap_or(0);
@@ -1603,6 +1657,12 @@ impl TaskStore {
         for t in &mut self.tasks {
             if !list_ids.contains(&t.list) {
                 t.list = inbox;
+            }
+        }
+        // Folders the task's list doesn't have -> loose in the list.
+        for t in self.tasks.iter_mut().filter(|t| t.folder.is_some()) {
+            if !self.lists.iter().any(|l| l.id == t.list && t.folder.is_some_and(|f| l.task_folder(f).is_some())) {
+                t.folder = None;
             }
         }
         // Duplicate task ids (hand edits / merges): re-number later copies.
@@ -1699,7 +1759,7 @@ impl TaskStore {
         let id = self.alloc_id();
         let order = self.lists.iter().map(|l| l.order).max().unwrap_or(0).saturating_add(1);
         let color = LIST_COLORS[(self.lists.len()) % LIST_COLORS.len()];
-        self.lists.push(List { archive_identity: None, created: Some(Local::now().naive_local()), id, folder, name: clean_name(name, "List"), color, order });
+        self.lists.push(List { archive_identity: None, created: Some(Local::now().naive_local()), id, folder, name: clean_name(name, "List"), color, order, folders: Vec::new(), folders_collapsed: false });
         self.dirty = true;
         id
     }
@@ -1762,6 +1822,87 @@ impl TaskStore {
         let Some(folder) = self.list(id).map(|l| l.folder) else { return false };
         let seq: Vec<Id> = self.lists_in(folder).iter().map(|l| l.id).collect();
         At::step(&seq, &id, dir).is_some_and(|at| self.place_list(id, folder, at))
+    }
+
+    // ----- folders inside a list ---------------------------------------
+
+    /// Add a folder at the end of `list`'s; `None` if there is no such list.
+    pub fn add_task_folder(&mut self, list: Id, name: &str) -> Option<Id> {
+        self.list(list)?;
+        let id = self.alloc_id();
+        let l = self.list_mut(list)?;
+        l.folders.push(TaskFolder { id, name: clean_name(name, "Folder") });
+        // Show where it went.
+        l.folders_collapsed = false;
+        Some(id)
+    }
+
+    pub fn task_folder(&self, list: Id, id: Id) -> Option<&TaskFolder> {
+        self.list(list)?.task_folder(id)
+    }
+
+    pub fn rename_task_folder(&mut self, list: Id, id: Id, name: &str) {
+        if let Some(f) = self.list_mut(list).and_then(|l| l.folders.iter_mut().find(|f| f.id == id)) {
+            f.name = clean_name(name, &f.name);
+        }
+    }
+
+    /// Delete a folder of `list`. Its tasks stay in the list, loose (nothing
+    /// is lost).
+    pub fn delete_task_folder(&mut self, list: Id, id: Id) {
+        let Some(l) = self.list_mut(list) else { return };
+        l.folders.retain(|f| f.id != id);
+        for t in self.tasks.iter_mut().filter(|t| t.list == list && t.folder == Some(id)) {
+            t.folder = None;
+        }
+    }
+
+    /// Put folder `id` of `list` at `at` among that list's folders. Returns
+    /// whether anything changed.
+    pub fn place_task_folder(&mut self, list: Id, id: Id, at: At<Id>) -> bool {
+        let Some(l) = self.lists.iter_mut().find(|l| l.id == list) else { return false };
+        let now: Vec<Id> = l.folders.iter().map(|f| f.id).collect();
+        if !now.contains(&id) {
+            return false;
+        }
+        let mut seq = now.clone();
+        at.insert(&mut seq, id);
+        if seq == now {
+            return false;
+        }
+        l.folders.sort_by_key(|f| seq.iter().position(|x| *x == f.id));
+        self.dirty = true;
+        true
+    }
+
+    /// Move a folder one place up (`dir` < 0) or down in its list.
+    pub fn move_task_folder(&mut self, list: Id, id: Id, dir: i32) -> bool {
+        let Some(l) = self.list(list) else { return false };
+        let seq: Vec<Id> = l.folders.iter().map(|f| f.id).collect();
+        At::step(&seq, &id, dir).is_some_and(|at| self.place_task_folder(list, id, at))
+    }
+
+    /// `place` if it exists; loose in the list when the folder doesn't.
+    pub fn valid_place(&self, place: TaskPlace) -> TaskPlace {
+        TaskPlace { folder: place.folder.filter(|f| self.task_folder(place.list, *f).is_some()), ..place }
+    }
+
+    /// "AP Calc", or "AP Calc / Tests" for a folder in it.
+    pub fn place_name(&self, place: TaskPlace) -> String {
+        let Some(l) = self.list(place.list) else { return "List".to_owned() };
+        match place.folder.and_then(|f| l.task_folder(f)) {
+            Some(f) => format!("{} / {}", l.name, f.name),
+            None => l.name.clone(),
+        }
+    }
+
+    /// [`Self::place_name`] after the folder the list is in, if any.
+    pub fn place_path(&self, place: TaskPlace) -> String {
+        let name = self.place_name(place);
+        match self.list(place.list).and_then(|l| l.folder).and_then(|f| self.folder(f)) {
+            Some(f) => format!("{} / {name}", f.name),
+            None => name,
+        }
     }
 
     // ----- tags --------------------------------------------------------
@@ -1934,21 +2075,39 @@ impl TaskStore {
         self.next_task_order(list)
     }
 
-    /// A task moved between lists goes to the end of the destination's manual order.
+    /// A task moved between lists goes to the end of the destination's
+    /// manual order, loose in it. In its own list it stays where it is.
     pub fn move_to_list(&mut self, id: Id, list: Id) -> bool {
-        if self.list(list).is_none() || self.task(id).is_none_or(|t| t.list == list) {
+        self.task(id).is_some_and(|t| t.list != list) && self.move_task(id, TaskPlace::list(list))
+    }
+
+    /// Move a task to `to`, at the end of that list's manual order. Returns
+    /// whether it moved: not when it is there already, or `to` doesn't exist.
+    pub fn move_task(&mut self, id: Id, to: TaskPlace) -> bool {
+        if self.list(to.list).is_none() || self.valid_place(to) != to || self.task(id).is_none_or(|t| t.place() == to) {
             return false;
         }
-        let order = self.append_order(list);
+        let order = self.append_order(to.list);
         if let Some(t) = self.task_mut(id) {
-            t.list = list;
+            t.list = to.list;
+            t.folder = to.folder;
             t.order = order;
             return true;
         }
         false
     }
 
-    /// Create a task at the end of `list`; returns its id.
+    /// Create a task at the end of `place`; returns its id.
+    pub fn add_task_in(&mut self, place: TaskPlace, title: &str) -> Id {
+        let folder = self.valid_place(place).folder;
+        let id = self.add_task(place.list, title);
+        if let Some(t) = self.task_mut(id) {
+            t.folder = folder;
+        }
+        id
+    }
+
+    /// Create a task at the end of `list`, loose in it; returns its id.
     pub fn add_task(&mut self, list: Id, title: &str) -> Id {
         let id = self.alloc_id();
         let order = self.append_order(list);
@@ -1965,6 +2124,7 @@ impl TaskStore {
         if self.list(task.list).is_none() {
             task.list = self.inbox_id();
         }
+        task.folder = self.valid_place(task.place()).folder;
         if task.order == 0 {
             task.order = self.append_order(task.list);
         }
@@ -2294,6 +2454,90 @@ mod tests {
         let arch = s.take_archivable(30, now());
         assert_eq!(arch.len(), 1);
         assert!(s.task(a).is_none());
+    }
+
+    #[test]
+    fn a_file_without_folders_in_lists_loads_and_saves_as_it_was() {
+        let old = r#"{"tasks":[{"id":3,"title":"Read","list":1,"order":0,"created":"2026-01-05T09:00:00"}],"lists":[{"id":1,"name":"Inbox","color":[1,2,3]}],"folders":[],"next_id":4}"#;
+        let mut s: TaskStore = serde_json::from_str(old).unwrap();
+        s.normalize();
+        assert!(s.lists[0].folders.is_empty() && s.tasks[0].folder.is_none());
+        let saved: serde_json::Value = serde_json::from_str(&serde_json::to_string(&s).unwrap()).unwrap();
+        assert!(saved["tasks"][0].get("folder").is_none());
+        assert!(saved["lists"][0].get("folders").is_none() && saved["lists"][0].get("folders_collapsed").is_none());
+    }
+
+    #[test]
+    fn folders_in_a_list_are_added_ordered_and_deleted_without_losing_tasks() {
+        let mut s = TaskStore::with_defaults();
+        let calc = s.add_list("AP Calc", None);
+        let tests = s.add_task_folder(calc, " Tests ").unwrap();
+        let homework = s.add_task_folder(calc, "Homework").unwrap();
+        assert_eq!(s.add_task_folder(9999, "Nowhere"), None);
+        let names = |s: &TaskStore| s.list(calc).unwrap().folders.iter().map(|f| f.name.clone()).collect::<Vec<_>>();
+        assert_eq!(names(&s), ["Tests", "Homework"]);
+        assert!(s.move_task_folder(calc, homework, -1));
+        assert!(!s.move_task_folder(calc, homework, -1), "already first");
+        assert_eq!(names(&s), ["Homework", "Tests"]);
+        assert!(s.place_task_folder(calc, homework, At::After(tests)));
+        s.rename_task_folder(calc, tests, "Exams");
+        s.rename_task_folder(calc, homework, "  ");
+        assert_eq!(names(&s), ["Exams", "Homework"]);
+
+        let place = TaskPlace { list: calc, folder: Some(tests) };
+        let a = s.add_task_in(place, "Unit 1");
+        let loose = s.add_task(calc, "Buy a calculator");
+        assert_eq!(s.task(a).unwrap().place(), place);
+        assert_eq!(s.task(loose).unwrap().folder, None);
+        assert_eq!(s.place_name(place), "AP Calc / Exams");
+
+        // Moves: into a folder, to its own place, to one that isn't there.
+        assert!(s.move_task(loose, place));
+        assert!(!s.move_task(loose, place));
+        assert!(!s.move_task(loose, TaskPlace { list: s.inbox_id(), folder: Some(tests) }));
+        // Another list has other folders; its own list leaves it be.
+        assert!(!s.move_to_list(a, calc));
+        assert_eq!(s.task(a).unwrap().folder, Some(tests));
+        assert!(s.move_to_list(loose, s.inbox_id()));
+        assert_eq!(s.task(loose).unwrap().folder, None);
+
+        // It survives a save and a reload.
+        let mut again: TaskStore = serde_json::from_str(&serde_json::to_string(&s).unwrap()).unwrap();
+        again.normalize();
+        assert_eq!((names(&again), again.task(a).unwrap().place()), (names(&s), place));
+
+        s.delete_task_folder(calc, tests);
+        assert_eq!(names(&s), ["Homework"]);
+        assert_eq!(s.task(a).unwrap().place(), TaskPlace::list(calc));
+    }
+
+    #[test]
+    fn a_task_in_a_missing_folder_is_loose_and_folder_ids_are_not_reused() {
+        let mut s = TaskStore::with_defaults();
+        let inbox = s.inbox_id();
+        let folder = s.add_task_folder(inbox, "Tests").unwrap();
+        let other = s.add_list("Other", None);
+        let id = s.add_task(other, "x");
+        s.task_mut(id).unwrap().folder = Some(folder);
+        s.next_id = 1;
+        s.normalize();
+        assert_eq!(s.task(id).unwrap().folder, None, "the folder is another list's");
+        assert!(s.alloc_id() > folder);
+    }
+
+    #[test]
+    fn a_repeating_task_and_a_copy_stay_in_the_folder() {
+        let mut s = TaskStore::with_defaults();
+        let inbox = s.inbox_id();
+        let folder = s.add_task_folder(inbox, "Homework").unwrap();
+        let id = s.add_task_in(TaskPlace { list: inbox, folder: Some(folder) }, "Worksheet");
+        let t = s.task_mut(id).unwrap();
+        t.due = Some(today());
+        t.recurrence = Some(Recurrence::simple(1, RecurUnit::Week));
+        s.toggle_done(id);
+        assert!(s.tasks.iter().all(|t| t.folder == Some(folder)));
+        let copy = s.insert_task(Task { id: 0, ..s.task(id).unwrap().clone() });
+        assert_eq!(s.task(copy).unwrap().folder, Some(folder));
     }
 
     fn list_order(s: &TaskStore, folder: Option<Id>) -> Vec<Id> {

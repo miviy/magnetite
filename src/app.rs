@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 
 use eframe::egui::{self, Align, Color32, Key, Layout, Modifiers, RichText};
 
-use crate::model::{self, Id, SortBy, ThemeChoice, ViewMode, LIST_COLORS};
+use crate::model::{self, Id, SortBy, TaskPlace, ThemeChoice, ViewMode, LIST_COLORS};
 use crate::state::{AppState, Confirm, ConfirmAction, NameDialog, Section, Selection, Smart, ToastKind};
 use crate::storage::Storage;
 use crate::icons::{self, Icon};
@@ -41,6 +41,8 @@ const CLOSE_WAIT_FRAMES: u16 = 30;
 struct SidebarCounts {
     lists: HashMap<Id, usize>,
     folders: HashMap<Id, usize>,
+    /// Folders inside lists, by list and folder.
+    task_folders: HashMap<(Id, Id), usize>,
     tags: Vec<(String, usize)>,
     smart: [usize; Smart::ALL.len()],
     overdue: bool,
@@ -69,6 +71,9 @@ impl SidebarCounts {
                 }
                 if lists {
                     *counts.lists.entry(task.list).or_default() += 1;
+                    if let Some(folder) = task.folder {
+                        *counts.task_folders.entry((task.list, folder)).or_default() += 1;
+                    }
                 }
             }
             if tags {
@@ -977,7 +982,7 @@ impl MagnetiteApp {
         // Top-level lists.
         let top: Vec<Id> = st.store.lists_in(None).iter().map(|l| l.id).collect();
         for lid in top {
-            Self::list_row(ui, st, lid, 0.0, counts.lists.get(&lid).copied().unwrap_or_default());
+            Self::list_row(ui, st, lid, 0.0, counts);
         }
         // Folders.
         let folders: Vec<(Id, String, bool)> =
@@ -987,7 +992,7 @@ impl MagnetiteApp {
             let (first, last) = (at == 0, at + 1 == n_folders);
             let sel = Selection::Folder(fid);
             let count = counts.folders.get(&fid).copied().unwrap_or_default();
-            let r = widgets::nav_row(ui, st.selection == sel, NavMark::Disclosure(!collapsed), &name, Some((count, pal.muted)), 0.0, pal.accent);
+            let r = widgets::nav_row(ui, st.selection == sel, NavMark::Disclosure(!collapsed, None), &name, Some((count, pal.muted)), 0.0, pal.accent);
             let r = reorder::source(r, || SidebarDrag::Folder(fid));
             // Clicking the arrow area toggles; clicking the name selects the folder.
             if r.clicked() {
@@ -1035,7 +1040,7 @@ impl MagnetiteApp {
             if !collapsed {
                 let lists: Vec<Id> = st.store.lists_in(Some(fid)).iter().map(|l| l.id).collect();
                 for lid in lists {
-                    Self::list_row(ui, st, lid, 14.0, counts.lists.get(&lid).copied().unwrap_or_default());
+                    Self::list_row(ui, st, lid, 14.0, counts);
                 }
             }
             // A folder dropped here goes before it or after its lists.
@@ -1106,33 +1111,58 @@ impl MagnetiteApp {
         Some(head)
     }
 
-    fn list_row(ui: &mut egui::Ui, st: &mut AppState, lid: Id, indent: f32, count: usize) {
+    /// A list and, unless Settings hides them there, the folders in it.
+    fn list_row(ui: &mut egui::Ui, st: &mut AppState, lid: Id, indent: f32, counts: &SidebarCounts) {
         let Some(list) = st.store.list(lid) else { return };
         let name = list.name.clone();
         let color = theme::rgb(list.color);
         let folder = list.folder;
+        let count = counts.lists.get(&lid).copied().unwrap_or_default();
+        // The mark of a list with folders to show folds them away.
+        let open = (st.settings.sidebar_list_folders && !list.folders.is_empty()).then_some(!list.folders_collapsed);
+        let mark = open.map_or(NavMark::Dot(color), |open| NavMark::Disclosure(open, Some(color)));
         let sel = Selection::List(lid);
         let muted = ui.visuals().weak_text_color();
         let accent = ui.visuals().hyperlink_color;
-        let r = widgets::nav_row(ui, st.selection == sel, NavMark::Dot(color), &name, Some((count, muted)), indent, accent);
+        let r = widgets::nav_row(ui, st.selection == sel, mark, &name, Some((count, muted)), indent, accent);
         let r = reorder::source(r, || SidebarDrag::List(lid));
-        reorder::drop_on_task_row(ui, st, || TaskRow::List(lid), r.rect, r.rect, r.rect.left() + indent + widgets::NAV_ICON_X);
-        // Drop target: dragging a task here moves it to this list.
-        if let Some(p) = r.dnd_hover_payload::<DragTask>() {
-            let _ = p;
+        // Drop target: dragging a task here moves it to this list, out of any folder.
+        // (Asking for a released task takes away whatever is dragged, so only
+        // when it is one: a list's own drop comes further down.)
+        if r.dnd_hover_payload::<DragTask>().is_some() {
             ui.painter().rect_stroke(r.rect, theme::radius(), egui::Stroke::new(1.5, color), egui::StrokeKind::Inside);
-        }
-        if let Some(p) = r.dnd_release_payload::<DragTask>() {
-            if st.store.move_to_list(p.0, lid) {
-                st.toast(format!("Moved to {name}"));
+            if let Some(p) = r.dnd_release_payload::<DragTask>() {
+                if st.store.move_task(p.0, TaskPlace::list(lid)) {
+                    st.toast(format!("Moved to {name}"));
+                }
             }
         }
-        if r.clicked() {
+        // Clicking the arrow folds the folders; clicking the name shows the list.
+        let on_arrow = open.is_some() && r.interact_pointer_pos().is_some_and(|p| p.x < r.rect.left() + indent + widgets::NAV_LABEL_X - 4.0);
+        if open.is_some() && (r.clicked() && on_arrow || r.double_clicked() && !on_arrow) {
+            if let Some(l) = st.store.list_mut(lid) {
+                l.folders_collapsed = !l.folders_collapsed;
+            }
+        } else if r.clicked() {
             st.selected_task = None;
             st.selection = sel;
             st.filter.clear();
         }
+        if open == Some(true) {
+            let folders: Vec<(Id, String)> = st.store.list(lid).map(|l| l.folders.iter().map(|f| (f.id, f.name.clone())).collect()).unwrap_or_default();
+            for (fid, fname) in folders {
+                let count = counts.task_folders.get(&(lid, fid)).copied().unwrap_or_default();
+                Self::task_folder_row(ui, st, lid, fid, &fname, indent + 14.0, count);
+            }
+        }
+        // Another list goes before this one, or after it and its folders.
+        let block = egui::Rect::from_min_max(r.rect.min, egui::pos2(r.rect.right(), ui.min_rect().bottom().max(r.rect.bottom())));
+        reorder::drop_on_task_row(ui, st, || TaskRow::List(lid), r.rect, block, r.rect.left() + indent + widgets::NAV_ICON_X);
         r.context_menu(|ui| {
+            if ui.button("New folder in list").clicked() {
+                st.name_dialog = Some((NameDialog::NewTaskFolder { list: lid, task: None }, String::new()));
+                ui.close();
+            }
             if ui.button("Rename").clicked() {
                 st.name_dialog = Some((NameDialog::RenameList(lid), name.clone()));
                 ui.close();
@@ -1186,6 +1216,39 @@ impl MagnetiteApp {
                     confirm_label: "Delete list".into(),
                     action: ConfirmAction::DeleteList(lid),
                 });
+                ui.close();
+            }
+        });
+    }
+
+    /// A folder inside a list, under it.
+    fn task_folder_row(ui: &mut egui::Ui, st: &mut AppState, list: Id, folder: Id, name: &str, indent: f32, count: usize) {
+        let sel = Selection::TaskFolder { list, folder };
+        let muted = ui.visuals().weak_text_color();
+        let accent = ui.visuals().hyperlink_color;
+        let r = widgets::nav_row(ui, st.selection == sel, NavMark::Icon(Icon::Folder, None), name, Some((count, muted)), indent, accent);
+        let r = reorder::source(r, || SidebarDrag::TaskFolder(list, folder));
+        reorder::drop_on_task_row(ui, st, || TaskRow::TaskFolder(list, folder), r.rect, r.rect, r.rect.left() + indent + widgets::NAV_ICON_X);
+        if r.dnd_hover_payload::<DragTask>().is_some() {
+            ui.painter().rect_stroke(r.rect, theme::radius(), egui::Stroke::new(1.5, accent), egui::StrokeKind::Inside);
+            if let Some(p) = r.dnd_release_payload::<DragTask>() {
+                let to = TaskPlace { list, folder: Some(folder) };
+                if st.store.move_task(p.0, to) {
+                    st.toast(format!("Moved to {}", st.store.place_name(to)));
+                }
+            }
+        }
+        if r.clicked() {
+            st.selected_task = None;
+            st.selection = sel;
+            st.filter.clear();
+        }
+        r.context_menu(|ui| {
+            views::task_folder_menu(ui, st, list, folder);
+            if ui.button("Hide folders from sidebar").clicked() {
+                st.settings.sidebar_list_folders = false;
+                st.settings_dirty = true;
+                st.toast("Folders inside lists are hidden from the sidebar. Show them again in Settings > Tasks.");
                 ui.close();
             }
         });
@@ -1269,7 +1332,11 @@ impl MagnetiteApp {
         ui.add_space(if compact { 4.0 } else { 12.0 });
         ui.horizontal(|ui| {
             let title = st.selection_title();
-            let room = width - if compact { 162.0 } else { 260.0 };
+            let in_list = match st.selection {
+                Selection::List(id) => Some(id),
+                _ => None,
+            };
+            let room = width - if compact { 162.0 } else { 260.0 } - if in_list.is_some() { 31.0 } else { 0.0 };
             let font = egui::FontId::proportional(20.0);
             let title_text = fit_text(ui, &title, room.max(42.0), font.clone());
             ui.add(egui::Label::new(RichText::new(title_text).font(font)).truncate()).on_hover_text(title);
@@ -1289,6 +1356,11 @@ impl MagnetiteApp {
                         }
                     }
                 });
+                if let Some(list) = in_list {
+                    if icons::button(ui, Icon::NewFolder, false, "New folder in this list").clicked() {
+                        st.name_dialog = Some((NameDialog::NewTaskFolder { list, task: None }, String::new()));
+                    }
+                }
                 let filter = icons::button_with_id(ui, filter_id.with("toggle"), Icon::Filter, filtering, "Filter tasks");
                 if filter.clicked() {
                     filtering = !filtering;
@@ -1523,9 +1595,9 @@ impl MagnetiteApp {
         if let Some((kind, mut text)) = st.name_dialog.take() {
             let title = match kind {
                 NameDialog::NewList { .. } => "New list",
-                NameDialog::NewFolder => "New folder",
+                NameDialog::NewFolder | NameDialog::NewTaskFolder { .. } => "New folder",
                 NameDialog::RenameList(_) => "Rename list",
-                NameDialog::RenameFolder(_) => "Rename folder",
+                NameDialog::RenameFolder(_) | NameDialog::RenameTaskFolder { .. } => "Rename folder",
                 NameDialog::NewTag(_) => "New tag",
                 NameDialog::RenameTag(_) => "Rename tag",
             };
@@ -1574,6 +1646,13 @@ impl MagnetiteApp {
                     NameDialog::NewFolder => {
                         st.store.add_folder(&text);
                     }
+                    NameDialog::NewTaskFolder { list, task } => {
+                        let folder = st.store.add_task_folder(list, &text);
+                        if let Some(task) = task {
+                            st.store.move_task(task, TaskPlace { list, folder });
+                        }
+                    }
+                    NameDialog::RenameTaskFolder { list, folder } => st.store.rename_task_folder(list, folder, &text),
                     NameDialog::RenameList(id) => {
                         if let Some(l) = st.store.list_mut(id) {
                             l.name = model::clean_name(&text, &l.name.clone());
@@ -1612,6 +1691,11 @@ impl MagnetiteApp {
                 st.toast("Folder deleted; its lists were kept");
             }
             ConfirmAction::DeleteTag(tag) => views::tags::delete(st, &tag),
+            ConfirmAction::DeleteTaskFolder { list, folder } => {
+                st.store.delete_task_folder(list, folder);
+                st.validate_selection();
+                st.toast("Folder deleted; its tasks were kept");
+            }
             ConfirmAction::MoveNote { copy_images, .. } => crate::notes::ui::confirm_move(st, copy_images),
             ConfirmAction::TrashNote(rel) => {
                 match crate::notes::ui::send_to_trash(st, &rel) {
@@ -2172,6 +2256,64 @@ mod layout_tests {
         step(ctx, app, frame, vec![button(to, false)]);
         step(ctx, app, frame, vec![]);
         step(ctx, app, frame, vec![])
+    }
+
+    #[test]
+    fn folders_inside_a_list_show_in_the_sidebar_unless_hidden_and_reorder() {
+        let root = std::env::temp_dir().join(format!("magnetite-sidebar-list-folders-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let ctx = egui::Context::default();
+        let mut app = MagnetiteApp::new(&ctx, root.clone(), true, crate::folder::Chosen::Saved);
+        let mut frame = eframe::Frame::_new_kittest();
+        let calc = app.st.store.add_list("Calculus", None);
+        let other = app.st.store.add_list("Zoology", None);
+        let quizzes = app.st.store.add_task_folder(calc, "Quizzes").unwrap();
+        let missing = app.st.store.add_task_folder(calc, "Missing work").unwrap();
+        let order = |app: &MagnetiteApp| app.st.store.list(calc).unwrap().folders.iter().map(|f| f.id).collect::<Vec<_>>();
+        let lists = |app: &MagnetiteApp| app.st.store.lists_in(None).iter().map(|l| l.id).collect::<Vec<_>>();
+        step(&ctx, &mut app, &mut frame, vec![]);
+        let out = step(&ctx, &mut app, &mut frame, vec![]);
+        let quiz_at = label_center(&out, "Quizzes");
+        assert!(label_center(&out, "Calculus").y < quiz_at.y && quiz_at.y < label_center(&out, "Zoology").y);
+
+        // Dragged above the other folder.
+        let out = drag(&ctx, &mut app, &mut frame, label_center(&out, "Missing work"), quiz_at - egui::vec2(0.0, 8.0));
+        assert_eq!(order(&app), [missing, quizzes]);
+        // Another list dropped on a list's folders goes after that list.
+        let inbox = app.st.store.inbox_id();
+        let out = drag(&ctx, &mut app, &mut frame, label_center(&out, "Inbox"), label_center(&out, "Quizzes"));
+        assert_eq!(lists(&app), [calc, inbox, other]);
+
+        // A click shows the folder; the arrow folds them away.
+        let click = |app: &mut MagnetiteApp, frame: &mut eframe::Frame, at: Pos2| {
+            let button = |pressed| Event::PointerButton { pos: at, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE };
+            step(&ctx, app, frame, vec![Event::PointerMoved(at), button(true)]);
+            step(&ctx, app, frame, vec![button(false)]);
+            step(&ctx, app, frame, vec![])
+        };
+        let out = click(&mut app, &mut frame, label_center(&out, "Quizzes"));
+        assert_eq!(app.st.selection, Selection::TaskFolder { list: calc, folder: quizzes });
+        let arrow = Pos2::new(8.0 + widgets::NAV_ICON_X + 7.0, label_center(&out, "Calculus").y);
+        click(&mut app, &mut frame, arrow);
+        assert!(app.st.store.list(calc).unwrap().folders_collapsed);
+        assert_eq!(app.st.selection, Selection::TaskFolder { list: calc, folder: quizzes });
+
+        // Hidden: no folder rows, and nothing to fold. The list keeps them.
+        let counts = SidebarCounts::collect(&app.st, TaskNav::ALL);
+        let shown = |app: &mut AppState| {
+            let ctx = egui::Context::default();
+            ctx.set_fonts(theme::builtin_fonts());
+            theme::apply(&ctx, &app.settings);
+            let out = ctx.run_ui(RawInput::default(), |ui| MagnetiteApp::list_row(ui, app, calc, 0.0, &counts));
+            out.shapes.iter().any(|s| matches!(&s.shape, Shape::Text(t) if t.galley.text() == "Quizzes"))
+        };
+        app.st.store.list_mut(calc).unwrap().folders_collapsed = false;
+        assert!(shown(&mut app.st));
+        app.st.settings.sidebar_list_folders = false;
+        assert!(!shown(&mut app.st));
+        assert_eq!(order(&app), [missing, quizzes]);
+        drop(app);
+        let _ = std::fs::remove_dir_all(root);
     }
 
     #[test]

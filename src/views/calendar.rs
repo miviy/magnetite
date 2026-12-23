@@ -965,8 +965,7 @@ fn add_task_on(st: &mut AppState, day: NaiveDate, text: &str) -> Option<Id> {
     if title.is_empty() {
         return None;
     }
-    let list = st.default_list_for_selection();
-    let id = st.store.add_task(list, title);
+    let id = st.store.add_task_in(st.default_place_for_selection(), title);
     let tag = match &st.selection {
         Selection::Tag(tag) => Some(tag.clone()),
         _ => None,
@@ -1076,7 +1075,7 @@ fn task_tooltip(ui: &mut egui::Ui, st: &AppState, id: Id, ghost: Option<NaiveDat
     ui.set_max_width(300.0);
     ui.label(RichText::new(&t.title).strong());
     if let Some(l) = st.store.list(t.list) {
-        widgets::pill(ui, &l.name, theme::rgb(l.color));
+        widgets::pill(ui, &st.store.place_name(t.place()), theme::rgb(l.color));
     }
     if let Some(day) = ghost {
         let rule = t.recurrence.map(|r| r.describe()).unwrap_or_default();

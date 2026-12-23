@@ -31,7 +31,7 @@ use egui::epaint::TextShape;
 use egui::text::{LayoutJob, TextFormat};
 
 use crate::model::{Id as TaskId, Priority, Task, TaskStore};
-use crate::state::{priority_rank, AppState, Selection};
+use crate::state::{priority_rank, AppState};
 use crate::theme::{self, Palette};
 use crate::views::kanban::{self, ROLLED_MSG};
 use crate::views::{self, DragTask};
@@ -360,7 +360,7 @@ fn matrix(ui: &mut egui::Ui, st: &mut AppState, ms: &mut MatrixUi) {
             drag,
             drag_q: drag.and_then(|id| store.task(id)).map(|t| quadrant_of(t, st.today, days)),
             popup_open: egui::Popup::is_any_open(ui.ctx()),
-            list_dots: !matches!(st.selection, Selection::List(_)),
+            list_dots: st.selection.within_list().is_none(),
             body,
             small,
             row_h: (body_h + 10.0).max(26.0).round(),
@@ -771,10 +771,7 @@ fn row_tooltip(ui: &mut egui::Ui, v: &View, t: &Task, elided: bool) {
     }
     if v.list_dots {
         if let Some(l) = v.store.list(t.list) {
-            let name = match l.folder.and_then(|f| v.store.folder(f)) {
-                Some(f) => format!("{} / {}", f.name, l.name),
-                None => l.name.clone(),
-            };
+            let name = v.store.place_path(t.place());
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 4.0;
                 ui.label(RichText::new("●").color(theme::rgb(l.color)));
@@ -884,8 +881,7 @@ fn create_in(st: &mut AppState, q: Quadrant, title: &str) -> Option<TaskId> {
     if title.is_empty() {
         return None;
     }
-    let list = st.default_list_for_selection();
-    let id = kanban::add_task_for_view(st, list, title);
+    let id = kanban::add_task_for_view(st, st.default_place_for_selection(), title);
     let (today, days) = (st.today, st.settings.auto_urgent_days);
     if let Some(t) = st.store.task_mut(id) {
         move_into(t, q, today, days);
@@ -1148,7 +1144,7 @@ mod ui_tests {
     fn setup() -> (Harness, [TaskId; 4]) {
         let mut h = Harness::new("matrix", show);
         let l = h.st.store.inbox_id();
-        h.st.selection = Selection::List(l);
+        h.st.selection = crate::state::Selection::List(l);
         let s = &mut h.st.store;
         let do_first = s.add_task(l, "do first task");
         let schedule = s.add_task(l, "schedule task");
@@ -1315,7 +1311,7 @@ mod ui_tests {
     fn long_quadrants_only_lay_out_visible_rows() {
         let mut h = Harness::new("matrix-virt", show);
         let l = h.st.store.inbox_id();
-        h.st.selection = Selection::List(l);
+        h.st.selection = crate::state::Selection::List(l);
         let ids: Vec<TaskId> = (0..300).map(|i| h.st.store.add_task(l, &format!("row {i}"))).collect();
         h.settle();
         assert!(h.has_widget(row_id(ids[0])));

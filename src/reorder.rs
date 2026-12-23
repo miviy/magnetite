@@ -26,6 +26,8 @@ pub enum SidebarDrag {
     List(Id),
     /// A folder of lists.
     Folder(Id),
+    /// A folder inside a list: the list and the folder.
+    TaskFolder(Id, Id),
     Tag(String),
     Calendar(Id),
 }
@@ -191,7 +193,10 @@ pub fn scrolled<R>(ui: &mut egui::Ui, id: &str, body: impl FnOnce(&mut egui::Ui)
 pub enum TaskRow {
     /// A smart list, or a group (`block` covers the group's rows).
     Nav(TaskNav),
+    /// A list (`block` covers its folders while they are shown).
     List(Id),
+    /// A folder inside a list: the list and the folder.
+    TaskFolder(Id, Id),
     /// A folder (`block` covers its lists while it is open).
     Folder(Id),
     /// The "Lists" caption: a list dropped there goes to the top level.
@@ -206,6 +211,8 @@ pub enum TaskDrop {
     Nav(TaskNav, TaskNav, bool),
     List(Id, Option<Id>, At<Id>),
     Folder(Id, At<Id>),
+    /// A folder inside a list (the first id), among that list's folders.
+    TaskFolder(Id, Id, At<Id>),
     Tag(String, At<String>),
 }
 
@@ -226,9 +233,12 @@ pub fn task_drop(drag: &SidebarDrag, row: &TaskRow, head: Rect, block: Rect, ins
         (SidebarDrag::Folder(id), TaskRow::Folder(target)) if id != target => {
             Some((TaskDrop::Folder(*id, side(upper, *target)), if upper { line(head, false, x) } else { line(block, true, x) }))
         }
-        (SidebarDrag::List(id), TaskRow::List(target)) if id != target && inside => {
+        (SidebarDrag::List(id), TaskRow::List(target)) if id != target => {
             let folder = folder_of(*target)?;
-            Some((TaskDrop::List(*id, folder, side(upper, *target)), line(head, !upper, x)))
+            Some((TaskDrop::List(*id, folder, side(upper, *target)), if upper { line(head, false, x) } else { line(block, true, x) }))
+        }
+        (SidebarDrag::TaskFolder(list, id), TaskRow::TaskFolder(of, target)) if list == of && id != target && inside => {
+            Some((TaskDrop::TaskFolder(*list, *id, side(upper, *target)), line(head, !upper, x)))
         }
         (SidebarDrag::List(id), TaskRow::Folder(target)) if inside => {
             Some((TaskDrop::List(*id, Some(*target), At::End), Mark::Outline(head.shrink2(egui::vec2(1.0, 0.0)))))
@@ -274,6 +284,7 @@ pub fn apply_task_drop(st: &mut AppState, drop: TaskDrop) -> bool {
             changed
         }
         TaskDrop::Folder(id, at) => st.store.place_folder(id, at),
+        TaskDrop::TaskFolder(list, id, at) => st.store.place_task_folder(list, id, at),
         TaskDrop::Tag(tag, at) => st.store.place_tag(&tag, at),
     }
 }
@@ -310,6 +321,7 @@ pub fn label_of(st: &AppState, drag: &SidebarDrag) -> Option<(String, Option<Col
             (l.name.clone(), Some(crate::theme::rgb(l.color)))
         }
         SidebarDrag::Folder(id) => (st.store.folder(*id)?.name.clone(), None),
+        SidebarDrag::TaskFolder(list, id) => (st.store.task_folder(*list, *id)?.name.clone(), None),
         SidebarDrag::Tag(tag) => (format!("#{tag}"), Some(crate::theme::rgb(st.store.tag_color(tag)))),
         SidebarDrag::Calendar(id) => {
             let c = st.events.calendar(*id)?;

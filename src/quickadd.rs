@@ -42,7 +42,7 @@ use std::sync::Arc;
 use chrono::{Datelike, Days, Months, NaiveDate, NaiveDateTime, NaiveTime, TimeDelta, Timelike, Weekday};
 use eframe::egui::{self, Align, Key, Layout, RichText};
 
-use crate::model::{clean_tag, tag_eq, Id, Priority, RecurUnit, Recurrence, Task, TaskStore};
+use crate::model::{clean_tag, tag_eq, Id, Priority, RecurUnit, Recurrence, Task, TaskPlace, TaskStore};
 use crate::state::{AppState, Selection, Smart};
 use crate::theme;
 use crate::widgets;
@@ -1472,6 +1472,45 @@ pub fn match_list(store: &TaskStore, name: &str) -> Option<Id> {
     found
 }
 
+/// Resolve a typed list name to where the task goes: a list as
+/// [`match_list`] does, or, when none matches, `list/folder` for a folder
+/// inside a list (an exact name first, then a unique start).
+pub fn match_place(store: &TaskStore, name: &str) -> Option<TaskPlace> {
+    let name = name.trim();
+    // Else a list whose own name has the slash.
+    let list = |name: &str| match_list(store, name).or_else(|| store.lists.iter().find(|l| name_eq(&l.name, name.trim())).map(|l| l.id));
+    if let Some(list) = list(name) {
+        return Some(TaskPlace::list(list));
+    }
+    // Any slash can be the one between them: names may have their own.
+    name.rmatch_indices('/').find_map(|(i, _)| {
+        let l = store.list(list(&name[..i])?)?;
+        Some(TaskPlace { list: l.id, folder: Some(match_task_folder(l, &name[i + 1..])?) })
+    })
+}
+
+/// The folder of `list` called `name`: an exact name first, then a unique start.
+pub fn match_task_folder(list: &crate::model::List, name: &str) -> Option<Id> {
+    if name.trim().is_empty() {
+        return None;
+    }
+    if let Some(f) = list.folders.iter().find(|f| name_eq(&f.name, name)) {
+        return Some(f.id);
+    }
+    let mut starts = list.folders.iter().filter(|f| name_has_prefix(&f.name, name));
+    let found = starts.next()?;
+    starts.next().is_none().then_some(found.id)
+}
+
+/// Where the quick-add bar puts a task that names no list: the folder it was
+/// opened for in the list shown, else what the selection says.
+fn quick_add_place(st: &AppState) -> TaskPlace {
+    match (&st.selection, st.quick_add_folder) {
+        (Selection::List(list), Some(f)) if st.store.task_folder(*list, f).is_some() => TaskPlace { list: *list, folder: Some(f) },
+        _ => st.default_place_for_selection(),
+    }
+}
+
 /// Selection-aware date default: Today/Upcoming views give undated tasks a
 /// due date of today so they don't vanish from the view.
 fn auto_due_today(st: &AppState, p: &Parsed) -> bool {
@@ -1516,19 +1555,20 @@ fn resolve_reminder(
 pub fn apply(st: &mut AppState, parsed: Parsed) -> Id {
     let today = st.today;
     let mut missing_list: Option<String> = None;
-    let list = match parsed.list.as_deref() {
-        Some(name) => match match_list(&st.store, name) {
-            Some(id) => id,
+    let to = match parsed.list.as_deref() {
+        Some(name) => match match_place(&st.store, name) {
+            Some(to) => to,
             None => {
                 missing_list = Some(name.to_string());
-                st.default_list_for_selection()
+                quick_add_place(st)
             }
         },
-        None => st.default_list_for_selection(),
+        None => quick_add_place(st),
     };
 
     let title = if parsed.title.trim().is_empty() { "Untitled task" } else { parsed.title.trim() };
-    let mut t = Task::new(0, list, title);
+    let mut t = Task::new(0, to.list, title);
+    t.folder = to.folder;
     t.due = parsed.due;
     t.due_time = parsed.due.and(parsed.due_time);
     t.start = parsed.start;
@@ -1558,8 +1598,7 @@ pub fn apply(st: &mut AppState, parsed: Parsed) -> Id {
     let (due, due_time, repeats) = (t.due, t.due_time, t.recurrence.is_some());
     let id = st.store.insert_task(t);
 
-    let list_name = st.store.list(list).map(|l| l.name.as_str()).unwrap_or("Inbox");
-    let mut msg = format!("Added to {list_name}");
+    let mut msg = format!("Added to {}", st.store.place_name(to));
     if let Some(d) = due {
         msg.push_str(", due ");
         msg.push_str(&widgets::friendly_date(d, today));
@@ -1633,6 +1672,12 @@ pub fn quick_add_bar(ui: &mut egui::Ui, st: &mut AppState) {
     let owned_id = id.with("focused_last_frame");
     let owned_focus = ctx.data(|d| d.get_temp::<bool>(owned_id).unwrap_or(false));
 
+    // Opened with a folder's +: say where the task goes.
+    let place = quick_add_place(st);
+    let hint = match place.folder.filter(|_| st.quick_add_folder.is_some()).and_then(|f| st.store.task_folder(place.list, f)) {
+        Some(f) => format!("Add a task to {}\u{2026}", widgets::ellipsize(&f.name, 40)),
+        None => HINT.to_owned(),
+    };
     let mut add_clicked = false;
     let mut field: Option<egui::Response> = None;
     let c = theme::current(ui);
@@ -1652,7 +1697,7 @@ pub fn quick_add_bar(ui: &mut egui::Ui, st: &mut AppState) {
                 egui::Popup::menu(&help).show(syntax_help);
                 let te = egui::TextEdit::singleline(&mut st.quick_add_text)
                     .id(id)
-                    .hint_text(HINT)
+                    .hint_text(hint)
                     .char_limit(MAX_INPUT_CHARS)
                     .frame(egui::Frame::NONE.inner_margin(egui::Margin { left: 29, right: 2, top: 5, bottom: 5 }))
                     .desired_width(ui.available_width());
@@ -1683,6 +1728,9 @@ pub fn quick_add_bar(ui: &mut egui::Ui, st: &mut AppState) {
         // Keep the cursor in the bar for rapid entry.
         resp.request_focus();
     }
+    if st.quick_add_folder.is_some() && st.quick_add_text.is_empty() && !resp.has_focus() {
+        st.quick_add_folder = None;
+    }
 
     if st.quick_add_text.trim().is_empty() {
         ctx.data_mut(|d| d.remove::<Arc<PreviewCache>>(cache_id));
@@ -1705,20 +1753,18 @@ fn preview_row(ui: &mut egui::Ui, st: &AppState, p: &Parsed) {
 
         // Destination list.
         match p.list.as_deref() {
-            Some(name) => match match_list(&st.store, name).and_then(|lid| st.store.list(lid)) {
-                Some(l) => {
-                    widgets::pill(ui, &format!("@{}", l.name), theme::rgb(l.color)).on_hover_text("List");
+            Some(name) => match match_place(&st.store, name).and_then(|to| st.store.list(to.list).map(|l| (to, l))) {
+                Some((to, l)) => {
+                    widgets::pill(ui, &format!("@{}", st.store.place_name(to)), theme::rgb(l.color)).on_hover_text("List");
                 }
                 None => {
-                    let fallback = st.store.list(st.default_list_for_selection()).map_or("Inbox", |l| l.name.as_str());
+                    let fallback = st.store.place_name(quick_add_place(st));
                     widgets::pill(ui, &format!("@{name} not found"), pal.warn)
                         .on_hover_text(format!("No list matches; the task will go to {fallback}"));
                 }
             },
             None => {
-                if let Some(l) = st.store.list(st.default_list_for_selection()) {
-                    widgets::pill(ui, &l.name, pal.muted).on_hover_text("List (type @name to choose)");
-                }
+                widgets::pill(ui, &st.store.place_name(quick_add_place(st)), pal.muted).on_hover_text("List (type @name to choose)");
             }
         }
 
@@ -1791,6 +1837,7 @@ const HELP_ROWS: &[(&str, &str)] = &[
     ("*  or  !important", "Important"),
     ("#english", "Tag"),
     ("@school   @\"Computer Science\"", "List"),
+    ("@school/tests", "Folder in a list"),
     ("every day  every mon, wed  weekdays  every 2 weeks", "Repeat"),
     ("remind 30m   remind at 4pm   remind tomorrow 9am", "Reminder"),
     ("start mon   defer next week", "Start (hidden until)"),
@@ -1840,6 +1887,33 @@ mod tests {
     }
     fn due(s: &str) -> Option<NaiveDate> {
         p(s).due
+    }
+
+    #[test]
+    fn a_folder_in_a_list_is_named_after_a_slash() {
+        let mut s = TaskStore::with_defaults();
+        let calc = s.add_list("AP Calc", None);
+        let tests = s.add_task_folder(calc, "Tests").unwrap();
+        let work = s.add_task_folder(calc, "Homework").unwrap();
+        s.add_task_folder(calc, "Home reading").unwrap();
+        let at = |f| Some(TaskPlace { list: calc, folder: Some(f) });
+        assert_eq!(match_place(&s, "ap calc/tests"), at(tests));
+        assert_eq!(match_place(&s, "ap/te"), at(tests));
+        assert_eq!(match_place(&s, "ap/homew"), at(work));
+        assert_eq!(match_place(&s, "ap/home"), None, "two folders start that way");
+        assert_eq!(match_place(&s, "ap/"), None);
+        assert_eq!(match_place(&s, "ap/labs"), None);
+        assert_eq!(match_place(&s, "ap calc"), Some(TaskPlace::list(calc)));
+        // A list whose own name has a slash still wins.
+        let slash = s.add_list("AP Calc/Tests", None);
+        assert_eq!(match_place(&s, "ap calc/tests"), Some(TaskPlace::list(slash)));
+        // So does one with a folder in it, and a folder's name can have one too.
+        let bc = s.add_list("BC/Calc", None);
+        let (quiz, labs) = (s.add_task_folder(bc, "Quizzes").unwrap(), s.add_task_folder(calc, "Labs/Old").unwrap());
+        assert_eq!(match_place(&s, "bc/calc"), Some(TaskPlace::list(bc)));
+        assert_eq!(match_place(&s, "bc/calc/quizzes"), Some(TaskPlace { list: bc, folder: Some(quiz) }));
+        assert_eq!(match_place(&s, "ap calc/labs/old"), at(labs));
+        assert_eq!(p("Unit 3 @ap/tests").list.as_deref(), Some("ap/tests"));
     }
 
     #[test]

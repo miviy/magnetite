@@ -757,7 +757,7 @@ fn row_meta(st: &AppState, t: &Task, place: Place, pal: &Palette) -> Vec<(String
     if let Some((due, color)) = widgets::due_label(t, st.now, pal) {
         out.push((format!("due {}", lower_relative(&due)), color, None));
     }
-    if place != Place::Tray || !matches!(st.selection, Selection::List(_)) {
+    if place != Place::Tray || st.selection.within_list().is_none() {
         if let Some(list) = st.store.list(t.list) {
             out.push((list.name.clone(), pal.muted, Some(theme::rgb(list.color))));
         }
@@ -942,7 +942,7 @@ fn add_field(ui: &mut egui::Ui, st: &AppState, field: &mut Field, id: EId, day: 
     if text.is_empty() {
         return out;
     }
-    let list = st.store.list(st.default_list_for_selection()).map(|l| l.name.clone()).unwrap_or_default();
+    let list = st.store.place_name(st.default_place_for_selection());
     if found.is_empty() {
         ui.add_space(2.0);
         let hint = format!("Enter adds \u{201c}{}\u{201d} to {list}", widgets::ellipsize(&text, 40));
@@ -1453,8 +1453,8 @@ fn add_task(st: &mut AppState, day: NaiveDate, text: &str) {
     if title.is_empty() {
         return;
     }
-    let list = st.default_list_for_selection();
-    let id = st.store.add_task(list, title);
+    let to = st.default_place_for_selection();
+    let id = st.store.add_task_in(to, title);
     let tag = match &st.selection {
         Selection::Tag(tag) => Some(tag.clone()),
         _ => None,
@@ -1467,7 +1467,7 @@ fn add_task(st: &mut AppState, day: NaiveDate, text: &str) {
         t.important |= important;
     }
     plan_task(st, id, day);
-    let list = st.store.list(list).map(|l| l.name.clone()).unwrap_or_default();
+    let list = st.store.place_name(to);
     st.toast_ok(format!("Added \u{201c}{}\u{201d} to {list}", widgets::ellipsize(title, 40)));
 }
 

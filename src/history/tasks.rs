@@ -1,7 +1,7 @@
 //! Earlier versions of tasks, in `task-history.jsonl` beside `tasks.json`
 //! (how they are kept: [`super::log`]).
 //!
-//! A version keeps a task's content: title, notes, list, dates, reminder,
+//! A version keeps a task's content: title, notes, list and folder, dates, reminder,
 //! repeat rule, priority, flags, tags, subtasks and estimate. Bookkeeping the
 //! app maintains is left alone, both when deciding what changed and when
 //! restoring: completion, order, focus sessions, reminder state and the
@@ -22,6 +22,7 @@ pub enum Field {
     Title,
     Notes,
     List,
+    Folder,
     Due,
     Start,
     Reminder,
@@ -40,6 +41,7 @@ impl Field {
             Field::Title => "Title",
             Field::Notes => "Notes",
             Field::List => "List",
+            Field::Folder => "Folder",
             Field::Due => "Due date",
             Field::Start => "Start date",
             Field::Reminder => "Reminder",
@@ -60,6 +62,8 @@ pub fn changed_fields(a: &Task, b: &Task) -> Vec<Field> {
         (Field::Title, a.title != b.title),
         (Field::Notes, a.notes != b.notes),
         (Field::List, a.list != b.list),
+        // A folder belongs to its list, so another list says it all.
+        (Field::Folder, a.list == b.list && a.folder != b.folder),
         (Field::Due, a.due != b.due || a.due_time != b.due_time),
         (Field::Start, a.start != b.start),
         (Field::Reminder, a.reminder_choice() != b.reminder_choice()),
@@ -109,6 +113,8 @@ fn apply_content(dst: &mut Task, src: &Task, store: &TaskStore) {
     dst.notes.clone_from(&src.notes);
     if store.list(src.list).is_some() {
         dst.list = src.list;
+        // Loose in the list if that folder is gone.
+        dst.folder = store.valid_place(src.place()).folder;
     }
     dst.due = src.due;
     dst.due_time = src.due_time;
@@ -190,6 +196,25 @@ mod tests {
 
     fn day(d: u32) -> NaiveDate {
         NaiveDate::from_ymd_opt(2026, 12, d).unwrap()
+    }
+
+    #[test]
+    fn a_version_knows_its_folder_and_restores_into_it_while_it_exists() {
+        use crate::model::TaskPlace;
+        let mut store = TaskStore::with_defaults();
+        let inbox = store.inbox_id();
+        let folder = store.add_task_folder(inbox, "Tests").unwrap();
+        let id = store.add_task_in(TaskPlace { list: inbox, folder: Some(folder) }, "Unit 1");
+        let old = store.task(id).unwrap().clone();
+        store.move_task(id, TaskPlace::list(inbox));
+        let now = store.task(id).unwrap().clone();
+        assert!(changed_fields(&old, &now).contains(&Field::Folder));
+        let mut back = now.clone();
+        apply_content(&mut back, &old, &store);
+        assert_eq!(back.folder, Some(folder));
+        store.delete_task_folder(inbox, folder);
+        apply_content(&mut back, &old, &store);
+        assert_eq!(back.place(), TaskPlace::list(inbox));
     }
 
     #[test]

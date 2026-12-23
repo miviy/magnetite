@@ -172,6 +172,7 @@ pub(super) const INDEX: &[Entry] = &[
     e(T::Tasks, "Lists", "Open on startup", "smart list today first"),
     e(T::Tasks, "Lists", "Task view", "list board kanban matrix calendar"),
     e(T::Tasks, "Lists", "Sort by", "order due priority title"),
+    e(T::Tasks, "Lists", "Show folders in the sidebar", "hide folders inside lists"),
     e(T::Tasks, "New tasks", "Default due time", "new task start hour from now offset fixed notification"),
     e(T::Tasks, "New tasks", "Time from now", "default due offset minutes hours later"),
     e(T::Tasks, "New tasks", "Set time", "default due fixed always 5pm"),
@@ -354,6 +355,7 @@ pub(super) fn reset(tab: SettingsTab, s: &mut Settings, d: &Settings) {
             s.view = d.view;
             s.sort = d.sort;
             s.show_completed = d.show_completed;
+            s.sidebar_list_folders = d.sidebar_list_folders;
             s.due_start.clone_from(&d.due_start);
             s.due_after_min = d.due_after_min;
             s.due_at_min = d.due_at_min;

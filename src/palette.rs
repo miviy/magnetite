@@ -20,7 +20,7 @@ use eframe::egui::{
     Stroke, TextFormat,
 };
 
-use crate::model::{Id, SortBy, ThemeChoice, ViewMode};
+use crate::model::{Id, SortBy, TaskPlace, ThemeChoice, ViewMode};
 use crate::pomodoro::{self, Phase};
 use crate::shortcuts::Action as Shortcut;
 use crate::state::{AppState, NameDialog, Section, Selection, Smart};
@@ -386,6 +386,8 @@ enum Cmd {
     OpenFile,
     NewList,
     NewFolder,
+    /// A folder inside the list shown.
+    NewTaskFolder,
     ToggleCompleted,
     Theme(ThemeChoice),
     Sort(SortBy),
@@ -423,6 +425,7 @@ enum Target {
     Smart(Smart),
     List(Id),
     Folder(Id),
+    TaskFolder(Id, Id),
     Tag(String),
     Task(Id),
     Event(Id),
@@ -510,7 +513,7 @@ impl DataKey {
         Self {
             tasks: st.store.tasks.len(),
             lists: st.store.lists.len(),
-            folders: st.store.folders.len(),
+            folders: st.store.folders.len() + st.store.lists.iter().map(|l| l.folders.len()).sum::<usize>(),
             next_id: st.store.next_id,
             notes: st.notes.entries.len(),
             focus: (st.pomodoro.phase, st.pomodoro.is_paused()),
@@ -693,7 +696,7 @@ fn sort_label(s: SortBy) -> &'static str {
 fn context_folder(st: &AppState) -> Option<Id> {
     match &st.selection {
         Selection::Folder(f) if st.store.folder(*f).is_some() => Some(*f),
-        Selection::List(l) => st.store.list(*l).and_then(|l| l.folder).filter(|f| st.store.folder(*f).is_some()),
+        Selection::List(l) | Selection::TaskFolder { list: l, .. } => st.store.list(*l).and_then(|l| l.folder).filter(|f| st.store.folder(*f).is_some()),
         _ => None,
     }
 }
@@ -763,6 +766,9 @@ fn commands(st: &AppState) -> Vec<CmdInfo> {
     let folder_name = context_folder(st).and_then(|f| st.store.folder(f)).map(|f| format!("in {}", f.name));
     push(Cmd::NewList, "New list".into(), "add create project class course", "+", folder_name.unwrap_or_default(), none());
     push(Cmd::NewFolder, "New folder".into(), "add create group area", "\u{1f4c1}", none(), none());
+    if let Some(l) = st.selection.within_list().and_then(|l| st.store.list(l)) {
+        push(Cmd::NewTaskFolder, "New folder in this list".into(), "add create section group", "\u{1f4c1}", format!("in {}", l.name), none());
+    }
     let completed: &'static str =
         if st.settings.show_completed { "Hide completed tasks" } else { "Show completed tasks" };
     push(Cmd::ToggleCompleted, completed.into(), "toggle done finished checked", "\u{2714}", none(), none());
@@ -821,7 +827,7 @@ fn cmd_available(st: &AppState, c: Cmd) -> bool {
     let tasks = st.settings.tasks_section;
     let notes = st.settings.notes_section;
     match c {
-        Cmd::Go(_) | Cmd::View(_) | Cmd::NewTask | Cmd::NewList | Cmd::NewFolder | Cmd::ToggleCompleted | Cmd::Sort(_) | Cmd::GoTasks => tasks,
+        Cmd::Go(_) | Cmd::View(_) | Cmd::NewTask | Cmd::NewList | Cmd::NewFolder | Cmd::NewTaskFolder | Cmd::ToggleCompleted | Cmd::Sort(_) | Cmd::GoTasks => tasks,
         Cmd::NewNote | Cmd::NewFile | Cmd::OpenFile | Cmd::GoNotes | Cmd::NotesHome | Cmd::Graph | Cmd::Trash | Cmd::ReloadNotes | Cmd::NoteHistory | Cmd::PrintNote | Cmd::PinNote | Cmd::StarNote => notes,
         Cmd::GoCalendar | Cmd::NewEvent | Cmd::ImportCalendar | Cmd::SubscribeCalendar | Cmd::ExportCalendar => st.settings.calendar_section,
         _ => true,
@@ -974,6 +980,10 @@ fn build_items(st: &AppState, query: &str, hits: &[(String, usize, String)], hit
                     let it = Item::new(Group::Places, Target::List(id), l.name.clone(), Icon::Dot(theme::rgb(l.color)));
                     let path = folder_name.map(|f| format!("{f} {}", l.name));
                     consider(it, &l.name, path.as_deref());
+                    for f in &l.folders {
+                        let it = Item::new(Group::Places, Target::TaskFolder(id, f.id), f.name.clone(), Icon::Glyph("\u{1f4c1}"));
+                        consider(it, &f.name, Some(&format!("{} {}", l.name, f.name)));
+                    }
                 }
             }
         }
@@ -1162,6 +1172,10 @@ fn fill_place_detail(st: &AppState, it: &mut Item) {
             let s = if lists == 1 { "" } else { "s" };
             it.detail = format!("{lists} list{s}, {}", n_open(open(&Selection::Folder(*id))));
         }
+        Target::TaskFolder(list, folder) => {
+            let n = n_open(open(&Selection::TaskFolder { list: *list, folder: *folder }));
+            it.detail = format!("in {} ({n})", st.store.place_name(TaskPlace::list(*list)));
+        }
         Target::Tag(tag) => it.detail = format!("Tag ({})", n_open(open(&Selection::Tag(tag.clone())))),
         Target::Smart(s) => {
             let n = open(&Selection::Smart(*s));
@@ -1305,6 +1319,11 @@ fn activate(st: &mut AppState, target: &Target) {
                 go_tasks(st, Selection::Folder(*id));
             }
         }
+        Target::TaskFolder(list, folder) => {
+            if st.store.task_folder(*list, *folder).is_some() {
+                go_tasks(st, Selection::TaskFolder { list: *list, folder: *folder });
+            }
+        }
         Target::Tag(tag) => go_tasks(st, Selection::Tag(tag.clone())),
         Target::Task(id) => open_task(st, *id),
         Target::Event(id) => {
@@ -1361,6 +1380,11 @@ fn run_command(st: &mut AppState, c: Cmd) {
             st.name_dialog = Some((NameDialog::NewList { folder: context_folder(st) }, String::new()));
         }
         Cmd::NewFolder => st.name_dialog = Some((NameDialog::NewFolder, String::new())),
+        Cmd::NewTaskFolder => {
+            if let Some(list) = st.selection.within_list() {
+                st.name_dialog = Some((NameDialog::NewTaskFolder { list, task: None }, String::new()));
+            }
+        }
         Cmd::ToggleCompleted => {
             st.settings.show_completed = !st.settings.show_completed;
             st.settings_dirty = true;

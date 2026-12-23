@@ -332,6 +332,106 @@ fn plan_write_failure_reports_committed_moves_and_leaves_the_plan_dirty() {
 }
 
 #[test]
+fn folders_inside_a_list_come_back_with_it_and_with_their_tasks() {
+    use crate::model::TaskPlace;
+    let root = TestRoot::new("list-folders");
+    let mut st = root.open();
+    let list = st.store.add_list("AP Calc", None);
+    let tests = st.store.add_task_folder(list, "Tests").unwrap();
+    let homework = st.store.add_task_folder(list, "Homework").unwrap();
+    let place = TaskPlace { list, folder: Some(tests) };
+    let (a, b) = (st.store.add_task_in(place, "Unit 1"), st.store.add_task_in(TaskPlace { list, folder: Some(homework) }, "Sheet"));
+    // The whole list.
+    let before = st.store.list(list).unwrap().folders.clone();
+    apply(&mut st, &[Key::Active(Kind::Lists, list)], false);
+    assert!(st.store.list(list).is_none());
+    let mut st = root.open();
+    let archived = keys(&st, true);
+    apply(&mut st, &archived, true);
+    assert_eq!(st.store.list(list).unwrap().folders, before);
+    assert_eq!(st.store.task(a).unwrap().place(), place);
+    assert_eq!(st.store.task(b).unwrap().folder, Some(homework));
+    // A task whose folder is still there, then one whose folder is gone.
+    for gone in [false, true] {
+        apply(&mut st, &[Key::Active(Kind::Tasks, a)], false);
+        if gone { st.store.delete_task_folder(list, tests); }
+        let archived = keys(&st, true);
+        let report = run(&mut st, &archived, true, false);
+        assert_eq!((report.moved, report.warnings.len()), (1, usize::from(gone)));
+        assert_eq!(st.store.task(a).unwrap().place(), place);
+        assert_eq!(st.store.task_folder(list, tests).unwrap().name, "Tests");
+    }
+}
+
+#[test]
+fn a_list_comes_back_after_one_of_its_tasks_did_with_other_folders() {
+    use crate::model::TaskPlace;
+    let root = TestRoot::new("list-after-task");
+    let mut st = root.open();
+    let list = st.store.add_list("AP Calc", None);
+    let tests = st.store.add_task_folder(list, "Tests").unwrap();
+    let a = st.store.add_task_in(TaskPlace { list, folder: Some(tests) }, "Unit 1");
+    apply(&mut st, &[Key::Active(Kind::Tasks, a)], false);
+    let homework = st.store.add_task_folder(list, "Homework").unwrap();
+    st.store.list_mut(list).unwrap().folders.reverse();
+    let b = st.store.add_task_in(TaskPlace { list, folder: Some(homework) }, "Sheet");
+    apply(&mut st, &[Key::Active(Kind::Lists, list)], false);
+    for kind in [Kind::Tasks, Kind::Lists] {
+        let key = keys(&st, true).into_iter().find(|k| matches!(k, Key::Record(x, ..) if *x == kind)).unwrap();
+        assert_eq!(run(&mut st, &[key], true, false).moved, 1);
+    }
+    assert!(keys(&st, true).is_empty());
+    assert_eq!(st.store.task(a).unwrap().folder, Some(tests));
+    assert_eq!(st.store.task(b).unwrap().folder, Some(homework));
+    let mut names: Vec<_> = st.store.list(list).unwrap().folders.iter().map(|f| f.name.as_str()).collect();
+    names.sort_unstable();
+    assert_eq!(names, ["Homework", "Tests"]);
+}
+
+#[test]
+fn a_deleted_folder_does_not_double_a_task_in_both_places() {
+    use crate::model::TaskPlace;
+    let root = TestRoot::new("folder-both");
+    let mut st = root.open();
+    let list = st.store.inbox_id();
+    let tests = st.store.add_task_folder(list, "Tests").unwrap();
+    let id = st.store.add_task_in(TaskPlace { list, folder: Some(tests) }, "Unit 1");
+    // Archived, but the tasks could not be saved without it.
+    st.save_tasks().unwrap();
+    write_tasks(&st.storage, &st.store, &st.plan, st.store.tasks.iter()).unwrap();
+    st.store.delete_task_folder(list, tests);
+    let archived = keys(&st, true);
+    apply(&mut st, &archived, true);
+    assert_eq!(st.store.tasks.len(), 1);
+    assert_eq!(st.store.task(id).unwrap().folder, None);
+}
+
+#[test]
+fn a_task_put_in_a_folder_of_another_name_says_so() {
+    use crate::model::TaskPlace;
+    let root = TestRoot::new("folder-reused");
+    let mut st = root.open();
+    let list = st.store.inbox_id();
+    let tests = st.store.add_task_folder(list, "Tests").unwrap();
+    let id = st.store.add_task_in(TaskPlace { list, folder: Some(tests) }, "Unit 1");
+    apply(&mut st, &[Key::Active(Kind::Tasks, id)], false);
+    st.store.rename_task_folder(list, tests, "Homework");
+    let archived = keys(&st, true);
+    let report = run(&mut st, &archived, true, false);
+    assert_eq!(report.moved, 1);
+    assert!(report.warnings.len() == 1 && report.warnings[0].contains("“Homework”, which was “Tests”"), "{:?}", report.warnings);
+    // Deleted and made again: back in the one of the same name.
+    st.store.rename_task_folder(list, tests, "Tests");
+    apply(&mut st, &[Key::Active(Kind::Tasks, id)], false);
+    st.store.delete_task_folder(list, tests);
+    let again = st.store.add_task_folder(list, "Tests").unwrap();
+    let archived = keys(&st, true);
+    apply(&mut st, &archived, true);
+    assert_eq!(st.store.task(id).unwrap().folder, Some(again));
+    assert_eq!(st.store.list(list).unwrap().folders.len(), 1);
+}
+
+#[test]
 fn new_parents_with_old_ids_are_conflicts_but_renames_are_safe() {
     let root = TestRoot::new("parents");
     let mut st = root.open();
