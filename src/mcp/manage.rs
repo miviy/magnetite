@@ -30,7 +30,6 @@ pub fn call(st: &mut AppState, args: &Value) -> Outcome {
     let Some(map) = args.as_object() else { return Err("Arguments must be an object".into()) };
     let a = Args::new(map, NOTE_FIELDS)?;
     let action = a.action(access::NOTE_ACTIONS)?;
-    st.notes.scan();
     st.toast_log = Some(Vec::new());
     let outcome = match action {
         "move" => move_item(st, &a),
@@ -61,21 +60,39 @@ fn is_folder(st: &AppState, rel: &str) -> bool {
     st.notes.entries.iter().any(|e| e.is_dir && e.rel == rel)
 }
 
-/// A note or folder from what an assistant wrote: a folder's exact path, or
-/// a note as `resolve_note` finds it, or a folder's path in another case.
-fn resolve_item(st: &AppState, path: &str) -> Result<String, String> {
-    let want = path.trim().trim_matches('/');
-    if is_folder(st, want) {
+/// A trailing slash explicitly asks for a folder. Without it, a name
+/// that could also read a note must never silently target a whole tree.
+pub(super) fn resolve_item(st: &AppState, path: &str) -> Result<String, String> {
+    let path = path.trim();
+    let want = path.trim_matches('/');
+    if want.is_empty() {
+        return Err("path is required".into());
+    }
+    // A full, exact filename is definitive even on a filesystem that
+    // also holds one or more folders differing only in case.
+    if !path.ends_with('/') && st.notes.notes().any(|e| e.rel == want) {
         return Ok(want.to_owned());
     }
-    resolve_note(&st.notes, want).or_else(|missing| {
-        let lower = want.to_lowercase();
-        let mut folders = st.notes.entries.iter().filter(|e| e.is_dir && e.rel.to_lowercase() == lower);
+    let lower = want.to_lowercase();
+    let mut folders = st.notes.entries.iter().filter(|e| e.is_dir && e.rel.to_lowercase() == lower);
+    let folder = if is_folder(st, want) {
+        Some(want)
+    } else {
         match (folders.next(), folders.next()) {
-            (Some(one), None) => Ok(one.rel.clone()),
-            _ => Err(missing),
+            (Some(one), None) => Some(one.rel.as_str()),
+            (Some(_), Some(_)) => return Err(format!("Several folders match {want}. Use the exact case.")),
+            _ => None,
         }
-    })
+    };
+    if path.ends_with('/') {
+        return folder.map(str::to_owned).ok_or_else(|| format!("No folder {want}/"));
+    }
+    match (super::tools::find_note(&st.notes, want)?, folder) {
+        (Some(note), Some(dir)) => Err(format!("Ambiguous path. Use {note} for the note or {dir}/ for the folder.")),
+        (Some(note), None) => Ok(note),
+        (None, Some(dir)) => Ok(dir.to_owned()),
+        (None, None) => Err(format!("No note or folder {want}. Try notes search.")),
+    }
 }
 
 /// The folder in `dest` that `name` names: the one spelled that way on disk,

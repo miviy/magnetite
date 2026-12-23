@@ -2159,7 +2159,7 @@ fn note_bar(ui: &mut egui::Ui, st: &mut AppState, pal: &Palette, wide: bool, act
     let format = st.editor.format();
     let tools: Vec<crate::customize::Tool> =
         crate::customize::toolbar(&st.settings, format.kind()).into_iter().filter(|t| format.allows(*t)).collect();
-    let formatting = !editor::is_reading(&st.editor) && st.settings.editor_show_toolbar && !tools.is_empty();
+    let formatting = !editor::is_reading(&st.editor) && st.settings.editor_show_toolbar;
     let row = ui.available_width();
     // Sharing a row, the tools leave room for the view controls and the note's
     // name; a narrow page gives them a row of their own.

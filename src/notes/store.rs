@@ -26,7 +26,9 @@ use std::time::{Instant, SystemTime};
 
 use super::format::{self, split_ext, Format};
 use super::images::links::assets_owner;
-use crate::storage::{atomic_create, atomic_write, rename_no_replace};
+use crate::storage::{atomic_create, ensure_dir, recovery, rename_no_replace};
+#[cfg(test)]
+use crate::storage::atomic_write;
 
 pub const TRASH_DIR: &str = ".trash";
 pub const MAX_DEPTH: usize = 6;
@@ -248,7 +250,7 @@ impl NoteStore {
     /// Rescan the whole tree (names + mtimes only).
     pub fn scan(&mut self) {
         let mut out = Vec::new();
-        let _ = fs::create_dir_all(&self.root);
+        let _ = ensure_dir(&self.root);
         scan_dir(&self.root, "", 0, &self.image_folder, &self.order, &mut out);
         self.entries = out;
         self.last_scan = Some(Instant::now());
@@ -271,7 +273,11 @@ impl NoteStore {
     pub fn create_dir(&mut self, parent: &str, name: &str) -> io::Result<String> {
         let name = sanitize_component(name).ok_or_else(|| io::Error::other("Please enter a name"))?;
         self.check_folder_name(parent, &name)?;
-        self.create_unique(parent, &name, None, |path| fs::create_dir(path))
+        self.create_unique(parent, &name, None, |path| {
+            fs::create_dir(path)?;
+            crate::storage::confirm(path);
+            Ok(())
+        })
     }
 
     /// Create a document with initial content. Returns its rel path. The
@@ -287,7 +293,8 @@ impl NoteStore {
             return Err(io::Error::new(io::ErrorKind::InvalidInput, format!("\u{201c}.{ext}\u{201d} files aren't documents")));
         }
         let name = sanitize_component(title).unwrap_or_else(|| "Untitled".to_string());
-        self.create_unique(parent, &name, Some(ext), |path| atomic_create(path, content.as_bytes()))
+        let root = self.root.clone();
+        self.create_unique(parent, &name, Some(ext), |path| recovery::note(&root, path, content.as_bytes(), None))
     }
 
     fn create_unique(
@@ -326,7 +333,7 @@ impl NoteStore {
     fn place_unique(
         &self, parent: &str, name: &str, ext: Option<&str>, mut place: impl FnMut(&Path) -> io::Result<()>,
     ) -> io::Result<String> {
-        fs::create_dir_all(self.abs(parent)?)?;
+        ensure_dir(&self.abs(parent)?)?;
         let room = (255 - " 10000".len()).saturating_sub(ext.map_or(0, |e| e.len() + 1));
         let short = truncate_bytes(name, room);
         for i in 1..=10_000 {
@@ -396,9 +403,10 @@ impl NoteStore {
         })
     }
 
-    /// Save changes. When another program also edited the file, move the
-    /// revision on disk aside, beside the note, and return the copy's path.
-    /// Moving (not copying) keeps exactly the revision the save displaces.
+    /// Save changes. When another program also edited the file, keep the
+    /// revision on disk beside the note, and return that copy's path. The
+    /// note keeps its name throughout, and one more edit made meanwhile is
+    /// kept by the save itself.
     /// Otherwise the replaced text may become a version (see `history`).
     pub fn save(&mut self, note: &mut OpenNote) -> io::Result<Option<String>> {
         let hash = hash_str(&note.text);
@@ -417,12 +425,12 @@ impl NoteStore {
             .as_deref()
             .is_some_and(|bytes| !std::str::from_utf8(bytes).is_ok_and(|disk| hash_str(disk) == note.saved_hash || disk == note.text));
         let backup = if conflict {
-            let backup = self.conflict_backup(&note.rel, |backup_path| rename_no_replace(&path, backup_path))?;
-            if let Err(error) = atomic_create(&path, note.text.as_bytes()) {
-                // Another program recreated the note meanwhile: keep both copies on disk.
-                if error.kind() != io::ErrorKind::AlreadyExists {
-                    let _ = rename_no_replace(&self.abs(&backup)?, &path);
-                }
+            let theirs = on_disk.as_deref().unwrap_or_default();
+            let backup = self.conflict_backup(&note.rel, |backup_path| atomic_create(backup_path, theirs))?;
+            if let Err(error) = recovery::note(&self.root, &path, note.text.as_bytes(), Some(theirs)) {
+                // The next try makes its own copy. Keep this one only if it
+                // is the last of that revision.
+                if fs::read(&path).is_ok_and(|now| now == theirs) { let _ = fs::remove_file(self.abs(&backup)?); }
                 return Err(error);
             }
             Some(backup)
@@ -434,7 +442,7 @@ impl NoteStore {
                     self.history_warning = Some(format!("Saved, but could not keep an earlier version: {e}"));
                 }
             }
-            atomic_write(&path, note.text.as_bytes())?;
+            recovery::note(&self.root, &path, note.text.as_bytes(), on_disk.as_deref())?;
             None
         };
         note.saved_hash = hash;
@@ -473,7 +481,7 @@ impl NoteStore {
                 self.history_warning = Some(format!("Links were updated, but an earlier version could not be kept: {e}"));
             }
         }
-        atomic_write(&path, new.as_bytes())?;
+        recovery::note(&self.root, &path, new.as_bytes(), Some(&bytes))?;
         Ok(true)
     }
 
@@ -573,6 +581,7 @@ impl NoteStore {
                 }
                 // Only the source itself answers to the new spelling.
                 fs::rename(&src, &dst)?;
+                crate::storage::sync_move(&src, &dst);
             }
         } else {
             rename_no_replace(&src, &dst).map_err(|e| if e.kind() == io::ErrorKind::AlreadyExists { taken() } else { e })?;
@@ -747,7 +756,7 @@ impl NoteStore {
             return Err(io::Error::new(io::ErrorKind::NotFound, "Item no longer exists"));
         }
         let trash_root = self.abs(TRASH_DIR)?;
-        fs::create_dir_all(&trash_root)?;
+        ensure_dir(&trash_root)?;
         let file = rel.rsplit('/').next().unwrap_or(rel);
         let ts = chrono::Local::now().format("%Y%m%d-%H%M%S").to_string();
         // Both the item and its ".<name>.origin" sidecar must fit the 255-byte
@@ -1002,7 +1011,7 @@ pub(crate) fn file_identity(meta: &fs::Metadata) -> u64 {
 }
 
 /// The longest prefix of `s` that fits in `max` bytes, cut at a character boundary.
-fn truncate_bytes(s: &str, max: usize) -> &str {
+pub(crate) fn truncate_bytes(s: &str, max: usize) -> &str {
     if s.len() <= max {
         return s;
     }

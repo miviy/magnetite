@@ -36,6 +36,8 @@ pub enum Icon {
     /// Previous / next (chevrons pointing left and right).
     Back,
     Forward,
+    Undo,
+    Redo,
     Indent,
     Outdent,
     // Navigation and app chrome.
@@ -372,6 +374,16 @@ fn shapes(painter: &Painter, center: Pos2, icon: Icon, color: Color32) -> Vec<Sh
         Icon::Back | Icon::Forward => {
             let dir = if icon == Icon::Back { -1.0 } else { 1.0 };
             out.push(Shape::line(vec![pos2(c.x - 1.8 * dir, c.y - 4.0), pos2(c.x + 2.2 * dir, c.y), pos2(c.x - 1.8 * dir, c.y + 4.0)], stroke));
+        }
+        Icon::Undo | Icon::Redo => {
+            let dir = if icon == Icon::Undo { -1.0 } else { 1.0 };
+            let tip = c + vec2(dir * 6.0, -2.5);
+            let mut path = arc(c + vec2(-dir * 1.5, 1.5), 4.0, -FRAC_PI_2, -FRAC_PI_2 - dir * PI);
+            path.insert(0, tip);
+            path.push(c + vec2(dir * 2.0, 5.5));
+            out.push(Shape::line(path, stroke));
+            let base = tip - vec2(dir * 3.5, 0.0);
+            out.push(Shape::line(vec![base - vec2(0.0, 3.5), tip, base + vec2(0.0, 3.5)], stroke));
         }
         Icon::Pin => {
             let head = pos2(c.x, c.y - 1.8);

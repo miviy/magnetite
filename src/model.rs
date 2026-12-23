@@ -723,7 +723,9 @@ pub const MAX_REMINDER_SNOOZE_MIN: u32 = 24 * 60;
 #[serde(default)]
 pub struct McpSettings {
     /// Off (the default): the window doesn't listen for assistants and
-    /// `magnetite mcp` refuses every call.
+    /// `magnetite mcp` refuses every call. Old servers must see their
+    /// default (off) after the window upgrades the folder's permissions.
+    #[serde(rename = "enabled_v2", alias = "enabled")]
     pub enabled: bool,
     pub tasks_read: bool,
     pub tasks_add: bool,
@@ -1002,6 +1004,9 @@ pub struct Settings {
     /// The section open when the window last changed sections, for
     /// [`StartSection::Last`] (a [`StartSection::id`] other than "last").
     pub last_section: String,
+    /// Folder-relative navigation for "Where I left off".
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "read_resume")]
+    pub resume: Option<crate::state::Resume>,
     /// Show times as 15:30 instead of 3:30pm.
     pub clock_24h: bool,
     /// No animations: menus, panels and scrolling change at once.
@@ -1128,6 +1133,12 @@ impl Settings {
     }
 }
 
+// Navigation is optional. A newer choice must not reset unrelated settings.
+fn read_resume<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<crate::state::Resume>, D::Error> {
+    let value = serde_json::Value::deserialize(d)?;
+    Ok(serde_json::from_value(value).ok())
+}
+
 impl Default for Settings {
     fn default() -> Self {
         Self {
@@ -1198,6 +1209,7 @@ impl Default for Settings {
             update_checked_on: None,
             startup_section: StartSection::Tasks.id().to_owned(),
             last_section: StartSection::Tasks.id().to_owned(),
+            resume: None,
             clock_24h: false,
             reduce_motion: false,
             toast_secs: 4.5,

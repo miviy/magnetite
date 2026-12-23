@@ -148,6 +148,7 @@ pub struct MagnetiteApp {
     update_notice: Option<crate::updates::Release>,
     /// Whether the automatic update check ran since Magnetite opened.
     checked_this_launch: bool,
+    save_warnings: Vec<String>,
 }
 
 impl MagnetiteApp {
@@ -167,6 +168,7 @@ impl MagnetiteApp {
             close_wait: None,
             update_notice: None,
             checked_this_launch: false,
+            save_warnings: Vec::new(),
             was_focused: true,
             keyboard_focus_last_frame: false,
             assistants: None,
@@ -232,8 +234,13 @@ impl MagnetiteApp {
             return Err("Magnetite is checking for or downloading an update. Try again once it's done.".into());
         }
         views::list::finish_pending_rename(ctx, &mut self.st);
-        if !self.st.save_all() {
+        let saved = self.st.save_all();
+        self.collect_save_warnings();
+        if !saved {
             return Err("Magnetite couldn't save everything, so the folder wasn't changed.".into());
+        }
+        if !self.save_warnings.is_empty() {
+            return Err("Check the save warnings before changing folders.".into());
         }
         // Dropping the listener withdraws its endpoint from the folder.
         self.assistants = None;
@@ -368,7 +375,7 @@ impl MagnetiteApp {
     fn handle_shortcuts(&mut self, ctx: &egui::Context, width: f32) {
         let st = &mut self.st;
         st.key_scopes = Active::default();
-        if st.confirm.is_some() || st.name_dialog.is_some() || st.recording_shortcut.is_some() || st.welcome.is_some() || st.folder_dialog.is_some() {
+        if !self.save_warnings.is_empty() || st.confirm.is_some() || st.name_dialog.is_some() || st.recording_shortcut.is_some() || st.welcome.is_some() || st.folder_dialog.is_some() {
             // The modal owns Enter, Escape and text editing shortcuts, and a
             // shortcut being typed in Settings gets every key press.
             return;
@@ -735,13 +742,16 @@ impl MagnetiteApp {
         }
         views::list::finish_pending_rename(ctx, &mut self.st);
         let saved = self.st.save_all();
+        self.collect_save_warnings();
+        let warned = !self.save_warnings.is_empty();
         // A Dock Quit, logout or shutdown waits for this answer.
         #[cfg(target_os = "macos")]
-        crate::macos_quit::answer(saved);
-        if !saved {
+        crate::macos_quit::answer(saved && !warned);
+        if !saved || warned {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
             ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
             ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+            if saved { return; }
             self.st.confirm = Some(Confirm {
                 title: "Changes could not be saved".into(),
                 message: "Keep the window open to retry, or quit and discard the unsaved changes.".into(),
@@ -1565,6 +1575,27 @@ impl MagnetiteApp {
         }
     }
 
+    // Unlike transient toasts, a batch of drive warnings must all be
+    // readable, including on a close request or after a minimized save.
+    fn collect_save_warnings(&mut self) {
+        for warning in crate::storage::take_warnings() {
+            if !self.save_warnings.contains(&warning) { self.save_warnings.push(warning); }
+        }
+    }
+
+    fn show_save_warnings(&mut self, ctx: &egui::Context) {
+        self.collect_save_warnings();
+        if self.save_warnings.is_empty() { return; }
+        egui::Modal::new(egui::Id::new("save warnings")).show(ctx, |ui| {
+            ui.set_width(360.0);
+            ui.heading("Check your saved files");
+            egui::ScrollArea::vertical().max_height(280.0).show(ui, |ui| {
+                for warning in &self.save_warnings { ui.label(warning); }
+            });
+            if ui.button("OK").clicked() { self.save_warnings.clear(); }
+        });
+    }
+
     fn toasts(&mut self, ctx: &egui::Context) {
         if self.st.toasts.is_empty() {
             return;
@@ -1660,9 +1691,9 @@ impl eframe::App for MagnetiteApp {
         self.st.sync_keymap();
         crate::spell::set_enabled(self.st.settings.spell_check);
         crate::settings_ui::capture_shortcut(&ctx, &mut self.st);
+        self.collect_save_warnings();
         self.handle_shortcuts(&ctx, ui.available_width());
         self.st.validate_section();
-        self.st.remember_section();
         self.st.validate_selection();
         // Before the note under the pointer would take a dropped document.
         crate::notes::ui::take_dropped(&ctx, &mut self.st);
@@ -1688,11 +1719,12 @@ impl eframe::App for MagnetiteApp {
         crate::palette::show(&ctx, &mut self.st);
         crate::reminders::show(&ctx, &mut self.st);
         self.toasts(&ctx);
-
+        self.st.remember_section();
         self.keyboard_focus_last_frame = ctx.memory(|m| m.focused().is_some());
         if let Some(d) = self.housekeeping(&ctx) {
             ctx.request_repaint_after(d);
         }
+        self.show_save_warnings(&ctx);
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
@@ -1954,6 +1986,20 @@ mod layout_tests {
         run(&mut app, vec![press(empty + egui::vec2(24.0, 0.0), false)]);
         assert!(dragged, "dragging the bar's empty space should move the window");
         assert!(!app.st.palette.open);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn changing_folders_waits_for_the_drive_warning_to_be_acknowledged() {
+        let root = std::env::temp_dir().join(format!("magnetite-leave-warning-{}", std::process::id()));
+        let ctx = egui::Context::default();
+        let mut app = MagnetiteApp::new(&ctx, root.clone(), true, crate::folder::Chosen::Saved);
+        crate::storage::warn("Check the file".into());
+        assert!(app.leave(&ctx).is_err());
+        assert_eq!(app.save_warnings, ["Check the file"]);
+        assert!(app.leave(&ctx).is_err());
+        app.save_warnings.clear();
+        app.leave(&ctx).unwrap();
         std::fs::remove_dir_all(root).unwrap();
     }
 
@@ -2390,6 +2436,20 @@ mod entry_tests {
         }
     }
 
+    #[test]
+    fn close_waits_for_every_drive_warning() {
+        let root = std::env::temp_dir().join(format!("magnetite-drive-warnings-{}", std::process::id()));
+        let mut window = Window::open(&root);
+        for i in 0..6 { crate::storage::warn(format!("Save {i}")); }
+        window.close_with(Vec::new());
+        assert!(window.gave(&egui::ViewportCommand::CancelClose));
+        assert_eq!(window.app.save_warnings.len(), 6);
+        window.app.save_warnings.clear();
+        window.close_with(Vec::new());
+        assert!(!window.gave(&egui::ViewportCommand::CancelClose));
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
     /// A toolbar click takes keyboard focus from the text in the frame it
     /// lands; the editor takes it back, so typing and undo carry on after a
     /// menu command or a button, in the formatted and the source editor.
@@ -2401,7 +2461,8 @@ mod entry_tests {
             std::fs::create_dir_all(root.join("Notes database/QA")).unwrap();
             std::fs::write(root.join("Notes database/QA/T.md"), "say hello there\n").unwrap();
             let mut w = Window::open(&root);
-            w.app.st.settings.note_toolbar.push("case".into());
+            // Keep the menu in view even when the last tools overflow.
+            w.app.st.settings.note_toolbar.insert(0, "case".into());
             w.app.st.settings.editor_markdown = source;
             w.frame(vec![]);
             assert!(w.app.st.open_note("QA/T.md"));

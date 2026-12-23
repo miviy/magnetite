@@ -751,7 +751,7 @@ fn finish_copy(path: &Path, modified: Option<SystemTime>) -> io::Result<()> {
             permissions.set_readonly(true);
             file.set_permissions(permissions)?;
         }
-        file.sync_all()
+        storage::flush(&file)
     }
     #[cfg(not(windows))]
     {
@@ -760,7 +760,7 @@ fn finish_copy(path: &Path, modified: Option<SystemTime>) -> io::Result<()> {
             // Sorting by date still works in the new folder.
             let _ = file.set_modified(time);
         }
-        file.sync_all()
+        storage::flush(&file)
     }
 }
 

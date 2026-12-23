@@ -14,7 +14,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::fs::{File, OpenOptions};
-use std::io::{self, BufRead, BufReader, Write};
+use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
@@ -180,6 +180,8 @@ struct Saved {
 }
 
 pub struct TaskHistory {
+    #[cfg(test)]
+    pub(crate) fail_flush: bool,
     path: PathBuf,
     /// When the loaded tasks were last saved: the time of their content.
     loaded_at: NaiveDateTime,
@@ -196,7 +198,11 @@ impl TaskHistory {
     /// `loaded_at`: when the store's file was last written.
     pub fn new(path: PathBuf, store: &TaskStore, loaded_at: NaiveDateTime) -> Self {
         let saved = store.tasks.iter().map(|t| (t.id, Saved { task: t.clone(), since: None })).collect();
-        Self { path, loaded_at, saved, checkpoints: HashMap::new(), view: None }
+        Self {
+            #[cfg(test)]
+            fail_flush: false,
+            path, loaded_at, saved, checkpoints: HashMap::new(), view: None,
+        }
     }
 
     /// Read `task`'s versions for display, unless they are already loaded.
@@ -233,7 +239,9 @@ impl TaskHistory {
             let rested = saved.since.is_none_or(|(at, _)| at.elapsed() >= super::PAUSE);
             let since = self.checkpoints.get(&key).map(Instant::elapsed);
             if super::worth_keeping(words(&saved.task).as_bytes(), words(task).as_bytes(), rested, since) {
-                let at = saved.since.map_or(self.loaded_at, |(_, at)| at).min(now);
+                // The file's exact time, so that a version recorded again
+                // after a failed save is the same row (see `versions`).
+                let at = saved.since.map_or(self.loaded_at, |(_, at)| at.min(now));
                 serde_json::to_writer(&mut lines, &Record { at, task: saved.task.clone() })?;
                 lines.push(b'\n');
                 kept.push(key);
@@ -269,19 +277,43 @@ impl TaskHistory {
         Ok(())
     }
 
+    /// Add complete rows, flushed before tasks.json replaces what they hold.
     fn append(&mut self, lines: &[u8]) -> io::Result<()> {
         self.view = None;
         let mut options = OpenOptions::new();
-        options.create(true).append(true);
+        options.create(true).read(true).append(true);
         #[cfg(unix)]
         std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
         let mut file = options.open(&self.path)?;
-        file.write_all(lines)?;
-        // On disk before tasks.json replaces the state it describes.
-        file.sync_data()
+        let len = file.metadata()?.len();
+        let mut last = *b"\n";
+        if len > 0 {
+            file.seek(SeekFrom::End(-1))?;
+            file.read_exact(&mut last)?;
+        }
+        let written = (|| {
+            // A crash may have left part of a row: keep it apart.
+            if last != *b"\n" {
+                file.write_all(b"\n")?;
+            }
+            file.write_all(lines)?;
+            #[cfg(test)]
+            if self.fail_flush {
+                return Err(io::Error::other("simulated history flush failure"));
+            }
+            crate::storage::flush(&file)
+        })();
+        if written.is_err() {
+            // The next save records these again.
+            let _ = file.set_len(len);
+        } else if len == 0 {
+            crate::storage::confirm(&self.path);
+        }
+        written
     }
 
-    /// Earlier versions of `task`, newest first.
+    /// Earlier versions of `task`, newest first. One recorded again because
+    /// the save after it failed or never happened is listed once.
     pub fn versions(&self, task: &Task) -> io::Result<Vec<TaskVersion>> {
         let key = Key::of(task);
         // Cheap prefilter before decoding: records are written as {"at":…,"task":{"id":N,…
@@ -290,8 +322,9 @@ impl TaskHistory {
         for_each_line(&self.path, |line| {
             if contains(line, needle.as_bytes()) {
                 if let Ok(r) = serde_json::from_slice::<Record>(line) {
-                    if Key::of(&r.task) == key {
-                        out.push(TaskVersion { at: r.at, task: r.task });
+                    let version = TaskVersion { at: r.at, task: r.task };
+                    if Key::of(&version.task) == key && !out.contains(&version) {
+                        out.push(version);
                     }
                 }
             }
@@ -458,6 +491,54 @@ mod tests {
 
     fn day(d: u32) -> NaiveDate {
         NaiveDate::from_ymd_opt(2026, 12, d).unwrap()
+    }
+
+    #[test]
+    fn a_version_recorded_again_after_an_interruption_is_listed_once() {
+        let dir = tmp("again");
+        let path = dir.join(FILE);
+        let mut original = TaskStore::with_defaults();
+        for title in ["First", "Second", "Third"] {
+            original.add_task(original.inbox_id(), title);
+        }
+        // Finer than the whole seconds of `now`, as a file's time is.
+        let loaded = crate::model::now() + chrono::Duration::milliseconds(1500);
+        let edited = |indices: &[usize]| {
+            let mut store = original.clone();
+            for &i in indices { store.tasks[i].title.push('!'); }
+            store
+        };
+        // The row's end, written by a session that then stopped.
+        fs::write(&path, b"{\"partial\":").unwrap();
+        for indices in [&[0, 1][..], &[2], &[0, 2], &[1]] {
+            // Each session starts from the same tasks.json: the last never saved it.
+            TaskHistory::new(path.clone(), &original, loaded).record(&edited(indices)).unwrap();
+        }
+        let history = TaskHistory::new(path, &original, loaded);
+        for task in &original.tasks {
+            assert_eq!(history.versions(task).unwrap(), [TaskVersion { at: loaded, task: task.clone() }]);
+        }
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_failed_flush_is_taken_back_and_recorded_by_the_next_save() {
+        let dir = tmp("flush");
+        let path = dir.join(FILE);
+        let mut store = TaskStore::with_defaults();
+        let id = store.add_task(store.inbox_id(), "Original");
+        fs::write(&path, b"earlier\n").unwrap();
+        let mut history = TaskHistory::new(path.clone(), &store, crate::model::now());
+        store.task_mut(id).unwrap().title = "Updated".into();
+        history.fail_flush = true;
+        assert!(history.record(&store).is_err());
+        assert_eq!(fs::read(&path).unwrap(), b"earlier\n");
+        history.fail_flush = false;
+        history.record(&store).unwrap();
+        history.record(&store).unwrap();
+        let versions = history.versions(store.task(id).unwrap()).unwrap();
+        assert_eq!(versions.iter().map(|v| v.task.title.as_str()).collect::<Vec<_>>(), ["Original"]);
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

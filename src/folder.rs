@@ -197,7 +197,7 @@ impl Config {
     /// Held while the move note is read, written or removed, so that one
     /// window's look at it and another's move never cross. The file stays.
     fn hold_note(&self) -> io::Result<fs::File> {
-        fs::create_dir_all(&self.dir)?;
+        storage::ensure_dir(&self.dir)?;
         let file = fs::OpenOptions::new().read(true).write(true).create(true).truncate(false).open(self.dir.join(MOVING_LOCK))?;
         file.lock()?;
         Ok(file)
@@ -365,7 +365,7 @@ fn publish_paths(file: &Path, paths: &[&Path]) -> io::Result<io::Result<()>> {
         bytes.extend(encode(path)?);
         bytes.push(b'\n');
     }
-    storage::atomic_write(file, &bytes)?;
+    storage::write_unconfirmed(file, &bytes)?;
     // Its name too, before anything that relies on it (a move) goes on.
     Ok(file.parent().map_or(Ok(()), storage::sync_dir))
 }
@@ -816,7 +816,7 @@ pub fn convert_in_place(root: &Path) -> io::Result<()> {
             continue;
         }
         if let Some(parent) = to.parent() {
-            fs::create_dir_all(parent)?;
+            storage::ensure_dir(parent)?;
         }
         match storage::rename_no_replace(&item.from, &to) {
             Ok(()) => {}

@@ -20,6 +20,7 @@ const LEGACY: [&str; 4] = ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05
 /// Revisions that carry the version in each request's `_meta`.
 const MODERN: [&str; 1] = ["2026-07-28"];
 const VERSION_KEY: &str = "io.modelcontextprotocol/protocolVersion";
+const CAPABILITIES_KEY: &str = "io.modelcontextprotocol/clientCapabilities";
 const SERVER_INFO_KEY: &str = "io.modelcontextprotocol/serverInfo";
 /// The tool list never changes while the server runs.
 const TOOLS_TTL_MS: u64 = 24 * 60 * 60 * 1000;
@@ -29,7 +30,8 @@ const MAX_LINE: u64 = 32 * 1024 * 1024;
 /// Shown to the assistant once per conversation, so it stays short. It
 /// asks the assistant to look before it answers, without being asked to.
 const INSTRUCTIONS: &str = "Magnetite holds the user's tasks, calendar and notes. When a question touches their plans, schedule, \
-deadlines or free time, call agenda first without asking; for what they wrote about something, search notes. Ids from a tool's output \
+deadlines or free time, call agenda first. Follow every partial agenda continuation before answering. If the view changes, restart. \
+If you cannot finish, state that the schedule is incomplete. For what they wrote about something, search notes. Ids from a tool's output \
 work in that tool.";
 
 /// Prompts: the agenda for (days ahead), and how a client lists it. The
@@ -194,7 +196,10 @@ fn respond(msg: Map<String, Value>, call: &mut dyn FnMut(&str, &Value) -> Outcom
     };
     let empty = Map::new();
     let params = msg.get("params").and_then(Value::as_object).unwrap_or(&empty);
-    let requested = params.get("_meta").and_then(|m| m.get(VERSION_KEY)).and_then(Value::as_str);
+    let meta = params.get("_meta");
+    let version = meta.and_then(|m| m.get(VERSION_KEY));
+    let capabilities = meta.and_then(|m| m.get(CAPABILITIES_KEY));
+    let requested = version.and_then(Value::as_str);
     if let Some(v) = requested {
         if !MODERN.contains(&v) && !LEGACY.contains(&v) {
             let supported: Vec<&str> = MODERN.iter().chain(LEGACY.iter()).copied().collect();
@@ -203,6 +208,12 @@ fn respond(msg: Map<String, Value>, call: &mut dyn FnMut(&str, &Value) -> Outcom
                 "error": {"code": -32022, "message": "Unsupported protocol version", "data": {"supported": supported, "requested": v}}
             }));
         }
+    }
+    // Modern requests are self-contained. Legacy clients can still send
+    // unrelated metadata such as progress tokens after initialize.
+    let modern = method == "server/discover" || capabilities.is_some() || version.is_some();
+    if modern && (requested.is_none() || !capabilities.is_some_and(Value::is_object)) {
+        return Some(error(id, -32602, "Expected protocolVersion and clientCapabilities in _meta"));
     }
     let result = match method {
         "initialize" => {
@@ -254,7 +265,12 @@ fn respond(msg: Map<String, Value>, call: &mut dyn FnMut(&str, &Value) -> Outcom
                 Err(why) => return Some(error(id, -32603, &why)),
             };
             let when = if *days == 1 { "today" } else { "the next 7 days" };
-            let mut text = format!("My agenda in Magnetite for {when}:\n\n{}", agenda.trim_end());
+            let mut text = if agenda.starts_with(tools::PARTIAL_AGENDA) {
+                format!("This is only part of my agenda for {when}. Fetch all remaining pages with the agenda tool before answering. \
+                    Restart if the view changes. If you can't finish, say the schedule is incomplete.\n\n{}", agenda.trim_end())
+            } else {
+                format!("My agenda in Magnetite for {when}:\n\n{}", agenda.trim_end())
+            };
             if !question.is_empty() {
                 text = format!("{question}\n\n{text}");
             }
@@ -435,6 +451,35 @@ mod tests {
     }
 
     #[test]
+    fn incomplete_modern_metadata_cannot_dispatch_a_write() {
+        for meta in [
+            json!({VERSION_KEY: MODERN[0]}),
+            json!({CAPABILITIES_KEY: {}}),
+            json!({VERSION_KEY: MODERN[0], CAPABILITIES_KEY: null}),
+            json!({VERSION_KEY: 1, CAPABILITIES_KEY: {}}),
+        ] {
+            let request = json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{
+                "_meta":meta, "name":"tasks", "arguments":{"action":"add","title":"Sample"}
+            }});
+            let response = handle(&request.to_string(), &mut |_, _| panic!("invalid call reached the tool")).unwrap();
+            assert_eq!(response["error"]["code"], -32602);
+        }
+        let legacy = ask(json!({"jsonrpc":"2.0","id":2,"method":"ping","params":{"_meta":{"progressToken":5}}})).unwrap();
+        assert_eq!(legacy["result"], json!({}));
+    }
+
+    #[test]
+    fn both_prompts_flag_partial_agendas_before_the_first_row() {
+        for name in ["today", "week"] {
+            let request = json!({"jsonrpc":"2.0", "id":1, "method":"prompts/get", "params":{"name":name}});
+            let result = handle(&request.to_string(), &mut |_, _| Ok("Partial agenda, rows remaining 1. Continue with agenda days=1 offset=200 view=abc\n".into())).unwrap();
+            let text = result["result"]["messages"][0]["content"]["text"].as_str().unwrap();
+            assert!(text.starts_with("This is only part") && text.contains("Fetch all remaining pages"));
+            assert!(text.contains("offset=200 view=abc"));
+        }
+    }
+
+    #[test]
     fn prompts_hand_over_the_agenda_with_a_question() {
         let init = ask(json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-11-25"}})).unwrap();
         assert_eq!(init["result"]["capabilities"]["prompts"], json!({"listChanged": false}));
@@ -459,7 +504,7 @@ mod tests {
         })
         .unwrap();
         assert_eq!((refused["error"]["code"].clone(), refused["error"]["message"].clone()), (json!(-32603), json!("Assistant access is turned off")));
-        let discover = ask(json!({"jsonrpc": "2.0", "id": 5, "method": "server/discover", "params": {"_meta": {VERSION_KEY: "2026-07-28"}}})).unwrap();
+        let discover = ask(json!({"jsonrpc": "2.0", "id": 5, "method": "server/discover", "params": {"_meta": {VERSION_KEY: "2026-07-28", CAPABILITIES_KEY: {}}}})).unwrap();
         assert_eq!(discover["result"]["capabilities"], json!({"tools": {}, "prompts": {}}));
     }
 

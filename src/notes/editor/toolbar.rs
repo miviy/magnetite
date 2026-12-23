@@ -4,7 +4,61 @@ use crate::customize::Tool;
 use crate::icons::{self, Icon};
 use crate::notes::format::Format;
 use crate::notes::lines::Case;
-use crate::shortcuts::{Action as Shortcut, Keymap};
+use crate::shortcuts::{Action as Shortcut, Chord, Keymap};
+
+/// Which history buttons have something to do.
+#[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
+pub(super) struct HistoryButtons {
+    pub undo: bool,
+    pub redo: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(super) enum HistoryAction {
+    Undo,
+    Redo,
+}
+
+impl HistoryAction {
+    pub(super) fn id(self) -> egui::Id {
+        egui::Id::new(("note_history_button", self))
+    }
+
+    /// What a key press does in a text field, by the same rules as egui's.
+    pub(super) fn from_key(key: egui::Key, modifiers: egui::Modifiers) -> Option<Self> {
+        if !modifiers.matches_logically(egui::Modifiers::COMMAND) {
+            return None;
+        }
+        match key {
+            egui::Key::Z if modifiers.shift => Some(Self::Redo),
+            egui::Key::Z => Some(Self::Undo),
+            egui::Key::Y => Some(Self::Redo),
+            _ => None,
+        }
+    }
+
+    /// The keys shown on the button.
+    fn keys(self) -> String {
+        let modifiers = egui::Modifiers { shift: self == Self::Redo, ..egui::Modifiers::COMMAND };
+        Chord::from_event(egui::Key::Z, modifiers).map(|chord| chord.label()).unwrap_or_default()
+    }
+}
+
+/// Keep the history buttons together, ahead of the customizable tools.
+pub(super) fn history(ui: &mut egui::Ui, buttons: HistoryButtons) -> Option<HistoryAction> {
+    let mut picked = None;
+    for (action, icon, label, enabled) in [
+        (HistoryAction::Undo, Icon::Undo, "Undo", buttons.undo),
+        (HistoryAction::Redo, Icon::Redo, "Redo", buttons.redo),
+    ] {
+        let tip = format!("{label}  {}", action.keys());
+        let response = ui.add_enabled_ui(enabled, |ui| icons::button_with_id(ui, action.id(), icon, false, &tip)).inner;
+        if response.on_disabled_hover_text(tip).clicked() {
+            picked = Some(action);
+        }
+    }
+    picked
+}
 
 /// A command for the open document, applied in its format's own way.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

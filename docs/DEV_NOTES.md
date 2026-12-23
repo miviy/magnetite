@@ -420,6 +420,32 @@ nothing here may lose a file, and nothing may leave the folder half-moved.
   The folder dialog does the same (`FolderDialog::drawn`, `confirm`). Its result goes to
   `st.folder_request`, which the shell takes with `take_folder_request`.
 
+## Saving files (`storage.rs`, `storage/recovery.rs`)
+
+* **One step.** A save writes a new file beside its destination, flushes it, gives it the name in
+  one rename or swap, and flushes the folder. At every moment the name holds a complete file. Never
+  move the original out of the way first, on any platform or drive: a crash in between leaves none.
+* **Which function.** Workspace JSON goes through `Storage::save_*` (`recovery::store`) and notes in
+  the database through `recovery::note`. `atomic_write` is the same step without a
+  record, for exports, marks and the recent files; `atomic_create` never replaces.
+* **Once the name is given, the save has succeeded.** A folder the drive can't flush is a warning
+  (`storage::confirm`, shown in "Check your saved files" or in an assistant's answer), never an error:
+  the caller would repeat the save, or refuse its own file as someone else's edit. (The archive is
+  the exception: `append_records` fails, so that the caller keeps the original.) Don't flush again
+  after a failure; a second flush can report success for data the drive has dropped.
+* **The record** (`.magnetite-save.json` in the top-level folder of the file saved) names the staged
+  `.pending` file, its destination and fingerprints of the content before and after. `recover` runs
+  with the folder lock before anything is loaded, and only finishes a complete staged file whose
+  destination is unchanged. Everything else gets a visible name beside the file. Treat a record as
+  untrusted input, since the folder may have come from elsewhere.
+* The record is best effort: a leftover, damaged or unwritable one must never stop a save, and it
+  isn't flushed, since losing it costs only the edit being saved. The staged file then stays behind.
+* **History comes second.** A version that can't be recorded is a warning; the tasks are saved
+  anyway, and the next change to a task records it. `versions()` skips a row recorded twice.
+* Flush user files with `storage::flush`, not `sync_all`: macOS network shares refuse the latter.
+* To check a change here, stop the program at each file call of a save (`strace -e inject`, also with
+  `renameat2` and `link` failing as on exFAT) and look at what is on disk before and after recovery.
+
 ## Documents from other folders (`notes/outside.rs`, `notes/ui/outside.rs`)
 
 **New file…** (home page, + → New document, palette) uses the system save dialog to
@@ -543,6 +569,10 @@ call runs.
   save is named in the answer (it stays queued, like any edit). With no window the server takes the lock
   for one call and works on the files (`run_on_files`), never moving an unreadable file aside.
   `shell::lock_waiting` retries a busy lock for 3 s for that reason.
+* Window and server must agree on `BRIDGE_VERSION` before dispatch. Bump it for incompatible
+  changes to permissions or tool behavior. When the app opens a shared folder, it migrates
+  `mcp.enabled` to `mcp.enabled_v2` so legacy servers see their default of no access even
+  after the window releases the lock. Keep old permission choices during migration.
 * Tools work on plain stores (`tools::Cx`), never on `AppState`, with one exception:
   **`manage.rs`** runs notes `move`, `delete` and `links` on an `AppState`, through the sidebar's
   own operations in `notes/ui/manage.rs` (`rename_item`, `move_into`, `send_to_trash`,
@@ -561,8 +591,13 @@ call runs.
   That covers memory only: a note call can leave a folder it made, and a later save can still
   fail. Note changes go through `NoteStore::rewrite` / `create_file`, which keep versions; a task
   or whole event deleted in the window gets an Undo toast.
-* Unknown fields and actions are errors that list the valid ones: the assistant fixes its call
-  instead of silently doing nothing.
+* Unknown fields and actions are errors. Keep `tools::write_fields` aligned with write actions.
+  Disallow misplaced filters before saving the open note. A recurring deletion needs a date or
+  explicit `series=true`. Resolve a folder with a trailing slash if a note matches too.
+* Agenda pages keep dates on continuation pages. Each nonzero offset requires the same `view`
+  fingerprint of the visible schedule. Both prompts must flag partial results. Note reads use 1-based
+  lines and Unicode scalar columns. Edits match the LF read view and keep original bytes outside
+  the match. The first newline sets the style for inserted text in mixed files.
 * `server::serve` runs calls one at a time while a thread reads stdin, so a
   `notifications/cancelled` drops a call still in the queue and keeps back the answer of the one
   running. A call that has started always finishes; a change is never stopped halfway.
@@ -810,6 +845,12 @@ numbers in place.
   the editor's own history of text splices (500 steps / 8 MB); switching modes or a change from
   outside starts it over, except changes it records (`changed_outside`: picture drops and menus,
   a box ticked in reading view).
+* The Undo and Redo buttons (`toolbar::history`) stay at the left of the note bar, outside the
+  customizable tools, and take the same steps as the keys. In source editing the history is the
+  `TextEdit`'s own: `step_history` passes over its points where only the caret moved, and
+  `SourceHistory` remembers whether there is more to undo or redo, because reading the
+  `TextEdit`'s history copies every text in it. That is done for a step, an editor command
+  (`checkpoint`) or links rewritten from outside, never for a frame or plain typing.
 * Pictures come from `notes/images`, as in the source editor and reading view (see "Images in
   notes" below). A plain line of nothing but images (`rich::pictures_line`) is a block of
   pictures; images in a line or table are drawn under it (`Formatted::place_pictures`), lined up

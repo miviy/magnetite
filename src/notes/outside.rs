@@ -577,6 +577,7 @@ impl OutsideDoc {
             return Err(changed.into());
         }
         Version::of_path(&real).and_then(|now| unchanged_since(&now, &meta)).map_err(|_| changed)?;
+        crate::storage::confirm(&real);
         Ok(Self::from_text(real, meta, String::new(), true))
     }
 
@@ -1285,7 +1286,7 @@ fn put(mut file: &File, bytes: &[u8]) -> io::Result<()> {
     // Cut what is left of a longer text only after the new one is written:
     // the file is never empty on the way.
     file.set_len(bytes.len() as u64)?;
-    file.sync_all()
+    crate::storage::flush(file)
 }
 
 /// Replace the file at `path` (described by `meta`) with `file`, the new
@@ -1312,11 +1313,12 @@ fn replace(path: &Path, meta: &Version, tmp: &Path, mut file: File, bytes: &[u8]
         }
         // Again: an access list the new file was given can change its mode.
         file.set_permissions(meta.permissions())?;
-        file.sync_all()?;
+        crate::storage::flush(&file)?;
         let written = file.metadata()?;
         drop(file);
         unchanged_since(&Version::of_path(path)?, meta)?;
-        fs::rename(tmp, path)?;
+        crate::storage::replace_file(tmp, path)?;
+        crate::storage::confirm(path);
         Ok(Some(written))
     })();
     if !matches!(result, Ok(Some(_))) {
@@ -1400,7 +1402,7 @@ fn create_file(path: &Path, bytes: &[u8], permissions: Option<&fs::Permissions>)
         if let Some(p) = permissions {
             file.set_permissions(p.clone())?;
         }
-        file.sync_all()?;
+        crate::storage::flush(&file)?;
         let written = file.metadata()?;
         drop(file);
         rename_no_replace(&tmp, path)?;

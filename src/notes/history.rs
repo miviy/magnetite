@@ -125,11 +125,11 @@ fn next_seq(versions: &[Version], at: NaiveDateTime) -> u32 {
 }
 
 fn create_private_dir(dir: &Path) -> io::Result<()> {
+    #[cfg_attr(not(unix), allow(unused_mut))]
     let mut builder = fs::DirBuilder::new();
-    builder.recursive(true);
     #[cfg(unix)]
     std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
-    builder.create(dir)
+    crate::storage::ensure_dir_with(dir, &builder)
 }
 
 fn not_a_note() -> io::Error {
@@ -266,7 +266,7 @@ impl NoteStore {
         let path = self.abs(&note.rel)?;
         let current = fs::read(&path)?;
         self.keep_version(&note.rel, &current, self.mtime(&note.rel).map(local), None)?;
-        atomic_write(&path, &restored)?;
+        crate::storage::recovery::note(&self.root, &path, &restored, Some(&current))?;
         // Only a marker: the restored text is the note itself, and the text
         // it replaced was kept above.
         let _ = self.keep_version(&note.rel, &restored, None, Some(version.at));
@@ -360,7 +360,9 @@ impl NoteStore {
             if super::equivalent_name(&src_rel, &dst_rel)
                 && fs::symlink_metadata(&dst).is_ok_and(|meta| file_identity(&meta) == file_identity(&src_meta))
             {
-                return fs::rename(&src, &dst);
+                fs::rename(&src, &dst)?;
+                crate::storage::sync_move(&src, &dst);
+                return Ok(());
             }
             match rename_no_replace(&src, &dst) {
                 Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}

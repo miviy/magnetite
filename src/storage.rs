@@ -25,6 +25,8 @@
 //!   .magnetite.lock     one window or assistant writes at a time
 //! ```
 
+pub(crate) mod recovery;
+
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufRead, BufReader, BufWriter, Write};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -144,13 +146,23 @@ pub(crate) fn same_file(a: &fs::Metadata, b: &fs::Metadata) -> bool {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    // Fail flushes only once the named test file or directory is visible.
+    static FAIL_AFTER: std::cell::RefCell<Option<PathBuf>> = const { std::cell::RefCell::new(None) };
+}
+
 /// Make the names in folder `dir` (a file just put there, say) last through
-/// a power cut. Unix only: elsewhere the file system keeps them already. A
+/// a power cut where the operating system supports directory sync. A
 /// drive that can't flush a folder says so, and has nothing more to do.
 pub fn sync_dir(dir: &Path) -> io::Result<()> {
+    #[cfg(test)]
+    if FAIL_AFTER.with_borrow(|p| p.as_ref().is_some_and(|path| path.parent() == Some(dir) && path.exists())) {
+        return Err(io::Error::other("simulated directory flush failure"));
+    }
     #[cfg(unix)]
     {
-        match File::open(dir)?.sync_all() {
+        match flush(&File::open(dir)?) {
             Err(e) if matches!(e.kind(), io::ErrorKind::InvalidInput | io::ErrorKind::Unsupported) => Ok(()),
             other => other,
         }
@@ -160,6 +172,20 @@ pub fn sync_dir(dir: &Path) -> io::Result<()> {
         let _ = dir;
         Ok(())
     }
+}
+
+/// Flush what `file` holds to the drive. On macOS that asks the drive itself
+/// to finish, which network shares and some other volumes don't take: there
+/// it is an ordinary flush, rather than a save that never works.
+pub(crate) fn flush(file: &File) -> io::Result<()> {
+    let result = file.sync_all();
+    #[cfg(target_os = "macos")]
+    if matches!(&result, Err(e) if matches!(e.raw_os_error(), Some(libc::ENOTSUP | libc::ENOTTY | libc::EINVAL))) {
+        use std::os::fd::AsRawFd;
+        // SAFETY: the descriptor stays open for the call.
+        return if unsafe { libc::fsync(file.as_raw_fd()) } == 0 { Ok(()) } else { Err(io::Error::last_os_error()) };
+    }
+    result
 }
 
 /// Flush the names in folder `dir` to the drive, and say so only if the
@@ -185,39 +211,121 @@ pub fn flush_dir(dir: &Path) -> io::Result<()> {
     }
 }
 
-/// Write `bytes` to `path` atomically: write a sibling temp file, fsync it,
+// Problems that don't undo a change already on disk, for the user to read.
+// The window and the offline assistant collect them on their own thread.
+thread_local! {
+    static WARNINGS: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+pub(crate) fn warn(message: String) {
+    WARNINGS.with_borrow_mut(|messages| messages.push(message));
+}
+
+pub(crate) fn take_warnings() -> Vec<String> {
+    WARNINGS.with_borrow_mut(std::mem::take)
+}
+
+/// Make the name just given to `path` last. The change is already visible,
+/// so a drive that can't confirm it is a warning, never a failed save that
+/// would be repeated.
+pub(crate) fn confirm(path: &Path) {
+    if let Err(e) = sync_dir(parent_dir(path)) {
+        warn(format!("{} was saved, but the drive couldn't confirm it. Check it before shutting down ({e}).", path.display()));
+    }
+}
+
+fn parent_dir(path: &Path) -> &Path {
+    path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."))
+}
+
+/// `create_dir_all`, making each new folder's name last: flushing a file in
+/// a new folder doesn't preserve the folder's own name.
+pub(crate) fn ensure_dir(dir: &Path) -> io::Result<()> {
+    ensure_dir_with(dir, &fs::DirBuilder::new())
+}
+
+pub(crate) fn ensure_dir_with(dir: &Path, builder: &fs::DirBuilder) -> io::Result<()> {
+    if dir.as_os_str().is_empty() || dir.is_dir() { return Ok(()); }
+    let parent = parent_dir(dir);
+    if parent != dir { ensure_dir_with(parent, builder)?; }
+    match builder.create(dir) {
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists && dir.is_dir() => return Ok(()),
+        result => result?,
+    }
+    confirm(dir);
+    Ok(())
+}
+
+/// Write `bytes` to `path` atomically: write a sibling temp file, flush it,
 /// then rename over the target. A crash mid-write never leaves a truncated
 /// file behind. Parent directories are created as needed.
 pub fn atomic_write(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    write_unconfirmed(path, bytes)?;
+    confirm(path);
+    Ok(())
+}
+
+/// [`atomic_write`] for a caller that flushes the folder itself, to tell a
+/// failed write from one the drive didn't confirm.
+pub(crate) fn write_unconfirmed(path: &Path, bytes: &[u8]) -> io::Result<()> {
     atomic_replace(path, Commit::Replace, |writer| writer.write_all(bytes))
 }
 
 /// Like [`atomic_write`], but fails with `AlreadyExists` instead of replacing
 /// a file that already exists at `path`, even one created during the write.
 pub fn atomic_create(path: &Path, bytes: &[u8]) -> io::Result<()> {
-    atomic_replace(path, Commit::Create, |writer| writer.write_all(bytes))
+    atomic_replace(path, Commit::Create, |writer| writer.write_all(bytes))?;
+    confirm(path);
+    Ok(())
 }
 
 /// Rename `src` to `dst`, failing with `AlreadyExists` when `dst` exists. The
 /// check and the rename are one operation where the platform supports it.
 pub fn rename_no_replace(src: &Path, dst: &Path) -> io::Result<()> {
-    // Windows moves without replacing on every local file system (exFAT and
-    // FAT too) when not told to replace.
+    rename_exclusive(src, dst)?;
+    sync_move(src, dst);
+    Ok(())
+}
+
+/// A successful move must never look like a collision or fail halfway
+/// through updating links. Flush the destination first, then the source.
+pub(crate) fn sync_move(src: &Path, dst: &Path) {
+    let destination = parent_dir(dst);
+    let source = parent_dir(src);
+    for dir in std::iter::once(destination).chain((source != destination).then_some(source)) {
+        if let Err(e) = sync_dir(dir) {
+            warn(format!("Moved {} to {}, but the drive couldn't confirm the change in {} ({e}).", src.display(), dst.display(), dir.display()));
+        }
+    }
+}
+
+#[cfg(windows)]
+fn windows_move(src: &Path, dst: &Path, replace: bool) -> io::Result<()> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Storage::FileSystem::{MoveFileExW, MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH};
+    let wide = |p: &Path| p.as_os_str().encode_wide().chain(Some(0)).collect::<Vec<u16>>();
+    let (from, to) = (wide(src), wide(dst));
+    if from[..from.len() - 1].contains(&0) || to[..to.len() - 1].contains(&0) {
+        return Err(io::ErrorKind::InvalidInput.into());
+    }
+    let flags = MOVEFILE_WRITE_THROUGH | if replace { MOVEFILE_REPLACE_EXISTING } else { 0 };
+    // SAFETY: both arguments are valid NUL-terminated wide paths that outlive the call.
+    if unsafe { MoveFileExW(from.as_ptr(), to.as_ptr(), flags) } != 0 {
+        Ok(())
+    } else {
+        Err(io::Error::last_os_error())
+    }
+}
+
+/// [`rename_no_replace`] without flushing the folders.
+fn rename_exclusive(src: &Path, dst: &Path) -> io::Result<()> {
     #[cfg(windows)]
     {
-        use std::os::windows::ffi::OsStrExt;
-        use windows_sys::Win32::Foundation::{ERROR_INVALID_FUNCTION, ERROR_NOT_SUPPORTED};
-        use windows_sys::Win32::Storage::FileSystem::MoveFileExW;
-        let wide = |p: &Path| p.as_os_str().encode_wide().chain(Some(0)).collect::<Vec<u16>>();
-        let (from, to) = (wide(src), wide(dst));
-        // SAFETY: both arguments are valid NUL-terminated wide paths that
-        // outlive the call.
-        if unsafe { MoveFileExW(from.as_ptr(), to.as_ptr(), 0) } != 0 {
-            return Ok(());
-        }
-        let error = io::Error::last_os_error();
+        use windows_sys::Win32::Foundation::{ERROR_FILENAME_EXCED_RANGE, ERROR_INVALID_FUNCTION, ERROR_NOT_SUPPORTED};
+        let Err(error) = windows_move(src, dst, false) else { return Ok(()) };
         // A network share that can't move this way takes the way below.
-        if !matches!(error.raw_os_error(), Some(e) if e == ERROR_INVALID_FUNCTION as i32 || e == ERROR_NOT_SUPPORTED as i32) {
+        if !matches!(error.raw_os_error(), Some(e) if e == ERROR_FILENAME_EXCED_RANGE as i32
+            || e == ERROR_INVALID_FUNCTION as i32 || e == ERROR_NOT_SUPPORTED as i32) {
             return Err(error);
         }
     }
@@ -243,6 +351,23 @@ pub fn rename_no_replace(src: &Path, dst: &Path) -> io::Result<()> {
         }
     }
     rename_claiming(src, dst)
+}
+
+/// Give a finished temporary file its name if that is free. Where the folder
+/// lets files be made but not renamed, a second name does it, and the
+/// temporary one is left behind.
+fn publish_new(tmp: &Path, path: &Path) -> io::Result<()> {
+    match rename_exclusive(tmp, path) {
+        Err(e) if e.kind() == io::ErrorKind::PermissionDenied => match fs::hard_link(tmp, path) {
+            Ok(()) => {
+                let _ = fs::remove_file(tmp);
+                Ok(())
+            }
+            Err(link) if link.kind() == io::ErrorKind::AlreadyExists => Err(link),
+            Err(_) => Err(e),
+        },
+        result => result,
+    }
 }
 
 /// `rename_no_replace` without an exclusive rename. A file is hard-linked
@@ -337,10 +462,14 @@ enum Commit {
 /// permissions of the file it replaces. Its name (`.magnetite-<pid>-<n>.tmp`)
 /// is never another writer's.
 pub(crate) fn temp_file_in(dir: &Path) -> io::Result<(PathBuf, File)> {
+    new_temp(dir, "tmp")
+}
+
+fn new_temp(dir: &Path, extension: &str) -> io::Result<(PathBuf, File)> {
     static NEXT: AtomicU64 = AtomicU64::new(0);
     loop {
         let serial = NEXT.fetch_add(1, Ordering::Relaxed);
-        let tmp = dir.join(format!(".magnetite-{}-{serial}.tmp", std::process::id()));
+        let tmp = dir.join(format!(".magnetite-{}-{serial}.{extension}", std::process::id()));
         let mut options = OpenOptions::new();
         options.write(true).create_new(true);
         // Private until the data is complete; the destination's own access
@@ -357,34 +486,24 @@ pub(crate) fn temp_file_in(dir: &Path) -> io::Result<(PathBuf, File)> {
 
 /// Build the replacement beside its destination. Each writer owns a distinct
 /// temporary file, so interrupted or simultaneous writes cannot share a buffer.
-fn atomic_replace<T>(path: &Path, commit: Commit, write: impl FnOnce(&mut BufWriter<File>) -> io::Result<T>) -> io::Result<T> {
-    let parent = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
-    fs::create_dir_all(parent)?;
+/// The caller flushes the folder.
+fn atomic_replace(path: &Path, commit: Commit, write: impl FnOnce(&mut BufWriter<File>) -> io::Result<()>) -> io::Result<()> {
+    let parent = parent_dir(path);
+    ensure_dir(parent)?;
     let (tmp, file) = temp_file_in(parent)?;
     let result = (|| {
         let mut writer = BufWriter::new(file);
-        let result = write(&mut writer)?;
+        write(&mut writer)?;
         writer.flush()?;
         if let Ok(meta) = fs::metadata(path) {
             writer.get_ref().set_permissions(meta.permissions())?;
         }
-        writer.get_ref().sync_all()?;
+        flush(writer.get_ref())?;
         drop(writer);
         match commit {
-            Commit::Replace => fs::rename(&tmp, path)?,
-            // A hard link publishes the complete file only if the name is free.
-            // Volumes without hard links (exFAT, some network shares) use the
-            // exclusive rename instead, which moves the temporary file.
-            Commit::Create => match fs::hard_link(&tmp, path) {
-                Ok(()) => {
-                    // The destination is already published. Cleanup is best effort.
-                    let _ = fs::remove_file(&tmp);
-                }
-                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => return Err(e),
-                Err(_) => rename_no_replace(&tmp, path)?,
-            },
+            Commit::Replace => replace_file(&tmp, path),
+            Commit::Create => publish_new(&tmp, path),
         }
-        Ok(result)
     })();
     if result.is_err() {
         let _ = fs::remove_file(&tmp);
@@ -392,18 +511,47 @@ fn atomic_replace<T>(path: &Path, commit: Commit, write: impl FnOnce(&mut BufWri
     result
 }
 
+/// Rename `tmp` over `path` in one step.
+pub(crate) fn replace_file(tmp: &Path, path: &Path) -> io::Result<()> {
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::Foundation::{ERROR_FILENAME_EXCED_RANGE, ERROR_INVALID_FUNCTION, ERROR_NOT_SUPPORTED};
+        // std also handles long paths that require the extended Windows spelling.
+        match windows_move(tmp, path, true) {
+            Err(e) if matches!(e.raw_os_error(), Some(n) if n == ERROR_FILENAME_EXCED_RANGE as i32
+                || n == ERROR_INVALID_FUNCTION as i32 || n == ERROR_NOT_SUPPORTED as i32) => {}
+            result => return result,
+        }
+    }
+    fs::rename(tmp, path)
+}
+
+/// Rename just the old opt-in, preserving unrelated and unknown settings.
+/// A server that predates the safer deletion and read rules defaults to
+/// disabled without the original key. Only the window migrates the file.
+fn upgrade_assistant_access(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    let mut settings: serde_json::Value = serde_json::from_slice(bytes)?;
+    if let Some(mcp) = settings.get_mut("mcp").and_then(serde_json::Value::as_object_mut) {
+        if let Some(enabled) = mcp.remove("enabled") {
+            mcp.insert("enabled_v2".into(), enabled);
+            atomic_write(path, &serde_json::to_vec_pretty(&settings)?)?;
+        }
+    }
+    Ok(())
+}
+
 /// When a previous file could not be read, only publish new data after its
 /// owner moves it aside. A concurrent restore keeps its contents.
 fn save_after_load(path: &Path, bytes: &[u8], unreadable: &std::cell::Cell<bool>) -> io::Result<()> {
     if !unreadable.get() {
-        return atomic_write(path, bytes);
+        return recovery::store(path, bytes, false);
     }
     let exists_error = || io::Error::new(io::ErrorKind::AlreadyExists,
         format!("Move the unreadable {} to a backup before saving.", path.display()));
     if path.try_exists()? {
         return Err(exists_error());
     }
-    atomic_replace(path, Commit::Create, |out| out.write_all(bytes)).map_err(|error| {
+    recovery::store(path, bytes, true).map_err(|error| {
         if error.kind() == io::ErrorKind::AlreadyExists { exists_error() } else { error }
     })?;
     unreadable.set(false);
@@ -470,7 +618,7 @@ impl Storage {
     pub fn ensure_dirs(&self) -> io::Result<()> {
         let mut result = Ok(());
         for dir in SUBFOLDERS {
-            if let Err(e) = fs::create_dir_all(self.root.join(dir)) {
+            if let Err(e) = ensure_dir(&self.root.join(dir)) {
                 result = result.and(Err(e));
             }
         }
@@ -528,8 +676,7 @@ impl Storage {
     fn quarantine(&self, path: &Path) -> io::Result<PathBuf> {
         let stamp = chrono::Local::now().format("%Y%m%d-%H%M%S-%f");
         let backup = path.with_extension(format!("json.corrupt-{stamp}"));
-        if backup.try_exists()? { return Err(io::Error::other("Backup already exists")); }
-        fs::rename(path, &backup)?;
+        rename_no_replace(path, &backup)?;
         Ok(backup)
     }
 
@@ -683,7 +830,18 @@ impl Storage {
         self.settings_file_unreadable.set(false);
         let error = match fs::read(&path) {
             Ok(bytes) => match serde_json::from_slice::<Settings>(&bytes) {
-                Ok(settings) => return (sanitize_settings(settings), None),
+                Ok(settings) => {
+                    // Once the window closes, a still-running older MCP server
+                    // can take the folder lock again. Retire its opt-in first.
+                    let warning = if settings.mcp.enabled {
+                        upgrade_assistant_access(&path, &bytes).err().map(|e| {
+                            format!("Could not update assistant settings ({e}). Quit older assistants before closing Magnetite.")
+                        })
+                    } else {
+                        None
+                    };
+                    return (sanitize_settings(settings), warning);
+                }
                 Err(error) => match self.quarantine(&path) {
                     Ok(backup) => {
                         // The recovery defaults must not replace a settings file restored meanwhile.
@@ -754,7 +912,10 @@ impl Storage {
             match fs::symlink_metadata(&path) {
                 Ok(meta) if !meta.is_dir() => return Err(io::Error::other(format!("Archive/{kind} needs ordinary folders"))),
                 Err(e) if e.kind() == io::ErrorKind::NotFound => {
-                    if create { fs::create_dir(&path)?; }
+                    if create {
+                        fs::create_dir(&path)?;
+                        confirm(&path);
+                    }
                 }
                 Err(e) => return Err(e),
                 _ => {}
@@ -832,7 +993,7 @@ impl Storage {
             Ok(())
         })?;
         #[cfg(unix)]
-        dir.sync_all().map_err(|e| io::Error::other(format!("Archive published but not confirmed on disk. Both copies were kept. Retry after fixing the drive error ({e}).")))?;
+        flush(&dir).map_err(|e| io::Error::other(format!("Archive published but not confirmed on disk. Both copies were kept. Retry after fixing the drive error ({e}).")))?;
         Ok(())
     }
 
@@ -911,12 +1072,7 @@ pub fn record_bytes(line: &[u8]) -> &[u8] {
 
 /// Stable fingerprint of one archive record (FNV-1a over its bytes).
 pub fn record_fingerprint(record: &[u8]) -> u64 {
-    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
-    for b in record_bytes(record) {
-        h ^= *b as u64;
-        h = h.wrapping_mul(0x0100_0000_01b3);
-    }
-    h
+    recovery::fingerprint(record_bytes(record))
 }
 
 /// The title bar preference alone, read before the window exists. Unlike
@@ -1458,6 +1614,78 @@ mod tests {
     }
 
     #[test]
+    fn a_move_reports_an_unconfirmed_destination_without_repeating_the_move() {
+        let dir = tmpdir("move-confirmation");
+        let from = dir.join("A");
+        let to = dir.join(NOTES_DIR).join("B");
+        fs::write(&from, b"text").unwrap();
+        FAIL_AFTER.set(Some(to.clone()));
+        rename_no_replace(&from, &to).unwrap();
+        FAIL_AFTER.set(None);
+        assert!(!from.exists());
+        assert_eq!(fs::read(to).unwrap(), b"text");
+        assert!(take_warnings().iter().any(|m| m.contains(NOTES_DIR)));
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_drive_that_cannot_confirm_a_save_warns_and_the_save_stands() {
+        let dir = tmpdir("confirmation");
+        let storage = Storage::new(dir.clone());
+        let path = storage.tasks_path();
+        let (mut store, _) = storage.load_tasks();
+        let id = store.add_task(store.inbox_id(), "Once");
+        storage.task_file_unreadable.set(true);
+        FAIL_AFTER.set(Some(path.clone()));
+        storage.save_tasks(&mut store).unwrap();
+        FAIL_AFTER.set(None);
+        assert_eq!(take_warnings().len(), 1);
+        assert!(!store.dirty && !storage.task_file_unreadable.get(), "it is this session's file now");
+        assert_eq!(storage.load_tasks().0.task(id).unwrap().title, "Once");
+        assert!(recovery::recover(&dir).is_empty());
+        store.task_mut(id).unwrap().title = "Twice".into();
+        storage.save_tasks(&mut store).unwrap();
+        assert_eq!(storage.load_tasks().0.task(id).unwrap().title, "Twice");
+
+        let notebook = storage.notes_root().join("Later");
+        FAIL_AFTER.set(Some(notebook.clone()));
+        ensure_dir(&notebook.join("Nested")).unwrap();
+        FAIL_AFTER.set(None);
+        assert!(notebook.join("Nested").is_dir());
+        assert_eq!(take_warnings().len(), 1);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_linked_file_or_folder_can_still_be_saved() {
+        let dir = tmpdir("linked-json");
+        let storage = Storage::new(dir.clone());
+        let elsewhere = plain_dir("linked-json-target");
+        fs::write(elsewhere.join("settings.json"), "{}").unwrap();
+        std::os::unix::fs::symlink(elsewhere.join("settings.json"), storage.settings_path()).unwrap();
+        storage.save_settings(&Settings { zoom: 1.25, ..Default::default() }).unwrap();
+        assert_eq!(storage.load_settings().0.zoom, 1.25);
+        fs::remove_dir(dir.join(TASKS_DIR)).unwrap();
+        std::os::unix::fs::symlink(&elsewhere, dir.join(TASKS_DIR)).unwrap();
+        let (mut store, _) = storage.load_tasks();
+        for title in ["First", "Second"] {
+            store.add_task(store.inbox_id(), title);
+            storage.save_tasks(&mut store).unwrap();
+        }
+        assert_eq!(storage.load_tasks().0.tasks.len(), 2);
+        assert!(take_warnings().is_empty());
+        for d in [dir, elsewhere] { fs::remove_dir_all(d).unwrap(); }
+    }
+
+    #[test]
+    fn unknown_resume_choice_keeps_the_rest_of_settings() {
+        let s: Settings = serde_json::from_str(r#"{"zoom":1.25,"resume":{"selection":{"Smart":"Future"}}}"#).unwrap();
+        assert!(s.resume.is_none());
+        assert_eq!(s.zoom, 1.25);
+    }
+
+    #[test]
     fn recovery_defaults_do_not_replace_settings_restored_after_quarantine() {
         let dir = tmpdir("settings-restored");
         let storage = Storage::new(dir.clone());
@@ -1530,7 +1758,7 @@ mod tests {
         }).unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::AlreadyExists);
         assert_eq!(fs::read(&path).unwrap(), b"restored original");
-        assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
+        assert!(fs::read_dir(&dir).unwrap().all(|e| e.unwrap().path().extension() != Some("tmp".as_ref())));
         fs::remove_dir_all(dir).unwrap();
     }
 

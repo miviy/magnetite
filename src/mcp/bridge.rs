@@ -46,15 +46,23 @@ const MAX_MESSAGE: u64 = 32 * 1024 * 1024;
 const PICK_UP: Duration = Duration::from_secs(20);
 /// How long a caller keeps trying to reach the window or take the lock.
 const REACH: Duration = Duration::from_secs(5);
+/// Bump when an older executor could interpret an operation differently.
+/// Older endpoints and requests without this field deserialize as zero.
+const BRIDGE_VERSION: u32 = 2;
+const INCOMPATIBLE: &str = "Magnetite and its MCP server use different versions. Update Magnetite and restart both the app and the assistant. Nothing was changed.";
 
 #[derive(Serialize, Deserialize)]
 struct Endpoint {
+    #[serde(default)]
+    version: u32,
     port: u16,
     token: String,
 }
 
 #[derive(Serialize, Deserialize)]
 struct Request {
+    #[serde(default)]
+    version: u32,
     token: String,
     tool: String,
     args: Value,
@@ -127,7 +135,7 @@ pub fn listen(root: &Path, wake: impl Fn() + Send + 'static) -> io::Result<Liste
     let token = new_token();
     let path = root.join(ENDPOINT_FILE);
     let port = socket.local_addr()?.port();
-    let endpoint = Endpoint { port, token: token.clone() };
+    let endpoint = Endpoint { version: BRIDGE_VERSION, port, token: token.clone() };
     // A file left behind may be readable by others; atomic_write would copy
     // its permissions. Without one, the new file stays readable only by the user.
     match fs::remove_file(&path) {
@@ -177,6 +185,7 @@ struct Closed;
 fn serve_one(stream: TcpStream, request: Option<Request>, token: &str, tx: &mpsc::Sender<Job>, wake: &dyn Fn()) -> Result<(), Closed> {
     let mut closed = false;
     let outcome = match request {
+        Some(r) if r.version != BRIDGE_VERSION => Err(INCOMPATIBLE.into()),
         Some(r) if same(&r.token, token) => {
             let state = Arc::new(AtomicU8::new(PENDING));
             let (reply, answer) = mpsc::channel();
@@ -260,6 +269,25 @@ fn read_line(reader: &mut impl BufRead) -> io::Result<Option<Vec<u8>>> {
 
 /// Run a call in the window, on the data it shows.
 pub fn run_in_app(st: &mut AppState, tool: &str, args: &Value) -> Outcome {
+    // Only warnings from this call belong in its response. The window
+    // must still present those and all earlier warnings.
+    let earlier = storage::take_warnings();
+    let mut outcome = dispatch(st, tool, args);
+    let warnings = storage::take_warnings();
+    add_warnings(&mut outcome, &warnings);
+    for warning in earlier.into_iter().chain(warnings) { storage::warn(warning); }
+    outcome
+}
+
+fn add_warnings(outcome: &mut Outcome, warnings: &[String]) {
+    let text = match outcome { Ok(text) | Err(text) => text };
+    for warning in warnings {
+        text.push('\n');
+        text.push_str(warning);
+    }
+}
+
+fn dispatch(st: &mut AppState, tool: &str, args: &Value) -> Outcome {
     // Before anything else, saving the open note included. tools::call
     // checks again; this one also tells the user.
     if let Err(refused) = access::check(&st.settings.mcp, tool, args) {
@@ -268,7 +296,11 @@ pub fn run_in_app(st: &mut AppState, tool: &str, args: &Value) -> Outcome {
         }
         return Err(refused.message());
     }
-    let writes = tools::writes(tool, args);
+    let writes = tools::check_write(tool, args)?;
+    let manage = manage::handles(tool, args);
+    if manage {
+        st.notes.scan();
+    }
     let mut args = std::borrow::Cow::Borrowed(args);
     // The note the call changes, and its content hash before the change.
     let mut target: Option<(String, u64)> = None;
@@ -278,7 +310,11 @@ pub fn run_in_app(st: &mut AppState, tool: &str, args: &Value) -> Outcome {
             let path = args.get("path").and_then(Value::as_str).filter(|_| action(args) != "create");
             path.and_then(|p| tools::resolve_note(&st.notes, p).ok())
         };
-        let named = existing(&args, st);
+        let named = if manage {
+            Some(manage::resolve_item(st, args.get("path").and_then(Value::as_str).ok_or("path is required")?)?)
+        } else {
+            existing(&args, st)
+        };
         let open_rel = st.open_note.as_ref().map(|n| n.rel.clone());
         if st.open_note.as_ref().is_some_and(|n| n.is_dirty()) {
             if !st.save_open_note() {
@@ -297,13 +333,14 @@ pub fn run_in_app(st: &mut AppState, tool: &str, args: &Value) -> Outcome {
                 }
             }
         }
-        target = existing(&args, st).and_then(|rel| st.notes.open(&rel).ok().map(|n| (rel, n.saved_hash)));
+        if !manage {
+            target = existing(&args, st).and_then(|rel| st.notes.open(&rel).ok().map(|n| (rel, n.saved_hash)));
+        }
     }
     let args = args.as_ref();
     // What a deletion would take away, for its Undo.
     let task_before = (tool == "tasks" && action(args) == "delete").then(|| id(args).and_then(|id| st.store.task(id).cloned())).flatten();
     let event_before = (tool == "calendar" && action(args) == "delete").then(|| id(args).and_then(|id| st.events.event(id).cloned())).flatten();
-    let manage = manage::handles(tool, args);
     let (mut outcome, touched) = if manage {
         // Renaming, moving and trashing go the sidebar's way, on the live state.
         (manage::call(st, args), Vec::new())
@@ -413,7 +450,8 @@ pub fn run(root: &Path, tool: &str, args: &Value) -> Outcome {
     loop {
         match storage::lock_data_dir(root) {
             Ok(lock) => {
-                let outcome = run_on_files(root, tool, args);
+                let mut outcome = run_on_files(root, tool, args);
+                add_warnings(&mut outcome, &storage::take_warnings());
                 drop(lock);
                 return outcome;
             }
@@ -453,13 +491,16 @@ enum Reach {
 }
 
 fn ask_window(endpoint: &Endpoint, tool: &str, args: &Value) -> Result<Outcome, Reach> {
+    if endpoint.version != BRIDGE_VERSION {
+        return Ok(Err(INCOMPATIBLE.into()));
+    }
     let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, endpoint.port));
     let stream = TcpStream::connect_timeout(&addr, Duration::from_secs(1)).map_err(|_| Reach::NotThere)?;
     let lost = Reach::Lost;
     stream.set_write_timeout(Some(Duration::from_secs(5))).map_err(lost)?;
     // The window gets PICK_UP to start, then up to a minute to finish.
     stream.set_read_timeout(Some(PICK_UP + Duration::from_secs(70))).map_err(lost)?;
-    let request = Request { token: endpoint.token.clone(), tool: tool.to_owned(), args: args.clone() };
+    let request = Request { version: BRIDGE_VERSION, token: endpoint.token.clone(), tool: tool.to_owned(), args: args.clone() };
     let mut bytes = serde_json::to_vec(&request).map_err(|e| lost(io::Error::other(e)))?;
     bytes.push(b'\n');
     (&stream).write_all(&bytes).map_err(lost)?;
@@ -473,33 +514,34 @@ fn ask_window(endpoint: &Endpoint, tool: &str, args: &Value) -> Result<Outcome, 
 /// can't be read is reported and left exactly as it is (the window moves
 /// such a file aside when it opens; a call shouldn't).
 fn run_on_files(root: &Path, tool: &str, args: &Value) -> Outcome {
+    if storage::recovery::pending(root, tool) {
+        return Err("Open Magnetite to finish an interrupted save before using assistants.".into());
+    }
     let storage = Storage::new(root.to_path_buf());
     let settings = read_settings(&storage)?;
     // Before any file is read for the call. tools::call checks again.
     access::check(&settings.mcp, tool, args).map_err(|r| r.message())?;
+    let writes = tools::check_write(tool, args)?;
     if manage::handles(tool, args) {
         return manage_on_files(storage, settings, args);
     }
     // A link is written by the name it is found by, old names included.
-    let needs_tasks = matches!(tool, "agenda" | "tasks") || (tool == "notes" && action(args) == "link");
-    let needs_events = matches!(tool, "agenda" | "calendar");
+    let needs_tasks = tool == "tasks" || (tool == "agenda" && settings.mcp.tasks_read) || (tool == "notes" && action(args) == "link");
+    let needs_events = tool == "calendar" || (tool == "agenda" && settings.mcp.calendar_read);
     let mut store = if needs_tasks { read_tasks(&storage)? } else { TaskStore::default() };
     let mut events = if needs_events { read_events(&storage)? } else { EventStore::default() };
     let mut notes = NoteStore::new(storage.notes_root());
     notes.image_folder = crate::notes::images::attach::clean_folder(&settings.image_folder)
         .unwrap_or_else(|| crate::model::DEFAULT_IMAGE_FOLDER.to_owned());
     notes.markdown_in_text = settings.markdown_in_text;
-    let loaded_at = fs::metadata(storage.tasks_path())
-        .and_then(|m| m.modified())
-        .map_or_else(|_| crate::model::now(), |t| chrono::DateTime::<chrono::Local>::from(t).naive_local());
-    let mut history = TaskHistory::new(storage.task_history_path(), &store, loaded_at);
+    let mut history = (writes && tool == "tasks").then(|| task_history(&storage, &store));
     let mut cx = Cx { store: &mut store, events: &mut events, notes: &mut notes, settings: &settings, now: crate::model::now(), touched: Vec::new() };
     let mut outcome = tools::call(&mut cx, tool, args);
-    if outcome.is_err() || !tools::writes(tool, args) {
+    if outcome.is_err() || !writes {
         return outcome;
     }
     let mut warning = None;
-    if needs_tasks && store.dirty {
+    if let Some(history) = history.as_mut().filter(|_| store.dirty) {
         if let Err(e) = history.record(&store) {
             warning = Some(format!("(earlier versions of tasks couldn't be kept: {e})"));
         }
@@ -517,29 +559,29 @@ fn run_on_files(root: &Path, tool: &str, args: &Value) -> Outcome {
     outcome
 }
 
+fn task_history(storage: &Storage, store: &TaskStore) -> TaskHistory {
+    let loaded_at = fs::metadata(storage.tasks_path())
+        .and_then(|m| m.modified())
+        .map_or_else(|_| crate::model::now(), |t| chrono::DateTime::<chrono::Local>::from(t).naive_local());
+    TaskHistory::new(storage.task_history_path(), store, loaded_at)
+}
+
 /// Rename, move, trash or list the links of notes with the window closed:
 /// on an app state loaded for the call (without the window's start-up
 /// housekeeping), so links follow as they do in the window.
 fn manage_on_files(storage: Storage, settings: Settings, args: &Value) -> Outcome {
     let store = read_tasks(&storage)?;
-    let loaded_at = fs::metadata(storage.tasks_path())
-        .and_then(|m| m.modified())
-        .map_or_else(|_| crate::model::now(), |t| chrono::DateTime::<chrono::Local>::from(t).naive_local());
-    let history = TaskHistory::new(storage.task_history_path(), &store, loaded_at);
-    let image_folder = crate::notes::images::attach::clean_folder(&settings.image_folder);
+    // These actions update only paths, aliases and naming records. None
+    // of those are versioned task content. Avoid cloning the entire store.
+    let history = TaskHistory::new(storage.task_history_path(), &TaskStore::default(), crate::model::now());
     // Read as it is: an unreadable one is left for the window to set aside.
     let (note_order, order_err) = storage.peek_note_order();
     let mut st = AppState::from_parts(storage, settings, store, EventStore::default(), history, note_order);
-    st.notes.image_folder = image_folder.unwrap_or_else(|| crate::model::DEFAULT_IMAGE_FOLDER.to_owned());
-    st.notes.scan();
     let mut said: Vec<String> = order_err.into_iter().collect();
     let mut outcome = manage::call(&mut st, args);
     // Task links to the notes, and naming records, moved with them.
     if st.store.dirty {
-        st.toast_log = Some(Vec::new());
-        let saved = st.save_tasks();
-        said.extend(st.toast_log.take().unwrap_or_default());
-        if let Err(e) = saved {
+        if let Err(e) = st.storage.save_tasks(&mut st.store) {
             said.push(format!("The notes moved, but Magnetite couldn't save its records of them ({e}): tasks linked to them may lead to their old paths."));
         }
     }
@@ -703,6 +745,69 @@ mod tests {
         assert!(fs::read_to_string(root.join(storage::TASKS_DIR).join(storage::TASKS_FILE)).unwrap().contains("From the assistant"));
         assert!(!root.join(ENDPOINT_FILE).exists(), "the endpoint goes with the window");
         drop(lock);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn old_windows_and_servers_cannot_run_calls_with_different_rules() {
+        let root = tmpdir("versions");
+        let lock = storage::lock_data_dir(&root).unwrap();
+        let listener = listen(&root, || {}).unwrap();
+        let endpoint = read_endpoint(&root).unwrap();
+        let old = json!({"port":endpoint.port,"token":endpoint.token});
+        storage::atomic_write(&root.join(ENDPOINT_FILE), &serde_json::to_vec(&old).unwrap()).unwrap();
+        let delete = json!({"action":"delete","id":1});
+        assert_eq!(run(&root, "calendar", &delete).unwrap_err(), INCOMPATIBLE);
+        assert_eq!(run(&root, "tasks", &json!({"action":"get","id":1})).unwrap_err(), INCOMPATIBLE);
+
+        // An already-running older server knows the token but sends no version.
+        let mut socket = TcpStream::connect((Ipv4Addr::LOCALHOST, endpoint.port)).unwrap();
+        socket.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        writeln!(socket, "{}", json!({"token":endpoint.token,"tool":"calendar","args":delete})).unwrap();
+        let mut expected = serde_json::to_vec(&Reply { ok: false, text: INCOMPATIBLE.into() }).unwrap();
+        expected.push(b'\n');
+        assert_eq!(read_line(&mut BufReader::new(socket)).unwrap().unwrap(), expected);
+        assert!(listener.jobs.try_recv().is_err());
+        drop(listener);
+        drop(lock);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn opening_an_enabled_folder_retires_the_legacy_servers_opt_in() {
+        let root = tmpdir("upgrade");
+        let storage = Storage::new(root.clone());
+        storage.ensure_dirs().unwrap();
+        let path = storage.settings_path();
+        let legacy = json!({"extra":42,"mcp":{"enabled":true,"calendar_delete":true,"notes_read":false}});
+        fs::write(&path, legacy.to_string()).unwrap();
+        let (settings, warning) = storage.load_settings();
+        assert!(warning.is_none());
+        assert!(settings.mcp.enabled && settings.mcp.calendar_delete && !settings.mcp.notes_read);
+        let disk: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        assert_eq!(disk["extra"], 42);
+        assert!(disk["mcp"].get("enabled").is_none());
+        assert_eq!(read_settings(&storage).unwrap().mcp, settings.mcp);
+        storage.save_settings(&settings).unwrap();
+        let disk: Value = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
+        assert!(disk["mcp"].get("enabled").is_none());
+        assert_eq!(read_settings(&storage).unwrap().mcp, settings.mcp);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn an_interrupted_save_keeps_a_server_without_the_window_out() {
+        let root = tmpdir("recovery");
+        let storage = Storage::new(root.clone());
+        storage.save_settings(&Settings { mcp: access::everything(), ..Default::default() }).unwrap();
+        let record = storage.notes_root().join(".magnetite-save.json");
+        storage.ensure_dirs().unwrap();
+        fs::write(&record, "").unwrap();
+        let args = json!({"action":"list"});
+        assert!(run_on_files(&root, "notes", &args).unwrap_err().contains("interrupted save"));
+        assert!(run_on_files(&root, "calendar", &args).is_ok(), "another folder's save doesn't matter");
+        storage::recovery::recover(&root);
+        assert!(run_on_files(&root, "notes", &args).is_ok());
         fs::remove_dir_all(root).unwrap();
     }
 
@@ -1098,6 +1203,7 @@ mod tests {
         assert!(fs::read_to_string(&order_file).unwrap().contains(r#"["Notes.md","Thesis.md","Draft.md"]"#), "it keeps its place");
         assert_eq!(fs::read_to_string(root.join("Notes database/Index.md")).unwrap(), "See [[Thesis]].\n");
         assert!(fs::read_to_string(&tasks_file).unwrap().contains("\"School/Thesis.md\""), "the task's link follows");
+        assert!(!Storage::new(root.clone()).task_history_path().exists(), "moving a note only changes task metadata");
         let links = run(&root, "notes", &json!({"action": "links", "path": "Thesis"})).unwrap();
         assert!(links.contains("Linked from (1): Index.md"), "{links}");
         let gone = run(&root, "notes", &json!({"action": "delete", "path": "Thesis"})).unwrap();
@@ -1132,6 +1238,66 @@ mod tests {
 
     fn save_settings(root: &Path, mcp: crate::model::McpSettings) {
         Storage::new(root.to_path_buf()).save_settings(&Settings { mcp, ..Settings::default() }).unwrap();
+    }
+
+    #[test]
+    fn exact_note_filenames_win_over_folders_with_other_capitalization() {
+        let root = tmpdir("exact-note");
+        save_settings(&root, access::everything());
+        let notes = root.join(storage::NOTES_DIR);
+        fs::create_dir_all(notes.join("report.md")).unwrap();
+        if !notes.join("Report.md").exists() {
+            fs::write(notes.join("Report.md"), "outside").unwrap();
+            fs::create_dir_all(notes.join("REPORT.MD")).unwrap();
+            run(&root, "notes", &json!({"action":"delete","path":"Report.md"})).unwrap();
+            assert!(!notes.join("Report.md").exists());
+            assert!(notes.join("report.md").is_dir() && notes.join("REPORT.MD").is_dir());
+        }
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn ambiguous_moves_and_deletes_require_an_explicit_target() {
+        let root = tmpdir("ambiguous-note");
+        save_settings(&root, access::everything());
+        let notes = root.join(storage::NOTES_DIR);
+        fs::create_dir_all(notes.join("Project")).unwrap();
+        fs::write(notes.join("Project/Inside.md"), "inside").unwrap();
+        fs::write(notes.join("Project.md"), "outside").unwrap();
+        for name in ["Project", "project"] {
+            let read = run(&root, "notes", &json!({"action":"read","path":name})).unwrap();
+            assert!(read.contains("outside"));
+            for args in [json!({"action":"delete","path":name}), json!({"action":"move","path":name,"to":"New"})] {
+                assert!(run(&root, "notes", &args).unwrap_err().contains("Ambiguous"));
+            }
+        }
+        assert!(run(&root, "notes", &json!({"action":"delete","path":"Project.md","query":"Other"})).is_err());
+        assert!(run(&root, "notes", &json!({"action":"delete","path":"Project.md/"})).is_err());
+        run(&root, "notes", &json!({"action":"move","path":"Project/","to":"New"})).unwrap();
+        assert!(notes.join("New/Inside.md").exists());
+        run(&root, "notes", &json!({"action":"delete","path":"Project.md"})).unwrap();
+        assert!(!notes.join("Project.md").exists());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn the_agenda_does_not_load_unshared_stores() {
+        let root = tmpdir("partial-agenda");
+        let storage = Storage::new(root.clone());
+        let mut mcp = access::recommended();
+        mcp.calendar_read = false;
+        save_settings(&root, mcp.clone());
+        fs::create_dir_all(root.join(storage::CALENDAR_DIR)).unwrap();
+        fs::write(storage.calendar_path(), "broken").unwrap();
+        run(&root, "tasks", &json!({"action":"add","title":"Sample","due":"today"})).unwrap();
+        assert!(run(&root, "agenda", &json!({})).unwrap().contains("Sample"));
+        fs::remove_file(storage.calendar_path()).unwrap();
+        fs::write(storage.tasks_path(), "broken").unwrap();
+        mcp.calendar_read = true;
+        mcp.tasks_read = false;
+        save_settings(&root, mcp);
+        assert!(run(&root, "agenda", &json!({})).unwrap().contains("Tasks aren't shared"));
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
