@@ -18,10 +18,10 @@
 
 use std::fs;
 use std::io::{self, BufRead, BufReader, Read, Write};
-use std::net::{Ipv4Addr, Shutdown, SocketAddr, TcpListener, TcpStream};
+use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
-use std::sync::{mpsc, Arc, Mutex};
+use std::sync::{mpsc, Arc};
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
@@ -111,19 +111,13 @@ pub struct Listener {
     path: PathBuf,
     port: u16,
     stop: Arc<AtomicBool>,
-    /// The connection whose request is being read, so stopping can cut it short.
-    serving: Arc<Mutex<Option<TcpStream>>>,
 }
 
 impl Drop for Listener {
     fn drop(&mut self) {
         let _ = fs::remove_file(&self.path);
+        // Also cuts off a caller still sending its request (see `Incoming`).
         self.stop.store(true, Ordering::Release);
-        // A caller still sending its request is cut off, rather than kept
-        // until its read times out.
-        if let Some(stream) = self.serving.lock().ok().and_then(|mut s| s.take()) {
-            let _ = stream.shutdown(Shutdown::Both);
-        }
         // Wake the thread waiting for a connection, so it sees `stop` and
         // the port closes now rather than when the next caller knocks.
         let _ = TcpStream::connect_timeout(&SocketAddr::from((Ipv4Addr::LOCALHOST, self.port)), Duration::from_millis(200));
@@ -147,36 +141,27 @@ pub fn listen(root: &Path, wake: impl Fn() + Send + 'static) -> io::Result<Liste
     storage::atomic_write(&path, &serde_json::to_vec(&endpoint).map_err(io::Error::other)?)?;
     let (tx, jobs) = mpsc::channel();
     let stop = Arc::new(AtomicBool::new(false));
-    let serving: Arc<Mutex<Option<TcpStream>>> = Arc::default();
-    let (stopped, current) = (stop.clone(), serving.clone());
+    let stopped = stop.clone();
     std::thread::Builder::new().name("mcp-listener".into()).stack_size(256 * 1024).spawn(move || {
         for stream in socket.incoming() {
             // A connection that fails is that caller's problem; a window
             // that stopped taking calls ends the thread.
             let Ok(stream) = stream else { continue };
-            {
-                // Checked under the lock Drop takes, so a stop either comes
-                // first or finds this connection to cut off.
-                let Ok(mut slot) = current.lock() else { break };
-                if stopped.load(Ordering::Acquire) {
-                    break;
-                }
-                // A connection that couldn't be cut off later isn't read.
-                let Ok(handle) = stream.try_clone() else { continue };
-                *slot = Some(handle);
+            if stopped.load(Ordering::Acquire) {
+                break;
             }
-            let request = read_request(&stream);
+            let request = read_request(&stream, &stopped);
+            if request.is_none() && stopped.load(Ordering::Acquire) {
+                break;
+            }
             // Read: from here a stop withdraws the call and the caller is
             // told so, rather than losing the connection.
-            if let Ok(mut slot) = current.lock() {
-                *slot = None;
-            }
             if let Err(Closed) = serve_one(stream, request, &token, &tx, &wake) {
                 break;
             }
         }
     })?;
-    Ok(Listener { jobs, path, port, stop, serving })
+    Ok(Listener { jobs, path, port, stop })
 }
 
 /// The window no longer takes calls.
@@ -229,11 +214,39 @@ fn serve_one(stream: TcpStream, request: Option<Request>, token: &str, tx: &mpsc
     if closed { Err(Closed) } else { Ok(()) }
 }
 
-fn read_request(stream: &TcpStream) -> Option<Request> {
-    stream.set_read_timeout(Some(Duration::from_secs(5))).ok()?;
+fn read_request(stream: &TcpStream, stopped: &AtomicBool) -> Option<Request> {
     stream.set_write_timeout(Some(Duration::from_secs(5))).ok()?;
-    let line = read_line(&mut BufReader::new(stream)).ok()??;
-    serde_json::from_slice(&line).ok()
+    stream.set_nonblocking(true).ok()?;
+    let line = read_line(&mut BufReader::new(Incoming { stream, stopped, deadline: Instant::now() + Duration::from_secs(5) }));
+    // The answer is written the ordinary way.
+    stream.set_nonblocking(false).ok()?;
+    serde_json::from_slice(&line.ok()??).ok()
+}
+
+/// What a caller sends, until `deadline` (for the whole request, so that no
+/// caller keeps the others waiting) or the listener stops. It looks again and again rather than waiting in one read: on
+/// Windows, shutting a connection down doesn't end a read already waiting.
+struct Incoming<'a> {
+    stream: &'a TcpStream,
+    stopped: &'a AtomicBool,
+    deadline: Instant,
+}
+
+impl Read for Incoming<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        loop {
+            if self.stopped.load(Ordering::Acquire) {
+                return Err(io::ErrorKind::ConnectionAborted.into());
+            }
+            if Instant::now() >= self.deadline {
+                return Err(io::ErrorKind::TimedOut.into());
+            }
+            match self.stream.read(buf) {
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => std::thread::sleep(Duration::from_millis(2)),
+                result => return result,
+            }
+        }
+    }
 }
 
 /// Compare tokens in time independent of where they differ.
@@ -1406,19 +1419,37 @@ mod tests {
         let mut slow = TcpStream::connect((Ipv4Addr::LOCALHOST, port)).unwrap();
         slow.write_all(b"{\"token\":").unwrap();
         std::thread::sleep(Duration::from_millis(100));
-        let started = Instant::now();
         drop(listener);
         // The caller hears the end at once, not after the 5 s read timeout.
         slow.set_read_timeout(Some(Duration::from_secs(4))).unwrap();
         let mut rest = Vec::new();
-        let _ = slow.read_to_end(&mut rest);
-        let deadline = Instant::now() + Duration::from_secs(3);
+        if let Err(e) = slow.read_to_end(&mut rest) {
+            assert!(!matches!(e.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut), "{e}");
+        }
+        // Few tries: a port nobody answers at takes connections too, until
+        // too many wait.
+        let mut tries = 0;
         while TcpStream::connect_timeout(&SocketAddr::from((Ipv4Addr::LOCALHOST, port)), Duration::from_millis(200)).is_ok() {
-            assert!(Instant::now() < deadline, "port {port} still open");
+            tries += 1;
+            assert!(tries < 40, "port {port} still open");
             std::thread::sleep(Duration::from_millis(20));
         }
-        assert!(started.elapsed() < Duration::from_secs(3), "{:?}", started.elapsed());
         fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_request_has_one_deadline_however_it_trickles_in() {
+        let socket = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let mut caller = TcpStream::connect(socket.local_addr().unwrap()).unwrap();
+        let (stream, _) = socket.accept().unwrap();
+        stream.set_nonblocking(true).unwrap();
+        let sending = std::thread::spawn(move || while caller.write_all(b"x").is_ok() { std::thread::sleep(Duration::from_millis(20)); });
+        let stopped = AtomicBool::new(false);
+        let deadline = Instant::now() + Duration::from_millis(200);
+        let e = read_line(&mut BufReader::new(Incoming { stream: &stream, stopped: &stopped, deadline })).unwrap_err();
+        assert_eq!(e.kind(), io::ErrorKind::TimedOut);
+        drop(stream);
+        sending.join().unwrap();
     }
 
     #[test]

@@ -746,9 +746,10 @@ cargo test --locked
 cargo clippy --all-targets --locked -- -D warnings
 ```
 
-GitHub runs the tests on Linux and macOS, and clippy for Windows too. In tests, compare a path the
-app worked out with `fs::canonicalize` of the temporary folder (on macOS that folder is reached
-through a link), and don't count on two names that differ only in letter case being two files.
+GitHub runs the tests on Linux, macOS and Windows. In tests, compare a path the app worked out with
+`fs::canonicalize` of the temporary folder (on macOS that folder is reached through a link), and
+don't count on two names that differ only in letter case being two files. A path given to Windows'
+own functions goes through `storage::wide_path`, or they refuse one of 260 characters or more.
 
 Use a temporary `--data-dir` for desktop smoke tests.
 

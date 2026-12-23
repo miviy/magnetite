@@ -961,10 +961,12 @@ static KEPT: Mutex<Vec<Kept>> = Mutex::new(Vec::new());
 /// file is read once while it is unchanged and its bytes are kept for good
 /// (up to [`KEEP_BYTES`] in all; beyond that a copy that is freed later).
 fn read(path: &Path) -> Result<FontFile, String> {
-    let file = open(path).map_err(|e| io_message(&e))?;
+    let not_a_file = || "it isn't a file".to_owned();
+    // Windows doesn't open a folder at all.
+    let file = open(path).map_err(|e| if path.is_dir() { not_a_file() } else { io_message(&e) })?;
     let meta = file.metadata().map_err(|e| io_message(&e))?;
     if !meta.is_file() {
-        return Err("it isn't a file".into());
+        return Err(not_a_file());
     }
     if meta.len() > MAX_FILE_BYTES {
         return Err(format!("it is larger than {} MB", MAX_FILE_BYTES / (1024 * 1024)));

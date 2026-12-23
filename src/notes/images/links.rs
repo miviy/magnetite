@@ -148,7 +148,8 @@ fn has_scheme(s: &str) -> bool {
 }
 
 /// An absolute path written in a link: `/x` everywhere, plus drive and UNC
-/// paths on Windows (`C:/x`, `C:\x`, `//server/share`).
+/// paths on Windows (`C:/x`, `C:\x`, `//server/share`). `/x` there is most
+/// often one from another system, and is left as written when a note moves.
 fn absolute(s: &str) -> Option<PathBuf> {
     if !cfg!(windows) {
         return s.starts_with('/').then(|| PathBuf::from(s));
@@ -157,7 +158,9 @@ fn absolute(s: &str) -> Option<PathBuf> {
     let s = if s.len() > 3 && s.starts_with('/') && s.as_bytes()[2] == b':' { &s[1..] } else { s };
     let b = s.as_bytes();
     let drive = b.len() >= 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && matches!(b[2], b'/' | b'\\');
-    (drive || s.starts_with("//") || s.starts_with("\\\\")).then(|| PathBuf::from(s.replace('/', "\\")))
+    // `/\\server` and `/??/` would lead to other computers and devices.
+    let rooted = b.first() == Some(&b'/') && !matches!(b.get(1), Some(b'\\' | b'?'));
+    (drive || rooted || s.starts_with("\\\\")).then(|| PathBuf::from(s.replace('/', "\\")))
 }
 
 pub(crate) fn home_dir() -> Option<PathBuf> {
@@ -522,11 +525,9 @@ mod tests {
         assert_eq!(t("my photo.png (Title)"), Some(rel("my photo.png")));
         assert_eq!(t("Screenshot (2).png"), Some(rel("Screenshot (2).png")));
         assert_eq!(t("a b (2)"), Some(rel("a b")));
-        if !cfg!(windows) {
-            assert_eq!(t("</Users/me/My Pictures/cat.png>"), Some(Target::Absolute("/Users/me/My Pictures/cat.png".into())));
-            assert_eq!(t("file:///Users/me/a%20b.png"), Some(Target::Absolute("/Users/me/a b.png".into())));
-            assert_eq!(t("file://localhost/tmp/x.png"), Some(Target::Absolute("/tmp/x.png".into())));
-        }
+        assert_eq!(t("</Users/me/My Pictures/cat.png>"), Some(Target::Absolute("/Users/me/My Pictures/cat.png".into())));
+        assert_eq!(t("file:///Users/me/a%20b.png"), Some(Target::Absolute("/Users/me/a b.png".into())));
+        assert_eq!(t("file://localhost/tmp/x.png"), Some(Target::Absolute("/tmp/x.png".into())));
         // The span covers exactly the path token, angle brackets included.
         let d = parse_destination("  <a b.png> \"t\"").unwrap();
         assert_eq!(d.span, 2..11);
@@ -547,7 +548,7 @@ mod tests {
         ] {
             let written = format_destination(path);
             let back = parse_destination(&written).map(|d| d.target);
-            let expected = if path.starts_with('/') && !cfg!(windows) { Target::Absolute(path.into()) } else { rel(path) };
+            let expected = if path.starts_with('/') { Target::Absolute(path.into()) } else { rel(path) };
             assert_eq!(back, Some(expected), "{path} was written as {written}");
             // And the editor's own tokenizer sees one image with that destination.
             let md = markup("x", &written);
