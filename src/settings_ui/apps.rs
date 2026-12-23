@@ -21,8 +21,6 @@ pub(super) fn tasks(ui: &mut Ui, s: &mut Settings, d: &Settings) {
         row(ui, "Task view", Some(help), &mut s.view, d.view, |ui, v| choice(ui, v, &ViewMode::ALL, ViewMode::label));
         let help = "Manual keeps the order you drag tasks into.";
         row(ui, "Sort by", Some(help), &mut s.sort, d.sort, |ui, v| choice(ui, v, &SortBy::ALL, SortBy::label));
-        let help = "Completed tasks stay in their lists, below the others. The Completed list always shows them.";
-        switch_row(ui, "Show completed tasks", Some(help), &mut s.show_completed, d.show_completed);
     });
     group(ui, "Task rows", |ui| {
         switch_row(ui, "Compact rows", Some("Shorter rows fit more tasks on the screen."), &mut s.compact_task_rows, d.compact_task_rows);
@@ -62,6 +60,9 @@ pub(super) fn tasks(ui: &mut Ui, s: &mut Settings, d: &Settings) {
         });
     });
     group(ui, "Completed tasks", |ui| {
+        let help = "Lists keep them in a Completed group at the bottom. \
+                    Off hides them in lists, the matrix and the task calendar.";
+        switch_row(ui, "Show completed tasks", Some(help), &mut s.show_completed, d.show_completed);
         let help = "At startup, tasks completed longer ago than this move to the archive file, out of memory. \
                     Restore them on the Archive page. Restored tasks stay active.";
         row(ui, "Archive completed after", Some(help), &mut s.auto_archive_days, d.auto_archive_days, |ui, v| {

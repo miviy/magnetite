@@ -1591,8 +1591,7 @@ pub(crate) fn report_if_hidden(st: &mut AppState, id: TaskId, added: bool) {
     let needle = st.filter.trim().to_lowercase();
     let Some(t) = st.store.task(id) else { return };
     let hidden_done = t.is_done()
-        && !st.settings.show_completed
-        && !matches!(st.selection, Selection::Smart(Smart::Completed))
+        && !st.shows_completed()
         && st.settings.view != crate::model::ViewMode::Kanban;
     if st.in_selection(t) && t.matches(&needle) && !hidden_done {
         return;
@@ -2383,6 +2382,7 @@ mod ui_tests {
     fn done_tasks_hidden_outside_status_grouping() {
         let (mut h, _, [a, _, _]) = setup();
         h.st.store.set_status(a, Status::Done);
+        h.st.settings.show_completed = false;
         h.frames(2);
         assert!(h.has_widget(card_id(a)));
         set_group(&mut h, GroupBy::Priority);
