@@ -7,6 +7,7 @@ pub mod kanban;
 pub mod list;
 pub mod matrix;
 pub mod plan;
+pub mod tags;
 
 use chrono::Duration;
 use eframe::egui;
@@ -93,6 +94,7 @@ pub fn task_context_menu(ui: &mut egui::Ui, st: &mut AppState, id: Id) {
             }
         }
     });
+    tags::task_menu(ui, st, id);
     if ui.button(if important { "Unmark important" } else { "Mark important" }).clicked() {
         if let Some(t) = st.store.task_mut(id) {
             t.important = !t.important;

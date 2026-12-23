@@ -33,7 +33,7 @@ use eframe::egui::{
 use egui::text::{LayoutJob, TextFormat, TextWrapping};
 
 use crate::icons::{self, Icon};
-use crate::model::{Id as TaskId, List, Priority, SortBy, Status, Task, TaskDetails, TaskStore, LIST_COLORS};
+use crate::model::{Id as TaskId, List, Priority, SortBy, Status, Task, TaskDetails, TaskStore};
 use crate::state::{priority_rank, AppState, Selection, Smart};
 use crate::theme::{self, Palette};
 use crate::views::{self, DragTask};
@@ -390,16 +390,6 @@ pub(crate) fn set_due_shifting(t: &mut Task, new_due: Option<NaiveDate>) {
     }
 }
 
-/// Deterministic, allocation-free colour for a tag (case-insensitive).
-fn tag_color(tag: &str) -> Color32 {
-    let mut h: u32 = 0x811c_9dc5;
-    for b in tag.bytes() {
-        h ^= u32::from(b.to_ascii_lowercase());
-        h = h.wrapping_mul(0x0100_0193);
-    }
-    theme::rgb(LIST_COLORS[(h as usize) % LIST_COLORS.len()])
-}
-
 /// Signed auto-scroll speed for a pointer at `pos` in the range `[lo, hi]`:
 /// negative near `lo`, positive near `hi`, proportional to how deep into the
 /// edge zone the pointer is (and capped at `max` beyond the edge).
@@ -549,6 +539,8 @@ enum Lead {
     None,
     Icon(Icon, Color32),
     Dot(Color32),
+    /// A tag's label, in this fill.
+    Tag(Color32),
 }
 
 impl Lead {
@@ -559,7 +551,13 @@ impl Lead {
             Lead::None => 0.0,
             Lead::Icon(..) => META_ICON + gap,
             Lead::Dot(_) => 7.0 + gap + 2.0,
+            Lead::Tag(_) => views::tags::PAD_X,
         }
+    }
+
+    /// Space after the text.
+    fn tail(self) -> f32 {
+        if let Lead::Tag(_) = self { views::tags::PAD_X } else { 0.0 }
     }
 }
 
@@ -1264,7 +1262,8 @@ fn layout_meta(painter: &Painter, v: &View, t: &Task, max_w: f32, out: &mut Vec<
     }
     if v.tags {
         for tag in t.tags.iter().take(MAX_TAGS) {
-            push(format!("#{}", widgets::ellipsize(tag, 18)), tag_color(tag), Lead::None, Tip::Tags);
+            let (color, fill) = views::tags::colors(v.store, tag, pal.card);
+            push(format!("#{}", widgets::ellipsize(tag, 18)), color, Lead::Tag(fill), Tip::Tags);
         }
         if t.tags.len() > MAX_TAGS {
             push(format!("+{}", t.tags.len() - MAX_TAGS), pal.muted, Lead::None, Tip::Tags);
@@ -1283,7 +1282,7 @@ fn layout_meta(painter: &Painter, v: &View, t: &Task, max_w: f32, out: &mut Vec<
     let (mut x, mut y) = (0.0_f32, 0.0_f32);
     for m in out.iter_mut() {
         let has_text = m.galley.size().x > 0.0;
-        let w = (m.galley.size().x + m.lead.width(has_text)).min(max_w);
+        let w = (m.galley.size().x + m.lead.width(has_text) + m.lead.tail()).min(max_w);
         if x > 0.0 && x + w > max_w {
             x = 0.0;
             y += row_h + META_ROW_GAP;
@@ -1349,6 +1348,7 @@ fn paint_card(
             Lead::Dot(c) => {
                 p.circle_filled(pos2(r.left() + 3.5, r.center().y), 3.5, c);
             }
+            Lead::Tag(fill) => views::tags::paint_fill(&p, r.left() + m.lead.width(true), r.center().y, &m.galley, fill),
         }
         let x = r.left() + m.lead.width(true);
         p.galley(pos2(x, r.center().y - gh * 0.5), m.galley.clone(), v.pal.muted);
@@ -1588,12 +1588,11 @@ pub(crate) fn add_task_for_view(st: &mut AppState, list: TaskId, title: &str) ->
 
 /// Toast when a task just added/moved is not visible in the current view.
 pub(crate) fn report_if_hidden(st: &mut AppState, id: TaskId, added: bool) {
-    let needle = st.filter.trim().to_lowercase();
     let Some(t) = st.store.task(id) else { return };
     let hidden_done = t.is_done()
         && !st.shows_completed()
         && st.settings.view != crate::model::ViewMode::Kanban;
-    if st.in_selection(t) && t.matches(&needle) && !hidden_done {
+    if st.in_selection(t) && st.filter.matcher()(t) && !hidden_done {
         return;
     }
     let title = widgets::ellipsize(&t.title, 32);
@@ -1974,13 +1973,6 @@ mod tests {
         assert_eq!(edge_scroll_speed(5.0, 10.0, 10.0, 10.0, 12.0), 0.0);
         // Tiny areas shrink the zone so the middle never scrolls.
         assert_eq!(edge_scroll_speed(15.0, 0.0, 30.0, 36.0, 12.0), 0.0);
-    }
-
-    #[test]
-    fn tag_colors_are_stable_and_case_insensitive() {
-        assert_eq!(tag_color("School"), tag_color("school"));
-        assert_eq!(tag_color("Ünï"), tag_color("Ünï"));
-        let _ = tag_color("");
     }
 
     #[test]

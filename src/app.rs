@@ -1068,9 +1068,12 @@ impl MagnetiteApp {
         let head = egui::Rect::from_x_y_ranges(ui.max_rect().x_range(), caption.rect.y_range());
         let caption = reorder::source(caption, || SidebarDrag::TaskNav(TaskNav::Tags));
         Self::hide_menu(&caption, st, TaskNav::Tags);
-        for (tag, count) in &counts.tags {
+        let bg = theme::sidebar_fill(ui);
+        let n = counts.tags.len();
+        for (i, (tag, count)) in counts.tags.iter().enumerate() {
             let selected = matches!(&st.selection, Selection::Tag(active) if model::tag_eq(active, tag));
-            let r = widgets::nav_row(ui, selected, NavMark::Icon(Icon::Hash, None), tag, Some((*count, pal.muted)), 0.0, pal.accent);
+            let color = views::tags::colors(&st.store, tag, bg).0;
+            let r = widgets::nav_row(ui, selected, NavMark::Icon(Icon::Hash, Some(color)), tag, Some((*count, pal.muted)), 0.0, pal.accent);
             let r = reorder::source(r, || SidebarDrag::Tag(tag.clone()));
             reorder::drop_on_task_row(ui, st, || TaskRow::Tag(tag.clone()), r.rect, r.rect, r.rect.left() + widgets::NAV_ICON_X);
             if r.clicked() {
@@ -1078,6 +1081,27 @@ impl MagnetiteApp {
                 st.selection = Selection::Tag(tag.clone());
                 st.filter.clear();
             }
+            // Dropping a task here tags it.
+            if r.dnd_hover_payload::<DragTask>().is_some() {
+                ui.painter().rect_stroke(r.rect, theme::radius(), egui::Stroke::new(1.5, color), egui::StrokeKind::Inside);
+            }
+            if let Some(p) = r.dnd_release_payload::<DragTask>() {
+                if st.store.task(p.0).is_some_and(|t| !t.has_tag(tag)) {
+                    if let Some(t) = st.store.task_mut(p.0) {
+                        t.tags.push(tag.clone());
+                    }
+                    st.toast(format!("Tagged #{tag}"));
+                }
+            }
+            r.context_menu(|ui| {
+                let mut ask = views::tags::menu(ui, &st.store, tag);
+                Self::move_items(ui, |dir| st.store.move_tag(tag, dir), i == 0, i + 1 == n);
+                ui.separator();
+                ask = ask.or(views::tags::delete_button(ui));
+                if let Some(ask) = ask {
+                    views::tags::apply(st, tag, ask);
+                }
+            });
         }
         Some(head)
     }
@@ -1308,7 +1332,7 @@ impl MagnetiteApp {
         if filtering {
             ui.horizontal(|ui| {
                 let width = ui.available_width() - icons::ICON_W - ui.spacing().item_spacing.x;
-                let response = widgets::search_field_as(ui, Some(filter_id), &mut st.filter, "Filter tasks", width);
+                let response = widgets::search_field_as(ui, Some(filter_id), &mut st.filter.text, "Filter tasks", width);
                 if focus_filter {
                     response.request_focus();
                 }
@@ -1319,6 +1343,9 @@ impl MagnetiteApp {
                     filtering = false;
                 }
             });
+            if filtering {
+                views::tags::filter_row(ui, st);
+            }
         }
         ui.data_mut(|d| d.insert_temp(filter_id, filtering && st.filter.is_empty()));
         ui.add_space(if compact { 6.0 } else { 12.0 });
@@ -1499,6 +1526,12 @@ impl MagnetiteApp {
                 NameDialog::NewFolder => "New folder",
                 NameDialog::RenameList(_) => "Rename list",
                 NameDialog::RenameFolder(_) => "Rename folder",
+                NameDialog::NewTag(_) => "New tag",
+                NameDialog::RenameTag(_) => "Rename tag",
+            };
+            let usable = |text: &str| match kind {
+                NameDialog::NewTag(_) | NameDialog::RenameTag(_) => model::clean_tag(text).is_some(),
+                _ => !text.trim().is_empty(),
             };
             let mut done = false;
             let mut cancel = false;
@@ -1513,9 +1546,15 @@ impl MagnetiteApp {
                 if r.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
                     done = true;
                 }
+                if let NameDialog::RenameTag(tag) = &kind {
+                    if let Some(note) = views::tags::rename_note(&st.store, tag, &text) {
+                        ui.add_space(4.0);
+                        ui.label(RichText::new(note).small().color(ui.visuals().weak_text_color()));
+                    }
+                }
                 ui.add_space(10.0);
                 ui.horizontal(|ui| {
-                    if ui.add_enabled(!text.trim().is_empty(), egui::Button::new("OK")).clicked() {
+                    if ui.add_enabled(usable(&text), egui::Button::new("OK")).clicked() {
                         done = true;
                     }
                     if ui.button("Cancel").clicked() {
@@ -1526,7 +1565,7 @@ impl MagnetiteApp {
             if modal.should_close() {
                 cancel = true;
             }
-            if done && !text.trim().is_empty() {
+            if done && usable(&text) {
                 match kind {
                     NameDialog::NewList { folder } => {
                         let id = st.store.add_list(&text, folder);
@@ -1545,6 +1584,8 @@ impl MagnetiteApp {
                             f.name = model::clean_name(&text, &f.name.clone());
                         }
                     }
+                    NameDialog::NewTag(id) => views::tags::add_to_task(st, id, &text),
+                    NameDialog::RenameTag(tag) => views::tags::rename(st, &tag, &text),
                 }
             } else if !cancel && !done {
                 st.name_dialog = Some((kind, text));
@@ -1570,6 +1611,7 @@ impl MagnetiteApp {
                 st.validate_selection();
                 st.toast("Folder deleted; its lists were kept");
             }
+            ConfirmAction::DeleteTag(tag) => views::tags::delete(st, &tag),
             ConfirmAction::MoveNote { copy_images, .. } => crate::notes::ui::confirm_move(st, copy_images),
             ConfirmAction::TrashNote(rel) => {
                 match crate::notes::ui::send_to_trash(st, &rel) {
@@ -2231,7 +2273,7 @@ mod layout_tests {
         click(&mut app, 560.0, "");
         assert!(app.st.selected_task.is_none());
         // Even a long filter leaves its recovery action visible at minimum width.
-        app.st.filter = "unmatched ".repeat(120);
+        app.st.filter.text = "unmatched ".repeat(120);
         click(&mut app, 560.0, "Clear filter");
         assert!(app.st.filter.is_empty());
         app.st.store.set_status(task, model::Status::Done);
@@ -4414,6 +4456,93 @@ mod entry_tests {
         let y = |w: &Window, text: &str| super::layout_tests::label_center(w.last.as_ref().unwrap(), text).y;
         assert!(y(&w, "Tags") < y(&w, "All tasks"));
         assert!(y(&w, "All tasks") < y(&w, "Lists"));
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    /// Tag tasks, change a tag everywhere, filter by it, quit and reopen.
+    #[test]
+    fn tags_are_added_changed_and_filtered_in_the_window() {
+        let root = std::env::temp_dir().join(format!("magnetite-tags-window-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let mut w = Window::open(&root);
+        let inbox = w.app.st.store.inbox_id();
+        w.app.st.selection = Selection::List(inbox);
+        let [quiz, sheet] = ["Quiz", "Sheet"].map(|title| w.app.st.store.add_task(inbox, title));
+        w.app.st.store.task_mut(quiz).unwrap().tags = vec!["test".into()];
+        w.frame(vec![]);
+        w.frame(vec![]);
+        let at = |w: &Window, text: &str| super::layout_tests::label_center(w.last.as_ref().unwrap(), text);
+        let right_click = |w: &mut Window, pos: Pos2| {
+            for pressed in [true, false] {
+                let button = Event::PointerButton { pos, button: egui::PointerButton::Secondary, pressed, modifiers: Modifiers::NONE };
+                w.frame(vec![Event::PointerMoved(pos), button]);
+            }
+            w.frame(vec![]);
+            w.frame(vec![]);
+        };
+
+        // Drop a task on the tag in the sidebar; dropping it again adds nothing.
+        for _ in 0..2 {
+            let (task, tag) = (at(&w, "Sheet"), at(&w, "test"));
+            w.drag(task, tag);
+        }
+        assert_eq!(w.app.st.store.task(sheet).unwrap().tags, ["test"]);
+
+        // Rename it from the sidebar.
+        let tag = at(&w, "test");
+        right_click(&mut w, tag);
+        w.click_text("Rename\u{2026}");
+        w.frame(vec![]);
+        w.key(Key::A, Modifiers::COMMAND);
+        w.type_task("exam");
+        assert_eq!(w.app.st.store.all_tags(), ["exam"]);
+
+        // Untick it in a task's menu, which stays open.
+        let task = at(&w, "Sheet");
+        right_click(&mut w, task);
+        // Menus are drawn last, over the sidebar's caption and the labels in the list.
+        let on_menu = |w: &Window, text: &str| {
+            let texts = w.last.as_ref().unwrap().shapes.iter().rev().filter_map(|s| match &s.shape {
+                egui::Shape::Text(t) if t.galley.text() == text => Some(t.visual_bounding_rect().center()),
+                _ => None,
+            });
+            texts.into_iter().next().unwrap()
+        };
+        let submenu = on_menu(&w, "Tags");
+        w.frame(vec![Event::PointerMoved(submenu)]);
+        w.press(submenu, true);
+        w.press(submenu, false);
+        for _ in 0..4 {
+            w.frame(vec![]);
+        }
+        let tagged = |w: &Window| w.app.st.store.task(sheet).unwrap().has_tag("exam");
+        let tick = on_menu(&w, "#exam");
+        for ticked in [false, true, false] {
+            w.frame(vec![Event::PointerMoved(tick)]);
+            w.press(tick, true);
+            w.press(tick, false);
+            w.frame(vec![]);
+            assert_eq!(tagged(&w), ticked);
+        }
+        w.key(Key::Escape, Modifiers::NONE);
+        w.key(Key::Escape, Modifiers::NONE);
+
+        // Filter by it.
+        w.app.st.filter.toggle_tag("exam");
+        w.frame(vec![]);
+        w.frame(vec![]);
+        assert!(w.shows("Quiz") && !w.shows("Sheet"));
+        w.app.st.filter.clear();
+        w.app.st.store.set_tag_color("exam", Some([1, 2, 3]));
+        w.key(Key::S, Modifiers::COMMAND);
+        drop(w);
+
+        let reopened = Window::open(&root);
+        let store = &reopened.app.st.store;
+        assert_eq!(store.task(quiz).unwrap().tags, ["exam"]);
+        assert!(store.task(sheet).unwrap().tags.is_empty());
+        assert_eq!(store.tag_color("Exam"), [1, 2, 3]);
+        drop(reopened);
         std::fs::remove_dir_all(root).unwrap();
     }
 

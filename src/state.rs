@@ -92,6 +92,50 @@ impl Default for Selection {
     }
 }
 
+/// What narrows the current task view: typed text and picked tags. A task
+/// has to match the text and have every picked tag.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct TaskFilter {
+    pub text: String,
+    pub tags: Vec<String>,
+}
+
+impl TaskFilter {
+    /// Nothing is typed (not even a space) and no tag is picked.
+    pub fn is_empty(&self) -> bool {
+        self.text.is_empty() && self.tags.is_empty()
+    }
+
+    /// Whether it can hide tasks.
+    pub fn is_active(&self) -> bool {
+        !self.text.trim().is_empty() || !self.tags.is_empty()
+    }
+
+    pub fn clear(&mut self) {
+        self.text.clear();
+        self.tags.clear();
+    }
+
+    pub fn has_tag(&self, tag: &str) -> bool {
+        self.tags.iter().any(|t| model::tag_eq(t, tag))
+    }
+
+    /// Pick a tag, or stop filtering by it.
+    pub fn toggle_tag(&mut self, tag: &str) {
+        if self.has_tag(tag) {
+            self.tags.retain(|t| !model::tag_eq(t, tag));
+        } else {
+            self.tags.push(tag.to_owned());
+        }
+    }
+
+    /// The check for each task; prepares the text once.
+    pub fn matcher(&self) -> impl Fn(&Task) -> bool + '_ {
+        let needle = self.text.trim().to_lowercase();
+        move |t| self.tags.iter().all(|tag| t.has_tag(tag)) && t.matches(&needle)
+    }
+}
+
 /// Only references into this workspace. Never reopen an outside path
 /// supplied by a copied settings file.
 #[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -129,6 +173,8 @@ pub enum ConfirmAction {
     Archive(Vec<crate::archive::Key>),
     DeleteList(Id),
     DeleteFolder(Id),
+    /// Take a tag off every task.
+    DeleteTag(String),
     /// Delete a note or notes folder (moves it to the trash).
     TrashNote(String),
     /// Move a note into another folder, only while both are the `chosen`
@@ -160,6 +206,10 @@ pub enum NameDialog {
     NewFolder,
     RenameList(Id),
     RenameFolder(Id),
+    /// Tags for a task (more than one separated by commas).
+    NewTag(Id),
+    /// Rename a tag on every task.
+    RenameTag(String),
 }
 
 pub struct AppState {
@@ -193,8 +243,8 @@ pub struct AppState {
     pub selection: Selection,
     /// Task shown in the detail panel.
     pub selected_task: Option<Id>,
-    /// Text filter for the current task view.
-    pub filter: String,
+    /// Text and tag filter for the current task view.
+    pub filter: TaskFilter,
 
     pub toasts: Vec<Toast>,
     /// While `Some`, every toast's text is also kept here: what a note
@@ -393,7 +443,7 @@ impl AppState {
             notes_ui: NotesUi::default(),
             section: first_section,
             selected_task: None,
-            filter: String::new(),
+            filter: TaskFilter::default(),
             toasts: Vec::new(),
             toast_log: None,
             confirm: None,
@@ -644,7 +694,7 @@ impl AppState {
             Selection::Smart(Smart::Completed) => t.is_done(),
             Selection::List(id) => t.list == *id,
             Selection::Folder(f) => self.store.list(t.list).is_some_and(|l| l.folder == Some(*f)),
-            Selection::Tag(tag) => t.tags.iter().any(|x| model::tag_eq(x, tag)),
+            Selection::Tag(tag) => t.has_tag(tag),
         }
     }
 
@@ -659,7 +709,7 @@ impl AppState {
     /// * `include_done`: include completed tasks regardless of the
     ///   "show completed" setting (Board/Matrix/Calendar decide themselves).
     pub fn query_tasks(&self, include_done: bool) -> Vec<&Task> {
-        let needle = self.filter.trim().to_lowercase();
+        let matches = self.filter.matcher();
         let show_done = include_done || self.shows_completed();
         let mut v: Vec<&Task> = self
             .store
@@ -667,7 +717,7 @@ impl AppState {
             .iter()
             .filter(|t| self.in_selection(t))
             .filter(|t| show_done || !t.is_done())
-            .filter(|t| t.matches(&needle))
+            .filter(|t| matches(t))
             .collect();
         sort_tasks(&mut v, self.settings.sort, &self.selection);
         v
@@ -696,7 +746,7 @@ impl AppState {
                 Selection::Smart(Smart::Completed) => false,
                 Selection::List(id) => t.list == *id,
                 Selection::Folder(f) => self.store.list(t.list).is_some_and(|l| l.folder == Some(*f)),
-                Selection::Tag(tag) => t.tags.iter().any(|x| model::tag_eq(x, tag)),
+                Selection::Tag(tag) => t.has_tag(tag),
             })
             .count()
     }

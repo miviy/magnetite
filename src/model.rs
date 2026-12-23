@@ -333,10 +333,18 @@ impl Task {
         (self.subtasks.iter().filter(|s| s.done).count(), self.subtasks.len())
     }
 
-    /// Case-insensitive match against title, notes and tags.
+    pub fn has_tag(&self, tag: &str) -> bool {
+        self.tags.iter().any(|t| tag_eq(t, tag))
+    }
+
+    /// Case-insensitive match against title, notes and tags. `#name` also
+    /// finds the tag as it is shown.
     /// `needle_lower` must already be lowercase.
     pub fn matches(&self, needle_lower: &str) -> bool {
         if needle_lower.is_empty() {
+            return true;
+        }
+        if needle_lower.strip_prefix('#').is_some_and(|n| !n.is_empty() && self.tags.iter().any(|t| contains_ci(t, n))) {
             return true;
         }
         contains_ci(&self.title, needle_lower)
@@ -459,7 +467,7 @@ pub fn default_list_color() -> [u8; 3] {
     [94, 129, 244]
 }
 
-/// Palette offered when creating lists.
+/// Palette offered for lists and tags.
 pub const LIST_COLORS: [[u8; 3]; 10] = [
     [94, 129, 244],
     [52, 168, 83],
@@ -1436,6 +1444,10 @@ pub struct TaskStore {
     /// them; other tags follow by name.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub tag_order: Vec<String>,
+    /// Colours the user gave tags, keyed by the lowercase name. A tag that
+    /// isn't here has an automatic colour (`tag_color`).
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub tag_colors: std::collections::BTreeMap<String, [u8; 3]>,
     /// Set by every mutation; cleared by the storage layer after a save.
     #[serde(skip)]
     pub dirty: bool,
@@ -1723,6 +1735,113 @@ impl TaskStore {
         true
     }
 
+    /// Move a tag one place up (`dir` < 0) or down in the sidebar.
+    pub fn move_tag(&mut self, tag: &str, dir: i32) -> bool {
+        let seq: Vec<String> = self.tags_sorted().iter().map(|t| t.to_lowercase()).collect();
+        At::step(&seq, &tag.to_lowercase(), dir).is_some_and(|at| self.place_tag(tag, at))
+    }
+
+    /// All distinct tags in the sidebar's order.
+    pub fn tags_sorted(&self) -> Vec<String> {
+        let mut tags: Vec<(String, ())> = self.all_tags().into_iter().map(|t| (t, ())).collect();
+        self.sort_tags(&mut tags);
+        tags.into_iter().map(|(t, ())| t).collect()
+    }
+
+    /// The colour of a tag: the one the user chose, else one picked from its
+    /// name, so it is the same everywhere and at every launch.
+    pub fn tag_color(&self, tag: &str) -> [u8; 3] {
+        if self.tag_colors.is_empty() {
+            return auto_tag_color(tag);
+        }
+        self.tag_colors.get(&tag.to_lowercase()).copied().unwrap_or_else(|| auto_tag_color(tag))
+    }
+
+    /// Give a tag a colour, or `None` for the automatic one. Colours of tags
+    /// no task has any more are forgotten, like their place in the sidebar.
+    pub fn set_tag_color(&mut self, tag: &str, color: Option<[u8; 3]>) {
+        let key = tag.to_lowercase();
+        let changed = match color {
+            Some(c) => self.tag_colors.insert(key.clone(), c) != Some(c),
+            None => self.tag_colors.remove(&key).is_some(),
+        };
+        if changed {
+            let used: std::collections::HashSet<String> =
+                self.tasks.iter().flat_map(|t| &t.tags).map(|t| t.to_lowercase()).collect();
+            self.tag_colors.retain(|t, _| *t == key || used.contains(t));
+            self.dirty = true;
+        }
+    }
+
+    /// How many tasks have a tag, open and completed.
+    pub fn tag_count(&self, tag: &str) -> usize {
+        self.tasks.iter().filter(|t| t.has_tag(tag)).count()
+    }
+
+    /// Rename a tag on every task that has it. It keeps its colour and its
+    /// place in the sidebar. When another tag already has the new name, the
+    /// two become that one. Returns the new name, or `None` when nothing
+    /// changed (an unusable name, the same name, or no such tag).
+    pub fn rename_tag(&mut self, from: &str, to: &str) -> Option<String> {
+        let mut to = clean_tag(to)?;
+        let (old_key, new_key) = (from.to_lowercase(), to.to_lowercase());
+        let merging = old_key != new_key;
+        let existing = if merging { self.all_tags().into_iter().find(|t| tag_eq(t, &to)) } else { None };
+        if let Some(name) = &existing {
+            to.clone_from(name);
+        }
+        let color = self.tag_color(from);
+        let mut changed = false;
+        for t in &mut self.tasks {
+            let Some(at) = t.tags.iter().position(|x| tag_eq(x, from)) else { continue };
+            if t.tags[at] == to && t.tags.iter().filter(|x| tag_eq(x, from)).count() == 1 {
+                continue;
+            }
+            t.tags.retain(|x| !tag_eq(x, from));
+            if !t.has_tag(&to) {
+                t.tags.insert(at.min(t.tags.len()), to.clone());
+            }
+            changed = true;
+        }
+        if !changed {
+            return None;
+        }
+        self.dirty = true;
+        if merging {
+            self.tag_colors.remove(&old_key);
+            if existing.is_some() {
+                self.tag_order.retain(|t| *t != old_key);
+            } else {
+                // What a tag that is gone left under this name.
+                self.tag_colors.remove(&new_key);
+                self.tag_order.retain(|t| *t != new_key);
+                if auto_tag_color(&to) != color {
+                    self.tag_colors.insert(new_key.clone(), color);
+                }
+                if let Some(place) = self.tag_order.iter_mut().find(|t| **t == old_key) {
+                    *place = new_key;
+                }
+            }
+        }
+        Some(to)
+    }
+
+    /// Take a tag off every task and forget it. The tasks stay. Returns how
+    /// many tasks had it.
+    pub fn delete_tag(&mut self, tag: &str) -> usize {
+        let mut n = 0;
+        for t in &mut self.tasks {
+            let before = t.tags.len();
+            t.tags.retain(|x| !tag_eq(x, tag));
+            n += usize::from(t.tags.len() != before);
+        }
+        let key = tag.to_lowercase();
+        self.tag_order.retain(|t| *t != key);
+        self.tag_colors.remove(&key);
+        self.dirty = true;
+        n
+    }
+
     // ----- tasks -------------------------------------------------------
 
     pub fn next_task_order(&self, list: Id) -> i64 {
@@ -1922,6 +2041,49 @@ pub fn tag_eq(a: &str, b: &str) -> bool {
     } else {
         a.to_lowercase() == b.to_lowercase()
     }
+}
+
+/// Longest tag, in characters.
+pub const MAX_TAG_CHARS: usize = 40;
+
+/// Normalise a typed tag: trim, strip leading '#', drop control characters,
+/// collapse inner whitespace and cap the length. `None` when nothing is left.
+pub fn clean_tag(s: &str) -> Option<String> {
+    let s = s.trim().trim_start_matches('#').trim();
+    let mut out = String::with_capacity(s.len());
+    let mut chars = 0usize;
+    let mut pending_space = false;
+    for c in s.chars() {
+        if c.is_whitespace() || c.is_control() {
+            pending_space = chars > 0;
+            continue;
+        }
+        // The space before `c` needs room too.
+        if chars + usize::from(pending_space) >= MAX_TAG_CHARS {
+            break;
+        }
+        if pending_space {
+            out.push(' ');
+            chars += 1;
+            pending_space = false;
+        }
+        out.push(c);
+        chars += 1;
+    }
+    let out = out.trim_end().to_string();
+    (!out.is_empty()).then_some(out)
+}
+
+/// The colour of a tag the user gave none: picked from its name, in any case.
+fn auto_tag_color(tag: &str) -> [u8; 3] {
+    let mut h: u32 = 0x811c_9dc5;
+    // Lowercased whole, as `tag_eq` does: some letters depend on their place.
+    for b in tag.to_lowercase().bytes() {
+        h ^= u32::from(b);
+        h = h.wrapping_mul(0x0100_0193);
+    }
+    // Not the grey at the end, which would read as no colour.
+    LIST_COLORS[((h ^ (h >> 16)) as usize) % (LIST_COLORS.len() - 1)]
 }
 
 /// Trim and fall back to a default for empty names; strip newlines.
@@ -2311,5 +2473,112 @@ mod tests {
         // Focus sessions show on tasks only while the focus timer is on.
         let off = Settings { focus_timer: false, ..Settings::default() };
         assert!(!off.shown_task_details().focus && Settings::default().shown_task_details().focus);
+    }
+
+    fn tagged(tags: &[&[&str]]) -> TaskStore {
+        let mut s = TaskStore::default();
+        s.normalize();
+        let inbox = s.inbox_id();
+        for (i, tags) in tags.iter().enumerate() {
+            let id = s.add_task(inbox, &format!("Task {i}"));
+            s.task_mut(id).unwrap().tags = tags.iter().map(|t| (*t).to_owned()).collect();
+        }
+        s.dirty = false;
+        s
+    }
+
+    fn tags_of(s: &TaskStore) -> Vec<Vec<&str>> {
+        s.tasks.iter().map(|t| t.tags.iter().map(String::as_str).collect()).collect()
+    }
+
+    #[test]
+    fn a_tag_has_an_automatic_colour_until_the_user_picks_one() {
+        let mut s = tagged(&[&["Home"], &["Économie"]]);
+        let auto = s.tag_color("home");
+        assert_eq!(auto, s.tag_color("HOME"));
+        assert_eq!(s.tag_color("économie"), s.tag_color("ÉCONOMIE"));
+        assert!(LIST_COLORS.contains(&auto) && LIST_COLORS.contains(&s.tag_color("")));
+
+        // Nothing is written until a colour is picked, so files stay as they were.
+        let written = serde_json::to_string(&s).unwrap();
+        assert!(!written.contains("tag_colors"));
+        s.set_tag_color("home", None);
+        assert!(!s.dirty);
+        s.set_tag_color("Home", Some([1, 2, 3]));
+        assert!(s.dirty);
+        assert_eq!(s.tag_color("hOmE"), [1, 2, 3]);
+        let back: TaskStore = serde_json::from_str(&serde_json::to_string(&s).unwrap()).unwrap();
+        assert_eq!(back.tag_color("Home"), [1, 2, 3]);
+        s.set_tag_color("home", None);
+        assert_eq!(serde_json::to_string(&s).unwrap(), written);
+
+        // A tag no task has any more is forgotten at the next change.
+        s.set_tag_color("home", Some([1, 2, 3]));
+        s.tasks[0].tags.clear();
+        s.set_tag_color("économie", Some([4, 5, 6]));
+        assert_eq!(auto_tag_color("ΟΣ"), auto_tag_color("ος"), "one tag, whatever its case");
+        assert_eq!(s.tag_colors.keys().collect::<Vec<_>>(), ["économie"]);
+    }
+
+    #[test]
+    fn renaming_a_tag_keeps_its_colour_and_place() {
+        let mut s = tagged(&[&["a", "Work", "work"], &["b"], &["WORK"]]);
+        assert!(s.place_tag("work", At::Start));
+        let color = s.tag_color("work");
+        assert_eq!(s.rename_tag("work", " #Day  job "), Some("Day job".into()));
+        assert_eq!(tags_of(&s), [vec!["a", "Day job"], vec!["b"], vec!["Day job"]]);
+        assert_eq!(s.tag_color("day job"), color);
+        assert_eq!(s.tags_sorted(), ["Day job", "a", "b"]);
+
+        // Only the capitals change.
+        assert_eq!(s.rename_tag("day job", "DAY JOB"), Some("DAY JOB".into()));
+        assert_eq!(s.tag_color("day job"), color);
+        assert_eq!(s.tags_sorted()[0], "DAY JOB");
+
+        s.dirty = false;
+        for (from, to) in [("DAY JOB", "DAY JOB"), ("a", " # "), ("nothing", "x")] {
+            assert_eq!(s.rename_tag(from, to), None);
+        }
+        assert!(!s.dirty);
+    }
+
+    #[test]
+    fn renaming_onto_another_tag_joins_the_two() {
+        let mut s = tagged(&[&["Exam", "test", "x"], &["TEST"], &["exam"]]);
+        s.set_tag_color("exam", Some([1, 2, 3]));
+        s.set_tag_color("test", Some([4, 5, 6]));
+        assert!(s.place_tag("x", At::Start));
+        assert_eq!(s.rename_tag("test", "exam"), Some("Exam".into()));
+        assert_eq!(tags_of(&s), [vec!["Exam", "x"], vec!["Exam"], vec!["exam"]]);
+        assert_eq!(s.tag_color("exam"), [1, 2, 3], "the tag that stays keeps its colour");
+        assert_eq!(s.tag_colors.len(), 1);
+        assert_eq!(s.tag_order, ["x", "exam"]);
+    }
+
+    #[test]
+    fn deleting_a_tag_keeps_the_tasks() {
+        let mut s = tagged(&[&["a", "Gone", "gone"], &["b"], &["GONE"]]);
+        s.set_tag_color("gone", Some([1, 2, 3]));
+        s.place_tag("gone", At::Start);
+        assert_eq!((s.tag_count("gone"), s.delete_tag("gone")), (2, 2));
+        assert_eq!(tags_of(&s), [vec!["a"], vec!["b"], vec![]]);
+        assert!(s.tag_colors.is_empty() && !s.tag_order.contains(&"gone".to_owned()) && s.dirty);
+    }
+
+    #[test]
+    fn tags_move_up_and_down() {
+        let mut s = tagged(&[&["a", "b", "c"]]);
+        assert!(!s.move_tag("a", -1) && !s.move_tag("C", 1));
+        assert!(s.move_tag("C", -1));
+        assert_eq!(s.tags_sorted(), ["a", "c", "b"]);
+        assert!(s.move_tag("a", 1));
+        assert_eq!(s.tags_sorted(), ["c", "a", "b"]);
+    }
+
+    #[test]
+    fn typing_a_tag_as_shown_finds_its_tasks() {
+        let s = tagged(&[&["Homework"], &[]]);
+        assert!(s.tasks[0].matches("#home") && s.tasks[0].matches("home"));
+        assert!(!s.tasks[1].matches("#home") && !s.tasks[1].matches("#"));
     }
 }

@@ -483,7 +483,8 @@ fn planner_shows_tasks(st: &AppState) -> bool {
 fn gather(st: &AppState, start: NaiveDate, days: usize, scope: Scope) -> Gathered {
     let days = days.min(MONTH_DAYS);
     let planner = scope == Scope::Planner;
-    let needle = if planner { String::new() } else { st.filter.trim().to_lowercase() };
+    let filter = st.filter.matcher();
+    let matches = |t: &Task| planner || filter(t);
     let show_done = if planner { true } else { st.shows_completed() };
     let tasks_on = !planner || planner_shows_tasks(st);
     let in_scope = |t: &Task| planner || st.in_selection(t);
@@ -498,7 +499,7 @@ fn gather(st: &AppState, start: NaiveDate, days: usize, scope: Scope) -> Gathere
             continue;
         }
         let Some(due) = t.due else {
-            if in_scope(t) && t.matches(&needle) && (!planner || !done) {
+            if in_scope(t) && matches(t) && (!planner || !done) {
                 unscheduled += 1;
             }
             continue;
@@ -508,7 +509,7 @@ fn gather(st: &AppState, start: NaiveDate, days: usize, scope: Scope) -> Gathere
         if !in_view && rule.is_none() {
             continue;
         }
-        if !in_scope(t) || !t.matches(&needle) {
+        if !in_scope(t) || !matches(t) {
             continue;
         }
         let base = Entry {
@@ -1798,7 +1799,7 @@ fn unscheduled_tray(ui: &mut egui::Ui, st: &mut AppState, count: usize, scope: S
             return;
         }
         // Collected only while open.
-        let needle = st.filter.trim().to_lowercase();
+        let matches = st.filter.matcher();
         let show_done = st.shows_completed();
         let mut items: Vec<(bool, u8, i64, usize, Id)> = st
             .store
@@ -1808,11 +1809,12 @@ fn unscheduled_tray(ui: &mut egui::Ui, st: &mut AppState, count: usize, scope: S
             .filter(|(_, t)| {
                 // The Calendar shows every undated task, as its count says.
                 let planner = scope == Scope::Planner;
-                let shown = if planner { !t.is_done() } else { (show_done || !t.is_done()) && st.in_selection(t) && t.matches(&needle) };
+                let shown = if planner { !t.is_done() } else { (show_done || !t.is_done()) && st.in_selection(t) && matches(t) };
                 t.due.is_none() && shown
             })
             .map(|(i, t)| (t.is_done(), priority_rank(t.priority), t.order, i, t.id))
             .collect();
+        drop(matches);
         items.sort_unstable();
         let total = items.len();
         items.truncate(TRAY_MAX);

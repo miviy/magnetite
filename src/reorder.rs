@@ -310,7 +310,7 @@ pub fn label_of(st: &AppState, drag: &SidebarDrag) -> Option<(String, Option<Col
             (l.name.clone(), Some(crate::theme::rgb(l.color)))
         }
         SidebarDrag::Folder(id) => (st.store.folder(*id)?.name.clone(), None),
-        SidebarDrag::Tag(tag) => (format!("#{tag}"), None),
+        SidebarDrag::Tag(tag) => (format!("#{tag}"), Some(crate::theme::rgb(st.store.tag_color(tag)))),
         SidebarDrag::Calendar(id) => {
             let c = st.events.calendar(*id)?;
             (c.name.clone(), Some(crate::theme::rgb(c.color)))
