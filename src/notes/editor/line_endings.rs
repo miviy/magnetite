@@ -4,13 +4,15 @@
 //! Here the pair is one character: carets sit before or after it, and every
 //! edit of the field goes through [`Paired`].
 
-use std::{any::TypeId, ops::Range};
+use std::{any::TypeId, borrow::Cow, ops::Range};
 
 use eframe::egui::{
     os::OperatingSystem,
     text::{CCursor, CCursorRange, CharIndex},
     Event, Galley, Key, Modifiers, TextBuffer,
 };
+
+use crate::notes::{lines, markdown::commands::byte_at};
 
 /// Whether `\r\n` starts at char `at`.
 fn starts(text: &str, at: usize) -> bool {
@@ -126,7 +128,18 @@ pub(super) fn cross(events: &mut Vec<Event>, text: &str, cursors: CCursorRange, 
 
 /// Text for egui's field to edit that never splits a `\r\n`: typing at the
 /// end of a line goes before it, and Backspace and Delete take all of it.
-pub(super) struct Paired<'a>(pub(super) &'a mut String);
+/// Line breaks typed or pasted become the kind the text uses.
+pub(super) struct Paired<'a> {
+    text: &'a mut String,
+    /// For new line breaks in text that has none.
+    newline: Option<&'static str>,
+}
+
+impl<'a> Paired<'a> {
+    pub(super) fn new(text: &'a mut String, newline: Option<&'static str>) -> Self {
+        Self { text, newline }
+    }
+}
 
 impl TextBuffer for Paired<'_> {
     fn is_mutable(&self) -> bool {
@@ -134,55 +147,57 @@ impl TextBuffer for Paired<'_> {
     }
 
     fn as_str(&self) -> &str {
-        self.0
+        self.text
     }
 
     fn insert_text(&mut self, text: &str, at: CharIndex) -> usize {
-        self.0.insert_text(text, at)
+        self.text.insert_text(text, at)
     }
 
     fn delete_char_range(&mut self, range: Range<CharIndex>) {
-        self.0.delete_char_range(range);
+        self.text.delete_char_range(range);
     }
 
     fn replace_with(&mut self, text: &str) {
-        self.0.replace_with(text);
+        self.text.replace_with(text);
     }
 
     fn insert_text_at(&mut self, cursor: &mut CCursor, text: &str, char_limit: usize) {
-        *cursor = cursor_outside(self.0, *cursor);
-        self.0.insert_text_at(cursor, text, char_limit);
+        *cursor = cursor_outside(self.text, *cursor);
+        let newline = lines::newline_at(self.text, byte_at(self.text, cursor.index.0)).or(self.newline);
+        let text = newline.map_or(Cow::Borrowed(text), |newline| lines::with_newlines(text, newline));
+        self.text.insert_text_at(cursor, &text, char_limit);
     }
 
     fn delete_selected_ccursor_range(&mut self, [min, max]: [CCursor; 2]) -> CCursor {
-        let ends = [cursor_outside(self.0, min), cursor_outside(self.0, max)];
-        self.0.delete_selected_ccursor_range(ends)
+        let ends = [cursor_outside(self.text, min), cursor_outside(self.text, max)];
+        self.text.delete_selected_ccursor_range(ends)
     }
 
     fn delete_previous_char(&mut self, cursor: CCursor) -> CCursor {
-        let max = cursor_outside(self.0, cursor);
-        let pair = max.index.0.checked_sub(2).is_some_and(|at| starts(self.0, at));
-        self.0.delete_selected_ccursor_range([max - (1 + usize::from(pair)), max])
+        let max = cursor_outside(self.text, cursor);
+        let pair = max.index.0.checked_sub(2).is_some_and(|at| starts(self.text, at));
+        self.text.delete_selected_ccursor_range([max - (1 + usize::from(pair)), max])
     }
 
     fn delete_next_char(&mut self, cursor: CCursor) -> CCursor {
-        let min = cursor_outside(self.0, cursor);
-        let pair = starts(self.0, min.index.0);
-        self.0.delete_selected_ccursor_range([min, min + (1 + usize::from(pair))])
+        let min = cursor_outside(self.text, cursor);
+        let pair = starts(self.text, min.index.0);
+        self.text.delete_selected_ccursor_range([min, min + (1 + usize::from(pair))])
     }
 
     fn delete_previous_word(&mut self, cursor: CCursor) -> CCursor {
-        let max = cursor_outside(self.0, cursor);
-        self.0.delete_previous_word(max)
+        let max = cursor_outside(self.text, cursor);
+        self.text.delete_previous_word(max)
     }
 
     fn delete_next_word(&mut self, cursor: CCursor) -> CCursor {
-        let min = cursor_outside(self.0, cursor);
-        self.0.delete_next_word(min)
+        let min = cursor_outside(self.text, cursor);
+        self.text.delete_next_word(min)
     }
 
     fn delete_paragraph_before_cursor(&mut self, galley: &Galley, cursors: &CCursorRange) -> CCursor {
-        let [min, max] = cursors_outside(self.0, *cursors).sorted_cursors();
+        let [min, max] = cursors_outside(self.text, *cursors).sorted_cursors();
         let min = galley.cursor_begin_of_paragraph(&min);
         if min == max {
             self.delete_previous_char(min)
@@ -192,8 +207,8 @@ impl TextBuffer for Paired<'_> {
     }
 
     fn delete_paragraph_after_cursor(&mut self, galley: &Galley, cursors: &CCursorRange) -> CCursor {
-        let [min, max] = cursors_outside(self.0, *cursors).sorted_cursors();
-        let max = cursor_outside(self.0, galley.cursor_end_of_paragraph(&max));
+        let [min, max] = cursors_outside(self.text, *cursors).sorted_cursors();
+        let max = cursor_outside(self.text, galley.cursor_end_of_paragraph(&max));
         if min == max {
             self.delete_next_char(min)
         } else {

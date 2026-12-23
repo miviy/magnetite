@@ -44,7 +44,7 @@ use crate::notes::{
         links::{self, split_alt},
         view::{self, Embed, Pictures, Request},
     },
-    lines::Case,
+    lines::{self, Case},
     markdown::{
         commands,
         rich::{self, typing_attr, Attr, Back, Caret, Content, Doc, FieldKey, FieldKind, Kind, LineStyle, Link, TableOp},
@@ -1953,7 +1953,7 @@ impl Formatted {
                 let kind = self.doc.field_kind(key);
                 let url = pasted.trim();
                 if kind == Some(FieldKind::Literal) {
-                    let text = self.with_newlines(pasted);
+                    let text = lines::with_newlines(pasted, self.doc.newline);
                     let c = rich::edit(&self.doc, key, range, &text, &Attr::default());
                     self.apply(cx, c.text, c.caret, EditKind::Other);
                 } else if !range.is_empty() && commands::is_web_url(url) {
@@ -1968,26 +1968,16 @@ impl Formatted {
             Focus::Block(b) => {
                 let end = self.doc.blocks[b].range.end;
                 let nl = self.doc.newline;
-                let pasted = self.with_newlines(pasted);
+                let pasted = lines::with_newlines(pasted, self.doc.newline);
                 let text = format!("{}{nl}{pasted}{}", &self.doc.src[..end], &self.doc.src[end..]);
                 let at = end + nl.len() + pasted.len();
                 self.apply(cx, text, Caret::Source(at), EditKind::Other);
             }
             Focus::All => {
-                let pasted = self.with_newlines(pasted);
+                let pasted = lines::with_newlines(pasted, self.doc.newline);
                 let at = pasted.len();
-                self.apply(cx, pasted, Caret::Source(at), EditKind::Other);
+                self.apply(cx, pasted.into_owned(), Caret::Source(at), EditKind::Other);
             }
-        }
-    }
-
-    /// Pasted text with the note's own line breaks.
-    fn with_newlines(&self, pasted: &str) -> String {
-        let unix = pasted.replace("\r\n", "\n");
-        if self.doc.newline == "\r\n" {
-            unix.replace('\n', "\r\n")
-        } else {
-            unix
         }
     }
 
@@ -2588,7 +2578,7 @@ impl Formatted {
                     }
                     // Code keeps its Windows line endings in the field.
                     super::cross_line_endings(ui, id, &self.buf, false);
-                    let mut buf = line_endings::Paired(&mut self.buf);
+                    let mut buf = line_endings::Paired::new(&mut self.buf, Some(self.doc.newline));
                     let mut edit = TextEdit::multiline(&mut buf)
                         .id(id)
                         .frame(egui::Frame::NONE)
@@ -3813,6 +3803,42 @@ mod tests {
             // Shift+Enter still leaves the code.
             h.key(Modifiers::SHIFT, Key::Enter);
             assert_eq!(h.sel().focus, Focus::Field(FieldKey::body(1)), "{nl:?}");
+        }
+    }
+
+    /// Whatever adds lines to a Windows note adds them as Windows lines.
+    #[test]
+    fn lines_added_to_a_windows_note_end_as_its_own_do() {
+        let paste = |s: &str| Event::Paste(s.into());
+        let adds: [(&str, Vec<Event>, Option<Tool>); 8] = [
+            ("table", Vec::new(), Some(Tool::Table)),
+            ("code block", Vec::new(), Some(Tool::CodeBlock)),
+            ("divider", Vec::new(), Some(Tool::Divider)),
+            ("Enter", vec![press(Key::Enter, Modifiers::NONE)], None),
+            ("Shift+Enter", vec![press(Key::Enter, Modifiers::SHIFT)], None),
+            ("paste", vec![paste("1\n2\n")], None),
+            ("Windows paste", vec![paste("1\r\n\r\n2")], None),
+            ("dictation", vec![Event::Text("1\n2".into())], None),
+        ];
+        let unix = "# T\n\n- ab\n\n```\ncode\n```\n\nend";
+        for (what, events, tool) in adds {
+            let modifiers = if what == "Shift+Enter" { Modifiers::SHIFT } else { Modifiers::NONE };
+            for block in 0..rich::Doc::parse(unix).blocks.len() {
+                let [a, b] = [unix.to_owned(), unix.replace('\n', "\r\n")].map(|text| {
+                    let mut h = H::new(&text);
+                    h.ed.rich.set_sel(Sel::caret(FieldKey::body(block), 0));
+                    h.frame(Vec::new());
+                    if let Some(tool) = tool {
+                        h.ed.pending = Some(Action::Tool(tool));
+                    }
+                    h.frame_with(events.clone(), modifiers);
+                    h.frame(Vec::new());
+                    h.typed("x");
+                    h.note.text
+                });
+                assert!(a.contains('x') && !a.contains('\r'), "{what} in block {block}: {a:?}");
+                assert_eq!(b, a.replace('\n', "\r\n"), "{what} in block {block}");
+            }
         }
     }
 

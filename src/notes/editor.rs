@@ -1370,7 +1370,9 @@ pub fn show(
                 };
                 let rules = ruled.map(|page| (page, paper::reserve(ui)));
                 cross_line_endings(ui, id, &note.text, ed.source_history.redo.is_some());
-                let mut text = line_endings::Paired(&mut note.text);
+                // The text may lose all its line endings before it gets a new one.
+                let newline = lines::newline_at(&note.text, 0);
+                let mut text = line_endings::Paired::new(&mut note.text, newline);
                 let edit = TextEdit::multiline(&mut text)
                     .hint_text(format.hint())
                     .id(id)
@@ -2202,6 +2204,95 @@ mod tests {
         assert_eq!((h.editor.selection.clone(), h.editor.deferred_input.len()), (7..7, 0));
         h.frame(run(Key::ArrowLeft), Modifiers::NONE);
         assert_eq!((h.editor.selection.clone(), h.editor.deferred_input.len()), (0..0, 0));
+    }
+
+    /// Where char `at` of `text` is once its line endings are Windows ones.
+    fn to_windows(text: &str, at: usize) -> usize {
+        at + text.chars().take(at).filter(|c| *c == '\n').count()
+    }
+
+    #[test]
+    fn every_tool_writes_a_files_own_line_endings() {
+        // Lines of every kind the tools tell apart, and no last newline in one.
+        let markdown = ["# Title\n\n- one\n- [ ] two\n\n\nplain *text*\n> quote\n", "ab\n\ncd", "\n\n", "a\n"];
+        let latex = ["\\section{One}\n\\begin{itemize}\n  \\item a\n  \\item b\n\\end{itemize}\n\nplain\n", "ab\n\ncd", "\n\n", "a\n"];
+        let code = ["b = 2\n    a = 1\n\n# note\n\tc\n", "ab\n\ncd", "\n\n", "a\n"];
+        let mut actions: Vec<Action> = <Tool as crate::customize::LayoutItem>::ALL.iter().copied().filter(|t| !matches!(t, Tool::Style | Tool::Case | Tool::Time)).map(Action::Tool).collect();
+        actions.extend((0..=6).map(Action::Heading));
+        actions.extend(lines::Case::ALL.map(Action::Case));
+        actions.push(Action::Tab);
+        let mut wrong = Vec::new();
+        for (rel, texts) in [("a.md", markdown), ("a.tex", latex), ("a.py", code), ("a.txt", code)] {
+            let format = Format::of(rel).expect(rel);
+            for unix in texts {
+                let n = unix.chars().count();
+                for action in &actions {
+                    for (start, end) in (0..=n).flat_map(|a| (a..=n).map(move |b| (a, b))) {
+                        let mut a = unix.to_owned();
+                        let mut b = unix.replace('\n', "\r\n");
+                        let sel_a = format_action(format, *action, &mut a, start..end);
+                        let sel_b = format_action(format, *action, &mut b, to_windows(unix, start)..to_windows(unix, end));
+                        let want = (a.replace('\n', "\r\n"), to_windows(&a, sel_a.start)..to_windows(&a, sel_a.end));
+                        if (b.clone(), sel_b.clone()) != want {
+                            wrong.push(format!("{rel} {action:?} {unix:?} {start}..{end}: {b:?} {sel_b:?}, not {want:?}"));
+                        }
+                    }
+                }
+            }
+        }
+        assert!(wrong.is_empty(), "{} wrong:\n{}", wrong.len(), wrong.iter().take(20).cloned().collect::<Vec<_>>().join("\n"));
+    }
+
+    #[test]
+    fn line_breaks_typed_or_pasted_become_the_files_own() {
+        let breaks = [
+            press(Key::Enter, Modifiers::NONE),
+            press(Key::Enter, Modifiers::SHIFT),
+            Event::Paste("1\n2\n".into()),
+            Event::Paste("1\r\n\r\n2".into()),
+            Event::Text("1\n2".into()),
+            Event::Ime(egui::ImeEvent::Commit("1\n2".into())),
+        ];
+        let enter = |mut h: Harness, event: &Event| {
+            let modifiers = if let Event::Key { modifiers, .. } = event { *modifiers } else { Modifiers::NONE };
+            h.frame(vec![event.clone()], modifiers);
+            // Typing goes on right after it.
+            h.frame(vec![Event::Text("x".into())], Modifiers::NONE);
+            h
+        };
+        let unix = "- ab\n\n\tcd";
+        let n = unix.chars().count();
+        for rel in WINDOWS {
+            for event in &breaks {
+                // The last replaces every line ending the file has.
+                for (start, end) in [(0, 0), (3, 3), (4, 4), (5, 5), (n, n), (2, 8), (4, 5), (0, n)] {
+                    let opened = |text: &str, selection: Range<usize>| {
+                        let mut h = Harness::document(rel, text);
+                        let id = h.ctx.memory(|m| m.focused()).expect("the text field");
+                        select(&h.ctx, id, &selection);
+                        h.editor.selection = selection;
+                        h
+                    };
+                    let a = enter(opened(unix, start..end), event);
+                    let mut b = enter(opened(&unix.replace('\n', "\r\n"), to_windows(unix, start)..to_windows(unix, end)), event);
+                    let case = format!("{rel} {event:?} {start}..{end}");
+                    assert!(!a.note.text.contains('\r'), "{case}: {:?}", a.note.text);
+                    assert!(a.note.text.contains('x') && a.note.text != unix, "{case}: {:?}", a.note.text);
+                    assert_eq!(b.note.text, a.note.text.replace('\n', "\r\n"), "{case}");
+                    let caret = a.editor.selection;
+                    assert_eq!(b.editor.selection, to_windows(&a.note.text, caret.start)..to_windows(&a.note.text, caret.end), "{case}");
+                    for _ in 0..3 {
+                        b.key(Modifiers::COMMAND, Key::Z);
+                    }
+                    assert_eq!(b.note.text, unix.replace('\n', "\r\n"), "{case}");
+                }
+            }
+        }
+        // Text of one line has no kind of its own: what is pasted keeps its.
+        for pasted in ["1\n2", "1\r\n2"] {
+            let h = enter(Harness::document("Math/log.txt", "ab"), &Event::Paste(pasted.into()));
+            assert_eq!(h.note.text, format!("ab{pasted}x"));
+        }
     }
 
     #[test]
