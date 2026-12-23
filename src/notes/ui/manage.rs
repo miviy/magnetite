@@ -91,7 +91,13 @@ pub(super) fn move_with(st: &mut AppState, rel: &str, dest: &str, agreed: Option
     let saved_changes = st.open_note.as_ref().map(|n| n.saved_hash) != before;
     links_before(st);
     let moved = match agreed {
-        Some((chosen, copy_images)) => st.notes.move_chosen(rel, dest, chosen, copy_images),
+        Some((chosen, copy_images)) => {
+            if copy_images {
+                // Its rewritten text goes into a new file.
+                st.remember_created(rel);
+            }
+            st.notes.move_chosen(rel, dest, chosen, copy_images)
+        }
         None => st.notes.move_to(rel, dest),
     };
     if let Ok(new_rel) = &moved {
@@ -99,7 +105,7 @@ pub(super) fn move_with(st: &mut AppState, rel: &str, dest: &str, agreed: Option
         links_after(st, &[(rel.to_owned(), new_rel.clone())], &[]);
     }
     // The saved text may give the note a new automatic name (at its new path).
-    if saved_changes || super::rename_pending(st) {
+    if saved_changes || was_open && super::rename_pending(st) {
         follow_first_line(st);
     }
     let moved = moved.map_err(|e| OpError::Failed(e.to_string()))?;

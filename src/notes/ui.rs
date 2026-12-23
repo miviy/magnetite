@@ -5662,9 +5662,6 @@ mod tests {
         std::fs::remove_dir_all(root).unwrap();
     }
 
-    /// A plain text note edited as Markdown takes pictures with the default
-    /// setting too: it has no folder of its own beside it, so they go in
-    /// the shared folder.
     /// While the question about a move is up, only what was asked about can
     /// move: not a file another program put in its place, whether Magnetite
     /// then saves over it or an assistant renames it.
@@ -5752,12 +5749,18 @@ mod tests {
             std::thread::sleep(Duration::from_millis(5));
         }
         request_move(&mut st, "A.md".into(), "Lab".into(), None);
+        let day = chrono::NaiveDate::from_ymd_opt(2020, 1, 2).unwrap();
+        st.store.note_created.insert(super::super::path_key("A.md").into_owned(), day);
         confirm_move(&mut st, true);
+        assert_eq!(st.store.note_created.get(super::super::path_key("Lab/A.md").as_ref()), Some(&day));
         assert_eq!(st.notes.read("Lab/A.md").unwrap(), "![a](A.assets/a.png)");
         assert!(notes.join("Lab/A.assets/a.png").is_file());
         let _ = std::fs::remove_dir_all(root);
     }
 
+    /// A plain text note edited as Markdown takes pictures with the default
+    /// setting too: it has no folder of its own beside it, so they go in
+    /// the shared folder.
     #[test]
     fn pictures_for_a_note_without_its_own_folder_go_in_the_shared_folder() {
         let root = std::env::temp_dir().join(format!("magnetite-image-txt-{}", std::process::id()));

@@ -640,7 +640,10 @@ impl NoteStore {
         if self.abs(to)?.symlink_metadata().is_ok() {
             return Err(io::ErrorKind::AlreadyExists.into());
         }
-        let text = fs::read_to_string(self.abs(from)?)?;
+        let text = fs::read_to_string(self.abs(from)?).map_err(|e| match e.kind() {
+            io::ErrorKind::InvalidData => refuse("It isn\u{2019}t plain text, so its image links can\u{2019}t be read"),
+            _ => e,
+        })?;
         let moved = self.copy_linked(&text, false, &mut copies).and_then(|()| {
             // Copied while the note can still stay. A version whose images
             // can't be is tried again and reported once the note moved.

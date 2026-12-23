@@ -650,18 +650,24 @@ impl AppState {
         }
     }
 
-    /// Save the open note if it has unsaved changes.
-    pub fn flush_note(&mut self) -> bool {
-        let Some(note) = self.open_note.as_mut() else { return true };
-        // Atomic replacement can reset a file's birth time. Remember it
-        // before the first editor write, without changing the note format.
-        let key = crate::notes::path_key(&note.rel);
-        if !self.store.note_created.contains_key(key.as_ref()) && note.is_dirty() {
-            if let Ok(time) = self.notes.abs(&note.rel).and_then(std::fs::metadata).and_then(|m| m.created()) {
+    /// Atomic replacement can reset a file's birth time. Remember it before
+    /// the first write to the note at `rel`, without changing its format.
+    pub(crate) fn remember_created(&mut self, rel: &str) {
+        let key = crate::notes::path_key(rel);
+        if !self.store.note_created.contains_key(key.as_ref()) {
+            if let Ok(time) = self.notes.abs(rel).and_then(std::fs::metadata).and_then(|m| m.created()) {
                 self.store.note_created.insert(key.into_owned(), chrono::DateTime::<chrono::Local>::from(time).date_naive());
                 self.store.dirty = true;
             }
         }
+    }
+
+    /// Save the open note if it has unsaved changes.
+    pub fn flush_note(&mut self) -> bool {
+        if let Some(rel) = self.open_note.as_ref().filter(|n| n.is_dirty()).map(|n| n.rel.clone()) {
+            self.remember_created(&rel);
+        }
+        let Some(note) = self.open_note.as_mut() else { return true };
         // Saving puts a new file in the note's place. A question about moving
         // the note is about that file now, if it was about the one replaced
         // (and not one another program put there, which was set aside).
