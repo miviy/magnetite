@@ -1878,7 +1878,9 @@ mod tests {
         let path = dir.join("Pair-Regular.ttf");
         std::fs::write(&path, builtin("Hack")).unwrap();
         let first = dir.join("Pair-Bold.ttf");
-        let second = dir.join("Pair-Regular-Bold.ttf");
+        // Not `-Bold`, which is looked for as `-bold` too: a drive that
+        // ignores letter case (most Macs, Windows) finds it by both names.
+        let second = dir.join("Pair-Regular Bold.ttf");
         std::fs::write(&first, builtin("Hack")).unwrap();
         std::fs::write(&second, builtin("Ubuntu-Light")).unwrap();
         assert_eq!(bold_siblings(&path), [first.clone(), second.clone()]);
@@ -1918,6 +1920,35 @@ mod tests {
         let built = definitions(&settings);
         assert!(built.problems.len() == 1 && built.problems[0].contains(CHANGED), "{:?}", built.problems);
         egui_accepts(built.defs);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_bold_found_by_two_spellings_is_used_like_any_other() {
+        let dir = temp("spellings");
+        let path = dir.join("Plain.ttf");
+        let bold = dir.join("Plain-Bold.ttf");
+        std::fs::write(&path, builtin("Hack")).unwrap();
+        std::fs::write(&bold, builtin("Hack")).unwrap();
+        // Also as `Plain-bold.ttf`, where the drive ignores letter case.
+        let ignores_case = dir.join("PLAIN.TTF").is_file();
+        assert_eq!(bold_siblings(&path).len(), if ignores_case { 2 } else { 1 });
+
+        let record = check(&path).unwrap();
+        assert_eq!(marked_bold(&record), Some(0), "{record}");
+        let mut settings = FontSettings::default();
+        add_file(&mut settings, &path, record, Some(Area::Interface)).unwrap();
+        let built = definitions(&settings);
+        assert!(built.problems.is_empty(), "{:?}", built.problems);
+        assert!(built.defs.font_data.keys().any(|k| k.ends_with(":bold")), "with the bold beside it");
+
+        // Not a font by either name: the regular face stands in.
+        std::fs::write(&bold, b"not a font").unwrap();
+        assert!(!is_checked(&settings, &path.to_string_lossy()));
+        let record = check(&path).unwrap();
+        assert_eq!(marked_bold(&record), None, "{record}");
+        add_file(&mut settings, &path, record, None).unwrap();
+        assert!(definitions(&settings).problems.is_empty());
         std::fs::remove_dir_all(dir).unwrap();
     }
 

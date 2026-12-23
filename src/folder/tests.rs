@@ -1129,7 +1129,17 @@ fn originals_go_only_while_the_new_folder_is_the_copy() {
 #[cfg(unix)]
 #[test]
 fn a_copied_link_leads_where_its_original_did() {
-    let root = tmp("links");
+    let top = tmp("links");
+    copies_links(&top.join("Direct"));
+    // Named through a link, as macOS names its temporary folder.
+    fs::create_dir(top.join("Real")).unwrap();
+    std::os::unix::fs::symlink("Real", top.join("Alias")).unwrap();
+    copies_links(&top.join("Alias/Place"));
+    fs::remove_dir_all(top).unwrap();
+}
+
+#[cfg(unix)]
+fn copies_links(root: &Path) {
     let (old, new) = (root.join("Tempo"), root.join("Magnetite"));
     // Magnetite 0.2's tasks, kept elsewhere in the folder through a link.
     write(&old.join("data/tasks.json"), r#"{"tasks": []}"#);
@@ -1148,9 +1158,10 @@ fn a_copied_link_leads_where_its_original_did() {
     assert_eq!(fs::read_link(new.join("Notes database/Link.md")).unwrap(), Path::new("School/Essay.md"));
     // ...else the way to the copy from where the link is now.
     assert_eq!(fs::read_link(new.join("Notes database/Tasks link.json")).unwrap(), Path::new("../Tasks/tasks.json"));
-    assert_eq!(fs::read_link(new.join("Notes database/School/Shared.md")).unwrap(), root.join("Shared/x.md"));
+    // A way up is looked up on the drive, so this path has no links in it.
+    let shared = fs::canonicalize(root).unwrap().join("Shared/x.md");
+    assert_eq!(fs::read_link(new.join("Notes database/School/Shared.md")).unwrap(), shared);
     assert_eq!(read(&new.join("Notes database/School/Shared.md")), "shared");
-    fs::remove_dir_all(root).unwrap();
 }
 
 #[test]
