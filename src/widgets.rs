@@ -116,11 +116,16 @@ pub fn pill(ui: &mut egui::Ui, text: &str, color: Color32) -> egui::Response {
 
 /// A pill whose background isn't a tint of its text colour.
 pub fn pill_filled(ui: &mut egui::Ui, text: &str, color: Color32, fill: Color32) -> egui::Response {
+    pill_with_room(ui, text, color, fill, 0)
+}
+
+/// [`pill_filled`] with `room` points left free after the text, for a small icon.
+pub fn pill_with_room(ui: &mut egui::Ui, text: &str, color: Color32, fill: Color32, room: i8) -> egui::Response {
     let rt = RichText::new(text).small().color(color);
     egui::Frame::new()
         .fill(fill)
         .corner_radius(egui::CornerRadius::same(8))
-        .inner_margin(egui::Margin::symmetric(6, 1))
+        .inner_margin(egui::Margin { right: 6 + room, ..egui::Margin::symmetric(6, 1) })
         .show(ui, |ui| ui.label(rt))
         .response
 }

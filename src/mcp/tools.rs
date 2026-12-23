@@ -341,7 +341,7 @@ fn read_when(t: &str, cx: &Cx) -> Result<(NaiveDate, Option<NaiveTime>), String>
 /// The bar keeps a line it can't find a title in as the title, so a
 /// stand-in title goes first and must be all that is left.
 fn phrase(text: &str, cx: &Cx) -> Option<crate::quickadd::Parsed> {
-    let p = crate::quickadd::parse(&format!("x {text}"), cx.now, cx.settings.week_starts_monday);
+    let p = crate::quickadd::parse_exact(&format!("x {text}"), cx.now, cx.settings.week_starts_monday);
     (p.title == "x").then_some(p)
 }
 
@@ -368,7 +368,8 @@ fn repeat_rule(text: &str, cx: &Cx) -> Result<Option<model::Recurrence>, String>
         return Ok(None);
     }
     let words = if t.starts_with("every") || t.starts_with("each") || t.contains("day") { t.to_owned() } else { format!("every {t}") };
-    match phrase(&words, cx).and_then(|p| p.recurrence) {
+    // "every 15th" also names a day, which only the due date can hold.
+    match phrase(&words, cx).filter(|p| p.month_day.is_none()).and_then(|p| p.recurrence) {
         Some(rule) => Ok(Some(rule)),
         None => Err(format!("Couldn't read the repeat \u{201c}{t}\u{201d}; try every week, every 2 days, weekdays")),
     }
@@ -1805,6 +1806,7 @@ mod tests {
         assert!(repeat_rule("week", &cx).unwrap().is_some());
         assert_eq!(repeat_rule("", &cx), Ok(None));
         assert!(repeat_rule("sometimes", &cx).is_err());
+        assert!(repeat_rule("every 15th", &cx).is_err(), "the day would be lost");
     }
 
     #[test]
