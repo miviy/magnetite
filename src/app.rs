@@ -1393,15 +1393,31 @@ impl MagnetiteApp {
         let st = &mut self.st;
 
         // Confirmation dialog.
-        if let Some(c) = st.confirm.clone() {
+        if let Some(mut c) = st.confirm.clone() {
             let mut close = false;
             let mut confirmed = false;
+            let adding_images = st.notes_ui.adding_images();
             let modal = egui::Modal::new(egui::Id::new("confirm")).show(ctx, |ui| {
-                ui.set_width(340.0);
+                let moving = matches!(c.action, ConfirmAction::MoveNote { .. });
+                ui.set_width(if moving { 420.0 } else { 340.0 });
                 ui.heading(&c.title);
                 ui.add_space(6.0);
                 ui.label(&c.message);
                 ui.add_space(12.0);
+                if let ConfirmAction::MoveNote { rel, copy_images, .. } = &mut c.action {
+                    ui.horizontal_wrapped(|ui| {
+                        close = ui.button("Cancel").clicked();
+                        if crate::notes::images::links::assets_rel(rel).is_some() {
+                            let copy = ui.add_enabled(!adding_images, egui::Button::new("Copy images and move"));
+                            if copy.on_disabled_hover_text("Magnetite is still adding images to a note").clicked() {
+                                *copy_images = true;
+                                confirmed = true;
+                            }
+                        }
+                        confirmed |= ui.button(&c.confirm_label).clicked();
+                    });
+                    return;
+                }
                 ui.horizontal(|ui| {
                     let danger = theme::current(ui).danger;
                     let label = RichText::new(&c.confirm_label).color(widgets::contrast_text(danger));
@@ -1511,6 +1527,7 @@ impl MagnetiteApp {
                 st.validate_selection();
                 st.toast("Folder deleted; its lists were kept");
             }
+            ConfirmAction::MoveNote { copy_images, .. } => crate::notes::ui::confirm_move(st, copy_images),
             ConfirmAction::TrashNote(rel) => {
                 match crate::notes::ui::send_to_trash(st, &rel) {
                     Ok(linked) => {
@@ -2862,6 +2879,43 @@ mod entry_tests {
         assert_eq!(std::fs::read_to_string(notes.join("Physics/Lab report.tex")).unwrap(), source, "reading changes nothing");
         w.quit();
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn moving_a_file_waits_for_a_choice() {
+        use std::fs;
+        let root = std::env::temp_dir().join(format!("magnetite-move-window-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let notes = root.join(crate::storage::NOTES_DIR);
+        fs::create_dir_all(notes.join("Lab")).unwrap();
+        fs::create_dir_all(notes.join("Photos")).unwrap();
+        let text = "# Cells\r\n![cell](Photos/cell.png)\r\n";
+        fs::write(notes.join("Cells.md"), text).unwrap();
+        fs::write(notes.join("Photos/cell.png"), crate::notes::images::test_png(1)).unwrap();
+        let mut w = Window::open(&root);
+        w.frame(vec![]);
+        w.app.st.section = Section::Notes;
+        fs::write(notes.join("Other.md"), "Plain text").unwrap();
+        w.app.st.notes.scan();
+        for choice in ["Cancel", "Move anyway", "Copy images and move"] {
+            w.frame(vec![]);
+            w.frame(vec![]);
+            let frame = w.last.as_ref().unwrap();
+            let source = if choice == "Move anyway" { "Other" } else { "Cells" };
+            w.drag(super::layout_tests::label_center(frame, source), super::layout_tests::label_center(frame, "Lab"));
+            assert!(w.shows("Move file?") && w.shows("Move anyway"));
+            assert_eq!(fs::read_to_string(notes.join("Cells.md")).unwrap(), text);
+            assert!(!notes.join("Lab/Cells.assets").exists());
+            w.click_text(choice);
+            assert!(w.app.st.confirm.is_none());
+            if choice == "Move anyway" {
+                assert_eq!(fs::read_to_string(notes.join("Lab/Other.md")).unwrap(), "Plain text");
+            }
+        }
+        assert_eq!(fs::read_to_string(notes.join("Lab/Cells.md")).unwrap(), text.replace("Photos/", "Cells.assets/"));
+        assert_eq!(fs::read(notes.join("Photos/cell.png")).unwrap(), fs::read(notes.join("Lab/Cells.assets/cell.png")).unwrap());
+        w.quit();
+        let _ = fs::remove_dir_all(root);
     }
 
     /// The graph opens on the note being read and its neighbours. Clicking
