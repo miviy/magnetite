@@ -390,9 +390,10 @@ impl NoteStore {
         })
     }
 
-    /// Save changes. When another program also edited the file, move the
-    /// revision on disk aside, beside the note, and return the copy's path.
-    /// Moving (not copying) keeps exactly the revision the save displaces.
+    /// Save changes. When another program also edited the file, keep the
+    /// revision on disk beside the note, and return that copy's path. The
+    /// note keeps its name throughout, and one more edit made meanwhile is
+    /// kept by the save itself.
     /// Otherwise the replaced text may become a version (see `history`).
     pub fn save(&mut self, note: &mut OpenNote) -> io::Result<Option<String>> {
         let hash = hash_str(&note.text);
@@ -411,15 +412,12 @@ impl NoteStore {
             .as_deref()
             .is_some_and(|bytes| !std::str::from_utf8(bytes).is_ok_and(|disk| hash_str(disk) == note.saved_hash || disk == note.text));
         let backup = if conflict {
-            // Stage our complete text before moving the external revision.
-            // If interrupted between names, recovery can safely create the note.
-            let pending = recovery::stage_note(&self.root, &path, note.text.as_bytes(), None)?;
-            let backup = self.conflict_backup(&note.rel, |backup_path| rename_no_replace(&path, backup_path))?;
-            if let Err(error) = pending.commit() {
-                // Another program recreated the note meanwhile: keep both copies on disk.
-                if error.kind() != io::ErrorKind::AlreadyExists {
-                    let _ = rename_no_replace(&self.abs(&backup)?, &path);
-                }
+            let theirs = on_disk.as_deref().unwrap_or_default();
+            let backup = self.conflict_backup(&note.rel, |backup_path| atomic_create(backup_path, theirs))?;
+            if let Err(error) = recovery::note(&self.root, &path, note.text.as_bytes(), Some(theirs)) {
+                // The next try makes its own copy. Keep this one only if it
+                // is the last of that revision.
+                if fs::read(&path).is_ok_and(|now| now == theirs) { let _ = fs::remove_file(self.abs(&backup)?); }
                 return Err(error);
             }
             Some(backup)

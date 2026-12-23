@@ -430,7 +430,8 @@ nothing here may lose a file, and nothing may leave the folder half-moved.
   record, for exports, marks and the recent files; `atomic_create` never replaces.
 * **Once the name is given, the save has succeeded.** A folder the drive can't flush is a warning
   (`storage::confirm`, shown in "Check your saved files" or in an assistant's answer), never an error:
-  the caller would repeat the save, or refuse its own file as someone else's edit. Don't flush again
+  the caller would repeat the save, or refuse its own file as someone else's edit. (The archive is
+  the exception: `append_records` fails, so that the caller keeps the original.) Don't flush again
   after a failure; a second flush can report success for data the drive has dropped.
 * **The record** (`.magnetite-save.json` in the top-level folder of the file saved) names the staged
   `.pending` file, its destination and fingerprints of the content before and after. `recover` runs
@@ -438,9 +439,9 @@ nothing here may lose a file, and nothing may leave the folder half-moved.
   destination is unchanged. Everything else gets a visible name beside the file. Treat a record as
   untrusted input, since the folder may have come from elsewhere.
 * The record is best effort: a leftover, damaged or unwritable one must never stop a save, and it
-  isn't flushed, since losing it costs only the edit being saved.
+  isn't flushed, since losing it costs only the edit being saved. The staged file then stays behind.
 * **History comes second.** A version that can't be recorded is a warning; the tasks are saved
-  anyway. `versions()` skips a row recorded twice.
+  anyway, and the next change to a task records it. `versions()` skips a row recorded twice.
 * Flush user files with `storage::flush`, not `sync_all`: macOS network shares refuse the latter.
 * To check a change here, stop the program at each file call of a save (`strace -e inject`, also with
   `renameat2` and `link` failing as on exFAT) and look at what is on disk before and after recovery.
