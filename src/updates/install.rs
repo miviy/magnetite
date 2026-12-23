@@ -28,6 +28,7 @@ use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, Instant, SystemTime};
 
 use super::{Version, FINISH_FLAG};
+use crate::folder::transfer;
 
 /// Staging folders are named `.magnetite-update-<pid>-<n>`.
 pub(super) const STAGE_PREFIX: &str = ".magnetite-update-";
@@ -168,10 +169,61 @@ impl Target {
     }
 
     /// Put the checked download in `stage` in place of the target, unless
-    /// `cancelled` says otherwise before the first rename. The restart then
-    /// waits for `close`.
-    pub(super) fn put_in_place(&self, mut stage: Stage, version: Version, cancelled: impl Fn() -> bool) -> Result<(), String> {
+    /// `cancelled` says otherwise before the first rename. `ready` runs once
+    /// the new version is known to start here, with nothing changed yet (the
+    /// backup); if it fails, nothing changes. The restart then waits for
+    /// `close`.
+    pub(super) fn put_in_place(
+        &self,
+        stage: Stage,
+        version: Version,
+        ready: impl FnOnce() -> Result<(), String>,
+        cancelled: impl Fn() -> bool,
+    ) -> Result<(), String> {
         let new = self.prepare(&stage, version)?;
+        ready()?;
+        self.commit(stage, &new, cancelled)
+    }
+
+    /// The same for the copy of version `version` at `kept` (in a backup).
+    pub(super) fn put_back(
+        &self,
+        kept: &Path,
+        version: Version,
+        ready: impl FnOnce() -> Result<(), String>,
+        cancelled: impl Fn() -> bool,
+    ) -> Result<(), String> {
+        let stage = self.stage()?;
+        let new = stage.dir.join(if cfg!(target_os = "macos") { "Magnetite.app" } else { "kept.exe" });
+        transfer::copy_item(kept, &new).map_err(|e| e.message())?;
+        let program = program_in(&new);
+        if !fs::symlink_metadata(&program).is_ok_and(|m| m.is_file()) {
+            return Err(format!("{} doesn't hold Magnetite. Nothing was changed.", kept.display()));
+        }
+        // A backup on a drive that keeps no permissions (exFAT, say).
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&program, fs::Permissions::from_mode(0o755)).map_err(|e| format!("Could not prepare that version: {e}"))?;
+        }
+        answers_version(&program, version)?;
+        ready()?;
+        self.commit(stage, &new, cancelled)
+    }
+
+    /// What is replaced: the program, or on macOS the `.app` folder.
+    pub(super) fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// Whether what is installed is still `version`: a copy of it is only
+    /// worth keeping under that name if so.
+    pub(super) fn is_version(&self, version: Version) -> Result<(), String> {
+        answers_version(&program_in(&self.path), version)
+            .map_err(|_| format!("The installed Magnetite isn't version {version} anymore. Quit Magnetite and open it again. Nothing was changed."))
+    }
+
+    fn commit(&self, mut stage: Stage, new: &Path, cancelled: impl Fn() -> bool) -> Result<(), String> {
         let mut commit = COMMIT.lock().unwrap_or_else(PoisonError::into_inner);
         if commit.closing {
             return Err("Magnetite closed before the update was put in place. Nothing was changed.".into());
@@ -182,7 +234,7 @@ impl Target {
         if Stamp::of(&self.path) != self.stamp {
             return Err("Magnetite was replaced, maybe by another window's update, while this one downloaded. Quit Magnetite and open it again. Nothing was changed.".into());
         }
-        let program = self.swap(&mut stage, &new)?;
+        let program = self.swap(&mut stage, new)?;
         // The old copy may still be running from the staging folder.
         stage.keep = true;
         commit.restart = Some(Restart { program, stage: stage.dir.clone() });
@@ -298,6 +350,11 @@ enum NotSwapped {
     Untouched(std::io::Error),
     /// The installed copy was moved to `old` and couldn't be moved back.
     Stranded { error: std::io::Error, back: std::io::Error, old: PathBuf },
+}
+
+/// The program itself: on macOS, the one inside the `.app` folder `app`.
+fn program_in(app: &Path) -> PathBuf {
+    if cfg!(target_os = "macos") { app.join("Contents").join("MacOS").join("magnetite") } else { app.to_path_buf() }
 }
 
 /// The `.app` folder holding `exe` (`X.app/Contents/MacOS/<exe>`).
@@ -474,12 +531,12 @@ fn remove_stale_stages(folder: &Path) {
 fn answers_version(program: &Path, version: Version) -> Result<(), String> {
     let mut cmd = Command::new(program);
     cmd.arg("--version");
-    let out = run_quietly(&mut cmd, VERSION_TIMEOUT).map_err(|e| format!("The new version didn't start on this computer ({e}). Nothing was changed."))?;
+    let out = run_quietly(&mut cmd, VERSION_TIMEOUT).map_err(|e| format!("That version of Magnetite didn't start on this computer ({e}). Nothing was changed."))?;
     let expected = format!("magnetite {version}");
     if String::from_utf8_lossy(&out).trim_end() == expected {
         Ok(())
     } else {
-        Err("The new version didn't report the expected version. Nothing was changed.".into())
+        Err("That copy of Magnetite didn't report the expected version. Nothing was changed.".into())
     }
 }
 
@@ -790,13 +847,19 @@ mod tests {
 
         // A program that doesn't start leaves the old one alone.
         let (stage, stage_dir) = staged("not a program");
-        assert!(target.put_in_place(stage, v, || false).is_err());
+        assert!(target.put_in_place(stage, v, || Ok(()), || false).is_err());
         assert!(!stage_dir.exists(), "a failed update cleans up");
         assert_eq!(fs::read_to_string(&installed).unwrap(), old_program);
 
         // Cancelled before the rename: nothing changes.
         let (stage, stage_dir) = staged(new_program);
-        assert_eq!(target.put_in_place(stage, v, || true), Err("Cancelled.".into()));
+        assert_eq!(target.put_in_place(stage, v, || Ok(()), || true), Err("Cancelled.".into()));
+        assert!(!stage_dir.exists());
+        assert_eq!(fs::read_to_string(&installed).unwrap(), old_program);
+
+        // The backup fails: nothing changes.
+        let (stage, stage_dir) = staged(new_program);
+        assert_eq!(target.put_in_place(stage, v, || Err("no room".into()), || false), Err("no room".into()));
         assert!(!stage_dir.exists());
         assert_eq!(fs::read_to_string(&installed).unwrap(), old_program);
 
@@ -805,15 +868,33 @@ mod tests {
         let elsewhere = dir.join("other-update");
         script(&elsewhere, "echo 'magnetite 9.9.8'");
         fs::rename(&elsewhere, &installed).unwrap();
-        assert!(target.put_in_place(stage, v, || false).unwrap_err().contains("replaced"));
+        assert!(target.put_in_place(stage, v, || Ok(()), || false).unwrap_err().contains("replaced"));
         assert!(fs::read_to_string(&installed).unwrap().contains("9.9.8"));
 
         let target = Target::at(installed.clone());
         let stage = target.stage().unwrap();
         fs::write(stage.download(), new_program).unwrap();
-        target.put_in_place(stage, v, || false).unwrap();
+        target.put_in_place(stage, v, || Ok(()), || false).unwrap();
         assert!(answers_version(&installed, v).is_ok());
         let restart = COMMIT.lock().unwrap().restart.take().unwrap();
         assert_eq!(restart.program, installed);
+
+        // Back to the old program, kept in a backup. What isn't that version
+        // (damaged, say) is refused; what is goes in, and the backup stays.
+        let kept = dir.join("kept");
+        script(&kept, "echo 'magnetite 0.0.1'");
+        let old = Version::parse("0.0.1").unwrap();
+        let target = Target::at(installed.clone());
+        assert!(target.put_back(&kept, Version::parse("0.0.2").unwrap(), || Ok(()), || false).is_err());
+        assert!(target.put_back(&dir.join("gone"), old, || Ok(()), || false).is_err());
+        assert!(target.is_version(v).is_ok(), "still the new one");
+        assert!(target.is_version(old).is_err(), "never kept under another version's name");
+        // As on a drive that keeps no permissions.
+        fs::set_permissions(&kept, std::os::unix::fs::PermissionsExt::from_mode(0o600)).unwrap();
+        target.put_back(&kept, old, || Ok(()), || false).unwrap();
+        assert_eq!(fs::read_to_string(&installed).unwrap(), old_program);
+        assert!(target.is_version(old).is_ok());
+        assert_eq!(fs::read_to_string(&kept).unwrap(), old_program, "the backup stays");
+        assert_eq!(COMMIT.lock().unwrap().restart.take().unwrap().program, installed);
     }
 }

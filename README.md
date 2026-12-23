@@ -20,6 +20,19 @@ Settings > Updates shows your version and has **Check for updates**. When a newe
 
 Magnetite can update itself when it can write to the folder it is installed in. On a Mac, keep Magnetite.app in Applications (or another folder of yours) and open it from there. Releases aren't signed with an Apple Developer ID, so the first time you open a downloaded copy, macOS asks you to confirm it (Control-click the app and choose Open, or allow it in System Settings > Privacy & Security). Updates installed from inside Magnetite don't ask again, but macOS may ask again for access to your Documents folder.
 
+### Backups
+
+Before an update, Magnetite asks once whether to back up. **Back up and install** saves everything, then copies your whole Magnetite folder and the version you have now into a new folder, such as `Magnetite 0.11.0 2026-12-22 18.30.05`, and checks each copy against its original. Only then does the update go in. If the backup can't be made, because the drive is full, say, nothing is installed. To stop being asked, turn off **Back up before updating** in Settings > Updates.
+
+Backups go into **Magnetite Backups**, beside your Magnetite folder. Choose another place with **Backups folder**, such as an external drive; it can't be inside the Magnetite folder. Magnetite never deletes or changes a backup, so delete old ones yourself when you no longer need them.
+
+To go back, use **Saved backups** on the same page:
+
+- **Switch to 0.11.0…** puts that version of Magnetite back and restarts it. Your data stays as it is now.
+- **Restore data…** copies the data in the backup into a new folder beside the one you use, such as `Magnetite from 2026-12-22`, and opens it. The folder you were using stays as it was.
+
+If Magnetite doesn't open, `How to restore.txt` in each backup has the same steps by hand. Items in your Magnetite folder that are links to somewhere else are saved as links, without what they lead to; the backup says so. Backups aren't encrypted.
+
 ## Try it
 
 - Type `Essay fri 5pm !high #english every week` in the quick-add bar. Open the resulting task to adjust its schedule, add subtasks, or link a note. Monthly repeats advance from the previous due date. For example, January 31 becomes February 28 in a non-leap year, then March 28.

@@ -616,7 +616,7 @@ call runs.
   `settings.json` blocks assistants rather than falling back to the defaults. Tools only get
   `&Settings` and notes stay under `Notes database/`, so no call can change the permissions.
 
-## Updates (`updates.rs`, `updates/install.rs`)
+## Updates (`updates.rs`, `updates/install.rs`, `updates/backup.rs`)
 
 Settings > Updates, the palette's "Check for updates" and the opt-in automatic check
 (`settings.check_for_updates`, when `updates::check_due` says from `update_frequency` (launch,
@@ -669,7 +669,29 @@ frame, which starts what was asked and takes in results. Nothing touches the net
   `install::close`, so a swap finishing while the window closed still restarts) starts the
   new version (`open -n` on macOS) with the same arguments plus `--finish-update <staging
   folder>`. The new process removes that folder (it holds the old copy; on Windows only once the
-  old process exits) and shows "Updated to Magnetite X".
+  old process exits) and shows "Magnetite X is installed".
+* **Backups** (`backup.rs`): with `settings.backup_before_update` (on by default), Install opens one
+  question (`st.backups.ask`, drawn by `settings_ui::updates::ask` over Settings). The backup is made
+  after the new version has passed every check and just before the swap (`put_in_place`'s `ready`),
+  so a failed download makes none and a failed or cancelled backup installs nothing. A backup holds what is on
+  disk, so the helper sends `Outcome::Save` and waits; the window gets `Event::Save`, runs
+  `save_all` and answers with `Updater::saved` (a failed save stops the update). A backup is
+  `<backups folder>/Magnetite <version> <date time>/` with `App/`, `Data/` (a Magnetite folder that
+  opens), `backup.json` and `How to restore.txt`, made whole by `transfer::make_whole` (hidden
+  staging folder, then one `rename_no_replace`) with every file read back. Nothing ever writes to
+  a finished one. `settings.backup_folder` is empty for "Magnetite Backups" beside the Magnetite
+  folder; `backup::refused` keeps it out of the data (through links too), temporary folders and
+  apps. A chosen folder that is gone is not made again (its drive may be unplugged). A layout
+  folder that is a link refuses the backup; other links out of the folder are counted and said.
+  On a drive without attributes (exFAT, say) macOS keeps them in `._name` files; `transfer::list`
+  passes over those, since copying `name` brings them back.
+  Closing the window stops a backup and waits up to 3 s for it to clean up; what a crash leaves is
+  swept by a backup made over a day later.
+* **Going back:** "Switch to X" (`Target::put_back`) copies the kept program into a staging folder and
+  goes through the same `--version` check and swap as an update, with a backup offered first. The kept
+  program isn't signed for again: it is trusted as much as the backups folder is. Only
+  backups made on the same system offer it. "Restore data" is a folder change (`Mode::Copy` from
+  the backup's `Data`, the only source besides the open folder that `may_change` takes) into a new folder.
 * macOS: running from App Translocation or outside a `.app` is refused with a message. Releases
   are ad-hoc signed, not notarized; files written by the updater carry no quarantine, so
   Gatekeeper only asks on the first, browser-downloaded copy.

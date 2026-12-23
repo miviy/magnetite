@@ -245,6 +245,8 @@ pub struct AppState {
     pub fonts_stale: bool,
     /// Checking for and installing a new version (Settings > Updates).
     pub updater: crate::updates::Updater,
+    /// Backups made before updates (Settings > Updates).
+    pub backups: crate::updates::backup::Backups,
     /// How this window's Magnetite folder was chosen (`--data-dir` and the
     /// environment keep Settings from changing it).
     pub folder_chosen: crate::folder::Chosen,
@@ -296,7 +298,7 @@ impl AppState {
             toasts.push(Toast { text: e, kind: ToastKind::Error, created: Instant::now(), undo_task: None, undo_event: None });
         }
         if crate::updates::just_updated() {
-            let text = format!("Updated to Magnetite {}", env!("CARGO_PKG_VERSION"));
+            let text = format!("Magnetite {} is installed", env!("CARGO_PKG_VERSION"));
             toasts.push(Toast { text, kind: ToastKind::Success, created: Instant::now(), undo_task: None, undo_event: None });
         }
         if let Err(e) = crate::archive::prepare(&storage) {
@@ -415,6 +417,7 @@ impl AppState {
             font_pick: None,
             fonts_stale: false,
             updater: Default::default(),
+            backups: Default::default(),
             folder_chosen: crate::folder::Chosen::Saved,
             folder_request: None,
             welcome: None,

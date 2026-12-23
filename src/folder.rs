@@ -1154,7 +1154,7 @@ pub fn is_temporary(path: &Path) -> bool {
 }
 
 /// `path` with its links resolved, as far as it exists.
-fn real_path(path: &Path) -> PathBuf {
+pub fn real_path(path: &Path) -> PathBuf {
     let mut rest = Vec::new();
     let mut base = path;
     loop {
@@ -1171,7 +1171,7 @@ fn real_path(path: &Path) -> PathBuf {
     }
 }
 
-fn in_app_bundle(path: &Path) -> bool {
+pub fn in_app_bundle(path: &Path) -> bool {
     cfg!(target_os = "macos")
         && path.ancestors().any(|a| a.extension().is_some_and(|e| e.eq_ignore_ascii_case("app")))
 }

@@ -388,7 +388,7 @@ impl MagnetiteApp {
     fn handle_shortcuts(&mut self, ctx: &egui::Context, width: f32) {
         let st = &mut self.st;
         st.key_scopes = Active::default();
-        if !self.save_warnings.is_empty() || st.notes_ui.show_trash || st.confirm.is_some() || st.name_dialog.is_some() || st.recording_shortcut.is_some() || st.welcome.is_some() || st.folder_dialog.is_some() {
+        if !self.save_warnings.is_empty() || st.notes_ui.show_trash || st.confirm.is_some() || st.name_dialog.is_some() || st.recording_shortcut.is_some() || st.welcome.is_some() || st.folder_dialog.is_some() || st.backups.ask.is_some() {
             // The modal owns Enter, Escape and text editing shortcuts, and a
             // shortcut being typed in Settings gets every key press.
             return;
@@ -712,6 +712,12 @@ impl MagnetiteApp {
         let (event, poll) = st.updater.tick(ctx);
         match event {
             Some(crate::updates::Event::Found(r)) => self.update_notice = Some(r),
+            // A backup holds what is on disk.
+            Some(crate::updates::Event::Save) => {
+                views::list::finish_pending_rename(ctx, st);
+                let saved = st.save_all();
+                st.updater.saved(saved);
+            }
             // Closing saves everything; main starts the new version after.
             Some(crate::updates::Event::Installed(_)) => ctx.send_viewport_cmd(egui::ViewportCommand::Close),
             None => {}
@@ -1745,6 +1751,7 @@ impl eframe::App for MagnetiteApp {
         self.dialogs(&ctx);
         crate::notes::ui::trash::show(&ctx, &mut self.st);
         crate::settings_ui::show(&ctx, &mut self.st);
+        crate::settings_ui::ask_about_backups(&ctx, &mut self.st);
         crate::welcome::show(&ctx, &mut self.st);
         crate::palette::show(&ctx, &mut self.st);
         crate::reminders::show(&ctx, &mut self.st);

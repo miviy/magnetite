@@ -1062,6 +1062,12 @@ pub struct Settings {
     pub update_weekday: u8,
     /// The hour of the day a check waits for (0 to 23), or `None` for any time.
     pub update_hour: Option<u8>,
+    /// Offer to back up the Magnetite folder and this version before an
+    /// update (`updates::backup`).
+    pub backup_before_update: bool,
+    /// The folder backups go in; empty for "Magnetite Backups" beside the
+    /// Magnetite folder.
+    pub backup_folder: String,
 
     // The Plan view (Tasks).
     /// The task view as a [`ViewMode::id`], written from `view` when saved
@@ -1237,6 +1243,8 @@ impl Default for Settings {
             update_frequency: "daily".to_owned(),
             update_weekday: 0,
             update_hour: None,
+            backup_before_update: true,
+            backup_folder: String::new(),
             task_view: ViewMode::List.id().to_owned(),
             plan_span: crate::plan::Span::Day.id().to_owned(),
             plan_tray: true,

@@ -1,14 +1,21 @@
 //! Settings > Updates: the version, checking for a new one, installing it,
-//! and the opt-in automatic check and its schedule. The work happens in `crate::updates`.
+//! the opt-in automatic check and its schedule, and the backups made before
+//! updates. The work happens in `crate::updates`.
+use std::path::{Path, PathBuf};
+
 use eframe::egui::{self, RichText, Ui};
 
-use super::controls::{button, card, group, menu, notice, primary_button, row, switch_row};
+use super::controls::{button, card, divider, group, group_title, menu, muted, notice, primary_button, row, switch_row, warning};
 use crate::model::Settings;
+use crate::folder::transfer::size_label;
+use crate::state::AppState;
 use crate::theme::{self, Palette};
+use crate::updates::backup::{self, Ask, Backups, Plan, Saved};
 use crate::updates::{self, Frequency, Release, State, Updater};
+use crate::welcome::{shown, FolderChange};
 
 /// A button pressed on the page.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub(super) enum Request {
     Check,
     Install,
@@ -16,9 +23,28 @@ pub(super) enum Request {
     Restart,
     ReleaseNotes(Release),
     DownloadPage,
+    ChooseBackupFolder,
+    GoBack(Saved),
+    Restore(Saved),
+    ShowBackup(PathBuf),
 }
 
-pub(super) fn page(ui: &mut Ui, s: &mut Settings, d: &Settings, updater: &Updater, pal: &Palette) -> Option<Request> {
+/// The Magnetite folder in use.
+pub(super) struct Data<'a> {
+    pub folder: &'a Path,
+    /// Why it can't be changed, if it can't.
+    pub locked: Option<String>,
+}
+
+pub(super) fn page(
+    ui: &mut Ui,
+    s: &mut Settings,
+    d: &Settings,
+    updater: &Updater,
+    backups: &mut Backups,
+    data: Data<'_>,
+    pal: &Palette,
+) -> Option<Request> {
     let mut request = None;
     ui.add_space(12.0);
     card(ui, |ui| {
@@ -38,6 +64,9 @@ pub(super) fn page(ui: &mut Ui, s: &mut Settings, d: &Settings, updater: &Update
     if updates::unavailable().is_some() {
         return request;
     }
+    backup_settings(ui, s, d, data.folder, backups, &mut request);
+    backups.tick(ui.ctx(), &backup::location(&s.backup_folder, data.folder));
+    saved_backups(ui, backups.found(), updater, data.locked.as_deref(), &mut request);
     schedule(ui, s, d);
     notice(
         ui,
@@ -46,6 +75,170 @@ pub(super) fn page(ui: &mut Ui, s: &mut Settings, d: &Settings, updater: &Update
          checking the signature, and keeps the version you have if anything goes wrong.",
     );
     request
+}
+
+/// Whether to back up before an update, and where backups go.
+fn backup_settings(ui: &mut Ui, s: &mut Settings, d: &Settings, data: &Path, backups: &mut Backups, request: &mut Option<Request>) {
+    // The chooser's answer goes into the settings here, as the page edits them.
+    let mut error = None;
+    if let Some(answer) = backups.pick.as_ref().and_then(|rx| rx.try_recv().ok()) {
+        backups.pick = None;
+        match answer {
+            Ok(Some(folder)) => match (backup::refused(&folder, data), folder.to_str()) {
+                (Some(why), _) => error = Some(why),
+                (None, Some(path)) => s.backup_folder = path.to_owned(),
+                (None, None) => error = Some("That folder's path can't be saved. Choose another place.".into()),
+            },
+            Ok(None) => {}
+            Err(e) => error = Some(e),
+        }
+        backups.pick_error = error;
+    }
+    group(ui, "Backups", |ui| {
+        let help = "Ask before an update whether to save a copy of your Magnetite folder and this version, so you can go back.";
+        switch_row(ui, "Back up before updating", Some(help), &mut s.backup_before_update, d.backup_before_update);
+        let help = shown(&backup::location(&s.backup_folder, data));
+        let choosing = backups.pick.is_some();
+        row(ui, "Backups folder", Some(&help), &mut s.backup_folder, d.backup_folder.clone(), |ui, _| {
+            let choose = ui.add_enabled_ui(!choosing, |ui| button(ui, "Choose\u{2026}")).inner.on_hover_text("Choose a folder outside your Magnetite folder, on another drive if you like");
+            if choose.clicked() {
+                *request = Some(Request::ChooseBackupFolder);
+            }
+            choose
+        });
+    });
+    let dir = backup::location(&s.backup_folder, data);
+    // Said while the folder can't be used, too: the Magnetite folder may
+    // have moved around it since it was chosen.
+    if let Some(why) = backups.pick_error.clone().or_else(|| backups.refused(&dir, data)) {
+        warning(ui, &why);
+    }
+}
+
+/// The backups there are, and what each can bring back.
+fn saved_backups(ui: &mut Ui, found: &[Saved], updater: &Updater, locked: Option<&str>, request: &mut Option<Request>) {
+    if found.is_empty() {
+        return;
+    }
+    group_title(ui, "Saved backups", None);
+    let busy = updater.busy() || matches!(updater.state(), State::Installed(_));
+    let wait = "An update is under way";
+    card(ui, |ui| {
+        for (n, saved) in found.iter().enumerate() {
+            if n > 0 {
+                ui.add_space(8.0);
+                divider(ui);
+                ui.add_space(8.0);
+            }
+            ui.push_id(&saved.folder, |ui| {
+                let made = saved.made;
+                ui.label(format!("{}, {}", made.format("%b %-d, %Y"), crate::widgets::friendly_time(made.time())));
+                let mut about = format!("Your data and Magnetite {}", saved.version);
+                match saved.left_out {
+                    0 => {}
+                    1 => about.push_str(". 1 linked or special item isn't included"),
+                    n => about.push_str(&format!(". {n} linked or special items aren't included")),
+                }
+                muted(ui, &about);
+                ui.add_space(4.0);
+                ui.horizontal_wrapped(|ui| {
+                    if saved.app.is_some() && saved.version != updates::Version::current() {
+                        let back = ui
+                            .add_enabled_ui(!busy, |ui| button(ui, &format!("Switch to {}\u{2026}", saved.version)))
+                            .inner
+                            .on_hover_text("Put this version of Magnetite back")
+                            .on_disabled_hover_text(wait);
+                        if back.clicked() {
+                            *request = Some(Request::GoBack(saved.clone()));
+                        }
+                    }
+                    let restore = ui
+                        .add_enabled_ui(!busy && locked.is_none(), |ui| button(ui, "Restore data\u{2026}"))
+                        .inner
+                        .on_hover_text("Open a copy of the data in this backup")
+                        .on_disabled_hover_text(locked.unwrap_or(wait));
+                    if restore.clicked() {
+                        *request = Some(Request::Restore(saved.clone()));
+                    }
+                    if button(ui, "Show in folder").clicked() {
+                        *request = Some(Request::ShowBackup(saved.folder.clone()));
+                    }
+                });
+            });
+        }
+    });
+}
+
+/// The question before an update, going back or restoring, if one is open.
+pub fn ask(ctx: &egui::Context, st: &mut AppState) {
+    let Some(ask) = st.backups.ask.clone() else { return };
+    let plan = Plan { data: st.storage.root.clone(), chosen: st.settings.backup_folder.clone() };
+    let dir = shown(&backup::location(&plan.chosen, &plan.data));
+    let current = updates::Version::current();
+    let (title, text, yes, no) = match &ask {
+        Ask::Install(r) => (
+            format!("Back up before updating to {}?", r.version),
+            format!("Magnetite can save a copy of everything in your Magnetite folder, and of version {current}, in {dir}. You can go back to them from here later."),
+            "Back up and install",
+            Some("Install without a backup"),
+        ),
+        Ask::GoBack(saved) => (
+            format!("Switch to Magnetite {}?", saved.version),
+            format!(
+                "Magnetite restarts in version {}. Your notes, tasks and calendar stay as they are now. Anything only version {current} understands may be lost when the other version saves, so back up first. The backup goes in {dir}.",
+                saved.version
+            ),
+            "Back up and switch",
+            Some("Switch without a backup"),
+        ),
+        Ask::Restore(saved, request) => (
+            format!("Restore the data from {}?", saved.made.format("%b %-d, %Y")),
+            format!(
+                "Magnetite copies the data in this backup to {} and opens it there. The folder you use now, {}, stays as it is, so nothing is lost.",
+                shown(request.target.path()),
+                shown(&plan.data)
+            ),
+            "Restore",
+            None,
+        ),
+    };
+    // What was chosen: with a backup first (or the only choice), or without.
+    let mut chosen = None;
+    let mut close = false;
+    let modal = egui::Modal::new(egui::Id::new("backup_ask")).show(ctx, |ui| {
+        ui.set_width(440.0_f32.min(ctx.content_rect().width() - 60.0));
+        ui.heading(title);
+        ui.add_space(6.0);
+        ui.add(egui::Label::new(text).wrap());
+        ui.add_space(12.0);
+        ui.horizontal_wrapped(|ui| {
+            if primary_button(ui, yes).clicked() {
+                chosen = Some(true);
+            }
+            if no.is_some_and(|no| button(ui, no).clicked()) {
+                chosen = Some(false);
+            }
+            close = button(ui, "Cancel").clicked();
+        });
+    });
+    // A quick tap in Settings raises it over a question opened by the same tap.
+    if !modal.is_top_modal {
+        ctx.move_to_top(modal.response.layer_id);
+        ctx.request_repaint();
+    }
+    if chosen.is_none() && !close && !modal.should_close() {
+        return;
+    }
+    st.backups.ask = None;
+    let Some(first) = chosen else { return };
+    let plan = first.then_some(plan);
+    match ask {
+        // The release may have been replaced by a newer check since.
+        Ask::Install(r) if *st.updater.state() == State::Available(r) => st.updater.install(plan),
+        Ask::Install(_) => {}
+        Ask::GoBack(saved) => st.updater.go_back(&saved, plan),
+        Ask::Restore(_, request) => st.folder_request = Some(FolderChange { request, look: None, wizard: None }),
+    }
 }
 
 /// Whether, how often and when Magnetite checks on its own.
@@ -147,8 +340,27 @@ fn status(ui: &mut Ui, updater: &Updater, pal: &Palette, request: &mut Option<Re
                 *request = Some(Request::Cancel);
             }
         }
-        State::Installed(r) => {
-            ui.label(format!("Magnetite {} is installed. It opens as soon as this window has saved and closed.", r.version));
+        State::BackingUp(_) => {
+            let (files, all_files, bytes, all_bytes) = updater.backup_progress().unwrap_or_default();
+            let text = if all_files == 0 {
+                "Backing up\u{2026}".to_owned()
+            } else {
+                format!("Backing up {} of {}", size_label(bytes), size_label(all_bytes))
+            };
+            let done = if all_bytes > 0 { bytes as f32 / all_bytes as f32 } else { files as f32 / all_files.max(1) as f32 };
+            ui.add(egui::ProgressBar::new(done.clamp(0.0, 1.0)).desired_width(280.0).text(text));
+            if button(ui, "Cancel").clicked() {
+                *request = Some(Request::Cancel);
+            }
+        }
+        State::GoingBack(version) => {
+            ui.horizontal(|ui| {
+                ui.spinner();
+                ui.label(format!("Putting back Magnetite {version}\u{2026}"));
+            });
+        }
+        State::Installed(version) => {
+            ui.label(format!("Magnetite {version} is installed. It opens as soon as this window has saved and closed."));
             if primary_button(ui, "Restart now").clicked() {
                 *request = Some(Request::Restart);
             }
