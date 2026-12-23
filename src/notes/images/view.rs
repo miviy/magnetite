@@ -148,8 +148,8 @@ enum Tile {
     Broken(String),
 }
 
-fn tile(cache: &mut ImageCache, ctx: &egui::Context, file: &Path) -> Tile {
-    match cache.probe(ctx, file) {
+fn tile(cache: &mut ImageCache, ctx: &egui::Context, file: &Path, root: &Path) -> Tile {
+    match cache.probe(ctx, file, root) {
         Probe::Pending => Tile::Loading,
         Probe::Size(size) => match cache.decode_error(file) {
             Some(why) => Tile::Broken(why.to_owned()),
@@ -240,7 +240,7 @@ pub fn sized(pics: &mut Pictures<'_>, ctx: &egui::Context, embeds: &[Embed], col
 /// The room the image of `embed` takes in a column `column` points wide:
 /// the picture, its placeholder or a card. `None` when it names no file.
 pub fn size_of(pics: &mut Pictures<'_>, ctx: &egui::Context, embed: &Embed, column: f32) -> Option<Vec2> {
-    let t = tile(pics.cache, ctx, embed.file.as_deref()?);
+    let t = tile(pics.cache, ctx, embed.file.as_deref()?, pics.root);
     Some(tile_size(&t, embed, column, &pics.look, pics.cache))
 }
 
@@ -464,7 +464,7 @@ pub fn draw(ui: &mut Ui, rect: Rect, embed: &Embed, text: &str, pics: &mut Pictu
     }
     let ctx = ui.ctx().clone();
     let id = ui.id().with(("note-image", embed.markup.start));
-    match tile(pics.cache, &ctx, &file) {
+    match tile(pics.cache, &ctx, &file, pics.root) {
         Tile::Picture(_) => picture(ui, rect, id, embed, text, &file, pics),
         Tile::Loading => {
             ui.painter().rect_filled(rect, 6.0, ui.visuals().faint_bg_color);
@@ -647,7 +647,7 @@ pub fn row(ui: &mut Ui, embeds: &[Embed], text: &str, pics: &mut Pictures<'_>) {
     let mut shown = Vec::with_capacity(embeds.len());
     for e in embeds {
         let Some(file) = e.file.as_deref() else { continue };
-        let t = tile(pics.cache, &ctx, file);
+        let t = tile(pics.cache, &ctx, file, pics.root);
         shown.push((e, tile_size(&t, e, column, &pics.look, pics.cache)));
     }
     if shown.is_empty() {
@@ -674,7 +674,7 @@ pub fn preview(ui: &mut Ui, embed: &Embed, pics: &mut Pictures<'_>) {
     };
     let look = Look { width_pct: 100, max_height: pics.look.max_height.min(PREVIEW_H), ..pics.look };
     let weak = ui.visuals().weak_text_color();
-    match tile(pics.cache, ui.ctx(), file) {
+    match tile(pics.cache, ui.ctx(), file, pics.root) {
         Tile::Picture(px) => {
             let size = picture_size(px, None, PREVIEW_W, &look);
             let (rect, _) = ui.allocate_exact_size(size, Sense::hover());

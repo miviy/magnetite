@@ -10,6 +10,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, SystemTime};
 
 use super::links::{self, assets_rel, format_destination, markup, Resolved};
+use super::network;
 use crate::model::ImageStorage;
 use crate::notes::format::Format;
 use crate::notes::store::{file_identity, files_only, hash_str, moved_meanwhile, parent_rel, sanitize_component, NoteStore, MAX_DEPTH};
@@ -300,6 +301,9 @@ impl NoteStore {
                 let file = links::root_parts(&root, &source_real).map(|parts| parts.join("/"));
                 let dest = match &file {
                     Some(rel) => links::relative(note_rel, &Resolved { up: 0, parts: rel.split('/').map(str::to_owned).collect() }),
+                    None if network::elsewhere(&source_real, &root) => {
+                        return Err(refuse(format!("{}. Settings > Notes > Images can keep a copy instead", network::REFUSED)));
+                    }
                     None => links::absolute_link(&source_real).ok_or_else(|| refuse("Its location can't be written in a link"))?,
                 };
                 let dest = format_destination(&dest);
