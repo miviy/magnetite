@@ -128,6 +128,13 @@ Keep new UI consistent with these shared pieces instead of styling each view by 
   from the edges. `chrome::title_bar_area` must run before the bar's widgets so they keep their
   clicks. `Settings::standard_title_bar` is read once at startup (`storage::peek_standard_title_bar`),
   so the running mode lives in `AppState::integrated_title_bar`.
+* **Notes home** (`notes/ui/home.rs`): the page shown while nothing is open. `Home::folder` is
+  the notebook or folder it is about ("" = every note), and each one is a place for Back and
+  Forward (`trail::Place::Home`). Go to one with `request_home` (or `Action::OpenFolder`), never by
+  clearing `open_note`, so what was typed is saved first. `Page::build` works out the lists once
+  per scan; the list of notes is drawn by hand so only rows in view cost anything, and only their
+  notes are read (`Words`: a bounded cache, and a time limit per frame for slow disks). Its cards
+  are mixed from the page's background, as `Palette::card` is the same colour in some themes.
 * **Customization** (`customize.rs`): sidebar layouts and toolbar tools are stored as string ids
   (`LayoutItem::id`), never enum names, so unknown ids are skipped instead of breaking
   `settings.json`, and items a saved layout lacks appear with their default visibility. Check
@@ -476,7 +483,7 @@ the chooser's answer and the recent list set `request_open` (`request_open()`), 
 it once the editor has applied what was typed, like Back/Forward. New note, a new document, a
 template, the daily note (`request_new`, a `NewItem`) and a note picked in the sidebar or a list
 (`Action::Open` sets `request_note`, as does Enter in the sidebar filter) wait there too: the sidebar acts before the editor draws. Returning to all
-notes (`Action::CloseNote`, `Cmd::Close`) sets `request_home` and goes the same way. Everything that makes a note first
+notes (`Action::OpenFolder`, `Cmd::Close`) sets `request_home` and goes the same way. Everything that makes a note first
 saves what is open (`saved_before_new`), so a document that can't be saved keeps the Notes
 database unchanged, folders included.
 `outside::place` canonicalizes the path first: a file inside `Notes database` opens as a note, a
@@ -490,7 +497,7 @@ this route, and a `..` or a symlink can't make a note look like an outside file 
   with the system's app only once the resolved file is a regular file whose own name is an
   attachment kind (`openable_attachment`), so `photo.png` that links to a script isn't run. A
   picture's Open does the same with `attach::looks_like_image`, and opens the resolved file. Opening a note saves it (`flush_outside`) and
-  closes it only once the note is open; opening it saves and closes the note. Return to all notes
+  closes it only once the note is open; opening it saves and closes the note. Going to Notes home
   (`request_home`) saves and closes either. The editor gets `links: None`, so
   it never suggests or rewrites note links, and it never writes: dropped pictures are refused with
   a toast, since copying them would mean writing beside the file.

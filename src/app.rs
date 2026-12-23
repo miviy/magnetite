@@ -520,6 +520,10 @@ impl MagnetiteApp {
                 st.section = Section::Notes;
                 st.notes_ui.request_graph = true;
             }
+            Action::NotesHome => {
+                st.section = Section::Notes;
+                st.notes_ui.request_home = Some(String::new());
+            }
             Action::GoBack | Action::GoForward => st.notes_ui.request_nav.push(action == Action::GoBack),
             Action::GoToTasks => st.section = Section::Tasks,
             Action::GoToNotes => st.section = Section::Notes,
@@ -829,6 +833,10 @@ impl MagnetiteApp {
                 let rect = egui::Rect::from_min_size(egui::pos2(x, row.top()), egui::vec2(width, height));
                 let tab = widgets::section_tab(ui, rect, st.section == section, icon, label);
                 if tab.on_hover_text(st.keymap.tip(label, action)).clicked() {
+                    if section == Section::Notes && st.section == section {
+                        // Already in Notes: to its home page.
+                        st.notes_ui.request_home = Some(String::new());
+                    }
                     st.section = section;
                 }
                 x += width;
@@ -3707,7 +3715,7 @@ mod entry_tests {
         std::fs::remove_dir_all(base).unwrap();
     }
 
-    /// What was typed just before the window is closed, or All notes is
+    /// What was typed just before the window is closed, or Home is
     /// clicked, is in the document first: the close waits for it (a line
     /// break queues the rest of the typing for the next frame).
     #[test]
@@ -3758,12 +3766,11 @@ mod entry_tests {
         "a\nb".clone_into(&mut w.app.st.outside.as_mut().unwrap().note.text);
         w.frame(vec![]);
 
-        // All notes, clicked as the typing goes in.
-        w.app.st.settings.note_sidebar = crate::customize::SidebarLayout { order: vec!["home".into()], hidden: vec![] };
+        // Home, clicked as the typing goes in.
         crate::notes::editor::start_writing(&mut w.app.st.editor, 3);
         w.frame(vec![]);
         w.frame(vec![]);
-        let home = super::layout_tests::label_center(w.last.as_ref().unwrap(), "All notes");
+        let home = super::layout_tests::label_center(w.last.as_ref().unwrap(), "Home");
         w.frame(vec![Event::PointerMoved(home)]);
         let click = |pressed| Event::PointerButton { pos: home, button: egui::PointerButton::Primary, pressed, modifiers: Modifiers::NONE };
         w.frame(vec![Event::Text("c".into()), press(Key::Enter, Modifiers::NONE), Event::Text("d".into()), click(true), click(false)]);
@@ -3781,7 +3788,7 @@ mod entry_tests {
         crate::notes::editor::start_writing(&mut w.app.st.editor, 0);
         w.frame(vec![]);
         w.frame(vec![]);
-        let home = super::layout_tests::label_center(w.last.as_ref().unwrap(), "All notes");
+        let home = super::layout_tests::label_center(w.last.as_ref().unwrap(), "Home");
         w.frame(vec![Event::PointerMoved(home)]);
         w.frame(vec![Event::Text("e".into()), press(Key::Enter, Modifiers::NONE), Event::Text("f".into()), click(true), click(false)]);
         for _ in 0..4 {
@@ -4144,6 +4151,30 @@ mod entry_tests {
 
     fn press(key: Key, modifiers: Modifiers) -> Event {
         Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers }
+    }
+
+    /// The Notes tab leads to Notes from elsewhere, keeping what is open
+    /// there, and to its home page from within.
+    #[test]
+    fn the_notes_tab_goes_home_from_an_open_note() {
+        let root = std::env::temp_dir().join(format!("magnetite-notes-tab-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let mut w = Window::open(&root);
+        w.app.st.notes.create_note("", "Ideas", crate::notes::format::Format::Markdown, "One").unwrap();
+        w.app.st.section = Section::Notes;
+        w.app.st.notes_ui.request_note = Some("Ideas.md".into());
+        w.frame(vec![]);
+        w.frame(vec![]);
+        "One, two".clone_into(&mut w.app.st.open_note.as_mut().unwrap().text);
+        w.click("Tasks");
+        assert_eq!(w.app.st.section, Section::Tasks);
+        w.click("Notes");
+        assert_eq!(w.app.st.section, Section::Notes);
+        assert!(w.app.st.open_note.is_some(), "still where it was left");
+        w.click("Notes");
+        assert!(w.app.st.open_note.is_none() && w.app.st.section == Section::Notes);
+        assert_eq!(w.app.st.notes.read("Ideas.md").unwrap(), "One, two", "saved first");
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
