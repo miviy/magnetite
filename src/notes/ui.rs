@@ -2824,6 +2824,7 @@ pub(crate) fn archive_names(st: &mut AppState, paths: HashSet<String>, restore: 
         }
         let (old, new) = if restore { (reserved, rel) } else { (rel, reserved) };
         st.notes.marks.follow(&old, &new);
+        st.notes.moved = true;
         if let Some(day) = st.store.note_created.remove(&old) {
             st.store.note_created.insert(new.clone(), day);
             st.store.dirty = true;

@@ -1103,6 +1103,21 @@ impl AppState {
         }
     }
 
+    /// Save what is kept by a note's path: the order, pins, stars and notes'
+    /// own settings. Says what couldn't be saved, and returns whether all was.
+    pub fn save_note_places(&mut self) -> bool {
+        let order = self.storage.save_note_order(&mut self.notes.order);
+        let marks = self.storage.save_note_marks(&mut self.notes.marks);
+        let saved = order.is_ok() && marks.is_ok();
+        if let Err(e) = order {
+            self.toast_err(format!("Could not save the order of your notes: {e}"));
+        }
+        if let Err(e) = marks {
+            self.toast_err(format!("Could not save your notes' pins, stars and settings: {e}"));
+        }
+        saved
+    }
+
     pub fn save_all(&mut self) -> bool {
         // A filename change can also update a task link and its naming record.
         let mut saved = self.save_open_note();
@@ -1122,14 +1137,7 @@ impl AppState {
             self.toast_err(format!("Could not save the plan: {e}"));
             saved = false;
         }
-        if let Err(e) = self.storage.save_note_order(&mut self.notes.order) {
-            self.toast_err(format!("Could not save the order of your notes: {e}"));
-            saved = false;
-        }
-        if let Err(e) = self.storage.save_note_marks(&mut self.notes.marks) {
-            self.toast_err(format!("Could not save your pinned and starred notes: {e}"));
-            saved = false;
-        }
+        saved &= self.save_note_places();
         if self.settings_dirty {
             match self.storage.save_settings(&self.committed_settings()) {
                 Ok(()) => self.settings_dirty = false,
