@@ -81,21 +81,27 @@ pub struct Draft {
 /// read relative to that slot's day, so "3pm" stays on the day it was typed
 /// into and "every mon" starts from there.
 pub fn parse_event(text: &str, at: &NewAt, monday: bool, default_min: u32) -> Option<Draft> {
-    let anchor = at.start.date().and_time(NaiveTime::MIN);
+    let day = at.start.date();
     let (rest, range) = split_range(text.trim());
-    let (rest, until) = split_until(&rest, anchor, monday);
-    let p = crate::quickadd::parse(&rest, anchor, monday);
+    let (rest, until) = split_until(&rest, day, monday);
+    let mut p = crate::quickadd::parse_entry(&rest, day, monday);
+    if at.all_day && range.is_none() && p.due_time.is_none() && p.estimate_min.is_some() {
+        // All-day entries have no length to set: keep the words.
+        let kept = crate::quickadd::keep_words(&rest, &p.words_for(crate::quickadd::Detail::Estimate));
+        p = crate::quickadd::parse_entry(&kept, day, monday);
+    }
     let title = p.title.trim().to_string();
     if title.is_empty() {
         return None;
     }
-    let date = p.due.unwrap_or(at.start.date());
+    let date = p.due.unwrap_or(day);
+    let typed_len = p.estimate_min.map(|m| Duration::minutes(i64::from(m)));
     let slot = (at.end - at.start).max(Duration::minutes(5));
     let (mut start, mut end, all_day) = if let Some((a, b)) = range {
         let end = if b > a { date.and_time(b) } else { date.and_time(b) + Duration::days(1) };
         (date.and_time(a), end, false)
     } else if let Some(t) = p.due_time {
-        let len = p.estimate_min.map(|m| Duration::minutes(i64::from(m))).unwrap_or(if at.all_day {
+        let len = typed_len.unwrap_or(if at.all_day {
             Duration::minutes(i64::from(default_min))
         } else {
             slot
@@ -105,7 +111,7 @@ pub fn parse_event(text: &str, at: &NewAt, monday: bool, default_min: u32) -> Op
         (date.and_time(NaiveTime::MIN), date.and_time(NaiveTime::MIN) + Duration::days(1), true)
     } else {
         let s = date.and_time(at.start.time());
-        (s, s + slot, false)
+        (s, s + typed_len.unwrap_or(slot), false)
     };
     let repeat = p.recurrence.map(|r| Recurrence { from_completion: false, ..r });
     // A weekly class on Mon and Wed starts on the first of those days.
@@ -197,27 +203,35 @@ fn clock(s: &str, half: Option<bool>) -> Option<NaiveTime> {
 }
 
 /// Take "until <date>" off a repeating entry.
-fn split_until(text: &str, now: NaiveDateTime, monday: bool) -> (String, Option<NaiveDate>) {
+fn split_until(text: &str, day: NaiveDate, monday: bool) -> (String, Option<NaiveDate>) {
+    let parse = |text: &str| crate::quickadd::parse_entry(text, day, monday);
     let words: Vec<&str> = text.split_whitespace().collect();
-    let repeats = words.iter().any(|w| matches!(w.to_ascii_lowercase().as_str(), "every" | "daily" | "weekly" | "monthly" | "yearly"));
-    let Some(pos) = words.iter().position(|w| matches!(w.to_ascii_lowercase().as_str(), "until" | "till" | "through" | "thru")) else {
-        return (text.to_string(), None);
-    };
-    if !repeats || pos + 1 >= words.len() {
-        return (text.to_string(), None);
-    }
-    // "@Classes" or "#lab" after the date belong to the whole entry.
-    let (marks, date): (Vec<&str>, Vec<&str>) = words[pos + 1..].iter().partition(|w| w.starts_with(['@', '#', '!', '~']));
-    let date = date.join(" ");
-    let p = crate::quickadd::parse(&date, now, monday);
-    // Only a date: everything was read (the parser then gives the text back as the title).
-    match p.due {
-        Some(d) if p.title == date && p.due_time.is_none() && p.recurrence.is_none() => {
-            let rest: Vec<&str> = words[..pos].iter().chain(marks.iter()).copied().collect();
-            (rest.join(" "), Some(d))
+    let ends = |w: &&str| ["until", "till", "through", "thru"].iter().any(|n| w.eq_ignore_ascii_case(n));
+    let Some(pos) = words.iter().position(ends) else { return (text.to_string(), None) };
+    // The longest run of words that is only a date (the parser then gives the
+    // text back as the title). What follows, such as "@Classes" or "for 2
+    // hours", belongs to the whole entry.
+    let tail = &words[pos + 1..];
+    let found = (1..=tail.len().min(8)).rev().find_map(|n| {
+        let date = tail[..n].join(" ");
+        let p = parse(&date);
+        let only_date = p.title == date && p.sources.iter().all(|s| s.0 == crate::quickadd::Detail::Due);
+        p.due.filter(|_| only_date).map(|d| (d, n))
+    });
+    let Some((until, n)) = found else { return (text.to_string(), None) };
+    let mut rest = [&words[..pos], &tail[n..]].concat();
+    if parse(&rest.join(" ")).recurrence.is_none() {
+        // "weekly lab until dec 16": here the word before a noun is the repeat.
+        let Some(rule) = words[..pos].iter().position(|w| crate::quickadd::is_frequency(&w.to_lowercase())) else {
+            return (text.to_string(), None);
+        };
+        let word = rest.remove(rule);
+        rest.push(word);
+        if parse(&rest.join(" ")).recurrence.is_none() {
+            return (text.to_string(), None);
         }
-        _ => (text.to_string(), None),
     }
+    (rest.join(" "), Some(until))
 }
 
 /// Create the event described by `text` in `at`'s slot. Returns its id.
@@ -984,6 +998,24 @@ mod tests {
     }
 
     #[test]
+    fn typed_lengths_nights_and_names() {
+        let sat = d(2026, 12, 5);
+        let slot = NewAt::timed(sat.and_hms_opt(14, 0, 0).unwrap(), sat.and_hms_opt(15, 0, 0).unwrap(), Pos2::ZERO);
+        let day = NewAt::all_day(sat, Pos2::ZERO);
+        let x = parse("Study session for 2 hours", &slot);
+        assert_eq!((x.title.as_str(), x.start, x.end), ("Study session", dt(2026, 12, 5, 14, 0), dt(2026, 12, 5, 16, 0)));
+        let x = parse("Study session for 2 hours", &day);
+        assert_eq!((x.title.as_str(), x.all_day), ("Study session for 2 hours", true));
+        // The night of the slot's day ends the next morning.
+        for text in ["party tonight at 1", "party sat night at 1"] {
+            assert_eq!(parse(text, &slot).start, dt(2026, 12, 6, 1, 0), "{text}");
+        }
+        assert_eq!(parse("Class from 2pm", &day).title, "Class");
+        // Entries have no priority, so the words are the name.
+        assert_eq!(parse("High priority bug triage 3pm", &slot).title, "High priority bug triage");
+    }
+
+    #[test]
     fn weekly_classes_with_an_end_date() {
         let day = NewAt::all_day(d(2026, 12, 1), Pos2::ZERO);
         let x = parse("Chemistry 1-2:15pm every mon wed until dec 16 @Classes", &day);
@@ -994,6 +1026,22 @@ mod tests {
         assert_eq!(x.calendar.as_deref(), Some("Classes"));
         // Begins on the first chosen weekday on or after the slot's day (a Tuesday): Wednesday.
         assert_eq!((x.start, x.end), (dt(2026, 12, 2, 13, 0), dt(2026, 12, 2, 14, 15)));
+        // The repeat can come before the name, and words after the end date still count.
+        let x = parse("daily standup 9am until dec 4", &day);
+        assert_eq!((x.title.as_str(), x.until), ("standup", Some(d(2026, 12, 4))));
+        assert_eq!(x.repeat.map(|r| r.unit), Some(RecurUnit::Day));
+        let x = parse("Lab every mon 2pm until dec 16 for 2 hours", &day);
+        assert_eq!((x.title.as_str(), x.until), ("Lab", Some(d(2026, 12, 16))));
+        assert_eq!((x.start, x.end), (dt(2026, 12, 7, 14, 0), dt(2026, 12, 7, 16, 0)));
+        let x = parse("Yoga daily 9am until dec 4 Room 5", &day);
+        assert_eq!((x.title.as_str(), x.until), ("Yoga Room 5", Some(d(2026, 12, 4))));
+        assert_eq!(x.repeat.map(|r| r.unit), Some(RecurUnit::Day));
+        let x = parse("weekly lab until dec 16 Room 5", &day);
+        assert_eq!((x.title.as_str(), x.until), ("lab Room 5", Some(d(2026, 12, 16))));
+        let x = parse("biweekly lab 2pm until dec 16", &day);
+        assert_eq!((x.title.as_str(), x.until, x.repeat.map(|r| r.every)), ("lab", Some(d(2026, 12, 16)), Some(2)));
+        let x = parse("Weekly Report every mon until dec 16", &day);
+        assert_eq!((x.title.as_str(), x.until), ("Weekly Report", Some(d(2026, 12, 16))));
         // "until" without a repeat stays in the title.
         let x = parse("Wait until noon", &day);
         assert!(x.until.is_none());

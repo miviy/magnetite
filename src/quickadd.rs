@@ -19,12 +19,23 @@
 //!   12 → noon, 0 and 13–23 are 24-hour. The same rule applies to `h:mm`
 //!   written without am/pm and without a leading zero ("5:30" → 17:30,
 //!   "9:30" → 9:30, "07:30" → 7:30, "17:00" → 17:00).
-//! * "midnight" is 23:59, so the task stays on the intended day.
+//!   Words around it settle am or pm: "tonight at 8" and "dinner at 8" are
+//!   20:00, "at 6 in the morning" is 6:00. "11:59" alone is 23:59. Right after
+//!   a day a bare hour is enough ("fri 5").
+//! * "midnight" and "eod" are 23:59, so the task stays on the intended day.
 //! * A time without a date is today if it is still ahead, otherwise tomorrow.
 //!   A repeating task without a date starts at its first occurrence that is
 //!   not already over.
 //! * The first date, time, list, start, reminder and repeat rule win; later
-//!   duplicates stay in the title so nothing is silently lost.
+//!   duplicates stay in the title so nothing is silently lost. A date after
+//!   "due" or "by" beats an earlier one without ("friday quiz notes due mon").
+//! * A weekday next to a full date belongs to it ("fri nov 27", "11/27 (fri)").
+//! * When a word is more likely part of the title it stays there: "last
+//!   friday", "after friday", "about friday's test", "daily planner", "morning
+//!   run", "1/2 of the book", "look at 3 colleges". A missed detail is easier
+//!   to spot and fix than a wrong one.
+//! * [`Parsed::sources`] records the words behind each detail, so the bar can
+//!   highlight them and put them back in the title ([`keep_words`]).
 //! * Ambiguous short words: "tom" / "tod" only match in lower case ("Tom" is a
 //!   name), and weekday abbreviations written in ALL CAPS ("SAT") are treated
 //!   as acronyms. "sun" / "sat" are dates only after a connector ("on sat"),
@@ -37,6 +48,7 @@
 //!   spaces). `@` followed by a digit is a time ("@5pm"); a lone `@` before
 //!   a time works like "at".
 
+use std::ops::Range;
 use std::sync::Arc;
 
 use chrono::{Datelike, Days, Months, NaiveDate, NaiveDateTime, NaiveTime, TimeDelta, Timelike, Weekday};
@@ -56,6 +68,8 @@ pub struct Parsed {
     pub start: Option<NaiveDate>,
     /// Absolute reminder moment.
     pub reminder: Option<NaiveDateTime>,
+    /// Only the reminder's day was typed; its 9:00 is a stand-in.
+    pub reminder_any_time: bool,
     /// Reminder offset before the due moment ("remind 10m").
     pub reminder_offset_min: Option<u32>,
     pub priority: Option<Priority>,
@@ -65,6 +79,26 @@ pub struct Parsed {
     pub list: Option<String>,
     pub recurrence: Option<Recurrence>,
     pub estimate_min: Option<u32>,
+    /// Day of the month a monthly rule names ("every 15th").
+    pub month_day: Option<u32>,
+    /// Which words (byte ranges of the line) each detail came from.
+    pub sources: Vec<(Detail, Range<usize>)>,
+}
+
+/// A detail [`parse`] can find in a line.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Detail {
+    Due,
+    Time,
+    Start,
+    Reminder,
+    Priority,
+    Important,
+    /// Index into [`Parsed::tags`].
+    Tag(usize),
+    List,
+    Repeat,
+    Estimate,
 }
 
 /// Longest quick-add line accepted (keeps parsing and layout bounded).
@@ -93,6 +127,9 @@ enum Kind {
     Literal,
     /// `@"List name"`.
     List,
+    /// Brackets around words: "(due friday)".
+    Open,
+    Close,
 }
 
 #[derive(Debug)]
@@ -105,13 +142,42 @@ struct Tok<'a> {
     low: String,
     kind: Kind,
     used: bool,
+    /// Byte offset of `full` in the line.
+    at: usize,
 }
 
 impl<'a> Tok<'a> {
-    fn new(raw: &'a str, full: &'a str, kind: Kind) -> Self {
-        let low = if kind == Kind::Word { norm(raw) } else { String::new() };
-        Tok { raw, full, low, kind, used: false }
+    fn new(raw: &'a str, full: &'a str, kind: Kind, at: usize) -> Self {
+        let mut low = if kind == Kind::Word { norm(raw) } else { String::new() };
+        if let Some(word) = respell(&low) {
+            low = word.to_string();
+        }
+        Tok { raw, full, low, kind, used: false, at }
     }
+}
+
+/// Common misspellings and texting forms of the words that set a date. Only
+/// forms that aren't words of their own are listed.
+fn respell(low: &str) -> Option<&'static str> {
+    Some(match low {
+        "tomorow" | "tommorow" | "tommorrow" | "tomorrrow" | "tomorro" | "tomoro" | "tomarrow" | "tomorrw" | "2morrow"
+        | "2moro" | "tmw" | "tmmrw" | "tmrow" => "tomorrow",
+        "2day" | "tdy" => "today",
+        "tonite" | "2nite" | "2night" => "tonight",
+        "munday" | "modnay" => "monday",
+        "teusday" | "tuseday" | "tuesdya" | "tusday" => "tuesday",
+        "wensday" | "wendsday" | "wednsday" | "wendesday" | "wedensday" | "wednesay" | "weds" => "wednesday",
+        "thrusday" | "thurday" | "thursay" | "thirsday" | "thusday" => "thursday",
+        "firday" | "frday" | "friady" | "fridya" => "friday",
+        "saterday" | "satuday" | "saturaday" | "satruday" => "saturday",
+        "sundya" | "sunady" => "sunday",
+        "janurary" | "januray" => "january",
+        "febuary" | "feburary" => "february",
+        "septemeber" | "setpember" => "september",
+        "novemeber" | "novmber" => "november",
+        "decemeber" | "decmber" => "december",
+        _ => return None,
+    })
 }
 
 /// Lower-case and drop trailing sentence punctuation for matching.
@@ -124,32 +190,64 @@ fn norm(raw: &str) -> String {
 fn tokenize(input: &str) -> Vec<Tok<'_>> {
     let mut out = Vec::new();
     let mut rest = input;
+    // Where the bracket being read closes.
+    let mut close: Option<usize> = None;
     loop {
         rest = rest.trim_start();
+        let at = input.len() - rest.len();
         if rest.is_empty() {
             break;
+        }
+        close = close.filter(|c| *c >= at);
+        if close == Some(at) {
+            let end = rest.find(char::is_whitespace).unwrap_or(rest.len());
+            out.push(Tok::new(&rest[..end], &rest[..end], Kind::Close, at));
+            rest = &rest[end..];
+            continue;
+        }
+        if close.is_none() {
+            if let Some(len) = bracketed(rest) {
+                out.push(Tok::new(&rest[..1], &rest[..1], Kind::Open, at));
+                close = Some(at + 1 + len);
+                rest = &rest[1..];
+                continue;
+            }
         }
         // A quote at the start of a token opens a literal if it is closed.
         if let Some(after) = rest.strip_prefix('"') {
             if let Some(end) = after.find('"') {
                 // `"` is one byte, so `end + 2` is a char boundary.
-                out.push(Tok::new(&after[..end], &rest[..end + 2], Kind::Literal));
+                out.push(Tok::new(&after[..end], &rest[..end + 2], Kind::Literal, at));
                 rest = &after[end + 1..];
                 continue;
             }
         }
         if let Some(after) = rest.strip_prefix("@\"") {
             if let Some(end) = after.find('"') {
-                out.push(Tok::new(&after[..end], &rest[..end + 3], Kind::List));
+                out.push(Tok::new(&after[..end], &rest[..end + 3], Kind::List, at));
                 rest = &after[end + 1..];
                 continue;
             }
         }
-        let end = rest.find(char::is_whitespace).unwrap_or(rest.len());
-        out.push(Tok::new(&rest[..end], &rest[..end], Kind::Word));
+        let mut end = rest.find(char::is_whitespace).unwrap_or(rest.len());
+        if let Some(c) = close {
+            end = end.min(c - at);
+        }
+        out.push(Tok::new(&rest[..end], &rest[..end], Kind::Word, at));
         rest = &rest[end..];
     }
     out
+}
+
+/// Length of the text inside a bracket that opens `rest` and closes at the
+/// end of a word: "(due friday)", but not "()", "(555)1234" or "f(x)".
+fn bracketed(rest: &str) -> Option<usize> {
+    let inner = rest.strip_prefix('(')?;
+    let len = inner.find(')')?;
+    let (text, after) = (&inner[..len], &inner[len + 1..]);
+    let tight = !text.is_empty() && !text.starts_with(char::is_whitespace) && !text.ends_with(char::is_whitespace);
+    let ends = after.split(char::is_whitespace).next().is_some_and(|t| t.chars().all(|c| TRAILING_PUNCT.contains(&c)));
+    (tight && ends).then_some(len)
 }
 
 // ===========================================================================
@@ -379,10 +477,35 @@ fn bare_hour(h: u32) -> u32 {
     }
 }
 
+/// A clock time as typed.
+#[derive(Clone, Copy, Debug)]
+struct Clock {
+    time: NaiveTime,
+    /// Tokens used.
+    len: usize,
+    /// Written without am/pm, so the hour is a guess other words may correct.
+    guess: bool,
+}
+
+/// "1130" after "at": 10:15 to 12:59 on a quarter hour or :59, or with a
+/// leading zero. Anything else is more likely a year, a room or a price.
+fn joined_time(s: &str) -> Option<NaiveTime> {
+    let (h, m) = (num(s.get(..2)?)?, num(s.get(2..)?)?);
+    let usual = s.starts_with('0') && m % 5 == 0 || (10..=12).contains(&h) && matches!(m, 15 | 30 | 45 | 59);
+    (s.len() == 4 && usual).then(|| NaiveTime::from_hms_opt(h, m, 0)).flatten()
+}
+
 /// Parse a clock time from token `a` (and optionally an "am"/"pm" token `b`).
-/// Returns the time and how many tokens were used. Plain hours ("5") are
-/// only accepted when `bare` (after "at" / "@").
-fn parse_time(a: &str, b: &str, bare: bool) -> Option<(NaiveTime, usize)> {
+/// Plain hours ("5") are only accepted when `bare` (after "at" / "@").
+fn parse_time(a: &str, b: &str, bare: bool) -> Option<Clock> {
+    // "1159pm", "530pm"
+    if let Some((digits, _)) = split_meridiem(a).filter(|(d, _)| all_digits(d) && matches!(d.len(), 3 | 4)) {
+        let (h, rest) = a.split_at(digits.len() - 2);
+        return parse_time(&format!("{h}:{rest}"), "", false);
+    }
+    if let Some(time) = joined_time(a).filter(|_| bare && meridiem(b).is_none()) {
+        return Some(Clock { time, len: 1, guess: !a.starts_with('0') });
+    }
     let (body, mer, used) = if let Some((body, pm)) = split_meridiem(a) {
         (body, Some(pm), 1)
     } else if let Some(pm) = meridiem(b) {
@@ -411,6 +534,7 @@ fn parse_time(a: &str, b: &str, bare: bool) -> Option<(NaiveTime, usize)> {
     if min > 59 {
         return None;
     }
+    let mut guess = false;
     let hour = match mer {
         Some(pm) => {
             if !(1..=12).contains(&h) {
@@ -434,11 +558,147 @@ fn parse_time(a: &str, b: &str, bare: bool) -> Option<(NaiveTime, usize)> {
             if leading_zero || h == 0 || h >= 13 {
                 h
             } else {
+                guess = true;
                 bare_hour(h)
             }
         }
     };
-    NaiveTime::from_hms_opt(hour, min, 0).map(|t| (t, used))
+    NaiveTime::from_hms_opt(hour, min, 0).map(|time| Clock { time, len: used, guess })
+}
+
+/// Part of the day: "friday morning", "tonight", "every evening".
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Part {
+    Morning,
+    Afternoon,
+    Evening,
+    Night,
+}
+
+impl Part {
+    fn from_word(s: &str) -> Option<Part> {
+        Some(match s {
+            "morning" => Part::Morning,
+            "afternoon" => Part::Afternoon,
+            "evening" => Part::Evening,
+            "night" => Part::Night,
+            _ => return None,
+        })
+    }
+
+    /// The time when none is given.
+    fn time(self) -> NaiveTime {
+        match self {
+            Part::Morning => hm(9, 0),
+            Part::Afternoon => hm(14, 0),
+            Part::Evening => hm(18, 0),
+            Part::Night => hm(20, 0),
+        }
+    }
+
+    /// How long after [`Part::time`] it lasts, in minutes.
+    fn lasts(self) -> u32 {
+        match self {
+            Part::Morning => 3 * 60,
+            Part::Afternoon | Part::Night => 4 * 60,
+            Part::Evening => 6 * 60,
+        }
+    }
+
+    /// [`Part::settle`] on the night of `d`, given the moment it was typed:
+    /// "tonight at 2" at 1 am is an hour from now.
+    fn settle_on(self, d: NaiveDate, t: NaiveTime, now: Option<NaiveDateTime>) -> (NaiveDate, NaiveTime) {
+        let (t, late) = self.settle(t);
+        let ahead = now.is_some_and(|now| d == now.date() && now.hour() < 5 && t > now.time());
+        (add_days(d, u64::from(late && !ahead)), t)
+    }
+
+    /// Settle am or pm for a time written without either ("tonight at 8").
+    /// The flag is set when it falls after midnight, on the next day.
+    fn settle(self, t: NaiveTime) -> (NaiveTime, bool) {
+        let (h, m) = (t.hour() % 12, t.minute());
+        match (self, h) {
+            (Part::Morning, 1..) => (hm(h, m), false),
+            (Part::Night, 0) if m == 0 => (hm(23, 59), false),
+            (Part::Night, 0..=4) => (hm(h, m), true),
+            (Part::Evening | Part::Night, 5..) => (hm(h + 12, m), false),
+            _ => (t, false),
+        }
+    }
+}
+
+/// Words in a title that say which half of the day a time is in. They only
+/// settle a time written without am/pm.
+fn part_hint(low: &str) -> Option<Part> {
+    Some(match low {
+        "breakfast" | "wake" | "wakeup" | "sunrise" => Part::Morning,
+        "dinner" | "supper" | "movie" | "movies" | "concert" | "prom" | "party" | "bed" | "bedtime" | "sleep" | "sunset"
+        | "night" => Part::Evening,
+        _ => return None,
+    })
+}
+
+/// A time range: "4-5pm", "3:30-5", "11-1pm". One end needs am/pm or a
+/// colon, so "pages 10-12" isn't one. Returns the start and the length.
+fn parse_range(a: &str, b: &str) -> Option<(Clock, u32)> {
+    let marked = |s: &str| split_meridiem(s).is_some() || s.contains(':');
+    if !marked(a) && !marked(b) {
+        return None;
+    }
+    let half = |s: &str| split_meridiem(s).map(|(_, pm)| pm);
+    let read = |s: &str, half: Option<bool>| parse_time(s, half.map_or("", |pm| if pm { "pm" } else { "am" }), true);
+    let end = read(b, half(b).or(half(a)))?;
+    let mut start = read(a, half(a).or(half(b)))?;
+    if start.time >= end.time && half(a).is_none() && half(b) == Some(true) {
+        start = read(a, Some(false))?; // "11-1pm"
+    }
+    let len = match (end.time - start.time).num_minutes() {
+        n @ 1.. => n,
+        n if end.guess && n > -720 => n + 720,                      // "5:30-9"
+        n if half(a).is_some() && half(b).is_some() => n + 1440, // "10pm-2am"
+        _ => return None,
+    };
+    (1..1440).contains(&len).then_some((start, len as u32))
+}
+
+fn has_dash(s: &str) -> Option<(&str, &str)> {
+    s.split_once(['-', '\u{2013}', '\u{2014}'])
+}
+
+/// "1", "2.5", "a", "two".
+fn amount(s: &str) -> Option<f64> {
+    const WORDS: [&str; 12] =
+        ["one", "two", "three", "four", "five", "six", "seven", "eight", "nine", "ten", "eleven", "twelve"];
+    match s {
+        "a" | "an" => Some(1.0),
+        _ => decimal(s).or_else(|| WORDS.iter().position(|w| *w == s).map(|i| (i + 1) as f64)),
+    }
+}
+
+/// "daily", "weekly": a rule at the end of a phrase, but an ordinary
+/// adjective before a noun ("daily planner", "weekly quiz").
+pub fn is_frequency(s: &str) -> bool {
+    matches!(s, "daily" | "weekly" | "monthly" | "yearly" | "annually" | "biweekly" | "fortnightly")
+}
+
+/// "noon" and other names for one moment.
+fn named_time(s: &str) -> Option<NaiveTime> {
+    Some(match s {
+        "noon" | "midday" => hm(12, 0),
+        // Kept on the day it belongs to.
+        "midnight" | "eod" => hm(23, 59),
+        _ => return None,
+    })
+}
+
+/// "1/2", "3/4": usually a part of something rather than a day.
+fn is_fraction(s: &str) -> bool {
+    let Some((a, b)) = s.split_once('/') else { return false };
+    matches!((num(a), num(b)), (Some(a), Some(b)) if a < b && matches!(b, 2..=6 | 8 | 10 | 12))
+}
+
+fn is_day_word(s: &str) -> bool {
+    matches!(s, "today" | "tomorrow" | "tmr" | "tmrw" | "tonight") || weekday_from(s).is_some()
 }
 
 /// `2026-12-01`.
@@ -546,6 +806,15 @@ fn has_ordinal_suffix(s: &str) -> bool {
     s.len() > 2 && ["st", "nd", "rd", "th"].iter().any(|suf| s.ends_with(suf))
 }
 
+/// Friday, or Sunday once the weekend has started.
+fn end_of_week(today: NaiveDate) -> NaiveDate {
+    if matches!(today.weekday(), Weekday::Sat | Weekday::Sun) {
+        upcoming(today, Weekday::Sun)
+    } else {
+        upcoming(today, Weekday::Fri)
+    }
+}
+
 fn next_weekend(today: NaiveDate) -> NaiveDate {
     if today.weekday() == Weekday::Sun {
         add_days(today, 6)
@@ -599,7 +868,7 @@ fn is_separator(s: &str) -> bool {
 #[derive(Clone, Copy, Debug)]
 enum When {
     Date(NaiveDate),
-    Time(NaiveTime),
+    Time(Clock),
     DateTime(NaiveDate, NaiveTime),
     /// Today, 20:00 unless a time is given.
     Tonight,
@@ -609,19 +878,37 @@ enum When {
 enum Rem {
     /// Minutes before the due moment.
     Offset(u32),
+    /// "remind me the day before": nothing without a due date.
+    DayBefore,
     /// Fixed moment ("remind in 10m").
     At(NaiveDateTime),
     /// Date and/or time, resolved against the due date at the end.
     Parts(Option<NaiveDate>, Option<NaiveTime>),
+    /// "remind me the night before": 20:00 the day before it's due.
+    NightBefore,
+    /// "remind me to …": on the due date, unless a due time already alerts.
+    OnDue,
 }
 
 enum Sym {
     Tag(String),
     List(String),
-    Time(NaiveTime, usize),
+    Time(Clock),
     Estimate(u32, usize),
     Priority(Priority),
     Important,
+}
+
+/// Who a line is from, which settles what a time or a word can mean.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Source {
+    /// The add-task box: a time that has passed today moves to later on.
+    Task,
+    /// A program, which means the time it gives.
+    Program,
+    /// The calendar: `now` is the midnight that begins the slot's day, not
+    /// the time, and entries have no priority.
+    Calendar,
 }
 
 struct Parser<'a> {
@@ -630,9 +917,24 @@ struct Parser<'a> {
     today: NaiveDate,
     monday: bool,
     out: Parsed,
-    tonight: bool,
-    /// Time implied by "every morning" etc. (an explicit time wins).
-    rec_time: Option<NaiveTime>,
+    /// "tonight", "friday morning", "every evening": the time unless one is
+    /// typed, and whether a typed "8" is morning or evening.
+    part: Option<Part>,
+    /// The due time was written without am/pm.
+    guess: bool,
+    /// The due date is a plain weekday, so it may move on a week.
+    plain_weekday: bool,
+    /// The first day of a list kept in the title ("gym tue thu"), for a time
+    /// typed with it.
+    title_day: Option<NaiveDate>,
+    source: Source,
+    /// Minutes from the due time to its end, for a range or a part of the day.
+    /// The end also says which half of the day it's in.
+    ranged: Option<u32>,
+    /// The day kept in the title can be read two ways ("monday after next").
+    vague_day: bool,
+    /// Token right after a day ("fri 5", "friday night").
+    after_day: Option<usize>,
     rem: Option<Rem>,
     /// Tokens of a recognized duplicate phrase: they stay in the title, and
     /// no part of them is parsed on its own.
@@ -642,14 +944,39 @@ struct Parser<'a> {
 /// Parse a quick-add line. `now` anchors relative dates; the week-start
 /// setting affects "next week" and "next <weekday>".
 pub fn parse(input: &str, now: NaiveDateTime, week_starts_monday: bool) -> Parsed {
+    parse_line(input, now, week_starts_monday, Source::Task)
+}
+
+/// [`parse`] for text from a program: "today 9:00" is 9:00 even when that has
+/// passed, and "fri 11:59" is before noon.
+pub fn parse_exact(input: &str, now: NaiveDateTime, week_starts_monday: bool) -> Parsed {
+    parse_line(input, now, week_starts_monday, Source::Program)
+}
+
+/// [`parse`] for a calendar entry typed into the slot on `day`.
+pub fn parse_entry(input: &str, day: NaiveDate, week_starts_monday: bool) -> Parsed {
+    parse_line(input, day.and_time(NaiveTime::MIN), week_starts_monday, Source::Calendar)
+}
+
+fn parse_line(input: &str, now: NaiveDateTime, week_starts_monday: bool, source: Source) -> Parsed {
+    if input.chars().nth(MAX_INPUT_CHARS).is_some() {
+        // Too long to read on every frame, and no one line of details.
+        return Parsed { title: input.split_whitespace().collect::<Vec<_>>().join(" "), ..Parsed::default() };
+    }
     let mut p = Parser {
         toks: tokenize(input),
         now,
         today: now.date(),
         monday: week_starts_monday,
         out: Parsed::default(),
-        tonight: false,
-        rec_time: None,
+        part: None,
+        guess: false,
+        plain_weekday: false,
+        title_day: None,
+        source,
+        ranged: None,
+        vague_day: false,
+        after_day: None,
         rem: None,
         skip: 0,
     };
@@ -679,6 +1006,11 @@ impl Parser<'_> {
         })
     }
 
+    /// The moment the line was typed, where that is known.
+    fn typed_at(&self) -> Option<NaiveDateTime> {
+        (self.source != Source::Calendar).then_some(self.now)
+    }
+
     fn run(&mut self) {
         let mut i = 0;
         while i < self.toks.len() {
@@ -697,12 +1029,13 @@ impl Parser<'_> {
                     let name = self.toks[i].raw.trim();
                     if self.out.list.is_none() && !name.is_empty() {
                         self.out.list = Some(name.to_string());
+                        self.source(Detail::List, i, 1);
                         1
                     } else {
                         0 // a second list stays in the title
                     }
                 }
-                Kind::Literal => 0,
+                Kind::Literal | Kind::Open | Kind::Close => 0,
                 Kind::Word => self.word_at(i),
             };
             if n > 0 {
@@ -723,125 +1056,506 @@ impl Parser<'_> {
             && (self.symbol_at(i).is_some() || self.remind_at(i).is_some() || self.start_at(i).is_some())
     }
 
+    /// Remember which tokens `detail` came from.
+    fn source(&mut self, detail: Detail, i: usize, n: usize) {
+        let end = (i + n).min(self.toks.len());
+        if let (Some(a), Some(b)) = (self.toks.get(i), self.toks.get(end.wrapping_sub(1))) {
+            self.out.sources.push((detail, a.at..b.at + b.full.len()));
+        }
+    }
+
+    /// Put the words of a detail that came to nothing back in the title
+    /// ("remind me to call mom" without a day).
+    fn give_back(&mut self, detail: Detail) {
+        for r in self.out.words_for(detail) {
+            self.toks.iter_mut().filter(|t| r.contains(&t.at)).for_each(|t| t.used = false);
+        }
+        self.out.sources.retain(|s| s.0 != detail);
+    }
+
+    /// Leave the next `n` tokens in the title without looking inside them.
+    fn keep(&mut self, n: usize) -> usize {
+        self.skip = n;
+        0
+    }
+
     /// Try every rule at token `i`; returns the number of tokens consumed.
     fn word_at(&mut self, i: usize) -> usize {
         if let Some(sym) = self.symbol_at(i) {
-            return match sym {
-                Sym::Tag(t) => {
-                    let t = clean_tag(&t).unwrap_or(t);
-                    if !self.out.tags.iter().any(|x| tag_eq(x, &t)) {
-                        self.out.tags.push(t);
-                    }
-                    1
-                }
-                Sym::List(l) => {
-                    if self.out.list.is_some() {
-                        return 0;
-                    }
-                    self.out.list = Some(l);
-                    1
-                }
-                Sym::Time(t, n) => {
-                    if self.accept(When::Time(t)) {
-                        n
-                    } else {
-                        0
-                    }
-                }
-                Sym::Estimate(m, n) => {
-                    if self.out.estimate_min.is_some() {
-                        return 0;
-                    }
-                    self.out.estimate_min = Some(m);
-                    n
-                }
-                Sym::Priority(p) => {
-                    if self.out.priority.is_none() {
-                        self.out.priority = Some(p);
-                    }
-                    1
-                }
-                Sym::Important => {
-                    self.out.important = true;
-                    1
-                }
-            };
+            return self.accept_symbol(sym, i);
         }
         if let Some((rem, n)) = self.remind_at(i) {
-            if self.rem.is_some() {
-                self.skip = n;
-                return 0;
+            if matches!(self.rem, Some(Rem::OnDue) | None) {
+                self.rem = Some(rem);
+                self.out.sources.retain(|s| s.0 != Detail::Reminder);
+                self.source(Detail::Reminder, i, n);
+                return n;
             }
-            self.rem = Some(rem);
-            return n;
+            return self.keep(n);
         }
         if let Some((d, n)) = self.start_at(i) {
             if self.out.start.is_some() {
-                self.skip = n;
-                return 0;
+                return self.keep(n);
             }
             self.out.start = Some(d);
+            self.source(Detail::Start, i, n);
+            return n;
+        }
+        if let Some(n) = self.title_phrase(i) {
+            self.note_title_day(i);
+            return self.keep(n);
+        }
+        // "due (fri nov 27)"
+        if self.w(i) == "due" && self.toks.get(i + 1).is_some_and(|t| t.kind == Kind::Open) && self.out.due.is_none()
+            && self.date_at(i + 2).is_some() {
+            self.source(Detail::Due, i, 1);
+            return 1;
+        }
+        if let Some((p, n)) = self.priority_words(i) {
+            if self.out.priority.is_some() {
+                return self.keep(n);
+            }
+            self.out.priority = Some(p);
+            self.source(Detail::Priority, i, n);
+            return n;
+        }
+        if let Some((m, n)) = self.effort_at(i) {
+            if self.out.estimate_min.is_some() {
+                return self.keep(n);
+            }
+            self.out.estimate_min = Some(m);
+            self.source(Detail::Estimate, i, n);
             return n;
         }
 
         // Optional connectors ("on", "by", "due", "at") before a date/time.
         let (j, at, date_ok) = self.connectors(i);
+        // "due monday after next"
+        if let Some(n) = self.title_phrase(j).filter(|_| j > i) {
+            self.note_title_day(j);
+            return self.keep(j - i + n);
+        }
+        // "for" and "over" lead into a name as easily as a date.
+        let soft = (i..j).all(|k| matches!(self.w(k), "for" | "over"));
+        if soft && j > i && self.title_day_part(j) {
+            return self.keep(j - i);
+        }
         let at_only = at && !date_ok;
         if !at_only {
-            if let Some((rule, time, n)) = self.recurrence_at(j) {
+            if let Some((day, n)) = self.monthly_on(j) {
                 if self.out.recurrence.is_some() {
-                    self.skip = j - i + n;
-                    return 0;
+                    return self.keep(j - i + n);
                 }
-                self.out.recurrence = Some(rule);
-                if self.rec_time.is_none() {
-                    self.rec_time = time;
-                }
+                self.out.recurrence = Some(Recurrence::simple(1, RecurUnit::Month));
+                self.out.month_day = Some(day);
+                self.source(Detail::Repeat, i, j - i + n);
                 return j - i + n;
             }
-            if let Some((when, n)) = self.date_at(j) {
-                if i == j && self.date_in_title(i, n) {
-                    return 0;
+            if let Some((rule, part, n)) = self.recurrence_at(j) {
+                if self.out.recurrence.is_some() {
+                    return self.keep(j - i + n);
                 }
-                return if self.accept(when) { j - i + n } else { 0 };
+                self.out.recurrence = Some(rule);
+                self.part = self.part.or(part);
+                self.after_day = Some(j + n);
+                self.source(Detail::Repeat, i, j - i + n);
+                return j - i + n;
+            }
+            if let Some((when, n)) = self.date_at(j).or_else(|| self.nth_day(j, date_ok)) {
+                let len = j - i + n;
+                if soft && self.date_in_title(j, n) || self.outranked(j, n, soft) || !self.accept(when, i, len) {
+                    return self.keep(len);
+                }
+                self.plain_weekday = n == 1 && weekday_from(self.w(j)).is_some();
+                if is_day_word(self.w(j)) || self.w(j) == "this" || self.w(j) == "next" {
+                    self.after_day = Some(j + n);
+                }
+                return len;
             }
         }
-        if let Some((t, n)) = self.time_at(j, at) {
-            return if self.accept(When::Time(t)) { j - i + n } else { 0 };
+        if let Some((clock, minutes, n)) = self.range_at(i) {
+            if !self.accept(When::Time(clock), i, n) {
+                return self.keep(n);
+            }
+            // Its end says which half of the day it's in; "tonight" still may.
+            self.ranged = Some(minutes);
+            if self.out.estimate_min.is_none() {
+                self.out.estimate_min = Some(minutes);
+                self.source(Detail::Estimate, i, n);
+            }
+            return n;
+        }
+        if let Some((part, n)) = self.part_at(i) {
+            if self.part.is_some() {
+                return self.keep(n);
+            }
+            self.part = Some(part);
+            if self.after_day == Some(i) {
+                self.after_day = Some(i + n);
+            }
+            self.source(Detail::Time, i, n);
+            return n;
+        }
+        // "fri 5", "by 5 friday", "6 in the evening": no "at" needed.
+        // "for 6 tomorrow" is six people.
+        let counts = (i..j).any(|k| matches!(self.w(k), "for" | "over"));
+        let by_day = !counts && (self.after_day == Some(i) || date_ok && is_day_word(self.w(j + 1)))
+            || self.w(j + 1) == "in" && self.w(j + 2) == "the" && self.part_at(j + 1).is_some();
+        let hour = |w: &str| num(w).is_some_and(|h| (1..=12).contains(&h)) || joined_time(w).is_some();
+        let bare = at || by_day && hour(self.w(j));
+        if let Some(clock) = self.time_at(j, bare) {
+            // "look at 3 colleges", "fri 5 problems"
+            let plain = clock.len == 1 && all_digits(self.w(j));
+            // "meet at 1230 Oak Street"
+            let number = self.w(j).len() == 4 && !self.w(j).starts_with('0') && self.after_day != Some(i);
+            if plain && !self.phrase_ends(j + 1) && (!at || number || self.counts_things(j + 1)) {
+                return self.keep(j - i + 1);
+            }
+            let n = j - i + clock.len;
+            return if self.accept(When::Time(clock), i, n) { n } else { self.keep(n) };
         }
         0
     }
 
+    fn accept_symbol(&mut self, sym: Sym, i: usize) -> usize {
+        match sym {
+            Sym::Tag(t) => {
+                let t = clean_tag(&t).unwrap_or(t);
+                let index = self.out.tags.iter().position(|x| tag_eq(x, &t)).unwrap_or_else(|| {
+                    self.out.tags.push(t);
+                    self.out.tags.len() - 1
+                });
+                self.source(Detail::Tag(index), i, 1);
+                1
+            }
+            Sym::List(l) => {
+                if self.out.list.is_some() {
+                    return 0;
+                }
+                self.out.list = Some(l);
+                self.source(Detail::List, i, 1);
+                1
+            }
+            Sym::Time(clock) => {
+                if self.accept(When::Time(clock), i, clock.len) {
+                    clock.len
+                } else {
+                    0
+                }
+            }
+            Sym::Estimate(m, n) => {
+                if self.out.estimate_min.is_some() {
+                    return 0;
+                }
+                self.out.estimate_min = Some(m);
+                self.source(Detail::Estimate, i, n);
+                n
+            }
+            Sym::Priority(p) => {
+                if self.out.priority.is_none() {
+                    self.out.priority = Some(p);
+                }
+                self.source(Detail::Priority, i, 1);
+                1
+            }
+            Sym::Important => {
+                self.out.important = true;
+                self.source(Detail::Important, i, 1);
+                1
+            }
+        }
+    }
+
+    /// Skip words that lead into a date or time. Returns where it would
+    /// start, and whether "at" or a date word ("due", "by") was among them.
     fn connectors(&self, i: usize) -> (usize, bool, bool) {
         let (mut j, mut at, mut date_ok) = (i, false, false);
-        while j < i + 2 {
-            match self.w(j) {
-                "at" | "@" => at = true,
-                "on" | "by" | "due" | "before" => date_ok = true,
+        while j < i + 3 {
+            let next = self.w(j + 1);
+            j += match self.w(j) {
+                "at" | "@" => {
+                    at = true;
+                    1
+                }
+                "over" if matches!(next, "the" | "this" | "next" | "weekend") => {
+                    date_ok = true;
+                    1
+                }
+                "on" | "by" | "due" | "before" | "until" | "till" => {
+                    date_ok = true;
+                    // "due date friday"
+                    if self.w(j) == "due" && next == "date" { 2 } else { 1 }
+                }
+                "for" if !self.studies_for(j) => {
+                    date_ok = true;
+                    1
+                }
+                "is" if next == "due" => 1,
+                "from" | "about" if self.starts_clock(j) => 1,
+                "around" if next.starts_with(|c: char| c.is_ascii_digit()) || named_time(next).is_some() => 1,
+                "no" if next == "later" && self.w(j + 2) == "than" => {
+                    date_ok = true;
+                    3
+                }
                 _ => break,
-            }
-            j += 1;
+            };
         }
         (j, at, date_ok)
     }
 
-    /// Record a date/time; refuses (returns false) if already set.
-    fn accept(&mut self, w: When) -> bool {
-        let date_free = self.out.due.is_none();
+    /// "babysit from 5pm", "dinner about 7pm"; not "notes from 2pm lecture".
+    fn starts_clock(&self, i: usize) -> bool {
+        self.time_at(i + 1, false).is_some_and(|c| self.phrase_ends(i + 1 + c.len))
+    }
+
+    /// "study for friday", "prepare for next week": what the work is for, not
+    /// when it is due.
+    fn studies_for(&self, i: usize) -> bool {
+        let prev = i.checked_sub(1).map_or("", |k| self.w(k));
+        matches!(
+            prev,
+            "study" | "studying" | "prepare" | "preparing" | "prep" | "plan" | "planning" | "pack" | "ready" | "practice"
+                | "review" | "shop" | "shopping" | "look" | "wait" | "ask"
+        )
+    }
+
+    /// Record a date/time from tokens `i..i + n`; refuses (returns false) if
+    /// already set.
+    fn accept(&mut self, w: When, i: usize, n: usize) -> bool {
+        let (date_free, time_free) = (self.out.due.is_none(), self.out.due_time.is_none());
         match w {
             When::Date(d) if date_free => self.out.due = Some(d),
-            When::Time(t) if self.out.due_time.is_none() => self.out.due_time = Some(t),
-            When::DateTime(d, t) if date_free && self.out.due_time.is_none() => {
+            When::Time(c) if time_free => {
+                self.out.due_time = Some(c.time);
+                self.guess = c.guess;
+                // "tonight at 8": the time is now the "at 8" alone.
+                if self.part == Some(Part::Night) {
+                    let due: Vec<_> = self.out.sources.iter().filter(|s| s.0 == Detail::Due).map(|s| s.1.clone()).collect();
+                    self.out.sources.retain(|s| s.0 != Detail::Time || !due.contains(&s.1));
+                }
+                self.source(Detail::Time, i, n);
+                return true;
+            }
+            When::DateTime(d, t) if date_free && time_free => {
                 self.out.due = Some(d);
                 self.out.due_time = Some(t);
+                self.source(Detail::Time, i, n);
             }
             When::Tonight if date_free => {
                 self.out.due = Some(self.today);
-                self.tonight = true;
+                self.part = Some(Part::Night);
+                if time_free {
+                    self.source(Detail::Time, i, n);
+                }
             }
             _ => return false,
         }
+        self.source(Detail::Due, i, n);
         true
+    }
+
+    /// "gym tue thu at 6", "move it to friday at 5": the day stays in the
+    /// title, but the time beside it is on that day.
+    fn note_title_day(&mut self, i: usize) {
+        let k = i + usize::from(self.w(i) == "to");
+        if let (Some((wd, _)), None) = (weekday_from(self.w(k)), self.title_day) {
+            if self.w(k + 1) == "after" && self.w(k + 2) == "next" {
+                self.vague_day = true;
+            } else {
+                self.title_day = Some(upcoming(self.today, wd));
+            }
+        }
+    }
+
+    /// Phrases around a day or time that don't set one. Returns how many
+    /// tokens belong in the title.
+    fn title_phrase(&self, i: usize) -> Option<usize> {
+        let next = self.w(i + 1);
+        let when = |k: usize| {
+            self.date_at(k).map(|(_, n)| n).or_else(|| self.time_at(k, false).map(|c| c.len)).or_else(|| {
+                Part::from_word(self.w(k)).map(|_| 1)
+            })
+        };
+        match self.w(i) {
+            // "review notes from last friday", "email after 5pm", "move it to friday"
+            "from" | "about" if self.starts_clock(i) => None,
+            "last" | "past" | "previous" | "since" | "after" | "about" | "to" | "through" | "thru" | "of" => {
+                when(i + 1).map(|n| n + 1)
+            }
+            "for" if self.studies_for(i) => when(i + 1).map(|n| n + 1),
+            "between" => {
+                let bound = |k: usize| when(k).or_else(|| num(self.w(k)).map(|_| 1));
+                let a = bound(i + 1)?;
+                let and = matches!(self.w(i + 1 + a), "and" | "&");
+                bound(i + 2 + a).filter(|_| and).map(|b| a + b + 2)
+            }
+            "good" | "black" => (next == "friday" || Part::from_word(next).is_some()).then_some(2),
+            // "the friday test", but "the 15th" and "the weekend" are dates.
+            "the" => (is_day_word(next) || Part::from_word(next).is_some()).then_some(2),
+            // With a repeat these say when it starts or ends, and a due date
+            // is neither.
+            "until" | "till" if self.out.recurrence.is_some() => when(i + 1).map(|n| n + 1),
+            "from" if self.out.recurrence.is_none() && self.range_at(i).is_none() => when(i + 1).map(|n| n + 1),
+            // "every 3rd friday"
+            "every" | "each" if has_ordinal_suffix(next) || matches!(next, "first" | "second" | "third" | "fourth" | "last") => {
+                weekday_from(self.w(i + 2)).map(|_| 3)
+            }
+            "middle" | "mid" => when(i + 1 + usize::from(next == "of")).map(|n| n + 1 + usize::from(next == "of")),
+            w if weekday_from(w).is_none() => {
+                // "midterm dec 14 to 18"
+                let (first, n) = self.numbered_date(i)?;
+                let last = i + n + 1;
+                let range = matches!(self.w(last - 1), "to" | "-" | "\u{2013}" | "\u{2014}" | "through" | "thru");
+                if !range {
+                    return None;
+                }
+                // "due dec 5 - 3 pages" isn't one.
+                let to_day = |d: u32| d > first.day() && self.phrase_ends(last + 1);
+                if day_num(self.w(last)).is_some_and(to_day) {
+                    return Some(n + 2);
+                }
+                month_from(self.w(last))?;
+                self.numbered_date(last).map(|(_, m)| n + 1 + m)
+            }
+            w => {
+                let (wd, abbr) = weekday_from(w)?;
+                if abbr && self.is_shouting(i) {
+                    return None;
+                }
+                // "monday after next" is read both ways.
+                if next == "after" && self.w(i + 2) == "next" {
+                    return Some(3);
+                }
+                // "open mon to fri"
+                if matches!(next, "to" | "-" | "\u{2013}" | "\u{2014}" | "through" | "thru") && weekday_from(self.w(i + 2)).is_some() {
+                    return Some(3);
+                }
+                // "sat and sun shifts", "gym mon wed fri"; "monday or tuesday"
+                if next == "or" && weekday_from(self.w(i + 2)).is_some() {
+                    return Some(3);
+                }
+                let (mask, n) = self.weekday_list_at(i)?;
+                (mask != wd_bit(wd)).then_some(n)
+            }
+        }
+    }
+
+    /// "high priority", "priority: low".
+    fn priority_words(&self, i: usize) -> Option<(Priority, usize)> {
+        let level = match (self.w(i), self.w(i + 1)) {
+            ("priority", level) | (level, "priority") if self.source != Source::Calendar => level,
+            _ => return None,
+        };
+        // "high priority essay", but not "review high priority bugs".
+        if i > 0 && !self.phrase_ends(i + 2) {
+            return None;
+        }
+        let p = match level {
+            "high" | "highest" | "top" => Priority::High,
+            "medium" | "med" | "normal" => Priority::Medium,
+            "low" | "lowest" => Priority::Low,
+            _ => return None,
+        };
+        Some((p, 2))
+    }
+
+    /// "for 30 minutes", "for an hour": how long it takes.
+    fn effort_at(&self, i: usize) -> Option<(u32, usize)> {
+        if self.w(i) != "for" {
+            return None;
+        }
+        let (m, n) = match self.span_at(i + 1) {
+            Some((v, Span::Minutes(mult), n)) => ((v * f64::from(mult)).round() as u32, n),
+            _ => self.duration_at(i + 1)?,
+        };
+        ((1..1440).contains(&m) && self.phrase_ends(i + 1 + n)).then_some((m, n + 1))
+    }
+
+    /// A date with a weaker claim than one further on: "friday" in "make up
+    /// friday test on monday", or any date without "due" before "due monday".
+    /// `soft` says no "due" or "on" leads into the date at `j`.
+    fn outranked(&self, j: usize, n: usize, soft: bool) -> bool {
+        let strong = |k: usize| matches!(self.w(k), "due" | "by");
+        if (j.saturating_sub(2)..j).any(strong) {
+            return false;
+        }
+        let end = j + n;
+        // Part of a name: "monday test".
+        let attributive = soft && j > 0 && weekday_from(self.w(j)).is_some() && !self.phrase_ends(end);
+        if !attributive && !(end..self.toks.len()).any(strong) {
+            return false;
+        }
+        let mut k = end;
+        while k < self.toks.len() {
+            // Days of a reminder or a start, and days that stay in the title.
+            let other = self.remind_at(k).map(|r| r.1).or_else(|| self.start_at(k).map(|s| s.1)).or_else(|| self.title_phrase(k));
+            if let Some(n) = other {
+                k += n.max(1);
+                continue;
+            }
+            if attributive || strong(k) {
+                let from = self.connectors(k).0;
+                if self.date_at(from).is_some_and(|(_, m)| self.phrase_ends(from + m) || from > k) && self.title_phrase(from).is_none() {
+                    return true;
+                }
+            }
+            k += 1;
+        }
+        false
+    }
+
+    /// Whether the number just before token `i` counts what follows: "3
+    /// colleges", "5 different desks", "5 or 6"; not "call mom".
+    fn counts_things(&self, i: usize) -> bool {
+        let w = self.w(i);
+        if matches!(w, "and" | "&" | "or" | "to" | "of") {
+            return true;
+        }
+        let looked = i >= 3 && self.w(i - 3) == "look";
+        // "tomorrow at 4 more reading"
+        if self.out.due.is_some() && !looked {
+            return false;
+        }
+        // Not "tennis", "physics", "bus" or "Starbucks".
+        let subject = ["ss", "is", "us", "ics"].iter().any(|e| w.ends_with(e)) || w == "maths" || !self.is_lower(i) && !looked;
+        matches!(w, "different" | "other" | "more" | "new")
+            || w.len() > 3 && w.ends_with('s') && !subject && !w.contains(['\'', '\u{2019}'])
+                // "at 8 weekdays"
+                && self.recurrence_at(i).is_none()
+    }
+
+    /// Whether a date or time ending just before token `i` ends a phrase
+    /// there: at the end, before punctuation, before other syntax, or before a
+    /// word like "with". "fri 5" does; "fri 5 problems" doesn't.
+    fn phrase_ends(&self, i: usize) -> bool {
+        let Some(next) = self.toks.get(i) else { return true };
+        let Some(prev) = i.checked_sub(1).and_then(|k| self.toks.get(k)) else { return true };
+        if next.used || prev.raw.ends_with(TRAILING_PUNCT) {
+            return true;
+        }
+        match next.kind {
+            Kind::Word => {}
+            Kind::Literal => return false,
+            Kind::List | Kind::Open | Kind::Close => return true,
+        }
+        let w = next.low.as_str();
+        // "at 3 or 4", "5 to 10"
+        if matches!(w, "and" | "&" | "or" | "to") {
+            return !self.w(i + 1).starts_with(|c: char| c.is_ascii_digit());
+        }
+        matches!(
+            w,
+            "with" | "w/" | "for" | "about" | "in" | "on" | "by" | "due" | "deadline" | "before" | "after" | "during"
+                | "until" | "till" | "because" | "if" | "when" | "then" | "so" | "but" | "at" | "from" | "near" | "via"
+                | "while" | "since" | "every" | "each" | "remind" | "reminder" | "start" | "starts" | "starting" | "defer"
+                | "is" | "noon" | "midnight" | "midday" | "eod" | "around" | "without" | "over" | "and/or"
+        ) || is_separator(w)
+            || is_frequency(w) && self.toks.len() == i + 1
+            || Part::from_word(w).is_some()
+            || self.symbol_at(i).is_some()
+            || self.priority_words(i).is_some()
+            || parse_time(w, self.w(i + 1), false).is_some()
+            || self.date_at(i).is_some()
     }
 
     fn symbol_at(&self, i: usize) -> Option<Sym> {
@@ -852,7 +1566,10 @@ impl Parser<'_> {
             '@' => {
                 let rest = &low[1..];
                 if rest.starts_with(|c: char| c.is_ascii_digit()) {
-                    return parse_time(rest, self.w(i + 1), true).map(|(t, n)| Sym::Time(t, n));
+                    return parse_time(rest, self.w(i + 1), true).map(Sym::Time);
+                }
+                if let Some(time) = named_time(rest) {
+                    return Some(Sym::Time(Clock { time, len: 1, guess: false }));
                 }
                 list_body(raw).map(|b| Sym::List(b.to_string()))
             }
@@ -870,14 +1587,24 @@ impl Parser<'_> {
                 }
                 parse_duration(rest, true).map(|m| Sym::Estimate(m, 1))
             }
+            // "worksheet (p3)", "surprise (!)"
+            _ if i > 0 && self.toks[i - 1].kind == Kind::Open && self.toks.get(i + 1).is_none_or(|t| t.kind == Kind::Close) => None,
             _ => {
                 if is_important_token(low) {
                     Some(Sym::Important)
+                } else if low.starts_with('p') && self.is_page(i) {
+                    None
                 } else {
                     priority_token(low).map(Sym::Priority)
                 }
             }
         }
+    }
+
+    /// "read p2 of the book": p1 to p4 are pages here, not priorities.
+    fn is_page(&self, i: usize) -> bool {
+        let prev = i.checked_sub(1).map_or("", |k| self.w(k));
+        matches!(prev, "read" | "see" | "page" | "pages" | "pg") || self.w(i + 1) == "of"
     }
 
     /// A duration as one token ("10m", "1h30m") or two ("30 min", "an hour").
@@ -900,46 +1627,211 @@ impl Parser<'_> {
         Some(When::DateTime(dt.date(), hm(dt.hour(), dt.minute())))
     }
 
-    /// "in 3 days", "in a week", "in 2 hours", "in 3d", "in half an hour".
-    fn in_at(&self, i: usize) -> Option<(When, usize)> {
-        let w1 = self.w(i + 1);
-        if w1 == "half" && matches!(self.w(i + 2), "an" | "a") && matches!(self.w(i + 3), "hour" | "hr") {
-            return self.after_minutes(30).map(|w| (w, 4));
+    /// A length of time: "3 days", "3d", "a week", "two hours", "a couple of
+    /// weeks", "half an hour", "an hour and a half".
+    fn span_at(&self, i: usize) -> Option<(f64, Span, usize)> {
+        let w0 = self.w(i);
+        if w0 == "half" && matches!(self.w(i + 1), "an" | "a") && matches!(self.w(i + 2), "hour" | "hr") {
+            return Some((30.0, Span::Minutes(1), 3));
         }
-        let (n, unit, used): (f64, &str, usize) = if matches!(w1, "a" | "an") {
-            (1.0, self.w(i + 2), 3)
-        } else if let Some(v) = decimal(w1) {
-            (v, self.w(i + 2), 3)
-        } else {
-            let digits = w1.bytes().take_while(|b| b.is_ascii_digit()).count();
-            if digits == 0 || digits > 6 {
-                return None;
-            }
-            (f64::from(num(&w1[..digits])?), &w1[digits..], 2)
-        };
-        match span_unit(unit)? {
+        if matches!(w0, "a" | "an") && matches!(self.w(i + 1), "hour" | "hr") && self.w(i + 2) == "and"
+            && self.w(i + 3) == "a" && self.w(i + 4) == "half" {
+            return Some((90.0, Span::Minutes(1), 5));
+        }
+        // "a couple of days"
+        let k = i + usize::from(w0 == "a");
+        if self.w(k) == "couple" {
+            let k = k + 1 + usize::from(self.w(k + 1) == "of");
+            return span_unit(self.w(k)).map(|u| (2.0, u, k + 1 - i));
+        }
+        if let Some(v) = amount(w0) {
+            return span_unit(self.w(i + 1)).map(|u| (v, u, 2));
+        }
+        let digits = w0.bytes().take_while(|b| b.is_ascii_digit()).count();
+        if digits == 0 || digits > 6 {
+            return None;
+        }
+        Some((f64::from(num(&w0[..digits])?), span_unit(&w0[digits..])?, 1))
+    }
+
+    /// The moment a span after now, or a date a span after (or before) `base`.
+    fn shift(&self, (n, unit): (f64, Span), base: Option<NaiveDate>, back: bool) -> Option<When> {
+        let whole = |max: f64| (n.fract() == 0.0 && n <= max).then_some(n as u32);
+        let from = base.unwrap_or(self.today);
+        let date = match unit {
             Span::Minutes(mult) => {
                 let m = (n * f64::from(mult)).round();
-                if !(1.0..=f64::from(MAX_MINUTES)).contains(&m) {
+                if base.is_some() || !(1.0..=f64::from(MAX_MINUTES)).contains(&m) {
                     return None;
                 }
-                self.after_minutes(m as u32).map(|w| (w, used))
+                return self.after_minutes(m as u32);
             }
             Span::Days(mult) => {
-                if n.fract() != 0.0 || n > 100_000.0 {
-                    return None;
-                }
-                let d = self.today.checked_add_days(Days::new(n as u64 * u64::from(mult)))?;
-                Some((When::Date(d), used))
+                let days = Days::new(u64::from(whole(100_000.0)?) * u64::from(mult));
+                if back { from.checked_sub_days(days) } else { from.checked_add_days(days) }
             }
             Span::Months(mult) => {
-                if n.fract() != 0.0 || n > 10_000.0 {
-                    return None;
+                let months = Months::new(whole(10_000.0)? * mult);
+                if back { from.checked_sub_months(months) } else { from.checked_add_months(months) }
+            }
+        };
+        date.map(When::Date)
+    }
+
+    /// "3 days from now", "a week from friday", "2 days before dec 5".
+    fn span_from(&self, i: usize) -> Option<(When, usize)> {
+        let (n, unit, used) = self.span_at(i)?;
+        let k = i + used;
+        let back = match self.w(k) {
+            "from" => false,
+            "before" => true,
+            _ => return None,
+        };
+        if !back && self.w(k + 1) == "now" {
+            return self.shift((n, unit), None, false).map(|w| (w, used + 2));
+        }
+        // One level only, so a long line of these stays cheap.
+        if self.span_at(k + 1).is_some() {
+            return None;
+        }
+        let (When::Date(base), m) = self.date_at(k + 1)? else { return None };
+        self.shift((n, unit), Some(base), back).map(|w| (w, used + 1 + m))
+    }
+
+    /// "end of month", "end of next week", "start of next month", "end of may".
+    fn edge_of(&self, i: usize) -> Option<(NaiveDate, usize)> {
+        let end = self.w(i) == "end";
+        if self.w(i + 1) != "of" {
+            return None;
+        }
+        let k = i + 2 + usize::from(matches!(self.w(i + 2), "the" | "this"));
+        let next = self.w(k) == "next";
+        let k = k + usize::from(next);
+        let first = |ahead: u32| self.today.with_day(1)?.checked_add_months(Months::new(ahead));
+        let d = match (self.w(k), next, end) {
+            ("week", false, true) => end_of_week(self.today),
+            ("week", true, true) => next_week_day(self.today, Weekday::Fri, self.monday),
+            ("week", true, false) => add_days(start_of_week(self.today, self.monday), 7),
+            ("month", _, true) => end_of_month(first(u32::from(next))?)?,
+            ("month", true, false) => first(1)?,
+            ("year", _, true) => NaiveDate::from_ymd_opt(self.today.year() + i32::from(next), 12, 31)?,
+            (day, false, true) if is_day_word(day) => {
+                let (When::Date(d), n) = self.date_at(k)? else { return None };
+                return Some((d, k + n - i));
+            }
+            (name, false, true) => {
+                let m = month_from(name)?;
+                if let Some(y) = year_num(self.w(k + 1)) {
+                    return end_of_month(NaiveDate::from_ymd_opt(y, m, 1)?).map(|d| (d, k + 2 - i));
                 }
-                let d = self.today.checked_add_months(Months::new(n as u32 * mult))?;
-                Some((When::Date(d), used))
+                (0..=1).find_map(|y| end_of_month(NaiveDate::from_ymd_opt(self.today.year() + y, m, 1)?).filter(|d| *d >= self.today))?
+            }
+            _ => return None,
+        };
+        Some((d, k + 1 - i))
+    }
+
+    /// A date written with a number: "dec 5", "5th of december", "12/5",
+    /// "2026-12-05".
+    fn numbered_date(&self, i: usize) -> Option<(NaiveDate, usize)> {
+        let w0 = self.w(i);
+        let today = self.today;
+        if let Some(d) = parse_iso(w0).or_else(|| parse_slash(w0, today)) {
+            return Some((d, 1));
+        }
+        // "dec 5", "december 5th", "dec 5 2027"; "5 dec", "5th of december"
+        let (m, dd, k) = if let Some(m) = month_from(w0) {
+            (m, day_num(self.w(i + 1))?, i + 2)
+        } else {
+            let dd = day_num(w0)?;
+            let j = if self.w(i + 1) == "of" { i + 2 } else { i + 1 };
+            (month_from(self.w(j))?, dd, j + 1)
+        };
+        if let Some(y) = year_num(self.w(k)) {
+            return NaiveDate::from_ymd_opt(y, m, dd).map(|d| (d, k + 1 - i));
+        }
+        month_day(today, m, dd).map(|d| (d, k - i))
+    }
+
+    /// "the 15th", "the 1st of the month", "the 5th of december".
+    fn the_nth(&self, i: usize) -> Option<(NaiveDate, usize)> {
+        if self.w(i) != "the" || !has_ordinal_suffix(self.w(i + 1)) {
+            return None;
+        }
+        if let Some((d, n)) = self.numbered_date(i + 1) {
+            return Some((d, n + 1));
+        }
+        self.nth_of_month(i + 1).map(|(d, n)| (d, n + 1))
+    }
+
+    /// "15th", "1st of the month", "1st of next month"; not "5th chapter".
+    fn nth_of_month(&self, i: usize) -> Option<(NaiveDate, usize)> {
+        let dd = day_num(self.w(i)).filter(|_| has_ordinal_suffix(self.w(i)))?;
+        if self.w(i + 1) == "of" && self.w(i + 3) == "month" {
+            let from = match self.w(i + 2) {
+                "the" | "this" => self.today,
+                "next" => self.today.with_day(1)?.checked_add_months(Months::new(1))?,
+                _ => return None,
+            };
+            return next_day_of_month(from, dd).map(|d| (d, 4));
+        }
+        // "due the 15th history essay", "on the 15th call mom"; not "notes on
+        // the 5th chapter".
+        let lead = i.checked_sub(1 + usize::from(i > 0 && self.w(i - 1) == "the"));
+        let led = lead.is_some_and(|k| matches!(self.w(k), "due" | "by") || k == 0 && self.w(k) == "on");
+        let counted = matches!(
+            self.w(i + 1),
+            "chapter" | "period" | "grade" | "floor" | "edition" | "time" | "day" | "week" | "month" | "question" | "problem"
+                | "page" | "hour" | "draft" | "unit" | "quarter" | "round" | "place" | "one" | "half" | "century" | "street"
+                | "st" | "avenue" | "ave" | "and" | "&" | "or" | "to"
+        );
+        if !(self.phrase_ends(i + 1) || led && !counted) {
+            return None;
+        }
+        next_day_of_month(self.today, dd).map(|d| (d, 1))
+    }
+
+    /// "due 15th": an ordinal alone is a date only after "due", "by" or "on".
+    fn nth_day(&self, i: usize, connected: bool) -> Option<(When, usize)> {
+        self.nth_of_month(i).filter(|_| connected).map(|(d, n)| (When::Date(d), n))
+    }
+
+    /// "every 15th", "the 1st of every month": the day of the month.
+    fn monthly_on(&self, i: usize) -> Option<(u32, usize)> {
+        let every = |k: usize| matches!(self.w(k), "every" | "each");
+        let k = i + usize::from(every(i) || self.w(i) == "the");
+        let dd = day_num(self.w(k)).filter(|_| has_ordinal_suffix(self.w(k)))?;
+        let end = if self.w(k + 1) == "of" && every(k + 2) && self.w(k + 3) == "month" {
+            k + 4
+        } else if every(i) && self.phrase_ends(k + 1) {
+            k + 1
+        } else {
+            return None;
+        };
+        Some((dd, end - i))
+    }
+
+    /// The full date a weekday belongs to: "fri nov 27", "fri the 27th",
+    /// "fri (11/27)", or the week in "fri next week".
+    fn weekday_with(&self, wd: Weekday, i: usize) -> Option<(NaiveDate, usize)> {
+        if self.w(i + 1) == "week" {
+            match self.w(i) {
+                "next" => return Some((next_week_day(self.today, wd, self.monday), 2)),
+                "this" => return Some((upcoming(self.today, wd), 2)),
+                _ => {}
             }
         }
+        let open = self.toks.get(i).is_some_and(|t| t.kind == Kind::Open);
+        let k = i + usize::from(open);
+        let (d, n) = self.numbered_date(k).or_else(|| self.the_nth(k))?;
+        // "read fri 1/2 chapter"
+        if is_fraction(self.w(k)) && d.weekday() != wd && !self.phrase_ends(k + n) {
+            return None;
+        }
+        if open && self.toks.get(k + n).is_none_or(|t| t.kind != Kind::Close) {
+            return None;
+        }
+        Some((d, n + 2 * usize::from(open)))
     }
 
     /// Date phrases.
@@ -968,12 +1860,24 @@ impl Parser<'_> {
                 if w1 == "weekend" {
                     return date(weekend(today), 2);
                 }
-                return weekday_from(w1).and_then(|(wd, _)| date(upcoming(today, wd), 2));
+                // "this week friday", "this coming friday"
+                let k = i + 1 + usize::from(matches!(w1, "week" | "coming" | "upcoming"));
+                return weekday_from(self.w(k)).and_then(|(wd, _)| date(upcoming(today, wd), k + 1 - i));
+            }
+            "coming" | "upcoming" => {
+                return weekday_from(self.w(i + 1)).and_then(|(wd, _)| date(upcoming(today, wd), 2));
             }
             "next" => {
                 let w1 = self.w(i + 1);
                 let d = match w1 {
-                    "week" => add_days(start_of_week(today, self.monday), 7),
+                    "week" => {
+                        // "next week friday", "next week on friday"
+                        let k = i + 2 + usize::from(self.w(i + 2) == "on");
+                        if let Some((wd, _)) = weekday_from(self.w(k)) {
+                            return date(next_week_day(today, wd, self.monday), k + 1 - i);
+                        }
+                        add_days(start_of_week(today, self.monday), 7)
+                    }
                     "month" => {
                         let first = today.with_day(1)?;
                         first.checked_add_months(Months::new(1))?
@@ -984,69 +1888,78 @@ impl Parser<'_> {
                 };
                 return date(d, 2);
             }
-            "in" => return self.in_at(i),
-            "eom" => return end_of_month(today).and_then(|d| date(d, 1)),
-            "end" => {
-                // "end of month", "end of the month"
-                if self.w(i + 1) != "of" {
-                    return None;
-                }
-                let n = if self.w(i + 2) == "the" { 4 } else { 3 };
-                return (self.w(i + n - 1) == "month").then(|| end_of_month(today)).flatten().and_then(|d| date(d, n));
+            "in" => {
+                let (n, unit, used) = self.span_at(i + 1)?;
+                return self.shift((n, unit), None, false).map(|w| (w, used + 1));
             }
+            "eom" => return end_of_month(today).and_then(|d| date(d, 1)),
+            "eow" => return date(end_of_week(today), 1),
+            "end" | "start" | "beginning" => return self.edge_of(i).and_then(|(d, n)| date(d, n)),
             "the" => {
-                // "the 15th", "the 5th of december"
-                let w1 = self.w(i + 1);
-                if !has_ordinal_suffix(w1) {
-                    return None;
+                if self.w(i + 1) == "weekend" && self.phrase_ends(i + 2) {
+                    return date(weekend(today), 2);
                 }
-                let dd = day_num(w1)?;
-                if let Some((when, n)) = self.date_at(i + 1) {
-                    return Some((when, n + 1));
+                if self.w(i + 1) == "day" && self.is_lower(i + 1) {
+                    return self.date_at(i + 1).map(|(when, n)| (when, n + 1));
                 }
-                return next_day_of_month(today, dd).and_then(|d| date(d, 2));
+                if self.w(i + 1) == "end" {
+                    return self.edge_of(i + 1).and_then(|(d, n)| date(d, n + 1));
+                }
+                return self.the_nth(i).and_then(|(d, n)| date(d, n));
             }
             _ => {}
         }
         if let Some((wd, abbr)) = weekday_from(w0) {
-            if abbr && (self.is_shouting(i) || matches!(w0, "sun" | "sat") && !self.date_word_context(i)) {
+            if abbr && self.is_shouting(i) {
+                return None;
+            }
+            if let Some((d, n)) = self.weekday_with(wd, i + 1) {
+                return date(d, n + 1);
+            }
+            if matches!(w0, "sun" | "sat") && !self.date_word_context(i) {
                 return None;
             }
             return date(upcoming(today, wd), 1);
         }
-        if let Some(d) = parse_iso(w0) {
-            return date(d, 1);
+        if let Some((d, n)) = self.numbered_date(i) {
+            // "nov 27 friday", "11/27 (fri)": the weekday goes with it.
+            let open = usize::from(self.toks.get(i + n).is_some_and(|t| t.kind == Kind::Open));
+            let same = weekday_from(self.w(i + n + open)).is_some_and(|(wd, _)| wd == d.weekday());
+            let closed = open == 0 || self.toks.get(i + n + 2).is_some_and(|t| t.kind == Kind::Close);
+            return date(d, if same && closed { n + 1 + 2 * open } else { n });
         }
-        if let Some(d) = parse_slash(w0, today) {
-            return date(d, 1);
-        }
-        if let Some(m) = month_from(w0) {
-            // "dec 5", "december 5th", "dec 5 2027"
-            let dd = day_num(self.w(i + 1))?;
-            if let Some(y) = year_num(self.w(i + 2)) {
-                return NaiveDate::from_ymd_opt(y, m, dd).and_then(|d| date(d, 3));
-            }
-            return month_day(today, m, dd).and_then(|d| date(d, 2));
-        }
-        if let Some(dd) = day_num(w0) {
-            // "5 dec", "5th of december", "5 dec 2027"
-            let j = if self.w(i + 1) == "of" { i + 2 } else { i + 1 };
-            let m = month_from(self.w(j))?;
-            if let Some(y) = year_num(self.w(j + 1)) {
-                return NaiveDate::from_ymd_opt(y, m, dd).and_then(|d| date(d, j + 2 - i));
-            }
-            return month_day(today, m, dd).and_then(|d| date(d, j + 1 - i));
-        }
-        None
+        self.span_from(i)
     }
 
     // Preserve e.g. "USA Today article" and "Friday Night Lights". A connector
     // ("by Friday"), a following time, or a trailing day still sets a deadline.
     fn date_in_title(&self, i: usize, words: usize) -> bool {
-        if i == 0 || self.is_lower(i) {
+        let day = self.w(i);
+        let next = i + words;
+        // "9/10 on the quiz", "end of year project"
+        if is_fraction(day) && matches!(self.w(next), "of" | "on")
+            || matches!(self.w(i + usize::from(day == "the")), "end" | "start" | "beginning") && !self.phrase_ends(next) {
+            return true;
+        }
+        if i == 0 {
             return false;
         }
-        let day = self.w(i);
+        // "plan next year schedule", "get weekend homework"
+        if (matches!(day, "next" | "this") && weekday_from(self.w(i + 1)).is_none() || day == "weekend") && !self.phrase_ends(next) {
+            return true;
+        }
+        // "read 1/2 of the book"
+        if words == 1 && is_fraction(day) && !self.phrase_ends(next) {
+            return true;
+        }
+        // "read may 5 pages", "read 5 may poems"
+        let month = if month_from(day).is_some() { i } else { i + 1 };
+        if matches!(self.w(month), "may" | "march") && self.is_lower(month) && !self.phrase_ends(next) {
+            return true;
+        }
+        if self.is_lower(i) {
+            return false;
+        }
         if day == "day" && words == 3 {
             return self.w(i - 1) == "the" && !self.is_lower(i + 1);
         }
@@ -1057,7 +1970,8 @@ impl Parser<'_> {
         if !matches!(day, "today" | "tomorrow" | "tonight") && weekday_from(day).is_none() {
             return false;
         }
-        !self.date_word_context(i)
+        // "Quiz Friday with Sam" is a deadline; "Mon, Nov 30" is a full date.
+        words == 1 && !self.date_word_context(i) && !(self.phrase_ends(next) && self.is_lower(next))
     }
 
     // Skip all three words together so "Morning" (or another word in
@@ -1067,7 +1981,7 @@ impl Parser<'_> {
         i > 0
             && !self.is_lower(i)
             && (matches!(day, "today" | "tomorrow" | "tonight") || weekday_from(day).is_some())
-            && matches!(self.w(i + 1), "morning" | "afternoon" | "evening" | "night")
+            && Part::from_word(self.w(i + 1)).is_some()
             && !self.is_lower(i + 1)
             // A capitalized third word ("Friday Night Lights"), or an explicit
             // connector that introduces the real date ("… by Monday at 5pm").
@@ -1109,28 +2023,83 @@ impl Parser<'_> {
             )
     }
 
+    /// "morning" and the like: after a day ("fri night"), in a set phrase
+    /// ("in the evening", "at night"), or closing a phrase ("gym morning"),
+    /// but not in "morning run" or "game night".
+    fn part_at(&self, i: usize) -> Option<(Part, usize)> {
+        match (self.w(i), self.w(i + 1)) {
+            ("this", w) => Part::from_word(w).filter(|p| *p != Part::Night).map(|p| (p, 2)),
+            ("in", "the") if self.phrase_ends(i + 3) => {
+                Part::from_word(self.w(i + 2)).filter(|p| *p != Part::Night).map(|p| (p, 3))
+            }
+            ("at", "night") => self.phrase_ends(i + 2).then_some((Part::Night, 2)),
+            (w, _) => {
+                let part = Part::from_word(w)?;
+                let after_day = self.after_day == Some(i);
+                let closes = part != Part::Night && self.phrase_ends(i + 1);
+                (after_day || closes).then_some((part, 1))
+            }
+        }
+    }
+
     /// Time phrases. `bare` allows a plain hour ("at 5").
-    fn time_at(&self, i: usize, bare: bool) -> Option<(NaiveTime, usize)> {
+    fn time_at(&self, i: usize, bare: bool) -> Option<Clock> {
         let w0 = self.w(i);
         if w0.is_empty() {
             return None;
         }
-        let named = |s: &str| match s {
-            "noon" | "midday" => Some(hm(12, 0)),
-            "midnight" => Some(hm(23, 59)),
-            "morning" => Some(hm(9, 0)),
-            "afternoon" => Some(hm(14, 0)),
-            "evening" => Some(hm(18, 0)),
-            _ => None,
-        };
-        if w0 == "this" {
-            let t = named(self.w(i + 1)).filter(|_| matches!(self.w(i + 1), "morning" | "afternoon" | "evening"))?;
-            return Some((t, 2));
+        if let Some(time) = named_time(w0) {
+            // "eod report", "midnight snack"
+            let named = !matches!(w0, "eod" | "midnight") || self.phrase_ends(i + 1);
+            return named.then_some(Clock { time, len: 1, guess: false });
         }
-        if let Some(t) = named(w0) {
-            return Some((t, 1));
+        // "end of day", "the end of the day"
+        let end = i + usize::from(w0 == "the");
+        if self.w(end) == "end" && self.w(end + 1) == "of" {
+            let len = end - i + if self.w(end + 2) == "the" { 4 } else { 3 };
+            return (self.w(i + len - 1) == "day" && self.phrase_ends(i + len)).then(|| Clock { time: hm(23, 59), len, guess: false });
+        }
+        // "5 o'clock"
+        if matches!(self.w(i + 1), "o'clock" | "oclock" | "o\u{2019}clock") {
+            return parse_time(w0, "", true).filter(|c| c.len == 1).map(|c| Clock { len: 2, ..c });
         }
         parse_time(w0, self.w(i + 1), bare)
+    }
+
+    /// "4-5pm", "4 to 5pm", "from 3:30 to 5": when it starts and how long it
+    /// takes.
+    fn range_at(&self, i: usize) -> Option<(Clock, u32, usize)> {
+        let k = i + usize::from(matches!(self.w(i), "at" | "from" | "@"));
+        let w = self.w(k);
+        if let Some((a, b)) = has_dash(w) {
+            // "John 3:16-18" needs am/pm or a day beside it to be a time.
+            let sure = k > i || self.after_day == Some(i) || split_meridiem(a).is_some() || split_meridiem(b).is_some()
+                || is_day_word(self.w(k + 1)) || self.w(k + 1) == "on";
+            return parse_range(a, b).filter(|_| sure).map(|(start, len)| (start, len, k + 1 - i));
+        }
+        // Up to "4 pm to 5 pm".
+        let (a, k) = self.with_meridiem(k)?;
+        if !matches!(self.w(k), "to" | "-" | "\u{2013}" | "\u{2014}" | "until" | "till") {
+            return None;
+        }
+        let (b, k) = self.with_meridiem(k + 1)?;
+        // "gym 5pm - 6 sets"
+        if all_digits(&b) && !self.phrase_ends(k) {
+            return None;
+        }
+        parse_range(&a, &b).map(|(start, len)| (start, len, k - i))
+    }
+
+    /// "5" or "5:30" with an "am"/"pm" that follows it, and the next token.
+    fn with_meridiem(&self, i: usize) -> Option<(String, usize)> {
+        let w = self.w(i);
+        if !w.starts_with(|c: char| c.is_ascii_digit()) {
+            return None;
+        }
+        Some(match meridiem(self.w(i + 1)) {
+            Some(pm) => (format!("{w}{}", if pm { "pm" } else { "am" }), i + 2),
+            None => (w.to_string(), i + 1),
+        })
     }
 
     /// "remind 10m", "remind me 1 hour before", "remind at 4pm",
@@ -1143,12 +2112,21 @@ impl Parser<'_> {
         if self.w(j) == "me" {
             j += 1;
         }
+        // "remind me tomorrow to call mom": the "to" goes too.
+        let end = |k: usize| if i == 0 && self.w(k) == "to" && self.toks.len() > k + 1 { k + 1 - i } else { k - i };
         if self.w(j) == "in" {
             if let Some((m, n)) = self.duration_at(j + 1) {
                 if let Some(When::DateTime(d, t)) = self.after_minutes(m) {
-                    return Some((Rem::At(d.and_time(t)), j + 1 + n - i));
+                    return Some((Rem::At(d.and_time(t)), end(j + 1 + n)));
                 }
             }
+        }
+        if self.w(j) == "the" && matches!(self.w(j + 1), "day" | "night") && self.w(j + 2) == "before" {
+            let rem = if self.w(j + 1) == "day" { Rem::DayBefore } else { Rem::NightBefore };
+            return Some((rem, j + 3 - i));
+        }
+        if i == 0 && self.w(j) == "to" && j > i + 1 && self.toks.len() > j + 1 {
+            return Some((Rem::OnDue, j + 1 - i));
         }
         if let Some((m, n)) = self.duration_at(j) {
             let mut k = j + n;
@@ -1164,28 +2142,36 @@ impl Parser<'_> {
             k += 1;
         }
         if let Some((when, n)) = self.date_at(k) {
-            let (date, default_time) = match when {
+            let mut k = k + n;
+            let (date, mut part) = match when {
                 When::Date(d) => (d, None),
-                When::Tonight => (self.today, Some(hm(20, 0))),
-                When::DateTime(d, t) => return Some((Rem::At(d.and_time(t)), k + n - i)),
+                When::Tonight => (self.today, Some(Part::Night)),
+                When::DateTime(d, t) => return Some((Rem::At(d.and_time(t)), end(k))),
                 When::Time(_) => return None,
             };
-            let mut k2 = k + n;
-            let at2 = self.w(k2) == "at";
-            if at2 {
-                k2 += 1;
+            if let Some(p) = Part::from_word(self.w(k)).filter(|_| part.is_none()) {
+                part = Some(p);
+                k += 1;
             }
-            if let Some((t, m)) = self.time_at(k2, at2) {
-                return Some((Rem::Parts(Some(date), Some(t)), k2 + m - i));
+            let at2 = self.w(k) == "at";
+            if let Some(c) = self.time_at(k + usize::from(at2), at2) {
+                let (date, t) = part.filter(|_| c.guess).map_or((date, c.time), |p| p.settle_on(date, c.time, self.typed_at()));
+                return Some((Rem::Parts(Some(date), Some(t)), end(k + usize::from(at2) + c.len)));
             }
-            return Some((Rem::Parts(Some(date), default_time), k + n - i));
+            return Some((Rem::Parts(Some(date), part.map(Part::time)), end(k)));
         }
-        if let Some((t, n)) = self.time_at(k, at) {
-            let k2 = k + n;
-            if let Some((When::Date(d), m)) = self.date_at(k2) {
-                return Some((Rem::Parts(Some(d), Some(t)), k2 + m - i));
+        if let Some(c) = self.time_at(k, at) {
+            let k2 = k + c.len;
+            match self.date_at(k2) {
+                Some((When::Date(d), m)) => return Some((Rem::Parts(Some(d), Some(c.time)), end(k2 + m))),
+                Some((When::Tonight, m)) => {
+                    let night = |c: Clock| Part::Night.settle_on(self.today, c.time, self.typed_at());
+                    let (d, t) = if c.guess { night(c) } else { (self.today, c.time) };
+                    return Some((Rem::Parts(Some(d), Some(t)), end(k2 + m)));
+                }
+                _ => {}
             }
-            return Some((Rem::Parts(None, Some(t)), k2 - i));
+            return Some((Rem::Parts(None, Some(c.time)), end(k2)));
         }
         None
     }
@@ -1208,9 +2194,13 @@ impl Parser<'_> {
         Some((d, j + n - i))
     }
 
-    /// Repetition phrases. Returns the rule, an implied time and tokens used.
-    fn recurrence_at(&self, i: usize) -> Option<(Recurrence, Option<NaiveTime>, usize)> {
+    /// Repetition phrases. Returns the rule, an implied part of the day and
+    /// the tokens used.
+    fn recurrence_at(&self, i: usize) -> Option<(Recurrence, Option<Part>, usize)> {
         let w0 = self.w(i);
+        if is_frequency(w0) && !self.phrase_ends(i + 1) {
+            return None;
+        }
         let simple = |n: u16, u: RecurUnit| Recurrence::simple(n, u);
         let masked = |n: u16, mask: u8| Recurrence { every: n, unit: RecurUnit::Week, weekdays: mask, from_completion: false };
         let (mut rule, time, mut n) = match w0 {
@@ -1242,17 +2232,17 @@ impl Parser<'_> {
         Some((rule, time, n))
     }
 
-    fn every_at(&self, j: usize) -> Option<(Recurrence, Option<NaiveTime>, usize)> {
+    fn every_at(&self, j: usize) -> Option<(Recurrence, Option<Part>, usize)> {
         let simple = |n: u16, u: RecurUnit| Recurrence::simple(n, u);
         let masked = |n: u16, mask: u8| Recurrence { every: n, unit: RecurUnit::Week, weekdays: mask, from_completion: false };
         let w0 = self.w(j);
         Some(match w0 {
             "" => return None,
             "day" => (simple(1, RecurUnit::Day), None, 1),
-            "morning" => (simple(1, RecurUnit::Day), Some(hm(9, 0)), 1),
-            "afternoon" => (simple(1, RecurUnit::Day), Some(hm(14, 0)), 1),
-            "evening" => (simple(1, RecurUnit::Day), Some(hm(18, 0)), 1),
-            "night" => (simple(1, RecurUnit::Day), Some(hm(20, 0)), 1),
+            "morning" => (simple(1, RecurUnit::Day), Part::from_word(w0), 1),
+            "afternoon" => (simple(1, RecurUnit::Day), Part::from_word(w0), 1),
+            "evening" => (simple(1, RecurUnit::Day), Part::from_word(w0), 1),
+            "night" => (simple(1, RecurUnit::Day), Part::from_word(w0), 1),
             "weekday" | "weekdays" | "workday" | "workdays" => (masked(1, WEEKDAYS_MASK), None, 1),
             "weekend" | "weekends" => (masked(1, WEEKEND_MASK), None, 1),
             "week" => {
@@ -1275,7 +2265,8 @@ impl Parser<'_> {
                 }
             },
             _ => {
-                if let Some(nv) = num(w0) {
+                let word = amount(w0).filter(|n| *n >= 2.0 && n.fract() == 0.0).map(|n| n as u32);
+                if let Some(nv) = num(w0).or(word) {
                     if !(1..=999).contains(&nv) {
                         return None;
                     }
@@ -1315,7 +2306,8 @@ impl Parser<'_> {
     fn weekday_list_at(&self, j: usize) -> Option<(u8, usize)> {
         let mut mask = weekday_token_mask(self.w(j))?;
         let mut end = j + 1;
-        loop {
+        // More days than two weeks have aren't a list; stopping keeps long lines cheap.
+        for _ in 0..14 {
             let mut k = end;
             if matches!(self.w(k), "and" | "&" | "+" | "," | "/") {
                 k += 1;
@@ -1331,13 +2323,64 @@ impl Parser<'_> {
         Some((mask, end - j))
     }
 
+    /// "dinner with Sam at 8", "movie fri 9:30": a word naming what happens
+    /// then, but not "party supplies" or "dinner prep".
+    fn hint(&self) -> Option<Part> {
+        (0..self.toks.len()).find_map(|i| {
+            let part = part_hint(self.w(i))?;
+            // "meeting at 9 about the party"
+            let back = |n: usize| i.checked_sub(n).map_or("", |k| self.w(k));
+            let before = if matches!(back(1), "the" | "a" | "my" | "our") { back(2) } else { back(1) };
+            if matches!(before, "about" | "for" | "of" | "before" | "after") {
+                return None;
+            }
+            (self.w(i) == "wake" || self.phrase_ends(i + 1)).then_some(part)
+        })
+    }
+
     fn finish(mut self, input: &str) -> Parsed {
         let (today, now_t) = (self.today, self.now.time());
-        if self.out.due_time.is_none() {
-            if self.tonight {
-                self.out.due_time = Some(hm(20, 0));
-            } else if self.rec_time.is_some() {
-                self.out.due_time = self.rec_time;
+        match (self.out.due_time, self.part.or_else(|| self.hint())) {
+            (None, _) => {
+                self.out.due_time = self.part.map(Part::time);
+                self.ranged = self.part.map(Part::lasts);
+            }
+            (Some(t), Some(part)) if self.guess => {
+                self.guess = false;
+                let (time, late) = part.settle(t);
+                self.out.due_time = Some(time);
+                if let Some(d) = self.out.due {
+                    self.out.due = Some(part.settle_on(d, t, self.typed_at()).0);
+                } else if let Some(rule) = self.out.recurrence.as_mut().filter(|r| late && r.weekdays != 0) {
+                    // "every fri night at 1" is on Saturdays.
+                    rule.weekdays = (rule.weekdays << 1 | rule.weekdays >> 6) & 0x7f;
+                }
+            }
+            (Some(t), None) if self.guess && self.source != Source::Program && self.ranged.is_none() && t == hm(11, 59) => {
+                self.out.due_time = Some(hm(23, 59));
+            }
+            _ => {}
+        }
+        if let (Some(d), Some(t)) = (self.out.due, self.out.due_time) {
+            // Over, unless it is still going on.
+            let over = (self.now - d.and_time(t)).num_minutes() >= i64::from(self.ranged.unwrap_or(0));
+            if self.source != Source::Program && d == today && t < now_t && over {
+                // Typed for later today: "today at 9" at 2 pm is 21:00.
+                let evening = t.overflowing_add_signed(TimeDelta::hours(12)).0;
+                if self.guess && self.ranged.is_none() && t.hour() < 12 && evening > now_t {
+                    self.out.due_time = Some(evening);
+                } else if self.plain_weekday {
+                    // "friday 8am" on a Friday afternoon is next Friday.
+                    self.out.due = Some(add_days(d, 7));
+                }
+            }
+        }
+        if self.out.due.is_none() && self.out.recurrence.is_none() && self.out.due_time.is_some() {
+            self.out.due = self.title_day;
+            // "monday after next at 5": without the day, the time says nothing.
+            if self.vague_day && self.title_day.is_none() {
+                self.out.due_time = None;
+                self.give_back(Detail::Time);
             }
         }
         if self.out.due.is_none() {
@@ -1352,7 +2395,17 @@ impl Parser<'_> {
                         .find(|x| rule.weekdays & wd_bit(x.weekday()) != 0)
                         .unwrap_or(base);
                 }
-                if d == today && self.out.due_time.is_some_and(|t| t <= now_t) {
+                // "gym mon wed weekly"
+                if let (RecurUnit::Week, 0, Some(day)) = (rule.unit, rule.weekdays, self.title_day) {
+                    d = d.max(day);
+                }
+                let over = |d: NaiveDate| d == today && self.out.due_time.is_some_and(|t| t <= now_t);
+                if let Some(day) = self.out.month_day {
+                    d = next_day_of_month(base, day).unwrap_or(base);
+                    if over(d) {
+                        d = next_day_of_month(add_days(d, 1), day).unwrap_or(d);
+                    }
+                } else if over(d) {
                     d = rule.next_after(d);
                 }
                 self.out.due = Some(d);
@@ -1366,6 +2419,7 @@ impl Parser<'_> {
         }
         match self.rem {
             Some(Rem::Offset(m)) => self.out.reminder_offset_min = Some(m),
+            Some(Rem::DayBefore) => self.out.reminder_offset_min = self.out.due.map(|_| 1440),
             Some(Rem::At(dt)) => self.out.reminder = Some(dt),
             Some(Rem::Parts(date, time)) => {
                 let t = time.unwrap_or_else(|| hm(9, 0));
@@ -1373,31 +2427,59 @@ impl Parser<'_> {
                     .or(self.out.due)
                     .unwrap_or_else(|| if t > now_t { today } else { add_days(today, 1) });
                 self.out.reminder = Some(d.and_time(t));
+                self.out.reminder_any_time = time.is_none() && d >= today;
+            }
+            Some(Rem::NightBefore) => {
+                let night = |d: NaiveDate| d.pred_opt().map(|d| d.and_time(Part::Night.time()));
+                self.out.reminder = self.out.due.and_then(night).filter(|at| *at > self.now);
+            }
+            Some(Rem::OnDue) => {
+                let any_time = self.out.due_time.is_none() && self.out.due.is_some_and(|d| d >= today);
+                let at = |d: NaiveDate| d.and_time(self.out.due_time.unwrap_or_else(|| hm(9, 0)));
+                self.out.reminder = self.out.due.map(at).filter(|at| any_time || *at > self.now);
+                self.out.reminder_any_time = any_time;
             }
             None => {}
+        }
+        if self.out.reminder.is_none() && self.out.reminder_offset_min.is_none() {
+            self.give_back(Detail::Reminder);
         }
         self.out.title = self.title(input);
         self.out
     }
 
     fn title(&self, input: &str) -> String {
-        let mut parts: Vec<&str> = Vec::with_capacity(self.toks.len());
+        let mut parts: Vec<(Kind, &str)> = Vec::with_capacity(self.toks.len());
         for t in self.toks.iter().filter(|t| !t.used) {
             match t.kind {
-                Kind::Word => parts.push(t.raw),
+                Kind::Word | Kind::Open => parts.push((t.kind, t.raw)),
                 Kind::Literal => {
                     let s = t.raw.trim();
                     if !s.is_empty() {
-                        parts.push(s);
+                        parts.push((t.kind, s));
                     }
                 }
-                Kind::List => parts.push(t.full),
+                Kind::List => parts.push((t.kind, t.full)),
+                // Everything inside was understood: "(due friday)".
+                Kind::Close if parts.last().is_some_and(|p| p.0 == Kind::Open) => {
+                    parts.pop();
+                }
+                Kind::Close => parts.push((t.kind, t.raw)),
             }
         }
-        let start = parts.iter().position(|p| !is_separator(p)).unwrap_or(parts.len());
-        let end = parts.iter().rposition(|p| !is_separator(p)).map_or(start, |e| e + 1);
-        let mut title = parts[start..end.max(start)].join(" ");
-        let last_is_word = self.toks.iter().rev().find(|t| !t.used).is_some_and(|t| t.kind == Kind::Word);
+        let start = parts.iter().position(|p| !is_separator(p.1)).unwrap_or(parts.len());
+        let end = parts.iter().rposition(|p| !is_separator(p.1)).map_or(start, |e| e + 1);
+        let parts = &parts[start..end];
+        let mut title = String::with_capacity(input.len());
+        let mut prev = Kind::Open;
+        for (kind, text) in parts {
+            if prev != Kind::Open && *kind != Kind::Close {
+                title.push(' ');
+            }
+            title.push_str(text);
+            prev = *kind;
+        }
+        let last_is_word = prev == Kind::Word;
         if last_is_word {
             while title.ends_with([',', ';', ':']) {
                 title.pop();
@@ -1410,6 +2492,33 @@ impl Parser<'_> {
             title.to_string()
         }
     }
+}
+
+impl Parsed {
+    /// Where the words behind `detail` are, in order.
+    pub fn words_for(&self, detail: Detail) -> Vec<Range<usize>> {
+        let mut found: Vec<_> = self.sources.iter().filter(|s| s.0 == detail).map(|s| s.1.clone()).collect();
+        found.sort_by_key(|r| r.start);
+        found
+    }
+}
+
+/// `line` with the words at `ranges` in double quotes, so [`parse`] keeps
+/// them in the title. Ranges are sorted and don't overlap.
+pub fn keep_words(line: &str, ranges: &[Range<usize>]) -> String {
+    let mut out = String::with_capacity(line.len() + 2 * ranges.len());
+    let mut from = 0;
+    for r in ranges {
+        let (Some(before), Some(words)) = (line.get(from..r.start), line.get(r.clone())) else { continue };
+        out.push_str(before);
+        out.push('"');
+        // `@"Two words"` can't nest its quotes.
+        out.extend(words.chars().filter(|c| *c != '"'));
+        out.push('"');
+        from = r.end;
+    }
+    out.push_str(line.get(from..).unwrap_or_default());
+    out
 }
 
 // ===========================================================================
@@ -1528,7 +2637,8 @@ fn resolve_reminder(
     due_time: Option<NaiveTime>,
 ) -> Option<NaiveDateTime> {
     if let Some(r) = p.reminder {
-        return Some(r);
+        // As below: a 9:00 nobody typed must not go off at once.
+        return Some(if p.reminder_any_time { st.settings.upcoming_reminder(r, st.now) } else { r });
     }
     let delta = TimeDelta::try_minutes(i64::from(p.reminder_offset_min?))?;
     match due {
@@ -1695,7 +2805,15 @@ pub fn quick_add_bar(ui: &mut egui::Ui, st: &mut AppState) {
                 }
                 let help = crate::icons::button(ui, crate::icons::Icon::Info, false, "Examples for dates, tags and repeating tasks");
                 egui::Popup::menu(&help).show(syntax_help);
+                let (now, monday) = (st.now, st.settings.week_starts_monday);
+                let mut layouter = |ui: &egui::Ui, text: &dyn egui::TextBuffer, _wrap: f32| {
+                    let text = text.as_str();
+                    let cache = cached_parse(ui.ctx(), cache_id, text, now, monday);
+                    let job = highlighted(ui, text, &cache.parsed, c.accent);
+                    ui.fonts_mut(|f| f.layout_job(job))
+                };
                 let te = egui::TextEdit::singleline(&mut st.quick_add_text)
+                    .layouter(&mut layouter)
                     .id(id)
                     .hint_text(hint)
                     .char_limit(MAX_INPUT_CHARS)
@@ -1736,12 +2854,84 @@ pub fn quick_add_bar(ui: &mut egui::Ui, st: &mut AppState) {
         ctx.data_mut(|d| d.remove::<Arc<PreviewCache>>(cache_id));
     } else {
         let cache = cached_parse(&ctx, cache_id, &st.quick_add_text, st.now, st.settings.week_starts_monday);
-        preview_row(ui, st, &cache.parsed);
+        if let Some(detail) = preview_row(ui, st, &cache.parsed) {
+            st.quick_add_text = keep_words(&st.quick_add_text, &cache.parsed.words_for(detail));
+            // Carry on typing at the end.
+            let mut state = egui::text_edit::TextEditState::load(&ctx, id).unwrap_or_default();
+            let end = egui::text::CCursor::new(st.quick_add_text.chars().count());
+            state.cursor.set_char_range(Some(egui::text::CCursorRange::one(end)));
+            state.store(&ctx, id);
+            resp.request_focus();
+        }
     }
 }
 
-/// Live chips showing what the parser understood.
-fn preview_row(ui: &mut egui::Ui, st: &AppState, p: &Parsed) {
+/// The line as typed, with the words that set a detail in `color`.
+fn highlighted(ui: &egui::Ui, text: &str, parsed: &Parsed, color: egui::Color32) -> egui::text::LayoutJob {
+    let font = egui::TextStyle::Body.resolve(ui.style());
+    let plain = egui::TextFormat::simple(font.clone(), ui.visuals().widgets.inactive.text_color());
+    let found = egui::TextFormat::simple(font, color);
+    let mut job = egui::text::LayoutJob {
+        break_on_newline: false,
+        keep_trailing_whitespace: true,
+        ..Default::default()
+    };
+    let mut ranges: Vec<_> = parsed.sources.iter().map(|s| s.1.clone()).collect();
+    ranges.sort_by_key(|r| (r.start, r.end));
+    let mut from = 0;
+    for r in ranges {
+        let r = r.start.max(from)..r.end;
+        let (Some(before), Some(words)) = (text.get(from..r.start), text.get(r.clone())) else { continue };
+        job.append(before, 0.0, plain.clone());
+        job.append(words, 0.0, found.clone());
+        from = r.end;
+    }
+    job.append(text.get(from..).unwrap_or_default(), 0.0, plain);
+    job
+}
+
+/// A chip for one recognised detail. When it came from typed words, a click
+/// puts them back in the title; returns whether that was asked for.
+fn chip(ui: &mut egui::Ui, p: &Parsed, detail: Detail, text: &str, color: egui::Color32, tip: impl Into<egui::WidgetText>) -> bool {
+    chip_filled(ui, p, detail, text, (color, color.gamma_multiply(0.15)), tip)
+}
+
+/// [`chip`] with its own text and background colours.
+fn chip_filled(
+    ui: &mut egui::Ui,
+    p: &Parsed,
+    detail: Detail,
+    text: &str,
+    (color, fill): (egui::Color32, egui::Color32),
+    tip: impl Into<egui::WidgetText>,
+) -> bool {
+    if !p.sources.iter().any(|s| s.0 == detail) {
+        widgets::pill_filled(ui, text, color, fill).on_hover_text(tip);
+        return false;
+    }
+    let tip = tip.into();
+    let shown = widgets::pill_with_room(ui, text, color, fill, 11);
+    let cross = egui::pos2(shown.rect.right() - 10.0, shown.rect.center().y);
+    crate::icons::paint_sized(ui.painter(), cross, crate::icons::Icon::Close, color, 10.0);
+    let response = ui.interact(shown.rect, shown.id.with("undo"), egui::Sense::click());
+    response.widget_info(|| {
+        egui::WidgetInfo::labeled(egui::WidgetType::Button, true, format!("{text}: keep in the title"))
+    });
+    if response.hovered() || response.has_focus() {
+        let stroke = egui::Stroke::new(1.0, color);
+        ui.painter().rect_stroke(shown.rect, 8.0, stroke, egui::StrokeKind::Inside);
+    }
+    let response = response.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_ui(|ui| {
+        ui.label(tip);
+        ui.weak("Click to keep these words in the title instead");
+    });
+    response.clicked()
+}
+
+/// Live chips showing what the parser understood. Returns the detail whose
+/// words should go back to the title, when its chip was clicked.
+fn preview_row(ui: &mut egui::Ui, st: &AppState, p: &Parsed) -> Option<Detail> {
+    let mut undo = None;
     let pal = theme::palette(ui, &st.settings);
     let today = st.today;
     ui.add_space(2.0);
@@ -1755,12 +2945,17 @@ fn preview_row(ui: &mut egui::Ui, st: &AppState, p: &Parsed) {
         match p.list.as_deref() {
             Some(name) => match match_place(&st.store, name).and_then(|to| st.store.list(to.list).map(|l| (to, l))) {
                 Some((to, l)) => {
-                    widgets::pill(ui, &format!("@{}", st.store.place_name(to)), theme::rgb(l.color)).on_hover_text("List");
+                    let label = format!("@{}", st.store.place_name(to));
+                    if chip(ui, p, Detail::List, &label, theme::rgb(l.color), "List") {
+                        undo = Some(Detail::List);
+                    }
                 }
                 None => {
                     let fallback = st.store.place_name(quick_add_place(st));
-                    widgets::pill(ui, &format!("@{name} not found"), pal.warn)
-                        .on_hover_text(format!("No list matches; the task will go to {fallback}"));
+                    let tip = format!("No list matches; the task will go to {fallback}");
+                    if chip(ui, p, Detail::List, &format!("@{name} not found"), pal.warn, tip) {
+                        undo = Some(Detail::List);
+                    }
                 }
             },
             None => {
@@ -1770,11 +2965,7 @@ fn preview_row(ui: &mut egui::Ui, st: &AppState, p: &Parsed) {
 
         let due = p.due.or(auto_due_today(st, p).then_some(today));
         if let Some(d) = due {
-            let mut s = format!("\u{1f4c5} {}", widgets::friendly_date(d, today));
-            if let Some(t) = p.due_time {
-                s.push(' ');
-                s.push_str(&widgets::friendly_time(t));
-            }
+            let s = format!("\u{1f4c5} {}", widgets::friendly_date(d, today));
             let days = (d - today).num_days();
             let color = if days < 0 {
                 pal.danger
@@ -1785,64 +2976,84 @@ fn preview_row(ui: &mut egui::Ui, st: &AppState, p: &Parsed) {
             } else {
                 pal.accent
             };
-            widgets::pill(ui, &s, color).on_hover_text(format!("Due {}", d.format("%A, %B %-d, %Y")));
+            if chip(ui, p, Detail::Due, &s, color, format!("Due {}", d.format("%A, %B %-d, %Y"))) {
+                undo = Some(Detail::Due);
+            }
+            if let Some(t) = p.due_time {
+                if chip(ui, p, Detail::Time, &widgets::friendly_time(t), color, "Due time") {
+                    undo = Some(Detail::Time);
+                }
+            }
         }
         if let Some(s) = p.start {
-            widgets::pill(ui, &format!("\u{23f3} Starts {}", widgets::friendly_date(s, today)), pal.muted)
-                .on_hover_text("Hidden from Today / Upcoming until this date");
+            let label = format!("\u{23f3} Starts {}", widgets::friendly_date(s, today));
+            if chip(ui, p, Detail::Start, &label, pal.muted, "Hidden from Today / Upcoming until this date") {
+                undo = Some(Detail::Start);
+            }
         }
         if let Some(pr) = p.priority.filter(|pr| *pr != Priority::None) {
-            widgets::pill(ui, &format!("\u{2691} {}", pr.label()), widgets::priority_color(pr, &pal)).on_hover_text("Priority");
+            if chip(ui, p, Detail::Priority, &format!("\u{2691} {}", pr.label()), widgets::priority_color(pr, &pal), "Priority") {
+                undo = Some(Detail::Priority);
+            }
         }
-        if p.important || matches!(st.selection, Selection::Smart(Smart::Important)) {
-            widgets::pill(ui, "\u{2605} Important", pal.warn);
+        let important = p.important || matches!(st.selection, Selection::Smart(Smart::Important));
+        if important && chip(ui, p, Detail::Important, "\u{2605} Important", pal.warn, "Important") {
+            undo = Some(Detail::Important);
         }
         let bg = theme::current(ui).base;
-        let tag_pill = |ui: &mut egui::Ui, tag: &str| {
-            let (text, fill) = crate::views::tags::colors(&st.store, tag, bg);
-            widgets::pill_filled(ui, &format!("#{tag}"), text, fill)
-        };
-        for tag in &p.tags {
-            tag_pill(ui, tag);
+        for (i, tag) in p.tags.iter().enumerate() {
+            let colors = crate::views::tags::colors(&st.store, tag, bg);
+            if chip_filled(ui, p, Detail::Tag(i), &format!("#{tag}"), colors, "Tag") {
+                undo = Some(Detail::Tag(i));
+            }
         }
         if let Selection::Tag(tag) = &st.selection {
             if !p.tags.iter().any(|x| tag_eq(x, tag)) {
-                tag_pill(ui, tag).on_hover_text("Added from the current tag view");
+                let (text, fill) = crate::views::tags::colors(&st.store, tag, bg);
+                widgets::pill_filled(ui, &format!("#{tag}"), text, fill).on_hover_text("Added from the current tag view");
             }
         }
         if let Some(r) = p.recurrence {
-            widgets::pill(ui, &format!("\u{1f501} {}", r.describe()), pal.accent).on_hover_text("Repeats");
+            if chip(ui, p, Detail::Repeat, &format!("\u{1f501} {}", r.describe()), pal.accent, "Repeats") {
+                undo = Some(Detail::Repeat);
+            }
         }
         let reminder = resolve_reminder(st, p, due, due.and(p.due_time));
         if let Some(r) = reminder {
             let at_due = due.map(|d| d.and_time(p.due_time.unwrap_or_else(|| hm(9, 0))));
             let label = match (p.reminder, p.reminder_offset_min) {
-                (None, Some(m)) if p.due.is_some() && at_due != Some(r) => format!("\u{23f0} {} before", format_minutes(m)),
+                (None, Some(m)) if p.due_time.is_some() && at_due != Some(r) => format!("\u{23f0} {} before", format_minutes(m)),
                 _ => format!("\u{23f0} {} {}", widgets::friendly_date(r.date(), today), widgets::friendly_time(r.time())),
             };
-            widgets::pill(ui, &label, pal.warn)
-                .on_hover_text(format!("Reminder at {} {}", r.date().format("%a %b %-d"), widgets::friendly_time(r.time())));
+            let tip = format!("Reminder at {} {}", r.date().format("%a %b %-d"), widgets::friendly_time(r.time()));
+            if chip(ui, p, Detail::Reminder, &label, pal.warn, tip) {
+                undo = Some(Detail::Reminder);
+            }
         }
         if let Some(m) = p.estimate_min {
-            widgets::pill(ui, &format!("\u{23f1} ~{}", format_minutes(m)), pal.muted).on_hover_text("Estimated effort");
+            if chip(ui, p, Detail::Estimate, &format!("\u{23f1} ~{}", format_minutes(m)), pal.muted, "Estimated effort") {
+                undo = Some(Detail::Estimate);
+            }
         }
     });
+    undo
 }
 
 const HELP_ROWS: &[(&str, &str)] = &[
     ("tomorrow  fri  next mon  dec 5  12/24  in 3 days", "Due date"),
-    ("next week  weekend  the 15th  end of month", "Due date"),
-    ("5pm  17:30  at 9  noon  tonight  morning", "Time"),
-    ("!1 !2 !3   p1   !high   !!!", "Priority"),
+    ("next week  weekend  the 15th  end of week  a week from fri", "Due date"),
+    ("5pm  17:30  fri 5  noon  tonight at 8  fri night  eod", "Time"),
+    ("4-5pm   from 3:30 to 5   for 30 min", "Time and length"),
+    ("!1 !2 !3   p1   !high   !!!   high priority", "Priority"),
     ("*  or  !important", "Important"),
     ("#english", "Tag"),
     ("@school   @\"Computer Science\"", "List"),
     ("@school/tests", "Folder in a list"),
-    ("every day  every mon, wed  weekdays  every 2 weeks", "Repeat"),
+    ("every day  every mon, wed  weekdays  every 15th", "Repeat"),
     ("remind 30m   remind at 4pm   remind tomorrow 9am", "Reminder"),
     ("start mon   defer next week", "Start (hidden until)"),
     ("~45m   ~1.5h", "Estimate"),
-    ("\"next week\"", "Kept literally"),
+    ("\"next week\"", "Kept in the title"),
 ];
 
 fn syntax_help(ui: &mut egui::Ui) {
@@ -1857,13 +3068,17 @@ fn syntax_help(ui: &mut egui::Ui) {
         }
     });
     ui.add_space(6.0);
-    ui.weak("Recognised words are removed from the title. Enter adds the task and keeps the cursor here; Esc clears.");
+    ui.weak("Recognised words are coloured and leave the title. Click a detail below the box to put its words back.");
+    ui.weak("Enter adds the task and keeps the cursor here; Esc clears.");
     ui.weak("Example: Essay draft fri 5pm !high #english every week remind 1h");
 }
 
 // ===========================================================================
 // Tests
 // ===========================================================================
+
+#[cfg(test)]
+mod phrases;
 
 #[cfg(test)]
 mod tests {
@@ -2406,9 +3621,9 @@ mod tests {
 
     #[test]
     fn first_date_wins_rest_stays() {
-        let r = p("Move meeting from mon to tue");
+        let r = p("Call mon, then tue");
         assert_eq!(r.due, Some(d(2026, 11, 23)));
-        assert_eq!(r.title, "Move meeting from to tue");
+        assert_eq!(r.title, "Call then tue");
     }
 
     #[test]
@@ -2486,7 +3701,7 @@ mod tests {
         let r = p("Laundry sun 5pm #home");
         assert_eq!((r.title.as_str(), r.due, r.due_time), ("Laundry", Some(d(2026, 11, 22)), Some(t(17, 0))));
         let r = p("Game sat night");
-        assert_eq!((r.title.as_str(), r.due), ("Game night", Some(d(2026, 11, 21))));
+        assert_eq!((r.title.as_str(), r.due, r.due_time), ("Game", Some(d(2026, 11, 21)), Some(t(20, 0))));
         assert_eq!(due("x sunday cream"), Some(d(2026, 11, 22)), "full names are unambiguous");
         assert_eq!(p("Gym every sat").recurrence.map(|r| r.weekdays), Some(0b10_0000));
     }
@@ -2657,6 +3872,12 @@ mod tests {
         for line in ["x today remind 30m", "x tomorrow remind 1d"] {
             let id = apply(&mut st, p(line));
             assert_eq!(st.store.task(id).unwrap().reminder, Some(d(2026, 11, 20).and_time(t_(11, 0))), "{line}");
+        }
+        // The same when only the reminder's day was typed.
+        for line in ["x remind today", "remind me to x today", "remind me today to x"] {
+            let id = apply(&mut st, p(line));
+            let task = st.store.task(id).unwrap();
+            assert_eq!((task.title.as_str(), task.reminder), ("x", Some(d(2026, 11, 20).and_time(t_(11, 0)))), "{line}");
         }
         // Offset without any due date: from now.
         let id = apply(&mut st, p("x remind 10m"));
