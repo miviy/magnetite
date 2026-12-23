@@ -83,8 +83,10 @@ pub fn open_tab(st: &mut AppState, tab: SettingsTab) {
     st.show_settings = true;
 }
 
-/// Choices offered for the default reminder (minutes before a timed due date).
-const REMINDER_CHOICES: [u32; 5] = [5, 10, 15, 30, 60];
+/// How early an automatic reminder can come: minutes before a due time, and
+/// days before a due date.
+const REMINDER_CHOICES: [u32; 11] = [0, 5, 10, 15, 30, 60, 120, 180, 1440, 2 * 1440, 7 * 1440];
+const DAY_REMINDER_CHOICES: [u32; 5] = [0, 1, 2, 3, 7];
 /// Windows narrower than this list the pages in a menu above the page.
 /// Wide enough that, beside the page list, controls keep their full width.
 const SIDE_NAV_MIN_W: f32 = 640.0;
@@ -546,15 +548,6 @@ fn parse_days(s: &str) -> Option<f64> {
     digits.parse::<u32>().ok().map(f64::from)
 }
 
-fn reminder_label(m: Option<u32>) -> String {
-    match m {
-        None => "None".to_string(),
-        Some(60) => "1 hour before".to_string(),
-        Some(m) if m >= 60 && m.is_multiple_of(60) => format!("{} hours before", m / 60),
-        Some(m) => format!("{m} minutes before"),
-    }
-}
-
 /// Settings > Data & storage: autosave, the Magnetite folder and what is
 /// saved where in it, exports and the archive.
 fn data_section(ui: &mut egui::Ui, st: &AppState, s: &mut Settings, d: &Settings, pending: &mut Pending) {
@@ -949,10 +942,13 @@ mod tests {
         assert_eq!(parse_days("Never"), Some(0.0));
         assert_eq!(parse_days("abc"), None);
         assert_eq!(parse_days("-3"), None);
-        assert_eq!(reminder_label(None), "None");
-        assert_eq!(reminder_label(Some(15)), "15 minutes before");
-        assert_eq!(reminder_label(Some(60)), "1 hour before");
-        assert_eq!(reminder_label(Some(120)), "2 hours before");
+        use crate::reminders::{day_lead_label, lead_label};
+        assert_eq!(lead_label(None), "None");
+        assert_eq!(lead_label(Some(0)), "When it's due");
+        assert_eq!(lead_label(Some(15)), "15 minutes before");
+        assert_eq!(lead_label(Some(120)), "2 hours before");
+        assert_eq!(day_lead_label(Some(0)), "On the day");
+        assert_eq!(day_lead_label(Some(7)), "7 days before");
         assert_eq!(lowercase_first("Every week"), "every week");
         assert_eq!(lowercase_first(""), "");
         assert_eq!(one_line("  a\nb  "), "a b");

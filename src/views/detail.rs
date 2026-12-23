@@ -16,7 +16,7 @@ use eframe::egui::text::{LayoutJob, TextFormat};
 use eframe::egui::{self, vec2, Align2, Color32, FontId, Key, Margin, RichText, Sense, Stroke};
 
 use crate::icons::{self, Icon};
-use crate::model::{clean_tag, contains_ci, tag_eq, Id, Priority, RecurUnit, Recurrence, Status, Subtask, Task, TaskStore};
+use crate::model::{clean_tag, contains_ci, tag_eq, Id, Priority, RecurUnit, Recurrence, ReminderChoice, Status, Subtask, Task, TaskStore};
 use crate::state::AppState;
 use crate::theme::{self, Palette};
 use crate::views::calendar::editor::time_select;
@@ -116,6 +116,9 @@ struct Env {
     auto_urgent_days: u32,
     /// The focus timer is on (Settings > Focus timer).
     focus_timer: bool,
+    /// What the automatic reminder of a task with a due time, and of one
+    /// with only a date, is called.
+    automatic_reminders: [Option<String>; 2],
 }
 
 // ---------------------------------------------------------------------------
@@ -143,6 +146,7 @@ pub fn show(ui: &mut egui::Ui, st: &mut AppState) {
         week_starts_monday: st.settings.week_starts_monday,
         auto_urgent_days: st.settings.auto_urgent_days,
         focus_timer: st.settings.focus_timer,
+        automatic_reminders: crate::reminders::automatic_labels(&st.settings),
     };
 
     if ds.history.open {
@@ -196,6 +200,12 @@ fn forget_editor_state(ctx: &egui::Context, subtasks: usize) {
 fn normalize_edits(t: &mut Task, orig: &Task) {
     if t.due.is_none() {
         t.due_time = None;
+    }
+    if let (Some(rem), Some(old), Some(new)) = (t.reminder.filter(|r| Some(*r) == orig.reminder), orig.due_time, t.due_time) {
+        // Another due time takes the task's reminder along, as the calendar does.
+        if t.due == orig.due && old != new {
+            t.reminder = rem.checked_add_signed(new - old).or(Some(rem));
+        }
     }
     if t.reminder != orig.reminder {
         t.snoozed_until = None;
@@ -299,7 +309,11 @@ fn old_value(st: &AppState, v: &Task, field: crate::history::tasks::Field, env: 
             (d, _) => date(d),
         },
         Field::Start => date(v.start),
-        Field::Reminder => v.reminder.map_or_else(none, |r| format!("{} {}", day(r.date()), widgets::friendly_time(r.time()))),
+        Field::Reminder => match v.reminder_choice() {
+            ReminderChoice::Automatic => "Automatic".to_string(),
+            ReminderChoice::Never => none(),
+            ReminderChoice::At(r) => format!("{} {}", day(r.date()), widgets::friendly_time(r.time())),
+        },
         Field::Repeat => v.recurrence.map_or_else(|| "Never".to_string(), |r| r.describe()),
         Field::Priority => v.priority.label().to_string(),
         Field::Important => if v.important { "Yes" } else { "No" }.to_string(),
@@ -583,20 +597,33 @@ fn reminder_editor(ui: &mut egui::Ui, st: &AppState, t: &mut Task, env: &Env) {
         let mut date = t.reminder.map(|r| r.date());
         if widgets::date_picker_button(ui, "reminder", &mut date, env.today, env.week_starts_monday) {
             let time = t.reminder.map(|r| r.time()).or(t.due_time).unwrap_or_else(nine_am);
-            t.reminder = date.map(|d| match d.and_time(time) {
+            t.set_reminder(date.map_or(ReminderChoice::Never, |d| {
+                let at = d.and_time(time);
                 // Only the day was picked, so the reminder must not go off at once.
-                at if d == env.today => st.settings.upcoming_reminder(at, env.now),
-                at => at,
-            });
+                ReminderChoice::At(if d == env.today { st.settings.upcoming_reminder(at, env.now) } else { at })
+            }));
         }
         if let Some(rem) = t.reminder {
             let mut time = rem.time();
             if time_select(ui, "tempo.detail.reminder_time", &mut time, None) {
-                t.reminder = Some(rem.date().and_time(time));
+                t.set_reminder(ReminderChoice::At(rem.date().and_time(time)));
             }
         }
         let quick = icons::menu_button(ui, "Quick", "Quick reminder presets");
+        let choice = t.reminder_choice();
+        let automatic = env.automatic_reminders[usize::from(t.due_time.is_none())].as_deref().filter(|_| t.due.is_some());
         egui::Popup::menu(&quick).show(|ui| {
+            if let Some(label) = automatic {
+                let on = choice == ReminderChoice::Automatic;
+                let r = ui.add(egui::Button::selectable(on, format!("Automatic: {label}")));
+                if r.on_hover_text("Follows the due date. Change it for all tasks in Settings > Notifications.").clicked() {
+                    if !on {
+                        t.set_reminder(ReminderChoice::Automatic);
+                    }
+                    ui.close();
+                }
+                ui.separator();
+            }
             for p in ReminderPreset::ALL {
                 let value = reminder_preset(p, t.due, t.due_time, env.now);
                 let usable = value.filter(|v| *v > env.now);
@@ -611,23 +638,28 @@ fn reminder_editor(ui: &mut egui::Ui, st: &AppState, t: &mut Task, env: &Env) {
                     )),
                 };
                 if r.clicked() {
-                    t.reminder = usable;
+                    if let Some(at) = usable {
+                        t.set_reminder(ReminderChoice::At(at));
+                    }
                     ui.close();
                 }
             }
             ui.separator();
-            if ui.add_enabled(t.reminder.is_some(), egui::Button::new("Clear")).clicked() {
-                t.reminder = None;
+            if ui.add_enabled(t.reminder.is_some() || automatic.is_some() && !t.no_reminder, egui::Button::new("No reminder")).clicked() {
+                t.set_reminder(ReminderChoice::Never);
                 ui.close();
             }
         });
-        if let Some(rem) = t.reminder {
-            if t.reminder_fired {
-                ui.label(RichText::new("Fired").small().color(env.pal.muted))
-                    .on_hover_text("This reminder was already shown. Change it to be reminded again.");
-            } else if rem <= env.now {
-                ui.label(RichText::new("In the past").small().color(env.pal.warn));
+        let note = |ui: &mut egui::Ui, text: &str, tip: &str| {
+            ui.label(RichText::new(text).small().color(env.pal.muted)).on_hover_text(tip);
+        };
+        match (t.reminder, t.reminder_choice()) {
+            (Some(rem), _) if rem <= env.now => note(ui, "Passed", "Change it to be reminded again."),
+            (Some(_), ReminderChoice::Automatic) => {
+                note(ui, "Automatic", "Follows the due date, as chosen in Settings > Notifications. Change it here for this task alone.");
             }
+            (None, ReminderChoice::Never) if t.due.is_some() => note(ui, "Off", "This task doesn't remind you."),
+            _ => {}
         }
     });
 }
@@ -1727,6 +1759,14 @@ mod tests {
         t.reminder = Some(at(d(2026, 11, 21), 9, 0));
         normalize_edits(&mut t, &orig);
         assert!(!t.reminder_fired, "a changed reminder fires again");
+
+        // Another due time takes the reminder along.
+        orig.due = Some(d(2026, 11, 20));
+        orig.due_time = NaiveTime::from_hms_opt(10, 0, 0);
+        let mut t = Task { due_time: NaiveTime::from_hms_opt(12, 30, 0), ..orig.clone() };
+        normalize_edits(&mut t, &orig);
+        assert_eq!(t.reminder, Some(at(d(2026, 11, 20), 11, 30)));
+        assert!(!t.reminder_fired);
     }
 
     #[test]

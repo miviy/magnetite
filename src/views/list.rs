@@ -21,7 +21,7 @@
 
 use std::time::Duration;
 
-use chrono::{Datelike, NaiveDate};
+use chrono::{Datelike, NaiveDate, NaiveDateTime};
 use eframe::egui::text::{LayoutJob, TextFormat, TextWrapping};
 use eframe::egui::{
     self, pos2, vec2, Align2, Color32, CursorIcon, FontId, Key, LayerId, Order,
@@ -1292,7 +1292,7 @@ fn has_meta(t: &Task, d: TaskDetails, show_list: bool, show_tags: bool, due_in_h
     (d.list && show_list)
         || (d.due && t.due.is_some() && (!due_in_header || t.due_time.is_some()))
         || (d.repeat && t.recurrence.is_some())
-        || (d.reminder && t.reminder.is_some())
+        || (d.reminder && own_reminder(t).is_some())
         || (d.subtasks && !t.subtasks.is_empty())
         || (d.notes && (!t.notes.trim().is_empty() || t.note.is_some()))
         || (d.estimate && t.estimate_min.is_some_and(|m| m > 0))
@@ -1318,6 +1318,12 @@ enum MetaItem {
     List(Color32, String),
     /// A tag: its label's fill, text colour and text.
     Tag(Color32, Color32, String),
+}
+
+/// The reminder a row or card shows: the task's own. The automatic one goes
+/// without saying, as nearly every task with a due date has it.
+pub(super) fn own_reminder(t: &Task) -> Option<NaiveDateTime> {
+    t.reminder.filter(|_| t.auto_reminder.is_none())
 }
 
 /// The small second line: due, repeat, reminder, subtasks, notes, link,
@@ -1382,7 +1388,7 @@ fn paint_meta(painter: &egui::Painter, st: &AppState, t: &Task, pal: &Palette, m
     if d.repeat && t.recurrence.is_some() && !put(MetaItem::Icon(Icon::Repeat, None, pal.muted)) {
         return;
     }
-    if let Some(rem) = t.reminder.filter(|_| d.reminder) {
+    if let Some(rem) = own_reminder(t).filter(|_| d.reminder) {
         let mut s = String::new();
         // The date is left out only where the row or its day header already says it.
         let due_date_shown = d.due || m.group_day.is_some();

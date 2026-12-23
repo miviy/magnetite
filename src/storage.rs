@@ -1216,6 +1216,12 @@ pub fn sanitize_settings(mut s: Settings) -> Settings {
     if !crate::model::TOOLTIP_DELAY_MS.contains(&s.tooltip_delay_ms) {
         s.tooltip_delay_ms = d.tooltip_delay_ms;
     }
+    if let Some(min) = s.legacy_reminder_min.take() {
+        s.task_reminder_min = Some(min);
+    }
+    s.task_reminder_min = s.task_reminder_min.map(|m| m.min(crate::model::MAX_REMINDER_DAYS * 24 * 60));
+    s.day_reminder_days = s.day_reminder_days.map(|n| n.min(crate::model::MAX_REMINDER_DAYS));
+    s.day_reminder_hour = s.day_reminder_hour.min(23);
     s.reminder_snooze_min = s.reminder_snooze_min.clamp(1, crate::model::MAX_REMINDER_SNOOZE_MIN);
     s.pomodoro_work_min = s.pomodoro_work_min.clamp(1, 180);
     s.pomodoro_short_break_min = s.pomodoro_short_break_min.clamp(1, 60);
@@ -1930,6 +1936,17 @@ mod tests {
         let s = sanitize_settings(s);
         assert_eq!(s.zoom, 1.0);
         assert_eq!(s.editor_font_size, Settings::default().editor_font_size);
+    }
+
+    #[test]
+    fn an_older_default_reminder_becomes_the_automatic_one() {
+        let read = |json: &str| sanitize_settings(serde_json::from_str(json).unwrap());
+        assert_eq!(read(r#"{"default_reminder_min": 30}"#).task_reminder_min, Some(30));
+        // "None" was the default then, not a choice.
+        assert_eq!(read(r#"{"default_reminder_min": null}"#).task_reminder_min, Some(10));
+        let off = read(r#"{"task_reminder_min": null, "day_reminder_days": 9999, "day_reminder_hour": 77}"#);
+        assert_eq!((off.task_reminder_min, off.day_reminder_days, off.day_reminder_hour), (None, Some(28), 23));
+        assert!(!serde_json::to_string(&off).unwrap().contains("default_reminder_min"));
     }
 
     #[test]

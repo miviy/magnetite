@@ -1190,7 +1190,7 @@ fn card_sig(v: &View, t: &Task, w: f32) -> u64 {
     t.due_time.hash(&mut h);
     v.today.hash(&mut h);
     t.recurrence.is_some().hash(&mut h);
-    t.reminder.is_some().hash(&mut h);
+    super::list::own_reminder(t).is_some().hash(&mut h);
     t.subtask_progress().hash(&mut h);
     (!t.notes.trim().is_empty() || t.note.is_some()).hash(&mut h);
     t.estimate_min.hash(&mut h);
@@ -1243,7 +1243,7 @@ fn layout_meta(painter: &Painter, v: &View, t: &Task, max_w: f32, out: &mut Vec<
     if d.repeat && t.recurrence.is_some() {
         push(String::new(), pal.muted, Lead::Icon(Icon::Repeat, pal.muted), Tip::Recurrence);
     }
-    if d.reminder && t.reminder.is_some() {
+    if d.reminder && super::list::own_reminder(t).is_some() {
         push(String::new(), pal.muted, Lead::Icon(Icon::Bell, pal.muted), Tip::Reminder);
     }
     let (done, total) = t.subtask_progress();

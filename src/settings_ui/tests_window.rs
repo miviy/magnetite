@@ -338,7 +338,7 @@ fn settings_tabs_are_reachable_and_browsing_keeps_preferences_clean() {
             (SettingsTab::Calendar, "Hour height"),
             (SettingsTab::Notes, "Formatting toolbar"),
             (SettingsTab::Focus, "Focus session"),
-            (SettingsTab::Notifications, "Default reminder"),
+            (SettingsTab::Notifications, "Tasks with a due time"),
             (SettingsTab::Shortcuts, "Search and commands"),
             (SettingsTab::Mcp, "Add or remove an assistant"),
             (SettingsTab::Updates, concat!("Magnetite ", env!("CARGO_PKG_VERSION"))),
@@ -716,7 +716,7 @@ fn searching_opens_the_page_and_marks_the_setting() {
     window.type_text("nothing like this");
     assert!(window.labels.iter().any(|(l, _)| l.starts_with("Nothing matches")));
     window.key(egui::Key::Escape, Modifiers::NONE);
-    assert!(window.visible("Default reminder"), "Esc clears the search");
+    assert!(window.visible("Tasks with a due time"), "Esc clears the search");
     assert!(window.st.show_settings, "and keeps Settings open");
     assert!(!window.st.settings_dirty);
     // Closing forgets the search and the window's other temporary state.
@@ -891,7 +891,7 @@ fn a_page_asked_for_while_searching_shows_that_page() {
     let mut window = Window::new("asked-page", egui::vec2(1180.0, 760.0));
     window.click_label("Search settings");
     window.type_text("reminder");
-    assert!(window.visible("Default reminder"));
+    assert!(window.visible("Tasks with a due time"));
     // Help > Customize shortcuts, say, while the search is open.
     open_tab(&mut window.st, SettingsTab::Shortcuts);
     window.settle();

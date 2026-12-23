@@ -13,6 +13,16 @@ pub type Id = u64;
 // Enums
 // ---------------------------------------------------------------------------
 
+/// How a task's reminder is chosen.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ReminderChoice {
+    /// As Settings > Notifications says, following the due date.
+    Automatic,
+    Never,
+    /// Its own moment.
+    At(NaiveDateTime),
+}
+
 /// Kanban column / workflow state.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
 pub enum Status {
@@ -231,6 +241,14 @@ pub struct Task {
     /// Set once the reminder notification was shown.
     #[serde(default)]
     pub reminder_fired: bool,
+    /// Set when `reminder` is the automatic one (Settings > Notifications):
+    /// the moment the settings asked for when it was worked out. While they
+    /// still ask for the same moment, the reminder is left alone.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auto_reminder: Option<NaiveDateTime>,
+    /// This task asked for no reminder, not even the automatic one.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub no_reminder: bool,
     #[serde(default)]
     pub recurrence: Option<Recurrence>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -281,6 +299,8 @@ impl Task {
             reminder: None,
             snoozed_until: None,
             reminder_fired: false,
+            auto_reminder: None,
+            no_reminder: false,
             recurrence: None,
             tags: Vec::new(),
             subtasks: Vec::new(),
@@ -299,6 +319,28 @@ impl Task {
     #[inline]
     pub fn is_done(&self) -> bool {
         self.status == Status::Done
+    }
+
+    /// Where the task's reminder comes from.
+    pub fn reminder_choice(&self) -> ReminderChoice {
+        match self.reminder {
+            Some(at) if self.auto_reminder.is_none() => ReminderChoice::At(at),
+            _ if self.no_reminder => ReminderChoice::Never,
+            _ => ReminderChoice::Automatic,
+        }
+    }
+
+    /// Choose the task's reminder and arm it. `reminders::tick` works out
+    /// when an automatic one is.
+    pub fn set_reminder(&mut self, choice: ReminderChoice) {
+        self.reminder = match choice {
+            ReminderChoice::At(at) => Some(at),
+            _ => None,
+        };
+        self.no_reminder = choice == ReminderChoice::Never;
+        self.auto_reminder = None;
+        self.snoozed_until = None;
+        self.reminder_fired = false;
     }
 
     /// Due moment, using end of day when no time was given.
@@ -970,8 +1012,10 @@ pub struct Settings {
     /// and dropped from memory. 0 = never.
     pub auto_archive_days: u32,
     pub notifications: bool,
-    /// Default reminder offset in minutes before a timed due date (quick add).
-    pub default_reminder_min: Option<u32>,
+    /// The quick add reminder of settings saved before every task with a due
+    /// date had one (`task_reminder_min`). Read once, never written.
+    #[serde(rename = "default_reminder_min", skip_serializing)]
+    pub legacy_reminder_min: Option<u32>,
     /// Length of the first snooze option on a reminder alert.
     pub reminder_snooze_min: u32,
     pub pomodoro_auto_start_breaks: bool,
@@ -1161,9 +1205,32 @@ pub struct Settings {
     pub due_after_min: u32,
     /// Minutes after midnight, for [`DueStart::SetTime`].
     pub due_at_min: u32,
+
+    // Automatic task reminders (see `reminders`).
+    /// Minutes before its due time that a task reminds; `None` is never.
+    pub task_reminder_min: Option<u32>,
+    /// Days before its due date that a task with no time reminds.
+    pub day_reminder_days: Option<u32>,
+    /// The hour of day it does.
+    pub day_reminder_hour: u8,
 }
 
+/// Longest lead of an automatic reminder, in days.
+pub const MAX_REMINDER_DAYS: u32 = 28;
+
 impl Settings {
+    /// When a task due then reminds on its own: the early moment, and the
+    /// one it falls back to when that has passed (the due time, or the
+    /// reminder hour of the due day). `None` when Settings asks for none.
+    pub fn automatic_reminder(&self, due: Option<NaiveDate>, time: Option<NaiveTime>) -> Option<(NaiveDateTime, NaiveDateTime)> {
+        let day = due?;
+        let (at, lead) = match time {
+            Some(time) => (day.and_time(time), Duration::minutes(self.task_reminder_min?.into())),
+            None => (day.and_hms_opt(self.day_reminder_hour.min(23).into(), 0, 0)?, Duration::days(self.day_reminder_days?.into())),
+        };
+        Some((at.checked_sub_signed(lead).unwrap_or(at), at))
+    }
+
     /// The kind new notes are written in. An unknown saved value means Markdown.
     pub fn note_kind(&self) -> crate::notes::format::Kind {
         crate::notes::format::Kind::from_id(&self.note_format)
@@ -1280,7 +1347,7 @@ impl Default for Settings {
             auto_urgent_days: 2,
             auto_archive_days: 30,
             notifications: true,
-            default_reminder_min: None,
+            legacy_reminder_min: None,
             reminder_snooze_min: 10,
             pomodoro_auto_start_breaks: true,
             pomodoro_auto_start_focus: false,
@@ -1366,6 +1433,9 @@ impl Default for Settings {
             due_start: DueStart::FromNow.id().to_owned(),
             due_after_min: 60,
             due_at_min: 17 * 60,
+            task_reminder_min: Some(10),
+            day_reminder_days: Some(0),
+            day_reminder_hour: 9,
         }
     }
 }
@@ -1929,6 +1999,10 @@ impl TaskStore {
         t.completed = None;
         t.status = if t.status == Status::Done { Status::Todo } else { t.status };
         t.snoozed_until = None;
+        if t.auto_reminder.is_some() {
+            // Worked out again for the copy.
+            t.set_reminder(ReminderChoice::Automatic);
+        }
         t.reminder_fired = t.reminder.is_some_and(|at| at <= t.created);
         t.order = t.order.saturating_add(1);
         Some(self.insert_task(t))
