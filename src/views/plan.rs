@@ -435,10 +435,7 @@ fn split(avail: Rect, tray: bool, min_w: f32) -> (Rect, Option<Rect>) {
 /// Plan keys, only while nothing else wants the keyboard.
 fn keyboard(ctx: &egui::Context, st: &AppState, ps: &mut PlanState, span: Span, monday: bool, acts: &mut Acts) {
     let busy = ps.popup.is_some()
-        || st.palette.open
-        || st.show_settings
-        || st.confirm.is_some()
-        || st.name_dialog.is_some()
+        || st.dialog_open()
         || ctx.memory(|m| m.focused().is_some())
         || egui::Popup::is_any_open(ctx);
     if busy {

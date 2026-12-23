@@ -5,7 +5,7 @@ pub(crate) mod html;
 mod reading;
 pub(crate) mod rich;
 
-use crate::{model::Settings, theme};
+use crate::theme;
 use eframe::egui::{self, text::LayoutJob, Color32, FontId, Stroke, TextFormat};
 use std::{collections::HashMap, ops::Range};
 
@@ -268,11 +268,12 @@ impl Style {
         ui.fonts_mut(|fonts| fonts.row_height(&theme::note(self.size)))
     }
 
-    pub(crate) fn from_ui(ui: &egui::Ui, s: &Settings) -> Self {
+    /// `size`: of body text.
+    pub(crate) fn from_ui(ui: &egui::Ui, size: f32) -> Self {
         let v = ui.visuals();
         let dark = v.dark_mode;
         Self {
-            size: s.editor_font_size.clamp(9.0, 48.0),
+            size: size.clamp(9.0, 48.0),
             text: v.text_color(),
             weak: v.weak_text_color(),
             accent: v.hyperlink_color,

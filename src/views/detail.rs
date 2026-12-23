@@ -554,7 +554,7 @@ fn properties(ui: &mut egui::Ui, st: &AppState, t: &mut Task, ds: &mut DetailSta
     // Kept out of the way until the planner is in use: in the Plan view, or
     // on a task that is planned.
     // The plan refers to tasks by id, so a new task has to be added first.
-    if t.id != DRAFT_ID && (st.settings.view == crate::model::ViewMode::Plan || st.plan.open_day(t).is_some()) {
+    if t.id != DRAFT_ID && (st.view() == crate::model::ViewMode::Plan || st.plan.open_day(t).is_some()) {
         prop_row(ui, "Plan", "The day you mean to do it (the Plan view). It doesn't change the due date.", m, |ui| {
             plan_editor(ui, st, t, env, action)
         });

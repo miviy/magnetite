@@ -638,7 +638,7 @@ fn board(ui: &mut egui::Ui, st: &mut AppState, bs: &mut BoardUi) {
             small,
             small_h,
         };
-        let cols = build_columns(&v, &tasks, &st.selection, st.settings.show_completed, bs.show_all_done);
+        let cols = build_columns(&v, &tasks, &st.selection, st.show_completed_setting(), bs.show_all_done);
         let mut out = Out::default();
         render_board(ui, &v, &cols, bs, &mut out);
         paint_ghost(ui, &v, bs);
@@ -655,7 +655,7 @@ fn board(ui: &mut egui::Ui, st: &mut AppState, bs: &mut BoardUi) {
 
 /// Manual sort is in effect (Today/Upcoming force due-date sorting).
 fn effective_manual(st: &AppState) -> bool {
-    st.settings.sort == SortBy::Manual && !matches!(st.selection, Selection::Smart(Smart::Today | Smart::Upcoming))
+    st.sort() == SortBy::Manual && !matches!(st.selection, Selection::Smart(Smart::Today | Smart::Upcoming))
 }
 
 fn toolbar(ui: &mut egui::Ui, st: &mut AppState, bs: &mut BoardUi, mut group: GroupBy) {
@@ -677,10 +677,10 @@ fn toolbar(ui: &mut egui::Ui, st: &mut AppState, bs: &mut BoardUi, mut group: Gr
                 Cow::Borrowed("Drag cards between columns, or within a column to reorder")
             } else {
                 let sort = match st.selection {
-                    Selection::Smart(Smart::Today | Smart::Upcoming) if st.settings.sort == SortBy::Manual => {
+                    Selection::Smart(Smart::Today | Smart::Upcoming) if st.sort() == SortBy::Manual => {
                         SortBy::Due
                     }
-                    _ => st.settings.sort,
+                    _ => st.sort(),
                 };
                 Cow::Owned(format!("Sorted by {}. Choose Manual to reorder.", sort.label().to_lowercase()))
             };
@@ -1622,7 +1622,7 @@ pub(crate) fn report_if_hidden(st: &mut AppState, id: TaskId, added: bool) {
     let Some(t) = st.store.task(id) else { return };
     let hidden_done = t.is_done()
         && !st.shows_completed()
-        && st.settings.view != crate::model::ViewMode::Kanban;
+        && st.view() != crate::model::ViewMode::Kanban;
     if st.in_selection(t) && st.filter.matcher()(t) && !hidden_done {
         return;
     }

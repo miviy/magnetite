@@ -673,6 +673,7 @@ fn note_menu(ui: &mut egui::Ui, st: &AppState, e: &NoteEntry, pal: &Palette, act
         actions.push(Action::RevealNote(e.rel.clone()));
         ui.close();
     }
+    settings_item(ui, &e.rel, actions);
     ui.separator();
     if ui.button("Archive").clicked() {
         actions.push(Action::Archive(e.rel.clone()));

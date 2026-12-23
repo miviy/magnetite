@@ -679,7 +679,7 @@ pub fn show(ui: &mut egui::Ui, st: &mut AppState) {
     }
 
     let grouping = grouping_for(&st.selection, &st.store);
-    let manual = st.settings.sort == SortBy::Manual;
+    let manual = st.sort() == SortBy::Manual;
     ls.sync_completed(st.settings.completed_open);
     let ids = st.query(false);
     let mut rows = build_rows(&st.store, grouping, st.today, &ids, &ls.collapsed);
@@ -714,7 +714,7 @@ pub fn show(ui: &mut egui::Ui, st: &mut AppState) {
 
     let pal = theme::palette(ui, &st.settings);
     let view = View {
-        row_height: if st.settings.compact_task_rows { COMPACT_ROW_HEIGHT } else { COMFORTABLE_ROW_HEIGHT },
+        row_height: if st.compact_task_rows() { COMPACT_ROW_HEIGHT } else { COMFORTABLE_ROW_HEIGHT },
         grouping,
         manual,
         reorderable: matches!(grouping, Grouping::Plain | Grouping::ByFolder(_)) && manual,
@@ -795,11 +795,16 @@ fn scroll_salt(sel: &Selection) -> egui::Id {
 
 fn completed_link(ui: &mut egui::Ui, st: &mut AppState, text: &str) {
     let muted = ui.visuals().weak_text_color();
+    let tip = if st.list_own().show_completed.is_some() {
+        "Keep completed tasks in this list. List settings hides them again."
+    } else {
+        "Keep completed tasks in your lists. Settings > Tasks hides them again."
+    };
     ui.horizontal(|ui| {
         ui.add_space(TEXT_X - 8.0);
         let r = ui
             .add(egui::Button::new(RichText::new(text).small().color(muted)).frame(false))
-            .on_hover_text("Keep completed tasks in your lists. Settings > Tasks hides them again.");
+            .on_hover_text(tip);
         if r.clicked() {
             show_completed(st);
         }
@@ -808,7 +813,7 @@ fn completed_link(ui: &mut egui::Ui, st: &mut AppState, text: &str) {
 
 /// Turn completed tasks back on, with their group open.
 fn show_completed(st: &mut AppState) {
-    st.settings.show_completed = true;
+    st.set_show_completed(true);
     st.settings.completed_open = true;
     st.settings_dirty = true;
 }
@@ -859,9 +864,7 @@ fn handle_keys(ctx: &egui::Context, st: &mut AppState, ls: &mut ListState, rows:
         return;
     }
     // The keyboard shortcuts window may stay open while trying the keys.
-    if st.show_settings || st.confirm.is_some() || st.name_dialog.is_some() || st.palette.open
-        || egui::Popup::is_any_open(ctx)
-    {
+    if st.dialog_open() || egui::Popup::is_any_open(ctx) {
         return;
     }
     let selected = st.selected_task.filter(|s| rows.iter().any(|r| r.task_id() == Some(*s)));

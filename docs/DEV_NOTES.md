@@ -38,7 +38,10 @@ Key shared APIs:
   `settings.autosave_secs`.
   If you mutate `store.tasks` directly, set `store.dirty = true`.
 * `st.query(include_done) -> Vec<Id>`: tasks of the current selection, filtered by `st.filter`
-  and sorted by `st.settings.sort`.
+  and sorted by `st.sort()`.
+* `st.view()`, `st.sort()`, `st.shows_completed()`, `st.compact_task_rows()` and `st.note_look()`:
+  the settings in effect for the shown list or open note. Read these, not the fields of
+  `st.settings` (see "One note's or list's own settings").
 * `st.in_selection(&task)`: membership test for the current sidebar selection.
 * `st.select_task(id)` opens the detail panel. `st.delete_task_with_undo(id)`.
 * **New tasks** (`quickadd/draft.rs`, on unless `settings.new_task_details` is off). While the
@@ -112,6 +115,15 @@ Keep new UI consistent with these shared pieces instead of styling each view by 
   must call `marks.follow` where it calls `order.follow`; trashed and archived notes keep their
   marks under `.trash/…` and `.archive/…`, and a note deleted for good or a new note at an old
   path starts with none. The Starred section is `notes/ui/starred.rs`.
+* **One note's or list's own settings** (`settings_ui/item.rs`, opened by right-clicking it).
+  `NoteOwn` (in `NoteMarks`, so it follows the note as pins do) and `ListOwn` (in `List`, so it
+  goes wherever the list does, and covers the folders inside it) hold an `Option` per setting:
+  `None` follows the app's. A choice stays the item's own even while it equals the app's, until
+  its arrow gives it up. Controls in the window (the task header, the outline button, "Edit
+  Markdown source", "Hide folders from sidebar") change the item's own choice where it has one,
+  else the app's: go through `st.set_view`, `set_sort`, `set_show_completed`,
+  `hide_sidebar_folders` and `toggle_note_look`. To add one: a field read with `read_known` (an
+  unreadable value counts as not chosen), its accessor, and an `own_row` named as in Settings.
 * **Choices and filters.** `widgets::segmented` for mutually exclusive modes in the window (the
   section switcher, task views, calendar Day/Week/Month); Settings uses menus instead.
   `widgets::search_field` for filter fields.
@@ -1114,8 +1126,8 @@ decoding, textures) and `view` (layout and drawing in the editor and reading vie
 * Nothing is written for lists and tasks without folders, so older files load and save as before.
   0.12.0 and earlier ignore the fields and drop them when they save: the tasks stay, loose.
 * The list's own window always shows every folder, empty ones too, except while filtering.
-  `Settings::sidebar_list_folders` only decides about the sidebar, in `MagnetiteApp::list_row`;
-  `List::folders_collapsed` folds one list's away there.
+  `Settings::sidebar_list_folders`, or the list's own `sidebar_folders`, only decides about the
+  sidebar, in `MagnetiteApp::list_row`; `List::folders_collapsed` folds one list's away there.
 * An archived task whose folder is gone goes into the list's folder of that name, or gets it back
   from the list saved with it. One that lands in a folder of another name says so: after an older
   tasks file is put back, the id may be another folder's.

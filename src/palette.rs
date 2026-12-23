@@ -519,10 +519,10 @@ impl DataKey {
             focus: (st.pomodoro.phase, st.pomodoro.is_paused()),
             selected: st.selected_task,
             selection: st.selection.clone(),
-            show_completed: st.settings.show_completed,
+            show_completed: st.show_completed_setting(),
             theme: st.settings.theme,
-            view: st.settings.view,
-            sort: st.settings.sort,
+            view: st.view(),
+            sort: st.sort(),
             focus_mode: st.focus_mode,
             section: st.section,
             document: (st.open_note.as_ref().map(|n| n.rel.clone()), st.outside.as_ref().map(|d| d.path.clone())),
@@ -760,7 +760,7 @@ fn commands(st: &AppState) -> Vec<CmdInfo> {
             ViewMode::Calendar => "layout month week schedule dates",
             ViewMode::Plan => "layout planner daily weekly monthly plan day agenda today",
         };
-        let detail = if st.settings.view == vm { "current".to_string() } else { none() };
+        let detail = if st.view() == vm { "current".to_string() } else { none() };
         push(Cmd::View(vm), view_label(vm).into(), kw, "\u{25a3}", detail, keys(Shortcut::View(vm)));
     }
     let folder_name = context_folder(st).and_then(|f| st.store.folder(f)).map(|f| format!("in {}", f.name));
@@ -770,7 +770,7 @@ fn commands(st: &AppState) -> Vec<CmdInfo> {
         push(Cmd::NewTaskFolder, "New folder in this list".into(), "add create section group", "\u{1f4c1}", format!("in {}", l.name), none());
     }
     let completed: &'static str =
-        if st.settings.show_completed { "Hide completed tasks" } else { "Show completed tasks" };
+        if st.show_completed_setting() { "Hide completed tasks" } else { "Show completed tasks" };
     push(Cmd::ToggleCompleted, completed.into(), "toggle done finished checked", "\u{2714}", none(), none());
     for t in [ThemeChoice::Dark, ThemeChoice::Light, ThemeChoice::System] {
         let icon = match t {
@@ -782,7 +782,7 @@ fn commands(st: &AppState) -> Vec<CmdInfo> {
         push(Cmd::Theme(t), theme_label(t).into(), "appearance colors colours mode night day auto", icon, detail, none());
     }
     for s in SortBy::ALL {
-        let detail = if st.settings.sort == s { "current".to_string() } else { none() };
+        let detail = if st.sort() == s { "current".to_string() } else { none() };
         push(Cmd::Sort(s), sort_label(s).into(), "order arrange", "\u{1f503}", detail, none());
     }
     let fm: &'static str = if st.focus_mode { "Exit focus mode" } else { "Enter focus mode" };
@@ -1358,10 +1358,7 @@ fn run_command(st: &mut AppState, c: Cmd) {
         Cmd::Go(s) => go_tasks(st, Selection::Smart(s)),
         Cmd::View(v) => {
             st.section = Section::Tasks;
-            if st.settings.view != v {
-                st.settings.view = v;
-                st.settings_dirty = true;
-            }
+            st.set_view(v);
         }
         Cmd::NewTask => {
             st.section = Section::Tasks;
@@ -1386,9 +1383,8 @@ fn run_command(st: &mut AppState, c: Cmd) {
             }
         }
         Cmd::ToggleCompleted => {
-            st.settings.show_completed = !st.settings.show_completed;
-            st.settings_dirty = true;
-            st.toast(if st.settings.show_completed { "Showing completed tasks" } else { "Hiding completed tasks" });
+            st.set_show_completed(!st.show_completed_setting());
+            st.toast(if st.show_completed_setting() { "Showing completed tasks" } else { "Hiding completed tasks" });
         }
         Cmd::Theme(t) => {
             if st.settings.theme != t {
@@ -1398,10 +1394,7 @@ fn run_command(st: &mut AppState, c: Cmd) {
         }
         Cmd::Sort(s) => {
             st.section = Section::Tasks;
-            if st.settings.sort != s {
-                st.settings.sort = s;
-                st.settings_dirty = true;
-            }
+            st.set_sort(s);
         }
         Cmd::FocusMode => st.focus_mode = !st.focus_mode,
         Cmd::StartFocus => match st.selected_task.filter(|id| st.store.task(*id).is_some()) {

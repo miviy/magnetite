@@ -394,7 +394,7 @@ impl MagnetiteApp {
     fn handle_shortcuts(&mut self, ctx: &egui::Context, width: f32) {
         let st = &mut self.st;
         st.key_scopes = Active::default();
-        if !self.save_warnings.is_empty() || st.notes_ui.show_trash || st.confirm.is_some() || st.name_dialog.is_some() || st.recording_shortcut.is_some() || st.welcome.is_some() || st.folder_dialog.is_some() || st.backups.ask.is_some() {
+        if !self.save_warnings.is_empty() || st.notes_ui.show_trash || st.item_settings.is_some() || st.confirm.is_some() || st.name_dialog.is_some() || st.recording_shortcut.is_some() || st.welcome.is_some() || st.folder_dialog.is_some() || st.backups.ask.is_some() {
             // The modal owns Enter, Escape and text editing shortcuts, and a
             // shortcut being typed in Settings gets every key press.
             return;
@@ -413,7 +413,7 @@ impl MagnetiteApp {
                 window: true,
                 tasks,
                 task_actions,
-                task_list: task_actions && st.settings.view == ViewMode::List
+                task_list: task_actions && st.view() == ViewMode::List
                     && Self::task_list_visible(ctx, st, width) && !views::list::is_renaming(ctx),
                 calendar: calendar && !typing && !st.palette.open && !st.cal.busy() && !egui::Popup::is_any_open(ctx),
                 note,
@@ -549,8 +549,7 @@ impl MagnetiteApp {
             }
             Action::FocusMode => st.focus_mode = !st.focus_mode,
             Action::View(view) => {
-                st.settings.view = view;
-                st.settings_dirty = true;
+                st.set_view(view);
             }
             Action::CompleteTask => {
                 if let Some(id) = st.selected_task {
@@ -1118,7 +1117,7 @@ impl MagnetiteApp {
         Some(head)
     }
 
-    /// A list and, unless Settings hides them there, the folders in it.
+    /// A list and, unless Settings or its own settings hide them there, the folders in it.
     fn list_row(ui: &mut egui::Ui, st: &mut AppState, lid: Id, indent: f32, counts: &SidebarCounts) {
         let Some(list) = st.store.list(lid) else { return };
         let name = list.name.clone();
@@ -1126,7 +1125,8 @@ impl MagnetiteApp {
         let folder = list.folder;
         let count = counts.lists.get(&lid).copied().unwrap_or_default();
         // The mark of a list with folders to show folds them away.
-        let open = (st.settings.sidebar_list_folders && !list.folders.is_empty()).then_some(!list.folders_collapsed);
+        let in_sidebar = list.own.sidebar_folders.unwrap_or(st.settings.sidebar_list_folders);
+        let open = (in_sidebar && !list.folders.is_empty()).then_some(!list.folders_collapsed);
         let mark = open.map_or(NavMark::Dot(color), |open| NavMark::Disclosure(open, Some(color)));
         let sel = Selection::List(lid);
         let muted = ui.visuals().weak_text_color();
@@ -1172,6 +1172,10 @@ impl MagnetiteApp {
             }
             if ui.button("Rename").clicked() {
                 st.name_dialog = Some((NameDialog::RenameList(lid), name.clone()));
+                ui.close();
+            }
+            if ui.button("List settings\u{2026}").on_hover_text("Its own view, sorting and rows").clicked() {
+                st.item_settings = Some(crate::settings_ui::Item::List(lid));
                 ui.close();
             }
             ui.menu_button("Colour", |ui| {
@@ -1253,9 +1257,13 @@ impl MagnetiteApp {
         r.context_menu(|ui| {
             views::task_folder_menu(ui, st, list, folder);
             if ui.button("Hide folders from sidebar").clicked() {
-                st.settings.sidebar_list_folders = false;
-                st.settings_dirty = true;
-                st.toast("Folders inside lists are hidden from the sidebar. Show them again in Settings > Tasks.");
+                let own = st.store.list(list).is_some_and(|l| l.own.sidebar_folders.is_some());
+                st.hide_sidebar_folders(list);
+                st.toast(if own {
+                    "This list's folders are hidden from the sidebar. Show them again in its List settings."
+                } else {
+                    "Folders inside lists are hidden from the sidebar. Show them again in Settings > Tasks."
+                });
                 ui.close();
             }
         });
@@ -1347,19 +1355,20 @@ impl MagnetiteApp {
             let font = egui::FontId::proportional(20.0);
             let title_text = fit_text(ui, &title, room.max(42.0), font.clone());
             ui.add(egui::Label::new(RichText::new(title_text).font(font)).truncate()).on_hover_text(title);
-            if width >= 540.0 && st.selection == Selection::Smart(Smart::Today) && st.settings.view == ViewMode::List {
+            if width >= 540.0 && st.selection == Selection::Smart(Smart::Today) && st.view() == ViewMode::List {
                 ui.add_space(4.0);
                 ui.label(RichText::new(st.today.format("%a, %b %-d").to_string()).size(13.0).weak());
             }
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 ui.spacing_mut().item_spacing.x = 3.0;
-                let sort_tip = format!("Sort tasks by {}", st.settings.sort.label().to_lowercase());
-                let sort = icons::button(ui, Icon::Sort, st.settings.sort != SortBy::Manual, &sort_tip);
+                let sorted = st.sort();
+                let sort_tip = format!("Sort tasks by {}", sorted.label().to_lowercase());
+                let sort = icons::button(ui, Icon::Sort, sorted != SortBy::Manual, &sort_tip);
                 egui::Popup::menu(&sort).show(|ui| {
                     ui.set_min_width(140.0);
                     for option in SortBy::ALL {
-                        if ui.selectable_value(&mut st.settings.sort, option, option.label()).changed() {
-                            st.settings_dirty = true;
+                        if ui.selectable_label(option == sorted, option.label()).clicked() {
+                            st.set_sort(option);
                         }
                     }
                 });
@@ -1377,13 +1386,14 @@ impl MagnetiteApp {
                     }
                 }
                 icons::separator(ui);
+                let shown = st.view();
                 if compact {
-                    let view = icons::menu_button(ui, st.settings.view.label(), "Task view");
+                    let view = icons::menu_button(ui, shown.label(), "Task view");
                     egui::Popup::menu(&view).show(|ui| {
                         ui.set_min_width(120.0);
                         for option in ViewMode::ALL {
-                            if ui.selectable_value(&mut st.settings.view, option, option.label()).changed() {
-                                st.settings_dirty = true;
+                            if ui.selectable_label(option == shown, option.label()).clicked() {
+                                st.set_view(option);
                             }
                         }
                     });
@@ -1396,11 +1406,10 @@ impl MagnetiteApp {
                             ViewMode::Calendar => Icon::Calendar,
                             ViewMode::Plan => Icon::Checklist,
                         };
-                        let selected = view == st.settings.view;
+                        let selected = view == shown;
                         let tip = st.keymap.tip(&format!("{} view", view.label()), Action::View(view));
                         if icons::button(ui, icon, selected, &tip).clicked() && !selected {
-                            st.settings.view = view;
-                            st.settings_dirty = true;
+                            st.set_view(view);
                         }
                     }
                 }
@@ -1435,7 +1444,7 @@ impl MagnetiteApp {
         match st.section {
             Section::Tasks => {
                 Self::tasks_header(ui, st);
-                match st.settings.view {
+                match st.view() {
                     ViewMode::List => views::list::show(ui, st),
                     ViewMode::Kanban => views::kanban::show(ui, st),
                     ViewMode::Matrix => views::matrix::show(ui, st),
@@ -1534,7 +1543,7 @@ impl MagnetiteApp {
             .show(ui, |ui| {
                 if detail_page { detail(ui, &mut self.st); } else { self.central(ui); }
             });
-        if detail_page || self.st.section != Section::Tasks || self.st.settings.view != ViewMode::List {
+        if detail_page || self.st.section != Section::Tasks || self.st.view() != ViewMode::List {
             views::list::finish_pending_rename(ui.ctx(), &mut self.st);
         }
     }
@@ -1871,7 +1880,11 @@ impl eframe::App for MagnetiteApp {
         }
         self.sync_style(&ctx);
         self.st.sync_keymap();
-        crate::spell::set_enabled(self.st.settings.spell_check);
+        // A note can be left unchecked (or be the only one checked).
+        let note = self.st.section == Section::Notes && self.st.open_note.is_some();
+        let checked = if note { self.st.note_look().spell_check } else { self.st.settings.spell_check };
+        let keep = self.st.settings.spell_check || self.st.notes.marks.any_spell_checked();
+        crate::spell::set_enabled(checked, keep);
         crate::settings_ui::capture_shortcut(&ctx, &mut self.st);
         self.collect_save_warnings();
         self.handle_shortcuts(&ctx, ui.available_width());
@@ -1898,6 +1911,7 @@ impl eframe::App for MagnetiteApp {
         self.dialogs(&ctx);
         crate::notes::ui::trash::show(&ctx, &mut self.st);
         crate::settings_ui::show(&ctx, &mut self.st);
+        crate::settings_ui::show_item(&ctx, &mut self.st);
         crate::settings_ui::ask_about_backups(&ctx, &mut self.st);
         crate::welcome::show(&ctx, &mut self.st);
         crate::palette::show(&ctx, &mut self.st);
@@ -2323,6 +2337,16 @@ mod layout_tests {
         assert!(shown(&mut app.st));
         app.st.settings.sidebar_list_folders = false;
         assert!(!shown(&mut app.st));
+        // A list's own choice goes first, and "Hide folders" changes that one.
+        app.st.store.list_mut(calc).unwrap().own.sidebar_folders = Some(true);
+        assert!(shown(&mut app.st));
+        app.st.settings.sidebar_list_folders = true;
+        app.st.hide_sidebar_folders(calc);
+        assert!(!shown(&mut app.st) && app.st.settings.sidebar_list_folders);
+        app.st.store.list_mut(calc).unwrap().own.sidebar_folders = None;
+        assert!(shown(&mut app.st));
+        app.st.hide_sidebar_folders(calc);
+        assert!(!shown(&mut app.st) && !app.st.settings.sidebar_list_folders);
         assert_eq!(order(&app), [missing, quizzes]);
         drop(app);
         let _ = std::fs::remove_dir_all(root);
@@ -4368,6 +4392,129 @@ mod entry_tests {
         w.click("Notes");
         assert!(w.app.st.open_note.is_none() && w.app.st.section == Section::Notes);
         assert_eq!(w.app.st.notes.read("Ideas.md").unwrap(), "One, two", "saved first");
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    impl Window {
+        /// Right-click `text` and pick `item` from its menu.
+        fn pick(&mut self, text: &str, item: &str) {
+            let pos = super::layout_tests::label_center(self.last.as_ref().unwrap(), text);
+            self.frame(vec![Event::PointerMoved(pos)]);
+            for pressed in [true, false] {
+                self.frame(vec![Event::PointerButton { pos, button: egui::PointerButton::Secondary, pressed, modifiers: Modifiers::NONE }]);
+            }
+            self.frame(vec![]);
+            self.click(item);
+            self.frame(vec![]);
+        }
+
+        /// Click the control of the row `label` (at the row's right end).
+        fn click_control(&mut self, label: &str, from_right: f32) {
+            let row = super::layout_tests::label_center(self.last.as_ref().unwrap(), label);
+            let right = self.ctx.memory(|m| m.area_rect(egui::Id::new("item_settings"))).unwrap().right() - 20.0;
+            let pos = Pos2::new(right - from_right, row.y);
+            self.frame(vec![Event::PointerMoved(pos)]);
+            self.press(pos, true);
+            self.press(pos, false);
+            self.frame(vec![]);
+        }
+    }
+
+    #[test]
+    fn a_list_can_be_shown_its_own_way() {
+        let root = std::env::temp_dir().join(format!("magnetite-list-own-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let mut w = Window::open(&root);
+        let calc = w.app.st.store.add_list("Calculus", None);
+        let essay = w.app.st.store.add_list("Essays", None);
+        w.frame(vec![]);
+        w.frame(vec![]);
+        w.pick("Calculus", "List settings\u{2026}");
+        assert_eq!(w.app.st.item_settings, Some(crate::settings_ui::Item::List(calc)));
+        w.click_control("Show completed tasks", 18.0);
+        let own = |w: &Window, id| w.app.st.store.list(id).unwrap().own;
+        assert_eq!(own(&w, calc), model::ListOwn { show_completed: Some(false), ..Default::default() });
+        // Shortcuts wait while it is open, and Esc closes it.
+        w.key(Key::Num2, Modifiers::COMMAND);
+        assert_eq!(w.app.st.view(), ViewMode::List);
+        w.key(Key::Escape, Modifiers::NONE);
+        assert!(w.app.st.item_settings.is_none());
+        // It is this list's alone, and its link changes it from now on.
+        let task = w.app.st.store.add_task(calc, "Problem set");
+        w.app.st.store.set_status(task, model::Status::Done);
+        w.app.st.selection = crate::state::Selection::List(essay);
+        assert!(w.app.st.shows_completed());
+        w.app.st.selection = crate::state::Selection::List(calc);
+        assert!(!w.app.st.shows_completed());
+        w.app.st.settings.show_completed = false;
+        w.frame(vec![]);
+        w.click("Show 1 completed");
+        assert_eq!((own(&w, calc).show_completed, w.app.st.settings.show_completed), (Some(true), false));
+        assert!(w.app.st.settings.completed_open);
+        // What it has no choice of its own for is still the app's.
+        w.key(Key::Num2, Modifiers::COMMAND);
+        assert_ne!(w.app.st.settings.view, ViewMode::List);
+        assert_eq!(own(&w, calc).view, None);
+        w.quit();
+        let mut w = Window::open(&root);
+        assert_eq!(own(&w, calc).show_completed, Some(true));
+        w.frame(vec![]);
+        w.frame(vec![]);
+        w.pick("Calculus", "List settings\u{2026}");
+        w.click("Use app settings");
+        assert!(own(&w, calc).is_empty());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_note_can_be_shown_its_own_way() {
+        let root = std::env::temp_dir().join(format!("magnetite-note-own-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let mut w = Window::open(&root);
+        for name in ["Ideas", "Plain"] {
+            w.app.st.notes.create_note("", name, crate::notes::format::Format::Markdown, "Some words").unwrap();
+        }
+        w.app.st.section = Section::Notes;
+        w.app.st.notes_ui.request_note = Some("Plain.md".into());
+        w.frame(vec![]);
+        w.frame(vec![]);
+        // Opened for a note other than the one in the editor.
+        w.pick("Ideas", "Note settings\u{2026}");
+        w.click_control("Notebook paper", 18.0);
+        w.click_control("Check spelling", 18.0);
+        let own = |w: &Window| w.app.st.notes.marks.own("Ideas.md");
+        assert_eq!((own(&w).paper, own(&w).spell_check, own(&w).font_size), (Some(true), Some(false), None));
+        assert!(!w.app.st.note_look().paper, "the open note is another one");
+        // Renamed while they are open, it keeps them open.
+        crate::notes::ui::rename_item(&mut w.app.st, "Ideas.md", "Plans").unwrap();
+        w.frame(vec![]);
+        assert_eq!(w.app.st.item_settings, Some(crate::settings_ui::Item::Note("Plans.md".into())));
+        crate::notes::ui::rename_item(&mut w.app.st, "Plans.md", "Ideas").unwrap();
+        w.key(Key::Escape, Modifiers::NONE);
+        assert!(w.app.st.item_settings.is_none());
+        w.app.st.notes_ui.request_note = Some("Ideas.md".into());
+        w.frame(vec![]);
+        w.frame(vec![]);
+        assert!(w.app.st.note_look().paper && !w.app.st.note_look().spell_check);
+        assert!(w.app.st.settings.spell_check && !w.app.st.settings.editor_notebook_paper);
+        assert_eq!(w.app.st.notes.read("Ideas.md").unwrap(), "Some words", "nothing goes in the note");
+        // The note's buttons change its own choice where it has one.
+        w.app.st.toggle_note_look(|o| &mut o.paper, |s| &mut s.editor_notebook_paper);
+        w.app.st.toggle_note_look(|o| &mut o.outline, |s| &mut s.editor_show_outline);
+        assert_eq!((own(&w).paper, own(&w).outline), (Some(false), None));
+        assert!(!w.app.st.settings.editor_notebook_paper && !w.app.st.settings.editor_show_outline);
+        // A mouse's back button waits until they are closed.
+        let back = |w: &mut Window| {
+            for pressed in [true, false] {
+                w.frame(vec![Event::PointerButton { pos: Pos2::new(600.0, 300.0), button: egui::PointerButton::Extra1, pressed, modifiers: Modifiers::NONE }]);
+            }
+            w.frame(vec![]);
+            w.app.st.open_note.as_ref().unwrap().rel.clone()
+        };
+        w.app.st.item_settings = Some(crate::settings_ui::Item::Note("Ideas.md".into()));
+        assert_eq!(back(&mut w), "Ideas.md");
+        w.app.st.item_settings = None;
+        assert_eq!(back(&mut w), "Plain.md");
         std::fs::remove_dir_all(root).unwrap();
     }
 

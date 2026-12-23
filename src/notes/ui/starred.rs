@@ -297,6 +297,8 @@ mod tests {
             star(&mut st, rel, true);
         }
         assert_eq!(starred(&st), "Art/Gamma.md, CS/Beta.md");
+        let own = crate::notes::marks::NoteOwn { font_size: Some(22.0), ..Default::default() };
+        assert!(st.notes.set_own("CS/Beta.md", own));
         assert_eq!(rename_item(&mut st, "CS/Beta.md", "Bravo").unwrap(), "CS/Bravo.md");
         assert_eq!(move_into(&mut st, "CS/Bravo.md", "Art").unwrap(), "Art/Bravo.md");
         assert_eq!(rename_item(&mut st, "Art", "Design").unwrap(), "Design");
@@ -311,6 +313,7 @@ mod tests {
         restore(&mut st, &trashed);
         assert_eq!(starred(&st), "Design/Gamma.md, Design/Bravo.md, CS/Alpha.md");
         assert!(st.notes.marks.is_pinned("Design/Bravo.md"));
+        assert_eq!(st.notes.marks.own("Design/Bravo.md"), own);
         // To the archive and back.
         let key = crate::archive::Key::note(&st.notes, "Design/Bravo.md").unwrap();
         crate::archive::quick(&mut st, std::slice::from_ref(&key));
@@ -318,6 +321,7 @@ mod tests {
         star(&mut st, "CS/Alpha.md", false);
         archive_names(&mut st, HashSet::from(["Design/Bravo.md".to_owned()]), true);
         assert!(st.notes.marks.is_pinned("Design/Bravo.md") && st.notes.marks.is_starred("Design/Bravo.md"));
+        assert_eq!(st.notes.marks.own("Design/Bravo.md"), own);
         // Saved, and read back by the next launch.
         assert!(st.save_all());
         assert!(root.join(SETTINGS_DIR).join(NOTE_MARKS_FILE).is_file());

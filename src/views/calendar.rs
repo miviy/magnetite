@@ -713,10 +713,7 @@ pub fn show(ui: &mut egui::Ui, st: &mut AppState) {
 fn keyboard(ctx: &egui::Context, st: &AppState, cs: &mut CalState, monday: bool) -> bool {
     let busy = cs.quick_add.is_some()
         || st.cal.busy()
-        || st.palette.open
-        || st.show_settings
-        || st.confirm.is_some()
-        || st.name_dialog.is_some()
+        || st.dialog_open()
         || ctx.memory(|m| m.focused().is_some())
         || egui::Popup::is_any_open(ctx);
     if busy {
