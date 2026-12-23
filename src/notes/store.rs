@@ -34,6 +34,7 @@ use chrono::{DateTime, Datelike, Local};
 use super::format::{self, split_ext, Format};
 use super::images::links::assets_owner;
 use super::order::FolderKind;
+use crate::model::At;
 use crate::storage::{atomic_create, ensure_dir, recovery, rename_no_replace};
 #[cfg(test)]
 use crate::storage::atomic_write;
@@ -46,6 +47,9 @@ const MAX_PATH: usize = if cfg!(target_os = "macos") { 1024 } else if cfg!(windo
 /// Left below [`MAX_PATH`] for what is kept beside a note (its versions, its
 /// image folder, a file being written).
 const PATH_ROOM: usize = 200;
+/// What the paths of archived notes start with where Magnetite's records
+/// name them (they are in the Archive folder, not here).
+pub const ARCHIVED: &str = ".archive/";
 /// Documents larger than this open elsewhere: laying out so much text would
 /// make typing slow and take a lot of memory. Search skips them too.
 pub const MAX_EDIT_BYTES: u64 = 2 * 1024 * 1024;
@@ -210,6 +214,11 @@ pub struct NoteStore {
     pub image_moves: Vec<(String, String)>,
     /// The order the user gave items in the tree (`scan` applies it).
     pub order: super::order::NoteOrder,
+    /// Which notes are pinned (`scan` puts them first in their folder) and
+    /// starred. Change them with [`Self::set_pinned`] and its kin.
+    pub marks: super::marks::NoteMarks,
+    /// Where the starred notes are in `entries`, in the user's order.
+    starred: Vec<usize>,
 }
 
 /// A note currently open in the editor.
@@ -302,6 +311,8 @@ impl NoteStore {
             link_rewrites: Vec::new(),
             image_moves: Vec::new(),
             order: Default::default(),
+            marks: Default::default(),
+            starred: Vec::new(),
         }
     }
 
@@ -348,9 +359,109 @@ impl NoteStore {
     pub fn scan(&mut self) {
         let mut out = Vec::new();
         let _ = ensure_dir(&self.root);
-        scan_dir(&self.root, "", 0, 0, &Look { image_folder: &self.image_folder, order: &self.order }, &mut out);
+        let look = Look { image_folder: &self.image_folder, order: &self.order, marks: &self.marks };
+        scan_dir(&self.root, "", 0, 0, &look, &mut out);
         self.entries = out;
         self.last_scan = Some(Instant::now());
+        self.find_starred();
+    }
+
+    fn find_starred(&mut self) {
+        self.starred.clear();
+        let paths = self.marks.starred_paths();
+        if paths.is_empty() {
+            return;
+        }
+        let place: std::collections::HashMap<&str, usize> = paths.iter().enumerate().map(|(n, p)| (p.as_str(), n)).collect();
+        let notes = self.entries.iter().enumerate().filter(|(_, e)| !e.is_dir);
+        let mut found: Vec<(usize, usize)> =
+            notes.filter_map(|(i, e)| Some((*place.get(super::path_key(&e.rel).as_ref())?, i))).collect();
+        found.sort_unstable();
+        self.starred.extend(found.into_iter().map(|(_, i)| i));
+    }
+
+    /// The starred notes, in the order the user keeps them in.
+    pub fn starred(&self) -> impl Iterator<Item = &NoteEntry> {
+        self.starred.iter().filter_map(|&i| self.entries.get(i))
+    }
+
+    /// Pin the note at `rel` to the top of its folder, or unpin it: it goes
+    /// back to where the folder's order has it. Returns whether that
+    /// changed anything.
+    pub fn set_pinned(&mut self, rel: &str, on: bool) -> bool {
+        let changed = self.markable(rel) && self.marks.set_pinned(rel, on);
+        if changed {
+            self.scan();
+        }
+        changed
+    }
+
+    /// Star the note at `rel`, or take its star away. Returns whether that
+    /// changed anything.
+    pub fn set_starred(&mut self, rel: &str, on: bool) -> bool {
+        let changed = self.markable(rel) && self.marks.set_starred(rel, on);
+        if changed {
+            self.find_starred();
+        }
+        changed
+    }
+
+    /// Put the note at `rel` at `at` among the starred ones, starring it if
+    /// it isn't yet.
+    pub fn place_starred(&mut self, rel: &str, at: At<&str>) -> bool {
+        let changed = self.markable(rel) && self.marks.place_starred(rel, at);
+        if changed {
+            self.find_starred();
+        }
+        changed
+    }
+
+    /// Only notes in the tree are marked. Marks of notes that are gone are
+    /// dropped here, not by a scan, which may only be missing them for a
+    /// while. Archived ones are elsewhere, and keep theirs.
+    fn markable(&mut self, rel: &str) -> bool {
+        if !self.entries.iter().any(|e| !e.is_dir && e.rel == rel) || !self.exists(rel) {
+            return false;
+        }
+        let mut marks = std::mem::take(&mut self.marks);
+        marks.retain(|p| {
+            p.starts_with(ARCHIVED) || !self.abs(p).and_then(fs::symlink_metadata).is_err_and(|e| e.kind() == io::ErrorKind::NotFound)
+        });
+        self.marks = marks;
+        true
+    }
+
+    /// Put the item at `rel` at `at` among the items of its folder, as the
+    /// tree shows them. Pinned notes show first whatever the saved order
+    /// says, so an item goes between the ones it is listed with: the
+    /// folder's other pinned notes, or its other items. Returns whether the
+    /// order changed.
+    pub fn place(&mut self, rel: &str, at: At<&str>) -> bool {
+        let dir = parent_rel(rel);
+        let key = |name: &str| super::path_key(name).into_owned();
+        let Ok(path) = self.abs(dir) else { return false };
+        let look = Look { image_folder: &self.image_folder, order: &self.order, marks: &self.marks };
+        let saved: Vec<String> = list_dir(&path, dir, &look).iter().map(|c| key(c.name())).collect();
+        let pinned = |name: &str| self.marks.is_pinned(&join(dir, name));
+        let name = key(rel.rsplit('/').next().unwrap_or(rel));
+        let mut shown = saved.clone();
+        shown.sort_by_key(|n| !pinned(n));
+        at.map(key).insert(&mut shown, name.clone());
+        let mine = pinned(&name);
+        shown.retain(|n| pinned(n) == mine);
+        let i = shown.iter().position(|n| *n == name).unwrap_or(0);
+        let at = match (shown.get(i + 1), i.checked_sub(1)) {
+            (Some(next), _) => At::Before(next.as_str()),
+            (None, Some(before)) => At::After(shown[before].as_str()),
+            // The only one of its kind: there is nothing to go between.
+            (None, None) => return false,
+        };
+        let saved: Vec<&str> = saved.iter().map(String::as_str).collect();
+        let changed = self.order.place(dir, &saved, &name, at);
+        if changed {
+            self.scan();
+        }
+        changed
     }
 
     /// The notebooks, wherever they are, in tree order.
@@ -456,6 +567,8 @@ impl NoteStore {
             return Err(io::Error::other("Folders are nested too deeply"));
         }
         let rel = self.place_unique(parent, name, ext, create)?;
+        // Another item had this path once: its marks aren't the new one's.
+        self.marks.forget(&rel);
         self.scan();
         Ok(rel)
     }
@@ -751,6 +864,7 @@ impl NoteStore {
         }
         // It keeps its place in the tree, by its new name.
         self.order.follow(rel, new_rel);
+        self.marks.follow(rel, new_rel);
         self.scan();
         Ok(new_rel.to_owned())
     }
@@ -902,6 +1016,7 @@ impl NoteStore {
         // Out of its old folder's order; a folder's own orders go with it.
         self.order.follow(rel, &new_rel);
         self.keep_kinds(&new_rel, &kinds);
+        self.marks.follow(rel, &new_rel);
         self.scan();
         Ok(new_rel)
     }
@@ -947,6 +1062,7 @@ impl NoteStore {
                     } else {
                         self.order.move_kinds(rel, &trashed);
                     }
+                    self.marks.follow(rel, &trashed);
                     self.scan();
                     return Ok(trashed);
                 }
@@ -1087,6 +1203,7 @@ impl NoteStore {
         }
         let rel = self.place_unique(parent, stem, ext, |path| rename_no_replace(&src, path))?;
         let _ = fs::remove_file(origin_file);
+        self.marks.follow(&format!("{TRASH_DIR}/{trash_name}"), &rel);
         if is_dir {
             self.order.move_kinds(&format!("{TRASH_DIR}/{trash_name}"), &rel);
             // Its notes' links were written for where it was; a folder back
@@ -1158,6 +1275,7 @@ impl NoteStore {
             return Err(e);
         }
         let _ = fs::remove_file(trash_root.join(format!(".{name}.origin")));
+        self.marks.forget(&format!("{TRASH_DIR}/{name}"));
         // A deleted note's versions go with it (a folder's went inside it).
         if !meta.is_dir() {
             if let Err(e) = self.clear_history(&format!("{TRASH_DIR}/{name}")) {
@@ -1350,21 +1468,23 @@ impl Child {
     }
 }
 
-/// What decides how the tree lists the files: the shared image folder, and
-/// the order and kinds the user chose.
+/// What decides how the tree lists the files: the shared image folder, the
+/// order and kinds the user chose, and which notes are pinned.
 struct Look<'a> {
     image_folder: &'a str,
     order: &'a super::order::NoteOrder,
+    marks: &'a super::marks::NoteMarks,
 }
 
-/// `notebook`: bytes of `rel_prefix` that are the path of the notebook the
-/// folder is in (or is), 0 outside notebooks.
-fn scan_dir(dir: &Path, rel_prefix: &str, depth: usize, notebook: usize, look: &Look, out: &mut Vec<NoteEntry>) {
+fn join(dir: &str, name: &str) -> String {
+    if dir.is_empty() { name.to_owned() } else { format!("{dir}/{name}") }
+}
+
+/// The items of a folder that the tree shows, in the order the user gave
+/// them (pinned notes aren't first yet).
+fn list_dir(dir: &Path, rel_prefix: &str, look: &Look) -> Vec<Child> {
     let order = look.order;
-    if depth > MAX_DEPTH {
-        return;
-    }
-    let Ok(rd) = fs::read_dir(dir) else { return };
+    let Ok(rd) = fs::read_dir(dir) else { return Vec::new() };
     let mut dirs: Vec<(String, Option<SystemTime>)> = Vec::new();
     let mut notes: Vec<(String, Option<SystemTime>, Format, u64)> = Vec::new();
     for e in rd.filter_map(|e| e.ok()) {
@@ -1407,12 +1527,25 @@ fn scan_dir(dir: &Path, rel_prefix: &str, depth: usize, notebook: usize, look: &
     if order.has(rel_prefix) {
         children.sort_by_cached_key(|c| order.rank(rel_prefix, c.name()).unwrap_or(usize::MAX));
     }
+    children
+}
+
+/// `notebook`: bytes of `rel_prefix` that are the path of the notebook the
+/// folder is in (or is), 0 outside notebooks.
+fn scan_dir(dir: &Path, rel_prefix: &str, depth: usize, notebook: usize, look: &Look, out: &mut Vec<NoteEntry>) {
+    if depth > MAX_DEPTH {
+        return;
+    }
+    let mut children = list_dir(dir, rel_prefix, look);
+    if look.marks.any_pinned() {
+        children.sort_by_cached_key(|c| !matches!(c, Child::Doc(name, ..) if look.marks.is_pinned(&join(rel_prefix, name))));
+    }
     for child in children {
         match child {
             Child::Dir(name, mtime) => {
                 let rel = if rel_prefix.is_empty() { name.clone() } else { format!("{rel_prefix}/{name}") };
                 // As the user chose, else a notebook unless inside one (`NoteOrder::kind`).
-                let is_notebook = order.saved_kind(&rel).map_or(notebook == 0, |k| k == FolderKind::Notebook);
+                let is_notebook = look.order.saved_kind(&rel).map_or(notebook == 0, |k| k == FolderKind::Notebook);
                 let notebook = if is_notebook { rel.len() } else { notebook };
                 out.push(NoteEntry {
                     rel: rel.clone(),

@@ -21,6 +21,11 @@ pub trait LayoutItem: Copy + PartialEq + 'static {
     fn shown_by_default(self) -> bool {
         true
     }
+    /// The item it goes just before in a layout saved without it (else it
+    /// goes last).
+    fn goes_before(self) -> Option<Self> {
+        None
+    }
     fn from_id(id: &str) -> Option<Self> {
         Self::ALL.iter().copied().find(|item| item.id() == id)
     }
@@ -47,7 +52,8 @@ impl SidebarLayout {
         }
         for &item in T::ALL {
             if !out.iter().any(|(seen, _)| *seen == item) {
-                out.push((item, item.shown_by_default()));
+                let next = item.goes_before().and_then(|next| out.iter().position(|(i, _)| *i == next));
+                out.insert(next.unwrap_or(out.len()), (item, item.shown_by_default()));
             }
         }
         out
@@ -161,18 +167,22 @@ pub enum NoteNav {
     Daily,
     /// The note graph.
     Graph,
+    /// The starred notes (nothing while there are none).
+    Starred,
     Notebooks,
     Trash,
 }
 
 impl LayoutItem for NoteNav {
-    const ALL: &'static [Self] = &[NoteNav::Home, NoteNav::Daily, NoteNav::Graph, NoteNav::Notebooks, NoteNav::Trash];
+    const ALL: &'static [Self] =
+        &[NoteNav::Home, NoteNav::Daily, NoteNav::Graph, NoteNav::Starred, NoteNav::Notebooks, NoteNav::Trash];
 
     fn id(self) -> &'static str {
         match self {
             NoteNav::Home => "home",
             NoteNav::Daily => "daily",
             NoteNav::Graph => "graph",
+            NoteNav::Starred => "starred",
             NoteNav::Notebooks => "notebooks",
             NoteNav::Trash => "trash",
         }
@@ -183,13 +193,18 @@ impl LayoutItem for NoteNav {
             NoteNav::Home => "All notes",
             NoteNav::Daily => "Today's note",
             NoteNav::Graph => "Graph",
+            NoteNav::Starred => "Starred",
             NoteNav::Notebooks => "Notebooks",
             NoteNav::Trash => "Trash",
         }
     }
 
     fn shown_by_default(self) -> bool {
-        matches!(self, NoteNav::Graph | NoteNav::Notebooks | NoteNav::Trash)
+        matches!(self, NoteNav::Graph | NoteNav::Starred | NoteNav::Notebooks | NoteNav::Trash)
+    }
+
+    fn goes_before(self) -> Option<Self> {
+        (self == NoteNav::Starred).then_some(NoteNav::Notebooks)
     }
 }
 
@@ -199,6 +214,7 @@ impl NoteNav {
             NoteNav::Home => Icon::Home,
             NoteNav::Daily => Icon::Calendar,
             NoteNav::Graph => Icon::Graph,
+            NoteNav::Starred => Icon::Star,
             NoteNav::Notebooks => Icon::Notebook,
             NoteNav::Trash => Icon::Trash,
         }
@@ -407,12 +423,20 @@ mod tests {
         };
         assert_eq!(
             saved.items::<NoteNav>(),
-            [(NoteNav::Trash, false), (NoteNav::Notebooks, true), (NoteNav::Home, false), (NoteNav::Daily, false), (NoteNav::Graph, true)]
+            [
+                (NoteNav::Trash, false),
+                (NoteNav::Starred, true),
+                (NoteNav::Notebooks, true),
+                (NoteNav::Home, false),
+                (NoteNav::Daily, false),
+                (NoteNav::Graph, true)
+            ]
         );
-        // An item added later shows at the end of a saved layout.
-        assert_eq!(saved.shown::<NoteNav>(), [NoteNav::Notebooks, NoteNav::Graph]);
+        // An item added later shows at the end of a saved layout, or beside
+        // the one it belongs with.
+        assert_eq!(saved.shown::<NoteNav>(), [NoteNav::Starred, NoteNav::Notebooks, NoteNav::Graph]);
         let defaults = SidebarLayout::default();
-        assert_eq!(defaults.shown::<NoteNav>(), [NoteNav::Graph, NoteNav::Notebooks, NoteNav::Trash]);
+        assert_eq!(defaults.shown::<NoteNav>(), [NoteNav::Graph, NoteNav::Starred, NoteNav::Notebooks, NoteNav::Trash]);
         assert_eq!(defaults.items::<TaskNav>().len(), TaskNav::ALL.len());
     }
 
@@ -450,7 +474,7 @@ mod tests {
         // Onto itself: no change.
         assert_eq!(layout.with_moved(today, today, true), layout);
         let notes = SidebarLayout::default().with_moved(NoteNav::Trash, NoteNav::Graph, false);
-        assert_eq!(notes.shown::<NoteNav>(), [NoteNav::Trash, NoteNav::Graph, NoteNav::Notebooks]);
+        assert_eq!(notes.shown::<NoteNav>(), [NoteNav::Trash, NoteNav::Graph, NoteNav::Starred, NoteNav::Notebooks]);
     }
 
     #[test]

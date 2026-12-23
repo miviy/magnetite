@@ -90,6 +90,17 @@ Keep new UI consistent with these shared pieces instead of styling each view by 
   `NoteStore::scan`, followed through renames and moves in `path_changed`. Reordering notes never touches their files; a drop in
   another folder goes through `move_into`. Each draggable item also has Move up / Move down in
   its menu, except tags and the sidebar's own items (Settings > Layout orders those).
+* **Pinned and starred notes** (`notes/marks.rs`, `Settings/note-marks.json`). `NoteMarks` holds
+  paths only; nothing is written into a note. It is apart from the sidebar, so any view can ask
+  `store.marks.is_pinned(rel)` / `is_starred(rel)` or list `store.starred()` (in the user's order,
+  existing notes only). Change marks through `NoteStore::set_pinned`, `set_starred` and
+  `place_starred`, which refuse what isn't a note and refresh the list. A pin is about the note's
+  own folder: `scan_dir` puts pinned notes first and leaves `NoteOrder` alone, so unpinning puts a
+  note back where it was. `NoteStore::place` therefore only takes a place among the note's own
+  kind (pinned or not), and `note_drop` doesn't offer others. Whatever gives a note a new path
+  must call `marks.follow` where it calls `order.follow`; trashed and archived notes keep their
+  marks under `.trash/…` and `.archive/…`, and a note deleted for good or a new note at an old
+  path starts with none. The Starred section is `notes/ui/starred.rs`.
 * **Choices and filters.** `widgets::segmented` for mutually exclusive modes in the window (the
   section switcher, task views, calendar Day/Week/Month); Settings uses menus instead.
   `widgets::search_field` for filter fields.

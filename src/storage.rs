@@ -20,6 +20,7 @@
 //!     settings.json     preferences
 //!     recent-files.json documents last opened from other folders
 //!     note-order.json   the order of notes and folders in the sidebar (`notes::order`)
+//!     note-marks.json   the pinned and starred notes (`notes::marks`)
 //!   Archive/            Tasks, Lists, Calendars, Events and Notes
 //!   Exports/            exported tasks (Markdown) and calendars (.ics)
 //!   .magnetite-folder   marks the folder as Magnetite's (`folder::MARKER`)
@@ -35,6 +36,7 @@ use std::path::{Path, PathBuf};
 
 use crate::events::EventStore;
 use crate::model::{Settings, Task, TaskStore};
+use crate::notes::marks::NoteMarks;
 use crate::notes::order::NoteOrder;
 use crate::plan::Plan;
 
@@ -45,6 +47,7 @@ pub const PLAN_FILE: &str = "plan.json";
 pub const SETTINGS_FILE: &str = "settings.json";
 pub const RECENT_FILES_FILE: &str = "recent-files.json";
 pub const NOTE_ORDER_FILE: &str = "note-order.json";
+pub const NOTE_MARKS_FILE: &str = "note-marks.json";
 /// The notes: New note, and everything Notes keeps, goes here.
 pub const NOTES_DIR: &str = "Notes database";
 pub const TASKS_DIR: &str = "Tasks";
@@ -598,6 +601,7 @@ pub struct Storage {
     calendar_file_unreadable: std::cell::Cell<bool>,
     plan_file_unreadable: std::cell::Cell<bool>,
     note_order_unreadable: std::cell::Cell<bool>,
+    note_marks_unreadable: std::cell::Cell<bool>,
 }
 
 impl Storage {
@@ -609,6 +613,7 @@ impl Storage {
             calendar_file_unreadable: false.into(),
             plan_file_unreadable: false.into(),
             note_order_unreadable: false.into(),
+            note_marks_unreadable: false.into(),
         }
     }
 
@@ -638,6 +643,10 @@ impl Storage {
     /// The order the user gave notes and folders in the sidebar.
     pub fn note_order_path(&self) -> PathBuf {
         self.root.join(SETTINGS_DIR).join(NOTE_ORDER_FILE)
+    }
+    /// The notes the user pinned and starred.
+    pub fn note_marks_path(&self) -> PathBuf {
+        self.root.join(SETTINGS_DIR).join(NOTE_MARKS_FILE)
     }
     pub fn notes_root(&self) -> PathBuf {
         self.root.join(NOTES_DIR)
@@ -813,36 +822,55 @@ impl Storage {
     /// then notes, by name); an unreadable one is moved aside like
     /// `tasks.json` and never saved over.
     pub fn load_note_order(&self) -> (NoteOrder, Option<String>) {
-        self.read_note_order(true)
+        let (order, error) = self.read_about_notes::<NoteOrder>(&self.note_order_path(), &self.note_order_unreadable, "the order of your notes", true);
+        (order.bounded(), error)
     }
 
     /// The note order as the file has it, changing nothing: an unreadable
     /// file is left where it is (the window sets it aside when it starts)
     /// and not saved over. For assistants with the window closed.
     pub fn peek_note_order(&self) -> (NoteOrder, Option<String>) {
-        self.read_note_order(false)
+        let (order, error) = self.read_about_notes::<NoteOrder>(&self.note_order_path(), &self.note_order_unreadable, "the order of your notes", false);
+        (order.bounded(), error)
     }
 
-    fn read_note_order(&self, set_aside: bool) -> (NoteOrder, Option<String>) {
-        let path = self.note_order_path();
-        self.note_order_unreadable.set(false);
-        match fs::read(&path) {
-            Ok(bytes) => match serde_json::from_slice::<NoteOrder>(&bytes) {
-                Ok(order) => (order.bounded(), None),
+    /// Load which notes are pinned and starred, as [`Self::load_note_order`]
+    /// does the order.
+    pub fn load_note_marks(&self) -> (NoteMarks, Option<String>) {
+        let (marks, error) = self.read_about_notes::<NoteMarks>(&self.note_marks_path(), &self.note_marks_unreadable, "which notes are pinned and starred", true);
+        (marks.bounded(), error)
+    }
+
+    /// The same, changing nothing (see [`Self::peek_note_order`]).
+    pub fn peek_note_marks(&self) -> (NoteMarks, Option<String>) {
+        let (marks, error) = self.read_about_notes::<NoteMarks>(&self.note_marks_path(), &self.note_marks_unreadable, "which notes are pinned and starred", false);
+        (marks.bounded(), error)
+    }
+
+    /// Read a file that says something (`what`) about the notes. Without it
+    /// they are all still there, so a problem is only told.
+    fn read_about_notes<T: Default + serde::de::DeserializeOwned>(
+        &self, path: &Path, unreadable: &std::cell::Cell<bool>, what: &str, set_aside: bool,
+    ) -> (T, Option<String>) {
+        let file = path.file_name().unwrap_or_default().to_string_lossy();
+        unreadable.set(false);
+        match fs::read(path) {
+            Ok(bytes) => match serde_json::from_slice::<T>(&bytes) {
+                Ok(value) => (value, None),
                 Err(e) => {
-                    self.note_order_unreadable.set(true);
-                    let message = match set_aside.then(|| self.quarantine(&path)) {
-                        Some(Ok(backup)) => format!("Could not read the order of your notes ({e}). The file is kept at {}", backup.display()),
-                        Some(Err(error)) => format!("Could not preserve the unreadable {NOTE_ORDER_FILE}: {error}"),
-                        None => format!("Could not read the order of your notes ({e}). Magnetite will set the file aside when it opens."),
+                    unreadable.set(true);
+                    let message = match set_aside.then(|| self.quarantine(path)) {
+                        Some(Ok(backup)) => format!("Could not read {what} ({e}). The file is kept at {}", backup.display()),
+                        Some(Err(error)) => format!("Could not preserve the unreadable {file}: {error}"),
+                        None => format!("Could not read {what} ({e}). Magnetite will set the file aside when it opens."),
                     };
-                    (NoteOrder::default(), Some(message))
+                    (T::default(), Some(message))
                 }
             },
-            Err(e) if e.kind() == io::ErrorKind::NotFound => (NoteOrder::default(), None),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => (T::default(), None),
             Err(e) => {
-                self.note_order_unreadable.set(true);
-                (NoteOrder::default(), Some(format!("Could not open {NOTE_ORDER_FILE}: {e}")))
+                unreadable.set(true);
+                (T::default(), Some(format!("Could not open {file}: {e}")))
             }
         }
     }
@@ -855,6 +883,18 @@ impl Storage {
         let bytes = serde_json::to_vec(&*order).map_err(io::Error::other)?;
         save_after_load(&self.note_order_path(), &bytes, &self.note_order_unreadable)?;
         order.dirty = false;
+        Ok(())
+    }
+
+    /// Save the pinned and starred notes if they changed; clears the dirty
+    /// flag on success.
+    pub fn save_note_marks(&self, marks: &mut NoteMarks) -> io::Result<()> {
+        if !marks.dirty {
+            return Ok(());
+        }
+        let bytes = serde_json::to_vec(&*marks).map_err(io::Error::other)?;
+        save_after_load(&self.note_marks_path(), &bytes, &self.note_marks_unreadable)?;
+        marks.dirty = false;
         Ok(())
     }
 
@@ -1458,6 +1498,38 @@ mod tests {
         assert!(order.place("", &["A", "B"], "B", At::Start));
         assert!(storage.save_note_order(&mut order).is_err());
         assert_eq!(fs::read(storage.note_order_path()).unwrap(), b"theirs");
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn note_marks_save_only_when_changed_and_an_unreadable_file_is_kept_aside() {
+        let dir = tmpdir("note-marks");
+        let storage = Storage::new(dir.clone());
+        assert_eq!(storage.note_marks_path(), dir.join(SETTINGS_DIR).join(NOTE_MARKS_FILE));
+        let (mut marks, error) = storage.load_note_marks();
+        assert!(error.is_none());
+        storage.save_note_marks(&mut marks).unwrap();
+        assert!(!storage.note_marks_path().exists(), "nothing changed: nothing written");
+        fs::write(storage.note_marks_path(), br#"{"pinned":["CS/A.md"],"starred":["B.md"]}"#).unwrap();
+        let (mut marks, error) = storage.load_note_marks();
+        assert!(error.is_none() && marks.is_pinned("CS/A.md") && marks.is_starred("B.md"));
+        marks.follow("CS", "Computing");
+        storage.save_note_marks(&mut marks).unwrap();
+        assert!(!marks.dirty);
+        assert!(storage.load_note_marks().0.is_pinned("Computing/A.md"));
+
+        fs::write(storage.note_marks_path(), b"[broken").unwrap();
+        let (marks, error) = storage.peek_note_marks();
+        assert!(error.unwrap().contains("pinned and starred") && !marks.is_starred("B.md"));
+        assert_eq!(fs::read(storage.note_marks_path()).unwrap(), b"[broken", "left for the window");
+        assert!(storage.load_note_marks().1.unwrap().contains("The file is kept at"));
+        assert!(!storage.note_marks_path().exists());
+        // A file put back meanwhile isn't saved over.
+        fs::write(storage.note_marks_path(), b"theirs").unwrap();
+        let mut marks = NoteMarks::default();
+        marks.dirty = true;
+        assert!(storage.save_note_marks(&mut marks).is_err());
+        assert_eq!(fs::read(storage.note_marks_path()).unwrap(), b"theirs");
         fs::remove_dir_all(dir).unwrap();
     }
 

@@ -66,6 +66,8 @@ pub enum Icon {
     Timer,
     /// A place (event location).
     Pin,
+    /// A note kept at the top of its folder: a drawing pin.
+    Pushpin,
     /// Version history: a clock face turning back.
     History,
     // Notes toolbar inserts and reordering.
@@ -391,6 +393,18 @@ fn shapes(painter: &Painter, center: Pos2, icon: Icon, color: Color32) -> Vec<Sh
             pts.push(pos2(c.x, r.bottom() - 0.5));
             out.push(Shape::closed_line(pts, fine));
             out.push(Shape::circle_stroke(head, 1.4, fine));
+        }
+        Icon::Pushpin => {
+            let (top, flange) = (r.top() + 1.0, c.y + 1.8);
+            out.push(Shape::line_segment([pos2(c.x - 3.2, top), pos2(c.x + 3.2, top)], stroke));
+            for side in [-1.0, 1.0] {
+                out.push(Shape::line(
+                    vec![pos2(c.x + side * 2.0, top), pos2(c.x + side * 2.0, c.y - 1.2), pos2(c.x + side * 4.2, flange)],
+                    fine,
+                ));
+            }
+            out.push(Shape::line_segment([pos2(c.x - 4.2, flange), pos2(c.x + 4.2, flange)], stroke));
+            out.push(Shape::line_segment([pos2(c.x, flange), pos2(c.x, r.bottom() - 0.3)], fine));
         }
         Icon::Sun => {
             out.push(Shape::circle_stroke(c, 2.9, stroke));

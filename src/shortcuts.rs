@@ -387,6 +387,10 @@ pub enum Action {
     RenameNote,
     VersionHistory,
     PrintNote,
+    /// Pin the open note to the top of its folder, or unpin it.
+    PinNote,
+    /// Star the open note, or take its star away.
+    StarNote,
     /// A formatting toolbar tool (not the style menu or indenting).
     Format(Tool),
     /// A paragraph style: 0 is body text, 1–6 the heading levels.
@@ -436,6 +440,8 @@ impl Action {
         Self::RenameNote,
         Self::VersionHistory,
         Self::PrintNote,
+        Self::PinNote,
+        Self::StarNote,
         Self::Format(Tool::Bold),
         Self::Format(Tool::Italic),
         Self::Format(Tool::Strikethrough),
@@ -506,6 +512,8 @@ impl Action {
             Self::RenameNote => "rename_note",
             Self::VersionHistory => "version_history",
             Self::PrintNote => "print_note",
+            Self::PinNote => "pin_note",
+            Self::StarNote => "star_note",
             Self::Format(tool) => match tool {
                 Tool::Bold => "bold",
                 Tool::Italic => "italic",
@@ -586,6 +594,8 @@ impl Action {
             Self::RenameNote => "Rename note",
             Self::VersionHistory => "Version history",
             Self::PrintNote => "Print note",
+            Self::PinNote => "Pin or unpin note",
+            Self::StarNote => "Star or unstar note",
             Self::Format(tool) => match tool {
                 Tool::Link => "Insert link",
                 Tool::Table => "Insert table",
@@ -640,6 +650,8 @@ impl Action {
             Self::RenameNote => "title name",
             Self::VersionHistory => "versions earlier previous restore revisions changes",
             Self::PrintNote => "printer paper pdf save export",
+            Self::PinNote => "top keep first sidebar",
+            Self::StarNote => "starred favorite favourite bookmark sidebar",
             Self::Format(Tool::Comment) => "format toolbar code latex comment out",
             Self::Format(Tool::Sort) => "format toolbar order alphabetical lines",
             Self::Format(_) => "format formatting toolbar",
@@ -679,7 +691,7 @@ impl Action {
             | Self::MoveTaskDown
             | Self::UndoDelete => Scope::TaskList,
             Self::NewEvent | Self::DeleteEvent => Scope::Calendar,
-            Self::ReadingView | Self::FindInNote | Self::RenameNote | Self::VersionHistory | Self::PrintNote => Scope::Note,
+            Self::ReadingView | Self::FindInNote | Self::RenameNote | Self::VersionHistory | Self::PrintNote | Self::PinNote | Self::StarNote => Scope::Note,
             Self::Format(_) | Self::Heading(_) => Scope::Editor,
         }
     }
@@ -752,6 +764,8 @@ impl Action {
             Self::VersionHistory => &[ch!(CMD_ALT_SHIFT, H)],
             // While a note is open ⌘P prints it; elsewhere it searches.
             Self::PrintNote => &[ch!(CMD, P)],
+            // For the person to choose, in Settings > Shortcuts.
+            Self::PinNote | Self::StarNote => &[],
             Self::Format(tool) => match tool {
                 Tool::Bold => &[ch!(CMD, B)],
                 Tool::Italic => &[ch!(CMD, I)],

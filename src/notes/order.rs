@@ -170,13 +170,7 @@ impl NoteOrder {
         let key = |s: &str| path_key(s).into_owned();
         let mut seq: Vec<String> = shown.iter().map(|n| key(n)).collect();
         let before = seq.clone();
-        let at = match at {
-            At::Start => At::Start,
-            At::End => At::End,
-            At::Before(a) => At::Before(key(a)),
-            At::After(a) => At::After(key(a)),
-        };
-        at.insert(&mut seq, key(name));
+        at.map(key).insert(&mut seq, key(name));
         seq.truncate(MAX_NAMES);
         let dir = key(dir);
         // Where it already was: the saved order, or for a folder without
