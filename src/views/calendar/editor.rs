@@ -821,6 +821,20 @@ fn read_only_view(ui: &mut egui::Ui, st: &mut AppState, e: &Event, at: Option<Na
     ui.label(RichText::new("From a subscribed calendar, so it can\u{2019}t be changed here. Right-click it to copy it into one of your calendars.").small().color(pal.muted));
 }
 
+/// The time typed into a time list. On a 12-hour clock one without am or pm
+/// stays in the half of the day `current` is in: "5:30" over 3pm is 5:30pm.
+/// 12 is noon, as in quick add.
+fn typed_time(text: &str, current: NaiveTime) -> Option<NaiveTime> {
+    let s = text.trim().to_ascii_lowercase().replace(' ', "");
+    if !widgets::clock_24h() && s.ends_with(|c: char| c.is_ascii_digit()) {
+        let half = if current.hour() >= 12 || s.starts_with("12") { "pm" } else { "am" };
+        if let Some(t) = parse_time_token(&format!("{s}{half}")) {
+            return Some(t);
+        }
+    }
+    clock(&s, None)
+}
+
 /// A time button that opens a list in 15-minute steps (and takes typing).
 /// `from` adds each choice's length from that time ("10:15am  1h 15m").
 pub fn time_select(ui: &mut egui::Ui, id_salt: &str, value: &mut NaiveTime, from: Option<NaiveTime>) -> bool {
@@ -834,14 +848,18 @@ pub fn time_combo(ui: &mut egui::Ui, combo: egui::ComboBox, id_salt: &str, value
     let opened = ui.data(|d| d.get_temp::<bool>(id.with("open")).is_some());
     let inner = combo
         .selected_text(widgets::friendly_time(*value))
-        .height(260.0)
+        .height(f32::INFINITY)
         .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
         .show_ui(ui, |ui| {
             ui.set_min_width(150.0);
             let mut typed = ui.data(|d| d.get_temp::<String>(id.with("typed"))).unwrap_or_default();
+            // Above the list, so it stays in view and takes what is typed right after opening.
             let r = ui.add(egui::TextEdit::singleline(&mut typed).hint_text("Type a time").desired_width(140.0));
+            if !opened {
+                r.request_focus();
+            }
             if r.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
-                if let Some(t) = clock(&typed.trim().to_ascii_lowercase().replace(' ', ""), None) {
+                if let Some(t) = typed_time(&typed, *value) {
                     *value = t;
                     changed = true;
                     typed.clear();
@@ -850,26 +868,28 @@ pub fn time_combo(ui: &mut egui::Ui, combo: egui::ComboBox, id_salt: &str, value
             }
             ui.data_mut(|d| d.insert_temp(id.with("typed"), typed));
             ui.separator();
-            for i in 0..96u32 {
-                let Some(t) = NaiveTime::from_hms_opt(i / 4, (i % 4) * 15, 0) else { continue };
-                if from.is_some_and(|f| t <= f) {
-                    continue;
+            egui::ScrollArea::vertical().max_height(230.0).show(ui, |ui| {
+                for i in 0..96u32 {
+                    let Some(t) = NaiveTime::from_hms_opt(i / 4, (i % 4) * 15, 0) else { continue };
+                    if from.is_some_and(|f| t <= f) {
+                        continue;
+                    }
+                    let mut label = widgets::friendly_time(t);
+                    if let Some(f) = from {
+                        label.push_str(&format!("   {}", crate::quickadd::format_minutes(((t - f).num_minutes()) as u32)));
+                    }
+                    let near = (i64::from(value.num_seconds_from_midnight() / 60) - i64::from(i * 15)).abs() < 15;
+                    let r = ui.selectable_label(t == *value, label);
+                    if near && !opened {
+                        r.scroll_to_me(Some(Align::Center));
+                    }
+                    if r.clicked() {
+                        *value = t;
+                        changed = true;
+                        ui.close();
+                    }
                 }
-                let mut label = widgets::friendly_time(t);
-                if let Some(f) = from {
-                    label.push_str(&format!("   {}", crate::quickadd::format_minutes(((t - f).num_minutes()) as u32)));
-                }
-                let near = (i64::from(value.num_seconds_from_midnight() / 60) - i64::from(i * 15)).abs() < 15;
-                let r = ui.selectable_label(t == *value, label);
-                if near && !opened {
-                    r.scroll_to_me(Some(Align::Center));
-                }
-                if r.clicked() {
-                    *value = t;
-                    changed = true;
-                    ui.close();
-                }
-            }
+            });
         });
     if inner.inner.is_some() {
         ui.data_mut(|d| d.insert_temp(id.with("open"), true));
@@ -917,6 +937,27 @@ mod tests {
         assert_eq!(time(midnight, dt(2026, 12, 3, 0, 0), true), "Wed, Dec 2, All day");
         assert_eq!(time(midnight, dt(2026, 12, 5, 0, 0), true), "Dec 2 \u{2013} Dec 4");
         assert!(time(dt(2027, 1, 4, 9, 0), dt(2027, 1, 6, 9, 0), false).starts_with("Mon, Jan 4, 2027, "));
+    }
+
+    #[test]
+    fn typed_times_follow_the_clock() {
+        let t = |h, m| NaiveTime::from_hms_opt(h, m, 0);
+        let (three_pm, nine_am) = (t(15, 0).unwrap(), t(9, 0).unwrap());
+        assert_eq!(typed_time("5:30", three_pm), t(17, 30));
+        assert_eq!(typed_time("5:30", nine_am), t(5, 30));
+        assert_eq!(typed_time("5", three_pm), t(17, 0));
+        assert_eq!(typed_time(" 5:30 AM ", three_pm), t(5, 30));
+        assert_eq!(typed_time("12", three_pm), t(12, 0));
+        assert_eq!(typed_time("12:30", nine_am), t(12, 30));
+        assert_eq!(typed_time("12:30am", three_pm), t(0, 30));
+        assert_eq!(typed_time("17:20", nine_am), t(17, 20));
+        assert_eq!(typed_time("0:15", three_pm), t(0, 15));
+        assert_eq!(typed_time("soon", three_pm), None);
+        assert_eq!(typed_time("", three_pm), None);
+        widgets::set_clock_24h(true);
+        assert_eq!(typed_time("5:30", three_pm), t(5, 30));
+        assert_eq!(typed_time("5:30pm", nine_am), t(17, 30));
+        widgets::set_clock_24h(false);
     }
 
     #[test]

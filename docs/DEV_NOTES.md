@@ -50,7 +50,9 @@ Key shared APIs:
   drops onto sidebar lists work everywhere.
 * `theme::palette(ui, &st.settings)` -> shared colours; `theme::bold(size)` -> bold interface
   `FontId`; `widgets::{due_label, friendly_date, friendly_time,
-  priority_color, list_color, pill, ellipsize, date_picker_button, time_picker}`.
+  priority_color, list_color, pill, ellipsize, date_picker_button}`,
+  and `views::calendar::editor::time_select` to pick a time. Show a time with `friendly_time`, which
+  follows Settings > General > Clock; never format one with `%H:%M`.
 * Notes: `st.notes: NoteStore` (notes/store.rs), `st.open_note: Option<OpenNote>`,
   `st.open_note(rel)`, `st.flush_note()`. `OpenNote.last_edit = Some(Instant::now())` after edits
   triggers idle auto-save in app.rs. `st.outside` is a document opened from another folder (see

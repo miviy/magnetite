@@ -199,7 +199,7 @@ fn row(ui: &mut egui::Ui, name: &str, origin: &str, now: NaiveDateTime, days: u3
     response.on_hover_ui(|ui| {
         ui.label(origin);
         if let Some(t) = deleted {
-            ui.label(format!("Deleted {}", t.format("%b %-d, %Y at %H:%M")));
+            ui.label(format!("Deleted {} at {}", t.format("%b %-d, %Y"), crate::widgets::friendly_time(t.time())));
             // "At least": the limit runs from any later change to the item.
             if let Some(end) = t.checked_add_days(chrono::Days::new(days.into())).filter(|end| days > 0 && *end > now) {
                 ui.label(format!("Kept until at least {}", end.format("%b %-d, %Y")));
