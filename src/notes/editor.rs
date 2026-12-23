@@ -931,7 +931,8 @@ fn insert_pick(ctx: &egui::Context, id: Id, note: &mut OpenNote, ed: &mut Editor
 /// `root`: the notes folder, which the note's image links are relative to.
 /// `keymap` and `active`: the shortcuts in effect and where they work this
 /// frame; the editor takes the keys of its own actions and the note's.
-/// `links`: the other notes, for link suggestions and marking broken links.
+/// `links`: the other notes, for link suggestions, marking broken links and
+/// the settings this note has of its own.
 // Each input is a separate part of the app state the editor reads.
 #[allow(clippy::too_many_arguments)]
 pub fn show(
@@ -947,10 +948,13 @@ pub fn show(
 ) -> EditorOutput {
     let id = ui.make_persistent_id("markdown_body");
     sync(ed, note, settings);
+    let own = links.map(|l| l.notes.marks.own(&note.rel)).unwrap_or_default();
+    let note_look = settings.note_look(own);
+    crate::spell::check(note_look.spell_check);
     let format = ed.format;
     let markdown = format == Format::Markdown;
     // Only Markdown is edited formatted; other formats show their source.
-    let wanted = markdown && !settings.editor_markdown;
+    let wanted = markdown && !note_look.markdown;
     // Typing still queued in the mode being left is written there first:
     // its Enter or Tab means something else in the other editor. (Each
     // frame runs at least one queued command, and an editor without focus
@@ -1104,7 +1108,7 @@ pub fn show(
         ed.rename_after_input = true;
     }
     if formatted && !is_reading(ed) {
-        let caret = formatted::show(ui, note, ed, root, settings, keymap, active, palette_open, links, scroll_to, &mut output);
+        let caret = formatted::show(ui, note, ed, root, settings, note_look, keymap, active, palette_open, links, scroll_to, &mut output);
         if dragging_files {
             view::drop_overlay(ui, area, caret, ui.visuals().hyperlink_color);
         }
@@ -1115,7 +1119,7 @@ pub fn show(
     // The text is as an undo or redo in this frame left it.
     let mut stepped = false;
     ed.find.visible_only = false;
-    let style = Style::from_ui(ui, settings);
+    let style = Style::from_ui(ui, note_look.font_size);
     if !is_reading(ed) {
         // A toolbar command never applies to provisional IME text.
         let mut action = ed.pending.take().filter(|_| !ed.composing);
@@ -1300,9 +1304,9 @@ pub fn show(
         // and centre the column when the page is wider than the line length.
         let avail = ui.available_width();
         // Notebook paper is ruled across the whole page, margins included.
-        let ruled = settings.editor_notebook_paper.then_some(ui.max_rect().x_range());
+        let ruled = note_look.paper.then_some(ui.max_rect().x_range());
         let gutter = (avail * 0.05).clamp(8.0, 32.0);
-        let width = (avail - 2.0 * gutter).min(settings.editor_max_width).max(1.0);
+        let width = (avail - 2.0 * gutter).min(note_look.max_width).max(1.0);
         ui.add_space(14.0);
         let height = (ui.available_height() - 24.0).max(48.0);
         ui.vertical_centered(|ui| {
@@ -1364,9 +1368,9 @@ pub fn show(
                     )
                 };
                 let font = if format.monospace() {
-                    egui::FontId::monospace(settings.editor_font_size)
+                    egui::FontId::monospace(note_look.font_size)
                 } else {
-                    crate::theme::note(settings.editor_font_size)
+                    crate::theme::note(note_look.font_size)
                 };
                 let rules = ruled.map(|page| (page, paper::reserve(ui)));
                 cross_line_endings(ui, id, &note.text, ed.source_history.redo.is_some());

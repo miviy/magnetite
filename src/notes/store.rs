@@ -406,6 +406,13 @@ impl NoteStore {
         changed
     }
 
+    /// Give the note at `rel` these settings of its own. Returns whether that
+    /// changed anything.
+    pub fn set_own(&mut self, rel: &str, own: super::marks::NoteOwn) -> bool {
+        // Checked once, not at every step of a slider.
+        (!self.marks.own(rel).is_empty() || self.markable(rel)) && self.marks.set_own(rel, own)
+    }
+
     /// Put the note at `rel` at `at` among the starred ones, starring it if
     /// it isn't yet.
     pub fn place_starred(&mut self, rel: &str, at: At<&str>) -> bool {

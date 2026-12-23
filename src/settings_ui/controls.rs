@@ -161,12 +161,28 @@ pub(super) fn row<T: PartialEq>(
     default: T,
     edit: impl FnOnce(&mut Ui, &mut T) -> Response,
 ) -> Response {
-    let changed = *value != default;
+    let changed = (*value != default).then_some(DEFAULT);
     let (caption, reset, control) = layout_row(ui, label, help, changed, |ui| edit(ui, value));
     if reset {
         *value = default;
     }
     control.labelled_by(caption.id)
+}
+
+/// A setting of one note or list: its `own` choice, or the app's
+/// while it has none. The arrow shows, and gives up, a choice of its own.
+pub(super) fn own_row<T: PartialEq + Copy>(ui: &mut Ui, label: &str, own: &mut Option<T>, app: T, edit: impl FnOnce(&mut Ui, &mut T) -> Response) {
+    let shown = own.unwrap_or(app);
+    let mut value = shown;
+    let changed = own.is_some().then_some("Use the app's setting");
+    let (caption, reset, control) = layout_row(ui, label, None, changed, |ui| edit(ui, &mut value));
+    if value != shown {
+        *own = Some(value);
+    }
+    if reset {
+        *own = None;
+    }
+    control.labelled_by(caption.id);
 }
 
 /// A row with a switch.
@@ -188,7 +204,7 @@ pub(super) fn switch_row_if(ui: &mut Ui, label: &str, help: Option<&str>, value:
 
 /// A row whose control is an action rather than a value (a button).
 pub(super) fn action_row(ui: &mut Ui, label: &str, help: Option<&str>, add: impl FnOnce(&mut Ui) -> Response) -> Response {
-    let (caption, _, control) = layout_row(ui, label, help, false, add);
+    let (caption, _, control) = layout_row(ui, label, help, None, add);
     control.labelled_by(caption.id)
 }
 
@@ -236,8 +252,9 @@ fn description(ui: &mut Ui, text: &str) {
 
 /// Lays out one row: the label and description on the left, vertically
 /// centred, and the control on the right. Returns the label, whether its
-/// reset arrow was clicked, and the control.
-fn layout_row(ui: &mut Ui, label: &str, help: Option<&str>, changed: bool, control: impl FnOnce(&mut Ui) -> Response) -> (Response, bool, Response) {
+/// reset arrow was clicked, and the control. `changed`: what that arrow
+/// does, while there is something to undo.
+fn layout_row(ui: &mut Ui, label: &str, help: Option<&str>, changed: Option<&str>, control: impl FnOnce(&mut Ui) -> Response) -> (Response, bool, Response) {
     #[cfg(test)]
     DRAWN.with(|d| d.borrow_mut().push(label.to_owned()));
     divider(ui);
@@ -262,7 +279,7 @@ fn layout_row(ui: &mut Ui, label: &str, help: Option<&str>, changed: bool, contr
     let caption = ui.interact(title_rect, ui.id().with(("settings.label", label)), egui::Sense::hover());
     caption.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Label, true, label));
     let arrow = egui::Rect::from_min_size(egui::pos2(title_rect.right() + 4.0, title_rect.center().y - 9.0), egui::vec2(20.0, 18.0));
-    let reset = ui.scope_builder(egui::UiBuilder::new().max_rect(arrow), |ui| reset_arrow(ui, label, changed)).inner;
+    let reset = ui.scope_builder(egui::UiBuilder::new().max_rect(arrow), |ui| undo_arrow(ui, label, changed)).inner;
     if ui.is_rect_visible(rect) {
         ui.painter().galley(title_rect.min, title, text_color);
         if let Some(desc) = desc {
@@ -296,10 +313,16 @@ const DESCRIPTION_SIZE: f32 = 13.0;
 /// The arrow that puts a setting back to its default. It holds its place
 /// while hidden, so nothing beside it moves.
 pub(super) fn reset_arrow(ui: &mut Ui, label: &str, changed: bool) -> bool {
+    undo_arrow(ui, label, changed.then_some(DEFAULT))
+}
+
+/// What the arrow does in Settings.
+const DEFAULT: &str = "Restore the default";
+
+/// [`reset_arrow`], shown while there is something it `does`.
+fn undo_arrow(ui: &mut Ui, label: &str, does: Option<&str>) -> bool {
     let (_, rect) = ui.allocate_space(egui::vec2(20.0, 18.0));
-    if !changed {
-        return false;
-    }
+    let Some(does) = does else { return false };
     let id = egui::Id::new(("settings.reset", label));
     let response = ui.interact(rect, id, egui::Sense::click());
     response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, ui.is_enabled(), format!("Reset {label}")));
@@ -323,7 +346,7 @@ pub(super) fn reset_arrow(ui: &mut Ui, label: &str, changed: bool) -> bool {
     ));
     painter.line_segment([p(1.0, 5.0), p(-1.0, 5.0)], stroke);
     response.on_hover_ui(|ui| {
-        ui.label(format!("Restore the default for {label}"));
+        ui.label(format!("{does} for {label}"));
     })
     .clicked()
 }

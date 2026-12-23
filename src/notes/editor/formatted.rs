@@ -38,7 +38,7 @@ use super::{
 };
 use crate::customize::Tool;
 use crate::icons::{self, Icon};
-use crate::model::{ImageDisplay, Settings};
+use crate::model::{ImageDisplay, NoteLook, Settings};
 use crate::notes::{
     images::{
         links::{self, split_alt},
@@ -3049,6 +3049,7 @@ pub(super) fn show(
     ed: &mut EditorState,
     root: &Path,
     settings: &Settings,
+    look: NoteLook,
     keymap: &Keymap,
     active: Active,
     palette_open: bool,
@@ -3062,7 +3063,7 @@ pub(super) fn show(
         f.rel = note.rel.as_str().into();
     }
     f.sync(&note.text);
-    let style = Style::from_ui(ui, settings);
+    let style = Style::from_ui(ui, look.font_size);
     let rel = Rc::clone(&f.rel);
     let broken = move |link: &Link, label: &str| links.is_some_and(|l| l.index.broken(link.target(label), &rel));
     let mut cx = Cx {
@@ -3203,7 +3204,7 @@ pub(super) fn show(
     scroll.show(ui, |ui| {
         let avail = ui.available_width();
         let gutter = (avail * 0.05).clamp(8.0, 32.0);
-        let width = (avail - 2.0 * gutter).min(settings.editor_max_width).max(MIN_WRAP * 2.0);
+        let width = (avail - 2.0 * gutter).min(look.max_width).max(MIN_WRAP * 2.0);
         ui.add_space(14.0);
         let left = ui.max_rect().left() + ((avail - width) / 2.0).max(0.0);
         let origin = egui::pos2(left.round(), ui.cursor().top().round());
@@ -3213,7 +3214,7 @@ pub(super) fn show(
         let room = (ui.clip_rect().height() * 0.4).max(48.0);
         // Notebook paper is ruled across the whole page, margins included.
         let page: Rangef = ui.max_rect().x_range();
-        let slot = settings.editor_notebook_paper.then(|| paper::reserve(ui));
+        let slot = look.paper.then(|| paper::reserve(ui));
         f.rules = slot.map(|_| paper::Lines::new(ui, page));
         let (area, _) = ui.allocate_exact_size(vec2(avail, f.total + room), Sense::hover());
         f.paint(ui, origin, width, &style, &mut cx, area, &mut pics);
@@ -4232,7 +4233,7 @@ mod tests {
         let root = h.with_notes("broken", &[("Math/Vectors.md", "")]);
         h.click_end(FieldKey::body(2));
         h.frame(Vec::new());
-        let red = Style::from_ui(&egui::Ui::new(h.ctx.clone(), Id::new("t"), UiBuilder::new()), &h.settings).broken;
+        let red = Style::from_ui(&egui::Ui::new(h.ctx.clone(), Id::new("t"), UiBuilder::new()), h.settings.editor_font_size).broken;
         let colors = h.colors_of("Fine Vectors");
         assert_eq!(colors.iter().filter(|c| **c == red).count(), 1, "only the missing note's link: {colors:?}");
         assert_eq!(h.rules(), 0);

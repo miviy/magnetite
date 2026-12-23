@@ -110,7 +110,7 @@ fn nothing_is_marked_while_turned_off() {
     use_words(&[]);
     let text = "asdf qwer";
     assert_eq!(misspelled(text, &[0..text.len()], None).len(), 2);
-    set_enabled(false);
+    set_enabled(false, false);
     assert!(!active());
     assert!(misspelled(text, &[0..text.len()], None).is_empty());
     assert!(suggestions("asdf").is_empty());

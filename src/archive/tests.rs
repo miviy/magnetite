@@ -96,6 +96,8 @@ fn groups_travel_together_and_a_used_placeholder_is_never_deleted() {
     let t = st.store.add_task(list, "Draft");
     let cal = st.events.default_calendar;
     let e = st.events.insert(Event::new(cal, "Meeting", st.now, st.now + chrono::Duration::minutes(45)));
+    let own = crate::model::ListOwn { view: Some(crate::model::ViewMode::Plan), compact_rows: Some(true), ..Default::default() };
+    st.store.list_mut(list).unwrap().own = own;
     apply(&mut st, &[Key::Active(Kind::Lists, list), Key::Active(Kind::Calendars, cal)], false);
     assert!(st.store.task(t).is_none() && st.events.event(e).is_none());
     let new = st.store.add_task(st.store.inbox_id(), "Keep me");
@@ -105,6 +107,7 @@ fn groups_travel_together_and_a_used_placeholder_is_never_deleted() {
     assert_eq!(st.events.event(e).unwrap().calendar, cal);
     assert_eq!(st.events.default_calendar, cal);
     assert_eq!(st.store.task(t).unwrap().list, list);
+    assert_eq!(st.store.list(list).unwrap().own, own);
     assert_ne!(st.store.task(new).unwrap().list, list);
 }
 
@@ -376,10 +379,14 @@ fn a_list_comes_back_after_one_of_its_tasks_did_with_other_folders() {
     st.store.list_mut(list).unwrap().folders.reverse();
     let b = st.store.add_task_in(TaskPlace { list, folder: Some(homework) }, "Sheet");
     apply(&mut st, &[Key::Active(Kind::Lists, list)], false);
+    let own = crate::model::ListOwn { sort: Some(crate::model::SortBy::Due), ..Default::default() };
     for kind in [Kind::Tasks, Kind::Lists] {
         let key = keys(&st, true).into_iter().find(|k| matches!(k, Key::Record(x, ..) if *x == kind)).unwrap();
         assert_eq!(run(&mut st, &[key], true, false).moved, 1);
+        // Set while only the task is back: still the same list.
+        st.store.list_mut(list).unwrap().own = own;
     }
+    assert_eq!(st.store.list(list).unwrap().own, own);
     assert!(keys(&st, true).is_empty());
     assert_eq!(st.store.task(a).unwrap().folder, Some(tests));
     assert_eq!(st.store.task(b).unwrap().folder, Some(homework));

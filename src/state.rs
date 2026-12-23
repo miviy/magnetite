@@ -12,8 +12,9 @@ pub use crate::model::Smart;
 use crate::events::EventStore;
 use crate::history::events::EventHistory;
 use crate::history::tasks::TaskHistory;
-use crate::model::{self, Id, Priority, Settings, SortBy, StartSection, Task, TaskPlace, TaskStore};
+use crate::model::{self, Id, ListOwn, NoteLook, Priority, Settings, SortBy, StartSection, Task, TaskPlace, TaskStore, ViewMode};
 use crate::notes::editor::EditorState;
+use crate::notes::marks::NoteOwn;
 use crate::notes::store::{NoteStore, OpenNote};
 use crate::notes::ui::NotesUi;
 use crate::palette::Palette;
@@ -273,6 +274,8 @@ pub struct AppState {
     pub settings_tab: crate::settings_ui::SettingsTab,
     /// A page was asked for (`settings_ui::open_tab`): show it rather than search results.
     pub settings_tab_asked: bool,
+    /// The note or list whose own settings are open.
+    pub item_settings: Option<crate::settings_ui::Item>,
     /// Hide sidebar + detail panel (distraction-free writing / focus).
     pub focus_mode: bool,
     /// Request keyboard focus on the quick-add field next frame.
@@ -475,6 +478,7 @@ impl AppState {
             confirm: None,
             name_dialog: None,
             show_settings: false,
+            item_settings: None,
             settings_tab: Default::default(),
             settings_tab_asked: false,
             focus_mode: false,
@@ -756,10 +760,101 @@ impl AppState {
         }
     }
 
-    /// Does the current selection show its completed tasks (Settings > Tasks
-    /// > Show completed tasks)? The Completed list always does.
+    // The task view's settings: those of the list it shows where that list
+    // has its own, else the app's. Changing one from the view (its header, a
+    // shortcut, the palette) changes the one in effect.
+
+    pub fn list_own(&self) -> ListOwn {
+        self.selection.within_list().and_then(|id| self.store.list(id)).map(|l| l.own).unwrap_or_default()
+    }
+
+    pub fn view(&self) -> ViewMode {
+        self.list_own().view.unwrap_or(self.settings.view)
+    }
+
+    pub fn sort(&self) -> SortBy {
+        self.list_own().sort.unwrap_or(self.settings.sort)
+    }
+
+    pub fn show_completed_setting(&self) -> bool {
+        self.list_own().show_completed.unwrap_or(self.settings.show_completed)
+    }
+
+    pub fn compact_task_rows(&self) -> bool {
+        self.list_own().compact_rows.unwrap_or(self.settings.compact_task_rows)
+    }
+
+    /// Change that list's own choice if it has one, else the app's.
+    fn set_shown<T: PartialEq>(&mut self, list: Option<Id>, value: T, own: impl Fn(&mut ListOwn) -> &mut Option<T>, app: impl Fn(&mut Settings) -> &mut T) {
+        let mut shown = list.and_then(|id| self.store.list(id)).map(|l| l.own).unwrap_or_default();
+        match (own(&mut shown), list) {
+            (Some(now), Some(id)) => {
+                if *now != value {
+                    *now = value;
+                    if let Some(list) = self.store.list_mut(id) {
+                        list.own = shown;
+                    }
+                }
+            }
+            _ => {
+                let now = app(&mut self.settings);
+                if *now != value {
+                    *now = value;
+                    self.settings_dirty = true;
+                }
+            }
+        }
+    }
+
+    pub fn set_view(&mut self, view: ViewMode) {
+        self.set_shown(self.selection.within_list(), view, |o| &mut o.view, |s| &mut s.view);
+    }
+
+    pub fn set_sort(&mut self, sort: SortBy) {
+        self.set_shown(self.selection.within_list(), sort, |o| &mut o.sort, |s| &mut s.sort);
+    }
+
+    pub fn set_show_completed(&mut self, on: bool) {
+        self.set_shown(self.selection.within_list(), on, |o| &mut o.show_completed, |s| &mut s.show_completed);
+    }
+
+    /// Hide the folders inside a list from the sidebar: this list's if it has
+    /// its own choice, else every list's.
+    pub fn hide_sidebar_folders(&mut self, list: Id) {
+        self.set_shown(Some(list), false, |o| &mut o.sidebar_folders, |s| &mut s.sidebar_list_folders);
+    }
+
+    /// How the open note is shown: with its own settings over the app's.
+    pub fn note_look(&self) -> NoteLook {
+        let own = self.open_note.as_ref().map(|n| self.notes.marks.own(&n.rel)).unwrap_or_default();
+        self.settings.note_look(own)
+    }
+
+    /// Change the open note's own choice if it has one, else the app's.
+    pub fn toggle_note_look(&mut self, own: impl Fn(&mut NoteOwn) -> &mut Option<bool>, app: impl Fn(&mut Settings) -> &mut bool) {
+        if let Some(rel) = self.open_note.as_ref().map(|n| n.rel.as_str()) {
+            let mut shown = self.notes.marks.own(rel);
+            if let Some(on) = own(&mut shown) {
+                *on = !*on;
+                self.notes.set_own(rel, shown);
+                return;
+            }
+        }
+        let on = app(&mut self.settings);
+        *on = !*on;
+        self.settings_dirty = true;
+    }
+
+    /// A dialog, or the palette, has the keyboard.
+    pub fn dialog_open(&self) -> bool {
+        self.show_settings || self.item_settings.is_some() || self.confirm.is_some() || self.name_dialog.is_some() || self.palette.open
+    }
+
+    /// Does the current selection show its completed tasks? By the setting in
+    /// effect (Settings > Tasks > Show completed tasks, or the list's own);
+    /// the Completed list always does.
     pub fn shows_completed(&self) -> bool {
-        self.settings.show_completed || self.selection == Selection::Smart(Smart::Completed)
+        self.show_completed_setting() || self.selection == Selection::Smart(Smart::Completed)
     }
 
     /// Tasks for the current selection, filtered and sorted.
@@ -777,7 +872,7 @@ impl AppState {
             .filter(|t| show_done || !t.is_done())
             .filter(|t| matches(t))
             .collect();
-        sort_tasks(&mut v, self.settings.sort, &self.selection);
+        sort_tasks(&mut v, self.sort(), &self.selection);
         v
     }
 

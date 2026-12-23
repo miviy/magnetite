@@ -544,12 +544,50 @@ pub struct List {
     /// Its folders are folded away in the sidebar.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub folders_collapsed: bool,
+    /// What this list shows its own way (its Settings, by right-clicking it).
+    #[serde(default, skip_serializing_if = "ListOwn::is_empty", deserialize_with = "read_own")]
+    pub own: ListOwn,
 }
 
 impl List {
     pub fn task_folder(&self, id: Id) -> Option<&TaskFolder> {
         self.folders.iter().find(|f| f.id == id)
     }
+}
+
+/// A list's own settings. What is `None` follows the app's settings. They are
+/// part of the list, so they go wherever it does (renames, the archive).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ListOwn {
+    #[serde(skip_serializing_if = "Option::is_none", deserialize_with = "read_known")]
+    pub view: Option<ViewMode>,
+    #[serde(skip_serializing_if = "Option::is_none", deserialize_with = "read_known")]
+    pub sort: Option<SortBy>,
+    #[serde(skip_serializing_if = "Option::is_none", deserialize_with = "read_known")]
+    pub show_completed: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none", deserialize_with = "read_known")]
+    pub compact_rows: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none", deserialize_with = "read_known")]
+    pub sidebar_folders: Option<bool>,
+}
+
+impl ListOwn {
+    pub fn is_empty(&self) -> bool {
+        *self == Self::default()
+    }
+}
+
+/// A choice this build can't read (a newer one, a hand-edited one) counts as
+/// not made. It must not make the file it is in unreadable.
+pub(crate) fn read_known<'de, D: serde::Deserializer<'de>, T: serde::de::DeserializeOwned>(d: D) -> Result<Option<T>, D::Error> {
+    let value = serde_json::Value::deserialize(d)?;
+    Ok(serde_json::from_value(value).ok())
+}
+
+/// The same for a list's settings as a whole.
+fn read_own<'de, D: serde::Deserializer<'de>>(d: D) -> Result<ListOwn, D::Error> {
+    Ok(read_known(d)?.unwrap_or_default())
 }
 
 pub fn default_list_color() -> [u8; 3] {
@@ -712,6 +750,10 @@ impl ImageDisplay {
     }
 }
 
+/// Size of note text, in points.
+pub const NOTE_FONT_SIZE: std::ops::RangeInclusive<f32> = 8.0..=40.0;
+/// Widest the text column of a note gets, in points.
+pub const NOTE_WIDTH: std::ops::RangeInclusive<f32> = 300.0..=4000.0;
 /// Image width as a share of the text column, in percent.
 pub const IMAGE_WIDTH_PCT: std::ops::RangeInclusive<u8> = 10..=100;
 /// Tallest an image is shown, in points.
@@ -1079,9 +1121,10 @@ pub struct Settings {
     pub editor_show_outline: bool,
     /// Edit notes as Markdown source instead of formatted text.
     pub editor_markdown: bool,
-    /// Editor body font size in points.
+    /// Editor body font size in points ([`NOTE_FONT_SIZE`]).
     pub editor_font_size: f32,
-    /// Maximum width of the note text column (readability), in points.
+    /// Maximum width of the note text column (readability), in points
+    /// ([`NOTE_WIDTH`]).
     pub editor_max_width: f32,
     /// Typing `[[` in a note lists notes and headings to link to.
     pub link_suggestions: bool,
@@ -1171,7 +1214,7 @@ pub struct Settings {
     /// [`StartSection::Last`] (a [`StartSection::id`] other than "last").
     pub last_section: String,
     /// Folder-relative navigation for "Where I left off".
-    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "read_resume")]
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "read_known")]
     pub resume: Option<crate::state::Resume>,
     /// Show times as 15:30 instead of 3:30pm.
     pub clock_24h: bool,
@@ -1271,6 +1314,19 @@ pub struct Settings {
 /// Longest lead of an automatic reminder, in days.
 pub const MAX_REMINDER_DAYS: u32 = 28;
 
+/// How one note is shown and edited: the app's settings, and over them the
+/// note's own ([`Settings::note_look`]).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct NoteLook {
+    /// Edit its Markdown source instead of formatted text.
+    pub markdown: bool,
+    pub font_size: f32,
+    pub max_width: f32,
+    pub paper: bool,
+    pub outline: bool,
+    pub spell_check: bool,
+}
+
 impl Settings {
     /// When a task due then reminds on its own: the early moment, and the
     /// one it falls back to when that has passed (the due time, or the
@@ -1355,6 +1411,18 @@ impl Settings {
         crate::theme::Density::from_id(&self.density)
     }
 
+    /// How a note with these settings of its `own` looks.
+    pub fn note_look(&self, own: crate::notes::marks::NoteOwn) -> NoteLook {
+        NoteLook {
+            markdown: own.markdown.unwrap_or(self.editor_markdown),
+            font_size: own.font_size.unwrap_or(self.editor_font_size),
+            max_width: own.max_width.unwrap_or(self.editor_max_width),
+            paper: own.paper.unwrap_or(self.editor_notebook_paper),
+            outline: own.outline.unwrap_or(self.editor_show_outline),
+            spell_check: own.spell_check.unwrap_or(self.spell_check),
+        }
+    }
+
     /// What the Plan view shows.
     pub fn plan_span(&self) -> crate::plan::Span {
         crate::plan::Span::from_id(&self.plan_span)
@@ -1375,12 +1443,6 @@ impl Settings {
     pub fn daily_notebook(&self) -> String {
         clean_notebook_name(&self.daily_notebook).unwrap_or_else(|| DEFAULT_DAILY_NOTEBOOK.to_owned())
     }
-}
-
-// Navigation is optional. A newer choice must not reset unrelated settings.
-fn read_resume<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<crate::state::Resume>, D::Error> {
-    let value = serde_json::Value::deserialize(d)?;
-    Ok(serde_json::from_value(value).ok())
 }
 
 impl Default for Settings {
@@ -1764,7 +1826,7 @@ impl TaskStore {
         let id = self.alloc_id();
         let order = self.lists.iter().map(|l| l.order).max().unwrap_or(0).saturating_add(1);
         let color = LIST_COLORS[(self.lists.len()) % LIST_COLORS.len()];
-        self.lists.push(List { archive_identity: None, created: Some(Local::now().naive_local()), id, folder, name: clean_name(name, "List"), color, order, folders: Vec::new(), folders_collapsed: false });
+        self.lists.push(List { archive_identity: None, created: Some(Local::now().naive_local()), id, folder, name: clean_name(name, "List"), color, order, folders: Vec::new(), folders_collapsed: false, own: ListOwn::default() });
         self.dirty = true;
         id
     }
@@ -2339,6 +2401,21 @@ pub fn clean_name(name: &str, fallback: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_lists_own_settings_never_make_the_tasks_unreadable() {
+        let read = |json: &str| serde_json::from_str::<List>(json).unwrap();
+        let old = read(r#"{"id":1,"name":"A"}"#);
+        assert!(old.own.is_empty() && !serde_json::to_string(&old).unwrap().contains("own"));
+        let own = ListOwn { view: Some(ViewMode::Plan), sort: Some(SortBy::Due), ..Default::default() };
+        let list = List { own, ..old };
+        assert_eq!(read(&serde_json::to_string(&list).unwrap()).own, own);
+        let newer = read(r#"{"id":1,"name":"A","own":{"view":"Timeline","sort":"Due","compact_rows":3,"later":true}}"#);
+        assert_eq!(newer.own, ListOwn { sort: Some(SortBy::Due), ..Default::default() });
+        for own in ["null", "3", r#""List""#, "[1]"] {
+            assert!(read(&format!(r#"{{"id":1,"name":"A","own":{own}}}"#)).own.is_empty(), "{own}");
+        }
+    }
 
     fn d(y: i32, m: u32, day: u32) -> NaiveDate {
         NaiveDate::from_ymd_opt(y, m, day).unwrap()

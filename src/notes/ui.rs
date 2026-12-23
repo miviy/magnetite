@@ -413,6 +413,8 @@ enum Action {
     /// Put a note at a place among the starred ones, starring it if it
     /// isn't yet.
     PlaceStarred(String, At<String>),
+    /// Show the settings a note has of its own.
+    Settings(String),
     CommitRename,
     CancelRename,
     /// Ask the name of a new notebook or folder in this folder.
@@ -795,7 +797,7 @@ fn tick(ui: &egui::Ui, st: &mut AppState) {
     }
     // A mouse's back and forward buttons work like the shortcuts (and are
     // gone to after the page is drawn, in `leave`).
-    if !st.notes_ui.show_trash && st.confirm.is_none() && !st.palette.open {
+    if !st.notes_ui.show_trash && st.item_settings.is_none() && st.confirm.is_none() && !st.palette.open {
         let (back, forward) = ctx.input(|i| {
             (i.pointer.button_pressed(egui::PointerButton::Extra1), i.pointer.button_pressed(egui::PointerButton::Extra2))
         });
@@ -1403,6 +1405,14 @@ fn mark_items(ui: &mut egui::Ui, rel: &str, marks: &NoteMarks, [pin_keys, star_k
     }
 }
 
+/// Opens the settings the note has of its own.
+fn settings_item(ui: &mut egui::Ui, rel: &str, actions: &mut Vec<Action>) {
+    if ui.button("Note settings\u{2026}").on_hover_text("Its own text size, width, paper and more").clicked() {
+        actions.push(Action::Settings(rel.to_owned()));
+        ui.close();
+    }
+}
+
 fn tree_row(ui: &mut egui::Ui, e: &NoteEntry, rc: &RowCtx, rename: &mut Option<Rename>, actions: &mut Vec<Action>) {
     let width = ui.available_width();
     let indent_x = 6.0 + e.depth as f32 * INDENT;
@@ -1586,6 +1596,9 @@ fn item_menu(ui: &mut egui::Ui, e: &NoteEntry, rc: &RowCtx, starred: Option<&[&s
     if !e.is_dir && rc.tasks_on && ui.button("Create task from note").clicked() {
         actions.push(Action::CreateTask(e.rel.clone()));
         ui.close();
+    }
+    if !e.is_dir {
+        settings_item(ui, &e.rel, actions);
     }
     ui.separator();
     if ui.button(if e.is_dir { "Archive notes in folder…" } else { "Archive" }).clicked() {
@@ -1840,7 +1853,7 @@ fn note_page(ui: &mut egui::Ui, st: &mut AppState) {
     }
     // The side panel holds the outline (in formats that have one) and the
     // notes that link here.
-    let outline = st.settings.editor_show_outline && format.has_outline();
+    let outline = st.note_look().outline && format.has_outline();
     if outline && wide {
         if let Some(note) = st.open_note.as_ref() {
             refresh_outline(&mut st.notes_ui.outline, note, format);
@@ -1957,7 +1970,8 @@ fn view_controls(ui: &mut egui::Ui, st: &mut AppState, pal: &Palette, wide: bool
     let print_keys = st.keymap.hint(Shortcut::PrintNote);
     let pictures = format == Format::Markdown;
     // Markdown can be edited formatted or as its source.
-    let source = pictures.then_some(st.settings.editor_markdown);
+    let look = st.note_look();
+    let source = pictures.then_some(look.markdown);
     let keys = [rename_keys.as_str(), history_keys.as_str(), print_keys.as_str()];
     let mark_keys = [st.keymap.hint(Shortcut::PinNote), st.keymap.hint(Shortcut::StarNote)];
     egui::Popup::menu(&more).show(|ui| {
@@ -1975,7 +1989,7 @@ fn view_controls(ui: &mut egui::Ui, st: &mut AppState, pal: &Palette, wide: bool
     }
 
     if format.has_outline() {
-        let shown = st.settings.editor_show_outline && wide;
+        let shown = look.outline && wide;
         let tip = if format == Format::Latex { "Show or hide the section outline" } else { "Show or hide the heading outline" };
         let outline = ui.add_enabled_ui(wide, |ui| icons::button(ui, Icon::Outline, shown, tip)).inner;
         if outline.on_disabled_hover_text("Outline (needs a wider window)").clicked() {
@@ -2139,7 +2153,7 @@ fn more_menu(
     }
     if let Some(source) = source {
         let item = egui::Button::selectable(source, "Edit Markdown source");
-        if ui.add(item).on_hover_text("Edit the Markdown with its symbols instead of formatted text (for every note; also in Settings)").clicked() {
+        if ui.add(item).on_hover_text("Edit the Markdown with its symbols instead of formatted text (for every note, unless this one has its own setting)").clicked() {
             actions.push(Action::ToggleMarkdownSource);
         }
     }
@@ -2158,6 +2172,7 @@ fn more_menu(
     if tasks_on && ui.button("Make a task from this note").on_hover_text("Adds a task to the Inbox that links here").clicked() {
         actions.push(Action::CreateTask(rel.to_string()));
     }
+    settings_item(ui, rel, actions);
     ui.separator();
     if ui.button("Archive").clicked() {
         actions.push(Action::Archive(rel.to_string()));
@@ -2379,13 +2394,12 @@ fn apply(ui: &egui::Ui, st: &mut AppState, action: Action) {
             }
         }
         Action::ToggleMarkdownSource => {
-            st.settings.editor_markdown = !st.settings.editor_markdown;
-            st.settings_dirty = true;
+            st.toggle_note_look(|o| &mut o.markdown, |s| &mut s.editor_markdown);
         }
         Action::ToggleOutline => {
-            st.settings.editor_show_outline = !st.settings.editor_show_outline;
-            st.settings_dirty = true;
+            st.toggle_note_look(|o| &mut o.outline, |s| &mut s.editor_show_outline);
         }
+        Action::Settings(rel) => st.item_settings = Some(crate::settings_ui::Item::Note(rel)),
         Action::ToggleReading => editor::toggle_mode(&mut st.editor),
         Action::JumpTo(c) => editor::jump_to(&mut st.editor, c),
         Action::OpenAt(rel, at) => {
@@ -2897,6 +2911,12 @@ pub(crate) fn relocate_auto_names(st: &mut AppState, old: &str, new: Option<&str
 fn path_changed(st: &mut AppState, old: &str, new: &str) {
     follow_question(st, old, new);
     follow_daily(st, old, new);
+    // Its settings may be open: a new note is renamed after its first line.
+    if let Some(crate::settings_ui::Item::Note(rel)) = &mut st.item_settings {
+        if let Some(moved) = rewrite_rel(old, new, rel) {
+            *rel = moved;
+        }
+    }
     relocate_auto_names(st, old, Some(new));
     // Image files that went along: files first, then the note or folder.
     let mut moved = std::mem::take(&mut st.notes.image_moves);

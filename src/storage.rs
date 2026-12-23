@@ -837,13 +837,13 @@ impl Storage {
     /// Load which notes are pinned and starred, as [`Self::load_note_order`]
     /// does the order.
     pub fn load_note_marks(&self) -> (NoteMarks, Option<String>) {
-        let (marks, error) = self.read_about_notes::<NoteMarks>(&self.note_marks_path(), &self.note_marks_unreadable, "which notes are pinned and starred", true);
+        let (marks, error) = self.read_about_notes::<NoteMarks>(&self.note_marks_path(), &self.note_marks_unreadable, "which notes are pinned or starred, and their own settings", true);
         (marks.bounded(), error)
     }
 
     /// The same, changing nothing (see [`Self::peek_note_order`]).
     pub fn peek_note_marks(&self) -> (NoteMarks, Option<String>) {
-        let (marks, error) = self.read_about_notes::<NoteMarks>(&self.note_marks_path(), &self.note_marks_unreadable, "which notes are pinned and starred", false);
+        let (marks, error) = self.read_about_notes::<NoteMarks>(&self.note_marks_path(), &self.note_marks_unreadable, "which notes are pinned or starred, and their own settings", false);
         (marks.bounded(), error)
     }
 
@@ -886,8 +886,8 @@ impl Storage {
         Ok(())
     }
 
-    /// Save the pinned and starred notes if they changed; clears the dirty
-    /// flag on success.
+    /// Save the pinned and starred notes, and notes' own settings, if they
+    /// changed; clears the dirty flag on success.
     pub fn save_note_marks(&self, marks: &mut NoteMarks) -> io::Result<()> {
         if !marks.dirty {
             return Ok(());
@@ -1198,10 +1198,10 @@ pub fn sanitize_settings(mut s: Settings) -> Settings {
     if !(0.2..=5.0).contains(&s.zoom) || !s.zoom.is_finite() {
         s.zoom = d.zoom;
     }
-    if !(8.0..=40.0).contains(&s.editor_font_size) || !s.editor_font_size.is_finite() {
+    if !crate::model::NOTE_FONT_SIZE.contains(&s.editor_font_size) {
         s.editor_font_size = d.editor_font_size;
     }
-    if !(300.0..=4000.0).contains(&s.editor_max_width) || !s.editor_max_width.is_finite() {
+    if !crate::model::NOTE_WIDTH.contains(&s.editor_max_width) {
         s.editor_max_width = d.editor_max_width;
     }
     if !(3..=15).contains(&s.link_suggestion_rows) {
@@ -1526,7 +1526,7 @@ mod tests {
 
         fs::write(storage.note_marks_path(), b"[broken").unwrap();
         let (marks, error) = storage.peek_note_marks();
-        assert!(error.unwrap().contains("pinned and starred") && !marks.is_starred("B.md"));
+        assert!(error.unwrap().contains("pinned or starred") && !marks.is_starred("B.md"));
         assert_eq!(fs::read(storage.note_marks_path()).unwrap(), b"[broken", "left for the window");
         assert!(storage.load_note_marks().1.unwrap().contains("The file is kept at"));
         assert!(!storage.note_marks_path().exists());

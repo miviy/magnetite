@@ -55,8 +55,8 @@ enum Row {
 }
 
 /// What a preview shows: the selection, whether changes are marked, the
-/// note's current text (by hash) and the format it is styled in.
-type PreviewKey = (Option<usize>, bool, u64, Format);
+/// note's current text (by hash), and the format and text size it is styled in.
+type PreviewKey = (Option<usize>, bool, u64, Format, f32);
 
 struct Preview {
     key: PreviewKey,
@@ -360,17 +360,18 @@ fn bar(ui: &mut egui::Ui, st: &AppState, pal: &Palette, act: &mut Option<Act>) {
     });
 }
 
-/// Rebuild the preview when the selection, the changes toggle or the note's
-/// text changed.
+/// Rebuild the preview when the selection, the changes toggle, the note's
+/// text or its text size changed.
 fn refresh_preview(ui: &egui::Ui, st: &mut AppState) {
     let Some(note) = st.open_note.as_ref() else { return };
     let Some(view) = st.notes_ui.history.as_ref() else { return };
     let format = Format::of(&view.rel).unwrap_or_default().editing(st.settings.markdown_in_text);
-    let key = (view.selected, view.show_changes, note.saved_hash, format);
+    let size = st.settings.note_look(st.notes.marks.own(&view.rel)).font_size;
+    let key = (view.selected, view.show_changes, note.saved_hash, format, size);
     if view.preview.as_ref().is_some_and(|p| p.key == key) {
         return;
     }
-    let style = Style::from_ui(ui, &st.settings);
+    let style = Style::from_ui(ui, size);
     let colors = ChangeColors::new(ui);
     let preview = build_preview(st, view, key, style, &colors);
     if let Some(view) = st.notes_ui.history.as_mut() {
@@ -527,9 +528,10 @@ fn paint_changes(mut job: LayoutJob, marks: &[(Range<usize>, Change)], colors: &
 }
 
 fn preview(ui: &mut egui::Ui, st: &mut AppState) {
-    let max_width = st.settings.editor_max_width;
+    let Some(view) = st.notes_ui.history.as_mut() else { return };
+    let max_width = st.settings.note_look(st.notes.marks.own(&view.rel)).max_width;
     let colors = ChangeColors::new(ui);
-    let Some(preview) = st.notes_ui.history.as_mut().and_then(|v| v.preview.as_mut()) else { return };
+    let Some(preview) = view.preview.as_mut() else { return };
     egui::ScrollArea::vertical().id_salt("note_history_preview").auto_shrink([false, false]).show(ui, |ui| {
         // The same column as the editor.
         let avail = ui.available_width();
@@ -654,7 +656,7 @@ mod tests {
         let ctx = egui::Context::default();
         let mut job = None;
         let _ = ctx.run_ui(Default::default(), |ui| {
-            let style = Style::from_ui(ui, &crate::model::Settings::default());
+            let style = Style::from_ui(ui, crate::model::Settings::default().editor_font_size);
             let shown = Shown::compare("**Bold** start\nkept", "**Bold** end\nkept");
             let colors = ChangeColors::new(ui);
             job = Some((paint_changes(markdown::highlight(&shown.text, style, &[], None), &shown.byte_marks, &colors), colors.added));

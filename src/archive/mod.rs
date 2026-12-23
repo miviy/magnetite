@@ -486,8 +486,9 @@ fn restore_records(st: &mut AppState, kind: Kind, keys: &[&Key], reopen: bool, r
                 Record::List(s) if committed => s.tasks,
                 Record::List(s) => {
                     // Its folders may differ: restoring one of its tasks alone
-                    // brings the list back as it was for that task.
-                    let same = |l: &List| *l == List { folders: l.folders.clone(), folders_collapsed: l.folders_collapsed, ..s.list.clone() };
+                    // brings the list back as it was for that task. So may its
+                    // own settings, changed since; the active list keeps those.
+                    let same = |l: &List| *l == List { folders: l.folders.clone(), folders_collapsed: l.folders_collapsed, own: l.own, ..s.list.clone() };
                     if next.list(s.list.id).is_some_and(|l| !same(l)) || (ids.contains(&s.list.id) && next.list(s.list.id).is_none()) {
                         report.warn(format!("{} is still archived. Its list ID is already used.", s.list.name));
                         continue;

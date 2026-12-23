@@ -110,17 +110,26 @@ fn load() -> Option<Box<dyn Checker>> {
     None
 }
 
-/// Follow Settings; called every frame. Turning it off unloads the checker
-/// and its dictionaries.
-pub fn set_enabled(on: bool) {
+/// Whether what is drawn next is checked. The note editor asks for its own
+/// note, which may have been opened in this very frame.
+pub fn check(on: bool) {
     SPELLER.with_borrow_mut(|s| {
         if s.on != on {
             s.on = on;
-            s.verdicts.clear();
             s.generation += 1;
-            if !on {
-                s.system = System::Unloaded;
-            }
+        }
+    });
+}
+
+/// Follow Settings; called every frame. `keep`: while it is off only for
+/// what is shown now (a note that isn't checked), so the checker stays
+/// ready. Otherwise turning it off unloads the checker and its dictionaries.
+pub fn set_enabled(on: bool, keep: bool) {
+    check(on);
+    SPELLER.with_borrow_mut(|s| {
+        if !on && !keep && !matches!(s.system, System::Unloaded) {
+            s.system = System::Unloaded;
+            s.verdicts.clear();
         }
     });
 }

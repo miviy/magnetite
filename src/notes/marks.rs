@@ -1,4 +1,5 @@
-//! The notes the user pinned and starred.
+//! What the user set about single notes: which are pinned, which are
+//! starred, and the settings a note has of its own.
 //!
 //! A pinned note shows at the top of the folder it is in; a starred one is
 //! also listed under Starred in the sidebar. The two are separate, and a
@@ -9,26 +10,70 @@
 //! `.trash/<name>` while it is there) and the archive (`.archive/<path>`).
 //! Marks of notes that are gone are dropped the next time one is set.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
 
 use super::path_key;
 use super::ui::{is_within, rewrite_rel};
-use crate::model::At;
+use crate::model::{read_known, At, NOTE_FONT_SIZE, NOTE_WIDTH};
 
 /// Most notes of each kind: far beyond real use, it only bounds a
 /// hand-edited file.
 const MAX_MARKS: usize = 10_000;
 
+/// A note's own settings (its Settings, by right-clicking it). What is `None`
+/// follows the app's settings ([`crate::model::Settings::note_look`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct NoteOwn {
+    #[serde(skip_serializing_if = "Option::is_none", deserialize_with = "read_known")]
+    pub markdown: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none", deserialize_with = "read_known")]
+    pub font_size: Option<f32>,
+    #[serde(skip_serializing_if = "Option::is_none", deserialize_with = "read_known")]
+    pub max_width: Option<f32>,
+    #[serde(skip_serializing_if = "Option::is_none", deserialize_with = "read_known")]
+    pub paper: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none", deserialize_with = "read_known")]
+    pub outline: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none", deserialize_with = "read_known")]
+    pub spell_check: Option<bool>,
+}
+
+impl NoteOwn {
+    pub fn is_empty(&self) -> bool {
+        *self == Self::default()
+    }
+
+    /// Without the sizes that Settings wouldn't offer.
+    fn bounded(self) -> Self {
+        Self {
+            font_size: self.font_size.filter(|v| NOTE_FONT_SIZE.contains(v)),
+            max_width: self.max_width.filter(|v| NOTE_WIDTH.contains(v)),
+            ..self
+        }
+    }
+}
+
+/// Each note's settings, without what can't be read: that must not cost the
+/// user the rest of the file.
+fn read_own<'de, D: serde::Deserializer<'de>>(d: D) -> Result<BTreeMap<String, NoteOwn>, D::Error> {
+    let notes: Option<BTreeMap<String, serde_json::Value>> = read_known(d)?;
+    Ok(notes.unwrap_or_default().into_iter().filter_map(|(p, own)| Some((p, serde_json::from_value(own).ok()?))).collect())
+}
+
 /// Paths are spelled the way they are compared (see `path_key`).
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct NoteMarks {
     #[serde(default)]
     pinned: BTreeSet<String>,
     /// In the order the Starred section lists them.
     #[serde(default)]
     starred: Vec<String>,
+    /// The settings of the notes that have their own.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty", deserialize_with = "read_own")]
+    own: BTreeMap<String, NoteOwn>,
     /// Changed since it was read or saved.
     #[serde(skip)]
     pub dirty: bool,
@@ -45,6 +90,13 @@ impl NoteMarks {
         Self {
             pinned: spelled(&mut self.pinned.into_iter()).into_iter().collect(),
             starred: spelled(&mut self.starred.into_iter()),
+            own: self
+                .own
+                .into_iter()
+                .map(|(p, own)| (path_key(&p).into_owned(), own.bounded()))
+                .filter(|(p, own)| !p.is_empty() && !own.is_empty())
+                .take(MAX_MARKS)
+                .collect(),
             dirty: self.dirty,
         }
     }
@@ -70,6 +122,37 @@ impl NoteMarks {
     /// ones there are to show.
     pub(super) fn starred_paths(&self) -> &[String] {
         &self.starred
+    }
+
+    /// The note's own settings: none of them, for most notes.
+    pub fn own(&self, rel: &str) -> NoteOwn {
+        if self.own.is_empty() {
+            return NoteOwn::default();
+        }
+        self.own.get(path_key(rel).as_ref()).copied().unwrap_or_default()
+    }
+
+    /// Some note has spelling checked by its own choice.
+    pub fn any_spell_checked(&self) -> bool {
+        self.own.values().any(|own| own.spell_check == Some(true))
+    }
+
+    /// Returns whether that changed anything.
+    pub(super) fn set_own(&mut self, rel: &str, own: NoteOwn) -> bool {
+        let own = own.bounded();
+        if self.own(rel) == own {
+            return false;
+        }
+        let key = path_key(rel);
+        if own.is_empty() {
+            self.own.remove(key.as_ref());
+        } else if self.own.len() < MAX_MARKS || self.own.contains_key(key.as_ref()) {
+            self.own.insert(key.into_owned(), own);
+        } else {
+            return false;
+        }
+        self.dirty = true;
+        true
     }
 
     /// Returns whether that changed anything.
@@ -121,7 +204,7 @@ impl NoteMarks {
     /// gone from there don't pass to it.
     pub fn follow(&mut self, old: &str, new: &str) {
         let (old, new) = (path_key(old), path_key(new));
-        if old == new || old.is_empty() || (self.pinned.is_empty() && self.starred.is_empty()) {
+        if old == new || old.is_empty() || self.len() == 0 {
             return;
         }
         self.forget(&new);
@@ -132,12 +215,24 @@ impl NoteMarks {
             self.pinned.remove(&from);
             self.pinned.insert(to);
         }
+        let moved: Vec<(String, String)> =
+            self.own.keys().filter_map(|p| Some((p.clone(), rewrite_rel(&old, &new, p)?))).collect();
+        self.dirty |= !moved.is_empty();
+        for (from, to) in moved {
+            if let Some(own) = self.own.remove(&from) {
+                self.own.insert(to, own);
+            }
+        }
         for path in &mut self.starred {
             if let Some(to) = rewrite_rel(&old, &new, path) {
                 *path = to;
                 self.dirty = true;
             }
         }
+    }
+
+    fn len(&self) -> usize {
+        self.pinned.len() + self.starred.len() + self.own.len()
     }
 
     /// Drop the marks of the item at `rel` and of everything in it.
@@ -148,10 +243,11 @@ impl NoteMarks {
 
     /// Keep only the marks of paths that `keep` says to.
     pub(super) fn retain(&mut self, keep: impl Fn(&str) -> bool) {
-        let before = self.pinned.len() + self.starred.len();
+        let before = self.len();
         self.pinned.retain(|p| keep(p));
         self.starred.retain(|p| keep(p));
-        self.dirty |= self.pinned.len() + self.starred.len() != before;
+        self.own.retain(|p, _| keep(p));
+        self.dirty |= self.len() != before;
     }
 }
 
@@ -163,7 +259,7 @@ mod tests {
         NoteMarks {
             pinned: pinned.iter().map(|s| (*s).to_owned()).collect(),
             starred: starred.iter().map(|s| (*s).to_owned()).collect(),
-            dirty: false,
+            ..Default::default()
         }
     }
 
@@ -223,5 +319,41 @@ mod tests {
         assert_eq!(back.bounded(), m);
         let edited: NoteMarks = serde_json::from_str(r#"{"starred":["B.md","","A.md","B.md"],"later":1}"#).unwrap();
         assert_eq!(edited.bounded(), marks(&[], &["B.md", "A.md"]));
+    }
+
+    #[test]
+    fn a_notes_own_settings_go_where_it_goes() {
+        let mut m = NoteMarks::default();
+        let big = NoteOwn { font_size: Some(24.0), paper: Some(true), ..Default::default() };
+        assert!(m.set_own("CS/A.md", big) && m.dirty && !m.set_own("CS/A.md", big));
+        assert_eq!((m.own("CS/A.md"), m.own("CS/B.md")), (big, NoteOwn::default()));
+        m.follow("CS", "School/CS");
+        m.follow("School/CS/A.md", ".trash/20261223-101500 A.md");
+        assert!(m.own("School/CS/A.md").is_empty());
+        m.follow(".trash/20261223-101500 A.md", "A.md");
+        assert_eq!(m.own("A.md"), big);
+        // Another note that comes to its place has none of them.
+        m.follow("B.md", "A.md");
+        assert!(m.own("A.md").is_empty());
+        // Giving up the last one leaves nothing behind.
+        assert!(m.set_own("C.md", big) && m.set_own("C.md", NoteOwn::default()));
+        assert_eq!(m.len(), 0);
+    }
+
+    #[test]
+    fn own_settings_round_trip_and_unreadable_ones_are_left_out() {
+        let mut m = marks(&["A.md"], &[]);
+        m.set_own("A.md", NoteOwn { markdown: Some(true), max_width: Some(500.0), ..Default::default() });
+        let json = serde_json::to_string(&m).unwrap();
+        assert!(json.contains(r#""own":{"A.md":{"markdown":true,"max_width":500.0}}"#), "{json}");
+        assert_eq!(serde_json::from_str::<NoteMarks>(&json).unwrap().bounded().own("A.md"), m.own("A.md"));
+        let edited = r#"{"pinned":["A.md"],"own":{"A.md":{"font_size":9000,"paper":"later","outline":false,"new":1},"B.md":{"max_width":-1}}}"#;
+        let edited = serde_json::from_str::<NoteMarks>(edited).unwrap().bounded();
+        assert_eq!(edited.own("A.md"), NoteOwn { outline: Some(false), ..Default::default() });
+        assert_eq!((edited.is_pinned("A.md"), edited.own.len()), (true, 1));
+        for (own, kept) in [(r#"{"A.md":null,"B.md":{"outline":false},"C.md":7}"#, 1), ("null", 0), ("[1]", 0)] {
+            let edited: NoteMarks = serde_json::from_str(&format!(r#"{{"pinned":["A.md"],"own":{own}}}"#)).unwrap();
+            assert_eq!((edited.is_pinned("A.md"), edited.own.len()), (true, kept), "{own}");
+        }
     }
 }

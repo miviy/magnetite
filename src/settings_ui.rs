@@ -34,6 +34,7 @@ mod archive_ui;
 mod controls;
 mod fonts;
 mod general;
+mod item;
 mod mcp;
 mod notes;
 mod pages;
@@ -43,6 +44,7 @@ pub use updates::ask as ask_about_backups;
 #[cfg(test)]
 mod tests_window;
 
+pub use item::{show_item, Item};
 pub use shortcuts::capture as capture_shortcut;
 
 /// A page of Settings. The order, names and icons are in `pages`.

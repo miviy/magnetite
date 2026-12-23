@@ -10,7 +10,7 @@ use super::controls::{
 use crate::customize::{self, LayoutItem, Tool};
 use crate::model::{
     clean_notebook_name, ImageDisplay, ImageStorage, Settings, DEFAULT_DAILY_NOTEBOOK, IMAGE_MAX_HEIGHT, IMAGE_WIDTH_PCT, NOTES_RESCAN_QUICK,
-    NOTES_RESCAN_SECS,
+    NOTES_RESCAN_SECS, NOTE_FONT_SIZE, NOTE_WIDTH,
 };
 use crate::notes::format::Kind;
 
@@ -25,11 +25,11 @@ pub(super) fn page(ui: &mut Ui, s: &mut Settings, d: &Settings) {
             menu(ui, v, &[(false, "Formatted", ""), (true, "Markdown source", "")])
         });
         row(ui, "Font size", Some("The size of note text. Headings grow with it."), &mut s.editor_font_size, d.editor_font_size, |ui, v| {
-            slider(ui, v, 8.0..=40.0, " pt", 0.5)
+            slider(ui, v, NOTE_FONT_SIZE, " pt", 0.5)
         });
         let help = "The widest the text gets on a wide window. Shorter lines are easier to read.";
         row(ui, "Text column width", Some(help), &mut s.editor_max_width, d.editor_max_width, |ui, v| {
-            slider(ui, v, 300.0..=4000.0, " pt", 10.0)
+            slider(ui, v, NOTE_WIDTH, " pt", 10.0)
         });
         let help = "Rule the page like notebook paper. Only drawn: nothing is added to the note.";
         switch_row(ui, "Notebook paper", Some(help), &mut s.editor_notebook_paper, d.editor_notebook_paper);
