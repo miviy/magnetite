@@ -917,6 +917,10 @@ a save off. Notes wait for that long a pause in typing, up to the longer of `LON
 interval. Settings save after `SETTINGS_SAVE` whatever the interval, and a failed save is tried
 again after `SAVE_RETRY`. Losing focus and closing the window save at once.
 
+What gives a note or folder another path (a rename, move, trash, restore or archive) must also set
+`NoteStore::moved`. The order, pins, stars and notes' own settings are kept by path, so they are
+then saved in that frame, without the rest, or a crash would leave them at a path that is gone.
+
 ## Notes trash
 
 `NoteStore::trash` moves an item to `.trash/<YYYYmmdd-HHMMSS> <name>` and writes where it came

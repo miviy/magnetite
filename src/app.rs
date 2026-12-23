@@ -607,14 +607,7 @@ impl MagnetiteApp {
                     self.st.toast_err(format!("Could not save the plan: {e}"));
                     retry = true;
                 }
-                if let Err(e) = self.st.storage.save_note_order(&mut self.st.notes.order) {
-                    self.st.toast_err(format!("Could not save the order of your notes: {e}"));
-                    retry = true;
-                }
-                if let Err(e) = self.st.storage.save_note_marks(&mut self.st.notes.marks) {
-                    self.st.toast_err(format!("Could not save your pinned and starred notes: {e}"));
-                    retry = true;
-                }
+                retry |= !self.st.save_note_places();
                 if self.st.settings_dirty {
                     match self.st.storage.save_settings(&self.st.committed_settings()) {
                         Ok(()) => self.st.settings_dirty = false,
@@ -667,6 +660,17 @@ impl MagnetiteApp {
                 }
                 self.typing_since = None;
                 want(interval + SAVE_RETRY);
+            }
+        }
+
+        // A note's file has moved (saving it above can rename it): what is
+        // kept by its path follows now, so a crash can't part the two. Only
+        // that is saved early, and a failure is tried again with the rest.
+        if std::mem::take(&mut self.st.notes.moved) && (self.st.notes.order.dirty || self.st.notes.marks.dirty) {
+            if self.st.save_note_places() {
+                ctx.request_repaint();
+            } else {
+                want(self.save_retry.get_or_insert(now + SAVE_RETRY).saturating_duration_since(now));
             }
         }
 
@@ -3137,6 +3141,103 @@ mod entry_tests {
         MagnetiteApp::run_confirm(&mut w.app.st, ConfirmAction::ClearEventHistory(id));
         assert!(w.app.st.event_history.versions(&e).unwrap().is_empty());
         assert_eq!(w.app.st.events.event(id), Some(&e), "the event itself stays");
+        drop(w);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    /// A crash right after a note moves doesn't cost it its pin, star, place
+    /// or settings, however long the autosave interval is. The rest waits.
+    #[test]
+    fn what_goes_with_a_note_is_saved_when_it_moves() {
+        let root = std::env::temp_dir().join(format!("magnetite-moved-marks-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let mut w = Window::open(&root);
+        w.app.st.settings.autosave_secs = 60.0;
+        let own = crate::notes::marks::NoteOwn { font_size: Some(24.0), ..Default::default() };
+        let marked = |rel: &str| {
+            let marks = Storage::new(root.clone()).load_note_marks().0;
+            (marks.is_pinned(rel), marks.is_starred(rel), marks.own(rel)) == (true, true, own)
+        };
+        let order = || Storage::new(root.clone()).load_note_order().0;
+        for name in ["Alpha", "Beta"] {
+            w.app.st.notes.create_note("", name, Default::default(), "text").unwrap();
+        }
+        w.app.st.notes.set_pinned("Alpha.md", true);
+        w.app.st.notes.set_starred("Alpha.md", true);
+        w.app.st.notes.set_own("Alpha.md", own);
+        w.app.st.save_all();
+        // Only marked: that can wait.
+        w.app.st.notes.set_starred("Beta.md", true);
+        w.frame(vec![]);
+        assert!(w.app.st.notes.marks.dirty);
+
+        // Renamed, though an earlier save waits to be tried again.
+        let inbox = w.app.st.store.inbox_id();
+        w.app.st.store.add_task(inbox, "Later");
+        w.app.save_retry = Some(Instant::now() + SAVE_RETRY);
+        crate::notes::ui::rename_item(&mut w.app.st, "Alpha.md", "Gamma").unwrap();
+        w.frame(vec![]);
+        assert!(marked("Gamma.md") && !w.app.st.notes.marks.dirty);
+        assert!(w.app.st.store.dirty && w.app.save_retry.is_some(), "tasks keep their own time");
+        // To the trash and, after a crash, back.
+        let trashed = w.app.st.notes.trash("Gamma.md").unwrap();
+        w.frame(vec![]);
+        assert!(marked(&trashed));
+        drop(w);
+        let mut w = Window::open(&root);
+        w.app.st.settings.autosave_secs = 60.0;
+        let back = w.app.st.notes.restore(trashed.rsplit('/').next().unwrap()).unwrap();
+        w.frame(vec![]);
+        assert!(marked(&back));
+
+        // Dropped at a place in another folder, with nothing kept for it before.
+        w.app.st.notes.create_folder("", "Work", None).unwrap();
+        w.app.st.notes.create_folder("Work", "Labs", None).unwrap();
+        w.app.st.notes.create_note("Work", "One", Default::default(), "text").unwrap();
+        w.frame(vec![]);
+        let moved = w.app.st.notes.move_to("Beta.md", "Work").unwrap();
+        w.app.st.notes.place(&moved, model::At::After("One.md"));
+        w.frame(vec![]);
+        assert!(order().has("Work") && order().rank("Work", "Beta.md") > order().rank("Work", "One.md"));
+        // Placed again in the same folder: no file moved, so that waits.
+        w.app.st.notes.place(&moved, model::At::Before("One.md"));
+        w.frame(vec![]);
+        assert!(w.app.st.notes.order.dirty);
+        // A folder that would be a notebook where it goes stays a folder.
+        assert_eq!(order().saved_kind("Labs"), None);
+        w.app.st.notes.move_to("Work/Labs", "").unwrap();
+        w.frame(vec![]);
+        assert_eq!(order().saved_kind("Labs"), Some(crate::notes::order::FolderKind::Folder));
+
+        // Named after its first line by the autosave itself.
+        w.app.st.settings.autosave_secs = 0.2;
+        let hash = crate::notes::store::hash_str("text");
+        w.app.st.store.auto_note_names.insert(crate::notes::path_key(&back).into_owned(), model::AutoName::new("Gamma", Some(hash)));
+        assert!(w.app.st.open_note(&back));
+        let note = w.app.st.open_note.as_mut().unwrap();
+        note.text = "Delta".into();
+        note.last_edit = Instant::now().checked_sub(Duration::from_secs(1));
+        w.frame(vec![]);
+        assert_eq!(w.app.st.open_note.as_ref().unwrap().rel, "Delta.md");
+        assert!(marked("Delta.md"), "in the frame that renamed it");
+
+        // One that can't be saved is tried again later, not in every frame.
+        w.app.st.settings.autosave_secs = 60.0;
+        w.app.st.save_all();
+        w.app.st.toasts.clear();
+        let file = root.join("Settings/note-marks.json");
+        std::fs::remove_file(&file).unwrap();
+        std::fs::create_dir_all(file.join("in the way")).unwrap();
+        crate::notes::ui::rename_item(&mut w.app.st, "Delta.md", "Eta").unwrap();
+        for _ in 0..3 {
+            w.frame(vec![]);
+        }
+        assert_eq!(w.app.st.toasts.iter().filter(|t| t.kind == ToastKind::Error).count(), 1);
+        assert!(w.app.st.notes.marks.dirty && w.app.save_retry.is_some());
+        std::fs::remove_dir_all(&file).unwrap();
+        w.app.save_retry = Some(Instant::now());
+        w.frame(vec![]);
+        assert!(marked("Eta.md") && !w.app.st.notes.marks.dirty);
         drop(w);
         std::fs::remove_dir_all(root).unwrap();
     }

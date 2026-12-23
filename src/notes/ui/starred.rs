@@ -316,7 +316,9 @@ mod tests {
         assert_eq!(st.notes.marks.own("Design/Bravo.md"), own);
         // To the archive and back.
         let key = crate::archive::Key::note(&st.notes, "Design/Bravo.md").unwrap();
+        st.notes.moved = false;
         crate::archive::quick(&mut st, std::slice::from_ref(&key));
+        assert!(st.notes.moved, "so its marks are saved at once");
         assert_eq!(starred(&st), "Design/Gamma.md, CS/Alpha.md");
         star(&mut st, "CS/Alpha.md", false);
         archive_names(&mut st, HashSet::from(["Design/Bravo.md".to_owned()]), true);

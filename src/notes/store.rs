@@ -217,6 +217,10 @@ pub struct NoteStore {
     /// Which notes are pinned (`scan` puts them first in their folder) and
     /// starred. Change them with [`Self::set_pinned`] and its kin.
     pub marks: super::marks::NoteMarks,
+    /// A note or folder got another path since this was last cleared. The
+    /// app then saves `order` and `marks` without waiting: a crash would
+    /// leave what they keep for it at a path that is gone.
+    pub moved: bool,
     /// Where the starred notes are in `entries`, in the user's order.
     starred: Vec<usize>,
 }
@@ -312,6 +316,7 @@ impl NoteStore {
             image_moves: Vec::new(),
             order: Default::default(),
             marks: Default::default(),
+            moved: false,
             starred: Vec::new(),
         }
     }
@@ -872,6 +877,7 @@ impl NoteStore {
         // It keeps its place in the tree, by its new name.
         self.order.follow(rel, new_rel);
         self.marks.follow(rel, new_rel);
+        self.moved = true;
         self.scan();
         Ok(new_rel.to_owned())
     }
@@ -1024,6 +1030,7 @@ impl NoteStore {
         self.order.follow(rel, &new_rel);
         self.keep_kinds(&new_rel, &kinds);
         self.marks.follow(rel, &new_rel);
+        self.moved = true;
         self.scan();
         Ok(new_rel)
     }
@@ -1070,6 +1077,7 @@ impl NoteStore {
                         self.order.move_kinds(rel, &trashed);
                     }
                     self.marks.follow(rel, &trashed);
+                    self.moved = true;
                     self.scan();
                     return Ok(trashed);
                 }
@@ -1211,6 +1219,7 @@ impl NoteStore {
         let rel = self.place_unique(parent, stem, ext, |path| rename_no_replace(&src, path))?;
         let _ = fs::remove_file(origin_file);
         self.marks.follow(&format!("{TRASH_DIR}/{trash_name}"), &rel);
+        self.moved = true;
         if is_dir {
             self.order.move_kinds(&format!("{TRASH_DIR}/{trash_name}"), &rel);
             // Its notes' links were written for where it was; a folder back
