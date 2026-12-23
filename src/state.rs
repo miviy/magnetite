@@ -286,6 +286,7 @@ impl AppState {
         // Only how the tree lists notes: a file that can't be read is set
         // aside (and said), and the tree lists them by name.
         let (note_order, order_err) = storage.load_note_order();
+        let (note_marks, marks_err) = storage.load_note_marks();
         let mut toasts = Vec::new();
         let settings_dirty = settings_error.is_some() && matches!(storage.settings_path().try_exists(), Ok(false));
         let tasks_read = tasks_file && load_err.is_none() && !crate::storage::recovery::waiting(&storage.root, crate::storage::TASKS_DIR);
@@ -294,7 +295,7 @@ impl AppState {
             // on the next restart. Persist them only after an actual edit.
             store.dirty = false;
         }
-        for e in [load_err, events_err, plan_err, settings_error, order_err].into_iter().flatten() {
+        for e in [load_err, events_err, plan_err, settings_error, order_err, marks_err].into_iter().flatten() {
             toasts.push(Toast { text: e, kind: ToastKind::Error, created: Instant::now(), undo_task: None, undo_event: None });
         }
         if crate::updates::just_updated() {
@@ -319,7 +320,7 @@ impl AppState {
             }
             plan.prune(&store);
         }
-        let mut st = Self::from_parts(storage, settings, store, events, task_history, note_order);
+        let mut st = Self::from_parts(storage, settings, store, events, task_history, note_order, note_marks);
         if events_read {
             if let Err(e) = st.event_history.compact(&st.events, |visit| st.storage.for_each_archived_event(|e| visit(&e))) {
                 toasts.push(Toast { text: format!("Could not tidy the event history: {e}"), kind: ToastKind::Error, created: Instant::now(), undo_task: None, undo_event: None });
@@ -360,6 +361,7 @@ impl AppState {
         events: EventStore,
         task_history: TaskHistory,
         note_order: crate::notes::order::NoteOrder,
+        note_marks: crate::notes::marks::NoteMarks,
     ) -> Self {
         let first_section = Section::at_start(&settings);
         let keymap = crate::shortcuts::Keymap::new(&settings.shortcuts);
@@ -369,6 +371,7 @@ impl AppState {
             notes.image_folder = folder;
         }
         notes.order = note_order;
+        notes.marks = note_marks;
         notes.scan();
         let event_history = EventHistory::open(storage.event_history_path(), &events, &storage.calendar_path());
         Self {
@@ -913,6 +916,10 @@ impl AppState {
         }
         if let Err(e) = self.storage.save_note_order(&mut self.notes.order) {
             self.toast_err(format!("Could not save the order of your notes: {e}"));
+            saved = false;
+        }
+        if let Err(e) = self.storage.save_note_marks(&mut self.notes.marks) {
+            self.toast_err(format!("Could not save your pinned and starred notes: {e}"));
             saved = false;
         }
         if self.settings_dirty {

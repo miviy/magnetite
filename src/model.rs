@@ -372,6 +372,29 @@ pub enum At<T> {
     After(T),
 }
 
+impl<T> At<T> {
+    /// The same place, its anchor named another way.
+    pub fn map<U>(self, f: impl FnOnce(T) -> U) -> At<U> {
+        match self {
+            At::Start => At::Start,
+            At::End => At::End,
+            At::Before(a) => At::Before(f(a)),
+            At::After(a) => At::After(f(a)),
+        }
+    }
+}
+
+impl At<String> {
+    pub fn as_deref(&self) -> At<&str> {
+        match self {
+            At::Start => At::Start,
+            At::End => At::End,
+            At::Before(a) => At::Before(a),
+            At::After(a) => At::After(a),
+        }
+    }
+}
+
 impl<T: PartialEq> At<T> {
     /// Put `item` in this place in `seq`, taking it out of where it was
     /// first. An anchor that isn't in `seq` (or is the item itself) counts

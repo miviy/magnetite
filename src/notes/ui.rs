@@ -54,6 +54,7 @@ use crate::notes::links::{
 };
 #[cfg(test)]
 use crate::notes::links::{percent_decode, slug};
+use crate::notes::marks::NoteMarks;
 use crate::notes::order::FolderKind;
 use crate::notes::store::{parent_rel, sanitize_component, Chosen, NoteEntry, OpenNote, MAX_DEPTH};
 use crate::state::{AppState, Confirm, ConfirmAction};
@@ -65,6 +66,7 @@ pub(crate) use manage::{make_folder, move_into, name_of, note_links, rename_item
 use crate::theme::{self, Palette};
 
 mod history;
+pub(crate) mod starred;
 pub(crate) mod trash;
 
 mod graph;
@@ -259,6 +261,7 @@ pub struct NotesUi {
     /// Reused buffer: entry indices of the visible tree rows.
     rows: Vec<usize>,
     pub(crate) show_trash: bool,
+    starred: starred::Section,
     /// Last automatic check and the retention period used.
     trash_check: Option<(NaiveDateTime, u32)>,
     /// A failed automatic deletion was reported (once is enough).
@@ -356,6 +359,7 @@ impl Default for NotesUi {
             filter_mask: Vec::new(),
             rows: Vec::new(),
             show_trash: false,
+            starred: starred::Section::default(),
             trash_check: None,
             trash_failed: false,
             trash: None,
@@ -418,6 +422,15 @@ enum Action {
     ToggleDir(String),
     RevealDir(String),
     StartRename(String, String),
+    /// The same, in its row under Starred.
+    RenameStarred(String, String),
+    /// Pin a note, or (false) unpin it.
+    Pin(String, bool),
+    /// Star a note, or (false) take its star away.
+    Star(String, bool),
+    /// Put a note at a place among the starred ones, starring it if it
+    /// isn't yet.
+    PlaceStarred(String, At<String>),
     CommitRename,
     CancelRename,
     /// Ask the name of a new notebook or folder in this folder.
@@ -1248,6 +1261,7 @@ fn tree_area(ui: &mut egui::Ui, st: &mut AppState, pal: &Palette, actions: &mut 
 
     let rc = RowCtx {
         entries,
+        marks: &st.notes.marks,
         root: &st.notes.root,
         expanded: &nui.expanded,
         current: nui.current_folder.as_deref(),
@@ -1260,7 +1274,8 @@ fn tree_area(ui: &mut egui::Ui, st: &mut AppState, pal: &Palette, actions: &mut 
         tasks_on: st.settings.tasks_section,
         default_format: st.settings.note_kind().note_format(),
     };
-    let rename = &mut nui.rename;
+    // One being renamed under Starred has its field there.
+    let rename = if nui.starred.renaming { &mut None } else { &mut nui.rename };
     let (off, view) = nui.tree_scroll;
     let content_h = rows.len() as f32 * row_step;
     let out = area.show_rows(ui, ROW_H, rows.len(), |ui, range| {
@@ -1297,6 +1312,7 @@ fn tree_area(ui: &mut egui::Ui, st: &mut AppState, pal: &Palette, actions: &mut 
 /// Shared, read-only data for drawing tree rows.
 struct RowCtx<'a> {
     entries: &'a [NoteEntry],
+    marks: &'a NoteMarks,
     /// Notes root (for full paths in tooltips).
     root: &'a Path,
     expanded: &'a HashSet<String>,
@@ -1345,6 +1361,66 @@ fn paint_label(painter: &egui::Painter, pos: Pos2, name: &str, ext: Option<&str>
     painter.galley(egui::pos2(pos.x, y), galley, color);
 }
 
+/// A row being renamed: a text field in place of its name.
+fn rename_row(ui: &mut egui::Ui, e: &NoteEntry, rc: &RowCtx, r: &mut Rename, indent_x: f32, actions: &mut Vec<Action>) {
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), ROW_H), Sense::hover());
+    let icon_x = rect.left() + indent_x + 14.0;
+    icons::paint(ui.painter(), egui::pos2(icon_x + 8.0, rect.center().y), entry_icon(e), rc.pal.muted);
+    let edit_rect = Rect::from_min_max(
+        egui::pos2(icon_x + 20.0, rect.top() + 1.0),
+        egui::pos2((rect.right() - 4.0).max(icon_x + 60.0), rect.bottom() - 1.0),
+    );
+    let id = egui::Id::new(RENAME_ID);
+    if r.focus {
+        focus_text_edit(ui.ctx(), id, &r.buf, true);
+        r.focus = false;
+    }
+    // `place` (not `put`): the row is already allocated, so the cursor must not move.
+    let resp = ui.place(
+        edit_rect,
+        egui::TextEdit::singleline(&mut r.buf).id(id).char_limit(NAME_LIMIT).desired_width(edit_rect.width()),
+    );
+    if resp.lost_focus() {
+        if ui.input(|i| i.key_pressed(Key::Escape)) {
+            actions.push(Action::CancelRename);
+        } else {
+            actions.push(Action::CommitRename);
+        }
+    } else if !resp.has_focus() {
+        // Focus went elsewhere without us seeing it (e.g. scrolled away).
+        actions.push(Action::CancelRename);
+    }
+}
+
+/// Paint small icons at the right of a note's row for what it is marked
+/// with. Returns how far right its name can go.
+fn paint_marks(painter: &egui::Painter, rect: Rect, e: &NoteEntry, rc: &RowCtx) -> f32 {
+    let mut right = rect.right() - 6.0;
+    let marks = [(Icon::Pushpin, rc.marks.is_pinned(&e.rel)), (Icon::StarFilled, rc.marks.is_starred(&e.rel))];
+    for (icon, _) in marks.into_iter().filter(|(_, on)| *on && !e.is_dir) {
+        icons::paint_sized(painter, egui::pos2(right - 6.0, rect.center().y), icon, rc.pal.muted, 11.0);
+        right -= 16.0;
+    }
+    right
+}
+
+/// Pin and Star, or their opposites, in a note's menu, with their shortcuts.
+fn mark_items(ui: &mut egui::Ui, rel: &str, marks: &NoteMarks, [pin_keys, star_keys]: [&str; 2], actions: &mut Vec<Action>) {
+    let (pinned, starred) = (marks.is_pinned(rel), marks.is_starred(rel));
+    let pin = egui::Button::new(if pinned { "Unpin" } else { "Pin to top" }).shortcut_text(pin_keys);
+    let tip = if pinned { "It goes back to its place in the folder" } else { "Keeps it at the top of the folder it is in" };
+    if ui.add(pin).on_hover_text(tip).clicked() {
+        actions.push(Action::Pin(rel.to_owned(), !pinned));
+        ui.close();
+    }
+    let star = egui::Button::new(if starred { "Unstar" } else { "Star" }).shortcut_text(star_keys);
+    let tip = if starred { "Takes it out of Starred" } else { "Also lists it under Starred in the sidebar" };
+    if ui.add(star).on_hover_text(tip).clicked() {
+        actions.push(Action::Star(rel.to_owned(), !starred));
+        ui.close();
+    }
+}
+
 fn tree_row(ui: &mut egui::Ui, e: &NoteEntry, rc: &RowCtx, rename: &mut Option<Rename>, actions: &mut Vec<Action>) {
     let width = ui.available_width();
     let indent_x = 6.0 + e.depth as f32 * INDENT;
@@ -1353,33 +1429,7 @@ fn tree_row(ui: &mut egui::Ui, e: &NoteEntry, rc: &RowCtx, rename: &mut Option<R
 
     // Inline rename: a text field in place of the label.
     if let Some(r) = rename.as_mut().filter(|r| r.rel == e.rel) {
-        let (rect, _) = ui.allocate_exact_size(egui::vec2(width, ROW_H), Sense::hover());
-        let icon_x = rect.left() + indent_x + 14.0;
-        icons::paint(ui.painter(), egui::pos2(icon_x + 8.0, rect.center().y), entry_icon(e), rc.pal.muted);
-        let edit_rect = Rect::from_min_max(
-            egui::pos2(icon_x + 20.0, rect.top() + 1.0),
-            egui::pos2((rect.right() - 4.0).max(icon_x + 60.0), rect.bottom() - 1.0),
-        );
-        let id = egui::Id::new(RENAME_ID);
-        if r.focus {
-            focus_text_edit(ui.ctx(), id, &r.buf, true);
-            r.focus = false;
-        }
-        // `place` (not `put`): the row is already allocated, so the cursor must not move.
-        let resp = ui.place(
-            edit_rect,
-            egui::TextEdit::singleline(&mut r.buf).id(id).char_limit(NAME_LIMIT).desired_width(edit_rect.width()),
-        );
-        if resp.lost_focus() {
-            if ui.input(|i| i.key_pressed(Key::Escape)) {
-                actions.push(Action::CancelRename);
-            } else {
-                actions.push(Action::CommitRename);
-            }
-        } else if !resp.has_focus() {
-            // Focus went elsewhere without us seeing it (e.g. scrolled away).
-            actions.push(Action::CancelRename);
-        }
+        rename_row(ui, e, rc, r, indent_x, actions);
         return;
     }
 
@@ -1400,7 +1450,7 @@ fn tree_row(ui: &mut egui::Ui, e: &NoteEntry, rc: &RowCtx, rename: &mut Option<R
         let payload = egui::DragAndDrop::payload::<NoteDrag>(ui.ctx()).filter(|_| crate::reorder::over(ui, rect));
         // Where it is let go: a touch that lifts keeps only this position.
         let y = ui.ctx().pointer_interact_pos().map_or(rect.center().y, |p| p.y);
-        if let Some(drop) = payload.and_then(|p| note_drop(rc.entries, &p.0, e, rect, y, expanded, rc.filtering)) {
+        if let Some(drop) = payload.and_then(|p| note_drop(rc.entries, rc.marks, &p.0, e, rect, y, expanded, rc.filtering)) {
             let released = ui.input(|i| i.pointer.any_released());
             match drop {
                 NoteDrop::Into(_) => drop_hover = true,
@@ -1447,7 +1497,8 @@ fn tree_row(ui: &mut egui::Ui, e: &NoteEntry, rc: &RowCtx, rename: &mut Option<R
         x += 22.0;
         let font = if is_notebook { theme::bold(14.0) } else { FontId::proportional(14.0) };
         let color = if is_open { vis.strong_text_color() } else { vis.text_color() };
-        paint_label(painter, egui::pos2(x, cy), &e.name, e.shown_ext(), font, color, rc.pal.muted, rect.right() - 6.0 - x);
+        let right = paint_marks(painter, rect, e, rc);
+        paint_label(painter, egui::pos2(x, cy), &e.name, e.shown_ext(), font, color, rc.pal.muted, right - x);
     }
 
     if resp.clicked() {
@@ -1456,7 +1507,7 @@ fn tree_row(ui: &mut egui::Ui, e: &NoteEntry, rc: &RowCtx, rename: &mut Option<R
     if resp.double_clicked() {
         actions.push(Action::StartRename(e.rel.clone(), e.name.clone()));
     }
-    resp.context_menu(|ui| item_menu(ui, e, rc, actions));
+    resp.context_menu(|ui| item_menu(ui, e, rc, None, actions));
     if !rc.dragging {
         resp.on_hover_ui(|ui| row_tooltip(ui, e, rc));
     }
@@ -1479,7 +1530,9 @@ fn row_tooltip(ui: &mut egui::Ui, e: &NoteEntry, rc: &RowCtx) {
     ui.label(RichText::new(hint).small().color(rc.pal.muted));
 }
 
-fn item_menu(ui: &mut egui::Ui, e: &NoteEntry, rc: &RowCtx, actions: &mut Vec<Action>) {
+/// Right-click options of a tree item. `starred`: of its row under Starred
+/// instead, which lists these notes; it is renamed and moved up and down there.
+fn item_menu(ui: &mut egui::Ui, e: &NoteEntry, rc: &RowCtx, starred: Option<&[&str]>, actions: &mut Vec<Action>) {
     let (entries, pal) = (rc.entries, rc.pal);
     ui.set_min_width(200.0);
     if e.is_dir {
@@ -1495,8 +1548,13 @@ fn item_menu(ui: &mut egui::Ui, e: &NoteEntry, rc: &RowCtx, actions: &mut Vec<Ac
         new_folder_items(ui, &e.rel, ["New notebook here", "New folder here"], actions);
         ui.separator();
     }
+    if !e.is_dir {
+        mark_items(ui, &e.rel, rc.marks, ["", ""], actions);
+        ui.separator();
+    }
     if ui.button("Rename").clicked() {
-        actions.push(Action::StartRename(e.rel.clone(), e.name.clone()));
+        let (rel, name) = (e.rel.clone(), e.name.clone());
+        actions.push(if starred.is_some() { Action::RenameStarred(rel, name) } else { Action::StartRename(rel, name) });
         ui.close();
     }
     if e.is_dir {
@@ -1508,18 +1566,21 @@ fn item_menu(ui: &mut egui::Ui, e: &NoteEntry, rc: &RowCtx, actions: &mut Vec<Ac
     }
     ui.menu_button("Move to", |ui| move_menu(ui, e, entries, actions));
     let dir = parent_rel(&e.rel);
-    let siblings: Vec<&str> = entries.iter().filter(|x| x.depth == e.depth && parent_rel(&x.rel) == dir).map(|x| x.rel.as_str()).collect();
+    // Pinned notes move among the pinned ones, which stay first.
+    let pinned = rc.marks.is_pinned(&e.rel);
+    let beside = |x: &&NoteEntry| x.depth == e.depth && parent_rel(&x.rel) == dir && rc.marks.is_pinned(&x.rel) == pinned;
+    let siblings: Vec<&str> = match starred {
+        Some(notes) => notes.to_vec(),
+        None => entries.iter().filter(beside).map(|x| x.rel.as_str()).collect(),
+    };
     for (label, step) in [("Move up", -1), ("Move down", 1)] {
         let to = At::step(&siblings, &e.rel.as_str(), step);
         if ui.add_enabled(to.is_some(), egui::Button::new(label)).clicked() {
             if let Some(to) = to {
-                let to = match to {
-                    At::Before(x) => At::Before(name_in_folder(x).to_owned()),
-                    At::After(x) => At::After(name_in_folder(x).to_owned()),
-                    At::Start => At::Start,
-                    At::End => At::End,
-                };
-                actions.push(Action::Place(e.rel.clone(), dir.to_owned(), to));
+                actions.push(match starred {
+                    Some(_) => Action::PlaceStarred(e.rel.clone(), to.map(str::to_owned)),
+                    None => Action::Place(e.rel.clone(), dir.to_owned(), to.map(|x| name_in_folder(x).to_owned())),
+                });
             }
             ui.close();
         }
@@ -1648,6 +1709,10 @@ fn nav_item(ui: &mut egui::Ui, st: &mut AppState, item: NoteNav, pal: &Palette, 
         NoteNav::Notebooks => return,
         NoteNav::Trash => {
             trash_item(ui, st, pal, actions);
+            return;
+        }
+        NoteNav::Starred => {
+            starred::section(ui, st, pal, actions);
             return;
         }
         NoteNav::Home => {
@@ -2203,7 +2268,12 @@ fn view_controls(ui: &mut egui::Ui, st: &mut AppState, pal: &Palette, wide: bool
     // Markdown can be edited formatted or as its source.
     let source = pictures.then_some(st.settings.editor_markdown);
     let keys = [rename_keys.as_str(), history_keys.as_str(), print_keys.as_str()];
-    egui::Popup::menu(&more).show(|ui| more_menu(ui, note, pal, tasks_on, pictures, source, keys, actions));
+    let mark_keys = [st.keymap.hint(Shortcut::PinNote), st.keymap.hint(Shortcut::StarNote)];
+    egui::Popup::menu(&more).show(|ui| {
+        mark_items(ui, &note.rel, &st.notes.marks, [&mark_keys[0], &mark_keys[1]], actions);
+        ui.separator();
+        more_menu(ui, note, pal, tasks_on, pictures, source, keys, actions);
+    });
     let tip = st.keymap.tip("Print or save as PDF", Shortcut::PrintNote);
     if icons::button(ui, Icon::Print, false, &tip).clicked() {
         actions.push(Action::Print);
@@ -2514,6 +2584,16 @@ fn apply(ui: &egui::Ui, st: &mut AppState, action: Action) {
         }
         Action::StartRename(rel, name) => {
             st.notes_ui.rename = Some(Rename { rel, buf: name.clone(), orig: name, focus: true });
+            st.notes_ui.starred.renaming = false;
+        }
+        Action::RenameStarred(rel, name) => {
+            st.notes_ui.rename = Some(Rename { rel, buf: name.clone(), orig: name, focus: true });
+            st.notes_ui.starred.renaming = true;
+        }
+        Action::Pin(rel, on) => starred::pin(st, &rel, on),
+        Action::Star(rel, on) => starred::star(st, &rel, on),
+        Action::PlaceStarred(rel, at) => {
+            st.notes.place_starred(&rel, at.as_deref());
         }
         Action::CommitRename => commit_rename(st),
         Action::CancelRename => st.notes_ui.rename = None,
@@ -3021,7 +3101,7 @@ pub(crate) fn archive_names(st: &mut AppState, paths: HashSet<String>, restore: 
     let mut moves = std::collections::HashMap::new();
     for rel in paths {
         let rel = super::path_key(&rel).into_owned();
-        let reserved = format!(".archive/{rel}");
+        let reserved = format!("{}{rel}", super::store::ARCHIVED);
         // Reserve the current name as well as any older names. Otherwise
         // following a plain wiki link could create a blank replacement.
         // Don't take ownership of an alias belonging to a different note.
@@ -3035,6 +3115,7 @@ pub(crate) fn archive_names(st: &mut AppState, paths: HashSet<String>, restore: 
             st.store.dirty = true;
         }
         let (old, new) = if restore { (reserved, rel) } else { (rel, reserved) };
+        st.notes.marks.follow(&old, &new);
         if let Some(day) = st.store.note_created.remove(&old) {
             st.store.note_created.insert(new.clone(), day);
             st.store.dirty = true;
@@ -3339,17 +3420,7 @@ fn finish_move(st: &mut AppState, rel: &str, dir: &str, at: Option<At<String>>, 
         return;
     };
     st.notes.forget_gone_orders();
-    let entries = &st.notes.entries;
-    let shown: Vec<&str> = entries.iter().filter(|e| parent_rel(&e.rel) == dir).map(|e| name_in_folder(&e.rel)).collect();
-    let at = match &at {
-        At::Before(x) => At::Before(x.as_str()),
-        At::After(x) => At::After(x.as_str()),
-        At::Start => At::Start,
-        At::End => At::End,
-    };
-    if st.notes.order.place(dir, &shown, name_in_folder(&rel), at) {
-        st.notes.scan();
-    }
+    st.notes.place(&rel, at.as_deref());
     if !dir.is_empty() {
         reveal_folder(&mut st.notes_ui, dir);
     }
@@ -3683,22 +3754,37 @@ enum NoteDrop {
 /// the bottom half after; a folder's middle half puts it inside, and the
 /// bottom of an open folder at the start of its items. `filtering`: only
 /// into a folder, or a note's folder, as hidden items lie between.
-fn note_drop(entries: &[NoteEntry], src: &str, e: &NoteEntry, rect: Rect, y: f32, expanded: bool, filtering: bool) -> Option<NoteDrop> {
+/// Pinned notes stay above the other items: a drop on the wrong side of
+/// that line only moves an item into the folder.
+#[allow(clippy::too_many_arguments)]
+fn note_drop(
+    entries: &[NoteEntry], marks: &NoteMarks, src: &str, e: &NoteEntry, rect: Rect, y: f32, expanded: bool, filtering: bool,
+) -> Option<NoteDrop> {
     use crate::reorder::Spot;
     if src == e.rel {
         return None;
     }
+    let into = |dest: &str| can_move(entries, src, dest).then(|| NoteDrop::Into(dest.to_owned()));
     if filtering {
-        let dest = if e.is_dir { e.rel.as_str() } else { parent_rel(&e.rel) };
-        return can_move(entries, src, dest).then(|| NoteDrop::Into(dest.to_owned()));
+        return into(if e.is_dir { e.rel.as_str() } else { parent_rel(&e.rel) });
     }
     let name = name_in_folder(&e.rel).to_owned();
     let (dir, at) = match crate::reorder::spot_at(rect, y, e.is_dir) {
-        Spot::Into => return can_move(entries, src, &e.rel).then(|| NoteDrop::Into(e.rel.clone())),
+        Spot::Into => return into(&e.rel),
         Spot::Before => (parent_rel(&e.rel), At::Before(name)),
         Spot::After if e.is_dir && expanded && entries.iter().any(|x| parent_rel(&x.rel) == e.rel) => (e.rel.as_str(), At::Start),
         Spot::After => (parent_rel(&e.rel), At::After(name)),
     };
+    let (pinned, by_pinned) = (marks.is_pinned(src), marks.is_pinned(&e.rel));
+    let mut inside = entries.iter().filter(|x| parent_rel(&x.rel) == dir);
+    let will_show = match at {
+        At::Before(_) => pinned == by_pinned || pinned && inside.find(|x| !marks.is_pinned(&x.rel)).is_some_and(|x| x.rel == e.rel),
+        At::After(_) => pinned == by_pinned || by_pinned && inside.rfind(|x| marks.is_pinned(&x.rel)).is_some_and(|x| x.rel == e.rel),
+        _ => pinned || !inside.any(|x| marks.is_pinned(&x.rel)),
+    };
+    if !will_show {
+        return into(dir);
+    }
     // Within its own folder only its place changes; anywhere else it
     // must be able to move there.
     let ok = if parent_rel(src) == dir { entries.iter().any(|x| x.rel == src) } else { can_move(entries, src, dir) };
@@ -5957,6 +6043,10 @@ mod tests {
 
     #[test]
     fn note_drops_go_before_after_or_into() {
+        // Without pins (`starred::tests` has them).
+        let note_drop = |entries: &[NoteEntry], src: &str, e: &NoteEntry, rect, y, expanded, filtering| {
+            note_drop(entries, &NoteMarks::default(), src, e, rect, y, expanded, filtering)
+        };
         let t = tree();
         let row = |rel: &str| t.iter().find(|e| e.rel == rel).unwrap().clone();
         let r = Rect::from_min_size(Pos2::new(0.0, 100.0), egui::vec2(200.0, 28.0));

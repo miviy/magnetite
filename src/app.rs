@@ -426,7 +426,7 @@ impl MagnetiteApp {
                         Action::DeleteEvent => st.selected_event.is_some(),
                         // Shown instead of the editor, so the window takes its key.
                         Action::VersionHistory => true,
-                        Action::PrintNote => true,
+                        Action::PrintNote | Action::PinNote | Action::StarNote => true,
                         // Only Notes has places to go back to; elsewhere the
                         // keys keep their usual meaning.
                         Action::GoBack | Action::GoForward => st.section == Section::Notes && !st.palette.open,
@@ -514,6 +514,8 @@ impl MagnetiteApp {
                 }
             }
             Action::PrintNote => crate::notes::print::request(st),
+            Action::PinNote => crate::notes::ui::starred::toggle_open_pin(st),
+            Action::StarNote => crate::notes::ui::starred::toggle_open_star(st),
             Action::Graph => {
                 st.section = Section::Notes;
                 st.notes_ui.request_graph = true;
@@ -571,7 +573,7 @@ impl MagnetiteApp {
         }
         let now = Instant::now();
         let interval = Duration::from_secs_f32(self.st.settings.autosave_secs);
-        if self.st.store.dirty || self.st.events.dirty || self.st.plan.dirty || self.st.settings_dirty || self.st.notes.order.dirty {
+        if self.st.store.dirty || self.st.events.dirty || self.st.plan.dirty || self.st.settings_dirty || self.st.notes.order.dirty || self.st.notes.marks.dirty {
             let wait = if self.st.settings_dirty { interval.min(SETTINGS_SAVE) } else { interval };
             let since = *self.unsaved_since.get_or_insert(now);
             let due = self.save_retry.unwrap_or(since + wait);
@@ -593,6 +595,10 @@ impl MagnetiteApp {
                 }
                 if let Err(e) = self.st.storage.save_note_order(&mut self.st.notes.order) {
                     self.st.toast_err(format!("Could not save the order of your notes: {e}"));
+                    retry = true;
+                }
+                if let Err(e) = self.st.storage.save_note_marks(&mut self.st.notes.marks) {
+                    self.st.toast_err(format!("Could not save your pinned and starred notes: {e}"));
                     retry = true;
                 }
                 if self.st.settings_dirty {
@@ -1834,7 +1840,7 @@ fn search_button(ui: &mut egui::Ui, width: f32, compact: bool, sections: (bool, 
 fn save_indicator(ui: &mut egui::Ui, st: &AppState) {
     let note = st.open_note.as_ref().filter(|_| st.section == Section::Notes);
     let outside = st.outside.as_ref().filter(|_| st.section == Section::Notes);
-    let unsaved = st.store.dirty || st.events.dirty || st.plan.dirty || st.settings_dirty || st.notes.order.dirty || st.open_note.as_ref().is_some_and(|n| n.last_edit.is_some())
+    let unsaved = st.store.dirty || st.events.dirty || st.plan.dirty || st.settings_dirty || st.notes.order.dirty || st.notes.marks.dirty || st.open_note.as_ref().is_some_and(|n| n.last_edit.is_some())
         || st.outside.as_ref().is_some_and(|d| d.is_dirty());
     // Edits that wait for the user aren't "Saving…".
     let held = st.outside.as_ref().and_then(|d| d.held());

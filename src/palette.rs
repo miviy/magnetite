@@ -405,6 +405,8 @@ enum Cmd {
     ReloadNotes,
     NoteHistory,
     PrintNote,
+    PinNote,
+    StarNote,
     Customize,
     GoCalendar,
     NewEvent,
@@ -800,6 +802,11 @@ fn commands(st: &AppState) -> Vec<CmdInfo> {
     if let Some(note) = st.open_note.as_ref() {
         let label = format!("Version history of {}", quoted(note.title(), 40));
         push(Cmd::NoteHistory, label.into(), "versions earlier previous restore revisions changes undo", "\u{1f552}", none(), keys(Shortcut::VersionHistory));
+        let marks = &st.notes.marks;
+        let label = format!("{} {}", if marks.is_pinned(&note.rel) { "Unpin" } else { "Pin" }, quoted(note.title(), 40));
+        push(Cmd::PinNote, label.into(), "top keep first sidebar note", "\u{1f4cc}", none(), keys(Shortcut::PinNote));
+        let label = format!("{} {}", if marks.is_starred(&note.rel) { "Unstar" } else { "Star" }, quoted(note.title(), 40));
+        push(Cmd::StarNote, label.into(), "starred favorite favourite bookmark sidebar note", "\u{2605}", none(), keys(Shortcut::StarNote));
         let label = format!("Print {}\u{2026}", quoted(note.title(), 40));
         push(Cmd::PrintNote, label.into(), "printer paper pdf save export", "\u{1f5a8}", none(), keys(Shortcut::PrintNote));
     }
@@ -813,7 +820,7 @@ fn cmd_available(st: &AppState, c: Cmd) -> bool {
     let notes = st.settings.notes_section;
     match c {
         Cmd::Go(_) | Cmd::View(_) | Cmd::NewTask | Cmd::NewList | Cmd::NewFolder | Cmd::ToggleCompleted | Cmd::Sort(_) | Cmd::GoTasks => tasks,
-        Cmd::NewNote | Cmd::NewFile | Cmd::OpenFile | Cmd::GoNotes | Cmd::Graph | Cmd::Trash | Cmd::ReloadNotes | Cmd::NoteHistory | Cmd::PrintNote => notes,
+        Cmd::NewNote | Cmd::NewFile | Cmd::OpenFile | Cmd::GoNotes | Cmd::Graph | Cmd::Trash | Cmd::ReloadNotes | Cmd::NoteHistory | Cmd::PrintNote | Cmd::PinNote | Cmd::StarNote => notes,
         Cmd::GoCalendar | Cmd::NewEvent | Cmd::ImportCalendar | Cmd::SubscribeCalendar | Cmd::ExportCalendar => st.settings.calendar_section,
         _ => true,
     }
@@ -1191,6 +1198,7 @@ fn painted_icon(glyph: &str) -> Option<crate::icons::Icon> {
         "\u{2714}" | "\u{2611}" | "\u{1f4be}" => I::Check,
         "\u{1f4dd}" => I::Page,
         "\u{1f5a8}" => I::Print,
+        "\u{1f4cc}" => I::Pushpin,
         "\u{1f4c1}" => I::Folder,
         "\u{1f50e}" => I::Find,
         "#" => I::Hash,
@@ -1424,6 +1432,8 @@ fn run_command(st: &mut AppState, c: Cmd) {
             st.section = Section::Notes;
             crate::notes::print::request(st);
         }
+        Cmd::PinNote => crate::notes::ui::starred::toggle_open_pin(st),
+        Cmd::StarNote => crate::notes::ui::starred::toggle_open_star(st),
         Cmd::ReloadNotes => {
             st.notes.scan();
             let n = st.notes.notes().count();

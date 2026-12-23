@@ -266,7 +266,7 @@ fn recover_one(dir: &Path, folder: &str, record: &Path) -> io::Result<Option<Str
     let save: Save = serde_json::from_slice(&bytes).map_err(|_| io::ErrorKind::InvalidData)?;
     let name = save.target.as_str();
     let path = match (folder, name) {
-        (TASKS_DIR, TASKS_FILE | PLAN_FILE) | (CALENDAR_DIR, CALENDAR_FILE) | (SETTINGS_DIR, SETTINGS_FILE | NOTE_ORDER_FILE) => dir.join(name),
+        (TASKS_DIR, TASKS_FILE | PLAN_FILE) | (CALENDAR_DIR, CALENDAR_FILE) | (SETTINGS_DIR, SETTINGS_FILE | NOTE_ORDER_FILE | NOTE_MARKS_FILE) => dir.join(name),
         (NOTES_DIR, _) if Format::of(name).is_some() && (!cfg!(windows) || !name.contains(['\\', ':']))
             && name.split('/').all(|p| !p.is_empty() && !p.starts_with('.')) => NoteStore::new(dir.to_owned()).abs(name)?,
         _ => return Err(io::ErrorKind::InvalidData.into()),
@@ -458,6 +458,20 @@ mod tests {
         assert_eq!(fs::read(note.as_path()).unwrap(), old);
         drop(lock);
         fs::remove_dir_all(to).unwrap();
+        fs::remove_dir_all(st.root).unwrap();
+    }
+
+    #[test]
+    fn an_interrupted_save_of_any_workspace_file_is_finished() {
+        let st = workspace("each-file");
+        for path in [st.tasks_path(), st.plan_path(), st.calendar_path(), st.settings_path(), st.note_order_path(), st.note_marks_path()] {
+            let name = path.file_name().unwrap().to_string_lossy().into_owned();
+            ensure_dir(parent_dir(&path)).unwrap();
+            fs::write(&path, b"{}").unwrap();
+            std::mem::forget(stage(parent_dir(&path), name.clone(), &path, br#"{"new":1}"#, existing(&path).unwrap()).unwrap());
+            assert_eq!(recover(&st.root).len(), 1, "{name}");
+            assert_eq!(fs::read(&path).unwrap(), br#"{"new":1}"#, "{name}");
+        }
         fs::remove_dir_all(st.root).unwrap();
     }
 

@@ -590,8 +590,9 @@ fn manage_on_files(storage: Storage, settings: Settings, args: &Value) -> Outcom
     let history = TaskHistory::new(storage.task_history_path(), &TaskStore::default(), crate::model::now());
     // Read as it is: an unreadable one is left for the window to set aside.
     let (note_order, order_err) = storage.peek_note_order();
-    let mut st = AppState::from_parts(storage, settings, store, EventStore::default(), history, note_order);
-    let mut said: Vec<String> = order_err.into_iter().collect();
+    let (note_marks, marks_err) = storage.peek_note_marks();
+    let mut st = AppState::from_parts(storage, settings, store, EventStore::default(), history, note_order, note_marks);
+    let mut said: Vec<String> = order_err.into_iter().chain(marks_err).collect();
     let mut outcome = manage::call(&mut st, args);
     // Task links to the notes, and naming records, moved with them.
     if st.store.dirty {
@@ -608,6 +609,9 @@ fn manage_on_files(storage: Storage, settings: Settings, args: &Value) -> Outcom
     // So are their places in the sidebar kept, and which are notebooks.
     if let Err(e) = st.storage.save_note_order(&mut st.notes.order) {
         said.push(format!("The notes moved, but Magnetite couldn't save their places in the sidebar ({e})."));
+    }
+    if let Err(e) = st.storage.save_note_marks(&mut st.notes.marks) {
+        said.push(format!("The notes moved, but Magnetite couldn't save which are pinned and starred ({e})."));
     }
     let text = match outcome.as_mut() {
         Ok(text) | Err(text) => text,
@@ -1227,9 +1231,13 @@ mod tests {
         let order_file = Storage::new(root.clone()).note_order_path();
         fs::write(&order_file, r#"{"folders":{"School":["Notes.md","Essay.md","Draft.md"]}}"#).unwrap();
 
+        let marks_file = Storage::new(root.clone()).note_marks_path();
+        fs::write(&marks_file, r#"{"pinned":["School/Essay.md"],"starred":["School/Essay.md"]}"#).unwrap();
+
         let moved = run(&root, "notes", &json!({"action": "move", "path": "School/Essay", "to": "School/Thesis"})).unwrap();
         assert!(moved.starts_with("Moved School/Essay.md to School/Thesis.md") && moved.contains("Updated 1 link in 1 note"), "{moved}");
         assert!(fs::read_to_string(&order_file).unwrap().contains(r#"["Notes.md","Thesis.md","Draft.md"]"#), "it keeps its place");
+        assert_eq!(fs::read_to_string(&marks_file).unwrap(), r#"{"pinned":["School/Thesis.md"],"starred":["School/Thesis.md"]}"#);
         assert_eq!(fs::read_to_string(root.join("Notes database/Index.md")).unwrap(), "See [[Thesis]].\n");
         assert!(fs::read_to_string(&tasks_file).unwrap().contains("\"School/Thesis.md\""), "the task's link follows");
         assert!(!Storage::new(root.clone()).task_history_path().exists(), "moving a note only changes task metadata");
