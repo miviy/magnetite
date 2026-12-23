@@ -204,7 +204,11 @@ pub fn rename_note(store: &TaskStore, from: &str, to: &str) -> Option<String> {
 
 /// Rename a tag everywhere, in the current view and filter too.
 pub fn rename(st: &mut AppState, from: &str, to: &str) {
-    let Some(name) = st.store.rename_tag(from, to) else { return };
+    let renamed = st.store.rename_tag(from, to);
+    if let (Some(new), Some(name)) = (&mut st.new_task, renamed.clone().or_else(|| clean_tag(to))) {
+        new.replace_tag(from, Some(&name));
+    }
+    let Some(name) = renamed else { return };
     if matches!(&st.selection, Selection::Tag(t) if tag_eq(t, from)) {
         st.selection = Selection::Tag(name.clone());
     }
@@ -220,6 +224,9 @@ pub fn rename(st: &mut AppState, from: &str, to: &str) {
 /// Take a tag off every task.
 pub fn delete(st: &mut AppState, tag: &str) {
     let n = st.store.delete_tag(tag);
+    if let Some(new) = &mut st.new_task {
+        new.replace_tag(tag, None);
+    }
     if matches!(&st.selection, Selection::Tag(t) if tag_eq(t, tag)) {
         st.selection = Selection::default();
     }

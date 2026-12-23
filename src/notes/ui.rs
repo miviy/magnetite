@@ -3007,8 +3007,9 @@ fn path_changed(st: &mut AppState, old: &str, new: &str) {
     if changed {
         st.store.dirty = true;
     }
-    // So do deleted tasks waiting in an Undo toast.
-    for t in st.toasts.iter_mut().filter_map(|toast| toast.undo_task.as_mut()) {
+    // So do deleted tasks waiting in an Undo toast, and a task still being typed.
+    let undo = st.toasts.iter_mut().filter_map(|toast| toast.undo_task.as_mut());
+    for t in undo.chain(st.new_task.as_mut().map(|new| &mut new.task)) {
         if let Some(np) = t.note.as_deref().and_then(|p| rewrite_rel(old, new, p)) {
             t.note = Some(np);
         }
@@ -5787,6 +5788,10 @@ mod tests {
         st.notes.scan();
         let id = st.store.add_task(st.store.inbox_id(), "Read");
         st.store.task_mut(id).unwrap().note = Some("Math/Unit 1/Sets.md".into());
+        // A task being typed can link it too.
+        let typed = crate::quickadd::parse("Revise", st.now, true);
+        crate::quickadd::draft::sync(&egui::Context::default(), &mut st, Some(&typed));
+        st.new_task.as_mut().unwrap().task.note = Some("Math/Unit 1/Sets.md".into());
 
         let school = make_folder(&mut st, "", "School", Some(FolderKind::Folder)).unwrap();
         for nb in ["Math", "CS", "Daily"] {
@@ -5796,6 +5801,7 @@ mod tests {
         assert_eq!(kinds, [("School", false), ("School/CS", true), ("School/Daily", true), ("School/Math", true), ("School/Math/Unit 1", false)]);
         assert_eq!(st.notes.read("School/Math/Syllabus.md").unwrap(), "text\n");
         assert_eq!(st.store.task(id).unwrap().note.as_deref(), Some("School/Math/Unit 1/Sets.md"));
+        assert_eq!(st.new_task.as_ref().unwrap().task.note.as_deref(), Some("School/Math/Unit 1/Sets.md"));
         assert_eq!(st.settings.daily_notebook(), "School/Daily");
         assert!(st.settings_dirty);
         let names = Names::new(&st.notes.entries, &st.store.note_aliases);

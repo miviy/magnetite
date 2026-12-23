@@ -17,6 +17,7 @@ use eframe::egui::{self, vec2, Align2, Color32, FontId, Key, Margin, RichText, S
 
 use crate::icons::{self, Icon};
 use crate::model::{clean_tag, contains_ci, tag_eq, Id, Priority, RecurUnit, Recurrence, ReminderChoice, Status, Subtask, Task, TaskPlace, TaskStore};
+use crate::quickadd::draft::DRAFT_ID;
 use crate::state::AppState;
 use crate::theme::{self, Palette};
 use crate::views::calendar::editor::time_select;
@@ -121,6 +122,20 @@ struct Env {
     automatic_reminders: [Option<String>; 2],
 }
 
+impl Env {
+    fn new(ui: &egui::Ui, st: &AppState) -> Self {
+        Self {
+            pal: theme::palette(ui, &st.settings),
+            today: st.today,
+            now: st.now,
+            week_starts_monday: st.settings.week_starts_monday,
+            auto_urgent_days: st.settings.auto_urgent_days,
+            focus_timer: st.settings.focus_timer,
+            automatic_reminders: crate::reminders::automatic_labels(&st.settings),
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Entry point
 // ---------------------------------------------------------------------------
@@ -139,15 +154,7 @@ pub fn show(ui: &mut egui::Ui, st: &mut AppState) {
         forget_editor_state(&ctx, ds.max_subtasks);
         ds = DetailState { task: Some(id), ..Default::default() };
     }
-    let env = Env {
-        pal: theme::palette(ui, &st.settings),
-        today: st.today,
-        now: st.now,
-        week_starts_monday: st.settings.week_starts_monday,
-        auto_urgent_days: st.settings.auto_urgent_days,
-        focus_timer: st.settings.focus_timer,
-        automatic_reminders: crate::reminders::automatic_labels(&st.settings),
-    };
+    let env = Env::new(ui, st);
 
     if ds.history.open {
         st.task_history.load_view(orig);
@@ -183,6 +190,95 @@ pub fn show(ui: &mut egui::Ui, st: &mut AppState) {
         apply_action(st, id, a);
     }
     ctx.data_mut(|d| d.insert_temp(state_id, ds));
+}
+
+/// The details of the task being typed in the add-task box
+/// (`quickadd::draft`): the same fields, before the task is in the store.
+pub fn show_new(ui: &mut egui::Ui, st: &mut AppState) {
+    let Some(mut new) = st.new_task.take() else { return };
+    let ctx = ui.ctx().clone();
+    // Enter adds the task after a click in the panel too. While something
+    // has keyboard focus or a menu is open, the key belongs to that.
+    if st.key_scopes.task_actions && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::Enter)) {
+        new.add = true;
+    }
+    let state_id = egui::Id::new(STATE_ID);
+    let mut ds: DetailState = ctx.data(|d| d.get_temp(state_id)).unwrap_or_default();
+    let switched = ds.task != Some(DRAFT_ID);
+    if switched {
+        forget_editor_state(&ctx, ds.max_subtasks);
+        ds = DetailState { task: Some(DRAFT_ID), ..Default::default() };
+    }
+    let env = Env::new(ui, st);
+    let mut scroll = egui::ScrollArea::vertical().id_salt(SCROLL_ID).auto_shrink([false, false]);
+    if switched {
+        scroll = scroll.vertical_scroll_offset(0.0);
+    }
+    let mut t = new.task.clone();
+    crate::reminders::preview_automatic(&mut t, &st.settings, st.now);
+    let mut action = None;
+    scroll.show(ui, |ui| {
+        ui.add_space(4.0);
+        new_header(ui, &t, &env, &mut action);
+        // As tall as the buttons that take its place once the task is added.
+        ui.horizontal(|ui| {
+            ui.set_min_height(icons::ICON_W);
+            let hint = if st.quick_add_text.trim().is_empty() {
+                "New task. Type a title in the add-task box."
+            } else {
+                "New task. Press Enter to add it."
+            };
+            ui.label(RichText::new(hint).color(env.pal.muted));
+        });
+        section_break(ui);
+        properties(ui, st, &mut t, &mut ds, &env, &mut action);
+        section_break(ui);
+        subtasks(ui, &mut t, &mut ds, &env);
+        section_break(ui);
+        notes_section(ui, &mut t);
+        ui.add_space(8.0);
+    });
+    ds.max_subtasks = ds.max_subtasks.max(t.subtasks.len());
+    match action {
+        Some(Action::SetStatus(status)) => t.status = status,
+        Some(Action::Close) => new.closed = true,
+        Some(Action::OpenNote(rel)) => {
+            st.open_note(&rel);
+        }
+        Some(Action::Tag(tag, ask)) => super::tags::apply(st, &tag, ask),
+        // The other actions need a task in the store and aren't offered here.
+        _ => {}
+    }
+    if t.auto_reminder.is_some() {
+        // Only shown: it is nothing set by hand.
+        (t.reminder, t.auto_reminder) = (None, None);
+    }
+    if t != new.task {
+        normalize_edits(&mut t, &new.task);
+        new.edit(t);
+    }
+    st.new_task = Some(new);
+    ctx.data_mut(|d| d.insert_temp(state_id, ds));
+}
+
+/// Start the next new task with empty fields.
+pub fn forget_new(ctx: &egui::Context) {
+    let state_id = egui::Id::new(STATE_ID);
+    if let Some(ds) = ctx.data(|d| d.get_temp::<DetailState>(state_id)).filter(|ds| ds.task == Some(DRAFT_ID)) {
+        forget_editor_state(ctx, ds.max_subtasks);
+        ctx.data_mut(|d| d.remove::<DetailState>(state_id));
+    }
+}
+
+/// The new task was added as `id`: carry on where its panel was, with the
+/// same scroll position and anything half typed.
+pub fn adopt_new(ctx: &egui::Context, id: Id) {
+    ctx.data_mut(|d| {
+        if let Some(mut ds) = d.get_temp::<DetailState>(egui::Id::new(STATE_ID)).filter(|ds| ds.task == Some(DRAFT_ID)) {
+            ds.task = Some(id);
+            d.insert_temp(egui::Id::new(STATE_ID), ds);
+        }
+    });
 }
 
 /// Drop the text editor states (cursor, undo history, spelling menu) of
@@ -407,6 +503,25 @@ fn header(ui: &mut egui::Ui, t: &mut Task, ds: &mut DetailState, env: &Env, acti
     });
 }
 
+/// The header of a task that isn't added yet. The title is typed in the
+/// add-task box, so here it is only shown, where it will be once added.
+fn new_header(ui: &mut egui::Ui, t: &Task, env: &Env, action: &mut Option<Action>) {
+    ui.horizontal_top(|ui| {
+        let (ring, _) = ui.allocate_exact_size(vec2(26.0, 26.0), Sense::hover());
+        ui.painter().circle_stroke(ring.center(), 26.0 * 0.42, Stroke::new(1.5, widgets::priority_color(t.priority, &env.pal)));
+        let close_w = icons::ICON_W + ui.spacing().item_spacing.x;
+        let width = (ui.available_width() - close_w).max(40.0);
+        egui::Frame::new().inner_margin(Margin::symmetric(4, 2)).show(ui, |ui| {
+            ui.set_width(width - 8.0);
+            ui.add(egui::Label::new(RichText::new(&t.title).size(18.0)).wrap());
+        });
+        let close = icons::button_with_id(ui, egui::Id::new(CLOSE_ID), Icon::Close, false, "Close details (Esc). The task stays in the add-task box.");
+        if close.clicked() {
+            *action = Some(Action::Close);
+        }
+    });
+}
+
 /// One property row: a muted label column and a value column.
 pub(super) fn prop_row<R>(ui: &mut egui::Ui, label: &str, tip: &str, muted: Color32, add: impl FnOnce(&mut egui::Ui) -> R) -> R {
     ui.horizontal_top(|ui| {
@@ -438,7 +553,8 @@ fn properties(ui: &mut egui::Ui, st: &AppState, t: &mut Task, ds: &mut DetailSta
     });
     // Kept out of the way until the planner is in use: in the Plan view, or
     // on a task that is planned.
-    if st.settings.view == crate::model::ViewMode::Plan || st.plan.open_day(t).is_some() {
+    // The plan refers to tasks by id, so a new task has to be added first.
+    if t.id != DRAFT_ID && (st.settings.view == crate::model::ViewMode::Plan || st.plan.open_day(t).is_some()) {
         prop_row(ui, "Plan", "The day you mean to do it (the Plan view). It doesn't change the due date.", m, |ui| {
             plan_editor(ui, st, t, env, action)
         });
@@ -957,6 +1073,9 @@ fn link_note_menu(ui: &mut egui::Ui, st: &AppState, t: &mut Task, ds: &mut Detai
             t.note = Some(rel);
             ds.note_filter.clear();
             ui.close();
+        }
+        if t.id == DRAFT_ID {
+            return; // a note of its own needs the task to be there
         }
         ui.separator();
         let create = ui.button("+ Create note for this task");

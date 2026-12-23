@@ -32,6 +32,8 @@ pub(super) fn tasks(ui: &mut Ui, s: &mut Settings, d: &Settings) {
         switch_row(ui, "Show folders in the sidebar", Some(help), &mut s.sidebar_list_folders, d.sidebar_list_folders);
     });
     group(ui, "New tasks", |ui| {
+        let help = "Priority, due date and the rest stay open beside the tasks while you add one. Enter still adds it.";
+        switch_row(ui, "Show details for new tasks", Some(help), &mut s.new_task_details, d.new_task_details);
         let help = "The time a task starts with when you give it one in its details. You can change it there.";
         let mut start = s.due_start();
         row(ui, "Default due time", Some(help), &mut start, d.due_start(), |ui, v| choice(ui, v, &DueStart::ALL, DueStart::label));

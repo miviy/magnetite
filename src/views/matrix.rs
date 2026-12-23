@@ -850,8 +850,9 @@ fn apply(st: &mut AppState, ms: &mut MatrixUi, actions: Vec<Action>) {
             }
             Action::Drop { task, q } => drop_into(st, task, q),
             Action::Create { q, title } => {
-                if create_in(st, q, &title).is_none() {
-                    ms.focus = None;
+                match create_in(st, q, &title) {
+                    Some(id) => st.show_new_task(id),
+                    None => ms.focus = None,
                 }
             }
         }

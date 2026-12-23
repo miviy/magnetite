@@ -41,6 +41,15 @@ Key shared APIs:
   and sorted by `st.settings.sort`.
 * `st.in_selection(&task)`: membership test for the current sidebar selection.
 * `st.select_task(id)` opens the detail panel. `st.delete_task_with_undo(id)`.
+* **New tasks** (`quickadd/draft.rs`, on unless `settings.new_task_details` is off). While the
+  add-task box has text, `st.new_task` holds the task it describes and the details panel edits it
+  (`views::detail::show_new`, id `DRAFT_ID`, not in the store). A detail that differs from what the
+  text alone gives was set by hand and wins over later typing; a new detail that can be *typed*
+  needs a line in `NewTask::update`, `still_typed` and `whole`, one that only the panel sets needs
+  nothing. Details set by hand outlive the text: they wait in an emptied box, and closing the app
+  adds the task (`draft::keep`).
+  Code that creates a task elsewhere calls `st.show_new_task(id)`. Both need `st.details_fit`: on a
+  narrow window the details would cover the box.
 * `st.toast(..)`, `st.toast_ok(..)`, `st.toast_err(..)`.
 * `st.today`, `st.now` are refreshed each frame. `st.settings` (+ set `st.settings_dirty = true`
   after changing it).

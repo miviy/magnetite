@@ -1487,6 +1487,7 @@ fn apply(st: &mut AppState, bs: &mut BoardUi, actions: Vec<Action>) {
             Action::Create { key, title, place } => {
                 if let Some(id) = create_in_column(st, key, &title, place) {
                     bs.last_added = Some(id);
+                    st.show_new_task(id);
                 }
             }
             Action::Info(msg) => st.toast(msg),
