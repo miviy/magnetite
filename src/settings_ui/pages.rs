@@ -207,6 +207,7 @@ pub(super) const INDEX: &[Entry] = &[
     e(T::Notes, "Images", "Tallest image", "pictures size"),
     e(T::Notes, "Saving and files", "Autosave delay", "save typing seconds"),
     e(T::Notes, "Saving and files", "Look for outside changes", "rescan refresh sync other apps files"),
+    e(T::Notes, "Trash", "Auto-delete after", "trash retention days empty permanently deleted notes folders never"),
     e(T::Notes, "Toolbar tools", "Toolbar tools", "formatting buttons reorder hide"),
     e(T::Focus, "Focus timer", "Focus timer", "pomodoro turn off hide"),
     e(T::Focus, "Focus timer", "Focus session", "pomodoro length minutes work"),
@@ -380,6 +381,7 @@ pub(super) fn reset(tab: SettingsTab, s: &mut Settings, d: &Settings) {
             s.image_max_height = d.image_max_height;
             s.autosave_secs = d.autosave_secs;
             s.notes_rescan_secs = d.notes_rescan_secs;
+            s.trash_retention_days = d.trash_retention_days;
             s.note_toolbar.clone_from(&d.note_toolbar);
             s.format_toolbars.clone_from(&d.format_toolbars);
         }

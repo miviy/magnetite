@@ -375,7 +375,7 @@ impl MagnetiteApp {
     fn handle_shortcuts(&mut self, ctx: &egui::Context, width: f32) {
         let st = &mut self.st;
         st.key_scopes = Active::default();
-        if !self.save_warnings.is_empty() || st.confirm.is_some() || st.name_dialog.is_some() || st.recording_shortcut.is_some() || st.welcome.is_some() || st.folder_dialog.is_some() {
+        if !self.save_warnings.is_empty() || st.notes_ui.show_trash || st.confirm.is_some() || st.name_dialog.is_some() || st.recording_shortcut.is_some() || st.welcome.is_some() || st.folder_dialog.is_some() {
             // The modal owns Enter, Escape and text editing shortcuts, and a
             // shortcut being typed in Settings gets every key press.
             return;
@@ -623,6 +623,7 @@ impl MagnetiteApp {
             }
         }
 
+        crate::notes::ui::trash::expire(&mut self.st);
         self.st.report_history_warning();
 
         // Save everything when the window loses focus (cheap insurance).
@@ -1559,17 +1560,10 @@ impl MagnetiteApp {
                 }
             }
             ConfirmAction::EmptyNoteTrash(names) => {
-                let result = st.notes.empty_trash(&names);
-                // Forget names for every item that is really gone, even if a
-                // later deletion failed.
-                let gone: Vec<&String> = names.iter().map(|(name, _)| name).filter(|name| st.notes.trash_entry_gone(name)).collect();
-                for name in gone {
-                    let trashed = format!("{}/{name}", crate::notes::store::TRASH_DIR);
-                    crate::notes::ui::relocate_auto_names(st, &trashed, None);
-                }
+                let result = crate::notes::ui::trash::delete(st, &names);
                 match result {
-                    Ok(n) => st.toast(format!("Trash emptied ({n} item(s))")),
-                    Err(e) => st.toast_err(format!("Could not empty trash: {e}")),
+                    Ok(n) => st.toast(format!("Permanently deleted {n} item{}", if n == 1 { "" } else { "s" })),
+                    Err(e) => st.toast_err(format!("Could not permanently delete everything: {e}")),
                 }
             }
         }
@@ -1714,6 +1708,7 @@ impl eframe::App for MagnetiteApp {
 
         self.guard_close(&ctx);
         self.dialogs(&ctx);
+        crate::notes::ui::trash::show(&ctx, &mut self.st);
         crate::settings_ui::show(&ctx, &mut self.st);
         crate::welcome::show(&ctx, &mut self.st);
         crate::palette::show(&ctx, &mut self.st);
@@ -3840,6 +3835,54 @@ mod entry_tests {
             }
         }
         w.last.as_ref().is_some_and(|out| out.shapes.iter().any(|c| c.clip_rect.is_positive() && find(&c.shape, text)))
+    }
+
+    #[test]
+    fn trash_dialog_restores_and_confirms_before_emptying() {
+        let root = std::env::temp_dir().join(format!("magnetite-trash-dialog-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let mut w = Window::open(&root);
+        w.app.st.section = Section::Notes;
+        w.app.st.settings.reduce_motion = true;
+        let notes = &mut w.app.st.notes;
+        let folder = notes.create_dir("", "Journal").unwrap();
+        let rel = notes.create_note(&folder, "Walk", crate::notes::format::Format::Markdown, "Trees").unwrap();
+        notes.trash(&rel).unwrap();
+        let other = notes.create_note("", "Old list", crate::notes::format::Format::Markdown, "Milk").unwrap();
+        notes.trash(&other).unwrap();
+        w.frame(vec![]);
+        w.frame(vec![]);
+        w.click_text("Trash");
+        w.frame(vec![]);
+        assert!(w.shows("Walk") && w.shows("Restore") && w.shows("Auto-delete off"));
+        w.click_text("Empty trash…");
+        w.frame(vec![]);
+        assert!(w.shows("Empty trash?"));
+        w.click_text("Cancel");
+        w.frame(vec![]);
+        assert_eq!(w.app.st.notes.trash_items().len(), 2);
+        // Just one of them, from the icon at the end of its row.
+        let row = super::layout_tests::label_center(w.last.as_ref().unwrap(), "Old list");
+        let restore = super::layout_tests::label_center(w.last.as_ref().unwrap(), "Restore");
+        let erase = egui::pos2(restore.x + 56.0, row.y + 9.0);
+        w.press(erase, true);
+        w.press(erase, false);
+        w.frame(vec![]);
+        assert!(w.shows("Delete permanently?") && w.shows("“Old list” will be permanently deleted. This can't be undone."));
+        w.click_text("Delete permanently");
+        w.frame(vec![]);
+        assert!(w.app.st.notes_ui.show_trash && !w.shows("Old list") && w.shows("Walk"));
+        assert_eq!(w.app.st.notes.trash_items().len(), 1);
+        w.click_text("Restore");
+        assert_eq!(w.note_text(), "Trees");
+        assert!(!w.app.st.notes_ui.show_trash);
+        w.click_text("Trash");
+        w.frame(vec![]);
+        assert!(w.shows("Trash is empty") && !w.shows("Empty trash…"));
+        w.key(Key::Escape, Modifiers::NONE);
+        assert!(!w.app.st.notes_ui.show_trash);
+        assert_eq!(w.note_text(), "Trees");
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
