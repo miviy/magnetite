@@ -3,6 +3,7 @@
 //! indentation, and web addresses under the pointer. Selections are char
 //! ranges, as egui counts them; byte offsets are used only to splice.
 
+use std::borrow::Cow;
 use std::cmp::Ordering;
 use std::ops::Range;
 
@@ -33,6 +34,22 @@ pub(crate) fn line_span(text: &str, r: &Range<usize>) -> Range<usize> {
         text[r.end..].find('\n').map_or(text.len(), |n| r.end + n)
     };
     start..end.max(start)
+}
+
+/// The line ending text at byte `at` should use: its own line's, or on the
+/// last line the one before. `None` in text of one line.
+pub(crate) fn newline_at(text: &str, at: usize) -> Option<&'static str> {
+    let lf = text[at..].find('\n').map(|n| at + n).or_else(|| text[..at].rfind('\n'))?;
+    Some(if text[..lf].ends_with('\r') { "\r\n" } else { "\n" })
+}
+
+/// `text` with `newline` for every line ending in it.
+pub(crate) fn with_newlines<'a>(text: &'a str, newline: &str) -> Cow<'a, str> {
+    if !text.contains('\n') {
+        return Cow::Borrowed(text);
+    }
+    let unix = text.replace("\r\n", "\n");
+    Cow::Owned(if newline == "\n" { unix } else { unix.replace('\n', newline) })
 }
 
 /// One replacement, at a byte offset of the original text.
@@ -304,9 +321,10 @@ pub(crate) fn sort_lines(text: &mut String, selection: Range<usize>) -> Range<us
             out.push('\r');
         }
     }
-    let start = span.start;
+    // The last line's ending isn't selected, nor half of a Windows one.
+    let selected = span.start..span.start + out.trim_end_matches('\r').len();
     text.replace_range(span, &out);
-    selection_after(text, start..start + out.len())
+    selection_after(text, selected)
 }
 
 /// The run of non-blank lines around a line.
@@ -488,7 +506,7 @@ mod tests {
         let mut s = "Week 10\r\nweek 2\r\nWeek 1\r\n\r\nafter".to_owned();
         let sel = sort_lines(&mut s, 1..1);
         assert_eq!(s, "Week 1\r\nweek 2\r\nWeek 10\r\n\r\nafter");
-        assert_eq!(sel, 0..24);
+        assert_eq!(sel, 0..23, "no half of a line ending");
         sort_lines(&mut s, sel);
         assert_eq!(s, "Week 10\r\nweek 2\r\nWeek 1\r\n\r\nafter");
         assert_eq!(natural_cmp("a2", "a10"), Ordering::Less);

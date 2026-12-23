@@ -16,6 +16,7 @@ use super::{
     Block, Face, Ink, List, Span, Style,
 };
 use crate::notes::images::links::{apply, Edit};
+use crate::notes::lines;
 use eframe::egui::TextFormat;
 use std::{borrow::Cow, ops::Range, rc::Rc};
 
@@ -2274,11 +2275,7 @@ pub(crate) fn paste(doc: &Doc, key: FieldKey, range: Range<usize>, pasted: &str)
             Change { text: doc.replace_field(key, &new), caret: Caret::Field(key, at) }
         }
         Some(kind) => {
-            let pasted = if doc.newline == "\r\n" {
-                pasted.replace("\r\n", "\n").replace('\n', "\r\n")
-            } else {
-                pasted.replace("\r\n", "\n")
-            };
+            let pasted = lines::with_newlines(pasted, doc.newline);
             let start = doc.field_range(key).map_or(0, |r| r.start);
             let (new, end) = if kind == FieldKind::Literal {
                 (format!("{}{}{}", &src[..span.start], pasted, &src[span.end..]), span.start + pasted.len())

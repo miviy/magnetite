@@ -13,7 +13,7 @@ use std::ops::Range;
 
 use eframe::egui::{self, text::LayoutJob, Color32, FontId, TextFormat};
 
-use super::lines::{self, line_span, Edit};
+use super::lines::{self, line_span, newline_at, with_newlines, Edit};
 use super::markdown::commands::{byte_at, byte_range, is_web_url, selection_after};
 use super::markdown::{pairs, Paint, Style};
 use crate::theme;
@@ -951,15 +951,14 @@ pub(crate) fn insert_lines(text: &mut String, selection: Range<usize>, block: &s
     let r = byte_range(text, selection);
     let span = line_span(text, &r);
     let line = &text[span.clone()];
-    let crlf = line.ends_with('\r') || text[..span.start].ends_with("\r\n");
-    let block = if crlf { block.replace('\n', "\r\n") } else { block.to_owned() };
+    let nl = newline_at(text, span.start).unwrap_or("\n");
+    let block = with_newlines(block, nl);
     let (at, inserted) = if line.trim().is_empty() {
         let keep_cr = usize::from(line.ends_with('\r'));
         text.replace_range(span.start..span.end - keep_cr, &block);
         (span.start, block.len())
     } else {
         let at = span.end - usize::from(line.ends_with('\r'));
-        let nl = if crlf { "\r\n" } else { "\n" };
         text.insert_str(at, &format!("{nl}{block}"));
         (at + nl.len(), block.len())
     };

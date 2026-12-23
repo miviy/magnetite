@@ -4,6 +4,7 @@ use std::ops::Range;
 use unicode_segmentation::UnicodeSegmentation;
 
 use super::{classify, Block, List, Structure};
+use crate::notes::lines;
 
 pub(crate) fn byte_at(text: &str, at: usize) -> usize {
     text.char_indices().nth(at).map_or(text.len(), |(i, _)| i)
@@ -233,24 +234,28 @@ pub(crate) fn insert_block(
     let start = r.start;
     let before = &text[..start];
     let after = &text[r.end..];
+    let newline = lines::newline_at(text, start).unwrap_or("\n");
+    let block = lines::with_newlines(block, newline);
+    // A blank line on both sides, except at the ends of the text.
     let pad = |empty, one, two| {
         if empty || two {
-            ""
+            String::new()
         } else if one {
-            "\n"
+            newline.to_owned()
         } else {
-            "\n\n"
+            newline.repeat(2)
         }
     };
     let left = pad(
         before.is_empty(),
         before.ends_with('\n'),
-        before.ends_with("\n\n"),
+        before.ends_with("\n\n") || before.ends_with("\n\r\n"),
     );
+    let rest = after.strip_prefix("\r\n").or_else(|| after.strip_prefix('\n'));
     let right = pad(
         after.is_empty(),
-        after.starts_with('\n'),
-        after.starts_with("\n\n"),
+        rest.is_some(),
+        rest.is_some_and(|rest| rest.starts_with('\n') || rest.starts_with("\r\n")),
     );
     let inserted = format!("{left}{block}{right}");
     text.replace_range(r, &inserted);
