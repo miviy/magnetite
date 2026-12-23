@@ -831,6 +831,39 @@ impl StartSection {
     }
 }
 
+/// How a task's due time starts out when it is given one. Saved as its
+/// [`DueStart::id`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum DueStart {
+    /// Some time from now ([`Settings::due_after_min`]).
+    FromNow,
+    /// The same time of day every time ([`Settings::due_at_min`]).
+    SetTime,
+}
+
+impl DueStart {
+    pub const ALL: [DueStart; 2] = [DueStart::FromNow, DueStart::SetTime];
+
+    pub fn id(self) -> &'static str {
+        match self {
+            DueStart::FromNow => "from_now",
+            DueStart::SetTime => "set_time",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            DueStart::FromNow => "Some time from now",
+            DueStart::SetTime => "A set time",
+        }
+    }
+
+    /// The choice saved as `id`; anything else means some time from now.
+    pub fn from_id(id: &str) -> Self {
+        Self::ALL.into_iter().find(|s| s.id() == id).unwrap_or(DueStart::FromNow)
+    }
+}
+
 /// What the top bar shows besides the sidebar button and Settings. Each part
 /// a saved file doesn't mention is shown.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -1113,6 +1146,13 @@ pub struct Settings {
 
     /// The Completed group in task lists is open rather than closed.
     pub completed_open: bool,
+    // The due time a task starts with (read through `Settings::default_due_time`).
+    /// Some time from now or a set time (a [`DueStart::id`]).
+    pub due_start: String,
+    /// Minutes from now, for [`DueStart::FromNow`].
+    pub due_after_min: u32,
+    /// Minutes after midnight, for [`DueStart::SetTime`].
+    pub due_at_min: u32,
 }
 
 impl Settings {
@@ -1131,6 +1171,39 @@ impl Settings {
 
     pub fn start_section(&self) -> StartSection {
         StartSection::from_id(&self.startup_section)
+    }
+
+    pub fn due_start(&self) -> DueStart {
+        DueStart::from_id(&self.due_start)
+    }
+
+    /// The due time a task on `day` starts with when it is given one, so it
+    /// isn't due the moment it is set. A set time that has passed today gives
+    /// way to an hour from now. It stays on `day`: late in the evening the
+    /// last minute of the day stands in for a time after midnight.
+    pub fn default_due_time(&self, day: NaiveDate, now: NaiveDateTime) -> NaiveTime {
+        use chrono::Timelike;
+        let set = minute_of_day(self.due_at_min);
+        let after = match self.due_start() {
+            DueStart::SetTime if day != now.date() || set > now.time() => return set,
+            DueStart::SetTime => 60,
+            DueStart::FromNow => self.due_after_min.clamp(1, 24 * 60),
+        };
+        // Up to the next five minutes: 2:07 and an hour is 3:10.
+        let now_min = now.time().num_seconds_from_midnight() / 60;
+        minute_of_day((now_min + after).next_multiple_of(5))
+    }
+
+    /// `at`, or a time still to come today when it has already passed. For
+    /// reminders whose time of day wasn't chosen, which would go off at once.
+    pub fn upcoming_reminder(&self, at: NaiveDateTime, now: NaiveDateTime) -> NaiveDateTime {
+        if at > now {
+            return at;
+        }
+        let today = now.date();
+        // In the last minute of the day nothing later is left of it.
+        let soon = now.checked_add_signed(chrono::Duration::minutes(1)).unwrap_or(now);
+        today.and_time(self.default_due_time(today, now)).max(soon)
     }
 
     /// How long an ordinary message stays in the corner.
@@ -1282,6 +1355,9 @@ impl Default for Settings {
             plan_span: crate::plan::Span::Day.id().to_owned(),
             plan_tray: true,
             completed_open: false,
+            due_start: DueStart::FromNow.id().to_owned(),
+            due_after_min: 60,
+            due_at_min: 17 * 60,
         }
     }
 }
@@ -1383,6 +1459,12 @@ impl TruncNanos for NaiveDateTime {
         use chrono::Timelike;
         self.with_nanosecond(0).unwrap_or(self)
     }
+}
+
+/// The time `minutes` after midnight, no later than 23:59.
+pub fn minute_of_day(minutes: u32) -> NaiveTime {
+    let m = minutes.min(24 * 60 - 1);
+    NaiveTime::from_hms_opt(m / 60, m % 60, 0).unwrap_or(NaiveTime::MIN)
 }
 
 pub fn today() -> NaiveDate {
@@ -2150,6 +2232,51 @@ mod tests {
         "notes".clone_into(&mut s.startup_section);
         let back: Settings = serde_json::from_str(&serde_json::to_string(&s).unwrap()).unwrap();
         assert_eq!(back, s);
+    }
+
+    #[test]
+    fn a_due_time_starts_later_than_now() {
+        let day = NaiveDate::from_ymd_opt(2026, 11, 20).unwrap();
+        let next = day.succ_opt().unwrap();
+        let hm = |h, m| NaiveTime::from_hms_opt(h, m, 0).unwrap();
+        let at = |h, m, s| day.and_hms_opt(h, m, s).unwrap();
+        let mut s = Settings::default();
+        // An hour from now unless set otherwise, on any day.
+        assert_eq!(s.default_due_time(day, at(14, 0, 0)), hm(15, 0));
+        assert_eq!(s.default_due_time(next, at(14, 0, 0)), hm(15, 0));
+        assert_eq!(s.default_due_time(day, at(14, 7, 0)), hm(15, 10));
+        assert_eq!(s.default_due_time(day, at(14, 0, 59)), hm(15, 0));
+        // Past midnight, the end of the day.
+        assert_eq!(s.default_due_time(day, at(22, 58, 0)), hm(23, 59));
+        assert_eq!(s.default_due_time(day, at(23, 30, 0)), hm(23, 59));
+        s.due_after_min = 15;
+        assert_eq!(s.default_due_time(day, at(14, 0, 0)), hm(14, 15));
+        // A set time, until it has passed today.
+        "set_time".clone_into(&mut s.due_start);
+        assert_eq!(s.default_due_time(day, at(14, 0, 0)), hm(17, 0));
+        assert_eq!(s.default_due_time(day, at(17, 0, 0)), hm(18, 0));
+        assert_eq!(s.default_due_time(next, at(17, 0, 0)), hm(17, 0));
+        // Hand-edited values.
+        (s.due_at_min, s.due_after_min) = (u32::MAX, u32::MAX);
+        assert_eq!(s.default_due_time(day, at(14, 0, 0)), hm(23, 59));
+        "whenever".clone_into(&mut s.due_start);
+        assert_eq!(s.default_due_time(day, at(0, 0, 0)), hm(23, 59));
+        s.due_after_min = 0;
+        // Never now, whatever the minute and the settings.
+        for start in ["from_now", "set_time"] {
+            start.clone_into(&mut s.due_start);
+            for (after, fixed) in [(0, 0), (1, 540), (60, 1020), (1440, 1439)] {
+                (s.due_after_min, s.due_at_min) = (after, fixed);
+                for m in 0..24 * 60 - 1 {
+                    let now = at(m / 60, m % 60, 30);
+                    assert!(s.default_due_time(day, now) > now.time(), "{start} {after} {fixed} at {now}");
+                    assert!(s.upcoming_reminder(day.and_time(NaiveTime::MIN), now) > now);
+                }
+            }
+        }
+        let last = at(23, 59, 30);
+        assert!(s.upcoming_reminder(last, last) > last);
+        assert_eq!(s.upcoming_reminder(next.and_time(hm(9, 0)), last), next.and_time(hm(9, 0)));
     }
 
     #[test]

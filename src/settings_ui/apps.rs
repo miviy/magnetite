@@ -1,5 +1,6 @@
 //! The Tasks, Calendar, Focus timer and Notifications pages.
 
+use chrono::Timelike;
 use eframe::egui::{self, Ui};
 
 use super::controls::{
@@ -7,8 +8,14 @@ use super::controls::{
     switch_row, switch_row_if, wide_row, Jump,
 };
 use super::{parse_days, plural_days, reminder_label, SettingsTab, REMINDER_CHOICES};
-use crate::model::{CalendarView, Settings, Smart, SortBy, TaskDetails, ViewMode, CALENDAR_HOUR_HEIGHT, MAX_REMINDER_SNOOZE_MIN};
+use crate::model::{
+    minute_of_day, CalendarView, DueStart, Settings, Smart, SortBy, TaskDetails, ViewMode, CALENDAR_HOUR_HEIGHT, MAX_REMINDER_SNOOZE_MIN,
+};
+use crate::views::calendar::editor::time_combo;
 use crate::views::kanban::GroupBy;
+
+/// Choices for how long from now a due time starts, in minutes.
+const DUE_AFTER_CHOICES: [u32; 7] = [15, 30, 60, 120, 180, 240, 480];
 
 pub(super) fn tasks(ui: &mut Ui, s: &mut Settings, d: &Settings) {
     if !s.tasks_section {
@@ -21,6 +28,42 @@ pub(super) fn tasks(ui: &mut Ui, s: &mut Settings, d: &Settings) {
         row(ui, "Task view", Some(help), &mut s.view, d.view, |ui, v| choice(ui, v, &ViewMode::ALL, ViewMode::label));
         let help = "Manual keeps the order you drag tasks into.";
         row(ui, "Sort by", Some(help), &mut s.sort, d.sort, |ui, v| choice(ui, v, &SortBy::ALL, SortBy::label));
+    });
+    group(ui, "New tasks", |ui| {
+        let help = "The time a task starts with when you give it one in its details. You can change it there.";
+        let mut start = s.due_start();
+        row(ui, "Default due time", Some(help), &mut start, d.due_start(), |ui, v| choice(ui, v, &DueStart::ALL, DueStart::label));
+        if start != s.due_start() {
+            start.id().clone_into(&mut s.due_start);
+        }
+        match start {
+            DueStart::FromNow => {
+                let help = "With 1 hour, a time added at 2:00 starts at 3:00.";
+                row(ui, "Time from now", Some(help), &mut s.due_after_min, d.due_after_min, |ui, v| {
+                    super::controls::combo_box(ui, "due_after")
+                        .selected_text(minutes_label(*v))
+                        .show_ui(ui, |ui| {
+                            for m in DUE_AFTER_CHOICES {
+                                ui.selectable_value(v, m, minutes_label(m));
+                            }
+                        })
+                        .response
+                });
+            }
+            DueStart::SetTime => {
+                let help = "Once it has passed for the day, tasks due today start an hour from now instead.";
+                row(ui, "Set time", Some(help), &mut s.due_at_min, d.due_at_min, |ui, v| {
+                    ui.scope(|ui| {
+                        let mut at = minute_of_day(*v);
+                        let combo = super::controls::combo_box(ui, "due_at");
+                        if time_combo(ui, combo, "due_at", &mut at, None) {
+                            *v = at.num_seconds_from_midnight() / 60;
+                        }
+                    })
+                    .response
+                });
+            }
+        }
     });
     group(ui, "Task rows", |ui| {
         switch_row(ui, "Compact rows", Some("Shorter rows fit more tasks on the screen."), &mut s.compact_task_rows, d.compact_task_rows);
@@ -79,6 +122,16 @@ pub(super) fn tasks(ui: &mut Ui, s: &mut Settings, d: &Settings) {
             row_warning(ui, "Completed tasks stay in memory and in tasks.json. With thousands of them, starting and saving get slower.");
         }
     });
+}
+
+/// "15 minutes", "1 hour", "2 hours".
+fn minutes_label(m: u32) -> String {
+    match m {
+        1 => "1 minute".into(),
+        60 => "1 hour".into(),
+        m if m >= 60 && m.is_multiple_of(60) => format!("{} hours", m / 60),
+        m => format!("{m} minutes"),
+    }
 }
 
 /// The switches for what a task shows under its title, two to a line (one
