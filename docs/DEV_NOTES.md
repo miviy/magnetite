@@ -165,6 +165,11 @@ Keep new UI consistent with these shared pieces instead of styling each view by 
   accessor that clamps them (`Settings::toast_life`, `notes_rescan`, `daily_notebook`).
   `Settings::focus_timer` off hides the timer everywhere (top bar, palette, task menus) and
   stops a running session; `shown_task_details` is what task rows and cards show.
+* **Times nobody typed.** When a task gets a due time without one being chosen, start it at
+  `Settings::default_due_time(day, now)` (Settings > Tasks > Default due time), which is always
+  later than now, until the last minute of the day. Pass a reminder whose time of day wasn't chosen through
+  `Settings::upcoming_reminder(at, now)`, so it can't go off the moment it is set. A task with only a
+  date stays an all-day task.
 * **Keyboard shortcuts** (`shortcuts.rs`) are customizable. Each one is a `shortcuts::Action`
   with a stable string id (saved in `settings.shortcuts`, which holds only changes from the
   defaults), a label, a `Scope` and default `Chord`s. Don't match an action's keys with

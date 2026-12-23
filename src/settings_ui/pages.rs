@@ -10,7 +10,7 @@
 
 use super::SettingsTab;
 use crate::icons::Icon;
-use crate::model::{ImageStorage, Settings};
+use crate::model::{DueStart, ImageStorage, Settings};
 
 /// The sidebar: groups of pages under a heading.
 pub(super) const NAV: [(&str, &[SettingsTab]); 3] = [
@@ -172,6 +172,9 @@ pub(super) const INDEX: &[Entry] = &[
     e(T::Tasks, "Lists", "Open on startup", "smart list today first"),
     e(T::Tasks, "Lists", "Task view", "list board kanban matrix calendar"),
     e(T::Tasks, "Lists", "Sort by", "order due priority title"),
+    e(T::Tasks, "New tasks", "Default due time", "new task start hour from now offset fixed notification"),
+    e(T::Tasks, "New tasks", "Time from now", "default due offset minutes hours later"),
+    e(T::Tasks, "New tasks", "Set time", "default due fixed always 5pm"),
     e(T::Tasks, "Task rows", "Compact rows", "density dense"),
     e(T::Tasks, "Task rows", "Details shown", "due date repeat reminder subtasks notes estimate focus sessions list tags hide"),
     e(T::Tasks, "Board", "Columns", "kanban group by status priority list due"),
@@ -291,6 +294,8 @@ pub(super) fn row_to_mark(entry: &Entry, s: &Settings) -> Option<&'static str> {
         (SettingsTab::Notes, "Shared folder") if s.image_storage != ImageStorage::SharedFolder => "Keep dropped images in",
         (SettingsTab::Fonts, "Interface" | "Note text" | "Headings") if !s.fonts.per_area => "Fonts for",
         (SettingsTab::Fonts, "Text") if s.fonts.per_area => "Fonts for",
+        (SettingsTab::Tasks, "Time from now") if s.due_start() != DueStart::FromNow => "Default due time",
+        (SettingsTab::Tasks, "Set time") if s.due_start() != DueStart::SetTime => "Default due time",
         (SettingsTab::Updates, "Day") if s.update_frequency != "weekly" => "How often",
         (SettingsTab::Updates, "Time") if s.update_frequency == "launch" => "How often",
         (_, label) => label,
@@ -347,6 +352,9 @@ pub(super) fn reset(tab: SettingsTab, s: &mut Settings, d: &Settings) {
             s.view = d.view;
             s.sort = d.sort;
             s.show_completed = d.show_completed;
+            s.due_start.clone_from(&d.due_start);
+            s.due_after_min = d.due_after_min;
+            s.due_at_min = d.due_at_min;
             s.compact_task_rows = d.compact_task_rows;
             s.task_details = d.task_details;
             s.show_task_tags = d.show_task_tags;
@@ -469,6 +477,11 @@ mod tests {
         assert_eq!(row_to_mark(&entry(SettingsTab::Notes, "Shared folder"), &s), Some("Keep dropped images in"));
         assert_eq!(row_to_mark(&entry(SettingsTab::Fonts, "Headings"), &s), Some("Fonts for"));
         assert_eq!(row_to_mark(&entry(SettingsTab::Fonts, "Text"), &s), Some("Text"));
+        assert_eq!(row_to_mark(&entry(SettingsTab::Tasks, "Time from now"), &s), Some("Time from now"));
+        assert_eq!(row_to_mark(&entry(SettingsTab::Tasks, "Set time"), &s), Some("Default due time"));
+        DueStart::SetTime.id().clone_into(&mut s.due_start);
+        assert_eq!(row_to_mark(&entry(SettingsTab::Tasks, "Time from now"), &s), Some("Default due time"));
+        assert_eq!(row_to_mark(&entry(SettingsTab::Tasks, "Set time"), &s), Some("Set time"));
         s.image_storage = ImageStorage::SharedFolder;
         s.fonts.per_area = true;
         assert_eq!(row_to_mark(&entry(SettingsTab::Notes, "Shared folder"), &s), Some("Shared folder"));
@@ -495,6 +508,7 @@ mod tests {
         changed.spell_check = false;
         changed.zoom = 1.5;
         changed.compact_task_rows = true;
+        changed.due_at_min = 9 * 60;
         changed.calendar_weekends = false;
         changed.editor_font_size = 20.0;
         changed.pomodoro_work_min = 50;
@@ -512,6 +526,7 @@ mod tests {
             assert_eq!(moved(|s| s.spell_check), tab == SettingsTab::General, "{tab:?}");
             assert_eq!(moved(|s| s.zoom == 1.5), tab == SettingsTab::Appearance, "{tab:?}");
             assert_eq!(moved(|s| s.compact_task_rows), tab == SettingsTab::Tasks, "{tab:?}");
+            assert_eq!(moved(|s| s.due_at_min == 540), tab == SettingsTab::Tasks, "{tab:?}");
             assert_eq!(moved(|s| s.calendar_weekends), tab == SettingsTab::Calendar, "{tab:?}");
             assert_eq!(moved(|s| s.editor_font_size == 20.0), tab == SettingsTab::Notes, "{tab:?}");
             assert_eq!(moved(|s| s.pomodoro_work_min == 50), tab == SettingsTab::Focus, "{tab:?}");

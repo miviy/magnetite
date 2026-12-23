@@ -709,7 +709,9 @@ fn reminder(text: &str, t: &Task, cx: &Cx) -> Result<NaiveDateTime, String> {
     let m = p.reminder_offset_min.ok_or_else(|| format!("Couldn't read the reminder \u{201c}{s}\u{201d}"))?;
     let due = t.due.ok_or("A reminder before the due time needs a due date")?;
     let at = due.and_time(t.due_time.unwrap_or_else(|| NaiveTime::from_hms_opt(9, 0, 0).unwrap_or(NaiveTime::MIN)));
-    at.checked_sub_signed(Duration::minutes(i64::from(m))).ok_or_else(|| "That reminder is out of range".into())
+    let at = at.checked_sub_signed(Duration::minutes(i64::from(m))).ok_or("That reminder is out of range")?;
+    // As quick add: 9:00 wasn't asked for, so a passed one doesn't remind at once.
+    Ok(if t.due_time.is_none() && due >= cx.now.date() { cx.settings.upcoming_reminder(at, cx.now) } else { at })
 }
 
 fn list_tasks(cx: &mut Cx, a: &Args) -> Outcome {

@@ -195,14 +195,14 @@ fn date_picker_with(
 
 /// Compact time editor (hour:minute) with a "no time" state.
 /// Returns `true` when changed.
-pub fn time_picker(ui: &mut egui::Ui, id_salt: impl std::hash::Hash + std::fmt::Debug, value: &mut Option<NaiveTime>) -> bool {
+pub fn time_picker(ui: &mut egui::Ui, id_salt: impl std::hash::Hash + std::fmt::Debug, value: &mut Option<NaiveTime>, start: NaiveTime) -> bool {
     use chrono::Timelike;
     let mut changed = false;
     ui.push_id(id_salt, |ui| {
         ui.horizontal(|ui| {
             let mut has = value.is_some();
             if ui.checkbox(&mut has, "").changed() {
-                *value = if has { Some(NaiveTime::from_hms_opt(9, 0, 0).unwrap()) } else { None };
+                *value = has.then_some(start);
                 changed = true;
             }
             if let Some(t) = value.as_mut() {

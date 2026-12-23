@@ -1501,8 +1501,13 @@ fn resolve_reminder(
         _ if explicit && p.due.is_none() => st.now.checked_add_signed(delta),
         Some(d) => {
             let due_dt = d.and_time(due_time.unwrap_or_else(|| hm(9, 0)));
+            let at = due_dt.checked_sub_signed(delta)?;
+            if explicit && due_time.is_none() && d >= st.today {
+                // 9:00 was not typed, so having passed it must not set the reminder off at once.
+                return Some(st.settings.upcoming_reminder(at, st.now));
+            }
             // A default offset may already have elapsed even for a future due time.
-            due_dt.checked_sub_signed(delta).filter(|at| explicit || *at > st.now)
+            Some(at).filter(|at| explicit || *at > st.now)
         }
         None => None,
     }
@@ -2573,6 +2578,11 @@ mod tests {
         // Offset reminder without a time uses 09:00 on the due date.
         let id = apply(&mut st, p("x mon remind 30m"));
         assert_eq!(st.store.task(id).unwrap().reminder, Some(d(2026, 11, 23).and_time(t_(8, 30))));
+        // ...unless that has passed: then the default due time, not at once.
+        for line in ["x today remind 30m", "x tomorrow remind 1d"] {
+            let id = apply(&mut st, p(line));
+            assert_eq!(st.store.task(id).unwrap().reminder, Some(d(2026, 11, 20).and_time(t_(11, 0))), "{line}");
+        }
         // Offset without any due date: from now.
         let id = apply(&mut st, p("x remind 10m"));
         assert_eq!(st.store.task(id).unwrap().reminder, Some(d(2026, 11, 20).and_time(t_(10, 10))));

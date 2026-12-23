@@ -411,7 +411,7 @@ fn properties(ui: &mut egui::Ui, st: &AppState, t: &mut Task, ds: &mut DetailSta
         important_toggle(ui, t, env)
     });
     prop_row(ui, "Urgency", "The Eisenhower matrix's urgent / not urgent axis", m, |ui| urgency_buttons(ui, t, env));
-    prop_row(ui, "Due", "Due date and optional time", m, |ui| due_editor(ui, t, env));
+    prop_row(ui, "Due", "Due date and optional time", m, |ui| due_editor(ui, st, t, env));
     prop_row(ui, "Start", "Defer: hide the task from Today and Next 7 days until this date", m, |ui| {
         start_editor(ui, t, env)
     });
@@ -422,7 +422,7 @@ fn properties(ui: &mut egui::Ui, st: &AppState, t: &mut Task, ds: &mut DetailSta
             plan_editor(ui, st, t, env, action)
         });
     }
-    prop_row(ui, "Reminder", "When to show a reminder notification", m, |ui| reminder_editor(ui, t, env));
+    prop_row(ui, "Reminder", "When to show a reminder notification", m, |ui| reminder_editor(ui, st, t, env));
     prop_row(ui, "Repeat", "Completing a repeating task schedules its next occurrence", m, |ui| {
         repeat_editor(ui, t, ds, env)
     });
@@ -515,7 +515,7 @@ fn urgency_buttons(ui: &mut egui::Ui, t: &mut Task, env: &Env) {
     });
 }
 
-fn due_editor(ui: &mut egui::Ui, t: &mut Task, env: &Env) {
+fn due_editor(ui: &mut egui::Ui, st: &AppState, t: &mut Task, env: &Env) {
     ui.horizontal_wrapped(|ui| {
         let old = t.due;
         let mut due = t.due;
@@ -528,8 +528,8 @@ fn due_editor(ui: &mut egui::Ui, t: &mut Task, env: &Env) {
                 _ => t.due = due,
             }
         }
-        if t.due.is_some() {
-            widgets::time_picker(ui, "due_time", &mut t.due_time);
+        if let Some(day) = t.due {
+            widgets::time_picker(ui, "due_time", &mut t.due_time, st.settings.default_due_time(day, env.now));
         }
         if t.is_overdue(env.now) {
             ui.label(RichText::new("Overdue").small().color(env.pal.danger));
@@ -564,12 +564,16 @@ fn plan_editor(ui: &mut egui::Ui, st: &AppState, t: &Task, env: &Env, action: &m
     });
 }
 
-fn reminder_editor(ui: &mut egui::Ui, t: &mut Task, env: &Env) {
+fn reminder_editor(ui: &mut egui::Ui, st: &AppState, t: &mut Task, env: &Env) {
     ui.horizontal_wrapped(|ui| {
         let mut date = t.reminder.map(|r| r.date());
         if widgets::date_picker_button(ui, "reminder", &mut date, env.today, env.week_starts_monday) {
             let time = t.reminder.map(|r| r.time()).or(t.due_time).unwrap_or_else(nine_am);
-            t.reminder = date.map(|d| d.and_time(time));
+            t.reminder = date.map(|d| match d.and_time(time) {
+                // Only the day was picked, so the reminder must not go off at once.
+                at if d == env.today => st.settings.upcoming_reminder(at, env.now),
+                at => at,
+            });
         }
         if let Some(rem) = t.reminder {
             let mut time = rem.time();
