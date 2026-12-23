@@ -1152,13 +1152,15 @@ fn create_linked_note(st: &mut AppState, id: Id) {
 }
 
 /// Relative path of the "Tasks" notebook, creating it only when missing.
-/// An existing folder with different letter case is reused.
+/// An existing folder with different letter case is reused, and so is a
+/// notebook of that name moved into a folder.
 fn ensure_tasks_notebook(st: &mut AppState) -> std::io::Result<String> {
     let find = |st: &AppState| {
         st.notes
             .entries
             .iter()
-            .find(|e| e.is_dir && e.depth == 0 && e.rel.eq_ignore_ascii_case(TASKS_NOTEBOOK))
+            .filter(|e| e.is_dir && (e.depth == 0 || e.is_notebook()) && e.name.eq_ignore_ascii_case(TASKS_NOTEBOOK))
+            .min_by(|a, b| a.depth.cmp(&b.depth).then_with(|| a.rel.cmp(&b.rel)))
             .map(|e| e.rel.clone())
     };
     if let Some(rel) = find(st) {

@@ -858,20 +858,25 @@ pub const NOTES_RESCAN_SECS: std::ops::RangeInclusive<u32> = 2..=120;
 pub const NOTES_RESCAN_QUICK: u32 = 5;
 /// The daily notes notebook when none (or no usable name) is chosen.
 pub const DEFAULT_DAILY_NOTEBOOK: &str = "Daily";
-/// Longest name the daily notes notebook may have.
+/// Longest name the daily notes notebook, or a folder it is in, may have.
 pub const DAILY_NOTEBOOK_CHARS: usize = 60;
 
-/// `name` if it can be the daily notes notebook: one folder at the top of
-/// the notes folder, not hidden, not a picture folder, nothing that reads as
-/// a path. Surrounding spaces are dropped.
+/// `name` if it can be the daily notes notebook: a folder of the notes
+/// folder, or one in it (`School/Daily`), not hidden, not a picture folder,
+/// nothing that leads elsewhere. Surrounding spaces are dropped.
 pub fn clean_notebook_name(name: &str) -> Option<String> {
     // The rules every folder name in Notes follows; a name they would have
-    // to change (a slash, a leading dot, a Windows device name) is refused
-    // rather than quietly turned into another folder.
-    let wanted = name.split_whitespace().collect::<Vec<_>>().join(" ");
-    crate::notes::store::sanitize_component(&wanted).filter(|clean| {
-        *clean == wanted && clean.chars().count() <= DAILY_NOTEBOOK_CHARS && !clean.to_ascii_lowercase().ends_with(".assets")
-    })
+    // to change (a leading dot, a Windows device name) is refused rather
+    // than quietly turned into another folder.
+    let clean = |part: &str| {
+        let wanted = part.split_whitespace().collect::<Vec<_>>().join(" ");
+        crate::notes::store::sanitize_component(&wanted).filter(|clean| {
+            *clean == wanted && clean.chars().count() <= DAILY_NOTEBOOK_CHARS && !clean.to_ascii_lowercase().ends_with(".assets")
+        })
+    };
+    let parts: Vec<String> = name.split('/').map(clean).collect::<Option<_>>()?;
+    // Its notes are one level below it.
+    (parts.len() < crate::notes::store::MAX_DEPTH).then(|| parts.join("/"))
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -1023,7 +1028,7 @@ pub struct Settings {
     pub task_details: TaskDetails,
     /// What the board's columns are (a `kanban::GroupBy` id).
     pub board_group: String,
-    /// Notebook that holds the daily notes, at the top of the notes folder.
+    /// Notebook that holds the daily notes: its path in the notes folder.
     pub daily_notebook: String,
     /// A new daily note lists the open tasks due that day.
     pub daily_note_tasks: bool,
@@ -2135,7 +2140,10 @@ mod tests {
             ("Journal", Some("Journal")),
             ("  My   journal ", Some("My journal")),
             ("", None),
-            ("a/b", None),
+            ("School/ My journal", Some("School/My journal")),
+            ("a//b", None),
+            ("/a", None),
+            ("a/../b", None),
             ("..", None),
             ("Pictures.assets", None),
             // A name Windows reserves for a device.

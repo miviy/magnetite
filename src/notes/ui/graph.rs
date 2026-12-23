@@ -206,8 +206,8 @@ pub(super) fn show(st: &mut AppState) {
     st.notes_ui.close_history();
     let focus = st.open_note.as_ref().map(|n| n.rel.clone());
     let notebook = match focus.as_deref() {
-        Some(rel) => notebook_of(rel).to_owned(),
-        None => st.notes_ui.current_folder.as_deref().map(|f| notebook_of_folder(f).to_owned()).unwrap_or_default(),
+        Some(rel) => home_folder(&st.notes.entries, parent_rel(rel)).to_owned(),
+        None => st.notes_ui.current_folder.as_deref().map(|f| home_folder(&st.notes.entries, f).to_owned()).unwrap_or_default(),
     };
     let kind = if focus.is_some() { Kind::Nearby } else { Kind::All };
     show_spot(st, kind, focus, notebook);
@@ -285,7 +285,7 @@ fn docs(entries: &[NoteEntry]) -> impl Iterator<Item = Doc<'_>> {
     entries
         .iter()
         .filter(|e| !e.is_dir && e.format.is_some())
-        .map(|e| Doc { rel: &e.rel, note: e.format == Some(Format::Markdown) })
+        .map(|e| Doc { rel: &e.rel, note: e.format == Some(Format::Markdown), in_notebook: !e.notebook().is_empty() })
 }
 
 /// Show `graph`, keeping every note that was already placed where it was
@@ -385,7 +385,7 @@ fn choices(ui: &mut egui::Ui, st: &mut AppState, pal: &Palette) {
         options.push((Kind::Nearby, "Nearby", format!("\u{201c}{}\u{201d} and the notes linked to it", display_name(focus))));
     }
     if has_notebooks {
-        options.push((Kind::Notebook, "Notebook", "Every note in one notebook".to_owned()));
+        options.push((Kind::Notebook, "Notebook", "Every note in one notebook or folder".to_owned()));
     }
     options.push((Kind::All, "All notes", "Every note and how they link".to_owned()));
     let mut kind = f.kind;
@@ -407,20 +407,23 @@ fn choices(ui: &mut egui::Ui, st: &mut AppState, pal: &Palette) {
         }
         Kind::Notebook => {
             let name = if f.notebook.is_empty() { "Outside notebooks".to_owned() } else { crate::notes::store::display_name(&f.notebook).into_owned() };
-            let r = icons::menu_button(ui, name, "Which notebook to show");
-            let top_level = st.notes.entries.iter().any(|e| !e.is_dir && e.depth == 0);
+            let r = icons::menu_button(ui, name, "Which notebook or folder to show");
+            let outside = st.notes.notes().any(|e| e.notebook().is_empty());
             egui::Popup::menu(&r).show(|ui| {
                 ui.set_min_width(180.0);
-                for nb in st.notes.notebooks() {
-                    if ui.add(egui::Button::selectable(f.notebook == nb.rel, nb.name.as_str())).clicked() {
-                        f.notebook.clone_from(&nb.rel);
-                        ui.close();
+                egui::ScrollArea::vertical().max_height(320.0).show(ui, |ui| {
+                    // Notebooks, and the folders that hold them.
+                    for d in st.notes.entries.iter().filter(|e| e.is_dir && (e.is_notebook() || e.notebook().is_empty())) {
+                        if ui.add(egui::Button::selectable(f.notebook == d.rel, indented(d))).clicked() {
+                            f.notebook.clone_from(&d.rel);
+                            ui.close();
+                        }
                     }
-                }
-                if top_level {
+                });
+                if outside {
                     ui.separator();
                     let item = egui::Button::selectable(f.notebook.is_empty(), "Outside notebooks");
-                    if ui.add(item).on_hover_text("Notes at the top level, not in a notebook").clicked() {
+                    if ui.add(item).on_hover_text("Notes at the top level or in folders, not in a notebook").clicked() {
                         f.notebook.clear();
                         ui.close();
                     }
@@ -857,7 +860,7 @@ fn overlay(ui: &mut egui::Ui, st: &AppState, rect: Rect, hot: Option<usize>, pal
 
     let empty = match (g.nodes.len(), view.filter.kind) {
         (0, _) if g.hidden_unlinked > 0 => Some("None of these notes link to each other yet.\nTurn on \u{201c}Notes without links\u{201d} under Show to see them."),
-        (0, Kind::Notebook) => Some("This notebook has no notes yet."),
+        (0, Kind::Notebook) => Some("There are no notes here yet."),
         (0, _) => Some("No notes yet."),
         (1, Kind::Nearby) => Some("No links here yet. Type [[ in the note to link it to another note."),
         _ => None,
@@ -1151,7 +1154,7 @@ pub(super) fn open(st: &mut AppState, rel: String) {
 
 /// Show the notes around the note at `rel`.
 pub(super) fn around(st: &mut AppState, rel: String) {
-    let notebook = notebook_of(&rel).to_owned();
+    let notebook = home_folder(&st.notes.entries, parent_rel(&rel)).to_owned();
     show_spot(st, Kind::Nearby, Some(rel), notebook);
 }
 
@@ -1161,9 +1164,8 @@ pub(super) fn follow(nui: &mut NotesUi, old: &str, new: &str) {
     if let Some(r) = view.filter.focus.as_deref().and_then(|f| rewrite_rel(old, new, f)) {
         view.filter.focus = Some(r);
     }
-    if view.filter.notebook == old {
-        // Renamed, or moved into another notebook, which it is now part of.
-        notebook_of_folder(new).clone_into(&mut view.filter.notebook);
+    if let Some(r) = rewrite_rel(old, new, &view.filter.notebook) {
+        view.filter.notebook = r;
     }
     if let Some(r) = view.visited.as_deref().and_then(|f| rewrite_rel(old, new, f)) {
         view.visited = Some(r);

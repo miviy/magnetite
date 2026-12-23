@@ -86,8 +86,8 @@ Keep new UI consistent with these shared pieces instead of styling each view by 
   live: `order` of lists, folders and calendars (renumbered densely per group by `place_list`,
   `place_folder`, `place_calendar`, with `model::At` naming the spot), `TaskStore::tag_order`,
   the sidebar layouts (`SidebarLayout::with_moved`), and for notes `notes::order::NoteOrder` in
-  `Settings/note-order.json`: names per folder, applied by `NoteStore::scan`, followed through
-  renames and moves in `path_changed`. Reordering notes never touches their files; a drop in
+  `Settings/note-order.json`: names per folder (and which folders are notebooks), applied by
+  `NoteStore::scan`, followed through renames and moves in `path_changed`. Reordering notes never touches their files; a drop in
   another folder goes through `move_into`. Each draggable item also has Move up / Move down in
   its menu, except tags and the sidebar's own items (Settings > Layout orders those).
 * **Choices and filters.** `widgets::segmented` for mutually exclusive modes in the window (the
@@ -1043,11 +1043,34 @@ decoding, textures) and `view` (layout and drawing in the editor and reading vie
   folders, and the search waits on that question. One search runs at a time; paths asked for
   meanwhile wait in `ImageCache::found` and are searched for together next (`next_search`).
 
+## Notebooks and folders
+
+* Both are ordinary directories of the notes folder, nested up to `store::MAX_DEPTH`, and either
+  can hold notes, notebooks and folders. Notes may sit at any level, the top included. Which one a
+  directory is (`FolderKind`) only changes how it is shown and grouped, and what links by name
+  prefer; changing it never touches a file.
+* `NoteOrder::kinds` in `Settings/note-order.json` keeps what the user chose. A directory it
+  doesn't name is a notebook unless it is inside one, so trees from before kinds, and folders made
+  in another app, look right with nothing saved. A kind id this version doesn't know is kept and
+  counts as none.
+* `NoteStore::scan` works out each entry's nearest notebook once (`NoteEntry::notebook_len`).
+  Use `is_notebook()` and `notebook()`; `depth == 0` or the first path component say nothing about
+  notebooks. `NoteStore::notebooks()` lists them at every depth.
+* Saved kinds follow renames and moves (`NoteOrder::follow`), and the trash and back
+  (`move_kinds`). Moving into or out of a notebook saves the kinds that would change by being
+  there (`keep_kinds`), so a moved notebook stays one. Turning a folder into the other kind doesn't
+  save anything for the unnamed folders in it: turn "School" into a folder and its classes become
+  notebooks. It goes through `manage::set_kind`, which keeps links leading where they did.
+* `notes_ui.current_folder` is where new notes go; `Some("")` is the top level.
+* The daily notes setting is a path (`School/Daily`) and follows moves (`follow_daily`), but not a
+  new name for the notebook itself.
+
 ## Links between notes
 
 * `notes/links.rs` holds the logic, with no UI. `markdown::for_each_link` finds links outside
   code. `Names` resolves a destination in this order: a path relative to the note, then from the
-  root, then old paths in `note_aliases`, then the note name, preferring the note's own notebook.
+  root, then old paths in `note_aliases`, then the note name, preferring the note's own notebook, then the ones that notebook is in
+  (`shared_notebooks`). So a folder's kind is part of what a link means: see "Notebooks and folders".
   `LinkIndex` keeps each note's links, the backlinks, and a `generation` that changes whenever a
   link may lead somewhere else. `plan` works out the rewrites that keep every link leading where it
   led after an operation.
@@ -1076,7 +1099,7 @@ decoding, textures) and `view` (layout and drawing in the editor and reading vie
 
 * `notes/graph.rs` is the model, with no UI. `Graph::build` takes the scanned entries and
   `LinkIndex::note_edges()` (it never reads a file) and a `Filter`: nearby (within `depth` links
-  of the focus), one notebook, or everything, optionally without unlinked notes or non-Markdown
+  of the focus), one notebook or folder with all in it, or everything, optionally without unlinked notes or non-Markdown
   documents. `Layout` is a force simulation (link springs, Barnes–Hut repulsion, weak gravity)
   that is seeded, so the same graph lays out the same way. It cools on its own and stops below
   `ALPHA_MIN`; the page steps it a few ticks a frame within a 5 ms budget and asks for repaints

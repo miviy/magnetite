@@ -55,14 +55,24 @@ pub(crate) fn rename_item(st: &mut AppState, rel: &str, name: &str) -> Result<St
     Ok(new_rel)
 }
 
-/// Make the folder `name` in `parent` ("" = the top level). A folder link
+/// Make the folder `name` in `parent` ("" = the top level), a notebook or a
+/// plain folder (`None`: a notebook unless it is inside one). A folder link
 /// that the new folder would take over keeps leading where it did. Returns
 /// the new folder's path.
-pub(crate) fn make_folder(st: &mut AppState, parent: &str, name: &str) -> Result<String, OpError> {
+pub(crate) fn make_folder(st: &mut AppState, parent: &str, name: &str, kind: Option<FolderKind>) -> Result<String, OpError> {
     links_before(st);
-    let rel = st.notes.create_dir(parent, name).map_err(|e| OpError::Failed(e.to_string()))?;
+    let rel = st.notes.create_folder(parent, name, kind).map_err(|e| OpError::Failed(e.to_string()))?;
     links_after(st, &[], std::slice::from_ref(&rel));
     Ok(rel)
+}
+
+/// Show the folder at `rel` as a notebook or as a plain folder. Links by
+/// name prefer their own notebook, so those that would now lead to another
+/// note are rewritten, as after a move.
+pub(super) fn set_kind(st: &mut AppState, rel: &str, kind: FolderKind) {
+    links_before(st);
+    st.notes.set_kind(rel, kind);
+    links_after(st, &[(rel.to_owned(), rel.to_owned())], &[]);
 }
 
 /// Move the note or folder at `rel` into the folder `dest` ("" = the top

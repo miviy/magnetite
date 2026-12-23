@@ -60,7 +60,8 @@ pub(super) fn page(ui: &mut Ui, s: &mut Settings, d: &Settings) {
         switch_row(ui, "Markdown in plain text", Some(help), &mut s.markdown_in_text, d.markdown_in_text);
     });
     group(ui, "Daily notes", |ui| {
-        let help = "The notebook \u{201c}Today's note\u{201d} opens and makes notes in, at the top of your notes. \
+        let help = "The notebook \u{201c}Today's note\u{201d} opens and makes notes in. \
+                    For one inside another, type both, like School/Daily. \
                     Renaming it here doesn't move notes already made.";
         row(ui, "Notebook", Some(help), &mut s.daily_notebook, d.daily_notebook.clone(), |ui, v| text_field(ui, v, DEFAULT_DAILY_NOTEBOOK));
         match clean_notebook_name(&s.daily_notebook) {

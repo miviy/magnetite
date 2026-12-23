@@ -1,5 +1,5 @@
 //! The order of notes and folders in the sidebar tree, where the user set
-//! one by dragging (or Move up / Move down).
+//! one by dragging (or Move up / Move down), and which folders are notebooks.
 //!
 //! It is kept apart from the notes, in `Settings/note-order.json`: for each
 //! folder (`""` = the top level), the names of its items in order, as they
@@ -8,6 +8,13 @@
 //! by name; in one with an order, items it doesn't name (new ones, or ones
 //! renamed elsewhere) follow the named ones in that same way. Names of items
 //! that are gone are dropped the next time that folder is reordered.
+//!
+//! A notebook and a plain folder are the same thing on disk, and either can
+//! hold notes, notebooks and folders. `kinds` keeps what the user chose
+//! (`{"School": "folder", "School/CS 101": "notebook"}`). A folder it
+//! doesn't name is a notebook unless it is inside one: so the folders at
+//! the top are notebooks, and those in a notebook, or made in another app,
+//! are folders in it.
 
 use std::collections::BTreeMap;
 
@@ -22,10 +29,35 @@ use crate::model::At;
 const MAX_FOLDERS: usize = 10_000;
 const MAX_NAMES: usize = 10_000;
 
+/// What a folder of the notes tree is shown as.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FolderKind {
+    Notebook,
+    Folder,
+}
+
+impl FolderKind {
+    pub fn id(self) -> &'static str {
+        match self {
+            FolderKind::Notebook => "notebook",
+            FolderKind::Folder => "folder",
+        }
+    }
+
+    /// `None` for one a newer version may know: the folder then counts as
+    /// not named, and what was saved is kept.
+    fn from_id(id: &str) -> Option<Self> {
+        [FolderKind::Notebook, FolderKind::Folder].into_iter().find(|k| k.id() == id)
+    }
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NoteOrder {
     #[serde(default)]
     folders: BTreeMap<String, Vec<String>>,
+    /// The kinds the user chose, by path (see [`FolderKind::id`]).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    kinds: BTreeMap<String, String>,
     /// Changed since it was read or saved.
     #[serde(skip)]
     pub dirty: bool,
@@ -34,6 +66,11 @@ pub struct NoteOrder {
 /// The last part of a path: an item's name in its folder.
 fn name_of(rel: &str) -> &str {
     rel.rsplit('/').next().unwrap_or(rel)
+}
+
+/// Whether `path` is `dir` or in it.
+fn within(path: &str, dir: &str) -> bool {
+    path.strip_prefix(dir).is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
 }
 
 impl NoteOrder {
@@ -50,7 +87,66 @@ impl NoteOrder {
                 (path_key(&dir).into_owned(), names)
             })
             .collect();
-        Self { folders, dirty: self.dirty }
+        let kinds = self.kinds.into_iter().take(MAX_FOLDERS).map(|(dir, kind)| (path_key(&dir).into_owned(), kind)).collect();
+        Self { folders, kinds, dirty: self.dirty }
+    }
+
+    /// The kind saved for folder `dir`, if any.
+    pub fn saved_kind(&self, dir: &str) -> Option<FolderKind> {
+        if self.kinds.is_empty() {
+            return None;
+        }
+        self.kinds.get(path_key(dir).as_ref()).and_then(|id| FolderKind::from_id(id))
+    }
+
+    /// What folder `dir` is: as the user chose, else a notebook unless it
+    /// is inside one.
+    pub fn kind(&self, dir: &str) -> FolderKind {
+        let mut inside = false;
+        let mut kind = FolderKind::Folder;
+        for end in dir.match_indices('/').map(|(i, _)| i).chain([dir.len()]) {
+            kind = self.saved_kind(&dir[..end]).unwrap_or(if inside { FolderKind::Folder } else { FolderKind::Notebook });
+            inside |= kind == FolderKind::Notebook;
+        }
+        kind
+    }
+
+    /// Keep `kind` as what the user chose for folder `dir`.
+    pub fn set_kind(&mut self, dir: &str, kind: FolderKind) {
+        let dir = path_key(dir);
+        let saved = self.kinds.get(dir.as_ref());
+        if saved.is_some_and(|k| k == kind.id()) || (saved.is_none() && self.kinds.len() >= MAX_FOLDERS) {
+            return;
+        }
+        self.kinds.insert(dir.into_owned(), kind.id().to_owned());
+        self.dirty = true;
+    }
+
+    /// Forget the kinds saved for `dir` and the folders in it, left from
+    /// another folder that had this path: a new one is made there.
+    pub fn clear_kinds(&mut self, dir: &str) {
+        let dir = path_key(dir);
+        let before = self.kinds.len();
+        self.kinds.retain(|k, _| !within(k, &dir));
+        self.dirty |= self.kinds.len() != before;
+    }
+
+    /// The kinds saved for the folder at `old`, and for those in it, go with
+    /// it to `new` (also into the trash and back).
+    pub fn move_kinds(&mut self, old: &str, new: &str) {
+        let (old, new) = (path_key(old), path_key(new));
+        if old == new || self.kinds.is_empty() {
+            return;
+        }
+        // Not what an earlier folder left at the new path.
+        self.clear_kinds(&new);
+        let moved: Vec<String> = self.kinds.keys().filter(|k| within(k, &old)).cloned().collect();
+        for k in moved {
+            if let Some(kind) = self.kinds.remove(&k) {
+                self.kinds.insert(format!("{new}{}", &k[old.len()..]), kind);
+                self.dirty = true;
+            }
+        }
     }
 
     /// Where the item named `name` goes in folder `dir`: its place in the
@@ -138,8 +234,7 @@ impl NoteOrder {
                 self.folders.remove(old_dir);
             }
         }
-        let inside = |k: &str| k == old_key || k.strip_prefix(old_key.as_str()).is_some_and(|rest| rest.starts_with('/'));
-        let moved: Vec<String> = self.folders.keys().filter(|k| inside(k)).cloned().collect();
+        let moved: Vec<String> = self.folders.keys().filter(|k| within(k, &old_key)).cloned().collect();
         for k in moved {
             if let Some(names) = self.folders.remove(&k) {
                 self.folders.insert(format!("{new_key}{}", &k[old_key.len()..]), names);
@@ -147,14 +242,16 @@ impl NoteOrder {
             }
         }
         self.dirty |= changed;
+        self.move_kinds(&old_key, &new_key);
     }
 
-    /// Forget the orders of the folders that `gone` says no longer exist
+    /// Forget the orders and kinds of the folders that `gone` says no longer exist
     /// (never the top level's).
     pub fn forget(&mut self, gone: impl Fn(&str) -> bool) {
-        let before = self.folders.len();
+        let before = self.folders.len() + self.kinds.len();
         self.folders.retain(|dir, _| dir.is_empty() || !gone(dir));
-        self.dirty |= self.folders.len() != before;
+        self.kinds.retain(|dir, _| !gone(dir));
+        self.dirty |= self.folders.len() + self.kinds.len() != before;
     }
 }
 
@@ -266,7 +363,56 @@ mod tests {
         assert_eq!(back.folders, o.folders);
         let newer: NoteOrder = serde_json::from_str(r#"{"folders":{"":["A"]},"later":1}"#).unwrap();
         assert_eq!(newer.rank("", "A"), Some(0));
-        let empty = NoteOrder { folders: [(String::from("x"), Vec::new())].into(), dirty: false }.bounded();
+        let empty = NoteOrder { folders: [(String::from("x"), Vec::new())].into(), ..Default::default() }.bounded();
         assert!(empty.folders.is_empty());
+    }
+
+    #[test]
+    fn folders_are_notebooks_unless_inside_one_or_chosen() {
+        use FolderKind::{Folder, Notebook};
+        let mut o = NoteOrder::default();
+        // As trees were shown before kinds: notebooks at the top, folders in them.
+        assert_eq!((o.kind("CS"), o.kind("CS/Lectures"), o.kind("CS/Lectures/Week 1")), (Notebook, Folder, Folder));
+        // A folder of notebooks: what is in it needs no kind of its own.
+        o.set_kind("School", Folder);
+        assert_eq!((o.kind("School"), o.kind("School/CS"), o.kind("School/CS/Lectures")), (Folder, Notebook, Folder));
+        // A notebook in a notebook, and a folder in it.
+        o.set_kind("CS/Lab", Notebook);
+        assert_eq!((o.kind("CS/Lab"), o.kind("CS/Lab/Data"), o.kind("CS/Labels")), (Notebook, Folder, Folder));
+        assert!(o.dirty);
+        o.dirty = false;
+        o.set_kind("CS/Lab", Notebook);
+        assert!(!o.dirty, "nothing changed");
+    }
+
+    #[test]
+    fn kinds_follow_their_folders() {
+        use FolderKind::{Folder, Notebook};
+        let mut o = NoteOrder::default();
+        o.set_kind("School", Folder);
+        o.set_kind("School/CS", Notebook);
+        o.set_kind("Schoolwork", Folder);
+        o.follow("School", "Study");
+        assert_eq!((o.saved_kind("Study"), o.saved_kind("Study/CS"), o.saved_kind("School")), (Some(Folder), Some(Notebook), None));
+        assert_eq!(o.saved_kind("Schoolwork"), Some(Folder), "only its own path starts alike");
+        // Into the trash and back, past one made there meanwhile.
+        o.move_kinds("Study", ".trash/1 Study");
+        assert_eq!(o.saved_kind("Study/CS"), None);
+        o.set_kind("Study", Notebook);
+        o.clear_kinds("Study");
+        o.move_kinds(".trash/1 Study", "Study 2");
+        assert_eq!((o.saved_kind("Study"), o.saved_kind("Study 2/CS")), (None, Some(Notebook)));
+        o.forget(|d| d.starts_with("Study 2"));
+        assert_eq!((o.saved_kind("Study 2"), o.saved_kind("Schoolwork")), (None, Some(Folder)));
+    }
+
+    #[test]
+    fn a_kind_this_version_doesnt_know_is_kept_and_counts_as_none() {
+        let o: NoteOrder = serde_json::from_str(r#"{"folders":{},"kinds":{"A":"shelf","B":"folder"}}"#).unwrap();
+        let o = o.bounded();
+        assert_eq!((o.kind("A"), o.kind("B")), (FolderKind::Notebook, FolderKind::Folder));
+        assert!(serde_json::to_string(&o).unwrap().contains(r#""A":"shelf""#));
+        // A tree without kinds is saved as it was before them.
+        assert_eq!(serde_json::to_string(&order(&[("", &["A"])])).unwrap(), r#"{"folders":{"":["A"]}}"#);
     }
 }

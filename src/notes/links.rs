@@ -23,7 +23,7 @@ use std::time::SystemTime;
 use super::markdown::{for_each_link, LinkKind};
 use super::format::{self, stem as file_stem, Format, Kind};
 use super::store::{display_name as nfc, parent_rel, sanitize_component, NoteEntry, NoteStore, TRASH_DIR};
-use super::ui::{is_within, notebook_of, rewrite_rel};
+use super::ui::{ancestors, is_within, rewrite_rel};
 
 /// Link targets with these extensions are attachments, opened with the
 /// system's default app. Documents (see `Format`) open in Magnetite.
@@ -286,7 +286,8 @@ pub(crate) enum Target {
 /// Resolution order (also used when following a link): a note at the link's
 /// path (relative to the linking note, then from the top; exact, then
 /// caseless); an old name at that path; a note with the link's name anywhere
-/// (preferring the linking note's notebook); an old name anywhere.
+/// (preferring the linking note's notebook, then the ones that is in); an
+/// old name anywhere.
 #[derive(Debug, Default)]
 pub(crate) struct Names {
     /// Notes in tree order.
@@ -304,6 +305,9 @@ pub(crate) struct Names {
     /// link path (`[[B/List]]`) reaches `B/List.txt` too.
     by_stem_path: HashMap<String, Vec<u32>>,
     dirs: Vec<String>,
+    /// Bytes of each folder's path that are its nearest notebook's (see
+    /// `NoteEntry::notebook_len`).
+    dir_notebooks: Vec<usize>,
     dir_rel: HashMap<String, u32>,
     dir_fold: HashMap<String, u32>,
     aliases: BTreeMap<String, String>,
@@ -313,12 +317,13 @@ pub(crate) struct Names {
     key: u64,
 }
 
-/// A fingerprint of the notes tree's names and the aliases.
+/// A fingerprint of the notes tree's names, its notebooks and the aliases.
 fn names_key(entries: &[NoteEntry], aliases: &BTreeMap<String, String>) -> u64 {
     let mut h = std::collections::hash_map::DefaultHasher::new();
     for e in entries {
         e.rel.hash(&mut h);
         e.is_dir.hash(&mut h);
+        e.notebook_len.hash(&mut h);
     }
     aliases.hash(&mut h);
     h.finish()
@@ -372,6 +377,7 @@ impl Names {
                 first_index(&mut n.dir_rel, e.rel.clone(), i);
                 first_by_name(&mut n.dir_fold, fold(&e.rel), i, &n.dirs, &e.rel);
                 n.dirs.push(e.rel.clone());
+                n.dir_notebooks.push(e.notebook_len);
                 continue;
             }
             let i = n.notes.len() as u32;
@@ -411,6 +417,18 @@ impl Names {
         self.dir_rel.contains_key(rel)
     }
 
+    /// The nearest notebook the note at `rel` is in, "" outside notebooks.
+    fn notebook_of<'a>(&self, rel: &'a str) -> &'a str {
+        self.dir_rel.get(parent_rel(rel)).map_or("", |&i| &rel[..self.dir_notebooks[i as usize]])
+    }
+
+    /// How many notebooks, one inside the other, hold both notes: a link by
+    /// name prefers the note nearest to it.
+    fn shared_notebooks(&self, a: &str, b: &str) -> usize {
+        let notebook = |dir: &str| self.dir_rel.get(dir).is_some_and(|&i| self.dir_notebooks[i as usize] == dir.len());
+        ancestors(a).filter(|dir| is_within(b, dir) && notebook(dir)).count()
+    }
+
     fn candidates(t: &LinkTarget, cur_rel: &str, file: &str) -> [Option<String>; 2] {
         [if t.root { None } else { join_rel(parent_rel(cur_rel), file) }, join_rel("", file)]
     }
@@ -445,8 +463,8 @@ impl Names {
         found.map(|i| &self.notes[i as usize])
     }
 
-    /// A note with the link's name anywhere, preferring the current notebook,
-    /// then notes over other documents. Names are also compared in their
+    /// A note with the link's name anywhere, preferring the current notebook
+    /// (then the ones it is in), and notes over other documents. Names are also compared in their
     /// file-name-safe form, so `[[Week 1: Intro]]` finds `Week 1- Intro.md`.
     /// A link that names an extension only finds a document with it.
     fn by_name(&self, t: &LinkTarget, cur_rel: &str) -> Option<&String> {
@@ -458,8 +476,7 @@ impl Names {
         let plain = self.by_name.get(&fold(stem)).unwrap_or(&empty);
         let safe = sanitize_component(stem).filter(|s| s != stem).map(|s| fold(&s));
         let safe = safe.as_ref().and_then(|s| self.by_name.get(s)).unwrap_or(&empty);
-        let nb = notebook_of(cur_rel);
-        let rank = |rel: &str| (nb.is_empty() || notebook_of(rel) != nb, format_rank(rel));
+        let rank = |rel: &str| (std::cmp::Reverse(self.shared_notebooks(cur_rel, rel)), format_rank(rel));
         merged(plain, safe)
             .map(|i| &self.notes[i as usize])
             .filter(|rel| ext_allows(&t.path, rel))
@@ -486,8 +503,7 @@ impl Names {
             let mut all: Vec<&String> = plain.iter().chain(safe).filter(|old| ext_allows(&t.path, old)).collect();
             all.sort();
             all.dedup();
-            let nb = notebook_of(cur_rel);
-            let old = all.iter().find(|old| !nb.is_empty() && notebook_of(old) == nb).or(all.first())?;
+            let old = all.iter().min_by_key(|old| std::cmp::Reverse(self.shared_notebooks(cur_rel, old)))?;
             self.aliases.get(*old)?
         } else {
             let cands = Self::candidates(t, cur_rel, &with_md(&t.path));
@@ -990,7 +1006,7 @@ fn same_links(a: &[Link], b: &[Link]) -> bool {
 }
 
 /// The distinct note links of `text`, unresolved.
-fn note_links(text: &str) -> Vec<Link> {
+pub(crate) fn note_links(text: &str) -> Vec<Link> {
     let mut seen: HashSet<(LinkKind, &str)> = HashSet::new();
     let mut out = Vec::new();
     for_each_link(text, |span| {
@@ -1306,7 +1322,9 @@ impl LinkIndex {
             if is_within(&src, TRASH_DIR) || !new.is_note(&src) || Format::of(&src) != Some(Format::Markdown) {
                 continue;
             }
-            let moved = src != *src_old;
+            // A folder that became a notebook (or the reverse) counts as
+            // moved to where it is: what its links prefer changed.
+            let moved = src != *src_old || touched(src_old);
             for l in &file.links {
                 let relevant = moved
                     || match &l.to {
@@ -1416,7 +1434,7 @@ impl LinkIndex {
         let q = fold(query.trim());
         let now = SystemTime::now();
         let cur_dir = parent_rel(cur_rel);
-        let cur_nb = notebook_of(cur_rel);
+        let cur_nb = self.names.notebook_of(cur_rel);
         let links_here: HashSet<&str> = self.backlinks(cur_rel).iter().map(String::as_str).collect();
         let linked: HashSet<&str> = self
             .links_of(cur_rel)
@@ -1443,7 +1461,7 @@ impl LinkIndex {
             let dir = parent_rel(rel);
             if dir == cur_dir {
                 bonus += 30;
-            } else if !cur_nb.is_empty() && notebook_of(rel) == cur_nb {
+            } else if is_within(rel, cur_nb) {
                 bonus += 20;
             }
             if links_here.contains(rel.as_str()) && !linked.contains(rel.as_str()) {
@@ -1582,7 +1600,8 @@ fn read_note(notes: &NoteStore, rel: &str) -> (Vec<Link>, Option<Headings>) {
 }
 
 /// Where a note created for the link `typed` goes: the folder part of the
-/// link when that folder exists, else the linking note's notebook.
+/// link when that folder exists, else the linking note's notebook, or its
+/// own folder outside notebooks.
 fn new_note_folder(names: &Names, typed: &str, cur_rel: &str) -> Option<String> {
     let t = parse_link(typed);
     let dir_part = parent_rel(t.path.trim_end_matches('/'));
@@ -1592,8 +1611,9 @@ fn new_note_folder(names: &Names, typed: &str, cur_rel: &str) -> Option<String> 
             return Some(d.clone());
         }
     }
-    let nb = notebook_of(cur_rel);
-    (!nb.is_empty() && names.is_folder(nb)).then(|| nb.to_string())
+    let nb = names.notebook_of(cur_rel);
+    let folder = if nb.is_empty() { parent_rel(cur_rel) } else { nb };
+    (!folder.is_empty() && names.is_folder(folder)).then(|| folder.to_owned())
 }
 
 /// How well folded query `q` matches a folded name (and folded path).
@@ -1654,28 +1674,11 @@ mod tests {
     use super::*;
 
     fn note(rel: &str) -> NoteEntry {
-        let name = file_stem(rel).to_string();
-        NoteEntry {
-            rel: rel.into(),
-            name: nfc(&name).into_owned(),
-            is_dir: false,
-            depth: rel.matches('/').count(),
-            modified: None,
-            format: Format::of(rel),
-            len: 0,
-        }
+        NoteEntry::test(rel, false)
     }
 
     fn dir(rel: &str) -> NoteEntry {
-        NoteEntry {
-            rel: rel.into(),
-            name: rel.rsplit('/').next().unwrap().into(),
-            is_dir: true,
-            depth: rel.matches('/').count(),
-            modified: None,
-            format: None,
-            len: 0,
-        }
+        NoteEntry::test(rel, true)
     }
 
     fn names(rels: &[&str]) -> Names {
@@ -2066,5 +2069,37 @@ mod tests {
         assert_eq!(relative_path("", "Bio/Cells.md"), "Bio/Cells.md");
         assert_eq!(relative_path("Bio", "Chem/A/B.md"), "../Chem/A/B.md");
         assert_eq!(relative_path("Bio", "Bio/B.md"), "B.md");
+    }
+
+    #[test]
+    fn a_name_prefers_the_nearest_notebook() {
+        let rels = [
+            "Art", "Art/Syllabus.md",
+            "School", "School/CS", "School/CS/Labs", "School/CS/Labs/Lab 1.md", "School/CS/Syllabus.md",
+            "School/Math", "School/Math/Unit 1", "School/Math/Unit 1/Sets.md", "School/Math/Syllabus.md",
+        ];
+        let tree = |notebooks: &[&str]| -> Names {
+            let mut entries: Vec<NoteEntry> = rels.iter().map(|r| NoteEntry::test(r, Format::of(r).is_none())).collect();
+            for e in &mut entries {
+                e.notebook_len = notebooks.iter().filter(|nb| e.rel == **nb || is_within(&e.rel, nb)).map(|nb| nb.len()).max().unwrap_or(0);
+            }
+            Names::new(&entries, &BTreeMap::new())
+        };
+        let from = |n: &Names, cur: &str| n.resolve(&parse_link("[[Syllabus]]"), cur).unwrap();
+        // One notebook at the top, as every tree was before: the first by name in it.
+        let old = tree(&["Art", "School"]);
+        assert_eq!(from(&old, "School/Math/Unit 1/Sets.md"), "School/CS/Syllabus.md");
+        // A notebook per class, in a folder or in a notebook: its own.
+        for school in [&["Art", "School/CS", "School/Math"][..], &["Art", "School", "School/CS", "School/Math"][..]] {
+            let n = tree(school);
+            assert_eq!(from(&n, "School/Math/Unit 1/Sets.md"), "School/Math/Syllabus.md");
+            assert_eq!(from(&n, "School/CS/Labs/Lab 1.md"), "School/CS/Syllabus.md");
+            assert_eq!(new_note_folder(&n, "New", "School/Math/Unit 1/Sets.md").as_deref(), Some("School/Math"));
+        }
+        // A notebook of its own still prefers the notebooks it is in to others.
+        let unit = tree(&["Art", "School/CS", "School/Math", "School/Math/Unit 1"]);
+        assert_eq!(from(&unit, "School/Math/Unit 1/Sets.md"), "School/Math/Syllabus.md");
+        // The index notices a change of kind alone.
+        assert_ne!(old.key, unit.key);
     }
 }

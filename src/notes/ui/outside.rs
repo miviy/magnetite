@@ -769,7 +769,7 @@ fn keep_both(st: &mut AppState) {
             return;
         }
     };
-    let Some(folder) = target_folder(st) else { return };
+    let folder = target_folder(st);
     match st.notes.create_file(&folder, &format!("{stem} (my version)"), &ext, &text) {
         Ok(rel) => {
             if let Some(doc) = st.outside.as_mut() {
