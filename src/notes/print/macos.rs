@@ -22,15 +22,14 @@ use objc2_foundation::{
 };
 
 use crate::notes::markdown::html::ITEM_HANG_EM;
-
-/// Space around the text on each side of the paper, in points (3/4 inch).
-const MARGIN: f64 = 54.0;
+use crate::notes::page::PaperMargins;
 
 /// Show the print panel for `html`, titled `title` (the job's name, and the
-/// file name "Save as PDF" suggests). An error means nothing was shown.
-pub(super) fn print(html: &str, title: &str) -> Result<(), String> {
+/// file name "Save as PDF" suggests), with `margins` around its text. An
+/// error means nothing was shown.
+pub(super) fn print(html: &str, title: &str, margins: PaperMargins) -> Result<(), String> {
     let mtm = MainThreadMarker::new().ok_or("Printing has to start from the window.")?;
-    let (view, info) = laid_out(mtm, html)?;
+    let (view, info) = laid_out(mtm, html, margins)?;
     let operation = NSPrintOperation::printOperationWithView_printInfo(&view, &info);
     operation.setJobTitle(Some(&NSString::from_str(title)));
     operation.setShowsPrintPanel(true);
@@ -61,22 +60,23 @@ pub(super) fn print(html: &str, title: &str) -> Result<(), String> {
 }
 
 /// The page laid out in a text view the paper's width, and the print
-/// settings for it: the shared ones with this page's margins and pagination.
-fn laid_out(mtm: MainThreadMarker, html: &str) -> Result<(Retained<NSTextView>, Retained<NSPrintInfo>), String> {
+/// settings for it: the shared ones with these margins and pagination.
+fn laid_out(mtm: MainThreadMarker, html: &str, margins: PaperMargins) -> Result<(Retained<NSTextView>, Retained<NSPrintInfo>), String> {
     let text = styled_text(html)?;
 
     let info = NSPrintInfo::sharedPrintInfo().copy();
-    info.setLeftMargin(MARGIN);
-    info.setRightMargin(MARGIN);
-    info.setTopMargin(MARGIN);
-    info.setBottomMargin(MARGIN);
+    let [left, right, top, bottom] = [margins.left, margins.right, margins.top, margins.bottom].map(f64::from);
+    info.setLeftMargin(left);
+    info.setRightMargin(right);
+    info.setTopMargin(top);
+    info.setBottomMargin(bottom);
     // One page wide, as many pages tall as the text needs.
     info.setHorizontalPagination(NSPrintingPaginationMode::Fit);
     info.setVerticalPagination(NSPrintingPaginationMode::Automatic);
     info.setHorizontallyCentered(false);
     info.setVerticallyCentered(false);
 
-    let width = (info.paperSize().width - 2.0 * MARGIN).max(144.0);
+    let width = (info.paperSize().width - left - right).max(144.0);
     let frame = NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(width, 1.0));
     let view = NSTextView::initWithFrame(NSTextView::alloc(mtm), frame);
     view.setEditable(false);

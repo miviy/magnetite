@@ -497,8 +497,9 @@ enum Marker {
 enum Deco {
     Line { marker: Marker, indent: f32, marker_w: f32, quote: bool },
     /// Column and row edges; `blank`: what a cell a short row leaves out
-    /// shows (it has no geometry of its own, see [`Geo::field`]).
-    Table { cols: Vec<f32>, rows: Vec<f32>, blank: Arc<Galley> },
+    /// shows (it has no geometry of its own, see [`Geo::field`]); `pad`: the
+    /// space around a cell's text.
+    Table { cols: Vec<f32>, rows: Vec<f32>, blank: Arc<Galley>, pad: Vec2 },
     Code { frame: Rect, lang: String },
     Rule,
     /// A line of nothing but pictures.
@@ -523,13 +524,13 @@ impl Geo {
         if let Ok(i) = self.fields.binary_search_by_key(&key, |f| f.key) {
             return Some(Cow::Borrowed(&self.fields[i]));
         }
-        let Deco::Table { cols, rows, blank } = &self.deco else { return None };
+        let Deco::Table { cols, rows, blank, pad: cell_pad } = &self.deco else { return None };
         let (&left, &right) = (cols.get(key.col)?, cols.get(key.col + 1)?);
         let (&top, &bottom) = (rows.get(key.row)?, rows.get(key.row + 1)?);
-        let (pad, wrap) = cell_inset(right - left);
+        let (pad, wrap) = cell_inset(right - left, cell_pad.x);
         Some(Cow::Owned(FieldGeo {
             key,
-            text: vec2(left + pad, top + CELL_PAD.y),
+            text: vec2(left + pad, top + cell_pad.y),
             wrap,
             galley: Arc::clone(blank),
             look: cell_look(key.row),
@@ -558,10 +559,21 @@ impl Geo {
     }
 }
 
-/// How a table cell's text sits in a column `width` wide: its padding and
-/// wrap width. Text stays inside its column, however narrow.
-fn cell_inset(width: f32) -> (f32, f32) {
-    let pad = CELL_PAD.x.min(width * 0.15);
+/// A place in the text that stays where it is on screen while the note is
+/// zoomed: in a block, a line of a field's text (by a character of it), and
+/// how far down the line, or the block without one, it is (0 to 1; more past
+/// the last block).
+struct Held {
+    block: usize,
+    text: Option<(usize, CCursor)>,
+    part: f32,
+}
+
+/// How a table cell's text sits in a column `width` wide: its padding
+/// (`pad` where there is room) and wrap width. Text stays inside its column,
+/// however narrow.
+fn cell_inset(width: f32, pad: f32) -> (f32, f32) {
+    let pad = pad.min(width * 0.15);
     (pad, (width - 2.0 * pad).max(1.0))
 }
 
@@ -920,14 +932,15 @@ impl Formatted {
                 }
                 Kind::Table(t) => {
                     let cols = t.cols.max(1);
+                    let cell_pad = CELL_PAD * style.zoom;
                     // Only the cells there are: one a short row leaves out
                     // is empty, as wide as its padding.
-                    let mut natural = vec![2.0 * CELL_PAD.x; cols];
+                    let mut natural = vec![2.0 * cell_pad.x; cols];
                     for (r, row) in t.rows.iter().enumerate() {
                         for (c, w) in natural.iter_mut().enumerate().take(row.cells.len()) {
                             let key = FieldKey { block: i, row: r, col: c };
                             let g = self.field_galley(ui, style, key, cell_look(r), f32::INFINITY, &[], marks);
-                            *w = w.max(g.size().x + 2.0 * CELL_PAD.x);
+                            *w = w.max(g.size().x + 2.0 * cell_pad.x);
                         }
                     }
                     let blank = self.layouts.get(ui, hash_of(("blank cell", style.size.to_bits())), || {
@@ -943,18 +956,18 @@ impl Formatted {
                     let top = size * 0.3;
                     for (r, row) in t.rows.iter().enumerate() {
                         let row_top = top + ys.last().copied().unwrap_or(0.0);
-                        let mut row_h: f32 = blank.size().y + 2.0 * CELL_PAD.y;
+                        let mut row_h: f32 = blank.size().y + 2.0 * cell_pad.y;
                         let start = fields.len();
                         for c in 0..row.cells.len().min(cols) {
                             let key = FieldKey { block: i, row: r, col: c };
                             let look = cell_look(r);
-                            let (pad, wrap) = cell_inset(widths[c]);
+                            let (pad, wrap) = cell_inset(widths[c], cell_pad.x);
                             let hits = self.field_hits(key, hits);
                             let galley = self.field_galley(ui, style, key, look, wrap, &hits, marks);
-                            row_h = row_h.max(galley.size().y + 2.0 * CELL_PAD.y);
+                            row_h = row_h.max(galley.size().y + 2.0 * cell_pad.y);
                             fields.push(FieldGeo {
                                 key,
-                                text: vec2(xs[c] + pad, row_top + CELL_PAD.y),
+                                text: vec2(xs[c] + pad, row_top + cell_pad.y),
                                 wrap,
                                 galley,
                                 look,
@@ -970,7 +983,7 @@ impl Formatted {
                     }
                     let rows: Vec<f32> = ys.iter().map(|y| y + top).collect();
                     let height = top + ys.last().copied().unwrap_or(0.0) + TABLE_STRIP;
-                    Geo { top: y, height, fields, deco: Deco::Table { cols: xs, rows, blank }, tiles: Vec::new() }
+                    Geo { top: y, height, fields, deco: Deco::Table { cols: xs, rows, blank, pad: cell_pad }, tiles: Vec::new() }
                 }
                 Kind::Code(_) | Kind::Raw => {
                     let key = FieldKey::body(i);
@@ -979,18 +992,19 @@ impl Formatted {
                         _ => String::new(),
                     };
                     let look = Look { kind: Block::Plain, strong: false, mono: true };
-                    let wrap = (width - 2.0 * CODE_PAD).max(MIN_WRAP);
+                    let pad = CODE_PAD * style.zoom;
+                    let wrap = (width - 2.0 * pad).max(MIN_WRAP);
                     let hits = self.field_hits(key, hits);
                     let galley = self.field_galley(ui, style, key, look, wrap, &hits, marks);
                     let margin = size * 0.25;
-                    let frame = Rect::from_min_size(egui::pos2(0.0, margin), vec2(width, galley.size().y + 2.0 * CODE_PAD));
+                    let frame = Rect::from_min_size(egui::pos2(0.0, margin), vec2(width, galley.size().y + 2.0 * pad));
                     let height = frame.height() + 2.0 * margin;
                     Geo {
                         top: y,
                         height,
                         fields: vec![FieldGeo {
                             key,
-                            text: vec2(CODE_PAD, margin + CODE_PAD),
+                            text: vec2(pad, margin + pad),
                             wrap,
                             galley,
                             look,
@@ -1137,6 +1151,36 @@ impl Formatted {
             self.embeds = view::embeds(text, root, &self.rel);
             self.embeds_for = Some((self.version, Rc::clone(&self.rel), root.to_path_buf()));
         }
+    }
+
+    /// The place in the text that was drawn at `y` on screen last. `None` in
+    /// the margin above the text or if the text changed since.
+    fn place_at(&self, y: f32) -> Option<Held> {
+        let y = y - self.origin.y;
+        if y < 0.0 || self.geo.len() != self.doc.blocks.len() {
+            return None;
+        }
+        let block = self.geo.partition_point(|g| g.top <= y).checked_sub(1)?;
+        let g = &self.geo[block];
+        let y = y - g.top;
+        // A line of its text, by a character: a zoomed line wraps elsewhere.
+        for (field, f) in g.fields.iter().enumerate() {
+            if (f.text.y..f.text.y + f.galley.size().y).contains(&y) {
+                let at = f.galley.cursor_from_pos(vec2(0.0, y - f.text.y));
+                let row = f.galley.pos_from_cursor(at);
+                return Some(Held { block, text: Some((field, at)), part: (y - f.text.y - row.top()) / row.height().max(1.0) });
+            }
+        }
+        Some(Held { block, text: None, part: y / g.height.max(1.0) })
+    }
+
+    /// Where `held` is now, below the top of the text.
+    fn y_of(&self, held: &Held) -> Option<f32> {
+        let g = self.geo.get(held.block)?;
+        let Some((field, at)) = held.text else { return Some(g.top + held.part * g.height) };
+        let f = g.fields.get(field)?;
+        let row = f.galley.pos_from_cursor(at);
+        Some(g.top + f.text.y + row.top() + held.part * row.height())
     }
 
     /// Where the caret is on screen this frame (the left edge of a selected
@@ -3257,7 +3301,8 @@ impl Formatted {
 // ---------------------------------------------------------------------------
 
 /// Draw and edit the note in formatted mode. `scroll_to` is a source
-/// character to jump to.
+/// character to jump to; `hold` the place that stays where it is (see
+/// [`super::Zoomed`]).
 #[allow(clippy::too_many_arguments)]
 /// Returns where the caret is on screen, for showing where dropped pictures
 /// will go.
@@ -3273,6 +3318,7 @@ pub(super) fn show(
     palette_open: bool,
     links: Option<Links>,
     scroll_to: Option<usize>,
+    hold: Option<Option<f32>>,
     output: &mut EditorOutput,
 ) -> Option<Rect> {
     let base = ui.make_persistent_id("formatted_body");
@@ -3281,7 +3327,7 @@ pub(super) fn show(
         f.rel = note.rel.as_str().into();
     }
     f.sync(&note.text);
-    let style = Style::from_ui(ui, look.font_size);
+    let style = Style::from_ui(ui, look.font_size).zoomed(look.zoom);
     let rel = Rc::clone(&f.rel);
     let broken = move |link: &Link, label: &str| links.is_some_and(|l| l.index.broken(link.target(label), &rel));
     let mut cx = Cx {
@@ -3415,7 +3461,7 @@ pub(super) fn show(
 
     let sig = (style, ui.ctx().pixels_per_point().to_bits(), crate::theme::font_generation());
     f.layouts.begin(sig);
-    let mut scroll = egui::ScrollArea::vertical().id_salt("formatted").auto_shrink([false, false]);
+    let mut scroll = egui::ScrollArea::vertical().id_salt("formatted").auto_shrink([false, false]).animated(hold.is_none());
     if std::mem::take(&mut ed.reset_scroll[0]) || cx.note.text.is_empty() {
         scroll = scroll.vertical_scroll_offset(0.0);
     }
@@ -3426,7 +3472,7 @@ pub(super) fn show(
         cache: &mut ed.images,
         root,
         note: &note_rel,
-        look: view::Look::of(settings),
+        look: view::Look::of(settings, look.zoom),
         accent: ui.visuals().hyperlink_color,
         warn: crate::theme::palette(ui, settings).warn,
         caret_line: None,
@@ -3435,14 +3481,18 @@ pub(super) fn show(
     let mut caret = None;
     scroll.show(ui, |ui| {
         let avail = ui.available_width();
-        let gutter = (avail * 0.05).clamp(8.0, 32.0);
-        let width = (avail - 2.0 * gutter).min(look.max_width).max(MIN_WRAP * 2.0);
-        ui.add_space(14.0);
-        let left = ui.max_rect().left() + ((avail - width) / 2.0).max(0.0);
+        let place = look.place(avail);
+        let width = place.width.max(MIN_WRAP * 2.0);
+        ui.add_space(place.top);
+        let left = ui.max_rect().left() + place.left;
         let origin = egui::pos2(left.round(), ui.cursor().top().round());
+        let held = hold.map(|at| at.unwrap_or(ui.clip_rect().top())).and_then(|y| Some((y, f.place_at(y)?)));
         f.origin = origin;
         f.find_images(&cx.note.text, root);
         f.layout(ui, &style, width, hits, &mut pics, cx.marks);
+        if let Some((y, now)) = held.and_then(|(y, held)| Some((y, f.y_of(&held)?))) {
+            super::keep_in_place(ui, origin.y + now, y);
+        }
         let room = (ui.clip_rect().height() * 0.4).max(48.0);
         // Notebook paper is ruled across the whole page, margins included.
         let page: Rangef = ui.max_rect().x_range();

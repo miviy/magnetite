@@ -44,13 +44,15 @@ pub struct Look {
     pub display: ImageDisplay,
     /// Widest a picture is, as a percentage of the text column.
     pub width_pct: u8,
-    /// Tallest a picture is, in points.
+    /// Tallest a picture is, in points at 100% zoom.
     pub max_height: f32,
+    /// The zoom of the page the pictures are on.
+    pub zoom: f32,
 }
 
 impl Look {
-    pub fn of(s: &Settings) -> Self {
-        Self { display: s.image_display, width_pct: s.image_width, max_height: s.image_max_height }
+    pub fn of(s: &Settings, zoom: f32) -> Self {
+        Self { display: s.image_display, width_pct: s.image_width, max_height: s.image_max_height, zoom }
     }
 }
 
@@ -162,18 +164,19 @@ fn tile(cache: &mut ImageCache, ctx: &egui::Context, file: &Path, root: &Path) -
 }
 
 /// The size to show a picture of `px` pixels at in a column `column` points
-/// wide. A pixel is a point, as on the web. A width written in the note wins
-/// over the Settings width but never exceeds the column.
+/// wide. A pixel is a point at 100% zoom, as on the web. A width written in
+/// the note wins over the Settings width but never exceeds the column.
 pub fn picture_size(px: [u32; 2], width: Option<f32>, column: f32, look: &Look) -> Vec2 {
     let (w0, h0) = (px[0].max(1) as f32, px[1].max(1) as f32);
     let limit = match width {
         Some(_) => column,
         None => column * f32::from(look.width_pct) / 100.0,
     };
-    let mut w = width.unwrap_or(w0).min(limit).max(1.0);
+    let mut w = (width.unwrap_or(w0) * look.zoom).min(limit).max(1.0);
     let mut h = w * h0 / w0;
-    if h > look.max_height {
-        h = look.max_height;
+    let max_height = look.max_height * look.zoom;
+    if h > max_height {
+        h = max_height;
         w = h * w0 / h0;
     }
     vec2(w.round().max(1.0), h.round().max(1.0))
@@ -184,8 +187,8 @@ fn tile_size(tile: &Tile, embed: &Embed, column: f32, look: &Look, cache: &Image
     match tile {
         Tile::Picture(px) => picture_size(*px, embed.width, column, look),
         Tile::Loading => vec2(
-            (column * f32::from(look.width_pct) / 100.0).min(embed.width.unwrap_or(LOADING_W)).max(1.0),
-            LOADING_H.min(look.max_height),
+            (column * f32::from(look.width_pct) / 100.0).min(embed.width.unwrap_or(LOADING_W) * look.zoom).max(1.0),
+            LOADING_H.min(look.max_height) * look.zoom,
         ),
         Tile::Missing => {
             let found = embed.file.as_deref().and_then(|f| cache.found(f)).filter(|f| !f.searching);
@@ -576,6 +579,8 @@ fn card(ui: &mut Ui, rect: Rect, id: Id, embed: &Embed, text: &str, file: &Path,
         return;
     }
     let mut ui = ui.new_child(UiBuilder::new().max_rect(inner).layout(Layout::top_down(Align::Min)).id_salt(id));
+    // Controls of the app's own size, which the card's is made for.
+    ui.reset_style();
     ui.set_clip_rect(inner.intersect(ui.clip_rect()));
     ui.spacing_mut().item_spacing.y = 3.0;
     let (title, detail) = match tile {
@@ -672,7 +677,7 @@ pub fn preview(ui: &mut Ui, embed: &Embed, pics: &mut Pictures<'_>) {
         ui.label("Web images aren't loaded");
         return;
     };
-    let look = Look { width_pct: 100, max_height: pics.look.max_height.min(PREVIEW_H), ..pics.look };
+    let look = Look { width_pct: 100, max_height: pics.look.max_height.min(PREVIEW_H), zoom: 1.0, ..pics.look };
     let weak = ui.visuals().weak_text_color();
     match tile(pics.cache, ui.ctx(), file, pics.root) {
         Tile::Picture(px) => {
@@ -738,7 +743,7 @@ mod tests {
     use super::*;
 
     fn look(pct: u8, max_height: f32) -> Look {
-        Look { display: ImageDisplay::Inline, width_pct: pct, max_height }
+        Look { display: ImageDisplay::Inline, width_pct: pct, max_height, zoom: 1.0 }
     }
 
     #[test]
@@ -753,6 +758,12 @@ mod tests {
         assert_eq!(picture_size([100, 100], Some(900.0), 600.0, &look(25, 2000.0)), vec2(600.0, 600.0));
         // Degenerate sizes never divide by zero.
         assert_eq!(picture_size([0, 0], None, 600.0, &look(100, 480.0)), vec2(1.0, 1.0));
+        // Zoom scales them all, up to the column (which it scales too).
+        let zoomed = |max_height| Look { zoom: 2.0, ..look(100, max_height) };
+        assert_eq!(picture_size([200, 100], None, 1200.0, &zoomed(480.0)), vec2(400.0, 200.0));
+        assert_eq!(picture_size([200, 100], Some(250.0), 1200.0, &zoomed(480.0)), vec2(500.0, 250.0));
+        assert_eq!(picture_size([400, 1600], None, 1200.0, &zoomed(400.0)), vec2(200.0, 800.0));
+        assert_eq!(picture_size([1200, 600], None, 700.0, &zoomed(480.0)), vec2(700.0, 350.0));
     }
 
     #[test]

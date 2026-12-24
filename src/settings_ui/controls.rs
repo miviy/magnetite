@@ -454,6 +454,79 @@ fn sized_slider(ui: &mut Ui, slider: egui::Slider<'_>) -> Response {
     ui.add(slider.clamping(egui::SliderClamping::Edits))
 }
 
+/// A slider for a scale, shown as a percentage.
+pub(super) fn percent(ui: &mut Ui, value: &mut f32, range: std::ops::RangeInclusive<f32>) -> Response {
+    let mut shown = (*value * 100.0).round();
+    let response = slider(ui, &mut shown, range.start() * 100.0..=range.end() * 100.0, "%", 5.0);
+    if response.changed() {
+        *value = shown / 100.0;
+    }
+    response
+}
+
+/// How to reach one side of a page's margins, and what it is called.
+pub(super) type Side<M> = (&'static str, fn(&mut M) -> &mut f32);
+
+/// The margins of a page: a menu of `presets`, with a number for each of
+/// its `sides` under them.
+pub(super) fn margins<M: Copy + PartialEq>(
+    ui: &mut Ui,
+    value: &mut M,
+    presets: &[(&str, M)],
+    sides: &[Side<M>],
+    range: std::ops::RangeInclusive<f32>,
+) -> Response {
+    let current = presets.iter().find(|p| p.1 == *value).map_or("Custom", |p| p.0);
+    combo_box(ui, ui.next_auto_id())
+        .selected_text(current)
+        // Setting one side is seldom the last thing to do in it.
+        .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+        .show_ui(ui, |ui| {
+            for &(name, preset) in presets {
+                if ui.selectable_label(*value == preset, name).clicked() {
+                    *value = preset;
+                    ui.close();
+                }
+            }
+            ui.separator();
+            for (name, side) in sides {
+                ui.horizontal(|ui| {
+                    // In line with the names above.
+                    ui.add_space(ui.spacing().button_padding.x);
+                    let label = ui.label(*name);
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.spacing_mut().interact_size.x = 80.0;
+                        let field = egui::DragValue::new(side(value))
+                            .range(range.clone())
+                            .clamp_existing_to_range(false)
+                            .suffix(" pt")
+                            .custom_formatter(|points, _| ((points * 10.0).round() / 10.0).to_string())
+                            .custom_parser(parse_points)
+                            // "1" of "1 in" is not a margin yet.
+                            .update_while_editing(false);
+                        ui.add(field).labelled_by(label.id).on_hover_text("Drag, or type a size such as 40, 1 in, 2 cm or 15 mm");
+                    });
+                });
+            }
+        })
+        .response
+}
+
+/// A length in points, typed with or without a unit: "54", "0.75 in", "2 cm".
+fn parse_points(text: &str) -> Option<f64> {
+    let text = text.trim().to_ascii_lowercase();
+    let number = text.trim_end_matches(|c: char| c.is_ascii_alphabetic() || matches!(c, '"' | '\u{201d}'));
+    let points = match &text[number.len()..] {
+        "" | "pt" => 1.0,
+        "in" | "inch" | "inches" | "\"" | "\u{201d}" => 72.0,
+        "cm" => 72.0 / 2.54,
+        "mm" => 72.0 / 25.4,
+        _ => return None,
+    };
+    let number: f64 = number.trim().replace(',', ".").parse().ok()?;
+    number.is_finite().then_some(number * points)
+}
+
 /// A one-line text field, as wide as the other controls.
 pub(super) fn text_field(ui: &mut Ui, value: &mut String, hint: &str) -> Response {
     ui.add(egui::TextEdit::singleline(value).desired_width(control_w(ui)).margin(egui::Margin::symmetric(8, 5)).hint_text(hint))
@@ -677,4 +750,29 @@ thread_local! {
     pub(super) static SWITCHES: std::cell::RefCell<Vec<(String, egui::Rect)>> = const { std::cell::RefCell::new(Vec::new()) };
     /// Each row's control and the visible area it was drawn in, by its label.
     pub(super) static CONTROLS: std::cell::RefCell<Vec<(String, egui::Rect, egui::Rect)>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn lengths_are_read_in_the_units_people_type() {
+        let points = |text| parse_points(text).map(|p| (p * 100.0).round() / 100.0);
+        for (text, expected) in [
+            ("54", 54.0),
+            ("54 pt", 54.0),
+            (" .75in ", 54.0),
+            ("1 Inch", 72.0),
+            ("1\"", 72.0),
+            ("2,54 cm", 72.0),
+            ("25.4mm", 72.0),
+            ("0", 0.0),
+        ] {
+            assert_eq!(points(text), Some(expected), "{text:?}");
+        }
+        for text in ["", "in", "wide", "5 px", "1 in 2", "inf", "nan"] {
+            assert_eq!(points(text), None, "{text:?}");
+        }
+    }
 }

@@ -9,9 +9,17 @@ use crate::notes::count::Count;
 
 const HEIGHT: f32 = 18.0;
 
-/// The panel under the page. Returns the room left at its left end.
-/// `links`: with the button for the notes that link here.
-pub(super) fn reserve(ui: &mut egui::Ui, id: &str, st: &AppState, pal: &Palette, links: bool, actions: &mut Vec<Action>) -> Rect {
+/// What `reserve` laid out.
+pub(super) struct Strip {
+    /// The room left at the left end.
+    room: Rect,
+    /// The zoom control and its open menu.
+    zoom: [Option<Rect>; 2],
+}
+
+/// The panel under the page. `links`: with the button for the notes that
+/// link here.
+pub(super) fn reserve(ui: &mut egui::Ui, id: &str, st: &AppState, pal: &Palette, links: bool, actions: &mut Vec<Action>) -> Strip {
     let panel = egui::Panel::bottom(id.to_owned())
         .resizable(false)
         .frame(egui::Frame::NONE.inner_margin(Margin { left: 0, right: 0, top: 4, bottom: 0 }));
@@ -19,8 +27,15 @@ pub(super) fn reserve(ui: &mut egui::Ui, id: &str, st: &AppState, pal: &Palette,
         let row = ui.available_rect_before_wrap();
         let mut free = Rect::from_min_size(row.min, egui::vec2(row.width(), HEIGHT));
         ui.allocate_rect(free, Sense::hover());
+        let mut zoom = [None; 2];
         let right = UiBuilder::new().max_rect(free).layout(Layout::right_to_left(Align::Center));
         let used = ui.scope_builder(right, |ui| {
+            // Taller buttons would sit below the counter's line.
+            ui.spacing_mut().interact_size.y = HEIGHT;
+            if st.settings.editor_show_zoom {
+                zoom = zoom::control(ui, st, pal, free.width(), actions);
+                ui.add_space(8.0);
+            }
             if links && st.settings.editor_show_backlinks {
                 linking::footer_button(ui, st, pal, actions);
             }
@@ -29,15 +44,16 @@ pub(super) fn reserve(ui: &mut egui::Ui, id: &str, st: &AppState, pal: &Palette,
         if used.width() > 1.0 {
             free.max.x = (used.left() - 12.0).max(free.left());
         }
-        free
+        Strip { room: free, zoom }
     });
     laid_out.inner
 }
 
 /// The left end of the strip, in the room `reserve` left.
-pub(super) fn show(ui: &mut egui::Ui, st: &mut AppState, room: Rect, pal: &Palette) {
-    let left = UiBuilder::new().max_rect(room).layout(Layout::left_to_right(Align::Center));
+pub(super) fn show(ui: &mut egui::Ui, st: &mut AppState, strip: &Strip, pal: &Palette) {
+    let left = UiBuilder::new().max_rect(strip.room).layout(Layout::left_to_right(Align::Center));
     let mut ui = ui.new_child(left);
+    ui.spacing_mut().interact_size.y = HEIGHT;
     if st.settings.editor_show_word_count {
         counter(&mut ui, st, pal);
     } else {
@@ -45,11 +61,12 @@ pub(super) fn show(ui: &mut egui::Ui, st: &mut AppState, room: Rect, pal: &Palet
     }
 }
 
-/// Runs the editor so that a click on the counter or in its menu leaves the
-/// text focused: what is selected stays selected, and counted.
-pub(super) fn keep_focus<R>(ui: &mut egui::Ui, places: [Option<Rect>; 2], editor: impl FnOnce(&mut egui::Ui) -> R) -> R {
+/// Runs the editor so that a click on the counter, on the zoom control or in
+/// their menus leaves the text focused: what is selected stays selected, and
+/// counted, and typing goes on after zooming.
+pub(super) fn keep_focus<R>(ui: &mut egui::Ui, strip: &Strip, counter: [Option<Rect>; 2], editor: impl FnOnce(&mut egui::Ui) -> R) -> R {
     let ctx = ui.ctx().clone();
-    let over = ctx.input(|i| i.pointer.interact_pos()).is_some_and(|p| places.iter().flatten().any(|r| r.contains(p)));
+    let over = ctx.input(|i| i.pointer.interact_pos()).is_some_and(|p| counter.iter().chain(&strip.zoom).flatten().any(|r| r.contains(p)));
     editor::keep_focus(&ctx, over, || editor(ui))
 }
 

@@ -9,7 +9,7 @@
 //! that jumps instead of gliding, which also saves the redraws of the glide.
 //! Everything that scrolls follows, with nothing to do where it is drawn.
 //!
-//! What zooms (with Ctrl/⌘ held) is left as it came.
+//! What zooms (with Ctrl/⌘ held) keeps its size and pace.
 
 use eframe::egui::{self, Event, Modifiers, MouseWheelUnit, RawInput, TouchPhase, Vec2};
 
@@ -71,7 +71,9 @@ impl Scrolling {
                 TouchPhase::End | TouchPhase::Cancel => self.gesture = false,
             }
             if self.held.matches_any(zoom) {
-                events.push(event);
+                // With the keys of the whole gesture: each event tells that
+                // it zooms (`notes::ui::zoom` reads them one by one).
+                events.push(Event::MouseWheel { unit, delta, phase, modifiers: self.held });
                 continue;
             }
             // Only a trackpad has gestures. Wayland's first movement comes
@@ -144,12 +146,14 @@ mod tests {
         time: f64,
         offset: f32,
         zoom: f32,
+        /// How far the last frame's events zoom, one by one.
+        zooming: f32,
         turned: Turned,
     }
 
     impl Page {
         fn new(settings: Settings) -> Self {
-            let mut page = Page { ctx: egui::Context::default(), scrolling: Scrolling::default(), settings, time: 0.0, offset: 0.0, zoom: 1.0, turned: Turned::default() };
+            let mut page = Page { ctx: egui::Context::default(), scrolling: Scrolling::default(), settings, time: 0.0, offset: 0.0, zoom: 1.0, zooming: 1.0, turned: Turned::default() };
             // Until the scroll bar has faded in.
             page.settle(vec![Event::PointerMoved(egui::pos2(200.0, 200.0))]);
             page.settle(Vec::new());
@@ -169,6 +173,7 @@ mod tests {
             let ctx = self.ctx.clone();
             let out = ctx.run_ui(input, |ui| {
                 self.zoom *= ui.input(|i| i.zoom_delta());
+                self.zooming = crate::notes::ui::zoom::pointer_factor(ui.ctx());
                 let area = egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| ui.set_min_height(100_000.0));
                 self.offset = area.state.offset.y;
             });
@@ -315,12 +320,13 @@ mod tests {
             ] {
                 page.frame(vec![scroll(MouseWheelUnit::Point, y, phase, held)]);
                 assert_eq!(page.turned, Turned::default(), "{phase:?}");
+                assert!(page.zooming > 1.0, "a note zooms as long, {phase:?}");
             }
             page.settle(Vec::new());
             assert_eq!(page.offset, 0.0);
             // The next one is its own.
             page.frame(vec![move_by(MouseWheelUnit::Line, 1.0, Modifiers::NONE)]);
-            assert_eq!(page.turned.notches, 1.0);
+            assert_eq!((page.turned.notches, page.zooming), (1.0, 1.0));
             page.zoom
         };
         let plain = zoomed(Settings::default());

@@ -13,6 +13,7 @@ pub mod marks;
 pub mod order;
 pub mod outside;
 pub mod markdown;
+pub mod page;
 mod paper;
 pub mod print;
 pub mod store;

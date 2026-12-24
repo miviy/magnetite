@@ -154,6 +154,11 @@ impl Default for GraphView {
 }
 
 impl NotesUi {
+    /// The graph shows instead of the note (or the home page).
+    pub fn graph_shown(&self) -> bool {
+        self.graph.shown
+    }
+
     /// Leave the graph for the note (or the home page) under it. Returns
     /// whether it was shown.
     pub fn close_graph(&mut self) -> bool {

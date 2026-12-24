@@ -16,6 +16,8 @@ pub(crate) struct ResponseData {
     pub link: Option<String>,
     /// Notebook paper rules, collected while the page is laid out.
     rules: Option<paper::Lines>,
+    /// Where each block starts on screen, and where the last one ends.
+    pub tops: Vec<f32>,
 }
 
 fn paragraph(ui: &mut egui::Ui, text: &str, kind: Block, style: Style, out: &mut Out<'_, '_>) -> Response {
@@ -337,6 +339,19 @@ pub(crate) fn render(
     let mut out = Out { data: ResponseData::default(), pics, broken, note: text, table: false };
     let pitch = style.line_height(ui);
     let ruled = page.is_some();
+    let zoom = style.zoom;
+    if zoom != 1.0 {
+        // List marks, checkboxes and the space between blocks are sized by
+        // the interface's style.
+        let s = ui.style_mut();
+        s.text_styles.values_mut().for_each(|f| f.size *= zoom);
+        let spacing = &mut s.spacing;
+        spacing.item_spacing *= zoom;
+        spacing.interact_size *= zoom;
+        for size in [&mut spacing.icon_width, &mut spacing.icon_width_inner, &mut spacing.icon_spacing] {
+            *size *= zoom;
+        }
+    }
     let slot = page.map(|page| {
         out.data.rules = Some(paper::Lines::new(ui, page));
         // List rows, table rows and checkboxes one line of text tall.
@@ -380,7 +395,7 @@ pub(crate) fn render(
                     // A code block covers the rules behind it.
                     egui::Frame::new()
                         .fill(style.code_bg)
-                        .inner_margin(8.0)
+                        .inner_margin(8.0 * zoom)
                         .corner_radius(5.0)
                         .show(ui, |ui| {
                             ui.set_min_width(ui.available_width());
@@ -408,7 +423,7 @@ pub(crate) fn render(
                         ui.separator();
                     }
                     Block::Heading(n) => {
-                        ui.add_space(if n <= 2 { 5.0 } else { 2.0 });
+                        ui.add_space(if n <= 2 { 5.0 } else { 2.0 } * zoom);
                         paragraph(
                             ui,
                             super::heading_title(body).unwrap_or(""),
@@ -433,8 +448,8 @@ pub(crate) fn render(
                                 List::Quote => {
                                     // Painted: "┃" is missing from some fonts.
                                     let h = style.line_height(ui);
-                                    let (rect, _) = ui.allocate_exact_size(egui::vec2(8.0, h), Sense::hover());
-                                    let bar = egui::Rect::from_center_size(rect.center(), egui::vec2(3.0, h * 0.9));
+                                    let (rect, _) = ui.allocate_exact_size(egui::vec2(8.0 * zoom, h), Sense::hover());
+                                    let bar = egui::Rect::from_center_size(rect.center(), egui::vec2(3.0 * zoom, h * 0.9));
                                     ui.painter().rect_filled(bar, 1.5, style.accent);
                                 }
                                 List::Number => {
@@ -527,6 +542,7 @@ pub(crate) fn render(
         if let Some(rules) = out.data.rules.as_mut().filter(|_| !code) {
             rules.add(area.rect.bottom());
         }
+        out.data.tops.push(area.rect.top());
         if jump.is_some_and(|at| at >= start && (at < offset || input.peek().is_none())) {
             area.scroll_to_me(Some(Align::Center));
         }
@@ -534,6 +550,7 @@ pub(crate) fn render(
     if let (Some(slot), Some(rules)) = (slot, out.data.rules.take()) {
         rules.paint(ui, slot, ui.min_rect().bottom(), pitch);
     }
+    out.data.tops.push(ui.min_rect().bottom());
     out.data
 }
 

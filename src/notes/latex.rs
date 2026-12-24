@@ -1365,6 +1365,7 @@ mod tests {
     fn style() -> Style {
         Style {
             size: 16.0,
+            zoom: 1.0,
             text: Color32::BLACK,
             weak: Color32::GRAY,
             accent: Color32::BLUE,

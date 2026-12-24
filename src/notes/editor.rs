@@ -112,12 +112,109 @@ pub struct EditorState {
     /// A scroll to this character, repeated for a moment while pictures
     /// above it load and change size: (character, image generation, when).
     settle: Option<(usize, u64, Instant)>,
+    zoomed: Zoomed,
+}
+
+/// What keeps the text in place when the note's zoom changes: what is under
+/// the pointer of a pinch or a scroll wheel, else the top of the view.
+#[derive(Default)]
+struct Zoomed {
+    /// The zoom drawn last, for this note.
+    last: Option<f32>,
+    /// Where on screen the pointer zoomed.
+    at: Option<f32>,
+    /// Where the last frame drew the editor.
+    area: Option<egui::Rect>,
+    /// Where the source text started on screen, and the blocks of the
+    /// reading view (then where the last one ended).
+    text_top: f32,
+    tops: Vec<f32>,
+    /// What the last passes of the reading view kept in place, and whether
+    /// it is to be put right once more: a table still has the row heights of
+    /// the old zoom in the first pass at a new one.
+    settling: Option<(HeldBlock, bool)>,
+}
+
+/// A place in the reading view that stays at `y` on screen.
+#[derive(Clone, Copy)]
+struct HeldBlock {
+    y: f32,
+    block: usize,
+    /// How far down the block it is (0 to 1, more past the end).
+    part: f32,
+}
+
+impl Zoomed {
+    /// The note is drawn at `zoom` now. If that changed: where on screen to
+    /// keep the text in place (inside `None`: at the top of the view).
+    fn take(&mut self, zoom: f32) -> Option<Option<f32>> {
+        let at = self.at.take();
+        self.last.replace(zoom).is_some_and(|last| last != zoom).then_some(at)
+    }
+
+    /// The place in the source text last drawn (as `galley`) at `y` on
+    /// screen: a character of its line, and how many lines further down
+    /// (less than one, or past the end). `None` in the margin above it.
+    fn char_at(&self, galley: &egui::Galley, y: f32) -> Option<(CCursor, f32)> {
+        let y = y - self.text_top;
+        if y < 0.0 {
+            return None;
+        }
+        let at = galley.cursor_from_pos(egui::vec2(0.0, y));
+        let row = galley.pos_from_cursor(at);
+        Some((at, (y - row.top()) / row.height().max(1.0)))
+    }
+
+    /// The place in the reading view last drawn at `y` on screen.
+    fn block_at(&self, y: f32) -> Option<HeldBlock> {
+        // Still being put there: the last pass drew it a little off.
+        if let Some((held, _)) = self.settling.filter(|(h, _)| h.y == y) {
+            return Some(held);
+        }
+        let last = self.tops.len().checked_sub(2)?;
+        let i = self.tops.partition_point(|top| *top <= y).checked_sub(1)?.min(last);
+        let (top, bottom) = (self.tops[i], self.tops[i + 1]);
+        Some(HeldBlock { y, block: i, part: (y - top) / (bottom - top).max(1.0) })
+    }
+
+    /// The reading view was drawn with its blocks at `tops`: keep `held` in
+    /// place, or what was held in the last pass.
+    fn blocks_drawn(&mut self, ui: &egui::Ui, held: Option<HeldBlock>, tops: Vec<f32>) {
+        let again = self.settling.and_then(|(h, again)| again.then_some(h));
+        self.settling = held.map(|h| (h, true)).or(again.map(|h| (h, false)));
+        if let Some(h) = held.or(again) {
+            if let (Some(top), Some(bottom)) = (tops.get(h.block), tops.get(h.block + 1)) {
+                keep_in_place(ui, top + h.part * (bottom - top), h.y);
+            }
+        }
+        self.tops = tops;
+    }
+}
+
+/// What is drawn at `now` on screen belongs at `y`: scroll it there. This
+/// pass is laid out again before it is shown, so nothing jumps. The scroll
+/// area must not animate, or it would show the way there.
+fn keep_in_place(ui: &egui::Ui, now: f32, y: f32) {
+    if (now - y).abs() >= 0.5 {
+        ui.scroll_with_delta(egui::vec2(0.0, y - now));
+        ui.ctx().request_discard("the note was zoomed");
+    }
 }
 
 impl EditorState {
     /// An editor outside the active section no longer draws frames.
     pub fn trim_hidden_images(&mut self, ctx: &egui::Context) {
         self.images.trim_hidden(ctx);
+    }
+
+    /// Where the last frame drew the editor.
+    pub fn area(&self) -> Option<egui::Rect> {
+        self.zoomed.area
+    }
+
+    /// The zoom is changed by the pointer at `y`: what is there stays there.
+    pub fn zoom_at(&mut self, y: f32) {
+        self.zoomed.at = Some(y);
     }
 
     /// An input method is composing text. The buffer then holds provisional
@@ -403,6 +500,13 @@ struct LayoutCache {
     root: PathBuf,
     embeds: Vec<Embed>,
     gaps: Option<Gaps>,
+}
+
+impl LayoutCache {
+    /// The galley the text field shows.
+    fn shown(&self) -> &Arc<egui::Galley> {
+        self.gaps.as_ref().map_or(&self.galley, |g| &g.galley)
+    }
 }
 
 /// The galley with room for images, and where they go.
@@ -945,7 +1049,7 @@ pub fn show(
     let id = ui.make_persistent_id("markdown_body");
     sync(ed, note, settings);
     let own = links.map(|l| l.notes.marks.own(&note.rel)).unwrap_or_default();
-    let note_look = settings.note_look(own);
+    let note_look = settings.note_look(own).fitted(ui.ctx());
     crate::spell::check(note_look.spell_check);
     let format = ed.format;
     let markdown = format == Format::Markdown;
@@ -996,6 +1100,7 @@ pub fn show(
     // Last frame's typing: the caret it left says where it went.
     ed.marks.follow_near(&note.text, commands::byte_at(&note.text, ed.selection.end));
     let area = ui.available_rect_before_wrap();
+    ed.zoomed.area = Some(area);
     let body_focused = if formatted { ed.focused && !is_reading(ed) } else { ui.memory(|m| m.has_focus(id)) };
     if formatted && body_focused {
         // Typing queued last frame comes first, as in source editing.
@@ -1104,8 +1209,10 @@ pub fn show(
     if ui.input_mut(|i| keymap.take(i, active, |a| a == Shortcut::RenameNote)).is_some() {
         ed.rename_after_input = true;
     }
+    let zoomed = ed.zoomed.take(note_look.zoom);
     if formatted && !is_reading(ed) {
-        let caret = formatted::show(ui, note, ed, root, settings, note_look, keymap, active, palette_open, links, scroll_to, &mut output);
+        let hold = zoomed.filter(|_| scroll_to.is_none() && !ed.reset_scroll[0]);
+        let caret = formatted::show(ui, note, ed, root, settings, note_look, keymap, active, palette_open, links, scroll_to, hold, &mut output);
         if dragging_files {
             view::drop_overlay(ui, area, caret, ui.visuals().hyperlink_color);
         }
@@ -1116,7 +1223,7 @@ pub fn show(
     // The text is as an undo or redo in this frame left it.
     let mut stepped = false;
     ed.find.visible_only = false;
-    let style = Style::from_ui(ui, note_look.font_size);
+    let style = Style::from_ui(ui, note_look.font_size).zoomed(note_look.zoom);
     if !is_reading(ed) {
         // A toolbar command never applies to provisional IME text.
         let mut action = ed.pending.take().filter(|_| !ed.composing);
@@ -1278,7 +1385,7 @@ pub fn show(
             ed.settle = Some((target, generation, since));
         }
     }
-    let look = Look::of(settings);
+    let look = Look::of(settings, note_look.zoom);
     let accent = ui.visuals().hyperlink_color;
     let warn = crate::theme::palette(ui, settings).warn;
     let mut requests: Vec<Request> = Vec::new();
@@ -1286,28 +1393,29 @@ pub fn show(
 
     let reading = is_reading(ed);
     let scroll_id = if reading { "reading" } else { "writing" };
+    let mut hold = zoomed.filter(|_| scroll_to.is_none() && rescroll.is_none());
     let mut scroll = egui::ScrollArea::vertical()
         .id_salt(scroll_id)
-        .auto_shrink([false, false]);
+        .auto_shrink([false, false])
+        .animated(hold.is_none() && (!reading || !ed.zoomed.settling.is_some_and(|s| s.1)));
     if std::mem::take(&mut ed.reset_scroll[usize::from(reading)]) || note.text.is_empty() {
         scroll = scroll.vertical_scroll_offset(0.0);
+        hold = None;
     }
     let link_gen = links.map(|l| l.index.generation());
     // The text field and the pictures borrow the note while this is used.
     let cur_rel = note.rel.clone();
     let broken = |dest: &str| links.is_some_and(|l| l.index.broken(dest, &cur_rel));
     scroll.show(ui, |ui| {
-        // Keep a margin on both sides of the text (less in a narrow window)
-        // and centre the column when the page is wider than the line length.
-        let avail = ui.available_width();
+        let place = note_look.place(ui.available_width());
         // Notebook paper is ruled across the whole page, margins included.
         let ruled = note_look.paper.then_some(ui.max_rect().x_range());
-        let gutter = (avail * 0.05).clamp(8.0, 32.0);
-        let width = (avail - 2.0 * gutter).min(note_look.max_width).max(1.0);
-        ui.add_space(14.0);
+        let width = place.width;
+        let hold = hold.map(|at| at.unwrap_or(ui.clip_rect().top()));
+        ui.add_space(place.top);
         let height = (ui.available_height() - 24.0).max(48.0);
-        ui.vertical_centered(|ui| {
-            ui.set_max_width(width);
+        let held = hold.filter(|_| reading).and_then(|y| ed.zoomed.block_at(y));
+        ui.scope_builder(place.column(ui), |ui| {
             ui.with_layout(egui::Layout::top_down(Align::Min), |ui| {
                 if reading && format == Format::Latex {
                     ed.focused = false;
@@ -1319,7 +1427,9 @@ pub fn show(
                     if let Some((_, view)) = ed.latex_view.as_ref() {
                         let jump = scroll_to.map(|at| view.position(&note.text, at));
                         // A sketch of the page: LaTeX's figures aren't drawn.
-                        output.open_link = markdown::render(ui, &view.markdown, style, jump, ruled, &broken, None).link;
+                        let r = markdown::render(ui, &view.markdown, style, jump, ruled, &broken, None);
+                        ed.zoomed.blocks_drawn(ui, held, r.tops);
+                        output.open_link = r.link;
                     }
                     return;
                 }
@@ -1329,6 +1439,7 @@ pub fn show(
                     let mut pics = Pictures { cache: &mut ed.images, root, note: &note.rel, look, accent, warn, caret_line: None, out: Vec::new() };
                     let r = markdown::render(ui, &note.text, style, scroll_to.or(rescroll), ruled, &broken, Some(&mut pics));
                     requests.append(&mut pics.out);
+                    ed.zoomed.blocks_drawn(ui, held, r.tops);
                     if let Some(line) = r.toggle_task {
                         // Formatted editing keeps its own history: the tick is
                         // a step of it, as one made there is.
@@ -1346,6 +1457,7 @@ pub fn show(
                     output.open_link = r.link;
                     return;
                 }
+                let held = hold.and_then(|y| Some((y, ed.zoomed.char_at(ed.layout.as_ref()?.shown(), y)?)));
                 let caret = ed.focused.then(|| caret_line(note, ed));
                 let needle = if ed.find.open { &ed.find.query } else { "" };
                 let editing = ed.focused;
@@ -1365,9 +1477,9 @@ pub fn show(
                     )
                 };
                 let font = if format.monospace() {
-                    egui::FontId::monospace(note_look.font_size)
+                    egui::FontId::monospace(style.size)
                 } else {
-                    crate::theme::note(note_look.font_size)
+                    crate::theme::note(style.size)
                 };
                 let rules = ruled.map(|page| (page, paper::reserve(ui)));
                 cross_line_endings(ui, id, &note.text, ed.source_history.redo.is_some());
@@ -1390,6 +1502,11 @@ pub fn show(
                 let r = caret::field(ui, drawn, &font, |ui| keep_focus(&ctx, hold, || edit.show(ui)));
                 if let Some((page, slot)) = rules {
                     paper::under_text(ui, slot, page, r.galley_pos, &r.galley, style.line_height(ui));
+                }
+                ed.zoomed.text_top = r.galley_pos.y;
+                if let Some((y, (at, part))) = held {
+                    let row = r.galley.pos_from_cursor(at);
+                    keep_in_place(ui, r.galley_pos.y + row.top() + part * row.height(), y);
                 }
                 let response = &r.response.response;
                 ed.focused = response.has_focus();

@@ -7,12 +7,13 @@
 
 use eframe::egui::{self, Align, Layout, RichText, Ui};
 
-use super::controls::{button, choice, menu, own_row, rows_card, slider, switch, CONTROL_W};
+use super::controls::{button, choice, menu, own_row, percent, rows_card, slider, switch, CONTROL_W};
 use super::SettingsTab;
 use crate::icons::{self, Icon};
 use crate::model::{Id, ListOwn, Settings, SortBy, ViewMode, NOTE_FONT_SIZE, NOTE_WIDTH};
 use crate::notes::format::{self, Format};
 use crate::notes::marks::NoteOwn;
+use crate::notes::page::ZOOM;
 use crate::state::AppState;
 use crate::theme;
 
@@ -134,6 +135,8 @@ fn note_rows(ui: &mut Ui, own: &mut NoteOwn, app: &Settings, format: Format) {
     }
     own_row(ui, "Font size", &mut own.font_size, app.editor_font_size, |ui, v| slider(ui, v, NOTE_FONT_SIZE, " pt", 0.5));
     own_row(ui, "Text column width", &mut own.max_width, app.editor_max_width, |ui, v| slider(ui, v, NOTE_WIDTH, " pt", 10.0));
+    own_row(ui, "Margins", &mut own.margins, app.note_margins, super::notes::page_margins);
+    own_row(ui, "Document zoom", &mut own.zoom, app.note_zoom, |ui, v| percent(ui, v, ZOOM));
     own_row(ui, "Notebook paper", &mut own.paper, app.editor_notebook_paper, |ui, v| switch(ui, v, "Notebook paper"));
     if format.has_outline() {
         own_row(ui, "Heading outline", &mut own.outline, app.editor_show_outline, |ui, v| switch(ui, v, "Heading outline"));

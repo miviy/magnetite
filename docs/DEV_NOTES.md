@@ -214,7 +214,8 @@ Keep new UI consistent with these shared pieces instead of styling each view by 
   ⌘/Ctrl, and on macOS no Option) work only while no widget has focus, and the editor refuses
   them. Show keys with `st.keymap.hint(action)` or `st.keymap.tip(text, action)`; never write key
   text by hand. egui's own zoom keys are off (`zoom_with_keyboard = false`); zooming is a shortcut
-  action too. Esc, Tab/Shift+Tab, palette navigation and Enter/Esc inside fields stay fixed.
+  action too, and the same keys zoom an open note (Open note scope) or else the window (Anywhere):
+  the note's zoom actions have the window's keys until they get their own (`Action::follows`). Esc, Tab/Shift+Tab, palette navigation and Enter/Esc inside fields stay fixed.
 * **Fonts** (`fonts.rs`, families in `theme.rs`). Text uses six families: `Proportional`
   (interface), `theme::bold` (interface bold), `theme::note` / `note_bold` (note text) and
   `theme::heading` (note headings), and `Monospace` (code). Draw note text with those, never
@@ -295,6 +296,32 @@ by hand: use `Format::of`, `format::stem` (name without extension), `format::lab
 * Files over `MAX_EDIT_BYTES` and files that aren't text are refused by `NoteStore::open`
   with a message, and skipped by search.
 
+## A note's page: margins and zoom (`notes/page.rs`, `notes/ui/zoom.rs`)
+
+`NoteLook::place(pane)` is the one place that decides where a note's text goes; every view of a
+note (formatted, source, reading, version preview) asks it. The page is the text column's width
+plus the *normal* margins, centred in the pane and never wider than it. The margins lie inside the
+page, so a margin moves its edge of the text in any window. In a pane under 640 pt they shrink in
+proportion, and together they never take more than half the page. The defaults look as Magnetite
+did before margins could be chosen.
+
+* **Zoom** (`note_zoom`, or a note's own) multiplies the page: `Style::zoomed` for text, `Style::zoom`
+  for padding and `images::view::Look::zoom` for pictures. Anything new that has a size in a note
+  multiplies it by `style.zoom`. Controls drawn in a note (table strips, picture cards' buttons) and
+  the rest of the window keep their size. `font_size` and `max_width` mean 100%. Draw with
+  `NoteLook::fitted`, which holds back a zoom at which a letter could outgrow the glyph atlas.
+* `st.set_note_zoom` changes the note's own zoom if it has one, else the zoom of all notes.
+* **Steps.** Each zoom level lays out the whole note again (about 15 ms for 1 MB) and adds its glyph
+  sizes to egui's atlas, which egui empties only when it is nearly full. So keys go to the next 10%,
+  and pinching and the wheel to the next 5%. `zoom::pointer_factor` reads the wheel's own events:
+  egui's `zoom_delta` spreads one notch over several frames, each a new layout.
+* **The text stays put** (`editor::Zoomed`): what is under the pointer, or the top of the view for
+  keys and the control. Before drawing at a new zoom the editor notes what the last frame drew there
+  (a character's line, or a share of a block's height), lays out, and scrolls by the difference with
+  `ctx.request_discard`, so no frame shows the text elsewhere. That needs the scroll area not to
+  animate in that pass, and egui's `Grid` still has the old row heights in it, so the reading view
+  is put right once more in the next frame (`Zoomed::settling`).
+
 ## Printing (`notes/print.rs`)
 
 Print (button in the note bar, "…" menu, ⌘P/Ctrl+P while a note is open, palette) turns the open
@@ -303,7 +330,9 @@ rules, every character escaped), LaTeX through its reading view, plain text and 
 Pictures go in as data URLs, sized to fit the page; files over 16 MB, web images and kinds a page
 can't show print as their alt text. Every way in sets `notes_ui.request_print` to the open note's
 path; `ui::leave` prints after the editor has taken what was typed before, and only if that note is
-still open. A new note or version history asked for meanwhile waits for it.
+still open. A new note or version history asked for meanwhile waits for it. Margins are
+`settings.paper_margins` (points on paper), not the margins on screen; pictures get what they leave
+of the page (`picture_box`).
 
 * **macOS:** `print/macos.rs` reads the HTML into an `NSAttributedString`, lays it out in an
   `NSTextView` the paper's width (light appearance, so dark mode still prints black on white) and
@@ -1077,8 +1106,8 @@ two, never in a panel of its own. `show` runs with the word count turned off too
   (about a millisecond). A longer one is counted when it opens and then only once typing or
   selecting has rested for 0.3 seconds: a full 2 MB Markdown note takes some 50 ms, which must never
   land between two keystrokes. Nothing is counted, laid out or repainted while nothing changes.
-* A click on the counter or in its menu leaves the text focused (`footer::keep_focus`), or the
-  selection it is about to describe would be gone.
+* A click on the counter, on the zoom control or in their menus leaves the text focused
+  (`footer::keep_focus`), or the selection the counter is about to describe would be gone.
 
 ## The typing cursor (`caret.rs`)
 

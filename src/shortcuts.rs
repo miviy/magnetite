@@ -3,7 +3,9 @@
 //!
 //! Choices live in `settings.json` under `shortcuts`, as action id → key
 //! names (`"new_note": ["Cmd+Shift+N"]`). Only actions whose keys differ from
-//! the defaults are saved, and an empty list clears a shortcut. Ids and key
+//! the ones they start with are saved, and an empty list clears a shortcut.
+//! They start with the defaults, or follow another action's keys
+//! ([`Action::follows`]). Ids and key
 //! names this version can't read are skipped, so a file from a newer version
 //! or a typo never breaks the settings.
 //!
@@ -393,6 +395,10 @@ pub enum Action {
     PinNote,
     /// Star the open note, or take its star away.
     StarNote,
+    /// Zoom the note's page, leaving the rest of the window as it is.
+    NoteZoomIn,
+    NoteZoomOut,
+    NoteZoomReset,
     /// A formatting toolbar tool (not the style menu or indenting).
     Format(Tool),
     /// A paragraph style: 0 is body text, 1–6 the heading levels.
@@ -445,6 +451,9 @@ impl Action {
         Self::PrintNote,
         Self::PinNote,
         Self::StarNote,
+        Self::NoteZoomIn,
+        Self::NoteZoomOut,
+        Self::NoteZoomReset,
         Self::Format(Tool::Bold),
         Self::Format(Tool::Italic),
         Self::Format(Tool::Strikethrough),
@@ -518,6 +527,9 @@ impl Action {
             Self::PrintNote => "print_note",
             Self::PinNote => "pin_note",
             Self::StarNote => "star_note",
+            Self::NoteZoomIn => "note_zoom_in",
+            Self::NoteZoomOut => "note_zoom_out",
+            Self::NoteZoomReset => "note_zoom_reset",
             Self::Format(tool) => match tool {
                 Tool::Bold => "bold",
                 Tool::Italic => "italic",
@@ -601,6 +613,9 @@ impl Action {
             Self::PrintNote => "Print note",
             Self::PinNote => "Pin or unpin note",
             Self::StarNote => "Star or unstar note",
+            Self::NoteZoomIn => "Zoom in on the note",
+            Self::NoteZoomOut => "Zoom out of the note",
+            Self::NoteZoomReset => "Show the note at 100%",
             Self::Format(tool) => match tool {
                 Tool::Link => "Insert link",
                 Tool::Table => "Insert table",
@@ -658,6 +673,7 @@ impl Action {
             Self::PrintNote => "printer paper pdf save export",
             Self::PinNote => "top keep first sidebar",
             Self::StarNote => "starred favorite favourite bookmark sidebar",
+            Self::NoteZoomIn | Self::NoteZoomOut | Self::NoteZoomReset => "document page zoom scale bigger smaller larger reset actual size",
             Self::Format(Tool::Comment) => "format toolbar code latex comment out",
             Self::Format(Tool::Sort) => "format toolbar order alphabetical lines",
             Self::Format(_) => "format formatting toolbar",
@@ -698,7 +714,16 @@ impl Action {
             | Self::MoveTaskDown
             | Self::UndoDelete => Scope::TaskList,
             Self::NewEvent | Self::DeleteEvent => Scope::Calendar,
-            Self::ReadingView | Self::FindInNote | Self::RenameNote | Self::VersionHistory | Self::PrintNote | Self::PinNote | Self::StarNote => Scope::Note,
+            Self::ReadingView
+            | Self::FindInNote
+            | Self::RenameNote
+            | Self::VersionHistory
+            | Self::PrintNote
+            | Self::PinNote
+            | Self::StarNote
+            | Self::NoteZoomIn
+            | Self::NoteZoomOut
+            | Self::NoteZoomReset => Scope::Note,
             Self::Format(_) | Self::Heading(_) => Scope::Editor,
         }
     }
@@ -722,6 +747,18 @@ impl Action {
                 Scope::Note | Scope::Editor => Some(Section::Notes),
                 Scope::Anywhere => None,
             },
+        }
+    }
+
+    /// The action whose keys this one has, also when they were changed, until
+    /// it is given keys of its own: while a note is open the zoom keys zoom
+    /// it, elsewhere everything.
+    pub fn follows(self) -> Option<Self> {
+        match self {
+            Self::NoteZoomIn => Some(Self::ZoomIn),
+            Self::NoteZoomOut => Some(Self::ZoomOut),
+            Self::NoteZoomReset => Some(Self::ZoomReset),
+            _ => None,
         }
     }
 
@@ -774,6 +811,7 @@ impl Action {
             Self::PrintNote => &[ch!(CMD, P)],
             // For the person to choose, in Settings > Shortcuts.
             Self::PinNote | Self::StarNote => &[],
+            Self::NoteZoomIn | Self::NoteZoomOut | Self::NoteZoomReset => self.follows().map_or(&[], Self::defaults),
             Self::Format(tool) => match tool {
                 Tool::Bold => &[ch!(CMD, B)],
                 Tool::Italic => &[ch!(CMD, I)],
@@ -898,30 +936,7 @@ impl Default for Keymap {
 
 impl Keymap {
     pub fn new(saved: &BTreeMap<String, Vec<String>>) -> Self {
-        let keys = Action::ALL
-            .iter()
-            .map(|&action| {
-                let keys = match saved.get(action.id()) {
-                    Some(names) => {
-                        let mut keys: Vec<Chord> = Vec::with_capacity(names.len());
-                        for chord in names.iter().filter_map(|n| Chord::parse(n)) {
-                            if !keys.contains(&chord) && refusal(chord, action.scope()).is_none() {
-                                keys.push(chord);
-                            }
-                        }
-                        // Only an empty list clears a shortcut. A list with no
-                        // usable keys (unreadable or refused) keeps the defaults.
-                        if keys.is_empty() && !names.is_empty() {
-                            action.defaults().to_vec()
-                        } else {
-                            keys
-                        }
-                    }
-                    None => action.defaults().to_vec(),
-                };
-                (action, keys)
-            })
-            .collect();
+        let keys = Action::ALL.iter().map(|&action| (action, chosen_keys(saved, action))).collect();
         Self { keys, source: saved.clone() }
     }
 
@@ -932,6 +947,11 @@ impl Keymap {
 
     pub fn keys(&self, action: Action) -> &[Chord] {
         self.keys.iter().find(|(a, _)| *a == action).map_or(&[], |(_, k)| k.as_slice())
+    }
+
+    /// The keys `action` goes back to when its own are given up.
+    pub fn starting_keys(&self, action: Action) -> &[Chord] {
+        action.follows().map_or(action.defaults(), |other| self.keys(other))
     }
 
     /// The first shortcut of `action` as shown, or an empty string.
@@ -1059,10 +1079,33 @@ pub fn overlap_note(action: Action, chord: Chord, other: Action) -> String {
     }
 }
 
-/// Save `keys` as the shortcuts of `action`. Keys equal to the defaults are
-/// saved as no entry at all, so a later change of defaults reaches them.
+/// The keys `action` has with these saved choices.
+fn chosen_keys(saved: &BTreeMap<String, Vec<String>>, action: Action) -> Vec<Chord> {
+    let Some(names) = saved.get(action.id()) else { return starting_keys(saved, action) };
+    let mut keys: Vec<Chord> = Vec::with_capacity(names.len());
+    for chord in names.iter().filter_map(|n| Chord::parse(n)) {
+        if !keys.contains(&chord) && refusal(chord, action.scope()).is_none() {
+            keys.push(chord);
+        }
+    }
+    // Only an empty list clears a shortcut. A list with no usable keys
+    // (unreadable or refused) counts as none saved.
+    if keys.is_empty() && !names.is_empty() {
+        return starting_keys(saved, action);
+    }
+    keys
+}
+
+/// The keys `action` has until it is given its own.
+fn starting_keys(saved: &BTreeMap<String, Vec<String>>, action: Action) -> Vec<Chord> {
+    action.follows().map_or_else(|| action.defaults().to_vec(), |other| chosen_keys(saved, other))
+}
+
+/// Save `keys` as the shortcuts of `action`. Keys equal to the ones it
+/// starts with are saved as no entry at all, so a later change of those
+/// reaches it.
 pub fn set_keys(saved: &mut BTreeMap<String, Vec<String>>, action: Action, keys: &[Chord]) {
-    if keys == action.defaults() {
+    if keys == starting_keys(saved, action) {
         saved.remove(action.id());
     } else {
         saved.insert(action.id().to_owned(), keys.iter().map(|c| c.to_id()).collect());
@@ -1254,6 +1297,31 @@ mod tests {
     }
 
     #[test]
+    fn the_zoom_keys_of_a_note_follow_the_windows_until_changed() {
+        let (window, note) = (Action::ZoomOut, Action::NoteZoomOut);
+        let mut saved = BTreeMap::new();
+        assert_eq!(Keymap::new(&saved).keys(note), window.defaults());
+        // Keys chosen before notes had a zoom: the old ones are free for
+        // something else, with a note open too.
+        set_keys(&mut saved, window, &[chord("F6")]);
+        set_keys(&mut saved, Action::NewTask, window.defaults());
+        let keymap = Keymap::new(&saved);
+        assert_eq!(keymap.keys(note), [chord("F6")]);
+        let open = Active { window: true, note: true, ..Default::default() };
+        assert_eq!(keymap.resolve(window.defaults()[0], open), Some(Action::NewTask));
+        assert_eq!(keymap.resolve(chord("F6"), open), Some(note));
+        set_keys(&mut saved, window, &[]);
+        assert_eq!(Keymap::new(&saved).keys(note), []);
+        // Its own keys stay, also the ones it would have by default.
+        set_keys(&mut saved, note, window.defaults());
+        let keymap = Keymap::new(&saved);
+        assert_eq!((keymap.keys(note), keymap.starting_keys(note)), (window.defaults(), &[][..]));
+        // Giving them up follows the window's again.
+        set_keys(&mut saved, note, &[]);
+        assert!(!saved.contains_key(note.id()));
+    }
+
+    #[test]
     fn reserved_and_typing_keys_are_refused_with_a_reason() {
         let editor = Scope::Editor;
         assert!(refusal(chord("Escape"), Scope::Anywhere).is_some());
@@ -1284,11 +1352,11 @@ mod tests {
         assert_eq!(by_keys, [Action::Search, Action::Format(Tool::Link)]);
         assert_eq!(keymap.search("cmd shift n"), [Action::NewNote]);
         assert_eq!(keymap.search("Cmd+K"), keymap.search("Cmd K"));
-        assert_eq!(keymap.search("+"), [Action::ZoomIn]);
-        assert_eq!(keymap.search("\u{2318}+"), [Action::ZoomIn]);
+        assert_eq!(keymap.search("+"), [Action::ZoomIn, Action::NoteZoomIn]);
+        assert_eq!(keymap.search("\u{2318}+"), [Action::ZoomIn, Action::NoteZoomIn]);
         let mut saved = BTreeMap::new();
         set_keys(&mut saved, Action::ZoomIn, &[chord("Ctrl+Plus")]);
-        assert_eq!(Keymap::new(&saved).search("Ctrl++"), [Action::ZoomIn]);
+        assert_eq!(Keymap::new(&saved).search("Ctrl++"), [Action::ZoomIn, Action::NoteZoomIn], "a note's zoom follows");
         assert_eq!(keymap.search(""), Action::ALL);
     }
 
