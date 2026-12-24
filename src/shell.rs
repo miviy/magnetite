@@ -275,6 +275,19 @@ struct Cleanup {
 }
 
 impl eframe::App for Shell {
+    fn raw_input_hook(&mut self, ctx: &egui::Context, input: &mut egui::RawInput) {
+        // An app that waits while its folder moves may carry on: it has to
+        // see a gesture end meanwhile.
+        let running = match &mut self.stage {
+            Stage::Running(running) => Some(running),
+            Stage::Working(working) => working.from.as_mut(),
+            _ => None,
+        };
+        if let Some(running) = running {
+            running.app.raw_input_hook(ctx, input);
+        }
+    }
+
     fn logic(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
         self.poll(ctx);
         if let Stage::Running(running) = &mut self.stage {
@@ -1066,6 +1079,7 @@ fn working_screen(ui: &mut egui::Ui, working: &mut Working) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use egui::{Event, MouseWheelUnit, TouchPhase};
 
     /// A folder away from the temporary folders, which can't be saved.
     fn lasting(tag: &str) -> Option<PathBuf> {
@@ -1193,7 +1207,7 @@ mod tests {
         };
         write("notes/School/Essay.md", "# Essay\n");
         write("tasks.json", r#"{"tasks": []}"#);
-        write("settings.json", r#"{"theme": "Light"}"#);
+        write("settings.json", r#"{"theme": "Light", "wheel_speed": 200, "trackpad_speed": 200}"#);
         write("holiday.jpg", "someone else's");
         let ctx = egui::Context::default();
         let mut window = shell(config.clone());
@@ -1209,6 +1223,34 @@ mod tests {
         // meanwhile); the rest stayed.
         assert!(!old.join("notes").exists() && !old.join("tasks.json").exists() && !old.join("settings.json").exists());
         assert_eq!(std::fs::read_to_string(old.join("holiday.jpg")).unwrap(), "someone else's");
+        // The open window scrolls as its settings say.
+        let scrolled = |window: &mut Shell, phase, modifiers| {
+            let wheel = Event::MouseWheel { unit: MouseWheelUnit::Point, delta: egui::vec2(0.0, 3.0), phase, modifiers };
+            let mut input = egui::RawInput { events: vec![wheel], ..Default::default() };
+            eframe::App::raw_input_hook(window, &ctx, &mut input);
+            let [Event::MouseWheel { delta, .. }] = input.events[..] else { panic!("{:?}", input.events) };
+            delta.y
+        };
+        assert_eq!(scrolled(&mut window, TouchPhase::Move, Default::default()), 6.0);
+        // Also after a wait in which a gesture that zoomed ended.
+        assert_eq!(scrolled(&mut window, TouchPhase::Start, egui::Modifiers::COMMAND), 3.0);
+        let Stage::Running(running) = std::mem::replace(&mut window.stage, Stage::Empty) else { unreachable!() };
+        window.stage = Stage::Working(Box::new(Working {
+            progress: Default::default(),
+            done: mpsc::channel().1,
+            request: Request { target: Target::New(new), action: Action::Fresh },
+            from: Some(running),
+            welcome: None,
+            look: None,
+            stoppable: false,
+            stop_refused: false,
+            source_lock: None,
+            carry: None,
+        }));
+        scrolled(&mut window, TouchPhase::End, Default::default());
+        let Stage::Working(working) = std::mem::replace(&mut window.stage, Stage::Empty) else { unreachable!() };
+        window.stage = Stage::Running(working.from.unwrap());
+        assert_eq!(scrolled(&mut window, TouchPhase::Move, Default::default()), 6.0);
         window.stage = Stage::Empty;
         std::fs::remove_dir_all(place).unwrap();
     }

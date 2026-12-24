@@ -9,6 +9,7 @@
 mod app;
 mod app_icon;
 mod archive;
+mod caret;
 mod chrome;
 mod customize;
 mod events;
@@ -27,6 +28,7 @@ mod pomodoro;
 mod quickadd;
 mod reorder;
 mod reminders;
+mod scroll;
 mod settings_ui;
 mod shell;
 mod shortcuts;

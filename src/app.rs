@@ -108,6 +108,7 @@ struct Look {
     colors: std::collections::BTreeMap<String, std::collections::BTreeMap<String, String>>,
     corners: u32,
     density: String,
+    caret: crate::caret::CaretSettings,
 }
 
 impl Look {
@@ -118,6 +119,7 @@ impl Look {
             colors: s.theme_colors.clone(),
             corners: s.corner_radius.to_bits(),
             density: s.density.clone(),
+            caret: s.caret.clone(),
         }
     }
 
@@ -127,6 +129,7 @@ impl Look {
             && self.colors == s.theme_colors
             && self.corners == s.corner_radius.to_bits()
             && self.density == s.density
+            && self.caret == s.caret
     }
 }
 
@@ -135,7 +138,9 @@ pub struct MagnetiteApp {
     /// Theme, accent, zoom (percent), reduce motion and the 24-hour clock
     /// as last applied to the style.
     applied_theme: Option<(ThemeChoice, [u8; 3], u32, bool, bool)>,
-    /// The themes, changed colours, corners and density as last applied.
+    scrolling: crate::scroll::Scrolling,
+    /// The themes, changed colours, corners, density and text cursor as last
+    /// applied.
     applied_look: Option<Look>,
     applied_tooltips: Option<(bool, u16)>,
     applied_fonts: Option<crate::model::FontSettings>,
@@ -174,6 +179,7 @@ impl MagnetiteApp {
         let mut app = Self {
             st,
             applied_theme: None,
+            scrolling: Default::default(),
             applied_look: None,
             applied_tooltips: None,
             applied_fonts: None,
@@ -1853,6 +1859,10 @@ impl MagnetiteApp {
 }
 
 impl eframe::App for MagnetiteApp {
+    fn raw_input_hook(&mut self, ctx: &egui::Context, input: &mut egui::RawInput) {
+        self.st.wheel = self.scrolling.prepare(ctx, input, &self.st.settings);
+    }
+
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.sync_assistants(ctx);
         self.answer_assistants();
@@ -1885,6 +1895,7 @@ impl eframe::App for MagnetiteApp {
         if crate::app_icon::shown() != icon {
             crate::app_icon::apply(&ctx, icon);
         }
+        crate::caret::tick(&ctx, self.st.settings.caret.blink);
         self.st.sync_keymap();
         // A note can be left unchecked (or be the only one checked).
         let note = self.st.section == Section::Notes && self.st.open_note.is_some();

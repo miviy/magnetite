@@ -252,6 +252,14 @@ Keep new UI consistent with these shared pieces instead of styling each view by 
   picked file. egui applies `set_fonts` when the next frame begins, so `MagnetiteApp` calls
   `theme::fonts_changed()` then, and any cache of laid-out galleys must include
   `theme::font_generation()` in its key.
+* **Scrolling** (`scroll.rs`, Settings > General > Scrolling). egui glides after a wheel's notch
+  (90% there in 0.1 s) and moves a trackpad's scrolling at once; `Scrolling::prepare`, called from
+  `raw_input_hook` before egui reads the input, adds the two speeds and turns the glide off (also
+  with Reduce motion). A `ScrollArea` needs nothing of its own. Don't read `Event::MouseWheel`
+  where something is drawn: a notch can arrive scaled, or split into points. A view that zooms with
+  the wheel (the note graph) takes `AppState::wheel` instead. Ctrl/⌘+wheel is untouched
+  (`InputState::zoom_delta`). Windows and X11 count a trackpad in parts of a notch, which is how it
+  is told from a wheel there.
 * **Save state** is a single indicator in the top bar (a quiet check mark, or "Saving…"), with the
   data folder or note path on hover. There is no separate status bar.
 
@@ -1028,6 +1036,31 @@ numbers in place.
   (the galley cache key includes `LinkIndex::generation` only for fields containing `[`), and a
   typed `[[name]]` or `[[name|text]]` becomes a link as its own undo step. Notebook paper rules
   come from the laid-out rows, table row bottoms and block bottoms.
+
+## The typing cursor (`caret.rs`)
+
+Settings > Appearance > Typing cursor (`settings.caret`). egui draws the text cursor as a line and
+nothing else, so the settings reach it two ways:
+
+* **Colour, thickness and blinking** are part of egui's style (`caret::style`, set by
+  `theme::apply`), so every text field has them. A colour too close to the page's or a field's
+  becomes the text colour.
+* **Shape and height** need drawing of our own, in the note editors only: `caret::field` shows the
+  `TextEdit` with egui's cursor hidden and paints ours over it. `caret::paint` takes a galley, where
+  it is drawn and a character, and knows nothing of the editors. The letters a block (or a thick
+  line) covers are drawn once more on it, clipped to it, in `widgets::contrast_text`. They are the
+  row's own glyph quads, not a new layout, so bold, italic and raised letters match to the pixel.
+  While an input method composes, egui's own line shows, as it follows the composed text.
+* **A mode of the editor** (such as Vim's normal mode) sets `EditorState::caret_mode` before the
+  editor draws. It replaces the shape and, with `at`, the character it stands on; colour, size and
+  blinking stay the user's. `at` counts characters of the live text field: the whole note in source
+  editing, the caret's line, cell or code block in formatted editing.
+
+Blinking is the one thing that wakes an idle window. `caret::tick`, once a frame, turns it off in
+the style 10 seconds after the last key or click and leaves the cursor on, for our cursor and
+egui's alike. With **Blinking** off nothing here asks for a repaint. egui wakes a frame *before* the
+time given to `request_repaint_after`, so a timer that must find its moment passed adds
+`predicted_dt`; without that each change took three frames.
 
 ## Images in notes
 

@@ -419,8 +419,11 @@ pub fn apply(ctx: &egui::Context, settings: &Settings) {
     let corners = settings.corners();
     ACTIVE.with(|a| a.set([light, dark]));
     RADIUS.with(|r| r.set(corners));
-    ctx.set_visuals_of(egui::Theme::Dark, visuals(&dark, true, corners));
-    ctx.set_visuals_of(egui::Theme::Light, visuals(&light, false, corners));
+    for (theme, colors) in [(egui::Theme::Dark, &dark), (egui::Theme::Light, &light)] {
+        let mut v = visuals(colors, theme == egui::Theme::Dark, corners);
+        v.text_cursor = crate::caret::style(&settings.caret, colors);
+        ctx.set_visuals_of(theme, v);
+    }
     let (spacing, padding, height) = match settings.density() {
         Density::Compact => (egui::vec2(6.0, 4.0), egui::vec2(7.0, 3.0), 22.0),
         Density::Comfortable => (egui::vec2(8.0, 6.0), egui::vec2(8.0, 4.0), 24.0),

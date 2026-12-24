@@ -9,6 +9,7 @@
 //! out of search.
 
 use super::SettingsTab;
+use crate::caret::Tint;
 use crate::icons::Icon;
 use crate::model::{DueStart, ImageStorage, Settings};
 
@@ -133,6 +134,9 @@ pub(super) const INDEX: &[Entry] = &[
     e(T::General, "Behaviour", "Messages stay for", "toasts notices corner seconds"),
     e(T::General, "Behaviour", "Reduce motion", "animations accessibility smooth scrolling"),
     e(T::General, "Behaviour", "Check spelling", "spellcheck spelling typos misspelled dictionary words underline"),
+    e(T::General, "Scrolling", "Smooth scrolling", "scroll mouse wheel glide animation jump"),
+    e(T::General, "Scrolling", "Mouse wheel speed", "scroll faster slower sensitivity lines notch"),
+    e(T::General, "Scrolling", "Trackpad speed", "scroll faster slower sensitivity touchpad swipe"),
     e(T::Appearance, "Theme", "Mode", "dark light system night theme"),
     e(T::Appearance, "Theme", "Light theme", "palette catppuccin latte nord gruvbox solarized rose pine dawn colours"),
     e(T::Appearance, "Theme", "Dark theme", "palette catppuccin mocha macchiato frappe nord dracula gruvbox solarized rose pine tokyo night colours"),
@@ -155,6 +159,13 @@ pub(super) const INDEX: &[Entry] = &[
     e(T::Appearance, "Interface", "Zoom", "scale bigger smaller text size interface"),
     e(T::Appearance, "Interface", "Sidebar width", "panel"),
     e(T::Appearance, "Window", "App icon", "dock taskbar logo colour color colourway"),
+    e(T::Appearance, "Typing cursor", "Cursor style", "caret shape line bar block underline terminal insertion point text"),
+    e(T::Appearance, "Typing cursor", "Cursor colour", "caret color accent custom insertion point"),
+    e(T::Appearance, "Typing cursor", "Custom colour", "caret cursor color hex picker"),
+    e(T::Appearance, "Typing cursor", "Cursor thickness", "caret size width thin thick bigger"),
+    e(T::Appearance, "Typing cursor", "Cursor height", "caret size tall short bigger smaller"),
+    e(T::Appearance, "Typing cursor", "Blinking", "caret cursor blink flash steady solid power battery"),
+    e(T::Appearance, "Typing cursor", "Blink every", "caret cursor blinking speed rate seconds fast slow"),
     e(T::Appearance, "Window", "Standard title bar", "frame decorations system"),
     e(T::Fonts, "Fonts", "Fonts for", "per area each one font"),
     e(T::Fonts, "Fonts", "Text", "font typeface"),
@@ -301,6 +312,8 @@ pub(super) fn row_to_mark(entry: &Entry, s: &Settings) -> Option<&'static str> {
         (SettingsTab::Fonts, "Text") if s.fonts.per_area => "Fonts for",
         (SettingsTab::Tasks, "Time from now") if s.due_start() != DueStart::FromNow => "Default due time",
         (SettingsTab::Tasks, "Set time") if s.due_start() != DueStart::SetTime => "Default due time",
+        (SettingsTab::Appearance, "Custom colour") if s.caret.tint() != Tint::Custom => "Cursor colour",
+        (SettingsTab::Appearance, "Cursor height") if !s.caret.shape().has_height() => "Cursor style",
         (SettingsTab::Updates, "Day") if s.update_frequency != "weekly" => "How often",
         (SettingsTab::Updates, "Time") if s.update_frequency == "launch" => "How often",
         (_, label) => label,
@@ -322,6 +335,9 @@ pub(super) fn reset(tab: SettingsTab, s: &mut Settings, d: &Settings) {
             s.toast_secs = d.toast_secs;
             s.reduce_motion = d.reduce_motion;
             s.spell_check = d.spell_check;
+            s.smooth_scrolling = d.smooth_scrolling;
+            s.wheel_speed = d.wheel_speed;
+            s.trackpad_speed = d.trackpad_speed;
         }
         SettingsTab::Appearance => {
             s.theme = d.theme;
@@ -334,6 +350,7 @@ pub(super) fn reset(tab: SettingsTab, s: &mut Settings, d: &Settings) {
             s.zoom = d.zoom;
             s.sidebar_width = d.sidebar_width;
             s.app_icon.clone_from(&d.app_icon);
+            s.caret.clone_from(&d.caret);
             s.standard_title_bar = d.standard_title_bar;
         }
         SettingsTab::Fonts => {
@@ -452,6 +469,7 @@ pub(super) fn has_restore(tab: SettingsTab) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::caret::Shape;
 
     #[test]
     fn every_page_is_in_the_sidebar_once() {
@@ -497,6 +515,16 @@ mod tests {
         assert_eq!(row_to_mark(&entry(SettingsTab::Notes, "Shared folder"), &s), Some("Shared folder"));
         assert_eq!(row_to_mark(&entry(SettingsTab::Fonts, "Headings"), &s), Some("Headings"));
         assert_eq!(row_to_mark(&entry(SettingsTab::Fonts, "Text"), &s), Some("Fonts for"));
+        for (label, shape, color, shown) in [
+            ("Cursor thickness", Shape::Block, Tint::Accent, "Cursor thickness"),
+            ("Cursor height", Shape::Underline, Tint::Accent, "Cursor style"),
+            ("Cursor height", Shape::Block, Tint::Accent, "Cursor height"),
+            ("Custom colour", Shape::Line, Tint::Text, "Cursor colour"),
+            ("Custom colour", Shape::Line, Tint::Custom, "Custom colour"),
+        ] {
+            (s.caret.shape, s.caret.color) = (shape.id().to_owned(), color.id().to_owned());
+            assert_eq!(row_to_mark(&entry(SettingsTab::Appearance, label), &s), Some(shown));
+        }
         let page = Entry { tab: SettingsTab::Notes, group: "", label: "Notes", words: "" };
         assert_eq!(row_to_mark(&page, &s), None);
     }
@@ -516,6 +544,7 @@ mod tests {
         let mut changed = d.clone();
         changed.clock_24h = true;
         changed.spell_check = false;
+        changed.wheel_speed = 200.0;
         changed.zoom = 1.5;
         changed.compact_task_rows = true;
         changed.due_at_min = 9 * 60;
@@ -524,6 +553,7 @@ mod tests {
         changed.pomodoro_work_min = 50;
         changed.notifications = false;
         changed.top_bar.search = false;
+        changed.caret.blink = false;
         changed.fonts.interface = "builtin".into();
         changed.fonts.files = vec!["/fonts/a.ttf".into()];
         changed.shortcuts.insert("settings".into(), vec![]);
@@ -534,7 +564,9 @@ mod tests {
             let moved = |f: fn(&Settings) -> bool| f(&s) != f(&changed);
             assert_eq!(moved(|s| s.clock_24h), tab == SettingsTab::General, "{tab:?}");
             assert_eq!(moved(|s| s.spell_check), tab == SettingsTab::General, "{tab:?}");
+            assert_eq!(moved(|s| s.wheel_speed == 200.0), tab == SettingsTab::General, "{tab:?}");
             assert_eq!(moved(|s| s.zoom == 1.5), tab == SettingsTab::Appearance, "{tab:?}");
+            assert_eq!(moved(|s| s.caret.blink), tab == SettingsTab::Appearance, "{tab:?}");
             assert_eq!(moved(|s| s.compact_task_rows), tab == SettingsTab::Tasks, "{tab:?}");
             assert_eq!(moved(|s| s.due_at_min == 540), tab == SettingsTab::Tasks, "{tab:?}");
             assert_eq!(moved(|s| s.calendar_weekends), tab == SettingsTab::Calendar, "{tab:?}");

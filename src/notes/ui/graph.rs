@@ -638,6 +638,7 @@ fn canvas(ui: &mut egui::Ui, st: &mut AppState, pal: &Palette, actions: &mut Vec
     let resp = ui.allocate_rect(rect, Sense::click_and_drag());
     let ctx = ui.ctx().clone();
     let open_rel = st.open_note.as_ref().map(|n| n.rel.clone());
+    let wheel = std::mem::take(&mut st.wheel);
     let view = &mut st.notes_ui.graph;
 
     // Let the layout settle a little more.
@@ -662,33 +663,18 @@ fn canvas(ui: &mut egui::Ui, st: &mut AppState, pal: &Palette, actions: &mut Vec
     }
     let origin = rect.center();
     if resp.hovered() {
-        let (pinch, lines, points, at) = ui.input(|i| {
-            let mut lines = 0.0;
-            let mut points = Vec2::ZERO;
-            for e in &i.events {
-                if let egui::Event::MouseWheel { unit, delta, modifiers, .. } = e {
-                    // With ⌘/Ctrl held egui reports the wheel as a zoom.
-                    if modifiers.command || modifiers.ctrl {
-                        continue;
-                    }
-                    match unit {
-                        egui::MouseWheelUnit::Point => points += *delta,
-                        _ => lines += delta.y,
-                    }
-                }
-            }
-            (i.zoom_delta(), lines, points, i.pointer.hover_pos())
-        });
+        // With ⌘/Ctrl held egui reports the wheel as a zoom.
+        let (pinch, at) = ui.input(|i| (i.zoom_delta(), i.pointer.hover_pos()));
         let at = at.unwrap_or(origin);
         if (pinch - 1.0).abs() > 1e-4 {
             zoom_at(view, origin, at, pinch);
         }
         // A mouse wheel zooms; a trackpad's two-finger scroll moves around.
-        if lines != 0.0 {
-            zoom_at(view, origin, at, WHEEL_ZOOM.powf(lines));
+        if wheel.notches != 0.0 {
+            zoom_at(view, origin, at, WHEEL_ZOOM.powf(wheel.notches));
         }
-        if points != Vec2::ZERO {
-            view.cam -= points / view.zoom;
+        if wheel.moved != Vec2::ZERO {
+            view.cam -= wheel.moved / view.zoom;
             view.fit = false;
             view.goal = None;
         }
