@@ -125,6 +125,20 @@ pub(crate) fn section_level(line: &str) -> u8 {
     section(line).map_or(0, |s| s.level)
 }
 
+/// Whether a line is a section's heading.
+pub(super) fn is_heading(line: &str) -> bool {
+    section(line).is_some()
+}
+
+/// Whether a line ends the paragraph above it: a heading, a list item, a
+/// blank line, or the first or last of an environment. Display math stays
+/// in its paragraph.
+pub(super) fn starts_block(line: &str) -> bool {
+    let t = line.trim();
+    let env = || ["\\begin{", "\\end{"].iter().find_map(|cmd| t.strip_prefix(cmd)?.split_once('}')).map(|(env, _)| env);
+    t.is_empty() || t.starts_with("\\item") || is_heading(line) || env().is_some_and(|env| !MATH.contains(&env))
+}
+
 /// Readable text of LaTeX source: commands and braces dropped.
 fn plain(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
@@ -170,13 +184,16 @@ const MATH: [&str; 11] = [
 /// Commands whose arguments name things (labels, references, packages,
 /// files, sizes, colours) or hold code (`\texttt`, which the Code tool
 /// writes) instead of prose. `begin` loses every argument that follows it,
-/// the definitions their name and body; the rest their first.
-const NAMING: [&str; 41] = [
+/// the rest as many as [`required_args`] says.
+const NAMING: [&str; 63] = [
     "begin", "end", "label", "ref", "eqref", "pageref", "autoref", "cref", "Cref", "nameref", "cite", "citep", "citet",
     "citeauthor", "citeyear", "nocite", "usepackage", "RequirePackage", "documentclass", "input", "include",
     "includegraphics", "bibliography", "bibliographystyle", "addbibresource", "url", "href", "newcommand",
     "renewcommand", "providecommand", "newenvironment", "renewenvironment", "def", "setlength", "addtolength",
-    "setcounter", "vspace", "hspace", "textcolor", "color", "texttt",
+    "setcounter", "vspace", "hspace", "textcolor", "color", "texttt", "addtocounter", "newcounter", "definecolor",
+    "colorbox", "pagecolor", "pagestyle", "thispagestyle", "pagenumbering", "bibitem", "index", "hypersetup",
+    "geometry", "graphicspath", "newtheorem", "theoremstyle", "fontsize", "rule", "cline", "multicolumn", "multirow",
+    "addcontentsline", "phantom",
 ];
 
 /// What a line of source leaves open for the next one, for [`prose`].
@@ -215,6 +232,31 @@ struct Args {
 /// the math, environments and arguments they leave open.
 pub(crate) fn prose(text: &str, bytes: Range<usize>) -> Vec<Range<usize>> {
     let mut out = Vec::new();
+    read(text, bytes, false, |part, _| out.push(part));
+    out
+}
+
+/// How a piece of [`shown`] reads.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum As {
+    /// As LaTeX: a `~` is a space.
+    Text,
+    /// Exactly as written.
+    Literal,
+    /// So too, and in a verbatim environment.
+    Code,
+}
+
+/// Gives `emit` what [`prose`] finds and what it leaves out though a reader
+/// sees it: code (`\texttt`, `\verb` and verbatim environments), addresses
+/// (`\url`), escaped symbols (the `%` of `\%`), and the spaces that `~`
+/// and `\ ` make.
+pub(super) fn shown(text: &str, bytes: Range<usize>, emit: impl FnMut(Range<usize>, As)) {
+    read(text, bytes, true, emit);
+}
+
+/// [`prose`], or with `all` [`shown`].
+fn read(text: &str, bytes: Range<usize>, all: bool, mut emit: impl FnMut(Range<usize>, As)) {
     let mut open = None;
     let mut end = 0;
     for line in text.split_inclusive('\n') {
@@ -229,9 +271,13 @@ pub(crate) fn prose(text: &str, bytes: Range<usize>) -> Vec<Range<usize>> {
             open = None;
             continue;
         }
-        open = prose_line(line, start, open, end > bytes.start, &mut out);
+        let keep = end > bytes.start;
+        open = read_line(line, open, all, |part, how| {
+            if keep && part.start < part.end {
+                emit(start + part.start..start + part.end, how);
+            }
+        });
     }
-    out
 }
 
 /// Where unescaped `mark` (a math delimiter) first appears in `line[from..to]`.
@@ -252,6 +298,23 @@ fn skipped_env(line: &str, at: usize, end: usize) -> Option<(&'static str, bool)
 fn skip_env(line: &str, at: usize, end: usize) -> Option<Result<usize, Open>> {
     let (env, verbatim) = skipped_env(line, at, end)?;
     Some(find_end(line, at, if verbatim { line.len() } else { end }, env, verbatim).map_err(|ended| Open::Env { env, verbatim, ended }))
+}
+
+/// The text of a verbatim environment on the line that opens it with the
+/// `{name}` at byte `at`, from after its options up to `to`.
+fn literal_start(line: &str, at: usize, env: &str, to: usize) -> usize {
+    let mut from = at + env.len() + 2;
+    let pairs: &[(u8, u8)] = match env {
+        "verbatim" => &[],
+        "minted" => &[(b'[', b']'), (b'{', b'}')],
+        _ => &[(b'[', b']')],
+    };
+    for &pair in pairs {
+        if from < to && line.as_bytes()[from] == pair.0 {
+            from = close_group(line, from, to, pair, 0).unwrap_or(to);
+        }
+    }
+    from
 }
 
 /// Just past `{env}` when it starts at byte `at` of `line[..to]`.
@@ -331,8 +394,10 @@ fn skip_args(line: &str, mut i: usize, end: usize, mut args: Args) -> Result<usi
 /// argument after it (a table's columns, a theorem's title).
 const BEGIN: Args = Args { every: true, required: 1 };
 
-/// The [`NAMING`] commands that define commands and environments.
-const DEFINES: [&str; 6] = ["newcommand", "renewcommand", "providecommand", "newenvironment", "renewenvironment", "def"];
+/// The [`NAMING`] commands that define commands and environments, or set a
+/// length, whose first argument may be a bare command.
+const DEFINES: [&str; 8] =
+    ["newcommand", "renewcommand", "providecommand", "newenvironment", "renewenvironment", "def", "setlength", "addtolength"];
 
 /// Skip what may come between a definition command and its bracketed
 /// arguments, from byte `i` of `line[..end]`: the star of `\newcommand*`,
@@ -358,15 +423,39 @@ fn defined_name(line: &str, mut i: usize, end: usize, def: bool, required: &mut 
     i
 }
 
-/// How many required arguments [`NAMING`] command `name` takes: a
-/// definition's name and body (and an environment's end code), else the
-/// first one.
+/// How many required arguments [`NAMING`] command `name` takes that are no
+/// prose: a definition's name and body (and an environment's end code), a
+/// length's name and size, else the first one.
 fn required_args(name: &str) -> u8 {
     match name {
-        "newcommand" | "renewcommand" | "providecommand" | "def" => 2,
-        "newenvironment" | "renewenvironment" => 3,
+        "newcommand" | "renewcommand" | "providecommand" | "def" | "setlength" | "addtolength" | "setcounter"
+        | "addtocounter" | "newtheorem" | "fontsize" | "rule" | "multicolumn" | "multirow" => 2,
+        "newenvironment" | "renewenvironment" | "definecolor" | "addcontentsline" => 3,
         _ => 1,
     }
+}
+
+/// How long the `\end{env}` of a verbatim environment is.
+fn closer_len(env: &str) -> usize {
+    "\\end{}".len() + env.len()
+}
+
+/// The literal text on the line that opens an environment named at byte
+/// `at`, `skipped` as [`skip_env`] says. Empty for math.
+fn literal_in(line: &str, at: usize, skipped: &Result<usize, Open>) -> Range<usize> {
+    let Some((env, true)) = skipped_env(line, at, line.len()) else { return at..at };
+    let to = skipped.as_ref().map_or(line.len(), |after| after - closer_len(env));
+    literal_start(line, at, env, to)..to
+}
+
+/// What `\verb`, whose name ends at byte `at`, shows, when its literal
+/// text ends at `end`: that text without its delimiters.
+fn verb_text(line: &str, at: usize, end: usize) -> Range<usize> {
+    let at = at + usize::from(line.as_bytes().get(at) == Some(&b'*'));
+    let mark = line[at..end].chars().next();
+    let from = at + mark.map_or(0, char::len_utf8);
+    let closed = mark.is_some_and(|d| line[from..end].ends_with(d));
+    from..end - if closed { from - at } else { 0 }
 }
 
 /// Just past the literal text of a `\verb` (or `\verb*`) whose name ends
@@ -383,16 +472,11 @@ fn comment_from(line: &str, from: usize) -> usize {
     line[from..].match_indices('%').map(|(n, _)| from + n).find(|&n| !escaped(line, n)).unwrap_or(line.len())
 }
 
-/// The prose of one line (that starts at byte `offset` of the text), added
-/// to `out` when `keep`. `open`: what an earlier line left open. Returns
-/// what this line leaves open.
-fn prose_line(line: &str, offset: usize, open: Option<Open>, keep: bool, out: &mut Vec<Range<usize>>) -> Option<Open> {
+/// Gives `push` the prose of one line, or with `all` everything [`shown`]
+/// finds in it (some ranges are empty). `open`: what an earlier line left
+/// open. Returns what this line leaves open.
+fn read_line(line: &str, open: Option<Open>, all: bool, mut push: impl FnMut(Range<usize>, As)) -> Option<Open> {
     let b = line.as_bytes();
-    let mut push = |from: usize, to: usize| {
-        if keep && from < to {
-            out.push(offset + from..offset + to);
-        }
-    };
     let code = comment_from(line, 0);
     let mut i = match open {
         None => 0,
@@ -411,6 +495,9 @@ fn prose_line(line: &str, offset: usize, open: Option<Open>, keep: bool, out: &m
                 Some(after) => Ok(after),
                 None => find_end(line, from, to, env, verbatim),
             };
+            if all && verbatim {
+                push(0..found.map_or(line.len(), |after| after - closer_len(env)), As::Code);
+            }
             match found {
                 Ok(after) => after,
                 Err(ended) => return Some(Open::Env { env, verbatim, ended }),
@@ -432,7 +519,11 @@ fn prose_line(line: &str, offset: usize, open: Option<Open>, keep: bool, out: &m
             if at >= code {
                 return open;
             }
-            match skip_env(line, at, code).unwrap_or_else(|| skip_args(line, at, code, BEGIN)) {
+            let skipped = skip_env(line, at, code);
+            if let Some((skipped, true)) = skipped.as_ref().zip(Some(all)) {
+                push(literal_in(line, at, skipped), As::Code);
+            }
+            match skipped.unwrap_or_else(|| skip_args(line, at, code, BEGIN)) {
                 Ok(after) => after,
                 Err(open) => return Some(open),
             }
@@ -444,7 +535,7 @@ fn prose_line(line: &str, offset: usize, open: Option<Open>, keep: bool, out: &m
     while i < end {
         match b[i] {
             b'\\' => {
-                push(plain, i);
+                push(plain..i, As::Text);
                 let letters = b[i + 1..end].iter().take_while(|c| c.is_ascii_alphabetic()).count();
                 if letters == 0 {
                     let closing = match b.get(i + 1) {
@@ -458,15 +549,30 @@ fn prose_line(line: &str, offset: usize, open: Option<Open>, keep: bool, out: &m
                             Some(n) => i + 2 + n + 2,
                             None => return Some(Open::Math(close)),
                         },
-                        // A control symbol such as \% or \\.
-                        None => (i + 1 + line[i + 1..end].chars().next().map_or(0, char::len_utf8)).min(end),
+                        // A line break, with the space it leaves (`\\*[2pt]`).
+                        None if line[i + 1..end].starts_with('\\') => {
+                            let at = i + 2 + usize::from(line[i + 2..end].starts_with('*'));
+                            if line[at..end].starts_with('[') { close_group(line, at, end, (b'[', b']'), 0).unwrap_or(at) } else { at }
+                        }
+                        // Another control symbol, such as \%.
+                        None => {
+                            let after = (i + 1 + line[i + 1..end].chars().next().map_or(0, char::len_utf8)).min(end);
+                            if all && matches!(b.get(i + 1), Some(b'&' | b'%' | b'$' | b'#' | b'_' | b'{' | b'}' | b' ')) {
+                                push(i + 1..after, As::Literal);
+                            }
+                            after
+                        }
                     };
                 } else {
                     let name = &line[i + 1..i + 1 + letters];
                     i += 1 + letters;
                     if name == "verb" {
                         // Literal text, where `%` starts no comment either.
+                        let from = i;
                         i = verb_end(line, i);
+                        if all {
+                            push(verb_text(line, from, i), As::Literal);
+                        }
                         if i > end {
                             end = comment_from(line, i);
                         }
@@ -475,12 +581,27 @@ fn prose_line(line: &str, offset: usize, open: Option<Open>, keep: bool, out: &m
                     }
                     // TeX ignores spaces after a command's name.
                     let arg = i + b[i..end].iter().take_while(|c| matches!(c, b' ' | b'\t')).count();
+                    // An address is as literal, but for its braces.
+                    if all && name == "url" && line[arg..end].starts_with('{') {
+                        if let Ok(after) = close_group(line, arg, line.len(), (b'{', b'}'), 0) {
+                            push(arg + 1..after - 1, As::Literal);
+                            i = after;
+                            if i > end {
+                                end = comment_from(line, i);
+                            }
+                            plain = i;
+                            continue;
+                        }
+                    }
                     // The environment's name may be on the next line.
                     if name == "begin" && b[arg..end].iter().all(u8::is_ascii_whitespace) {
                         return Some(Open::Begin);
                     }
                     // Math and verbatim environments hold no prose, up to their end.
                     if let Some(skipped) = (name == "begin").then(|| skip_env(line, arg, end)).flatten() {
+                        if all {
+                            push(literal_in(line, arg, &skipped), As::Code);
+                        }
                         match skipped {
                             Ok(after) => i = after,
                             Err(open) => return Some(open),
@@ -489,22 +610,29 @@ fn prose_line(line: &str, offset: usize, open: Option<Open>, keep: bool, out: &m
                         if i > end {
                             end = comment_from(line, i);
                         }
-                    } else if NAMING.contains(&name) {
+                    } else if NAMING.contains(&name) && !(all && name == "texttt") {
                         let every = name == "begin";
                         let mut required = required_args(name);
                         if DEFINES.contains(&name) {
                             i = defined_name(line, i, end, name == "def", &mut required);
+                        } else if line[i..end].starts_with('*') {
+                            i += 1;
                         }
                         match skip_args(line, i, end, Args { every, required }) {
                             Ok(after) => i = after,
                             Err(open) => return Some(open),
+                        }
+                    } else if all && line[i..end].starts_with('[') {
+                        // A short title for the contents (`\section[Short]{…}`).
+                        if let Some(after) = close_group(line, i, end, (b'[', b']'), 0).ok().filter(|&n| line[n..end].starts_with('{')) {
+                            i = after;
                         }
                     }
                 }
                 plain = i;
             }
             b'$' if !escaped(line, i) => {
-                push(plain, i);
+                push(plain..i, As::Text);
                 let mark = if line[i..end].starts_with("$$") { "$$" } else { "$" };
                 match find_mark(line, i + mark.len(), end, mark) {
                     Some(close) => i = close + mark.len(),
@@ -513,14 +641,17 @@ fn prose_line(line: &str, offset: usize, open: Option<Open>, keep: bool, out: &m
                 plain = i;
             }
             b'{' | b'}' | b'&' | b'~' => {
-                push(plain, i);
+                push(plain..i, As::Text);
+                if all && b[i] == b'~' {
+                    push(i..i + 1, As::Text);
+                }
                 i += 1;
                 plain = i;
             }
             _ => i += line[i..].chars().next().map_or(1, char::len_utf8),
         }
     }
-    push(plain, end);
+    push(plain..end, As::Text);
     None
 }
 
@@ -1165,6 +1296,39 @@ mod tests {
         assert_eq!(words("\\begin{equation}\n\\endgroup wrd\n\\end\n{align} wrd\n\\end{equation} ok"), ["ok"]);
         // Verbatim ends only at its closer written exactly.
         assert_eq!(words("\\begin{verbatim}\n\\end {verbatim} wrd\n\\end{verbatim} ok"), ["ok"]);
+    }
+
+    #[test]
+    fn prose_leaves_out_sizes_and_layout() {
+        let words = |text: &str| prose_of(text).concat().split_whitespace().map(str::to_owned).collect::<Vec<_>>();
+        assert_eq!(words("one \\\\[2pt] two \\\\*[1em] three \\\\[ four"), ["one", "two", "three", "[", "four"]);
+        assert_eq!(words("a \\hspace*{1cm} b \\pagestyle{empty} c \\setlength\\parindent{0pt} d \\setcounter{page}{1}"), ["a", "b", "c", "d"]);
+        assert_eq!(words("\\multicolumn{2}{c}{ok} & \\bibitem[Knu]{knuth} ok"), ["ok", "ok"]);
+    }
+
+    #[test]
+    fn a_reader_sees_code_and_escaped_symbols() {
+        let shown_in = |text: &str| {
+            let mut out = Vec::new();
+            shown(text, 0..text.len(), |part, _| out.push(&text[part]));
+            out.concat()
+        };
+        assert_eq!(shown_in("Run \\texttt{git \\_x} \\& \\verb|50% {a}| or \\verb*+b+ % no"), "Run git _x & 50% {a} or b ");
+        assert_eq!(shown_in("a~b\\ c 5\\% \\verb|open"), "a~b c 5% open");
+        assert_eq!(shown_in("x\\begin{verbatim}a % b\n  \\c{d}\n\n\\end{verbatim}y"), "xa % b\n  \\c{d}\n\ny");
+        assert_eq!(shown_in("\\begin{lstlisting}[language=C]\nint;\n\\end{lstlisting}"), "\nint;\n");
+        assert_eq!(shown_in("\\begin{minted}[x]{rust}fn\\end{minted}"), "fn");
+        assert_eq!(shown_in("\\begin\n{verbatim}x\\end{verbatim}"), "x");
+        assert_eq!(shown_in("\\begin{align}\nx\n\\end{align}$y$"), "");
+        assert_eq!(shown_in("\\section[Short]{Long} \\foo [kept]"), "Long  [kept]");
+        assert_eq!(shown_in("\\url{https://a.b/~c%d&e} \\href{https://a.b}{here} \\url {x} % no"), "https://a.b/~c%d&e here x ");
+        // No text, however broken, breaks it.
+        let odd = "\\verb \\verb*|\\begin{minted}[{\u{e9}\\end{minted}\\\\[\\\n\\begin{verbatim}\u{e9}\\end{verbatim}~\\~\\";
+        for (from, _) in odd.char_indices() {
+            for (to, _) in odd[from..].char_indices() {
+                shown(&odd[from..from + to], 0..to, |part, _| assert!(odd[from..].get(part).is_some()));
+            }
+        }
     }
 
     #[test]

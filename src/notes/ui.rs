@@ -69,6 +69,7 @@ mod history;
 pub(crate) mod starred;
 pub(crate) mod trash;
 
+mod footer;
 mod graph;
 mod home;
 pub(crate) use graph::GraphView;
@@ -1835,11 +1836,7 @@ fn note_page(ui: &mut egui::Ui, st: &mut AppState) {
         linking::refresh_linked_from(st);
     }
     let links_in_panel = wide && linking::panel_has_links(st);
-    let status_rect = egui::Panel::bottom("note_footer")
-        .resizable(false)
-        .frame(egui::Frame::NONE.inner_margin(Margin { left: 0, right: 0, top: 4, bottom: 0 }))
-        .show(ui, |ui| footer(ui, st, &pal, !links_in_panel, &mut actions))
-        .inner;
+    let status_room = footer::reserve(ui, "note_footer", st, &pal, !links_in_panel, &mut actions);
 
     egui::Panel::top("note_bar")
         .resizable(false)
@@ -1883,7 +1880,9 @@ fn note_page(ui: &mut egui::Ui, st: &mut AppState) {
 
     if let Some(note) = st.open_note.as_mut() {
         let links = editor::Links { index: &st.notes_ui.links, notes: &st.notes };
-        let out = editor::show(ui, note, &mut st.editor, &st.notes.root, &st.settings, &st.keymap, st.key_scopes, st.palette.open, Some(links));
+        let out = footer::keep_focus(ui, st.editor.counter.places, |ui| {
+            editor::show(ui, note, &mut st.editor, &st.notes.root, &st.settings, &st.keymap, st.key_scopes, st.palette.open, Some(links))
+        });
         if let Some(dest) = out.create_note {
             actions.push(Action::CreateLinked(dest));
         }
@@ -1913,13 +1912,7 @@ fn note_page(ui: &mut egui::Ui, st: &mut AppState) {
             image_request(ui.ctx(), st, request);
         }
     }
-    // The status line is painted after the editor so it reflects this
-    // frame's text / cursor (no extra repaint needed).
-    if let (Some(rect), Some(note)) = (status_rect, st.open_note.as_ref()) {
-        let status = editor::status_line(note, &mut st.editor);
-        let font = egui::TextStyle::Small.resolve(ui.style());
-        paint_truncated(&ui.painter_at(rect), egui::pos2(rect.left(), rect.center().y), status, font, pal.muted, rect.width());
-    }
+    footer::show(ui, st, status_room, &pal);
     apply_all(ui, st, actions);
 }
 
@@ -2229,29 +2222,6 @@ fn outline_panel(ui: &mut egui::Ui, st: &AppState, pal: &Palette, actions: &mut 
             actions.push(Action::JumpTo(*idx));
         }
     }
-}
-
-/// Footer: the editor's word count (painted by `note_page` once the editor
-/// has run) and, when the side panel doesn't list them, the notes that link
-/// here. Save state lives in the top bar with the rest of the app's.
-fn footer(ui: &mut egui::Ui, st: &AppState, pal: &Palette, links: bool, actions: &mut Vec<Action>) -> Option<Rect> {
-    st.open_note.as_ref()?;
-    let row = ui.available_rect_before_wrap();
-    let row = Rect::from_min_size(row.min, egui::vec2(row.width(), 18.0));
-    ui.allocate_rect(row, Sense::hover());
-    let mut status = row;
-    if links && st.settings.editor_show_backlinks {
-        let used = ui
-            .scope_builder(UiBuilder::new().max_rect(row).layout(Layout::right_to_left(Align::Center)), |ui| {
-                linking::footer_button(ui, st, pal, actions);
-            })
-            .response
-            .rect;
-        if used.width() > 1.0 {
-            status.max.x = (used.left() - 12.0).max(status.left());
-        }
-    }
-    st.settings.editor_show_word_count.then_some(status)
 }
 
 // ---------------------------------------------------------------------------

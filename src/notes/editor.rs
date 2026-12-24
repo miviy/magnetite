@@ -3,6 +3,7 @@
 //! and what Enter, Tab, pasting and clicking do. Markdown is written either
 //! formatted (the note edited as it reads, see [`formatted`]) or as its
 //! source in one text field, like every other format.
+mod counter;
 mod find;
 mod formatted;
 mod line_endings;
@@ -10,7 +11,6 @@ mod suggest;
 mod toolbar;
 
 use std::{
-    fmt::Write,
     ops::Range,
     path::{Path, PathBuf},
     sync::Arc,
@@ -40,6 +40,7 @@ use crate::caret;
 use crate::customize::Tool;
 use crate::model::{ImageDisplay, Settings};
 use crate::shortcuts::{Action as Shortcut, Active, Chord, Keymap, Scope};
+pub(super) use counter::update as update_counter;
 use find::FindBar;
 pub(crate) use suggest::Links;
 use toolbar::{Action, HistoryAction, HistoryButtons};
@@ -62,7 +63,7 @@ pub struct EditorState {
     /// Notes and headings to link to, while typing after `[[`.
     links: suggest::LinkPopup,
     layout: Option<LayoutCache>,
-    stats: WordCount,
+    pub(super) counter: counter::Counter,
     paragraph: Option<ParagraphAtCaret>,
     composing: bool,
     deferred_input: Vec<egui::Event>,
@@ -453,7 +454,7 @@ pub(crate) fn settled(ed: &EditorState) -> bool {
 /// goes in first. A click on something that takes no typing (a sidebar row,
 /// a button) leaves the text focused until it has; another text box still
 /// takes the focus when clicked, and the queue goes with it.
-fn keep_focus<R>(ctx: &egui::Context, hold: bool, show: impl FnOnce() -> R) -> R {
+pub(super) fn keep_focus<R>(ctx: &egui::Context, hold: bool, show: impl FnOnce() -> R) -> R {
     if !hold {
         return show();
     }
@@ -487,25 +488,6 @@ pub(super) fn toggle_mode(ed: &mut EditorState) {
     ed.find.open = false;
     ed.focused = false;
     ed.focus_body = !ed.reading;
-}
-
-#[derive(Default)]
-struct WordCount {
-    saved_hash: u64,
-    last_edit: Option<Instant>,
-    label: String,
-}
-
-pub(super) fn status_line<'a>(note: &OpenNote, ed: &'a mut EditorState) -> &'a str {
-    let stats = &mut ed.stats;
-    if stats.label.is_empty() || stats.saved_hash != note.saved_hash || stats.last_edit != note.last_edit {
-        let words = note.text.split_whitespace().count();
-        stats.label.clear();
-        let _ = write!(stats.label, "{words} word{}", if words == 1 { "" } else { "s" });
-        stats.saved_hash = note.saved_hash;
-        stats.last_edit = note.last_edit;
-    }
-    &stats.label
 }
 
 #[derive(Default)]

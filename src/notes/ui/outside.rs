@@ -357,16 +357,7 @@ pub(super) fn page(ui: &mut egui::Ui, st: &mut AppState) {
     let mut actions: Vec<Action> = Vec::new();
     let wide = ui.available_width() > OUTLINE_MIN_WIDTH;
 
-    let status_rect = egui::Panel::bottom("outside_footer")
-        .resizable(false)
-        .frame(egui::Frame::NONE.inner_margin(Margin { left: 0, right: 0, top: 4, bottom: 0 }))
-        .show(ui, |ui| {
-            let row = ui.available_rect_before_wrap();
-            let row = Rect::from_min_size(row.min, egui::vec2(row.width(), 18.0));
-            ui.allocate_rect(row, Sense::hover());
-            st.settings.editor_show_word_count.then_some(row)
-        })
-        .inner;
+    let status_room = footer::reserve(ui, "outside_footer", st, &pal, false, &mut actions);
     egui::Panel::top("outside_bar")
         .resizable(false)
         .frame(egui::Frame::NONE.inner_margin(Margin { left: 0, right: 0, top: 0, bottom: 4 }))
@@ -400,7 +391,9 @@ pub(super) fn page(ui: &mut egui::Ui, st: &mut AppState) {
 
     if let Some(doc) = st.outside.as_mut() {
         let OutsideDoc { note, dir, .. } = &mut **doc;
-        let out = editor::show(ui, note, &mut st.editor, dir, &st.settings, &st.keymap, st.key_scopes, st.palette.open, None);
+        let out = footer::keep_focus(ui, st.editor.counter.places, |ui| {
+            editor::show(ui, note, &mut st.editor, dir, &st.settings, &st.keymap, st.key_scopes, st.palette.open, None)
+        });
         if out.changed {
             if doc.locked.is_some() && doc.take_back() {
                 st.editor.on_note_reloaded();
@@ -423,11 +416,7 @@ pub(super) fn page(ui: &mut egui::Ui, st: &mut AppState) {
             image_request(st, request);
         }
     }
-    if let (Some(rect), Some(doc)) = (status_rect, st.outside.as_ref()) {
-        let status = editor::status_line(&doc.note, &mut st.editor);
-        let font = egui::TextStyle::Small.resolve(ui.style());
-        paint_truncated(&ui.painter_at(rect), egui::pos2(rect.left(), rect.center().y), status, font, pal.muted, rect.width());
-    }
+    footer::show(ui, st, status_room, &pal);
     apply_all(ui, st, actions);
 }
 

@@ -414,6 +414,32 @@ pub(super) fn visible_inline(line: &str) -> String {
     plain
 }
 
+/// Gives `emit` the text a reader sees in bytes `within` of one field's
+/// inline Markdown, as formatted editing shows it, piece by piece: no
+/// markup, and no image descriptions.
+pub(super) fn visible_parts(s: &str, within: Range<usize>, mut emit: impl FnMut(&str)) {
+    // Most text has nothing for the tokenizer to find.
+    let marks = |b: u8| matches!(b, b'\\' | b'`' | b'[' | b'<' | b'*' | b'_' | b'~' | b'=');
+    if !s.bytes().any(marks) {
+        emit(s.get(within).unwrap_or_default());
+        return;
+    }
+    inline(s, |span| {
+        if matches!(span.ink, Ink::Marker | Ink::Image(_)) {
+            return;
+        }
+        let at = span.text.as_ptr() as usize - s.as_ptr() as usize;
+        let from = within.start.max(at) - at;
+        let to = within.end.saturating_sub(at).min(span.text.len());
+        match span.text.get(from..to) {
+            // A label keeps its backslash escapes in the source.
+            Some(part) if matches!(span.ink, Ink::Link(_)) => emit(&reading::unescape(part)),
+            Some(part) => emit(part),
+            None => {}
+        }
+    });
+}
+
 fn inline<'a>(s: &'a str, mut emit: impl FnMut(Span<'a>)) {
     const MARKERS: [&str; 8] = ["***", "___", "**", "__", "*", "_", "~~", "=="];
     let mut tokens = Vec::new();

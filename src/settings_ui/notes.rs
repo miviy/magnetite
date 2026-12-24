@@ -5,14 +5,14 @@ use eframe::egui::{self, Ui};
 
 use super::controls::{
     apply_edit, button, card, choice, group, group_title, number, order_list, row, row_warning, section_off, menu, slider,
-    switch_row, text_field, ListEdit,
+    switch_row, text_field, wide_row, ListEdit,
 };
-use crate::customize::{self, LayoutItem, Tool};
+use crate::customize::{self, LayoutItem, SidebarLayout, Tool};
 use crate::model::{
     clean_notebook_name, ImageDisplay, ImageStorage, Settings, DEFAULT_DAILY_NOTEBOOK, IMAGE_MAX_HEIGHT, IMAGE_WIDTH_PCT, NOTES_RESCAN_QUICK,
-    NOTES_RESCAN_SECS, NOTE_FONT_SIZE, NOTE_WIDTH,
+    NOTES_RESCAN_SECS, NOTE_FONT_SIZE, NOTE_WIDTH, READING_WPM,
 };
-use crate::notes::format::Kind;
+use crate::notes::{count::Count, format::Kind};
 
 pub(super) fn page(ui: &mut Ui, s: &mut Settings, d: &Settings) {
     if !s.notes_section {
@@ -40,10 +40,10 @@ pub(super) fn page(ui: &mut Ui, s: &mut Settings, d: &Settings) {
         switch_row(ui, "Formatting toolbar", Some("Undo, Redo and the formatting tools above the note."), &mut s.editor_show_toolbar, d.editor_show_toolbar);
         let help = "The note's headings beside it, for jumping around. Shown when the window is wide enough.";
         switch_row(ui, "Heading outline", Some(help), &mut s.editor_show_outline, d.editor_show_outline);
-        switch_row(ui, "Word count", Some("Words and characters under the note."), &mut s.editor_show_word_count, d.editor_show_word_count);
         let help = "The notes that link to the open note, and its links that lead nowhere.";
         switch_row(ui, "Linked notes", Some(help), &mut s.editor_show_backlinks, d.editor_show_backlinks);
     });
+    word_count(ui, s, d);
     group(ui, "Documents", |ui| {
         let help = "The format of new notes, notes made from links and, in Markdown or plain text, daily notes \
                     and templates. Any other kind is a click away in the + menu.";
@@ -109,6 +109,33 @@ pub(super) fn page(ui: &mut Ui, s: &mut Settings, d: &Settings) {
         });
     });
     toolbar_tools(ui, s, d);
+}
+
+/// The counter under a note, and what it counts.
+fn word_count(ui: &mut Ui, s: &mut Settings, d: &Settings) {
+    group(ui, "Word count", |ui| {
+        let help = "Counts under the note as you write. Click them there to see every count.";
+        switch_row(ui, "Word count", Some(help), &mut s.editor_show_word_count, d.editor_show_word_count);
+        let help = "What it shows, in this order. Every line with text is a paragraph; Lines counts the blank ones too.";
+        let (reset, ()) = wide_row(ui, "Counts shown", Some(help), s.note_counts != d.note_counts, |ui| {
+            let mut rows = s.note_counts.items::<Count>();
+            let len = rows.len();
+            let paint = |ui: &Ui, at: egui::Pos2, c: Count, color: egui::Color32| crate::icons::paint(ui.painter(), at, c.icon(), color);
+            if let Some(edit) = order_list(ui, "counts", &rows, len, |c: Count| c.label(), paint) {
+                apply_edit(&mut rows, edit);
+                s.note_counts = SidebarLayout::from_items(&rows);
+            }
+        });
+        if reset {
+            s.note_counts.clone_from(&d.note_counts);
+        }
+        let help = "While you write, show how much of the note the selected text is, such as 12 of 340 words.";
+        switch_row(ui, "Count selected text", Some(help), &mut s.count_selection, d.count_selection);
+        let help = "Count Markdown symbols, link addresses and LaTeX commands as text too. Off, only what a reader sees counts.";
+        switch_row(ui, "Count formatting symbols", Some(help), &mut s.count_markup, d.count_markup);
+        let help = "For the reading time. Most people read 200 to 300 words a minute.";
+        row(ui, "Reading speed", Some(help), &mut s.reading_wpm, d.reading_wpm, |ui, v| number(ui, v, READING_WPM, " words/min", 1.0));
+    });
 }
 
 /// Where images dropped on a note are kept, and how notes show them.
