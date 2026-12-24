@@ -835,16 +835,32 @@ impl AppState {
 
     /// Change the open note's own choice if it has one, else the app's.
     pub fn toggle_note_look(&mut self, own: impl Fn(&mut NoteOwn) -> &mut Option<bool>, app: impl Fn(&mut Settings) -> &mut bool) {
+        self.change_note_look(own, app, |on| *on = !*on);
+    }
+
+    /// Zoom the open note: its own zoom if it has one, else that of all notes.
+    pub fn set_note_zoom(&mut self, zoom: f32) {
+        let zoom = crate::notes::page::whole_percent(zoom);
+        if zoom != self.note_look().zoom {
+            self.change_note_look(|o| &mut o.zoom, |s| &mut s.note_zoom, |z| *z = zoom);
+        }
+    }
+
+    fn change_note_look<T>(
+        &mut self,
+        own: impl Fn(&mut NoteOwn) -> &mut Option<T>,
+        app: impl Fn(&mut Settings) -> &mut T,
+        change: impl FnOnce(&mut T),
+    ) {
         if let Some(rel) = self.open_note.as_ref().map(|n| n.rel.as_str()) {
             let mut shown = self.notes.marks.own(rel);
-            if let Some(on) = own(&mut shown) {
-                *on = !*on;
+            if let Some(value) = own(&mut shown) {
+                change(value);
                 self.notes.set_own(rel, shown);
                 return;
             }
         }
-        let on = app(&mut self.settings);
-        *on = !*on;
+        change(app(&mut self.settings));
         self.settings_dirty = true;
     }
 

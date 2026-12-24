@@ -352,12 +352,13 @@ fn recent_row(ui: &mut egui::Ui, r: &Recent, pal: &Palette) -> egui::Response {
 pub(super) fn page(ui: &mut egui::Ui, st: &mut AppState) {
     let Some(doc) = st.outside.as_ref() else { return };
     editor::sync(&mut st.editor, &doc.note, &st.settings);
+    super::zoom::follow_pointer(ui, st);
     let format = st.editor.format();
     let pal = theme::palette(ui, &st.settings);
     let mut actions: Vec<Action> = Vec::new();
     let wide = ui.available_width() > OUTLINE_MIN_WIDTH;
 
-    let status_room = footer::reserve(ui, "outside_footer", st, &pal, false, &mut actions);
+    let strip = footer::reserve(ui, "outside_footer", st, &pal, false, &mut actions);
     egui::Panel::top("outside_bar")
         .resizable(false)
         .frame(egui::Frame::NONE.inner_margin(Margin { left: 0, right: 0, top: 0, bottom: 4 }))
@@ -391,7 +392,7 @@ pub(super) fn page(ui: &mut egui::Ui, st: &mut AppState) {
 
     if let Some(doc) = st.outside.as_mut() {
         let OutsideDoc { note, dir, .. } = &mut **doc;
-        let out = footer::keep_focus(ui, st.editor.counter.places, |ui| {
+        let out = footer::keep_focus(ui, &strip, st.editor.counter.places, |ui| {
             editor::show(ui, note, &mut st.editor, dir, &st.settings, &st.keymap, st.key_scopes, st.palette.open, None)
         });
         if out.changed {
@@ -416,7 +417,7 @@ pub(super) fn page(ui: &mut egui::Ui, st: &mut AppState) {
             image_request(st, request);
         }
     }
-    footer::show(ui, st, status_room, &pal);
+    footer::show(ui, st, &strip, &pal);
     apply_all(ui, st, actions);
 }
 

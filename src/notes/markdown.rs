@@ -249,7 +249,10 @@ pub(crate) fn outline(text: &str) -> Vec<(u8, String, usize)> {
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct Style {
+    /// Of body text, as drawn: the zoom is in it.
     pub(crate) size: f32,
+    /// The zoom, for the lengths that don't come from the text size.
+    pub(crate) zoom: f32,
     pub(crate) text: Color32,
     pub(crate) weak: Color32,
     pub(crate) accent: Color32,
@@ -274,6 +277,7 @@ impl Style {
         let dark = v.dark_mode;
         Self {
             size: size.clamp(9.0, 48.0),
+            zoom: 1.0,
             text: v.text_color(),
             weak: v.weak_text_color(),
             accent: v.hyperlink_color,
@@ -291,6 +295,11 @@ impl Style {
                 Color32::from_rgb(255, 202, 127)
             },
         }
+    }
+
+    /// The same, `zoom` times as large.
+    pub(crate) fn zoomed(self, zoom: f32) -> Self {
+        Self { size: self.size * zoom, zoom, ..self }
     }
 }
 
@@ -649,13 +658,16 @@ fn inline<'a>(s: &'a str, mut emit: impl FnMut(Span<'a>)) {
     }
 }
 
+/// The largest heading, in sizes of the note's text.
+pub(crate) const LARGEST: f32 = 1.9;
+
 impl Style {
     fn format(&self, kind: Block, span: Span<'_>) -> TextFormat {
         let heading = if let Block::Heading(n) = kind { n } else { 0 };
         let checked = matches!(kind, Block::Item(List::Task, true));
         let size = self.size
             * match heading {
-                1 => 1.9,
+                1 => LARGEST,
                 2 => 1.55,
                 3 => 1.3,
                 4..=6 => 1.1,
@@ -1139,6 +1151,7 @@ mod tests {
     fn text_style() -> Style {
         Style {
             size: 16.0,
+            zoom: 1.0,
             text: Color32::BLACK,
             weak: Color32::GRAY,
             accent: Color32::BLUE,

@@ -7,6 +7,8 @@
 use chrono::{Datelike, Duration, Local, NaiveDate, NaiveDateTime, NaiveTime};
 use serde::{Deserialize, Serialize};
 
+use crate::notes::page;
+
 pub type Id = u64;
 
 // ---------------------------------------------------------------------------
@@ -1133,6 +1135,16 @@ pub struct Settings {
     /// Maximum width of the note text column (readability), in points
     /// ([`NOTE_WIDTH`]).
     pub editor_max_width: f32,
+    /// Zoom of a note's page ([`page::ZOOM`]), apart from the whole window's.
+    pub note_zoom: f32,
+    /// The space between the edges of a note's page and its text.
+    pub note_margins: page::Margins,
+    /// The margins of a printed page.
+    pub paper_margins: page::PaperMargins,
+    /// The zoom percentage under the note.
+    pub editor_show_zoom: bool,
+    /// Pinching, or ⌘ (Ctrl) with the scroll wheel, zooms the note.
+    pub note_zoom_pointer: bool,
     /// Typing `[[` in a note lists notes and headings to link to.
     pub link_suggestions: bool,
     /// How many suggestions that list shows at most.
@@ -1360,8 +1372,12 @@ pub const MAX_REMINDER_DAYS: u32 = 28;
 pub struct NoteLook {
     /// Edit its Markdown source instead of formatted text.
     pub markdown: bool,
+    /// At 100% zoom.
     pub font_size: f32,
+    /// At 100% zoom.
     pub max_width: f32,
+    pub zoom: f32,
+    pub margins: page::Margins,
     pub paper: bool,
     pub outline: bool,
     pub spell_check: bool,
@@ -1473,6 +1489,8 @@ impl Settings {
             markdown: own.markdown.unwrap_or(self.editor_markdown),
             font_size: own.font_size.unwrap_or(self.editor_font_size),
             max_width: own.max_width.unwrap_or(self.editor_max_width),
+            zoom: own.zoom.unwrap_or(self.note_zoom),
+            margins: own.margins.unwrap_or(self.note_margins),
             paper: own.paper.unwrap_or(self.editor_notebook_paper),
             outline: own.outline.unwrap_or(self.editor_show_outline),
             spell_check: own.spell_check.unwrap_or(self.spell_check),
@@ -1534,6 +1552,11 @@ impl Default for Settings {
             editor_markdown: false,
             editor_font_size: 16.0,
             editor_max_width: 760.0,
+            note_zoom: 1.0,
+            note_margins: page::Margins::NORMAL,
+            paper_margins: page::PaperMargins::NORMAL,
+            editor_show_zoom: true,
+            note_zoom_pointer: true,
             link_suggestions: true,
             link_suggestion_rows: 8,
             link_auto_update: true,

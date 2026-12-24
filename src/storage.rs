@@ -38,6 +38,7 @@ use crate::events::EventStore;
 use crate::model::{Settings, Task, TaskStore};
 use crate::notes::marks::NoteMarks;
 use crate::notes::order::NoteOrder;
+use crate::notes::page;
 use crate::plan::Plan;
 
 pub const TASKS_FILE: &str = "tasks.json";
@@ -1213,6 +1214,15 @@ pub fn sanitize_settings(mut s: Settings) -> Settings {
     if !crate::model::NOTE_WIDTH.contains(&s.editor_max_width) {
         s.editor_max_width = d.editor_max_width;
     }
+    if !page::ZOOM.contains(&s.note_zoom) {
+        s.note_zoom = d.note_zoom;
+    }
+    if !s.note_margins.valid() {
+        s.note_margins = d.note_margins;
+    }
+    if !s.paper_margins.valid() {
+        s.paper_margins = d.paper_margins;
+    }
     if !(3..=15).contains(&s.link_suggestion_rows) {
         s.link_suggestion_rows = d.link_suggestion_rows;
     }
@@ -1959,10 +1969,24 @@ mod tests {
 
     #[test]
     fn settings_sanitized() {
-        let s = Settings { zoom: 99.0, editor_font_size: f32::NAN, ..Default::default() };
+        let s = Settings { zoom: 99.0, editor_font_size: f32::NAN, note_zoom: 0.0, ..Default::default() };
         let s = sanitize_settings(s);
-        assert_eq!(s.zoom, 1.0);
+        assert_eq!((s.zoom, s.note_zoom), (1.0, 1.0));
         assert_eq!(s.editor_font_size, Settings::default().editor_font_size);
+    }
+
+    #[test]
+    fn margins_no_page_can_have_become_normal_ones() {
+        let read = |json: &str| {
+            let s = sanitize_settings(serde_json::from_str(json).unwrap());
+            (s.note_margins, s.paper_margins)
+        };
+        let normal = (page::Margins::NORMAL, page::PaperMargins::NORMAL);
+        assert_eq!(read(r#"{"note_margins": {"left": -5}, "paper_margins": {"top": 5000}}"#), normal);
+        // A side the file leaves out is a normal one.
+        let (note, paper) = read(r#"{"note_margins": {"left": 0}, "paper_margins": {"bottom": 90}}"#);
+        assert_eq!(note, page::Margins { left: 0.0, ..normal.0 });
+        assert_eq!(paper, page::PaperMargins { bottom: 90.0, ..normal.1 });
     }
 
     #[test]

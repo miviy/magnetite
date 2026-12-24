@@ -439,6 +439,7 @@ impl MagnetiteApp {
                         // Shown instead of the editor, so the window takes its key.
                         Action::VersionHistory => true,
                         Action::PrintNote | Action::PinNote | Action::StarNote => true,
+                        Action::NoteZoomIn | Action::NoteZoomOut | Action::NoteZoomReset => true,
                         // Only Notes has places to go back to; elsewhere the
                         // keys keep their usual meaning.
                         Action::GoBack | Action::GoForward => st.section == Section::Notes && !st.palette.open,
@@ -512,6 +513,11 @@ impl MagnetiteApp {
                 *zoom = ((*zoom + step).clamp(0.2, 5.0) * 10.0).round() / 10.0;
             }
             Action::ZoomReset => *zoom = 1.0,
+            // The graph covers the note, so there is no page to zoom.
+            Action::NoteZoomIn if st.notes_ui.graph_shown() => return Self::run_shortcut(st, Action::ZoomIn, zoom),
+            Action::NoteZoomOut if st.notes_ui.graph_shown() => return Self::run_shortcut(st, Action::ZoomOut, zoom),
+            Action::NoteZoomReset if st.notes_ui.graph_shown() => return Self::run_shortcut(st, Action::ZoomReset, zoom),
+            Action::NoteZoomIn | Action::NoteZoomOut | Action::NoteZoomReset => crate::notes::ui::zoom::run(st, action),
             Action::Search => st.palette.toggle(),
             Action::NewTask => {
                 st.section = Section::Tasks;
@@ -4723,6 +4729,234 @@ mod entry_tests {
         w.frame(vec![]);
         assert_eq!(w.ctx.zoom_factor(), 1.3, "both presses count");
         let _ = std::fs::remove_dir_all(root);
+    }
+
+    impl Window {
+        /// Where the line of text starting with `line` is drawn, if it is in
+        /// view: the top and height of its row on screen.
+        fn row(&self, line: &str) -> Option<(f32, f32)> {
+            fn find(shape: &egui::Shape, line: &str, clip: Rect) -> Option<Rect> {
+                match shape {
+                    egui::Shape::Text(t) => {
+                        let text = t.galley.text();
+                        let at = text.match_indices(line).find(|(i, _)| *i == 0 || text[..*i].ends_with('\n'))?.0;
+                        let cursor = egui::text::CCursor::new(text[..at].chars().count());
+                        let row = t.galley.pos_from_cursor(cursor).translate(t.pos.to_vec2());
+                        row.y_range().intersects(clip.y_range()).then_some(row)
+                    }
+                    egui::Shape::Vec(shapes) => shapes.iter().find_map(|s| find(s, line, clip)),
+                    _ => None,
+                }
+            }
+            let shapes = &self.last.as_ref().unwrap().shapes;
+            shapes.iter().find_map(|s| find(&s.shape, line, s.clip_rect)).map(|row| (row.top(), row.height()))
+        }
+
+        /// Turn the scroll wheel over `at`, and wait for it to come to rest.
+        fn wheel(&mut self, at: Pos2, y: f32, modifiers: Modifiers) {
+            let turn = Event::MouseWheel { unit: egui::MouseWheelUnit::Point, delta: egui::vec2(0.0, y), phase: egui::TouchPhase::Move, modifiers };
+            self.frame(vec![Event::PointerMoved(at), turn]);
+            for _ in 0..20 {
+                self.frame(vec![]);
+            }
+        }
+
+        /// A window with the note `text` open in a mode: formatted, its
+        /// Markdown source, or the reading view.
+        fn with_note(root: &std::path::Path, text: &str, mode: &str) -> Self {
+            let _ = std::fs::remove_dir_all(root);
+            let mut w = Self::open(root);
+            w.app.st.settings.editor_markdown = mode == "source";
+            w.app.st.notes.create_note("", "Long", crate::notes::format::Format::Markdown, text).unwrap();
+            w.app.st.section = Section::Notes;
+            w.app.st.notes_ui.request_note = Some("Long.md".into());
+            w.frame(vec![]);
+            w.frame(vec![]);
+            if mode == "reading" {
+                w.key(Key::P, Modifiers::COMMAND | Modifiers::SHIFT);
+            }
+            w.frame(vec![]);
+            w.frame(vec![]);
+            w
+        }
+    }
+
+    /// Lines of a few lengths, with headings, a list and a table among them.
+    fn long_note() -> String {
+        use std::fmt::Write;
+        let mut text = String::new();
+        for i in 0..240 {
+            match i % 12 {
+                0 => write!(text, "## Part {i} of it\n\n").unwrap(),
+                5 => write!(text, "- item {i} one\n- item {i} two\n\n").unwrap(),
+                9 => write!(text, "| cell {i} | b |\n| --- | --- |\n| c | d |\n\n").unwrap(),
+                _ => write!(text, "Line {i} {}\n\n", "has words enough to wrap when it is zoomed in ".repeat(i % 4 + 1)).unwrap(),
+            }
+        }
+        text
+    }
+
+    #[test]
+    fn zooming_a_note_keeps_what_is_under_the_pointer_in_place() {
+        for mode in ["formatted", "source", "reading"] {
+            let root = std::env::temp_dir().join(format!("magnetite-note-zoom-{mode}-{}", std::process::id()));
+            let mut w = Window::with_note(&root, &long_note(), mode);
+            let middle = Pos2::new(600.0, 400.0);
+            w.wheel(middle, -2500.0, Modifiers::NONE);
+            // The first line of some paragraph in view.
+            let lines = (12..240).map(|i| format!("Line {i} "));
+            let line = lines.into_iter().find(|l| w.row(l).is_some_and(|(top, _)| top > 250.0 && top < 500.0));
+            let line = line.unwrap_or_else(|| panic!("{mode}: no line in view"));
+            let row = |w: &Window| w.row(&line).unwrap_or_else(|| panic!("{mode}: {line:?} went out of view"));
+            let (top, height) = row(&w);
+            let at = Pos2::new(600.0, top + height * 0.5);
+            // The reading view keeps the same part of a paragraph in place,
+            // not the same line: it wraps into more lines when zoomed in.
+            let reading = mode == "reading";
+            let slack = |height: f32| if reading { 1.5 * height } else { 2.0 };
+            // Every frame on the way, not only the last.
+            for (notches, zooms) in [(1.0, 1.0..3.01), (2.0, 1.0..3.01), (-4.0, 0.49..3.01)] {
+                let before = w.app.st.settings.note_zoom;
+                let turn = Event::MouseWheel {
+                    unit: egui::MouseWheelUnit::Point,
+                    delta: egui::vec2(0.0, 40.0 * notches),
+                    phase: egui::TouchPhase::Move,
+                    modifiers: Modifiers::COMMAND,
+                };
+                w.frame(vec![Event::PointerMoved(at), turn]);
+                for n in 0..20 {
+                    let (top, height) = row(&w);
+                    let off = (top + height * 0.5 - at.y).abs();
+                    // Its tables settle a frame later.
+                    let settled = !reading || n > 10;
+                    assert!(off < slack(height) || !settled, "{mode}: at {top}, {height} tall, not around {}", at.y);
+                    w.frame(vec![]);
+                }
+                let zoom = w.app.st.settings.note_zoom;
+                assert!(zooms.contains(&zoom) && (zoom > before) == (notches > 0.0), "{mode}: {before} to {zoom}");
+                assert!((zoom * 20.0 - (zoom * 20.0).round()).abs() < 1e-3, "{mode}: {zoom}");
+                assert!((row(&w).1 / height - zoom).abs() < 0.12, "{mode}: the text is {zoom} times as big");
+            }
+            assert_eq!(w.ctx.zoom_factor(), 1.0, "{mode}: the window keeps its size");
+            // A pinch does the same; the keys keep the top of the page.
+            w.frame(vec![Event::Zoom(1.4)]);
+            w.frame(vec![]);
+            w.frame(vec![]);
+            let (top, height) = row(&w);
+            assert!((top + height * 0.5 - at.y).abs() < slack(height), "{mode}: pinched");
+            std::fs::remove_dir_all(root).unwrap();
+        }
+    }
+
+    #[test]
+    fn the_zoom_keys_zoom_the_open_note_and_the_window_elsewhere() {
+        let root = std::env::temp_dir().join(format!("magnetite-note-zoom-keys-{}", std::process::id()));
+        let mut w = Window::with_note(&root, &long_note(), "formatted");
+        let (larger, smaller, reset) = (press(Key::Equals, Modifiers::COMMAND), press(Key::Minus, Modifiers::COMMAND), press(Key::Num0, Modifiers::COMMAND));
+        let zooms = |w: &Window| (w.app.st.note_look().zoom, w.ctx.zoom_factor());
+        w.frame(vec![larger.clone(), larger.clone()]);
+        w.frame(vec![]);
+        assert_eq!(zooms(&w), (1.2, 1.0));
+        assert!(w.app.st.settings_dirty, "it is kept");
+        let top = w.row("Part 0 of it").unwrap().0;
+        w.frame(vec![smaller.clone()]);
+        w.frame(vec![]);
+        assert!((w.row("Part 0 of it").unwrap().0 - top).abs() < 3.0, "the start of a note stays in view");
+        w.frame(vec![reset.clone()]);
+        assert_eq!(zooms(&w), (1.0, 1.0));
+        // The control under the note does the same, to a chosen size too,
+        // and typing goes on.
+        w.click("Part 0 of it");
+        assert!(w.app.st.editor.focused);
+        w.click("100%");
+        w.click("150%");
+        assert_eq!(zooms(&w), (1.5, 1.0));
+        assert!(w.app.st.editor.focused);
+        // Or a typed one, which counts once it is done.
+        w.click("150%");
+        w.click("150");
+        w.frame(vec![press(Key::A, Modifiers::COMMAND), Event::Text("7".into())]);
+        w.frame(vec![Event::Text("0".into())]);
+        assert_eq!(zooms(&w), (1.5, 1.0));
+        w.frame(vec![press(Key::Enter, Modifiers::NONE)]);
+        w.frame(vec![]);
+        assert_eq!(zooms(&w), (0.7, 1.0));
+        w.click("200%");
+        assert_eq!(zooms(&w), (2.0, 1.0), "the menu is open until a size is picked");
+        // The arrows go one by one, and a key that zooms meanwhile counts.
+        w.click("200%");
+        w.click("200");
+        w.frame(vec![press(Key::ArrowUp, Modifiers::NONE)]);
+        w.frame(vec![larger.clone()]);
+        w.frame(vec![]);
+        assert_eq!(zooms(&w), (2.1, 1.0));
+        w.click("150%");
+        w.frame(vec![]);
+        assert_eq!(zooms(&w), (1.5, 1.0));
+        w.click("150%");
+        w.click("150");
+        w.frame(vec![larger.clone()]);
+        w.frame(vec![press(Key::Enter, Modifiers::NONE)]);
+        w.frame(vec![]);
+        assert_eq!(zooms(&w), (1.6, 1.0));
+        w.click("150%");
+        assert_eq!(zooms(&w), (1.5, 1.0));
+        // A note with a zoom of its own keeps to it, and others keep theirs.
+        let own = crate::notes::marks::NoteOwn { zoom: Some(0.8), ..Default::default() };
+        assert!(w.app.st.notes.set_own("Long.md", own));
+        w.frame(vec![larger.clone()]);
+        assert_eq!((zooms(&w), w.app.st.settings.note_zoom), ((0.9, 1.0), 1.5));
+        // Over the graph, on the home page and in Settings: the window's.
+        w.app.st.notes_ui.request_graph = true;
+        w.frame(vec![]);
+        w.frame(vec![]);
+        w.frame(vec![larger.clone()]);
+        w.frame(vec![]);
+        assert_eq!(zooms(&w), (0.9, 1.1));
+        w.app.st.notes_ui.close_graph();
+        w.app.st.show_settings = true;
+        w.frame(vec![]);
+        w.frame(vec![reset]);
+        w.frame(vec![]);
+        assert_eq!(zooms(&w), (0.9, 1.0));
+        w.app.st.show_settings = false;
+        w.app.st.notes_ui.request_home = Some(String::new());
+        w.frame(vec![]);
+        w.frame(vec![]);
+        w.frame(vec![smaller]);
+        w.frame(vec![]);
+        assert_eq!((w.app.st.settings.note_zoom, w.ctx.zoom_factor()), (1.5, 0.9));
+        // Turned off, the wheel leaves the zoom alone.
+        w.app.st.notes_ui.request_note = Some("Long.md".into());
+        w.app.st.settings.note_zoom_pointer = false;
+        w.frame(vec![]);
+        w.frame(vec![]);
+        w.wheel(Pos2::new(600.0, 400.0), 80.0, Modifiers::COMMAND);
+        assert_eq!(w.app.st.note_look().zoom, 0.9);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn margins_move_the_text_in_every_mode() {
+        for mode in ["formatted", "source", "reading"] {
+            let root = std::env::temp_dir().join(format!("magnetite-note-margins-{mode}-{}", std::process::id()));
+            let mut w = Window::with_note(&root, "Alpha beta", mode);
+            let left = |w: &Window| {
+                let shapes = &w.last.as_ref().unwrap().shapes;
+                let text = shapes.iter().find_map(|s| match &s.shape {
+                    egui::Shape::Text(t) if t.galley.text().trim() == "Alpha beta" => Some(t.pos),
+                    _ => None,
+                });
+                text.unwrap_or_else(|| panic!("{mode}: the text is drawn"))
+            };
+            let before = left(&w);
+            w.app.st.settings.note_margins = crate::notes::page::Margins { left: 82.0, right: 32.0, top: 44.0 };
+            w.frame(vec![]);
+            w.frame(vec![]);
+            let moved = left(&w) - before;
+            assert!((moved - egui::vec2(50.0, 30.0)).length() < 1.5, "{mode}: {moved:?}");
+            std::fs::remove_dir_all(root).unwrap();
+        }
     }
 
     #[test]

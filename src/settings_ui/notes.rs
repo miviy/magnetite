@@ -1,11 +1,11 @@
 //! The Notes page: writing, the note page, documents, daily notes, links,
 //! pictures, saving, and the formatting toolbar of each kind of document.
 
-use eframe::egui::{self, Ui};
+use eframe::egui::{self, Response, Ui};
 
 use super::controls::{
-    apply_edit, button, card, choice, group, group_title, number, order_list, row, row_warning, section_off, menu, slider,
-    switch_row, text_field, wide_row, ListEdit,
+    apply_edit, button, card, choice, group, group_title, margins, number, order_list, percent, row, row_warning, section_off, menu,
+    slider, switch_row, text_field, wide_row, ListEdit, Side,
 };
 use crate::customize::{self, LayoutItem, SidebarLayout, Tool};
 use crate::model::{
@@ -13,6 +13,22 @@ use crate::model::{
     NOTES_RESCAN_SECS, NOTE_FONT_SIZE, NOTE_WIDTH, READING_WPM,
 };
 use crate::notes::{count::Count, format::Kind};
+use crate::notes::page::{Margins, PaperMargins, MARGIN, PAPER_MARGIN, ZOOM};
+
+/// The margins of a note's page, for all notes or for one.
+pub(super) fn page_margins(ui: &mut Ui, value: &mut Margins) -> Response {
+    const PRESETS: [(&str, Margins); 3] = [("Narrow", Margins::NARROW), ("Normal", Margins::NORMAL), ("Wide", Margins::WIDE)];
+    const SIDES: [Side<Margins>; 3] = [("Left", |m| &mut m.left), ("Right", |m| &mut m.right), ("Top", |m| &mut m.top)];
+    margins(ui, value, &PRESETS, &SIDES, MARGIN)
+}
+
+fn paper_margins(ui: &mut Ui, value: &mut PaperMargins) -> Response {
+    const PRESETS: [(&str, PaperMargins); 3] =
+        [("Narrow", PaperMargins::NARROW), ("Normal", PaperMargins::NORMAL), ("Wide", PaperMargins::WIDE)];
+    const SIDES: [Side<PaperMargins>; 4] =
+        [("Left", |m| &mut m.left), ("Right", |m| &mut m.right), ("Top", |m| &mut m.top), ("Bottom", |m| &mut m.bottom)];
+    margins(ui, value, &PRESETS, &SIDES, PAPER_MARGIN)
+}
 
 pub(super) fn page(ui: &mut Ui, s: &mut Settings, d: &Settings) {
     if !s.notes_section {
@@ -27,10 +43,21 @@ pub(super) fn page(ui: &mut Ui, s: &mut Settings, d: &Settings) {
         row(ui, "Font size", Some("The size of note text. Headings grow with it."), &mut s.editor_font_size, d.editor_font_size, |ui, v| {
             slider(ui, v, NOTE_FONT_SIZE, " pt", 0.5)
         });
-        let help = "The widest the text gets on a wide window. Shorter lines are easier to read.";
+        let help = "The widest the text gets on a wide window, with normal margins. Shorter lines are easier to read.";
         row(ui, "Text column width", Some(help), &mut s.editor_max_width, d.editor_max_width, |ui, v| {
             slider(ui, v, NOTE_WIDTH, " pt", 10.0)
         });
+        let help = "The space between the edges of the page and the text. Wider margins make the text narrower. \
+                    They shrink in a small window, and a note can have its own.";
+        row(ui, "Margins", Some(help), &mut s.note_margins, d.note_margins, page_margins);
+        let help = "Makes the note's text, pictures and margins bigger or smaller, and leaves the rest of Magnetite as it is.";
+        row(ui, "Document zoom", Some(help), &mut s.note_zoom, d.note_zoom, |ui, v| percent(ui, v, ZOOM));
+        let help = if crate::shortcuts::MAC {
+            "Pinching on the trackpad, or scrolling with \u{2318} held, zooms the note under the pointer."
+        } else {
+            "Pinching, or scrolling with Ctrl held, zooms the note under the pointer."
+        };
+        switch_row(ui, "Pinch or scroll to zoom", Some(help), &mut s.note_zoom_pointer, d.note_zoom_pointer);
         let help = "Rule the page like notebook paper. Only drawn: nothing is added to the note.";
         switch_row(ui, "Notebook paper", Some(help), &mut s.editor_notebook_paper, d.editor_notebook_paper);
         let help = "Enter after a bullet, number or checkbox starts the next one. Enter on an empty one ends the list.";
@@ -43,6 +70,8 @@ pub(super) fn page(ui: &mut Ui, s: &mut Settings, d: &Settings) {
         switch_row(ui, "Formatting toolbar", Some("Undo, Redo and the formatting tools above the note."), &mut s.editor_show_toolbar, d.editor_show_toolbar);
         let help = "The note's headings beside it, for jumping around. Shown when the window is wide enough.";
         switch_row(ui, "Heading outline", Some(help), &mut s.editor_show_outline, d.editor_show_outline);
+        let help = "The zoom percentage under the note, which opens a menu of sizes. The zoom keys work without it.";
+        switch_row(ui, "Zoom control", Some(help), &mut s.editor_show_zoom, d.editor_show_zoom);
         let help = "The notes that link to the open note, and its links that lead nowhere.";
         switch_row(ui, "Linked notes", Some(help), &mut s.editor_show_backlinks, d.editor_show_backlinks);
     });
@@ -88,6 +117,11 @@ pub(super) fn page(ui: &mut Ui, s: &mut Settings, d: &Settings) {
         switch_row(ui, "Update links when notes move", Some(help), &mut s.link_auto_update, d.link_auto_update);
     });
     images(ui, s, d);
+    group(ui, "Printing", |ui| {
+        let help = "The blank edges of a printed page. Paper has a fixed size, so these are apart from the margins on screen. \
+                    72 pt is an inch, or 25 mm. Most printers can't print right up to the edge.";
+        row(ui, "Paper margins", Some(help), &mut s.paper_margins, d.paper_margins, paper_margins);
+    });
     group(ui, "Files", |ui| {
         let help = "While you use Notes, how often it looks in your notes folder for notes changed in other apps. \
                     It always looks when you come back to Magnetite, and never wakes Magnetite just to look.";

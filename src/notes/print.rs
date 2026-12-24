@@ -19,6 +19,7 @@ use std::time::{Duration, SystemTime};
 use super::format::{self, Format};
 use super::images::{network, view};
 use super::markdown::{self, html, Block};
+use super::page::PaperMargins;
 use crate::state::AppState;
 
 #[cfg(target_os = "macos")]
@@ -61,14 +62,25 @@ impl Medium {
             Self::Browser => "pt",
         }
     }
+}
 
+/// What a page is made for: what lays it out, and the paper's margins.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Paper {
+    pub medium: Medium,
+    pub margins: PaperMargins,
+}
+
+impl Paper {
     /// The widest and tallest a picture prints, in CSS pixels: the text
     /// width of a Letter or A4 page, and less than a page's height so a
     /// picture never needs two pages.
     fn picture_box(self) -> (f32, f32) {
-        match self {
-            Self::TextView => (480.0, 560.0),
-            Self::Browser => (640.0, 760.0),
+        let m = self.margins;
+        let points = (588.0 - m.left - m.right, 668.0 - m.top - m.bottom);
+        match self.medium {
+            Medium::TextView => points,
+            Medium::Browser => (points.0 * 4.0 / 3.0, points.1 * 4.0 / 3.0),
         }
     }
 }
@@ -111,12 +123,13 @@ fn print_text(st: &mut AppState, text: &str, rel: &str, format: Format, root: &P
     #[cfg(test)]
     return PRINTED.with_borrow_mut(|printed| printed.push(text.to_owned()));
     let title = format::label(rel).to_owned();
-    let native = cfg!(target_os = "macos")
-        && print_natively(&page(text, rel, format, root, Medium::TextView), &title).is_ok();
+    let margins = st.settings.paper_margins;
+    let html = |medium| page(text, rel, format, root, Paper { medium, margins });
+    let native = cfg!(target_os = "macos") && print_natively(&html(Medium::TextView), &title, margins).is_ok();
     if native {
         return;
     }
-    match write_page(&std::env::temp_dir(), &page(text, rel, format, root, Medium::Browser)) {
+    match write_page(&std::env::temp_dir(), &html(Medium::Browser)) {
         // The opener is watched: if it can't open the page, a message says so.
         Ok(path) => super::ui::spawn_helper(st, super::ui::open_command(&path), "the page to print"),
         Err(e) => st.toast_err(format!("Could not prepare the page to print: {e}")),
@@ -124,18 +137,19 @@ fn print_text(st: &mut AppState, text: &str, rel: &str, format: Format, root: &P
 }
 
 #[cfg(target_os = "macos")]
-fn print_natively(html: &str, title: &str) -> Result<(), String> {
-    macos::print(html, title)
+fn print_natively(html: &str, title: &str, margins: PaperMargins) -> Result<(), String> {
+    macos::print(html, title, margins)
 }
 
 #[cfg(not(target_os = "macos"))]
-fn print_natively(_html: &str, _title: &str) -> Result<(), String> {
+fn print_natively(_html: &str, _title: &str, _margins: PaperMargins) -> Result<(), String> {
     Err("Printing goes through the browser here.".to_owned())
 }
 
 /// The whole page for the document at `rel` (under `root`), written as `text`
 /// and read as `format` (Markdown, LaTeX, plain text or code).
-pub(crate) fn page(text: &str, rel: &str, format: Format, root: &Path, medium: Medium) -> String {
+pub(crate) fn page(text: &str, rel: &str, format: Format, root: &Path, paper: Paper) -> String {
+    let medium = paper.medium;
     let label = format::label(rel);
     let mut budget = MAX_PAGE_IMAGE_BYTES;
     let mut content = String::with_capacity(text.len() * 2 + 256);
@@ -145,7 +159,7 @@ pub(crate) fn page(text: &str, rel: &str, format: Format, root: &Path, medium: M
             content.push_str(&html::escape(format::stem(rel)));
             content.push_str("</h1>\n");
         }
-        content.push_str(&html::body(source, &mut |alt, dest| picture(source, alt, dest, root, rel, medium, &mut budget)));
+        content.push_str(&html::body(source, &mut |alt, dest| picture(source, alt, dest, root, rel, paper, &mut budget)));
     };
     match format {
         Format::Markdown => markdown_page(text, &mut content),
@@ -166,6 +180,8 @@ pub(crate) fn page(text: &str, rel: &str, format: Format, root: &Path, medium: M
     out.push_str("<!DOCTYPE html>\n<html><head><meta charset=\"utf-8\">\n<title>");
     out.push_str(&html::escape(label));
     out.push_str("</title>\n<style>\n");
+    let m = paper.margins;
+    out.push_str(&format!("@page {{ margin: {}pt {}pt {}pt {}pt; }}\n", m.top, m.right, m.bottom, m.left));
     out.push_str(&CSS.replace("{body}", &BODY_SIZE.to_string()).replace("{u}", medium.unit()));
     if browser {
         out.push_str(BROWSER_CSS);
@@ -193,7 +209,7 @@ fn starts_with_heading(text: &str) -> bool {
 /// for web images, ones on another computer (see `network`), missing or unreadable files, kinds of file a page can't
 /// show, files too large to embed and, for AppKit, pictures whose size can't
 /// be read.
-fn picture(source: &str, alt: &str, dest: &str, root: &Path, rel: &str, medium: Medium, budget: &mut usize) -> Option<String> {
+fn picture(source: &str, alt: &str, dest: &str, root: &Path, rel: &str, paper: Paper, budget: &mut usize) -> Option<String> {
     let embed = view::embed_in(source, alt, dest, root, rel)?;
     let file = embed.file.as_deref()?;
     let mime = image_type(file)?;
@@ -220,7 +236,8 @@ fn picture(source: &str, alt: &str, dest: &str, root: &Path, rel: &str, medium: 
     // over and over.
     *budget -= bytes.len();
     let natural = if mime == "image/svg+xml" { svg_size(&bytes) } else { picture_size(&bytes) };
-    let room = medium.picture_box();
+    let medium = paper.medium;
+    let room = paper.picture_box();
     let size = natural.and_then(|(w, h)| fit(w, h, embed.width, room));
     // AppKit would draw a picture of unknown size at whatever size it has.
     if size.is_none() && medium == Medium::TextView {
@@ -470,8 +487,7 @@ fn private_to_this_user(_dir: &Path, _meta: &fs::Metadata) -> bool {
 
 /// The look of the printed page. `{u}` is the [`Medium`]'s unit, `{body}`
 /// the size of body text.
-const CSS: &str = r#"@page { margin: 16mm; }
-html, body { background: #fff; }
+const CSS: &str = r#"html, body { background: #fff; }
 body { margin: 0; color: #000; -webkit-print-color-adjust: exact; print-color-adjust: exact; font-family: -apple-system, "Helvetica Neue", Helvetica, "Segoe UI", Arial, sans-serif; font-size: {body}{u}; line-height: 1.4; }
 h1, h2, h3, h4, h5, h6 { color: #000; line-height: 1.2; margin: 0.9em 0 0.35em 0; page-break-after: avoid; break-after: avoid; }
 h1 { font-size: 20{u}; }
@@ -526,6 +542,10 @@ const BROWSER_SCRIPT: &str =
 mod tests {
     use super::*;
 
+    fn on(medium: Medium) -> Paper {
+        Paper { medium, margins: PaperMargins::default() }
+    }
+
     fn tmp(tag: &str) -> PathBuf {
         let p = std::env::temp_dir().join(format!("magnetite-print-test-{tag}-{}", std::process::id()));
         let _ = fs::remove_dir_all(&p);
@@ -562,7 +582,7 @@ mod tests {
     #[test]
     fn a_markdown_page_has_a_title_unless_it_starts_with_a_heading() {
         let root = Path::new("/nowhere");
-        let page_of = |text: &str| page(text, "School/Week 1.md", Format::Markdown, root, Medium::Browser);
+        let page_of = |text: &str| page(text, "School/Week 1.md", Format::Markdown, root, on(Medium::Browser));
         let titled = page_of("- [ ] read chapter 2\n");
         assert!(titled.contains("<title>Week 1</title>"), "{titled}");
         assert!(titled.contains("<h1 class=\"title\">Week 1</h1>"));
@@ -575,27 +595,43 @@ mod tests {
     #[test]
     fn the_page_is_measured_for_where_it_prints() {
         let root = Path::new("/nowhere");
-        let browser = page("x", "A.md", Format::Markdown, root, Medium::Browser);
+        let browser = page("x", "A.md", Format::Markdown, root, on(Medium::Browser));
         assert!(browser.contains("font-size: 11pt"));
         assert!(browser.contains("window.print()"));
         assert!(browser.contains("@media print { .screen { display: none; } }"));
-        let mac = page("x", "A.md", Format::Markdown, root, Medium::TextView);
+        let mac = page("x", "A.md", Format::Markdown, root, on(Medium::TextView));
         assert!(mac.contains("font-size: 11px"));
         assert!(!mac.contains("<script"));
         assert!(!mac.contains("{u}"));
     }
 
     #[test]
+    fn the_paper_margins_go_on_the_page_and_leave_pictures_the_rest() {
+        let root = Path::new("/nowhere");
+        let margins = PaperMargins { left: 72.0, right: 36.0, top: 18.5, bottom: 0.0 };
+        let paper = Paper { medium: Medium::Browser, margins };
+        let html = page("x", "A.md", Format::Markdown, root, paper);
+        assert!(html.contains("@page { margin: 18.5pt 36pt 0pt 72pt; }"), "{html}");
+        assert_eq!(on(Medium::TextView).picture_box(), (480.0, 560.0));
+        assert_eq!(on(Medium::Browser).picture_box().0, 640.0);
+        assert_eq!(Paper { medium: Medium::TextView, margins }.picture_box(), (480.0, 649.5));
+        // The widest margins still leave a picture room.
+        let widest = PaperMargins { left: 180.0, right: 180.0, top: 180.0, bottom: 180.0 };
+        assert!(widest.valid());
+        assert_eq!(Paper { medium: Medium::TextView, margins: widest }.picture_box(), (228.0, 308.0));
+    }
+
+    #[test]
     fn code_and_plain_text_print_exactly_as_written() {
         let root = Path::new("/nowhere");
-        let code = page("fn main() {\n    if a < b && c { }  \n}\n\n", "src/main.rs", Format::of("main.rs").unwrap(), root, Medium::Browser);
+        let code = page("fn main() {\n    if a < b && c { }  \n}\n\n", "src/main.rs", Format::of("main.rs").unwrap(), root, on(Medium::Browser));
         assert!(code.contains("<p class=\"file\">main.rs</p>"), "{code}");
         // Trailing spaces and the blank line at the end are kept.
         assert!(code.contains("<pre class=\"code\">\nfn main() {\n    if a &lt; b &amp;&amp; c { }  \n}\n\n</pre>"), "{code}");
-        let text = page("# not a heading here", "List.txt", Format::Text, root, Medium::Browser);
+        let text = page("# not a heading here", "List.txt", Format::Text, root, on(Medium::Browser));
         assert!(text.contains("<pre class=\"text\">\n# not a heading here</pre>"));
         // The line break HTML drops after `<pre>` is not the note's own.
-        let blank_first = page("\nafter a blank line\n", "List.txt", Format::Text, root, Medium::TextView);
+        let blank_first = page("\nafter a blank line\n", "List.txt", Format::Text, root, on(Medium::TextView));
         assert!(blank_first.contains("<pre class=\"text\">\n\nafter a blank line\n</pre>"), "{blank_first}");
         assert!(text.contains("<title>List.txt</title>"));
     }
@@ -604,7 +640,7 @@ mod tests {
     fn latex_prints_through_its_reading_view() {
         let root = Path::new("/nowhere");
         let tex = "\\documentclass{article}\n\\begin{document}\n\\section{Results}\nWe found \\textbf{three} things.\n\\end{document}\n";
-        let out = page(tex, "Paper.tex", Format::Latex, root, Medium::Browser);
+        let out = page(tex, "Paper.tex", Format::Latex, root, on(Medium::Browser));
         assert!(out.contains(">Results</h"), "{out}");
         assert!(out.contains("<b>three</b>"), "{out}");
         assert!(!out.contains("documentclass"));
@@ -617,7 +653,7 @@ mod tests {
         fs::write(root.join("School/Week 1.assets/cell.png"), crate::notes::images::test_png(1)).unwrap();
         fs::write(root.join("School/notes.pdf"), b"%PDF").unwrap();
         let text = "# Cells\n![A cell](<Week 1.assets/cell.png>)\n![Paper](notes.pdf)\n![Missing](gone.png)\n![Web](https://example.com/a.png)\n";
-        let out = page(text, "School/Week 1.md", Format::Markdown, &root, Medium::TextView);
+        let out = page(text, "School/Week 1.md", Format::Markdown, &root, on(Medium::TextView));
         assert!(out.contains("<img src=\"data:image/png;base64,iVBORw0KGgo"), "{out}");
         assert!(out.contains("alt=\"A cell\" width=\""), "{out}");
         for name in ["Paper", "Missing", "Web"] {
@@ -639,15 +675,15 @@ mod tests {
         fs::write(root.join("a/big.svg"), br#"<svg xmlns="http://www.w3.org/2000/svg" width="3000" height="6000"></svg>"#).unwrap();
         fs::write(root.join("a/loose.svg"), br#"<svg xmlns="http://www.w3.org/2000/svg"></svg>"#).unwrap();
         let text = "# Shapes\n![Big](big.svg)\n![Loose|200](loose.svg)\n";
-        let mac = page(text, "a/Shapes.md", Format::Markdown, &root, Medium::TextView);
+        let mac = page(text, "a/Shapes.md", Format::Markdown, &root, on(Medium::TextView));
         // Fitted to the page: 560 tall at most.
         assert!(mac.contains("alt=\"Big\" width=\"280\" height=\"560\""), "{mac}");
         // AppKit can't be given a size for it: its name prints instead.
         assert!(mac.contains("<span class=\"image\">[Loose]</span>"), "{mac}");
-        let browser = page(text, "a/Shapes.md", Format::Markdown, &root, Medium::Browser);
-        assert!(browser.contains("alt=\"Loose\" style=\"max-width:200px;max-height:760px\""), "{browser}");
+        let browser = page(text, "a/Shapes.md", Format::Markdown, &root, on(Medium::Browser));
+        assert!(browser.contains("alt=\"Loose\" style=\"max-width:200px;max-height:747px\""), "{browser}");
         // A browser rounds its own way from the width: the height is capped.
-        assert!(browser.contains("alt=\"Big\" width=\"380\" height=\"760\" style=\"max-height:760px\""), "{browser}");
+        assert!(browser.contains("alt=\"Big\" width=\"373\" height=\"747\" style=\"max-height:747px\""), "{browser}");
         let _ = fs::remove_dir_all(&root);
     }
 
@@ -661,7 +697,7 @@ mod tests {
         let mut budget = 1000;
         // AppKit can't size it, so its name prints, but it was read.
         let (alt, dest) = (&source[2..7], &source[9..18]);
-        assert_eq!(picture(source, alt, dest, &root, "a/Shapes.md", Medium::TextView, &mut budget), None);
+        assert_eq!(picture(source, alt, dest, &root, "a/Shapes.md", on(Medium::TextView), &mut budget), None);
         assert_eq!(budget, 1000 - len);
         let _ = fs::remove_dir_all(&root);
     }

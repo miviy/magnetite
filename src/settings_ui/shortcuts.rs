@@ -219,8 +219,8 @@ fn action_row(ui: &mut Ui, s: &mut Settings, keymap: &Keymap, recording: &mut Op
             ui.allocate_ui_with_layout(egui::vec2(label_w, 26.0), egui::Layout::left_to_right(egui::Align::Center), |ui| {
                 ui.set_min_size(egui::vec2(label_w, 26.0));
                 ui.add(egui::Label::new(action.label()).truncate());
-                if reset_arrow(ui, action.label(), keys != action.defaults()) {
-                    shortcuts::set_keys(&mut s.shortcuts, action, action.defaults());
+                if reset_arrow(ui, action.label(), keys != keymap.starting_keys(action)) {
+                    shortcuts::set_keys(&mut s.shortcuts, action, keymap.starting_keys(action));
                     *recording = None;
                 }
             });

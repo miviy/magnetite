@@ -46,7 +46,7 @@ pub const CHECK_COMMAND: &str = "check-font";
 const TRIAL_SIZE: f32 = 1.0;
 /// A glyph larger than this many ems fails the check. Letters stay within
 /// about 2 em; only a damaged or hostile font comes near this.
-const MAX_GLYPH_EM: f32 = 8.0;
+pub const MAX_GLYPH_EM: f32 = 8.0;
 /// A font that maps more characters than this fails the check (Unicode's
 /// fullest fonts map about 65,000).
 const MAX_CHARS: usize = 200_000;

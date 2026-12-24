@@ -204,11 +204,15 @@ pub(super) const INDEX: &[Entry] = &[
     e(T::Notes, "Writing", "Editing", "formatted markdown source wysiwyg mode"),
     e(T::Notes, "Writing", "Font size", "text size bigger"),
     e(T::Notes, "Writing", "Text column width", "line length readability"),
+    e(T::Notes, "Writing", "Margins", "page edges left right top space narrow wide padding"),
+    e(T::Notes, "Writing", "Document zoom", "scale bigger smaller percent size page"),
+    e(T::Notes, "Writing", "Pinch or scroll to zoom", "trackpad gesture mouse wheel ctrl command"),
     e(T::Notes, "Writing", "Notebook paper", "lines ruled lined"),
     e(T::Notes, "Writing", "Continue lists on Enter", "bullets numbers"),
     e(T::Notes, "Writing", "Select the line first", "select all whole note selection"),
     e(T::Notes, "Note page", "Formatting toolbar", "hide tools undo redo"),
     e(T::Notes, "Note page", "Heading outline", "hide table of contents"),
+    e(T::Notes, "Note page", "Zoom control", "hide percent menu document size"),
     e(T::Notes, "Note page", "Linked notes", "backlinks hide panel"),
     e(T::Notes, "Word count", "Word count", "hide counter characters"),
     e(T::Notes, "Word count", "Counts shown", "words characters letters spaces paragraphs lines reading time counter reorder"),
@@ -227,6 +231,7 @@ pub(super) const INDEX: &[Entry] = &[
     e(T::Notes, "Images", "Show images", "pictures inline hover links"),
     e(T::Notes, "Images", "Widest image", "pictures size"),
     e(T::Notes, "Images", "Tallest image", "pictures size"),
+    e(T::Notes, "Printing", "Paper margins", "print page pdf edges left right top bottom inch narrow wide"),
     e(T::Notes, "Files", "Look for outside changes", "rescan refresh sync other apps files"),
     e(T::Notes, "Trash", "Auto-delete after", "trash retention days empty permanently deleted notes folders never"),
     e(T::Notes, "Toolbar tools", "Toolbar tools", "formatting buttons reorder hide"),
@@ -404,12 +409,16 @@ pub(super) fn reset(tab: SettingsTab, s: &mut Settings, d: &Settings) {
             s.editor_markdown = d.editor_markdown;
             s.editor_font_size = d.editor_font_size;
             s.editor_max_width = d.editor_max_width;
+            s.note_margins = d.note_margins;
+            s.note_zoom = d.note_zoom;
+            s.note_zoom_pointer = d.note_zoom_pointer;
             s.editor_notebook_paper = d.editor_notebook_paper;
             s.editor_continue_lists = d.editor_continue_lists;
             s.editor_select_line_first = d.editor_select_line_first;
             s.editor_show_toolbar = d.editor_show_toolbar;
             s.editor_show_outline = d.editor_show_outline;
             s.editor_show_word_count = d.editor_show_word_count;
+            s.editor_show_zoom = d.editor_show_zoom;
             s.note_counts.clone_from(&d.note_counts);
             s.count_selection = d.count_selection;
             s.count_markup = d.count_markup;
@@ -427,6 +436,7 @@ pub(super) fn reset(tab: SettingsTab, s: &mut Settings, d: &Settings) {
             s.image_display = d.image_display;
             s.image_width = d.image_width;
             s.image_max_height = d.image_max_height;
+            s.paper_margins = d.paper_margins;
             s.notes_rescan_secs = d.notes_rescan_secs;
             s.trash_retention_days = d.trash_retention_days;
             s.note_toolbar.clone_from(&d.note_toolbar);

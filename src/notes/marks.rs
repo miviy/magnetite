@@ -14,6 +14,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
 
+use super::page::{self, Margins};
 use super::path_key;
 use super::ui::{is_within, rewrite_rel};
 use crate::model::{read_known, At, NOTE_FONT_SIZE, NOTE_WIDTH};
@@ -34,6 +35,10 @@ pub struct NoteOwn {
     #[serde(skip_serializing_if = "Option::is_none", deserialize_with = "read_known")]
     pub max_width: Option<f32>,
     #[serde(skip_serializing_if = "Option::is_none", deserialize_with = "read_known")]
+    pub zoom: Option<f32>,
+    #[serde(skip_serializing_if = "Option::is_none", deserialize_with = "read_known")]
+    pub margins: Option<Margins>,
+    #[serde(skip_serializing_if = "Option::is_none", deserialize_with = "read_known")]
     pub paper: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none", deserialize_with = "read_known")]
     pub outline: Option<bool>,
@@ -51,6 +56,8 @@ impl NoteOwn {
         Self {
             font_size: self.font_size.filter(|v| NOTE_FONT_SIZE.contains(v)),
             max_width: self.max_width.filter(|v| NOTE_WIDTH.contains(v)),
+            zoom: self.zoom.filter(|v| page::ZOOM.contains(v)),
+            margins: self.margins.filter(Margins::valid),
             ..self
         }
     }

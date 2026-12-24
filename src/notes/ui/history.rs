@@ -55,8 +55,9 @@ enum Row {
 }
 
 /// What a preview shows: the selection, whether changes are marked, the
-/// note's current text (by hash), and the format and text size it is styled in.
-type PreviewKey = (Option<usize>, bool, u64, Format, f32);
+/// note's current text (by hash), and the format, text size and zoom it is
+/// styled in.
+type PreviewKey = (Option<usize>, bool, u64, Format, f32, f32);
 
 struct Preview {
     key: PreviewKey,
@@ -230,7 +231,8 @@ fn panel(ui: &mut egui::Ui, st: &AppState, pal: &Palette, act: &mut Option<Act>)
         ui.label(RichText::new(error).color(pal.danger));
     }
     let today = st.today;
-    egui::ScrollArea::vertical().id_salt("note_history_rows").auto_shrink([false, false]).show_rows(
+    let none = view.versions.is_empty() && view.error.is_none();
+    egui::ScrollArea::vertical().id_salt("note_history_rows").auto_shrink([false, none]).show_rows(
         ui,
         ROW_H,
         view.rows.len(),
@@ -255,7 +257,7 @@ fn panel(ui: &mut egui::Ui, st: &AppState, pal: &Palette, act: &mut Option<Act>)
             }
         },
     );
-    if view.versions.is_empty() && view.error.is_none() {
+    if none {
         ui.add_space(6.0);
         ui.label(RichText::new("No earlier versions yet.").color(pal.muted));
     }
@@ -361,17 +363,17 @@ fn bar(ui: &mut egui::Ui, st: &AppState, pal: &Palette, act: &mut Option<Act>) {
 }
 
 /// Rebuild the preview when the selection, the changes toggle, the note's
-/// text or its text size changed.
+/// text, its text size or its zoom changed.
 fn refresh_preview(ui: &egui::Ui, st: &mut AppState) {
     let Some(note) = st.open_note.as_ref() else { return };
     let Some(view) = st.notes_ui.history.as_ref() else { return };
     let format = Format::of(&view.rel).unwrap_or_default().editing(st.settings.markdown_in_text);
-    let size = st.settings.note_look(st.notes.marks.own(&view.rel)).font_size;
-    let key = (view.selected, view.show_changes, note.saved_hash, format, size);
+    let look = st.settings.note_look(st.notes.marks.own(&view.rel)).fitted(ui.ctx());
+    let key = (view.selected, view.show_changes, note.saved_hash, format, look.font_size, look.zoom);
     if view.preview.as_ref().is_some_and(|p| p.key == key) {
         return;
     }
-    let style = Style::from_ui(ui, size);
+    let style = Style::from_ui(ui, look.font_size).zoomed(look.zoom);
     let colors = ChangeColors::new(ui);
     let preview = build_preview(st, view, key, style, &colors);
     if let Some(view) = st.notes_ui.history.as_mut() {
@@ -529,21 +531,18 @@ fn paint_changes(mut job: LayoutJob, marks: &[(Range<usize>, Change)], colors: &
 
 fn preview(ui: &mut egui::Ui, st: &mut AppState) {
     let Some(view) = st.notes_ui.history.as_mut() else { return };
-    let max_width = st.settings.note_look(st.notes.marks.own(&view.rel)).max_width;
+    let look = st.settings.note_look(st.notes.marks.own(&view.rel)).fitted(ui.ctx());
     let colors = ChangeColors::new(ui);
     let Some(preview) = view.preview.as_mut() else { return };
     egui::ScrollArea::vertical().id_salt("note_history_preview").auto_shrink([false, false]).show(ui, |ui| {
         // The same column as the editor.
-        let avail = ui.available_width();
-        let gutter = (avail * 0.05).clamp(8.0, 32.0);
-        let width = (avail - 2.0 * gutter).min(max_width).max(1.0);
-        ui.add_space(14.0);
-        ui.vertical_centered(|ui| {
-            ui.set_max_width(width);
+        let place = look.place(ui.available_width());
+        ui.add_space(place.top);
+        ui.scope_builder(place.column(ui), |ui| {
             ui.with_layout(Layout::top_down(Align::Min), |ui| {
-                let layout = laid_out(ui, preview, width);
+                let layout = laid_out(ui, preview, place.width);
                 let response = ui.add(egui::Label::new(Arc::clone(&layout.galley)).selectable(true));
-                let x = response.rect.left() - 10.0;
+                let x = response.rect.left() - place.left.min(10.0);
                 let top = response.rect.top();
                 for (y0, y1, change) in &layout.bars {
                     let color = if *change == Change::Added { colors.added_bar } else { colors.removed_bar };

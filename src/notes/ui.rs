@@ -75,6 +75,7 @@ mod home;
 pub(crate) use graph::GraphView;
 mod trail;
 mod outside;
+pub(crate) mod zoom;
 pub(crate) use outside::take_dropped;
 
 /// Height of a tree row (all rows are equal so the tree can be virtualised).
@@ -289,6 +290,8 @@ pub struct NotesUi {
     linked_from: linking::LinkedFrom,
     /// The note graph, shown instead of the note while `graph.shown`.
     graph: GraphView,
+    /// A pinch or scroll zooming the note.
+    pinch: Option<zoom::Pinch>,
     /// The places visited, for Back and Forward.
     trail: trail::Trail,
     /// Open file… and the documents opened from other folders.
@@ -368,6 +371,7 @@ impl Default for NotesUi {
             link_problems: Vec::new(),
             linked_from: linking::LinkedFrom::default(),
             graph: GraphView::default(),
+            pinch: None,
             trail: trail::Trail::default(),
             opener: outside::Opener::default(),
             request_print_outside: None,
@@ -459,6 +463,8 @@ enum Action {
     ToggleMarkdownSource,
     ToggleOutline,
     ToggleReading,
+    /// Zoom the note to this.
+    Zoom(f32),
     JumpTo(usize),
     Link(String),
     History,
@@ -1832,6 +1838,7 @@ fn note_page(ui: &mut egui::Ui, st: &mut AppState) {
     if let Some(note) = st.open_note.as_ref() {
         editor::sync(&mut st.editor, note, &st.settings);
     }
+    zoom::follow_pointer(ui, st);
     let format = st.editor.format();
     let pal = theme::palette(ui, &st.settings);
     let mut actions: Vec<Action> = Vec::new();
@@ -1841,7 +1848,7 @@ fn note_page(ui: &mut egui::Ui, st: &mut AppState) {
         linking::refresh_linked_from(st);
     }
     let links_in_panel = wide && linking::panel_has_links(st);
-    let status_room = footer::reserve(ui, "note_footer", st, &pal, !links_in_panel, &mut actions);
+    let strip = footer::reserve(ui, "note_footer", st, &pal, !links_in_panel, &mut actions);
 
     egui::Panel::top("note_bar")
         .resizable(false)
@@ -1885,7 +1892,7 @@ fn note_page(ui: &mut egui::Ui, st: &mut AppState) {
 
     if let Some(note) = st.open_note.as_mut() {
         let links = editor::Links { index: &st.notes_ui.links, notes: &st.notes };
-        let out = footer::keep_focus(ui, st.editor.counter.places, |ui| {
+        let out = footer::keep_focus(ui, &strip, st.editor.counter.places, |ui| {
             editor::show(ui, note, &mut st.editor, &st.notes.root, &st.settings, &st.keymap, st.key_scopes, st.palette.open, Some(links))
         });
         if let Some(dest) = out.create_note {
@@ -1917,7 +1924,7 @@ fn note_page(ui: &mut egui::Ui, st: &mut AppState) {
             image_request(ui.ctx(), st, request);
         }
     }
-    footer::show(ui, st, status_room, &pal);
+    footer::show(ui, st, &strip, &pal);
     apply_all(ui, st, actions);
 }
 
@@ -2385,6 +2392,7 @@ fn apply(ui: &egui::Ui, st: &mut AppState, action: Action) {
         }
         Action::Settings(rel) => st.item_settings = Some(crate::settings_ui::Item::Note(rel)),
         Action::ToggleReading => editor::toggle_mode(&mut st.editor),
+        Action::Zoom(zoom) => st.set_note_zoom(zoom),
         Action::JumpTo(c) => editor::jump_to(&mut st.editor, c),
         Action::OpenAt(rel, at) => {
             if open_note(st, &rel) {

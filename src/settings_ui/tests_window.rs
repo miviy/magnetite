@@ -657,6 +657,44 @@ fn the_shortcuts_page_keeps_its_width_with_wide_fonts() {
 }
 
 #[test]
+fn margins_come_from_a_preset_or_a_typed_length() {
+    use crate::notes::page::{Margins, PaperMargins};
+    let mut window = Window::new("margins", egui::vec2(1180.0, 760.0));
+    window.open_page(SettingsTab::Notes);
+    window.scroll_to("Margins");
+    window.click_row("Margins", "Normal");
+    window.click_last("Wide");
+    assert_eq!(window.st.settings.note_margins, Margins::WIDE);
+    assert!(!window.visible("Top"), "choosing one closes the menu");
+
+    window.click_row("Margins", "Wide");
+    let type_over = |window: &mut Window, old: &str, new: &str| {
+        window.click_label(old);
+        window.key(egui::Key::A, Modifiers::COMMAND);
+        window.type_text(new);
+    };
+    type_over(&mut window, "48", "1");
+    assert_eq!(window.st.settings.note_margins, Margins::WIDE, "nothing moves while a length is typed");
+    window.type_text(".5 in");
+    window.key(egui::Key::Enter, Modifiers::NONE);
+    assert_eq!(window.st.settings.note_margins, Margins { top: 108.0, ..Margins::WIDE });
+    // The menu stays open for the next side, and a length stays in range.
+    type_over(&mut window, "108", "9 in");
+    window.key(egui::Key::Enter, Modifiers::NONE);
+    assert_eq!(window.st.settings.note_margins, Margins { top: 300.0, ..Margins::WIDE });
+    window.click(window.position("Notes"));
+    assert!(window.control_of("Margins").is_positive());
+    assert!(window.visible("Custom") && !window.visible("Top"));
+    assert_eq!(window.st.settings.paper_margins, PaperMargins::NORMAL, "paper has its own");
+
+    window.scroll_until("Paper margins", -240.0);
+    window.click_row("Paper margins", "Normal");
+    window.click_last("Narrow");
+    assert_eq!(window.st.settings.paper_margins, PaperMargins::NARROW);
+    assert!(window.st.settings_dirty);
+}
+
+#[test]
 fn search_finds_every_setting_that_the_pages_show() {
     use crate::{caret::{Shape, Tint}, model::{DueStart, ImageStorage}};
     let mut window = Window::new("index", egui::vec2(1180.0, 760.0));

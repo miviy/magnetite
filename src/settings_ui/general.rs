@@ -124,7 +124,7 @@ pub(super) fn appearance(ui: &mut Ui, s: &mut Settings, d: &Settings, integrated
         row(ui, "Corners", None, &mut s.corner_radius, d.corner_radius, |ui, v| {
             slider(ui, v, theme::CORNERS, " pt", 1.0)
         });
-        let help = "Makes everything bigger or smaller. The zoom keys change it too.";
+        let help = "Makes everything bigger or smaller. The zoom keys change it too, except while a note is open: there they zoom the note.";
         row(ui, "Zoom", Some(help), &mut s.zoom, d.zoom, super::zoom_slider);
         row(ui, "Sidebar width", Some("You can also drag the sidebar\u{2019}s edge."), &mut s.sidebar_width, d.sidebar_width, |ui, v| {
             slider(ui, v, 160.0..=420.0, " pt", 1.0)
