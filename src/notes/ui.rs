@@ -2186,6 +2186,15 @@ fn refresh_outline(cache: &mut OutlineCache, note: &OpenNote, format: Format) {
         return;
     }
     cache.items = format.outline(&note.text);
+    if format == Format::Markdown {
+        // As the page shows them; one that is only a picture keeps its source.
+        for (_, title, _) in &mut cache.items {
+            let shown = crate::notes::markdown::visible_inline(title);
+            if !shown.trim().is_empty() {
+                *title = shown;
+            }
+        }
+    }
     cache.format = format;
     cache.rel.clone_from(&note.rel);
     cache.len = note.text.len();
@@ -3931,6 +3940,23 @@ mod tests {
         // Mismatched char doesn't close.
         assert!(editor::outline("```\n~~~\n# y\n").is_empty());
         assert!(editor::outline("").is_empty());
+    }
+
+    /// The panel shows headings as the page does; links to them keep using
+    /// the headings as written.
+    #[test]
+    fn the_outline_panel_shows_no_markup() {
+        let text = "# The **Silk** Road\n## `x` and [a map](m.md)\n### ![pic](p.png)\n";
+        let mut note = OpenNote { rel: "Silk.md".into(), text: text.into(), saved_hash: 1, last_edit: None, disk_mtime: None, checkpoint: None };
+        let mut cache = OutlineCache::default();
+        refresh_outline(&mut cache, &note, Format::Markdown);
+        let titles = |cache: &OutlineCache| cache.items.iter().map(|h| h.1.clone()).collect::<Vec<_>>();
+        assert_eq!(titles(&cache), ["The Silk Road", "x and a map", "![pic](p.png)"]);
+        assert_eq!(cache.items.iter().map(|h| h.2).collect::<Vec<_>>(), editor::outline(text).iter().map(|h| h.2).collect::<Vec<_>>());
+        note.rel = "Silk.tex".into();
+        note.text = "\\section{A \\emph{b}}\n".into();
+        refresh_outline(&mut cache, &note, Format::Latex);
+        assert_eq!(titles(&cache), ["A b"]);
     }
 
     fn dir(rel: &str) -> NoteEntry {
