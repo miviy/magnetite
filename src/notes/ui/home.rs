@@ -276,10 +276,17 @@ fn snippet_of(text: &str, title: &str, markdown: bool) -> String {
         }
     }
     let mut out = String::new();
+    let mut fence = Default::default();
     for line in lines {
-        if !markdown {
+        let open = fence;
+        let code = markdown && crate::notes::markdown::fenced_line(line, &mut fence);
+        if code && open != fence {
+            // The marks around a code block, and the name of its language.
+            continue;
+        }
+        if !markdown || code {
             // Plain text and code keep every character; only lines join.
-            let plain = line.trim();
+            let plain = if code { crate::notes::markdown::quote_prefix(line).1.trim() } else { line.trim() };
             if !plain.is_empty() {
                 if !out.is_empty() {
                     out.push(' ');
@@ -987,6 +994,9 @@ mod tests {
         assert_eq!(snippet_of(text, "Meeting notes", true), "Monday sync. Ship the redesign. Follow up");
         assert_eq!(snippet_of("", "Empty", true), "");
         assert_eq!(snippet_of("# Title only\n", "Title only", true), "");
+        // Code as it is written, without the marks around it.
+        let code = "Try this:\n```python\n__x__ = [1]\n```\n> ```\n> y\n> ```\nDone\n";
+        assert_eq!(snippet_of(code, "x", true), "Try this: __x__ = [1] y. Done");
         let long = "word ".repeat(100);
         for markdown in [true, false] {
             let cut = snippet_of(&long, "x", markdown);

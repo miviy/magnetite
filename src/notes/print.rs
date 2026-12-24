@@ -65,13 +65,14 @@ impl Medium {
     }
 }
 
-/// What a page is made for: what lays it out, the paper's margins and the
-/// look of its lists.
+/// What a page is made for: what lays it out, the paper's margins, the look of
+/// its lists, and whether code is in colour.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Paper {
     pub medium: Medium,
     pub margins: PaperMargins,
     pub lists: ListLook,
+    pub colour: bool,
 }
 
 impl Paper {
@@ -127,8 +128,8 @@ fn print_text(st: &mut AppState, text: &str, rel: &str, format: Format, root: &P
     #[cfg(test)]
     return PRINTED.with_borrow_mut(|printed| printed.push(text.to_owned()));
     let title = format::label(rel).to_owned();
-    let margins = st.settings.paper_margins;
-    let html = |medium| page(text, rel, format, root, Paper { medium, margins, lists });
+    let (margins, colour) = (st.settings.paper_margins, st.settings.code_blocks.highlight);
+    let html = |medium| page(text, rel, format, root, Paper { medium, margins, lists, colour });
     let native = cfg!(target_os = "macos") && print_natively(&html(Medium::TextView), &title, margins).is_ok();
     if native {
         return;
@@ -163,7 +164,7 @@ pub(crate) fn page(text: &str, rel: &str, format: Format, root: &Path, paper: Pa
             content.push_str(&html::escape(format::stem(rel)));
             content.push_str("</h1>\n");
         }
-        content.push_str(&html::body(source, paper.lists, &mut |alt, dest| picture(source, alt, dest, root, rel, paper, &mut budget)));
+        content.push_str(&html::body(source, paper.lists, paper.colour, &mut |alt, dest| picture(source, alt, dest, root, rel, paper, &mut budget)));
     };
     match format {
         Format::Markdown => markdown_page(text, &mut content),
@@ -175,7 +176,7 @@ pub(crate) fn page(text: &str, rel: &str, format: Format, root: &Path, paper: Pa
             // Every space and line break as written. HTML drops a line break
             // right after `<pre>`: this one goes, and a first blank line stays.
             content.push_str(&format!("</p>\n<pre class=\"{class}\">\n"));
-            content.push_str(&html::escape(text));
+            html::code(&mut content, text, format.language().filter(|_| paper.colour));
             content.push_str("</pre>\n");
         }
     }
@@ -514,6 +515,13 @@ pre.code { font-size: 9.5{u}; background: #f3f3f3; padding: 6{u} 8{u}; }
 pre.text { font-family: inherit; font-size: {body}{u}; }
 code { font-size: 0.9em; background: #f0f0f0; }
 pre code { font-size: 1em; background: transparent; }
+.c { color: #666; }
+.s, .a { color: #20692c; }
+.n { color: #944400; }
+.k { color: #7728a8; }
+.t { color: #0a6270; }
+.f { color: #1d4db3; }
+.r { color: #ab231b; }
 mark { background: #ffe584; color: #000; }
 a, u { color: #0b4fa8; text-decoration: underline; }
 table { border-collapse: collapse; margin: 0 0 0.8em 0; }
@@ -547,7 +555,7 @@ mod tests {
     use super::*;
 
     fn on(medium: Medium) -> Paper {
-        Paper { medium, margins: PaperMargins::default(), lists: ListLook::default() }
+        Paper { medium, margins: PaperMargins::default(), lists: ListLook::default(), colour: true }
     }
 
     fn tmp(tag: &str) -> PathBuf {
@@ -628,10 +636,14 @@ mod tests {
     #[test]
     fn code_and_plain_text_print_exactly_as_written() {
         let root = Path::new("/nowhere");
-        let code = page("fn main() {\n    if a < b && c { }  \n}\n\n", "src/main.rs", Format::of("main.rs").unwrap(), root, on(Medium::Browser));
+        let rust = |colour| page("fn main() {\n    if a < b && c { }  \n}\n\n", "src/main.rs", Format::of("main.rs").unwrap(), root, Paper { colour, ..on(Medium::Browser) });
+        let code = rust(false);
         assert!(code.contains("<p class=\"file\">main.rs</p>"), "{code}");
         // Trailing spaces and the blank line at the end are kept.
         assert!(code.contains("<pre class=\"code\">\nfn main() {\n    if a &lt; b &amp;&amp; c { }  \n}\n\n</pre>"), "{code}");
+        let code = rust(true);
+        let main = "<span class=\"k\">fn</span> <span class=\"f\">main</span>() {\n    <span class=\"k\">if</span> a &lt; b &amp;&amp; c { }  \n}\n\n";
+        assert!(code.contains(&format!("<pre class=\"code\">\n{main}</pre>")), "{code}");
         let text = page("# not a heading here", "List.txt", Format::Text, root, on(Medium::Browser));
         assert!(text.contains("<pre class=\"text\">\n# not a heading here</pre>"));
         // The line break HTML drops after `<pre>` is not the note's own.

@@ -364,6 +364,9 @@ pub(crate) fn render(
     let mut offset = 0;
     let mut fence = Fences::default();
     let mut nesting = Nesting::default();
+    // Code blocks so far, which keeps each one's place when it is scrolled.
+    let mut blocks = 0usize;
+    let view = ui.id();
     while let Some((index, line)) = input.next() {
         let start = offset;
         offset += line.chars().count();
@@ -373,8 +376,10 @@ pub(crate) fn render(
             .vertical(|ui| {
                 if code {
                     nesting.other(line);
-                    // Code inside a block quote is shown without its quote markers.
+                    // Code inside a block quote is shown without its quote markers
+                    // and, in a list, without the item's indentation.
                     let depth = super::fence_depth(fence);
+                    let column = fence.column();
                     let mut code = String::new();
                     while let Some((_, next)) = input.peek() {
                         if depth > 0 && super::quote_prefix(next).0 < depth {
@@ -388,28 +393,13 @@ pub(crate) fn render(
                         if fence.is_none() {
                             break;
                         }
-                        let mut body = next;
-                        for _ in 0..depth {
-                            body = super::quote_prefix_once(body);
-                        }
-                        code.push_str(body);
+                        code.push_str(super::code_line(next.trim_end_matches(['\r', '\n']), depth, column));
+                        code.push('\n');
                     }
                     // A code block covers the rules behind it.
-                    egui::Frame::new()
-                        .fill(style.code_bg)
-                        .inner_margin(8.0 * zoom)
-                        .corner_radius(5.0)
-                        .show(ui, |ui| {
-                            ui.set_min_width(ui.available_width());
-                            ui.add(
-                                Label::new(
-                                    egui::RichText::new(code.trim_end_matches('\n'))
-                                        .monospace()
-                                        .size(style.size),
-                                )
-                                .wrap(),
-                            );
-                        });
+                    let id = view.with(("code", blocks));
+                    blocks += 1;
+                    style.code.show(ui, id, super::fence_info(line), code.trim_end_matches('\n'));
                     return;
                 }
                 let b = classify(line);

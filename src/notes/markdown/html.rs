@@ -8,7 +8,10 @@ use std::collections::VecDeque;
 
 use super::reading::{decode_pipes, separator_row, table_cells, unescape};
 use super::{classify, fenced_line, inline, lists::Nesting, Block, Fences, Ink, List, Span, Structure};
-use crate::notes::bullets::{Bullet, ListLook};
+use crate::notes::{
+    bullets::{Bullet, ListLook},
+    syntax::{self, Language, Tok},
+};
 
 /// Text with `&`, `<`, `>` and quotes escaped for HTML text and attributes.
 pub(crate) fn escape(s: &str) -> String {
@@ -32,6 +35,32 @@ fn escape_into(out: &mut String, s: &str) {
     }
 }
 
+/// `code` with the parts of it that have a colour in `language` marked: the
+/// class of a [`Tok`] is the first letter of its name, "k" for a keyword.
+pub(crate) fn code(out: &mut String, code: &str, language: Option<&Language>) {
+    let mut at = 0;
+    for (range, tok) in language.map(|l| syntax::spans(l, code)).unwrap_or_default() {
+        let class = match tok {
+            Tok::Comment => 'c',
+            Tok::String => 's',
+            Tok::Number => 'n',
+            Tok::Keyword => 'k',
+            Tok::Type => 't',
+            Tok::Function => 'f',
+            Tok::Added => 'a',
+            Tok::Removed => 'r',
+        };
+        escape_into(out, &code[at..range.start]);
+        out.push_str("<span class=\"");
+        out.push(class);
+        out.push_str("\">");
+        escape_into(out, &code[range.clone()]);
+        out.push_str("</span>");
+        at = range.end;
+    }
+    escape_into(out, &code[at..]);
+}
+
 /// How far a list item's text sits right of where its mark starts, in ems,
 /// at the least: wrapped lines line up under the text, and a nested item's
 /// mark under its parent's text. Items numbered 10 and up get more room
@@ -46,8 +75,9 @@ const MAX_DEPTH: usize = 6;
 /// `None` to show the alt text instead.
 pub(crate) type Pictures<'a> = dyn FnMut(&str, &str) -> Option<String> + 'a;
 
-/// The HTML of `text` (the inside of `<body>`).
-pub(crate) fn body(text: &str, lists: ListLook, pictures: &mut Pictures<'_>) -> String {
+/// The HTML of `text` (the inside of `<body>`). `colour`: whether the code
+/// in it is in colour.
+pub(crate) fn body(text: &str, lists: ListLook, colour: bool, pictures: &mut Pictures<'_>) -> String {
     let mut out = String::with_capacity(text.len() * 2);
     let mut lines = text.split_inclusive('\n').peekable();
     let mut fence = Fences::default();
@@ -87,7 +117,9 @@ pub(crate) fn body(text: &str, lists: ListLook, pictures: &mut Pictures<'_>) -> 
         if code {
             // The fence line itself isn't shown; a fence inside a quote ends with it.
             let depth = super::fence_depth(fence);
+            let column = fence.column();
             out.push_str("<pre class=\"code\"><code>");
+            let mut block = String::new();
             let mut first = true;
             while let Some(next) = lines.peek().copied() {
                 if depth > 0 && super::quote_prefix(next).0 < depth {
@@ -100,16 +132,15 @@ pub(crate) fn body(text: &str, lists: ListLook, pictures: &mut Pictures<'_>) -> 
                 if fence.is_none() {
                     break;
                 }
-                let mut body = next.trim_end_matches(['\r', '\n']);
-                for _ in 0..depth {
-                    body = super::quote_prefix_once(body);
-                }
+                let body = super::code_line(next.trim_end_matches(['\r', '\n']), depth, column);
                 if !first {
-                    out.push('\n');
+                    block.push('\n');
                 }
                 first = false;
-                escape_into(&mut out, body);
+                block.push_str(body);
             }
+            let language = syntax::of_block(super::fence_info(line)).filter(|_| colour);
+            self::code(&mut out, &block, language);
             out.push_str("</code></pre>\n");
             continue;
         }
@@ -380,7 +411,7 @@ mod tests {
     use crate::notes::bullets::Bullets;
 
     fn html(text: &str) -> String {
-        body(text, ListLook::default(), &mut |_, _| None)
+        body(text, ListLook::default(), true, &mut |_, _| None)
     }
 
     #[test]
@@ -432,7 +463,7 @@ mod tests {
     fn lists_print_with_the_chosen_look() {
         let text = "- one\n  - two\n    - three\n      - four\n- [x] done\n";
         let lists = ListLook { bullets: Bullets([Bullet::Star, Bullet::Dash, Bullet::Arrow]), cross_out: false, ..Default::default() };
-        let out = body(text, lists, &mut |_, _| None);
+        let out = body(text, lists, true, &mut |_, _| None);
         for item in ["\u{2605}\u{a0}</span>one", "\u{2013}\u{a0}</span>two", "\u{2192}\u{a0}</span>three", "\u{2605}\u{a0}</span>four"] {
             assert!(out.contains(item), "{item} in {out}");
         }
@@ -512,11 +543,18 @@ mod tests {
     #[test]
     fn code_blocks_keep_their_text_exactly() {
         let out = html("before\n```rust\nlet a = 1 < 2;\n  **not bold**\n```\nafter\n");
-        assert!(out.contains("<pre class=\"code\"><code>let a = 1 &lt; 2;\n  **not bold**</code></pre>"), "{out}");
+        let code = "<span class=\"k\">let</span> a = <span class=\"n\">1</span> &lt; <span class=\"n\">2</span>;\n  **not bold**";
+        assert!(out.contains(&format!("<pre class=\"code\"><code>{code}</code></pre>")), "{out}");
+        // Without colours, or in no language there are colours for.
+        let plain = "<pre class=\"code\"><code>let a = 1 &lt; 2;</code></pre>\n";
+        assert_eq!(body("```rust\nlet a = 1 < 2;\n```\n", ListLook::default(), false, &mut |_, _| None), plain);
+        assert_eq!(html("```\nlet a = 1 < 2;\n```\n"), plain);
         assert!(out.starts_with("<p>before</p>\n"));
         assert!(out.ends_with("<p>after</p>\n"));
         // An unclosed fence runs to the end of the note.
         assert!(html("```\nopen").contains("<code>open</code>"));
+        // In a list, the item's indentation isn't part of the code.
+        assert!(html("- a\n  ```\n  b\n    c\n  ```\n").contains("<code>b\n  c</code>"));
     }
 
     #[test]
@@ -533,7 +571,7 @@ mod tests {
     fn images_come_from_the_finder_or_show_their_alt_text() {
         let note = "Look: ![Cell|300](cell.png) and ![](gone.png)\n";
         let mut asked = Vec::new();
-        let out = body(note, ListLook::default(), &mut |alt, dest| {
+        let out = body(note, ListLook::default(), true, &mut |alt, dest| {
             asked.push((alt.to_owned(), dest.to_owned()));
             (dest == "cell.png").then(|| "<img src=\"data:image/png;base64,AA\">".to_owned())
         });

@@ -2623,6 +2623,48 @@ pub(crate) fn remove_block(doc: &Doc, block: usize) -> Change {
     Change { text: head.to_owned(), caret: Caret::Source(head.len()) }
 }
 
+/// Give code block `block` another info string, which names its language.
+/// The caret stays where it is.
+pub(crate) fn set_code_info(doc: &Doc, block: usize, info: &str) -> Option<String> {
+    let Blk { range, kind: Kind::Code(_) } = doc.blocks.get(block)? else { return None };
+    let line = &doc.src[range.clone()];
+    let line = &line[..line.find(['\r', '\n']).unwrap_or(line.len())];
+    let marks = line.len() - line.trim_start().trim_start_matches(['`', '~']).len();
+    let rest = &line[marks..];
+    // Spaces between the fence and its info string stay.
+    let gap = rest.len() - rest.trim_start().len();
+    let at = range.start + marks + if gap < rest.len() { gap } else { 0 };
+    Some(format!("{}{info}{}", &doc.src[..at], &doc.src[range.start + line.len()..]))
+}
+
+/// Put the lines of `blocks` in a code block with this info string: as they
+/// are written, without the backslashes that keep text from being markup.
+/// Returns the note and how many characters of code there are.
+pub(crate) fn wrap_code(doc: &Doc, blocks: std::ops::RangeInclusive<usize>, info: &str) -> Option<(String, usize)> {
+    let (first, last) = (doc.blocks.get(*blocks.start())?, doc.blocks.get(*blocks.end())?);
+    let lines: Vec<String> = doc
+        .blocks
+        .get(blocks)?
+        .iter()
+        .map(|b| {
+            let source = &doc.src[b.range.clone()];
+            if matches!(b.kind, Kind::Text(_)) { super::unescaped(source) } else { source.to_owned() }
+        })
+        .collect();
+    let code = lines.join(doc.newline);
+    let (block, at) = crate::notes::code::block(&code, info, doc.newline);
+    let n = block[at].chars().count();
+    Some((format!("{}{block}{}", &doc.src[..first.range.start], &doc.src[last.range.end..]), n))
+}
+
+/// Turn code block `block` into lines of text that read the same.
+pub(crate) fn code_to_text(doc: &Doc, block: usize) -> Option<Change> {
+    let Blk { range, kind: Kind::Code(code) } = doc.blocks.get(block)? else { return None };
+    let lines: Vec<String> = doc.src[code.body.clone()].split('\n').map(|l| plain_line(l.strip_suffix('\r').unwrap_or(l))).collect();
+    let text = format!("{}{}{}", &doc.src[..range.start], lines.join(doc.newline), &doc.src[range.end..]);
+    Some(Change { text, caret: Caret::Source(range.start) })
+}
+
 /// Insert an empty text line after `block` (or before it), with `text`.
 pub(crate) fn insert_line(doc: &Doc, block: usize, below: bool, text: &str) -> Change {
     let nl = doc.newline;
@@ -2636,6 +2678,11 @@ pub(crate) fn insert_line(doc: &Doc, block: usize, below: bool, text: &str) -> C
         let new = format!("{}{}{nl}{}", &doc.src[..start], escape_line_start(&escape_text(text)), &doc.src[start..]);
         Change { text: new, caret: Caret::Field(FieldKey::body(block), text.chars().count()) }
     }
+}
+
+/// A whole line of plain text, escaped so it reads back as typed.
+fn plain_line(text: &str) -> String {
+    escape_line_start(&escape_text(text)).into_owned()
 }
 
 /// The matches of `query` (as [`super::matches`] finds them) in the text
@@ -3775,5 +3822,37 @@ mod tests {
         let c = doc.rich(key).content;
         assert_eq!(link_extent(&c, 0), Some(0..13));
         assert_eq!(markdown(&c), "<https://a.org><https://b.org>");
+    }
+
+    #[test]
+    fn a_code_blocks_language_changes_in_its_own_line_only() {
+        let set = |text: &str, info: &str| set_code_info(&Doc::parse(text), 1, info).unwrap();
+        assert_eq!(set("a\n```\nb\n```\nc", "rust"), "a\n```rust\nb\n```\nc");
+        assert_eq!(set("a\n```py\nb\n```\nc", ""), "a\n```\nb\n```\nc");
+        assert_eq!(set("a\r\n  ~~~  py  \r\nb\r\n  ~~~\r\nc", "go"), "a\r\n  ~~~  go\r\nb\r\n  ~~~\r\nc");
+        assert_eq!(set("a\n```", "go"), "a\n```go");
+        assert_eq!(set_code_info(&Doc::parse("a\nb"), 1, "go"), None);
+        assert_eq!(set_code_info(&Doc::parse("a\nb"), 7, "go"), None);
+    }
+
+    #[test]
+    fn lines_go_into_a_code_block_and_out_again() {
+        for nl in ["\n", "\r\n"] {
+            // An escaped character is the character itself in code.
+            let text = ["# T", "let a = \\*b;", "", "- c", "end"].join(nl);
+            let (wrapped, n) = wrap_code(&Doc::parse(&text), 1..=3, "rust").unwrap();
+            let code = ["let a = *b;", "", "- c"].join(nl);
+            assert_eq!(wrapped, ["# T", "```rust", &code, "```", "end"].join(nl));
+            assert_eq!(n, code.chars().count());
+            // Back out, it reads the same: what would be markup is escaped.
+            let doc = Doc::parse(&wrapped);
+            let c = code_to_text(&doc, 1).unwrap();
+            let doc = Doc::parse(&c.text);
+            let shown: Vec<String> = (1..4).map(|b| doc.rich(FieldKey::body(b)).content.text).collect();
+            assert_eq!(shown, ["let a = *b;", "", "- c"]);
+            assert!(doc.blocks.iter().skip(1).all(|b| matches!(&b.kind, Kind::Text(p) if p.style == LineStyle::default())), "{}", c.text);
+            assert!(c.text.ends_with(&format!("{nl}end")) && !c.text.replace("\r\n", "").contains(if nl == "\n" { '\r' } else { '\n' }));
+        }
+        assert!(code_to_text(&Doc::parse("a"), 0).is_none());
     }
 }

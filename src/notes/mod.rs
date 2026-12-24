@@ -1,6 +1,7 @@
 //! Notes: Markdown notes and other text documents, their file store,
 //! editor and UI.
 pub mod bullets;
+mod code;
 pub mod count;
 pub mod editor;
 pub mod format;
@@ -18,6 +19,7 @@ pub mod page;
 mod paper;
 pub mod print;
 pub mod store;
+pub(crate) mod syntax;
 pub mod ui;
 
 /// Canonically equivalent spellings that differ only in letter case: a

@@ -76,7 +76,7 @@ impl SettingsTab {
             Self::Layout => "Choose which sections and controls appear in your workspace.",
             Self::Tasks => "Task lists, what each task shows, the board and the matrix.",
             Self::Calendar => "The calendar's views, its time grid and new events.",
-            Self::Notes => "Writing, documents, daily notes, links and pictures.",
+            Self::Notes => "Writing, code, documents, daily notes, links and pictures.",
             Self::Focus => "Focus sessions and breaks, and what the timer shows.",
             Self::Notifications => "Desktop alerts for reminders and the focus timer.",
             Self::Shortcuts => "Change, add or remove the keys for any action.",
@@ -152,6 +152,12 @@ pub(super) const INDEX: &[Entry] = &[
     e(T::Appearance, "Advanced colours", "Success", "color theme green saved"),
     e(T::Appearance, "Advanced colours", "Warning", "color theme yellow orange due soon"),
     e(T::Appearance, "Advanced colours", "Danger", "color theme red overdue errors delete"),
+    e(T::Appearance, "Advanced colours", "Code keywords", "color theme syntax highlighting"),
+    e(T::Appearance, "Advanced colours", "Code strings", "color theme syntax highlighting quotes"),
+    e(T::Appearance, "Advanced colours", "Code numbers", "color theme syntax highlighting"),
+    e(T::Appearance, "Advanced colours", "Code functions", "color theme syntax highlighting"),
+    e(T::Appearance, "Advanced colours", "Code types", "color theme syntax highlighting variables"),
+    e(T::Appearance, "Advanced colours", "Code comments", "color theme syntax highlighting"),
     e(T::Appearance, "Advanced colours", "Share colours", "color theme copy paste import export"),
     e(T::Appearance, "Advanced colours", "Reset colours", "color theme default restore"),
     e(T::Appearance, "Interface", "Density", "compact comfortable roomy spacing padding"),
@@ -227,6 +233,13 @@ pub(super) const INDEX: &[Entry] = &[
     e(T::Notes, "Word count", "Count selected text", "selection words characters counter"),
     e(T::Notes, "Word count", "Count formatting symbols", "markdown latex markup words characters counter"),
     e(T::Notes, "Word count", "Reading speed", "reading time words per minute wpm"),
+    e(T::Notes, "Code blocks", "Colour code", "syntax highlighting color language programming"),
+    e(T::Notes, "Code blocks", "Language and copy button", "syntax hover bar programming"),
+    e(T::Notes, "Code blocks", "Line numbers", "gutter programming"),
+    e(T::Notes, "Code blocks", "Wrap long lines", "scroll sideways horizontal programming"),
+    e(T::Notes, "Code blocks", "Code size", "font text monospace programming"),
+    e(T::Notes, "Code blocks", "Indent with", "tab key spaces indentation programming"),
+    e(T::Notes, "Code blocks", "New code blocks", "default language syntax highlighting programming"),
     e(T::Notes, "Documents", "New notes", "format markdown text latex"),
     e(T::Notes, "Documents", "Markdown in plain text", "txt"),
     e(T::Notes, "Daily notes", "Notebook", "daily journal folder name"),
@@ -440,6 +453,7 @@ pub(super) fn reset(tab: SettingsTab, s: &mut Settings, d: &Settings) {
             s.count_markup = d.count_markup;
             s.reading_wpm = d.reading_wpm;
             s.editor_show_backlinks = d.editor_show_backlinks;
+            s.code_blocks.clone_from(&d.code_blocks);
             s.note_format.clone_from(&d.note_format);
             s.markdown_in_text = d.markdown_in_text;
             s.daily_notebook.clone_from(&d.daily_notebook);

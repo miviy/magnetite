@@ -135,6 +135,13 @@ pub struct Colors {
     pub success: Color32,
     pub warning: Color32,
     pub danger: Color32,
+    /// The parts of code (see `notes::syntax::Tok`).
+    pub keyword: Color32,
+    pub string: Color32,
+    pub number: Color32,
+    pub function: Color32,
+    pub types: Color32,
+    pub comment: Color32,
 }
 
 /// A built-in theme.
@@ -172,10 +179,16 @@ pub enum Token {
     Success,
     Warning,
     Danger,
+    Keyword,
+    String,
+    Number,
+    Function,
+    Type,
+    Comment,
 }
 
 impl Token {
-    pub const ALL: [Token; 11] = [
+    pub const ALL: [Token; 17] = [
         Token::Accent,
         Token::Base,
         Token::Sidebar,
@@ -187,6 +200,12 @@ impl Token {
         Token::Success,
         Token::Warning,
         Token::Danger,
+        Token::Keyword,
+        Token::String,
+        Token::Number,
+        Token::Function,
+        Token::Type,
+        Token::Comment,
     ];
 
     /// Saved in `settings.json`; never renamed.
@@ -203,6 +222,12 @@ impl Token {
             Token::Success => "success",
             Token::Warning => "warning",
             Token::Danger => "danger",
+            Token::Keyword => "code_keyword",
+            Token::String => "code_string",
+            Token::Number => "code_number",
+            Token::Function => "code_function",
+            Token::Type => "code_type",
+            Token::Comment => "code_comment",
         }
     }
 
@@ -223,6 +248,12 @@ impl Token {
             Token::Success => "Success",
             Token::Warning => "Warning",
             Token::Danger => "Danger",
+            Token::Keyword => "Code keywords",
+            Token::String => "Code strings",
+            Token::Number => "Code numbers",
+            Token::Function => "Code functions",
+            Token::Type => "Code types",
+            Token::Comment => "Code comments",
         }
     }
 
@@ -240,6 +271,12 @@ impl Token {
             Token::Success => "Saved marks and tasks due today",
             Token::Warning => "Tasks due soon and warnings",
             Token::Danger => "Overdue tasks, errors and delete buttons",
+            Token::Keyword => "Words of the language, such as if and return",
+            Token::String => "Text in quotes",
+            Token::Number => "Numbers, and values such as true",
+            Token::Function => "Functions, commands and the names in data",
+            Token::Type => "Types, and variables such as $HOME",
+            Token::Comment => "Comments in code",
         }
     }
 
@@ -256,6 +293,12 @@ impl Token {
             Token::Success => c.success,
             Token::Warning => c.warning,
             Token::Danger => c.danger,
+            Token::Keyword => c.keyword,
+            Token::String => c.string,
+            Token::Number => c.number,
+            Token::Function => c.function,
+            Token::Type => c.types,
+            Token::Comment => c.comment,
         }
     }
 
@@ -272,6 +315,12 @@ impl Token {
             Token::Success => c.success = v,
             Token::Warning => c.warning = v,
             Token::Danger => c.danger = v,
+            Token::Keyword => c.keyword = v,
+            Token::String => c.string = v,
+            Token::Number => c.number = v,
+            Token::Function => c.function = v,
+            Token::Type => c.types = v,
+            Token::Comment => c.comment = v,
         }
     }
 }
@@ -543,6 +592,12 @@ fn visuals(c: &Colors, dark: bool, corners: f32) -> Visuals {
     v.selection.bg_fill = c.accent.gamma_multiply(if dark { 0.42 } else { 0.3 });
     v.selection.stroke = Stroke::new(1.0, strong);
     v
+}
+
+/// Behind the code of a code block: closer to the page than the fill of code
+/// in a line, as the block has a border too.
+pub fn code_fill(c: &Colors, dark: bool) -> Color32 {
+    mix(c.base, c.text, if dark { 0.05 } else { 0.035 })
 }
 
 /// Background of the current item in any list: a sidebar row, a task row,

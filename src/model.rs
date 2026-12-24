@@ -1383,6 +1383,53 @@ pub struct Settings {
     pub count_markup: bool,
     /// Words read in a minute (read through [`Settings::reading_speed`]).
     pub reading_wpm: u32,
+
+    /// Code blocks in notes.
+    pub code_blocks: CodeBlocks,
+}
+
+/// How code blocks in notes look, and what typing in one does. Read through
+/// `notes::code`, which falls back where a hand-edited value makes no sense.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct CodeBlocks {
+    /// Colour code by its language, in code files too.
+    pub highlight: bool,
+    /// The language and the copy button always show above the code; off, they
+    /// show over it while the pointer is on it.
+    pub bar: bool,
+    pub line_numbers: bool,
+    /// Lines too long for the page go on below instead of scrolling sideways.
+    pub wrap: bool,
+    /// Size of the code, as a share of the note text's ([`CODE_SIZE_PCT`]).
+    pub size: u8,
+    /// What Tab types: [`CODE_INDENTS`].
+    pub indent: String,
+    /// The language of a new code block: a `notes::syntax` id, empty for
+    /// plain text, or [`CODE_LANGUAGE_LAST`].
+    pub language: String,
+}
+
+/// Size of code as a share of the note text's, in percent.
+pub const CODE_SIZE_PCT: std::ops::RangeInclusive<u8> = 60..=140;
+/// What Tab types in a code block, by the id saved: what the block or its
+/// language uses, or always the same.
+pub const CODE_INDENTS: [(&str, &str); 4] = [("auto", "Automatic"), ("2", "2 spaces"), ("4", "4 spaces"), ("tab", "Tab")];
+/// New code blocks take the language of the one before them in the note.
+pub const CODE_LANGUAGE_LAST: &str = "last";
+
+impl Default for CodeBlocks {
+    fn default() -> Self {
+        Self {
+            highlight: true,
+            bar: true,
+            line_numbers: false,
+            wrap: false,
+            size: 95,
+            indent: CODE_INDENTS[0].0.to_owned(),
+            language: CODE_LANGUAGE_LAST.to_owned(),
+        }
+    }
 }
 
 /// Slowest and fastest reading speed, in words a minute.
@@ -1682,6 +1729,7 @@ impl Default for Settings {
             count_selection: true,
             count_markup: false,
             reading_wpm: 240,
+            code_blocks: CodeBlocks::default(),
         }
     }
 }

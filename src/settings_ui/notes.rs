@@ -1,4 +1,4 @@
-//! The Notes page: writing, the note page, documents, daily notes, links,
+//! The Notes page: writing, the note page, code blocks, documents, daily notes, links,
 //! pictures, saving, and the formatting toolbar of each kind of document.
 
 use eframe::egui::{self, Key, Modifiers, Response, Ui};
@@ -9,10 +9,11 @@ use super::controls::{
 };
 use crate::customize::{self, LayoutItem, SidebarLayout, Tool};
 use crate::model::{
-    clean_notebook_name, ImageDisplay, ImageStorage, Settings, DEFAULT_DAILY_NOTEBOOK, IMAGE_MAX_HEIGHT, IMAGE_WIDTH_PCT, LIST_INDENT_PCT,
-    NOTES_RESCAN_QUICK, NOTES_RESCAN_SECS, NOTE_FONT_SIZE, NOTE_WIDTH, READING_WPM,
+    clean_notebook_name, CodeBlocks, ImageDisplay, ImageStorage, Settings, CODE_INDENTS, CODE_LANGUAGE_LAST, CODE_SIZE_PCT,
+    DEFAULT_DAILY_NOTEBOOK, IMAGE_MAX_HEIGHT, IMAGE_WIDTH_PCT, LIST_INDENT_PCT, NOTES_RESCAN_QUICK, NOTES_RESCAN_SECS, NOTE_FONT_SIZE,
+    NOTE_WIDTH, READING_WPM,
 };
-use crate::notes::{count::Count, format::Kind};
+use crate::notes::{count::Count, format::Kind, syntax};
 use crate::notes::page::{Margins, PaperMargins, MARGIN, PAPER_MARGIN, ZOOM};
 use crate::shortcuts::Chord;
 
@@ -105,6 +106,7 @@ pub(super) fn page(ui: &mut Ui, s: &mut Settings, d: &Settings) {
         switch_row(ui, "Linked notes", Some(help), &mut s.editor_show_backlinks, d.editor_show_backlinks);
     });
     word_count(ui, s, d);
+    code_blocks(ui, &mut s.code_blocks, &d.code_blocks);
     group(ui, "Documents", |ui| {
         let help = "The format of new notes, notes made from links and, in Markdown or plain text, daily notes \
                     and templates. Any other kind is a click away in the + menu.";
@@ -202,6 +204,43 @@ fn word_count(ui: &mut Ui, s: &mut Settings, d: &Settings) {
         let help = "For the reading time. Most people read 200 to 300 words a minute.";
         row(ui, "Reading speed", Some(help), &mut s.reading_wpm, d.reading_wpm, |ui, v| number(ui, v, READING_WPM, " words/min", 1.0));
     });
+}
+
+/// How code blocks look, and what typing in one does.
+fn code_blocks(ui: &mut Ui, s: &mut CodeBlocks, d: &CodeBlocks) {
+    group(ui, "Code blocks", |ui| {
+        let help = "Keywords, strings and comments in colours of the theme, by the block's language. In code files too.";
+        switch_row(ui, "Colour code", Some(help), &mut s.highlight, d.highlight);
+        let help = "The block's language, a click away from another one, and a button that copies the code.";
+        row(ui, "Language and copy button", Some(help), &mut s.bar, d.bar, |ui, v| {
+            menu(ui, v, &[(true, "Always shown", ""), (false, "When pointing at the code", "")])
+        });
+        switch_row(ui, "Line numbers", Some("Beside the code. They are not part of it."), &mut s.line_numbers, d.line_numbers);
+        let help = "Lines wider than the page go on below. Off, the code scrolls sideways.";
+        switch_row(ui, "Wrap long lines", Some(help), &mut s.wrap, d.wrap);
+        row(ui, "Code size", Some("Compared to the note's text."), &mut s.size, d.size, |ui, v| slider(ui, v, CODE_SIZE_PCT, "%", 1.0));
+        let help = "What Tab types in code. Automatic follows the code already in the block, then its language.";
+        row(ui, "Indent with", Some(help), &mut s.indent, d.indent.clone(), |ui, v| pick_id(ui, v, &CODE_INDENTS));
+        let help = "The language a new code block starts with.";
+        row(ui, "New code blocks", Some(help), &mut s.language, d.language.clone(), |ui, v| {
+            let mut options = vec![(CODE_LANGUAGE_LAST, "Like the one before"), ("", syntax::PLAIN)];
+            options.extend(syntax::all().iter().map(|l| (l.id, l.name)));
+            pick_id(ui, v, &options)
+        });
+    });
+}
+
+/// A menu of choices saved by id. One this version doesn't know shows as
+/// the first, as which it works.
+fn pick_id(ui: &mut Ui, value: &mut String, options: &[(&str, &str)]) -> egui::Response {
+    let shown = options.iter().position(|(id, _)| id == value).unwrap_or(0);
+    let mut at = shown;
+    let items: Vec<(usize, &str, &str)> = options.iter().enumerate().map(|(i, (_, label))| (i, *label, "")).collect();
+    let response = menu(ui, &mut at, &items);
+    if at != shown {
+        options[at].0.clone_into(value);
+    }
+    response
 }
 
 /// Where images dropped on a note are kept, and how notes show them.
