@@ -18,7 +18,7 @@ use crate::icons::{self, Icon};
 use crate::theme;
 use crate::views::{self, DragTask};
 use crate::customize::{LayoutItem, TaskNav};
-use crate::shortcuts::{Action, Active, Scope};
+use crate::shortcuts::{Action, Active, Chord, Scope};
 use crate::widgets::{self, NavMark};
 use crate::reorder::{self, SidebarDrag, TaskRow};
 
@@ -1867,6 +1867,10 @@ impl MagnetiteApp {
 impl eframe::App for MagnetiteApp {
     fn raw_input_hook(&mut self, ctx: &egui::Context, input: &mut egui::RawInput) {
         self.st.wheel = self.scrolling.prepare(ctx, input, &self.st.settings);
+        let recording = self.st.recording_shortcut.is_some();
+        crate::clipboard::free_alt_keys(input, |key, modifiers| {
+            recording || Chord::from_event(key, modifiers).is_some_and(|c| self.st.keymap.binds(c, &Scope::ALL))
+        });
     }
 
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {

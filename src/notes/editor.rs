@@ -11,6 +11,7 @@ mod suggest;
 mod toolbar;
 
 use std::{
+    borrow::Cow,
     ops::Range,
     path::{Path, PathBuf},
     sync::Arc,
@@ -32,11 +33,20 @@ use super::{
     },
     format::Format,
     latex, lines,
-    markdown::{self, commands, Block, List, Style},
+    markdown::{
+        self, commands, from_html,
+        rich::{
+            insert,
+            look::{self, Look as TextLook, Restyle},
+            Caret, Doc, FieldKind,
+        },
+        Block, List, Style,
+    },
     paper,
-    store::{hash_str, OpenNote},
+    store::{hash_str, OpenNote, MAX_EDIT_BYTES},
 };
 use crate::caret;
+use crate::clipboard::{self, Pastes};
 use crate::customize::Tool;
 use crate::model::{ImageDisplay, Settings};
 use crate::shortcuts::{Action as Shortcut, Active, Chord, Keymap, Scope};
@@ -67,6 +77,8 @@ pub struct EditorState {
     paragraph: Option<ParagraphAtCaret>,
     composing: bool,
     deferred_input: Vec<egui::Event>,
+    pastes: Pastes,
+    painter: Painter,
     /// Reading mode was requested while typed input was still queued.
     toggle_after_input: bool,
     rename_after_input: bool,
@@ -201,6 +213,68 @@ fn keep_in_place(ui: &egui::Ui, now: f32, y: f32) {
     }
 }
 
+/// The format painter. What it picked up in one note goes into others too.
+#[derive(Clone, Copy, Default)]
+struct Painter {
+    look: Option<TextLook>,
+    painting: Painting,
+}
+
+/// Whether text the mouse selects is painted.
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum Painting {
+    #[default]
+    Off,
+    Once,
+    /// Until it is turned off.
+    Keep,
+}
+
+impl Painter {
+    fn on(self) -> bool {
+        self.painting != Painting::Off
+    }
+
+    /// Run the part of `action` that is the painter's own (`pick` gives the
+    /// look of the selection), and return the look to give the selection.
+    fn take(&mut self, action: Action, pick: impl FnOnce() -> Option<TextLook>) -> Option<TextLook> {
+        match action {
+            Action::Tool(Tool::Painter) if self.on() => self.painting = Painting::Off,
+            Action::KeepPainting if self.on() => self.painting = Painting::Keep,
+            Action::Tool(Tool::Painter) | Action::KeepPainting | Action::CopyFormatting => {
+                // Code has no formatting to pick up.
+                let look = pick()?;
+                self.look = Some(look);
+                match action {
+                    Action::CopyFormatting => {}
+                    Action::KeepPainting => self.painting = Painting::Keep,
+                    _ => self.painting = Painting::Once,
+                }
+            }
+            Action::PasteFormatting => return self.look,
+            Action::Paint => return self.look.filter(|_| self.on()),
+            _ => {}
+        }
+        None
+    }
+
+    /// Something was painted.
+    fn painted(&mut self) {
+        if self.painting == Painting::Once {
+            self.painting = Painting::Off;
+        }
+    }
+}
+
+/// What `action` does to the formatting of the text selected, if that is
+/// what it does.
+fn restyling(action: Action, painter: &mut Painter, settings: &Settings, pick: impl FnOnce() -> Option<TextLook>) -> Option<Restyle> {
+    if action == Action::Tool(Tool::ClearFormatting) {
+        return Some(Restyle::Clear { headings: settings.clear_headings, lists: settings.clear_lists, links: settings.clear_links });
+    }
+    painter.take(action, pick).map(|look| Restyle::Paint { look, lines: settings.paint_lines })
+}
+
 impl EditorState {
     /// An editor outside the active section no longer draws frames.
     pub fn trim_hidden_images(&mut self, ctx: &egui::Context) {
@@ -233,6 +307,8 @@ impl EditorState {
             format: self.format,
             reset_scroll: [true; 2],
             images: std::mem::take(&mut self.images),
+            pastes: std::mem::take(&mut self.pastes),
+            painter: self.painter,
             ..Self::default()
         };
     }
@@ -455,7 +531,7 @@ pub(super) fn toolbar(ui: &mut egui::Ui, note: &OpenNote, ed: &mut EditorState, 
     crate::icons::separator(ui);
     let budget = budget - (ui.cursor().left() - start);
     let level = caret_level(note, ed);
-    if let Some(action) = toolbar::show(ui, ed.format, level, tools, budget, keymap) {
+    if let Some(action) = toolbar::show(ui, ed.format, level, ed.painter.on(), tools, budget, keymap) {
         ed.pending = Some(action);
     }
 }
@@ -616,6 +692,9 @@ pub struct EditorOutput {
     /// Found files that weren't linked: their image was deleted or changed
     /// while the file was copied.
     pub missed: usize,
+    /// Text wasn't pasted: with it the document could no longer be opened
+    /// here ([`MAX_EDIT_BYTES`]).
+    pub too_large: bool,
     /// Image requests the notes UI carries out (open, reveal, relink).
     pub images: Vec<Request>,
     /// A link to a note that doesn't exist was inserted from the
@@ -879,7 +958,8 @@ fn may_change_text_or_selection(event: &egui::Event) -> bool {
 }
 
 /// TextEdit owns the caret. If a cursor move or edit and an editor command arrive
-/// together, let TextEdit apply the earlier events before running the command.
+/// together, let TextEdit apply the earlier events before running the command
+/// (or a paste, whose text depends on where it goes).
 /// Around Windows line endings, a one-character move after an edit waits too.
 fn order_editor_input(ui: &egui::Ui, deferred: &mut Vec<egui::Event>, keymap: &Keymap, text: &str) {
     use egui::Event;
@@ -895,6 +975,7 @@ fn order_editor_input(ui: &egui::Ui, deferred: &mut Vec<egui::Event>, keymap: &K
                 if modifiers.command || (matches!(key, Key::Enter | Key::Tab)
                     && (*modifiers == Modifiers::NONE || *modifiers == Modifiers::SHIFT))
                     || Chord::from_event(*key, *modifiers).is_some_and(|c| keymap.binds(c, &[Scope::Note, Scope::Editor])))
+                || matches!(event, Event::Paste(_))
                 || stranded == Some(index);
             if earlier_edit && command {
                 *deferred = input.events.split_off(index);
@@ -906,6 +987,49 @@ fn order_editor_input(ui: &egui::Ui, deferred: &mut Vec<egui::Event>, keymap: &K
     if !deferred.is_empty() {
         ui.ctx().request_repaint();
     }
+}
+
+/// What to say when [`EditorOutput::too_large`].
+pub const TOO_LARGE: &str = "That's too much text for one document, so it wasn't pasted. Magnetite edits documents of up to 2 MB.";
+
+/// Whether `text` can be opened again after a paste of `pasted` bytes over
+/// `replaced`. A document already too large can still shrink.
+fn has_room(text: &str, replaced: usize, pasted: usize) -> bool {
+    pasted < replaced || (text.len() + pasted).saturating_sub(replaced) as u64 <= MAX_EDIT_BYTES
+}
+
+/// What a paste of `text` over `selection` puts into a document's source, and
+/// the characters it replaces, if not just those.
+fn pasted(format: Format, source: &str, selection: &Range<usize>, text: &str, plain: bool, pastes: &Pastes) -> Option<(Range<usize>, String)> {
+    let markdown = format == Format::Markdown;
+    let there = |text: String| (selection.clone(), text);
+    if plain {
+        return match pastes.plain(text) {
+            Cow::Owned(text) => Some(there(text)),
+            Cow::Borrowed(_) => None,
+        };
+    }
+    let range = commands::byte_range(source, selection.clone());
+    // A web address pasted over selected text links it.
+    if !range.is_empty() && commands::is_web_url(text) && matches!(format, Format::Markdown | Format::Latex) {
+        let selected = &source[range];
+        return Some(there(if markdown { commands::link_markup(selected, text) } else { latex::href(selected, text) }));
+    }
+    let html = clipboard::html(text).filter(|_| markdown)?;
+    let doc = Doc::parse(source);
+    let cell = match doc.locate(range.start) {
+        Caret::Field(key, _) => match doc.field_kind(key) {
+            Some(FieldKind::Literal) => return None,
+            kind => kind == Some(FieldKind::Cell),
+        },
+        _ => false,
+    };
+    let new = from_html::markdown(&html, text, cell)?;
+    if cell {
+        return Some(there(new.replace('|', "\\|")));
+    }
+    let (range, new) = insert::source(source, range, &new);
+    Some((commands::selection_after(source, range), new))
 }
 
 const MD_CODE_BLOCK: &str = "```\ncode\n```";
@@ -969,6 +1093,8 @@ fn format_action(format: Format, action: Action, text: &mut String, selection: R
             (_, Tool::Outdent) => lines::outdent(text, selection, format.indent()),
             _ => selection,
         },
+        // The painter's (see `restyling`).
+        Action::KeepPainting | Action::Paint | Action::CopyFormatting | Action::PasteFormatting => selection,
     }
 }
 
@@ -1053,6 +1179,7 @@ pub fn show(
     crate::spell::check(note_look.spell_check);
     let format = ed.format;
     let markdown = format == Format::Markdown;
+    let mut painting = false;
     // Only Markdown is edited formatted; other formats show their source.
     let wanted = markdown && !note_look.markdown;
     // Typing still queued in the mode being left is written there first:
@@ -1102,6 +1229,10 @@ pub fn show(
     let area = ui.available_rect_before_wrap();
     ed.zoomed.area = Some(area);
     let body_focused = if formatted { ed.focused && !is_reading(ed) } else { ui.memory(|m| m.has_focus(id)) };
+    if body_focused && !is_reading(ed) {
+        let waiting = if formatted { ed.rich.queued() } else { !ed.deferred_input.is_empty() };
+        ui.input(|i| ed.pastes.arrived(&i.events, i.modifiers, waiting));
+    }
     if formatted && body_focused {
         // Typing queued last frame comes first, as in source editing.
         ed.rich.replay(ui);
@@ -1197,6 +1328,17 @@ pub fn show(
             scroll_to = ed.jump.take();
         }
     }
+    if ed.painter.on() {
+        // The painter is for writing in Markdown, and Escape puts it down.
+        let escaped = consume(ui, Modifiers::NONE, Key::Escape);
+        if escaped || is_reading(ed) || !markdown {
+            ed.painter.painting = Painting::Off;
+            // Escape took focus from the text before anything saw it.
+            ed.focus_body |= escaped && ed.focused;
+        } else {
+            painting = true;
+        }
+    }
     if !is_reading(ed) && ed.find.open && consume(ui, Modifiers::NONE, Key::Escape) {
         ed.find.open = false;
         ed.focus_body = true;
@@ -1215,6 +1357,9 @@ pub fn show(
         let caret = formatted::show(ui, note, ed, root, settings, note_look, keymap, active, palette_open, links, scroll_to, hold, &mut output);
         if dragging_files {
             view::drop_overlay(ui, area, caret, ui.visuals().hyperlink_color);
+        }
+        if painting && ui.rect_contains_pointer(area) {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::Crosshair);
         }
         finish(ui, note, ed, &mut output);
         return output;
@@ -1285,21 +1430,33 @@ pub fn show(
                         output.changed = true;
                     }
                 }
-                if !ed.selection.is_empty() && matches!(format, Format::Markdown | Format::Latex) {
-                    ui.input_mut(|i| {
-                        for event in &mut i.events {
-                            if let egui::Event::Paste(url) = event {
-                                if commands::is_web_url(url) {
-                                    let selected = &note.text
-                                        [commands::byte_range(&note.text, ed.selection.clone())];
-                                    *url = if markdown { commands::link_markup(selected, url) } else { latex::href(selected, url) };
-                                }
-                            }
-                            if may_change_text_or_selection(event) {
-                                break;
-                            }
+                // What a paste replaces beside the selection.
+                let mut wider = None;
+                ui.input_mut(|i| {
+                    // Behind another edit or caret move a paste waits for
+                    // the next frame.
+                    if let Some(egui::Event::Paste(text)) = i.events.iter_mut().find(|e| may_change_text_or_selection(e)) {
+                        let plain = ed.pastes.next_is_plain(settings.editor_paste_plain);
+                        let crlf = lines::newline_at(&note.text, 0) == Some("\r\n");
+                        let fits = |over: &Range<usize>, new: &str| {
+                            // As long as it gets with the document's line endings.
+                            let added = if crlf { new.matches('\n').count() - new.matches("\r\n").count() } else { 0 };
+                            has_room(&note.text, commands::byte_range(&note.text, over.clone()).len(), new.len() + added)
+                        };
+                        if let Some((over, new)) =
+                            pasted(format, &note.text, &ed.selection, text, plain, &ed.pastes).filter(|(over, new)| fits(over, new))
+                        {
+                            *text = new;
+                            wider = Some(over).filter(|over| *over != ed.selection);
+                        } else if !fits(&ed.selection, text) {
+                            text.clear();
+                            output.too_large = true;
                         }
-                    });
+                    }
+                });
+                if let Some(over) = wider {
+                    select(ui.ctx(), id, &over);
+                    ed.selection = over;
                 }
             }
             ui.input(|i| {
@@ -1327,7 +1484,18 @@ pub fn show(
         } else if let Some(action) = action {
             checkpoint(ui.ctx(), id, &note.text, &ed.selection);
             let before = hash_str(&note.text);
-            ed.selection = format_action(format, action, &mut note.text, ed.selection.clone());
+            let selection = ed.selection.clone();
+            let pick = || look::pick_source(&note.text, &selection);
+            ed.selection = match restyling(action, &mut ed.painter, settings, pick) {
+                Some(how) => {
+                    let new = look::restyle_source(&mut note.text, selection.clone(), how, action == Action::Paint);
+                    if action == Action::Paint && new.is_some() {
+                        ed.painter.painted();
+                    }
+                    new.unwrap_or(selection)
+                }
+                None => format_action(format, action, &mut note.text, selection),
+            };
             output.changed |= before != hash_str(&note.text);
             scroll_to = Some(ed.selection.end);
             ed.focus_body = true;
@@ -1580,6 +1748,10 @@ pub fn show(
                             response.clone().on_hover_ui_at_pointer(|ui| view::preview(ui, e, &mut pics));
                         }
                     }
+                }
+                if painting && (response.clicked() || response.drag_stopped()) {
+                    ed.pending = Some(Action::Paint);
+                    ui.ctx().request_repaint();
                 }
                 if response.clicked() {
                     if let Some(pos) = response
@@ -2791,7 +2963,76 @@ mod tests {
             vec![Event::Text("new ".into()), Event::Paste(url.into())],
             Modifiers::NONE,
         );
+        h.frame(Vec::new(), Modifiers::NONE);
         assert_eq!(h.note.text, format!("new {url}"));
+    }
+
+    #[test]
+    fn a_paste_never_makes_a_document_too_large_to_open() {
+        let most = MAX_EDIT_BYTES as usize;
+        assert!(has_room("ab", 0, most - 2) && !has_room("ab", 0, most - 1) && has_room("ab", 1, most - 1));
+        // One that already is can shrink.
+        assert!(has_room(&"a".repeat(most + 9), 3, 2));
+        for rel in ["a.md", "a.txt"] {
+            let mut h = Harness::document(rel, "ab");
+            h.key(Modifiers::SHIFT, Key::ArrowLeft);
+            h.frame(vec![Event::Paste("x".repeat(most))], Modifiers::COMMAND);
+            assert!(h.note.text == "ab" && h.out.too_large, "{} bytes", h.note.text.len());
+            h.frame(vec![Event::Paste("xy".into())], Modifiers::COMMAND);
+            assert!(h.note.text == "axy" && !h.out.too_large);
+            // Line breaks grow to the document's.
+            let mut h = Harness::document(rel, "a\r\nb");
+            h.frame(vec![Event::Paste("x\n".repeat(most / 3 + 1))], Modifiers::COMMAND);
+            assert!(h.note.text == "a\r\nb" && h.out.too_large, "{} bytes", h.note.text.len());
+        }
+    }
+
+    #[test]
+    fn source_pastes_fit_the_line_they_go_into() {
+        let paste = |note: &str, back: usize, html: &str, text: &str| {
+            let mut h = Harness::document("a.md", note);
+            for _ in 0..back {
+                h.key(Modifiers::NONE, Key::ArrowLeft);
+            }
+            clipboard::COPIED.set(Some((html.into(), text.into())));
+            h.frame(vec![Event::Paste(text.into())], Modifiers::COMMAND);
+            h.frame(Vec::new(), Modifiers::NONE);
+            h.frame(vec![Event::Text("!".into())], Modifiers::NONE);
+            h.note.text
+        };
+        // A cell keeps its pipes.
+        assert_eq!(paste("| a | b |\n| --- | --- |", 20, "<b>x|y</b>", "x|y"), "| a**x\\|y**! | b |\n| --- | --- |");
+        // A list takes the place of an empty item.
+        let list = "<ol><li>x</li><li>y</li></ol>";
+        assert_eq!(paste("- a\n  - \n- b", 4, list, "x\ny"), "- a\n  1. x\n  2. y!\n- b");
+    }
+
+    #[test]
+    fn source_pastes_write_formatting_as_markdown() {
+        let (html, text) = ("<h2>Plan</h2><p>a <b>b</b></p>", "Plan\n\na b");
+        let pasted = |rel: &str, note: &str, before: Vec<Event>, modifiers: Modifiers| {
+            let mut h = Harness::document(rel, note);
+            clipboard::COPIED.set(Some((html.into(), text.into())));
+            let events = before.into_iter().chain([Event::Paste(text.into())]).collect();
+            h.frame(events, modifiers);
+            h.frame(Vec::new(), Modifiers::NONE);
+            h.note.text
+        };
+        let plain = Modifiers::COMMAND | Modifiers::SHIFT;
+        assert_eq!(pasted("a.md", "", vec![], Modifiers::COMMAND), "## Plan\n\na **b**");
+        assert_eq!(pasted("a.md", "", vec![], plain), text);
+        assert_eq!(pasted("a.md", "", vec![Event::Text("x".into())], Modifiers::COMMAND), "x\n## Plan\n\na **b**");
+        assert_eq!(pasted("a.md", "x\r\n", vec![], Modifiers::COMMAND), "x\r\n## Plan\r\n\r\na **b**");
+        assert_eq!(pasted("a.md", "```\nx", vec![], Modifiers::COMMAND), format!("```\nx{text}"));
+        // Only Markdown has a way to write it.
+        for rel in ["a.txt", "a.tex", "a.rs"] {
+            assert_eq!(pasted(rel, "", vec![], Modifiers::COMMAND), text);
+        }
+        // A web address links the selection unless it is to be plain.
+        let mut h = Harness::new("label");
+        h.key(Modifiers::COMMAND, Key::A);
+        h.frame(vec![Event::Paste("https://a.b".into())], plain);
+        assert_eq!(h.note.text, "https://a.b");
     }
 
     #[test]

@@ -18,7 +18,8 @@ Magnetite is a memory-frugal productivity app in Rust built on **eframe/egui 0.3
   `objc2-app-kit`) is named for its types. On Windows, `windows-sys` (already built for eframe) makes
   the print folders private to the user and reaches the spell checking API. On Linux, spell checking
   loads Enchant at run time with `dlopen` (through `libc`), so it's not a build or package dependency.
-  `minisign-verify` (no dependencies of its own) checks update signatures.
+  `minisign-verify` (no dependencies of its own) checks update signatures. `arboard` (already built
+  for eframe's own copy and paste) reads the formatted text another app copied.
 * **Correctness first.** No panics on user data: no `unwrap()` on anything derived from user input
   or files, careful char vs byte indexing (text is UTF-8; egui cursors are *char* indices).
 * Polished UX: consistent spacing, hover tooltips, keyboard support, empty states.
@@ -1086,6 +1087,43 @@ numbers in place.
   (the galley cache key includes `LinkIndex::generation` only for fields containing `[`), and a
   typed `[[name]]` or `[[name|text]]` becomes a link as its own undo step. Notebook paper rules
   come from the laid-out rows, table row bottoms and block bottoms.
+
+### Pasting, clearing and copying formatting
+
+* egui only ever hands over the clipboard's plain text, so `clipboard::html` asks `arboard` for the
+  HTML that goes with it when a paste arrives, and uses it only if that copy's plain text is the
+  text pasted. A bare web address is never looked up. RTF is not read: apps that offer nothing else
+  (some of the Mac's own) paste as plain text. On Linux `arboard` asks the X11 clipboard: under
+  Wayland the formatting is there only while the desktop shares its clipboard with X11. Its
+  `wayland-data-control` feature would read Wayland's own at the cost of several more crates.
+* A paste that would make a document too large to open again (`MAX_EDIT_BYTES`) is refused with a
+  message (`EditorOutput::too_large`); formatting that doesn't fit where the plain text does is left
+  out.
+* `markdown/from_html.rs` turns that HTML into Markdown. **It is untrusted.** It is read as text
+  only: no script, style sheet, frame or form is kept, nothing is fetched, a link stays only with an
+  http, https or mailto address, and a picture becomes its description, linked to its web address if
+  it has one. Characters Markdown would read as markup are escaped. Its limits (input size, nesting,
+  table size, output size) are constants at the top; past one it returns `None` and the plain text
+  is pasted instead. It goes through the HTML once, so its time grows with the size of the copy.
+* `editor_paste_plain` says which paste the paste key does and Shift does the other. egui-winit
+  turns every command+V into `Event::Paste` whatever else is held, so `clipboard::Pastes` keeps the
+  Shift state each paste arrived with, in order, for pastes that wait a frame behind typing. Text
+  Magnetite itself copied is Markdown (`Pastes::copied` remembers a hash of it, never the text), so
+  a plain paste of it is its visible text (`insert::unformatted`).
+* The same quirk hides command+Alt+C and V, the painter's keys. `clipboard::free_alt_keys`, called
+  from `App::raw_input_hook`, turns those events back into keys while a shortcut uses them. When the
+  clipboard holds no text there is no event at all, so Paste formatting's default key does nothing
+  then; the painter button still works.
+* `markdown/rich/insert.rs` puts either kind of paste into a formatted note, and
+  `markdown/rich/look.rs` does Clear formatting and the format painter (`Restyle`) for both editors:
+  `Target` works out the fields and whole lines a selection covers, `pick` reads the look at a caret
+  or selection, and headings and lists change through `commands::Lines::Style`. The source editor
+  goes through `restyle_source`.
+* The painter's look lives in `EditorState::painter`, so it goes from note to note. While it is
+  painting, a mouse selection or a click on a word paints when the button is let go; it stops after
+  one unless the button was double-clicked, and on Escape.
+* A toolbar saved by an earlier version gets new default tools only if it was the default of its
+  time (`customize::update_toolbar`, `Settings::toolbar_version`).
 
 ## The strip under a document (`notes/ui/footer.rs`, `notes/count.rs`)
 

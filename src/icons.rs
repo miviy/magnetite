@@ -40,6 +40,8 @@ pub enum Icon {
     Redo,
     Indent,
     Outdent,
+    ClearFormatting,
+    Painter,
     // Navigation and app chrome.
     Sun,
     Calendar,
@@ -371,6 +373,23 @@ fn shapes(painter: &Painter, center: Pos2, icon: Icon, color: Color32) -> Vec<Sh
                 color,
                 Stroke::NONE,
             ));
+        }
+        Icon::ClearFormatting => {
+            // A T with a line through it.
+            let top = r.top() + 1.6;
+            out.push(Shape::line(vec![pos2(r.left() + 2.6, top + 1.8), pos2(r.left() + 2.6, top), pos2(r.right() - 2.6, top), pos2(r.right() - 2.6, top + 1.8)], stroke));
+            out.push(Shape::line_segment([pos2(c.x, top), pos2(c.x, r.bottom() - 1.2)], stroke));
+            out.push(Shape::line_segment([r.left_bottom() + vec2(0.4, -2.2), r.right_top() + vec2(-0.4, 5.0)], fine));
+        }
+        Icon::Painter => {
+            // A paint roller: the roll, its arm and the handle.
+            let roll = Rect::from_min_max(pos2(r.left() + 0.6, r.top() + 0.8), pos2(r.right() - 3.0, r.top() + 4.8));
+            out.push(Shape::rect_stroke(roll, 1.2, stroke, StrokeKind::Inside));
+            let (y, x) = (roll.center().y, r.right() - 0.6);
+            let mid = c.y + 1.0;
+            out.push(Shape::line(vec![pos2(roll.right(), y), pos2(x, y), pos2(x, mid), pos2(c.x - 0.8, mid), pos2(c.x - 0.8, mid + 1.6)], fine));
+            let handle = Rect::from_min_max(pos2(c.x - 2.0, mid + 1.6), pos2(c.x + 0.4, r.bottom() - 0.2));
+            out.push(Shape::rect_filled(handle, 0.8, color));
         }
         Icon::Chevron => {
             out.push(Shape::line(vec![pos2(c.x - 3.0, c.y - 1.5), pos2(c.x, c.y + 1.5), pos2(c.x + 3.0, c.y - 1.5)], fine));

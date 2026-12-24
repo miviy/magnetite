@@ -20,6 +20,8 @@ use crate::notes::lines;
 use eframe::egui::TextFormat;
 use std::{borrow::Cow, ops::Range, rc::Rc};
 
+pub(crate) mod insert;
+pub(crate) mod look;
 mod span;
 pub(crate) use span::{copy_span, delete_span, on_fields, paste_items, Span, Spot};
 
@@ -509,6 +511,8 @@ pub(crate) fn markdown(c: &Content) -> String {
                 let next = chars.get(i + 1).copied();
                 let escape = match ch {
                     '\\' | '*' | '_' | '`' | '[' | ']' => true,
+                    // Right before a link it would make a picture of it.
+                    '!' => c.attr.get(i + 1).is_some_and(|a| matches!(a.link.as_deref(), Some(Link::Url(_)))),
                     '~' | '=' => next == Some(ch) || prev == Some(ch),
                     '<' => chars[i + 1..].starts_with(&['h', 't', 't', 'p']),
                     _ => false,
@@ -615,7 +619,7 @@ fn open_mark(out: &mut String, open: &mut Vec<(u8, &'static str)>, mark: u8) {
 
 /// Escape a line's first character when it would start a heading, list,
 /// quote, divider, table or code fence.
-fn escape_line_start(s: &str) -> Cow<'_, str> {
+pub(super) fn escape_line_start(s: &str) -> Cow<'_, str> {
     let body = s.trim_start_matches([' ', '\t']);
     let at = s.len() - body.len();
     let digits = body.bytes().take_while(u8::is_ascii_digit).count();
@@ -682,7 +686,7 @@ pub(crate) fn parse_line(line: &str) -> LineParts {
 }
 
 /// The marker that gives a line `style` (nothing for plain text).
-fn line_prefix(style: LineStyle, number: usize) -> String {
+pub(super) fn line_prefix(style: LineStyle, number: usize) -> String {
     let mut s = " ".repeat(style.indent);
     match style.list {
         Some(List::Bullet) => s.push_str("- "),
@@ -1374,6 +1378,43 @@ fn line_text(prefix: &str, suffix: &str, style: LineStyle, want: &Content, empty
     ways.into_iter()
         .find(|line| line_reading(line, style).is_some_and(|r| r.empty_links <= empty_links && r.content.text == want.text))
         .unwrap_or(plain)
+}
+
+/// Text no reading rule applies to, wherever a line has it.
+fn no_markup(text: &str) -> bool {
+    text.trim_start().starts_with(char::is_alphabetic)
+        && !text.contains(['\\', '*', '_', '`', '[', ']', '~', '=', '<', '#', '|'])
+        && !text.contains("http")
+}
+
+/// A new line of `style` that shows `want` (`number` in a numbered list),
+/// if there is a way to write one.
+pub(super) fn new_line(style: LineStyle, number: usize, want: &Content) -> Option<String> {
+    let prefix = line_prefix(style, number);
+    if !want.styled() {
+        let line = prefix.clone() + &want.text;
+        if no_markup(&want.text) || line_reads_as(&line, style, want, 0) {
+            return Some(line);
+        }
+    }
+    // Nearly always right, and cheaper than writing it every way.
+    let mut line = format!("{prefix}{}", markdown(want));
+    if style.heading > 0 && line.ends_with('#') {
+        // Hashes that end a heading don't show.
+        line.insert(line.trim_end_matches('#').len(), '\\');
+    }
+    if line_reads_as(&line, style, want, 0) {
+        return Some(line);
+    }
+    line_with(&prefix, "", style, want, 0, &[])
+}
+
+/// A new cell's Markdown showing `want`, if there is a way to write one.
+pub(super) fn new_cell(want: &Content) -> Option<String> {
+    if no_markup(&want.text) && !want.styled() {
+        return Some(want.text.clone());
+    }
+    cell_with(want, 0, &[])
 }
 
 /// What a cell written as `c` shows, if it stays one cell.

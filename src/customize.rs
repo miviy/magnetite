@@ -241,6 +241,9 @@ pub enum Tool {
     Strikethrough,
     Code,
     Highlight,
+    ClearFormatting,
+    /// Picks formatting up and gives it to the text selected next.
+    Painter,
     Bullets,
     Numbers,
     Checklist,
@@ -272,6 +275,8 @@ impl LayoutItem for Tool {
         Tool::Strikethrough,
         Tool::Code,
         Tool::Highlight,
+        Tool::ClearFormatting,
+        Tool::Painter,
         Tool::Bullets,
         Tool::Numbers,
         Tool::Checklist,
@@ -298,6 +303,8 @@ impl LayoutItem for Tool {
             Tool::Strikethrough => "strikethrough",
             Tool::Code => "code",
             Tool::Highlight => "highlight",
+            Tool::ClearFormatting => "clear_formatting",
+            Tool::Painter => "format_painter",
             Tool::Bullets => "bullets",
             Tool::Numbers => "numbers",
             Tool::Checklist => "checklist",
@@ -325,6 +332,8 @@ impl LayoutItem for Tool {
             Tool::Strikethrough => "Strikethrough",
             Tool::Code => "Inline code",
             Tool::Highlight => "Highlight",
+            Tool::ClearFormatting => "Clear formatting",
+            Tool::Painter => "Format painter",
             Tool::Bullets => "Bulleted list",
             Tool::Numbers => "Numbered list",
             Tool::Checklist => "Checklist",
@@ -350,7 +359,9 @@ impl Tool {
     pub fn group(self) -> u8 {
         match self {
             Tool::Style => 0,
-            Tool::Bold | Tool::Italic | Tool::Strikethrough | Tool::Code | Tool::Highlight | Tool::Math | Tool::Case => 1,
+            Tool::Bold | Tool::Italic | Tool::Strikethrough | Tool::Code | Tool::Highlight | Tool::ClearFormatting | Tool::Painter | Tool::Math | Tool::Case => {
+                1
+            }
             Tool::Bullets
             | Tool::Numbers
             | Tool::Checklist
@@ -392,9 +403,27 @@ impl ToolSet {
     }
 }
 
-/// The default Markdown toolbar (also the toolbar of earlier versions).
+/// The default Markdown toolbar.
 pub fn default_tools() -> Vec<String> {
     crate::notes::format::Kind::Markdown.default_tools().iter().map(|t| t.id().to_owned()).collect()
+}
+
+/// The version of the default toolbar settings are saved with.
+pub const TOOLBAR_VERSION: u8 = 1;
+
+/// Settings save the whole toolbar, so a tool added to the default one
+/// would never show: bring a toolbar nobody changed up to date. One with
+/// tools chosen for it stays as it is.
+pub fn update_toolbar(settings: &mut crate::model::Settings) {
+    if settings.toolbar_version >= TOOLBAR_VERSION {
+        return;
+    }
+    settings.toolbar_version = TOOLBAR_VERSION;
+    let new = [Tool::ClearFormatting, Tool::Painter].map(Tool::id);
+    let earlier = default_tools().into_iter().filter(|id| !new.contains(&id.as_str()));
+    if earlier.eq(settings.note_toolbar.iter().cloned()) {
+        settings.note_toolbar = default_tools();
+    }
 }
 
 /// The toolbar of a kind of document: the tools chosen for it, in order, or
@@ -493,11 +522,28 @@ mod tests {
     }
 
     #[test]
+    fn new_tools_join_a_toolbar_nobody_changed() {
+        use crate::model::Settings;
+        let earlier = "style bold italic strikethrough code highlight bullets numbers checklist quote indent outdent link table code_block divider date";
+        let saved = |tools: &str, version: u8| {
+            let mut s = Settings { note_toolbar: tools.split(' ').map(String::from).collect(), toolbar_version: version, ..Settings::default() };
+            update_toolbar(&mut s);
+            assert_eq!(s.toolbar_version, TOOLBAR_VERSION);
+            s.note_toolbar
+        };
+        assert_eq!(saved(earlier, 0), default_tools());
+        assert_eq!(saved("bold link", 0), ["bold", "link"]);
+        // Taken out since.
+        assert_eq!(saved(earlier, TOOLBAR_VERSION), earlier.split(' ').collect::<Vec<_>>());
+        let old: Settings = serde_json::from_str(r#"{"zoom": 1.0}"#).unwrap();
+        assert_eq!(old.toolbar_version, 0);
+    }
+
+    #[test]
     fn tool_lists_keep_order_and_drop_unknown_or_repeated_ids() {
         let ids = ["link", "bold", "sparkles", "bold", "table"].map(String::from);
         assert_eq!(tools(&ids), [Tool::Link, Tool::Bold, Tool::Table]);
-        // The Markdown toolbar of earlier versions stays the default.
-        assert_eq!(tools(&default_tools()), &Tool::ALL[..17]);
+        assert_eq!(tools(&default_tools()), &Tool::ALL[..19]);
         assert!(Tool::ALL.len() <= 32, "ToolSet holds one bit per tool");
         let set = ToolSet::of(&[Tool::Bold, Tool::Math]);
         assert!(set.contains(Tool::Math) && !set.contains(Tool::Italic));

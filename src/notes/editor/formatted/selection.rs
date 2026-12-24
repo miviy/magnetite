@@ -34,6 +34,10 @@ impl Sel {
             Focus::Span(s) => s.head,
         }
     }
+
+    pub(super) fn span(&self) -> Span {
+        if let Focus::Span(s) = self.focus { s } else { Span::new(self.anchor(), self.head()) }
+    }
 }
 
 /// Whether a key press goes to the start or end of the note.
@@ -226,6 +230,7 @@ impl Formatted {
         if !down {
             // Let go: up to where the button was let go, which may be new.
             self.drag = None;
+            self.released = true;
         }
         let Some(pos) = pos.filter(|_| moved) else { return };
         // Past the page's edge it selects up to what the edge shows, and
@@ -679,7 +684,7 @@ mod tests {
 
         /// What Copy puts on the clipboard.
         fn copied(&self) -> String {
-            self.f().copied().unwrap_or_default()
+            self.f().copied().unwrap_or_default().0
         }
     }
 
