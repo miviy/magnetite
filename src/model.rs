@@ -1047,6 +1047,8 @@ impl Default for TaskDetails {
 
 /// How long a message stays in the corner, in seconds.
 pub const TOAST_SECS: std::ops::RangeInclusive<f32> = 2.0..=20.0;
+/// Slowest and fastest scrolling, in percent.
+pub const SCROLL_SPEED: std::ops::RangeInclusive<f32> = 25.0..=400.0;
 /// How often Notes looks for changes made in other apps, in seconds.
 pub const NOTES_RESCAN_SECS: std::ops::RangeInclusive<u32> = 2..=120;
 /// Rescans more often than this cost noticeable CPU and disk time with many notes.
@@ -1220,6 +1222,13 @@ pub struct Settings {
     pub clock_24h: bool,
     /// No animations: menus, panels and scrolling change at once.
     pub reduce_motion: bool,
+    // Scrolling (read through `Settings::scroll_speed` and `wheel_glides`).
+    /// A mouse wheel's notch glides to its end instead of jumping there.
+    pub smooth_scrolling: bool,
+    /// How far a mouse wheel scrolls, in percent.
+    pub wheel_speed: f32,
+    /// How far a trackpad scrolls, in percent of what it sends.
+    pub trackpad_speed: f32,
     /// Seconds a message stays in the corner (errors stay twice as long).
     pub toast_secs: f32,
     /// What the top bar shows.
@@ -1399,6 +1408,17 @@ impl Settings {
         std::time::Duration::from_secs_f32(secs)
     }
 
+    /// How far a trackpad (or else a mouse wheel) scrolls: 1.0 is as sent.
+    pub fn scroll_speed(&self, trackpad: bool) -> f32 {
+        let percent = if trackpad { self.trackpad_speed } else { self.wheel_speed };
+        if percent.is_finite() { percent.clamp(*SCROLL_SPEED.start(), *SCROLL_SPEED.end()) / 100.0 } else { 1.0 }
+    }
+
+    /// Whether a mouse wheel glides: not with Reduce motion on.
+    pub fn wheel_glides(&self) -> bool {
+        self.smooth_scrolling && !self.reduce_motion
+    }
+
     /// How often Notes looks for changes made in other apps.
     pub fn notes_rescan(&self) -> std::time::Duration {
         let secs = self.notes_rescan_secs.clamp(*NOTES_RESCAN_SECS.start(), *NOTES_RESCAN_SECS.end());
@@ -1522,6 +1542,9 @@ impl Default for Settings {
             resume: None,
             clock_24h: false,
             reduce_motion: false,
+            smooth_scrolling: true,
+            wheel_speed: 100.0,
+            trackpad_speed: 100.0,
             toast_secs: 4.5,
             top_bar: TopBar::default(),
             focus_timer: true,
@@ -2781,6 +2804,7 @@ mod tests {
         let d = Settings::default();
         assert_eq!(old.startup_section, d.startup_section);
         assert_eq!((old.clock_24h, old.reduce_motion, old.focus_timer), (false, false, true));
+        assert_eq!((old.wheel_glides(), old.scroll_speed(false), old.scroll_speed(true)), (true, 1.0, 1.0));
         assert_eq!(old.top_bar, TopBar::default());
         assert_eq!(old.task_details, TaskDetails::default());
         assert_eq!(old.board_group, "status");
@@ -2848,12 +2872,13 @@ mod tests {
     #[test]
     fn hand_edited_settings_fall_back_to_safe_values() {
         let s: Settings = serde_json::from_str(
-            r#"{"startup_section":"elsewhere","toast_secs":100000,"notes_rescan_secs":0,"daily_notebook":"../../etc","board_group":"colour"}"#,
+            r#"{"startup_section":"elsewhere","wheel_speed":-50,"trackpad_speed":1e9,"toast_secs":100000,"notes_rescan_secs":0,"daily_notebook":"../../etc","board_group":"colour"}"#,
         )
         .unwrap();
         assert_eq!(s.start_section(), StartSection::Tasks);
         assert_eq!(s.toast_life(), std::time::Duration::from_secs(20));
         assert_eq!(s.notes_rescan(), std::time::Duration::from_secs(2));
+        assert_eq!((s.scroll_speed(false), s.scroll_speed(true)), (0.25, 4.0));
         assert_eq!(s.daily_notebook(), "Daily");
         let short = Settings { toast_secs: 0.0, notes_rescan_secs: u32::MAX, ..Settings::default() };
         assert_eq!(short.toast_life(), std::time::Duration::from_secs(2));

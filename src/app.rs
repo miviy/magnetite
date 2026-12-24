@@ -138,6 +138,7 @@ pub struct MagnetiteApp {
     /// Theme, accent, zoom (percent), reduce motion and the 24-hour clock
     /// as last applied to the style.
     applied_theme: Option<(ThemeChoice, [u8; 3], u32, bool, bool)>,
+    scrolling: crate::scroll::Scrolling,
     /// The themes, changed colours, corners, density and text cursor as last
     /// applied.
     applied_look: Option<Look>,
@@ -178,6 +179,7 @@ impl MagnetiteApp {
         let mut app = Self {
             st,
             applied_theme: None,
+            scrolling: Default::default(),
             applied_look: None,
             applied_tooltips: None,
             applied_fonts: None,
@@ -1859,6 +1861,10 @@ impl MagnetiteApp {
 }
 
 impl eframe::App for MagnetiteApp {
+    fn raw_input_hook(&mut self, ctx: &egui::Context, input: &mut egui::RawInput) {
+        self.st.wheel = self.scrolling.prepare(ctx, input, &self.st.settings);
+    }
+
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.sync_assistants(ctx);
         self.answer_assistants();

@@ -436,12 +436,22 @@ pub(super) fn number<T: egui::emath::Numeric>(ui: &mut Ui, value: &mut T, range:
 
 /// A slider with its value beside it, as wide as the other controls.
 pub(super) fn slider<T: egui::emath::Numeric>(ui: &mut Ui, value: &mut T, range: std::ops::RangeInclusive<T>, suffix: &str, step: f64) -> Response {
+    let decimals = if T::INTEGRAL { 0 } else { 1 };
+    sized_slider(ui, egui::Slider::new(value, range).step_by(step).max_decimals(decimals).suffix(suffix))
+}
+
+/// [`slider`] for a multiple of something: twice as much is as far from the
+/// middle as half as much.
+pub(super) fn scale_slider(ui: &mut Ui, value: &mut f32, range: std::ops::RangeInclusive<f32>, suffix: &str, step: f64) -> Response {
+    sized_slider(ui, egui::Slider::new(value, range).logarithmic(true).step_by(step).max_decimals(1).suffix(suffix))
+}
+
+fn sized_slider(ui: &mut Ui, slider: egui::Slider<'_>) -> Response {
     const VALUE_W: f32 = 64.0;
     let width = control_w(ui);
     ui.spacing_mut().interact_size.x = VALUE_W;
     ui.spacing_mut().slider_width = (width - VALUE_W - ui.spacing().item_spacing.x).max(40.0);
-    let decimals = if T::INTEGRAL { 0 } else { 1 };
-    ui.add(egui::Slider::new(value, range).clamping(egui::SliderClamping::Edits).step_by(step).max_decimals(decimals).suffix(suffix))
+    ui.add(slider.clamping(egui::SliderClamping::Edits))
 }
 
 /// A one-line text field, as wide as the other controls.

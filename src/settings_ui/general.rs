@@ -6,13 +6,13 @@ use eframe::egui::{self, Color32, Response, Ui};
 
 use super::controls::{
     action_row, apply_edit, button, card, choice, group, group_title, menu, notice, order_list, row, row_note, row_warning, rows_card,
-    slider, switch_row, switch_row_if, wide_row, Jump,
+    scale_slider, slider, switch_row, switch_row_if, wide_row, Jump,
 };
 use super::SettingsTab;
 use crate::caret::{self, Shape, Tint};
 use crate::customize::{LayoutItem, NoteNav, SidebarLayout, TaskNav};
 use crate::icons::{self, Icon};
-use crate::model::{Settings, StartSection, ThemeChoice, TOAST_SECS, TOOLTIP_DELAY_MS};
+use crate::model::{Settings, StartSection, ThemeChoice, SCROLL_SPEED, TOAST_SECS, TOOLTIP_DELAY_MS};
 use crate::theme::{self, Density, Theme, Token, THEMES};
 
 pub(super) fn general(ui: &mut Ui, s: &mut Settings, d: &Settings) {
@@ -62,6 +62,15 @@ pub(super) fn general(ui: &mut Ui, s: &mut Settings, d: &Settings) {
             };
             row_warning(ui, why);
         }
+    });
+    group(ui, "Scrolling", |ui| {
+        let help = "A mouse wheel glides instead of jumping. Trackpads always do.";
+        let still = s.reduce_motion.then_some("Reduce motion turns this off");
+        switch_row_if(ui, "Smooth scrolling", Some(help), &mut s.smooth_scrolling, d.smooth_scrolling, still);
+        row(ui, "Mouse wheel speed", None, &mut s.wheel_speed, d.wheel_speed, |ui, v| scale_slider(ui, v, SCROLL_SPEED, "%", 5.0));
+        // See `scroll::is_trackpad`.
+        let help = (!cfg!(target_os = "macos")).then_some("Also for a wheel that turns freely, without clicks.");
+        row(ui, "Trackpad speed", help, &mut s.trackpad_speed, d.trackpad_speed, |ui, v| scale_slider(ui, v, SCROLL_SPEED, "%", 5.0));
     });
 }
 
