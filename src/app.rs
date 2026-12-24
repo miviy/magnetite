@@ -108,6 +108,7 @@ struct Look {
     colors: std::collections::BTreeMap<String, std::collections::BTreeMap<String, String>>,
     corners: u32,
     density: String,
+    caret: crate::caret::CaretSettings,
 }
 
 impl Look {
@@ -118,6 +119,7 @@ impl Look {
             colors: s.theme_colors.clone(),
             corners: s.corner_radius.to_bits(),
             density: s.density.clone(),
+            caret: s.caret.clone(),
         }
     }
 
@@ -127,6 +129,7 @@ impl Look {
             && self.colors == s.theme_colors
             && self.corners == s.corner_radius.to_bits()
             && self.density == s.density
+            && self.caret == s.caret
     }
 }
 
@@ -135,7 +138,8 @@ pub struct MagnetiteApp {
     /// Theme, accent, zoom (percent), reduce motion and the 24-hour clock
     /// as last applied to the style.
     applied_theme: Option<(ThemeChoice, [u8; 3], u32, bool, bool)>,
-    /// The themes, changed colours, corners and density as last applied.
+    /// The themes, changed colours, corners, density and text cursor as last
+    /// applied.
     applied_look: Option<Look>,
     applied_tooltips: Option<(bool, u16)>,
     applied_fonts: Option<crate::model::FontSettings>,
@@ -1883,6 +1887,7 @@ impl eframe::App for MagnetiteApp {
             self.applied_theme = self.applied_theme.map(|(t, a, _, m, c)| (t, a, (z * 100.0).round() as u32, m, c));
         }
         self.sync_style(&ctx);
+        crate::caret::tick(&ctx, self.st.settings.caret.blink);
         self.st.sync_keymap();
         // A note can be left unchecked (or be the only one checked).
         let note = self.st.section == Section::Notes && self.st.open_note.is_some();

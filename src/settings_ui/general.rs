@@ -1,5 +1,7 @@
 //! The General, Appearance and Layout pages.
 
+use std::sync::Arc;
+
 use eframe::egui::{self, Color32, Response, Ui};
 
 use super::controls::{
@@ -7,6 +9,7 @@ use super::controls::{
     slider, switch_row, switch_row_if, wide_row, Jump,
 };
 use super::SettingsTab;
+use crate::caret::{self, Shape, Tint};
 use crate::customize::{LayoutItem, NoteNav, SidebarLayout, TaskNav};
 use crate::icons::{self, Icon};
 use crate::model::{Settings, StartSection, ThemeChoice, TOAST_SECS, TOOLTIP_DELAY_MS};
@@ -118,6 +121,7 @@ pub(super) fn appearance(ui: &mut Ui, s: &mut Settings, d: &Settings, integrated
             slider(ui, v, 160.0..=420.0, " pt", 1.0)
         });
     });
+    typing_cursor(ui, s, d);
     group(ui, "Window", |ui| {
         let help = "Your system\u{2019}s title bar instead of Magnetite\u{2019}s own.";
         switch_row(ui, "Standard title bar", Some(help), &mut s.standard_title_bar, d.standard_title_bar);
@@ -125,6 +129,77 @@ pub(super) fn appearance(ui: &mut Ui, s: &mut Settings, d: &Settings, integrated
             row_note(ui, "Applies when you reopen Magnetite.");
         }
     });
+}
+
+/// The text cursor, with a line of text to see it on.
+fn typing_cursor(ui: &mut Ui, s: &mut Settings, d: &Settings) {
+    let about = "Colour, thickness and blinking apply wherever you type. Style and height apply in notes; other fields show a line.";
+    group_title(ui, "Typing cursor", Some(about));
+    ui.add_space(4.0);
+    caret_preview(ui, s);
+    let (s, d) = (&mut s.caret, &d.caret);
+    rows_card(ui, |ui| {
+        row(ui, "Cursor style", None, &mut s.shape, d.shape.clone(), |ui, v| {
+            let shown = Shape::from_id(v);
+            let mut shape = shown;
+            let response = choice(ui, &mut shape, &Shape::ALL, Shape::label);
+            if shape != shown {
+                *v = shape.id().to_owned();
+            }
+            response
+        });
+        let help = "A colour too close to the page\u{2019}s gives way to the text colour.";
+        row(ui, "Cursor colour", Some(help), &mut s.color, d.color.clone(), |ui, v| {
+            let shown = Tint::from_id(v);
+            let mut tint = shown;
+            let response = choice(ui, &mut tint, &Tint::ALL, Tint::label);
+            if tint != shown {
+                *v = tint.id().to_owned();
+            }
+            response
+        });
+        if s.tint() == Tint::Custom {
+            let read = |hex: &str| theme::parse_hex(hex).unwrap_or(theme::current(ui).accent);
+            let (mut color, default) = (read(&s.custom), read(&d.custom));
+            let was = color;
+            row(ui, "Custom colour", None, &mut color, default, |ui, v| colour_edit(ui, "caret", v));
+            if color != was {
+                s.custom = theme::to_hex(color);
+            }
+        }
+        if s.shape().has_thickness() {
+            row(ui, "Cursor thickness", None, &mut s.thickness, d.thickness, |ui, v| slider(ui, v, caret::THICKNESS, " pt", 0.5));
+        }
+        if s.shape().has_height() {
+            row(ui, "Cursor height", Some("Compared with the letters beside it."), &mut s.height, d.height, |ui, v| {
+                slider(ui, v, caret::HEIGHT, "%", 5.0)
+            });
+        }
+        let help = "It stays on while you type and once you pause for 10 seconds, which saves power.";
+        switch_row(ui, "Blinking", Some(help), &mut s.blink, d.blink);
+        let blinks = s.blink;
+        row(ui, "Blink every", None, &mut s.period, d.period, |ui, v| {
+            ui.add_enabled_ui(blinks, |ui| super::controls::number(ui, v, caret::PERIOD, " s", 0.02))
+                .inner
+                .on_disabled_hover_text("Turn on blinking first")
+        });
+    });
+}
+
+/// A few words in the note font with the cursor among them, as chosen.
+fn caret_preview(ui: &mut Ui, s: &Settings) {
+    let font = theme::note(s.editor_font_size.clamp(12.0, 24.0));
+    let c = theme::current(ui);
+    let galley = ui.painter().layout_no_wrap("The quick brown fox".to_owned(), font.clone(), c.text);
+    let (rect, response) = ui.allocate_exact_size(egui::vec2(ui.available_width(), galley.size().y + 24.0), egui::Sense::hover());
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Label, true, "Preview of the typing cursor"));
+    if ui.is_rect_visible(rect) {
+        ui.painter().rect(rect, theme::radius(), c.field, egui::Stroke::new(1.0, c.border), egui::StrokeKind::Inside);
+        let pos = rect.left_top() + egui::vec2(14.0, 12.0);
+        ui.painter().galley(pos, Arc::clone(&galley), c.text);
+        // On the q, whose tail shows what an underline does to one.
+        caret::paint(ui, caret::Look::of(&s.caret, None), &galley, pos, egui::text::CCursor::new(4), &font);
+    }
 }
 
 /// Previews are laid out only for an open theme menu. Keep both choices
@@ -181,7 +256,7 @@ fn colours(ui: &mut Ui, s: &mut Settings, dark: bool) {
             for token in Token::ALL.into_iter().filter(|t| *t != Token::Accent) {
                 let mut value = token.get(&now);
                 let default = token.get(&base);
-                row(ui, token.name(), Some(token.about()), &mut value, default, |ui, v| colour_edit(ui, (t.id, token), v));
+                row(ui, token.name(), Some(token.about()), &mut value, default, |ui, v| colour_edit(ui, (t.id, token.id()), v));
                 if value != token.get(&now) {
                     theme::set_color(s, t, token, value);
                     token.set(&mut now, value);
@@ -255,9 +330,10 @@ fn accent_swatches(ui: &mut Ui, t: &Theme, current: Color32) -> Option<Color32> 
     picked
 }
 
-/// A colour: a swatch that opens a picker, and its hex code to type.
-fn colour_edit(ui: &mut Ui, key: (&str, Token), value: &mut Color32) -> Response {
-    let id = egui::Id::new(("settings.theme.hex", key.0, key.1.id()));
+/// A colour: a swatch that opens a picker, and its hex code to type. `key`:
+/// which colour it is.
+fn colour_edit(ui: &mut Ui, key: impl std::hash::Hash + std::fmt::Debug, value: &mut Color32) -> Response {
+    let id = egui::Id::new(("settings.theme.hex", key));
     let mut text = ui.data(|d| d.get_temp::<String>(id)).unwrap_or_else(|| theme::to_hex(*value));
     let field = ui.add(
         egui::TextEdit::singleline(&mut text)

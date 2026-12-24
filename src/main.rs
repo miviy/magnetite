@@ -8,6 +8,7 @@
 
 mod app;
 mod archive;
+mod caret;
 mod chrome;
 mod customize;
 mod events;

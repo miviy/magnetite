@@ -178,6 +178,8 @@ struct Cx<'a> {
     now: f64,
     /// An input method is composing text in the focused field.
     composing: bool,
+    /// How to draw the caret (`None` leaves it to egui).
+    caret: Option<crate::caret::Look>,
     marks: LinkMarks<'a>,
 }
 
@@ -2586,13 +2588,14 @@ impl Formatted {
                         .desired_width(f.wrap)
                         .desired_rows(1)
                         .lock_focus(true)
-                        .font(base_font)
+                        .font(base_font.clone())
                         .layouter(&mut layouter);
                     if !look.mono {
                         edit = edit.return_key(None);
                     }
                     let ctx = child.ctx().clone();
-                    let out = super::keep_focus(&ctx, !self.deferred.is_empty(), || edit.show(&mut child));
+                    let hold = !self.deferred.is_empty();
+                    let out = crate::caret::field(&mut child, cx.caret, &base_font, |ui| super::keep_focus(&ctx, hold, || edit.show(ui)));
                     let response = out.response.response.clone();
                     // Cmd+click (Ctrl+click) follows a link here too.
                     let command = ui.input(|i| i.modifiers.command);
@@ -3074,6 +3077,7 @@ pub(super) fn show(
         base,
         now: ui.input(|i| i.time),
         composing: ed.composing,
+        caret: None,
         marks: LinkMarks { gen: links.map(|l| l.index.generation()), broken: &broken },
     };
     if std::mem::take(&mut ed.reselect) {
@@ -3119,6 +3123,7 @@ pub(super) fn show(
         ed.composing = false;
     }
     cx.composing = ed.composing;
+    cx.caret = (!ed.composing).then(|| crate::caret::Look::of(&settings.caret, ed.caret_mode));
     // Text typed into a field that has since lost focus is written now.
     if !has_focus && !ed.composing && f.buf != f.content.text {
         let before = f.sel.range.clone();
@@ -4387,6 +4392,41 @@ mod tests {
         assert!(pictures(&h.shapes).is_empty());
         assert!(h.f().geo[0].tiles.is_empty());
         assert!(matches!(h.f().geo[2].tiles.as_slice(), [t] if t.label.is_some()));
+    }
+
+    #[test]
+    fn the_text_cursor_takes_the_chosen_shape_or_the_modes() {
+        use crate::caret::{tests::shown, Mode, Shape};
+        let mut h = H::new("# Big\n\nplain **bold** end");
+        h.key(Modifiers::NONE, Key::ArrowLeft);
+        let line = shown(&h.ctx, &h.shapes).expect("a line");
+        assert!(line.width() <= 3.0 && line.height() > 12.0, "{line:?}");
+        h.settings.caret.shape = Shape::Block.id().to_owned();
+        h.frame(Vec::new());
+        let block = shown(&h.ctx, &h.shapes).expect("a block");
+        assert!(block.width() > 5.0 && (block.left() - line.center().x).abs() <= 1.5, "{block:?} at {line:?}");
+
+        // A mode's shape, on a character of the caret's field: the b of bold.
+        let (sel, text) = (h.sel(), h.note.text.clone());
+        h.ed.caret_mode = Some(Mode { shape: Shape::Underline, at: Some(6) });
+        h.frame(Vec::new());
+        let under = shown(&h.ctx, &h.shapes).expect("an underline");
+        let Focus::Field(key) = sel.focus else { panic!("{sel:?}") };
+        let glyph = h.f().geo[key.block].field(key).unwrap().galley.rows[0].glyphs[6].pos.x;
+        let b = h.field_pos(key, vec2(glyph, 0.0)).x;
+        assert!(under.height() <= 3.0 && (under.left() - b).abs() <= 1.0, "{under:?} at {b}");
+        assert!(h.sel() == sel && h.note.text == text, "the caret itself stays");
+
+        // A block on a heading is as large as its letters.
+        h.ed.caret_mode = Some(Mode { shape: Shape::Block, at: None });
+        h.click_end(FieldKey::body(0));
+        let big = shown(&h.ctx, &h.shapes).expect("a block after the heading");
+        assert!(big.height() > block.height() * 1.2 && big.width() > block.width(), "{big:?} and {block:?}");
+
+        // While an input method composes, egui's own line follows its text.
+        h.frame(vec![Event::Ime(egui::ImeEvent::Preedit { text: "か".into(), active_range_chars: None })]);
+        h.frame(Vec::new());
+        assert_eq!(shown(&h.ctx, &h.shapes), None, "none of ours");
     }
 
     /// A picture dropped on the note goes in at the caret as one step of
