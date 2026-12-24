@@ -1011,6 +1011,11 @@ impl Formatted {
         toolbar::HistoryButtons { undo: !self.history.undo.is_empty(), redo: !self.history.redo.is_empty() }
     }
 
+    /// The note as last read here, if it is still `text`.
+    pub(super) fn doc_of(&self, text: &str) -> Option<&Doc> {
+        (self.doc.src == text).then_some(&self.doc)
+    }
+
     /// Start over after the mode switches: the source editor's history and
     /// this one can't both be right about the same text.
     pub(super) fn reset_history(&mut self) {

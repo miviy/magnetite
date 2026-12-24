@@ -207,8 +207,12 @@ pub(super) const INDEX: &[Entry] = &[
     e(T::Notes, "Writing", "Continue lists on Enter", "bullets numbers"),
     e(T::Notes, "Note page", "Formatting toolbar", "hide tools undo redo"),
     e(T::Notes, "Note page", "Heading outline", "hide table of contents"),
-    e(T::Notes, "Note page", "Word count", "hide characters"),
     e(T::Notes, "Note page", "Linked notes", "backlinks hide panel"),
+    e(T::Notes, "Word count", "Word count", "hide counter characters"),
+    e(T::Notes, "Word count", "Counts shown", "words characters letters spaces paragraphs lines reading time counter reorder"),
+    e(T::Notes, "Word count", "Count selected text", "selection words characters counter"),
+    e(T::Notes, "Word count", "Count formatting symbols", "markdown latex markup words characters counter"),
+    e(T::Notes, "Word count", "Reading speed", "reading time words per minute wpm"),
     e(T::Notes, "Documents", "New notes", "format markdown text latex"),
     e(T::Notes, "Documents", "Markdown in plain text", "txt"),
     e(T::Notes, "Daily notes", "Notebook", "daily journal folder name"),
@@ -402,6 +406,10 @@ pub(super) fn reset(tab: SettingsTab, s: &mut Settings, d: &Settings) {
             s.editor_show_toolbar = d.editor_show_toolbar;
             s.editor_show_outline = d.editor_show_outline;
             s.editor_show_word_count = d.editor_show_word_count;
+            s.note_counts.clone_from(&d.note_counts);
+            s.count_selection = d.count_selection;
+            s.count_markup = d.count_markup;
+            s.reading_wpm = d.reading_wpm;
             s.editor_show_backlinks = d.editor_show_backlinks;
             s.note_format.clone_from(&d.note_format);
             s.markdown_in_text = d.markdown_in_text;

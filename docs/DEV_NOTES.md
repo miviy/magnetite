@@ -1020,6 +1020,28 @@ numbers in place.
   typed `[[name]]` or `[[name|text]]` becomes a link as its own undo step. Notebook paper rules
   come from the laid-out rows, table row bottoms and block bottoms.
 
+## The strip under a document (`notes/ui/footer.rs`, `notes/count.rs`)
+
+Notes and documents from other folders share one strip. `footer::reserve` runs before the editor
+and lays out the right end, from the right edge in; `footer::show` runs after it, so the left end
+tells of this frame's text and selection without another repaint. Something new goes in one of the
+two, never in a panel of its own. `show` runs with the word count turned off too.
+
+* `count::count` counts what a reader sees. Markdown goes through formatted editing's own model
+  (`rich::Doc`, borrowed from the editor when it has the same text), so a new kind of block needs
+  a line in `read_markdown`. LaTeX goes through `latex::shown`: the spell checker's `prose` plus
+  the code and escaped symbols a reader sees. A command whose argument is no text belongs in
+  `latex::NAMING`, for both.
+  A word is a run between spaces with a letter or digit in it; a Chinese or Japanese character is
+  one by itself. Characters are graphemes, found the slow way only in text that can hold joined
+  ones. A new count is a `Count` item: the strip, its menu and Settings list them all.
+* `editor/counter.rs` decides when. A document up to 50 KB is counted in the frame it changes
+  (about a millisecond). A longer one is counted when it opens and then only once typing or
+  selecting has rested for 0.3 seconds: a full 2 MB Markdown note takes some 50 ms, which must never
+  land between two keystrokes. Nothing is counted, laid out or repainted while nothing changes.
+* A click on the counter or in its menu leaves the text focused (`footer::keep_focus`), or the
+  selection it is about to describe would be gone.
+
 ## The typing cursor (`caret.rs`)
 
 Settings > Appearance > Typing cursor (`settings.caret`). egui draws the text cursor as a line and

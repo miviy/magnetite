@@ -1321,7 +1321,21 @@ pub struct Settings {
 
     /// The text cursor.
     pub caret: crate::caret::CaretSettings,
+
+    // The counter under a note (`notes::count`); `editor_show_word_count`
+    // turns it off.
+    /// What it shows, in order (`count::Count` ids).
+    pub note_counts: crate::customize::SidebarLayout,
+    /// Selected text is counted on its own.
+    pub count_selection: bool,
+    /// Formatting symbols count as text.
+    pub count_markup: bool,
+    /// Words read in a minute (read through [`Settings::reading_speed`]).
+    pub reading_wpm: u32,
 }
+
+/// Slowest and fastest reading speed, in words a minute.
+pub const READING_WPM: std::ops::RangeInclusive<u32> = 50..=1000;
 
 /// Longest lead of an automatic reminder, in days.
 pub const MAX_REMINDER_DAYS: u32 = 28;
@@ -1423,6 +1437,11 @@ impl Settings {
     pub fn notes_rescan(&self) -> std::time::Duration {
         let secs = self.notes_rescan_secs.clamp(*NOTES_RESCAN_SECS.start(), *NOTES_RESCAN_SECS.end());
         std::time::Duration::from_secs(u64::from(secs))
+    }
+
+    /// Words read in a minute, for the reading time of notes.
+    pub fn reading_speed(&self) -> u32 {
+        self.reading_wpm.clamp(*READING_WPM.start(), *READING_WPM.end())
     }
 
     /// How round corners are, in points.
@@ -1580,6 +1599,10 @@ impl Default for Settings {
             day_reminder_hour: 9,
             new_task_details: true,
             caret: Default::default(),
+            note_counts: Default::default(),
+            count_selection: true,
+            count_markup: false,
+            reading_wpm: 240,
         }
     }
 }
