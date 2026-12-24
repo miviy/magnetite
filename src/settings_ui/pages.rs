@@ -206,6 +206,7 @@ pub(super) const INDEX: &[Entry] = &[
     e(T::Notes, "Writing", "Text column width", "line length readability"),
     e(T::Notes, "Writing", "Notebook paper", "lines ruled lined"),
     e(T::Notes, "Writing", "Continue lists on Enter", "bullets numbers"),
+    e(T::Notes, "Writing", "Select the line first", "select all whole note selection"),
     e(T::Notes, "Note page", "Formatting toolbar", "hide tools undo redo"),
     e(T::Notes, "Note page", "Heading outline", "hide table of contents"),
     e(T::Notes, "Note page", "Linked notes", "backlinks hide panel"),
@@ -405,6 +406,7 @@ pub(super) fn reset(tab: SettingsTab, s: &mut Settings, d: &Settings) {
             s.editor_max_width = d.editor_max_width;
             s.editor_notebook_paper = d.editor_notebook_paper;
             s.editor_continue_lists = d.editor_continue_lists;
+            s.editor_select_line_first = d.editor_select_line_first;
             s.editor_show_toolbar = d.editor_show_toolbar;
             s.editor_show_outline = d.editor_show_outline;
             s.editor_show_word_count = d.editor_show_word_count;

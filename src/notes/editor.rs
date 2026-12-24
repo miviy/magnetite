@@ -449,6 +449,16 @@ pub(crate) fn settled(ed: &EditorState) -> bool {
     !ed.composing && ed.deferred_input.is_empty() && formatted_idle(ed)
 }
 
+/// An input method's unfinished text won't be finished (the note is being
+/// left, or the mode switched): lines it was to replace come back.
+pub(crate) fn give_back(ed: &mut EditorState, note: &mut OpenNote) {
+    if ed.rich.give_back(&mut note.text) {
+        ed.rich.lead(&mut ed.marks);
+        note.last_edit = Some(Instant::now());
+        ed.composing = false;
+    }
+}
+
 /// Shows a text box that keeps the focus through a click elsewhere while
 /// `hold`, so typing queued behind a command (written a command a frame)
 /// goes in first. A click on something that takes no typing (a sidebar row,
@@ -960,6 +970,7 @@ pub fn show(
     if ed.formatted_mode != Some(formatted) {
         // Input the formatted editor hasn't written (an unfinished input
         // method composition) is dropped, never written in a later frame.
+        give_back(ed, note);
         ed.rich.reset_history();
         ed.history_action = None;
         if ed.formatted_mode.is_some() && !ed.composing {

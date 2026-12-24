@@ -615,14 +615,14 @@ fn leave(ui: &egui::Ui, st: &mut AppState, editing: bool) {
         }
         nui.leave_waits = 0;
         nui.leave_queued = None;
+        let leaving = !nui.request_nav.is_empty()
+            || nui.request_graph
+            || nui.request_new.is_some()
+            || nui.request_open.is_some()
+            || nui.request_note.is_some()
+            || nui.request_home.is_some();
         if queued > 0 {
             // It stopped: stay rather than lose what was typed.
-            let leaving = !nui.request_nav.is_empty()
-                || nui.request_graph
-                || nui.request_new.is_some()
-                || nui.request_open.is_some()
-                || nui.request_note.is_some()
-                || nui.request_home.is_some();
             nui.request_nav.clear();
             nui.request_graph = false;
             nui.request_new = None;
@@ -648,6 +648,11 @@ fn leave(ui: &egui::Ui, st: &mut AppState, editing: bool) {
         }
         if st.notes_ui.request_keep.take().is_some() {
             st.toast_err("Didn\u{2019}t copy it: finish what you\u{2019}re typing, then try again.");
+        }
+        // Nor are the lines it was to replace saved as gone.
+        let note = st.outside.as_mut().map(|d| &mut d.note).or(st.open_note.as_mut());
+        if let Some(note) = note.filter(|_| leaving) {
+            editor::give_back(&mut st.editor, note);
         }
     }
     st.notes_ui.leave_waits = 0;

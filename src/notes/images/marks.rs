@@ -53,6 +53,10 @@ pub struct Marks {
 }
 
 impl Marks {
+    pub fn is_empty(&self) -> bool {
+        self.marks.is_empty()
+    }
+
     /// A new mark at byte `at` of `text`, for `waiting` files.
     pub fn add(&mut self, text: &str, at: usize, gravity: Gravity, waiting: usize) -> u64 {
         self.add_mark(text, at..at, gravity, waiting)
