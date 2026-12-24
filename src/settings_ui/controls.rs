@@ -440,7 +440,8 @@ pub(super) fn slider<T: egui::emath::Numeric>(ui: &mut Ui, value: &mut T, range:
     let width = control_w(ui);
     ui.spacing_mut().interact_size.x = VALUE_W;
     ui.spacing_mut().slider_width = (width - VALUE_W - ui.spacing().item_spacing.x).max(40.0);
-    ui.add(egui::Slider::new(value, range).clamping(egui::SliderClamping::Edits).step_by(step).max_decimals(1).suffix(suffix))
+    let decimals = if T::INTEGRAL { 0 } else { 1 };
+    ui.add(egui::Slider::new(value, range).clamping(egui::SliderClamping::Edits).step_by(step).max_decimals(decimals).suffix(suffix))
 }
 
 /// A one-line text field, as wide as the other controls.

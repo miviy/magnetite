@@ -367,7 +367,7 @@ fn place(look: Look, thickness: f32, galley: &Galley, cursor: CCursor, letter: &
             // As tall as egui's own, which is slightly taller than the row.
             // A thick one grows to the right, as its letters are drawn on it.
             let (top, bottom) = scaled(row.min_y() - 1.5, row.max_y() + 1.5);
-            let left = x - (thickness / 2.0).min(1.0);
+            let left = x - thickness.min(THIN) / 2.0;
             Rect::from_min_max(egui::pos2(left, top), egui::pos2(left + thickness, bottom))
         }
         Shape::Block => {
