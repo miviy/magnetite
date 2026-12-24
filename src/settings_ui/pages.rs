@@ -134,6 +134,9 @@ pub(super) const INDEX: &[Entry] = &[
     e(T::General, "Behaviour", "Messages stay for", "toasts notices corner seconds"),
     e(T::General, "Behaviour", "Reduce motion", "animations accessibility smooth scrolling"),
     e(T::General, "Behaviour", "Check spelling", "spellcheck spelling typos misspelled dictionary words underline"),
+    e(T::General, "Scrolling", "Smooth scrolling", "scroll mouse wheel glide animation jump"),
+    e(T::General, "Scrolling", "Mouse wheel speed", "scroll faster slower sensitivity lines notch"),
+    e(T::General, "Scrolling", "Trackpad speed", "scroll faster slower sensitivity touchpad swipe"),
     e(T::Appearance, "Theme", "Mode", "dark light system night theme"),
     e(T::Appearance, "Theme", "Light theme", "palette catppuccin latte nord gruvbox solarized rose pine dawn colours"),
     e(T::Appearance, "Theme", "Dark theme", "palette catppuccin mocha macchiato frappe nord dracula gruvbox solarized rose pine tokyo night colours"),
@@ -331,6 +334,9 @@ pub(super) fn reset(tab: SettingsTab, s: &mut Settings, d: &Settings) {
             s.toast_secs = d.toast_secs;
             s.reduce_motion = d.reduce_motion;
             s.spell_check = d.spell_check;
+            s.smooth_scrolling = d.smooth_scrolling;
+            s.wheel_speed = d.wheel_speed;
+            s.trackpad_speed = d.trackpad_speed;
         }
         SettingsTab::Appearance => {
             s.theme = d.theme;
@@ -536,6 +542,7 @@ mod tests {
         let mut changed = d.clone();
         changed.clock_24h = true;
         changed.spell_check = false;
+        changed.wheel_speed = 200.0;
         changed.zoom = 1.5;
         changed.compact_task_rows = true;
         changed.due_at_min = 9 * 60;
@@ -555,6 +562,7 @@ mod tests {
             let moved = |f: fn(&Settings) -> bool| f(&s) != f(&changed);
             assert_eq!(moved(|s| s.clock_24h), tab == SettingsTab::General, "{tab:?}");
             assert_eq!(moved(|s| s.spell_check), tab == SettingsTab::General, "{tab:?}");
+            assert_eq!(moved(|s| s.wheel_speed == 200.0), tab == SettingsTab::General, "{tab:?}");
             assert_eq!(moved(|s| s.zoom == 1.5), tab == SettingsTab::Appearance, "{tab:?}");
             assert_eq!(moved(|s| s.caret.blink), tab == SettingsTab::Appearance, "{tab:?}");
             assert_eq!(moved(|s| s.compact_task_rows), tab == SettingsTab::Tasks, "{tab:?}");

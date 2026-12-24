@@ -27,6 +27,7 @@ mod pomodoro;
 mod quickadd;
 mod reorder;
 mod reminders;
+mod scroll;
 mod settings_ui;
 mod shell;
 mod shortcuts;

@@ -252,6 +252,14 @@ Keep new UI consistent with these shared pieces instead of styling each view by 
   picked file. egui applies `set_fonts` when the next frame begins, so `MagnetiteApp` calls
   `theme::fonts_changed()` then, and any cache of laid-out galleys must include
   `theme::font_generation()` in its key.
+* **Scrolling** (`scroll.rs`, Settings > General > Scrolling). egui glides after a wheel's notch
+  (90% there in 0.1 s) and moves a trackpad's scrolling at once; `Scrolling::prepare`, called from
+  `raw_input_hook` before egui reads the input, adds the two speeds and turns the glide off (also
+  with Reduce motion). A `ScrollArea` needs nothing of its own. Don't read `Event::MouseWheel`
+  where something is drawn: a notch can arrive scaled, or split into points. A view that zooms with
+  the wheel (the note graph) takes `AppState::wheel` instead. Ctrl/⌘+wheel is untouched
+  (`InputState::zoom_delta`). Windows and X11 count a trackpad in parts of a notch, which is how it
+  is told from a wheel there.
 * **Save state** is a single indicator in the top bar (a quiet check mark, or "Saving…"), with the
   data folder or note path on hover. There is no separate status bar.
 
