@@ -1309,6 +1309,9 @@ pub struct Settings {
     /// Creating a task shows its details beside the tasks: while it is typed
     /// in the add-task box, and after it is added anywhere.
     pub new_task_details: bool,
+
+    /// The text cursor.
+    pub caret: crate::caret::CaretSettings,
 }
 
 /// Longest lead of an automatic reminder, in days.
@@ -1553,6 +1556,7 @@ impl Default for Settings {
             day_reminder_days: Some(0),
             day_reminder_hour: 9,
             new_task_details: true,
+            caret: Default::default(),
         }
     }
 }

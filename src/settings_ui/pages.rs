@@ -9,6 +9,7 @@
 //! out of search.
 
 use super::SettingsTab;
+use crate::caret::Tint;
 use crate::icons::Icon;
 use crate::model::{DueStart, ImageStorage, Settings};
 
@@ -154,6 +155,13 @@ pub(super) const INDEX: &[Entry] = &[
     e(T::Appearance, "Interface", "Corners", "radius rounded round square"),
     e(T::Appearance, "Interface", "Zoom", "scale bigger smaller text size interface"),
     e(T::Appearance, "Interface", "Sidebar width", "panel"),
+    e(T::Appearance, "Typing cursor", "Cursor style", "caret shape line bar block underline terminal insertion point text"),
+    e(T::Appearance, "Typing cursor", "Cursor colour", "caret color accent custom insertion point"),
+    e(T::Appearance, "Typing cursor", "Custom colour", "caret cursor color hex picker"),
+    e(T::Appearance, "Typing cursor", "Cursor thickness", "caret size width thin thick bigger"),
+    e(T::Appearance, "Typing cursor", "Cursor height", "caret size tall short bigger smaller"),
+    e(T::Appearance, "Typing cursor", "Blinking", "caret cursor blink flash steady solid power battery"),
+    e(T::Appearance, "Typing cursor", "Blink every", "caret cursor blinking speed rate seconds fast slow"),
     e(T::Appearance, "Window", "Standard title bar", "frame decorations system"),
     e(T::Fonts, "Fonts", "Fonts for", "per area each one font"),
     e(T::Fonts, "Fonts", "Text", "font typeface"),
@@ -300,6 +308,9 @@ pub(super) fn row_to_mark(entry: &Entry, s: &Settings) -> Option<&'static str> {
         (SettingsTab::Fonts, "Text") if s.fonts.per_area => "Fonts for",
         (SettingsTab::Tasks, "Time from now") if s.due_start() != DueStart::FromNow => "Default due time",
         (SettingsTab::Tasks, "Set time") if s.due_start() != DueStart::SetTime => "Default due time",
+        (SettingsTab::Appearance, "Custom colour") if s.caret.tint() != Tint::Custom => "Cursor colour",
+        (SettingsTab::Appearance, "Cursor thickness") if !s.caret.shape().has_thickness() => "Cursor style",
+        (SettingsTab::Appearance, "Cursor height") if !s.caret.shape().has_height() => "Cursor style",
         (SettingsTab::Updates, "Day") if s.update_frequency != "weekly" => "How often",
         (SettingsTab::Updates, "Time") if s.update_frequency == "launch" => "How often",
         (_, label) => label,
@@ -332,6 +343,7 @@ pub(super) fn reset(tab: SettingsTab, s: &mut Settings, d: &Settings) {
             s.density.clone_from(&d.density);
             s.zoom = d.zoom;
             s.sidebar_width = d.sidebar_width;
+            s.caret.clone_from(&d.caret);
             s.standard_title_bar = d.standard_title_bar;
         }
         SettingsTab::Fonts => {
@@ -450,6 +462,7 @@ pub(super) fn has_restore(tab: SettingsTab) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::caret::Shape;
 
     #[test]
     fn every_page_is_in_the_sidebar_once() {
@@ -495,6 +508,17 @@ mod tests {
         assert_eq!(row_to_mark(&entry(SettingsTab::Notes, "Shared folder"), &s), Some("Shared folder"));
         assert_eq!(row_to_mark(&entry(SettingsTab::Fonts, "Headings"), &s), Some("Headings"));
         assert_eq!(row_to_mark(&entry(SettingsTab::Fonts, "Text"), &s), Some("Fonts for"));
+        for (label, shape, color, shown) in [
+            ("Cursor thickness", Shape::Block, Tint::Accent, "Cursor style"),
+            ("Cursor thickness", Shape::Line, Tint::Accent, "Cursor thickness"),
+            ("Cursor height", Shape::Underline, Tint::Accent, "Cursor style"),
+            ("Cursor height", Shape::Block, Tint::Accent, "Cursor height"),
+            ("Custom colour", Shape::Line, Tint::Text, "Cursor colour"),
+            ("Custom colour", Shape::Line, Tint::Custom, "Custom colour"),
+        ] {
+            (s.caret.shape, s.caret.color) = (shape.id().to_owned(), color.id().to_owned());
+            assert_eq!(row_to_mark(&entry(SettingsTab::Appearance, label), &s), Some(shown));
+        }
         let page = Entry { tab: SettingsTab::Notes, group: "", label: "Notes", words: "" };
         assert_eq!(row_to_mark(&page, &s), None);
     }
@@ -522,6 +546,7 @@ mod tests {
         changed.pomodoro_work_min = 50;
         changed.notifications = false;
         changed.top_bar.search = false;
+        changed.caret.blink = false;
         changed.fonts.interface = "builtin".into();
         changed.fonts.files = vec!["/fonts/a.ttf".into()];
         changed.shortcuts.insert("settings".into(), vec![]);
@@ -533,6 +558,7 @@ mod tests {
             assert_eq!(moved(|s| s.clock_24h), tab == SettingsTab::General, "{tab:?}");
             assert_eq!(moved(|s| s.spell_check), tab == SettingsTab::General, "{tab:?}");
             assert_eq!(moved(|s| s.zoom == 1.5), tab == SettingsTab::Appearance, "{tab:?}");
+            assert_eq!(moved(|s| s.caret.blink), tab == SettingsTab::Appearance, "{tab:?}");
             assert_eq!(moved(|s| s.compact_task_rows), tab == SettingsTab::Tasks, "{tab:?}");
             assert_eq!(moved(|s| s.due_at_min == 540), tab == SettingsTab::Tasks, "{tab:?}");
             assert_eq!(moved(|s| s.calendar_weekends), tab == SettingsTab::Calendar, "{tab:?}");

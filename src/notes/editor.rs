@@ -36,6 +36,7 @@ use super::{
     paper,
     store::{hash_str, OpenNote},
 };
+use crate::caret;
 use crate::customize::Tool;
 use crate::model::{ImageDisplay, Settings};
 use crate::shortcuts::{Action as Shortcut, Active, Chord, Keymap, Scope};
@@ -104,6 +105,9 @@ pub struct EditorState {
     /// the same image they replace once a file is chosen.
     choosing: Vec<(u64, Vec<u64>)>,
     caret_line: Option<CaretLine>,
+    /// What a mode of the editor makes of the text cursor; `None` draws it as
+    /// chosen in Settings. Read when the text is drawn.
+    pub(crate) caret_mode: Option<caret::Mode>,
     /// A scroll to this character, repeated for a moment while pictures
     /// above it load and change size: (character, image generation, when).
     settle: Option<(usize, u64, Instant)>,
@@ -1385,10 +1389,12 @@ pub fn show(
                     .cursor_at_end(false)
                     .min_size(egui::vec2(0.0, height))
                     .desired_width(width)
-                    .font(font)
+                    .font(font.clone())
                     .layouter(&mut layouter);
                 let ctx = ui.ctx().clone();
-                let r = keep_focus(&ctx, !ed.deferred_input.is_empty(), || edit.show(ui));
+                let hold = !ed.deferred_input.is_empty();
+                let drawn = (!ed.composing).then(|| caret::Look::of(&settings.caret, ed.caret_mode));
+                let r = caret::field(ui, drawn, &font, |ui| keep_focus(&ctx, hold, || edit.show(ui)));
                 if let Some((page, slot)) = rules {
                     paper::under_text(ui, slot, page, r.galley_pos, &r.galley, style.line_height(ui));
                 }
@@ -1809,6 +1815,11 @@ mod tests {
             self.rule_lines().iter().map(|[a, _]| a.y).collect()
         }
 
+        /// Where the last frame drew the text cursor.
+        fn caret(&self) -> Option<egui::Rect> {
+            caret::tests::shown(&self.ctx, &self.shapes)
+        }
+
         /// Where the last frame drew the text that starts with `start`.
         fn text(&self, start: &str) -> (egui::Pos2, Arc<egui::Galley>) {
             self.shapes
@@ -2100,6 +2111,35 @@ mod tests {
         }
         h.frame(vec![Event::Ime(egui::ImeEvent::Commit("漢".into()))], Modifiers::NONE);
         assert_eq!(h.note.text, "ab漢\r\ncd");
+    }
+
+    #[test]
+    fn the_text_cursor_takes_the_chosen_shape_or_the_modes() {
+        let mut h = Harness::new("one two\nthree");
+        h.key(Modifiers::NONE, Key::ArrowLeft);
+        let line = h.caret().expect("a line");
+        assert!(line.width() <= 3.0 && line.height() > 12.0, "{line:?}");
+        h.settings.caret.shape = caret::Shape::Block.id().to_owned();
+        h.frame(Vec::new(), Modifiers::NONE);
+        let block = h.caret().expect("a block");
+        assert!(block.width() > 5.0 && (block.left() - line.center().x).abs() <= 1.5, "{block:?} at {line:?}");
+
+        // A mode's shape, on a character of its own choice: the first w.
+        h.editor.caret_mode = Some(caret::Mode { shape: caret::Shape::Underline, at: Some(5) });
+        h.frame(Vec::new(), Modifiers::NONE);
+        let under = h.caret().expect("an underline");
+        let (pos, galley) = h.text("one two");
+        let w = galley.rows[0].glyphs[5].pos.x + pos.x;
+        assert!(under.height() <= 3.0 && (under.left() - w).abs() <= 1.0 && under.bottom() < block.top() + 4.0, "{under:?} at {w}");
+        assert_eq!(h.editor.selection, 12..12, "the caret itself stays");
+
+        // While an input method composes, egui's own line follows its text.
+        h.frame(vec![Event::Ime(egui::ImeEvent::Preedit { text: "か".into(), active_range_chars: None })], Modifiers::NONE);
+        h.frame(Vec::new(), Modifiers::NONE);
+        assert_eq!(h.caret(), None, "none of ours");
+        h.frame(vec![Event::Ime(egui::ImeEvent::Commit("か".into()))], Modifiers::NONE);
+        h.frame(Vec::new(), Modifiers::NONE);
+        assert!(h.caret().is_some());
     }
 
     #[test]
