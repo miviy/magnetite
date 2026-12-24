@@ -395,6 +395,10 @@ pub enum Action {
     PinNote,
     /// Star the open note, or take its star away.
     StarNote,
+    /// Pick up the formatting at the caret or of the selection,
+    CopyFormatting,
+    /// and give it to the text selected.
+    PasteFormatting,
     /// Zoom the note's page, leaving the rest of the window as it is.
     NoteZoomIn,
     NoteZoomOut,
@@ -459,6 +463,9 @@ impl Action {
         Self::Format(Tool::Strikethrough),
         Self::Format(Tool::Highlight),
         Self::Format(Tool::Code),
+        Self::Format(Tool::ClearFormatting),
+        Self::CopyFormatting,
+        Self::PasteFormatting,
         Self::Format(Tool::Link),
         Self::Heading(0),
         Self::Heading(1),
@@ -527,6 +534,8 @@ impl Action {
             Self::PrintNote => "print_note",
             Self::PinNote => "pin_note",
             Self::StarNote => "star_note",
+            Self::CopyFormatting => "copy_formatting",
+            Self::PasteFormatting => "paste_formatting",
             Self::NoteZoomIn => "note_zoom_in",
             Self::NoteZoomOut => "note_zoom_out",
             Self::NoteZoomReset => "note_zoom_reset",
@@ -536,6 +545,7 @@ impl Action {
                 Tool::Strikethrough => "strikethrough",
                 Tool::Highlight => "highlight",
                 Tool::Code => "inline_code",
+                Tool::ClearFormatting => "clear_formatting",
                 Tool::Link => "insert_link",
                 Tool::Bullets => "bulleted_list",
                 Tool::Numbers => "numbered_list",
@@ -549,7 +559,7 @@ impl Action {
                 Tool::Sort => "sort_lines",
                 Tool::Comment => "toggle_comment",
                 Tool::Math => "inline_math",
-                Tool::Style | Tool::Indent | Tool::Outdent | Tool::Case => "",
+                Tool::Style | Tool::Indent | Tool::Outdent | Tool::Case | Tool::Painter => "",
             },
             Self::Heading(level) => match level {
                 0 => "normal_text",
@@ -613,6 +623,8 @@ impl Action {
             Self::PrintNote => "Print note",
             Self::PinNote => "Pin or unpin note",
             Self::StarNote => "Star or unstar note",
+            Self::CopyFormatting => "Copy formatting",
+            Self::PasteFormatting => "Paste formatting",
             Self::NoteZoomIn => "Zoom in on the note",
             Self::NoteZoomOut => "Zoom out of the note",
             Self::NoteZoomReset => "Show the note at 100%",
@@ -673,6 +685,8 @@ impl Action {
             Self::PrintNote => "printer paper pdf save export",
             Self::PinNote => "top keep first sidebar",
             Self::StarNote => "starred favorite favourite bookmark sidebar",
+            Self::CopyFormatting | Self::PasteFormatting => "format painter style look apply",
+            Self::Format(Tool::ClearFormatting) => "format toolbar remove plain unformat reset",
             Self::NoteZoomIn | Self::NoteZoomOut | Self::NoteZoomReset => "document page zoom scale bigger smaller larger reset actual size",
             Self::Format(Tool::Comment) => "format toolbar code latex comment out",
             Self::Format(Tool::Sort) => "format toolbar order alphabetical lines",
@@ -724,7 +738,7 @@ impl Action {
             | Self::NoteZoomIn
             | Self::NoteZoomOut
             | Self::NoteZoomReset => Scope::Note,
-            Self::Format(_) | Self::Heading(_) => Scope::Editor,
+            Self::CopyFormatting | Self::PasteFormatting | Self::Format(_) | Self::Heading(_) => Scope::Editor,
         }
     }
 
@@ -748,6 +762,12 @@ impl Action {
                 Scope::Anywhere => None,
             },
         }
+    }
+
+    /// Whether its default keys came in a version after shortcuts could be
+    /// chosen, on keys that were free until then.
+    fn came_later(self) -> bool {
+        matches!(self, Self::Format(Tool::ClearFormatting) | Self::CopyFormatting | Self::PasteFormatting)
     }
 
     /// The action whose keys this one has, also when they were changed, until
@@ -811,6 +831,8 @@ impl Action {
             Self::PrintNote => &[ch!(CMD, P)],
             // For the person to choose, in Settings > Shortcuts.
             Self::PinNote | Self::StarNote => &[],
+            Self::CopyFormatting => &[ch!(CMD_ALT, C)],
+            Self::PasteFormatting => &[ch!(CMD_ALT, V)],
             Self::NoteZoomIn | Self::NoteZoomOut | Self::NoteZoomReset => self.follows().map_or(&[], Self::defaults),
             Self::Format(tool) => match tool {
                 Tool::Bold => &[ch!(CMD, B)],
@@ -818,6 +840,7 @@ impl Action {
                 Tool::Strikethrough => &[ch!(CMD_SHIFT, S)],
                 Tool::Highlight => &[ch!(CMD_SHIFT, H)],
                 Tool::Code => &[ch!(CMD, E)],
+                Tool::ClearFormatting => &[ch!(CMD, Backslash)],
                 Tool::Link => &[ch!(CMD, K)],
                 Tool::Numbers => &[ch!(CMD_SHIFT, Num7)],
                 Tool::Bullets => &[ch!(CMD_SHIFT, Num8)],
@@ -855,7 +878,8 @@ pub fn refusal(chord: Chord, scope: Scope) -> Option<String> {
     let reason = match chord.key {
         Key::Escape => "Esc closes and cancels, so it can't be a shortcut.".to_owned(),
         Key::Tab if !(m.cmd || m.ctrl || m.alt) => "Tab moves between controls and indents list items.".to_owned(),
-        Key::X | Key::C | Key::V if m.cmd => format!("{label} cuts, copies or pastes."),
+        // With Alt they are free (see `clipboard::free_alt_keys`).
+        Key::X | Key::C | Key::V if m.cmd && !m.alt => format!("{label} cuts, copies or pastes."),
         Key::Q if m.cmd && !m.ctrl => format!("{label} quits Magnetite."),
         Key::H if MAC && m.cmd && !m.ctrl && !m.shift => format!("{label} hides apps in macOS."),
         Key::Space if MAC && m.cmd => format!("{label} belongs to macOS."),
@@ -912,6 +936,7 @@ impl Active {
                         && match action {
                             Action::Format(tool) => !self.editor_unavailable.contains(tool),
                             Action::Heading(_) => !self.editor_unavailable.contains(Tool::Style),
+                            Action::CopyFormatting | Action::PasteFormatting => !self.editor_unavailable.contains(Tool::Painter),
                             _ => true,
                         }
                 }
@@ -950,8 +975,8 @@ impl Keymap {
     }
 
     /// The keys `action` goes back to when its own are given up.
-    pub fn starting_keys(&self, action: Action) -> &[Chord] {
-        action.follows().map_or(action.defaults(), |other| self.keys(other))
+    pub fn starting_keys(&self, action: Action) -> Vec<Chord> {
+        starting_keys(&self.source, action)
     }
 
     /// The first shortcut of `action` as shown, or an empty string.
@@ -1098,7 +1123,17 @@ fn chosen_keys(saved: &BTreeMap<String, Vec<String>>, action: Action) -> Vec<Cho
 
 /// The keys `action` has until it is given its own.
 fn starting_keys(saved: &BTreeMap<String, Vec<String>>, action: Action) -> Vec<Chord> {
-    action.follows().map_or_else(|| action.defaults().to_vec(), |other| chosen_keys(saved, other))
+    if let Some(other) = action.follows() {
+        return chosen_keys(saved, other);
+    }
+    let mut keys = action.defaults().to_vec();
+    // A default newer than the user's own choice yields to it.
+    if action.came_later() {
+        let near = || Action::ALL.iter().filter(|&&a| a != action && a.scope().overlaps(action.scope()));
+        let given = |chord| near().filter_map(|a| saved.get(a.id())).flatten().any(|n| Chord::parse(n) == Some(chord));
+        keys.retain(|&chord| !given(chord));
+    }
+    keys
 }
 
 /// Save `keys` as the shortcuts of `action`. Keys equal to the ones it
@@ -1297,6 +1332,23 @@ mod tests {
     }
 
     #[test]
+    fn a_newer_default_leaves_keys_the_user_chose_alone() {
+        let (clear, link) = (Action::Format(Tool::ClearFormatting), Action::Format(Tool::Link));
+        let keys = |saved: &[(Action, &str)]| {
+            let mut map = BTreeMap::new();
+            saved.iter().for_each(|&(a, c)| set_keys(&mut map, a, &[chord(c)]));
+            Keymap::new(&map).keys(clear).to_vec()
+        };
+        assert_eq!(keys(&[]), clear.defaults());
+        assert_eq!(keys(&[(link, "Cmd+Backslash")]), []);
+        assert_eq!(keys(&[(Action::NewNote, "Cmd+Backslash")]), [], "works while writing too");
+        assert_eq!(keys(&[(Action::View(ViewMode::List), "Cmd+Backslash")]), clear.defaults());
+        assert_eq!(keys(&[(link, "Cmd+Backslash"), (clear, "Cmd+Alt+Backslash")]), [chord("Cmd+Alt+Backslash")]);
+        // Chosen all the same, it's kept.
+        assert_eq!(keys(&[(link, "Cmd+Backslash"), (clear, "Cmd+Backslash")]), clear.defaults());
+    }
+
+    #[test]
     fn the_zoom_keys_of_a_note_follow_the_windows_until_changed() {
         let (window, note) = (Action::ZoomOut, Action::NoteZoomOut);
         let mut saved = BTreeMap::new();
@@ -1315,7 +1367,7 @@ mod tests {
         // Its own keys stay, also the ones it would have by default.
         set_keys(&mut saved, note, window.defaults());
         let keymap = Keymap::new(&saved);
-        assert_eq!((keymap.keys(note), keymap.starting_keys(note)), (window.defaults(), &[][..]));
+        assert_eq!((keymap.keys(note), keymap.starting_keys(note)), (window.defaults(), vec![]));
         // Giving them up follows the window's again.
         set_keys(&mut saved, note, &[]);
         assert!(!saved.contains_key(note.id()));
@@ -1328,7 +1380,7 @@ mod tests {
         assert!(refusal(chord("Tab"), Scope::TaskList).is_some());
         assert!(refusal(chord("Cmd+C"), Scope::TaskList).is_some());
         assert!(refusal(chord("Cmd+Ctrl+C"), editor).is_some());
-        assert!(refusal(chord("Cmd+Alt+V"), editor).is_some());
+        assert_eq!(refusal(chord("Cmd+Alt+V"), editor), None);
         if MAC {
             assert_eq!(refusal(chord("Ctrl+C"), editor), None);
         }

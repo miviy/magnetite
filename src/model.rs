@@ -1201,6 +1201,9 @@ pub struct Settings {
     pub note_sidebar: crate::customize::SidebarLayout,
     /// Tools on the Markdown toolbar, in order (ids from `customize::Tool`).
     pub note_toolbar: Vec<String>,
+    /// See `customize::update_toolbar`; 0 in settings from before it.
+    #[serde(default)]
+    pub toolbar_version: u8,
     /// Where images dropped into a note are kept.
     pub image_storage: ImageStorage,
     /// The shared image folder, relative to the notes folder (`ImageStorage::SharedFolder`).
@@ -1344,6 +1347,16 @@ pub struct Settings {
     /// Select all takes the caret's line (or table cell) first, and the
     /// whole note when it's already selected.
     pub editor_select_line_first: bool,
+    /// Pastes leave out the formatting of what was copied (Shift swaps it).
+    pub editor_paste_plain: bool,
+    /// Clear formatting also turns headings into text,
+    pub clear_headings: bool,
+    /// takes lines out of lists and quotes,
+    pub clear_lists: bool,
+    /// and removes links.
+    pub clear_links: bool,
+    /// The format painter copies a line's heading or list too.
+    pub paint_lines: bool,
 
     /// The text cursor.
     pub caret: crate::caret::CaretSettings,
@@ -1582,6 +1595,7 @@ impl Default for Settings {
             task_sidebar: Default::default(),
             note_sidebar: Default::default(),
             note_toolbar: crate::customize::default_tools(),
+            toolbar_version: crate::customize::TOOLBAR_VERSION,
             image_storage: ImageStorage::NoteFolder,
             image_folder: DEFAULT_IMAGE_FOLDER.to_owned(),
             image_display: ImageDisplay::Inline,
@@ -1637,6 +1651,11 @@ impl Default for Settings {
             day_reminder_hour: 9,
             new_task_details: true,
             editor_select_line_first: false,
+            editor_paste_plain: false,
+            clear_headings: true,
+            clear_lists: false,
+            clear_links: false,
+            paint_lines: true,
             caret: Default::default(),
             note_counts: Default::default(),
             count_selection: true,

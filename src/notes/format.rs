@@ -74,8 +74,8 @@ impl Kind {
         use Tool::*;
         match self {
             Kind::Markdown => &[
-                Style, Bold, Italic, Strikethrough, Code, Highlight, Bullets, Numbers, Checklist, Quote, Indent, Outdent,
-                Link, Table, CodeBlock, Divider, Date, Time, Case, Sort,
+                Style, Bold, Italic, Strikethrough, Code, Highlight, ClearFormatting, Painter, Bullets, Numbers, Checklist, Quote,
+                Indent, Outdent, Link, Table, CodeBlock, Divider, Date, Time, Case, Sort,
             ],
             Kind::Text => &[Case, Sort, Indent, Outdent, Date, Time],
             Kind::Latex => &[
@@ -90,8 +90,8 @@ impl Kind {
     pub fn default_tools(self) -> &'static [Tool] {
         let tools = self.tools();
         match self {
-            // The Markdown toolbar of earlier versions.
-            Kind::Markdown => &tools[..17],
+            // With a tool added or taken out, see `customize::update_toolbar`.
+            Kind::Markdown => &tools[..19],
             Kind::Text => tools,
             Kind::Latex => &tools[..15],
             Kind::Code => &tools[..3],

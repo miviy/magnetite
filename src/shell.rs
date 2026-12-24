@@ -1251,6 +1251,11 @@ mod tests {
         let Stage::Working(working) = std::mem::replace(&mut window.stage, Stage::Empty) else { unreachable!() };
         window.stage = Stage::Running(working.from.unwrap());
         assert_eq!(scrolled(&mut window, TouchPhase::Move, Default::default()), 6.0);
+        // The open window sees each frame's input first.
+        let alt = egui::Modifiers { alt: true, ..egui::Modifiers::COMMAND };
+        let mut input = egui::RawInput { events: vec![egui::Event::Copy], modifiers: alt, ..Default::default() };
+        eframe::App::raw_input_hook(&mut window, &ctx, &mut input);
+        assert!(matches!(input.events[..], [egui::Event::Key { key: egui::Key::C, .. }]), "{:?}", input.events);
         window.stage = Stage::Empty;
         std::fs::remove_dir_all(place).unwrap();
     }

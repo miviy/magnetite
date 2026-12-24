@@ -1,7 +1,7 @@
 //! The Notes page: writing, the note page, documents, daily notes, links,
 //! pictures, saving, and the formatting toolbar of each kind of document.
 
-use eframe::egui::{self, Response, Ui};
+use eframe::egui::{self, Key, Modifiers, Response, Ui};
 
 use super::controls::{
     apply_edit, button, card, choice, group, group_title, margins, number, order_list, percent, row, row_warning, section_off, menu,
@@ -14,6 +14,7 @@ use crate::model::{
 };
 use crate::notes::{count::Count, format::Kind};
 use crate::notes::page::{Margins, PaperMargins, MARGIN, PAPER_MARGIN, ZOOM};
+use crate::shortcuts::Chord;
 
 /// The margins of a note's page, for all notes or for one.
 pub(super) fn page_margins(ui: &mut Ui, value: &mut Margins) -> Response {
@@ -65,6 +66,25 @@ pub(super) fn page(ui: &mut Ui, s: &mut Settings, d: &Settings) {
         let help = "Select all takes the line, table cell or block of code you're in first, and the whole note the second time. \
                     Off, it takes the whole note right away. For formatted editing.";
         switch_row(ui, "Select the line first", Some(help), &mut s.editor_select_line_first, d.editor_select_line_first);
+    });
+    group(ui, "Formatting", |ui| {
+        let keys = |key: Key| Chord::from_event(key, Modifiers::COMMAND | Modifiers::SHIFT).map(|c| c.label()).unwrap_or_default();
+        let help = format!(
+            "Keeps headings, lists, tables, links and text styles from other apps, or only their text. \
+             {} pastes the other way. Pictures become links, and nothing is downloaded.",
+            keys(Key::V)
+        );
+        row(ui, "Paste", Some(&help), &mut s.editor_paste_plain, d.editor_paste_plain, |ui, v| {
+            menu(ui, v, &[(false, "Keep formatting", ""), (true, "Plain text only", "")])
+        });
+        let help = "Clear formatting takes away bold, italic and other text styles. This also turns headings into normal text.";
+        switch_row(ui, "Clear headings", Some(help), &mut s.clear_headings, d.clear_headings);
+        let help = "Clear formatting also takes lines out of lists and quotes.";
+        switch_row(ui, "Clear lists and quotes", Some(help), &mut s.clear_lists, d.clear_lists);
+        let help = "Clear formatting also removes links and keeps their text.";
+        switch_row(ui, "Clear links", Some(help), &mut s.clear_links, d.clear_links);
+        let help = "The format painter also copies a line's heading or list, when you use it with nothing selected or with whole lines.";
+        switch_row(ui, "Paint headings and lists", Some(help), &mut s.paint_lines, d.paint_lines);
     });
     group(ui, "Note page", |ui| {
         switch_row(ui, "Formatting toolbar", Some("Undo, Redo and the formatting tools above the note."), &mut s.editor_show_toolbar, d.editor_show_toolbar);

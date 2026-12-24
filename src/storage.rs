@@ -1205,6 +1205,7 @@ pub fn sanitize_settings(mut s: Settings) -> Settings {
         s.fonts.headings = builtin.into();
     }
     crate::fonts::sanitize(&mut s.fonts);
+    crate::customize::update_toolbar(&mut s);
     if !(0.2..=5.0).contains(&s.zoom) || !s.zoom.is_finite() {
         s.zoom = d.zoom;
     }

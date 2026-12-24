@@ -1917,6 +1917,9 @@ fn note_page(ui: &mut egui::Ui, st: &mut AppState) {
             let name = format::label(&note.rel).to_owned();
             st.toast_err(format!("Pictures can go only in Markdown notes, not in \u{201c}{name}\u{201d}"));
         }
+        if out.too_large {
+            st.toast_err(editor::TOO_LARGE);
+        }
         if out.missed > 0 {
             st.toast("The image was changed while its file was being added, so its link stayed as it was");
         }

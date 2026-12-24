@@ -4,7 +4,7 @@
 //! Clicking a shortcut (or +) starts recording: [`capture`] then takes the
 //! next key press before the window's own shortcuts can act on it.
 
-use eframe::egui::{self, Event, Key, RichText, Ui};
+use eframe::egui::{self, Event, Key, Modifiers, RichText, Ui};
 
 use super::controls::{divider, group_title, reset_arrow, rows_card};
 use super::SettingsTab;
@@ -162,8 +162,12 @@ pub(super) fn page(ui: &mut Ui, s: &mut Settings, keymap: &Keymap, recording: &m
 fn fixed_keys(ui: &mut Ui, s: &Settings, query: &str, pal: &theme::Palette) -> usize {
     // What the keys do, the keys, and where they work (as the scopes name it).
     let mut keys: Vec<(&str, &str, &str)> = vec![("Close, cancel or deselect", "Esc", Scope::Anywhere.label())];
+    let paste = Chord::from_event(Key::V, Modifiers::COMMAND | Modifiers::SHIFT).map(|c| c.label()).unwrap_or_default();
     if s.notes_section {
         keys.push(("Indent or outdent a list item", "Tab, Shift+Tab", Scope::Editor.label()));
+        // The other of the two ways to paste.
+        let label = if s.editor_paste_plain { "Paste with formatting" } else { "Paste without formatting" };
+        keys.push((label, &paste, Scope::Editor.label()));
     }
     let calendar = Scope::Calendar.label();
     if s.calendar_section {
@@ -219,8 +223,9 @@ fn action_row(ui: &mut Ui, s: &mut Settings, keymap: &Keymap, recording: &mut Op
             ui.allocate_ui_with_layout(egui::vec2(label_w, 26.0), egui::Layout::left_to_right(egui::Align::Center), |ui| {
                 ui.set_min_size(egui::vec2(label_w, 26.0));
                 ui.add(egui::Label::new(action.label()).truncate());
-                if reset_arrow(ui, action.label(), keys != keymap.starting_keys(action)) {
-                    shortcuts::set_keys(&mut s.shortcuts, action, keymap.starting_keys(action));
+                let starting = keymap.starting_keys(action);
+                if reset_arrow(ui, action.label(), keys != starting) {
+                    shortcuts::set_keys(&mut s.shortcuts, action, &starting);
                     *recording = None;
                 }
             });

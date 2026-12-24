@@ -35,11 +35,12 @@ mod selection;
 use selection::Room;
 
 use super::{
-    line_endings, mark_image_request, may_change_text_or_selection, put_cursors,
+    has_room, line_endings, mark_image_request, may_change_text_or_selection, put_cursors, restyling,
     suggest::{self, Links},
     toolbar::{self, Action},
-    EditorOutput, EditorState,
+    EditorOutput, EditorState, Painter,
 };
+use crate::clipboard::{self, Pastes};
 use crate::customize::Tool;
 use crate::icons::{self, Icon};
 use crate::model::{ImageDisplay, NoteLook, Settings};
@@ -51,8 +52,12 @@ use crate::notes::{
     },
     lines::{self, Case},
     markdown::{
-        commands,
-        rich::{self, typing_attr, Attr, Back, Caret, Content, Doc, FieldKey, FieldKind, Kind, LineStyle, Link, Span, Spot, TableOp},
+        commands, from_html,
+        rich::{
+            self, insert,
+            look::{self, Restyle, Target},
+            typing_attr, Attr, Back, Caret, Content, Doc, FieldKey, FieldKind, Kind, LineStyle, Link, Span, Spot, TableOp,
+        },
         Block, List, Style,
     },
     paper,
@@ -166,6 +171,8 @@ pub(crate) struct Formatted {
     changes: Vec<(String, Vec<Edit>)>,
     /// Something waits at a place in the note (a picture being copied).
     follows: bool,
+    /// It was let go of this frame.
+    released: bool,
     /// Write `sel.range` into the `TextEdit`'s state before it is shown.
     push_cursor: bool,
     scroll: Scroll,
@@ -201,6 +208,8 @@ struct Cx<'a> {
     composing: bool,
     /// How to draw the caret (`None` leaves it to egui).
     caret: Option<crate::caret::Look>,
+    pastes: &'a mut Pastes,
+    painter: &'a mut Painter,
     marks: LinkMarks<'a>,
 }
 
@@ -1755,21 +1764,27 @@ impl Formatted {
     /// Handle one command event; `false` hands it to the `TextEdit`.
     fn handle(&mut self, event: &Event, cx: &mut Cx) -> bool {
         match event {
-            Event::Copy => {
-                if let Some(s) = self.copied() {
-                    cx.ctx.copy_text(s);
-                }
-                true
-            }
-            Event::Cut => {
-                if let Some(s) = self.copied() {
-                    cx.ctx.copy_text(s);
-                    self.delete_selection(cx);
+            Event::Copy | Event::Cut => {
+                if let Some((text, markdown)) = self.copied() {
+                    cx.pastes.copied(&text, markdown);
+                    cx.ctx.copy_text(text);
+                    if matches!(event, Event::Cut) {
+                        self.delete_selection(cx);
+                    }
                 }
                 true
             }
             Event::Paste(s) => {
-                self.paste(cx, s);
+                let plain = cx.pastes.next_is_plain(cx.settings.editor_paste_plain);
+                let fits = |replaced: usize| has_room(&cx.note.text, replaced, s.len());
+                if !fits(0) && !fits(self.copied().map_or(0, |(text, _)| text.len())) {
+                    cx.output.too_large = true;
+                } else if plain {
+                    let text = cx.pastes.plain(s);
+                    self.paste(cx, &text, true);
+                } else {
+                    self.paste(cx, s, false);
+                }
                 true
             }
             Event::Text(t) => {
@@ -2058,16 +2073,17 @@ impl Formatted {
         true
     }
 
-    /// What a copy puts on the clipboard.
-    fn copied(&self) -> Option<String> {
+    /// What a copy puts on the clipboard, and whether it is Markdown.
+    fn copied(&self) -> Option<(String, bool)> {
         match self.sel.focus {
-            Focus::Field(key) if !self.sel.range.is_empty() => Some(match self.doc.field_kind(key) {
-                Some(FieldKind::Literal) => self.content.slice(self.sel.range.clone()).text,
-                _ => rich::copy_text(&self.content, self.sel.range.clone()),
-            }),
+            Focus::Field(key) if !self.sel.range.is_empty() => {
+                let part = self.content.slice(self.sel.range.clone());
+                let styled = self.doc.field_kind(key) != Some(FieldKind::Literal) && part.styled();
+                Some((if styled { rich::copy_text(&self.content, self.sel.range.clone()) } else { part.text }, styled))
+            }
             Focus::Field(_) => None,
-            Focus::Block(b) => self.doc.blocks.get(b).map(|blk| self.doc.src[blk.range.clone()].to_owned()),
-            Focus::Span(s) => Some(rich::copy_span(&self.doc, &s)),
+            Focus::Block(b) => self.doc.blocks.get(b).map(|blk| (self.doc.src[blk.range.clone()].to_owned(), true)),
+            Focus::Span(s) => Some((rich::copy_span(&self.doc, &s), true)),
         }
     }
 
@@ -2084,43 +2100,67 @@ impl Formatted {
         self.apply(cx, c.text, c.caret, kind);
     }
 
-    fn paste(&mut self, cx: &mut Cx, pasted: &str) {
+    /// Paste over the selection: `plain` as the text it is, else with the
+    /// formatting it was copied with, or read as Markdown when it has none.
+    fn paste(&mut self, cx: &mut Cx, pasted: &str, plain: bool) {
         if pasted.is_empty() {
             return;
         }
         let url = pasted.trim();
-        if let Some((key, range)) = self.linkable().filter(|(_, range)| !range.is_empty() && commands::is_web_url(url)) {
+        if let Some((key, range)) = self.linkable().filter(|(_, range)| !plain && !range.is_empty() && commands::is_web_url(url)) {
             // A web address pasted over selected text links it.
             let c = rich::set_link(&self.doc, key, range, Some(Link::Url(commands::link_dest(url))), "");
             let sel = self.sel.clone();
             self.apply_sel(cx, c.text, sel, EditKind::Other);
             return;
         }
-        match self.sel.focus {
-            Focus::Field(key) => {
-                let range = self.sel.range.clone();
-                let kind = self.doc.field_kind(key);
-                if kind == Some(FieldKind::Literal) {
-                    let text = lines::with_newlines(pasted, self.doc.newline);
-                    let c = rich::edit(&self.doc, key, range, &text, &Attr::default());
-                    self.apply(cx, c.text, c.caret, EditKind::Other);
-                } else {
-                    let c = rich::paste_items(&self.doc, key, range.clone(), pasted).unwrap_or_else(|| rich::paste(&self.doc, key, range, pasted));
-                    self.apply(cx, c.text, c.caret, EditKind::Other);
-                }
-            }
+        let key = match self.sel.focus {
+            Focus::Field(key) => key,
             Focus::Block(b) => {
-                let end = self.doc.blocks[b].range.end;
-                let nl = self.doc.newline;
-                let pasted = lines::with_newlines(pasted, self.doc.newline);
-                let text = format!("{}{nl}{pasted}{}", &self.doc.src[..end], &self.doc.src[end..]);
-                let at = end + nl.len() + pasted.len();
-                self.apply(cx, text, Caret::Source(at), EditKind::Other);
+                // On a line of its own after a picture or divider.
+                let c = rich::insert_line(&self.doc, b, true, "");
+                return self.paste_after(cx, c, pasted, plain);
             }
-            Focus::Span(_) => self.one_step(cx, |f, cx| {
-                f.delete_selection(cx);
-                f.paste(cx, pasted);
-            }),
+            Focus::Span(s) => {
+                let c = rich::delete_span(&self.doc, &s);
+                return self.paste_after(cx, c, pasted, plain);
+            }
+        };
+        let doc = &self.doc;
+        let range = self.sel.range.clone();
+        let kind = doc.field_kind(key);
+        let fits = |c: &rich::Change| c.text.len() <= cx.note.text.len() || has_room(&c.text, 0, 0);
+        let c = if kind == Some(FieldKind::Literal) {
+            rich::edit(doc, key, range, &lines::with_newlines(pasted, doc.newline), &Attr::default())
+        } else if plain {
+            insert::plain(doc, key, range, pasted, cx.settings.editor_continue_lists)
+        } else if let Some(c) = clipboard::html(pasted)
+            .and_then(|html| from_html::markdown(&html, pasted, kind == Some(FieldKind::Cell)))
+            .map(|markdown| insert::formatted(doc, key, range.clone(), &markdown))
+            .filter(fits)
+        {
+            c
+        } else {
+            rich::paste_items(doc, key, range.clone(), pasted).unwrap_or_else(|| rich::paste(doc, key, range, pasted))
+        };
+        if !fits(&c) {
+            cx.output.too_large = true;
+            return;
+        }
+        self.apply(cx, c.text, c.caret, EditKind::Other);
+    }
+
+    /// Paste into the place `room` makes, as one step. A paste that doesn't
+    /// fit takes `room` back too.
+    fn paste_after(&mut self, cx: &mut Cx, room: rich::Change, pasted: &str, plain: bool) {
+        let before = self.version;
+        self.one_step(cx, |f, cx| {
+            f.apply(cx, room.text, room.caret, EditKind::Other);
+            f.paste(cx, pasted, plain);
+        });
+        if cx.output.too_large && self.version != before {
+            self.undo(cx, false);
+            self.history.redo.pop();
         }
     }
 
@@ -2149,8 +2189,41 @@ impl Formatted {
         self.apply_with(cx, text, before, sel, EditKind::Other);
     }
 
+    /// Clear or paint the formatting of what is selected, or of the word
+    /// around the caret, else of the next characters typed; the mouse
+    /// (`click`) reaches a word it touches, and only that.
+    fn restyle(&mut self, cx: &mut Cx, how: Restyle, click: bool) -> bool {
+        if matches!(self.sel.focus, Focus::Block(_)) {
+            return false;
+        }
+        let span = self.sel.span();
+        let target = Target::of(&self.doc, &span, click);
+        let on_lines = self.doc.line(span.head.key.block).is_some() || span.cells().is_none();
+        let lines = how.lines(target.whole).filter(|_| on_lines);
+        self.one_step(cx, |f, cx| {
+            f.edit_fields(cx, &target.fields, |doc, key, range| how.field(doc, key, range));
+            if let Some(op) = lines {
+                f.line_op(cx, op);
+            }
+        });
+        let changed = lines.is_some() || !target.fields.is_empty();
+        if span.anchor == span.head && !click {
+            self.pending = Some(how.typing()).filter(|_| target.fields.is_empty());
+        }
+        changed
+    }
+
     /// A toolbar command or formatting shortcut.
     fn format(&mut self, cx: &mut Cx, action: Action) {
+        let pick = || look::pick(&self.doc, &self.sel.span());
+        if let Some(how) = restyling(action, cx.painter, cx.settings, pick) {
+            let click = action == Action::Paint;
+            if self.restyle(cx, how, click) && click {
+                cx.painter.painted();
+            }
+            self.want_focus = true;
+            return;
+        }
         // The line or cell to act on, and whether it is (or they are) lines.
         let (key, line) = match self.sel.focus {
             Focus::Field(key) => (key, self.doc.field_kind(key) == Some(FieldKind::Line)),
@@ -2187,6 +2260,8 @@ impl Formatted {
             },
             // Tab in a field is handled as a key; headings only style lines.
             Action::Heading(_) | Action::Tab => {}
+            // The painter's (see `restyling`).
+            Action::KeepPainting | Action::Paint | Action::CopyFormatting | Action::PasteFormatting => {}
         }
     }
 
@@ -3330,6 +3405,8 @@ pub(super) fn show(
     let style = Style::from_ui(ui, look.font_size).zoomed(look.zoom);
     let rel = Rc::clone(&f.rel);
     let broken = move |link: &Link, label: &str| links.is_some_and(|l| l.index.broken(link.target(label), &rel));
+    let mut pastes = std::mem::take(&mut ed.pastes);
+    let mut painter = ed.painter;
     let mut cx = Cx {
         ctx: ui.ctx().clone(),
         note,
@@ -3339,6 +3416,8 @@ pub(super) fn show(
         now: ui.input(|i| i.time),
         composing: ed.composing,
         caret: None,
+        pastes: &mut pastes,
+        painter: &mut painter,
         marks: LinkMarks { gen: links.map(|l| l.index.generation()), broken: &broken },
     };
     if std::mem::take(&mut ed.reselect) {
@@ -3562,6 +3641,7 @@ pub(super) fn show(
         f.replacing = None;
     }
     f.lead(&mut ed.marks);
+    let released = std::mem::take(&mut f.released);
     f.report(&cx.note.text, &mut ed.selection);
     ed.focused = ui.memory(|m| m.has_focus(f.focus_id(base)));
     // As the frame leaves it: a change arriving before the next frame
@@ -3577,6 +3657,11 @@ pub(super) fn show(
     // A found file goes to its image even if the text moves meanwhile.
     for request in std::mem::take(&mut ed.rich.requests) {
         cx.output.images.push(mark_image_request(ed, cx.note, request));
+    }
+    (ed.pastes, ed.painter) = (pastes, painter);
+    if released && painter.on() {
+        ed.pending = Some(Action::Paint);
+        ui.ctx().request_repaint();
     }
     caret
 }
@@ -3943,6 +4028,226 @@ mod tests {
         h.key(Modifiers::COMMAND, Key::A);
         h.frame(vec![Event::Paste("https://example.edu/bio".into())]);
         assert_eq!(h.note.text, "[syllabus](https://example.edu/bio)");
+    }
+
+    /// Another app copied `text`, formatted as `html`.
+    fn copy_elsewhere(html: &str, text: &str) -> Event {
+        clipboard::COPIED.set(Some((html.into(), text.into())));
+        Event::Paste(text.into())
+    }
+
+    const PLAIN: Modifiers = Modifiers { shift: true, ..Modifiers::COMMAND };
+
+    #[test]
+    fn a_paste_too_large_for_a_note_leaves_the_selection() {
+        let mut h = H::new("one\n\ntwo");
+        h.key(Modifiers::COMMAND, Key::A);
+        h.frame(vec![Event::Paste("x\n".repeat((1 << 20) + 1))]);
+        assert!(h.note.text == "one\n\ntwo", "{} bytes", h.note.text.len());
+        // It only doesn't fit once its symbols are escaped.
+        h.frame_with(vec![Event::Paste("*a*\n".repeat(400_000))], PLAIN);
+        assert!(h.note.text == "one\n\ntwo", "{} bytes", h.note.text.len());
+        assert!(matches!(h.sel().focus, Focus::Span(_)));
+        h.frame(vec![Event::Paste("three".into())]);
+        assert_eq!(h.note.text, "three");
+        h.key(Modifiers::COMMAND, Key::Z);
+        assert_eq!(h.note.text, "one\n\ntwo");
+        h.key(Modifiers::COMMAND, Key::Z);
+        assert_eq!(h.note.text, "one\n\ntwo", "nothing before it");
+    }
+
+    #[test]
+    fn pastes_keep_their_formatting_or_leave_it_out() {
+        let rich = copy_elsewhere("<h2>Plan</h2><ul><li><b>Bold</b></li><li>1 * 2 * 3</li></ul>", "Plan\n\nBold\n1 * 2 * 3");
+        let shown = |plain: bool, modifiers: Modifiers| {
+            let mut h = H::new("");
+            h.settings.editor_paste_plain = plain;
+            h.frame_with(vec![rich.clone()], modifiers);
+            h.frame(Vec::new());
+            h.typed("!");
+            let text = h.note.text.clone();
+            h.key(Modifiers::COMMAND, Key::Z);
+            h.key(Modifiers::COMMAND, Key::Z);
+            assert_eq!(h.note.text, "", "typing and the paste are a step each");
+            text
+        };
+        let formatted = "## Plan\n\n- **Bold**\n- 1 * 2 * 3!";
+        let plain = "Plan\n\nBold\n1 * 2 * 3!";
+        assert_eq!(shown(false, Modifiers::COMMAND), formatted);
+        assert_eq!(shown(false, PLAIN), plain);
+        // The setting swaps them.
+        assert_eq!(shown(true, Modifiers::COMMAND), plain);
+        assert_eq!(shown(true, PLAIN), formatted);
+        // Shift+Insert is a paste like any other.
+        assert_eq!(shown(false, Modifiers::SHIFT), formatted);
+
+        // Markdown pasted as plain text shows its marks.
+        let mut h = H::new("- a");
+        h.frame_with(vec![Event::Paste("# *b*\n[c](https://d.e)".into())], PLAIN);
+        assert_eq!(h.note.text, "- a# \\*b\\*\n- \\[c\\](https://d.e)");
+        // The keys can be up again when the frame runs.
+        let up = |key| Event::Key { key, modifiers: Modifiers::NONE, physical_key: None, pressed: false, repeat: false };
+        let mut h = H::new("");
+        h.frame(vec![Event::Paste("*b*".into()), up(Key::ShiftLeft), up(if cfg!(target_os = "macos") { Key::SuperLeft } else { Key::ControlLeft })]);
+        assert_eq!(h.note.text, "\\*b\\*");
+        // Behind typing the paste waits a frame, and is still a plain one.
+        let mut h = H::new("");
+        h.frame_with(vec![Event::Text("x".into()), Event::Paste("*b*".into()), Event::Paste("*c*".into())], PLAIN);
+        h.frame(Vec::new());
+        h.frame(vec![Event::Paste("*d*".into())]);
+        h.frame(Vec::new());
+        assert_eq!(h.note.text, "x\\*b\\*\\*c\\**d*");
+    }
+
+    #[test]
+    fn formatted_pastes_fit_where_they_go() {
+        let paste = |note: &str, block: usize, html: &str, text: &str| {
+            let mut h = H::new(note);
+            let end = h.f().doc.blocks[block].range.end;
+            let at = note[..end].chars().count();
+            jump_to(&mut h.ed, at);
+            h.frame(Vec::new());
+            h.frame(vec![copy_elsewhere(html, text)]);
+            h.note.text
+        };
+        // Code stays the text it is; a cell stays one line.
+        assert_eq!(paste("```\na\n```", 0, "<b>b</b>", "b"), "```\nab\n```");
+        assert_eq!(paste("| a |\n| --- |", 0, "<p><b>b</b></p><p>c|d</p>", "b\nc|d"), "| a**b** c\\|d |\n| --- |");
+        // After a divider it starts a line.
+        assert_eq!(paste("---", 0, "<i>b</i>", "b"), "---\n*b*");
+        // Another app's clipboard that has changed since.
+        clipboard::COPIED.set(Some(("<b>old</b>".into(), "old".into())));
+        let mut h = H::new("");
+        h.frame(vec![Event::Paste("new".into())]);
+        assert_eq!(h.note.text, "new");
+        // Over several lines, in one step.
+        let mut h = H::new("one\ntwo\nthree");
+        h.key(Modifiers::COMMAND, Key::A);
+        h.frame(vec![copy_elsewhere("<s>x</s>", "x")]);
+        assert_eq!(h.note.text, "~~x~~");
+        h.key(Modifiers::COMMAND, Key::Z);
+        assert_eq!(h.note.text, "one\ntwo\nthree");
+    }
+
+    const CLEAR: Action = Action::Tool(Tool::ClearFormatting);
+    const PAINTER: Action = Action::Tool(Tool::Painter);
+
+    #[test]
+    fn clearing_leaves_plain_text() {
+        // The selection, and its line's heading.
+        let mut h = H::new("## a **b *c* ==d==** `e`\nnext");
+        h.click_end(FieldKey::body(0));
+        h.key(Modifiers { shift: true, ..Modifiers::COMMAND }, if cfg!(target_os = "macos") { Key::ArrowLeft } else { Key::Home });
+        for _ in 0..12 {
+            h.key(Modifiers::SHIFT, Key::ArrowLeft);
+        }
+        run(&mut h, CLEAR);
+        assert_eq!(h.note.text, "a b c d e\nnext");
+        h.key(Modifiers::COMMAND, Key::Z);
+        assert_eq!(h.note.text, "## a **b *c* ==d==** `e`\nnext", "one step");
+        // Everything: links, lists and code stay as they are.
+        let note = "# *T*\n\n- **[a](b.md)** x\n1. ~~n~~\n\n| **h** |\n| --- |\n| *c* |\n\n```\n**k**\n```\n> ***q***";
+        let mut h = H::new(note);
+        h.key(Modifiers::COMMAND, Key::A);
+        h.key(Modifiers::COMMAND, Key::Backslash);
+        assert_eq!(h.note.text, "T\n\n- [a](b.md) x\n1. n\n\n| h |\n| --- |\n| c |\n\n```\n**k**\n```\n> q");
+        h.settings.clear_lists = true;
+        h.settings.clear_links = true;
+        h.frame(vec![press(Key::Backslash, Modifiers::COMMAND)]);
+        assert_eq!(h.note.text, "T\n\na x\nn\n\n| h |\n| --- |\n| c |\n\n```\n**k**\n```\nq");
+        h.key(Modifiers::COMMAND, Key::Z);
+        h.key(Modifiers::COMMAND, Key::Z);
+        assert_eq!(h.note.text, note);
+        h.settings = Settings { clear_headings: false, ..Settings::default() };
+        h.key(Modifiers::COMMAND, Key::A);
+        h.key(Modifiers::COMMAND, Key::Backslash);
+        assert!(h.note.text.starts_with("# T\n\n- [a]"), "{}", h.note.text);
+    }
+
+    #[test]
+    fn clearing_at_a_caret_reaches_its_word_or_what_is_typed() {
+        let mut h = H::new("**one two** x");
+        h.click_end(FieldKey::body(0));
+        for _ in 0..2 {
+            h.key(Modifiers::NONE, Key::ArrowLeft);
+        }
+        run(&mut h, CLEAR);
+        assert_eq!(h.note.text, "**one two** x", "after a word only what is typed next is plain");
+        h.typed("!");
+        assert_eq!(h.note.text, "**one two**! x");
+        h.key(Modifiers::NONE, Key::ArrowLeft);
+        h.key(Modifiers::NONE, Key::ArrowLeft);
+        run(&mut h, CLEAR);
+        assert_eq!(h.note.text, "**one** two! x");
+    }
+
+    #[test]
+    fn the_painter_gives_what_it_picked_up_to_the_text_selected_next() {
+        let on = |h: &H| h.ed.painter.on();
+        let word = |h: &H, block: usize, offset: f32| h.field_pos(FieldKey::body(block), vec2(offset, 8.0));
+        let mut h = H::new("***one*** two\n## head\n- three four\nfive");
+        // Picked up with a caret in a word, painted by clicking another.
+        h.click_at(word(&h, 0, 8.0));
+        run(&mut h, PAINTER);
+        assert!(on(&h));
+        h.click_at(word(&h, 2, 8.0));
+        h.frame(Vec::new());
+        assert_eq!(h.note.text, "***one*** two\n## head\n- ***three*** four\nfive");
+        assert!(!on(&h), "once");
+        h.click_at(word(&h, 2, 60.0));
+        h.frame(Vec::new());
+        assert!(h.note.text.ends_with("- ***three*** four\nfive"), "{}", h.note.text);
+        // A heading goes to the line, until the painter is put down.
+        h.click_at(word(&h, 1, 8.0));
+        run(&mut h, Action::KeepPainting);
+        h.click_at(word(&h, 3, 8.0));
+        h.frame(Vec::new());
+        h.click_at(word(&h, 0, 8.0));
+        h.frame(Vec::new());
+        assert_eq!(h.note.text, "## one two\n## head\n- ***three*** four\n## five");
+        h.key(Modifiers::NONE, Key::Escape);
+        assert!(!on(&h) && h.ed.focused);
+        // The painter again turns it off.
+        run(&mut h, PAINTER);
+        assert!(on(&h));
+        run(&mut h, PAINTER);
+        assert!(!on(&h));
+    }
+
+    #[test]
+    fn formatting_is_copied_and_pasted_with_the_keys() {
+        let mut h = H::new("- [x] ~~done~~\n\n**a** b\n# c");
+        h.click_at(h.field_pos(FieldKey::body(0), vec2(10.0, 8.0)));
+        let keys = Modifiers { alt: true, ..Modifiers::COMMAND };
+        h.key(keys, Key::C);
+        h.click_end(FieldKey::body(2));
+        h.key(Modifiers::SHIFT, Key::ArrowUp);
+        h.key(Modifiers::SHIFT, Key::ArrowUp);
+        // Into another place: whole lines, with their list.
+        h.click_end(FieldKey::body(3));
+        h.key(Modifiers::SHIFT, Key::ArrowUp);
+        h.key(Modifiers::SHIFT, Key::Home);
+        h.key(keys, Key::V);
+        assert_eq!(h.note.text, "- [x] ~~done~~\n\n- [ ] ~~a b~~\n- [ ] ~~c~~");
+        h.key(Modifiers::COMMAND, Key::Z);
+        h.settings.paint_lines = false;
+        h.key(keys, Key::V);
+        assert_eq!(h.note.text, "- [x] ~~done~~\n\n~~a b~~\n# ~~c~~");
+    }
+
+    #[test]
+    fn what_a_note_copied_pastes_as_its_text() {
+        let mut h = H::new("## *a*\n- b");
+        h.key(Modifiers::COMMAND, Key::A);
+        h.frame(vec![Event::Copy]);
+        // Also into another note.
+        h.ed.on_note_opened();
+        h.note.text.clear();
+        h.ed.focus_body = true;
+        h.frame(Vec::new());
+        h.frame(Vec::new());
+        h.frame_with(vec![Event::Paste("## *a*\n- b".into())], PLAIN);
+        assert_eq!(h.note.text, "a\nb");
     }
 
     #[test]

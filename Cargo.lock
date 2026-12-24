@@ -1345,6 +1345,7 @@ checksum = "5d15f86d12da44cd8d4ec3c73984537eb7f4cadcb9776a575a0a8a05ca11005c"
 name = "magnetite"
 version = "0.13.0"
 dependencies = [
+ "arboard",
  "chrono",
  "eframe",
  "icu_normalizer",

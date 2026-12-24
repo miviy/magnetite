@@ -407,6 +407,9 @@ pub(super) fn page(ui: &mut egui::Ui, st: &mut AppState) {
                 st.notes_ui.outline.stale = true;
             }
         }
+        if out.too_large {
+            st.toast_err(editor::TOO_LARGE);
+        }
         if let Some(link) = out.open_link {
             actions.push(Action::Link(link));
         }

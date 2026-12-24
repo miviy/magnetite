@@ -69,6 +69,13 @@ pub(super) enum Action {
     Case(Case),
     /// The Tab key outside Markdown lists.
     Tab,
+    /// The format painter, until it is turned off ([`Tool::Painter`] turns
+    /// it on for one use, or off).
+    KeepPainting,
+    /// The mouse selected something for it to paint.
+    Paint,
+    CopyFormatting,
+    PasteFormatting,
 }
 
 /// The command a formatting shortcut runs.
@@ -76,6 +83,8 @@ pub(super) fn for_shortcut(shortcut: Shortcut) -> Option<Action> {
     match shortcut {
         Shortcut::Format(tool) => Some(Action::Tool(tool)),
         Shortcut::Heading(level) => Some(Action::Heading(level.min(6))),
+        Shortcut::CopyFormatting => Some(Action::CopyFormatting),
+        Shortcut::PasteFormatting => Some(Action::PasteFormatting),
         _ => None,
     }
 }
@@ -86,7 +95,7 @@ fn keys(keymap: &Keymap, tool: Tool) -> String {
         // Tab indents; it can't be changed.
         Tool::Indent => "Tab".to_owned(),
         Tool::Outdent => "Shift+Tab".to_owned(),
-        Tool::Style | Tool::Case => String::new(),
+        Tool::Style | Tool::Case | Tool::Painter => String::new(),
         _ => keymap.hint(Shortcut::Format(tool)),
     }
 }
@@ -107,6 +116,8 @@ fn icon(tool: Tool) -> Option<Icon> {
         Tool::Date => Icon::Calendar,
         Tool::Time => Icon::Clock,
         Tool::Sort => Icon::Sort,
+        Tool::ClearFormatting => Icon::ClearFormatting,
+        Tool::Painter => Icon::Painter,
         Tool::Style
         | Tool::Bold
         | Tool::Italic
@@ -175,6 +186,8 @@ fn style_label(format: Format, level: u8) -> &'static str {
     labels[usize::from(level).min(labels.len() - 1)]
 }
 
+const PAINTER_TIP: &str = "Format painter\nCopies the formatting here to the text you select next. Double-click to keep painting.";
+
 const SEPARATOR_W: f32 = 9.0;
 
 /// How many of the tools fit in `budget` points, keeping their order. When
@@ -225,9 +238,18 @@ fn case_menu(ui: &mut egui::Ui, action: &mut Option<Action>) {
 
 /// The formatting controls for the note bar: the chosen `tools` that work in
 /// `format`, in order, as many as fit in `budget` points; the rest go into
-/// the plus menu. `level` is the caret line's paragraph style. Returns the
-/// command the user picked.
-pub(super) fn show(ui: &mut egui::Ui, format: Format, level: u8, tools: &[Tool], budget: f32, keymap: &Keymap) -> Option<Action> {
+/// the plus menu. `level` is the caret line's paragraph style, and
+/// `painting` whether the format painter is on. Returns the command the
+/// user picked.
+pub(super) fn show(
+    ui: &mut egui::Ui,
+    format: Format,
+    level: u8,
+    painting: bool,
+    tools: &[Tool],
+    budget: f32,
+    keymap: &Keymap,
+) -> Option<Action> {
     let mut action = None;
     let widths: Vec<f32> = tools.iter().map(|t| width(ui, *t, format, level)).collect();
     let groups: Vec<u8> = tools.iter().map(|t| t.group()).collect();
@@ -240,7 +262,11 @@ pub(super) fn show(ui: &mut egui::Ui, format: Format, level: u8, tools: &[Tool],
         }
         let label = format.tool_label(tool);
         let shortcut = keys(keymap, tool);
-        let tip = if shortcut.is_empty() { label.to_owned() } else { format!("{label}  {shortcut}") };
+        let tip = match tool {
+            Tool::Painter => PAINTER_TIP.to_owned(),
+            _ if shortcut.is_empty() => label.to_owned(),
+            _ => format!("{label}  {shortcut}"),
+        };
         let response = match (tool, icon(tool)) {
             (Tool::Style, _) => {
                 let menu = icons::menu_button(ui, style_label(format, level), label);
@@ -252,11 +278,11 @@ pub(super) fn show(ui: &mut egui::Ui, format: Format, level: u8, tools: &[Tool],
                 egui::Popup::menu(&menu).show(|ui| case_menu(ui, &mut action));
                 continue;
             }
-            (_, Some(i)) => icons::button(ui, i, false, &tip),
+            (_, Some(i)) => icons::button(ui, i, painting && tool == Tool::Painter, &tip),
             (_, None) => icons::text_button(ui, letter(ui, tool, format), false, &tip),
         };
         if response.clicked() {
-            action = Some(Action::Tool(tool));
+            action = Some(if tool == Tool::Painter && response.double_clicked() { Action::KeepPainting } else { Action::Tool(tool) });
         }
     }
 
@@ -281,7 +307,8 @@ pub(super) fn show(ui: &mut egui::Ui, format: Format, level: u8, tools: &[Tool],
                             .0
                     }
                     _ => {
-                        let response = ui.add(egui::Button::new(label).shortcut_text(keys(keymap, tool)));
+                        let on = painting && tool == Tool::Painter;
+                        let response = ui.add(egui::Button::new(label).selected(on).shortcut_text(keys(keymap, tool)));
                         if response.clicked() {
                             action = Some(Action::Tool(tool));
                         }

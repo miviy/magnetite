@@ -5,7 +5,7 @@ use unicode_segmentation::UnicodeSegmentation;
 
 use super::{
     classify,
-    rich::{Doc, Kind},
+    rich::{escape_line_start, parse_line, Doc, Kind, LineStyle},
     Block, List, Structure,
 };
 use crate::notes::lines;
@@ -270,16 +270,20 @@ pub(crate) fn insert_block(
 pub(crate) enum Lines {
     Heading(u8),
     List(List),
+    /// Exactly this heading level (0 for none) and list; `None` leaves the
+    /// lines' own.
+    Style { heading: Option<u8>, list: Option<Option<List>> },
     Indent,
     Outdent,
 }
 
 /// Which lines of `range` (from a line's start) a line command leaves as
 /// they are: blank ones unless they are all the text selected, and those of
-/// code, tables, dividers and pictures unless there is no text at all.
-fn left_alone(text: &str, range: &Range<usize>) -> Vec<bool> {
+/// code, tables, dividers and pictures unless there is no text at all (for a
+/// `style`, always).
+fn left_alone(text: &str, range: &Range<usize>, style: bool) -> Vec<bool> {
     let selected = &text[range.clone()];
-    if !selected.contains('\n') {
+    if !selected.contains('\n') && !style {
         return vec![false];
     }
     let doc = Doc::parse(text);
@@ -296,7 +300,23 @@ fn left_alone(text: &str, range: &Range<usize>) -> Vec<bool> {
             (text, blank)
         })
         .collect();
-    kinds.into_iter().map(|(text, blank)| if words { !text || blank } else { blanks && !text }).collect()
+    kinds.into_iter().map(|(text, blank)| if words { !text || blank } else { (blanks || style) && !text }).collect()
+}
+
+/// The number of the numbered item right above the line at `start`, which
+/// that line goes on from when it joins the list; else 0.
+fn number_above(text: &str, start: usize) -> usize {
+    let Some(above) = text[..start].strip_suffix('\n').map(|t| t.rsplit('\n').next().unwrap_or(t)) else { return 0 };
+    let item = classify(above);
+    if item.kind.list() != Some(List::Number) || item.indent != classify(&text[start..]).indent {
+        return 0;
+    }
+    above[item.indent..].split(['.', ')']).next().and_then(|n| n.parse().ok()).unwrap_or(0)
+}
+
+/// Whether `line` reads as the text it is, with no marker.
+fn is_plain(line: &str) -> bool {
+    matches!(&Doc::parse(line).blocks[..], [b] if matches!(&b.kind, Kind::Text(p) if p.style == LineStyle::default()))
 }
 
 /// Map both selection ends across prefix edits. A caret stays on the same
@@ -311,9 +331,12 @@ pub(crate) fn format_lines(text: &mut String, selection: Range<usize>, op: Lines
         text[r.end..].find('\n').map_or(text.len(), |n| r.end + n)
     };
     let selected = &text[start..end];
-    let skip = left_alone(text, &(start..end));
+    let skip = left_alone(text, &(start..end), matches!(op, Lines::Style { .. }));
     let remove = matches!(op, Lines::List(kind) if selected.split('\n').zip(&skip).all(|(l, &skip)| skip || classify(l).kind.list() == Some(kind)));
-    let mut number = 0;
+    let mut number = match op {
+        Lines::Style { list: Some(Some(List::Number)), .. } => number_above(text, start),
+        _ => 0,
+    };
     let mut out = String::new();
     let mut edits = Vec::new();
     let mut at = start;
@@ -326,13 +349,19 @@ pub(crate) fn format_lines(text: &mut String, selection: Range<usize>, op: Lines
             at += line.len() + 1;
             continue;
         }
-        number += 1;
+        number = number.saturating_add(1);
         let Structure {
             indent,
             prefix,
             kind,
         } = classify(line);
         let para = super::paragraph_style(line);
+        // Where the line changes.
+        let base = match op {
+            Lines::Heading(_) => para.indent,
+            Lines::Indent | Lines::Outdent => 0,
+            Lines::List(_) | Lines::Style { .. } => indent,
+        };
         let (old, new) = match op {
             Lines::Heading(n) => (
                 if matches!(para.kind, Block::Heading(_)) {
@@ -354,6 +383,43 @@ pub(crate) fn format_lines(text: &mut String, selection: Range<usize>, op: Lines
                 continue;
             }
             Lines::List(k) => (prefix, k.prefix(number)),
+            Lines::Style { heading, list } => {
+                let own = if let Block::Heading(n) = para.kind { n } else { 0 };
+                let (level, list) = (heading.unwrap_or(own).min(6), list.unwrap_or(kind.list()));
+                if (level, list) == (own, kind.list()) {
+                    out.push_str(line);
+                    at += line.len() + 1;
+                    continue;
+                }
+                let listed = indent + if kind.list().is_some() { prefix } else { 0 };
+                let marker = match list {
+                    // Its number, or its checkbox as it is.
+                    _ if list == kind.list() => line[..listed].to_owned(),
+                    Some(list) => format!("{}{}", &line[..indent], list.prefix(number)),
+                    None => String::new(),
+                };
+                let contents = if own > 0 { para.indent + para.prefix } else { listed };
+                let new = format!("{marker}{}{}", "#".repeat(level.into()), if level > 0 { " " } else { "" });
+                let body = line.strip_suffix('\r').unwrap_or(line);
+                // A heading's closing hashes go with it, and text stays text
+                // without the marker before it (`## 1. Plan`).
+                let end = if own > 0 && level == 0 { parse_line(body).content.end.max(contents) } else { body.len() };
+                let rest = &body[contents..end];
+                let text = if new.is_empty() && !is_plain(rest) { escape_line_start(rest) } else { rest.into() };
+                out.push_str(&new);
+                out.push_str(&text);
+                out.push_str(&line[body.len()..]);
+                edits.push((at, contents, new.len()));
+                if text.len() > rest.len() {
+                    let same = rest.bytes().zip(text.bytes()).take_while(|(a, b)| a == b).count();
+                    edits.push((at + contents + same, 0, text.len() - rest.len()));
+                }
+                if end < body.len() {
+                    edits.push((at + end, body.len() - end, 0));
+                }
+                at += line.len() + 1;
+                continue;
+            }
             Lines::Indent if kind.list().is_some() => (0, "  ".to_owned()),
             Lines::Outdent if kind.list().is_some() => (
                 line.bytes().take(2).take_while(|b| *b == b' ').count(),
@@ -364,13 +430,6 @@ pub(crate) fn format_lines(text: &mut String, selection: Range<usize>, op: Lines
                 at += line.len() + 1;
                 continue;
             }
-        };
-        let base = if matches!(op, Lines::Heading(_)) {
-            para.indent
-        } else if matches!(op, Lines::Indent | Lines::Outdent) {
-            0
-        } else {
-            indent
         };
         out.push_str(&line[..base]);
         out.push_str(&new);
