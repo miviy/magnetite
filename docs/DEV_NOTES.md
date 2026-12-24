@@ -1018,8 +1018,8 @@ Settings > Appearance > Typing cursor (`settings.caret`). egui draws the text cu
 nothing else, so the settings reach it two ways:
 
 * **Colour, thickness and blinking** are part of egui's style (`caret::style`, set by
-  `theme::apply`), so every text field has them. A colour too close to the page's becomes the text
-  colour.
+  `theme::apply`), so every text field has them. A colour too close to the page's or a field's
+  becomes the text colour.
 * **Shape and height** need drawing of our own, in the note editors only: `caret::field` shows the
   `TextEdit` with egui's cursor hidden and paints ours over it. `caret::paint` takes a galley, where
   it is drawn and a character, and knows nothing of the editors. The letters a block (or a thick

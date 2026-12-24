@@ -15,7 +15,10 @@ use std::{ops::RangeInclusive, sync::Arc};
 use eframe::egui::{
     self,
     emath::GuiRounding,
-    epaint::{text::RowVisuals, Mesh},
+    epaint::{
+        text::{Glyph, RowVisuals},
+        Mesh,
+    },
     style::TextCursorStyle,
     text::{CCursor, CharIndex, Galley},
     text_edit::TextEditOutput,
@@ -33,7 +36,7 @@ const BLINK_FOR: f64 = 10.0;
 pub const THICKNESS: RangeInclusive<f32> = 1.0..=8.0;
 pub const HEIGHT: RangeInclusive<u8> = 40..=140;
 pub const PERIOD: RangeInclusive<f32> = 0.3..=3.0;
-/// The least contrast (APCA) the caret has with the page. Text needs more to
+/// The least contrast (APCA) the caret has with what it is on. Text needs more to
 /// be read, but a caret only has to be found.
 const VISIBLE: f32 = 20.0;
 
@@ -75,12 +78,6 @@ impl Shape {
     /// The shape saved as `id`; anything else means a line.
     pub fn from_id(id: &str) -> Shape {
         Shape::ALL.into_iter().find(|s| s.id() == id).unwrap_or_default()
-    }
-
-    /// Whether [`CaretSettings::thickness`] shows on it: a block is as wide
-    /// as its letter.
-    pub fn has_thickness(self) -> bool {
-        self != Shape::Block
     }
 
     /// Whether [`CaretSettings::height`] shows on it.
@@ -173,14 +170,15 @@ impl CaretSettings {
     }
 
     /// The colour in a theme with colours `c`. One that would all but vanish
-    /// into the page gives way to the text's.
+    /// into the page or a text field gives way to the text's.
     fn color(&self, c: &theme::Colors) -> Color32 {
         let wanted = match self.tint() {
             Tint::Accent => c.accent,
             Tint::Text => c.text,
             Tint::Custom => theme::parse_hex(&self.custom).unwrap_or(c.accent),
         };
-        if widgets::text_contrast(wanted, c.base).abs() < VISIBLE { c.text } else { wanted }
+        let shows = |on| widgets::text_contrast(wanted, on).abs() >= VISIBLE;
+        if shows(c.base) && shows(c.field) { wanted } else { c.text }
     }
 }
 
@@ -353,7 +351,7 @@ fn place(look: Look, thickness: f32, galley: &Galley, cursor: CCursor, letter: &
     let wide = letter_w * near.map_or(1.0, |g| if letter_h > 0.0 { g.font_height / letter_h } else { 1.0 });
     let width = match on {
         Some(g) if g.chr == '\t' => g.advance_width.min(wide),
-        Some(_) => character(&row.glyphs[column..]).iter().map(|g| g.advance_width).sum(),
+        Some(_) => character(galley, cursor.index, &row.glyphs[column..]).iter().map(|g| g.advance_width).sum(),
         None => wide,
     };
     // Nothing to stand on: part of a letter drawn with the one before it.
@@ -379,14 +377,18 @@ fn place(look: Look, thickness: f32, galley: &Galley, cursor: CCursor, letter: &
     Some((at.row, rect))
 }
 
-/// The first of `glyphs` and those that belong to the same character as the
-/// reader sees it: an accent, or the parts of an emoji.
-fn character(glyphs: &[egui::epaint::text::Glyph]) -> &[egui::epaint::text::Glyph] {
+/// The first of `glyphs`, those of `galley` from its character `at`, and those
+/// that belong to the same character as the reader sees it: an accent, or the
+/// parts of an emoji.
+fn character<'a>(galley: &Galley, at: CharIndex, glyphs: &'a [Glyph]) -> &'a [Glyph] {
     let Some(second) = glyphs.get(1) else { return glyphs };
     if second.chr.is_ascii() {
         return &glyphs[..1];
     }
-    let text: String = glyphs.iter().take(16).map(|g| g.chr).collect();
+    // From the text: a glyph drawn with the one before it doesn't tell which
+    // character it stands for. Emoji have up to about a dozen parts; the limit
+    // is for a line of nothing but accents.
+    let text: String = galley.text().chars().skip(at.0).take(64).collect();
     let n = text.graphemes(true).next().map_or(1, |g| g.chars().count());
     &glyphs[..n.min(glyphs.len())]
 }

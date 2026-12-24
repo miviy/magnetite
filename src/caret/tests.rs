@@ -96,6 +96,11 @@ fn a_block_is_a_letter_wide_where_there_is_no_letter() {
 
 #[test]
 fn a_block_covers_a_whole_character() {
+    // However many parts it has.
+    let long = format!("{}\u{1f466}", "\u{1f469}\u{200d}".repeat(12));
+    let (rect, _, galley) = drawn(&format!("né {long}a"), 3, look(Shape::Block));
+    let (from, a) = (&galley.rows[0].glyphs[3], galley.rows[0].glyphs.last().unwrap());
+    assert!((rect.left() - from.pos.x).abs() <= 1.0 && (rect.right() - a.pos.x).abs() <= 1.0, "{rect:?} up to {}", a.pos.x);
     // An accent of its own belongs to the letter before it.
     let (rect, ..) = drawn("e\u{301}a", 0, look(Shape::Block));
     let (plain, ..) = drawn("ea", 0, look(Shape::Block));
@@ -138,7 +143,9 @@ fn the_colour_can_always_be_found_on_the_page() {
         for (color, custom) in [("accent", ""), ("text", ""), ("custom", "#ffffff"), ("custom", "#000000"), ("custom", "#808080"), ("custom", "nonsense")] {
             let s = CaretSettings { color: color.into(), custom: custom.into(), ..Default::default() };
             let shown = style(&s, &c).stroke.color;
-            assert!(widgets::text_contrast(shown, c.base).abs() >= VISIBLE, "{} {color} {custom}", t.name);
+            for on in [c.base, c.field] {
+                assert!(widgets::text_contrast(shown, on).abs() >= VISIBLE, "{} {color} {custom}", t.name);
+            }
             // And a letter can be read on it.
             assert!(widgets::text_contrast(widgets::contrast_text(shown), shown).abs() >= 45.0, "{} {color} {custom}", t.name);
         }
@@ -146,6 +153,11 @@ fn the_colour_can_always_be_found_on_the_page() {
         let accent = style(&CaretSettings::default(), &c).stroke.color;
         assert_eq!(accent, c.accent, "{}", t.name);
     }
+    // Text fields of a colour far from the page's, made in Advanced colours.
+    let grey = Color32::from_gray(128);
+    let c = theme::Colors { base: Color32::BLACK, field: grey, text: Color32::WHITE, ..theme::THEMES[1].colors };
+    let s = CaretSettings { color: "custom".into(), custom: "#808080".into(), ..Default::default() };
+    assert_eq!(style(&s, &c).stroke.color, c.text);
 }
 
 #[test]

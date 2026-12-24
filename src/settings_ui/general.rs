@@ -167,9 +167,8 @@ fn typing_cursor(ui: &mut Ui, s: &mut Settings, d: &Settings) {
                 s.custom = theme::to_hex(color);
             }
         }
-        if s.shape().has_thickness() {
-            row(ui, "Cursor thickness", None, &mut s.thickness, d.thickness, |ui, v| slider(ui, v, caret::THICKNESS, " pt", 0.5));
-        }
+        let help = (s.shape() == Shape::Block).then_some("For the line in other fields. A block is as wide as its letter.");
+        row(ui, "Cursor thickness", help, &mut s.thickness, d.thickness, |ui, v| slider(ui, v, caret::THICKNESS, " pt", 0.5));
         if s.shape().has_height() {
             row(ui, "Cursor height", Some("Compared with the letters beside it."), &mut s.height, d.height, |ui, v| {
                 slider(ui, v, caret::HEIGHT, "%", 5.0)
