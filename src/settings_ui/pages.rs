@@ -309,7 +309,6 @@ pub(super) fn row_to_mark(entry: &Entry, s: &Settings) -> Option<&'static str> {
         (SettingsTab::Tasks, "Time from now") if s.due_start() != DueStart::FromNow => "Default due time",
         (SettingsTab::Tasks, "Set time") if s.due_start() != DueStart::SetTime => "Default due time",
         (SettingsTab::Appearance, "Custom colour") if s.caret.tint() != Tint::Custom => "Cursor colour",
-        (SettingsTab::Appearance, "Cursor thickness") if !s.caret.shape().has_thickness() => "Cursor style",
         (SettingsTab::Appearance, "Cursor height") if !s.caret.shape().has_height() => "Cursor style",
         (SettingsTab::Updates, "Day") if s.update_frequency != "weekly" => "How often",
         (SettingsTab::Updates, "Time") if s.update_frequency == "launch" => "How often",
@@ -509,8 +508,7 @@ mod tests {
         assert_eq!(row_to_mark(&entry(SettingsTab::Fonts, "Headings"), &s), Some("Headings"));
         assert_eq!(row_to_mark(&entry(SettingsTab::Fonts, "Text"), &s), Some("Fonts for"));
         for (label, shape, color, shown) in [
-            ("Cursor thickness", Shape::Block, Tint::Accent, "Cursor style"),
-            ("Cursor thickness", Shape::Line, Tint::Accent, "Cursor thickness"),
+            ("Cursor thickness", Shape::Block, Tint::Accent, "Cursor thickness"),
             ("Cursor height", Shape::Underline, Tint::Accent, "Cursor style"),
             ("Cursor height", Shape::Block, Tint::Accent, "Cursor height"),
             ("Custom colour", Shape::Line, Tint::Text, "Cursor colour"),
