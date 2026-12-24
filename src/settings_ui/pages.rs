@@ -158,6 +158,7 @@ pub(super) const INDEX: &[Entry] = &[
     e(T::Appearance, "Interface", "Corners", "radius rounded round square"),
     e(T::Appearance, "Interface", "Zoom", "scale bigger smaller text size interface"),
     e(T::Appearance, "Interface", "Sidebar width", "panel"),
+    e(T::Appearance, "Window", "App icon", "dock taskbar logo colour color colourway"),
     e(T::Appearance, "Typing cursor", "Cursor style", "caret shape line bar block underline terminal insertion point text"),
     e(T::Appearance, "Typing cursor", "Cursor colour", "caret color accent custom insertion point"),
     e(T::Appearance, "Typing cursor", "Custom colour", "caret cursor color hex picker"),
@@ -352,6 +353,7 @@ pub(super) fn reset(tab: SettingsTab, s: &mut Settings, d: &Settings) {
             s.density.clone_from(&d.density);
             s.zoom = d.zoom;
             s.sidebar_width = d.sidebar_width;
+            s.app_icon.clone_from(&d.app_icon);
             s.caret.clone_from(&d.caret);
             s.standard_title_bar = d.standard_title_bar;
         }

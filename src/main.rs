@@ -7,6 +7,7 @@
 #![cfg_attr(all(not(debug_assertions), windows), windows_subsystem = "windows")]
 
 mod app;
+mod app_icon;
 mod archive;
 mod caret;
 mod chrome;
@@ -111,15 +112,15 @@ fn main() -> eframe::Result {
         return Ok(());
     }
 
-    let result = shell::run(start, config, desktop_launch, |integrated| {
+    let result = shell::run(start, config, desktop_launch, |integrated, icon| {
         let viewport = egui::ViewportBuilder::default()
             .with_title("Magnetite")
             .with_app_id("magnetite")
             .with_inner_size([1180.0, 760.0])
             .with_min_inner_size([560.0, 380.0])
-            // A tiny procedurally drawn icon; also stops eframe from decoding
-            // its large default logo (saves ~8 MB on macOS).
-            .with_icon(std::sync::Arc::new(app_icon()));
+            // The icon chosen in Settings; also stops eframe from decoding its
+            // large default logo (saves ~8 MB on macOS).
+            .with_icon(std::sync::Arc::new(app_icon::launch(icon)));
         eframe::NativeOptions {
             viewport: chrome::configure(viewport, integrated),
             // Lean GL context: no MSAA, depth or stencil buffers (egui needs none).
@@ -233,38 +234,4 @@ mod macos_quit {
             CONTEXT.with(|slot| slot.replace(Some(ctx.clone())));
         }
     }
-}
-
-/// 64x64 RGBA icon drawn in code: an accent-coloured rounded square with a
-/// white check mark. No image decoder or asset file needed.
-fn app_icon() -> egui::IconData {
-    const N: u32 = 64;
-    let mut rgba = vec![0u8; (N * N * 4) as usize];
-    let (bg, fg) = ([94u8, 129, 244], [255u8, 255, 255]);
-    // Signed distance to the check mark's two strokes.
-    fn seg_dist(px: f32, py: f32, ax: f32, ay: f32, bx: f32, by: f32) -> f32 {
-        let (dx, dy) = (bx - ax, by - ay);
-        let t = (((px - ax) * dx + (py - ay) * dy) / (dx * dx + dy * dy)).clamp(0.0, 1.0);
-        let (cx, cy) = (ax + t * dx, ay + t * dy);
-        ((px - cx).powi(2) + (py - cy).powi(2)).sqrt()
-    }
-    for y in 0..N {
-        for x in 0..N {
-            let (fx, fy) = (x as f32 + 0.5, y as f32 + 0.5);
-            // Rounded-square coverage (radius 14, 2px margin).
-            let (m, r) = (2.0f32, 14.0f32);
-            let qx = (fx - 32.0).abs() - (32.0 - m - r);
-            let qy = (fy - 32.0).abs() - (32.0 - m - r);
-            let outside = (qx.max(0.0).powi(2) + qy.max(0.0).powi(2)).sqrt() + qx.max(qy).min(0.0) - r;
-            let cover = (0.5 - outside).clamp(0.0, 1.0);
-            let d = seg_dist(fx, fy, 18.0, 33.0, 28.0, 43.0).min(seg_dist(fx, fy, 28.0, 43.0, 47.0, 22.0));
-            let check = (3.5 - d).clamp(0.0, 1.0);
-            let i = ((y * N + x) * 4) as usize;
-            for c in 0..3 {
-                rgba[i + c] = (bg[c] as f32 * (1.0 - check) + fg[c] as f32 * check) as u8;
-            }
-            rgba[i + 3] = (cover * 255.0) as u8;
-        }
-    }
-    egui::IconData { rgba, width: N, height: N }
 }

@@ -25,11 +25,13 @@ use crate::storage::{self, Storage};
 use crate::welcome::{self, shown, FolderChange, Look, Wizard};
 
 /// Open the window on what `start` found.
-pub fn run(start: Startup, config: Option<Config>, desktop_launch: bool, options: impl FnOnce(bool) -> eframe::NativeOptions) -> eframe::Result {
+pub fn run(start: Startup, config: Option<Config>, desktop_launch: bool, options: impl FnOnce(bool, &str) -> eframe::NativeOptions) -> eframe::Result {
+    let mut icon = crate::app_icon::DEFAULT.to_owned();
     let (stage, integrated, note) = match start {
         Startup::Open(root, chosen) => match open_at_start(&root, chosen, None) {
             Ok((lock, converted, recovery)) => {
                 let integrated = !storage::peek_standard_title_bar(&root);
+                icon = storage::peek_app_icon(&root);
                 let note = converted.then(|| format!("Magnetite sorted {} into its folders.", shown(&root)));
                 (First::Open(root, chosen, lock, recovery), integrated, note)
             }
@@ -41,7 +43,7 @@ pub fn run(start: Startup, config: Option<Config>, desktop_launch: bool, options
         Startup::FirstRun => (First::Welcome, false, None),
         Startup::Unreadable(e) => (First::Problem(Problem::new("Magnetite can't start", e, None, Chosen::Saved)), false, None),
     };
-    let options = options(integrated);
+    let options = options(integrated, &icon);
     eframe::run_native("Magnetite", options, Box::new(move |cc| {
         #[cfg(target_os = "macos")]
         crate::macos_quit::install(&cc.egui_ctx);

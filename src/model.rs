@@ -585,6 +585,11 @@ pub(crate) fn read_known<'de, D: serde::Deserializer<'de>, T: serde::de::Deseria
     Ok(serde_json::from_value(value).ok())
 }
 
+/// The app icon's id, or the default for a value of another kind.
+fn read_icon<'de, D: serde::Deserializer<'de>>(d: D) -> Result<String, D::Error> {
+    Ok(read_known(d)?.unwrap_or_else(|| crate::app_icon::DEFAULT.to_owned()))
+}
+
 /// The same for a list's settings as a whole.
 fn read_own<'de, D: serde::Deserializer<'de>>(d: D) -> Result<ListOwn, D::Error> {
     Ok(read_known(d)?.unwrap_or_default())
@@ -1157,6 +1162,11 @@ pub struct Settings {
     /// Use the system's standard title bar instead of the integrated one.
     /// Read when the window is created, so a change applies on the next launch.
     pub standard_title_bar: bool,
+    /// The app icon's colourway (`app_icon::CHOICES`); unknown ids show the
+    /// default, and a value that isn't text reads as the default rather than
+    /// setting the whole file aside.
+    #[serde(deserialize_with = "read_icon")]
+    pub app_icon: String,
     /// The Tasks, Calendar and Notes sections. At least one stays on;
     /// turning one off hides it but keeps its data.
     pub tasks_section: bool,
@@ -1532,6 +1542,7 @@ impl Default for Settings {
             accent: [94, 129, 244],
             sidebar_width: 230.0,
             standard_title_bar: false,
+            app_icon: crate::app_icon::DEFAULT.to_owned(),
             tasks_section: true,
             notes_section: true,
             calendar_section: true,

@@ -26,6 +26,7 @@ class ReleasePrivacy(unittest.TestCase):
         (self.root / privacy.PROGRAM).write_bytes(b"demo")
         (self.root / privacy.PLIST).write_bytes(plistlib.dumps({"CFBundleExecutable": "magnetite"}))
         (self.root / privacy.SIGNATURE).write_bytes(b"signature")
+        (self.root / privacy.ICON).write_bytes(b"icns")
 
     def test_sensitive_strings_and_wide_strings(self):
         for value in (

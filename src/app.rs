@@ -1298,11 +1298,9 @@ impl MagnetiteApp {
                 st.focus_mode = !st.focus_mode;
             }
             if !compact {
-                let c = theme::current(ui);
                 ui.add_space(4.0);
                 let (mark, _) = ui.allocate_exact_size(egui::Vec2::splat(21.0), egui::Sense::hover());
-                ui.painter().rect_filled(mark, theme::radius().min(5.0), c.accent);
-                icons::paint(ui.painter(), mark.center(), Icon::Check, widgets::contrast_text(c.accent));
+                crate::app_icon::paint(ui, mark, &st.settings.app_icon);
                 ui.label(RichText::new("Magnetite").font(theme::bold(14.0)));
             }
             let search_w = if compact { 88.0 } else { (available * 0.4).clamp(320.0, 460.0) };
@@ -1893,6 +1891,10 @@ impl eframe::App for MagnetiteApp {
             self.applied_theme = self.applied_theme.map(|(t, a, _, m, c)| (t, a, (z * 100.0).round() as u32, m, c));
         }
         self.sync_style(&ctx);
+        let icon = crate::app_icon::find(&self.st.settings.app_icon).id;
+        if crate::app_icon::shown() != icon {
+            crate::app_icon::apply(&ctx, icon);
+        }
         crate::caret::tick(&ctx, self.st.settings.caret.blink);
         self.st.sync_keymap();
         // A note can be left unchecked (or be the only one checked).
@@ -2665,16 +2667,22 @@ mod entry_tests {
         }
 
         /// Where a picture (any texture but the font's) was drawn last frame.
+        /// Whether `id` is a picture the window paints for its content (not
+        /// the font atlas or the app icon in the title bar).
+        fn content_texture(&self, id: egui::TextureId) -> bool {
+            id != egui::TextureId::default() && !crate::app_icon::is_icon_texture(&self.ctx, id)
+        }
+
         fn picture(&self) -> Option<Rect> {
-            fn find(shape: &egui::epaint::Shape) -> Option<Rect> {
+            fn find(w: &Window, shape: &egui::epaint::Shape) -> Option<Rect> {
                 match shape {
-                    egui::epaint::Shape::Mesh(m) if m.texture_id != egui::TextureId::default() => Some(m.calc_bounds()),
-                    egui::epaint::Shape::Rect(r) if r.brush.as_ref().is_some_and(|b| b.fill_texture_id != egui::TextureId::default()) => Some(r.rect),
-                    egui::epaint::Shape::Vec(shapes) => shapes.iter().find_map(find),
+                    egui::epaint::Shape::Mesh(m) if w.content_texture(m.texture_id) => Some(m.calc_bounds()),
+                    egui::epaint::Shape::Rect(r) if r.brush.as_ref().is_some_and(|b| w.content_texture(b.fill_texture_id)) => Some(r.rect),
+                    egui::epaint::Shape::Vec(shapes) => shapes.iter().find_map(|s| find(w, s)),
                     _ => None,
                 }
             }
-            self.last.as_ref()?.shapes.iter().find_map(|c| find(&c.shape))
+            self.last.as_ref()?.shapes.iter().find_map(|c| find(self, &c.shape))
         }
 
         fn note_text(&self) -> &str {
@@ -2713,15 +2721,15 @@ mod entry_tests {
 
         /// Pictures painted last frame: textured shapes other than text.
         fn pictures_painted(&self) -> usize {
-            fn count(shape: &egui::epaint::Shape) -> usize {
+            fn count(w: &Window, shape: &egui::epaint::Shape) -> usize {
                 match shape {
-                    egui::epaint::Shape::Mesh(m) if m.texture_id != egui::TextureId::default() => 1,
-                    egui::epaint::Shape::Rect(r) if r.brush.as_ref().is_some_and(|b| b.fill_texture_id != egui::TextureId::default()) => 1,
-                    egui::epaint::Shape::Vec(shapes) => shapes.iter().map(count).sum(),
+                    egui::epaint::Shape::Mesh(m) if w.content_texture(m.texture_id) => 1,
+                    egui::epaint::Shape::Rect(r) if r.brush.as_ref().is_some_and(|b| w.content_texture(b.fill_texture_id)) => 1,
+                    egui::epaint::Shape::Vec(shapes) => shapes.iter().map(|s| count(w, s)).sum(),
                     _ => 0,
                 }
             }
-            self.last.as_ref().map_or(0, |out| out.shapes.iter().map(|c| count(&c.shape)).sum())
+            self.last.as_ref().map_or(0, |out| out.shapes.iter().map(|c| count(self, &c.shape)).sum())
         }
     }
 

@@ -1176,6 +1176,15 @@ pub fn peek_standard_title_bar(root: &Path) -> bool {
         .is_some_and(|t| t.standard_title_bar)
 }
 
+/// The app icon chosen in the folder's settings, read before the window
+/// opens so every platform shows it from the start. Settings the window
+/// would refuse to load start with the default, as the window will.
+pub fn peek_app_icon(root: &Path) -> String {
+    peek_settings(&root.join(SETTINGS_DIR).join(SETTINGS_FILE))
+        .map_or(crate::app_icon::DEFAULT, |s| crate::app_icon::find(&s.app_icon).id)
+        .to_owned()
+}
+
 /// The settings saved in `file`, read only: a file that is missing or
 /// can't be read gives `None` and stays exactly as it is (the window's full
 /// load reports and preserves it).
@@ -1266,6 +1275,24 @@ mod tests {
         fs::create_dir_all(&p).unwrap();
         Storage::new(p.clone()).ensure_dirs().unwrap();
         p
+    }
+
+    #[test]
+    fn the_launch_icon_comes_from_settings_the_window_would_load() {
+        let root = tmpdir("launch-icon");
+        let file = root.join(SETTINGS_DIR).join(SETTINGS_FILE);
+        assert_eq!(peek_app_icon(&root), crate::app_icon::DEFAULT, "no settings yet");
+        fs::write(&file, r#"{"app_icon":"ember"}"#).unwrap();
+        assert_eq!(peek_app_icon(&root), "ember");
+        // Settings the window would refuse start with the default, as it will.
+        fs::write(&file, r#"{"app_icon":"ember","zoom":"bad"}"#).unwrap();
+        assert_eq!(peek_app_icon(&root), crate::app_icon::DEFAULT);
+        // An icon that isn't text costs only the icon, not the rest.
+        fs::write(&file, r#"{"app_icon":5,"zoom":1.25}"#).unwrap();
+        let settings = peek_settings(&file).expect("the rest still loads");
+        assert_eq!(settings.app_icon, crate::app_icon::DEFAULT);
+        assert!((settings.zoom - 1.25).abs() < 1e-6);
+        let _ = fs::remove_dir_all(&root);
     }
 
     /// An empty folder of its own for one test.

@@ -132,12 +132,54 @@ pub(super) fn appearance(ui: &mut Ui, s: &mut Settings, d: &Settings, integrated
     });
     typing_cursor(ui, s, d);
     group(ui, "Window", |ui| {
+        let changed = crate::app_icon::find(&s.app_icon).id != crate::app_icon::find(&d.app_icon).id;
+        let (reset, picked) = wide_row(ui, "App icon", Some(ICON_HELP), changed, |ui| icon_choices(ui, &s.app_icon));
+        if reset {
+            s.app_icon.clone_from(&d.app_icon);
+        } else if let Some(id) = picked {
+            id.clone_into(&mut s.app_icon);
+        }
         let help = "Your system\u{2019}s title bar instead of Magnetite\u{2019}s own.";
         switch_row(ui, "Standard title bar", Some(help), &mut s.standard_title_bar, d.standard_title_bar);
         if s.standard_title_bar == integrated_now {
             row_note(ui, "Applies when you reopen Magnetite.");
         }
     });
+}
+
+#[cfg(target_os = "windows")]
+const ICON_HELP: &str = "Shown on the window. The taskbar shows a new one when you reopen Magnetite.";
+#[cfg(target_os = "macos")]
+const ICON_HELP: &str = "Shown in the Dock while Magnetite is open.";
+#[cfg(not(any(target_os = "windows", target_os = "macos")))]
+const ICON_HELP: &str = "Shown on the window. Some desktops use the icon of Magnetite\u{2019}s launcher instead.";
+
+/// The icon colourways to pick from.
+fn icon_choices(ui: &mut Ui, current: &str) -> Option<&'static str> {
+    const SIZE: f32 = 44.0;
+    let current = crate::app_icon::find(current).id;
+    let mut picked = None;
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing = egui::vec2(10.0, 6.0);
+        for c in crate::app_icon::CHOICES {
+            let (rect, response) = ui.allocate_exact_size(egui::vec2(SIZE + 8.0, SIZE + 8.0), egui::Sense::click());
+            let selected = c.id == current;
+            if ui.is_rect_visible(rect) {
+                crate::app_icon::paint(ui, rect.shrink(4.0), c.id);
+                let round = egui::CornerRadius::same((SIZE * 0.225 + 3.0) as u8);
+                if selected {
+                    ui.painter().rect_stroke(rect.shrink(1.0), round, egui::Stroke::new(2.0, theme::current(ui).accent), egui::StrokeKind::Inside);
+                } else if response.hovered() || response.has_focus() {
+                    ui.painter().rect_stroke(rect.shrink(1.0), round, egui::Stroke::new(1.0, ui.visuals().weak_text_color()), egui::StrokeKind::Inside);
+                }
+            }
+            response.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::RadioButton, true, selected, c.name));
+            if response.on_hover_text(c.name).clicked() && !selected {
+                picked = Some(c.id);
+            }
+        }
+    });
+    picked
 }
 
 /// The text cursor, with a line of text to see it on.
