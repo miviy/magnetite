@@ -45,6 +45,7 @@ use crate::customize::Tool;
 use crate::icons::{self, Icon};
 use crate::model::{ImageDisplay, NoteLook, Settings};
 use crate::notes::{
+    bullets::Bullet,
     images::{
         links::{self, split_alt, Edit},
         marks::Marks,
@@ -498,7 +499,7 @@ struct FieldGeo {
 
 enum Marker {
     None,
-    Bullet(usize),
+    Bullet(Bullet),
     Number(Arc<Galley>),
     Check(bool),
 }
@@ -900,10 +901,11 @@ impl Formatted {
                 Kind::Text(parts) => {
                     let s = parts.style;
                     let key = FieldKey::body(i);
-                    let indent = (s.indent as f32 * size * 0.45).min(width / 3.0);
+                    let level = self.doc.levels.get(i).copied().unwrap_or(0);
+                    let indent = (f32::from(level) * size * style.lists.step).min(width / 3.0);
                     let (marker, marker_w) = match s.list {
                         None => (Marker::None, 0.0),
-                        Some(List::Bullet) => (Marker::Bullet(s.indent / 2), size * 1.4),
+                        Some(List::Bullet) => (Marker::Bullet(style.lists.bullets.at(level.into())), size * 1.4),
                         Some(List::Task) => (Marker::Check(s.checked), size * 1.5),
                         Some(List::Quote) => (Marker::None, size * 0.9),
                         Some(List::Number) => {
@@ -2234,6 +2236,7 @@ impl Formatted {
         match action {
             Action::Heading(level) if line => self.line_op(cx, commands::Lines::Heading(level.min(6))),
             Action::Case(case) => self.change_case(cx, case),
+            Action::Make(list) if line => self.line_op(cx, commands::Lines::Make(list)),
             Action::Tool(tool) => match tool {
                 Tool::Bold => self.toggle_mark(cx, rich::BOLD),
                 Tool::Italic => self.toggle_mark(cx, rich::ITALIC),
@@ -2258,8 +2261,8 @@ impl Formatted {
                 // math aren't Markdown's.
                 _ => {}
             },
-            // Tab in a field is handled as a key; headings only style lines.
-            Action::Heading(_) | Action::Tab => {}
+            // Tab in a field is handled as a key; headings and lists only style lines.
+            Action::Heading(_) | Action::Make(_) | Action::Tab => {}
             // The painter's (see `restyling`).
             Action::KeepPainting | Action::Paint | Action::CopyFormatting | Action::PasteFormatting => {}
         }
@@ -2645,21 +2648,6 @@ fn paint_check(painter: &egui::Painter, center: Pos2, side: f32, checked: bool, 
     }
 }
 
-fn paint_bullet(painter: &egui::Painter, center: Pos2, size: f32, level: usize, color: Color32) {
-    let r = size * 0.15;
-    match level % 3 {
-        0 => {
-            painter.circle_filled(center, r, color);
-        }
-        1 => {
-            painter.circle_stroke(center, r, Stroke::new(1.2, color));
-        }
-        _ => {
-            painter.rect_filled(Rect::from_center_size(center, vec2(r * 1.7, r * 1.7)), 0.0, color);
-        }
-    }
-}
-
 impl Formatted {
     #[allow(clippy::too_many_lines)]
     // The page's place and look, the frame's edits and how pictures are drawn.
@@ -2733,7 +2721,7 @@ impl Formatted {
                     }
                     match marker {
                         Marker::None => {}
-                        Marker::Bullet(level) => paint_bullet(&painter, mid, style.size, *level, style.accent),
+                        Marker::Bullet(bullet) => bullet.paint(&painter, mid, style.size, style.accent),
                         Marker::Number(n) => {
                             let top = g.fields.first().map_or(0.0, |f| f.text.y);
                             let pos = at(vec2(indent + marker_w - style.size * 0.35 - n.size().x, top));
@@ -3402,7 +3390,7 @@ pub(super) fn show(
         f.rel = note.rel.as_str().into();
     }
     f.sync(&note.text);
-    let style = Style::from_ui(ui, look.font_size).zoomed(look.zoom);
+    let style = Style::from_ui(ui, look.font_size).zoomed(look.zoom).with_lists(look.lists);
     let rel = Rc::clone(&f.rel);
     let broken = move |link: &Link, label: &str| links.is_some_and(|l| l.index.broken(link.target(label), &rel));
     let mut pastes = std::mem::take(&mut ed.pastes);
@@ -3670,6 +3658,7 @@ pub(super) fn show(
 mod tests {
     use super::super::{jump_to, show as editor_show};
     use super::*;
+    use crate::notes::bullets::Bullets;
     use crate::notes::store::hash_str;
     use egui::{Context, PointerButton, RawInput};
 
@@ -3945,6 +3934,97 @@ mod tests {
         h.key(Modifiers::COMMAND, if crate::shortcuts::MAC { Key::ArrowUp } else { Key::Home });
         h.key(Modifiers::NONE, Key::Backspace);
         assert_eq!(h.note.text, "read chapter 4");
+    }
+
+    /// The bullet and indent of a line as laid out.
+    fn bullet(h: &H, block: usize) -> (Bullet, f32) {
+        match h.f().geo[block].deco {
+            Deco::Line { marker: Marker::Bullet(bullet), indent, .. } => (bullet, indent),
+            _ => panic!("a bullet"),
+        }
+    }
+
+    #[test]
+    fn tab_moves_list_items_in_and_out_with_the_ones_under_them() {
+        let mut h = H::new("- milk\n- fruit\n  - apples\n- bread");
+        // Anywhere in the item, and the caret stays where it is in the text.
+        h.click_end(FieldKey::body(1));
+        h.key(Modifiers::NONE, Key::ArrowLeft);
+        h.key(Modifiers::NONE, Key::Tab);
+        assert_eq!(h.note.text, "- milk\n  - fruit\n    - apples\n- bread");
+        assert_eq!(h.sel(), Sel::caret(FieldKey::body(1), 4));
+        let shown: Vec<_> = (0..4).map(|i| bullet(&h, i).0).collect();
+        assert_eq!(shown, [Bullet::Disc, Bullet::Circle, Bullet::Square, Bullet::Disc]);
+        // It is as far in as an item can be under the one above.
+        h.key(Modifiers::NONE, Key::Tab);
+        assert_eq!(h.note.text, "- milk\n  - fruit\n    - apples\n- bread");
+        h.key(Modifiers::SHIFT, Key::Tab);
+        assert_eq!(h.note.text, "- milk\n- fruit\n  - apples\n- bread");
+        h.key(Modifiers::COMMAND, Key::Z);
+        assert_eq!(h.note.text, "- milk\n  - fruit\n    - apples\n- bread");
+        // To-dos keep their tick, numbers count again.
+        let mut h = H::new("- [ ] pack\n- [x] charger");
+        h.key(Modifiers::NONE, Key::Tab);
+        assert_eq!(h.note.text, "- [ ] pack\n  - [x] charger");
+        let mut h = H::new("1. one\n2. two\n3. three");
+        h.click_end(FieldKey::body(1));
+        h.key(Modifiers::NONE, Key::Tab);
+        assert_eq!(h.note.text, "1. one\n    1. two\n2. three");
+    }
+
+    #[test]
+    fn enter_on_an_empty_nested_item_goes_out_a_level() {
+        let mut h = H::new("1. one\n    - two");
+        h.key(Modifiers::NONE, Key::Enter);
+        assert_eq!(h.note.text, "1. one\n    - two\n    - ");
+        h.key(Modifiers::NONE, Key::Enter);
+        assert_eq!(h.note.text, "1. one\n    - two\n2. ");
+        h.typed("three");
+        assert_eq!(h.note.text, "1. one\n    - two\n2. three");
+        h.key(Modifiers::NONE, Key::Enter);
+        h.key(Modifiers::NONE, Key::Enter);
+        assert_eq!(h.note.text, "1. one\n    - two\n2. three\n");
+    }
+
+    #[test]
+    fn lists_look_as_chosen_and_the_file_stays_plain() {
+        let text = "- a\n  - b\n    - c\n      - d\n- [x] e";
+        let mut h = H::new(text);
+        let step = h.settings.editor_font_size * crate::notes::bullets::ListLook::STEP;
+        let close = |a: f32, b: f32| (a - b).abs() < 0.01;
+        assert!(close(bullet(&h, 0).1, 0.0) && close(bullet(&h, 1).1, step) && close(bullet(&h, 3).1, step * 3.0));
+        h.settings.editor_bullets = Bullets([Bullet::Star, Bullet::Dash, Bullet::Arrow]);
+        h.settings.editor_list_indent = 200;
+        h.frame(Vec::new());
+        let shown: Vec<_> = (0..4).map(|i| bullet(&h, i).0).collect();
+        assert_eq!(shown, [Bullet::Star, Bullet::Dash, Bullet::Arrow, Bullet::Star]);
+        assert!(close(bullet(&h, 1).1, step * 2.0));
+        assert_eq!(h.note.text, text);
+        // A finished item is crossed out unless Settings says otherwise.
+        let crossed = |h: &H| h.f().geo[4].fields[0].galley.job.sections.iter().any(|s| s.format.strikethrough.width > 0.0);
+        assert!(crossed(&h));
+        h.settings.editor_cross_out = false;
+        h.frame(Vec::new());
+        assert!(!crossed(&h));
+    }
+
+    #[test]
+    fn choosing_a_bullet_style_makes_plain_lines_bullets_only() {
+        let mut h = H::new("eggs");
+        run(&mut h, Action::Make(List::Bullet));
+        assert_eq!(h.note.text, "- eggs");
+        assert_eq!(h.sel(), Sel::caret(FieldKey::body(0), 4));
+        // Unlike the button, choosing again doesn't take the bullet away.
+        run(&mut h, Action::Make(List::Bullet));
+        assert_eq!(h.note.text, "- eggs");
+        for kept in ["1. eggs", "- [x] eggs", "# Eggs", "> eggs"] {
+            let mut h = H::new(kept);
+            run(&mut h, Action::Make(List::Bullet));
+            assert_eq!(h.note.text, kept);
+        }
+        let mut h = H::new("eggs");
+        run(&mut h, Action::Make(List::Task));
+        assert_eq!(h.note.text, "- [ ] eggs");
     }
 
     #[test]

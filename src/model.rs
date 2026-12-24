@@ -7,6 +7,7 @@
 use chrono::{Datelike, Duration, Local, NaiveDate, NaiveDateTime, NaiveTime};
 use serde::{Deserialize, Serialize};
 
+use crate::notes::bullets::{Bullets, ListLook};
 use crate::notes::page;
 
 pub type Id = u64;
@@ -547,7 +548,7 @@ pub struct List {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub folders_collapsed: bool,
     /// What this list shows its own way (its Settings, by right-clicking it).
-    #[serde(default, skip_serializing_if = "ListOwn::is_empty", deserialize_with = "read_own")]
+    #[serde(default, skip_serializing_if = "ListOwn::is_empty", deserialize_with = "read_or_default")]
     pub own: ListOwn,
 }
 
@@ -592,8 +593,8 @@ fn read_icon<'de, D: serde::Deserializer<'de>>(d: D) -> Result<String, D::Error>
     Ok(read_known(d)?.unwrap_or_else(|| crate::app_icon::DEFAULT.to_owned()))
 }
 
-/// The same for a list's settings as a whole.
-fn read_own<'de, D: serde::Deserializer<'de>>(d: D) -> Result<ListOwn, D::Error> {
+/// [`read_known`], with the default in its place.
+fn read_or_default<'de, D: serde::Deserializer<'de>, T: Default + serde::de::DeserializeOwned>(d: D) -> Result<T, D::Error> {
     Ok(read_known(d)?.unwrap_or_default())
 }
 
@@ -761,6 +762,9 @@ impl ImageDisplay {
 pub const NOTE_FONT_SIZE: std::ops::RangeInclusive<f32> = 8.0..=40.0;
 /// Widest the text column of a note gets, in points.
 pub const NOTE_WIDTH: std::ops::RangeInclusive<f32> = 300.0..=4000.0;
+
+/// How far in the levels of a list can be set to be, in percent.
+pub const LIST_INDENT_PCT: std::ops::RangeInclusive<u32> = 50..=250;
 /// Image width as a share of the text column, in percent.
 pub const IMAGE_WIDTH_PCT: std::ops::RangeInclusive<u8> = 10..=100;
 /// Tallest an image is shown, in points.
@@ -1155,6 +1159,14 @@ pub struct Settings {
     pub editor_show_backlinks: bool,
     /// Rule the note page like notebook paper. Only drawn, never saved in a note.
     pub editor_notebook_paper: bool,
+    /// The marks of bulleted lists, by level. Only drawn, never saved in a note.
+    #[serde(deserialize_with = "read_or_default")]
+    pub editor_bullets: Bullets,
+    /// How far in each level of a list is, in percent of the usual
+    /// ([`LIST_INDENT_PCT`]).
+    pub editor_list_indent: u32,
+    /// Cross out finished checklist items in notes.
+    pub editor_cross_out: bool,
     /// Underline misspelled words in notes and task text, with the
     /// computer's own spell checker (`spell`).
     pub spell_check: bool,
@@ -1394,6 +1406,7 @@ pub struct NoteLook {
     pub paper: bool,
     pub outline: bool,
     pub spell_check: bool,
+    pub lists: ListLook,
 }
 
 impl Settings {
@@ -1507,6 +1520,11 @@ impl Settings {
             paper: own.paper.unwrap_or(self.editor_notebook_paper),
             outline: own.outline.unwrap_or(self.editor_show_outline),
             spell_check: own.spell_check.unwrap_or(self.spell_check),
+            lists: ListLook {
+                bullets: own.bullets.unwrap_or(self.editor_bullets),
+                step: ListLook::STEP * self.editor_list_indent as f32 / 100.0,
+                cross_out: own.cross_out.unwrap_or(self.editor_cross_out),
+            },
         }
     }
 
@@ -1575,6 +1593,9 @@ impl Default for Settings {
             link_auto_update: true,
             editor_show_backlinks: true,
             editor_notebook_paper: false,
+            editor_bullets: Bullets::default(),
+            editor_list_indent: 100,
+            editor_cross_out: true,
             spell_check: true,
             autosave_secs: 1.0,
             fonts: FontSettings::default(),

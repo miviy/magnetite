@@ -56,8 +56,8 @@ enum Row {
 
 /// What a preview shows: the selection, whether changes are marked, the
 /// note's current text (by hash), and the format, text size and zoom it is
-/// styled in.
-type PreviewKey = (Option<usize>, bool, u64, Format, f32, f32);
+/// styled in, with finished items crossed out or not.
+type PreviewKey = (Option<usize>, bool, u64, Format, f32, f32, bool);
 
 struct Preview {
     key: PreviewKey,
@@ -369,11 +369,11 @@ fn refresh_preview(ui: &egui::Ui, st: &mut AppState) {
     let Some(view) = st.notes_ui.history.as_ref() else { return };
     let format = Format::of(&view.rel).unwrap_or_default().editing(st.settings.markdown_in_text);
     let look = st.settings.note_look(st.notes.marks.own(&view.rel)).fitted(ui.ctx());
-    let key = (view.selected, view.show_changes, note.saved_hash, format, look.font_size, look.zoom);
+    let key = (view.selected, view.show_changes, note.saved_hash, format, look.font_size, look.zoom, look.lists.cross_out);
     if view.preview.as_ref().is_some_and(|p| p.key == key) {
         return;
     }
-    let style = Style::from_ui(ui, look.font_size).zoomed(look.zoom);
+    let style = Style::from_ui(ui, look.font_size).zoomed(look.zoom).with_lists(look.lists);
     let colors = ChangeColors::new(ui);
     let preview = build_preview(st, view, key, style, &colors);
     if let Some(view) = st.notes_ui.history.as_mut() {

@@ -96,9 +96,16 @@ pub(crate) fn apply(text: &mut String, r: Range<usize>, edits: Vec<Edit>) -> Ran
         p.saturating_add_signed(delta)
     };
     let moved = map(r.start, !r.is_empty())..map(r.end, false);
-    for e in edits.iter().rev() {
-        text.replace_range(e.at..e.at + e.old, &e.new);
+    // Written out once, however many edits there are.
+    let mut out = String::with_capacity(text.len() + edits.iter().map(|e| e.new.len()).sum::<usize>());
+    let mut at = 0;
+    for e in &edits {
+        out.push_str(&text[at..e.at]);
+        out.push_str(&e.new);
+        at = e.at + e.old;
     }
+    out.push_str(&text[at..]);
+    *text = out;
     selection_after(text, moved)
 }
 

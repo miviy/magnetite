@@ -14,6 +14,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
 
+use super::bullets::Bullets;
 use super::page::{self, Margins};
 use super::path_key;
 use super::ui::{is_within, rewrite_rel};
@@ -44,6 +45,10 @@ pub struct NoteOwn {
     pub outline: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none", deserialize_with = "read_known")]
     pub spell_check: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none", deserialize_with = "read_known")]
+    pub bullets: Option<Bullets>,
+    #[serde(skip_serializing_if = "Option::is_none", deserialize_with = "read_known")]
+    pub cross_out: Option<bool>,
 }
 
 impl NoteOwn {
@@ -354,6 +359,14 @@ mod tests {
         let json = serde_json::to_string(&m).unwrap();
         assert!(json.contains(r#""own":{"A.md":{"markdown":true,"max_width":500.0}}"#), "{json}");
         assert_eq!(serde_json::from_str::<NoteMarks>(&json).unwrap().bounded().own("A.md"), m.own("A.md"));
+        // Bullets are kept by name, so that a later version's are only skipped.
+        let mut lists = marks(&[], &[]);
+        lists.set_own("A.md", NoteOwn { bullets: Some(Bullets::PRESETS[1]), cross_out: Some(false), ..Default::default() });
+        let json = serde_json::to_string(&lists).unwrap();
+        assert!(json.contains(r#"{"bullets":["diamonds","arrowhead","square"],"cross_out":false}"#), "{json}");
+        assert_eq!(serde_json::from_str::<NoteMarks>(&json).unwrap().bounded().own("A.md"), lists.own("A.md"));
+        let odd: NoteMarks = serde_json::from_str(r#"{"own":{"A.md":{"bullets":"stars","cross_out":true}}}"#).unwrap();
+        assert_eq!(odd.own("A.md"), NoteOwn { cross_out: Some(true), ..Default::default() });
         let edited = r#"{"pinned":["A.md"],"own":{"A.md":{"font_size":9000,"paper":"later","outline":false,"new":1},"B.md":{"max_width":-1}}}"#;
         let edited = serde_json::from_str::<NoteMarks>(edited).unwrap().bounded();
         assert_eq!(edited.own("A.md"), NoteOwn { outline: Some(false), ..Default::default() });

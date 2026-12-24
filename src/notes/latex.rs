@@ -1374,6 +1374,7 @@ mod tests {
             code_bg: Color32::LIGHT_GRAY,
             highlight: Color32::YELLOW,
             find: Color32::GOLD,
+            lists: Default::default(),
         }
     }
 

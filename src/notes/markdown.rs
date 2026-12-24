@@ -3,9 +3,11 @@
 pub(crate) mod commands;
 pub(crate) mod from_html;
 pub(crate) mod html;
+pub(crate) mod lists;
 mod reading;
 pub(crate) mod rich;
 
+use crate::notes::bullets::ListLook;
 use crate::theme;
 use eframe::egui::{self, text::LayoutJob, Color32, FontId, Stroke, TextFormat};
 use std::{collections::HashMap, ops::Range};
@@ -108,17 +110,65 @@ pub(crate) fn classify(line: &str) -> Structure {
     )
 }
 
-/// An open code fence: its character, run length and block-quote depth.
+/// An open code fence: its character, run length, block-quote depth and
+/// column.
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub(crate) struct Fence(u8, usize, u8);
+pub(crate) struct Fence(u8, usize, u8, usize);
 
-/// Strip leading block-quote markers ("> > text"): (depth, rest of line).
+/// Follows a note's lines from its start and tells which are in fenced code
+/// blocks, with [`fenced_line`].
+#[derive(Clone, Copy, Default)]
+pub(crate) struct Fences {
+    open: Option<Fence>,
+    /// A list item's column and the fence that its own line opens ("- ```").
+    /// That isn't read as code, so nothing up to the fence that ends it may
+    /// start any.
+    beside: Option<(usize, Fence)>,
+}
+
+impl Fences {
+    /// No code block is open.
+    pub(crate) fn is_none(&self) -> bool {
+        self.open.is_none()
+    }
+
+    /// Whether `line`, outside code blocks, is in code that starts beside a
+    /// list item's marker.
+    fn in_beside(&mut self, line: &str) -> bool {
+        let rest = line.trim_start_matches([' ', '\t']);
+        let Some(first) = rest.trim_end().bytes().next() else { return false };
+        let item = matches!(first, b'-' | b'+' | b'*') || first.is_ascii_digit();
+        if self.beside.is_none() && !item {
+            return false;
+        }
+        let column = lists::columns(&line[..line.len() - rest.len()]);
+        if let Some((_, fence)) = self.beside.filter(|&(marker, _)| column > marker) {
+            if ends_fence(rest, fence) {
+                self.beside = None;
+            }
+            return true;
+        }
+        let b = classify(line);
+        let text = &line[b.indent + b.prefix..];
+        self.beside = (item && b.kind.list().is_some()).then(|| fence_marker(text)).flatten().map(|fence| (column, fence));
+        false
+    }
+}
+
+impl From<Fence> for Fences {
+    fn from(open: Fence) -> Self {
+        Self { open: Some(open), beside: None }
+    }
+}
+
+/// Strip leading block-quote markers ("> > text"): (depth, rest of line). The
+/// first may be as far in as the list item it is in.
 pub(crate) fn quote_prefix(line: &str) -> (u8, &str) {
     let mut rest = line;
     let mut depth = 0u8;
     loop {
-        let trimmed = rest.trim_start_matches(' ');
-        if rest.len() - trimmed.len() > 3 || depth == u8::MAX {
+        let trimmed = rest.trim_start_matches([' ', '\t']);
+        if (depth > 0 && rest.len() - trimmed.len() > 3) || depth == u8::MAX {
             break;
         }
         match trimmed.strip_prefix('>') {
@@ -137,12 +187,11 @@ pub(crate) fn is_fence_line(line: &str) -> bool {
     fence_marker(line).is_some()
 }
 
+/// It may be as far in as the list item it is in needs.
 fn fence_marker(line: &str) -> Option<Fence> {
     let (depth, line) = quote_prefix(line);
-    let s = line.trim_start_matches(' ');
-    if line.len() - s.len() > 3 {
-        return None;
-    }
+    let s = line.trim_start_matches([' ', '\t']);
+    let column = lists::columns(&line[..line.len() - s.len()]);
     let first = *s.as_bytes().first()?;
     if !matches!(first, b'`' | b'~') {
         return None;
@@ -151,57 +200,63 @@ fn fence_marker(line: &str) -> Option<Fence> {
     if n < 3 || (first == b'`' && s[n..].contains('`')) {
         return None;
     }
-    Some(Fence(first, n, depth))
+    Some(Fence(first, n, depth, column))
+}
+
+/// Whether `line` is a fence that ends the code `open` started. One that is
+/// four columns further in doesn't.
+fn ends_fence(line: &str, open: Fence) -> bool {
+    fence_marker(line).is_some_and(|mark| {
+        mark.0 == open.0 && mark.1 >= open.1 && mark.2 == open.2 && mark.3 <= open.3 + 3 && quote_prefix(line).1.trim().len() == mark.1
+    })
 }
 
 /// Advance the fence state over `line`; true when the line belongs to a
 /// fenced code block (including its fence lines). A fence opened inside a
 /// block quote ends with the quote.
-fn fenced_line(line: &str, state: &mut Option<Fence>) -> bool {
-    if let Some(open) = *state {
+fn fenced_line(line: &str, state: &mut Fences) -> bool {
+    if let Some(open) = state.open {
         if open.2 > 0 && quote_prefix(line).0 < open.2 {
-            *state = None;
+            state.open = None;
         }
     }
-    let old = *state;
-    if let Some(mark) = fence_marker(line) {
-        match old {
-            None => *state = Some(mark),
-            Some(open)
-                if mark.0 == open.0 && mark.1 >= open.1 && mark.2 == open.2
-                    && quote_prefix(line).1.trim().len() == mark.1 =>
-            {
-                *state = None
-            }
-            _ => {}
+    if let Some(open) = state.open {
+        if ends_fence(line, open) {
+            state.open = None;
         }
+        return true;
     }
-    old.is_some() || state.is_some()
+    if state.in_beside(line) {
+        return false;
+    }
+    if let Some(open) = fence_marker(line) {
+        *state = Fences::from(open);
+    }
+    state.open.is_some()
 }
 
 /// `line` without its first block-quote marker (unchanged when it has none).
 pub(crate) fn quote_prefix_once(line: &str) -> &str {
-    let trimmed = line.trim_start_matches(' ');
-    match trimmed.strip_prefix('>') {
-        Some(after) if line.len() - trimmed.len() <= 3 => after.strip_prefix(' ').unwrap_or(after),
-        _ => line,
+    match line.trim_start_matches([' ', '\t']).strip_prefix('>') {
+        Some(after) => after.strip_prefix(' ').unwrap_or(after),
+        None => line,
     }
 }
 
 /// Block-quote depth of an open fence (0 when none or unquoted).
-pub(crate) fn fence_depth(state: Option<Fence>) -> u8 {
-    state.map_or(0, |f| f.2)
+pub(crate) fn fence_depth(state: Fences) -> u8 {
+    state.open.map_or(0, |f| f.2)
 }
 
 /// Whether `line`, which follows `prefix`, is inside a fenced code block
 /// (not counting its own fence markers). A fence opened inside a block
 /// quote ends when `line` leaves the quote.
 pub(crate) fn inside_code(prefix: &str, line: &str) -> bool {
-    let mut state = None;
+    let mut state = Fences::default();
     for line in prefix.lines() {
         fenced_line(line, &mut state);
     }
-    state.is_some_and(|open| open.2 == 0 || quote_prefix(line).0 >= open.2)
+    state.open.is_some_and(|open| open.2 == 0 || quote_prefix(line).0 >= open.2)
 }
 
 /// The paragraph style begins after any enclosing list or quote marker.
@@ -232,7 +287,7 @@ pub(crate) fn heading_title(body: &str) -> Option<&str> {
 
 pub(crate) fn outline(text: &str) -> Vec<(u8, String, usize)> {
     let mut headings = Vec::new();
-    let mut fence = None;
+    let mut fence = Fences::default();
     let mut cursor = 0;
     for line in text.split_inclusive('\n') {
         if !fenced_line(line, &mut fence) {
@@ -263,6 +318,7 @@ pub(crate) struct Style {
     pub(crate) code_bg: Color32,
     pub(crate) highlight: Color32,
     pub(crate) find: Color32,
+    pub(crate) lists: ListLook,
 }
 
 impl Style {
@@ -295,12 +351,17 @@ impl Style {
             } else {
                 Color32::from_rgb(255, 202, 127)
             },
+            lists: ListLook::default(),
         }
     }
 
     /// The same, `zoom` times as large.
     pub(crate) fn zoomed(self, zoom: f32) -> Self {
         Self { size: self.size * zoom, zoom, ..self }
+    }
+
+    pub(crate) fn with_lists(self, lists: ListLook) -> Self {
+        Self { lists, ..self }
     }
 }
 
@@ -665,7 +726,7 @@ pub(crate) const LARGEST: f32 = 1.9;
 impl Style {
     fn format(&self, kind: Block, span: Span<'_>) -> TextFormat {
         let heading = if let Block::Heading(n) = kind { n } else { 0 };
-        let checked = matches!(kind, Block::Item(List::Task, true));
+        let checked = self.lists.cross_out && matches!(kind, Block::Item(List::Task, true));
         let size = self.size
             * match heading {
                 1 => LARGEST,
@@ -854,7 +915,7 @@ pub(crate) fn highlight_with(
         }
         paint.append(&mut job, span.text, &format);
     };
-    let mut fence = None;
+    let mut fence = Fences::default();
     for line in text.split_inclusive('\n') {
         if fenced_line(line, &mut fence) {
             append(plain_span(line, Ink::Code), Block::Plain, false);
@@ -898,7 +959,7 @@ pub(crate) fn highlight_with(
 /// word split by an unpaired `*` stays one.
 pub(crate) fn prose(text: &str, bytes: Range<usize>) -> Vec<Range<usize>> {
     let mut out: Vec<Range<usize>> = Vec::new();
-    let mut fence = None;
+    let mut fence = Fences::default();
     let mut end = 0;
     for line in text.split_inclusive('\n') {
         let start = end;
@@ -974,7 +1035,7 @@ pub(crate) fn images(text: &str) -> Vec<ImageRef> {
     if !text.contains("![") {
         return out;
     }
-    let mut fence = None;
+    let mut fence = Fences::default();
     let mut offset = 0;
     for (index, line) in text.split_inclusive('\n').enumerate() {
         let start = offset;
@@ -1042,7 +1103,7 @@ pub(crate) struct LinkSpan<'a> {
 /// reading view use: nothing inside code blocks or code spans, and nothing
 /// escaped with a backslash.
 pub(crate) fn for_each_link<'a>(text: &'a str, mut found: impl FnMut(LinkSpan<'a>)) {
-    let mut fence = None;
+    let mut fence = Fences::default();
     let mut offset = 0;
     for line in text.split_inclusive('\n') {
         let start = offset;
@@ -1070,7 +1131,7 @@ pub(crate) fn for_each_link<'a>(text: &'a str, mut found: impl FnMut(LinkSpan<'a
 /// The byte ranges of `text` that show as a link (what [`link_at`] finds
 /// there), in one pass.
 pub(crate) fn link_text_ranges(text: &str) -> Vec<Range<usize>> {
-    let mut fence = None;
+    let mut fence = Fences::default();
     let mut offset = 0;
     let mut out = Vec::new();
     for line in text.split_inclusive('\n') {
@@ -1161,6 +1222,7 @@ mod tests {
             code_bg: Color32::LIGHT_GRAY,
             highlight: Color32::YELLOW,
             find: Color32::GOLD,
+            lists: Default::default(),
         }
     }
 
@@ -1281,6 +1343,24 @@ mod tests {
         let after = "> ```\n> [[Inside]]\n[[Outside]]\n";
         assert_eq!(link_at(after, after.find("Outside").unwrap()).as_deref(), Some("Outside"));
         assert_eq!(link_at(after, after.find("Inside").unwrap()), None);
+    }
+
+    #[test]
+    fn a_fence_may_be_as_far_in_as_its_list_item() {
+        let titles = |text: &str| outline(text).into_iter().map(|h| h.1).collect::<Vec<_>>();
+        for ws in ["  ", "    ", "\t", "\t  "] {
+            let text = format!("- a\n  1. b\n\n{ws}```\n# code\n{ws}```\n# Real\n");
+            assert_eq!(titles(&text), ["Real"], "{ws:?}");
+            assert_eq!(titles(&text.replace("```", "> ```").replace("# code", "> # code")), ["Real"]);
+        }
+        // Code that starts beside an item's marker isn't read as code, and
+        // what ends it starts none.
+        for text in ["1. ```sh\n   x\n\n   ```\n# Real", "- a\n    - [ ] ```\n      x\n      ```\n# Real", "- ```\n```\n# code\n```\n# Real", "- ```\n  ```js\n  ```\n# Real", "- ~~~\n  ```\n  ~~~\n# Real"] {
+            assert_eq!(titles(text), ["Real"], "{text}");
+        }
+        // A fence shown in a code block doesn't end it.
+        assert_eq!(titles("```\n    ```\n# code\n```\n# Real\n"), ["Real"]);
+        assert_eq!(titles("- a\n  - b\n    ```\n        ```\n# code\n  ```\n# Real\n"), ["Real"]);
     }
 
     #[test]

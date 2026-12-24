@@ -22,6 +22,7 @@ use eframe::egui::{self, Color32, Response, RichText, Ui};
 
 use super::SettingsTab;
 use crate::icons::{self, Icon};
+use crate::notes::bullets::{self, Bullets};
 use crate::theme;
 
 /// Width of menus, text fields, numbers and sliders, so controls line up.
@@ -424,6 +425,24 @@ pub(super) fn menu<T: Copy + PartialEq>(ui: &mut Ui, value: &mut T, options: &[(
             }
         })
         .response
+}
+
+/// A menu button showing the bullets of a bulleted list, that opens the
+/// choice of them.
+pub(super) fn bullet_menu(ui: &mut Ui, value: &mut Bullets) -> Response {
+    let size = egui::vec2(control_w(ui), ROW_H);
+    let response = ui.add_sized(size, egui::Button::new(""));
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::ComboBox, ui.is_enabled(), value.label()));
+    let rect = response.rect;
+    let color = ui.style().interact(&response).text_color();
+    bullets::paint_row(ui.painter(), rect.left_center() + egui::vec2(4.0, 0.0), *value, color);
+    icons::paint_sized(ui.painter(), egui::pos2(rect.right() - 15.0, rect.center().y), Icon::Chevron, color, 18.0);
+    egui::Popup::menu(&response).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside).show(|ui| {
+        if bullets::picker(ui, value) {
+            ui.close();
+        }
+    });
+    response
 }
 
 /// A number typed or dragged, with its unit. Existing values outside

@@ -1254,6 +1254,7 @@ pub fn sanitize_settings(mut s: Settings) -> Settings {
     s.calendar_day_start = s.calendar_day_start.min(23);
     s.calendar_event_minutes = s.calendar_event_minutes.clamp(5, 24 * 60);
     s.calendar_alert_min = s.calendar_alert_min.map(|m| m.min(7 * 24 * 60));
+    s.editor_list_indent = s.editor_list_indent.clamp(*crate::model::LIST_INDENT_PCT.start(), *crate::model::LIST_INDENT_PCT.end());
     s.image_width = s.image_width.clamp(*crate::model::IMAGE_WIDTH_PCT.start(), *crate::model::IMAGE_WIDTH_PCT.end());
     if !crate::model::IMAGE_MAX_HEIGHT.contains(&s.image_max_height) || !s.image_max_height.is_finite() {
         s.image_max_height = d.image_max_height;
@@ -1974,6 +1975,11 @@ mod tests {
         let s = sanitize_settings(s);
         assert_eq!((s.zoom, s.note_zoom), (1.0, 1.0));
         assert_eq!(s.editor_font_size, Settings::default().editor_font_size);
+        // List looks that can't be read cost nothing else.
+        let read = |json: &str| sanitize_settings(serde_json::from_str(json).unwrap());
+        let s = read(r#"{"zoom": 1.5, "editor_bullets": {"level": 1}, "editor_list_indent": 9000}"#);
+        assert_eq!((s.zoom, s.editor_bullets, s.editor_list_indent), (1.5, Default::default(), 250));
+        assert_eq!(read(r#"{"editor_bullets": ["star", "later"]}"#).editor_bullets.label(), "star, circle, square");
     }
 
     #[test]
