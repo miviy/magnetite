@@ -14,6 +14,19 @@ pub struct Choice {
 
 pub const DEFAULT: &str = "ink";
 
+/// The id the window shows now: set at launch and by every `apply`, kept for
+/// the whole process so a window reopened on another folder knows it.
+static SHOWN: std::sync::Mutex<&str> = std::sync::Mutex::new("");
+
+/// The icon the window shows now.
+pub fn shown() -> &'static str {
+    *SHOWN.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+fn set_shown(id: &'static str) {
+    *SHOWN.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = id;
+}
+
 pub const CHOICES: &[Choice] = &[
     Choice { id: "ink", name: "Ink", png: include_bytes!("../assets/icons/ink.png") },
     Choice { id: "paper", name: "Paper", png: include_bytes!("../assets/icons/paper.png") },
@@ -33,6 +46,13 @@ pub fn rgba(choice: &Choice) -> Option<image::RgbaImage> {
     image::load_from_memory_with_format(choice.png, image::ImageFormat::Png).ok().map(|i| i.into_rgba8())
 }
 
+/// The icon for a new window, which eframe sets everywhere (the Dock and
+/// taskbar too).
+pub fn launch(id: &str) -> egui::IconData {
+    set_shown(find(id).id);
+    icon_data(id)
+}
+
 /// The window's icon. On macOS it is also the Dock icon, so it sits on
 /// Apple's icon grid (the tile fills 824 of 1024) like the icons beside it.
 pub fn icon_data(id: &str) -> egui::IconData {
@@ -43,10 +63,11 @@ pub fn icon_data(id: &str) -> egui::IconData {
     egui::IconData { rgba: img.into_raw(), width, height }
 }
 
-/// Show `id` now. Launch passes the saved choice to eframe, which sets it
-/// everywhere; this is for a change while the window is open. The Windows
-/// taskbar keeps the launch icon until Magnetite reopens.
+/// Show `id` now, for a change while the window is open (`launch` covers
+/// the start). The Windows taskbar keeps the launch icon until Magnetite
+/// reopens.
 pub fn apply(ctx: &egui::Context, id: &str) {
+    set_shown(find(id).id);
     let data = icon_data(id);
     #[cfg(target_os = "macos")]
     set_dock_icon(&data);
@@ -58,7 +79,7 @@ pub fn apply(ctx: &egui::Context, id: &str) {
 /// 2x screen) and kept while the window is open.
 pub fn texture(ctx: &egui::Context, id: &str) -> Option<egui::TextureHandle> {
     let choice = find(id);
-    let key = egui::Id::new(("app-icon-texture", choice.id));
+    let key = texture_key(choice.id);
     if let Some(made) = ctx.data(|d| d.get_temp::<Option<egui::TextureHandle>>(key)) {
         return made;
     }
@@ -69,6 +90,19 @@ pub fn texture(ctx: &egui::Context, id: &str) -> Option<egui::TextureHandle> {
     });
     ctx.data_mut(|d| d.insert_temp(key, made.clone()));
     made
+}
+
+fn texture_key(id: &'static str) -> egui::Id {
+    egui::Id::new(("app-icon-texture", id))
+}
+
+/// Whether `texture` is one of the icon pictures (tests that look for a
+/// note's pictures skip the title bar's mark).
+#[cfg(test)]
+pub fn is_icon_texture(ctx: &egui::Context, texture: egui::TextureId) -> bool {
+    CHOICES.iter().any(|c| {
+        ctx.data(|d| d.get_temp::<Option<egui::TextureHandle>>(texture_key(c.id))).flatten().is_some_and(|t| t.id() == texture)
+    })
 }
 
 /// Draw `id` filling `rect`.
@@ -102,18 +136,45 @@ fn on_grid(img: &image::RgbaImage) -> image::RgbaImage {
 
 #[cfg(target_os = "macos")]
 fn set_dock_icon(data: &egui::IconData) {
-    use image::ImageEncoder;
-    use objc2::{AllocAnyThread, MainThreadMarker};
-    use objc2_app_kit::{NSApplication, NSImage};
-    use objc2_foundation::NSData;
+    use objc2::{AnyThread, MainThreadMarker};
+    use objc2_app_kit::{NSApplication, NSBitmapFormat, NSBitmapImageRep, NSDeviceRGBColorSpace, NSImage};
+    use objc2_foundation::NSSize;
 
     let Some(main_thread) = MainThreadMarker::new() else { return };
-    let mut png = Vec::new();
-    let encoder = image::codecs::png::PngEncoder::new(&mut png);
-    if encoder.write_image(&data.rgba, data.width, data.height, image::ExtendedColorType::Rgba8).is_err() {
+    let (Ok(width), Ok(height)) = (isize::try_from(data.width), isize::try_from(data.height)) else { return };
+    if data.rgba.len() != data.width as usize * data.height as usize * 4 {
         return;
     }
-    let Some(image) = NSImage::initWithData(NSImage::alloc(), &NSData::with_bytes(&png)) else { return };
+    // Raw pixels rather than PNG bytes: decoding a PNG through AppKit can
+    // load an unrelated libpng on some systems (eframe avoids it too).
+    // SAFETY: null planes make the image allocate and own its pixel buffer;
+    // the arguments describe 8-bit straight-alpha RGBA, 4 bytes a pixel.
+    let rep = unsafe {
+        NSBitmapImageRep::initWithBitmapDataPlanes_pixelsWide_pixelsHigh_bitsPerSample_samplesPerPixel_hasAlpha_isPlanar_colorSpaceName_bitmapFormat_bytesPerRow_bitsPerPixel(
+            NSBitmapImageRep::alloc(),
+            std::ptr::null_mut(),
+            width,
+            height,
+            8,
+            4,
+            true,
+            false,
+            NSDeviceRGBColorSpace,
+            NSBitmapFormat::AlphaNonpremultiplied,
+            width * 4,
+            32,
+        )
+    };
+    let Some(rep) = rep else { return };
+    let pixels = rep.bitmapData();
+    if pixels.is_null() {
+        return;
+    }
+    // SAFETY: the buffer the image allocated holds height rows of width * 4
+    // bytes, exactly `data.rgba`'s length (checked above).
+    unsafe { std::ptr::copy_nonoverlapping(data.rgba.as_ptr(), pixels, data.rgba.len()) };
+    let image = NSImage::initWithSize(NSImage::alloc(), NSSize::new(f64::from(data.width), f64::from(data.height)));
+    image.addRepresentation(&rep);
     let app = NSApplication::sharedApplication(main_thread);
     // SAFETY: on the main thread, with a valid image that AppKit retains.
     unsafe { app.setApplicationIconImage(Some(&image)) };
@@ -152,5 +213,7 @@ mod tests {
         assert_eq!(grid.get_pixel(20, 128)[3], 0);
         assert_eq!(grid.get_pixel(128, 128)[3], 255);
         assert_eq!(icon_data("paper").width, 256);
+        launch("neon");
+        assert_eq!(shown(), DEFAULT, "launch records what the window shows");
     }
 }

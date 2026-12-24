@@ -333,6 +333,7 @@ pub(super) fn reset(tab: SettingsTab, s: &mut Settings, d: &Settings) {
             s.density.clone_from(&d.density);
             s.zoom = d.zoom;
             s.sidebar_width = d.sidebar_width;
+            s.app_icon.clone_from(&d.app_icon);
             s.standard_title_bar = d.standard_title_bar;
         }
         SettingsTab::Fonts => {

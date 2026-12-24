@@ -118,7 +118,7 @@ fn main() -> eframe::Result {
             .with_min_inner_size([560.0, 380.0])
             // The icon chosen in Settings; also stops eframe from decoding its
             // large default logo (saves ~8 MB on macOS).
-            .with_icon(std::sync::Arc::new(app_icon::icon_data(icon)));
+            .with_icon(std::sync::Arc::new(app_icon::launch(icon)));
         eframe::NativeOptions {
             viewport: chrome::configure(viewport, integrated),
             // Lean GL context: no MSAA, depth or stencil buffers (egui needs none).
