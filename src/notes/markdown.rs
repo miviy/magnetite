@@ -7,8 +7,8 @@ pub(crate) mod lists;
 mod reading;
 pub(crate) mod rich;
 
-use crate::notes::bullets::ListLook;
-use crate::theme;
+use super::{bullets::ListLook, code, syntax};
+use crate::{model::Settings, theme};
 use eframe::egui::{self, text::LayoutJob, Color32, FontId, Stroke, TextFormat};
 use std::{collections::HashMap, ops::Range};
 
@@ -117,7 +117,7 @@ pub(crate) struct Fence(u8, usize, u8, usize);
 
 /// Follows a note's lines from its start and tells which are in fenced code
 /// blocks, with [`fenced_line`].
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) struct Fences {
     open: Option<Fence>,
     /// A list item's column and the fence that its own line opens ("- ```").
@@ -130,6 +130,11 @@ impl Fences {
     /// No code block is open.
     pub(crate) fn is_none(&self) -> bool {
         self.open.is_none()
+    }
+
+    /// How many columns in the fence of the open block is.
+    pub(super) fn column(&self) -> usize {
+        self.open.map_or(0, |f| f.3)
     }
 
     /// Whether `line`, outside code blocks, is in code that starts beside a
@@ -214,7 +219,7 @@ fn ends_fence(line: &str, open: Fence) -> bool {
 /// Advance the fence state over `line`; true when the line belongs to a
 /// fenced code block (including its fence lines). A fence opened inside a
 /// block quote ends with the quote.
-fn fenced_line(line: &str, state: &mut Fences) -> bool {
+pub(super) fn fenced_line(line: &str, state: &mut Fences) -> bool {
     if let Some(open) = state.open {
         if open.2 > 0 && quote_prefix(line).0 < open.2 {
             state.open = None;
@@ -235,12 +240,86 @@ fn fenced_line(line: &str, state: &mut Fences) -> bool {
     state.open.is_some()
 }
 
+/// The info string of a line that opens a code fence.
+pub(crate) fn fence_info(line: &str) -> &str {
+    quote_prefix(line).1.trim_start().trim_start_matches(['`', '~']).trim()
+}
+
+/// The info string of the last code block that starts in `text`.
+pub(crate) fn last_code_info(text: &str) -> Option<&str> {
+    let mut fence = Fences::default();
+    let mut last = None;
+    for line in text.lines() {
+        let before = fence.open;
+        fenced_line(line, &mut fence);
+        // A fence in a quote can end and another open on one line.
+        if fence.open.is_some() && fence.open != before {
+            last = Some(fence_info(line));
+        }
+    }
+    last
+}
+
+/// The code block whose code (or closing fence) byte `at` is in: its info
+/// string and where its code is.
+pub(crate) fn code_at(text: &str, at: usize) -> Option<(&str, code::Body)> {
+    let mut fence = Fences::default();
+    let mut open: Option<(&str, usize)> = None;
+    let mut end = 0;
+    for line in text.split_inclusive('\n') {
+        let start = end;
+        end += line.len();
+        let before = fence;
+        fenced_line(line, &mut fence);
+        if fence.open == before.open {
+            continue;
+        }
+        // The block before this line ends here, whether by its own fence or
+        // because the quote it is in does.
+        if let Some((info, from)) = open.take() {
+            let quotes = fence_depth(before);
+            let quoted = quotes > 0 && quote_prefix(line).0 < quotes;
+            let last = if quoted { start.saturating_sub(1).max(from) } else { end - usize::from(line.ends_with('\n')) };
+            if (from..=last).contains(&at) {
+                return Some((info, code::Body { at: from..start, quotes }));
+            }
+        }
+        if fence.open.is_some() {
+            if end > at {
+                return None;
+            }
+            open = Some((fence_info(line), end));
+        }
+    }
+    let (info, from) = open.filter(|(_, from)| text[..*from].ends_with('\n') && at >= *from)?;
+    Some((info, code::Body { at: from..text.len(), quotes: fence_depth(fence) }))
+}
+
 /// `line` without its first block-quote marker (unchanged when it has none).
 pub(crate) fn quote_prefix_once(line: &str) -> &str {
     match line.trim_start_matches([' ', '\t']).strip_prefix('>') {
         Some(after) => after.strip_prefix(' ').unwrap_or(after),
         None => line,
     }
+}
+
+/// A line of code as it reads: without the markers of the `quotes` block
+/// quotes it is in, and without the indentation it shares with its fence,
+/// which is `column` columns in.
+pub(crate) fn code_line(line: &str, quotes: u8, column: usize) -> &str {
+    let line = (0..quotes).fold(line, |line, _| quote_prefix_once(line));
+    let mut at = 0;
+    let own = line.find(|c| {
+        let next = match c {
+            ' ' => at + 1,
+            '\t' => (at / 4 + 1) * 4,
+            _ => return true,
+        };
+        let past = next > column;
+        at = next;
+        past
+    });
+    &line[own.unwrap_or(line.len())..]
 }
 
 /// Block-quote depth of an open fence (0 when none or unquoted).
@@ -319,6 +398,7 @@ pub(crate) struct Style {
     pub(crate) highlight: Color32,
     pub(crate) find: Color32,
     pub(crate) lists: ListLook,
+    pub(crate) code: code::Look,
 }
 
 impl Style {
@@ -329,11 +409,12 @@ impl Style {
     }
 
     /// `size`: of body text.
-    pub(crate) fn from_ui(ui: &egui::Ui, size: f32) -> Self {
+    pub(crate) fn from_ui(ui: &egui::Ui, size: f32, settings: &Settings) -> Self {
         let v = ui.visuals();
         let dark = v.dark_mode;
+        let size = size.clamp(9.0, 48.0);
         Self {
-            size: size.clamp(9.0, 48.0),
+            size,
             zoom: 1.0,
             text: v.text_color(),
             weak: v.weak_text_color(),
@@ -352,12 +433,13 @@ impl Style {
                 Color32::from_rgb(255, 202, 127)
             },
             lists: ListLook::default(),
+            code: code::Look::new(&theme::current(ui), theme::code_fill(&theme::current(ui), dark), size, &settings.code_blocks),
         }
     }
 
     /// The same, `zoom` times as large.
     pub(crate) fn zoomed(self, zoom: f32) -> Self {
-        Self { size: self.size * zoom, zoom, ..self }
+        Self { size: self.size * zoom, zoom, code: self.code.zoomed(zoom), ..self }
     }
 
     pub(crate) fn with_lists(self, lists: ListLook) -> Self {
@@ -509,6 +591,18 @@ pub(super) fn visible_parts(s: &str, within: Range<usize>, mut emit: impl FnMut(
             None => {}
         }
     });
+}
+
+/// A line of text as code: as it is written, without the backslashes that
+/// keep its characters from being markup.
+pub(super) fn unescaped(line: &str) -> String {
+    let mut out = String::with_capacity(line.len());
+    inline(line, |span| {
+        if !(span.ink == Ink::Marker && span.text == "\\") {
+            out.push_str(span.text);
+        }
+    });
+    out
 }
 
 fn inline<'a>(s: &'a str, mut emit: impl FnMut(Span<'a>)) {
@@ -849,6 +943,11 @@ impl Paint {
         }
     }
 
+    /// Marks nothing.
+    pub(crate) fn none() -> Self {
+        Self { hits: Vec::new(), next: 0, active: None, find: Color32::TRANSPARENT, text: Color32::TRANSPARENT }
+    }
+
     pub(crate) fn append(&mut self, job: &mut LayoutJob, text: &str, format: &TextFormat) {
         let base = job.text.len();
         let end = base + text.len();
@@ -878,6 +977,14 @@ impl Paint {
     }
 }
 
+/// What [`highlight_with`] draws next.
+enum Part<'a> {
+    /// Text, the kind of line it is on, and whether it is in the accent colour.
+    Span(Span<'a>, Block, bool),
+    /// The code of a block in a language with colours.
+    Code(&'a str, &'static syntax::Language),
+}
+
 /// [`highlight_with`] marking no link as broken (the editor and previews go
 /// through `Format::highlight`).
 #[cfg(test)]
@@ -902,7 +1009,15 @@ pub(crate) fn highlight_with(
     let mut job = LayoutJob::default();
     job.text.reserve(text.len());
     let mut paint = Paint::new(text, found, active, &style);
-    let mut append = |span: Span<'_>, block: Block, accent: bool| {
+    let mut append = |part: Part<'_>| {
+        let (span, block, accent) = match part {
+            Part::Span(span, block, accent) => (span, block, accent),
+            Part::Code(code, language) => {
+                let base = style.format(Block::Plain, plain_span(code, Ink::Code));
+                style.code.append(&mut job, &mut paint, code, Some(language), &base, code::lit(code));
+                return;
+            }
+        };
         let mut format = style.format(block, span);
         if let Ink::Link(dest) = span.ink {
             if broken(dest) {
@@ -916,9 +1031,25 @@ pub(crate) fn highlight_with(
         paint.append(&mut job, span.text, &format);
     };
     let mut fence = Fences::default();
+    // Where the code of the open block starts, and its language.
+    let mut code: Option<(usize, &'static syntax::Language)> = None;
+    let mut end = 0;
     for line in text.split_inclusive('\n') {
+        let start = end;
+        end += line.len();
+        let before = fence.open;
         if fenced_line(line, &mut fence) {
-            append(plain_span(line, Ink::Code), Block::Plain, false);
+            if fence.open == before && code.is_some() {
+                // Coloured with the rest of its block, once that is read.
+                continue;
+            }
+            if let Some((from, language)) = code.take() {
+                append(Part::Code(&text[from..start], language));
+            }
+            append(Part::Span(plain_span(line, Ink::Code), Block::Plain, false));
+            if fence.open.is_some() && fence_depth(fence) == 0 {
+                code = syntax::of_block(fence_info(line)).map(|l| (end, l));
+            }
             continue;
         }
         let b = classify(line.trim_end_matches(['\r', '\n']));
@@ -934,13 +1065,12 @@ pub(crate) fn highlight_with(
             b.indent + b.prefix
         };
         if prefix > 0 {
-            append(
-                plain_span(&line[..prefix], Ink::Marker),
-                b.kind,
-                b.kind.list().is_some(),
-            );
+            append(Part::Span(plain_span(&line[..prefix], Ink::Marker), b.kind, b.kind.list().is_some()));
         }
-        inline(&line[prefix..], |span| append(span, kind, false));
+        inline(&line[prefix..], |span| append(Part::Span(span, kind, false)));
+    }
+    if let Some((from, language)) = code {
+        append(Part::Code(&text[from..], language));
     }
     if text.is_empty() {
         job.append(
@@ -1223,6 +1353,7 @@ mod tests {
             highlight: Color32::YELLOW,
             find: Color32::GOLD,
             lists: Default::default(),
+            code: code::Look::plain(16.0),
         }
     }
 
@@ -1361,6 +1492,38 @@ mod tests {
         // A fence shown in a code block doesn't end it.
         assert_eq!(titles("```\n    ```\n# code\n```\n# Real\n"), ["Real"]);
         assert_eq!(titles("- a\n  - b\n    ```\n        ```\n# code\n  ```\n# Real\n"), ["Real"]);
+    }
+
+    #[test]
+    fn a_line_of_code_reads_without_the_indentation_of_its_list_item() {
+        assert_eq!(code_line("    a", 0, 2), "  a");
+        assert_eq!(code_line(" a", 0, 4), "a");
+        assert_eq!(code_line("\t\ta", 0, 4), "\ta");
+        // Half a tab can't be taken off.
+        assert_eq!(code_line("\ta", 0, 2), "\ta");
+        assert_eq!(code_line("  > >     é  ", 2, 2), "  é  ");
+        assert_eq!(code_line("  ", 0, 4), "");
+        assert_eq!(code_line("a", 0, 0), "a");
+    }
+
+    #[test]
+    fn the_code_block_at_a_place_is_found_with_its_language() {
+        let text = "a\n```py x\nb\n```\nc\n> ~~~ {.rust}\n> d\nnot quoted\n````\n```\nopen";
+        let at = |s: &str| code_at(text, text.find(s).unwrap()).map(|(info, c)| (info, &text[c.at], c.quotes));
+        assert_eq!(at("a\n"), None);
+        assert_eq!(at("```py"), None);
+        assert_eq!(at("b\n"), Some(("py x", "b\n", 0)));
+        assert_eq!(at("```\nc"), Some(("py x", "b\n", 0)));
+        assert_eq!(at("c\n"), None);
+        assert_eq!(at("> d"), Some(("{.rust}", "> d\n", 1)));
+        assert_eq!(at("not quoted"), None);
+        // Shorter fences are code, and an open block goes on to the end.
+        assert_eq!(at("open"), Some(("", "```\nopen", 0)));
+        assert_eq!(code_at(text, text.len()).map(|(_, c)| c.at.end), Some(text.len()));
+        // A block with no code yet, between its fences and right after one.
+        assert_eq!(code_at("```\n```", 4).map(|(_, c)| c.at), Some(4..4));
+        assert_eq!(code_at("```\n", 4).map(|(_, c)| c.at), Some(4..4));
+        assert_eq!(code_at("```", 3), None);
     }
 
     #[test]

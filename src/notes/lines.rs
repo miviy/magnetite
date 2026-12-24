@@ -10,7 +10,10 @@ use std::ops::Range;
 use eframe::egui::{text::LayoutJob, FontId, TextFormat};
 
 use super::markdown::commands::{byte_at, byte_range, selection_after, word_at};
-use super::markdown::{Paint, Style};
+use super::{
+    markdown::{Paint, Style},
+    syntax,
+};
 
 /// Text without markup: one style, with find matches marked.
 pub(crate) fn literal(text: &str, style: Style, monospace: bool, found: &[Range<usize>], active: Option<usize>) -> LayoutJob {
@@ -18,6 +21,19 @@ pub(crate) fn literal(text: &str, style: Style, monospace: bool, found: &[Range<
     let font = if monospace { FontId::monospace(style.size) } else { crate::theme::note(style.size) };
     let format = TextFormat { font_id: font, color: style.text, ..Default::default() };
     Paint::new(text, found, active, &style).append(&mut job, text, &format);
+    if text.is_empty() {
+        job.append("", 0.0, format);
+    }
+    job
+}
+
+/// A code file: like [`literal`], in the colours of its language where it is
+/// `lit` (bytes).
+pub(crate) fn code(text: &str, language: &syntax::Language, style: Style, found: &[Range<usize>], active: Option<usize>, lit: Range<usize>) -> LayoutJob {
+    let mut job = LayoutJob::default();
+    job.text.reserve(text.len());
+    let format = TextFormat { font_id: FontId::monospace(style.size), color: style.text, ..Default::default() };
+    style.code.append(&mut job, &mut Paint::new(text, found, active, &style), text, Some(language), &format, lit);
     if text.is_empty() {
         job.append("", 0.0, format);
     }
@@ -129,11 +145,20 @@ fn blank(line: &str) -> bool {
 
 /// Indent every non-blank line the selection touches by `unit`.
 pub(crate) fn indent(text: &mut String, selection: Range<usize>, unit: &str) -> Range<usize> {
+    indent_where(text, selection, unit, |_, _| Some(0))
+}
+
+/// [`indent`] for some of the lines. `skip` gets where a line starts and the
+/// line, and says how much of its start stays in front of the indentation;
+/// `None` leaves the line alone.
+pub(crate) fn indent_where(text: &mut String, selection: Range<usize>, unit: &str, skip: impl Fn(usize, &str) -> Option<usize>) -> Range<usize> {
     let r = byte_range(text, selection);
     let span = line_span(text, &r);
     let edits = lines_in(text, span)
-        .filter(|(_, line)| !blank(line))
-        .map(|(at, _)| Edit { at, old: 0, new: unit.to_owned(), before: false })
+        .filter_map(|(at, line)| {
+            let skip = skip(at, line)?;
+            (!blank(&line[skip..])).then(|| Edit { at: at + skip, old: 0, new: unit.to_owned(), before: false })
+        })
         .collect();
     apply(text, r, edits)
 }
@@ -141,13 +166,20 @@ pub(crate) fn indent(text: &mut String, selection: Range<usize>, unit: &str) -> 
 /// Take one level of indentation off every line the selection touches: a
 /// tab, or up to as many spaces as `unit` is wide.
 pub(crate) fn outdent(text: &mut String, selection: Range<usize>, unit: &str) -> Range<usize> {
+    outdent_where(text, selection, unit, |_, _| Some(0))
+}
+
+/// [`outdent`] for some of the lines, as [`indent_where`] picks them.
+pub(crate) fn outdent_where(text: &mut String, selection: Range<usize>, unit: &str, skip: impl Fn(usize, &str) -> Option<usize>) -> Range<usize> {
     let r = byte_range(text, selection);
     let span = line_span(text, &r);
     let width = if unit.starts_with('\t') { 4 } else { unit.len().max(1) };
     let edits = lines_in(text, span)
         .filter_map(|(at, line)| {
+            let skip = skip(at, line)?;
+            let line = &line[skip..];
             let old = if line.starts_with('\t') { 1 } else { line.bytes().take(width).take_while(|b| *b == b' ').count() };
-            (old > 0).then(|| Edit { at, old, new: String::new(), before: false })
+            (old > 0).then(|| Edit { at: at + skip, old, new: String::new(), before: false })
         })
         .collect();
     apply(text, r, edits)

@@ -35,7 +35,9 @@ mod selection;
 use selection::Room;
 
 use super::{
-    has_room, line_endings, mark_image_request, may_change_text_or_selection, put_cursors, restyling,
+    has_room,
+    language::{Picked, Picker},
+    line_endings, mark_image_request, may_change_text_or_selection, put_cursors, restyling,
     suggest::{self, Links},
     toolbar::{self, Action},
     EditorOutput, EditorState, Painter,
@@ -46,6 +48,7 @@ use crate::icons::{self, Icon};
 use crate::model::{ImageDisplay, NoteLook, Settings};
 use crate::notes::{
     bullets::Bullet,
+    code,
     images::{
         links::{self, split_alt, Edit},
         marks::Marks,
@@ -53,16 +56,17 @@ use crate::notes::{
     },
     lines::{self, Case},
     markdown::{
-        commands, from_html,
+        self, commands, from_html,
         rich::{
             self, insert,
             look::{self, Restyle, Target},
             typing_attr, Attr, Back, Caret, Content, Doc, FieldKey, FieldKind, Kind, LineStyle, Link, Span, Spot, TableOp,
         },
-        Block, List, Style,
+        Block, List, Paint, Style,
     },
     paper,
     store::OpenNote,
+    syntax::{self, Language},
 };
 use crate::shortcuts::{Action as Shortcut, Active, Chord, Keymap, Scope};
 use crate::spell;
@@ -71,10 +75,10 @@ use crate::spell;
 const MIN_WRAP: f32 = 24.0;
 /// Padding inside a table cell.
 const CELL_PAD: Vec2 = vec2(8.0, 5.0);
+/// Bytes of text whose layouts are kept though nothing shows them.
+const STALE_BYTES: usize = 64 * 1024;
 /// Room under a table for its add-row / add-column buttons.
 const TABLE_STRIP: f32 = 22.0;
-/// Padding inside a code block.
-const CODE_PAD: f32 = 8.0;
 
 // ---------------------------------------------------------------------------
 // State
@@ -159,6 +163,10 @@ pub(crate) struct Formatted {
     /// find a missing one).
     requests: Vec<Request>,
     link: Option<LinkEdit>,
+    /// The open list of languages, and the version of `doc` it is for.
+    languages: Option<(Picker, u64)>,
+    /// How far each code block, in note order, is scrolled sideways.
+    code_x: Vec<f32>,
     /// Horizontal position kept while moving up and down between blocks.
     goal_x: Option<f32>,
     want_focus: bool,
@@ -421,33 +429,49 @@ struct Layouts {
     spelling: HashMap<u64, (Misspelled, u32)>,
     frame: u32,
     used: usize,
+    /// Bytes of text laid out for this frame, and of all the layouts kept.
+    used_bytes: usize,
+    bytes: usize,
 }
 
 impl Layouts {
     fn begin(&mut self, sig: (Style, u32, u64)) {
         if self.sig != Some(sig) {
             self.map.clear();
+            self.bytes = 0;
             self.sig = Some(sig);
         }
         self.frame = self.frame.wrapping_add(1);
         self.used = 0;
+        self.used_bytes = 0;
     }
 
     fn get(&mut self, ui: &egui::Ui, key: u64, job: impl FnOnce() -> LayoutJob) -> Arc<Galley> {
         self.used += 1;
         if let Some((galley, used)) = self.map.get_mut(&key) {
             *used = self.frame;
+            self.used_bytes += galley.text().len();
             return Arc::clone(galley);
         }
         let galley = ui.fonts_mut(|f| f.layout_job(job()));
-        self.map.insert(key, (Arc::clone(&galley), self.frame));
+        self.used_bytes += galley.text().len();
+        self.put(key, Arc::clone(&galley));
         galley
+    }
+
+    /// Keep a layout made elsewhere: [`Self::get`] finds it under `key`.
+    fn put(&mut self, key: u64, galley: Arc<Galley>) {
+        self.bytes += galley.text().len();
+        self.map.insert(key, (galley, self.frame));
     }
 
     fn end(&mut self) {
         let frame = self.frame;
-        if self.map.len() > self.used * 2 + 64 {
+        // Typing leaves the layout before each key behind. A layout takes a
+        // hundred times the room of its text, so few of a long one are kept.
+        if self.map.len() > self.used * 2 + 64 || self.bytes > self.used_bytes * 2 + STALE_BYTES {
             self.map.retain(|_, (_, used)| frame.wrapping_sub(*used) < 2);
+            self.bytes = self.map.values().map(|(galley, _)| galley.text().len()).sum();
         }
         if self.spelling.len() > self.used * 2 + 64 {
             self.spelling.retain(|_, (_, used)| frame.wrapping_sub(*used) < 2);
@@ -471,14 +495,20 @@ fn hash_of(value: impl Hash) -> u64 {
     h.finish()
 }
 
+/// What a field's layout is kept under in [`Layouts`].
+fn layout_id(source: &str, look: Look, wrap: f32, hits: &[(Range<usize>, bool)], links: Option<u64>) -> u64 {
+    hash_of((source, look.strong, look.mono, look.language.map(|l| l.id), look.kind, wrap.to_bits(), hits, links))
+}
+
 /// How a field's text is drawn.
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct Look {
     kind: Block,
     /// Table header: bold.
     strong: bool,
-    /// Code: monospace, no styles.
+    /// Code: monospace, in the colours of `language`.
     mono: bool,
+    language: Option<&'static Language>,
 }
 
 /// A field's place in its block (relative to the column's top-left).
@@ -495,6 +525,8 @@ struct FieldGeo {
     /// Find's matches in it (visible characters; whether each is the
     /// current one).
     hits: Vec<(Range<usize>, bool)>,
+    /// What it is seen through when it may be wider: code.
+    view: Option<Rect>,
 }
 
 enum Marker {
@@ -510,10 +542,21 @@ enum Deco {
     /// shows (it has no geometry of its own, see [`Geo::field`]); `pad`: the
     /// space around a cell's text.
     Table { cols: Vec<f32>, rows: Vec<f32>, blank: Arc<Galley>, pad: Vec2 },
-    Code { frame: Rect, lang: String },
+    Code(CodeDeco),
     Rule,
     /// A line of nothing but pictures.
     Pictures,
+}
+
+/// A code block's place in its block and what its bar says.
+struct CodeDeco {
+    frame: code::Frame,
+    /// What stands after the fence; `None` for code shown as its source.
+    info: Option<String>,
+    /// Which of the note's code blocks this is, for `Formatted::code_x`.
+    nth: usize,
+    /// How far its code scrolls sideways.
+    room: f32,
 }
 
 struct Geo {
@@ -546,6 +589,7 @@ impl Geo {
             look: cell_look(key.row),
             hit: Rect::from_min_max(egui::pos2(left, top), egui::pos2(right, bottom)),
             hits: Vec::new(),
+            view: None,
         }))
     }
 
@@ -588,7 +632,7 @@ fn cell_inset(width: f32, pad: f32) -> (f32, f32) {
 }
 
 fn cell_look(row: usize) -> Look {
-    Look { kind: Block::Plain, strong: row == 0, mono: false }
+    Look { kind: Block::Plain, strong: row == 0, mono: false, language: None }
 }
 
 /// A picture, or for an image shown as a link, its label (relative to the
@@ -612,19 +656,22 @@ fn text_kind(s: LineStyle) -> Block {
     }
 }
 
-fn mono_format(style: &Style) -> TextFormat {
-    TextFormat { font_id: FontId::monospace(style.size * 0.94), color: style.text, ..Default::default() }
-}
-
 fn format_for(style: &Style, look: Look, attr: &Attr) -> TextFormat {
     if look.mono {
-        return mono_format(style);
+        return style.code.format();
     }
     let mut f = style.rich_format(look.kind, attr);
     if look.strong && !attr.has(rich::CODE) {
         f.font_id = crate::theme::strong(&f.font_id);
     }
     f
+}
+
+/// The layout job for a field of code, coloured by its language.
+fn code_job(text: &str, look: Look, style: &Style, wrap: f32, hits: &[(Range<usize>, bool)]) -> LayoutJob {
+    let bytes: Vec<Range<usize>> = hits.iter().map(|(r, _)| rich::byte_of(text, r.start)..rich::byte_of(text, r.end)).collect();
+    let mut paint = Paint::new(text, &bytes, hits.iter().position(|(_, active)| *active), style);
+    style.code.job(text, look.language, wrap, &mut paint)
 }
 
 /// The layout job for a field: `attrs` holds one style per character of
@@ -859,10 +906,13 @@ impl Formatted {
     ) -> Arc<Galley> {
         let source = self.doc.field_range(key).map_or("", |r| &self.doc.src[r]);
         // Only a field that can hold a note link depends on where links lead.
-        let gen = if source.contains('[') { marks.gen } else { None };
-        let id = hash_of((source, key.row == 0 && look.strong, look.mono, look.kind, wrap.to_bits(), hits, gen));
+        let gen = if !look.mono && source.contains('[') { marks.gen } else { None };
+        let id = layout_id(source, look, wrap, hits, gen);
         let doc = &self.doc;
         self.layouts.get(ui, id, || {
+            if look.mono {
+                return code_job(source, look, style, wrap, hits);
+            }
             let rich = doc.rich(key);
             field_job(&rich.content.text, &rich.content.attr, look, style, wrap, hits, marks.broken)
         })
@@ -896,6 +946,7 @@ impl Formatted {
         let size = style.size;
         let mut geo = Vec::with_capacity(self.doc.blocks.len());
         let mut y = 0.0;
+        let mut codes = 0;
         for i in 0..self.doc.blocks.len() {
             let mut g = match self.doc.blocks[i].kind.clone() {
                 Kind::Text(parts) => {
@@ -928,7 +979,7 @@ impl Formatted {
                     };
                     let below = if s.heading > 0 { size * 0.2 } else { 0.0 };
                     let pad = (size * 0.12).round();
-                    let look = Look { kind: text_kind(s), strong: false, mono: false };
+                    let look = Look { kind: text_kind(s), strong: false, mono: false, language: None };
                     let hits = self.field_hits(key, hits);
                     let galley = self.field_galley(ui, style, key, look, wrap, &hits, marks);
                     let height = above + pad + galley.size().y + pad + below;
@@ -936,7 +987,7 @@ impl Formatted {
                     Geo {
                         top: y,
                         height,
-                        fields: vec![FieldGeo { key, text: vec2(x, above + pad), wrap, galley, look, hit, hits }],
+                        fields: vec![FieldGeo { key, text: vec2(x, above + pad), wrap, galley, look, hit, hits, view: None }],
                         deco: Deco::Line { marker, indent, marker_w, quote: s.list == Some(List::Quote) },
                         tiles: Vec::new(),
                     }
@@ -984,6 +1035,7 @@ impl Formatted {
                                 look,
                                 hit: Rect::NOTHING,
                                 hits,
+                                view: None,
                             });
                         }
                         for f in &mut fields[start..] {
@@ -998,31 +1050,42 @@ impl Formatted {
                 }
                 Kind::Code(_) | Kind::Raw => {
                     let key = FieldKey::body(i);
-                    let lang = match &self.doc.blocks[i].kind {
-                        Kind::Code(c) => c.lang.clone(),
-                        _ => String::new(),
+                    let info = match &self.doc.blocks[i].kind {
+                        Kind::Code(c) => Some(c.lang.clone()),
+                        _ => None,
                     };
-                    let look = Look { kind: Block::Plain, strong: false, mono: true };
-                    let pad = CODE_PAD * style.zoom;
-                    let wrap = (width - 2.0 * pad).max(MIN_WRAP);
+                    let language = info.as_deref().and_then(syntax::of_block);
+                    let look = Look { kind: Block::Plain, strong: false, mono: true, language };
+                    let code = if info.is_some() { style.code } else { style.code.bare() };
+                    let source = self.doc.field_range(key).map_or("", |r| &self.doc.src[r]);
+                    let frame = code.frame(ui, width, source);
+                    let wrap = frame.view.width();
                     let hits = self.field_hits(key, hits);
                     let galley = self.field_galley(ui, style, key, look, wrap, &hits, marks);
-                    let margin = size * 0.25;
-                    let frame = Rect::from_min_size(egui::pos2(0.0, margin), vec2(width, galley.size().y + 2.0 * pad));
-                    let height = frame.height() + 2.0 * margin;
+                    let margin = (size * 0.4).round();
+                    let frame = frame.hold(galley.size().y).translate(vec2(0.0, margin));
+                    let nth = codes;
+                    codes += 1;
+                    if self.code_x.len() < codes {
+                        self.code_x.push(0.0);
+                    }
+                    let room = code::overflow(&code, galley.size().x, wrap);
+                    // Code made narrower is never left scrolled out of view.
+                    self.code_x[nth] = self.code_x[nth].clamp(0.0, room);
                     Geo {
                         top: y,
-                        height,
+                        height: frame.all.height() + 2.0 * margin,
                         fields: vec![FieldGeo {
                             key,
-                            text: vec2(pad, margin + pad),
+                            text: frame.view.min.to_vec2() - vec2(self.code_x[nth], 0.0),
                             wrap,
                             galley,
                             look,
-                            hit: frame,
+                            hit: frame.all,
                             hits,
+                            view: Some(frame.view),
                         }],
-                        deco: Deco::Code { frame, lang },
+                        deco: Deco::Code(CodeDeco { frame, info, nth, room }),
                         tiles: Vec::new(),
                     }
                 }
@@ -1037,6 +1100,7 @@ impl Formatted {
         self.embeds = embeds;
         self.total = y;
         self.geo = geo;
+        self.code_x.truncate(codes);
     }
 
     /// Put the pictures of block `i` under its text: shown as pictures, or
@@ -1853,14 +1917,35 @@ impl Formatted {
             (Key::Enter, Some(FieldKind::Literal)) => {
                 if m.shift || m.command {
                     self.leave_below(cx, key.block);
+                } else if let Some(kept) = code::leaves(&self.content.text, at).filter(|_| collapsed) {
+                    self.leave_code(cx, key, kept);
                 } else {
                     // The note's own line break (a text box would put in \n).
-                    let c = rich::edit(&self.doc, key, r, self.doc.newline, &Attr::default());
-                    self.apply(cx, c.text, c.caret, EditKind::Other);
+                    let nl = self.doc.newline;
+                    let quotes = self.code_quotes(key.block);
+                    self.edit_code(cx, key, |code, sel, unit, language| code::enter(code, sel, nl, unit, language, quotes));
                 }
             }
+            (Key::Tab, Some(FieldKind::Literal)) => self.indent_code(cx, key, m.shift),
+            (Key::Backspace, Some(FieldKind::Literal)) if collapsed && at > 0 && m.is_none() => {
+                let quotes = self.code_quotes(key.block);
+                let unit = code::unit(&cx.settings.code_blocks, self.code_language(key.block), &self.content.text, quotes);
+                let off = code::backspace(&self.content.text, at, unit, quotes);
+                if off <= 1 {
+                    return false;
+                }
+                let c = rich::edit(&self.doc, key, at - off..at, "", &Attr::default());
+                self.apply(cx, c.text, c.caret, EditKind::Other);
+            }
             (Key::Enter, Some(FieldKind::Line)) => {
-                let c = rich::split(&self.doc, key, r, cx.settings.editor_continue_lists);
+                let fence = collapsed && at == n && self.content.text.trim() == "```";
+                let mut c = rich::split(&self.doc, key, r, cx.settings.editor_continue_lists);
+                if fence {
+                    // A code block typed without a language gets the one new
+                    // blocks have.
+                    let info = code::new_info(&cx.settings.code_blocks, &self.doc.src, self.doc.blocks[key.block].range.start);
+                    c.text = rich::set_code_info(&Doc::parse(&c.text), key.block, &info).unwrap_or(c.text);
+                }
                 self.apply(cx, c.text, c.caret, EditKind::Other);
             }
             (Key::Enter, Some(FieldKind::Cell)) => self.cell_down(cx, key),
@@ -1905,7 +1990,7 @@ impl Formatted {
             // Word by word too, but Cmd+Left on a Mac stays in its row.
             (Key::ArrowLeft, _) if collapsed && at == 0 && !(crate::shortcuts::MAC && m.command) => self.move_back(key),
             (Key::ArrowRight, _) if collapsed && at == n && !(crate::shortcuts::MAC && m.command) => self.move_forward(key),
-            (Key::ArrowUp, _) if self.on_edge_row(key, at, false) => self.move_up(key, at),
+            (Key::ArrowUp, _) if self.on_edge_row(key, at, false) => self.move_up(cx, key, at),
             (Key::ArrowDown, _) if self.on_edge_row(key, at, true) => self.move_down(cx, key, at),
             _ => return false,
         }
@@ -1956,13 +2041,19 @@ impl Formatted {
         }
     }
 
-    fn move_up(&mut self, key: FieldKey, at: usize) {
+    fn move_up(&mut self, cx: &mut Cx, key: FieldKey, at: usize) {
         let x = self.goal_x.or_else(|| self.caret_x(key, at));
         let sel = if self.doc.field_kind(key) == Some(FieldKind::Cell) && key.row > 0 {
             let up = FieldKey { row: key.row - 1, ..key };
             Sel::caret(up, x.map_or(0, |x| self.caret_at_x(up, x, true)))
         } else if key.block > 0 {
             self.enter_block(key.block - 1, true, x)
+        } else if at == 0 && self.doc.field_kind(key) != Some(FieldKind::Line) {
+            // Above a table or code block that starts the note: a new line,
+            // as there is one below one that ends it.
+            let c = rich::insert_line(&self.doc, key.block, false, "");
+            self.apply(cx, c.text, c.caret, EditKind::Other);
+            return;
         } else {
             Sel::caret(key, 0)
         };
@@ -2003,6 +2094,79 @@ impl Formatted {
             let c = rich::insert_line(&self.doc, block, true, "");
             self.apply(cx, c.text, c.caret, EditKind::Other);
         }
+    }
+
+    /// The language of code block `block`, if it is one of ours.
+    fn code_language(&self, block: usize) -> Option<&'static Language> {
+        let b = self.doc.blocks.get(block)?;
+        match &b.kind {
+            Kind::Code(c) => syntax::of_block(&c.lang),
+            Kind::Raw => syntax::of_block(markdown::fence_info(self.doc.src.get(b.range.clone())?.lines().next()?)),
+            _ => None,
+        }
+    }
+
+    /// `code`, the text of code block `block`, as it is copied: without the
+    /// indentation of the list item it is in.
+    fn code_alone(&self, block: usize, code: &str) -> String {
+        let fence = self.doc.blocks.get(block).and_then(|b| self.doc.src.get(b.range.clone())).unwrap_or_default();
+        let ws = &fence[..fence.len() - fence.trim_start_matches([' ', '\t']).len()];
+        let column = markdown::lists::columns(ws);
+        code.split('\n').map(|line| markdown::code_line(line, 0, column)).collect::<Vec<_>>().join("\n")
+    }
+
+    /// How many block quotes the code of `block`, the one being edited, is in.
+    /// Quoted code is edited as its source, markers and fences included.
+    fn code_quotes(&self, block: usize) -> u8 {
+        let raw = matches!(self.doc.blocks.get(block).map(|b| &b.kind), Some(Kind::Raw));
+        if raw { markdown::quote_prefix(&self.content.text).0 } else { 0 }
+    }
+
+    /// Change the code in `key`, which holds the caret. `edit` gets the code,
+    /// the selection, one level of indentation and the language, and returns
+    /// the selection it leaves.
+    fn edit_code(
+        &mut self,
+        cx: &mut Cx,
+        key: FieldKey,
+        edit: impl FnOnce(&mut String, Range<usize>, &'static str, Option<&'static Language>) -> Range<usize>,
+    ) {
+        let language = self.code_language(key.block);
+        let mut code = self.content.text.clone();
+        let unit = code::unit(&cx.settings.code_blocks, language, &code, self.code_quotes(key.block));
+        let sel = edit(&mut code, self.sel.range.clone(), unit, language);
+        if code != self.content.text {
+            let text = self.doc.replace_field(key, &code);
+            let start = self.doc.field_range(key).map_or(0, |r| r.start);
+            let caret = Caret::Source(start + rich::byte_of(&code, sel.end));
+            // After the fence that ends quoted code, a new line isn't in it.
+            let after = |s: &Self| if sel.end <= s.field_len(key) { Sel::field(key, sel) } else { s.resolve(caret) };
+            self.apply_with(cx, text, self.sel.clone(), after, EditKind::Other);
+        }
+    }
+
+    fn indent_code(&mut self, cx: &mut Cx, key: FieldKey, less: bool) {
+        let body = if self.code_quotes(key.block) == 0 {
+            code::Body::all(&self.content.text)
+        } else {
+            let at = rich::byte_of(&self.content.text, self.sel.range.start);
+            let Some((_, body)) = markdown::code_at(&self.content.text, at) else { return };
+            body
+        };
+        self.edit_code(cx, key, |code, sel, unit, _| if less { code::shift(code, sel, unit, &body, true) } else { code::tab(code, sel, unit, &body) });
+    }
+
+    /// Enter on a second blank line at the end of code: go on below the
+    /// block, which keeps the first `kept` bytes of its code.
+    fn leave_code(&mut self, cx: &mut Cx, key: FieldKey, kept: usize) {
+        let text = self.doc.replace_field(key, self.content.text.get(..kept).unwrap_or(""));
+        let doc = Doc::parse(&text);
+        let c = if doc.line(key.block + 1).is_some_and(|p| p.style == LineStyle::default() && p.content.is_empty()) {
+            rich::Change { text, caret: Caret::Field(FieldKey::body(key.block + 1), 0) }
+        } else {
+            rich::insert_line(&doc, key.block, true, "")
+        };
+        self.apply(cx, c.text, c.caret, EditKind::Other);
     }
 
     fn cell_down(&mut self, cx: &mut Cx, key: FieldKey) {
@@ -2249,11 +2413,14 @@ impl Formatted {
                 Tool::Quote if line => self.line_op(cx, commands::Lines::List(List::Quote)),
                 Tool::Indent if line => self.line_op(cx, commands::Lines::Indent),
                 Tool::Outdent if line => self.line_op(cx, commands::Lines::Outdent),
+                Tool::Indent | Tool::Outdent if matches!(self.sel.focus, Focus::Field(k) if self.doc.field_kind(k) == Some(FieldKind::Literal)) => {
+                    self.indent_code(cx, key, tool == Tool::Outdent);
+                }
                 Tool::Sort if line => self.sort_lines(cx),
                 Tool::Link => self.open_link_editor(),
                 // After the last line selected.
                 Tool::Table => self.insert_block(cx, key, super::MD_TABLE),
-                Tool::CodeBlock => self.insert_block(cx, key, super::MD_CODE_BLOCK),
+                Tool::CodeBlock => self.code_block(cx, key),
                 Tool::Divider => self.insert_block(cx, key, "---"),
                 Tool::Date => self.insert_text(cx, &crate::model::today().format("%b %-d, %Y").to_string()),
                 Tool::Time => self.insert_text(cx, &crate::widgets::written_time(crate::model::now().time())),
@@ -2444,6 +2611,28 @@ impl Formatted {
         self.apply_sel(cx, text, Sel::field(FieldKey::body(first + moved), r), EditKind::Other);
     }
 
+    /// Put the selected lines in a code block or, with nothing selected (or
+    /// only code), insert an empty one.
+    fn code_block(&mut self, cx: &mut Cx, key: FieldKey) {
+        let blocks = match self.sel.focus {
+            Focus::Field(k) => (self.doc.field_kind(k) == Some(FieldKind::Line) && !self.sel.range.is_empty()).then_some(k.block..=k.block),
+            _ => self.selected_lines().map(|r| {
+                let last = self.doc.block_at(r.end);
+                self.doc.block_at(r.start)..=last
+            }),
+        };
+        let at = blocks.as_ref().map_or(key.block, |b| *b.start());
+        let start = self.doc.blocks.get(at).map_or(0, |b| b.range.start);
+        let info = code::new_info(&cx.settings.code_blocks, &self.doc.src, start);
+        match blocks.and_then(|b| rich::wrap_code(&self.doc, b, &info)) {
+            Some((text, n)) => self.apply_sel(cx, text, Sel::field(FieldKey::body(at), 0..n), EditKind::Other),
+            None => {
+                let (block, _) = code::block("", &info, self.doc.newline);
+                self.insert_block(cx, key, &block);
+            }
+        }
+    }
+
     /// Insert a table, code block or divider after the caret's block (in
     /// place of an empty line), ready to type in.
     fn insert_block(&mut self, cx: &mut Cx, key: FieldKey, block: &str) {
@@ -2587,6 +2776,17 @@ enum Do {
     Caret(usize),
     /// Put a suggestion in place of a misspelled word.
     Spell(FieldKey, spell::Hit, String),
+    /// Something done to the code block with this index.
+    Code(usize, CodeOp),
+}
+
+enum CodeOp {
+    /// Its code was copied: the caret stays where it was.
+    Copied,
+    /// Show the list of languages under a button there on screen.
+    Languages(Rect),
+    ToText,
+    Delete,
 }
 
 /// The character under point `p` (relative to the galley), if any.
@@ -2768,12 +2968,12 @@ impl Formatted {
                         child.label(egui::RichText::new("Right-click a cell for more").small().color(style.weak.gamma_multiply(0.7)));
                     }
                 }
-                Deco::Code { frame, lang } => {
-                    let frame = frame.translate(origin.to_vec2() + vec2(0.0, g.top));
-                    painter.rect_filled(frame, 5.0, style.code_bg);
-                    if !lang.is_empty() {
-                        let font = FontId::proportional((style.size * 0.7).max(9.0));
-                        painter.text(frame.right_top() + vec2(-8.0, 4.0), egui::Align2::RIGHT_TOP, lang, font, style.weak);
+                Deco::Code(c) => {
+                    style.code.paint_frame(&painter, c.frame.all.translate(at(Vec2::ZERO).to_vec2()));
+                    // Code shown as its source has no room for them.
+                    if let Some(f) = g.fields.first().filter(|_| style.code.numbers && c.info.is_some()) {
+                        let left = at(c.frame.view.min.to_vec2()).x;
+                        style.code.paint_numbers(&painter, &f.galley, at(vec2(0.0, f.text.y)), left);
                     }
                 }
                 Deco::Rule => {
@@ -2813,7 +3013,7 @@ impl Formatted {
                     Deco::Table { rows, .. } => rows.iter().skip(1).for_each(|y| lines.add(origin.y + g.top + y)),
                     Deco::Rule | Deco::Pictures => lines.add(rect.bottom()),
                     // A code block covers the rules behind it.
-                    Deco::Line { .. } | Deco::Code { .. } => {}
+                    Deco::Line { .. } | Deco::Code(_) => {}
                 }
             }
             let view = clip.translate(-(origin.to_vec2() + vec2(0.0, g.top)));
@@ -2823,7 +3023,8 @@ impl Formatted {
             };
             for f in &g.fields_in(i, view, caret) {
                 let pos = at(f.text);
-                let hit = f.hit.translate(origin.to_vec2() + vec2(0.0, g.top));
+                let on_screen = |r: Rect| r.translate(origin.to_vec2() + vec2(0.0, g.top));
+                let hit = on_screen(f.hit);
                 let id = cx.base.with(f.key);
                 let is_cell = self.doc.field_kind(f.key) == Some(FieldKind::Cell);
                 // The field's layout, where it is drawn and its misspelled words.
@@ -2852,21 +3053,38 @@ impl Formatted {
                     let pending = self.pending.as_ref();
                     let broken = cx.marks.broken;
                     let field_hits = &f.hits;
+                    let mut typed: Option<Arc<Galley>> = None;
                     let mut layouter = |ui: &egui::Ui, buf: &dyn egui::TextBuffer, wrap: f32| {
                         let text = buf.as_str();
                         // Find's matches stay marked until the text changes.
                         let same = text == content.text;
+                        if look.mono {
+                            // Long code isn't read and laid out again while
+                            // nothing is typed.
+                            if same {
+                                return Arc::clone(&f.galley);
+                            }
+                            let galley = ui.fonts_mut(|fonts| fonts.layout_job(code_job(text, look, style, f.wrap, &[])));
+                            typed = Some(Arc::clone(&galley));
+                            return galley;
+                        }
                         let attrs: Cow<'_, [Attr]> =
                             if same { Cow::Borrowed(&content.attr) } else { Cow::Owned(provisional(content, text, pending)) };
                         let hits = if same { field_hits.as_slice() } else { &[] };
                         ui.fonts_mut(|fonts| fonts.layout_job(field_job(text, &attrs, look, style, wrap, hits, broken)))
                     };
                     let base_font = format_for(style, look, &Attr::default()).font_id;
-                    let te_rect = Rect::from_min_size(pos, vec2(f.wrap, f.galley.size().y.max(1.0)));
+                    // Code that scrolls sideways is as wide as it is, with
+                    // room for what is typed this frame.
+                    let wide = if f.view.is_some() { f.galley.size().x.max(f.wrap) + f.wrap } else { f.wrap };
+                    let te_rect = Rect::from_min_size(pos, vec2(wide, f.galley.size().y.max(1.0)));
                     let mut child = ui.new_child(UiBuilder::new().max_rect(te_rect).layout(Layout::top_down(Align::Min)));
                     if is_cell {
                         // A letter wider than its column stays in its cell.
                         child.shrink_clip_rect(hit);
+                    }
+                    if let Some(view) = f.view {
+                        child.shrink_clip_rect(on_screen(view));
                     }
                     // Code keeps its Windows line endings in the field.
                     super::cross_line_endings(ui, id, &self.buf, false);
@@ -2875,7 +3093,7 @@ impl Formatted {
                         .id(id)
                         .frame(egui::Frame::NONE)
                         .margin(egui::Margin::ZERO)
-                        .desired_width(f.wrap)
+                        .desired_width(wide)
                         .desired_rows(1)
                         .lock_focus(true)
                         .font(base_font.clone())
@@ -2887,6 +3105,11 @@ impl Formatted {
                     let hold = !self.deferred.is_empty();
                     let out = crate::caret::field(&mut child, cx.caret, &base_font, |ui| super::keep_focus(&ctx, hold, || edit.show(ui)));
                     let response = out.response.response.clone();
+                    // The next frame draws this layout: long code is read and
+                    // laid out once for each key, not again as the note's.
+                    if let Some(galley) = typed.filter(|g| g.text() == self.buf) {
+                        self.layouts.put(layout_id(&self.buf, f.look, f.wrap, &[], None), galley);
+                    }
                     // Cmd+click (Ctrl+click) follows a link here too.
                     let command = ui.input(|i| i.modifiers.command);
                     let char_under = |p: Pos2| char_at(&out.galley, p - out.galley_pos);
@@ -2939,6 +3162,10 @@ impl Formatted {
                     if self.buf != self.content.text {
                         before.get_or_insert(self.sel.range.clone());
                     }
+                    if let (Deco::Code(c), Some(view), Some(_)) = (&g.deco, f.view, &before) {
+                        // The caret moved: long lines follow it.
+                        self.follow_caret(ui.ctx(), &style.code, &out.galley, c.nth, view.width());
+                    }
                     if spelling && !look.mono {
                         let attrs = if self.buf == self.content.text { Cow::Borrowed(&self.content.attr) } else { Cow::Owned(provisional(&self.content, &self.buf, self.pending.as_ref())) };
                         let caret = response.has_focus().then_some(self.sel.range.end);
@@ -2955,15 +3182,22 @@ impl Formatted {
                         spell::underline(child.painter(), &out.galley, out.galley_pos, &wrong, spell_color);
                         spelled = Some((Arc::clone(&out.galley), out.galley_pos, wrong.into()));
                     }
-                    response
+                    // Its padding is part of the code for a right-click.
+                    if look.mono { response | pad } else { response }
                 } else {
-                    let painter = if is_cell { painter.with_clip_rect(hit) } else { painter.clone() };
+                    let painter = match f.view {
+                        Some(view) => painter.with_clip_rect(on_screen(view).expand(1.0).intersect(clip)),
+                        None if is_cell => painter.with_clip_rect(hit),
+                        None => painter.clone(),
+                    };
                     let marked = match (focus, span) {
                         // Its table is marked instead.
                         (_, Some(_)) if is_cell => None,
                         (_, Some(s)) => s.in_field(f.key, false).map(|r| {
                             let blocks = s.blocks();
-                            (r, (*blocks.start() < i).then_some(rect.top()), (*blocks.end() > i).then_some(rect.bottom()))
+                            // In a code block it stays inside the frame.
+                            let around = f.view.map_or(rect, on_screen);
+                            (r, (*blocks.start() < i).then_some(around.top()), (*blocks.end() > i).then_some(around.bottom()))
                         }),
                         // Find marks its own matches.
                         (Focus::Field(k), _) if k == f.key && f.hits.is_empty() && !self.sel.range.is_empty() => Some((self.sel.range.clone(), None, None)),
@@ -3066,6 +3300,56 @@ impl Formatted {
                             ui.close();
                         }
                     });
+                }
+                if matches!(&g.deco, Deco::Code(c) if c.info.is_some()) {
+                    response.context_menu(|ui| {
+                        let mut op = None;
+                        if ui.button("Copy code").clicked() {
+                            let code = if live { self.buf.as_str().into() } else { self.doc.field_source(f.key) };
+                            code::copy(ui.ctx(), &self.code_alone(i, &code));
+                            op = Some(CodeOp::Copied);
+                        }
+                        let language = ui.button("Change language\u{2026}");
+                        if language.clicked() {
+                            op = Some(CodeOp::Languages(Rect::from_min_size(language.rect.left_top(), Vec2::ZERO)));
+                        }
+                        ui.separator();
+                        if ui.button("Turn into text").clicked() {
+                            op = Some(CodeOp::ToText);
+                        }
+                        if ui.button("Delete code block").clicked() {
+                            op = Some(CodeOp::Delete);
+                        }
+                        if let Some(op) = op {
+                            actions.push(Do::Code(i, op));
+                            ui.close();
+                        }
+                    });
+                }
+            }
+            if let Deco::Code(c) = &g.deco {
+                let frame = c.frame.translate(at(Vec2::ZERO).to_vec2());
+                let id = cx.base.with(("code", i));
+                let offset = self.code_x.get(c.nth).copied().unwrap_or(0.0).min(c.room);
+                let to = code::scroll_bar(ui, &style.code, frame.view, id.with("scroll"), c.room, offset);
+                if let Some(x) = self.code_x.get_mut(c.nth).filter(|_| to != offset) {
+                    *x = to;
+                    ui.ctx().request_repaint();
+                }
+                if let Some(info) = &c.info {
+                    let key = FieldKey::body(i);
+                    let live = focus == Focus::Field(key) && editing;
+                    let source = || if live { Cow::Borrowed(self.buf.as_str()) } else { self.doc.field_source(key) };
+                    if source().is_empty() {
+                        let font = FontId::monospace(style.code.size);
+                        painter.text(frame.view.min, egui::Align2::LEFT_TOP, code::hint(info), font, style.weak.gamma_multiply(0.8));
+                    }
+                    let open = self.languages.as_ref().is_some_and(|(p, _)| p.block == i);
+                    match style.code.paint_bar(ui, frame.all, id, info, Some(open), || self.code_alone(i, &source())) {
+                        code::Clicked::Nothing => {}
+                        code::Clicked::Copy => actions.push(Do::Code(i, CodeOp::Copied)),
+                        code::Clicked::Language(button) => actions.push(Do::Code(i, CodeOp::Languages(button))),
+                    }
                 }
             }
             if let Some((mid, checked)) = check {
@@ -3235,6 +3519,26 @@ impl Formatted {
                     self.apply(cx, c.text, c.caret, EditKind::Other);
                 }
             }
+            Do::Code(_, CodeOp::Copied) => self.want_focus |= self.active,
+            Do::Code(block, CodeOp::Languages(button)) => {
+                self.link = None;
+                // Clicked again, the button closes the list.
+                self.languages = match self.languages.take() {
+                    Some((open, _)) if open.block == block => None,
+                    _ => Some((Picker::new(block, button), self.version)),
+                };
+                self.want_focus = self.languages.is_none();
+            }
+            Do::Code(block, op) => {
+                let change = match op {
+                    CodeOp::ToText => rich::code_to_text(&self.doc, block),
+                    _ => self.doc.blocks.get(block).map(|_| rich::remove_block(&self.doc, block)),
+                };
+                if let Some(c) = change.filter(|_| !cx.composing) {
+                    self.want_focus = true;
+                    self.apply(cx, c.text, c.caret, EditKind::Other);
+                }
+            }
             Do::EndOfNote => {
                 let last = self.doc.blocks.len().saturating_sub(1);
                 if self.doc.line(last).is_some() {
@@ -3247,6 +3551,61 @@ impl Formatted {
                 }
             }
         }
+    }
+
+    /// Scroll code sideways so that a caret put in it shows.
+    fn reveal_in_code(&mut self, ctx: &egui::Context, look: &code::Look) {
+        let code = self.geo.get(self.sel.head().key.block).and_then(|g| match &g.deco {
+            Deco::Code(c) => g.fields.first().map(|f| (Arc::clone(&f.galley), c.nth, c.frame.view.width())),
+            _ => None,
+        });
+        if let Some((galley, nth, view)) = code {
+            self.follow_caret(ctx, look, &galley, nth, view);
+        }
+    }
+
+    /// Scroll code laid out as `galley` so that the caret in it shows.
+    /// `view`: how much of it shows at once.
+    fn follow_caret(&mut self, ctx: &egui::Context, look: &code::Look, galley: &Galley, nth: usize, view: f32) {
+        let caret = galley.pos_from_cursor(CCursor::new(self.sel.head().at)).left();
+        let Some(x) = self.code_x.get_mut(nth) else { return };
+        let to = code::reveal(look, *x, caret, view).clamp(0.0, code::overflow(look, galley.size().x, view));
+        if to != *x {
+            *x = to;
+            ctx.request_repaint();
+        }
+    }
+
+    /// The list of languages, under the button that opened it.
+    fn language_list(&mut self, ui: &egui::Ui, cx: &mut Cx) {
+        let Some((picker, version)) = self.languages.as_mut() else { return };
+        let block = picker.block;
+        // Not once the note has changed: the block may be another one.
+        let Some(Kind::Code(code)) = self.doc.blocks.get(block).map(|b| &b.kind).filter(|_| *version == self.version) else {
+            self.languages = None;
+            return;
+        };
+        let mut used: Vec<&'static Language> = Vec::new();
+        for b in &self.doc.blocks {
+            if let Some(l) = matches!(&b.kind, Kind::Code(_)).then(|| self.doc.src.get(b.range.clone())).flatten().and_then(|s| syntax::of_block(markdown::fence_info(s.lines().next()?))) {
+                if !used.contains(&l) {
+                    used.push(l);
+                }
+            }
+        }
+        match picker.show(ui, cx.base.with("languages"), cx.settings, &code.lang, &used) {
+            Picked::Nothing => return,
+            Picked::Closed => {}
+            Picked::Language(name) => {
+                let text = rich::set_code_info(&self.doc, block, &syntax::renamed(&code.lang, &name));
+                let sel = if matches!(self.sel.focus, Focus::Field(k) if k.block == block) { self.sel.clone() } else { Sel::caret(FieldKey::body(block), 0) };
+                if let Some(text) = text {
+                    self.apply_sel(cx, text, sel, EditKind::Other);
+                }
+            }
+        }
+        self.languages = None;
+        self.want_focus = true;
     }
 
     /// The link editor, under the link it edits.
@@ -3390,7 +3749,7 @@ pub(super) fn show(
         f.rel = note.rel.as_str().into();
     }
     f.sync(&note.text);
-    let style = Style::from_ui(ui, look.font_size).zoomed(look.zoom).with_lists(look.lists);
+    let style = Style::from_ui(ui, look.font_size, settings).zoomed(look.zoom).with_lists(look.lists);
     let rel = Rc::clone(&f.rel);
     let broken = move |link: &Link, label: &str| links.is_some_and(|l| l.index.broken(link.target(label), &rel));
     let mut pastes = std::mem::take(&mut ed.pastes);
@@ -3579,6 +3938,7 @@ pub(super) fn show(
             other => other,
         };
         if wanted != Scroll::None {
+            f.reveal_in_code(ui.ctx(), &style.code);
             if let Some(rect) = f.spot_rect(f.sel.head(), width) {
                 let rect = rect.translate(origin.to_vec2());
                 ui.scroll_to_rect(rect, (wanted == Scroll::Center).then_some(Align::Center));
@@ -3615,6 +3975,7 @@ pub(super) fn show(
             f.link_bubble(ui, &mut cx);
         }
         f.link_editor(ui, origin, &mut cx);
+        f.language_list(ui, &mut cx);
         caret = f.caret_rect(origin, width);
     });
     f.layouts.end();
@@ -3678,6 +4039,8 @@ mod tests {
         root: PathBuf,
         /// Picture requests the editor passed on (open a file, find one).
         images: Vec<Request>,
+        /// What was copied last.
+        copied: Option<String>,
     }
 
     pub(super) fn press(key: Key, modifiers: Modifiers) -> Event {
@@ -3707,6 +4070,7 @@ mod tests {
                 shapes: Vec::new(),
                 root: std::env::temp_dir().join("magnetite-formatted-tests-no-notes"),
                 images: Vec::new(),
+                copied: None,
             };
             jump_to(&mut h.ed, text.chars().count());
             h.frame(Vec::new());
@@ -3746,6 +4110,10 @@ mod tests {
                 self.created = created;
             }
             self.shapes = output.shapes;
+            self.copied = output.platform_output.commands.into_iter().rev().find_map(|c| match c {
+                egui::OutputCommand::CopyText(text) => Some(text),
+                _ => None,
+            }).or_else(|| self.copied.take());
         }
 
         pub(super) fn frame(&mut self, events: Vec<Event>) {
@@ -4491,6 +4859,245 @@ mod tests {
         }
     }
 
+    /// A note open with the caret after `before`, which is in its first code
+    /// block.
+    fn in_code(note: &str, before: &str) -> H {
+        let mut h = H::new(note);
+        let block = h.f().doc.blocks.iter().position(|b| matches!(b.kind, Kind::Code(_))).expect("a code block");
+        let code = h.f().doc.field_source(FieldKey::body(block)).into_owned();
+        let at = code.find(before).expect("in the code") + before.len();
+        h.ed.rich.set_sel(Sel::caret(FieldKey::body(block), code[..at].chars().count()));
+        h.frame(Vec::new());
+        h
+    }
+
+    fn code_deco(h: &H, block: usize) -> &CodeDeco {
+        let Deco::Code(c) = &h.f().geo[block].deco else { panic!("block {block} is no code block") };
+        c
+    }
+
+    #[test]
+    fn code_is_typed_with_its_indentation_and_left_after_two_blank_lines() {
+        for nl in ["\n", "\r\n"] {
+            let mut h = in_code(&["a", "```python", "x = 1", "```", "b"].join(nl), "x = 1");
+            h.key(Modifiers::NONE, Key::Enter);
+            h.typed("if x:");
+            h.key(Modifiers::NONE, Key::Enter);
+            h.typed("y(");
+            h.key(Modifiers::NONE, Key::Tab);
+            h.typed("z");
+            h.key(Modifiers::NONE, Key::Enter);
+            // Backspace takes a whole level back.
+            h.key(Modifiers::NONE, Key::Backspace);
+            h.typed("done()");
+            assert_eq!(h.note.text, ["a", "```python", "x = 1", "if x:", "    y(    z", "done()", "```", "b"].join(nl));
+            h.key(Modifiers::NONE, Key::Enter);
+            h.key(Modifiers::NONE, Key::Enter);
+            assert_eq!(h.sel().focus, Focus::Field(FieldKey::body(1)));
+            h.key(Modifiers::NONE, Key::Enter);
+            h.typed("after");
+            assert_eq!(h.note.text, ["a", "```python", "x = 1", "if x:", "    y(    z", "done()", "```", "after", "b"].join(nl));
+            // Leaving is one step back, and the blank lines are there again.
+            h.key(Modifiers::COMMAND, Key::Z);
+            h.key(Modifiers::COMMAND, Key::Z);
+            assert!(h.note.text.ends_with(&["done()", "", "", "```", "b"].join(nl)), "{:?}", h.note.text);
+        }
+    }
+
+    #[test]
+    fn quoted_code_is_indented_inside_its_quote_and_has_no_line_numbers() {
+        let mut h = H::new("> ```js\n> a\n> b\n> ```\nend");
+        h.ed.rich.set_sel(Sel::field(FieldKey::body(0), 10..15));
+        h.frame(Vec::new());
+        h.frame(Vec::new());
+        h.key(Modifiers::NONE, Key::Tab);
+        assert_eq!(h.note.text, "> ```js\n>   a\n>   b\n> ```\nend");
+        h.key(Modifiers::SHIFT, Key::Tab);
+        assert_eq!(h.note.text, "> ```js\n> a\n> b\n> ```\nend");
+        // Nothing to indent on a fence.
+        h.ed.rich.set_sel(Sel::caret(FieldKey::body(0), 2));
+        h.frame(Vec::new());
+        h.key(Modifiers::NONE, Key::Tab);
+        assert_eq!(h.note.text, "> ```js\n> a\n> b\n> ```\nend");
+        // It is shown as its source, which has no room for numbers.
+        h.settings.code_blocks.line_numbers = true;
+        h.frame(Vec::new());
+        h.frame(Vec::new());
+        let texts = |h: &H| {
+            fn count(shape: &egui::Shape) -> usize {
+                match shape {
+                    egui::Shape::Text(t) => usize::from(t.galley.text().trim().parse::<u32>().is_ok()),
+                    egui::Shape::Vec(v) => v.iter().map(count).sum(),
+                    _ => 0,
+                }
+            }
+            h.shapes.iter().map(|c| count(&c.shape)).sum::<usize>()
+        };
+        assert_eq!(texts(&h), 0);
+        let mut h = H::new("```js\na\nb\n```\nend");
+        h.settings.code_blocks.line_numbers = true;
+        h.frame(Vec::new());
+        h.frame(Vec::new());
+        assert_eq!(texts(&h), 2);
+    }
+
+    #[test]
+    fn enter_in_quoted_code_stays_in_the_quote() {
+        let mut h = H::new("> ```py\n> if x:\n> ```\nend");
+        assert!(matches!(h.f().doc.blocks[0].kind, Kind::Raw));
+        h.ed.rich.set_sel(Sel::caret(FieldKey::body(0), "> ```py\n> if".len()));
+        h.frame(Vec::new());
+        h.key(Modifiers::NONE, Key::Enter);
+        h.typed("y");
+        assert_eq!(h.note.text, "> ```py\n> if\n> y x:\n> ```\nend");
+        // After its last fence the next line is one of the quote.
+        h.ed.rich.set_sel(Sel::caret(FieldKey::body(0), h.note.text.len() - 4));
+        h.frame(Vec::new());
+        h.key(Modifiers::NONE, Key::Enter);
+        h.typed("z");
+        assert_eq!(h.note.text, "> ```py\n> if\n> y x:\n> ```\n> z\nend");
+    }
+
+    #[test]
+    fn typing_in_long_code_keeps_few_of_its_old_layouts() {
+        let mut h = in_code(&format!("```rust\n{}\n```", "let a = 1;\n".repeat(4000)), "let a");
+        for _ in 0..20 {
+            h.typed("b");
+        }
+        assert!(h.f().layouts.map.len() <= 6, "{}", h.f().layouts.map.len());
+        // Of a short block all of them, up to a point.
+        let mut h = in_code("```rust\nlet a = 1;\n```", "let a");
+        for _ in 0..20 {
+            h.typed("b");
+        }
+        assert!(h.f().layouts.map.len() > 15);
+    }
+
+    #[test]
+    fn tab_indents_the_lines_of_code_selected() {
+        let mut h = in_code("```js\na\nb\nc\n```", "a\nb");
+        h.ed.rich.set_sel(Sel::field(FieldKey::body(0), 0..3));
+        h.frame(Vec::new());
+        h.key(Modifiers::NONE, Key::Tab);
+        assert_eq!(h.note.text, "```js\n  a\n  b\nc\n```");
+        h.key(Modifiers::SHIFT, Key::Tab);
+        assert_eq!(h.note.text, "```js\na\nb\nc\n```");
+        // Settings can say what a level is.
+        h.settings.code_blocks.indent = "tab".into();
+        h.key(Modifiers::NONE, Key::Tab);
+        assert_eq!(h.note.text, "```js\n\ta\n\tb\nc\n```");
+    }
+
+    #[test]
+    fn selected_lines_become_a_code_block_in_the_notes_language() {
+        let mut h = H::new("```py\nx\n```\none\n\n- two\nthree");
+        let lines = h.f().spanned(Spot::new(FieldKey::body(1), 1), Spot::new(FieldKey::body(3), 2));
+        h.ed.rich.set_sel(lines);
+        h.frame(Vec::new());
+        h.ed.pending = Some(Action::Tool(Tool::CodeBlock));
+        h.frame(Vec::new());
+        h.frame(Vec::new());
+        assert_eq!(h.note.text, "```py\nx\n```\n```py\none\n\n- two\n```\nthree");
+        assert_eq!(h.sel(), Sel::field(FieldKey::body(1), 0..10));
+        h.key(Modifiers::COMMAND, Key::Z);
+        assert_eq!(h.note.text, "```py\nx\n```\none\n\n- two\nthree");
+    }
+
+    #[test]
+    fn a_blocks_language_is_picked_from_a_list_and_its_code_copied() {
+        let mut h = in_code("a\n```python x\r\ndef\r\nlet\r\n```\nb", "def");
+        let bar = |h: &H, x: f32| {
+            let c = code_deco(h, 1).frame.all;
+            h.f().origin + vec2(if x < 0.0 { c.right() + x } else { c.left() + x }, h.f().geo[1].top + c.top() + 12.0)
+        };
+        let plain = h.colors_of("def");
+        let at = bar(&h, 30.0);
+        h.click_at(at);
+        assert!(h.f().languages.is_some());
+        // Typing finds a language and doesn't reach the code.
+        h.typed("rust");
+        h.key(Modifiers::NONE, Key::Enter);
+        assert!(h.f().languages.is_none());
+        assert_eq!(h.note.text, "a\n```rust x\r\ndef\r\nlet\r\n```\nb");
+        assert_ne!(h.colors_of("def"), plain, "a keyword of Python, a name in Rust");
+        // The caret is still in the code.
+        h.typed("!");
+        assert_eq!(h.note.text, "a\n```rust x\r\ndef!\r\nlet\r\n```\nb");
+        h.key(Modifiers::COMMAND, Key::Z);
+        h.key(Modifiers::COMMAND, Key::Z);
+        assert_eq!(h.note.text, "a\n```python x\r\ndef\r\nlet\r\n```\nb");
+        // Escape and the button itself close the list.
+        for close in [true, false] {
+            h.click_at(at);
+            assert!(h.f().languages.is_some());
+            if close { h.key(Modifiers::NONE, Key::Escape) } else { h.click_at(at) }
+            assert!(h.f().languages.is_none(), "{close}");
+        }
+        let caret = h.sel();
+        let copy = bar(&h, -14.0);
+        h.click_at(copy);
+        assert_eq!(h.sel(), caret);
+        assert_eq!(h.copied.as_deref(), Some("def\nlet"));
+        assert_eq!(h.note.text, "a\n```python x\r\ndef\r\nlet\r\n```\nb");
+    }
+
+    #[test]
+    fn code_in_a_list_is_copied_without_the_items_indentation() {
+        let mut h = in_code("- a\n  ```js\n  if (b) {\n    c\n  }\n  ```\n- d", "c");
+        // Enter and Tab keep to it.
+        h.key(Modifiers::NONE, Key::Enter);
+        h.key(Modifiers::NONE, Key::Tab);
+        h.typed("d");
+        assert_eq!(h.note.text, "- a\n  ```js\n  if (b) {\n    c\n      d\n  }\n  ```\n- d");
+        let i = h.f().doc.blocks.iter().position(|b| matches!(b.kind, Kind::Code(_))).expect("the code");
+        let c = code_deco(&h, i).frame.all;
+        let copy = h.f().origin + vec2(c.right() - 14.0, h.f().geo[i].top + c.top() + 12.0);
+        h.click_at(copy);
+        assert_eq!(h.copied.as_deref(), Some("if (b) {\n  c\n    d\n}"));
+    }
+
+    #[test]
+    fn long_lines_of_code_scroll_with_the_caret_or_wrap() {
+        let long = "word ".repeat(80);
+        let mut h = in_code(&format!("```\nshort\n{long}\n```\nb"), "short\n");
+        assert!(code_deco(&h, 0).room > 0.0);
+        assert_eq!(h.f().code_x, [0.0]);
+        h.key(Modifiers::NONE, Key::End);
+        let far = h.f().code_x[0];
+        assert!(far > 100.0 && far <= code_deco(&h, 0).room);
+        // The caret is in view, and the block no wider than the page.
+        let view = code_deco(&h, 0).frame.view;
+        let caret = h.f().geo[0].fields[0].galley.pos_from_cursor(CCursor::new(h.sel().range.end)).left();
+        assert!((0.0..=view.width()).contains(&(caret - far)), "{caret} {far} {view:?}");
+        h.key(Modifiers::NONE, Key::Home);
+        assert_eq!(h.f().code_x, [0.0]);
+        // Shorter code can't stay scrolled away.
+        h.key(Modifiers::NONE, Key::End);
+        h.ed.rich.set_sel(Sel::field(FieldKey::body(0), 0..6 + long.len()));
+        h.typed("x");
+        assert_eq!(h.f().code_x, [0.0]);
+        h.key(Modifiers::COMMAND, Key::Z);
+        let height = code_deco(&h, 0).frame.all.height();
+        h.settings.code_blocks.wrap = true;
+        h.frame(Vec::new());
+        assert_eq!(code_deco(&h, 0).room, 0.0);
+        assert!(code_deco(&h, 0).frame.all.height() > height);
+    }
+
+    #[test]
+    fn typing_in_code_lays_it_out_once_for_each_key() {
+        let mut h = in_code("```rust\nfn a() {}\n```", "fn a");
+        h.typed("b");
+        let one = Arc::clone(&h.f().geo[0].fields[0].galley);
+        assert_eq!(one.text(), "fn ab() {}");
+        h.frame(vec![Event::Text("c".into())]);
+        let typed = h.f().galley.as_ref().map(|(_, g, _)| Arc::clone(g)).unwrap();
+        h.frame(Vec::new());
+        // What the live field was drawn with is what the note is drawn with.
+        assert!(Arc::ptr_eq(&typed, &h.f().geo[0].fields[0].galley));
+        assert_eq!(typed.text(), "fn abc() {}");
+    }
+
     /// Whatever adds lines to a Windows note adds them as Windows lines.
     #[test]
     fn lines_added_to_a_windows_note_end_as_its_own_do() {
@@ -4917,7 +5524,7 @@ mod tests {
         let root = h.with_notes("broken", &[("Math/Vectors.md", "")]);
         h.click_end(FieldKey::body(2));
         h.frame(Vec::new());
-        let red = Style::from_ui(&egui::Ui::new(h.ctx.clone(), Id::new("t"), UiBuilder::new()), h.settings.editor_font_size).broken;
+        let red = Style::from_ui(&egui::Ui::new(h.ctx.clone(), Id::new("t"), UiBuilder::new()), h.settings.editor_font_size, &h.settings).broken;
         let colors = h.colors_of("Fine Vectors");
         assert_eq!(colors.iter().filter(|c| **c == red).count(), 1, "only the missing note's link: {colors:?}");
         assert_eq!(h.rules(), 0);

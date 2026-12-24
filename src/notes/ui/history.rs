@@ -373,7 +373,7 @@ fn refresh_preview(ui: &egui::Ui, st: &mut AppState) {
     if view.preview.as_ref().is_some_and(|p| p.key == key) {
         return;
     }
-    let style = Style::from_ui(ui, look.font_size).zoomed(look.zoom).with_lists(look.lists);
+    let style = Style::from_ui(ui, look.font_size, &st.settings).zoomed(look.zoom).with_lists(look.lists);
     let colors = ChangeColors::new(ui);
     let preview = build_preview(st, view, key, style, &colors);
     if let Some(view) = st.notes_ui.history.as_mut() {
@@ -655,7 +655,10 @@ mod tests {
         let ctx = egui::Context::default();
         let mut job = None;
         let _ = ctx.run_ui(Default::default(), |ui| {
-            let style = Style::from_ui(ui, crate::model::Settings::default().editor_font_size);
+            let style = {
+                let settings = crate::model::Settings::default();
+                Style::from_ui(ui, settings.editor_font_size, &settings)
+            };
             let shown = Shown::compare("**Bold** start\nkept", "**Bold** end\nkept");
             let colors = ChangeColors::new(ui);
             job = Some((paint_changes(markdown::highlight(&shown.text, style, &[], None), &shown.byte_marks, &colors), colors.added));

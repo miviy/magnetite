@@ -266,6 +266,24 @@ pub(crate) fn insert_block(
     selection_after(text, start + left.len()..start + left.len() + block.len())
 }
 
+/// The lines of the selection as a code block, or without one an empty block.
+/// Selects the code in it.
+pub(crate) fn code_block(text: &mut String, selection: Range<usize>, info: &str) -> Range<usize> {
+    let mut r = byte_range(text, selection);
+    if !r.is_empty() {
+        r = lines::line_span(text, &r);
+    }
+    let newline = lines::newline_at(text, r.start).unwrap_or("\n");
+    // The line break after them stays outside.
+    let code = text[r.clone()].trim_end_matches('\r').to_owned();
+    r.end = r.start + code.len();
+    let (block, inside) = crate::notes::code::block(&code, info, newline);
+    let chars = selection_after(text, r);
+    let placed = insert_block(text, chars, &block);
+    let start = byte_at(text, placed.start);
+    selection_after(text, start + inside.start..start + inside.end)
+}
+
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum Lines {
     Heading(u8),
@@ -473,37 +491,36 @@ pub(crate) fn enter(
     let end = text[pos..].find('\n').map_or(text.len(), |n| pos + n);
     let line = &text[start..end];
     let b = classify(line);
-    let prefix = if super::inside_code(&text[..start], line) {
-        let n = (pos - start).min(b.indent);
-        line[..n].to_owned()
-    } else {
-        if !continue_lists {
-            return None;
+    // Code has an Enter of its own (`notes::code`).
+    if super::inside_code(&text[..start], line) {
+        return None;
+    }
+    if !continue_lists {
+        return None;
+    }
+    let kind = b.kind.list()?;
+    if pos - start < b.indent + b.prefix {
+        return None;
+    }
+    if line[b.indent + b.prefix..].trim().is_empty() {
+        before_edit(text);
+        if let Some(caret) = lists::step_out(text, selection.start) {
+            return Some(caret);
         }
-        let kind = b.kind.list()?;
-        if pos - start < b.indent + b.prefix {
-            return None;
+        text.replace_range(start..start + b.indent + b.prefix, "");
+        return Some(selection_after(text, start..start));
+    }
+    let mark = &line[b.indent..b.indent + b.prefix];
+    let next = match kind {
+        List::Number => {
+            let nums = mark.trim_end().trim_end_matches(['.', ')']);
+            let k = nums.parse::<usize>().ok()?.checked_add(1)?;
+            format!("{k}{} ", &mark[nums.len()..nums.len() + 1])
         }
-        if line[b.indent + b.prefix..].trim().is_empty() {
-            before_edit(text);
-            if let Some(caret) = lists::step_out(text, selection.start) {
-                return Some(caret);
-            }
-            text.replace_range(start..start + b.indent + b.prefix, "");
-            return Some(selection_after(text, start..start));
-        }
-        let mark = &line[b.indent..b.indent + b.prefix];
-        let next = match kind {
-            List::Number => {
-                let nums = mark.trim_end().trim_end_matches(['.', ')']);
-                let k = nums.parse::<usize>().ok()?.checked_add(1)?;
-                format!("{k}{} ", &mark[nums.len()..nums.len() + 1])
-            }
-            List::Task => format!("{} [ ] ", &mark[..1]),
-            _ => mark.to_owned(),
-        };
-        format!("{}{next}", &line[..b.indent])
+        List::Task => format!("{} [ ] ", &mark[..1]),
+        _ => mark.to_owned(),
     };
+    let prefix = format!("{}{next}", &line[..b.indent]);
     let newline = if line.ends_with('\r') || text[..start].ends_with("\r\n") {
         "\r\n"
     } else {

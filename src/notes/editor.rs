@@ -6,6 +6,7 @@
 mod counter;
 mod find;
 mod formatted;
+mod language;
 mod line_endings;
 mod suggest;
 mod toolbar;
@@ -26,6 +27,7 @@ use eframe::egui::{
 
 use super::{
     bullets::ListChoices,
+    code,
     images::{
         cache::ImageCache,
         links,
@@ -45,11 +47,12 @@ use super::{
     },
     paper,
     store::{hash_str, OpenNote, MAX_EDIT_BYTES},
+    syntax,
 };
 use crate::caret;
 use crate::clipboard::{self, Pastes};
 use crate::customize::Tool;
-use crate::model::{ImageDisplay, Settings};
+use crate::model::{CodeBlocks, ImageDisplay, Settings};
 use crate::shortcuts::{Action as Shortcut, Active, Chord, Keymap, Scope};
 pub(super) use counter::update as update_counter;
 use find::FindBar;
@@ -75,6 +78,8 @@ pub struct EditorState {
     links: suggest::LinkPopup,
     layout: Option<LayoutCache>,
     pub(super) counter: counter::Counter,
+    /// The characters of a code file on screen in the last frame.
+    seen: Range<usize>,
     paragraph: Option<ParagraphAtCaret>,
     composing: bool,
     deferred_input: Vec<egui::Event>,
@@ -569,6 +574,11 @@ fn caret_level(note: &OpenNote, ed: &mut EditorState) -> u8 {
     }
 }
 
+/// How far around what is on screen a code file is in colour, in characters:
+/// a few hundred lines. Colours for all of a long file would make every key
+/// and every frame of it slow.
+const LIT_AROUND: usize = 12_000;
+
 struct LayoutCache {
     format: Format,
     style: Style,
@@ -580,6 +590,8 @@ struct LayoutCache {
     active: Option<usize>,
     /// The link index generation broken links were marked for.
     links: Option<u64>,
+    /// The characters of a code file that have their colours.
+    lit: Range<usize>,
     galley: Arc<egui::Galley>,
     /// The note the text belongs to and the images found in it.
     note: String,
@@ -862,9 +874,10 @@ fn layout(
     search: (&str, Option<usize>),
     editing: bool,
     broken: BrokenLinks,
+    seen: &Range<usize>,
     pics: &mut Pictures<'_>,
 ) -> Arc<egui::Galley> {
-    let base = text_layout(cache, ui, text, width, format, style, search, editing, broken, pics);
+    let base = text_layout(cache, ui, text, width, format, style, search, editing, broken, seen, pics);
     let Some(c) = cache.as_mut() else { return base };
     if pics.look.display != ImageDisplay::Inline || c.embeds.is_empty() {
         c.gaps = None;
@@ -882,6 +895,7 @@ fn layout(
 }
 
 /// The highlighted text alone, laid out again only when something changed.
+/// `seen`: the characters on screen, for the colours of code.
 #[allow(clippy::too_many_arguments)]
 fn text_layout(
     cache: &mut Option<LayoutCache>,
@@ -893,6 +907,7 @@ fn text_layout(
     search: (&str, Option<usize>),
     editing: bool,
     broken: BrokenLinks,
+    seen: &Range<usize>,
     pics: &Pictures<'_>,
 ) -> Arc<egui::Galley> {
     let (needle, active) = search;
@@ -910,6 +925,8 @@ fn text_layout(
             && c.note == pics.note
             && c.root == pics.root
             && c.links == links
+            && c.lit.start <= seen.start
+            && seen.end <= c.lit.end
             && c.galley.text() == text
         {
             if !editing {
@@ -922,7 +939,13 @@ fn text_layout(
         }
     }
     let hits = markdown::matches(text, needle);
-    let mut job = format.highlight(text, style, &hits, active, broken);
+    let (mut job, lit) = match format.language() {
+        Some(language) => {
+            let lit = seen.start.saturating_sub(LIT_AROUND)..seen.end.saturating_add(LIT_AROUND);
+            (lines::code(text, language, style, &hits, active, commands::byte_range(text, lit.clone())), lit)
+        }
+        None => (format.highlight(text, style, &hits, active, broken), 0..usize::MAX),
+    };
     job.wrap.max_width = width;
     let galley = ui.fonts_mut(|fonts| fonts.layout_job(job));
     // The images are found again only when the text or the note changed.
@@ -941,6 +964,7 @@ fn text_layout(
         needle: needle.to_owned(),
         active,
         links,
+        lit,
         galley: Arc::clone(&galley),
         note: pics.note.to_owned(),
         root: pics.root.to_path_buf(),
@@ -1042,13 +1066,28 @@ fn pasted(format: Format, source: &str, selection: &Range<usize>, text: &str, pl
     Some((commands::selection_after(source, range), new))
 }
 
-const MD_CODE_BLOCK: &str = "```\ncode\n```";
 const MD_TABLE: &str = "| Column 1 | Column 2 | Column 3 |\n| --- | --- | --- |\n|  |  |  |\n|  |  |  |";
+
+/// The language of the code block the selection starts in, one level of its
+/// indentation, and where its code is.
+fn code_typed_in(text: &str, selection: &Range<usize>, code_blocks: &CodeBlocks) -> Option<(Option<&'static syntax::Language>, &'static str, code::Body)> {
+    let (info, body) = markdown::code_at(text, commands::byte_at(text, selection.start))?;
+    let language = syntax::of_block(info);
+    Some((language, code::unit(code_blocks, language, &text[body.at.clone()], body.quotes), body))
+}
 
 /// Apply a command in the document's own syntax. A tool the format doesn't
 /// have changes nothing.
-fn format_action(format: Format, action: Action, text: &mut String, selection: Range<usize>) -> Range<usize> {
+fn format_action(format: Format, action: Action, text: &mut String, selection: Range<usize>, code_blocks: &CodeBlocks) -> Range<usize> {
     use commands::Lines;
+    if let (Format::Markdown, Action::Tab | Action::Tool(Tool::Indent | Tool::Outdent)) = (format, action) {
+        if let Some((_, unit, body)) = code_typed_in(text, &selection, code_blocks) {
+            return match action {
+                Action::Tab => code::tab(text, selection, unit, &body),
+                _ => code::shift(text, selection, unit, &body, action == Action::Tool(Tool::Outdent)),
+            };
+        }
+    }
     match action {
         Action::Case(case) => lines::change_case(text, selection, case),
         Action::Tab => lines::tab(text, selection, format.indent()),
@@ -1082,7 +1121,11 @@ fn format_action(format: Format, action: Action, text: &mut String, selection: R
                 Tool::Outdent => commands::format_lines(text, selection, Lines::Outdent),
                 Tool::Link => commands::insert_link(text, selection, None),
                 Tool::Table => commands::insert_block(text, selection, MD_TABLE),
-                Tool::CodeBlock => commands::insert_block(text, selection, MD_CODE_BLOCK),
+                Tool::CodeBlock => {
+                    let start = commands::byte_range(text, selection.clone()).start;
+                    let info = code::new_info(code_blocks, text, start);
+                    commands::code_block(text, selection, &info)
+                }
                 Tool::Divider => commands::insert_block(text, selection, "---"),
                 _ => selection,
             },
@@ -1380,7 +1423,7 @@ pub fn show(
     // The text is as an undo or redo in this frame left it.
     let mut stepped = false;
     ed.find.visible_only = false;
-    let style = Style::from_ui(ui, note_look.font_size).zoomed(note_look.zoom).with_lists(note_look.lists);
+    let style = Style::from_ui(ui, note_look.font_size, settings).zoomed(note_look.zoom).with_lists(note_look.lists);
     if !is_reading(ed) {
         // A toolbar command never applies to provisional IME text.
         let mut action = ed.pending.take().filter(|_| !ed.composing);
@@ -1429,7 +1472,12 @@ pub fn show(
                                     f(original);
                                 }
                             };
-                            commands::enter(&mut note.text, selection.clone(), continue_lists, &mut edit)
+                            let code = code_typed_in(&note.text, &selection, &settings.code_blocks).map(|(language, unit, body)| {
+                                let newline = lines::newline_at(&note.text, commands::byte_at(&note.text, selection.start)).unwrap_or("\n");
+                                edit(&note.text);
+                                code::enter(&mut note.text, selection.clone(), newline, unit, language, body.quotes)
+                            });
+                            code.or_else(|| commands::enter(&mut note.text, selection.clone(), continue_lists, &mut edit))
                                 .or_else(|| crlf.then(|| lines::enter(&mut note.text, selection, false, &mut edit)).flatten())
                         }
                         Format::Latex => latex::enter(&mut note.text, selection, continue_lists, before),
@@ -1506,7 +1554,7 @@ pub fn show(
                     }
                     new.unwrap_or(selection)
                 }
-                None => format_action(format, action, &mut note.text, selection),
+                None => format_action(format, action, &mut note.text, selection, &settings.code_blocks),
             };
             output.changed |= before != hash_str(&note.text);
             scroll_to = Some(ed.selection.end);
@@ -1578,9 +1626,13 @@ pub fn show(
         .id_salt(scroll_id)
         .auto_shrink([false, false])
         .animated(hold.is_none() && (!reading || !ed.zoomed.settling.is_some_and(|s| s.1)));
-    if std::mem::take(&mut ed.reset_scroll[usize::from(reading)]) || note.text.is_empty() {
+    let opened = std::mem::take(&mut ed.reset_scroll[usize::from(reading)]);
+    if opened || note.text.is_empty() {
         scroll = scroll.vertical_scroll_offset(0.0);
         hold = None;
+    }
+    if opened && reading {
+        code::scroll_back(ui.ctx());
     }
     let link_gen = links.map(|l| l.index.generation());
     // The text field and the pictures borrow the note while this is used.
@@ -1653,6 +1705,7 @@ pub fn show(
                         (needle, ed.find.open.then_some(ed.find.active)),
                         editing,
                         (link_gen, &broken),
+                        &ed.seen,
                         &mut pics,
                     )
                 };
@@ -1687,6 +1740,13 @@ pub fn show(
                 if let Some((y, (at, part))) = held {
                     let row = r.galley.pos_from_cursor(at);
                     keep_in_place(ui, r.galley_pos.y + row.top() + part * row.height(), y);
+                }
+                if format.language().is_some() {
+                    ed.seen = crate::spell::visible_chars(&r.galley, r.galley_pos, ui.clip_rect());
+                    if ed.layout.as_ref().is_some_and(|c| ed.seen.start < c.lit.start || c.lit.end < ed.seen.end) {
+                        // Scrolled to where the file has no colours yet.
+                        ui.ctx().request_repaint();
+                    }
                 }
                 let response = &r.response.response;
                 ed.focused = response.has_focus();
@@ -1943,7 +2003,8 @@ pub(crate) fn pending_relinks(ed: &EditorState) -> &[(Relink, String)] {
 /// items (and never replaces a selection that spans lines); in other
 /// formats it indents the selected lines or types one level of indentation.
 fn tab_action(ui: &egui::Ui, format: Format, text: &str, selection: &Range<usize>) -> Option<Action> {
-    if format == Format::Markdown {
+    let in_code = format == Format::Markdown && markdown::code_at(text, commands::byte_at(text, selection.start)).is_some();
+    if format == Format::Markdown && !in_code {
         let spans_lines = text[commands::byte_range(text, selection.clone())].contains('\n');
         let line = commands::current_line(text, selection.start);
         let start = text[..commands::byte_at(text, selection.start)].rfind('\n').map_or(0, |i| i + 1);
@@ -1955,7 +2016,7 @@ fn tab_action(ui: &egui::Ui, format: Format, text: &str, selection: &Range<usize
     if consume(ui, Modifiers::SHIFT, Key::Tab) {
         Some(Action::Tool(Tool::Outdent))
     } else if consume(ui, Modifiers::NONE, Key::Tab) {
-        Some(if format == Format::Markdown { Action::Tool(Tool::Indent) } else { Action::Tab })
+        Some(if format == Format::Markdown && !in_code { Action::Tool(Tool::Indent) } else { Action::Tab })
     } else {
         None
     }
@@ -2192,6 +2253,116 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn code_in_markdown_source_is_typed_like_code() {
+        for nl in ["\n", "\r\n"] {
+            let note = |code: &[&str]| format!("- a{nl}{nl}```js{nl}{}{nl}```{nl}end", code.join(nl));
+            let mut h = Harness::new(&note(&["f({"]));
+            let text = h.note.text.clone();
+            let at = text[..text.find("f({").unwrap() + 3].chars().count();
+            jump_to(&mut h.editor, at);
+            h.frame(Vec::new(), Modifiers::NONE);
+            h.key(Modifiers::NONE, Key::Enter);
+            h.frame(vec![Event::Text("x:".into())], Modifiers::NONE);
+            h.key(Modifiers::NONE, Key::Tab);
+            h.frame(vec![Event::Text("1".into())], Modifiers::NONE);
+            h.key(Modifiers::NONE, Key::Enter);
+            assert_eq!(h.note.text, note(&["f({", "  x:  1", "  "]), "{nl:?}");
+            h.key(Modifiers::SHIFT, Key::Tab);
+            assert_eq!(h.note.text, note(&["f({", "  x:  1", ""]), "{nl:?}");
+        }
+        // Lines selected past the block's end: only its code is indented, and
+        // the closing fence still closes it.
+        let mut h = Harness::new("```js\na\nb\n```\nafter");
+        jump_to(&mut h.editor, 6);
+        h.frame(Vec::new(), Modifiers::NONE);
+        for _ in 0..3 {
+            h.key(Modifiers::SHIFT, Key::ArrowDown);
+        }
+        assert_eq!(h.editor.selection, 6..14);
+        h.key(Modifiers::NONE, Key::Tab);
+        assert_eq!(h.note.text, "```js\n  a\n  b\n```\nafter");
+        h.key(Modifiers::SHIFT, Key::Tab);
+        assert_eq!(h.note.text, "```js\na\nb\n```\nafter");
+    }
+
+    #[test]
+    fn a_long_code_file_has_its_colours_where_it_is_on_screen() {
+        let line = "let a = 1; // a line of code\n";
+        let mut h = Harness::document("Code/long.rs", &line.repeat(5000));
+        // How many colour changes there are, and whether the first line on
+        // screen has any.
+        let lit = |h: &Harness| {
+            let c = h.editor.layout.as_ref().expect("laid out");
+            let at = h.editor.seen.start;
+            let section = c.galley.job.sections.iter().find(|s| s.byte_range.contains(&egui::text::ByteIndex(at))).expect("a section");
+            (c.galley.job.sections.len(), section.byte_range.end.0 - section.byte_range.start.0 < line.len())
+        };
+        for to in [0, 70_000, line.len() * 5000, 30_000, 0] {
+            jump_to(&mut h.editor, to);
+            h.rest();
+            let (sections, coloured) = lit(&h);
+            assert!(coloured, "at {to}");
+            assert!(sections < 6000, "{sections} of 30,000 parts at {to}");
+            h.frame(vec![Event::Text("x".into())], Modifiers::NONE);
+            h.frame(Vec::new(), Modifiers::NONE);
+            assert!(lit(&h).1, "typed at {to}");
+        }
+        // A short one is in colour from end to end.
+        let mut h = Harness::document("Code/short.rs", &line.repeat(100));
+        h.rest();
+        assert!(lit(&h).0 >= 500);
+    }
+
+    #[test]
+    fn code_blocks_in_the_reading_view_copy_and_scroll() {
+        let long = "word ".repeat(80);
+        let mut h = Harness::new(&format!("```rust\r\nfn a() {{}}\r\n{long}\r\n```\r\nend\r\n"));
+        let text = |h: &Harness| {
+            fn find(shape: &egui::Shape) -> Option<(egui::Pos2, usize)> {
+                match shape {
+                    egui::Shape::Text(t) if t.galley.text().starts_with("fn a") => Some((t.pos, t.galley.job.sections.len())),
+                    egui::Shape::Vec(v) => v.iter().find_map(find),
+                    _ => None,
+                }
+            }
+            h.shapes.iter().find_map(|c| find(&c.shape)).expect("the code is drawn")
+        };
+        for colour in [true, false] {
+            h.settings.code_blocks.highlight = colour;
+            h.editor.reading = true;
+            h.frame(Vec::new(), Modifiers::NONE);
+            h.frame(Vec::new(), Modifiers::NONE);
+            let (at, sections) = text(&h);
+            assert_eq!(sections > 1, colour);
+            // The wheel scrolls the block sideways while the pointer is on it.
+            let wheel = |by: f32| Event::MouseWheel { unit: egui::MouseWheelUnit::Point, delta: egui::vec2(by, 0.0), phase: egui::TouchPhase::Move, modifiers: Modifiers::NONE };
+            h.frame(vec![Event::PointerMoved(at + egui::vec2(20.0, 10.0))], Modifiers::NONE);
+            h.frame(vec![wheel(-120.0)], Modifiers::NONE);
+            h.rest();
+            assert!((at.x - text(&h).0.x - 120.0).abs() < 1.0, "{at:?} {:?}", text(&h).0);
+            h.frame(vec![wheel(500.0)], Modifiers::NONE);
+            h.rest();
+            assert_eq!(text(&h).0, at);
+            // The next note's blocks start from the left.
+            h.frame(vec![wheel(-120.0)], Modifiers::NONE);
+            h.rest();
+            assert_ne!(text(&h).0, at);
+            h.editor.on_note_opened();
+            h.frame(Vec::new(), Modifiers::NONE);
+            assert_eq!(text(&h).0, at);
+        }
+        let copy = egui::pos2(h.ctx.content_rect().right() - 60.0, text(&h).0.y - 14.0);
+        let press = |pressed| Event::PointerButton { pos: copy, button: egui::PointerButton::Primary, pressed, modifiers: Modifiers::NONE };
+        h.frame(vec![Event::PointerMoved(copy), press(true)], Modifiers::NONE);
+        h.frame(vec![press(false)], Modifiers::NONE);
+        let copied = h.commands.iter().find_map(|c| match c {
+            egui::OutputCommand::CopyText(text) => Some(text.as_str()),
+            _ => None,
+        });
+        assert_eq!(copied, Some(format!("fn a() {{}}\n{long}").as_str()));
     }
 
     #[test]
@@ -2574,8 +2745,8 @@ mod tests {
                     for (start, end) in (0..=n).flat_map(|a| (a..=n).map(move |b| (a, b))) {
                         let mut a = unix.to_owned();
                         let mut b = unix.replace('\n', "\r\n");
-                        let sel_a = format_action(format, *action, &mut a, start..end);
-                        let sel_b = format_action(format, *action, &mut b, to_windows(unix, start)..to_windows(unix, end));
+                        let sel_a = format_action(format, *action, &mut a, start..end, &CodeBlocks::default());
+                        let sel_b = format_action(format, *action, &mut b, to_windows(unix, start)..to_windows(unix, end), &CodeBlocks::default());
                         let want = (a.replace('\n', "\r\n"), to_windows(&a, sel_a.start)..to_windows(&a, sel_a.end));
                         if (b.clone(), sel_b.clone()) != want {
                             wrong.push(format!("{rel} {action:?} {unix:?} {start}..{end}: {b:?} {sel_b:?}, not {want:?}"));
@@ -2784,10 +2955,10 @@ mod tests {
         assert_eq!(h.editor.selection, 11..11);
         h.key(Modifiers::SHIFT, Key::Tab);
         assert_eq!(h.note.text, "- milk\n- fruit\n  - apples");
-        // In a code block Tab types a tab, as elsewhere in text.
+        // In a code block Tab types up to the code's next level.
         let mut h = Harness::new("- a\n```\n- b");
         h.key(Modifiers::NONE, Key::Tab);
-        assert_eq!(h.note.text, "- a\n```\n- b\t");
+        assert_eq!(h.note.text, "- a\n```\n- b    ");
     }
 
     #[test]

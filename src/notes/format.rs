@@ -12,7 +12,7 @@ use std::ops::Range;
 use eframe::egui::text::LayoutJob;
 
 use super::markdown::{self, Style};
-use super::{latex, lines};
+use super::{latex, lines, syntax};
 use crate::customize::{LayoutItem, Tool, ToolSet};
 
 /// A family of formats, with its own toolbar.
@@ -342,6 +342,14 @@ impl Format {
         }
     }
 
+    /// What a code file's colours come from. Some data has none.
+    pub(crate) fn language(self) -> Option<&'static syntax::Language> {
+        match self {
+            Format::Code(lang) => syntax::find(lang.spec().exts[0]),
+            _ => None,
+        }
+    }
+
     /// The source styled for editing, with find matches marked. In
     /// Markdown, links for which `broken` is true show as leading nowhere.
     pub(crate) fn highlight(
@@ -355,7 +363,10 @@ impl Format {
         match self {
             Format::Markdown => markdown::highlight_with(text, style, found, active, broken),
             Format::Latex => latex::highlight(text, style, found, active),
-            Format::Text | Format::Code(_) => lines::literal(text, style, self.monospace(), found, active),
+            Format::Text | Format::Code(_) => match self.language() {
+                Some(language) => lines::code(text, language, style, found, active, 0..text.len()),
+                None => lines::literal(text, style, self.monospace(), found, active),
+            },
         }
     }
 
@@ -403,6 +414,16 @@ pub fn ext_of(path: &str) -> Option<&str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn code_files_have_the_colours_of_their_language() {
+        for f in Format::all() {
+            assert_eq!(f.language().is_some(), matches!(f, Format::Code(_)) && f.name() != "CSV", "{}", f.name());
+        }
+        for (file, id) in [("a.py", "python"), ("a.h", "c"), ("a.JS", "javascript"), ("a.zsh", "bash"), ("a.yml", "yaml")] {
+            assert_eq!(Format::of(file).and_then(Format::language).map(|l| l.id), Some(id), "{file}");
+        }
+    }
 
     #[test]
     fn extensions_decide_the_format_in_any_letter_case() {

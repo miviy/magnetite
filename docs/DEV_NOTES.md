@@ -129,9 +129,10 @@ Keep new UI consistent with these shared pieces instead of styling each view by 
 * **Choices and filters.** `widgets::segmented` for mutually exclusive modes in the window (the
   section switcher, task views, calendar Day/Week/Month); Settings uses menus instead.
   `widgets::search_field` for filter fields.
-* **Themes** (`theme.rs`, catalog in `theme/palettes.rs`). A theme is eleven colours
-  (`theme::Colors`: background, sidebar, cards, fields, lines, text, secondary text, accent,
-  success, warning, danger); `theme::visuals` mixes everything else from them, so never hard-code
+* **Themes** (`theme.rs`, catalog in `theme/palettes.rs`). A theme is seventeen
+  colours (`theme::Colors`: background, sidebar, cards, fields, lines, text, secondary text, accent,
+  success, warning, danger, and six for code: keywords, strings, numbers, functions, types,
+  comments); `theme::visuals` mixes everything else from them, so never hard-code
   a colour: read `theme::current(ui)` (or `theme::colors(dark)` without a `Ui`), `theme::palette`,
   or the egui visuals (`hyperlink_color` is the accent). Text on an accent or danger fill uses
   `widgets::contrast_text` (black or white, by APCA lightness contrast), and a theme colour drawn
@@ -293,6 +294,8 @@ by hand: use `Format::of`, `format::stem` (name without extension), `format::lab
   source into Markdown and hands it to the Markdown reader, so it shares its look, links
   and Notebook paper; `Reading::position` maps a source caret to the page for scrolling. Every highlighter keeps all source characters and marks
   find matches through `markdown::Paint`.
+* **Code files** are drawn by `lines::code` in the colours of `Format::language` (see "Code
+  blocks" below); a data format without a language, such as CSV, stays plain.
 * **History** of a non-Markdown document lives in `.history/.<ext>/<name>` with versions
   named `<stamp>.<ext>`, so it can't collide with a Markdown note's `.history/<name>`.
 * Files over `MAX_EDIT_BYTES` and files that aren't text are refused by `NoteStore::open`
@@ -329,6 +332,8 @@ did before margins could be chosen.
 Print (button in the note bar, "…" menu, ⌘P/Ctrl+P while a note is open, palette) turns the open
 document into one HTML page: Markdown through `markdown::html` (the reading view's block and inline
 rules, every character escaped), LaTeX through its reading view, plain text and code as written.
+Code is in colour (`html::code`) unless Settings > Notes > Colour code is off, in fixed colours that
+read on the page's light grey, not the theme's.
 Pictures go in as data URLs, sized to fit the page; files over 16 MB, web images and kinds a page
 can't show print as their alt text. Every way in sets `notes_ui.request_print` to the open note's
 path; `ui::leave` prints after the editor has taken what was typed before, and only if that note is
@@ -1073,6 +1078,8 @@ numbers in place.
   may be any number of columns in, since a list item can be, and ends with one at most three
   columns further in. Give it every line from the start of the note: a fence beside an item's marker
   (`` - ``` ``) starts no block, and neither does the one that ends it.
+  The indentation such code shares with its fence isn't part of it: `markdown::code_line` takes it
+  off in the reading view, in print and for Copy, while formatted editing shows the lines as saved.
 * **Bullets** (`notes/bullets.rs`): the look of lists is `ListLook`, part of `NoteLook` (the
   note's own choice, else Settings > Notes > Lists) and of the `Style` the views draw with, so a
   change lays text out again. It is never written to the file. Bullets are painted, since fonts
@@ -1195,6 +1202,43 @@ the style 10 seconds after the last key or click and leaves the cursor on, for o
 egui's alike. With **Blinking** off nothing here asks for a repaint. egui wakes a frame *before* the
 time given to `request_repaint_after`, so a timer that must find its moment passed adds
 `predicted_dt`; without that each change took three frames.
+
+## Code blocks (`notes/code.rs`, `notes/syntax.rs`)
+
+A code block is ordinary Markdown: its language is the first word of the fence's info string, so
+other apps see it too. Whatever else stands there (`rust,ignore`, `{.python .numberLines}`) stays
+when the language changes (`syntax::renamed`). Nothing about a block is saved anywhere else.
+
+* `syntax.rs` finds the coloured parts of code: `spans(language, code)` returns byte ranges with a
+  `Tok`, in order, on character boundaries. It reads tokens, it doesn't parse: one pass from the
+  start, never failing, whatever the code (`any_text_is_read_without_harm` feeds it every language's
+  worst). The languages are data in `syntax/languages.rs`, in the picker's order; a new one is an
+  entry there (its id must be a name other apps know) and a line in the tests. It is our own because
+  the usual highlighters bring megabytes of grammars and a regex engine, and cost a frame or more.
+* `code::Look` is how code looks, made from the theme and `settings.code_blocks` and carried by
+  `markdown::Style`. It lays code out (`job`), measures and draws the block (`frame`, `paint_frame`,
+  `paint_numbers`, `paint_bar`, `scroll_bar`) and, for the reading view, does all of it (`show`).
+  Formatted editing draws the same parts around its live field. Its colours are moved towards the
+  text colour until they read on the block's fill, whatever the theme or Advanced colours say.
+* Long lines scroll sideways unless "Wrap long lines" is on: the code is laid out as wide as it is
+  and drawn through `Frame::view`. `Formatted::code_x` keeps each block's offset (by its place among
+  the note's code blocks); the caret pulls the view along (`follow_caret`). The wheel scrolls a block
+  only sideways, so scrolling the note never gets stuck on one.
+* Enter, Tab, Shift+Tab and Backspace in code are `code::{enter, tab, shift, backspace}`, the same
+  in formatted and source editing (where Backspace stays the text field's own). `code::Body` says
+  which lines of the text are code and how many `>` start them, so a fence never moves and a quote
+  stays whole. One level of indentation is `code::unit`: the setting, else what the code already
+  uses, else its language's. Enter on a second blank line at the end of a block leaves it
+  (`code::leaves`), as Shift+Enter does anywhere in it.
+* The language button opens `editor/language.rs`, a searchable list with the note's own languages
+  first. A language it doesn't know can still be typed and is written as it is; the block is then
+  shown without colours.
+* Speed: a block is laid out again only when its code, language, look or width changes, and typing
+  hands the live field's layout to the cache (`Layouts::put`), so long code is read once per key.
+  The reading view keeps its blocks' layouts while they are on the page (`code::Blocks`). Colours
+  cost layout time and a little every frame, so a block over `LONG_BLOCK` (128 KB) has none, and a
+  code file has them only around what is on screen (`LIT_AROUND` in `editor.rs`). A layout takes
+  about a hundred times its text in memory: `Layouts` keeps old ones by size, not by count.
 
 ## Images in notes
 

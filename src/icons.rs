@@ -82,6 +82,8 @@ pub enum Icon {
     ArrowDown,
     /// A picture in a note.
     Image,
+    /// Copy to the clipboard: one sheet over another.
+    Copy,
     /// Sort lines: rules getting shorter beside a downward arrow.
     Sort,
     Filter,
@@ -490,6 +492,23 @@ fn shapes(painter: &Painter, center: Pos2, icon: Icon, color: Color32) -> Vec<Sh
         }
         Icon::Check => {
             out.push(Shape::line(vec![pos2(r.left() + 1.5, c.y + 0.3), pos2(c.x - 1.2, r.bottom() - 2.8), pos2(r.right() - 1.0, r.top() + 3.0)], stroke));
+        }
+        Icon::Copy => {
+            let sheet = |min: Pos2| Rect::from_min_size(min, vec2(7.6, 8.8));
+            out.push(Shape::rect_stroke(sheet(pos2(r.right() - 9.0, r.bottom() - 9.8)), 1.6, fine, StrokeKind::Middle));
+            // The one behind shows only where the front one doesn't cover it.
+            let back = sheet(pos2(r.left() + 1.4, r.top() + 1.0));
+            out.push(Shape::line(
+                vec![
+                    pos2(back.left() + 1.8, back.bottom()),
+                    pos2(back.left(), back.bottom() - 1.4),
+                    pos2(back.left(), back.top() + 1.4),
+                    pos2(back.left() + 1.4, back.top()),
+                    pos2(back.right() - 1.4, back.top()),
+                    pos2(back.right(), back.top() + 1.4),
+                ],
+                fine,
+            ));
         }
         Icon::Hash => {
             for x in [c.x - 1.8, c.x + 2.6] {
