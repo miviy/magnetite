@@ -4188,7 +4188,42 @@ mod entry_tests {
         w.frame(vec![Event::Ime(egui::ImeEvent::Preedit { text: String::new(), active_range_chars: None })]);
         w.frame(vec![]);
 
-        // Version history waits for the print the same way.
+        // Lines selected when a composition began are only taken out for
+        // good once it is finished: another note opens before that here.
+        w.frame(vec![Event::Text("Second".into())]);
+        w.key(Key::Enter, Modifiers::NONE);
+        w.frame(vec![Event::Text("line".into())]);
+        w.key(Key::S, Modifiers::COMMAND);
+        let (second, text) = w.app.st.open_note.as_ref().map(|n| (n.rel.clone(), n.text.clone())).unwrap();
+        assert_eq!(text, "Second\nline");
+        w.key(Key::A, Modifiers::COMMAND);
+        w.key(Key::A, Modifiers::COMMAND);
+        w.frame(vec![Event::Ime(egui::ImeEvent::Preedit { text: "に".into(), active_range_chars: None })]);
+        assert_eq!(w.app.st.open_note.as_ref().unwrap().text, "");
+        let first = w.app.st.notes.notes().map(|e| e.rel.clone()).find(|rel| *rel != second).unwrap();
+        w.app.st.notes_ui.request_note = Some(first.clone());
+        for _ in 0..40 {
+            w.frame(vec![]);
+        }
+        assert_eq!(w.app.st.open_note.as_ref().unwrap().rel, first);
+        assert!(w.app.st.open_note(&second));
+        w.frame(vec![]);
+        assert_eq!(w.app.st.open_note.as_ref().unwrap().text, text);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn version_history_waits_for_a_print() {
+        let root = std::env::temp_dir().join(format!("magnetite-print-history-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let mut w = Window::open(&root);
+        w.frame(vec![]);
+        for title in ["First", ""] {
+            w.key(Key::N, Modifiers::COMMAND | Modifiers::SHIFT);
+            w.frame(vec![Event::Text(title.into())]);
+            w.frame(vec![]);
+        }
+        crate::notes::print::PRINTED.take();
         w.frame(vec![Event::Text("Second".into())]);
         w.frame(vec![]);
         let history = press(Key::H, Modifiers::COMMAND | Modifiers::ALT | Modifiers::SHIFT);

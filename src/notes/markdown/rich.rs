@@ -13,12 +13,15 @@
 use super::{
     classify, fence_depth, fenced_line, inline,
     reading::{decode_pipes, escaped_at, separator_row, table_cells},
-    Block, Face, Ink, List, Span, Style,
+    Block, Face, Ink, List, Style,
 };
 use crate::notes::images::links::{apply, Edit};
 use crate::notes::lines;
 use eframe::egui::TextFormat;
 use std::{borrow::Cow, ops::Range, rc::Rc};
+
+mod span;
+pub(crate) use span::{copy_span, delete_span, on_fields, paste_items, Span, Spot};
 
 pub(crate) const BOLD: u8 = 1;
 pub(crate) const ITALIC: u8 = 1 << 1;
@@ -399,7 +402,7 @@ impl Style {
         } else {
             Ink::Body
         };
-        self.format(kind, Span { text: "", ink, face })
+        self.format(kind, super::Span { text: "", ink, face })
     }
 }
 
@@ -2566,11 +2569,6 @@ pub(crate) fn insert_line(doc: &Doc, block: usize, below: bool, text: &str) -> C
         let new = format!("{}{}{nl}{}", &doc.src[..start], escape_line_start(&escape_text(text)), &doc.src[start..]);
         Change { text: new, caret: Caret::Field(FieldKey::body(block), text.chars().count()) }
     }
-}
-
-/// A whole line of plain text, escaped so it reads back as typed.
-pub(crate) fn plain_line(text: &str) -> String {
-    escape_line_start(&escape_text(text)).into_owned()
 }
 
 /// The matches of `query` (as [`super::matches`] finds them) in the text

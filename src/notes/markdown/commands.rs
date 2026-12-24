@@ -3,7 +3,11 @@
 use std::ops::Range;
 use unicode_segmentation::UnicodeSegmentation;
 
-use super::{classify, Block, List, Structure};
+use super::{
+    classify,
+    rich::{Doc, Kind},
+    Block, List, Structure,
+};
 use crate::notes::lines;
 
 pub(crate) fn byte_at(text: &str, at: usize) -> usize {
@@ -270,8 +274,34 @@ pub(crate) enum Lines {
     Outdent,
 }
 
+/// Which lines of `range` (from a line's start) a line command leaves as
+/// they are: blank ones unless they are all the text selected, and those of
+/// code, tables, dividers and pictures unless there is no text at all.
+fn left_alone(text: &str, range: &Range<usize>) -> Vec<bool> {
+    let selected = &text[range.clone()];
+    if !selected.contains('\n') {
+        return vec![false];
+    }
+    let doc = Doc::parse(text);
+    let mut at = range.start;
+    let (mut words, mut blanks) = (false, false);
+    let kinds: Vec<(bool, bool)> = selected
+        .split('\n')
+        .map(|line| {
+            let kind = doc.blocks.get(doc.block_at(at)).map(|b| &b.kind);
+            at += line.len() + 1;
+            let (text, blank) = (matches!(kind, Some(Kind::Text(_))), line.trim().is_empty());
+            words |= text && !blank;
+            blanks |= text && blank;
+            (text, blank)
+        })
+        .collect();
+    kinds.into_iter().map(|(text, blank)| if words { !text || blank } else { blanks && !text }).collect()
+}
+
 /// Map both selection ends across prefix edits. A caret stays on the same
 /// character of the line's contents when a toolbar action changes its marker.
+/// In a selection of several lines, those that aren't text stay as they are.
 pub(crate) fn format_lines(text: &mut String, selection: Range<usize>, op: Lines) -> Range<usize> {
     let r = byte_range(text, selection);
     let start = text[..r.start].rfind('\n').map_or(0, |n| n + 1);
@@ -281,7 +311,9 @@ pub(crate) fn format_lines(text: &mut String, selection: Range<usize>, op: Lines
         text[r.end..].find('\n').map_or(text.len(), |n| r.end + n)
     };
     let selected = &text[start..end];
-    let remove = matches!(op, Lines::List(kind) if selected.split('\n').all(|l| classify(l).kind.list() == Some(kind)));
+    let skip = left_alone(text, &(start..end));
+    let remove = matches!(op, Lines::List(kind) if selected.split('\n').zip(&skip).all(|(l, &skip)| skip || classify(l).kind.list() == Some(kind)));
+    let mut number = 0;
     let mut out = String::new();
     let mut edits = Vec::new();
     let mut at = start;
@@ -289,6 +321,12 @@ pub(crate) fn format_lines(text: &mut String, selection: Range<usize>, op: Lines
         if i != 0 {
             out.push('\n');
         }
+        if skip[i] {
+            out.push_str(line);
+            at += line.len() + 1;
+            continue;
+        }
+        number += 1;
         let Structure {
             indent,
             prefix,
@@ -315,7 +353,7 @@ pub(crate) fn format_lines(text: &mut String, selection: Range<usize>, op: Lines
                 at += line.len() + 1;
                 continue;
             }
-            Lines::List(k) => (prefix, k.prefix(i + 1)),
+            Lines::List(k) => (prefix, k.prefix(number)),
             Lines::Indent if kind.list().is_some() => (0, "  ".to_owned()),
             Lines::Outdent if kind.list().is_some() => (
                 line.bytes().take(2).take_while(|b| *b == b' ').count(),
@@ -494,6 +532,30 @@ mod tests {
         let all = 0..s.chars().count();
         format_lines(&mut s, all, Lines::List(List::Task));
         assert_eq!(s, "- [x] done\n- [ ] plain");
+    }
+
+    #[test]
+    fn line_commands_leave_blank_lines_code_and_tables_alone() {
+        let text = "one\n\ntwo\n```\nlet a;\n```\n| a |\n| --- |\n---\nthree";
+        let mut s = text.to_owned();
+        let all = 0..s.chars().count();
+        let all = format_lines(&mut s, all, Lines::List(List::Number));
+        assert_eq!(s, "1. one\n\n2. two\n```\nlet a;\n```\n| a |\n| --- |\n---\n3. three");
+        // Blank lines between them don't keep the list from being taken off.
+        let all = format_lines(&mut s, 0..all.end, Lines::List(List::Number));
+        assert_eq!(s, text);
+        format_lines(&mut s, all, Lines::Heading(2));
+        assert_eq!(s, "## one\n\n## two\n```\nlet a;\n```\n| a |\n| --- |\n---\n## three");
+        // Blank lines are changed where there is no other text, but not a
+        // table beside them.
+        let mut s = "| a |\n| --- |\n\n\n---".to_owned();
+        let all = 0..s.chars().count();
+        format_lines(&mut s, all, Lines::List(List::Bullet));
+        assert_eq!(s, "| a |\n| --- |\n- \n- \n---");
+        // An empty line chosen by itself does become an item.
+        let mut s = "one\n\ntwo".to_owned();
+        format_lines(&mut s, 4..4, Lines::List(List::Task));
+        assert_eq!(s, "one\n- [ ] \ntwo");
     }
 
     #[test]

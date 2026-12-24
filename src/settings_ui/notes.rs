@@ -35,6 +35,9 @@ pub(super) fn page(ui: &mut Ui, s: &mut Settings, d: &Settings) {
         switch_row(ui, "Notebook paper", Some(help), &mut s.editor_notebook_paper, d.editor_notebook_paper);
         let help = "Enter after a bullet, number or checkbox starts the next one. Enter on an empty one ends the list.";
         switch_row(ui, "Continue lists on Enter", Some(help), &mut s.editor_continue_lists, d.editor_continue_lists);
+        let help = "Select all takes the line, table cell or block of code you're in first, and the whole note the second time. \
+                    Off, it takes the whole note right away. For formatted editing.";
+        switch_row(ui, "Select the line first", Some(help), &mut s.editor_select_line_first, d.editor_select_line_first);
     });
     group(ui, "Note page", |ui| {
         switch_row(ui, "Formatting toolbar", Some("Undo, Redo and the formatting tools above the note."), &mut s.editor_show_toolbar, d.editor_show_toolbar);

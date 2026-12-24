@@ -1319,6 +1319,10 @@ pub struct Settings {
     /// in the add-task box, and after it is added anywhere.
     pub new_task_details: bool,
 
+    /// Select all takes the caret's line (or table cell) first, and the
+    /// whole note when it's already selected.
+    pub editor_select_line_first: bool,
+
     /// The text cursor.
     pub caret: crate::caret::CaretSettings,
 
@@ -1598,6 +1602,7 @@ impl Default for Settings {
             day_reminder_days: Some(0),
             day_reminder_hour: 9,
             new_task_details: true,
+            editor_select_line_first: false,
             caret: Default::default(),
             note_counts: Default::default(),
             count_selection: true,

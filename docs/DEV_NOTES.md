@@ -988,6 +988,27 @@ numbers in place.
   the editor's own history of text splices (500 steps / 8 MB); switching modes or a change from
   outside starts it over, except changes it records (`changed_outside`: picture drops and menus,
   a box ticked in reading view).
+* A selection inside one field is its `TextEdit`'s own. One over several fields is
+  `Focus::Span(rich::Span)`: two `Spot`s (a field and a visible position in it), where selecting
+  started and where it is now. No field is live then, so nothing draws a caret, and an invisible
+  widget holds the keyboard focus. Inside one table it is the rectangle of cells between its ends;
+  a table reached from outside, a divider or a line of pictures is taken whole.
+  `Span::whole` (Select all) sets `all`, which takes the markers too: a note of one heading or
+  one table is then all gone, not only its text or cells. Formatting such a note works on what is
+  `inside` the markers.
+  `editor/formatted/selection.rs` moves and draws it (`select_spots` picks the right kind of
+  selection for any two spots, `drag_select` follows a held mouse button, `extend` is Shift with
+  the arrow keys), and `markdown/rich/span.rs` does its edits on the Markdown: `delete_span`,
+  `copy_span`, `paste_items`, and `on_fields`, which makes one change to many fields at the cost
+  of the lines it touches. `Formatted::edit_selected` applies such a change to whatever is
+  selected and keeps the selection. Line commands go through `commands::format_lines` once for
+  all the lines, which leaves code and tables alone, and blank lines unless there is no other text.
+* Several edits make one undo step inside `Formatted::one_step`. Typing over a `Span` deletes it
+  first and lets the `TextEdit` type into the line left (`type_over`), which joins the same step.
+  An input method does so at its first unfinished text; `replacing` remembers that, and the lines
+  come back if the composition is given up, the mode switched or the note left (`give_back`).
+* A change to several lines tells the picture marks what happened in each (`Formatted::lead`), so
+  a picture still being copied goes in at its own line.
 * The Undo and Redo buttons (`toolbar::history`) stay at the left of the note bar, outside the
   customizable tools, and take the same steps as the keys. In source editing the history is the
   `TextEdit`'s own: `step_history` passes over its points where only the caret moved, and
