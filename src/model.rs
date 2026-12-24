@@ -1155,6 +1155,8 @@ pub struct Settings {
     /// Use the system's standard title bar instead of the integrated one.
     /// Read when the window is created, so a change applies on the next launch.
     pub standard_title_bar: bool,
+    /// The app icon's colourway (`app_icon::CHOICES`); unknown ids show the default.
+    pub app_icon: String,
     /// The Tasks, Calendar and Notes sections. At least one stays on;
     /// turning one off hides it but keeps its data.
     pub tasks_section: bool,
@@ -1490,6 +1492,7 @@ impl Default for Settings {
             accent: [94, 129, 244],
             sidebar_width: 230.0,
             standard_title_bar: false,
+            app_icon: crate::app_icon::DEFAULT.to_owned(),
             tasks_section: true,
             notes_section: true,
             calendar_section: true,

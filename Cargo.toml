@@ -25,11 +25,11 @@ libc = "0.2"
 [target.'cfg(target_os = "macos")'.dependencies]
 objc2 = "0.6"
 # Printing uses AppKit's print panel and text view; spell checking uses its
-# spell checker. objc2-foundation is already built as part of objc2-app-kit;
-# it is named here for its types.
+# spell checker; a newly chosen app icon goes to the Dock. objc2-foundation is
+# already built as part of objc2-app-kit; it is named here for its types.
 objc2-app-kit = { version = "0.3", default-features = false, features = [
     "std", "NSApplication", "NSMenu", "NSMenuItem", "NSResponder",
-    "NSAppearance", "NSAttributedString", "NSLayoutManager", "NSParagraphStyle", "NSPrintInfo", "NSPrintOperation",
+    "NSAppearance", "NSAttributedString", "NSImage", "NSLayoutManager", "NSParagraphStyle", "NSPrintInfo", "NSPrintOperation",
     "NSPrintPanel", "NSSpellChecker", "NSStringDrawing", "NSText", "NSTextContainer", "NSTextList", "NSTextStorage", "NSTextTable",
     "NSTextView", "NSView", "NSWindow",
 ] }

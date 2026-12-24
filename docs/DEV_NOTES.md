@@ -750,6 +750,23 @@ frame, which starts what was asked and takes in results. Nothing touches the net
   are ad-hoc signed, not notarized; files written by the updater carry no quarantine, so
   Gatekeeper only asks on the first, browser-downloaded copy.
 
+## App icon (`app_icon.rs`)
+
+- The icon is a horseshoe M whose two tips are the magnet's poles. Five colourways ship in the
+  binary as 256 px PNGs in `assets/icons/` (rounded corners already in the alpha, about 45 KB
+  each); `settings.app_icon` holds the chosen id and an unknown id shows `app_icon::DEFAULT`.
+- `shell::run` reads the choice before the window opens (`storage::peek_app_icon`) so eframe
+  sets it everywhere at launch. A change while open goes through `app_icon::apply`: the window
+  icon on every platform, plus `NSApplication.setApplicationIconImage` for the Dock on macOS.
+  The Windows taskbar keeps the launch icon until Magnetite reopens (winit only replaces the
+  small icon); Wayland desktops usually show the launcher's icon.
+- On macOS the icon is shrunk onto Apple's grid (the tile fills 824 of 1024) so it matches the
+  Dock. The title bar's mark and the Settings previews draw the same PNGs (`app_icon::paint`).
+- `packaging/icons/Magnetite.icns` is the Ink colourway for the bundle's Finder and Launchpad
+  icon; `scripts/release_privacy.py` lists it among the bundle's files.
+- To add a colourway: a 256 px PNG with the same corner radius (22.5% of the side) and no
+  metadata, a `Choice` in `CHOICES`, and nothing else.
+
 ## egui 0.35 API facts (differs from older egui!)
 
 Sources: `~/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/egui-0.35.0/src/` (also

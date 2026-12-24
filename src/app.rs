@@ -135,6 +135,8 @@ pub struct MagnetiteApp {
     /// Theme, accent, zoom (percent), reduce motion and the 24-hour clock
     /// as last applied to the style.
     applied_theme: Option<(ThemeChoice, [u8; 3], u32, bool, bool)>,
+    /// The app icon the window shows (launch set the saved one).
+    shown_icon: String,
     /// The themes, changed colours, corners and density as last applied.
     applied_look: Option<Look>,
     applied_tooltips: Option<(bool, u16)>,
@@ -174,6 +176,7 @@ impl MagnetiteApp {
         let mut app = Self {
             st,
             applied_theme: None,
+            shown_icon: String::new(),
             applied_look: None,
             applied_tooltips: None,
             applied_fonts: None,
@@ -1292,11 +1295,9 @@ impl MagnetiteApp {
                 st.focus_mode = !st.focus_mode;
             }
             if !compact {
-                let c = theme::current(ui);
                 ui.add_space(4.0);
                 let (mark, _) = ui.allocate_exact_size(egui::Vec2::splat(21.0), egui::Sense::hover());
-                ui.painter().rect_filled(mark, theme::radius().min(5.0), c.accent);
-                icons::paint(ui.painter(), mark.center(), Icon::Check, widgets::contrast_text(c.accent));
+                crate::app_icon::paint(ui, mark, &st.settings.app_icon);
                 ui.label(RichText::new("Magnetite").font(theme::bold(14.0)));
             }
             let search_w = if compact { 88.0 } else { (available * 0.4).clamp(320.0, 460.0) };
@@ -1883,6 +1884,11 @@ impl eframe::App for MagnetiteApp {
             self.applied_theme = self.applied_theme.map(|(t, a, _, m, c)| (t, a, (z * 100.0).round() as u32, m, c));
         }
         self.sync_style(&ctx);
+        let icon = crate::app_icon::find(&self.st.settings.app_icon).id;
+        if self.shown_icon != icon {
+            crate::app_icon::apply(&ctx, icon);
+            icon.clone_into(&mut self.shown_icon);
+        }
         self.st.sync_keymap();
         // A note can be left unchecked (or be the only one checked).
         let note = self.st.section == Section::Notes && self.st.open_note.is_some();

@@ -1176,6 +1176,20 @@ pub fn peek_standard_title_bar(root: &Path) -> bool {
         .is_some_and(|t| t.standard_title_bar)
 }
 
+/// The app icon chosen in the folder's settings, read before the window
+/// opens so every platform shows it from the start.
+pub fn peek_app_icon(root: &Path) -> String {
+    #[derive(serde::Deserialize, Default)]
+    #[serde(default)]
+    struct Icon {
+        app_icon: String,
+    }
+    fs::read(root.join(SETTINGS_DIR).join(SETTINGS_FILE))
+        .ok()
+        .and_then(|bytes| serde_json::from_slice::<Icon>(&bytes).ok())
+        .map_or_else(|| crate::app_icon::DEFAULT.to_owned(), |i| crate::app_icon::find(&i.app_icon).id.to_owned())
+}
+
 /// The settings saved in `file`, read only: a file that is missing or
 /// can't be read gives `None` and stays exactly as it is (the window's full
 /// load reports and preserves it).

@@ -28,7 +28,8 @@ CONTENTS = "Magnetite.app/Contents"
 PROGRAM = CONTENTS + "/MacOS/magnetite"
 PLIST = CONTENTS + "/Info.plist"
 SIGNATURE = CONTENTS + "/_CodeSignature/CodeResources"
-FILES = {PROGRAM, PLIST, SIGNATURE}
+ICON = CONTENTS + "/Resources/Magnetite.icns"
+FILES = {PROGRAM, PLIST, SIGNATURE, ICON}
 DIRECTORIES = {
     "Magnetite.app", CONTENTS, CONTENTS + "/MacOS",
     CONTENTS + "/Resources", CONTENTS + "/_CodeSignature",

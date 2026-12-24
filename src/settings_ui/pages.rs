@@ -154,6 +154,7 @@ pub(super) const INDEX: &[Entry] = &[
     e(T::Appearance, "Interface", "Corners", "radius rounded round square"),
     e(T::Appearance, "Interface", "Zoom", "scale bigger smaller text size interface"),
     e(T::Appearance, "Interface", "Sidebar width", "panel"),
+    e(T::Appearance, "Window", "App icon", "dock taskbar logo colour color colourway"),
     e(T::Appearance, "Window", "Standard title bar", "frame decorations system"),
     e(T::Fonts, "Fonts", "Fonts for", "per area each one font"),
     e(T::Fonts, "Fonts", "Text", "font typeface"),
