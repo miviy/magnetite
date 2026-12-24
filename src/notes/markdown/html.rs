@@ -7,7 +7,8 @@ use std::borrow::Cow;
 use std::collections::VecDeque;
 
 use super::reading::{decode_pipes, separator_row, table_cells, unescape};
-use super::{classify, fenced_line, inline, Block, Fence, Ink, List, Span, Structure};
+use super::{classify, fenced_line, inline, lists::Nesting, Block, Fences, Ink, List, Span, Structure};
+use crate::notes::bullets::{Bullet, ListLook};
 
 /// Text with `&`, `<`, `>` and quotes escaped for HTML text and attributes.
 pub(crate) fn escape(s: &str) -> String {
@@ -40,28 +41,22 @@ pub(crate) const ITEM_HANG_EM: f32 = 1.6;
 /// Nesting deeper than this is shown at this depth.
 const MAX_DEPTH: usize = 6;
 
-/// An item that later, more indented items nest in.
-struct Open {
-    /// Its indent in the note.
-    indent: usize,
-    /// Where its text starts, in ems from the page edge.
-    edge: f32,
-}
-
 /// Finds the picture of an image embed: given the alt text and destination
 /// (slices of the Markdown passed to [`body`]), the `<img>` tag to show, or
 /// `None` to show the alt text instead.
 pub(crate) type Pictures<'a> = dyn FnMut(&str, &str) -> Option<String> + 'a;
 
 /// The HTML of `text` (the inside of `<body>`).
-pub(crate) fn body(text: &str, pictures: &mut Pictures<'_>) -> String {
+pub(crate) fn body(text: &str, lists: ListLook, pictures: &mut Pictures<'_>) -> String {
     let mut out = String::with_capacity(text.len() * 2);
     let mut lines = text.split_inclusive('\n').peekable();
-    let mut fence = None;
+    let mut fence = Fences::default();
     // Consecutive plain lines form one paragraph, a line each.
     let mut paragraph = false;
-    // The list items that a deeper item nests in.
-    let mut parents: Vec<Open> = Vec::new();
+    let mut nesting = Nesting::default();
+    // Where the text of each item that a deeper one nests in starts, in ems
+    // from the page edge.
+    let mut edges: Vec<f32> = Vec::new();
     // The hangs of the current list's items still to come, in order.
     let mut hangs: VecDeque<f32> = VecDeque::new();
     while let Some(line) = lines.next() {
@@ -70,9 +65,15 @@ pub(crate) fn body(text: &str, pictures: &mut Pictures<'_>) -> String {
         let b = classify(line);
         let list_item = !code && matches!(b.kind, Block::Item(list, _) if list != List::Quote);
         if !list_item && !line.trim().is_empty() {
-            parents.clear();
             hangs.clear();
         }
+        let level = match code {
+            true => {
+                nesting.other(line);
+                0
+            }
+            false => nesting.line(line).unwrap_or(0),
+        };
         let plain_text = !code
             && matches!(b.kind, Block::Plain | Block::Table)
             && !line.trim().is_empty()
@@ -127,29 +128,27 @@ pub(crate) fn body(text: &str, pictures: &mut Pictures<'_>) -> String {
                 }) {
                     let next = next.trim_end_matches(['\r', '\n']);
                     let nb = classify(next);
+                    nesting.line(next);
                     out.push_str("<br>\n");
                     item_text(&mut out, next, &next[nb.indent + nb.prefix..], pictures);
                 }
                 out.push_str("</td></tr></table>\n");
             }
             Block::Item(list, checked) => {
-                let done = list == List::Task && checked;
-                let mark = item_mark(line, &b);
-                // An item indented more than the one before it nests in it.
-                while parents.last().is_some_and(|p| p.indent >= b.indent) {
-                    parents.pop();
-                }
-                let depth = parents.len();
+                let done = lists.cross_out && list == List::Task && checked;
+                let mark = item_mark(line, &b, lists.bullets.at(level));
+                edges.truncate(nesting.depth() - 1);
                 if hangs.is_empty() {
                     hangs = list_hangs(line, lines.clone(), fence);
                 }
                 let hang = hangs.pop_front().unwrap_or(ITEM_HANG_EM);
                 // The mark starts where the parent's text does.
-                let start = match depth.min(MAX_DEPTH) {
-                    0 => 0.0,
-                    d => parents[d - 1].edge,
+                let start = match edges.len().min(MAX_DEPTH) {
+                    // The first item of a list may be indented itself.
+                    0 => level.min(MAX_DEPTH) as f32 * ITEM_HANG_EM,
+                    d => edges[d - 1],
                 };
-                parents.push(Open { indent: b.indent, edge: start + hang });
+                edges.push(start + hang);
                 out.push_str(&format!(
                     "<p class=\"{}\" style=\"margin-left:{:.2}em;text-indent:-{hang:.2}em\"><span class=\"mark\" style=\"min-width:{hang:.2}em\">",
                     if done { "item done" } else { "item" },
@@ -209,20 +208,32 @@ pub(crate) fn body(text: &str, pictures: &mut Pictures<'_>) -> String {
     out
 }
 
-/// The mark a list item shows: its number, a box or a bullet.
-fn item_mark<'a>(line: &'a str, b: &Structure) -> &'a str {
+/// Where the mark of each list item on `page` starts, in em, in order. For
+/// AppKit, which drops the `text-indent` that [`body`] gives them.
+#[cfg(any(test, target_os = "macos"))]
+pub(crate) fn mark_edges(page: &str) -> impl Iterator<Item = f32> + '_ {
+    page.split("<p class=\"item").skip(1).map(|item| {
+        let em = |name: &str| item.split_once(name)?.1.split_once("em")?.0.parse::<f32>().ok();
+        (em("margin-left:").unwrap_or(0.0) + em("text-indent:").unwrap_or(0.0)).max(0.0)
+    })
+}
+
+/// The mark a list item shows: its number, a box or `bullet`.
+fn item_mark<'a>(line: &'a str, b: &Structure, bullet: Bullet) -> &'a str {
     match b.kind {
         Block::Item(List::Number, _) => line[b.indent..b.indent + b.prefix].trim_end(),
         Block::Item(List::Task, true) => "\u{2611}",
         Block::Item(List::Task, false) => "\u{2610}",
-        _ => "\u{2022}",
+        _ => bullet.glyph(),
     }
 }
 
-/// The hang that `mark` needs: room for the mark and a space after it.
+/// The hang that an item's mark needs: room for the mark and a space after it.
 /// Digits are counted at 0.7 em, wider than common fonts draw them, so a
 /// number never runs into its text.
-fn hang_for(mark: &str) -> f32 {
+fn hang_for(b: &Structure, line: &str) -> f32 {
+    let Block::Item(List::Number, _) = b.kind else { return ITEM_HANG_EM };
+    let mark = line[b.indent..b.indent + b.prefix].trim_end();
     let width: f32 = mark.chars().map(|c| if c.is_ascii_digit() { 0.7 } else { 0.35 }).sum();
     (width + 0.3).max(ITEM_HANG_EM)
 }
@@ -233,9 +244,10 @@ fn hang_for(mark: &str) -> f32 {
 /// note after `first` and `fence` the code fence state there. The list goes
 /// on over blank lines and ends at any other line that isn't an item, as in
 /// [`body`]. One pass: each item joins its group as the list is read.
-fn list_hangs<'a>(first: &'a str, rest: impl Iterator<Item = &'a str>, mut fence: Option<Fence>) -> VecDeque<f32> {
-    // The open items: their indent and their group.
-    let mut open: Vec<(usize, usize)> = Vec::new();
+fn list_hangs<'a>(first: &'a str, rest: impl Iterator<Item = &'a str>, mut fence: Fences) -> VecDeque<f32> {
+    let mut nesting = Nesting::default();
+    // The groups of the open items.
+    let mut open: Vec<usize> = Vec::new();
     // Each group's hang, and each item's group.
     let mut groups: Vec<f32> = Vec::new();
     let mut items: Vec<usize> = Vec::new();
@@ -251,20 +263,19 @@ fn list_hangs<'a>(first: &'a str, rest: impl Iterator<Item = &'a str>, mut fence
         if !matches!(b.kind, Block::Item(list, _) if list != List::Quote) {
             break;
         }
-        // The last item closed here is this one's sibling.
-        let mut sibling = None;
-        while open.last().is_some_and(|&(indent, _)| indent >= b.indent) {
-            sibling = open.pop();
-        }
-        let group = match sibling {
-            Some((_, group)) => group,
+        nesting.line(line);
+        // An item closed here at this one's depth is its sibling.
+        let depth = nesting.depth() - 1;
+        let group = match open.get(depth) {
+            Some(&group) => group,
             None => {
                 groups.push(ITEM_HANG_EM);
                 groups.len() - 1
             }
         };
-        groups[group] = groups[group].max(hang_for(item_mark(line, &b)));
-        open.push((b.indent, group));
+        groups[group] = groups[group].max(hang_for(&b, line));
+        open.truncate(depth);
+        open.push(group);
         items.push(group);
     }
     items.into_iter().map(|group| groups[group]).collect()
@@ -366,9 +377,10 @@ fn span_html(out: &mut String, span: Span<'_>, table: bool, pictures: &mut Pictu
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::notes::bullets::Bullets;
 
     fn html(text: &str) -> String {
-        body(text, &mut |_, _| None)
+        body(text, ListLook::default(), &mut |_, _| None)
     }
 
     #[test]
@@ -395,10 +407,17 @@ mod tests {
     }
 
     #[test]
+    fn a_pages_marks_start_where_their_parents_text_does() {
+        let out = html("- a\n  - [x] b\n\n  more\n\n  - c\n\ntext <p class=\"item\n  - d\n\n10. e\n    - f\n");
+        let edges: Vec<String> = mark_edges(&out).map(|e| format!("{e:.2}")).collect();
+        assert_eq!(edges, ["0.00", "1.60", "1.60", "1.60", "0.00", "2.05"], "{out}");
+    }
+
+    #[test]
     fn lists_checklists_and_quotes_keep_their_markers() {
         let out = html("- one\n  - nested\n3. third\n- [ ] todo\n- [x] done\n> quoted\n> ## on\n> two lines\n\n> apart\n");
         assert!(out.contains("style=\"margin-left:1.60em;text-indent:-1.60em\"><span class=\"mark\" style=\"min-width:1.60em\">\u{2022}\u{a0}</span>one</p>"), "{out}");
-        assert!(out.contains("margin-left:3.20em;text-indent:-1.60em\"><span class=\"mark\" style=\"min-width:1.60em\">\u{2022}\u{a0}</span>nested"), "{out}");
+        assert!(out.contains("margin-left:3.20em;text-indent:-1.60em\"><span class=\"mark\" style=\"min-width:1.60em\">\u{25e6}\u{a0}</span>nested"), "{out}");
         assert!(out.contains("margin-left:1.60em;text-indent:-1.60em\"><span class=\"mark\" style=\"min-width:1.60em\">3.\u{a0}</span>third"), "{out}");
         assert!(out.contains("\u{2610}\u{a0}</span>todo</p>"));
         // A ticked item: only its text is struck, not the space after the box.
@@ -410,6 +429,17 @@ mod tests {
     }
 
     #[test]
+    fn lists_print_with_the_chosen_look() {
+        let text = "- one\n  - two\n    - three\n      - four\n- [x] done\n";
+        let lists = ListLook { bullets: Bullets([Bullet::Star, Bullet::Dash, Bullet::Arrow]), cross_out: false, ..Default::default() };
+        let out = body(text, lists, &mut |_, _| None);
+        for item in ["\u{2605}\u{a0}</span>one", "\u{2013}\u{a0}</span>two", "\u{2192}\u{a0}</span>three", "\u{2605}\u{a0}</span>four"] {
+            assert!(out.contains(item), "{item} in {out}");
+        }
+        assert!(out.contains("<p class=\"item\" style=\"margin-left:1.60em;text-indent:-1.60em\"><span class=\"mark\" style=\"min-width:1.60em\">\u{2611}\u{a0}</span>done</p>"), "{out}");
+    }
+
+    #[test]
     fn items_nest_one_step_per_level_however_far_they_are_indented() {
         let depths = |text: &str| -> Vec<String> {
             html(text).match_indices("margin-left:").map(|(i, _)| html(text)[i + 12..i + 16].to_owned()).collect()
@@ -417,8 +447,12 @@ mod tests {
         // Two, three or four spaces: each deeper item is one level in.
         assert_eq!(depths("- a\n  - b\n     - c\n  - d\n- e\n"), ["1.60", "3.20", "4.80", "3.20", "1.60"]);
         assert_eq!(depths("1. a\n    1. b\n"), ["1.60", "3.20"]);
-        // A blank line keeps the nesting; a paragraph between lists ends it.
-        assert_eq!(depths("- a\n\n  - b\nText\n  - c\n"), ["1.60", "3.20", "1.60"]);
+        // A blank line keeps the nesting; a paragraph between lists ends it,
+        // and an indented first item is shown indented.
+        assert_eq!(depths("- a\n\n  - b\nText\n- c\n"), ["1.60", "3.20", "1.60"]);
+        assert_eq!(depths("- a\n  - b\nText\n  - c\n"), ["1.60", "3.20", "3.20"]);
+        // One space is no level, and a tab is one.
+        assert_eq!(depths("- a\n - b\n\t- c\n"), ["1.60", "1.60", "3.20"]);
         // Nesting stops at the deepest level shown.
         let deep: String = (0..10).map(|i| format!("{}- x\n", " ".repeat(i * 2))).collect();
         assert_eq!(depths(&deep).last().map(String::as_str), Some("11.2"));
@@ -499,7 +533,7 @@ mod tests {
     fn images_come_from_the_finder_or_show_their_alt_text() {
         let note = "Look: ![Cell|300](cell.png) and ![](gone.png)\n";
         let mut asked = Vec::new();
-        let out = body(note, &mut |alt, dest| {
+        let out = body(note, ListLook::default(), &mut |alt, dest| {
             asked.push((alt.to_owned(), dest.to_owned()));
             (dest == "cell.png").then(|| "<img src=\"data:image/png;base64,AA\">".to_owned())
         });

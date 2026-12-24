@@ -922,6 +922,25 @@ mod tests {
     }
 
     #[test]
+    fn tab_moves_every_item_selected_in_one_step() {
+        let text = "1. one\n2. two\n3. three\n    - four\n4. five";
+        let mut h = H::new(text);
+        h.select(spot(1, 1), spot(2, 3));
+        h.frame(Vec::new()); // egui keeps Tab from moving the focus from the next frame on
+        h.key(Modifiers::NONE, Key::Tab);
+        assert_eq!(h.note.text, "1. one\n    1. two\n    2. three\n        - four\n2. five");
+        assert_eq!(h.selected(), [body(1, 1..3), body(2, 0..3)]);
+        // As far in as they go, all of them stay.
+        h.key(Modifiers::NONE, Key::Tab);
+        assert_eq!(h.note.text, "1. one\n    1. two\n    2. three\n        - four\n2. five");
+        h.key(Modifiers::SHIFT, Key::Tab);
+        assert_eq!(h.note.text, text);
+        h.undo();
+        h.undo();
+        assert_eq!(h.note.text, text);
+    }
+
+    #[test]
     fn sorting_only_moves_the_lines_selected() {
         let mut h = H::new("- d\n- c\n- b\n- a");
         h.select(spot(1, 0), spot(2, 1));

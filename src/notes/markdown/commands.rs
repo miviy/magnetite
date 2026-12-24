@@ -4,7 +4,7 @@ use std::ops::Range;
 use unicode_segmentation::UnicodeSegmentation;
 
 use super::{
-    classify,
+    classify, lists,
     rich::{escape_line_start, parse_line, Doc, Kind, LineStyle},
     Block, List, Structure,
 };
@@ -269,21 +269,25 @@ pub(crate) fn insert_block(
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum Lines {
     Heading(u8),
+    /// Make the lines items of this kind, or plain when all of them are.
     List(List),
     /// Exactly this heading level (0 for none) and list; `None` leaves the
     /// lines' own.
     Style { heading: Option<u8>, list: Option<Option<List>> },
+    /// Make the lines of plain text items of this kind; leave all others.
+    Make(List),
+    /// Move list items one level in or out ([`lists::shift`]).
     Indent,
     Outdent,
 }
 
 /// Which lines of `range` (from a line's start) a line command leaves as
 /// they are: blank ones unless they are all the text selected, and those of
-/// code, tables, dividers and pictures unless there is no text at all (for a
-/// `style`, always).
-fn left_alone(text: &str, range: &Range<usize>, style: bool) -> Vec<bool> {
+/// code, tables, dividers and pictures unless there is no text at all
+/// (`always`: even then).
+fn left_alone(text: &str, range: &Range<usize>, always: bool) -> Vec<bool> {
     let selected = &text[range.clone()];
-    if !selected.contains('\n') && !style {
+    if !selected.contains('\n') && !always {
         return vec![false];
     }
     let doc = Doc::parse(text);
@@ -300,18 +304,7 @@ fn left_alone(text: &str, range: &Range<usize>, style: bool) -> Vec<bool> {
             (text, blank)
         })
         .collect();
-    kinds.into_iter().map(|(text, blank)| if words { !text || blank } else { (blanks || style) && !text }).collect()
-}
-
-/// The number of the numbered item right above the line at `start`, which
-/// that line goes on from when it joins the list; else 0.
-fn number_above(text: &str, start: usize) -> usize {
-    let Some(above) = text[..start].strip_suffix('\n').map(|t| t.rsplit('\n').next().unwrap_or(t)) else { return 0 };
-    let item = classify(above);
-    if item.kind.list() != Some(List::Number) || item.indent != classify(&text[start..]).indent {
-        return 0;
-    }
-    above[item.indent..].split(['.', ')']).next().and_then(|n| n.parse().ok()).unwrap_or(0)
+    kinds.into_iter().map(|(text, blank)| if words { !text || blank } else { (blanks || always) && !text }).collect()
 }
 
 /// Whether `line` reads as the text it is, with no marker.
@@ -323,6 +316,9 @@ fn is_plain(line: &str) -> bool {
 /// character of the line's contents when a toolbar action changes its marker.
 /// In a selection of several lines, those that aren't text stay as they are.
 pub(crate) fn format_lines(text: &mut String, selection: Range<usize>, op: Lines) -> Range<usize> {
+    if matches!(op, Lines::Indent | Lines::Outdent) {
+        return lists::shift(text, selection, matches!(op, Lines::Indent));
+    }
     let r = byte_range(text, selection);
     let start = text[..r.start].rfind('\n').map_or(0, |n| n + 1);
     let end = if !r.is_empty() && text[..r.end].ends_with('\n') {
@@ -331,12 +327,9 @@ pub(crate) fn format_lines(text: &mut String, selection: Range<usize>, op: Lines
         text[r.end..].find('\n').map_or(text.len(), |n| r.end + n)
     };
     let selected = &text[start..end];
-    let skip = left_alone(text, &(start..end), matches!(op, Lines::Style { .. }));
+    let skip = left_alone(text, &(start..end), matches!(op, Lines::Style { .. } | Lines::Make(_)));
     let remove = matches!(op, Lines::List(kind) if selected.split('\n').zip(&skip).all(|(l, &skip)| skip || classify(l).kind.list() == Some(kind)));
-    let mut number = match op {
-        Lines::Style { list: Some(Some(List::Number)), .. } => number_above(text, start),
-        _ => 0,
-    };
+    let mut number = 0;
     let mut out = String::new();
     let mut edits = Vec::new();
     let mut at = start;
@@ -349,7 +342,7 @@ pub(crate) fn format_lines(text: &mut String, selection: Range<usize>, op: Lines
             at += line.len() + 1;
             continue;
         }
-        number = number.saturating_add(1);
+        number += 1;
         let Structure {
             indent,
             prefix,
@@ -359,8 +352,7 @@ pub(crate) fn format_lines(text: &mut String, selection: Range<usize>, op: Lines
         // Where the line changes.
         let base = match op {
             Lines::Heading(_) => para.indent,
-            Lines::Indent | Lines::Outdent => 0,
-            Lines::List(_) | Lines::Style { .. } => indent,
+            _ => indent,
         };
         let (old, new) = match op {
             Lines::Heading(n) => (
@@ -420,11 +412,7 @@ pub(crate) fn format_lines(text: &mut String, selection: Range<usize>, op: Lines
                 at += line.len() + 1;
                 continue;
             }
-            Lines::Indent if kind.list().is_some() => (0, "  ".to_owned()),
-            Lines::Outdent if kind.list().is_some() => (
-                line.bytes().take(2).take_while(|b| *b == b' ').count(),
-                String::new(),
-            ),
+            Lines::Make(k) if kind == Block::Plain => (0, k.prefix(number)),
             _ => {
                 out.push_str(line);
                 at += line.len() + 1;
@@ -451,8 +439,15 @@ pub(crate) fn format_lines(text: &mut String, selection: Range<usize>, op: Lines
         original.saturating_add_signed(offset)
     };
     let moved = shifted(r.start)..shifted(r.end);
+    // Numbered by level, going on from the item above.
+    let numbers = matches!(op, Lines::List(List::Number) | Lines::Style { list: Some(Some(List::Number)), .. });
+    let before = (numbers && !remove).then(|| text.clone());
     text.replace_range(start..end, &out);
-    selection_after(text, moved)
+    let moved = selection_after(text, moved);
+    match before {
+        Some(before) => lists::numbered(&before, text, moved),
+        None => moved,
+    }
 }
 
 pub(crate) fn current_line(text: &str, cursor: usize) -> &str {
@@ -469,7 +464,7 @@ pub(crate) fn enter(
     continue_lists: bool,
     before_edit: impl FnOnce(&str),
 ) -> Option<Range<usize>> {
-    let r = byte_range(text, selection);
+    let r = byte_range(text, selection.clone());
     if !r.is_empty() {
         return None;
     }
@@ -491,6 +486,9 @@ pub(crate) fn enter(
         }
         if line[b.indent + b.prefix..].trim().is_empty() {
             before_edit(text);
+            if let Some(caret) = lists::step_out(text, selection.start) {
+                return Some(caret);
+            }
             text.replace_range(start..start + b.indent + b.prefix, "");
             return Some(selection_after(text, start..start));
         }
@@ -520,7 +518,7 @@ pub(crate) fn enter(
 
 pub(crate) fn toggle_task(text: &mut String, line_index: usize) -> bool {
     let mut offset = 0;
-    let mut fence = None;
+    let mut fence = super::Fences::default();
     for (idx, line) in text.split_inclusive('\n').enumerate() {
         let code = super::fenced_line(line, &mut fence);
         if idx == line_index {
@@ -611,6 +609,38 @@ mod tests {
         let all = 0..s.chars().count();
         format_lines(&mut s, all, Lines::List(List::Bullet));
         assert_eq!(s, "| a |\n| --- |\n- \n- \n---");
+        // Items nested in others count for themselves.
+        let mut s = "- a\n  - b\n  - c\n---\n- d".to_owned();
+        let all = 0..s.chars().count();
+        format_lines(&mut s, all, Lines::List(List::Number));
+        assert_eq!(s, "1. a\n    1. b\n    2. c\n---\n2. d");
+        // What isn't selected stays nested too, as other apps read it.
+        let mut s = "- a\n  - b\n    - [ ] c\n  more\n- d\n\t- e".to_owned();
+        format_lines(&mut s, 2..2, Lines::List(List::Number));
+        assert_eq!(s, "1. a\n    - b\n      - [ ] c\n    more\n- d\n\t- e");
+        let mut s = "- b\n    ```\n    x\n    ```\n  - c\n  ~~~\n  y\n  ~~~".to_owned();
+        format_lines(&mut s, 2..2, Lines::List(List::Number));
+        assert_eq!(s, "1. b\n    ```\n    x\n    ```\n    - c\n    ~~~\n    y\n    ~~~");
+        let mut s = "- d\n\t- e".to_owned();
+        let end = s.chars().count();
+        assert_eq!(format_lines(&mut s, end..end, Lines::List(List::Number)).end, end + 1);
+        assert!(s.ends_with("- d\n\t1. e"), "{s}");
+        // So do the ones the format painter makes numbers of.
+        let mut s = "1. a\n- b\n  - c\n- d".to_owned();
+        format_lines(&mut s, 7..7, Lines::Style { heading: Some(0), list: Some(Some(List::Number)) });
+        assert_eq!(s, "1. a\n2. b\n    - c\n- d");
+        // Choosing a list's look only starts lists where there is text.
+        let make = |text: &str| {
+            let mut s = text.to_owned();
+            let all = 0..s.chars().count();
+            format_lines(&mut s, all, Lines::Make(List::Bullet));
+            s
+        };
+        assert_eq!(make("one\n\n2. two\n# three\n```\nfour\n```\nfive"), "- one\n\n2. two\n# three\n```\nfour\n```\n- five");
+        assert_eq!(make(""), "- ");
+        let mut code = "```\nlet a;\n```".to_owned();
+        format_lines(&mut code, 5..5, Lines::Make(List::Bullet));
+        assert_eq!(code, "```\nlet a;\n```");
         // An empty line chosen by itself does become an item.
         let mut s = "one\n\ntwo".to_owned();
         format_lines(&mut s, 4..4, Lines::List(List::Task));
@@ -633,8 +663,11 @@ mod tests {
         let pos = enter(&mut text, end..end, true, |_| {}).unwrap();
         assert_eq!(text, "📝\r\n  9) 講義\r\n  10) ");
         assert_eq!(pos.start, text.chars().count());
+        // An indented one goes a level out first.
         let mut blank = "  + [x] ".to_owned();
-        assert_eq!(enter(&mut blank, 8..8, true, |_| {}), Some(0..0));
+        assert_eq!(enter(&mut blank, 8..8, true, |_| {}), Some(6..6));
+        assert_eq!(blank, "+ [x] ");
+        assert_eq!(enter(&mut blank, 6..6, true, |_| {}), Some(0..0));
         assert!(blank.is_empty());
     }
 

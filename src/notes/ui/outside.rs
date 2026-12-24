@@ -435,10 +435,12 @@ fn bar(ui: &mut egui::Ui, st: &mut AppState, pal: &Palette, wide: bool, actions:
     let formatting = !locked && !editor::is_reading(&st.editor) && st.settings.editor_show_toolbar;
     let row = ui.available_width();
     let own_row = formatting && row < SHARED_BAR_MIN;
+    let was = st.list_choices(None);
+    let mut lists = was;
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 2.0;
         if let Some(doc) = st.outside.as_ref().filter(|_| formatting && !own_row) {
-            editor::toolbar(ui, &doc.note, &mut st.editor, &tools, row - BAR_RIGHT_RESERVE, &st.keymap);
+            editor::toolbar(ui, &doc.note, &mut st.editor, &tools, row - BAR_RIGHT_RESERVE, &st.keymap, &mut lists);
         }
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
             ui.spacing_mut().item_spacing.x = 2.0;
@@ -449,9 +451,10 @@ fn bar(ui: &mut egui::Ui, st: &mut AppState, pal: &Palette, wide: bool, actions:
     if let Some(doc) = st.outside.as_ref().filter(|_| own_row) {
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 2.0;
-            editor::toolbar(ui, &doc.note, &mut st.editor, &tools, row, &st.keymap);
+            editor::toolbar(ui, &doc.note, &mut st.editor, &tools, row, &st.keymap, &mut lists);
         });
     }
+    st.set_list_choices(None, was, lists);
 }
 
 /// The "more" menu, print, outline, reading view and find, right to left.

@@ -4,13 +4,13 @@
 use eframe::egui::{self, Key, Modifiers, Response, Ui};
 
 use super::controls::{
-    apply_edit, button, card, choice, group, group_title, margins, number, order_list, percent, row, row_warning, section_off, menu,
-    slider, switch_row, text_field, wide_row, ListEdit, Side,
+    apply_edit, bullet_menu, button, card, choice, group, group_title, margins, number, order_list, percent, row, row_warning,
+    section_off, menu, slider, switch_row, text_field, wide_row, ListEdit, Side,
 };
 use crate::customize::{self, LayoutItem, SidebarLayout, Tool};
 use crate::model::{
-    clean_notebook_name, ImageDisplay, ImageStorage, Settings, DEFAULT_DAILY_NOTEBOOK, IMAGE_MAX_HEIGHT, IMAGE_WIDTH_PCT, NOTES_RESCAN_QUICK,
-    NOTES_RESCAN_SECS, NOTE_FONT_SIZE, NOTE_WIDTH, READING_WPM,
+    clean_notebook_name, ImageDisplay, ImageStorage, Settings, DEFAULT_DAILY_NOTEBOOK, IMAGE_MAX_HEIGHT, IMAGE_WIDTH_PCT, LIST_INDENT_PCT,
+    NOTES_RESCAN_QUICK, NOTES_RESCAN_SECS, NOTE_FONT_SIZE, NOTE_WIDTH, READING_WPM,
 };
 use crate::notes::{count::Count, format::Kind};
 use crate::notes::page::{Margins, PaperMargins, MARGIN, PAPER_MARGIN, ZOOM};
@@ -61,11 +61,20 @@ pub(super) fn page(ui: &mut Ui, s: &mut Settings, d: &Settings) {
         switch_row(ui, "Pinch or scroll to zoom", Some(help), &mut s.note_zoom_pointer, d.note_zoom_pointer);
         let help = "Rule the page like notebook paper. Only drawn: nothing is added to the note.";
         switch_row(ui, "Notebook paper", Some(help), &mut s.editor_notebook_paper, d.editor_notebook_paper);
-        let help = "Enter after a bullet, number or checkbox starts the next one. Enter on an empty one ends the list.";
-        switch_row(ui, "Continue lists on Enter", Some(help), &mut s.editor_continue_lists, d.editor_continue_lists);
         let help = "Select all takes the line, table cell or block of code you're in first, and the whole note the second time. \
                     Off, it takes the whole note right away. For formatted editing.";
         switch_row(ui, "Select the line first", Some(help), &mut s.editor_select_line_first, d.editor_select_line_first);
+    });
+    group(ui, "Lists", |ui| {
+        let help = "The bullets of each level of a list. Only drawn: the file keeps plain Markdown bullets.";
+        row(ui, "Bullet style", Some(help), &mut s.editor_bullets, d.editor_bullets, bullet_menu);
+        row(ui, "List indent", Some("How much further in each level of a list is."), &mut s.editor_list_indent, d.editor_list_indent, |ui, v| {
+            slider(ui, v, LIST_INDENT_PCT, "%", 10.0)
+        });
+        let help = "Finished checklist items are crossed out and dimmed.";
+        switch_row(ui, "Cross out finished items", Some(help), &mut s.editor_cross_out, d.editor_cross_out);
+        let help = "Enter after a bullet, number or checkbox starts the next one. Enter on an empty one goes out a level, then ends the list.";
+        switch_row(ui, "Continue lists on Enter", Some(help), &mut s.editor_continue_lists, d.editor_continue_lists);
     });
     group(ui, "Formatting", |ui| {
         let keys = |key: Key| Chord::from_event(key, Modifiers::COMMAND | Modifiers::SHIFT).map(|c| c.label()).unwrap_or_default();

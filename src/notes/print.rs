@@ -16,6 +16,7 @@ use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
+use super::bullets::ListLook;
 use super::format::{self, Format};
 use super::images::{network, view};
 use super::markdown::{self, html, Block};
@@ -64,11 +65,13 @@ impl Medium {
     }
 }
 
-/// What a page is made for: what lays it out, and the paper's margins.
+/// What a page is made for: what lays it out, the paper's margins and the
+/// look of its lists.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Paper {
     pub medium: Medium,
     pub margins: PaperMargins,
+    pub lists: ListLook,
 }
 
 impl Paper {
@@ -104,7 +107,7 @@ pub(crate) fn print_open_note(st: &mut AppState) {
     let Some(note) = st.open_note.as_ref() else { return };
     let format = note.format().editing(st.settings.markdown_in_text);
     let (text, rel, root) = (note.text.clone(), note.rel.clone(), st.notes.root.clone());
-    print_text(st, &text, &rel, format, &root);
+    print_text(st, &text, &rel, format, &root, st.note_look().lists);
 }
 
 /// Print the document open from another folder: its pictures are found
@@ -113,18 +116,19 @@ pub(crate) fn print_outside(st: &mut AppState) {
     let Some(doc) = st.outside.as_ref() else { return };
     let format = doc.format().editing(st.settings.markdown_in_text);
     let (text, name, dir) = (doc.note.text.clone(), doc.name.clone(), doc.dir.clone());
-    print_text(st, &text, &name, format, &dir);
+    let lists = st.settings.note_look(Default::default()).lists;
+    print_text(st, &text, &name, format, &dir, lists);
 }
 
 /// Print `text`, a document at `rel` under `root` (which its picture links
 /// are relative to), or say why it can't be printed.
 #[cfg_attr(test, allow(unreachable_code, unused_variables))]
-fn print_text(st: &mut AppState, text: &str, rel: &str, format: Format, root: &Path) {
+fn print_text(st: &mut AppState, text: &str, rel: &str, format: Format, root: &Path, lists: ListLook) {
     #[cfg(test)]
     return PRINTED.with_borrow_mut(|printed| printed.push(text.to_owned()));
     let title = format::label(rel).to_owned();
     let margins = st.settings.paper_margins;
-    let html = |medium| page(text, rel, format, root, Paper { medium, margins });
+    let html = |medium| page(text, rel, format, root, Paper { medium, margins, lists });
     let native = cfg!(target_os = "macos") && print_natively(&html(Medium::TextView), &title, margins).is_ok();
     if native {
         return;
@@ -159,7 +163,7 @@ pub(crate) fn page(text: &str, rel: &str, format: Format, root: &Path, paper: Pa
             content.push_str(&html::escape(format::stem(rel)));
             content.push_str("</h1>\n");
         }
-        content.push_str(&html::body(source, &mut |alt, dest| picture(source, alt, dest, root, rel, paper, &mut budget)));
+        content.push_str(&html::body(source, paper.lists, &mut |alt, dest| picture(source, alt, dest, root, rel, paper, &mut budget)));
     };
     match format {
         Format::Markdown => markdown_page(text, &mut content),
@@ -543,7 +547,7 @@ mod tests {
     use super::*;
 
     fn on(medium: Medium) -> Paper {
-        Paper { medium, margins: PaperMargins::default() }
+        Paper { medium, margins: PaperMargins::default(), lists: ListLook::default() }
     }
 
     fn tmp(tag: &str) -> PathBuf {
@@ -609,16 +613,16 @@ mod tests {
     fn the_paper_margins_go_on_the_page_and_leave_pictures_the_rest() {
         let root = Path::new("/nowhere");
         let margins = PaperMargins { left: 72.0, right: 36.0, top: 18.5, bottom: 0.0 };
-        let paper = Paper { medium: Medium::Browser, margins };
+        let paper = Paper { margins, ..on(Medium::Browser) };
         let html = page("x", "A.md", Format::Markdown, root, paper);
         assert!(html.contains("@page { margin: 18.5pt 36pt 0pt 72pt; }"), "{html}");
         assert_eq!(on(Medium::TextView).picture_box(), (480.0, 560.0));
         assert_eq!(on(Medium::Browser).picture_box().0, 640.0);
-        assert_eq!(Paper { medium: Medium::TextView, margins }.picture_box(), (480.0, 649.5));
+        assert_eq!(Paper { margins, ..on(Medium::TextView) }.picture_box(), (480.0, 649.5));
         // The widest margins still leave a picture room.
         let widest = PaperMargins { left: 180.0, right: 180.0, top: 180.0, bottom: 180.0 };
         assert!(widest.valid());
-        assert_eq!(Paper { medium: Medium::TextView, margins: widest }.picture_box(), (228.0, 308.0));
+        assert_eq!(Paper { margins: widest, ..on(Medium::TextView) }.picture_box(), (228.0, 308.0));
     }
 
     #[test]

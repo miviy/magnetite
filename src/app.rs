@@ -4668,6 +4668,27 @@ mod entry_tests {
         w.app.st.toggle_note_look(|o| &mut o.outline, |s| &mut s.editor_show_outline);
         assert_eq!((own(&w).paper, own(&w).outline), (Some(false), None));
         assert!(!w.app.st.settings.editor_notebook_paper && !w.app.st.settings.editor_show_outline);
+        // So do the toolbar's list menus.
+        use crate::notes::bullets::{Bullets, ListChoices, OwnLists};
+        let change = |w: &mut Window, f: fn(&mut ListChoices)| {
+            let was = w.app.st.list_choices(Some("Ideas.md"));
+            let mut now = was;
+            f(&mut now);
+            w.app.st.set_list_choices(Some("Ideas.md"), was, now);
+            (own(w).bullets, w.app.st.settings.editor_bullets, w.app.st.note_look().lists.bullets)
+        };
+        let [plain, first, second] = [Bullets::default(), Bullets::PRESETS[1], Bullets::PRESETS[2]];
+        let bullets = |on| Some(OwnLists { bullets: on, cross_out: false });
+        assert_eq!(change(&mut w, |l| l.bullets = Bullets::PRESETS[1]), (None, first, first));
+        assert_eq!(w.app.st.list_choices(Some("Ideas.md")).own, bullets(false));
+        assert_eq!(change(&mut w, |l| l.own.as_mut().unwrap().bullets = true), (Some(first), first, first));
+        assert_eq!(change(&mut w, |l| l.bullets = Bullets::PRESETS[2]), (Some(second), first, second));
+        assert_eq!(w.app.st.list_choices(Some("Ideas.md")).own, bullets(true));
+        assert_eq!(change(&mut w, |l| l.own.as_mut().unwrap().bullets = false), (None, first, first));
+        assert!(own(&w).cross_out.is_none() && w.app.st.settings.editor_cross_out);
+        let was = w.app.st.list_choices(None);
+        w.app.st.set_list_choices(None, was, ListChoices { bullets: plain, cross_out: false, ..was });
+        assert!(w.app.st.settings.editor_bullets == plain && !w.app.st.settings.editor_cross_out);
         // A mouse's back button waits until they are closed.
         let back = |w: &mut Window| {
             for pressed in [true, false] {

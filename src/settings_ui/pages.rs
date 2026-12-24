@@ -208,8 +208,11 @@ pub(super) const INDEX: &[Entry] = &[
     e(T::Notes, "Writing", "Document zoom", "scale bigger smaller percent size page"),
     e(T::Notes, "Writing", "Pinch or scroll to zoom", "trackpad gesture mouse wheel ctrl command"),
     e(T::Notes, "Writing", "Notebook paper", "lines ruled lined"),
-    e(T::Notes, "Writing", "Continue lists on Enter", "bullets numbers"),
     e(T::Notes, "Writing", "Select the line first", "select all whole note selection"),
+    e(T::Notes, "Lists", "Bullet style", "bullets levels nested symbols dash star arrow square circle"),
+    e(T::Notes, "Lists", "List indent", "bullets numbers checklist nested tab indentation spacing"),
+    e(T::Notes, "Lists", "Cross out finished items", "checklist checkbox done strikethrough to-do"),
+    e(T::Notes, "Lists", "Continue lists on Enter", "bullets numbers"),
     e(T::Notes, "Formatting", "Paste", "clipboard copy plain text without formatting styles"),
     e(T::Notes, "Formatting", "Clear headings", "clear formatting remove style"),
     e(T::Notes, "Formatting", "Clear lists and quotes", "clear formatting remove bullets numbers"),
@@ -418,6 +421,9 @@ pub(super) fn reset(tab: SettingsTab, s: &mut Settings, d: &Settings) {
             s.note_zoom = d.note_zoom;
             s.note_zoom_pointer = d.note_zoom_pointer;
             s.editor_notebook_paper = d.editor_notebook_paper;
+            s.editor_bullets = d.editor_bullets;
+            s.editor_list_indent = d.editor_list_indent;
+            s.editor_cross_out = d.editor_cross_out;
             s.editor_continue_lists = d.editor_continue_lists;
             s.editor_select_line_first = d.editor_select_line_first;
             s.editor_paste_plain = d.editor_paste_plain;

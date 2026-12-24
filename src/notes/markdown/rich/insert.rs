@@ -65,7 +65,7 @@ pub(crate) fn formatted(doc: &Doc, key: FieldKey, range: Range<usize>, pasted: &
         begun = true;
         if into_list && parts.is_some() && !src.is_empty() {
             // A list keeps its nesting inside the one it is pasted into.
-            lines.out.extend(std::iter::repeat_n(' ', at.style.indent));
+            lines.out.push_str(&lines.prefix[..at.style.indent]);
         }
         match parts {
             _ if i + 1 < rest.len() => lines.out.push_str(&lines::with_newlines(&src, nl)),
@@ -424,6 +424,7 @@ mod tests {
     #[test]
     fn lists_go_into_lists() {
         assert_eq!(rich("- a\n  - ¦\n- b", "- x\n  - y\n- z"), "- a\n  - x\n    - y\n  - z¦\n- b");
+        assert_eq!(rich("- a\n\t- ¦\n- b", "- x\n  - y"), "- a\n\t- x\n\t  - y¦\n- b");
         assert_eq!(rich("- a¦b", "- x\n- y"), "- a\n- x\n- y¦b");
         assert_eq!(rich("1. a\n2. ¦\n3. b", "1. x\n2. **y**"), "1. a\n2. x\n3. **y¦**\n4. b");
         assert_eq!(rich("9. a¦\n10. b", "1. x\n2. y"), "9. a\n10. x\n11. y¦\n12. b");

@@ -2,8 +2,10 @@ use eframe::egui::{self, RichText};
 
 use crate::customize::Tool;
 use crate::icons::{self, Icon};
+use crate::notes::bullets::{self, ListChoices};
 use crate::notes::format::Format;
 use crate::notes::lines::Case;
+use crate::notes::markdown::List;
 use crate::shortcuts::{Action as Shortcut, Chord, Keymap};
 
 /// Which history buttons have something to do.
@@ -67,6 +69,8 @@ pub(super) enum Action {
     /// A paragraph style, by level (0 = body text).
     Heading(u8),
     Case(Case),
+    /// Plain lines become items of this list; list items stay as they are.
+    Make(List),
     /// The Tab key outside Markdown lists.
     Tab,
     /// The format painter, until it is turned off ([`Tool::Painter`] turns
@@ -167,6 +171,7 @@ pub(crate) fn paint_icon(ui: &egui::Ui, center: egui::Pos2, tool: Tool, format: 
 
 /// Width of a tool's button.
 fn width(ui: &egui::Ui, tool: Tool, format: Format, level: u8) -> f32 {
+    let arrow = list_menu(tool, format).map_or(0.0, |_| icons::ARROW_W);
     let measure = |text: RichText| {
         egui::WidgetText::from(text)
             .into_galley(ui, Some(egui::TextWrapMode::Extend), f32::INFINITY, egui::TextStyle::Button)
@@ -177,7 +182,29 @@ fn width(ui: &egui::Ui, tool: Tool, format: Format, level: u8) -> f32 {
         (Tool::Style, _) => measure(RichText::new(style_label(format, level))) + 26.0,
         (Tool::Case, _) => measure(letter(ui, tool, format)) + 26.0,
         (_, None) => (measure(letter(ui, tool, format)) + 12.0).max(icons::ICON_W),
-        (_, Some(_)) => icons::ICON_W,
+        (_, Some(_)) => icons::ICON_W + arrow,
+    }
+}
+
+/// The list whose look a tool has a menu for, and the menu's name.
+fn list_menu(tool: Tool, format: Format) -> Option<(List, &'static str)> {
+    match tool {
+        Tool::Bullets if format == Format::Markdown => Some((List::Bullet, "Bullet style")),
+        Tool::Checklist if format == Format::Markdown => Some((List::Task, "Checklist style")),
+        _ => None,
+    }
+}
+
+/// The menu of [`list_menu`]. A clicked look also makes the lines at the
+/// caret such a list and closes the menu.
+fn show_list_menu(ui: &mut egui::Ui, list: List, lists: &mut ListChoices, action: &mut Option<Action>) {
+    let picked = match list {
+        List::Task => bullets::checklist_menu(ui, lists),
+        _ => bullets::bullets_menu(ui, lists),
+    };
+    if picked {
+        *action = Some(Action::Make(list));
+        ui.close();
     }
 }
 
@@ -238,9 +265,10 @@ fn case_menu(ui: &mut egui::Ui, action: &mut Option<Action>) {
 
 /// The formatting controls for the note bar: the chosen `tools` that work in
 /// `format`, in order, as many as fit in `budget` points; the rest go into
-/// the plus menu. `level` is the caret line's paragraph style, and
-/// `painting` whether the format painter is on. Returns the command the
-/// user picked.
+/// the plus menu. `level` is the caret line's paragraph style, `painting`
+/// whether the format painter is on, and `lists` the look its menus change.
+/// Returns the command the user picked.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn show(
     ui: &mut egui::Ui,
     format: Format,
@@ -249,6 +277,7 @@ pub(super) fn show(
     tools: &[Tool],
     budget: f32,
     keymap: &Keymap,
+    lists: &mut ListChoices,
 ) -> Option<Action> {
     let mut action = None;
     let widths: Vec<f32> = tools.iter().map(|t| width(ui, *t, format, level)).collect();
@@ -267,6 +296,11 @@ pub(super) fn show(
             _ if shortcut.is_empty() => label.to_owned(),
             _ => format!("{label}  {shortcut}"),
         };
+        let list = list_menu(tool, format);
+        let spacing = ui.spacing().item_spacing.x;
+        if list.is_some() {
+            ui.spacing_mut().item_spacing.x = 0.0; // its arrow touches it
+        }
         let response = match (tool, icon(tool)) {
             (Tool::Style, _) => {
                 let menu = icons::menu_button(ui, style_label(format, level), label);
@@ -284,12 +318,19 @@ pub(super) fn show(
         if response.clicked() {
             action = Some(if tool == Tool::Painter && response.double_clicked() { Action::KeepPainting } else { Action::Tool(tool) });
         }
+        if let Some((list, name)) = list {
+            ui.spacing_mut().item_spacing.x = spacing;
+            let arrow = icons::menu_arrow(ui, name);
+            egui::Popup::menu(&arrow)
+                .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+                .show(|ui| show_list_menu(ui, list, lists, &mut action));
+        }
     }
 
     if !overflow.is_empty() {
         let more = icons::button(ui, Icon::Plus, false, "More formatting");
         egui::Popup::menu(&more).show(|ui| {
-            use egui::containers::menu::SubMenuButton;
+            use egui::containers::menu::{MenuConfig, SubMenuButton};
             ui.set_min_width(200.0);
             for &tool in overflow {
                 let label = (icons::slot(ui), format.tool_label(tool));
@@ -318,6 +359,11 @@ pub(super) fn show(
                 let x = response.rect.left() + ui.spacing().button_padding.x + 7.0;
                 let color = ui.style().interact(&response).text_color();
                 paint_icon(ui, egui::pos2(x, response.rect.center().y), tool, format, color);
+                if let Some((list, name)) = list_menu(tool, format) {
+                    let config = MenuConfig::new().close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside);
+                    let button = egui::Button::new((icons::slot(ui), name)).right_text(SubMenuButton::RIGHT_ARROW);
+                    SubMenuButton::from_button(button).config(config).ui(ui, |ui| show_list_menu(ui, list, lists, &mut action));
+                }
             }
         });
     }

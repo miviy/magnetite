@@ -13,6 +13,7 @@ use crate::events::EventStore;
 use crate::history::events::EventHistory;
 use crate::history::tasks::TaskHistory;
 use crate::model::{self, Id, ListOwn, NoteLook, Priority, Settings, SortBy, StartSection, Task, TaskPlace, TaskStore, ViewMode};
+use crate::notes::bullets::{ListChoices, OwnLists};
 use crate::notes::editor::EditorState;
 use crate::notes::marks::NoteOwn;
 use crate::notes::store::{NoteStore, OpenNote};
@@ -862,6 +863,43 @@ impl AppState {
         }
         change(app(&mut self.settings));
         self.settings_dirty = true;
+    }
+
+    /// How lists look in the note at `rel`, or in a document opened from
+    /// another folder, for the toolbar's list menus.
+    pub fn list_choices(&self, rel: Option<&str>) -> ListChoices {
+        let own = rel.map(|rel| self.notes.marks.own(rel));
+        let look = self.settings.note_look(own.unwrap_or_default());
+        ListChoices {
+            bullets: look.lists.bullets,
+            cross_out: look.lists.cross_out,
+            own: own.map(|own| OwnLists { bullets: own.bullets.is_some(), cross_out: own.cross_out.is_some() }),
+            source: look.markdown,
+        }
+    }
+
+    /// Keep what a list menu changed: in the note where the choice is its
+    /// own, else in the app's settings.
+    pub fn set_list_choices(&mut self, rel: Option<&str>, was: ListChoices, now: ListChoices) {
+        if now == was {
+            return;
+        }
+        if let (Some(rel), Some(own)) = (rel, now.own) {
+            let mut kept = self.notes.marks.own(rel);
+            kept.bullets = own.bullets.then_some(now.bullets);
+            kept.cross_out = own.cross_out.then_some(now.cross_out);
+            self.notes.set_own(rel, kept);
+        }
+        // A choice that was the note's own until now leaves the app's alone.
+        let app = |own: fn(OwnLists) -> bool| [was, now].iter().all(|l| !l.own.is_some_and(own));
+        if app(|own| own.bullets) && now.bullets != was.bullets {
+            self.settings.editor_bullets = now.bullets;
+            self.settings_dirty = true;
+        }
+        if app(|own| own.cross_out) && now.cross_out != was.cross_out {
+            self.settings.editor_cross_out = now.cross_out;
+            self.settings_dirty = true;
+        }
     }
 
     /// A dialog, or the palette, has the keyboard.

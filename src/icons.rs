@@ -789,6 +789,16 @@ pub fn menu_button(ui: &mut Ui, text: impl Into<RichText>, tip: &str) -> Respons
     response.on_hover_text(tip)
 }
 
+/// Width of a [`menu_arrow`].
+pub const ARROW_W: f32 = 16.0;
+
+/// The narrow arrow beside a button that opens the button's menu.
+pub fn menu_arrow(ui: &mut Ui, tip: &str) -> Response {
+    let (response, fg) = flat_button(ui, vec2(ARROW_W, BUTTON_H), false, tip);
+    paint(ui.painter(), response.rect.center(), Icon::Chevron, fg);
+    response.on_hover_text(tip)
+}
+
 /// A small, frameless icon button for controls inside a row (remove a tag,
 /// delete a subtask). `color` is its resting colour.
 pub fn small_button(ui: &mut Ui, icon: Icon, color: Color32, tip: &str) -> Response {

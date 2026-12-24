@@ -1,5 +1,6 @@
 //! Notes: Markdown notes and other text documents, their file store,
 //! editor and UI.
+pub mod bullets;
 pub mod count;
 pub mod editor;
 pub mod format;

@@ -121,9 +121,10 @@ Keep new UI consistent with these shared pieces instead of styling each view by 
   goes wherever the list does, and covers the folders inside it) hold an `Option` per setting:
   `None` follows the app's. A choice stays the item's own even while it equals the app's, until
   its arrow gives it up. Controls in the window (the task header, the outline button, "Edit
-  Markdown source", "Hide folders from sidebar") change the item's own choice where it has one,
-  else the app's: go through `st.set_view`, `set_sort`, `set_show_completed`,
-  `hide_sidebar_folders` and `toggle_note_look`. To add one: a field read with `read_known` (an
+  Markdown source", "Hide folders from sidebar", the toolbar's list menus) change the item's own
+  choice where it has one, else the app's: go through `st.set_view`, `set_sort`,
+  `set_show_completed`, `hide_sidebar_folders`, `toggle_note_look` and `set_list_choices` (whose
+  menus can also start or give up a note's own). To add one: a field read with `read_known` (an
   unreadable value counts as not chosen), its accessor, and an `own_row` named as in Settings.
 * **Choices and filters.** `widgets::segmented` for mutually exclusive modes in the window (the
   section switcher, task views, calendar Day/Week/Month); Settings uses menus instead.
@@ -341,8 +342,8 @@ of the page (`picture_box`).
   the page uses `px` there (`Medium::TextView`) and `pt` for browsers. If AppKit can't read the
   page, it falls back to the browser. AppKit's HTML reader drops `text-indent` (keeping
   `margin-left` only for wrapped lines) and a paragraph's `border-left`, so `hang_list_items`
-  gives each list item back its hanging mark (first line at its parent's text, a tab stop where
-  its wrapped lines start), quotes are a one-cell table, and a done item strikes only its text.
+  gives each list item back its hanging mark (first line at its parent's text, which
+  `markdown::html::mark_edges` reads from the page, and a tab stop where its wrapped lines start), quotes are a one-cell table, and a done item strikes only its text.
   Sibling items share one hang, widened for numbers from 10 up (`markdown::html::list_hangs`).
   Check layout changes on a real Mac.
 * **Windows and Linux:** the page goes in a new folder inside the temp directory's private
@@ -1056,6 +1057,29 @@ numbers in place.
   come back if the composition is given up, the mode switched or the note left (`give_back`).
 * A change to several lines tells the picture marks what happened in each (`Formatted::lead`), so
   a picture still being copied goes in at its own line.
+* **Lists** (`markdown/lists.rs`, for both editors). `Nesting` is the one rule for an item's level:
+  it nests in the nearest item above whose marker is at least two columns further left (a tab
+  reaches the next multiple of four), blank lines don't end a list, and a line of text no further
+  in than a marker does. Formatted editing (`Doc::levels`), the reading view and print all ask it,
+  so they show the same levels however a file is indented. `shift` is Tab and Shift+Tab: an item
+  goes at most one level under the one above it, level with the items already there or else as far
+  in as other Markdown apps need (four columns under a number), with a tab where the note's lists
+  have them. What is nested in it moves along (code written further out than its fence stays as it
+  is, so moving an item never changes code), and `number` counts again only where an item's
+  neighbours changed, so numbers written on purpose stay. `numbered` does the same for lines made a
+  numbered list (the toolbar, the format painter), and `step_out` is Enter on an empty nested item. None of them change how many
+  lines there are.
+* **Code blocks in lists.** `Fences` with `fenced_line` is the one rule for what is code. A fence
+  may be any number of columns in, since a list item can be, and ends with one at most three
+  columns further in. Give it every line from the start of the note: a fence beside an item's marker
+  (`` - ``` ``) starts no block, and neither does the one that ends it.
+* **Bullets** (`notes/bullets.rs`): the look of lists is `ListLook`, part of `NoteLook` (the
+  note's own choice, else Settings > Notes > Lists) and of the `Style` the views draw with, so a
+  change lays text out again. It is never written to the file. Bullets are painted, since fonts
+  lack many of them; print writes `Bullet::glyph` and leaves the font to the browser. They are
+  saved by name (`Bullet::id`), and a name this version doesn't know shows that level's default.
+  `picker` is the choice itself, in the toolbar menu, Settings and Note settings. Clicking a set
+  in the toolbar also makes the plain lines at the caret bullets (`Lines::Make`).
 * The Undo and Redo buttons (`toolbar::history`) stay at the left of the note bar, outside the
   customizable tools, and take the same steps as the keys. In source editing the history is the
   `TextEdit`'s own: `step_history` passes over its points where only the caret moved, and

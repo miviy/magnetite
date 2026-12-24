@@ -25,6 +25,7 @@ use eframe::egui::{
 };
 
 use super::{
+    bullets::ListChoices,
     images::{
         cache::ImageCache,
         links,
@@ -513,8 +514,17 @@ struct ParagraphAtCaret {
 
 /// The formatting controls, drawn by the note bar: the chosen `tools` that
 /// work in the document's format, as many as fit in `budget` points. The
-/// picked command is applied to the text by the next [`show`].
-pub(super) fn toolbar(ui: &mut egui::Ui, note: &OpenNote, ed: &mut EditorState, tools: &[Tool], budget: f32, keymap: &Keymap) {
+/// picked command is applied to the text by the next [`show`]. The list
+/// menus change `lists`.
+pub(super) fn toolbar(
+    ui: &mut egui::Ui,
+    note: &OpenNote,
+    ed: &mut EditorState,
+    tools: &[Tool],
+    budget: f32,
+    keymap: &Keymap,
+    lists: &mut ListChoices,
+) {
     let start = ui.cursor().left();
     // Text rewritten from outside (`reselect`) is taken in by the next `show`.
     let buttons = if ed.reset_widget || ed.reselect || !settled(ed) {
@@ -531,7 +541,7 @@ pub(super) fn toolbar(ui: &mut egui::Ui, note: &OpenNote, ed: &mut EditorState, 
     crate::icons::separator(ui);
     let budget = budget - (ui.cursor().left() - start);
     let level = caret_level(note, ed);
-    if let Some(action) = toolbar::show(ui, ed.format, level, ed.painter.on(), tools, budget, keymap) {
+    if let Some(action) = toolbar::show(ui, ed.format, level, ed.painter.on(), tools, budget, keymap, lists) {
         ed.pending = Some(action);
     }
 }
@@ -1042,6 +1052,8 @@ fn format_action(format: Format, action: Action, text: &mut String, selection: R
     match action {
         Action::Case(case) => lines::change_case(text, selection, case),
         Action::Tab => lines::tab(text, selection, format.indent()),
+        Action::Make(list) if format == Format::Markdown => commands::format_lines(text, selection, Lines::Make(list)),
+        Action::Make(_) => selection,
         Action::Heading(n) => match format {
             Format::Markdown => commands::format_lines(text, selection, Lines::Heading(n.min(6))),
             Format::Latex => latex::set_section(text, selection, n.min(4)),
@@ -1368,7 +1380,7 @@ pub fn show(
     // The text is as an undo or redo in this frame left it.
     let mut stepped = false;
     ed.find.visible_only = false;
-    let style = Style::from_ui(ui, note_look.font_size).zoomed(note_look.zoom);
+    let style = Style::from_ui(ui, note_look.font_size).zoomed(note_look.zoom).with_lists(note_look.lists);
     if !is_reading(ed) {
         // A toolbar command never applies to provisional IME text.
         let mut action = ed.pending.take().filter(|_| !ed.composing);
@@ -1933,7 +1945,9 @@ pub(crate) fn pending_relinks(ed: &EditorState) -> &[(Relink, String)] {
 fn tab_action(ui: &egui::Ui, format: Format, text: &str, selection: &Range<usize>) -> Option<Action> {
     if format == Format::Markdown {
         let spans_lines = text[commands::byte_range(text, selection.clone())].contains('\n');
-        let list = markdown::classify(commands::current_line(text, selection.start)).kind.list().is_some();
+        let line = commands::current_line(text, selection.start);
+        let start = text[..commands::byte_at(text, selection.start)].rfind('\n').map_or(0, |i| i + 1);
+        let list = markdown::classify(line).kind.list().is_some() && !markdown::inside_code(&text[..start], line);
         if !list && !spans_lines {
             return None; // the text field types a tab
         }
@@ -1987,6 +2001,8 @@ mod tests {
         /// Width of a panel beside the editor, like the heading outline.
         side_panel: Option<f32>,
         with_toolbar: bool,
+        tools: Vec<Tool>,
+        lists: ListChoices,
         buttons: Option<[egui::Response; 2]>,
     }
 
@@ -2022,6 +2038,8 @@ mod tests {
                 shapes: Vec::new(),
                 side_panel: None,
                 with_toolbar: false,
+                tools: vec![Tool::Bold],
+                lists: ListChoices { bullets: Default::default(), cross_out: true, own: None, source: true },
                 buttons: None,
             };
             jump_to(&mut h.editor, text.chars().count());
@@ -2054,7 +2072,7 @@ mod tests {
                         egui::Panel::right("side").resizable(false).exact_size(width).show(ui, |_| {});
                     }
                     if self.with_toolbar {
-                        ui.horizontal(|ui| toolbar(ui, &self.note, &mut self.editor, &[Tool::Bold], 120.0, &self.keymap));
+                        ui.horizontal(|ui| toolbar(ui, &self.note, &mut self.editor, &self.tools, 400.0, &self.keymap, &mut self.lists));
                         // Read responses while this pass is still current.
                         self.buttons = Some([HistoryAction::Undo, HistoryAction::Redo].map(|action| {
                             ui.ctx().read_response(action.id()).expect("history button")
@@ -2714,6 +2732,62 @@ mod tests {
         assert_eq!(h.editor.format(), Format::Markdown);
         h.key(Modifiers::COMMAND | Modifiers::SHIFT, Key::P);
         assert!(is_reading(&h.editor));
+    }
+
+    #[test]
+    fn the_bullet_menu_changes_the_look_and_makes_bullets() {
+        let mut h = Harness::new("milk");
+        (h.with_toolbar, h.tools) = (true, vec![Tool::Bullets]);
+        h.frame(Vec::new(), Modifiers::NONE);
+        // The arrow after Undo, Redo, a separator and the bullet button.
+        let gap = h.ctx.global_style().spacing.item_spacing.x;
+        let redo = h.buttons.as_ref().unwrap()[1].rect;
+        let arrow = redo.right_center() + egui::vec2(gap + 9.0 + gap + crate::icons::ICON_W + 8.0, 0.0);
+        let click = |h: &mut Harness, pos| {
+            h.frame(vec![Event::PointerMoved(pos)], Modifiers::NONE);
+            for pressed in [true, false] {
+                h.frame(vec![Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Modifiers::NONE }], Modifiers::NONE);
+            }
+            h.frame(Vec::new(), Modifiers::NONE);
+        };
+        let row = |h: &Harness, text: &str| {
+            fn find(shape: &egui::Shape, text: &str) -> Option<egui::Pos2> {
+                match shape {
+                    egui::Shape::Text(t) if t.galley.text() == text => Some(t.pos + egui::vec2(0.0, t.galley.size().y / 2.0)),
+                    egui::Shape::Vec(v) => v.iter().find_map(|s| find(s, text)),
+                    _ => None,
+                }
+            }
+            h.shapes.iter().find_map(|c| find(&c.shape, text))
+        };
+        click(&mut h, arrow);
+        let level_2 = row(&h, "Level 2").expect("the menu is open");
+        // The ninth bullet of level 2 is the star. The menu stays open.
+        click(&mut h, level_2 + egui::vec2(58.0 + 26.0 * 8.5, 0.0));
+        assert_eq!(h.lists.bullets.label(), "disc, star, square");
+        assert_eq!(h.note.text, "milk", "only the look");
+        // A preset is a list to start: the line becomes a bullet.
+        let level_1 = row(&h, "Level 1").unwrap();
+        click(&mut h, level_1 - egui::vec2(-20.0, 50.0));
+        assert_eq!(h.lists.bullets, crate::notes::bullets::Bullets::PRESETS[3]);
+        assert_eq!(h.note.text, "- milk");
+        assert!(row(&h, "Level 1").is_none(), "the menu closed");
+    }
+
+    #[test]
+    fn tab_indents_list_items_but_not_code_that_looks_like_one() {
+        let mut h = Harness::new("- milk\n- fruit\n  - apples");
+        jump_to(&mut h.editor, 9);
+        h.frame(Vec::new(), Modifiers::NONE);
+        h.key(Modifiers::NONE, Key::Tab);
+        assert_eq!(h.note.text, "- milk\n  - fruit\n    - apples");
+        assert_eq!(h.editor.selection, 11..11);
+        h.key(Modifiers::SHIFT, Key::Tab);
+        assert_eq!(h.note.text, "- milk\n- fruit\n  - apples");
+        // In a code block Tab types a tab, as elsewhere in text.
+        let mut h = Harness::new("- a\n```\n- b");
+        h.key(Modifiers::NONE, Key::Tab);
+        assert_eq!(h.note.text, "- a\n```\n- b\t");
     }
 
     #[test]

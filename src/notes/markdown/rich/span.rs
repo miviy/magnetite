@@ -473,6 +473,10 @@ mod tests {
         assert_eq!(copied(text, spot(0, 5), spot(1, 6)), "\n```rust\nlet a;\n```");
         assert_eq!(copied(text, spot(0, 5), spot(1, 7)), "\n```rust\nlet a;\n```");
         assert_eq!(copied(text, spot(1, 7), spot(2, 3)), "```rust\nlet b;\n```\nend");
+        // In a nested list item.
+        let text = "- a\n  - b\n    ```\n    x\n    y\n    ```\nend";
+        assert_eq!(deleted(text, spot(2, 5), spot(3, 1)), "- a\n  - b\n    ```\n    x|\n    ```\nnd");
+        assert_eq!(copied(text, spot(2, 6), spot(3, 1)), "    ```\n    y\n    ```\ne");
     }
 
     #[test]

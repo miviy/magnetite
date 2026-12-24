@@ -1946,10 +1946,12 @@ fn note_bar(ui: &mut egui::Ui, st: &mut AppState, pal: &Palette, wide: bool, act
     // Sharing a row, the tools leave room for the view controls and the note's
     // name; a narrow page gives them a row of their own.
     let own_row = formatting && row < SHARED_BAR_MIN;
+    let was = st.list_choices(st.open_note.as_ref().map(|n| n.rel.as_str()));
+    let mut lists = was;
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 2.0;
         if let Some(note) = st.open_note.as_ref().filter(|_| formatting && !own_row) {
-            editor::toolbar(ui, note, &mut st.editor, &tools, row - BAR_RIGHT_RESERVE, &st.keymap);
+            editor::toolbar(ui, note, &mut st.editor, &tools, row - BAR_RIGHT_RESERVE, &st.keymap, &mut lists);
         }
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
             ui.spacing_mut().item_spacing.x = 2.0;
@@ -1961,9 +1963,13 @@ fn note_bar(ui: &mut egui::Ui, st: &mut AppState, pal: &Palette, wide: bool, act
         if let Some(note) = st.open_note.as_ref() {
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 2.0;
-                editor::toolbar(ui, note, &mut st.editor, &tools, row, &st.keymap);
+                editor::toolbar(ui, note, &mut st.editor, &tools, row, &st.keymap, &mut lists);
             });
         }
+    }
+    if lists != was {
+        let rel = st.open_note.as_ref().map(|n| n.rel.clone());
+        st.set_list_choices(rel.as_deref(), was, lists);
     }
 }
 

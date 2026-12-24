@@ -12,8 +12,9 @@
 //! characters are never dropped: if nothing matches, the plain splice wins.
 use super::{
     classify, fence_depth, fenced_line, inline,
+    lists::{self, Nesting},
     reading::{decode_pipes, escaped_at, separator_row, table_cells},
-    Block, Face, Ink, List, Style,
+    Block, Face, Fences, Ink, List, Style,
 };
 use crate::notes::images::links::{apply, Edit};
 use crate::notes::lines;
@@ -880,6 +881,8 @@ pub(crate) enum FieldKind {
 pub(crate) struct Doc {
     pub src: String,
     pub blocks: Vec<Blk>,
+    /// Each block's level in a list, 0 for the outermost and other blocks.
+    pub levels: Vec<u8>,
     /// The note's line break.
     pub newline: &'static str,
 }
@@ -901,7 +904,7 @@ impl Doc {
         }
         let newline = if text.contains("\r\n") { "\r\n" } else { "\n" };
         let mut blocks = Vec::new();
-        let mut fence = None;
+        let mut fence = Fences::default();
         let mut i = 0;
         while i < lines.len() {
             let line = &text[lines[i].clone()];
@@ -1002,7 +1005,23 @@ impl Doc {
                 kind: Kind::Text(LineParts { style: LineStyle::default(), content: text.len()..text.len() }),
             });
         }
-        Doc { src: text.to_owned(), blocks, newline }
+        let mut nesting = Nesting::default();
+        let levels = blocks
+            .iter()
+            .map(|b| {
+                let line = &text[b.range.clone()];
+                match &b.kind {
+                    Kind::Text(LineParts { style: LineStyle { list: Some(list), .. }, .. }) => nesting.item(line, *list).min(usize::from(u8::MAX)) as u8,
+                    _ => {
+                        if !line.trim_start().is_empty() {
+                            nesting.other(line);
+                        }
+                        0
+                    }
+                }
+            })
+            .collect();
+        Doc { src: text.to_owned(), blocks, levels, newline }
     }
 
     /// The byte range just after a block, including its line break.
@@ -1175,18 +1194,18 @@ impl Doc {
         let body_end = close.as_ref().map_or(text.len(), |c| c.start).max(body_start);
         let Some(lines) = text.get(body_start..body_end) else { return text };
         let closes = |line: &str| {
-            let mut state = Some(fence);
+            let mut state = Fences::from(fence);
             fenced_line(line, &mut state);
             state.is_none()
         };
         if !lines.lines().any(closes) {
             return text;
         }
-        let run = |line: &str| line.trim_start_matches(' ').bytes().take_while(|&b| b == fence.0).count();
+        let run = |line: &str| line.trim_start_matches([' ', '\t']).bytes().take_while(|&b| b == fence.0).count();
         let longer = char::from(fence.0).to_string().repeat(lines.lines().map(run).max().unwrap_or(0) + 1);
         // A fence line's run of marks, to swap for the longer one.
         let marks = |line: Range<usize>| {
-            let at = line.end - text[line.clone()].trim_start_matches(' ').len();
+            let at = line.end - text[line.clone()].trim_start_matches([' ', '\t']).len();
             at..at + run(&text[line])
         };
         let mut edits = vec![Edit { range: marks(range.start..open_end), text: longer.clone() }];
@@ -2411,8 +2430,15 @@ pub(crate) fn split(doc: &Doc, key: FieldKey, sel: Range<usize>, continue_lists:
     let next_key = FieldKey::body(key.block + 1);
 
     if style.list.is_some() && n == 0 {
-        // An empty item ends the list.
+        // An empty item goes a level out; an outermost one ends the list.
         let caret = Caret::Field(key, 0);
+        if continue_lists {
+            let mut text = doc.src.clone();
+            let at = text[..b.range.start].chars().count();
+            if lists::step_out(&mut text, at).is_some() {
+                return Change { text, caret };
+            }
+        }
         return if continue_lists {
             Change { text: format!("{before}{after}"), caret }
         } else {
@@ -3576,6 +3602,12 @@ mod tests {
             assert_eq!(new.rich(key).content.text, typed, "{out:?}");
             assert!(out.starts_with(fences) && (text.matches(['`', '~']).count() == 3 || out.trim_end_matches("\nafter").ends_with(fences)), "{out:?}");
         }
+        // In a nested list item, with tabs.
+        let doc = Doc::parse("- a\n\t- b\n\t\t```\n\t\tx\n\t\t```");
+        let key = FieldKey::body(2);
+        let out = edit(&doc, key, 0..doc.rich(key).len(), "\t\t```", &Attr::default()).text;
+        assert_eq!(out, "- a\n\t- b\n\t\t````\n\t\t```\n\t\t````");
+        let key = FieldKey::body(0);
         // Code that doesn't close the block keeps its fences.
         let doc = Doc::parse("```\nlet a;\n```");
         assert_eq!(edit(&doc, key, 0..0, "``` x ", &Attr::default()).text, "```\n``` x let a;\n```");

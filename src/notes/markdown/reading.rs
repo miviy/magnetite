@@ -1,7 +1,7 @@
 //! Read-only rendering with live checkboxes and explicitly activated links.
 use std::ops::Range;
 
-use super::{classify, fenced_line, inline, Block, Face, Ink, List, Span, Style};
+use super::{classify, fenced_line, inline, lists::Nesting, Block, Face, Fences, Ink, List, Span, Style};
 use crate::model::ImageDisplay;
 use crate::notes::images::{
     links,
@@ -362,7 +362,8 @@ pub(crate) fn render(
     });
     let mut input = text.split_inclusive('\n').enumerate().peekable();
     let mut offset = 0;
-    let mut fence = None;
+    let mut fence = Fences::default();
+    let mut nesting = Nesting::default();
     while let Some((index, line)) = input.next() {
         let start = offset;
         offset += line.chars().count();
@@ -371,6 +372,7 @@ pub(crate) fn render(
         let area = ui
             .vertical(|ui| {
                 if code {
+                    nesting.other(line);
                     // Code inside a block quote is shown without its quote markers.
                     let depth = super::fence_depth(fence);
                     let mut code = String::new();
@@ -412,6 +414,7 @@ pub(crate) fn render(
                 }
                 let b = classify(line);
                 let body = &line[b.indent + b.prefix..];
+                let level = nesting.line(line).unwrap_or(0);
                 match b.kind {
                     Block::Rule if ruled => {
                         // A line of its own, the break drawn over its rule.
@@ -435,7 +438,7 @@ pub(crate) fn render(
                     Block::Item(list, checked) => {
                         ui.horizontal_top(|ui| {
                             ui.add_space(
-                                (b.indent as f32 * style.size * 0.45)
+                                (level as f32 * style.size * style.lists.step)
                                     .min(ui.available_width() / 3.0),
                             );
                             match list {
@@ -459,7 +462,11 @@ pub(crate) fn render(
                                     );
                                 }
                                 List::Bullet => {
-                                    ui.colored_label(style.accent, "•");
+                                    // Text starts where the text of a formatted note does.
+                                    let size = egui::vec2(style.size * 1.4 - ui.spacing().item_spacing.x, style.line_height(ui));
+                                    let (rect, _) = ui.allocate_exact_size(size.max(egui::Vec2::ZERO), Sense::hover());
+                                    let center = rect.left_center() + egui::vec2(style.size * 0.63, 0.0);
+                                    style.lists.bullets.at(level).paint(ui.painter(), center, style.size, style.accent);
                                 }
                             }
                             ui.with_layout(Layout::top_down(Align::Min), |ui| {

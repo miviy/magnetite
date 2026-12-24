@@ -7,7 +7,7 @@
 
 use eframe::egui::{self, Align, Layout, RichText, Ui};
 
-use super::controls::{button, choice, menu, own_row, percent, rows_card, slider, switch, CONTROL_W};
+use super::controls::{bullet_menu, button, choice, menu, own_row, percent, rows_card, slider, switch, CONTROL_W};
 use super::SettingsTab;
 use crate::icons::{self, Icon};
 use crate::model::{Id, ListOwn, Settings, SortBy, ViewMode, NOTE_FONT_SIZE, NOTE_WIDTH};
@@ -109,7 +109,8 @@ fn dialog(ctx: &egui::Context, title: &str, name: &str, what: &str, any: bool, r
         ui.add(egui::Label::new(RichText::new(name).color(weak)).truncate());
         ui.add_space(8.0);
         let room = (size.y - 230.0).max(80.0);
-        egui::ScrollArea::vertical().max_height(room).show(ui, |ui| rows_card(ui, rows));
+        // Its full height at once, instead of growing over a few frames.
+        egui::ScrollArea::vertical().max_height(room).min_scrolled_height(room).show(ui, |ui| rows_card(ui, rows));
         ui.add_space(8.0);
         let about = format!("These apply to this {what} only. Anything you don't change follows the app's settings.");
         ui.add(egui::Label::new(RichText::new(about).small().color(weak)).wrap());
@@ -138,6 +139,10 @@ fn note_rows(ui: &mut Ui, own: &mut NoteOwn, app: &Settings, format: Format) {
     own_row(ui, "Margins", &mut own.margins, app.note_margins, super::notes::page_margins);
     own_row(ui, "Document zoom", &mut own.zoom, app.note_zoom, |ui, v| percent(ui, v, ZOOM));
     own_row(ui, "Notebook paper", &mut own.paper, app.editor_notebook_paper, |ui, v| switch(ui, v, "Notebook paper"));
+    if format == Format::Markdown {
+        own_row(ui, "Bullet style", &mut own.bullets, app.editor_bullets, bullet_menu);
+        own_row(ui, "Cross out finished items", &mut own.cross_out, app.editor_cross_out, |ui, v| switch(ui, v, "Cross out finished items"));
+    }
     if format.has_outline() {
         own_row(ui, "Heading outline", &mut own.outline, app.editor_show_outline, |ui, v| switch(ui, v, "Heading outline"));
     }
