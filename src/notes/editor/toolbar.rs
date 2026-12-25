@@ -5,7 +5,7 @@ use crate::icons::{self, Icon};
 use crate::notes::bullets::{self, ListChoices};
 use crate::notes::format::Format;
 use crate::notes::lines::Case;
-use crate::notes::markdown::List;
+use crate::notes::markdown::{rich, List};
 use crate::shortcuts::{Action as Shortcut, Chord, Keymap};
 
 /// Which history buttons have something to do.
@@ -43,6 +43,39 @@ impl HistoryAction {
     fn keys(self) -> String {
         let modifiers = egui::Modifiers { shift: self == Self::Redo, ..egui::Modifiers::COMMAND };
         Chord::from_event(egui::Key::Z, modifiers).map(|chord| chord.label()).unwrap_or_default()
+    }
+}
+
+/// The styles at the caret, or that all of the selection has.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) struct On {
+    /// The paragraph style (0 = body text).
+    pub level: u8,
+    pub list: Option<List>,
+    /// Bold and the like, as [`rich::Attr::marks`].
+    pub marks: u8,
+    pub link: bool,
+    /// The format painter.
+    pub painting: bool,
+}
+
+impl On {
+    /// Whether `tool`'s button shows as pressed.
+    fn has(self, tool: Tool) -> bool {
+        match tool {
+            Tool::Bold => self.marks & rich::BOLD != 0,
+            Tool::Italic => self.marks & rich::ITALIC != 0,
+            Tool::Strikethrough => self.marks & rich::STRIKE != 0,
+            Tool::Code => self.marks & rich::CODE != 0,
+            Tool::Highlight => self.marks & rich::MARK != 0,
+            Tool::Bullets => self.list == Some(List::Bullet),
+            Tool::Numbers => self.list == Some(List::Number),
+            Tool::Checklist => self.list == Some(List::Task),
+            Tool::Quote => self.list == Some(List::Quote),
+            Tool::Link => self.link,
+            Tool::Painter => self.painting,
+            _ => false,
+        }
     }
 }
 
@@ -265,21 +298,19 @@ fn case_menu(ui: &mut egui::Ui, action: &mut Option<Action>) {
 
 /// The formatting controls for the note bar: the chosen `tools` that work in
 /// `format`, in order, as many as fit in `budget` points; the rest go into
-/// the plus menu. `level` is the caret line's paragraph style, `painting`
-/// whether the format painter is on, and `lists` the look its menus change.
-/// Returns the command the user picked.
-#[allow(clippy::too_many_arguments)]
+/// the plus menu. Those of the styles in `on` show as pressed; `lists` is
+/// the look its menus change. Returns the command the user picked.
 pub(super) fn show(
     ui: &mut egui::Ui,
     format: Format,
-    level: u8,
-    painting: bool,
+    on: On,
     tools: &[Tool],
     budget: f32,
     keymap: &Keymap,
     lists: &mut ListChoices,
 ) -> Option<Action> {
     let mut action = None;
+    let level = on.level;
     let widths: Vec<f32> = tools.iter().map(|t| width(ui, *t, format, level)).collect();
     let groups: Vec<u8> = tools.iter().map(|t| t.group()).collect();
     let shown = fitting(&widths, &groups, ui.spacing().item_spacing.x, budget);
@@ -312,8 +343,8 @@ pub(super) fn show(
                 egui::Popup::menu(&menu).show(|ui| case_menu(ui, &mut action));
                 continue;
             }
-            (_, Some(i)) => icons::button(ui, i, painting && tool == Tool::Painter, &tip),
-            (_, None) => icons::text_button(ui, letter(ui, tool, format), false, &tip),
+            (_, Some(i)) => icons::button(ui, i, on.has(tool), &tip),
+            (_, None) => icons::text_button(ui, letter(ui, tool, format), on.has(tool), &tip),
         };
         if response.clicked() {
             action = Some(if tool == Tool::Painter && response.double_clicked() { Action::KeepPainting } else { Action::Tool(tool) });
@@ -348,8 +379,7 @@ pub(super) fn show(
                             .0
                     }
                     _ => {
-                        let on = painting && tool == Tool::Painter;
-                        let response = ui.add(egui::Button::new(label).selected(on).shortcut_text(keys(keymap, tool)));
+                        let response = ui.add(egui::Button::new(label).selected(on.has(tool)).shortcut_text(keys(keymap, tool)));
                         if response.clicked() {
                             action = Some(Action::Tool(tool));
                         }

@@ -537,12 +537,17 @@ fn backticks(text: &str) -> HashMap<usize, usize> {
     next_by_start
 }
 
+/// Whether `c` can't be in a web address.
+fn ends_url(c: char) -> bool {
+    c.is_whitespace() || matches!(c, '<' | '>' | ']' | '\'' | '"')
+}
+
 fn bare_url(tail: &str) -> Option<&str> {
     if !tail.starts_with("http://") && !tail.starts_with("https://") {
         return None;
     }
     let end = tail
-        .find(|c: char| c.is_whitespace() || matches!(c, '<' | '>' | ']' | '\'' | '"'))
+        .find(ends_url)
         .unwrap_or(tail.len());
     let mut url = tail[..end].trim_end_matches(['.', ',', ';', ':', '!', '?']);
     let open = url.bytes().filter(|&c| c == b'(').count();
@@ -728,7 +733,18 @@ fn inline<'a>(s: &'a str, mut emit: impl FnMut(Span<'a>)) {
             plain = pos;
             continue;
         }
-        if let Some(link) = bare_url(tail) {
+        let mut link = bare_url(tail);
+        if link.is_some() {
+            // Marks that end a style begun before the address aren't in it.
+            let mut open = openings.map(|at| at.is_some());
+            while let Some((n, rest)) = link.and_then(|link| {
+                (0..MARKERS.len()).filter(|&n| open[n]).find_map(|n| Some((n, link.strip_suffix(MARKERS[n])?)))
+            }) {
+                open[n] = false;
+                link = bare_url(rest);
+            }
+        }
+        if let Some(link) = link {
             finish_plain!();
             push!(link, Ink::Link(link));
             pos += link.len();
@@ -1531,6 +1547,21 @@ mod tests {
         assert_eq!(link_at("<https://example.test>", 3).as_deref(), Some("https://example.test"));
         let many = "<https://example.test ".repeat(200) + ">";
         assert_eq!(link_at(&many, 3).as_deref(), Some("https://example.test"));
+    }
+
+    #[test]
+    fn a_style_around_a_web_address_ends_after_it() {
+        for (s, target) in [
+            ("**https://a.test/b.**", "https://a.test/b"),
+            ("_a ***https://a.test/b***_", "https://a.test/b"),
+            ("==https://a.test/?q=b==, c", "https://a.test/?q=b"),
+            ("a* https://a.test/*, **b**", "https://a.test/*"),
+            ("*see https://a.test/**", "https://a.test/*"),
+            ("==https://a.test/?q=YWI====", "https://a.test/?q=YWI=="),
+        ] {
+            assert_eq!(link_at(s, s.find("http").unwrap()).as_deref(), Some(target));
+        }
+        assert_eq!(visible("_a ***https://a.test/b***_"), "a https://a.test/b");
     }
 
     #[test]

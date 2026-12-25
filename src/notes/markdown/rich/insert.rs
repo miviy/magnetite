@@ -140,18 +140,16 @@ pub(crate) fn unformatted(src: &str) -> String {
     out
 }
 
-/// Insert `pasted` over `range` as the text it is, in the style around it.
-/// In a list each line becomes an item with `continue_lists`.
-pub(crate) fn plain(doc: &Doc, key: FieldKey, range: Range<usize>, pasted: &str, continue_lists: bool) -> Change {
+/// Insert `pasted` over `range` as the text it is, styled as `attr`. In a
+/// list each line becomes an item with `continue_lists`.
+pub(crate) fn plain(doc: &Doc, key: FieldKey, range: Range<usize>, pasted: &str, attr: &Attr, continue_lists: bool) -> Change {
     let kind = doc.field_kind(key);
-    let content = doc.rich(key).content;
-    let attr = typing_attr(&content, &range);
     if kind == Some(FieldKind::Literal) {
-        return edit(doc, key, range, &lines::with_newlines(pasted, doc.newline), &attr);
+        return edit(doc, key, range, &lines::with_newlines(pasted, doc.newline), attr);
     }
     let text = pasted.replace("\r\n", "\n").replace('\r', "\n");
     let Some(Kind::Text(at)) = doc.blocks.get(key.block).map(|b| &b.kind).filter(|_| text.contains('\n')) else {
-        return edit(doc, key, range, &text.replace('\n', " "), &attr);
+        return edit(doc, key, range, &text.replace('\n', " "), attr);
     };
     // A link or code doesn't go on over lines.
     let attr = Attr { marks: attr.marks & EMPHASIS, ..Attr::default() };
@@ -232,8 +230,17 @@ pub(crate) fn source(text: &str, range: Range<usize>, pasted: &str) -> (Range<us
     (range, format!("{lead}{out}{tail}"))
 }
 
+/// `pasted` as it goes on with a line or cell: without a marker of its own.
+pub(crate) fn going_on<'a>(doc: &Doc, key: FieldKey, pasted: &'a str) -> Cow<'a, str> {
+    if doc.field_kind(key) == Some(FieldKind::Cell) {
+        // A cell's source has its pipes decoded.
+        return Cow::Owned(decode_pipes(&pasted.replace("\r\n", " ").replace(['\r', '\n'], " ")).into_owned());
+    }
+    lines::with_newlines(joining(doc, key, pasted).unwrap_or(pasted), "\n")
+}
+
 /// Put the inline Markdown `pasted` into a line or cell.
-fn inline(doc: &Doc, key: FieldKey, range: Range<usize>, pasted: &str) -> Change {
+pub(crate) fn inline(doc: &Doc, key: FieldKey, range: Range<usize>, pasted: &str) -> Change {
     let rich = doc.rich(key);
     let range = range.start.min(rich.len())..range.end.min(rich.len());
     let new = pasted_text(pasted);
@@ -244,7 +251,9 @@ fn inline(doc: &Doc, key: FieldKey, range: Range<usize>, pasted: &str) -> Change
     let typed = range.start..range.start + new.len();
     let cands = splices(&rich, &doc.field_source(key), &range, pasted);
     let loose = typed_plain(&want, typed.clone());
-    let text = write_field(doc, key, &want, rich.empty_links, cands, Unwritable::As(&loose));
+    // Links and pictures without text don't show in `want`.
+    let empty = rich.empty_links + parse_inline(pasted).empty_links;
+    let text = write_field(doc, key, &want, empty, cands, Unwritable::As(&loose));
     Change { text, caret: Caret::Field(key, typed.end) }
 }
 
@@ -382,7 +391,8 @@ mod tests {
 
     fn typed(text: &str, pasted: &str) -> String {
         let (doc, key, range) = at(text);
-        shown(plain(&doc, key, range, pasted, true))
+        let attr = typing_attr(&doc.rich(key).content, &range);
+        shown(plain(&doc, key, range, pasted, &attr, true))
     }
 
     #[test]

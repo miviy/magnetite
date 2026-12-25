@@ -214,6 +214,8 @@ pub(super) const INDEX: &[Entry] = &[
     e(T::Notes, "Writing", "Document zoom", "scale bigger smaller percent size page"),
     e(T::Notes, "Writing", "Pinch or scroll to zoom", "trackpad gesture mouse wheel ctrl command"),
     e(T::Notes, "Writing", "Notebook paper", "lines ruled lined"),
+    e(T::Notes, "Writing", "Format as you type", "markdown shortcuts autoformat automatic bold italic heading list checkbox stars"),
+    e(T::Notes, "Writing", "Format the word at the caret", "bold italic style word selection"),
     e(T::Notes, "Writing", "Select the line first", "select all whole note selection"),
     e(T::Notes, "Lists", "Bullet style", "bullets levels nested symbols dash star arrow square circle"),
     e(T::Notes, "Lists", "List indent", "bullets numbers checklist nested tab indentation spacing"),
@@ -438,6 +440,8 @@ pub(super) fn reset(tab: SettingsTab, s: &mut Settings, d: &Settings) {
             s.editor_list_indent = d.editor_list_indent;
             s.editor_cross_out = d.editor_cross_out;
             s.editor_continue_lists = d.editor_continue_lists;
+            s.editor_format_as_you_type = d.editor_format_as_you_type;
+            s.editor_format_word = d.editor_format_word;
             s.editor_select_line_first = d.editor_select_line_first;
             s.editor_paste_plain = d.editor_paste_plain;
             s.clear_headings = d.clear_headings;

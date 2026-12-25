@@ -15,6 +15,13 @@ pub(crate) struct Look {
     line: Option<(u8, Option<List>)>,
 }
 
+impl Look {
+    /// The look with these text styles instead.
+    pub(crate) fn with_marks(self, marks: u8) -> Look {
+        Look { marks, ..self }
+    }
+}
+
 /// What a command does to the formatting of the text selected.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Restyle {
@@ -25,7 +32,8 @@ pub(crate) enum Restyle {
 }
 
 impl Restyle {
-    fn marks(self) -> u8 {
+    /// The styles text gets, also what is typed at a caret it is used at.
+    pub(crate) fn marks(self) -> u8 {
         match self {
             Restyle::Clear { .. } => 0,
             Restyle::Paint { look, .. } => look.marks,
@@ -35,11 +43,6 @@ impl Restyle {
     /// Change one field's characters.
     pub(crate) fn field(self, doc: &Doc, key: FieldKey, range: Range<usize>) -> Change {
         set_marks(doc, key, range, self.marks(), matches!(self, Restyle::Clear { links: true, .. }))
-    }
-
-    /// What text typed at a caret it is used at looks like.
-    pub(crate) fn typing(self) -> Attr {
-        Attr { marks: self.marks(), ..Attr::default() }
     }
 
     /// The change to the lines themselves. `whole`: all of each is selected.

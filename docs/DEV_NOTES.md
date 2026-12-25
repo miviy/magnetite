@@ -1041,14 +1041,27 @@ numbers in place.
   the editor's own history of text splices (500 steps / 8 MB); switching modes or a change from
   outside starts it over, except changes it records (`changed_outside`: picture drops and menus,
   a box ticked in reading view).
+* Two things turn typed Markdown into formatting, each as its own undo step and both off with
+  `editor_format_as_you_type`: `autoformat` a marker at the start of a line (`rich::shortcut`,
+  also in a list item, which changes its kind), and `autostyle` marks around text, when their last
+  character is typed (`Next::name`: a letter typed right after underscores, or after marks in a web
+  address, shows they are part of a name such as `_foo_bar` or of the address, so `commit` puts
+  them back).
+  `rich::Typed` finds those, only where Markdown would (not in a word, after a backslash, or in
+  code or a link still being typed), and gives up when the result wouldn't read as what was meant.
+* A style turned on for what is typed next is `Formatted::pending`. It stays on while typing goes
+  on, and `Next::from` keeps the spaces typed since: Markdown can't style a space at the end of a
+  line, so those join the style with the next word. Moving the caret or undoing drops it.
+* What the toolbar shows as on is `Formatted::styles_on`, looked up again only when the text, the
+  selection or the pending style changed.
 * A selection inside one field is its `TextEdit`'s own. One over several fields is
   `Focus::Span(rich::Span)`: two `Spot`s (a field and a visible position in it), where selecting
   started and where it is now. No field is live then, so nothing draws a caret, and an invisible
   widget holds the keyboard focus. Inside one table it is the rectangle of cells between its ends;
   a table reached from outside, a divider or a line of pictures is taken whole.
   `Span::whole` (Select all) sets `all`, which takes the markers too: a note of one heading or
-  one table is then all gone, not only its text or cells. Formatting such a note works on what is
-  `inside` the markers.
+  one table is then all gone, not only its text or cells. Links and Shift with the arrow keys work
+  on what is `inside` them.
   `editor/formatted/selection.rs` moves and draws it (`select_spots` picks the right kind of
   selection for any two spots, `drag_select` follows a held mouse button, `extend` is Shift with
   the arrow keys), and `markdown/rich/span.rs` does its edits on the Markdown: `delete_span`,

@@ -162,6 +162,7 @@ impl Formatted {
         if line_first && matches!(self.sel.focus, Focus::Field(_)) && self.sel.range != (0..n) {
             self.sel.range = 0..n;
             self.sel.back = false;
+            self.pending = None;
             self.push_cursor = true;
             return;
         }
@@ -470,9 +471,8 @@ impl Formatted {
         self.delete(cx, EditKind::Typing);
         let lines = matches!(self.sel.focus, Focus::Field(key) if self.doc.field_kind(key) == Some(FieldKind::Line));
         if lines && start.at < first.len() && !cx.note.text.is_empty() {
-            let mut style = first.attr[start.at].clone();
-            style.link = None;
-            self.pending = Some(style).filter(|s| *s != self.content.inherit(self.sel.range.start));
+            let from = self.sel.range.start;
+            self.pending = Some(Next::new(first.attr[start.at].marks, from, false)).filter(|next| next.marks != self.content.inherit(from).marks);
         }
         // Empty table cells had nothing to take out.
         if self.version != version {
@@ -480,18 +480,24 @@ impl Formatted {
         }
     }
 
-    /// The source bytes whose lines a line command changes. A line the
-    /// selection only reaches the start of is left out. None when no line
-    /// of text is selected: tables, code and dividers stay as they are.
+    /// The blocks a line command goes over. A line the selection only
+    /// reaches the start of is left out.
+    pub(super) fn covered(&self, span: &Span) -> std::ops::RangeInclusive<usize> {
+        let (start, end) = span.ends();
+        let short = end.at == 0 && self.doc.line(end.key.block).is_some() && end.key.block > start.key.block;
+        start.key.block..=if short { end.key.block - 1 } else { end.key.block }
+    }
+
+    /// The source bytes whose lines a line command changes. None when no
+    /// line of text is selected: tables, code and dividers stay as they are.
     pub(super) fn selected_lines(&self) -> Option<Range<usize>> {
         match self.sel.focus {
             Focus::Field(key) => Some(self.doc.offset(key, self.sel.range.start)..self.doc.offset(key, self.sel.range.end)),
             Focus::Span(span) if span.cells().is_none() => {
-                let (start, end) = span.ends();
                 let r = span.source(&self.doc);
-                let short = end.at == 0 && self.doc.line(end.key.block).is_some() && end.key.block > start.key.block;
-                let last = if short { end.key.block - 1 } else { end.key.block };
-                let lines = self.doc.blocks.get(start.key.block..=last)?;
+                let covered = self.covered(&span);
+                let short = covered.end() < span.blocks().end();
+                let lines = self.doc.blocks.get(covered)?;
                 let end = if short { lines.last()?.range.end } else { r.end };
                 lines.iter().any(|b| matches!(b.kind, Kind::Text(_))).then(|| r.start..end.max(r.start))
             }

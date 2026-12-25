@@ -62,6 +62,12 @@ pub(super) fn page(ui: &mut Ui, s: &mut Settings, d: &Settings) {
         switch_row(ui, "Pinch or scroll to zoom", Some(help), &mut s.note_zoom_pointer, d.note_zoom_pointer);
         let help = "Rule the page like notebook paper. Only drawn: nothing is added to the note.";
         switch_row(ui, "Notebook paper", Some(help), &mut s.editor_notebook_paper, d.editor_notebook_paper);
+        let help = "Markdown you type, like # or - at the start of a line and **bold** or `code` in it, becomes what it stands for. \
+                    Undo brings back what you typed. For formatted editing.";
+        switch_row(ui, "Format as you type", Some(help), &mut s.editor_format_as_you_type, d.editor_format_as_you_type);
+        let help = "With nothing selected, Bold and the other styles change the word you're in. \
+                    Off, they are for what you type next. For formatted editing.";
+        switch_row(ui, "Format the word at the caret", Some(help), &mut s.editor_format_word, d.editor_format_word);
         let help = "Select all takes the line, table cell or block of code you're in first, and the whole note the second time. \
                     Off, it takes the whole note right away. For formatted editing.";
         switch_row(ui, "Select the line first", Some(help), &mut s.editor_select_line_first, d.editor_select_line_first);

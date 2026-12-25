@@ -1359,6 +1359,12 @@ pub struct Settings {
     /// Select all takes the caret's line (or table cell) first, and the
     /// whole note when it's already selected.
     pub editor_select_line_first: bool,
+    /// Turn Markdown typed in formatted editing ("# ", "[ ] ", "**bold**")
+    /// into what it stands for.
+    pub editor_format_as_you_type: bool,
+    /// Bold and the like, with nothing selected, change the word the caret
+    /// is in instead of what is typed next.
+    pub editor_format_word: bool,
     /// Pastes leave out the formatting of what was copied (Shift swaps it).
     pub editor_paste_plain: bool,
     /// Clear formatting also turns headings into text,
@@ -1719,6 +1725,8 @@ impl Default for Settings {
             day_reminder_hour: 9,
             new_task_details: true,
             editor_select_line_first: false,
+            editor_format_as_you_type: true,
+            editor_format_word: true,
             editor_paste_plain: false,
             clear_headings: true,
             clear_lists: false,

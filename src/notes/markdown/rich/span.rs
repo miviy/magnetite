@@ -97,25 +97,24 @@ impl Span {
     /// The fields it covers with their selected visible characters, in the
     /// note's order. Dividers and lines of pictures have none.
     pub(crate) fn fields(&self, doc: &Doc) -> Vec<(FieldKey, Range<usize>)> {
-        let mut out = Vec::new();
-        for block in self.blocks() {
-            let mut add = |key: FieldKey, cell: bool| {
-                if let Some(r) = self.in_field(key, cell) {
-                    let n = doc.rich(key).len();
-                    out.push((key, r.start.min(n)..r.end.min(n)));
-                }
+        self.each_field(doc).collect()
+    }
+
+    /// [`Self::fields`] one at a time, for a look at the first few of many.
+    pub(crate) fn each_field<'a>(&'a self, doc: &'a Doc) -> impl Iterator<Item = (FieldKey, Range<usize>)> + 'a {
+        let keys = self.blocks().flat_map(|block| {
+            let (cell, rows) = match doc.blocks.get(block).map(|b| &b.kind) {
+                Some(Kind::Table(t)) => (true, t.rows.iter().map(|r| r.cells.len().min(t.cols)).collect()),
+                Some(Kind::Text(_) | Kind::Code(_) | Kind::Raw) => (false, vec![1]),
+                Some(Kind::Rule | Kind::Image) | None => (false, Vec::new()),
             };
-            match doc.blocks.get(block).map(|b| &b.kind) {
-                Some(Kind::Table(t)) => {
-                    for (row, r) in t.rows.iter().enumerate() {
-                        (0..r.cells.len().min(t.cols)).for_each(|col| add(FieldKey { block, row, col }, true));
-                    }
-                }
-                Some(Kind::Text(_) | Kind::Code(_) | Kind::Raw) => add(FieldKey::body(block), false),
-                Some(Kind::Rule | Kind::Image) | None => {}
-            }
-        }
-        out
+            rows.into_iter().enumerate().flat_map(move |(row, cols)| (0..cols).map(move |col| (FieldKey { block, row, col }, cell)))
+        });
+        keys.filter_map(|(key, cell)| {
+            let r = self.in_field(key, cell)?;
+            let n = doc.rich(key).len();
+            Some((key, r.start.min(n)..r.end.min(n)))
+        })
     }
 
     /// The note's bytes it covers. An end at the start of a line takes the
@@ -332,26 +331,31 @@ pub(crate) fn copy_span(doc: &Doc, span: &Span) -> String {
     out
 }
 
-/// Paste Markdown whose first line has a marker of its own ("- milk") into a
-/// text line, or `None` when it goes in as it is. An item or heading takes
+/// Pasted Markdown whose first line has a marker of its own ("- milk") as it
+/// goes on with a text line, without the marker, or `None` when it goes in
+/// as it is.
+pub(crate) fn joining<'a>(doc: &Doc, key: FieldKey, pasted: &'a str) -> Option<&'a str> {
+    let first = pasted.split('\n').next().unwrap_or("").trim_end_matches('\r');
+    let own = super::parse_line(first);
+    let listed = doc.line(key.block)?.style.list.is_some();
+    let marker = own.style != LineStyle::default() && !is_fence_line(first);
+    (marker && (listed || pasted.contains('\n'))).then(|| &pasted[own.content.start..])
+}
+
+/// Paste such Markdown into a text line, or `None` when it goes in as it is. An item or heading takes
 /// pasted items without doubling their marker (`- - milk`): lines pasted at
 /// its start come in place of its marker, or above it when they end with a
 /// line break, and text pasted further in goes on with the line.
 pub(crate) fn paste_items(doc: &Doc, key: FieldKey, range: Range<usize>, pasted: &str) -> Option<Change> {
-    let first = pasted.split('\n').next().unwrap_or("").trim_end_matches('\r');
-    let own = super::parse_line(first);
+    let joining = joining(doc, key, pasted)?;
     let target = doc.line(key.block)?;
-    let several = pasted.contains('\n');
-    if own.style == LineStyle::default() || is_fence_line(first) || (!several && target.style.list.is_none()) {
-        return None;
-    }
     if !range.is_empty() {
         let without = super::edit(doc, key, range.clone(), "", &super::Attr::default());
         return paste_items(&Doc::parse(&without.text), key, range.start..range.start, pasted)
             .or_else(|| Some(super::paste(&Doc::parse(&without.text), key, range.start..range.start, pasted)));
     }
-    if range.start > 0 || !several {
-        return Some(super::paste(doc, key, range, &pasted[own.content.start..]));
+    if range.start > 0 || !pasted.contains('\n') {
+        return Some(super::paste(doc, key, range, joining));
     }
     if target.style == LineStyle::default() {
         return None;

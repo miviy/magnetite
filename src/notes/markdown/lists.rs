@@ -295,7 +295,7 @@ pub(crate) fn shift(text: &mut String, selection: Range<usize>, deeper: bool) ->
         return selection;
     }
     let selection = apply(text, r, edits);
-    number(&before, text, selection)
+    number(&before, text, selection, None)
 }
 
 /// The indentation `line` gets one level deeper or less deep, after the
@@ -360,6 +360,12 @@ fn previous(lines: &[Line]) -> Vec<Option<usize>> {
 /// `before`: what is nested in them moves in as far as their wider markers
 /// need, and the numbers count level by level.
 pub(crate) fn numbered(before: &str, text: &mut String, selection: Range<usize>) -> Range<usize> {
+    numbered_from(before, text, selection, None)
+}
+
+/// [`numbered`], but line `typed` keeps the number it has, given on purpose,
+/// and those after it go on from there.
+pub(crate) fn numbered_from(before: &str, text: &mut String, selection: Range<usize>, typed: Option<usize>) -> Range<usize> {
     struct Parent {
         from: usize,
         to: usize,
@@ -412,14 +418,14 @@ pub(crate) fn numbered(before: &str, text: &mut String, selection: Range<usize>)
         let r = byte_range(text, selection);
         apply(text, r, edits)
     };
-    number(before, text, selection)
+    number(before, text, selection, typed)
 }
 
 /// Number the items of `text` whose place in a numbered list isn't what it
 /// was in `before`, a version with the same lines, and those that follow
 /// them. Lists that nothing moved in or out of keep their numbers, whatever
-/// they are.
-fn number(before: &str, text: &mut String, selection: Range<usize>) -> Range<usize> {
+/// they are. So does line `typed`.
+fn number(before: &str, text: &mut String, selection: Range<usize>, typed: Option<usize>) -> Range<usize> {
     let mut edits = Vec::new();
     {
         let (was, now) = (scan(before), scan(text));
@@ -446,6 +452,7 @@ fn number(before: &str, text: &mut String, selection: Range<usize>) -> Range<usi
         for (i, line) in now.iter().enumerate() {
             let What::Item { number: Some(n), .. } = line.what else { continue };
             let value = match now_after[i] {
+                _ if typed == Some(i) => n,
                 Some(p) => match new[p] {
                     Some(last) if was_after[i] == Some(p) && old(i).is_some() => {
                         // The same neighbours: the same distance.

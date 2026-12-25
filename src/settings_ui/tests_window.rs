@@ -154,7 +154,7 @@ impl Window {
     }
 
     fn scroll_until(&mut self, label: &str, step: f32) {
-        for _ in 0..16 {
+        for _ in 0..40 {
             // A two-line row can show its label before the centre of
             // the switch beside it has scrolled into the clickable area.
             let reachable = controls::CONTROLS.with(|controls| {
