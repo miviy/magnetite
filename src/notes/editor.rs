@@ -4088,12 +4088,24 @@ mod tests {
 
     #[test]
     fn text_goes_beside_a_picture_in_the_reading_view() {
+        // Until the worker has looked for all the pictures of the note.
+        let settle = |h: &mut Harness| {
+            let end = std::time::Instant::now() + std::time::Duration::from_secs(20);
+            loop {
+                h.frame(vec![], Modifiers::NONE);
+                let cards = h.shapes.iter().filter(|s| matches!(&s.shape, egui::Shape::Text(t) if t.galley.text().contains("gone"))).count();
+                if cards == h.note.text.matches("![").count() {
+                    break;
+                }
+                assert!(std::time::Instant::now() < end, "{cards} pictures shown of {:?}", h.note.text);
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            h.frame(vec![], Modifiers::NONE);
+        };
         let words = "Cells are the smallest unit of life. ".repeat(20);
         let mut h = Harness::new(&format!("![Missing|left](gone.png)\n{words}\n- An item\n> A quote\n\n```\nlet g = 1;\n```\nEnd.\n"));
         h.editor.reading = true;
-        for _ in 0..3 {
-            h.frame(vec![], Modifiers::NONE);
-        }
+        settle(&mut h);
         let left = h.text("End.").0.x;
         let (pos, galley) = h.text("Cells are");
         assert!((pos.x - left).abs() < 0.1, "the rows below it start at the edge");
@@ -4101,39 +4113,27 @@ mod tests {
         assert!(galley.rows.iter().all(|r| r.pos.x + r.size.x <= 800.0));
         // With the setting off it is on a line of its own.
         h.settings.image_beside = false;
-        for _ in 0..3 {
-            h.frame(vec![], Modifiers::NONE);
-        }
+        settle(&mut h);
         assert!(h.text("Cells are").1.rows.iter().all(|r| r.pos.x == 0.0));
         // An item's mark goes beside its own picture.
         let mut h = Harness::new("1. ![Missing|left](gone.png) Words\n");
         h.editor.reading = true;
-        for _ in 0..3 {
-            h.frame(vec![], Modifiers::NONE);
-        }
+        settle(&mut h);
         let (words, mark) = (h.text(" Words").1.rows[0].pos.x, h.text("1.").0.x);
         assert!(words > 100.0 && mark > 100.0, "{words} {mark}");
         // A picture without a side before it still shows.
-        let shown = |h: &Harness| h.shapes.iter().filter(|s| matches!(&s.shape, egui::Shape::Text(t) if t.galley.text().contains("gone"))).count();
         let mut h = Harness::new("- ![One](gone1.png) ![Two|left](gone2.png) Words\n");
         h.editor.reading = true;
-        for _ in 0..3 {
-            h.frame(vec![], Modifiers::NONE);
-        }
-        assert_eq!(shown(&h), 2);
+        settle(&mut h);
         // Text on the line of a picture that leaves no room goes below it.
         let mut h = Harness::new("![One|left](gone.png) ![Two|right](gone.png) Words that are beside nothing\n");
         h.editor.reading = true;
-        for _ in 0..3 {
-            h.frame(vec![], Modifiers::NONE);
-        }
+        settle(&mut h);
         assert_eq!(h.text("  Words").1.rows.len(), 1);
         // Only a picture and code: the code goes below the picture.
         let mut h = Harness::new("Start\n![Missing|right](gone.png)\n```\nlet g = 1;\n```\n![Missing|left](gone.png)\n- An item\nEnd.\n");
         h.editor.reading = true;
-        for _ in 0..3 {
-            h.frame(vec![], Modifiers::NONE);
-        }
+        settle(&mut h);
         let start = h.text("Start").0;
         assert!(h.text("let g").0.y - start.y > 60.0);
         assert!(h.text("An item").1.rows[0].pos.x > 100.0 && h.text("End.").1.rows[0].pos.x > 100.0);
