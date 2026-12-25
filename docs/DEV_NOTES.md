@@ -298,6 +298,13 @@ Keep new UI consistent with these shared pieces instead of styling each view by 
   the wheel (the note graph) takes `AppState::wheel` instead. Ctrl/⌘+wheel is untouched
   (`InputState::zoom_delta`). Windows and X11 count a trackpad in parts of a notch, which is how it
   is told from a wheel there.
+* **Quick clicks** (`clicks.rs`). A tap on a trackpad, or any click in a slow frame, can press and
+  let go within one frame. egui then takes the click where the pointer is by the end of it, and
+  nothing sees the button held. `Clicks::prepare`, also called from `raw_input_hook`, leaves each
+  frame one press or release at most and hands on the rest in the next, which is drawn at once, with
+  the time and the modifiers it came with. So code that reacts to a press
+  (`is_pointer_button_down_on`) needs nothing for it. Tests that give a `Context` its input
+  themselves have to call it too, or send the press and the release apart.
 * **Save state** is a single indicator in the top bar (a quiet check mark, or "Saving…"), with the
   data folder or note path on hover. There is no separate status bar.
 
