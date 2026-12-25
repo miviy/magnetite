@@ -83,6 +83,11 @@ pub(super) fn page(ui: &mut Ui, s: &mut Settings, d: &Settings) {
         let help = "Enter after a bullet, number or checkbox starts the next one. Enter on an empty one goes out a level, then ends the list.";
         switch_row(ui, "Continue lists on Enter", Some(help), &mut s.editor_continue_lists, d.editor_continue_lists);
     });
+    group(ui, "Tables", |ui| {
+        let help = "Right-click a cell to put its column left, centred or right. \
+                    Off, every column is on the left. What a note already says is kept either way.";
+        switch_row(ui, "Column alignment", Some(help), &mut s.editor_align_columns, d.editor_align_columns);
+    });
     group(ui, "Formatting", |ui| {
         let keys = |key: Key| Chord::from_event(key, Modifiers::COMMAND | Modifiers::SHIFT).map(|c| c.label()).unwrap_or_default();
         let help = format!(

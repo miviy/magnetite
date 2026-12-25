@@ -6,8 +6,10 @@
 use std::borrow::Cow;
 use std::collections::VecDeque;
 
-use super::reading::{decode_pipes, separator_row, table_cells, unescape};
+use super::reading::{column_aligns, decode_pipes, separator_row, table_cells, unescape};
 use super::{classify, fenced_line, inline, lists::Nesting, Block, Fences, Ink, List, Span, Structure};
+use eframe::egui;
+
 use crate::notes::{
     bullets::{Bullet, ListLook},
     syntax::{self, Language, Tok},
@@ -76,8 +78,9 @@ const MAX_DEPTH: usize = 6;
 pub(crate) type Pictures<'a> = dyn FnMut(&str, &str) -> Option<String> + 'a;
 
 /// The HTML of `text` (the inside of `<body>`). `colour`: whether the code
-/// in it is in colour.
-pub(crate) fn body(text: &str, lists: ListLook, colour: bool, pictures: &mut Pictures<'_>) -> String {
+/// in it is in colour. `columns`: whether table columns
+/// are where the note puts them.
+pub(crate) fn body(text: &str, lists: ListLook, colour: bool, columns: bool, pictures: &mut Pictures<'_>) -> String {
     let mut out = String::with_capacity(text.len() * 2);
     let mut lines = text.split_inclusive('\n').peekable();
     let mut fence = Fences::default();
@@ -198,8 +201,14 @@ pub(crate) fn body(text: &str, lists: ListLook, colour: bool, pictures: &mut Pic
             Block::Table if starts_table(line, lines.peek().copied()) => {
                 let cols = table_cells(line).count();
                 out.push_str("<table>\n<tr>");
-                for cell in table_cells(line) {
-                    out.push_str("<th>");
+                let aligns = lines.peek().filter(|_| columns).map(|divider| column_aligns(divider)).unwrap_or_default();
+                let open = |tag: &str, col: usize| match aligns.get(col) {
+                    Some(egui::Align::Center) => format!("<{tag} style=\"text-align:center\">"),
+                    Some(egui::Align::Max) => format!("<{tag} style=\"text-align:right\">"),
+                    _ => format!("<{tag}>"),
+                };
+                for (col, cell) in table_cells(line).enumerate() {
+                    out.push_str(&open("th", col));
                     inline_html(&mut out, cell.trim(), true, pictures);
                     out.push_str("</th>");
                 }
@@ -210,7 +219,7 @@ pub(crate) fn body(text: &str, lists: ListLook, colour: bool, pictures: &mut Pic
                     out.push_str("<tr>");
                     let mut shown = 0;
                     for cell in table_cells(row).take(cols) {
-                        out.push_str("<td>");
+                        out.push_str(&open("td", shown));
                         inline_html(&mut out, cell.trim(), true, pictures);
                         out.push_str("</td>");
                         shown += 1;
@@ -411,7 +420,7 @@ mod tests {
     use crate::notes::bullets::Bullets;
 
     fn html(text: &str) -> String {
-        body(text, ListLook::default(), true, &mut |_, _| None)
+        body(text, ListLook::default(), true, true, &mut |_, _| None)
     }
 
     #[test]
@@ -463,7 +472,7 @@ mod tests {
     fn lists_print_with_the_chosen_look() {
         let text = "- one\n  - two\n    - three\n      - four\n- [x] done\n";
         let lists = ListLook { bullets: Bullets([Bullet::Star, Bullet::Dash, Bullet::Arrow]), cross_out: false, ..Default::default() };
-        let out = body(text, lists, true, &mut |_, _| None);
+        let out = body(text, lists, true, true, &mut |_, _| None);
         for item in ["\u{2605}\u{a0}</span>one", "\u{2013}\u{a0}</span>two", "\u{2192}\u{a0}</span>three", "\u{2605}\u{a0}</span>four"] {
             assert!(out.contains(item), "{item} in {out}");
         }
@@ -547,7 +556,13 @@ mod tests {
         assert!(out.contains(&format!("<pre class=\"code\"><code>{code}</code></pre>")), "{out}");
         // Without colours, or in no language there are colours for.
         let plain = "<pre class=\"code\"><code>let a = 1 &lt; 2;</code></pre>\n";
-        assert_eq!(body("```rust\nlet a = 1 < 2;\n```\n", ListLook::default(), false, &mut |_, _| None), plain);
+        let table = "| a | b | c |\n|:-:|--:|---|\n| 1 | 2 | 3 |\n| 4 |";
+        let print = |columns| body(table, ListLook::default(), true, columns, &mut |_, _| None);
+        let aligned = print(true);
+        assert!(aligned.contains("<th style=\"text-align:center\">a</th><th style=\"text-align:right\">b</th><th>c</th>"), "{aligned}");
+        assert_eq!(aligned.matches("<td style=\"text-align:right\">").count(), 1, "{aligned}");
+        assert!(!print(false).contains("text-align"));
+        assert_eq!(body("```rust\nlet a = 1 < 2;\n```\n", ListLook::default(), false, true, &mut |_, _| None), plain);
         assert_eq!(html("```\nlet a = 1 < 2;\n```\n"), plain);
         assert!(out.starts_with("<p>before</p>\n"));
         assert!(out.ends_with("<p>after</p>\n"));
@@ -571,7 +586,7 @@ mod tests {
     fn images_come_from_the_finder_or_show_their_alt_text() {
         let note = "Look: ![Cell|300](cell.png) and ![](gone.png)\n";
         let mut asked = Vec::new();
-        let out = body(note, ListLook::default(), true, &mut |alt, dest| {
+        let out = body(note, ListLook::default(), true, true, &mut |alt, dest| {
             asked.push((alt.to_owned(), dest.to_owned()));
             (dest == "cell.png").then(|| "<img src=\"data:image/png;base64,AA\">".to_owned())
         });

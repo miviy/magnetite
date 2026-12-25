@@ -1359,6 +1359,9 @@ pub struct Settings {
     /// Select all takes the caret's line (or table cell) first, and the
     /// whole note when it's already selected.
     pub editor_select_line_first: bool,
+    /// Table columns are drawn left, centred or right as the table's divider
+    /// row says; off, all of them left. Never changes a note.
+    pub editor_align_columns: bool,
     /// Turn Markdown typed in formatted editing ("# ", "[ ] ", "**bold**")
     /// into what it stands for.
     pub editor_format_as_you_type: bool,
@@ -1828,6 +1831,7 @@ impl Default for Settings {
             day_reminder_hour: 9,
             new_task_details: true,
             editor_select_line_first: false,
+            editor_align_columns: true,
             editor_format_as_you_type: true,
             editor_format_word: true,
             editor_paste_plain: false,

@@ -1132,6 +1132,23 @@ numbers in place.
   typed `[[name]]` or `[[name|text]]` becomes a link as its own undo step. Notebook paper rules
   come from the laid-out rows, table row bottoms and block bottoms.
 
+### Alignment
+
+* Only table columns can be left, centred or right. Markdown stores that in a table's divider row
+  (`:---`, `:---:`, `---:`), so other apps show it too and older versions of Magnetite keep it.
+* **Paragraphs can't be aligned, on purpose.** Markdown has no way to write it. HTML around a
+  paragraph (`<div align="center">`) shows as tags in many apps, and some, Obsidian among them, stop
+  reading the Markdown inside it: bold and links there become plain characters. A mark of our own
+  would be noise everywhere else.
+* `reading::column_aligns` reads the divider row for every view. `markdown::aligned` moves the lines
+  of a finished layout inside its width, so carets, clicks and selections need no special case
+  (egui's own `halign` puts lines on both sides of the origin). `TableOp::Align` rewrites only the
+  chosen columns' divider cells, as wide as they were.
+* The reading view learns a column's width by drawing it, so an aligned table is laid out once more
+  (`request_discard`) when its widths change. A table without alignment costs nothing extra.
+* `editor_align_columns` off (`Style::columns`, `Paper::columns`) draws every column on the left and
+  hides the menu items. It never changes a note.
+
 ### Pasting, clearing and copying formatting
 
 * egui only ever hands over the clipboard's plain text, so `clipboard::html` asks `arboard` for the

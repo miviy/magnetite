@@ -2458,6 +2458,64 @@ mod tests {
     }
 
     #[test]
+    fn tables_in_the_reading_view_follow_their_divider_row() {
+        let mut h = Harness::new("|Top|Head|\n|:-:|--:|\n|A cell with a long text|Another long text|\n|mid|end|\n");
+        h.editor.reading = true;
+        // Where the text of a cell starts and ends on screen.
+        let across = |h: &Harness, text: &str| {
+            fn find(shape: &egui::Shape, text: &str) -> Option<(f32, f32)> {
+                match shape {
+                    egui::Shape::Text(t) if t.galley.text() == text => {
+                        let row = &t.galley.rows[0];
+                        Some((t.pos.x + row.pos.x, t.pos.x + row.pos.x + row.size.x))
+                    }
+                    egui::Shape::Vec(v) => v.iter().find_map(|s| find(s, text)),
+                    _ => None,
+                }
+            }
+            h.shapes.iter().find_map(|c| find(&c.shape, text)).expect("drawn")
+        };
+        let middle = |(l, r): (f32, f32)| (l + r) / 2.0;
+        h.frame(Vec::new(), Modifiers::NONE);
+        h.frame(Vec::new(), Modifiers::NONE);
+        let (long, last) = (across(&h, "A cell with a long text"), across(&h, "Another long text"));
+        for text in ["Top", "mid"] {
+            assert!((middle(across(&h, text)) - middle(long)).abs() <= 1.0, "{text}");
+        }
+        for text in ["Head", "end"] {
+            assert!((across(&h, text).1 - last.1).abs() <= 1.0, "{text}");
+        }
+        // Zoomed out with long cells, the columns get narrower with the text.
+        let long = "word ".repeat(60);
+        let widest = |h: &Harness| h.shapes.iter().filter_map(|c| match &c.shape {
+            egui::Shape::Text(t) if t.galley.text().starts_with("word") => Some(t.pos.x + t.galley.rect.max.x),
+            _ => None,
+        }).fold(0.0, f32::max);
+        let mut z = Harness::new(&format!("|Top|Head|\n|--:|--:|\n|{long}|{long}|\n"));
+        z.editor.reading = true;
+        z.frame(Vec::new(), Modifiers::NONE);
+        z.frame(Vec::new(), Modifiers::NONE);
+        let wide = widest(&z);
+        z.settings.editor_max_width = 300.0;
+        for _ in 0..4 {
+            z.frame(Vec::new(), Modifiers::NONE);
+        }
+        let narrow = widest(&z);
+        let mut fresh = Harness::new(&format!("|Top|Head|\n|--:|--:|\n|{long}|{long}|\n"));
+        fresh.settings.editor_max_width = 300.0;
+        fresh.editor.reading = true;
+        for _ in 0..4 {
+            fresh.frame(Vec::new(), Modifiers::NONE);
+        }
+        assert!(narrow < wide && (narrow - widest(&fresh)).abs() <= 1.0, "{wide}, then {narrow}, not {}", widest(&fresh));
+        h.settings.editor_align_columns = false;
+        h.frame(Vec::new(), Modifiers::NONE);
+        h.frame(Vec::new(), Modifiers::NONE);
+        assert!((across(&h, "mid").0 - across(&h, "Top").0).abs() <= 1.0);
+        assert!((across(&h, "end").0 - across(&h, "Another long text").0).abs() <= 1.0);
+    }
+
+    #[test]
     fn code_blocks_in_the_reading_view_copy_and_scroll() {
         let long = "word ".repeat(80);
         let mut h = Harness::new(&format!("```rust\r\nfn a() {{}}\r\n{long}\r\n```\r\nend\r\n"));

@@ -12,7 +12,7 @@ use crate::{model::Settings, theme};
 use eframe::egui::{self, text::LayoutJob, Color32, FontId, Stroke, TextFormat};
 use std::{collections::HashMap, ops::Range};
 
-pub(crate) use reading::render;
+pub(crate) use reading::{aligned, aligned_at, render};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) enum List {
@@ -398,6 +398,8 @@ pub(crate) struct Style {
     pub(crate) highlight: Color32,
     pub(crate) find: Color32,
     pub(crate) lists: ListLook,
+    /// Table columns are where their divider row puts them.
+    pub(crate) columns: bool,
     pub(crate) code: code::Look,
 }
 
@@ -433,6 +435,7 @@ impl Style {
                 Color32::from_rgb(255, 202, 127)
             },
             lists: ListLook::default(),
+            columns: settings.editor_align_columns,
             code: code::Look::new(&theme::current(ui), theme::code_fill(&theme::current(ui), dark), size, &settings.code_blocks),
         }
     }
@@ -1369,6 +1372,7 @@ mod tests {
             highlight: Color32::YELLOW,
             find: Color32::GOLD,
             lists: Default::default(),
+            columns: true,
             code: code::Look::plain(16.0),
         }
     }
