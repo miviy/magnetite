@@ -7,10 +7,10 @@ pub(crate) mod lists;
 mod reading;
 pub(crate) mod rich;
 
-use super::{bullets::ListLook, code, syntax};
+use super::{bullets::ListLook, code, math::dollars, syntax};
 use crate::{model::Settings, theme};
 use eframe::egui::{self, text::LayoutJob, Color32, FontId, Stroke, TextFormat};
-use std::{collections::HashMap, ops::Range};
+use std::{borrow::Cow, collections::HashMap, ops::Range};
 
 pub(crate) use reading::{aligned, aligned_at, render};
 
@@ -124,9 +124,29 @@ pub(crate) struct Fences {
     /// That isn't read as code, so nothing up to the fence that ends it may
     /// start any.
     beside: Option<(usize, Fence)>,
+    /// How many of the lines to come are `$$`, by how many quotes they are in
+    /// (the last: that many or more). It starts and ends an equation of
+    /// several lines. Without one to end it, it is just text.
+    marks: [u32; 4],
 }
 
 impl Fences {
+    /// For the lines of `text`, from its start.
+    pub(crate) fn of(text: &str) -> Self {
+        let mut marks = [0; 4];
+        if dollars::enabled() && text.contains("$$") {
+            for depth in text.split('\n').filter(|line| line.contains("$$")).filter_map(marks_depth) {
+                marks[depth] += 1;
+            }
+        }
+        Self { marks, ..Self::default() }
+    }
+
+    /// Whether the open block, which `line` opened, is an equation.
+    pub(crate) fn equation(&self, line: &str) -> bool {
+        self.open.is_some_and(|f| f.0 == b'$' || (dollars::enabled() && fence_info(line) == "math"))
+    }
+
     /// No code block is open.
     pub(crate) fn is_none(&self) -> bool {
         self.open.is_none()
@@ -160,9 +180,15 @@ impl Fences {
     }
 }
 
+/// How many quotes a `$$` line is in, as [`Fences::marks`] counts them.
+fn marks_depth(line: &str) -> Option<usize> {
+    let (depth, rest) = quote_prefix(line);
+    dollars::is_marks(rest).then_some(usize::from(depth).min(3))
+}
+
 impl From<Fence> for Fences {
     fn from(open: Fence) -> Self {
-        Self { open: Some(open), beside: None }
+        Self { open: Some(open), ..Self::default() }
     }
 }
 
@@ -198,6 +224,9 @@ fn fence_marker(line: &str) -> Option<Fence> {
     let s = line.trim_start_matches([' ', '\t']);
     let column = lists::columns(&line[..line.len() - s.len()]);
     let first = *s.as_bytes().first()?;
+    if first == b'$' {
+        return (dollars::enabled() && dollars::is_marks(s)).then_some(Fence(first, 2, depth, column));
+    }
     if !matches!(first, b'`' | b'~') {
         return None;
     }
@@ -212,7 +241,7 @@ fn fence_marker(line: &str) -> Option<Fence> {
 /// four columns further in doesn't.
 fn ends_fence(line: &str, open: Fence) -> bool {
     fence_marker(line).is_some_and(|mark| {
-        mark.0 == open.0 && mark.1 >= open.1 && mark.2 == open.2 && mark.3 <= open.3 + 3 && quote_prefix(line).1.trim().len() == mark.1
+        mark.0 == open.0 && mark.1 >= open.1 && mark.2 == open.2 && (mark.3 <= open.3 + 3 || mark.0 == b'$') && quote_prefix(line).1.trim().len() == mark.1
     })
 }
 
@@ -220,6 +249,11 @@ fn ends_fence(line: &str, open: Fence) -> bool {
 /// fenced code block (including its fence lines). A fence opened inside a
 /// block quote ends with the quote.
 pub(super) fn fenced_line(line: &str, state: &mut Fences) -> bool {
+    if state.marks != [0; 4] {
+        if let Some(depth) = marks_depth(line) {
+            state.marks[depth] = state.marks[depth].saturating_sub(1);
+        }
+    }
     if let Some(open) = state.open {
         if open.2 > 0 && quote_prefix(line).0 < open.2 {
             state.open = None;
@@ -234,26 +268,26 @@ pub(super) fn fenced_line(line: &str, state: &mut Fences) -> bool {
     if state.in_beside(line) {
         return false;
     }
-    if let Some(open) = fence_marker(line) {
-        *state = Fences::from(open);
+    if let Some(open) = fence_marker(line).filter(|f| f.0 != b'$' || state.marks[usize::from(f.2).min(3)] > 0) {
+        *state = Fences { marks: state.marks, ..Fences::from(open) };
     }
     state.open.is_some()
 }
 
 /// The info string of a line that opens a code fence.
 pub(crate) fn fence_info(line: &str) -> &str {
-    quote_prefix(line).1.trim_start().trim_start_matches(['`', '~']).trim()
+    quote_prefix(line).1.trim_start().trim_start_matches(['`', '~', '$']).trim()
 }
 
 /// The info string of the last code block that starts in `text`.
 pub(crate) fn last_code_info(text: &str) -> Option<&str> {
-    let mut fence = Fences::default();
+    let mut fence = Fences::of(text);
     let mut last = None;
     for line in text.lines() {
         let before = fence.open;
         fenced_line(line, &mut fence);
         // A fence in a quote can end and another open on one line.
-        if fence.open.is_some() && fence.open != before {
+        if fence.open.is_some() && fence.open != before && !fence.equation(line) {
             last = Some(fence_info(line));
         }
     }
@@ -261,9 +295,9 @@ pub(crate) fn last_code_info(text: &str) -> Option<&str> {
 }
 
 /// The code block whose code (or closing fence) byte `at` is in: its info
-/// string and where its code is.
+/// string and where its code is. An equation isn't one.
 pub(crate) fn code_at(text: &str, at: usize) -> Option<(&str, code::Body)> {
-    let mut fence = Fences::default();
+    let mut fence = Fences::of(text);
     let mut open: Option<(&str, usize)> = None;
     let mut end = 0;
     for line in text.split_inclusive('\n') {
@@ -288,11 +322,57 @@ pub(crate) fn code_at(text: &str, at: usize) -> Option<(&str, code::Body)> {
             if end > at {
                 return None;
             }
-            open = Some((fence_info(line), end));
+            open = (!fence.equation(line)).then(|| (fence_info(line), end));
         }
     }
     let (info, from) = open.filter(|(_, from)| text[..*from].ends_with('\n') && at >= *from)?;
     Some((info, code::Body { at: from..text.len(), quotes: fence_depth(fence) }))
+}
+
+/// The equation byte `at` is in or beside, and its source: `$…$` in its line,
+/// or one of lines of its own.
+pub(crate) fn equation_at(text: &str, at: usize) -> Option<(Range<usize>, Cow<'_, str>)> {
+    if !dollars::enabled() || !text.contains('$') && !text.contains("math") {
+        return None;
+    }
+    let mut fence = Fences::of(text);
+    let mut open: Option<(usize, usize)> = None;
+    let mut end = 0;
+    for line in text.split_inclusive('\n') {
+        let start = end;
+        end += line.len();
+        let before = fence;
+        let fenced = fenced_line(line, &mut fence);
+        if fence.open != before.open {
+            if let Some((whole, from)) = open.take().filter(|(whole, _)| (*whole..end).contains(&at)) {
+                let quotes = fence_depth(before);
+                let quoted = quotes > 0 && quote_prefix(line).0 < quotes;
+                let body = text[from..start].lines().map(|l| code_line(l, quotes, before.column())).collect::<Vec<_>>().join("\n");
+                return (!quoted).then_some((whole..start + line.trim_end().len(), body.into()));
+            }
+            open = (fence.open.is_some() && fence.equation(line)).then_some((start, end));
+        }
+        let here = (start..end).contains(&at) || at == end && end == text.len();
+        if here && !fenced && before.is_none() {
+            let mut found = None;
+            let table = classify(line).kind == Block::Table;
+            inline(line.trim_end_matches(['\r', '\n']), |span| {
+                let Ink::Math(display) = span.ink else { return };
+                let marks = 1 + usize::from(display);
+                let from = start + span.text.as_ptr() as usize - line.as_ptr() as usize;
+                let whole = from - marks..from + span.text.len() + marks;
+                if (whole.start..=whole.end).contains(&at) {
+                    let tex = if table { reading::decode_pipes(span.text) } else { span.text.into() };
+                    found = Some((whole, tex));
+                }
+            });
+            return found;
+        }
+        if start > at && open.is_none() {
+            return None;
+        }
+    }
+    None
 }
 
 /// `line` without its first block-quote marker (unchanged when it has none).
@@ -366,7 +446,7 @@ pub(crate) fn heading_title(body: &str) -> Option<&str> {
 
 pub(crate) fn outline(text: &str) -> Vec<(u8, String, usize)> {
     let mut headings = Vec::new();
-    let mut fence = Fences::default();
+    let mut fence = Fences::of(text);
     let mut cursor = 0;
     for line in text.split_inclusive('\n') {
         if !fenced_line(line, &mut fence) {
@@ -404,6 +484,13 @@ pub(crate) struct Style {
 }
 
 impl Style {
+    /// How an equation in text `like` this is drawn.
+    pub(crate) fn math(&self, like: &TextFormat) -> super::math::Look {
+        // The page contrasts with its text.
+        let on = if like.background == Color32::TRANSPARENT { crate::widgets::contrast_text(self.text) } else { like.background };
+        super::math::Look { font: like.font_id.clone(), color: like.color, broken: self.broken, on }
+    }
+
     /// Height of a line of body text, which is also the spacing of the
     /// notebook paper rules below the text.
     pub(crate) fn line_height(&self, ui: &egui::Ui) -> f32 {
@@ -467,6 +554,8 @@ enum Ink<'a> {
     Code,
     /// The alt text of an image embed, with the raw destination.
     Image(&'a str),
+    /// The source of an equation, and whether it is a displayed one.
+    Math(bool),
 }
 
 #[derive(Clone, Copy)]
@@ -568,7 +657,7 @@ fn bare_url(tail: &str) -> Option<&str> {
 pub(super) fn visible_inline(line: &str) -> String {
     let mut plain = String::new();
     inline(line, |span| {
-        if span.ink != Ink::Marker && !matches!(span.ink, Ink::Image(_)) {
+        if !matches!(span.ink, Ink::Marker | Ink::Image(_)) {
             plain.push_str(span.text);
         }
     });
@@ -577,16 +666,16 @@ pub(super) fn visible_inline(line: &str) -> String {
 
 /// Gives `emit` the text a reader sees in bytes `within` of one field's
 /// inline Markdown, as formatted editing shows it, piece by piece: no
-/// markup, and no image descriptions.
+/// markup, no image descriptions and no equations.
 pub(super) fn visible_parts(s: &str, within: Range<usize>, mut emit: impl FnMut(&str)) {
     // Most text has nothing for the tokenizer to find.
-    let marks = |b: u8| matches!(b, b'\\' | b'`' | b'[' | b'<' | b'*' | b'_' | b'~' | b'=');
+    let marks = |b: u8| matches!(b, b'\\' | b'`' | b'[' | b'<' | b'*' | b'_' | b'~' | b'=' | b'$');
     if !s.bytes().any(marks) {
         emit(s.get(within).unwrap_or_default());
         return;
     }
     inline(s, |span| {
-        if matches!(span.ink, Ink::Marker | Ink::Image(_)) {
+        if matches!(span.ink, Ink::Marker | Ink::Image(_) | Ink::Math(_)) {
             return;
         }
         let at = span.text.as_ptr() as usize - s.as_ptr() as usize;
@@ -720,6 +809,21 @@ fn inline<'a>(s: &'a str, mut emit: impl FnMut(Span<'a>)) {
             } else {
                 pos += len;
             }
+            continue;
+        }
+        if c == '$' {
+            let len = tail.bytes().take_while(|b| *b == b'$').count();
+            let Some(math) = dollars::span(s, pos) else {
+                pos += len;
+                continue;
+            };
+            let marks = math.marks();
+            finish_plain!();
+            push!(&s[pos..pos + marks], Ink::Marker);
+            push!(&s[pos + marks..math.end], Ink::Math(math.display));
+            push!(&s[math.end..math.end + marks], Ink::Marker);
+            pos = math.end + marks;
+            plain = pos;
             continue;
         }
         if let Some(end) = tail
@@ -921,6 +1025,7 @@ impl Style {
         let color = match span.ink {
             Ink::Marker => self.weak,
             Ink::Link(_) => self.link,
+            Ink::Math(_) => self.accent,
             _ if checked || kind == Block::Rule => self.weak,
             _ => self.text,
         };
@@ -1119,7 +1224,7 @@ pub(crate) fn highlight_with(
         }
         paint.append(&mut job, span.text, &format);
     };
-    let mut fence = Fences::default();
+    let mut fence = Fences::of(text);
     // Where the code of the open block starts, and its language.
     let mut code: Option<(usize, &'static syntax::Language)> = None;
     let mut end = 0;
@@ -1178,7 +1283,7 @@ pub(crate) fn highlight_with(
 /// word split by an unpaired `*` stays one.
 pub(crate) fn prose(text: &str, bytes: Range<usize>) -> Vec<Range<usize>> {
     let mut out: Vec<Range<usize>> = Vec::new();
-    let mut fence = Fences::default();
+    let mut fence = Fences::of(text);
     let mut end = 0;
     for line in text.split_inclusive('\n') {
         let start = end;
@@ -1254,7 +1359,7 @@ pub(crate) fn images(text: &str) -> Vec<ImageRef> {
     if !text.contains("![") {
         return out;
     }
-    let mut fence = Fences::default();
+    let mut fence = Fences::of(text);
     let mut offset = 0;
     for (index, line) in text.split_inclusive('\n').enumerate() {
         let start = offset;
@@ -1322,7 +1427,7 @@ pub(crate) struct LinkSpan<'a> {
 /// reading view use: nothing inside code blocks or code spans, and nothing
 /// escaped with a backslash.
 pub(crate) fn for_each_link<'a>(text: &'a str, mut found: impl FnMut(LinkSpan<'a>)) {
-    let mut fence = Fences::default();
+    let mut fence = Fences::of(text);
     let mut offset = 0;
     for line in text.split_inclusive('\n') {
         let start = offset;
@@ -1350,7 +1455,7 @@ pub(crate) fn for_each_link<'a>(text: &'a str, mut found: impl FnMut(LinkSpan<'a
 /// The byte ranges of `text` that show as a link (what [`link_at`] finds
 /// there), in one pass.
 pub(crate) fn link_text_ranges(text: &str) -> Vec<Range<usize>> {
-    let mut fence = Fences::default();
+    let mut fence = Fences::of(text);
     let mut offset = 0;
     let mut out = Vec::new();
     for line in text.split_inclusive('\n') {
@@ -1400,6 +1505,36 @@ mod tests {
     /// The prose spell checking reads, piece by piece.
     fn prose_of(text: &str) -> Vec<&str> {
         prose(text, 0..text.len()).into_iter().map(|r| &text[r]).collect()
+    }
+
+    #[test]
+    fn an_equation_ends_in_the_quotes_it_started_in() {
+        let fenced = |text: &str| {
+            let mut state = Fences::of(text);
+            text.lines().map(|l| fenced_line(l, &mut state)).collect::<Vec<_>>()
+        };
+        assert_eq!(fenced("$$\nx\n> $$\n- [ ] task"), [false; 4]);
+        assert_eq!(fenced("$$\nx\n> $$\n$$\nend"), [true, true, true, true, false]);
+        assert_eq!(fenced("> $$\n> x\n> $$\nend"), [true, true, true, false]);
+    }
+
+    #[test]
+    fn every_equation_block_is_found_at_the_caret() {
+        for text in ["~~~math\nx^2\n~~~", "``` math\nx^2\n```", "$$\nx^2\n$$"] {
+            assert_eq!(equation_at(text, 10).map(|(_, tex)| tex.into_owned()).as_deref(), Some("x^2").filter(|_| text.len() > 10), "{text}");
+        }
+    }
+
+    /// Dollar signs that end nothing take no longer the more there are.
+    #[test]
+    fn unmatched_dollar_signs_are_read_in_one_go() {
+        for piece in ["$$\\$ ", "$$ ", "$x ", "$$$ ", "$$a\\$$ ", "`$$` $$x$ ", "\\$$$\\"] {
+            let text = piece.repeat(1_000_000 / piece.len());
+            let start = std::time::Instant::now();
+            let mut spans = 0;
+            inline(&text, |_| spans += 1);
+            assert!(start.elapsed().as_secs() < 5, "{piece}: {:?}", start.elapsed());
+        }
     }
 
     #[test]

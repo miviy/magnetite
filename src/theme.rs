@@ -1,8 +1,8 @@
 //! Visual theme and font setup.
 //!
-//! Text is drawn in six font families: egui's `Proportional` (the interface)
+//! Text is drawn in seven font families: egui's `Proportional` (the interface)
 //! and `Monospace` (code), plus named ones for interface bold, note text, bold
-//! note text and note headings. `fonts::definitions` fills them from the font
+//! note text, note headings and equations. `fonts::definitions` fills them from the font
 //! settings; [`builtin_fonts`] maps them all to egui's own fonts. Every family
 //! must exist in every `FontDefinitions` given to egui, which panics on a
 //! family it doesn't know.
@@ -22,6 +22,9 @@ pub const NOTE_BOLD: &str = "note-bold";
 /// Note headings (the heading font's bold face).
 pub const HEADING: &str = "heading";
 
+/// The letters and signs of equations in notes.
+pub const MATH: &str = "math";
+
 pub fn bold_family() -> FontFamily {
     FontFamily::Name(BOLD.into())
 }
@@ -36,6 +39,10 @@ pub fn note_bold_family() -> FontFamily {
 
 pub fn heading_family() -> FontFamily {
     FontFamily::Name(HEADING.into())
+}
+
+pub fn math_family() -> FontFamily {
+    FontFamily::Name(MATH.into())
 }
 
 /// `FontId` for bold interface text at `size`.
@@ -70,6 +77,9 @@ pub fn builtin_fonts() -> FontDefinitions {
     for family in [bold_family(), note_family(), note_bold_family(), heading_family()] {
         defs.families.insert(family, text.clone());
     }
+    let math = egui::FontData::from_static(include_bytes!("../assets/math/magnetite-math.ttf"));
+    defs.font_data.insert(MATH.to_owned(), std::sync::Arc::new(math));
+    defs.families.insert(math_family(), vec![MATH.to_owned()]);
     defs
 }
 

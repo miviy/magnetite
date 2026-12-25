@@ -20,6 +20,7 @@ use super::bullets::ListLook;
 use super::format::{self, Format};
 use super::images::{links::Side, network, view};
 use super::markdown::{self, html, Block};
+use super::math;
 use super::page::PaperMargins;
 use crate::state::AppState;
 
@@ -163,6 +164,8 @@ pub(crate) fn page(text: &str, rel: &str, format: Format, root: &Path, paper: Pa
     let medium = paper.medium;
     let label = format::label(rel);
     let mut budget = MAX_PAGE_IMAGE_BYTES;
+    // Only a page with equations needs their fonts.
+    let mut printer = None;
     let mut content = String::with_capacity(text.len() * 2 + 256);
     let mut markdown_page = |source: &str, content: &mut String| {
         if !starts_with_heading(source) {
@@ -170,7 +173,12 @@ pub(crate) fn page(text: &str, rel: &str, format: Format, root: &Path, paper: Pa
             content.push_str(&html::escape(format::stem(rel)));
             content.push_str("</h1>\n");
         }
-        content.push_str(&html::body(source, paper.lists, paper.colour, paper.columns, &mut |alt, dest| picture(source, alt, dest, root, rel, paper, &mut budget)));
+        content.push_str(&html::body(source, paper.lists, paper.colour, paper.columns, &mut |wanted| match wanted {
+            html::Wanted::Image(alt, dest) => picture(source, alt, dest, root, rel, paper, &mut budget),
+            html::Wanted::Equation { tex, display, heading } => {
+                equation(printer.get_or_insert_with(math::Printer::new), tex, display, heading, paper, &mut budget)
+            }
+        }));
     };
     match format {
         Format::Markdown => markdown_page(text, &mut content),
@@ -219,6 +227,40 @@ pub(crate) fn page(text: &str, rel: &str, format: Format, root: &Path, paper: Pa
 /// title of its own.
 fn starts_with_heading(text: &str) -> bool {
     text.lines().find(|l| !l.trim().is_empty()).is_some_and(|l| matches!(markdown::classify(l).kind, Block::Heading(_)))
+}
+
+/// The `<img>` for an equation, standing on its line of text. `None` (its
+/// source is shown instead) when it can't be read or the page is full.
+fn equation(printer: &mut math::Printer, tex: &str, display: bool, heading: u8, paper: Paper, budget: &mut usize) -> Option<String> {
+    let size = match heading {
+        0 => BODY_SIZE,
+        1 => 20.0,
+        2 => 16.0,
+        3 => 13.5,
+        _ => 12.0,
+    };
+    if *budget == 0 {
+        return None;
+    }
+    let m = paper.margins;
+    let picture = printer.picture(tex, display, size, 588.0 - m.left - m.right)?;
+    // Drawing takes time also where a picture is mostly empty. Once the page
+    // is full, no more are drawn.
+    let left = budget.checked_sub(picture.png.len().max(picture.pixels / 8));
+    *budget = left.unwrap_or(0);
+    left?;
+    let u = paper.medium.unit();
+    let mut img = String::with_capacity(picture.png.len() * 4 / 3 + 256);
+    img.push_str("<img src=\"data:image/png;base64,");
+    base64(&picture.png, &mut img);
+    img.push_str("\" alt=\"");
+    img.push_str(&html::escape(tex.trim()));
+    let (w, h, drop, pad) = (picture.size.x, picture.size.y, picture.depth, picture.pad);
+    if paper.medium == Medium::TextView {
+        img.push_str(&format!("\" width=\"{w:.1}\" height=\"{h:.1}"));
+    }
+    img.push_str(&format!("\" style=\"width:{w:.2}{u};height:{h:.2}{u};vertical-align:-{drop:.2}{u};margin:0 -{pad:.2}{u}\">"));
+    Some(img)
 }
 
 /// The `<img>` for an image embed of the note: its file inside the page as a
@@ -546,6 +588,7 @@ th, td { border: 1{u} solid #999; padding: 3{u} 6{u}; text-align: left; vertical
 th { background: #f0f0f0; }
 hr { border: 0; border-top: 1{u} solid #999; margin: 0.8em 0; }
 img { max-width: 100%; height: auto; object-fit: contain; }
+p.equation { text-align: center; }
 .image { color: #666; font-style: italic; }
 .file { color: #666; font-size: 9{u}; margin-bottom: 0.8em; }
 "#;
@@ -700,6 +743,40 @@ mod tests {
     }
 
     #[test]
+    fn equations_print_as_pictures_that_stand_on_the_line() {
+        let text = "# On $x$\nSo $\\frac{a}{b}$ and $\\nope$ for $5 or $6.\n$$\ny\n$$\n";
+        let root = std::env::temp_dir();
+        for (medium, unit) in [(Medium::Browser, "pt"), (Medium::TextView, "px")] {
+            let out = page(text, "a.md", Format::Markdown, &root, on(medium));
+            assert_eq!(out.matches("<img src=\"data:image/png;base64,iVBORw0KGgo").count(), 3, "{out}");
+            assert!(out.contains("alt=\"\\frac{a}{b}\""));
+            assert!(out.contains(&format!("{unit};vertical-align:-")));
+            assert!(out.contains("<code>\\nope</code> for $5 or $6."), "{out}");
+            assert!(html::picture_drops(&out).all(|d| (d > 0.0) == (medium == Medium::TextView)));
+        }
+        // As text when equations are off.
+        math::dollars::enable(false);
+        let out = page(text, "a.md", Format::Markdown, &root, on(Medium::Browser));
+        math::dollars::enable(true);
+        assert!(!out.contains("<img") && out.contains("$\\frac{a}{b}$"), "{out}");
+    }
+
+    #[test]
+    fn a_full_page_draws_no_more_equations() {
+        let mut printer = math::Printer::new();
+        let mut one = |tex: &str, budget: &mut usize| equation(&mut printer, tex, false, 0, on(Medium::Browser), budget).is_some();
+        let mut budget = 1_000_000;
+        assert!(one("x", &mut budget) && budget < 1_000_000);
+        budget = 10;
+        assert!(!one("x", &mut budget));
+        assert_eq!(budget, 0);
+        assert!(!one("x", &mut budget));
+        // Room is something to print too.
+        assert!(one(r"\phantom{x}", &mut 1_000_000));
+        assert!(!one("{}", &mut 1_000_000));
+    }
+
+    #[test]
     fn text_goes_beside_a_picture_at_a_side_in_the_browser() {
         let root = tmp("beside");
         fs::write(root.join("cell.png"), crate::notes::images::test_png(1)).unwrap();
@@ -713,7 +790,7 @@ mod tests {
         // Each picture is read once, whichever way it goes.
         for paper in [on(Medium::TextView), on(Medium::Browser)] {
             let mut read = 0;
-            html::body("![a](a.png)\n![b|left](b.png)\n![c](c.png) ![d|right](d.png)\n", paper.lists, true, true, &mut |_, _| {
+            html::body("![a](a.png)\n![b|left](b.png)\n![c](c.png) ![d|right](d.png)\n", paper.lists, true, true, &mut |_| {
                 read += 1;
                 Some("<img>".into())
             });

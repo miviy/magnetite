@@ -225,7 +225,7 @@ fn read_markdown(doc: &Doc, within: &Range<usize>) -> Counts {
                     }
                 }
             }
-            Kind::Rule | Kind::Image => {}
+            Kind::Rule | Kind::Image | Kind::Equation(_) => {}
         }
         tally.end_paragraph();
     }

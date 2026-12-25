@@ -12,7 +12,7 @@ use std::ops::Range;
 use eframe::egui::text::LayoutJob;
 
 use super::markdown::{self, Style};
-use super::{latex, lines, syntax};
+use super::{latex, lines, math::dollars, syntax};
 use crate::customize::{LayoutItem, Tool, ToolSet};
 
 /// A family of formats, with its own toolbar.
@@ -75,12 +75,12 @@ impl Kind {
         match self {
             Kind::Markdown => &[
                 Style, Bold, Italic, Strikethrough, Code, Highlight, ClearFormatting, Painter, Bullets, Numbers, Checklist, Quote,
-                Indent, Outdent, Link, Table, CodeBlock, Divider, Drawing, Date, Time, Case, Sort,
+                Indent, Outdent, Link, Table, CodeBlock, Divider, Drawing, Math, Date, Time, Case, Sort,
             ],
             Kind::Text => &[Case, Sort, Indent, Outdent, Date, Time],
             Kind::Latex => &[
-                Style, Bold, Italic, Code, Math, Bullets, Numbers, Quote, Indent, Outdent, Comment, Link, Table,
-                CodeBlock, Date, Time, Case, Sort,
+                Style, Bold, Italic, Code, Bullets, Numbers, Quote, Indent, Outdent, Comment, Link, Table,
+                CodeBlock, Math, Date, Time, Case, Sort,
             ],
             Kind::Code => &[Comment, Indent, Outdent, Sort, Case, Date, Time],
         }
@@ -91,7 +91,7 @@ impl Kind {
         let tools = self.tools();
         match self {
             // With a tool added or taken out, see `customize::update_toolbar`.
-            Kind::Markdown => &tools[..20],
+            Kind::Markdown => &tools[..21],
             Kind::Text => tools,
             Kind::Latex => &tools[..15],
             Kind::Code => &tools[..3],
@@ -247,6 +247,7 @@ impl Format {
         self.kind().tools().contains(&tool)
             && match (self, tool) {
                 (_, Tool::Comment) => self.comment().is_some(),
+                (Format::Markdown, Tool::Math) => dollars::enabled(),
                 (_, Tool::Highlight) => markdown::highlighting(),
                 (Format::Code(lang), Tool::Indent | Tool::Outdent) => lang.spec().indent.is_some(),
                 _ => true,
@@ -266,6 +267,7 @@ impl Format {
             (Kind::Latex, Tool::CodeBlock) => "Verbatim block",
             (Kind::Latex, Tool::Quote) => "Quotation",
             (Kind::Latex, Tool::Math) => "Inline math",
+            (Kind::Markdown, Tool::Math) => "Equation",
             (Kind::Markdown, _) => tool.label(),
             (_, Tool::Indent) => "Indent lines",
             (_, Tool::Outdent) => "Outdent lines",
@@ -479,7 +481,7 @@ mod tests {
         let csv = Format::of("a.csv").unwrap();
         assert!(!csv.allows(Tool::Indent) && csv.allows(Tool::Sort));
         assert!(Format::of("a.py").unwrap().allows(Tool::Comment));
-        assert!(Format::Latex.allows(Tool::Math) && !Format::Markdown.allows(Tool::Math));
+        assert!(Format::Latex.allows(Tool::Math) && Format::Markdown.allows(Tool::Math) && !text.allows(Tool::Math));
         for kind in Kind::ALL {
             for tool in kind.default_tools() {
                 assert!(kind.tools().contains(tool));

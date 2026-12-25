@@ -647,7 +647,7 @@ impl Action {
                 Tool::Date => "Insert today's date",
                 Tool::Time => "Insert the current time",
                 Tool::Comment => "Comment or uncomment lines",
-                Tool::Math => "Inline math (LaTeX)",
+                Tool::Math => "Insert equation",
                 other => crate::customize::LayoutItem::label(other),
             },
             Self::Heading(level) => match level {

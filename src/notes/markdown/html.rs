@@ -8,6 +8,7 @@ use std::collections::VecDeque;
 
 use super::reading::{column_aligns, decode_pipes, separator_row, table_cells, unescape};
 use super::{classify, fenced_line, inline, only_images, lists::Nesting, Block, Fences, Ink, List, Span, Structure};
+use crate::notes::math::dollars;
 use eframe::egui;
 
 use crate::notes::{
@@ -72,13 +73,22 @@ pub(crate) const ITEM_HANG_EM: f32 = 1.6;
 /// Nesting deeper than this is shown at this depth.
 const MAX_DEPTH: usize = 6;
 
+/// Something of a note that is a picture on paper.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum Wanted<'a> {
+    /// An image embed: its alt text and destination (slices of the Markdown
+    /// passed to [`body`]).
+    Image(&'a str, &'a str),
+    /// An equation, and the level of the heading it is in (0: none).
+    Equation { tex: &'a str, display: bool, heading: u8 },
+}
+
+/// Gives the `<img>` tag to show, or `None` to show an image's alt text or an
+/// equation's source instead.
+pub(crate) type Pictures<'a> = dyn FnMut(Wanted<'_>) -> Option<String> + 'a;
+
 /// How the `<img>` of a picture with text beside it starts.
 pub(crate) const AT_SIDE: &str = "<img class=\"";
-
-/// Finds the picture of an image embed: given the alt text and destination
-/// (slices of the Markdown passed to [`body`]), the `<img>` tag to show, or
-/// `None` to show the alt text instead.
-pub(crate) type Pictures<'a> = dyn FnMut(&str, &str) -> Option<String> + 'a;
 
 /// The HTML of `text` (the inside of `<body>`). `colour`: whether the code
 /// in it is in colour. `columns`: whether table columns
@@ -86,7 +96,7 @@ pub(crate) type Pictures<'a> = dyn FnMut(&str, &str) -> Option<String> + 'a;
 pub(crate) fn body(text: &str, lists: ListLook, colour: bool, columns: bool, pictures: &mut Pictures<'_>) -> String {
     let mut out = String::with_capacity(text.len() * 2);
     let mut lines = text.split_inclusive('\n').peekable();
-    let mut fence = Fences::default();
+    let mut fence = Fences::of(text);
     // Consecutive plain lines form one paragraph, a line each.
     let mut paragraph = false;
     let mut nesting = Nesting::default();
@@ -115,7 +125,7 @@ pub(crate) fn body(text: &str, lists: ListLook, colour: bool, columns: bool, pic
         let mut drawn = None;
         if !code && only_images(line) {
             let mut row = String::new();
-            inline_html(&mut row, line, false, pictures);
+            inline_html(&mut row, line, false, 0, pictures);
             if row.split_inclusive('>').all(|tag| tag.trim_start().starts_with(AT_SIDE)) {
                 // Pictures at the sides are no line of the text beside them.
                 out.push_str(&row);
@@ -127,17 +137,23 @@ pub(crate) fn body(text: &str, lists: ListLook, colour: bool, columns: bool, pic
             && matches!(b.kind, Block::Plain | Block::Table)
             && !line.trim().is_empty()
             && !starts_table(line, lines.peek().copied());
+        let alone = dollars::alone(line).filter(|_| !code && b.kind == Block::Plain);
+        let plain_text = plain_text && alone.is_none();
         if paragraph && plain_text {
             out.push_str("<br>\n");
         } else if paragraph {
             out.push_str("</p>\n");
             paragraph = false;
         }
+        if let Some(tex) = alone {
+            displayed(&mut out, tex.trim(), pictures);
+            continue;
+        }
         if code {
+            let equation = fence.equation(line);
             // The fence line itself isn't shown; a fence inside a quote ends with it.
             let depth = super::fence_depth(fence);
             let column = fence.column();
-            out.push_str("<pre class=\"code\"><code>");
             let mut block = String::new();
             let mut first = true;
             while let Some(next) = lines.peek().copied() {
@@ -158,6 +174,11 @@ pub(crate) fn body(text: &str, lists: ListLook, colour: bool, columns: bool, pic
                 first = false;
                 block.push_str(body);
             }
+            if equation {
+                displayed(&mut out, &block, pictures);
+                continue;
+            }
+            out.push_str("<pre class=\"code\"><code>");
             let language = syntax::of_block(super::fence_info(line)).filter(|_| colour);
             self::code(&mut out, &block, language);
             out.push_str("</code></pre>\n");
@@ -225,7 +246,7 @@ pub(crate) fn body(text: &str, lists: ListLook, colour: bool, columns: bool, pic
                 };
                 for (col, cell) in table_cells(line).enumerate() {
                     out.push_str(&open("th", col));
-                    inline_html(&mut out, cell.trim(), true, pictures);
+                    inline_html(&mut out, cell.trim(), true, 0, pictures);
                     out.push_str("</th>");
                 }
                 out.push_str("</tr>\n");
@@ -236,7 +257,7 @@ pub(crate) fn body(text: &str, lists: ListLook, colour: bool, columns: bool, pic
                     let mut shown = 0;
                     for cell in table_cells(row).take(cols) {
                         out.push_str(&open("td", shown));
-                        inline_html(&mut out, cell.trim(), true, pictures);
+                        inline_html(&mut out, cell.trim(), true, 0, pictures);
                         out.push_str("</td>");
                         shown += 1;
                     }
@@ -256,7 +277,7 @@ pub(crate) fn body(text: &str, lists: ListLook, colour: bool, columns: bool, pic
                 }
                 match drawn {
                     Some(row) => out.push_str(&row),
-                    None => inline_html(&mut out, line, false, pictures),
+                    None => inline_html(&mut out, line, false, 0, pictures),
                 }
             }
         }
@@ -274,6 +295,16 @@ pub(crate) fn mark_edges(page: &str) -> impl Iterator<Item = f32> + '_ {
     page.split("<p class=\"item").skip(1).map(|item| {
         let em = |name: &str| item.split_once(name)?.1.split_once("em")?.0.parse::<f32>().ok();
         (em("margin-left:").unwrap_or(0.0) + em("text-indent:").unwrap_or(0.0)).max(0.0)
+    })
+}
+
+/// How far below its line of text each picture of `page` goes, in order. For
+/// AppKit, which drops the `vertical-align` that an equation's has.
+#[cfg(any(test, target_os = "macos"))]
+pub(crate) fn picture_drops(page: &str) -> impl Iterator<Item = f32> + '_ {
+    page.split("<img ").skip(1).map(|img| {
+        let tag = img.split('>').next().unwrap_or("");
+        tag.split_once("vertical-align:-").and_then(|(_, rest)| rest.split_once("px")?.0.parse().ok()).unwrap_or(0.0)
     })
 }
 
@@ -347,10 +378,10 @@ fn item_text(out: &mut String, line: &str, body: &str, pictures: &mut Pictures<'
         Block::Heading(n) => {
             let title = super::heading_title(&line[para.indent + para.prefix..]).unwrap_or("");
             out.push_str(&format!("<span class=\"h{n}\">"));
-            inline_html(out, title, false, pictures);
+            inline_html(out, title, false, n, pictures);
             out.push_str("</span>");
         }
-        _ => inline_html(out, body, false, pictures),
+        _ => inline_html(out, body, false, 0, pictures),
     }
 }
 
@@ -363,22 +394,36 @@ fn starts_table(line: &str, next: Option<&str>) -> bool {
 fn heading(out: &mut String, level: u8, title: &str, pictures: &mut Pictures<'_>) {
     let n = level.clamp(1, 6);
     out.push_str(&format!("<h{n}>"));
-    inline_html(out, title, false, pictures);
+    inline_html(out, title, false, n, pictures);
     out.push_str(&format!("</h{n}>\n"));
 }
 
 /// One line of inline Markdown, or a table cell's (`table`): emphasis, code,
 /// links and images.
-fn inline_html(out: &mut String, text: &str, table: bool, pictures: &mut Pictures<'_>) {
-    inline(text, |span| span_html(out, span, table, pictures));
+fn inline_html(out: &mut String, text: &str, table: bool, heading: u8, pictures: &mut Pictures<'_>) {
+    inline(text, |span| span_html(out, span, table, heading, pictures));
 }
 
-fn span_html(out: &mut String, span: Span<'_>, table: bool, pictures: &mut Pictures<'_>) {
+/// An equation on lines of its own, in the middle of the page.
+fn displayed(out: &mut String, tex: &str, pictures: &mut Pictures<'_>) {
+    out.push_str("<p class=\"equation\">");
+    match pictures(Wanted::Equation { tex, display: true, heading: 0 }) {
+        Some(img) => out.push_str(&img),
+        None => {
+            out.push_str("<code>");
+            escape_into(out, tex);
+            out.push_str("</code>");
+        }
+    }
+    out.push_str("</p>\n");
+}
+
+fn span_html(out: &mut String, span: Span<'_>, table: bool, heading: u8, pictures: &mut Pictures<'_>) {
     let face = span.face;
     match span.ink {
         Ink::Marker => return,
         Ink::Image(dest) => {
-            match pictures(span.text, dest) {
+            match pictures(Wanted::Image(span.text, dest)) {
                 Some(img) => out.push_str(&img),
                 None => {
                     // The alt text, as the reading view shows a picture it can't draw.
@@ -388,6 +433,24 @@ fn span_html(out: &mut String, span: Span<'_>, table: bool, pictures: &mut Pictu
                     escape_into(out, if alt.is_empty() { "image" } else { &alt });
                     out.push_str("]</span>");
                 }
+            }
+            return;
+        }
+        Ink::Math(display) => {
+            let tex = if table { decode_pipes(span.text) } else { Cow::Borrowed(span.text) };
+            if face.highlight {
+                out.push_str("<mark>");
+            }
+            match pictures(Wanted::Equation { tex: &tex, display, heading }) {
+                Some(img) => out.push_str(&img),
+                None => {
+                    out.push_str("<code>");
+                    escape_into(out, &tex);
+                    out.push_str("</code>");
+                }
+            }
+            if face.highlight {
+                out.push_str("</mark>");
             }
             return;
         }
@@ -439,7 +502,7 @@ mod tests {
     use crate::notes::bullets::Bullets;
 
     fn html(text: &str) -> String {
-        body(text, ListLook::default(), true, true, &mut |_, _| None)
+        body(text, ListLook::default(), true, true, &mut |_| None)
     }
 
     #[test]
@@ -491,7 +554,7 @@ mod tests {
     fn lists_print_with_the_chosen_look() {
         let text = "- one\n  - two\n    - three\n      - four\n- [x] done\n";
         let lists = ListLook { bullets: Bullets([Bullet::Star, Bullet::Dash, Bullet::Arrow]), cross_out: false, ..Default::default() };
-        let out = body(text, lists, true, true, &mut |_, _| None);
+        let out = body(text, lists, true, true, &mut |_| None);
         for item in ["\u{2605}\u{a0}</span>one", "\u{2013}\u{a0}</span>two", "\u{2192}\u{a0}</span>three", "\u{2605}\u{a0}</span>four"] {
             assert!(out.contains(item), "{item} in {out}");
         }
@@ -576,12 +639,12 @@ mod tests {
         // Without colours, or in no language there are colours for.
         let plain = "<pre class=\"code\"><code>let a = 1 &lt; 2;</code></pre>\n";
         let table = "| a | b | c |\n|:-:|--:|---|\n| 1 | 2 | 3 |\n| 4 |";
-        let print = |columns| body(table, ListLook::default(), true, columns, &mut |_, _| None);
+        let print = |columns| body(table, ListLook::default(), true, columns, &mut |_| None);
         let aligned = print(true);
         assert!(aligned.contains("<th style=\"text-align:center\">a</th><th style=\"text-align:right\">b</th><th>c</th>"), "{aligned}");
         assert_eq!(aligned.matches("<td style=\"text-align:right\">").count(), 1, "{aligned}");
         assert!(!print(false).contains("text-align"));
-        assert_eq!(body("```rust\nlet a = 1 < 2;\n```\n", ListLook::default(), false, true, &mut |_, _| None), plain);
+        assert_eq!(body("```rust\nlet a = 1 < 2;\n```\n", ListLook::default(), false, true, &mut |_| None), plain);
         assert_eq!(html("```\nlet a = 1 < 2;\n```\n"), plain);
         assert!(out.starts_with("<p>before</p>\n"));
         assert!(out.ends_with("<p>after</p>\n"));
@@ -605,12 +668,35 @@ mod tests {
     fn images_come_from_the_finder_or_show_their_alt_text() {
         let note = "Look: ![Cell|300](cell.png) and ![](gone.png)\n";
         let mut asked = Vec::new();
-        let out = body(note, ListLook::default(), true, true, &mut |alt, dest| {
+        let out = body(note, ListLook::default(), true, true, &mut |wanted| {
+            let Wanted::Image(alt, dest) = wanted else { return None };
             asked.push((alt.to_owned(), dest.to_owned()));
             (dest == "cell.png").then(|| "<img src=\"data:image/png;base64,AA\">".to_owned())
         });
         assert_eq!(asked, [("Cell|300".to_owned(), "cell.png".to_owned()), (String::new(), "gone.png".to_owned())]);
         assert!(out.contains("Look: <img src=\"data:image/png;base64,AA\"> and <span class=\"image\">[image]</span>"), "{out}");
+    }
+
+    #[test]
+    fn equations_come_from_the_printer_or_show_their_source() {
+        let note = "# On $x$\nSo $a<b$ costs $5 or $6.\n$$\ny^2\n$$\n$$z$$\n";
+        let mut asked = Vec::new();
+        let out = body(note, ListLook::default(), true, true, &mut |wanted| {
+            let Wanted::Equation { tex, display, heading } = wanted else { return None };
+            asked.push((tex.to_owned(), display, heading));
+            (tex == "z").then(|| "<img src=\"z\" style=\"vertical-align:-2.50px\">".to_owned())
+        });
+        let expected = [("x", false, 1), ("a<b", false, 0), ("y^2", true, 0), ("z", true, 0)];
+        assert_eq!(asked, expected.map(|(t, d, h)| (t.to_owned(), d, h)));
+        assert!(out.contains("<p>So <code>a&lt;b</code> costs $5 or $6.</p>"), "{out}");
+        assert!(out.contains("<p class=\"equation\"><code>y^2</code></p>"), "{out}");
+        assert_eq!(picture_drops(&format!("<img src=\"a\">{out}")).collect::<Vec<_>>(), [0.0, 2.5]);
+    }
+
+    #[test]
+    fn a_highlighted_equation_stays_highlighted() {
+        let out = html("So ==$x^2$== is.\n");
+        assert!(out.contains("<mark><code>x^2</code></mark>"), "{out}");
     }
 
     #[test]

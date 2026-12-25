@@ -154,6 +154,11 @@ impl Beside {
         if self.is_none() { 0.0 } else { self.0[0].left }
     }
 
+    /// The least room a row of a text `width` wide has.
+    pub fn narrowest(&self, width: f32) -> f32 {
+        self.0.iter().filter(|b| b.until > 0.0).fold(width, |w, b| w.min(width - b.left - b.right)).max(1.0)
+    }
+
     /// What a layout made with it is kept under.
     pub fn key(&self) -> [u32; 6] {
         let [a, b] = self.0;

@@ -1584,7 +1584,7 @@ mod tests {
         };
         let built = definitions(&settings);
         assert!(built.problems.is_empty());
-        assert_eq!(built.defs.font_data.len(), FontDefinitions::default().font_data.len());
+        assert_eq!(built.defs.font_data.len(), theme::builtin_fonts().font_data.len());
         egui_accepts(built.defs);
     }
 

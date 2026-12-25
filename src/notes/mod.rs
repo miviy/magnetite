@@ -11,6 +11,7 @@ pub mod history;
 pub mod images;
 mod latex;
 mod lines;
+pub(crate) mod math;
 pub mod links;
 pub mod marks;
 pub mod order;

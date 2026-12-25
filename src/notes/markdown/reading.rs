@@ -8,6 +8,7 @@ use crate::notes::images::{
     view::{self, Embed, Pictures, Request},
     wrap::{Beside, Floats},
 };
+use crate::notes::math::{self, dollars, page::Written};
 use crate::notes::paper;
 use eframe::egui::{self, text::LayoutJob, Align, CursorIcon, Galley, Label, Layout, Response, Sense};
 
@@ -42,6 +43,9 @@ pub(crate) struct Out<'r, 'p> {
     broken: &'r dyn Fn(&str) -> bool,
     /// The whole note: an image is found by where its text is in it.
     note: &'r str,
+    /// How far below its top the first line of the last paragraph starts: a
+    /// tall equation in it makes room above.
+    rise: f32,
     /// In a table, images are links, so each cell stays one line.
     table: bool,
     /// The table cell being drawn.
@@ -92,7 +96,9 @@ fn paragraph_with(ui: &mut egui::Ui, text: &str, kind: Block, style: Style, out:
     let mut links = Vec::new();
     let mut images: Vec<Embed> = Vec::new();
     let mut shown_inline: Vec<Embed> = Vec::new();
+    let mut equations: Vec<Written> = Vec::new();
     let mut char_pos = 0;
+    let ctx = ui.ctx().clone();
     let (note, broken_link, table) = (out.note, out.broken, out.table);
     let pics = out.pics.as_deref();
     inline(text, |mut span| {
@@ -118,6 +124,25 @@ fn paragraph_with(ui: &mut egui::Ui, text: &str, kind: Block, style: Style, out:
                 }
                 None => {}
             }
+        }
+        if let Ink::Math(display) = span.ink {
+            let tex = if table { decode_pipes(span.text) } else { span.text.into() };
+            let mut format = style.format(kind, Span { ink: Ink::Body, ..span });
+            if strong {
+                format.font_id = crate::theme::strong(&format.font_id);
+            }
+            if math::too_long_to_show(&tex) {
+                let marks = if display { "$$" } else { "$" };
+                let source = format!("{marks}{tex}{marks}");
+                char_pos += source.chars().count();
+                format.color = style.math(&format).broken;
+                job.append(&source, 0.0, format);
+                return;
+            }
+            equations.push(Written { at: job.text.len(), tex: tex.to_string(), display, look: style.math(&format) });
+            job.append(&String::from(math::page::place(&ctx, span.text, display)), 0.0, format);
+            char_pos += 1;
+            return;
         }
         // A link label keeps its backslash escapes in the source ("\\["):
         // show the characters they stand for.
@@ -158,10 +183,10 @@ fn paragraph_with(ui: &mut egui::Ui, text: &str, kind: Block, style: Style, out:
         if !out.table && !out.item {
             make_room(ui, 0.0, out);
         }
-        return linked_label(ui, job, &links, &images, style, out);
+        return linked_label(ui, job, &links, &images, &equations, style, out);
     }
     // A line of only images shows no empty line of text above them.
-    let label = (!job.text.trim().is_empty()).then(|| linked_label(ui, job, &links, &images, style, out));
+    let label = (!job.text.trim().is_empty()).then(|| linked_label(ui, job, &links, &images, &equations, style, out));
     if let (Some(label), Some(rules)) = (&label, out.data.rules.as_mut()) {
         // The text sits on its own rule; the block's rule is below the pictures.
         rules.add(label.rect.bottom());
@@ -178,6 +203,30 @@ fn paragraph_with(ui: &mut egui::Ui, text: &str, kind: Block, style: Style, out:
         Some(label) => label.union(row),
         None => row,
     }
+}
+
+/// An equation on lines of its own, in the middle.
+fn displayed(ui: &mut egui::Ui, tex: &str, style: Style) -> Response {
+    let mut job = LayoutJob::default();
+    job.wrap.max_width = ui.available_width().max(1.0);
+    let format = style.format(Block::Plain, Span { text: "", face: Face::default(), ink: Ink::Body });
+    let look = style.math(&format);
+    let galley = if math::too_long_to_show(tex) {
+        job.append(tex, 0.0, egui::TextFormat { color: look.broken, ..format });
+        ui.fonts_mut(|fonts| fonts.layout_job(job))
+    } else {
+        job.append(&String::from(math::page::place(ui.ctx(), tex, true)), 0.0, format);
+        math::page::lay_out(ui, job, &[Written { at: 0, tex: tex.to_owned(), display: true, look }], &Beside::default())
+    };
+    ui.add_space(style.size * 0.2);
+    let response = ui.vertical_centered(|ui| ui.add(Label::new(galley))).inner;
+    ui.add_space(style.size * 0.2);
+    if response.hovered() {
+        if let Some(problem) = math::problem(tex) {
+            response.clone().on_hover_text_at_pointer(problem.message);
+        }
+    }
+    response
 }
 
 /// Put the image of `embed` at its side of the page, if it has one and isn't
@@ -226,7 +275,15 @@ fn follow(target: Target<'_>, images: &[Embed], out: &mut Out<'_, '_>) {
     }
 }
 
-fn linked_label(ui: &mut egui::Ui, mut job: LayoutJob, links: &[(Range<usize>, Target<'_>)], images: &[Embed], style: Style, out: &mut Out<'_, '_>) -> Response {
+fn linked_label(
+    ui: &mut egui::Ui,
+    mut job: LayoutJob,
+    links: &[(Range<usize>, Target<'_>)],
+    images: &[Embed],
+    equations: &[Written],
+    style: Style,
+    out: &mut Out<'_, '_>,
+) -> Response {
     let beside = if out.table { Beside::default() } else { out.floats.beside(ui.cursor().top()) };
     if !beside.is_none() {
         // The rows below the picture start further left than those beside it.
@@ -234,23 +291,43 @@ fn linked_label(ui: &mut egui::Ui, mut job: LayoutJob, links: &[(Range<usize>, T
         let place = egui::Rect::from_min_max(full.min - egui::vec2(out.shift, 0.0), full.max);
         let beside = if out.narrow { beside.throughout() } else { beside };
         job.wrap.max_width = place.width().max(1.0);
-        let galley = beside.layout(job, |job| ui.fonts_mut(|fonts| fonts.layout_job(job)));
+        let galley = math::page::lay_out(ui, job, equations, &beside);
+        out.rise = galley.rows.first().map_or(0.0, |row| row.pos.y);
         let mut child = ui.new_child(egui::UiBuilder::new().max_rect(place).layout(Layout::top_down(Align::Min)));
-        let response = shown_label(&mut child, galley, links, images, style, out);
+        let response = shown_label(&mut child, galley, links, images, equations, style, out);
         ui.advance_cursor_after_rect(response.rect);
         return response;
     }
     job.wrap.max_width = ui.available_width().max(1.0);
     // Laid out here so its rows can be ruled; the label keeps it as it is.
-    let galley = ui.fonts_mut(|fonts| fonts.layout_job(job));
+    let galley = math::page::lay_out(ui, job, equations, &Beside::default());
+    out.rise = galley.rows.first().map_or(0.0, |row| row.pos.y);
     out.cell.natural = galley.size().x;
     let galley = aligned(galley, out.cell.align, out.cell.width);
-    shown_label(ui, galley, links, images, style, out)
+    shown_label(ui, galley, links, images, equations, style, out)
 }
 
-fn shown_label(ui: &mut egui::Ui, galley: std::sync::Arc<egui::Galley>, links: &[(Range<usize>, Target<'_>)], images: &[Embed], style: Style, out: &mut Out<'_, '_>) -> Response {
+/// Resting on an equation that can't be shown says what is wrong with it.
+fn equation_problem(response: &Response, galley: &egui::Galley, pos: egui::Pos2, equations: &[Written]) {
+    let Some(p) = response.hover_pos().filter(|_| !equations.is_empty()) else { return };
+    let at = glyph_at(galley, (p - pos).to_pos2());
+    let byte = at.and_then(|at| galley.text().char_indices().nth(at)).map(|(b, _)| b);
+    let here = byte.and_then(|b| equations.iter().find(|e| e.at == b));
+    if let Some(problem) = here.and_then(|e| math::problem(&e.tex)) {
+        response.clone().on_hover_text_at_pointer(problem.message);
+    }
+}
+
+fn shown_label(
+    ui: &mut egui::Ui,
+    galley: std::sync::Arc<egui::Galley>,
+    links: &[(Range<usize>, Target<'_>)],
+    images: &[Embed],
+    equations: &[Written],
+    style: Style, out: &mut Out<'_, '_>) -> Response {
     if links.is_empty() {
         let response = ui.add(Label::new(galley.clone()));
+        equation_problem(&response, &galley, response.rect.min, equations);
         if let Some(rules) = &mut out.data.rules {
             rules.wraps(response.rect.top(), &galley);
         }
@@ -260,6 +337,7 @@ fn shown_label(ui: &mut egui::Ui, galley: std::sync::Arc<egui::Galley>, links: &
     if let Some(rules) = &mut out.data.rules {
         rules.wraps(pos.y, &galley);
     }
+    equation_problem(&response, &galley, pos, equations);
     // Keyboard activation (Enter on the focused paragraph) has no pointer
     // position: open its only link, or list its links as focusable buttons.
     let chooser = response.id.with("links");
@@ -483,6 +561,7 @@ pub(crate) fn render(
         pics,
         broken,
         note: text,
+        rise: 0.0,
         table: false,
         cell: Cell::default(),
         floats: Floats::new(ui.available_width().max(1.0), style.size),
@@ -517,7 +596,7 @@ pub(crate) fn render(
     });
     let mut input = text.split_inclusive('\n').enumerate().peekable();
     let mut offset = 0;
-    let mut fence = Fences::default();
+    let mut fence = Fences::of(text);
     let mut nesting = Nesting::default();
     // Code blocks so far, which keeps each one's place when it is scrolled.
     let mut blocks = 0usize;
@@ -527,6 +606,7 @@ pub(crate) fn render(
         offset += line.chars().count();
         let line = line.trim_end_matches(['\r', '\n']);
         let code = fenced_line(line, &mut fence);
+        let equation = code && fence.equation(line);
         let area = ui
             .vertical(|ui| {
                 if code {
@@ -551,6 +631,10 @@ pub(crate) fn render(
                         }
                         code.push_str(super::code_line(next.trim_end_matches(['\r', '\n']), depth, column));
                         code.push('\n');
+                    }
+                    if equation {
+                        displayed(ui, code.trim_end_matches('\n'), style);
+                        return;
                     }
                     // A code block covers the rules behind it.
                     let id = view.with(("code", blocks));
@@ -598,13 +682,18 @@ pub(crate) fn render(
                         out.item = true;
                         out.shift = out.floats.beside(ui.cursor().top()).first_left();
                         out.narrow = list == List::Quote;
+                        // A mark stands beside its first line, which is lower
+                        // than the item's top when an equation in it is tall.
+                        let risen = view.with(("rise", index));
+                        let rise = ui.data(|d| d.get_temp::<f32>(risen).unwrap_or(0.0));
+                        out.rise = 0.0;
                         ui.horizontal_top(|ui| {
                             ui.add_space(out.shift);
                             ui.add_space(
                                 (level as f32 * style.size * style.lists.step)
                                     .min(ui.available_width() / 3.0),
                             );
-                            match list {
+                            let mut mark = |ui: &mut egui::Ui| match list {
                                 List::Task => {
                                     let mut value = checked;
                                     if ui.checkbox(&mut value, "").changed() {
@@ -631,6 +720,15 @@ pub(crate) fn render(
                                     let center = rect.left_center() + egui::vec2(style.size * 0.63, 0.0);
                                     style.lists.bullets.at(level).paint(ui.painter(), center, style.size, style.accent);
                                 }
+                            };
+                            if rise > 0.0 {
+                                ui.vertical(|ui| {
+                                    ui.spacing_mut().item_spacing.y = 0.0;
+                                    ui.add_space(rise);
+                                    mark(ui);
+                                });
+                            } else {
+                                mark(ui);
                             }
                             ui.with_layout(Layout::top_down(Align::Min), |ui| {
                                 let para = super::paragraph_style(line);
@@ -649,6 +747,10 @@ pub(crate) fn render(
                             });
                         });
                         (out.shift, out.narrow, out.item) = (0.0, false, false);
+                        if out.rise != rise {
+                            ui.data_mut(|d| d.insert_temp(risen, out.rise));
+                            ui.ctx().request_discard("a list mark moved");
+                        }
                     }
                     Block::Table => {
                         // Only treat a pipe block as a table when it has a Markdown divider
@@ -741,6 +843,10 @@ pub(crate) fn render(
                         make_room(ui, 0.0, &out);
                         ui.add_space(if ruled { pitch } else { style.size * 0.4 });
                     }
+                    Block::Plain if dollars::alone(line).is_some() => {
+                        clear(ui, &out);
+                        displayed(ui, dollars::alone(line).unwrap_or_default().trim(), style);
+                    }
                     Block::Plain => {
                         paragraph(ui, line, Block::Plain, style, &mut out);
                     }
@@ -752,7 +858,7 @@ pub(crate) fn render(
         if bare {
             ui.add_space(-ui.spacing().item_spacing.y);
         }
-        if let Some(rules) = out.data.rules.as_mut().filter(|_| !code && !bare) {
+        if let Some(rules) = out.data.rules.as_mut().filter(|_| (!code || equation) && !bare) {
             rules.add(area.rect.bottom());
         }
         out.data.tops.push(area.rect.top());

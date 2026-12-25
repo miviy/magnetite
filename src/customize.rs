@@ -265,7 +265,7 @@ pub enum Tool {
     Sort,
     /// Comment lines in or out, in the document's own comment syntax.
     Comment,
-    /// Inline math (LaTeX).
+    /// An equation, or inline math in a LaTeX document.
     Math,
 }
 
@@ -354,7 +354,7 @@ impl LayoutItem for Tool {
             Tool::Case => "Change case",
             Tool::Sort => "Sort lines",
             Tool::Comment => "Comment lines",
-            Tool::Math => "Math",
+            Tool::Math => "Equation",
         }
     }
 }
@@ -364,9 +364,7 @@ impl Tool {
     pub fn group(self) -> u8 {
         match self {
             Tool::Style => 0,
-            Tool::Bold | Tool::Italic | Tool::Strikethrough | Tool::Code | Tool::Highlight | Tool::ClearFormatting | Tool::Painter | Tool::Math | Tool::Case => {
-                1
-            }
+            Tool::Bold | Tool::Italic | Tool::Strikethrough | Tool::Code | Tool::Highlight | Tool::ClearFormatting | Tool::Painter | Tool::Case => 1,
             Tool::Bullets
             | Tool::Numbers
             | Tool::Checklist
@@ -375,7 +373,7 @@ impl Tool {
             | Tool::Outdent
             | Tool::Comment
             | Tool::Sort => 2,
-            Tool::Link | Tool::Table | Tool::CodeBlock | Tool::Divider | Tool::Drawing | Tool::Date | Tool::Time => 3,
+            Tool::Link | Tool::Table | Tool::CodeBlock | Tool::Divider | Tool::Drawing | Tool::Math | Tool::Date | Tool::Time => 3,
         }
     }
 
@@ -414,7 +412,7 @@ pub fn default_tools() -> Vec<String> {
 }
 
 /// The version of the default toolbar settings are saved with.
-pub const TOOLBAR_VERSION: u8 = 2;
+pub const TOOLBAR_VERSION: u8 = 3;
 
 /// Settings save the whole toolbar, so a tool added to the default one
 /// would never show: bring a toolbar nobody changed up to date. One with
@@ -423,9 +421,9 @@ pub fn update_toolbar(settings: &mut crate::model::Settings) {
     if settings.toolbar_version >= TOOLBAR_VERSION {
         return;
     }
-    // The tools added since it was saved.
-    let new: &[Tool] = if settings.toolbar_version == 0 { &[Tool::ClearFormatting, Tool::Painter, Tool::Drawing] } else { &[Tool::Drawing] };
-    let new: Vec<&str> = new.iter().map(|t| t.id()).collect();
+    // The tools each version added.
+    let added: [&[Tool]; TOOLBAR_VERSION as usize] = [&[Tool::ClearFormatting, Tool::Painter], &[Tool::Drawing], &[Tool::Math]];
+    let new: Vec<&str> = added[usize::from(settings.toolbar_version)..].iter().flat_map(|t| t.iter()).map(|t| t.id()).collect();
     settings.toolbar_version = TOOLBAR_VERSION;
     let earlier = default_tools().into_iter().filter(|id| !new.contains(&id.as_str()));
     if earlier.eq(settings.note_toolbar.iter().cloned()) {
@@ -539,6 +537,10 @@ mod tests {
             s.note_toolbar
         };
         assert_eq!(saved(earlier, 0), default_tools());
+        // From the version before equations.
+        let second = default_tools().join(" ").replace(" math", "");
+        assert_eq!(saved(&second, 2), default_tools());
+        assert_eq!(saved(&second, 3), second.split(' ').collect::<Vec<_>>());
         assert_eq!(saved("bold link", 0), ["bold", "link"]);
         let first = "style bold italic strikethrough code highlight clear_formatting format_painter bullets numbers checklist quote indent outdent link table code_block divider date";
         assert_eq!(saved(first, 1), default_tools());
@@ -553,7 +555,7 @@ mod tests {
     fn tool_lists_keep_order_and_drop_unknown_or_repeated_ids() {
         let ids = ["link", "bold", "sparkles", "bold", "table"].map(String::from);
         assert_eq!(tools(&ids), [Tool::Link, Tool::Bold, Tool::Table]);
-        assert_eq!(tools(&default_tools()), &Tool::ALL[..20]);
+        assert_eq!(tools(&default_tools()), crate::notes::format::Kind::Markdown.default_tools());
         assert!(Tool::ALL.len() <= 32, "ToolSet holds one bit per tool");
         let set = ToolSet::of(&[Tool::Bold, Tool::Math]);
         assert!(set.contains(Tool::Math) && !set.contains(Tool::Italic));

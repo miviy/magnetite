@@ -1655,7 +1655,7 @@ fn tidy(c: &mut Content, links: &mut u32) {
         let bare = marks == 0 && ends && !url.contains('\\');
         let link = if bare { Link::Bare } else { Link::Url(destination(url)) };
         *links += 1;
-        let attr = Attr { marks, link: Some(Rc::new(link)), link_at: *links };
+        let attr = Attr { marks, link: Some(Rc::new(link)), link_at: *links, math: None };
         c.attr[run].fill(attr);
     }
 }

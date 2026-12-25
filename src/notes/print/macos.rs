@@ -10,7 +10,7 @@ use objc2::rc::Retained;
 use objc2::runtime::AnyObject;
 use objc2::{AnyThread, MainThreadMarker, MainThreadOnly};
 use objc2_app_kit::{
-    NSAppearance, NSAppearanceCustomization, NSAppearanceNameAqua, NSApplication, NSAttributedStringDocumentFormats,
+    NSAppearance, NSAppearanceCustomization, NSAppearanceNameAqua, NSApplication, NSBaselineOffsetAttributeName, NSAttributedStringDocumentFormats,
     NSAttributedStringNSStringDrawing,
     NSCharacterEncodingDocumentOption, NSDocumentTypeDocumentOption, NSHTMLTextDocumentType, NSParagraphStyle,
     NSParagraphStyleAttributeName, NSPrintInfo, NSPrintOperation, NSPrintPanelOptions, NSPrintingPaginationMode,
@@ -21,7 +21,7 @@ use objc2_foundation::{
     NSUTF8StringEncoding,
 };
 
-use crate::notes::markdown::html::{mark_edges, ITEM_HANG_EM};
+use crate::notes::markdown::html::{mark_edges, picture_drops, ITEM_HANG_EM};
 use crate::notes::page::PaperMargins;
 
 /// Show the print panel for `html`, titled `title` (the job's name, and the
@@ -97,6 +97,7 @@ fn laid_out(mtm: MainThreadMarker, html: &str, margins: PaperMargins) -> Result<
     let storage = storage.ok_or("The page could not be laid out.")?;
     storage.setAttributedString(&text);
     hang_list_items(&storage, mark_edges(html));
+    lower_equations(&storage, &picture_drops(html).collect::<Vec<_>>());
     if let (Some(layout), Some(container)) = (layout, container) {
         container.setWidthTracksTextView(true);
         layout.ensureLayoutForTextContainer(&container);
@@ -153,6 +154,29 @@ fn hang_list_items(storage: &NSTextStorage, mut edges: impl Iterator<Item = f32>
         if mark_edge + mark.size().width + least_gap <= text_edge {
             storage.replaceCharactersInRange_withString(NSRange::new(space, 1), &tab);
         }
+    }
+    storage.endEditing();
+}
+
+/// AppKit's HTML reader stands every picture on its line of text and drops
+/// `vertical-align`: an equation goes down by its own part of `drops` (in
+/// points, one for each picture of the page).
+fn lower_equations(storage: &NSTextStorage, drops: &[f32]) {
+    const PICTURE: u16 = 0xfffc;
+    if drops.iter().all(|d| *d == 0.0) {
+        return;
+    }
+    let string = storage.string();
+    let places: Vec<usize> = (0..storage.length()).filter(|&i| string.characterAtIndex(i) == PICTURE).collect();
+    // The note may have that character itself, or AppKit may have left one out.
+    if places.len() != drops.len() {
+        return;
+    }
+    storage.beginEditing();
+    for (at, drop) in places.into_iter().zip(drops).filter(|(_, d)| **d > 0.0) {
+        let offset = NSNumber::new_f64(-f64::from(*drop));
+        // SAFETY: a number for the baseline offset attribute, inside the text.
+        unsafe { storage.addAttribute_value_range(NSBaselineOffsetAttributeName, &offset, NSRange::new(at, 1)) };
     }
     storage.endEditing();
 }

@@ -24,6 +24,40 @@ Magnetite is a memory-frugal productivity app in Rust built on **eframe/egui 0.3
   or files, careful char vs byte indexing (text is UTF-8; egui cursors are *char* indices).
 * Polished UX: consistent spacing, hover tooltips, keyboard support, empty states.
 
+## Equations (`notes/math/`)
+
+Equations are LaTeX in the note's Markdown, `$...$` in a line and `$$...$$` as a block. Nothing else
+is saved. We draw them ourselves: a web view or a TeX crate would cost far more than this does.
+
+* `dollars.rs` decides which dollars are equations, for every view. The opening one has no space
+  after it, the closing one no space before it and no digit after it, so "$5 and $10" is text.
+  `settings.note_equations` reaches it through `dollars::enable` in `AppState::sync_markdown`, like
+  "Text highlighting" above; when off, no dollar means anything, and the file is the same either
+  way. A note's name is made as if there were none (`dollars::without`).
+* `parse.rs` reads LaTeX into a tree, with limits on length, depth and size, and returns a problem
+  with its place instead of guessing. `symbols.rs` and `metrics.rs` are tables, the latter written
+  by `scripts/math-font.py` with the font. `layout.rs` places the parts by TeX's rules and the
+  font's own constants. `draw.rs` fills an egui galley, or a PNG for printing (`Printer`).
+* Text beside a picture is laid out in parts (`images/wrap.rs`), so go through `math::lay_out`, which
+  gives each part its equations. One on its own line goes below the picture.
+* The font (`assets/math`) is a subset of STIX Two Math under a new name, as its licence asks. A new
+  symbol needs a line in `symbols.rs` and a run of the script.
+* In formatted editing an equation is one character, `math::PLACE`, with its LaTeX in `Attr::math`,
+  so the caret, selection, undo and Vim treat it as a letter. A block one is `Kind::Equation`.
+  `math::lay_out` replaces the drawn place in the finished galley. Sections of a `LayoutJob` merge
+  when their formats are equal, so find a place by its byte offset, never by its section.
+* In reading view each equation is a numbered private-use character. `page.rs` is an egui plugin that knows
+  what each stands for in this pass, keeps layouts while they are on the page, and puts the LaTeX back into copied text.
+  There are 1,024 of them (each is an entry in the bundled font): later equations on a page show, but copying them
+  from reading view gives a placeholder instead of the LaTeX.
+* An open equation form is written into the note before it is printed, copied or left: `editor::finish_form`.
+* `editor/equation.rs` is the form (LaTeX field, live preview, buttons) and the preview under the
+  caret in source mode; `editor/formatted/equations.rs` opens it, and writes the result back.
+* Printing puts each equation in the page as a PNG with its LaTeX as `alt`. AppKit ignores
+  `vertical-align` lengths, so `print/macos.rs` lowers them itself (`html::picture_drops`).
+* Tools that a new version adds to the note toolbar need a step in `customize.rs`
+  (`TOOLBAR_VERSION`), or people who arranged their toolbar never see them.
+
 ## Module contracts
 
 The shell in `app.rs` handles navigation, shortcuts and save scheduling. Task views

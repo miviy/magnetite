@@ -116,9 +116,10 @@ pub(crate) fn unformatted(src: &str) -> String {
     for (i, b) in doc.blocks.iter().enumerate() {
         out.push_str(&src[from..b.range.start.max(from)]);
         from = b.range.end;
-        let text = |key| doc.rich(key).content.text;
+        let text = |key| doc.rich(key).content.copied();
         match &b.kind {
             Kind::Rule => {}
+            Kind::Equation(_) => out.push_str(&src[b.range.clone()]),
             Kind::Image => out.push_str(&parse_inline(&src[b.range.clone()]).content.text),
             Kind::Table(t) => {
                 for row in 0..t.rows.len() {

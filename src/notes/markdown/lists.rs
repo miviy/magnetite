@@ -156,7 +156,7 @@ impl<'a> Code<'a> {
 
 fn scan(text: &str) -> Vec<Line<'_>> {
     let mut out = Vec::new();
-    let mut fence = Fences::default();
+    let mut fence = Fences::of(text);
     let mut at = 0;
     for raw in text.split_inclusive('\n') {
         let line = raw.trim_end_matches(['\r', '\n']);

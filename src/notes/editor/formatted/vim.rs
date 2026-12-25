@@ -52,7 +52,7 @@ impl Lines {
             lines.first.push(lines.all.len());
             match &blk.kind {
                 Kind::Text(_) => lines.all.push(Ln::Text(block)),
-                Kind::Rule | Kind::Image => lines.all.push(Ln::Whole(block)),
+                Kind::Rule | Kind::Image | Kind::Equation(_) => lines.all.push(Ln::Whole(block)),
                 Kind::Table(t) => {
                     let cells = (0..t.rows.len()).flat_map(|row| (0..t.cols).map(move |col| Ln::Cell(FieldKey { block, row, col })));
                     lines.all.extend(cells);
@@ -202,7 +202,7 @@ impl Page<'_, '_> {
             let whole = lo == own.start && hi == own.end - 1;
             let blk = &doc.blocks[block];
             let range = match &blk.kind {
-                Kind::Text(_) | Kind::Rule | Kind::Image => blk.range.clone(),
+                Kind::Text(_) | Kind::Rule | Kind::Image | Kind::Equation(_) => blk.range.clone(),
                 Kind::Table(_) if alone => continue,
                 Kind::Table(t) => {
                     let (first, last) = ((lo - own.start) / t.cols, (hi - own.start) / t.cols);
@@ -728,7 +728,12 @@ impl Surface for Page<'_, '_> {
             // Its one empty line is there to type in.
             _ if self.hollow(line) => Pos::new(line, 0),
             _ => {
-                let at = self.byte_in(line);
+                let mut at = self.byte_in(line);
+                if let (Ln::Whole(block), true) = (self.ln(line), below) {
+                    // An equation may have several lines: below the last.
+                    let range = self.f.doc.blocks[block].range.clone();
+                    at += self.f.doc.src[range].trim_end().rfind('\n').map_or(0, |i| i + 1);
+                }
                 let mut text = self.f.doc.src.clone();
                 let byte = self.on_source(&mut text, |s| {
                     let at = s.open(s.pos_of_byte(at).line, below);

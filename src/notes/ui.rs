@@ -637,6 +637,9 @@ fn leave(ui: &egui::Ui, st: &mut AppState, editing: bool) {
         return;
     }
     ui.ctx().request_repaint();
+    if editing {
+        editor::finish_form(&mut st.editor);
+    }
     if editing && !editor::settled(&st.editor) {
         let queued = editor::queued(&st.editor);
         let nui = &mut st.notes_ui;
@@ -3818,7 +3821,14 @@ fn resolve_link_note(st: &AppState, t: &LinkTarget, cur_rel: &str) -> Option<Str
 /// The file name a note gets from its first line: that line's text without
 /// Markdown markup, shortened at a word boundary. `None` when the first line
 /// has no usable text (the note then keeps its name).
+///
+/// Dollar signs stay in it, whether they are around an equation or not: a
+/// name never depends on Settings > Notes > Show equations.
 pub fn name_from_text(text: &str) -> Option<String> {
+    crate::notes::math::dollars::without(|| name_of_first_line(text))
+}
+
+fn name_of_first_line(text: &str) -> Option<String> {
     use crate::notes::markdown::{heading_title, paragraph_style, Block};
     // `==` is read the same with Text highlighting off (`with_highlighting`),
     // or changing that setting would rename files.
@@ -3829,7 +3839,7 @@ pub fn name_from_text(text: &str) -> Option<String> {
     }
     // An image is not a title: the first line with words is.
     let line = lines.map(str::trim).find(|l| !l.is_empty() && !crate::notes::markdown::only_images(l))?;
-    if crate::notes::markdown::is_fence_line(line) {
+    if crate::notes::markdown::is_fence_line(line) || line == "$$" {
         return None;
     }
     let b = paragraph_style(line);
@@ -4964,6 +4974,8 @@ mod tests {
         // The setting must not rename notes.
         crate::notes::markdown::set_highlighting(false);
         assert_eq!(name_from_text("==Plan== for May").as_deref(), Some("Plan for May"));
+        assert_eq!(name_from_text("On $x$ and $5").as_deref(), Some("On $x$ and $5"));
+        assert_eq!(name_from_text("$$\nx\n$$"), None);
         assert!(!crate::notes::markdown::highlighting(), "it is still off");
         crate::notes::markdown::set_highlighting(true);
         let long = "生".repeat(80);
