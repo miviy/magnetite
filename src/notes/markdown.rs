@@ -12,7 +12,7 @@ use crate::{model::Settings, theme};
 use eframe::egui::{self, text::LayoutJob, Color32, FontId, Stroke, TextFormat};
 use std::{collections::HashMap, ops::Range};
 
-pub(crate) use reading::{aligned, render};
+pub(crate) use reading::{aligned, aligned_at, render};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) enum List {

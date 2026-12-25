@@ -2461,6 +2461,29 @@ mod tests {
         for text in ["Head", "end"] {
             assert!((across(&h, text).1 - last.1).abs() <= 1.0, "{text}");
         }
+        // Zoomed out with long cells, the columns get narrower with the text.
+        let long = "word ".repeat(60);
+        let widest = |h: &Harness| h.shapes.iter().filter_map(|c| match &c.shape {
+            egui::Shape::Text(t) if t.galley.text().starts_with("word") => Some(t.pos.x + t.galley.rect.max.x),
+            _ => None,
+        }).fold(0.0, f32::max);
+        let mut z = Harness::new(&format!("|Top|Head|\n|--:|--:|\n|{long}|{long}|\n"));
+        z.editor.reading = true;
+        z.frame(Vec::new(), Modifiers::NONE);
+        z.frame(Vec::new(), Modifiers::NONE);
+        let wide = widest(&z);
+        z.settings.editor_max_width = 300.0;
+        for _ in 0..4 {
+            z.frame(Vec::new(), Modifiers::NONE);
+        }
+        let narrow = widest(&z);
+        let mut fresh = Harness::new(&format!("|Top|Head|\n|--:|--:|\n|{long}|{long}|\n"));
+        fresh.settings.editor_max_width = 300.0;
+        fresh.editor.reading = true;
+        for _ in 0..4 {
+            fresh.frame(Vec::new(), Modifiers::NONE);
+        }
+        assert!(narrow < wide && (narrow - widest(&fresh)).abs() <= 1.0, "{wide}, then {narrow}, not {}", widest(&fresh));
         h.settings.editor_align_columns = false;
         h.frame(Vec::new(), Modifiers::NONE);
         h.frame(Vec::new(), Modifiers::NONE);

@@ -58,7 +58,7 @@ use crate::notes::{
     },
     lines::{self, Case},
     markdown::{
-        self, aligned, commands, from_html,
+        self, aligned, aligned_at, commands, from_html,
         rich::{
             self, insert,
             look::{self, Restyle, Target},
@@ -3314,6 +3314,9 @@ impl Formatted {
                     }
                     let look = f.look;
                     let content = &self.content;
+                    let caret_at = self.sel.range.end;
+                    // Room for the caret in the space beside a cell's text.
+                    let hang = (f.text.x - f.hit.left() - 3.0).max(0.0);
                     let pending = self.style();
                     let broken = cx.marks.broken;
                     let field_hits = &f.hits;
@@ -3336,7 +3339,9 @@ impl Formatted {
                             if same { Cow::Borrowed(&content.attr) } else { Cow::Owned(provisional(content, text, pending)) };
                         let hits = if same { field_hits.as_slice() } else { &[] };
                         let galley = ui.fonts_mut(|fonts| fonts.layout_job(field_job(text, &attrs, look, style, wrap, hits, broken)));
-                        aligned(galley, look.align, wrap)
+                        // The caret after what is being typed at it.
+                        let caret = (caret_at + text.chars().count()).saturating_sub(content.attr.len());
+                        aligned_at(galley, look.align, wrap, caret, hang)
                     };
                     let base_font = format_for(style, look, &Attr::default()).font_id;
                     // Code that scrolls sideways is as wide as it is, with
@@ -5833,6 +5838,14 @@ mod tests {
         assert!(near(sides(&h, 1, 2).1, pad));
         let caret = h.f().spot_rect(Spot::new(cell(0, 1, 2), 3), 0.0).unwrap().center();
         assert!(near(h.f().field_geo(cell(0, 1, 2)).unwrap().hit.right() - caret.x, pad), "the caret is at the end");
+        // Spaces typed at the end hang into the padding, never out of the cell.
+        for _ in 0..12 {
+            h.typed(" ");
+            let (_, galley, at) = h.f().galley.clone().unwrap();
+            let caret = at.x + galley.pos_from_cursor(CCursor::new(h.sel().range.end)).max.x;
+            let right = h.f().origin.x + h.f().field_geo(cell(0, 1, 2)).unwrap().hit.right();
+            assert!(caret <= right, "{caret} in a cell that ends at {right}");
+        }
         // Turned off, all are on the left and the note stays.
         let before = h.note.text.clone();
         h.settings.editor_align_columns = false;
