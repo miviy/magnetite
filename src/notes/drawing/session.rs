@@ -437,8 +437,10 @@ fn refit(st: &mut AppState, picture: &view::Relink, was: f32, shown: f32) {
     let refs = markdown::images(&note.text);
     let Some(r) = refs.iter().find(|r| r.dest.start <= span.start && span.end <= r.dest.end) else { return };
     let alt = &note.text[r.alt.clone()];
-    let Some(width) = links::split_alt(alt).1.filter(|_| was >= 1.0) else { return };
-    let text = links::with_width(alt, Some((width * shown / was).round().clamp(16.0, 4000.0) as u16));
+    let cell = links::in_cell(&note.text, r.alt.start);
+    let now = links::read_alt(alt, cell).1;
+    let Some(width) = now.width.filter(|_| was >= 1.0) else { return };
+    let text = links::write_alt(alt, links::Shown { width: Some((width * shown / was).round().clamp(16.0, 4000.0)), ..now }, cell);
     if text != alt {
         let change = view::Change { range: r.alt.clone(), expect: alt.to_owned(), text };
         st.editor.change_picture(change);

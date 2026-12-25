@@ -295,7 +295,7 @@ impl NoteStore {
         let added = written.and_then(|()| open_image(&part)).and_then(|file| self.add_open_image(note_rel, &part, Some(name), file, storage, shared_folder));
         let _ = fs::remove_file(&part);
         let mut added = added?;
-        added.alt = links::with_width(&added.alt, Some(width));
+        added.alt = links::write_alt(&added.alt, links::Shown { side: None, width: Some(f32::from(width)) }, false);
         added.markup = markup(&added.alt, &added.dest);
         Ok(added)
     }

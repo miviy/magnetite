@@ -300,6 +300,12 @@ pub fn read_alt(alt: &str, cell: bool) -> (&str, Shown) {
     (text, shown)
 }
 
+/// Whether the picture whose markup starts at byte `at` is in a table row.
+pub fn in_cell(text: &str, at: usize) -> bool {
+    let start = text[..at].rfind('\n').map_or(0, |i| i + 1);
+    text[start..].trim_start().starts_with('|')
+}
+
 /// The widths a picture can be given.
 pub const WIDTHS: std::ops::RangeInclusive<u16> = 16..=4000;
 
@@ -323,7 +329,7 @@ pub fn at_side(markup: String, side: Option<Side>) -> String {
     let Some(side) = side else { return markup };
     match markdown::images(&markup).first() {
         Some(r) => {
-            let alt = write_alt(&markup[r.alt.clone()], Shown { side: Some(side), width: None }, false);
+            let alt = write_alt(&markup[r.alt.clone()], Shown { side: Some(side), ..read_alt(&markup[r.alt.clone()], false).1 }, false);
             format!("{}{alt}{}", &markup[..r.alt.start], &markup[r.alt.end..])
         }
         None => markup,

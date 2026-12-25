@@ -5727,6 +5727,45 @@ mod entry_tests {
     }
 
     #[test]
+    fn a_drawing_with_text_beside_it_opens_with_a_double_click_and_keeps_its_side() {
+        let (root, mut w) = with_open_note("beside", "Cells\nMore text\n");
+        w.app.st.settings.image_place = crate::model::ImagePlace::Left;
+        open_canvas(&mut w);
+        w.drag(egui::pos2(500.0, 350.0), egui::pos2(640.0, 460.0));
+        w.key(Key::Enter, Modifiers::COMMAND);
+        until(&mut w, |w| w.app.st.notes_ui.drawing.is_none());
+        until(&mut w, |w| w.note_text().contains("](Cells.assets/Drawing.png)"));
+        let width = |w: &Window| w.note_text().split("Drawing|left|").nth(1).and_then(|t| t.split(']').next()).and_then(|t| t.parse::<f32>().ok());
+        let was = width(&w).unwrap_or_else(|| panic!("{}", w.note_text()));
+        let shown = |w: &Window| {
+            let shapes = &w.last.as_ref()?.shapes;
+            shapes.iter().find_map(|s| match &s.shape {
+                egui::Shape::Rect(r) if r.brush.is_some() && (r.rect.width() - was).abs() < 1.0 => Some(r.rect),
+                _ => None,
+            })
+        };
+        until(&mut w, |w| shown(w).is_some());
+        let at = shown(&w).unwrap().center();
+        w.frame(vec![Event::PointerMoved(at)]);
+        for _ in 0..2 {
+            for pressed in [true, false] {
+                w.frame(vec![Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: Modifiers::NONE }]);
+            }
+        }
+        until(&mut w, |w| w.app.st.notes_ui.drawing.as_ref().is_some_and(|d| d.canvas.is_some()));
+        assert_eq!(drawing_items(&w), 1);
+        w.key(Key::Num0, Modifiers::NONE);
+        w.key(Key::L, Modifiers::NONE);
+        w.drag(egui::pos2(300.0, 400.0), egui::pos2(900.0, 400.0));
+        w.key(Key::Enter, Modifiers::COMMAND);
+        until(&mut w, |w| w.app.st.notes_ui.drawing.is_none());
+        w.frame(vec![]);
+        assert!(width(&w).is_some_and(|now| now > was), "wider, and still at the left: {}", w.note_text());
+        drop(w);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn an_unfinished_drawing_is_back_after_a_restart() {
         let (root, mut w) = with_open_note("draft", "Cells\n");
         open_canvas(&mut w);
