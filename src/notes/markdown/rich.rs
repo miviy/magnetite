@@ -20,7 +20,7 @@ use crate::notes::images::links::{apply, Edit};
 use crate::notes::lines;
 use crate::notes::math::{dollars, PLACE};
 use eframe::egui::{Align, TextFormat};
-use std::{borrow::Cow, ops::Range, rc::Rc};
+use std::{borrow::Cow, collections::HashSet, ops::Range, rc::Rc};
 
 pub(crate) mod insert;
 pub(crate) mod look;
@@ -587,6 +587,12 @@ pub(crate) fn markdown(c: &Content) -> String {
 /// [`markdown`] with `more`, Markdown that shows nothing, at these positions
 /// in order.
 fn markdown_with(c: &Content, more: &[(usize, String)]) -> String {
+    write_markdown(&addresses_linked(c, more), more)
+}
+
+/// [`markdown_with`] as `c` has it: a web address that is text stays text
+/// only with a backslash among `more`.
+fn write_markdown(c: &Content, more: &[(usize, String)]) -> String {
     let highlighting = super::highlighting();
     let chars: Vec<char> = c.text.chars().collect();
     let n = chars.len();
@@ -1322,10 +1328,19 @@ impl Doc {
     /// The whole note with a field's source replaced by `new` (a cell's
     /// pipes get escaped).
     pub(crate) fn replace_field(&self, key: FieldKey, new: &str) -> String {
-        let Some(range) = self.field_range(key) else { return self.src.clone() };
-        let b = &self.blocks[key.block];
-        let mut out = String::with_capacity(self.src.len() + new.len() + 8);
-        match &b.kind {
+        let Some((range, new)) = self.field_edit(key, new) else { return self.src.clone() };
+        let out = [&self.src[..range.start], &new, &self.src[range.end..]].concat();
+        if matches!(self.blocks[key.block].kind, Kind::Code(_)) {
+            return self.keep_fenced(key.block, out);
+        }
+        out
+    }
+
+    /// The part of the note that changes when a field's source is replaced
+    /// by `new`, a cell's whole row, and what it becomes.
+    fn field_edit(&self, key: FieldKey, new: &str) -> Option<(Range<usize>, String)> {
+        let range = self.field_range(key)?;
+        Some(match &self.blocks[key.block].kind {
             Kind::Table(t) => {
                 let row = &t.rows[key.row];
                 let line = &self.src[row.line.clone()];
@@ -1367,31 +1382,16 @@ impl Doc {
                     }
                     s
                 };
-                out.push_str(&self.src[..row.line.start]);
-                out.push_str(&new_line);
-                out.push_str(&self.src[row.line.end..]);
+                (row.line.clone(), new_line)
             }
             Kind::Code(c) if !c.has_lines && !new.is_empty() => {
                 // The first code line needs a line of its own, after the
                 // opening fence's line break (one ending the note has none).
-                out.push_str(&self.src[..range.start]);
-                if !self.src[..range.start].ends_with('\n') {
-                    out.push_str(self.newline);
-                }
-                out.push_str(new);
-                out.push_str(self.newline);
-                out.push_str(&self.src[range.start..]);
+                let before = if self.src[..range.start].ends_with('\n') { "" } else { self.newline };
+                (range.start..range.start, [before, new, self.newline].concat())
             }
-            _ => {
-                out.push_str(&self.src[..range.start]);
-                out.push_str(new);
-                out.push_str(&self.src[range.end..]);
-            }
-        }
-        if matches!(b.kind, Kind::Code(_)) {
-            return self.keep_fenced(key.block, out);
-        }
-        out
+            _ => (range, new.to_owned()),
+        })
     }
 
     /// `text`, this note with code block `block`'s code changed, with the
@@ -1584,12 +1584,32 @@ fn splices(rich: &Rich, src: &str, range: &Range<usize>, insert: &str) -> Vec<St
     for text in [insert, escaped.as_str()] {
         for s in &spans {
             out.push(format!("{}{}{}", &src[..s.start], text, &src[s.end..]));
+            out.extend(address_as_text(&src[..s.start], text, &src[s.end..]));
         }
         if escaped == insert {
             break;
         }
     }
     out
+}
+
+/// `before`, `insert` and `after` with the web address that ends right at
+/// `after` as text, if there is one: it would take what follows it as its own,
+/// a picture too.
+fn address_as_text(before: &str, insert: &str, after: &str) -> Option<String> {
+    if after.is_empty() || after.starts_with(super::ends_url) || insert.is_empty() {
+        return None;
+    }
+    let mut line = format!("{before}{insert}");
+    let word = after_space(&line);
+    let colon = line[word..].find("https://").map(|at| at + 5).or_else(|| line[word..].find("http://").map(|at| at + 4))?;
+    line.insert(word + colon, '\\');
+    Some(line + after)
+}
+
+/// Where the last word of `line` starts, as far as web addresses go.
+fn after_space(line: &str) -> usize {
+    line.char_indices().rfind(|(_, c)| super::ends_url(*c)).map_or(0, |(at, c)| at + c.len_utf8())
 }
 
 /// `line` with the hashes it ends with escaped.
@@ -1603,6 +1623,306 @@ fn addresses(want: &Content, empties: &Empties) -> String {
     let bare = |a: &Attr| a.link.as_deref() == Some(&Link::Bare);
     let attr = want.attr.iter().map(|a| if bare(a) { Attr { marks: 0, ..a.clone() } } else { a.only(0) }).collect();
     markdown_with(&Content { text: want.text.clone(), attr }, &empties.kept)
+}
+
+/// A web address in a field, a link or text.
+struct Address {
+    /// Its characters, up to what it touches.
+    own: Range<usize>,
+    colon: usize,
+    /// Whether it touches a link, code, an equation, a picture or text in
+    /// another style.
+    /// As a link it would take that as its own, up to the next space.
+    touched: bool,
+}
+
+/// The web addresses in `c`, with `empty`, its links and pictures without
+/// text.
+fn web_addresses(c: &Content, empty: &[(usize, String)]) -> Vec<Address> {
+    let mut found = Vec::new();
+    if !c.text.contains("://") {
+        return found;
+    }
+    let chars: Vec<char> = c.text.chars().collect();
+    let bare = |a: &Attr| a.link.as_deref() == Some(&Link::Bare);
+    // Where the text of one style and the word around the last address end:
+    // one in it ends there too.
+    let (mut style_end, mut word_end) = (0, 0);
+    let (mut colon, mut byte) = (0, 0);
+    for (at, _) in c.text.match_indices("://") {
+        colon += c.text[byte..at].chars().count();
+        byte = at;
+        let Some(scheme) = ["https", "http"].into_iter().find(|scheme| c.text[..at].ends_with(scheme)) else { continue };
+        let start = colon - scheme.len();
+        let marks = c.attr[start].marks;
+        if start >= word_end {
+            word_end = (colon..chars.len()).find(|&i| super::ends_url(chars[i])).unwrap_or(chars.len());
+        }
+        if start >= style_end {
+            let one = |a: &Attr| a.marks == marks && !a.has(CODE) && a.math.is_none() && (a.link.is_none() || bare(a));
+            style_end = start + c.attr[start..word_end].iter().take_while(|a| one(a)).count();
+        }
+        // Up to a picture that shows nothing.
+        let hidden = empty.iter().map(|(at, _)| *at).find(|at| (colon + 3..=style_end).contains(at));
+        let own = start..hidden.unwrap_or(style_end);
+        if own.end < colon + 3 {
+            continue;
+        }
+        // The reader leaves the end of the address's own style and the
+        // punctuation behind that out of it.
+        let left_out = |i: usize| {
+            let a = &c.attr[i];
+            a.link.is_none() && a.marks & !marks == 0 && matches!(chars[i], '.' | ',' | ';' | ':' | '!' | '?' | ')')
+        };
+        let touched = hidden.is_some() || own.end < word_end && {
+            let a = &c.attr[own.end];
+            match a.link.as_deref() {
+                // It ends where `<https://…>` starts, and part of it in another
+                // style stays one with it.
+                Some(Link::Auto) => a.has(CODE),
+                Some(Link::Bare) => a.has(CODE) || !a.same_link(&c.attr[start]),
+                Some(_) => true,
+                None => !(own.end..word_end).all(left_out),
+            }
+        };
+        found.push(Address { own, colon, touched });
+    }
+    found
+}
+
+/// `c` with links for just the web addresses that touch nothing, whatever
+/// was one before: the reader takes those for links, which show a backslash
+/// in them, and no others.
+fn addresses_linked<'a>(c: &'a Content, empty: &[(usize, String)]) -> Cow<'a, Content> {
+    let mut linked = Cow::Borrowed(c);
+    let bare = |a: &Attr| a.link.as_deref() == Some(&Link::Bare);
+    let chars: Vec<char> = if c.attr.iter().any(bare) { c.text.chars().collect() } else { Vec::new() };
+    let mut i = 0;
+    while i < chars.len() {
+        let len = c.attr[i..].iter().take_while(|a| bare(a) && a.same_link(&c.attr[i])).count();
+        if len > 0 && super::bare_url(&chars[i..i + len].iter().collect::<String>()).is_none() {
+            linked.to_mut().attr[i..i + len].iter_mut().for_each(|a| a.link = None);
+        }
+        i += len.max(1);
+    }
+    for Address { own, colon, touched } in web_addresses(&linked, empty) {
+        if touched || linked.attr[colon].link.is_some() {
+            continue;
+        }
+        let text = linked.slice(own.clone()).text;
+        let len = super::bare_url(&text).map_or(0, |url| url.chars().count());
+        for a in linked.to_mut().attr[own].iter_mut().take(len) {
+            *a = Attr::new_link(a.marks, Link::Bare);
+        }
+    }
+    linked
+}
+
+/// `want` with web addresses as text, if it has any: those that touch
+/// something, or `all` of them.
+fn addresses_apart(want: &Content, empties: &Empties, all: bool) -> Option<String> {
+    let mut text = addresses_linked(want, &empties.kept).into_owned();
+    let mut hidden = empties.kept.clone();
+    for Address { own, colon, .. } in web_addresses(want, &empties.kept).into_iter().filter(|a| all || a.touched) {
+        for a in &mut text.attr[own] {
+            a.link = None;
+        }
+        let at = hidden.iter().take_while(|(at, _)| *at <= colon).count();
+        hidden.insert(at, (colon, "\\".to_owned()));
+    }
+    (hidden.len() > empties.kept.len()).then(|| write_markdown(&text, &hidden))
+}
+
+/// `change`, made to `old`, with the web addresses that were text for what
+/// they touched (see [`addresses_apart`]) links where they touch nothing.
+pub(crate) fn addresses_again(old: &Doc, change: Change) -> Change {
+    const TEXT: &str = "\\://";
+    if !change.text.contains(TEXT) {
+        return change;
+    }
+    let (was, now) = (old.src.as_bytes(), change.text.as_bytes());
+    let start = was.iter().zip(now).take_while(|(a, b)| a == b).count();
+    let same = was[start..].iter().rev().zip(now[start..].iter().rev()).take_while(|(a, b)| a == b).count();
+    // The changed fields with `what` in them.
+    let fields = |doc: &Doc, what: &str| {
+        let changed = |r: &Range<usize>| r.end >= start && r.start <= doc.src.len() - same && doc.src[r.clone()].contains(what);
+        let mut keys = Vec::new();
+        for (i, b) in doc.blocks.iter().enumerate().filter(|(_, b)| changed(&b.range)) {
+            match &b.kind {
+                Kind::Text(_) => keys.push(FieldKey::body(i)),
+                Kind::Table(t) => {
+                    for (row, r) in t.rows.iter().enumerate() {
+                        let cells = r.cells.iter().take(t.cols).enumerate().filter(|(_, cell)| changed(cell));
+                        keys.extend(cells.map(|(col, _)| FieldKey { block: i, row, col }));
+                    }
+                }
+                _ => {}
+            }
+        }
+        keys
+    };
+    // Those that were text because they had to be, with where in the note, and
+    // those that were text all the same. One that was a link and is text now
+    // was made that.
+    let (mut had_to, mut escaped) = (Vec::new(), HashSet::new());
+    for key in fields(old, "://") {
+        let (field, src) = (Field::new(old, key), old.field_source(key));
+        for a in web_addresses(&field.rich.content, &field.rich.empty) {
+            if !a.touched && field.rich.content.attr[a.colon].link.is_some() {
+                continue;
+            }
+            let text = field.rich.content.slice(a.own.clone()).text;
+            let link = || as_links(old, key, &field.rich, &src, std::slice::from_ref(&a), true);
+            if a.touched || escaped_colon(&field.rich, &src, &a).is_none() || link().is_none() {
+                had_to.push((field.offset(a.colon), text));
+            } else {
+                escaped.insert(text);
+            }
+        }
+    }
+    if had_to.is_empty() {
+        return change;
+    }
+    let (len, new_len) = (old.src.len(), change.text.len());
+    // Whether the one at `at` now is one of them: by its place, or by its
+    // text where the places moved; by both if one that was text all the same
+    // had that text.
+    let known = |at: usize, text: String| {
+        let (places, sure) = match at {
+            at if at < start => (at..at + 1, true),
+            at if at >= new_len - same => (at + len - new_len..at + len - new_len + 1, true),
+            _ => (start..(len - same).max(start + 1), false),
+        };
+        let mut there = had_to.iter().filter(|(at, _)| places.contains(at));
+        let like = |was: &str| was.starts_with(&text) || text.starts_with(was);
+        match escaped.contains(&text) {
+            true => sure && there.any(|(_, was)| like(was)),
+            false => there.any(|(_, was)| sure || like(was)),
+        }
+    };
+    let mut doc = Doc::parse(&change.text);
+    let mut new = Vec::new();
+    for key in fields(&doc, TEXT) {
+        let (field, src) = (Field::new(&doc, key), doc.field_source(key));
+        let mut free = web_addresses(&field.rich.content, &field.rich.empty);
+        free.retain(|a| !a.touched && escaped_colon(&field.rich, &src, a).is_some());
+        let texts = free.len();
+        free.retain(|a| known(field.offset(a.colon), field.rich.content.slice(a.own.clone()).text));
+        new.extend(as_links(&doc, key, &field.rich, &src, &free, free.len() == texts).map(|src| (key, src)));
+    }
+    if new.is_empty() {
+        return change;
+    }
+    // The same place, whatever changes before it.
+    let caret = match change.caret {
+        Caret::Source(at) => doc.locate(at),
+        caret => caret,
+    };
+    loop {
+        // All at once, but for cells of one row.
+        let (mut text, mut end, mut later) = (String::with_capacity(doc.src.len()), 0, Vec::new());
+        for (key, src) in new {
+            match doc.field_edit(key, &src) {
+                Some((range, with)) if range.start >= end => {
+                    text.push_str(&doc.src[end..range.start]);
+                    text.push_str(&with);
+                    end = range.end;
+                }
+                _ => later.push((key, src)),
+            }
+        }
+        text.push_str(&doc.src[end..]);
+        if end == 0 || later.is_empty() {
+            return Change { text, caret };
+        }
+        doc = Doc::parse(&text);
+        new = later;
+    }
+}
+
+/// Where the backslash is that makes address `a` of a field text.
+fn escaped_colon(rich: &Rich, src: &str, a: &Address) -> Option<usize> {
+    let at = rich.src[a.colon].end.checked_sub(2)?;
+    (rich.content.attr[a.colon].link.is_none() && src[at..].starts_with("\\://")).then_some(at)
+}
+
+/// The field's source `src` with the addresses `free` of it, which are text
+/// and touch nothing, as links: written without their escapes where that
+/// reads the same, else, if it `may` be, the whole field written again.
+fn as_links(doc: &Doc, key: FieldKey, rich: &Rich, src: &str, free: &[Address], may: bool) -> Option<String> {
+    let same = |r: &Rich| r.content.same(&rich.content) && r.empty == rich.empty;
+    let without = |some: &[&Address]| Some(without_escapes(rich, src, some)).filter(|new| same(&parse_inline(new)));
+    let all: Vec<&Address> = free.iter().collect();
+    if all.is_empty() {
+        return None;
+    }
+    if let Some(new) = without(&all) {
+        return Some(new);
+    }
+    // What stands before one may need the escape, as in `<https\://a.b>`.
+    let reads = |new: &String| {
+        let read = match doc.line(key.block) {
+            Some(parts) => {
+                let line = &doc.blocks[key.block].range;
+                line_reading(&[&doc.src[line.start..parts.content.start], new, &doc.src[parts.content.end..line.end]].concat(), parts.style)
+            }
+            None => cell_reading(new, &Empties::just(rich.empty.clone())),
+        };
+        read.is_some_and(|r| same(&r) && free.iter().all(|a| r.content.attr[a.colon].link.is_some()))
+    };
+    if may {
+        let again = markdown_with(&rich.content, &rich.empty);
+        let started = escape_line_start(&again).into_owned();
+        if let Some(new) = [again, started].into_iter().find(reads) {
+            return Some(new);
+        }
+    }
+    // Else those that can be.
+    let (mut found, mut done, mut left) = (None, Vec::new(), vec![&all[..]]);
+    while let Some(some) = left.pop() {
+        let with = [&done[..], some].concat();
+        if let Some(new) = without(&with) {
+            (found, done) = (Some(new), with);
+        } else if some.len() > 1 {
+            let (a, b) = some.split_at(some.len() / 2);
+            left.extend([b, a]);
+        }
+    }
+    found
+}
+
+/// The field's source `src` with its addresses `free` as they are without
+/// escapes.
+fn without_escapes(rich: &Rich, src: &str, free: &[&Address]) -> String {
+    let (mut out, mut end) = (String::with_capacity(src.len()), 0);
+    for a in free {
+        // (One can be part of another.)
+        if let Some(from) = escaped_colon(rich, src, a).filter(|from| *from >= end) {
+            let to = rich.src[a.own.end - 1].end;
+            out.push_str(&src[end..from]);
+            out.push_str(&unescaped(&src[from..to]));
+            end = to;
+        }
+    }
+    out + &src[end..]
+}
+
+/// `text` without the backslashes that escape something: a web address takes
+/// none but for a backslash of its own.
+fn unescaped(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut chars = text.chars().peekable();
+    let mut slash = false;
+    while let Some(c) = chars.next() {
+        let escaped = if c == '\\' { chars.next_if(char::is_ascii_punctuation) } else { None };
+        let c = escaped.unwrap_or(c);
+        if slash && c.is_ascii_punctuation() {
+            out.push('\\');
+        }
+        out.push(c);
+        slash = c == '\\';
+    }
+    out
 }
 
 /// `want` without styles and links but those that don't show, if it has any.
@@ -1646,7 +1966,11 @@ fn line_ways(prefix: &str, suffix: &str, want: &Content, empties: &Empties, cand
         let ends: Vec<_> = all.iter().filter(|line| line.ends_with('#')).map(|line| shown_hashes(line)).collect();
         all.extend(ends);
     }
-    all.push(format!("{prefix}{}", escape_line_start(&addresses(want, empties))));
+    let apart = [false, true].into_iter().filter_map(|all| addresses_apart(want, empties, all));
+    for text in apart.chain([addresses(want, empties)]) {
+        all.push(format!("{prefix}{text}"));
+        all.push(format!("{prefix}{}", escape_line_start(&text)));
+    }
     all.extend(plain_with(want, empties).map(|text| format!("{prefix}{}", escape_line_start(&text))));
     all.push(format!("{prefix}{}", escape_line_start(&text_only(want))));
     all
@@ -1720,6 +2044,7 @@ fn cell_reading(c: &str, empties: &Empties) -> Option<Rich> {
 fn cell_ways(want: &Content, empties: &Empties, cands: &[String]) -> Vec<String> {
     let mut all = cands.to_vec();
     all.push(markdown_with(want, &empties.kept));
+    all.extend([false, true].into_iter().filter_map(|all| addresses_apart(want, empties, all)));
     all.push(addresses(want, empties));
     all.extend(plain_with(want, empties));
     all.push(text_only(want));
@@ -2755,10 +3080,25 @@ fn copy_cell(doc: &Doc, key: FieldKey) -> String {
 fn copy_with(doc: &Doc, key: FieldKey, range: Range<usize>, more: &[(usize, String)]) -> (String, bool) {
     let part = doc.rich(key).content.slice(range);
     if doc.field_kind(key) != Some(FieldKind::Literal) && (part.styled() || !more.is_empty()) {
-        (markdown_with(&part.normalized(), more), true)
+        (copied(&part.normalized(), more), true)
     } else {
         (part.text, false)
     }
+}
+
+/// Part of a line or cell as Markdown, whatever it has.
+pub(crate) fn copy_markdown(doc: &Doc, key: FieldKey, range: Range<usize>) -> String {
+    let rich = doc.rich(key);
+    copied(&rich.content.slice(range.clone()).normalized(), &rich.empties_in(range.start + 1..range.end, 1))
+}
+
+/// Markdown of `part` with `more`, its links and pictures without text.
+fn copied(part: &Content, more: &[(usize, String)]) -> String {
+    let empties = Empties::just(more.to_vec());
+    let text = markdown_with(part, more);
+    let reads = |text: &str| Some(parse_inline(text)).is_some_and(|r| empties.fit(&r) && r.content.same(part));
+    let apart = |all| addresses_apart(part, &empties, all).filter(|text| reads(text));
+    if reads(&text) { text } else { apart(false).or_else(|| apart(true)).unwrap_or(text) }
 }
 
 /// Whether Markdown `s` is only text, which reads as it is.
@@ -3849,6 +4189,140 @@ mod tests {
     }
 
     #[test]
+    fn a_web_address_leaves_what_it_touches_alone() {
+        let key = FieldKey::body(0);
+        let at = |i: usize| i..i;
+        let none = Attr::default();
+        let again = |doc: &Doc, change: Change| addresses_again(doc, change).text;
+        for touched in ["![pic](a.png)", "![](a.png)", "[link](a.md)", "[[Wiki]]", "`code`", "**bold**", "~~(x)~~", "**→**", "*.*", "$x$", "$$x$$"] {
+            for (start, end) in [("See ", " z"), ("**A** b ", " z"), ("- See ", ""), ("| See ", " |\n| --- |")] {
+                let text = format!("{start}{touched}{end}");
+                let mut typed = text.clone();
+                for (i, c) in "https://x_y.co".chars().enumerate() {
+                    let doc = Doc::parse(&typed);
+                    let attr = typing_attr(&doc.rich(key).content, &at(4 + i));
+                    typed = again(&doc, edit(&doc, key, at(4 + i), &c.to_string(), &attr));
+                }
+                assert_eq!(typed, format!("{start}https\\://x_y.co{touched}{end}"));
+                // A space or a line break after it makes it a link.
+                let doc = Doc::parse(&typed);
+                let spaced = again(&doc, edit(&doc, key, at(18), " ", &none));
+                assert_eq!(spaced, format!("{start}https://x_y.co {touched}{end}"));
+                // (A picture that shows nothing stays at the end of its line.)
+                let stays = touched == "![](a.png)" && end.is_empty();
+                if !stays && !end.contains('|') {
+                    let new = if start.starts_with('-') { "- " } else { "" };
+                    assert_eq!(again(&doc, split(&doc, key, at(18), true)), format!("{start}https://x_y.co\n{new}{touched}{end}"));
+                }
+                // Without the space it is text again, and with it a link.
+                let doc = Doc::parse(&spaced);
+                let joined = again(&doc, edit(&doc, key, 18..19, "", &none));
+                assert_eq!(joined.replace("\\_", "_"), typed);
+                let doc = Doc::parse(&joined);
+                assert_eq!(again(&doc, edit(&doc, key, at(18), " ", &none)), spaced);
+                let doc = Doc::parse(&text);
+                let pasted = again(&doc, edit(&doc, key, at(4), "http://a.b", &none));
+                assert_eq!(pasted, format!("{start}http\\://a.b{touched}{end}"));
+            }
+        }
+        // One made text on purpose stays.
+        let typed = |text: &str, i: usize, t: &str| {
+            let doc = Doc::parse(text);
+            again(&doc, edit(&doc, key, i..i, t, &typing_attr(&doc.rich(key).content, &(i..i))))
+        };
+        assert_eq!(typed("https://x.co **b**", 12, "m"), "https://x.com **b**");
+        assert_eq!(typed("https\\://x.co", 12, " "), "https\\://x.co ");
+        assert_eq!(typed("https\\://x.co, z", 12, " "), "https\\://x.co , z");
+        assert_eq!(typed("https\\://x.co/a", 11, " "), "https\\://x.c o/a");
+        assert_eq!(typed("**https\\://x.co** foo", 12, "m"), "**https\\://x.com** foo");
+        assert_eq!(typed("https\\://a.b x https\\://x.co[link](a.md)", 13, "y"), "https\\://a.b xy https\\://x.co[link](a.md)");
+        assert_eq!(typed("https\\://a.b x https\\://x.co[link](a.md)", 26, " "), "https\\://a.b x https://x.co [link](a.md)");
+        // Punctuation behind an address's own style is no part of it.
+        let joined = |text: &str, at: usize| {
+            let doc = Doc::parse(text);
+            again(&doc, edit(&doc, key, at..at + 1, "", &none))
+        };
+        assert_eq!(joined("**https://a.b**. c https://x.co [link](a.md)", 27), "**https://a.b**. c https\\://x.co[link](a.md)");
+        assert_eq!(joined("**https://a.b** → c", 11), "**https\\://a.b**→ c");
+        // Backslashes of its own stay.
+        for (own, shown) in [("*a", 15), ("\\a", 15), ("\\\\*a", 16)] {
+            let apart = format!("https://x.co/{own} [link](a.md)");
+            assert_eq!(typed(&joined(&apart, shown), shown, " "), apart);
+        }
+        // One rewritten or copied without what it touches has none either.
+        let doc = Doc::parse("- see https\\://x.co/a_b`c` **z**");
+        assert_eq!(again(&doc, set_mark(&doc, key, 0..21, CODE, false)), "- see https://x.co/a_bc **z**");
+        let doc = Doc::parse("https\\://x.co/a_b*c[link](a.md) *q*");
+        assert_eq!(again(&doc, edit(&doc, key, 15..19, " ", &none)), "https://x.co/a_ [ink](a.md) *q*");
+        let doc = Doc::parse("**b** https\\://x.co/a*b\\*c`code`");
+        assert_eq!(copy_markdown(&doc, key, 2..20), "https://x.co/a*b*c");
+        assert_eq!(copy_markdown(&doc, key, 0..20), "**b** https://x.co/a*b*c");
+        let doc = Doc::parse("x **b** https\\://x_y.co![](a.png)https://a_b.c");
+        assert_eq!(again(&doc, set_mark(&doc, key, 2..15, BOLD, true)), "x **b https\\://x\\_y**.co![](a.png)https://a_b.c");
+        // Nor has one that was a link, and what is cut off it is text.
+        let doc = Doc::parse("**b** https://x.co/a_b*c*");
+        assert_eq!(again(&doc, edit(&doc, key, 18..18, " ", &none)), "**b** https://x.co/a_b \\*c\\*");
+        let doc = Doc::parse("**b**https://x_y.co/*a*![pic](a.png)");
+        assert_eq!(again(&doc, split(&doc, key, 16..23, true)), "**b**https://x_y.co/\nc](a.png)");
+        let doc = Doc::parse("**https\\://x.co**https://k.l");
+        assert_eq!(copy_markdown(&doc, key, 0..23), "**https\\://x.co**https://k.l");
+        // The others are links again once they touch nothing, whatever did it.
+        assert_eq!(typed("**https\\://x.co**[link](a.md)", 12, " "), "**https://x.co** [link](a.md)");
+        assert_eq!(typed("https\\://x.co/a[link](a.md)", 12, " "), "https://x.co /a[link](a.md)");
+        let doc = Doc::parse("https\\://x.co/a[link](a.md)\nfoo bar");
+        assert_eq!(again(&doc, edit(&doc, key, 14..18, "", &none)), "https://x.co/a\nfoo bar");
+        assert_eq!(again(&doc, edit(&doc, key, 12..18, "", &none)), "https://x.co\nfoo bar");
+        assert_eq!(again(&doc, set_link(&doc, key, 14..18, None, "")), "https://x.co/alink\nfoo bar");
+        assert_eq!(again(&doc, paste(&doc, key, at(14), " *a* ")), "https://x.co/a *a* [link](a.md)\nfoo bar");
+        let doc = Doc::parse("see https\\://x.co/a_b**bold** z");
+        assert_eq!(again(&doc, edit(&doc, key, 12..25, "", &none)), "see https://z");
+        assert_eq!(again(&doc, edit(&doc, key, 12..24, "new.com", &none)), "see https://new.com z");
+        let doc = Doc::parse("https\\://x.co/a[link](a.md)\nfoo bar");
+        let two = Span::new(Spot::new(key, 14), Spot::new(FieldKey::body(1), 3));
+        assert_eq!(again(&doc, delete_span(&doc, &two)), "https://x.co/a bar");
+        let lines = addresses_again(&doc, insert::plain(&doc, key, at(14), "\nab", &none, true));
+        assert_eq!(lines.text, "https://x.co/a\nab[link](a.md)\nfoo bar");
+        let caret = |c: Caret| match c {
+            Caret::Source(at) => Doc::parse(&lines.text).locate(at),
+            c => c,
+        };
+        assert_eq!(caret(lines.caret), Caret::Field(FieldKey::body(1), 2));
+        // Also one with another address in it.
+        assert_eq!(typed("http\\://a.b?u=https\\://c.d[link](a.md)", 24, " "), "http://a.b?u=https://c.d [link](a.md)");
+        assert_eq!(typed("https\\://x.co**\u{2192}**", 12, " "), "https://x.co **\u{2192}**");
+        // With no host yet it is no link, but will be.
+        assert_eq!(typed("https\\://[link](a.md)", 8, " "), "https:// [link](a.md)");
+        let doc2 = Doc::parse("https\\://z.co[link](a.md)\nhttps\\://a.co");
+        let sorted = Change { text: "https\\://a.co\nhttps\\://z.co[link](a.md)".to_owned(), caret: Caret::Block(0) };
+        assert_eq!(again(&doc2, sorted.clone()), sorted.text);
+        // Not one escaped by hand on another line that changed too.
+        let doc2 = Doc::parse("https\\://x.co\nhttps://x.co/a");
+        for text in ["https://x.co/a\nhttps\\://x.co", "- **https\\://x.co**\n- **https://x.co/a**"] {
+            assert_eq!(again(&doc2, Change { text: text.to_owned(), caret: Caret::Block(0) }), text);
+        }
+        // What stands before one may need a backslash instead.
+        let quoted = "<https\\://x.co[link](a.md) __b__";
+        assert_eq!(typed(quoted, 13, ">"), "\\<https://x.co>[link](a.md) **b**");
+        assert_eq!(typed(&format!("https\\://y.co {quoted}"), 26, ">"), "https\\://y.co <https\\://x.co>[link](a.md) __b__");
+        assert_eq!(typed(&format!("| {quoted} |\n| --- |"), 13, ">"), "| \\<https://x.co>[link](a.md) **b** |\n| --- |");
+        assert_eq!(typed("<https\\://x.co> b", 16, "c"), "<https\\://x.co> bc");
+        // Many at once, also in one row, and the caret stays.
+        let row = "| https\\://x.co/a[l](b) | <https\\://x.co`c` https\\://z.co`d` |\n";
+        let doc2 = Doc::parse(&format!("| a | b |\n| --- | --- |\n{}https\\://y.co`c` e", row.repeat(500)));
+        let text = doc2.src.replace("[l]", " [l]").replace('`', " `");
+        let caret = Caret::Source(text.len());
+        let all = addresses_again(&doc2, Change { text, caret });
+        let row = "| https://x.co/a [l](b) | <https://x.co `c ` https://z.co `d ` |\n";
+        assert_eq!(all.text, format!("| a | b |\n| --- | --- |\n{}https://y.co `c ` e", row.repeat(500)));
+        assert_eq!(all.caret, Caret::Field(FieldKey::body(1), 17));
+        // Copied together they stay two.
+        assert_eq!(copy_text(&doc, key, 0..18).0, "https\\://x.co/a[link](a.md)");
+        // Part of one in another style can't be written.
+        let doc = Doc::parse("https://x.co/abc");
+        assert_eq!(set_mark(&doc, key, 8..12, BOLD, true).text, doc.src);
+    }
+
+    #[test]
     fn links_and_pictures_without_text_stay_when_a_line_is_written_again() {
         let key = FieldKey::body(0);
         let bold = Attr { marks: BOLD, ..Attr::default() };
@@ -3873,12 +4347,12 @@ mod tests {
         let doc = Doc::parse(r"wow\![](a.md) *i* z");
         assert_eq!(edit(&doc, key, 0..1, "b", &bold).text, r"**b**ow\![](a.md) *i* z");
         assert_eq!(set_mark(&doc, key, 0..6, BOLD, true).text, r"**wow\![](a.md) *i*** z");
-        // One that styles have no room beside stays; one that would show, as
-        // in a web address, goes.
+        // One that styles have no room beside stays, and one that would show
+        // in a web address.
         let doc = Doc::parse(r"y![](a.png) bhttps://i.j\!");
         assert_eq!(edit(&doc, key, 3..10, "x", &Attr::default()).text, r"y![](a.png) bx/i.j\\!");
         let doc = Doc::parse("**y** https://i.j [](a.md)z");
-        assert_eq!(edit(&doc, key, 13..14, "", &Attr::default()).text, "**y** https://i.jz");
+        assert_eq!(edit(&doc, key, 13..14, "", &Attr::default()).text, r"**y** https\://i.j[](a.md)z");
         // Each stays on one of the two lines, those at the end on theirs.
         let doc = Doc::parse("**a![](a.png)** b");
         assert_eq!(split(&doc, key, 1..1, true).text, "**a**\n![](a.png) b");

@@ -798,25 +798,40 @@ fn provisional(content: &Content, text: &str, pending: Option<u8>) -> Vec<Attr> 
     attrs
 }
 
-/// What changed in each line, when `new` has the lines of `old` in place.
-fn line_edits(old: &str, new: &str) -> Option<Vec<Edit>> {
+/// Whether `with` starts with a backslash that escapes what `without`
+/// starts with.
+fn escapes(with: &str, without: &str) -> bool {
+    let next = without.chars().next().filter(|c| c.is_ascii_punctuation() && *c != '\\');
+    next.is_some_and(|c| with.strip_prefix('\\').is_some_and(|rest| rest.starts_with(c)))
+}
+
+/// What changed in each line, or in all of the text when `new` has more
+/// lines than `old` or fewer. A backslash put in or taken out is a change of
+/// its own: a web address gets or loses one away from where its line was
+/// edited.
+fn line_edits(old: &str, new: &str) -> Vec<Edit> {
+    let (a, b): (Vec<&str>, Vec<&str>) = (old.split('\n').collect(), new.split('\n').collect());
+    let pairs = if a.len() == b.len() { a.into_iter().zip(b).collect() } else { vec![(old, new)] };
     let mut edits = Vec::new();
-    let (mut a, mut b) = (old.split('\n'), new.split('\n'));
     let mut at = 0;
-    loop {
-        match (a.next(), b.next()) {
-            (Some(a), Some(b)) => {
-                if a != b {
-                    let (start, removed, text) = history::splice(a, b);
-                    let start = at + start;
-                    edits.push(Edit { range: start..start + removed.len(), text });
-                }
-                at += a.len() + 1;
-            }
-            (None, None) => return Some(edits),
-            _ => return None,
+    for (mut a, mut b) in pairs {
+        while a != b {
+            let (start, removed, text) = history::splice(a, b);
+            (a, b, at) = (&a[start..], &b[start..], at + start);
+            let (cut, text) = if escapes(a, b) {
+                (1, String::new())
+            } else if escapes(b, a) {
+                (0, "\\".to_owned())
+            } else {
+                (removed.len(), text)
+            };
+            (a, b) = (&a[cut..], &b[text.len()..]);
+            edits.push(Edit { range: at..at + cut, text });
+            at += cut;
         }
+        at += a.len() + 1;
     }
+    edits
 }
 
 /// Visible characters `range` of `old` became `insert` in `new`. With a
@@ -1657,6 +1672,8 @@ impl Formatted {
     /// Replace the note with `text`, recording one undo step from `before`
     /// to `after` (computed once the new text is parsed).
     fn apply_with(&mut self, cx: &mut Cx, text: String, before: Sel, after: impl FnOnce(&Self) -> Sel, kind: EditKind) {
+        // What the text shows stays the same, and so do places in it.
+        let text = rich::addresses_again(&self.doc, rich::Change { text, caret: Caret::Block(0) }).text;
         if text == cx.note.text {
             let sel = after(self);
             self.set_changed(sel);
@@ -1677,7 +1694,8 @@ impl Formatted {
     /// Keep what a change to several lines did to each, for what waits
     /// between them.
     fn note_changes(&mut self, old: String, new: &str) {
-        if let Some(edits) = line_edits(&old, new).filter(|edits| edits.len() > 1) {
+        let edits = line_edits(&old, new);
+        if edits.len() > 1 {
             self.changes.push((old, edits));
         }
     }
@@ -1692,6 +1710,7 @@ impl Formatted {
 
     fn apply(&mut self, cx: &mut Cx, text: String, caret: Caret, kind: EditKind) {
         let before = self.sel.clone();
+        let rich::Change { text, caret } = rich::addresses_again(&self.doc, rich::Change { text, caret });
         self.apply_with(cx, text, before, |s| s.resolve(caret), kind);
     }
 
@@ -4082,10 +4101,12 @@ impl Formatted {
                     // What waits at a place in the note follows the lines
                     // between, which only changed places with the picture.
                     let follows = std::mem::take(&mut self.follows);
-                    self.apply(cx, text, Caret::Source(at), EditKind::Other);
+                    self.apply(cx, text.clone(), Caret::Source(at), EditKind::Other);
                     self.follows = follows;
                     if follows {
                         self.changes.push((old, edits));
+                        // An address it stood behind may be a link now.
+                        self.note_changes(text, &cx.note.text);
                     }
                 }
             }
@@ -5420,6 +5441,59 @@ mod tests {
         h.key(Modifiers::COMMAND, Key::B);
         h.frame(vec![Event::Paste("x\ny".into())]);
         assert_eq!(h.note.text, "**ab** x\ny**cd**");
+    }
+
+    #[test]
+    fn an_address_typed_before_a_link_leaves_it_alone() {
+        let typed = |after: &str, text: &str| {
+            let mut h = H::new(after);
+            h.ed.rich.select_spots(Spot::new(FieldKey::body(0), 0), Spot::new(FieldKey::body(0), 0));
+            h.frame(Vec::new());
+            typed_slowly(&mut h, text);
+            h.frame(Vec::new());
+            h.note.text.clone()
+        };
+        // As in front of a space, once there is one.
+        for text in ["https://x.co", "https://x.co/*a*", "**https://x.co**/b", "see **https://x.co**", "http://a.b?u=https://c.d_e"] {
+            for touched in ["[link](a.md)", "`code`", "![pic](a.png) z"] {
+                let far = typed(&format!(" {touched}"), text);
+                let near = typed(touched, &format!("{text} "));
+                let shown = |s: &str| Doc::parse(s).rich(FieldKey::body(0)).content;
+                assert!(shown(&near).same(&shown(&far)), "{near:?}, not {far:?}");
+                assert!(!near.contains("\\://"), "{near:?}");
+                assert!(typed(touched, text).ends_with(touched), "{text}");
+            }
+        }
+        // Nor once what it touches has lost its style.
+        let mut h = H::new("https\\://x.co**bold**");
+        h.ed.rich.select_spots(Spot::new(FieldKey::body(0), 12), Spot::new(FieldKey::body(0), 16));
+        h.frame(Vec::new());
+        h.key(Modifiers::COMMAND, Key::B);
+        assert_eq!(h.note.text, "https://x.cobold");
+        h.key(Modifiers::COMMAND, Key::Z);
+        assert_eq!(h.note.text, "https\\://x.co**bold**");
+        // One pasted as text over its link stays text.
+        for after in ["z", "https\\://y.co[link](a.md)"] {
+            let mut h = H::new(&format!("see https://x.co {after}"));
+            h.ed.rich.select_spots(Spot::new(FieldKey::body(0), 4), Spot::new(FieldKey::body(0), 16));
+            h.frame(Vec::new());
+            h.frame(vec![Event::Paste("https\\://x.co".into())]);
+            assert_eq!(h.note.text, format!("see https\\://x.co {after}"));
+        }
+        // A picture on its way to a place in between still goes there.
+        for (key, new) in [(Key::Space, " "), (Key::Enter, "\n")] {
+            let mut h = H::new("a\nhttps\\://x_y.co[link](a.md)");
+            let mark = h.ed.marks.add(&h.note.text, 14, crate::notes::images::marks::Gravity::Before, 1);
+            h.ed.rich.select_spots(Spot::new(FieldKey::body(1), 14), Spot::new(FieldKey::body(1), 14));
+            h.frame(Vec::new());
+            if key == Key::Space { h.typed(" ") } else { h.key(Modifiers::NONE, key) }
+            h.frame(Vec::new());
+            assert_eq!(h.note.text, format!("a\nhttps://x_y.co{new}[link](a.md)"));
+            assert_eq!(h.ed.marks.get(mark), Some((13, false)));
+            h.key(Modifiers::COMMAND, Key::Z);
+            h.frame(Vec::new());
+            assert_eq!((h.note.text.as_str(), h.ed.marks.get(mark)), ("a\nhttps\\://x_y.co[link](a.md)", Some((14, false))));
+        }
     }
 
     #[test]
