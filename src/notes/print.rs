@@ -66,13 +66,15 @@ impl Medium {
 }
 
 /// What a page is made for: what lays it out, the paper's margins, the look of
-/// its lists, and whether code is in colour.
+/// its lists, whether code is in colour and whether table columns are aligned.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Paper {
     pub medium: Medium,
     pub margins: PaperMargins,
     pub lists: ListLook,
     pub colour: bool,
+    /// Table columns are where their divider row puts them.
+    pub columns: bool,
 }
 
 impl Paper {
@@ -128,8 +130,8 @@ fn print_text(st: &mut AppState, text: &str, rel: &str, format: Format, root: &P
     #[cfg(test)]
     return PRINTED.with_borrow_mut(|printed| printed.push(text.to_owned()));
     let title = format::label(rel).to_owned();
-    let (margins, colour) = (st.settings.paper_margins, st.settings.code_blocks.highlight);
-    let html = |medium| page(text, rel, format, root, Paper { medium, margins, lists, colour });
+    let (margins, colour, columns) = (st.settings.paper_margins, st.settings.code_blocks.highlight, st.settings.editor_align_columns);
+    let html = |medium| page(text, rel, format, root, Paper { medium, margins, lists, colour, columns });
     let native = cfg!(target_os = "macos") && print_natively(&html(Medium::TextView), &title, margins).is_ok();
     if native {
         return;
@@ -164,7 +166,7 @@ pub(crate) fn page(text: &str, rel: &str, format: Format, root: &Path, paper: Pa
             content.push_str(&html::escape(format::stem(rel)));
             content.push_str("</h1>\n");
         }
-        content.push_str(&html::body(source, paper.lists, paper.colour, &mut |alt, dest| picture(source, alt, dest, root, rel, paper, &mut budget)));
+        content.push_str(&html::body(source, paper.lists, paper.colour, paper.columns, &mut |alt, dest| picture(source, alt, dest, root, rel, paper, &mut budget)));
     };
     match format {
         Format::Markdown => markdown_page(text, &mut content),
@@ -555,7 +557,7 @@ mod tests {
     use super::*;
 
     fn on(medium: Medium) -> Paper {
-        Paper { medium, margins: PaperMargins::default(), lists: ListLook::default(), colour: true }
+        Paper { medium, margins: PaperMargins::default(), lists: ListLook::default(), colour: true, columns: true }
     }
 
     fn tmp(tag: &str) -> PathBuf {

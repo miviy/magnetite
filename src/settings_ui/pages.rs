@@ -221,6 +221,7 @@ pub(super) const INDEX: &[Entry] = &[
     e(T::Notes, "Lists", "List indent", "bullets numbers checklist nested tab indentation spacing"),
     e(T::Notes, "Lists", "Cross out finished items", "checklist checkbox done strikethrough to-do"),
     e(T::Notes, "Lists", "Continue lists on Enter", "bullets numbers"),
+    e(T::Notes, "Tables", "Column alignment", "align left center centre right text columns cells"),
     e(T::Notes, "Formatting", "Paste", "clipboard copy plain text without formatting styles"),
     e(T::Notes, "Formatting", "Clear headings", "clear formatting remove style"),
     e(T::Notes, "Formatting", "Clear lists and quotes", "clear formatting remove bullets numbers"),
@@ -452,6 +453,7 @@ pub(super) fn reset(tab: SettingsTab, s: &mut Settings, d: &Settings) {
             s.editor_format_as_you_type = d.editor_format_as_you_type;
             s.editor_format_word = d.editor_format_word;
             s.editor_select_line_first = d.editor_select_line_first;
+            s.editor_align_columns = d.editor_align_columns;
             s.editor_paste_plain = d.editor_paste_plain;
             s.clear_headings = d.clear_headings;
             s.clear_lists = d.clear_lists;

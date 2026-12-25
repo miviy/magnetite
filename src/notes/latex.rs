@@ -1375,6 +1375,7 @@ mod tests {
             highlight: Color32::YELLOW,
             find: Color32::GOLD,
             lists: Default::default(),
+            columns: true,
             code: crate::notes::code::Look::plain(16.0),
         }
     }
