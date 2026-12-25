@@ -164,6 +164,15 @@ fn what_was_typed_is_repeated() {
     assert_eq!(h.keys("i- a <Esc>jj.").shown(), "- a \n\n- a| ");
     check("|a\nb", "A x<Esc>j.", "a x\nb |x");
     check("|a b", "cwxy<BS>z<Esc>w.", "xz x|z");
+    // Also when only a picture is left beside the word.
+    check("|b![](a.png)\nzz", "cwxy<Esc>G0.", "xy\n![](a.png)\nx|y");
+    check("![](a.png)|b\nzz", "a<BS>def<Esc>", "![](a.png)\nde|f\nzz");
+    check("![](a.png)|b\nzz", "a<BS><CR>d<Esc>", "![](a.png)\n\n|d\nzz");
+    // A line break in place of the word parts them, no more.
+    check("![](a.png)|b\nzz", "r<CR>", "![](a.png)\n|\nzz");
+    check("|b![](a.png)\nzz", "r<CR>", "\n|![](a.png)\nzz");
+    check("zz\n![](a.png)a|b", "kyyjviwp", "zz\n![](a.png)\n|zz\n");
+    check("zz\na|b![](a.png)", "kyyjviwp", "zz\n\n|zz\n![](a.png)");
     check("- |a\n- b", "o<Tab>in<Esc>j.", "- a\n  - in\n- b\n  - i|n");
     check("|one two\nthree", "dwj.", "two\n|");
     check("|a", "3ix<Esc>", "xx|xa");
@@ -359,7 +368,7 @@ fn any_keys_can_be_undone() {
         "^# Čaj\r\n\r\n- [ ] one\r\n- [x] two 👩‍👩‍👧\r\n\r\n```\r\nx\r\n\r\ny\r\n```\r\nlast",
         "a [[link|here]] and [web](https://a.b) ^`code`\n---\n> quote\n> - x\n\n> ```\n> a\n> ```\n\n    raw\n\n![p](x.png)\n\nz",
         "^| a |\n| --- |",
-        "^x ![](a.png) **y** [](b.md)z\n- ![](c.png)*d* e\n\n| f ![](g.png)h |\n| --- |",
+        "^x ![](a.png) **y** [](b.md)z\n- ![](c.png)*d* e\n\n| f ![](g.png)h |\n| --- |\ni ![](j.png)",
         "^",
     ] {
         for _ in 0..rounds {

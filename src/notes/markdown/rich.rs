@@ -1723,6 +1723,43 @@ pub(crate) fn edit(doc: &Doc, key: FieldKey, range: Range<usize>, insert: &str, 
 /// table's cell.
 pub(crate) const LEAD: [char; 2] = [' ', '\t'];
 
+/// The note without visible characters `range` of a field. Pictures without a
+/// description that are then alone get a line of their own, with the caret in
+/// an empty one beside them.
+pub(crate) fn delete(doc: &Doc, key: FieldKey, range: Range<usize>) -> Change {
+    pictures_left(doc, key, &range).unwrap_or_else(|| edit(doc, key, range, "", &Attr::default()))
+}
+
+fn pictures_left(doc: &Doc, key: FieldKey, range: &Range<usize>) -> Option<Change> {
+    let parts = doc.line(key.block)?;
+    let rich = doc.rich(key);
+    if rich.empty.is_empty() || range.is_empty() {
+        return None;
+    }
+    let mut want = rich.content.slice(0..range.start.min(rich.len()));
+    want.append(&rich.content.slice(range.end.min(rich.len())..rich.len()));
+    let pictures = pictures_alone(parts.style, &want, &rich.empties(range, 0).kept)?;
+    let line = &doc.blocks[key.block].range;
+    let below = rich.empty.first().is_some_and(|(at, _)| *at <= range.start);
+    let text = format!("{}{}{}", &doc.src[..line.start], beside(&pictures, below, doc.newline), &doc.src[line.end..]);
+    Some(Change { text, caret: Caret::Field(FieldKey::body(key.block + usize::from(below)), 0) })
+}
+
+/// A line of pictures with an empty one below or above it.
+fn beside(pictures: &str, below: bool, nl: &str) -> String {
+    if below { format!("{pictures}{nl}") } else { format!("{nl}{pictures}") }
+}
+
+/// The line of pictures that is all a line of `style` comes to with the text
+/// `want` and `kept`, if there are only pictures in it.
+fn pictures_alone(style: LineStyle, want: &Content, kept: &[(usize, String)]) -> Option<String> {
+    let blank = style == LineStyle::default()
+        && !kept.is_empty()
+        && want.text.trim().is_empty()
+        && want.attr.iter().all(|a| a.link.is_none() && !a.has(CODE));
+    blank.then(|| kept.iter().map(|(_, src)| src.as_str()).collect::<String>()).filter(|line| pictures_line(line))
+}
+
 /// Take away the spaces a field would start with and not show: they'd only
 /// pile up in the note. Those of code or a link do show.
 fn drop_lead(want: &mut Content, cands: &mut [String], typed: &mut Range<usize>, empties: &mut Empties) {
@@ -2579,6 +2616,9 @@ fn joined(before: &str, pasted: &str, after: &str, was: &Content, range: &Range<
 
 /// The line `style` gives a line holding `content` (candidates first).
 fn render_line(style: LineStyle, number: usize, keep_prefix: Option<&str>, want: &Content, kept: Vec<(usize, String)>, cands: Vec<String>) -> String {
+    if let Some(pictures) = pictures_alone(style, want, &kept) {
+        return pictures;
+    }
     let empties = Empties::just(kept);
     let prefix = keep_prefix.map_or_else(|| line_prefix(style, number), str::to_owned);
     line_with(&prefix, "", style, want, &empties, &cands).unwrap_or_else(|| line_text(&prefix, "", style, want, &empties, &cands))
@@ -2596,9 +2636,12 @@ pub(crate) fn list_number(line: &str) -> Option<usize> {
 pub(crate) fn split(doc: &Doc, key: FieldKey, sel: Range<usize>, continue_lists: bool) -> Change {
     // Delete the selection first, then split the result.
     if !sel.is_empty() {
-        let first = edit(doc, key, sel.clone(), "", &Attr::default());
-        let doc2 = Doc::parse(&first.text);
-        return split(&doc2, key, sel.start..sel.start, continue_lists);
+        if let Some(left) = pictures_left(doc, key, &sel) {
+            // With an empty line already.
+            return left;
+        }
+        let left = edit(doc, key, sel.clone(), "", &Attr::default());
+        return split(&Doc::parse(&left.text), key, sel.start..sel.start, continue_lists);
     }
     let at = sel.start;
     let b = &doc.blocks[key.block];
@@ -3495,6 +3538,11 @@ mod tests {
         assert_eq!(split(&doc, key, 1..1, true).text, "- **a**\n- **b**![](a.png) c");
         let doc = Doc::parse("[](b.md)\n[](c.md)b");
         assert!(matches!(join(&doc, 0, 1), Back::Edit(c) if c.text == "[](b.md)[](c.md)b"));
+        // A link or code that shows only a space is no blank.
+        let doc = Doc::parse("b [ ](u)![](a.png)");
+        assert_eq!(delete(&doc, key, 0..1).text, " [ ](u)![](a.png)");
+        let doc = Doc::parse("- ![](a.png)");
+        assert!(matches!(backspace_at_start(&doc, 0), Back::Edit(c) if c.text == "![](a.png)"));
         // Taking the styles off, or a styled word away, leaves it.
         let doc = Doc::parse("x ![](a.png)**y**[](b.md) z");
         assert_eq!(edit(&doc, key, 2..3, "", &Attr::default()).text, "x ![](a.png)[](b.md) z");
