@@ -11,6 +11,7 @@ mod app_icon;
 mod archive;
 mod caret;
 mod chrome;
+mod clicks;
 mod clipboard;
 mod customize;
 mod events;

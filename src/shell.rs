@@ -49,7 +49,7 @@ pub fn run(start: Startup, config: Option<Config>, desktop_launch: bool, options
         crate::macos_quit::install(&cc.egui_ctx);
         // Zooming follows the customizable shortcuts instead of egui's fixed keys.
         cc.egui_ctx.options_mut(|o| o.zoom_with_keyboard = false);
-        let mut shell = Shell { stage: Stage::Empty, config, integrated, cleanup: None, styled: None, quit_when_done: false };
+        let mut shell = Shell { stage: Stage::Empty, config, integrated, cleanup: None, styled: None, quit_when_done: false, clicks: Default::default() };
         shell.stage = match stage {
             First::Open(root, chosen, lock, recovery) => {
                 let mut app = MagnetiteApp::new(&cc.egui_ctx, root.clone(), integrated, chosen);
@@ -180,6 +180,7 @@ pub struct Shell {
     styled: Option<Look>,
     /// Quit was asked for while the folder was moving: close once it's done.
     quit_when_done: bool,
+    clicks: crate::clicks::Clicks,
 }
 
 enum Stage {
@@ -276,6 +277,7 @@ struct Cleanup {
 
 impl eframe::App for Shell {
     fn raw_input_hook(&mut self, ctx: &egui::Context, input: &mut egui::RawInput) {
+        self.clicks.prepare(ctx, input);
         // An app that waits while its folder moves may carry on: it has to
         // see a gesture end meanwhile.
         let running = match &mut self.stage {
@@ -1095,7 +1097,7 @@ mod tests {
     }
 
     fn shell(config: Config) -> Shell {
-        Shell { stage: Stage::Empty, config: Some(config), integrated: false, cleanup: None, styled: None, quit_when_done: false }
+        Shell { stage: Stage::Empty, config: Some(config), integrated: false, cleanup: None, styled: None, quit_when_done: false, clicks: Default::default() }
     }
 
     #[test]
@@ -1256,7 +1258,16 @@ mod tests {
         let mut input = egui::RawInput { events: vec![egui::Event::Copy], modifiers: alt, ..Default::default() };
         eframe::App::raw_input_hook(&mut window, &ctx, &mut input);
         assert!(matches!(input.events[..], [egui::Event::Key { key: egui::Key::C, .. }]), "{:?}", input.events);
+        // And a click within one frame takes two, whatever is on screen.
+        let frame = |window: &mut Shell, events| {
+            let mut input = egui::RawInput { events, ..Default::default() };
+            eframe::App::raw_input_hook(window, &ctx, &mut input);
+            input.events
+        };
+        let button = |pressed| egui::Event::PointerButton { pos: egui::Pos2::ZERO, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
+        assert_eq!(frame(&mut window, vec![button(true), button(false)]), [button(true)]);
         window.stage = Stage::Empty;
+        assert_eq!(frame(&mut window, Vec::new()), [button(false)]);
         std::fs::remove_dir_all(place).unwrap();
     }
 }

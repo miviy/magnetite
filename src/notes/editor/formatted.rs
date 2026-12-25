@@ -4696,8 +4696,9 @@ pub(super) fn show(
     ed.rich.active = ed.focused;
     // egui takes keyboard focus from every widget a click misses in the
     // frame it lands, so focus asked for while a click lands elsewhere (a
-    // toolbar button) is asked for again in the next frame.
-    if asked_focus && !ed.focused && ui.input(|i| i.pointer.any_click()) {
+    // toolbar button) is asked for again in the next frame. Not when that
+    // click opened an equation's form, which has it then.
+    if asked_focus && !ed.focused && ed.rich.equation.is_none() && ui.input(|i| i.pointer.any_click()) {
         ed.rich.want_focus = true;
         ui.ctx().request_repaint();
     }
@@ -4928,6 +4929,78 @@ mod tests {
             h.typed("b");
             assert!(h.note.text.contains("| bh |") || h.note.text.contains("| hb |"), "{dx} {dy} {}", h.note.text);
         }
+    }
+
+    #[test]
+    fn a_click_that_ends_in_the_frame_it_started_places_the_caret() {
+        let text = "one two\n---\n| h | i |\n| --- | --- |\n| z | x |\n```\ncode\n```\n$$x$$\nlast";
+        let block = |h: &H, i: usize| h.f().origin + vec2(50.0, h.f().geo[i].top + h.f().geo[i].height / 2.0);
+        let place = |h: &H, at: usize| match at {
+            0 => h.field_pos(FieldKey::body(0), vec2(200.0, 5.0)),
+            1 => h.field_pos(FieldKey::body(0), vec2(-30.0, 5.0)),
+            2 => block(h, 1),
+            3 => h.field_pos(cell(2, 1, 1), vec2(3.0, 5.0)),
+            4 => h.field_pos(cell(2, 1, 1), vec2(-3.0, 5.0)),
+            5 => h.field_pos(FieldKey::body(3), vec2(200.0, 5.0)),
+            6 => block(h, 4),
+            _ => h.f().origin + vec2(50.0, h.f().total + 30.0),
+        };
+        // As the window passes them on, in how many frames it takes.
+        let send = |h: &mut H, events: Vec<Event>, modifiers: Modifiers| {
+            let (mut clicks, mut input) = (crate::clicks::Clicks::default(), RawInput { events, ..Default::default() });
+            loop {
+                clicks.prepare(&h.ctx, &mut input);
+                h.frame_with(std::mem::take(&mut input.events), modifiers);
+                if !clicks.waiting() {
+                    break;
+                }
+            }
+        };
+        for (at, focused, shift) in (0..32).map(|i| (i / 4, i % 2 == 1, i / 2 % 2 == 1)) {
+            // One event a frame, or all of them in one, also with the
+            // pointer somewhere else by its end.
+            let [slow, quick, moved] = [(false, false), (true, false), (true, true)].map(|(quick, moved)| {
+                let mut h = H::new(text);
+                h.frame(Vec::new());
+                if focused {
+                    h.click_end(FieldKey::body(5));
+                }
+                let (pos, away) = (place(&h, at), h.field_pos(cell(2, 0, 0), vec2(3.0, 5.0)));
+                let modifiers = if shift { Modifiers::SHIFT } else { Modifiers::NONE };
+                let button = |pressed| Event::PointerButton { pos, button: PointerButton::Primary, pressed, modifiers };
+                let mut events = vec![Event::PointerMoved(pos), button(true), button(false)];
+                if moved {
+                    events.push(Event::PointerMoved(away));
+                }
+                if quick {
+                    send(&mut h, events, modifiers);
+                } else {
+                    events.into_iter().for_each(|e| h.frame_with(vec![e], modifiers));
+                }
+                h.frame(Vec::new());
+                h.frame(Vec::new());
+                h.frame(vec![Event::PointerMoved(pos + vec2(0.0, 60.0))]);
+                let sel = h.sel();
+                h.typed("Q");
+                (h.ed.focused, sel, h.note.text)
+            });
+            // Typing goes into the note, or the form of an equation.
+            let form = at == 6 && !shift;
+            assert!(slow.0 != form && (at == 2 || slow.2.contains('Q') != form), "{at} {focused} {shift} {slow:?}");
+            assert_eq!(quick, slow, "{at} {focused} {shift}");
+            assert_eq!(moved, slow, "{at} {focused} {shift}");
+        }
+        // Tapping the margin of a touch screen only scrolls, however quickly.
+        let mut h = H::new(text);
+        h.frame(Vec::new());
+        h.click_end(FieldKey::body(5));
+        let (sel, pos) = (h.sel(), place(&h, 1));
+        let touch = |phase| Event::Touch { device_id: egui::TouchDeviceId(1), id: egui::TouchId(1), phase, pos, force: None };
+        let button = |pressed| Event::PointerButton { pos, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE };
+        let tap = vec![touch(egui::TouchPhase::Start), Event::PointerMoved(pos), button(true), touch(egui::TouchPhase::End), button(false), Event::PointerGone];
+        send(&mut h, tap, Modifiers::NONE);
+        h.frame(Vec::new());
+        assert_eq!(h.sel(), sel);
     }
 
     #[test]
