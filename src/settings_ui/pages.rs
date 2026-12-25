@@ -228,6 +228,8 @@ pub(super) const INDEX: &[Entry] = &[
     e(T::Notes, "Formatting", "Clear lists and quotes", "clear formatting remove bullets numbers"),
     e(T::Notes, "Formatting", "Clear links", "clear formatting remove unlink"),
     e(T::Notes, "Formatting", "Paint headings and lists", "format painter copy formatting style"),
+    e(T::Notes, "Equations", "Show equations", "math latex formula dollar sign fraction symbols tex"),
+    e(T::Notes, "Equations", "Preview in Markdown source", "math latex equation formula live"),
     e(T::Notes, "Note page", "Formatting toolbar", "hide tools undo redo"),
     e(T::Notes, "Note page", "Heading outline", "hide table of contents"),
     e(T::Notes, "Note page", "Zoom control", "hide percent menu document size"),
@@ -471,6 +473,8 @@ pub(super) fn reset(tab: SettingsTab, s: &mut Settings, d: &Settings) {
             s.editor_format_as_you_type = d.editor_format_as_you_type;
             s.editor_format_word = d.editor_format_word;
             s.text_highlighting = d.text_highlighting;
+            s.note_equations = d.note_equations;
+            s.equation_preview = d.equation_preview;
             s.editor_select_line_first = d.editor_select_line_first;
             s.editor_align_columns = d.editor_align_columns;
             s.editor_paste_plain = d.editor_paste_plain;

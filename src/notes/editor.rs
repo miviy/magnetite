@@ -4,6 +4,7 @@
 //! formatted (the note edited as it reads, see [`formatted`]) or as its
 //! source in one text field, like every other format.
 mod counter;
+mod equation;
 mod find;
 mod formatted;
 mod history;
@@ -37,7 +38,7 @@ use super::{
         view::{self, Embed, Hands, Look, Pictures, Placed, Relink, Request},
     },
     format::Format,
-    latex, lines,
+    latex, lines, math,
     markdown::{
         self, commands, from_html,
         rich::{
@@ -96,8 +97,11 @@ pub struct EditorState {
     /// Undo or Redo clicked in the note bar, applied by `show`.
     history_action: Option<HistoryAction>,
     source_history: SourceHistory,
-    /// A LaTeX document's reading view, rebuilt when its text changes.
-    latex_view: Option<(TextKey, latex::Reading)>,
+    /// The equation the caret is in, and the text and caret it was found for.
+    equation: Option<AtCaret>,
+    /// A LaTeX document's reading view, rebuilt when its text changes, and
+    /// whether it was made with equations.
+    latex_view: Option<(TextKey, bool, latex::Reading)>,
     /// The selection was moved from outside (the text was rewritten): hand
     /// it to the text field on the next frame.
     reselect: bool,
@@ -339,6 +343,7 @@ impl EditorState {
     pub fn read_again(&mut self) {
         self.rich.read_again();
         self.layout = None;
+        self.equation = None;
         self.counter = counter::Counter::default();
         self.find.read_again();
         // The look it picked up may have a highlight.
@@ -578,6 +583,10 @@ pub(super) fn toggle_find(ed: &mut EditorState) {
 /// Identifies one state of the open note's text without hashing it.
 type TextKey = (u64, Option<Instant>, usize);
 
+/// The equation at a caret (its place and source), and the text and caret it
+/// was found for.
+type AtCaret = (TextKey, usize, Option<(Range<usize>, String)>);
+
 /// Avoid traversing from the start of a long note on hover-only repaints.
 struct ParagraphAtCaret {
     format: Format,
@@ -729,6 +738,14 @@ pub(crate) fn settled(ed: &EditorState) -> bool {
     !ed.composing && ed.deferred_input.is_empty() && formatted_idle(ed) && !asking(ed)
 }
 
+/// The note is about to be printed, copied or left: an equation being written
+/// goes into it first, when it is drawn next ([`settled`] waits for that).
+pub(crate) fn finish_form(ed: &mut EditorState) {
+    if ed.formatted_mode == Some(true) && !(ed.reading && ed.format.reading_view()) {
+        ed.rich.finish_equation();
+    }
+}
+
 /// A put in Vim mode waits for the clipboard's text, a frame at most.
 fn asking(ed: &EditorState) -> bool {
     ed.vim.as_ref().is_some_and(|vim| vim.keys.asking())
@@ -797,7 +814,7 @@ pub struct EditorOutput {
     /// Found files that weren't linked: their image was deleted or changed
     /// while the file was copied.
     pub missed: usize,
-    /// Text wasn't pasted: with it the document could no longer be opened
+    /// Text wasn't pasted, or an equation written: with it the document could no longer be opened
     /// here ([`MAX_EDIT_BYTES`]).
     pub too_large: bool,
     /// Image requests the notes UI carries out (open, reveal, relink).
@@ -1110,7 +1127,7 @@ fn order_editor_input(ui: &egui::Ui, deferred: &mut Vec<egui::Event>, keymap: &K
 }
 
 /// What to say when [`EditorOutput::too_large`].
-pub const TOO_LARGE: &str = "That's too much text for one document, so it wasn't pasted. Magnetite edits documents of up to 2 MB.";
+pub const TOO_LARGE: &str = "That's too much text for one document, so it wasn't added. Magnetite edits documents of up to 2 MB.";
 
 /// Whether `text` can be opened again after a paste of `pasted` bytes over
 /// `replaced`. A document already too large can still shrink.
@@ -1231,6 +1248,7 @@ fn format_action(format: Format, action: Action, text: &mut String, selection: R
                     commands::code_block(text, selection, &info)
                 }
                 Tool::Divider => commands::insert_block(text, selection, "---"),
+                Tool::Math => lines::toggle_wrap(text, selection, "$", "$"),
                 _ => selection,
             },
             (Format::Latex, tool) => match tool {
@@ -1781,10 +1799,11 @@ pub fn show(
                     ed.focused = false;
                     ed.links.close();
                     let key = (note.saved_hash, note.last_edit, note.text.len());
-                    if ed.latex_view.as_ref().is_none_or(|(k, _)| *k != key) {
-                        ed.latex_view = Some((key, latex::Reading::new(&note.text)));
+                    let math = math::dollars::enabled();
+                    if ed.latex_view.as_ref().is_none_or(|(k, m, _)| (*k, *m) != (key, math)) {
+                        ed.latex_view = Some((key, math, latex::Reading::new(&note.text)));
                     }
-                    if let Some((_, view)) = ed.latex_view.as_ref() {
+                    if let Some((_, _, view)) = ed.latex_view.as_ref() {
                         let jump = scroll_to.map(|at| view.position(&note.text, at));
                         // A sketch of the page: LaTeX's figures aren't drawn.
                         let r = markdown::render(ui, &view.markdown, style, jump, ruled, &broken, None);
@@ -1930,6 +1949,14 @@ pub fn show(
                 if let Some(vim) = &mut ed.vim {
                     vim::shown(ui, id, vim, &r);
                 }
+                if markdown && settings.equation_preview && ed.focused && !ed.composing && ed.links.start().is_none() {
+                    if output.changed {
+                        // `last_edit` tells so only from the next frame on.
+                        ed.equation = None;
+                    }
+                    let key = (note.saved_hash, note.last_edit, note.text.len());
+                    preview_equation(ui, &r, &note.text, (key, ed.selection.end), &mut ed.equation, style, id);
+                }
                 let jump = scroll_to.or(rescroll);
                 if let Some(target) = jump.or(stepped.then_some(ed.selection.end)) {
                     let rect = r
@@ -2024,6 +2051,42 @@ pub fn show(
     }
     finish(ui, note, ed, &mut output);
     output
+}
+
+/// Show the equation the caret is in under its last line, as it will look.
+fn preview_equation(ui: &egui::Ui, r: &egui::text_edit::TextEditOutput, text: &str, (key, caret): (TextKey, usize), shown: &mut Option<AtCaret>, style: Style, id: Id) {
+    if shown.as_ref().is_none_or(|(k, at, _)| (*k, *at) != (key, caret)) {
+        let found = markdown::equation_at(text, commands::byte_at(text, caret));
+        *shown = Some((key, caret, found.map(|(whole, tex)| (whole, tex.into_owned()))));
+    }
+    let Some((_, _, Some((whole, tex)))) = shown else { return };
+    let (Some(before), Some(through)) = (text.get(..whole.start), text.get(..whole.end)) else { return };
+    if tex.trim().is_empty() {
+        return;
+    }
+    let end = through.chars().count();
+    let at = r.galley.pos_from_cursor(CCursor::new(end)).translate(r.galley_pos.to_vec2());
+    if !r.text_clip_rect.intersects(at) || !ui.clip_rect().intersects(at) {
+        return;
+    }
+    let left = r.galley.pos_from_cursor(CCursor::new(before.chars().count())).min.x + r.galley_pos.x;
+    let room = (r.text_clip_rect.width() - 16.0).max(80.0);
+    let problem = math::problem(tex);
+    egui::Area::new(id.with("equation_preview"))
+        .order(egui::Order::Foreground)
+        .interactable(false)
+        .fixed_pos(egui::pos2(left, at.max.y + 4.0))
+        .show(ui.ctx(), |ui| {
+            egui::Frame::popup(ui.style()).show(ui, |ui| match problem {
+                Some(problem) => {
+                    ui.label(egui::RichText::new(problem.message).small().color(ui.visuals().warn_fg_color));
+                }
+                None => {
+                    let color = ui.visuals().text_color();
+                    ui.add(egui::Label::new(equation::picture(ui, tex, true, style.size, room, color)).selectable(false));
+                }
+            });
+        });
 }
 
 /// Mark the misspelled words the source editor shows, and offer
@@ -2426,6 +2489,30 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn the_equation_at_the_caret_follows_edits_and_the_setting() {
+        let mut h = Harness::new("\u{e9}$x$z");
+        let field = |h: &Harness| h.ctx.memory(|m| m.focused()).expect("the text field");
+        let shown = |h: &Harness| h.editor.equation.as_ref().and_then(|e| e.2.as_ref()).map(|(_, tex)| tex.clone());
+        h.editor.selection = 3..3;
+        select(&h.ctx, field(&h), &(3..3));
+        h.frame(Vec::new(), Modifiers::NONE);
+        assert_eq!(shown(&h).as_deref(), Some("x"));
+        // The same length and the same caret, but other characters.
+        select(&h.ctx, field(&h), &(0..3));
+        h.frame(vec![Event::Paste("a\u{e9}x".into())], Modifiers::NONE);
+        assert_eq!(h.note.text, "a\u{e9}x$z");
+        assert_eq!(shown(&h), None);
+        // Turned on, it shows at once.
+        crate::notes::math::dollars::enable(false);
+        let mut h = Harness::new("$x$");
+        assert_eq!(shown(&h), None);
+        crate::notes::math::dollars::enable(true);
+        h.editor.read_again();
+        h.frame(Vec::new(), Modifiers::NONE);
+        assert_eq!(shown(&h).as_deref(), Some("x"));
     }
 
     #[test]
@@ -3256,7 +3343,7 @@ mod tests {
         h.key(Modifiers::COMMAND | Modifiers::SHIFT, Key::P);
         assert!(is_reading(&h.editor));
         h.frame(vec![], Modifiers::NONE);
-        let (_, view) = h.editor.latex_view.as_ref().expect("reading view");
+        let (_, _, view) = h.editor.latex_view.as_ref().expect("reading view");
         assert!(view.markdown.starts_with("1. ## **word**") || view.markdown.contains("**word**"), "{}", view.markdown);
         assert_eq!(h.note.text, source);
         h.key(Modifiers::COMMAND | Modifiers::SHIFT, Key::P);

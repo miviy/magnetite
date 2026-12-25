@@ -524,9 +524,11 @@ impl AppState {
         }
     }
 
-    /// Read notes the way Settings asks: with `==highlighted==` text or not.
+    /// Read notes the way Settings asks: with `==highlighted==` text or not,
+    /// and with equations or not.
     pub fn sync_markdown(&mut self) {
-        if crate::notes::markdown::set_highlighting(self.settings.text_highlighting) {
+        let highlighting = crate::notes::markdown::set_highlighting(self.settings.text_highlighting);
+        if crate::notes::math::dollars::enable(self.settings.note_equations) || highlighting {
             self.editor.read_again();
             self.notes_ui.read_again();
         }

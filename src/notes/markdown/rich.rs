@@ -18,6 +18,7 @@ use super::{
 };
 use crate::notes::images::links::{apply, Edit};
 use crate::notes::lines;
+use crate::notes::math::{dollars, PLACE};
 use eframe::egui::{Align, TextFormat};
 use std::{borrow::Cow, ops::Range, rc::Rc};
 
@@ -74,6 +75,22 @@ pub(crate) struct Attr {
     /// field's Markdown, or [`NEW_LINK`] for one being made. Two links side
     /// by side (`[[Alpha]][[Beta]]`) stay two even when they read alike.
     pub link_at: u32,
+    /// The equation that the character, a [`PLACE`], stands for.
+    pub math: Option<Rc<Math>>,
+}
+
+/// An equation in a line of text.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Math {
+    pub tex: String,
+    /// Written `$$…$$`.
+    pub display: bool,
+}
+
+impl Math {
+    fn same(&self, other: &Math) -> bool {
+        self.display == other.display && dollars::core(self.tex.trim()) == dollars::core(other.tex.trim())
+    }
 }
 
 /// [`Attr::link_at`] of a link the editor is making.
@@ -83,6 +100,9 @@ impl Attr {
     /// Turn styles on or off. A web address in code is no link.
     fn set(&mut self, marks: u8, on: bool) {
         self.marks = if on { self.marks | marks } else { self.marks & !marks };
+        if self.math.is_some() {
+            self.marks &= !CODE;
+        }
         if on && marks & CODE != 0 && self.link.as_deref() == Some(&Link::Bare) {
             self.link = None;
             self.link_at = 0;
@@ -95,7 +115,23 @@ impl Attr {
 
     /// Styled `marks` and part of a new link.
     pub(crate) fn new_link(marks: u8, link: Link) -> Attr {
-        Attr { marks, link: Some(Rc::new(link)), link_at: NEW_LINK }
+        Attr { marks, link: Some(Rc::new(link)), link_at: NEW_LINK, math: None }
+    }
+
+    /// Styled `marks`, and still the equation it may be.
+    fn only(&self, marks: u8) -> Attr {
+        Attr { marks, math: self.math.clone(), ..Attr::default() }
+    }
+
+    pub(crate) fn equation(tex: &str, display: bool) -> Attr {
+        Attr { math: Some(Rc::new(Math { tex: tex.to_owned(), display })), ..Attr::default() }
+    }
+
+    fn same_math(&self, other: &Attr) -> bool {
+        match (&self.math, &other.math) {
+            (Some(a), Some(b)) => a.same(b),
+            (a, b) => a.is_none() && b.is_none()
+        }
     }
 
     /// Whether both characters belong to one link.
@@ -215,12 +251,27 @@ impl Content {
     pub(crate) fn same(&self, other: &Content) -> bool {
         self.text == other.text
             && self.attr.len() == other.attr.len()
-            && self.text.chars().zip(self.attr.iter().zip(&other.attr)).all(|(c, (a, b))| a.key(c) == b.key(c))
+            && self.text.chars().zip(self.attr.iter().zip(&other.attr)).all(|(c, (a, b))| a.key(c) == b.key(c) && a.same_math(b))
+    }
+
+    /// The text as it reads elsewhere, with the source of its equations.
+    pub(crate) fn copied(&self) -> String {
+        if self.attr.iter().all(|a| a.math.is_none()) {
+            return self.text.clone();
+        }
+        let mut out = String::with_capacity(self.text.len() + 16);
+        for (c, a) in self.text.chars().zip(&self.attr) {
+            match &a.math {
+                Some(m) => out.extend([if m.display { "$$" } else { "$" }, &m.tex, if m.display { "$$" } else { "$" }]),
+                None => out.push(c),
+            }
+        }
+        out
     }
 
     /// Whether any character has a style or link.
     pub(crate) fn styled(&self) -> bool {
-        self.attr.iter().any(|a| a.marks != 0 || a.link.is_some())
+        self.attr.iter().any(|a| a.marks != 0 || a.link.is_some() || a.math.is_some())
     }
 }
 
@@ -369,6 +420,7 @@ pub(crate) fn parse_inline(s: &str) -> Rich {
     let mut r = Rich { len: s.len(), ..Default::default() };
     let mut last_marker: Option<Range<usize>> = None;
     let mut image: Option<usize> = None;
+    let mut in_math = false;
     inline(s, |span| {
         let at = span.text.as_ptr() as usize - base;
         let end = at + span.text.len();
@@ -381,6 +433,7 @@ pub(crate) fn parse_inline(s: &str) -> Rich {
             | mark(f.highlight, MARK)
             | mark(f.code, CODE);
         match span.ink {
+            Ink::Marker if std::mem::take(&mut in_math) => {}
             Ink::Marker => {
                 if let Some(first) = image.take() {
                     if let Some(dest) = span.text.strip_prefix("](").and_then(|t| t.strip_suffix(')')) {
@@ -415,7 +468,7 @@ pub(crate) fn parse_inline(s: &str) -> Rich {
                     };
                     r.empty.push((r.content.len(), s[at - open..at + close].to_owned()));
                 }
-                let attr = Attr { marks: marks & !CODE, link: Some(Rc::new(kind)), link_at: u32::try_from(at).unwrap_or(NEW_LINK - 1) };
+                let attr = Attr { marks: marks & !CODE, link: Some(Rc::new(kind)), link_at: u32::try_from(at).unwrap_or(NEW_LINK - 1), math: None };
                 // A label keeps its backslash escapes in the source.
                 let mut chars = span.text.char_indices().peekable();
                 while let Some((i, c)) = chars.next() {
@@ -428,6 +481,15 @@ pub(crate) fn parse_inline(s: &str) -> Rich {
                     }
                     r.push(c, at + i..at + i + c.len_utf8(), attr.clone());
                 }
+            }
+            Ink::Math(display) => {
+                // One character, whose source is the whole equation.
+                let marks_len = 1 + usize::from(display);
+                r.hidden.pop();
+                r.push(PLACE, at - marks_len..end + marks_len, Attr { marks, ..Attr::equation(span.text, display) });
+                last_marker = None;
+                in_math = true;
+                return;
             }
             Ink::Code | Ink::Body | Ink::Image(_) => {
                 if matches!(span.ink, Ink::Image(_)) {
@@ -487,6 +549,7 @@ pub(crate) fn escape_text(s: &str) -> String {
         let prev = i.checked_sub(1).map(|p| chars[p]);
         let escape = match c {
             '\\' | '*' | '_' | '`' | '[' | ']' => true,
+            '$' => dollars::enabled(),
             '=' if !highlighting => false,
             '~' | '=' => next == Some(c) || prev == Some(c),
             '<' => chars[i + 1..].starts_with(&['h', 't', 't', 'p']),
@@ -511,6 +574,8 @@ enum Atom {
     Char(usize),
     Code(Range<usize>),
     Link(Range<usize>),
+    /// An equation.
+    Math(usize),
 }
 
 /// Markdown that reads back as `c`: emphasis nests properly and opens and
@@ -530,13 +595,15 @@ fn markdown_with(c: &Content, more: &[(usize, String)]) -> String {
     while i < n {
         let a = &c.attr[i];
         let mut j = i + 1;
-        if a.link.is_some() {
+        if a.math.is_some() {
+            atoms.push(Atom::Math(i));
+        } else if a.link.is_some() {
             while j < n && c.attr[j].same_link(a) {
                 j += 1;
             }
             atoms.push(Atom::Link(i..j));
         } else if a.has(CODE) {
-            while j < n && c.attr[j].link.is_none() && c.attr[j].marks == a.marks {
+            while j < n && c.attr[j].link.is_none() && c.attr[j].math.is_none() && c.attr[j].marks == a.marks {
                 j += 1;
             }
             atoms.push(Atom::Code(i..j));
@@ -547,7 +614,7 @@ fn markdown_with(c: &Content, more: &[(usize, String)]) -> String {
     }
     // Emphasis per atom; a space takes only what continues on both sides.
     let first = |atom: &Atom| match atom {
-        Atom::Char(i) => *i,
+        Atom::Char(i) | Atom::Math(i) => *i,
         Atom::Code(r) | Atom::Link(r) => r.start,
     };
     let is_space = |atom: &Atom| matches!(atom, Atom::Char(i) if chars[*i].is_whitespace());
@@ -573,6 +640,8 @@ fn markdown_with(c: &Content, more: &[(usize, String)]) -> String {
     // What follows a web address up to a space is read as part of it, a
     // backslash too.
     let mut address = false;
+    // The last dollar sign that could end an equation.
+    let last_dollar = if dollars::enabled() { (1..n).rev().find(|&i| chars[i] == '$' && !chars[i - 1].is_whitespace()) } else { None };
     let mut more = more.iter().peekable();
     for (k, atom) in atoms.iter().enumerate() {
         let want = emphasis[k];
@@ -606,6 +675,11 @@ fn markdown_with(c: &Content, more: &[(usize, String)]) -> String {
                         more.peek().is_some_and(|(at, src)| *at == i + 1 && src.starts_with('['))
                             || c.attr.get(i + 1).is_some_and(|a| matches!(a.link.as_deref(), Some(Link::Url(_))))
                     }
+                    '$' if dollars::enabled() => {
+                        let math = |i: Option<usize>| i.and_then(|i| c.attr.get(i)).is_some_and(|a| a.math.is_some());
+                        let starts = last_dollar.is_some_and(|last| *i < last) && next.is_some_and(|c| !c.is_whitespace());
+                        starts || prev == Some('$') || math(i.checked_sub(1)) || math(Some(i + 1))
+                    }
                     '=' if !highlighting => false,
                     // Nor may it lengthen the `==` of a highlight.
                     '=' if marked(Some(*i)) != marked(i.checked_sub(1)) || marked(Some(*i)) != marked(Some(i + 1)) => true,
@@ -618,6 +692,14 @@ fn markdown_with(c: &Content, more: &[(usize, String)]) -> String {
                 }
                 out.push(ch);
                 address = in_address(ch, address);
+            }
+            Atom::Math(i) => {
+                address = false;
+                if let Some(math) = &c.attr[*i].math {
+                    let before = out.chars().next_back();
+                    let after = chars.get(i + 1).copied();
+                    out.push_str(&dollars::write(&math.tex, math.display, before, after));
+                }
             }
             Atom::Code(r) => {
                 address = false;
@@ -822,7 +904,7 @@ fn line_reads_as(line: &str, style: LineStyle, want: &Content, empty: usize) -> 
 /// What `line` shows, if it reads as a line of `style` and changes nothing
 /// else about the note's structure.
 fn line_reading(line: &str, style: LineStyle) -> Option<Rich> {
-    if super::is_fence_line(line) || pictures_line(line) || matches!(classify(line).kind, Block::Rule | Block::Table) {
+    if super::is_fence_line(line) || pictures_line(line) || dollars::alone(line).is_some() || matches!(classify(line).kind, Block::Rule | Block::Table) {
         return None;
     }
     let parts = parse_line(line);
@@ -925,6 +1007,12 @@ pub(crate) struct Code {
 }
 
 #[derive(Clone, Debug)]
+pub(crate) struct Equation {
+    /// Its source, without the marks around it.
+    pub tex: Range<usize>,
+}
+
+#[derive(Clone, Debug)]
 pub(crate) struct Row {
     /// The row's line, without its line break.
     pub line: Range<usize>,
@@ -948,6 +1036,8 @@ pub(crate) enum Kind {
     /// A line of nothing but pictures.
     Image,
     Code(Code),
+    /// An equation on lines of its own.
+    Equation(Equation),
     /// Shown and edited as its Markdown source (code inside a quote).
     Raw,
     Table(Table),
@@ -1010,7 +1100,7 @@ impl Doc {
         }
         let newline = if text.contains("\r\n") { "\r\n" } else { "\n" };
         let mut blocks = Vec::new();
-        let mut fence = Fences::default();
+        let mut fence = Fences::of(text);
         let mut i = 0;
         while i < lines.len() {
             let line = &text[lines[i].clone()];
@@ -1018,6 +1108,7 @@ impl Doc {
                 // Mirrors reading view: the block runs to its closing fence,
                 // or until the quote it was opened in ends.
                 let depth = fence_depth(fence);
+                let equation = fence.equation(line);
                 let mut j = i + 1;
                 let mut closed = false;
                 while j < lines.len() {
@@ -1046,8 +1137,12 @@ impl Doc {
                         let at = lines.get(i + 1).map_or(text.len(), |l| l.start);
                         at..at
                     };
-                    let lang = line.trim_start().trim_start_matches(['`', '~']).trim().to_owned();
-                    Kind::Code(Code { body, has_lines, lang })
+                    if equation {
+                        Kind::Equation(Equation { tex: body })
+                    } else {
+                        let lang = line.trim_start().trim_start_matches(['`', '~']).trim().to_owned();
+                        Kind::Code(Code { body, has_lines, lang })
+                    }
                 };
                 blocks.push(Blk { range, kind });
                 i = j;
@@ -1091,6 +1186,15 @@ impl Doc {
                         i = j;
                         continue;
                     }
+                }
+                Block::Plain if dollars::alone(line).is_some() => {
+                    let tex = dollars::alone(line).map_or(0..0, |tex| {
+                        let at = lines[i].start + tex.as_ptr() as usize - line.as_ptr() as usize;
+                        at..at + tex.len()
+                    });
+                    blocks.push(Blk { range: lines[i].clone(), kind: Kind::Equation(Equation { tex }) });
+                    i += 1;
+                    continue;
                 }
                 Block::Plain if pictures_line(line) => {
                     blocks.push(Blk { range: lines[i].clone(), kind: Kind::Image });
@@ -1163,7 +1267,7 @@ impl Doc {
                 let row = t.rows.get(key.row)?;
                 Some(row.cells.get(key.col).cloned().unwrap_or(row.line.end..row.line.end))
             }
-            Kind::Rule | Kind::Image => None,
+            Kind::Rule | Kind::Image | Kind::Equation(_) => None,
         }
     }
 
@@ -1350,7 +1454,7 @@ impl Doc {
     fn field_at(&self, at: usize) -> Result<FieldKey, usize> {
         let block = self.block_at(at);
         match self.blocks.get(block).map(|b| &b.kind) {
-            Some(Kind::Rule | Kind::Image) => Err(block),
+            Some(Kind::Rule | Kind::Image | Kind::Equation(_)) => Err(block),
             Some(Kind::Table(t)) => {
                 let row = t.rows.partition_point(|r| r.line.start <= at).saturating_sub(1);
                 let cells = t.rows.get(row).map_or(&[][..], |r| &r.cells);
@@ -1392,7 +1496,7 @@ impl Doc {
         match &self.blocks.get(block)?.kind {
             Kind::Text(_) | Kind::Code(_) | Kind::Raw => Some(FieldKey::body(block)),
             Kind::Table(t) => Some(FieldKey { block, row: t.rows.len() - 1, col: t.cols - 1 }),
-            Kind::Rule | Kind::Image => None,
+            Kind::Rule | Kind::Image | Kind::Equation(_) => None,
         }
     }
 
@@ -1497,14 +1601,33 @@ fn shown_hashes(line: &str) -> String {
 /// `want` without styles and links but web addresses, which take no escapes.
 fn addresses(want: &Content, empties: &Empties) -> String {
     let bare = |a: &Attr| a.link.as_deref() == Some(&Link::Bare);
-    let attr = want.attr.iter().map(|a| if bare(a) { Attr { marks: 0, ..a.clone() } } else { Attr::default() }).collect();
+    let attr = want.attr.iter().map(|a| if bare(a) { Attr { marks: 0, ..a.clone() } } else { a.only(0) }).collect();
     markdown_with(&Content { text: want.text.clone(), attr }, &empties.kept)
 }
 
 /// `want` without styles and links but those that don't show, if it has any.
 fn plain_with(want: &Content, empties: &Empties) -> Option<String> {
-    let plain = || Content { text: want.text.clone(), attr: vec![Attr::default(); want.len()] };
+    let plain = || Content { text: want.text.clone(), attr: want.attr.iter().map(|a| a.only(0)).collect() };
     (!empties.kept.is_empty()).then(|| markdown_with(&plain(), &empties.kept))
+}
+
+/// The text of `want` without styles and links, every sign of markup in it
+/// escaped. Its equations are more than text: they stay.
+fn text_only(want: &Content) -> String {
+    if want.attr.iter().all(|a| a.math.is_none()) {
+        return escape_text(&want.text);
+    }
+    let mut out = String::new();
+    let mut from = 0;
+    for ((at, c), attr) in want.text.char_indices().zip(&want.attr) {
+        let Some(math) = &attr.math else { continue };
+        let end = at + c.len_utf8();
+        out.push_str(&escape_text(&want.text[from..at]));
+        let after = want.text[end..].chars().next();
+        out.push_str(&dollars::write(&math.tex, math.display, out.chars().next_back(), after));
+        from = end;
+    }
+    out + &escape_text(&want.text[from..])
 }
 
 /// Ways to write a text line showing `want`, keeping `prefix`/`suffix`:
@@ -1525,7 +1648,7 @@ fn line_ways(prefix: &str, suffix: &str, want: &Content, empties: &Empties, cand
     }
     all.push(format!("{prefix}{}", escape_line_start(&addresses(want, empties))));
     all.extend(plain_with(want, empties).map(|text| format!("{prefix}{}", escape_line_start(&text))));
-    all.push(format!("{prefix}{}", escape_line_start(&escape_text(&want.text))));
+    all.push(format!("{prefix}{}", escape_line_start(&text_only(want))));
     all
 }
 
@@ -1550,7 +1673,7 @@ fn line_text(prefix: &str, suffix: &str, style: LineStyle, want: &Content, empti
 /// Text no reading rule applies to, wherever a line has it.
 fn no_markup(text: &str) -> bool {
     text.trim_start().starts_with(char::is_alphabetic)
-        && !text.contains(['\\', '*', '_', '`', '[', ']', '~', '=', '<', '#', '|'])
+        && !text.contains(['\\', '*', '_', '`', '[', ']', '~', '=', '<', '#', '|', '$'])
         && !text.contains("http")
 }
 
@@ -1581,6 +1704,7 @@ pub(super) fn new_cell(want: &Content) -> Option<String> {
     if no_markup(&want.text) && !want.styled() {
         return Some(want.text.clone());
     }
+    let want = &*cell_equations(want);
     cell_with(want, &Empties::default(), &[])
 }
 
@@ -1598,7 +1722,7 @@ fn cell_ways(want: &Content, empties: &Empties, cands: &[String]) -> Vec<String>
     all.push(markdown_with(want, &empties.kept));
     all.push(addresses(want, empties));
     all.extend(plain_with(want, empties));
-    all.push(escape_text(&want.text));
+    all.push(text_only(want));
     all
 }
 
@@ -1646,7 +1770,8 @@ fn write_field(doc: &Doc, key: FieldKey, want: &Content, empties: &Empties, cand
             format!("{}{}{}", &doc.src[..b.range.start], line, &doc.src[b.range.end..])
         }
         Some(FieldKind::Cell) => {
-            let cell = match first(&|want, empties| cell_with(want, empties, &cands)) {
+            let want = &*cell_equations(want);
+            let cell = match first(&|want, empties| cell_with(&cell_equations(want), empties, &cands)) {
                 Some(cell) => cell,
                 None if instead.is_none() => return doc.src.clone(),
                 None => cell_text(want, empties, &cands),
@@ -1664,7 +1789,7 @@ fn write_field(doc: &Doc, key: FieldKey, want: &Content, empties: &Empties, cand
 /// side, then on both, as when a deletion leaves inline code ending with a
 /// backtick, next to a picture that can stay one.
 fn typed_plain(want: &Content, typed: Range<usize>) -> Vec<Content> {
-    let plain = |a: &Attr| Attr { marks: a.marks & EMPHASIS, ..Attr::default() };
+    let plain = |a: &Attr| a.only(a.marks & EMPHASIS);
     let mut loose = want.clone();
     for a in loose.attr.get_mut(typed.clone()).into_iter().flatten() {
         *a = plain(a);
@@ -1726,10 +1851,13 @@ pub(crate) fn edit(doc: &Doc, key: FieldKey, range: Range<usize>, insert: &str, 
     if !doc.keeps_lead(key) {
         drop_lead(&mut want, &mut cands, &mut typed, &mut empties);
     }
-    let caret = Caret::Field(key, typed.end);
+    let at = typed.end;
     let want = want.normalized();
     let loose = typed_plain(&want, typed);
-    Change { text: write_field(doc, key, &want, &empties, cands, Unwritable::As(&loose)), caret }
+    let text = write_field(doc, key, &want, &empties, cands, Unwritable::As(&loose));
+    // What is left may be an equation alone.
+    let equation = want.attr.iter().any(|a| a.math.is_some());
+    Change { caret: if equation { caret_beside(&text, key, at) } else { Caret::Field(key, at) }, text }
 }
 
 /// What Markdown drops at the start of a heading, a list item, a quote or a
@@ -1769,14 +1897,14 @@ fn pictures_alone(style: LineStyle, want: &Content, kept: &[(usize, String)]) ->
     let blank = style == LineStyle::default()
         && !kept.is_empty()
         && want.text.trim().is_empty()
-        && want.attr.iter().all(|a| a.link.is_none() && !a.has(CODE));
+        && want.attr.iter().all(|a| a.link.is_none() && a.math.is_none() && !a.has(CODE));
     blank.then(|| kept.iter().map(|(_, src)| src.as_str()).collect::<String>()).filter(|line| pictures_line(line))
 }
 
 /// Take away the spaces a field would start with and not show: they'd only
 /// pile up in the note. Those of code or a link do show.
 fn drop_lead(want: &mut Content, cands: &mut [String], typed: &mut Range<usize>, empties: &mut Empties) {
-    let bare = |(c, attr): &(char, &Attr)| LEAD.contains(c) && attr.link.is_none() && !attr.has(CODE);
+    let bare = |(c, attr): &(char, &Attr)| LEAD.contains(c) && attr.link.is_none() && attr.math.is_none() && !attr.has(CODE);
     let lead = want.text.chars().zip(&want.attr).take_while(bare).count();
     // Nor are they at the start after a picture that shows nothing.
     let lead = empties.kept.first().map_or(lead, |(at, _)| lead.min(*at));
@@ -1866,6 +1994,28 @@ fn keep_wiki_target(old: &Content, want: &mut Content, range: &Range<usize>, ins
     }
 }
 
+/// [`set_text`] for characters with equations among them, which have no
+/// letters to change and stay: only what is between them is replaced.
+fn set_text_between(doc: &Doc, key: FieldKey, range: Range<usize>, new: &str) -> Change {
+    let old: Vec<char> = doc.rich(key).content.text.chars().skip(range.start).take(range.len()).collect();
+    let same = Change { text: doc.src.clone(), caret: Caret::Field(key, range.end) };
+    let news: Vec<&str> = new.split(crate::notes::math::PLACE).collect();
+    let olds: Vec<usize> = old.split(|c| *c == crate::notes::math::PLACE).map(<[char]>::len).collect();
+    if news.len() != olds.len() {
+        return same;
+    }
+    let mut text = same.text;
+    let mut end = range.end;
+    // From the last, so that the others stay where they are.
+    for (len, new) in olds.into_iter().zip(news).rev() {
+        if len > 0 {
+            text = set_text(&Doc::parse(&text), key, end - len..end, new).text;
+        }
+        end = end.saturating_sub(len + 1);
+    }
+    Change { text, caret: Caret::Field(key, range.start + new.chars().count()) }
+}
+
 /// Replace visible characters `range` with `new` one character for another,
 /// each keeping its styles (a change of case). The user's Markdown changes
 /// only where those characters are written. When the number of characters
@@ -1874,6 +2024,9 @@ pub(crate) fn set_text(doc: &Doc, key: FieldKey, range: Range<usize>, new: &str)
     let rich = doc.rich(key);
     let range = range.start.min(rich.len())..range.end.min(rich.len());
     if new.chars().count() != range.len() || doc.field_kind(key) == Some(FieldKind::Literal) {
+        if rich.content.attr[range.clone()].iter().any(|a| a.math.is_some()) {
+            return set_text_between(doc, key, range, new);
+        }
         let attr = typing_attr(&rich.content, &range);
         return edit(doc, key, range, new, &attr);
     }
@@ -1919,6 +2072,8 @@ pub(crate) fn typing_attr(c: &Content, range: &Range<usize>) -> Attr {
     }
     let end = range.end.min(c.len());
     let mut a = c.attr[range.start].clone();
+    // Text in place of an equation isn't one.
+    a.math = None;
     if a.link.is_some() && !c.attr[range.start..end].iter().all(|x| x.same_link(&a)) {
         a.link = None;
         a.link_at = 0;
@@ -2002,6 +2157,12 @@ fn place_matches(doc: &Doc, hits: &[Range<usize>]) -> Vec<Option<(FieldKey, Rang
             }
             let f = field.get_or_insert_with(|| Field::new(doc, key));
             let (a, b) = (f.visible(h.start), f.visible(h.end));
+            // Part of an equation's source isn't text.
+            let equation = |i: usize| f.rich.content.attr.get(i).is_some_and(|a| a.math.is_some());
+            let part = |i: usize| f.note_offset(f.rich.src[i].start) < h.start || f.note_offset(f.rich.src[i].end) > h.end;
+            if (a..b).any(|i| equation(i) && part(i)) {
+                return None;
+            }
             (a < b).then_some((key, a..b))
         })
         .collect()
@@ -2196,7 +2357,7 @@ fn reads_replaced(old: &Doc, new: &Doc, fields: &[Cuts], with: &str) -> bool {
             line_reads_as(&new.src[b.range.clone()], parts.style, &want, empty_links)
         }
         (Kind::Code(_), Kind::Code(_)) | (Kind::Raw, Kind::Raw) => shows(FieldKey::body(block)),
-        (Kind::Rule, Kind::Rule) | (Kind::Image, Kind::Image) => true,
+        (Kind::Rule, Kind::Rule) | (Kind::Image, Kind::Image) | (Kind::Equation(_), Kind::Equation(_)) => true,
         (Kind::Table(x), Kind::Table(y)) => {
             x.cols == y.cols
                 && x.rows.len() == y.rows.len()
@@ -2471,6 +2632,65 @@ pub(crate) fn set_mark(doc: &Doc, key: FieldKey, range: Range<usize>, mark: u8, 
     Change { text: write_field(doc, key, &want, &rich.empties(&(0..0), 0), cands, Unwritable::Keep), caret: Caret::Field(key, range.end) }
 }
 
+/// Put an equation in place of visible characters `range`, or take one away
+/// when `tex` (as [`dollars::tidy`] gives it) is empty.
+pub(crate) fn set_equation(doc: &Doc, key: FieldKey, range: Range<usize>, tex: &str, display: bool) -> Change {
+    let rich = doc.rich(key);
+    let range = range.start.min(rich.len())..range.end.min(rich.len());
+    if tex.is_empty() || doc.field_kind(key) == Some(FieldKind::Literal) {
+        return delete(doc, key, range);
+    }
+    let marks = rich.content.attr.get(range.start).map_or_else(|| rich.content.inherit(range.start), Attr::clone).marks & EMPHASIS;
+    let attr = Attr { marks, ..Attr::equation(tex, display) };
+    let mut want = rich.content.clone();
+    want.splice(range.clone(), &PLACE.to_string(), &attr);
+    let want = want.normalized();
+    let src = doc.field_source(key);
+    let near = |i: Option<usize>| i.and_then(|i| rich.content.text.chars().nth(i));
+    let tex = in_cell(doc, key, tex);
+    let written = dollars::write(&tex, display, near(range.start.checked_sub(1)), near(Some(range.end)));
+    let at = if range.is_empty() { rich.source_at(range.start)..rich.source_at(range.start) } else { rich.span(&range) };
+    let cands = vec![format!("{}{written}{}", &src[..at.start], &src[at.end..])];
+    let empties = rich.empties(&range, 1);
+    let loose = typed_plain(&want, range.start..range.start + 1);
+    let text = write_field(doc, key, &want, &empties, cands, Unwritable::As(&loose));
+    Change { caret: caret_beside(&text, key, range.start + 1), text }
+}
+
+/// Caret position `at` of field `key`, or its block when an equation that is
+/// all its line has makes it one.
+fn caret_beside(text: &str, key: FieldKey, at: usize) -> Caret {
+    if text.contains("$$") && matches!(Doc::parse(text).blocks.get(key.block).map(|b| &b.kind), Some(Kind::Equation(_))) {
+        Caret::Block(key.block)
+    } else {
+        Caret::Field(key, at)
+    }
+}
+
+/// `tex` as field `key` can have it: a table's cell ends at a pipe that a
+/// backslash is before.
+fn in_cell<'a>(doc: &Doc, key: FieldKey, tex: &'a str) -> Cow<'a, str> {
+    if doc.field_kind(key) == Some(FieldKind::Cell) && tex.contains("\\|") {
+        Cow::Owned(tex.replace("\\|", "\\Vert "))
+    } else {
+        Cow::Borrowed(tex)
+    }
+}
+
+/// `want` with its equations as a cell can have them.
+fn cell_equations(want: &Content) -> Cow<'_, Content> {
+    if !want.attr.iter().any(|a| a.math.as_ref().is_some_and(|m| m.tex.contains("\\|"))) {
+        return Cow::Borrowed(want);
+    }
+    let mut want = want.clone();
+    for a in &mut want.attr {
+        if let Some(m) = a.math.as_ref().filter(|m| m.tex.contains("\\|")) {
+            a.math = Some(Rc::new(Math { tex: m.tex.replace("\\|", "\\Vert "), display: m.display }));
+        }
+    }
+    Cow::Owned(want)
+}
+
 /// Link visible characters `range` to `link`, or remove their link. With an
 /// empty range, `label` is inserted as the link's text.
 pub(crate) fn set_link(doc: &Doc, key: FieldKey, range: Range<usize>, link: Option<Link>, label: &str) -> Change {
@@ -2695,6 +2915,9 @@ pub(crate) fn split(doc: &Doc, key: FieldKey, sel: Range<usize>, continue_lists:
         if matches!(t, "---" | "***" | "___") {
             return Change { text: format!("{before}---{nl}{after}"), caret: Caret::Field(next_key, 0) };
         }
+        if t == "$$" && dollars::enabled() {
+            return Change { text: format!("{before}$${nl}{nl}$${after}"), caret: Caret::Block(key.block) };
+        }
         if let Some(lang) = t.strip_prefix("```").filter(|l| !l.contains('`')) {
             let fence = format!("```{}", lang.trim());
             return Change { text: format!("{before}{fence}{nl}{nl}```{after}"), caret: Caret::Field(FieldKey::body(key.block), 0) };
@@ -2823,7 +3046,7 @@ fn join(doc: &Doc, upper: usize, lower: usize) -> Back {
     let low = &doc.blocks[lower];
     if doc.line(lower).is_none() {
         return match &low.kind {
-            Kind::Rule | Kind::Image => Back::Move(Caret::Block(lower)),
+            Kind::Rule | Kind::Image | Kind::Equation(_) => Back::Move(Caret::Block(lower)),
             _ => Back::Nothing,
         };
     }
@@ -2854,7 +3077,7 @@ fn join(doc: &Doc, upper: usize, lower: usize) -> Back {
             let text = format!("{}{}{}", &doc.src[..start], line, &doc.src[low.range.end..]);
             Back::Edit(Change { text, caret: Caret::Field(up_key, at) })
         }
-        Kind::Rule | Kind::Image => Back::Move(Caret::Block(upper)),
+        Kind::Rule | Kind::Image | Kind::Equation(_) => Back::Move(Caret::Block(upper)),
         Kind::Table(_) | Kind::Code(_) | Kind::Raw => match doc.last_field(upper) {
             Some(k) => Back::Move(Caret::Field(k, doc.rich(k).len())),
             None => Back::Nothing,
@@ -2874,6 +3097,67 @@ pub(crate) fn remove_block(doc: &Doc, block: usize) -> Change {
     let head = &doc.src[..start];
     let head = head.strip_suffix('\n').map_or(head, |h| h.strip_suffix('\r').unwrap_or(h));
     Change { text: head.to_owned(), caret: Caret::Source(head.len()) }
+}
+
+/// The source of the equation that block `block` is.
+pub(crate) fn equation_of(doc: &Doc, block: usize) -> Option<&str> {
+    match &doc.blocks.get(block)?.kind {
+        Kind::Equation(e) => doc.src.get(e.tex.clone()),
+        _ => None,
+    }
+}
+
+/// The note with `tex` as the equation of block `block`, on as many lines as
+/// it takes.
+pub(crate) fn write_equation(doc: &Doc, block: usize, tex: &str) -> Option<String> {
+    let Blk { range, kind: Kind::Equation(_) } = doc.blocks.get(block)? else { return None };
+    // A line of marks would end it, and other apps end it at a blank one.
+    let marks = |l: &str| dollars::is_marks(l) || super::is_fence_line(l);
+    let lines: Vec<&str> = tex.lines().map(str::trim_end).filter(|l| !l.trim().is_empty() && !marks(l)).collect();
+    let own = &doc.src[range.clone()];
+    let nl = doc.newline;
+    let new = match own.split_once('\n') {
+        None if lines.len() < 2 => {
+            let line = format!("$${}$$", dollars::tidy(lines.first().unwrap_or(&"")));
+            dollars::alone(&line).is_some().then_some(line)
+        }
+        None => None,
+        Some((first, rest)) => {
+            let first = first.trim_end();
+            let last = rest.rsplit('\n').next().filter(|l| marks(l)).unwrap_or(first.trim_end_matches(|c| c != '`' && c != '~'));
+            let body: String = lines.iter().flat_map(|l| [l, nl]).collect();
+            Some(format!("{first}{nl}{}{last}", if body.is_empty() { nl } else { &body }))
+        }
+    };
+    let new = new.unwrap_or_else(|| format!("$${nl}{}{nl}$$", lines.join(nl)));
+    Some(format!("{}{new}{}", &doc.src[..range.start], &doc.src[range.end..]))
+}
+
+/// Equation block `block` as a line of text with `tex` in it, or an empty one.
+pub(crate) fn equation_in_line(doc: &Doc, block: usize, tex: &str) -> Change {
+    let range = doc.blocks[block].range.clone();
+    let tex = dollars::tidy(tex);
+    let line = if tex.is_empty() { String::new() } else { dollars::write(&tex, false, None, None) };
+    let text = format!("{}{line}{}", &doc.src[..range.start], &doc.src[range.end..]);
+    let at = usize::from(!line.is_empty());
+    Change { text, caret: Caret::Field(FieldKey::body(block), at) }
+}
+
+/// The note with an equation of its own lines instead of visible characters
+/// `range` of line `key`: below what the line has left.
+pub(crate) fn equation_below(doc: &Doc, key: FieldKey, range: Range<usize>, tex: &str) -> Change {
+    let left = if range.is_empty() { None } else { Some(Doc::parse(&delete(doc, key, range).text)) };
+    let doc = left.as_ref().unwrap_or(doc);
+    let Some(b) = doc.blocks.get(key.block) else { return Change { text: doc.src.clone(), caret: Caret::Source(0) } };
+    let empty = doc.line(key.block).is_some_and(|p| p.style == LineStyle::default() && p.content.is_empty());
+    let mut text = doc.src.clone();
+    let at = text[..if empty { b.range.start } else { b.range.end }].chars().count();
+    let new = super::commands::insert_block(&mut text, at..at, "$$\n\n$$");
+    let start = super::commands::byte_at(&text, new.start);
+    let new = Doc::parse(&text);
+    let block = new.block_at(start);
+    let text = write_equation(&new, block, tex).unwrap_or(text);
+    Change { text, caret: Caret::Block(block) }
 }
 
 /// Give code block `block` another info string, which names its language.
@@ -3373,6 +3657,7 @@ mod tests {
                 Kind::Code(_) => "code",
                 Kind::Raw => "raw",
                 Kind::Table(_) => "table",
+                Kind::Equation(_) => "equation",
             })
             .collect();
         assert_eq!(kinds, ["text", "text", "table", "text", "image", "rule", "code", "raw", "text"]);
@@ -4242,6 +4527,24 @@ mod tests {
         assert_eq!(set("a\n```", "go"), "a\n```go");
         assert_eq!(set_code_info(&Doc::parse("a\nb"), 1, "go"), None);
         assert_eq!(set_code_info(&Doc::parse("a\nb"), 7, "go"), None);
+    }
+
+    #[test]
+    fn a_change_of_case_goes_around_equations() {
+        let key = FieldKey::body(0);
+        for (from, to) in [("Stra\u{df}e $x$", "STRASSE $x$"), ("a\u{df} $x$ b\u{df} $y$c", "ASS $x$ BSS $y$C"), ("ab $x$", "AB $x$")] {
+            let doc = Doc::parse(from);
+            let text = doc.rich(key).content.text;
+            let c = set_text(&doc, key, 0..text.chars().count(), &text.to_uppercase());
+            assert_eq!(c.text, to);
+        }
+    }
+
+    #[test]
+    fn plain_text_with_dollar_signs_stays_plain() {
+        let want = Content { text: "a $x$".into(), attr: vec![Attr::default(); 5] };
+        let line = new_line(LineStyle::default(), 1, &want).expect("a line");
+        assert_eq!(Doc::parse(&line).rich(FieldKey::body(0)).content.text, "a $x$", "{line}");
     }
 
     #[test]

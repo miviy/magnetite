@@ -182,7 +182,7 @@ impl Formatted {
         let Some(g) = self.geo.get(b).filter(|_| p.y >= 0.0) else { return Spot::new(FieldKey::body(0), 0) };
         let p = vec2(p.x, p.y - g.top);
         let key = match &g.deco {
-            Deco::Rule | Deco::Pictures => return Spot::new(FieldKey::body(b), 0),
+            Deco::Rule | Deco::Pictures | Deco::Equation(..) => return Spot::new(FieldKey::body(b), 0),
             Deco::Table { cols, rows, .. } => {
                 let at = |edges: &[f32], v: f32| edges.partition_point(|&e| e <= v).clamp(1, edges.len().saturating_sub(1).max(1)) - 1;
                 FieldKey { block: b, row: at(rows, p.y), col: at(cols, p.x) }
@@ -276,7 +276,7 @@ impl Formatted {
     /// Whether block `b` is taken as a whole by a selection from `anchor`.
     fn whole_block(&self, anchor: Spot, b: usize) -> bool {
         match self.doc.blocks.get(b).map(|b| &b.kind) {
-            Some(Kind::Rule | Kind::Image) => true,
+            Some(Kind::Rule | Kind::Image | Kind::Equation(_)) => true,
             Some(Kind::Table(_)) => anchor.key.block != b,
             _ => false,
         }

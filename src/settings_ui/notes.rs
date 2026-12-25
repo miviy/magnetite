@@ -110,6 +110,13 @@ pub(super) fn page(ui: &mut Ui, s: &mut Settings, d: &Settings) {
         let help = "The format painter also copies a line's heading or list, when you use it with nothing selected or with whole lines.";
         switch_row(ui, "Paint headings and lists", Some(help), &mut s.paint_lines, d.paint_lines);
     });
+    group(ui, "Equations", |ui| {
+        let help = "LaTeX between dollar signs, like $x^2$, shows as math in notes, in reading view and on paper. \
+                    Amounts like $5 stay as they are. Off, notes show what is typed. The file is the same either way.";
+        switch_row(ui, "Show equations", Some(help), &mut s.note_equations, d.note_equations);
+        let help = "Shows the equation you're typing in Markdown source under the line. Formatted notes always show it.";
+        switch_row(ui, "Preview in Markdown source", Some(help), &mut s.equation_preview, d.equation_preview);
+    });
     group(ui, "Note page", |ui| {
         switch_row(ui, "Formatting toolbar", Some("Undo, Redo and the formatting tools above the note."), &mut s.editor_show_toolbar, d.editor_show_toolbar);
         let help = "The note's headings beside it, for jumping around. Shown when the window is wide enough.";

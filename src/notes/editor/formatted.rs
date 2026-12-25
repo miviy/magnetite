@@ -30,6 +30,7 @@ use eframe::egui::{
     Sense, Stroke, StrokeKind, TextEdit, TextFormat, UiBuilder, Vec2,
 };
 
+mod equations;
 mod selection;
 mod vim;
 
@@ -58,6 +59,7 @@ use crate::notes::{
         wrap::{Beside, Floats},
     },
     lines::{self, Case},
+    math,
     markdown::{
         self, aligned, aligned_at, commands, from_html,
         rich::{
@@ -267,6 +269,7 @@ pub(crate) struct Formatted {
     /// find a missing one).
     requests: Vec<Request>,
     link: Option<LinkEdit>,
+    equation: Option<equations::Editing>,
     /// The open list of languages, and the version of `doc` it is for.
     languages: Option<(Picker, u64)>,
     /// How far each code block, in note order, is scrolled sideways.
@@ -401,21 +404,17 @@ impl Layouts {
     }
 
     fn get(&mut self, ui: &egui::Ui, key: u64, job: impl FnOnce() -> LayoutJob) -> Arc<Galley> {
-        self.get_placed(ui, key, Align::Min, &Beside::default(), job)
+        self.get_with(key, || ui.fonts_mut(|f| f.layout_job(job())))
     }
 
-    /// The same with its lines at `align` in the job's width, or going around
-    /// the pictures `beside` them.
-    fn get_placed(&mut self, ui: &egui::Ui, key: u64, align: Align, beside: &Beside, job: impl FnOnce() -> LayoutJob) -> Arc<Galley> {
+    fn get_with(&mut self, key: u64, lay_out: impl FnOnce() -> Arc<Galley>) -> Arc<Galley> {
         self.used += 1;
         if let Some((galley, used)) = self.map.get_mut(&key) {
             *used = self.frame;
             self.used_bytes += galley.text().len();
             return Arc::clone(galley);
         }
-        let job = job();
-        let width = job.wrap.max_width;
-        let galley = aligned(beside.layout(job, |job| ui.fonts_mut(|f| f.layout_job(job))), align, width);
+        let galley = lay_out();
         self.used_bytes += galley.text().len();
         self.put(key, Arc::clone(&galley));
         galley
@@ -519,6 +518,8 @@ enum Deco {
     Rule,
     /// A line of nothing but pictures.
     Pictures,
+    /// An equation, and where it is in its block.
+    Equation(Arc<Galley>, Vec2),
 }
 
 /// A code block's place in its block and what its bar says.
@@ -671,6 +672,7 @@ fn code_job(text: &str, look: Look, style: &Style, wrap: f32, hits: &[(Range<usi
 
 /// The layout job for a field: `attrs` holds one style per character of
 /// `text`; `hits` are find matches (visible ranges, the active one marked).
+#[allow(clippy::too_many_arguments)]
 fn field_job(
     text: &str,
     attrs: &[Attr],
@@ -679,6 +681,7 @@ fn field_job(
     wrap: f32,
     hits: &[(Range<usize>, bool)],
     broken: &dyn Fn(&Link, &str) -> bool,
+    equations: &[(usize, TextFormat)],
 ) -> LayoutJob {
     let mut job = LayoutJob::default();
     // The width given: a narrow table column's is less than any line's.
@@ -693,9 +696,15 @@ fn field_job(
     let hit_at = |i: usize| hits.iter().find(|(r, _)| r.contains(&i)).map(|(_, active)| *active);
     let bad = broken_chars(text, attrs, broken);
     let mut run_start = 0;
-    let mut run_key: Option<(&Attr, Option<bool>, bool)> = None;
-    let push = |job: &mut LayoutJob, from: usize, to: usize, key: (&Attr, Option<bool>, bool)| {
-        let mut f = format_for(style, look, key.0);
+    // The styles, whether it is a match, whether its link is broken, and
+    // which equation it is.
+    type Run<'a> = (&'a Attr, Option<bool>, bool, Option<usize>);
+    let mut run_key: Option<Run> = None;
+    let push = |job: &mut LayoutJob, from: usize, to: usize, key: Run| {
+        let mut f = match key.3.and_then(|n| equations.get(n)) {
+            Some((_, f)) => f.clone(),
+            None => format_for(style, look, key.0),
+        };
         if key.2 {
             f.color = style.broken;
             f.underline = Stroke::new(1.0, style.broken);
@@ -708,8 +717,11 @@ fn field_job(
         }
         job.append(&text[from..to], 0.0, f);
     };
+    let mut next = 0;
     for (i, (b, _)) in text.char_indices().enumerate() {
-        let key = (attrs.get(i).unwrap_or(&plain), hit_at(i), bad.get(i).copied().unwrap_or(false));
+        let equation = equations.get(next).filter(|(at, _)| *at == i).map(|_| next);
+        next += usize::from(equation.is_some());
+        let key = (attrs.get(i).unwrap_or(&plain), hit_at(i), bad.get(i).copied().unwrap_or(false), equation);
         if let Some(prev) = run_key.filter(|k| *k != key) {
             push(&mut job, run_start, b, prev);
             run_start = b;
@@ -724,13 +736,41 @@ fn field_job(
     job
 }
 
+/// A field's text laid out, with its equations drawn in it.
+#[allow(clippy::too_many_arguments)]
+fn field_text(
+    ui: &egui::Ui,
+    text: &str,
+    attrs: &[Attr],
+    look: Look,
+    style: &Style,
+    wrap: f32,
+    hits: &[(Range<usize>, bool)],
+    broken: &dyn Fn(&Link, &str) -> bool,
+    beside: &Beside,
+) -> Arc<Galley> {
+    let room = beside.narrowest(wrap);
+    ui.fonts_mut(|fonts| {
+        let mut drawn = Vec::new();
+        let mut formats = Vec::new();
+        for (i, a) in attrs.iter().enumerate() {
+            let Some(m) = &a.math else { continue };
+            let like = format_for(style, look, a);
+            let eq = math::Placeholder::new(fonts, &m.tex, m.display, style.math(&like), room);
+            formats.push((i, eq.format(fonts, &like)));
+            drawn.push((i, eq));
+        }
+        math::lay_out(fonts, field_job(text, attrs, look, style, wrap, hits, broken, &formats), &drawn, beside)
+    })
+}
+
 /// Byte ranges of a field's text that spell checking reads: not code, a
 /// picture's description, or a link that shows its own address or note name.
 fn prose_of(text: &str, attrs: &[Attr]) -> Vec<Range<usize>> {
     let mut out: Vec<Range<usize>> = Vec::new();
     for (i, (b, c)) in text.char_indices().enumerate() {
         let prose = attrs.get(i).is_none_or(|a| {
-            !a.has(rich::CODE) && matches!(a.link.as_deref(), None | Some(Link::Url(_) | Link::Wiki(Some(_))))
+            !a.has(rich::CODE) && a.math.is_none() && matches!(a.link.as_deref(), None | Some(Link::Url(_) | Link::Wiki(Some(_))))
         });
         if prose {
             match out.last_mut() {
@@ -789,6 +829,15 @@ fn diff(old: &str, new: &str, caret: Option<usize>) -> (Range<usize>, String) {
     let s = a.iter().rev().zip(b.iter().rev()).take(room).take_while(|(x, y)| x == y).count();
     let removed = a.len() - p - s;
     let added = b.len() - p - s;
+    if added == 0 && removed > 0 {
+        // "a" from "aa": the caret tells which one is gone. Two equations
+        // side by side are the same character.
+        if let Some(c) = caret.filter(|&c| c < p) {
+            if a[c + removed..] == b[c..] {
+                p = c;
+            }
+        }
+    }
     if removed == 0 && added > 0 {
         // "aa" from "a": the caret tells which one is new.
         if let Some(c) = caret.filter(|&c| c >= added && c - added < p) {
@@ -926,12 +975,13 @@ impl Formatted {
         let id = layout_id(source, look, wrap, hits, gen);
         let id = if beside.is_none() { id } else { hash_of((id, beside.key())) };
         let doc = &self.doc;
-        self.layouts.get_placed(ui, id, look.align, beside, || {
+        self.layouts.get_with(id, || {
             if look.mono {
-                return code_job(source, look, style, wrap, hits);
+                return beside.layout(code_job(source, look, style, wrap, hits), |job| ui.fonts_mut(|f| f.layout_job(job)));
             }
             let rich = doc.rich(key);
-            field_job(&rich.content.text, &rich.content.attr, look, style, wrap, hits, marks.broken)
+            let galley = field_text(ui, &rich.content.text, &rich.content.attr, look, style, wrap, hits, marks.broken, beside);
+            aligned(galley, look.align, wrap)
         })
     }
 
@@ -1039,7 +1089,7 @@ impl Formatted {
                         }
                     }
                     let blank = self.layouts.get(ui, hash_of(("blank cell", style.size.to_bits())), || {
-                        field_job("", &[], cell_look(1, None), style, 1.0, &[], marks.broken)
+                        field_job("", &[], cell_look(1, None), style, 1.0, &[], marks.broken, &[])
                     });
                     let widths = column_widths(&natural, width, size * 3.0);
                     let mut xs = vec![0.0];
@@ -1123,6 +1173,13 @@ impl Formatted {
                     }
                 }
                 Kind::Rule => Geo { top: y, height: size * 1.4, fields: Vec::new(), deco: Deco::Rule, tiles: Vec::new() },
+                Kind::Equation(e) => {
+                    let galley = self.equation_galley(ui, style, &e.tex, width);
+                    let pad = (size * 0.5).round();
+                    let size = galley.size();
+                    let place = vec2(((width - size.x) / 2.0).max(0.0).round(), pad);
+                    Geo { top: y, height: size.y + 2.0 * pad, fields: Vec::new(), deco: Deco::Equation(galley, place), tiles: Vec::new() }
+                }
                 // Its pictures are placed below, with every block's.
                 Kind::Image => Geo { top: y, height: 0.0, fields: Vec::new(), deco: Deco::Pictures, tiles: Vec::new() },
             };
@@ -1422,7 +1479,7 @@ impl Formatted {
 
     /// Nothing typed is waiting to be written into the note.
     pub(super) fn idle(&self) -> bool {
-        self.deferred.is_empty() && self.buf == self.content.text
+        self.deferred.is_empty() && self.buf == self.content.text && !self.finishing_equation()
     }
 
     /// Input is waiting for the next frame (behind a command).
@@ -1486,7 +1543,7 @@ impl Formatted {
     fn enter_block(&self, b: usize, from_end: bool, x: Option<f32>) -> Sel {
         let Some(blk) = self.doc.blocks.get(b) else { return Sel::caret(FieldKey::body(0), 0) };
         let key = match &blk.kind {
-            Kind::Rule | Kind::Image => return Sel::block(b),
+            Kind::Rule | Kind::Image | Kind::Equation(_) => return Sel::block(b),
             Kind::Table(t) => {
                 let row = if from_end { t.rows.len().saturating_sub(1) } else { 0 };
                 let col = x
@@ -1545,7 +1602,7 @@ impl Formatted {
             Focus::Field(key) => {
                 self.sel = self.resolve(Caret::Field(key, self.sel.range.start));
             }
-            Focus::Block(b) if matches!(self.doc.blocks.get(b).map(|b| &b.kind), Some(Kind::Rule | Kind::Image)) => {}
+            Focus::Block(b) if matches!(self.doc.blocks.get(b).map(|b| &b.kind), Some(Kind::Rule | Kind::Image | Kind::Equation(_))) => {}
             Focus::Block(b) => self.sel = self.resolve(Caret::Block(b)),
             Focus::Span(s) => self.sel = self.renewed(&s),
         }
@@ -1763,7 +1820,7 @@ impl Formatted {
     /// marks around text) into what it stands for.
     fn finish_typed(&mut self, cx: &mut Cx, key: FieldKey, typed: Range<usize>) {
         let chars = self.content.text.chars().enumerate().take(typed.end).skip(typed.start);
-        let ends: Vec<_> = chars.filter(|&(_, c)| " ]*_`~=)".contains(c)).collect();
+        let ends: Vec<_> = chars.filter(|&(_, c)| " ]*_`~=)$".contains(c)).collect();
         let n = self.content.len();
         for (i, c) in ends {
             // Each may have taken characters before the next one.
@@ -2287,6 +2344,7 @@ impl Formatted {
                     c.text = rich::set_code_info(&Doc::parse(&c.text), key.block, &info).unwrap_or(c.text);
                 }
                 self.apply(cx, c.text, c.caret, EditKind::Other);
+                self.fill_new_equation(cx);
             }
             (Key::Enter, Some(FieldKind::Cell)) => self.cell_down(cx, key),
             (Key::Tab, Some(FieldKind::Cell)) => {
@@ -2566,6 +2624,7 @@ impl Formatted {
                     self.leave_below(cx, b);
                 }
             }
+            Key::Enter if rich::equation_of(&self.doc, b).is_some() => self.edit_equation(cx, FieldKey::body(b), None),
             Key::Enter => {
                 let c = rich::insert_line(&self.doc, b, true, "");
                 self.apply(cx, c.text, c.caret, EditKind::Other);
@@ -2747,7 +2806,12 @@ impl Formatted {
         // The line or cell to act on, and whether it is (or they are) lines.
         let (key, line) = match self.sel.focus {
             Focus::Field(key) => (key, self.doc.field_kind(key) == Some(FieldKind::Line)),
-            Focus::Block(_) => return,
+            Focus::Block(_) => {
+                if action == Action::Tool(Tool::Math) {
+                    self.equation_tool(cx);
+                }
+                return;
+            }
             Focus::Span(s) => (FieldKey::body(*s.blocks().end()), s.cells().is_none()),
         };
         self.want_focus = true;
@@ -2777,10 +2841,11 @@ impl Formatted {
                 Tool::Table => self.insert_block(cx, key, super::MD_TABLE),
                 Tool::CodeBlock => self.code_block(cx, key),
                 Tool::Divider => self.insert_block(cx, key, "---"),
+                Tool::Math => self.equation_tool(cx),
                 Tool::Date => self.insert_text(cx, &crate::model::today().format("%b %-d, %Y").to_string()),
                 Tool::Time => self.insert_text(cx, &crate::widgets::written_time(crate::model::now().time())),
-                // Menus (Style, Case) send their own actions; comments and
-                // math aren't Markdown's.
+                // Menus (Style, Case) send their own actions; comments aren't
+                // Markdown's.
                 _ => {}
             },
             // Tab in a field is handled as a key; headings and lists only style lines.
@@ -3144,6 +3209,8 @@ enum Do {
     Spell(FieldKey, spell::Hit, String),
     /// Something done to the code block with this index.
     Code(usize, CodeOp),
+    /// Edit an equation: a block, or the character here of a field.
+    Equation(FieldKey, Option<usize>),
 }
 
 enum CodeOp {
@@ -3360,6 +3427,27 @@ impl Formatted {
                         actions.push(Do::Select(self.press(Spot::new(FieldKey::body(i), 0), shift)));
                     }
                 }
+                Deco::Equation(galley, place) => {
+                    let id = cx.base.with(("block", i));
+                    let r = super::keep_focus(ui.ctx(), hold, || ui.interact(rect, id, Sense::click()));
+                    if focus == Focus::Block(i) {
+                        painter.rect_filled(rect.shrink2(vec2(0.0, 2.0)), 4.0, selection_fill);
+                        self.keep_focus(ui, id);
+                    } else if span.is_some() {
+                        selection::paint_whole(&painter, rect, &selected);
+                    }
+                    painter.galley(at(*place), Arc::clone(galley), style.text);
+                    if pressed && r.is_pointer_button_down_on() {
+                        actions.push(Do::Select(self.press(Spot::new(FieldKey::body(i), 0), shift)));
+                    }
+                    if r.clicked() && !shift {
+                        actions.push(Do::Equation(FieldKey::body(i), None));
+                    }
+                    let r = r.on_hover_cursor(CursorIcon::PointingHand);
+                    if let Some(problem) = r.hovered().then(|| rich::equation_of(&self.doc, i)).flatten().and_then(math::problem) {
+                        r.on_hover_text(problem.message);
+                    }
+                }
                 Deco::Pictures => {
                     // Under the pictures, which keep their own clicks and menus.
                     let id = cx.base.with(("block", i));
@@ -3382,7 +3470,7 @@ impl Formatted {
                     // On paper the rules mark the rows of a table.
                     Deco::Table { rows, .. } => rows.iter().skip(1).for_each(|y| lines.add(origin.y + g.top + y)),
                     Deco::Pictures if g.height == 0.0 => {}
-                    Deco::Rule | Deco::Pictures => lines.add(rect.bottom()),
+                    Deco::Rule | Deco::Pictures | Deco::Equation(..) => lines.add(rect.bottom()),
                     // A code block covers the rules behind it.
                     Deco::Line { .. } | Deco::Code(_) => {}
                 }
@@ -3446,8 +3534,11 @@ impl Formatted {
                         let attrs: Cow<'_, [Attr]> =
                             if same { Cow::Borrowed(&content.attr) } else { Cow::Owned(provisional(content, text, pending)) };
                         let hits = if same { field_hits.as_slice() } else { &[] };
-                        let job = field_job(text, &attrs, look, style, wrap, hits, broken);
-                        let galley = f.beside.layout(job, |job| ui.fonts_mut(|fonts| fonts.layout_job(job)));
+                        if same && wrap == f.wrap && look.align == Align::Min && content.attr.iter().any(|a| a.math.is_some()) {
+                            // Its equations aren't read again on every frame.
+                            return Arc::clone(&f.galley);
+                        }
+                        let galley = field_text(ui, text, &attrs, look, style, wrap, hits, broken, &f.beside);
                         // The caret after what is being typed at it.
                         let caret = (caret_at + text.chars().count()).saturating_sub(content.attr.len());
                         aligned_at(galley, look.align, wrap, caret, hang)
@@ -3631,6 +3722,11 @@ impl Formatted {
                     }
                     r
                 };
+                if response.hovered() || response.clicked() {
+                    if let Some(go) = self.point_at_equation(ui, &response, f, pos, live) {
+                        actions.push(go);
+                    }
+                }
                 if let Some((galley, at, wrong)) = spelled {
                     let text = || if live { self.buf.clone() } else { self.doc.rich(f.key).content.text };
                     if is_cell {
@@ -4052,6 +4148,7 @@ impl Formatted {
                     self.apply(cx, c.text, c.caret, EditKind::Other);
                 }
             }
+            Do::Equation(key, at) => self.edit_equation(cx, key, at),
             Do::EndOfNote => {
                 let last = self.doc.blocks.len().saturating_sub(1);
                 if self.doc.line(last).is_some() {
@@ -4548,6 +4645,7 @@ pub(super) fn show(
             f.link_bubble(ui, &mut cx);
         }
         f.link_editor(ui, origin, &mut cx);
+        f.equation_form(ui, origin, &mut cx);
         f.language_list(ui, &mut cx);
         caret = f.caret_rect(origin, width);
     });
@@ -4619,7 +4717,7 @@ mod tests {
         /// Picture requests the editor passed on (open a file, find one).
         images: Vec<Request>,
         /// What was copied last.
-        copied: Option<String>,
+        pub(super) copied: Option<String>,
     }
 
     pub(super) fn press(key: Key, modifiers: Modifiers) -> Event {

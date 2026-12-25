@@ -1,8 +1,9 @@
 //! Markdown typed around text while editing formatted: `**bold**`, `*it*`,
-//! `` `code` ``, `~~gone~~`, `==marked==` and `[text](address)` become what
+//! `` `code` ``, `~~gone~~`, `==marked==`, `$x$` and `[text](address)` become what
 //! they stand for when their last character is typed.
-use super::{edit, on_fields, set_link, set_mark, Attr, Caret, Change, Content, Doc, FieldKey, Link, ALL_MARKS, BOLD, CODE, ITALIC, MARK, STRIKE};
+use super::{edit, on_fields, set_equation, set_link, set_mark, Attr, Caret, Change, Content, Doc, FieldKey, Kind, Link, ALL_MARKS, BOLD, CODE, ITALIC, MARK, STRIKE};
 use crate::notes::markdown::{commands::link_dest, highlighting};
+use crate::notes::math::dollars;
 use std::ops::Range;
 
 /// Markup is looked for this many characters back.
@@ -12,6 +13,7 @@ const REACH: usize = 2000;
 enum Makes {
     Marks(u8),
     Link(String),
+    Equation { tex: String, display: bool },
 }
 
 /// Markup typed as plain text, in visible characters: what comes before the
@@ -55,6 +57,31 @@ impl Typed {
             let part: Vec<Option<char>> = (0..start).map(|i| plain(i).then_some(chars[i])).collect();
             unfinished(&part, if mark == '`' { run } else { 0 })
         };
+        if mark == '$' {
+            let start = (0..last).rev().find(|&i| chars[i] == '$' && !(i + 1 == last && i > 0 && chars[i - 1] != '$'))?;
+            let display = start + 1 < last && chars[last - 1] == '$';
+            let marks = 1 + usize::from(display);
+            let end = caret - marks;
+            let open = if display { (0..end).rev().find(|&i| chars[i] == '$')?.checked_sub(1)? } else { start };
+            // `$$x$` is still being typed.
+            let whole = chars[open] == '$' && (display || open.checked_sub(1).is_none_or(|i| chars[i] != '$'));
+            if !whole || !(open..caret).all(|i| plain(i) && part.attr[i].math.is_none()) {
+                return None;
+            }
+            let line: String = chars[..caret + usize::from(chars.len() > caret)].iter().collect();
+            let byte = |i: usize| chars[..i].iter().map(|c| c.len_utf8()).sum::<usize>();
+            let found = dollars::span(&line, byte(open))?;
+            let tex = &line[byte(open + marks)..found.end];
+            // "$5/$" may go on as another amount.
+            let amount = !display && tex.starts_with(|c: char| c.is_ascii_digit()) && !tex.contains(['\\', '^', '_', '{', '=']);
+            let ok = found.display == display && found.end == byte(end) && !amount && !as_written(open, 0);
+            let tex = dollars::tidy(tex);
+            return (ok && !tex.is_empty()).then(|| Typed {
+                open: shift(open..open + marks),
+                close: shift(end..caret),
+                makes: Makes::Equation { tex, display },
+            });
+        }
         if mark == ')' {
             // An address may have parentheses of its own.
             let mut inner = 0;
@@ -124,6 +151,10 @@ impl Typed {
 
     /// Where the text it styled is once the markup is gone.
     pub(crate) fn styled(&self) -> Range<usize> {
+        if matches!(self.makes, Makes::Equation { .. }) {
+            // The one character that stands for it.
+            return self.open.start..self.open.start + 1;
+        }
         self.open.start..self.close.start - self.open.len()
     }
 
@@ -139,7 +170,9 @@ impl Typed {
     pub(crate) fn goes_on(&self, content: &Content) -> Option<&'static str> {
         let close = content.slice(self.close.clone());
         let marks = matches!(self.makes, Makes::Marks(marks) if marks != CODE);
-        if marks && close.attr.iter().any(|a| a.link.is_some()) {
+        if matches!(self.makes, Makes::Equation { .. }) {
+            None
+        } else if marks && close.attr.iter().any(|a| a.link.is_some()) {
             Some("_/-=&%#")
         } else {
             close.text.starts_with('_').then_some("_")
@@ -149,6 +182,15 @@ impl Typed {
     /// The note with the markup in field `key` gone and its text styled, or
     /// `None` when Markdown can't write that there.
     pub(crate) fn apply(&self, doc: &Doc, key: FieldKey) -> Option<String> {
+        if let Makes::Equation { tex, display } = &self.makes {
+            let new = Doc::parse(&set_equation(doc, key, self.open.start..self.close.end, tex, *display).text);
+            let mut want = doc.rich(key).content;
+            let marks = want.attr[self.open.start].marks;
+            want.splice(self.open.start..self.close.end, "\u{fffc}", &Attr { marks, ..Attr::equation(tex, *display) });
+            // One that is all its line has goes on a line of its own.
+            let alone = matches!(new.blocks.get(key.block).map(|b| &b.kind), Some(Kind::Equation(_)));
+            return (alone || new.rich(key).content.same(&want.normalized())).then_some(new.src);
+        }
         let mut done = false;
         let text = on_fields(doc, &[(key, 0..0)], |doc, key, _| {
             let cut = |doc: &Doc, r: &Range<usize>| Doc::parse(&edit(doc, key, r.clone(), "", &Attr::default()).text);
@@ -164,6 +206,7 @@ impl Typed {
                     }
                     want.attr[within.clone()].iter_mut().for_each(|a| a.set(*marks, true));
                 }
+                Makes::Equation { .. } => {}
                 Makes::Link(to) => {
                     new = Doc::parse(&set_link(&new, key, within.clone(), Some(Link::Url(to.clone())), "").text);
                     let link = Attr::new_link(0, Link::Url(to.clone()));
@@ -177,6 +220,41 @@ impl Typed {
     }
 }
 
+/// Whether what comes after `before` goes into an equation still being typed.
+/// Words after an amount aren't one.
+fn in_equation(before: &[Option<char>]) -> bool {
+    if !dollars::enabled() {
+        return false;
+    }
+    // Where the open one's source starts, and its dollar signs.
+    let mut open: Option<(usize, usize)> = None;
+    let mut i = 0;
+    while i < before.len() {
+        if before[i] == Some('\\') {
+            i += 2;
+            continue;
+        }
+        let marks = before[i..].iter().take(2).take_while(|c| **c == Some('$')).count();
+        match open {
+            Some((_, needs)) if marks >= needs => {
+                open = None;
+                i += needs;
+                continue;
+            }
+            None if marks > 0 => {
+                let goes_on = before.get(i + marks).copied().flatten().is_none_or(|c| !c.is_whitespace());
+                open = goes_on.then_some((i + marks, marks));
+            }
+            _ => {}
+        }
+        i += marks.max(1);
+    }
+    let Some(tex) = open.and_then(|(i, _)| before.get(i..)) else { return false };
+    let tex: String = tex.iter().map(|c| c.unwrap_or(' ')).collect();
+    let words = tex.split(|c: char| !c.is_alphabetic()).any(|w| w.chars().nth(1).is_some());
+    tex.contains(['\\', '^', '{']) || !words && !tex.starts_with(|c: char| c.is_ascii_digit())
+}
+
 /// Whether what comes after `before` (`None` for characters of code and
 /// links already there) goes into code or a link still being typed, which
 /// take it as it is written: `` `__init__ ``, `[[_Inbox_` or `[a](b_c_`.
@@ -184,6 +262,9 @@ impl Typed {
 fn unfinished(before: &[Option<char>], ends: usize) -> bool {
     let at = |i: usize| before.get(i).copied().flatten();
     let (mut code, mut wiki, mut address) = (None, false, 0);
+    if in_equation(before) {
+        return true;
+    }
     let mut i = 0;
     while i < before.len() {
         match (at(i), at(i + 1)) {
@@ -234,6 +315,16 @@ mod tests {
             }
         }
         doc.src
+    }
+
+    #[test]
+    fn displayed_equations_can_be_typed() {
+        for same in ["$$2+2$$", r"$$\text{*a*}$$", r"a $$x \text{ *b* }$$ c", r"$\text{*a*}$"] {
+            assert_eq!(typed(same), same);
+            let doc = Doc::parse(same);
+            assert!(crate::notes::markdown::rich::equation_of(&doc, 0).is_some() || doc.rich(FieldKey::body(0)).content.attr.iter().any(|a| a.math.is_some()), "{same}");
+        }
+        assert_eq!(typed("earn $$ and *more*"), "earn $$ and *more*");
     }
 
     #[test]

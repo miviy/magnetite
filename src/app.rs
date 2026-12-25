@@ -149,6 +149,8 @@ pub struct MagnetiteApp {
     applied_files: (Vec<bool>, Instant),
     /// New fonts were given to egui last frame; they apply as this one begins.
     fonts_pending: bool,
+    /// How full egui's font atlas was when the last frame began.
+    atlas_fill: f32,
     /// Since when tasks, the calendar, the plan or settings have changes to save.
     unsaved_since: Option<Instant>,
     /// Since when the open note or document has.
@@ -185,6 +187,7 @@ impl MagnetiteApp {
             applied_fonts: None,
             applied_files: (Vec::new(), Instant::now()),
             fonts_pending: false,
+            atlas_fill: 0.0,
             unsaved_since: None,
             typing_since: None,
             save_retry: None,
@@ -788,6 +791,9 @@ impl MagnetiteApp {
         // asked again. Only an editor on screen this pass can settle.
         let shown = self.st.notes_ui.editor_pass == Some(ctx.cumulative_pass_nr());
         let queued = crate::notes::editor::queued(&self.st.editor);
+        if shown {
+            crate::notes::editor::finish_form(&mut self.st.editor);
+        }
         if shown && !crate::notes::editor::settled(&self.st.editor) {
             if asked {
                 ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
@@ -1909,6 +1915,12 @@ impl eframe::App for MagnetiteApp {
             self.st.settings.zoom = z;
             self.st.settings_dirty = true;
             self.applied_theme = self.applied_theme.map(|(t, a, _, m, c)| (t, a, (z * 100.0).round() as u32, m, c));
+        }
+        // egui starts its font atlas anew when it is nearly full, and laid-out
+        // text kept from before points into the old one.
+        let atlas = ctx.fonts(|fonts| fonts.font_atlas_fill_ratio());
+        if atlas < std::mem::replace(&mut self.atlas_fill, atlas) {
+            theme::fonts_changed();
         }
         self.sync_style(&ctx);
         self.st.sync_markdown();

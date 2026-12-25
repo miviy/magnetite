@@ -153,6 +153,8 @@ fn new_lines_go_on_as_enter_does() {
     check("- [x] |one", "otwo<Esc>", "- [x] one\n- [ ] tw|o");
     check("- one\n- |two", "Onew<Esc>", "- one\n- ne|w\n- two");
     check("1. |one\n2. two", "onew<Esc>", "1. one\n2. ne|w\n3. two");
+    check("|a\n$$\nx\n$$\nb", "jonew<Esc>", "a\n$$\nx\n$$\nne|w\nb");
+    check("|a\n$$\nx\n$$\nb", "jOnew<Esc>", "a\nne|w\n$$\nx\n$$\nb");
     // Typed a letter at a time, `- ` makes a list.
     assert_eq!(H::vim("|one").keys("o- two<CR>three<Esc>").shown(), "one\n- two\n- thre|e");
     assert_eq!(H::vim("|one\n\ntwo").keys("ja- a<CR>b<Esc>j0x").shown(), "one\n- a\n- b\n|wo");

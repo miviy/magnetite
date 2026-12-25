@@ -535,7 +535,7 @@ pub(crate) fn enter(
 
 pub(crate) fn toggle_task(text: &mut String, line_index: usize) -> bool {
     let mut offset = 0;
-    let mut fence = super::Fences::default();
+    let mut fence = super::Fences::of(text);
     for (idx, line) in text.split_inclusive('\n').enumerate() {
         let code = super::fenced_line(line, &mut fence);
         if idx == line_index {

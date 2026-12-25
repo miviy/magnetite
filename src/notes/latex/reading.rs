@@ -1,14 +1,15 @@
 //! The reading view of a LaTeX document: its text set like a page by the
 //! Markdown reader. The LaTeX is turned into the Markdown that reader draws:
 //! sections become headings, lists lists, tables tables, `\textbf` bold,
-//! math readable symbols, and paragraphs flow as one. The preamble, comments
-//! and layout commands are left out. Typesetting proper (math layout,
-//! numbering, references) needs TeX; this is a faithful sketch, cheap to
+//! math equations (readable symbols where one can't be drawn), and paragraphs
+//! flow as one. The preamble, comments and layout commands are left out.
+//! Typesetting proper (numbering, references) needs TeX; this is a faithful sketch, cheap to
 //! build and never written anywhere.
 
 use super::{comment_start, escaped, section, structural, VERBATIM};
 use crate::notes::markdown::commands::is_web_url;
 use crate::notes::markdown::pairs;
+use crate::notes::math::{self, dollars};
 
 /// A LaTeX document as the Markdown reader shows it.
 pub(crate) struct Reading {
@@ -194,7 +195,7 @@ impl Builder {
         if let Some(math) = t.strip_prefix("\\[") {
             self.flush();
             match math.find("\\]") {
-                Some(end) => self.math_rows(&math[..end], n),
+                Some(end) => self.math_block("\\[", &math[..end], n),
                 None => self.block = Some(("\\[", n, math.to_owned())),
             }
             return;
@@ -385,9 +386,23 @@ impl Builder {
         if TABLES.contains(&env) {
             self.table(&text, n);
         } else {
-            self.math_rows(&text, n);
+            self.math_block(env, &text, n);
         }
         self.blank();
+    }
+
+    /// Display math as an equation, or as readable rows.
+    fn math_block(&mut self, env: &str, text: &str, n: usize) {
+        let name = env.trim_end_matches('*');
+        let tex = match name {
+            "align" | "eqnarray" => format!("\\begin{{aligned}}{text}\\end{{aligned}}"),
+            "gather" | "multline" => format!("\\begin{{gathered}}{text}\\end{{gathered}}"),
+            _ => text.to_owned(),
+        };
+        match equation(&tex, true) {
+            Some(shown) => self.emit(&format!("{}{shown}", self.quote_prefix()), n),
+            None => self.math_rows(text, n),
+        }
     }
 
     /// Display math, one italic line per row.
@@ -552,7 +567,7 @@ fn split_unescaped(s: &str, sep: &str) -> Vec<String> {
 fn escape_text(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     for c in s.chars() {
-        if matches!(c, '\\' | '`' | '*' | '_' | '[' | ']' | '#' | '|' | '~' | '=' | '<' | '>') {
+        if matches!(c, '\\' | '`' | '*' | '_' | '[' | ']' | '#' | '|' | '~' | '=' | '<' | '>') || (c == '$' && dollars::enabled()) {
             out.push('\\');
         }
         out.push(c);
@@ -597,6 +612,33 @@ fn inline(s: &str) -> String {
     out
 }
 
+/// `tex` as an equation of a note, if notes have them and it can be drawn. A
+/// table's cell can have it too.
+fn equation(tex: &str, display: bool) -> Option<String> {
+    if !dollars::enabled() {
+        return None;
+    }
+    let mut out = String::with_capacity(tex.len() + 16);
+    let mut chars = tex.chars();
+    while let Some(c) = chars.next() {
+        match c {
+            // `\\|` ends a row before a bar.
+            '\\' => match chars.next() {
+                Some('|') => out.push_str("\\Vert "),
+                next => out.extend([Some(c), next].into_iter().flatten()),
+            },
+            '|' => out.push_str("\\vert "),
+            // Around math in `\text{…}`.
+            '$' => {}
+            c => out.push(c),
+        }
+    }
+    let tex = dollars::tidy(&out);
+    // Whatever is beside it.
+    let beside = Some('a').filter(|_| !display);
+    (!tex.is_empty() && math::problem(&tex).is_none()).then(|| dollars::write(&tex, display, beside, beside))
+}
+
 /// Math as readable text: symbols for commands, ² and ³ for those powers.
 fn math(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
@@ -634,9 +676,14 @@ fn convert(s: &str, range: std::ops::Range<usize>, braces: &std::collections::Ha
                             let close = if next == '(' { "\\)" } else { "\\]" };
                             let from = i + 2;
                             if let Some(end) = s[from..range.end].find(close).map(|e| from + e) {
-                                let mut inner = String::new();
-                                convert(s, from..end, braces, true, depth + 1, &mut inner);
-                                wrap(out, "*", &inner);
+                                let display = next == '[';
+                                if let Some(shown) = equation(&s[from..end], display).filter(|_| !in_math) {
+                                    out.push_str(&shown);
+                                } else {
+                                    let mut inner = String::new();
+                                    convert(s, from..end, braces, true, depth + 1, &mut inner);
+                                    wrap(out, "*", &inner);
+                                }
                                 i = end + 2;
                                 continue;
                             }
@@ -759,6 +806,11 @@ fn convert(s: &str, range: std::ops::Range<usize>, braces: &std::collections::Ha
                 let from = i + mark.len();
                 match s[from..range.end].match_indices(mark).map(|(n, _)| from + n).find(|&n| !escaped(s, n)) {
                     Some(close) if !in_math => {
+                        if let Some(shown) = equation(&s[from..close], mark == "$$") {
+                            out.push_str(&shown);
+                            i = close + mark.len();
+                            continue;
+                        }
                         let mut inner = String::new();
                         convert(s, from..close, braces, true, depth + 1, &mut inner);
                         let inner = inner.split_whitespace().collect::<Vec<_>>().join(" ");
@@ -767,7 +819,7 @@ fn convert(s: &str, range: std::ops::Range<usize>, braces: &std::collections::Ha
                     }
                     _ => {
                         if !in_math {
-                            out.push_str(mark); // no closing: a plain dollar sign
+                            out.push_str(&escape_text(mark)); // no closing: a plain dollar sign
                         }
                         i = from;
                     }
@@ -847,9 +899,18 @@ mod tests {
     #[test]
     fn a_document_reads_like_a_page() {
         let source = "\\documentclass{article}\n\\usepackage{amsmath} % packages\n\\title{Cells \\& \\emph{life}}\n\\author{A. Student}\n\\date{May 2026}\n\\begin{document}\n\\maketitle\n\\section{Intro}\\label{s:intro}\nCells divide\nby \\textbf{mitosis} -- see~\\cite{bio} % note\n\nIt costs 5\\% of $E = mc^2$ and $\\alpha \\leq \\frac{1}{2}$.\\\\\nNew line.\n\\begin{itemize}\n  \\item First *star*\n  \\item[Key] Second\n\\end{itemize}\n\\begin{enumerate}\n\\item One\n\\item Two\n\\end{enumerate}\n\\begin{quote}\nQuoted text\n\\end{quote}\n\\begin{tabular}{ll}\nA & B \\\\ \\hline\n1 & 2 \\\\\n\\end{tabular}\n\\begin{verbatim}\n# raw *text*\n\\end{verbatim}\n\\begin{align}\nx &= 1 \\\\\ny &= 2\n\\end{align}\nSee \\href{https://e.test/a\\%20b}{the site} or \\url{https://ctan.org}.\n\\end{document}\nignored";
+        let equations = Reading::new(source).markdown;
+        // Notes without equations show readable symbols.
+        dollars::enable(false);
         let md = Reading::new(source).markdown;
+        dollars::enable(true);
         let expected = "# Cells & *life*\n*A. Student · May 2026*\n\n## Intro\nCells divide by **mitosis** – see \\[bio\\]\n\nIt costs 5% of *E \\= mc²* and *α ≤ 1/2*.\nNew line.\n\n- First \\*star\\*\n- **Key** Second\n\n1. One\n2. Two\n\n> Quoted text\n\n| A | B |\n| --- | --- |\n| 1 | 2 |\n\n~~~~~~\n# raw *text*\n~~~~~~\n\n*x \\= 1*\n*y \\= 2*\n\nSee [the site](https://e.test/a%20b) or [https://ctan.org](https://ctan.org).\n";
         assert_eq!(md, expected);
+        let expected = expected
+            .replace("*E \\= mc²*", "$E = mc^2$")
+            .replace("*α ≤ 1/2*", "$\\alpha \\leq \\frac{1}{2}$")
+            .replace("*x \\= 1*\n*y \\= 2*", "$$\\begin{aligned}x &= 1 \\\\ y &= 2  \\end{aligned}$$");
+        assert_eq!(equations, expected);
     }
 
     #[test]
@@ -869,12 +930,22 @@ mod tests {
     #[test]
     fn environments_may_share_a_line_with_text() {
         let read = |s: &str| Reading::new(s).markdown;
-        assert_eq!(read("Before\n\\begin{equation}x=1\\end{equation}\nAfter"), "Before\n\n*x\\=1*\n\nAfter\n");
+        assert_eq!(read("Before\n\\begin{equation}x=1\\end{equation}\nAfter"), "Before\n\n$$x=1$$\n\nAfter\n");
         assert_eq!(read("\\begin{quote}Quoted\\end{quote}\nAfter"), "> Quoted\n\nAfter\n");
         assert_eq!(read("Text \\begin{quote}in\\end{quote} more"), "Text\n\n> in\n\nmore\n");
         assert_eq!(read("\\begin{verbatim}a*b\\end{verbatim} then"), "~~~~~~\na*b\n~~~~~~\nthen\n");
         assert_eq!(read("\\begin{tabular}{ll} A & B \\\\ 1 & 2 \\end{tabular}"), "| A | B |\n| --- | --- |\n| 1 | 2 |\n\n");
         assert_eq!(read("\\begin{itemize} \\item one \\end{itemize}"), "- one\n\n");
+    }
+
+    #[test]
+    fn math_that_cant_be_drawn_reads_as_symbols_and_dollars_stay_dollars() {
+        let read = |s: &str| Reading::new(s).markdown;
+        assert_eq!(read("So \\(x|y\\) and $\\unknown \\alpha$ cost \\$5 or \\$6."), "So $x\\vert y$ and *α* cost \\$5 or \\$6.\n");
+        assert_eq!(read("\\begin{align}\nx &= 1 \\label{a} % one\n\\end{align}"), "$$\\begin{aligned}x &= 1 \\label{a}  \\end{aligned}$$\n\n");
+        assert_eq!(read("Is $x"), "Is \\$x\n");
+        let rows = read(r"\begin{align}a&=b\\|x|&=\|y\|\end{align}");
+        assert!(rows.contains(r"b\\\vert x\vert &=\Vert y\Vert"), "{rows}");
     }
 
     #[test]

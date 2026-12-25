@@ -106,7 +106,7 @@ impl Span {
             let (cell, rows) = match doc.blocks.get(block).map(|b| &b.kind) {
                 Some(Kind::Table(t)) => (true, t.rows.iter().map(|r| r.cells.len().min(t.cols)).collect()),
                 Some(Kind::Text(_) | Kind::Code(_) | Kind::Raw) => (false, vec![1]),
-                Some(Kind::Rule | Kind::Image) | None => (false, Vec::new()),
+                Some(Kind::Rule | Kind::Image | Kind::Equation(_)) | None => (false, Vec::new()),
             };
             rows.into_iter().enumerate().flat_map(move |(row, cols)| (0..cols).map(move |col| (FieldKey { block, row, col }, cell)))
         });
@@ -125,7 +125,7 @@ impl Span {
         }
         let (start, end) = self.ends();
         let (Some(first), Some(last)) = (doc.blocks.get(start.key.block), doc.blocks.get(end.key.block)) else { return 0..0 };
-        let whole = |k: &Kind| matches!(k, Kind::Rule | Kind::Image | Kind::Table(_)) && self.cells().is_none();
+        let whole = |k: &Kind| matches!(k, Kind::Rule | Kind::Image | Kind::Equation(_) | Kind::Table(_)) && self.cells().is_none();
         let from = if start.at == 0 && start.key == FieldKey::body(start.key.block) || whole(&first.kind) {
             first.range.start
         } else {
