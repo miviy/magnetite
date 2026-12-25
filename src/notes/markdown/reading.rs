@@ -53,6 +53,8 @@ pub(crate) struct Out<'r, 'p> {
     beside: Vec<(Embed, egui::Rect)>,
     /// Lines beside a picture stay as narrow all the way down (quotes).
     narrow: bool,
+    /// The text is a list item's or a quote's.
+    item: bool,
     /// How far right of its own place the text starts, beside a picture.
     shift: f32,
 }
@@ -152,6 +154,10 @@ fn paragraph_with(ui: &mut egui::Ui, text: &str, kind: Block, style: Style, out:
             // A line of nothing but such pictures.
             return ui.allocate_exact_size(egui::Vec2::ZERO, Sense::hover()).1;
         }
+        // An item made room for itself, its mark included.
+        if !out.table && !out.item {
+            make_room(ui, 0.0, out);
+        }
         return linked_label(ui, job, &links, &images, style, out);
     }
     // A line of only images shows no empty line of text above them.
@@ -177,7 +183,7 @@ fn paragraph_with(ui: &mut egui::Ui, text: &str, kind: Block, style: Style, out:
 /// Put the image of `embed` at its side of the page, if it has one and isn't
 /// there yet.
 fn place_beside(ui: &egui::Ui, embed: &Embed, out: &mut Out<'_, '_>) -> bool {
-    if out.beside.last().is_some_and(|(e, _)| e.markup.start >= embed.markup.start) {
+    if out.beside.iter().any(|(e, _)| e.markup.start == embed.markup.start) {
         return true;
     }
     let Some(pics) = out.pics.as_deref_mut() else { return false };
@@ -186,6 +192,15 @@ fn place_beside(ui: &egui::Ui, embed: &Embed, out: &mut Out<'_, '_>) -> bool {
     let rect = out.floats.put(side, ui.cursor().top(), size);
     out.beside.push((embed.clone(), rect.translate(egui::vec2(out.left, 0.0))));
     true
+}
+
+/// Go on where there is room beside them for text `indent` further in.
+fn make_room(ui: &mut egui::Ui, indent: f32, out: &Out<'_, '_>) {
+    let y = ui.cursor().top();
+    let from = out.floats.line(y, indent);
+    if from > y {
+        ui.add_space(from - y);
+    }
 }
 
 /// Go on below the pictures at the sides.
@@ -474,6 +489,7 @@ pub(crate) fn render(
         left: ui.cursor().left(),
         beside: Vec::new(),
         narrow: false,
+        item: false,
         shift: 0.0,
     };
     let pitch = style.line_height(ui);
@@ -544,12 +560,6 @@ pub(crate) fn render(
                 }
                 let b = classify(line);
                 let body = &line[b.indent + b.prefix..];
-                // Text goes beside a picture where there is room for it.
-                let y = ui.cursor().top();
-                let from = out.floats.line(y);
-                if from > y {
-                    ui.add_space(from - y);
-                }
                 let level = nesting.line(line).unwrap_or(0);
                 match b.kind {
                     Block::Rule if ruled => {
@@ -574,7 +584,7 @@ pub(crate) fn render(
                         );
                     }
                     Block::Item(list, checked) => {
-                        if body.contains("![") {
+                        if body.contains("![") && !matches!(super::paragraph_style(line).kind, Block::Heading(_)) {
                             // Its mark goes beside its pictures too.
                             inline(body, |span| {
                                 let Ink::Image(dest) = span.ink else { return };
@@ -584,6 +594,8 @@ pub(crate) fn render(
                                 }
                             });
                         }
+                        make_room(ui, out.floats.item_indent(level, style.lists.step), &out);
+                        out.item = true;
                         out.shift = out.floats.beside(ui.cursor().top()).first_left();
                         out.narrow = list == List::Quote;
                         ui.horizontal_top(|ui| {
@@ -636,7 +648,7 @@ pub(crate) fn render(
                                 }
                             });
                         });
-                        (out.shift, out.narrow) = (0.0, false);
+                        (out.shift, out.narrow, out.item) = (0.0, false, false);
                     }
                     Block::Table => {
                         // Only treat a pipe block as a table when it has a Markdown divider
@@ -726,6 +738,7 @@ pub(crate) fn render(
                         }
                     }
                     Block::Plain if line.trim().is_empty() => {
+                        make_room(ui, 0.0, &out);
                         ui.add_space(if ruled { pitch } else { style.size * 0.4 });
                     }
                     Block::Plain => {

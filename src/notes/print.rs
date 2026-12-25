@@ -710,6 +710,15 @@ mod tests {
         assert!(out.contains("alt=\"A cell\"") && out.contains("alt=\"In a row\""), "the side is no part of the text: {out}");
         assert!(!out.contains("<p><img class"), "it is no line of the text: {out}");
         assert!(out.contains("style=\"padding-left:") && !out.contains("style=\"margin-left:"));
+        // Each picture is read once, whichever way it goes.
+        for paper in [on(Medium::TextView), on(Medium::Browser)] {
+            let mut read = 0;
+            html::body("![a](a.png)\n![b|left](b.png)\n![c](c.png) ![d|right](d.png)\n", paper.lists, true, true, &mut |_, _| {
+                read += 1;
+                Some("<img>".into())
+            });
+            assert_eq!(read, 4);
+        }
         // On a line of its own on a Mac, and with the setting off.
         for paper in [on(Medium::TextView), Paper { beside: false, ..on(Medium::Browser) }] {
             let out = show(paper);

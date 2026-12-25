@@ -110,6 +110,9 @@ pub(crate) fn body(text: &str, lists: ListLook, colour: bool, columns: bool, pic
             }
             false => nesting.line(line).unwrap_or(0),
         };
+        // Such a row not at the sides goes in the paragraph as it is: each
+        // picture is read once.
+        let mut drawn = None;
         if !code && only_images(line) {
             let mut row = String::new();
             inline_html(&mut row, line, false, pictures);
@@ -118,6 +121,7 @@ pub(crate) fn body(text: &str, lists: ListLook, colour: bool, columns: bool, pic
                 out.push_str(&row);
                 continue;
             }
+            drawn = Some(row);
         }
         let plain_text = !code
             && matches!(b.kind, Block::Plain | Block::Table)
@@ -250,7 +254,10 @@ pub(crate) fn body(text: &str, lists: ListLook, colour: bool, columns: bool, pic
                     out.push_str("<p>");
                     paragraph = true;
                 }
-                inline_html(&mut out, line, false, pictures);
+                match drawn {
+                    Some(row) => out.push_str(&row),
+                    None => inline_html(&mut out, line, false, pictures),
+                }
             }
         }
     }

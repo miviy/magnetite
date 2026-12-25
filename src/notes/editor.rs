@@ -4113,6 +4113,21 @@ mod tests {
         }
         let (words, mark) = (h.text(" Words").1.rows[0].pos.x, h.text("1.").0.x);
         assert!(words > 100.0 && mark > 100.0, "{words} {mark}");
+        // A picture without a side before it still shows.
+        let shown = |h: &Harness| h.shapes.iter().filter(|s| matches!(&s.shape, egui::Shape::Text(t) if t.galley.text().contains("gone"))).count();
+        let mut h = Harness::new("- ![One](gone1.png) ![Two|left](gone2.png) Words\n");
+        h.editor.reading = true;
+        for _ in 0..3 {
+            h.frame(vec![], Modifiers::NONE);
+        }
+        assert_eq!(shown(&h), 2);
+        // Text on the line of a picture that leaves no room goes below it.
+        let mut h = Harness::new("![One|left](gone.png) ![Two|right](gone.png) Words that are beside nothing\n");
+        h.editor.reading = true;
+        for _ in 0..3 {
+            h.frame(vec![], Modifiers::NONE);
+        }
+        assert_eq!(h.text("  Words").1.rows.len(), 1);
         // Only a picture and code: the code goes below the picture.
         let mut h = Harness::new("Start\n![Missing|right](gone.png)\n```\nlet g = 1;\n```\n![Missing|left](gone.png)\n- An item\nEnd.\n");
         h.editor.reading = true;

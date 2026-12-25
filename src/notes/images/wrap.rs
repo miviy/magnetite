@@ -59,22 +59,26 @@ impl Floats {
         [self.left, self.right].into_iter().flatten().fold(y, |y, t| y.max(t.bottom))
     }
 
+    /// How far in a list item's text starts, about: the page's own step for
+    /// its level, and its mark.
+    pub fn item_indent(&self, level: usize, step: f32) -> f32 {
+        (level as f32 * self.size * step).min(self.column / 3.0) + self.size * 1.5
+    }
+
     /// The first bottom of one past `y`.
     fn next(&self, y: f32) -> Option<f32> {
         [self.left, self.right].into_iter().flatten().map(|t| t.bottom).filter(|&b| b > y).reduce(f32::min)
     }
 
-    fn narrowest(&self) -> f32 {
-        (self.size * NARROWEST).min(self.column)
-    }
 
     /// Where a line of text at `y` can start: there, or below a picture that
-    /// leaves too little room beside it.
-    pub fn line(&self, mut y: f32) -> f32 {
+    /// leaves too little room beside it for text `indent` further in.
+    pub fn line(&self, mut y: f32, indent: f32) -> f32 {
+        let narrowest = indent + self.size * NARROWEST;
         loop {
             let (left, right) = self.taken(y);
             match self.next(y) {
-                Some(next) if self.column - left - right < self.narrowest() => y = next,
+                Some(next) if left + right > 0.0 && self.column - left - right < narrowest => y = next,
                 _ => return y,
             }
         }
@@ -235,7 +239,7 @@ mod tests {
     #[test]
     fn pictures_take_the_sides_and_lines_go_beside_or_below() {
         let mut f = Floats::new(400.0, 10.0);
-        assert_eq!(f.line(5.0), 5.0);
+        assert_eq!(f.line(5.0, 0.0), 5.0);
         assert!(f.beside(5.0).is_none());
         // A picture, 9 points of space beside it and 3.5 below.
         assert_eq!(f.put(Side::Left, 0.0, vec2(100.0, 50.0)), Rect::from_min_size(pos2(0.0, 0.0), vec2(100.0, 50.0)));
@@ -243,10 +247,12 @@ mod tests {
         assert_eq!((f.below(10.0), f.below(80.0)), (53.5, 80.0));
         // One at the other side leaves the room between them.
         assert_eq!(f.put(Side::Right, 10.0, vec2(120.0, 100.0)).min, pos2(280.0, 10.0));
-        assert_eq!(f.line(20.0), 20.0);
+        assert_eq!(f.line(20.0, 0.0), 20.0);
+        // Not for a line that starts far in.
+        assert_eq!(f.line(20.0, 120.0), 53.5);
         // Too little room beside both: below the first.
         assert_eq!(f.put(Side::Left, 20.0, vec2(110.0, 10.0)).min, pos2(109.0, 20.0));
-        assert_eq!(f.line(20.0), 53.5);
+        assert_eq!(f.line(20.0, 0.0), 53.5);
         // And one too wide for what is left goes below them.
         assert_eq!(f.put(Side::Left, 20.0, vec2(390.0, 10.0)).min, pos2(0.0, 113.5));
     }
