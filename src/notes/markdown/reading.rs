@@ -352,15 +352,33 @@ pub(super) fn column_aligns(divider: &str) -> Vec<Align> {
 /// Its place stays that of the whole width, so nothing else has to know: a
 /// `LayoutJob`'s own `halign` puts lines on both sides of its origin instead.
 /// Spaces at the end of a line hang past it.
-pub(crate) fn aligned(mut galley: Arc<Galley>, align: Align, width: f32) -> Arc<Galley> {
+pub(crate) fn aligned(galley: Arc<Galley>, align: Align, width: f32) -> Arc<Galley> {
+    aligned_at(galley, align, width, 0, 0.0)
+}
+
+/// The same for a field being typed in, with the caret at character `caret`:
+/// spaces at the end of the text move it once those before the caret hang out
+/// further than `hang`, so the caret stays in sight.
+pub(crate) fn aligned_at(mut galley: Arc<Galley>, align: Align, width: f32, caret: usize, hang: f32) -> Arc<Galley> {
     if align == Align::Min || !width.is_finite() {
         return galley;
     }
     let out = Arc::make_mut(&mut galley);
     let (mut right, mut drawn) = (0.0_f32, egui::Rect::NOTHING);
+    let mut last = out.rows.len();
+    let mut start = 0;
     for row in &mut out.rows {
-        let spaces: f32 = row.glyphs.iter().rev().take_while(|g| g.chr.is_whitespace()).map(|g| g.advance_width).sum();
-        let room = (width - (row.size.x - spaces)).max(0.0) * align.to_factor();
+        last -= 1;
+        let end = start + row.glyphs.len();
+        let ending = || row.glyphs.iter().rev().take_while(|g| g.chr.is_whitespace());
+        let spaces: f32 = ending().map(|g| g.advance_width).sum();
+        let typed: f32 = match last {
+            0 => ending().skip(end.saturating_sub(caret)).map(|g| g.advance_width).sum(),
+            _ => 0.0,
+        };
+        start = end;
+        let text = row.size.x - spaces + (typed - hang).max(0.0);
+        let room = (width - text).max(0.0) * align.to_factor();
         row.pos.x += (room * out.pixels_per_point).round() / out.pixels_per_point;
         right = right.max(row.pos.x + row.size.x - spaces);
         drawn |= row.visuals.mesh_bounds.translate(row.pos.to_vec2());
@@ -558,7 +576,9 @@ pub(crate) fn render(
                         let mut widths = vec![0.0_f32; if is_aligned { cols } else { 0 }];
                         let cell_at = |col: usize| Cell {
                             align: aligns.get(col).copied().unwrap_or_default(),
-                            width: known.get(col).copied().unwrap_or(0.0),
+                            // Never more than there is room for now: a wide
+                            // cell would keep the column wide for the rest.
+                            width: known.get(col).copied().unwrap_or(0.0).min(space.max(24.0)),
                             natural: 0.0,
                         };
                         // On paper the rules mark the rows instead of stripes.
