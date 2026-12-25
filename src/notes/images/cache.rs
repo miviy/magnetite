@@ -147,6 +147,8 @@ pub struct ImageCache {
     searching: HashSet<String>,
     /// Where to search next, for paths asked for while a search ran.
     next_search: Option<(egui::Context, PathBuf)>,
+    /// The picture held with the mouse, in whichever view shows the note.
+    pub held: Option<super::view::Held>,
 }
 
 impl ImageCache {
@@ -160,6 +162,14 @@ impl ImageCache {
     /// Changes whenever the room a picture needs may have changed.
     pub fn generation(&self) -> u64 {
         self.generation
+    }
+
+    /// Take a picture with the mouse, or let go of it.
+    pub fn hold(&mut self, held: Option<super::view::Held>) {
+        if self.held != held {
+            self.held = held;
+            self.generation += 1;
+        }
     }
 
     pub fn trim_hidden(&mut self, ctx: &egui::Context) {

@@ -758,6 +758,27 @@ impl ImageDisplay {
     }
 }
 
+/// Where an image added to a note goes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+pub enum ImagePlace {
+    #[default]
+    OwnLine,
+    /// At a side, with text beside it.
+    Left,
+    Right,
+}
+
+impl ImagePlace {
+    pub const ALL: [ImagePlace; 3] = [ImagePlace::OwnLine, ImagePlace::Left, ImagePlace::Right];
+    pub fn label(self) -> &'static str {
+        match self {
+            ImagePlace::OwnLine => "On their own line",
+            ImagePlace::Left => "Left, with text beside them",
+            ImagePlace::Right => "Right, with text beside them",
+        }
+    }
+}
+
 /// Size of note text, in points.
 pub const NOTE_FONT_SIZE: std::ops::RangeInclusive<f32> = 8.0..=40.0;
 /// Widest the text column of a note gets, in points.
@@ -1226,6 +1247,12 @@ pub struct Settings {
     pub image_width: u8,
     /// Tallest an image is shown, in points.
     pub image_max_height: f32,
+    /// Text goes beside the images that have a side (`![a|left](…)`).
+    pub image_beside: bool,
+    /// Where images added to a note go.
+    pub image_place: ImagePlace,
+    /// Images are resized and moved with the mouse.
+    pub image_mouse: bool,
     /// Toolbars of the other document kinds, by `format::Kind` id. A kind
     /// that isn't listed has its default tools.
     pub format_toolbars: std::collections::BTreeMap<String, Vec<String>>,
@@ -1783,6 +1810,9 @@ impl Default for Settings {
             image_display: ImageDisplay::Inline,
             image_width: 100,
             image_max_height: 480.0,
+            image_beside: true,
+            image_place: ImagePlace::OwnLine,
+            image_mouse: true,
             format_toolbars: Default::default(),
             note_format: crate::notes::format::Kind::Markdown.id().to_owned(),
             markdown_in_text: false,

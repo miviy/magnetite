@@ -8,6 +8,7 @@
 //! - `marks`: places in the open note that follow edits while files copy.
 //! - `network`: which pictures on other computers may be read (Windows).
 //! - `view`: laying images out in the editor and reading view.
+//! - `wrap`: text beside pictures.
 pub mod attach;
 pub mod cache;
 pub mod import;
@@ -15,6 +16,7 @@ pub mod links;
 pub mod marks;
 pub mod network;
 pub mod view;
+pub mod wrap;
 
 pub use attach::clean_folder;
 pub use links::ASSETS_SUFFIX;

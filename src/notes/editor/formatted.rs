@@ -52,9 +52,10 @@ use crate::notes::{
     bullets::Bullet,
     code,
     images::{
-        links::{self, split_alt, Edit},
+        links::{self, Edit, Side},
         marks::Marks,
-        view::{self, Embed, Pictures, Request},
+        view::{self, Embed, Grip, Hands, Held as InHand, Pictures, Request},
+        wrap::{Beside, Floats},
     },
     lines::{self, Case},
     markdown::{
@@ -398,11 +399,12 @@ impl Layouts {
     }
 
     fn get(&mut self, ui: &egui::Ui, key: u64, job: impl FnOnce() -> LayoutJob) -> Arc<Galley> {
-        self.get_aligned(ui, key, Align::Min, job)
+        self.get_placed(ui, key, Align::Min, &Beside::default(), job)
     }
 
-    /// The same with its lines at `align` in the job's width.
-    fn get_aligned(&mut self, ui: &egui::Ui, key: u64, align: Align, job: impl FnOnce() -> LayoutJob) -> Arc<Galley> {
+    /// The same with its lines at `align` in the job's width, or going around
+    /// the pictures `beside` them.
+    fn get_placed(&mut self, ui: &egui::Ui, key: u64, align: Align, beside: &Beside, job: impl FnOnce() -> LayoutJob) -> Arc<Galley> {
         self.used += 1;
         if let Some((galley, used)) = self.map.get_mut(&key) {
             *used = self.frame;
@@ -411,7 +413,7 @@ impl Layouts {
         }
         let job = job();
         let width = job.wrap.max_width;
-        let galley = aligned(ui.fonts_mut(|f| f.layout_job(job)), align, width);
+        let galley = aligned(beside.layout(job, |job| ui.fonts_mut(|f| f.layout_job(job))), align, width);
         self.used_bytes += galley.text().len();
         self.put(key, Arc::clone(&galley));
         galley
@@ -487,6 +489,8 @@ struct FieldGeo {
     hits: Vec<(Range<usize>, bool)>,
     /// What it is seen through when it may be wider: code.
     view: Option<Rect>,
+    /// The pictures its rows go around.
+    beside: Beside,
 }
 
 impl FieldGeo {
@@ -532,8 +536,26 @@ struct Geo {
     /// In key order. A table has only the cells its rows hold.
     fields: Vec<FieldGeo>,
     deco: Deco,
-    /// The block's pictures, under its text.
+    /// The block's pictures, under its text or at the sides.
     tiles: Vec<Tile>,
+}
+
+impl Geo {
+    /// All it draws, pictures that reach down beside the next blocks too
+    /// (relative to the column's top-left).
+    fn drawn(&self, width: f32) -> Rect {
+        let own = Rect::from_min_size(egui::pos2(0.0, 0.0), vec2(width, self.height));
+        self.tiles.iter().filter(|t| t.side.is_some()).fold(own, |all, t| all | t.rect).translate(vec2(0.0, self.top))
+    }
+
+    /// Its place as a whole: that of its pictures for a line of nothing but
+    /// pictures at the sides, which takes no room itself.
+    fn whole(&self, width: f32) -> Rect {
+        match self.tiles.iter().map(|t| t.rect).reduce(|a, b| a | b) {
+            Some(tiles) if self.height == 0.0 => tiles.translate(vec2(0.0, self.top)),
+            _ => Rect::from_min_size(egui::pos2(0.0, self.top), vec2(width, self.height)),
+        }
+    }
 }
 
 impl Geo {
@@ -558,6 +580,7 @@ impl Geo {
             hit: Rect::from_min_max(egui::pos2(left, top), egui::pos2(right, bottom)),
             hits: Vec::new(),
             view: None,
+            beside: Beside::default(),
         }))
     }
 
@@ -610,6 +633,8 @@ struct Tile {
     embed: usize,
     rect: Rect,
     label: Option<Arc<Galley>>,
+    /// The side it is at, with the text after it beside it.
+    side: Option<Side>,
 }
 
 fn text_kind(s: LineStyle) -> Block {
@@ -877,12 +902,29 @@ impl Formatted {
         hits: &[(Range<usize>, bool)],
         marks: LinkMarks,
     ) -> Arc<Galley> {
+        self.field_galley_beside(ui, style, key, look, wrap, hits, marks, &Beside::default())
+    }
+
+    /// [`Self::field_galley`] with its rows around the pictures `beside` it.
+    #[allow(clippy::too_many_arguments)]
+    fn field_galley_beside(
+        &mut self,
+        ui: &egui::Ui,
+        style: &Style,
+        key: FieldKey,
+        look: Look,
+        wrap: f32,
+        hits: &[(Range<usize>, bool)],
+        marks: LinkMarks,
+        beside: &Beside,
+    ) -> Arc<Galley> {
         let source = self.doc.field_range(key).map_or("", |r| &self.doc.src[r]);
         // Only a field that can hold a note link depends on where links lead.
         let gen = if !look.mono && source.contains('[') { marks.gen } else { None };
         let id = layout_id(source, look, wrap, hits, gen);
+        let id = if beside.is_none() { id } else { hash_of((id, beside.key())) };
         let doc = &self.doc;
-        self.layouts.get_aligned(ui, id, look.align, || {
+        self.layouts.get_placed(ui, id, look.align, beside, || {
             if look.mono {
                 return code_job(source, look, style, wrap, hits);
             }
@@ -920,7 +962,15 @@ impl Formatted {
         let mut geo = Vec::with_capacity(self.doc.blocks.len());
         let mut y = 0.0;
         let mut codes = 0;
+        let mut floats = Floats::new(width, size);
         for i in 0..self.doc.blocks.len() {
+            let (at_sides, others) = self.side_pictures(ui, i, y, &embeds, pics, &mut floats);
+            y = match &self.doc.blocks[i].kind {
+                Kind::Text(_) => floats.line(y),
+                // It takes no room itself.
+                Kind::Image if !others && !at_sides.is_empty() => y,
+                _ => floats.below(y),
+            };
             let mut g = match self.doc.blocks[i].kind.clone() {
                 Kind::Text(parts) => {
                     let s = parts.style;
@@ -953,13 +1003,18 @@ impl Formatted {
                     let below = if s.heading > 0 { size * 0.2 } else { 0.0 };
                     let pad = (size * 0.12).round();
                     let look = Look { kind: text_kind(s), strong: false, mono: false, language: None, align: Align::Min };
-                    let galley = self.field_galley(ui, style, key, look, wrap, &[], marks);
+                    let beside = floats.beside(y + above + pad);
+                    // A quote's bar is as long as the quote, so all of it
+                    // stays beside the picture.
+                    let beside = if s.list == Some(List::Quote) { beside.throughout() } else { beside };
+                    let galley = self.field_galley_beside(ui, style, key, look, wrap, &[], marks, &beside);
+                    let indent = indent + beside.first_left();
                     let height = above + pad + galley.size().y + pad + below;
                     let hit = Rect::from_min_size(Pos2::ZERO, vec2(width, height));
                     Geo {
                         top: y,
                         height,
-                        fields: vec![FieldGeo { key, text: vec2(x, above + pad), wrap, galley, look, hit, hits: Vec::new(), view: None }],
+                        fields: vec![FieldGeo { key, text: vec2(x, above + pad), wrap, galley, look, hit, hits: Vec::new(), view: None, beside }],
                         deco: Deco::Line { marker, indent, marker_w, quote: s.list == Some(List::Quote) },
                         tiles: Vec::new(),
                     }
@@ -1008,6 +1063,7 @@ impl Formatted {
                                 hit: Rect::NOTHING,
                                 hits: Vec::new(),
                                 view: None,
+                                beside: Beside::default(),
                             });
                         }
                         for f in &mut fields[start..] {
@@ -1055,6 +1111,7 @@ impl Formatted {
                             hit: frame.all,
                             hits: Vec::new(),
                             view: Some(frame.view),
+                            beside: Beside::default(),
                         }],
                         deco: Deco::Code(CodeDeco { frame, info, nth, room }),
                         tiles: Vec::new(),
@@ -1070,28 +1127,51 @@ impl Formatted {
                 if self.view.is_none_or(|view| view.y_range().intersects(f.hit.translate(vec2(0.0, y)).y_range())) {
                     f.hits = self.field_hits(f.key, hits);
                     if !f.hits.is_empty() {
-                        f.galley = self.field_galley(ui, style, f.key, f.look, f.wrap, &f.hits, marks);
+                        f.galley = self.field_galley_beside(ui, style, f.key, f.look, f.wrap, &f.hits, marks, &f.beside);
                     }
                 }
             }
-            self.place_pictures(ui, style, i, &mut g, width, &embeds, pics);
+            if others || at_sides.is_empty() {
+                let below = floats.below(y) - y;
+                self.place_pictures(ui, style, i, &mut g, width, below, &embeds, pics);
+            }
+            g.tiles.extend(at_sides.into_iter().map(|t| Tile { rect: t.rect.translate(vec2(0.0, -y)), ..t }));
             y += g.height;
             geo.push(g);
         }
         self.embeds = embeds;
-        self.total = y;
+        self.total = floats.below(y);
         self.geo = geo;
         self.laid = self.version;
         self.code_x.truncate(codes);
     }
 
-    /// Put the pictures of block `i` under its text: shown as pictures, or
+    /// Put the pictures of block `i` that have a side there, from `y` on:
+    /// their tiles (relative to the column's top-left), and whether the
+    /// block has other pictures.
+    fn side_pictures(&self, ui: &egui::Ui, i: usize, y: f32, embeds: &[Embed], pics: &mut Pictures, floats: &mut Floats) -> (Vec<Tile>, bool) {
+        let range = &self.doc.blocks[i].range;
+        let lo = embeds.partition_point(|e| e.markup.start < range.start);
+        let mut tiles = Vec::new();
+        let mut others = false;
+        for (k, e) in embeds.iter().enumerate().skip(lo).take_while(|(_, e)| e.markup.start < range.end) {
+            let side = pics.look.side(e);
+            match side.and_then(|side| Some((side, view::size_of(pics, ui.ctx(), e, floats.column())?))) {
+                Some((side, size)) => tiles.push(Tile { embed: k, rect: floats.put(side, y, size), label: None, side: Some(side) }),
+                None => others = true,
+            }
+        }
+        (tiles, others)
+    }
+
+    /// Put the other pictures of block `i` under its text: shown as pictures, or
     /// as labels in a line of nothing but images when they aren't (a web
     /// address, or Settings shows images as links). A block's height grows
     /// by the room they take, so the page never jumps.
+    /// They go no higher than `below`, where the pictures at the sides end.
     // The block's geometry and what the pictures are drawn with are separate.
     #[allow(clippy::too_many_arguments)]
-    fn place_pictures(&mut self, ui: &egui::Ui, style: &Style, i: usize, g: &mut Geo, width: f32, embeds: &[Embed], pics: &mut Pictures) {
+    fn place_pictures(&mut self, ui: &egui::Ui, style: &Style, i: usize, g: &mut Geo, width: f32, below: f32, embeds: &[Embed], pics: &mut Pictures) {
         let range = self.doc.blocks[i].range.clone();
         let lo = embeds.partition_point(|e| e.markup.start < range.start);
         let hi = lo + embeds[lo..].partition_point(|e| e.markup.start < range.end);
@@ -1105,16 +1185,20 @@ impl Formatted {
             Deco::Line { .. } => g.fields.first().map_or(0.0, |f| f.text.x),
             _ => 0.0,
         };
+        let at_side = |e: &Embed, look: &view::Look| look.side(e).is_some() && e.file.is_some();
         let column = (width - x).max(MIN_WRAP);
         let inline = pics.look.display == ImageDisplay::Inline;
         let mut placed: Vec<(usize, Vec2, Option<Arc<Galley>>)> = Vec::new();
         for (k, e) in embeds[lo..hi].iter().enumerate() {
+            if at_side(e, &pics.look) {
+                continue;
+            }
             let picture = if inline { view::size_of(pics, ui.ctx(), e, column) } else { None };
             match picture {
                 Some(room) => placed.push((lo + k, room, None)),
                 // Elsewhere the image's text is in the line already.
                 None if only_pictures => {
-                    let alt = self.doc.src.get(e.alt.clone()).map_or("", |a| split_alt(a).0.trim());
+                    let alt = self.doc.src.get(e.alt.clone()).map_or("", |a| links::read_alt(a, e.cell).0.trim());
                     let name = match (&e.file, alt.is_empty()) {
                         (_, false) => alt.to_owned(),
                         (Some(file), true) => file.file_name().map_or_else(|| file.display().to_string(), |n| n.to_string_lossy().into_owned()),
@@ -1133,11 +1217,11 @@ impl Formatted {
         }
         let sizes: Vec<Vec2> = placed.iter().map(|p| p.1).collect();
         let (offsets, height) = view::flow(&sizes, column);
-        let top = if only_pictures { size * 0.3 } else { g.height + size * 0.3 };
+        let top = if only_pictures { size * 0.3 } else { g.height + size * 0.3 }.max(below);
         g.tiles = placed
             .into_iter()
             .zip(offsets)
-            .map(|((embed, room, label), off)| Tile { embed, rect: Rect::from_min_size(egui::pos2(x + off.x, top + off.y), room), label })
+            .map(|((embed, room, label), off)| Tile { embed, rect: Rect::from_min_size(egui::pos2(x + off.x, top + off.y), room), label, side: None })
             .collect();
         g.height = top + height + if only_pictures { size * 0.3 } else { size * 0.4 };
     }
@@ -1323,7 +1407,10 @@ impl Formatted {
                 let (k, galley, pos) = self.galley.as_ref()?;
                 (*k == key).then(|| galley.pos_from_cursor(CCursor::new(self.sel.range.end)).translate(pos.to_vec2()))
             }
-            Focus::Block(b) => self.geo.get(b).map(|g| Rect::from_min_size(origin + vec2(0.0, g.top), vec2(width.min(2.0), g.height))),
+            Focus::Block(b) => self.geo.get(b).map(|g| {
+                let all = g.whole(width).translate(origin.to_vec2());
+                Rect::from_min_size(all.min, vec2(width.min(2.0), all.height()))
+            }),
             Focus::Span(s) => self.spot_rect(s.head, width.min(2.0)).map(|r| r.translate(origin.to_vec2())),
         }
     }
@@ -3043,6 +3130,9 @@ enum Do {
     EndOfNote,
     /// A picture's menu changes the note (a new size, taken out).
     Change(view::Change),
+    /// The image with this index is dragged above the line that starts at
+    /// this byte, to this side.
+    Move(usize, usize, Option<Side>),
     /// A picture was clicked: the caret goes after it (source characters).
     Caret(usize),
     /// Put a suggestion in place of a misspelled word.
@@ -3155,6 +3245,7 @@ impl Formatted {
             selected.selection.bg_fill = visuals.selection.bg_fill.gamma_multiply(0.6);
         }
         let mut before = None;
+        let mut beside: Vec<(usize, &Tile)> = Vec::new();
         let spelling = spell::active();
         let spell_color = spell::color(ui);
 
@@ -3167,13 +3258,14 @@ impl Formatted {
         };
 
         for (i, g) in geo.iter().enumerate() {
-            let rect = Rect::from_min_size(origin + vec2(0.0, g.top), vec2(width, g.height));
+            let rect = g.whole(width).translate(origin.to_vec2());
             let holds = match focus {
                 Focus::Field(k) => k.block == i,
                 Focus::Block(b) => b == i,
                 Focus::Span(_) => false,
             };
-            if !clip.intersects(rect) && !holds {
+            let carried = |t: &Tile| self.embeds.get(t.embed).is_some_and(|e| pics.cache.held.is_some_and(|h| h.at == e.markup.start));
+            if !clip.intersects(g.drawn(width).translate(origin.to_vec2())) && !holds && !g.tiles.iter().any(carried) {
                 continue;
             }
             let span = span.filter(|s| s.blocks().contains(&i));
@@ -3284,6 +3376,7 @@ impl Formatted {
                 match &g.deco {
                     // On paper the rules mark the rows of a table.
                     Deco::Table { rows, .. } => rows.iter().skip(1).for_each(|y| lines.add(origin.y + g.top + y)),
+                    Deco::Pictures if g.height == 0.0 => {}
                     Deco::Rule | Deco::Pictures => lines.add(rect.bottom()),
                     // A code block covers the rules behind it.
                     Deco::Line { .. } | Deco::Code(_) => {}
@@ -3348,7 +3441,8 @@ impl Formatted {
                         let attrs: Cow<'_, [Attr]> =
                             if same { Cow::Borrowed(&content.attr) } else { Cow::Owned(provisional(content, text, pending)) };
                         let hits = if same { field_hits.as_slice() } else { &[] };
-                        let galley = ui.fonts_mut(|fonts| fonts.layout_job(field_job(text, &attrs, look, style, wrap, hits, broken)));
+                        let job = field_job(text, &attrs, look, style, wrap, hits, broken);
+                        let galley = f.beside.layout(job, |job| ui.fonts_mut(|fonts| fonts.layout_job(job)));
                         // The caret after what is being typed at it.
                         let caret = (caret_at + text.chars().count()).saturating_sub(content.attr.len());
                         aligned_at(galley, look.align, wrap, caret, hang)
@@ -3663,6 +3757,10 @@ impl Formatted {
                 }
             }
             for t in &g.tiles {
+                if t.side.is_some() {
+                    beside.push((i, t));
+                    continue;
+                }
                 let Some(e) = self.embeds.get(t.embed) else { continue };
                 let tile = t.rect.translate(origin.to_vec2() + vec2(0.0, g.top));
                 match &t.label {
@@ -3693,6 +3791,30 @@ impl Formatted {
                     }
                 }
             }
+        }
+        // Pictures at the sides go over the lines beside them, whose place
+        // on the page is as wide as the page.
+        for (i, t) in beside {
+            let Some(e) = self.embeds.get(t.embed) else { continue };
+            let holds = matches!(focus, Focus::Field(k) if k.block == i) || focus == Focus::Block(i);
+            pics.caret_line = (holds && editing).then_some(e.line);
+            let tile = t.rect.translate(origin.to_vec2() + vec2(0.0, geo[i].top));
+            view::draw(ui, tile, e, &cx.note.text, pics);
+            if span.is_some_and(|s| s.blocks().contains(&i)) && geo[i].height == 0.0 {
+                selection::paint_whole(&painter, tile, &selected);
+            }
+        }
+        if let Focus::Block(i) = focus {
+            // Its bar, for a line of one picture.
+            if let Some([t]) = geo.get(i).map(|g| g.tiles.as_slice()).filter(|_| editing) {
+                if let (Some(e), None) = (self.embeds.get(t.embed), &t.label) {
+                    let tile = t.rect.translate(origin.to_vec2() + vec2(0.0, geo[i].top));
+                    view::bar(ui, cx.base.with("picture_bar"), tile, e, &cx.note.text, pics);
+                }
+            }
+        }
+        if let Some(InHand { at, by: Grip::Whole { dropped } }) = pics.cache.held {
+            actions.extend(self.drag_picture(ui, &geo, origin, width, at, dropped, pics));
         }
         // What the pictures' clicks and menus asked for.
         for request in pics.out.drain(..) {
@@ -3751,6 +3873,50 @@ impl Formatted {
         }
     }
 
+    /// Show where the picture held with the mouse (by where its markup
+    /// starts) goes if it is let go, and move it there once it is. The page
+    /// scrolls when it is held at its edge.
+    #[allow(clippy::too_many_arguments)]
+    fn drag_picture(&self, ui: &egui::Ui, geo: &[Geo], origin: Pos2, width: f32, at: usize, dropped: bool, pics: &mut Pictures) -> Option<Do> {
+        let i = self.embeds.iter().position(|e| e.markup.start == at)?;
+        let e = &self.embeds[i];
+        let p = ui.input(|i| i.pointer.interact_pos())?;
+        let view = ui.clip_rect();
+        if dropped {
+            pics.cache.hold(None);
+            ui.ctx().request_repaint();
+        }
+        if !view.expand(selection::EDGE).contains(p) {
+            return None;
+        }
+        // The gap between two blocks nearest to the pointer.
+        let y = p.y.clamp(view.top(), view.bottom()) - origin.y;
+        let b = geo.partition_point(|g| g.top + g.height <= y).min(geo.len().checked_sub(1)?);
+        let below = y > geo[b].top + geo[b].height / 2.0;
+        let next = b + usize::from(below);
+        let to = self.doc.blocks.get(next).map_or(self.doc.src.len(), |b| b.range.start);
+        // One at a side goes to the side it is held at.
+        let side = pics.look.side(e).map(|_| if p.x < origin.x + width / 2.0 { Side::Left } else { Side::Right });
+        if dropped {
+            // One that text can't go beside now keeps its side.
+            return Some(Do::Move(i, to, side.or(e.shown.side)));
+        }
+        let line = match geo.get(next) {
+            Some(g) if next > 0 => (geo[next - 1].top + geo[next - 1].height + g.top) / 2.0,
+            Some(g) => g.top,
+            None => geo[b].top + geo[b].height,
+        };
+        let x = match side {
+            None => Rangef::new(0.0, width),
+            Some(Side::Left) => Rangef::new(0.0, width * 0.4),
+            Some(Side::Right) => Rangef::new(width * 0.6, width),
+        };
+        let line = Rect::from_x_y_ranges(x, line - 1.5..=line + 1.5).translate(origin.to_vec2());
+        ui.painter().rect_filled(line, 1.5, pics.accent);
+        self.scroll_at_edge(ui, p);
+        None
+    }
+
     fn keep_focus(&mut self, ui: &egui::Ui, id: Id) {
         if std::mem::take(&mut self.want_focus) {
             ui.memory_mut(|m| m.request_focus(id));
@@ -3793,6 +3959,22 @@ impl Formatted {
                     text.replace_range(change.range.clone(), &change.text);
                     self.want_focus = true;
                     self.apply(cx, text, Caret::Source(change.range.start), EditKind::Other);
+                }
+            }
+            Do::Move(i, to, side) => {
+                let moved = self.embeds.get(i).filter(|_| !cx.composing).and_then(|e| view::moved(e, &cx.note.text, to, side));
+                if let Some((edits, at)) = moved {
+                    self.want_focus = true;
+                    let old = cx.note.text.clone();
+                    let text = links::apply(&old, &edits);
+                    // What waits at a place in the note follows the lines
+                    // between, which only changed places with the picture.
+                    let follows = std::mem::take(&mut self.follows);
+                    self.apply(cx, text, Caret::Source(at), EditKind::Other);
+                    self.follows = follows;
+                    if follows {
+                        self.changes.push((old, edits));
+                    }
                 }
             }
             Do::Caret(at) => {
@@ -4267,6 +4449,7 @@ pub(super) fn show(
         caret_line: None,
         draw: settings.drawing.on && links.is_some(),
         out: Vec::new(),
+        hands: if settings.image_mouse { Hands::Move } else { Hands::None },
     };
     let mut caret = None;
     scroll.show(ui, |ui| {
@@ -6876,5 +7059,148 @@ mod tests {
         }
         assert!(h.opened.is_empty(), "{:?}", h.opened);
         assert_eq!(h.images, [Request::Open(h.root.join("Biology/cell.png"))]);
+    }
+
+    /// A note with a 120×80 picture in it, its text, and frames until it
+    /// is drawn.
+    fn with_picture(tag: &str, note: &str) -> (H, PathBuf) {
+        let root = folder_with_picture(tag);
+        let mut h = H::new("Notes");
+        h.root.clone_from(&root);
+        h.note.text = note.into();
+        h.frame(Vec::new());
+        h.until("the picture", |h| !pictures(&h.shapes).is_empty());
+        h.frame(Vec::new());
+        (h, root)
+    }
+
+    /// Press at `from`, move to `to` in steps, and let go unless `keep`.
+    fn drag(h: &mut H, from: Pos2, to: Pos2, keep: bool) {
+        let button = |pos, pressed| Event::PointerButton { pos, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE };
+        h.frame(vec![Event::PointerMoved(from)]);
+        h.frame(vec![button(from, true)]);
+        for i in 1..=4 {
+            h.frame(vec![Event::PointerMoved(from.lerp(to, i as f32 / 4.0))]);
+        }
+        h.frame(Vec::new());
+        if !keep {
+            h.frame(vec![button(to, false)]);
+            h.frame(Vec::new());
+            h.frame(Vec::new());
+        }
+    }
+
+    const WORDS: &str = "Cells are the smallest unit of life, and every living thing is made of one or more of them, as the first microscopes showed. ";
+
+    #[test]
+    fn text_goes_beside_a_picture_at_a_side_and_on_below_it() {
+        let text = WORDS.repeat(6);
+        let (mut h, root) = with_picture("picture-beside", &format!("![cell|left](cell.png)\n{text}\n> A quote\n- item\n\n```\ncode\n```"));
+        let shown = pictures(&h.shapes)[0];
+        let (line, picture) = (&h.f().geo[1], &h.f().geo[0]);
+        assert!(picture.height == 0.0 && line.top == picture.top, "the picture's own line takes no room");
+        let rows = &line.fields[0].galley.rows;
+        let starts: Vec<f32> = rows.iter().map(|r| r.pos.x).collect();
+        assert!(starts[0] > 120.0 && *starts.last().unwrap() == 0.0, "{starts:?}");
+        for row in rows {
+            let at = h.f().origin.y + line.top + line.fields[0].text.y + row.pos.y;
+            assert!(row.pos.x > 120.0 || at >= shown.bottom(), "never under the picture");
+        }
+        // A click in a row beside it, and one below, put the caret there.
+        for row in [1, rows.len() - 1] {
+            let line = &h.f().geo[1].fields[0];
+            let r = &line.galley.rows[row];
+            let at = r.pos.to_vec2() + vec2(r.glyphs[4].pos.x + 1.0, r.size.y / 2.0);
+            let want = line.galley.cursor_from_pos(at).index.0;
+            let pos = h.field_pos(FieldKey::body(1), at);
+            h.click_at(pos);
+            assert_eq!(h.sel(), Sel::caret(FieldKey::body(1), want));
+        }
+        h.typed("X");
+        assert!(h.note.text.contains('X') && pictures(&h.shapes)[0] == shown, "typing moves no picture");
+        // The caret's own layout goes around it too.
+        let (_, galley, _) = h.f().galley.clone().expect("live");
+        assert!(galley.rows[0].pos.x > 120.0);
+        // Code never goes beside a picture; with the setting off, nothing does.
+        h.note.text = "![cell|right](cell.png)\nShort\n- item\n```\ncode\n```".into();
+        h.frame(Vec::new());
+        h.frame(Vec::new());
+        let shown = pictures(&h.shapes)[0];
+        let bottom = shown.bottom() - h.f().origin.y;
+        assert!(shown.right() > h.f().origin.x + 400.0);
+        assert!(h.f().geo[2].top < bottom && h.f().geo[3].top >= bottom);
+        h.settings.image_beside = false;
+        h.frame(Vec::new());
+        h.frame(Vec::new());
+        assert!(h.f().geo[1].top >= pictures(&h.shapes)[0].bottom() - h.f().origin.y);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_pictures_corner_resizes_it_in_one_step() {
+        let (mut h, root) = with_picture("picture-resize", "Text\n![cell](cell.png)\nMore");
+        let shown = pictures(&h.shapes)[0];
+        let corner = shown.right_bottom();
+        drag(&mut h, corner, corner + vec2(120.0, 80.0), true);
+        let wide = pictures(&h.shapes)[0];
+        assert!((wide.width() - 240.0).abs() <= 2.0 && (wide.height() - 160.0).abs() <= 2.0, "{wide:?}");
+        assert_eq!(h.note.text, "Text\n![cell](cell.png)\nMore", "nothing is written while it is held");
+        h.frame(vec![Event::PointerButton { pos: corner + vec2(120.0, 80.0), button: PointerButton::Primary, pressed: false, modifiers: Modifiers::NONE }]);
+        h.frame(Vec::new());
+        assert_eq!(h.note.text, "Text\n![cell|240](cell.png)\nMore");
+        h.key(Modifiers::COMMAND, Key::Z);
+        assert_eq!(h.note.text, "Text\n![cell](cell.png)\nMore");
+        // From outside the picture, over text: none of that is selected.
+        h.note.text = "![cell|right](cell.png)\nA line\nMore\nText\nto\nthe end".into();
+        h.frame(Vec::new());
+        h.frame(Vec::new());
+        let corner = pictures(&h.shapes)[0].left_bottom() + vec2(-5.0, 5.0);
+        drag(&mut h, corner, corner + vec2(-60.0, 40.0), false);
+        assert!(h.note.text.starts_with("![cell|right|1") && h.sel().range.is_empty(), "{} {:?}", h.note.text, h.sel());
+        h.note.text = "Text\n![cell](cell.png)\nMore".into();
+        h.frame(Vec::new());
+        h.frame(Vec::new());
+        // Escape gives up.
+        let corner = pictures(&h.shapes)[0].right_bottom();
+        drag(&mut h, corner, corner + vec2(60.0, 40.0), true);
+        h.key(Modifiers::NONE, Key::Escape);
+        h.frame(vec![Event::PointerButton { pos: corner, button: PointerButton::Primary, pressed: false, modifiers: Modifiers::NONE }]);
+        h.frame(Vec::new());
+        assert_eq!(h.note.text, "Text\n![cell](cell.png)\nMore");
+        assert_eq!(pictures(&h.shapes)[0].size(), vec2(120.0, 80.0));
+        // And the setting turns it off.
+        h.settings.image_mouse = false;
+        drag(&mut h, corner, corner + vec2(60.0, 40.0), false);
+        assert_eq!(h.note.text, "Text\n![cell](cell.png)\nMore");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_picture_is_dragged_to_another_line_or_side() {
+        let note = "First\n![cell|left|100](cell.png)\nSecond\nThird\nFourth\nFifth\nSixth\nLast";
+        let (mut h, root) = with_picture("picture-move", note);
+        let at = pictures(&h.shapes)[0].center();
+        let below = |h: &H, block: usize| h.f().origin + vec2(20.0, h.f().geo[block].top + h.f().geo[block].height - 2.0);
+        let to = below(&h, 6);
+        drag(&mut h, at, to, true);
+        assert_eq!(h.note.text, note);
+        h.frame(vec![Event::PointerButton { pos: to, button: PointerButton::Primary, pressed: false, modifiers: Modifiers::NONE }]);
+        h.frame(Vec::new());
+        assert_eq!(h.note.text, "First\nSecond\nThird\nFourth\nFifth\nSixth\n![cell|left|100](cell.png)\nLast");
+        assert_eq!(h.sel(), Sel::block(6), "the picture stays selected");
+        h.key(Modifiers::COMMAND, Key::Z);
+        assert_eq!(h.note.text, note);
+        h.frame(Vec::new());
+        // Across the page, beside the line it is at.
+        let at = pictures(&h.shapes)[0].center();
+        let to = egui::pos2(h.f().origin.x + 500.0, h.f().origin.y + h.f().geo[1].top + 1.0);
+        drag(&mut h, at, to, false);
+        assert_eq!(h.note.text, note.replace("left", "right"));
+        // A click still only selects it.
+        let at = pictures(&h.shapes)[0].center();
+        h.click_at(at);
+        assert_eq!(h.sel(), Sel::block(1));
+        assert_eq!(h.note.text, note.replace("left", "right"));
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

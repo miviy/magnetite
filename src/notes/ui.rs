@@ -38,7 +38,7 @@ use eframe::egui::{
 use crate::customize::{LayoutItem, NoteNav};
 use crate::icons::{self, Icon};
 use crate::model::{contains_ci, At};
-use crate::model::ImageStorage;
+use crate::model::{ImagePlace, ImageStorage};
 use crate::notes::editor;
 use crate::notes::images::{
     attach, clean_folder,
@@ -957,7 +957,15 @@ fn put_import(st: &mut AppState, done: Done) -> Option<attach::Added> {
         st.editor.refresh_image(&file);
     }
     match done.purpose {
-        Purpose::Insert(mark) => st.editor.insert_image(added.markup.clone(), mark),
+        Purpose::Insert(mark) => {
+            let side = match st.settings.image_place {
+                ImagePlace::Left => Some(links::Side::Left),
+                ImagePlace::Right => Some(links::Side::Right),
+                ImagePlace::OwnLine => None,
+            };
+            let markup = links::at_side(added.markup.clone(), side.filter(|_| st.settings.image_beside));
+            st.editor.insert_image(markup, mark);
+        }
         Purpose::Relink(relink) => st.editor.relink_image(relink, added.dest.clone()),
     }
     Some(added)

@@ -34,7 +34,7 @@ use super::{
         cache::ImageCache,
         links,
         marks::{Gravity, Marks},
-        view::{self, Embed, Look, Pictures, Placed, Relink, Request},
+        view::{self, Embed, Hands, Look, Pictures, Placed, Relink, Request},
     },
     format::Format,
     latex, lines,
@@ -1387,6 +1387,10 @@ pub fn show(
         ed.reset_widget = false;
     }
     ed.images.begin_frame();
+    if ed.images.held.is_some() && ui.input(|i| !i.pointer.any_down() && !i.pointer.any_released()) {
+        // Let go of where nothing saw it, such as in another note.
+        ed.images.hold(None);
+    }
     // Last frame's typing: the caret it left says where it went.
     ed.marks.follow_near(&note.text, commands::byte_at(&note.text, ed.selection.end));
     let area = ui.available_rect_before_wrap();
@@ -1792,7 +1796,7 @@ pub fn show(
                 if reading {
                     ed.focused = false;
                     ed.links.close();
-                    let mut pics = Pictures { cache: &mut ed.images, root, note: &note.rel, look, accent, warn, caret_line: None, draw, out: Vec::new() };
+                    let mut pics = Pictures { cache: &mut ed.images, root, note: &note.rel, look, accent, warn, caret_line: None, draw, out: Vec::new(), hands: Hands::None };
                     let r = markdown::render(ui, &note.text, style, scroll_to.or(rescroll), ruled, &broken, Some(&mut pics));
                     requests.append(&mut pics.out);
                     ed.zoomed.blocks_drawn(ui, held, r.tops);
@@ -1821,7 +1825,7 @@ pub fn show(
                     None => Query::default(),
                 };
                 let editing = ed.focused;
-                let mut pics = Pictures { cache: &mut ed.images, root, note: &note.rel, look, accent, warn, caret_line: caret, draw, out: Vec::new() };
+                let mut pics = Pictures { cache: &mut ed.images, root, note: &note.rel, look, accent, warn, caret_line: caret, draw, out: Vec::new(), hands: if look.mouse { Hands::Resize } else { Hands::None } };
                 let mut layouter = |ui: &egui::Ui, b: &dyn egui::TextBuffer, w: f32| {
                     layout(
                         &mut ed.layout,
@@ -4080,6 +4084,45 @@ mod tests {
         assert!(*rules.last().expect("rules") > 600.0 - 2.0 * pitch);
         assert_eq!(h.note.text, text);
         assert!(h.note.last_edit.is_none());
+    }
+
+    #[test]
+    fn text_goes_beside_a_picture_in_the_reading_view() {
+        let words = "Cells are the smallest unit of life. ".repeat(20);
+        let mut h = Harness::new(&format!("![Missing|left](gone.png)\n{words}\n- An item\n> A quote\n\n```\nlet g = 1;\n```\nEnd.\n"));
+        h.editor.reading = true;
+        for _ in 0..3 {
+            h.frame(vec![], Modifiers::NONE);
+        }
+        let left = h.text("End.").0.x;
+        let (pos, galley) = h.text("Cells are");
+        assert!((pos.x - left).abs() < 0.1, "the rows below it start at the edge");
+        assert!(galley.rows[0].pos.x > 100.0 && galley.rows.last().unwrap().pos.x == 0.0);
+        assert!(galley.rows.iter().all(|r| r.pos.x + r.size.x <= 800.0));
+        // With the setting off it is on a line of its own.
+        h.settings.image_beside = false;
+        for _ in 0..3 {
+            h.frame(vec![], Modifiers::NONE);
+        }
+        assert!(h.text("Cells are").1.rows.iter().all(|r| r.pos.x == 0.0));
+        // An item's mark goes beside its own picture.
+        let mut h = Harness::new("1. ![Missing|left](gone.png) Words\n");
+        h.editor.reading = true;
+        for _ in 0..3 {
+            h.frame(vec![], Modifiers::NONE);
+        }
+        let (words, mark) = (h.text(" Words").1.rows[0].pos.x, h.text("1.").0.x);
+        assert!(words > 100.0 && mark > 100.0, "{words} {mark}");
+        // Only a picture and code: the code goes below the picture.
+        let mut h = Harness::new("Start\n![Missing|right](gone.png)\n```\nlet g = 1;\n```\n![Missing|left](gone.png)\n- An item\nEnd.\n");
+        h.editor.reading = true;
+        for _ in 0..3 {
+            h.frame(vec![], Modifiers::NONE);
+        }
+        let start = h.text("Start").0;
+        assert!(h.text("let g").0.y - start.y > 60.0);
+        assert!(h.text("An item").1.rows[0].pos.x > 100.0 && h.text("End.").1.rows[0].pos.x > 100.0);
+        assert!(h.text("End.").0.y - h.text("An item").0.y < 40.0);
     }
 
     #[test]

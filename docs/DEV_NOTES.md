@@ -1351,7 +1351,8 @@ when the language changes (`syntax::renamed`). Nothing about a block is saved an
 
 `notes/images/` is split by job: `links` (pure Markdown parsing, formatting and rewriting),
 `attach` (the store's file operations), `import` (copies off the UI thread), `cache` (probing,
-decoding, textures) and `view` (layout and drawing in the editor and reading view).
+decoding, textures), `view` (layout and drawing in the editor and reading view) and `wrap` (text
+beside pictures).
 
 * Links are plain Markdown relative to the note (`<…>` when the path has spaces), so notes open
   in other apps. `NoteStore::rename`, `move_to`, `trash` and `restore` call `follow_images` /
@@ -1444,6 +1445,28 @@ decoding, textures) and `view` (layout and drawing in the editor and reading vie
   cached by base galley, cache generation and look; never rebuild it every frame. The generation
   changes whenever the room a picture needs may have: a size becomes known or changes, a card
   takes its place (a failed decode), or search results change a card's height.
+* A picture's side and width are the last parts of its alt text, `![alt|left|300](…)`
+  (`links::read_alt`, which takes them in either order; `write_alt` writes side, then width). No
+  side means a line of its own. The width stays last because older versions and other apps read it
+  there. In a table row the pipes are written `\|` (`Embed::cell`). A width in the note wins over
+  Widest and Tallest in Settings, never over the column. Without one, a picture at a side takes at
+  most `BESIDE_PCT` of the column.
+* `wrap::Floats` is walked down the page as the lines are placed, in the formatted editor and the
+  reading view: `put` a picture, ask what is `beside` a line, or go `below` them all (tables, code,
+  rules and pictures of their own line do). `Beside::layout` makes one galley of a line whose rows
+  have different widths, by laying the rest of the line out again at each width; row positions are
+  the galley's own, so carets, selection and clicks need nothing special. With nothing beside a
+  line it is the plain layout, and the layout cache's key holds what is beside. A line of nothing
+  but such pictures has no height (`Geo::whole` is what it covers), and these pictures are drawn
+  after all lines, because the lines' click areas reach under them.
+* Resizing and moving with the mouse: `ImageCache::held` is what is held, by where its markup starts.
+  Nothing is written until it is let go; the page is laid out with the held width meanwhile.
+  `Pictures::hands` says what a view allows: source editing only resizes, the reading view neither.
+  `view::moved` is one undo step, takes the lines between along with their marks, and adds a blank
+  line where other apps would read the picture as part of a table or quote, or a line of dashes
+  below it as a heading's. The handles sense clicks as well as drags: with drags alone, egui gives
+  the press to the text under them too.
+* Print puts text beside pictures with CSS floats in the browser only; an AppKit text view has none.
 * Security: `Request::Open` reaches the system opener only for an existing file that
   `attach::looks_like_image`; the search for a missing file is bounded and skips hidden folders and
   links. Web and `data:` images are shown as links, never fetched.
