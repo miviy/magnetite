@@ -133,6 +133,7 @@ fn keys(keymap: &Keymap, tool: Tool) -> String {
         Tool::Indent => "Tab".to_owned(),
         Tool::Outdent => "Shift+Tab".to_owned(),
         Tool::Style | Tool::Case | Tool::Painter => String::new(),
+        Tool::Drawing => keymap.hint(Shortcut::InsertDrawing),
         _ => keymap.hint(Shortcut::Format(tool)),
     }
 }
@@ -150,6 +151,7 @@ fn icon(tool: Tool) -> Option<Icon> {
         Tool::Table => Icon::Table,
         Tool::CodeBlock => Icon::CodeBlock,
         Tool::Divider => Icon::Divider,
+        Tool::Drawing => Icon::Drawing,
         Tool::Date => Icon::Calendar,
         Tool::Time => Icon::Clock,
         Tool::Sort => Icon::Sort,

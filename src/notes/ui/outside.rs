@@ -947,6 +947,8 @@ fn image_request(st: &mut AppState, request: Request) {
         Request::Locate(_) | Request::Use(..) | Request::CopyIn(..) => {
             st.toast_err("Pictures can be changed only in notes in your Notes database. Copy this document into your notes first.");
         }
+        // Only notes offer it.
+        Request::EditDrawing(..) => {}
         Request::Change(_) | Request::Caret(_) => {}
     }
 }

@@ -4211,6 +4211,7 @@ pub(super) fn show(
         accent: ui.visuals().hyperlink_color,
         warn: crate::theme::palette(ui, settings).warn,
         caret_line: None,
+        draw: settings.drawing.on && links.is_some(),
         out: Vec::new(),
     };
     let mut caret = None;

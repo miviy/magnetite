@@ -260,6 +260,16 @@ pub(super) const INDEX: &[Entry] = &[
     e(T::Notes, "Images", "Show images", "pictures inline hover links"),
     e(T::Notes, "Images", "Widest image", "pictures size"),
     e(T::Notes, "Images", "Tallest image", "pictures size"),
+    e(T::Notes, "Drawing", "Drawing tools", "draw sketch pen canvas ink handwriting"),
+    e(T::Notes, "Drawing", "New drawing size", "canvas"),
+    e(T::Notes, "Drawing", "Paper colour", "canvas background color"),
+    e(T::Notes, "Drawing", "Paper pattern", "canvas background dots grid lines ruled"),
+    e(T::Notes, "Drawing", "Smooth strokes", "pen smoothing stabilizer ink"),
+    e(T::Notes, "Drawing", "Vary pen thickness", "pressure stylus speed ink"),
+    e(T::Notes, "Drawing", "Snap shapes to the grid", "align canvas"),
+    e(T::Notes, "Drawing", "Trim empty paper", "crop canvas"),
+    e(T::Notes, "Drawing", "Drawing sharpness", "resolution pixels quality"),
+    e(T::Notes, "Drawing", "Drawing colours", "palette swatches color"),
     e(T::Notes, "Printing", "Paper margins", "print page pdf edges left right top bottom inch narrow wide"),
     e(T::Notes, "Files", "Look for outside changes", "rescan refresh sync other apps files"),
     e(T::Notes, "Trash", "Auto-delete after", "trash retention days empty permanently deleted notes folders never"),
@@ -347,6 +357,9 @@ pub(super) fn row_to_mark(entry: &Entry, s: &Settings) -> Option<&'static str> {
     }
     if entry.group == "Vim mode" && !s.vim_mode {
         return Some("Vim mode");
+    }
+    if entry.group == "Drawing" && !s.drawing.on {
+        return Some("Drawing tools");
     }
     Some(match (entry.tab, entry.label) {
         (SettingsTab::Notes, "Shared folder") if s.image_storage != ImageStorage::SharedFolder => "Keep dropped images in",
@@ -485,6 +498,7 @@ pub(super) fn reset(tab: SettingsTab, s: &mut Settings, d: &Settings) {
             s.image_display = d.image_display;
             s.image_width = d.image_width;
             s.image_max_height = d.image_max_height;
+            s.drawing.clone_from(&d.drawing);
             s.paper_margins = d.paper_margins;
             s.notes_rescan_secs = d.notes_rescan_secs;
             s.trash_retention_days = d.trash_retention_days;

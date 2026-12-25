@@ -3,6 +3,7 @@
 pub mod bullets;
 mod code;
 pub mod count;
+pub mod drawing;
 pub mod editor;
 pub mod format;
 pub mod graph;

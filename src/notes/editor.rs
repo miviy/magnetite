@@ -118,6 +118,10 @@ pub struct EditorState {
     inserts: Vec<(String, Option<u64>)>,
     /// Images to point at another file once it was copied.
     relinks: Vec<(Relink, String)>,
+    /// Changes to pictures' own markup to make on the next frame.
+    changes: Vec<view::Change>,
+    /// The toolbar asked for a new drawing.
+    pub(crate) request_drawing: bool,
     /// Where files still being copied go, followed through edits.
     marks: Marks,
     /// Relinks a later choice for the same image replaced: their files
@@ -387,6 +391,16 @@ impl EditorState {
         self.relinks.push((relink, dest));
     }
 
+    /// Make `change` on the next frame, if the text it changes is still there.
+    pub(crate) fn change_picture(&mut self, change: view::Change) {
+        self.changes.push(change);
+    }
+
+    /// Mark the byte `at` of the open note (`text`) as where one file goes.
+    pub(crate) fn mark_at(&mut self, text: &str, at: usize) -> u64 {
+        self.marks.add(text, at, Gravity::Before, 1)
+    }
+
     /// Mark the caret of the open note (`text`) as where `files` chosen
     /// files go once copied.
     pub(crate) fn mark_caret(&mut self, text: &str, files: usize) -> u64 {
@@ -566,8 +580,11 @@ pub(super) fn toolbar(
     let budget = budget - (ui.cursor().left() - start);
     let on = if ed.formatted_mode == Some(true) { ed.rich.styles_on() } else { caret_styles(note, ed) };
     let on = toolbar::On { painting: ed.painter.on(), ..on };
-    if let Some(action) = toolbar::show(ui, ed.format, on, tools, budget, keymap, lists) {
-        ed.pending = Some(action);
+    match toolbar::show(ui, ed.format, on, tools, budget, keymap, lists) {
+        // Not a change to the text: the canvas opens over the note.
+        Some(Action::Tool(Tool::Drawing)) => ed.request_drawing = true,
+        Some(action) => ed.pending = Some(action),
+        None => {}
     }
 }
 
@@ -1368,7 +1385,13 @@ pub fn show(
     // provisional IME text or under typing not yet written: they wait for
     // it, and for the text to be Markdown again if it stopped being.
     let ready = !ed.composing && (!formatted || ed.rich.idle());
-    if ready && format == Format::Markdown && (!ed.inserts.is_empty() || !ed.relinks.is_empty()) {
+    if ready && format == Format::Markdown && has_pending_images(ed) {
+        for change in std::mem::take(&mut ed.changes) {
+            if apply_change(ui.ctx(), id, note, ed, &change) {
+                ed.marks.follow_rewrite(&[change.as_edit()], &note.text);
+                output.changed = true;
+            }
+        }
         for (markup, mark) in std::mem::take(&mut ed.inserts) {
             let caret = commands::byte_at(&note.text, ed.selection.end);
             // Where it was dropped, which typing since may have moved (where
@@ -1667,6 +1690,7 @@ pub fn show(
     }
     let look = Look::of(settings, note_look.zoom);
     let accent = ui.visuals().hyperlink_color;
+    let draw = settings.drawing.on && links.is_some();
     let warn = crate::theme::palette(ui, settings).warn;
     let mut requests: Vec<Request> = Vec::new();
     let mut caret_rect = None;
@@ -1725,7 +1749,7 @@ pub fn show(
                 if reading {
                     ed.focused = false;
                     ed.links.close();
-                    let mut pics = Pictures { cache: &mut ed.images, root, note: &note.rel, look, accent, warn, caret_line: None, out: Vec::new() };
+                    let mut pics = Pictures { cache: &mut ed.images, root, note: &note.rel, look, accent, warn, caret_line: None, draw, out: Vec::new() };
                     let r = markdown::render(ui, &note.text, style, scroll_to.or(rescroll), ruled, &broken, Some(&mut pics));
                     requests.append(&mut pics.out);
                     ed.zoomed.blocks_drawn(ui, held, r.tops);
@@ -1754,7 +1778,7 @@ pub fn show(
                     None => Query::default(),
                 };
                 let editing = ed.focused;
-                let mut pics = Pictures { cache: &mut ed.images, root, note: &note.rel, look, accent, warn, caret_line: caret, out: Vec::new() };
+                let mut pics = Pictures { cache: &mut ed.images, root, note: &note.rel, look, accent, warn, caret_line: caret, draw, out: Vec::new() };
                 let mut layouter = |ui: &egui::Ui, b: &dyn egui::TextBuffer, w: f32| {
                     layout(
                         &mut ed.layout,
@@ -2053,7 +2077,7 @@ pub(crate) fn drop_place(ed: &mut EditorState, text: &str, mark: u64) -> Option<
 /// Pictures copied for the note that wait for the editor to show to go into
 /// the text (it doesn't while version history is open).
 pub(crate) fn has_pending_images(ed: &EditorState) -> bool {
-    !ed.inserts.is_empty() || !ed.relinks.is_empty()
+    !ed.inserts.is_empty() || !ed.relinks.is_empty() || !ed.changes.is_empty()
 }
 
 /// Pictures waiting for the next frame to go into the text.

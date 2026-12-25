@@ -397,6 +397,8 @@ pub enum Action {
     RenameNote,
     VersionHistory,
     PrintNote,
+    /// Draw a picture for the open note.
+    InsertDrawing,
     /// Pin the open note to the top of its folder, or unpin it.
     PinNote,
     /// Star the open note, or take its star away.
@@ -459,6 +461,7 @@ impl Action {
         Self::RenameNote,
         Self::VersionHistory,
         Self::PrintNote,
+        Self::InsertDrawing,
         Self::PinNote,
         Self::StarNote,
         Self::NoteZoomIn,
@@ -538,6 +541,7 @@ impl Action {
             Self::RenameNote => "rename_note",
             Self::VersionHistory => "version_history",
             Self::PrintNote => "print_note",
+            Self::InsertDrawing => "insert_drawing",
             Self::PinNote => "pin_note",
             Self::StarNote => "star_note",
             Self::CopyFormatting => "copy_formatting",
@@ -565,7 +569,7 @@ impl Action {
                 Tool::Sort => "sort_lines",
                 Tool::Comment => "toggle_comment",
                 Tool::Math => "inline_math",
-                Tool::Style | Tool::Indent | Tool::Outdent | Tool::Case | Tool::Painter => "",
+                Tool::Style | Tool::Indent | Tool::Outdent | Tool::Case | Tool::Painter | Tool::Drawing => "",
             },
             Self::Heading(level) => match level {
                 0 => "normal_text",
@@ -627,6 +631,7 @@ impl Action {
             Self::RenameNote => "Rename note",
             Self::VersionHistory => "Version history",
             Self::PrintNote => "Print note",
+            Self::InsertDrawing => "New drawing",
             Self::PinNote => "Pin or unpin note",
             Self::StarNote => "Star or unstar note",
             Self::CopyFormatting => "Copy formatting",
@@ -689,6 +694,7 @@ impl Action {
             Self::RenameNote => "title name",
             Self::VersionHistory => "versions earlier previous restore revisions changes",
             Self::PrintNote => "printer paper pdf save export",
+            Self::InsertDrawing => "draw sketch pen canvas picture insert",
             Self::PinNote => "top keep first sidebar",
             Self::StarNote => "starred favorite favourite bookmark sidebar",
             Self::CopyFormatting | Self::PasteFormatting => "format painter style look apply",
@@ -739,6 +745,7 @@ impl Action {
             | Self::RenameNote
             | Self::VersionHistory
             | Self::PrintNote
+            | Self::InsertDrawing
             | Self::PinNote
             | Self::StarNote
             | Self::NoteZoomIn
@@ -836,7 +843,7 @@ impl Action {
             // While a note is open ⌘P prints it; elsewhere it searches.
             Self::PrintNote => &[ch!(CMD, P)],
             // For the person to choose, in Settings > Shortcuts.
-            Self::PinNote | Self::StarNote => &[],
+            Self::PinNote | Self::StarNote | Self::InsertDrawing => &[],
             Self::CopyFormatting => &[ch!(CMD_ALT, C)],
             Self::PasteFormatting => &[ch!(CMD_ALT, V)],
             Self::NoteZoomIn | Self::NoteZoomOut | Self::NoteZoomReset => self.follows().map_or(&[], Self::defaults),

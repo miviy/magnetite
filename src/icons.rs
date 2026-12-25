@@ -107,6 +107,20 @@ pub enum Icon {
     Layout,
     /// Appearance: a circle half filled (light and dark).
     Contrast,
+    // The drawing canvas.
+    /// A pencil: a drawing, and the pen.
+    Drawing,
+    /// The arrow of a mouse.
+    Pointer,
+    Highlighter,
+    Eraser,
+    Line,
+    Arrow,
+    Square,
+    RoundSquare,
+    Circle,
+    Triangle,
+    Diamond,
 }
 
 /// Paint `icon` centred on `center` at the standard 14-point size.
@@ -681,6 +695,59 @@ fn shapes(painter: &Painter, center: Pos2, icon: Icon, color: Color32) -> Vec<Sh
                 vec![pos2(c.x - 3.5, c.y + 1.5 * dir), pos2(c.x, c.y + 5.0 * dir), pos2(c.x + 3.5, c.y + 1.5 * dir)],
                 stroke,
             ));
+        }
+        Icon::Drawing => {
+            // A pencil pointing down to the left.
+            let (tip, end) = (pos2(r.left() + 1.0, r.bottom() - 1.0), pos2(r.right() - 1.6, r.top() + 1.6));
+            let along = (end - tip).normalized();
+            let side = vec2(-along.y, along.x) * 2.1;
+            let neck = tip + along * 4.2;
+            out.push(Shape::closed_line(vec![tip, neck + side, end + side, end - side, neck - side], fine));
+            out.push(Shape::line_segment([end - along * 2.6 + side, end - along * 2.6 - side], fine));
+        }
+        Icon::Highlighter => {
+            // A wide tip over the mark it leaves.
+            let (low, end) = (pos2(c.x - 2.4, c.y + 1.6), pos2(r.right() - 2.2, r.top() + 2.2));
+            let along = (end - low).normalized();
+            let side = vec2(-along.y, along.x) * 2.6;
+            out.push(Shape::closed_line(vec![low + side, end + side, end - side, low - side], fine));
+            out.push(Shape::line_segment([low + side - along * 1.6, low - side - along * 1.6], stroke));
+            out.push(Shape::line_segment([pos2(r.left() + 0.5, r.bottom() - 1.0), pos2(r.right() - 2.0, r.bottom() - 1.0)], Stroke::new(2.0, color.gamma_multiply(0.6))));
+        }
+        Icon::Eraser => {
+            let along = vec2(1.0, -1.0).normalized();
+            let side = vec2(-along.y, along.x) * 3.0;
+            let (low, end) = (c + vec2(0.0, -0.6) - along * 4.2, c + vec2(0.0, -0.6) + along * 4.6);
+            out.push(Shape::closed_line(vec![low + side, end + side, end - side, low - side], fine));
+            let cut = low + along * 3.4;
+            out.push(Shape::line_segment([cut + side, cut - side], fine));
+            out.push(Shape::line_segment([pos2(c.x - 1.0, r.bottom() - 0.8), pos2(r.right() - 0.5, r.bottom() - 0.8)], fine));
+        }
+        Icon::Pointer => {
+            let at = r.min + vec2(3.0, 1.0);
+            let points = [(0.0, 0.0), (0.0, 10.6), (2.7, 8.2), (4.6, 12.2), (6.4, 11.3), (4.6, 7.5), (8.0, 7.3)];
+            out.push(Shape::closed_line(points.map(|(x, y)| at + vec2(x, y)).to_vec(), fine));
+        }
+        Icon::Line => {
+            out.push(Shape::line_segment([pos2(r.left() + 1.5, r.bottom() - 1.5), pos2(r.right() - 1.5, r.top() + 1.5)], stroke));
+        }
+        Icon::Arrow => {
+            let end = pos2(r.right() - 1.5, r.top() + 1.5);
+            out.push(Shape::line_segment([pos2(r.left() + 1.5, r.bottom() - 1.5), end], stroke));
+            out.push(Shape::line(vec![end + vec2(-6.0, 0.0), end, end + vec2(0.0, 6.0)], stroke));
+        }
+        Icon::Square | Icon::RoundSquare => {
+            let round = if icon == Icon::Square { 0 } else { 4 };
+            out.push(Shape::rect_stroke(r.shrink2(vec2(0.8, 2.0)), round, stroke, StrokeKind::Inside));
+        }
+        Icon::Circle => out.push(Shape::circle_stroke(c, 5.6, stroke)),
+        Icon::Triangle => {
+            let points = vec![pos2(c.x, r.top() + 1.4), pos2(r.right() - 0.8, r.bottom() - 1.8), pos2(r.left() + 0.8, r.bottom() - 1.8)];
+            out.push(Shape::closed_line(points, stroke));
+        }
+        Icon::Diamond => {
+            let points = vec![pos2(c.x, r.top() + 0.8), pos2(r.right() - 0.8, c.y), pos2(c.x, r.bottom() - 0.8), pos2(r.left() + 0.8, c.y)];
+            out.push(Shape::closed_line(points, stroke));
         }
         Icon::Timer => {
             let face = c + vec2(0.0, 1.0);

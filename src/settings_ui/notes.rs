@@ -9,11 +9,11 @@ use super::controls::{
 };
 use crate::customize::{self, LayoutItem, SidebarLayout, Tool};
 use crate::model::{
-    clean_notebook_name, CodeBlocks, ImageDisplay, ImageStorage, Settings, CODE_INDENTS, CODE_LANGUAGE_LAST, CODE_SIZE_PCT,
-    DEFAULT_DAILY_NOTEBOOK, IMAGE_MAX_HEIGHT, IMAGE_WIDTH_PCT, LIST_INDENT_PCT, NOTES_RESCAN_QUICK, NOTES_RESCAN_SECS, NOTE_FONT_SIZE,
+    clean_notebook_name, CodeBlocks, DrawingSettings, ImageDisplay, ImageStorage, Settings, CODE_INDENTS, CODE_LANGUAGE_LAST, CODE_SIZE_PCT,
+    DEFAULT_DAILY_NOTEBOOK, DRAWING_CANVASES, DRAWING_PAPERS, DRAWING_SHARPNESS, DRAWING_SMOOTHING, IMAGE_MAX_HEIGHT, IMAGE_WIDTH_PCT, LIST_INDENT_PCT, NOTES_RESCAN_QUICK, NOTES_RESCAN_SECS, NOTE_FONT_SIZE,
     NOTE_WIDTH, READING_WPM,
 };
-use crate::notes::{count::Count, format::Kind, syntax};
+use crate::notes::{count::Count, drawing::{Pattern, Rgba}, format::Kind, syntax};
 use crate::notes::page::{Margins, PaperMargins, MARGIN, PAPER_MARGIN, ZOOM};
 use crate::shortcuts::Chord;
 
@@ -155,6 +155,7 @@ pub(super) fn page(ui: &mut Ui, s: &mut Settings, d: &Settings) {
         switch_row(ui, "Update links when notes move", Some(help), &mut s.link_auto_update, d.link_auto_update);
     });
     images(ui, s, d);
+    drawing(ui, &mut s.drawing, &d.drawing);
     group(ui, "Printing", |ui| {
         let help = "The blank edges of a printed page. Paper has a fixed size, so these are apart from the margins on screen. \
                     72 pt is an inch, or 25 mm. Most printers can't print right up to the edge.";
@@ -286,6 +287,53 @@ fn vim(ui: &mut Ui, s: &mut Settings, d: &Settings) {
         let help = "Outside insert mode, Ctrl with B, D, E, F, H, J, N, P, R, U, W or Y does what it does in Vim, \
                     before any shortcut of Magnetite's with the same keys. Ctrl+R is redo.";
         switch_row(ui, "Vim's Ctrl keys", Some(help), &mut s.vim_ctrl_keys, d.vim_ctrl_keys);
+    });
+}
+
+/// Drawings made in Magnetite.
+fn drawing(ui: &mut Ui, s: &mut DrawingSettings, d: &DrawingSettings) {
+    group(ui, "Drawing", |ui| {
+        let help = "Draw pictures for your notes, and edit them later. Off, drawings stay in your notes as pictures.";
+        switch_row(ui, "Drawing tools", Some(help), &mut s.on, d.on);
+        if !s.on {
+            return;
+        }
+        let sizes: Vec<(&str, &str)> = DRAWING_CANVASES.iter().map(|c| (c.0, c.1)).collect();
+        row(ui, "New drawing size", Some("Each drawing can get its own size."), &mut s.canvas, d.canvas.clone(), |ui, v| pick_id(ui, v, &sizes));
+        let mut papers = DRAWING_PAPERS.to_vec();
+        if !papers.iter().any(|p| p.0 == s.paper) {
+            papers.push(("", "Another colour")); // chosen on the canvas
+        }
+        row(ui, "Paper colour", None, &mut s.paper, d.paper.clone(), |ui, v| {
+            let mut shown = if papers.iter().any(|p| p.0 == v.as_str()) { v.clone() } else { String::new() };
+            let response = pick_id(ui, &mut shown, &papers);
+            if !shown.is_empty() {
+                *v = shown;
+            }
+            response
+        });
+        let patterns = Pattern::ALL.map(|p| (p.id(), p.label()));
+        row(ui, "Paper pattern", None, &mut s.pattern, d.pattern.clone(), |ui, v| pick_id(ui, v, &patterns));
+        let smoothing = DRAWING_SMOOTHING.map(|x| (x.0, x.1));
+        row(ui, "Smooth strokes", Some("Evens out a shaky pen."), &mut s.smoothing, d.smoothing.clone(), |ui, v| pick_id(ui, v, &smoothing));
+        let help = "Harder presses, or slower strokes without a pressure pen, draw thicker lines.";
+        switch_row(ui, "Vary pen thickness", Some(help), &mut s.vary, d.vary);
+        switch_row(ui, "Snap shapes to the grid", None, &mut s.snap, d.snap);
+        switch_row(ui, "Trim empty paper", Some("The picture in the note is only as large as what you drew."), &mut s.trim, d.trim);
+        let help = "Pixels for each point. More looks sharper when enlarged and makes larger files.";
+        row(ui, "Drawing sharpness", Some(help), &mut s.sharpness, d.sharpness, |ui, v| number(ui, v, DRAWING_SHARPNESS, "x", 0.05));
+        row(ui, "Drawing colours", Some("Right-click a colour on the canvas to change it."), &mut s.colors, d.colors.clone(), |ui, v| {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 4.0;
+                // The row's controls are laid out from the right.
+                for color in v.iter().take(12).rev().filter_map(|c| Rgba::parse(c)) {
+                    let (rect, _) = ui.allocate_exact_size(egui::Vec2::splat(12.0), egui::Sense::hover());
+                    let edge = ui.visuals().widgets.noninteractive.fg_stroke.color.gamma_multiply(0.4);
+                    ui.painter().circle(rect.center(), 5.5, color.color(), egui::Stroke::new(1.0, edge));
+                }
+            })
+            .response
+        });
     });
 }
 

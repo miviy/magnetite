@@ -278,13 +278,33 @@ impl NoteStore {
         // Everything below reads this one file, even if the path is given
         // to another file meanwhile (a sync app replacing it, say).
         let file = open_image(source).map_err(|e| if e.kind() == io::ErrorKind::Other { refuse(e.to_string()) } else { e })?;
-        self.add_open_image(note_rel, source, file, storage, shared_folder)
+        self.add_open_image(note_rel, source, None, file, storage, shared_folder)
     }
 
-    fn add_open_image(&self, note_rel: &str, source: &Path, file: fs::File, storage: ImageStorage, shared_folder: &str) -> io::Result<Added> {
+    /// Add a picture Magnetite made (the bytes of a PNG file) to the note at
+    /// `note_rel` as `name`, shown `width` points wide.
+    pub fn add_made_image(&self, note_rel: &str, png: &[u8], name: &str, width: u16, storage: ImageStorage, shared_folder: &str) -> io::Result<Added> {
+        // There is no file elsewhere to link to.
+        let storage = match storage {
+            ImageStorage::LinkOriginal => storage_for(note_rel, ImageStorage::NoteFolder),
+            storage => storage,
+        };
+        let (part, mut out) = new_part(&self.incoming()?)?;
+        let written = io::Write::write_all(&mut out, png);
+        drop(out);
+        let added = written.and_then(|()| open_image(&part)).and_then(|file| self.add_open_image(note_rel, &part, Some(name), file, storage, shared_folder));
+        let _ = fs::remove_file(&part);
+        let mut added = added?;
+        added.alt = links::with_width(&added.alt, Some(width));
+        added.markup = markup(&added.alt, &added.dest);
+        Ok(added)
+    }
+
+    /// `name`: another name for the copy than the file has.
+    fn add_open_image(&self, note_rel: &str, source: &Path, name: Option<&str>, file: fs::File, storage: ImageStorage, shared_folder: &str) -> io::Result<Added> {
         let len = file.metadata()?.len();
         let kind = sniff_file(&file, source)?.ok_or_else(|| refuse(format!("It isn't an image ({SHOWN_FORMATS})")))?;
-        let original = source.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        let original = name.map(str::to_owned).or_else(|| source.file_name().map(|n| n.to_string_lossy().into_owned())).unwrap_or_default();
         let mut name = sanitize_component(&original).unwrap_or_else(|| "Image".to_owned());
         if !name.contains('.') {
             if let Kind::Picture(format) = kind {
@@ -468,22 +488,13 @@ impl NoteStore {
     /// of its own, so no other copy can write into it. At most
     /// `MAX_IMAGE_BYTES` are copied, whatever the file grew to.
     fn stage(&self, source: &fs::File, dir: &Path) -> io::Result<PathBuf> {
-        static NEXT: AtomicU64 = AtomicU64::new(0);
-        for _ in 0..100 {
-            let part = dir.join(part_name(NEXT.fetch_add(1, Ordering::Relaxed)));
-            let mut out = match fs::OpenOptions::new().write(true).create_new(true).open(&part) {
-                Ok(out) => out,
-                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
-                Err(e) => return Err(e),
-            };
-            if let Err(e) = copy_limited(source, &mut out) {
-                drop(out);
-                let _ = fs::remove_file(&part);
-                return Err(e);
-            }
-            return Ok(part);
+        let (part, mut out) = new_part(dir)?;
+        if let Err(e) = copy_limited(source, &mut out) {
+            drop(out);
+            let _ = fs::remove_file(&part);
+            return Err(e);
         }
-        Err(io::Error::other("Could not find a free name for the copy"))
+        Ok(part)
     }
 
     /// Copy `source` into `folder` as `name`, or as `name 2`, `name 3`, … when
@@ -740,7 +751,7 @@ impl NoteStore {
         }
         let source = self.root.canonicalize()?.join(rel);
         let file = check_image_file(crate::notes::outside::read_checked(&source)?)?;
-        let added = self.add_open_image(&copies.to, &source, file, ImageStorage::NoteFolder, "")?;
+        let added = self.add_open_image(&copies.to, &source, None, file, ImageStorage::NoteFolder, "")?;
         if let Some(part) = added.staged {
             let _ = fs::remove_file(part);
             return Err(refuse("The destination folder disappeared"));
@@ -1046,6 +1057,20 @@ fn same_content(a: &Path, mut b: &fs::File) -> io::Result<bool> {
             return Ok(true);
         }
     }
+}
+
+/// A new file of its own in `dir`, for a copy being made.
+fn new_part(dir: &Path) -> io::Result<(PathBuf, fs::File)> {
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    for _ in 0..100 {
+        let part = dir.join(part_name(NEXT.fetch_add(1, Ordering::Relaxed)));
+        match fs::OpenOptions::new().write(true).create_new(true).open(&part) {
+            Ok(out) => return Ok((part, out)),
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Err(io::Error::other("Could not find a free name for the copy"))
 }
 
 /// Copy the open file `source`, from its start, into `out` and flush it to

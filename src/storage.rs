@@ -49,6 +49,8 @@ pub const SETTINGS_FILE: &str = "settings.json";
 pub const RECENT_FILES_FILE: &str = "recent-files.json";
 pub const NOTE_ORDER_FILE: &str = "note-order.json";
 pub const NOTE_MARKS_FILE: &str = "note-marks.json";
+/// A drawing that isn't in its note yet (see `notes::drawing::session`).
+pub const DRAWING_FILE: &str = "drawing-draft.json";
 /// The notes: New note, and everything Notes keeps, goes here.
 pub const NOTES_DIR: &str = "Notes database";
 pub const TASKS_DIR: &str = "Tasks";
@@ -648,6 +650,9 @@ impl Storage {
     /// The notes the user pinned and starred.
     pub fn note_marks_path(&self) -> PathBuf {
         self.root.join(SETTINGS_DIR).join(NOTE_MARKS_FILE)
+    }
+    pub fn drawing_path(&self) -> PathBuf {
+        self.root.join(SETTINGS_DIR).join(DRAWING_FILE)
     }
     pub fn notes_root(&self) -> PathBuf {
         self.root.join(NOTES_DIR)

@@ -408,6 +408,7 @@ enum Cmd {
     ReloadNotes,
     NoteHistory,
     PrintNote,
+    InsertDrawing,
     PinNote,
     StarNote,
     Customize,
@@ -815,6 +816,10 @@ fn commands(st: &AppState) -> Vec<CmdInfo> {
         push(Cmd::PinNote, label.into(), "top keep first sidebar note", "\u{1f4cc}", none(), keys(Shortcut::PinNote));
         let label = format!("{} {}", if marks.is_starred(&note.rel) { "Unstar" } else { "Star" }, quoted(note.title(), 40));
         push(Cmd::StarNote, label.into(), "starred favorite favourite bookmark sidebar note", "\u{2605}", none(), keys(Shortcut::StarNote));
+        if st.settings.drawing.on && note.format().editing(st.settings.markdown_in_text) == crate::notes::format::Format::Markdown {
+            let label = format!("New drawing in {}", quoted(note.title(), 40));
+            push(Cmd::InsertDrawing, label.into(), "draw sketch pen canvas picture insert", "\u{270f}", none(), keys(Shortcut::InsertDrawing));
+        }
         let label = format!("Print {}\u{2026}", quoted(note.title(), 40));
         push(Cmd::PrintNote, label.into(), "printer paper pdf save export", "\u{1f5a8}", none(), keys(Shortcut::PrintNote));
     }
@@ -828,7 +833,7 @@ fn cmd_available(st: &AppState, c: Cmd) -> bool {
     let notes = st.settings.notes_section;
     match c {
         Cmd::Go(_) | Cmd::View(_) | Cmd::NewTask | Cmd::NewList | Cmd::NewFolder | Cmd::NewTaskFolder | Cmd::ToggleCompleted | Cmd::Sort(_) | Cmd::GoTasks => tasks,
-        Cmd::NewNote | Cmd::NewFile | Cmd::OpenFile | Cmd::GoNotes | Cmd::NotesHome | Cmd::Graph | Cmd::Trash | Cmd::ReloadNotes | Cmd::NoteHistory | Cmd::PrintNote | Cmd::PinNote | Cmd::StarNote => notes,
+        Cmd::NewNote | Cmd::NewFile | Cmd::OpenFile | Cmd::GoNotes | Cmd::NotesHome | Cmd::Graph | Cmd::Trash | Cmd::ReloadNotes | Cmd::NoteHistory | Cmd::PrintNote | Cmd::InsertDrawing | Cmd::PinNote | Cmd::StarNote => notes,
         Cmd::GoCalendar | Cmd::NewEvent | Cmd::ImportCalendar | Cmd::SubscribeCalendar | Cmd::ExportCalendar => st.settings.calendar_section,
         _ => true,
     }
@@ -1455,6 +1460,10 @@ fn run_command(st: &mut AppState, c: Cmd) {
         Cmd::PrintNote => {
             st.section = Section::Notes;
             crate::notes::print::request(st);
+        }
+        Cmd::InsertDrawing => {
+            st.section = Section::Notes;
+            st.notes_ui.request_drawing = true;
         }
         Cmd::PinNote => crate::notes::ui::starred::toggle_open_pin(st),
         Cmd::StarNote => crate::notes::ui::starred::toggle_open_star(st),

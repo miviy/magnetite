@@ -241,6 +241,9 @@ impl MagnetiteApp {
         if self.st.notes_ui.choosing_image() {
             return Err("The window for choosing a picture is still open. Choose one or cancel it, then try again.".into());
         }
+        if self.st.notes_ui.drawing.is_some() {
+            return Err("A drawing is still open. Insert or close it, then try again.".into());
+        }
         if self.st.cal.choosing_file() {
             return Err("The window for choosing a calendar file is still open. Choose one or cancel it, then try again.".into());
         }
@@ -400,7 +403,7 @@ impl MagnetiteApp {
     fn handle_shortcuts(&mut self, ctx: &egui::Context, width: f32) {
         let st = &mut self.st;
         st.key_scopes = Active::default();
-        if !self.save_warnings.is_empty() || st.notes_ui.show_trash || st.item_settings.is_some() || st.confirm.is_some() || st.name_dialog.is_some() || st.recording_shortcut.is_some() || st.welcome.is_some() || st.folder_dialog.is_some() || st.backups.ask.is_some() {
+        if !self.save_warnings.is_empty() || st.notes_ui.show_trash || st.notes_ui.drawing.is_some() || st.item_settings.is_some() || st.confirm.is_some() || st.name_dialog.is_some() || st.recording_shortcut.is_some() || st.welcome.is_some() || st.folder_dialog.is_some() || st.backups.ask.is_some() {
             // The modal owns Enter, Escape and text editing shortcuts, and a
             // shortcut being typed in Settings gets every key press.
             return;
@@ -439,6 +442,7 @@ impl MagnetiteApp {
                         Action::DeleteEvent => st.selected_event.is_some(),
                         // Shown instead of the editor, so the window takes its key.
                         Action::VersionHistory => true,
+                        Action::InsertDrawing => st.settings.drawing.on && st.open_note.is_some(),
                         Action::PrintNote | Action::PinNote | Action::StarNote => true,
                         Action::NoteZoomIn | Action::NoteZoomOut | Action::NoteZoomReset => true,
                         // Only Notes has places to go back to; elsewhere the
@@ -538,6 +542,7 @@ impl MagnetiteApp {
                 }
             }
             Action::PrintNote => crate::notes::print::request(st),
+            Action::InsertDrawing => st.notes_ui.request_drawing = true,
             Action::PinNote => crate::notes::ui::starred::toggle_open_pin(st),
             Action::StarNote => crate::notes::ui::starred::toggle_open_star(st),
             Action::Graph => {
@@ -597,6 +602,10 @@ impl MagnetiteApp {
 
         if self.st.section != Section::Notes {
             self.st.editor.trim_hidden_images(ctx);
+        }
+        crate::notes::drawing::session::tick(ctx, &mut self.st);
+        if let Some(wait) = crate::notes::drawing::session::keep_sometimes(&mut self.st) {
+            want(wait);
         }
         let now = Instant::now();
         let interval = Duration::from_secs_f32(self.st.settings.autosave_secs);
@@ -1938,6 +1947,7 @@ impl eframe::App for MagnetiteApp {
         self.guard_close(&ctx);
         self.dialogs(&ctx);
         crate::notes::ui::trash::show(&ctx, &mut self.st);
+        crate::notes::drawing::ui::show(&ctx, &mut self.st);
         crate::settings_ui::show(&ctx, &mut self.st);
         crate::settings_ui::show_item(&ctx, &mut self.st);
         crate::settings_ui::ask_about_backups(&ctx, &mut self.st);
@@ -5625,6 +5635,139 @@ mod entry_tests {
         assert_eq!(find("Read chapter 4").due, today.succ_opt());
         assert_eq!(store.tasks.len(), 2);
         drop(reopened);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    /// Frames until `done`, for work on other threads.
+    fn until(w: &mut Window, done: impl Fn(&Window) -> bool) {
+        let deadline = std::time::Instant::now() + Duration::from_secs(20);
+        while !done(w) {
+            assert!(std::time::Instant::now() < deadline, "still waiting; toasts: {:?}", w.app.st.toasts.iter().map(|t| &t.text).collect::<Vec<_>>());
+            w.frame(vec![]);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        w.frame(vec![]);
+    }
+
+    fn drawing_items(w: &Window) -> usize {
+        w.app.st.notes_ui.drawing.as_ref().and_then(|d| d.canvas.as_ref()).map_or(0, |c| c.board.drawing().items.len())
+    }
+
+    fn with_open_note(name: &str, text: &str) -> (PathBuf, Window) {
+        let root = std::env::temp_dir().join(format!("magnetite-drawing-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let mut w = Window::open(&root);
+        w.app.st.notes.write("Bio/Cells.md", text).unwrap();
+        w.app.st.notes.scan();
+        assert!(w.app.st.open_note("Bio/Cells.md"));
+        w.frame(vec![]);
+        w.frame(vec![]);
+        (root, w)
+    }
+
+    fn open_canvas(w: &mut Window) {
+        w.app.st.notes_ui.request_drawing = true;
+        until(w, |w| w.app.st.notes_ui.drawing.is_some());
+    }
+
+    #[test]
+    fn a_drawing_goes_into_the_note_and_stays_editable() {
+        let (root, mut w) = with_open_note("edit", "Cells\n");
+        open_canvas(&mut w);
+        let (a, b) = (egui::pos2(500.0, 350.0), egui::pos2(640.0, 460.0));
+        w.drag(a, b);
+        w.key(Key::R, Modifiers::NONE);
+        w.drag(a, b);
+        assert_eq!(drawing_items(&w), 2);
+        w.key(Key::Enter, Modifiers::COMMAND);
+        until(&mut w, |w| w.app.st.notes_ui.drawing.is_none());
+        until(&mut w, |w| w.note_text().contains("](Cells.assets/Drawing.png)"));
+        let width: u32 = w.note_text().split("Drawing|").nth(1).and_then(|t| t.split(']').next()).unwrap().parse().unwrap();
+        assert!(width > 100 && width < 400, "{width}");
+        assert!(!w.app.st.storage.drawing_path().exists());
+        let file = root.join("Notes database/Bio/Cells.assets/Drawing.png");
+        // An ordinary picture, twice as fine as it shows.
+        assert_eq!(image::open(&file).unwrap().width(), width * 2);
+        assert_eq!(std::fs::read_dir(root.join("Notes database/.incoming")).map_or(0, Iterator::count), 0);
+
+        // Opened again, changed, and saved in place.
+        let text = w.note_text().to_owned();
+        let relink = || crate::notes::images::view::Relink { dest: "Cells.assets/Drawing.png".into(), near: 6, mark: None };
+        let edit = |w: &mut Window, file: &std::path::Path| {
+            crate::notes::drawing::session::edit(&w.ctx.clone(), &mut w.app.st, relink(), file.to_path_buf());
+            until(w, |w| w.app.st.notes_ui.drawing.as_ref().is_some_and(|d| d.canvas.is_some()));
+        };
+        edit(&mut w, &file);
+        assert_eq!(drawing_items(&w), 2);
+        w.key(Key::Num0, Modifiers::NONE);
+        w.key(Key::L, Modifiers::NONE);
+        w.drag(egui::pos2(300.0, 400.0), egui::pos2(900.0, 400.0));
+        assert_eq!(drawing_items(&w), 3);
+        w.key(Key::Enter, Modifiers::COMMAND);
+        until(&mut w, |w| w.app.st.notes_ui.drawing.is_none());
+        w.frame(vec![]);
+        assert_eq!(w.note_text().matches("Drawing.png").count(), 1);
+        assert_ne!(w.note_text(), text, "it is wider now, and shows wider");
+        let read = |file: &std::path::Path| crate::notes::drawing::file::read(&std::fs::read(file).unwrap()).unwrap().unwrap().drawing.items.len();
+        assert_eq!(read(&file), 3);
+
+        // Changed by another program while it was open: that file stays,
+        // and the drawing becomes a picture of its own.
+        edit(&mut w, &file);
+        std::fs::write(&file, crate::notes::images::test_png(7)).unwrap();
+        w.key(Key::L, Modifiers::NONE);
+        w.drag(egui::pos2(300.0, 420.0), egui::pos2(900.0, 420.0));
+        w.key(Key::Enter, Modifiers::COMMAND);
+        until(&mut w, |w| w.note_text().contains("Drawing%202.png") || w.note_text().contains("Drawing 2.png"));
+        assert_eq!(std::fs::read(&file).unwrap(), crate::notes::images::test_png(7));
+        assert_eq!(read(&file.with_file_name("Drawing 2.png")), 4);
+        drop(w);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn an_unfinished_drawing_is_back_after_a_restart() {
+        let (root, mut w) = with_open_note("draft", "Cells\n");
+        open_canvas(&mut w);
+        w.drag(egui::pos2(500.0, 350.0), egui::pos2(640.0, 460.0));
+        assert!(w.app.st.save_all() && w.app.st.storage.drawing_path().is_file());
+        drop(w);
+        let mut w = Window::open(&root);
+        until(&mut w, |w| w.app.st.notes_ui.drawing.is_some());
+        assert_eq!((drawing_items(&w), w.note_text()), (1, "Cells\n"));
+        // Escape asks before anything is lost.
+        w.key(Key::Escape, Modifiers::NONE);
+        assert!(w.shows("Discard this drawing?"));
+        w.click_text("Keep drawing");
+        w.key(Key::Enter, Modifiers::COMMAND);
+        until(&mut w, |w| w.note_text().contains("Drawing.png"));
+        assert!(w.app.st.notes_ui.drawing.is_none() && !w.app.st.storage.drawing_path().exists());
+        // One that can't be read is kept aside, and not tried again.
+        std::fs::write(w.app.st.storage.drawing_path(), "{}\n{broken").unwrap();
+        drop(w);
+        let mut w = Window::open(&root);
+        w.frame(vec![]);
+        w.frame(vec![]);
+        assert!(w.app.st.notes_ui.drawing.is_none() && !w.app.st.storage.drawing_path().exists());
+        assert!(root.join("Settings/drawing-draft.unopened-1.json").is_file());
+        drop(w);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn an_empty_canvas_closes_at_once_and_the_setting_turns_drawing_off() {
+        let (root, mut w) = with_open_note("off", "Cells\n");
+        open_canvas(&mut w);
+        w.key(Key::Escape, Modifiers::NONE);
+        until(&mut w, |w| w.app.st.notes_ui.drawing.is_none());
+        w.app.st.settings.drawing.on = false;
+        w.app.st.notes_ui.request_drawing = true;
+        for _ in 0..5 {
+            w.frame(vec![]);
+        }
+        assert!(w.app.st.notes_ui.drawing.is_none() && !w.app.st.notes_ui.request_drawing);
+        assert_eq!(w.note_text(), "Cells\n");
+        drop(w);
         std::fs::remove_dir_all(root).unwrap();
     }
 }

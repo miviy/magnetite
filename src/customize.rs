@@ -254,6 +254,8 @@ pub enum Tool {
     Table,
     CodeBlock,
     Divider,
+    /// Opens the drawing canvas.
+    Drawing,
     Date,
     /// The current time at the caret.
     Time,
@@ -287,6 +289,7 @@ impl LayoutItem for Tool {
         Tool::Table,
         Tool::CodeBlock,
         Tool::Divider,
+        Tool::Drawing,
         Tool::Date,
         Tool::Time,
         Tool::Case,
@@ -315,6 +318,7 @@ impl LayoutItem for Tool {
             Tool::Table => "table",
             Tool::CodeBlock => "code_block",
             Tool::Divider => "divider",
+            Tool::Drawing => "drawing",
             Tool::Date => "date",
             Tool::Time => "time",
             Tool::Case => "case",
@@ -344,6 +348,7 @@ impl LayoutItem for Tool {
             Tool::Table => "Table",
             Tool::CodeBlock => "Code block",
             Tool::Divider => "Divider",
+            Tool::Drawing => "Drawing",
             Tool::Date => "Today's date",
             Tool::Time => "Current time",
             Tool::Case => "Change case",
@@ -370,7 +375,7 @@ impl Tool {
             | Tool::Outdent
             | Tool::Comment
             | Tool::Sort => 2,
-            Tool::Link | Tool::Table | Tool::CodeBlock | Tool::Divider | Tool::Date | Tool::Time => 3,
+            Tool::Link | Tool::Table | Tool::CodeBlock | Tool::Divider | Tool::Drawing | Tool::Date | Tool::Time => 3,
         }
     }
 
@@ -409,7 +414,7 @@ pub fn default_tools() -> Vec<String> {
 }
 
 /// The version of the default toolbar settings are saved with.
-pub const TOOLBAR_VERSION: u8 = 1;
+pub const TOOLBAR_VERSION: u8 = 2;
 
 /// Settings save the whole toolbar, so a tool added to the default one
 /// would never show: bring a toolbar nobody changed up to date. One with
@@ -418,8 +423,10 @@ pub fn update_toolbar(settings: &mut crate::model::Settings) {
     if settings.toolbar_version >= TOOLBAR_VERSION {
         return;
     }
+    // The tools added since it was saved.
+    let new: &[Tool] = if settings.toolbar_version == 0 { &[Tool::ClearFormatting, Tool::Painter, Tool::Drawing] } else { &[Tool::Drawing] };
+    let new: Vec<&str> = new.iter().map(|t| t.id()).collect();
     settings.toolbar_version = TOOLBAR_VERSION;
-    let new = [Tool::ClearFormatting, Tool::Painter].map(Tool::id);
     let earlier = default_tools().into_iter().filter(|id| !new.contains(&id.as_str()));
     if earlier.eq(settings.note_toolbar.iter().cloned()) {
         settings.note_toolbar = default_tools();
@@ -533,6 +540,9 @@ mod tests {
         };
         assert_eq!(saved(earlier, 0), default_tools());
         assert_eq!(saved("bold link", 0), ["bold", "link"]);
+        let first = "style bold italic strikethrough code highlight clear_formatting format_painter bullets numbers checklist quote indent outdent link table code_block divider date";
+        assert_eq!(saved(first, 1), default_tools());
+        assert_eq!(saved("bold link", 1), ["bold", "link"]);
         // Taken out since.
         assert_eq!(saved(earlier, TOOLBAR_VERSION), earlier.split(' ').collect::<Vec<_>>());
         let old: Settings = serde_json::from_str(r#"{"zoom": 1.0}"#).unwrap();
@@ -543,7 +553,7 @@ mod tests {
     fn tool_lists_keep_order_and_drop_unknown_or_repeated_ids() {
         let ids = ["link", "bold", "sparkles", "bold", "table"].map(String::from);
         assert_eq!(tools(&ids), [Tool::Link, Tool::Bold, Tool::Table]);
-        assert_eq!(tools(&default_tools()), &Tool::ALL[..19]);
+        assert_eq!(tools(&default_tools()), &Tool::ALL[..20]);
         assert!(Tool::ALL.len() <= 32, "ToolSet holds one bit per tool");
         let set = ToolSet::of(&[Tool::Bold, Tool::Math]);
         assert!(set.contains(Tool::Math) && !set.contains(Tool::Italic));

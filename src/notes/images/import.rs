@@ -4,7 +4,7 @@
 
 use std::collections::HashMap;
 use std::io;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, Sender};
 
 use eframe::egui;
@@ -93,6 +93,39 @@ impl Imports {
         storage: ImageStorage,
         shared_folder: String,
     ) {
+        let add = move |store: &NoteStore, note: &str, source: &Path| store.add_image(note, source, storage, &shared_folder);
+        self.run(ctx, root, note, files, purpose, storage == ImageStorage::NoteFolder, add);
+    }
+
+    /// Add a picture made here (the bytes of a PNG file) as `name`, shown
+    /// `width` points wide. Its result says `name` for the source.
+    #[allow(clippy::too_many_arguments)]
+    pub fn start_made(
+        &mut self,
+        ctx: &egui::Context,
+        root: PathBuf,
+        note: String,
+        (name, png, width): (&'static str, Vec<u8>, u16),
+        purpose: Purpose,
+        storage: ImageStorage,
+        shared_folder: String,
+    ) {
+        let add = move |store: &NoteStore, note: &str, _: &Path| store.add_made_image(note, &png, name, width, storage, &shared_folder);
+        self.run(ctx, root, note, vec![PathBuf::from(name)], purpose, storage != ImageStorage::SharedFolder, add);
+    }
+
+    /// Give each of `files` to `add` on a thread of its own.
+    #[allow(clippy::too_many_arguments)]
+    fn run(
+        &mut self,
+        ctx: &egui::Context,
+        root: PathBuf,
+        note: String,
+        files: Vec<PathBuf>,
+        purpose: Purpose,
+        with_note: bool,
+        add: impl Fn(&NoteStore, &str, &Path) -> io::Result<Added> + Send + 'static,
+    ) {
         if files.is_empty() {
             return;
         }
@@ -103,13 +136,13 @@ impl Imports {
         let tx = sender.clone();
         self.pending += files.len();
         let ctx = ctx.clone();
-        let (with_note, moves_before) = (storage == ImageStorage::NoteFolder, self.moves.len());
+        let moves_before = self.moves.len();
         let sent = move |note: &str, source, purpose: &Purpose, result| Sent { note: note.to_owned(), source, purpose: purpose.clone(), result, warnings: crate::storage::take_warnings(), with_note, moves_before };
         let (note2, files2, purpose2) = (note.clone(), files.clone(), purpose.clone());
         let job = move || {
             let store = NoteStore::new(root);
             for source in files {
-                let result = store.add_image(&note, &source, storage, &shared_folder);
+                let result = add(&store, &note, &source);
                 if tx.send(sent(&note, source, &purpose, result)).is_err() {
                     return;
                 }
