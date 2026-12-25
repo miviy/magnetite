@@ -125,6 +125,59 @@ impl Sel {
     }
 }
 
+/// A style chosen for what is typed next. It holds while typing goes on,
+/// also over a space Markdown can't style before a word follows it, until
+/// the caret goes somewhere else.
+#[derive(Clone, Debug)]
+struct Next {
+    /// Bold and the like. A link goes on by itself in the middle of one.
+    marks: u8,
+    /// Turned on by hand, rather than what typing goes on in.
+    chosen: bool,
+    /// Where in the field it starts. Spaces typed since then take it
+    /// together with the word after them.
+    from: usize,
+    /// It follows other text, which ended here: deleting back into that ends
+    /// it.
+    after: Option<usize>,
+    /// Deleting went back into a word with styles it doesn't have, such as
+    /// one Markdown was typed around: the word goes on in those.
+    back: bool,
+    /// Marks ended that style in this text ([`Formatted::version`]) that may
+    /// be part of a name or web address.
+    name: Option<Name>,
+}
+
+/// A letter, a digit or one of `more` typed at `at`, right after the marks,
+/// shows they are part of a name (`_foo_bar`) or a web address.
+#[derive(Clone, Copy, Debug)]
+struct Name {
+    /// The text's version and the caret.
+    at: (u64, usize),
+    more: &'static str,
+    /// [`Next::after`] as it was before them.
+    after: Option<usize>,
+    /// Punctuation typed since, which an address may go on after.
+    since: Option<char>,
+}
+
+impl Name {
+    /// Whether `c` shows it.
+    fn has(&self, c: char) -> bool {
+        c.is_alphanumeric() || self.more.contains(c)
+    }
+}
+
+impl Next {
+    fn new(marks: u8, from: usize, chosen: bool) -> Self {
+        Next { marks, chosen, from, after: Some(from), back: false, name: None }
+    }
+}
+
+/// The text ([`Formatted::version`]), the selection and the style typed next
+/// that the toolbar shows the styles of.
+type OnFor = (u64, Sel, Option<u8>);
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 enum Scroll {
     #[default]
@@ -149,7 +202,9 @@ pub(crate) struct Formatted {
     /// The focused field's text as the `TextEdit` edits it.
     buf: String,
     /// Styles for the next typed characters (bold pressed with no selection).
-    pending: Option<Attr>,
+    pending: Option<Next>,
+    /// What the toolbar shows as on, and for what.
+    on: Option<(OnFor, toolbar::On)>,
     history: History,
     deferred: Vec<Event>,
     layouts: Layouts,
@@ -747,11 +802,16 @@ fn prose_of(text: &str, attrs: &[Attr]) -> Vec<Range<usize>> {
     out
 }
 
+/// What text typed at `at` in a style chosen for it looks like.
+fn styled(content: &Content, marks: u8, at: usize) -> Attr {
+    Attr { marks, ..content.inherit(at) }
+}
+
 /// Styles for a buffer the `TextEdit` changed but that isn't written yet
 /// (typing this frame, or an input method's provisional text).
-fn provisional(content: &Content, text: &str, pending: Option<&Attr>) -> Vec<Attr> {
+fn provisional(content: &Content, text: &str, pending: Option<u8>) -> Vec<Attr> {
     let (range, insert) = diff(&content.text, text, None);
-    let attr = pending.cloned().unwrap_or_else(|| typing_attr(content, &range));
+    let attr = pending.map_or_else(|| typing_attr(content, &range), |marks| styled(content, marks, range.start));
     let mut attrs = content.attr.clone();
     let range = range.start.min(attrs.len())..range.end.min(attrs.len());
     attrs.splice(range, std::iter::repeat_n(attr, insert.chars().count()));
@@ -1166,6 +1226,75 @@ impl Formatted {
 // ---------------------------------------------------------------------------
 
 impl Formatted {
+    /// What the toolbar's buttons show as on.
+    pub(super) fn styles_on(&self) -> toolbar::On {
+        self.on.as_ref().map(|(_, on)| *on).unwrap_or_default()
+    }
+
+    /// Look again after a change to the text, the selection or the style
+    /// typed next. Whether the toolbar, drawn before the note, is out of
+    /// date.
+    fn update_styles_on(&mut self, word: bool) -> bool {
+        let now = (self.version, self.sel.clone(), self.style());
+        if self.on.as_ref().is_some_and(|(at, _)| *at == now) {
+            return false;
+        }
+        let was = self.styles_on();
+        let on = self.find_styles_on(word);
+        self.on = Some((now, on));
+        on != was
+    }
+
+    fn find_styles_on(&self, word: bool) -> toolbar::On {
+        let all = |c: &Content, r: &Range<usize>| rich::ALL_MARKS.into_iter().filter(|&m| c.all_have(r.clone(), m)).fold(0, |marks, m| marks | m);
+        let line = |b: usize| self.doc.line(b).map(|p| p.style).unwrap_or_default();
+        match self.sel.focus {
+            Focus::Block(_) => toolbar::On::default(),
+            Focus::Field(key) => {
+                let LineStyle { heading: level, list, .. } = line(key.block);
+                let (c, r) = (&self.content, &self.sel.range);
+                let at = c.inherit(r.start);
+                let marks = match self.style() {
+                    Some(marks) if r.is_empty() => marks,
+                    // What a click on the button would change.
+                    _ => match word_at(&c.text, r.start).filter(|_| word && r.is_empty()) {
+                        Some(word) => all(c, &word),
+                        None if r.is_empty() => at.marks,
+                        None => all(c, r),
+                    },
+                };
+                toolbar::On { level, list, marks, link: r.is_empty() && at.link.is_some(), ..Default::default() }
+            }
+            Focus::Span(span) => {
+                let mut lines = self.covered(&span).filter(|&b| self.doc.line(b).is_some_and(|p| !p.content.is_empty())).map(line);
+                let first = lines.next().unwrap_or_default();
+                let mut on = toolbar::On { level: first.heading, list: first.list, ..Default::default() };
+                for l in lines {
+                    on.level = if l.heading == on.level { on.level } else { 0 };
+                    on.list = on.list.filter(|_| l.list == on.list);
+                    if on.level == 0 && on.list.is_none() {
+                        break;
+                    }
+                }
+                // Until one of them doesn't have any (far enough for more
+                // lines than anyone checks by eye).
+                let mut marks = None;
+                for (key, r) in span.each_field(&self.doc).take(500) {
+                    let c = self.doc.rich(key).content.slice(r);
+                    if self.doc.field_kind(key) != Some(FieldKind::Literal) && !c.text.trim().is_empty() {
+                        let own = all(&c, &(0..c.len()));
+                        marks = Some(marks.unwrap_or(own) & own);
+                        if marks == Some(0) {
+                            break;
+                        }
+                    }
+                }
+                on.marks = marks.unwrap_or(0);
+                on
+            }
+        }
+    }
+
     pub(super) fn history_buttons(&self) -> toolbar::HistoryButtons {
         toolbar::HistoryButtons { undo: !self.history.undo.is_empty(), redo: !self.history.redo.is_empty() }
     }
@@ -1381,8 +1510,7 @@ impl Formatted {
     }
 
     fn set_sel(&mut self, sel: Sel) {
-        let moved_field = self.sel.focus != sel.focus;
-        self.sel = sel;
+        let was = std::mem::replace(&mut self.sel, sel);
         // Keep it valid for the current document.
         match self.sel.focus {
             Focus::Field(key) if self.doc.field_kind(key).is_some() => {}
@@ -1403,12 +1531,13 @@ impl Formatted {
             self.content = Content::default();
             self.buf.clear();
         }
-        if moved_field {
+        let moved_field = was.focus != self.sel.focus;
+        if moved_field || was.range != self.sel.range {
             self.pending = None;
-            if self.active {
-                // Keyboard focus follows the caret to its new field.
-                self.want_focus = true;
-            }
+        }
+        if moved_field && self.active {
+            // Keyboard focus follows the caret to its new field.
+            self.want_focus = true;
         }
         self.push_cursor = true;
         self.goal_x = None;
@@ -1494,27 +1623,138 @@ impl Formatted {
         }
         let after = self.sel.range.clone();
         let (range, insert) = diff(&self.content.text, &self.buf, Some(after.end));
-        let attr = self.pending.take().unwrap_or_else(|| typing_attr(&self.content, &range));
+        let next = self.pending.take();
+        let name = next.as_ref().and_then(|next| next.name).filter(|name| range.is_empty() && name.at == (self.version, range.start));
+        if let Some(Name { after, since, .. }) = name.filter(|name| insert.starts_with(|c| name.has(c))) {
+            // Those marks belong to a name, so they are put back.
+            let version = self.version;
+            if since.is_some() {
+                self.undo(cx, false);
+            }
+            self.undo(cx, false);
+            if self.version != version {
+                let insert: String = since.into_iter().chain(insert.chars()).collect();
+                let at = self.sel.range.end;
+                self.pending = next.filter(|next| next.chosen).map(|next| Next { from: at, after, back: false, name: None, ..next });
+                self.buf.insert_str(commands::byte_at(&self.buf, at), &insert);
+                let caret = at + insert.chars().count();
+                self.sel.range = caret..caret;
+                self.push_cursor = true;
+                return self.commit(cx, at..at);
+            }
+        }
         let kind = if insert.is_empty() { EditKind::Deleting } else { EditKind::Typing };
-        let change = rich::edit(&self.doc, key, range.clone(), &insert, &attr);
+        let change = self.typing(key, range.clone(), &insert, next.as_ref());
         self.apply_with(cx, change.text, Sel::field(key, before), |_| Sel::field(key, after), kind);
         self.typed = true;
         let caret = range.start + insert.chars().count();
-        if insert.ends_with(' ') && range.is_empty() {
-            self.autoformat(cx, key, caret);
-        } else if insert.ends_with(']') && range.is_empty() {
-            self.autolink(cx, key, caret);
+        self.pending = next.and_then(|next| self.once_typed(next, range.start, &insert));
+        if let (Some(next), Some(name)) = (&mut self.pending, name) {
+            let mut typed = insert.chars();
+            let since = typed.next().filter(|&c| ".?:+@{".contains(c) && name.since.is_none() && typed.next().is_none());
+            next.name = since.filter(|_| name.more != "_").map(|_| Name { at: (self.version, caret), since, ..name });
         }
+        if range.is_empty() {
+            self.finish_typed(cx, key, range.start..caret);
+        }
+    }
+
+    /// The style chosen for what is typed next.
+    fn style(&self) -> Option<u8> {
+        self.pending.as_ref().filter(|next| !next.back).map(|next| next.marks)
+    }
+
+    /// What `next` is once `insert` replaced what was after `at`.
+    fn once_typed(&self, next: Next, at: usize, insert: &str) -> Option<Next> {
+        let caret = at + insert.chars().count();
+        let spaces = insert.chars().rev().take_while(|c| c.is_whitespace()).count();
+        let from = if spaces == caret - at && !next.back { next.from.min(at) } else { caret - spaces };
+        let (mut back, mut after) = (next.back && spaces == 0, next.after);
+        if insert.is_empty() {
+            let before = at.checked_sub(1).and_then(|i| self.content.text.chars().nth(i).zip(self.content.attr.get(i)));
+            let before = before.filter(|(c, _)| !c.is_whitespace()).map(|(_, attr)| attr.marks);
+            let same = next.chosen && before.is_some_and(|marks| next.marks & !marks == 0);
+            if next.after.is_some_and(|end| at < end) {
+                if !same {
+                    return None;
+                }
+                after = None;
+            }
+            back = next.chosen && after != Some(at) && before.is_some_and(|marks| marks & !next.marks != 0);
+        }
+        Some(Next { from, after, back, name: None, ..next })
+    }
+
+    /// The note with `insert` in place of `range`, in the style of `next`
+    /// or else of the text around it.
+    fn typing(&self, key: FieldKey, range: Range<usize>, insert: &str, next: Option<&Next>) -> rich::Change {
+        let Some(Next { marks, from, .. }) = next.filter(|next| !next.back) else {
+            return rich::edit(&self.doc, key, range.clone(), insert, &typing_attr(&self.content, &range));
+        };
+        let spaces: String = self.content.text.chars().take(range.start).skip(*from).collect();
+        let spaces = if insert.is_empty() || !spaces.chars().all(char::is_whitespace) { "" } else { &spaces };
+        let start = range.start - spaces.chars().count();
+        rich::edit(&self.doc, key, start..range.end, &format!("{spaces}{insert}"), &styled(&self.content, *marks, range.start))
+    }
+
+    /// Turn what the text just typed at `typed` finished (a marker, a link,
+    /// marks around text) into what it stands for.
+    fn finish_typed(&mut self, cx: &mut Cx, key: FieldKey, typed: Range<usize>) {
+        let chars = self.content.text.chars().enumerate().take(typed.end).skip(typed.start);
+        let ends: Vec<_> = chars.filter(|&(_, c)| " ]*_`~=)".contains(c)).collect();
+        let n = self.content.len();
+        for (i, c) in ends {
+            // Each may have taken characters before the next one.
+            let at = (i + 1).saturating_sub(n.saturating_sub(self.content.len()));
+            match c {
+                ' ' => self.autoformat(cx, key, at),
+                ']' => self.autolink(cx, key, at),
+                _ => self.autostyle(cx, key, at),
+            }
+        }
+    }
+
+    /// `**bold**` and the like typed as plain text up to `at` becomes what
+    /// it stands for, as its own undo step, and what is typed after it is as
+    /// before.
+    fn autostyle(&mut self, cx: &mut Cx, key: FieldKey, at: usize) {
+        if !cx.settings.editor_format_as_you_type || !matches!(self.doc.field_kind(key), Some(FieldKind::Line | FieldKind::Cell)) {
+            return;
+        }
+        let caret = self.sel.range.end;
+        let Some(typed) = rich::Typed::ending_at(&self.content, at, at == caret) else { return };
+        let Some(text) = typed.apply(&self.doc, key) else { return };
+        let next = self.pending.take().unwrap_or_else(|| Next::new(self.content.inherit(caret).marks, caret, false));
+        let was = next.after;
+        let after = if next.chosen { was.map(|at| typed.moved(at)) } else { Some(typed.styled().end) };
+        self.pending = Some(Next { back: false, ..next });
+        let more = typed.goes_on(&self.content).filter(|_| at == caret);
+        self.apply_typed(cx, text, key, typed.styled().start, caret);
+        let name = more.map(|more| Name { at: (self.version, self.sel.range.end), more, after: was, since: None });
+        self.pending = self.pending.take().map(|next| Next { after, name, ..next });
+    }
+
+    /// Apply what typing turned into something else, from `start` on. The
+    /// caret goes to where `caret`, somewhere after it, comes to be. A style
+    /// chosen for what is typed next stays on.
+    fn apply_typed(&mut self, cx: &mut Cx, text: String, key: FieldKey, start: usize, caret: usize) {
+        let next = self.pending.take();
+        let left = self.content.len().saturating_sub(caret);
+        let before = self.sel.clone();
+        self.apply_with(cx, text, before, |f| Sel::caret(key, f.field_len(key).saturating_sub(left)), EditKind::Other);
+        let now = self.sel.range.end;
+        let moved = |at: usize| if at <= start { at } else { (at + now).saturating_sub(caret).max(start) };
+        self.pending = next.map(|next| Next { from: moved(next.from), after: next.after.map(moved), ..next });
     }
 
     /// `[[name]]` or `[[name|text]]` typed as plain text becomes a link to
     /// that note, as its own undo step (undo leaves the brackets as typed).
-    fn autolink(&mut self, cx: &mut Cx, key: FieldKey, caret: usize) {
+    fn autolink(&mut self, cx: &mut Cx, key: FieldKey, at: usize) {
         if !matches!(self.doc.field_kind(key), Some(FieldKind::Line | FieldKind::Cell)) {
             return;
         }
         let c = &self.content;
-        let chars: Vec<char> = c.text.chars().take(caret).collect();
+        let chars: Vec<char> = c.text.chars().take(at).collect();
         let Some(close) = chars.len().checked_sub(2).filter(|&i| chars[i..] == [']', ']']) else { return };
         let Some(open) = (0..close.saturating_sub(1)).rev().find(|&i| chars[i] == '[' && chars[i + 1] == '[') else { return };
         let inner: String = chars[open + 2..close].iter().collect();
@@ -1522,7 +1762,7 @@ impl Formatted {
             return;
         }
         // Only plain text: not inside code or an existing link.
-        if c.attr.get(open..caret).is_none_or(|a| a.iter().any(|a| a.link.is_some() || a.has(rich::CODE))) {
+        if c.attr.get(open..at).is_none_or(|a| a.iter().any(|a| a.link.is_some() || a.has(rich::CODE))) {
             return;
         }
         let (link, label) = match inner.split_once('|') {
@@ -1533,9 +1773,8 @@ impl Formatted {
             None => (Link::Wiki(None), inner),
         };
         let attr = Attr::new_link(c.attr[open].marks, link);
-        let n = label.chars().count();
-        let change = rich::edit(&self.doc, key, open..caret, &label, &attr);
-        self.apply(cx, change.text, Caret::Field(key, open + n), EditKind::Other);
+        let change = rich::edit(&self.doc, key, open..at, &label, &attr);
+        self.apply_typed(cx, change.text, key, open, self.sel.range.end);
     }
 
     /// Write the note picked from the link suggestions in place of the `[[`
@@ -1557,8 +1796,7 @@ impl Formatted {
         let marks = c.attr.get(start).map_or(0, |a| a.marks & !rich::CODE);
         let attr = Attr::new_link(marks, Link::Wiki(None));
         let change = rich::edit(&self.doc, key, start..end, &pick.insert, &attr);
-        let caret = start + pick.insert.chars().count();
-        self.apply(cx, change.text, Caret::Field(key, caret), EditKind::Other);
+        self.apply_typed(cx, change.text, key, start, end);
         if pick.create {
             cx.output.create_note = Some(pick.insert);
         }
@@ -1584,27 +1822,29 @@ impl Formatted {
         popup.track_field(&self.content.text, &note.text, &self.sel.range, typed, links, &note.rel, rows);
     }
 
-    /// "# ", "- ", "1. ", "> " or "[ ] " typed at the start of a plain line
-    /// gives it that style, as its own undo step.
-    fn autoformat(&mut self, cx: &mut Cx, key: FieldKey, caret: usize) {
-        if self.doc.field_kind(key) != Some(FieldKind::Line)
-            || self.doc.line(key.block).is_none_or(|p| p.style != LineStyle::default())
-        {
+    /// "# ", "- ", "1. ", "> " or "[ ] " typed at the start of a line gives
+    /// it that style, as its own undo step.
+    fn autoformat(&mut self, cx: &mut Cx, key: FieldKey, at: usize) {
+        if !cx.settings.editor_format_as_you_type || self.doc.field_kind(key) != Some(FieldKind::Line) {
             return;
         }
-        let upto: String = self.content.text.chars().take(caret).collect();
+        let Some(own) = self.doc.line(key.block).map(|p| p.style) else { return };
+        let upto: String = self.content.text.chars().take(at).collect();
         let Some((style, used)) = rich::shortcut(&upto) else { return };
-        if used != caret {
+        let Some(style) = rich::restyled(own, style).filter(|_| used == at) else { return };
+        // Not as code: `# make`.
+        if self.content.attr.iter().take(at).any(|a| a.has(rich::CODE)) {
             return;
         }
         let change = rich::apply_shortcut(&self.doc, key.block, style, used);
-        self.apply(cx, change.text, change.caret, EditKind::Other);
+        self.apply_typed(cx, change.text, key, 0, self.sel.range.end);
     }
 
     fn undo(&mut self, cx: &mut Cx, redo: bool) {
         let old = self.follows.then(|| cx.note.text.clone());
         let sel = if redo { self.history.redo(&mut cx.note.text) } else { self.history.undo(&mut cx.note.text) };
         let Some(sel) = sel else { return };
+        self.pending = None;
         self.reparse(&cx.note.text);
         self.set_changed(sel);
         if let Some(old) = old {
@@ -2299,13 +2539,28 @@ impl Formatted {
         let c = if kind == Some(FieldKind::Literal) {
             rich::edit(doc, key, range, &lines::with_newlines(pasted, doc.newline), &Attr::default())
         } else if plain {
-            insert::plain(doc, key, range, pasted, cx.settings.editor_continue_lists)
+            if let Some(next) = self.pending.as_ref().filter(|_| !pasted.contains(['\r', '\n'])) {
+                self.typing(key, range, pasted, Some(next))
+            } else {
+                let attr = self.style().map_or_else(|| typing_attr(&self.content, &range), |marks| styled(&self.content, marks, range.start));
+                insert::plain(doc, key, range, pasted, &attr, cx.settings.editor_continue_lists)
+            }
         } else if let Some(c) = clipboard::html(pasted)
             .and_then(|html| from_html::markdown(&html, pasted, kind == Some(FieldKind::Cell)))
             .map(|markdown| insert::formatted(doc, key, range.clone(), &markdown))
             .filter(fits)
         {
             c
+        } else if self.style().is_some() && range.start > 0 {
+            // It doesn't go on in the styles before it.
+            let pasted = insert::going_on(doc, key, pasted);
+            if pasted.contains('\n') {
+                insert::formatted(doc, key, range, &pasted)
+            } else if rich::unstyled(&pasted) {
+                self.typing(key, range, &pasted, self.pending.as_ref())
+            } else {
+                insert::inline(doc, key, range, &pasted)
+            }
         } else {
             rich::paste_items(doc, key, range.clone(), pasted).unwrap_or_else(|| rich::paste(doc, key, range, pasted))
         };
@@ -2313,7 +2568,7 @@ impl Formatted {
             cx.output.too_large = true;
             return;
         }
-        self.apply(cx, c.text, c.caret, EditKind::Other);
+        self.apply_kept(cx, c);
     }
 
     /// Paste into the place `room` makes, as one step. A paste that doesn't
@@ -2374,14 +2629,18 @@ impl Formatted {
         });
         let changed = lines.is_some() || !target.fields.is_empty();
         if span.anchor == span.head && !click {
-            self.pending = Some(how.typing()).filter(|_| target.fields.is_empty());
+            self.pending = target.fields.is_empty().then(|| Next::new(how.marks(), span.head.at, true));
         }
         changed
     }
 
     /// A toolbar command or formatting shortcut.
     fn format(&mut self, cx: &mut Cx, action: Action) {
-        let pick = || look::pick(&self.doc, &self.sel.span());
+        // With nothing selected, the look of what is typed next.
+        let pick = || {
+            let look = look::pick(&self.doc, &self.sel.span())?;
+            Some(self.style().map_or(look, |marks| look.with_marks(marks)))
+        };
         if let Some(how) = restyling(action, cx.painter, cx.settings, pick) {
             let click = action == Action::Paint;
             if self.restyle(cx, how, click) && click {
@@ -2457,11 +2716,11 @@ impl Formatted {
             return;
         }
         let range = self.sel.range.clone();
-        let target = if range.is_empty() { word_at(&self.content.text, range.start) } else { Some(range.clone()) };
+        let word = cx.settings.editor_format_word && self.style().is_none();
+        let target = if !range.is_empty() { Some(range.clone()) } else if word { word_at(&self.content.text, range.start) } else { None };
         let Some(target) = target else {
-            let mut attr = self.pending.clone().unwrap_or_else(|| self.content.inherit(range.start));
-            attr.marks ^= mark;
-            self.pending = Some(attr);
+            let marks = self.style().unwrap_or_else(|| self.content.inherit(range.start).marks);
+            self.pending = Some(Next::new(marks ^ mark, range.start, true));
             return;
         };
         let on = !self.content.all_have(target.clone(), mark);
@@ -2506,10 +2765,20 @@ impl Formatted {
             return;
         }
         let Focus::Field(key) = self.sel.focus else { return };
-        let range = self.sel.range.clone();
-        let attr = typing_attr(&self.content, &range);
-        let c = rich::edit(&self.doc, key, range, text, &attr);
+        let c = self.typing(key, self.sel.range.clone(), text, self.pending.as_ref());
+        self.apply_kept(cx, c);
+    }
+
+    /// Apply text put in at the caret. A style turned on for what is typed
+    /// next stays on after it, on the same line.
+    fn apply_kept(&mut self, cx: &mut Cx, c: rich::Change) {
+        let (next, focus) = (self.pending.take(), self.sel.focus);
         self.apply(cx, c.text, c.caret, EditKind::Other);
+        if self.sel.focus == focus {
+            let caret = self.sel.range.end;
+            let space = caret.checked_sub(1).and_then(|i| self.content.text.chars().nth(i)).is_none_or(char::is_whitespace);
+            self.pending = next.filter(|next| next.chosen).map(|next| Next { from: caret, back: next.back && !space, name: None, ..next });
+        }
     }
 
     /// Sort the lines around the caret's line that look like it (a list's
@@ -2524,9 +2793,7 @@ impl Formatted {
             Focus::Field(key) => (key, 0..=doc.blocks.len().saturating_sub(1)),
             Focus::Block(_) => return,
             Focus::Span(s) => {
-                let (_, end) = s.ends();
-                let (first, last) = s.blocks().into_inner();
-                let lines = first..=if end.at == 0 && last > first { last - 1 } else { last };
+                let lines = self.covered(&s);
                 let Some(first) = lines.clone().find(|&b| doc.line(b).is_some_and(|p| !p.content.is_empty())) else { return };
                 (FieldKey::body(first), lines)
             }
@@ -2753,7 +3020,7 @@ impl Formatted {
             self.link = Some(LinkEdit { refused: true, focus: true, ..edit });
             return;
         }
-        self.apply_sel(cx, text, Sel::caret(key, range.start + n), EditKind::Other);
+        self.apply_kept(cx, rich::Change { text, caret: Caret::Field(key, range.start + n) });
     }
 }
 
@@ -3037,6 +3304,7 @@ impl Formatted {
                         if let Some(p) = pad.interact_pointer_pos() {
                             let at = f.galley.cursor_from_pos(p - pos).index.0;
                             self.sel = self.press(Spot::new(f.key, at), shift);
+                            self.pending = None;
                             self.push_cursor = true;
                         }
                     }
@@ -3050,7 +3318,7 @@ impl Formatted {
                     }
                     let look = f.look;
                     let content = &self.content;
-                    let pending = self.pending.as_ref();
+                    let pending = self.style();
                     let broken = cx.marks.broken;
                     let field_hits = &f.hits;
                     let mut typed: Option<Arc<Galley>> = None;
@@ -3167,7 +3435,7 @@ impl Formatted {
                         self.follow_caret(ui.ctx(), &style.code, &out.galley, c.nth, view.width());
                     }
                     if spelling && !look.mono {
-                        let attrs = if self.buf == self.content.text { Cow::Borrowed(&self.content.attr) } else { Cow::Owned(provisional(&self.content, &self.buf, self.pending.as_ref())) };
+                        let attrs = if self.buf == self.content.text { Cow::Borrowed(&self.content.attr) } else { Cow::Owned(provisional(&self.content, &self.buf, self.style())) };
                         let caret = response.has_focus().then_some(self.sel.range.end);
                         // The words on screen: a long paragraph is checked as it scrolls.
                         let shown = spell::words_around(&self.buf, spell::visible_chars(&out.galley, out.galley_pos, child.clip_rect()));
@@ -3791,6 +4059,11 @@ pub(super) fn show(
     let has_focus = ui.memory(|m| m.has_focus(focus_id));
     f.active = has_focus;
     let active = Active { editor: active.note && has_focus, typing: active.typing || has_focus, ..active };
+    if has_focus {
+        // Tab and the arrow keys are the note's, also in the first frame of a
+        // line just moved to, before its focus lock holds.
+        ui.memory_mut(|m| m.move_focus(egui::FocusDirection::None));
+    }
     if !palette_open && ui.input_mut(|i| keymap.take(i, active, |a| a == Shortcut::FindInNote)).is_some() {
         ed.find.start();
     }
@@ -3919,7 +4192,9 @@ pub(super) fn show(
         if let Some((y, now)) = held.and_then(|(y, held)| Some((y, f.y_of(&held)?))) {
             super::keep_in_place(ui, origin.y + now, y);
         }
-        let room = (ui.clip_rect().height() * 0.4).max(48.0);
+        // Room to scroll the last line up from the page's edge, and to click
+        // under a short note: down to that edge.
+        let room = (ui.clip_rect().height() * 0.4).max(48.0).max((ui.available_height() - f.total).floor() - 1.0);
         // Notebook paper is ruled across the whole page, margins included.
         let page: Rangef = ui.max_rect().x_range();
         let slot = look.paper.then(|| paper::reserve(ui));
@@ -3992,6 +4267,9 @@ pub(super) fn show(
     f.lead(&mut ed.marks);
     let released = std::mem::take(&mut f.released);
     f.report(&cx.note.text, &mut ed.selection);
+    if f.update_styles_on(settings.editor_format_word) {
+        ui.ctx().request_repaint();
+    }
     ed.focused = ui.memory(|m| m.has_focus(f.focus_id(base)));
     // As the frame leaves it: a change arriving before the next frame
     // (a dropped picture) knows focus went on to the caret's new field.
@@ -4263,6 +4541,524 @@ mod tests {
         assert_eq!(h.sel(), Sel::caret(FieldKey::body(1), 0));
         h.key(Modifiers::NONE, Key::ArrowUp);
         assert_eq!(h.sel().focus, Focus::Field(cell(0, 1, 0)));
+    }
+
+    /// Type one character a frame, as a person does.
+    fn back(h: &mut H, steps: usize) {
+        (0..steps).for_each(|_| h.key(Modifiers::NONE, Key::ArrowLeft));
+    }
+
+    fn typed_slowly(h: &mut H, text: &str) {
+        text.chars().for_each(|c| h.typed(&c.to_string()));
+    }
+
+    #[test]
+    fn a_style_turned_on_stays_on_over_spaces_until_turned_off() {
+        for (key, a, z) in [(Key::B, "**", "**"), (Key::I, "*", "*"), (Key::E, "`", "`")] {
+            let mut h = H::new("");
+            typed_slowly(&mut h, "say ");
+            h.key(Modifiers::COMMAND, key);
+            typed_slowly(&mut h, "one two  three");
+            assert_eq!(h.note.text, format!("say {a}one two  three{z}"));
+            h.key(Modifiers::COMMAND, key);
+            typed_slowly(&mut h, " and on");
+            assert_eq!(h.note.text, format!("say {a}one two  three{z} and on"));
+        }
+        // Turned on before a space, taken back and typed again, with another.
+        let mut h = H::new("so");
+        h.key(Modifiers::COMMAND, Key::B);
+        typed_slowly(&mut h, " it");
+        for _ in 0..2 {
+            h.key(Modifiers::NONE, Key::Backspace);
+        }
+        typed_slowly(&mut h, "x ");
+        h.key(Modifiers::COMMAND, Key::I);
+        typed_slowly(&mut h, "y z");
+        assert_eq!(h.note.text, "so **x *y z***");
+        // Off after a space: what comes next is plain, and so is the space.
+        let mut h = H::new("");
+        h.key(Modifiers::COMMAND | Modifiers::SHIFT, Key::H);
+        typed_slowly(&mut h, "a ");
+        h.key(Modifiers::COMMAND | Modifiers::SHIFT, Key::H);
+        typed_slowly(&mut h, "b");
+        assert_eq!(h.note.text, "==a== b");
+        // The caret goes elsewhere: typing there is as the text there.
+        let mut h = H::new("one two");
+        h.key(Modifiers::COMMAND, Key::B);
+        h.key(Modifiers::NONE, Key::ArrowLeft);
+        h.key(Modifiers::NONE, Key::ArrowRight);
+        typed_slowly(&mut h, " x");
+        assert_eq!(h.note.text, "one two x");
+        // Also with a key that stays in the line.
+        let mut h = H::new("");
+        typed_slowly(&mut h, "**abc**");
+        h.key(Modifiers::NONE, Key::ArrowUp);
+        assert_eq!(h.f().styles_on().marks, rich::BOLD);
+        typed_slowly(&mut h, "x ");
+        assert_eq!(h.note.text, "**x abc**");
+        // But not with a marker or a link typed meanwhile.
+        let mut h = H::new("");
+        h.key(Modifiers::COMMAND, Key::B);
+        typed_slowly(&mut h, "- a [[b]] c");
+        assert_eq!(h.note.text, "- **a [[b]] c**");
+    }
+
+    #[test]
+    fn a_click_anywhere_under_a_short_note_goes_to_its_end() {
+        for text in ["one", "", "# One\n"] {
+            for y in [200.0, 400.0, 590.0] {
+                let mut h = H::new(text);
+                h.ctx.memory_mut(|m| m.stop_text_input());
+                h.frame(Vec::new());
+                assert!(!h.ed.focused);
+                h.click_at(egui::pos2(500.0, y));
+                h.typed("x");
+                assert_eq!(h.note.text, format!("{text}x"), "at {y}");
+            }
+        }
+        // It doesn't make the page scroll.
+        let mut h = H::new("one");
+        h.frame(vec![Event::PointerMoved(egui::pos2(400.0, 300.0))]);
+        let top = h.f().origin.y;
+        h.frame(vec![Event::MouseWheel { unit: egui::MouseWheelUnit::Point, delta: vec2(0.0, -50.0), phase: egui::TouchPhase::Move, modifiers: Modifiers::NONE }]);
+        (0..30).for_each(|_| h.frame(Vec::new()));
+        assert_eq!(h.f().origin.y, top);
+    }
+
+    #[test]
+    fn a_word_or_the_next_text_is_formatted_as_the_setting_says() {
+        for (word, want) in [(true, "a **word** b"), (false, "a wo**x**rd b")] {
+            let mut h = H::new("a word b");
+            h.settings.editor_format_word = word;
+            h.ed.rich.set_sel(Sel::caret(FieldKey::body(0), 4));
+            h.frame(Vec::new());
+            h.key(Modifiers::COMMAND, Key::B);
+            assert_eq!(h.f().styles_on().marks, rich::BOLD);
+            if !word {
+                h.typed("x");
+            }
+            assert_eq!(h.note.text, want);
+        }
+    }
+
+    #[test]
+    fn markdown_typed_around_text_formats_it() {
+        let mut h = H::new("");
+        typed_slowly(&mut h, "a **bold one** and `code` x");
+        assert_eq!(h.note.text, "a **bold one** and `code` x");
+        assert_eq!(h.f().content.text, "a bold one and code x");
+        // Undo turns it back into what was typed.
+        let mut h = H::new("- ");
+        typed_slowly(&mut h, "*it*");
+        assert_eq!(h.note.text, "- *it*");
+        h.key(Modifiers::COMMAND, Key::Z);
+        assert_eq!(h.f().content.text, "*it*");
+        typed_slowly(&mut h, " on");
+        assert_eq!(h.f().content.text, "*it* on");
+        // A letter taken back and typed again is in the word it was in.
+        let mut h = H::new("");
+        typed_slowly(&mut h, "**bolt**");
+        h.key(Modifiers::NONE, Key::Backspace);
+        typed_slowly(&mut h, "d on");
+        assert_eq!(h.note.text, "**bold** on");
+        // What comes after it stays plain when it is typed again.
+        let mut h = H::new("");
+        typed_slowly(&mut h, "**bold**,");
+        h.key(Modifiers::NONE, Key::Backspace);
+        typed_slowly(&mut h, ".");
+        assert_eq!(h.note.text, "**bold**.");
+        // Several characters in one frame.
+        let mut h = H::new("");
+        h.typed("- **a** and ~~b~~ [[c|d]] _e_ f_g_h, _i_");
+        assert_eq!(h.f().content.text, "a and b d e f_g_h, i");
+        h.key(Modifiers::NONE, Key::Enter);
+        assert_eq!(h.note.text, "- **a** and ~~b~~ [[c|d]] *e* f\\_g\\_h, *i*\n- ");
+        // An underscore that ends a cell, or the text before a click.
+        let mut h = H::new("|  | b |\n| --- | --- |\n\nend");
+        h.ed.rich.set_sel(Sel::caret(cell(0, 0, 0), 0));
+        h.frame(Vec::new());
+        typed_slowly(&mut h, "_all_");
+        h.key(Modifiers::NONE, Key::Tab);
+        typed_slowly(&mut h, "__c__");
+        h.click_end(FieldKey::body(2));
+        h.typed("!");
+        assert_eq!(h.note.text, "| *all* | **c** |\n| --- | --- |\n\nend!");
+        // In a name they are only underscores, wherever it is typed.
+        for (text, typed, want) in [
+            ("", "_foo_bar", "_foo_bar"),
+            ("", "__init__x", "\\_\\_init\\_\\_x"),
+            ("", "a _foo_bar_ _b_", "a *foo\\_bar* *b*"),
+            ("", "_a_ _b_c", "*a* _b_c"),
+            ("", "*it*s", "*it*s"),
+            ("- [ ] ", "_foo_bar", "- [ ] _foo_bar"),
+            ("word", "_it_ ", "*it* word"),
+        ] {
+            let at_once = |h: &mut H, t: &str| h.typed(t);
+            for write in [typed_slowly, at_once] {
+                let mut h = H::new(text);
+                let start = if text == "word" { 0 } else { h.f().content.len() };
+                h.ed.rich.set_sel(Sel::caret(FieldKey::body(0), start));
+                h.frame(Vec::new());
+                write(&mut h, typed);
+                let content = &h.f().content;
+                assert!(content.same(&Doc::parse(want).rich(FieldKey::body(0)).content), "{typed}: {}", h.note.text);
+                let len = content.len() - if text == "word" { 4 } else { 0 };
+                assert_eq!(h.f().sel.range, len..len, "{typed}");
+            }
+        }
+        let mut h = H::new("");
+        typed_slowly(&mut h, "_foo_bar");
+        h.key(Modifiers::COMMAND, Key::Z);
+        assert_eq!(h.f().content.text, "");
+        // A letter typed after something else was done is new text.
+        type Meanwhile<'a> = &'a dyn Fn(&mut H);
+        let cases: [(Meanwhile, &str); 3] = [
+            (&|h| (h.key(Modifiers::NONE, Key::Home), h.key(Modifiers::NONE, Key::End)).0, "*its*"),
+            (&|h| h.key(Modifiers::COMMAND | Modifiers::ALT, Key::Num2), "## *it*s"),
+            (&|h| (h.typed(" "), h.key(Modifiers::NONE, Key::Backspace)).0, "*it*s"),
+        ];
+        for (meanwhile, want) in cases {
+            let mut h = H::new("");
+            typed_slowly(&mut h, "_it_");
+            meanwhile(&mut h);
+            typed_slowly(&mut h, "s");
+            assert_eq!(h.note.text, want);
+        }
+        // Kept as typed with undo, or like that before, it stays so.
+        for text in ["*it*", "_it_"] {
+            let mut h = H::new("");
+            typed_slowly(&mut h, text);
+            h.key(Modifiers::NONE, Key::Enter);
+            h.key(Modifiers::COMMAND, Key::Z);
+            h.key(Modifiers::COMMAND, Key::Z);
+            assert_eq!(h.f().content.text, text);
+            typed_slowly(&mut h, ", x");
+            h.key(Modifiers::NONE, Key::Enter);
+            assert_eq!(h.f().doc.rich(FieldKey::body(0)).content.text, format!("{text}, x"));
+            for key in [Key::Enter, Key::Space] {
+                let mut h = H::new(&text.replace('*', "\\*").replace('_', "\\_"));
+                match key {
+                    Key::Space => h.typed(" "),
+                    _ => h.key(Modifiers::NONE, key),
+                }
+                assert!(h.f().doc.rich(FieldKey::body(0)).content.text.starts_with(text), "{}", h.note.text);
+            }
+        }
+        // A style turned on stays on through a name, what is deleted from
+        // text styled in it, a date and a paste. One only gone on in doesn't.
+        type Typing<'a> = &'a dyn Fn(&mut H);
+        let back = |h: &mut H, n: usize| (0..n).for_each(|_| h.key(Modifiers::NONE, Key::Backspace));
+        let cases: [(bool, Typing, &str); 20] = [
+            (true, &|h| typed_slowly(h, "_foo_bar baz"), "**_foo_bar baz**"),
+            (true, &|h| (typed_slowly(h, "x *i*"), back(h, 1), typed_slowly(h, "more")).0, "**x more**"),
+            (true, &|h| (typed_slowly(h, "x ==mart=="), back(h, 1), typed_slowly(h, "k on")).0, "**x ==mark== on**"),
+            (true, &|h| (typed_slowly(h, "==art== *b*"), back(h, 3), typed_slowly(h, "t on")).0, "**==art== on**"),
+            (true, &|h| (typed_slowly(h, "==mart=="), back(h, 1), typed_slowly(h, "k "), back(h, 2), typed_slowly(h, "k on")).0, "**==mark== on**"),
+            (true, &|h| (typed_slowly(h, "==mart=="), back(h, 1), typed_slowly(h, "-*k* on")).0, "**==mar-*k*== on**"),
+            (true, &|h| (typed_slowly(h, "==mart=="), back(h, 1), h.frame(vec![Event::Paste("k".into())]), typed_slowly(h, "et on")).0, "**==market== on**"),
+            (true, &|h| (h.typed("x"), h.frame(vec![Event::Paste(" y".into())]), typed_slowly(h, " z")).0, "**x y z**"),
+            (true, &|h| (h.frame(vec![Event::Paste("y ".into())]), typed_slowly(h, "z")).0, "y **z**"),
+            (false, &|h| (typed_slowly(h, "hello"), h.key(Modifiers::COMMAND, Key::B), back(h, 1), typed_slowly(h, "o on")).0, "hello on"),
+            (true, &|h| (typed_slowly(h, "Note"), h.key(Modifiers::COMMAND, Key::B), typed_slowly(h, ";"), back(h, 1), typed_slowly(h, ": x")).0, "**Note**: x"),
+            (true, &|h| (typed_slowly(h, "Note"), h.key(Modifiers::COMMAND, Key::B), back(h, 1), typed_slowly(h, "ing"), back(h, 2), typed_slowly(h, "ce x")).0, "**Notice** x"),
+            (false, &|h| (typed_slowly(h, "_foo "), h.key(Modifiers::COMMAND, Key::B), typed_slowly(h, "bar_x"), back(h, 6), typed_slowly(h, "l")).0, "\\_fool"),
+            (false, &|h| (typed_slowly(h, "a b"), h.key(Modifiers::COMMAND, Key::B), back(h, 1), typed_slowly(h, "c d")).0, "a c d"),
+            (true, &|h| (h.frame(vec![Event::Paste("on  ".into())]), back(h, 1), typed_slowly(h, "x")).0, "on **x**"),
+            (false, &|h| (typed_slowly(h, "a b "), h.key(Modifiers::COMMAND, Key::B), typed_slowly(h, "x"), back(h, 1), typed_slowly(h, "c d")).0, "a b **c d**"),
+            (false, &|h| (typed_slowly(h, "**bold** [[n]]"), back(h, 3), typed_slowly(h, "d")).0, "**bold**"),
+            (false, &|h| (typed_slowly(h, "**bolt** x"), back(h, 3), typed_slowly(h, "d on")).0, "**bold** on"),
+            (false, &|h| typed_slowly(h, "_Foo__bar"), "_Foo\\_\\_bar"),
+            (false, &|h| typed_slowly(h, "__init__ and __x___"), "**init** and \\_\\_x\\_\\_\\_"),
+        ];
+        for (bold, write, want) in cases {
+            let mut h = H::new("");
+            if bold {
+                h.key(Modifiers::COMMAND, Key::B);
+            }
+            write(&mut h);
+            let content = &h.f().content;
+            assert!(content.same(&Doc::parse(want).rich(FieldKey::body(0)).content), "{want}: {}", h.note.text);
+        }
+        let mut h = H::new("");
+        h.key(Modifiers::COMMAND, Key::B);
+        typed_slowly(&mut h, "x *two words*");
+        back(&mut h, 5);
+        typed_slowly(&mut h, "on");
+        assert_eq!(h.f().content.text, "x two on");
+        assert!([0, 2, 3, 4, 6, 7].iter().all(|&i| h.f().content.attr[i].has(rich::BOLD)), "{}", h.note.text);
+        // It goes on after a link, and Copy formatting takes it along.
+        let mut h = H::new("");
+        h.key(Modifiers::COMMAND, Key::B);
+        h.ed.rich.open_link_editor();
+        h.ed.rich.link.as_mut().expect("open").target = "https://e.test/".into();
+        h.frame(Vec::new());
+        h.key(Modifiers::NONE, Key::Enter);
+        typed_slowly(&mut h, " on ");
+        assert_eq!(h.note.text, "[https://e.test/](https://e.test/) **on** ");
+        h.ed.pending = Some(Action::CopyFormatting);
+        h.frame(Vec::new());
+        typed_slowly(&mut h, "x");
+        h.key(Modifiers::COMMAND, Key::B);
+        typed_slowly(&mut h, " it");
+        h.ed.pending = Some(Action::PasteFormatting);
+        h.frame(Vec::new());
+        typed_slowly(&mut h, "s");
+        assert!(h.note.text.ends_with(") **on x** it**s**"), "{}", h.note.text);
+        // Selecting ends it too.
+        let mut h = H::new("");
+        h.settings.editor_select_line_first = true;
+        typed_slowly(&mut h, "say ");
+        h.key(Modifiers::COMMAND, Key::B);
+        typed_slowly(&mut h, "hi");
+        h.key(Modifiers::COMMAND, Key::A);
+        typed_slowly(&mut h, "new");
+        assert_eq!(h.note.text, "new");
+        let mut h = H::new("");
+        h.key(Modifiers::COMMAND, Key::B);
+        h.ed.pending = Some(Action::Tool(Tool::Date));
+        h.frame(Vec::new());
+        typed_slowly(&mut h, " on");
+        let c = &h.f().content;
+        assert!(c.text.ends_with(" on") && c.all_have(0..c.len(), rich::BOLD), "{}", h.note.text);
+        // Inside text already bold, it goes on bold.
+        let mut h = H::new("");
+        h.key(Modifiers::COMMAND, Key::B);
+        typed_slowly(&mut h, "b *i* c");
+        assert_eq!(h.note.text, "**b *i* c**");
+        // Off, it is only text, and so are markers.
+        let mut h = H::new("");
+        h.settings.editor_format_as_you_type = false;
+        typed_slowly(&mut h, "# **b**");
+        assert_eq!(h.f().content.text, "# **b**");
+        assert!(!h.f().content.styled());
+    }
+
+    #[test]
+    fn a_marker_typed_in_an_item_or_heading_changes_its_kind() {
+        for (text, typed, want) in [
+            ("- a\n- ", "[ ] b", "- a\n- [ ] b"),
+            ("- a\n  - ", "1. b", "- a\n  1. b"),
+            ("- a\n- ", "# b", "- a\n# b"),
+            ("# a", " b", "# a b"),
+            ("- [ ] ", "- b", "- b"),
+            // Typed again after Enter had put one: only one stays.
+            ("* a\n* ", "- b", "* a\n* b"),
+            ("3. a\n4. ", "4. b", "3. a\n4. b"),
+            // Another number is the one wanted.
+            ("1. a\n2. ", "1. b", "1. a\n2. b"),
+            ("1) a\n2) ", "5. b", "1) a\n5) b"),
+            ("- a\n- b\n  - c", "1. ", "- a\n1. b\n    - c"),
+            ("1. a\n- b\n2. c", "1. ", "1. a\n2. b\n3. c"),
+            ("1. a\n- b\n2. c", "7. ", "1. a\n7. b\n8. c"),
+            ("- a\n- b\n  - c", "5. ", "- a\n5. b\n    - c"),
+            ("a\n- # b", "> ", "a\n> # b"),
+            ("> ", "- b", "> - b"),
+            // A number starts a heading's text; a tab nests an item.
+            ("## ", "1. Methods", "## 1. Methods"),
+            ("- a\n\t- ", "[ ] b", "- a\n\t- [ ] b"),
+        ] {
+            let mut h = H::new(text);
+            if !text.ends_with(' ') && text.contains('\n') {
+                h.ed.rich.set_sel(Sel::caret(FieldKey::body(1), 0));
+                h.frame(Vec::new());
+            }
+            typed_slowly(&mut h, typed);
+            assert_eq!(h.note.text, want, "{typed:?} in {text:?}");
+        }
+        let mut h = H::new("## Plan");
+        h.key(Modifiers::NONE, Key::Home);
+        typed_slowly(&mut h, "# ");
+        assert_eq!(h.note.text, "# Plan");
+        let mut h = H::new("- # See **[plan](plan.md)**");
+        h.key(Modifiers::NONE, Key::Home);
+        typed_slowly(&mut h, "- ");
+        assert_eq!(h.note.text, "- # See **[plan](plan.md)**");
+        let mut h = H::new("1. a\n2. b\n3. c");
+        h.ed.rich.set_sel(Sel::caret(FieldKey::body(1), 0));
+        h.frame(Vec::new());
+        typed_slowly(&mut h, "5. ");
+        assert_eq!(h.note.text, "1. a\n5. b\n6. c");
+        for item in ["- b", "2. b"] {
+            let mut h = H::new(&format!("1. a\n\n{item}\n\n3. c"));
+            let block = h.f().doc.blocks.iter().position(|b| h.note.text[b.range.clone()].ends_with('b')).expect("b");
+            h.ed.rich.set_sel(Sel::caret(FieldKey::body(block), 0));
+            h.frame(Vec::new());
+            typed_slowly(&mut h, "7. ");
+            assert_eq!(h.note.text, "1. a\n\n7. b\n\n8. c");
+        }
+        // Hashes at the end of a heading show.
+        let mut h = H::new("# a");
+        typed_slowly(&mut h, " # b **c** ##");
+        assert_eq!(h.note.text, "# a \\# b **c** \\##");
+        assert_eq!(h.f().content.text, "a # b c ##");
+        // Not as code.
+        let mut h = H::new("- ");
+        h.key(Modifiers::COMMAND, Key::E);
+        typed_slowly(&mut h, "# make");
+        assert_eq!(h.note.text, "- `# make`");
+        let mut h = H::new("- a\n  - see **x** [plan](plan.md)");
+        h.ed.rich.set_sel(Sel::caret(FieldKey::body(1), 0));
+        h.frame(Vec::new());
+        typed_slowly(&mut h, "> ");
+        assert_eq!(h.note.text, "- a\n  > see **x** [plan](plan.md)");
+        assert_eq!(h.f().content.text, "see x plan");
+    }
+
+    #[test]
+    fn tab_right_after_enter_nests_the_new_item() {
+        let key = |key| Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers: Modifiers::NONE };
+        for frames in [vec![vec![Key::Enter, Key::Tab]], vec![vec![Key::Enter], vec![Key::Tab]]] {
+            let mut h = H::new("- one");
+            for keys in &frames {
+                h.frame(keys.iter().map(|k| key(*k)).collect());
+            }
+            h.typed("two");
+            h.frame(Vec::new());
+            assert_eq!(h.note.text, "- one\n  - two", "{frames:?}");
+        }
+    }
+
+    #[test]
+    fn a_paste_after_a_style_ended_is_not_in_it() {
+        let paste = |note: &str, typed: &str, pasted: &str, after: &str| {
+            let mut h = H::new(note);
+            typed_slowly(&mut h, typed);
+            h.frame(vec![Event::Paste(pasted.into())]);
+            typed_slowly(&mut h, after);
+            h.note.text
+        };
+        assert_eq!(paste("a", " **Note:**", " read this", " now"), "a **Note:** read this now");
+        assert_eq!(paste("a", " `code`", " and *this*", "x"), "a `code` and *thisx*");
+        assert_eq!(paste("a", " [b](https://e.test)", "/c", "d"), "a [b](https://e.test)/cd");
+        assert_eq!(paste("a", " **b**", " # 1", ""), "a **b** # 1");
+        assert_eq!(paste("a", " **b**", "- c", ""), "a **b**- c");
+        assert_eq!(paste("- a", " **b** ", "- c", ""), "- a **b** c");
+        assert_eq!(paste("a", " **b**", " c\nd *e*\n", "f"), "a **b** c\nd *e*\nf");
+        assert_eq!(paste("a", " **b**", " c\r\n- d", "e"), "a **b** c\n- de");
+        assert_eq!(paste("", "**b**", "*c*", ""), "**b***c*");
+        assert_eq!(paste("| a |\n| --- |", " **b**", " c|d", "e"), "| a **b** c\\|de |\n| --- |");
+        // What a line shows no text for goes in too.
+        assert_eq!(paste("", "**b** ", "![](c.png)", ""), "**b** ![](c.png)");
+        assert_eq!(paste("", "**b** ", "see ![](c.png) *so*", ""), "**b** see ![](c.png) *so*");
+        assert_eq!(paste("| a |\n| --- |", " **b** ", "`c\\|d`", ""), "| a **b** `c\\|d` |\n| --- |");
+        // Text goes in after a web address without writing the line again.
+        let mut h = H::new("![](c.png) __b__ https://a.test");
+        h.frame(vec![Event::Paste("/*a* and *b*".into())]);
+        assert_eq!(h.note.text, "![](c.png) __b__ https://a.test/*a* and *b*");
+        let mut h = H::new("![](c.png) __b__ https://a.test");
+        typed_slowly(&mut h, "/* and b_c");
+        assert_eq!(h.note.text, "![](c.png) __b__ https://a.test/* and b_c");
+        let mut h = H::new("![](c.png) __b__ https://a.test");
+        h.settings.editor_paste_plain = true;
+        h.frame(vec![Event::Paste("/* and *this*".into())]);
+        assert_eq!(h.note.text, "![](c.png) __b__ https://a.test/* and \\*this\\*");
+        // Turned off, or on, by hand.
+        let mut h = H::new("a **b**");
+        h.key(Modifiers::COMMAND, Key::B);
+        h.frame(vec![Event::Paste(" c".into())]);
+        h.typed("d");
+        assert_eq!(h.note.text, "a **b** cd");
+        h.typed(" ");
+        h.key(Modifiers::COMMAND, Key::B);
+        h.frame(vec![Event::Paste("e".into())]);
+        h.typed("f");
+        assert_eq!(h.note.text, "a **b** cd **ef**");
+        for (key, want) in [(Key::B, "a **https://a.test b**"), (Key::E, "a `https://a.test b`")] {
+            let mut h = H::new("a ");
+            h.key(Modifiers::COMMAND, key);
+            h.frame(vec![Event::Paste("https://a.test".into())]);
+            typed_slowly(&mut h, " b");
+            assert_eq!(h.note.text, want);
+        }
+        let mut h = H::new("**ab cd**");
+        back(&mut h, 2);
+        h.key(Modifiers::COMMAND, Key::B);
+        h.frame(vec![Event::Paste("x\ny".into())]);
+        assert_eq!(h.note.text, "**ab** x\ny**cd**");
+    }
+
+    #[test]
+    fn a_web_address_takes_styles() {
+        for (note, key, want) in [
+            ("https://a.test", Key::B, "**https://a.test**"),
+            ("(see https://a.test)", Key::I, "*(see https://a.test)*"),
+            ("**https://a.test**", Key::B, "https://a.test"),
+            ("see https://a.test", Key::E, "`see https://a.test`"),
+        ] {
+            let mut h = H::new(note);
+            h.key(Modifiers::COMMAND, Key::A);
+            h.key(Modifiers::COMMAND, key);
+            assert_eq!(h.note.text, want);
+        }
+        // One with marks of its own.
+        for (typed, want) in [
+            ("*https://a.test/*", "*https://a.test/*"),
+            ("*https://a.test/*/b c", "\\*https://a.test/*/b c"),
+            ("**https://a.test**, b", "**https://a.test**, b"),
+            ("`https://a.test`-b", "`https://a.test`-b"),
+            ("*see https://a.test/b*c d", "\\*see https://a.test/b*c d"),
+            ("*see https://a.test/*.js", "\\*see https://a.test/*.js"),
+            ("**see https://a.test/**.js", "\\*\\*see https://a.test/**.js"),
+            ("**see https://a.test/**. So", "**see https://a.test/**. So"),
+            ("**https://a.test**'s b", "**https://a.test**'s b"),
+            ("a _b https://a.test/_?c=d", "a \\_b https://a.test/_?c=d"),
+        ] {
+            let mut h = H::new("");
+            typed_slowly(&mut h, typed);
+            assert_eq!(h.note.text, want);
+            assert!(h.f().content.text.contains("https://a.test"));
+        }
+        let mut h = H::new("a ");
+        h.key(Modifiers::COMMAND, Key::B);
+        typed_slowly(&mut h, "https://a.test/b c");
+        assert_eq!(h.note.text, "a **https://a.test/b c**");
+    }
+
+    #[test]
+    fn a_style_typed_in_a_link_follows_the_link() {
+        // It becomes a link with a text of its own.
+        let mut h = H::new("[[my site]]");
+        back(&mut h, 5);
+        h.key(Modifiers::COMMAND, Key::I);
+        h.typed("|");
+        h.typed("x");
+        assert_eq!(h.f().content.attr.iter().filter(|a| a.link == h.f().content.attr[0].link).count(), h.f().content.len(), "{}", h.note.text);
+        // It is taken away.
+        let mut h = H::new("[my site](https://a.test)");
+        back(&mut h, 5);
+        h.key(Modifiers::COMMAND, Key::I);
+        h.typed("n");
+        assert_eq!(h.f().content.text, "myn site");
+        assert!(h.f().content.attr.iter().all(|a| a.link.is_some()), "{}", h.note.text);
+    }
+
+    #[test]
+    fn the_toolbar_shows_what_is_on() {
+        let mut h = H::new("## a **b** c\n- one\n- **two**\n\n- [t](u)");
+        let mut on = |sel: Sel| {
+            h.ed.rich.set_sel(sel);
+            h.frame(Vec::new());
+            h.f().styles_on()
+        };
+        let body = |b, r| Sel::field(FieldKey::body(b), r);
+        assert_eq!(on(body(0, 0..5)), toolbar::On { level: 2, ..Default::default() });
+        assert_eq!(on(body(0, 2..3)), toolbar::On { level: 2, marks: rich::BOLD, ..Default::default() });
+        assert_eq!(on(body(1, 1..1)).list, Some(List::Bullet));
+        assert_eq!(on(body(2, 1..1)).marks, rich::BOLD);
+        assert_eq!(on(body(4, 0..0)), toolbar::On { list: Some(List::Bullet), ..Default::default() });
+        let span = |a, b| Sel { focus: Focus::Span(Span::new(Spot::new(FieldKey::body(a), 0), Spot::new(FieldKey::body(b), 3))), range: 0..0, back: false };
+        assert_eq!(on(span(1, 2)), toolbar::On { list: Some(List::Bullet), ..Default::default() });
+        assert_eq!(on(span(2, 3)), toolbar::On { list: Some(List::Bullet), marks: rich::BOLD, ..Default::default() });
+        assert_eq!(on(span(0, 1)), toolbar::On::default());
+        // A line the selection only reaches the start of doesn't count, as
+        // a click on the button leaves it alone.
+        let short = Span::new(Spot::new(FieldKey::body(0), 0), Spot::new(FieldKey::body(1), 0));
+        assert_eq!(on(Sel { focus: Focus::Span(short), range: 0..0, back: false }), toolbar::On { level: 2, ..Default::default() });
+        // Turned on for what is typed next.
+        h.ed.rich.set_sel(Sel::caret(FieldKey::body(3), 0));
+        h.frame(Vec::new());
+        h.key(Modifiers::COMMAND, Key::I);
+        assert_eq!(h.f().styles_on().marks, rich::ITALIC);
     }
 
     #[test]

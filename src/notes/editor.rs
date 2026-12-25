@@ -514,7 +514,7 @@ struct ParagraphAtCaret {
     cursor: usize,
     edited: Option<Instant>,
     saved_hash: u64,
-    level: u8,
+    on: toolbar::On,
 }
 
 /// The formatting controls, drawn by the note bar: the chosen `tools` that
@@ -545,8 +545,9 @@ pub(super) fn toolbar(
     }
     crate::icons::separator(ui);
     let budget = budget - (ui.cursor().left() - start);
-    let level = caret_level(note, ed);
-    if let Some(action) = toolbar::show(ui, ed.format, level, ed.painter.on(), tools, budget, keymap, lists) {
+    let on = if ed.formatted_mode == Some(true) { ed.rich.styles_on() } else { caret_styles(note, ed) };
+    let on = toolbar::On { painting: ed.painter.on(), ..on };
+    if let Some(action) = toolbar::show(ui, ed.format, on, tools, budget, keymap, lists) {
         ed.pending = Some(action);
     }
 }
@@ -557,19 +558,21 @@ pub(crate) fn paint_tool_icon(ui: &egui::Ui, center: egui::Pos2, tool: Tool, for
     toolbar::paint_icon(ui, center, tool, format, color);
 }
 
-/// Paragraph style of the caret's line, cached until the caret or text changes.
-fn caret_level(note: &OpenNote, ed: &mut EditorState) -> u8 {
+/// Style of the caret's line, cached until the caret or text changes.
+fn caret_styles(note: &OpenNote, ed: &mut EditorState) -> toolbar::On {
     let cursor = ed.selection.end;
     let format = ed.format;
     let current = ed.paragraph.as_ref().filter(|p| {
         p.format == format && p.cursor == cursor && p.edited == note.last_edit && p.saved_hash == note.saved_hash
     });
     match current {
-        Some(p) => p.level,
+        Some(p) => p.on,
         None => {
-            let level = format.style_of(commands::current_line(&note.text, cursor));
-            ed.paragraph = Some(ParagraphAtCaret { format, cursor, edited: note.last_edit, saved_hash: note.saved_hash, level });
-            level
+            let line = commands::current_line(&note.text, cursor);
+            let list = if format == Format::Markdown { markdown::classify(line).kind.list() } else { None };
+            let on = toolbar::On { level: format.style_of(line), list, ..Default::default() };
+            ed.paragraph = Some(ParagraphAtCaret { format, cursor, edited: note.last_edit, saved_hash: note.saved_hash, on });
+            on
         }
     }
 }

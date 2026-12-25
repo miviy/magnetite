@@ -24,7 +24,9 @@ use std::{borrow::Cow, ops::Range, rc::Rc};
 pub(crate) mod insert;
 pub(crate) mod look;
 mod span;
-pub(crate) use span::{copy_span, delete_span, on_fields, paste_items, Span, Spot};
+mod typed;
+pub(crate) use span::{copy_span, delete_span, on_fields, joining, paste_items, Span, Spot};
+pub(crate) use typed::Typed;
 
 pub(crate) const BOLD: u8 = 1;
 pub(crate) const ITALIC: u8 = 1 << 1;
@@ -32,6 +34,7 @@ pub(crate) const STRIKE: u8 = 1 << 2;
 pub(crate) const MARK: u8 = 1 << 3;
 pub(crate) const CODE: u8 = 1 << 4;
 const EMPHASIS: u8 = BOLD | ITALIC | STRIKE | MARK;
+pub(crate) const ALL_MARKS: [u8; 5] = [BOLD, ITALIC, STRIKE, MARK, CODE];
 
 // ---------------------------------------------------------------------------
 // Visible text and styles
@@ -77,6 +80,15 @@ pub(crate) struct Attr {
 pub(crate) const NEW_LINK: u32 = u32::MAX;
 
 impl Attr {
+    /// Turn styles on or off. A web address in code is no link.
+    fn set(&mut self, marks: u8, on: bool) {
+        self.marks = if on { self.marks | marks } else { self.marks & !marks };
+        if on && marks & CODE != 0 && self.link.as_deref() == Some(&Link::Bare) {
+            self.link = None;
+            self.link_at = 0;
+        }
+    }
+
     pub(crate) fn has(&self, mark: u8) -> bool {
         self.marks & mark != 0
     }
@@ -434,6 +446,12 @@ pub(crate) fn escape_text(s: &str) -> String {
     out
 }
 
+/// Whether what comes after `c` is read as part of a web address before it
+/// (`address`: `c` was).
+fn in_address(c: char, address: bool) -> bool {
+    address && !super::ends_url(c)
+}
+
 /// One unit of output: a character, a code span or a link.
 enum Atom {
     Char(usize),
@@ -490,6 +508,9 @@ pub(crate) fn markdown(c: &Content) -> String {
     let mut out = String::with_capacity(c.text.len() + 8);
     // Open marks with the delimiter each one was opened with.
     let mut open: Vec<(u8, &'static str)> = Vec::new();
+    // What follows a web address up to a space is read as part of it, a
+    // backslash too.
+    let mut address = false;
     for (k, atom) in atoms.iter().enumerate() {
         let want = emphasis[k];
         close_to(&mut out, &mut open, want);
@@ -511,6 +532,7 @@ pub(crate) fn markdown(c: &Content) -> String {
                 let prev = i.checked_sub(1).map(|p| chars[p]);
                 let next = chars.get(i + 1).copied();
                 let escape = match ch {
+                    _ if address => false,
                     '\\' | '*' | '_' | '`' | '[' | ']' => true,
                     // Right before a link it would make a picture of it.
                     '!' => c.attr.get(i + 1).is_some_and(|a| matches!(a.link.as_deref(), Some(Link::Url(_)))),
@@ -522,8 +544,10 @@ pub(crate) fn markdown(c: &Content) -> String {
                     out.push('\\');
                 }
                 out.push(ch);
+                address = in_address(ch, address);
             }
             Atom::Code(r) => {
+                address = false;
                 let code: String = chars[r.clone()].iter().collect();
                 let mut longest = 0;
                 let mut run = 0;
@@ -538,7 +562,9 @@ pub(crate) fn markdown(c: &Content) -> String {
             }
             Atom::Link(r) => {
                 let text: String = chars[r.clone()].iter().collect();
-                match c.attr.get(r.start).and_then(|a| a.link.as_deref()) {
+                let link = c.attr.get(r.start).and_then(|a| a.link.as_deref());
+                address = link == Some(&Link::Bare);
+                match link {
                     // A link atom is always a link run; written as text if not.
                     None => out.push_str(&text),
                     Some(Link::Url(dest)) => {
@@ -1356,7 +1382,11 @@ fn splices(rich: &Rich, src: &str, range: &Range<usize>, insert: &str) -> Vec<St
             spans.push(lo..hi);
         }
     }
-    let escaped = escape_text(insert);
+    // A web address before it would take backslashes up to its end.
+    let before = rich.content.text.chars().zip(&rich.content.attr).take(range.start);
+    let address = before.fold(false, |address, (c, a)| in_address(c, address || a.link.as_deref() == Some(&Link::Bare)));
+    let rest = if address { insert.find(super::ends_url).unwrap_or(insert.len()) } else { 0 };
+    let escaped = insert[..rest].to_owned() + &escape_text(&insert[rest..]);
     let mut out = Vec::with_capacity(spans.len() * 2);
     for text in [insert, escaped.as_str()] {
         for s in &spans {
@@ -1367,6 +1397,19 @@ fn splices(rich: &Rich, src: &str, range: &Range<usize>, insert: &str) -> Vec<St
         }
     }
     out
+}
+
+/// `line` with the hashes it ends with escaped.
+fn shown_hashes(line: &str) -> String {
+    let text = line.trim_end_matches('#');
+    format!("{text}\\{}", &line[text.len()..])
+}
+
+/// `want` without styles and links but web addresses, which take no escapes.
+fn addresses(want: &Content) -> String {
+    let bare = |a: &Attr| a.link.as_deref() == Some(&Link::Bare);
+    let attr = want.attr.iter().map(|a| if bare(a) { Attr { marks: 0, ..a.clone() } } else { Attr::default() }).collect();
+    markdown(&Content { text: want.text.clone(), attr })
 }
 
 /// Ways to write a text line showing `want`, keeping `prefix`/`suffix`:
@@ -1380,6 +1423,12 @@ fn line_ways(prefix: &str, suffix: &str, want: &Content, cands: &[String]) -> Ve
     all.push(format!("{prefix}{started}{suffix}"));
     // A heading's closing hashes can swallow a trailing space.
     all.push(format!("{prefix}{started}"));
+    if want.text.ends_with('#') {
+        // Hashes that end a heading don't show.
+        let ends: Vec<_> = all.iter().filter(|line| line.ends_with('#')).map(|line| shown_hashes(line)).collect();
+        all.extend(ends);
+    }
+    all.push(format!("{prefix}{}", escape_line_start(&addresses(want))));
     all.push(format!("{prefix}{}", escape_line_start(&escape_text(&want.text))));
     all
 }
@@ -1420,7 +1469,7 @@ pub(super) fn new_line(style: LineStyle, number: usize, want: &Content) -> Optio
     let mut line = format!("{prefix}{}", markdown(want));
     if style.heading > 0 && line.ends_with('#') {
         // Hashes that end a heading don't show.
-        line.insert(line.trim_end_matches('#').len(), '\\');
+        line = shown_hashes(&line);
     }
     if line_reads_as(&line, style, want, 0) {
         return Some(line);
@@ -1448,6 +1497,7 @@ fn cell_reading(c: &str, empty_links: usize) -> Option<Rich> {
 fn cell_ways(want: &Content, cands: &[String]) -> Vec<String> {
     let mut all = cands.to_vec();
     all.push(markdown(want));
+    all.push(addresses(want));
     all.push(escape_text(&want.text));
     all
 }
@@ -2232,13 +2282,7 @@ pub(crate) fn set_mark(doc: &Doc, key: FieldKey, range: Range<usize>, mark: u8, 
     let rich = doc.rich(key);
     let range = range.start.min(rich.len())..range.end.min(rich.len());
     let mut want = rich.content.clone();
-    for a in &mut want.attr[range.clone()] {
-        if on {
-            a.marks |= mark;
-        } else {
-            a.marks &= !mark;
-        }
-    }
+    want.attr[range.clone()].iter_mut().for_each(|a| a.set(mark, on));
     let want = want.normalized();
     let mut cands = Vec::new();
     if on && !range.is_empty() {
@@ -2308,6 +2352,12 @@ pub(crate) fn copy_text(c: &Content, range: Range<usize>) -> String {
     } else {
         part.text
     }
+}
+
+/// Whether Markdown `s` is only text, which reads as it is.
+pub(crate) fn unstyled(s: &str) -> bool {
+    let c = parse_inline(s).content;
+    c.text == s && c.attr.iter().all(|a| a.marks == 0 && a.link.as_deref().is_none_or(|l| *l == Link::Bare))
 }
 
 /// Insert pasted Markdown at the caret (replacing `range`).
@@ -2768,8 +2818,22 @@ pub(crate) fn shortcut(text: &str) -> Option<(LineStyle, usize)> {
     None
 }
 
-/// Give a plain line the style of a shortcut typed at its start, dropping
-/// the shortcut's characters.
+/// The style a line of style `own` gets from the shortcut `typed` at its
+/// start: a list item takes another marker in its place in the list, and a
+/// marker typed again (where Enter had already put one) is just dropped.
+/// `None` where it is text: in a quote, and in a heading (`## 1. Methods`)
+/// unless it is for another heading.
+pub(crate) fn restyled(own: LineStyle, typed: LineStyle) -> Option<LineStyle> {
+    match own.list {
+        Some(List::Quote) => None,
+        Some(_) if typed.heading == 0 => Some(LineStyle { indent: own.indent, heading: own.heading, ..typed }),
+        None if own.heading > 0 && typed.heading == 0 => None,
+        _ => Some(typed),
+    }
+}
+
+/// Give a line the style of a shortcut typed at its start, dropping the
+/// shortcut's characters.
 pub(crate) fn apply_shortcut(doc: &Doc, block: usize, style: LineStyle, used: usize) -> Change {
     let key = FieldKey::body(block);
     let rich = doc.rich(key);
@@ -2778,8 +2842,31 @@ pub(crate) fn apply_shortcut(doc: &Doc, block: usize, style: LineStyle, used: us
     let src = doc.field_source(key);
     let cut = rich.source_at(used).min(src.len());
     let number = list_number(&rich.content.text).unwrap_or(1);
-    let line = render_line(style, number, None, &rest, vec![src[cut..].to_owned()]);
-    let text = format!("{}{}{}", &doc.src[..b.range.start], line, &doc.src[b.range.end..]);
+    // A marker the line has already stays as it's written (with another
+    // number if one was typed; `1. ` only asks for a list), and so does what
+    // nests an item, which may be a tab.
+    let item = doc.line(block).filter(|p| p.style.list.is_some() && style.list.is_some());
+    let mut other = false;
+    let prefix = item.map(|p| {
+        let own = &doc.src[b.range.start..p.content.start];
+        let (nest, marker) = own.split_at(p.style.indent.min(own.len()));
+        if p.style != style {
+            return format!("{nest}{}", line_prefix(LineStyle { indent: 0, ..style }, number));
+        }
+        other = number != 1 && list_number(marker).is_some_and(|own| own != number);
+        if !other {
+            return own.to_owned();
+        }
+        format!("{nest}{number}{}", marker.trim_start_matches(|c: char| c.is_ascii_digit()))
+    });
+    let line = render_line(style, number, prefix.as_deref(), &rest, vec![src[cut..].to_owned()]);
+    let mut text = format!("{}{}{}", &doc.src[..b.range.start], line, &doc.src[b.range.end..]);
+    if other || style.list == Some(List::Number) && item.is_some_and(|p| p.style.list != style.list) {
+        // What is under it moves in, and the list counts again, from the
+        // number typed if one was.
+        let typed = (number != 1).then(|| doc.line_index(b.range.start));
+        super::lists::numbered_from(&doc.src, &mut text, 0..0, typed);
+    }
     Change { text, caret: Caret::Field(key, 0) }
 }
 
