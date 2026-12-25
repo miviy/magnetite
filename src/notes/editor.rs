@@ -330,6 +330,20 @@ impl EditorState {
         };
     }
 
+    /// How Markdown is read changed (`markdown::set_highlighting`): read the
+    /// open note again. Undo starts over, as when the editing mode changes.
+    pub fn read_again(&mut self) {
+        self.rich.read_again();
+        self.layout = None;
+        self.counter = counter::Counter::default();
+        self.find.read_again();
+        // The look it picked up may have a highlight.
+        self.painter = Painter::default();
+        if let Some(vim) = &mut self.vim {
+            vim.read_again();
+        }
+    }
+
     /// The open note was reloaded from disk: like opening it, but files
     /// still being copied for it keep their places (followed into the new
     /// text on the next frame), and finished ones still go in.
@@ -1473,6 +1487,10 @@ pub fn show(
     // before the title can take focus away from the body.
     if ui.input_mut(|i| keymap.take(i, active, |a| a == Shortcut::RenameNote)).is_some() {
         ed.rename_after_input = true;
+    }
+    if body_focused && !format.allows(Tool::Highlight) {
+        // egui reads Ctrl+H, with Shift too, as Backspace.
+        ui.input_mut(|i| keymap.drop_unused(i, active, Shortcut::Format(Tool::Highlight)));
     }
     let zoomed = ed.zoomed.take(note_look.zoom);
     if formatted && !is_reading(ed) {

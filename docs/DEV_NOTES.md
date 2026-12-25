@@ -1149,6 +1149,28 @@ numbers in place.
 * `editor_align_columns` off (`Style::columns`, `Paper::columns`) draws every column on the left and
   hides the menu items. It never changes a note.
 
+### Text highlighting
+
+* `==text==` isn't standard Markdown, but other apps read it too and it is legible as plain text.
+  `Settings::text_highlighting` turns it off. `AppState::sync_markdown` hands that to
+  `markdown::set_highlighting` before each frame is drawn, and `inline`, the one tokenizer, asks
+  `markdown::highlighting()`, so every view, print and the counter agree. It is kept per thread:
+  read notes on the UI thread only, or pass the setting on.
+* Off, `=` is an ordinary character for writing too: nothing escapes it (`==` in a line that is
+  written again is a highlight once more when the setting is back on), pasted HTML loses its
+  highlights, and `Format::allows` refuses `Tool::Highlight`, which takes away its button and keys.
+* What was read before a change of the setting is out of date though the text is the same: anything
+  that caches parsed Markdown by its text must be dropped in `EditorState::read_again` (or
+  `NotesUi::read_again`).
+* A name made from a note's first line reads `==` the same either way (`with_highlighting`), so the
+  setting never renames a file.
+* On, a run of four or more `=` is no mark, nor are three between two things (`a===b`), and
+  `comparisons` leaves `a==b and c==d` or `a==b && c==d` alone. It asks for a joining word or sign
+  because a highlight it takes for a comparison can't be written: `x==a b==y`, what is left when
+  the spaces around a highlight are deleted, must stay one.
+* Highlight's keys do nothing where the tool is off (`Keymap::drop_unused`): egui would read
+  Ctrl+Shift+H as Backspace.
+
 ### Pasting, clearing and copying formatting
 
 * egui only ever hands over the clipboard's plain text, so `clipboard::html` asks `arboard` for the

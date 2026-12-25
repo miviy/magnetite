@@ -1038,6 +1038,18 @@ impl Keymap {
         Some(action)
     }
 
+    /// Take out the presses of `action`'s keys that do nothing now, so the
+    /// text field doesn't give them a meaning of its own.
+    pub fn drop_unused(&self, input: &mut egui::InputState, active: Active, action: Action) {
+        let keys = self.keys(action);
+        input.events.retain(|event| {
+            let egui::Event::Key { key, pressed: true, modifiers, .. } = *event else { return true };
+            Chord::from_event(key, modifiers).is_none_or(|chord| {
+                !keys.contains(&chord) || active.vim && chord.is_vims() || active.typing && chord.types_text() || self.resolve(chord, active).is_some()
+            })
+        });
+    }
+
     /// Whether `chord` is a shortcut of any action in one of `scopes`.
     pub fn binds(&self, chord: Chord, scopes: &[Scope]) -> bool {
         self.keys.iter().any(|(a, keys)| scopes.contains(&a.scope()) && keys.contains(&chord))
@@ -1279,6 +1291,26 @@ mod tests {
                 assert_eq!(refusal(c, action.scope()), None, "{action:?} {c:?}");
             }
         }
+    }
+
+    #[test]
+    fn keys_that_do_nothing_are_dropped_and_others_kept() {
+        let highlight = Action::Format(Tool::Highlight);
+        let active = Active { window: true, note: true, editor: true, typing: true, editor_unavailable: ToolSet::of(&[Tool::Highlight]), ..Default::default() };
+        let left = |keymap: &Keymap| {
+            let modifiers = Modifiers::COMMAND | Modifiers::SHIFT;
+            let mut input = egui::InputState::default();
+            for key in [Key::H, Key::B] {
+                input.events.push(egui::Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers });
+            }
+            keymap.drop_unused(&mut input, active, highlight);
+            input.events.len()
+        };
+        assert_eq!(left(&Keymap::default()), 1);
+        // Keys chosen for something of the note's too are for that.
+        let keys = Keymap::default().keys(highlight).iter().map(|c| c.to_id()).collect::<Vec<_>>();
+        let shared = Keymap::new(&BTreeMap::from([(Action::ReadingView.id().to_owned(), keys)]));
+        assert_eq!(left(&shared), 2);
     }
 
     #[test]

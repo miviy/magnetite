@@ -524,6 +524,14 @@ impl AppState {
         }
     }
 
+    /// Read notes the way Settings asks: with `==highlighted==` text or not.
+    pub fn sync_markdown(&mut self) {
+        if crate::notes::markdown::set_highlighting(self.settings.text_highlighting) {
+            self.editor.read_again();
+            self.notes_ui.read_again();
+        }
+    }
+
     // ----- toasts ------------------------------------------------------
 
     pub fn toast(&mut self, text: impl Into<String>) {

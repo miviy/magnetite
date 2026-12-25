@@ -479,6 +479,7 @@ impl Style {
 
 /// Escape characters that would otherwise start Markdown.
 pub(crate) fn escape_text(s: &str) -> String {
+    let highlighting = super::highlighting();
     let chars: Vec<char> = s.chars().collect();
     let mut out = String::with_capacity(s.len() + 4);
     for (i, &c) in chars.iter().enumerate() {
@@ -486,6 +487,7 @@ pub(crate) fn escape_text(s: &str) -> String {
         let prev = i.checked_sub(1).map(|p| chars[p]);
         let escape = match c {
             '\\' | '*' | '_' | '`' | '[' | ']' => true,
+            '=' if !highlighting => false,
             '~' | '=' => next == Some(c) || prev == Some(c),
             '<' => chars[i + 1..].starts_with(&['h', 't', 't', 'p']),
             _ => false,
@@ -520,6 +522,7 @@ pub(crate) fn markdown(c: &Content) -> String {
 /// [`markdown`] with `more`, Markdown that shows nothing, at these positions
 /// in order.
 fn markdown_with(c: &Content, more: &[(usize, String)]) -> String {
+    let highlighting = super::highlighting();
     let chars: Vec<char> = c.text.chars().collect();
     let n = chars.len();
     let mut atoms = Vec::new();
@@ -566,6 +569,7 @@ fn markdown_with(c: &Content, more: &[(usize, String)]) -> String {
     let mut out = String::with_capacity(c.text.len() + 8);
     // Open marks with the delimiter each one was opened with.
     let mut open: Vec<(u8, &'static str)> = Vec::new();
+    let marked = |i: Option<usize>| i.and_then(|i| c.attr.get(i)).is_some_and(|a| a.has(MARK));
     // What follows a web address up to a space is read as part of it, a
     // backslash too.
     let mut address = false;
@@ -602,6 +606,9 @@ fn markdown_with(c: &Content, more: &[(usize, String)]) -> String {
                         more.peek().is_some_and(|(at, src)| *at == i + 1 && src.starts_with('['))
                             || c.attr.get(i + 1).is_some_and(|a| matches!(a.link.as_deref(), Some(Link::Url(_))))
                     }
+                    '=' if !highlighting => false,
+                    // Nor may it lengthen the `==` of a highlight.
+                    '=' if marked(Some(*i)) != marked(i.checked_sub(1)) || marked(Some(*i)) != marked(Some(i + 1)) => true,
                     '~' | '=' => next == Some(ch) || prev == Some(ch),
                     '<' => chars[i + 1..].starts_with(&['h', 't', 't', 'p']),
                     _ => false,
@@ -719,6 +726,10 @@ pub(super) fn escape_line_start(s: &str) -> Cow<'_, str> {
     let digits = body.bytes().take_while(u8::is_ascii_digit).count();
     let insert = if digits > 0 && matches!(body.as_bytes().get(digits), Some(b'.' | b')')) {
         Some(at + digits)
+    } else if body.starts_with("==") && !super::highlighting() && !body.trim_end().bytes().all(|b| b == b'=') {
+        // Highlighted text when that is on again. A line of nothing but `=`
+        // makes the one above a heading in other apps.
+        None
     } else if matches!(body.as_bytes().first(), Some(b'#' | b'>' | b'-' | b'+' | b'*' | b'|' | b'`' | b'~' | b'=' | b'_')) {
         Some(at)
     } else {
@@ -3242,6 +3253,15 @@ mod tests {
         assert_eq!(text_of(&c), "*Some\\* __bold__ text\n");
         assert_eq!(Doc::parse(&c.text).rich(key).content.text, "*Some* bold text");
         // A space typed after bold text with bold still on moves the marker.
+        for (text, range, want) in [
+            ("a=b", 2..3, "a\\===b=="), ("a=b", 0..2, "==a\\===b"), ("a=b", 1..2, "a==\\===b"), ("a = b", 0..5, "==a = b=="),
+        ] {
+            let c = set_mark(&Doc::parse(text), key, range.clone(), MARK, true);
+            assert_eq!(c.text, want);
+            let r = Doc::parse(&c.text).rich(key).content;
+            assert!(r.text == text && r.attr.iter().enumerate().all(|(i, a)| a.has(MARK) == range.contains(&i)));
+        }
+
         let doc = Doc::parse("**bold**");
         let c = edit(&doc, key, 4..4, " x", &Attr { marks: BOLD, ..Attr::default() });
         assert_eq!(text_of(&c), "**bold x**");

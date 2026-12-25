@@ -997,6 +997,9 @@ impl<'a> Writer<'a> {
             // How headings look anyway.
             *marks &= !BOLD;
         }
+        if !super::highlighting() {
+            *marks &= !MARK;
+        }
         inner.pre = look.pre.unwrap_or(ctx.pre);
         match tag {
             Tag::Inline | Tag::Bold | Tag::Italic | Tag::Strike | Tag::Mark | Tag::Code => {
