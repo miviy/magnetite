@@ -129,6 +129,11 @@ pub(crate) trait Surface {
     fn copy(&self, span: Span) -> String;
     /// Take `span` out. Returns where its start is now.
     fn delete(&mut self, span: Span) -> Pos;
+    /// Put a line break in place of `span`. Returns where the new line starts.
+    fn part(&mut self, span: Span) -> Pos {
+        let at = self.delete(span);
+        self.type_in(at, &[Typed::Enter])
+    }
     /// Empty the lines, leaving one to type in, indented as the first was.
     fn clear(&mut self, first: usize, last: usize) -> Pos;
     /// Put text in before `at`. Returns where it ends.
@@ -1411,8 +1416,7 @@ impl Vim {
                 }
                 let end = Pos::new(self.cursor.line, line.col(i + n));
                 if c == '\n' {
-                    let at = s.delete(Span::Chars(self.cursor, end));
-                    self.cursor = s.type_in(at, &[Typed::Enter]);
+                    self.cursor = s.part(Span::Chars(self.cursor, end));
                 } else {
                     s.rewrite(Span::Chars(self.cursor, end), &|text| cells_replaced(text, c));
                     self.cursor.col += n - 1;
@@ -1556,24 +1560,22 @@ impl Vim {
                 let Some(put) = self.read(register).filter(|r| self.fits(r, steps, s)) else { return };
                 let old = Register { text: s.copy(span), lines: whole };
                 let ends = whole && last + 1 >= s.lines();
-                let at = s.delete(span);
-                self.cursor = at;
                 let n = steps;
-                match (whole, put.lines) {
-                    // Every line was selected: the empty one left is typed in.
-                    (true, _) if ends && first == 0 => {
-                        s.put(at, &repeated(&put.text, n, if put.lines { "\n" } else { "" }));
-                    }
-                    (true, _) => self.put(&Register { lines: true, ..put }, n, !ends, false, s),
-                    (false, true) => {
-                        // Whole lines in the middle of one part it in two.
-                        let mid = s.type_in(at, &[Typed::Enter]);
-                        self.cursor = mid;
-                        self.put(&put, n, true, false, s);
-                    }
-                    (false, false) => {
+                if !whole && put.lines {
+                    // Whole lines in the middle of one part it in two.
+                    self.cursor = s.part(span);
+                    self.put(&put, n, true, false, s);
+                } else {
+                    let at = s.delete(span);
+                    self.cursor = at;
+                    if !whole {
                         let end = s.put(at, &repeated(&put.text, n, ""));
                         self.cursor = self.put_end(at, end, &put.text, s);
+                    } else if ends && first == 0 {
+                        // Every line was selected: the empty one left is typed in.
+                        s.put(at, &repeated(&put.text, n, if put.lines { "\n" } else { "" }));
+                    } else {
+                        self.put(&Register { lines: true, ..put }, n, !ends, false, s);
                     }
                 }
                 if !keep {

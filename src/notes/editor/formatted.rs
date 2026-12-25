@@ -1583,7 +1583,12 @@ impl Formatted {
             }
             None => self.typing(key, range.clone(), &insert, next.as_ref()),
         };
+        let caret = change.caret;
         let sel = |s: &Self| {
+            if !matches!(caret, Caret::Field(at, _) if at == key) {
+                // In the empty line below pictures left alone.
+                return s.resolve(caret);
+            }
             let gone = s.dropped(key, &want).map_or(0, str::len);
             Sel::field(key, after.start.saturating_sub(gone)..after.end.saturating_sub(gone))
         };
@@ -1630,11 +1635,14 @@ impl Formatted {
     /// The note with `insert` in place of `range`, in the style of `next`
     /// or else of the text around it.
     fn typing(&self, key: FieldKey, range: Range<usize>, insert: &str, next: Option<&Next>) -> rich::Change {
+        if insert.is_empty() {
+            return rich::delete(&self.doc, key, range);
+        }
         let Some(Next { marks, from, .. }) = next.filter(|next| !next.back) else {
             return rich::edit(&self.doc, key, range.clone(), insert, &typing_attr(&self.content, &range));
         };
         let spaces: String = self.content.text.chars().take(range.start).skip(*from).collect();
-        let spaces = if insert.is_empty() || !spaces.chars().all(char::is_whitespace) { "" } else { &spaces };
+        let spaces = if !spaces.chars().all(char::is_whitespace) { "" } else { &spaces };
         let start = range.start - spaces.chars().count();
         rich::edit(&self.doc, key, start..range.end, &format!("{spaces}{insert}"), &styled(&self.content, *marks, range.start))
     }
@@ -1704,7 +1712,7 @@ impl Formatted {
 
     /// Take characters `range` out of field `key`.
     fn cut(&mut self, cx: &mut Cx, key: FieldKey, range: Range<usize>, kind: EditKind) {
-        let change = rich::edit(&self.doc, key, range.clone(), "", &Attr::default());
+        let change = rich::delete(&self.doc, key, range.clone());
         let mut want = self.doc.rich(key).content.text;
         want.replace_range(rich::byte_of(&want, range.start)..rich::byte_of(&want, range.end), "");
         self.apply(cx, change.text, change.caret, kind);
@@ -2029,6 +2037,22 @@ impl Formatted {
             ui.ctx().request_repaint();
         }
         picked
+    }
+
+    /// Text typed after a command that left the caret where no field takes it
+    /// (a picture) waits for the next frame, which handles it.
+    fn wait_for_field(&mut self, ui: &egui::Ui, from: usize) {
+        if matches!(self.sel.focus, Focus::Field(_)) {
+            return;
+        }
+        let later = ui.input_mut(|input| {
+            let text = input.events.iter().skip(from).position(|e| matches!(e, Event::Text(_)))?;
+            Some(input.events.split_off(from + text))
+        });
+        if let Some(later) = later {
+            self.deferred.splice(0..0, later);
+            ui.ctx().request_repaint();
+        }
     }
 
     /// Handle one command event; `false` hands it to the `TextEdit`.
@@ -3669,7 +3693,13 @@ impl Formatted {
         // waiting for the next frame, must see this typing in the note.
         if let Some(before) = before {
             if self.buf != self.content.text && !cx.composing {
+                let was = self.focus_id(cx.base);
                 self.commit(cx, before);
+                let now = self.focus_id(cx.base);
+                if now != was && ui.memory(|m| m.has_focus(was)) {
+                    // On another line now, which the next keys go to.
+                    ui.memory_mut(|m| m.request_focus(now));
+                }
             }
         }
         for action in actions {
@@ -4110,7 +4140,9 @@ pub(super) fn show(
                 match shortcut.and_then(toolbar::for_shortcut) {
                     Some(a) => action = action.or(Some(a)),
                     None => {
-                        if !f.handle(&event, &mut cx) {
+                        if f.handle(&event, &mut cx) {
+                            f.wait_for_field(ui, at);
+                        } else {
                             // The TextEdit's own key: back where it was.
                             ui.input_mut(|i| i.events.insert(at.min(i.events.len()), event));
                         }
@@ -5036,6 +5068,89 @@ mod tests {
         h.key(Modifiers::COMMAND, Key::B);
         h.frame(vec![Event::Paste("x\ny".into())]);
         assert_eq!(h.note.text, "**ab** x\ny**cd**");
+    }
+
+    #[test]
+    fn pictures_stay_when_the_text_beside_them_goes() {
+        // `|` where the selection starts and ends.
+        let after = |text: &str, act: &dyn Fn(&mut H)| {
+            let mut h = H::new(&text.replace('|', ""));
+            let ends: Vec<usize> = text.match_indices('|').enumerate().map(|(i, (at, _))| at - i).collect();
+            let at = |h: &H, i: usize| match h.f().doc.locate(ends[i]) {
+                Caret::Field(key, at) => Spot::new(key, at),
+                _ => panic!("a place in the text"),
+            };
+            let (a, b) = (at(&h, 0), at(&h, 1));
+            h.ed.rich.select_spots(a, b);
+            h.frame(Vec::new());
+            act(&mut h);
+            let new = h.note.text.clone();
+            h.key(Modifiers::COMMAND, Key::Z);
+            assert_eq!(h.note.text, text.replace('|', ""), "undone");
+            new
+        };
+        let key = |k: Key| move |h: &mut H| h.key(Modifiers::NONE, k);
+        let paste = |s: &'static str| move |h: &mut H| h.frame(vec![Event::Paste(s.into())]);
+        let all = |text: &str| {
+            let cut = |h: &mut H| h.frame(vec![Event::Cut]);
+            let typed = |h: &mut H| typed_slowly(h, "cd");
+            [
+                after(text, &key(Key::Backspace)),
+                after(text, &cut),
+                after(text, &key(Key::Enter)),
+                after(text, &typed),
+                after(text, &paste("p")),
+                after(text, &paste("- p\n- q")),
+            ]
+        };
+        // Alone they are on a line of their own, beside an empty one.
+        let (up, low) = ("![](a.png)\n", "\n![](a.png)");
+        assert_eq!(all("|b|![](a.png)"), [low, low, low, "cd![](a.png)", "p![](a.png)", "- p\n- q\n![](a.png)"]);
+        assert_eq!(all("![](a.png)|b|"), [up, up, up, "![](a.png)cd", "![](a.png)p", "![](a.png)\n- p\n- q"]);
+        assert_eq!(all("|x\ny| ![](a.png)"), [low, low, "\n\n![](a.png)", "cd\n![](a.png)", "p\n![](a.png)", "- p\n- q\n![](a.png)"]);
+        assert_eq!(all(" |x\ny| ![](a.png)"), all("|x\ny| ![](a.png)"));
+        assert_eq!(all(" ![](a.png)|x\ny|"), [up, up, "![](a.png)\n\n", "![](a.png)\ncd", "![](a.png)\np", "![](a.png)\n- p\n- q"]);
+        // Backspace held in front of one doesn't reach it, and typing goes on
+        // where the text was, also right away.
+        for (text, held) in [("ab![](a.png)", low), ("z\nab![](a.png)", "z\n![](a.png)")] {
+            let mut h = H::new(text);
+            let end = Spot::new(FieldKey::body(text.lines().count() - 1), 2);
+            h.ed.rich.select_spots(end, end);
+            h.frame(Vec::new());
+            for _ in 0..3 {
+                h.key(Modifiers::NONE, Key::Backspace);
+            }
+            assert_eq!(h.note.text, held);
+        }
+        let mut h = H::new("b![](a.png)");
+        let end = Spot::new(FieldKey::body(0), 1);
+        h.ed.rich.select_spots(end, end);
+        h.frame(Vec::new());
+        h.frame(vec![press(Key::Backspace, Modifiers::NONE)]);
+        h.frame(vec![Event::Text("c".into())]);
+        h.frame(Vec::new());
+        assert_eq!(h.note.text, "c\n![](a.png)");
+        // Below one too, with keys in the same frame or one a frame.
+        let keys = || [press(Key::Backspace, Modifiers::NONE), press(Key::Enter, Modifiers::NONE), Event::Text("d".into())];
+        for at_once in [true, false] {
+            let mut h = H::new("![](a.png)b\nzz");
+            h.ed.rich.select_spots(end, end);
+            h.frame(Vec::new());
+            if at_once {
+                h.frame(keys().into());
+            } else {
+                keys().into_iter().for_each(|e| h.frame(vec![e]));
+            }
+            (0..4).for_each(|_| h.frame(Vec::new()));
+            assert_eq!(h.note.text, "![](a.png)\n\nd\nzz", "at once: {at_once}");
+        }
+        // Also text right after a key that leaves the caret on the picture.
+        let mut h = H::new("- ![](a.png)b");
+        h.ed.rich.select_spots(end, end);
+        h.frame(Vec::new());
+        h.frame(vec![press(Key::Backspace, Modifiers::NONE), press(Key::Backspace, Modifiers::NONE), Event::Text("d".into())]);
+        (0..4).for_each(|_| h.frame(Vec::new()));
+        assert_eq!(h.note.text, "![](a.png)\nd");
     }
 
     #[test]

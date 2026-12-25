@@ -195,9 +195,8 @@ fn joined_line(doc: &Doc, start: Spot, end: Spot) -> String {
             cands.push(format!("{}{}", &up_src[..a], &low_src[b..]));
         }
     }
-    let mut kept = left_before(&up_rich, start.at);
-    kept.extend(left_after(&low_rich, end.at).into_iter().map(|(at, src)| (start.at + at, src)));
-    left_line(doc, parts, key, &prefix, want, start.at, kept, cands)
+    let after = left_after(&low_rich, end.at).into_iter().map(|(at, src)| (start.at + at, src)).collect();
+    left_line(doc, parts, key, &prefix, want, start.at, [left_before(&up_rich, start.at), after], cands)
 }
 
 /// The links and pictures without text that stay in a line cut from `at` to
@@ -212,7 +211,7 @@ fn left_after(line: &Rich, at: usize) -> Vec<(usize, String)> {
 }
 
 /// Line `key` once only `want` is left of it, cut at `at`, with `kept`, the
-/// links and pictures without text.
+/// links and pictures without text before and after the cut.
 #[allow(clippy::too_many_arguments)]
 fn left_line(
     doc: &Doc,
@@ -221,14 +220,18 @@ fn left_line(
     prefix: &str,
     mut want: Content,
     at: usize,
-    kept: Vec<(usize, String)>,
+    kept: [Vec<(usize, String)>; 2],
     mut cands: Vec<String>,
 ) -> String {
     let suffix = &doc.src[parts.content.end..doc.blocks[key.block].range.end];
-    let mut empties = Empties::just(kept);
+    let below = !kept[0].is_empty();
+    let mut empties = Empties::just(kept.concat());
     let mut cut = at..at;
     if !doc.keeps_lead(key) {
         super::drop_lead(&mut want, &mut cands, &mut cut, &mut empties);
+    }
+    if let Some(pictures) = super::pictures_alone(parts.style, &want, &empties.kept) {
+        return super::beside(&pictures, below, doc.newline);
     }
     let want = want.normalized();
     let with = |want: &Content| line_with(prefix, suffix, parts.style, want, &empties, &cands);
@@ -273,9 +276,9 @@ pub(crate) fn delete_span(doc: &Doc, span: &Span) -> Change {
         let Some(parts) = doc.line(cut.key.block) else { return String::new() };
         let (rich, src) = (doc.rich(cut.key), doc.field_source(cut.key));
         let (want, kept) = if from_start {
-            (rich.content.slice(cut.at..rich.len()), left_after(&rich, cut.at))
+            (rich.content.slice(cut.at..rich.len()), [Vec::new(), left_after(&rich, cut.at)])
         } else {
-            (rich.content.slice(0..cut.at), left_before(&rich, cut.at))
+            (rich.content.slice(0..cut.at), [left_before(&rich, cut.at), Vec::new()])
         };
         let cands = rich.gap(cut.at).into_iter().map(|p| if from_start { &src[p..] } else { &src[..p] }.to_owned()).collect();
         let prefix = &doc.src[doc.blocks[cut.key.block].range.start..parts.content.start];
@@ -293,6 +296,11 @@ pub(crate) fn delete_span(doc: &Doc, span: &Span) -> Change {
         (Rest::Nothing, Rest::Nothing) => String::new(),
     };
     let at = doc.blocks[first].range.start;
+    let mut caret = Caret::Field(FieldKey::body(first), if kept { start.at } else { 0 });
+    if let Some(pictures) = new.split(nl).next().filter(|line| doc.line(first).is_some() && super::pictures_line(line)) {
+        // In the empty line below pictures left alone.
+        caret = Caret::Source(at + pictures.len() + nl.len());
+    }
     let mut text = format!("{}{new}{}", &doc.src[..at], &doc.src[doc.blocks[last].range.end..]);
     let numbered = |b: usize| doc.line(b).is_some_and(|p| p.style.list == Some(List::Number));
     if numbered(first) || numbered(last) {
@@ -301,7 +309,7 @@ pub(crate) fn delete_span(doc: &Doc, span: &Span) -> Change {
         let from = if first > 0 && numbered(first - 1) { line - 1 } else { line };
         text = renumber(&text, from);
     }
-    Change { text, caret: Caret::Field(FieldKey::body(first), if kept { start.at } else { 0 }) }
+    Change { text, caret }
 }
 
 /// The note with the cells in `rows` and `cols` of table `block` emptied.
@@ -394,9 +402,10 @@ pub(crate) fn paste_items(doc: &Doc, key: FieldKey, range: Range<usize>, pasted:
     let joining = joining(doc, key, pasted)?;
     let target = doc.line(key.block)?;
     if !range.is_empty() {
-        let without = super::edit(doc, key, range.clone(), "", &super::Attr::default());
-        return paste_items(&Doc::parse(&without.text), key, range.start..range.start, pasted)
-            .or_else(|| Some(super::paste(&Doc::parse(&without.text), key, range.start..range.start, pasted)));
+        let without = super::delete(doc, key, range);
+        let Caret::Field(key, at) = without.caret else { return None };
+        let without = Doc::parse(&without.text);
+        return paste_items(&without, key, at..at, pasted).or_else(|| Some(super::paste(&without, key, at..at, pasted)));
     }
     if range.start > 0 || !pasted.contains('\n') {
         return Some(super::paste(doc, key, range, joining));

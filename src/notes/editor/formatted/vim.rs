@@ -610,6 +610,18 @@ impl Surface for Page<'_, '_> {
         }
     }
 
+    fn part(&mut self, part: Part) -> Pos {
+        let count = Surface::lines(self);
+        let at = self.delete(part);
+        if Surface::lines(self) > count {
+            // Pictures left alone are on a line of their own already, above
+            // or below the caret's.
+            let above = matches!(part, Part::Chars(from, _) if from.line < at.line);
+            return if above { at } else { Pos::new(at.line + 1, 0) };
+        }
+        self.type_in(at, &[Typed::Enter])
+    }
+
     fn clear(&mut self, first: usize, last: usize) -> Pos {
         // What the first one is stays; the others go.
         let rest = match self.ln(first) {
