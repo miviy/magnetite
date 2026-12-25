@@ -1,5 +1,5 @@
 //! Read-only rendering with live checkboxes and explicitly activated links.
-use std::ops::Range;
+use std::{ops::Range, sync::Arc};
 
 use super::{classify, fenced_line, inline, lists::Nesting, Block, Face, Fences, Ink, List, Span, Style};
 use crate::model::ImageDisplay;
@@ -8,7 +8,7 @@ use crate::notes::images::{
     view::{self, Embed, Pictures, Request},
 };
 use crate::notes::paper;
-use eframe::egui::{self, text::LayoutJob, Align, CursorIcon, Label, Layout, Response, Sense};
+use eframe::egui::{self, text::LayoutJob, Align, CursorIcon, Galley, Label, Layout, Response, Sense};
 
 #[derive(Default)]
 pub(crate) struct ResponseData {
@@ -43,7 +43,20 @@ pub(crate) struct Out<'r, 'p> {
     note: &'r str,
     /// In a table, images are links, so each cell stays one line.
     table: bool,
+    /// The table cell being drawn.
+    cell: Cell,
 }
+
+/// How a table cell's text sits in its column.
+#[derive(Clone, Copy, Default)]
+struct Cell {
+    align: Align,
+    /// The column's width, once it is known.
+    width: f32,
+    /// How wide the text is by itself.
+    natural: f32,
+}
+
 
 /// An image link's text: its alt text without a width, or its file name.
 fn image_label(alt: &str, embed: &Embed) -> String {
@@ -162,6 +175,8 @@ fn linked_label(ui: &mut egui::Ui, mut job: LayoutJob, links: &[(Range<usize>, T
     job.wrap.max_width = ui.available_width().max(1.0);
     // Laid out here so its rows can be ruled; the label keeps it as it is.
     let galley = ui.fonts_mut(|fonts| fonts.layout_job(job));
+    out.cell.natural = galley.size().x;
+    let galley = aligned(galley, out.cell.align, out.cell.width);
     if links.is_empty() {
         let response = ui.add(Label::new(galley.clone()));
         if let Some(rules) = &mut out.data.rules {
@@ -314,8 +329,45 @@ pub(super) fn decode_pipes(cell: &str) -> std::borrow::Cow<'_, str> {
 pub(super) fn separator_row(line: &str) -> bool {
     table_cells(line).all(|c| {
         let s = c.trim().trim_matches(':');
-        s.len() >= 3 && s.bytes().all(|c| c == b'-')
+        !s.is_empty() && s.bytes().all(|c| c == b'-')
     })
+}
+
+/// Where the columns of a table are, as its divider row says: `:---` left,
+/// `:---:` centred, `---:` right, and left where it says nothing.
+pub(super) fn column_aligns(divider: &str) -> Vec<Align> {
+    table_cells(divider)
+        .map(|cell| {
+            let cell = cell.trim();
+            match (cell.starts_with(':'), cell.ends_with(':')) {
+                (true, true) => Align::Center,
+                (false, true) => Align::Max,
+                _ => Align::Min,
+            }
+        })
+        .collect()
+}
+
+/// `galley`, laid out from the left in `width`, with its lines at `align`.
+/// Its place stays that of the whole width, so nothing else has to know: a
+/// `LayoutJob`'s own `halign` puts lines on both sides of its origin instead.
+/// Spaces at the end of a line hang past it.
+pub(crate) fn aligned(mut galley: Arc<Galley>, align: Align, width: f32) -> Arc<Galley> {
+    if align == Align::Min || !width.is_finite() {
+        return galley;
+    }
+    let out = Arc::make_mut(&mut galley);
+    let (mut right, mut drawn) = (0.0_f32, egui::Rect::NOTHING);
+    for row in &mut out.rows {
+        let spaces: f32 = row.glyphs.iter().rev().take_while(|g| g.chr.is_whitespace()).map(|g| g.advance_width).sum();
+        let room = (width - (row.size.x - spaces)).max(0.0) * align.to_factor();
+        row.pos.x += (room * out.pixels_per_point).round() / out.pixels_per_point;
+        right = right.max(row.pos.x + row.size.x - spaces);
+        drawn |= row.visuals.mesh_bounds.translate(row.pos.to_vec2());
+    }
+    out.rect.max.x = right;
+    out.mesh_bounds = drawn;
+    galley
 }
 
 /// The reading view of `text`. Links for which `broken` returns true (given
@@ -336,7 +388,7 @@ pub(crate) fn render(
     broken: &dyn Fn(&str) -> bool,
     pics: Option<&mut Pictures<'_>>,
 ) -> ResponseData {
-    let mut out = Out { data: ResponseData::default(), pics, broken, note: text, table: false };
+    let mut out = Out { data: ResponseData::default(), pics, broken, note: text, table: false, cell: Cell::default() };
     let pitch = style.line_height(ui);
     let ruled = page.is_some();
     let zoom = style.zoom;
@@ -490,6 +542,25 @@ pub(crate) fn render(
                         let cols = table_cells(line).count();
                         let space = ui.available_width() / cols.max(1) as f32;
                         out.table = true;
+                        let aligns = match input.peek() {
+                            Some((_, divider)) if style.columns => column_aligns(divider),
+                            _ => Vec::new(),
+                        };
+                        // A column is as wide as its widest cell, which is
+                        // known once all are drawn: an aligned table is drawn
+                        // again when that changes, before anything shows.
+                        let widths_id = ui.id().with(("md-table-columns", index));
+                        let is_aligned = aligns.iter().any(|&a| a != Align::Min);
+                        let known: Vec<f32> = match is_aligned {
+                            true => ui.data(|d| d.get_temp(widths_id)).unwrap_or_default(),
+                            false => Vec::new(),
+                        };
+                        let mut widths = vec![0.0_f32; if is_aligned { cols } else { 0 }];
+                        let cell_at = |col: usize| Cell {
+                            align: aligns.get(col).copied().unwrap_or_default(),
+                            width: known.get(col).copied().unwrap_or(0.0),
+                            natural: 0.0,
+                        };
                         // On paper the rules mark the rows instead of stripes.
                         egui::Grid::new(("md-table", index))
                             .striped(!ruled)
@@ -499,8 +570,12 @@ pub(crate) fn render(
                                 let mut bottom = f32::NEG_INFINITY;
                                 // Cells stay slices of the note, so their
                                 // images are found in it.
-                                for cell in table_cells(line) {
+                                for (col, cell) in table_cells(line).enumerate() {
+                                    out.cell = cell_at(col);
                                     let r = paragraph_with(ui, cell.trim(), Block::Plain, style, &mut out, true);
+                                    if let Some(w) = widths.get_mut(col) {
+                                        *w = w.max(out.cell.natural);
+                                    }
                                     bottom = bottom.max(r.rect.bottom());
                                 }
                                 ui.end_row();
@@ -515,8 +590,12 @@ pub(crate) fn render(
                                 {
                                     offset += row.chars().count();
                                     let mut bottom = f32::NEG_INFINITY;
-                                    for cell in table_cells(row).take(cols) {
+                                    for (col, cell) in table_cells(row).take(cols).enumerate() {
+                                        out.cell = cell_at(col);
                                         let r = paragraph(ui, cell.trim(), Block::Plain, style, &mut out);
+                                        if let Some(w) = widths.get_mut(col) {
+                                            *w = w.max(out.cell.natural);
+                                        }
                                         bottom = bottom.max(r.rect.bottom());
                                     }
                                     ui.end_row();
@@ -526,6 +605,12 @@ pub(crate) fn render(
                                 }
                             });
                         out.table = false;
+                        out.cell = Cell::default();
+                        if widths != known {
+                            ui.data_mut(|d| d.insert_temp(widths_id, widths));
+                            ui.ctx().request_discard("table column widths");
+                            ui.ctx().request_repaint();
+                        }
                     }
                     Block::Plain if line.trim().is_empty() => {
                         ui.add_space(if ruled { pitch } else { style.size * 0.4 });
@@ -594,6 +679,8 @@ mod tests {
         assert_eq!(table_cells("| Name ||").map(str::trim).collect::<Vec<_>>(), ["Name", ""]);
         assert_eq!(table_cells("| --- |").count(), 1);
         assert!(separator_row("| --- | --- |"));
+        // One dash is enough, as in GitHub's Markdown.
+        assert!(separator_row("|:-:|-|") && !separator_row("| | - |") && !separator_row("|:|-|"));
     }
 
     #[test]

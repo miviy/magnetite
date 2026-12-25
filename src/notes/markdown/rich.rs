@@ -13,12 +13,12 @@
 use super::{
     classify, fence_depth, fenced_line, inline,
     lists::{self, Nesting},
-    reading::{decode_pipes, escaped_at, separator_row, table_cells},
+    reading::{column_aligns, decode_pipes, escaped_at, separator_row, table_cells},
     Block, Face, Fences, Ink, List, Style,
 };
 use crate::notes::images::links::{apply, Edit};
 use crate::notes::lines;
-use eframe::egui::TextFormat;
+use eframe::egui::{Align, TextFormat};
 use std::{borrow::Cow, ops::Range, rc::Rc};
 
 pub(crate) mod insert;
@@ -926,6 +926,8 @@ pub(crate) struct Table {
     /// The header first, then the body rows.
     pub rows: Vec<Row>,
     pub cols: usize,
+    /// Where each column's text is, from the divider row.
+    pub aligns: Vec<Align>,
 }
 
 #[derive(Clone, Debug)]
@@ -1073,7 +1075,7 @@ impl Doc {
                         }
                         blocks.push(Blk {
                             range: lines[i].start..lines[j - 1].end,
-                            kind: Kind::Table(Table { rows, cols: header }),
+                            kind: Kind::Table(Table { rows, cols: header, aligns: column_aligns(&text[lines[i + 1].clone()]) }),
                         });
                         i = j;
                         continue;
@@ -3062,7 +3064,7 @@ pub(crate) fn apply_shortcut(doc: &Doc, block: usize, style: LineStyle, used: us
 
 
 /// Table edits.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum TableOp {
     /// Insert an empty row before row `n` (rows count the header as 0).
     InsertRow(usize),
@@ -3070,6 +3072,8 @@ pub(crate) enum TableOp {
     /// Insert an empty column before column `n`.
     InsertCol(usize),
     DeleteCol(usize),
+    /// Put columns left, centred or right.
+    Align(Range<usize>, Align),
     Delete,
 }
 
@@ -3133,6 +3137,29 @@ pub(crate) fn table_op(doc: &Doc, block: usize, op: TableOp) -> Option<Change> {
             out.push_str(&doc.src[b.range.end..]);
             let col = if insert { c } else { c.min(cols - 2) };
             Some(Change { text: out, caret: Caret::Field(FieldKey { block, row: 0, col }, 0) })
+        }
+        TableOp::Align(of, align) => {
+            // Only those columns' cells of the divider row change.
+            let line = doc.src[b.range.clone()].split_inclusive('\n').next()?.len() + b.range.start;
+            let divider = doc.src[line..b.range.end].lines().next()?;
+            let mut text = doc.src.clone();
+            for (col, raw) in cell_spans(divider).into_iter().enumerate().rev() {
+                if !of.contains(&col) || t.aligns.get(col).is_none_or(|&now| now == align) {
+                    continue;
+                }
+                let cell = &divider[raw.clone()];
+                let old = cell.trim();
+                let at = line + raw.start + (cell.len() - cell.trim_start().len());
+                let (left, right) = match align {
+                    Align::Min => ("", ""),
+                    Align::Center => (":", ":"),
+                    Align::Max => ("", ":"),
+                };
+                // As wide as it was, for tables lined up in the source.
+                let dashes = "-".repeat(old.len().saturating_sub(left.len() + right.len()).max(3));
+                text.replace_range(at..at + old.len(), &format!("{left}{dashes}{right}"));
+            }
+            Some(Change { text, caret: Caret::Field(FieldKey { block, row: 0, col: of.start }, 0) })
         }
         TableOp::Delete => Some(remove_block(doc, block)),
     }
@@ -3389,6 +3416,24 @@ mod tests {
         assert!(table_op(&doc, 0, TableOp::DeleteRow(0)).is_none());
         let doc = Doc::parse(&format!("{text}\nafter"));
         assert_eq!(table_op(&doc, 0, TableOp::Delete).unwrap().text, "after");
+    }
+
+    #[test]
+    fn aligning_a_column_changes_only_its_divider_cell() {
+        let op = |text: &str, of: Range<usize>, align| table_op(&Doc::parse(text), 0, TableOp::Align(of, align)).unwrap().text;
+        let text = "|a |b| c |\r\n| ----- |---|:-: |\r\n| 1|2 \\| x| 3 |\r\nend";
+        assert_eq!(Doc::parse(text).table(0).unwrap().aligns, [Align::Min, Align::Min, Align::Center]);
+        assert_eq!(op(text, 0..1, Align::Center), text.replace("-----", ":---:"));
+        assert_eq!(op(text, 0..1, Align::Max), text.replace("-----", "----:"));
+        assert_eq!(op(text, 1..2, Align::Max), text.replace("|---|", "|---:|"));
+        assert_eq!(op(text, 1..3, Align::Min), text.replace(":-: ", "--- "));
+        // Where it already is, nothing changes, also when left is spelled out.
+        assert_eq!(op(text, 2..9, Align::Center), text);
+        assert_eq!(op("|a|b|\n|:--|--:|", 0..1, Align::Min), "|a|b|\n|:--|--:|");
+        // Other changes of columns keep it.
+        let doc = Doc::parse("| a | b |\n| :-: | --: |\n| 1 | 2 |");
+        assert_eq!(table_op(&doc, 0, TableOp::InsertCol(1)).unwrap().text, "| a |  | b |\n| :-: | --- | --: |\n| 1 |  | 2 |");
+        assert_eq!(table_op(&doc, 0, TableOp::DeleteCol(0)).unwrap().text, "| b |\n| --: |\n| 2 |");
     }
 
     #[test]
@@ -3695,7 +3740,7 @@ mod tests {
         let text = "| a | b\n| --- | ---\n| x | y\\";
         let y = FieldKey { block: 0, row: 1, col: 1 };
         for (op, want_col) in [(TableOp::InsertCol(2), 1), (TableOp::DeleteCol(0), 0)] {
-            let c = table_op(&Doc::parse(text), 0, op).unwrap();
+            let c = table_op(&Doc::parse(text), 0, op.clone()).unwrap();
             let after = Doc::parse(&c.text);
             let key = FieldKey { col: want_col, ..y };
             assert_eq!(after.rich(key).content.text, "y\\", "{op:?}: {}", c.text);

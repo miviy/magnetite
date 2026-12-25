@@ -58,7 +58,7 @@ use crate::notes::{
     },
     lines::{self, Case},
     markdown::{
-        self, commands, from_html,
+        self, aligned, commands, from_html,
         rich::{
             self, insert,
             look::{self, Restyle, Target},
@@ -396,13 +396,20 @@ impl Layouts {
     }
 
     fn get(&mut self, ui: &egui::Ui, key: u64, job: impl FnOnce() -> LayoutJob) -> Arc<Galley> {
+        self.get_aligned(ui, key, Align::Min, job)
+    }
+
+    /// The same with its lines at `align` in the job's width.
+    fn get_aligned(&mut self, ui: &egui::Ui, key: u64, align: Align, job: impl FnOnce() -> LayoutJob) -> Arc<Galley> {
         self.used += 1;
         if let Some((galley, used)) = self.map.get_mut(&key) {
             *used = self.frame;
             self.used_bytes += galley.text().len();
             return Arc::clone(galley);
         }
-        let galley = ui.fonts_mut(|f| f.layout_job(job()));
+        let job = job();
+        let width = job.wrap.max_width;
+        let galley = aligned(ui.fonts_mut(|f| f.layout_job(job)), align, width);
         self.used_bytes += galley.text().len();
         self.put(key, Arc::clone(&galley));
         galley
@@ -446,7 +453,7 @@ fn hash_of(value: impl Hash) -> u64 {
 
 /// What a field's layout is kept under in [`Layouts`].
 fn layout_id(source: &str, look: Look, wrap: f32, hits: &[(Range<usize>, bool)], links: Option<u64>) -> u64 {
-    hash_of((source, look.strong, look.mono, look.language.map(|l| l.id), look.kind, wrap.to_bits(), hits, links))
+    hash_of((source, look.strong, look.mono, look.language.map(|l| l.id), look.kind, look.align, wrap.to_bits(), hits, links))
 }
 
 /// How a field's text is drawn.
@@ -458,6 +465,8 @@ struct Look {
     /// Code: monospace, in the colours of `language`.
     mono: bool,
     language: Option<&'static Language>,
+    /// Where a table column's text is.
+    align: Align,
 }
 
 /// A field's place in its block (relative to the column's top-left).
@@ -497,7 +506,7 @@ enum Deco {
     /// Column and row edges; `blank`: what a cell a short row leaves out
     /// shows (it has no geometry of its own, see [`Geo::field`]); `pad`: the
     /// space around a cell's text.
-    Table { cols: Vec<f32>, rows: Vec<f32>, blank: Arc<Galley>, pad: Vec2 },
+    Table { cols: Vec<f32>, rows: Vec<f32>, blank: Arc<Galley>, pad: Vec2, aligns: Vec<Align> },
     Code(CodeDeco),
     Rule,
     /// A line of nothing but pictures.
@@ -533,16 +542,17 @@ impl Geo {
         if let Ok(i) = self.fields.binary_search_by_key(&key, |f| f.key) {
             return Some(Cow::Borrowed(&self.fields[i]));
         }
-        let Deco::Table { cols, rows, blank, pad: cell_pad } = &self.deco else { return None };
+        let Deco::Table { cols, rows, blank, pad: cell_pad, aligns } = &self.deco else { return None };
         let (&left, &right) = (cols.get(key.col)?, cols.get(key.col + 1)?);
         let (&top, &bottom) = (rows.get(key.row)?, rows.get(key.row + 1)?);
         let (pad, wrap) = cell_inset(right - left, cell_pad.x);
+        let look = cell_look(key.row, aligns.get(key.col).copied());
         Some(Cow::Owned(FieldGeo {
             key,
             text: vec2(left + pad, top + cell_pad.y),
             wrap,
-            galley: Arc::clone(blank),
-            look: cell_look(key.row),
+            galley: aligned(Arc::clone(blank), look.align, wrap),
+            look,
             hit: Rect::from_min_max(egui::pos2(left, top), egui::pos2(right, bottom)),
             hits: Vec::new(),
             view: None,
@@ -587,8 +597,8 @@ fn cell_inset(width: f32, pad: f32) -> (f32, f32) {
     (pad, (width - 2.0 * pad).max(1.0))
 }
 
-fn cell_look(row: usize) -> Look {
-    Look { kind: Block::Plain, strong: row == 0, mono: false, language: None }
+fn cell_look(row: usize, align: Option<Align>) -> Look {
+    Look { kind: Block::Plain, strong: row == 0, mono: false, language: None, align: align.unwrap_or_default() }
 }
 
 /// A picture, or for an image shown as a link, its label (relative to the
@@ -870,7 +880,7 @@ impl Formatted {
         let gen = if !look.mono && source.contains('[') { marks.gen } else { None };
         let id = layout_id(source, look, wrap, hits, gen);
         let doc = &self.doc;
-        self.layouts.get(ui, id, || {
+        self.layouts.get_aligned(ui, id, look.align, || {
             if look.mono {
                 return code_job(source, look, style, wrap, hits);
             }
@@ -940,7 +950,7 @@ impl Formatted {
                     };
                     let below = if s.heading > 0 { size * 0.2 } else { 0.0 };
                     let pad = (size * 0.12).round();
-                    let look = Look { kind: text_kind(s), strong: false, mono: false, language: None };
+                    let look = Look { kind: text_kind(s), strong: false, mono: false, language: None, align: Align::Min };
                     let galley = self.field_galley(ui, style, key, look, wrap, &[], marks);
                     let height = above + pad + galley.size().y + pad + below;
                     let hit = Rect::from_min_size(Pos2::ZERO, vec2(width, height));
@@ -955,18 +965,19 @@ impl Formatted {
                 Kind::Table(t) => {
                     let cols = t.cols.max(1);
                     let cell_pad = CELL_PAD * style.zoom;
+                    let aligns = if style.columns { t.aligns } else { Vec::new() };
                     // Only the cells there are: one a short row leaves out
                     // is empty, as wide as its padding.
                     let mut natural = vec![2.0 * cell_pad.x; cols];
                     for (r, row) in t.rows.iter().enumerate() {
                         for (c, w) in natural.iter_mut().enumerate().take(row.cells.len()) {
                             let key = FieldKey { block: i, row: r, col: c };
-                            let g = self.field_galley(ui, style, key, cell_look(r), f32::INFINITY, &[], marks);
+                            let g = self.field_galley(ui, style, key, cell_look(r, None), f32::INFINITY, &[], marks);
                             *w = w.max(g.size().x + 2.0 * cell_pad.x);
                         }
                     }
                     let blank = self.layouts.get(ui, hash_of(("blank cell", style.size.to_bits())), || {
-                        field_job("", &[], cell_look(1), style, 1.0, &[], marks.broken)
+                        field_job("", &[], cell_look(1, None), style, 1.0, &[], marks.broken)
                     });
                     let widths = column_widths(&natural, width, size * 3.0);
                     let mut xs = vec![0.0];
@@ -982,7 +993,7 @@ impl Formatted {
                         let start = fields.len();
                         for c in 0..row.cells.len().min(cols) {
                             let key = FieldKey { block: i, row: r, col: c };
-                            let look = cell_look(r);
+                            let look = cell_look(r, aligns.get(c).copied());
                             let (pad, wrap) = cell_inset(widths[c], cell_pad.x);
                             let galley = self.field_galley(ui, style, key, look, wrap, &[], marks);
                             row_h = row_h.max(galley.size().y + 2.0 * cell_pad.y);
@@ -1005,7 +1016,7 @@ impl Formatted {
                     }
                     let rows: Vec<f32> = ys.iter().map(|y| y + top).collect();
                     let height = top + ys.last().copied().unwrap_or(0.0) + TABLE_STRIP;
-                    Geo { top: y, height, fields, deco: Deco::Table { cols: xs, rows, blank, pad: cell_pad }, tiles: Vec::new() }
+                    Geo { top: y, height, fields, deco: Deco::Table { cols: xs, rows, blank, pad: cell_pad, aligns }, tiles: Vec::new() }
                 }
                 Kind::Code(_) | Kind::Raw => {
                     let key = FieldKey::body(i);
@@ -1014,7 +1025,7 @@ impl Formatted {
                         _ => None,
                     };
                     let language = info.as_deref().and_then(syntax::of_block);
-                    let look = Look { kind: Block::Plain, strong: false, mono: true, language };
+                    let look = Look { kind: Block::Plain, strong: false, mono: true, language, align: Align::Min };
                     let code = if info.is_some() { style.code } else { style.code.bare() };
                     let source = self.doc.field_range(key).map_or("", |r| &self.doc.src[r]);
                     let frame = code.frame(ui, width, source);
@@ -3324,7 +3335,8 @@ impl Formatted {
                         let attrs: Cow<'_, [Attr]> =
                             if same { Cow::Borrowed(&content.attr) } else { Cow::Owned(provisional(content, text, pending)) };
                         let hits = if same { field_hits.as_slice() } else { &[] };
-                        ui.fonts_mut(|fonts| fonts.layout_job(field_job(text, &attrs, look, style, wrap, hits, broken)))
+                        let galley = ui.fonts_mut(|fonts| fonts.layout_job(field_job(text, &attrs, look, style, wrap, hits, broken)));
+                        aligned(galley, look.align, wrap)
                     };
                     let base_font = format_for(style, look, &Attr::default()).font_id;
                     // Code that scrolls sideways is as wide as it is, with
@@ -3539,6 +3551,23 @@ impl Formatted {
                         }
                         if ui.button("Insert column right").clicked() {
                             op = Some(TableOp::InsertCol(key.col + 1));
+                        }
+                        if let Deco::Table { aligns, .. } = &g.deco {
+                            if style.columns {
+                                ui.separator();
+                                // With cells selected, the columns of all of them.
+                                let cols = match span {
+                                    Some(s) if s.in_field(key, true).is_some() => s.cells().map(|(_, cols)| cols),
+                                    _ => None,
+                                };
+                                let cols = cols.unwrap_or(key.col..key.col + 1);
+                                let now = |align| cols.clone().all(|c| aligns.get(c) == Some(&align));
+                                for (align, label) in [(Align::Min, "Align left"), (Align::Center, "Align centre"), (Align::Max, "Align right")] {
+                                    if ui.add(egui::Button::new(label).selected(now(align))).clicked() {
+                                        op = Some(TableOp::Align(cols.clone(), align));
+                                    }
+                                }
+                            }
                         }
                         ui.separator();
                         if ui.add_enabled(key.row > 0, egui::Button::new("Delete row")).clicked() {
@@ -3772,6 +3801,16 @@ impl Formatted {
                     // word in the same undo step.
                     let c = rich::respell(&self.doc, key, hit.chars.clone(), &word);
                     self.apply(cx, c.text, c.caret, EditKind::Other);
+                }
+            }
+            // The caret or selected cells, and the view, stay as they are.
+            Do::Table(block, op @ TableOp::Align(..)) => {
+                if let Some(c) = rich::table_op(&self.doc, block, op).filter(|c| c.text != cx.note.text) {
+                    let sel = self.sel.clone();
+                    self.want_focus = true;
+                    self.apply_sel(cx, c.text, sel, EditKind::Other);
+                    // The caret may be far from this table.
+                    self.scroll = Scroll::None;
                 }
             }
             Do::Table(block, op) => {
@@ -5758,6 +5797,48 @@ mod tests {
         };
         assert!(marked(&h, "and more"), "the line with the caret");
         assert!(marked(&h, "buy"), "another line");
+    }
+
+    #[test]
+    fn table_columns_are_where_the_divider_row_puts_them() {
+        let text = "| left | middle | right |\n| --- | :---: | ---: |\n| wide enough | a | b |\n| wide enough | wide enough | wide enough |\n| short |";
+        let mut h = H::new(text);
+        // From the left and right edges of a cell to its text.
+        fn sides(h: &H, row: usize, col: usize) -> (f32, f32) {
+            let f = h.f().field_geo(cell(0, row, col)).unwrap();
+            let line = &f.galley.rows[0];
+            let left = f.text.x + line.pos.x;
+            (left - f.hit.left(), f.hit.right() - left - line.size.x)
+        }
+        let near = |a: f32, b: f32| (a - b).abs() <= 1.1;
+        h.frame(Vec::new());
+        let pad = sides(&h, 1, 0).0;
+        for live in [false, true] {
+            for row in 0..3 {
+                if live {
+                    h.click_end(cell(0, row, 1));
+                    h.click_end(cell(0, row, 2));
+                }
+                let ((l, r), (_, right)) = (sides(&h, row, 1), sides(&h, row, 2));
+                assert!(near(l, r) && near(right, pad), "row {row}: {l} {r}, {right}");
+            }
+        }
+        // A cell a short row leaves out: the caret starts where its text will be.
+        let (l, r) = sides(&h, 3, 1);
+        assert!(near(l, r));
+        // Typing in the middle and on the right, and clicking where it shows.
+        h.click_end(cell(0, 1, 2));
+        h.typed("cd");
+        assert!(h.note.text.contains("| a | bcd |"), "{}", h.note.text);
+        assert!(near(sides(&h, 1, 2).1, pad));
+        let caret = h.f().spot_rect(Spot::new(cell(0, 1, 2), 3), 0.0).unwrap().center();
+        assert!(near(h.f().field_geo(cell(0, 1, 2)).unwrap().hit.right() - caret.x, pad), "the caret is at the end");
+        // Turned off, all are on the left and the note stays.
+        let before = h.note.text.clone();
+        h.settings.editor_align_columns = false;
+        h.frame(Vec::new());
+        assert!((0..3).all(|col| near(sides(&h, 1, col).0, pad)));
+        assert_eq!(h.note.text, before);
     }
 
     #[test]
