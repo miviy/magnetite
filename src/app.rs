@@ -427,6 +427,7 @@ impl MagnetiteApp {
                 editor: note && st.editor.focused,
                 editor_unavailable: st.editor.format().tool_set().complement(),
                 typing,
+                vim: note && st.editor.focused && ctx.input(|i| crate::notes::editor::vim::has_next_ctrl(&st.editor, &i.events)),
             };
             let wants = |a: Action| {
                 let section_on = a.section().is_none_or(|s| s.enabled(&st.settings));
@@ -2798,6 +2799,50 @@ mod entry_tests {
             w.quit();
             let _ = std::fs::remove_dir_all(&root);
         }
+    }
+
+    /// Vim's Ctrl+N goes down a line; while typing, the window has its own.
+    #[test]
+    fn vim_mode_has_its_control_keys_before_the_window() {
+        use crate::shortcuts::MAC;
+        let root = std::env::temp_dir().join(format!("magnetite-vim-keys-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let notes = root.join("Notes database");
+        std::fs::create_dir_all(&notes).unwrap();
+        std::fs::write(notes.join("List.md"), "one\ntwo\nthree\n").unwrap();
+        let ctrl = if MAC { Modifiers::CTRL } else { Modifiers::COMMAND | Modifiers::CTRL };
+        for markdown in [false, true] {
+            let mut w = Window::open(&root);
+            w.frame(vec![]);
+            w.app.st.settings.vim_mode = true;
+            w.app.st.settings.editor_markdown = markdown;
+            assert!(w.app.st.open_note("List.md"));
+            w.app.st.section = Section::Notes;
+            crate::notes::editor::focus_body(&mut w.app.st.editor);
+            w.frame(vec![]);
+            w.frame(vec![]);
+            w.key(Key::N, ctrl);
+            w.key(Key::P, ctrl);
+            w.key(Key::N, ctrl);
+            w.frame(vec![]);
+            assert!(w.app.st.section == Section::Notes && !w.app.st.palette.open);
+            assert_eq!(w.app.st.editor.selection(), 4..4, "Markdown: {markdown}");
+            w.frame(vec![press(Key::I, Modifiers::NONE), Event::Text("i".into())]);
+            w.key(Key::N, Modifiers::COMMAND);
+            assert!(w.app.st.section == Section::Tasks, "Markdown: {markdown}");
+            // Escape and the key after it may come in one frame.
+            w.app.st.section = Section::Notes;
+            crate::notes::editor::focus_body(&mut w.app.st.editor);
+            w.frame(vec![]);
+            w.frame(vec![]);
+            assert_eq!(crate::notes::editor::vim::status(&w.app.st.editor).map(|vim| vim.mode), Some("INSERT"));
+            w.frame(vec![press(Key::Escape, Modifiers::NONE), press(Key::N, ctrl)]);
+            w.frame(vec![]);
+            w.frame(vec![]);
+            assert!(w.app.st.section == Section::Notes, "Markdown: {markdown}");
+            assert_eq!(w.app.st.editor.selection(), 8..8, "Markdown: {markdown}");
+        }
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     /// The formatted editor on a real class note with a table, a wiki link

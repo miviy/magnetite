@@ -66,6 +66,11 @@ impl LinkPopup {
         self.start.is_some() && (self.clicked.is_some() || self.pointer_over(ui))
     }
 
+    /// Whether there is a note to pick, which Enter would do.
+    pub fn choosing(&self) -> bool {
+        self.start.is_some() && !self.items.is_empty()
+    }
+
     pub fn close(&mut self) {
         self.start = None;
         self.clicked = None;

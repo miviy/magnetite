@@ -25,7 +25,7 @@ pub(crate) mod insert;
 pub(crate) mod look;
 mod span;
 mod typed;
-pub(crate) use span::{copy_span, delete_span, on_fields, joining, paste_items, Span, Spot};
+pub(crate) use span::{copy_span, delete_span, on_fields, joining, paste_items, with_number, Span, Spot};
 pub(crate) use typed::Typed;
 
 pub(crate) const BOLD: u8 = 1;
@@ -1126,6 +1126,15 @@ impl Doc {
         }
     }
 
+    /// Whether spaces at the start of the field's text show.
+    fn keeps_lead(&self, key: FieldKey) -> bool {
+        match self.field_kind(key) {
+            Some(FieldKind::Line) => self.line(key.block).is_none_or(|p| p.style == LineStyle::default()),
+            Some(FieldKind::Cell) => false,
+            Some(FieldKind::Literal) | None => true,
+        }
+    }
+
     /// The whole note with a field's source replaced by `new` (a cell's
     /// pipes get escaped).
     pub(crate) fn replace_field(&self, key: FieldKey, new: &str) -> String {
@@ -1612,12 +1621,27 @@ pub(crate) fn edit(doc: &Doc, key: FieldKey, range: Range<usize>, insert: &str, 
     let mut want = rich.content.clone();
     want.splice(range.clone(), insert, attr);
     keep_wiki_target(&rich.content, &mut want, &range, insert, attr);
-    let want = want.normalized();
     let src = doc.field_source(key);
-    let cands = splices(&rich, &src, &range, insert);
-    let loose = typed_plain(&want, range.start..range.start + insert.chars().count());
+    let mut cands = splices(&rich, &src, &range, insert);
+    let mut typed = range.start..range.start + insert.chars().count();
+    // Spaces left at the start wouldn't show: they'd only pile up in the note.
+    // Those of code or a link do.
+    let bare = |(c, attr): &(char, &Attr)| LEAD.contains(c) && attr.link.is_none() && !attr.has(CODE);
+    let lead = want.text.chars().zip(&want.attr).take_while(bare).count();
+    if lead > 0 && !doc.keeps_lead(key) {
+        want.splice(0..lead, "", &Attr::default());
+        cands.iter_mut().for_each(|c| *c = c.trim_start_matches(LEAD).to_owned());
+        typed = typed.start.saturating_sub(lead)..typed.end.saturating_sub(lead);
+    }
+    let caret = Caret::Field(key, typed.end);
+    let want = want.normalized();
+    let loose = typed_plain(&want, typed);
     Change { text: write_field(doc, key, &want, rich.empty_links, cands, Unwritable::As(&loose)), caret }
 }
+
+/// What Markdown drops at the start of a heading, a list item, a quote or a
+/// table's cell.
+pub(crate) const LEAD: [char; 2] = [' ', '\t'];
 
 /// Field `key`'s word at visible characters `range` respelled as `word`,
 /// with the caret after it. Only the letters that differ change, each new
@@ -2447,7 +2471,7 @@ fn render_line(style: LineStyle, number: usize, keep_prefix: Option<&str>, want:
 }
 
 /// The number on a numbered list line.
-fn list_number(line: &str) -> Option<usize> {
+pub(crate) fn list_number(line: &str) -> Option<usize> {
     let body = line.trim_start();
     let digits = body.bytes().take_while(u8::is_ascii_digit).count();
     body[..digits].parse().ok()

@@ -125,6 +125,12 @@ impl Chord {
         Self { key, mods }
     }
 
+    /// A key Vim mode knows: Ctrl and a letter, also on a Mac.
+    fn is_vims(self) -> bool {
+        let ctrl = if MAC { Mods { ctrl: true, ..NONE } } else { CMD };
+        self.mods == ctrl && crate::notes::editor::vim::ctrl_letter(self.key).is_some()
+    }
+
     /// Read a saved key name such as `"Cmd+Shift+N"`.
     pub fn parse(text: &str) -> Option<Self> {
         let mut mods = NONE;
@@ -919,6 +925,8 @@ pub struct Active {
     pub editor_unavailable: ToolSet,
     /// A text field or other control has keyboard focus.
     pub typing: bool,
+    /// Vim mode has its Ctrl keys before any shortcut.
+    pub vim: bool,
 }
 
 impl Active {
@@ -995,7 +1003,7 @@ impl Keymap {
     /// The action `chord` triggers now: the innermost active scope wins, and
     /// keys that type text wait until no text field has focus.
     pub fn resolve(&self, chord: Chord, active: Active) -> Option<Action> {
-        if active.typing && chord.types_text() {
+        if active.typing && chord.types_text() || active.vim && chord.is_vims() {
             return None;
         }
         let mut best: Option<Action> = None;
@@ -1240,6 +1248,26 @@ mod tests {
             assert_eq!(chord("Ctrl+K"), chord("Cmd+K"));
         }
         assert_eq!(chord("Alt+Up").label(), if MAC { "Option+\u{2191}" } else { "Alt+\u{2191}" });
+    }
+
+    #[test]
+    fn vim_has_its_control_keys_first() {
+        let keymap = Keymap::default();
+        let ctrl = |key| Chord::from_event(key, if MAC { Modifiers::CTRL } else { Modifiers::COMMAND | Modifiers::CTRL }).unwrap();
+        let active = Active { window: true, note: true, editor: true, typing: true, ..Default::default() };
+        let vim = Active { vim: true, ..active };
+        if !MAC {
+            assert_eq!(keymap.resolve(ctrl(Key::N), active), Some(Action::NewTask));
+        }
+        for key in [Key::B, Key::E, Key::F, Key::N, Key::P] {
+            assert_eq!(keymap.resolve(ctrl(key), vim), None, "{key:?}");
+        }
+        // Others stay, and so do these with another key held.
+        for (key, action) in [(Key::S, Action::Save), (Key::K, Action::Format(Tool::Link))] {
+            assert_eq!(keymap.resolve(Chord::from_event(key, Modifiers::COMMAND).unwrap(), vim), Some(action));
+        }
+        let shift = Chord::from_event(Key::P, Modifiers::COMMAND | Modifiers::SHIFT).unwrap();
+        assert_eq!(keymap.resolve(shift, vim), Some(Action::ReadingView));
     }
 
     #[test]

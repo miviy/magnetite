@@ -242,6 +242,12 @@ pub(super) const INDEX: &[Entry] = &[
     e(T::Notes, "Code blocks", "Code size", "font text monospace programming"),
     e(T::Notes, "Code blocks", "Indent with", "tab key spaces indentation programming"),
     e(T::Notes, "Code blocks", "New code blocks", "default language syntax highlighting programming"),
+    e(T::Notes, "Vim mode", "Vim mode", "vi neovim modal keys keyboard normal insert visual"),
+    e(T::Notes, "Vim mode", "Start notes in", "vim insert normal"),
+    e(T::Notes, "Vim mode", "Leave insert mode with", "vim escape jj jk kj"),
+    e(T::Notes, "Vim mode", "j and k move by", "vim wrapped lines rows gj gk"),
+    e(T::Notes, "Vim mode", "Share the clipboard", "vim registers yank paste copy unnamed"),
+    e(T::Notes, "Vim mode", "Vim's Ctrl keys", "vim control shortcuts scroll"),
     e(T::Notes, "Documents", "New notes", "format markdown text latex"),
     e(T::Notes, "Documents", "Markdown in plain text", "txt"),
     e(T::Notes, "Daily notes", "Notebook", "daily journal folder name"),
@@ -338,6 +344,9 @@ pub(super) fn search(query: &str) -> Vec<Entry> {
 pub(super) fn row_to_mark(entry: &Entry, s: &Settings) -> Option<&'static str> {
     if entry.group.is_empty() {
         return None;
+    }
+    if entry.group == "Vim mode" && !s.vim_mode {
+        return Some("Vim mode");
     }
     Some(match (entry.tab, entry.label) {
         (SettingsTab::Notes, "Shared folder") if s.image_storage != ImageStorage::SharedFolder => "Keep dropped images in",
@@ -448,6 +457,12 @@ pub(super) fn reset(tab: SettingsTab, s: &mut Settings, d: &Settings) {
             s.clear_lists = d.clear_lists;
             s.clear_links = d.clear_links;
             s.paint_lines = d.paint_lines;
+            s.vim_mode = d.vim_mode;
+            s.vim_start_insert = d.vim_start_insert;
+            s.vim_escape.clone_from(&d.vim_escape);
+            s.vim_rows = d.vim_rows;
+            s.vim_clipboard = d.vim_clipboard;
+            s.vim_ctrl_keys = d.vim_ctrl_keys;
             s.editor_show_toolbar = d.editor_show_toolbar;
             s.editor_show_outline = d.editor_show_outline;
             s.editor_show_word_count = d.editor_show_word_count;
@@ -564,6 +579,9 @@ mod tests {
         DueStart::SetTime.id().clone_into(&mut s.due_start);
         assert_eq!(row_to_mark(&entry(SettingsTab::Tasks, "Time from now"), &s), Some("Default due time"));
         assert_eq!(row_to_mark(&entry(SettingsTab::Tasks, "Set time"), &s), Some("Set time"));
+        assert_eq!(row_to_mark(&entry(SettingsTab::Notes, "Share the clipboard"), &s), Some("Vim mode"));
+        s.vim_mode = true;
+        assert_eq!(row_to_mark(&entry(SettingsTab::Notes, "Share the clipboard"), &s), Some("Share the clipboard"));
         s.image_storage = ImageStorage::SharedFolder;
         s.fonts.per_area = true;
         assert_eq!(row_to_mark(&entry(SettingsTab::Notes, "Shared folder"), &s), Some("Shared folder"));

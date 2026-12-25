@@ -1169,6 +1169,61 @@ numbers in place.
 * A toolbar saved by an earlier version gets new default tools only if it was the default of its
   time (`customize::update_toolbar`, `Settings::toolbar_version`).
 
+## Vim mode (`notes/vim.rs`, `editor/vim.rs`, `editor/formatted/vim.rs`)
+
+Off (the default), `EditorState::vim` is `None` and nothing of it runs. On, three parts:
+
+* **The engine** (`notes::vim`, with `motions.rs`) knows modes, counts, operators, motions, text
+  objects, registers and repeat, and nothing about egui or Markdown. It works on lines and
+  characters through the `Surface` trait and has its own tests against a plain list of lines.
+* **The input** (`editor/vim.rs`). `VimMode::feed` takes Vim's keys out of the frame's events before
+  the text field or a shortcut sees them; Cmd, Alt and the Ctrl chords Vim doesn't use pass by. A
+  key that needs the text laid out again, or the view scrolled, waits for the next frame
+  (`Surface::stale`, `sees_view`), so fast typing gives the same as slow typing. In insert mode the
+  text field types by itself, with lists, shortcuts and suggestions as always, and the engine is
+  only told what was typed (`note`) for `.`. `Turn` ends a frame's input where typing turns into
+  something else, so a caret that moved without a key of ours is noticed (`given`, `spots`): the
+  engine follows it (`Vim::moved`, `Vim::selected`).
+  A put from the clipboard asks the window for its text, which comes in the very next frame, or never
+  when the clipboard has none. Until then keys wait and the note isn't `settled` (`Vim::asking`);
+  `VimMode::new_frame` gives up after that frame, and drops an answer to the note open before.
+  Text from another program goes in as a paste would put it (`Surface::foreign`); what Vim took itself
+  goes in whole. Every paste Vim takes has to be counted off (`Surface::paste_is_plain`).
+* **The two texts.** `Source` is the source editor's. `formatted::vim::Page` is a formatted note: a
+  line of it is a paragraph or item, a line of code, a table cell, or a divider or picture (one
+  character). Commands on characters use the edits of `rich`, so styles and links stay whole.
+  Commands on whole lines change the Markdown lines through a `Source`, keep a code block's fences
+  and a table's header while something is left in them, and number lists again.
+
+Rules worth keeping:
+
+* One command, or one insert from `i` to Escape, is one undo step (`History::group`). While Vim mode
+  is on the source editor uses that history too, in place of the `TextEdit`'s, for the buttons and
+  Cmd+Z as well. The cursor goes back to where the change began. A history that starts over in insert
+  mode, or outlives it, needs its group set again (`VimMode::forget`, `Formatted::group_typing`).
+* Shortcuts are looked up before the editor draws, so `Keymap::resolve` leaves Vim's Ctrl chords
+  alone while `shortcuts::Active::vim` is set. A shortcut read any other way has to check it too.
+* Escape never takes the focus from the text. It ends what is unfinished, then clears search marks,
+  and only then closes the find bar.
+* What shows as selected is what a command takes: a selection of lines that leaves a table has all of
+  the table and one in it whole rows (`Surface::selected`), and Select all has every line with its
+  markup.
+* The cursor is a character in the engine and `caret::Mode` on screen; the selection is given to the
+  text field with its end after the last character.
+* `scroll.animated(false)`: an animated scroll still on its way would take back the next key's.
+* Typing in insert mode goes through `Formatted::commit`, so what turns Markdown into formatting
+  works there as without Vim. It all is one undo step, though, so nothing there may use undo to take
+  back a part: marks that turn out to be part of a name are put back from `Name::was`, and the `j`
+  typed for `jk` goes with `Surface::untype`, which looks at the text before it again.
+* Code is indented as `notes::code` does it for the block's language, by `>>`, `o`, Enter and Tab
+  alike. A long line of code may be scrolled sideways: columns there count from `FieldGeo::left`.
+* `any_keys_can_be_undone` presses random keys in both editors and undoes them all. After a change
+  here run it longer: `VIM_ROUNDS=600 VIM_SEED=11 cargo test formatted::vim`.
+
+Not covered, and said so in the README: visual block, macros, marks and the jump list, replace mode,
+patterns, `:s` and other commands, tag objects, Ctrl+A and Ctrl+X. Keys that would start a macro or
+use a mark say so under the note and take their second letter with them.
+
 ## The strip under a document (`notes/ui/footer.rs`, `notes/count.rs`)
 
 Notes and documents from other folders share one strip. `footer::reserve` runs before the editor

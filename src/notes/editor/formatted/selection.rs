@@ -452,12 +452,12 @@ impl Formatted {
 
     /// Run several edits as one undo step.
     pub(super) fn one_step(&mut self, cx: &mut Cx, edits: impl FnOnce(&mut Self, &mut Cx)) {
-        if matches!(self.history.join, Join::First | Join::Rest) {
+        if self.history.grouped() {
             return edits(self, cx);
         }
-        self.history.join = Join::First;
+        self.history.group(true);
         edits(self, cx);
-        self.history.join = Join::Auto;
+        self.history.group(false);
     }
 
     /// Take a selection over several fields out for what is typed next: it
@@ -475,7 +475,7 @@ impl Formatted {
             self.pending = Some(Next::new(first.attr[start.at].marks, from, false)).filter(|next| next.marks != self.content.inherit(from).marks);
         }
         // Empty table cells had nothing to take out.
-        if self.version != version {
+        if self.version != version && !self.history.grouped() {
             self.history.join = Join::Typing;
         }
     }
@@ -1025,7 +1025,7 @@ mod tests {
         h.frame(vec![preedit("")]);
         h.frame(Vec::new());
         assert_eq!((h.note.text.as_str(), h.selected()), ("one\ntwo", selected.clone()));
-        assert!(h.f().history.undo.is_empty() && h.ed.focused);
+        assert!(h.f().history.steps() == 0 && h.ed.focused);
         // What is typed next is a step of its own.
         h.ed.rich.set_sel(Sel::caret(FieldKey::body(0), 3));
         h.frame(Vec::new());
@@ -1044,7 +1044,7 @@ mod tests {
         crate::notes::editor::give_back(&mut h.ed, &mut h.note);
         h.frame(Vec::new());
         assert_eq!((h.note.text.as_str(), h.selected()), ("?one!\ntwo", vec![body(0, 1..5), body(1, 0..1)]));
-        assert!(h.f().history.undo.len() == 2 && !h.ed.composing);
+        assert!(h.f().history.steps() == 2 && !h.ed.composing);
         h.undo();
         assert_eq!(h.note.text, "one!\ntwo");
         h.undo();

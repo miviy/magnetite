@@ -1392,6 +1392,19 @@ pub struct Settings {
 
     /// Code blocks in notes.
     pub code_blocks: CodeBlocks,
+
+    /// Notes are edited with Vim's keys (see `notes::vim`).
+    pub vim_mode: bool,
+    /// With Vim mode, notes open in insert mode instead of normal mode.
+    pub vim_start_insert: bool,
+    /// Two letters that leave insert mode as Escape does; empty for none.
+    pub vim_escape: String,
+    /// `j` and `k` go by the rows on screen instead of whole lines.
+    pub vim_rows: bool,
+    /// Yanking, deleting and putting use the clipboard.
+    pub vim_clipboard: bool,
+    /// Vim's Control keys (Ctrl+D, Ctrl+F, ...) come before the app's own.
+    pub vim_ctrl_keys: bool,
 }
 
 /// How code blocks in notes look, and what typing in one does. Read through
@@ -1738,6 +1751,12 @@ impl Default for Settings {
             count_markup: false,
             reading_wpm: 240,
             code_blocks: CodeBlocks::default(),
+            vim_mode: false,
+            vim_start_insert: false,
+            vim_escape: String::new(),
+            vim_rows: false,
+            vim_clipboard: false,
+            vim_ctrl_keys: true,
         }
     }
 }

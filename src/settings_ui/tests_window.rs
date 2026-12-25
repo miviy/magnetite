@@ -703,10 +703,12 @@ fn search_finds_every_setting_that_the_pages_show() {
         let mut drawn = std::collections::BTreeSet::new();
         // Rows that show only for some values: one font for all text or one
         // per area, a shared images folder, a weekly update check, the
-        // advanced colours, a set due time, a cursor colour of one's own and its height.
+        // advanced colours, a set due time, a cursor colour of one's own and its height,
+        // Vim mode.
         for per_area in [false, true] {
             window.st.settings.fonts.per_area = per_area;
             window.st.settings.image_storage = if per_area { ImageStorage::SharedFolder } else { ImageStorage::default() };
+            window.st.settings.vim_mode = per_area;
             window.st.settings.update_frequency = if per_area { "weekly" } else { "launch" }.to_owned();
             window.st.settings.due_start = if per_area { DueStart::SetTime } else { DueStart::FromNow }.id().to_owned();
             window.st.settings.caret.color = if per_area { Tint::Custom } else { Tint::Accent }.id().to_owned();

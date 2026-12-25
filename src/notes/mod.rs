@@ -21,6 +21,7 @@ pub mod print;
 pub mod store;
 pub(crate) mod syntax;
 pub mod ui;
+mod vim;
 
 /// Canonically equivalent spellings that differ only in letter case: a
 /// case-only rename on a case-insensitive filesystem.
