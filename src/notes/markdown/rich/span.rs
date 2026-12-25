@@ -5,7 +5,7 @@
 //! copied exactly as written, and only the lines a selection cuts through
 //! are written again, by the same rules as typing in them.
 use super::{
-    line_text, line_with, list_number, markdown_with, rebuild_row, renumber, Caret, Change, Content, Doc, Empties, FieldKey, FieldKind, Kind, LineParts,
+    line_text, line_with, list_number, rebuild_row, renumber, Caret, Change, Content, Doc, Empties, FieldKey, FieldKind, Kind, LineParts,
     LineStyle, Part, Rich,
 };
 use crate::notes::images::links::{apply, Edit};
@@ -368,7 +368,7 @@ pub(crate) fn copy_span(doc: &Doc, span: &Span) -> String {
             out.push_str(&doc.src[last.range.start..parts.content.start]);
             let rich = doc.rich(end.key);
             let more = rich.empties_in(0..end.at, 0);
-            out.push_str(&markdown_with(&rich.content.slice(0..end.at).normalized(), &more));
+            out.push_str(&super::copied(&rich.content.slice(0..end.at).normalized(), &more));
         }
         Kind::Code(_) | Kind::Raw if end.at < doc.rich(end.key).len() => {
             // Up to the start of a line: only the lines before it.

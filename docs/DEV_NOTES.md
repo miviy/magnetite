@@ -1062,7 +1062,12 @@ numbers in place.
   into a cell that would split it (a pipe after a backslash in code) is typed as text instead. Row
   and column changes (`table_op`) and code fields are written directly; a code block's fences get
   longer when its new code has a line that would close it (`Doc::keep_fenced`). `Attr::link_at`
-  tells links apart, so two side by side (`[[Alpha]][[Beta]]`) stay two.
+  tells links apart, so two side by side (`[[Alpha]][[Beta]]`) stay two. A web address takes all
+  Markdown up to the next space, so one that touches a link, code, a picture, an equation or a word
+  in another style is written as text (`https\://…`); `addresses_again` makes it a link again once
+  it touches nothing. Every change in the editor goes through that but Replace in the find bar and a
+  picture dropped or pasted in, which leave it text. One escaped by hand stays text, unless it
+  touched something: the note doesn't say who wrote that backslash.
 * `editor/formatted.rs` draws it. Every block is laid out each frame from a cache keyed by its
   content, so heights are exact; only visible blocks, and a table's visible cells, are painted. A
   table stores geometry only for the cells its rows hold (`Geo::field` places a cell a short row

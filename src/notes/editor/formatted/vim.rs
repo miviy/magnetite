@@ -555,8 +555,11 @@ impl Surface for Page<'_, '_> {
                 let sel = self.covering(part);
                 match sel.focus {
                     Focus::Field(key) => {
-                        let content = doc.rich(key).content.slice(sel.range);
-                        if doc.field_kind(key) == Some(FieldKind::Literal) { content.text } else { rich::markdown(&content.normalized()) }
+                        if doc.field_kind(key) == Some(FieldKind::Literal) {
+                            doc.rich(key).content.slice(sel.range).text
+                        } else {
+                            rich::copy_markdown(doc, key, sel.range)
+                        }
                     }
                     Focus::Block(block) => doc.src[doc.blocks[block].range.clone()].to_owned(),
                     Focus::Span(span) => rich::copy_span(doc, &span),

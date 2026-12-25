@@ -33,7 +33,8 @@ impl Typed {
     pub(crate) fn ending_at(content: &Content, caret: usize, here: bool) -> Option<Typed> {
         let skip = caret.saturating_sub(REACH);
         // One more, to see what comes after it.
-        let part = content.slice(skip..caret + 1);
+        let mut part = content.slice(skip..caret + 1);
+        read_addresses(&mut part);
         let chars: Vec<char> = part.text.chars().collect();
         let caret = caret - skip;
         // Code and links are text of their own, but a web address takes the
@@ -168,7 +169,9 @@ impl Typed {
     /// it doesn't end anything: underscores can be part of a name (`_foo_bar`,
     /// `__init__x`), and any marks but code's part of a web address.
     pub(crate) fn goes_on(&self, content: &Content) -> Option<&'static str> {
-        let close = content.slice(self.close.clone());
+        let mut line = content.clone();
+        read_addresses(&mut line);
+        let close = line.slice(self.close.clone());
         let marks = matches!(self.makes, Makes::Marks(marks) if marks != CODE);
         if matches!(self.makes, Makes::Equation { .. }) {
             None
@@ -255,6 +258,26 @@ fn in_equation(before: &[Option<char>]) -> bool {
     tex.contains(['\\', '^', '{']) || !words && !tex.starts_with(|c: char| c.is_ascii_digit())
 }
 
+/// Web addresses that are text for now, for what they touch (see
+/// `addresses_apart`), take marks as any other does.
+fn read_addresses(part: &mut Content) {
+    let mut from = 0;
+    while let Some(at) = part.text[from..].find("://").map(|at| from + at) {
+        from = at + 3;
+        let before = &part.text[..at];
+        let Some(scheme) = ["https", "http"].into_iter().find(|scheme| before.ends_with(scheme)) else { continue };
+        let start = before.chars().count() - scheme.len();
+        let marks = part.attr[start].marks;
+        let own = part.attr[start..].iter().take_while(|a| a.link.is_none() && a.math.is_none() && a.marks == marks && !a.has(CODE)).count();
+        let tail: String = part.text[at - scheme.len()..].chars().take(own).collect();
+        let Some(url) = super::super::bare_url(&tail) else { continue };
+        let address = Attr::new_link(0, Link::Bare);
+        for a in &mut part.attr[start..start + url.chars().count()] {
+            *a = Attr { marks: a.marks, ..address.clone() };
+        }
+    }
+}
+
 /// Whether what comes after `before` (`None` for characters of code and
 /// links already there) goes into code or a link still being typed, which
 /// take it as it is written: `` `__init__ ``, `[[_Inbox_` or `[a](b_c_`.
@@ -302,11 +325,17 @@ mod tests {
     /// What a line shows as after `text` is typed into it, one character at
     /// a time, as Markdown.
     fn typed(text: &str) -> String {
+        typed_before("", text)
+    }
+
+    /// The same in front of `after`.
+    fn typed_before(after: &str, text: &str) -> String {
         let key = FieldKey::body(0);
-        let mut doc = Doc::parse("");
+        let mut doc = Doc::parse(after);
         let mut at = 0;
         for c in text.chars() {
-            doc = Doc::parse(&edit(&doc, key, at..at, &c.to_string(), &Attr::default()).text);
+            let new = edit(&doc, key, at..at, &c.to_string(), &Attr::default());
+            doc = Doc::parse(&super::super::addresses_again(&doc, new).text);
             at += 1;
             let t = Typed::ending_at(&doc.rich(key).content, at, true);
             if let Some((t, new)) = t.and_then(|t| t.apply(&doc, key).map(|new| (t, new))) {
@@ -325,6 +354,20 @@ mod tests {
             assert!(crate::notes::markdown::rich::equation_of(&doc, 0).is_some() || doc.rich(FieldKey::body(0)).content.attr.iter().any(|a| a.math.is_some()), "{same}");
         }
         assert_eq!(typed("earn $$ and *more*"), "earn $$ and *more*");
+    }
+
+    #[test]
+    fn marks_in_an_address_stay_before_a_link() {
+        for path in ["*a*", "_a_/b", "~~a~~"] {
+            let typed = |end: &str| typed_before("[link](a.md) z", &format!("https://x.co/{path}{end}"));
+            // Text while it touches the link.
+            assert_eq!(typed("").replace('\\', ""), format!("https://x.co/{path}[link](a.md) z"));
+            assert_eq!(typed(" "), format!("https://x.co/{path} [link](a.md) z"));
+        }
+        assert_eq!(typed_before("[link](a.md)", "**https://x.co** "), "**https://x.co** [link](a.md)");
+        // A word it touches takes marks of its own.
+        let line = Doc::parse("https\\://x.co**(\\*a\\*d**").rich(FieldKey::body(0)).content;
+        assert!(Typed::ending_at(&line, 16, true).is_some());
     }
 
     #[test]
