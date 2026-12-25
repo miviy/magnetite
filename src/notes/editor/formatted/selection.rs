@@ -13,7 +13,7 @@ use super::*;
 
 /// How close to the page's edge a drag scrolls it, and how fast at most (in
 /// points, a second).
-const EDGE: f32 = 14.0;
+pub(super) const EDGE: f32 = 14.0;
 const EDGE_SPEED: f32 = 2400.0;
 
 impl Sel {
@@ -209,7 +209,7 @@ impl Formatted {
                 let at = spot.at.min(f.galley.end().index.0);
                 f.galley.pos_from_cursor(CCursor::new(at)).translate(vec2(f.text.x, g.top + f.text.y))
             }
-            None => Rect::from_min_size(egui::pos2(0.0, g.top), vec2(width, g.height)),
+            None => g.whole(width),
         })
     }
 
@@ -226,8 +226,7 @@ impl Formatted {
     /// the `TextEdit` selects by itself.
     pub(super) fn drag_select(&mut self, ui: &egui::Ui, base: Id) {
         let Some(anchor) = self.drag else { return };
-        let (down, moved, pos, dt) =
-            ui.input(|i| (i.pointer.primary_down(), i.pointer.is_decidedly_dragging(), i.pointer.interact_pos(), i.stable_dt));
+        let (down, moved, pos) = ui.input(|i| (i.pointer.primary_down(), i.pointer.is_decidedly_dragging(), i.pointer.interact_pos()));
         if !down {
             // Let go: up to where the button was let go, which may be new.
             self.drag = None;
@@ -252,6 +251,12 @@ impl Formatted {
             return;
         }
         ui.ctx().set_cursor_icon(CursorIcon::Text);
+        self.scroll_at_edge(ui, pos);
+    }
+
+    /// Scroll the page while something is dragged to its edge at `pos`.
+    pub(super) fn scroll_at_edge(&self, ui: &egui::Ui, pos: Pos2) {
+        let (view, dt) = (ui.clip_rect(), ui.input(|i| i.stable_dt));
         let past = (pos.y - (view.bottom() - EDGE)).max(0.0) - ((view.top() + EDGE) - pos.y).max(0.0);
         if past != 0.0 {
             let speed = (past * 24.0).clamp(-EDGE_SPEED, EDGE_SPEED);

@@ -9,7 +9,7 @@ use super::controls::{
 };
 use crate::customize::{self, LayoutItem, SidebarLayout, Tool};
 use crate::model::{
-    clean_notebook_name, CodeBlocks, DrawingSettings, ImageDisplay, ImageStorage, Settings, CODE_INDENTS, CODE_LANGUAGE_LAST, CODE_SIZE_PCT,
+    clean_notebook_name, CodeBlocks, DrawingSettings, ImageDisplay, ImagePlace, ImageStorage, Settings, CODE_INDENTS, CODE_LANGUAGE_LAST, CODE_SIZE_PCT,
     DEFAULT_DAILY_NOTEBOOK, DRAWING_CANVASES, DRAWING_PAPERS, DRAWING_SHARPNESS, DRAWING_SMOOTHING, IMAGE_MAX_HEIGHT, IMAGE_WIDTH_PCT, LIST_INDENT_PCT, NOTES_RESCAN_QUICK, NOTES_RESCAN_SECS, NOTE_FONT_SIZE,
     NOTE_WIDTH, READING_WPM,
 };
@@ -358,11 +358,20 @@ fn images(ui: &mut Ui, s: &mut Settings, d: &Settings) {
         }
         let help = "Links stay ordinary Markdown either way, so other apps can show the images too.";
         row(ui, "Show images", Some(help), &mut s.image_display, d.image_display, |ui, v| choice(ui, v, &ImageDisplay::ALL, ImageDisplay::label));
-        let help = "Pictures are never shown larger than they are. A size picked for one image (right-click it) wins.";
+        let help = "Pictures are never shown larger than they are. A size given to one image (drag its corner, or right-click it) wins.";
         row(ui, "Widest image", Some(help), &mut s.image_width, d.image_width, |ui, v| slider(ui, v, IMAGE_WIDTH_PCT, "%", 1.0));
-        row(ui, "Tallest image", Some("Taller pictures are shown smaller."), &mut s.image_max_height, d.image_max_height, |ui, v| {
+        row(ui, "Tallest image", Some("Taller pictures are shown smaller, unless they were given a size."), &mut s.image_max_height, d.image_max_height, |ui, v| {
             slider(ui, v, IMAGE_MAX_HEIGHT, " pt", 10.0)
         });
+        let help = "Images placed at the left or right have the text after them beside them. \
+                    Off, every image is on its own line; notes keep what was chosen for each.";
+        switch_row(ui, "Text beside images", Some(help), &mut s.image_beside, d.image_beside);
+        if s.image_beside {
+            let help = "Where images you add go. Click an image to change that one.";
+            row(ui, "Put new images", Some(help), &mut s.image_place, d.image_place, |ui, v| choice(ui, v, &ImagePlace::ALL, ImagePlace::label));
+        }
+        let help = "Drag an image's corner to resize it, or the image itself to move it. Moving works in formatted notes.";
+        switch_row(ui, "Resize and move with the mouse", Some(help), &mut s.image_mouse, d.image_mouse);
     });
 }
 

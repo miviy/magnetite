@@ -6,6 +6,7 @@ use crate::model::ImageDisplay;
 use crate::notes::images::{
     links,
     view::{self, Embed, Pictures, Request},
+    wrap::{Beside, Floats},
 };
 use crate::notes::paper;
 use eframe::egui::{self, text::LayoutJob, Align, CursorIcon, Galley, Label, Layout, Response, Sense};
@@ -45,6 +46,15 @@ pub(crate) struct Out<'r, 'p> {
     table: bool,
     /// The table cell being drawn.
     cell: Cell,
+    /// The pictures at the sides of the page, and where its left edge is.
+    floats: Floats,
+    left: f32,
+    /// Those pictures and their places, drawn over the lines beside them.
+    beside: Vec<(Embed, egui::Rect)>,
+    /// Lines beside a picture stay as narrow all the way down (quotes).
+    narrow: bool,
+    /// How far right of its own place the text starts, beside a picture.
+    shift: f32,
 }
 
 /// How a table cell's text sits in its column.
@@ -60,7 +70,7 @@ struct Cell {
 
 /// An image link's text: its alt text without a width, or its file name.
 fn image_label(alt: &str, embed: &Embed) -> String {
-    let (alt, _) = links::split_alt(alt);
+    let (alt, _) = links::read_alt(alt, embed.cell);
     let alt = unescape(alt.trim());
     if !alt.is_empty() {
         return alt.into_owned();
@@ -135,7 +145,13 @@ fn paragraph_with(ui: &mut egui::Ui, text: &str, kind: Block, style: Style, out:
         job.append(&shown, 0.0, format);
         char_pos = end;
     });
+    // Pictures at the sides come first: the text goes beside them.
+    shown_inline.retain(|e| !place_beside(ui, e, out));
     if shown_inline.is_empty() {
+        if job.text.is_empty() && !text.trim().is_empty() && links.is_empty() && !out.beside.is_empty() {
+            // A line of nothing but such pictures.
+            return ui.allocate_exact_size(egui::Vec2::ZERO, Sense::hover()).1;
+        }
         return linked_label(ui, job, &links, &images, style, out);
     }
     // A line of only images shows no empty line of text above them.
@@ -146,6 +162,7 @@ fn paragraph_with(ui: &mut egui::Ui, text: &str, kind: Block, style: Style, out:
     }
     let row = ui
         .scope(|ui| {
+            clear(ui, out);
             if let Some(pics) = out.pics.as_deref_mut() {
                 view::row(ui, &shown_inline, note, pics);
             }
@@ -154,6 +171,29 @@ fn paragraph_with(ui: &mut egui::Ui, text: &str, kind: Block, style: Style, out:
     match label {
         Some(label) => label.union(row),
         None => row,
+    }
+}
+
+/// Put the image of `embed` at its side of the page, if it has one and isn't
+/// there yet.
+fn place_beside(ui: &egui::Ui, embed: &Embed, out: &mut Out<'_, '_>) -> bool {
+    if out.beside.last().is_some_and(|(e, _)| e.markup.start >= embed.markup.start) {
+        return true;
+    }
+    let Some(pics) = out.pics.as_deref_mut() else { return false };
+    let Some(side) = pics.look.side(embed) else { return false };
+    let Some(size) = view::size_of(pics, ui.ctx(), embed, out.floats.column()) else { return false };
+    let rect = out.floats.put(side, ui.cursor().top(), size);
+    out.beside.push((embed.clone(), rect.translate(egui::vec2(out.left, 0.0))));
+    true
+}
+
+/// Go on below the pictures at the sides.
+fn clear(ui: &mut egui::Ui, out: &Out<'_, '_>) {
+    let y = ui.cursor().top();
+    let below = out.floats.below(y);
+    if below > y {
+        ui.add_space(below - y);
     }
 }
 
@@ -172,11 +212,28 @@ fn follow(target: Target<'_>, images: &[Embed], out: &mut Out<'_, '_>) {
 }
 
 fn linked_label(ui: &mut egui::Ui, mut job: LayoutJob, links: &[(Range<usize>, Target<'_>)], images: &[Embed], style: Style, out: &mut Out<'_, '_>) -> Response {
+    let beside = if out.table { Beside::default() } else { out.floats.beside(ui.cursor().top()) };
+    if !beside.is_none() {
+        // The rows below the picture start further left than those beside it.
+        let full = ui.available_rect_before_wrap();
+        let place = egui::Rect::from_min_max(full.min - egui::vec2(out.shift, 0.0), full.max);
+        let beside = if out.narrow { beside.throughout() } else { beside };
+        job.wrap.max_width = place.width().max(1.0);
+        let galley = beside.layout(job, |job| ui.fonts_mut(|fonts| fonts.layout_job(job)));
+        let mut child = ui.new_child(egui::UiBuilder::new().max_rect(place).layout(Layout::top_down(Align::Min)));
+        let response = shown_label(&mut child, galley, links, images, style, out);
+        ui.advance_cursor_after_rect(response.rect);
+        return response;
+    }
     job.wrap.max_width = ui.available_width().max(1.0);
     // Laid out here so its rows can be ruled; the label keeps it as it is.
     let galley = ui.fonts_mut(|fonts| fonts.layout_job(job));
     out.cell.natural = galley.size().x;
     let galley = aligned(galley, out.cell.align, out.cell.width);
+    shown_label(ui, galley, links, images, style, out)
+}
+
+fn shown_label(ui: &mut egui::Ui, galley: std::sync::Arc<egui::Galley>, links: &[(Range<usize>, Target<'_>)], images: &[Embed], style: Style, out: &mut Out<'_, '_>) -> Response {
     if links.is_empty() {
         let response = ui.add(Label::new(galley.clone()));
         if let Some(rules) = &mut out.data.rules {
@@ -406,7 +463,19 @@ pub(crate) fn render(
     broken: &dyn Fn(&str) -> bool,
     pics: Option<&mut Pictures<'_>>,
 ) -> ResponseData {
-    let mut out = Out { data: ResponseData::default(), pics, broken, note: text, table: false, cell: Cell::default() };
+    let mut out = Out {
+        data: ResponseData::default(),
+        pics,
+        broken,
+        note: text,
+        table: false,
+        cell: Cell::default(),
+        floats: Floats::new(ui.available_width().max(1.0), style.size),
+        left: ui.cursor().left(),
+        beside: Vec::new(),
+        narrow: false,
+        shift: 0.0,
+    };
     let pitch = style.line_height(ui);
     let ruled = page.is_some();
     let zoom = style.zoom;
@@ -445,6 +514,7 @@ pub(crate) fn render(
         let area = ui
             .vertical(|ui| {
                 if code {
+                    clear(ui, &out);
                     nesting.other(line);
                     // Code inside a block quote is shown without its quote markers
                     // and, in a list, without the item's indentation.
@@ -474,15 +544,23 @@ pub(crate) fn render(
                 }
                 let b = classify(line);
                 let body = &line[b.indent + b.prefix..];
+                // Text goes beside a picture where there is room for it.
+                let y = ui.cursor().top();
+                let from = out.floats.line(y);
+                if from > y {
+                    ui.add_space(from - y);
+                }
                 let level = nesting.line(line).unwrap_or(0);
                 match b.kind {
                     Block::Rule if ruled => {
+                        clear(ui, &out);
                         // A line of its own, the break drawn over its rule.
                         let (rect, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), pitch), Sense::hover());
                         let color = ui.visuals().widgets.noninteractive.bg_stroke.color;
                         ui.painter().add(paper::sharp_hline(ui, rect.x_range(), rect.bottom(), color));
                     }
                     Block::Rule => {
+                        clear(ui, &out);
                         ui.separator();
                     }
                     Block::Heading(n) => {
@@ -496,7 +574,20 @@ pub(crate) fn render(
                         );
                     }
                     Block::Item(list, checked) => {
+                        if body.contains("![") {
+                            // Its mark goes beside its pictures too.
+                            inline(body, |span| {
+                                let Ink::Image(dest) = span.ink else { return };
+                                let found = out.pics.as_deref().and_then(|p| view::embed_in(out.note, span.text, dest, p.root, p.note));
+                                if let Some(e) = found.filter(|e| e.file.is_some()) {
+                                    place_beside(ui, &e, &mut out);
+                                }
+                            });
+                        }
+                        out.shift = out.floats.beside(ui.cursor().top()).first_left();
+                        out.narrow = list == List::Quote;
                         ui.horizontal_top(|ui| {
+                            ui.add_space(out.shift);
                             ui.add_space(
                                 (level as f32 * style.size * style.lists.step)
                                     .min(ui.available_width() / 3.0),
@@ -545,6 +636,7 @@ pub(crate) fn render(
                                 }
                             });
                         });
+                        (out.shift, out.narrow) = (0.0, false);
                     }
                     Block::Table => {
                         // Only treat a pipe block as a table when it has a Markdown divider
@@ -557,6 +649,7 @@ pub(crate) fn render(
                             paragraph(ui, line, Block::Plain, style, &mut out);
                             return;
                         }
+                        clear(ui, &out);
                         let cols = table_cells(line).count();
                         let space = ui.available_width() / cols.max(1) as f32;
                         out.table = true;
@@ -641,12 +734,23 @@ pub(crate) fn render(
                 }
             })
             .response;
-        if let Some(rules) = out.data.rules.as_mut().filter(|_| !code) {
+        // A line of nothing but pictures at the sides takes no room.
+        let bare = area.rect.height() == 0.0;
+        if bare {
+            ui.add_space(-ui.spacing().item_spacing.y);
+        }
+        if let Some(rules) = out.data.rules.as_mut().filter(|_| !code && !bare) {
             rules.add(area.rect.bottom());
         }
         out.data.tops.push(area.rect.top());
         if jump.is_some_and(|at| at >= start && (at < offset || input.peek().is_none())) {
             area.scroll_to_me(Some(Align::Center));
+        }
+    }
+    clear(ui, &out);
+    for (embed, rect) in std::mem::take(&mut out.beside) {
+        if let Some(pics) = out.pics.as_deref_mut() {
+            view::draw(ui, rect, &embed, text, pics);
         }
     }
     if let (Some(slot), Some(rules)) = (slot, out.data.rules.take()) {

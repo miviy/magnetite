@@ -7,7 +7,7 @@ use std::borrow::Cow;
 use std::collections::VecDeque;
 
 use super::reading::{column_aligns, decode_pipes, separator_row, table_cells, unescape};
-use super::{classify, fenced_line, inline, lists::Nesting, Block, Fences, Ink, List, Span, Structure};
+use super::{classify, fenced_line, inline, only_images, lists::Nesting, Block, Fences, Ink, List, Span, Structure};
 use eframe::egui;
 
 use crate::notes::{
@@ -72,6 +72,9 @@ pub(crate) const ITEM_HANG_EM: f32 = 1.6;
 /// Nesting deeper than this is shown at this depth.
 const MAX_DEPTH: usize = 6;
 
+/// How the `<img>` of a picture with text beside it starts.
+pub(crate) const AT_SIDE: &str = "<img class=\"";
+
 /// Finds the picture of an image embed: given the alt text and destination
 /// (slices of the Markdown passed to [`body`]), the `<img>` tag to show, or
 /// `None` to show the alt text instead.
@@ -107,6 +110,15 @@ pub(crate) fn body(text: &str, lists: ListLook, colour: bool, columns: bool, pic
             }
             false => nesting.line(line).unwrap_or(0),
         };
+        if !code && only_images(line) {
+            let mut row = String::new();
+            inline_html(&mut row, line, false, pictures);
+            if row.split_inclusive('>').all(|tag| tag.trim_start().starts_with(AT_SIDE)) {
+                // Pictures at the sides are no line of the text beside them.
+                out.push_str(&row);
+                continue;
+            }
+        }
         let plain_text = !code
             && matches!(b.kind, Block::Plain | Block::Table)
             && !line.trim().is_empty()
@@ -363,7 +375,7 @@ fn span_html(out: &mut String, span: Span<'_>, table: bool, pictures: &mut Pictu
                 Some(img) => out.push_str(&img),
                 None => {
                     // The alt text, as the reading view shows a picture it can't draw.
-                    let (alt, _) = crate::notes::images::links::split_alt(span.text);
+                    let (alt, _) = crate::notes::images::links::read_alt(span.text, table);
                     let alt = unescape(alt.trim());
                     out.push_str("<span class=\"image\">[");
                     escape_into(out, if alt.is_empty() { "image" } else { &alt });

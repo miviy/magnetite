@@ -18,7 +18,7 @@ use std::time::{Duration, SystemTime};
 
 use super::bullets::ListLook;
 use super::format::{self, Format};
-use super::images::{network, view};
+use super::images::{links::Side, network, view};
 use super::markdown::{self, html, Block};
 use super::page::PaperMargins;
 use crate::state::AppState;
@@ -75,6 +75,9 @@ pub(crate) struct Paper {
     pub colour: bool,
     /// Table columns are where their divider row puts them.
     pub columns: bool,
+    /// Text goes beside the pictures that have a side (in a browser: a macOS
+    /// text view has no such thing).
+    pub beside: bool,
 }
 
 impl Paper {
@@ -131,7 +134,8 @@ fn print_text(st: &mut AppState, text: &str, rel: &str, format: Format, root: &P
     return PRINTED.with_borrow_mut(|printed| printed.push(text.to_owned()));
     let title = format::label(rel).to_owned();
     let (margins, colour, columns) = (st.settings.paper_margins, st.settings.code_blocks.highlight, st.settings.editor_align_columns);
-    let html = |medium| page(text, rel, format, root, Paper { medium, margins, lists, colour, columns });
+    let beside = st.settings.image_beside;
+    let html = |medium| page(text, rel, format, root, Paper { medium, margins, lists, colour, columns, beside });
     let native = cfg!(target_os = "macos") && print_natively(&html(Medium::TextView), &title, margins).is_ok();
     if native {
         return;
@@ -183,6 +187,12 @@ pub(crate) fn page(text: &str, rel: &str, format: Format, root: &Path, paper: Pa
         }
     }
     let browser = medium == Medium::Browser;
+    if content.contains(html::AT_SIDE) {
+        // An item beside a picture keeps its mark off the picture: its
+        // indent is room inside it. Quotes in text are escaped, so only
+        // the page's own styles read like this.
+        content = content.replace("style=\"margin-left:", "style=\"padding-left:");
+    }
     let mut out = String::with_capacity(content.len() + CSS.len() + 1024);
     out.push_str("<!DOCTYPE html>\n<html><head><meta charset=\"utf-8\">\n<title>");
     out.push_str(&html::escape(label));
@@ -245,14 +255,19 @@ fn picture(source: &str, alt: &str, dest: &str, root: &Path, rel: &str, paper: P
     let natural = if mime == "image/svg+xml" { svg_size(&bytes) } else { picture_size(&bytes) };
     let medium = paper.medium;
     let room = paper.picture_box();
-    let size = natural.and_then(|(w, h)| fit(w, h, embed.width, room));
+    let side = embed.shown.side.filter(|_| paper.beside && medium == Medium::Browser && !embed.cell);
+    let size = natural.and_then(|(w, h)| fit(w, h, embed.shown.width.or(side.map(|_| room.0 * f32::from(view::BESIDE_PCT) / 100.0)), room));
     // AppKit would draw a picture of unknown size at whatever size it has.
     if size.is_none() && medium == Medium::TextView {
         return None;
     }
-    let (alt, _) = super::images::links::split_alt(alt);
+    let (alt, _) = super::images::links::read_alt(alt, embed.cell);
     let mut img = String::with_capacity(bytes.len() * 4 / 3 + 128);
-    img.push_str("<img src=\"data:");
+    img.push_str(match side {
+        Some(Side::Left) => "<img class=\"left\" src=\"data:",
+        Some(Side::Right) => "<img class=\"right\" src=\"data:",
+        None => "<img src=\"data:",
+    });
     img.push_str(mime);
     img.push_str(";base64,");
     base64(&bytes, &mut img);
@@ -268,7 +283,7 @@ fn picture(source: &str, alt: &str, dest: &str, root: &Path, rel: &str, paper: P
         Some((w, h)) => img.push_str(&format!(" width=\"{w}\" height=\"{h}\"")),
         // A browser keeps the picture's shape inside both limits.
         None => {
-            let width = embed.width.filter(|x| x.is_finite() && *x >= 1.0).map_or(room.0, |x| x.min(room.0));
+            let width = embed.shown.width.filter(|x: &f32| x.is_finite() && *x >= 1.0).map_or(room.0, |x| x.min(room.0));
             img.push_str(&format!(" style=\"max-width:{width:.0}px;max-height:{:.0}px\"", room.1));
         }
     }
@@ -538,6 +553,10 @@ img { max-width: 100%; height: auto; object-fit: contain; }
 /// The browser shows the page with a short note above it; paper doesn't.
 const BROWSER_CSS: &str = r#"@media screen { body { max-width: 46em; margin: 1.5em auto; padding: 0 1em; } }
 p.item .mark { display: inline-block; text-indent: 0; }
+p.item { display: flow-root; }
+img.left { float: left; margin: 0.2em 0.9em 0.35em 0; }
+img.right { float: right; margin: 0.2em 0 0.35em 0.9em; }
+table:not(.quote), pre, hr { clear: both; }
 .screen { font-size: 10pt; color: #444; background: #f3f3f3; border-radius: 6px; padding: 8px 12px; margin-bottom: 1.5em; }
 .screen button { margin-left: 8px; }
 @media print { .screen { display: none; } }
@@ -557,7 +576,7 @@ mod tests {
     use super::*;
 
     fn on(medium: Medium) -> Paper {
-        Paper { medium, margins: PaperMargins::default(), lists: ListLook::default(), colour: true, columns: true }
+        Paper { medium, margins: PaperMargins::default(), lists: ListLook::default(), colour: true, columns: true, beside: true }
     }
 
     fn tmp(tag: &str) -> PathBuf {
@@ -676,6 +695,25 @@ mod tests {
         assert!(out.contains("alt=\"A cell\" width=\""), "{out}");
         for name in ["Paper", "Missing", "Web"] {
             assert!(out.contains(&format!("<span class=\"image\">[{name}]</span>")), "{name}: {out}");
+        }
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn text_goes_beside_a_picture_at_a_side_in_the_browser() {
+        let root = tmp("beside");
+        fs::write(root.join("cell.png"), crate::notes::images::test_png(1)).unwrap();
+        let text = "![A cell|left|300](cell.png)\nText beside it\n  - item\n\n| ![In a row\\|right](cell.png) |\n| --- |\n";
+        let show = |paper| page(text, "N.md", Format::Markdown, &root, paper);
+        let out = show(on(Medium::Browser));
+        assert_eq!((out.matches("<img class=\"left\"").count(), out.matches("<img class=\"right\"").count()), (1, 0), "{out}");
+        assert!(out.contains("alt=\"A cell\"") && out.contains("alt=\"In a row\""), "the side is no part of the text: {out}");
+        assert!(!out.contains("<p><img class"), "it is no line of the text: {out}");
+        assert!(out.contains("style=\"padding-left:") && !out.contains("style=\"margin-left:"));
+        // On a line of its own on a Mac, and with the setting off.
+        for paper in [on(Medium::TextView), Paper { beside: false, ..on(Medium::Browser) }] {
+            let out = show(paper);
+            assert!(!out.contains("<img class") && out.contains("alt=\"A cell\"") && !out.contains("style=\"padding-left:"), "{out}");
         }
         let _ = fs::remove_dir_all(&root);
     }

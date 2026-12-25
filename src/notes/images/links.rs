@@ -245,27 +245,88 @@ pub fn markup(alt: &str, destination: &str) -> String {
     format!("![{alt}]({destination})")
 }
 
-/// Alt text and an optional display width: `diagram|300` (the convention
-/// several Markdown editors share) is shown at most 300 points wide.
-pub fn split_alt(alt: &str) -> (&str, Option<f32>) {
-    if let Some(bar) = alt.rfind('|').filter(|&i| i == 0 || alt.as_bytes()[i - 1] != b'\\') {
-        let size = alt[bar + 1..].trim();
-        let width = size.split_once('x').map_or(size, |(w, _)| w);
-        if !width.is_empty() && width.len() <= 5 && width.bytes().all(|b| b.is_ascii_digit()) {
-            if let Ok(w) = width.parse::<u16>() {
-                return (alt[..bar].trim_end(), Some(f32::from(w.clamp(16, 4000))));
-            }
-        }
-    }
-    (alt, None)
+/// The side of the page a picture is on, with the text after it beside it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Side {
+    Left,
+    Right,
 }
 
-/// `alt` with its display width replaced (`None` removes it).
-pub fn with_width(alt: &str, width: Option<u16>) -> String {
-    let (text, _) = split_alt(alt);
-    match width {
-        Some(w) => format!("{text}|{w}"),
-        None => text.to_owned(),
+impl Side {
+    /// As written after an image's description.
+    fn word(self) -> &'static str {
+        match self {
+            Side::Left => "left",
+            Side::Right => "right",
+        }
+    }
+}
+
+/// How a picture is shown, written after its alt text:
+/// `![diagram|left|300](…)`.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Shown {
+    /// The side it is on. `None`: on a line of its own.
+    pub side: Option<Side>,
+    /// Its width in points at 100% zoom.
+    pub width: Option<f32>,
+}
+
+/// Alt text and how the picture is shown: `diagram|300` (the convention
+/// several Markdown editors share) is shown 300 points wide, `diagram|left`
+/// at the left with text beside it. The size is written last, where those
+/// editors look for it, but either order is read. `cell`: the picture is in a table
+/// row, where a pipe is written `\|`.
+pub fn read_alt(alt: &str, cell: bool) -> (&str, Shown) {
+    let mut shown = Shown::default();
+    let mut text = alt;
+    while let Some(bar) = text.rfind('|') {
+        let escaped = text[..bar].bytes().rev().take_while(|&b| b == b'\\').count() % 2 == 1;
+        if escaped && !cell {
+            break;
+        }
+        let word = text[bar + 1..].trim();
+        let number = word.split_once('x').map_or(word, |(w, _)| w);
+        if shown.width.is_none() && !number.is_empty() && number.len() <= 5 && number.bytes().all(|b| b.is_ascii_digit()) {
+            let Ok(w) = number.parse::<u16>() else { break };
+            shown.width = Some(f32::from(w.clamp(*WIDTHS.start(), *WIDTHS.end())));
+        } else if let Some(side) = [Side::Left, Side::Right].into_iter().find(|s| shown.side.is_none() && word.eq_ignore_ascii_case(s.word())) {
+            shown.side = Some(side);
+        } else {
+            break;
+        }
+        text = text[..bar - usize::from(escaped)].trim_end();
+    }
+    (text, shown)
+}
+
+/// The widths a picture can be given.
+pub const WIDTHS: std::ops::RangeInclusive<u16> = 16..=4000;
+
+/// `alt` with how its picture is shown replaced by `shown`.
+pub fn write_alt(alt: &str, shown: Shown, cell: bool) -> String {
+    let bar = if cell { "\\|" } else { "|" };
+    let mut out = read_alt(alt, cell).0.to_owned();
+    if let Some(side) = shown.side {
+        out.push_str(bar);
+        out.push_str(side.word());
+    }
+    if let Some(width) = shown.width {
+        out.push_str(bar);
+        out.push_str(&(width.round() as u16).to_string());
+    }
+    out
+}
+
+/// The markup of a picture just added, at `side`.
+pub fn at_side(markup: String, side: Option<Side>) -> String {
+    let Some(side) = side else { return markup };
+    match markdown::images(&markup).first() {
+        Some(r) => {
+            let alt = write_alt(&markup[r.alt.clone()], Shown { side: Some(side), width: None }, false);
+            format!("{}{alt}{}", &markup[..r.alt.start], &markup[r.alt.end..])
+        }
+        None => markup,
     }
 }
 
@@ -565,13 +626,32 @@ mod tests {
     fn alt_text_and_widths() {
         assert_eq!(alt_from_file_name("Lab [final]\n photo.png"), r"Lab \[final\] photo");
         assert_eq!(alt_from_file_name(".hidden"), ".hidden");
-        assert_eq!(split_alt("diagram|300"), ("diagram", Some(300.0)));
-        assert_eq!(split_alt("diagram | 300x200"), ("diagram", Some(300.0)));
-        assert_eq!(split_alt("a|b"), ("a|b", None));
-        assert_eq!(split_alt(r"pipe \|300"), (r"pipe \|300", None));
-        assert_eq!(split_alt("tiny|1"), ("tiny", Some(16.0)));
-        assert_eq!(with_width("diagram|300", Some(480)), "diagram|480");
-        assert_eq!(with_width("diagram|300", None), "diagram");
+        let read = |alt| {
+            let (text, shown) = read_alt(alt, false);
+            (text, shown.side, shown.width)
+        };
+        assert_eq!(read("diagram|300"), ("diagram", None, Some(300.0)));
+        assert_eq!(read("diagram | 300x200"), ("diagram", None, Some(300.0)));
+        assert_eq!(read("a|b"), ("a|b", None, None));
+        assert_eq!(read(r"pipe \|300"), (r"pipe \|300", None, None));
+        assert_eq!(read("tiny|1"), ("tiny", None, Some(16.0)));
+        // The side comes before the size, or after it as another app may
+        // write them. Each is read once; the rest is the description.
+        assert_eq!(read("cell|left|300"), ("cell", Some(Side::Left), Some(300.0)));
+        assert_eq!(read("cell | 300 | Right"), ("cell", Some(Side::Right), Some(300.0)));
+        assert_eq!(read("|left"), ("", Some(Side::Left), None));
+        assert_eq!(read("left"), ("left", None, None));
+        assert_eq!(read("turn|right|left"), ("turn|right", Some(Side::Left), None));
+        assert_eq!(read("a|100|200"), ("a|100", None, Some(200.0)));
+        assert_eq!(read("a|99999"), ("a|99999", None, None));
+        let write = |alt, side, width| write_alt(alt, Shown { side, width }, false);
+        assert_eq!(write("diagram|300", None, Some(480.0)), "diagram|480");
+        assert_eq!(write("diagram|300", None, None), "diagram");
+        assert_eq!(write("diagram|300", Some(Side::Right), Some(299.6)), "diagram|right|300");
+        // In a table row the pipe is escaped, so the cell stays one.
+        assert_eq!(write_alt("a", Shown { side: None, width: Some(240.0) }, true), r"a\|240");
+        assert_eq!(read_alt(r"a\|240", true), ("a", Shown { side: None, width: Some(240.0) }));
+        assert_eq!(write_alt(r"a\|240", Shown::default(), true), "a");
     }
 
     #[test]

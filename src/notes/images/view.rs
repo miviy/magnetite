@@ -12,7 +12,7 @@ use eframe::egui::{self, pos2, vec2, Align, Color32, Galley, Id, Label, Layout, 
 
 use super::attach;
 use super::cache::{ImageCache, Probe};
-use super::links;
+use super::links::{self, Shown, Side};
 use crate::icons::{self, Icon};
 use crate::model::{ImageDisplay, Settings};
 use crate::notes::markdown::{self, commands};
@@ -38,6 +38,12 @@ const PREVIEW_H: f32 = 300.0;
 /// Widths the Size menu sets, in points.
 pub const SIZES: [(&str, u16); 3] = [("Small", 240), ("Medium", 480), ("Large", 720)];
 
+/// Widest a picture with text beside it is, in percent of the column, until
+/// it is given a size.
+pub(crate) const BESIDE_PCT: u8 = 45;
+/// The largest a picture is under the pointer while it is moved.
+const CARRIED: f32 = 160.0;
+
 /// How images are shown (from Settings).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Look {
@@ -48,11 +54,20 @@ pub struct Look {
     pub max_height: f32,
     /// The zoom of the page the pictures are on.
     pub zoom: f32,
+    /// Text goes beside the pictures that have a side.
+    pub beside: bool,
+    /// Pictures are resized and moved with the mouse.
+    pub mouse: bool,
 }
 
 impl Look {
     pub fn of(s: &Settings, zoom: f32) -> Self {
-        Self { display: s.image_display, width_pct: s.image_width, max_height: s.image_max_height, zoom }
+        Self { display: s.image_display, width_pct: s.image_width, max_height: s.image_max_height, zoom, beside: s.image_beside, mouse: s.image_mouse }
+    }
+
+    /// The side `embed` is shown at, with text beside it.
+    pub fn side(&self, embed: &Embed) -> Option<Side> {
+        embed.shown.side.filter(|_| self.beside && self.display == ImageDisplay::Inline && !embed.cell)
     }
 }
 
@@ -70,16 +85,20 @@ pub struct Embed {
     pub chars: Range<usize>,
     /// `None` for a web or data URL, which Magnetite never fetches.
     pub file: Option<PathBuf>,
-    /// A width written after the alt text: `![photo|300](…)`.
-    pub width: Option<f32>,
+    /// What is written after the alt text: `![photo|left|300](…)`.
+    pub shown: Shown,
+    /// It is in a table row.
+    pub cell: bool,
 }
 
 impl Embed {
     fn new(text: &str, refs: (Range<usize>, Range<usize>, Range<usize>), line: usize, chars: Range<usize>, root: &Path, note: &str) -> Self {
         let (markup, alt, dest) = refs;
         let file = links::parse_destination(&text[dest.clone()]).and_then(|d| attach::resolve_file(root, note, &d.target));
-        let width = links::split_alt(&text[alt.clone()]).1;
-        Self { markup, alt, dest, line, chars, file, width }
+        let start = text[..markup.start].rfind('\n').map_or(0, |i| i + 1);
+        let cell = text[start..].trim_start().starts_with('|');
+        let shown = links::read_alt(&text[alt.clone()], cell).1;
+        Self { markup, alt, dest, line, chars, file, shown, cell }
     }
 
     fn relink(&self, text: &str) -> Relink {
@@ -165,7 +184,8 @@ fn tile(cache: &mut ImageCache, ctx: &egui::Context, file: &Path, root: &Path) -
 
 /// The size to show a picture of `px` pixels at in a column `column` points
 /// wide. A pixel is a point at 100% zoom, as on the web. A width written in
-/// the note wins over the Settings width but never exceeds the column.
+/// the note wins over the largest size in Settings, but never exceeds the
+/// column.
 pub fn picture_size(px: [u32; 2], width: Option<f32>, column: f32, look: &Look) -> Vec2 {
     let (w0, h0) = (px[0].max(1) as f32, px[1].max(1) as f32);
     let limit = match width {
@@ -175,7 +195,7 @@ pub fn picture_size(px: [u32; 2], width: Option<f32>, column: f32, look: &Look) 
     let mut w = (width.unwrap_or(w0) * look.zoom).min(limit).max(1.0);
     let mut h = w * h0 / w0;
     let max_height = look.max_height * look.zoom;
-    if h > max_height {
+    if width.is_none() && h > max_height {
         h = max_height;
         w = h * w0 / h0;
     }
@@ -184,10 +204,13 @@ pub fn picture_size(px: [u32; 2], width: Option<f32>, column: f32, look: &Look) 
 
 fn tile_size(tile: &Tile, embed: &Embed, column: f32, look: &Look, cache: &ImageCache) -> Vec2 {
     let card_w = column.clamp(1.0, CARD_W);
+    let width = cache.held.as_ref().and_then(|h| h.width_of(embed)).or(embed.shown.width);
+    let share = if look.side(embed).is_some() { look.width_pct.min(BESIDE_PCT) } else { look.width_pct };
+    let look = &Look { width_pct: share, ..*look };
     match tile {
-        Tile::Picture(px) => picture_size(*px, embed.width, column, look),
+        Tile::Picture(px) => picture_size(*px, width, column, look),
         Tile::Loading => vec2(
-            (column * f32::from(look.width_pct) / 100.0).min(embed.width.unwrap_or(LOADING_W) * look.zoom).max(1.0),
+            (column * f32::from(look.width_pct) / 100.0).min(width.unwrap_or(LOADING_W) * look.zoom).max(1.0),
             LOADING_H.min(look.max_height) * look.zoom,
         ),
         Tile::Missing => {
@@ -235,6 +258,42 @@ pub struct Pictures<'a> {
     pub draw: bool,
     /// Clicks and menu choices from this frame.
     pub out: Vec<Request>,
+    /// What the mouse can do with a picture in this view.
+    pub hands: Hands,
+}
+
+/// What the mouse can do with pictures besides clicking them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Hands {
+    None,
+    Resize,
+    /// Also drag them to another place in the text.
+    Move,
+}
+
+/// The picture held with the mouse, by where its markup starts in the note.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Held {
+    pub at: usize,
+    pub by: Grip,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Grip {
+    /// Its corner or edge: the width it has now, in points at 100% zoom, and
+    /// had before.
+    Size { width: f32, was: f32 },
+    /// The picture itself. `dropped`: it was let go of in this frame.
+    Whole { dropped: bool },
+}
+
+impl Held {
+    fn width_of(&self, embed: &Embed) -> Option<f32> {
+        match self.by {
+            Grip::Size { width, .. } if self.at == embed.markup.start => Some(width),
+            _ => None,
+        }
+    }
 }
 
 impl Pictures<'_> {
@@ -361,9 +420,18 @@ impl Change {
 }
 
 /// Set the image's width (points), or go back to the Settings size.
-pub fn resize(embed: &Embed, text: &str, width: Option<u16>) -> Option<Change> {
+pub fn resize(embed: &Embed, text: &str, width: Option<f32>) -> Option<Change> {
+    show_as(embed, text, Shown { width, ..embed.shown })
+}
+
+/// Put text beside the picture, or the picture on a line of its own.
+pub fn put_beside(embed: &Embed, text: &str, side: Option<Side>) -> Option<Change> {
+    show_as(embed, text, Shown { side, ..embed.shown })
+}
+
+fn show_as(embed: &Embed, text: &str, shown: Shown) -> Option<Change> {
     let alt = text.get(embed.alt.clone())?;
-    let new = links::with_width(alt, width);
+    let new = links::write_alt(alt, shown, embed.cell);
     (new != alt).then(|| Change { range: embed.alt.clone(), expect: alt.to_owned(), text: new })
 }
 
@@ -379,11 +447,64 @@ pub fn removal(embed: &Embed, text: &str) -> Option<Change> {
     } else if line_end < text.len() {
         line_start..line_end + 1
     } else if line_start > 0 {
-        line_start - 1..line_end
+        let line_break = if text[..line_start].ends_with("\r\n") { 2 } else { 1 };
+        line_start - line_break..line_end
     } else {
         line_start..line_end
     };
     Some(Change { expect: text[range.clone()].to_owned(), range, text: String::new() })
+}
+
+/// Move the picture to a line of its own above the line that starts at byte
+/// `to` (or to the end of the text), shown at `side`. The edits, in order,
+/// and where its markup is after them; `None` when nothing changes, or when
+/// the text is no longer the one `embed` was found in.
+pub fn moved(embed: &Embed, text: &str, to: usize, side: Option<Side>) -> Option<(Vec<links::Edit>, usize)> {
+    let is = |range: Range<usize>, part: &str| text.get(range) == Some(part);
+    let there = is(embed.markup.start..embed.alt.start, "![") && is(embed.alt.end..embed.dest.start, "](") && is(embed.dest.end..embed.markup.end, ")");
+    if !there || to > text.len() || !(to == 0 || to == text.len() || text.as_bytes()[to - 1] == b'\n') {
+        return None;
+    }
+    let out = removal(embed, text)?.range;
+    let alt = links::write_alt(text.get(embed.alt.clone())?, Shown { side, ..embed.shown }, embed.cell);
+    // Out of a table its pipes are plain ones again.
+    let alt = if embed.cell { links::write_alt(links::read_alt(&alt, true).0, Shown { side, ..embed.shown }, false) } else { alt };
+    let line_start = text[..embed.markup.start].rfind('\n').map_or(0, |i| i + 1);
+    let line_end = text[embed.markup.end..].find('\n').map_or(text.len(), |i| embed.markup.end + i + 1);
+    let alone = out != embed.markup;
+    if alone && (to == line_start || to == line_end) {
+        // It stays where it is.
+        let change = put_beside(embed, text, side)?;
+        return Some((vec![change.as_edit()], embed.markup.start));
+    }
+    let nl = if text.contains("\r\n") { "\r\n" } else { "\n" };
+    // The lines it goes between, once it is taken out of where it was.
+    let above = text.get(..to)?;
+    let above = if out.end == to { &text[..out.start] } else { above };
+    let below = text.get(to..)?;
+    let below = if out.start == to { &text[out.end..] } else { below };
+    let above = above.lines().next_back().unwrap_or_default().trim_start();
+    let below = below.lines().next().unwrap_or_default().trim();
+    let mut new = String::new();
+    if to == text.len() && !text.is_empty() && !text.ends_with('\n') {
+        new.push_str(nl);
+    }
+    // Other apps read a line right under a table or quote as part of it.
+    if above.starts_with(['|', '>']) {
+        new.push_str(nl);
+    }
+    let start = new.len();
+    new.push_str(&links::markup(&alt, &text[embed.dest.clone()]));
+    if to < text.len() || text.ends_with('\n') {
+        new.push_str(nl);
+        // And a line of dashes or equals signs under text as a heading's.
+        if !below.is_empty() && (below.bytes().all(|b| b == b'-') || below.bytes().all(|b| b == b'=')) {
+            new.push_str(nl);
+        }
+    }
+    let put = links::Edit { range: to..to, text: new };
+    let cut = links::Edit { range: out.clone(), text: String::new() };
+    Some(if to <= out.start { (vec![put, cut], to + start) } else { (vec![cut, put], to - out.len() + start) })
 }
 
 /// Insert `markup` at the caret (a character index) on a line of its own.
@@ -480,7 +601,10 @@ fn file_name(file: &Path) -> String {
 /// Draw the image of `embed` in `rect` and handle the pointer on it.
 pub fn draw(ui: &mut Ui, rect: Rect, embed: &Embed, text: &str, pics: &mut Pictures<'_>) {
     let Some(file) = embed.file.clone() else { return };
-    if !ui.clip_rect().intersects(rect) {
+    // One in the hand is let go of where it was drawn, also if the page
+    // scrolled that away.
+    let held = pics.cache.held.is_some_and(|h| h.at == embed.markup.start);
+    if !ui.clip_rect().intersects(rect) && !held {
         return;
     }
     let ctx = ui.ctx().clone();
@@ -495,22 +619,32 @@ pub fn draw(ui: &mut Ui, rect: Rect, embed: &Embed, text: &str, pics: &mut Pictu
 }
 
 fn picture(ui: &mut Ui, rect: Rect, id: Id, embed: &Embed, text: &str, file: &Path, pics: &mut Pictures<'_>) {
-    let response = ui.interact(rect, id, Sense::click());
+    let sense = if pics.hands == Hands::Move { Sense::click_and_drag() } else { Sense::click() };
+    let response = ui.interact(rect, id, sense);
+    let grips = grips(ui, rect, id, &response, embed, text, pics);
     let ppp = ui.ctx().pixels_per_point();
     let fit = [(rect.width() * ppp).ceil() as u32, (rect.height() * ppp).ceil() as u32];
     match pics.cache.texture(ui.ctx(), file, fit) {
         Some(texture) => {
             let sized = egui::load::SizedTexture::new(texture.id(), rect.size());
-            egui::Image::from_texture(sized).corner_radius(4).paint_at(ui, rect);
+            let carried = response.dragged();
+            let faded = if carried { Color32::from_white_alpha(70) } else { Color32::WHITE };
+            egui::Image::from_texture(sized).corner_radius(4).tint(faded).paint_at(ui, rect);
+            if let Some(p) = response.hover_pos().or_else(|| ui.ctx().pointer_interact_pos()).filter(|_| carried) {
+                carry(ui, p, rect.size(), egui::load::SizedTexture::new(texture.id(), rect.size()));
+            }
         }
         None => {
             ui.painter().rect_filled(rect, 4.0, ui.visuals().faint_bg_color);
         }
     }
     let at_caret = pics.caret_line.is_some_and(|l| l == embed.line);
-    if at_caret || response.hovered() {
+    if at_caret || response.hovered() || grips {
         let color = if at_caret { pics.accent } else { ui.visuals().widgets.hovered.bg_stroke.color };
         ui.painter().rect_stroke(rect.expand(2.0), 6.0, Stroke::new(1.5, color), StrokeKind::Outside);
+    }
+    if grips {
+        paint_grip(ui, rect, embed, pics);
     }
     if response.double_clicked() && pics.is_drawing(file) {
         pics.out.push(Request::EditDrawing(embed.relink(text), file.to_path_buf()));
@@ -519,8 +653,167 @@ fn picture(ui: &mut Ui, rect: Rect, id: Id, embed: &Embed, text: &str, file: &Pa
     } else if response.clicked() {
         pics.out.push(Request::Caret(embed.chars.end));
     }
-    let response = response.on_hover_text(file_name(file));
+    // The bar under a selected one is where its name would be.
+    if pics.cache.held.is_none() && !at_caret {
+        response.clone().on_hover_text(file_name(file));
+    }
     response.context_menu(|ui| picture_menu(ui, embed, text, file, pics));
+}
+
+/// The corner a picture is resized by: away from the side it is at.
+fn corner(rect: Rect, side: Option<Side>) -> egui::Pos2 {
+    if side == Some(Side::Right) { rect.left_bottom() } else { rect.right_bottom() }
+}
+
+/// Let the mouse resize the picture by its free corner and edge, or take it
+/// to move it. Whether the corner is shown.
+fn grips(ui: &Ui, rect: Rect, id: Id, picture: &egui::Response, embed: &Embed, text: &str, pics: &mut Pictures<'_>) -> bool {
+    if pics.hands == Hands::None {
+        return false;
+    }
+    let side = pics.look.side(embed);
+    let corner = corner(rect, side);
+    let edge = Rect::from_x_y_ranges(corner.x - 5.0..=corner.x + 5.0, rect.top()..=corner.y);
+    // They take clicks too, or the text under them would.
+    let edge = ui.interact(edge, id.with("edge"), Sense::click_and_drag());
+    let tip = ui.interact(Rect::from_center_size(corner, vec2(18.0, 18.0)), id.with("corner"), Sense::click_and_drag());
+    if edge.clicked() || tip.clicked() {
+        pics.out.push(Request::Caret(embed.chars.end));
+    }
+    let at = embed.markup.start;
+    let cancelled = ui.input(|i| i.key_pressed(egui::Key::Escape));
+    for (grip, whole) in [(&edge, false), (&tip, true)] {
+        if grip.hovered() || grip.dragged() {
+            ui.ctx().set_cursor_icon(match (whole, side) {
+                (false, _) => egui::CursorIcon::ResizeHorizontal,
+                (true, Some(Side::Right)) => egui::CursorIcon::ResizeNeSw,
+                (true, _) => egui::CursorIcon::ResizeNwSe,
+            });
+        }
+        let now = rect.width() / pics.look.zoom;
+        if grip.drag_started_by(egui::PointerButton::Primary) {
+            pics.cache.hold(Some(Held { at, by: Grip::Size { width: now, was: now } }));
+        }
+        let Some(Held { at: held, by: Grip::Size { was, .. } }) = pics.cache.held else { continue };
+        if held != at {
+            continue;
+        }
+        if grip.drag_stopped() {
+            if !cancelled && (now - was).abs() >= 1.0 {
+                pics.out.extend(resize(embed, text, Some(now)).map(Request::Change));
+            }
+            pics.cache.hold(None);
+            ui.ctx().request_repaint();
+        } else if let Some(p) = grip.interact_pointer_pos().filter(|_| grip.dragged()) {
+            // From the corner that stays, along the picture's own shape.
+            let to = vec2(if side == Some(Side::Right) { rect.right() - p.x } else { p.x - rect.left() }, p.y - rect.top());
+            let (w, h) = (rect.width().max(1.0), rect.height().max(1.0));
+            let wide = if whole { (to.x * w + to.y * h) / (w * w + h * h) * w } else { to.x };
+            let width = (wide / pics.look.zoom).clamp(f32::from(*links::WIDTHS.start()), f32::from(*links::WIDTHS.end()));
+            if pics.cache.held != Some(Held { at, by: Grip::Size { width, was } }) {
+                pics.cache.hold(Some(Held { at, by: Grip::Size { width, was } }));
+                ui.ctx().request_repaint();
+            }
+        }
+    }
+    if picture.drag_started_by(egui::PointerButton::Primary) {
+        pics.cache.hold(Some(Held { at, by: Grip::Whole { dropped: false } }));
+    } else if pics.cache.held == Some(Held { at, by: Grip::Whole { dropped: false } }) {
+        if picture.drag_stopped() {
+            pics.cache.hold((!cancelled).then_some(Held { at, by: Grip::Whole { dropped: true } }));
+        } else if picture.dragged() {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
+        }
+    }
+    let sizing = pics.cache.held.is_some_and(|h| h.width_of(embed).is_some());
+    sizing || pics.cache.held.is_none() && (picture.hovered() || edge.hovered() || tip.hovered())
+}
+
+/// The corner a picture is resized by and, while it is, its width.
+fn paint_grip(ui: &Ui, rect: Rect, embed: &Embed, pics: &Pictures<'_>) {
+    let corner = corner(rect, pics.look.side(embed));
+    ui.painter().rect(Rect::from_center_size(corner, vec2(9.0, 9.0)), 2.0, pics.accent, Stroke::new(1.5, Color32::WHITE), StrokeKind::Outside);
+    if pics.cache.held.is_none() {
+        return;
+    }
+    let visuals = ui.visuals();
+    let label = format!("{:.0} wide", rect.width() / pics.look.zoom);
+    let galley = ui.painter().layout_no_wrap(label, egui::FontId::proportional(12.0), visuals.strong_text_color());
+    let place = Rect::from_center_size(pos2(rect.center().x, rect.bottom() - 16.0), galley.size() + vec2(12.0, 6.0));
+    ui.painter().rect(place, 5.0, visuals.window_fill, Stroke::new(1.0, visuals.widgets.noninteractive.bg_stroke.color), StrokeKind::Inside);
+    ui.painter().galley(place.center() - galley.size() / 2.0, galley, visuals.strong_text_color());
+}
+
+/// A small copy of the picture under the pointer while it is moved.
+fn carry(ui: &Ui, at: egui::Pos2, size: Vec2, texture: egui::load::SizedTexture) {
+    let scale = (CARRIED / size.x.max(size.y)).min(1.0);
+    let rect = Rect::from_min_size(at + vec2(10.0, 10.0), size * scale);
+    let painter = ui.ctx().layer_painter(egui::LayerId::new(egui::Order::Tooltip, Id::new("note-image-carried")));
+    let uv = Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0));
+    painter.image(texture.id, rect, uv, Color32::from_white_alpha(190));
+}
+
+/// The sizes a picture can be given. The choice made.
+fn size_choices(ui: &mut Ui, embed: &Embed, text: &str, short: bool) -> Option<Change> {
+    let current = embed.shown.width.map(|w| w.round() as u16);
+    let mut pick = None;
+    for (name, width) in SIZES {
+        if ui.selectable_label(current == Some(width), name).clicked() {
+            pick = Some(Some(f32::from(width)));
+        }
+    }
+    if ui
+        .selectable_label(current.is_none(), if short { "Default" } else { "Default size" })
+        .on_hover_text("As wide as the picture, up to the size set in Settings")
+        .clicked()
+    {
+        pick = Some(None);
+    }
+    resize(embed, text, pick?)
+}
+
+/// Where a picture can be. The choice made.
+fn side_choices(ui: &mut Ui, embed: &Embed, text: &str, short: bool) -> Option<Change> {
+    let mut pick = None;
+    for (side, name, long) in [
+        (None, "Own line", "On its own line"),
+        (Some(Side::Left), "Left", "Left, with text beside it"),
+        (Some(Side::Right), "Right", "Right, with text beside it"),
+    ] {
+        let choice = ui.selectable_label(embed.shown.side == side, if short { name } else { long });
+        if (if short { choice.on_hover_text(long) } else { choice }).clicked() {
+            pick = Some(side);
+        }
+    }
+    put_beside(embed, text, pick?)
+}
+
+/// A small bar under a selected picture: where it is and how large.
+pub fn bar(ui: &Ui, id: Id, tile: Rect, embed: &Embed, text: &str, pics: &mut Pictures<'_>) {
+    let clip = ui.clip_rect();
+    if embed.file.is_none() || pics.cache.held.is_some() || tile.bottom() < clip.top() || tile.bottom() + 8.0 > clip.bottom() {
+        return;
+    }
+    let (pivot, at) = match pics.look.side(embed) {
+        Some(Side::Right) => (egui::Align2::RIGHT_TOP, tile.right_bottom()),
+        _ => (egui::Align2::LEFT_TOP, tile.left_bottom()),
+    };
+    let area = egui::Area::new(id).order(egui::Order::Middle).pivot(pivot).fixed_pos(at + vec2(0.0, 8.0));
+    let change = area.show(ui.ctx(), |ui| {
+        let frame = egui::Frame::popup(ui.style()).inner_margin(egui::Margin::symmetric(6, 3));
+        frame.show(ui, |ui| {
+            ui.horizontal(|ui| {
+                let beside = if pics.look.beside { side_choices(ui, embed, text, true) } else { None };
+                if pics.look.beside {
+                    ui.separator();
+                }
+                beside.or(size_choices(ui, embed, text, true))
+            })
+            .inner
+        })
+        .inner
+    });
+    pics.out.extend(change.inner.map(Request::Change));
 }
 
 fn picture_menu(ui: &mut Ui, embed: &Embed, text: &str, file: &Path, pics: &mut Pictures<'_>) {
@@ -538,24 +831,12 @@ fn picture_menu(ui: &mut Ui, embed: &Embed, text: &str, file: &Path, pics: &mut 
         ui.ctx().copy_text(file.display().to_string());
     }
     ui.separator();
-    let current = text.get(embed.alt.clone()).and_then(|alt| links::split_alt(alt).1).map(|w| w.round() as u16);
-    let mut pick = None;
-    for (name, width) in SIZES {
-        if ui.selectable_label(current == Some(width), name).clicked() {
-            pick = Some(Some(width));
-        }
-    }
-    if ui
-        .selectable_label(current.is_none(), "Default size")
-        .on_hover_text("As wide as the picture, up to the width set in Settings")
-        .clicked()
-    {
-        pick = Some(None);
-    }
-    if let Some(change) = pick.and_then(|w| resize(embed, text, w)) {
-        pics.out.push(Request::Change(change));
-    }
+    pics.out.extend(size_choices(ui, embed, text, false).map(Request::Change));
     ui.separator();
+    if pics.look.beside && !embed.cell {
+        pics.out.extend(side_choices(ui, embed, text, false).map(Request::Change));
+        ui.separator();
+    }
     if !file.starts_with(pics.root) {
         let keep = ui.button("Keep a copy with the note");
         if keep.on_hover_text("Copy the file next to the note, so the note no longer depends on where it is now").clicked() {
@@ -766,7 +1047,7 @@ mod tests {
     use super::*;
 
     fn look(pct: u8, max_height: f32) -> Look {
-        Look { display: ImageDisplay::Inline, width_pct: pct, max_height, zoom: 1.0 }
+        Look { display: ImageDisplay::Inline, width_pct: pct, max_height, zoom: 1.0, beside: true, mouse: true }
     }
 
     #[test]
@@ -806,7 +1087,7 @@ mod tests {
         let e = embeds(text, root, "CS/Week 1.md");
         assert_eq!(e.len(), 2);
         assert_eq!(e[0].file.as_deref(), Some(Path::new("/notes/CS/Week 1.assets/a.png")));
-        assert_eq!(e[0].width, Some(300.0));
+        assert_eq!(e[0].shown, Shown { side: None, width: Some(300.0) });
         assert_eq!(e[0].line, 1);
         assert_eq!(e[0].chars, 8..37);
         assert_eq!(&text[e[0].markup.clone()], "![a|300](Week 1.assets/a.png)");
@@ -822,6 +1103,51 @@ mod tests {
     }
 
     #[test]
+    fn a_picture_moves_between_lines_and_sides() {
+        let root = Path::new("/n");
+        let go = |text: &str, to: usize, side: Option<Side>| {
+            let e = &embeds(text, root, "N.md")[0];
+            moved(e, text, to, side).map(|(edits, at)| {
+                let new = links::apply(text, &edits);
+                let e = embeds(&new, root, "N.md");
+                assert_eq!(e.len(), 1, "{new}");
+                assert_eq!(e[0].markup.start, at, "{new}");
+                assert_eq!(e[0].shown.side, side);
+                new
+            })
+        };
+        let left = Some(Side::Left);
+        // Down, up, to the start and to the end, with or without a last break.
+        assert_eq!(go("a\n![p](p.png)\nb\nc\n", 16, None).unwrap(), "a\nb\n![p](p.png)\nc\n");
+        assert_eq!(go("a\nb\n![p](p.png)\nc", 2, left).unwrap(), "a\n![p|left](p.png)\nb\nc");
+        assert_eq!(go("a\n![p|300](p.png)", 0, left).unwrap(), "![p|left|300](p.png)\na");
+        assert_eq!(go("![p](p.png)\na", 13, None).unwrap(), "a\n![p](p.png)");
+        assert_eq!(go("![p](p.png)\na\n", 14, None).unwrap(), "a\n![p](p.png)\n");
+        // Where it is: only its side changes, or nothing does.
+        for to in [2, 14] {
+            assert_eq!(go("a\n![p](p.png)\nb", to, left).unwrap(), "a\n![p|left](p.png)\nb");
+            assert_eq!(go("a\n![p](p.png)\nb", to, None), None);
+        }
+        // From inside a line or a table cell to a line of its own.
+        assert_eq!(go("x ![p](p.png) y\nb", 16, None).unwrap(), "x  y\n![p](p.png)\nb");
+        assert_eq!(go("x ![p](p.png) y\nb", 0, None).unwrap(), "![p](p.png)\nx  y\nb");
+        assert_eq!(go("a\n| ![p\\|300](p.png) |\n", 0, left).unwrap(), "![p|left|300](p.png)\na\n|  |\n");
+        // Windows line breaks.
+        assert_eq!(go("a\r\n![p](p.png)\r\nb\r\n", 19, None).unwrap(), "a\r\nb\r\n![p](p.png)\r\n");
+        assert_eq!(go("a\r\nb\r\n![p](p.png)", 3, None).unwrap(), "a\r\n![p](p.png)\r\nb");
+        // Typed in meanwhile: nothing moves.
+        let e = &embeds("a\n![p](p.png)\nb", root, "N.md")[0];
+        for text in ["é\n![p](p.png)\nb", "a", "", "aa\n![p](p.png)\nb"] {
+            assert!(moved(e, text, 0, None).is_none());
+        }
+        assert!(moved(e, "a\n![p](p.png)\nb", 1, None).is_none(), "not between lines");
+        // It joins no table or quote, and makes no line a heading.
+        assert_eq!(go("![p](p.png)\n> q\nb", 16, None).unwrap(), "> q\n\n![p](p.png)\nb");
+        assert_eq!(go("![p](p.png)\n| q |", 17, None).unwrap(), "| q |\n\n![p](p.png)");
+        assert_eq!(go("a\n\n---\n![p](p.png)", 3, None).unwrap(), "a\n\n![p](p.png)\n\n---");
+    }
+
+    #[test]
     fn edits_resize_remove_insert_and_relink() {
         let root = Path::new("/n");
         let text = "Intro\n![a](a.png)\nText ![b](b.png) after\n";
@@ -830,7 +1156,7 @@ mod tests {
             assert!(c.applies_to(text));
             links::apply(text, &[c.as_edit()])
         };
-        assert_eq!(apply(&resize(&e[0], text, Some(480)).unwrap()), "Intro\n![a|480](a.png)\nText ![b](b.png) after\n");
+        assert_eq!(apply(&resize(&e[0], text, Some(480.0)).unwrap()), "Intro\n![a|480](a.png)\nText ![b](b.png) after\n");
         assert_eq!(resize(&e[0], text, None), None);
         // Alone on its line: the line goes. Among text: only the markup.
         assert_eq!(apply(&removal(&e[0], text).unwrap()), "Intro\nText ![b](b.png) after\n");

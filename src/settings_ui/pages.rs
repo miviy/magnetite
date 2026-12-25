@@ -262,6 +262,9 @@ pub(super) const INDEX: &[Entry] = &[
     e(T::Notes, "Images", "Show images", "pictures inline hover links"),
     e(T::Notes, "Images", "Widest image", "pictures size"),
     e(T::Notes, "Images", "Tallest image", "pictures size"),
+    e(T::Notes, "Images", "Text beside images", "pictures wrap float left right"),
+    e(T::Notes, "Images", "Put new images", "pictures wrap left right place"),
+    e(T::Notes, "Images", "Resize and move with the mouse", "pictures drag size"),
     e(T::Notes, "Drawing", "Drawing tools", "draw sketch pen canvas ink handwriting"),
     e(T::Notes, "Drawing", "New drawing size", "canvas"),
     e(T::Notes, "Drawing", "Paper colour", "canvas background color"),
@@ -364,6 +367,7 @@ pub(super) fn row_to_mark(entry: &Entry, s: &Settings) -> Option<&'static str> {
         return Some("Drawing tools");
     }
     Some(match (entry.tab, entry.label) {
+        (SettingsTab::Notes, "Put new images") if !s.image_beside => "Text beside images",
         (SettingsTab::Notes, "Shared folder") if s.image_storage != ImageStorage::SharedFolder => "Keep dropped images in",
         (SettingsTab::Fonts, "Interface" | "Note text" | "Headings") if !s.fonts.per_area => "Fonts for",
         (SettingsTab::Fonts, "Text") if s.fonts.per_area => "Fonts for",
@@ -502,6 +506,9 @@ pub(super) fn reset(tab: SettingsTab, s: &mut Settings, d: &Settings) {
             s.image_display = d.image_display;
             s.image_width = d.image_width;
             s.image_max_height = d.image_max_height;
+            s.image_beside = d.image_beside;
+            s.image_place = d.image_place;
+            s.image_mouse = d.image_mouse;
             s.drawing.clone_from(&d.drawing);
             s.paper_margins = d.paper_margins;
             s.notes_rescan_secs = d.notes_rescan_secs;
