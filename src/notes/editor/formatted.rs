@@ -31,11 +31,13 @@ use eframe::egui::{
 };
 
 mod selection;
+mod vim;
 
 use selection::Room;
 
 use super::{
     has_room,
+    history::{self, EditKind, History, Join, Selection},
     language::{Picked, Picker},
     line_endings, mark_image_request, may_change_text_or_selection, put_cursors, restyling,
     suggest::{self, Links},
@@ -79,6 +81,8 @@ const CELL_PAD: Vec2 = vec2(8.0, 5.0);
 const STALE_BYTES: usize = 64 * 1024;
 /// Room under a table for its add-row / add-column buttons.
 const TABLE_STRIP: f32 = 22.0;
+/// The space above the first line.
+const PAGE_TOP: f32 = 14.0;
 
 // ---------------------------------------------------------------------------
 // State
@@ -125,6 +129,12 @@ impl Sel {
     }
 }
 
+impl Selection for Sel {
+    fn same_field(&self, other: &Self) -> bool {
+        self.focus == other.focus
+    }
+}
+
 /// A style chosen for what is typed next. It holds while typing goes on,
 /// also over a space Markdown can't style before a word follows it, until
 /// the caret goes somewhere else.
@@ -150,7 +160,7 @@ struct Next {
 
 /// A letter, a digit or one of `more` typed at `at`, right after the marks,
 /// shows they are part of a name (`_foo_bar`) or a web address.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 struct Name {
     /// The text's version and the caret.
     at: (u64, usize),
@@ -159,6 +169,29 @@ struct Name {
     after: Option<usize>,
     /// Punctuation typed since, which an address may go on after.
     since: Option<char>,
+    /// The note before they did, where undo would take back more.
+    was: Option<Was>,
+}
+
+/// An earlier text of the note, as what differs from the one it has.
+#[derive(Clone, Debug)]
+struct Was {
+    /// The bytes that were `text`.
+    at: Range<usize>,
+    text: String,
+    /// Where the caret was in the field.
+    caret: usize,
+}
+
+impl Was {
+    fn new(old: &str, now: &str, caret: usize) -> Self {
+        let (at, new, text) = history::splice(now, old);
+        Was { at: at..at + new.len(), text, caret }
+    }
+
+    fn in_place_of(&self, now: &str) -> String {
+        [&now[..self.at.start], &self.text, &now[self.at.end..]].concat()
+    }
 }
 
 impl Name {
@@ -203,13 +236,24 @@ pub(crate) struct Formatted {
     buf: String,
     /// Styles for the next typed characters (bold pressed with no selection).
     pending: Option<Next>,
+    /// The spaces after a heading's, item's or cell's first word when that
+    /// word was just deleted. Markdown can't keep them in front, so they come
+    /// back with the word typed next.
+    lead: Option<String>,
+    /// The text ([`Self::version`]) in which a letter typed last put marks
+    /// back, and how many characters were typed between them and it.
+    named: Option<(u64, usize)>,
     /// What the toolbar shows as on, and for what.
     on: Option<(OnFor, toolbar::On)>,
-    history: History,
+    history: History<Sel>,
     deferred: Vec<Event>,
     layouts: Layouts,
     geo: Vec<Geo>,
+    /// The version of the note `geo` shows.
+    laid: u64,
     total: f32,
+    /// What of the page is in view, from the column's top-left.
+    view: Option<Rect>,
     /// The note's images, found again when the text, the note or the notes
     /// folder changes, and what they were found for.
     embeds: Vec<Embed>,
@@ -313,156 +357,6 @@ fn broken_chars(text: &str, attrs: &[Attr], broken: &dyn Fn(&Link, &str) -> bool
         i = j;
     }
     out
-}
-
-// ---------------------------------------------------------------------------
-// Undo
-// ---------------------------------------------------------------------------
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum EditKind {
-    Typing,
-    Deleting,
-    Other,
-}
-
-/// One undo step: bytes `at..at + removed.len()` of the earlier text became
-/// `inserted`.
-struct Step {
-    at: usize,
-    removed: String,
-    inserted: String,
-    before: Sel,
-    after: Sel,
-    kind: EditKind,
-    time: f64,
-}
-
-/// Whether the next change recorded becomes part of the last step.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-enum Join {
-    /// Typing that goes on from the last change does.
-    #[default]
-    Auto,
-    /// So does the first typing after the selection it replaces was deleted.
-    Typing,
-    /// Several edits make one step: the first of them is still to come.
-    First,
-    /// Everything does, until the edits are done.
-    Rest,
-}
-
-#[derive(Default)]
-struct History {
-    undo: Vec<Step>,
-    redo: Vec<Step>,
-    join: Join,
-}
-
-const MAX_STEPS: usize = 500;
-const MAX_STEP_BYTES: usize = 8 << 20;
-
-/// The changed part of `old` → `new`, on character boundaries.
-fn splice(old: &str, new: &str) -> (usize, String, String) {
-    let mut p = old.bytes().zip(new.bytes()).take_while(|(a, b)| a == b).count();
-    while !old.is_char_boundary(p) || !new.is_char_boundary(p) {
-        p -= 1;
-    }
-    let room = old.len().min(new.len()) - p;
-    let mut s = old.bytes().rev().zip(new.bytes().rev()).take(room).take_while(|(a, b)| a == b).count();
-    while !old.is_char_boundary(old.len() - s) || !new.is_char_boundary(new.len() - s) {
-        s -= 1;
-    }
-    (p, old[p..old.len() - s].to_owned(), new[p..new.len() - s].to_owned())
-}
-
-impl History {
-    fn clear(&mut self) {
-        self.undo.clear();
-        self.redo.clear();
-    }
-
-    /// Record `old` → `new`. Typing in one field within a second of the last
-    /// keystroke joins the previous step, as in a word processor.
-    fn record(&mut self, old: &str, new: &str, before: Sel, after: Sel, kind: EditKind, time: f64) {
-        let (at, removed, inserted) = splice(old, new);
-        self.redo.clear();
-        let join = self.join;
-        self.join = match join {
-            Join::First | Join::Rest => Join::Rest,
-            Join::Auto | Join::Typing => Join::Auto,
-        };
-        if let Some(last) = self.undo.last_mut() {
-            // Only what was typed changes, however much it replaced.
-            let within = at >= last.at && at + removed.len() <= last.at + last.inserted.len();
-            let small = last.inserted.len() < 4096 && (within || last.removed.len() < 4096);
-            let goes_on = kind != EditKind::Other && last.kind == kind && last.after == before;
-            let joins = match join {
-                Join::Auto => goes_on && small && time - last.time < 1.0,
-                // An input method moved the caret in text not yet written.
-                Join::Typing => kind == EditKind::Typing && last.kind == kind && last.after.focus == before.focus,
-                Join::First => false,
-                Join::Rest => true,
-            };
-            if joins {
-                // `last` took T0 to `old`; this takes `old` to `new`.
-                let lo = last.at.min(at);
-                let hi = (last.at + last.inserted.len()).max(at + removed.len());
-                let (Some(head), Some(tail)) =
-                    (old.get(lo..last.at), old.get(last.at + last.inserted.len()..hi))
-                else {
-                    self.clear();
-                    return;
-                };
-                let Some(now) = new.get(lo..hi + inserted.len() - removed.len()) else {
-                    self.clear();
-                    return;
-                };
-                if !(head.is_empty() && tail.is_empty()) {
-                    last.removed = format!("{head}{}{tail}", last.removed);
-                }
-                last.inserted = now.to_owned();
-                last.at = lo;
-                last.after = after;
-                last.time = time;
-                return;
-            }
-        }
-        self.undo.push(Step { at, removed, inserted, before, after, kind, time });
-        let mut bytes: usize = self.undo.iter().map(|s| s.removed.len() + s.inserted.len()).sum();
-        while self.undo.len() > MAX_STEPS || (bytes > MAX_STEP_BYTES && self.undo.len() > 1) {
-            let first = self.undo.remove(0);
-            bytes -= first.removed.len() + first.inserted.len();
-        }
-    }
-
-    /// Undo the last step in `text`; the caret it restores.
-    fn undo(&mut self, text: &mut String) -> Option<Sel> {
-        let step = self.undo.pop()?;
-        let end = step.at + step.inserted.len();
-        if text.get(step.at..end) != Some(step.inserted.as_str()) {
-            // The text changed under the history: it no longer applies.
-            self.clear();
-            return None;
-        }
-        text.replace_range(step.at..end, &step.removed);
-        let sel = step.before.clone();
-        self.redo.push(step);
-        Some(sel)
-    }
-
-    fn redo(&mut self, text: &mut String) -> Option<Sel> {
-        let step = self.redo.pop()?;
-        let end = step.at + step.removed.len();
-        if text.get(step.at..end) != Some(step.removed.as_str()) {
-            self.clear();
-            return None;
-        }
-        text.replace_range(step.at..end, &step.inserted);
-        let sel = step.after.clone();
-        self.undo.push(step);
-        Some(sel)
-    }
 }
 
 // ---------------------------------------------------------------------------
@@ -582,6 +476,13 @@ struct FieldGeo {
     hits: Vec<(Range<usize>, bool)>,
     /// What it is seen through when it may be wider: code.
     view: Option<Rect>,
+}
+
+impl FieldGeo {
+    /// Where its lines start, also when code is scrolled sideways.
+    fn left(&self) -> f32 {
+        self.view.map_or(self.text.x, |view| view.left())
+    }
 }
 
 enum Marker {
@@ -827,7 +728,7 @@ fn line_edits(old: &str, new: &str) -> Option<Vec<Edit>> {
         match (a.next(), b.next()) {
             (Some(a), Some(b)) => {
                 if a != b {
-                    let (start, removed, text) = splice(a, b);
+                    let (start, removed, text) = history::splice(a, b);
                     let start = at + start;
                     edits.push(Edit { range: start..start + removed.len(), text });
                 }
@@ -1040,14 +941,13 @@ impl Formatted {
                     let below = if s.heading > 0 { size * 0.2 } else { 0.0 };
                     let pad = (size * 0.12).round();
                     let look = Look { kind: text_kind(s), strong: false, mono: false, language: None };
-                    let hits = self.field_hits(key, hits);
-                    let galley = self.field_galley(ui, style, key, look, wrap, &hits, marks);
+                    let galley = self.field_galley(ui, style, key, look, wrap, &[], marks);
                     let height = above + pad + galley.size().y + pad + below;
                     let hit = Rect::from_min_size(Pos2::ZERO, vec2(width, height));
                     Geo {
                         top: y,
                         height,
-                        fields: vec![FieldGeo { key, text: vec2(x, above + pad), wrap, galley, look, hit, hits, view: None }],
+                        fields: vec![FieldGeo { key, text: vec2(x, above + pad), wrap, galley, look, hit, hits: Vec::new(), view: None }],
                         deco: Deco::Line { marker, indent, marker_w, quote: s.list == Some(List::Quote) },
                         tiles: Vec::new(),
                     }
@@ -1084,8 +984,7 @@ impl Formatted {
                             let key = FieldKey { block: i, row: r, col: c };
                             let look = cell_look(r);
                             let (pad, wrap) = cell_inset(widths[c], cell_pad.x);
-                            let hits = self.field_hits(key, hits);
-                            let galley = self.field_galley(ui, style, key, look, wrap, &hits, marks);
+                            let galley = self.field_galley(ui, style, key, look, wrap, &[], marks);
                             row_h = row_h.max(galley.size().y + 2.0 * cell_pad.y);
                             fields.push(FieldGeo {
                                 key,
@@ -1094,7 +993,7 @@ impl Formatted {
                                 galley,
                                 look,
                                 hit: Rect::NOTHING,
-                                hits,
+                                hits: Vec::new(),
                                 view: None,
                             });
                         }
@@ -1120,8 +1019,7 @@ impl Formatted {
                     let source = self.doc.field_range(key).map_or("", |r| &self.doc.src[r]);
                     let frame = code.frame(ui, width, source);
                     let wrap = frame.view.width();
-                    let hits = self.field_hits(key, hits);
-                    let galley = self.field_galley(ui, style, key, look, wrap, &hits, marks);
+                    let galley = self.field_galley(ui, style, key, look, wrap, &[], marks);
                     let margin = (size * 0.4).round();
                     let frame = frame.hold(galley.size().y).translate(vec2(0.0, margin));
                     let nth = codes;
@@ -1142,7 +1040,7 @@ impl Formatted {
                             galley,
                             look,
                             hit: frame.all,
-                            hits,
+                            hits: Vec::new(),
                             view: Some(frame.view),
                         }],
                         deco: Deco::Code(CodeDeco { frame, info, nth, room }),
@@ -1153,6 +1051,16 @@ impl Formatted {
                 // Its pictures are placed below, with every block's.
                 Kind::Image => Geo { top: y, height: 0.0, fields: Vec::new(), deco: Deco::Pictures, tiles: Vec::new() },
             };
+            // Matches are marked where they show: a mark never moves the text,
+            // and a letter found all over a long note would lay out all of it.
+            for f in g.fields.iter_mut().filter(|_| hits.is_some()) {
+                if self.view.is_none_or(|view| view.y_range().intersects(f.hit.translate(vec2(0.0, y)).y_range())) {
+                    f.hits = self.field_hits(f.key, hits);
+                    if !f.hits.is_empty() {
+                        f.galley = self.field_galley(ui, style, f.key, f.look, f.wrap, &f.hits, marks);
+                    }
+                }
+            }
             self.place_pictures(ui, style, i, &mut g, width, &embeds, pics);
             y += g.height;
             geo.push(g);
@@ -1160,6 +1068,7 @@ impl Formatted {
         self.embeds = embeds;
         self.total = y;
         self.geo = geo;
+        self.laid = self.version;
         self.code_x.truncate(codes);
     }
 
@@ -1296,7 +1205,7 @@ impl Formatted {
     }
 
     pub(super) fn history_buttons(&self) -> toolbar::HistoryButtons {
-        toolbar::HistoryButtons { undo: !self.history.undo.is_empty(), redo: !self.history.redo.is_empty() }
+        toolbar::HistoryButtons { undo: self.history.can_undo(), redo: self.history.can_redo() }
     }
 
     /// The note as last read here, if it is still `text`.
@@ -1313,7 +1222,7 @@ impl Formatted {
         self.history.join = Join::Auto;
         let old = text.clone();
         let Some(sel) = self.history.undo(text) else { return false };
-        self.history.redo.pop();
+        self.history.forget_undone();
         self.reparse(text);
         self.set_changed(sel);
         if self.follows {
@@ -1322,10 +1231,16 @@ impl Formatted {
         true
     }
 
+    /// What Vim's insert mode types is one undo step.
+    pub(super) fn group_typing(&mut self, on: bool) {
+        self.history.group(on);
+    }
+
     /// Start over after the mode switches: the source editor's history and
     /// this one can't both be right about the same text.
-    pub(super) fn reset_history(&mut self) {
+    pub(super) fn reset_history(&mut self, inserting: bool) {
         self.history.clear();
+        self.group_typing(inserting);
         self.deferred.clear();
         self.pending = None;
         self.link = None;
@@ -1511,6 +1426,7 @@ impl Formatted {
 
     fn set_sel(&mut self, sel: Sel) {
         let was = std::mem::replace(&mut self.sel, sel);
+        self.lead = None;
         // Keep it valid for the current document.
         match self.sel.focus {
             Focus::Field(key) if self.doc.field_kind(key).is_some() => {}
@@ -1624,35 +1540,61 @@ impl Formatted {
         let after = self.sel.range.clone();
         let (range, insert) = diff(&self.content.text, &self.buf, Some(after.end));
         let next = self.pending.take();
-        let name = next.as_ref().and_then(|next| next.name).filter(|name| range.is_empty() && name.at == (self.version, range.start));
-        if let Some(Name { after, since, .. }) = name.filter(|name| insert.starts_with(|c| name.has(c))) {
+        let name = next.as_ref().and_then(|next| next.name.clone()).filter(|name| range.is_empty() && name.at == (self.version, range.start));
+        if let Some(Name { after, since, was, .. }) = name.as_ref().filter(|name| insert.starts_with(|c| name.has(c))) {
             // Those marks belong to a name, so they are put back.
-            let version = self.version;
-            if since.is_some() {
+            let (version, after) = (self.version, *after);
+            if let Some(was) = was {
+                let text = was.in_place_of(&cx.note.text);
+                self.apply(cx, text, Caret::Field(key, was.caret), EditKind::Other);
+            } else {
+                if since.is_some() {
+                    self.undo(cx, false);
+                }
                 self.undo(cx, false);
             }
-            self.undo(cx, false);
             if self.version != version {
-                let insert: String = since.into_iter().chain(insert.chars()).collect();
+                let insert: String = since.iter().copied().chain(insert.chars()).collect();
                 let at = self.sel.range.end;
                 self.pending = next.filter(|next| next.chosen).map(|next| Next { from: at, after, back: false, name: None, ..next });
                 self.buf.insert_str(commands::byte_at(&self.buf, at), &insert);
                 let caret = at + insert.chars().count();
                 self.sel.range = caret..caret;
                 self.push_cursor = true;
-                return self.commit(cx, at..at);
+                let since = since.iter().count();
+                self.commit(cx, at..at);
+                self.named = Some((self.version, since));
+                return;
             }
         }
+        let mut typed = insert.chars();
+        let since = typed.next().filter(|&c| ".?:+@{".contains(c) && typed.next().is_none());
+        let name = name.filter(|name| since.is_some() && name.since.is_none() && name.more != "_");
+        let was = name.as_ref().and_then(|name| name.was.as_ref()).map(|was| (was.in_place_of(&cx.note.text), was.caret));
         let kind = if insert.is_empty() { EditKind::Deleting } else { EditKind::Typing };
-        let change = self.typing(key, range.clone(), &insert, next.as_ref());
-        self.apply_with(cx, change.text, Sel::field(key, before), |_| Sel::field(key, after), kind);
+        // Spaces typed at the start are not some that a word left behind.
+        let left = insert.is_empty() || self.lead.is_some();
+        let mut want = std::mem::take(&mut self.buf);
+        let lead = self.lead.take().filter(|_| range == (0..0) && !insert.trim().is_empty());
+        let change = match lead {
+            Some(lead) => {
+                want.insert_str(insert.len(), &lead);
+                self.typing(key, range.clone(), &format!("{insert}{lead}"), next.as_ref())
+            }
+            None => self.typing(key, range.clone(), &insert, next.as_ref()),
+        };
+        let sel = |s: &Self| {
+            let gone = s.dropped(key, &want).map_or(0, str::len);
+            Sel::field(key, after.start.saturating_sub(gone)..after.end.saturating_sub(gone))
+        };
+        self.apply_with(cx, change.text, Sel::field(key, before), sel, kind);
+        self.lead = self.dropped(key, &want).filter(|_| left).map(str::to_owned);
         self.typed = true;
         let caret = range.start + insert.chars().count();
         self.pending = next.and_then(|next| self.once_typed(next, range.start, &insert));
         if let (Some(next), Some(name)) = (&mut self.pending, name) {
-            let mut typed = insert.chars();
-            let since = typed.next().filter(|&c| ".?:+@{".contains(c) && name.since.is_none() && typed.next().is_none());
-            next.name = since.filter(|_| name.more != "_").map(|_| Name { at: (self.version, caret), since, ..name });
+            let was = was.map(|(old, caret)| Was::new(&old, &cx.note.text, caret));
+            next.name = Some(Name { at: (self.version, caret), since, was, ..name });
         }
         if range.is_empty() {
             self.finish_typed(cx, key, range.start..caret);
@@ -1729,8 +1671,13 @@ impl Formatted {
         let after = if next.chosen { was.map(|at| typed.moved(at)) } else { Some(typed.styled().end) };
         self.pending = Some(Next { back: false, ..next });
         let more = typed.goes_on(&self.content).filter(|_| at == caret);
+        // In Vim's insert mode undo takes back all that was typed.
+        let old = (more.is_some() && self.history.grouped()).then(|| cx.note.text.clone());
         self.apply_typed(cx, text, key, typed.styled().start, caret);
-        let name = more.map(|more| Name { at: (self.version, self.sel.range.end), more, after: was, since: None });
+        let name = more.map(|more| {
+            let old = old.map(|old| Was::new(&old, &cx.note.text, caret));
+            Name { at: (self.version, self.sel.range.end), more, after: was, since: None, was: old }
+        });
         self.pending = self.pending.take().map(|next| Next { after, name, ..next });
     }
 
@@ -1745,6 +1692,23 @@ impl Formatted {
         let now = self.sel.range.end;
         let moved = |at: usize| if at <= start { at } else { (at + now).saturating_sub(caret).max(start) };
         self.pending = next.map(|next| Next { from: moved(next.from), after: next.after.map(moved), ..next });
+    }
+
+    /// The spaces at the start of `want` that field `key` left out when it
+    /// was written there.
+    fn dropped<'a>(&self, key: FieldKey, want: &'a str) -> Option<&'a str> {
+        let rest = want.trim_start_matches(rich::LEAD);
+        let lead = &want[..want.len() - rest.len()];
+        (!lead.is_empty() && !rest.is_empty() && self.doc.rich(key).content.text == rest).then_some(lead)
+    }
+
+    /// Take characters `range` out of field `key`.
+    fn cut(&mut self, cx: &mut Cx, key: FieldKey, range: Range<usize>, kind: EditKind) {
+        let change = rich::edit(&self.doc, key, range.clone(), "", &Attr::default());
+        let mut want = self.doc.rich(key).content.text;
+        want.replace_range(rich::byte_of(&want, range.start)..rich::byte_of(&want, range.end), "");
+        self.apply(cx, change.text, change.caret, kind);
+        self.lead = self.dropped(key, &want).map(str::to_owned).filter(|_| self.sel == Sel::field(key, 0..0));
     }
 
     /// `[[name]]` or `[[name|text]]` typed as plain text becomes a link to
@@ -2499,7 +2463,7 @@ impl Formatted {
 
     fn delete(&mut self, cx: &mut Cx, kind: EditKind) {
         let c = match self.sel.focus {
-            Focus::Field(key) => rich::edit(&self.doc, key, self.sel.range.clone(), "", &Attr::default()),
+            Focus::Field(key) => return self.cut(cx, key, self.sel.range.clone(), kind),
             Focus::Block(b) => rich::remove_block(&self.doc, b),
             Focus::Span(s) => rich::delete_span(&self.doc, &s),
         };
@@ -2581,7 +2545,7 @@ impl Formatted {
         });
         if cx.output.too_large && self.version != before {
             self.undo(cx, false);
-            self.history.redo.pop();
+            self.history.forget_undone();
         }
     }
 
@@ -3130,6 +3094,8 @@ impl Formatted {
             let spot = self.spot_at(p - origin);
             actions.push(Do::Select(self.press(spot, shift)));
         }
+        // The click that brought the caret there ends outside its text.
+        let hold = !self.deferred.is_empty() || page.clicked();
         let head = match self.sel.focus {
             Focus::Span(s) => self.spot_rect(s.head, width).map(|r| r.translate(origin.to_vec2())),
             _ => None,
@@ -3245,7 +3211,7 @@ impl Formatted {
                 }
                 Deco::Rule => {
                     let id = cx.base.with(("block", i));
-                    let r = super::keep_focus(ui.ctx(), !self.deferred.is_empty(), || ui.interact(rect, id, Sense::click()));
+                    let r = super::keep_focus(ui.ctx(), hold, || ui.interact(rect, id, Sense::click()));
                     if focus == Focus::Block(i) {
                         painter.rect_filled(rect.shrink2(vec2(0.0, 2.0)), 4.0, selection_fill);
                         self.keep_focus(ui, id);
@@ -3260,7 +3226,7 @@ impl Formatted {
                 Deco::Pictures => {
                     // Under the pictures, which keep their own clicks and menus.
                     let id = cx.base.with(("block", i));
-                    let r = super::keep_focus(ui.ctx(), !self.deferred.is_empty(), || ui.interact(rect, id, Sense::click()));
+                    let r = super::keep_focus(ui.ctx(), hold, || ui.interact(rect, id, Sense::click()));
                     if focus == Focus::Block(i) {
                         self.keep_focus(ui, id);
                     } else if span.is_some() {
@@ -3370,7 +3336,6 @@ impl Formatted {
                         edit = edit.return_key(None);
                     }
                     let ctx = child.ctx().clone();
-                    let hold = !self.deferred.is_empty();
                     let out = crate::caret::field(&mut child, cx.caret, &base_font, |ui| super::keep_focus(&ctx, hold, || edit.show(ui)));
                     let response = out.response.response.clone();
                     // The next frame draws this layout: long code is read and
@@ -3420,7 +3385,10 @@ impl Formatted {
                                 if self.buf == self.content.text {
                                     // The caret moved: a pending style no longer applies.
                                     self.pending = None;
-                                    self.history.join = Join::Auto;
+                                    self.lead = None;
+                                    if self.history.join == Join::Typing {
+                                        self.history.join = Join::Auto;
+                                    }
                                 }
                                 self.sel.range = range;
                             }
@@ -4043,6 +4011,9 @@ pub(super) fn show(
     }
     // A suggestion clicked last frame (the click took focus from the text).
     if let Some(pick) = ed.links.take_click() {
+        if let Some(vim) = &mut ed.vim {
+            vim.picked(&pick.insert);
+        }
         f.insert_pick(&mut cx, pick);
         f.want_focus = true;
     }
@@ -4056,9 +4027,15 @@ pub(super) fn show(
         f.want_focus = true;
     }
     let focus_id = f.focus_id(base);
+    if ed.vim.is_some() && ed.focused && ui.input(|i| i.key_pressed(Key::Escape)) && ui.memory(|m| m.focused().is_none()) {
+        // A field the caret only just went to can't have asked for Escape yet.
+        ui.memory_mut(|m| m.request_focus(focus_id));
+    }
     let has_focus = ui.memory(|m| m.has_focus(focus_id));
     f.active = has_focus;
-    let active = Active { editor: active.note && has_focus, typing: active.typing || has_focus, ..active };
+    let vims = has_focus && super::vim::has_ctrl(ed);
+    let f = &mut ed.rich;
+    let mut active = Active { editor: active.note && has_focus, typing: active.typing || has_focus, vim: vims, ..active };
     if has_focus {
         // Tab and the arrow keys are the note's, also in the first frame of a
         // line just moved to, before its focus lock holds.
@@ -4071,6 +4048,7 @@ pub(super) fn show(
     // An input method's provisional text is left to the TextEdit entirely,
     // which takes over from a selection of several fields.
     let ime_event = ui.input(|i| i.events.iter().any(|e| matches!(e, Event::Ime(_))));
+    let composed = ed.composing;
     if has_focus {
         ui.input(|i| {
             for event in &i.events {
@@ -4102,18 +4080,35 @@ pub(super) fn show(
     }
 
     let mut action = ed.pending.take().filter(|_| !ed.composing);
-    if has_focus && !ime_event && !ed.composing {
+    if has_focus && !ime_event && !ed.composing && f.buf != f.content.text {
         // A command acts on the note with everything typed before it.
-        if f.buf != f.content.text {
-            let before = f.sel.range.clone();
-            f.commit(&mut cx, before);
+        let before = f.sel.range.clone();
+        f.commit(&mut cx, before);
+    }
+    let mut rest = Vec::new();
+    if let Some(vim) = ed.vim.as_mut().filter(|_| has_focus) {
+        let popup = ed.links.choosing();
+        if vim.keys.inserting() && (ime_event || ed.composing) {
+            rest = vim.note_composed(ui, popup, cx.now, composed);
+        } else if !ed.composing {
+            let handled;
+            (handled, rest) = vim::keys(ui, f, vim, &mut cx, popup);
+            active.vim &= !vim.keys.inserting();
+            if handled {
+                ed.links.close();
+            }
         }
+    }
+    if has_focus && !ime_event && !ed.composing {
         if let Some((at, event, shortcut)) = f.pick(ui, keymap, active, &ed.links) {
             if ed.links.takes(&event) {
                 // The open suggestions take Up, Down, Enter, Tab and Escape,
                 // once what was typed before the key is in the query.
                 ui.input_mut(|i| i.events.insert(at.min(i.events.len()), event));
                 if let Some(pick) = ed.links.keys(ui) {
+                    if let Some(vim) = &mut ed.vim {
+                        vim.picked(&pick.insert);
+                    }
                     f.insert_pick(&mut cx, pick);
                 }
             } else {
@@ -4129,8 +4124,14 @@ pub(super) fn show(
             }
         }
     }
+    f.deferred.append(&mut rest);
     if let Some(step) = ed.history_action.take().filter(|_| !ed.composing && !ime_event) {
-        f.undo(&mut cx, step == toolbar::HistoryAction::Redo);
+        if ed.vim.is_some() && step == toolbar::HistoryAction::Redo && f.history.can_redo() {
+            let at = f.step_vim(&mut cx, true);
+            f.set_sel(f.spanned(at, at));
+        } else {
+            f.undo(&mut cx, step == toolbar::HistoryAction::Redo);
+        }
         f.want_focus = true;
     } else if let Some(action) = action {
         f.format(&mut cx, action);
@@ -4164,7 +4165,15 @@ pub(super) fn show(
     if std::mem::take(&mut ed.reset_scroll[0]) || cx.note.text.is_empty() {
         scroll = scroll.vertical_scroll_offset(0.0);
     }
-    let hits = ed.find.open.then(|| (ed.find.hits(), ed.find.active));
+    let mut marked = None;
+    if let Some(vim) = &mut ed.vim {
+        scroll = scroll.animated(false);
+        marked = vim.hits(&cx.note.text).filter(|_| !ed.find.open);
+        let own = vim.at.filter(|at| vim.spots == Some((f.sel.anchor(), f.sel.head())) && matches!(f.sel.focus, Focus::Field(key) if key == at.key));
+        ed.caret_mode = vim.caret(own.map(|spot| spot.at));
+    }
+    cx.caret = (!ed.composing).then(|| crate::caret::Look::of(&settings.caret, ed.caret_mode));
+    let hits = if ed.find.open { Some((ed.find.hits(), ed.find.active)) } else { marked.as_deref().map(|hits| (hits, usize::MAX)) };
     let asked_focus = f.want_focus;
     let note_rel = Rc::clone(&f.rel);
     let mut pics = Pictures {
@@ -4187,6 +4196,7 @@ pub(super) fn show(
         let origin = egui::pos2(left.round(), ui.cursor().top().round());
         let held = hold.map(|at| at.unwrap_or(ui.clip_rect().top())).and_then(|y| Some((y, f.place_at(y)?)));
         f.origin = origin;
+        f.view = Some(ui.clip_rect().translate(-origin.to_vec2()));
         f.find_images(&cx.note.text, root);
         f.layout(ui, &style, width, hits, &mut pics, cx.marks);
         if let Some((y, now)) = held.and_then(|(y, held)| Some((y, f.y_of(&held)?))) {
@@ -4212,6 +4222,13 @@ pub(super) fn show(
             Scroll::Selection => Scroll::Reveal,
             other => other,
         };
+        if let Some(vim) = &mut ed.vim {
+            f.follow_vim(ui, vim, origin, width, &style.code);
+            vim.scrolls |= wanted != Scroll::None;
+            if let (Focus::Span(_), Some(at), Some(look)) = (f.sel.focus, vim.at, cx.caret) {
+                f.paint_cursor(ui, at, look, &style);
+            }
+        }
         if wanted != Scroll::None {
             f.reveal_in_code(ui.ctx(), &style.code);
             if let Some(rect) = f.spot_rect(f.sel.head(), width) {
@@ -4271,6 +4288,9 @@ pub(super) fn show(
         ui.ctx().request_repaint();
     }
     ed.focused = ui.memory(|m| m.has_focus(f.focus_id(base)));
+    if let Some(vim) = &mut ed.vim {
+        f.leave_vim(ui, vim, base, ed.focused, ed.composing);
+    }
     // As the frame leaves it: a change arriving before the next frame
     // (a dropped picture) knows focus went on to the caret's new field.
     ed.rich.active = ed.focused;
@@ -4443,7 +4463,7 @@ mod tests {
         }
 
         /// A notes folder holding `files` (and this note), indexed for links.
-        fn with_notes(&mut self, name: &str, files: &[(&str, &str)]) -> std::path::PathBuf {
+        pub(super) fn with_notes(&mut self, name: &str, files: &[(&str, &str)]) -> std::path::PathBuf {
             let root = std::env::temp_dir().join(format!("magnetite-formatted-links-{name}-{}", std::process::id()));
             let _ = std::fs::remove_dir_all(&root);
             let own = [(self.note.rel.as_str(), self.note.text.as_str())];
@@ -4492,6 +4512,52 @@ mod tests {
     }
 
     const NOTE: &str = "# Cell biology\n\nSee [[Week 2|last week]] first.\n\n| Organelle | Job |\n| --- | --- |\n| Nucleus | DNA |\n| Ribosome |  |\n\n![A cell](cell.png)\n";
+
+    #[test]
+    fn a_click_beside_the_text_or_between_blocks_keeps_the_focus() {
+        for (dx, dy) in [(200.0, -7.0), (200.0, 3.0), (-30.0, 5.0)] {
+            let mut h = H::new("- a\n\n| h | i |\n| --- | --- |\n| z | x |\n");
+            h.frame(Vec::new());
+            let pos = h.field_pos(FieldKey { block: 2, row: 0, col: 0 }, vec2(dx, dy));
+            let button = |pressed| Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Modifiers::NONE };
+            // Held for a few frames, as a real one is.
+            for events in [vec![Event::PointerMoved(pos)], vec![button(true)], vec![], vec![], vec![button(false)], vec![], vec![]] {
+                h.frame(events);
+            }
+            assert!(h.ed.focused, "{dx} {dy}");
+            h.typed("b");
+            assert!(h.note.text.contains("| bh |") || h.note.text.contains("| hb |"), "{dx} {dy} {}", h.note.text);
+        }
+    }
+
+    #[test]
+    fn a_first_word_typed_again_keeps_the_space_after_it() {
+        for before in ["# ", "- ", "| h |\n| --- |\n| "] {
+            let mut h = H::new(&format!("{before}ab cd"));
+            jump_to(&mut h.ed, before.chars().count() + 2);
+            h.frame(Vec::new());
+            for _ in 0..2 {
+                h.key(Modifiers::NONE, Key::Backspace);
+            }
+            assert_eq!(h.note.text.trim_end_matches([' ', '|']), format!("{before}cd"));
+            // A space typed there has nowhere to go either.
+            h.typed(" ");
+            assert_eq!(h.f().sel.range, 0..0, "{before}");
+            h.typed("n");
+            h.typed("o");
+            assert_eq!(h.note.text.trim_end_matches([' ', '|']), format!("{before}no cd"));
+            assert_eq!(h.f().sel.range, 2..2);
+            // Not after the caret went somewhere else.
+            let mut h = H::new(&format!("{before}a cd"));
+            jump_to(&mut h.ed, before.chars().count() + 1);
+            h.frame(Vec::new());
+            h.key(Modifiers::NONE, Key::Backspace);
+            h.key(Modifiers::NONE, Key::ArrowRight);
+            h.key(Modifiers::NONE, Key::ArrowLeft);
+            h.typed("n");
+            assert_eq!(h.note.text.trim_end_matches([' ', '|']), format!("{before}ncd"));
+        }
+    }
 
     #[test]
     fn a_table_cell_is_clicked_typed_in_tabbed_through_and_undone() {
@@ -5007,6 +5073,9 @@ mod tests {
             typed_slowly(&mut h, typed);
             assert_eq!(h.note.text, want);
             assert!(h.f().content.text.contains("https://a.test"));
+            let mut h = H::new("");
+            h.typed(typed);
+            assert_eq!(h.note.text.replace('\\', ""), want.replace('\\', ""), "typed in one frame");
         }
         let mut h = H::new("a ");
         h.key(Modifiers::COMMAND, Key::B);
@@ -5275,12 +5344,12 @@ mod tests {
     }
 
     /// Another app copied `text`, formatted as `html`.
-    fn copy_elsewhere(html: &str, text: &str) -> Event {
+    pub(super) fn copy_elsewhere(html: &str, text: &str) -> Event {
         clipboard::COPIED.set(Some((html.into(), text.into())));
         Event::Paste(text.into())
     }
 
-    const PLAIN: Modifiers = Modifiers { shift: true, ..Modifiers::COMMAND };
+    pub(super) const PLAIN: Modifiers = Modifiers { shift: true, ..Modifiers::COMMAND };
 
     #[test]
     fn a_paste_too_large_for_a_note_leaves_the_selection() {
@@ -6168,27 +6237,6 @@ mod tests {
         let line = doc.rich(FieldKey::body(2));
         assert_eq!(line.content.text, "See last week first. Then quiz.");
         assert!(line.content.attr[4].link.as_deref() == Some(&Link::Wiki(Some("Week 2".into()))));
-    }
-
-    #[test]
-    fn undo_steps_join_typing_and_survive_bad_input() {
-        let (at, removed, inserted) = splice("aé b", "aé xb");
-        assert_eq!((at, removed.as_str(), inserted.as_str()), (4, "", "x"));
-        let mut history = History::default();
-        let sel = |i| Sel::caret(FieldKey::body(0), i);
-        history.record("ab", "axb", sel(1), sel(2), EditKind::Typing, 0.0);
-        history.record("axb", "axyb", sel(2), sel(3), EditKind::Typing, 0.5);
-        assert_eq!(history.undo.len(), 1, "typing within a second is one step");
-        let mut text = "axyb".to_owned();
-        assert_eq!(history.undo(&mut text), Some(sel(1)));
-        assert_eq!(text, "ab");
-        // A text the history doesn't match is left alone, and the history
-        // that no longer fits it is dropped.
-        history.record("ab", "abc", sel(2), sel(3), EditKind::Other, 5.0);
-        let mut other = "zzz".to_owned();
-        assert_eq!(history.undo(&mut other), None);
-        assert_eq!(other, "zzz");
-        assert!(history.undo.is_empty() && history.redo.is_empty());
     }
 
     #[test]

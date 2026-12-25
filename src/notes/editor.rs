@@ -6,10 +6,12 @@
 mod counter;
 mod find;
 mod formatted;
+mod history;
 mod language;
 mod line_endings;
 mod suggest;
 mod toolbar;
+pub(crate) mod vim;
 
 use std::{
     borrow::Cow,
@@ -48,6 +50,7 @@ use super::{
     paper,
     store::{hash_str, OpenNote, MAX_EDIT_BYTES},
     syntax,
+    vim::Query,
 };
 use crate::caret;
 use crate::clipboard::{self, Pastes};
@@ -130,6 +133,12 @@ pub struct EditorState {
     /// A scroll to this character, repeated for a moment while pictures
     /// above it load and change size: (character, image generation, when).
     settle: Option<(usize, u64, Instant)>,
+    /// Vim mode, while it is on.
+    vim: Option<Box<vim::VimMode>>,
+    /// Vim mode starts the next note in insert mode, as Settings asks.
+    vim_types: bool,
+    /// Vim mode, if it is on, starts typing in this note.
+    vim_begins: bool,
     zoomed: Zoomed,
 }
 
@@ -313,6 +322,8 @@ impl EditorState {
             format: self.format,
             reset_scroll: [true; 2],
             images: std::mem::take(&mut self.images),
+            vim: self.vim.take().map(|vim| Box::new(vim.reopened(self.vim_types))),
+            vim_types: self.vim_types,
             pastes: std::mem::take(&mut self.pastes),
             painter: self.painter,
             ..Self::default()
@@ -328,7 +339,12 @@ impl EditorState {
         let choosing = std::mem::take(&mut self.choosing);
         let inserts = std::mem::take(&mut self.inserts);
         let relinks = std::mem::take(&mut self.relinks);
+        // Vim mode goes on typing, or not.
+        let begins = self.vim_begins || self.vim.as_ref().is_some_and(|vim| vim.begin || vim.keys.inserting());
         self.on_note_opened();
+        if let Some(vim) = &mut self.vim {
+            vim.begin = begins;
+        }
         (self.marks, self.superseded, self.choosing) = (marks, superseded, choosing);
         (self.inserts, self.relinks) = (inserts, relinks);
     }
@@ -489,6 +505,7 @@ fn caret_line(note: &OpenNote, ed: &mut EditorState) -> usize {
 /// Start writing in a just-created note: edit mode, caret at `char_index`.
 pub(crate) fn start_writing(ed: &mut EditorState, char_index: usize) {
     ed.reading = false;
+    ed.vim_begins = true;
     jump_to(ed, char_index);
 }
 
@@ -532,10 +549,12 @@ pub(super) fn toolbar(
 ) {
     let start = ui.cursor().left();
     // Text rewritten from outside (`reselect`) is taken in by the next `show`.
-    let buttons = if ed.reset_widget || ed.reselect || !settled(ed) {
+    let buttons = if ed.reset_widget || ed.reselect || !settled(ed) && !asking(ed) {
         HistoryButtons::default()
     } else if ed.formatted_mode == Some(true) {
         ed.rich.history_buttons()
+    } else if let Some(vim) = &ed.vim {
+        vim.history_buttons()
     } else {
         ed.source_history.buttons(&ed.selection)
     };
@@ -589,7 +608,7 @@ struct LayoutCache {
     pixels_per_point: f32,
     /// `theme::font_generation` when laid out.
     fonts: u64,
-    needle: String,
+    needle: Query,
     active: Option<usize>,
     /// The link index generation broken links were marked for.
     links: Option<u64>,
@@ -651,7 +670,12 @@ fn formatted_idle(ed: &EditorState) -> bool {
 /// Everything typed is in the note: no input method composition, and no
 /// input waiting behind a command for the next frame.
 pub(crate) fn settled(ed: &EditorState) -> bool {
-    !ed.composing && ed.deferred_input.is_empty() && formatted_idle(ed)
+    !ed.composing && ed.deferred_input.is_empty() && formatted_idle(ed) && !asking(ed)
+}
+
+/// A put in Vim mode waits for the clipboard's text, a frame at most.
+fn asking(ed: &EditorState) -> bool {
+    ed.vim.as_ref().is_some_and(|vim| vim.keys.asking())
 }
 
 /// An input method's unfinished text won't be finished (the note is being
@@ -693,7 +717,7 @@ pub(super) fn toggle_mode(ed: &mut EditorState) {
     if ed.composing || !ed.format.reading_view() {
         return;
     }
-    if !ed.deferred_input.is_empty() || !formatted_idle(ed) {
+    if !ed.deferred_input.is_empty() || !formatted_idle(ed) || asking(ed) {
         // Apply queued typing first; `show` switches modes afterwards.
         ed.toggle_after_input = true;
         return;
@@ -725,6 +749,8 @@ pub struct EditorOutput {
     /// A link to a note that doesn't exist was inserted from the
     /// suggestions: create that note (the destination as written).
     pub create_note: Option<String>,
+    /// Vim mode's `:w`: save the note now.
+    pub save: bool,
 }
 
 fn cursors(selection: &Range<usize>) -> CCursorRange {
@@ -874,7 +900,7 @@ fn layout(
     width: f32,
     format: Format,
     style: Style,
-    search: (&str, Option<usize>),
+    search: (&Query, Option<usize>),
     editing: bool,
     broken: BrokenLinks,
     seen: &Range<usize>,
@@ -907,7 +933,7 @@ fn text_layout(
     width: f32,
     format: Format,
     style: Style,
-    search: (&str, Option<usize>),
+    search: (&Query, Option<usize>),
     editing: bool,
     broken: BrokenLinks,
     seen: &Range<usize>,
@@ -923,7 +949,7 @@ fn text_layout(
             && c.width == width
             && c.fonts == fonts
             && c.pixels_per_point == pixels_per_point
-            && c.needle == needle
+            && c.needle == *needle
             && c.active == active
             && c.note == pics.note
             && c.root == pics.root
@@ -941,7 +967,8 @@ fn text_layout(
             return ui.fonts_mut(|fonts| fonts.layout_job((*c.galley.job).clone()));
         }
     }
-    let hits = markdown::matches(text, needle);
+    let mut hits = markdown::matches(text, &needle.text);
+    hits.retain(|hit| needle.accepts(text, hit));
     let (mut job, lit) = match format.language() {
         Some(language) => {
             let lit = seen.start.saturating_sub(LIT_AROUND)..seen.end.saturating_add(LIT_AROUND);
@@ -964,7 +991,7 @@ fn text_layout(
         fonts,
         width,
         pixels_per_point,
-        needle: needle.to_owned(),
+        needle: needle.clone(),
         active,
         links,
         lit,
@@ -1052,21 +1079,39 @@ fn pasted(format: Format, source: &str, selection: &Range<usize>, text: &str, pl
         let selected = &source[range];
         return Some(there(if markdown { commands::link_markup(selected, text) } else { latex::href(selected, text) }));
     }
-    let html = clipboard::html(text).filter(|_| markdown)?;
-    let doc = Doc::parse(source);
-    let cell = match doc.locate(range.start) {
-        Caret::Field(key, _) => match doc.field_kind(key) {
-            Some(FieldKind::Literal) => return None,
-            kind => kind == Some(FieldKind::Cell),
-        },
-        _ => false,
+    let mut kind = None;
+    let place = || {
+        kind = kind_at(source, range.start);
+        kind
     };
-    let new = from_html::markdown(&html, text, cell)?;
-    if cell {
-        return Some(there(new.replace('|', "\\|")));
+    let new = if markdown { with_formatting(text, place) } else { None }?;
+    if kind == Some(FieldKind::Cell) {
+        return Some(there(new));
     }
     let (range, new) = insert::source(source, range, &new);
     Some((commands::selection_after(source, range), new))
+}
+
+/// What the text at a byte of a note is part of, if it can be written in.
+fn kind_at(source: &str, byte: usize) -> Option<FieldKind> {
+    let doc = Doc::parse(source);
+    match doc.locate(byte) {
+        Caret::Field(key, _) => doc.field_kind(key),
+        _ => None,
+    }
+}
+
+/// What another program copied as `text`, written as Markdown where there is
+/// formatting with it and the `place` it goes to can have that.
+fn with_formatting(text: &str, place: impl FnOnce() -> Option<FieldKind>) -> Option<String> {
+    let html = clipboard::html(text)?;
+    let place = place();
+    if place == Some(FieldKind::Literal) {
+        return None;
+    }
+    let cell = place == Some(FieldKind::Cell);
+    let new = from_html::markdown(&html, text, cell)?;
+    Some(if cell { new.replace('|', "\\|") } else { new })
 }
 
 const MD_TABLE: &str = "| Column 1 | Column 2 | Column 3 |\n| --- | --- | --- |\n|  |  |  |\n|  |  |  |";
@@ -1232,6 +1277,7 @@ pub fn show(
 ) -> EditorOutput {
     let id = ui.make_persistent_id("markdown_body");
     sync(ed, note, settings);
+    vim::sync(ed, settings);
     let own = links.map(|l| l.notes.marks.own(&note.rel)).unwrap_or_default();
     let note_look = settings.note_look(own).fitted(ui.ctx());
     crate::spell::check(note_look.spell_check);
@@ -1260,7 +1306,7 @@ pub fn show(
         // Input the formatted editor hasn't written (an unfinished input
         // method composition) is dropped, never written in a later frame.
         give_back(ed, note);
-        ed.rich.reset_history();
+        ed.rich.reset_history(ed.vim.as_ref().is_some_and(|vim| vim.keys.inserting()));
         ed.history_action = None;
         if ed.formatted_mode.is_some() && !ed.composing {
             // Switching modes keeps the text and the caret's place in it; the
@@ -1279,6 +1325,9 @@ pub fn show(
         // after switching or externally reloading can never restore another note.
         egui::text_edit::TextEditState::default().store(ui.ctx(), id);
         ed.source_history = SourceHistory::default();
+        if let Some(vim) = &mut ed.vim {
+            vim.forget();
+        }
         ed.reset_widget = false;
     }
     ed.images.begin_frame();
@@ -1287,6 +1336,9 @@ pub fn show(
     let area = ui.available_rect_before_wrap();
     ed.zoomed.area = Some(area);
     let body_focused = if formatted { ed.focused && !is_reading(ed) } else { ui.memory(|m| m.has_focus(id)) };
+    if let Some(vim) = &mut ed.vim {
+        vim.new_frame(ui);
+    }
     if body_focused && !is_reading(ed) {
         let waiting = if formatted { ed.rich.queued() } else { !ed.deferred_input.is_empty() };
         ui.input(|i| ed.pastes.arrived(&i.events, i.modifiers, waiting));
@@ -1296,10 +1348,11 @@ pub fn show(
         ed.rich.replay(ui);
     }
     // Whether the editor's own shortcuts apply follows this frame's focus.
-    let active = Active {
+    let mut active = Active {
         editor: active.note && body_focused && !is_reading(ed),
         editor_unavailable: format.tool_set().complement(),
         typing: active.typing || body_focused,
+        vim: body_focused && vim::has_ctrl(ed),
         ..active
     };
     let mut output = EditorOutput { dropped: take_dropped_files(ui), ..EditorOutput::default() };
@@ -1397,11 +1450,23 @@ pub fn show(
             painting = true;
         }
     }
-    if !is_reading(ed) && ed.find.open && consume(ui, Modifiers::NONE, Key::Escape) {
+    if let Some(vim) = ed.vim.as_ref().filter(|_| body_focused && !is_reading(ed) && !formatted) {
+        vim.answer_first(ui, &mut ed.deferred_input);
+        order_editor_input(ui, &mut ed.deferred_input, keymap, &note.text);
+        if !ed.composing {
+            vim::source(ui, id, note, ed, settings, &mut output);
+            active.vim = vim::has_ctrl(ed);
+        } else if let Some(vim) = ed.vim.as_mut().filter(|vim| vim.keys.inserting()) {
+            let held = vim.note_composed(ui, false, ui.input(|i| i.time), true);
+            ed.deferred_input.splice(0..0, held);
+        }
+    }
+    let vims = formatted && body_focused && ed.vim.as_ref().is_some_and(|vim| vim.takes_escape());
+    if !is_reading(ed) && ed.find.open && !vims && consume(ui, Modifiers::NONE, Key::Escape) {
         ed.find.open = false;
         ed.focus_body = true;
     }
-    if body_focused && !is_reading(ed) && !formatted {
+    if body_focused && !is_reading(ed) && !formatted && ed.vim.is_none() {
         order_editor_input(ui, &mut ed.deferred_input, keymap, &note.text);
     }
     // A rename queued behind an edit is replayed through order_editor_input
@@ -1450,6 +1515,9 @@ pub fn show(
             if !ime_event && !ed.composing {
                 // The open suggestions take Up, Down, Enter, Tab and Escape.
                 if let Some(pick) = ed.links.keys(ui) {
+                    if let Some(vim) = &mut ed.vim {
+                        vim.picked(&pick.insert);
+                    }
                     scroll_to = Some(insert_pick(ui.ctx(), id, note, ed, pick, &mut output));
                 }
                 if action.is_none() && ui.input(|i| i.key_pressed(Key::Tab)) {
@@ -1463,29 +1531,7 @@ pub fn show(
                     })
                 }) {
                     let before = |original: &str| checkpoint(ui.ctx(), id, original, &ed.selection);
-                    let selection = ed.selection.clone();
-                    let continue_lists = settings.editor_continue_lists;
-                    let entered = match format {
-                        Format::Markdown => {
-                            // Markdown keeps its own newlines; Windows line endings stay.
-                            let crlf = commands::current_line(&note.text, selection.start).ends_with('\r');
-                            let mut before = Some(before);
-                            let mut edit = |original: &str| {
-                                if let Some(f) = before.take() {
-                                    f(original);
-                                }
-                            };
-                            let code = code_typed_in(&note.text, &selection, &settings.code_blocks).map(|(language, unit, body)| {
-                                let newline = lines::newline_at(&note.text, commands::byte_at(&note.text, selection.start)).unwrap_or("\n");
-                                edit(&note.text);
-                                code::enter(&mut note.text, selection.clone(), newline, unit, language, body.quotes)
-                            });
-                            code.or_else(|| commands::enter(&mut note.text, selection.clone(), continue_lists, &mut edit))
-                                .or_else(|| crlf.then(|| lines::enter(&mut note.text, selection, false, &mut edit)).flatten())
-                        }
-                        Format::Latex => latex::enter(&mut note.text, selection, continue_lists, before),
-                        _ => lines::enter(&mut note.text, selection, true, before),
-                    };
+                    let entered = enter(format, &mut note.text, ed.selection.clone(), settings, before);
                     if let Some(selection) = entered {
                         consume(ui, Modifiers::NONE, Key::Enter);
                         ed.selection = selection;
@@ -1536,12 +1582,15 @@ pub fn show(
         }
         // A suggestion clicked last frame (the click took focus from the text).
         if let Some(pick) = ed.links.take_click() {
+            if let Some(vim) = &mut ed.vim {
+                vim.picked(&pick.insert);
+            }
             scroll_to = Some(insert_pick(ui.ctx(), id, note, ed, pick, &mut output));
             ed.focus_body = true;
         }
 
         if let Some(step) = history_action {
-            stepped = step_history(ui.ctx(), id, note, ed, step);
+            stepped = if ed.vim.is_some() { vim::step(ui.ctx(), id, note, ed, step) } else { step_history(ui.ctx(), id, note, ed, step) };
             output.changed |= stepped;
             ed.focus_body = true;
         } else if let Some(action) = action {
@@ -1629,6 +1678,11 @@ pub fn show(
         .id_salt(scroll_id)
         .auto_shrink([false, false])
         .animated(hold.is_none() && (!reading || !ed.zoomed.settling.is_some_and(|s| s.1)));
+    if ed.vim.is_some() && !reading {
+        // The next key has to find the view where this one put it, and an
+        // animation still on its way would take it back.
+        scroll = scroll.animated(false);
+    }
     let opened = std::mem::take(&mut ed.reset_scroll[usize::from(reading)]);
     if opened || note.text.is_empty() {
         scroll = scroll.vertical_scroll_offset(0.0);
@@ -1694,7 +1748,11 @@ pub fn show(
                 }
                 let held = hold.and_then(|y| Some((y, ed.zoomed.char_at(ed.layout.as_ref()?.shown(), y)?)));
                 let caret = ed.focused.then(|| caret_line(note, ed));
-                let needle = if ed.find.open { &ed.find.query } else { "" };
+                let needle = match ed.vim.as_ref().and_then(|vim| vim.keys.marked()) {
+                    _ if ed.find.open => Query { text: ed.find.query.clone(), ..Query::default() },
+                    Some(query) => query.clone(),
+                    None => Query::default(),
+                };
                 let editing = ed.focused;
                 let mut pics = Pictures { cache: &mut ed.images, root, note: &note.rel, look, accent, warn, caret_line: caret, out: Vec::new() };
                 let mut layouter = |ui: &egui::Ui, b: &dyn egui::TextBuffer, w: f32| {
@@ -1705,7 +1763,7 @@ pub fn show(
                         w,
                         format,
                         style,
-                        (needle, ed.find.open.then_some(ed.find.active)),
+                        (&needle, ed.find.open.then_some(ed.find.active)),
                         editing,
                         (link_gen, &broken),
                         &ed.seen,
@@ -1717,6 +1775,7 @@ pub fn show(
                 } else {
                     crate::theme::note(style.size)
                 };
+                let row = ui.fonts_mut(|f| f.row_height(&font));
                 let rules = ruled.map(|page| (page, paper::reserve(ui)));
                 cross_line_endings(ui, id, &note.text, ed.source_history.redo.is_some());
                 // The text may lose all its line endings before it gets a new one.
@@ -1728,12 +1787,16 @@ pub fn show(
                     .frame(egui::Frame::NONE)
                     .lock_focus(true)
                     .cursor_at_end(false)
-                    .min_size(egui::vec2(0.0, height))
+                    // Down to the page's end, so a click below the text lands in it.
+                    .desired_rows((height / row.max(1.0)) as usize)
                     .desired_width(width)
                     .font(font.clone())
                     .layouter(&mut layouter);
                 let ctx = ui.ctx().clone();
                 let hold = !ed.deferred_input.is_empty();
+                if let Some(vim) = &ed.vim {
+                    ed.caret_mode = vim.source_caret(&ed.selection);
+                }
                 let drawn = (!ed.composing).then(|| caret::Look::of(&settings.caret, ed.caret_mode));
                 let r = caret::field(ui, drawn, &font, |ui| keep_focus(&ctx, hold, || edit.show(ui)));
                 if let Some((page, slot)) = rules {
@@ -1792,6 +1855,9 @@ pub fn show(
                             egui::EventFilter { tab: true, horizontal_arrows: true, vertical_arrows: true, escape: true },
                         )
                     });
+                }
+                if let Some(vim) = &mut ed.vim {
+                    vim::shown(ui, id, vim, &r);
                 }
                 let jump = scroll_to.or(rescroll);
                 if let Some(target) = jump.or(stepped.then_some(ed.selection.end)) {
@@ -1930,7 +1996,7 @@ fn finish(ui: &egui::Ui, note: &mut OpenNote, ed: &mut EditorState, output: &mut
     if output.changed || (ed.composing && note.last_edit.is_some()) {
         note.last_edit = Some(Instant::now());
     }
-    let idle = ed.deferred_input.is_empty() && formatted_idle(ed) && !ed.composing;
+    let idle = settled(ed);
     if ed.toggle_after_input && idle {
         ed.toggle_after_input = false;
         toggle_mode(ed);
@@ -2025,6 +2091,33 @@ fn tab_action(ui: &egui::Ui, format: Format, text: &str, selection: &Range<usize
     }
 }
 
+/// What Enter does to `text` in the document's own syntax. `None` when the
+/// text field's own line break is all there is to it.
+fn enter(format: Format, text: &mut String, selection: Range<usize>, settings: &Settings, before: impl FnOnce(&str)) -> Option<Range<usize>> {
+    let continue_lists = settings.editor_continue_lists;
+    match format {
+        Format::Markdown => {
+            // Markdown keeps its own newlines; Windows line endings stay.
+            let crlf = commands::current_line(text, selection.start).ends_with('\r');
+            let mut before = Some(before);
+            let mut edit = |original: &str| {
+                if let Some(f) = before.take() {
+                    f(original);
+                }
+            };
+            let code = code_typed_in(text, &selection, &settings.code_blocks).map(|(language, unit, body)| {
+                let newline = lines::newline_at(text, commands::byte_at(text, selection.start)).unwrap_or("\n");
+                edit(text);
+                code::enter(text, selection.clone(), newline, unit, language, body.quotes)
+            });
+            code.or_else(|| commands::enter(text, selection.clone(), continue_lists, &mut edit))
+                .or_else(|| crlf.then(|| lines::enter(text, selection, false, &mut edit)).flatten())
+        }
+        Format::Latex => latex::enter(text, selection, continue_lists, before),
+        _ => lines::enter(text, selection, true, before),
+    }
+}
+
 /// Only the three source characters in the checkbox are click targets.
 fn checkbox_at(text: &str, cursor: usize) -> Option<usize> {
     let byte = commands::byte_at(text, cursor);
@@ -2042,6 +2135,8 @@ fn checkbox_at(text: &str, cursor: usize) -> Option<usize> {
 
 #[cfg(test)]
 mod tests {
+    pub(super) mod vim_mode;
+
     use super::*;
     use egui::{Context, Event, RawInput};
 
@@ -2256,6 +2351,25 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn a_click_anywhere_below_the_text_goes_on_after_it() {
+        let mut h = Harness::new("one\ntwo");
+        for y in [120.0, 540.0] {
+            h.ctx.memory_mut(|m| m.stop_text_input());
+            h.frame(Vec::new(), Modifiers::NONE);
+            assert!(!h.editor.focused);
+            let pos = egui::pos2(500.0, y);
+            for pressed in [true, false] {
+                let button = Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Modifiers::NONE };
+                h.frame(vec![Event::PointerMoved(pos), button], Modifiers::NONE);
+            }
+            assert!(h.editor.focused, "{y}");
+            assert_eq!(h.editor.selection, 7..7);
+        }
+        // It doesn't scroll for that.
+        assert!(h.text("one").0.y < 40.0);
     }
 
     #[test]

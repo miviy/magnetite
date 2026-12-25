@@ -54,11 +54,51 @@ pub(super) fn show(ui: &mut egui::Ui, st: &mut AppState, strip: &Strip, pal: &Pa
     let left = UiBuilder::new().max_rect(strip.room).layout(Layout::left_to_right(Align::Center));
     let mut ui = ui.new_child(left);
     ui.spacing_mut().interact_size.y = HEIGHT;
+    if vim_mode(&mut ui, st, pal) {
+        return;
+    }
     if st.settings.editor_show_word_count {
         counter(&mut ui, st, pal);
     } else {
         st.editor.counter = Default::default();
     }
+    if let Some(vim) = editor::vim::status(&st.editor).filter(|vim| !vim.note.is_empty()) {
+        // After the counter, which stays where it is as keys come and go.
+        ui.add_space(8.0);
+        ui.add(egui::Label::new(RichText::new(vim.note).small().monospace()).truncate());
+    }
+}
+
+/// With Vim mode on, the mode at the very start. While a search or command is
+/// typed it takes the whole strip: `true` then.
+fn vim_mode(ui: &mut egui::Ui, st: &AppState, pal: &Palette) -> bool {
+    let Some(vim) = editor::vim::status(&st.editor) else { return false };
+    let font = egui::TextStyle::Small.resolve(ui.style());
+    if let Some((kind, text)) = vim.prompt {
+        let font = FontId::monospace(font.size + 1.0);
+        // A tab is as wide as that when it is drawn.
+        let line = format!("{kind}{text}").replace('\t', "    ");
+        // Its end shows when it is longer than the strip.
+        let letter = ui.fonts_mut(|f| f.glyph_width(&font, 'n')).max(1.0);
+        let fits = (ui.available_width() / letter) as usize;
+        let from = line.char_indices().rev().nth(fits.saturating_sub(2)).map_or(0, |(i, _)| i);
+        let shown = ui.add(egui::Label::new(RichText::new(&line[from..]).font(font)).extend());
+        let caret = ui.visuals().text_cursor.stroke;
+        ui.painter().vline(shown.rect.right() + 1.5, shown.rect.y_range(), Stroke::new(1.5, caret.color));
+        return true;
+    }
+    // As wide as the longest, so the counter beside it stays in place.
+    let layout = |ui: &egui::Ui, mode: &str, color| ui.painter().layout_no_wrap(mode.to_owned(), font.clone(), color);
+    let width = editor::vim::MODES.iter().map(|mode| layout(ui, mode, pal.muted).size().x).fold(0.0, f32::max);
+    let color = if vim.mode == "NORMAL" { pal.muted } else { pal.accent };
+    let name = layout(ui, vim.mode, color);
+    // As high as the counter's button, so the two are level.
+    let height = ui.available_height().max(ui.spacing().interact_size.y);
+    let (rect, response) = ui.allocate_exact_size(egui::vec2(width + 6.0, height), Sense::hover());
+    ui.painter().galley(egui::pos2(rect.left(), rect.center().y - name.size().y / 2.0), name, color);
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Label, true, vim.mode));
+    response.on_hover_text("Vim mode, from Settings > Notes");
+    false
 }
 
 /// Runs the editor so that a click on the counter, on the zoom control or in
@@ -261,6 +301,50 @@ mod tests {
         std::thread::sleep(std::time::Duration::from_millis(320));
         page.frames(1);
         assert!(page.strip().unwrap().starts_with("2 of 12,002 words"), "{:?}", page.strip());
+    }
+
+    #[test]
+    fn vim_mode_shows_its_mode_and_what_is_typed() {
+        let mut page = Page::new("vim", "Silk.md", "One two three");
+        let shows = |page: &Page, text: &str| page.find(text).is_some();
+        assert!(!shows(&page, "NORMAL"));
+        page.st.settings.vim_mode = true;
+        page.frames(2);
+        assert!(shows(&page, "NORMAL") && page.strip().is_some());
+        let counter = page.st.editor.counter.places[0];
+        let text = |page: &mut Page, text: &str| {
+            for c in text.chars() {
+                page.frame(vec![Event::Text(c.to_string())]);
+            }
+        };
+        text(&mut page, "2d");
+        assert!(shows(&page, "2d"));
+        assert_eq!(page.st.editor.counter.places[0], counter, "the counter stays in place");
+        text(&mut page, "bi");
+        assert!(shows(&page, "INSERT") && !shows(&page, "2d"));
+        let key = |key| Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers: Modifiers::NONE };
+        page.frame(vec![key(egui::Key::Escape)]);
+        text(&mut page, "V");
+        assert!(shows(&page, "VISUAL LINE"));
+        text(&mut page, "/th");
+        assert!(shows(&page, "/th") && !shows(&page, "VISUAL LINE"));
+        // The end of a long one shows.
+        text(&mut page, &"long ".repeat(100));
+        assert!(page.drawn.iter().any(|(at, text)| text.ends_with("long long ") && at.width() > 400.0 && at.right() < 1280.0));
+        page.frame(vec![key(egui::Key::Escape)]);
+        page.frame(vec![key(egui::Key::Escape)]);
+        text(&mut page, ":w");
+        assert!(page.st.open_note.as_ref().unwrap().is_dirty());
+        page.frame(vec![key(egui::Key::Enter)]);
+        page.frames(1);
+        assert!(!page.st.open_note.as_ref().unwrap().is_dirty(), ":w saves");
+        page.st.settings.editor_show_word_count = false;
+        page.frames(1);
+        assert!(shows(&page, "NORMAL") && page.strip().is_none());
+        // Reading has no modes.
+        editor::toggle_mode(&mut page.st.editor);
+        page.frames(2);
+        assert!(!shows(&page, "NORMAL"));
     }
 
     #[test]

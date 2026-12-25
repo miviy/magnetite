@@ -202,7 +202,7 @@ fn joined_line(doc: &Doc, start: Spot, end: Spot) -> String {
 }
 
 /// A numbered item's prefix with `number` in place of its own.
-fn with_number(prefix: &str, number: Option<usize>) -> String {
+pub(crate) fn with_number(prefix: &str, number: Option<usize>) -> String {
     let Some(number) = number else { return prefix.to_owned() };
     let indent = prefix.len() - prefix.trim_start().len();
     let digits = prefix[indent..].bytes().take_while(u8::is_ascii_digit).count();

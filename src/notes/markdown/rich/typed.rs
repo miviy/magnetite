@@ -25,8 +25,9 @@ pub(crate) struct Typed {
 
 impl Typed {
     /// The markup that ends at `caret`, if that is where some just ended.
-    /// A letter after an underscore makes it part of a name, unless typing
-    /// goes on `here`, between them.
+    /// A letter after an underscore makes it part of a name, and a web
+    /// address may go on after any mark, unless typing goes on `here`,
+    /// between them.
     pub(crate) fn ending_at(content: &Content, caret: usize, here: bool) -> Option<Typed> {
         let skip = caret.saturating_sub(REACH);
         // One more, to see what comes after it.
@@ -45,7 +46,8 @@ impl Typed {
         let last = caret.checked_sub(1).filter(|&i| ends(i) || chars.get(i) == Some(&')'))?;
         let shift = |r: Range<usize>| r.start + skip..r.end + skip;
         let mark = chars[last];
-        if mark == '_' && !here && word(chars.get(caret)) {
+        let address = |i: usize| part.attr.get(i).is_some_and(|a| a.link.as_deref() == Some(&Link::Bare));
+        if !here && (mark == '_' && word(chars.get(caret)) || address(last) && address(caret)) {
             return None;
         }
         // In code or a link still being typed, marks run to `run`.

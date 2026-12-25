@@ -113,6 +113,7 @@ pub(super) fn page(ui: &mut Ui, s: &mut Settings, d: &Settings) {
     });
     word_count(ui, s, d);
     code_blocks(ui, &mut s.code_blocks, &d.code_blocks);
+    vim(ui, s, d);
     group(ui, "Documents", |ui| {
         let help = "The format of new notes, notes made from links and, in Markdown or plain text, daily notes \
                     and templates. Any other kind is a click away in the + menu.";
@@ -247,6 +248,45 @@ fn pick_id(ui: &mut Ui, value: &mut String, options: &[(&str, &str)]) -> egui::R
         options[at].0.clone_into(value);
     }
     response
+}
+
+/// Vim's keys in the note editors (`notes::vim`).
+fn vim(ui: &mut Ui, s: &mut Settings, d: &Settings) {
+    group(ui, "Vim mode", |ui| {
+        let help = "Edit notes with Vim's keys, in formatted notes too. The mode you are in shows under the note. \
+                    Macros, marks and visual block aren't included.";
+        switch_row(ui, "Vim mode", Some(help), &mut s.vim_mode, d.vim_mode);
+        if !s.vim_mode {
+            return;
+        }
+        let help = "Normal mode: keys are commands until you press i. Insert mode: they type, until you press Escape.";
+        row(ui, "Start notes in", Some(help), &mut s.vim_start_insert, d.vim_start_insert, |ui, v| {
+            menu(ui, v, &[(false, "Normal mode", ""), (true, "Insert mode", "")])
+        });
+        let help = "Two letters typed quickly that go back to normal mode. Escape and Ctrl+[ always do.";
+        row(ui, "Leave insert mode with", Some(help), &mut s.vim_escape, d.vim_escape.clone(), |ui, v| {
+            let own = v.clone();
+            let mut pair = own.as_str();
+            let mut options = vec![("", "Escape only", ""), ("jj", "jj", ""), ("jk", "jk", ""), ("kj", "kj", "")];
+            if !options.iter().any(|o| o.0 == pair) {
+                options.push((pair, pair, ""));
+            }
+            let response = menu(ui, &mut pair, &options);
+            pair.clone_into(v);
+            response
+        });
+        let help = "Whole lines: as in Vim, a wrapped paragraph is one line, and gj and gk go by rows. \
+                    Rows on screen: j and k go by rows too.";
+        row(ui, "j and k move by", Some(help), &mut s.vim_rows, d.vim_rows, |ui, v| {
+            menu(ui, v, &[(false, "Whole lines", ""), (true, "Rows on screen", "")])
+        });
+        let help = "What y, d, c and x take goes to the clipboard, and p puts what is there. \
+                    Off, they use Vim's own registers, and \"+y and \"+p use the clipboard.";
+        switch_row(ui, "Share the clipboard", Some(help), &mut s.vim_clipboard, d.vim_clipboard);
+        let help = "Outside insert mode, Ctrl with B, D, E, F, H, J, N, P, R, U, W or Y does what it does in Vim, \
+                    before any shortcut of Magnetite's with the same keys. Ctrl+R is redo.";
+        switch_row(ui, "Vim's Ctrl keys", Some(help), &mut s.vim_ctrl_keys, d.vim_ctrl_keys);
+    });
 }
 
 /// Where images dropped on a note are kept, and how notes show them.

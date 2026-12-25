@@ -434,6 +434,8 @@ enum Action {
     NewNote(Option<String>),
     NewDocument(Option<String>, Format),
     ChangeFormat(Format),
+    /// Save now, as the shortcut does.
+    Save,
     /// Save, then open the file with the system's default app.
     OpenExternally(String),
     Template(Template),
@@ -1906,6 +1908,9 @@ fn note_page(ui: &mut egui::Ui, st: &mut AppState) {
             note.last_edit = Some(Instant::now());
             st.notes_ui.outline.stale = true;
         }
+        if out.save {
+            actions.push(Action::Save);
+        }
         if let Some(link) = out.open_link {
             actions.push(Action::Link(link));
         }
@@ -2317,6 +2322,11 @@ fn apply(ui: &egui::Ui, st: &mut AppState, action: Action) {
         Action::NewNote(folder) => st.notes_ui.request_new = Some(NewItem::Note(folder)),
         Action::NewDocument(folder, format) => st.notes_ui.request_new = Some(NewItem::Document(folder, format)),
         Action::ChangeFormat(format) => change_format(st, format),
+        Action::Save => {
+            if st.save_all() {
+                st.toast_ok("Saved");
+            }
+        }
         Action::OpenExternally(rel) => {
             let affects_open = st.open_note.as_ref().is_some_and(|n| n.rel == rel);
             if affects_open && !st.flush_note() {
