@@ -47,6 +47,13 @@ pub(crate) struct HistoryView {
     error: Option<String>,
 }
 
+impl HistoryView {
+    /// How Markdown is read changed: build the preview again.
+    pub(super) fn read_again(&mut self) {
+        self.preview = None;
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Row {
     Current,

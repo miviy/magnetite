@@ -82,6 +82,11 @@ struct Marked {
 }
 
 impl VimMode {
+    /// How Markdown is read changed: look for the search's matches again.
+    pub(super) fn read_again(&mut self) {
+        self.marked = Marked::default();
+    }
+
     fn new(settings: &Settings) -> Self {
         let mut vim = Self { keys: Vim::new(config(settings)), ..Self::default() };
         vim.follow(settings);

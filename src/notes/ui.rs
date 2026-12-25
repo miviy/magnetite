@@ -385,6 +385,14 @@ impl Default for NotesUi {
 }
 
 impl NotesUi {
+    /// How Markdown is read changed (`markdown::set_highlighting`).
+    pub fn read_again(&mut self) {
+        self.outline.stale = true;
+        if let Some(view) = &mut self.history {
+            view.read_again();
+        }
+    }
+
     /// Whether images are still being copied into the notes folder.
     pub fn adding_images(&self) -> bool {
         self.imports.busy()
@@ -3728,6 +3736,8 @@ fn resolve_link_note(st: &AppState, t: &LinkTarget, cur_rel: &str) -> Option<Str
 /// has no usable text (the note then keeps its name).
 pub fn name_from_text(text: &str) -> Option<String> {
     use crate::notes::markdown::{heading_title, paragraph_style, Block};
+    // `==` is read the same with Text highlighting off (`with_highlighting`),
+    // or changing that setting would rename files.
     let mut lines = text.lines();
     if text.starts_with("---\n") || text.starts_with("---\r\n") {
         lines.next(); // YAML front matter
@@ -3745,7 +3755,7 @@ pub fn name_from_text(text: &str) -> Option<String> {
         Block::Rule | Block::Table => return None,
         _ => body,
     };
-    let plain: String = super::markdown::visible_inline(body).chars().filter(|c| !matches!(c, '?' | '*' | '"' | '<' | '>' | '|')).collect();
+    let plain: String = super::markdown::with_highlighting(|| super::markdown::visible_inline(body)).chars().filter(|c| !matches!(c, '?' | '*' | '"' | '<' | '>' | '|')).collect();
     let plain = plain.replace(": ", " - ");
     let plain = plain.trim().trim_end_matches(['.', ',', ';', ':', '!']).trim_end();
     sanitize_component(shorten(plain, AUTO_NAME_CHARS))
@@ -4867,6 +4877,11 @@ mod tests {
         for (source, expected) in cases {
             assert_eq!(name_from_text(source).as_deref(), expected, "{source:?}");
         }
+        // The setting must not rename notes.
+        crate::notes::markdown::set_highlighting(false);
+        assert_eq!(name_from_text("==Plan== for May").as_deref(), Some("Plan for May"));
+        assert!(!crate::notes::markdown::highlighting(), "it is still off");
+        crate::notes::markdown::set_highlighting(true);
         let long = "生".repeat(80);
         let name = name_from_text(&long).unwrap();
         assert!(name.len() <= 120 && long.starts_with(&name));

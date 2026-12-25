@@ -2,7 +2,7 @@
 //! `` `code` ``, `~~gone~~`, `==marked==` and `[text](address)` become what
 //! they stand for when their last character is typed.
 use super::{edit, on_fields, set_link, set_mark, Attr, Caret, Change, Content, Doc, FieldKey, Link, ALL_MARKS, BOLD, CODE, ITALIC, MARK, STRIKE};
-use crate::notes::markdown::commands::link_dest;
+use crate::notes::markdown::{commands::link_dest, highlighting};
 use std::ops::Range;
 
 /// Markup is looked for this many characters back.
@@ -87,7 +87,7 @@ impl Typed {
             ('*' | '_', 2) => BOLD,
             ('*' | '_', 3) => BOLD | ITALIC,
             ('~', 2) => STRIKE,
-            ('=', 2) => MARK,
+            ('=', 2) if highlighting() => MARK,
             ('`', 1 | 2) => CODE,
             _ => return None,
         };
