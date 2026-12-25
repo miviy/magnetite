@@ -244,17 +244,35 @@ pub(crate) fn inline(doc: &Doc, key: FieldKey, range: Range<usize>, pasted: &str
     let rich = doc.rich(key);
     let range = range.start.min(rich.len())..range.end.min(rich.len());
     let new = pasted_text(pasted);
+    let src = doc.field_source(key);
     let mut want = rich.content.slice(0..range.start);
     want.append(&new);
     want.append(&rich.content.slice(range.end..rich.len()));
-    let want = want.normalized();
-    let typed = range.start..range.start + new.len();
-    let cands = splices(&rich, &doc.field_source(key), &range, pasted);
-    let loose = typed_plain(&want, typed.clone());
+    let mut typed = range.start..range.start + new.len();
+    let mut cands = splices(&rich, &src, &range, pasted);
     // Links and pictures without text don't show in `want`.
-    let empty = rich.empty_links + parse_inline(pasted).empty_links;
-    let text = write_field(doc, key, &want, empty, cands, Unwritable::As(&loose));
+    let mut empties = rich.empties(&range, new.len());
+    let more = parse_inline(pasted).empty;
+    // In between the line's own before and after them.
+    let before = rich.empty.iter().filter(|(at, _)| *at <= range.start).count();
+    let more = more.into_iter().map(|(at, src)| (range.start + at, src));
+    empties.kept.splice(before..before, more);
+    if !doc.keeps_lead(key) {
+        drop_lead(&mut want, &mut cands, &mut typed, &mut empties);
+    }
+    let want = want.normalized();
+    let loose = typed_plain(&want, typed.clone());
+    let text = write_field(doc, key, &want, &empties, cands, Unwritable::As(&loose));
     Change { text, caret: Caret::Field(key, typed.end) }
+}
+
+/// The links and pictures without text in the pasted Markdown that shows
+/// `content`, the first of `srcs`, which goes after `before` characters.
+fn empties(content: &Content, srcs: &[&str], before: usize) -> Vec<(usize, String)> {
+    let src = srcs.first().copied().unwrap_or_default();
+    let rich = parse_inline(src);
+    // Text pasted as it is isn't read as Markdown.
+    if rich.content.text == content.text { rich.empties_in(0..usize::MAX, before) } else { Vec::new() }
 }
 
 /// Several lines going into one: what is before the caret joins the first,
@@ -311,7 +329,9 @@ impl<'a> Lines<'a> {
         want.append(more);
         let gaps = self.rich.gap(self.range.start);
         let cands = srcs.iter().flat_map(|src| gaps.iter().map(move |&p| (p, src))).map(|(p, src)| format!("{}{src}", &self.source[..p])).collect();
-        self.out = render_line(self.style, self.number, Some(self.prefix), &want.normalized(), cands);
+        let mut kept = self.rich.empties_in(0..self.range.start, 0);
+        kept.extend(empties(more, srcs, self.left.len()));
+        self.out = render_line(self.style, self.number, Some(self.prefix), &want.normalized(), kept, cands);
     }
 
     /// The last new line, with what was after the caret.
@@ -320,7 +340,9 @@ impl<'a> Lines<'a> {
         want.append(&self.right);
         let gaps = self.rich.gap(self.range.end);
         let cands = srcs.iter().flat_map(|src| gaps.iter().map(move |&p| (p, src))).map(|(p, src)| format!("{src}{}", &self.source[p..])).collect();
-        let line = render_line(style, 1, Some(prefix), &want.normalized(), cands);
+        let mut kept = empties(content, srcs, 0);
+        kept.extend(self.rich.empties_in(self.range.end..usize::MAX, content.len()));
+        let line = render_line(style, 1, Some(prefix), &want.normalized(), kept, cands);
         let parts = parse_line(&line);
         let at = parts.content.start + parse_inline(&line[parts.content]).source_at(content.len());
         self.caret = self.out.len() + at;
@@ -454,6 +476,15 @@ mod tests {
             unformatted("# **T**\n\n- [x] a\n  1. `b`\n\n| [x](https://y.z) | b |\n| --- | --- |\n| 1 |\n\n```rs\nlet a;\n```\n---\nend\n"),
             "T\n\na\nb\n\nx\tb\n1\t\n\nlet a;\n\nend\n"
         );
+    }
+
+    #[test]
+    fn pictures_without_a_description_keep_their_order() {
+        let doc = Doc::parse("**x![](a.png) w![](b.png) z**");
+        let pasted = inline(&doc, FieldKey::body(0), 2..3, "*n*![](c.png)");
+        assert_eq!(pasted.text, "**x**![](a.png) *n*![](c.png)![](b.png) **z**");
+        let pasted = inline(&doc, FieldKey::body(0), 3..3, "*n*![](c.png)");
+        assert_eq!(pasted.text, "**x![](a.png) w**![](b.png)*n*![](c.png) **z**");
     }
 
     #[test]

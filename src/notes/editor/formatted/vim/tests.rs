@@ -359,6 +359,7 @@ fn any_keys_can_be_undone() {
         "^# Čaj\r\n\r\n- [ ] one\r\n- [x] two 👩‍👩‍👧\r\n\r\n```\r\nx\r\n\r\ny\r\n```\r\nlast",
         "a [[link|here]] and [web](https://a.b) ^`code`\n---\n> quote\n> - x\n\n> ```\n> a\n> ```\n\n    raw\n\n![p](x.png)\n\nz",
         "^| a |\n| --- |",
+        "^x ![](a.png) **y** [](b.md)z\n- ![](c.png)*d* e\n\n| f ![](g.png)h |\n| --- |",
         "^",
     ] {
         for _ in 0..rounds {
