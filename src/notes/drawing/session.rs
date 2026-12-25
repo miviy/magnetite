@@ -502,7 +502,8 @@ pub fn resume(ctx: &egui::Context, st: &mut AppState) {
     };
     let Some(note) = st.open_note.as_ref().filter(|_| opened) else { return set_aside(st, &path) };
     let resolved = links::parse_destination(&kept.dest).and_then(|d| attach::resolve_file(&st.notes.root, &note.rel, &d.target));
-    let target = match resolved.filter(|_| there && !kept.dest.is_empty()) {
+    let resolved = resolved.filter(|file| there && !kept.dest.is_empty() && !network::elsewhere(file, &st.notes.root));
+    let target = match resolved {
         Some(file) => Target::Edit {
             file,
             picture: view::Relink { dest: kept.dest, near: kept.near, mark: None },
