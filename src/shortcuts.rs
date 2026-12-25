@@ -397,6 +397,8 @@ pub enum Action {
     RenameNote,
     VersionHistory,
     PrintNote,
+    /// Draw a picture for the open note.
+    InsertDrawing,
     /// Pin the open note to the top of its folder, or unpin it.
     PinNote,
     /// Star the open note, or take its star away.
@@ -459,6 +461,7 @@ impl Action {
         Self::RenameNote,
         Self::VersionHistory,
         Self::PrintNote,
+        Self::InsertDrawing,
         Self::PinNote,
         Self::StarNote,
         Self::NoteZoomIn,
@@ -538,6 +541,7 @@ impl Action {
             Self::RenameNote => "rename_note",
             Self::VersionHistory => "version_history",
             Self::PrintNote => "print_note",
+            Self::InsertDrawing => "insert_drawing",
             Self::PinNote => "pin_note",
             Self::StarNote => "star_note",
             Self::CopyFormatting => "copy_formatting",
@@ -565,7 +569,7 @@ impl Action {
                 Tool::Sort => "sort_lines",
                 Tool::Comment => "toggle_comment",
                 Tool::Math => "inline_math",
-                Tool::Style | Tool::Indent | Tool::Outdent | Tool::Case | Tool::Painter => "",
+                Tool::Style | Tool::Indent | Tool::Outdent | Tool::Case | Tool::Painter | Tool::Drawing => "",
             },
             Self::Heading(level) => match level {
                 0 => "normal_text",
@@ -627,6 +631,7 @@ impl Action {
             Self::RenameNote => "Rename note",
             Self::VersionHistory => "Version history",
             Self::PrintNote => "Print note",
+            Self::InsertDrawing => "New drawing",
             Self::PinNote => "Pin or unpin note",
             Self::StarNote => "Star or unstar note",
             Self::CopyFormatting => "Copy formatting",
@@ -689,6 +694,7 @@ impl Action {
             Self::RenameNote => "title name",
             Self::VersionHistory => "versions earlier previous restore revisions changes",
             Self::PrintNote => "printer paper pdf save export",
+            Self::InsertDrawing => "draw sketch pen canvas picture insert",
             Self::PinNote => "top keep first sidebar",
             Self::StarNote => "starred favorite favourite bookmark sidebar",
             Self::CopyFormatting | Self::PasteFormatting => "format painter style look apply",
@@ -739,6 +745,7 @@ impl Action {
             | Self::RenameNote
             | Self::VersionHistory
             | Self::PrintNote
+            | Self::InsertDrawing
             | Self::PinNote
             | Self::StarNote
             | Self::NoteZoomIn
@@ -836,7 +843,7 @@ impl Action {
             // While a note is open ⌘P prints it; elsewhere it searches.
             Self::PrintNote => &[ch!(CMD, P)],
             // For the person to choose, in Settings > Shortcuts.
-            Self::PinNote | Self::StarNote => &[],
+            Self::PinNote | Self::StarNote | Self::InsertDrawing => &[],
             Self::CopyFormatting => &[ch!(CMD_ALT, C)],
             Self::PasteFormatting => &[ch!(CMD_ALT, V)],
             Self::NoteZoomIn | Self::NoteZoomOut | Self::NoteZoomReset => self.follows().map_or(&[], Self::defaults),
@@ -923,6 +930,8 @@ pub struct Active {
     /// Tools the open document's format doesn't have: their keys keep the
     /// meaning they have outside the editor.
     pub editor_unavailable: ToolSet,
+    /// Drawing is off, or the open document can't hold one: likewise.
+    pub drawing_unavailable: bool,
     /// A text field or other control has keyboard focus.
     pub typing: bool,
     /// Vim mode has its Ctrl keys before any shortcut.
@@ -938,7 +947,7 @@ impl Active {
                 Scope::TaskList => self.task_list || (self.task_actions
                     && matches!(action, Action::CompleteTask | Action::DeleteTask | Action::UndoDelete)),
                 Scope::Calendar => self.calendar,
-                Scope::Note => self.note,
+                Scope::Note => self.note && !(self.drawing_unavailable && action == Action::InsertDrawing),
                 Scope::Editor => {
                     self.editor
                         && match action {
@@ -1431,6 +1440,17 @@ mod tests {
         // Giving them up follows the window's again.
         set_keys(&mut saved, note, &[]);
         assert!(!saved.contains_key(note.id()));
+    }
+
+    #[test]
+    fn keys_given_to_drawing_keep_their_other_meaning_where_nothing_can_be_drawn() {
+        let mut saved = BTreeMap::new();
+        let keys = Action::FocusMode.defaults();
+        set_keys(&mut saved, Action::InsertDrawing, keys);
+        let keymap = Keymap::new(&saved);
+        let open = Active { window: true, note: true, ..Default::default() };
+        assert_eq!(keymap.resolve(keys[0], open), Some(Action::InsertDrawing));
+        assert_eq!(keymap.resolve(keys[0], Active { drawing_unavailable: true, ..open }), Some(Action::FocusMode));
     }
 
     #[test]

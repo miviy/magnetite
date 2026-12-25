@@ -194,6 +194,10 @@ pub(crate) fn take_dropped(ctx: &egui::Context, st: &mut AppState) {
         taken
     });
     let Some(first) = documents.first() else { return };
+    // The drawing belongs to the note that is open.
+    if st.notes_ui.drawing.is_some() {
+        return st.toast("Insert or close the drawing first, then drop the document again");
+    }
     if documents.len() > 1 {
         st.toast(format!("Opening \u{201c}{}\u{201d}. Drop one document at a time.", file::file_name(first)));
     }
@@ -947,6 +951,8 @@ fn image_request(st: &mut AppState, request: Request) {
         Request::Locate(_) | Request::Use(..) | Request::CopyIn(..) => {
             st.toast_err("Pictures can be changed only in notes in your Notes database. Copy this document into your notes first.");
         }
+        // Only notes offer it.
+        Request::EditDrawing(..) => {}
         Request::Change(_) | Request::Caret(_) => {}
     }
 }

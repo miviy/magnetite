@@ -75,7 +75,7 @@ impl Kind {
         match self {
             Kind::Markdown => &[
                 Style, Bold, Italic, Strikethrough, Code, Highlight, ClearFormatting, Painter, Bullets, Numbers, Checklist, Quote,
-                Indent, Outdent, Link, Table, CodeBlock, Divider, Date, Time, Case, Sort,
+                Indent, Outdent, Link, Table, CodeBlock, Divider, Drawing, Date, Time, Case, Sort,
             ],
             Kind::Text => &[Case, Sort, Indent, Outdent, Date, Time],
             Kind::Latex => &[
@@ -91,7 +91,7 @@ impl Kind {
         let tools = self.tools();
         match self {
             // With a tool added or taken out, see `customize::update_toolbar`.
-            Kind::Markdown => &tools[..19],
+            Kind::Markdown => &tools[..20],
             Kind::Text => tools,
             Kind::Latex => &tools[..15],
             Kind::Code => &tools[..3],

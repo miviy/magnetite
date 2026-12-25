@@ -20,6 +20,7 @@ use image::metadata::Orientation;
 
 use super::attach::{self, MAX_IMAGE_BYTES};
 use super::network;
+use crate::notes::drawing::file::is_drawing;
 
 /// Texture memory kept for images, in bytes (RGBA).
 const TEXTURE_BUDGET: usize = 64 * 1024 * 1024;
@@ -62,6 +63,8 @@ struct Stamp {
 struct Entry {
     probe: Probe,
     stamp: Option<Stamp>,
+    /// It holds a drawing that can be edited.
+    drawing: bool,
     /// When the file was last looked at (or a look was asked for).
     checked: Option<Instant>,
     probing: bool,
@@ -78,7 +81,7 @@ struct Entry {
 
 impl Entry {
     fn new(now: Instant) -> Self {
-        Self { probe: Probe::Pending, stamp: None, checked: None, probing: false, texture: None, fit: [0, 0], decoding: false, decode_failed: None, used: now, drawn: now }
+        Self { probe: Probe::Pending, stamp: None, drawing: false, checked: None, probing: false, texture: None, fit: [0, 0], decoding: false, decode_failed: None, used: now, drawn: now }
     }
 
     fn texture_bytes(&self) -> usize {
@@ -103,7 +106,7 @@ impl Job {
 }
 
 enum Done {
-    Probed { path: PathBuf, stamp: Option<Stamp>, probe: Probe },
+    Probed { path: PathBuf, stamp: Option<Stamp>, probe: Probe, drawing: bool },
     /// The file is as it was: nothing to redo.
     Unchanged { path: PathBuf },
     Decoded { path: PathBuf, fit: [u32; 2], texture: Result<TextureHandle, String> },
@@ -221,6 +224,11 @@ impl ImageCache {
             }
         }
         self.entries.get(path).map_or(Probe::Pending, |e| e.probe.clone())
+    }
+
+    /// Whether the file at `path` is a drawing, as far as is known yet.
+    pub fn is_drawing(&self, path: &Path) -> bool {
+        self.entries.get(path).is_some_and(|e| e.drawing)
     }
 
     /// The texture for `path`, decoded to fit `fit` pixels, if there is one
@@ -411,9 +419,10 @@ impl ImageCache {
                         e.probing = false;
                     }
                 }
-                Done::Probed { path, stamp, probe } => {
+                Done::Probed { path, stamp, probe, drawing } => {
                     let Some(e) = self.entries.get_mut(&path) else { continue };
                     e.probing = false;
+                    e.drawing = drawing;
                     if e.probe != probe || e.stamp != stamp {
                         // A different file now: everything decoded from the old one goes.
                         if e.stamp != stamp {
@@ -518,7 +527,7 @@ fn worker(jobs: Receiver<Job>, done: Sender<Done>, ctx: egui::Context, starved: 
         let answer = match job {
             // Not even looked at: that alone would contact the other computer.
             Job::Probe { path, root, .. } if network::elsewhere(&path, &root) => {
-                Done::Probed { path, stamp: None, probe: Probe::Broken(network::REFUSED.into()) }
+                Done::Probed { path, stamp: None, probe: Probe::Broken(network::REFUSED.into()), drawing: false }
             }
             Job::Probe { path, known, .. } => {
                 // Only the file's size and time are read for a file seen before.
@@ -527,7 +536,8 @@ fn worker(jobs: Receiver<Job>, done: Sender<Done>, ctx: egui::Context, starved: 
                     Done::Unchanged { path }
                 } else {
                     let (stamp, probe) = read_header(&path);
-                    Done::Probed { path, stamp, probe }
+                    let drawing = matches!(probe, Probe::Size(_)) && attach::open_image(&path).is_ok_and(|f| is_drawing(&mut BufReader::new(f)));
+                    Done::Probed { path, stamp, probe, drawing }
                 }
             }
             Job::Decode { path, fit } => Done::Decoded { texture: decode_texture(&ctx, &path, fit), path, fit },
@@ -997,7 +1007,7 @@ mod tests {
         let (answers, done) = std::sync::mpsc::channel();
         cache.worker = Some(Worker { jobs, done });
         let path = PathBuf::from("/x/damaged.png");
-        answers.send(Done::Probed { path: path.clone(), stamp: None, probe: Probe::Size([40, 30]) }).unwrap();
+        answers.send(Done::Probed { path: path.clone(), stamp: None, probe: Probe::Size([40, 30]), drawing: false }).unwrap();
         cache.probe(&ctx, &path, Path::new("/x"));
         cache.begin_frame();
         assert_eq!(cache.probe(&ctx, &path, Path::new("/x")), Probe::Size([40, 30]));

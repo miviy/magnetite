@@ -912,7 +912,7 @@ impl AppState {
 
     /// A dialog, or the palette, has the keyboard.
     pub fn dialog_open(&self) -> bool {
-        self.show_settings || self.item_settings.is_some() || self.confirm.is_some() || self.name_dialog.is_some() || self.palette.open
+        self.show_settings || self.notes_ui.drawing.is_some() || self.item_settings.is_some() || self.confirm.is_some() || self.name_dialog.is_some() || self.palette.open
     }
 
     /// Does the current selection show its completed tasks? By the setting in
@@ -1203,6 +1203,7 @@ impl AppState {
             saved = false;
         }
         saved &= self.save_note_places();
+        saved &= crate::notes::drawing::session::keep(self);
         if self.settings_dirty {
             match self.storage.save_settings(&self.committed_settings()) {
                 Ok(()) => self.settings_dirty = false,

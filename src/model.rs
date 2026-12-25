@@ -1398,6 +1398,9 @@ pub struct Settings {
     /// Code blocks in notes.
     pub code_blocks: CodeBlocks,
 
+    /// Drawings in notes.
+    pub drawing: DrawingSettings,
+
     /// Notes are edited with Vim's keys (see `notes::vim`).
     pub vim_mode: bool,
     /// With Vim mode, notes open in insert mode instead of normal mode.
@@ -1452,6 +1455,93 @@ impl Default for CodeBlocks {
             size: 95,
             indent: CODE_INDENTS[0].0.to_owned(),
             language: CODE_LANGUAGE_LAST.to_owned(),
+        }
+    }
+}
+
+/// How a tool of the drawing canvas draws, as last used.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct DrawingTool {
+    /// `#rrggbb`, with two more digits when it is see-through.
+    pub color: String,
+    /// Of its lines, or the size of its text, in points.
+    pub width: f32,
+    pub dash: String,
+    /// Inside its shapes; empty for nothing.
+    pub fill: String,
+}
+
+/// Drawings in notes (`notes::drawing`). Values that make no sense fall
+/// back where they are used.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct DrawingSettings {
+    /// Drawings can be made and edited; off, they are only pictures.
+    pub on: bool,
+    /// A new canvas: one of [`DRAWING_CANVASES`].
+    pub canvas: String,
+    /// One of [`DRAWING_PAPERS`].
+    pub paper: String,
+    /// `notes::drawing::Pattern`.
+    pub pattern: String,
+    /// One of [`DRAWING_SMOOTHING`].
+    pub smoothing: String,
+    /// The pen's line is thicker where it is pressed harder or goes slower.
+    pub vary: bool,
+    /// The picture is only as large as what is drawn.
+    pub trim: bool,
+    /// Pixels for each point of the picture ([`DRAWING_SHARPNESS`]).
+    pub sharpness: u8,
+    /// The colours to pick from, changed by right-clicking one.
+    pub colors: Vec<String>,
+
+    // How the canvas was last used.
+    pub pen: DrawingTool,
+    pub highlighter: DrawingTool,
+    pub shapes: DrawingTool,
+    pub text: DrawingTool,
+    pub eraser_width: f32,
+    pub erase_parts: bool,
+    pub snap: bool,
+}
+
+/// Sizes of a new canvas, in points.
+pub const DRAWING_CANVASES: [(&str, &str, [f32; 2]); 5] = [
+    ("small", "Small", [480.0, 320.0]),
+    ("medium", "Medium", [800.0, 500.0]),
+    ("large", "Large", [1200.0, 800.0]),
+    ("wide", "Wide", [1200.0, 480.0]),
+    ("tall", "Tall", [800.0, 1100.0]),
+];
+/// Papers to draw on: id (a colour), name.
+pub const DRAWING_PAPERS: [(&str, &str); 4] = [("#ffffff", "White"), ("#fbf6e9", "Cream"), ("#1e1f24", "Dark"), ("#00000000", "See-through")];
+/// How much a pen's shakes are evened out.
+pub const DRAWING_SMOOTHING: [(&str, &str, f32); 3] = [("none", "Off", 0.0), ("light", "Light", 0.45), ("strong", "Strong", 0.75)];
+pub const DRAWING_SHARPNESS: std::ops::RangeInclusive<u8> = 1..=3;
+/// The colours to draw with, to begin with.
+pub const DRAWING_COLORS: [&str; 8] = ["#1f1f24", "#8a8f98", "#e03131", "#f08c00", "#ffd43b", "#2f9e44", "#1c7ed6", "#9c36b5"];
+
+impl Default for DrawingSettings {
+    fn default() -> Self {
+        let tool = |color: &str, width| DrawingTool { color: color.to_owned(), width, dash: String::new(), fill: String::new() };
+        Self {
+            on: true,
+            canvas: "medium".to_owned(),
+            paper: DRAWING_PAPERS[0].0.to_owned(),
+            pattern: "blank".to_owned(),
+            smoothing: "light".to_owned(),
+            vary: false,
+            trim: true,
+            sharpness: 2,
+            colors: DRAWING_COLORS.map(str::to_owned).to_vec(),
+            pen: tool(DRAWING_COLORS[0], 3.0),
+            highlighter: tool("#ffd43b73", 18.0),
+            shapes: tool(DRAWING_COLORS[0], 3.0),
+            text: tool(DRAWING_COLORS[0], 20.0),
+            eraser_width: 16.0,
+            erase_parts: false,
+            snap: false,
         }
     }
 }
@@ -1758,6 +1848,7 @@ impl Default for Settings {
             count_markup: false,
             reading_wpm: 240,
             code_blocks: CodeBlocks::default(),
+            drawing: DrawingSettings::default(),
             vim_mode: false,
             vim_start_insert: false,
             vim_escape: String::new(),

@@ -244,6 +244,17 @@ pub struct NotesUi {
     /// Reused buffer: entry indices of the visible tree rows.
     rows: Vec<usize>,
     pub(crate) show_trash: bool,
+    /// The open drawing canvas.
+    pub(crate) drawing: Option<Box<crate::notes::drawing::session::Session>>,
+    /// Open an empty one once the editor has taken what was typed.
+    pub(crate) request_drawing: bool,
+    /// Whether one left unfinished was looked for.
+    pub(crate) drawing_resumed: bool,
+    /// The copy of an unfinished drawing couldn't be read or moved away:
+    /// it isn't written over.
+    pub(crate) drawing_locked: bool,
+    /// The copy goes once the note with the finished drawing is saved.
+    pub(crate) drawing_finished: bool,
     starred: starred::Section,
     /// Last automatic check and the retention period used.
     trash_check: Option<(NaiveDateTime, u32)>,
@@ -345,6 +356,11 @@ impl Default for NotesUi {
             filter_mask: Vec::new(),
             rows: Vec::new(),
             show_trash: false,
+            drawing: None,
+            request_drawing: false,
+            drawing_resumed: false,
+            drawing_locked: false,
+            drawing_finished: false,
             starred: starred::Section::default(),
             trash_check: None,
             trash_failed: false,
@@ -480,6 +496,7 @@ enum Action {
     History,
     Print,
     InsertImage,
+    InsertDrawing,
     /// Open a note with the caret at a char index (a link to the open note).
     OpenAt(String, usize),
     /// Create the note a link inserted from the suggestions names.
@@ -613,6 +630,10 @@ fn leave(ui: &egui::Ui, st: &mut AppState, editing: bool) {
         && nui.request_print_outside.is_none()
         && nui.request_keep.is_none()
     {
+        return;
+    }
+    // A drawing goes into the note it was started in: that one stays open.
+    if st.notes_ui.drawing.is_some() {
         return;
     }
     ui.ctx().request_repaint();
@@ -813,13 +834,17 @@ fn tick(ui: &egui::Ui, st: &mut AppState) {
     images_tick(ctx, st);
 
     sync_open_note(st);
+    // The canvas opens over the note, not over the graph.
+    if st.notes_ui.request_drawing {
+        st.notes_ui.graph.shown = false;
+    }
     // Re-reads only the notes that changed since the last scan.
     if st.notes_ui.links.stale(&st.notes) {
         linking::refresh_index(st);
     }
     // A mouse's back and forward buttons work like the shortcuts (and are
     // gone to after the page is drawn, in `leave`).
-    if !st.notes_ui.show_trash && st.item_settings.is_none() && st.confirm.is_none() && !st.palette.open {
+    if !st.notes_ui.show_trash && st.notes_ui.drawing.is_none() && st.item_settings.is_none() && st.confirm.is_none() && !st.palette.open {
         let (back, forward) = ctx.input(|i| {
             (i.pointer.button_pressed(egui::PointerButton::Extra1), i.pointer.button_pressed(egui::PointerButton::Extra2))
         });
@@ -874,13 +899,39 @@ fn add_images(ctx: &egui::Context, st: &mut AppState, note: String, files: Vec<P
 /// Put a finished image copy into its note: at the caret, or as the new
 /// file of an image that was missing.
 fn finish_import(st: &mut AppState, done: Done) {
+    let drawing = done.source == Path::new(DRAWING_NAME);
+    let added = put_import(st, done);
+    if drawing {
+        crate::notes::drawing::session::added(st, added);
+    }
+}
+
+/// The name of a new drawing's file.
+const DRAWING_NAME: &str = "Drawing.png";
+
+/// Add the finished picture of a drawing (a PNG file's bytes, `width` points
+/// wide) to the note at `note`, in the background.
+pub(crate) fn add_drawing(ctx: &egui::Context, st: &mut AppState, note: String, png: Vec<u8>, width: f32, purpose: Purpose) {
+    let (root, shared) = (st.notes.root.clone(), st.notes.image_folder.clone());
+    let storage = attach::storage_for(&note, st.settings.image_storage);
+    let made = (DRAWING_NAME, png, width.round().clamp(16.0, 4000.0) as u16);
+    st.notes_ui.imports.start_made(ctx, root, note, made, purpose, storage, shared);
+}
+
+/// Take back a picture that was copied and has no link after all.
+pub(crate) fn drop_import(st: &mut AppState, added: &attach::Added) {
+    st.notes_ui.imports.discard(&st.notes, added);
+}
+
+/// Returns the picture if the editor will put it in.
+fn put_import(st: &mut AppState, done: Done) -> Option<attach::Added> {
     let name = done.source.file_name().map_or_else(|| done.source.display().to_string(), |n| n.to_string_lossy().into_owned());
     let added = match done.result {
         Ok(added) => added,
         Err(e) => {
             st.editor.release_mark(done.purpose.mark());
             st.toast_err(format!("Couldn't add \u{201c}{name}\u{201d}: {e}"));
-            return;
+            return None;
         }
     };
     // Its mark goes with the note: once the note was closed (even if it was
@@ -891,14 +942,14 @@ fn finish_import(st: &mut AppState, done: Done) {
         st.editor.release_mark(done.purpose.mark());
         st.notes_ui.imports.discard(&st.notes, &added);
         st.toast(format!("\u{201c}{name}\u{201d} wasn't added: \u{201c}{}\u{201d} was closed first", display_name(&done.note)));
-        return;
+        return None;
     };
     // Markdown in plain text may have been turned off meanwhile.
     if editing_format(st, note) != Format::Markdown {
         st.editor.release_mark(done.purpose.mark());
         st.notes_ui.imports.discard(&st.notes, &added);
         st.toast(format!("\u{201c}{name}\u{201d} wasn't added: \u{201c}{}\u{201d} isn't edited as Markdown now", display_name(&done.note)));
-        return;
+        return None;
     }
     // The file may sit where a missing image was looked for: look again now.
     let file = links::parse_destination(&added.dest).and_then(|d| attach::resolve_file(&st.notes.root, &note.rel, &d.target));
@@ -906,9 +957,10 @@ fn finish_import(st: &mut AppState, done: Done) {
         st.editor.refresh_image(&file);
     }
     match done.purpose {
-        Purpose::Insert(mark) => st.editor.insert_image(added.markup, mark),
-        Purpose::Relink(relink) => st.editor.relink_image(relink, added.dest),
+        Purpose::Insert(mark) => st.editor.insert_image(added.markup.clone(), mark),
+        Purpose::Relink(relink) => st.editor.relink_image(relink, added.dest.clone()),
     }
+    Some(added)
 }
 
 /// Ask for an image file for the open note.
@@ -945,6 +997,7 @@ fn image_request(ctx: &egui::Context, st: &mut AppState, request: Request) {
                 st.toast_err(format!("\u{201c}{}\u{201d} isn't there anymore", name(&path)));
             }
         }
+        Request::EditDrawing(relink, file) => crate::notes::drawing::session::edit(ctx, st, relink, file),
         Request::Locate(relink) => pick_image(ctx, st, Purpose::Relink(relink)),
         Request::Use(relink, file) => {
             let storage = st.settings.image_storage;
@@ -989,6 +1042,12 @@ fn rescan(st: &mut AppState, refresh_trash: bool) {
         nui.current_folder = None;
     }
     check_external_change(st);
+}
+
+/// What the next look at the notes folder does, now.
+#[cfg(test)]
+pub(crate) fn look_again(st: &mut AppState) {
+    rescan(st, true);
 }
 
 /// Detect edits made to the open note by other programs. The content is
@@ -1046,6 +1105,7 @@ fn sync_open_note(st: &mut AppState) {
     let Some(note) = st.open_note.as_ref() else {
         nui.revealed_for = None;
         nui.title_for = None;
+        nui.request_drawing = false;
         return;
     };
     if nui.revealed_for.as_deref() != Some(note.rel.as_str()) {
@@ -1062,6 +1122,8 @@ fn sync_open_note(st: &mut AppState) {
         nui.title_buf.clear();
         nui.title_buf.push_str(note.title());
         nui.title_for = Some(note.rel.clone());
+        // It was for the note open before.
+        nui.request_drawing = false;
     }
 }
 
@@ -1843,6 +1905,7 @@ fn plural(n: usize, what: &str) -> String {
 
 fn note_page(ui: &mut egui::Ui, st: &mut AppState) {
     if history::page(ui, st) {
+        st.notes_ui.request_drawing = false;
         return;
     }
     if let Some(note) = st.open_note.as_ref() {
@@ -1942,6 +2005,12 @@ fn note_page(ui: &mut egui::Ui, st: &mut AppState) {
     }
     footer::show(ui, st, &strip, &pal);
     apply_all(ui, st, actions);
+    st.notes_ui.request_drawing |= std::mem::take(&mut st.editor.request_drawing);
+    if st.notes_ui.request_drawing && editor::settled(&st.editor) {
+        st.notes_ui.request_drawing = false;
+        crate::notes::drawing::session::new(ui.ctx(), st);
+        ui.ctx().request_repaint();
+    }
 }
 
 /// The bar above the text: formatting controls on the left; the note's
@@ -1953,7 +2022,9 @@ fn note_bar(ui: &mut egui::Ui, st: &mut AppState, pal: &Palette, wide: bool, act
     }
     let format = st.editor.format();
     let tools: Vec<crate::customize::Tool> =
-        crate::customize::toolbar(&st.settings, format.kind()).into_iter().filter(|t| format.allows(*t)).collect();
+        crate::customize::toolbar(&st.settings, format.kind()).into_iter()
+            .filter(|t| format.allows(*t) && (*t != crate::customize::Tool::Drawing || st.settings.drawing.on))
+            .collect();
     let formatting = !editor::is_reading(&st.editor) && st.settings.editor_show_toolbar;
     let row = ui.available_width();
     // Sharing a row, the tools leave room for the view controls and the note's
@@ -2004,7 +2075,7 @@ fn view_controls(ui: &mut egui::Ui, st: &mut AppState, pal: &Palette, wide: bool
     egui::Popup::menu(&more).show(|ui| {
         mark_items(ui, &note.rel, &st.notes.marks, [&mark_keys[0], &mark_keys[1]], actions);
         ui.separator();
-        more_menu(ui, note, pal, tasks_on, pictures, source, keys, actions);
+        more_menu(ui, note, pal, tasks_on, pictures, st.settings.drawing.on, source, keys, actions);
     });
     let tip = st.keymap.tip("Print or save as PDF", Shortcut::PrintNote);
     if icons::button(ui, Icon::Print, false, &tip).clicked() {
@@ -2147,6 +2218,7 @@ fn more_menu(
     pal: &Palette,
     tasks_on: bool,
     pictures: bool,
+    draw: bool,
     source: Option<bool>,
     keys: [&str; 3],
     actions: &mut Vec<Action>,
@@ -2163,6 +2235,9 @@ fn more_menu(
     }
     if pictures && ui.button("Insert image\u{2026}").on_hover_text("Adds it at the caret. You can also drop images onto the note").clicked() {
         actions.push(Action::InsertImage);
+    }
+    if pictures && draw && ui.button("New drawing\u{2026}").on_hover_text("Goes in at the caret, and can be edited later").clicked() {
+        actions.push(Action::InsertDrawing);
     }
     let reveal = if ui.ctx().os() == egui::os::OperatingSystem::Mac { "Show in Finder" } else { "Show in file manager" };
     if ui.button(reveal).clicked() {
@@ -2454,6 +2529,7 @@ fn apply(ui: &egui::Ui, st: &mut AppState, action: Action) {
         }
         Action::Go(back) => trail::go(st, back),
         Action::Outside(cmd) => outside::apply(ui, st, cmd),
+        Action::InsertDrawing => st.notes_ui.request_drawing = true,
         Action::InsertImage => {
             // The chosen file goes where the caret is now, even if typing moves on.
             let mark = st.open_note.as_ref().map(|n| st.editor.mark_caret(&n.text, 1));

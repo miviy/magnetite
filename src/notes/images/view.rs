@@ -231,8 +231,16 @@ pub struct Pictures<'a> {
     pub warn: Color32,
     /// The note line the caret is on: its images are outlined.
     pub caret_line: Option<usize>,
+    /// Drawings can be edited here.
+    pub draw: bool,
     /// Clicks and menu choices from this frame.
     pub out: Vec<Request>,
+}
+
+impl Pictures<'_> {
+    fn is_drawing(&self, file: &Path) -> bool {
+        self.draw && self.cache.is_drawing(file)
+    }
 }
 
 /// The images of an editor note, sized: (line, embed index, size).
@@ -302,6 +310,8 @@ pub fn open_gaps(base: &Arc<Galley>, items: &[(usize, usize, Vec2)], column: f32
 pub enum Request {
     /// Open the file in the app the system uses for it.
     Open(PathBuf),
+    /// Draw on in the drawing the file holds.
+    EditDrawing(Relink, PathBuf),
     /// Show the file in the file manager.
     Reveal(PathBuf),
     /// Ask for a file to use for a missing image.
@@ -416,6 +426,14 @@ pub fn relink_span(text: &str, relink: &Relink) -> Option<Range<usize>> {
     dest_span(text, r)
 }
 
+/// The link of the only image with the destination `dest`.
+pub fn only_span(text: &str, dest: &str) -> Option<Range<usize>> {
+    let refs = markdown::images(text);
+    let mut same = refs.iter().filter(|r| text[r.dest.clone()] == *dest);
+    let one = same.next()?;
+    same.next().is_none().then(|| dest_span(text, one))?
+}
+
 fn dest_span(text: &str, r: &markdown::ImageRef) -> Option<Range<usize>> {
     let span = links::parse_destination(text.get(r.dest.clone())?)?.span;
     Some(r.dest.start + span.start..r.dest.start + span.end)
@@ -494,7 +512,9 @@ fn picture(ui: &mut Ui, rect: Rect, id: Id, embed: &Embed, text: &str, file: &Pa
         let color = if at_caret { pics.accent } else { ui.visuals().widgets.hovered.bg_stroke.color };
         ui.painter().rect_stroke(rect.expand(2.0), 6.0, Stroke::new(1.5, color), StrokeKind::Outside);
     }
-    if response.double_clicked() {
+    if response.double_clicked() && pics.is_drawing(file) {
+        pics.out.push(Request::EditDrawing(embed.relink(text), file.to_path_buf()));
+    } else if response.double_clicked() {
         pics.out.push(Request::Open(file.to_path_buf()));
     } else if response.clicked() {
         pics.out.push(Request::Caret(embed.chars.end));
@@ -505,6 +525,9 @@ fn picture(ui: &mut Ui, rect: Rect, id: Id, embed: &Embed, text: &str, file: &Pa
 
 fn picture_menu(ui: &mut Ui, embed: &Embed, text: &str, file: &Path, pics: &mut Pictures<'_>) {
     ui.set_min_width(200.0);
+    if pics.is_drawing(file) && ui.button("Edit drawing").on_hover_text("Or double-click it").clicked() {
+        pics.out.push(Request::EditDrawing(embed.relink(text), file.to_path_buf()));
+    }
     if ui.button("Open").clicked() {
         pics.out.push(Request::Open(file.to_path_buf()));
     }

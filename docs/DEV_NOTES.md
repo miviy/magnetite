@@ -1452,6 +1452,51 @@ decoding, textures) and `view` (layout and drawing in the editor and reading vie
   folders, and the search waits on that question. One search runs at a time; paths asked for
   meanwhile wait in `ImageCache::found` and are searched for together next (`next_search`).
 
+## Drawings (`notes/drawing/`)
+
+A drawing is an ordinary PNG in the note's image folder, linked like any picture.
+Its strokes, shapes and text are inside it, so a drawing is one file that moves,
+copies and syncs with the note and never loses its other half.
+
+* **Format** (`file.rs`): a private PNG chunk, `mgDW`, right after the header. By its
+  name other programs may ignore it, and drop it when they change the picture. It is
+  JSON with whole numbers (tenths of a point, each point relative to the one before).
+  `pixels` is a hash of the picture's data: when it no longer matches, another app
+  changed the picture, and the canvas says so. A newer version (`v`) or an unknown kind
+  of item is refused, never dropped. Every drawing has a random `id`, so two that look
+  the same are never stored as one shared file.
+* **It is untrusted.** Sizes, counts, numbers and text are bounded while reading
+  (`MAX_ITEMS`, `MAX_POINTS`, ...), a test feeds it damaged files, and a network path is
+  refused before it is touched. Opening, drawing and saving happen on a helper thread.
+* **Pixels** (`raster.rs`): our own small rasterizer, so the canvas shows exactly what the
+  picture will be, with no new dependency. Each item is a mask that is then coloured, so
+  a see-through stroke stays even where it crosses itself. Only the rectangle that
+  changed is drawn and sent to the graphics card again. The paper is painted by egui
+  below it, and flattened in when saving.
+* **Editing** (`board.rs`) knows nothing of the window. Undo keeps lists of shared items
+  (`Arc`), so a step costs a pointer per item. Changes in a row with one name (a slider)
+  are one step.
+* **Saving** (`session.rs`): an edited drawing replaces its own file only if that still
+  holds what was opened (`recovery::replace`, which also keeps a change that lands during
+  the save, beside it). If not, or if it is gone, it is added as a new picture and the link
+  follows: the link the edit began from, by its mark, never another one to the same file.
+  If that link is gone, the drawing goes in where it was. New ones go through `Imports`, as
+  dropped pictures do, except that a drawing is never stored once for two that were added
+  apart, since editing one would change the other. The markup gets the drawing's width in
+  points (`Drawing|480`), since the file has more pixels than that; a drawing that got wider
+  keeps its scale in the note.
+* **Done means in the note.** The canvas closes once the note's text links the picture, and
+  the copy below goes once that note is saved. While the canvas is open the note stays open
+  too: `leave` waits, and a dropped document is refused.
+* **Unfinished drawings** are kept in `Settings/drawing-draft.json` every autosave interval
+  and when the window closes, with text still being written, and open again at the next
+  start (or, while drawing is off, once it is on). One that can't be read is renamed, never
+  deleted or written over.
+* Whether a picture is a drawing is found by the image worker when it reads the header
+  (`ImageCache::is_drawing`), never while drawing a frame.
+* While the canvas is open, `NotesUi::drawing` counts as an open dialog: shortcuts, going
+  back and changing the folder wait for it.
+
 ## Folders inside lists
 
 * `model::Folder` holds lists. `model::TaskFolder` is a folder inside one list, kept in
