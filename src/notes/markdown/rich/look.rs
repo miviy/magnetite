@@ -145,7 +145,7 @@ fn set_marks(doc: &Doc, key: FieldKey, range: Range<usize>, marks: u8, unlink: b
     let want = want.normalized();
     // Text without markup needs no escapes either.
     let cands = if want.styled() { Vec::new() } else { vec![want.text.clone()] };
-    Change { text: write_field(doc, key, &want, rich.empty_links, cands, Unwritable::Keep), caret: Caret::Field(key, range.end) }
+    Change { text: write_field(doc, key, &want, &rich.empties(&(0..0), 0), cands, Unwritable::Keep), caret: Caret::Field(key, range.end) }
 }
 
 /// The ends of source characters `selection`, as the reader sees them.

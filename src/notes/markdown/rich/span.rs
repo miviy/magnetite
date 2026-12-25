@@ -5,8 +5,8 @@
 //! copied exactly as written, and only the lines a selection cuts through
 //! are written again, by the same rules as typing in them.
 use super::{
-    line_text, line_with, list_number, markdown, rebuild_row, renumber, Caret, Change, Content, Doc, FieldKey, FieldKind, Kind, LineParts,
-    LineStyle, Part,
+    line_text, line_with, list_number, markdown_with, rebuild_row, renumber, Caret, Change, Content, Doc, Empties, FieldKey, FieldKind, Kind, LineParts,
+    LineStyle, Part, Rich,
 };
 use crate::notes::images::links::{apply, Edit};
 use crate::notes::lines;
@@ -182,9 +182,7 @@ fn joined_line(doc: &Doc, start: Spot, end: Spot) -> String {
     // A line selected from its start is gone; what's left is the last line's.
     let lower = start.at == 0 && end.at < low_rich.len();
     let (key, parts): (FieldKey, &LineParts) = if lower { (end.key, low) } else { (start.key, up) };
-    let line = &doc.blocks[key.block].range;
-    let mut prefix = doc.src[line.start..parts.content.start].to_owned();
-    let suffix = &doc.src[parts.content.end..line.end];
+    let mut prefix = doc.src[doc.blocks[key.block].range.start..parts.content.start].to_owned();
     if lower && up.style.list == Some(List::Number) && low.style.list == up.style.list && low.style.indent == up.style.indent {
         // It takes the first line's place in the list, number and all.
         let own = &doc.src[doc.blocks[start.key.block].range.start..up.content.start];
@@ -197,8 +195,47 @@ fn joined_line(doc: &Doc, start: Spot, end: Spot) -> String {
             cands.push(format!("{}{}", &up_src[..a], &low_src[b..]));
         }
     }
+    let mut kept = left_before(&up_rich, start.at);
+    kept.extend(left_after(&low_rich, end.at).into_iter().map(|(at, src)| (start.at + at, src)));
+    left_line(doc, parts, key, &prefix, want, start.at, kept, cands)
+}
+
+/// The links and pictures without text that stay in a line cut from `at` to
+/// its end: those at the caret do, but not those of a line gone whole.
+fn left_before(line: &Rich, at: usize) -> Vec<(usize, String)> {
+    if at > 0 { line.empties_in(0..at + 1, 0) } else { Vec::new() }
+}
+
+/// The same for a line cut from its start to `at`.
+fn left_after(line: &Rich, at: usize) -> Vec<(usize, String)> {
+    if at == 0 || at < line.len() { line.empties_in(at..usize::MAX, 0) } else { Vec::new() }
+}
+
+/// Line `key` once only `want` is left of it, cut at `at`, with `kept`, the
+/// links and pictures without text.
+#[allow(clippy::too_many_arguments)]
+fn left_line(
+    doc: &Doc,
+    parts: &LineParts,
+    key: FieldKey,
+    prefix: &str,
+    mut want: Content,
+    at: usize,
+    kept: Vec<(usize, String)>,
+    mut cands: Vec<String>,
+) -> String {
+    let suffix = &doc.src[parts.content.end..doc.blocks[key.block].range.end];
+    let mut empties = Empties::just(kept);
+    let mut cut = at..at;
+    if !doc.keeps_lead(key) {
+        super::drop_lead(&mut want, &mut cands, &mut cut, &mut empties);
+    }
     let want = want.normalized();
-    line_with(&prefix, suffix, parts.style, &want, usize::MAX, &cands).unwrap_or_else(|| line_text(&prefix, suffix, parts.style, &want, usize::MAX, &cands))
+    let with = |want: &Content| line_with(prefix, suffix, parts.style, want, &empties, &cands);
+    // Else with the code or link it was cut in as plain text.
+    with(&want)
+        .or_else(|| super::typed_plain(&want, cut).iter().find_map(with))
+        .unwrap_or_else(|| line_text(prefix, suffix, parts.style, &want, &empties, &cands))
 }
 
 /// A numbered item's prefix with `number` in place of its own.
@@ -231,22 +268,27 @@ pub(crate) fn delete_span(doc: &Doc, span: &Span) -> Change {
     let lower = rest(doc, last, end.at..last_len, end.at >= last_len);
     let nl = doc.newline;
     let kept = !matches!(upper, Rest::Nothing);
-    let line_of = |block: usize, keep: Spot, from_start: bool| {
-        // Only one of the ends is a line: cut it by itself.
-        let n = doc.rich(keep.key).len();
-        let gone = if from_start { 0..keep.at } else { keep.at..n };
-        let part = super::edit(doc, FieldKey::body(block), gone, "", &super::Attr::default()).text;
-        let range = &doc.blocks[block].range;
-        part[range.start..range.end + part.len() - doc.src.len()].to_owned()
+    // Only one of the ends is a line: cut it by itself.
+    let line_of = |cut: Spot, from_start: bool| {
+        let Some(parts) = doc.line(cut.key.block) else { return String::new() };
+        let (rich, src) = (doc.rich(cut.key), doc.field_source(cut.key));
+        let (want, kept) = if from_start {
+            (rich.content.slice(cut.at..rich.len()), left_after(&rich, cut.at))
+        } else {
+            (rich.content.slice(0..cut.at), left_before(&rich, cut.at))
+        };
+        let cands = rich.gap(cut.at).into_iter().map(|p| if from_start { &src[p..] } else { &src[..p] }.to_owned()).collect();
+        let prefix = &doc.src[doc.blocks[cut.key.block].range.start..parts.content.start];
+        left_line(doc, parts, cut.key, prefix, want, if from_start { 0 } else { cut.at }, kept, cands)
     };
     let new = match (upper, lower) {
         (Rest::Line, Rest::Line) => joined_line(doc, start, end),
-        (Rest::Line, Rest::Code(code)) => format!("{}{nl}{code}", line_of(first, start, false)),
-        (Rest::Line, Rest::Nothing) => line_of(first, start, false),
-        (Rest::Code(code), Rest::Line) => format!("{code}{nl}{}", line_of(last, end, true)),
+        (Rest::Line, Rest::Code(code)) => format!("{}{nl}{code}", line_of(start, false)),
+        (Rest::Line, Rest::Nothing) => line_of(start, false),
+        (Rest::Code(code), Rest::Line) => format!("{code}{nl}{}", line_of(end, true)),
         (Rest::Code(a), Rest::Code(b)) => format!("{a}{nl}{b}"),
         (Rest::Code(code), Rest::Nothing) | (Rest::Nothing, Rest::Code(code)) => code,
-        (Rest::Nothing, Rest::Line) => line_of(last, end, true),
+        (Rest::Nothing, Rest::Line) => line_of(end, true),
         // An empty line to go on in.
         (Rest::Nothing, Rest::Nothing) => String::new(),
     };
@@ -293,19 +335,19 @@ pub(crate) fn copy_span(doc: &Doc, span: &Span) -> String {
             return doc.src[first.range.clone()].to_owned();
         }
         let cell = |row, col| {
-            let c = doc.rich(FieldKey { block: start.key.block, row, col }).content;
-            super::copy_text(&c, 0..c.len()).replace('\t', " ")
+            let key = FieldKey { block: start.key.block, row, col };
+            super::copy_cell(doc, key).replace('\t', " ")
         };
         let row = |row| cols.clone().map(|col| cell(row, col)).collect::<Vec<_>>().join("\t");
         return rows.map(row).collect::<Vec<_>>().join(doc.newline);
     }
-    let part = |c: &Content, r: Range<usize>| markdown(&c.slice(r).normalized());
     let mut out = String::new();
     match &first.kind {
         Kind::Text(_) if start.at > 0 => {
-            let c = doc.rich(start.key).content;
+            let rich = doc.rich(start.key);
+            let part = rich.content.slice(start.at..rich.len()).normalized();
             // A line of its own now, so "- " in it must not become an item's.
-            out.push_str(&line_text("", "", LineStyle::default(), &c.slice(start.at..c.len()).normalized(), usize::MAX, &[]));
+            out.push_str(&super::render_line(LineStyle::default(), 0, Some(""), &part, rich.empties_in(start.at + 1..usize::MAX, 1), Vec::new()));
         }
         Kind::Code(_) | Kind::Raw if start.at > 0 => out.push_str(&code_part(doc, start.key, start.at..usize::MAX)),
         _ => out.push_str(&doc.src[first.range.clone()]),
@@ -316,7 +358,9 @@ pub(crate) fn copy_span(doc: &Doc, span: &Span) -> String {
         Kind::Text(_) if end.at == 0 => {}
         Kind::Text(parts) if end.at < doc.rich(end.key).len() => {
             out.push_str(&doc.src[last.range.start..parts.content.start]);
-            out.push_str(&part(&doc.rich(end.key).content, 0..end.at));
+            let rich = doc.rich(end.key);
+            let more = rich.empties_in(0..end.at, 0);
+            out.push_str(&markdown_with(&rich.content.slice(0..end.at).normalized(), &more));
         }
         Kind::Code(_) | Kind::Raw if end.at < doc.rich(end.key).len() => {
             // Up to the start of a line: only the lines before it.
@@ -496,6 +540,18 @@ mod tests {
         assert_eq!(deleted(text, cell(0, 0, 0), end), "| | |  |  |\n| --- | --- | --- |\n|  |  |  |\n|  |  |  |");
         let doc = Doc::parse(text);
         assert_eq!(delete_span(&doc, &Span::whole(&doc)).text, "");
+        // With their pictures without a description, which other lines keep
+        // at the ends of what is deleted.
+        let text = "a![](a.png) b\n![](b.png)\nc![](c.png) d";
+        assert_eq!(deleted(text, spot(0, 1), spot(2, 1)), "a|![](a.png)![](c.png) d");
+        let text = "a![](a.png) b\nc![](c.png)\n---\nd";
+        assert_eq!(deleted(text, spot(0, 1), spot(1, 1)), "a|![](a.png)\n---\nd");
+        assert_eq!(deleted(text, spot(1, 0), spot(3, 0)), "a![](a.png) b\n|d");
+        assert_eq!(deleted("ab![](a.png)\n---\nd", spot(0, 1), spot(1, 1)), "a|\nd");
+        assert_eq!(deleted("[a](https://x.test) **b** ``a`c``\n---\nd", spot(0, 6), spot(1, 1)), "[a](https://x.test) **b** a\\`|\nd");
+        assert_eq!(deleted("ab\n- **c** *d*", spot(0, 0), spot(1, 1)), "- |*d*");
+        let text = "| ![](a.png) | ![](b.png) c | d |\n| --- | --- | --- |";
+        assert_eq!(copied(text, cell(0, 0, 0), cell(0, 0, 1)), "![](a.png)\t![](b.png) c");
     }
 
     #[test]

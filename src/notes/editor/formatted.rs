@@ -2446,12 +2446,7 @@ impl Formatted {
     /// What a copy puts on the clipboard, and whether it is Markdown.
     fn copied(&self) -> Option<(String, bool)> {
         match self.sel.focus {
-            Focus::Field(key) if !self.sel.range.is_empty() => {
-                let part = self.content.slice(self.sel.range.clone());
-                let styled = self.doc.field_kind(key) != Some(FieldKind::Literal) && part.styled();
-                Some((if styled { rich::copy_text(&self.content, self.sel.range.clone()) } else { part.text }, styled))
-            }
-            Focus::Field(_) => None,
+            Focus::Field(key) => Some(self.sel.range.clone()).filter(|r| !r.is_empty()).map(|r| rich::copy_text(&self.doc, key, r)),
             Focus::Block(b) => self.doc.blocks.get(b).map(|blk| (self.doc.src[blk.range.clone()].to_owned(), true)),
             Focus::Span(s) => Some((rich::copy_span(&self.doc, &s), true)),
         }
