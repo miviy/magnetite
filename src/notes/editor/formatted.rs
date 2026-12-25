@@ -82,6 +82,8 @@ const CELL_PAD: Vec2 = vec2(8.0, 5.0);
 const STALE_BYTES: usize = 64 * 1024;
 /// Room under a table for its add-row / add-column buttons.
 const TABLE_STRIP: f32 = 22.0;
+/// A picture moved up or down less than this stays at its line.
+const STILL: f32 = 12.0;
 /// The space above the first line.
 const PAGE_TOP: f32 = 14.0;
 
@@ -966,7 +968,10 @@ impl Formatted {
         for i in 0..self.doc.blocks.len() {
             let (at_sides, others) = self.side_pictures(ui, i, y, &embeds, pics, &mut floats);
             y = match &self.doc.blocks[i].kind {
-                Kind::Text(_) => floats.line(y),
+                Kind::Text(t) => {
+                    let level = self.doc.levels.get(i).copied().unwrap_or(0);
+                    floats.line(y, t.style.list.map_or(0.0, |_| floats.item_indent(level.into(), style.lists.step)))
+                }
                 // It takes no room itself.
                 Kind::Image if !others && !at_sides.is_empty() => y,
                 _ => floats.below(y),
@@ -3813,8 +3818,8 @@ impl Formatted {
                 }
             }
         }
-        if let Some(InHand { at, by: Grip::Whole { dropped } }) = pics.cache.held {
-            actions.extend(self.drag_picture(ui, &geo, origin, width, at, dropped, pics));
+        if let Some(InHand { at, by: Grip::Whole { grab, dropped } }) = pics.cache.held {
+            actions.extend(self.drag_picture(ui, &geo, origin, width, (at, grab), dropped, pics));
         }
         // What the pictures' clicks and menus asked for.
         for request in pics.out.drain(..) {
@@ -3877,7 +3882,7 @@ impl Formatted {
     /// starts) goes if it is let go, and move it there once it is. The page
     /// scrolls when it is held at its edge.
     #[allow(clippy::too_many_arguments)]
-    fn drag_picture(&self, ui: &egui::Ui, geo: &[Geo], origin: Pos2, width: f32, at: usize, dropped: bool, pics: &mut Pictures) -> Option<Do> {
+    fn drag_picture(&self, ui: &egui::Ui, geo: &[Geo], origin: Pos2, width: f32, (at, grab): (usize, Vec2), dropped: bool, pics: &mut Pictures) -> Option<Do> {
         let i = self.embeds.iter().position(|e| e.markup.start == at)?;
         let e = &self.embeds[i];
         let p = ui.input(|i| i.pointer.interact_pos())?;
@@ -3889,14 +3894,25 @@ impl Formatted {
         if !view.expand(selection::EDGE).contains(p) {
             return None;
         }
-        // The gap between two blocks nearest to the pointer.
-        let y = p.y.clamp(view.top(), view.bottom()) - origin.y;
+        // The gap between two blocks nearest to the pointer. One at a side
+        // stands beside other lines, so until the pointer is below it, it is
+        // its own top that counts: it can go straight across the page.
+        let mut y = p.y.clamp(view.top(), view.bottom()) - origin.y;
+        let own = geo.iter().find_map(|g| g.tiles.iter().find(|t| t.embed == i && t.side.is_some()).map(|t| t.rect.translate(vec2(0.0, g.top))));
+        if let Some(own) = own.filter(|own| y < own.bottom()) {
+            y = (y - grab.y).max(0.0);
+            // A hand is never quite still.
+            if (y - own.top()).abs() < STILL {
+                y = own.top();
+            }
+        }
         let b = geo.partition_point(|g| g.top + g.height <= y).min(geo.len().checked_sub(1)?);
         let below = y > geo[b].top + geo[b].height / 2.0;
         let next = b + usize::from(below);
         let to = self.doc.blocks.get(next).map_or(self.doc.src.len(), |b| b.range.start);
         // One at a side goes to the side it is held at.
-        let side = pics.look.side(e).map(|_| if p.x < origin.x + width / 2.0 { Side::Left } else { Side::Right });
+        let middle = p.x - grab.x + own.map_or(0.0, |r| r.width() / 2.0);
+        let side = pics.look.side(e).map(|_| if middle < origin.x + width / 2.0 { Side::Left } else { Side::Right });
         if dropped {
             // One that text can't go beside now keeps its side.
             return Some(Do::Move(i, to, side.or(e.shown.side)));
@@ -7121,6 +7137,11 @@ mod tests {
         // The caret's own layout goes around it too.
         let (_, galley, _) = h.f().galley.clone().expect("live");
         assert!(galley.rows[0].pos.x > 120.0);
+        // Nor an item so far in that no room is left for its text.
+        h.note.text = "![cell|left|400](cell.png)\n- a\n  - b\n    - c\n      - d\n".into();
+        h.frame(Vec::new());
+        h.frame(Vec::new());
+        assert!(h.f().geo.iter().flat_map(|g| &g.fields).all(|f| f.beside.is_none() || f.wrap - f.beside.first_left() > 80.0));
         // Code never goes beside a picture; with the setting off, nothing does.
         h.note.text = "![cell|right](cell.png)\nShort\n- item\n```\ncode\n```".into();
         h.frame(Vec::new());
@@ -7193,8 +7214,27 @@ mod tests {
         h.frame(Vec::new());
         // Across the page, beside the line it is at.
         let at = pictures(&h.shapes)[0].center();
-        let to = egui::pos2(h.f().origin.x + 500.0, h.f().origin.y + h.f().geo[1].top + 1.0);
+        let to = at + vec2(450.0, 3.0);
         drag(&mut h, at, to, false);
+        assert_eq!(h.note.text, note.replace("left", "right"));
+        // Held by its lower part, straight across again, or a slip of the
+        // hand: it stays at its line.
+        for (from, by, side) in [(vec2(50.0, 60.0), vec2(-450.0, 4.0), "left"), (vec2(50.0, 60.0), vec2(8.0, 5.0), "left")] {
+            let at = pictures(&h.shapes)[0].min + from;
+            drag(&mut h, at, at + by, false);
+            assert_eq!(h.note.text, note.replace("left", side));
+        }
+        let at = pictures(&h.shapes)[0].center();
+        drag(&mut h, at, at + vec2(450.0, 0.0), false);
+        assert_eq!(h.note.text, note.replace("left", "right"));
+        // Esc puts it back, also when something else took the key: egui
+        // ends the drag, and the button is still down.
+        let at = pictures(&h.shapes)[0].center();
+        drag(&mut h, at, at + vec2(-450.0, 90.0), true);
+        h.ctx.stop_dragging();
+        h.frame(Vec::new());
+        h.frame(vec![Event::PointerButton { pos: at, button: PointerButton::Primary, pressed: false, modifiers: Modifiers::NONE }]);
+        h.frame(Vec::new());
         assert_eq!(h.note.text, note.replace("left", "right"));
         // A click still only selects it.
         let at = pictures(&h.shapes)[0].center();

@@ -283,8 +283,9 @@ pub enum Grip {
     /// Its corner or edge: the width it has now, in points at 100% zoom, and
     /// had before.
     Size { width: f32, was: f32 },
-    /// The picture itself. `dropped`: it was let go of in this frame.
-    Whole { dropped: bool },
+    /// The picture itself, `grab` from its top left corner. `dropped`: it was
+    /// let go of in this frame.
+    Whole { grab: Vec2, dropped: bool },
 }
 
 impl Held {
@@ -671,7 +672,8 @@ fn grips(ui: &Ui, rect: Rect, id: Id, picture: &egui::Response, embed: &Embed, t
     if pics.hands == Hands::None {
         return false;
     }
-    let side = pics.look.side(embed);
+    // Source editing shows every picture from the left.
+    let side = pics.look.side(embed).filter(|_| pics.hands == Hands::Move);
     let corner = corner(rect, side);
     let edge = Rect::from_x_y_ranges(corner.x - 5.0..=corner.x + 5.0, rect.top()..=corner.y);
     // They take clicks too, or the text under them would.
@@ -681,7 +683,9 @@ fn grips(ui: &Ui, rect: Rect, id: Id, picture: &egui::Response, embed: &Embed, t
         pics.out.push(Request::Caret(embed.chars.end));
     }
     let at = embed.markup.start;
-    let cancelled = ui.input(|i| i.key_pressed(egui::Key::Escape));
+    // Esc ends a drag before anything here runs, and may be taken by then:
+    // only a button let go drops the picture.
+    let cancelled = ui.input(|i| !i.pointer.primary_released() || i.key_pressed(egui::Key::Escape));
     for (grip, whole) in [(&edge, false), (&tip, true)] {
         if grip.hovered() || grip.dragged() {
             ui.ctx().set_cursor_icon(match (whole, side) {
@@ -717,10 +721,11 @@ fn grips(ui: &Ui, rect: Rect, id: Id, picture: &egui::Response, embed: &Embed, t
         }
     }
     if picture.drag_started_by(egui::PointerButton::Primary) {
-        pics.cache.hold(Some(Held { at, by: Grip::Whole { dropped: false } }));
-    } else if pics.cache.held == Some(Held { at, by: Grip::Whole { dropped: false } }) {
+        let from = ui.input(|i| i.pointer.press_origin()).unwrap_or(rect.center());
+        pics.cache.hold(Some(Held { at, by: Grip::Whole { grab: from - rect.min, dropped: false } }));
+    } else if let Some(Held { at: held, by: Grip::Whole { grab, dropped: false } }) = pics.cache.held.filter(|h| h.at == at) {
         if picture.drag_stopped() {
-            pics.cache.hold((!cancelled).then_some(Held { at, by: Grip::Whole { dropped: true } }));
+            pics.cache.hold((!cancelled).then_some(Held { at: held, by: Grip::Whole { grab, dropped: true } }));
         } else if picture.dragged() {
             ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
         }
@@ -731,7 +736,7 @@ fn grips(ui: &Ui, rect: Rect, id: Id, picture: &egui::Response, embed: &Embed, t
 
 /// The corner a picture is resized by and, while it is, its width.
 fn paint_grip(ui: &Ui, rect: Rect, embed: &Embed, pics: &Pictures<'_>) {
-    let corner = corner(rect, pics.look.side(embed));
+    let corner = corner(rect, pics.look.side(embed).filter(|_| pics.hands == Hands::Move));
     ui.painter().rect(Rect::from_center_size(corner, vec2(9.0, 9.0)), 2.0, pics.accent, Stroke::new(1.5, Color32::WHITE), StrokeKind::Outside);
     if pics.cache.held.is_none() {
         return;
