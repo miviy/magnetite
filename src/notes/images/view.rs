@@ -95,8 +95,7 @@ impl Embed {
     fn new(text: &str, refs: (Range<usize>, Range<usize>, Range<usize>), line: usize, chars: Range<usize>, root: &Path, note: &str) -> Self {
         let (markup, alt, dest) = refs;
         let file = links::parse_destination(&text[dest.clone()]).and_then(|d| attach::resolve_file(root, note, &d.target));
-        let start = text[..markup.start].rfind('\n').map_or(0, |i| i + 1);
-        let cell = text[start..].trim_start().starts_with('|');
+        let cell = links::in_cell(text, markup.start);
         let shown = links::read_alt(&text[alt.clone()], cell).1;
         Self { markup, alt, dest, line, chars, file, shown, cell }
     }
