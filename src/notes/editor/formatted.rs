@@ -229,6 +229,8 @@ pub(crate) struct Formatted {
     doc: Doc,
     /// Bumped every time `doc` is parsed again.
     version: u64,
+    /// `doc` is to be parsed again though the text is the same.
+    stale: bool,
     sel: Sel,
     /// The focused field's visible text and styles, as last written.
     content: Content,
@@ -1345,13 +1347,20 @@ impl Formatted {
     /// and replace in another mode, a restored version). The history no
     /// longer applies to such a text.
     fn sync(&mut self, text: &str) {
-        if self.version == 0 || self.doc.src != text {
+        if self.version == 0 || self.doc.src != text || std::mem::take(&mut self.stale) {
+            self.stale = false;
             self.reparse(text);
             self.history.clear();
             self.link = None;
             let sel = self.sel.clone();
             self.set_sel(sel);
         }
+    }
+
+    /// How Markdown is read changed: read the note again on the next frame.
+    pub(super) fn read_again(&mut self) {
+        self.stale = true;
+        self.layouts = Layouts::default();
     }
 
     fn reparse(&mut self, text: &str) {
@@ -2654,6 +2663,7 @@ impl Formatted {
             Action::Heading(level) if line => self.line_op(cx, commands::Lines::Heading(level.min(6))),
             Action::Case(case) => self.change_case(cx, case),
             Action::Make(list) if line => self.line_op(cx, commands::Lines::Make(list)),
+            Action::Tool(tool) if !crate::notes::format::Format::Markdown.allows(tool) => {}
             Action::Tool(tool) => match tool {
                 Tool::Bold => self.toggle_mark(cx, rich::BOLD),
                 Tool::Italic => self.toggle_mark(cx, rich::ITALIC),
@@ -5598,6 +5608,69 @@ mod tests {
     }
 
     const CLEAR: Action = Action::Tool(Tool::ClearFormatting);
+    /// Settings > Notes > Text highlighting, as `AppState::sync_markdown`
+    /// follows it.
+    fn highlighting(h: &mut H, on: bool) {
+        if crate::notes::markdown::set_highlighting(on) {
+            h.ed.read_again();
+        }
+        h.frame(Vec::new());
+    }
+
+    #[test]
+    fn a_highlight_stays_when_the_spaces_around_it_go() {
+        for (note, caret, want) in [("x ==a b== y", 10, "x ==a b==y"), ("x ==a b==y", 2, "x==a b==y")] {
+            let mut h = H::new(note);
+            jump_to(&mut h.ed, caret);
+            h.frame(Vec::new());
+            h.key(Modifiers::NONE, Key::Backspace);
+            h.frame(Vec::new());
+            assert_eq!(h.note.text, want);
+        }
+    }
+
+    #[test]
+    fn without_highlighting_equals_signs_stay_as_written() {
+        let note = "if a==b and c==d, ==**mark** me==\n==start== \\==x\\==\n\n| ==a== | b |\n| --- | --- |\n| ==c== | d |\n`x==y`\n";
+        let mut h = H::new(note);
+        let shown = |h: &H, block: usize| h.ed.rich.doc.rich(FieldKey::body(block)).content;
+        assert_eq!(shown(&h, 1).text, "start ==x==");
+        assert!(shown(&h, 1).attr[0].has(rich::MARK));
+        highlighting(&mut h, false);
+        assert_eq!(shown(&h, 0).text, "if a==b and c==d, ==mark me==");
+        assert!(shown(&h, 0).attr.iter().all(|a| !a.has(rich::MARK)));
+        assert_eq!(shown(&h, 1).text, "==start== ==x==");
+        assert_eq!(h.note.text, note, "nothing in the file changes");
+
+        // Typing in those lines, and styling them, keeps their signs plain.
+        jump_to(&mut h.ed, "if a==b".chars().count());
+        h.frame(Vec::new());
+        typed_slowly(&mut h, "2 ==new== ");
+        assert!(h.note.text.starts_with("if a==b2 ==new==  and c==d, ==**mark** me==\n"), "{}", h.note.text);
+        jump_to(&mut h.ed, h.note.text.find("start").unwrap() + 1);
+        h.frame(Vec::new());
+        run(&mut h, Action::Tool(Tool::Highlight));
+        assert!(h.note.text.contains("\n==start== \\==x"), "the tool is off: {}", h.note.text);
+        let before = h.note.text.clone();
+        for markdown in [false, true, false] {
+            h.settings.editor_markdown = markdown;
+            h.frame(Vec::new());
+            h.frame_with(vec![press(Key::H, Modifiers::COMMAND | Modifiers::SHIFT)], Modifiers::COMMAND | Modifiers::SHIFT);
+            h.frame(Vec::new());
+            assert_eq!(h.note.text, before, "its keys are not Backspace");
+        }
+        jump_to(&mut h.ed, h.note.text.find("start").unwrap() + 1);
+        h.frame(Vec::new());
+        run(&mut h, Action::Tool(Tool::Bold));
+        assert!(h.note.text.contains("**"), "{}", h.note.text);
+        assert!(!h.note.text.contains("\\=\\=s") && !h.note.text.contains("t\\="), "{}", h.note.text);
+        run(&mut h, Action::Tool(Tool::Bold));
+
+        highlighting(&mut h, true);
+        let line = shown(&h, 1);
+        assert!(line.text.starts_with("start") && line.attr[..5].iter().all(|a| a.has(rich::MARK)), "{}", h.note.text);
+    }
+
     const PAINTER: Action = Action::Tool(Tool::Painter);
 
     #[test]

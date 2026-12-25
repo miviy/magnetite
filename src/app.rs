@@ -1911,6 +1911,7 @@ impl eframe::App for MagnetiteApp {
             self.applied_theme = self.applied_theme.map(|(t, a, _, m, c)| (t, a, (z * 100.0).round() as u32, m, c));
         }
         self.sync_style(&ctx);
+        self.st.sync_markdown();
         let icon = crate::app_icon::find(&self.st.settings.app_icon).id;
         if crate::app_icon::shown() != icon {
             crate::app_icon::apply(&ctx, icon);

@@ -98,6 +98,9 @@ pub(super) fn page(ui: &mut Ui, s: &mut Settings, d: &Settings) {
         row(ui, "Paste", Some(&help), &mut s.editor_paste_plain, d.editor_paste_plain, |ui, v| {
             menu(ui, v, &[(false, "Keep formatting", ""), (true, "Plain text only", "")])
         });
+        let help = "Text written ==like this== is highlighted, and the toolbar has a Highlight tool. \
+                    Off, notes show the signs as written. Your files stay the same either way.";
+        switch_row(ui, "Text highlighting", Some(help), &mut s.text_highlighting, d.text_highlighting);
         let help = "Clear formatting takes away bold, italic and other text styles. This also turns headings into normal text.";
         switch_row(ui, "Clear headings", Some(help), &mut s.clear_headings, d.clear_headings);
         let help = "Clear formatting also takes lines out of lists and quotes.";
@@ -381,6 +384,9 @@ fn toolbar_tools(ui: &mut Ui, s: &mut Settings, d: &Settings) {
         ui.add_space(4.0);
         if kind == Kind::Text && s.markdown_in_text {
             super::controls::muted(ui, "Plain text files use the Markdown tools while Markdown in plain text is on.");
+        }
+        if kind == Kind::Markdown && !s.text_highlighting {
+            super::controls::muted(ui, "Highlight is left out while Text highlighting is off.");
         }
         let chosen = customize::toolbar(s, kind);
         let mut rows: Vec<(Tool, bool)> = chosen.iter().map(|t| (*t, true)).collect();

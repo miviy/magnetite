@@ -1368,6 +1368,8 @@ pub struct Settings {
     /// Bold and the like, with nothing selected, change the word the caret
     /// is in instead of what is typed next.
     pub editor_format_word: bool,
+    /// `==text==` is highlighted text; off, it shows as it is written.
+    pub text_highlighting: bool,
     /// Pastes leave out the formatting of what was copied (Shift swaps it).
     pub editor_paste_plain: bool,
     /// Clear formatting also turns headings into text,
@@ -1834,6 +1836,7 @@ impl Default for Settings {
             editor_align_columns: true,
             editor_format_as_you_type: true,
             editor_format_word: true,
+            text_highlighting: true,
             editor_paste_plain: false,
             clear_headings: true,
             clear_lists: false,

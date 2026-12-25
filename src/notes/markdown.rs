@@ -613,7 +613,63 @@ pub(super) fn unescaped(line: &str) -> String {
     out
 }
 
+thread_local! {
+    /// Settings > Notes > Text highlighting.
+    static HIGHLIGHTING: std::cell::Cell<bool> = const { std::cell::Cell::new(true) };
+}
+
+/// Whether `==text==` is highlighted text. Off, its `=` are plain characters
+/// to everything that reads or writes Markdown.
+pub(crate) fn highlighting() -> bool {
+    HIGHLIGHTING.get()
+}
+
+/// Turn highlighting on or off; whether that changed it. What was read from
+/// Markdown before is out of date then (`EditorState::read_again`).
+pub(crate) fn set_highlighting(on: bool) -> bool {
+    HIGHLIGHTING.replace(on) != on
+}
+
+/// `read` as if highlighting were on.
+pub(crate) fn with_highlighting<T>(read: impl FnOnce() -> T) -> T {
+    let was = HIGHLIGHTING.replace(true);
+    let out = read();
+    HIGHLIGHTING.set(was);
+    out
+}
+
+/// Whether signs at `start..end` of `s` stand right between two things.
+fn between_things(s: &str, start: usize, end: usize) -> bool {
+    let word = |c: char| c.is_ascii_alphanumeric() || c == '_';
+    s[..start].ends_with(|c| word(c) || matches!(c, ')' | ']')) && s[end..].starts_with(|c| word(c) || matches!(c, '(' | '['))
+}
+
+/// Whether the `===` at `at` compares: it stands between two things, and
+/// the next `==` doesn't end a highlight begun here (`E===mc2==`).
+fn strictly_compares(s: &str, at: usize) -> bool {
+    let rest = &s[at + 3..];
+    between_things(s, at, at + 3)
+        && !rest.find("==").is_some_and(|i| {
+            let end = at + 3 + i + 2;
+            !rest[..i].ends_with(char::is_whitespace) && !s[end..].starts_with('=') && !between_things(s, end - 2, end)
+        })
+}
+
+/// Whether the `==` at `first` and at `second` compare things, as in
+/// `if a==b and c==d`, rather than highlight what is between them: both
+/// stand right between two things, and a word or sign joins the two
+/// comparisons (a comma could be in highlighted text). Anything less certain is a highlight, or an edit next to one
+/// could lose it.
+fn comparisons(s: &str, first: usize, second: usize) -> bool {
+    let between = &s[first + 2..second];
+    between_things(s, first, first + 2)
+        && between_things(s, second, second + 2)
+        && between.contains(char::is_whitespace)
+        && between.split_whitespace().any(|w| matches!(w, "and" | "or" | "&&" | "||" | "&" | "|"))
+}
+
 fn inline<'a>(s: &'a str, mut emit: impl FnMut(Span<'a>)) {
+    let highlighting = highlighting();
     const MARKERS: [&str; 8] = ["***", "___", "**", "__", "*", "_", "~~", "=="];
     let mut tokens = Vec::new();
     let mut openings = [None::<usize>; MARKERS.len()];
@@ -754,9 +810,18 @@ fn inline<'a>(s: &'a str, mut emit: impl FnMut(Span<'a>)) {
             plain = pos;
             continue;
         }
-        if !matches!(c, '*' | '_' | '~' | '=') {
+        if !matches!(c, '*' | '_' | '~' | '=') || c == '=' && !highlighting {
             pos += c.len_utf8();
             continue;
+        }
+        if c == '=' {
+            // More than three draw a line. Three compare, unless they are at
+            // the edge of a highlight that starts or ends with one.
+            let run = tail.bytes().take_while(|b| *b == b'=').count();
+            if run != 2 && (run != 3 || openings[7].is_none() && strictly_compares(s, pos)) {
+                pos += run;
+                continue;
+            }
         }
         let prev = s[..pos].chars().next_back();
         // When a run can close nested styles, close the innermost open style first.
@@ -781,7 +846,12 @@ fn inline<'a>(s: &'a str, mut emit: impl FnMut(Span<'a>)) {
             if !intraword {
                 finish_plain!();
                 let mut paired = false;
-                if openings[n].is_some() && prev.is_some_and(|x| !x.is_whitespace()) {
+                let compares = c == '='
+                    && openings[n].is_some_and(|at| {
+                        let open = tokens[at].text.as_ptr() as usize - s.as_ptr() as usize;
+                        comparisons(s, open, pos)
+                    });
+                if openings[n].is_some() && prev.is_some_and(|x| !x.is_whitespace()) && !compares {
                     let start = openings[n].take().expect("opening delimiter checked");
                     tokens[start].piece = Piece::Delimiter {
                         index: n,
@@ -1602,5 +1672,29 @@ mod tests {
     fn large_malformed_bracket_sequences_remain_plain_text() {
         let text = "[".repeat(32_000);
         assert_eq!(visible(&text), text);
+    }
+
+    #[test]
+    fn comparisons_and_lines_of_equals_signs_are_no_highlights() {
+        let reads = |s: &str, want: &str| {
+            assert_eq!(visible_inline(s), want, "{s}");
+            set_highlighting(false);
+            assert_eq!(visible_inline(s), s, "off, {s}");
+            set_highlighting(true);
+        };
+        for same in [
+            "=", "==", "===", "====", "=====", "==== Title ====", "x ==== y", "a == b, c == d", "a === b", "a===b && c===d", "a==b",
+            "if a==b and c==d or e==f", "f(x)==g(y) and h[0]==(1 + 2)", "== a ==", "==a", "a ===", "x == y, z==w",
+        ] {
+            reads(same, same);
+        }
+        for (src, want) in [
+            ("==a==", "a"), ("un==believ==able", "unbelievable"), ("a==b and ==c d== e", "a==b and c d e"),
+            ("if a==b and c==d, ==see this==", "if a==b and c==d, see this"), ("(==two words==)", "(two words)"),
+            ("==a b==c", "a bc"), ("fo==o, b==ar", "foo, bar"), ("x==a, b==y", "xa, by"), ("a==b c==", "ab c"), ("x==a b==y", "xa by"), ("===b==", "=b"), ("==x===", "x="), ("a ===b==", "a =b"), ("E===mc2==", "E=mc2"), ("(==one, two==)", "(one, two)"), ("[==a; b==]", "[a; b]"),
+            ("f(==salt and pepper==)", "f(salt and pepper)"),
+        ] {
+            reads(src, want);
+        }
     }
 }

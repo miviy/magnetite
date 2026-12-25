@@ -247,6 +247,7 @@ impl Format {
         self.kind().tools().contains(&tool)
             && match (self, tool) {
                 (_, Tool::Comment) => self.comment().is_some(),
+                (_, Tool::Highlight) => markdown::highlighting(),
                 (Format::Code(lang), Tool::Indent | Tool::Outdent) => lang.spec().indent.is_some(),
                 _ => true,
             }

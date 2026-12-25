@@ -223,6 +223,7 @@ pub(super) const INDEX: &[Entry] = &[
     e(T::Notes, "Lists", "Continue lists on Enter", "bullets numbers"),
     e(T::Notes, "Tables", "Column alignment", "align left center centre right text columns cells"),
     e(T::Notes, "Formatting", "Paste", "clipboard copy plain text without formatting styles"),
+    e(T::Notes, "Formatting", "Text highlighting", "highlight highlighter marker mark equals signs ==text== yellow color"),
     e(T::Notes, "Formatting", "Clear headings", "clear formatting remove style"),
     e(T::Notes, "Formatting", "Clear lists and quotes", "clear formatting remove bullets numbers"),
     e(T::Notes, "Formatting", "Clear links", "clear formatting remove unlink"),
@@ -465,6 +466,7 @@ pub(super) fn reset(tab: SettingsTab, s: &mut Settings, d: &Settings) {
             s.editor_continue_lists = d.editor_continue_lists;
             s.editor_format_as_you_type = d.editor_format_as_you_type;
             s.editor_format_word = d.editor_format_word;
+            s.text_highlighting = d.text_highlighting;
             s.editor_select_line_first = d.editor_select_line_first;
             s.editor_align_columns = d.editor_align_columns;
             s.editor_paste_plain = d.editor_paste_plain;

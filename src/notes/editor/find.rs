@@ -32,6 +32,11 @@ impl FindBar {
         self.key = None;
     }
 
+    /// How Markdown is read changed: look for the matches again.
+    pub(super) fn read_again(&mut self) {
+        self.key = None;
+    }
+
     fn refresh(&mut self, text: &str) -> bool {
         let key = (hash_str(text), self.visible_only);
         if self.key == Some(key) {
