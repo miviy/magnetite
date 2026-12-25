@@ -429,6 +429,7 @@ impl MagnetiteApp {
                 // The editor reports its focus after drawing, so this is last frame's.
                 editor: note && st.editor.focused,
                 editor_unavailable: st.editor.format().tool_set().complement(),
+                drawing_unavailable: !st.settings.drawing.on || st.open_note.is_none(),
                 typing,
                 vim: note && st.editor.focused && ctx.input(|i| crate::notes::editor::vim::has_next_ctrl(&st.editor, &i.events)),
             };
@@ -442,8 +443,7 @@ impl MagnetiteApp {
                         Action::DeleteEvent => st.selected_event.is_some(),
                         // Shown instead of the editor, so the window takes its key.
                         Action::VersionHistory => true,
-                        Action::InsertDrawing => st.settings.drawing.on && st.open_note.is_some(),
-                        Action::PrintNote | Action::PinNote | Action::StarNote => true,
+                        Action::InsertDrawing | Action::PrintNote | Action::PinNote | Action::StarNote => true,
                         Action::NoteZoomIn | Action::NoteZoomOut | Action::NoteZoomReset => true,
                         // Only Notes has places to go back to; elsewhere the
                         // keys keep their usual meaning.
@@ -5851,6 +5851,29 @@ mod entry_tests {
         assert_eq!(std::fs::read(&file).unwrap(), crate::notes::images::test_png(7));
         assert_eq!(drawing_in(&root, "Drawing 2.png").items.len(), 2);
         assert_eq!(std::fs::read_to_string(&note).unwrap(), text, "the note is saved before the copy goes");
+        drop(w);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_drawing_asked_for_is_for_the_note_that_was_open() {
+        let (root, mut w) = with_open_note("asked", "Cells\n");
+        w.app.st.notes.write("Bio/Other.md", "Other\n").unwrap();
+        w.app.st.notes.scan();
+        w.app.st.notes_ui.request_graph = true;
+        until(&mut w, |w| w.app.st.notes_ui.graph_shown());
+        // Another note opens before the canvas could.
+        w.app.st.notes_ui.request_drawing = true;
+        assert!(w.app.st.open_note("Bio/Other.md"));
+        for _ in 0..5 {
+            w.frame(vec![]);
+        }
+        assert!(w.app.st.notes_ui.drawing.is_none() && !w.app.st.notes_ui.request_drawing);
+        // From the graph it opens at once, over the note.
+        w.app.st.notes_ui.request_graph = true;
+        until(&mut w, |w| w.app.st.notes_ui.graph_shown());
+        open_canvas(&mut w);
+        assert!(!w.app.st.notes_ui.graph_shown());
         drop(w);
         std::fs::remove_dir_all(root).unwrap();
     }

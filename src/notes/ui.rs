@@ -826,6 +826,10 @@ fn tick(ui: &egui::Ui, st: &mut AppState) {
     images_tick(ctx, st);
 
     sync_open_note(st);
+    // The canvas opens over the note, not over the graph.
+    if st.notes_ui.request_drawing {
+        st.notes_ui.graph.shown = false;
+    }
     // Re-reads only the notes that changed since the last scan.
     if st.notes_ui.links.stale(&st.notes) {
         linking::refresh_index(st);
@@ -1093,6 +1097,7 @@ fn sync_open_note(st: &mut AppState) {
     let Some(note) = st.open_note.as_ref() else {
         nui.revealed_for = None;
         nui.title_for = None;
+        nui.request_drawing = false;
         return;
     };
     if nui.revealed_for.as_deref() != Some(note.rel.as_str()) {
@@ -1109,6 +1114,8 @@ fn sync_open_note(st: &mut AppState) {
         nui.title_buf.clear();
         nui.title_buf.push_str(note.title());
         nui.title_for = Some(note.rel.clone());
+        // It was for the note open before.
+        nui.request_drawing = false;
     }
 }
 

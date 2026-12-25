@@ -930,6 +930,8 @@ pub struct Active {
     /// Tools the open document's format doesn't have: their keys keep the
     /// meaning they have outside the editor.
     pub editor_unavailable: ToolSet,
+    /// Drawing is off, or the open document can't hold one: likewise.
+    pub drawing_unavailable: bool,
     /// A text field or other control has keyboard focus.
     pub typing: bool,
     /// Vim mode has its Ctrl keys before any shortcut.
@@ -945,7 +947,7 @@ impl Active {
                 Scope::TaskList => self.task_list || (self.task_actions
                     && matches!(action, Action::CompleteTask | Action::DeleteTask | Action::UndoDelete)),
                 Scope::Calendar => self.calendar,
-                Scope::Note => self.note,
+                Scope::Note => self.note && !(self.drawing_unavailable && action == Action::InsertDrawing),
                 Scope::Editor => {
                     self.editor
                         && match action {
@@ -1406,6 +1408,17 @@ mod tests {
         // Giving them up follows the window's again.
         set_keys(&mut saved, note, &[]);
         assert!(!saved.contains_key(note.id()));
+    }
+
+    #[test]
+    fn keys_given_to_drawing_keep_their_other_meaning_where_nothing_can_be_drawn() {
+        let mut saved = BTreeMap::new();
+        let keys = Action::FocusMode.defaults();
+        set_keys(&mut saved, Action::InsertDrawing, keys);
+        let keymap = Keymap::new(&saved);
+        let open = Active { window: true, note: true, ..Default::default() };
+        assert_eq!(keymap.resolve(keys[0], open), Some(Action::InsertDrawing));
+        assert_eq!(keymap.resolve(keys[0], Active { drawing_unavailable: true, ..open }), Some(Action::FocusMode));
     }
 
     #[test]
