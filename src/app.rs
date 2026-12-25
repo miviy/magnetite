@@ -5754,6 +5754,107 @@ mod entry_tests {
         std::fs::remove_dir_all(root).unwrap();
     }
 
+    fn drawing_in(root: &std::path::Path, name: &str) -> crate::notes::drawing::Drawing {
+        let file = root.join("Notes database/Bio/Cells.assets").join(name);
+        crate::notes::drawing::file::read(&std::fs::read(file).unwrap()).unwrap().unwrap().drawing
+    }
+
+    #[test]
+    fn text_still_being_written_is_not_lost() {
+        let (root, mut w) = with_open_note("typing", "Cells\n");
+        open_canvas(&mut w);
+        w.key(Key::T, Modifiers::NONE);
+        w.press(egui::pos2(500.0, 350.0), true);
+        w.press(egui::pos2(500.0, 350.0), false);
+        w.frame(vec![]);
+        w.frame(vec![Event::Text("Wall".into())]);
+        assert_eq!(drawing_items(&w), 0, "still in its box");
+        let draft = |w: &Window| std::fs::read_to_string(w.app.st.storage.drawing_path()).unwrap_or_default();
+        assert!(w.app.st.save_all() && draft(&w).contains("Wall"));
+        // So Cancel asks first.
+        assert!(w.app.st.notes_ui.drawing.as_ref().unwrap().changed());
+        drop(w);
+        let mut w = Window::open(&root);
+        until(&mut w, |w| w.app.st.notes_ui.drawing.is_some());
+        assert_eq!(drawing_items(&w), 1);
+        // Turned off, it waits; turned on, it is back.
+        assert!(w.app.st.save_all());
+        w.app.st.settings.drawing.on = false;
+        w.app.st.settings_dirty = true;
+        assert!(w.app.st.save_all());
+        drop(w);
+        let mut w = Window::open(&root);
+        for _ in 0..5 {
+            w.frame(vec![]);
+        }
+        assert!(w.app.st.notes_ui.drawing.is_none() && draft(&w).contains("Wall"));
+        w.app.st.settings.drawing.on = true;
+        until(&mut w, |w| w.app.st.notes_ui.drawing.is_some());
+        drop(w);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_drawing_stays_with_its_note_when_another_document_is_dropped() {
+        let (root, mut w) = with_open_note("drop", "Cells\n");
+        let other = root.join("Notes database/Bio/Plants.md");
+        std::fs::write(&other, "Plants\n").unwrap();
+        open_canvas(&mut w);
+        w.drag(egui::pos2(500.0, 350.0), egui::pos2(640.0, 460.0));
+        w.drop_files(&[&other]);
+        w.app.st.notes_ui.request_note = Some("Bio/Plants.md".into());
+        w.frame(vec![]);
+        w.frame(vec![]);
+        assert_eq!(w.note_text(), "Cells\n");
+        w.key(Key::Enter, Modifiers::COMMAND);
+        until(&mut w, |w| w.app.st.notes_ui.drawing.is_none());
+        until(&mut w, |w| w.note_text() == "Plants\n");
+        assert_eq!(std::fs::read_to_string(&other).unwrap(), "Plants\n");
+        assert!(std::fs::read_to_string(other.with_file_name("Cells.md")).unwrap().contains("Drawing.png"));
+        drop(w);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_drawing_whose_link_went_is_added_again_and_never_takes_anothers_place() {
+        let (root, mut w) = with_open_note("gone", "Cells\n");
+        open_canvas(&mut w);
+        w.drag(egui::pos2(500.0, 350.0), egui::pos2(640.0, 460.0));
+        w.key(Key::Enter, Modifiers::COMMAND);
+        until(&mut w, |w| w.app.st.notes_ui.drawing.is_none());
+        let link = w.note_text().lines().find(|l| l.contains("Drawing.png")).unwrap().to_owned();
+        let note = root.join("Notes database/Bio/Cells.md");
+        let file = root.join("Notes database/Bio/Cells.assets/Drawing.png");
+        // The same picture is twice in the note. The second is opened.
+        w.app.st.open_note.as_mut().unwrap().text = format!("one\n\n{link}\n\ntwo\n\n{link}\n");
+        w.frame(vec![]);
+        w.frame(vec![]);
+        assert!(w.app.st.flush_note());
+        let text = w.note_text().to_owned();
+        let at = text.rfind("](").unwrap() + 2;
+        let mark = w.app.st.editor.mark_picture(&text, at..at + "Cells.assets/Drawing.png".len());
+        let relink = crate::notes::images::view::Relink { dest: "Cells.assets/Drawing.png".into(), near: text.rfind("![").unwrap(), mark: Some(mark) };
+        crate::notes::drawing::session::edit(&w.ctx.clone(), &mut w.app.st, relink, file.clone());
+        until(&mut w, |w| w.app.st.notes_ui.drawing.as_ref().is_some_and(|d| d.canvas.is_some()));
+        w.drag(egui::pos2(300.0, 420.0), egui::pos2(900.0, 420.0));
+        // Another program takes that link out, and changes the picture.
+        std::fs::write(&note, format!("one\n\n{link}\n\ntwo\n")).unwrap();
+        std::fs::write(&file, crate::notes::images::test_png(7)).unwrap();
+        crate::notes::ui::look_again(&mut w.app.st);
+        assert_eq!(w.note_text().matches("![").count(), 1);
+        w.frame(vec![]);
+        w.key(Key::Enter, Modifiers::COMMAND);
+        until(&mut w, |w| w.app.st.notes_ui.drawing.is_none());
+        let text = w.note_text().to_owned();
+        assert!(text.contains(&link), "the first picture stays: {text}");
+        assert_eq!(text.matches("![").count(), 2, "{text}");
+        assert_eq!(std::fs::read(&file).unwrap(), crate::notes::images::test_png(7));
+        assert_eq!(drawing_in(&root, "Drawing 2.png").items.len(), 2);
+        assert_eq!(std::fs::read_to_string(&note).unwrap(), text, "the note is saved before the copy goes");
+        drop(w);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
     #[test]
     fn an_empty_canvas_closes_at_once_and_the_setting_turns_drawing_off() {
         let (root, mut w) = with_open_note("off", "Cells\n");

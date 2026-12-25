@@ -15,7 +15,7 @@ use eframe::egui::{
 use super::board::{text_item, Board, Handle, Pointer, Style, Tool};
 use super::raster::{pattern_color, pattern_marks, scale_for, Layer, Letters};
 use super::session::{sharpness, Session, Target};
-use super::{Dash, Form, Item, Paper, Pattern, Rgba, Shape, MAX_SIDE, MIN_SIDE, TEXT_SIZE, WIDTH};
+use super::{Drawing, Dash, Form, Item, Paper, Pattern, Rgba, Shape, MAX_SIDE, MIN_SIDE, TEXT_SIZE, WIDTH};
 use crate::icons::{self, Icon};
 use crate::model::{DrawingSettings, DrawingTool, DRAWING_CANVASES, DRAWING_COLORS, DRAWING_PAPERS, DRAWING_SMOOTHING};
 use crate::state::AppState;
@@ -120,6 +120,44 @@ impl Canvas {
             force: None,
             copied: None,
         }
+    }
+
+    /// The text being written, if it says something its item doesn't.
+    fn written(&self) -> Option<&Typing> {
+        let t = self.typing.as_ref()?;
+        let same = match t.index.and_then(|i| self.board.drawing().items.get(i)) {
+            Some(was) => was.color == t.color && matches!(&was.shape, Shape::Text { size, text, .. } if *size == t.size && *text == t.text),
+            None => t.text.trim().is_empty(),
+        };
+        (!same).then_some(t)
+    }
+
+    /// Two numbers that change with the drawing: its own, and one for text
+    /// still being written.
+    pub fn revision(&self) -> (u64, u64) {
+        use std::hash::{DefaultHasher, Hash, Hasher};
+        let text = self.written().map_or(0, |t| {
+            let mut h = DefaultHasher::new();
+            (t.index, &t.text, t.size.to_bits(), t.color.0).hash(&mut h);
+            h.finish()
+        });
+        (self.board.changes(), text)
+    }
+
+    /// The drawing as it is now, with the text still being written.
+    pub fn snapshot(&self) -> Drawing {
+        let mut drawing = self.board.drawing().clone();
+        if let Some(t) = self.written() {
+            let item = text_item(t.at, t.size, t.text.clone(), t.color, Vec2::ZERO);
+            if drawing.takes(t.index, [&item]) {
+                match t.index {
+                    Some(i) if t.text.trim().is_empty() => drop(drawing.items.remove(i)),
+                    Some(i) => drawing.items[i] = item.into(),
+                    None => drawing.items.push(item.into()),
+                }
+            }
+        }
+        drawing
     }
 
     /// End what is being drawn or written, with its pixels up to date.
@@ -583,7 +621,10 @@ impl Canvas {
                 dash: item.dash,
                 fill: item.fill,
             },
-            None => tool_look(s, self.tool),
+            None => match &self.typing {
+                Some(t) => Look { color: t.color, width: t.size, ..tool_look(s, Tool::Text) },
+                None => tool_look(s, self.tool),
+            },
         }
     }
 

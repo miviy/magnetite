@@ -426,6 +426,14 @@ pub fn relink_span(text: &str, relink: &Relink) -> Option<Range<usize>> {
     dest_span(text, r)
 }
 
+/// The link of the only image with the destination `dest`.
+pub fn only_span(text: &str, dest: &str) -> Option<Range<usize>> {
+    let refs = markdown::images(text);
+    let mut same = refs.iter().filter(|r| text[r.dest.clone()] == *dest);
+    let one = same.next()?;
+    same.next().is_none().then(|| dest_span(text, one))?
+}
+
 fn dest_span(text: &str, r: &markdown::ImageRef) -> Option<Range<usize>> {
     let span = links::parse_destination(text.get(r.dest.clone())?)?.span;
     Some(r.dest.start + span.start..r.dest.start + span.end)

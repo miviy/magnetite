@@ -32,7 +32,7 @@ fn extend(hash: u64, bytes: &[u8]) -> u64 {
     bytes.iter().fold(hash, |h, b| (h ^ u64::from(*b)).wrapping_mul(0x0100_0000_01b3))
 }
 
-pub(super) fn fingerprint(bytes: &[u8]) -> u64 {
+pub(crate) fn fingerprint(bytes: &[u8]) -> u64 {
     extend(EMPTY, bytes)
 }
 
@@ -143,6 +143,20 @@ pub(super) fn store(path: &Path, bytes: &[u8], create: bool) -> io::Result<()> {
 /// Save a note that holds `old` (`None`: a new one).
 pub(crate) fn note(root: &Path, path: &Path, bytes: &[u8], old: Option<&[u8]>) -> io::Result<()> {
     stage_note(root, path, bytes, old)?.commit()
+}
+
+/// Put `bytes` in place of the file at `path` that held what `before`
+/// fingerprints. A change another program made meanwhile is kept beside it.
+pub(crate) fn replace(path: &Path, bytes: &[u8], before: u64) -> io::Result<()> {
+    let permissions = fs::metadata(path)?.permissions();
+    if permissions.readonly() { return Err(io::Error::new(io::ErrorKind::PermissionDenied, "The file is read-only")); }
+    let (tmp, mut file) = new_temp(parent_dir(path), "tmp")?;
+    let pending = Pending { path, tmp, record: None, before: Some(before), published: false };
+    file.write_all(bytes)?;
+    file.set_permissions(permissions)?;
+    flush(&file)?;
+    drop(file);
+    pending.commit()
 }
 
 pub(crate) fn stage_note<'a>(root: &Path, path: &'a Path, bytes: &[u8], old: Option<&[u8]>) -> io::Result<Pending<'a>> {
@@ -329,6 +343,28 @@ mod tests {
         names.retain(|n| !n.starts_with("._"));
         names.sort();
         names
+    }
+
+    #[test]
+    fn replacing_a_file_never_loses_what_else_was_put_there() {
+        let st = workspace("replace");
+        let path = st.root.join("a.png");
+        for swap in [true, false] {
+            NO_SWAP.set(!swap);
+            fs::write(&path, "theirs").unwrap();
+            let saved = replace(&path, b"mine", fingerprint(b"what was opened"));
+            let copy = st.root.join("a (external edit).png");
+            let kept = if saved.is_ok() { copy.clone() } else { path.clone() };
+            assert_eq!(fs::read(kept).unwrap(), b"theirs");
+            let _ = fs::remove_file(copy);
+            fs::write(&path, "opened").unwrap();
+            replace(&path, b"mine", fingerprint(b"opened")).unwrap();
+            assert_eq!(fs::read(&path).unwrap(), b"mine");
+        }
+        NO_SWAP.set(false);
+        take_warnings();
+        assert!(names(&st.root).iter().all(|n| !n.ends_with(".tmp") && !n.contains("external")));
+        fs::remove_dir_all(st.root).unwrap();
     }
 
     #[test]

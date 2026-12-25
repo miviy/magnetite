@@ -213,9 +213,7 @@ impl Board {
 
     /// Whether more of this fits; if not, the window says so.
     fn fits(&mut self, items: &[Arc<Item>]) -> bool {
-        let points = items.iter().map(|i| i.points()).sum();
-        let letters = items.iter().map(|i| i.letters()).sum();
-        let fits = self.drawing.has_room(points, letters) && self.drawing.items.len() + items.len() <= super::MAX_ITEMS;
+        let fits = self.drawing.takes(None, items.iter().map(|i| &**i));
         self.full |= !fits;
         fits
     }
@@ -423,6 +421,7 @@ impl Board {
         match self.drag.take() {
             Some(Drag::Draw { item, .. }) => self.touch(item.bounds()),
             Some(Drag::Move { was, step: true, .. } | Drag::Stretch { was, step: true, .. }) => {
+                self.changes += 1;
                 for (i, item) in was {
                     self.replace(i, (*item).clone());
                 }
@@ -433,8 +432,9 @@ impl Board {
 
     fn erase(&mut self, from: Pos2, to: Pos2, style: &Style) {
         let radius = style.width / 2.0;
+        let n = (from.distance(to) / radius.max(1.0)).ceil().clamp(1.0, 2000.0) as usize;
+        let way: Vec<Pos2> = (0..=n).map(|i| from.lerp(to, i as f32 / n as f32)).collect();
         let hits = |item: &Item| {
-            let n = (from.distance(to) / radius.max(1.0)).ceil().clamp(1.0, 2000.0) as usize;
             if !item.bounds().expand(radius).intersects(Rect::from_two_pos(from, to)) {
                 return false;
             }
@@ -442,7 +442,7 @@ impl Board {
             // outline takes it away.
             let outline = (style.erase_parts && item.fill.is_some()).then(|| Item { fill: None, ..item.clone() });
             let item = outline.as_ref().unwrap_or(item);
-            (0..=n).any(|i| item.is_at(from.lerp(to, i as f32 / n as f32), radius))
+            item.is_on_way(&way, radius)
         };
         let hit: Vec<usize> = self.drawing.items.iter().enumerate().filter(|(_, i)| hits(i)).map(|(i, _)| i).collect();
         if hit.is_empty() {
@@ -460,10 +460,7 @@ impl Board {
             let item = Arc::clone(&self.drawing.items[i]);
             self.touch(item.bounds());
             let parts = if style.erase_parts { cut(&item, from, to, radius) } else { Vec::new() };
-            // Pieces add no more points than a full drawing can hold.
-            let points: usize = parts.iter().map(|i| i.points()).sum();
-            let room = points <= item.points() || (self.drawing.has_room(points, 0) && self.drawing.items.len() + parts.len() <= super::MAX_ITEMS);
-            if room {
+            if parts.is_empty() || self.drawing.takes(Some(i), &parts) {
                 self.drawing.items.splice(i..=i, parts.into_iter().map(Arc::new));
             } else {
                 self.full = true;
@@ -588,9 +585,13 @@ impl Board {
                 self.delete();
             }
             Some(i) => {
-                if self.drawing.items.get(i).is_some_and(|was| **was != item) && self.drawing.has_room(0, text.len()) {
-                    self.step(None);
-                    self.replace(i, item);
+                if self.drawing.items.get(i).is_some_and(|was| **was != item) {
+                    if self.drawing.takes(Some(i), [&item]) {
+                        self.step(None);
+                        self.replace(i, item);
+                    } else {
+                        self.full = true;
+                    }
                 }
             }
             None if !empty => {
@@ -834,6 +835,51 @@ mod tests {
         let changes = b.changes();
         pull(&mut b, Tool::Eraser, &parts, &[(100.0, 150.0), (150.0, 150.0)], false);
         assert_eq!(b.changes(), changes);
+    }
+
+    #[test]
+    fn a_curved_stroke_is_found_where_it_is_seen() {
+        let dots = [(10.0, 100.0), (100.0, 10.0), (190.0, 100.0)].map(|(x, y)| Dot { at: pos2(x, y), press: 1.0 });
+        let item = Item { shape: Shape::Ink(dots.to_vec()), color: Rgba::BLACK, width: 3.0, dash: Dash::Solid, fill: None };
+        assert!(item.is_at(pos2(88.75, 43.75), 4.0));
+        assert!(!item.is_at(pos2(100.0, 10.0), 4.0), "the corner it bends towards");
+        assert!(item.is_on_way(&[pos2(0.0, 0.0), pos2(88.75, 43.75)], 4.0));
+    }
+
+    #[test]
+    fn leaving_a_move_counts_as_a_change() {
+        let mut b = board();
+        pull(&mut b, Tool::Line, &STYLE, &[(20.0, 20.0), (60.0, 60.0)], false);
+        b.press(Tool::Select, &STYLE, at(40.0, 40.0));
+        b.drag(&STYLE, at(140.0, 40.0));
+        let moved = b.changes();
+        b.cancel();
+        assert_ne!(b.changes(), moved);
+    }
+
+    #[test]
+    fn a_full_drawing_can_still_be_opened_and_its_text_changed() {
+        let text = |t: &str| text_item(pos2(10.0, 10.0), 20.0, t.to_owned(), Rgba::BLACK, vec2(50.0, 20.0));
+        let mut d = Drawing::new(vec2(400.0, 300.0), Paper { color: Rgba::WHITE, pattern: Pattern::Blank });
+        let line = Item { shape: Shape::Line { from: pos2(20.0, 50.0), to: pos2(200.0, 50.0), heads: [false; 2] }, color: Rgba::BLACK, width: 3.0, dash: Dash::Solid, fill: None };
+        d.items = std::iter::repeat_n(Arc::new(line), super::super::MAX_ITEMS - 1).collect();
+        d.items.push(Arc::new(text("one")));
+        let mut b = Board::new(d);
+        b.write(Some(super::super::MAX_ITEMS - 1), text("other"));
+        assert!(!b.full && matches!(&b.drawing().items.last().unwrap().shape, Shape::Text { text, .. } if text == "other"));
+        b.write(None, text("more"));
+        assert!(b.full && b.drawing().items.len() == super::super::MAX_ITEMS);
+        // Cutting each line in two would be too many.
+        let parts = Style { erase_parts: true, ..STYLE };
+        pull(&mut b, Tool::Eraser, &parts, &[(100.0, 40.0), (100.0, 60.0)], false);
+        assert!(b.drawing().items.len() <= super::super::MAX_ITEMS);
+        let json = super::super::file::to_json(b.drawing(), 0.0, 0).unwrap();
+        assert!(super::super::file::from_json(&json).is_ok());
+        // Lines and shapes count towards the points, as they do when it is read.
+        let ink = |n: usize| Item { shape: Shape::Ink(vec![Dot { at: pos2(1.0, 1.0), press: 1.0 }; n]), color: Rgba::BLACK, width: 3.0, dash: Dash::Solid, fill: None };
+        let mut d = Drawing::new(vec2(400.0, 300.0), Paper { color: Rgba::WHITE, pattern: Pattern::Blank });
+        d.items.push(Arc::new(ink(super::super::MAX_POINTS)));
+        assert!(!d.takes(None, [&text("a")]) && d.takes(Some(0), [&text("a")]));
     }
 
     #[test]

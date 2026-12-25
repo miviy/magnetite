@@ -343,6 +343,7 @@ impl EditorState {
         let choosing = std::mem::take(&mut self.choosing);
         let inserts = std::mem::take(&mut self.inserts);
         let relinks = std::mem::take(&mut self.relinks);
+        let changes = std::mem::take(&mut self.changes);
         // Vim mode goes on typing, or not.
         let begins = self.vim_begins || self.vim.as_ref().is_some_and(|vim| vim.begin || vim.keys.inserting());
         self.on_note_opened();
@@ -350,7 +351,7 @@ impl EditorState {
             vim.begin = begins;
         }
         (self.marks, self.superseded, self.choosing) = (marks, superseded, choosing);
-        (self.inserts, self.relinks) = (inserts, relinks);
+        (self.inserts, self.relinks, self.changes) = (inserts, relinks, changes);
     }
 
     /// Insert image markup into the open note on the next frame, at the
@@ -399,6 +400,30 @@ impl EditorState {
     /// Mark the byte `at` of the open note (`text`) as where one file goes.
     pub(crate) fn mark_at(&mut self, text: &str, at: usize) -> u64 {
         self.marks.add(text, at, Gravity::Before, 1)
+    }
+
+    /// Where the open note (`text`) links the picture `relink` names: at its
+    /// mark if the link there is as it was, or, for one without a mark, the
+    /// only link with its destination. Never a guess between two.
+    pub(crate) fn picture_at(&mut self, text: &str, relink: &Relink) -> Option<Range<usize>> {
+        self.marks.follow(text);
+        match relink.mark.and_then(|m| self.marks.span(m)) {
+            Some((span, lost)) => (!lost && text.get(span.clone()).is_some()).then_some(span),
+            None => view::only_span(text, &relink.dest),
+        }
+    }
+
+    /// Mark the picture whose link is at `span` of the open note.
+    pub(crate) fn mark_picture(&mut self, text: &str, span: Range<usize>) -> u64 {
+        self.marks.add_span(text, span)
+    }
+
+    /// Keep `mark` after a file for it arrives or fails, until it is
+    /// released once more.
+    pub(crate) fn hold_mark(&mut self, mark: Option<u64>) {
+        if let Some(mark) = mark {
+            self.marks.hold(mark);
+        }
     }
 
     /// Mark the caret of the open note (`text`) as where `files` chosen
@@ -2044,6 +2069,10 @@ pub(crate) fn placed_image_sizes(ed: &EditorState) -> Vec<egui::Vec2> {
 /// Mark the image a request to relink names, so its place is followed
 /// through edits while its file is found and copied.
 fn mark_image_request(ed: &mut EditorState, note: &OpenNote, request: Request) -> Request {
+    if let Request::EditDrawing(mut relink, file) = request {
+        relink.mark = view::relink_span(&note.text, &relink).map(|span| ed.marks.add_span(&note.text, span));
+        return Request::EditDrawing(relink, file);
+    }
     // A file chosen again for this image replaces the earlier choice: at
     // once, or for the file chooser once it returns a file.
     let mut mark = |mut relink: Relink, chooser: bool| {

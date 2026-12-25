@@ -287,12 +287,30 @@ impl Item {
 
     /// Whether a pointer `reach` points around `p` is on it.
     pub fn is_at(&self, p: Pos2, reach: f32) -> bool {
+        self.is_on_way(&[p], reach)
+    }
+
+    /// Whether a pointer `reach` points around any of `way` is on it.
+    pub fn is_on_way(&self, way: &[Pos2], reach: f32) -> bool {
+        let far = self.bounds().expand(reach);
+        if !way.iter().any(|p| far.contains(*p)) {
+            return false;
+        }
+        // The curve that is seen, which leaves the points it was made from.
+        let curve = match &self.shape {
+            Shape::Ink(dots) => raster::smooth(dots),
+            _ => Vec::new(),
+        };
+        way.iter().any(|p| self.touches(&curve, *p, reach))
+    }
+
+    fn touches(&self, curve: &[Dot], p: Pos2, reach: f32) -> bool {
         let reach = reach + self.width / 2.0;
         let on = |pair: &[Pos2]| near(p, pair[0], pair[1]) <= reach;
         match &self.shape {
-            Shape::Ink(dots) => match dots[..] {
+            Shape::Ink(_) => match curve {
                 [one] => one.at.distance(p) <= reach,
-                _ => dots.windows(2).any(|d| near(p, d[0].at, d[1].at) <= reach),
+                _ => curve.windows(2).any(|d| near(p, d[0].at, d[1].at) <= reach),
             },
             Shape::Line { from, to, .. } => on(&[*from, *to]),
             Shape::Form(form, r) => {
@@ -311,10 +329,12 @@ impl Item {
         }
     }
 
+    /// How many its file writes.
     fn points(&self) -> usize {
         match &self.shape {
             Shape::Ink(dots) => dots.len(),
-            _ => 0,
+            Shape::Line { .. } | Shape::Form(..) => 2,
+            Shape::Text { .. } => 1,
         }
     }
 
@@ -383,11 +403,13 @@ impl Drawing {
         Rect::from_min_max(r.min.floor(), r.max.ceil()).intersect(self.canvas())
     }
 
-    /// Whether `more` points and letters still fit.
-    pub fn has_room(&self, points: usize, letters: usize) -> bool {
-        self.items.len() < MAX_ITEMS
-            && self.items.iter().map(|i| i.points()).sum::<usize>() + points <= MAX_POINTS
-            && self.items.iter().map(|i| i.letters()).sum::<usize>() + letters <= MAX_TEXT
+    /// Whether `new` items still fit, in place of `old` if one is named: by
+    /// the limits its file is read with, so what is drawn can be opened.
+    pub fn takes<'a>(&self, old: Option<usize>, new: impl IntoIterator<Item = &'a Item>) -> bool {
+        let count = |(n, p, l), i: &Item| (n + 1, p + i.points(), l + i.letters());
+        let kept = self.items.iter().enumerate().filter(|(i, _)| Some(*i) != old).fold((0, 0, 0), |sum, (_, i)| count(sum, i));
+        let (items, points, letters) = new.into_iter().fold(kept, count);
+        items <= MAX_ITEMS && points <= MAX_POINTS && letters <= MAX_TEXT
     }
 }
 

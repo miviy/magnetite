@@ -1455,13 +1455,21 @@ copies and syncs with the note and never loses its other half.
   (`Arc`), so a step costs a pointer per item. Changes in a row with one name (a slider)
   are one step.
 * **Saving** (`session.rs`): an edited drawing replaces its own file only if that still
-  holds what was opened. If not (or it is gone), it is added as a new picture and the link
-  follows. New ones go through `Imports`, as dropped pictures do. The markup gets the
-  drawing's width in points (`Drawing|480`), since the file has more pixels than that; a
-  drawing that got wider keeps its scale in the note.
+  holds what was opened (`recovery::replace`, which also keeps a change that lands during
+  the save, beside it). If not, or if it is gone, it is added as a new picture and the link
+  follows: the link the edit began from, by its mark, never another one to the same file.
+  If that link is gone, the drawing goes in where it was. New ones go through `Imports`, as
+  dropped pictures do, except that a drawing is never stored once for two that were added
+  apart, since editing one would change the other. The markup gets the drawing's width in
+  points (`Drawing|480`), since the file has more pixels than that; a drawing that got wider
+  keeps its scale in the note.
+* **Done means in the note.** The canvas closes once the note's text links the picture, and
+  the copy below goes once that note is saved. While the canvas is open the note stays open
+  too: `leave` waits, and a dropped document is refused.
 * **Unfinished drawings** are kept in `Settings/drawing-draft.json` every autosave interval
-  and when the window closes, and open again at the next start. The file goes when the
-  drawing is inserted or discarded. One that can't be read is renamed, never deleted.
+  and when the window closes, with text still being written, and open again at the next
+  start (or, while drawing is off, once it is on). One that can't be read is renamed, never
+  deleted or written over.
 * Whether a picture is a drawing is found by the image worker when it reads the header
   (`ImageCache::is_drawing`), never while drawing a frame.
 * While the canvas is open, `NotesUi::drawing` counts as an open dialog: shortcuts, going

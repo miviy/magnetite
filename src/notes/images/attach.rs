@@ -532,7 +532,9 @@ impl NoteStore {
             match fs::symlink_metadata(&path) {
                 Ok(meta) => {
                     if meta.is_file() && meta.len() == len {
-                        match same_content(&path, source) {
+                        // A drawing is never shared by two that were added
+                        // apart: editing one would change the other.
+                        match is_drawing(source).and_then(|own| Ok(!own && same_content(&path, source)?)) {
                             Ok(true) => return Ok(Stored::Named(rel, true)),
                             Ok(false) => {}
                             // It went while being compared (its folder moved
@@ -1034,6 +1036,12 @@ fn moved_path(rel: &str, moves: &[(String, String)]) -> String {
     at
 }
 
+/// Whether the open file can be edited as a drawing.
+fn is_drawing(mut file: &fs::File) -> io::Result<bool> {
+    file.seek(SeekFrom::Start(0))?;
+    Ok(crate::notes::drawing::file::is_drawing(&mut file))
+}
+
 /// Whether the file at `a` holds the same bytes as the open file `b`.
 fn same_content(a: &Path, mut b: &fs::File) -> io::Result<bool> {
     if let (Ok(ma), Ok(mb)) = (fs::metadata(a), b.metadata()) {
@@ -1332,6 +1340,22 @@ mod tests {
         // No partial copies are left behind.
         let names: Vec<_> = fs::read_dir(root.join("CS 101/Week 1.assets")).unwrap().map(|e| e.unwrap().file_name()).collect();
         assert_eq!(names.len(), 2, "{names:?}");
+        fs::remove_dir_all(base).unwrap();
+    }
+
+    #[test]
+    fn a_drawing_added_to_two_notes_is_two_files() {
+        let base = tmp("drawings");
+        let mut store = NoteStore::new(base.join("notes"));
+        fs::create_dir_all(base.join("notes")).unwrap();
+        let note = store.create_note("", "Week 1", Format::Markdown, "").unwrap();
+        let drawn = base.join("sketch.png");
+        fs::write(&drawn, crate::notes::drawing::file::embed(&png(1), &crate::notes::drawing::file::tests::sample(), 40.0).unwrap()).unwrap();
+        let add = || store.add_image(&note, &drawn, ImageStorage::SharedFolder, "Pictures").unwrap();
+        let (one, two) = (add(), add());
+        assert!(!two.reused && one.file != two.file, "{one:?} {two:?}");
+        let bytes = |a: &Added| fs::read(base.join("notes").join(a.file.as_ref().unwrap())).unwrap();
+        assert_eq!((bytes(&one), bytes(&two)), (fs::read(&drawn).unwrap(), fs::read(&drawn).unwrap()));
         fs::remove_dir_all(base).unwrap();
     }
 

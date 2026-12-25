@@ -114,6 +114,13 @@ impl Marks {
         }
     }
 
+    /// Keep the mark for one more.
+    pub fn hold(&mut self, id: u64) {
+        if let Some(m) = self.marks.iter_mut().find(|m| m.id == id) {
+            m.waiting += 1;
+        }
+    }
+
     /// One file for the mark arrived (or failed); the mark goes with the last.
     pub fn release(&mut self, id: u64) {
         if let Some(i) = self.marks.iter().position(|m| m.id == id) {

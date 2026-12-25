@@ -250,6 +250,11 @@ pub struct NotesUi {
     pub(crate) request_drawing: bool,
     /// Whether one left unfinished was looked for.
     pub(crate) drawing_resumed: bool,
+    /// The copy of an unfinished drawing couldn't be read or moved away:
+    /// it isn't written over.
+    pub(crate) drawing_locked: bool,
+    /// The copy goes once the note with the finished drawing is saved.
+    pub(crate) drawing_finished: bool,
     starred: starred::Section,
     /// Last automatic check and the retention period used.
     trash_check: Option<(NaiveDateTime, u32)>,
@@ -354,6 +359,8 @@ impl Default for NotesUi {
             drawing: None,
             request_drawing: false,
             drawing_resumed: false,
+            drawing_locked: false,
+            drawing_finished: false,
             starred: starred::Section::default(),
             trash_check: None,
             trash_failed: false,
@@ -615,6 +622,10 @@ fn leave(ui: &egui::Ui, st: &mut AppState, editing: bool) {
         && nui.request_print_outside.is_none()
         && nui.request_keep.is_none()
     {
+        return;
+    }
+    // A drawing goes into the note it was started in: that one stays open.
+    if st.notes_ui.drawing.is_some() {
         return;
     }
     ui.ctx().request_repaint();
@@ -895,15 +906,20 @@ pub(crate) fn add_drawing(ctx: &egui::Context, st: &mut AppState, note: String, 
     st.notes_ui.imports.start_made(ctx, root, note, made, purpose, storage, shared);
 }
 
-/// Returns whether the picture goes in.
-fn put_import(st: &mut AppState, done: Done) -> bool {
+/// Take back a picture that was copied and has no link after all.
+pub(crate) fn drop_import(st: &mut AppState, added: &attach::Added) {
+    st.notes_ui.imports.discard(&st.notes, added);
+}
+
+/// Returns the picture if the editor will put it in.
+fn put_import(st: &mut AppState, done: Done) -> Option<attach::Added> {
     let name = done.source.file_name().map_or_else(|| done.source.display().to_string(), |n| n.to_string_lossy().into_owned());
     let added = match done.result {
         Ok(added) => added,
         Err(e) => {
             st.editor.release_mark(done.purpose.mark());
             st.toast_err(format!("Couldn't add \u{201c}{name}\u{201d}: {e}"));
-            return false;
+            return None;
         }
     };
     // Its mark goes with the note: once the note was closed (even if it was
@@ -914,14 +930,14 @@ fn put_import(st: &mut AppState, done: Done) -> bool {
         st.editor.release_mark(done.purpose.mark());
         st.notes_ui.imports.discard(&st.notes, &added);
         st.toast(format!("\u{201c}{name}\u{201d} wasn't added: \u{201c}{}\u{201d} was closed first", display_name(&done.note)));
-        return false;
+        return None;
     };
     // Markdown in plain text may have been turned off meanwhile.
     if editing_format(st, note) != Format::Markdown {
         st.editor.release_mark(done.purpose.mark());
         st.notes_ui.imports.discard(&st.notes, &added);
         st.toast(format!("\u{201c}{name}\u{201d} wasn't added: \u{201c}{}\u{201d} isn't edited as Markdown now", display_name(&done.note)));
-        return false;
+        return None;
     }
     // The file may sit where a missing image was looked for: look again now.
     let file = links::parse_destination(&added.dest).and_then(|d| attach::resolve_file(&st.notes.root, &note.rel, &d.target));
@@ -929,10 +945,10 @@ fn put_import(st: &mut AppState, done: Done) -> bool {
         st.editor.refresh_image(&file);
     }
     match done.purpose {
-        Purpose::Insert(mark) => st.editor.insert_image(added.markup, mark),
-        Purpose::Relink(relink) => st.editor.relink_image(relink, added.dest),
+        Purpose::Insert(mark) => st.editor.insert_image(added.markup.clone(), mark),
+        Purpose::Relink(relink) => st.editor.relink_image(relink, added.dest.clone()),
     }
-    true
+    Some(added)
 }
 
 /// Ask for an image file for the open note.
@@ -1014,6 +1030,12 @@ fn rescan(st: &mut AppState, refresh_trash: bool) {
         nui.current_folder = None;
     }
     check_external_change(st);
+}
+
+/// What the next look at the notes folder does, now.
+#[cfg(test)]
+pub(crate) fn look_again(st: &mut AppState) {
+    rescan(st, true);
 }
 
 /// Detect edits made to the open note by other programs. The content is

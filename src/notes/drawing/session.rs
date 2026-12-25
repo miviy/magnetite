@@ -26,6 +26,7 @@ use crate::notes::format::Format;
 use crate::notes::images::{attach, import::Purpose, links, network, view};
 use crate::notes::markdown;
 use crate::state::{AppState, Section};
+use crate::storage::recovery;
 
 /// Where the finished drawing goes.
 #[derive(Clone, Debug)]
@@ -47,8 +48,8 @@ struct Loaded {
 
 /// What came of saving.
 enum Saved {
-    /// The file was replaced.
-    Written,
+    /// The file was replaced. What to know about that.
+    Written(Vec<String>),
     /// A picture to add to the note.
     Picture(Vec<u8>),
 }
@@ -60,7 +61,9 @@ enum Stage {
     Drawing,
     Saving { answer: Answer<(Layer, Result<Saved, String>)>, shown: f32 },
     /// The picture is being copied beside the note.
-    Adding,
+    Adding { was: f32, shown: f32 },
+    /// The editor is putting the picture's link in the note.
+    Linking(attach::Added),
 }
 
 pub struct Session {
@@ -73,10 +76,12 @@ pub struct Session {
     pub asking: bool,
     /// The board's changes when it was opened and when the copy on disk was
     /// last written.
-    opened_at: u64,
-    kept_at: u64,
+    opened_at: (u64, u64),
+    kept_at: (u64, u64),
     kept: Option<Instant>,
     done: bool,
+    /// It is in the note, not thrown away.
+    inserted: bool,
 }
 
 /// What the copy on disk says before the drawing itself.
@@ -89,12 +94,6 @@ struct Kept {
     near: usize,
     before: String,
     shown: f32,
-}
-
-/// What a file held, to know later whether it still does.
-fn fingerprint(bytes: &[u8]) -> u64 {
-    let start = 0xcbf2_9ce4_8422_2325u64 ^ bytes.len() as u64;
-    bytes.iter().fold(start, |h, b| (h ^ u64::from(*b)).wrapping_mul(0x0100_0000_01b3))
 }
 
 fn read_file(path: &Path) -> io::Result<Vec<u8>> {
@@ -124,7 +123,7 @@ fn load(path: &Path, root: &Path, sharpness: f32, max_side: usize, mut letters: 
     letters.measure_all(&mut drawing);
     let mut layer = Layer::new(drawing.size, scale_for(drawing.size, sharpness, max_side));
     layer.draw_all(&drawing, &mut letters, Some(stop));
-    Ok(Box::new(Loaded { drawing, layer, letters, before: fingerprint(&bytes), shown: read.shown, changed: read.changed }))
+    Ok(Box::new(Loaded { drawing, layer, letters, before: recovery::fingerprint(&bytes), shown: read.shown, changed: read.changed }))
 }
 
 /// The picture of `drawing` as a file. Returns it and how wide it shows.
@@ -145,10 +144,10 @@ fn encode(drawing: &Drawing, layer: &Layer, trim: bool) -> io::Result<Vec<u8>> {
 fn write_over(path: &Path, bytes: &[u8], before: u64) -> io::Result<bool> {
     // A link stays a link: the file it leads to is written.
     let Ok(path) = path.canonicalize() else { return Ok(false) };
-    if !read_file(&path).is_ok_and(|now| fingerprint(&now) == before) {
+    if !read_file(&path).is_ok_and(|now| recovery::fingerprint(&now) == before) {
         return Ok(false);
     }
-    crate::storage::atomic_write(&path, bytes)?;
+    recovery::replace(&path, bytes, before)?;
     Ok(true)
 }
 
@@ -175,16 +174,23 @@ impl Session {
         let mut layer = Layer::new(drawing.size, scale_for(drawing.size, sharpness(s), max_side));
         layer.draw_all(&drawing, &mut letters, None);
         let canvas = Canvas::new(Board::new(drawing), layer, letters);
-        Self { target, stage: Stage::Drawing, canvas: Some(canvas), notice: None, asking: false, opened_at: 0, kept_at: 0, kept: None, done: false }
+        Self { target, stage: Stage::Drawing, canvas: Some(canvas), notice: None, asking: false, opened_at: (0, 0), kept_at: (0, 0), kept: None, done: false, inserted: false }
     }
 
     pub fn saving(&self) -> bool {
-        matches!(self.stage, Stage::Saving { .. } | Stage::Adding)
+        matches!(self.stage, Stage::Saving { .. } | Stage::Adding { .. } | Stage::Linking(_))
+    }
+
+    fn mark(&self) -> Option<u64> {
+        match &self.target {
+            Target::New { mark, .. } => *mark,
+            Target::Edit { picture, .. } => picture.mark,
+        }
     }
 
     /// There is something Cancel would lose.
     pub fn changed(&self) -> bool {
-        self.canvas.as_ref().is_some_and(|c| c.board.changes() != self.opened_at)
+        self.canvas.as_ref().is_some_and(|c| c.revision() != self.opened_at)
     }
 
     /// Close it and forget what isn't saved.
@@ -209,7 +215,7 @@ impl Session {
         let (trim, target) = (s.trim, self.target.clone());
         let answer = work(ctx, move || {
             let result = encode(&drawing, &layer, trim).and_then(|bytes| match &target {
-                Target::Edit { file, before, .. } if write_over(file, &bytes, *before)? => Ok(Saved::Written),
+                Target::Edit { file, before, .. } if write_over(file, &bytes, *before)? => Ok(Saved::Written(crate::storage::take_warnings())),
                 _ => Ok(Saved::Picture(bytes)),
             });
             (layer, result.map_err(|e| format!("The drawing wasn't saved: {e}")))
@@ -243,13 +249,14 @@ pub fn new(ctx: &egui::Context, st: &mut AppState) {
 /// Edit the drawing in `file`, which the open note shows as `picture`.
 pub fn edit(ctx: &egui::Context, st: &mut AppState, picture: view::Relink, file: PathBuf) {
     if st.notes_ui.drawing.is_some() || !st.settings.drawing.on {
-        return;
+        return st.editor.release_mark(picture.mark);
     }
     let stop = Arc::new(AtomicBool::new(false));
     let (letters, stopped) = (letters(ctx), Arc::clone(&stop));
     let (path, root, sharp) = (file.clone(), st.notes.root.clone(), sharpness(&st.settings.drawing));
     let max_side = ctx.input(|i| i.max_texture_side);
     let Some(answer) = work(ctx, move || load(&path, &root, sharp, max_side, letters, &stopped)) else {
+        st.editor.release_mark(picture.mark);
         return st.toast_err("Magnetite couldn't start opening the drawing");
     };
     st.notes_ui.drawing = Some(Box::new(Session {
@@ -258,10 +265,11 @@ pub fn edit(ctx: &egui::Context, st: &mut AppState, picture: view::Relink, file:
         canvas: None,
         notice: None,
         asking: false,
-        opened_at: 0,
-        kept_at: 0,
+        opened_at: (0, 0),
+        kept_at: (0, 0),
         kept: None,
         done: false,
+        inserted: false,
     }));
 }
 
@@ -275,7 +283,11 @@ fn poll<T>(answer: &Answer<T>) -> Option<Result<T, ()>> {
 
 /// Take what the helper thread did, and close what is finished.
 pub fn tick(ctx: &egui::Context, st: &mut AppState) {
-    if !st.notes_ui.drawing_resumed && st.settings.notes_section && st.welcome.is_none() && st.folder_dialog.is_none() {
+    if st.notes_ui.drawing_finished && st.notes_ui.drawing.is_none() && st.open_note.as_ref().is_none_or(|n| !n.is_dirty()) {
+        st.notes_ui.drawing_finished = false;
+        forget(st);
+    }
+    if !st.notes_ui.drawing_resumed && st.settings.drawing.on && st.settings.notes_section && st.welcome.is_none() && st.folder_dialog.is_none() {
         st.notes_ui.drawing_resumed = true;
         resume(ctx, st);
     }
@@ -298,7 +310,7 @@ pub fn tick(ctx: &egui::Context, st: &mut AppState) {
             Some(failed) => {
                 let why = failed.ok().and_then(Result::err).unwrap_or_else(|| "The drawing can't be opened.".into());
                 st.toast_err(why);
-                return;
+                return st.editor.release_mark(session.mark());
             }
         },
         Stage::Saving { answer, .. } => {
@@ -306,13 +318,16 @@ pub fn tick(ctx: &egui::Context, st: &mut AppState) {
                 saved(ctx, st, &mut session, answer.ok());
             }
         }
-        Stage::Drawing | Stage::Adding => {}
+        Stage::Linking(_) => linked(st, &mut session),
+        Stage::Drawing | Stage::Adding { .. } => {}
     }
     if session.done {
-        if let Target::New { mark, .. } = session.target {
-            st.editor.release_mark(mark);
+        st.editor.release_mark(session.mark());
+        // Its note is written first: until then the copy is the only way back.
+        st.notes_ui.drawing_finished = session.inserted && !st.flush_note();
+        if !st.notes_ui.drawing_finished {
+            forget(st);
         }
-        forget(st);
         ctx.request_repaint();
         return;
     }
@@ -335,69 +350,92 @@ fn saved(ctx: &egui::Context, st: &mut AppState, session: &mut Session, answer: 
     canvas.layer = Some(layer);
     match result {
         Err(why) => session.notice = Some(why),
-        Ok(Saved::Written) => {
+        Ok(Saved::Written(warnings)) => {
+            warnings.into_iter().for_each(crate::storage::warn);
             if let Target::Edit { file, picture, shown: was, .. } = &session.target {
                 st.editor.refresh_image(file);
                 refit(st, picture, *was, shown);
             }
-            // The picture's mark was only for finding it.
-            session.done = true;
+            (session.done, session.inserted) = (true, true);
         }
         Ok(Saved::Picture(png)) => {
             let Some(note) = st.open_note.as_ref() else {
                 session.notice = Some("The drawing isn't in a note yet: its note was closed.".into());
                 return;
             };
-            let rel = note.rel.clone();
-            let purpose = match &mut session.target {
+            let (rel, text) = (note.rel.clone(), note.text.as_str());
+            // The picture's link may have gone or changed meanwhile: then the
+            // drawing goes in as a new picture where that was.
+            if let Target::Edit { picture, .. } = &mut session.target {
+                match st.editor.picture_at(text, picture) {
+                    Some(span) if picture.mark.is_none_or(|m| !st.editor.has_mark(m)) => picture.mark = Some(st.editor.mark_picture(text, span)),
+                    Some(_) => {}
+                    None => {
+                        let near = picture.near;
+                        st.editor.release_mark(picture.mark);
+                        session.target = Target::New { mark: None, near };
+                    }
+                }
+            }
+            let (purpose, was) = match &mut session.target {
                 Target::New { mark, near } => {
                     if mark.is_none_or(|m| !st.editor.has_mark(m)) {
-                        let near = markdown::commands::byte_range(&note.text, 0..note.text.chars().count()).end.min(*near);
-                        *mark = Some(st.editor.mark_at(&note.text, near));
+                        *mark = Some(st.editor.mark_at(text, (*near).min(text.len())));
                     }
-                    Purpose::Insert(*mark)
+                    (Purpose::Insert(*mark), 0.0)
                 }
-                Target::Edit { picture, shown: was, .. } => {
-                    let (picture, was) = (picture.clone(), *was);
-                    refit(st, &picture, was, shown);
-                    Purpose::Relink(picture)
-                }
+                Target::Edit { picture, shown, .. } => (Purpose::Relink(picture.clone()), *shown),
             };
-            session.stage = Stage::Adding;
+            // The import uses up the mark: one more use is this session's.
+            st.editor.hold_mark(session.mark());
+            session.stage = Stage::Adding { was, shown };
             crate::notes::ui::add_drawing(ctx, st, rel, png, shown, purpose);
         }
     }
 }
 
-/// The picture of the open drawing was added to its note, or it wasn't.
-pub fn added(st: &mut AppState, ok: bool) {
+/// The picture was copied and the editor will link it, or it wasn't.
+pub fn added(st: &mut AppState, added: Option<attach::Added>) {
     let Some(session) = st.notes_ui.drawing.as_mut() else { return };
-    if !matches!(session.stage, Stage::Adding) {
+    let Stage::Adding { was, shown } = session.stage else { return };
+    let Some(added) = added else {
+        session.stage = Stage::Drawing;
+        session.notice = Some("The drawing isn't in the note yet.".into());
+        return;
+    };
+    session.stage = Stage::Linking(added);
+    if let Target::Edit { picture, .. } = &session.target {
+        let picture = picture.clone();
+        // Made in the same frame as the link's.
+        refit(st, &picture, was, shown);
+    }
+}
+
+/// Finish once the note links the picture. Nothing is taken for done before.
+fn linked(st: &mut AppState, session: &mut Session) {
+    let Stage::Linking(added) = &session.stage else { return };
+    if st.open_note.is_some() && crate::notes::editor::has_pending_images(&st.editor) {
         return;
     }
-    session.stage = Stage::Drawing;
-    if ok {
+    let there = st.open_note.as_ref().is_some_and(|n| markdown::images(&n.text).iter().any(|r| n.text[r.dest.clone()] == added.dest));
+    if there {
         if let Target::Edit { .. } = session.target {
             st.toast("The drawing's file had changed or moved, so it was saved as a new picture");
         }
-        // Its mark is the editor's now.
-        if let Some(session) = st.notes_ui.drawing.as_mut() {
-            if let Target::New { mark, .. } = &mut session.target {
-                *mark = None;
-            }
-            session.done = true;
-        }
+        (session.done, session.inserted) = (true, true);
     } else {
-        session.notice = Some("The drawing isn't in the note yet.".into());
+        crate::notes::ui::drop_import(st, added);
+        session.notice = Some("The drawing isn't in the note: its place there changed. Try again.".into());
+        session.stage = Stage::Drawing;
     }
 }
 
 /// A drawing that got wider or narrower keeps its scale in the note.
 fn refit(st: &mut AppState, picture: &view::Relink, was: f32, shown: f32) {
     let Some(note) = st.open_note.as_ref() else { return };
+    let Some(span) = st.editor.picture_at(&note.text, picture) else { return };
     let refs = markdown::images(&note.text);
-    let same = refs.iter().filter(|r| note.text[r.dest.clone()] == picture.dest);
-    let Some(r) = same.min_by_key(|r| r.markup.start.abs_diff(picture.near)) else { return };
+    let Some(r) = refs.iter().find(|r| r.dest.start <= span.start && span.end <= r.dest.end) else { return };
     let alt = &note.text[r.alt.clone()];
     let Some(width) = links::split_alt(alt).1.filter(|_| was >= 1.0) else { return };
     let text = links::with_width(alt, Some((width * shown / was).round().clamp(16.0, 4000.0) as u16));
@@ -414,11 +452,19 @@ fn refit(st: &mut AppState, picture: &view::Relink, was: f32, shown: f32) {
 /// Write the unfinished drawing if it changed. Returns whether it is safe.
 pub fn keep(st: &mut AppState) -> bool {
     let Some(session) = st.notes_ui.drawing.as_ref() else { return true };
-    let Some(canvas) = session.canvas.as_ref().filter(|_| session.changed() && !session.done) else { return true };
-    let changes = canvas.board.changes();
+    let Some(canvas) = session.canvas.as_ref().filter(|_| !session.done) else { return true };
+    let changes = canvas.revision();
     if changes == session.kept_at {
         return true;
     }
+    if st.notes_ui.drawing_locked && aside(&st.storage.drawing_path()).is_none() {
+        if let Some(session) = st.notes_ui.drawing.as_mut() {
+            session.kept = Some(Instant::now());
+        }
+        st.toast_err("No copy of this drawing is kept: an older one that can't be read is in its place, in the Settings folder.");
+        return false;
+    }
+    st.notes_ui.drawing_locked = false;
     let note = st.open_note.as_ref().map(|n| n.rel.clone()).unwrap_or_default();
     let head = match &session.target {
         Target::New { near, .. } => Kept { note, near: *near, ..Default::default() },
@@ -428,13 +474,14 @@ pub fn keep(st: &mut AppState) -> bool {
     };
     let written = serde_json::to_vec(&head).and_then(|mut out| {
         out.push(b'\n');
-        out.extend(file::to_json(canvas.board.drawing(), 0.0, 0)?);
+        out.extend(file::to_json(&canvas.snapshot(), 0.0, 0)?);
         Ok(out)
     });
     let written = written.map_err(io::Error::from).and_then(|out| crate::storage::atomic_write(&st.storage.drawing_path(), &out));
     if let Some(session) = st.notes_ui.drawing.as_mut() {
         session.kept = Some(Instant::now());
         if written.is_ok() {
+            st.notes_ui.drawing_finished = false;
             session.kept_at = changes;
         }
     }
@@ -447,8 +494,8 @@ pub fn keep(st: &mut AppState) -> bool {
 /// Keep the unfinished drawing every so often. Returns when to look again.
 pub fn keep_sometimes(st: &mut AppState) -> Option<Duration> {
     let session = st.notes_ui.drawing.as_mut()?;
-    let changes = session.canvas.as_ref()?.board.changes();
-    if !session.changed() || changes == session.kept_at || session.done {
+    let changes = session.canvas.as_ref()?.revision();
+    if changes == session.kept_at || session.done {
         return None;
     }
     let every = Duration::from_secs_f32(st.settings.autosave_secs).max(Duration::from_secs(2));
@@ -461,17 +508,29 @@ pub fn keep_sometimes(st: &mut AppState) -> Option<Duration> {
 }
 
 fn forget(st: &mut AppState) {
+    if st.notes_ui.drawing_locked {
+        return;
+    }
     match fs::remove_file(st.storage.drawing_path()) {
         Err(e) if e.kind() != io::ErrorKind::NotFound => st.toast_err(format!("Could not remove the copy of the finished drawing: {e}")),
         _ => {}
     }
 }
 
+/// Give the unreadable copy at `path` another name. `None`: it stays there.
+fn aside(path: &Path) -> Option<PathBuf> {
+    let free = (1..1000).map(|n| path.with_extension(format!("unopened-{n}.json"))).find(|p| !p.exists())?;
+    match crate::storage::rename_no_replace(path, &free) {
+        Err(e) if e.kind() != io::ErrorKind::NotFound => None,
+        _ => Some(free),
+    }
+}
+
 /// Keep an unfinished drawing that can't be opened under another name, so
 /// it neither comes back at each start nor is lost to the next one.
 fn set_aside(st: &mut AppState, path: &Path) {
-    let names = (1..100).map(|n| path.with_extension(format!("unopened-{n}.json")));
-    let kept = names.into_iter().find(|p| !p.exists()).filter(|p| fs::rename(path, p).is_ok());
+    let kept = aside(path);
+    st.notes_ui.drawing_locked = kept.is_none();
     let kept = kept.as_deref().unwrap_or(path);
     st.toast_err(format!("An unfinished drawing couldn't be opened. It is kept as {}.", kept.display()));
 }
@@ -515,7 +574,7 @@ pub fn resume(ctx: &egui::Context, st: &mut AppState) {
     st.section = Section::Notes;
     let mut session = Session::drawing(ctx, target, drawing, &st.settings.drawing);
     // Not saved yet, whatever happens to it now.
-    session.opened_at = u64::MAX;
+    session.opened_at = (u64::MAX, 0);
     session.notice = Some("Your unfinished drawing is back.".into());
     st.notes_ui.drawing = Some(Box::new(session));
 }

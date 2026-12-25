@@ -191,7 +191,7 @@ impl Layer {
                 }
             }
             Shape::Form(form, r) => {
-                let mut outline = form.outline(Rect::from_min_max(px(r.min), px(r.max)));
+                let mut outline: Vec<Pos2> = form.outline(*r).into_iter().map(px).collect();
                 if let Some(fill) = item.fill.filter(|f| f.0[3] > 0) {
                     mask.convex(&outline);
                     self.colour(&mask, fill);
