@@ -19,6 +19,7 @@ mod feeds;
 mod folder;
 mod fonts;
 mod history;
+mod home;
 mod icons;
 mod ics;
 mod mcp;

@@ -485,6 +485,8 @@ enum Action {
     FocusBody,
     /// The page of a folder; "" is Home.
     OpenFolder(String),
+    /// Arrange the sections of the home page.
+    HomeLayout(crate::customize::SidebarLayout),
     CopyMarkdown,
     ToggleMarkdownSource,
     ToggleOutline,
@@ -2491,6 +2493,7 @@ fn apply(ui: &egui::Ui, st: &mut AppState, action: Action) {
         // The note, or the document from another folder, saved and closed
         // once the page is drawn, after what was typed just before.
         Action::OpenFolder(folder) => st.notes_ui.request_home = Some(folder),
+        Action::HomeLayout(layout) => crate::home::set_layout::<crate::customize::NoteHome>(st, layout),
         Action::CopyMarkdown => {
             if let Some(n) = st.open_note.as_ref().or(st.outside.as_ref().map(|d| &d.note)) {
                 ui.ctx().copy_text(n.text.clone());

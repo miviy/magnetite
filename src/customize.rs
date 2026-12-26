@@ -9,7 +9,7 @@
 use serde::{Deserialize, Serialize};
 
 use crate::icons::Icon;
-use crate::model::Smart;
+use crate::model::{Settings, Smart};
 
 /// An item that a sidebar or toolbar layout can show.
 pub trait LayoutItem: Copy + PartialEq + 'static {
@@ -108,6 +108,8 @@ impl SidebarLayout {
 /// An item of the Tasks sidebar.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum TaskNav {
+    /// The Tasks home page.
+    Home,
     Smart(Smart),
     /// Lists and folders, with the "new list" button.
     Lists,
@@ -116,6 +118,7 @@ pub enum TaskNav {
 
 impl LayoutItem for TaskNav {
     const ALL: &'static [Self] = &[
+        TaskNav::Home,
         TaskNav::Smart(Smart::Today),
         TaskNav::Smart(Smart::Upcoming),
         TaskNav::Smart(Smart::All),
@@ -128,6 +131,7 @@ impl LayoutItem for TaskNav {
 
     fn id(self) -> &'static str {
         match self {
+            TaskNav::Home => "tasks_home",
             TaskNav::Smart(Smart::Today) => "today",
             TaskNav::Smart(Smart::Upcoming) => "upcoming",
             TaskNav::Smart(Smart::All) => "all",
@@ -141,16 +145,22 @@ impl LayoutItem for TaskNav {
 
     fn label(self) -> &'static str {
         match self {
+            TaskNav::Home => "Home",
             TaskNav::Smart(s) => s.label(),
             TaskNav::Lists => "Lists and folders",
             TaskNav::Tags => "Tags",
         }
+    }
+
+    fn goes_first(self) -> bool {
+        self == TaskNav::Home
     }
 }
 
 impl TaskNav {
     pub fn icon(self) -> Icon {
         match self {
+            TaskNav::Home => Icon::Home,
             TaskNav::Smart(Smart::Today) => Icon::Sun,
             TaskNav::Smart(Smart::Upcoming) => Icon::Calendar,
             TaskNav::Smart(Smart::All) => Icon::Stack,
@@ -229,6 +239,255 @@ impl NoteNav {
             NoteNav::Notebooks => Icon::Notebook,
             NoteNav::Trash => Icon::Trash,
         }
+    }
+}
+
+/// A section of a home page. A page lists those of its main column first in
+/// `ALL`, then those beside them.
+pub trait HomeSection: LayoutItem {
+    /// It goes in the narrower column beside the main one.
+    fn beside(self) -> bool;
+    fn icon(self) -> Icon;
+    /// What it shows belongs to a part of the app that is turned on.
+    fn available(self, _settings: &Settings) -> bool {
+        true
+    }
+    /// This page's sections, as the user arranged them.
+    fn layout(settings: &Settings) -> &SidebarLayout;
+    fn layout_mut(settings: &mut Settings) -> &mut SidebarLayout;
+}
+
+/// A section of the Tasks home page.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum TaskHome {
+    /// Due today or overdue.
+    Today,
+    /// Planned for today in the Plan view.
+    Plan,
+    /// Due in the 7 days after today.
+    Week,
+    /// Without a due date.
+    Someday,
+    /// Today's events.
+    Events,
+    Important,
+    Lists,
+    Tags,
+    /// Tasks completed in the last 7 days.
+    Done,
+}
+
+impl LayoutItem for TaskHome {
+    const ALL: &'static [Self] = &[
+        TaskHome::Today,
+        TaskHome::Plan,
+        TaskHome::Week,
+        TaskHome::Someday,
+        TaskHome::Events,
+        TaskHome::Important,
+        TaskHome::Lists,
+        TaskHome::Tags,
+        TaskHome::Done,
+    ];
+
+    fn id(self) -> &'static str {
+        match self {
+            TaskHome::Today => "today",
+            TaskHome::Plan => "plan",
+            TaskHome::Week => "week",
+            TaskHome::Someday => "someday",
+            TaskHome::Events => "events",
+            TaskHome::Important => "important",
+            TaskHome::Lists => "lists",
+            TaskHome::Tags => "tags",
+            TaskHome::Done => "done",
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            TaskHome::Today => "Today",
+            TaskHome::Plan => "Today's plan",
+            TaskHome::Week => "Next 7 days",
+            TaskHome::Someday => "Someday",
+            TaskHome::Events => "Today's events",
+            TaskHome::Important => "Important",
+            TaskHome::Lists => "Lists",
+            TaskHome::Tags => "Tags",
+            TaskHome::Done => "Recently completed",
+        }
+    }
+
+    fn shown_by_default(self) -> bool {
+        // The sidebar has the lists and tags; here they are for those who hide it.
+        !matches!(self, TaskHome::Someday | TaskHome::Lists | TaskHome::Tags | TaskHome::Done)
+    }
+}
+
+impl HomeSection for TaskHome {
+    fn beside(self) -> bool {
+        !matches!(self, TaskHome::Today | TaskHome::Plan | TaskHome::Week | TaskHome::Someday)
+    }
+
+    fn icon(self) -> Icon {
+        match self {
+            TaskHome::Today => Icon::Sun,
+            TaskHome::Plan => Icon::Checklist,
+            TaskHome::Week => Icon::Calendar,
+            TaskHome::Someday => Icon::Archive,
+            TaskHome::Events => Icon::Clock,
+            TaskHome::Important => Icon::Star,
+            TaskHome::Lists => Icon::Folder,
+            TaskHome::Tags => Icon::Hash,
+            TaskHome::Done => Icon::Check,
+        }
+    }
+
+    fn available(self, settings: &Settings) -> bool {
+        self != TaskHome::Events || settings.calendar_section
+    }
+
+    fn layout(settings: &Settings) -> &SidebarLayout {
+        &settings.task_home
+    }
+
+    fn layout_mut(settings: &mut Settings) -> &mut SidebarLayout {
+        &mut settings.task_home
+    }
+}
+
+/// A section of the Calendar home page.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum CalendarHome {
+    Today,
+    /// The 7 days after today.
+    Week,
+    /// The 3 weeks after those.
+    Later,
+    Overdue,
+    /// Planned for today in the Plan view.
+    Plan,
+    /// Tasks without a due date.
+    Undated,
+}
+
+impl LayoutItem for CalendarHome {
+    const ALL: &'static [Self] =
+        &[CalendarHome::Today, CalendarHome::Week, CalendarHome::Later, CalendarHome::Overdue, CalendarHome::Plan, CalendarHome::Undated];
+
+    fn id(self) -> &'static str {
+        match self {
+            CalendarHome::Today => "today",
+            CalendarHome::Week => "week",
+            CalendarHome::Later => "later",
+            CalendarHome::Overdue => "overdue",
+            CalendarHome::Plan => "plan",
+            CalendarHome::Undated => "undated",
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            CalendarHome::Today => "Today",
+            CalendarHome::Week => "Next 7 days",
+            CalendarHome::Later => "Later this month",
+            CalendarHome::Overdue => "Overdue tasks",
+            CalendarHome::Plan => "Today's plan",
+            CalendarHome::Undated => "Tasks without a date",
+        }
+    }
+
+    fn shown_by_default(self) -> bool {
+        self != CalendarHome::Later
+    }
+}
+
+impl HomeSection for CalendarHome {
+    fn beside(self) -> bool {
+        !matches!(self, CalendarHome::Today | CalendarHome::Week | CalendarHome::Later)
+    }
+
+    fn icon(self) -> Icon {
+        match self {
+            CalendarHome::Today => Icon::Sun,
+            CalendarHome::Week => Icon::Calendar,
+            CalendarHome::Later => Icon::Forward,
+            CalendarHome::Overdue => Icon::Bell,
+            CalendarHome::Plan => Icon::Checklist,
+            CalendarHome::Undated => Icon::Archive,
+        }
+    }
+
+    fn available(self, settings: &Settings) -> bool {
+        !self.beside() || settings.tasks_section
+    }
+
+    fn layout(settings: &Settings) -> &SidebarLayout {
+        &settings.calendar_home
+    }
+
+    fn layout_mut(settings: &mut Settings) -> &mut SidebarLayout {
+        &mut settings.calendar_home
+    }
+}
+
+/// A section of the Notes home page.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum NoteHome {
+    Pinned,
+    /// Every note, the last edited first.
+    Notes,
+    Starred,
+    Notebooks,
+    /// Documents opened from other folders.
+    Outside,
+}
+
+impl LayoutItem for NoteHome {
+    const ALL: &'static [Self] = &[NoteHome::Pinned, NoteHome::Notes, NoteHome::Starred, NoteHome::Notebooks, NoteHome::Outside];
+
+    fn id(self) -> &'static str {
+        match self {
+            NoteHome::Pinned => "pinned",
+            NoteHome::Notes => "notes",
+            NoteHome::Starred => "starred",
+            NoteHome::Notebooks => "notebooks",
+            NoteHome::Outside => "outside",
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            NoteHome::Pinned => "Pinned",
+            NoteHome::Notes => "All notes by date",
+            NoteHome::Starred => "Starred",
+            NoteHome::Notebooks => "Notebooks",
+            NoteHome::Outside => "From other folders",
+        }
+    }
+}
+
+impl HomeSection for NoteHome {
+    fn beside(self) -> bool {
+        !matches!(self, NoteHome::Pinned | NoteHome::Notes)
+    }
+
+    fn icon(self) -> Icon {
+        match self {
+            NoteHome::Pinned => Icon::Pushpin,
+            NoteHome::Notes => Icon::Page,
+            NoteHome::Starred => Icon::Star,
+            NoteHome::Notebooks => Icon::Notebook,
+            NoteHome::Outside => Icon::Folder,
+        }
+    }
+
+    fn layout(settings: &Settings) -> &SidebarLayout {
+        &settings.note_home
+    }
+
+    fn layout_mut(settings: &mut Settings) -> &mut SidebarLayout {
+        &mut settings.note_home
     }
 }
 
@@ -417,7 +676,7 @@ pub const TOOLBAR_VERSION: u8 = 3;
 /// Settings save the whole toolbar, so a tool added to the default one
 /// would never show: bring a toolbar nobody changed up to date. One with
 /// tools chosen for it stays as it is.
-pub fn update_toolbar(settings: &mut crate::model::Settings) {
+pub fn update_toolbar(settings: &mut Settings) {
     if settings.toolbar_version >= TOOLBAR_VERSION {
         return;
     }
@@ -433,7 +692,7 @@ pub fn update_toolbar(settings: &mut crate::model::Settings) {
 
 /// The toolbar of a kind of document: the tools chosen for it, in order, or
 /// its default tools. Tools the kind can't use are left out.
-pub fn toolbar(settings: &crate::model::Settings, kind: crate::notes::format::Kind) -> Vec<Tool> {
+pub fn toolbar(settings: &Settings, kind: crate::notes::format::Kind) -> Vec<Tool> {
     use crate::notes::format::Kind;
     let saved = match kind {
         Kind::Markdown => Some(&settings.note_toolbar),
@@ -495,8 +754,8 @@ mod tests {
         assert_eq!(SidebarLayout::from_items(&defaults), SidebarLayout::default());
 
         let mut items = defaults.clone();
-        items.swap(0, 7);
-        items[1].1 = false;
+        items.swap(1, 8);
+        items[2].1 = false;
         let layout = SidebarLayout::from_items(&items);
         assert_eq!(layout.items::<TaskNav>(), items);
         let json = serde_json::to_string(&layout).unwrap();
@@ -515,8 +774,8 @@ mod tests {
         let layout = SidebarLayout::default().with_shown(all, false);
         let moved = layout.with_moved(TaskNav::Tags, today, false);
         let items = moved.items::<TaskNav>();
-        assert_eq!(items[0], (TaskNav::Tags, true));
-        assert_eq!(items[1], (today, true));
+        assert_eq!(items[1], (TaskNav::Tags, true));
+        assert_eq!(items[2], (today, true));
         assert!(items.contains(&(all, false)), "still hidden");
         let back = moved.with_moved(TaskNav::Tags, TaskNav::Lists, true);
         assert_eq!(back, layout, "back where it was");
@@ -526,9 +785,17 @@ mod tests {
         assert_eq!(notes.shown::<NoteNav>(), [NoteNav::Home, NoteNav::Trash, NoteNav::Graph, NoteNav::Starred, NoteNav::Notebooks]);
     }
 
+    /// The home page row is new: a sidebar arranged before it gets it at
+    /// the top and keeps its own order.
+    #[test]
+    fn a_sidebar_saved_before_the_home_page_keeps_its_order() {
+        let old: SidebarLayout = serde_json::from_str(r#"{"order":["tags","today","lists"],"hidden":["today"]}"#).unwrap();
+        let items = old.items::<TaskNav>();
+        assert_eq!(items[..4], [(TaskNav::Home, true), (TaskNav::Tags, true), (TaskNav::Smart(Smart::Today), false), (TaskNav::Lists, true)]);
+    }
+
     #[test]
     fn new_tools_join_a_toolbar_nobody_changed() {
-        use crate::model::Settings;
         let earlier = "style bold italic strikethrough code highlight bullets numbers checklist quote indent outdent link table code_block divider date";
         let saved = |tools: &str, version: u8| {
             let mut s = Settings { note_toolbar: tools.split(' ').map(String::from).collect(), toolbar_version: version, ..Settings::default() };

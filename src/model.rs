@@ -1444,6 +1444,15 @@ pub struct Settings {
     pub vim_clipboard: bool,
     /// Vim's Control keys (Ctrl+D, Ctrl+F, ...) come before the app's own.
     pub vim_ctrl_keys: bool,
+
+    /// Order and visibility of the sections of each home page.
+    pub task_home: crate::customize::SidebarLayout,
+    pub calendar_home: crate::customize::SidebarLayout,
+    pub note_home: crate::customize::SidebarLayout,
+    /// Tasks opens on its home page instead of `startup_list`.
+    pub startup_task_home: bool,
+    /// The Calendar section shows its home page instead of `calendar_view`.
+    pub calendar_at_home: bool,
 }
 
 /// How code blocks in notes look, and what typing in one does. Read through
@@ -1891,6 +1900,11 @@ impl Default for Settings {
             vim_rows: false,
             vim_clipboard: false,
             vim_ctrl_keys: true,
+            task_home: Default::default(),
+            calendar_home: Default::default(),
+            note_home: Default::default(),
+            startup_task_home: false,
+            calendar_at_home: false,
         }
     }
 }

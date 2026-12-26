@@ -40,6 +40,7 @@ mod notes;
 mod pages;
 mod shortcuts;
 mod updates;
+pub(crate) use controls::{order_list, ListEdit};
 pub use updates::ask as ask_about_backups;
 #[cfg(test)]
 mod tests_window;

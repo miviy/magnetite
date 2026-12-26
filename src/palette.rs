@@ -402,6 +402,8 @@ enum Cmd {
     SaveNow,
     GoTasks,
     GoNotes,
+    TasksHome,
+    CalendarHome,
     NotesHome,
     Graph,
     Trash,
@@ -790,6 +792,8 @@ fn commands(st: &AppState) -> Vec<CmdInfo> {
     push(Cmd::FocusMode, fm.into(), "zen distraction free hide sidebar toggle", "\u{2728}", none(), keys(Shortcut::FocusMode));
     push(Cmd::GoTasks, "Go to Tasks".into(), "section todos switch", "\u{2714}", none(), keys(Shortcut::GoToTasks));
     push(Cmd::GoNotes, "Go to Notes".into(), "section notebooks markdown switch", "\u{1f4dd}", none(), keys(Shortcut::GoToNotes));
+    push(Cmd::TasksHome, "Tasks home".into(), "overview dashboard start today week lists", "\u{1f3e0}", none(), keys(Shortcut::TasksHome));
+    push(Cmd::CalendarHome, "Calendar home".into(), "overview dashboard start agenda today week upcoming", "\u{1f3e0}", none(), keys(Shortcut::CalendarHome));
     push(Cmd::NotesHome, "Notes home".into(), "all recent pinned starred notes notebooks overview start", "\u{1f3e0}", none(), keys(Shortcut::NotesHome));
     push(Cmd::Graph, "Show note graph".into(), "map links connections backlinks network web mind brain", "\u{1f578}", none(), keys(Shortcut::Graph));
     push(Cmd::Trash, "Open Trash".into(), "deleted notes folders restore recover undelete empty bin", "\u{1f5d1}", none(), none());
@@ -832,9 +836,9 @@ fn cmd_available(st: &AppState, c: Cmd) -> bool {
     let tasks = st.settings.tasks_section;
     let notes = st.settings.notes_section;
     match c {
-        Cmd::Go(_) | Cmd::View(_) | Cmd::NewTask | Cmd::NewList | Cmd::NewFolder | Cmd::NewTaskFolder | Cmd::ToggleCompleted | Cmd::Sort(_) | Cmd::GoTasks => tasks,
+        Cmd::Go(_) | Cmd::View(_) | Cmd::NewTask | Cmd::NewList | Cmd::NewFolder | Cmd::NewTaskFolder | Cmd::ToggleCompleted | Cmd::Sort(_) | Cmd::GoTasks | Cmd::TasksHome => tasks,
         Cmd::NewNote | Cmd::NewFile | Cmd::OpenFile | Cmd::GoNotes | Cmd::NotesHome | Cmd::Graph | Cmd::Trash | Cmd::ReloadNotes | Cmd::NoteHistory | Cmd::PrintNote | Cmd::InsertDrawing | Cmd::PinNote | Cmd::StarNote => notes,
-        Cmd::GoCalendar | Cmd::NewEvent | Cmd::ImportCalendar | Cmd::SubscribeCalendar | Cmd::ExportCalendar => st.settings.calendar_section,
+        Cmd::GoCalendar | Cmd::CalendarHome | Cmd::NewEvent | Cmd::ImportCalendar | Cmd::SubscribeCalendar | Cmd::ExportCalendar => st.settings.calendar_section,
         _ => true,
     }
 }
@@ -1424,6 +1428,11 @@ fn run_command(st: &mut AppState, c: Cmd) {
         }
         Cmd::GoTasks => st.section = Section::Tasks,
         Cmd::GoNotes => st.section = Section::Notes,
+        Cmd::TasksHome => st.go_task_home(),
+        Cmd::CalendarHome => {
+            st.section = Section::Calendar;
+            crate::views::calendar::planner::set_home(st, true);
+        }
         Cmd::NotesHome => {
             st.section = Section::Notes;
             st.notes_ui.request_home = Some(String::new());

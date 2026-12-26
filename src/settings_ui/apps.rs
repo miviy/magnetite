@@ -22,8 +22,16 @@ pub(super) fn tasks(ui: &mut Ui, s: &mut Settings, d: &Settings) {
         section_off(ui, "Tasks", &mut s.tasks_section);
     }
     group(ui, "Lists", |ui| {
-        let help = "The list Tasks shows when Magnetite opens.";
-        row(ui, "Open on startup", Some(help), &mut s.startup_list, d.startup_list, |ui, v| choice(ui, v, &Smart::ALL, Smart::label));
+        let help = "The page or list Tasks shows when Magnetite opens.";
+        // `None`: the home page.
+        let start = |s: &Settings| (!s.startup_task_home).then_some(s.startup_list);
+        let options: Vec<Option<Smart>> = std::iter::once(None).chain(Smart::ALL.map(Some)).collect();
+        let mut at = start(s);
+        row(ui, "Open on startup", Some(help), &mut at, start(d), |ui, v| choice(ui, v, &options, |o| o.map_or("Home", Smart::label)));
+        if at != start(s) {
+            s.startup_task_home = at.is_none();
+            s.startup_list = at.unwrap_or(s.startup_list);
+        }
         let help = "How tasks are laid out. The switcher above the tasks changes it too.";
         row(ui, "Task view", Some(help), &mut s.view, d.view, |ui, v| choice(ui, v, &ViewMode::ALL, ViewMode::label));
         let help = "Manual keeps the order you drag tasks into.";
@@ -194,10 +202,16 @@ pub(super) fn calendar(ui: &mut Ui, s: &mut Settings, d: &Settings, jump: &mut J
         section_off(ui, "Calendar", &mut s.calendar_section);
     }
     group(ui, "Views", |ui| {
-        row(ui, "Open in", Some("The view the calendar opens in."), &mut s.calendar_view, d.calendar_view, |ui, v| {
-            let options: Vec<(CalendarView, &str, &str)> = CalendarView::ALL.iter().map(|c| (*c, c.label(), "")).collect();
-            menu(ui, v, &options)
-        });
+        let help = "The page or view the calendar opens in. It also remembers the one you used last.";
+        // `None`: the home page.
+        let view = |s: &Settings| (!s.calendar_at_home).then_some(s.calendar_view);
+        let options: Vec<Option<CalendarView>> = std::iter::once(None).chain(CalendarView::ALL.map(Some)).collect();
+        let mut at = view(s);
+        row(ui, "Open in", Some(help), &mut at, view(d), |ui, v| choice(ui, v, &options, |o| o.map_or("Home", CalendarView::label)));
+        if at != view(s) {
+            s.calendar_at_home = at.is_none();
+            s.calendar_view = at.unwrap_or(s.calendar_view);
+        }
         let help = "Off shows Monday to Friday, with more room for each day.";
         switch_row(ui, "Weekends in Week view", Some(help), &mut s.calendar_weekends, d.calendar_weekends);
     });

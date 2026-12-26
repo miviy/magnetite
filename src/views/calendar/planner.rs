@@ -166,13 +166,17 @@ fn load_state(ctx: &egui::Context, st: &AppState) -> CalState {
     let mut cs = ctx.data(|d| d.get_temp::<CalState>(EId::new(STATE_ID))).unwrap_or_else(|| {
         let mut cs = CalState::new(st.today);
         if let Some(day) = st.cal.selected_day { cs.go_today(day); }
-        cs.mode = match st.settings.calendar_view {
-            CalendarView::Day => CalMode::Day,
-            CalendarView::Week => CalMode::Week,
-            CalendarView::Month => CalMode::Month,
-        };
         cs
     });
+    // Also when it was changed in Settings since the last frame.
+    let mode = match st.settings.calendar_view {
+        CalendarView::Day => CalMode::Day,
+        CalendarView::Week => CalMode::Week,
+        CalendarView::Month => CalMode::Month,
+    };
+    if cs.mode != mode {
+        cs.set_mode(mode);
+    }
     cs.planner = true;
     cs.work_week = !st.settings.calendar_weekends;
     cs.follow_today(st.today, st.settings.week_starts_monday);
@@ -204,6 +208,14 @@ fn store_state(ctx: &egui::Context, st: &mut AppState, cs: CalState) {
 // Centre
 // ===========================================================================
 
+/// Show the home page, or go back to the days.
+pub fn set_home(st: &mut AppState, on: bool) {
+    if st.settings.calendar_at_home != on {
+        st.settings.calendar_at_home = on;
+        st.settings_dirty = true;
+    }
+}
+
 pub fn central(ui: &mut egui::Ui, st: &mut AppState) {
     let ctx = ui.ctx().clone();
     let monday = st.settings.week_starts_monday;
@@ -214,9 +226,16 @@ pub fn central(ui: &mut egui::Ui, st: &mut AppState) {
     if let Some(day) = st.cal.jump_to.take() {
         cs.select(day, monday);
         cs.anchor = day;
+        set_home(st, false);
     }
     if std::mem::take(&mut st.cal.request_import) {
         start_import(&ctx, st);
+    }
+    if st.settings.calendar_at_home {
+        super::home::show(ui, st, &mut cs, &pal);
+        editor::new_event_popup(&ctx, st, &pal);
+        store_state(&ctx, st, cs);
+        return;
     }
     let enter = super::keyboard(&ctx, st, &mut cs, monday);
     if enter || std::mem::take(&mut st.cal.request_new_event) {
@@ -247,7 +266,7 @@ pub fn central(ui: &mut egui::Ui, st: &mut AppState) {
 }
 
 /// A new event on `day` at the next free hour (today) or the day's start hour.
-fn default_new(st: &AppState, day: NaiveDate, pos: Pos2) -> NewAt {
+pub(super) fn default_new(st: &AppState, day: NaiveDate, pos: Pos2) -> NewAt {
     let start = if day == st.today {
         events::next_hour(st.now)
     } else {
@@ -255,6 +274,18 @@ fn default_new(st: &AppState, day: NaiveDate, pos: Pos2) -> NewAt {
         day.and_time(NaiveTime::from_hms_opt(hour, 0, 0).unwrap_or(NaiveTime::MIN))
     };
     NewAt::timed(start, start + Duration::minutes(i64::from(st.settings.calendar_event_minutes)), pos)
+}
+
+/// Day, Week and Month (none of them `current` on the home page). Returns
+/// the one that was picked.
+pub(super) fn mode_switch(ui: &mut egui::Ui, current: Option<CalMode>) -> Option<CalMode> {
+    let mut mode = current;
+    let options = [
+        (Some(CalMode::Day), "Day", "Day view (D)".to_owned()),
+        (Some(CalMode::Week), "Week", "Week view (W)".to_owned()),
+        (Some(CalMode::Month), "Month", "Month view (M)".to_owned()),
+    ];
+    widgets::segmented(ui, &mut mode, &options, false).then_some(mode).flatten()
 }
 
 fn header(ui: &mut egui::Ui, st: &mut AppState, cs: &mut CalState, monday: bool, pal: &Palette) {
@@ -295,13 +326,7 @@ fn header(ui: &mut egui::Ui, st: &mut AppState, cs: &mut CalState, monday: bool,
     let actions = |ui: &mut egui::Ui, cs: &mut CalState, st: &mut AppState| {
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
             ui.spacing_mut().item_spacing.x = 6.0;
-            let mut mode = cs.mode;
-            let options = [
-                (CalMode::Day, "Day", "Day view (D)".to_owned()),
-                (CalMode::Week, "Week", "Week view (W)".to_owned()),
-                (CalMode::Month, "Month", "Month view (M)".to_owned()),
-            ];
-            if widgets::segmented(ui, &mut mode, &options, false) {
+            if let Some(mode) = mode_switch(ui, Some(cs.mode)) {
                 cs.set_mode(mode);
             }
             if cs.mode == CalMode::Month && !compact {
@@ -338,6 +363,11 @@ pub fn sidebar(ui: &mut egui::Ui, st: &mut AppState) {
     let pal = theme::palette(ui, &st.settings);
     crate::reorder::scrolled(ui, "magnetite.planner.sidebar", |ui| {
         ui.spacing_mut().item_spacing.y = 2.0;
+        let home = widgets::nav_row(ui, st.settings.calendar_at_home, widgets::NavMark::Icon(Icon::Home, None), "Home", None, 0.0, pal.accent);
+        if home.on_hover_text(st.keymap.tip("The days ahead on one page", crate::shortcuts::Action::CalendarHome)).clicked() {
+            set_home(st, true);
+        }
+        ui.add_space(8.0);
         mini_month(ui, st, &mut cs, &pal);
         ui.add_space(10.0);
         calendars(ui, st, &pal);
@@ -378,12 +408,14 @@ fn mini_month(ui: &mut egui::Ui, st: &mut AppState, cs: &mut CalState, pal: &Pal
     let grid_start = week_start(shown, monday);
     let (vis_start, vis_days) = cs.range(monday);
     let text = ui.visuals().text_color();
+    // The home page shows no period of the calendar's.
+    let at_home = st.settings.calendar_at_home;
     for i in 0..42 {
         let d = add_days(grid_start, i as i64);
         let (row, col) = (i / 7, i % 7);
         let r = Rect::from_min_size(egui::pos2(left + col as f32 * cell, rect.top() + (row + 1) as f32 * cell), egui::vec2(cell, cell));
         let resp = ui.interact(r, EId::new(("magnetite.mini", i)), Sense::click());
-        if in_range(d, vis_start, vis_days) && cs.mode != CalMode::Month {
+        if in_range(d, vis_start, vis_days) && cs.mode != CalMode::Month && !at_home {
             painter.rect_filled(r.shrink(1.0), theme::radius(), pal.accent.gamma_multiply(0.12));
         }
         let c = r.center();
@@ -394,7 +426,7 @@ fn mini_month(ui: &mut egui::Ui, st: &mut AppState, cs: &mut CalState, pal: &Pal
         } else if resp.hovered() {
             painter.circle_filled(c, radius, ui.visuals().widgets.hovered.weak_bg_fill);
         }
-        if d == cs.selected && !is_today {
+        if d == cs.selected && !is_today && !at_home {
             painter.circle_stroke(c, radius, Stroke::new(1.3, pal.accent));
         }
         let color = if is_today {
@@ -410,6 +442,7 @@ fn mini_month(ui: &mut egui::Ui, st: &mut AppState, cs: &mut CalState, pal: &Pal
             cs.anchor = d;
             cs.mini = None;
             st.selected_event = None;
+            set_home(st, false);
         }
     }
 }

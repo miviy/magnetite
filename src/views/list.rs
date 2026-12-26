@@ -82,7 +82,8 @@ enum Grouping {
 fn grouping_for(sel: &Selection, store: &TaskStore) -> Grouping {
     match sel {
         Selection::List(id) if store.list(*id).is_some_and(|l| !l.folders.is_empty()) => Grouping::ByFolder(*id),
-        Selection::Smart(Smart::Today) => Grouping::Today,
+        // The home page is drawn by `views::home`.
+        Selection::Home | Selection::Smart(Smart::Today) => Grouping::Today,
         Selection::Smart(Smart::Upcoming) => Grouping::ByDay,
         Selection::Smart(Smart::Completed) => Grouping::ByCompletion,
         Selection::List(_) | Selection::TaskFolder { .. } => Grouping::Plain,
@@ -504,7 +505,7 @@ fn empty_message(sel: &Selection, new_task_keys: &str) -> (String, String) {
         format!("Press {new_task_keys} to add a task")
     };
     match sel {
-        Selection::Smart(Smart::Today) => ("Nothing due today".into(), add),
+        Selection::Home | Selection::Smart(Smart::Today) => ("Nothing due today".into(), add),
         Selection::Smart(Smart::Upcoming) => ("Nothing due in the next 7 days".into(), add),
         Selection::Smart(Smart::All) => ("No open tasks".into(), add),
         Selection::Smart(Smart::Important) => {
@@ -785,6 +786,7 @@ fn hidden_completed_count(st: &AppState) -> usize {
 fn scroll_salt(sel: &Selection) -> egui::Id {
     let base = egui::Id::new("tempo.list.scroll");
     match sel {
+        Selection::Home => base.with("home"),
         Selection::Smart(s) => base.with(("smart", *s)),
         Selection::List(id) => base.with(("list", *id)),
         Selection::Folder(id) => base.with(("folder", *id)),

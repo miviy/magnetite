@@ -10,7 +10,7 @@ use super::controls::{
 };
 use super::SettingsTab;
 use crate::caret::{self, Shape, Tint};
-use crate::customize::{LayoutItem, NoteNav, SidebarLayout, TaskNav};
+use crate::customize::{CalendarHome, HomeSection, NoteHome, TaskHome, LayoutItem, NoteNav, SidebarLayout, TaskNav};
 use crate::icons::{self, Icon};
 use crate::model::{Settings, StartSection, ThemeChoice, SCROLL_SPEED, TOAST_SECS, TOOLTIP_DELAY_MS};
 use crate::theme::{self, Density, Theme, Token, THEMES};
@@ -479,6 +479,9 @@ pub(super) fn layout(ui: &mut Ui, s: &mut Settings, d: &Settings, jump: &mut Jum
     notice(ui, "The sidebar button and Settings always stay in the top bar. Keyboard shortcuts are on the Shortcuts page.");
     layout_group::<TaskNav>(ui, "Tasks sidebar", &mut s.task_sidebar, &d.task_sidebar, |i| i.icon());
     layout_group::<NoteNav>(ui, "Notes sidebar", &mut s.note_sidebar, &d.note_sidebar, |i| i.icon());
+    home_group::<TaskHome>(ui, "Tasks home page", s);
+    home_group::<CalendarHome>(ui, "Calendar home page", s);
+    home_group::<NoteHome>(ui, "Notes home page", s);
     ui.horizontal_wrapped(|ui| {
         ui.label("Formatting tools for notes are on the");
         jump.link(ui, "Notes page", SettingsTab::Notes, Some("Toolbar tools"));
@@ -499,6 +502,25 @@ fn layout_group<T: LayoutItem>(ui: &mut Ui, title: &str, layout: &mut SidebarLay
         let restore = ui.add_enabled_ui(layout != default, |ui| button(ui, &format!("Restore the {}", title.to_lowercase()))).inner;
         if restore.on_disabled_hover_text("It has its default items and order").clicked() {
             *layout = default.clone();
+        }
+        super::controls::target(ui, title, ui.min_rect());
+    });
+}
+
+/// The sections of a home page, as in the page's own Customize menu.
+fn home_group<S: HomeSection>(ui: &mut Ui, title: &str, s: &mut Settings) {
+    group_title(ui, title, Some("Empty sections stay out of the way. The arrows change their order."));
+    card(ui, |ui| {
+        ui.push_id(title, |ui| {
+            if let Some(layout) = crate::home::sections_list::<S>(ui, s) {
+                *S::layout_mut(s) = layout;
+            }
+        });
+        ui.add_space(8.0);
+        let changed = *S::layout(s) != SidebarLayout::default();
+        let restore = ui.add_enabled_ui(changed, |ui| button(ui, &format!("Restore the {}", title.to_lowercase()))).inner;
+        if restore.on_disabled_hover_text("It has its default sections and order").clicked() {
+            *S::layout_mut(s) = SidebarLayout::default();
         }
         super::controls::target(ui, title, ui.min_rect());
     });
