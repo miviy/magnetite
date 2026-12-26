@@ -325,6 +325,8 @@ pub struct NotesUi {
     /// The pass in which the open note's or document's editor was last
     /// drawn: only then can what was typed into it settle.
     pub editor_pass: Option<u64>,
+    /// The last pass this page was looked after in (see `tick`).
+    page_pass: Option<u64>,
 }
 
 /// A file chooser asking for an image, and what it is for.
@@ -396,11 +398,26 @@ impl Default for NotesUi {
             request_home: None,
             request_keep: None,
             editor_pass: None,
+            page_pass: None,
         }
     }
 }
 
 impl NotesUi {
+    /// Trade what belongs to the page (the open note, what is asked of it,
+    /// the places visited) with another pane's (`crate::split`). The rest
+    /// is the sidebar's, and shared: the tree, the trash, copies being made.
+    pub fn swap_page(&mut self, other: &mut Self) {
+        macro_rules! swap_fields {
+            ($($field:ident),* $(,)?) => { $(std::mem::swap(&mut self.$field, &mut other.$field);)* };
+        }
+        swap_fields!(
+            request_new, request_history, request_graph, request_print, request_print_outside, request_nav, request_open,
+            request_note, request_home, request_keep, request_drawing, leave_waits, leave_queued, outline, title_buf,
+            title_for, title_focus, conflict_warned, home, history, linked_from, graph, pinch, trail, editor_pass, page_pass,
+        );
+    }
+
     /// How Markdown is read changed (`markdown::set_highlighting`).
     pub fn read_again(&mut self) {
         self.outline.stale = true;
@@ -501,6 +518,8 @@ enum Action {
     InsertDrawing,
     /// Open a note with the caret at a char index (a link to the open note).
     OpenAt(String, usize),
+    /// Open a note in the other pane of a split screen.
+    OpenBeside(String),
     /// Create the note a link inserted from the suggestions names.
     CreateLinked(String),
     RetryLinks,
@@ -767,15 +786,23 @@ fn leave(ui: &egui::Ui, st: &mut AppState, editing: bool) {
 // Per-frame housekeeping
 // ---------------------------------------------------------------------------
 
-/// Runs once per pass (from whichever of `sidebar` / `central` comes first;
-/// the sidebar is hidden in focus mode).
+/// Runs once per pass for each page (from whichever of `sidebar` / `central`
+/// comes first; the sidebar is hidden in focus mode).
 fn tick(ui: &egui::Ui, st: &mut AppState) {
     let ctx = ui.ctx();
-    let pass = ctx.cumulative_pass_nr();
-    if st.notes_ui.last_pass == Some(pass) {
-        return;
+    let pass = Some(ctx.cumulative_pass_nr());
+    if st.notes_ui.last_pass != pass {
+        st.notes_ui.last_pass = pass;
+        tick_shared(ctx, st);
     }
-    st.notes_ui.last_pass = Some(pass);
+    if st.notes_ui.page_pass != pass {
+        st.notes_ui.page_pass = pass;
+        tick_page(ctx, st);
+    }
+}
+
+/// What the panes of a split screen share.
+fn tick_shared(ctx: &egui::Context, st: &mut AppState) {
 
     // Reap finished helper processes (file manager launches) without blocking.
     let mut failed = Vec::new();
@@ -822,7 +849,10 @@ fn tick(ui: &egui::Ui, st: &mut AppState) {
         outside::choose(ctx, st, dialog);
     }
     outside::tick(ctx, st, look, regained);
+    images_tick(ctx, st);
+}
 
+fn tick_page(ctx: &egui::Context, st: &mut AppState) {
     // A print asked for first is of the note open now (`leave` prints once
     // the page is drawn): what would take that note's place waits for it.
     // (New note waits in `leave` too.)
@@ -836,7 +866,6 @@ fn tick(ui: &egui::Ui, st: &mut AppState) {
             st.notes_ui.graph.shown = false;
         }
     }
-    images_tick(ctx, st);
 
     sync_open_note(st);
     // The canvas opens over the note, not over the graph.
@@ -849,7 +878,7 @@ fn tick(ui: &egui::Ui, st: &mut AppState) {
     }
     // A mouse's back and forward buttons work like the shortcuts (and are
     // gone to after the page is drawn, in `leave`).
-    if !st.notes_ui.show_trash && st.notes_ui.drawing.is_none() && st.item_settings.is_none() && st.confirm.is_none() && !st.palette.open {
+    if !st.split.away() && !st.notes_ui.show_trash && st.notes_ui.drawing.is_none() && st.item_settings.is_none() && st.confirm.is_none() && !st.palette.open {
         let (back, forward) = ctx.input(|i| {
             (i.pointer.button_pressed(egui::PointerButton::Extra1), i.pointer.button_pressed(egui::PointerButton::Extra2))
         });
@@ -878,6 +907,14 @@ pub(crate) fn images_tick(ctx: &egui::Context, st: &mut AppState) {
     let Some(pick) = st.notes_ui.image_pick.as_ref() else { return };
     let Some(result) = crate::feeds::poll(&pick.rx) else { return };
     let Some(pick) = st.notes_ui.image_pick.take() else { return };
+    if st.only_beside(&pick.note) {
+        st.in_other(|st| image_picked(ctx, st, pick, result));
+    } else {
+        image_picked(ctx, st, pick, result);
+    }
+}
+
+fn image_picked(ctx: &egui::Context, st: &mut AppState, pick: ImagePick, result: Option<crate::feeds::Picked>) {
     if let Some(Ok(Some(path))) = result {
         st.editor.chosen(pick.purpose.mark());
         let storage = st.settings.image_storage;
@@ -904,6 +941,10 @@ fn add_images(ctx: &egui::Context, st: &mut AppState, note: String, files: Vec<P
 /// Put a finished image copy into its note: at the caret, or as the new
 /// file of an image that was missing.
 fn finish_import(st: &mut AppState, done: Done) {
+    if st.only_beside(&done.note) {
+        st.in_other(|st| finish_import(st, done));
+        return;
+    }
     let drawing = done.source == Path::new(DRAWING_NAME);
     let added = put_import(st, done);
     if drawing {
@@ -1055,6 +1096,7 @@ fn rescan(st: &mut AppState, refresh_trash: bool) {
         nui.current_folder = None;
     }
     check_external_change(st);
+    st.in_other(check_external_change);
 }
 
 /// What the next look at the notes folder does, now.
@@ -1114,14 +1156,18 @@ fn check_external_change(st: &mut AppState) {
 /// Keep tree expansion, current folder and the title buffer in step with the
 /// open note (which can also be changed by the palette, links, etc.).
 fn sync_open_note(st: &mut AppState) {
+    // The sidebar follows the active pane.
+    let follow = !st.split.away();
     let nui = &mut st.notes_ui;
     let Some(note) = st.open_note.as_ref() else {
-        nui.revealed_for = None;
+        if follow {
+            nui.revealed_for = None;
+        }
         nui.title_for = None;
         nui.request_drawing = false;
         return;
     };
-    if nui.revealed_for.as_deref() != Some(note.rel.as_str()) {
+    if follow && nui.revealed_for.as_deref() != Some(note.rel.as_str()) {
         for a in ancestors(&note.rel) {
             if !nui.expanded.contains(a) {
                 nui.expanded.insert(a.to_string());
@@ -1642,6 +1688,10 @@ fn item_menu(ui: &mut egui::Ui, e: &NoteEntry, rc: &RowCtx, starred: Option<&[&s
         ui.separator();
     }
     if !e.is_dir {
+        if ui.button("Open beside").on_hover_text("Opens it in the other half of a split screen").clicked() {
+            actions.push(Action::OpenBeside(e.rel.clone()));
+            ui.close();
+        }
         mark_items(ui, &e.rel, rc.marks, ["", ""], actions);
         ui.separator();
     }
@@ -1936,12 +1986,12 @@ fn note_page(ui: &mut egui::Ui, st: &mut AppState) {
     let links_in_panel = wide && linking::panel_has_links(st);
     let strip = footer::reserve(ui, "note_footer", st, &pal, !links_in_panel, &mut actions);
 
-    egui::Panel::top("note_bar")
+    egui::Panel::top(crate::split::id("note_bar"))
         .resizable(false)
         .frame(egui::Frame::NONE.inner_margin(Margin { left: 0, right: 0, top: 0, bottom: 4 }))
         .show(ui, |ui| note_bar(ui, st, &pal, wide, &mut actions));
     if !st.notes_ui.link_problems.is_empty() {
-        egui::Panel::top("link_problems")
+        egui::Panel::top(crate::split::id("link_problems"))
             .resizable(false)
             .frame(egui::Frame::NONE.inner_margin(Margin { left: 0, right: 0, top: 2, bottom: 2 }))
             .show(ui, |ui| linking::problems_banner(ui, st, &pal, &mut actions));
@@ -1958,7 +2008,7 @@ fn note_page(ui: &mut egui::Ui, st: &mut AppState) {
     }
     let outline_in_panel = outline && wide && !st.notes_ui.outline.items.is_empty();
     if outline_in_panel || links_in_panel {
-        egui::Panel::right("note_outline")
+        egui::Panel::right(crate::split::id("note_outline"))
             .resizable(true)
             .default_size(210.0)
             .size_range(150.0..=360.0)
@@ -2138,7 +2188,7 @@ fn location(ui: &mut egui::Ui, st: &mut AppState, pal: &Palette, actions: &mut V
     }
     ui.add_space(12.0);
     format_chip(ui, note, st.settings.markdown_in_text, pal, actions);
-    let id = egui::Id::new(TITLE_ID);
+    let id = crate::split::id(TITLE_ID);
     let font = FontId::proportional(14.0);
     if nui.title_focus != TitleFocus::None {
         focus_text_edit(ui.ctx(), id, &nui.title_buf, nui.title_focus == TitleFocus::SelectAll);
@@ -2424,8 +2474,7 @@ fn apply(ui: &egui::Ui, st: &mut AppState, action: Action) {
             }
         }
         Action::OpenExternally(rel) => {
-            let affects_open = st.open_note.as_ref().is_some_and(|n| n.rel == rel);
-            if affects_open && !st.flush_note() {
+            if !st.flush_notes_in(&rel) {
                 return;
             }
             match st.notes.abs(&rel) {
@@ -2511,10 +2560,9 @@ fn apply(ui: &egui::Ui, st: &mut AppState, action: Action) {
         Action::Zoom(zoom) => st.set_note_zoom(zoom),
         Action::JumpTo(c) => editor::jump_to(&mut st.editor, c),
         Action::OpenAt(rel, at) => {
-            if open_note(st, &rel) {
-                editor::jump_to(&mut st.editor, at);
-            }
+            open_note_then(st, &rel, |st| editor::jump_to(&mut st.editor, at));
         }
+        Action::OpenBeside(rel) => st.split.ask(crate::split::Request::OpenBeside(rel)),
         Action::CreateLinked(dest) => linking::create_linked(st, &dest),
         Action::RetryLinks => linking::retry(st),
         Action::DismissLinkProblems => st.notes_ui.link_problems.clear(),
@@ -2560,6 +2608,19 @@ fn open_note(st: &mut AppState, rel: &str) -> bool {
     }
     commit_title(st);
     st.open_note(rel)
+}
+
+/// Open a note, in the pane that shows it if one does, and do `then` there.
+pub(crate) fn open_note_then(st: &mut AppState, rel: &str, then: impl FnOnce(&mut AppState)) {
+    // (Opening it can show that the other pane has to keep it.)
+    if !st.shown_beside(rel) && open_note(st, rel) {
+        return then(st);
+    }
+    if st.shown_beside(rel) {
+        st.in_other(then);
+        // Which makes that pane the active one.
+        open_note(st, rel);
+    }
 }
 
 /// Expand `folder` and its ancestors and make it the current folder.
@@ -2814,7 +2875,7 @@ fn commit_rename(st: &mut AppState) {
 }
 
 /// Rename the open note's file from the title field.
-fn commit_title(st: &mut AppState) {
+pub(crate) fn commit_title(st: &mut AppState) {
     let Some(note) = st.open_note.as_ref() else { return };
     if st.notes_ui.title_for.as_deref() != Some(note.rel.as_str()) {
         return; // the buffer belongs to another note
@@ -3039,22 +3100,6 @@ fn path_changed(st: &mut AppState, old: &str, new: &str) {
     };
     moved.push((old.to_owned(), new.to_owned()));
     let nui = &mut st.notes_ui;
-    if let Some(n) = st.open_note.as_mut() {
-        if let Some(r) = rewrite_rel(old, new, &n.rel) {
-            // Pictures still to go into it get links for where it is now.
-            st.editor.note_moved(&n.rel, &r, &moved);
-            n.rel = r;
-            nui.title_for = None; // resync the title field with the (sanitised) new name
-            // Its folders were re-keyed below / revealed by the caller; don't
-            // re-reveal (that would steal the caller's scroll target).
-            nui.revealed_for = Some(n.rel.clone());
-            nui.conflict_warned = None;
-            nui.outline.stale = true;
-        } else {
-            // It stayed, but pictures waiting to go into it may have moved.
-            st.editor.note_moved(&n.rel, &n.rel, &moved);
-        }
-    }
     // Images being added, or chosen, for a note that moved go with it.
     for (from, to) in &moved {
         nui.imports.follow(from, to);
@@ -3078,6 +3123,77 @@ fn path_changed(st: &mut AppState, old: &str, new: &str) {
             }
         }
     }
+    if nui.expanded.iter().any(|k| rewrite_rel(old, new, k).is_some()) {
+        nui.expanded = nui.expanded.drain().map(|k| rewrite_rel(old, new, &k).unwrap_or(k)).collect();
+    }
+    if let Some(r) = nui.current_folder.as_deref().and_then(|f| rewrite_rel(old, new, f)) {
+        nui.current_folder = Some(r);
+    }
+    if let Some(r) = nui.new_folder.as_ref().and_then(|f| rewrite_rel(old, new, &f.parent)) {
+        if let Some(f) = nui.new_folder.as_mut() {
+            f.parent = r;
+        }
+    }
+    if nui.rename.as_ref().is_some_and(|r| rewrite_rel(old, new, &r.rel).is_some()) {
+        nui.rename = None;
+    }
+    if let Some(r) = nui.scroll_to.as_deref().and_then(|t| rewrite_rel(old, new, t)) {
+        nui.scroll_to = Some(r);
+    }
+    linking::problems_moved(nui, old, new);
+    let reload = page_moved(st, old, new, &moved, &rewrites);
+    let reload_beside = st.in_other(|st| page_moved(st, old, new, &moved, &rewrites));
+
+    // Tasks link notes by path: keep those links working.
+    let mut changed = false;
+    for t in st.store.tasks.iter_mut() {
+        if let Some(np) = t.note.as_deref().and_then(|p| rewrite_rel(old, new, p)) {
+            t.note = Some(np);
+            changed = true;
+        }
+    }
+    if changed {
+        st.store.dirty = true;
+    }
+    // So do deleted tasks waiting in an Undo toast.
+    for t in st.toasts.iter_mut().filter_map(|toast| toast.undo_task.as_mut()) {
+        if let Some(np) = t.note.as_deref().and_then(|p| rewrite_rel(old, new, p)) {
+            t.note = Some(np);
+        }
+    }
+    linking::image_links_after(st, &files, new);
+    if reload {
+        check_external_change(st);
+    }
+    if reload_beside == Some(true) {
+        st.in_other(check_external_change);
+    }
+}
+
+/// [`path_changed`] for one page: its open note, and where it has been.
+/// `rewrites`: the links the move changed on disk. Returns whether the note
+/// is to be read from disk again.
+fn page_moved(st: &mut AppState, old: &str, new: &str, moved: &[(String, String)], rewrites: &[attach::LinkRewrite]) -> bool {
+    let follow = !st.split.away();
+    let nui = &mut st.notes_ui;
+    if let Some(n) = st.open_note.as_mut() {
+        if let Some(r) = rewrite_rel(old, new, &n.rel) {
+            // Pictures still to go into it get links for where it is now.
+            st.editor.note_moved(&n.rel, &r, moved);
+            n.rel = r;
+            nui.title_for = None; // resync the title field with the (sanitised) new name
+            // Its folders were re-keyed below / revealed by the caller; don't
+            // re-reveal (that would steal the caller's scroll target).
+            if follow {
+                nui.revealed_for = Some(n.rel.clone());
+            }
+            nui.conflict_warned = None;
+            nui.outline.stale = true;
+        } else {
+            // It stayed, but pictures waiting to go into it may have moved.
+            st.editor.note_moved(&n.rel, &n.rel, moved);
+        }
+    }
     let mut reload = false;
     if let Some(n) = st.open_note.as_mut() {
         match rewrites.iter().find(|r| r.rel == n.rel) {
@@ -3098,24 +3214,7 @@ fn path_changed(st: &mut AppState, old: &str, new: &str) {
             None => {}
         }
     }
-    if nui.expanded.iter().any(|k| rewrite_rel(old, new, k).is_some()) {
-        nui.expanded = nui.expanded.drain().map(|k| rewrite_rel(old, new, &k).unwrap_or(k)).collect();
-    }
-    if let Some(r) = nui.current_folder.as_deref().and_then(|f| rewrite_rel(old, new, f)) {
-        nui.current_folder = Some(r);
-    }
     nui.home.follow(old, new);
-    if let Some(r) = nui.new_folder.as_ref().and_then(|f| rewrite_rel(old, new, &f.parent)) {
-        if let Some(f) = nui.new_folder.as_mut() {
-            f.parent = r;
-        }
-    }
-    if nui.rename.as_ref().is_some_and(|r| rewrite_rel(old, new, &r.rel).is_some()) {
-        nui.rename = None;
-    }
-    if let Some(r) = nui.scroll_to.as_deref().and_then(|t| rewrite_rel(old, new, t)) {
-        nui.scroll_to = Some(r);
-    }
     if let Some(r) = nui.request_print.as_deref().and_then(|t| rewrite_rel(old, new, t)) {
         nui.request_print = Some(r);
     }
@@ -3124,30 +3223,13 @@ fn path_changed(st: &mut AppState, old: &str, new: &str) {
     }
     nui.trail.follow(old, new);
     graph::follow(nui, old, new);
-    linking::problems_moved(nui, old, new);
-
-    // Tasks link notes by path: keep those links working.
-    let mut changed = false;
-    for t in st.store.tasks.iter_mut() {
-        if let Some(np) = t.note.as_deref().and_then(|p| rewrite_rel(old, new, p)) {
-            t.note = Some(np);
-            changed = true;
+    // A task still being typed can be for a note too.
+    if let Some(new_task) = st.new_task.as_mut() {
+        if let Some(np) = new_task.task.note.as_deref().and_then(|p| rewrite_rel(old, new, p)) {
+            new_task.task.note = Some(np);
         }
     }
-    if changed {
-        st.store.dirty = true;
-    }
-    // So do deleted tasks waiting in an Undo toast, and a task still being typed.
-    let undo = st.toasts.iter_mut().filter_map(|toast| toast.undo_task.as_mut());
-    for t in undo.chain(st.new_task.as_mut().map(|new| &mut new.task)) {
-        if let Some(np) = t.note.as_deref().and_then(|p| rewrite_rel(old, new, p)) {
-            t.note = Some(np);
-        }
-    }
-    linking::image_links_after(st, &files, new);
-    if reload {
-        check_external_change(st);
-    }
+    reload
 }
 
 fn request_move(st: &mut AppState, rel: String, dest: String, at: Option<At<String>>) {
@@ -3195,6 +3277,10 @@ fn follow_question(st: &mut AppState, old: &str, new: &str) {
 /// The person agreed to the move `st.confirm` asks about.
 pub(crate) fn confirm_move(st: &mut AppState, copy_images: bool) {
     let Some(ConfirmAction::MoveNote { rel, .. }) = st.confirm.as_ref().map(|c| &c.action) else { return };
+    if st.note_beside().is_some_and(|n| n.rel == *rel) {
+        st.in_other(|st| confirm_move(st, copy_images));
+        return;
+    }
     // While the question is still there to follow the save.
     if let Some(before) = st.open_note.as_ref().filter(|n| n.rel == *rel).map(|n| n.saved_hash) {
         if !st.flush_note() {
@@ -3329,10 +3415,12 @@ fn handle_link(ui: &egui::Ui, st: &mut AppState, raw: &str) {
         } else if is_within(&rel, super::store::TRASH_DIR) {
             // Not a missing note: don't create a blank one in its place.
             st.toast(format!("\u{201c}{}\u{201d} is in the trash. Restore it to follow this link.", link_stem(&target.path)));
-        } else if open_note(st, &rel) {
-            if let Some(anchor) = target.anchor.as_deref() {
-                jump_to_anchor(st, anchor);
-            }
+        } else {
+            open_note_then(st, &rel, |st| {
+                if let Some(anchor) = target.anchor.as_deref() {
+                    jump_to_anchor(st, anchor);
+                }
+            });
         }
         return;
     }

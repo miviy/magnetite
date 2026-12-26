@@ -36,6 +36,7 @@ mod settings_ui;
 mod shell;
 mod shortcuts;
 mod spell;
+mod split;
 mod state;
 mod storage;
 mod theme;

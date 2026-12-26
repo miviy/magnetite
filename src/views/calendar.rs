@@ -25,7 +25,7 @@ use std::sync::Arc;
 use chrono::{Datelike, Duration, NaiveDate, NaiveTime, Weekday};
 use eframe::egui::{
     self, text::LayoutJob, text::TextWrapping, Align, Align2, Color32, CursorIcon, FontId, Galley,
-    Id as EId, Key, LayerId, Layout, Modifiers, Order, Pos2, Rect, RichText, Sense, Stroke, StrokeKind, TextFormat,
+    Key, LayerId, Layout, Modifiers, Order, Pos2, Rect, RichText, Sense, Stroke, StrokeKind, TextFormat,
     UiBuilder,
 };
 
@@ -667,7 +667,7 @@ struct Acts {
 pub fn show(ui: &mut egui::Ui, st: &mut AppState) {
     let ctx = ui.ctx().clone();
     let monday = st.settings.week_starts_monday;
-    let sid = EId::new("tempo_calendar_state");
+    let sid = crate::split::id("tempo_calendar_state");
     let mut cs = ctx.data(|d| d.get_temp::<CalState>(sid)).unwrap_or_else(|| CalState::new(st.today));
     cs.follow_today(st.today, monday);
     let pal = theme::palette(ui, &st.settings);
@@ -1061,7 +1061,7 @@ pub(crate) fn drag_preview(ctx: &egui::Context, galley: Arc<Galley>, bar: Color3
     let Some(p) = ctx.pointer_interact_pos() else { return };
     let size = egui::vec2(galley.size().x + 18.0, CHIP_H + 4.0);
     let r = Rect::from_min_size(p + egui::vec2(-size.x * 0.5, -size.y * 0.5), size);
-    let painter = ctx.layer_painter(LayerId::new(Order::Tooltip, EId::new("cal_drag_preview")));
+    let painter = ctx.layer_painter(LayerId::new(Order::Tooltip, crate::split::id("cal_drag_preview")));
     painter.rect(r.translate(egui::vec2(0.0, 2.0)), theme::radius(), Color32::from_black_alpha(40), Stroke::NONE, StrokeKind::Inside);
     painter.rect(r, theme::radius(), pal.card, Stroke::new(1.0, pal.border), StrokeKind::Inside);
     layout::accent_stripe(&painter, r, bar);
@@ -1119,7 +1119,7 @@ fn chip(
     pal: &Palette,
     acts: &mut Acts,
 ) {
-    let eid = EId::new(("cal_chip", id, ghost, day));
+    let eid = crate::split::id(("cal_chip", id, ghost, day));
     let sense = if ghost { Sense::click() } else { Sense::click_and_drag() };
     let resp = ui.interact(r, eid, sense);
     let ring_c = layout::ring_center(r);
@@ -1225,7 +1225,7 @@ fn event_look(ui: &egui::Ui, color: Color32, solid: bool, alpha: f32) -> EventLo
 #[allow(clippy::too_many_arguments)]
 fn event_chip(ui: &mut egui::Ui, st: &mut AppState, e: &Entry, r: Rect, day: NaiveDate, faded: bool, pal: &Palette, acts: &mut Acts) {
     let Some(at) = e.event else { return };
-    let eid = EId::new(("cal_event", e.id, at, day));
+    let eid = crate::split::id(("cal_event", e.id, at, day));
     let read_only = event_at(st, e.idx, e.id).is_none_or(|ev| st.events.is_read_only(ev.calendar));
     let resp = ui.interact(r, eid, if read_only { Sense::click() } else { Sense::click_and_drag() });
     let dragging = resp.dragged();
@@ -1320,7 +1320,7 @@ fn month_grid(
     let other_month_fill = ui.visuals().extreme_bg_color.gamma_multiply(0.55);
     let weekend_fill = text_color.gamma_multiply(0.025);
     let hover_fill = ui.visuals().widgets.hovered.weak_bg_fill.gamma_multiply(0.35);
-    let base = EId::new("cal_month");
+    let base = crate::split::id("cal_month");
 
     let painter = ui.painter().clone();
     for (i, name) in weekday_names(monday).iter().enumerate() {
@@ -1406,7 +1406,7 @@ fn month_grid(
         if let Some(id) = day_panel(ui, st, cs, panel, entries, pal, acts) {
             // Details take their width from this view. Leave them closed if
             // that would push out the panel the next task is typed in.
-            let details = egui::containers::panel::PanelState::load(ui.ctx(), EId::new("detail")).map_or(360.0, |s| s.outer_rect.width());
+            let details = egui::containers::panel::PanelState::load(ui.ctx(), crate::split::id("detail")).map_or(360.0, |s| s.outer_rect.width());
             let left = Rect::from_min_max(avail.min, egui::pos2(avail.right() - details, avail.bottom()));
             if st.selected_task.is_some() || split_month_area(left, true).1.is_some() {
                 st.show_new_task(id);
@@ -1493,7 +1493,7 @@ fn day_panel(
         }
         // A fixed id: adding a task can open its details, which moves this panel
         // under the grid, and the field has to keep the cursor for the next one.
-        let field = egui::TextEdit::singleline(&mut cs.panel_text).id(EId::new(DAY_FIELD_ID));
+        let field = egui::TextEdit::singleline(&mut cs.panel_text).id(crate::split::id(DAY_FIELD_ID));
         let te = ui.add(field.hint_text(hint).desired_width(f32::INFINITY));
         let tip = if cs.planner {
             "Press Enter to add. A time like \u{201c}2pm\u{201d} or \u{201c}9\u{2013}10:15am\u{201d} sets when it happens; without one it lasts all day."
@@ -1626,7 +1626,7 @@ fn week_view(
     let text_color = ui.visuals().text_color();
     let hover_fill = ui.visuals().widgets.hovered.weak_bg_fill.gamma_multiply(0.35);
     let weekend_fill = text_color.gamma_multiply(0.025);
-    let base = EId::new("cal_week");
+    let base = crate::split::id("cal_week");
     let painter = ui.painter().clone();
     let mut sel_rect = None;
     let mut drop_col: Option<usize> = None;
@@ -1718,7 +1718,7 @@ fn week_view(
 
 /// A two-line task card in the week board.
 fn card(ui: &mut egui::Ui, st: &mut AppState, e: &Entry, r: Rect, date: NaiveDate, pal: &Palette, acts: &mut Acts) {
-    let eid = EId::new(("cal_card", e.id, e.ghost, date));
+    let eid = crate::split::id(("cal_card", e.id, e.ghost, date));
     let sense = if e.ghost { Sense::click() } else { Sense::click_and_drag() };
     let resp = ui.interact(r, eid, sense);
     let check_r = Rect::from_center_size(egui::pos2(r.left() + 14.0, r.top() + 13.0), egui::vec2(18.0, 18.0));
@@ -1860,11 +1860,14 @@ fn unscheduled_tray(ui: &mut egui::Ui, st: &mut AppState, count: usize, scope: S
     h.on_hover_text("Tasks without a due date. Drag one onto a day to schedule it, or drop a task here to remove its date.");
 }
 
+/// The popup for a new task.
+pub const QUICK_ADD_ID: &str = "cal_quick_add";
+
 fn quick_add_popup(ctx: &egui::Context, st: &mut AppState, cs: &mut CalState, pal: &Palette) {
     let Some(mut qa) = cs.quick_add.take() else { return };
     let mut keep = true;
     let mut submit = false;
-    let area = egui::Area::new(EId::new("cal_quick_add"))
+    let area = egui::Area::new(crate::split::id(QUICK_ADD_ID))
         .order(Order::Foreground)
         .fixed_pos(qa.pos)
         .constrain(true)
@@ -1945,7 +1948,7 @@ mod tests {
                     h.st.store.task_mut(id).unwrap().due = Some(date);
                 }
                 h.frames(3);
-                let base = EId::new("cal_month");
+                let base = egui::Id::new("cal_month");
                 assert!(h.rect(base.with(11usize)).height() < 54.0);
                 let more = h.rect(base.with(("more", 11usize)));
                 h.click(more.center(), egui::PointerButton::Primary);
@@ -1954,9 +1957,9 @@ mod tests {
                     assert_eq!(h.st.selected_task, Some(id));
                 } else if planner {
                     assert_eq!(h.st.settings.calendar_view, model::CalendarView::Day);
-                    assert!(h.has_widget(EId::new(("cal_chip", id, false, Some(date)))));
+                    assert!(h.has_widget(egui::Id::new(("cal_chip", id, false, Some(date)))));
                 } else {
-                    let cs = h.ctx.data(|d| d.get_temp::<CalState>(EId::new("tempo_calendar_state"))).unwrap();
+                    let cs = h.ctx.data(|d| d.get_temp::<CalState>(egui::Id::new("tempo_calendar_state"))).unwrap();
                     assert_eq!(cs.mode, CalMode::Week);
                     assert_eq!(cs.selected, date);
                     assert!(h.shows("Field notes"));
@@ -1981,15 +1984,15 @@ mod tests {
         task.reminder_fired = true;
 
         h.frames(3);
-        let chip = h.rect(EId::new(("cal_chip", id, false, Some(due))));
-        let cell = h.rect(EId::new("cal_month").with(17usize));
+        let chip = h.rect(egui::Id::new(("cal_chip", id, false, Some(due))));
+        let cell = h.rect(egui::Id::new("cal_month").with(17usize));
         h.drag(chip.center(), cell.center());
 
         let updated = h.st.store.task(id).unwrap();
         assert_eq!(updated.due, Some(target));
         assert_eq!(updated.reminder, target.and_hms_opt(8, 30, 0));
         assert!(!updated.reminder_fired);
-        assert!(h.has_widget(EId::new(("cal_chip", id, false, Some(target)))));
+        assert!(h.has_widget(egui::Id::new(("cal_chip", id, false, Some(target)))));
     }
     use crate::model::{RecurUnit, Recurrence};
 

@@ -1568,6 +1568,40 @@ copies and syncs with the note and never loses its other half.
 * While the canvas is open, `NotesUi::drawing` counts as an open dialog: shortcuts, going
   back and changing the folder wait for it.
 
+## Split screen (`split.rs`)
+
+Two panes in the content area, each on Tasks, Calendar or Notes. Not a tiling
+system: there are never more than two, always side by side.
+
+- `AppState`'s own fields are the *active* pane. The other one's wait in
+  `split.beside` and are swapped in (`in_other`) while it is drawn, saved or
+  followed through a rename. Pages need not know about panes, and without a
+  split the only cost is a check that there is none.
+- **A new field of `AppState`, `CalendarUi` or `NotesUi` that belongs to what one
+  page shows** (a selection, an open thing, half-typed text) goes in `Pane` and
+  `change_places`, or in `NotesUi::swap_page`. Data and caches stay shared.
+- **An id made with `Id::new` for something on a page** must be made with
+  `split::id`, or both panes share its focus, scroll place or drag. Ids made
+  from the page's `Ui` are apart already. Dialogs and the palette, of which
+  there is one, keep `Id::new`.
+- A note or outside document is open in one pane at a time (`note_to_open`,
+  `outside_to_open`). Showing one note twice would need two editors on one
+  text, with two carets, undo histories and saves to keep in step; it was left
+  out so that no edit can overwrite another.
+- The other pane is drawn without the frame's keys, text, dropped files and
+  `key_scopes`. `split::tick` runs before anything reads the input, and makes a
+  pane active when it is clicked, gets the focus by Tab, or has files dragged
+  over it.
+- What works on every open note (autosave, closing the window, files that
+  changed on disk, renames, link rewriting, the assistant's tools, the archive)
+  goes through `in_each`, or looks at `note_beside` too.
+- Panes change only through `split.ask`, at the start of the next frame. Closing
+  one waits for its editor to settle and saves first; if that fails, it stays
+  open. A drawing being made keeps its pane active until it is inserted or
+  closed.
+- `Resume` holds where both panes were. `split_ratio` keeps the divider's place;
+  below two `MIN_PANE`s one pane shows, with tabs.
+
 ## Home pages (`home.rs`, `views/home.rs`, `views/calendar/home.rs`, `notes/ui/home.rs`)
 
 * A home page is a list of sections: an enum per page in `customize.rs` (`TaskHome`,

@@ -1067,9 +1067,10 @@ impl LinkIndex {
 
     /// Bring the index up to date with the notes tree: rebuild the names
     /// when notes or old names changed and read the notes that changed on
-    /// disk since they were indexed. The open note is indexed from `open`
-    /// (its unsaved text). Returns whether anything changed.
-    pub(crate) fn refresh(&mut self, notes: &NoteStore, aliases: &BTreeMap<String, String>, open: Option<(&str, &str)>) -> bool {
+    /// disk since they were indexed. The notes open are indexed from `open`
+    /// (their unsaved text). Returns whether anything changed.
+    pub(crate) fn refresh<'a>(&mut self, notes: &NoteStore, aliases: &BTreeMap<String, String>, open: impl IntoIterator<Item = (&'a str, &'a str)>) -> bool {
+        let open: Vec<(&str, &str)> = open.into_iter().collect();
         self.seen_scan = notes.last_scan;
         let renamed = !self.built || names_key(&notes.entries, aliases) != self.names.key;
         if renamed {
@@ -1090,10 +1091,11 @@ impl LinkIndex {
             }
             // Only Markdown notes hold links; other documents are never read
             // here (nor rewritten: their text stays exactly as written).
-            let (links, headings) = match open {
+            let text = open.iter().find(|(rel, _)| *rel == e.rel).map(|(_, text)| *text);
+            let (links, headings) = match text {
                 _ if e.format != Some(Format::Markdown) => (Vec::new(), None),
-                Some((rel, text)) if rel == e.rel => (note_links(text), Some(headings_of(text))),
-                _ => read_note(notes, &e.rel),
+                Some(text) => (note_links(text), Some(headings_of(text))),
+                None => read_note(notes, &e.rel),
             };
             // An edit that leaves the links alone only matters for the
             // `#heading` links into this note, when its headings changed.

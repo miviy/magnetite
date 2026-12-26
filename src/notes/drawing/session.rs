@@ -283,7 +283,7 @@ fn poll<T>(answer: &Answer<T>) -> Option<Result<T, ()>> {
 
 /// Take what the helper thread did, and close what is finished.
 pub fn tick(ctx: &egui::Context, st: &mut AppState) {
-    if st.notes_ui.drawing_finished && st.notes_ui.drawing.is_none() && st.open_note.as_ref().is_none_or(|n| !n.is_dirty()) {
+    if st.notes_ui.drawing_finished && st.notes_ui.drawing.is_none() && st.open_note.iter().chain(st.note_beside()).all(|n| !n.is_dirty()) {
         st.notes_ui.drawing_finished = false;
         forget(st);
     }
@@ -556,6 +556,9 @@ pub fn resume(ctx: &egui::Context, st: &mut AppState) {
         Ok(rel) => {
             if !there {
                 st.notes.scan();
+            }
+            if st.only_beside(&rel) {
+                st.activate();
             }
             st.open_note(&rel)
         }

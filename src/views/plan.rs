@@ -276,7 +276,7 @@ impl Drops {
     /// Show where the drop goes; take it if the button was let go.
     fn finish(self, ctx: &egui::Context, pal: &Palette, acts: &mut Acts) {
         let Some(target) = self.target else { return };
-        let painter = ctx.layer_painter(LayerId::new(Order::Foreground, EId::new("plan_drop_mark")));
+        let painter = ctx.layer_painter(LayerId::new(Order::Foreground, crate::split::id("plan_drop_mark")));
         match target.mark {
             Mark::Line { y, x0, x1 } => {
                 painter.hline(x0..=x1, y, Stroke::new(2.0, pal.accent));
@@ -345,7 +345,7 @@ impl Acts {
 
 pub fn show(ui: &mut egui::Ui, st: &mut AppState) {
     let ctx = ui.ctx().clone();
-    let sid = EId::new(STATE_ID);
+    let sid = crate::split::id(STATE_ID);
     let monday = st.settings.week_starts_monday;
     let span = st.settings.plan_span();
     let mut ps = ctx.data(|d| d.get_temp::<PlanState>(sid)).unwrap_or_else(|| PlanState::new(st.today));
@@ -632,7 +632,7 @@ fn task_row(
     pal: &Palette,
     acts: &mut Acts,
 ) {
-    let row_id = EId::new(("plan_row", id, place_key(place)));
+    let row_id = crate::split::id(("plan_row", id, place_key(place)));
     let resp = ui.interact(rect, row_id, Sense::click_and_drag());
     let check_rect = Rect::from_center_size(pos2(rect.left() + 16.0, rect.center().y), vec2(24.0, 28.0));
     let check = ui.interact(check_rect, row_id.with("check"), Sense::click());
@@ -851,7 +851,7 @@ fn day_page(
             rows.push((id, r));
         }
         ui.add_space(8.0);
-        let field_id = EId::new("plan_day_field");
+        let field_id = crate::split::id("plan_day_field");
         if std::mem::take(&mut ps.focus_field) {
             ui.memory_mut(|m| m.request_focus(field_id));
         }
@@ -989,8 +989,8 @@ fn add_popup(ctx: &egui::Context, st: &mut AppState, ps: &mut PlanState, pal: &P
     let Some(mut pop) = ps.popup.take() else { return };
     let mut keep = true;
     let mut added = None;
-    let field_id = EId::new("plan_popup_field");
-    let area = egui::Area::new(EId::new("plan_popup")).order(Order::Foreground).fixed_pos(pop.pos).constrain(true).show(ctx, |ui| {
+    let field_id = crate::split::id("plan_popup_field");
+    let area = egui::Area::new(crate::split::id("plan_popup")).order(Order::Foreground).fixed_pos(pop.pos).constrain(true).show(ctx, |ui| {
         egui::Frame::popup(ui.style()).show(ui, |ui| {
             ui.set_width(280.0);
             ui.label(RichText::new(format!("Plan for {}", pop.day.format("%A, %b %-d"))).small().color(pal.muted));
@@ -1044,7 +1044,7 @@ fn week_board(
     let text_color = ui.visuals().text_color();
     let hover_fill = ui.visuals().widgets.hovered.weak_bg_fill.gamma_multiply(0.35);
     let weekend_fill = text_color.gamma_multiply(0.025);
-    let base = EId::new("plan_week");
+    let base = crate::split::id("plan_week");
     let painter = ui.painter().clone();
     let mut sel_rect = None;
 
@@ -1158,7 +1158,7 @@ fn card_title(ui: &egui::Ui, t: &Task, width: f32, done: bool, color: Color32) -
 /// A planned task as a card in the week board.
 #[allow(clippy::too_many_arguments)]
 fn card(ui: &mut egui::Ui, st: &mut AppState, r: Rect, id: Id, day: NaiveDate, done: bool, index: &HashMap<Id, usize>, pal: &Palette, acts: &mut Acts) {
-    let eid = EId::new(("plan_card", id, day));
+    let eid = crate::split::id(("plan_card", id, day));
     let resp = ui.interact(r, eid, Sense::click_and_drag());
     let ring_c = pos2(r.left() + 13.0, r.top() + 14.0);
     let check = ui.interact(Rect::from_center_size(ring_c, vec2(20.0, 20.0)), eid.with("check"), Sense::click());
@@ -1218,7 +1218,7 @@ fn month_grid(
     let cell_h = ((rect.height() - HEADER_H) / 6.0).max(28.0);
     let other_month_fill = ui.visuals().extreme_bg_color.gamma_multiply(0.55);
     let hover_fill = ui.visuals().widgets.hovered.weak_bg_fill.gamma_multiply(0.35);
-    let base = EId::new("plan_month");
+    let base = crate::split::id("plan_month");
     let painter = ui.painter().clone();
     for (i, name) in weekday_names(monday).iter().enumerate() {
         let r = Rect::from_min_size(pos2(rect.left() + i as f32 * cell_w, rect.top()), vec2(cell_w, HEADER_H));
@@ -1263,7 +1263,7 @@ fn month_grid(
 /// A planned task on one line in a month cell.
 #[allow(clippy::too_many_arguments)]
 fn chip(ui: &mut egui::Ui, st: &mut AppState, r: Rect, id: Id, day: NaiveDate, in_month: bool, done: bool, index: &HashMap<Id, usize>, pal: &Palette, acts: &mut Acts) {
-    let eid = EId::new(("plan_chip", id, day));
+    let eid = crate::split::id(("plan_chip", id, day));
     let resp = ui.interact(r, eid, Sense::click_and_drag());
     let ring_c = layout::ring_center(r);
     let check = ui.interact(Rect::from_center_size(ring_c, vec2(16.0, 16.0)), eid.with("check"), Sense::click());
@@ -1430,7 +1430,7 @@ pub fn toggle_on(st: &mut AppState, id: Id, day: NaiveDate) -> bool {
 /// Have the view show today, whatever day it was left on.
 pub fn show_today(ctx: &egui::Context, today: NaiveDate) {
     ctx.data_mut(|d| {
-        let sid = EId::new(STATE_ID);
+        let sid = crate::split::id(STATE_ID);
         if let Some(mut ps) = d.get_temp::<PlanState>(sid) {
             ps.go_today(today);
             d.insert_temp(sid, ps);

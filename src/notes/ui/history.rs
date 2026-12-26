@@ -166,13 +166,13 @@ pub(super) fn page(ui: &mut egui::Ui, st: &mut AppState) -> bool {
     st.editor.focused = false;
     let pal = theme::palette(ui, &st.settings);
     let mut act = keys(ui, st);
-    egui::Panel::right("note_history")
+    egui::Panel::right(crate::split::id("note_history"))
         .resizable(false)
         .exact_size(PANEL_W)
         .frame(egui::Frame::NONE.inner_margin(Margin { left: 14, right: 0, top: 0, bottom: 0 }))
         .show(ui, |ui| panel(ui, st, &pal, &mut act));
     refresh_preview(ui, st);
-    egui::Panel::top("note_history_bar")
+    egui::Panel::top(crate::split::id("note_history_bar"))
         .resizable(false)
         .frame(egui::Frame::NONE.inner_margin(Margin { left: 0, right: 0, top: 0, bottom: 6 }))
         .show(ui, |ui| bar(ui, st, &pal, &mut act));
@@ -229,7 +229,7 @@ fn panel(ui: &mut egui::Ui, st: &AppState, pal: &Palette, act: &mut Option<Act>)
     ui.add_space(4.0);
 
     // The footer is laid out from the bottom so the list can take the rest.
-    egui::Panel::bottom("note_history_footer")
+    egui::Panel::bottom(crate::split::id("note_history_footer"))
         .resizable(false)
         .frame(egui::Frame::NONE.inner_margin(Margin { left: 0, right: 8, top: 8, bottom: 4 }))
         .show(ui, |ui| footer(ui, view, pal, act));

@@ -104,8 +104,9 @@ fn open_outside(st: &mut AppState, path: PathBuf) -> bool {
         shown_again(st);
         return true;
     }
-    // What is open now is saved first; if it can't be, it stays open.
-    if !saved_before_new(st) {
+    // In one pane at a time; what is open here now is saved first, and if
+    // it can't be, it stays open.
+    if !st.outside_to_open(&path) || !saved_before_new(st) {
         return false;
     }
     match OutsideDoc::open(path) {
@@ -235,6 +236,7 @@ pub(super) fn tick(ctx: &egui::Context, st: &mut AppState, look: bool, read: boo
     }
     if look {
         check_disk(st, read);
+        st.in_other(|st| check_disk(st, read));
     }
 }
 
@@ -363,12 +365,12 @@ pub(super) fn page(ui: &mut egui::Ui, st: &mut AppState) {
     let wide = ui.available_width() > OUTLINE_MIN_WIDTH;
 
     let strip = footer::reserve(ui, "outside_footer", st, &pal, false, &mut actions);
-    egui::Panel::top("outside_bar")
+    egui::Panel::top(crate::split::id("outside_bar"))
         .resizable(false)
         .frame(egui::Frame::NONE.inner_margin(Margin { left: 0, right: 0, top: 0, bottom: 4 }))
         .show(ui, |ui| bar(ui, st, &pal, wide, &mut actions));
     if notice_needed(st) {
-        egui::Panel::top("outside_notice")
+        egui::Panel::top(crate::split::id("outside_notice"))
             .resizable(false)
             .frame(egui::Frame::NONE.inner_margin(Margin { left: 0, right: 0, top: 2, bottom: 6 }))
             .show(ui, |ui| notice(ui, st, &pal, &mut actions));
@@ -382,7 +384,7 @@ pub(super) fn page(ui: &mut egui::Ui, st: &mut AppState) {
         st.notes_ui.outline = OutlineCache::default();
     }
     if outline && wide && !st.notes_ui.outline.items.is_empty() {
-        egui::Panel::right("outside_outline")
+        egui::Panel::right(crate::split::id("outside_outline"))
             .resizable(true)
             .default_size(210.0)
             .size_range(150.0..=360.0)
@@ -872,10 +874,16 @@ pub(super) fn follow_link(ui: &egui::Ui, st: &mut AppState, raw: &str) {
             Some(real) => spawn_helper(st, open_command(&real), "the file"),
             None => st.toast_err(format!("\u{201c}{name}\u{201d} isn\u{2019}t a kind of file Magnetite opens from a link")),
         }
-    } else if open_path(st, &path) {
-        if let Some(anchor) = target.anchor.as_deref() {
-            // A link into the Notes database opened a note.
-            if st.outside.is_some() { jump_to_heading(st, anchor) } else { jump_to_anchor(st, anchor) }
+    } else {
+        let opened = open_path(st, &path);
+        let Some(anchor) = target.anchor.as_deref() else { return };
+        // A link into the Notes database opened a note.
+        let jump = |st: &mut AppState| if st.outside.is_some() { jump_to_heading(st, anchor) } else { jump_to_anchor(st, anchor) };
+        if opened {
+            jump(st);
+        } else if st.split.switching() {
+            // The other pane has it, and becomes active.
+            st.in_other(jump);
         }
     }
 }

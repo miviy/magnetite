@@ -2787,7 +2787,7 @@ pub fn format_minutes(m: u32) -> String {
 
 /// The "Add a task…" bar shown above task views.
 pub fn quick_add_bar(ui: &mut egui::Ui, st: &mut AppState) {
-    let id = egui::Id::new(QUICK_ADD_ID);
+    let id = crate::split::id(QUICK_ADD_ID);
     let cache_id = id.with("preview");
     let ctx = ui.ctx().clone();
     // Read keys before the field handles them (Enter makes it drop focus;

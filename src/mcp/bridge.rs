@@ -330,22 +330,26 @@ fn dispatch(st: &mut AppState, tool: &str, args: &Value) -> Outcome {
         } else {
             existing(&args, st)
         };
-        let open_rel = st.open_note.as_ref().map(|n| n.rel.clone());
-        if st.open_note.as_ref().is_some_and(|n| n.is_dirty()) {
-            if !st.save_open_note() {
-                // Typing that isn't on disk yet would otherwise end up beside
-                // the assistant's change as a conflict copy.
-                return Err("The note open in Magnetite has changes that couldn't be saved; nothing was changed".into());
-            }
+        // Typing that isn't on disk yet would otherwise end up beside the
+        // assistant's change as a conflict copy.
+        let mut renamed = Vec::new();
+        let saved = st.in_each(|st| {
+            let Some(before) = st.open_note.as_ref().filter(|n| n.is_dirty()).map(|n| n.rel.clone()) else { return true };
+            let saved = st.save_open_note();
             // Saving can rename a note named after its first line: the call
             // still means that note.
-            let now_rel = st.open_note.as_ref().map(|n| n.rel.clone());
-            if let (Some(before), Some(after)) = (&open_rel, now_rel) {
-                if named.as_ref() == Some(before) && after != *before {
-                    if let Some(obj) = args.to_mut().as_object_mut() {
-                        obj.insert("path".into(), Value::String(after));
-                    }
-                }
+            if let Some(after) = st.open_note.as_ref().map(|n| n.rel.clone()).filter(|after| *after != before) {
+                renamed.push((before, after));
+            }
+            saved
+        });
+        // Such a rename can change links in the other pane's note.
+        if !saved || !st.in_each(AppState::flush_note) {
+            return Err("A note open in Magnetite has changes that couldn't be saved, so this change wasn't made".into());
+        }
+        if let Some((_, after)) = renamed.into_iter().find(|(before, _)| named.as_ref() == Some(before)) {
+            if let Some(obj) = args.to_mut().as_object_mut() {
+                obj.insert("path".into(), Value::String(after));
             }
         }
         if !manage {
@@ -375,9 +379,9 @@ fn dispatch(st: &mut AppState, tool: &str, args: &Value) -> Outcome {
     // that couldn't change on disk: saved before the answer, so the next
     // read sees them. What saving said ends the answer.
     let mut unsaved = false;
-    if manage && writes && outcome.is_ok() && st.open_note.as_ref().is_some_and(|n| n.is_dirty()) {
+    if manage && writes && outcome.is_ok() && st.open_note.iter().chain(st.note_beside()).any(|n| n.is_dirty()) {
         st.toast_log = Some(Vec::new());
-        unsaved = !st.flush_note();
+        unsaved = !st.in_each(AppState::flush_note);
         let said = st.toast_log.take().unwrap_or_default();
         if let Ok(text) = outcome.as_mut() {
             for line in said {

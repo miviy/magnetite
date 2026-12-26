@@ -44,10 +44,11 @@ pub(super) fn move_notes(st: &mut AppState, keys: &[&Key], restore: bool, report
             report.warn(format!("{rel} changed. Refresh and try again."));
             continue;
         }
-        let open = st.open_note.as_ref().is_some_and(|n| n.rel == *rel);
-        if open && (restore || st.notes_ui.adding_images()
-            || !crate::notes::editor::settled(&st.editor)
-            || crate::notes::editor::has_pending_images(&st.editor) || !st.flush_note()) {
+        let is_open = |st: &AppState| st.open_note.as_ref().is_some_and(|n| n.rel == *rel);
+        let ready = st.in_each(|st| !is_open(st) || !restore && !st.notes_ui.adding_images()
+            && crate::notes::editor::settled(&st.editor)
+            && !crate::notes::editor::has_pending_images(&st.editor) && st.flush_note());
+        if !ready {
             report.warn(format!("{rel} stayed in place. Finish saving it and try again."));
             continue;
         }
@@ -56,10 +57,13 @@ pub(super) fn move_notes(st: &mut AppState, keys: &[&Key], restore: bool, report
             report.warn(format!("{rel}: {e}"));
             continue;
         }
-        if open {
-            st.open_note = None;
-            st.notes_ui.close_history();
-        }
+        st.in_each(|st| {
+            if is_open(st) {
+                st.open_note = None;
+                st.notes_ui.close_history();
+            }
+            true
+        });
         moved.insert(rel.clone());
         report.moved += 1;
     }

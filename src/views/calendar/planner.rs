@@ -163,7 +163,7 @@ struct Fetch {
 }
 
 fn load_state(ctx: &egui::Context, st: &AppState) -> CalState {
-    let mut cs = ctx.data(|d| d.get_temp::<CalState>(EId::new(STATE_ID))).unwrap_or_else(|| {
+    let mut cs = ctx.data(|d| d.get_temp::<CalState>(crate::split::id(STATE_ID))).unwrap_or_else(|| {
         let mut cs = CalState::new(st.today);
         if let Some(day) = st.cal.selected_day { cs.go_today(day); }
         cs
@@ -201,7 +201,7 @@ fn store_state(ctx: &egui::Context, st: &mut AppState, cs: CalState) {
         st.settings_dirty = true;
     }
     st.cal.selected_day = Some(cs.selected);
-    ctx.data_mut(|d| d.insert_temp(EId::new(STATE_ID), cs));
+    ctx.data_mut(|d| d.insert_temp(crate::split::id(STATE_ID), cs));
 }
 
 // ===========================================================================
@@ -419,7 +419,7 @@ fn mini_month(ui: &mut egui::Ui, st: &mut AppState, cs: &mut CalState, pal: &Pal
         let d = add_days(grid_start, i as i64);
         let (row, col) = (i / 7, i % 7);
         let r = Rect::from_min_size(egui::pos2(left + col as f32 * cell, rect.top() + (row + 1) as f32 * cell), egui::vec2(cell, cell));
-        let resp = ui.interact(r, EId::new(("magnetite.mini", i)), Sense::click());
+        let resp = ui.interact(r, crate::split::id(("magnetite.mini", i)), Sense::click());
         if in_range(d, vis_start, vis_days) && cs.mode != CalMode::Month && !at_home {
             painter.rect_filled(r.shrink(1.0), theme::radius(), pal.accent.gamma_multiply(0.12));
         }

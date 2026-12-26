@@ -1002,6 +1002,43 @@ impl StartSection {
     }
 }
 
+/// What a second pane opens with. Saved as its [`SplitOpens::id`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum SplitOpens {
+    /// What it showed when it was closed.
+    Last,
+    Tasks,
+    Calendar,
+    Notes,
+}
+
+impl SplitOpens {
+    pub const ALL: [SplitOpens; 4] = [SplitOpens::Last, SplitOpens::Tasks, SplitOpens::Calendar, SplitOpens::Notes];
+
+    pub fn id(self) -> &'static str {
+        match self {
+            SplitOpens::Last => "last",
+            SplitOpens::Tasks => "tasks",
+            SplitOpens::Calendar => "calendar",
+            SplitOpens::Notes => "notes",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            SplitOpens::Last => "What it showed last",
+            SplitOpens::Tasks => "Tasks",
+            SplitOpens::Calendar => "Calendar",
+            SplitOpens::Notes => "Notes",
+        }
+    }
+
+    /// The choice saved as `id`; anything else means what it showed last.
+    pub fn from_id(id: &str) -> Self {
+        Self::ALL.into_iter().find(|s| s.id() == id).unwrap_or(SplitOpens::Last)
+    }
+}
+
 /// How a task's due time starts out when it is given one. Saved as its
 /// [`DueStart::id`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -1044,11 +1081,13 @@ pub struct TopBar {
     pub search: bool,
     /// The saved check mark and "Saving…" (problems still show as messages).
     pub save_status: bool,
+    /// The split screen button.
+    pub split: bool,
 }
 
 impl Default for TopBar {
     fn default() -> Self {
-        Self { search: true, save_status: true }
+        Self { search: true, save_status: true, split: true }
     }
 }
 
@@ -1204,6 +1243,10 @@ pub struct Settings {
     pub accent: [u8; 3],
     /// Sidebar width (points).
     pub sidebar_width: f32,
+    /// The left pane's part of a split screen.
+    pub split_ratio: f32,
+    /// What a second pane opens with (a [`SplitOpens::id`]).
+    pub split_opens: String,
     /// Use the system's standard title bar instead of the integrated one.
     /// Read when the window is created, so a change applies on the next launch.
     pub standard_title_bar: bool,
@@ -1636,6 +1679,10 @@ impl Settings {
         TaskDetails { focus: self.task_details.focus && self.focus_timer, ..self.task_details }
     }
 
+    pub fn split_opens(&self) -> SplitOpens {
+        SplitOpens::from_id(&self.split_opens)
+    }
+
     pub fn start_section(&self) -> StartSection {
         StartSection::from_id(&self.startup_section)
     }
@@ -1803,6 +1850,8 @@ impl Default for Settings {
             legacy_system_fonts: None,
             accent: [94, 129, 244],
             sidebar_width: 230.0,
+            split_ratio: 0.5,
+            split_opens: SplitOpens::Last.id().to_owned(),
             standard_title_bar: false,
             app_icon: crate::app_icon::DEFAULT.to_owned(),
             tasks_section: true,

@@ -666,7 +666,7 @@ const RENAME_ID: &str = "tempo.list.rename";
 
 pub fn show(ui: &mut egui::Ui, st: &mut AppState) {
     let ctx = ui.ctx().clone();
-    let state_id = egui::Id::new(STATE_ID);
+    let state_id = crate::split::id(STATE_ID);
     let mut ls: ListState = ctx.data(|d| d.get_temp(state_id)).unwrap_or_default();
     let time = ctx.input(|i| i.time);
 
@@ -760,7 +760,7 @@ pub fn show(ui: &mut egui::Ui, st: &mut AppState) {
 
     finish_rename_if_hidden(&ctx, st, &mut ls, out.rename_drawn);
 
-    if let Some(src) = view.dragging {
+    if let Some(src) = view.dragging.filter(|_| !st.split.away()) {
         paint_drag_ghost(&ctx, st, src, out.drop_hint.as_deref(), &pal);
     }
 
@@ -784,7 +784,7 @@ fn hidden_completed_count(st: &AppState) -> usize {
 
 /// Each selection keeps its own scroll position.
 fn scroll_salt(sel: &Selection) -> egui::Id {
-    let base = egui::Id::new("tempo.list.scroll");
+    let base = crate::split::id("tempo.list.scroll");
     match sel {
         Selection::Home => base.with("home"),
         Selection::Smart(s) => base.with(("smart", *s)),
@@ -920,20 +920,20 @@ fn handle_keys(ctx: &egui::Context, st: &mut AppState, ls: &mut ListState, rows:
 fn start_rename(ctx: &egui::Context, st: &AppState, ls: &mut ListState, id: Id) {
     let Some(t) = st.store.task(id) else { return };
     // Fresh editor state: no undo history from a previous rename, cursor at end.
-    ctx.data_mut(|d| d.remove::<egui::text_edit::TextEditState>(egui::Id::new(RENAME_ID)));
+    ctx.data_mut(|d| d.remove::<egui::text_edit::TextEditState>(crate::split::id(RENAME_ID)));
     ls.rename = Some(Rename { id, text: t.title.clone(), focus_pending: true, waited: 0 });
 }
 
 pub fn is_renaming(ctx: &egui::Context) -> bool {
-    ctx.data(|d| d.get_temp::<ListState>(egui::Id::new(STATE_ID))).is_some_and(|ls| ls.rename.is_some())
+    ctx.data(|d| d.get_temp::<ListState>(crate::split::id(STATE_ID))).is_some_and(|ls| ls.rename.is_some())
 }
 
 /// A view switch or window close can remove the field before it receives a blur event.
 pub fn finish_pending_rename(ctx: &egui::Context, st: &mut AppState) {
-    let rename = ctx.data_mut(|d| d.get_temp_mut_or_default::<ListState>(egui::Id::new(STATE_ID)).rename.take());
+    let rename = ctx.data_mut(|d| d.get_temp_mut_or_default::<ListState>(crate::split::id(STATE_ID)).rename.take());
     if let Some(rename) = rename {
         commit_rename(st, &rename);
-        ctx.memory_mut(|m| m.surrender_focus(egui::Id::new(RENAME_ID)));
+        ctx.memory_mut(|m| m.surrender_focus(crate::split::id(RENAME_ID)));
     }
 }
 
@@ -1067,7 +1067,7 @@ fn draw_header(
     v: &View,
     out: &mut FrameOut,
 ) {
-    let id = egui::Id::new(("tempo.list.header", key));
+    let id = crate::split::id(("tempo.list.header", key));
     let resp = ui.interact(rect, id, Sense::click());
     // The + of a folder, on top of its header.
     let plus_rect = Rect::from_center_size(pos2(rect.right() - STAR_W / 2.0, rect.center().y + 2.0), vec2(STAR_W - 4.0, 26.0));
@@ -1166,7 +1166,7 @@ fn draw_task(
     out: &mut FrameOut,
 ) {
     let ctx = ui.ctx().clone();
-    let row_id = egui::Id::new(("tempo.list.task", id));
+    let row_id = crate::split::id(("tempo.list.task", id));
     // The row first, then the small controls on top of it (later widgets win
     // the hit test, and the row still receives drags started on them).
     let resp = ui.interact(rect, row_id, Sense::click_and_drag());
@@ -1340,7 +1340,7 @@ fn draw_rename_field(ui: &mut egui::Ui, st: &mut AppState, ls: &mut ListState, r
         pos2(rect.right() - STAR_W, title_cy + 11.5),
     );
     let te = egui::TextEdit::singleline(&mut r.text)
-        .id(egui::Id::new(RENAME_ID))
+        .id(crate::split::id(RENAME_ID))
         .font(FontId::proportional(TITLE_SIZE))
         .margin(egui::Margin::symmetric(4, 2))
         .desired_width(field.width());
@@ -1559,7 +1559,7 @@ fn apply_drop(st: &mut AppState, src: Id, action: DropAction) {
 fn paint_drag_ghost(ctx: &egui::Context, st: &AppState, id: Id, hint: Option<&str>, pal: &Palette) {
     let Some(task) = st.store.task(id) else { return };
     let Some(pointer) = ctx.pointer_interact_pos() else { return };
-    let painter = ctx.layer_painter(LayerId::new(Order::Tooltip, egui::Id::new("tempo.list.drag_ghost")));
+    let painter = ctx.layer_painter(LayerId::new(Order::Tooltip, crate::split::id("tempo.list.drag_ghost")));
     let c = crate::theme::colors(ctx.global_style().visuals.dark_mode);
     let (fill, text) = (c.surface, c.text);
     let mut job = LayoutJob::single_section(

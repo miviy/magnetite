@@ -88,8 +88,10 @@ fn lost_reason(lost: &[String]) -> String {
 
 /// Bring the index up to date with the files (cheap when nothing changed).
 pub(super) fn refresh_index(st: &mut AppState) {
-    let open = st.open_note.as_ref().map(|n| (n.rel.as_str(), n.text.as_str()));
-    st.notes_ui.links.refresh(&st.notes, &st.store.note_aliases, open);
+    let mut links = std::mem::take(&mut st.notes_ui.links);
+    let open = st.open_note.iter().chain(st.note_beside()).map(|n| (n.rel.as_str(), n.text.as_str()));
+    links.refresh(&st.notes, &st.store.note_aliases, open);
+    st.notes_ui.links = links;
 }
 
 /// Before an operation that moves, renames, creates or restores notes: the
@@ -100,6 +102,11 @@ pub(crate) fn links_before(st: &mut AppState) {
     if let Some(n) = st.open_note.as_ref() {
         st.notes_ui.links.update(&n.rel, &n.text, n.disk_mtime);
     }
+    st.in_other(|st| {
+        if let Some(n) = st.open_note.as_ref() {
+            st.notes_ui.links.update(&n.rel, &n.text, n.disk_mtime);
+        }
+    });
 }
 
 /// After the operation: `moves` maps old paths to new ones (a folder takes
@@ -184,7 +191,7 @@ fn apply_plan(st: &mut AppState, plan: Plan) {
             Ok(n) => {
                 notes += 1;
                 links += n;
-                wrote |= st.open_note.as_ref().is_none_or(|o| o.rel != rel);
+                wrote |= st.open_note.as_ref().is_none_or(|o| o.rel != rel) && !st.only_beside(&rel);
             }
             Err(reason) => add_problem(&mut problems, LinkProblem { note: rel, reason, fixes, lost: Vec::new() }),
         }
@@ -212,6 +219,9 @@ fn apply_plan(st: &mut AppState, plan: Plan) {
 /// with the next autosave), any other note on disk. Returns how many links
 /// changed.
 fn rewrite_note(st: &mut AppState, rel: &str, fixes: &[Fix]) -> Result<usize, String> {
+    if st.only_beside(rel) {
+        return st.in_other(|st| rewrite_note(st, rel, fixes)).unwrap_or(Ok(0));
+    }
     if let Some(n) = st.open_note.as_mut().filter(|n| n.rel == rel) {
         let Some((text, edits)) = apply_fixes(&n.text, fixes) else { return Ok(0) };
         let (start, end) = editor::selection(&st.editor);
@@ -281,53 +291,10 @@ pub(super) fn image_links_after(st: &mut AppState, moved: &[(String, String)], d
         .collect();
     let (mut wrote, mut failed, mut versions_failed) = (false, 0, 0);
     for rel in notes {
-        let follow = |text: &str| Some(links::follow_files(text, &rel, moved)).filter(|edits| !edits.is_empty());
-        let rewrite = |text: &str| {
-            if !text.contains("![") {
-                return None;
-            }
-            let edits = follow(text)?;
-            Some((links::apply(text, &edits), edits.len()))
-        };
-        // The open note's text changes in the editor. Its saved text
-        // changes on disk too, unless another program changed it there:
-        // the version its next save may keep shows the links followed.
-        let saved = st.open_note.as_ref().filter(|n| n.rel == rel).map(|n| n.saved_hash);
-        if let Some(n) = st.open_note.as_mut().filter(|n| n.rel == rel) {
-            if let Some(edits) = follow(&n.text) {
-                let (start, end) = editor::selection(&st.editor);
-                let shift = |i| links::shift_char_index(&n.text, &edits, i);
-                let selection = shift(start)..shift(end);
-                let after = links::apply(&n.text, &edits);
-                let before = std::mem::replace(&mut n.text, after);
-                st.editor.text_replaced(selection, &before, &edits, &n.text);
-                n.last_edit = Some(Instant::now());
-                st.notes_ui.outline.stale = true;
-            }
-        }
-        let mut new_saved = None;
-        let result = match saved {
-            Some(saved) => rewrite_on_disk(st, &rel, false, |text| {
-                let (new, changed) = rewrite(text).filter(|_| hash_str(text) == saved)?;
-                new_saved = Some(hash_str(&new));
-                Some((new, changed))
-            }),
-            // Its versions follow too, so the replaced text, followed the
-            // same way, would be the new text: no version is kept.
-            None => rewrite_on_disk(st, &rel, false, rewrite),
-        };
-        match result {
-            Ok(changed) => {
-                wrote |= changed > 0;
-                // Unsaved changes stay unsaved, on top of the new saved text.
-                if let (Some(hash), Some(n)) = (new_saved, st.open_note.as_mut().filter(|n| n.rel == rel)) {
-                    n.saved_hash = hash;
-                    n.disk_mtime = st.notes.mtime(&rel);
-                }
-            }
-            // Not plain text: it is left as it is.
-            Err(e) if e.kind() == std::io::ErrorKind::InvalidData => {}
-            Err(_) => failed += 1,
+        let followed = if st.only_beside(&rel) { st.in_other(|st| follow_images(st, &rel, moved)).unwrap_or(Ok(false)) } else { follow_images(st, &rel, moved) };
+        match followed {
+            Ok(changed) => wrote |= changed,
+            Err(()) => failed += 1,
         }
         // Even a note whose text no longer shows the picture may have shown
         // it in a version that can be restored.
@@ -342,6 +309,59 @@ pub(super) fn image_links_after(st: &mut AppState, moved: &[(String, String)], d
     }
     if versions_failed > 0 {
         st.toast_err(format!("Could not update the image links in {} of other notes that show pictures from \u{201c}{}\u{201d}", count(versions_failed, "earlier version"), display_name(done)));
+    }
+}
+
+/// [`image_links_after`] for the note at `rel`. Returns whether its file
+/// changed, or an error if it couldn't be.
+fn follow_images(st: &mut AppState, rel: &str, moved: &[(String, String)]) -> Result<bool, ()> {
+    let follow = |text: &str| Some(links::follow_files(text, rel, moved)).filter(|edits| !edits.is_empty());
+    let rewrite = |text: &str| {
+        if !text.contains("![") {
+            return None;
+        }
+        let edits = follow(text)?;
+        Some((links::apply(text, &edits), edits.len()))
+    };
+    // The open note's text changes in the editor. Its saved text
+    // changes on disk too, unless another program changed it there:
+    // the version its next save may keep shows the links followed.
+    let saved = st.open_note.as_ref().filter(|n| n.rel == rel).map(|n| n.saved_hash);
+    if let Some(n) = st.open_note.as_mut().filter(|n| n.rel == rel) {
+        if let Some(edits) = follow(&n.text) {
+            let (start, end) = editor::selection(&st.editor);
+            let shift = |i| links::shift_char_index(&n.text, &edits, i);
+            let selection = shift(start)..shift(end);
+            let after = links::apply(&n.text, &edits);
+            let before = std::mem::replace(&mut n.text, after);
+            st.editor.text_replaced(selection, &before, &edits, &n.text);
+            n.last_edit = Some(Instant::now());
+            st.notes_ui.outline.stale = true;
+        }
+    }
+    let mut new_saved = None;
+    let result = match saved {
+        Some(saved) => rewrite_on_disk(st, rel, false, |text| {
+            let (new, changed) = rewrite(text).filter(|_| hash_str(text) == saved)?;
+            new_saved = Some(hash_str(&new));
+            Some((new, changed))
+        }),
+        // Its versions follow too, so the replaced text, followed the
+        // same way, would be the new text: no version is kept.
+        None => rewrite_on_disk(st, rel, false, rewrite),
+    };
+    match result {
+        Ok(changed) => {
+            // Unsaved changes stay unsaved, on top of the new saved text.
+            if let (Some(hash), Some(n)) = (new_saved, st.open_note.as_mut().filter(|n| n.rel == rel)) {
+                n.saved_hash = hash;
+                n.disk_mtime = st.notes.mtime(rel);
+            }
+            Ok(changed > 0)
+        }
+        // Not plain text: it is left as it is.
+        Err(e) if e.kind() == std::io::ErrorKind::InvalidData => Ok(false),
+        Err(_) => Err(()),
     }
 }
 

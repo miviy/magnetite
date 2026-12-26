@@ -237,7 +237,7 @@ impl LinkPopup {
         }
         pos.x = pos.x.clamp(screen.left(), (screen.right() - width).max(screen.left()));
         let moved = ui.input(|i| i.pointer.delta() != egui::Vec2::ZERO);
-        let area = egui::Area::new(egui::Id::new(("link_suggestions", start)))
+        let area = egui::Area::new(crate::split::id(("link_suggestions", start)))
             .order(egui::Order::Foreground)
             .fixed_pos(pos)
             .show(ui.ctx(), |ui| {
