@@ -139,7 +139,8 @@ pub fn more_label(p: &egui::Painter, rect: Rect, count: usize, color: Color32) {
     }
 }
 
-/// One cell's date and stack of entries. Overflow gets its own reserved row.
+/// One cell's date and stack of entries. On short weeks, count overflow
+/// beside the date so the first entry stays visible.
 pub struct MonthCell {
     pub shown: usize,
     pub more_clicked: bool,
@@ -168,7 +169,8 @@ impl MonthCell {
         let label = if !current && date.day() == 1 && rect.width() >= 80.0 { date.format("%b %-d").to_string() } else { date.day().to_string() };
         let font = if current { theme::bold(12.5) } else { FontId::proportional(12.5) };
         let number = p.layout_no_wrap(label, font, color);
-        let center_y = rect.top() + DATE_HEIGHT.min(rect.height()) / 2.0;
+        let header = (rect.height() - CHIP_H - INSET).clamp(24.0, DATE_HEIGHT);
+        let center_y = rect.top() + header / 2.0;
         let size = if current { vec2(22.0, 22.0) } else { number.size() + vec2(8.0, 4.0) };
         let badge = Rect::from_center_size(pos2(rect.left() + 6.0 + size.x / 2.0, center_y), size);
         if current {
@@ -176,12 +178,13 @@ impl MonthCell {
         }
         p.galley(badge.center() - number.size() / 2.0, number, color);
 
-        let top = rect.top() + DATE_HEIGHT;
+        let top = rect.top() + header;
         let slots = ((rect.bottom() - INSET - top + ROW_GAP) / (CHIP_H + ROW_GAP)).floor().max(0.0) as usize;
-        let shown = if n <= slots { n } else { slots.saturating_sub(1) };
+        let beside_date = slots <= 1;
+        let shown = if beside_date { n.min(slots) } else if n <= slots { n } else { slots - 1 };
         let mut cell = Self { rect, top, shown, more_clicked: false };
         if n > shown {
-            let label = if slots == 0 {
+            let label = if beside_date {
                 let right = rect.right() - INSET;
                 let left = badge.right().min(right - 4.0);
                 Rect::from_min_max(pos2(left, badge.top()), pos2(right, badge.bottom()))
@@ -213,17 +216,23 @@ mod tests {
         ctx.set_fonts(theme::builtin_fonts());
         let _ = ctx.run_ui(egui::RawInput::default(), |ui| {
             let pal = theme::palette(ui, &Default::default());
-            for (height, n, shown) in [(28, 1, 0), (50, 3, 0), (54, 1, 1), (75, 2, 0), (76, 2, 2), (76, 30, 1), (98, 4, 2)] {
+            for (height, n, shown) in [(28, 1, 0), (48, 1, 1), (50, 3, 1), (54, 1, 1), (75, 2, 1), (76, 2, 2), (76, 30, 1), (98, 4, 2)] {
                 let r = Rect::from_min_size(pos2(20.0, 50.0), vec2(90.0, height as f32));
                 let id = egui::Id::new((height, n));
                 let cell = MonthCell::new(ui, r, date, date, true, n, id, &pal);
                 assert_eq!(cell.shown, shown);
-                if height >= 54 {
-                    let last = cell.row(if n > shown { shown } else { shown - 1 });
+                if shown > 0 {
+                    let first = cell.row(0);
+                    let last = cell.row(shown - 1);
                     assert_eq!(last.left() - r.left(), INSET);
                     assert_eq!(r.right() - last.right(), INSET);
                     assert!(last.bottom() <= r.bottom() - INSET);
-                    assert!(cell.row(0).top() >= r.top() + DATE_HEIGHT);
+                    assert!(first.top() >= r.top() + 24.0);
+                    if n > shown {
+                        let more = ui.ctx().read_response(id).unwrap().rect;
+                        assert!(more.bottom() <= first.top() || more.top() >= last.bottom());
+                        assert!(r.contains_rect(more));
+                    }
                 }
             }
         });
