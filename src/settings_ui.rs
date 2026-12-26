@@ -103,7 +103,7 @@ const MODAL_ID: &str = "tempo.settings.modal";
 const OPEN_TAB_ID: &str = "tempo.settings.open";
 const CLOSE_ID: &str = "tempo.settings.close";
 /// Keep the controls close to their labels even on a large display.
-const MAX_SIZE: egui::Vec2 = egui::vec2(920.0, 660.0);
+const MAX_SIZE: egui::Vec2 = egui::vec2(1040.0, 784.0);
 const ARCHIVE_ID: &str = "tempo.settings.archive";
 const ZOOM_ID: &str = "tempo.settings.zoom_pending";
 const SEARCH_ID: &str = "tempo.settings.search";
@@ -178,7 +178,7 @@ pub fn show(ctx: &egui::Context, st: &mut AppState) {
         let pal = theme::palette(ui, &s);
         let wide = ui.available_width() >= SIDE_NAV_MIN_W;
         let (enter, close) = navigation(ui, &pal, wide, &mut tab, &mut search);
-        let inset = if wide { 28 } else { 16 };
+        let inset = page_inset(wide);
         let margin = egui::Margin { left: inset, right: inset - 12, top: 0, bottom: 8 };
         egui::Frame::NONE.inner_margin(margin).show(ui, |ui| {
             let searching = !search.query.trim().is_empty();
@@ -245,6 +245,9 @@ pub fn show(ctx: &egui::Context, st: &mut AppState) {
             if previous_tab == Some(SettingsTab::Archive) {
                 d.remove::<archive_ui::View>(temp_id(ARCHIVE_ID));
             }
+            if previous_tab == Some(SettingsTab::Appearance) {
+                d.remove::<(&'static str, String)>(temp_id(general::IMPORT_ID));
+            }
             if previous_tab == Some(SettingsTab::Mcp) {
                 forget_mcp_state(d);
             }
@@ -306,11 +309,16 @@ fn dialog(ctx: &egui::Context, open: bool, progress: f32, contents: impl FnOnce(
     !modal.inner && (modal.any_popup_open || !modal.backdrop_response.clicked())
 }
 
+/// Match the page title and controls on either side of the sidebar breakpoint.
+fn page_inset(wide: bool) -> i8 {
+    if wide { 32 } else { 16 }
+}
+
 /// Keep the page name and close button above the scroller. On small screens
 /// the same row holds the page menu and search instead of a separate sidebar.
 fn navigation(ui: &mut egui::Ui, pal: &Palette, wide: bool, tab: &mut SettingsTab, search: &mut Search) -> (bool, bool) {
     let mut enter = wide && sidebar(ui, pal, tab, search);
-    let margin = egui::Margin { left: if wide { 28 } else { 16 }, right: 14, top: 14, bottom: 14 };
+    let margin = egui::Margin { left: page_inset(wide), right: 16, top: 16, bottom: 16 };
     let header = egui::Frame::NONE.inner_margin(margin).show(ui, |ui| {
         let size = egui::vec2(ui.available_width(), icons::BUTTON_H);
         ui.allocate_ui_with_layout(size, Layout::right_to_left(Align::Center), |ui| {
@@ -340,20 +348,21 @@ fn navigation(ui: &mut egui::Ui, pal: &Palette, wide: bool, tab: &mut SettingsTa
         }).inner
     });
     let rect = header.response.rect;
-    ui.painter().hline(rect.x_range(), rect.bottom(), ui.visuals().window_stroke);
+    ui.painter().hline(rect.x_range(), rect.bottom(), theme::divider(pal.border));
     (enter, header.inner)
 }
 
 fn sidebar(ui: &mut egui::Ui, pal: &Palette, tab: &mut SettingsTab, search: &mut Search) -> bool {
     let round = theme::window_radius().round() as u8;
+    let width = (ui.available_width() * 0.24).clamp(208.0, 236.0);
     let frame = egui::Frame::NONE
         .fill(theme::sidebar_fill(ui))
         .corner_radius(egui::CornerRadius { nw: round, sw: round, ne: 0, se: 0 })
-        .inner_margin(egui::Margin { left: 12, right: 12, top: 14, bottom: 8 });
+        .inner_margin(egui::Margin { left: 12, right: 12, top: 16, bottom: 8 });
     egui::Panel::left("settings_pages")
-        .exact_size(214.0)
+        .exact_size(width)
         .resizable(false)
-        .show_separator_line(true)
+        .show_separator_line(false)
         .frame(frame)
         .show(ui, |ui| {
             ui.horizontal(|ui| {
@@ -366,6 +375,9 @@ fn sidebar(ui: &mut egui::Ui, pal: &Palette, tab: &mut SettingsTab, search: &mut
             egui::ScrollArea::vertical().id_salt("settings_pages_scroll").auto_shrink([false, false]).show(ui, |ui| {
                 ui.spacing_mut().item_spacing.y = 0.0;
                 let compact = ui.available_height() < 560.0;
+                if ui.available_height() >= 620.0 {
+                    ui.spacing_mut().item_spacing.y = 3.0;
+                }
                 let gap = if compact { 2.0 } else { 12.0 };
                 for (heading, list) in pages::NAV {
                     ui.add_space(gap);
@@ -495,6 +507,7 @@ fn forget_temp_state(ctx: &egui::Context) {
         d.remove::<SettingsTab>(temp_id(OPEN_TAB_ID));
         d.remove::<archive_ui::View>(temp_id(ARCHIVE_ID));
         d.remove::<f32>(temp_id(ZOOM_ID));
+        d.remove::<(&'static str, String)>(temp_id(general::IMPORT_ID));
         d.remove::<Search>(temp_id(SEARCH_ID));
         d.remove::<SettingsTab>(temp_id(controls::RESTORE_ID));
         d.remove::<(String, f64, bool)>(temp_id(controls::HIGHLIGHT_ID));
