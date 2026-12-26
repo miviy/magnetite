@@ -587,7 +587,9 @@ impl AppState {
         let plain = undo_task.is_none() && undo_event.is_none();
         self.toasts.retain(|t| !plain || t.text != text || t.undo_task.is_some() || t.undo_event.is_some());
         if self.toasts.len() >= 4 {
-            self.toasts.remove(0);
+            // An undo is lost with its toast, so plain messages go first.
+            let plain = self.toasts.iter().position(|t| t.undo_task.is_none() && t.undo_event.is_none());
+            self.toasts.remove(plain.unwrap_or(0));
         }
         if let Some(log) = self.toast_log.as_mut() {
             log.push(text.clone());

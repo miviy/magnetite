@@ -520,6 +520,7 @@ fn close(ctx: &egui::Context, st: &mut AppState, side: Side) {
             if let Some(pane) = st.split.beside.take() {
                 if st.quick_add_text.is_empty() {
                     st.quick_add_text = pane.quick_add_text;
+                    st.quick_add_folder = pane.quick_add_folder;
                 }
             }
             st.split.right = false;

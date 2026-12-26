@@ -297,9 +297,11 @@ fn a_task_half_typed_in_a_closed_pane_goes_on_in_the_other() {
     ask(&mut w, Request::Toggle);
     w.app.st.section = Section::Tasks;
     w.app.st.quick_add_text = "Buy mi".into();
+    w.app.st.quick_add_folder = Some(7);
     ask(&mut w, Request::Close(Side::Active));
     assert!(!w.app.st.split.on());
     assert_eq!(w.app.st.quick_add_text, "Buy mi");
+    assert_eq!(w.app.st.quick_add_folder, Some(7), "and the folder it was for");
     drop(w);
     let _ = std::fs::remove_dir_all(root);
 }
