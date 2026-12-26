@@ -298,13 +298,26 @@ pub(crate) fn mark_edges(page: &str) -> impl Iterator<Item = f32> + '_ {
     })
 }
 
-/// How far below its line of text each picture of `page` goes, in order. For
-/// AppKit, which drops the `vertical-align` that an equation's has.
+/// How large a picture of a page is, in CSS pixels.
 #[cfg(any(test, target_os = "macos"))]
-pub(crate) fn picture_drops(page: &str) -> impl Iterator<Item = f32> + '_ {
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(crate) struct PictureSize {
+    pub width: f32,
+    pub height: f32,
+    /// How much of its room at each end the text beside it takes back.
+    pub closer: f32,
+}
+
+/// The size of each picture of `page`, in order. For AppKit, which ignores
+/// the one the page gives it.
+#[cfg(any(test, target_os = "macos"))]
+pub(crate) fn picture_sizes(page: &str) -> impl Iterator<Item = PictureSize> + '_ {
     page.split("<img ").skip(1).map(|img| {
         let tag = img.split('>').next().unwrap_or("");
-        tag.split_once("vertical-align:-").and_then(|(_, rest)| rest.split_once("px")?.0.parse().ok()).unwrap_or(0.0)
+        let after = |text: &str, name: &str, end: &str| text.split_once(name).and_then(|(_, rest)| rest.split_once(end)?.0.parse().ok()).unwrap_or(0.0);
+        // The text that stands for it may say anything, but has no quotes.
+        let style = tag.split_once(" style=\"").map_or("", |(_, style)| style);
+        PictureSize { width: after(tag, " width=\"", "\""), height: after(tag, " height=\"", "\""), closer: after(style, "margin:0 -", "px") }
     })
 }
 
@@ -684,13 +697,13 @@ mod tests {
         let out = body(note, ListLook::default(), true, true, &mut |wanted| {
             let Wanted::Equation { tex, display, heading } = wanted else { return None };
             asked.push((tex.to_owned(), display, heading));
-            (tex == "z").then(|| "<img src=\"z\" style=\"vertical-align:-2.50px\">".to_owned())
+            (tex == "z").then(|| "<img src=\"z\" width=\"9.5\" height=\"7\" style=\"margin:0 -2.50px\">".to_owned())
         });
         let expected = [("x", false, 1), ("a<b", false, 0), ("y^2", true, 0), ("z", true, 0)];
         assert_eq!(asked, expected.map(|(t, d, h)| (t.to_owned(), d, h)));
         assert!(out.contains("<p>So <code>a&lt;b</code> costs $5 or $6.</p>"), "{out}");
         assert!(out.contains("<p class=\"equation\"><code>y^2</code></p>"), "{out}");
-        assert_eq!(picture_drops(&format!("<img src=\"a\">{out}")).collect::<Vec<_>>(), [0.0, 2.5]);
+        assert_eq!(picture_sizes(&format!("<img src=\"a\" alt=\"margin:0 -9px\">{out}")).collect::<Vec<_>>(), [PictureSize::default(), PictureSize { width: 9.5, height: 7.0, closer: 2.5 }]);
     }
 
     #[test]

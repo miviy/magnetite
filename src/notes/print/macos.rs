@@ -10,18 +10,18 @@ use objc2::rc::Retained;
 use objc2::runtime::AnyObject;
 use objc2::{AnyThread, MainThreadMarker, MainThreadOnly};
 use objc2_app_kit::{
-    NSAppearance, NSAppearanceCustomization, NSAppearanceNameAqua, NSApplication, NSBaselineOffsetAttributeName, NSAttributedStringDocumentFormats,
-    NSAttributedStringNSStringDrawing,
-    NSCharacterEncodingDocumentOption, NSDocumentTypeDocumentOption, NSHTMLTextDocumentType, NSParagraphStyle,
+    NSAppearance, NSAppearanceCustomization, NSAppearanceNameAqua, NSApplication, NSAttachmentAttributeName, NSAttributedStringDocumentFormats,
+    NSAttributedStringNSStringDrawing, NSCell,
+    NSCharacterEncodingDocumentOption, NSDocumentTypeDocumentOption, NSHTMLTextDocumentType, NSKernAttributeName, NSParagraphStyle,
     NSParagraphStyleAttributeName, NSPrintInfo, NSPrintOperation, NSPrintPanelOptions, NSPrintingPaginationMode,
-    NSTextAlignment, NSTextStorage, NSTextTab, NSTextView,
+    NSTextAlignment, NSTextAttachment, NSTextStorage, NSTextTab, NSTextView,
 };
 use objc2_foundation::{
     NSArray, NSAttributedString, NSCopying, NSData, NSDictionary, NSMutableCopying, NSNumber, NSPoint, NSRange, NSRect, NSSize, NSString,
     NSUTF8StringEncoding,
 };
 
-use crate::notes::markdown::html::{mark_edges, picture_drops, ITEM_HANG_EM};
+use crate::notes::markdown::html::{mark_edges, picture_sizes, PictureSize, ITEM_HANG_EM};
 use crate::notes::page::PaperMargins;
 
 /// Show the print panel for `html`, titled `title` (the job's name, and the
@@ -97,7 +97,7 @@ fn laid_out(mtm: MainThreadMarker, html: &str, margins: PaperMargins) -> Result<
     let storage = storage.ok_or("The page could not be laid out.")?;
     storage.setAttributedString(&text);
     hang_list_items(&storage, mark_edges(html));
-    lower_equations(&storage, &picture_drops(html).collect::<Vec<_>>());
+    size_pictures(&storage, &picture_sizes(html).collect::<Vec<_>>());
     if let (Some(layout), Some(container)) = (layout, container) {
         container.setWidthTracksTextView(true);
         layout.ensureLayoutForTextContainer(&container);
@@ -158,25 +158,47 @@ fn hang_list_items(storage: &NSTextStorage, mut edges: impl Iterator<Item = f32>
     storage.endEditing();
 }
 
-/// AppKit's HTML reader stands every picture on its line of text and drops
-/// `vertical-align`: an equation goes down by its own part of `drops` (in
-/// points, one for each picture of the page).
-fn lower_equations(storage: &NSTextStorage, drops: &[f32]) {
-    const PICTURE: u16 = 0xfffc;
-    if drops.iter().all(|d| *d == 0.0) {
-        return;
-    }
+/// The page's pictures, by where they are in its text.
+fn pictures(storage: &NSTextStorage) -> Vec<(usize, Retained<NSTextAttachment>)> {
     let string = storage.string();
-    let places: Vec<usize> = (0..storage.length()).filter(|&i| string.characterAtIndex(i) == PICTURE).collect();
-    // The note may have that character itself, or AppKit may have left one out.
-    if places.len() != drops.len() {
+    let at = (0..storage.length()).filter(|&i| string.characterAtIndex(i) == 0xfffc);
+    // SAFETY: this attribute holds an attachment; no range is asked for.
+    let attachment = |i| unsafe { storage.attribute_atIndex_effectiveRange(NSAttachmentAttributeName, i, std::ptr::null_mut()) };
+    // The note may have that character itself.
+    at.filter_map(|i| Some((i, attachment(i)?.downcast::<NSTextAttachment>().ok()?))).collect()
+}
+
+/// The part of a picture that draws it, which AppKit lays out by the size of
+/// its image.
+fn image_cell(attachment: &NSTextAttachment) -> Option<Retained<NSCell>> {
+    let cell: Retained<AnyObject> = attachment.attachmentCell()?.into();
+    cell.downcast::<NSCell>().ok()
+}
+
+/// AppKit's HTML reader ignores the size the page gives a picture: a pixel of
+/// it becomes a point. So each gets its own of `sizes`, one for each picture
+/// of the page. It ignores margins too: the text before comes as close as
+/// they say.
+fn size_pictures(storage: &NSTextStorage, sizes: &[PictureSize]) {
+    let pictures = pictures(storage);
+    // AppKit may have left one out.
+    if pictures.len() != sizes.len() {
         return;
     }
     storage.beginEditing();
-    for (at, drop) in places.into_iter().zip(drops).filter(|(_, d)| **d > 0.0) {
-        let offset = NSNumber::new_f64(-f64::from(*drop));
-        // SAFETY: a number for the baseline offset attribute, inside the text.
-        unsafe { storage.addAttribute_value_range(NSBaselineOffsetAttributeName, &offset, NSRange::new(at, 1)) };
+    for ((at, attachment), size) in pictures.iter().zip(sizes) {
+        let Some(cell) = image_cell(attachment) else { continue };
+        let Some(image) = cell.image() else { continue };
+        // The same picture may be on the page twice, in two sizes.
+        let image = image.copy();
+        image.setSize(NSSize::new(f64::from(size.width), f64::from(size.height)));
+        cell.setImage(Some(&image));
+        // Only the space before a picture can change.
+        if let Some(before) = at.checked_sub(1).filter(|_| size.closer > 0.0) {
+            let closer = NSNumber::new_f64(-f64::from(size.closer));
+            // SAFETY: a number for the kerning attribute, inside the text.
+            unsafe { storage.addAttribute_value_range(NSKernAttributeName, &closer, NSRange::new(before, 1)) };
+        }
     }
     storage.endEditing();
 }
@@ -193,4 +215,69 @@ fn styled_text(html: &str) -> Result<Retained<NSAttributedString>, String> {
         NSAttributedString::initWithData_options_documentAttributes_error(NSAttributedString::alloc(), &data, &options, None)
     };
     result.map_err(|e| format!("The page could not be laid out: {}", e.localizedDescription()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::notes::{format::Format, print::{page, tests::on, Medium}};
+
+    const CHILD: &str = "MAGNETITE_TEST_PRINT";
+
+    /// AppKit lays pages out on the main thread only, and the test runner
+    /// never gives that to a test. So the test starts this program again, and
+    /// that does the checks before the runner starts.
+    #[used]
+    #[unsafe(link_section = "__DATA,__mod_init_func")]
+    static BEFORE_MAIN: extern "C" fn() = before_main;
+
+    extern "C" fn before_main() {
+        if std::env::var_os(CHILD).is_none() {
+            return;
+        }
+        let checks = std::panic::catch_unwind(|| check(MainThreadMarker::new().expect("the main thread")));
+        std::process::exit(if checks.is_ok() { 0 } else { 1 });
+    }
+
+    #[test]
+    fn pictures_print_at_their_size() {
+        let out = std::process::Command::new(std::env::current_exe().unwrap()).env(CHILD, "1").output().unwrap();
+        assert!(out.status.success(), "{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+    }
+
+    /// How large each picture of the page is laid out, and where in its line.
+    fn laid(mtm: MainThreadMarker, html: &str) -> Vec<(NSSize, NSPoint)> {
+        let (view, _) = laid_out(mtm, html, PaperMargins::default()).unwrap();
+        // SAFETY: as in `laid_out`.
+        let (storage, layout) = unsafe { (view.textStorage().unwrap(), view.layoutManager().unwrap()) };
+        pictures(&storage).iter().map(|(at, _)| {
+            let glyph = layout.glyphIndexForCharacterAtIndex(*at);
+            (layout.attachmentSizeForGlyphAtIndex(glyph), layout.locationForGlyphAtIndex(glyph))
+        }).collect()
+    }
+
+    fn check(mtm: MainThreadMarker) {
+        let root = std::env::temp_dir().join(format!("magnetite-print-test-sizes-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        image::RgbaImage::from_pixel(600, 300, image::Rgba([9, 9, 9, 255])).save(root.join("a.png")).unwrap();
+        let text = "So $x$ and \u{fffc} $\\frac{a}{b}$.\n\n$$E = mc^2$$\n\n![A|60](a.png)\n\n![B|120](a.png)\n";
+        let html = page(text, "a.md", Format::Markdown, &root, on(Medium::TextView));
+        let _ = std::fs::remove_dir_all(&root);
+        let wanted: Vec<PictureSize> = picture_sizes(&html).collect();
+        let found = laid(mtm, &html);
+        println!("wanted {wanted:?}\nfound {found:?}");
+        assert_eq!((wanted.len(), found.len()), (5, 5));
+        for (wanted, (size, _)) in wanted.iter().zip(&found) {
+            assert!((size.width - f64::from(wanted.width)).abs() < 0.01 && (size.height - f64::from(wanted.height)).abs() < 0.01);
+        }
+        // Against the text: a letter is no taller than its line, and a short
+        // equation no wider than its letters would be.
+        let body = f64::from(crate::notes::print::BODY_SIZE);
+        assert!(found[0].0.height < 1.5 * body && found[2].0.width < 7.0 * body);
+        assert_eq!((found[3].0.width, found[4].0.width), (60.0, 120.0));
+        // The room around a letter is taken back.
+        let loose = laid(mtm, &html.replace("margin:0 -", "margin:0 "));
+        let closer = loose[0].1.x - found[0].1.x;
+        assert!((closer - f64::from(wanted[0].closer)).abs() < 0.1, "{closer}");
+    }
 }
