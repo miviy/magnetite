@@ -4961,10 +4961,12 @@ mod tests {
             // pointer somewhere else by its end.
             let [slow, quick, moved] = [(false, false), (true, false), (true, true)].map(|(quick, moved)| {
                 let mut h = H::new(text);
-                h.frame(Vec::new());
-                if focused {
-                    h.click_end(FieldKey::body(5));
+                h.click_end(FieldKey::body(5));
+                if !focused {
+                    h.ctx.memory_mut(|m| m.focused().into_iter().for_each(|id| m.surrender_focus(id)));
+                    h.frame(Vec::new());
                 }
+                assert_eq!(h.ed.focused, focused);
                 let (pos, away) = (place(&h, at), h.field_pos(cell(2, 0, 0), vec2(3.0, 5.0)));
                 let modifiers = if shift { Modifiers::SHIFT } else { Modifiers::NONE };
                 let button = |pressed| Event::PointerButton { pos, button: PointerButton::Primary, pressed, modifiers };
