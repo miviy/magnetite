@@ -30,7 +30,7 @@ class ReleasePrivacy(unittest.TestCase):
 
     def test_sensitive_strings_and_wide_strings(self):
         for value in (
-            "user@example.invalid", "/Users/sample/path", "/home/sample/path",
+            "user@example.invalid", "first.last+tag@mail.example-site.invalid", "/Users/sample/path", "/home/sample/path",
             r"C:\Users\Sample\Documents", "sample-MacBook-Pro", "DESKTOP-123ABCD",
             "HOSTNAME=sample", "-----BEGIN PRIVATE KEY-----", "ghp_" + "A" * 36,
             "AKIA" + "A" * 16,
@@ -48,6 +48,14 @@ class ReleasePrivacy(unittest.TestCase):
             privacy.check_strings(b"/build/src /src/magnetite/ -NoLogo-EncodedCommandflatpak.local")
         self.assertEqual(output.getvalue(), "")
         self.assertIn(b"/build/src", run.call_args.kwargs["input"])
+
+    @patch("release_privacy.subprocess.run")
+    def test_binary_data_that_only_looks_like_an_address(self, run):
+        run.return_value.returncode = 0
+        privacy.check_strings(b"\x07w@m..xy\x00")
+        # An address beside such data still blocks.
+        with self.assertRaises(privacy.Blocked):
+            privacy.check_strings(b"\x07w@m..xy user@example.invalid\x00")
 
     @patch("release_privacy.subprocess.run")
     def test_secret_and_tool_failure_both_block(self, run):
