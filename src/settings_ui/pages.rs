@@ -284,7 +284,6 @@ pub(super) const INDEX: &[Entry] = &[
     e(T::Notes, "Drawing", "Drawing colours", "palette swatches color"),
     e(T::Notes, "Printing", "Paper margins", "print page pdf edges left right top bottom inch narrow wide"),
     e(T::Notes, "Files", "Look for outside changes", "rescan refresh sync other apps files"),
-    e(T::Notes, "Trash", "Auto-delete after", "trash retention days empty permanently deleted notes folders never"),
     e(T::Notes, "Toolbar tools", "Toolbar tools", "formatting buttons reorder hide"),
     e(T::Focus, "Focus timer", "Focus timer", "pomodoro turn off hide"),
     e(T::Focus, "Focus timer", "Focus session", "pomodoro length minutes work"),
@@ -311,6 +310,8 @@ pub(super) const INDEX: &[Entry] = &[
     e(T::Advanced, "Saved files", "Notes", "where location saved folder autosave version history show reveal finder explorer"),
     e(T::Advanced, "Saved files", "Tasks", "where location saved folder tasks.json autosave version history show reveal finder explorer"),
     e(T::Advanced, "Saved files", "Calendar", "where location saved folder calendar.json events autosave version history show reveal finder explorer"),
+    e(T::Advanced, "Trash", "Auto-delete after", "trash retention days empty permanently deleted tasks lists notes folders events calendars never"),
+    e(T::Advanced, "Trash", "Deleted items", "trash restore recover undelete empty bin tasks lists notes folders events calendars"),
     e(T::Advanced, "Exports and archive", "Export tasks", "markdown backup save"),
     e(T::Advanced, "Exports and archive", "Manage archived items", "completed restore reopen archive"),
     e(T::Updates, "Automatic check", "Check automatically", "updates daily automatic new version"),
@@ -528,7 +529,6 @@ pub(super) fn reset(tab: SettingsTab, s: &mut Settings, d: &Settings) {
             s.drawing.clone_from(&d.drawing);
             s.paper_margins = d.paper_margins;
             s.notes_rescan_secs = d.notes_rescan_secs;
-            s.trash_retention_days = d.trash_retention_days;
             s.note_toolbar.clone_from(&d.note_toolbar);
             s.format_toolbars.clone_from(&d.format_toolbars);
         }

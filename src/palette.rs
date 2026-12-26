@@ -808,7 +808,7 @@ fn commands(st: &AppState) -> Vec<CmdInfo> {
     push(Cmd::CalendarHome, "Calendar home".into(), "overview dashboard start agenda today week upcoming", "\u{1f3e0}", none(), keys(Shortcut::CalendarHome));
     push(Cmd::NotesHome, "Notes home".into(), "all recent pinned starred notes notebooks overview start", "\u{1f3e0}", none(), keys(Shortcut::NotesHome));
     push(Cmd::Graph, "Show note graph".into(), "map links connections backlinks network web mind brain", "\u{1f578}", none(), keys(Shortcut::Graph));
-    push(Cmd::Trash, "Open Trash".into(), "deleted notes folders restore recover undelete empty bin", "\u{1f5d1}", none(), none());
+    push(Cmd::Trash, "Open Trash".into(), "deleted tasks lists notes folders events calendars restore recover undelete empty bin", "\u{1f5d1}", none(), none());
     push(Cmd::GoCalendar, "Go to Calendar".into(), "section schedule week month day agenda switch", "\u{1f4c5}", none(), keys(Shortcut::GoToCalendar));
     push(Cmd::NewEvent, "New event".into(), "add create class appointment meeting lecture calendar", "+", none(), keys(Shortcut::NewEvent));
     push(Cmd::ImportCalendar, "Import calendar file\u{2026}".into(), "ics ical open load google outlook apple", "\u{2b07}", none(), none());
@@ -849,7 +849,7 @@ fn cmd_available(st: &AppState, c: Cmd) -> bool {
     let notes = st.settings.notes_section;
     match c {
         Cmd::Go(_) | Cmd::View(_) | Cmd::NewTask | Cmd::NewList | Cmd::NewFolder | Cmd::NewTaskFolder | Cmd::ToggleCompleted | Cmd::Sort(_) | Cmd::GoTasks | Cmd::TasksHome => tasks,
-        Cmd::NewNote | Cmd::NewFile | Cmd::OpenFile | Cmd::GoNotes | Cmd::NotesHome | Cmd::Graph | Cmd::Trash | Cmd::ReloadNotes | Cmd::NoteHistory | Cmd::PrintNote | Cmd::InsertDrawing | Cmd::PinNote | Cmd::StarNote => notes,
+        Cmd::NewNote | Cmd::NewFile | Cmd::OpenFile | Cmd::GoNotes | Cmd::NotesHome | Cmd::Graph | Cmd::ReloadNotes | Cmd::NoteHistory | Cmd::PrintNote | Cmd::InsertDrawing | Cmd::PinNote | Cmd::StarNote => notes,
         Cmd::GoCalendar | Cmd::CalendarHome | Cmd::NewEvent | Cmd::ImportCalendar | Cmd::SubscribeCalendar | Cmd::ExportCalendar => st.settings.calendar_section,
         _ => true,
     }
@@ -1301,7 +1301,7 @@ fn task_item(st: &AppState, t: &crate::model::Task) -> Item {
 // Activation
 // ---------------------------------------------------------------------------
 
-fn go_tasks(st: &mut AppState, sel: Selection) {
+pub(crate) fn go_tasks(st: &mut AppState, sel: Selection) {
     st.section = Section::Tasks;
     st.selection = sel;
     st.filter.clear();
@@ -1309,7 +1309,7 @@ fn go_tasks(st: &mut AppState, sel: Selection) {
 
 /// Open a task: switch to its list unless the current view already includes
 /// it, clear the filter and show its details.
-fn open_task(st: &mut AppState, id: Id) {
+pub(crate) fn open_task(st: &mut AppState, id: Id) {
     let Some(t) = st.store.task(id) else {
         st.toast_err("That task no longer exists");
         return;
@@ -1324,6 +1324,19 @@ fn open_task(st: &mut AppState, id: Id) {
     // The detail panel is hidden in focus mode; the user asked to see the task.
     st.focus_mode = false;
     st.select_task(id);
+}
+
+/// Show an event's next occurrence, and its details.
+pub(crate) fn open_event(st: &mut AppState, id: Id) {
+    let Some(e) = st.events.event(id) else { return };
+    let at = next_occurrence(e, st.now);
+    if let Some(c) = st.events.calendar_mut(e.calendar) {
+        c.visible = true;
+    }
+    st.section = Section::Calendar;
+    st.focus_mode = false;
+    st.cal.jump_to = Some(at.date());
+    st.select_event(id, Some(at));
 }
 
 fn activate(st: &mut AppState, target: &Target) {
@@ -1347,18 +1360,7 @@ fn activate(st: &mut AppState, target: &Target) {
         }
         Target::Tag(tag) => go_tasks(st, Selection::Tag(tag.clone())),
         Target::Task(id) => open_task(st, *id),
-        Target::Event(id) => {
-            if let Some(e) = st.events.event(*id) {
-                let at = next_occurrence(e, st.now);
-                if let Some(c) = st.events.calendar_mut(e.calendar) {
-                    c.visible = true;
-                }
-                st.section = Section::Calendar;
-                st.focus_mode = false;
-                st.cal.jump_to = Some(at.date());
-                st.select_event(*id, Some(at));
-            }
-        }
+        Target::Event(id) => open_event(st, *id),
         Target::Note(rel) => {
             st.open_note(rel);
         }
@@ -1456,10 +1458,7 @@ fn run_command(st: &mut AppState, c: Cmd) {
             st.section = Section::Notes;
             st.notes_ui.request_graph = true;
         }
-        Cmd::Trash => {
-            st.section = Section::Notes;
-            crate::notes::ui::trash::open(st);
-        }
+        Cmd::Trash => crate::trash::dialog::open(st),
         Cmd::GoCalendar => st.section = Section::Calendar,
         Cmd::NewEvent => {
             st.section = Section::Calendar;

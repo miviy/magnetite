@@ -40,6 +40,7 @@ mod split;
 mod state;
 mod storage;
 mod theme;
+mod trash;
 mod updates;
 mod views;
 mod welcome;

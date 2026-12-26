@@ -30,11 +30,12 @@ Magnetite/
         .txt/                 versions of documents other than Markdown notes
           Reading list/
             2026-12-02 08-00-41.txt
-    .trash/
+    .trash/                   hidden: deleted notes and folders
   Tasks/
     tasks.json
     plan.json                 which tasks are planned on which day (the Plan view)
     task-history.jsonl        earlier versions of tasks, one per line
+    trash.jsonl               deleted tasks and lists, one per line
   Archive/
     Tasks/archive.jsonl       manually and automatically archived tasks
     Lists/archive.jsonl       task lists and their contents
@@ -44,6 +45,7 @@ Magnetite/
   Calendar/
     calendar.json
     event-history.jsonl       earlier versions of events, one per line
+    trash.jsonl               deleted events and calendars, one per line
   Settings/
     settings.json
     recent-files.json         documents recently opened from other folders (paths only)
@@ -69,6 +71,20 @@ Notes keep their own format and line endings. Settings, tasks and calendar data 
 Keep backups private, especially if calendars contain subscription links. Files you explicitly linked in place, outside documents, custom font files and system dictionaries depend on the other computer having them too.
 
 If an older workspace links its entire Notes database to another folder, back up that folder separately. Magnetite allows edits there but skips automatic recovery through the link.
+
+## Trash
+
+What you delete goes to the **Trash**: tasks, lists, notes, folders, events and calendars. Open it at the bottom of any sidebar, from the command palette or in Settings > Data & storage to see when each item was deleted and where it was.
+
+**Restore** puts an item back where it was and shows it. A list comes back with its tasks, folders, color, settings and place in the sidebar, and a task with its details, plan and earlier versions. If a task's list is gone, the task goes to a list with the same name, or else to the Inbox, and a message says so. An event goes to your default calendar in the same way.
+
+The trash icon beside an item deletes just that one for good, and **Empty trash** deletes everything shown; both ask first. The items of a section that is turned off aren't shown or deleted.
+
+Items stay until you delete them. To have old ones deleted for you, enter a number of days in **Settings > Data & storage > Trash** (0 is **Never**, the default).
+
+It counts for items already in the trash too. Magnetite looks at most once an hour while it is open, and an item goes only when two looks at least an hour apart both find it past the limit, so a wrong clock or a mistyped number can be put right first. An item without a clear deletion date is never deleted automatically.
+
+Some things don't go to the trash. One deleted day of a repeating event can be brought back from the event's History, and a calendar you unsubscribe from can be subscribed to again by its link. Deleting a folder keeps what is in it: the lists of a list folder, or the tasks of a folder in a list. Versions of Magnetite before the trash leave `trash.jsonl` alone, but what you delete in them is gone.
 
 ## Move or rename the folder
 
@@ -102,7 +118,7 @@ While a file is being saved you may see a hidden `.pending` file beside it and a
 
 If the drive was full or lost power at the wrong moment, a `.pending` file can stay behind without a message. If your latest edit is missing after a crash, look for one and open it in a text editor.
 
-A save protects one file at a time. Text still waiting for autosave may be missing after a crash, and all of this depends on the drive honoring flushes. Keep a separate backup for disk failure or accidental deletion. Versions of Magnetite without event history leave `event-history.jsonl` alone, but calendar edits made in them keep no versions.
+A save protects one file at a time. Text still waiting for autosave may be missing after a crash, and all of this depends on the drive honoring flushes. Keep a separate backup for disk failure. Versions of Magnetite without event history leave `event-history.jsonl` alone, but calendar edits made in them keep no versions.
 
 ## History
 
@@ -118,7 +134,7 @@ To remove a note's versions, use **Delete versions** in its version history; the
 
 Tasks and events follow the same rules, with one version per line in `task-history.jsonl` and `event-history.jsonl`. A change you pick rather than type, such as a new date, keeps the details it replaced once they are a minute old.
 
-The versions of a deleted task or event are removed the next time Magnetite opens, so **Undo** still finds them until then; archiving keeps them. Events from subscribed calendars have no history, because the next refresh replaces them.
+A task or event keeps its versions in the trash and in the archive. Once it is permanently deleted, they are removed the next time Magnetite opens. Events from subscribed calendars have no history, because the next refresh replaces them.
 
 ## Links and pictures
 

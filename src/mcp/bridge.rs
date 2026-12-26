@@ -357,9 +357,7 @@ fn dispatch(st: &mut AppState, tool: &str, args: &Value) -> Outcome {
         }
     }
     let args = args.as_ref();
-    // What a deletion would take away, for its Undo.
-    let task_before = (tool == "tasks" && action(args) == "delete").then(|| id(args).and_then(|id| st.store.task(id).cloned())).flatten();
-    let event_before = (tool == "calendar" && action(args) == "delete").then(|| id(args).and_then(|id| st.events.event(id).cloned())).flatten();
+    let before = crate::trash::marks(st);
     let (mut outcome, touched) = if manage {
         // Renaming, moving and trashing go the sidebar's way, on the live state.
         (manage::call(st, args), Vec::new())
@@ -404,6 +402,8 @@ fn dispatch(st: &mut AppState, tool: &str, args: &Value) -> Outcome {
         st.selected_event = None;
     }
     // A note that moved takes task links and naming records along.
+    // What a deletion took away, for its Undo.
+    let deleted = crate::trash::deleted_since(st, before);
     if outcome.is_ok() && writes && (matches!(tool, "tasks" | "calendar") || st.store.dirty) {
         // On disk before the assistant hears it worked. A failed save stays
         // queued, and the window keeps retrying it.
@@ -414,8 +414,6 @@ fn dispatch(st: &mut AppState, tool: &str, args: &Value) -> Outcome {
     }
     if let (Ok(text), true) = (&outcome, writes) {
         // Say what changed, with an undo when an event or task is gone.
-        let deleted_task = task_before.filter(|t| st.store.task(t.id).is_none());
-        let deleted_event = event_before.filter(|e| st.events.event(e.id).is_none());
         // Ids are for the assistant; the window never shows them.
         let first = text.lines().next().unwrap_or_default();
         let first = match first.split_once(" #") {
@@ -425,7 +423,7 @@ fn dispatch(st: &mut AppState, tool: &str, args: &Value) -> Outcome {
             _ => first.to_owned(),
         };
         let shown = crate::widgets::ellipsize(&first, 80);
-        st.assistant_toast(format!("Assistant: {shown}"), deleted_task, deleted_event);
+        st.assistant_toast(format!("Assistant: {shown}"), deleted);
     }
     // The change is made, saved and shown above like any other, but the
     // open note's part of it isn't on disk. So the answer is an error, and
@@ -452,10 +450,6 @@ fn keep_auto_name(st: &mut AppState, rel: &str, before: u64) {
 
 fn action(args: &Value) -> &str {
     args.get("action").and_then(Value::as_str).unwrap_or("")
-}
-
-fn id(args: &Value) -> Option<crate::model::Id> {
-    args.get("id").and_then(|v| v.as_u64().or_else(|| v.as_str().and_then(|s| s.trim().parse().ok())))
 }
 
 // ---------------------------------------------------------------------------
@@ -939,14 +933,36 @@ mod tests {
         // A date that is the event's own still deletes all of it.
         run_in_app(&mut st, "calendar", &json!({"action": "delete", "id": id, "date": "2030-01-02"})).unwrap();
         assert!(st.events.event(id).is_none());
-        let toast = st.toasts.iter().rposition(|t| t.undo_event.is_some()).expect("an undo toast");
-        assert_eq!(st.toasts[toast].undo_event.as_ref().unwrap().title, "Dentist");
+        let toast = st.toasts.iter().rposition(|t| t.undo.is_some()).expect("an undo toast");
+        let key = st.toasts.remove(toast).undo.unwrap();
+        crate::trash::undo(&mut st, key);
+        assert_eq!(st.events.event(id).unwrap().title, "Dentist", "back, though the deletion was saved");
         // One day of a series goes without an Undo: the series is still there.
         let added = run_in_app(&mut st, "calendar", &json!({"action": "add", "title": "Gym", "start": "2030-01-02 07:00", "repeat": "every day"})).unwrap();
         let id: u64 = added["Added #".len()..].split(' ').next().unwrap().parse().unwrap();
         let toasts = st.toasts.len();
         run_in_app(&mut st, "calendar", &json!({"action": "delete", "id": id, "date": "2030-01-03"})).unwrap();
-        assert!(st.toasts.len() > toasts && st.toasts.last().unwrap().undo_event.is_none());
+        assert!(st.toasts.len() > toasts && st.toasts.last().unwrap().undo.is_none());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn what_an_assistant_deletes_while_the_window_is_closed_is_in_the_trash() {
+        let root = tmpdir("closed-trash");
+        let storage = Storage::new(root.clone());
+        storage.ensure_dirs().unwrap();
+        storage.save_settings(&Settings { mcp: access::everything(), ..Default::default() }).unwrap();
+        let mut store = TaskStore::with_defaults();
+        let inbox = store.inbox_id();
+        let task = store.add_task(inbox, "Essay");
+        storage.save_tasks(&mut store).unwrap();
+        run_on_files(&root, "calendar", &json!({"action": "add", "title": "Dentist", "start": "2030-01-02 15:00"})).unwrap();
+        let event = storage.load_events().0.events[0].id;
+        run_on_files(&root, "tasks", &json!({"action": "delete", "id": task})).unwrap();
+        run_on_files(&root, "calendar", &json!({"action": "delete", "id": event})).unwrap();
+        let mut st = AppState::new(storage);
+        assert!(st.store.task(task).is_none() && st.events.event(event).is_none());
+        assert_eq!(crate::trash::count(&mut st), 2);
         fs::remove_dir_all(root).unwrap();
     }
 
@@ -960,9 +976,9 @@ mod tests {
         st.selected_task = Some(id);
         run_in_app(&mut st, "tasks", &json!({"action": "delete", "id": id})).unwrap();
         assert_eq!((st.store.task(id).is_none(), st.selected_task), (true, None));
-        let toast = st.toasts.iter().rposition(|t| t.undo_task.is_some()).expect("an undo toast");
-        let task = st.toasts.remove(toast).undo_task.unwrap();
-        st.undo_delete(task);
+        let toast = st.toasts.iter().rposition(|t| t.undo.is_some()).expect("an undo toast");
+        let key = st.toasts.remove(toast).undo.unwrap();
+        crate::trash::undo(&mut st, key);
         assert!(st.store.task(id).is_some());
         fs::remove_dir_all(root).unwrap();
     }

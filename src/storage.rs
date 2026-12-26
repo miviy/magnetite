@@ -13,9 +13,11 @@
 //!     tasks.json        all folders, lists and active tasks
 //!     task-history.jsonl earlier versions of tasks (see `history`)
 //!     plan.json         which tasks are planned on which day (`plan`)
+//!     trash.jsonl       deleted tasks and lists (`trash`)
 //!   Calendar/
 //!     calendar.json     calendars, events and subscribed calendars
 //!     event-history.jsonl earlier versions of events
+//!     trash.jsonl       deleted events and calendars (`trash`)
 //!   Settings/
 //!     settings.json     preferences
 //!     recent-files.json documents last opened from other folders
@@ -28,6 +30,7 @@
 //! ```
 
 pub(crate) mod recovery;
+pub(crate) mod trash;
 
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufRead, BufReader, BufWriter, Write};
@@ -40,6 +43,7 @@ use crate::notes::marks::NoteMarks;
 use crate::notes::order::NoteOrder;
 use crate::notes::page;
 use crate::plan::Plan;
+use crate::trash::Bin;
 
 pub const TASKS_FILE: &str = "tasks.json";
 pub const CALENDAR_FILE: &str = "calendar.json";
@@ -747,7 +751,9 @@ impl Storage {
 
     fn fresh_tasks(&self, mut warning: Option<String>) -> (TaskStore, Option<String>) {
         let mut store = TaskStore::with_defaults();
-        // The archive can survive deleting or restoring tasks.json.
+        // The trash and the archive can survive deleting or restoring
+        // tasks.json. What is in them can come back with its own id.
+        let _ = self.trash_records(Bin::Tasks, |r| store.next_id = store.next_id.max(r.item.last_id().saturating_add(1)));
         if let Err(e) = self.for_each_archived(|task| {
             store.next_id = store.next_id.max(task.id.saturating_add(1));
         }) {
@@ -765,14 +771,17 @@ impl Storage {
     }
 
     /// Save the store if dirty. Compact JSON keeps the file and the write
-    /// buffer small. Clears the dirty flag on success.
+    /// buffer small. Clears the dirty flag on success. Deleted tasks and
+    /// lists go to the trash first (see `storage::trash` for the order).
     pub fn save_tasks(&self, store: &mut TaskStore) -> io::Result<()> {
         if !store.dirty {
             return Ok(());
         }
         let bytes = serde_json::to_vec(store).map_err(io::Error::other)?;
+        self.keep_deleted(Bin::Tasks, &mut store.trash)?;
         save_after_load(&self.tasks_path(), &bytes, &self.task_file_unreadable)?;
         store.dirty = false;
+        self.drop_restored(Bin::Tasks, &mut store.trash);
         Ok(())
     }
 
@@ -818,8 +827,10 @@ impl Storage {
             return Ok(());
         }
         let bytes = serde_json::to_vec(store).map_err(io::Error::other)?;
+        self.keep_deleted(Bin::Calendar, &mut store.trash)?;
         save_after_load(&self.calendar_path(), &bytes, &self.calendar_file_unreadable)?;
         store.dirty = false;
+        self.drop_restored(Bin::Calendar, &mut store.trash);
         Ok(())
     }
 

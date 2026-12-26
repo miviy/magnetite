@@ -343,6 +343,9 @@ pub struct EventStore {
     /// Set by every mutation; cleared by the storage layer after a save.
     #[serde(skip)]
     pub dirty: bool,
+    /// Deleted and restored since the last save, for the trash file.
+    #[serde(skip)]
+    pub trash: crate::trash::Queue,
 }
 
 fn one() -> Id {
@@ -351,7 +354,7 @@ fn one() -> Id {
 
 impl Default for EventStore {
     fn default() -> Self {
-        Self { next_id: 1, archive_placeholder: None, pending_archive_cleanup: Default::default(), calendars: Vec::new(), events: Vec::new(), show_tasks: true, default_calendar: 0, dirty: false }
+        Self { next_id: 1, archive_placeholder: None, pending_archive_cleanup: Default::default(), calendars: Vec::new(), events: Vec::new(), show_tasks: true, default_calendar: 0, dirty: false, trash: Default::default() }
     }
 }
 
@@ -494,7 +497,8 @@ impl EventStore {
         self.calendar(calendar).is_some_and(|c| c.visible)
     }
 
-    /// Delete a calendar and its events. The last local calendar stays.
+    /// Move a calendar and its events to the trash, or unsubscribe from one
+    /// (it is still where it came from). The last local calendar stays.
     /// Returns the number of events removed, or `None` if it was kept.
     pub fn delete_calendar(&mut self, id: Id) -> Option<usize> {
         let cal = self.calendar(id)?;
@@ -502,12 +506,29 @@ impl EventStore {
         if !cal.read_only() && local <= 1 {
             return None;
         }
-        let before = self.events.len();
-        self.events.retain(|e| e.calendar != id);
+        let calendar = cal.clone();
+        let (gone, kept): (Vec<Event>, Vec<Event>) = std::mem::take(&mut self.events).into_iter().partition(|e| e.calendar == id);
+        self.events = kept;
         self.calendars.retain(|c| c.id != id);
         self.default_calendar = self.writable_default();
         self.dirty = true;
-        Some(before - self.events.len())
+        let n = gone.len();
+        if !calendar.read_only() {
+            self.trash.add(crate::trash::Item::Calendar { calendar, events: gone });
+        }
+        Some(n)
+    }
+
+    /// Once there is another calendar, take away the empty one that stood in
+    /// while all of them were archived, unless it was used.
+    pub fn drop_placeholder(&mut self) {
+        if let Some(temp) = self.archive_placeholder.take() {
+            if self.calendars.iter().any(|c| !c.read_only() && c.id != temp.id) && !self.events.iter().any(|e| e.calendar == temp.id) {
+                self.calendars.retain(|c| *c != temp);
+            } else {
+                self.archive_placeholder = Some(temp);
+            }
+        }
     }
 
     /// Replace a subscribed calendar's events with a fresh copy.
@@ -610,7 +631,11 @@ impl EventStore {
     pub fn delete(&mut self, id: Id) -> Option<Event> {
         let pos = self.events.iter().position(|e| e.id == id)?;
         self.dirty = true;
-        Some(self.events.remove(pos))
+        let event = self.events.remove(pos);
+        if let Some(calendar) = self.calendar(event.calendar).filter(|c| !c.read_only()).map(|c| c.name.clone()) {
+            self.trash.add(crate::trash::Item::Event { event: event.clone(), calendar });
+        }
+        Some(event)
     }
 
     /// Delete one occurrence of a repeating event (or the whole event when
