@@ -150,6 +150,9 @@ fn bring_back(st: &mut AppState, target: Target) {
     let Some(done) = restore(st, key) else { return };
     st.trash.open = false;
     st.show_settings = false;
+    // The details of something else would cover what came back.
+    st.selected_task = None;
+    st.selected_event = None;
     match done.kind {
         Kind::Task => crate::palette::open_task(st, done.id),
         Kind::List => crate::palette::go_tasks(st, Selection::List(done.id)),

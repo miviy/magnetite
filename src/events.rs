@@ -632,8 +632,9 @@ impl EventStore {
         let pos = self.events.iter().position(|e| e.id == id)?;
         self.dirty = true;
         let event = self.events.remove(pos);
-        if let Some(calendar) = self.calendar(event.calendar).filter(|c| !c.read_only()).map(|c| c.name.clone()) {
-            self.trash.add(crate::trash::Item::Event { event: event.clone(), calendar });
+        if let Some(calendar) = self.calendar(event.calendar).filter(|c| !c.read_only()).map(|c| (c.name.clone(), c.created)) {
+            let (calendar, calendar_created) = calendar;
+            self.trash.add(crate::trash::Item::Event { event: event.clone(), calendar, calendar_created });
         }
         Some(event)
     }

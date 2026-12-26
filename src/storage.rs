@@ -719,6 +719,7 @@ impl Storage {
             Ok(bytes) => match serde_json::from_slice::<TaskStore>(&bytes) {
                 Ok(mut s) => {
                     s.normalize();
+                    self.skip_trashed_ids(Bin::Tasks, &mut s.next_id);
                     s.dirty = false;
                     (s, None)
                 }
@@ -753,7 +754,7 @@ impl Storage {
         let mut store = TaskStore::with_defaults();
         // The trash and the archive can survive deleting or restoring
         // tasks.json. What is in them can come back with its own id.
-        let _ = self.trash_records(Bin::Tasks, |r| store.next_id = store.next_id.max(r.item.last_id().saturating_add(1)));
+        self.skip_trashed_ids(Bin::Tasks, &mut store.next_id);
         if let Err(e) = self.for_each_archived(|task| {
             store.next_id = store.next_id.max(task.id.saturating_add(1));
         }) {
@@ -788,6 +789,12 @@ impl Storage {
     /// Load calendars and events. A missing file yields the starter
     /// calendars; an unreadable one is moved aside like `tasks.json`.
     pub fn load_events(&self) -> (EventStore, Option<String>) {
+        let (mut store, warning) = self.read_events();
+        self.skip_trashed_ids(Bin::Calendar, &mut store.next_id);
+        (store, warning)
+    }
+
+    fn read_events(&self) -> (EventStore, Option<String>) {
         let path = self.calendar_path();
         self.calendar_file_unreadable.set(false);
         match fs::read(&path) {

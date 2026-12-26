@@ -187,6 +187,17 @@ fn ids_taken_since_are_never_shared() {
     assert_eq!(all.len(), n, "every id is used once");
     assert!(st.store.next_id > *all.last().unwrap());
 
+    // The list "Physics" was in has an id that another one took: by name.
+    let done = {
+        let mut lab = st.store.tasks.iter().find(|t| t.title == "Lab report").unwrap().clone();
+        let taken = st.store.add_list("Other", None);
+        let folder = st.store.add_task_folder(taken, "Not Labs");
+        (lab.list, lab.folder) = (taken, folder);
+        let long_ago = Some(now() - chrono::Duration::days(9));
+        put_back(&mut st, Item::Task { task: lab, list: "Physics".into(), list_created: long_ago, folder: "Labs".into(), tag_colors: TagColors::new() })
+    };
+    assert_eq!(done.message, "Restored \u{201c}Lab report\u{201d} to Physics / Labs");
+
     // Without a tasks file at all, new ids stay clear of those in the trash.
     st.store.delete_task(ids[0]);
     save(&mut st);
@@ -225,6 +236,11 @@ fn stopping_between_any_two_writes_loses_nothing() {
     st.store.delete_list(list);
     save(&mut st);
     assert_eq!(fs::read(&tasks).unwrap().len(), after.len());
+    // One had a snooze that ended while it was there: restoring drops that.
+    st.storage.edit_trash(Bin::Tasks, |r| {
+        r.item.tasks_mut()[0].snoozed_until = Some(st.now - chrono::Duration::hours(1));
+        true
+    }).unwrap();
     let trashed = file(&root, Bin::Tasks);
     let k = key(&mut st, "Physics");
     restore(&mut st, k).unwrap();
@@ -232,6 +248,11 @@ fn stopping_between_any_two_writes_loses_nothing() {
     fs::write(root.join("Tasks").join(TRASH_FILE), &trashed).unwrap();
     let mut st = again(&root);
     assert!(st.store.list(list).is_some() && entries(&mut st).is_empty());
+
+    st.store.list_mut(list).unwrap().color = [1, 1, 1];
+    st.trash.entries = None;
+    st.store.trash.restored.clear();
+    assert_eq!(names(&mut st), ["Physics"], "a setting that differs is a difference too");
 
     // If it was changed after that, the trash may have the only copy of
     // what it was: it stays, and restoring it adds a second one.
@@ -296,6 +317,16 @@ fn what_another_version_wrote_is_left_alone() {
     let k = key(&mut st, "Essay");
     assert_eq!(delete(&mut st, &[k]).unwrap(), 1);
     assert_eq!(file(&root, Bin::Tasks), format!("{newer}\n"));
+    // What it can't read may be a planned task with earlier versions.
+    let gone = st.store.add_task(inbox, "Newer kind");
+    st.plan.plan(&st.store.task(gone).unwrap().clone(), st.today, None);
+    st.storage.save_plan(&mut st.plan).unwrap();
+    st.store.tasks.retain(|t| t.id != gone);
+    st.store.dirty = true;
+    save(&mut st);
+    assert_eq!(again(&root).plan.day(st.today).len(), 1);
+    fs::remove_file(&path).unwrap();
+    assert!(again(&root).plan.day(st.today).is_empty());
     // Older versions know nothing of the trash: tasks.json doesn't mention it.
     let json = fs::read_to_string(st.storage.tasks_path()).unwrap();
     assert!(!json.contains("trash") && !json.contains("Essay"));
@@ -416,6 +447,18 @@ fn old_records_expire_after_two_looks() {
     expire(&mut st);
     assert_eq!(names(&mut st), ["Later", "From a wrong clock"]);
     assert!(st.toasts.is_empty());
+    // One that arrives later, already old, gets two looks as well.
+    let later = st.now;
+    let id = st.store.add_task(inbox, "Synced");
+    st.store.delete_task(id);
+    st.store.trash.added[0].deleted = start - day * 30;
+    save(&mut st);
+    for looks_left in [true, false] {
+        st.now += hour;
+        expire(&mut st);
+        assert_eq!(names(&mut st).contains(&"Synced".to_owned()), looks_left);
+    }
+    st.now = later;
     // Another limit starts over.
     st.settings.trash_retention_days = 6;
     st.now += hour;

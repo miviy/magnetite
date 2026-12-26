@@ -82,9 +82,9 @@ The trash icon beside an item deletes just that one for good, and **Empty trash*
 
 Items stay until you delete them. To have old ones deleted for you, enter a number of days in **Settings > Data & storage > Trash** (0 is **Never**, the default).
 
-It counts for items already in the trash too. Magnetite looks at most once an hour while it is open, and an item goes only when two looks at least an hour apart both find it past the limit, so a wrong clock or a mistyped number can be put right first. An item without a clear deletion date is never deleted automatically.
+It counts for items already in the trash too. Magnetite looks at most once an hour while it is open, and an item goes only when two looks at least an hour apart both find that item past the limit, so a wrong clock or a mistyped number can be put right first. An item without a clear deletion date is never deleted automatically.
 
-Some things don't go to the trash. One deleted day of a repeating event can be brought back from the event's History, and a calendar you unsubscribe from can be subscribed to again by its link. Deleting a folder keeps what is in it: the lists of a list folder, or the tasks of a folder in a list. Versions of Magnetite before the trash leave `trash.jsonl` alone, but what you delete in them is gone.
+Some things don't go to the trash. One deleted day of a repeating event can be brought back from the event's History, and a calendar you unsubscribe from can be subscribed to again by its link. Deleting a folder keeps what is in it: the lists of a list folder, or the tasks of a folder in a list. Versions of Magnetite before the trash leave `trash.jsonl` alone, but what you delete in them is gone, and they remove the plan and earlier versions of what is in the trash.
 
 ## Move or rename the folder
 

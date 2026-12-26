@@ -1037,8 +1037,8 @@ from to `.<that name>.origin`. The dialog (`trash/dialog.rs`) shows it with ever
 * Automatic deletion (`Settings::trash_retention_days`, 0 = Never) asks nobody, so
   `expired_trash` leaves whatever it isn't sure of: no origin file, no time in the name, a link, a
   time before 2026, or anything in the item changed since. An item must be past the limit at two
-  checks an hour or more apart (`storage::trash::past_limit`; `.trash/.auto-delete` keeps the first
-  across runs). Keep it this
+  checks an hour or more apart (`storage::trash::past_limit`; `.trash/.auto-delete` keeps the first,
+  with the items it found, across runs). Keep it this
   way round: an item deleted late is harmless.
 * `trash::expire` runs in the housekeeping pass and never wakes the app for it. It waits while
   Settings, the trash, a confirmation or a folder change is open, until a changed limit is saved,
@@ -1061,10 +1061,12 @@ doesn't know from `tasks.json`.
   it makes a copy with new ids.
 * A record has a random `key`. Undo, Restore and permanent deletion all name records by key, so
   they never act on another one. Lines this version can't read are kept byte for byte.
-* `put_back` keeps ids that are free, and finds a parent by id, then by the name in the record. It
+* `put_back` keeps ids that are free (loading a store skips the ids in the trash, so new items don't
+  take them), and finds a parent by id and creation time, then by the name in the record. It
   sets `keep_completed`, or automatic archiving would take an old completed task at once.
 * History and plan of a trashed item stay: startup passes the trash to `History::compact` and
-  `Plan::prune`. Whatever else gets tied to a task's id must do the same.
+  `Plan::prune`, and does neither when a record can't be read (`trash_records` returns false).
+  Whatever else gets tied to a task's id must do the same.
 * Nothing is kept for an unsubscribed calendar: its address is private.
 
 ## Formatted note editing

@@ -57,21 +57,34 @@ impl Storage {
         }
     }
 
-    /// Every record this version can read, oldest first.
-    pub fn trash_records(&self, bin: Bin, mut visit: impl FnMut(Record)) -> io::Result<()> {
+    /// Every record this version can read, oldest first. Returns whether that
+    /// was all of them: if not, nothing may be cleaned up because it isn't in
+    /// the trash.
+    pub fn trash_records(&self, bin: Bin, mut visit: impl FnMut(Record)) -> io::Result<bool> {
+        let mut all = true;
         self.trash_lines(bin, |line| {
-            if let Ok(record) = serde_json::from_slice(line) {
-                visit(record);
+            match serde_json::from_slice(line) {
+                Ok(record) => visit(record),
+                Err(_) => all &= line.trim_ascii().is_empty(),
             }
             Ok(())
-        })
+        })?;
+        Ok(all)
     }
 
-    /// The ids of the tasks in the trash, on their own or in a list.
-    pub fn trashed_tasks(&self) -> io::Result<HashSet<crate::model::Id>> {
+    /// The ids of the tasks in the trash, on their own or in a list. `None`
+    /// when a record can't be read, so there can be more.
+    pub fn trashed_tasks(&self) -> io::Result<Option<HashSet<crate::model::Id>>> {
         let mut ids = HashSet::new();
-        self.trash_records(Bin::Tasks, |r| ids.extend(r.item.tasks().iter().map(|t| t.id)))?;
-        Ok(ids)
+        let all = self.trash_records(Bin::Tasks, |r| ids.extend(r.item.tasks().iter().map(|t| t.id)))?;
+        Ok(all.then_some(ids))
+    }
+
+    /// Keep new ids clear of those in the trash, also when the store's file
+    /// was lost or replaced: what is restored gets its own id back, and with
+    /// it its plan and history.
+    pub(super) fn skip_trashed_ids(&self, bin: Bin, next_id: &mut crate::model::Id) {
+        let _ = self.trash_records(bin, |r| *next_id = (*next_id).max(r.item.last_id().saturating_add(1)));
     }
 
     pub fn trash_record(&self, bin: Bin, key: u64) -> io::Result<Option<Record>> {
@@ -186,7 +199,7 @@ impl Storage {
         self.trash_records(bin, |r| {
             let deleted = Some(r.deleted).filter(|t| t.year() >= 2026).and_then(|t| t.and_local_timezone(Local).latest());
             if let Some(at) = deleted.filter(|at| *at <= cutoff) {
-                past.push((r.key, SystemTime::from(at)));
+                past.push((r.key, r.key, SystemTime::from(at)));
             }
         })?;
         Ok(past_limit(&self.trash_check(bin), days, now, past)?.into_iter().collect())
@@ -210,21 +223,23 @@ pub(crate) fn days_before(at: DateTime<Local>, days: u32) -> Option<DateTime<Loc
     at.checked_sub_days(chrono::Days::new(days.min(36_500).into()))
 }
 
-/// Of items in the trash for `days` or longer (`past`, with the time that
-/// counts for each), those that already were at an earlier look, an hour or
-/// more ago. The first look is kept in the file `check`, so the two can be in
-/// two runs of the app. Nobody is asked before an item goes, and this leaves
-/// time to notice a wrong clock or a mistyped limit; another limit, or a
-/// clock set back, starts over.
-pub(crate) fn past_limit<T>(check: &Path, days: u32, now: DateTime<Local>, past: Vec<(T, SystemTime)>) -> io::Result<Vec<T>> {
+/// Of items in the trash for `days` or longer (`past`, with what identifies
+/// each and the time that counts for it), those that already were at an
+/// earlier look, an hour or more ago. The first look is kept in the file
+/// `check` with the items it found, so the two can be in two runs of the app,
+/// and an item that arrives later (a synced folder) gets two of its own.
+/// Nobody is asked before an item goes, and this leaves time to notice a
+/// wrong clock or a mistyped limit; another limit, or a clock set back,
+/// starts over.
+pub(crate) fn past_limit<T>(check: &Path, days: u32, now: DateTime<Local>, past: Vec<(T, u64, SystemTime)>) -> io::Result<Vec<T>> {
     if past.is_empty() {
         return Ok(Vec::new());
     }
-    let first = fs::read_to_string(check).ok()
-        .and_then(|text| {
-            let (at, limit) = text.trim().split_once(' ')?;
-            (limit.parse() == Ok(days)).then_some(at.parse().ok()?)
-        })
+    // The time and the limit, then the items.
+    let text = fs::read_to_string(check).unwrap_or_default();
+    let mut words = text.split_whitespace();
+    let first = words.next().zip(words.next())
+        .and_then(|(at, limit)| (limit.parse() == Ok(days)).then_some(at.parse().ok()?))
         .and_then(|at| DateTime::from_timestamp(at, 0))
         .map(|at| at.with_timezone(&Local))
         .filter(|at| *at <= now);
@@ -232,10 +247,16 @@ pub(crate) fn past_limit<T>(check: &Path, days: u32, now: DateTime<Local>, past:
         return Ok(Vec::new());
     }
     let then = first.and_then(|at| days_before(at, days)).map(SystemTime::from);
+    let seen: HashSet<u64> = words.filter_map(|id| id.parse().ok()).collect();
     let count = past.len();
-    let up: Vec<T> = past.into_iter().filter(|(_, used)| then.is_some_and(|then| *used <= then)).map(|(item, _)| item).collect();
+    let mut found = format!("{} {days}", now.timestamp());
+    for (_, id, _) in &past {
+        found.push_str(&format!(" {id}"));
+    }
+    let up: Vec<T> = past.into_iter().filter(|(_, id, used)| seen.contains(id) && then.is_some_and(|then| *used <= then)).map(|(item, ..)| item).collect();
     if up.len() < count {
-        atomic_write(check, format!("{} {days}\n", now.timestamp()).as_bytes())?;
+        found.push('\n');
+        atomic_write(check, found.as_bytes())?;
     }
     Ok(up)
 }
