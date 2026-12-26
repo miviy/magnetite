@@ -966,11 +966,24 @@ pub fn card(ui: &mut egui::Ui, width: f32, add: impl FnOnce(&mut egui::Ui)) {
         egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
             let w = width.min(ui.available_width() - 16.0).max(240.0);
             ui.vertical_centered(|ui| {
-                ui.add_space((ui.available_height() * 0.08).clamp(12.0, 64.0));
-                ui.allocate_ui_with_layout(egui::vec2(w, 0.0), egui::Layout::top_down(egui::Align::Min), |ui| {
+                // Measure the real content so short pages sit in the centre
+                // and long pages scroll from the top, even at large text sizes.
+                let id = ui.id().with("card_height");
+                let height = ui.data(|d| d.get_temp::<f32>(id)).unwrap_or_default();
+                let available = ui.available_height();
+                let inset = |h: f32| ((available - h) * 0.5).max(8.0);
+                ui.add_space(inset(height));
+                let card = ui.allocate_ui_with_layout(egui::vec2(w, 0.0), egui::Layout::top_down(egui::Align::Min), |ui| {
                     ui.set_width(w);
                     add(ui);
                 });
+                let measured = card.response.rect.height();
+                if height != measured {
+                    ui.data_mut(|d| d.insert_temp(id, measured));
+                    if (inset(height) - inset(measured)).abs() > 0.5 {
+                        ui.ctx().request_discard("centre setup content");
+                    }
+                }
             });
         });
     });
