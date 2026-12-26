@@ -261,7 +261,7 @@ struct MatrixUi {
 }
 
 fn mem_id() -> Id {
-    Id::new("tempo_matrix_ui")
+    crate::split::id("tempo_matrix_ui")
 }
 
 // ---------------------------------------------------------------------------
@@ -368,7 +368,10 @@ fn matrix(ui: &mut egui::Ui, st: &mut AppState, ms: &mut MatrixUi) {
         let quads = group(&tasks, v.today, v.days, v.now);
         let mut out = Out::default();
         render(ui, &v, &quads, ms, &mut out);
-        paint_ghost(ui, &v, ms);
+        // Dragging starts in the active pane.
+        if !st.split.away() {
+            paint_ghost(ui, &v, ms);
+        }
         (out.actions, out.menu)
     };
 
@@ -478,7 +481,7 @@ fn quadrant_ui(
 ) {
     let mut qui =
         ui.new_child(UiBuilder::new().id_salt(("matrix_q", q)).max_rect(rect).layout(Layout::top_down(Align::Min)));
-    let zone = qui.interact(rect, Id::new(("matrix_zone", q)), Sense::hover());
+    let zone = qui.interact(rect, crate::split::id(("matrix_zone", q)), Sense::hover());
     let hovering = v.drag.is_some() && zone.dnd_hover_payload::<DragTask>().is_some();
     let target = hovering && v.drag_q != Some(q);
 
@@ -564,7 +567,7 @@ fn quadrant_header(ui: &mut egui::Ui, v: &View, q: Quadrant, rect: Rect, tasks: 
     }
 
     let done = tasks.iter().filter(|t| t.is_done()).count();
-    ui.interact(rect, Id::new(("matrix_hdr", q)), Sense::hover()).on_hover_ui(|ui| {
+    ui.interact(rect, crate::split::id(("matrix_hdr", q)), Sense::hover()).on_hover_ui(|ui| {
         ui.set_max_width(300.0);
         ui.label(RichText::new(q.title()).strong());
         ui.label(q.description());
@@ -579,7 +582,7 @@ fn quadrant_header(ui: &mut egui::Ui, v: &View, q: Quadrant, rect: Rect, tasks: 
 
 fn add_field(ui: &mut egui::Ui, v: &View, q: Quadrant, rect: Rect, ms: &mut MatrixUi, out: &mut Out) {
     let i = q.index();
-    let id = Id::new(("matrix_add", q));
+    let id = crate::split::id(("matrix_add", q));
     let mut aui =
         ui.new_child(UiBuilder::new().id_salt(("matrix_add_ui", q)).max_rect(rect).layout(Layout::left_to_right(Align::Center)));
     let r = aui
@@ -614,7 +617,7 @@ fn add_field(ui: &mut egui::Ui, v: &View, q: Quadrant, rect: Rect, ms: &mut Matr
 // ---------------------------------------------------------------------------
 
 fn row(ui: &mut egui::Ui, v: &View, t: &Task, rect: Rect, ms: &mut MatrixUi, out: &mut Out) {
-    let resp = ui.interact(rect, Id::new(("matrix_row", t.id)), Sense::click_and_drag());
+    let resp = ui.interact(rect, crate::split::id(("matrix_row", t.id)), Sense::click_and_drag());
     resp.widget_info(|| {
         let action = if t.is_done() { "Space marks it not done" } else { "Space marks it done" };
         egui::WidgetInfo::labeled(egui::WidgetType::Button, true, format!("{}. Enter opens it; {action}", t.title))
@@ -756,7 +759,7 @@ fn paint_ghost(ui: &egui::Ui, v: &View, ms: &MatrixUi) {
     let size = vec2(w, v.row_h);
     let grab = vec2(ms.grab.x.clamp(0.0, size.x), ms.grab.y.clamp(0.0, size.y));
     let rect = Rect::from_min_size(p - grab, size);
-    let painter = ui.ctx().layer_painter(egui::LayerId::new(egui::Order::Tooltip, Id::new("matrix_ghost")));
+    let painter = ui.ctx().layer_painter(egui::LayerId::new(egui::Order::Tooltip, crate::split::id("matrix_ghost")));
     painter.add(ui.visuals().popup_shadow.as_shape(rect, CornerRadius::from(theme::radius())));
     painter.rect_filled(rect, theme::radius(), v.pal.card);
     painter.rect_stroke(rect, theme::radius(), Stroke::new(1.0, v.pal.border), StrokeKind::Inside);

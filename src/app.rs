@@ -154,7 +154,7 @@ pub struct MagnetiteApp {
     /// Since when tasks, the calendar, the plan or settings have changes to save.
     unsaved_since: Option<Instant>,
     /// Since when the open note or document has.
-    typing_since: Option<Instant>,
+    typing_since: [Option<Instant>; 2],
     /// The last save failed: when to try again.
     save_retry: Option<Instant>,
     discard_on_exit: bool,
@@ -189,7 +189,7 @@ impl MagnetiteApp {
             fonts_pending: false,
             atlas_fill: 0.0,
             unsaved_since: None,
-            typing_since: None,
+            typing_since: [None; 2],
             save_retry: None,
             discard_on_exit: false,
             close_wait: None,
@@ -257,14 +257,13 @@ impl MagnetiteApp {
             return Err("A font file is still being chosen or checked in Settings > Fonts. Choose one or cancel it, then try again.".into());
         }
         // Copied, but not in the note yet: they go in when the note shows.
-        if crate::notes::editor::has_pending_images(&self.st.editor) {
+        if !self.st.in_each(|st| !crate::notes::editor::has_pending_images(&st.editor)) {
             return Err("A picture is waiting to go into the open note. Go back to the note (for a plain text note, with Markdown in plain text on in Settings), then try again.".into());
         }
         if self.st.updater.busy() {
             return Err("Magnetite is checking for or downloading an update. Try again once it's done.".into());
         }
-        views::list::finish_pending_rename(ctx, &mut self.st);
-        crate::quickadd::draft::keep(&mut self.st);
+        finish_fields(ctx, &mut self.st);
         let saved = self.st.save_all();
         self.collect_save_warnings();
         if !saved {
@@ -574,6 +573,8 @@ impl MagnetiteApp {
                 }
             }
             Action::FocusMode => st.focus_mode = !st.focus_mode,
+            Action::SplitScreen => st.split.ask(crate::split::Request::Toggle),
+            Action::SwitchPane => st.split.ask(crate::split::Request::Switch),
             Action::View(view) => {
                 st.set_view(view);
             }
@@ -608,9 +609,12 @@ impl MagnetiteApp {
         let mut next: Option<Duration> = None;
         let mut want = |d: Duration| next = Some(next.map_or(d, |n: Duration| n.min(d)));
 
-        if self.st.section != Section::Notes {
-            self.st.editor.trim_hidden_images(ctx);
-        }
+        self.st.in_each(|st| {
+            if st.section != Section::Notes {
+                st.editor.trim_hidden_images(ctx);
+            }
+            true
+        });
         crate::notes::drawing::session::tick(ctx, &mut self.st);
         if let Some(wait) = crate::notes::drawing::session::keep_sometimes(&mut self.st) {
             want(wait);
@@ -657,41 +661,14 @@ impl MagnetiteApp {
             self.save_retry = None;
         }
 
-        // The open note, or a document from another folder: at most one is open.
-        let typing = self.st.outside.as_ref().is_some_and(|d| d.conflict.is_none() && d.note.last_edit.is_some())
-            || self.st.open_note.as_ref().is_some_and(|n| n.last_edit.is_some());
-        self.typing_since = if typing { Some(self.typing_since.unwrap_or(now)) } else { None };
-        // After a pause in the typing, and now and then without one.
-        let latest = self.typing_since.map(|since| since + interval.max(LONGEST_TYPING));
-        let due = |edited: Instant| latest.map_or(edited + interval, |latest| latest.min(edited + interval));
-        // A document from another folder saves like a note. While another
-        // app's version waits for the user's choice it isn't tried again.
-        if let Some(edited) = self.st.outside.as_ref().filter(|d| d.conflict.is_none()).and_then(|d| d.note.last_edit) {
-            let remaining = due(edited).saturating_duration_since(now);
-            if !remaining.is_zero() || self.st.editor.composing() {
-                want(remaining.max(Duration::from_millis(250)));
-            } else if self.st.flush_outside() {
-                ctx.request_repaint();
-            } else if let Some(doc) = self.st.outside.as_mut().filter(|d| d.conflict.is_none()) {
-                doc.note.last_edit = Some(now + SAVE_RETRY);
-                self.typing_since = None;
-                want(interval + SAVE_RETRY);
+        // Each pane's note, or document from another folder.
+        let typing_since = &mut self.typing_since;
+        self.st.in_each(|st| {
+            if let Some(wait) = autosave(ctx, st, &mut typing_since[usize::from(st.split.second())], now, interval) {
+                want(wait);
             }
-        }
-        if let Some(edited) = self.st.open_note.as_ref().and_then(|note| note.last_edit) {
-            let remaining = due(edited).saturating_duration_since(now);
-            if !remaining.is_zero() || self.st.editor.composing() {
-                want(remaining.max(Duration::from_millis(250)));
-            } else if self.st.save_open_note() {
-                ctx.request_repaint();
-            } else {
-                if let Some(note) = self.st.open_note.as_mut() {
-                    note.last_edit = Some(now + SAVE_RETRY);
-                }
-                self.typing_since = None;
-                want(interval + SAVE_RETRY);
-            }
-        }
+            true
+        });
 
         // A note's file has moved (saving it above can rename it): what is
         // kept by its path follows now, so a crash can't part the two. Only
@@ -768,7 +745,10 @@ impl MagnetiteApp {
             Some(crate::updates::Event::Found(r)) => self.update_notice = Some(r),
             // A backup holds what is on disk.
             Some(crate::updates::Event::Save) => {
-                views::list::finish_pending_rename(ctx, st);
+                st.in_each(|st| {
+                    views::list::finish_pending_rename(ctx, st);
+                    true
+                });
                 let saved = st.save_all();
                 st.updater.saved(saved);
             }
@@ -794,12 +774,16 @@ impl MagnetiteApp {
         // text still being composed with an input method, go into the note
         // or document first: the close waits while that settles, then is
         // asked again. Only an editor on screen this pass can settle.
-        let shown = self.st.notes_ui.editor_pass == Some(ctx.cumulative_pass_nr());
-        let queued = crate::notes::editor::queued(&self.st.editor);
-        if shown {
-            crate::notes::editor::finish_form(&mut self.st.editor);
-        }
-        if shown && !crate::notes::editor::settled(&self.st.editor) {
+        let mut queued = 0;
+        let settled = self.st.in_each(|st| {
+            queued += crate::notes::editor::queued(&st.editor);
+            if st.notes_ui.editor_pass != Some(ctx.cumulative_pass_nr()) {
+                return true;
+            }
+            crate::notes::editor::finish_form(&mut st.editor);
+            crate::notes::editor::settled(&st.editor)
+        });
+        if !settled {
             if asked {
                 ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
             }
@@ -832,8 +816,7 @@ impl MagnetiteApp {
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
             return;
         }
-        views::list::finish_pending_rename(ctx, &mut self.st);
-        crate::quickadd::draft::keep(&mut self.st);
+        finish_fields(ctx, &mut self.st);
         let saved = self.st.save_all();
         self.collect_save_warnings();
         let warned = !self.save_warnings.is_empty();
@@ -1349,7 +1332,7 @@ impl MagnetiteApp {
             if !compact && st.settings.top_bar.search && !st.pomodoro.is_active() {
                 // Centre search when there is space, reserving the timer and window controls.
                 let centre = ui.max_rect().center().x - ui.next_widget_position().x - search_w * 0.5;
-                ui.add_space(centre.min(available - search_w - 414.0).max(0.0));
+                ui.add_space(centre.min(available - search_w - if st.settings.top_bar.split { 446.0 } else { 414.0 }).max(0.0));
             }
             let search_keys = st.keymap.hint(Action::Search);
             let bar = st.settings.top_bar.clone();
@@ -1365,6 +1348,9 @@ impl MagnetiteApp {
                 ui.spacing_mut().item_spacing.x = 2.0;
                 if icons::button(ui, Icon::Gear, st.show_settings, &st.keymap.tip("Settings", Action::Settings)).clicked() {
                     st.show_settings = !st.show_settings;
+                }
+                if bar.split {
+                    crate::split::button(ui, st);
                 }
                 if st.settings.focus_timer || bar.save_status {
                     icons::separator(ui);
@@ -1391,7 +1377,7 @@ impl MagnetiteApp {
     fn tasks_header(ui: &mut egui::Ui, st: &mut AppState) {
         let width = ui.available_width();
         let compact = width < 465.0;
-        let filter_id = egui::Id::new("tasks.filter");
+        let filter_id = crate::split::id("tasks.filter");
         let mut filtering = !st.filter.is_empty() || ui.data(|d| d.get_temp::<bool>(filter_id).unwrap_or_default());
         let mut focus_filter = false;
         ui.add_space(if compact { 4.0 } else { 12.0 });
@@ -1489,8 +1475,7 @@ impl MagnetiteApp {
         ui.add_space(if compact { 6.0 } else { 12.0 });
     }
 
-    fn central(&mut self, ui: &mut egui::Ui) {
-        let st = &mut self.st;
+    fn central(ui: &mut egui::Ui, st: &mut AppState) {
         match st.section {
             Section::Tasks if st.selection == Selection::Home => views::home::show(ui, st),
             Section::Tasks => {
@@ -1512,6 +1497,9 @@ impl MagnetiteApp {
         if st.focus_mode || st.selected_task.is_none() {
             return true;
         }
+        if let Some(pane) = st.split.width() {
+            return width >= 700.0 && pane >= crate::split::DETAILS_BESIDE;
+        }
         // The detail view replaces the list on narrow windows. Use the
         // cached sidebar width, clamped to the same bounds as content_panels.
         let sidebar_limit = (width - 350.0).clamp(160.0, 420.0);
@@ -1524,13 +1512,10 @@ impl MagnetiteApp {
     fn content_panels(&mut self, ui: &mut egui::Ui) {
         let width = ui.available_width();
         let sidebar_limit = (width - 350.0).clamp(160.0, 420.0);
-        let in_calendar = self.st.section == Section::Calendar;
-        let event_open = in_calendar && self.st.selected_event.is_some();
-        let task_open = matches!(self.st.section, Section::Tasks | Section::Calendar) && self.st.selected_task.is_some();
-        let mut wants_detail = !self.st.focus_mode && (event_open || task_open);
+        let mut wants_detail = wants_detail(&self.st);
         // On a small screen details replace the task view. Leave a clear path
         // back via the detail header's close button or the quick-add shortcut.
-        if wants_detail && self.st.focus_quick_add && width - self.st.settings.sidebar_width < 660.0 {
+        if wants_detail && self.st.focus_quick_add && self.st.split.width().unwrap_or(width - self.st.settings.sidebar_width) < 660.0 {
             self.st.selected_task = None;
             wants_detail = false;
         }
@@ -1562,11 +1547,20 @@ impl MagnetiteApp {
                 ui.data_mut(|data| data.remove::<egui::containers::panel::PanelState>(sidebar_id));
             }
         }
+        crate::split::show(ui, &mut self.st, |ui, st| Self::page(ui, st, width < 700.0));
+    }
+
+    /// What a pane shows, with the details of its task or event. `narrow`:
+    /// the window is, so details never go beside the page.
+    fn page(ui: &mut egui::Ui, st: &mut AppState, narrow: bool) {
+        let event_open = st.section == Section::Calendar && st.selected_event.is_some();
+        let wants_detail = wants_detail(st);
         let remaining = ui.available_width();
-        let detail_page = detail_replaces_sidebar || (wants_detail && remaining < 660.0);
-        self.st.details_fit = !self.st.focus_mode && width >= 700.0 && remaining >= 660.0;
+        let beside = !narrow && remaining >= crate::split::DETAILS_BESIDE;
+        let detail_page = wants_detail && !beside;
+        st.details_fit = !st.focus_mode && beside;
         // The task being typed in the add-task box. It never covers the box.
-        let new_task = !wants_detail && crate::quickadd::draft::shown(&self.st);
+        let new_task = !wants_detail && crate::quickadd::draft::shown(st);
         let detail = |ui: &mut egui::Ui, st: &mut AppState| {
             if event_open {
                 views::calendar::editor::panel(ui, st);
@@ -1577,27 +1571,27 @@ impl MagnetiteApp {
             }
         };
         if new_task || (wants_detail && !detail_page) {
-            egui::Panel::right("detail")
+            egui::Panel::right(crate::split::id("detail"))
                 .frame(egui::Frame::side_top_panel(ui.style()).inner_margin(theme::PANEL_PAD))
                 .resizable(true)
                 .default_size(if event_open { 340.0 } else { 360.0 })
                 .size_range(280.0..=(remaining - 350.0).min(640.0))
-                .show(ui, |ui| detail(ui, &mut self.st));
+                .show(ui, |ui| detail(ui, st));
         }
         // The note editor has its own reading margins. Size the other panes
         // from the space left after opening a task or event inspector.
         let width = ui.available_width();
         // So have the home pages (`home::page`).
-        let own_inset = !detail_page && crate::home::shown(&self.st);
-        let inset = if self.st.section == Section::Notes || own_inset { 16 } else { theme::page_inset(width) };
+        let own_inset = !detail_page && crate::home::shown(st);
+        let inset = if st.section == Section::Notes || own_inset { 16 } else { theme::page_inset(width) };
         let bottom = if ui.available_height() < 480.0 { 8 } else { 16 };
         egui::CentralPanel::default()
             .frame(egui::Frame::central_panel(ui.style()).inner_margin(egui::Margin { left: inset, right: inset, top: 8, bottom }))
             .show(ui, |ui| {
-                if detail_page { detail(ui, &mut self.st); } else { self.central(ui); }
+                if detail_page { detail(ui, st); } else { Self::central(ui, st); }
             });
-        if detail_page || self.st.section != Section::Tasks || self.st.view() != ViewMode::List || self.st.selection == Selection::Home {
-            views::list::finish_pending_rename(ui.ctx(), &mut self.st);
+        if detail_page || st.section != Section::Tasks || st.view() != ViewMode::List || st.selection == Selection::Home {
+            views::list::finish_pending_rename(ui.ctx(), st);
         }
     }
 
@@ -1953,16 +1947,16 @@ impl eframe::App for MagnetiteApp {
         }
         crate::caret::tick(&ctx, self.st.settings.caret.blink);
         self.st.sync_keymap();
-        // A note can be left unchecked (or be the only one checked).
-        let note = self.st.section == Section::Notes && self.st.open_note.is_some();
-        let checked = if note { self.st.note_look().spell_check } else { self.st.settings.spell_check };
-        let keep = self.st.settings.spell_check || self.st.notes.marks.any_spell_checked();
-        crate::spell::set_enabled(checked, keep);
         crate::settings_ui::capture_shortcut(&ctx, &mut self.st);
         self.collect_save_warnings();
+        crate::split::tick(&ctx, &mut self.st);
         self.handle_shortcuts(&ctx, ui.available_width());
-        self.st.validate_section();
-        self.st.validate_selection();
+        crate::split::spell(&self.st);
+        self.st.in_each(|st| {
+            st.validate_section();
+            st.validate_selection();
+            true
+        });
         // Before the note under the pointer would take a dropped document.
         crate::notes::ui::take_dropped(&ctx, &mut self.st);
 
@@ -1992,6 +1986,9 @@ impl eframe::App for MagnetiteApp {
         crate::reminders::show(&ctx, &mut self.st);
         self.toasts(&ctx);
         self.st.remember_section();
+        if self.st.split.asked() {
+            ctx.request_repaint();
+        }
         self.keyboard_focus_last_frame = ctx.memory(|m| m.focused().is_some());
         if let Some(d) = self.housekeeping(&ctx) {
             ctx.request_repaint_after(d);
@@ -2013,6 +2010,64 @@ impl eframe::App for MagnetiteApp {
 // ----------------------------------------------------------------------
 // Helpers
 // ----------------------------------------------------------------------
+
+/// The pane shows the details of a task or an event.
+fn wants_detail(st: &AppState) -> bool {
+    let event = st.section == Section::Calendar && st.selected_event.is_some();
+    let task = matches!(st.section, Section::Tasks | Section::Calendar) && st.selected_task.is_some();
+    !st.focus_mode && (event || task)
+}
+
+/// Save this pane's note, or its document from another folder, a while after
+/// the last typing, and now and then without a pause. Returns when to look
+/// again.
+fn autosave(ctx: &egui::Context, st: &mut AppState, typing_since: &mut Option<Instant>, now: Instant, interval: Duration) -> Option<Duration> {
+    // At most one of the two is open.
+    let typing = st.outside.as_ref().is_some_and(|d| d.conflict.is_none() && d.note.last_edit.is_some())
+        || st.open_note.as_ref().is_some_and(|n| n.last_edit.is_some());
+    *typing_since = if typing { Some(typing_since.unwrap_or(now)) } else { None };
+    let latest = typing_since.map(|since| since + interval.max(LONGEST_TYPING));
+    let due = |edited: Instant| latest.map_or(edited + interval, |latest| latest.min(edited + interval));
+    let mut next = None;
+    // A document from another folder saves like a note. While another
+    // app's version waits for the user's choice it isn't tried again.
+    if let Some(edited) = st.outside.as_ref().filter(|d| d.conflict.is_none()).and_then(|d| d.note.last_edit) {
+        let remaining = due(edited).saturating_duration_since(now);
+        if !remaining.is_zero() || st.editor.composing() {
+            next = Some(remaining.max(Duration::from_millis(250)));
+        } else if st.flush_outside() {
+            ctx.request_repaint();
+        } else if let Some(doc) = st.outside.as_mut().filter(|d| d.conflict.is_none()) {
+            doc.note.last_edit = Some(now + SAVE_RETRY);
+            *typing_since = None;
+            next = Some(interval + SAVE_RETRY);
+        }
+    }
+    if let Some(edited) = st.open_note.as_ref().and_then(|note| note.last_edit) {
+        let remaining = due(edited).saturating_duration_since(now);
+        if !remaining.is_zero() || st.editor.composing() {
+            next = Some(remaining.max(Duration::from_millis(250)));
+        } else if st.save_open_note() {
+            ctx.request_repaint();
+        } else {
+            if let Some(note) = st.open_note.as_mut() {
+                note.last_edit = Some(now + SAVE_RETRY);
+            }
+            *typing_since = None;
+            next = Some(interval + SAVE_RETRY);
+        }
+    }
+    next
+}
+
+/// Before saving everything: finish names and tasks still being typed.
+fn finish_fields(ctx: &egui::Context, st: &mut AppState) {
+    st.in_each(|st| {
+        views::list::finish_pending_rename(ctx, st);
+        crate::quickadd::draft::keep(st);
+        true
+    });
+}
 
 /// Undo the most recent deletion (task or event) still offered in a toast.
 fn undo_last_delete(st: &mut AppState) {
@@ -2069,10 +2124,10 @@ fn search_button(ui: &mut egui::Ui, width: f32, compact: bool, sections: (bool, 
 fn save_indicator(ui: &mut egui::Ui, st: &AppState) {
     let note = st.open_note.as_ref().filter(|_| st.section == Section::Notes);
     let outside = st.outside.as_ref().filter(|_| st.section == Section::Notes);
-    let unsaved = st.store.dirty || st.events.dirty || st.plan.dirty || st.settings_dirty || st.notes.order.dirty || st.notes.marks.dirty || st.open_note.as_ref().is_some_and(|n| n.last_edit.is_some())
-        || st.outside.as_ref().is_some_and(|d| d.is_dirty());
+    let unsaved = st.store.dirty || st.events.dirty || st.plan.dirty || st.settings_dirty || st.notes.order.dirty || st.notes.marks.dirty || st.open_note.iter().chain(st.note_beside()).any(|n| n.last_edit.is_some())
+        || st.outside.as_deref().into_iter().chain(st.outside_beside()).any(|d| d.is_dirty());
     // Edits that wait for the user aren't "Saving…".
-    let held = st.outside.as_ref().and_then(|d| d.held());
+    let held = st.outside.as_deref().into_iter().chain(st.outside_beside()).find_map(|d| d.held());
     let weak = ui.visuals().weak_text_color();
     let resp = if held.is_some() {
         ui.label(RichText::new("Not saved").small().color(theme::palette(ui, &st.settings).warn))
@@ -2577,6 +2632,8 @@ mod entry_tests {
     use chrono::NaiveTime;
     use eframe::egui::{Event, Id, Pos2, RawInput, Rect};
     use eframe::App;
+
+    mod split;
 
     /// The whole window, driven only by keyboard events the way a person types.
     struct Window {
@@ -3424,7 +3481,7 @@ mod entry_tests {
         w.app.st.settings.autosave_secs = 10.0;
         type_more(&mut w, "Second line\n");
         assert!(!read("Notes database/Draft.md").contains("Second line"));
-        w.app.typing_since = w.app.typing_since.and_then(|at| at.checked_sub(LONGEST_TYPING));
+        w.app.typing_since[0] = w.app.typing_since[0].and_then(|at| at.checked_sub(LONGEST_TYPING));
         type_more(&mut w, "Third line\n");
         assert!(read("Notes database/Draft.md").contains("Third line"));
         drop(w);

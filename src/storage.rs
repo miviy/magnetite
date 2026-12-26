@@ -1235,6 +1235,9 @@ pub fn sanitize_settings(mut s: Settings) -> Settings {
     if !(0.2..=60.0).contains(&s.autosave_secs) || !s.autosave_secs.is_finite() {
         s.autosave_secs = d.autosave_secs;
     }
+    if !(0.1..=0.9).contains(&s.split_ratio) {
+        s.split_ratio = d.split_ratio;
+    }
     if !(120.0..=600.0).contains(&s.sidebar_width) || !s.sidebar_width.is_finite() {
         s.sidebar_width = d.sidebar_width;
     }

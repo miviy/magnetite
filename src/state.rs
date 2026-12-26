@@ -166,6 +166,27 @@ pub struct Resume {
     event: Option<EventRef>,
     day: Option<NaiveDate>,
     note: Option<String>,
+    /// The pane's section, where it isn't `Settings::last_section`.
+    section: Option<String>,
+    /// The other pane of a split screen, and whether it is the left one.
+    beside: Option<Box<Resume>>,
+    beside_left: bool,
+}
+
+impl Resume {
+    /// Whether it says this of a pane.
+    pub fn is(&self, section: Section, selection: &Selection, task: Option<Id>, event: Option<EventRef>, day: Option<NaiveDate>, note: Option<&str>) -> bool {
+        self.section() == section && self.selection() == selection && self.task == task && self.event == event && self.day == day && self.note.as_deref() == note
+    }
+
+    /// What the task area showed (home is saved apart).
+    fn selection(&self) -> &Selection {
+        if self.home { &Selection::Home } else { &self.selection }
+    }
+
+    pub fn section(&self) -> Section {
+        self.section.as_deref().and_then(Section::from_id).unwrap_or(Section::Tasks)
+    }
 }
 
 fn save_selection<S: serde::Serializer>(selection: &Selection, out: S) -> Result<S::Ok, S::Error> {
@@ -353,6 +374,9 @@ pub struct AppState {
     /// in Notes instead of a note. At most one of it and `open_note` is
     /// open: opening either saves and closes the other.
     pub outside: Option<Box<crate::notes::outside::OutsideDoc>>,
+    /// The second pane of a split screen. The fields above that say what is
+    /// shown are the active pane's (`split::Pane` lists them).
+    pub split: crate::split::Split,
 }
 
 impl AppState {
@@ -424,20 +448,13 @@ impl AppState {
         st.toasts = toasts;
         st.integrated_title_bar = integrated_title_bar;
         if st.settings.start_section() == StartSection::Last {
-            if let Some(last) = st.settings.resume.clone() {
-                st.selection = if last.home { Selection::Home } else { last.selection };
-                st.selected_task = last.task;
-                st.selected_event = last.event;
-                st.cal.selected_day = last.day.filter(|day| {
-                    day.signed_duration_since(NaiveDate::MIN).num_days() > 366
-                        && NaiveDate::MAX.signed_duration_since(*day).num_days() > 366
-                });
-                st.validate_section();
-                st.validate_selection();
-                if let Some(rel) = last.note.filter(|rel| st.settings.notes_section && st.notes.notes().any(|n| n.rel == *rel)) {
-                    let section = st.section;
-                    st.open_note(&rel);
-                    st.section = section;
+            if let Some(mut last) = st.settings.resume.clone() {
+                let beside = last.beside.take();
+                let left = last.beside_left;
+                last.section = Some(st.section.id().to_owned());
+                st.go_to_spot(last);
+                if let Some(beside) = beside {
+                    st.resume_beside(*beside, left);
                 }
             }
         }
@@ -525,6 +542,7 @@ impl AppState {
             welcome: None,
             folder_dialog: None,
             outside: None,
+            split: Default::default(),
         }
     }
 
@@ -695,6 +713,40 @@ impl AppState {
         }
     }
 
+    /// Where this pane is, to come back to it.
+    pub fn spot(&self) -> Resume {
+        Resume {
+            home: self.selection == Selection::Home,
+            selection: self.selection.clone(),
+            task: self.selected_task,
+            event: self.selected_event,
+            day: self.cal.selected_day,
+            note: self.open_note.as_ref().map(|n| n.rel.clone()),
+            section: Some(self.section.id().to_owned()),
+            beside: None,
+            beside_left: false,
+        }
+    }
+
+    /// Show again what a pane showed (not what is gone since).
+    pub fn go_to_spot(&mut self, spot: Resume) {
+        self.section = spot.section();
+        self.selection = spot.selection().clone();
+        self.selected_task = spot.task;
+        self.selected_event = spot.event;
+        self.cal.selected_day = spot.day.filter(|day| {
+            day.signed_duration_since(NaiveDate::MIN).num_days() > 366
+                && NaiveDate::MAX.signed_duration_since(*day).num_days() > 366
+        });
+        self.validate_section();
+        self.validate_selection();
+        if let Some(rel) = spot.note.filter(|rel| self.settings.notes_section && !self.only_beside(rel) && self.notes.notes().any(|n| n.rel == *rel)) {
+            let section = self.section;
+            self.open_note(&rel);
+            self.section = section;
+        }
+    }
+
     /// Fall back to Today if the selected list/folder no longer exists.
     /// Keep the window on a section that is turned on.
     pub fn validate_section(&mut self) {
@@ -718,8 +770,9 @@ impl AppState {
         }
         let note = self.open_note.as_ref().map(|n| n.rel.as_str());
         if self.settings.last_section == self.section.id() && self.settings.resume.as_ref().is_some_and(|r| {
-            r.selection == self.selection && r.task == self.selected_task && r.event == self.selected_event
+            *r.selection() == self.selection && r.task == self.selected_task && r.event == self.selected_event
                 && r.day == self.cal.selected_day && r.note.as_deref() == note
+                && r.beside_left == self.beside_left() && self.beside_is_at(r.beside.as_deref())
         }) {
             return;
         }
@@ -730,7 +783,10 @@ impl AppState {
             task: self.selected_task,
             event: self.selected_event,
             day: self.cal.selected_day,
-            note: note.map(str::to_owned),
+            note: self.open_note.as_ref().map(|n| n.rel.clone()),
+            section: None,
+            beside: self.spot_beside().map(Box::new),
+            beside_left: self.beside_left(),
         });
         self.settings_dirty = true;
     }
@@ -1006,17 +1062,19 @@ impl AppState {
     }
 
     /// Open a note in the editor, saving the current one (or the document
-    /// from another folder) first. Returns false (and toasts) on failure.
+    /// from another folder) first. Returns false (and toasts) on failure,
+    /// and where the other pane shows it: that one becomes active.
     pub fn open_note(&mut self, rel: &str) -> bool {
         if self.open_note.as_ref().is_some_and(|n| n.rel == rel) {
             self.section = Section::Notes;
             self.notes_ui.note_opened();
             return true;
         }
+        let Some(rel) = self.note_to_open(rel) else { return false };
         // The document from another folder is saved, and closed only once
         // the note is open: if the note can't be, it stays.
         if !self.save_open_note() || !self.flush_outside() { return false; }
-        match self.notes.open(rel) {
+        match self.notes.open(&rel) {
             Ok(n) => {
                 self.outside = None;
                 self.open_note = Some(n);
@@ -1220,11 +1278,11 @@ impl AppState {
 
     pub fn save_all(&mut self) -> bool {
         // A filename change can also update a task link and its naming record.
-        let mut saved = self.save_open_note();
+        let mut saved = self.in_each(Self::save_open_note);
+        // Renaming one pane's note can change links in the other's.
+        saved &= self.in_each(Self::flush_note);
         self.remember_section();
-        if !self.flush_outside() {
-            saved = false;
-        }
+        saved &= self.in_each(Self::flush_outside);
         if let Err(e) = self.save_tasks() {
             self.toast_err(format!("Could not save tasks: {e}"));
             saved = false;

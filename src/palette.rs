@@ -23,6 +23,7 @@ use eframe::egui::{
 use crate::model::{Id, SortBy, TaskPlace, ThemeChoice, ViewMode};
 use crate::pomodoro::{self, Phase};
 use crate::shortcuts::Action as Shortcut;
+use crate::split::Request;
 use crate::state::{AppState, NameDialog, Section, Selection, Smart};
 use crate::theme;
 
@@ -392,6 +393,9 @@ enum Cmd {
     Theme(ThemeChoice),
     Sort(SortBy),
     FocusMode,
+    SplitScreen,
+    SwitchPane,
+    SwapPanes,
     StartFocus,
     PauseFocus,
     ResumeFocus,
@@ -503,6 +507,7 @@ struct DataKey {
     sort: SortBy,
     focus_mode: bool,
     section: Section,
+    split: bool,
     /// The open note or document: the rows that print it or show its
     /// versions name it, and act on whatever is open.
     document: (Option<String>, Option<std::path::PathBuf>),
@@ -528,6 +533,7 @@ impl DataKey {
             sort: st.sort(),
             focus_mode: st.focus_mode,
             section: st.section,
+            split: st.split.on(),
             document: (st.open_note.as_ref().map(|n| n.rel.clone()), st.outside.as_ref().map(|d| d.path.clone())),
             minute: st.now.with_second(0).and_then(|t| t.with_nanosecond(0)).unwrap_or(st.now),
         }
@@ -790,6 +796,12 @@ fn commands(st: &AppState) -> Vec<CmdInfo> {
     }
     let fm: &'static str = if st.focus_mode { "Exit focus mode" } else { "Enter focus mode" };
     push(Cmd::FocusMode, fm.into(), "zen distraction free hide sidebar toggle", "\u{2728}", none(), keys(Shortcut::FocusMode));
+    let split: &'static str = if st.split.on() { "Close split screen" } else { "Split screen" };
+    push(Cmd::SplitScreen, split.into(), "side by side two panes beside half divide window", "\u{25eb}", none(), keys(Shortcut::SplitScreen));
+    if st.split.on() {
+        push(Cmd::SwitchPane, "Go to the other pane".into(), "split screen side next half focus switch", "\u{25eb}", none(), keys(Shortcut::SwitchPane));
+        push(Cmd::SwapPanes, "Swap the panes\u{2019} sides".into(), "split screen left right exchange", "\u{25eb}", none(), none());
+    }
     push(Cmd::GoTasks, "Go to Tasks".into(), "section todos switch", "\u{2714}", none(), keys(Shortcut::GoToTasks));
     push(Cmd::GoNotes, "Go to Notes".into(), "section notebooks markdown switch", "\u{1f4dd}", none(), keys(Shortcut::GoToNotes));
     push(Cmd::TasksHome, "Tasks home".into(), "overview dashboard start today week lists", "\u{1f3e0}", none(), keys(Shortcut::TasksHome));
@@ -1351,13 +1363,13 @@ fn activate(st: &mut AppState, target: &Target) {
             st.open_note(rel);
         }
         Target::NoteLine(rel, line) => {
-            if st.open_note(rel) {
+            crate::notes::ui::open_note_then(st, rel, |st| {
                 if let Some(note) = &st.open_note {
                     let offset = note.text.split_inclusive('\n').take(line.saturating_sub(1))
                         .map(|s| s.chars().count()).sum();
                     crate::notes::editor::jump_to(&mut st.editor, offset);
                 }
-            }
+            });
         }
     }
 }
@@ -1406,6 +1418,9 @@ fn run_command(st: &mut AppState, c: Cmd) {
             st.set_sort(s);
         }
         Cmd::FocusMode => st.focus_mode = !st.focus_mode,
+        Cmd::SplitScreen => st.split.ask(Request::Toggle),
+        Cmd::SwitchPane => st.split.ask(Request::Switch),
+        Cmd::SwapPanes => st.split.ask(Request::SwapSides),
         Cmd::StartFocus => match st.selected_task.filter(|id| st.store.task(*id).is_some()) {
             Some(id) => pomodoro::start_for_task(st, id),
             None => pomodoro::start(st, None),

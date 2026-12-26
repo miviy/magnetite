@@ -20,7 +20,7 @@ pub(super) struct Strip {
 /// The panel under the page. `links`: with the button for the notes that
 /// link here.
 pub(super) fn reserve(ui: &mut egui::Ui, id: &str, st: &AppState, pal: &Palette, links: bool, actions: &mut Vec<Action>) -> Strip {
-    let panel = egui::Panel::bottom(id.to_owned())
+    let panel = egui::Panel::bottom(crate::split::id(id))
         .resizable(false)
         .frame(egui::Frame::NONE.inner_margin(Margin { left: 0, right: 0, top: 4, bottom: 0 }));
     let laid_out = panel.show(ui, |ui| {

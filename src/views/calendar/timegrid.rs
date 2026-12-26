@@ -15,7 +15,7 @@
 
 use chrono::{Datelike, Duration, NaiveDate, NaiveDateTime, NaiveTime, Timelike};
 use eframe::egui::{
-    self, text::LayoutJob, text::TextWrapping, Align2, Color32, CursorIcon, FontId, Id as EId, Rect, Sense,
+    self, text::LayoutJob, text::TextWrapping, Align2, Color32, CursorIcon, FontId, Rect, Sense,
     Stroke, StrokeKind, TextFormat, UiBuilder,
 };
 
@@ -216,7 +216,7 @@ pub(super) fn show(ui: &mut egui::Ui, st: &mut AppState, cs: &CalState, rect: Re
     for day in 0..days {
         let date = add_days(start, day as i64);
         let hr = Rect::from_min_size(egui::pos2(left + day as f32 * col_w, rect.top()), egui::vec2(col_w, HDR));
-        let resp = ui.interact(hr, EId::new(("magnetite.tg.hdr", day)), Sense::click());
+        let resp = ui.interact(hr, crate::split::id(("magnetite.tg.hdr", day)), Sense::click());
         if date == cs.selected && days > 1 {
             painter.rect_filled(hr, 0, pal.accent.gamma_multiply(0.08));
         } else if resp.hovered() {
@@ -246,7 +246,7 @@ pub(super) fn show(ui: &mut egui::Ui, st: &mut AppState, cs: &CalState, rect: Re
     for (day, items) in layout.strip.iter().enumerate() {
         let date = add_days(start, day as i64);
         let cell = Rect::from_min_size(egui::pos2(left + day as f32 * col_w, strip.top()), egui::vec2(col_w, strip_h));
-        let resp = ui.interact(cell, EId::new(("magnetite.tg.strip", day)), Sense::click());
+        let resp = ui.interact(cell, crate::split::id(("magnetite.tg.strip", day)), Sense::click());
         if strip_target(&resp, date, st, acts) {
             strip_drop = Some(day);
         }
@@ -286,7 +286,7 @@ pub(super) fn show(ui: &mut egui::Ui, st: &mut AppState, cs: &CalState, rect: Re
         }
         if items.len() > shown {
             let r = row(shown);
-            let more = ui.interact(r, EId::new(("magnetite.tg.more", day)), Sense::click());
+            let more = ui.interact(r, crate::split::id(("magnetite.tg.more", day)), Sense::click());
             let c = if more.hovered() { text } else { pal.muted };
             layout::more_label(&painter, r, items.len() - shown, c);
             // The hidden items, by name; in a Week view a click shows the day.
@@ -305,7 +305,7 @@ pub(super) fn show(ui: &mut egui::Ui, st: &mut AppState, cs: &CalState, rect: Re
     let body = Rect::from_min_max(egui::pos2(rect.left(), strip.bottom().min(rect.bottom())), rect.max);
     let content_h = 24.0 * hour_h + MIN_BLOCK_H;
     let ctx = ui.ctx().clone();
-    let scrolled = ctx.data(|d| d.get_temp::<(f32, u8)>(EId::new(SCROLLED_ID)));
+    let scrolled = ctx.data(|d| d.get_temp::<(f32, u8)>(crate::split::id(SCROLLED_ID)));
     let want = (hour_h, st.settings.calendar_day_start);
     let mut child = ui.new_child(UiBuilder::new().max_rect(body).id_salt("magnetite.tg.body"));
     child.shrink_clip_rect(body);
@@ -313,7 +313,7 @@ pub(super) fn show(ui: &mut egui::Ui, st: &mut AppState, cs: &CalState, rect: Re
     if scrolled != Some(want) {
         // A little above the hour, so its label shows in full.
         area = area.vertical_scroll_offset((f32::from(want.1) * hour_h - 12.0).max(0.0));
-        ctx.data_mut(|d| d.insert_temp(EId::new(SCROLLED_ID), want));
+        ctx.data_mut(|d| d.insert_temp(crate::split::id(SCROLLED_ID), want));
     }
     area.show(&mut child, |ui| {
         let (content, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), content_h), Sense::hover());
@@ -402,13 +402,13 @@ fn grid(ui: &mut egui::Ui, st: &mut AppState, cs: &CalState, geo: &Geo, content:
     }
 
     // Empty space: create by dragging, drop to move.
-    let create_id = EId::new(CREATE_ID);
+    let create_id = crate::split::id(CREATE_ID);
     let latest = 24 * 60 - i64::from(SNAP_MIN);
     let mut hover_drop: Option<(usize, NaiveDateTime, i64)> = None;
     for day in 0..geo.days {
         let date = add_days(geo.start, day as i64);
         let col = geo.col_rect(day, content.top(), content.height());
-        let resp = ui.interact(col, EId::new(("magnetite.tg.col", day)), Sense::click_and_drag());
+        let resp = ui.interact(col, crate::split::id(("magnetite.tg.col", day)), Sense::click_and_drag());
         let pointer = ui.ctx().pointer_interact_pos();
         if let (Some(p), Some(pos)) = (super::released::<DragEvent>(&resp), pointer) {
             // Keep the spot where the block was grabbed under the pointer.
@@ -521,7 +521,7 @@ fn seg_rect(geo: &Geo, seg: &Seg, min_h: f32) -> Rect {
 
 fn event_block(ui: &mut egui::Ui, st: &mut AppState, geo: &Geo, seg: &Seg, (idx, id, at, read_only): (usize, Id, NaiveDateTime, bool), acts: &mut Acts) {
     let r = seg_rect(geo, seg, MIN_BLOCK_H);
-    let eid = EId::new(("magnetite.tg.event", id, at, seg.day));
+    let eid = crate::split::id(("magnetite.tg.event", id, at, seg.day));
     let resp = ui.interact(r, eid, if read_only { Sense::click() } else { Sense::click_and_drag() });
     let handle = (!read_only && seg.ends_here && r.height() >= 22.0).then(|| {
         let hr = Rect::from_min_max(egui::pos2(r.left(), r.bottom() - 5.0), r.right_bottom());
@@ -647,7 +647,7 @@ fn block_text(p: &egui::Painter, inner: Rect, clip: Rect, title: &str, at: Naive
 fn task_marker(ui: &mut egui::Ui, st: &mut AppState, geo: &Geo, seg: &Seg, (idx, id, done): (usize, Id, bool), pal: &Palette, acts: &mut Acts) {
     let full = seg_rect(geo, seg, MIN_BLOCK_H);
     let r = Rect::from_min_size(full.min, egui::vec2(full.width(), MIN_BLOCK_H - 2.0));
-    let eid = EId::new(("magnetite.tg.task", id));
+    let eid = crate::split::id(("magnetite.tg.task", id));
     let resp = ui.interact(r, eid, Sense::click_and_drag());
     let ring_c = layout::ring_center(r);
     let ring = ui.interact(Rect::from_center_size(ring_c, egui::vec2(16.0, 16.0)).intersect(r), eid.with("ring"), Sense::click());

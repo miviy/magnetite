@@ -29,6 +29,8 @@ pub enum Icon {
     Find,
     Reading,
     Outline,
+    /// A window divided in two.
+    Split,
     Home,
     More,
     Plus,
@@ -294,6 +296,10 @@ fn shapes(painter: &Painter, center: Pos2, icon: Icon, color: Color32) -> Vec<Sh
                     fine,
                 ));
             }
+        }
+        Icon::Split => {
+            out.push(Shape::rect_stroke(r.shrink2(vec2(0.0, 1.0)), 1.5, stroke, StrokeKind::Inside));
+            out.push(Shape::line_segment([pos2(c.x, r.top() + 1.0), pos2(c.x, r.bottom() - 1.0)], stroke));
         }
         Icon::Outline => {
             out.push(Shape::rect_stroke(r.shrink2(vec2(0.0, 1.0)), 1.5, stroke, StrokeKind::Inside));

@@ -244,7 +244,7 @@ pub(super) fn page(ui: &mut egui::Ui, st: &mut AppState) -> bool {
     prepare(st);
     let pal = theme::palette(ui, &st.settings);
     let mut actions: Vec<Action> = Vec::new();
-    egui::Panel::top("graph_bar")
+    egui::Panel::top(crate::split::id("graph_bar"))
         .resizable(false)
         .frame(egui::Frame::NONE.inner_margin(Margin { left: 0, right: 0, top: 0, bottom: 6 }))
         .show(ui, |ui| header(ui, st, &pal, &mut actions));
@@ -469,7 +469,7 @@ fn find_field(ui: &mut egui::Ui, st: &mut AppState, pal: &Palette, actions: &mut
     let view = &mut st.notes_ui.graph;
     let w = (ui.available_width() - 90.0).clamp(110.0, 210.0);
     // The choices before it change with the view, so its id is fixed.
-    let id = Some(egui::Id::new("graph_find"));
+    let id = Some(crate::split::id("graph_find"));
     let r = crate::widgets::search_field_as(ui, id, &mut view.query, "Find a note", w);
     if r.changed() {
         view.found_for = None;
@@ -643,7 +643,7 @@ fn canvas(ui: &mut egui::Ui, st: &mut AppState, pal: &Palette, actions: &mut Vec
     let resp = ui.allocate_rect(rect, Sense::click_and_drag());
     let ctx = ui.ctx().clone();
     let open_rel = st.open_note.as_ref().map(|n| n.rel.clone());
-    let wheel = std::mem::take(&mut st.wheel);
+    let wheel = if resp.hovered() { std::mem::take(&mut st.wheel) } else { Default::default() };
     let view = &mut st.notes_ui.graph;
 
     // Let the layout settle a little more.

@@ -232,6 +232,18 @@ pub(super) fn go(st: &mut AppState, back: bool) {
         if !reachable(st, &target) {
             continue;
         }
+        let beside = match &target {
+            Place::Note(rel) => st.shown_beside(rel),
+            Place::Outside(path) => st.notes_beside() && st.outside_beside().is_some_and(|d| d.path == *path),
+            _ => false,
+        };
+        if beside {
+            // The other pane shows it, and becomes active: this one stays.
+            arrive(st, &target);
+            let trail = &mut st.notes_ui.trail;
+            if back { trail.back.push(target) } else { trail.forward.push(target) }
+            return;
+        }
         if !arrive(st, &target) {
             // The note being left still couldn't be saved (opening another
             // note saves it again, to finish naming it): stay, and keep the

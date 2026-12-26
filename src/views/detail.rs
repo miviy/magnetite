@@ -51,7 +51,7 @@ const SUB_ADD_ID: &str = "tempo.detail.sub_add";
 const NOTE_FILTER_ID: &str = "tempo.detail.note_filter";
 
 fn sub_id(i: usize) -> egui::Id {
-    egui::Id::new(("tempo.detail.sub", i))
+    crate::split::id(("tempo.detail.sub", i))
 }
 
 // ---------------------------------------------------------------------------
@@ -147,7 +147,7 @@ pub fn show(ui: &mut egui::Ui, st: &mut AppState) {
         return;
     };
     let ctx = ui.ctx().clone();
-    let state_id = egui::Id::new(STATE_ID);
+    let state_id = crate::split::id(STATE_ID);
     let mut ds: DetailState = ctx.data(|d| d.get_temp(state_id)).unwrap_or_default();
     let switched = ds.task != Some(id);
     if switched {
@@ -202,7 +202,7 @@ pub fn show_new(ui: &mut egui::Ui, st: &mut AppState) {
     if st.key_scopes.task_actions && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::Enter)) {
         new.add = true;
     }
-    let state_id = egui::Id::new(STATE_ID);
+    let state_id = crate::split::id(STATE_ID);
     let mut ds: DetailState = ctx.data(|d| d.get_temp(state_id)).unwrap_or_default();
     let switched = ds.task != Some(DRAFT_ID);
     if switched {
@@ -243,7 +243,7 @@ pub fn show_new(ui: &mut egui::Ui, st: &mut AppState) {
         Some(Action::SetStatus(status)) => t.status = status,
         Some(Action::Close) => new.closed = true,
         Some(Action::OpenNote(rel)) => {
-            st.open_note(&rel);
+            open_linked(st, rel);
         }
         Some(Action::Tag(tag, ask)) => super::tags::apply(st, &tag, ask),
         // The other actions need a task in the store and aren't offered here.
@@ -263,7 +263,7 @@ pub fn show_new(ui: &mut egui::Ui, st: &mut AppState) {
 
 /// Start the next new task with empty fields.
 pub fn forget_new(ctx: &egui::Context) {
-    let state_id = egui::Id::new(STATE_ID);
+    let state_id = crate::split::id(STATE_ID);
     if let Some(ds) = ctx.data(|d| d.get_temp::<DetailState>(state_id)).filter(|ds| ds.task == Some(DRAFT_ID)) {
         forget_editor_state(ctx, ds.max_subtasks);
         ctx.data_mut(|d| d.remove::<DetailState>(state_id));
@@ -274,9 +274,9 @@ pub fn forget_new(ctx: &egui::Context) {
 /// same scroll position and anything half typed.
 pub fn adopt_new(ctx: &egui::Context, id: Id) {
     ctx.data_mut(|d| {
-        if let Some(mut ds) = d.get_temp::<DetailState>(egui::Id::new(STATE_ID)).filter(|ds| ds.task == Some(DRAFT_ID)) {
+        if let Some(mut ds) = d.get_temp::<DetailState>(crate::split::id(STATE_ID)).filter(|ds| ds.task == Some(DRAFT_ID)) {
             ds.task = Some(id);
-            d.insert_temp(egui::Id::new(STATE_ID), ds);
+            d.insert_temp(crate::split::id(STATE_ID), ds);
         }
     });
 }
@@ -285,7 +285,7 @@ pub fn adopt_new(ctx: &egui::Context, id: Id) {
 /// the previous task.
 fn forget_editor_state(ctx: &egui::Context, subtasks: usize) {
     use egui::text_edit::TextEditState;
-    let fields = [TITLE_ID, NOTES_ID, TAG_INPUT_ID, SUB_ADD_ID, NOTE_FILTER_ID].map(egui::Id::new).into_iter().chain((0..subtasks).map(sub_id));
+    let fields = [TITLE_ID, NOTES_ID, TAG_INPUT_ID, SUB_ADD_ID, NOTE_FILTER_ID].map(crate::split::id).into_iter().chain((0..subtasks).map(sub_id));
     for id in fields {
         ctx.data_mut(|d| d.remove::<TextEditState>(id));
         crate::spell::forget(ctx, id);
@@ -327,7 +327,7 @@ fn apply_action(st: &mut AppState, id: Id, action: Action) {
         }
         Action::Close => st.selected_task = None,
         Action::OpenNote(rel) => {
-            st.open_note(&rel);
+            open_linked(st, rel);
         }
         Action::CreateNote => create_linked_note(st, id),
         Action::Focus => crate::pomodoro::start_for_task(st, id),
@@ -447,7 +447,7 @@ fn header(ui: &mut egui::Ui, t: &mut Task, ds: &mut DetailState, env: &Env, acti
             *action = Some(Action::ToggleDone);
         }
 
-        let title_id = egui::Id::new(TITLE_ID);
+        let title_id = crate::split::id(TITLE_ID);
         let focused = ui.memory(|m| m.has_focus(title_id));
         let frame = if focused {
             egui::Frame::new().fill(ui.visuals().extreme_bg_color).corner_radius(theme::radius()).inner_margin(Margin::symmetric(4, 2))
@@ -496,7 +496,7 @@ fn header(ui: &mut egui::Ui, t: &mut Task, ds: &mut DetailState, env: &Env, acti
             ds.title_backup = None;
         }
 
-        let close = icons::button_with_id(ui, egui::Id::new(CLOSE_ID), Icon::Close, false, "Close details (Esc)");
+        let close = icons::button_with_id(ui, crate::split::id(CLOSE_ID), Icon::Close, false, "Close details (Esc)");
         if close.clicked() {
             *action = Some(Action::Close);
         }
@@ -515,7 +515,7 @@ fn new_header(ui: &mut egui::Ui, t: &Task, env: &Env, action: &mut Option<Action
             ui.set_width(width - 8.0);
             ui.add(egui::Label::new(RichText::new(&t.title).size(18.0)).wrap());
         });
-        let close = icons::button_with_id(ui, egui::Id::new(CLOSE_ID), Icon::Close, false, "Close details (Esc). The task stays in the add-task box.");
+        let close = icons::button_with_id(ui, crate::split::id(CLOSE_ID), Icon::Close, false, "Close details (Esc). The task stays in the add-task box.");
         if close.clicked() {
             *action = Some(Action::Close);
         }
@@ -896,7 +896,7 @@ fn estimate_editor(ui: &mut egui::Ui, t: &mut Task) {
 
 fn tags_editor(ui: &mut egui::Ui, store: &TaskStore, t: &mut Task, ds: &mut DetailState, env: &Env, action: &mut Option<Action>) {
     let bg = theme::current(ui).base;
-    let input_id = egui::Id::new(TAG_INPUT_ID);
+    let input_id = crate::split::id(TAG_INPUT_ID);
     let mut field_active = false;
     ui.horizontal_wrapped(|ui| {
         ui.spacing_mut().item_spacing.x = 4.0;
@@ -1021,7 +1021,7 @@ fn link_note_menu(ui: &mut egui::Ui, st: &AppState, t: &mut Task, ds: &mut Detai
         ui.set_max_width(320.0);
         let filter = ui.add(
             egui::TextEdit::singleline(&mut ds.note_filter)
-                .id(egui::Id::new(NOTE_FILTER_ID))
+                .id(crate::split::id(NOTE_FILTER_ID))
                 .hint_text("Filter notes\u{2026}")
                 .desired_width(f32::INFINITY),
         );
@@ -1193,7 +1193,7 @@ fn subtasks(ui: &mut egui::Ui, t: &mut Task, ds: &mut DetailState, env: &Env) {
         }
     }
 
-    let add_id = egui::Id::new(SUB_ADD_ID);
+    let add_id = crate::split::id(SUB_ADD_ID);
     let r = ui.add(
         egui::TextEdit::singleline(&mut ds.subtask_input)
             .id(add_id)
@@ -1256,7 +1256,7 @@ fn apply_sub_op(subs: &mut Vec<Subtask>, op: SubOp) -> Option<usize> {
 fn notes_section(ui: &mut egui::Ui, t: &mut Task) {
     section_title(ui, "Notes");
     let out = egui::TextEdit::multiline(&mut t.notes)
-        .id(egui::Id::new(NOTES_ID))
+        .id(crate::split::id(NOTES_ID))
         .desired_rows(5)
         .desired_width(f32::INFINITY)
         .hint_text("Notes… (Markdown)")
@@ -1310,6 +1310,15 @@ fn task_actions(ui: &mut egui::Ui, ds: &mut DetailState, env: &Env, action: &mut
 // ---------------------------------------------------------------------------
 
 /// Create a Markdown note for the task in the "Tasks" notebook and link it.
+/// Open a task's note: beside the task, where the other pane shows Notes.
+fn open_linked(st: &mut AppState, rel: String) {
+    if st.notes_beside() {
+        st.split.ask(crate::split::Request::OpenBeside(rel));
+    } else {
+        st.open_note(&rel);
+    }
+}
+
 fn create_linked_note(st: &mut AppState, id: Id) {
     let Some(task) = st.store.task(id) else { return };
     let mut name = clean_title(&task.title);

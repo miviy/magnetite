@@ -12,7 +12,7 @@ use super::SettingsTab;
 use crate::caret::{self, Shape, Tint};
 use crate::customize::{CalendarHome, HomeSection, NoteHome, TaskHome, LayoutItem, NoteNav, SidebarLayout, TaskNav};
 use crate::icons::{self, Icon};
-use crate::model::{Settings, StartSection, ThemeChoice, SCROLL_SPEED, TOAST_SECS, TOOLTIP_DELAY_MS};
+use crate::model::{Settings, SplitOpens, StartSection, ThemeChoice, SCROLL_SPEED, TOAST_SECS, TOOLTIP_DELAY_MS};
 use crate::theme::{self, Density, Theme, Token, THEMES};
 
 pub(super) fn general(ui: &mut Ui, s: &mut Settings, d: &Settings) {
@@ -475,6 +475,20 @@ pub(super) fn layout(ui: &mut Ui, s: &mut Settings, d: &Settings, jump: &mut Jum
         switch_row(ui, "Focus timer", Some(help), &mut s.focus_timer, d.focus_timer);
         let help = "The check mark that turns into \u{201c}Saving\u{2026}\u{201d}. Problems still show.";
         switch_row(ui, "Save status", Some(help), &mut s.top_bar.save_status, d.top_bar.save_status);
+        let help = "The button that shows two panes side by side. Its keys still work.";
+        switch_row(ui, "Split screen button", Some(help), &mut s.top_bar.split, d.top_bar.split);
+    });
+    group(ui, "Split screen", |ui| {
+        let help = "What the second pane shows when you open it.";
+        row(ui, "Opens with", Some(help), &mut s.split_opens, d.split_opens.clone(), |ui, v| {
+            let shown = SplitOpens::from_id(v);
+            let mut opens = shown;
+            let response = choice(ui, &mut opens, &SplitOpens::ALL, SplitOpens::label);
+            if opens != shown {
+                *v = opens.id().to_owned();
+            }
+            response
+        });
     });
     notice(ui, "The sidebar button and Settings always stay in the top bar. Keyboard shortcuts are on the Shortcuts page.");
     layout_group::<TaskNav>(ui, "Tasks sidebar", &mut s.task_sidebar, &d.task_sidebar, |i| i.icon());

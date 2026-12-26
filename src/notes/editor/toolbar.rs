@@ -23,7 +23,7 @@ pub(super) enum HistoryAction {
 
 impl HistoryAction {
     pub(super) fn id(self) -> egui::Id {
-        egui::Id::new(("note_history_button", self))
+        crate::split::id(("note_history_button", self))
     }
 
     /// What a key press does in a text field, by the same rules as egui's.

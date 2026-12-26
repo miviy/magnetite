@@ -40,9 +40,11 @@ pub(crate) fn rename_item(st: &mut AppState, rel: &str, name: &str) -> Result<St
     if name == orig {
         return Ok(rel.to_owned());
     }
-    let affects_open = st.open_note.as_ref().is_some_and(|n| n.rel == rel || is_within(&n.rel, rel));
+    if st.only_beside(rel) {
+        return st.in_other(|st| rename_item(st, rel, name)).unwrap_or(Err(OpError::Unsaved));
+    }
     let was_open = st.open_note.as_ref().is_some_and(|n| n.rel == rel);
-    if affects_open && !st.flush_note() {
+    if !st.flush_notes_in(rel) {
         return Err(OpError::Unsaved);
     }
     links_before(st);
@@ -92,13 +94,18 @@ pub(super) fn move_with(st: &mut AppState, rel: &str, dest: &str, agreed: Option
     if agreed.is_some_and(|(_, copy_images)| copy_images) && st.notes_ui.adding_images() {
         return Err(OpError::Failed("Magnetite is still adding images to a note. Try again once they're in".into()));
     }
+    if st.only_beside(rel) {
+        return st.in_other(|st| move_with(st, rel, dest, agreed)).unwrap_or(Err(OpError::Unsaved));
+    }
     // Save without renaming first, so the move still finds its source.
     let was_open = st.open_note.as_ref().is_some_and(|n| n.rel == rel);
-    let before = st.open_note.as_ref().map(|n| n.saved_hash);
-    if st.open_note.as_ref().is_some_and(|n| n.rel == rel || is_within(&n.rel, rel)) && !st.flush_note() {
+    let hashes = |st: &AppState| [st.open_note.as_ref(), st.note_beside()].map(|n| n.map(|n| n.saved_hash));
+    let before = hashes(st);
+    if !st.flush_notes_in(rel) {
         return Err(OpError::Unsaved);
     }
-    let saved_changes = st.open_note.as_ref().map(|n| n.saved_hash) != before;
+    let after = hashes(st);
+    let [saved_changes, saved_beside] = [before[0] != after[0], before[1] != after[1]];
     links_before(st);
     let moved = match agreed {
         Some((chosen, copy_images)) => {
@@ -118,6 +125,9 @@ pub(super) fn move_with(st: &mut AppState, rel: &str, dest: &str, agreed: Option
     if saved_changes || was_open && super::rename_pending(st) {
         follow_first_line(st);
     }
+    if saved_beside {
+        st.in_other(follow_first_line);
+    }
     let moved = moved.map_err(|e| OpError::Failed(e.to_string()))?;
     Ok(match st.open_note.as_ref() {
         Some(n) if was_open => n.rel.clone(),
@@ -129,8 +139,7 @@ pub(super) fn move_with(st: &mut AppState, rel: &str, dest: &str, agreed: Option
 /// it goes. Links to it then lead nowhere (they show in red) until it is
 /// restored. Returns how many other notes link into it.
 pub(crate) fn send_to_trash(st: &mut AppState, rel: &str) -> Result<usize, OpError> {
-    let closes_note = st.open_note.as_ref().is_some_and(|n| n.rel == rel || is_within(&n.rel, rel));
-    if closes_note && !st.flush_note() {
+    if !st.flush_notes_in(rel) {
         return Err(OpError::Unsaved);
     }
     links_before(st);
@@ -138,9 +147,12 @@ pub(crate) fn send_to_trash(st: &mut AppState, rel: &str) -> Result<usize, OpErr
     let trashed = st.notes.trash(rel).map_err(|e| OpError::Failed(e.to_string()))?;
     st.notes_ui.trash = None; // the Trash list reads it again
     relocate_auto_names(st, rel, Some(&trashed));
-    if closes_note {
-        st.open_note = None;
-    }
+    st.in_each(|st| {
+        if st.has_note_in(rel) {
+            st.open_note = None;
+        }
+        true
+    });
     links_after(st, &[(rel.to_owned(), trashed)], &[]);
     Ok(linked)
 }

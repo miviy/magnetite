@@ -453,7 +453,7 @@ struct CardHeight {
 }
 
 fn mem_id() -> Id {
-    Id::new("tempo_kanban_ui")
+    crate::split::id("tempo_kanban_ui")
 }
 
 // ---------------------------------------------------------------------------
@@ -641,7 +641,10 @@ fn board(ui: &mut egui::Ui, st: &mut AppState, bs: &mut BoardUi) {
         let cols = build_columns(&v, &tasks, &st.selection, st.show_completed_setting(), bs.show_all_done);
         let mut out = Out::default();
         render_board(ui, &v, &cols, bs, &mut out);
-        paint_ghost(ui, &v, bs);
+        // Dragging starts in the active pane.
+        if !st.split.away() {
+            paint_ghost(ui, &v, bs);
+        }
         let frame = bs.frame;
         bs.heights.retain(|_, c| c.seen == frame);
         (out.actions, out.menu)
@@ -830,7 +833,7 @@ fn column_ui(ui: &mut egui::Ui, v: &View, col: &Column, rect: Rect, bs: &mut Boa
     let mut cui = ui.new_child(
         UiBuilder::new().id_salt(("kanban_col", col.key)).max_rect(rect).layout(Layout::top_down(Align::Min)),
     );
-    let zone = cui.interact(rect, Id::new(("kanban_zone", col.key)), Sense::hover());
+    let zone = cui.interact(rect, crate::split::id(("kanban_zone", col.key)), Sense::hover());
     let hovering = v.drag.is_some() && zone.dnd_hover_payload::<DragTask>().is_some();
     // Overdue has no representative drop date, but its existing cards can be reordered.
     let same_col = v.drag.is_some_and(|id| col.tasks.iter().any(|t| t.id == id));
@@ -1014,7 +1017,7 @@ fn column_header(ui: &mut egui::Ui, v: &View, col: &Column, rect: Rect, bs: &mut
 
     let hr = ui.interact(
         Rect::from_min_max(rect.min, pos2(badge.right(), rect.bottom())),
-        Id::new(("kanban_hdr", col.key)),
+        crate::split::id(("kanban_hdr", col.key)),
         Sense::hover(),
     );
     hr.on_hover_ui(|ui| header_tooltip(ui, v, col));
@@ -1057,7 +1060,7 @@ fn header_tooltip(ui: &mut egui::Ui, v: &View, col: &Column) {
 }
 
 fn add_field(ui: &mut egui::Ui, v: &View, col: &Column, bs: &mut BoardUi, out: &mut Out) {
-    let field_id = Id::new("kanban_add_field");
+    let field_id = crate::split::id("kanban_add_field");
     let (r, close) = ui
         .horizontal(|ui| {
             let w = (ui.available_width() - 26.0).max(40.0);
@@ -1138,7 +1141,7 @@ fn card(
 ) -> Rect {
     let lay = layout_card(ui.painter(), v, t, w, meta);
     let (_, rect) = ui.allocate_space(lay.size);
-    let resp = ui.interact(rect, Id::new(("kanban_card", t.id)), Sense::click_and_drag());
+    let resp = ui.interact(rect, crate::split::id(("kanban_card", t.id)), Sense::click_and_drag());
     resp.widget_info(|| {
         let action = if t.is_done() { "Space marks it not done" } else { "Space marks it done" };
         egui::WidgetInfo::labeled(egui::WidgetType::Button, true, format!("{}. Enter opens it; {action}", t.title))
@@ -1461,7 +1464,7 @@ fn paint_ghost(ui: &egui::Ui, v: &View, bs: &BoardUi) {
     let Some(id) = v.drag else { return };
     let Some(t) = v.store.task(id) else { return };
     let Some(p) = ui.ctx().pointer_latest_pos() else { return };
-    let painter = ui.ctx().layer_painter(egui::LayerId::new(egui::Order::Tooltip, Id::new("kanban_ghost")));
+    let painter = ui.ctx().layer_painter(egui::LayerId::new(egui::Order::Tooltip, crate::split::id("kanban_ghost")));
     let mut meta = Vec::new();
     let lay = layout_card(&painter, v, t, bs.card_w.max(60.0), &mut meta);
     let grab = vec2(bs.grab.x.clamp(0.0, lay.size.x), bs.grab.y.clamp(0.0, lay.size.y));

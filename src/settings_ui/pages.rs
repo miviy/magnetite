@@ -185,6 +185,8 @@ pub(super) const INDEX: &[Entry] = &[
     e(T::Layout, "Top bar", "Search", "hide command palette field"),
     e(T::Layout, "Top bar", "Focus timer", "hide pomodoro turn off"),
     e(T::Layout, "Top bar", "Save status", "hide saving check mark indicator"),
+    e(T::Layout, "Top bar", "Split screen button", "two panes side by side hide show"),
+    e(T::Layout, "Split screen", "Opens with", "second pane two notes tasks calendar side by side beside"),
     e(T::Layout, "Tasks sidebar", "Tasks sidebar", "hide reorder smart lists tags"),
     e(T::Layout, "Notes sidebar", "Notes sidebar", "hide reorder notebooks trash graph daily"),
     e(T::Layout, "Tasks home page", "Tasks home page", "customize sections hide reorder dashboard overview today plan"),
@@ -432,6 +434,8 @@ pub(super) fn reset(tab: SettingsTab, s: &mut Settings, d: &Settings) {
             s.calendar_section = d.calendar_section;
             s.notes_section = d.notes_section;
             s.top_bar = d.top_bar.clone();
+            s.split_opens.clone_from(&d.split_opens);
+            s.split_ratio = d.split_ratio;
             s.focus_timer = d.focus_timer;
             s.task_sidebar = d.task_sidebar.clone();
             s.note_sidebar = d.note_sidebar.clone();

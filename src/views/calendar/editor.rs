@@ -11,7 +11,7 @@
 //!   changed by dragging it in the calendar.
 
 use chrono::{Datelike, Duration, NaiveDate, NaiveDateTime, NaiveTime, Timelike};
-use eframe::egui::{self, Align, Color32, Id as EId, Key, Layout, Order, Pos2, RichText, Sense, Stroke};
+use eframe::egui::{self, Align, Color32, Key, Layout, Order, Pos2, RichText, Sense, Stroke};
 
 use super::{parse_time_token, planner};
 use crate::events::{self, Event};
@@ -30,7 +30,7 @@ const PLACE_ID: &str = "magnetite.event.place";
 const LINK_ID: &str = "magnetite.event.link";
 const NOTES_ID: &str = "magnetite.event.notes";
 const HISTORY_ID: &str = "magnetite.event.history";
-const POPUP_ID: &str = "magnetite.new_event";
+pub const POPUP_ID: &str = "magnetite.new_event";
 const POPUP_TEXT_ID: &str = "magnetite.new_event.text";
 const WEEKDAY_LETTERS: [&str; 7] = ["M", "T", "W", "T", "F", "S", "S"];
 
@@ -271,7 +271,7 @@ pub fn new_event_popup(ctx: &egui::Context, st: &mut AppState, pal: &Palette) {
     let calendars: Vec<(Id, String, Color32)> =
         st.events.calendars_sorted().iter().filter(|c| !c.read_only()).map(|c| (c.id, c.name.clone(), theme::rgb(c.color))).collect();
     let tasks_on = st.settings.tasks_section;
-    let area = egui::Area::new(EId::new(POPUP_ID)).order(Order::Foreground).fixed_pos(na.pos).constrain(true).show(ctx, |ui| {
+    let area = egui::Area::new(crate::split::id(POPUP_ID)).order(Order::Foreground).fixed_pos(na.pos).constrain(true).show(ctx, |ui| {
         egui::Frame::popup(ui.style()).show(ui, |ui| {
             ui.set_width(300.0);
             ui.horizontal(|ui| {
@@ -294,7 +294,7 @@ pub fn new_event_popup(ctx: &egui::Context, st: &mut AppState, pal: &Palette) {
             });
             ui.add_space(4.0);
             let hint = if na.as_task { "Task title, e.g. \u{201c}Lab report\u{201d}" } else { "Title, e.g. \u{201c}Biology 9\u{2013}10:15am every mon wed\u{201d}" };
-            let te = ui.add(egui::TextEdit::singleline(&mut na.text).id(EId::new(POPUP_TEXT_ID)).hint_text(hint).desired_width(f32::INFINITY));
+            let te = ui.add(egui::TextEdit::singleline(&mut na.text).id(crate::split::id(POPUP_TEXT_ID)).hint_text(hint).desired_width(f32::INFINITY));
             if na.fresh {
                 te.request_focus();
             }
@@ -353,7 +353,7 @@ pub fn new_event_popup(ctx: &egui::Context, st: &mut AppState, pal: &Palette) {
             if details {
                 let at = st.events.event(id).map(|e| e.start);
                 st.select_event(id, at);
-                ctx.memory_mut(|m| m.request_focus(EId::new(TITLE_ID)));
+                ctx.memory_mut(|m| m.request_focus(crate::split::id(TITLE_ID)));
             }
             keep = false;
         }
@@ -391,7 +391,7 @@ pub fn panel(ui: &mut egui::Ui, st: &mut AppState) {
     let mut duplicate = false;
     let mut ask = None;
     // The History section belongs to the event it was opened on.
-    let history_id = EId::new(HISTORY_ID);
+    let history_id = crate::split::id(HISTORY_ID);
     let (_, mut history) = ui
         .data(|d| d.get_temp::<(Id, history::Section)>(history_id))
         .filter(|(id, _)| *id == sel.id && !read_only)
@@ -411,7 +411,7 @@ pub fn panel(ui: &mut egui::Ui, st: &mut AppState) {
                 calendar_combo(ui, st, &mut e);
             }
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if icons::button_with_id(ui, EId::new(CLOSE_ID), Icon::Close, false, "Close (Esc)").clicked() {
+                if icons::button_with_id(ui, crate::split::id(CLOSE_ID), Icon::Close, false, "Close (Esc)").clicked() {
                     close = true;
                 }
             });
@@ -423,7 +423,7 @@ pub fn panel(ui: &mut egui::Ui, st: &mut AppState) {
         }
         // While the title is being edited it may be empty for a moment (clear
         // it and type a new one); the event keeps its last non-empty title.
-        let title_id = EId::new(TITLE_ID);
+        let title_id = crate::split::id(TITLE_ID);
         let draft_id = title_id.with(("draft", sel.id));
         let focused = ui.memory(|m| m.has_focus(title_id));
         let mut text = if focused { ui.data(|d| d.get_temp::<String>(draft_id)) } else { None }.unwrap_or_else(|| e.title.clone());
@@ -451,13 +451,13 @@ pub fn panel(ui: &mut egui::Ui, st: &mut AppState) {
         row(ui, Icon::Bell, "Alert", &pal, |ui| alert_combo(ui, &mut e));
         ui.add_space(8.0);
         row(ui, Icon::Pin, "Place", &pal, |ui| {
-            ui.add(egui::TextEdit::singleline(&mut e.location).id(EId::new(PLACE_ID)).hint_text("Room, building or address").desired_width(f32::INFINITY));
+            ui.add(egui::TextEdit::singleline(&mut e.location).id(crate::split::id(PLACE_ID)).hint_text("Room, building or address").desired_width(f32::INFINITY));
         });
         row(ui, Icon::Link, "Link", &pal, |ui| {
             ui.horizontal(|ui| {
                 let open = crate::ics::safe_link(&e.url);
                 let w = ui.available_width() - if open.is_some() { 56.0 } else { 0.0 };
-                ui.add(egui::TextEdit::singleline(&mut e.url).id(EId::new(LINK_ID)).hint_text("Meeting or course page").desired_width(w.max(60.0)));
+                ui.add(egui::TextEdit::singleline(&mut e.url).id(crate::split::id(LINK_ID)).hint_text("Meeting or course page").desired_width(w.max(60.0)));
                 if let Some(url) = open {
                     if ui.button("Open").on_hover_text(&url).clicked() {
                         if let Err(err) = crate::feeds::open_link(&url) {
@@ -468,7 +468,7 @@ pub fn panel(ui: &mut egui::Ui, st: &mut AppState) {
             });
         });
         row(ui, Icon::Text, "Notes", &pal, |ui| {
-            let out = egui::TextEdit::multiline(&mut e.notes).id(EId::new(NOTES_ID)).hint_text("Notes").desired_rows(4).desired_width(f32::INFINITY).show(ui);
+            let out = egui::TextEdit::multiline(&mut e.notes).id(crate::split::id(NOTES_ID)).hint_text("Notes").desired_rows(4).desired_width(f32::INFINITY).show(ui);
             crate::spell::field(ui, &out, &mut e.notes);
         });
         ui.add_space(10.0);
@@ -586,7 +586,7 @@ fn old_time(v: &Event, today: NaiveDate) -> String {
 
 /// Drop the text fields' cursors, undo and spelling menus.
 fn forget_fields(ctx: &egui::Context) {
-    for id in [TITLE_ID, PLACE_ID, LINK_ID, NOTES_ID].map(EId::new) {
+    for id in [TITLE_ID, PLACE_ID, LINK_ID, NOTES_ID].map(crate::split::id) {
         ctx.data_mut(|d| d.remove::<egui::text_edit::TextEditState>(id));
         crate::spell::forget(ctx, id);
     }

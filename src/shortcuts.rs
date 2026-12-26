@@ -374,6 +374,10 @@ pub enum Action {
     GoToNotes,
     GoToCalendar,
     FocusMode,
+    /// Open or close the second pane.
+    SplitScreen,
+    /// Go to the other pane.
+    SwitchPane,
     Settings,
     Help,
     Save,
@@ -436,6 +440,8 @@ impl Action {
         Self::GoToNotes,
         Self::GoToCalendar,
         Self::FocusMode,
+        Self::SplitScreen,
+        Self::SwitchPane,
         Self::Save,
         Self::Settings,
         Self::Help,
@@ -520,6 +526,8 @@ impl Action {
             Self::NewEvent => "new_event",
             Self::DeleteEvent => "delete_event",
             Self::FocusMode => "focus_mode",
+            Self::SplitScreen => "split_screen",
+            Self::SwitchPane => "switch_pane",
             Self::Settings => "settings",
             Self::Help => "shortcuts_help",
             Self::Save => "save",
@@ -612,6 +620,8 @@ impl Action {
             Self::NewEvent => "New event",
             Self::DeleteEvent => "Delete selected event",
             Self::FocusMode => "Focus mode (hide sidebar)",
+            Self::SplitScreen => "Split screen",
+            Self::SwitchPane => "Go to the other pane",
             Self::Settings => "Settings",
             Self::Help => "Keyboard shortcuts",
             Self::Save => "Save now",
@@ -687,6 +697,8 @@ impl Action {
             Self::NewEvent => "add create class appointment meeting",
             Self::DeleteEvent => "remove trash occurrence",
             Self::FocusMode => "zen distraction free sidebar",
+            Self::SplitScreen => "side by side two panes beside half divide window close",
+            Self::SwitchPane => "split screen side next half focus",
             Self::Settings => "preferences options",
             Self::Help => "help cheat sheet keys hotkeys",
             Self::Save => "write disk",
@@ -733,6 +745,8 @@ impl Action {
             | Self::GoToNotes
             | Self::GoToCalendar
             | Self::FocusMode
+            | Self::SplitScreen
+            | Self::SwitchPane
             | Self::Settings
             | Self::Help
             | Self::Save
@@ -792,7 +806,7 @@ impl Action {
     /// Whether its default keys came in a version after shortcuts could be
     /// chosen, on keys that were free until then.
     fn came_later(self) -> bool {
-        matches!(self, Self::Format(Tool::ClearFormatting) | Self::CopyFormatting | Self::PasteFormatting)
+        matches!(self, Self::Format(Tool::ClearFormatting) | Self::CopyFormatting | Self::PasteFormatting | Self::SplitScreen | Self::SwitchPane)
     }
 
     /// The action whose keys this one has, also when they were changed, until
@@ -826,6 +840,9 @@ impl Action {
             Self::NewEvent => &[ch!(CMD, N)],
             Self::DeleteEvent => &[ch!(NONE, Delete), ch!(NONE, Backspace)],
             Self::FocusMode => &[ch!(CMD_SHIFT, F)],
+            // Keyboards differ in what Shift makes of the backslash key.
+            Self::SplitScreen => &[ch!(CMD, Pipe), ch!(CMD_SHIFT, Backslash)],
+            Self::SwitchPane => &[ch!(NONE, F6)],
             Self::Settings => &[ch!(CMD, Comma)],
             Self::Help => &[ch!(NONE, F1)],
             Self::Save => &[ch!(CMD, S)],
