@@ -766,7 +766,7 @@ pub(crate) fn give_back(ed: &mut EditorState, note: &mut OpenNote) {
 /// goes in first. A click on something that takes no typing (a sidebar row,
 /// a button) leaves the text focused until it has; another text box still
 /// takes the focus when clicked, and the queue goes with it.
-pub(super) fn keep_focus<R>(ctx: &egui::Context, hold: bool, show: impl FnOnce() -> R) -> R {
+pub(crate) fn keep_focus<R>(ctx: &egui::Context, hold: bool, show: impl FnOnce() -> R) -> R {
     if !hold {
         return show();
     }

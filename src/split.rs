@@ -139,6 +139,12 @@ impl Split {
         self.on().then_some(self.width)
     }
 
+    /// While the left pane is active, keep its page controls on this
+    /// side of the divider. Otherwise they can use the window edge.
+    pub fn active_right_edge(&self) -> Option<f32> {
+        self.other_rect.filter(|_| !self.right).map(|other| other.left() - GAP)
+    }
+
     pub fn ask(&mut self, request: Request) {
         self.request = Some(request);
     }
