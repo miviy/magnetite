@@ -445,7 +445,7 @@ fn header(ui: &mut egui::Ui, st: &AppState, folder: &str, count: usize, pal: &Pa
         let keys = [st.keymap.hint(Shortcut::NewNote), st.keymap.hint(Shortcut::OpenFile)];
         egui::Popup::menu(&more).show(|ui| {
             let default = st.settings.note_kind().note_format();
-            new_menu(ui, [&keys[0], &keys[1]], default, &target_folder(st), &st.settings.daily_notebook(), actions);
+            actions_menu(ui, |ui| new_menu(ui, [&keys[0], &keys[1]], default, &target_folder(st), &st.settings.daily_notebook(), actions));
         });
     };
     // The buttons first: a long name is cut short beside them.

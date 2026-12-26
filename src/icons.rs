@@ -204,18 +204,11 @@ fn shapes(painter: &Painter, center: Pos2, icon: Icon, color: Color32) -> Vec<Sh
             }
         }
         Icon::Checklist => {
-            for (checked, y) in [(true, r.top() + 3.5), (false, r.bottom() - 3.5)] {
-                let b = Rect::from_center_size(pos2(r.left() + 2.6, y), vec2(5.2, 5.2));
-                out.push(Shape::rect_stroke(b, 1.0, fine, StrokeKind::Inside));
-                if checked {
-                    let tick = vec![
-                        pos2(b.left() + 1.2, y),
-                        pos2(b.center().x - 0.2, b.bottom() - 1.3),
-                        pos2(b.right() - 1.0, b.top() + 1.1),
-                    ];
-                    out.push(Shape::line(tick, fine));
-                }
-                rule(&mut out, y, r.left() + 7.5, r.right());
+            // A tick needs the full width of this column to read at 14 pt.
+            for y in [c.y - 3.3, c.y + 3.3] {
+                let left = pos2(r.left() + 0.6, y);
+                out.push(Shape::line(vec![left, left + vec2(1.6, 1.6), left + vec2(4.8, -1.8)], stroke));
+                rule(&mut out, y, c.x + 0.6, r.right() - 0.4);
             }
         }
         Icon::Quote => {
@@ -458,14 +451,14 @@ fn shapes(painter: &Painter, center: Pos2, icon: Icon, color: Color32) -> Vec<Sh
             }
         }
         Icon::Calendar => {
-            let body = Rect::from_min_max(pos2(r.left() + 0.8, r.top() + 2.0), pos2(r.right() - 0.8, r.bottom() - 0.8));
-            out.push(Shape::rect_stroke(body, 2.0, stroke, StrokeKind::Inside));
-            out.push(Shape::line_segment([pos2(body.left(), body.top() + 3.6), pos2(body.right(), body.top() + 3.6)], fine));
+            let body = Rect::from_min_max(r.min + vec2(1.0, 2.4), r.max - vec2(1.0, 1.0));
+            out.push(Shape::rect_stroke(body, 1.8, stroke, StrokeKind::Middle));
+            rule(&mut out, c.y - 1.0, body.left(), body.right());
             for x in [c.x - 3.0, c.x + 3.0] {
-                out.push(Shape::line_segment([pos2(x, r.top() + 0.5), pos2(x, r.top() + 3.5)], stroke));
+                out.push(Shape::line_segment([pos2(x, r.top() + 0.4), pos2(x, r.top() + 4.0)], stroke));
             }
-            for (dx, dy) in [(-3.0, 1.7), (0.0, 1.7), (3.0, 1.7), (-3.0, 4.2), (0.0, 4.2)] {
-                out.push(Shape::circle_filled(c + vec2(dx, dy), 0.75, color));
+            for dx in [-3.0, 0.0, 3.0] {
+                out.push(Shape::circle_filled(c + vec2(dx, 2.5), 0.8, color));
             }
         }
         Icon::Stack => {
@@ -557,11 +550,10 @@ fn shapes(painter: &Painter, center: Pos2, icon: Icon, color: Color32) -> Vec<Sh
             out.push(Shape::line_segment([p - vec2(0.0, 2.4), p + vec2(0.0, 2.4)], fine));
         }
         Icon::Notebook => {
-            let cover = Rect::from_min_max(pos2(r.left() + 1.5, r.top() + 0.8), pos2(r.right() - 1.5, r.bottom() - 0.8));
-            out.push(Shape::rect_stroke(cover, 1.5, fine, StrokeKind::Inside));
-            let spine = cover.left() + 3.0;
-            out.push(Shape::line_segment([pos2(spine, cover.top()), pos2(spine, cover.bottom())], fine));
-            out.push(Shape::line_segment([pos2(spine + 2.0, c.y - 1.8), pos2(cover.right() - 2.0, c.y - 1.8)], fine));
+            let cover = r.shrink2(vec2(1.5, 1.0));
+            out.push(Shape::rect_stroke(cover, 1.8, stroke, StrokeKind::Middle));
+            let spine = cover.left() + 3.5;
+            out.push(Shape::line_segment([pos2(spine, cover.top() + 0.5), pos2(spine, cover.bottom() - 0.5)], fine));
         }
         Icon::Page => {
             let (l, t, rt, b) = (r.left() + 2.0, r.top() + 0.8, r.right() - 2.0, r.bottom() - 0.8);
@@ -765,15 +757,10 @@ fn shapes(painter: &Painter, center: Pos2, icon: Icon, color: Color32) -> Vec<Sh
     out
 }
 
-/// Small disclosure triangle (▸ / ▾) used by collapsible rows.
+/// Small disclosure chevron used by collapsible rows.
 pub fn disclosure(painter: &Painter, c: Pos2, open: bool, color: Color32) {
-    let s = 3.5;
-    let pts = if open {
-        vec![pos2(c.x - s, c.y - s * 0.55), pos2(c.x + s, c.y - s * 0.55), pos2(c.x, c.y + s * 0.75)]
-    } else {
-        vec![pos2(c.x - s * 0.55, c.y - s), pos2(c.x + s * 0.75, c.y), pos2(c.x - s * 0.55, c.y + s)]
-    };
-    painter.add(Shape::convex_polygon(pts, color, Stroke::NONE));
+    let point = |x, y| c + if open { vec2(x, y) } else { vec2(y, x) };
+    painter.add(Shape::line(vec![point(-3.5, -1.8), point(0.0, 1.7), point(3.5, -1.8)], Stroke::new(1.4, color)));
 }
 
 /// Outline of a pill shape centred on `c`, `half_len` along `dir`.

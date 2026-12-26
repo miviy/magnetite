@@ -672,8 +672,14 @@ fn toolbar(ui: &mut egui::Ui, st: &mut AppState, bs: &mut BoardUi, mut group: Gr
             group.id().clone_into(&mut st.settings.board_group);
             st.settings_dirty = true;
         }
+        if ui.available_width() < 72.0 {
+            return;
+        }
         ui.add_space(4.0);
         ui.label(RichText::new("Group by").small().color(weak));
+        if ui.available_width() < 120.0 {
+            return;
+        }
         ui.add_space(8.0);
         ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
             let hint: Cow<'static, str> = if effective_manual(st) {
@@ -841,11 +847,10 @@ fn column_ui(ui: &mut egui::Ui, v: &View, col: &Column, rect: Rect, bs: &mut Boa
 
     // Background (highlighted while a card hovers it).
     let mut fill = cui.visuals().faint_bg_color;
-    let mut stroke = theme::divider(v.pal.border);
+    let mut stroke = Stroke::NONE;
     if v.drag.is_some() {
         if !accepts_drop {
             fill = fill.gamma_multiply(0.45);
-            stroke.color = stroke.color.gamma_multiply(0.45);
             if hovering {
                 cui.ctx().set_cursor_icon(CursorIcon::NotAllowed);
             }
@@ -977,21 +982,22 @@ fn column_header(ui: &mut egui::Ui, v: &View, col: &Column, rect: Rect, bs: &mut
     painter.circle_filled(pos2(rect.left() + 5.0, cy), 4.5, col.color);
 
     // "+" button.
-    let plus = Rect::from_center_size(pos2(rect.right() - 12.0, cy), vec2(24.0, 22.0));
+    let plus = Rect::from_center_size(pos2(rect.right() - icons::ICON_W / 2.0, cy), vec2(icons::ICON_W, icons::BUTTON_H));
     let resp = ui
         .scope_builder(
             UiBuilder::new()
                 .id_salt(("kanban_plus", col.key))
                 .max_rect(plus)
                 .layout(Layout::centered_and_justified(egui::Direction::LeftToRight)),
-            |ui| ui.add_enabled(col.accepts, egui::Button::new(RichText::new("+").size(17.0)).frame(false)),
+            |ui| {
+                if !col.accepts {
+                    ui.disable();
+                }
+                icons::button(ui, Icon::Plus, bs.adding == Some(col.key), &format!("Add a task to “{}”", col.title))
+            },
         )
         .inner;
-    let resp = resp
-        .on_hover_ui(|ui| {
-            ui.label(format!("Add a task to \u{201c}{}\u{201d}", col.title));
-        })
-        .on_disabled_hover_text("Tasks can't be added to this column");
+    let resp = resp.on_disabled_hover_text("Tasks can't be added to this column");
     if resp.clicked() {
         if bs.adding == Some(col.key) {
             bs.adding = None;
@@ -1063,17 +1069,14 @@ fn add_field(ui: &mut egui::Ui, v: &View, col: &Column, bs: &mut BoardUi, out: &
     let field_id = crate::split::id("kanban_add_field");
     let (r, close) = ui
         .horizontal(|ui| {
-            let w = (ui.available_width() - 26.0).max(40.0);
+            let w = (ui.available_width() - 18.0 - ui.spacing().item_spacing.x).max(40.0);
             let r = ui.add(
                 egui::TextEdit::singleline(&mut bs.add_text)
                     .id(field_id)
                     .hint_text(format!("Add to {}\u{2026}", col.title))
                     .desired_width(w),
             );
-            let close = ui
-                .add(egui::Button::new(RichText::new("×").size(16.0)).frame(false))
-                .on_hover_text("Close (Esc)")
-                .clicked();
+            let close = icons::small_button(ui, Icon::Close, v.pal.muted, "Close (Esc)").clicked();
             (r, close)
         })
         .inner;
@@ -1119,7 +1122,7 @@ fn placeholder(ui: &mut egui::Ui, v: &View, col: &Column, w: f32, hovering: bool
     let text = match col.key {
         ColKey::Due(DueBucket::Overdue) => "Nothing overdue",
         _ if !col.accepts => "Nothing left this week",
-        ColKey::Status(Status::Done) => "Drop tasks here to complete them",
+        ColKey::Status(Status::Done) => "Drop here to complete",
         _ => "Drop tasks here",
     };
     let label = ui.painter().layout(text.to_owned(), v.small.clone(), c, r.width() - 12.0);
@@ -1353,7 +1356,7 @@ fn paint_card(
     let stroke = if v.selected == Some(t.id) {
         Stroke::new(1.5, v.pal.accent)
     } else {
-        Stroke::new(1.0, v.pal.border)
+        theme::divider(v.pal.border)
     };
     p.rect_stroke(rect, theme::radius(), stroke, StrokeKind::Inside);
 

@@ -1,8 +1,9 @@
 //! Shared calendar geometry for Calendar, Tasks and Plan.
 
 use chrono::{Datelike, NaiveDate};
-use eframe::egui::{self, pos2, vec2, Align2, Color32, FontId, Rect, Sense, Stroke, StrokeKind};
+use eframe::egui::{self, pos2, vec2, Align2, Color32, FontId, Rect, Sense};
 
+use crate::icons::{self, Icon};
 use crate::theme::{self, Palette};
 use crate::widgets;
 
@@ -54,6 +55,79 @@ pub fn weekday(ui: &egui::Ui, rect: Rect, name: &str, date: NaiveDate, today: Na
     p.text(number, Align2::CENTER_CENTER, date.day().to_string(), FontId::proportional(16.0), color);
 }
 
+/// Separate the columns only where cards can be dropped. The header and
+/// outer edges stay open in all three calendars.
+pub fn week_lines(p: &egui::Painter, body: Rect, days: usize, pal: &Palette) {
+    let line = theme::divider(pal.border);
+    for i in 1..days {
+        p.vline(body.left() + i as f32 * body.width() / days as f32, body.y_range(), line);
+    }
+    p.hline(body.x_range(), body.top(), line);
+}
+
+/// A narrow column fits only the symbol. Keep it centred under the date.
+pub fn add_button(ui: &egui::Ui, rect: Rect, id: egui::Id, tip: String) -> bool {
+    let resp = ui.interact(rect, id, Sense::click());
+    let p = ui.painter();
+    let vis = ui.visuals();
+    if resp.hovered() {
+        p.rect_filled(rect, theme::radius(), vis.widgets.hovered.weak_bg_fill);
+    }
+    let color = if resp.hovered() { vis.text_color() } else { vis.weak_text_color() };
+    let center = rect.center();
+    if rect.width() >= 56.0 {
+        icons::paint_sized(p, center - vec2(14.0, 0.0), Icon::Plus, color, 11.0);
+        p.text(center + vec2(7.0, 0.0), Align2::CENTER_CENTER, "Add", FontId::proportional(12.0), color);
+    } else {
+        icons::paint_sized(p, center, Icon::Plus, color, 12.0);
+    }
+    resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, ui.is_enabled(), &tip));
+    resp.on_hover_text(tip).clicked()
+}
+
+/// Keep all six weeks reachable when the toolbar or an open tray leaves
+/// too little room even for rows of dates alone.
+pub fn month_area<T>(ui: &mut egui::Ui, rect: Rect, id: &'static str, draw: impl FnOnce(&mut egui::Ui, Rect) -> T) -> T {
+    const MIN_HEIGHT: f32 = MONTH_HEADER + 6.0 * 24.0;
+    if rect.height() >= MIN_HEIGHT {
+        return draw(ui, rect);
+    }
+    let mut child = ui.new_child(egui::UiBuilder::new().max_rect(rect).id_salt(id));
+    child.shrink_clip_rect(rect);
+    egui::ScrollArea::vertical().min_scrolled_height(0.0).show(&mut child, |ui| {
+        let (_, grid) = ui.allocate_space(vec2(ui.available_width(), MIN_HEIGHT));
+        draw(ui, grid)
+    }).inner
+}
+
+/// Line the names up with the dates below. The baseline under each week
+/// leaves room for the entries to separate the columns.
+pub fn month_header(p: &egui::Painter, rect: Rect, monday: bool, pal: &Palette) {
+    let width = rect.width() / 7.0;
+    for (i, name) in super::weekday_names(monday).iter().enumerate() {
+        let x = rect.left() + i as f32 * width + 10.0;
+        p.text(pos2(x, rect.top() + MONTH_HEADER / 2.0), Align2::LEFT_CENTER, *name, theme::bold(11.5), pal.muted);
+    }
+    for week in 0..6 {
+        let y = rect.top() + MONTH_HEADER + week as f32 * (rect.height() - MONTH_HEADER) / 6.0;
+        p.hline(rect.x_range(), y, theme::divider(pal.border));
+    }
+}
+
+pub fn day_background(ui: &egui::Ui, rect: Rect, date: NaiveDate, selected: NaiveDate, hovered: bool) {
+    let vis = ui.visuals();
+    let fill = if date == selected {
+        theme::selected_fill(vis)
+    } else if hovered {
+        vis.widgets.hovered.weak_bg_fill
+    } else if super::is_weekend(date) {
+        vis.faint_bg_color
+    } else {
+        return;
+    };
+    ui.painter().rect_filled(rect.shrink(1.0), theme::radius(), fill);
+}
+
 /// Keep the count inside its own column even when a week is only 300 points wide.
 pub fn more_label(p: &egui::Painter, rect: Rect, count: usize, color: Color32) {
     let text = if rect.width() < 68.0 { format!("+{count}") } else { format!("+{count} more") };
@@ -91,13 +165,14 @@ impl MonthCell {
         } else {
             pal.muted.gamma_multiply(0.7)
         };
-        let label = if date.day() == 1 && rect.width() >= 80.0 { date.format("%b %-d").to_string() } else { date.day().to_string() };
+        let label = if !current && date.day() == 1 && rect.width() >= 80.0 { date.format("%b %-d").to_string() } else { date.day().to_string() };
         let font = if current { theme::bold(12.5) } else { FontId::proportional(12.5) };
         let number = p.layout_no_wrap(label, font, color);
         let center_y = rect.top() + DATE_HEIGHT.min(rect.height()) / 2.0;
-        let badge = Rect::from_center_size(pos2(rect.left() + 10.0 + number.size().x / 2.0, center_y), number.size() + vec2(8.0, 4.0));
+        let size = if current { vec2(22.0, 22.0) } else { number.size() + vec2(8.0, 4.0) };
+        let badge = Rect::from_center_size(pos2(rect.left() + 6.0 + size.x / 2.0, center_y), size);
         if current {
-            p.rect_filled(badge, theme::radius(), pal.accent);
+            p.circle_filled(badge.center(), 11.0, pal.accent);
         }
         p.galley(badge.center() - number.size() / 2.0, number, color);
 
@@ -124,20 +199,6 @@ impl MonthCell {
             cell.more_clicked = resp.on_hover_text("Show everything on this day").clicked();
         }
         cell
-    }
-}
-
-pub fn month_lines(p: &egui::Painter, grid: Rect, selected: Option<Rect>, pal: &Palette) {
-    let line = theme::divider(pal.border);
-    for c in 1..7 {
-        p.vline(grid.left() + c as f32 * grid.width() / 7.0, grid.y_range(), line);
-    }
-    for r in 1..6 {
-        p.hline(grid.x_range(), grid.top() + r as f32 * grid.height() / 6.0, line);
-    }
-    p.rect_stroke(grid, theme::radius(), Stroke::new(1.0, pal.border), StrokeKind::Inside);
-    if let Some(r) = selected {
-        p.rect_stroke(r.shrink(1.0), theme::radius(), Stroke::new(1.5, pal.accent), StrokeKind::Inside);
     }
 }
 

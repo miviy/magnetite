@@ -75,6 +75,46 @@ fn rendering_never_marks_anything_to_save() {
 }
 
 #[test]
+fn plan_hover_keeps_the_title_and_due_date_in_place() {
+    let (mut h, [a, _, _]) = setup();
+    let yesterday = add_days(h.st.today, -1);
+    let task = h.st.store.task_mut(a).unwrap();
+    task.title = "Long task title ".repeat(16);
+    task.due = Some(yesterday);
+    plan_on(&mut h, a, yesterday);
+    let row = row_id(a, Place::Carried(yesterday));
+    let bounds = h.rect(row);
+    let contents = |h: &Harness| {
+        h.texts.iter().filter(|(t, r)| {
+            bounds.contains(r.center()) && (t.starts_with("Long task") || t.starts_with("due "))
+        }).cloned().collect::<Vec<_>>()
+    };
+    let before = contents(&h);
+    assert_eq!(before.len(), 2);
+    h.pointer(bounds.center(), None);
+    h.settle();
+    assert!(h.has_widget(row.with("action")));
+    assert_eq!(contents(&h), before);
+}
+
+#[test]
+fn earlier_tasks_do_not_push_the_plan_past_the_sidebar() {
+    let mut h = Harness::new("plan_narrow", |ui, st| {
+        ui.set_max_size(vec2(318.0, 360.0));
+        show(ui, st);
+    });
+    let yesterday = add_days(h.st.today, -1);
+    let id = h.st.store.add_task(h.st.store.inbox_id(), "Task from yesterday");
+    plan_on(&mut h, id, yesterday);
+    set_span(&mut h, Span::Week);
+    let first = h.rect(EId::new("plan_week").with(("hdr", 0usize)));
+    let last = h.rect(EId::new("plan_week").with(("hdr", 6usize)));
+    assert!(first.left() >= 0.0);
+    assert!(last.right() <= 318.5);
+    assert!(h.shows("1 earlier"));
+}
+
+#[test]
 fn the_trays_plus_plans_a_task_on_the_selected_day() {
     let (mut h, [_, b, _]) = setup();
     let today = h.st.today;

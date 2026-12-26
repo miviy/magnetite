@@ -981,6 +981,7 @@ impl MagnetiteApp {
     /// Right-click options shared by every Tasks sidebar item.
     fn hide_menu(response: &egui::Response, st: &mut AppState, item: TaskNav) {
         response.context_menu(|ui| {
+            widgets::menu(ui);
             if ui.button("Hide from sidebar").clicked() {
                 st.settings.task_sidebar = st.settings.task_sidebar.with_shown(item, false);
                 st.settings_dirty = true;
@@ -1013,11 +1014,12 @@ impl MagnetiteApp {
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 let plus = icons::button(ui, Icon::Plus, false, "New list or folder");
                 egui::Popup::menu(&plus).show(|ui| {
-                    if ui.button("New list").clicked() {
+                    widgets::menu(ui);
+                    if icons::labeled_button(ui, Icon::Checklist, "New list").clicked() {
                         st.name_dialog = Some((NameDialog::NewList { folder: None }, String::new()));
                         ui.close();
                     }
-                    if ui.button("New folder").clicked() {
+                    if icons::labeled_button(ui, Icon::NewFolder, "New folder").clicked() {
                         st.name_dialog = Some((NameDialog::NewFolder, String::new()));
                         ui.close();
                     }
@@ -1064,6 +1066,7 @@ impl MagnetiteApp {
                 }
             }
             r.context_menu(|ui| {
+                widgets::menu(ui);
                 if ui.button("New list in folder").clicked() {
                     st.name_dialog = Some((NameDialog::NewList { folder: Some(fid) }, String::new()));
                     ui.close();
@@ -1150,6 +1153,7 @@ impl MagnetiteApp {
                 }
             }
             r.context_menu(|ui| {
+                widgets::menu(ui);
                 let mut ask = views::tags::menu(ui, &st.store, tag);
                 Self::move_items(ui, |dir| st.store.move_tag(tag, dir), i == 0, i + 1 == n);
                 ui.separator();
@@ -1211,6 +1215,7 @@ impl MagnetiteApp {
         let block = egui::Rect::from_min_max(r.rect.min, egui::pos2(r.rect.right(), ui.min_rect().bottom().max(r.rect.bottom())));
         reorder::drop_on_task_row(ui, st, || TaskRow::List(lid), r.rect, block, r.rect.left() + indent + widgets::NAV_ICON_X);
         r.context_menu(|ui| {
+            widgets::menu(ui);
             if ui.button("New folder in list").clicked() {
                 st.name_dialog = Some((NameDialog::NewTaskFolder { list: lid, task: None }, String::new()));
                 ui.close();
@@ -1264,7 +1269,8 @@ impl MagnetiteApp {
                 ui.close();
             }
             let can_delete = st.store.lists.len() > 1;
-            if ui.add_enabled(can_delete, egui::Button::new("Delete list…")).on_disabled_hover_text("You need at least one list").clicked() {
+            let delete = RichText::new("Delete list…").color(theme::current(ui).danger);
+            if ui.add_enabled(can_delete, egui::Button::new(delete)).on_disabled_hover_text("You need at least one list").clicked() {
                 let n = st.store.tasks.iter().filter(|t| t.list == lid).count();
                 st.confirm = Some(Confirm {
                     title: "Delete list?".into(),
@@ -1303,6 +1309,7 @@ impl MagnetiteApp {
             st.filter.clear();
         }
         r.context_menu(|ui| {
+            widgets::menu(ui);
             views::task_folder_menu(ui, st, list, folder);
             if ui.button("Hide folders from sidebar").clicked() {
                 let own = st.store.list(list).is_some_and(|l| l.own.sidebar_folders.is_some());
@@ -1327,62 +1334,61 @@ impl MagnetiteApp {
         // Empty space in the bar moves the window; the widgets keep their clicks.
         crate::chrome::title_bar_area(ui, integrated);
         let inset = crate::chrome::leading_inset(ui.ctx(), integrated);
-        let available = ui.available_width() - inset - crate::chrome::buttons_width(integrated);
-        let compact = available < 720.0 || (st.pomodoro.is_active() && available < 940.0);
-        let size = egui::vec2(ui.available_width(), ui.available_height().max(26.0));
+        let size = egui::vec2(ui.available_width(), ui.available_height().max(30.0));
         ui.allocate_ui_with_layout(size, Layout::left_to_right(Align::Center), |ui| {
             ui.add_space(4.0 + inset);
-            if crate::widgets::sidebar_toggle(ui, !st.focus_mode, &st.keymap.hint(Action::FocusMode)).clicked() {
+            if widgets::sidebar_toggle(ui, !st.focus_mode, &st.keymap.hint(Action::FocusMode)).clicked() {
                 st.focus_mode = !st.focus_mode;
             }
-            if !compact {
-                ui.add_space(4.0);
-                let (mark, _) = ui.allocate_exact_size(egui::Vec2::splat(21.0), egui::Sense::hover());
-                crate::app_icon::paint(ui, mark, &st.settings.app_icon);
-                ui.label(RichText::new("Magnetite").font(theme::bold(14.0)));
-            }
-            let search_w = if compact { 88.0 } else { (available * 0.4).clamp(320.0, 460.0) };
-            if !compact && st.settings.top_bar.search && !st.pomodoro.is_active() {
-                // Centre search when there is space, reserving the timer and window controls.
-                let centre = ui.max_rect().center().x - ui.next_widget_position().x - search_w * 0.5;
-                ui.add_space(centre.min(available - search_w - if st.settings.top_bar.split { 446.0 } else { 414.0 }).max(0.0));
-            }
-            let search_keys = st.keymap.hint(Action::Search);
+            // Measure the actual controls, including the running timer and
+            // native window buttons. Keep a strip of draggable title bar.
+            let left = ui.next_widget_position().x;
             let bar = st.settings.top_bar.clone();
-            let search = bar.search.then(|| search_button(ui, search_w, compact, (st.settings.tasks_section, st.settings.notes_section), &search_keys));
-            if search.as_ref().is_some_and(egui::Response::clicked) {
+            let mut controls = ui.new_child(egui::UiBuilder::new()
+                .max_rect(ui.available_rect_before_wrap())
+                .layout(Layout::right_to_left(Align::Center)));
+            crate::chrome::window_buttons(&mut controls, integrated);
+            if integrated && !cfg!(target_os = "macos") {
+                controls.add_space(6.0);
+            }
+            controls.spacing_mut().item_spacing.x = 2.0;
+            if icons::button(&mut controls, Icon::Gear, st.show_settings, &st.keymap.tip("Settings", Action::Settings)).clicked() {
+                st.show_settings = !st.show_settings;
+            }
+            if bar.split {
+                crate::split::button(&mut controls, st);
+            }
+            if st.settings.focus_timer || bar.save_status {
+                icons::separator(&mut controls);
+            }
+            controls.spacing_mut().item_spacing.x = 8.0;
+            if st.settings.focus_timer {
+                crate::pomodoro::compact(&mut controls, st);
+            }
+            if bar.save_status {
+                save_indicator(&mut controls, st);
+            }
+            let right = controls.next_widget_position().x;
+            if !bar.search || right - left < 32.0 {
+                return;
+            }
+            let center = ui.ctx().content_rect().center().x;
+            let room = (right - left - 20.0).max(30.0);
+            let ideal = (ui.max_rect().width() * 0.4).clamp(300.0, 460.0);
+            // Narrow the field symmetrically before shifting it left.
+            let width = ideal.min(((right - center - 16.0) * 2.0).max(188.0)).min(room);
+            let x = (center - width * 0.5).min(left + room - width).max(left);
+            ui.add_space(x - left);
+            let sections = (st.settings.tasks_section, st.settings.notes_section);
+            let search = search_button(ui, width, width < 300.0, sections, &st.keymap.hint(Action::Search));
+            if search.clicked() {
                 st.palette.toggle();
             }
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                crate::chrome::window_buttons(ui, integrated);
-                if integrated && !cfg!(target_os = "macos") {
-                    ui.add_space(6.0);
-                }
-                ui.spacing_mut().item_spacing.x = 2.0;
-                if icons::button(ui, Icon::Gear, st.show_settings, &st.keymap.tip("Settings", Action::Settings)).clicked() {
-                    st.show_settings = !st.show_settings;
-                }
-                if bar.split {
-                    crate::split::button(ui, st);
-                }
-                if st.settings.focus_timer || bar.save_status {
-                    icons::separator(ui);
-                }
-                ui.spacing_mut().item_spacing.x = 8.0;
-                if st.settings.focus_timer {
-                    crate::pomodoro::compact(ui, st);
-                }
-                if bar.save_status {
-                    save_indicator(ui, st);
-                }
-                #[cfg(test)]
-                if let Some(search) = &search {
-                    let gap = egui::Rect::from_min_max(
-                        search.rect.right_top(),
-                        egui::pos2(ui.next_widget_position().x, search.rect.bottom()),
-                    );
-                    ui.ctx().data_mut(|data| data.insert_temp(egui::Id::new("top_bar_test_gap"), gap));
-                }
+            #[cfg(test)]
+            ui.ctx().data_mut(|data| {
+                let gap = egui::Rect::from_min_max(search.rect.right_top(), egui::pos2(right, search.rect.bottom()));
+                data.insert_temp(egui::Id::new("top_bar_test_gap"), gap);
+                data.insert_temp(egui::Id::new("top_bar_search"), search.rect);
             });
         });
     }
@@ -1401,7 +1407,7 @@ impl MagnetiteApp {
                 _ => None,
             };
             let room = width - if compact { 162.0 } else { 260.0 } - if in_list.is_some() { 31.0 } else { 0.0 };
-            let font = egui::FontId::proportional(20.0);
+            let font = theme::bold(20.0);
             let title_text = fit_text(ui, &title, room.max(42.0), font.clone());
             ui.add(egui::Label::new(RichText::new(title_text).font(font)).truncate()).on_hover_text(title);
             if width >= 540.0 && st.selection == Selection::Smart(Smart::Today) && st.view() == ViewMode::List {
@@ -1414,7 +1420,7 @@ impl MagnetiteApp {
                 let sort_tip = format!("Sort tasks by {}", sorted.label().to_lowercase());
                 let sort = icons::button(ui, Icon::Sort, sorted != SortBy::Manual, &sort_tip);
                 egui::Popup::menu(&sort).show(|ui| {
-                    ui.set_min_width(140.0);
+                    widgets::menu(ui);
                     for option in SortBy::ALL {
                         if ui.selectable_label(option == sorted, option.label()).clicked() {
                             st.set_sort(option);
@@ -1439,7 +1445,7 @@ impl MagnetiteApp {
                 if compact {
                     let view = icons::menu_button(ui, shown.label(), "Task view");
                     egui::Popup::menu(&view).show(|ui| {
-                        ui.set_min_width(120.0);
+                        widgets::menu(ui);
                         for option in ViewMode::ALL {
                             if ui.selectable_label(option == shown, option.label()).clicked() {
                                 st.set_view(option);
@@ -1533,7 +1539,8 @@ impl MagnetiteApp {
             wants_detail = false;
         }
         let detail_replaces_sidebar = wants_detail && width < 700.0;
-        if !self.st.focus_mode && !detail_replaces_sidebar {
+        if !detail_replaces_sidebar {
+            let mut expanded = !self.st.focus_mode;
             let sidebar_id = egui::Id::new("sidebar");
             let preferred = self.st.settings.sidebar_width.clamp(160.0, sidebar_limit);
             let r = egui::Panel::left(sidebar_id)
@@ -1541,7 +1548,7 @@ impl MagnetiteApp {
                 .resizable(true)
                 .default_size(preferred)
                 .size_range(160.0..=sidebar_limit)
-                .show(ui, |ui| {
+                .show_collapsible(ui, &mut expanded, |ui| {
                     // The divider owns this space. Keep child layout and rounding
                     // from feeding a wider content rectangle back into PanelState.
                     let (_, bounds) = ui.allocate_space(ui.available_size());
@@ -1549,8 +1556,11 @@ impl MagnetiteApp {
                     content.shrink_clip_rect(bounds);
                     self.sidebar(&mut content);
                 });
-            let w = r.response.rect.width();
-            if w.round() != preferred.round() && ui.input(|i| i.pointer.primary_released()) {
+            // A slide never changes the saved divider position.
+            self.st.focus_mode = !expanded;
+            if let Some(w) = r.map(|r| r.response.rect.width()).filter(|w| {
+                expanded && w.round() != preferred.round() && ui.input(|i| i.pointer.primary_released())
+            }) {
                 self.st.settings.sidebar_width = w.round();
                 self.st.settings_dirty = true;
             }
@@ -1597,7 +1607,7 @@ impl MagnetiteApp {
         // So have the home pages (`home::page`).
         let own_inset = !detail_page && crate::home::shown(st);
         let inset = if st.section == Section::Notes || own_inset { 16 } else { theme::page_inset(width) };
-        let bottom = if ui.available_height() < 480.0 { 8 } else { 16 };
+        let bottom = if st.section == Section::Notes || ui.available_height() < 480.0 { 8 } else { 16 };
         egui::CentralPanel::default()
             .frame(egui::Frame::central_panel(ui.style()).inner_margin(egui::Margin { left: inset, right: inset, top: 8, bottom }))
             .show(ui, |ui| {
@@ -1620,13 +1630,17 @@ impl MagnetiteApp {
             let mut close = false;
             let mut confirmed = false;
             let adding_images = st.notes_ui.adding_images();
-            let modal = egui::Modal::new(egui::Id::new("confirm")).show(ctx, |ui| {
+            let modal = egui::Modal::new(egui::Id::new("confirm")).frame(widgets::dialog_frame(ctx)).show(ctx, |ui| {
                 let moving = matches!(c.action, ConfirmAction::MoveNote { .. });
-                ui.set_width(if moving { 420.0 } else { 340.0 });
-                ui.heading(&c.title);
-                ui.add_space(6.0);
-                ui.label(&c.message);
-                ui.add_space(12.0);
+                let width = if moving { 440.0 } else { 370.0 };
+                ui.set_width((ctx.content_rect().width() - 56.0).clamp(120.0, width));
+                ui.add(egui::Label::new(RichText::new(&c.title).font(theme::bold(18.0))).wrap());
+                ui.add_space(2.0);
+                egui::ScrollArea::vertical().max_height((ctx.content_rect().height() - 158.0).max(44.0)).show(ui, |ui| {
+                    ui.add(egui::Label::new(&c.message).wrap());
+                });
+                ui.add_space(14.0);
+                ui.spacing_mut().button_padding = egui::vec2(12.0, 6.0);
                 if let ConfirmAction::MoveNote { rel, copy_images, .. } = &mut c.action {
                     ui.horizontal_wrapped(|ui| {
                         close = ui.button("Cancel").clicked();
@@ -1641,15 +1655,13 @@ impl MagnetiteApp {
                     });
                     return;
                 }
-                ui.horizontal(|ui| {
-                    let danger = theme::current(ui).danger;
-                    let label = RichText::new(&c.confirm_label).color(widgets::contrast_text(danger));
-                    if ui.add(egui::Button::new(label).fill(danger).stroke(egui::Stroke::NONE)).clicked() {
-                        confirmed = true;
-                    }
-                    if ui.button("Cancel").clicked() {
-                        close = true;
-                    }
+                ui.with_layout(Layout::right_to_left(Align::Center).with_main_wrap(true), |ui| {
+                    let colors = theme::current(ui);
+                    let fill = if matches!(c.action, ConfirmAction::Archive(_)) { colors.accent } else { colors.danger };
+                    let label = RichText::new(&c.confirm_label).font(theme::bold(13.0)).color(widgets::contrast_text(fill));
+                    let action = egui::Button::new(label).min_size(egui::vec2(80.0, 31.0)).fill(fill).stroke(egui::Stroke::NONE);
+                    confirmed = ui.add(action).clicked();
+                    close = ui.button("Cancel").clicked();
                 });
                 if !matches!(c.action, ConfirmAction::QuitWithoutSaving) && ui.input(|i| i.key_pressed(Key::Enter)) {
                     confirmed = true;
@@ -1688,11 +1700,12 @@ impl MagnetiteApp {
             };
             let mut done = false;
             let mut cancel = false;
-            let modal = egui::Modal::new(egui::Id::new("name_dialog")).show(ctx, |ui| {
-                ui.set_width(320.0);
-                ui.heading(title);
+            let modal = egui::Modal::new(egui::Id::new("name_dialog")).frame(widgets::dialog_frame(ctx)).show(ctx, |ui| {
+                ui.set_width((ctx.content_rect().width() - 56.0).clamp(120.0, 350.0));
+                ui.label(RichText::new(title).font(theme::bold(18.0)));
                 ui.add_space(6.0);
-                let r = ui.add(egui::TextEdit::singleline(&mut text).hint_text("Name").desired_width(f32::INFINITY));
+                let r = ui.add(egui::TextEdit::singleline(&mut text).hint_text("Name")
+                    .margin(egui::Margin::symmetric(9, 7)).desired_width(f32::INFINITY));
                 if !r.has_focus() && !r.lost_focus() {
                     r.request_focus();
                 }
@@ -1706,8 +1719,13 @@ impl MagnetiteApp {
                     }
                 }
                 ui.add_space(10.0);
-                ui.horizontal(|ui| {
-                    if ui.add_enabled(usable(&text), egui::Button::new("OK")).clicked() {
+                ui.with_layout(Layout::right_to_left(Align::Center).with_main_wrap(true), |ui| {
+                    let action = match kind {
+                        NameDialog::NewList { .. } | NameDialog::NewFolder | NameDialog::NewTaskFolder { .. } | NameDialog::NewTag(_) => "Create",
+                        _ => "Rename",
+                    };
+                    ui.spacing_mut().button_padding = egui::vec2(12.0, 6.0);
+                    if ui.add_enabled(usable(&text), widgets::primary(ui, action)).clicked() {
                         done = true;
                     }
                     if ui.button("Cancel").clicked() {
@@ -2097,23 +2115,28 @@ fn undo_last_delete(st: &mut AppState) {
 /// `sections`: whether Tasks and Notes are on, so the hint names only what it searches.
 /// `keys`: the search shortcut as shown, or empty without one.
 fn search_button(ui: &mut egui::Ui, width: f32, compact: bool, sections: (bool, bool), keys: &str) -> egui::Response {
-    let (rect, resp) = ui.allocate_exact_size(egui::vec2(width, 30.0), egui::Sense::click());
+    let height = (ui.available_height() - 8.0).clamp(24.0, 30.0);
+    let (rect, resp) = ui.allocate_exact_size(egui::vec2(width, height), egui::Sense::click());
     resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, ui.is_enabled(), "Search"));
     if ui.is_rect_visible(rect) {
         let vis = ui.visuals();
-        let stroke = if resp.hovered() { vis.widgets.hovered.bg_stroke } else { vis.widgets.inactive.bg_stroke };
+        let stroke = ui.style().interact(&resp).bg_stroke;
         ui.painter().rect_filled(rect, theme::radius(), vis.extreme_bg_color);
         ui.painter().rect_stroke(rect, theme::radius(), egui::Stroke::new(1.0, stroke.color), egui::StrokeKind::Inside);
         let weak = vis.weak_text_color();
-        icons::paint_sized(ui.painter(), egui::pos2(rect.left() + 15.0, rect.center().y), Icon::Find, weak, 12.0);
+        if width < 84.0 {
+            icons::paint_sized(ui.painter(), rect.center(), Icon::Find, weak, 13.0);
+            return resp.on_hover_text("Search");
+        }
+        icons::paint_sized(ui.painter(), egui::pos2(rect.left() + 16.0, rect.center().y), Icon::Find, weak, 13.0);
         let hint = match (compact, sections) {
             (true, _) => "Search",
             (false, (true, false)) => "Search tasks and commands",
             (false, (false, true)) => "Search notes and commands",
             (false, _) => "Search tasks, notes and commands",
         };
-        let mut right = rect.right() - 6.0;
-        if !compact && !keys.is_empty() {
+        let mut right = rect.right() - 7.0;
+        if width >= 148.0 && !keys.is_empty() {
             let keys = ui.painter().layout_no_wrap(keys.to_owned(), egui::FontId::proportional(11.5), weak);
             if keys.size().x < width * 0.35 {
                 let size = keys.size() + egui::vec2(10.0, 4.0);
@@ -2124,8 +2147,8 @@ fn search_button(ui: &mut egui::Ui, width: f32, compact: bool, sections: (bool, 
             }
         }
         let font = egui::FontId::proportional(13.0);
-        let label = fit_text(ui, hint, right - rect.left() - 31.0, font.clone());
-        ui.painter().text(egui::pos2(rect.left() + 30.0, rect.center().y), egui::Align2::LEFT_CENTER, label, font, weak);
+        let label = fit_text(ui, hint, right - rect.left() - 33.0, font.clone());
+        ui.painter().text(egui::pos2(rect.left() + 32.0, rect.center().y), egui::Align2::LEFT_CENTER, label, font, weak);
     }
     resp.on_hover_text(if keys.is_empty() { "Search".to_owned() } else { format!("Search  {keys}") })
 }

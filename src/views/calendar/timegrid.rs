@@ -218,9 +218,9 @@ pub(super) fn show(ui: &mut egui::Ui, st: &mut AppState, cs: &CalState, rect: Re
         let hr = Rect::from_min_size(egui::pos2(left + day as f32 * col_w, rect.top()), egui::vec2(col_w, HDR));
         let resp = ui.interact(hr, crate::split::id(("magnetite.tg.hdr", day)), Sense::click());
         if date == cs.selected && days > 1 {
-            painter.rect_filled(hr, 0, pal.accent.gamma_multiply(0.08));
+            painter.rect_filled(hr.shrink(1.0), theme::radius(), theme::selected_fill(ui.visuals()));
         } else if resp.hovered() {
-            painter.rect_filled(hr, 0, ui.visuals().widgets.hovered.weak_bg_fill.gamma_multiply(0.5));
+            painter.rect_filled(hr.shrink(1.0), theme::radius(), ui.visuals().widgets.hovered.weak_bg_fill);
         }
         let name = names[date.weekday().num_days_from_monday() as usize];
         layout::weekday(ui, hr, name, date, st.today, pal);
@@ -321,14 +321,9 @@ pub(super) fn show(ui: &mut egui::Ui, st: &mut AppState, cs: &CalState, rect: Re
         grid(ui, st, cs, &geo, content, &layout, pal, acts);
     });
 
-    // Frame and separators over everything.
-    let stroke = theme::divider(pal.border);
-    for day in 0..days {
-        painter.vline(left + day as f32 * col_w, rect.y_range(), stroke);
-    }
-    painter.rect_stroke(rect, theme::radius(), Stroke::new(1.0, pal.border), StrokeKind::Inside);
-    painter.hline(rect.x_range(), strip.top(), stroke);
-    painter.hline(rect.x_range(), strip.bottom(), stroke);
+    let grid = Rect::from_min_max(egui::pos2(left, strip.top()), rect.max);
+    layout::week_lines(&painter, grid, days, pal);
+    painter.hline(grid.x_range(), strip.bottom(), theme::divider(pal.border));
     if let Some(day) = strip_drop {
         let r = Rect::from_min_size(egui::pos2(left + day as f32 * col_w, strip.top()), egui::vec2(col_w, strip_h));
         painter.rect_stroke(r.shrink(1.0), theme::radius(), Stroke::new(2.0, pal.accent), StrokeKind::Inside);
@@ -373,7 +368,6 @@ fn grid(ui: &mut egui::Ui, st: &mut AppState, cs: &CalState, geo: &Geo, content:
     let painter = ui.painter().clone();
     let text = ui.visuals().text_color();
     let line = theme::divider(pal.border);
-    let faint = Stroke::new(1.0, pal.border.gamma_multiply(0.32));
     let weekend = text.gamma_multiply(0.025);
 
     // Background, hour lines and labels.
@@ -397,7 +391,8 @@ fn grid(ui: &mut egui::Ui, st: &mut AppState, cs: &CalState, geo: &Geo, content:
             painter.text(egui::pos2(geo.left - 12.0, y), Align2::RIGHT_CENTER, label, FontId::proportional(11.0), pal.muted);
         }
         if geo.hour_h >= 40.0 {
-            painter.hline(geo.left..=content.right(), geo.y(h * 60 + 30), faint);
+            // Keep the half-hour reference without doubling the number of rules.
+            painter.hline(geo.left..=geo.left + 8.0, geo.y(h * 60 + 30), line);
         }
     }
 

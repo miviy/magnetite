@@ -86,8 +86,9 @@ const OUTLINE_ROW_H: f32 = 22.0;
 const OUTLINE_MIN_WIDTH: f32 = 900.0;
 /// Below this width the formatting controls get their own row in the note bar.
 const SHARED_BAR_MIN: f32 = 650.0;
-/// Room the formatting controls leave for the view controls and the note's name.
-const BAR_RIGHT_RESERVE: f32 = 280.0;
+/// Leave a readable filename and a gap after the formatting tools, even
+/// with all six view controls and the file extension showing.
+const BAR_RIGHT_RESERVE: f32 = 388.0;
 const UNTITLED: &str = "Untitled";
 /// Longest name a file may get (matches `store::sanitize_component`).
 const NAME_LIMIT: usize = 120;
@@ -1187,7 +1188,7 @@ fn sidebar_header(ui: &mut egui::Ui, st: &mut AppState, actions: &mut Vec<Action
     let default = st.settings.note_kind().note_format();
     let target = target_folder(st);
     ui.horizontal(|ui| {
-        let menu_w = 28.0;
+        let menu_w = icons::ICON_W;
         let w = (ui.available_width() - menu_w - ui.spacing().item_spacing.x).max(40.0);
         let nui = &mut st.notes_ui;
         let r = crate::widgets::search_field(ui, &mut nui.filter, "Filter notes", w);
@@ -1204,8 +1205,18 @@ fn sidebar_header(ui: &mut egui::Ui, st: &mut AppState, actions: &mut Vec<Action
         }
         r.on_hover_text("Show only notes whose name contains this text (Enter opens the first match, Esc clears)");
         let plus = icons::button(ui, Icon::Plus, false, "New note or document, notebook, folder, daily note or template");
-        egui::Popup::menu(&plus).show(|ui| new_menu(ui, [&new_note_keys, &open_file_keys], default, &target, &st.settings.daily_notebook(), actions));
+        egui::Popup::menu(&plus).show(|ui| {
+            actions_menu(ui, |ui| new_menu(ui, [&new_note_keys, &open_file_keys], default, &target, &st.settings.daily_notebook(), actions));
+        });
     });
+}
+
+/// The longer note menus can outgrow the window, especially when zoomed.
+/// Keep the last actions reachable and leave space for the popup frame.
+fn actions_menu(ui: &mut egui::Ui, items: impl FnOnce(&mut egui::Ui)) {
+    crate::widgets::menu(ui);
+    let height = (ui.ctx().content_rect().height() - 32.0).max(80.0);
+    egui::ScrollArea::vertical().max_height(height).show(ui, items);
 }
 
 const NEW_FILE_TIP: &str = "Choose a name and folder outside Magnetite. The extension sets the format, for example .md, .txt or .tex.";
@@ -1475,14 +1486,24 @@ fn paint_label(painter: &egui::Painter, pos: Pos2, name: &str, ext: Option<&str>
     painter.galley(egui::pos2(pos.x, y), galley, color);
 }
 
+/// Keep top-level names level with Home and Graph. Within the same inset
+/// there is room for both a disclosure chevron and the notebook icon.
+fn tree_mark(painter: &egui::Painter, origin: Pos2, open: Option<bool>, icon: Icon, color: Color32) {
+    if let Some(open) = open {
+        icons::disclosure(painter, origin + egui::vec2(7.0, 0.0), open, color);
+    }
+    icons::paint_sized(painter, origin + egui::vec2(22.0, 0.0), icon, color, 15.0);
+}
+
 /// A row being renamed: a text field in place of its name.
 fn rename_row(ui: &mut egui::Ui, e: &NoteEntry, rc: &RowCtx, r: &mut Rename, indent_x: f32, actions: &mut Vec<Action>) {
     let (rect, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), ROW_H), Sense::hover());
-    let icon_x = rect.left() + indent_x + 14.0;
-    icons::paint(ui.painter(), egui::pos2(icon_x + 8.0, rect.center().y), entry_icon(e), rc.pal.muted);
+    let origin = rect.left_center() + egui::vec2(indent_x, 0.0);
+    tree_mark(ui.painter(), origin, None, entry_icon(e), rc.pal.muted);
+    let label_x = origin.x + crate::widgets::NAV_LABEL_X;
     let edit_rect = Rect::from_min_max(
-        egui::pos2(icon_x + 20.0, rect.top() + 1.0),
-        egui::pos2((rect.right() - 4.0).max(icon_x + 60.0), rect.bottom() - 1.0),
+        egui::pos2(label_x - 2.0, rect.top() + 1.0),
+        egui::pos2((rect.right() - 4.0).max(label_x + 38.0), rect.bottom() - 1.0),
     );
     let id = egui::Id::new(RENAME_ID);
     if r.focus {
@@ -1545,7 +1566,7 @@ fn settings_item(ui: &mut egui::Ui, rel: &str, actions: &mut Vec<Action>) {
 
 fn tree_row(ui: &mut egui::Ui, e: &NoteEntry, rc: &RowCtx, rename: &mut Option<Rename>, actions: &mut Vec<Action>) {
     let width = ui.available_width();
-    let indent_x = 6.0 + e.depth as f32 * INDENT;
+    let indent_x = e.depth as f32 * INDENT;
     let is_notebook = e.is_notebook();
     let expanded = e.is_dir && (rc.filtering || rc.expanded.contains(&e.rel));
 
@@ -1609,14 +1630,10 @@ fn tree_row(ui: &mut egui::Ui, e: &NoteEntry, rc: &RowCtx, rename: &mut Option<R
             painter.rect_filled(rect, theme::radius(), vis.faint_bg_color);
         }
         let cy = rect.center().y;
-        let mut x = rect.left() + indent_x;
-        if e.is_dir {
-            icons::disclosure(painter, egui::pos2(x + 5.0, cy), expanded, rc.pal.muted);
-        }
-        x += 14.0;
+        let origin = rect.left_center() + egui::vec2(indent_x, 0.0);
         let icon_color = if is_open { rc.pal.accent } else { rc.pal.muted };
-        icons::paint(painter, egui::pos2(x + 8.0, cy), entry_icon(e), icon_color);
-        x += 22.0;
+        tree_mark(painter, origin, e.is_dir.then_some(expanded), entry_icon(e), icon_color);
+        let x = origin.x + crate::widgets::NAV_LABEL_X;
         let font = if is_notebook { theme::bold(14.0) } else { FontId::proportional(14.0) };
         let color = if is_open { vis.strong_text_color() } else { vis.text_color() };
         let right = paint_marks(painter, rect, e, rc);
@@ -1629,7 +1646,7 @@ fn tree_row(ui: &mut egui::Ui, e: &NoteEntry, rc: &RowCtx, rename: &mut Option<R
     if resp.double_clicked() {
         actions.push(Action::StartRename(e.rel.clone(), e.name.clone()));
     }
-    resp.context_menu(|ui| item_menu(ui, e, rc, None, actions));
+    resp.context_menu(|ui| actions_menu(ui, |ui| item_menu(ui, e, rc, None, actions)));
     if !rc.dragging {
         resp.on_hover_ui(|ui| row_tooltip(ui, e, rc));
     }
@@ -2114,24 +2131,27 @@ fn view_controls(ui: &mut egui::Ui, st: &mut AppState, pal: &Palette, wide: bool
     let keys = [rename_keys.as_str(), history_keys.as_str(), print_keys.as_str()];
     let mark_keys = [st.keymap.hint(Shortcut::PinNote), st.keymap.hint(Shortcut::StarNote)];
     egui::Popup::menu(&more).show(|ui| {
-        mark_items(ui, &note.rel, &st.notes.marks, [&mark_keys[0], &mark_keys[1]], actions);
-        ui.separator();
-        more_menu(ui, note, pal, tasks_on, pictures, st.settings.drawing.on, source, keys, actions);
+        actions_menu(ui, |ui| {
+            mark_items(ui, &note.rel, &st.notes.marks, [&mark_keys[0], &mark_keys[1]], actions);
+            ui.separator();
+            more_menu(ui, note, pal, tasks_on, pictures, st.settings.drawing.on, source, keys, actions);
+        });
     });
-    let tip = st.keymap.tip("Print or save as PDF", Shortcut::PrintNote);
-    if icons::button(ui, Icon::Print, false, &tip).clicked() {
-        actions.push(Action::Print);
+    // Print remains in the actions menu at every width.
+    if wide {
+        let tip = st.keymap.tip("Print or save as PDF", Shortcut::PrintNote);
+        if icons::button(ui, Icon::Print, false, &tip).clicked() {
+            actions.push(Action::Print);
+        }
     }
     let graph_tip = st.keymap.tip("Graph: this note and the notes linked to it", Shortcut::Graph);
     if icons::button(ui, Icon::Graph, false, &graph_tip).clicked() {
         actions.push(Action::ShowGraph);
     }
 
-    if format.has_outline() {
-        let shown = look.outline && wide;
+    if wide && format.has_outline() {
         let tip = if format == Format::Latex { "Show or hide the section outline" } else { "Show or hide the heading outline" };
-        let outline = ui.add_enabled_ui(wide, |ui| icons::button(ui, Icon::Outline, shown, tip)).inner;
-        if outline.on_disabled_hover_text("Outline (needs a wider window)").clicked() {
+        if icons::button(ui, Icon::Outline, look.outline, tip).clicked() {
             actions.push(Action::ToggleOutline);
         }
     }
@@ -2156,8 +2176,7 @@ fn location(ui: &mut egui::Ui, st: &mut AppState, pal: &Palette, actions: &mut V
     let rename_tip = st.keymap.tip("Rename", Shortcut::RenameNote);
     let Some(note) = st.open_note.as_ref() else { return };
     let nui = &mut st.notes_ui;
-    let room = ui.available_width() - 16.0;
-    if room < 72.0 {
+    if ui.available_width() < 88.0 {
         // No room for the name: renaming happens in the sidebar instead.
         if std::mem::take(&mut nui.title_focus) != TitleFocus::None {
             actions.push(Action::StartRename(note.rel.clone(), note.title().to_string()));
@@ -2166,6 +2185,7 @@ fn location(ui: &mut egui::Ui, st: &mut AppState, pal: &Palette, actions: &mut V
     }
     ui.add_space(12.0);
     format_chip(ui, note, st.settings.markdown_in_text, pal, actions);
+    let room = (ui.available_width() - 12.0).clamp(20.0, 320.0);
     let id = crate::split::id(TITLE_ID);
     let font = FontId::proportional(14.0);
     if nui.title_focus != TitleFocus::None {
@@ -2182,10 +2202,10 @@ fn location(ui: &mut egui::Ui, st: &mut AppState, pal: &Palette, actions: &mut V
             .margin(Margin::symmetric(4, 2))
             .hint_text(UNTITLED)
             .char_limit(NAME_LIMIT)
-            .desired_width((text_w + 4.0).clamp(20.0, room.min(320.0))),
+            .desired_width((text_w + 10.0).clamp(20.0, room)),
     );
     if r.hovered() && !r.has_focus() {
-        ui.painter().rect_stroke(r.rect, 4.0, Stroke::new(1.0, pal.border), egui::StrokeKind::Inside);
+        ui.painter().rect_stroke(r.rect, theme::radius(), Stroke::new(1.0, pal.border), egui::StrokeKind::Inside);
     }
     if r.lost_focus() {
         let escape = ui.input(|i| i.key_pressed(Key::Escape));
@@ -2280,6 +2300,7 @@ fn more_menu(
     if pictures && draw && ui.button("New drawing\u{2026}").on_hover_text("Goes in at the caret, and can be edited later").clicked() {
         actions.push(Action::InsertDrawing);
     }
+    ui.separator();
     let reveal = if ui.ctx().os() == egui::os::OperatingSystem::Mac { "Show in Finder" } else { "Show in file manager" };
     if ui.button(reveal).clicked() {
         actions.push(Action::Reveal(rel.to_string()));
@@ -2308,6 +2329,7 @@ fn more_menu(
             actions.push(Action::ChangeFormat(f));
         }
     });
+    ui.separator();
     let history = egui::Button::new("Version history").shortcut_text(history_keys);
     if ui.add(history).on_hover_text("See, compare and restore earlier versions of this note").clicked() {
         actions.push(Action::History);

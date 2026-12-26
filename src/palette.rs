@@ -548,8 +548,8 @@ const MAX_RESULTS: usize = 40;
 const NOTE_TEXT_LIMIT: usize = 20;
 const NOTE_TEXT_MIN_CHARS: usize = 3;
 const TEXT_SEARCH_DEBOUNCE: Duration = Duration::from_millis(180);
-const ROW_H: f32 = 28.0;
-const HEADER_H: f32 = 22.0;
+const ROW_H: f32 = 32.0;
+const HEADER_H: f32 = 28.0;
 
 /// Command palette state. Lives in `AppState::palette`.
 #[derive(Default)]
@@ -1548,13 +1548,13 @@ fn ui_frame(ctx: &egui::Context, st: &mut AppState, p: &mut Palette) -> bool {
     }
 
     let screen = ctx.content_rect();
-    let width = (screen.width() * 0.9).min(640.0);
+    let width = (screen.width() - 48.0).clamp(100.0, 640.0);
     let top = (screen.height() * 0.12).clamp(12.0, 96.0);
     let list_max_h = (screen.height() - top - 150.0).clamp(90.0, 440.0);
     let id = egui::Id::new("tempo_palette");
     let area = egui::Modal::default_area(id).anchor(Align2::CENTER_TOP, egui::vec2(0.0, top));
     let dark = ctx.global_style().visuals.dark_mode;
-    let frame = egui::Frame::popup(&ctx.global_style()).inner_margin(egui::Margin::same(10)).corner_radius(theme::card_radius());
+    let frame = egui::Frame::window(&ctx.global_style()).inner_margin(egui::Margin::same(12));
 
     let mut activate_idx: Option<usize> = None;
     let modal = egui::Modal::new(id)
@@ -1576,7 +1576,8 @@ fn ui_frame(ctx: &egui::Context, st: &mut AppState, p: &mut Palette) -> bool {
                     let (icon, _) = ui.allocate_exact_size(egui::vec2(20.0, 20.0), egui::Sense::hover());
                     crate::icons::paint_sized(ui.painter(), icon.center(), crate::icons::Icon::Find, pal.muted, 15.0);
                     let (scope, _) = parse_query(&p.query);
-                    let pill_w = if scope == Scope::All { 0.0 } else { 120.0 };
+                    let scoped = scope != Scope::All && ui.available_width() >= 260.0;
+                    let pill_w = if scoped { 120.0 } else { 0.0 };
                     let te = egui::TextEdit::singleline(&mut p.query)
                         .id(id.with("query"))
                         .hint_text(hint)
@@ -1585,7 +1586,7 @@ fn ui_frame(ctx: &egui::Context, st: &mut AppState, p: &mut Palette) -> bool {
                         .frame(egui::Frame::NONE)
                         .desired_width((ui.available_width() - pill_w).max(80.0));
                     let r = ui.add(te);
-                    if scope != Scope::All {
+                    if scoped {
                         crate::widgets::pill(ui, scope.label(), pal.accent);
                     }
                     r
@@ -1750,11 +1751,7 @@ fn result_row(ui: &mut egui::Ui, it: &Item, highlighted: bool, pal: &theme::Pale
     let text_color = ui.visuals().text_color();
     if highlighted {
         painter.rect_filled(rect, theme::radius(), pal.accent.gamma_multiply(if ui.visuals().dark_mode { 0.22 } else { 0.14 }));
-        painter.rect_filled(
-            Rect::from_min_size(rect.min + egui::vec2(0.0, 5.0), egui::vec2(3.0, rect.height() - 10.0)),
-            2,
-            pal.accent,
-        );
+
     }
 
     // Icon.
@@ -1775,12 +1772,12 @@ fn result_row(ui: &mut egui::Ui, it: &Item, highlighted: bool, pal: &theme::Pale
     }
 
     // Hint on the right.
-    let mut right = rect.right() - 8.0;
-    if !it.hint.is_empty() {
-        let g = painter.layout_no_wrap(it.hint.clone(), FontId::monospace(11.5), pal.muted);
+    let mut right = rect.right() - 12.0;
+    if !it.hint.is_empty() && rect.width() > 288.0 {
+        let g = painter.layout_no_wrap(it.hint.clone(), FontId::proportional(11.5), pal.muted);
         let pos = egui::pos2(right - g.size().x, rect.center().y - g.size().y * 0.5);
         let bg = Rect::from_min_size(pos, g.size()).expand2(egui::vec2(5.0, 2.0));
-        painter.rect(bg, 4, Color32::TRANSPARENT, Stroke::new(1.0, pal.border), egui::StrokeKind::Inside);
+        painter.rect_filled(bg, theme::radius() * 0.65, ui.visuals().widgets.inactive.weak_bg_fill);
         right = bg.left() - 8.0;
         painter.galley(pos, g, pal.muted);
     }
@@ -1813,7 +1810,19 @@ fn result_row(ui: &mut egui::Ui, it: &Item, highlighted: bool, pal: &theme::Pale
 fn footer(ui: &mut egui::Ui, pal: &theme::Palette, tasks: bool, notes: bool) {
     ui.horizontal(|ui| {
         let small = |s: &str| egui::RichText::new(s).small().color(pal.muted);
-        ui.label(small("↑ ↓ to move, Enter to open, Esc to close"));
+        let width = ui.available_width();
+        if width < 265.0 {
+            ui.label(small("Enter to open"));
+            return;
+        }
+        let (keys, _) = ui.allocate_exact_size(egui::vec2(26.0, 16.0), Sense::hover());
+        for (x, icon) in [(-6.5, crate::icons::Icon::ArrowUp), (6.5, crate::icons::Icon::ArrowDown)] {
+            crate::icons::paint_sized(ui.painter(), keys.center() + egui::vec2(x, 0.0), icon, pal.muted, 12.0);
+        }
+        ui.label(small("Move     Enter to open     Esc to close"));
+        if width < 530.0 {
+            return;
+        }
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             // Only the scopes of the sections that are on.
             let mut scopes = String::from("> commands");

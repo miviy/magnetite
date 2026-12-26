@@ -6,6 +6,22 @@ use eframe::egui::{self, Color32, RichText};
 use crate::model::{Priority, Task, TaskStore};
 use crate::theme::{self, Palette};
 
+/// Inset content from the edges of a modal, independently of popup menus.
+pub fn dialog_frame(ctx: &egui::Context) -> egui::Frame {
+    egui::Frame::window(&ctx.global_style())
+        .inner_margin(if ctx.content_rect().width() < 440.0 { 14 } else { 22 })
+}
+
+/// Room for action labels and submenu arrows. egui's default menu style
+/// removes almost all horizontal button padding.
+pub fn menu(ui: &mut egui::Ui) {
+    ui.set_min_width(172.0_f32.min((ui.ctx().content_rect().width() - 24.0).max(0.0)));
+    let spacing = ui.spacing_mut();
+    spacing.button_padding = egui::vec2(8.0, 3.0);
+    spacing.interact_size.y += 3.0;
+    spacing.item_spacing.y = 2.0;
+}
+
 /// Painted at the current display scale, with a larger keyboard and pointer target.
 /// `keys`: the focus mode shortcut as shown, or empty without one.
 pub fn sidebar_toggle(ui: &mut egui::Ui, shown: bool, keys: &str) -> egui::Response {
@@ -678,11 +694,12 @@ pub fn section_tab(ui: &egui::Ui, rect: egui::Rect, selected: bool, icon: crate:
     response.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::SelectableLabel, ui.is_enabled(), selected, label));
     let c = theme::current(ui);
     let p = ui.painter_at(rect);
-    let rect = rect.shrink2(egui::vec2(2.0, 0.0));
-    if selected {
-        p.rect_filled(rect, theme::radius(), c.surface);
-    } else if response.hovered() {
-        p.rect_filled(rect, theme::radius(), ui.visuals().widgets.hovered.weak_bg_fill);
+    let rect = rect.shrink2(egui::vec2(1.5, 0.0));
+    let active = ui.ctx().animate_bool_responsive(response.id.with("active"), selected);
+    let base = if response.hovered() { ui.visuals().widgets.hovered.weak_bg_fill } else { c.sidebar };
+    if response.hovered() || active > 0.0 {
+        let highlight = theme::mix(c.sidebar, c.accent, if ui.visuals().dark_mode { 0.16 } else { 0.12 });
+        p.rect_filled(rect, theme::radius(), theme::mix(base, highlight, active));
     }
     if response.has_focus() {
         p.rect_stroke(rect, theme::radius(), Stroke::new(1.0, c.accent), StrokeKind::Inside);
@@ -690,10 +707,10 @@ pub fn section_tab(ui: &egui::Ui, rect: egui::Rect, selected: bool, icon: crate:
     let color = if selected || response.hovered() { c.text } else { c.muted };
     let mut y = rect.center().y;
     if rect.height() > 40.0 {
-        crate::icons::paint_sized(&p, pos2(rect.center().x, y - 10.0), icon, if selected { c.accent } else { color }, 17.0);
+        crate::icons::paint_sized(&p, pos2(rect.center().x, y - 10.0), icon, theme::mix(color, c.accent, active), 18.0);
         y += 11.0;
     }
-    let font = FontId::proportional(12.5);
+    let font = FontId::proportional(if rect.width() < 48.0 { 11.5 } else { 12.5 });
     let mut job = egui::text::LayoutJob::single_section(label.to_owned(), egui::TextFormat::simple(font, color));
     job.wrap = egui::text::TextWrapping::truncate_at_width((rect.width() - 2.0).max(1.0));
     let galley = p.layout_job(job);

@@ -7,7 +7,9 @@ use eframe::egui::{RectAlign, RichText};
 use super::*;
 use crate::notes::count::Count;
 
-const HEIGHT: f32 = 18.0;
+// Centre the strip on the sidebar's last row, accounting for the page's
+// larger bottom inset. Give the counter and zoom buttons a full hit area.
+const HEIGHT: f32 = ROW_H - 4.0;
 
 /// What `reserve` laid out.
 pub(super) struct Strip {
@@ -22,7 +24,7 @@ pub(super) struct Strip {
 pub(super) fn reserve(ui: &mut egui::Ui, id: &str, st: &AppState, pal: &Palette, links: bool, actions: &mut Vec<Action>) -> Strip {
     let panel = egui::Panel::bottom(crate::split::id(id))
         .resizable(false)
-        .frame(egui::Frame::NONE.inner_margin(Margin { left: 0, right: 0, top: 4, bottom: 0 }));
+        .frame(egui::Frame::NONE.inner_margin(Margin { left: 0, right: 0, top: 7, bottom: 0 }));
     let laid_out = panel.show(ui, |ui| {
         let row = ui.available_rect_before_wrap();
         let mut free = Rect::from_min_size(row.min, egui::vec2(row.width(), HEIGHT));

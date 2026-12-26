@@ -9,8 +9,6 @@ use crate::customize::LayoutItem;
 /// The most of the window's height the section takes: it scrolls past that,
 /// so the notebooks keep their room.
 const MAX_SHARE: f32 = 0.3;
-/// Where its rows start, one step in from the caption.
-const ROW_X: f32 = 6.0 + INDENT;
 
 #[derive(Default)]
 pub(super) struct Section {
@@ -118,11 +116,10 @@ fn caption(ui: &mut egui::Ui, open: bool, count: usize, pal: &Palette) -> egui::
     resp.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::CollapsingHeader, true, open, label));
     if ui.is_rect_visible(rect) {
         crate::widgets::paint_item_bg(ui, rect, false, resp.hovered() || resp.has_focus());
-        let (painter, cy, x) = (ui.painter(), rect.center().y, rect.left() + 6.0);
-        icons::disclosure(painter, pos2(x + 5.0, cy), open, pal.muted);
-        icons::paint(painter, pos2(x + 22.0, cy), NoteNav::Starred.icon(), pal.muted);
+        let (painter, cy) = (ui.painter(), rect.center().y);
+        tree_mark(painter, rect.left_center(), Some(open), NoteNav::Starred.icon(), pal.muted);
         let color = ui.visuals().text_color();
-        painter.text(pos2(x + 36.0, cy), Align2::LEFT_CENTER, label, theme::bold(14.0), color);
+        painter.text(pos2(rect.left() + crate::widgets::NAV_LABEL_X, cy), Align2::LEFT_CENTER, label, theme::bold(14.0), color);
         painter.text(pos2(rect.right() - 9.0, cy), Align2::RIGHT_CENTER, count, FontId::proportional(12.0), pal.muted);
     }
     resp.on_hover_text("The notes you starred, wherever they are. Click to show or hide them.")
@@ -131,7 +128,7 @@ fn caption(ui: &mut egui::Ui, open: bool, count: usize, pal: &Palette) -> egui::
 /// A starred note. `rels`: the ones listed, in order.
 fn row(ui: &mut egui::Ui, e: &NoteEntry, rc: &RowCtx, rels: &[&str], rename: &mut Option<Rename>, actions: &mut Vec<Action>) {
     if let Some(r) = rename.as_mut().filter(|r| r.rel == e.rel) {
-        rename_row(ui, e, rc, r, ROW_X, actions);
+        rename_row(ui, e, rc, r, INDENT, actions);
         return;
     }
     let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), ROW_H), Sense::click_and_drag());
@@ -146,7 +143,7 @@ fn row(ui: &mut egui::Ui, e: &NoteEntry, rc: &RowCtx, rels: &[&str], rename: &mu
         if let Some(p) = note {
             let y = ui.ctx().pointer_interact_pos().map_or(rect.top(), |p| p.y);
             let after = crate::reorder::spot_at(rect, y, false) == crate::reorder::Spot::After;
-            crate::reorder::paint(ui, crate::reorder::line(rect, after, rect.left() + ROW_X + 14.0), rc.pal.accent);
+            crate::reorder::paint(ui, crate::reorder::line(rect, after, rect.left() + INDENT + 14.0), rc.pal.accent);
             if ui.input(|i| i.pointer.any_released()) {
                 egui::DragAndDrop::clear_payload(ui.ctx());
                 let beside = e.rel.clone();
@@ -167,7 +164,7 @@ fn row(ui: &mut egui::Ui, e: &NoteEntry, rc: &RowCtx, rels: &[&str], rename: &mu
     if resp.double_clicked() {
         actions.push(Action::RenameStarred(e.rel.clone(), e.name.clone()));
     }
-    resp.context_menu(|ui| item_menu(ui, e, rc, Some(rels), actions));
+    resp.context_menu(|ui| actions_menu(ui, |ui| item_menu(ui, e, rc, Some(rels), actions)));
     if !rc.dragging {
         resp.on_hover_ui(|ui| row_tooltip(ui, e, rc));
     }
@@ -176,9 +173,9 @@ fn row(ui: &mut egui::Ui, e: &NoteEntry, rc: &RowCtx, rels: &[&str], rename: &mu
 /// The note's icon and name, and the folder it is in at the right if both fit.
 fn paint_row(ui: &egui::Ui, rect: Rect, e: &NoteEntry, is_open: bool, pal: &Palette) {
     let (painter, cy) = (ui.painter(), rect.center().y);
-    let x = rect.left() + ROW_X + 14.0;
-    icons::paint(painter, pos2(x + 8.0, cy), entry_icon(e), if is_open { pal.accent } else { pal.muted });
-    let x = x + 22.0;
+    let origin = rect.left_center() + vec2(INDENT, 0.0);
+    tree_mark(painter, origin, None, entry_icon(e), if is_open { pal.accent } else { pal.muted });
+    let x = origin.x + crate::widgets::NAV_LABEL_X;
     let color = if is_open { ui.visuals().strong_text_color() } else { ui.visuals().text_color() };
     let font = FontId::proportional(14.0);
     let room = rect.right() - 6.0 - x;

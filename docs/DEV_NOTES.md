@@ -848,7 +848,7 @@ frame, which starts what was asked and takes in results. Nothing touches the net
   The Windows taskbar keeps the launch icon until Magnetite reopens (winit only replaces the
   small icon); Wayland desktops usually show the launcher's icon.
 - On macOS the icon is shrunk onto Apple's grid (the tile fills 824 of 1024) so it matches the
-  Dock. The title bar's mark and the Settings previews draw the same PNGs (`app_icon::paint`).
+  Dock. The Settings previews draw the same PNGs (`app_icon::paint`).
 - `packaging/icons/Magnetite.icns` is the Ink colourway for the bundle's Finder and Launchpad
   icon; `scripts/release_privacy.py` lists it among the bundle's files.
 - To add a colourway: a 256 px PNG with the same corner radius (22.5% of the side) and no

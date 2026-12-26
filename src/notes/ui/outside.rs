@@ -473,16 +473,16 @@ fn view_controls(ui: &mut egui::Ui, st: &mut AppState, wide: bool, actions: &mut
     let more = icons::button(ui, Icon::More, false, "Document actions");
     let print_keys = st.keymap.hint(Shortcut::PrintNote);
     let source = (format == Format::Markdown).then_some(st.settings.editor_markdown);
-    egui::Popup::menu(&more).show(|ui| more_menu(ui, doc, source, &print_keys, actions));
-    let tip = st.keymap.tip("Print or save as PDF", Shortcut::PrintNote);
-    if icons::button(ui, Icon::Print, false, &tip).clicked() {
-        actions.push(Action::Print);
+    egui::Popup::menu(&more).show(|ui| actions_menu(ui, |ui| more_menu(ui, doc, source, &print_keys, actions)));
+    if wide {
+        let tip = st.keymap.tip("Print or save as PDF", Shortcut::PrintNote);
+        if icons::button(ui, Icon::Print, false, &tip).clicked() {
+            actions.push(Action::Print);
+        }
     }
-    if format.has_outline() {
-        let shown = st.settings.editor_show_outline && wide;
+    if wide && format.has_outline() {
         let tip = if format == Format::Latex { "Show or hide the section outline" } else { "Show or hide the heading outline" };
-        let outline = ui.add_enabled_ui(wide, |ui| icons::button(ui, Icon::Outline, shown, tip)).inner;
-        if outline.on_disabled_hover_text("Outline (needs a wider window)").clicked() {
+        if icons::button(ui, Icon::Outline, st.settings.editor_show_outline, tip).clicked() {
             actions.push(Action::ToggleOutline);
         }
     }

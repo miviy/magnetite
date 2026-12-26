@@ -1,6 +1,6 @@
 //! The app icon. A few colourways of the Magnetite mark ship inside the
 //! binary (about 45 KB each); Settings > Appearance picks one. Only the
-//! chosen one is decoded for the window and its title bar; Settings decodes
+//! chosen one is decoded for the window; Settings decodes
 //! the others as small previews once its row is drawn.
 
 use eframe::egui;
@@ -74,8 +74,7 @@ pub fn apply(ctx: &egui::Context, id: &str) {
     ctx.send_viewport_cmd(egui::ViewportCommand::Icon(Some(std::sync::Arc::new(data))));
 }
 
-/// `id` as a texture for drawing inside the window: the title bar's mark and
-/// the previews in Settings. Made on first use (96 px, enough for 44 pt on a
+/// `id` as a texture for previews in Settings. Made on first use (96 px, enough for 44 pt on a
 /// 2x screen) and kept while the window is open.
 pub fn texture(ctx: &egui::Context, id: &str) -> Option<egui::TextureHandle> {
     let choice = find(id);
@@ -97,7 +96,7 @@ fn texture_key(id: &'static str) -> egui::Id {
 }
 
 /// Whether `texture` is one of the icon pictures (tests that look for a
-/// note's pictures skip the title bar's mark).
+/// note's pictures skip Settings previews).
 #[cfg(test)]
 pub fn is_icon_texture(ctx: &egui::Context, texture: egui::TextureId) -> bool {
     CHOICES.iter().any(|c| {

@@ -89,11 +89,6 @@ fn double_click_action(ctx: &egui::Context) {
     toggle_maximized(ctx);
 }
 
-/// Width taken by [`window_buttons`] (zero where the system draws them).
-pub fn buttons_width(integrated: bool) -> f32 {
-    if integrated && !cfg!(target_os = "macos") { 3.0 * BUTTON_W } else { 0.0 }
-}
-
 const BUTTON_W: f32 = 44.0;
 
 /// Minimize, maximize/restore and close at the right end of the top bar, for
