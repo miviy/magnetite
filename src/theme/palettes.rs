@@ -3,7 +3,7 @@
 //! mixed from them in `theme::visuals`, so a theme can't forget one.
 //!
 //! Besides Magnetite's own two, the themes use the colours of well-known
-//! open palettes, credited here and in `README.md`:
+//! open palettes, credited here and in `docs/credits.md`:
 //! * Catppuccin (Latte, Frappé, Macchiato, Mocha), MIT, github.com/catppuccin/catppuccin
 //! * Nord, MIT, github.com/nordtheme/nord
 //! * Dracula, MIT, github.com/dracula/dracula-theme
