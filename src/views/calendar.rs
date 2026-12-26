@@ -1271,7 +1271,9 @@ fn event_chip(ui: &mut egui::Ui, st: &mut AppState, e: &Entry, r: Rect, day: Nai
         acts.select_event = Some((e.id, at));
         acts.select_day = Some(day);
     }
-    resp.context_menu(|ui| planner::event_menu(ui, st, e.id, at));
+    resp.context_menu(|ui| {
+        planner::event_menu(ui, st, e.id, at);
+    });
 }
 
 /// The payload released over `resp`, if it is a `T`. (egui's own take
@@ -1591,7 +1593,9 @@ fn event_row(ui: &mut egui::Ui, st: &mut AppState, e: &Entry, day: NaiveDate, pa
         if r.clicked() {
             acts.select_event = Some((e.id, at));
         }
-        r.context_menu(|ui| planner::event_menu(ui, st, e.id, at));
+        r.context_menu(|ui| {
+            planner::event_menu(ui, st, e.id, at);
+        });
         // The place only when there is room for more than a sliver of it.
         if !place.is_empty() && ui.available_width() > 70.0 {
             ui.add(egui::Label::new(RichText::new(place).small().color(pal.muted)).truncate());

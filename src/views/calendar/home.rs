@@ -17,7 +17,7 @@ use crate::state::{priority_rank, AppState, Section, Selection};
 use crate::theme::Palette;
 use crate::widgets;
 
-/// Days shown under "Next 7 days", and after them under "Later this month".
+/// Days shown under "Next 7 days", and after them under "In 8 to 30 days".
 const WEEK: usize = 7;
 const LATER: usize = 23;
 /// Entries of a day, and tasks beside the days, shown before "Show all".
@@ -147,7 +147,7 @@ fn tasks(ui: &mut egui::Ui, st: &mut AppState, section: CalendarHome, tasks: &[(
     let shown = home::shown_of(tasks.len(), FEW, false);
     let due = if section == CalendarHome::Plan { Due::TimeOnly } else { Due::Shown };
     for &(id, done) in &tasks[..shown] {
-        home::task_row(ui, st, id, TaskLook { done, due, ..Default::default() }, pal);
+        home::task_row(ui, st, id, TaskLook { done, due, planned: section == CalendarHome::Plan, ..Default::default() }, pal);
     }
     if shown < tasks.len() {
         all |= home::more_button(ui, format!("Show all {}", tasks.len()), pal);
@@ -160,7 +160,7 @@ fn tasks(ui: &mut egui::Ui, st: &mut AppState, section: CalendarHome, tasks: &[(
             st.selection = Selection::Smart(smart);
             st.filter.clear();
         }
-        None => crate::views::home::open_plan(st),
+        None => crate::views::home::open_plan(ui.ctx(), st),
     }
 }
 
@@ -206,7 +206,7 @@ fn days_ahead(
 fn rows(ui: &mut egui::Ui, st: &mut AppState, entries: &[Entry], day: NaiveDate, pal: &Palette) {
     for e in entries {
         let Some(at) = e.event else {
-            let look = TaskLook { done: e.done, due: Due::Hidden, ghost: e.ghost, indent: TIME_W };
+            let look = TaskLook { done: e.done, due: Due::Hidden, ghost: e.ghost, indent: TIME_W, ..Default::default() };
             let rect = home::task_row(ui, st, e.id, look, pal);
             if let Some(time) = e.time {
                 let late = !e.done && !e.ghost && day.and_time(time) < st.now;
@@ -261,7 +261,7 @@ pub fn today_events(st: &AppState) -> Vec<EventItem> {
     events
 }
 
-/// Those events beside the tasks. A click shows one in the calendar.
+/// Those events beside the tasks. Opening one shows it in the calendar.
 pub fn event_rows(ui: &mut egui::Ui, st: &mut AppState, events: &[EventItem], pal: &Palette) {
     let shown = home::shown_of(events.len(), FEW, false);
     for e in &events[..shown] {
@@ -277,7 +277,8 @@ pub fn event_rows(ui: &mut egui::Ui, st: &mut AppState, events: &[EventItem], pa
 }
 
 /// An event: its time, colour and name, and how soon it is or where. A
-/// click selects it; returns whether it was clicked. `agenda`: on a row
+/// click selects it; returns whether it (or a copy) was opened, by a click
+/// or from its menu. `agenda`: on a row
 /// among tasks, whose marks are as wide as its own.
 fn event_row(ui: &mut egui::Ui, st: &mut AppState, e: &EventItem, agenda: bool, pal: &Palette) -> bool {
     let (_, rect) = ui.allocate_space(vec2(ui.available_width(), home::ROW_H));
@@ -315,6 +316,7 @@ fn event_row(ui: &mut egui::Ui, st: &mut AppState, e: &EventItem, agenda: bool, 
     if clicked {
         st.select_event(e.id, Some(e.at));
     }
-    resp.context_menu(|ui| planner::event_menu(ui, st, e.id, e.at));
-    clicked
+    let mut opened = clicked;
+    resp.context_menu(|ui| opened |= planner::event_menu(ui, st, e.id, e.at));
+    opened
 }

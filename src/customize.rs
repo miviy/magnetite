@@ -390,7 +390,7 @@ impl LayoutItem for CalendarHome {
         match self {
             CalendarHome::Today => "Today",
             CalendarHome::Week => "Next 7 days",
-            CalendarHome::Later => "Later this month",
+            CalendarHome::Later => "In 8 to 30 days",
             CalendarHome::Overdue => "Overdue tasks",
             CalendarHome::Plan => "Today's plan",
             CalendarHome::Undated => "Tasks without a date",

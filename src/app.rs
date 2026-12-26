@@ -4682,14 +4682,8 @@ mod entry_tests {
             assert!(w.shows(text), "{text}");
         }
         assert!(!w.shows("Someday thing"), "hidden until it is asked for");
-        // Its circle, left of the title.
-        let title = super::layout_tests::label_center(w.last.as_ref().unwrap(), "Late report");
         let line = w.app.st.store.tasks.iter().find(|t| t.title == "Late report").unwrap().id;
-        let width = w.ctx.fonts_mut(|f| f.layout_no_wrap("Late report".into(), egui::FontId::proportional(14.0), egui::Color32::WHITE).size().x);
-        let circle = title - egui::vec2(width / 2.0 + 17.0, 0.0);
-        w.frame(vec![Event::PointerMoved(circle)]);
-        w.press(circle, true);
-        w.press(circle, false);
+        w.click_circle("Late report");
         assert!(w.app.st.store.task(line).unwrap().is_done());
         w.frame(vec![]);
         assert!(w.shows("Late report"), "stays for a moment");
@@ -4786,7 +4780,90 @@ mod entry_tests {
         std::fs::remove_dir_all(root).unwrap();
     }
 
+    /// On today's plan a check mark is about today: a repeating task that is
+    /// done today opens again, and its next days stay as they are.
+    #[test]
+    fn a_planned_repeating_task_opens_again_on_the_home_pages() {
+        let (mut w, root) = home_window("plan-home");
+        let st = &mut w.app.st;
+        let id = st.store.add_task(st.store.inbox_id(), "Stretch");
+        let day = st.today + chrono::Duration::days(60);
+        let task = st.store.task_mut(id).unwrap();
+        task.due = Some(day);
+        task.recurrence = Some(model::Recurrence::simple(1, model::RecurUnit::Day));
+        let task = task.clone();
+        st.plan.plan(&task, st.today, None);
+        let done = |w: &Window| crate::views::home::planned(&w.app.st) == [(id, true)];
+        for section in [Section::Tasks, Section::Calendar] {
+            w.app.st.section = section;
+            w.app.st.settings.calendar_at_home = true;
+            w.frame(vec![]);
+            w.frame(vec![]);
+            let count = |w: &Window| w.app.st.store.task(id).unwrap().completions;
+            let before = count(&w);
+            w.click_circle("Stretch");
+            assert!(done(&w), "{section:?}");
+            assert_eq!(count(&w), before + 1);
+            let due = w.app.st.store.task(id).unwrap().due;
+            w.frame(vec![]);
+            w.click_circle("Stretch");
+            assert!(!done(&w), "{section:?}");
+            assert_eq!((count(&w), w.app.st.store.task(id).unwrap().due), (before + 1, due));
+        }
+        w.quit();
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn the_home_pages_lead_to_what_they_show() {
+        use crate::customize::{SidebarLayout, TaskHome};
+        let (mut w, root) = home_window("home-links");
+        let st = &mut w.app.st;
+        let find = |st: &AppState, title: &str| st.store.tasks.iter().find(|t| t.title == title).unwrap().id;
+        // The Important list takes in what has a high priority.
+        let id = find(st, "Someday thing");
+        st.store.task_mut(id).unwrap().priority = model::Priority::High;
+        w.frame(vec![]);
+        assert!(w.shows("Someday thing"));
+        // Completed tasks have no plan, so they show as a list.
+        let st = &mut w.app.st;
+        let id = find(st, "Pack a bag");
+        views::list::toggle_done_with_toast(st, id);
+        st.settings.view = ViewMode::Plan;
+        st.settings.task_home = SidebarLayout::from_items(&TaskHome::ALL.iter().map(|s| (*s, *s == TaskHome::Done)).collect::<Vec<_>>());
+        w.frame(vec![]);
+        w.click("Recently completed");
+        w.frame(vec![]);
+        assert_eq!((w.app.st.view(), w.app.st.settings.view), (ViewMode::List, ViewMode::Plan));
+        assert!(w.shows("Pack a bag"));
+        w.app.st.set_view(ViewMode::Plan);
+        assert_eq!(w.app.st.view(), ViewMode::Plan, "today's");
+        // An event's menu opens it in the calendar, where it can be edited.
+        w.app.st.settings.task_home = Default::default();
+        w.app.st.go_task_home();
+        w.frame(vec![]);
+        w.frame(vec![]);
+        w.pick("Open day", "Edit");
+        assert!(w.app.st.section == Section::Calendar && w.app.st.selected_event.is_some());
+        // Going to the home page closes it: it may cover the page.
+        w.click("Calendar");
+        w.frame(vec![]);
+        assert!(w.app.st.settings.calendar_at_home && w.app.st.selected_event.is_none());
+        w.quit();
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
     impl Window {
+        /// Click the circle left of a task's title on a home page.
+        fn click_circle(&mut self, title: &str) {
+            let at = super::layout_tests::label_center(self.last.as_ref().unwrap(), title);
+            let width = self.ctx.fonts_mut(|f| f.layout_no_wrap(title.into(), egui::FontId::proportional(14.0), egui::Color32::WHITE).size().x);
+            let circle = at - egui::vec2(width / 2.0 + 17.0, 0.0);
+            self.frame(vec![Event::PointerMoved(circle)]);
+            self.press(circle, true);
+            self.press(circle, false);
+        }
+
         /// Right-click `text` and pick `item` from its menu.
         fn pick(&mut self, text: &str, item: &str) {
             let pos = super::layout_tests::label_center(self.last.as_ref().unwrap(), text);

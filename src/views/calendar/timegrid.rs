@@ -587,7 +587,9 @@ fn event_block(ui: &mut egui::Ui, st: &mut AppState, geo: &Geo, seg: &Seg, (idx,
         acts.select_event = Some((id, at));
         acts.select_day = Some(add_days(geo.start, seg.day as i64));
     }
-    resp.context_menu(|ui| super::planner::event_menu(ui, st, id, at));
+    resp.context_menu(|ui| {
+        super::planner::event_menu(ui, st, id, at);
+    });
 }
 
 /// Title, then time, then place: each on its own line, and only the lines

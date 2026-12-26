@@ -78,7 +78,7 @@ fn find(st: &AppState, sections: &[TaskHome], lingering: &[Id]) -> Found {
                 }
             }
         }
-        if t.important {
+        if t.is_important() {
             important.push(t);
         }
         if t.is_deferred(today) {
@@ -125,6 +125,7 @@ pub fn planned(st: &AppState) -> Vec<(Id, bool)> {
 
 pub fn show(ui: &mut egui::Ui, st: &mut AppState) {
     let pal = theme::palette(ui, &st.settings);
+    let ctx = ui.ctx().clone();
     home::page(ui, "tasks_home", |ui| {
         let date = st.today.format("%A, %B %-d").to_string();
         home::header::<TaskHome>(ui, st, "Tasks", &date, &pal, None);
@@ -166,7 +167,7 @@ pub fn show(ui: &mut egui::Ui, st: &mut AppState) {
             TaskHome::Plan => {
                 let len = found.plan.len();
                 let plan = Tasks { first: found.plan[..home::shown_of(len, FEW, false)].to_vec(), len };
-                tasks(ui, st, section, &plan, "Open the Plan view", Due::TimeOnly, &pal, open_plan);
+                tasks(ui, st, section, &plan, "Open the Plan view", Due::TimeOnly, &pal, |st| open_plan(&ctx, st));
             }
             TaskHome::Events => {
                 if home::caption(ui, "Today's events", Some("Open the calendar"), &pal) {
@@ -187,12 +188,13 @@ fn go(st: &mut AppState, selection: Selection) {
 }
 
 /// Show today in the Plan view.
-pub fn open_plan(st: &mut AppState) {
+pub fn open_plan(ctx: &egui::Context, st: &mut AppState) {
     st.section = Section::Tasks;
     if st.selection == Selection::Home {
         go(st, Selection::Smart(Smart::Today));
     }
     st.set_view(ViewMode::Plan);
+    super::plan::show_today(ctx, st.today);
 }
 
 /// A caption, the first of its tasks, and the way to the rest.
@@ -201,7 +203,7 @@ fn tasks(ui: &mut egui::Ui, st: &mut AppState, section: TaskHome, list: &Tasks, 
     use crate::customize::LayoutItem;
     let mut all = home::caption(ui, section.label(), Some(tip), pal);
     for &(id, done) in &list.first {
-        home::task_row(ui, st, id, TaskLook { done, due, ..Default::default() }, pal);
+        home::task_row(ui, st, id, TaskLook { done, due, planned: section == TaskHome::Plan, ..Default::default() }, pal);
     }
     if list.len > list.first.len() {
         all |= home::more_button(ui, format!("Show all {}", list.len), pal);

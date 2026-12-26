@@ -806,7 +806,11 @@ impl AppState {
     }
 
     pub fn view(&self) -> ViewMode {
-        self.list_own().view.unwrap_or(self.settings.view)
+        match self.list_own().view.unwrap_or(self.settings.view) {
+            // The plan has no place for all that is completed.
+            ViewMode::Plan if self.selection == Selection::Smart(Smart::Completed) => ViewMode::List,
+            view => view,
+        }
     }
 
     pub fn sort(&self) -> SortBy {
@@ -844,8 +848,9 @@ impl AppState {
     }
 
     pub fn set_view(&mut self, view: ViewMode) {
-        // The home page has no views: show today's tasks that way.
-        if self.selection == Selection::Home {
+        // The home page has no views, and completed tasks have no plan:
+        // show today's tasks that way.
+        if self.selection == Selection::Home || view == ViewMode::Plan && self.selection == Selection::Smart(Smart::Completed) {
             self.selection = Selection::default();
         }
         self.set_shown(self.selection.within_list(), view, |o| &mut o.view, |s| &mut s.view);

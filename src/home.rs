@@ -50,8 +50,8 @@ pub fn shown(st: &AppState) -> bool {
 }
 
 /// A page that scrolls, its text centred and not too wide.
-pub fn page(ui: &mut Ui, salt: impl egui::AsIdSalt, add: impl FnOnce(&mut Ui)) {
-    egui::ScrollArea::vertical().id_salt(salt).auto_shrink([false, false]).show(ui, |ui| {
+pub fn page(ui: &mut Ui, id_salt: impl egui::AsIdSalt, add: impl FnOnce(&mut Ui)) {
+    egui::ScrollArea::vertical().id_salt(id_salt).auto_shrink([false, false]).show(ui, |ui| {
         let avail = ui.available_width();
         let inset = (f32::from(theme::page_inset(avail + 32.0)) - 16.0).max(0.0);
         let col = (avail - 2.0 * inset).min(PAGE_W);
@@ -380,6 +380,8 @@ pub struct TaskLook {
     pub due: Due,
     /// A later day of a repeating task: it can only be opened.
     pub ghost: bool,
+    /// On today's plan: its check mark is about today, like the Plan view's.
+    pub planned: bool,
     /// Room before the check mark (for a time, in an agenda).
     pub indent: f32,
 }
@@ -440,8 +442,11 @@ pub fn task_row(ui: &mut Ui, st: &mut AppState, id: Id, look: TaskLook, pal: &Pa
     if let Some(check) = check {
         let tip = if done { "Mark not done" } else { "Complete" };
         check.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::Checkbox, ui.is_enabled(), done, tip));
-        if check.on_hover_text(tip).clicked() && views::list::toggle_done_with_toast(st, id) {
-            linger(ui, id);
+        if check.on_hover_text(tip).clicked() {
+            let completed = if look.planned { views::plan::toggle_on(st, id, st.today) } else { views::list::toggle_done_with_toast(st, id) };
+            if completed {
+                linger(ui, id);
+            }
         }
     }
     let resp = resp.on_hover_cursor(CursorIcon::PointingHand);

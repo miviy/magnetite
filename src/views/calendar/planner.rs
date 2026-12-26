@@ -210,6 +210,11 @@ fn store_state(ctx: &egui::Context, st: &mut AppState, cs: CalState) {
 
 /// Show the home page, or go back to the days.
 pub fn set_home(st: &mut AppState, on: bool) {
+    if on {
+        // On a narrow window their details would cover it.
+        st.selected_task = None;
+        st.selected_event = None;
+    }
     if st.settings.calendar_at_home != on {
         st.settings.calendar_at_home = on;
         st.settings_dirty = true;
@@ -723,16 +728,19 @@ pub fn event_tooltip(ui: &mut egui::Ui, st: &AppState, id: Id, at: NaiveDateTime
     ui.label(RichText::new(hint).small().color(pal.muted));
 }
 
-/// Right-click menu of an event occurrence.
-pub fn event_menu(ui: &mut egui::Ui, st: &mut AppState, id: Id, at: NaiveDateTime) {
+/// Right-click menu of an event occurrence. Returns whether it opened the
+/// event or a copy of it.
+pub fn event_menu(ui: &mut egui::Ui, st: &mut AppState, id: Id, at: NaiveDateTime) -> bool {
     let Some(e) = st.events.event(id).cloned() else {
         ui.close();
-        return;
+        return false;
     };
+    let mut opened = false;
     ui.set_min_width(180.0);
     let read_only = st.events.is_read_only(e.calendar);
     if ui.button(if read_only { "Show details" } else { "Edit" }).clicked() {
         st.select_event(id, Some(at));
+        opened = true;
         ui.close();
     }
     if let Some(url) = ics::safe_link(&e.url) {
@@ -758,6 +766,7 @@ pub fn event_menu(ui: &mut egui::Ui, st: &mut AppState, id: Id, at: NaiveDateTim
         }
         let new = st.events.insert(copy);
         st.select_event(new, Some(at));
+        opened = true;
         ui.close();
     }
     if !read_only {
@@ -785,6 +794,7 @@ pub fn event_menu(ui: &mut egui::Ui, st: &mut AppState, id: Id, at: NaiveDateTim
             ui.close();
         }
     }
+    opened
 }
 
 /// Apply a change to an event occurrence. A repeating event first asks
