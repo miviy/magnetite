@@ -325,7 +325,7 @@ impl FolderStep {
                 ui.colored_label(ui.visuals().error_fg_color, e);
             }
             Ok(Target::New(_)) => {
-                ui.label(RichText::new("Magnetite will make this folder.").color(weak));
+                ui.label(RichText::new("This folder will be created when you finish setup.").color(weak));
                 if self.current.is_some() {
                     self.change_choices(ui);
                 } else {
@@ -748,12 +748,12 @@ impl Wizard {
     }
 
     fn folder_step(&mut self, ui: &mut egui::Ui) {
-        ui.heading("Your Magnetite folder");
+        ui.heading("Choose a folder");
         ui.add_space(6.0);
         ui.add(
             egui::Label::new(
-                "Magnetite keeps everything in one folder: your notes in Notes database, and your tasks, calendar, settings and exports \
-                 beside them. New notes always go into Notes database. It can be in Documents, a synced folder or another drive.",
+                "Keep your files together in Documents, a synced folder or another drive. New notes go in \
+                 Notes database.",
             )
             .wrap(),
         );
@@ -879,11 +879,11 @@ impl Wizard {
             ui.add_space(6.0);
         };
         let others = usize::from(s.calendar_section) + usize::from(s.notes_section);
-        toggle(ui, &mut s.tasks_section, others, Icon::Checklist, "Tasks", "Lists, due dates, reminders, repeating tasks, a board and a priority matrix, and a focus timer.");
+        toggle(ui, &mut s.tasks_section, others, Icon::Checklist, "Tasks", "Organize work in lists or boards, set reminders and start a focus timer.");
         let others = usize::from(s.tasks_section) + usize::from(s.notes_section);
-        toggle(ui, &mut s.calendar_section, others, Icon::Calendar, "Calendar", "Your days, weeks and months, with events and timed tasks. Imports .ics calendars.");
+        toggle(ui, &mut s.calendar_section, others, Icon::Calendar, "Calendar", "Plan events and timed tasks, or import a calendar from an .ics file.");
         let others = usize::from(s.tasks_section) + usize::from(s.calendar_section);
-        toggle(ui, &mut s.notes_section, others, Icon::Notebook, "Notes", "Markdown notes with links between them, images, a graph of how they connect and every earlier version kept.");
+        toggle(ui, &mut s.notes_section, others, Icon::Notebook, "Notes", "Write in Markdown, add images and see linked notes in a graph.");
     }
 
     fn guide(&mut self, ui: &mut egui::Ui) {
@@ -894,24 +894,24 @@ impl Wizard {
             if hint.is_empty() { String::new() } else { format!(" ({hint})") }
         };
         let items = [
-            (Icon::Find, format!("Search{}: find any task, note or event, and run any command by name.", key(Shortcut::Search))),
+            (Icon::Find, format!("Use Search{} to find a task, note or event, or run a command.", key(Shortcut::Search))),
             (
                 Icon::Check,
                 format!(
-                    "Add a task{} by typing it in plain words, like \u{201c}Essay draft fri 5pm !high #english\u{201d}. The date, time, priority and tags are picked out for you.",
+                    "Add a task{} with a date, priority and tag. Try \u{201c}Essay draft fri 5pm !high #english\u{201d}.",
                     key(Shortcut::NewTask)
                 ),
             ),
             (
                 Icon::Page,
-                format!("New note{}: it goes into Notes database and saves as you type. Earlier versions are kept, so nothing is lost.", key(Shortcut::NewNote)),
+                format!("Create a note{} and it saves as you type. You can revisit earlier versions.", key(Shortcut::NewNote)),
             ),
             (Icon::Link, "Type [[ in a note to link to another one. The graph shows how your notes connect.".to_owned()),
             (Icon::Calendar, "The calendar shows your events and timed tasks by day, week or month.".to_owned()),
             (
                 Icon::Gear,
                 format!(
-                    "Settings{} changes all of this, moves your Magnetite folder, and runs this welcome again (under Data). {} lists every shortcut.",
+                    "Open Settings{} to change your setup. {} lists all shortcuts.",
                     key(Shortcut::Settings),
                     match self.keys.hint(Shortcut::Help) {
                         h if h.is_empty() => "Help".to_owned(),
@@ -959,7 +959,7 @@ fn describe(request: &Request) -> String {
     match &request.action {
         Action::Bring(source, Mode::Move) => format!("Your notes and tasks move from {} into {to}.", shown(source.path())),
         Action::Bring(source, Mode::Copy) => format!("Your notes and tasks are copied from {} into {to}.", shown(source.path())),
-        Action::Fresh => format!("Magnetite makes a new folder at {to}."),
+        Action::Fresh => format!("Your files will be saved in a new folder at {to}."),
         Action::Use => match request.target {
             Target::Older(_) => format!("Magnetite uses {to}, sorting its files into folders."),
             _ => format!("Magnetite uses the folder at {to}."),
@@ -1048,7 +1048,6 @@ pub fn first_run_screen(ui: &mut egui::Ui, wizard: &mut Wizard) -> Option<Outcom
             ui.add_space(if compact { 6.0 } else { 20.0 });
             outcome = wizard.nav(ui);
         });
-        ui.add_space(24.0);
     });
     outcome
 }

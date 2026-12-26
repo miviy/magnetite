@@ -1211,8 +1211,7 @@ impl MagnetiteApp {
         // Another list goes before this one, or after it and its folders.
         let block = egui::Rect::from_min_max(r.rect.min, egui::pos2(r.rect.right(), ui.min_rect().bottom().max(r.rect.bottom())));
         reorder::drop_on_task_row(ui, st, || TaskRow::List(lid), r.rect, block, r.rect.left() + indent + widgets::NAV_ICON_X);
-        r.context_menu(|ui| {
-            widgets::menu(ui);
+        r.context_menu(|ui| widgets::actions_menu(ui, |ui| {
             if ui.button("New folder in list").clicked() {
                 st.name_dialog = Some((NameDialog::NewTaskFolder { list: lid, task: None }, String::new()));
                 ui.close();
@@ -1239,7 +1238,7 @@ impl MagnetiteApp {
                     }
                 });
             });
-            ui.menu_button("Move to folder", |ui| {
+            ui.menu_button("Move to folder", |ui| widgets::actions_menu(ui, |ui| {
                 if ui.add_enabled(folder.is_some(), egui::Button::new("(Top level)")).clicked() {
                     if let Some(l) = st.store.list_mut(lid) {
                         l.folder = None;
@@ -1255,7 +1254,7 @@ impl MagnetiteApp {
                         ui.close();
                     }
                 }
-            });
+            }));
             let siblings: Vec<Id> = st.store.lists_in(folder).iter().map(|l| l.id).collect();
             let (first, last) = (siblings.first() == Some(&lid), siblings.last() == Some(&lid));
             Self::move_items(ui, |dir| st.store.move_list(lid, dir), first, last);
@@ -1280,7 +1279,7 @@ impl MagnetiteApp {
                 });
                 ui.close();
             }
-        });
+        }));
     }
 
     /// A folder inside a list, under it.
@@ -1370,10 +1369,11 @@ impl MagnetiteApp {
                 return;
             }
             let center = ui.ctx().content_rect().center().x;
-            let room = (right - left - 20.0).max(30.0);
+            let end = right - 20.0;
+            let room = (end - left).max(30.0);
             let ideal = (ui.max_rect().width() * 0.4).clamp(300.0, 460.0);
             // Narrow the field symmetrically before shifting it left.
-            let width = ideal.min(((right - center - 16.0) * 2.0).max(188.0)).min(room);
+            let width = ideal.min(((end - center) * 2.0).max(188.0)).min(room);
             let x = (center - width * 0.5).min(left + room - width).max(left);
             ui.add_space(x - left);
             let sections = (st.settings.tasks_section, st.settings.notes_section);
@@ -1660,14 +1660,16 @@ impl MagnetiteApp {
                     confirmed = ui.add(action).clicked();
                     close = ui.button("Cancel").clicked();
                 });
-                if !matches!(c.action, ConfirmAction::QuitWithoutSaving) && ui.input(|i| i.key_pressed(Key::Enter)) {
-                    confirmed = true;
-                }
             });
+            // Don't reuse the Enter that opened the dialog from a menu.
+            if modal.is_top_modal && !matches!(c.action, ConfirmAction::QuitWithoutSaving | ConfirmAction::MoveNote { .. }) {
+                confirmed |= ctx.input(|i| i.key_pressed(Key::Enter));
+            }
             if modal.should_close() {
                 close = true;
             }
-            if confirmed {
+            // Enter on a focused Cancel also matches the dialog shortcut.
+            if confirmed && !close {
                 if matches!(c.action, ConfirmAction::QuitWithoutSaving) {
                     self.discard_on_exit = true;
                     ctx.send_viewport_cmd(egui::ViewportCommand::Close);
@@ -1733,7 +1735,7 @@ impl MagnetiteApp {
             if modal.should_close() {
                 cancel = true;
             }
-            if done && usable(&text) {
+            if done && !cancel && usable(&text) {
                 match kind {
                     NameDialog::NewList { folder } => {
                         let id = st.store.add_list(&text, folder);
@@ -2270,7 +2272,7 @@ mod layout_tests {
             }]);
         }
         let folder = frame(vec![]);
-        assert!(label_center(&folder, "Step 2 of 6").y < label_center(&folder, "Your Magnetite folder").y);
+        assert!(label_center(&folder, "Step 2 of 6").y < label_center(&folder, "Choose a folder").y);
     }
 
     #[test]
@@ -4526,6 +4528,35 @@ mod entry_tests {
     }
 
     #[test]
+    fn search_stays_centered_on_hover_and_still_when_saving() {
+        let root = std::env::temp_dir().join(format!("magnetite-search-position-{}", std::process::id()));
+        let mut w = Window::open(&root);
+        w.app.st.settings.top_bar.save_status = true;
+        let field = |w: &Window| w.ctx.data_mut(|d| {
+            let id = Id::new("top_bar_search");
+            let rect = d.get_temp::<Rect>(id).unwrap();
+            d.remove::<Rect>(id);
+            rect
+        });
+        for width in [1180.0, 1100.0, 940.0, 560.0] {
+            w.size.x = width;
+            w.app.st.settings_dirty = false;
+            w.frame(vec![]);
+            w.frame(vec![]);
+            let rect = field(&w);
+            if width >= 1100.0 {
+                assert!((rect.center().x - width * 0.5).abs() <= 1.0);
+            }
+            w.frame(vec![Event::PointerMoved(rect.center())]);
+            assert_eq!(field(&w), rect);
+            w.app.st.settings_dirty = true;
+            w.frame(vec![]);
+            assert_eq!(field(&w), rect);
+        }
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn settings_blocks_clicks_on_the_workspace_and_gives_search_escape_first() {
         let root = std::env::temp_dir().join(format!("magnetite-settings-modal-{}", std::process::id()));
         let mut w = Window::open(&root);
@@ -4643,6 +4674,22 @@ mod entry_tests {
         assert!(w.shows("Empty trash?"));
         w.click_text("Cancel");
         w.frame(vec![]);
+        assert_eq!(w.app.st.notes.trash_items().len(), 2);
+        // Tab to Cancel, then activate it with Enter. The dialog's default
+        // shortcut must not empty the trash behind the focused button.
+        w.click_text("Empty trash…");
+        w.frame(vec![]);
+        let cancel = super::layout_tests::label_center(w.last.as_ref().unwrap(), "Cancel");
+        let on_cancel = |w: &Window| w.ctx.memory(|m| m.focused())
+            .and_then(|id| w.ctx.read_response(id)).is_some_and(|r| r.rect.contains(cancel));
+        for _ in 0..6 {
+            if on_cancel(&w) { break; }
+            w.key(Key::Tab, Modifiers::NONE);
+        }
+        assert!(on_cancel(&w));
+        w.key(Key::Enter, Modifiers::NONE);
+        w.frame(vec![]);
+        assert!(w.app.st.confirm.is_none());
         assert_eq!(w.app.st.notes.trash_items().len(), 2);
         // Just one of them, from the icon at the end of its row.
         let row = super::layout_tests::label_center(w.last.as_ref().unwrap(), "Old list");
