@@ -1151,13 +1151,14 @@ impl NoteStore {
             Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
             other => other?,
         };
-        let past: Vec<((String, u64), SystemTime)> = names.into_iter().filter_map(|name| {
+        let past: Vec<((String, u64), u64, SystemTime)> = names.into_iter().filter_map(|name| {
             trash_deleted_at(&name).filter(|t| t.year() >= 2026 && *t <= cutoff.naive_local())?;
             let origin = fs::symlink_metadata(root.join(format!(".{name}.origin"))).ok().filter(|m| m.is_file())?;
             let path = root.join(&name);
             let meta = fs::symlink_metadata(&path).ok().filter(|m| m.is_file() || m.is_dir())?;
             let used = origin.modified().ok()?.max(last_change(path, &meta).ok()?);
-            (used <= cutoff.into()).then(|| ((name, file_identity(&meta)), used))
+            let id = file_identity(&meta);
+            (used <= cutoff.into()).then_some(((name, id), id, used))
         }).collect();
         crate::storage::trash::past_limit(&root.join(TRASH_CHECK), days, now, past)
     }
@@ -1880,6 +1881,7 @@ mod tests {
         let late = s.trash(&late).unwrap();
         fs::File::options().append(true).open(root.join(late)).unwrap().set_modified((day(2)).into()).unwrap();
         assert_eq!(expired(&s, 7, day(20)), both);
+        // Whatever is past the limit now is noted, also when it is up.
         assert_eq!(expired(&s, 7, day(20) + hour * 2), ["Essay.md", "Late.md", "Old"]);
         // Another limit, a clock set back and an unreadable note start over.
         assert!(expired(&s, 8, day(20) + hour * 4).is_empty());

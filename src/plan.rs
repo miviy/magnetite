@@ -316,8 +316,11 @@ impl Plan {
             entries.retain_mut(|e| {
                 let slot = e.slot.unwrap_or(index);
                 index += 1;
-                let Some(t) = tasks.get(&e.task) else { return trashed.contains(&e.task) && seen_here.insert(e.task) };
-                if !is_record(e, t) && latest.get(&e.task) != Some(day) { return false; }
+                let keep = match tasks.get(&e.task) {
+                    Some(t) => is_record(e, t) || latest.get(&e.task) == Some(day),
+                    None => trashed.contains(&e.task),
+                };
+                if !keep { return false; }
                 // Preserve the slots to the right of an archived item, even
                 // if the next archive happens after restarting Magnetite.
                 if slot > seen_here.len() { e.slot = Some(slot); }
@@ -564,6 +567,11 @@ mod tests {
         assert!(!p.prune(&s, &Default::default()), "nothing more to drop");
         assert!(!p.dirty);
         s.delete_task(t[1]);
+        // In the trash, it keeps its entry, and those after a gap their slot.
+        let mut gap = p.clone();
+        gap.days.values_mut().next().unwrap().insert(0, Entry { task: 999, seen: 0, repeats: false, slot: None });
+        assert!(gap.prune(&s, &[t[1]].into()));
+        assert_eq!(gap.day(day(13)).iter().map(|e| (e.task, e.slot)).collect::<Vec<_>>(), [(t[1], Some(1)), (t[0], Some(2))]);
         assert!(p.prune(&s, &Default::default()));
         assert_eq!(ids(&p, day(13)), [t[0]]);
     }

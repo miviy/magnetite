@@ -387,7 +387,7 @@ fn archive_records(st: &mut AppState, kind: Kind, ids: &HashSet<Id>, report: &mu
         if let Err(e) = st.task_history.record(&st.store) {
             report.warn(format!("Tasks saved, but could not update their history: {e}"));
         }
-        if let Ok(trashed) = st.storage.trashed_tasks() {
+        if let Ok(Some(trashed)) = st.storage.trashed_tasks() {
             st.plan.prune(&st.store, &trashed);
         }
         if let Err(e) = st.storage.save_plan(&mut st.plan) {

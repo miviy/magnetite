@@ -78,6 +78,9 @@ pub enum Item {
     Task {
         task: Task,
         list: String,
+        /// When the list was made: its id can be another list's by now.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        list_created: Option<NaiveDateTime>,
         /// The folder of the list; empty when loose in it.
         #[serde(default, skip_serializing_if = "String::is_empty")]
         folder: String,
@@ -96,6 +99,8 @@ pub enum Item {
     Event {
         event: Event,
         calendar: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        calendar_created: Option<NaiveDateTime>,
     },
     Calendar {
         calendar: Calendar,
@@ -108,7 +113,7 @@ impl Item {
         let list = store.list(task.list);
         let folder = task.folder.and_then(|f| list?.task_folder(f)).map(|f| f.name.clone()).unwrap_or_default();
         let tag_colors = colors_of(store, std::slice::from_ref(&task));
-        Item::Task { list: list.map(|l| l.name.clone()).unwrap_or_default(), folder, tag_colors, task }
+        Item::Task { list: list.map(|l| l.name.clone()).unwrap_or_default(), list_created: list.and_then(|l| l.created), folder, tag_colors, task }
     }
 
     pub fn list(store: &TaskStore, list: List, tasks: Vec<Task>) -> Self {
@@ -150,13 +155,13 @@ impl Item {
         }
     }
 
-    /// The highest id in it.
+    /// The highest id in it, or that of what it was in.
     pub fn last_id(&self) -> Id {
         let folders = match self {
             Item::List { list, .. } => list.folders.as_slice(),
             _ => &[],
         };
-        let inside = self.tasks().iter().flat_map(|t| [Some(t.id), t.folder]).flatten().chain(self.events().iter().map(|e| e.id));
+        let inside = self.tasks().iter().flat_map(|t| [Some(t.id), Some(t.list), t.folder]).flatten().chain(self.events().iter().flat_map(|e| [e.id, e.calendar]));
         inside.chain(folders.iter().map(|f| f.id)).fold(self.id(), Id::max)
     }
 }
@@ -258,7 +263,7 @@ impl Entry {
         let (kind, name, was_in, inside, day) = match &record.item {
             Item::Task { task, list, folder, .. } => (Kind::Task, &task.title, within(list, folder), 0, None),
             Item::List { list, folder, tasks, .. } => (Kind::List, &list.name, folder.clone(), tasks.len(), None),
-            Item::Event { event, calendar } => (Kind::Event, &event.title, calendar.clone(), 0, Some(event.start.date())),
+            Item::Event { event, calendar, .. } => (Kind::Event, &event.title, calendar.clone(), 0, Some(event.start.date())),
             Item::Calendar { calendar, events } => (Kind::Calendar, &calendar.name, String::new(), events.len(), None),
         };
         Self { key: Key { bin, key: record.key }, deleted: record.deleted, kind, name: name.clone(), was_in, inside, day }
@@ -370,8 +375,12 @@ impl<'a> Live<'a> {
     /// stays in the trash: it can be the only copy.
     fn has(&mut self, st: &'a AppState, item: &Item) -> bool {
         let parent = match item {
-            Item::List { list, .. } => st.store.list(list.id).is_some_and(|l| (&l.name, l.created, &l.folders) == (&list.name, list.created, &list.folders)),
-            Item::Calendar { calendar, .. } => st.events.calendar(calendar.id).is_some_and(|c| (&c.name, c.created) == (&calendar.name, calendar.created)),
+            Item::List { list, .. } => st.store.list(list.id).is_some_and(|l| {
+                List { folder: list.folder, archive_identity: list.archive_identity, ..l.clone() } == *list
+            }),
+            Item::Calendar { calendar, .. } => st.events.calendar(calendar.id).is_some_and(|c| {
+                Calendar { archive_identity: calendar.archive_identity, ..c.clone() } == *calendar
+            }),
             _ => true,
         };
         if !parent {
@@ -384,6 +393,8 @@ impl<'a> Live<'a> {
                 order: was.order,
                 keep_completed: was.keep_completed,
                 reminder_fired: was.reminder_fired,
+                // Restoring drops one that is over.
+                snoozed_until: live.snoozed_until.or(was.snoozed_until.filter(|at| *at <= st.now)),
                 ..live.clone()
             };
             as_was == *was
@@ -441,9 +452,9 @@ pub struct Restored {
 fn put_back(st: &mut AppState, item: Item) -> Restored {
     let now = st.now;
     match item {
-        Item::Task { task, list, folder, tag_colors } => restore_task(&mut st.store, task, &list, &folder, tag_colors, now),
+        Item::Task { task, list, list_created, folder, tag_colors } => restore_task(&mut st.store, task, (&list, list_created), &folder, tag_colors, now),
         Item::List { list, folder, tasks, tag_colors } => restore_list(&mut st.store, list, &folder, tasks, tag_colors, now),
-        Item::Event { event, calendar } => restore_event(&mut st.events, event, &calendar),
+        Item::Event { event, calendar, calendar_created } => restore_event(&mut st.events, event, (&calendar, calendar_created)),
         Item::Calendar { calendar, events } => restore_calendar(&mut st.events, calendar, events),
     }
 }
@@ -478,14 +489,15 @@ fn restore_colors(store: &mut TaskStore, colors: TagColors) {
     }
 }
 
-fn restore_task(store: &mut TaskStore, mut t: Task, list: &str, folder: &str, colors: TagColors, now: NaiveDateTime) -> Restored {
+fn restore_task(store: &mut TaskStore, mut t: Task, (list, created): (&str, Option<NaiveDateTime>), folder: &str, colors: TagColors, now: NaiveDateTime) -> Restored {
     restore_colors(store, colors);
     let mut ids = task_ids(store);
     t.id = ids.claim(t.id);
     store.next_id = ids.next;
-    let known = store.list(t.list).or_else(|| store.lists.iter().find(|l| l.name == list));
-    let found = known.map(|l| {
-        let folder = t.folder.and_then(|f| l.task_folder(f).or_else(|| l.folders.iter().find(|x| x.name == folder)));
+    let same = store.list(t.list).filter(|l| l.created == created);
+    let found = same.or_else(|| store.lists.iter().find(|l| l.name == list)).map(|l| {
+        // A folder's id means nothing in another list.
+        let folder = t.folder.and_then(|f| same.and_then(|l| l.task_folder(f)).or_else(|| l.folders.iter().find(|x| x.name == folder)));
         TaskPlace { list: l.id, folder: folder.map(|f| f.id) }
     });
     let place = found.unwrap_or_else(|| TaskPlace::list(store.inbox_id()));
@@ -548,12 +560,12 @@ fn event_ids(store: &EventStore) -> Ids {
     Ids { taken: taken.collect(), next: store.next_id }
 }
 
-fn restore_event(store: &mut EventStore, mut e: Event, calendar: &str) -> Restored {
+fn restore_event(store: &mut EventStore, mut e: Event, (calendar, created): (&str, Option<NaiveDateTime>)) -> Restored {
     let mut ids = event_ids(store);
     e.id = ids.claim(e.id);
     store.next_id = ids.next;
     let own = |c: &&Calendar| !c.read_only();
-    let known = store.calendar(e.calendar).filter(own).or_else(|| store.calendars.iter().filter(own).find(|c| c.name == calendar)).map(|c| c.id);
+    let known = store.calendar(e.calendar).filter(|c| own(c) && c.created == created).or_else(|| store.calendars.iter().filter(own).find(|c| c.name == calendar)).map(|c| c.id);
     e.calendar = known.unwrap_or_else(|| store.writable_default());
     // Imported again since: two events of a calendar never share a uid.
     if e.uid.is_empty() || store.events.iter().any(|x| x.calendar == e.calendar && x.uid == e.uid) {

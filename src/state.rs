@@ -433,22 +433,31 @@ impl AppState {
         // A missing or damaged task file is no evidence that the user
         // deleted every task. Keep both history and plan intact.
         if tasks_read {
-            if let Err(e) = task_history.compact(&store, |visit| {
-                storage.for_each_archived(|t| visit(&t))?;
-                storage.trash_records(crate::trash::Bin::Tasks, |r| r.item.tasks().iter().for_each(&mut *visit))
-            }) {
+            // Nor is a record in the trash that this version can't read.
+            let trashed = storage.trashed_tasks();
+            let tidied = if let Ok(None) = trashed { Ok(()) } else {
+                task_history.compact(&store, |visit| {
+                    storage.for_each_archived(|t| visit(&t))?;
+                    storage.trash_records(crate::trash::Bin::Tasks, |r| r.item.tasks().iter().for_each(&mut *visit)).map(drop)
+                })
+            };
+            if let Err(e) = tidied {
                 toasts.push(Toast { text: format!("Could not tidy the task history: {e}"), kind: ToastKind::Error, created: Instant::now(), undo: None });
             }
-            if let Ok(trashed) = storage.trashed_tasks() {
+            if let Ok(Some(trashed)) = trashed {
                 plan.prune(&store, &trashed);
             }
         }
         let mut st = Self::from_parts(storage, settings, store, events, task_history, note_order, note_marks);
         if events_read {
-            if let Err(e) = st.event_history.compact(&st.events, |visit| {
-                st.storage.for_each_archived_event(|e| visit(&e))?;
-                st.storage.trash_records(crate::trash::Bin::Calendar, |r| r.item.events().iter().for_each(&mut *visit))
-            }) {
+            let known = st.storage.trash_records(crate::trash::Bin::Calendar, |_| {});
+            let tidied = if let Ok(false) = known { Ok(()) } else {
+                st.event_history.compact(&st.events, |visit| {
+                    st.storage.for_each_archived_event(|e| visit(&e))?;
+                    st.storage.trash_records(crate::trash::Bin::Calendar, |r| r.item.events().iter().for_each(&mut *visit)).map(drop)
+                })
+            };
+            if let Err(e) = tidied {
                 toasts.push(Toast { text: format!("Could not tidy the event history: {e}"), kind: ToastKind::Error, created: Instant::now(), undo: None });
             }
         }
