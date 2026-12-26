@@ -400,6 +400,23 @@ fn theme_menu_fits_after_the_window_shrinks() {
 }
 
 #[test]
+fn a_partial_hex_edit_keeps_the_shared_accent() {
+    let mut window = Window::new("accent-hex", egui::vec2(1180.0, 760.0));
+    window.st.settings.accent = [17, 34, 51];
+    window.open_page(SettingsTab::Appearance);
+    window.click_label("#112233");
+    window.key(egui::Key::A, Modifiers::COMMAND);
+    window.type_text("#a1");
+    assert!(window.visible("#a1"));
+    assert_eq!(window.st.settings.accent, [17, 34, 51]);
+    assert!(window.st.settings.theme_colors.is_empty());
+    assert!(!window.st.settings_dirty);
+    window.type_text("d4b3");
+    assert_eq!(window.st.settings.theme_colors[theme::DEFAULT_DARK]["accent"], "#a1d4b3");
+    assert!(window.st.settings_dirty);
+}
+
+#[test]
 fn palette_import_needs_a_valid_colour_and_explicit_confirmation() {
     let mut window = Window::new("import-colours", egui::vec2(1180.0, 760.0));
     window.open_page(SettingsTab::Appearance);

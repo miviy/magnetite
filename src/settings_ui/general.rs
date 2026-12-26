@@ -388,7 +388,10 @@ fn accent_swatches(ui: &mut Ui, t: &Theme, current: Color32) -> Option<Color32> 
         ui.add_space(4.0);
         ui.allocate_ui_with_layout(egui::vec2(138.0, 28.0), egui::Layout::right_to_left(egui::Align::Center), |ui| {
             let mut value = current;
-            if colour_edit(ui, (t.id, Token::Accent.id()), &mut value).on_hover_text("Type an accent colour in hex").changed() {
+            colour_edit(ui, (t.id, Token::Accent.id()), &mut value).on_hover_text("Type an accent colour in hex");
+            // A partial hex edit changes the text, but must not replace
+            // a legacy accent shared by all themes with a per-theme override.
+            if value != current {
                 picked = Some(value);
             }
         });
