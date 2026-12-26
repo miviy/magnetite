@@ -260,7 +260,7 @@ fn board_lists<'a>(store: &'a TaskStore, sel: &Selection) -> Vec<&'a List> {
     match sel {
         Selection::List(id) | Selection::TaskFolder { list: id, .. } => store.list(*id).into_iter().collect(),
         Selection::Folder(f) => store.lists_in(Some(*f)),
-        Selection::Smart(_) | Selection::Tag(_) => {
+        Selection::Home | Selection::Smart(_) | Selection::Tag(_) => {
             let mut v = store.lists_in(None);
             for f in store.folders_sorted() {
                 v.extend(store.lists_in(Some(f.id)));

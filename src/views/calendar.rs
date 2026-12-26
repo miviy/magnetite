@@ -38,6 +38,7 @@ use crate::views::{self, DragTask};
 use crate::widgets;
 
 pub mod editor;
+pub mod home;
 pub mod planner;
 mod timegrid;
 pub(super) mod layout;

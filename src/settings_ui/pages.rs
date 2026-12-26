@@ -187,7 +187,10 @@ pub(super) const INDEX: &[Entry] = &[
     e(T::Layout, "Top bar", "Save status", "hide saving check mark indicator"),
     e(T::Layout, "Tasks sidebar", "Tasks sidebar", "hide reorder smart lists tags"),
     e(T::Layout, "Notes sidebar", "Notes sidebar", "hide reorder notebooks trash graph daily"),
-    e(T::Tasks, "Lists", "Open on startup", "smart list today first"),
+    e(T::Layout, "Tasks home page", "Tasks home page", "customize sections hide reorder dashboard overview today plan"),
+    e(T::Layout, "Calendar home page", "Calendar home page", "customize sections hide reorder dashboard overview agenda upcoming"),
+    e(T::Layout, "Notes home page", "Notes home page", "customize sections hide reorder dashboard overview pinned starred recent"),
+    e(T::Tasks, "Lists", "Open on startup", "smart list today first home page"),
     e(T::Tasks, "Lists", "Task view", "list board kanban matrix calendar"),
     e(T::Tasks, "Lists", "Sort by", "order due priority title"),
     e(T::Tasks, "Lists", "Show folders in the sidebar", "hide folders inside lists"),
@@ -201,7 +204,7 @@ pub(super) const INDEX: &[Entry] = &[
     e(T::Tasks, "Matrix", "Urgent when due within", "eisenhower days"),
     e(T::Tasks, "Completed tasks", "Show completed tasks", "done finished hide"),
     e(T::Tasks, "Completed tasks", "Archive completed after", "auto archive cleanup memory days never"),
-    e(T::Calendar, "Views", "Open in", "day week month"),
+    e(T::Calendar, "Views", "Open in", "day week month home page"),
     e(T::Calendar, "Views", "Weekends in Week view", "saturday sunday workweek"),
     e(T::Calendar, "Day and Week grid", "Scroll to", "start hour morning"),
     e(T::Calendar, "Day and Week grid", "Hour height", "zoom rows size"),
@@ -432,9 +435,13 @@ pub(super) fn reset(tab: SettingsTab, s: &mut Settings, d: &Settings) {
             s.focus_timer = d.focus_timer;
             s.task_sidebar = d.task_sidebar.clone();
             s.note_sidebar = d.note_sidebar.clone();
+            s.task_home = d.task_home.clone();
+            s.calendar_home = d.calendar_home.clone();
+            s.note_home = d.note_home.clone();
         }
         SettingsTab::Tasks => {
             s.startup_list = d.startup_list;
+            s.startup_task_home = d.startup_task_home;
             s.view = d.view;
             s.sort = d.sort;
             s.show_completed = d.show_completed;
@@ -452,6 +459,7 @@ pub(super) fn reset(tab: SettingsTab, s: &mut Settings, d: &Settings) {
         }
         SettingsTab::Calendar => {
             s.calendar_view = d.calendar_view;
+            s.calendar_at_home = d.calendar_at_home;
             s.calendar_weekends = d.calendar_weekends;
             s.calendar_day_start = d.calendar_day_start;
             s.calendar_hour_height = d.calendar_hour_height;

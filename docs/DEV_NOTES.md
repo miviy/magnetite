@@ -1568,6 +1568,30 @@ copies and syncs with the note and never loses its other half.
 * While the canvas is open, `NotesUi::drawing` counts as an open dialog: shortcuts, going
   back and changing the folder wait for it.
 
+## Home pages (`home.rs`, `views/home.rs`, `views/calendar/home.rs`, `notes/ui/home.rs`)
+
+* A home page is a list of sections: an enum per page in `customize.rs` (`TaskHome`,
+  `CalendarHome`, `NoteHome`) that implements `HomeSection`. The order and what is hidden are a
+  `SidebarLayout` in Settings (`task_home`, `calendar_home`, `note_home`), with the same rules as the
+  sidebars: ids are saved, unknown ones are skipped, and a new section appears with its default. A
+  hidden section that becomes shown by default needs a new id.
+* Each section belongs to the main column or the one beside it (`HomeSection::beside`), so an arrow
+  always moves something the user can see. `ALL` lists the main ones first. `home::columns` lays them
+  out, in one column below 700 pt. The Notes list has no end: what the user put before it takes the
+  whole width, and on a narrow page it comes last.
+* Callers pass only the sections with something in them. Those that say "Nothing due today" always
+  have something.
+* The Customize menu on the page and the groups in Settings > Layout are both `home::sections_list`.
+* **Tasks** is at home while `Selection::Home`. It is no list: `in_selection` is false for every
+  task and `set_view` leaves it for Today. Older versions can't read that selection, so `Resume` saves
+  the default one and a `home` flag beside it; do the same for any new variant.
+* **Calendar** is at home while `settings.calendar_at_home`. `calendar_view` keeps the last view, so
+  older versions open in it. Change it with `planner::set_home`.
+* Ids come from the `ui` the page is drawn in, never a fixed `Id::new`, so a page can be on screen
+  twice. Pages must fit in 350 pt.
+* A task checked off on a home page stays for `LINGER_SECS`, so the next row doesn't slide under the
+  pointer. That is the only repaint a page asks for.
+
 ## Folders inside lists
 
 * `model::Folder` holds lists. `model::TaskFolder` is a folder inside one list, kept in

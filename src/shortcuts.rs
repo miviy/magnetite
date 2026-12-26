@@ -361,7 +361,9 @@ pub enum Action {
     NewNote,
     /// Open a document from any folder.
     OpenFile,
-    /// The notes home page.
+    /// The home pages.
+    TasksHome,
+    CalendarHome,
     NotesHome,
     /// The note graph, centred on the open note.
     Graph,
@@ -424,6 +426,8 @@ impl Action {
         Self::NewTask,
         Self::NewNote,
         Self::OpenFile,
+        Self::TasksHome,
+        Self::CalendarHome,
         Self::NotesHome,
         Self::Graph,
         Self::GoBack,
@@ -504,6 +508,8 @@ impl Action {
             Self::NewTask => "new_task",
             Self::NewNote => "new_note",
             Self::OpenFile => "open_file",
+            Self::TasksHome => "tasks_home",
+            Self::CalendarHome => "calendar_home",
             Self::NotesHome => "notes_home",
             Self::Graph => "note_graph",
             Self::GoBack => "go_back",
@@ -594,6 +600,8 @@ impl Action {
             Self::NewTask => "New task",
             Self::NewNote => "New note",
             Self::OpenFile => "Open file\u{2026}",
+            Self::TasksHome => "Tasks home",
+            Self::CalendarHome => "Calendar home",
             Self::NotesHome => "Notes home",
             Self::Graph => "Note graph",
             Self::GoBack => "Back (in Notes)",
@@ -669,6 +677,8 @@ impl Action {
             Self::NewTask => "add create quick todo",
             Self::NewNote => "add create page document markdown",
             Self::OpenFile => "document load folder outside edit anywhere",
+            Self::TasksHome => "overview today week lists start",
+            Self::CalendarHome => "overview agenda today week start",
             Self::NotesHome => "all recent pinned starred notebooks overview start",
             Self::Graph => "map links connections backlinks network web mind brain",
             Self::GoBack | Self::GoForward => "previous next history navigate return",
@@ -713,6 +723,8 @@ impl Action {
             | Self::NewTask
             | Self::NewNote
             | Self::OpenFile
+            | Self::TasksHome
+            | Self::CalendarHome
             | Self::NotesHome
             | Self::Graph
             | Self::GoBack
@@ -765,9 +777,9 @@ impl Action {
     pub fn section(self) -> Option<crate::state::Section> {
         use crate::state::Section;
         match self {
-            Self::NewTask | Self::GoToTasks => Some(Section::Tasks),
+            Self::NewTask | Self::GoToTasks | Self::TasksHome => Some(Section::Tasks),
             Self::NewNote | Self::OpenFile | Self::GoToNotes | Self::NotesHome | Self::Graph | Self::GoBack | Self::GoForward => Some(Section::Notes),
-            Self::GoToCalendar => Some(Section::Calendar),
+            Self::GoToCalendar | Self::CalendarHome => Some(Section::Calendar),
             _ => match self.scope() {
                 Scope::Tasks | Scope::TaskList => Some(Section::Tasks),
                 Scope::Calendar => Some(Section::Calendar),
@@ -801,7 +813,7 @@ impl Action {
             Self::NewTask => &[ch!(CMD, N)],
             Self::NewNote => &[ch!(CMD_SHIFT, N)],
             Self::OpenFile => &[ch!(CMD, O)],
-            Self::NotesHome => &[],
+            Self::TasksHome | Self::CalendarHome | Self::NotesHome => &[],
             Self::Graph => &[ch!(CMD_SHIFT, G)],
             // As in browsers: ⌘[ and ⌘] on macOS (Option+arrows move by word
             // there), Alt+arrows elsewhere.

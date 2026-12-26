@@ -425,7 +425,7 @@ impl MagnetiteApp {
                 window: true,
                 tasks,
                 task_actions,
-                task_list: task_actions && st.view() == ViewMode::List
+                task_list: task_actions && st.selection != Selection::Home && st.view() == ViewMode::List
                     && Self::task_list_visible(ctx, st, width) && !views::list::is_renaming(ctx),
                 calendar: calendar && !typing && !st.palette.open && !st.cal.busy() && !egui::Popup::is_any_open(ctx),
                 note,
@@ -551,6 +551,11 @@ impl MagnetiteApp {
             Action::Graph => {
                 st.section = Section::Notes;
                 st.notes_ui.request_graph = true;
+            }
+            Action::TasksHome => st.go_task_home(),
+            Action::CalendarHome => {
+                st.section = Section::Calendar;
+                views::calendar::planner::set_home(st, true);
             }
             Action::NotesHome => {
                 st.section = Section::Notes;
@@ -876,9 +881,13 @@ impl MagnetiteApp {
                 let rect = egui::Rect::from_min_size(egui::pos2(x, row.top()), egui::vec2(width, height));
                 let tab = widgets::section_tab(ui, rect, st.section == section, icon, label);
                 if tab.on_hover_text(st.keymap.tip(label, action)).clicked() {
-                    if section == Section::Notes && st.section == section {
-                        // Already in Notes: to its home page.
-                        st.notes_ui.request_home = Some(String::new());
+                    if st.section == section {
+                        // Already there: to its home page.
+                        match section {
+                            Section::Tasks => st.go_task_home(),
+                            Section::Calendar => views::calendar::planner::set_home(st, true),
+                            Section::Notes => st.notes_ui.request_home = Some(String::new()),
+                        }
                     }
                     st.section = section;
                 }
@@ -913,6 +922,17 @@ impl MagnetiteApp {
         let counts = SidebarCounts::collect(st, &items);
         for (i, item) in items.into_iter().enumerate() {
             match item {
+                TaskNav::Home => {
+                    let mark = NavMark::Icon(item.icon(), None);
+                    let r = widgets::nav_row(ui, st.selection == Selection::Home, mark, item.label(), None, 0.0, pal.accent);
+                    let r = reorder::source(r, || SidebarDrag::TaskNav(item));
+                    if r.clicked() {
+                        st.go_task_home();
+                    }
+                    Self::hide_menu(&r, st, item);
+                    reorder::drop_on_task_row(ui, st, || TaskRow::Nav(item), r.rect, r.rect, r.rect.left() + widgets::NAV_ICON_X);
+                    r.on_hover_text(st.keymap.tip("What is due, planned and important, on one page", Action::TasksHome));
+                }
                 TaskNav::Smart(s) => {
                     let sel = Selection::Smart(s);
                     let count = counts.smart[s as usize];
@@ -1472,6 +1492,7 @@ impl MagnetiteApp {
     fn central(&mut self, ui: &mut egui::Ui) {
         let st = &mut self.st;
         match st.section {
+            Section::Tasks if st.selection == Selection::Home => views::home::show(ui, st),
             Section::Tasks => {
                 Self::tasks_header(ui, st);
                 match st.view() {
@@ -1566,14 +1587,16 @@ impl MagnetiteApp {
         // The note editor has its own reading margins. Size the other panes
         // from the space left after opening a task or event inspector.
         let width = ui.available_width();
-        let inset = if self.st.section == Section::Notes { 16 } else { theme::page_inset(width) };
+        // So have the home pages (`home::page`).
+        let own_inset = !detail_page && crate::home::shown(&self.st);
+        let inset = if self.st.section == Section::Notes || own_inset { 16 } else { theme::page_inset(width) };
         let bottom = if ui.available_height() < 480.0 { 8 } else { 16 };
         egui::CentralPanel::default()
             .frame(egui::Frame::central_panel(ui.style()).inner_margin(egui::Margin { left: inset, right: inset, top: 8, bottom }))
             .show(ui, |ui| {
                 if detail_page { detail(ui, &mut self.st); } else { self.central(ui); }
             });
-        if detail_page || self.st.section != Section::Tasks || self.st.view() != ViewMode::List {
+        if detail_page || self.st.section != Section::Tasks || self.st.view() != ViewMode::List || self.st.selection == Selection::Home {
             views::list::finish_pending_rename(ui.ctx(), &mut self.st);
         }
     }
@@ -4625,6 +4648,141 @@ mod entry_tests {
         w.click("Notes");
         assert!(w.app.st.open_note.is_none() && w.app.st.section == Section::Notes);
         assert_eq!(w.app.st.notes.read("Ideas.md").unwrap(), "One, two", "saved first");
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    /// A window on sample tasks, an event and a note, at the Tasks home page.
+    fn home_window(name: &str) -> (Window, PathBuf) {
+        let root = std::env::temp_dir().join(format!("magnetite-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let mut w = Window::open(&root);
+        let st = &mut w.app.st;
+        let list = st.store.inbox_id();
+        for (title, days) in [("Water plants", Some(0)), ("Late report", Some(-3)), ("Pack a bag", Some(2)), ("Someday thing", None)] {
+            let id = st.store.add_task(list, title);
+            st.store.task_mut(id).unwrap().due = days.map(|d| st.today + chrono::Duration::days(d));
+        }
+        let calendar = st.events.calendars.first().map_or(1, |c| c.id);
+        let start = st.today.and_hms_opt(0, 0, 0).unwrap();
+        let mut event = crate::events::Event::new(calendar, "Open day", start, start + chrono::Duration::days(1));
+        event.all_day = true;
+        st.events.insert(event);
+        st.notes.create_note("", "Ideas", crate::notes::format::Format::Markdown, "One").unwrap();
+        w.frame(vec![]);
+        w.click("Home");
+        w.frame(vec![]);
+        (w, root)
+    }
+
+    #[test]
+    fn the_tasks_home_page_shows_completes_and_opens_tasks() {
+        let (mut w, root) = home_window("tasks-home");
+        assert_eq!(w.app.st.selection, crate::state::Selection::Home);
+        for text in ["Water plants", "Late report", "Pack a bag", "Open day", "Next 7 days"] {
+            assert!(w.shows(text), "{text}");
+        }
+        assert!(!w.shows("Someday thing"), "hidden until it is asked for");
+        // Its circle, left of the title.
+        let title = super::layout_tests::label_center(w.last.as_ref().unwrap(), "Late report");
+        let line = w.app.st.store.tasks.iter().find(|t| t.title == "Late report").unwrap().id;
+        let width = w.ctx.fonts_mut(|f| f.layout_no_wrap("Late report".into(), egui::FontId::proportional(14.0), egui::Color32::WHITE).size().x);
+        let circle = title - egui::vec2(width / 2.0 + 17.0, 0.0);
+        w.frame(vec![Event::PointerMoved(circle)]);
+        w.press(circle, true);
+        w.press(circle, false);
+        assert!(w.app.st.store.task(line).unwrap().is_done());
+        w.frame(vec![]);
+        assert!(w.shows("Late report"), "stays for a moment");
+        w.time += 2.0;
+        w.frame(vec![]);
+        w.frame(vec![]);
+        assert!(!w.shows("Late report"));
+        w.click("Water plants");
+        assert!(w.app.st.selected_task.is_some() && w.app.st.selection == crate::state::Selection::Home);
+        w.quit();
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn home_pages_are_arranged_on_the_page_and_keep_it() {
+        use crate::customize::TaskHome;
+        let (mut w, root) = home_window("arrange-home");
+        w.click("Customize");
+        w.frame(vec![]);
+        // The name in the menu switches its section, and the menu stays.
+        assert!(w.shows("Main column"));
+        assert!(w.shows("Recently completed"));
+        w.click("Recently completed");
+        w.frame(vec![]);
+        assert!(w.shows("Main column"));
+        assert!(w.app.st.settings.task_home.shown::<TaskHome>().contains(&TaskHome::Done));
+        w.quit();
+        let w = Window::open(&root);
+        assert!(w.app.st.settings.task_home.shown::<TaskHome>().contains(&TaskHome::Done));
+        w.quit();
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn the_calendar_goes_home_and_back_to_its_days() {
+        let (mut w, root) = home_window("calendar-home");
+        w.click("Calendar");
+        w.frame(vec![]);
+        assert!(!w.app.st.settings.calendar_at_home, "opens as it always has");
+        w.click("Calendar");
+        w.frame(vec![]);
+        assert!(w.app.st.settings.calendar_at_home);
+        for text in ["Open day", "Water plants", "Pack a bag", "Overdue tasks", "Late report", "Someday thing"] {
+            assert!(w.shows(text), "{text}");
+        }
+        w.key(Key::M, Modifiers::NONE);
+        w.frame(vec![]);
+        assert!(!w.app.st.settings.calendar_at_home);
+        assert_eq!(w.app.st.settings.calendar_view, crate::model::CalendarView::Month);
+        // Changed in Settings while the calendar is open.
+        w.app.st.settings.calendar_view = crate::model::CalendarView::Day;
+        w.frame(vec![]);
+        assert_eq!(w.app.st.settings.calendar_view, crate::model::CalendarView::Day);
+        w.quit();
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    /// With every section hidden each page says so, and in a narrow window
+    /// nothing is drawn past its edge.
+    #[test]
+    fn home_pages_fit_and_come_back_when_everything_is_hidden() {
+        use crate::customize::{CalendarHome, HomeSection, NoteHome, SidebarLayout, TaskHome};
+        let (mut w, root) = home_window("narrow-home");
+        w.app.st.settings.calendar_at_home = true;
+        w.app.st.focus_mode = true;
+        w.size = egui::vec2(382.0, 600.0);
+        for section in [Section::Tasks, Section::Calendar, Section::Notes] {
+            w.app.st.section = section;
+            w.frame(vec![]);
+            w.frame(vec![]);
+            let past = w.last.as_ref().unwrap().shapes.iter().filter_map(|c| match &c.shape {
+                egui::epaint::Shape::Text(t) => Some((t.galley.text().to_owned(), t.galley.rect.right() + t.pos.x)),
+                _ => None,
+            });
+            let past: Vec<_> = past.filter(|(_, right)| *right > 382.0).collect();
+            assert!(past.is_empty(), "{section:?}: {past:?}");
+        }
+        fn none<S: HomeSection>() -> SidebarLayout {
+            SidebarLayout::from_items(&S::ALL.iter().map(|s| (*s, false)).collect::<Vec<_>>())
+        }
+        w.app.st.settings.task_home = none::<TaskHome>();
+        w.app.st.settings.calendar_home = none::<CalendarHome>();
+        w.app.st.settings.note_home = none::<NoteHome>();
+        for section in [Section::Tasks, Section::Calendar, Section::Notes] {
+            w.app.st.section = section;
+            w.frame(vec![]);
+            w.frame(vec![]);
+            assert!(w.shows("Every section of this page is hidden."), "{section:?}");
+            w.click("Show the default sections");
+            w.frame(vec![]);
+            assert!(!w.shows("Every section of this page is hidden."), "{section:?}");
+        }
+        w.quit();
         std::fs::remove_dir_all(root).unwrap();
     }
 

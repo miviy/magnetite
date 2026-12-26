@@ -12,18 +12,12 @@ use std::ops::Range;
 use eframe::egui::{pos2, vec2};
 
 use super::*;
+use crate::customize::NoteHome;
+use crate::home::{self as shared, shown_of, CAPTION_H, SECTION_GAP};
 
-/// The page's text is never wider than this.
-const PAGE_W: f32 = 980.0;
-/// From this width on, starred notes and notebooks go beside the notes.
-const RAIL_MIN: f32 = 700.0;
-const RAIL_W: f32 = 236.0;
-const RAIL_GAP: f32 = 36.0;
-const SECTION_GAP: f32 = 24.0;
 /// How far the fill of a hovered row goes past its text.
 const BLEED: f32 = 8.0;
 /// Heights in the list of notes.
-const CAPTION_H: f32 = 24.0;
 const NOTE_H: f32 = 52.0;
 const GROUP_GAP: f32 = 16.0;
 
@@ -200,12 +194,6 @@ fn stamp(t: NaiveDateTime, today: NaiveDate) -> String {
     }
 }
 
-/// How many of `len` items to show when only a `few` fit at first. One too
-/// many is shown rather than a "Show all" that takes its place.
-fn shown_of(len: usize, few: usize, all: bool) -> usize {
-    if all || len <= few + 1 { len } else { few }
-}
-
 // ---------------------------------------------------------------------------
 // The first words of notes
 // ---------------------------------------------------------------------------
@@ -350,22 +338,8 @@ pub(super) fn page(ui: &mut egui::Ui, st: &mut AppState) {
     home.words.start_frame(st.settings.markdown_in_text);
     let mut actions: Vec<Action> = Vec::new();
     // Each folder keeps its own scroll position.
-    egui::ScrollArea::vertical().id_salt(("notes_home", &home.folder)).auto_shrink([false, false]).show(ui, |ui| {
-        let avail = ui.available_width();
-        let inset = (f32::from(theme::page_inset(avail + 32.0)) - 16.0).max(0.0);
-        let col = (avail - 2.0 * inset).min(PAGE_W);
-        let pad = ((avail - col) / 2.0).max(0.0);
-        ui.horizontal_top(|ui| {
-            ui.spacing_mut().item_spacing.x = 0.0;
-            ui.add_space(pad);
-            ui.vertical(|ui| {
-                ui.spacing_mut().item_spacing = vec2(8.0, 4.0);
-                ui.set_width(col);
-                contents(ui, st, &mut home, &pal, &mut actions);
-                ui.add_space(32.0);
-            });
-        });
-    });
+    let salt = ("notes_home", home.folder.clone());
+    shared::page(ui, salt, |ui| contents(ui, st, &mut home, &pal, &mut actions));
     if home.words.late {
         ui.ctx().request_repaint();
     }
@@ -380,62 +354,37 @@ fn contents(ui: &mut egui::Ui, st: &AppState, home: &mut Home, pal: &Palette, ac
         ui.add_space(12.0);
         linking::problems_banner(ui, st, pal, actions);
     }
-    pinned(ui, st, home, pal, actions);
     let at_home = home.folder.is_empty();
     let starred: Vec<&NoteEntry> = if at_home { st.notes.starred().collect() } else { Vec::new() };
-    let outside = at_home && outside::any_recent(st);
-    let rail = at_home && !(starred.is_empty() && home.page.folders.is_empty() && !outside);
-    ui.add_space(SECTION_GAP);
-    if rail && ui.available_width() >= RAIL_MIN {
-        let w = ui.available_width() - RAIL_W - RAIL_GAP;
-        ui.horizontal_top(|ui| {
-            ui.spacing_mut().item_spacing.x = 0.0;
-            ui.vertical(|ui| {
-                ui.set_width(w);
-                notes(ui, st, home, pal, actions);
-            });
-            ui.add_space(RAIL_GAP);
-            ui.vertical(|ui| {
-                ui.spacing_mut().item_spacing = vec2(8.0, 0.0);
-                ui.set_width(RAIL_W);
-                let mut first = true;
-                let mut gap = |ui: &mut egui::Ui| if !std::mem::take(&mut first) { ui.add_space(SECTION_GAP) };
-                if !starred.is_empty() {
-                    gap(ui);
-                    stars(ui, st, &starred, &mut home.all_starred, pal, actions);
-                }
-                if !home.page.folders.is_empty() {
-                    gap(ui);
-                    folder_rows(ui, st, home, pal, actions);
-                }
-                if outside {
-                    gap(ui);
-                    outside::recent_section(ui, st, pal, actions);
-                }
-            });
-        });
+    // The page of a folder lists what is in it, whatever Home shows.
+    let shown = if at_home { st.settings.note_home.shown() } else { vec![NoteHome::Pinned, NoteHome::Notebooks, NoteHome::Notes] };
+    let sections: Vec<NoteHome> = shown
+        .into_iter()
+        .filter(|s| match s {
+            NoteHome::Pinned => !home.page.pinned.is_empty(),
+            // Says how to start when there are none.
+            NoteHome::Notes => true,
+            NoteHome::Starred => !starred.is_empty(),
+            NoteHome::Notebooks => !home.page.folders.is_empty(),
+            NoteHome::Outside => outside::any_recent(st),
+        })
+        .collect();
+    if sections.is_empty() {
+        if shared::nothing::<NoteHome>(ui, &st.settings, pal) {
+            actions.push(Action::HomeLayout(Default::default()));
+        }
         return;
     }
-    // One column: the notes come last, as their list can be long.
-    if !starred.is_empty() {
-        ui.scope(|ui| {
-            ui.spacing_mut().item_spacing.y = 0.0;
-            stars(ui, st, &starred, &mut home.all_starred, pal, actions);
-        });
-        ui.add_space(SECTION_GAP);
-    }
-    if !home.page.folders.is_empty() {
-        folder_tiles(ui, st, home, pal, actions);
-        ui.add_space(SECTION_GAP);
-    }
-    if outside {
-        ui.scope(|ui| {
-            ui.spacing_mut().item_spacing.y = 0.0;
-            outside::recent_section(ui, st, pal, actions);
-        });
-        ui.add_space(SECTION_GAP);
-    }
-    notes(ui, st, home, pal, actions);
+    ui.add_space(SECTION_GAP - 4.0);
+    // On a narrow page the notes come last, as their list can be long.
+    shared::columns(ui, &sections, Some(NoteHome::Notes), at_home, |ui, section| match section {
+        NoteHome::Pinned => pinned(ui, st, home, pal, actions),
+        NoteHome::Notes => notes(ui, st, home, pal, actions),
+        NoteHome::Starred => stars(ui, st, &starred, &mut home.all_starred, pal, actions),
+        NoteHome::Notebooks if ui.available_width() > shared::RAIL_W => folder_tiles(ui, st, home, pal, actions),
+        NoteHome::Notebooks => folder_rows(ui, st, home, pal, actions),
+        NoteHome::Outside => outside::recent_section(ui, st, pal, actions),
+    });
 }
 
 /// The caption of a part of the page.
@@ -483,7 +432,7 @@ fn header(ui: &mut egui::Ui, st: &AppState, folder: &str, count: usize, pal: &Pa
             ui.label(RichText::new(plural(count, "note")).size(13.0).color(pal.muted));
         }
     };
-    let mut buttons = |ui: &mut egui::Ui| {
+    let buttons = |ui: &mut egui::Ui, actions: &mut Vec<Action>| {
         let (target, place) = if folder.is_empty() { (None, target_folder(st)) } else { (Some(folder.to_owned()), folder.to_owned()) };
         let tip = if place.is_empty() { "A new note outside your notebooks".to_owned() } else { format!("A new note in \u{201c}{place}\u{201d}") };
         if ui.add(crate::widgets::primary(ui, "New note")).on_hover_text(st.keymap.tip(&tip, Shortcut::NewNote)).clicked() {
@@ -499,17 +448,20 @@ fn header(ui: &mut egui::Ui, st: &AppState, folder: &str, count: usize, pal: &Pa
             new_menu(ui, [&keys[0], &keys[1]], default, &target_folder(st), &st.settings.daily_notebook(), actions);
         });
     };
+    // The buttons first: a long name is cut short beside them.
+    shared::header_row(ui, |ui| {
+        if folder.is_empty() {
+            if let Some(layout) = shared::customize_button::<NoteHome>(ui, &st.settings) {
+                actions.push(Action::HomeLayout(layout));
+            }
+        }
+        if !narrow {
+            buttons(ui, actions);
+        }
+        ui.with_layout(Layout::left_to_right(Align::Center), name);
+    });
     if narrow {
-        ui.horizontal(name);
-        ui.horizontal_wrapped(buttons);
-    } else {
-        ui.horizontal(|ui| {
-            // The buttons first: a long name is cut short beside them.
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                buttons(ui);
-                ui.with_layout(Layout::left_to_right(Align::Center), name);
-            });
-        });
+        ui.horizontal_wrapped(|ui| buttons(ui, actions));
     }
 }
 
@@ -527,11 +479,8 @@ fn more_button(ui: &mut egui::Ui, len: usize, few: usize, all: &mut bool, pal: &
 
 fn pinned(ui: &mut egui::Ui, st: &AppState, home: &mut Home, pal: &Palette, actions: &mut Vec<Action>) {
     let Home { page, words, all_pinned, .. } = home;
-    if page.pinned.is_empty() {
-        return;
-    }
-    ui.add_space(SECTION_GAP - 4.0);
     caption(ui, "Pinned", pal);
+    ui.add_space(4.0);
     let shown = shown_of(page.pinned.len(), FEW_PINNED, *all_pinned);
     // Up to three share a wide page; more make a fourth column.
     let min_w = if shown <= 3 { 260.0 } else { 200.0 };
@@ -742,6 +691,7 @@ fn folder_tiles(ui: &mut egui::Ui, st: &AppState, home: &mut Home, pal: &Palette
     let entry = |n: usize| folders.get(n).and_then(|&(i, count)| Some((st.notes.entries.get(i)?, count)));
     let plain = (0..folders.len()).all(|n| entry(n).is_some_and(|(e, _)| !e.is_notebook()));
     caption(ui, if plain { "Folders" } else { "Notebooks" }, pal);
+    ui.add_space(4.0);
     card_grid(ui, shown_of(folders.len(), FEW_FOLDERS, home.all_folders), 170.0, 44.0, |ui, n, rect| {
         if let Some((e, count)) = entry(n) {
             let resp = ui.interact(rect, ui.id().with(("folder_tile", &e.rel)), Sense::click());

@@ -81,6 +81,9 @@ pub struct EventRef {
 /// What the task area is showing.
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum Selection {
+    /// The Tasks home page: no list in particular. Older versions can't read
+    /// it, so it is saved apart (`Resume::home`).
+    Home,
     Smart(Smart),
     List(Id),
     /// All lists inside a folder.
@@ -155,11 +158,19 @@ impl TaskFilter {
 #[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(default)]
 pub struct Resume {
+    #[serde(serialize_with = "save_selection")]
     selection: Selection,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    home: bool,
     task: Option<Id>,
     event: Option<EventRef>,
     day: Option<NaiveDate>,
     note: Option<String>,
+}
+
+fn save_selection<S: serde::Serializer>(selection: &Selection, out: S) -> Result<S::Ok, S::Error> {
+    let known = if *selection == Selection::Home { &Selection::default() } else { selection };
+    serde::Serialize::serialize(known, out)
 }
 
 /// Transient notification shown in the bottom-right corner.
@@ -414,7 +425,7 @@ impl AppState {
         st.integrated_title_bar = integrated_title_bar;
         if st.settings.start_section() == StartSection::Last {
             if let Some(last) = st.settings.resume.clone() {
-                st.selection = last.selection;
+                st.selection = if last.home { Selection::Home } else { last.selection };
                 st.selected_task = last.task;
                 st.selected_event = last.event;
                 st.cal.selected_day = last.day.filter(|day| {
@@ -461,7 +472,7 @@ impl AppState {
             store,
             plan: Default::default(),
             task_history,
-            selection: Selection::Smart(settings.startup_list),
+            selection: if settings.startup_task_home { Selection::Home } else { Selection::Smart(settings.startup_list) },
             settings,
             settings_dirty: false,
             events,
@@ -625,6 +636,14 @@ impl AppState {
 
     // ----- selection helpers ------------------------------------------
 
+    /// Show the Tasks home page.
+    pub fn go_task_home(&mut self) {
+        self.section = Section::Tasks;
+        self.selected_task = None;
+        self.selection = Selection::Home;
+        self.filter.clear();
+    }
+
     pub fn select_task(&mut self, id: Id) {
         self.selected_event = None;
         self.selected_task = Some(id);
@@ -665,6 +684,7 @@ impl AppState {
 
     pub fn selection_title(&self) -> String {
         match &self.selection {
+            Selection::Home => "Home".to_string(),
             Selection::TaskFolder { list, folder } => self.store.place_name(TaskPlace { list: *list, folder: Some(*folder) }),
             Selection::Smart(s) => s.label().to_string(),
             Selection::List(id) => self.store.list(*id).map(|l| l.name.clone()).unwrap_or_else(|| "List".into()),
@@ -705,6 +725,7 @@ impl AppState {
         }
         self.section.id().clone_into(&mut self.settings.last_section);
         self.settings.resume = Some(Resume {
+            home: self.selection == Selection::Home,
             selection: self.selection.clone(),
             task: self.selected_task,
             event: self.selected_event,
@@ -756,6 +777,8 @@ impl AppState {
     pub fn in_selection(&self, t: &Task) -> bool {
         let today = self.today;
         match &self.selection {
+            // It has no list of its own.
+            Selection::Home => false,
             Selection::Smart(Smart::Today) => {
                 !t.is_deferred(today) && t.due.is_some_and(|d| d <= today)
                     || t.is_done() && t.completed.is_some_and(|c| c.date() == today)
@@ -821,6 +844,10 @@ impl AppState {
     }
 
     pub fn set_view(&mut self, view: ViewMode) {
+        // The home page has no views: show today's tasks that way.
+        if self.selection == Selection::Home {
+            self.selection = Selection::default();
+        }
         self.set_shown(self.selection.within_list(), view, |o| &mut o.view, |s| &mut s.view);
     }
 
@@ -956,6 +983,7 @@ impl AppState {
             .iter()
             .filter(|t| !t.is_done())
             .filter(|t| match sel {
+                Selection::Home => false,
                 Selection::Smart(Smart::Today) => !t.is_deferred(today) && t.due.is_some_and(|d| d <= today),
                 Selection::Smart(Smart::Upcoming) => {
                     !t.is_deferred(today) && t.due.is_some_and(|d| d <= today + Duration::days(7))
@@ -1273,5 +1301,25 @@ pub fn priority_rank(p: Priority) -> u8 {
         Priority::Medium => 1,
         Priority::Low => 2,
         Priority::None => 3,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Older versions reject settings with a selection they don't know, so
+    /// the home page is saved beside one they do.
+    #[test]
+    fn where_i_left_off_saves_the_home_page_apart() {
+        let home = Resume { selection: Selection::Home, home: true, ..Default::default() };
+        let json = serde_json::to_value(&home).unwrap();
+        assert_eq!(json["selection"], serde_json::to_value(Selection::default()).unwrap());
+        let back: Resume = serde_json::from_value(json).unwrap();
+        assert!(back.home);
+        let list = Resume { selection: Selection::List(4), ..Default::default() };
+        let json = serde_json::to_string(&list).unwrap();
+        assert!(!json.contains("home"), "{json}");
+        assert_eq!(serde_json::from_str::<Resume>(&json).unwrap(), list);
     }
 }

@@ -693,7 +693,7 @@ pub(super) fn section_off(ui: &mut Ui, name: &str, on: &mut bool) {
 /// Rows with a switch, an icon and a name, for choosing which items show
 /// and in which order. The first `movable` rows can move up and down among
 /// themselves. Returns the change made.
-pub(super) fn order_list<T: crate::customize::LayoutItem>(
+pub(crate) fn order_list<T: crate::customize::LayoutItem>(
     ui: &mut Ui,
     id_salt: &str,
     rows: &[(T, bool)],
@@ -746,7 +746,7 @@ pub(super) fn order_list<T: crate::customize::LayoutItem>(
 
 /// A change made in an [`order_list`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum ListEdit {
+pub(crate) enum ListEdit {
     Toggle(usize),
     /// Swap with the row above.
     Up(usize),
