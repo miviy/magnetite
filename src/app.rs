@@ -5112,8 +5112,11 @@ mod entry_tests {
         assert!(w.row("110%").is_some());
         w.click("Reset");
         assert_eq!(w.ctx.zoom_factor(), 1.0);
+        // Leaving the controls starts the idle interval.
+        w.frame(vec![Event::PointerMoved(egui::pos2(300.0, 300.0))]);
+        w.frame(vec![]);
         w.time += 3.0;
-        w.frame(vec![Event::PointerGone]);
+        w.frame(vec![]);
         w.frame(vec![]);
         assert!(w.app.zoom_bar.is_none());
         assert!(w.row("100%").is_none());
