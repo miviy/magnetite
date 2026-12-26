@@ -777,7 +777,8 @@ frame, which starts what was asked and takes in results. Nothing touches the net
   The publish job checks the scanned digests before signing and screens generated notes.
   Investigate failures locally without posting matching strings. Run
   `python3 -B scripts/test_release_privacy.py` for the rule tests. Pull requests touching
-  release tooling also build and scan all four targets without publishing.
+  release tooling or `Cargo.toml` (so every release PR) also build and scan all four targets
+  without publishing.
 * **Check:** `curl` (HTTPS only, `-q`, limits; `feeds::system_tool`) fetches
   `releases/latest/download/<file>.minisig` and reads the version from its comment, for display
   only. No GitHub API, no JSON.

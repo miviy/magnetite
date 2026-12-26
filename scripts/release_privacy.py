@@ -102,7 +102,8 @@ def check_strings(data):
     text = data + b"\n" + b"\n".join(value[::2] for value in wide)
     if re.search(rb"(?i)[/\\](?:home|users|root|documents and settings)[/\\]", text):
         raise Blocked("home directory")
-    if re.search(rb"(?i)[\w.+-]@[\w.-]+\.[a-z]{2,}", text):
+    # No part of a domain is empty. A font's outlines can hold "@x..yz".
+    if re.search(rb"(?i)[\w.+-]@[\w-]+(?:\.[\w-]+)*\.[a-z]{2,}", text):
         raise Blocked("email address")
     hostname = socket.gethostname().lower().encode()
     if len(hostname) >= 6 and hostname in text.lower():
