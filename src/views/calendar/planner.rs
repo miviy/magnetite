@@ -261,7 +261,9 @@ pub fn central(ui: &mut egui::Ui, st: &mut AppState) {
         CalMode::Day | CalMode::Week => super::timegrid::show(ui, st, &cs, avail, start, days, &pal, &mut acts),
         CalMode::Month => {
             let g = gather(st, start, days, Scope::Planner);
-            super::month_grid(ui, st, &mut cs, avail, start, &g, &pal, &mut acts);
+            super::layout::month_area(ui, avail, "calendar_month", |ui, r| {
+                super::month_grid(ui, st, &mut cs, r, start, &g, &pal, &mut acts);
+            });
         }
     }
     ui.advance_cursor_after_rect(avail);
@@ -420,8 +422,12 @@ fn mini_month(ui: &mut egui::Ui, st: &mut AppState, cs: &mut CalState, pal: &Pal
         let (row, col) = (i / 7, i % 7);
         let r = Rect::from_min_size(egui::pos2(left + col as f32 * cell, rect.top() + (row + 1) as f32 * cell), egui::vec2(cell, cell));
         let resp = ui.interact(r, crate::split::id(("magnetite.mini", i)), Sense::click());
-        if in_range(d, vis_start, vis_days) && cs.mode != CalMode::Month && !at_home {
-            painter.rect_filled(r.shrink(1.0), theme::radius(), pal.accent.gamma_multiply(0.12));
+        if !at_home && cs.mode == CalMode::Week && in_range(d, vis_start, vis_days) && (d == vis_start || col == 0) {
+            // A single band for the visible week, split at a row boundary.
+            let remaining = vis_days - (d - vis_start).num_days() as usize;
+            let width = cell * remaining.min(7 - col) as f32;
+            let span = Rect::from_min_size(r.min, egui::vec2(width, cell));
+            painter.rect_filled(span.shrink(1.0), theme::radius(), pal.accent.gamma_multiply(0.12));
         }
         let c = r.center();
         let radius = cell * 0.42;
@@ -537,7 +543,7 @@ fn toggle_row(ui: &mut egui::Ui, on: bool, color: Color32, ring: bool, label: &s
             // Task due dates look like tasks: a ring.
             if on {
                 p.circle_filled(c, 6.0, color);
-                super::tick(p, c, 6.0, Color32::WHITE);
+                super::tick(p, c, 6.0, super::text_on(color));
             } else {
                 p.circle_stroke(c, 6.0, Stroke::new(1.4, color));
             }

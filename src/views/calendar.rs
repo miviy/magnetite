@@ -31,6 +31,7 @@ use eframe::egui::{
 
 use chrono::NaiveDateTime;
 
+use crate::icons::{self, Icon};
 use crate::model::{self, Id, Recurrence, Task};
 use crate::state::{priority_rank, AppState, Selection, Smart};
 use crate::theme::{self, Palette};
@@ -694,7 +695,7 @@ pub fn show(ui: &mut egui::Ui, st: &mut AppState) {
 
     let avail = ui.available_rect_before_wrap();
     let selected_rect = match cs.mode {
-        CalMode::Month => month_grid(ui, st, &mut cs, avail, start, &g, &pal, &mut acts),
+        CalMode::Month => layout::month_area(ui, avail, "task_month", |ui, r| month_grid(ui, st, &mut cs, r, start, &g, &pal, &mut acts)),
         CalMode::Week | CalMode::Day => week_view(ui, st, &cs, avail, start, &g, &pal, &mut acts),
     };
     ui.advance_cursor_after_rect(avail);
@@ -770,23 +771,24 @@ fn keyboard(ctx: &egui::Context, st: &AppState, cs: &mut CalState, monday: bool)
 }
 
 fn toolbar(ui: &mut egui::Ui, cs: &mut CalState, monday: bool, today: NaiveDate, pal: &Palette, g: &Gathered) {
-    let compact = ui.available_width() < 590.0;
+    let compact = ui.available_width() < 660.0;
     let navigation = |ui: &mut egui::Ui, cs: &mut CalState| {
+        ui.spacing_mut().item_spacing.x = 2.0;
         let (prev, next) = match cs.mode {
             CalMode::Month => ("Previous month (PgUp)", "Next month (PgDn)"),
             CalMode::Week | CalMode::Day => ("Previous week (PgUp)", "Next week (PgDn)"),
         };
-        if crate::icons::button(ui, crate::icons::Icon::Back, false, prev).clicked() {
+        if icons::button(ui, Icon::Back, false, prev).clicked() {
             cs.go(-1, monday);
         }
         let tip = format!("Jump to today, {} (T)", today.format("%A, %B %-d"));
-        if crate::icons::text_button(ui, "Today", false, &tip).clicked() {
+        if icons::text_button(ui, "Today", false, &tip).clicked() {
             cs.go_today(today);
         }
-        if crate::icons::button(ui, crate::icons::Icon::Forward, false, next).clicked() {
+        if icons::button(ui, Icon::Forward, false, next).clicked() {
             cs.go(1, monday);
         }
-        ui.add_space(6.0);
+        ui.add_space(8.0);
         let (start, _) = cs.range(monday);
         let title = match cs.mode {
             CalMode::Month => month_title(cs.anchor),
@@ -799,17 +801,19 @@ fn toolbar(ui: &mut egui::Ui, cs: &mut CalState, monday: bool, today: NaiveDate,
     };
     let modes = |ui: &mut egui::Ui, cs: &mut CalState| {
         let mut mode = cs.mode;
-        let options = [(CalMode::Month, "Month", "Month view (M)".to_owned()), (CalMode::Week, "Week", "Week view (W)".to_owned())];
+        let options = [(CalMode::Week, "Week", "Week view (W)".to_owned()), (CalMode::Month, "Month", "Month view (M)".to_owned())];
         if widgets::segmented(ui, &mut mode, &options, false) {
             cs.set_mode(mode);
         }
         if cs.mode == CalMode::Month {
-            let r = crate::icons::text_button(ui, "Day", cs.show_day_panel, "Show or hide the selected day's agenda");
+            let r = icons::text_button(ui, "Agenda", cs.show_day_panel, "Show or hide the selected day's agenda");
             if r.clicked() {
                 cs.show_day_panel = !cs.show_day_panel;
             }
         }
-        ui.separator();
+        if ui.available_width() < 110.0 {
+            return;
+        }
         let real = g.entries.iter().filter(|e| !e.ghost);
         let (n, open) = real.fold((0usize, 0usize), |(n, o), e| (n + 1, o + usize::from(!e.done)));
         let period = if cs.mode == CalMode::Month { "on screen" } else { "this week" };
@@ -818,7 +822,7 @@ fn toolbar(ui: &mut egui::Ui, cs: &mut CalState, monday: bool, today: NaiveDate,
             _ if open == n => format!("{n} task{} {period}", if n == 1 { "" } else { "s" }),
             _ => format!("{open} open of {n} {period}"),
         };
-        ui.label(RichText::new(summary).small().color(pal.muted));
+        ui.add(egui::Label::new(RichText::new(summary).small().color(pal.muted)).truncate());
     };
     if compact {
         ui.horizontal(|ui| navigation(ui, cs));
@@ -1185,7 +1189,7 @@ fn chip(
 fn paint_ring(p: &egui::Painter, c: Pos2, radius: f32, color: Color32, done: bool, hovered: bool, pal: &Palette) {
     if done {
         p.circle_filled(c, radius + 0.5, color);
-        tick(p, c, radius, Color32::WHITE);
+        tick(p, c, radius, text_on(color));
     } else {
         p.circle_stroke(c, radius, Stroke::new(1.4, if hovered { pal.ok } else { color }));
         if hovered {
@@ -1315,19 +1319,10 @@ fn month_grid(
     let monday = st.settings.week_starts_monday;
     let (rect, panel) = split_month_area(avail, cs.show_day_panel);
     let cell_w = rect.width() / 7.0;
-    let cell_h = ((rect.height() - HEADER_H) / 6.0).max(28.0);
-    let text_color = ui.visuals().text_color();
-    let other_month_fill = ui.visuals().extreme_bg_color.gamma_multiply(0.55);
-    let weekend_fill = text_color.gamma_multiply(0.025);
-    let hover_fill = ui.visuals().widgets.hovered.weak_bg_fill.gamma_multiply(0.35);
+    let cell_h = (rect.height() - HEADER_H) / 6.0;
     let base = crate::split::id("cal_month");
-
     let painter = ui.painter().clone();
-    for (i, name) in weekday_names(monday).iter().enumerate() {
-        let r = Rect::from_min_size(egui::pos2(rect.left() + i as f32 * cell_w, rect.top()), egui::vec2(cell_w, HEADER_H));
-        painter.text(r.center(), Align2::CENTER_CENTER, *name, FontId::proportional(11.5), pal.muted);
-    }
-
+    layout::month_header(&painter, rect, monday, pal);
     let mut sel_rect = None;
     let mut drop_rect = None;
     for i in 0..MONTH_DAYS {
@@ -1346,17 +1341,7 @@ fn month_grid(
             sel_rect = Some(r);
         }
 
-        // Background.
-        if !in_month {
-            painter.rect_filled(r, 0, other_month_fill);
-        } else if is_weekend(date) {
-            painter.rect_filled(r, 0, weekend_fill);
-        }
-        if date == cs.selected {
-            painter.rect_filled(r, 0, pal.accent.gamma_multiply(0.10));
-        } else if cell.hovered() {
-            painter.rect_filled(r, 0, hover_fill);
-        }
+        layout::day_background(ui, r, date, cs.selected, cell.hovered());
 
         let day_entries = g.day(i);
         let layout = MonthCell::new(ui, r, date, st.today, in_month, day_entries.len(), base.with(("more", i)), pal);
@@ -1394,9 +1379,6 @@ fn month_grid(
         }
     }
 
-    // Grid lines, then highlights on top.
-    let grid = Rect::from_min_size(egui::pos2(rect.left(), rect.top() + HEADER_H), egui::vec2(rect.width(), cell_h * 6.0));
-    layout::month_lines(&painter, grid, sel_rect, pal);
     if let Some(r) = drop_rect {
         painter.rect_filled(r, 2, pal.accent.gamma_multiply(0.18));
         painter.rect_stroke(r.shrink(1.0), theme::radius(), Stroke::new(2.0, pal.accent), StrokeKind::Inside);
@@ -1434,8 +1416,7 @@ fn day_panel(
     let day = cs.selected;
     let mut child = ui.new_child(UiBuilder::new().max_rect(rect).id_salt("cal_day_panel").layout(Layout::top_down(Align::Min)));
     let frame = egui::Frame::new()
-        .fill(pal.card)
-        .stroke(Stroke::new(1.0, pal.border))
+        .fill(ui.visuals().faint_bg_color)
         .corner_radius(theme::card_radius())
         .inner_margin(egui::Margin::same(theme::PANEL_PAD));
     frame.show(&mut child, |ui| {
@@ -1459,7 +1440,7 @@ fn day_panel(
             n => format!("{} ({n} open)", day.format("%B %-d, %Y")),
         };
         ui.label(RichText::new(sub).small().color(pal.muted));
-        ui.separator();
+        ui.add_space(4.0);
 
         let list_h = (ui.available_height() - 34.0).max(40.0);
         egui::ScrollArea::vertical().id_salt("cal_day_rows").max_height(list_h).auto_shrink([false, false]).show(ui, |ui| {
@@ -1493,7 +1474,7 @@ fn day_panel(
         }
         // A fixed id: adding a task can open its details, which moves this panel
         // under the grid, and the field has to keep the cursor for the next one.
-        let field = egui::TextEdit::singleline(&mut cs.panel_text).id(crate::split::id(DAY_FIELD_ID));
+        let field = egui::TextEdit::singleline(&mut cs.panel_text).id(crate::split::id(DAY_FIELD_ID)).margin(egui::Margin::symmetric(8, 5));
         let te = ui.add(field.hint_text(hint).desired_width(f32::INFINITY));
         let tip = if cs.planner {
             "Press Enter to add. A time like \u{201c}2pm\u{201d} or \u{201c}9\u{2013}10:15am\u{201d} sets when it happens; without one it lasts all day."
@@ -1519,6 +1500,23 @@ fn day_panel(
     new_task
 }
 
+/// A side agenda leaves too little room for a title after a time range.
+/// Put the time underneath it there, and in a single column in a wide agenda.
+fn agenda_label(ui: &mut egui::Ui, title: RichText, time: RichText, sense: Sense) -> egui::Response {
+    let label = egui::Label::new(title).truncate().sense(sense);
+    if ui.available_width() >= 320.0 {
+        ui.add_sized([100.0, 18.0], egui::Label::new(time).truncate());
+        ui.add(label)
+    } else {
+        ui.vertical(|ui| {
+            ui.spacing_mut().item_spacing.y = 1.0;
+            let response = ui.add(label);
+            ui.add(egui::Label::new(time).truncate());
+            response
+        }).inner
+    }
+}
+
 fn day_row(ui: &mut egui::Ui, st: &mut AppState, e: &Entry, day: NaiveDate, pal: &Palette, acts: &mut Acts) {
     let (rich, time_text, time_color, list_color) = {
         let Some(t) = task_at(st, e.idx, e.id) else { return };
@@ -1537,20 +1535,17 @@ fn day_row(ui: &mut egui::Ui, st: &mut AppState, e: &Entry, day: NaiveDate, pal:
     };
     ui.horizontal(|ui| {
         if e.ghost {
-            ui.add_sized([18.0, 18.0], egui::Label::new(RichText::new("↻").color(pal.muted)))
-                .on_hover_text("Upcoming occurrence of a repeating task");
+            let (rect, resp) = ui.allocate_exact_size(egui::vec2(18.0, 18.0), Sense::hover());
+            icons::paint(ui.painter(), rect.center(), Icon::Repeat, pal.muted);
+            resp.on_hover_text("Upcoming occurrence of a repeating task");
         } else {
-            let mut done = e.done;
-            let tip = if done { "Mark not done" } else { "Complete" };
-            if ui.checkbox(&mut done, "").on_hover_text(tip).changed() {
+            let tip = if e.done { "Mark not done" } else { "Complete" };
+            if views::list::round_checkbox(ui, e.done, list_color, 18.0).on_hover_text(tip).clicked() {
                 acts.toggle_done = Some(e.id);
             }
         }
-        ui.add_sized([50.0, 18.0], egui::Label::new(RichText::new(time_text).small().color(time_color)));
-        let (dot, _) = ui.allocate_exact_size(egui::vec2(8.0, 18.0), Sense::hover());
-        ui.painter().circle_filled(dot.center(), 3.5, if e.ghost { list_color.gamma_multiply(0.5) } else { list_color });
         let sense = if e.ghost { Sense::click() } else { Sense::click_and_drag() };
-        let r = ui.add(egui::Label::new(rich).truncate().sense(sense));
+        let r = agenda_label(ui, rich, RichText::new(time_text).small().color(time_color), sense);
         if !e.ghost {
             r.dnd_set_drag_payload(DragTask(e.id));
             if r.dragged() {
@@ -1580,8 +1575,9 @@ fn event_row(ui: &mut egui::Ui, st: &mut AppState, e: &Entry, day: NaiveDate, pa
     ui.horizontal(|ui| {
         let (edge, _) = ui.allocate_exact_size(egui::vec2(18.0, 18.0), Sense::hover());
         ui.painter().rect_filled(Rect::from_center_size(edge.center(), egui::vec2(4.0, 16.0)), 2, color);
-        ui.add_sized([92.0, 18.0], egui::Label::new(RichText::new(when).small().color(pal.muted)).truncate());
-        let r = ui.add(egui::Label::new(RichText::new(&title).strong()).truncate().sense(if read_only { Sense::click() } else { Sense::click_and_drag() }));
+        let when = if place.is_empty() { when } else { format!("{when}  ·  {place}") };
+        let sense = if read_only { Sense::click() } else { Sense::click_and_drag() };
+        let r = agenda_label(ui, RichText::new(&title).strong(), RichText::new(when).small().color(pal.muted), sense);
         if !read_only {
             r.dnd_set_drag_payload(DragEvent { id: e.id, at, grab_min: (day - at.date()).num_days() * 24 * 60 });
             if r.dragged() {
@@ -1593,13 +1589,7 @@ fn event_row(ui: &mut egui::Ui, st: &mut AppState, e: &Entry, day: NaiveDate, pa
         if r.clicked() {
             acts.select_event = Some((e.id, at));
         }
-        r.context_menu(|ui| {
-            planner::event_menu(ui, st, e.id, at);
-        });
-        // The place only when there is room for more than a sliver of it.
-        if !place.is_empty() && ui.available_width() > 70.0 {
-            ui.add(egui::Label::new(RichText::new(place).small().color(pal.muted)).truncate());
-        }
+        r.context_menu(|ui| planner::event_menu(ui, st, e.id, at));
     });
 }
 
@@ -1641,9 +1631,9 @@ fn week_view(
         }
         if date == cs.selected {
             sel_rect = Some(hr);
-            painter.rect_filled(hr, 0, pal.accent.gamma_multiply(0.10));
+            painter.rect_filled(hr.shrink(1.0), theme::radius(), theme::selected_fill(ui.visuals()));
         } else if resp.hovered() {
-            painter.rect_filled(hr, 0, hover_fill);
+            painter.rect_filled(hr.shrink(1.0), theme::radius(), hover_fill);
         }
         layout::weekday(ui, hr, name, date, st.today, pal);
         let resp = resp.on_hover_text(date.format("%A, %B %-d, %Y").to_string());
@@ -1685,13 +1675,8 @@ fn week_view(
             }
             // "+ Add" button.
             let ar = Rect::from_min_size(egui::pos2(col.left() + 4.0, y), egui::vec2(col_w - 8.0, ADD_H));
-            let add = ui.interact(ar, base.with(("add", i)), Sense::click());
-            if add.hovered() {
-                painter.rect_filled(ar, theme::radius(), hover_fill);
-            }
-            let c = if add.hovered() { text_color } else { pal.muted };
-            painter.text(egui::pos2(ar.left() + 8.0, ar.center().y), Align2::LEFT_CENTER, "+ Add", FontId::proportional(12.0), c);
-            if add.on_hover_text(format!("Add a task on {}", date.format("%a, %b %-d"))).clicked() {
+            let tip = format!("Add a task on {}", date.format("%a, %b %-d"));
+            if layout::add_button(ui, ar, base.with(("add", i)), tip) {
                 acts.quick_add_at = Some((date, ar.left_bottom()));
             }
             if resp.double_clicked() {
@@ -1702,13 +1687,7 @@ fn week_view(
         }
     });
 
-    // Column separators across header and body.
-    let stroke = theme::divider(pal.border);
-    for c in 1..7 {
-        painter.vline(rect.left() + c as f32 * col_w, rect.y_range(), stroke);
-    }
-    painter.hline(rect.x_range(), rect.top() + HDR, stroke);
-    painter.rect_stroke(rect, theme::radius(), Stroke::new(1.0, pal.border), StrokeKind::Inside);
+    layout::week_lines(&painter, body, 7, pal);
     if let Some(i) = drop_col {
         let r = Rect::from_min_size(egui::pos2(rect.left() + i as f32 * col_w, rect.top()), egui::vec2(col_w, rect.height()));
         painter.rect_stroke(r.shrink(1.0), theme::radius(), Stroke::new(2.0, pal.accent), StrokeKind::Inside);

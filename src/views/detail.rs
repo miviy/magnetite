@@ -638,9 +638,13 @@ fn priority_buttons(ui: &mut egui::Ui, t: &mut Task, env: &Env) {
 
 fn important_toggle(ui: &mut egui::Ui, t: &mut Task, env: &Env) {
     ui.horizontal_wrapped(|ui| {
-        let (text, color) =
-            if t.important { ("★ Important", env.pal.warn) } else { ("☆ Not important", env.pal.muted) };
-        let r = ui.add(egui::Button::selectable(t.important, RichText::new(text).color(color)));
+        let (icon, color, text) = if t.important {
+            (Icon::StarFilled, env.pal.warn, "Important")
+        } else {
+            (Icon::Star, env.pal.muted, "Not important")
+        };
+        let r = ui.add(egui::Button::selectable(t.important, (icons::slot(ui), text)));
+        icons::paint_leading(ui, &r, icon, color);
         if r.on_hover_text("Toggle the Important flag (also shown in the Important list)").clicked() {
             t.important = !t.important;
         }
@@ -1160,11 +1164,10 @@ fn subtasks(ui: &mut egui::Ui, t: &mut Task, ds: &mut DetailState, env: &Env) {
             }
             if show_buttons {
                 ui.spacing_mut().item_spacing.x = 0.0;
-                let small = |text: &str| egui::Button::new(RichText::new(text).color(muted)).frame(false).small();
-                if ui.add_enabled(i > 0, small("↑")).on_hover_text("Move up").clicked() {
+                if ui.add_enabled_ui(i > 0, |ui| icons::small_button(ui, Icon::ArrowUp, muted, "Move up")).inner.clicked() {
                     op = Some(SubOp::Move(i, -1));
                 }
-                if ui.add_enabled(i + 1 < len, small("↓")).on_hover_text("Move down").clicked() {
+                if ui.add_enabled_ui(i + 1 < len, |ui| icons::small_button(ui, Icon::ArrowDown, muted, "Move down")).inner.clicked() {
                     op = Some(SubOp::Move(i, 1));
                 }
                 if icons::small_button(ui, Icon::Close, muted, "Delete subtask").clicked() {

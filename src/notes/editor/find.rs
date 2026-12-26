@@ -1,5 +1,6 @@
 //! Match ranges are byte indices in the original UTF-8 text. Convert a range
 //! to character indices only when handing the selection back to TextEdit.
+use crate::icons::{self, Icon};
 use crate::notes::{images::links::Edit, markdown, store::hash_str};
 use eframe::egui::{self, Key};
 use std::ops::Range;
@@ -84,12 +85,17 @@ impl FindBar {
         let mut result = Result::default();
         let mut replace_all = false;
         let mut replace = false;
+        ui.add_space(6.0);
         ui.horizontal_wrapped(|ui| {
-            let field = ui.add(
-                egui::TextEdit::singleline(&mut self.query)
-                    .hint_text("Find in note")
-                    .desired_width(140.0),
-            );
+            // Wrap the whole replacement group, never a single button. Both
+            // fields keep the same width as the number of matches changes.
+            let width = ui.available_width();
+            ui.spacing_mut().item_spacing = egui::vec2(4.0, 6.0);
+            let stacked = width < 640.0;
+            let field_width = (if stacked { width - 182.0 } else { (width - 364.0) / 2.0 }).clamp(104.0, 320.0);
+            let close = |ui: &mut egui::Ui| icons::button(ui, Icon::Close, false, "Close find (Esc)").clicked();
+            ui.set_row_height(30.0);
+            let field = crate::widgets::search_field(ui, &mut self.query, "Find in note", field_width);
             if std::mem::take(&mut self.focus) {
                 field.request_focus();
             }
@@ -106,16 +112,18 @@ impl FindBar {
             } else {
                 format!("{} of {n}", self.active + 1)
             };
-            ui.label(label);
+            let count = egui::Label::new(egui::RichText::new(&label).small().weak()).truncate();
+            ui.add_sized([80.0, icons::BUTTON_H], count).on_hover_text(label);
             // A single-line TextEdit surrenders focus on Enter. Restore it
             // after navigating so repeated Enter continues through matches.
             let enter = field.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
-            let back = ui
-                .add_enabled(n > 0, egui::Button::new("Previous"))
-                .clicked()
-                || (enter && ui.input(|i| i.modifiers.shift));
-            let forward =
-                ui.add_enabled(n > 0, egui::Button::new("Next")).clicked() || (enter && !back);
+            let (previous, next) = ui.add_enabled_ui(n > 0, |ui| {
+                let previous = icons::button(ui, Icon::ArrowUp, false, "Previous match (Shift+Enter)");
+                let next = icons::button(ui, Icon::ArrowDown, false, "Next match (Enter)");
+                (previous.clicked(), next.clicked())
+            }).inner;
+            let back = previous || (enter && ui.input(|i| i.modifiers.shift));
+            let forward = next || (enter && !back);
             if back || forward {
                 self.step(!back);
                 result.select = self.selected(text);
@@ -123,10 +131,21 @@ impl FindBar {
                     field.request_focus();
                 }
             }
+            if stacked {
+                if close(ui) {
+                    self.open = false;
+                }
+                ui.end_row();
+                ui.set_row_height(30.0);
+            } else {
+                ui.add_space(8.0);
+            }
             ui.add(
                 egui::TextEdit::singleline(&mut self.replacement)
+                    .id_salt("replace_in_note")
                     .hint_text("Replace with")
-                    .desired_width(120.0),
+                    .margin(egui::Margin::symmetric(10, 5))
+                    .desired_width(field_width),
             );
             replace = ui
                 .add_enabled(n > 0, egui::Button::new("Replace"))
@@ -134,11 +153,7 @@ impl FindBar {
             replace_all = ui
                 .add_enabled(n > 0, egui::Button::new("Replace all"))
                 .clicked();
-            if ui
-                .button("Close")
-                .on_hover_text("Close find (Esc)")
-                .clicked()
-            {
+            if !stacked && close(ui) {
                 self.open = false;
             }
         });
@@ -199,6 +214,27 @@ impl FindBar {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn find_and_replace_fit_in_one_or_two_rows_at_every_density() {
+        let ctx = egui::Context::default();
+        ctx.set_fonts(crate::theme::builtin_fonts());
+        let mut text = "match ".repeat(10_000);
+        let mut bar = FindBar { query: "match".into(), ..FindBar::default() };
+        for density in crate::theme::Density::ALL {
+            let settings = crate::model::Settings { density: density.id().to_owned(), ..Default::default() };
+            crate::theme::apply(&ctx, &settings);
+            for width in [318.0, 565.0, 640.0, 800.0] {
+                let screen_rect = Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(width, 400.0)));
+                let _ = ctx.run_ui(egui::RawInput { screen_rect, ..Default::default() }, |ui| {
+                    bar.show(ui, &mut text, |_| panic!("unexpected edit"));
+                    let size = ui.min_size();
+                    let limit = if width < 640.0 { 84.0 } else { 46.0 };
+                    assert!(size.x <= width + 1.0 && size.y <= limit, "{density:?} at {width}: {size:?}");
+                });
+            }
+        }
+    }
 
     #[test]
     fn replacements_report_each_edit_on_the_text_as_it_was() {
