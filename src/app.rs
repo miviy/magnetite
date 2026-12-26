@@ -4492,6 +4492,8 @@ mod entry_tests {
     fn settings_blocks_clicks_on_the_workspace_and_gives_search_escape_first() {
         let root = std::env::temp_dir().join(format!("magnetite-settings-modal-{}", std::process::id()));
         let mut w = Window::open(&root);
+        // Keep Calendar under the backdrop so the same click can test both layers.
+        w.size = egui::vec2(1440.0, 900.0);
         w.frame(vec![]);
         w.frame(vec![]);
         let calendar = super::layout_tests::label_center(w.last.as_ref().unwrap(), "Calendar");
