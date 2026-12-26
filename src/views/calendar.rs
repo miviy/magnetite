@@ -1589,7 +1589,7 @@ fn event_row(ui: &mut egui::Ui, st: &mut AppState, e: &Entry, day: NaiveDate, pa
         if r.clicked() {
             acts.select_event = Some((e.id, at));
         }
-        r.context_menu(|ui| planner::event_menu(ui, st, e.id, at));
+        r.context_menu(|ui| { planner::event_menu(ui, st, e.id, at); });
     });
 }
 

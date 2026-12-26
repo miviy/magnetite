@@ -276,6 +276,7 @@ fn fitting(widths: &[f32], groups: &[u8], spacing: f32, budget: f32) -> usize {
 
 /// The paragraph styles of `format`, for the style menu.
 fn styles_menu(ui: &mut egui::Ui, format: Format, level: u8, keymap: &Keymap, action: &mut Option<Action>) {
+    crate::widgets::menu(ui);
     ui.set_min_width(180.0);
     let styles = format.styles();
     for (i, name) in styles.labels.iter().take(styles.menu).enumerate() {
@@ -289,7 +290,7 @@ fn styles_menu(ui: &mut egui::Ui, format: Format, level: u8, keymap: &Keymap, ac
 }
 
 fn case_menu(ui: &mut egui::Ui, action: &mut Option<Action>) {
-    ui.set_min_width(160.0);
+    crate::widgets::menu(ui);
     for case in Case::ALL {
         if ui.button(case.label()).clicked() {
             *action = Some(Action::Case(case));
@@ -362,7 +363,7 @@ pub(super) fn show(
 
     if !overflow.is_empty() {
         let more = icons::button(ui, Icon::Plus, false, "More formatting");
-        egui::Popup::menu(&more).show(|ui| {
+        egui::Popup::menu(&more).show(|ui| crate::widgets::actions_menu(ui, |ui| {
             use egui::containers::menu::{MenuConfig, SubMenuButton};
             ui.set_min_width(200.0);
             for &tool in overflow {
@@ -397,7 +398,7 @@ pub(super) fn show(
                     SubMenuButton::from_button(button).config(config).ui(ui, |ui| show_list_menu(ui, list, lists, &mut action));
                 }
             }
-        });
+        }));
     }
     action
 }

@@ -61,7 +61,13 @@ pub fn run(start: Startup, config: Option<Config>, desktop_launch: bool, options
                 Stage::Running(Box::new(Running { app, lock: Some(lock), folder: root }))
             }
             First::Problem(problem) => Stage::Problem(problem),
-            First::Welcome => Stage::Welcome(Box::new(Wizard::first_run(folder::find_older()))),
+            First::Welcome => {
+                let wizard = Wizard::first_run(folder::find_older());
+                // Font definitions take effect at the beginning of a pass.
+                // The welcome uses the bold family on its very first frame.
+                style_for(&cc.egui_ctx, &mut shell.styled, wizard.settings());
+                Stage::Welcome(Box::new(wizard))
+            }
         };
         Ok(Box::new(shell))
     }))

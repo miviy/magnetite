@@ -64,6 +64,7 @@ pub(crate) use linking::{linked_into, links_after, links_before};
 mod manage;
 pub(crate) use manage::{make_folder, move_into, name_of, note_links, rename_item, send_to_trash, OpError};
 use crate::theme::{self, Palette};
+use crate::widgets::actions_menu;
 
 mod history;
 pub(crate) mod starred;
@@ -1211,14 +1212,6 @@ fn sidebar_header(ui: &mut egui::Ui, st: &mut AppState, actions: &mut Vec<Action
     });
 }
 
-/// The longer note menus can outgrow the window, especially when zoomed.
-/// Keep the last actions reachable and leave space for the popup frame.
-fn actions_menu(ui: &mut egui::Ui, items: impl FnOnce(&mut egui::Ui)) {
-    crate::widgets::menu(ui);
-    let height = (ui.ctx().content_rect().height() - 32.0).max(80.0);
-    egui::ScrollArea::vertical().max_height(height).show(ui, items);
-}
-
 const NEW_FILE_TIP: &str = "Choose a name and folder outside Magnetite. The extension sets the format, for example .md, .txt or .tex.";
 
 fn new_menu(ui: &mut egui::Ui, [new_note_keys, open_file_keys]: [&str; 2], default: Format, target: &str, daily: &str, actions: &mut Vec<Action>) {
@@ -1910,6 +1903,7 @@ fn nav_item(ui: &mut egui::Ui, st: &mut AppState, item: NoteNav, pal: &Palette, 
 /// Right-click options shared by the Notes sidebar items.
 fn hide_menu(response: &egui::Response, st: &mut AppState, item: NoteNav) {
     response.context_menu(|ui| {
+        crate::widgets::menu(ui);
         if ui.button("Hide from sidebar").clicked() {
             st.settings.note_sidebar = st.settings.note_sidebar.with_shown(item, false);
             st.settings_dirty = true;

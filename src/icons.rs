@@ -70,6 +70,10 @@ pub enum Icon {
     Font,
     Clock,
     Timer,
+    Play,
+    Pause,
+    Skip,
+    Stop,
     /// A place (event location).
     Pin,
     /// A note kept at the top of its folder: a drawing pin.
@@ -747,6 +751,20 @@ fn shapes(painter: &Painter, center: Pos2, icon: Icon, color: Color32) -> Vec<Sh
             let points = vec![pos2(c.x, r.top() + 0.8), pos2(r.right() - 0.8, c.y), pos2(c.x, r.bottom() - 0.8), pos2(r.left() + 0.8, c.y)];
             out.push(Shape::closed_line(points, stroke));
         }
+        Icon::Play | Icon::Skip => {
+            let offset = if icon == Icon::Skip { -2.0 } else { 0.0 };
+            let points = vec![c + vec2(offset - 3.5, -5.0), c + vec2(offset + 5.0, 0.0), c + vec2(offset - 3.5, 5.0)];
+            out.push(Shape::convex_polygon(points, color, Stroke::NONE));
+            if icon == Icon::Skip {
+                out.push(Shape::line_segment([c + vec2(5.0, -5.0), c + vec2(5.0, 5.0)], stroke));
+            }
+        }
+        Icon::Pause => {
+            for x in [-2.5, 2.5] {
+                out.push(Shape::rect_filled(Rect::from_center_size(c + vec2(x, 0.0), vec2(2.5, 10.0)), 0.5, color));
+            }
+        }
+        Icon::Stop => out.push(Shape::rect_filled(Rect::from_center_size(c, egui::Vec2::splat(9.0)), 1.5, color)),
         Icon::Timer => {
             let face = c + vec2(0.0, 1.0);
             out.push(Shape::circle_stroke(face, 5.4, fine));

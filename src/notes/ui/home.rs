@@ -610,7 +610,7 @@ fn note_clicks(ui: &egui::Ui, st: &AppState, resp: &egui::Response, e: &NoteEntr
     if resp.clicked() {
         actions.push(Action::Open(e.rel.clone()));
     }
-    resp.context_menu(|ui| note_menu(ui, st, e, pal, actions));
+    resp.context_menu(|ui| actions_menu(ui, |ui| note_menu(ui, st, e, pal, actions)));
     resp.clone().on_hover_ui(|ui| {
         ui.label(&e.rel);
         if let Some(t) = e.modified {
@@ -709,6 +709,7 @@ fn folder_clicks(ui: &egui::Ui, resp: &egui::Response, e: &NoteEntry, count: usi
         actions.push(Action::OpenFolder(e.rel.clone()));
     }
     resp.context_menu(|ui| {
+        crate::widgets::menu(ui);
         if ui.button("New note here").clicked() {
             actions.push(Action::NewNote(Some(e.rel.clone())));
             ui.close();

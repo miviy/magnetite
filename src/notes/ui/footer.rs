@@ -116,10 +116,11 @@ pub(super) fn keep_focus<R>(ui: &mut egui::Ui, strip: &Strip, counter: [Option<R
 fn counter(ui: &mut egui::Ui, st: &mut AppState, pal: &Palette) {
     let Some(note) = st.open_note.as_ref().or(st.outside.as_ref().map(|d| &d.note)) else { return };
     editor::update_counter(ui.ctx(), note, &mut st.editor, &st.settings);
-    let label = match st.editor.counter.label() {
-        "" => "Word count",
-        label => label,
-    };
+    let font = egui::TextStyle::Small.resolve(ui.style());
+    let label = st.editor.counter.label(|s| {
+        ui.painter().layout_no_wrap(s.to_owned(), font.clone(), pal.muted).size().x <= ui.available_width()
+    });
+    let label = if label.is_empty() { "Word count" } else { label };
     let button = egui::Button::new(RichText::new(label).small().color(pal.muted)).frame(false).truncate();
     let button = ui.add(button).on_hover_text("Every count, and which to show here");
     let menu = egui::Popup::menu(&button)
@@ -250,6 +251,7 @@ mod tests {
     fn the_strip_follows_typing_and_the_selection() {
         let mut page = Page::new("typing", "Silk.md", "One **two** three");
         assert_eq!(page.strip(), Some("3 words  \u{b7}  13 characters"));
+        assert_eq!(page.st.editor.counter.label(|s| s.len() <= 18), "3 words");
         // In the frame it is typed in.
         page.frame(vec![Event::Text(" four".into())]);
         assert_eq!(page.strip(), Some("4 words  \u{b7}  18 characters"));

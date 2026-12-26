@@ -2163,15 +2163,17 @@ fn save_indicator(ui: &mut egui::Ui, st: &AppState) {
     // Edits that wait for the user aren't "Saving…".
     let held = st.outside.as_deref().into_iter().chain(st.outside_beside()).find_map(|d| d.held());
     let weak = ui.visuals().weak_text_color();
-    let resp = if held.is_some() {
-        ui.label(RichText::new("Not saved").small().color(theme::palette(ui, &st.settings).warn))
-    } else if unsaved {
-        ui.label(RichText::new("Saving\u{2026}").small().color(weak))
+    // Keep the search field still while the save state changes.
+    let font = egui::TextStyle::Small.resolve(ui.style());
+    let width = ui.painter().layout_no_wrap("Not saved".into(), font.clone(), weak).size().x;
+    let (rect, resp) = ui.allocate_exact_size(egui::vec2(width, 24.0), egui::Sense::hover());
+    if held.is_some() || unsaved {
+        let (text, color) = if held.is_some() { ("Not saved", theme::palette(ui, &st.settings).warn) } else { ("Saving…", weak) };
+        ui.painter().text(rect.right_center(), egui::Align2::RIGHT_CENTER, text, font, color);
+        resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Label, ui.is_enabled(), text));
     } else {
-        let (rect, resp) = ui.allocate_exact_size(egui::vec2(18.0, 24.0), egui::Sense::hover());
-        icons::paint_sized(ui.painter(), rect.center(), Icon::Check, weak, 12.0);
-        resp
-    };
+        icons::paint_sized(ui.painter(), rect.right_center() - egui::vec2(8.0, 0.0), Icon::Check, weak, 12.0);
+    }
     resp.on_hover_ui(|ui| {
         ui.label(match held.as_deref() {
             Some(why) => why,

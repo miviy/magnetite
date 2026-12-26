@@ -33,13 +33,24 @@ pub(in crate::notes) struct Counter {
 }
 
 impl Counter {
+    const SEPARATOR: &'static str = "  \u{b7}  ";
+
     /// What the selected text holds, while there is some.
     pub fn part(&self) -> Option<Counts> {
         self.selection.as_ref().and(self.selected.as_ref()).map(|(.., counts)| *counts)
     }
 
-    pub fn label(&self) -> &str {
-        &self.label
+    /// Keep whole counts in the footer, in the chosen order. The first
+    /// remains a button for all counts even when space is very tight.
+    pub fn label(&self, fits: impl Fn(&str) -> bool) -> &str {
+        let mut label = self.label.as_str();
+        while let Some((shorter, _)) = label.rsplit_once(Self::SEPARATOR) {
+            if fits(label) {
+                break;
+            }
+            label = shorter;
+        }
+        label
     }
 
     fn relabel(&mut self, settings: &Settings) {
@@ -51,7 +62,7 @@ impl Counter {
         self.label.clear();
         for item in settings.note_counts.shown::<Count>() {
             if !self.label.is_empty() {
-                self.label.push_str("  \u{b7}  ");
+                self.label.push_str(Self::SEPARATOR);
             }
             self.label.push_str(&item.phrase(part.as_ref(), &whole, wpm));
         }

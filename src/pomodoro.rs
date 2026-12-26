@@ -15,6 +15,7 @@ use std::time::{Duration, SystemTime};
 use chrono::NaiveDate;
 use eframe::egui::{self, Color32, RichText, Sense, Stroke};
 
+use crate::icons::{self, Icon};
 use crate::model::{Id, Settings};
 use crate::state::{AppState, Section};
 use crate::theme;
@@ -44,13 +45,6 @@ impl Phase {
         }
     }
 
-    pub fn icon(self) -> &'static str {
-        match self {
-            Phase::Idle => "⏱",
-            Phase::Work => "🍅",
-            Phase::ShortBreak | Phase::LongBreak => "☕",
-        }
-    }
 }
 
 /// Something noteworthy that happened while advancing the timer.
@@ -511,16 +505,17 @@ fn idle_menu(ui: &mut egui::Ui, st: &mut AppState, pal: &theme::Palette) {
     let work_min = minutes_of(phase_len(Phase::Work, &st.settings));
     let button = egui::Button::new((crate::icons::slot(ui), "Focus")).frame_when_inactive(false);
     let (resp, _) = egui::containers::menu::MenuButton::from_button(button).ui(ui, |ui| {
+        widgets::menu(ui);
         ui.set_min_width(240.0);
         ui.label(RichText::new("Focus timer").strong());
         ui.add_space(2.0);
-        if ui.button(format!("▶  Start focus ({work_min} min)")).clicked() {
+        if icons::labeled_button(ui, Icon::Play, format!("Start focus ({work_min} min)")).clicked() {
             start(st, None);
             ui.close();
         }
         let selected = st.selected_task.filter(|id| st.store.task(*id).is_some());
         let sel_title = task_title(st, selected);
-        let r = ui.add_enabled(selected.is_some(), egui::Button::new("🎯  Focus on selected task"));
+        let r = ui.add_enabled_ui(selected.is_some(), |ui| icons::labeled_button(ui, Icon::Checklist, "Focus on selected task")).inner;
         let r = match &sel_title {
             Some(t) => r.on_hover_text(format!("Start a {work_min}-minute session on \u{201c}{t}\u{201d}")),
             None => r.on_disabled_hover_text("Select a task first"),
@@ -537,8 +532,8 @@ fn idle_menu(ui: &mut egui::Ui, st: &mut AppState, pal: &theme::Palette) {
             .last_task
             .filter(|id| Some(*id) != selected && st.store.task(*id).is_some_and(|t| !t.is_done()));
         if let (Some(id), Some(title)) = (last, task_title(st, last)) {
-            let label = format!("↻  Continue: {}", widgets::ellipsize(&title, 28));
-            if ui.button(label).on_hover_text(title).clicked() {
+            let label = format!("Continue: {}", widgets::ellipsize(&title, 28));
+            if icons::labeled_button(ui, Icon::Repeat, label).on_hover_text(title).clicked() {
                 start_for_task(st, id);
                 ui.close();
             }
@@ -553,7 +548,7 @@ fn idle_menu(ui: &mut egui::Ui, st: &mut AppState, pal: &theme::Palette) {
             });
         }
         ui.add_space(2.0);
-        if ui.button("⚙  Timer settings…").clicked() {
+        if icons::labeled_button(ui, Icon::Gear, "Timer settings…").clicked() {
             crate::settings_ui::open_focus(st);
             ui.close();
         }
@@ -574,23 +569,23 @@ fn running_widget(ui: &mut egui::Ui, st: &mut AppState, pal: &theme::Palette) {
 
     ui.spacing_mut().item_spacing.x = 4.0;
     // Right-to-left layout: add the right-most item first.
-    if ui.add(egui::Button::new("⏹").frame(false)).on_hover_text("Stop the focus timer").clicked() {
+    if icons::button(ui, Icon::Stop, false, "Stop the focus timer").clicked() {
         stop(st);
         return;
     }
     let skip_tip = if phase == Phase::Work { "Skip to the break" } else { "Skip the break and start focusing" };
-    if ui.add(egui::Button::new("⏭").frame(false)).on_hover_text(skip_tip).clicked() {
+    if icons::button(ui, Icon::Skip, false, skip_tip).clicked() {
         skip(st);
         return;
     }
     let waiting_for_break = paused && phase.is_break() && remaining == p.phase_len;
-    let (icon, tip) = if waiting_for_break { ("▶", "Start break") } else if paused { ("▶", "Resume") } else { ("⏸", "Pause") };
-    if ui.add(egui::Button::new(icon).frame(false)).on_hover_text(tip).clicked() {
+    let (icon, tip) = if waiting_for_break { (Icon::Play, "Start break") } else if paused { (Icon::Play, "Resume") } else { (Icon::Pause, "Pause") };
+    if icons::button(ui, icon, false, tip).clicked() {
         st.pomodoro.toggle_pause(now);
         return;
     }
 
-    let show_task = st.settings.pomodoro_show_task && ui.available_width() > 270.0;
+    let show_task = st.settings.pomodoro_show_task && ui.available_width() > 540.0;
     if let Some(title) = linked.filter(|_| show_task).and_then(|id| task_title(st, Some(id))) {
         let short = widgets::ellipsize(&title, 24);
         let r = ui
@@ -605,8 +600,9 @@ fn running_widget(ui: &mut egui::Ui, st: &mut AppState, pal: &theme::Palette) {
     }
 
     let status = if waiting_for_break { " ready" } else if paused { " paused" } else { "" };
-    let label = format!("{} {}{status}", phase.icon(), phase.label());
-    ui.label(RichText::new(label).small().color(color));
+    if ui.available_width() >= 300.0 {
+        ui.label(RichText::new(format!("{}{status}", phase.label())).small().color(color));
+    }
 
     let time_tip = if paused {
         if waiting_for_break { "Break ready" } else { "Paused" }.to_string()
@@ -630,7 +626,9 @@ fn running_widget(ui: &mut egui::Ui, st: &mut AppState, pal: &theme::Palette) {
         st.pomodoro.toggle_pause(now);
     }
     let track = pal.muted.gamma_multiply(0.35);
-    ring(ui, frac, color, track).on_hover_text(stats_line(&st.pomodoro));
+    if ui.available_width() >= 140.0 {
+        ring(ui, frac, color, track).on_hover_text(stats_line(&st.pomodoro));
+    }
 }
 
 // ---------------------------------------------------------------------------

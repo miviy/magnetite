@@ -651,15 +651,18 @@ impl Wizard {
         let index = STEPS.iter().position(|s| *s == self.step).unwrap_or(0);
         ui.horizontal(|ui| {
             ui.label(RichText::new(format!("Step {} of {}", index + 1, STEPS.len())).small().color(weak));
-            ui.add_space(6.0);
             let c = theme::current(ui);
-            ui.spacing_mut().item_spacing.x = 4.0;
-            for i in 0..STEPS.len() {
-                let (rect, _) = ui.allocate_exact_size(egui::vec2(18.0, 4.0), egui::Sense::hover());
-                ui.painter().rect_filled(rect, 2.0, if i <= index { c.accent } else { c.border });
-            }
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let width = ((ui.available_width() - 20.0) / STEPS.len() as f32).clamp(3.0, 22.0);
+                ui.spacing_mut().item_spacing.x = 4.0;
+                for i in (0..STEPS.len()).rev() {
+                    let (rect, _) = ui.allocate_exact_size(egui::vec2(width, 4.0), egui::Sense::hover());
+                    ui.painter().rect_filled(rect, theme::radius().min(2.0), if i <= index { c.accent } else { c.border });
+                }
+            });
         });
         ui.add_space(8.0);
+        ui.style_mut().text_styles.insert(egui::TextStyle::Heading, theme::bold(21.0));
         match self.step {
             Step::Hello => self.hello(ui),
             Step::Folder => self.folder_step(ui),
@@ -685,6 +688,7 @@ impl Wizard {
                 _ => self.folder.status().is_ok(),
             };
         ui.horizontal(|ui| {
+            ui.spacing_mut().button_padding = egui::vec2(12.0, 6.0);
             if self.again.is_some() && ui.button("Cancel").clicked() {
                 outcome = Some(Outcome::Cancel);
             }
@@ -697,7 +701,7 @@ impl Wizard {
                 let label = match (last, self.again.is_some()) {
                     (false, _) if index == 0 => "Get started",
                     (false, _) => "Next",
-                    (true, false) => "Start using Magnetite",
+                    (true, false) => "Open workspace",
                     (true, true) => "Done",
                 };
                 let button = crate::widgets::primary(ui, label);
@@ -722,33 +726,25 @@ impl Wizard {
     }
 
     fn hello(&mut self, ui: &mut egui::Ui) {
-        if self.again.is_some() {
-            ui.heading("Set up Magnetite again");
-            ui.add_space(6.0);
-            ui.add(
-                egui::Label::new(
-                    "Go through the setup again: where your Magnetite folder is, how Magnetite looks, and which sections it shows. \
-                     You see each change as you make it; Cancel puts everything back.",
-                )
-                .wrap(),
-            );
-            return;
-        }
-        ui.label(RichText::new("Welcome to Magnetite").size(22.0));
-        ui.add_space(6.0);
-        ui.add(egui::Label::new("Keep your tasks, calendar and notes together in a folder you choose.").wrap());
+        let again = self.again.is_some();
+        ui.label(RichText::new(if again { "Review your setup" } else { "Set up your workspace" }).font(theme::bold(24.0)));
+        ui.add_space(2.0);
+        ui.add(egui::Label::new(if again {
+            "Try a different layout, change the theme or move your files. Cancel to keep your current setup."
+        } else {
+            "Keep tasks, calendars and notes together. Your files stay in a folder you choose."
+        }).wrap());
         ui.add_space(10.0);
-        ui.label(RichText::new("Set up your workspace").font(theme::bold(14.0)));
         for (icon, text) in [
-            (Icon::Folder, "Choose a folder for your data"),
-            (Icon::Sun, "Pick a theme and text size"),
-            (Icon::Checklist, "Choose which sections to show"),
+            (Icon::Folder, "Choose where to keep your files"),
+            (Icon::Contrast, "Pick a theme and text size"),
+            (Icon::Layout, "Choose which sections to show"),
             (Icon::Keyboard, "Learn the main shortcuts"),
         ] {
             bullet(ui, icon, text);
         }
         ui.add_space(6.0);
-        ui.label(RichText::new("You can change all of it later in Settings.").color(ui.visuals().weak_text_color()));
+        ui.weak("You can change these choices later in Settings.");
     }
 
     fn folder_step(&mut self, ui: &mut egui::Ui) {
@@ -862,9 +858,9 @@ impl Wizard {
     }
 
     fn sections(&mut self, ui: &mut egui::Ui) {
-        ui.heading("What Magnetite shows");
+        ui.heading("Choose your sections");
         ui.add_space(6.0);
-        ui.label("Turn off what you don't need. Nothing is deleted: a section that's off keeps its data for later.");
+        ui.label("Hide any section you don’t use. Your data stays available when you turn it back on.");
         ui.add_space(10.0);
         let s = &mut self.settings;
         // `others`: how many of the other sections are on, counted as each
@@ -883,15 +879,15 @@ impl Wizard {
             ui.add_space(6.0);
         };
         let others = usize::from(s.calendar_section) + usize::from(s.notes_section);
-        toggle(ui, &mut s.tasks_section, others, Icon::Check, "Tasks", "Lists, due dates, reminders, repeating tasks, a board and a priority matrix, and a focus timer.");
+        toggle(ui, &mut s.tasks_section, others, Icon::Checklist, "Tasks", "Lists, due dates, reminders, repeating tasks, a board and a priority matrix, and a focus timer.");
         let others = usize::from(s.tasks_section) + usize::from(s.notes_section);
         toggle(ui, &mut s.calendar_section, others, Icon::Calendar, "Calendar", "Your days, weeks and months, with events and timed tasks. Imports .ics calendars.");
         let others = usize::from(s.tasks_section) + usize::from(s.calendar_section);
-        toggle(ui, &mut s.notes_section, others, Icon::Page, "Notes", "Markdown notes with links between them, images, a graph of how they connect and every earlier version kept.");
+        toggle(ui, &mut s.notes_section, others, Icon::Notebook, "Notes", "Markdown notes with links between them, images, a graph of how they connect and every earlier version kept.");
     }
 
     fn guide(&mut self, ui: &mut egui::Ui) {
-        ui.heading("How to use it");
+        ui.heading("Getting around");
         ui.add_space(8.0);
         let key = |action: Shortcut| {
             let hint = self.keys.hint(action);
@@ -1044,9 +1040,14 @@ fn preview(ui: &mut egui::Ui, s: &Settings) {
 pub fn first_run_screen(ui: &mut egui::Ui, wizard: &mut Wizard) -> Option<Outcome> {
     let mut outcome = None;
     crate::shell::card(ui, 620.0, |ui| {
-        wizard.content(ui);
-        ui.add_space(16.0);
-        outcome = wizard.nav(ui);
+        let compact = ui.ctx().content_rect().height() < 480.0;
+        let pad = if compact { 14 } else { 26 };
+        egui::Frame::NONE.fill(theme::current(ui).surface).inner_margin(pad).corner_radius(theme::window_radius()).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            wizard.content(ui);
+            ui.add_space(if compact { 6.0 } else { 20.0 });
+            outcome = wizard.nav(ui);
+        });
         ui.add_space(24.0);
     });
     outcome
@@ -1098,7 +1099,7 @@ pub fn show(ctx: &egui::Context, st: &mut AppState) {
     if let Some(mut wizard) = st.welcome.take() {
         let height = (ctx.content_rect().height() - 140.0).max(200.0);
         let mut outcome = None;
-        egui::Modal::new(egui::Id::new("welcome_again")).show(ctx, |ui| {
+        egui::Modal::new(egui::Id::new("welcome_again")).frame(crate::widgets::dialog_frame(ctx)).show(ctx, |ui| {
             ui.set_width(560.0_f32.min(ctx.content_rect().width() - 60.0));
             // As tall on every step, so the buttons stay put.
             egui::ScrollArea::vertical().max_height(height).auto_shrink([false, true]).show(ui, |ui| {
