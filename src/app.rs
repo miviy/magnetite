@@ -4520,6 +4520,7 @@ mod entry_tests {
         let root = std::env::temp_dir().join(format!("magnetite-search-position-{}", std::process::id()));
         let mut w = Window::open(&root);
         w.app.st.settings.top_bar.save_status = true;
+        w.app.st.settings.focus_timer = true;
         let field = |w: &Window| w.ctx.data_mut(|d| {
             let id = Id::new("top_bar_search");
             let rect = d.get_temp::<Rect>(id).unwrap();
@@ -4535,8 +4536,13 @@ mod entry_tests {
             if width >= 1100.0 {
                 assert!((rect.center().x - width * 0.5).abs() <= 1.0);
             }
-            w.frame(vec![Event::PointerMoved(rect.center())]);
-            assert_eq!(field(&w), rect);
+            let focus = super::layout_tests::label_center(w.last.as_ref().unwrap(), "Focus");
+            for at in [focus, rect.center()] {
+                w.frame(vec![Event::PointerMoved(at)]);
+                assert_eq!(field(&w), rect);
+                w.frame(vec![]);
+                assert_eq!(field(&w), rect);
+            }
             w.app.st.settings_dirty = true;
             w.frame(vec![]);
             assert_eq!(field(&w), rect);
