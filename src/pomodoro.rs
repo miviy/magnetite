@@ -503,7 +503,8 @@ fn stats_line(p: &Pomodoro) -> String {
 
 fn idle_menu(ui: &mut egui::Ui, st: &mut AppState, pal: &theme::Palette) {
     let work_min = minutes_of(phase_len(Phase::Work, &st.settings));
-    let button = egui::Button::new((crate::icons::slot(ui), "Focus")).frame_when_inactive(false);
+    // The hover frame must not add two points to the measured title bar.
+    let button = egui::Button::new((crate::icons::slot(ui), "Focus")).frame_when_inactive(false).stroke(Stroke::NONE);
     let (resp, _) = egui::containers::menu::MenuButton::from_button(button).ui(ui, |ui| {
         widgets::menu(ui);
         ui.set_min_width(240.0);

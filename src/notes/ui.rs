@@ -89,7 +89,7 @@ const OUTLINE_MIN_WIDTH: f32 = 900.0;
 const SHARED_BAR_MIN: f32 = 650.0;
 /// Leave a readable filename and a gap after the formatting tools, even
 /// with all six view controls and the file extension showing.
-const BAR_RIGHT_RESERVE: f32 = 388.0;
+const BAR_RIGHT_RESERVE: f32 = 320.0;
 const UNTITLED: &str = "Untitled";
 /// Longest name a file may get (matches `store::sanitize_component`).
 const NAME_LIMIT: usize = 120;
