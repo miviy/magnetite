@@ -302,6 +302,23 @@ fn the_selected_day_stays_shown_when_the_week_start_changes() {
 }
 
 #[test]
+fn todays_plan_opens_on_today_whatever_day_was_left_open() {
+    let (mut h, _) = setup();
+    set_span(&mut h, Span::Day);
+    let sid = EId::new(STATE_ID);
+    let state = |h: &Harness| h.ctx.data(|d| d.get_temp::<PlanState>(sid)).expect("the view's state");
+    let mut ps = state(&h);
+    ps.go(Span::Day, 3, true);
+    h.ctx.data_mut(|d| d.insert_temp(sid, ps));
+    h.settle();
+    assert_ne!(state(&h).anchor, h.st.today);
+    crate::views::home::open_plan(&h.ctx, &mut h.st);
+    h.settle();
+    let ps = state(&h);
+    assert_eq!((ps.anchor, ps.selected), (h.st.today, h.st.today));
+}
+
+#[test]
 fn a_task_being_typed_keeps_its_day_overnight() {
     let today = NaiveDate::from_ymd_opt(2026, 12, 13).unwrap();
     let tomorrow = add_days(today, 1);

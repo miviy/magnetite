@@ -1407,18 +1407,35 @@ fn apply(st: &mut AppState, ps: &mut PlanState, span: Span, monday: bool, acts: 
     }
 }
 
-/// The checkbox of a row: a planned repeating task that was done on its day
-/// becomes open there again; anything else is completed or reopened.
+/// The checkbox of a row: about its day, or about the task in the tray.
 fn toggle(st: &mut AppState, id: Id, place: Place) {
-    let Some(t) = st.store.task(id) else { return };
-    if let Place::Day(day) = place {
-        if !t.is_done() && st.plan.day(day).iter().any(|e| e.task == id && plan::is_record(e, t)) {
-            let t = t.clone();
-            st.plan.reopen(&t, day);
-            return;
+    match place {
+        Place::Day(day) => toggle_on(st, id, day),
+        _ => toggle_done_with_toast(st, id),
+    };
+}
+
+/// The checkbox of a task planned on `day`: a repeating task that was done
+/// on that day becomes open there again; anything else is completed or
+/// reopened. Returns what `toggle_done_with_toast` does.
+pub fn toggle_on(st: &mut AppState, id: Id, day: NaiveDate) -> bool {
+    if let Some(t) = st.store.task(id).filter(|t| !t.is_done()) {
+        if st.plan.reopen(t, day) {
+            return false;
         }
     }
-    toggle_done_with_toast(st, id);
+    toggle_done_with_toast(st, id)
+}
+
+/// Have the view show today, whatever day it was left on.
+pub fn show_today(ctx: &egui::Context, today: NaiveDate) {
+    ctx.data_mut(|d| {
+        let sid = EId::new(STATE_ID);
+        if let Some(mut ps) = d.get_temp::<PlanState>(sid) {
+            ps.go_today(today);
+            d.insert_temp(sid, ps);
+        }
+    });
 }
 
 /// Plan an existing task on `day`.
