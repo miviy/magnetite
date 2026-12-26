@@ -40,11 +40,13 @@ Settings > Tasks chooses what each task shows under its title (due date, repeat,
 
 ## Themes
 
-In Settings > Appearance, open **Light theme** or **Dark theme** to preview palettes and pick one for each mode. The choices include Magnetite Light and Dark, Catppuccin (Latte, Frappé, Macchiato and Mocha), Nord, Dracula, Gruvbox, Solarized, Rosé Pine and Tokyo Night.
+In Settings > Appearance, choose a **Light theme** and a **Dark theme**. Preview Sandstone, Mist, Evergreen, Velvet or one of the other built-in palettes. Mode switches between them or follows your computer.
 
-Mode chooses light, dark or whatever your computer uses. Each theme comes with its own accent colours, and any other colour works too.
+Pick an accent, type a hex value or open **Advanced colours** to adjust individual interface and code colours. Changes are kept per theme. **Reset colours** restores the theme's original colours.
 
-**Advanced colours** changes every colour of the theme shown (background, sidebar, cards, fields, lines, text, the colours for success, warnings and danger, and those of code); **Share colours** copies them as text that another copy of Magnetite can paste. Changes are kept per theme, and **Reset colours** puts a theme back as it comes. Density and Corners set how roomy and how round everything is.
+Under **Share colours**, **Copy** puts the palette on the clipboard as JSON. Choose **Import…** to paste a palette, preview it and apply it to the current theme. You can share just a few colours, such as `{"accent": "#82b1ff"}`.
+
+Density and Corners set how roomy and how round everything is.
 
 ## Fonts
 
