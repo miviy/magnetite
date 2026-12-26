@@ -178,7 +178,7 @@ Keep new UI consistent with these shared pieces instead of styling each view by 
   differs from `theme::LEGACY_ACCENT`, a colour chosen before themes, which applies to every theme.
   `theme::radius()` is the corner radius (Settings > Appearance > Corners); use it, plus a little for
   cards, instead of fixed radii. A new palette needs a unique id, readable text (a test checks the
-  contrast) and its credit in `palettes.rs` and the README.
+  contrast) and its credit in `palettes.rs` and `docs/credits.md`.
 * **Tags** (`views/tags.rs`). A tag is only its name in `Task::tags`, compared with `tag_eq`;
   clean typed ones with `model::clean_tag`. `TaskStore::tag_colors` holds only colours the user
   picked (by lowercase name, left out of the file when empty); `tag_color` gives any other tag one
@@ -1307,7 +1307,7 @@ Rules worth keeping:
 * `any_keys_can_be_undone` presses random keys in both editors and undoes them all. After a change
   here run it longer: `VIM_ROUNDS=600 VIM_SEED=11 cargo test formatted::vim`.
 
-Not covered, and said so in the README: visual block, macros, marks and the jump list, replace mode,
+Not covered, and said so in `docs/writing.md`: visual block, macros, marks and the jump list, replace mode,
 patterns, `:s` and other commands, tag objects, Ctrl+A and Ctrl+X. Keys that would start a macro or
 use a mark say so under the note and take their second letter with them.
 

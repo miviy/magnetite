@@ -193,7 +193,7 @@ jobs:
         run: |
           set -euo pipefail
           if [ -z "$MINISIGN_SECRET_KEY" ]; then
-            echo "::error::The MINISIGN_SECRET_KEY secret isn't set. See Releases in README.md."
+            echo "::error::The MINISIGN_SECRET_KEY secret isn't set. See docs/releasing.md."
             exit 1
           fi
           version="${GITHUB_REF_NAME#v}"

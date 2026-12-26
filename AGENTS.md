@@ -66,6 +66,12 @@ opportunities to improve them.
 - For changes to note saving, verify existing files open and retain their format
   and line endings. Report what passed and what you couldn't verify.
 
+## Documentation
+
+- `README.md` is a short front page. Describe features in the matching page under
+  `docs/` (see `docs/README.md`), and add to the README only what a newcomer needs.
+- README screenshots are in `.github/readme/`, light and dark, with made-up data.
+
 ## Checks
 
 clippy, cargo-deny, CodeQL, Codecov, Dependabot alerts, secret scanning.
