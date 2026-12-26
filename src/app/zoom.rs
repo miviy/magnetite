@@ -55,16 +55,16 @@ pub(super) fn under_pointer(ctx: &Context) -> bool {
 }
 
 impl Bar {
-    pub(super) fn show(mut self, ctx: &Context, st: &mut AppState, top: f32) -> Option<Self> {
+    pub(super) fn show(mut self, ctx: &Context, st: &mut AppState, top: f32, window: &mut f32) -> Option<Self> {
         let now = ctx.input(|i| i.time);
-        if st.dialog_open() || st.notes_ui.show_trash || egui::Popup::is_any_open(ctx)
+        if st.dialog_open() || st.trash.open || egui::Popup::is_any_open(ctx)
             || self.page.is_some() && self.page != page(st) {
             return None;
         }
         let (name, value, range, [less, more, reset]) = if self.page.is_some() {
             ("Page", st.note_look().zoom, crate::notes::page::ZOOM, [NoteZoomOut, NoteZoomIn, NoteZoomReset])
         } else {
-            ("App", ctx.zoom_factor(), 0.2..=5.0, [ZoomOut, ZoomIn, ZoomReset])
+            ("App", *window, 0.2..=5.0, [ZoomOut, ZoomIn, ZoomReset])
         };
         let edge = if self.page.is_some() { st.split.active_right_edge() } else { None };
         let offset = edge.map_or(0.0, |x| x - ctx.content_rect().right());
@@ -105,11 +105,7 @@ impl Bar {
                 });
             });
         if let Some(action) = action {
-            let mut window = ctx.zoom_factor();
-            apply(ctx, st, action, &mut window);
-            if window != ctx.zoom_factor() {
-                ctx.set_zoom_factor(window);
-            }
+            apply(ctx, st, action, window);
             self.until = now + LINGER;
             ctx.request_repaint();
         } else if area.response.clicked_elsewhere() {
