@@ -224,7 +224,7 @@ mod tests {
         for density in crate::theme::Density::ALL {
             let settings = crate::model::Settings { density: density.id().to_owned(), ..Default::default() };
             crate::theme::apply(&ctx, &settings);
-            for width in [318.0, 565.0, 640.0, 800.0] {
+            for width in [crate::split::MIN_PANE - 32.0, 318.0, 565.0, 640.0, 800.0] {
                 let screen_rect = Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(width, 400.0)));
                 let _ = ctx.run_ui(egui::RawInput { screen_rect, ..Default::default() }, |ui| {
                     bar.show(ui, &mut text, |_| panic!("unexpected edit"));

@@ -71,6 +71,10 @@ pub fn task_folder_menu(ui: &mut egui::Ui, st: &mut AppState, list: Id, folder: 
 
 /// Shared right-click menu for a task, used by every view for consistency.
 pub fn task_context_menu(ui: &mut egui::Ui, st: &mut AppState, id: Id) {
+    crate::widgets::actions_menu(ui, |ui| task_actions(ui, st, id));
+}
+
+fn task_actions(ui: &mut egui::Ui, st: &mut AppState, id: Id) {
     let Some(task) = st.store.task(id) else {
         ui.close();
         return;
@@ -205,7 +209,7 @@ pub fn task_context_menu(ui: &mut egui::Ui, st: &mut AppState, id: Id) {
         crate::archive::quick(st, &[crate::archive::Key::Active(crate::archive::Kind::Tasks, id)]);
         ui.close();
     }
-    if ui.button("Delete").clicked() {
+    if ui.button(egui::RichText::new("Delete").color(crate::theme::current(ui).danger)).clicked() {
         st.delete_task_with_undo(id);
         ui.close();
     }

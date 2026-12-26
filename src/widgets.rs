@@ -22,6 +22,14 @@ pub fn menu(ui: &mut egui::Ui) {
     spacing.item_spacing.y = 2.0;
 }
 
+/// Taller action menus can outgrow a small or zoomed window. Keep the
+/// last item reachable and leave room for the frame.
+pub fn actions_menu(ui: &mut egui::Ui, items: impl FnOnce(&mut egui::Ui)) {
+    menu(ui);
+    let height = (ui.ctx().content_rect().height() - 32.0).max(80.0);
+    egui::ScrollArea::vertical().max_height(height).show(ui, items);
+}
+
 /// Painted at the current display scale, with a larger keyboard and pointer target.
 /// `keys`: the focus mode shortcut as shown, or empty without one.
 pub fn sidebar_toggle(ui: &mut egui::Ui, shown: bool, keys: &str) -> egui::Response {

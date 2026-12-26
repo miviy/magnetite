@@ -744,7 +744,7 @@ pub fn event_menu(ui: &mut egui::Ui, st: &mut AppState, id: Id, at: NaiveDateTim
         return false;
     };
     let mut opened = false;
-    ui.set_min_width(180.0);
+    crate::widgets::menu(ui);
     let read_only = st.events.is_read_only(e.calendar);
     if ui.button(if read_only { "Show details" } else { "Edit" }).clicked() {
         st.select_event(id, Some(at));
@@ -797,7 +797,7 @@ pub fn event_menu(ui: &mut egui::Ui, st: &mut AppState, id: Id, at: NaiveDateTim
             crate::archive::quick(st, &[crate::archive::Key::Active(crate::archive::Kind::Events, id)]);
             ui.close();
         }
-        if ui.button("Delete").clicked() {
+        if ui.button(RichText::new("Delete").color(theme::current(ui).danger)).clicked() {
             change_event(st, id, at, Change::Delete);
             ui.close();
         }
