@@ -371,7 +371,7 @@ fn theme_menus_keep_dark_and_light_choices_separate() {
     let mut window = Window::new("theme-menu", egui::vec2(1180.0, 760.0));
     window.open_page(SettingsTab::Appearance);
     let dark = window.st.settings.dark_theme.clone();
-    let menu = window.control_of("Light theme").center();
+    let menu = window.position("Magnetite Light");
     assert!(window.visible("Accent colour"));
     assert!(!window.visible("Nord Light"));
     window.click(menu);
@@ -380,6 +380,82 @@ fn theme_menus_keep_dark_and_light_choices_separate() {
     assert_eq!(window.st.settings.dark_theme, dark);
     assert_eq!(window.st.settings.theme, crate::model::ThemeChoice::Light);
     assert!(window.st.settings_dirty);
+}
+
+#[test]
+fn theme_menu_fits_after_the_window_shrinks() {
+    let mut window = Window::new("theme-resize", egui::vec2(660.0, 720.0));
+    window.open_page(SettingsTab::Appearance);
+    window.click_label("Magnetite Light");
+    window.click_label("Sandstone");
+    window.size.x = 420.0;
+    window.settle();
+    window.click_label("Sandstone");
+    let option = window.position("Mist");
+    let menu = window.ctx.layer_id_at(option).unwrap();
+    let panel = window.ctx.memory(|m| m.area_rect(menu.id)).unwrap();
+    assert!(window.dialog().x_range().contains(panel.right()), "menu exceeds the dialog: {panel:?}");
+    window.click(option);
+    assert_eq!(window.st.settings.light_theme, "mist");
+}
+
+#[test]
+fn a_partial_hex_edit_keeps_the_shared_accent() {
+    let mut window = Window::new("accent-hex", egui::vec2(1180.0, 760.0));
+    window.st.settings.accent = [17, 34, 51];
+    window.open_page(SettingsTab::Appearance);
+    window.click_label("#112233");
+    window.key(egui::Key::A, Modifiers::COMMAND);
+    window.type_text("#a1");
+    assert!(window.visible("#a1"));
+    assert_eq!(window.st.settings.accent, [17, 34, 51]);
+    assert!(window.st.settings.theme_colors.is_empty());
+    assert!(!window.st.settings_dirty);
+    window.type_text("d4b3");
+    assert_eq!(window.st.settings.theme_colors[theme::DEFAULT_DARK]["accent"], "#a1d4b3");
+    assert!(window.st.settings_dirty);
+}
+
+#[test]
+fn palette_import_needs_a_valid_colour_and_explicit_confirmation() {
+    let mut window = Window::new("import-colours", egui::vec2(1180.0, 760.0));
+    window.open_page(SettingsTab::Appearance);
+    let before = window.st.settings.clone();
+    window.click_label("Import…");
+    window.type_text("malformed");
+    window.click_label("Apply");
+    assert!(window.visible("No valid colours found."));
+    window.click_label("Cancel");
+    assert!(!window.visible("Apply"));
+
+    window.click_label("Import…");
+    window.type_text(r##"{"accent": "#a1d4b3", "unknown": "#ff0000"}"##);
+    assert!(window.visible("1 colour for Magnetite Dark"));
+    assert_eq!(window.st.settings, before);
+    assert!(!window.st.settings_dirty);
+    window.click_label("Apply");
+    let after = &window.st.settings;
+    assert_eq!(after.theme_colors[theme::DEFAULT_DARK]["accent"], "#a1d4b3");
+    assert_eq!(after.theme_colors.len(), 1);
+    assert!(window.st.settings_dirty);
+    assert!(!window.visible("Apply"));
+}
+
+#[test]
+fn an_import_draft_stays_with_the_selected_palette() {
+    let mut window = Window::new("palette-draft", egui::vec2(1180.0, 760.0));
+    window.open_page(SettingsTab::Appearance);
+    window.click_label("Import…");
+    window.type_text(r##"{"accent": "#dba9ba"}"##);
+    window.click_label("Magnetite Dark");
+    window.click_label("Evergreen");
+    assert!(!window.visible("Apply"));
+    assert!(window.st.settings.theme_colors.is_empty());
+    window.click_label("Import…");
+    assert!(window.visible("Preview for Evergreen"));
+    window.click_label("General");
+    window.click_label("Appearance");
+    assert!(!window.visible("Apply"));
 }
 
 #[test]

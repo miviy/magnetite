@@ -2,7 +2,7 @@
 //! rest of the look (hover and pressed shades, stripes, code backgrounds) is
 //! mixed from them in `theme::visuals`, so a theme can't forget one.
 //!
-//! Besides Magnetite's own two, the themes use the colours of well-known
+//! Besides Magnetite's own, the themes use the colours of well-known
 //! open palettes, credited here and in `README.md`:
 //! * Catppuccin (Latte, Frappé, Macchiato, Mocha), MIT, github.com/catppuccin/catppuccin
 //! * Nord, MIT, github.com/nordtheme/nord
@@ -121,6 +121,74 @@ pub const THEMES: &[Theme] = &[
             ("Pink", 0xe86fa8),
             ("Violet", 0xa98bf0),
             ("Silver", 0xa9b4c2),
+        ],
+    },
+    Theme {
+        id: "sandstone",
+        name: "Sandstone",
+        dark: false,
+        credit: "",
+        colors: colors(0xfffbf5, 0xf5eee4, 0xfffdf9, 0xfffdf9, 0xe4dbce, 0x342a25, 0x70625b, 0xa24725, 0x38724b, 0x8d580f, 0xb82942)
+            .code(0x864473, 0x3b6b39, 0x9b4c1f, 0x30608a, 0x126b67, 0x786b5f),
+        accents: &[
+            ("Clay", 0xa24725),
+            ("Ochre", 0x8d580f),
+            ("Olive", 0x566925),
+            ("Bay", 0x126b67),
+            ("Denim", 0x30608a),
+            ("Plum", 0x864473),
+            ("Poppy", 0xaf3041),
+        ],
+    },
+    Theme {
+        id: "mist",
+        name: "Mist",
+        dark: false,
+        credit: "",
+        colors: colors(0xf7fafc, 0xe7eff4, 0xffffff, 0xffffff, 0xd4dfe7, 0x203145, 0x54677e, 0x205ca3, 0x116b57, 0x935509, 0xba3446)
+            .code(0x6147a8, 0x116b57, 0x963c5e, 0x205ca3, 0x006877, 0x62778b),
+        accents: &[
+            ("Cobalt", 0x205ca3),
+            ("Lagoon", 0x006877),
+            ("Juniper", 0x116b57),
+            ("Slate", 0x485975),
+            ("Iris", 0x6147a8),
+            ("Berry", 0x963c5e),
+            ("Copper", 0xa24f28),
+        ],
+    },
+    Theme {
+        id: "evergreen",
+        name: "Evergreen",
+        dark: true,
+        credit: "",
+        colors: colors(0x15211f, 0x0d1716, 0x1f302d, 0x192a28, 0x344743, 0xe3f1eb, 0xa4bbb2, 0x87dbc0, 0xafd981, 0xf7c37f, 0xff8d93)
+            .code(0xd4abef, 0xbadb84, 0xf7c37f, 0x90c9f5, 0x87dbc0, 0x91aba1),
+        accents: &[
+            ("Mint", 0x87dbc0),
+            ("Fern", 0xafd981),
+            ("Honey", 0xf7c37f),
+            ("Apricot", 0xffaf83),
+            ("Coral", 0xff8d93),
+            ("Orchid", 0xd4abef),
+            ("Sky", 0x90c9f5),
+        ],
+    },
+    Theme {
+        id: "velvet",
+        name: "Velvet",
+        dark: true,
+        credit: "",
+        colors: colors(0x211c26, 0x17131c, 0x2f2835, 0x28212f, 0x43394c, 0xf6ecfa, 0xb9abbe, 0xf3a6cd, 0x8fdab8, 0xf7c589, 0xff8c9a)
+            .code(0xe4abfa, 0x8fdab8, 0xf7c589, 0xa6c5ff, 0xf3a6cd, 0xa998b4),
+        accents: &[
+            ("Peony", 0xf3a6cd),
+            ("Lilac", 0xd0adff),
+            ("Periwinkle", 0xa6c5ff),
+            ("Sea glass", 0x8fdab8),
+            ("Butter", 0xefe29d),
+            ("Peach", 0xffb492),
+            ("Rose", 0xff8c9a),
         ],
     },
     Theme {

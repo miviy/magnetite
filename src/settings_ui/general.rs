@@ -83,30 +83,16 @@ pub(super) fn appearance(ui: &mut Ui, s: &mut Settings, d: &Settings, integrated
         row(ui, "Mode", Some(help), &mut s.theme, d.theme, |ui, v| {
             menu(ui, v, &[(ThemeChoice::System, "Match system", ""), (ThemeChoice::Light, "Light", ""), (ThemeChoice::Dark, "Dark", "")])
         });
-        for dark in [false, true] {
-            let (label, default) = if dark { ("Dark theme", theme::DEFAULT_DARK) } else { ("Light theme", theme::DEFAULT_LIGHT) };
-            let chosen = theme::chosen(s, dark);
-            let mut selected = chosen.id;
-            let mut picked = false;
-            row(ui, label, None, &mut selected, default, |ui, value| {
-                let response = super::controls::combo_box(ui, label).selected_text(chosen.name).show_ui(ui, |ui| {
-                    ui.set_min_width(210.0);
-                    for t in THEMES.iter().filter(|t| t.dark == dark) {
-                        if theme_option(ui, t, &theme::resolve(s, t), t.id == chosen.id).clicked() {
-                            picked = true;
-                            *value = t.id;
-                            ui.close();
-                        }
-                    }
-                });
-                response.response
+        // Show the two palettes side by side while their names fit.
+        if ui.available_width() >= 580.0 {
+            ui.spacing_mut().item_spacing.x = 16.0;
+            ui.columns(2, |columns| {
+                theme_choice(&mut columns[0], s, false);
+                theme_choice(&mut columns[1], s, true);
             });
-            if picked || selected != chosen.id {
-                selected.clone_into(if dark { &mut s.dark_theme } else { &mut s.light_theme });
-                if s.theme != ThemeChoice::System {
-                    s.theme = if dark { ThemeChoice::Dark } else { ThemeChoice::Light };
-                }
-            }
+        } else {
+            theme_choice(ui, s, false);
+            theme_choice(ui, s, true);
         }
     });
     colours(ui, s, dark_now);
@@ -252,8 +238,43 @@ fn caret_preview(ui: &mut Ui, s: &Settings) {
     }
 }
 
-/// Previews are laid out only for an open theme menu. Keep both choices
-/// available regardless of the current system mode.
+/// Keep both choices available in every mode. The closed menu shows the
+/// colours as they look now, including changes made in the editor.
+fn theme_choice(ui: &mut Ui, s: &mut Settings, dark: bool) {
+    let (label, default) = if dark { ("Dark theme", theme::DEFAULT_DARK) } else { ("Light theme", theme::DEFAULT_LIGHT) };
+    let chosen = theme::chosen(s, dark);
+    let (reset, picked) = wide_row(ui, label, None, chosen.id != default, |ui| ui.scope(|ui| {
+        let width = ui.available_width();
+        let mut title = egui::text::LayoutJob::default();
+        let font = egui::TextStyle::Button.resolve(ui.style());
+        title.append(chosen.name, 84.0, egui::TextFormat::simple(font, Color32::PLACEHOLDER));
+        ui.spacing_mut().interact_size.y = 58.0;
+        // egui keeps an open menu's size after it closes. At a new width
+        // (resize or zoom), let it measure again so the check stays in view.
+        let menu = super::controls::combo_box(ui, (label, width.round() as u32))
+            .width(width).selected_text(title).truncate().show_ui(ui, |ui| {
+                ui.spacing_mut().item_spacing.y = 2.0;
+                for t in THEMES.iter().filter(|t| t.dark == dark) {
+                    if theme_option(ui, t, &theme::resolve(s, t), t.id == chosen.id).clicked() {
+                        ui.close();
+                        return Some(t.id);
+                    }
+                }
+                None
+            });
+        let at = menu.response.rect.left_center() + egui::vec2(46.0, 0.0);
+        let preview = egui::Rect::from_center_size(at, egui::vec2(72.0, 42.0));
+        theme::paint_preview(ui.painter(), preview, &theme::resolve(s, chosen), theme::radius().min(5.0));
+        menu.inner.flatten()
+    }).inner);
+    if let Some(id) = if reset { Some(default) } else { picked } {
+        id.clone_into(if dark { &mut s.dark_theme } else { &mut s.light_theme });
+        if s.theme != ThemeChoice::System {
+            s.theme = if dark { ThemeChoice::Dark } else { ThemeChoice::Light };
+        }
+    }
+}
+
 fn theme_option(ui: &mut Ui, t: &Theme, colors: &theme::Colors, chosen: bool) -> Response {
     let (rect, response) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 42.0), egui::Sense::click());
     response.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::RadioButton, ui.is_enabled(), chosen, t.name));
@@ -262,7 +283,11 @@ fn theme_option(ui: &mut Ui, t: &Theme, colors: &theme::Colors, chosen: bool) ->
         let preview = egui::Rect::from_center_size(rect.left_center() + egui::vec2(32.0, 0.0), egui::vec2(50.0, 30.0));
         theme::paint_preview(ui.painter(), preview, colors, theme::radius().min(4.0));
         let at = rect.left_center() + egui::vec2(66.0, 0.0);
-        ui.painter().text(at, egui::Align2::LEFT_CENTER, t.name, egui::FontId::proportional(13.0), ui.visuals().text_color());
+        let color = ui.visuals().text_color();
+        let mut name = egui::text::LayoutJob::single_section(t.name.into(), egui::TextFormat::simple(egui::FontId::proportional(14.0), color));
+        name.wrap = egui::text::TextWrapping::truncate_at_width((rect.right() - at.x - 30.0).max(1.0));
+        let name = ui.painter().layout_job(name);
+        ui.painter().galley(at - egui::vec2(0.0, name.size().y / 2.0), name, color);
         if chosen {
             icons::paint(ui.painter(), rect.right_center() - egui::vec2(14.0, 0.0), Icon::Check, theme::current(ui).accent);
         }
@@ -272,16 +297,15 @@ fn theme_option(ui: &mut Ui, t: &Theme, colors: &theme::Colors, chosen: bool) ->
 
 /// Id of the switch that shows every colour of the theme (temp memory).
 pub(super) const ADVANCED_ID: &str = "settings.theme.advanced";
-/// The colours text pasted to import, until it reads as colours.
-const IMPORT_ID: &str = "settings.theme.import";
+/// A draft to preview before changing the theme (theme id and pasted JSON).
+pub(super) const IMPORT_ID: &str = "settings.theme.import";
 
 /// The accent and, under Advanced, every colour of the theme the window
 /// shows, saved as changes to that theme.
 fn colours(ui: &mut Ui, s: &mut Settings, dark: bool) {
     let t = theme::chosen(s, dark);
-    let base = base_colors(s, t);
     let mut now = theme::resolve(s, t);
-    group_title(ui, "Colours", Some(&format!("Editing {}. Other themes keep their own colours.", t.name)));
+    group_title(ui, "Colours", Some(&format!("Changes apply to {}.", t.name)));
     rows_card(ui, |ui| {
         let changed = now.accent != t.colors.accent;
         let (reset, swatch) = wide_row(ui, "Accent colour", None, changed, |ui| accent_swatches(ui, t, now.accent));
@@ -290,10 +314,11 @@ fn colours(ui: &mut Ui, s: &mut Settings, dark: bool) {
         } else if let Some(c) = swatch {
             theme::set_color(s, t, Token::Accent, c);
         }
+        share_colours(ui, s, t, now);
         let advanced_id = egui::Id::new(ADVANCED_ID);
         let mut advanced = ui.data(|d| d.get_temp::<bool>(advanced_id)).unwrap_or(false);
         let label = "Advanced colours";
-        let help = "Edit individual colours or share a palette.";
+        let help = "Adjust interface and code colours or restore the originals.";
         action_row(ui, label, Some(help), |ui| {
             let response = button(ui, if advanced { "Hide" } else { "Show" });
             if response.clicked() {
@@ -303,6 +328,7 @@ fn colours(ui: &mut Ui, s: &mut Settings, dark: bool) {
             response
         });
         if advanced {
+            let base = base_colors(s, t);
             for token in Token::ALL.into_iter().filter(|t| *t != Token::Accent) {
                 let mut value = token.get(&now);
                 let default = token.get(&base);
@@ -311,17 +337,6 @@ fn colours(ui: &mut Ui, s: &mut Settings, dark: bool) {
                     theme::set_color(s, t, token, value);
                     token.set(&mut now, value);
                 }
-            }
-            let mut copy = false;
-            action_row(ui, "Share colours", Some("Copy them as text, or paste text copied from another theme."), |ui| {
-                ui.spacing_mut().item_spacing.x = 6.0;
-                let response = button(ui, "Copy").on_hover_text("Copy this theme\u{2019}s colours as text");
-                copy = response.clicked();
-                import_field(ui, s, t);
-                response
-            });
-            if copy {
-                ui.ctx().copy_text(export(&now));
             }
             // An accent chosen before themes changes every theme too.
             let edited = s.theme_colors.get(t.id).is_some_and(|m| !m.is_empty()) || s.accent != theme::LEGACY_ACCENT;
@@ -353,8 +368,7 @@ fn accent_swatches(ui: &mut Ui, t: &Theme, current: Color32) -> Option<Color32> 
     let mut picked = None;
     ui.horizontal_wrapped(|ui| {
         ui.spacing_mut().item_spacing = egui::vec2(6.0, 6.0);
-        for &(name, value) in t.accents {
-            let colour = theme::parse_hex(&format!("{value:06x}")).unwrap_or(current);
+        for (name, colour) in t.named_accents() {
             let (rect, response) = ui.allocate_exact_size(egui::vec2(22.0, 22.0), egui::Sense::click());
             let selected = colour == current;
             if ui.is_rect_visible(rect) {
@@ -362,7 +376,7 @@ fn accent_swatches(ui: &mut Ui, t: &Theme, current: Color32) -> Option<Color32> 
                 ui.painter().circle_filled(c, 8.5, colour);
                 if selected {
                     ui.painter().circle_stroke(c, 10.5, egui::Stroke::new(1.5, ui.visuals().strong_text_color()));
-                } else if response.hovered() {
+                } else if response.hovered() || response.has_focus() {
                     ui.painter().circle_stroke(c, 10.5, egui::Stroke::new(1.0, ui.visuals().weak_text_color()));
                 }
             }
@@ -372,10 +386,15 @@ fn accent_swatches(ui: &mut Ui, t: &Theme, current: Color32) -> Option<Color32> 
             }
         }
         ui.add_space(4.0);
-        let mut rgb = [current.r(), current.g(), current.b()];
-        if egui::widgets::color_picker::color_edit_button_srgb(ui, &mut rgb).on_hover_text("Any other colour").changed() {
-            picked = Some(Color32::from_rgb(rgb[0], rgb[1], rgb[2]));
-        }
+        ui.allocate_ui_with_layout(egui::vec2(138.0, 28.0), egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            let mut value = current;
+            colour_edit(ui, (t.id, Token::Accent.id()), &mut value).on_hover_text("Type an accent colour in hex");
+            // A partial hex edit changes the text, but must not replace
+            // a legacy accent shared by all themes with a per-theme override.
+            if value != current {
+                picked = Some(value);
+            }
+        });
     });
     picked
 }
@@ -431,27 +450,64 @@ fn import(text: &str) -> Vec<(Token, Color32)> {
         .collect()
 }
 
-/// A field to paste colours into; they apply as soon as they read as colours.
-fn import_field(ui: &mut Ui, s: &mut Settings, t: &Theme) {
+/// Sharing sits alongside the accent, so importing a palette never needs
+/// a trip through every individual colour. Only Apply changes the theme.
+fn share_colours(ui: &mut Ui, s: &mut Settings, t: &Theme, now: theme::Colors) {
     let id = egui::Id::new(IMPORT_ID);
-    let mut text = ui.data(|d| d.get_temp::<String>(id)).unwrap_or_default();
-    let field = ui.add(
-        egui::TextEdit::singleline(&mut text)
-            .desired_width(110.0)
-            .char_limit(1000)
-            .margin(egui::Margin::symmetric(8, 5))
-            .hint_text("Paste colours"),
-    );
-    let colours = import(&text);
-    if colours.is_empty() {
-        if field.changed() {
-            ui.data_mut(|d| d.insert_temp(id, text));
+    let mut draft = ui.data_mut(|d| d.remove_temp::<(&'static str, String)>(id)).filter(|(name, _)| *name == t.id);
+    let mut opened = false;
+    action_row(ui, "Share colours", Some("Copy this palette or import colours from JSON."), |ui| {
+        ui.spacing_mut().item_spacing.x = 6.0;
+        let response = button(ui, if draft.is_some() { "Cancel" } else { "Import…" });
+        if response.clicked() {
+            opened = draft.is_none();
+            draft = opened.then(|| (t.id, String::new()));
         }
-    } else {
+        if button(ui, "Copy").on_hover_text("Copy this theme’s colours as JSON").clicked() {
+            ui.ctx().copy_text(export(&now));
+        }
+        response
+    });
+    let Some((_, mut text)) = draft else { return };
+    let field = ui.add(egui::TextEdit::singleline(&mut text)
+        .id(id.with("text"))
+        .desired_width(f32::INFINITY)
+        .char_limit(4096)
+        .margin(egui::Margin::symmetric(10, 6))
+        .font(egui::TextStyle::Monospace)
+        .hint_text(r##"Paste colours, e.g. {"accent": "#82b1ff"}"##));
+    if opened {
+        field.request_focus();
+    }
+    ui.add_space(8.0);
+    let colours = import(&text);
+    let mut preview = now;
+    for &(token, value) in &colours {
+        token.set(&mut preview, value);
+    }
+    let apply = ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 12.0;
+        let (rect, _) = ui.allocate_exact_size(egui::vec2(72.0, 42.0), egui::Sense::hover());
+        theme::paint_preview(ui.painter(), rect, &preview, theme::radius().min(5.0));
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            let apply = ui.add_enabled_ui(!colours.is_empty(), |ui| super::controls::primary_button(ui, "Apply")).inner;
+            let message = match colours.len() {
+                0 if text.trim().is_empty() => format!("Preview for {}", t.name),
+                0 => "No valid colours found.".to_owned(),
+                1 => format!("1 colour for {}", t.name),
+                n => format!("{n} colours for {}", t.name),
+            };
+            super::controls::muted(ui, &message);
+            apply.clicked()
+        }).inner
+    }).inner;
+    ui.add_space(10.0);
+    if apply {
         for (token, value) in colours {
             theme::set_color(s, t, token, value);
         }
-        ui.data_mut(|d| d.remove::<String>(id));
+    } else {
+        ui.data_mut(|d| d.insert_temp(id, (t.id, text)));
     }
 }
 
