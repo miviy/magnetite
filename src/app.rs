@@ -5,6 +5,8 @@
 //! auto-save, toast expiry) ask for a single delayed repaint via
 //! `request_repaint_after`, so an idle window uses ~0% CPU.
 
+mod zoom;
+
 use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
@@ -139,6 +141,7 @@ pub struct MagnetiteApp {
     /// as last applied to the style.
     applied_theme: Option<(ThemeChoice, [u8; 3], u32, bool, bool)>,
     scrolling: crate::scroll::Scrolling,
+    zoom_bar: Option<zoom::Bar>,
     /// The themes, changed colours, corners, density and text cursor as last
     /// applied.
     applied_look: Option<Look>,
@@ -182,6 +185,7 @@ impl MagnetiteApp {
             st,
             applied_theme: None,
             scrolling: Default::default(),
+            zoom_bar: None,
             applied_look: None,
             applied_tooltips: None,
             applied_fonts: None,
@@ -456,12 +460,17 @@ impl MagnetiteApp {
             let Some(action) = ctx.input_mut(|i| st.keymap.take(i, st.key_scopes, wants)) else {
                 break false;
             };
-            if Self::run_shortcut(st, action, &mut zoom) {
+            if let Some(bar) = zoom::apply(ctx, st, action, &mut zoom) {
+                self.zoom_bar = Some(bar);
+            } else if Self::run_shortcut(st, action) {
                 break true;
             }
         };
         if zoom != initial_zoom {
             ctx.set_zoom_factor(zoom);
+        }
+        if self.zoom_bar.is_some() && ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape)) {
+            self.zoom_bar = None;
         }
         if settings_changed {
             st.key_scopes = Active::default();
@@ -502,7 +511,7 @@ impl MagnetiteApp {
 
     /// Do what a shortcut asks. Returns true when the rest of this frame's
     /// keys should wait (the Settings window opened or closed).
-    fn run_shortcut(st: &mut AppState, action: Action, zoom: &mut f32) -> bool {
+    fn run_shortcut(st: &mut AppState, action: Action) -> bool {
         match action {
             Action::Settings => {
                 st.show_settings = !st.show_settings;
@@ -514,17 +523,6 @@ impl MagnetiteApp {
                 }
             }
             Action::Help => crate::settings_ui::open_tab(st, crate::settings_ui::SettingsTab::Shortcuts),
-            Action::ZoomIn | Action::ZoomOut => {
-                let step = if action == Action::ZoomIn { 0.1 } else { -0.1 };
-                // Match egui's zoom steps and bounds, but accumulate within this pass.
-                *zoom = ((*zoom + step).clamp(0.2, 5.0) * 10.0).round() / 10.0;
-            }
-            Action::ZoomReset => *zoom = 1.0,
-            // The graph covers the note, so there is no page to zoom.
-            Action::NoteZoomIn if st.notes_ui.graph_shown() => return Self::run_shortcut(st, Action::ZoomIn, zoom),
-            Action::NoteZoomOut if st.notes_ui.graph_shown() => return Self::run_shortcut(st, Action::ZoomOut, zoom),
-            Action::NoteZoomReset if st.notes_ui.graph_shown() => return Self::run_shortcut(st, Action::ZoomReset, zoom),
-            Action::NoteZoomIn | Action::NoteZoomOut | Action::NoteZoomReset => crate::notes::ui::zoom::run(st, action),
             Action::Search => st.palette.toggle(),
             Action::NewTask => {
                 st.section = Section::Tasks;
@@ -1971,8 +1969,9 @@ impl eframe::App for MagnetiteApp {
         } else {
             top.frame(egui::Frame::side_top_panel(ui.style()).fill(theme::sidebar_fill(ui)).inner_margin(egui::Margin::symmetric(6, 5)))
         };
-        top.show(ui, |ui| self.top_bar(ui));
-        self.content_panels(ui);
+        let bar = top.show(ui, |ui| self.top_bar(ui));
+        let over_zoom = self.zoom_bar.is_some() && zoom::under_pointer(&ctx);
+        crate::notes::editor::keep_focus(&ctx, over_zoom, || self.content_panels(ui));
 
         self.guard_close(&ctx);
         self.dialogs(&ctx);
@@ -1985,6 +1984,11 @@ impl eframe::App for MagnetiteApp {
         crate::palette::show(&ctx, &mut self.st);
         crate::reminders::show(&ctx, &mut self.st);
         self.toasts(&ctx);
+        if self.save_warnings.is_empty() && self.st.welcome.is_none() && self.st.folder_dialog.is_none() && self.st.backups.ask.is_none() {
+            self.zoom_bar = self.zoom_bar.and_then(|b| b.show(&ctx, &mut self.st, bar.response.rect.height()));
+        } else {
+            self.zoom_bar = None;
+        }
         self.st.remember_section();
         if self.st.split.asked() {
             ctx.request_repaint();
@@ -5098,6 +5102,28 @@ mod entry_tests {
     }
 
     #[test]
+    fn zoom_bar_resets_the_window_and_expires_without_input() {
+        let root = std::env::temp_dir().join(format!("magnetite-zoom-bar-{}", std::process::id()));
+        let mut w = Window::open(&root);
+        w.frame(vec![]);
+        w.key(Key::Equals, Modifiers::COMMAND);
+        w.frame(vec![]);
+        assert_eq!(w.ctx.zoom_factor(), 1.1);
+        assert!(w.row("110%").is_some());
+        w.click("Reset");
+        assert_eq!(w.ctx.zoom_factor(), 1.0);
+        // Leaving the controls starts the idle interval.
+        w.frame(vec![Event::PointerMoved(egui::pos2(300.0, 300.0))]);
+        w.frame(vec![]);
+        w.time += 3.0;
+        w.frame(vec![]);
+        w.frame(vec![]);
+        assert!(w.app.zoom_bar.is_none());
+        assert!(w.row("100%").is_none());
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
     fn zoom_shortcuts_apply_in_order_within_a_batch() {
         let root = std::env::temp_dir().join(format!("magnetite-zoom-shortcuts-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
@@ -5239,9 +5265,15 @@ mod entry_tests {
         let mut w = Window::with_note(&root, &long_note(), "formatted");
         let (larger, smaller, reset) = (press(Key::Equals, Modifiers::COMMAND), press(Key::Minus, Modifiers::COMMAND), press(Key::Num0, Modifiers::COMMAND));
         let zooms = |w: &Window| (w.app.st.note_look().zoom, w.ctx.zoom_factor());
+        w.click("Part 0 of it");
         w.frame(vec![larger.clone(), larger.clone()]);
         w.frame(vec![]);
         assert_eq!(zooms(&w), (1.2, 1.0));
+        assert!(w.row("Page").is_some());
+        w.click("Reset");
+        assert!(w.app.st.editor.focused, "typing continues after using the zoom bar");
+        assert_eq!(zooms(&w), (1.0, 1.0));
+        w.frame(vec![larger.clone(), larger.clone()]);
         assert!(w.app.st.settings_dirty, "it is kept");
         let top = w.row("Part 0 of it").unwrap().0;
         w.frame(vec![smaller.clone()]);
