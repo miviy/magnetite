@@ -53,8 +53,9 @@ is saved. We draw them ourselves: a web view or a TeX crate would cost far more 
 * An open equation form is written into the note before it is printed, copied or left: `editor::finish_form`.
 * `editor/equation.rs` is the form (LaTeX field, live preview, buttons) and the preview under the
   caret in source mode; `editor/formatted/equations.rs` opens it, and writes the result back.
-* Printing puts each equation in the page as a PNG with its LaTeX as `alt`. AppKit ignores
-  `vertical-align` lengths, so `print/macos.rs` lowers them itself (`html::picture_drops`).
+* Printing puts each equation in the page as a PNG with its LaTeX as `alt`. AppKit's
+  HTML reader ignores the size and margins the page gives any picture (a pixel becomes a point) and cuts sizes
+  down to whole points, so `print/macos.rs` sets them itself (`size_pictures`). It does follow `vertical-align`.
 * Tools that a new version adds to the note toolbar need a step in `customize.rs`
   (`TOOLBAR_VERSION`), or people who arranged their toolbar never see them.
 

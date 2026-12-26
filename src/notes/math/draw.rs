@@ -291,14 +291,16 @@ impl Printer {
         let look = Look { font: theme::note(size), color: Color32::BLACK, broken: Color32::BLACK, on: Color32::WHITE };
         equation(source, display, &mut |_| 0.6).ok().filter(shows)?;
         let eq = Placeholder::new(&mut fonts, source, display, look, room);
-        // Letters may reach a little past their own width.
-        let pad = 1.0 + size * 0.12;
-        let (above, below) = (eq.eq.height * eq.size + pad, eq.eq.depth * eq.size + pad);
+        // Letters may reach a little past their own width. AppKit cuts a
+        // picture off at whole points, so it has only those.
+        let least = 1.0 + size * 0.12;
+        let width = (eq.size().x + 2.0 * least).ceil();
+        let pad = (width - eq.size().x) / 2.0;
+        let base = ((eq.eq.height * eq.size + least) * FINE).ceil() / FINE;
+        let height = (base + eq.eq.depth * eq.size + least).ceil();
+        let (w, h) = ((width * FINE) as usize, (height * FINE) as usize);
         let mut mesh = Mesh::default();
-        let base = (above * FINE).ceil() / FINE;
         draw(&mut fonts, &mut mesh, &eq, pos2(pad, base), FINE);
-        let page = vec2(eq.size().x + 2.0 * pad, base + below);
-        let (w, h) = ((page.x * FINE).ceil() as usize, (page.y * FINE).ceil() as usize);
         if w * h > 16_000_000 {
             return None;
         }
@@ -310,8 +312,36 @@ impl Printer {
         let image = image::RgbaImage::from_raw(w as u32, h as u32, rgba)?;
         let mut png = std::io::Cursor::new(Vec::new());
         image.write_to(&mut png, image::ImageFormat::Png).ok()?;
-        Some(Picture { png: png.into_inner(), size: vec2(w as f32, h as f32) / FINE, depth: h as f32 / FINE - base, pad, pixels: w * h })
+        let mut png = png.into_inner();
+        write_density(&mut png);
+        Some(Picture { png, size: vec2(w as f32, h as f32) / FINE, depth: h as f32 / FINE - base, pad, pixels: w * h })
     }
+}
+
+/// Write into a PNG that [`FINE`] of its pixels are a point of the page. AppKit
+/// goes by that where it doesn't take the size the page gives a picture.
+fn write_density(png: &mut Vec<u8>) {
+    /// After the signature and the header, which has a fixed length.
+    const AT: usize = 33;
+    if png.len() < AT {
+        return;
+    }
+    let per_metre = (f64::from(FINE) * 72.0 / 0.0254).round() as u32;
+    let mut chunk = b"pHYs".to_vec();
+    chunk.extend(per_metre.to_be_bytes());
+    chunk.extend(per_metre.to_be_bytes());
+    // The unit: metres.
+    chunk.push(1);
+    let mut crc = u32::MAX;
+    for byte in &chunk {
+        crc ^= u32::from(*byte);
+        for _ in 0..8 {
+            crc = (crc >> 1) ^ (0xedb8_8320 & (crc & 1).wrapping_neg());
+        }
+    }
+    let length = (chunk.len() as u32 - 4).to_be_bytes();
+    chunk.extend((!crc).to_be_bytes());
+    png.splice(AT..AT, length.into_iter().chain(chunk));
 }
 
 /// The pixels that `mesh` covers, by their middles.

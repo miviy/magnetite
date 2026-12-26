@@ -615,10 +615,10 @@ const BROWSER_SCRIPT: &str =
     "<script>window.addEventListener(\"load\", function () { setTimeout(function () { window.print(); }, 150); });</script>\n";
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
 
-    fn on(medium: Medium) -> Paper {
+    pub(in crate::notes::print) fn on(medium: Medium) -> Paper {
         Paper { medium, margins: PaperMargins::default(), lists: ListLook::default(), colour: true, columns: true, beside: true }
     }
 
@@ -752,7 +752,10 @@ mod tests {
             assert!(out.contains("alt=\"\\frac{a}{b}\""));
             assert!(out.contains(&format!("{unit};vertical-align:-")));
             assert!(out.contains("<code>\\nope</code> for $5 or $6."), "{out}");
-            assert!(html::picture_drops(&out).all(|d| (d > 0.0) == (medium == Medium::TextView)));
+            if medium == Medium::TextView {
+                // AppKit has only whole points.
+                assert!(html::picture_sizes(&out).all(|s| s.width > 0.0 && s.height > 0.0 && s.width.fract() == 0.0 && s.height.fract() == 0.0 && s.closer > 0.0), "{out}");
+            }
         }
         // As text when equations are off.
         math::dollars::enable(false);
