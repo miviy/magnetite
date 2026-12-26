@@ -406,7 +406,7 @@ impl MagnetiteApp {
     // Shortcuts
     // ------------------------------------------------------------------
 
-    fn handle_shortcuts(&mut self, ctx: &egui::Context, width: f32) {
+    fn handle_shortcuts(&mut self, ctx: &egui::Context, width: f32, zoom: &mut f32) {
         let st = &mut self.st;
         st.key_scopes = Active::default();
         if !self.save_warnings.is_empty() || st.trash.open || st.notes_ui.drawing.is_some() || st.item_settings.is_some() || st.confirm.is_some() || st.name_dialog.is_some() || st.recording_shortcut.is_some() || st.welcome.is_some() || st.folder_dialog.is_some() || st.backups.ask.is_some() {
@@ -414,8 +414,6 @@ impl MagnetiteApp {
             // shortcut being typed in Settings gets every key press.
             return;
         }
-        let initial_zoom = ctx.zoom_factor();
-        let mut zoom = initial_zoom;
         let settings_changed = loop {
             let settings = st.show_settings;
             let tasks = st.section == Section::Tasks && st.settings.tasks_section && !settings;
@@ -460,17 +458,18 @@ impl MagnetiteApp {
             let Some(action) = ctx.input_mut(|i| st.keymap.take(i, st.key_scopes, wants)) else {
                 break false;
             };
-            if let Some(bar) = zoom::apply(ctx, st, action, &mut zoom) {
+            if let Some(bar) = zoom::apply(ctx, st, action, zoom) {
                 self.zoom_bar = Some(bar);
             } else if Self::run_shortcut(st, action) {
                 break true;
             }
         };
-        if zoom != initial_zoom {
-            ctx.set_zoom_factor(zoom);
-        }
-        if self.zoom_bar.is_some() && ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape)) {
+        if self.zoom_bar.is_some() && ctx.input(|i| i.key_pressed(Key::Escape)) {
             self.zoom_bar = None;
+            // The focused field still owns Escape (for example Vim insert mode).
+            if !self.keyboard_focus_last_frame && !st.key_scopes.typing && !st.key_scopes.editor {
+                ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape));
+            }
         }
         if settings_changed {
             st.key_scopes = Active::default();
@@ -1963,7 +1962,10 @@ impl eframe::App for MagnetiteApp {
         crate::settings_ui::capture_shortcut(&ctx, &mut self.st);
         self.collect_save_warnings();
         crate::split::tick(&ctx, &mut self.st);
-        self.handle_shortcuts(&ctx, ui.available_width());
+        // egui applies window zoom next pass. Accumulate both key presses
+        // and button clicks before submitting a single change.
+        let mut window_zoom = z;
+        self.handle_shortcuts(&ctx, ui.available_width(), &mut window_zoom);
         crate::split::spell(&self.st);
         self.st.in_each(|st| {
             st.validate_section();
@@ -2000,9 +2002,12 @@ impl eframe::App for MagnetiteApp {
         crate::reminders::show(&ctx, &mut self.st);
         self.toasts(&ctx);
         if self.save_warnings.is_empty() && self.st.welcome.is_none() && self.st.folder_dialog.is_none() && self.st.backups.ask.is_none() {
-            self.zoom_bar = self.zoom_bar.and_then(|b| b.show(&ctx, &mut self.st, bar.response.rect.height()));
+            self.zoom_bar = self.zoom_bar.and_then(|b| b.show(&ctx, &mut self.st, bar.response.rect.height(), &mut window_zoom));
         } else {
             self.zoom_bar = None;
+        }
+        if window_zoom != z {
+            ctx.set_zoom_factor(window_zoom);
         }
         self.st.remember_section();
         if self.st.split.asked() {
@@ -2956,7 +2961,10 @@ mod entry_tests {
             w.frame(vec![]);
             w.frame(vec![]);
             assert_eq!(crate::notes::editor::vim::status(&w.app.st.editor).map(|vim| vim.mode), Some("INSERT"));
+            w.key(Key::Equals, Modifiers::COMMAND);
+            assert!(w.app.zoom_bar.is_some());
             w.frame(vec![press(Key::Escape, Modifiers::NONE), press(Key::N, ctrl)]);
+            assert!(w.app.zoom_bar.is_none());
             w.frame(vec![]);
             w.frame(vec![]);
             assert!(w.app.st.section == Section::Notes, "Markdown: {markdown}");
@@ -5125,6 +5133,17 @@ mod entry_tests {
         assert!(w.row("110%").is_some());
         w.click("Reset");
         assert_eq!(w.ctx.zoom_factor(), 1.0);
+        // Release Reset in the same frame as a keyboard zoom. Reset wins
+        // even though the window is still at 100% until the next pass.
+        w.frame(vec![]);
+        let at = super::layout_tests::label_center(w.last.as_ref().unwrap(), "Reset");
+        w.press(at, true);
+        w.frame(vec![
+            press(Key::Equals, Modifiers::COMMAND),
+            Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed: false, modifiers: Modifiers::NONE },
+        ]);
+        w.frame(vec![]);
+        assert_eq!(w.ctx.zoom_factor(), 1.0);
         // Leaving the controls starts the idle interval.
         w.frame(vec![Event::PointerMoved(egui::pos2(300.0, 300.0))]);
         w.frame(vec![]);
@@ -5287,7 +5306,10 @@ mod entry_tests {
         assert!(w.app.st.editor.focused, "typing continues after using the zoom bar");
         assert_eq!(zooms(&w), (1.0, 1.0));
         w.frame(vec![larger.clone(), larger.clone()]);
-        assert!(w.app.st.settings_dirty, "it is kept");
+        // On a slow frame the autosave may already have run.
+        if !w.app.st.settings_dirty {
+            assert_eq!(w.app.st.storage.load_settings().0.note_zoom, 1.2);
+        }
         let top = w.row("Part 0 of it").unwrap().0;
         w.frame(vec![smaller.clone()]);
         w.frame(vec![]);
