@@ -1868,8 +1868,12 @@ impl MagnetiteApp {
                                     let (rect, _) = ui.allocate_exact_size(egui::vec2(8.0, 16.0), egui::Sense::hover());
                                     ui.painter().circle_filled(rect.center(), 3.5, dot);
                                 }
-                                ui.label(RichText::new(&t.text).color(fg));
                                 let can_undo = t.undo_task.is_some() || t.undo_event.is_some();
+                                // Long messages wrap, with room left for the buttons.
+                                ui.scope(|ui| {
+                                    ui.set_max_width((ui.available_width() - if can_undo { 80.0 } else { 26.0 }).max(80.0));
+                                    ui.add(egui::Label::new(RichText::new(&t.text).color(fg)).wrap());
+                                });
                                 if can_undo && ui.add(egui::Button::new(RichText::new("Undo").strong().color(fg)).frame(false)).clicked() {
                                     undo = Some(i);
                                 }
@@ -2634,6 +2638,7 @@ mod entry_tests {
     use eframe::App;
 
     mod split;
+    mod toasts;
 
     /// The whole window, driven only by keyboard events the way a person types.
     struct Window {

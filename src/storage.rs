@@ -594,6 +594,38 @@ fn save_after_load(path: &Path, bytes: &[u8], unreadable: &std::cell::Cell<bool>
     Ok(())
 }
 
+/// The latest copy of the file at `path` that was moved aside as unreadable
+/// (see [`Storage::quarantine`]), if there is one.
+fn set_aside(path: &Path) -> io::Result<Option<PathBuf>> {
+    let (Some(dir), Some(name)) = (path.parent(), path.file_name()) else { return Ok(None) };
+    let start = format!("{}.corrupt-", name.to_string_lossy());
+    let entries = match fs::read_dir(dir) {
+        // No folder yet: a first run, which makes it.
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        entries => entries?,
+    };
+    let mut latest = None;
+    for entry in entries {
+        let entry = entry?;
+        if entry.file_name().to_string_lossy().starts_with(&start) {
+            latest = latest.max(Some(entry.path()));
+        }
+    }
+    Ok(latest)
+}
+
+/// What to say about a missing file whose unreadable copy was moved aside at
+/// an earlier start and never replaced: nothing else would tell why the app
+/// is empty. `None` on a first run.
+fn missing(path: &Path) -> Option<String> {
+    let name = path.file_name()?.to_string_lossy();
+    match set_aside(path) {
+        Ok(None) => None,
+        Ok(Some(copy)) => Some(format!("{name} is missing. A copy that could not be read is at {}", copy.display())),
+        Err(e) => Some(format!("Could not look for an earlier {name}: {e}")),
+    }
+}
+
 /// Handle to the data directory.
 #[derive(Clone, Debug)]
 pub struct Storage {
@@ -701,7 +733,11 @@ impl Storage {
                     self.fresh_tasks(Some(message))
                 }
             },
-            Err(e) if e.kind() == io::ErrorKind::NotFound => self.fresh_tasks(None),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                let gone = missing(&path);
+                self.task_file_unreadable.set(gone.is_some());
+                self.fresh_tasks(gone)
+            }
             Err(e) => {
                 self.task_file_unreadable.set(true);
                 self.fresh_tasks(Some(format!("Could not open tasks.json: {e}")))
@@ -765,7 +801,9 @@ impl Storage {
                 let mut fresh = EventStore::with_defaults();
                 // Written with the first event, not just for opening the app.
                 fresh.dirty = false;
-                (fresh, None)
+                let gone = missing(&path);
+                self.calendar_file_unreadable.set(gone.is_some());
+                (fresh, gone)
             }
             Err(e) => {
                 self.calendar_file_unreadable.set(true);
@@ -961,18 +999,7 @@ impl Storage {
     /// Whether an unreadable settings.json was moved aside (see `quarantine`).
     /// Until settings are saved again, a missing file isn't a first run.
     pub fn settings_set_aside(&self) -> io::Result<bool> {
-        let set_aside = format!("{SETTINGS_FILE}.corrupt-");
-        let entries = match fs::read_dir(self.root.join(SETTINGS_DIR)) {
-            // No folder yet: a first run, which makes it.
-            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(false),
-            entries => entries?,
-        };
-        for entry in entries {
-            if entry?.file_name().to_string_lossy().starts_with(&set_aside) {
-                return Ok(true);
-            }
-        }
-        Ok(false)
+        Ok(set_aside(&self.settings_path())?.is_some())
     }
 
     pub fn save_settings(&self, s: &Settings) -> io::Result<()> {
@@ -1800,6 +1827,37 @@ mod tests {
         assert_eq!(s.auto_archive_days, 0);
         storage.save_settings(&s).unwrap();
         assert_eq!(storage.load_settings(), (s, None));
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn tasks_and_events_set_aside_are_said_until_something_is_saved() {
+        let dir = tmpdir("set-aside-said");
+        for (sub, file) in [(TASKS_DIR, "tasks.json"), (CALENDAR_DIR, "calendar.json")] {
+            let (storage, path) = (Storage::new(dir.clone()), dir.join(sub).join(file));
+            let load = || if sub == TASKS_DIR { storage.load_tasks().1 } else { storage.load_events().1 };
+            assert_eq!(load(), None, "a first run");
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(&path, b"{ broken").unwrap();
+            assert!(load().unwrap().contains("Could not read"));
+            // Closed without a change: the next start still says why it is empty.
+            for _ in 0..2 {
+                let said = load().unwrap();
+                assert!(said.contains(&format!("{file} is missing")) && said.contains("corrupt-"), "{said}");
+            }
+            // A file put back meanwhile is not saved over.
+            fs::write(&path, b"put back").unwrap();
+            let save = || if sub == TASKS_DIR {
+                storage.save_tasks(&mut TaskStore { dirty: true, ..TaskStore::with_defaults() })
+            } else {
+                storage.save_events(&mut EventStore { dirty: true, ..EventStore::with_defaults() })
+            };
+            assert!(save().is_err());
+            assert_eq!(fs::read(&path).unwrap(), b"put back");
+            fs::remove_file(&path).unwrap();
+            save().unwrap();
+            assert_eq!(load(), None);
+        }
         fs::remove_dir_all(dir).unwrap();
     }
 
