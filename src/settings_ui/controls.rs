@@ -121,12 +121,9 @@ pub(super) fn rows_card(ui: &mut Ui, rows: impl FnOnce(&mut Ui)) {
 /// A group's title, for a card that holds something other than rows.
 pub(super) fn group_title(ui: &mut Ui, title: &str, about: Option<&str>) {
     ui.add_space(14.0);
-    ui.label(RichText::new(title).font(theme::bold(13.0)).color(ui.visuals().weak_text_color()));
+    ui.label(RichText::new(title).font(theme::bold(14.0)).color(ui.visuals().weak_text_color()));
     if let Some(about) = about {
-        ui.horizontal(|ui| {
-            ui.add_space(2.0);
-            ui.add(egui::Label::new(RichText::new(about).small().color(ui.visuals().weak_text_color())).wrap());
-        });
+        description(ui, about);
     }
     ui.add_space(2.0);
 }
