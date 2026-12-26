@@ -90,11 +90,7 @@ The details panels of tasks and events have a **History** button that lists what
 
 ## Trash
 
-Open **Trash** in the Notes sidebar (or search for it with the command palette) to see when each note or folder was deleted and where **Restore** will put it. The trash icon beside an item deletes just that one for good, and **Empty trash** deletes everything; both ask first. A permanently deleted note takes its earlier versions and its own image folder with it.
-
-Items stay until you delete them. To have old ones deleted for you, enter a number of days in **Settings > Notes > Trash** (0 is **Never**, the default).
-
-It counts for items already in the trash too. Magnetite looks at most once an hour while it is open, and an item goes only when two looks at least an hour apart both find it past the limit, so a wrong clock or a mistyped number can be put right first. An item without a clear deletion date is never deleted automatically.
+Deleted notes and folders go to the [Trash](data.md#trash), with deleted tasks, lists, events and calendars. **Restore** puts a note back where it was. A permanently deleted note takes its earlier versions and its own image folder with it.
 
 ## Print
 

@@ -63,7 +63,7 @@ const TRASH_CHECK: &str = ".auto-delete";
 
 /// Local time from the exact timestamp (and optional collision number)
 /// written by `trash`. An unrecognised name must never trigger expiry.
-pub(super) fn trash_deleted_at(name: &str) -> Option<chrono::NaiveDateTime> {
+pub(crate) fn trash_deleted_at(name: &str) -> Option<chrono::NaiveDateTime> {
     let (prefix, file) = name.split_once(' ')?;
     let stamp = prefix.get(..15)?;
     let (date, time) = stamp.split_once('-')?;
@@ -1135,57 +1135,31 @@ impl NoteStore {
     }
 
     /// The items to delete because they have been in the trash for `days`
-    /// full days (Settings > Notes > Auto-delete after). Nobody is asked, so
+    /// full days (Settings > Data & storage > Trash). Nobody is asked, so
     /// whatever is unclear stays until the user empties the trash:
     ///
     /// * Only what `trash` put there counts: a time in the name, an origin
     ///   file, no link. A time before Magnetite existed is a wrong clock's.
     /// * The days count from the last sign of use: that time, or a later
     ///   change to the origin file or to anything in the item.
-    /// * An item must be past the limit at two checks, an hour or more
-    ///   apart. The first is kept in a file, so they can be in two runs of
-    ///   the app. This leaves time to notice a wrong clock or a mistyped
-    ///   limit; another limit, or a clock set back, starts over.
+    /// * An item must be past the limit at two checks, an hour or more apart
+    ///   (`storage::trash::past_limit`).
     pub fn expired_trash(&self, days: u32, now: DateTime<Local>) -> io::Result<Vec<(String, u64)>> {
-        // A century is as good as Never, and keeps dates in every system's range.
-        let limit = |at: DateTime<Local>| at.checked_sub_days(chrono::Days::new(days.min(36_500).into()));
-        let Some(cutoff) = limit(now).filter(|_| days > 0) else { return Ok(Vec::new()) };
+        let Some(cutoff) = crate::storage::trash::days_before(now, days).filter(|_| days > 0) else { return Ok(Vec::new()) };
         let root = self.abs(TRASH_DIR)?;
         let names = match trash_names(&root) {
             Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
             other => other?,
         };
-        let past: Vec<(String, u64, SystemTime)> = names.into_iter().filter_map(|name| {
+        let past: Vec<((String, u64), SystemTime)> = names.into_iter().filter_map(|name| {
             trash_deleted_at(&name).filter(|t| t.year() >= 2026 && *t <= cutoff.naive_local())?;
             let origin = fs::symlink_metadata(root.join(format!(".{name}.origin"))).ok().filter(|m| m.is_file())?;
             let path = root.join(&name);
             let meta = fs::symlink_metadata(&path).ok().filter(|m| m.is_file() || m.is_dir())?;
             let used = origin.modified().ok()?.max(last_change(path, &meta).ok()?);
-            (used <= cutoff.into()).then(|| (name, file_identity(&meta), used))
+            (used <= cutoff.into()).then(|| ((name, file_identity(&meta)), used))
         }).collect();
-        if past.is_empty() {
-            return Ok(Vec::new());
-        }
-        let check = root.join(TRASH_CHECK);
-        let first = fs::read_to_string(&check).ok()
-            .and_then(|text| {
-                let (at, limit) = text.trim().split_once(' ')?;
-                (limit.parse() == Ok(days)).then_some(at.parse().ok()?)
-            })
-            .and_then(|at| DateTime::from_timestamp(at, 0))
-            .map(|at| at.with_timezone(&Local))
-            .filter(|at| *at <= now);
-        if first.is_some_and(|at| now - at < chrono::Duration::hours(1)) {
-            return Ok(Vec::new());
-        }
-        let then = first.and_then(limit).map(SystemTime::from);
-        let count = past.len();
-        let up: Vec<(String, u64)> =
-            past.into_iter().filter(|(_, _, used)| then.is_some_and(|then| *used <= then)).map(|(name, id, _)| (name, id)).collect();
-        if up.len() < count {
-            crate::storage::atomic_write(&check, format!("{} {days}\n", now.timestamp()).as_bytes())?;
-        }
-        Ok(up)
+        crate::storage::trash::past_limit(&root.join(TRASH_CHECK), days, now, past)
     }
 
     /// Auto-delete was turned off: turned on again, it starts over.

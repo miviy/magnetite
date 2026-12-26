@@ -67,7 +67,6 @@ use crate::theme::{self, Palette};
 
 mod history;
 pub(crate) mod starred;
-pub(crate) mod trash;
 
 mod footer;
 mod graph;
@@ -243,7 +242,6 @@ pub struct NotesUi {
     filter_mask: Vec<bool>,
     /// Reused buffer: entry indices of the visible tree rows.
     rows: Vec<usize>,
-    pub(crate) show_trash: bool,
     /// The open drawing canvas.
     pub(crate) drawing: Option<Box<crate::notes::drawing::session::Session>>,
     /// Open an empty one once the editor has taken what was typed.
@@ -256,12 +254,8 @@ pub struct NotesUi {
     /// The copy goes once the note with the finished drawing is saved.
     pub(crate) drawing_finished: bool,
     starred: starred::Section,
-    /// Last automatic check and the retention period used.
-    trash_check: Option<(NaiveDateTime, u32)>,
-    /// A failed automatic deletion was reported (once is enough).
-    trash_failed: bool,
     /// Cached `NoteStore::trash_items()` (reads the disk, so not every frame).
-    trash: Option<Vec<(String, String)>>,
+    pub(crate) trash: Option<Vec<(String, String)>>,
     outline: OutlineCache,
     title_buf: String,
     /// Rel path of the note `title_buf` belongs to.
@@ -357,15 +351,12 @@ impl Default for NotesUi {
             filter_key: (None, 0),
             filter_mask: Vec::new(),
             rows: Vec::new(),
-            show_trash: false,
             drawing: None,
             request_drawing: false,
             drawing_resumed: false,
             drawing_locked: false,
             drawing_finished: false,
             starred: starred::Section::default(),
-            trash_check: None,
-            trash_failed: false,
             trash: None,
             outline: OutlineCache::default(),
             title_buf: String::new(),
@@ -490,10 +481,6 @@ enum Action {
     CreateTask(String),
     Archive(String),
     Delete(String),
-    Restore(String),
-    /// Permanently delete this trash item, or all of them.
-    EmptyTrash(Option<String>),
-    OpenTrash,
     OpenFirstMatch,
     OpenRoot,
     CommitTitle,
@@ -878,7 +865,7 @@ fn tick_page(ctx: &egui::Context, st: &mut AppState) {
     }
     // A mouse's back and forward buttons work like the shortcuts (and are
     // gone to after the page is drawn, in `leave`).
-    if !st.split.away() && !st.notes_ui.show_trash && st.notes_ui.drawing.is_none() && st.item_settings.is_none() && st.confirm.is_none() && !st.palette.open {
+    if !st.split.away() && !st.trash.open && st.notes_ui.drawing.is_none() && st.item_settings.is_none() && st.confirm.is_none() && !st.palette.open {
         let (back, forward) = ctx.input(|i| {
             (i.pointer.button_pressed(egui::PointerButton::Extra1), i.pointer.button_pressed(egui::PointerButton::Extra2))
         });
@@ -1463,7 +1450,7 @@ fn entry_icon(e: &NoteEntry) -> Icon {
     }
 }
 
-fn document_icon(format: Option<Format>) -> Icon {
+pub(crate) fn document_icon(format: Option<Format>) -> Icon {
     match format.map(Format::kind) {
         Some(Kind::Code) => Icon::CodeFile,
         _ => Icon::Page,
@@ -1859,7 +1846,7 @@ fn nav_item(ui: &mut egui::Ui, st: &mut AppState, item: NoteNav, pal: &Palette, 
     let response = match item {
         NoteNav::Notebooks => return,
         NoteNav::Trash => {
-            trash_item(ui, st, pal, actions);
+            trash_item(ui, st, pal);
             return;
         }
         NoteNav::Starred => {
@@ -1919,18 +1906,9 @@ fn hide_menu(response: &egui::Response, st: &mut AppState, item: NoteNav) {
     });
 }
 
-fn trash_item(ui: &mut egui::Ui, st: &mut AppState, pal: &Palette, actions: &mut Vec<Action>) {
-    let nui = &mut st.notes_ui;
-    let items = nui.trash.get_or_insert_with(|| st.notes.trash_items());
-    let n = items.len();
-    let muted = pal.muted;
-    let mark = crate::widgets::NavMark::Icon(Icon::Trash, None);
-    let b = crate::widgets::nav_row(ui, nui.show_trash, mark, "Trash", Some((n, muted)), 0.0, pal.accent);
-    let b = b.on_hover_text("View and restore deleted notes and folders");
+fn trash_item(ui: &mut egui::Ui, st: &mut AppState, pal: &Palette) {
+    let b = crate::trash::dialog::sidebar_row(ui, st, pal);
     let b = crate::reorder::source(b, || crate::reorder::SidebarDrag::NoteNav(NoteNav::Trash));
-    if b.clicked() {
-        actions.push(Action::OpenTrash);
-    }
     crate::reorder::drop_on_note_nav(ui, st, NoteNav::Trash, b.rect);
     hide_menu(&b, st, NoteNav::Trash);
 }
@@ -1958,7 +1936,7 @@ fn section_caption(ui: &mut egui::Ui, text: &str, pal: &Palette) {
     ui.add_space(2.0);
 }
 
-fn plural(n: usize, what: &str) -> String {
+pub(crate) fn plural(n: usize, what: &str) -> String {
     if n == 1 { format!("1 {what}") } else { format!("{n} {what}s") }
 }
 
@@ -2521,9 +2499,6 @@ fn apply(ui: &egui::Ui, st: &mut AppState, action: Action) {
             }
         }
         Action::Delete(rel) => ask_delete(st, rel),
-        Action::Restore(name) => restore(st, &name),
-        Action::EmptyTrash(only) => trash::ask_delete(st, only.as_deref()),
-        Action::OpenTrash => trash::open(st),
         Action::OpenFirstMatch => {
             let first = st
                 .notes
@@ -3155,12 +3130,7 @@ fn path_changed(st: &mut AppState, old: &str, new: &str) {
     if changed {
         st.store.dirty = true;
     }
-    // So do deleted tasks waiting in an Undo toast.
-    for t in st.toasts.iter_mut().filter_map(|toast| toast.undo_task.as_mut()) {
-        if let Some(np) = t.note.as_deref().and_then(|p| rewrite_rel(old, new, p)) {
-            t.note = Some(np);
-        }
-    }
+    crate::trash::notes_moved(st, old, new);
     linking::image_links_after(st, &files, new);
     if reload {
         check_external_change(st);
@@ -3357,12 +3327,32 @@ fn ask_delete(st: &mut AppState, rel: String) {
     });
 }
 
-fn restore(st: &mut AppState, trash_name: &str) {
+/// The deleted notes and folders: (name in the trash, where it was).
+pub(crate) fn trash_items(st: &mut AppState) -> &[(String, String)] {
+    st.notes_ui.trash.get_or_insert_with(|| st.notes.trash_items())
+}
+
+/// Permanently delete these items of the trash. Manual and automatic removal
+/// both forget only names that actually went away, including when an error
+/// stopped deletion part way through.
+pub(crate) fn delete_trashed(st: &mut AppState, items: &[(String, u64)]) -> std::io::Result<usize> {
+    let result = st.notes.empty_trash(items);
+    st.notes_ui.trash = None;
+    for (name, _) in items {
+        if st.notes.trash_entry_gone(name) {
+            relocate_auto_names(st, &format!("{}/{name}", super::store::TRASH_DIR), None);
+        }
+    }
+    result
+}
+
+/// Bring a note or folder back from the trash and show it. Returns whether
+/// it worked; if not, why is said.
+pub(crate) fn restore(st: &mut AppState, trash_name: &str) -> bool {
     st.notes_ui.trash = None;
     links_before(st);
     match st.notes.restore(trash_name) {
         Ok(rel) => {
-            st.notes_ui.show_trash = false;
             let trashed = format!("{}/{trash_name}", super::store::TRASH_DIR);
             relocate_auto_names(st, &trashed, Some(&rel));
             links_after(st, &[(trashed, rel.clone())], std::slice::from_ref(&rel));
@@ -3373,8 +3363,12 @@ fn restore(st: &mut AppState, trash_name: &str) {
             } else {
                 open_note(st, &rel);
             }
+            true
         }
-        Err(e) => st.toast_err(format!("Could not restore: {e}")),
+        Err(e) => {
+            st.toast_err(format!("Could not restore: {e}"));
+            false
+        }
     }
 }
 
@@ -3565,7 +3559,7 @@ fn focus_text_edit(ctx: &egui::Context, id: egui::Id, text: &str, select_all: bo
 
 /// Paint `text` left-aligned and vertically centred on `pos`, elided with
 /// "…" to fit `max_w`.
-fn paint_truncated(painter: &egui::Painter, pos: Pos2, text: &str, font: FontId, color: Color32, max_w: f32) {
+pub(crate) fn paint_truncated(painter: &egui::Painter, pos: Pos2, text: &str, font: FontId, color: Color32, max_w: f32) {
     if max_w < 8.0 || text.is_empty() {
         return;
     }
@@ -3773,7 +3767,7 @@ pub fn relative_time(t: SystemTime, now: SystemTime) -> String {
     ago(secs).unwrap_or_else(|| chrono::DateTime::<chrono::Local>::from(t).format("%b %-d, %Y").to_string())
 }
 
-fn ago_naive(t: NaiveDateTime, now: NaiveDateTime) -> String {
+pub(crate) fn ago_naive(t: NaiveDateTime, now: NaiveDateTime) -> String {
     let secs = (now - t).num_seconds().max(0) as u64;
     ago(secs).unwrap_or_else(|| t.format("%b %-d, %Y").to_string())
 }
@@ -4819,12 +4813,12 @@ mod tests {
         // Trash and restore (what app.rs does on "Move to trash").
         st.open_note = None;
         st.notes.trash("CS 102/Graphs.md").expect("trash");
-        run(&mut st, vec![Action::OpenTrash], 1280.0);
-        run(&mut st, vec![], 1280.0);
-        let items = st.notes_ui.trash.clone().unwrap_or_default();
+        crate::trash::dialog::open(&mut st);
+        let items = trash_items(&mut st).to_vec();
         assert_eq!(items.len(), 1);
         assert_eq!(items[0].1, "CS 102/Graphs.md");
-        run(&mut st, vec![Action::Restore(items[0].0.clone())], 1280.0);
+        assert!(restore(&mut st, &items[0].0));
+        run(&mut st, vec![], 1280.0);
         assert_eq!(open_rel(&st), "CS 102/Graphs.md");
 
         // External edits: reloaded when clean, warned about (once) when dirty,

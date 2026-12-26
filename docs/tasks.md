@@ -42,6 +42,10 @@ Right-click any task, in any view, for **Plan** > Today, Tomorrow or another day
 
 Completed tasks collect in a **Completed** group at the bottom of each list. Click it to open or close it. To hide completed tasks altogether, turn off **Show completed tasks** in Settings > Tasks, or in one list's settings.
 
+## Deleted tasks and lists
+
+A deleted task or list goes to the **Trash** at the bottom of the sidebar. The message that says so has an **Undo** button for a few seconds; after that, open the Trash and choose **Restore**. A list comes back with all its tasks. See [Trash](data.md#trash).
+
 ## Reminders
 
 Every task with a due date reminds you: 10 minutes before its due time, or at 9am on the day if it has no time. **Settings > Notifications > Task reminders** changes how early each kind comes, or turns it off. A task made too late for its early reminder reminds you when it's due, never the moment you add it.

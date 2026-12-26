@@ -111,16 +111,16 @@ impl Perm {
             TasksRead => "List and search tasks and lists, and see them in the agenda.",
             TasksAdd => "Add new tasks.",
             TasksChange => "Edit, complete, reschedule and move tasks. Earlier versions are kept in the task history.",
-            TasksDelete => "Delete tasks. While Magnetite is open, a deleted task can be brought back with Undo.",
+            TasksDelete => "Move tasks to the trash. You can restore them from the Trash.",
             CalendarRead => "List and search events, and see them in the agenda.",
             CalendarAdd => "Add new events.",
             CalendarChange => "Edit and move events. Earlier versions are kept in the event history.",
-            CalendarDelete => "Delete events, or one day of a repeating event.",
+            CalendarDelete => "Move events to the trash, where you can restore them, or delete one day of a repeating event.",
             NotesRead => "List, search and read notes, and see what links to them.",
             NotesAdd => "Create notes, and add text at the end of a note.",
             NotesChange => "Replace a note's text, edit part of it, or add a link to another note. Replaced text stays in the note's history.",
             NotesMove => "Rename and move notes and folders. Links to them in other notes are updated, as when you move them.",
-            NotesDelete => "Move notes and folders to the trash. You can restore them from the Trash in the notes sidebar.",
+            NotesDelete => "Move notes and folders to the trash. You can restore them from the Trash.",
         }
     }
 

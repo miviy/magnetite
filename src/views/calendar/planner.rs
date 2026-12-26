@@ -500,6 +500,8 @@ fn calendars(ui: &mut egui::Ui, st: &mut AppState, pal: &Palette) {
             }
         }
     }
+    ui.add_space(8.0);
+    crate::trash::dialog::sidebar_row(ui, st, pal);
 }
 
 fn add_menu(ui: &mut egui::Ui, st: &mut AppState) {
@@ -961,10 +963,10 @@ fn delete_calendar_dialog(ctx: &egui::Context, st: &mut AppState) {
         } else {
             ui.heading("Delete calendar?");
             ui.add_space(6.0);
-            ui.label(format!("\u{201c}{}\u{201d} and its {n} event{} will be permanently deleted.", cal.name, if n == 1 { "" } else { "s" }));
+            ui.label(format!("\u{201c}{}\u{201d} and its {n} event{} will be moved to the trash. You can restore them.", cal.name, if n == 1 { "" } else { "s" }));
         }
         ui.add_space(12.0);
-        let (ok, cancel) = buttons(ui, if cal.read_only() { "Unsubscribe" } else { "Delete calendar" }, true, true);
+        let (ok, cancel) = buttons(ui, if cal.read_only() { "Unsubscribe" } else { "Move to trash" }, true, true);
         if ok {
             done = Some(true);
         } else if cancel {
@@ -976,10 +978,12 @@ fn delete_calendar_dialog(ctx: &egui::Context, st: &mut AppState) {
     }
     if let Some(confirmed) = done {
         st.cal.delete_calendar = None;
+        let before = crate::trash::marks(st);
         if confirmed && st.events.delete_calendar(id).is_some() {
             st.cal.fetches.retain(|f| f.target != FetchTarget::Calendar(id));
             st.validate_selection();
-            st.toast(format!("Removed \u{201c}{}\u{201d}", cal.name));
+            let text = if cal.read_only() { format!("Removed \u{201c}{}\u{201d}", cal.name) } else { format!("Moved \u{201c}{}\u{201d} to the trash", cal.name) };
+            st.deleted_toast(text, before);
         }
     }
 }

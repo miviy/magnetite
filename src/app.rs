@@ -405,7 +405,7 @@ impl MagnetiteApp {
     fn handle_shortcuts(&mut self, ctx: &egui::Context, width: f32) {
         let st = &mut self.st;
         st.key_scopes = Active::default();
-        if !self.save_warnings.is_empty() || st.notes_ui.show_trash || st.notes_ui.drawing.is_some() || st.item_settings.is_some() || st.confirm.is_some() || st.name_dialog.is_some() || st.recording_shortcut.is_some() || st.welcome.is_some() || st.folder_dialog.is_some() || st.backups.ask.is_some() {
+        if !self.save_warnings.is_empty() || st.trash.open || st.notes_ui.drawing.is_some() || st.item_settings.is_some() || st.confirm.is_some() || st.name_dialog.is_some() || st.recording_shortcut.is_some() || st.welcome.is_some() || st.folder_dialog.is_some() || st.backups.ask.is_some() {
             // The modal owns Enter, Escape and text editing shortcuts, and a
             // shortcut being typed in Settings gets every key press.
             return;
@@ -681,7 +681,7 @@ impl MagnetiteApp {
             }
         }
 
-        crate::notes::ui::trash::expire(&mut self.st);
+        crate::trash::expire(&mut self.st);
         self.st.report_history_warning();
 
         // Save everything when the window loses focus (cheap insurance).
@@ -945,6 +945,16 @@ impl MagnetiteApp {
                     if let Some(head) = Self::tags_group(ui, st, &counts, &pal) {
                         Self::group_drop(ui, st, item, head);
                     }
+                }
+                TaskNav::Trash => {
+                    // Apart from the groups above it.
+                    if i > 0 {
+                        ui.add_space(8.0);
+                    }
+                    let r = crate::trash::dialog::sidebar_row(ui, st, &pal);
+                    let r = reorder::source(r, || SidebarDrag::TaskNav(item));
+                    Self::hide_menu(&r, st, item);
+                    reorder::drop_on_task_row(ui, st, || TaskRow::Nav(item), r.rect, r.rect, r.rect.left() + widgets::NAV_ICON_X);
                 }
             }
         }
@@ -1258,8 +1268,11 @@ impl MagnetiteApp {
                 let n = st.store.tasks.iter().filter(|t| t.list == lid).count();
                 st.confirm = Some(Confirm {
                     title: "Delete list?".into(),
-                    message: format!("\u{201c}{name}\u{201d} and its {n} task(s) will be permanently deleted."),
-                    confirm_label: "Delete list".into(),
+                    message: match n {
+                        0 => format!("\u{201c}{name}\u{201d} will be moved to the trash. You can restore it."),
+                        n => format!("\u{201c}{name}\u{201d} and its {} will be moved to the trash. You can restore them.", crate::notes::ui::plural(n, "task")),
+                    },
+                    confirm_label: "Move to trash".into(),
                     action: ConfirmAction::DeleteList(lid),
                 });
                 ui.close();
@@ -1749,9 +1762,11 @@ impl MagnetiteApp {
             ConfirmAction::QuitWithoutSaving => {} // Handled by the window.
             ConfirmAction::Archive(keys) => crate::archive::quick(st, &keys),
             ConfirmAction::DeleteList(id) => {
-                let n = st.store.delete_list(id);
+                let Some(name) = st.store.list(id).map(|l| crate::widgets::ellipsize(&l.name, 40)) else { return };
+                let before = crate::trash::marks(st);
+                st.store.delete_list(id);
                 st.validate_selection();
-                st.toast(format!("List deleted ({n} task(s) removed)"));
+                st.deleted_toast(format!("Moved \u{201c}{name}\u{201d} to the trash"), before);
             }
             ConfirmAction::DeleteFolder(id) => {
                 st.store.delete_folder(id);
@@ -1775,7 +1790,7 @@ impl MagnetiteApp {
                                 if linked == 1 { "s" } else { "" },
                             ));
                         } else {
-                            st.toast("Moved to trash (restore it from the Trash in the notes sidebar)");
+                            st.toast("Moved to trash (restore it from the Trash in the sidebar)");
                         }
                     }
                     Err(crate::notes::ui::OpError::Failed(e)) => st.toast_err(format!("Could not delete: {e}")),
@@ -1803,8 +1818,8 @@ impl MagnetiteApp {
                     Err(e) => st.toast_err(format!("Could not delete the event history: {e}")),
                 }
             }
-            ConfirmAction::EmptyNoteTrash(names) => {
-                let result = crate::notes::ui::trash::delete(st, &names);
+            ConfirmAction::EmptyTrash { notes, items } => {
+                let result = crate::trash::dialog::erase(st, &notes, &items);
                 match result {
                     Ok(n) => st.toast(format!("Permanently deleted {n} item{}", if n == 1 { "" } else { "s" })),
                     Err(e) => st.toast_err(format!("Could not permanently delete everything: {e}")),
@@ -1868,7 +1883,7 @@ impl MagnetiteApp {
                                     let (rect, _) = ui.allocate_exact_size(egui::vec2(8.0, 16.0), egui::Sense::hover());
                                     ui.painter().circle_filled(rect.center(), 3.5, dot);
                                 }
-                                let can_undo = t.undo_task.is_some() || t.undo_event.is_some();
+                                let can_undo = t.undo.is_some();
                                 // Long messages wrap, with room left for the buttons.
                                 ui.scope(|ui| {
                                     ui.set_max_width((ui.available_width() - if can_undo { 80.0 } else { 26.0 }).max(80.0));
@@ -1888,12 +1903,8 @@ impl MagnetiteApp {
                 }
             });
         if let Some(i) = undo {
-            let t = self.st.toasts.remove(i);
-            if let Some(task) = t.undo_task {
-                self.st.undo_delete(task);
-            }
-            if let Some(event) = t.undo_event {
-                self.st.undo_delete_event(*event);
+            if let Some(key) = self.st.toasts.remove(i).undo {
+                crate::trash::undo(&mut self.st, key);
             }
         } else if let Some(i) = dismiss {
             self.st.toasts.remove(i);
@@ -1980,7 +1991,7 @@ impl eframe::App for MagnetiteApp {
 
         self.guard_close(&ctx);
         self.dialogs(&ctx);
-        crate::notes::ui::trash::show(&ctx, &mut self.st);
+        crate::trash::dialog::show(&ctx, &mut self.st);
         crate::notes::drawing::ui::show(&ctx, &mut self.st);
         crate::settings_ui::show(&ctx, &mut self.st);
         crate::settings_ui::show_item(&ctx, &mut self.st);
@@ -2073,15 +2084,11 @@ fn finish_fields(ctx: &egui::Context, st: &mut AppState) {
     });
 }
 
-/// Undo the most recent deletion (task or event) still offered in a toast.
+/// Undo the most recent deletion still offered in a toast.
 fn undo_last_delete(st: &mut AppState) {
-    if let Some(pos) = st.toasts.iter().rposition(|t| t.undo_task.is_some() || t.undo_event.is_some()) {
-        let t = st.toasts.remove(pos);
-        if let Some(task) = t.undo_task {
-            st.undo_delete(task);
-        }
-        if let Some(event) = t.undo_event {
-            st.undo_delete_event(*event);
+    if let Some(pos) = st.toasts.iter().rposition(|t| t.undo.is_some()) {
+        if let Some(key) = st.toasts.remove(pos).undo {
+            crate::trash::undo(st, key);
         }
     }
 }
@@ -2639,6 +2646,7 @@ mod entry_tests {
 
     mod split;
     mod toasts;
+    mod trash;
 
     /// The whole window, driven only by keyboard events the way a person types.
     struct Window {
@@ -4607,16 +4615,16 @@ mod entry_tests {
         assert!(w.shows("Delete permanently?") && w.shows("“Old list” will be permanently deleted. This can't be undone."));
         w.click_text("Delete permanently");
         w.frame(vec![]);
-        assert!(w.app.st.notes_ui.show_trash && !w.shows("Old list") && w.shows("Walk"));
+        assert!(w.app.st.trash.open && !w.shows("Old list") && w.shows("Walk"));
         assert_eq!(w.app.st.notes.trash_items().len(), 1);
         w.click_text("Restore");
         assert_eq!(w.note_text(), "Trees");
-        assert!(!w.app.st.notes_ui.show_trash);
+        assert!(!w.app.st.trash.open);
         w.click_text("Trash");
         w.frame(vec![]);
         assert!(w.shows("Trash is empty") && !w.shows("Empty trash…"));
         w.key(Key::Escape, Modifiers::NONE);
-        assert!(!w.app.st.notes_ui.show_trash);
+        assert!(!w.app.st.trash.open);
         assert_eq!(w.note_text(), "Trees");
         std::fs::remove_dir_all(root).unwrap();
     }
@@ -5527,7 +5535,8 @@ mod entry_tests {
         let id = w.app.st.store.add_task(inbox, "Quiz");
         w.app.st.store.task_mut(id).unwrap().tags = vec!["exam".into()];
         let mut items = SidebarLayout::default().items::<TaskNav>();
-        let tags = items.pop().unwrap();
+        let tags = items.iter().position(|(i, _)| *i == TaskNav::Tags).unwrap();
+        let tags = items.remove(tags);
         items.insert(0, tags); // Tags first
         items.iter_mut().find(|(i, _)| *i == TaskNav::Smart(Smart::Upcoming)).unwrap().1 = false;
         w.app.st.settings.task_sidebar = SidebarLayout::from_items(&items);

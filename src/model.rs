@@ -2039,6 +2039,9 @@ pub struct TaskStore {
     /// Set by every mutation; cleared by the storage layer after a save.
     #[serde(skip)]
     pub dirty: bool,
+    /// Deleted and restored since the last save, for the trash file.
+    #[serde(skip)]
+    pub trash: crate::trash::Queue,
 }
 
 fn one() -> Id {
@@ -2247,17 +2250,32 @@ impl TaskStore {
         v
     }
 
-    /// Delete a list and its tasks. Refuses to delete the last list.
-    /// Returns the number of tasks removed.
+    /// Move a list and its tasks to the trash. Refuses to delete the last
+    /// list. Returns the number of tasks removed.
     pub fn delete_list(&mut self, id: Id) -> usize {
         if self.lists.len() <= 1 {
             return 0;
         }
-        let before = self.tasks.len();
-        self.tasks.retain(|t| t.list != id);
-        self.lists.retain(|l| l.id != id);
+        let Some(pos) = self.lists.iter().position(|l| l.id == id) else { return 0 };
+        let list = self.lists.remove(pos);
+        let (gone, kept): (Vec<Task>, Vec<Task>) = std::mem::take(&mut self.tasks).into_iter().partition(|t| t.list == id);
+        self.tasks = kept;
+        let n = gone.len();
+        self.trash.add(crate::trash::Item::list(self, list, gone));
         self.dirty = true;
-        before - self.tasks.len()
+        n
+    }
+
+    /// Once there is another list, take away the empty inbox that stood in
+    /// while all of them were archived, unless it was used.
+    pub fn drop_placeholder(&mut self) {
+        if let Some(temp) = self.archive_placeholder.take() {
+            if self.lists.len() > 1 && !self.tasks.iter().any(|t| t.list == temp.id) {
+                self.lists.retain(|l| *l != temp);
+            } else {
+                self.archive_placeholder = Some(temp);
+            }
+        }
     }
 
     /// Put list `id` in `folder` (`None` = the top level) at `at` among the
@@ -2612,10 +2630,13 @@ impl TaskStore {
         self.tasks.iter_mut().find(|t| t.id == id)
     }
 
+    /// Move a task to the trash; returns what it was.
     pub fn delete_task(&mut self, id: Id) -> Option<Task> {
         let pos = self.tasks.iter().position(|t| t.id == id)?;
         self.dirty = true;
-        Some(self.tasks.remove(pos))
+        let task = self.tasks.remove(pos);
+        self.trash.add(crate::trash::Item::task(self, task.clone()));
+        Some(task)
     }
 
     pub fn duplicate_task(&mut self, id: Id) -> Option<Id> {

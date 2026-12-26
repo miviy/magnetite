@@ -10,6 +10,8 @@ In the Day and Week views, drag across empty time to create an event, drag a blo
 
 Tasks with a due date show as check circles: drag one to give it a new deadline, or into the all-day row to remove its time. Events are colored blocks; tasks are check circles.
 
+A deleted event or calendar goes to the **Trash** at the bottom of the sidebar, where you can restore it. Deleting one day of a repeating event only skips that day. See [Trash](data.md#trash).
+
 ## Import, subscribe and export
 
 Bring in other calendars from the Calendar sidebar. **Import .ics file** adds a file's events; importing it again updates them instead of doubling up.

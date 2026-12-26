@@ -120,7 +120,7 @@ Keep new UI consistent with these shared pieces instead of styling each view by 
   sidebar rows, task rows, the open note, Settings pages and toggled toolbar buttons. Hover uses
   `visuals.widgets.hovered.weak_bg_fill`. `widgets::paint_item_bg` applies both.
 * **Navigation rows.** `widgets::nav_row` (28 pt rows, icon column at `NAV_ICON_X`, label at
-  `NAV_LABEL_X`, optional muted count) is used by the task sidebar, the notes trash and Settings;
+  `NAV_LABEL_X`, optional muted count) is used by the task sidebar, the trash and Settings;
   the notes tree uses the same row height and fills.
 * **Drag to reorder** (`reorder.rs`). Every sidebar row can be dragged. A row becomes a drag
   source with `reorder::source(response, || SidebarDrag::…)` (the payload, made only when a drag
@@ -1028,20 +1028,44 @@ then saved in that frame, without the rest, or a crash would leave them at a pat
 ## Notes trash
 
 `NoteStore::trash` moves an item to `.trash/<YYYYmmdd-HHMMSS> <name>` and writes where it came
-from to `.<that name>.origin`. `notes/ui/trash.rs` draws the dialog and runs automatic deletion.
+from to `.<that name>.origin`. The dialog (`trash/dialog.rs`) shows it with everything else deleted.
 
-* Everything that deletes for good goes through `trash::delete` with (name, identity) pairs, so a
+* Everything that deletes for good goes through `notes::ui::delete_trashed` with (name, identity) pairs, so a
   different item that took a name is never deleted. The item is renamed to `.<name>.delete`, checked
   again and then deleted; `trash_names` gives one left like that its name back, so nothing stays
   on disk out of sight.
 * Automatic deletion (`Settings::trash_retention_days`, 0 = Never) asks nobody, so
   `expired_trash` leaves whatever it isn't sure of: no origin file, no time in the name, a link, a
   time before 2026, or anything in the item changed since. An item must be past the limit at two
-  checks an hour or more apart (`.trash/.auto-delete` keeps the first across runs). Keep it this
+  checks an hour or more apart (`storage::trash::past_limit`; `.trash/.auto-delete` keeps the first
+  across runs). Keep it this
   way round: an item deleted late is harmless.
 * `trash::expire` runs in the housekeeping pass and never wakes the app for it. It waits while
   Settings, the trash, a confirmation or a folder change is open, until a changed limit is saved,
-  and while Notes is turned off.
+  and skips a section that is turned off.
+
+## Tasks, lists, events and calendars in the trash
+
+`TaskStore::delete_task` and `delete_list`, and `EventStore::delete` and `delete_calendar`, put a
+`trash::Record` in the store's `trash::Queue`, so the window, shortcuts and assistants can't forget
+to. `Storage::save_tasks` and `save_events` move the queue to `Tasks/trash.jsonl` and
+`Calendar/trash.jsonl`. These are files of their own because an older Magnetite drops fields it
+doesn't know from `tasks.json`.
+
+* The order of writes is what keeps data safe: add the deleted items to the trash, save the store
+  without them, then take restored items out of the trash. If the first fails, the store isn't
+  saved and stays dirty. So an item is always in at least one of the two. Never write a deletion
+  any other way.
+* After a stop in between, an item is in both. `Live::has` hides such a record and has the next save
+  remove it, only if the store's item is the same; if it differs, the record stays, and restoring
+  it makes a copy with new ids.
+* A record has a random `key`. Undo, Restore and permanent deletion all name records by key, so
+  they never act on another one. Lines this version can't read are kept byte for byte.
+* `put_back` keeps ids that are free, and finds a parent by id, then by the name in the record. It
+  sets `keep_completed`, or automatic archiving would take an old completed task at once.
+* History and plan of a trashed item stay: startup passes the trash to `History::compact` and
+  `Plan::prune`. Whatever else gets tied to a task's id must do the same.
+* Nothing is kept for an unsubscribed calendar: its address is private.
 
 ## Formatted note editing
 
@@ -1770,7 +1794,7 @@ system: there are never more than two, always side by side.
   row in `paper::Lines` and, while the paper is on, lays blocks out without vertical spacing so
   every line sits on a rule. Only the rules in view are made.
 * `st.confirm = Some(Confirm{..})` with `ConfirmAction::{DeleteList, DeleteFolder, TrashNote(rel),
-  EmptyNoteTrash}` opens a confirmation dialog handled by app.rs.
+  EmptyTrash}` opens a confirmation dialog handled by app.rs.
 * Plan view (`plan.rs` for the data, `views/plan.rs` for the view): `st.plan: Plan` maps days
   to task ids, saved as `Tasks/plan.json` (one line per day, crash-safe like `tasks.json`; an
   unreadable file is moved aside and never saved over). It only points at tasks: never copy a

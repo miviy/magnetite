@@ -114,6 +114,7 @@ pub enum TaskNav {
     /// Lists and folders, with the "new list" button.
     Lists,
     Tags,
+    Trash,
 }
 
 impl LayoutItem for TaskNav {
@@ -127,6 +128,7 @@ impl LayoutItem for TaskNav {
         TaskNav::Smart(Smart::Completed),
         TaskNav::Lists,
         TaskNav::Tags,
+        TaskNav::Trash,
     ];
 
     fn id(self) -> &'static str {
@@ -140,6 +142,7 @@ impl LayoutItem for TaskNav {
             TaskNav::Smart(Smart::Completed) => "completed",
             TaskNav::Lists => "lists",
             TaskNav::Tags => "tags",
+            TaskNav::Trash => "tasks_trash",
         }
     }
 
@@ -149,6 +152,7 @@ impl LayoutItem for TaskNav {
             TaskNav::Smart(s) => s.label(),
             TaskNav::Lists => "Lists and folders",
             TaskNav::Tags => "Tags",
+            TaskNav::Trash => "Trash",
         }
     }
 
@@ -169,6 +173,7 @@ impl TaskNav {
             TaskNav::Smart(Smart::Completed) => Icon::Check,
             TaskNav::Lists => Icon::Folder,
             TaskNav::Tags => Icon::Hash,
+            TaskNav::Trash => Icon::Trash,
         }
     }
 }

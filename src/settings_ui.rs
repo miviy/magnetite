@@ -71,7 +71,7 @@ pub enum SettingsTab {
 }
 
 pub fn open_trash_settings(ctx: &egui::Context, st: &mut AppState) {
-    open_tab(st, SettingsTab::Notes);
+    open_tab(st, SettingsTab::Advanced);
     controls::find_row(ctx, "Auto-delete after");
 }
 
@@ -131,6 +131,7 @@ struct Pending {
     export: bool,
     test_notification: bool,
     open_archive: bool,
+    open_trash: bool,
     /// Add a font file, or check one again.
     font: Option<fonts::FontRequest>,
     update: Option<updates::Request>,
@@ -657,6 +658,25 @@ fn data_section(ui: &mut egui::Ui, st: &AppState, s: &mut Settings, d: &Settings
         }
     });
 
+    controls::group(ui, "Trash", |ui| {
+        let help = "Permanently deletes tasks, lists, notes, folders, events and calendars after this many days in the trash, including those already there. Enter 0 for Never.";
+        controls::row(ui, "Auto-delete after", Some(help), &mut s.trash_retention_days, d.trash_retention_days, |ui, v| {
+            ui.add(
+                egui::DragValue::new(v)
+                    .range(0..=3650)
+                    .clamp_existing_to_range(false)
+                    .speed(0.25)
+                    .custom_formatter(|n, _| if n < 0.5 { "Never".into() } else { plural_days(n) })
+                    .custom_parser(parse_days),
+            )
+        });
+        controls::action_row(ui, "Deleted items", Some("Restore them, or delete them for good"), |ui| {
+            let open = controls::button(ui, "Open trash");
+            pending.open_trash = open.clicked();
+            open
+        });
+    });
+
     controls::group(ui, "Exports and archive", |ui| {
         let help = "Writes export-YYYY-MM-DD.md into the Exports folder, grouped by folder and list";
         controls::action_row(ui, "Export tasks", Some(help), |ui| {
@@ -710,6 +730,10 @@ fn run_pending(ctx: &egui::Context, st: &mut AppState, p: Pending) {
         st.toast("Test notification sent");
     }
     if p.open_archive { open_tab(st, SettingsTab::Archive); }
+    if p.open_trash {
+        st.show_settings = false;
+        crate::trash::dialog::open(st);
+    }
     match p.update {
         Some(updates::Request::Check) => st.updater.check(false),
         // One question before each update, unless backups are off.

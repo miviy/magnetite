@@ -41,7 +41,7 @@ fn an_undo_outlasts_plain_messages() {
         st.toast(format!("Message {i}"));
     }
     assert_eq!(st.toasts.len(), 4);
-    assert_eq!(st.toasts.iter().filter(|t| t.undo_task.is_some()).count(), 1);
+    assert_eq!(st.toasts.iter().filter(|t| t.undo.is_some()).count(), 1);
     assert_eq!(st.toasts.last().unwrap().text, "Message 5");
     drop(w);
     std::fs::remove_dir_all(root).unwrap();

@@ -342,7 +342,7 @@ mod tests {
         send_to_trash(&mut st, "A.md").unwrap();
         let name = st.notes.trash_items()[0].0.clone();
         let id = st.notes.trash_identity(&name).unwrap();
-        trash::delete(&mut st, &[(name.clone(), id)]).unwrap();
+        crate::notes::ui::delete_trashed(&mut st, &[(name.clone(), id)]).unwrap();
         assert!(!st.notes.marks.is_pinned(&format!("{}/{name}", crate::notes::store::TRASH_DIR)));
         // Deleted by another app.
         std::fs::remove_file(st.notes.abs("B.md").unwrap()).unwrap();

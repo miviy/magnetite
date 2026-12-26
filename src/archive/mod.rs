@@ -387,7 +387,9 @@ fn archive_records(st: &mut AppState, kind: Kind, ids: &HashSet<Id>, report: &mu
         if let Err(e) = st.task_history.record(&st.store) {
             report.warn(format!("Tasks saved, but could not update their history: {e}"));
         }
-        st.plan.prune(&st.store);
+        if let Ok(trashed) = st.storage.trashed_tasks() {
+            st.plan.prune(&st.store, &trashed);
+        }
         if let Err(e) = st.storage.save_plan(&mut st.plan) {
             report.warn(format!("Archived, but could not save the updated plan: {e}"));
         }
@@ -576,11 +578,7 @@ fn restore_records(st: &mut AppState, kind: Kind, keys: &[&Key], reopen: bool, r
             remove.push(bytes);
         }
         if remove.is_empty() { return Ok(0); }
-        if let Some(temp) = next.archive_placeholder.take() {
-            if next.lists.len() > 1 && !next.tasks.iter().any(|t| t.list == temp.id) {
-                next.lists.retain(|l| *l != temp);
-            } else { next.archive_placeholder = Some(temp); }
-        }
+        next.drop_placeholder();
         plan.restore_positions(&next, &mut positions);
         next.dirty = true;
         st.storage.save_tasks(&mut next)?;
@@ -633,11 +631,7 @@ fn restore_records(st: &mut AppState, kind: Kind, keys: &[&Key], reopen: bool, r
             remove.push(bytes);
         }
         if remove.is_empty() { return Ok(0); }
-        if let Some(temp) = next.archive_placeholder.take() {
-            if next.calendars.iter().any(|c| !c.read_only() && c.id != temp.id) && !next.events.iter().any(|e| e.calendar == temp.id) {
-                next.calendars.retain(|c| *c != temp);
-            } else { next.archive_placeholder = Some(temp); }
-        }
+        next.drop_placeholder();
         next.default_calendar = next.writable_default();
         next.next_id = next.next_id.max(taken.iter().copied().max().unwrap_or(0).saturating_add(1));
         next.dirty = true;

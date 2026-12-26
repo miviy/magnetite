@@ -296,8 +296,9 @@ impl Plan {
     /// Drop what doesn't point at a task in `store` (deleted, archived), an
     /// entry twice on one day, and a second open entry of one task (the
     /// latest day wins). For a plan just read from disk, next to a task store
-    /// that loaded: a store that couldn't be read would empty the plan.
-    pub fn prune(&mut self, store: &TaskStore) -> bool {
+    /// that loaded: a store that couldn't be read would empty the plan. The
+    /// tasks in the trash (`trashed`) keep their entries, to be restored to.
+    pub fn prune(&mut self, store: &TaskStore, trashed: &std::collections::HashSet<Id>) -> bool {
         let tasks = index(store);
         // The day of each task's one entry that isn't a record: the latest.
         let mut latest: HashMap<Id, NaiveDate> = HashMap::new();
@@ -315,7 +316,7 @@ impl Plan {
             entries.retain_mut(|e| {
                 let slot = e.slot.unwrap_or(index);
                 index += 1;
-                let Some(t) = tasks.get(&e.task) else { return false };
+                let Some(t) = tasks.get(&e.task) else { return trashed.contains(&e.task) && seen_here.insert(e.task) };
                 if !is_record(e, t) && latest.get(&e.task) != Some(day) { return false; }
                 // Preserve the slots to the right of an archived item, even
                 // if the next archive happens after restarting Magnetite.
@@ -519,7 +520,7 @@ mod tests {
         let gym = s.task(t[0]).unwrap().clone();
         assert!(is_done(&p.day(day(14))[0], &gym), "still done on the 14th");
         assert!(!is_done(&p.day(day(15))[0], &gym));
-        assert!(!p.prune(&s), "and kept");
+        assert!(!p.prune(&s, &Default::default()), "and kept");
         // A task that never repeated is open again when unticked.
         let (mut s, t) = store(&["Essay"]);
         let mut p = Plan::default();
@@ -554,16 +555,16 @@ mod tests {
             b = t[1]
         );
         let mut p: Plan = serde_json::from_str(&json).unwrap();
-        assert!(p.prune(&s));
+        assert!(p.prune(&s, &Default::default()));
         assert!(p.dirty);
         assert!(p.day(day(12)).is_empty(), "the missing task and A's older open entry go");
         assert_eq!(ids(&p, day(13)), [t[1], t[0]]);
         assert_eq!(p.days().count(), 1);
         p.dirty = false;
-        assert!(!p.prune(&s), "nothing more to drop");
+        assert!(!p.prune(&s, &Default::default()), "nothing more to drop");
         assert!(!p.dirty);
         s.delete_task(t[1]);
-        assert!(p.prune(&s));
+        assert!(p.prune(&s, &Default::default()));
         assert_eq!(ids(&p, day(13)), [t[0]]);
     }
 

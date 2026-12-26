@@ -200,10 +200,8 @@ pub struct Toast {
     pub text: String,
     pub kind: ToastKind,
     pub created: Instant,
-    /// Optional undo payload: a deleted task that can be restored.
-    pub undo_task: Option<Task>,
-    /// Optional undo payload: a deleted event that can be restored.
-    pub undo_event: Option<Box<crate::events::Event>>,
+    /// A deletion its Undo button brings back from the trash.
+    pub undo: Option<crate::trash::Key>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -234,8 +232,9 @@ pub enum ConfirmAction {
     ClearTaskHistory(Id),
     /// Permanently delete the earlier versions of an event.
     ClearEventHistory(Id),
-    /// Permanently delete exactly these trash items (the ones the user saw).
-    EmptyNoteTrash(Vec<(String, u64)>),
+    /// Permanently delete exactly these trash items (the ones the user saw):
+    /// notes and folders by name and identity, everything else by key.
+    EmptyTrash { notes: Vec<(String, u64)>, items: Vec<crate::trash::Key> },
     QuitWithoutSaving,
 }
 
@@ -298,6 +297,8 @@ pub struct AppState {
     pub filter: TaskFilter,
 
     pub toasts: Vec<Toast>,
+    /// What was deleted and can be restored.
+    pub trash: crate::trash::Trash,
     /// While `Some`, every toast's text is also kept here: what a note
     /// operation an assistant asked for told the user, for its answer.
     pub toast_log: Option<Vec<String>>,
@@ -413,34 +414,42 @@ impl AppState {
             store.dirty = false;
         }
         for e in [load_err, events_err, plan_err, settings_error, order_err, marks_err].into_iter().flatten() {
-            toasts.push(Toast { text: e, kind: ToastKind::Error, created: Instant::now(), undo_task: None, undo_event: None });
+            toasts.push(Toast { text: e, kind: ToastKind::Error, created: Instant::now(), undo: None });
         }
         if crate::updates::just_updated() {
             let text = format!("Magnetite {} is installed", env!("CARGO_PKG_VERSION"));
-            toasts.push(Toast { text, kind: ToastKind::Success, created: Instant::now(), undo_task: None, undo_event: None });
+            toasts.push(Toast { text, kind: ToastKind::Success, created: Instant::now(), undo: None });
         }
         if let Err(e) = crate::archive::prepare(&storage) {
-            toasts.push(Toast { text: format!("Could not prepare the archive: {e}"), kind: ToastKind::Error, created: Instant::now(), undo_task: None, undo_event: None });
+            toasts.push(Toast { text: format!("Could not prepare the archive: {e}"), kind: ToastKind::Error, created: Instant::now(), undo: None });
         }
         // Move old completed tasks out of memory into the archive file.
         if tasks_read {
             if let Err(e) = crate::archive::automatic(&storage, &mut store, &plan, settings.auto_archive_days) {
-                toasts.push(Toast { text: format!("Tasks stayed active. Archive error: {e}"), kind: ToastKind::Error, created: Instant::now(), undo_task: None, undo_event: None });
+                toasts.push(Toast { text: format!("Tasks stayed active. Archive error: {e}"), kind: ToastKind::Error, created: Instant::now(), undo: None });
             }
         }
         let task_history = TaskHistory::open(storage.task_history_path(), &store, &storage.tasks_path());
         // A missing or damaged task file is no evidence that the user
         // deleted every task. Keep both history and plan intact.
         if tasks_read {
-            if let Err(e) = task_history.compact(&store, |visit| storage.for_each_archived(|t| visit(&t))) {
-                toasts.push(Toast { text: format!("Could not tidy the task history: {e}"), kind: ToastKind::Error, created: Instant::now(), undo_task: None, undo_event: None });
+            if let Err(e) = task_history.compact(&store, |visit| {
+                storage.for_each_archived(|t| visit(&t))?;
+                storage.trash_records(crate::trash::Bin::Tasks, |r| r.item.tasks().iter().for_each(&mut *visit))
+            }) {
+                toasts.push(Toast { text: format!("Could not tidy the task history: {e}"), kind: ToastKind::Error, created: Instant::now(), undo: None });
             }
-            plan.prune(&store);
+            if let Ok(trashed) = storage.trashed_tasks() {
+                plan.prune(&store, &trashed);
+            }
         }
         let mut st = Self::from_parts(storage, settings, store, events, task_history, note_order, note_marks);
         if events_read {
-            if let Err(e) = st.event_history.compact(&st.events, |visit| st.storage.for_each_archived_event(|e| visit(&e))) {
-                toasts.push(Toast { text: format!("Could not tidy the event history: {e}"), kind: ToastKind::Error, created: Instant::now(), undo_task: None, undo_event: None });
+            if let Err(e) = st.event_history.compact(&st.events, |visit| {
+                st.storage.for_each_archived_event(|e| visit(&e))?;
+                st.storage.trash_records(crate::trash::Bin::Calendar, |r| r.item.events().iter().for_each(&mut *visit))
+            }) {
+                toasts.push(Toast { text: format!("Could not tidy the event history: {e}"), kind: ToastKind::Error, created: Instant::now(), undo: None });
             }
         }
         st.plan = plan;
@@ -505,6 +514,7 @@ impl AppState {
             selected_task: None,
             filter: TaskFilter::default(),
             toasts: Vec::new(),
+            trash: Default::default(),
             toast_log: None,
             confirm: None,
             name_dialog: None,
@@ -575,46 +585,38 @@ impl AppState {
         self.push_toast(text.into(), ToastKind::Error, None);
     }
     /// What an AI assistant just changed, with an undo for a deletion.
-    pub fn assistant_toast(&mut self, text: String, undo_task: Option<Task>, undo_event: Option<crate::events::Event>) {
-        self.push_toast_full(text, ToastKind::Info, undo_task, undo_event.map(Box::new));
+    pub fn assistant_toast(&mut self, text: String, undo: Option<crate::trash::Key>) {
+        self.push_toast(text, ToastKind::Info, undo);
     }
-    fn push_toast(&mut self, text: String, kind: ToastKind, undo_task: Option<Task>) {
-        self.push_toast_full(text, kind, undo_task, None);
+    /// Say that something was deleted, with an undo for what went to the
+    /// trash since `before` (`trash::marks`).
+    pub fn deleted_toast(&mut self, text: String, before: [u32; 2]) {
+        let undo = crate::trash::deleted_since(self, before);
+        self.push_toast(text, ToastKind::Info, undo);
     }
-    fn push_toast_full(&mut self, text: String, kind: ToastKind, undo_task: Option<Task>, undo_event: Option<Box<crate::events::Event>>) {
+    fn push_toast(&mut self, text: String, kind: ToastKind, undo: Option<crate::trash::Key>) {
         // Keep at most a handful; collapse exact repeats of plain messages.
         // A toast that can undo something is never merged away.
-        let plain = undo_task.is_none() && undo_event.is_none();
-        self.toasts.retain(|t| !plain || t.text != text || t.undo_task.is_some() || t.undo_event.is_some());
+        self.toasts.retain(|t| undo.is_some() || t.text != text || t.undo.is_some());
         if self.toasts.len() >= 4 {
             // An undo is lost with its toast, so plain messages go first.
-            let plain = self.toasts.iter().position(|t| t.undo_task.is_none() && t.undo_event.is_none());
+            let plain = self.toasts.iter().position(|t| t.undo.is_none());
             self.toasts.remove(plain.unwrap_or(0));
         }
         if let Some(log) = self.toast_log.as_mut() {
             log.push(text.clone());
         }
-        self.toasts.push(Toast { text, kind, created: Instant::now(), undo_task, undo_event });
+        self.toasts.push(Toast { text, kind, created: Instant::now(), undo });
     }
 
     /// Delete a whole event, offering Undo in a toast.
     pub fn delete_event_with_undo(&mut self, id: Id) {
+        let before = crate::trash::marks(self);
         if let Some(e) = self.events.delete(id) {
             if self.selected_event.is_some_and(|r| r.id == id) {
                 self.selected_event = None;
             }
-            let title = crate::widgets::ellipsize(&e.title, 40);
-            self.push_toast_full(format!("Deleted \u{201c}{title}\u{201d}"), ToastKind::Info, None, Some(Box::new(e)));
-        }
-    }
-
-    /// Put back an event removed by `delete_event_with_undo`.
-    pub fn undo_delete_event(&mut self, event: crate::events::Event) {
-        if self.events.event(event.id).is_none() && self.events.calendar(event.calendar).is_some() {
-            self.events.events.push(event);
-            self.events.dirty = true;
-        } else {
-            self.events.reinsert(event);
+            self.deleted_toast(format!("Deleted \u{201c}{}\u{201d}", crate::widgets::ellipsize(&e.title, 40)), before);
         }
     }
 
@@ -626,31 +628,12 @@ impl AppState {
 
     /// Delete a task, offering Undo in a toast.
     pub fn delete_task_with_undo(&mut self, id: Id) {
+        let before = crate::trash::marks(self);
         if let Some(t) = self.store.delete_task(id) {
             if self.selected_task == Some(id) {
                 self.selected_task = None;
             }
-            let title = if t.title.chars().count() > 40 {
-                format!("{}…", t.title.chars().take(40).collect::<String>())
-            } else {
-                t.title.clone()
-            };
-            self.push_toast(format!("Deleted \u{201c}{title}\u{201d}"), ToastKind::Info, Some(t));
-        }
-    }
-
-    /// Re-insert a task removed by `delete_task_with_undo` (keeps its id).
-    pub fn undo_delete(&mut self, task: Task) {
-        if self.store.task(task.id).is_none() {
-            let mut t = task;
-            if self.store.list(t.list).is_none() {
-                t.list = self.store.inbox_id();
-            }
-            t.folder = self.store.valid_place(t.place()).folder;
-            self.store.tasks.push(t);
-            self.store.dirty = true;
-        } else {
-            self.store.insert_task(task);
+            self.deleted_toast(format!("Deleted \u{201c}{}\u{201d}", crate::widgets::ellipsize(&t.title, 40)), before);
         }
     }
 
