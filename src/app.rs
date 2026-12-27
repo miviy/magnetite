@@ -849,7 +849,6 @@ impl MagnetiteApp {
             let extra = if st.settings.calendar_section && row.width() < 200.0 { 18.0 } else { 0.0 };
             let tab_width = (row.width() - extra) / count as f32;
             let mut x = row.left();
-            let mut current = None;
             for (section, icon, label, action) in [
                 (Section::Tasks, Icon::Checklist, "Tasks", Action::GoToTasks),
                 (Section::Calendar, Icon::Calendar, "Calendar", Action::GoToCalendar),
@@ -872,20 +871,7 @@ impl MagnetiteApp {
                     }
                     st.section = section;
                 }
-                if st.section == section {
-                    current = Some(rect.center().x);
-                }
                 x += width;
-            }
-            if let Some(center) = current {
-                // Animate in sidebar coordinates so resizing or sliding the panel
-                // never leaves the underline behind its tab.
-                let fraction = (center - row.left()) / row.width().max(1.0);
-                let duration = ui.style().animation_time;
-                let t = ui.ctx().animate_value_with_time(ui.id().with("section_underline"), fraction, duration);
-                let x = if duration > 0.0 { row.left() + row.width() * t } else { center };
-                let mark = egui::Rect::from_center_size(egui::pos2(x, row.bottom() - 1.0), egui::vec2(24.0, 2.0));
-                ui.painter().rect_filled(mark, theme::radius().min(1.0), theme::current(ui).accent);
             }
             ui.add_space(10.0);
         }
@@ -2011,7 +1997,7 @@ impl eframe::App for MagnetiteApp {
 
         let integrated = self.st.integrated_title_bar;
         crate::chrome::resize_edges(&ctx, integrated);
-        let mut top = egui::Panel::top("top_bar").show_separator_line(false);
+        let mut top = egui::Panel::top("top_bar");
         top = if integrated {
             // As tall as a system title bar, with the window buttons flush right.
             let right = if cfg!(target_os = "macos") { 6 } else { 0 };
