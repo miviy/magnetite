@@ -400,8 +400,8 @@ pub fn task_row(ui: &mut Ui, st: &mut AppState, id: Id, look: TaskLook, pal: &Pa
         resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, ui.is_enabled(), &t.title));
         let list_color = widgets::list_color(&st.store, t.list);
         if ui.is_rect_visible(rect) {
-            let on_check = check.as_ref().is_some_and(|c| c.hovered());
-            paint_row_bg(ui, rect, st.selected_task == Some(id), resp.hovered() || resp.has_focus() || on_check);
+            let on_check = check.as_ref().filter(|c| c.hovered()).map(|c| c.id);
+            paint_row_bg(ui, rect, st.selected_task == Some(id), resp.hovered() || resp.has_focus() || on_check.is_some());
             if look.ghost {
                 icons::paint_sized(ui.painter(), circle, Icon::Repeat, pal.muted, 13.0);
             } else {
