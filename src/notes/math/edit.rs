@@ -159,7 +159,17 @@ impl Map {
             if let Slot::Cell { grid, row, column } = self.rows[r].slot {
                 return Some((r, (grid, row, column)));
             }
-            r = self.parent(r)?.0;
+            let parent = self.parent(r);
+            // One divided by an `\over` is around its two parts.
+            let around = |c: &Row| c.start <= self.rows[r].start && self.rows[r].end <= c.end;
+            for (i, c) in self.rows.iter().enumerate().filter(|(_, c)| around(c)) {
+                if let Slot::Cell { grid, row, column } = c.slot {
+                    if self.parent(i) == parent {
+                        return Some((i, (grid, row, column)));
+                    }
+                }
+            }
+            r = parent?.0;
         }
     }
 
@@ -209,6 +219,8 @@ pub(crate) struct Caret {
     /// What the rest was worked out for.
     source: String,
     map: Option<Map>,
+    /// `source` is one the form had, and not only the empty start.
+    known: bool,
     undo: Vec<(String, usize)>,
     redo: Vec<(String, usize)>,
 }
@@ -225,9 +237,8 @@ impl Caret {
             self.map = None;
             return false;
         };
-        if !self.source.is_empty() {
-            self.undo.push((std::mem::take(&mut self.source), self.at));
-            self.redo.clear();
+        if std::mem::replace(&mut self.known, true) && self.source != whole {
+            self.remember();
         }
         self.at = map.nearest(self.at);
         self.anchor = None;
@@ -237,13 +248,27 @@ impl Caret {
         true
     }
 
+    /// The source is about to be another one.
+    fn remember(&mut self) {
+        self.undo.push((std::mem::take(&mut self.source), self.at));
+        if self.undo.len() > STEPS {
+            self.undo.remove(0);
+        }
+        self.redo.clear();
+    }
+
     pub(crate) fn at(&self) -> usize {
         self.at
     }
 
-    /// Where LaTeX typed at the caret goes: inside the braces of an empty box.
-    pub(crate) fn source_at(&self) -> usize {
-        self.at + usize::from(self.map.as_ref().is_some_and(|m| m.row(self.at).is_some_and(|r| m.rows[r].slot == Slot::Hole)))
+    /// What LaTeX typed at the caret takes the place of: the selection, or
+    /// nothing, inside the braces of an empty box.
+    pub(crate) fn source_range(&self) -> Range<usize> {
+        if let Some((source, _)) = self.selection() {
+            return source;
+        }
+        let at = self.at + usize::from(self.map.as_ref().is_some_and(|m| m.row(self.at).is_some_and(|r| m.rows[r].slot == Slot::Hole)));
+        at..at
     }
 
     /// The first and last place of the part the caret is in, unless that is
@@ -451,11 +476,8 @@ impl Caret {
         if map.stops.is_empty() {
             return false;
         }
-        self.undo.push((std::mem::replace(&mut self.source, source), self.at));
-        if self.undo.len() > STEPS {
-            self.undo.remove(0);
-        }
-        self.redo.clear();
+        self.remember();
+        self.source = source;
         let at = range.start + usize::from(first) + caret;
         // Just past the brace of an empty box is that box.
         let hole = |r: &&Row| r.slot == Slot::Hole && r.start + 1 == at;
@@ -501,14 +523,10 @@ impl Caret {
         let row = &map.rows[r];
         let mut buffer = [0; 4];
         if row.slot == Slot::Words {
-            let new = match c {
-                '\\' | '{' | '}' | '$' | '%' | '#' | '&' | '_' => format!("\\{c}"),
-                // It would be a space that lines don't break at.
-                '~' => return,
-                c if c.is_whitespace() => " ".into(),
-                c => c.into(),
-            };
-            self.insert(tex, &new, new.len());
+            let new = words(c.encode_utf8(&mut buffer));
+            if !new.is_empty() {
+                self.insert(tex, &new, new.len());
+            }
             return;
         }
         let nested = map.parent(r).is_some();
@@ -743,17 +761,12 @@ impl Caret {
         self.insert(tex, part, empty(part).unwrap_or(part.len()));
     }
 
-    /// Paste LaTeX, or else what was copied letter by letter.
+    /// Paste LaTeX, or words among words. What can't be read or is too long
+    /// changes nothing.
     pub(crate) fn paste(&mut self, tex: &mut String, text: &str) {
-        let text = super::dollars::tidy(text.trim());
-        let new = braced(&text);
-        if text.is_empty() || (!self.in_words() && self.insert(tex, &new, new.len())) {
-            return;
-        }
-        if self.in_words() {
-            for c in text.chars() {
-                self.character(tex, c);
-            }
+        let new = if self.in_words() { words(text) } else { braced(&super::dollars::tidy(text.trim())) };
+        if !new.is_empty() {
+            self.insert(tex, &new, new.len());
         }
     }
 
@@ -967,6 +980,28 @@ impl Caret {
         let at = start.len() + usize::from(rest == "{}");
         self.replace(tex, &format!("{start}{rest} \\end{{{end}}}"), at);
     }
+}
+
+/// `text` as it is written in `\text{}`. What was copied from there is written
+/// like that already.
+fn words(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
+        let special = |c: char| matches!(c, '\\' | '{' | '}' | '$' | '%' | '#' | '&' | '_');
+        match c {
+            '\\' => {
+                out.push('\\');
+                out.push(chars.next_if(|&c| special(c)).unwrap_or('\\'));
+            }
+            c if special(c) => out.extend(['\\', c]),
+            // It would be a space that lines don't break at.
+            '~' => {}
+            c if c.is_whitespace() => out.push(' '),
+            c => out.push(c),
+        }
+    }
+    out
 }
 
 /// Whether `s` ends with the name of a command, which a letter would go on.

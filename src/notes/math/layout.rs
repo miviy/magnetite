@@ -508,12 +508,12 @@ impl Maker<'_> {
             Some(node) => self.node(node, style)?,
             None => Bx::default(),
         };
-        if stacked {
-            return self.limits(nucleus, sup, sub, style);
-        }
         if let Some(at) = stop {
             let (x, h, d) = (nucleus.w, nucleus.h, nucleus.d);
             nucleus.parts.push(Part { x, y: 0.0, shape: Shape::Stop { at, em, h, d, empty: false }, color: None });
+        }
+        if stacked {
+            return self.limits(nucleus, sup, sub, style);
         }
         let sup = sup.map(|s| self.list(s, style.sup(), false)).transpose()?;
         let sub = sub.map(|s| self.list(s, style.sub(), false)).transpose()?;

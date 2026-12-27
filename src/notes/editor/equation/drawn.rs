@@ -253,15 +253,11 @@ impl Form {
                 Event::Text(text) | Event::Ime(egui::ImeEvent::Commit(text)) => {
                     let Some(rest) = caret.text(tex, &text) else { continue };
                     // The rest is LaTeX, typed where that is.
-                    let at = caret.source_at();
-                    let mut rest = rest.to_owned();
-                    for event in events.by_ref() {
-                        if let Event::Text(text) = event {
-                            rest.push_str(&text);
-                        }
-                    }
-                    tex.insert_str(at, &rest);
-                    let end = tex[..at + rest.len()].chars().count();
+                    let over = caret.source_range();
+                    let end = over.start + rest.len();
+                    tex.replace_range(over, rest);
+                    let end = tex[..end].chars().count();
+                    self.later = events.collect();
                     self.in_source = true;
                     super::super::put_cursors(ui.ctx(), field, CCursorRange::one(CCursor::new(end)));
                     ui.memory_mut(|m| m.request_focus(field));
@@ -286,6 +282,7 @@ impl Form {
                         Key::Enter if shift => caret.new_line(tex),
                         Key::Enter => {
                             done = true;
+                            self.later = events.collect();
                             break;
                         }
                         Key::Tab => caret.tab(shift),

@@ -102,6 +102,9 @@ pub(super) struct Form {
     pub in_source: bool,
     /// When the caret last moved, for its blinking.
     pub moved: f64,
+    /// Keys pressed in one frame with one that moved the focus on: they go
+    /// where that went, in the next.
+    pub later: Vec<egui::Event>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -116,6 +119,8 @@ impl Form {
     pub(super) fn show(&mut self, ui: &mut egui::Ui, id: Id) -> Reply {
         let mut reply = Reply::Nothing;
         ui.set_width(400.0);
+        let later = std::mem::take(&mut self.later);
+        ui.input_mut(|i| i.events.splice(0..0, later).for_each(drop));
         let field = id.with("tex");
         let drawn = id.with("drawn");
         let focus = std::mem::take(&mut self.focus);

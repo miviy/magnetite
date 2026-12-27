@@ -160,6 +160,9 @@ pub(super) struct Places {
     pub grids: Vec<Grid>,
     /// Arguments written without braces, as in `x^2`.
     pub bare: Vec<(usize, usize)>,
+    /// Where the list just read starts, if an `\over` or the like divides it:
+    /// its last row is only what is below.
+    divided: Option<usize>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -246,7 +249,7 @@ fn all(p: &mut Parser) -> Parsed<Vec<Node>> {
                 }
                 end = next;
             }
-            p.finish(&mut table);
+            p.finish(grid, &mut table);
             Ok(vec![Node::Table(table)])
         }
         other => Err(p.unexpected(other)),
@@ -486,8 +489,18 @@ impl<'a> Parser<'a> {
         })
     }
 
+    /// Say that the list just read is a cell.
     fn cell(&mut self, grid: usize, row: usize, column: usize) {
-        self.slot(Slot::Cell { grid, row, column });
+        let slot = Slot::Cell { grid, row, column };
+        let Some(places) = self.places() else { return };
+        match (places.divided, places.rows.last_mut()) {
+            (Some(start), Some(below)) => {
+                let end = below.end;
+                places.rows.push(Row { start, end, items: vec![Item { start, end, class: None, base: None }], slot });
+            }
+            (None, Some(last)) => last.slot = slot,
+            _ => {}
+        }
     }
 
     /// Read what is edited as one piece.
@@ -523,7 +536,8 @@ impl<'a> Parser<'a> {
         let mut split: Option<Split> = None;
         let on = self.places().is_some();
         let new = |at: usize| Row { start: at, end: at, items: Vec::new(), slot: Slot::Plain };
-        let mut row = new(self.at);
+        let first = self.at;
+        let mut row = new(first);
         // What shows nothing itself, such as a colour, goes with the next item.
         let mut from: Option<usize> = None;
         let mut read = self.at;
@@ -589,6 +603,9 @@ impl<'a> Parser<'a> {
             out.push(Node::Stop(start));
         }
         self.end_row(row, &mut out);
+        if let Some(places) = self.places() {
+            places.divided = split.is_some().then_some(first);
+        }
         if let Some((over, line, around)) = split {
             out = vec![Node::Fraction { over, under: out, line, size: None, around }];
         }
@@ -1212,9 +1229,13 @@ impl<'a> Parser<'a> {
     }
 
     /// Make the table even: an empty line after a last `\\` goes.
-    fn finish(&self, table: &mut Table) {
+    fn finish(&mut self, grid: usize, table: &mut Table) {
         if table.rows.len() > 1 && table.rows.last().is_some_and(|r| r.iter().all(|cell| blank(cell))) {
             table.rows.pop();
+            let gone = table.rows.len();
+            if let Some(places) = self.places() {
+                places.rows.retain(|r| !matches!(r.slot, Slot::Cell { grid: g, row, .. } if (g, row) == (grid, gone)));
+            }
         }
         let rows = table.rows.len();
         table.rules.iter_mut().for_each(|r| *r = (*r).min(rows));
@@ -1296,7 +1317,7 @@ impl<'a> Parser<'a> {
         if ended != name {
             return Err(self.error(format!("\\begin{{{name}}} ends with \\end{{{ended}}}")));
         }
-        self.finish(&mut table);
+        self.finish(grid, &mut table);
         let table = Node::Table(table);
         Ok(match around {
             Some((left, right)) => Node::Fence { left, body: vec![table], right },
