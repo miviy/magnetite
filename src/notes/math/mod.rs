@@ -7,6 +7,7 @@
 //! source.
 pub(crate) mod dollars;
 mod draw;
+pub(crate) mod edit;
 mod layout;
 mod metrics;
 pub(crate) mod page;
@@ -15,7 +16,7 @@ mod symbols;
 #[cfg(test)]
 mod tests;
 
-pub(crate) use draw::{lay_out, line, too_long_to_show, Look, Placeholder, Printer, PLACE};
+pub(crate) use draw::{edited, Edited, lay_out, line, too_long_to_show, Look, Placeholder, Printer, PLACE};
 
 /// Longer sources are shown as they are written.
 pub(crate) const MAX_SOURCE: usize = 8 * 1024;
@@ -59,6 +60,9 @@ enum Shape {
     /// A filled bar up and right of its place.
     Rule { w: f32, h: f32 },
     Line { dx: f32, dy: f32, width: f32 },
+    /// Nothing to draw: a caret can stand here, `at` this byte of the source.
+    /// `h` and `d` are its row's height and depth, `em` the size of its letters.
+    Stop { at: usize, em: f32, h: f32, d: f32, empty: bool },
 }
 
 /// A placed equation.

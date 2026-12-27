@@ -185,10 +185,11 @@ impl Formatted {
             Reply::Nothing | Reply::Done => {
                 self.want_focus |= !outside;
                 // One only looked at stays as the note has it.
-                if edit.form.existing && !edit.was.0.trim().is_empty() && edit.was == (edit.form.tex.clone(), edit.form.own_line) {
+                if edit.form.existing && !edit.was.0.trim().is_empty() && edit.was.1 == edit.form.own_line && !edit.form.changed(&edit.was.0) {
                     return;
                 }
-                if !self.write_equation(cx, edit.place.clone(), &edit.form.tex, edit.form.own_line) {
+                let tex = if edit.form.changed(&edit.was.0) { &edit.form.tex } else { &edit.was.0 };
+                if !self.write_equation(cx, edit.place.clone(), tex, edit.form.own_line) {
                     // What was written stays, to be made shorter.
                     self.want_focus = false;
                     self.equation = Some(edit);
@@ -300,22 +301,22 @@ mod tests {
         assert_eq!(form(&mut h).tex, "x");
         h.frame(Vec::new());
         h.typed("^2+1");
-        assert_eq!(form(&mut h).tex, "x^2+1");
+        assert_eq!(form(&mut h).tex, "x^{2+1}");
         assert_eq!(h.note.text, "Then $x$ holds.", "nothing is written yet");
         h.key(Modifiers::NONE, Key::Enter);
         h.frame(Vec::new());
-        assert_eq!(h.note.text, "Then $x^2+1$ holds.");
+        assert_eq!(h.note.text, "Then $x^{2+1}$ holds.");
         assert!(h.ed.rich.equation.is_none());
         // Typing goes on in the note, after it.
         h.typed("!");
-        assert_eq!(h.note.text, "Then $x^2+1$! holds.");
+        assert_eq!(h.note.text, "Then $x^{2+1}$! holds.");
         // Escape changes nothing.
         h.click_at(over(&h, key));
         h.frame(Vec::new());
         h.typed("abc");
         h.key(Modifiers::NONE, Key::Escape);
         h.frame(Vec::new());
-        assert_eq!(h.note.text, "Then $x^2+1$! holds.");
+        assert_eq!(h.note.text, "Then $x^{2+1}$! holds.");
         // Undo is one step for all of it.
         h.key(Modifiers::COMMAND, Key::Z);
         h.key(Modifiers::COMMAND, Key::Z);
@@ -363,6 +364,37 @@ mod tests {
         assert!(h.note.text.ends_with("\n$\\pi r^2$"), "{}", h.note.text);
     }
 
+    /// A click in the drawn equation puts the caret there, and a button writes
+    /// at it.
+    #[test]
+    fn the_drawn_equation_is_typed_in_where_it_is_clicked() {
+        let mut h = H::new("");
+        tool(&mut h);
+        h.typed("1/2");
+        h.frame(Vec::new());
+        let drawn = h.ctx().memory(|m| m.focused()).expect("the drawn equation");
+        let rect = h.ctx().read_response(drawn).expect("shown").rect;
+        assert_eq!(form(&mut h).caret.at(), r"\frac{1}{2".len());
+        // Right above the middle: the end of the top.
+        h.click_at(rect.center() + vec2(5.0, -12.0));
+        assert_eq!(form(&mut h).caret.at(), r"\frac{1".len());
+        h.typed("+x^2");
+        assert_eq!(form(&mut h).tex, r"\frac{1+x^{2}}{2}");
+        // Dragged over, it is typed over.
+        let (left, right) = (rect.center() + vec2(-60.0, -12.0), rect.center() + vec2(60.0, -12.0));
+        let button = |pos, pressed| Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Modifiers::NONE };
+        h.frame(vec![Event::PointerMoved(left), button(left, true)]);
+        h.frame(vec![Event::PointerMoved(rect.center() + vec2(0.0, -12.0))]);
+        h.frame(vec![Event::PointerMoved(right)]);
+        h.frame(vec![button(right, false)]);
+        h.typed("a");
+        assert!(form(&mut h).tex.len() < 13, "{}", form(&mut h).tex);
+        // LaTeX typed there goes on in the LaTeX.
+        h.typed(r"\pi");
+        h.typed("r");
+        assert!(form(&mut h).in_source && form(&mut h).tex.contains(r"\pir"), "{}", form(&mut h).tex);
+    }
+
     #[test]
     fn two_dollar_signs_and_enter_start_one_on_its_own_line() {
         let mut h = H::new("a\n");
@@ -374,7 +406,7 @@ mod tests {
         h.typed("e = mc^2");
         h.key(Modifiers::NONE, Key::Enter);
         h.frame(Vec::new());
-        assert_eq!(h.note.text, "a\n$$\ne = mc^2\n$$");
+        assert_eq!(h.note.text, "a\n$$\ne=mc^{2}\n$$");
         // Given up before anything is written, it leaves an empty line.
         let mut h = H::new("a\n$$");
         h.key(Modifiers::NONE, Key::Enter);
@@ -475,7 +507,7 @@ mod tests {
         h.frame(Vec::new());
         h.frame(Vec::new());
         assert!(crate::notes::editor::settled(&h.ed));
-        assert_eq!(h.note.text, "Then $x^2$ holds.");
+        assert_eq!(h.note.text, "Then $x^{2}$ holds.");
     }
 
     #[test]

@@ -42,7 +42,15 @@ Copies from apps that share formatting only as rich text (Apple Notes and Pages,
 
 ## Equations
 
-Put equations in a Markdown note with **Equation** in the toolbar, or type LaTeX between dollar signs: `$E = mc^2$` in a line, or `$$` on a line of its own and Enter for one in the middle of the page. The form shows the equation as you build it, with buttons for fractions, roots, sums, matrices, Greek letters, symbols and arrows. Tab goes to the next empty place, Enter puts the equation in the note, and clicking an equation opens it again.
+Put equations in a Markdown note with **Equation** in the toolbar, or type `$$` on a line of its own and press Enter. Then type in the drawn equation itself, no LaTeX needed:
+
+- `/` makes a fraction, `^` a power and `_` an index. Space or the right arrow leaves a power or index.
+- Names such as `sin`, `sqrt` and `pi` become what they stand for, and so do `<=`, `>=`, `!=` and `->`.
+- The buttons put fractions, roots, sums, matrices, Greek letters, symbols and arrows where the cursor is, with boxes to fill in. Select a part first to put it in a fraction or root.
+- Click any part to change it. The arrow keys go through all of them, and Tab goes to the next empty box.
+- Shift+Enter starts a line below. In a matrix it adds a row, and buttons add and remove rows and columns.
+
+Enter puts the equation in the note, and clicking an equation opens it again. If you know LaTeX, write it in the field below, or between dollar signs in the note: `$E = mc^2$`.
 
 Prices such as $5 and $10 stay text, and LaTeX that can't be read stays as you wrote it, with the reason when you point at it. Equations also show in reading view, in LaTeX documents and in print.
 

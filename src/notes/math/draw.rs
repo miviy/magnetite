@@ -75,6 +75,10 @@ impl Placeholder {
             Ok(eq) if shows(&eq) => (eq, look.color),
             _ => (literal(source, &mut width), look.broken),
         };
+        Self::fitted(eq, size, look, color, room)
+    }
+
+    fn fitted(eq: Equation, size: f32, look: Look, color: Color32, room: f32) -> Self {
         let fit = if eq.width > 0.0 { (room - 1.0) / (eq.width * size) } else { 1.0 };
         let size = if fit < 1.0 { size * fit.max(LEAST) } else { size };
         Self { eq, size, look, color }
@@ -187,8 +191,36 @@ fn fill(fonts: &mut FontsView<'_>, galley: Arc<Galley>, before: usize, equations
 
 /// An equation alone in a line, `room` wide at most.
 pub(crate) fn line(fonts: &mut FontsView<'_>, source: &str, display: bool, look: Look, room: f32, place: char) -> Arc<Galley> {
-    let like = TextFormat { font_id: look.font.clone(), color: look.color, ..TextFormat::default() };
     let eq = Placeholder::new(fonts, source, display, look, room);
+    alone(fonts, eq, place)
+}
+
+/// An equation being written, in a galley of its own.
+pub(crate) struct Edited {
+    pub galley: Arc<Galley>,
+    /// Where the left end of the line its letters stand on is in it.
+    pub origin: Pos2,
+    /// How large its letters are.
+    pub size: f32,
+    pub stops: Vec<super::edit::Stop>,
+}
+
+/// [`line`] for editing: with boxes left where nothing is written yet, and the
+/// places for a caret. `None` when `source` can't be read.
+pub(crate) fn edited(fonts: &mut FontsView<'_>, source: &str, display: bool, look: Look, room: f32) -> Option<Edited> {
+    let mut width = |c: char| fonts.glyph_width(&look.font, c) / look.font.size;
+    let (eq, stops) = super::edit::equation(source, display, &mut width).ok()?;
+    let (size, color) = (look.font.size * SCALE, look.color);
+    let base = baseline(fonts, &look.font);
+    let eq = Placeholder::fitted(eq, size, look, color, room);
+    let size = eq.size;
+    let galley = alone(fonts, eq, PLACE);
+    let origin = galley.rows.first().map_or(Pos2::ZERO, |r| r.pos + vec2(r.glyphs.first().map_or(0.0, |g| g.pos.x), base));
+    Some(Edited { galley, origin, size, stops })
+}
+
+fn alone(fonts: &mut FontsView<'_>, eq: Placeholder, place: char) -> Arc<Galley> {
+    let like = TextFormat { font_id: eq.look.font.clone(), color: eq.look.color, ..TextFormat::default() };
     let mut job = LayoutJob { wrap: TextWrapping::no_max_width(), ..LayoutJob::default() };
     job.append(place.encode_utf8(&mut [0; 4]), 0.0, eq.format(fonts, &like));
     let galley = fonts.layout_job(job);
@@ -233,6 +265,7 @@ fn draw(fonts: &mut FontsView<'_>, mesh: &mut Mesh, eq: &Placeholder, at: Pos2, 
                 let bottom = if h <= w { round(p.y - h) + rh } else { p.y };
                 mesh.add_colored_rect(Rect::from_min_max(pos2(left, bottom - rh), pos2(left + rw, bottom)), color);
             }
+            Shape::Stop { .. } => {}
             Shape::Line { dx, dy, width } => {
                 let to = vec2(dx, -dy) * eq.size;
                 let side = to.normalized().rot90() * (width * eq.size / 2.0).max(0.5 / ppp);
