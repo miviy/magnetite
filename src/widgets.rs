@@ -751,17 +751,19 @@ pub fn section_tab(ui: &egui::Ui, rect: egui::Rect, selected: bool, icon: crate:
     let rect = rect.shrink2(egui::vec2(1.5, 0.0));
     let active = ui.ctx().animate_bool_responsive(response.id.with("active"), selected);
     let hover = ui.ctx().animate_bool_responsive(response.id.with("hover"), response.hovered());
-    if hover > 0.0 {
-        p.rect_filled(rect, theme::radius(), theme::mix(c.sidebar, c.text, 0.07 * hover));
+    if active > 0.0 || hover > 0.0 {
+        let base = theme::mix(c.sidebar, c.text, 0.07 * hover);
+        let highlight = theme::mix(c.sidebar, c.accent, if ui.visuals().dark_mode { 0.16 } else { 0.12 });
+        p.rect_filled(rect, theme::radius(), theme::mix(base, highlight, active));
     }
     if response.has_focus() {
         p.rect_stroke(rect, theme::radius(), Stroke::new(1.0, c.accent), StrokeKind::Inside);
     }
     let color = theme::mix(c.muted, c.text, active.max(hover));
-    let mut y = rect.center().y - 1.0;
+    let mut y = rect.center().y;
     if rect.height() > 40.0 {
         crate::icons::paint_sized(&p, pos2(rect.center().x, y - 10.0), icon, theme::mix(color, c.accent, active), 18.0);
-        y += 10.0;
+        y += 11.0;
     }
     let font = FontId::proportional(if rect.width() < 60.0 { 12.0 } else { 13.0 });
     let mut job = egui::text::LayoutJob::single_section(label.to_owned(), egui::TextFormat::simple(font, color));
